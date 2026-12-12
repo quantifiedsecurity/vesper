@@ -209,6 +209,9 @@ pub enum BinaryOp {
     BoolAnd,
     BoolOr,
     Iff,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 impl BinaryOp {
     #[cfg_attr(vesper_port, allow(dead_code))]
@@ -232,6 +235,9 @@ impl BinaryOp {
             Self::BoolAnd => "&&",
             Self::BoolOr => "||",
             Self::Iff => "↔",
+            Self::BitAnd => "&&&",
+            Self::BitOr => "|||",
+            Self::BitXor => "^^^",
         }
     }
 }

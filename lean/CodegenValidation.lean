@@ -55,17 +55,21 @@ def transfer (facts : Facts) : Lir → Facts
   | .farith _ d _ _ | .fneg d _ => put facts (.slot d) none
   | .storeOut i a => put facts (.out i) (facts (.slot a))
   | .loadOut d i => put facts (.slot d) (facts (.out i))
+  | .readOut d _ mode => put facts (.slot d) mode.kind
   | .loadIn d i => put facts (.slot d) (facts (.inn i))
   | .storeIn i a => put facts (.inn i) (facts (.slot a))
-  -- Heap words are addressed through run-time pointers: a load knows
-  -- nothing, a store forgets every heap fact.
-  | .loadPtr d _ _ => put facts (.slot d) none
+  -- Only an explicitly interpreted load supplies a range. A store forgets
+  -- every heap fact.
+  | .loadPtr d _ _ mode => put facts (.slot d) mode.kind
   | .storePtr .. => forgetHeap facts
   | _ => facts
 
-def validate : List Lir → Facts → Bool
-  | [], _ => true
-  | row :: rest, facts => checkRow facts row && validate rest (transfer facts row)
+def validate (rows : List Lir) : Facts → Bool :=
+  rows.foldr (fun row checkRest facts => checkRow facts row && checkRest (transfer facts row))
+    (fun _ => true)
+
+private theorem validate_cons (row : Lir) (rest : List Lir) (facts : Facts) :
+    validate (row :: rest) facts = (checkRow facts row && validate rest (transfer facts row)) := rfl
 
 theorem supports_sound {facts : Facts} {store : Store} (holds : Holds facts store)
     {location : Loc} {kind : Kind} (accepted : supports facts location kind = true) :
@@ -279,10 +283,14 @@ theorem transfer_sound {facts : Facts} {store next : Store} (holds : Holds facts
     cases same
     split <;> simp [InRange, Kind.lo, Kind.hi]
   | trap failure => cases result
-  | loadPtr d p off =>
+  | loadPtr d p off mode =>
     simp only [lirStep, Res.ok.injEq] at result
     subst next
-    exact put_sound holds _ _ _ (fun _ known => by cases known)
+    exact put_sound holds _ _ _ (fun k known => mode.inRange _ k known)
+  | readOut d i mode =>
+    simp only [lirStep, Res.ok.injEq] at result
+    subst next
+    exact put_sound holds _ _ _ (fun k known => mode.inRange _ k known)
   | storePtr p off src =>
     simp only [lirStep, Res.ok.injEq] at result
     subst next
@@ -307,7 +315,7 @@ theorem validation_sound {rows : List Lir} {facts : Facts}
   | nil => trivial
   | cons row rest ih =>
     obtain ⟨head, tail⟩ : checkRow facts row = true ∧ validate rest (transfer facts row) = true :=
-      by simpa [validate] using accepted
+      by simpa [validate_cons] using accepted
     obtain ⟨data, safe, typed⟩ := check_row_sound holds head
     exact ⟨data, safe, typed, fun next result => ih tail (transfer_sound holds head result)⟩
 

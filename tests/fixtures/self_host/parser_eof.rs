@@ -189,6 +189,15 @@ struct Generator<'a> {
     constants: BTreeMap<String, i128>,
 }
 type Results = Vec<(Path, V)>;
+
+// Shift signed words into the nonnegative residue interval before taking
+// the Euclidean remainder. The operands are mathematical integers in Lean.
+fn wrapping_sub_i64(left: &str, right: &str) -> String {
+    const SIGN: i128 = 1 << (i64::BITS - 1);
+    const MODULUS: i128 = 1 << i64::BITS;
+    format!("(((({left} : Int) - {right}) + {SIGN}) % {MODULUS} - {SIGN})")
+}
+
 impl Generator<'_> {
     fn call(&self, callee: &str, args: Vec<V>, mut p: Path, id: &str) -> Results {
         if let Some(f) = self.world.functions.get(callee) {
@@ -431,6 +440,18 @@ impl Generator<'_> {
                         let term = format!("({} {op} {})", a.int(), b.int());
                         let val = match op {
                             "+" | "-" => V::Int(term),
+                            "-%" => {
+                                assert_eq!(
+                                    self.world
+                                        .types
+                                        .get(&(e.span.start, e.span.end))
+                                        .map(ToString::to_string)
+                                        .as_deref(),
+                                    Some("i64"),
+                                    "wrapping subtraction requires a signed scanner offset"
+                                );
+                                V::Int(wrapping_sub_i64(a.int(), b.int()))
+                            }
                             "=" | "≠" | "≤" | "≥" | "<" | ">" => V::Bool(term),
                             _ => panic!("unsupported operator {op}"),
                         };
@@ -707,6 +728,15 @@ fn scanner_bounds_and_eof_follow_from_the_typed_package() {
             std::fs::write(path, &source).unwrap();
         }
         if let Some(lean) = std::env::var_os("VESPER_LEAN") {
+            let low = format!("({})", i64::MIN);
+            let high = i64::MAX.to_string();
+            let edges = format!(
+                "example : {} = {high} := by decide\nexample : {} = {low} := by decide\n",
+                wrapping_sub_i64(&low, "1"),
+                wrapping_sub_i64(&high, "(-1)")
+            );
+            let limits = replay(&lean, "signed-limits", &edges);
+            assert!(limits.status.success(), "{limits:?}");
             let out = replay(&lean, "eof", &source);
             assert!(
                 out.status.success(),
@@ -732,6 +762,7 @@ fn changing_punctuation_to_overrun_the_source_is_rejected() {
         assert_eq!(src.matches(good).count(), 1);
         for (bad_end, extra_source) in [
             ("i + 2", ""),
+            ("i -% (-2)", ""),
             ("i + 1 + extra()", "fn extra() -> i64 { source_len() }"),
         ] {
             let mutation = format!("40 => tok(lparen_kind(), i, {bad_end})");

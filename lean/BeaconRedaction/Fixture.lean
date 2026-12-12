@@ -1,7 +1,7 @@
 import BeaconRedaction
 
 /-!
-Stdin driver for the attribute export model (not audited; contains `partial` IO).
+Stdin driver for the attribute export model using a batch of input lines.
 
 Build and run (the Rust test `crates/vesper-beacon-arrow/tests/lean_model.rs`
 does this):
@@ -38,11 +38,9 @@ def runLine (line : String) : String :=
   | none => "unknown"
   | some attrs => " ".intercalate (attrs.map (render ∘ exportAttr (fun _ => 0)))
 
-partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  stdout.putStrLn (runLine (line.trimAsciiEnd.toString))
-  loop stdin stdout
+def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
+  for line in (← stdin.lines) do
+    stdout.putStrLn (runLine (line.trimAsciiEnd.toString))
 
 def main : IO Unit := do
   let stdout ← IO.getStdout

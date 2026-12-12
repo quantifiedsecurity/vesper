@@ -53,12 +53,12 @@
 = Specification Overview
 <overview>
 
-*Review status:* This document mixes proposed designs and illustrative listings with implemented components. Paths under `illustrative/` identify examples and are not repository files. Claims about proof, performance, security, and complete implementation remain subject to verification; no conformance or production-safety conclusion follows from this draft.
+*Review status:* This draft covers proposed designs, implemented components, and mechanized models. The cited Lean listings match repository declarations checked during manuscript verification. The proof scope sections identify the modeled operations and the assumptions needed to interpret the results.
 #chapter-deck[Design Goals, Proof Boundaries, and a Guide to the Platform]
 
 *Vesper* is a systems-language design with a native compiler and Lean 4 models for selected language and runtime properties. Its goals include explicit resource ownership, lexical borrowing, deterministic execution, and compositional verification. The implementation and mechanized models cover different subsets; this draft does not establish end-to-end memory safety, data-race freedom, or functional correctness for every backend and subsystem.
 
-The overview introduces four design goals and maps them to the eight parts below. Read Chapters 1–5 for the core notation, then follow the chapter links for individual subsystems. Appendix A identifies the separate calculi and their proved properties; a single calculus combining all features remains open.
+The overview introduces four design goals and maps them to the eight parts below. Read Chapters 1–5 for the core notation, then follow the chapter links for individual subsystems. Appendix A maps the modular proofs to the combined model and records which language features still lack a correspondence proof.
 
 + *Four-Axis Modal Linearity and `@0` Ghost Erasure:* Bindings combine runtime presence $rho in {0, 1}$ with a modal vector $bold(m) = (u, p, c, o)$ for usage, portability, contention, and exchange order. The checked models establish resource conservation and exhaustion in their specified fragments. Closed, terminating ghost instrumentation has an operational erasure proof; general source ghost elaboration and captured ghost obligations remain open.
 + *Four-Mode Disjoint Projections and Liquid Refinements:* The design uses parameter modes (`in`, `inout`, `out`, `sink`) over field and slice projections. The place calculus and typed lens bridge establish safety and snapshot properties for initialized, same-typed updates and disjoint swaps. General dependent heap typing, allocation, and a complete refinement solver are not established by those proofs. Solver fragments and limits must be stated separately; no fixed query latency is guaranteed.
@@ -152,7 +152,7 @@ The following research streams inform the proposed calculus and compiler pipelin
     [Unifies SMT-decidable Horn refinements (`QF_LIA` + `QF_BV` + `QF_UF`) with `@0` ghost tokens and prophecy-free strong updates (`~>`) on exclusive `inout` and `out` places.],
     [*Prophecy-Free Proof Extraction*],
     [Charon + Aeneas & Hax (#link("https://arxiv.org/abs/2605.30106")[CAV/AIMACS 2026]); #link("https://drops.dagstuhl.de/storage/00lipics/lipics-vol384-types2025/LIPIcs.TYPES.2025.2/LIPIcs.TYPES.2025.2.pdf")[Lean4Lean] (TYPES 2025); #link("https://eprint.iacr.org/2026/899")[VCVio] (2026)],
-    [Translates verified mutable and effectful code 1-to-1 into pure Lean 4 state-tuple functions and Freer Interaction Trees (`EffM`) without region reconstruction or prophecy variables.],
+    [Models admitted mutable and effectful code in Lean 4 using state tuples and Freer Interaction Trees (`EffM`).],
     [*Effectful Equality Saturation*],
     [_Effectful E-Graphs_ / `eggcc` (OOPSLA 2026); `egglog` Datalog Saturation],
     [Threads state and capability tokens through Datalog e-graphs to fuse tail-resumptive handlers, elide proven arena bounds, and emit checkable equational rewrite witnesses.],
@@ -1458,112 +1458,50 @@ $ ⟦upright("let ") x = e_1 upright(" in ") e_2⟧_(Gamma_(upright("reap"))) (s
   divides upright(".ok ") (v, s_1) => ⟦e_2⟧(v, s_1) \
   divides upright(".error ") (e, s_1) => upright("let ") s_2 := ⟦upright("reap")_(Gamma_(upright("reap")))⟧(s_1) upright(" ; .error ") (e, s_2) $
 
-The following illustrative standalone Lean 4 listing proposes a model for *Theorem 5 (Fissioned Total Linear Exhaustion)* and *Theorem 6 (Zero-UAF Escrow Quarantine Safety)*. `lean/ContinuationFission.lean` is not currently a repository module. The listing states local properties of abstract ticket and place states; it does not establish compiler extraction, hardware DMA safety, termination, or bounded quarantine for the implementation:
+Chapter 6 remains a language proposal. The Lean model starts with installed escrow loans and tracks their custody as a ticket detaches, commits after completion, or receives a matching terminal acknowledgement from the I/O boundary. The invariant excludes CPU ownership and recycling while the modeled device may still access a place. Both paths discharge the selected ticket once their matching completion arrives. The model assumes a correct terminal acknowledgement and leaves its delivery and timing to the I/O boundary.
 
 #_compact-listing[
 ```lean
--- illustrative/ContinuationFission.lean
--- Zero-sorryAx mechanization of [T-EscrowLoan], [T-Let-Fission], [T-Handle-With],
--- Fissioned Total Linear Exhaustion (Theorem 5), and DMA Quarantine Safety (Theorem 6).
-
-namespace Vesper.ContinuationFission
-
-inductive PlaceState where
-  | cpuOwned    : PlaceState
-  | escrowed    : (ticketId : Nat) -> PlaceState
-  | quarantined : (ticketId : Nat) -> PlaceState
-  | recycled    : PlaceState
-  deriving DecidableEq, Repr
-
-inductive TicketState where
-  | active      : (placeId : Nat) -> (escrowBytes : Nat) -> TicketState
-  | committed   : TicketState
-  | reaping     : (placeId : Nat) -> (escrowBytes : Nat) -> TicketState
-  | reaped      : TicketState
-  deriving DecidableEq, Repr
-
-structure FissionWorld where
-  places  : Nat -> PlaceState
-  tickets : Nat -> TicketState
-
-/-- Hardware DMA may write to `p` whenever its bound ticket is `active` or `reaping`. -/
+-- lean/ContinuationFission.lean
 def HwDmaMayTouch (w : FissionWorld) (p : Nat) : Prop :=
-  exists tid sz,
-    (w.tickets tid = .active p sz \/ w.tickets tid = .reaping p sz)
+  ∃ tid bytes, w.tickets tid = .active p bytes ∨ w.tickets tid = .reaping p bytes
 
-/-- CPU reuse / slab recycling is permitted iff `w.places p = .recycled` or `.cpuOwned`. -/
 def WellFormedEscrow (w : FissionWorld) : Prop :=
-  forall tid p sz,
-    (w.tickets tid = .active p sz  -> w.places p = .escrowed tid) /\
-    (w.tickets tid = .reaping p sz -> w.places p = .quarantined tid)
+  ∀ tid p bytes,
+    (w.tickets tid = .active p bytes → w.places p = .escrowed tid) ∧
+    (w.tickets tid = .reaping p bytes → w.places p = .quarantined tid)
 
-/-- `k.reap()` detaches an active ticket into quarantine without premature recycling. -/
-def detachToReaper (w : FissionWorld) (tid p sz : Nat) : FissionWorld :=
-  { places  := fun q => if q = p then .quarantined tid else w.places q
-  , tickets := fun t => if t = tid then .reaping p sz else w.tickets t }
+def detachToReaper (w : FissionWorld) (tid : Nat) : Option FissionWorld :=
+  match w.tickets tid with
+  | .active p bytes => some (update w tid p (.reaping p bytes) (.quarantined tid))
+  | _ => none
 
-/-- Reaper completion after terminal CQE / `IBV_WC_LOCAL_INV` harvest. -/
-def completeReapCqe (w : FissionWorld) (tid p : Nat) : FissionWorld :=
-  { places  := fun q => if q = p then .recycled else w.places q
-  , tickets := fun t => if t = tid then .reaped else w.tickets t }
+def completeReapCqe (w : FissionWorld) (tid reportedPlace : Nat) : Option FissionWorld :=
+  match w.tickets tid with
+  | .reaping p _ =>
+      if p = reportedPlace then some (update w tid p .reaped .recycled) else none
+  | _ => none
 
-theorem detach_preserves_well_formed
-    (w : FissionWorld) (tid p sz : Nat)
-    (hwf : WellFormedEscrow w)
-    (h_act : w.tickets tid = .active p sz)
-    (h_uniq : forall t2 p2 sz2, t2 ≠ tid ->
-      (w.tickets t2 = .active p2 sz2 \/ w.tickets t2 = .reaping p2 sz2) -> p2 ≠ p) :
-    WellFormedEscrow (detachToReaper w tid p sz) := by
-  intro t q s
-  unfold detachToReaper
-  by_cases ht : t = tid
-  · subst ht
-    simp only [ ↓reduceIte]
-    constructor
-    · intro h_absurd; cases h_absurd
-    · intro h_eq; injection h_eq with hp _; subst hp; simp
-  · simp only [ht, ↓reduceIte]
-    have ⟨hA, hR⟩ := hwf t q s
-    constructor
-    · intro ha
-      have h_neq : q ≠ p := h_uniq t q s ht (Or.inl ha)
-      simp [h_neq, hA ha]
-    · intro hr
-      have h_neq : q ≠ p := h_uniq t q s ht (Or.inr hr)
-      simp [h_neq, hR hr]
+theorem detach_preserves_well_formed (w next : FissionWorld) (tid : Nat)
+    (wf : WellFormedEscrow w) (h : detachToReaper w tid = some next) :
+    WellFormedEscrow next
 
-/-- Theorem 6 (Zero-UAF Escrow Quarantine Safety): No place reachable by in-flight
-    hardware DMA (`active` or `reaping`) is ever observable as `.cpuOwned` or `.recycled`. -/
-theorem zero_uaf_during_escrow_and_quarantine
-    (w : FissionWorld) (p : Nat)
-    (hwf : WellFormedEscrow w)
-    (hdma : HwDmaMayTouch w p) :
-    w.places p ≠ .cpuOwned /\ w.places p ≠ .recycled := by
-  rcases hdma with ⟨tid, sz, h_live⟩
-  have ⟨hA, hR⟩ := hwf tid p sz
-  cases h_live with
-  | inl h_act =>
-    rw [hA h_act]
-    exact ⟨by decide, by decide⟩
-  | inr h_rep =>
-    rw [hR h_rep]
-    exact ⟨by decide, by decide⟩
+theorem zero_uaf_during_escrow_and_quarantine (w : FissionWorld) (p : Nat)
+    (wf : WellFormedEscrow w) (dma : HwDmaMayTouch w p) :
+    w.places p ≠ .cpuOwned ∧ w.places p ≠ .recycled
 
-/-- Theorem 5 (Additive Continuation Exhaustion): Eliminating `FissionCont` via
-    either `.resume` or `.reap` transitions every live linear ticket to `.committed`
-    or `.reaped` in exactly one step (`0` leaked obligations). -/
-inductive FissionChoice where | resumePath | reapPath deriving DecidableEq
+theorem trace_preserves_well_formed {start finish : FissionWorld}
+    (wf : WellFormedEscrow start) (trace : Trace start finish) :
+    WellFormedEscrow finish
 
-def dischargeLinearTicket (choice : FissionChoice) : TicketState :=
-  match choice with
-  | .resumePath => .committed
-  | .reapPath   => .reaped
-
-theorem fission_choice_exhausts_linear_obligation (c : FissionChoice) :
-    dischargeLinearTicket c = .committed \/ dischargeLinearTicket c = .reaped := by
-  cases c <;> simp [dischargeLinearTicket]
-
-end Vesper.ContinuationFission
+theorem completed_paths_discharge_ticket (w : FissionWorld) (tid p bytes : Nat)
+    (active : w.tickets tid = .active p bytes) :
+    (∃ committed, commitAfterCompletion w tid p = some committed ∧
+      committed.tickets tid = .committed ∧ committed.places p = .cpuOwned) ∧
+    (∃ pending reaped, detachToReaper w tid = some pending ∧
+      pending.tickets tid = .reaping p bytes ∧ pending.places p = .quarantined tid ∧
+      completeReapCqe pending tid p = some reaped ∧
+      reaped.tickets tid = .reaped ∧ reaped.places p = .recycled)
 ```
 ]
 
@@ -3021,7 +2959,7 @@ Termination, executable substitution checks, extraction correctness, and corresp
   table(
     columns: (23%, 34%, 43%),
     align: (left, left, left),
-    table.header([*Verification Dimension*], [*First-Class Reference Extraction*], [*Vesper (`vesper-verify-lean`)*]),
+    table.header([*Verification Dimension*], [*First-Class Reference Extraction*], [*Proposed Vesper Extraction*]),
     [*Mutable Borrowing*],
     [Region reconstruction (`LLBC`) and backward prophecy functions on `&'a mut T` expiration.],
     [Second-class `inout x.pi` and `out y` end strictly at call return; lower directly to *pure tuple returns plus lawful disjoint lenses*.],
@@ -3072,13 +3010,13 @@ inductive EffM : EffRowSig -> Type -> Type 1 where
   | vis  : MemberOp Op Ret q sig -> (op : Op) -> (Ret op -> EffM sig a) -> EffM sig a
 ```
 
-+ *Loops and Termination:* Natural CFG loops lower via functional SSA conversion into tail-recursive `f.loop` definitions carrying only mutated locals, with `decreases` clauses emitting `termination_by` obligations discharged via `omega`.
++ *Loops and Termination:* The proposed CFG lowering carries mutated locals through tail-recursive functions and turns `decreases` clauses into Lean termination obligations. The measured-tail model in Appendix A proves agreement with fuelled execution given a strict decrease at each recursive step. The extractor does not yet translate general source `decreases` clauses.
 + *Surface Sugar Preservation (`Notations.lean`):* `sugar` rules annotated with `@lean_notation` (#link(<ch-6-sugar>)[Section 7.5]) are intended to emit companion Lean 4 `syntax`, `macro_rules`, and `@[app_unexpander]` declarations. Each expansion should unfold by `rfl` to the extracted `PlaceIr` term, so `Specs.lean` proof states can show the user's surface notation. The extractor does not emit `Notations.lean` yet.
 
 === 9.3 End-to-End Verification Showcase: `WriteTxn` and `append_batch`
 <ch-8-3>
 
-Running `vesper verify` on the WAL transaction module from #link(<ch-1-4>)[Section 1.4] emits deterministic `Types.lean` and `Funs.lean` models:
+The next listing sketches the proposed extraction of the WAL transaction from #link(<ch-1-4>)[Section 1.4]. The checked theorem below it uses the separate reference storage model in `lean/WalSafety.lean`.
 
 ```lean
 -- Auto-generated by vesper-verify-lean from src/wal_txn.ves
@@ -3146,10 +3084,10 @@ def appendBatch
 end KrabkaWal
 ```
 
-Proving *Transactional Crash Atomicity*—that on any CRC validation error, the allocated WAL slot is discarded, zero buffer-pool slices remain pinned, and broker state is untouched—closes in two lines:
+In the reference storage model, a CRC validation error returns that error and restores the active WAL slot and pinned slice counts to their pre-call values.
 
 ```lean
--- illustrative/WalSafety.lean
+-- lean/WalSafety.lean
 theorem appendBatch_crc_err_aborts_cleanly
     (st : RefStorageModel) (proj : BrokerIndexMetricsProj)
     (cfg : BrokerConfig) (batch : RecordBatch) (crcErr : IoError)
@@ -3158,8 +3096,9 @@ theorem appendBatch_crc_err_aborts_cleanly
     res = .error crcErr ∧
     st'.activeWalSlots = st.activeWalSlots ∧
     st'.pinnedSlices   = st.pinnedSlices := by
-  simp [appendBatch, h_crc, WriteTxn.abort, RefStorageModel.run]
-  omega
+  simp only [RefStorageModel.run, appendBatch, EffM.bind, beginTxn, h_crc,
+    recycleBatch, WriteTxn.abort, discardWal, releaseSlice, EffM.fail]
+  refine ⟨trivial, ?_, ?_⟩ <;> omega
 ```
 
 === 9.4 Compositional `.olean` Certificates and Axiom-Hygiene Governance
@@ -3173,6 +3112,14 @@ The implementation separates theorem checking from source and executable corresp
 
 === 9.5 Implemented Proof-Audit Entry Points
 <ch-8-5>
+
+The production native verifier checks written contracts. Lean independently replays the resulting receipt queries. In `lean/KernelAcceptance.lean`, `component_verdicts_disjoint` rules out accepting both a model and a refutation of the same parsed CNF, word, integer or datatype query. A conditional postcondition covers its stated cases. A guard or frame condition alone leaves the rest of the function’s behavior unspecified.
+
+In `lean/ComaSource.lean`, `checked_contract` covers pure Boolean expressions with lexical bindings. A Lean wrapper checks the receipt bytes without trusted pins and matches independently supplied formulas against the decoded obligations. For insertion sort, `checked_insertion_run` in `lean/InsertionTransfer.lean` derives a stable sorted permutation of the selected slice with both surrounding regions unchanged. It requires wrapper acceptance, a lawful comparator and a representable upper index. Recognizing the corresponding operations in production source and deriving all expected obligations remain open.
+
+In `lean/GuardSource.lean`, `GuardSource.checkBytes_sound` starts with source, manifest and receipt bytes. It independently parses one public function with three Boolean inputs, a single conditional and a result equation in `@verify`. Acceptance ties them to the requested proof stream and proves agreement on all eight input triples. Changing either expression’s truth table invalidates the old manifest. For four production guards, `checkFor_sound` also fixes the signature, argument order and expected postcondition. These results concern the guards in isolation.
+
+In `lean/KernelRupDriver.lean`, `NativeRUP.check_sound` proves that any accepted binary reverse unit propagation proof refutes the caller’s exact formula in conjunctive normal form. The Lean model uses extracted helpers for integer decoding and clause processing. It models the control loop and clause storage separately. Correspondence with the full native replay loop remains open.
 
 The relevant implementation is `src/lean.rs`, `src/verify_commands.rs`, `src/proof_commands.rs`, and `tools/proof-audit/Audit.lean`. For an existing local module `Model` containing `Example.correct`, the explicit theorem audit is:
 
@@ -3195,16 +3142,20 @@ Vesper proposes validating both user programs and the compiler that translates t
 === 10.1 Five Pillars of Toolchain Verification
 <ch-9-1>
 
-+ *Executable Lean 4 Ground-Truth Reference Oracle:* #link(<appendix-a>)[Appendix A]'s mechanized metatheory includes a computable multi-local reference typechecker (`checkExpr`) and fuel-stepped reference evaluator (`evalSteps`) audited by both Lean 4's kernel and `Lean4Lean`. *Vesper Crucible* (#link(<ch-21>)[Chapter 22]) executes 100,000+ `ChoiceTape`-synthesized programs in differential lockstep across the native compiler and the Lean 4 reference evaluator, enforcing 1-to-1 static diagnostic parity and bit-identical dynamic resource mint/consume traces.
-+ *Proof-Producing Equality Saturation (`EgglogRewriteWitness`):* Rather than trusting Stage 4's Datalog e-graph engine (`vesper-opt-egglog`) as a monolithic search procedure, every algebraic, `VVec` SIMD (#link(<ch-13>)[Chapter 14]), `@fip` constructor-reuse (#link(<ch-12-4>)[Section 13.4]), graded bump-check elision, and inline handler-fusion rewrite rule carries a pre-proved Lean 4 refinement lemma. When `egglog` extracts a minimum-cost `PlaceIr` term, it emits a compact `EgglogRewriteWitness` (rule IDs, e-class substitutions, and congruence steps) validated in linear time prior to code emission.
+These are design targets. Appendix A identifies the implemented proofs and the assumptions required to apply them.
+
++ *Executable Lean 4 Reference Oracle:* #link(<appendix-a>)[Appendix A] describes the finite reference checker and evaluator. The Lean kernel checks their modeled properties. The sealed Logos checker independently replays exported declarations. Comparing diagnostics and resource traces against the native compiler on generated programs is a separate testing goal for *Vesper Crucible* (#link(<ch-21>)[Chapter 22]).
++ *Proof-Producing Equality Saturation (`EgglogRewriteWitness`):* The proposed witness records rule IDs, substitutions and congruence steps for replay before code emission. `lean/RewriteWitness.lean` proves rewrites for bounded integer expressions with overflow failure. SIMD (#link(<ch-13>)[Chapter 14]), `@fip` constructor reuse (#link(<ch-12-4>)[Section 13.4]), graded bump-check elision and handler fusion need their own refinement arguments.
 + *Dual-Tier Backend Soundness (VeriISLE/SMT + `vesper-codegen-verified`):*
-  - *High-Throughput Cranelift Tier:* Restricts lowering patterns to *VeriISLE*-verified rules paired with per-block *Bitwuzla* SMT translation validation and `vesper-vault`'s constant-time SSA taint verifier (#link(<ch-27-5>)[Section 30.5]).
-  - *Direct Verified Backend (`crates/vesper-codegen-verified`):* For `@verified` targets and `@vesper-lang/compiler` itself, a compact (~2,500 LOC) non-speculative emitter lowers `PlaceIr` through linear-scan register allocation directly to deterministic `x86_64`, `AArch64`, and `RV64` machine bytes (with `vesper_fiber_yield` trampolines and static stack-depth bounds), proven sound via forward simulation in Lean 4.
-+ *Hermetic Self-Hosting and Self-Verification (`@vesper-lang/compiler`):* The self-hosted five-stage compiler executes inside a bounded `Region::scoped` `VirtualArena` (#link(<ch-12-2>)[Section 13.2]) under `capability_ceiling = ["Fail"]` in `Loom.toml` (`Alloc`, `Net`, `Clock`, and `Ffi` statically absent). Extracting `@vesper-lang/compiler` through `vesper-verify-lean` proves that `HirChecker::infer_and_constrain` and `PcgSolver::lower_and_verify_exhaustion` refine `HasType`, `CallProjValid`, `FrameSafe`, and *Theorem 2*.
+  - *High-Throughput Cranelift Tier:* The design proposes *VeriISLE* lowering rules, per-block *Bitwuzla* SMT translation validation and SSA taint checks (#link(<ch-27-5>)[Section 30.5]). Physical timing behavior requires additional evidence.
+  - *Direct Verified Backend:* The Rust and Stage 2 implementations require certificates by default. #link(<appendix-a>)[Appendix A] distinguishes the checked slot-IR simulation from the machine instructions modeled for `x86_64`, `AArch64`, and `RV64`. General correspondence from `PlaceIr` to both compilers’ emitted images remains open.
++ *Hermetic Self-Hosting and Self-Verification (`@vesper-lang/compiler`):* The design calls for a bounded `Region::scoped` `VirtualArena` (#link(<ch-12-2>)[Section 13.2]) under `capability_ceiling = ["Fail"]` in `Loom.toml`. Establishing that the compiler’s type checker and place solver refine `HasType`, `CallProjValid`, `FrameSafe`, and *Theorem 2* requires a separate correspondence proof.
 + *Diverse Double-Compiling (DDC):* A prospective DDC check must compile the compiler source with the diverse reference compiler to obtain `stage1_B`, then execute `stage1_B` on the same source to obtain `stage2_B`. Compare `stage2_B` with the corresponding self-compiled `stage2_A`, under documented determinism and source-correspondence assumptions. This is a design target, not a completed seed-backdoor proof. Lean-generated C depends on Lean's runtime and C extensions; compiling it with CompCert requires a compatible, independently validated runtime and translation path that has not been established here.
 
 === 10.2 Reproducible Multi-Stage Bootstrap Topology
 <ch-9-2>
+
+The proposed bootstrap uses these stages.
 
 - *`Stage 0` (`vesperc-rs` Seed + `vesperc-ref` Lean 4 Oracle):* Host compiler core validated in continuous differential lockstep against the computable Lean 4 operational semantics.
 - *`Stage 1` (`vesperc-vsp-1` Self-Hosted Generation):* `@vesper-lang/compiler` compiled by `Stage 0` alongside extracted zero-`sorryAx` `.olean` soundness certificates.
@@ -3271,7 +3222,7 @@ pub fn compile_unit_verified[P: IsaProfile](
 The following composition schema assumes both witness soundness and backend simulation. It proves only their composition; it does not provide either premise, machine semantics, an operational simulation, or a DDC result.
 
 ```lean
--- illustrative/BootstrapSimulationAndDdc.lean
+-- lean/BootstrapDdc.lean
 theorem end_to_end_verified_codegen_simulation
     {Ir Mach Outcome : Type}
     (evalIr   : Ir -> Outcome)
@@ -3861,44 +3812,21 @@ fn main(sink args: StampArgs) -> i64 eff [Ffi[StdFs], Ffi[StdProcess]] {
 
 ==== Mechanized Safety Sketch: Windows Quoting Bijection and Child Conservation
 
-The Lean 4 model sketch below states the two core invariants separating Vesper's cross-platform process layer from string-interpolated shells: (1) `encodeWinArg` (`append_win_arg`) is a right-inverse of Win32 `parseCmdline` (`CommandLineToArgvW`) for every non-empty argument vector free of interior NUL code units, preventing argument splitting or flag injection across `CreateProcessW`; and (2) well-typed closed scripts conserve linear `ChildId` tokens, leaving zero unwaited child processes upon normal completion:
+The Lean codec proves both round trips for a canonical quoted command line with separate rules for the program token and ordinary arguments. The program token excludes literal quotes, and all arguments exclude NUL. The process model checks that successful script completion leaves no live child or owned handle. Its release transition assumes successful host cleanup.
 
 ```lean
--- illustrative/ScriptSafety.lean
-namespace Vesper.ScriptSafety
+-- lean/ScriptSafety.lean
+theorem win_quote_parse_roundtrip (prog : List Char) (args : List (List Char))
+    (validProg : ValidWinArg prog) (noProgramQuote : quote ∉ prog)
+    (validArgs : ∀ a ∈ args, ValidWinArg a) :
+    parseWinCmdline (encodeWinCmdline prog args) = some (prog :: args)
 
-/-- Model of Win32 CommandLineToArgvW quoting (`append_win_arg` / `parse_cmdline`). -/
-def ValidWinArg (s : List Char) : Prop := '\x00' ∉ s
+theorem win_parse_quote_roundtrip (text : List Char) (argv : List (List Char))
+    (parsed : parseWinCmdline text = some argv) :
+    ∃ prog args, argv = prog :: args ∧ encodeWinCmdline prog args = text
 
-axiom encodeWinCmdline : List (List Char) → List Char
-axiom parseWinCmdline  : List Char → List (List Char)
-
-/-- Illustrative round-trip invariant: every argument vector with non-empty `argv[0]`
-    and NUL-free elements decodes under `CommandLineToArgvW` to the exact input list,
-    regardless of embedded spaces, tabs, backslashes, or double quotes. -/
-theorem win_quote_parse_roundtrip
-    (prog : List Char) (args : List (List Char))
-    (h_prog : prog ≠ [] ∧ ValidWinArg prog)
-    (h_args : ∀ a ∈ args, ValidWinArg a) :
-    parseWinCmdline (encodeWinCmdline (prog :: args)) = prog :: args := by
-  sorry -- exposition sketch; mirrors unit properties in tests/std_process.rs
-
-/-- Linear process-table conservation: a closed script starting with an empty live
-    child set cannot complete while any spawned `ChildId` remains unwaited. -/
-inductive ProcStep : Finset Nat → Finset Nat → Prop
-  | spawn {live : Finset Nat} {pid : Nat} (h : pid ∉ live) :
-      ProcStep live (insert pid live)
-  | reap  {live : Finset Nat} {pid : Nat} (h : pid ∈ live) :
-      ProcStep live (live.erase pid)
-
-theorem linear_child_conservation
-    (live_final : Finset Nat)
-    (h_linear_discharge : live_final = ∅) :
-    ∀ pid, pid ∉ live_final := by
-  intro pid
-  simp [h_linear_discharge]
-
-end Vesper.ScriptSafety
+theorem linear_child_conservation (actions : List ProcAction) (final : ProcState)
+    (finished : finishScript actions = some final) : final.handles = [] ∧ final.running = []
 ```
 
 === 11.10 Hermetic Build-Time Schema Code Generation: Protocol Buffers, OpenAPI, and AsyncAPI
@@ -4261,57 +4189,23 @@ Evolving external wire schemas safely requires checking *two orthogonal compatib
   - *Descriptor Wire Audit:* Rejects reused field numbers or names absent from `reserved` sets, changed Protobuf wire types (`varint` vs. `fixed64`), removed OpenAPI `required` responses, tightened input refinements ($phi_(upright("old")) arrow.double.not phi_(upright("new"))$), and narrowed AsyncAPI broker bindings.
   - *Generated `.vhir` Subtyping Audit (`vesper semver`):* Verifies that additive schema changes map to Minor-compatible Vesper interface evolutions—for example, adding a new variant `Refunded = 4` to an `open enum` under `editions-wire/1` satisfies `[SV-Enum-Open]` (#link(<ch-11-2>)[Section 12.2]) because `copy subset.eq.sq copy`, whereas switching an AsyncAPI channel from best-effort (`copy` receipt) to `delivery = "linear-lease"` (`mod linear`) is flagged as a `Major` upgrade because callers can no longer implicitly discard the delivery handle.
 + *Multi-Version Coexistence and Generated Projection Lenses (`vesper migrate`):* When a service supports concurrent schema majors—such as `acme.ledger.v1` and `acme.ledger.v2`, or date-pinned OpenAPI revisions—mounting each revision at a distinct virtual module (`gen::ledger_v1` and `gen::ledger_v2`) avoids symbol collisions while `@vesper-codegen/*` optionally emits total `Upcast[V1, V2]` and fallible `TryDowncast[V2, V1]` projection implementations compatible with *Vesper Crucible*'s differential equivalence fuzzer (`vesper migrate`, #link(<ch-21-3>)[Section 22.3]).
-+ *Illustrative Lean 4 Confinement and Tag-Reservation Model:* The standalone Lean 4 development sketch below captures the two structural invariants enforced by Loom's schema pipeline: (1) splicing any generated module whose per-item effects satisfy `[T-CodegenConfinement]` never amplifies a package's declared `capability_ceiling`; and (2) allocating new schema field numbers strictly outside historical `active ∪ reserved` tag sets preserves wire-tag disjointness across arbitrarily many schema revisions:
++ *Lean confinement and tag-reservation model:* The modeled mount checks declared effects against both the package ceiling and the generator’s declared effects. The Protobuf model tracks active and retired field numbers within one message lineage, preserves disjointness, and retains every reservation across accepted revisions.
 
 ```lean
--- illustrative/SchemaCodegenSafety.lean
-namespace Vesper.SchemaCodegenSafety
-
-abbrev EffectId := Nat
-abbrev TagNum   := Nat
-
-structure CodegenStepSpec where
-  emitsEffects : List EffectId
-  declEffects  : List (List EffectId)
-
-def Subset (xs ys : List Nat) : Prop :=
-  ∀ x, x ∈ xs → x ∈ ys
-
-/-- [T-CodegenConfinement] soundness: if every generated declaration's effect row
-    lies within `step.emitsEffects ∩ pkgCeiling`, mounting the generated module into
-    package `P` preserves `P`'s capability ceiling without authority amplification. -/
+-- lean/SchemaCodegenSafety.lean
 theorem codegen_authority_non_amplification
-    (pkgCeiling : List EffectId)
-    (handWrittenEffects : List EffectId)
-    (step : CodegenStepSpec)
-    (h_hand : Subset handWrittenEffects pkgCeiling)
-    (h_gen  : ∀ effs, effs ∈ step.declEffects →
-                Subset effs step.emitsEffects ∧ Subset effs pkgCeiling) :
-    ∀ eff, (eff ∈ handWrittenEffects ∨ ∃ effs, effs ∈ step.declEffects ∧ eff ∈ effs) →
-      eff ∈ pkgCeiling := by
-  intro eff h_origin
-  cases h_origin with
-  | inl h_src => exact h_hand eff h_src
-  | inr h_step =>
-    rcases h_step with ⟨effs, h_mem, h_in_effs⟩
-    exact (h_gen effs h_mem).2 eff h_in_effs
+    (pkgCeiling handWritten : List EffectId) (step : CodegenStepSpec)
+    (mounted : List EffectId) (accepted : mount pkgCeiling handWritten step = some mounted) :
+    (∀ effect ∈ mounted, effect ∈ pkgCeiling) ∧
+    (∀ effect ∈ step.declEffects.flatten, effect ∈ step.emitsEffects)
 
-structure DescriptorHistory where
-  activeTags   : List TagNum
-  reservedTags : List TagNum
+theorem reserved_tag_wire_disjointness (hist next : DescriptorHistory) (newTag : TagNum)
+    (disjoint : WireDisjoint hist) (accepted : allocateTag hist newTag = some next) :
+    WireDisjoint next ∧ ∀ retired ∈ hist.reservedTags, newTag ≠ retired
 
-/-- Schema wire-evolution invariant: any newly allocated field tag rejected when it
-    collides with `activeTags` or `reservedTags` stays disjoint from retired tags. -/
-theorem reserved_tag_wire_disjointness
-    (hist : DescriptorHistory)
-    (newTag : TagNum)
-    (h_fresh : newTag ∉ hist.activeTags ∧ newTag ∉ hist.reservedTags) :
-    ∀ retired, retired ∈ hist.reservedTags → newTag ≠ retired := by
-  intro retired h_ret h_eq
-  subst h_eq
-  exact h_fresh.2 h_ret
-
-end Vesper.SchemaCodegenSafety
+theorem revisions_preserve_reservations {hist next : DescriptorHistory}
+    (disjoint : WireDisjoint hist) (steps : Revisions hist next) :
+    WireDisjoint next ∧ ∀ tag ∈ hist.reservedTags, tag ∈ next.reservedTags
 ```
 
 == 12. Mathematical SemVer Variance and Interface Subtyping
@@ -4782,17 +4676,17 @@ fn scan_record_delimiters[P: IsaProfile](
 <ch-13-4>
 + *Stage 4 — `egglog` SIMD Equality Saturation (`vesper-opt-egglog`):*
   - Rewrites fuse `add(mul(a, b), c) -> fma(a, b, c)`, recognize widen-multiply-accumulate dot products (`u8 -> u16 -> u32` lowered to `vpdpbusd` on x86 and `udot` on Arm), and collapse adjacent `swizzle` permutations into a single register shuffle.
-  - Profile-parameterized cost extraction divides elementwise op costs by `P::register_bits` while penalizing cross-lane permutations, emitting Cranelift vector ops lowered via *VeriISLE*-verified instruction selection rules.
-+ *Stage 5 — Automated Bit-Accurate SIMD Proofs (`vesper-verify-lean`):*
-  - `vesper-verify-lean` translates `Vec[T, N]` to `BitVec (width(T) * N)` (and instantiates `VVec` parametrically across valid `vscale` multipliers `1, 2, 4, 8, 16`), allowing Lean 4's built-in SAT bit-blaster (`bv_decide`) to verify branchless SIMD parsers and checksums automatically:
+Lean checks that the modeled 16-lane equality mask adds the same delimiter count as the scalar reference when the lanes represent the same bytes and the count fits in a 64-bit word.
 
 ```lean
--- illustrative/SimdDelimiterProof.lean
--- Proves via Lean 4 SAT bit-blasting (bv_decide) that 16-lane SIMD delimiter counting
--- is bit-for-bit identical to the scalar specification across all 2^136 inputs!
-theorem simd_chunk_delim_eq_scalar (chunk : BitVec 128) (delim : UInt8) :
-    Simd128.countMatchesU8 chunk delim = ScalarSpec.countMatches16 chunk delim := by
-  bv_decide
+-- lean/SimdScanner.lean
+theorem maskCount_block (c : Word) (chunk : Vec16) (d : Byte) (bytes : List Byte)
+    (hlen : bytes.length = 16) (hlanes : ∀ i (h : i < 16), lane chunk i = bytes[i])
+    (hc : c.toNat + 16 < 2 ^ 64) :
+    (maskCount c (icmpEqVec chunk (splat d))).toNat = c.toNat + refCount bytes d := by
+  have := maskCount_prefix c chunk d bytes hlen hlanes 16 (by omega) hc
+  rw [show bytes.take 16 = bytes by rw [← hlen]; exact List.take_length] at this
+  exact this
 ```
 
 === 14.5 SIMD Profile Lowering Engine (`crates/vesper-simd`)
@@ -5436,24 +5330,19 @@ fn apply_tenant_wasm_udf(
 
 === 17.4 Lean 4 WIT Handle-Table Isolation and Borrow-Before-Drop Proofs (`vesper verify`)
 <ch-16-4>
-Extracting Nexus's WIT handle table via `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Cross-Tenant Handle Non-Forgery* (a forged `(idx, gen)` pair from Tenant A never resolves a live resource owned by Tenant B) and *Component-Model Borrow Soundness* (`drop_own` succeeds only when active `lend_count == 0`):
+Lean checks that a handle whose slot belongs to another tenant cannot return a resource. For a live slot at the matching generation, lookup returns an authorization error. The model also rejects a drop when the owner still has an outstanding borrow.
 
 ```lean
--- illustrative/NexusWitSafety.lean
--- 1. Generational Tenant Isolation: a handle minted for tenantA never resolves under tenantB:
-theorem wit_handle_tenant_isolated
-    (slot : WitSlotEntry) (reqIdx : UInt32) (reqGen : UInt32) (tenantA tenantB : UInt64)
-    (h_owner : slot.ownerTenant = tenantA)
-    (h_diff : tenantA ≠ tenantB) :
-    WitTable.lookupForTenant slot reqIdx reqGen tenantB = .error .unauthorizedTenant := by
-  simp [WitTable.lookupForTenant, h_owner, h_diff]
+-- lean/NexusHandles.lean
+theorem wit_handle_tenant_isolated {T : Table} {h : Handle} {s : Slot} {tenantA tenantB : Nat}
+    (hs : T.slots[h.idx]? = some s) (h_owner : s.owner = tenantA) (h_diff : tenantA ≠ tenantB) :
+    (∀ v, lookup T tenantB h ≠ .ok v) ∧
+    (s.live = true → s.gen = h.gen → lookup T tenantB h = .error .unauthorizedTenant)
 
--- 2. WIT Borrow-Safety Invariant: dropping an own<T> while activeBorrows > 0 is rejected:
-theorem wit_drop_own_rejects_active_borrows
-    (slot : WitSlotEntry) (h_borrowed : slot.activeBorrows > 0) :
-    WitTable.dropOwnSlot slot = .error .resourceHasActiveBorrows := by
-  simp [WitTable.dropOwnSlot, h_borrowed]
-  omega
+theorem wit_drop_own_rejects_active_borrows {T : Table} {t : Nat} {h : Handle} {s : Slot}
+    (hs : T.slots[h.idx]? = some s) (h_live : s.live = true) (h_gen : s.gen = h.gen)
+    (h_owner : s.owner = t) (h_borrowed : s.borrows > 0) :
+    dropOwn T t h = .error .activeBorrows
 ```
 
 === 17.5 Rust Generational WIT Resource Table and Fuel Accountant (`crates/vesper-nexus`)
@@ -5948,22 +5837,37 @@ fn filter_ids_unoptimized(
 
 === 19.4 Lean 4 Comment-Token Conservation and Autofix SemVer Proofs (`vesper verify`)
 <ch-18-4>
-Extracting Stylus's Wadler-Lindig renderer and Lint's projection-narrowing autofix pass via `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Comment-Token Conservation* across flat/broken group modes and *Autofix SemVer Substitutability*:
+Lean checks that the modeled Stylus renderer preserves the ordered comment tokens across flat and broken layouts. The lint theorem shows that narrowing a projection preserves caller disjointness when the new footprint is a subset of the original.
 
 ```lean
--- illustrative/StylusAndLintSafety.lean
-theorem stylus_format_preserves_comments (doc : FormatDoc) (width col : Nat) :
-    CommentTokensOf (StylusSpec.render width col .flat doc) =
-    CommentTokensOf (StylusSpec.render width col .broken doc) := by
-  induction doc generalizing col <;> simp [StylusSpec.render, CommentTokensOf, *]
+-- lean/StylusAndLintSafety.lean
+theorem stylus_format_preserves_comments (doc : Doc) (width col : Nat) :
+    commentsOf (render width col .flat doc) =
+    commentsOf (render width col .broken doc) := by
+  exact (comments_renderWith widthChoice doc width col .flat).trans
+    (comments_renderWith widthChoice doc width col .broken).symm
 
 theorem lint_autofix_preserves_caller_disjointness
     (leavesNew leavesOld callerOther : Nat -> Bool)
     (h_subset : forall f, leavesNew f = true -> leavesOld f = true)
-    (h_disj   : forall f, ¬(leavesOld f = true /\ callerOther f = true)) :
+    (h_disj : forall f, ¬(leavesOld f = true /\ callerOther f = true)) :
     forall f, ¬(leavesNew f = true /\ callerOther f = true) := by
-  intro f ⟨h_new, h_other⟩
-  exact h_disj f ⟨h_subset f h_new, h_other⟩
+  intro f h
+  exact h_disj f ⟨h_subset f h.1, h.2⟩
+```
+
+The Lean sum model checks that expanding a successfully recovered sum preserves evaluation for natural-number expressions with reads from an explicit environment. Its lookup checks the spelling and admits rules from the local package or explicitly imported direct dependencies.
+
+```lean
+-- lean/SugarFoldAndClippySafety.lean
+theorem sugar_fold_roundtrip_preserves_eval (env : Nat → Nat) (term : Term)
+    (terms : List Term) (matched : foldSum term = some terms) :
+    eval env (expandSum terms) = eval env term
+
+theorem transitive_sugar_never_selected (localPackage spelling : Nat) (direct : List Nat)
+    (imported : List (Nat × Nat)) (rules : List SugarRule) (rule : SugarRule)
+    (external : rule.package ≠ localPackage) (transitive : rule.package ∉ direct) :
+    selectSugar localPackage spelling direct imported rules ≠ some rule
 ```
 
 === 19.5 Rust Wadler-Lindig Formatter and Substructural Lint Engine (`crates/vesper-fmt` and `crates/vesper-lint`)
@@ -6807,102 +6711,22 @@ fn commit_frames(
 
 ==== Mechanized Soundness Model: Sugar-Fold Roundtrip and Import Non-Interference <sec:vesper-lint-sugar-proofs>
 
-The Lean 4 model below formalizes the three invariants governing compile-graph sugar folding
-and import synthesis: (1) any fold admitted by `[Lint-Fold-Sugar]` lowers back to an
-evaluation-equivalent core expression during Stage 2 enforestation; (2) proximity-tiered
-selection (`Lex > DirectDep > CurrentPkg > StdPrelude`) never admits an unimported transitive
-package and uniquely selects a strictly cost-reducing rule when deterministic; and
-(3) `[Lint-Import-Synth]` preserves name resolution for every pre-existing binding in the
-module:
+The checked model for `[Lint-Fold-Sugar]` covers natural-number sums with reads from an
+explicit environment. It recovers the operands of a matching sum and proves that expansion
+preserves its value. The lookup model excludes packages outside the local package and direct
+dependencies. For `[Lint-Import-Synth]`, inserting a fresh spelling resolves it to the
+chosen definition and preserves every existing binding. The full proximity ranking,
+unique rule selection, cost reduction and correspondence with Stage 2 remain open.
 
 #_compact-listing[
 ```lean
--- illustrative/SugarFoldAndClippySafety.lean
-namespace Vesper.SugarFoldSafety
-
-abbrev SymId := Nat
-abbrev Cost  := Nat
-
-inductive PassMode where
-  | sharedIn | exclInout | writeOut | consumeSink
-  deriving DecidableEq, Repr
-
-inductive VisibilityTier where
-  | lexScope | directDep | currentPkg | stdPrelude | transitiveExcluded
-  deriving DecidableEq, Repr
-
-def VisibilityTier.rank : VisibilityTier → Nat
-  | .lexScope           => 4
-  | .directDep          => 3
-  | .currentPkg         => 2
-  | .stdPrelude         => 1
-  | .transitiveExcluded => 0
-
-def VisibilityTier.admissible (t : VisibilityTier) : Bool :=
-  t != .transitiveExcluded
-
-structure SugarRule (CoreExpr : Type) where
-  kw          : SymId
-  tier        : VisibilityTier
-  reqModes    : List PassMode
-  emitsEffs   : List SymId
-  foldedCost  : Cost
-  enforest    : List CoreExpr → CoreExpr
-
-def Subset (xs ys : List SymId) : Prop :=
-  ∀ x, x ∈ xs → x ∈ ys
-
-/-- [Lint-Fold-Sugar] roundtrip soundness: if anti-unification witnesses `args` with
-    `rule.enforest args = eSrc`, exact pass modes, non-amplifying effects, and strict
-    cost reduction, replacing `eSrc` with the folded sugar preserves `eval` identically. -/
-theorem sugar_fold_roundtrip_preserves_eval
-    {CoreExpr Val : Type}
-    (eval : CoreExpr → Val)
-    (rule : SugarRule CoreExpr)
-    (args : List CoreExpr)
-    (eSrc : CoreExpr)
-    (actualModes : List PassMode)
-    (srcEffs : List SymId)
-    (srcCost : Cost)
-    (h_adm   : rule.tier.admissible = true)
-    (h_unify : rule.enforest args = eSrc)
-    (h_modes : actualModes = rule.reqModes)
-    (h_effs  : Subset rule.emitsEffs srcEffs)
-    (h_cost  : rule.foldedCost < srcCost) :
-    eval (rule.enforest args) = eval eSrc ∧ Subset rule.emitsEffs srcEffs := by
-  exact ⟨congrArg eval h_unify, h_effs⟩
-
-/-- Proximity gate: no rule from an unimported transitive dependency can ever outrank
-    or enter the admissible compile-graph candidate horizon. -/
-theorem transitive_sugar_never_selected
-    {CoreExpr : Type}
-    (rule : SugarRule CoreExpr)
-    (h_trans : rule.tier = .transitiveExcluded) :
-    rule.tier.admissible = false := by
-  simp [VisibilityTier.admissible, h_trans]
-
-/-- [Lint-Import-Synth] non-interference: inserting `kw ↦ targetDef` into environment
-    `env` when `kw` is fresh (`env kw = none`) preserves every existing binding `x ≠ kw`
-    and resolves `kw` to `targetDef`. -/
-def synthUse (env : SymId → Option SymId) (kw targetDef : SymId) : SymId → Option SymId :=
-  fun x => if x = kw then some targetDef else env x
-
+-- lean/SugarFoldAndClippySafety.lean
 theorem import_synth_preserves_existing_resolution
     (env : SymId → Option SymId)
     (kw targetDef : SymId)
     (h_fresh : env kw = none) :
     synthUse env kw targetDef kw = some targetDef ∧
-    ∀ x defId, env x = some defId → synthUse env kw targetDef x = some defId := by
-  refine ⟨by simp [synthUse], ?_⟩
-  intro x defId h_bound
-  have h_ne : x ≠ kw := by
-    intro h_eq
-    subst h_eq
-    rw [h_fresh] at h_bound
-    cases h_bound
-  simp [synthUse, h_ne, h_bound]
-
-end Vesper.SugarFoldSafety
+    ∀ x defId, env x = some defId → synthUse env kw targetDef x = some defId
 ```
 ]
 
@@ -7598,11 +7422,10 @@ fn shadow_verify_legacy_vs_vesper(
 
 === 22.4 Lean 4 Shortlex Shrinking Termination and Migration Equivalence (`vesper verify`)
 <ch-21-4>
-In `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]), Crucible's shortlex `ChoiceTape` ordering is proven well-founded (guaranteeing that counterexample shrinking always terminates in finitely many steps), and migrated Vesper parsers can graduate from empirical differential fuzzing to full mathematical equivalence proofs:
+The Lean model proves that each admitted shrink step decreases the shortlex measure. It also proves that the modeled parser recovers the base offset from a serialized 61-byte Kafka batch header.
 
 ```lean
--- illustrative/CrucibleMigrationSafety.lean
--- 1. Shortlex tape reduction (len', sum') <lex (len, sum) is strictly decreasing & well-founded:
+-- lean/CrucibleMigrationSafety.lean
 theorem choice_tape_shrink_terminates
     (len1 len2 sum1 sum2 : Nat)
     (h_step : len2 < len1 ∨ (len2 = len1 ∧ sum2 < sum1)) :
@@ -7611,10 +7434,15 @@ theorem choice_tape_shrink_terminates
   · exact Prod.Lex.left _ _ h_lt
   · subst h_eq; exact Prod.Lex.right _ h_sum
 
--- 2. Graduating differential fuzzing to total functional equivalence across all 61-byte headers:
-theorem migrated_batch_header_matches_spec (hdr : KafkaBatchWireHeader) (st : DecoderStats) :
-    (vesperParseBatchHeader (Wire.toBytes hdr) st).map Prod.fst = .ok hdr.baseOffset.toNative := by
-  simp [vesperParseBatchHeader]
+theorem migrated_batch_header_matches_spec
+    (hdr : KafkaBatchWireHeader) (st : DecoderStats) :
+    (vesperParseBatchHeader (Wire.toBytes hdr) st).map Prod.fst =
+      .ok hdr.baseOffset.toNative := by
+  have hlen : ¬ ((Wire.toBytes hdr).length < 61) := by
+    rw [wire_header_length_61 hdr]
+    omega
+  simp only [vesperParseBatchHeader, ite_eq_right hlen, parseHeaderBody_toBytes]
+  rfl
 ```
 
 === 22.5 Rust Choice-Tape Shrinker and Rust-to-Vesper Projection Lifter (`crates/vesper-crucible`)
@@ -7880,34 +7708,18 @@ fn diagnose_stalled_wal_bundle(
 
 === 23.4 Lean 4 Replay Determinism and Lineage Completeness Proofs (`vesper verify`)
 <ch-22-4>
-Because `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) already models effectful Vesper functions as pure interaction trees (`EffM sig Ret`), proving *Deterministic Replay Equivalence*—that feeding the recorded `ChronoTape` back into `EffM` reproduces the exact live terminal state—closes by structural induction over the interaction tree:
+For a modeled interaction tree, replay consumes the recorded tape and reproduces the recorded result and trace. The reverse-watchpoint theorem establishes that a returned timestamp is the latest write strictly before the query in a strictly increasing log.
 
 ```lean
--- illustrative/ChronoReplaySafety.lean
--- 1. Exact Replay Determinism: replaying recorded effect responses over `EffM` yields identical state!
-theorem chrono_replay_reproduces_live_execution
-    (prog : EffM sig StateOut) (env : LiveOsOracle sig) :
-    let (liveOut, recordedTape) := ChronoSpec.recordRun env prog
-    ChronoSpec.replayFromTape recordedTape prog = .ok liveOut := by
-  induction prog with
-  | pure val => simp [ChronoSpec.recordRun, ChronoSpec.replayFromTape]
-  | vis member op cont ih =>
-    simp [ChronoSpec.recordRun, ChronoSpec.replayFromTape]
-    apply ih
+-- lean/ChronoReplay.lean
+theorem chrono_replay_reproduces_live_execution {α : Type}
+    (env : Nat → Nat → Nat) (p : Prog α) :
+    let live := recordRun env 0 p
+    replay live.2 p = some (live.1, live.2, [])
 
--- 2. Reverse Watchpoint Soundness: `findLastWriterBefore` returns the maximal mutation timestamp `< t`:
-theorem reverse_watch_finds_latest_mutation
-    (writes : List Nat) (queryTs hitTs : Nat)
-    (h_mem : hitTs ∈ writes) (h_lt : hitTs < queryTs)
-    (h_max : ∀ w ∈ writes, w < queryTs -> w ≤ hitTs) :
-    hitTs < queryTs ∧ ∀ w ∈ writes, hitTs < w -> queryTs ≤ w := by
-  constructor
-  · exact h_lt
-  · intro w hw h_gt
-    by_contra h_not_le
-    have h_w_lt : w < queryTs := Nat.lt_of_not_le h_not_le
-    have h_le : w ≤ hitTs := h_max w hw h_w_lt
-    omega
+theorem reverse_watch_finds_latest_mutation (xs : List Nat) (t h : Nat)
+    (hs : xs.Pairwise (· < ·)) (hl : lastBefore xs t = some h) :
+    h < t ∧ ∀ w ∈ xs, h < w → t ≤ w
 ```
 
 === 23.5 Rust Reverse-Watchpoint Indexer and Obligation Lineage Engine (`crates/vesper-chrono`)
@@ -8109,28 +7921,16 @@ fn bench_linear_wal_commit_fastpath() -> PmuSampleWire eff [BenchHarness, Storag
 
 === 24.4 Lean 4 PMU Wrap-Safe Arithmetic and Paired Interleaving Cancellation Proofs (`vesper verify`)
 <ch-23-4>
-Extracting Metronome's 48-bit hardware PMU counter delta reader and paired `A/B` difference estimator via `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Modular 48-Bit Counter Wrap-Around Exactness* (`bv_decide`) and *Additive Common-Mode Cloud-VM Noise Cancellation* (`omega`):
+Lean checks that modular subtraction recovers a modeled 48-bit counter delta when the start value and delta fit in 48 bits. A separate theorem shows that equal additive drift cancels in a paired difference.
 
 ```lean
--- illustrative/MetronomeBenchSafety.lean
--- 1. Exact 48-Bit Hardware PMU Counter Delta Across Wrap-Around (`x86_64 RDPMC` width = 48 bits):
--- Proves via SAT bit-blasting (`bv_decide`) that masked modular subtraction recovers the exact
--- `delta < 2^48` even when the hardware counter wraps past `0xFFFF_FFFF_FFFF` mid-sample!
-theorem rdpmc_48bit_wrap_delta_exact (startRaw delta : BitVec 64)
-    (h_delta_fits : delta < (1#64 <<< 48)) :
-    let mask48 : BitVec 64 := (1#64 <<< 48) - 1#64
-    let endRaw : BitVec 64 := (startRaw + delta) &&& mask48
-    ((endRaw - (startRaw &&& mask48)) &&& mask48) = delta := by
-  bv_decide
+-- lean/MetronomeArithmetic.lean
+theorem width48_modular_delta_exact (start delta : Nat)
+    (hs : start < pmuModulus48) (hd : delta < pmuModulus48) :
+    (((start + delta) % pmuModulus48 + pmuModulus48 - start) % pmuModulus48) = delta
 
--- 2. Paired Interleaving Cancellation (`Tango` quanta `[A + drift, B + drift]`):
--- Any additive host hypervisor/thermal stall `commonDrift` affecting an interleaved `(A, B)` pair
--- cancels identically from the paired speedup difference `(measB - measA)`:
-theorem paired_interleaving_cancels_common_drift (trueA trueB commonDrift : Int) :
-    let measA := trueA + commonDrift
-    let measB := trueB + commonDrift
-    measB - measA = trueB - trueA := by
-  omega
+theorem paired_additive_drift_difference (a b commonDrift : Int) :
+    (b + commonDrift) - (a + commonDrift) = b - a
 ```
 
 === 24.5 Rust Paired A/B Statistical Engine, Stabilizer Offset Generator, and Gate Auditor (`crates/vesper-bench`)
@@ -8525,57 +8325,23 @@ test {
 === 25.4 Lean 4 Symmetry-Quotient Soundness and Elle Cycle-Detection Proofs (`vesper verify`)
 <ch-tempest-4>
 
-The illustrative Lean listing states two local lemmas relevant to the proposed proofs. A symmetry-invariant predicate remains false after a permutation. Any directed path in a graph whose edges strictly increase a rank also increases that rank, ruling out cycles. Reachability through the quotient and correspondence between inferred graph edges and transactional execution require separate arguments.
+The Lean symmetry model maps concrete walks to walks explored from canonical representatives when the transition relation is equivariant. An invariant safety predicate remains false at the final representative. The append-only history model derives dependency edges from a serial witness and rules out a cycle in that graph.
 
 #_compact-listing[
 ```lean
--- illustrative/TempestConsistency.lean
-namespace Vesper.Tempest
-
-/-- Theorem 1 (Symmetry Quotient Safety Completeness): If canonicalization `canon` chooses a
-    group-orbit representative (`act (canonPerm s) s`) for an equivariant step relation and
-    invariant `safe`, any reachable concrete violation maps to a reachable quotient violation. -/
+-- lean/TempestHistory.lean
 theorem symmetry_quotient_preserves_violation
-    {State Perm : Type}
-    (act : Perm → State → State)
-    (canonPerm : State → Perm)
+    {State Perm : Type} (sym : Symmetry State Perm) (step : State → State → Prop)
     (safe : State → Prop)
-    (h_inv : ∀ p s, safe (act p s) ↔ safe s)
-    (s_bad : State)
-    (h_viol : ¬ safe s_bad) :
-    ¬ safe (act (canonPerm s_bad) s_bad) := by
-  intro h_canon_safe
-  exact h_viol ((h_inv (canonPerm s_bad) s_bad).mp h_canon_safe)
+    (equivariant : ∀ p s t, step s t → step (sym.act p s) (sym.act p t))
+    (invariant : ∀ p s, safe (sym.act p s) ↔ safe s)
+    {start finish : State} (walk : Walk step start finish) (violation : ¬ safe finish) :
+    Walk (QuotientStep sym step) (sym.canon start) (sym.canon finish) ∧
+      ¬ safe (sym.canon finish)
 
-/-- A non-empty directed walk `u = path[0] -> ... -> path[k] = v` in an Adya DSG `edge`. -/
-inductive DsgReach (edge : Nat → Nat → Prop) : Nat → Nat → Prop where
-  | single {u v : Nat} : edge u v → DsgReach edge u v
-  | step   {u w v : Nat} : edge u w → DsgReach edge w v → DsgReach edge u v
-
-theorem dsg_reach_strictly_monotone
-    (edge : Nat → Nat → Prop)
-    (rank : Nat → Nat)
-    (h_order : ∀ u v, edge u v → rank u < rank v)
-    {u v : Nat}
-    (h_path : DsgReach edge u v) :
-    rank u < rank v := by
-  induction h_path with
-  | single h_uv => exact h_order _ _ h_uv
-  | step h_uw _ ih => exact Nat.lt_trans (h_order _ _ h_uw) ih
-
-/-- Theorem 2 (Elle DSG Cycle Soundness): Any history admitting a strict topological order
-    consistent with `ww`, `wr`, `rw`, `process`, and `realtime` edges is cycle-free; hence
-    any cycle discovered by `ElleChecker` refutes Strict Serializability. -/
-theorem strict_serializable_implies_acyclic_dsg
-    (edge : Nat → Nat → Prop)
-    (rank : Nat → Nat)
-    (h_order : ∀ u v, edge u v → rank u < rank v)
-    (t : Nat) :
-    ¬ DsgReach edge t t := by
-  intro h_cycle
-  exact Nat.lt_irrefl (rank t) (dsg_reach_strictly_monotone edge rank h_order h_cycle)
-
-end Vesper.Tempest
+theorem strict_serializable_implies_acyclic_dsg {Txn : Type}
+    (history : History Txn) (rank : Txn → Nat) (serial : StrictSerializable history rank)
+    (txn : Txn) : ¬ DsgReach (DsgEdge history) txn txn
 ```
 ]
 
@@ -8731,53 +8497,24 @@ test {
 ```
 ]
 
-==== Illustrative Lean Model and Native Vesper Implementation <sec:tempest-nightmare-impl>
+==== Lean Page-Cache Model and Native Vesper Implementation <sec:tempest-nightmare-impl>
 
-The illustrative Lean listing models an `fsync` failure that clears a page’s dirty bit. In that model, retrying the sync without rewriting the page returns success and eviction restores the old durable value.
+In the Nightmare page-cache model, a failed sync can clear the dirty bit while leaving the durable value unchanged. A retry then reports success for the clean page, and eviction exposes the old durable value. The fenced model requires recovery from the poisoned state and closes the lease after restoring durable bytes.
 
 #_compact-listing[
 ```lean
--- illustrative/TempestConsistency.lean
-namespace Vesper.Tempest.Nightmare
+-- lean/TempestHistory.lean
+theorem fsyncgate_retry_loses_unrewritten_page (old fresh : Nat) (changed : fresh ≠ old) :
+    let page := writePage ⟨old, old, false⟩ fresh
+    let failed := fsyncPage page true
+    failed.2 = .error .eio ∧ (fsyncPage failed.1 false).2 = .ok () ∧
+      (evictCleanOrPowerCut (fsyncPage failed.1 false).1).visible ≠ fresh
 
-structure PageCacheSlot where
-  durable : Nat
-  visible : Nat
-  dirty   : Bool
-  deriving DecidableEq
-
-def writePage (p : PageCacheSlot) (v : Nat) : PageCacheSlot :=
-  { p with visible := v, dirty := true }
-
-/-- Linux `clear_page_dirty_for_io` clears `dirty` BEFORE the block write fails with `EIO`. -/
-def fsyncExt4 (p : PageCacheSlot) (injectEio : Bool) : Except Unit PageCacheSlot :=
-  if !p.dirty then
-    .ok p
-  else if injectEio then
-    .error () -- Returns EIO, but caller state transitions to `dirty = false`!
-  else
-    .ok { p with durable := p.visible, dirty := false }
-
-def fsyncStateAfter (p : PageCacheSlot) (injectEio : Bool) : PageCacheSlot :=
-  if !p.dirty then p
-  else if injectEio then { p with dirty := false }
-  else { p with durable := p.visible, dirty := false }
-
-def evictCleanOrPowerCut (p : PageCacheSlot) : PageCacheSlot :=
-  { durable := p.durable, visible := p.durable, dirty := false }
-
-/-- Theorem 3 (`fsyncgate` False-Success Data Loss): After a failed `fsync` (`EIO`), a naive
-    retry `fsyncExt4 p1 false` reports `.ok`, yet subsequent page eviction or power loss
-    reverts `visible` to the stale `v_old` instead of the written `v_new`. -/
-theorem fsyncgate_retry_loses_unrewritten_page
-    (v_old v_new : Nat)
-    (h_diff : v_new ≠ v_old) :
-    let p0 := writePage { durable := v_old, visible := v_old, dirty := false } v_new
-    let p1 := fsyncStateAfter p0 true
-    fsyncExt4 p1 false = .ok p1 ∧ (evictCleanOrPowerCut p1).visible ≠ v_new := by
-  simp [writePage, fsyncStateAfter, fsyncExt4, evictCleanOrPowerCut, h_diff]
-
-end Vesper.Tempest.Nightmare
+theorem poisoned_lease_recovers_durable_page (page : PageCacheSlot) (injectEio : Bool) :
+    let poisoned := Lease.poisoned page
+    let closed := Lease.closed ⟨page.durable, page.durable, false⟩
+    fencedSync poisoned injectEio = none ∧ closeAfterRecovery poisoned = some closed ∧
+      fencedSync closed injectEio = none ∧ closeAfterRecovery closed = none
 ```
 ]
 
@@ -9073,52 +8810,20 @@ The design proposes additional orchestration for BuildBuddy RBE and native platf
 === 26.5 Lean 4 Capability Non-Amplification and Lease-Reaping Proofs (`vesper verify`)
 <ch-anvil-5>
 
-The illustrative Lean listing isolates two statements. Its published capability function depends only on the production fields. Its lease model maps normal and abort completion to a reaped state. Connecting these definitions to Loom and host process behavior requires separate correspondence proofs.
+The Lean production fold preserves published capabilities when the decoder skips every entry in a test overlay. The Loom extraction check instantiates the skip predicate with its test-table classifier, and the capability extraction check binds the subset predicate to its byte matcher. In the suite model, an observed host exit permits release of the corresponding process or container lease. Successful suite completion leaves both the owned and running sets empty.
 
 #_compact-listing[
 ```lean
--- illustrative/AnvilIntegrationSafety.lean
-namespace Vesper.Anvil
+-- lean/AnvilIntegrationSafety.lean
+theorem dev_sandbox_preserves_published_capabilities {Entry State Caps : Type}
+    (skip : Entry → Bool) (decode : State → Entry → State) (publish : State → Caps)
+    (initial : State) (before overlay after : List Entry)
+    (testOnly : ∀ entry ∈ overlay, skip entry = true) :
+    publish ((before ++ overlay ++ after).foldl (productionStep skip decode) initial) =
+      publish ((before ++ after).foldl (productionStep skip decode) initial)
 
-structure PackageManifest where
-  libDepsCaps  : List Nat
-  devDepsCaps  : List Nat
-  libCeiling   : List Nat
-  testCeiling  : List Nat
-
-/-- Published `Loom.lock` effective capabilities depend strictly on `src/` and `[dependencies]`. -/
-def publishedEffectiveCaps (m : PackageManifest) : List Nat :=
-  m.libDepsCaps.filter (fun c => m.libCeiling.contains c)
-
-/-- Theorem 1 (Zero Test-to-Production Capability Amplification): Adding arbitrary
-    `[dev-dependencies]` or widening `test_capability_ceiling` (`Ffi[StdProcess]`, `Container`)
-    leaves the published `Loom.lock` capability set identically unchanged. -/
-theorem dev_sandbox_preserves_published_capabilities
-    (m : PackageManifest)
-    (extraDevDeps extraTestCaps : List Nat) :
-    publishedEffectiveCaps
-      { m with devDepsCaps := m.devDepsCaps ++ extraDevDeps
-             , testCeiling := m.testCeiling ++ extraTestCaps }
-    = publishedEffectiveCaps m := by
-  rfl
-
-inductive ResourceLifecycle where
-  | running
-  | reapedNormal
-  | reapedOnAbort
-  deriving DecidableEq
-
-def finishLease (aborted : Bool) : ResourceLifecycle :=
-  if aborted then .reapedOnAbort else .reapedNormal
-
-/-- Theorem 2 (Zero Orphan Container or Black-Box Process Leaks): Every execution path
-    consuming a linear `ContainerLease` or `BlackBoxProc` (either via `stop_and_reap` or
-    fissioned `reap` on abort) leaves zero `.running` orphan instances. -/
-theorem linear_lease_leaves_zero_running_orphans (aborted : Bool) :
-    finishLease aborted ≠ .running := by
-  cases aborted <;> decide
-
-end Vesper.Anvil
+theorem linear_lease_leaves_zero_running_orphans (events : List Event) (final : Suite)
+    (finished : finishSuite events = some final) : final.owned = [] ∧ final.running = []
 ```
 ]
 
@@ -9308,24 +9013,17 @@ fn unmap_and_recycle_user_page(
 
 === 27.4 Lean 4 W1C Register Safety and Physical Frame Conservation Proofs (`vesper verify`)
 <ch-24-4>
-In `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]), `vesper verify` proves both hardware bitfield `W1C` non-clobbering (`bv_decide`) and kernel physical page-frame conservation (`total_frames = free_frames + mapped_frames`) across page-table operations:
+The Lean register model preserves every sibling pending bit under a one-hot write-one-to-clear acknowledgement. The frame model conserves the total across free, held, mapped, pending, and DMA locations after each modeled step.
 
 ```lean
--- illustrative/SiliconKernelSafety.lean
--- 1. Bit-exact proof (`bv_decide`) that W1C single-bit clear leaves all 31 sibling pending IRQ bits intact:
-theorem w1c_ack_preserves_concurrent_irqs (hwPending : BitVec 32) :
-    let w1cWrite := (1 : BitVec 32) <<< 0
-    let hwAfter  := hwPending &&& (~~~w1cWrite)
-    ∀ bit : Fin 32, bit.val ≠ 0 -> hwAfter.getLsbD bit.val = hwPending.getLsbD bit.val := by
-  decide
+-- lean/SiliconFrames.lean
+theorem w1c_single_ack {n : Nat} (hw : Fin n → Bool) (k i : Fin n) (h : i ≠ k) :
+    w1cWrite hw (oneHot k) i = hw i
 
--- 2. Kernel Physical Memory Conservation: unmapping + recycling preserves total physical 4K frames:
-theorem unmap_recycle_conserves_phys_frames
-    (mappedBefore freeBefore : Nat) (h_nonempty : mappedBefore ≥ 1) :
-    let mappedAfter := mappedBefore - 1
-    let freeAfter   := freeBefore + 1
-    mappedAfter + freeAfter = mappedBefore + freeBefore := by
-  omega
+theorem step_conserves_total (op : Op) (s : State) :
+    count .free (step op s) + count .held (step op s) + count .mapped (step op s)
+        + count .pending (step op s) + count .dma (step op s)
+      = count .free s + count .held s + count .mapped s + count .pending s + count .dma s
 ```
 
 === 27.5 Rust Static Stack-Depth Analyzer and MMIO Verifier (`crates/vesper-silicon`)
@@ -9567,18 +9265,13 @@ fn drain_syn_drop_alerts(
 
 === 28.4 Lean 4 Firewall Safety Proofs (`vesper verify`)
 <ch-25-4>
-Extracting `mitigate_syn_flood` through `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) allows `bv_decide` and `simp` to prove that established TCP ACK traffic is *never dropped* regardless of per-source rate counters or payload contents:
+In the Lean SYN filter model, a packet that decodes successfully with its TCP ACK flag set passes at every modeled counter state and threshold.
 
 ```lean
--- illustrative/EbpfXdpSafety.lean
--- Proves across all 432-bit Ethernet+IPv4+TCP headers that any packet carrying TCP_FLAG_ACK
--- is guaranteed `XdpAction.pass` (zero false-positive drops on established flows!):
-theorem syn_mitigator_never_drops_ack_packets
-    (hdr : EthIpv4TcpWire) (maps : RefBpfMapState) (thresh : UInt64)
-    (h_ack : (hdr.dataOffsetFlags &&& 0x0010#16) ≠ 0#16) :
-    let (_maps', action) := RefBpfMapState.run maps (mitigateSynFlood (PacketFromHdr hdr) thresh)
-    action = XdpAction.pass := by
-  simp [mitigateSynFlood, h_ack, RefBpfMapState.run]
+-- lean/EbpfFirewall.lean
+theorem syn_mitigator_never_drops_ack_packets (thr : Nat) (c : Counts) (p : List UInt8)
+    (f : Fields) (hf : fields p = some f) (hack : ackSet f.flags = true) :
+    (filter thr c p).1 = .pass
 ```
 
 === 28.5 Rust Pre-Flight Abstract eBPF Verifier (`crates/vesper-ebpf`)
@@ -9775,22 +9468,19 @@ fn unikernel_serverless_worker_loop[Alg: AeadCipher, P: IsaProfile](
 
 === 29.4 Lean 4 EPT Memory Isolation and Snapshot-Fork Nonce Uniqueness Proofs (`vesper verify`)
 <ch-26-4>
-Extracting Aether's KVM Extended Page Table (EPT / Arm Stage-2) slot mapper and VMGENID epoch derivation through `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Zero Cross-VM Host Physical Page Overlap* and *Clone-Safe Nonce Epoch Injectivity*:
+The Lean interval model shows that separated half-open address ranges share no address. In the nonce model, distinct clone indices under one epoch allocator produce distinct nonces when their counters fit in the allocated counter space. The model starts with assigned epochs.
 
 ```lean
--- illustrative/AetherUnikernelSafety.lean
-theorem ept_slots_disjoint_host_phys
-    (hpaA lenA hpaB lenB : Nat)
-    (h_nonemptyA : lenA > 0) (h_nonemptyB : lenB > 0)
-    (h_sep : hpaA + lenA <= hpaB \/ hpaB + lenB <= hpaA) :
-    forall p : Nat, (hpaA <= p /\ p < hpaA + lenA) -> ¬(hpaB <= p /\ p < hpaB + lenB) := by
-  intro p hpA hpB
-  omega
+-- lean/AetherMemory.lean
+theorem separated_no_common_address (aStart aEnd bStart bEnd p : Nat)
+    (sep : aEnd ≤ bStart ∨ bEnd ≤ aStart)
+    (inA : aStart ≤ p ∧ p < aEnd) :
+    ¬ (bStart ≤ p ∧ p < bEnd)
 
-theorem snapshot_fork_vmgenid_separates_epochs
-    (genA genB : BitVec 128) (h_distinct_clones : genA != genB) :
-    AetherSpec.deriveForkKeyEpoch genA != AetherSpec.deriveForkKeyEpoch genB := by
-  exact AetherSpec.hkdf_vmgenid_injective genA genB h_distinct_clones
+theorem fork_clones_nonce_disjoint (start i j cᵢ cⱼ : Nat) (ne : i ≠ j)
+    (hᵢ : cᵢ < counterSpace) (hⱼ : cⱼ < counterSpace) :
+    nonce (start + i) cᵢ ≠ nonce (start + j) cⱼ :=
+  distinct_epochs_distinct_nonces _ _ _ _ hᵢ hⱼ (by omega)
 ```
 
 === 29.5 Rust KVM EPT Slot Verifier and CAS UFFD Page Resolver (`crates/vesper-aether`)
@@ -9890,7 +9580,7 @@ pub fn classify_uffd_snapshot_fault(
 
 + *Unauthenticated Plaintext Quarantine and Post-Quantum Hybrid KEM:* Decryption in Vault follows the cryptographic Doom Principle by construction: `open_in_place` consumes a `linear struct CiphertextFrame` and returns `Result[VerifiedPlaintext, AuthError]`, zeroizing the buffer in place on Poly1305 or GHASH tag mismatch before returning `Err` so unauthenticated plaintext is never addressable. Key establishment ships zero-allocation hybrid post-quantum *X25519MLKEM768* (#link("https://www.rfc-editor.org/info/rfc10024/")[RFC 10024]; FIPS 203 ML-KEM-768 paired with X25519) using Vesper Vector `eff [Isa[P]]` polynomial NTT acceleration without `unsafe`.
 
-+ *HACL\*-Grade Lean 4 Equivalence and Leakage Proofs (`vesper verify`):* `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) extracts Vault primitives directly into Lean 4 `BitVec` definitions, proving functional equivalence against mathematical specifications (`bv_decide`) alongside trace-equivalence theorems guaranteeing branch and memory-address independence from secret inputs.
++ *Lean tag comparison and leakage proofs:* The hand-written Vault model checks 128-bit tag comparison against bit-vector equality and proves trace independence for well-typed programs on a modeled register machine.
 
 === 30.2 Secret Scalars, Hardware `DIT` `ConstTime` Scope, and Fenced Zeroization
 <ch-27-2>
@@ -10022,22 +9712,16 @@ fn open_authenticated_frame[Alg: AeadCipher, P: IsaProfile](
 
 === 30.4 Lean 4 Constant-Time Leakage and Functional Proofs (`vesper verify`)
 <ch-27-4>
-In `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]), Vault kernels verify both *Bit-Exact Cryptographic Soundness* and *Instruction/Address Trace Non-Interference* (proving that execution control-flow and memory addresses `LeakageTrace` depend solely on public buffer lengths, never on secret keys or tags):
+Lean proves that the modeled branchless tag check returns equality and that its register-machine program emits identical leakage traces from low-equivalent states. The trace model covers program counters and memory addresses and leaves physical timing to the stated hardware assumptions.
 
 ```lean
--- illustrative/VaultConstantTimeSafety.lean
--- 1. SAT bit-blasting (`bv_decide`) proves branchless 128-bit tag verification is exact across all 2^256 inputs:
+-- lean/VaultConstantTime.lean
 theorem verify_tag_16_ct_sound (expected computed : BitVec 128) :
-    VaultSpec.verifyTag16Ct expected computed = decide (expected = computed) := by
-  bv_decide
+    verifyTag16Ct expected computed = decide (expected = computed)
 
--- 2. Constant-time trace independence: secret keys `k1`, `k2` produce identical PC & memory-address traces!
-theorem chacha20_seal_constant_time_trace
-    (k1 k2 : BitVec 256) (nonce : BitVec 96) (plain1 plain2 : ByteArray)
-    (h_len : plain1.size = plain2.size) :
-    LeakageTrace (VaultSpec.chacha20Blocks k1 nonce plain1) =
-    LeakageTrace (VaultSpec.chacha20Blocks k2 nonce plain2) := by
-  simp [VaultSpec.chacha20Blocks, LeakageTrace, h_len]
+theorem tagKernel_ct (fuel : Nat) (s₁ s₂ : State) (h : LowEq tagΓ s₁ s₂) :
+    LeakageTrace tagKernel fuel 0 s₁ = LeakageTrace tagKernel fuel 0 s₂ :=
+  trace_independent tagΓ tagKernel tagKernel_wellTyped fuel 0 s₁ s₂ h
 ```
 
 === 30.5 Rust Cranelift Constant-Time SSA Taint Verifier (`crates/vesper-vault`)
@@ -10289,35 +9973,29 @@ fn process_attested_enclave_req[Alg: AeadCipher, P: IsaProfile](
 
 === 31.4 Lean 4 Post-Snapshot TOCTOU Immunity and Supply-Chain Quote Proofs (`vesper verify`)
 <ch-28-4>
-`vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) extracts enclave ingress pipelines and RA-TLS relying-party verifiers into Lean 4, mechanically proving that arbitrary hypervisor mutations to shared memory after `snapshot_from_host_bounce` cannot influence enclave state or control flow:
+The Lean ingress model gives equal results when the two host timelines agree on the length and bytes read at the snapshot instant. The policy theorem applies to accepted claims and checks the expected architecture, measurements, TCB floor, Loom lock, Lean artifact identity, and binding.
 
 ```lean
--- illustrative/AegisEnclaveSafety.lean
--- 1. Post-Snapshot TOCTOU Immunity: if two adversarial host timelines agree at snapshot instant `t0`,
--- arbitrary hypervisor shared-RAM mutations at `t > t0` have zero effect on enclave output!
-theorem snapshot_blocks_hypervisor_toctou
-    (hostMem1 hostMem2 : Nat -> ByteArray) (t0 : Nat) (len : UInt32)
-    (h_agree_at_t0 : hostMem1 t0 = hostMem2 t0) :
-    EnclaveSpec.evalAfterSnapshot (hostMem1 t0) len =
-    EnclaveSpec.evalAfterSnapshot (hostMem2 t0) len := by
-  rw [h_agree_at_t0]
+-- lean/AegisToctou.lean
+theorem snapshot_blocks_hypervisor_toctou {α : Type} (cap : Nat)
+    (auth : List UInt8 → Option (List UInt8)) (eval : List UInt8 → α)
+    (h1 h2 : HostTimeline) (l1 l2 : HostLength) (t0 : Nat)
+    (hlen : l1 t0 = l2 t0)
+    (hagree : ∀ i, i < l1 t0 → h1 t0 i = h2 t0 i) :
+    ingress cap auth eval h1 l1 t0 = ingress cap auth eval h2 l2 t0
 
--- 2. Relying-Party Quote Soundness: accepted quotes guarantee debug=off, TCB floor, Loom lock, & Lean proof!
-theorem verify_quote_enforces_supply_chain_and_tcb
-    (claims : AegisAttestationClaims) (pol : RelyingPartyPolicy)
-    (h_ok : AegisVerifier.checkPolicy claims pol = .ok ()) :
-    claims.debugDisabled = true ∧
-    claims.tcbSvn ≥ pol.minTcbSvn ∧
-    claims.loomLockBlake3 = pol.expectedLoomBlake3 ∧
-    claims.oleanSpecMif = pol.expectedOleanMif := by
-  simp [AegisVerifier.checkPolicy] at h_ok
-  exact h_ok
+theorem verify_quote_enforces_supply_chain_and_tcb (c : Claims) (p : Policy) (e : Nat)
+    (h : checkPolicy c p e = .ok ()) :
+    c.arch ∈ p.allowedArchs ∧ c.debugDisabled = true ∧ c.tcbSvn ≥ p.floor c.arch ∧
+      (c.arch, c.mr) ∈ p.allowedMeasurements ∧ c.loom = p.loom ∧ c.olean = p.olean ∧
+      c.binding = e
 ```
 
 === 31.5 Rust Remote-Attestation Policy Verifier and GPA Page-Acceptance Tracker (`crates/vesper-aegis`)
 <ch-28-5>
 `crates/vesper-aegis` implements the cross-architecture RA-TLS attestation policy verifier (enforcing TCB SVN floors, non-debug mode, `Loom.lock` Merkle hashes, and `.olean` theorem fingerprints) alongside the Guest Physical Address (`GPA`) acceptance tracker preventing hypervisor page-replay/double-accept attacks:
 
+#_compact-listing[
 ```rust
 // crates/vesper-aegis/src/lib.rs
 use rustc_hash::FxHashSet;
@@ -10430,7 +10108,7 @@ impl GpaAcceptanceTracker {
     }
 }
 ```
-
+]
 
 = Part VI. Serialization, Parsing, Telemetry, Networking, Storage, and Streaming
 <part-6>
@@ -10595,18 +10273,12 @@ fn ingest_ndjson_to_tiles[P: IsaProfile, r: Region](
 }
 ```
 
-In `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]), both Stage 1 bitwise escape masks and `@derive(..., VerifiedCodec)` roundtrip properties are verified mechanically in Lean 4:
+Lean checks that encoding and then decoding a valid `TelemetryPoint` in the JSON object model returns the original point. The separate Stage 1 escape-mask proof in `crates/vesper-serde/lean/SimdJsonEscape.lean` still uses Lean’s native bit-vector decision procedure.
 
 ```lean
--- illustrative/SimdJsonProofs.lean
-theorem odd_backslash_simd_eq_scalar (bsBits : BitVec 64) (carryIn : BitVec 1) :
-    SimdJson.computeEscapedMask bsBits carryIn =
-    ScalarJsonSpec.escapedPositions64 bsBits carryIn := by
-  bv_decide
-
+-- lean/SimdJsonRoundtrip.lean
 theorem telemetry_point_json_roundtrip (pt : TelemetryPoint) :
-    JsonSpec.decodeTelemetryPoint (JsonSpec.encodeTelemetryPoint pt) = .ok pt := by
-  simp [JsonSpec.encodeTelemetryPoint, JsonSpec.decodeTelemetryPoint]
+    decodeTelemetryPoint (encodeTelemetryPoint pt) = .ok pt
 ```
 
 === 32.6 Rust Host Implementation (`crates/vesper-serde`)
@@ -10823,33 +10495,30 @@ fn validate_and_sum_arrow_ipc_i64[P: IsaProfile](
 
 === 33.4 Lean 4 Mutual-Inverse Roundtrip and Non-Malleability Proofs (`vesper verify`)
 <ch-30-4>
-Extracting `@wire_grammar(canonical = true)` parsers and serializers through `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Roundtrip Correctness* and *Strong Non-Malleability* (proving that canonical serialization is injective and rejects overlong varint encodings):
+The Lean model derives uniqueness of accepted encodings from serializer-after-parser identity. Its two-byte LEB128 theorem gives a lower bound of 128 for the decoded value when the terminating byte is nonzero.
 
 ```lean
--- illustrative/GrammarNonMalleability.lean
--- 1. Strong Non-Malleability from Serializer-After-Parser Identity:
--- If `serialize(parse(b)) = b` holds on all accepted inputs, two distinct wire encodings
--- `b1 != b2` can NEVER parse to the same logical message `v` (blocks signature malleability!):
+-- lean/GrammarNonMalleability.lean
 theorem canonical_roundtrip_implies_non_malleable
     {Msg : Type}
-    (parse : ByteArray -> Option Msg)
-    (serialize : Msg -> ByteArray)
-    (h_ser_parse : forall b v, parse b = some v -> serialize v = b)
+    (parse : ByteArray → Option Msg)
+    (serialize : Msg → ByteArray)
+    (h_ser_parse : ∀ b v, parse b = some v → serialize v = b)
     (b1 b2 : ByteArray) (v : Msg)
     (hp1 : parse b1 = some v) (hp2 : parse b2 = some v) :
     b1 = b2 := by
   have h1 : serialize v = b1 := h_ser_parse b1 v hp1
   have h2 : serialize v = b2 := h_ser_parse b2 v hp2
-  rw [<-h1, <-h2]
+  rw [← h1, ← h2]
 
--- 2. Canonical 2-Byte Varint Lower-Bound Guard: values `< 128` MUST use 1 byte, rejecting `0x80..0xFF 0x00`:
-theorem canonical_leb128_2byte_rejects_overlong (b0 b1 : BitVec 8)
-    (h_cont : (b0 &&& 0x80#8) != 0#8)
-    (h_last : (b1 &&& 0x80#8) = 0#8)
-    (h_minimal : b1 != 0#8) :
-    let decoded : BitVec 16 := (b0.zeroExtend 16 &&& 0x7F#16) ||| ((b1.zeroExtend 16) <<< 7)
-    decoded >= 128#16 := by
-  bv_decide
+theorem canonical_leb128_2byte_rejects_overlong
+    (b0 b1 : Nat)
+    (_h_cont : 128 ≤ b0) (_h_b0_u8 : b0 < 256)
+    (_h_last : b1 < 128)
+    (h_minimal : b1 ≠ 0) :
+    let decoded := (b0 - 128) + b1 * 128
+    decoded ≥ 128 := by
+  omega
 ```
 
 === 33.5 Rust Canonical Non-Malleable LEB128 Decoder and Arrow Buffer Verifier (`crates/vesper-grammar`)
@@ -11084,15 +10753,13 @@ pub model RedactedTokenTelemetry: Telemetrable for Secret[BearerToken] {
 }
 ```
 
-In `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]), `vesper verify` extracts instrumented handlers and proves both *Exact Span Conservation* and *Secret Non-Interference* (changing a secret `BearerToken` input never alters any byte of the emitted `TraceOp` stream):
+Lean checks that span batches related by the model’s public-equivalence relation generate equal encoded streams from the same initial dictionary and capacity. The relation includes equality of any fingerprints the policy deliberately exports.
 
 ```lean
--- illustrative/BeaconPrivacySafety.lean
-theorem ingest_telemetry_secret_noninterference
-    (tok1 tok2 : Secret BearerToken) (req : PublicReqMeta) (st : RefBrokerState) :
-    EmittedTraceOps (runInstrumented st tok1 req) =
-    EmittedTraceOps (runInstrumented st tok2 req) := by
-  rfl
+-- lean/BeaconRedaction.lean
+theorem stream_noninterference (fp : String → Nat) (cap : Nat) (d : List String)
+    (xs ys : List (List Span)) (h : Pairwise2 (batchLow fp) xs ys) :
+    encodeStream fp cap d xs = encodeStream fp cap d ys
 ```
 
 === 34.5 Rust Host Implementation (`crates/vesper-beacon`)
@@ -11319,25 +10986,26 @@ fn poll_and_step_quic_rx_one[Alg: AeadCipher, P: IsaProfile](
 
 === 35.4 Lean 4 UMEM Frame Conservation and BBRv3 Pacing Proofs (`vesper verify`)
 <ch-32-4>
-Extracting Warp's `AF_XDP` ring state machine, RFC 9000 packet-number decoder, and BBRv3 EDT scheduler through vesper-verify-lean (#link(<ch-8>)[Chapter 9]) discharges both Total UMEM Pool Conservation (across Fill, Rx, Tx, and Retransmit queues) and Monotonic Hardware EDT Pacing:
+The Lean UMEM model preserves the frame total across a successful receive step. The pacing model bounds the launch time and the next schedule position for in-range inputs, including when adding the delay saturates.
 
 ```lean
--- illustrative/WarpQuicSafety.lean
--- 1. UMEM Pool Conservation: harvesting from RX and either recycling to Fill or parking in TX
--- preserves exact total 4 KiB Domain-1 UMEM frame count (zero NIC descriptor starvation!):
-theorem umem_step_conserves_total_frames
-    (fillCnt rxCnt txParkedCnt : Nat) (h_rx_nonempty : rxCnt ≥ 1) (sendReply : Bool) :
-    let (fill', rx', tx') :=
-      if sendReply then (fillCnt, rxCnt - 1, txParkedCnt + 1)
-      else (fillCnt + 1, rxCnt - 1, txParkedCnt)
-    fill' + rx' + tx' = fillCnt + rxCnt + txParkedCnt := by
-  cases sendReply <;> simp <;> omega
--- 2. Hardware EDT Pacing Monotonicity: BBRv3 `max(nowNs, prevEdtNs) +serializationDelay` never regresses:
-theorem bbrv3_edt_launch_monotonic
-    (nowNs prevEdtNs pacingDelayNs : Nat) :
-    let nextEdt := Nat.max nowNs prevEdtNs + pacingDelayNs
-    prevEdtNs ≤ nextEdt ∧ nowNs ≤ nextEdt := by
-  omega
+-- lean/WarpUmem.lean
+theorem umem_step_conserves_total_frames {c c' : Census} {o : RxOutcome}
+    (h : quicStep c o = some c') :
+    c'.fill + c'.rx + c'.tx = c.fill + c.rx + c.tx ∧ c'.appRx = c.appRx ∧ c'.appTx = c.appTx ∧
+      c'.total = c.total
+```
+
+```lean
+-- lean/WarpBbr.lean
+theorem bbrv3_edt_launch_monotonic (prev now delay : Nat)
+    (hprev : prev ≤ U64MAX) (hnow : now ≤ U64MAX) :
+    now ≤ (edtStep prev now delay).1 ∧
+    prev ≤ (edtStep prev now delay).1 ∧
+    (edtStep prev now delay).1 ≤ (edtStep prev now delay).2 ∧
+    prev ≤ (edtStep prev now delay).2 ∧
+    (edtStep prev now delay).1 ≤ U64MAX ∧
+    (edtStep prev now delay).2 ≤ U64MAX
 ```
 
 === 35.5 Rust RFC 9000 Packet-Number Decoder, BBRv3 Pacer, and UMEM Ring Verifier (`crates/vesper-warp`)
@@ -11610,18 +11278,36 @@ fn serve_shard(
 
 === 36.5 Lean 4 Policy Proofs (`vesper verify`) and `SimPulse` Chaos Testing
 <ch-33-5>
-Because `ingest_event` uses second-class `inout` projections and lexical effects instead of `Pin`-wrapped coroutines and `Arc` pointers, `vesper verify` (#link(<ch-8>)[Chapter 9]) extracts it directly into a pure Lean 4 `EffM` definition. Proving a _Paralegal_-class global authorization policy—that no `TenantDbOp.appendEvent` operation ever executes for an `org_id` without a matching `OrgWriteGrant` issued by `Auth`—closes in three lines:
+In the Lean model, every append in the ingest trace carries a write grant for the requested organization, assuming the authorization oracle returns grants only for the organization it was asked about.
 
 ```lean
--- illustrative/PrismAuthSafety.lean
+-- lean/PrismAuthSafety.lean
 theorem ingest_event_never_writes_unauthorized_org
-    (authOracle : UInt64 -> Option OrgWriteGrant)
-    (h_sound : ∀ org g, authOracle org = some g -> g.orgId = org)
-    (org : UInt64) (req : HttpRequestView) (shard : WorkerShardProj) (cfg : PrismConfig) :
+    (authOracle : UInt64 → Option OrgWriteGrant)
+    (h_sound : ∀ org g, authOracle org = some g → g.orgId = org)
+    (org : UInt64) (req : HttpRequestView)
+    (shard : WorkerShardProj) (cfg : PrismConfig) :
     ∀ op ∈ TraceOf (runWithAuth authOracle (ingestEvent org req shard cfg)),
-      ∀ g topic bytes, op = TenantDbOp.appendEvent g topic bytes -> g.orgId = org := by
-  simp [ingestEvent, runWithAuth, TraceOf]
-  aesop
+      ∀ g topic bytes, op = TenantDbOp.appendEvent g topic bytes → g.orgId = org := by
+  intro op hop g topic bytes heq
+  cases hauth : authOracle org with
+  | none =>
+      rw [trace_ingest_none authOracle org req shard cfg hauth] at hop
+      simp only [List.mem_singleton] at hop
+      rcases hop with rfl
+      cases heq
+  | some g' =>
+      rw [trace_ingest_some authOracle org req shard cfg hauth] at hop
+      by_cases hlen : req.payload.length ≤ cfg.maxPayloadBytes
+      · rw [ite_eq_left hlen] at hop
+        simp only [List.mem_singleton] at hop
+        rcases hop with rfl
+        cases heq
+        exact h_sound org _ hauth
+      · rw [ite_eq_right hlen] at hop
+        simp only [List.mem_singleton] at hop
+        rcases hop with rfl
+        cases heq
 ```
 
 For end-to-end systems resilience and production observability:
@@ -11858,24 +11544,20 @@ fn commit_quorum_batch(
 
 === 37.4 Lean 4 Deadlock-Freedom and Quorum Intersection Proofs (`vesper verify`)
 <ch-34-4>
-Extracting `@choreography` projections and quorum rules via `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) mechanically proves both *Session Duality / Deadlock Freedom* and *Raft Single-Leader Election Safety* across arbitrary cluster sizes:
+Lean checks that the projected leader and follower sessions for the modeled replication slot are dual. The election model gives one ballot per voter for a term and proves that any two candidates with majorities in that ballot vector are the same candidate.
 
 ```lean
--- illustrative/ChorusConsensusSafety.lean
--- 1. Projected Leader & Follower session types are exact duals (zero deadlocks or orphan messages):
+-- lean/ChorusQuorum/SessionDuality.lean
 theorem raft_replicate_slot_session_dual :
-    SessionDual (projectRole .leader raftReplicateSlotChor)
-                (projectRole .follower raftReplicateSlotChor) = true := by
-  decide
+    SessionDual (projectRole leader raftReplicateSlotChor)
+                (projectRole follower raftReplicateSlotChor) = true
+```
 
--- 2. Quorum Intersection implies at most one leader can be elected in any term `t`:
-theorem raft_election_single_leader_per_term
-    (clusterNodes : Nat) (votesA votesB overlap : Nat)
-    (h_majA : 2 * votesA > clusterNodes)
-    (h_majB : 2 * votesB > clusterNodes)
-    (h_incl : votesA + votesB ≤ clusterNodes + overlap) :
-    overlap ≥ 1 := by
-  omega
+```lean
+-- lean/ChorusQuorum.lean
+theorem election_safety (bs : Ballots) (c₁ c₂ : Nat)
+    (h₁ : 2 * count (votesFor c₁ bs) > bs.length)
+    (h₂ : 2 * count (votesFor c₂ bs) > bs.length) : c₁ = c₂
 ```
 
 === 37.5 Rust Endpoint Projection and Mergeability Verifier (`crates/vesper-chorus`)
@@ -12180,25 +11862,17 @@ fn fetch_org_revenue[P: IsaProfile](
 
 === 38.4 Lean 4 Pin-Conservation and Multi-Tenant Isolation Proofs (`vesper verify`)
 <ch-35-4>
-Extracting `scan_high_value_orders` and `@sql` query plans through `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Buffer-Pool Frame Conservation* (zero leaked pins even on corrupt-page CRC errors) and *Row-Level Tenant Isolation*:
+Lean checks that the modeled scan restores the buffer pool on success and on a CRC error. The order-selection model characterizes exactly which input rows it materializes by tenant and minimum value.
 
 ```lean
--- illustrative/QuarrySafety.lean
--- 1. Pin Conservation: net pinned frames in `RefBufferPool` is invariant across all Ok and Err paths!
-theorem scan_orders_conserves_page_pins
-    (pool : RefBufferPool) (org : UInt64) (minCents : Int64) (pages : Array UInt64)
-    (tiles : Array TenantOrderSummary) :
-    let (pool', _res) := RefBufferPool.run pool (scanHighValueOrders org minCents pages tiles)
-    pool'.pinnedFrameCount = pool.pinnedFrameCount := by
-  simp [scanHighValueOrders, RefBufferPool.run]
+-- lean/QuarryWal.lean
+theorem scan_conserves_page_pins (min : Nat) (P : Pool) (pages frames acc : List Nat) :
+    (scan min P pages acc).1.pinnedFrameCount frames = P.pinnedFrameCount frames
 
--- 2. Strict Tenant Confinement: every materialized row in `out_tiles` belongs to `target_org`!
 theorem fetch_org_revenue_tenant_isolated
-    (db : CanonicalRelationOrders) (targetOrg : UInt64) (minCents : Int64) :
-    ∀ row ∈ MaterializedRows (evalQuarryPlan db targetOrg minCents),
-      row.orgId = targetOrg ∧ row.totalCents ≥ minCents := by
-  simp [evalQuarryPlan, MaterializedRows]
-  aesop
+    (rows : List OrderRow) (targetOrg : Nat) (minCents : Int) (row : OrderRow) :
+    row ∈ materializeOrders rows targetOrg minCents ↔
+      row ∈ rows ∧ row.orgId = targetOrg ∧ minCents ≤ row.totalCents
 ```
 
 === 38.5 Rust Hermetic SQL Catalog and Relational Optimizer Core (`crates/vesper-quarry`)
@@ -12521,30 +12195,14 @@ fn step_incremental_exposure_view[P: IsaProfile](
 
 === 39.4 Lean 4 DBSP Incremental Exactness and Watermark Monotonicity Proofs (`vesper verify`)
 <ch-36-4>
-`vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) models Z-Sets as finitely supported abelian group homomorphisms (`Tuple -> Int`) and mechanically proves both the fundamental *DBSP Bilinear Join Differentiation Identity* over signed `Int` Z-Set weights and *Strict Watermark Non-Regression*:
+Lean checks the three-term incremental join identity over signed multiplicities and the cancellation of a retraction against its matching insertion.
 
 ```lean
--- illustrative/FluxDbspSafety.lean
--- 1. DBSP Bilinear Join Exactness: for any Z-Set multiplicities `a, b : Int` and streaming deltas `da, db`,
--- applying the 3-term incremental join delta to `a * b` yields the exact updated batch join `(a + da) * (b + db)`:
-theorem dbsp_bilinear_join_weight_exact (a b da db : Int) :
-    let prevJoin := a * b
-    let incDelta := da * b + a * db + da * db
-    prevJoin + incDelta = (a + da) * (b + db) := by
-  have h_expand : (a + da) * (b + db) = a * b + (da * b + a * db + da * db) := by
-    simp [Int.add_mul, Int.mul_add, Int.add_assoc, Int.add_left_comm, Int.add_comm]
-  omega
+-- lean/FluxDbsp.lean
+theorem bilinear_join_exact (a b da db : Int) :
+    a * b + (da * b + a * db + da * db) = (a + da) * (b + db)
 
--- 2. Z-Set Retraction Cancellation: inserting (+w) then retracting (-w) consolidates to multiplicity 0:
-theorem zset_retraction_cancels_cleanly (w : Int) :
-    w + (-w) = 0 := by
-  omega
-
--- 3. Frontier Monotonicity: chained `advanceWatermark` transitions never regress event-time bounds:
-theorem frontier_chain_monotonic (t0 t1 t2 : Int)
-    (h01 : t0 ≤ t1) (h12 : t1 ≤ t2) :
-    t0 ≤ t2 := by
-  omega
+theorem retraction_cancels (w : Int) : w + (-w) = 0
 ```
 
 === 39.5 Rust Z-Set Consolidation Engine and DBSP Circuit Differentiator (`crates/vesper-flux`)
@@ -12882,20 +12540,35 @@ sys library SwiftUiHost (swift_package = "AuraSwiftHost ^1.0.0") {
 === 40.6 Headless SimAura Testing, Lean 4 WCAG Proofs, and Rust Core (`crates/vesper-aura`)
 <ch-37-6>
 - *Deterministic Headless UI Simulation (`vesper test --sim-ui`):* Implements `UiBackend` over an in-memory semantic widget and AccessKit tree paired with `SimPulse` (#link(<ch-14>)[Chapter 15]), testing multi-window keyboard navigation, async network races, and `CloseDecision` crash-consistency in milliseconds without a display server.
-- *Compile-Time WCAG Accessibility and Protocol Proofs (`vesper verify`):* Because `app_view` and `app_update` are pure functions over value projections, `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) extracts them into Lean 4 to prove WCAG 4.1.2 accessible-label completeness and transactional close safety:
+- *Accessible labels and transactional close:* Lean checks that each modeled interactive control has a nonempty accessible label and that a successful modeled close commits an unsaved bookmark transaction.
 
 ```lean
--- illustrative/InspectorUiSpecs.lean
+-- lean/InspectorUiSpecs.lean
 theorem appView_all_controls_accessible (s : InspectorApp) :
-    ∀ ctrl ∈ InteractiveControls (appView s), ctrl.accessibleLabel.isEmpty = false := by
-  simp [appView, InteractiveControls]
+    ∀ ctrl ∈ InteractiveControls (appView s),
+      ctrl.accessibleLabel.isEmpty = false := by
+  intro ctrl hmem
+  cases htx : s.unsavedBookmarkTx with
+  | none =>
+      simp [appView, htx, InteractiveControls] at hmem
+      rcases hmem with rfl | rfl <;> rfl
+  | some _ =>
+      simp [appView, htx, InteractiveControls] at hmem
+      rcases hmem with rfl | rfl | rfl <;> rfl
 
 theorem close_never_drops_uncommitted_txn
     (s : InspectorApp) (d : CloseDecision) (st : RefStorageModel) :
-    s.unsavedBookmarkTx.isSome ->
-    let (st', res) := RefStorageModel.run st (appUpdate s (.requestClose d))
-    res.isOk -> st'.committedCount = st.committedCount + 1 := by
-  cases h : s.unsavedBookmarkTx <;> simp [appUpdate, h, WriteTxn.commit, RefStorageModel.run]
+    s.unsavedBookmarkTx.isSome = true →
+    (RefStorageModel.run st (appUpdate s (.requestClose d))).2.isOk = true →
+    (RefStorageModel.run st (appUpdate s (.requestClose d))).1.committedCount =
+      st.committedCount + 1 := by
+  intro hsome hok
+  cases htx : s.unsavedBookmarkTx with
+  | none =>
+      simp [htx] at hsome
+  | some _ =>
+      cases d <;>
+        simp [appUpdate, htx, RefStorageModel.run, WriteTxn.commit, CloseResult.isOk] at hok ⊢
 ```
 
 `crates/vesper-aura` provides the cross-platform topology encoder and SwiftUI/WinUI/GTK slot table in the Rust host workspace:
@@ -13431,10 +13104,10 @@ fn step_and_render_portable[B: GpuBackend, P: IsaProfile](
 }
 ```
 
-In `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]), `decide` mechanically proves that lowering any render-graph configuration across DirectX 12 Enhanced/Fence Barriers, Vulkan 1.4 `Synchronization2` plus split `VkEvent` handles, and Metal 4 stage-to-stage barriers preserves 100 percent of Read-After-Write and Write-After-Write happens-before edges required by `[T-CallProj]`:
+Lean checks that the DirectX 12, Vulkan 1.4, and Metal 4 barrier lowerings preserve the required happens-before edges for every render-graph configuration represented in the model.
 
 ```lean
--- illustrative/IgnisTriBackendEquiv.lean
+-- lean/IgnisTriBackendEquiv.lean
 theorem tri_backend_barriers_preserve_hazards (cfg : RenderFeatureFlags) :
     let dag := compileIgnisRenderGraph cfg
     HappensBeforeSound dag (lowerBarriers .d3d12 dag) ∧
@@ -13695,22 +13368,22 @@ fn step_physics_world_deterministic[P: IsaProfile](
 
 === 42.4 Lean 4 Graph-Coloring Disjointness and Morton Z-Order Proofs (`vesper verify`)
 <ch-39-4>
-Extracting Kinetic's greedy constraint graph colorer and 3D Morton Z-order spatial encoder through `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Same-Color Body Non-Aliasing* (guaranteeing parallel SIMD scatter writes never race on a shared rigid body) and *Bit-Exact 10-Bit 3D Morton Interleaving*:
+The Lean greedy coloring model assigns different colors to distinct constraints that share a body. Its 10-bit Morton encoding is injective on triples of in-range coordinates.
 
 ```lean
--- illustrative/KineticPhysicsSafety.lean
-theorem same_color_constraints_disjoint_bodies
-    (b1a b1b b2a b2b col1 col2 : Nat)
-    (h_same_col : col1 = col2)
-    (h_valid : col1 = col2 -> (b1a != b2a /\ b1a != b2b /\ b1b != b2a /\ b1b != b2b)) :
-    b1a != b2a /\ b1a != b2b /\ b1b != b2a /\ b1b != b2b := by
-  exact h_valid h_same_col
+-- lean/KineticColoring.lean
+theorem same_color_constraints_disjoint_bodies (cs : List Constraint)
+    (i j : Nat) (hij : i < j) (hj : j < (colorAll cs).length)
+    (hcol : ((colorAll cs)[i]'(Nat.lt_trans hij hj)).2 = ((colorAll cs)[j]'hj).2) :
+    Disjoint ((colorAll cs)[i]'(Nat.lt_trans hij hj)).1 ((colorAll cs)[j]'hj).1 :=
+  (List.pairwise_iff_getElem.mp (colorAll_pairwise_disjoint cs) i j
+    (Nat.lt_trans hij hj) hj hij) hcol
 
-theorem morton_expand_10bit_injective (x y : BitVec 32)
-    (hx : x < 1024#32) (hy : y < 1024#32)
-    (h_eq : KineticSpec.expandBits10 x = KineticSpec.expandBits10 y) :
-    x = y := by
-  bv_decide
+theorem morton_10bit_injective (x y z x' y' z' : Nat)
+    (hx : x < 1024) (hy : y < 1024) (hz : z < 1024)
+    (hx' : x' < 1024) (hy' : y' < 1024) (hz' : z' < 1024)
+    (h : interleave 10 x y z = interleave 10 x' y' z') :
+    x = x' ∧ y = y' ∧ z = z'
 ```
 
 === 42.5 Rust DetFloat IR Verifier, 3D Morton Encoder, and Constraint Graph Colorer (`crates/vesper-kinetic`)
@@ -13919,25 +13592,20 @@ fn process_realtime_quantum[P: IsaProfile](
 
 === 43.4 Lean 4 Wait-Free SPSC Ring Safety and Delay-Compensation Proofs (`vesper verify`)
 <ch-40-4>
-Extracting Resonance's wait-free SPSC ring index arithmetic, actuator saturators, and automatic *Plugin Delay Compensation (`PDC`)* graph compiler via `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Zero Buffer Overrun / Underrun* and *Exact Phase Alignment* across parallel DSP/control paths:
+The Lean ring model relates readable and writable capacity under its position invariant. In the delay-compensation model, paths between the same endpoints have equal latency when the graph satisfies the compensation condition.
 
 ```lean
--- illustrative/ResonanceRealtimeSafety.lean
--- 1. Wait-Free SPSC Ring Invariant: available readable slots never exceed ring capacity cap:
+-- lean/ResonanceSpsc.lean
 theorem spsc_ring_occupancy_bounded
     (cap writePos readPos : Nat)
-    (h_order : readPos ≤ writePos)
-    (h_full  : writePos - readPos ≤ cap) :
+    (_h_order : readPos ≤ writePos)
+    (h_full : writePos - readPos ≤ cap) :
     let readable := writePos - readPos
     let writable := cap - readable
-    readable + writable = cap ∧ readable ≤ cap := by
-  omega
+    readable + writable = cap ∧ readable ≤ cap
 
--- 2. Automatic PDC Phase Alignment: inserting maxLat - branchLat delay equalizes all DAG paths!
-theorem pdc_equalizes_parallel_branch_latency
-    (branchLat maxLat : Nat) (h_le : branchLat ≤ maxLat) :
-    branchLat + (maxLat - branchLat) = maxLat := by
-  omega
+theorem pdc_paths_equal {d : Dag} (h : Compensated d) {s t k₁ k₂ : Nat}
+    (p₁ : Path d s t k₁) (p₂ : Path d s t k₂) : k₁ = k₂
 ```
 
 === 43.5 Rust Non-Blocking Effect Verifier and Automatic PDC Graph Compiler (`crates/vesper-resonance`)
@@ -14207,24 +13875,19 @@ fn stream_completion_tokens[P: IsaProfile](
 
 === 44.4 Lean 4 KV-Page Conservation and Contraction Proofs (`vesper verify`)
 <ch-41-4>
-Extracting `stream_completion_tokens` and `forward_gqa_layer` via `vesper-verify-lean` (#link(<ch-8>)[Chapter 9]) discharges both *Zero Leaked KV-Cache Blocks* across client disconnects/OOMs and *Grouped-Query Head Mapping Bounds*:
+The Lean pool model preserves the total number of pages and leaves the request with no held pages after modeled stream completion, assuming its sequence ID holds no pages initially. The grouped-query attention model checks the head mapping under its divisibility and index bounds.
 
 ```lean
--- illustrative/TensorInferenceSafety.lean
--- 1. PagedAttention Conservation: every allocated physical KV block is reclaimed on EOS, Disconnect, or OOM:
-theorem stream_completion_conserves_kv_pages
-    (pool : RefKvPool) (seqId : UInt64) (prompt : Array UInt32) (w : Llama3Weights) :
-    let (pool', _res) := RefKvPool.run pool (streamCompletionTokens seqId prompt w)
-    pool'.freeBlocks + pool'.activeBlocks = pool.freeBlocks + pool.activeBlocks ∧
-    pool'.activeSeqPages seqId = 0 := by
-  simp [streamCompletionTokens, KvCachePool.releaseSequence, RefKvPool.run]
+-- lean/TensorKv.lean
+theorem stream_completion_conserves_kv_pages (p : Pool) (id prompt : Nat)
+    (events : List Outcome) (fresh : pagesOf id p.seqs = 0) :
+    let p' := streamCompletion id prompt events p
+    p'.free + p'.active = p.free + p.active ∧ pagesOf id p'.seqs = 0
 
--- 2. GQA Head-Index Soundness: every query head `qh < QHeads` maps strictly within `KvHeads`:
 theorem gqa_kv_head_index_in_bounds (qHeads kvHeads qh : Nat)
     (h_pos : kvHeads > 0) (h_div : qHeads % kvHeads = 0) (h_qh : qh < qHeads) :
     let groupSize := qHeads / kvHeads
-    qh / groupSize < kvHeads := by
-  omega
+    qh / groupSize < kvHeads
 ```
 
 === 44.5 Rust Symbolic Shape Unifier and `egglog` Epilogue Fuser (`crates/vesper-tensor`)
@@ -14365,63 +14028,126 @@ The listings below are small explanatory models. Their theorems apply to their s
 - `lean/Metatheory/Polymorphism.lean`: recursive closures, bounded type substitution, row polymorphism, and lexical handler escape prevention (`type_safety`, `eval_sound`, `escaped_closure_never_performs`). Recursion safety does not imply termination.
 - `lean/MetatheoryPlaces.lean`: mutable frames, second-class borrows, field-tree capability transitions, fibers, and relocation (`type_safety`, `total_linear_exhaustion`, `zero_pin_relocation`). Locations are relative indices; this does not prove relocation of native stacks containing raw pointers or outstanding DMA.
 - `lean/ResourceModel42/Proofs.lean`: correspondence between a finite executable checker/evaluator and `MetatheoryFull`, including `evalSteps_preservation` and `evalSteps_noInvariant`. This is not a refinement proof for the production Rust checker or code generator.
+- `lean/ExtractorSoundness.lean` proves that an independent continuation translation agrees with the admitted sequential PlaceIR interpreter for every program counter, frame and finite fuel budget (`cfg_correspondence`). The invocation result includes the watched calls and ordered `inout` values. For recursive calls with a strictly decreasing rank, `MeasuredCalls.runFuel_agrees` relates fuelled and well-founded execution when fuel exceeds the initial rank, including work after recursive return.
+- For a successfully decoded JSON tree, `invocation_checked_iff` in `lean/ExtractorInput.lean` equates invocation results with the formal translation. The additional checker in `lean/CheckedEdges.lean` tests call signatures, whole mutable outputs, control-flow edge types and nonnegative integer bounds. For every accepted tree, `checked_invocation_iff` establishes the same equivalence for arbitrary inputs and fuel. Stage 2 fixtures relate decoded trees to the emitted early-return function and the fuelled non-tail list-length function.
+- The arithmetic fixture compares emitted PlaceIR and Lean for all operand pairs at signed and unsigned widths of 8, 16, 32 and 64 bits. It covers checked, saturating and wrapping addition, subtraction and multiplication. For a validated single block of one integer type, `Checked.function_tree_iff` relates argument reads, constants and checked binary operations to compositions of the emitted primitives. It requires defined operands and positive fuel. `Checked.mix_tree_iff` additionally covers the actual emitted byte function `(a + b) * (c - d)` for every lawful monad, overflow handler and continuation. Parsing the JSON text and general correspondence with the compilers’ printed Lean terms remain open.
 
 The first three developments now compute aggregate kinds by joining effective field floors, with omitted floors elaborated to intrinsic kinds. Each proves that a scalar wrapper with an explicit linear floor cannot be typed copy. Their preservation proofs use field well-formedness to bound every contained resource by the aggregate kind. Separate source-hygiene and kernel tests audit every theorem against the standard Lean axioms `propext`, `Classical.choice`, and `Quot.sound`.
 
-`lean/CodegenComposition.lean` additionally composes the existing `VerifiedCodegen` instruction-selection simulation across finite straight-line slot-IR programs. Its verification condition checks operand ranges at every reachable row; it does not assume that initial typing survives arbitrary writes. The proof preserves results and aborts, rejects ill-typed continuations, and excludes abstract hardware faults, including an overflow example whose faulty suffix is unreachable. `lean/CodegenControlFlow.lean` adds an interpreter for control instructions in the actual selected blocks. Under an explicit inductive invariant, it proves branch/jump/return correspondence, finite-prefix simulation, fault exclusion, and preservation/reflection of divergence. A loop example and a counterexample involving an out-of-range Boolean condition check both the positive result and its premise. Programs and selected blocks share an abstract row index and label resolver. Rust lowering, discharge of the invariant by the compiler, calls/frame layout, physical instruction addresses, byte encodings, and hardware semantics remain open.
+`lean/CodegenComposition.lean` additionally composes the existing `VerifiedCodegen` instruction-selection simulation across finite straight-line slot-IR programs. Its verification condition checks operand ranges at every reachable row; it does not assume that initial typing survives arbitrary writes. The proof preserves results and aborts, rejects ill-typed continuations, and excludes abstract hardware faults, including an overflow example whose faulty suffix is unreachable. `lean/CodegenControlFlow.lean` adds an interpreter for control instructions in the actual selected blocks. Under an explicit inductive invariant, it proves branch/jump/return correspondence, finite-prefix simulation, fault exclusion, and preservation/reflection of divergence. A loop example and a counterexample involving an out-of-range Boolean condition check both the positive result and its premise. Programs and selected blocks share an abstract row index and label resolver. This control-flow model uses abstract addresses. The framed and call-encoding extensions below establish additional correspondences for covered rows.
 
-`lean/CodegenValidation.lean` provides an executable conservative range validator for finite data-row streams. It propagates kinds through constants, arithmetic, comparisons, and copies between frame areas, replacing stale destination facts on every write. Its `validation_sound` theorem establishes the straight-line simulation's semantic operand obligations for every initial store satisfying the supplied facts; validation does not execute a concrete store. `validated_closed_program` removes input-range assumptions for accepted programs starting with no facts. Checked examples cover overflow, aliased destinations, frame copies, stale-fact rejection, and unrepresentable Boolean operands. Successful remainder results retain a proved range, including the signed minimum divided by minus one; control rows and calls are rejected by this straight-line validator. It is not integrated with the production compiler's output.
+`lean/CodegenValidation.lean` provides an executable conservative range validator for finite data-row streams. It propagates kinds through constants, arithmetic, comparisons, and copies between frame areas, replacing stale destination facts on every write. Its `validation_sound` theorem establishes the straight-line simulation's semantic operand obligations for every initial store satisfying the supplied facts; validation does not execute a concrete store. `validated_closed_program` removes input-range assumptions for accepted programs starting with no facts. Checked examples cover overflow, aliased destinations, frame copies, stale-fact rejection, and unrepresentable Boolean operands. Successful remainder results retain a proved range, including the signed minimum divided by minus one; control rows and calls are rejected by this straight-line validator. The production backend uses the separate flow validator described below.
 
-`lean/CodegenFlowValidation.lean` extends range validation to finite programs with abstract labels and finite per-row certificates. Its executable check validates both branch successors, jump targets, and loop back edges. `validation_invariant` constructs the operational invariant from acceptance; the resulting theorems preserve finite execution prefixes, exclude abstract hardware faults, and preserve and reflect divergence. A checked infinite loop and a branch returning 42 exercise these results. Rejection cases cover a forged Boolean range, an invalid loop back edge, and an invalid branch arm even when that arm is unreachable from the chosen entry value. Missing labels retain the model's explicit unreachable-abort behavior; acceptance does not prove absence of all language aborts or termination. Certificate generation, production integration, physical addresses, calls, and native byte encodings remain open.
+`lean/CodegenFlowValidation.lean` checks range and guarded certificates across branches and back edges. Its framed checker validates call entry and return summaries, including non-returning calls. `CodegenFailScope.ScopedVariants.checked_scoped_guarded_entry_prefixes` proves finite-prefix simulation from a certified entry through caught failures. `CodegenCallEncoding` checks selected call, jump, and zero-branch encodings for AArch64, RV64, and x86-64 under their displacement bounds. Its row-order layout relates both successors of a zero branch to physical offsets. Rust and self-hosted Vesper retry failed range checks with guarded analysis for branched programs, including the mixed enum and implicit `Fail` fixtures. These implementations are compared by differential tests. Signed and unsigned reads of heap words and selected failure payloads establish full-width range facts while preserving the selected machine word. Verified builds require a certificate by default. The RV64 heap-row simulation assumes that the word index lies in the allocated heap. Heap-bound verification and full compiler correspondence remain open.
+
+For finite balanced calls, `FrameBytes.checked_scoped_frame_bytes` in `lean/CodegenCallEncoding.lean` checks the AArch64 and x86-64 stack effects of the encoded calls, frame entry, selected stores and returns. The separate call-entry proof covers non-returning summaries. These results use the compacted row layout without extra abort stubs, reachable targets, frames smaller than $2^24$ bytes and an accessible stack with nonwrapping addresses separate from the heap. This stack model takes ordinary control edges and result values from the source execution. In `lean/CodegenFrameImage.lean`, `FrameImage.checked_scoped_image` derives the same stack effects from checked function-body bytes. For RV64, `Rv64CompactedBodyTrace.simulates_image` executes balanced traces with nested calls and caught failures from checked function-body bytes. This requires the frame and memory correspondence, the reload invariant and the trace’s bounds and scratch-state premises.
+
+For each target, fixing the checker inputs determines at most one accepted byte sequence. The separate AArch64 and x86-64 proofs `checked_scoped_jump` and `checked_scoped_branch` in `lean/CodegenImageBranches.lean` recover the certified physical successor from a checked image and a linked label. The conditional proof requires stack-slot and previous-store agreement and, for a retained x86-64 load, a representable signed displacement.
+
+In `lean/CodegenImageExit.lean`, the image checks imply that linked calls are in range. For RV64, the image must have an aligned base and fit without address wraparound. A relational postcondition lets the callee’s result and return site depend on its initial scratch state. The proof still requires a source trace for each such state. Nested calls can reach an uncaught data failure. On AArch64 and x86-64 the proof follows stack changes and explicit trap branches. Uncaught exits stop at supplied external addresses, before the stub or operating system runs.
+
+For a failing data row, `lean/CodegenFailureEdges.lean` locates the first failing operation after reload elimination and shows that its prefix preserves memory. On AArch64 and x86-64 it decodes the actual branch and computes the handler or external exit address from the abstract operation inputs. This leaves the preceding native arithmetic and flag updates outside the proof.
 
 The matrix below describes local properties of the listed models, not proofs of the corresponding full implementation. In particular, capsule admission assumes the supplied graph evidence, slice coverage does not imply initialized memory, and ghost list filtering is not operational erasure equivalence. Section A.4 identifies the latter's separate operational model. Refinement snapshots now have an explicit connection to the effect-place encoding: `RefinementPlaces.heap_post_is_lens_post` identifies the heap assignment predicate with the lens contract, and `heap_patch_preserves_refinements` proves it for patching through any resolved heap-field lens. The additional `lean/TypedPlaceRefinements.lean` bridge uses the actual values, field writes, frames, and resolved borrow slots of `MetatheoryPlaces`. Its `stack_snapshot_and_borrow_soundness` combines an exact snapshot postcondition with the existing borrow invariant and per-identity resource balance. Initialized roots and same-typed replacement values justify its lens laws. Exchanging a linear payload must return or consume the old owner; a logical snapshot alone does not make overwriting it safe. The proof rejects assignment over a live linear root and demonstrates why an uninitialized path cannot use the same lens laws. For simultaneous updates, `RefinementPlaces.together_lawful` requires independent getters and commuting setters; two aliased names do not satisfy that requirement. `TypedPlaceRefinements.swap_refinement_and_ownership` snapshots both fields together and preserves identity counts and freshness. `frame_swap_matches_lens` and `own_swap_operational_step` identify that update with the mutable-place machine's actual swap step, including a worked exchange of two linear handles. Allocation and a source dependent-type checker remain open.
 
 `lean/PlacePolymorphismBridge.lean` embeds initialized mutable-place values in the actual polymorphic calculus, preserving usage kinds and exact handle identities under unique ownership. Typed getters and setters commute with the encoding. Its exchange reduction returns the displaced owner and preserves typing, including inside the calculus's evaluation contexts; `frame_write_correspondence` connects it to the actual mutable-place frame setter. The bridge rejects duplicate handles and uninitialized inputs and checks an exchange between two distinct linear handles. This is a representation and exchange correspondence, not a merged language: heap-stored closures, captured borrows, allocation, and source elaboration remain outside the proof.
 
+`lean/MetatheoryUnified.lean` tracks LIFO guards as the runtime mints and consumes their handles. A checked state combines ordinary resource typing and live guards with a closed graph of local reductions and guard checks. `lean/MetatheoryOpen.lean` derives progress for such states even when the effect row includes user labels. Order safety alone can still leave an unhandled request. A typed lexical handler step supplies a fresh label for a matching contextual installation. The installation preserves the live resource store, pending ghosts and guard stack. Translating arbitrary source bodies into the required templates, full place and slice typing, and compiler production of order certificates remain open.
+
 === A.1 Theorem-to-Specification Correspondence Matrix
 <app-a-1>
 
+The first column identifies each proof by its module under `lean/`. *A.2* refers to `MetatheoryAppendix.lean`, *A.3* to `VesperUnifiedTypeTheory.lean`, *U* to `MetatheoryUnified.lean` and *O* to its extension `MetatheoryOpen.lean`. Only U and O concern the unified runtime.
+
+#let _matrix-citations(mark, module, ns, ..names) = {
+  let proofs = names.pos()
+  metadata((module: module, theorems: proofs.map(name => ns + "." + name)))
+  let label = text(fill: _accent, weight: "bold", mark)
+  let citations = proofs.map(name => text(
+    font: "DejaVu Sans Mono", size: 7.5pt, hyphenate: false,
+    name.replace("_", "_\u{200b}").replace(".", ".\u{200b}"),
+  ))
+  grid(columns: (19pt, 1fr), label, citations.join(linebreak()))
+}
+#let _core = _matrix-citations.with("A.2", "MetatheoryAppendix", "Vesper.Metatheory")
+#let _modal = _matrix-citations.with("A.3", "VesperUnifiedTypeTheory", "Vesper.UnifiedTypeTheory")
+#let _unified = _matrix-citations.with("U", "MetatheoryUnified", "Vesper.MetatheoryUnified")
+#let _open = _matrix-citations.with("O", "MetatheoryOpen", "Vesper.MetatheoryOpen")
+
 #figure(
   table(
-    columns: (27%, 21%, 52%),
+    columns: (43%, 12%, 45%),
     align: (left, left, left),
-    table.header([*Mechanized Theorem / Definition*], [*Specification Anchor*], [*Soundness Property Established*]),
-    [`mode_submode_allows_count`, `linear_not_discardable`],
-    [#link(<ch-3-1>)[Section 3.1], #link(<ch-7-3>)[8.3]],
-    [Usage lattice $upright("copy") subset.eq.sq upright("affine") subset.eq.sq upright("linear")$ preserves dynamic use-count subsets and forbids implicit `linear` drops.],
-    [`adt_kind_never_relaxes_linear_component`],
-    [#link(<ch-3-2>)[Section 3.2] (`[K-Adt]`)],
-    [Field-modality well-formedness ($bold(k)_i subset.eq.sq bold(m)_i$) prevents `@@ copy` overrides from hiding `linear` obligations.],
-    [`abort_soundness_preserves_linear`, `uncancellable_io_allows_live_linear`],
-    [#link(<ch-4-2>)[Section 4.2], #link(<ch-5-2>)[5.2]],
-    [Resumption Frame Condition (`[T-Let]`) rejects live `linear` values across `Fail`/`Cancel` while permitting `Storage` suspensions.],
-    [`call_proj_axm_exclusivity`, `semver_narrowing_preserves_disjoint`],
-    [#link(<ch-4-3>)[Section 4.3], #link(<ch-11-1>)[12.1]],
-    [`[T-CallProj]` guarantees alias-XOR-mutability across leaf paths, and narrowing `inout` field trees preserves caller disjointness.],
-    [`pcg_join_preserves_linear_agreement`, `vesper_total_linear_exhaustion`],
-    [#link(<ch-5-5>)[Section 5.5], #link(<ch-7-5>)[8.5]],
-    [CFG joins agree on live `linear` bindings and closed programs discharge $100%$ of minted linear handles (*Theorem 2*).],
-    [`modevec_le_trans`, `capsule_seal_produces_portable_uncontended`],
-    [#link(<ch-3-1>)[Section 3.1], #link(<ch-3-3>)[3.3]],
-    [Lattice transitivity and capsule admission given unique ownership, unordered obligations, and evidence excluding external aliases, outer capabilities, and thread-affine handles; no heap-graph analysis is proved.],
-    [`lifo_rejects_out_of_order_irq_restore`],
-    [#link(<ch-3-3>)[Section 3.3], #link(<ch-24>)[Ch 25]],
-    [`Order::Lifo` stack discipline rejects inverted `IrqGuard` or `Watermark` release (`E0306`).],
-    [`ghost_linear_token_zero_runtime_footprint`],
-    [#link(<ch-3-4>)[Section 3.4], #link(<ch-5-5>)[5.5]],
-    [Filtering an environment removes ghost entries while retaining runtime entries; this lemma alone does not prove Theorem 4.],
-    [`out_split_slice_disjoint_and_exhaustive`],
-    [#link(<ch-4-4>)[Section 4.4] (`[T-OutSplitSlice]`)],
-    [The two index intervals are disjoint and cover the original interval; initialization requires an additional operational proof.],
-    [`semver_refinement_variance_sound`, `graded_region_loop_elides_limit_checks`],
-    [#link(<ch-5-3>)[Section 5.3], #link(<ch-11-2>)[12.2]],
-    [Predicate implication composes under the modeled variance rule, and arithmetic assumptions imply a budget bound; neither proves compiler rewrite correctness.],
-    [`uncompacted_zset_eq_compacted`],
-    [#link(<ch-5-4>)[Section 5.4], #link(<ch-36>)[Ch 37]],
-    [Constructive `Quot.sound` quotient equivalence equating uncompacted and consolidated Z-Set tiles.],
-    [`sugar_shared_hole_forbids_hidden_mutation`, `sugar_out_hole_disjoint_from_reads`],
-    [#link(<ch-6-sugar>)[Section 7.5] (`[WF-SugarPass]`)],
-    [The pass-visibility table lets a shared `in` hole reach only shared uses and an `out` hole only `out` uses; this checks the table, not expansion of real `sugar` rules.],
+    table.header([*Module and theorem*], [*Section*], [*Property established*]),
+    [#_unified("unified_progress", "unified_preservation", "GuardTyping.checked_progress", "GuardTyping.checked_preservation", "GuardTyping.certified_iff_order_safe")],
+    [#link(<ch-4-2>)[4.2], #link(<app-a-2>)[A.2]],
+    [Steps preserve runtime typing and guard order. For typed states without exposed user effects, a closed control graph exists exactly when every prefix respects guard order. The graph may be infinite.],
+    [#_open("checked_progress", "reachable_safety", "transition_safety", "counterexample_iff", "stuck_request")],
+    [#link(<ch-5-1>)[5.1], #link(<ch-5-5>)[5.5]],
+    [Checked states retain progress even with user effects in the row. A typed state lacks a graph exactly when a finite prefix violates guard order or gets stuck on an unhandled request in that row.],
+    [#_unified("HandlerEntry.fresh_for_context", "HandlerEntry.ContextTyping.plug_typed", "HandlerEntry.contextual_install_terminal_run", "LexicalRows.reduce_instantiation_after_lexical_steps")],
+    [#link(<ch-4-2>)[4.2], #link(<ch-5-1>)[5.1]],
+    [Installation uses a label distinct from enclosing allocations. Typing composes through nested `let` and handler frames. Previously allocated labels form a row excluding the next fresh label, permitting specialization of a typed row abstraction.],
+    [#_open("terminal_check_iff", "terminal_stack_iff", "contextual_install", "install")],
+    [#link(<ch-5-1>)[5.1], #link(<ch-5-5>)[5.5]],
+    [Given a terminal trace, checking its guard events is equivalent to graph certification. Installation of a typed template also needs the label and freshness bounds, live guards, a discardable result or abort, and sufficient ticks.],
+    [#_unified("HandlerEntry.Source.source_steps_reserve", "HandlerEntry.Source.generation_request", "HandlerEntry.Source.affine_abort_correspondence", "HandlerEntry.nested_affine_abort_correspondence")],
+    [#link(<ch-5-1>)[5.1]],
+    [Finite lexical runs determine a sequence of reservations with the same final counter. Generation enables installation for a ready template with matching signature and frame labels. In the affine abort example both executions return unit to their enclosing contexts and the runtime releases its new handle.],
+    [#_unified("Dispatch.contextual_dispatch", "Dispatch.captured_frame_discardable", "Dispatch.source_place_correspondence")],
+    [#link(<ch-5-1>)[5.1], #link(<ch-5-5>)[5.5]],
+    [With matching frames, the nearest handler forwards a natural `Fail` code or uses a `Cancel` fallback. In a typed exchange of two distinct ordered handles, the runtime and place model release each owner once on return or either effect.],
+    [#_unified("Reachable.checked_reachable", "Reachable.erased_terminal_unique", "Reachable.dispatch_installs", "Reachable.dispatch_prefix", "Reachable.dispatch_terminal")],
+    [#link(<ch-5-1>)[5.1], #link(<ch-5-5>)[5.5]],
+    [Each erased prefix from a checked state determines its guard stack. Starting with an empty store, the two-handle program installs the fresh handler and runs for 13 ticks. All prefixes are safe and every terminal run releases both handles exactly once.],
+    [#_core("Mode.mode_submode_allows_count", "Mode.linear_not_discardable")],
+    [#link(<ch-3-1>)[3.1], #link(<ch-7-3>)[8.3]],
+    [Use counts allowed at a stricter mode are allowed at the original mode. A `linear` binding cannot be discarded.],
+    [#_core("adt_kind_never_relaxes_linear_component") #_unified("typed_modal_pair")],
+    [#link(<ch-3-2>)[3.2]],
+    [Well-formed field floors prevent `@@ copy` from hiding a linear obligation. The pair rule projects four-axis bounds to the operational usage kind.],
+    [#_core("abort_soundness_preserves_linear", "uncancellable_io_allows_live_linear") #_unified("ordered_aborting_handler_exhausts")],
+    [#link(<ch-4-2>)[4.2], #link(<ch-5-2>)[5.2]],
+    [A frame with an affine effect requires discardable live bindings. An all-linear row allows live linear bindings. The worked affine handler drops its continuation and consumes its state.],
+    [#_core("call_proj_axm_exclusivity", "semver_narrowing_preserves_disjoint") #_unified("Exchange.frame_snapshot", "Output.initialize_disjoint_outputs")],
+    [#link(<ch-4-3>)[4.3], #link(<ch-11-1>)[12.1]],
+    [Exclusive projections stay disjoint under narrowing. A typed exchange preserves loans under the overlap premise. Initializing disjoint moved outputs preserves initialized loan observations and accounts for incoming owners.],
+    [#_unified("FrameSlice.checked_borrow_read", "FrameSlice.checked_sink_arguments", "FrameSlice.checked_output")],
+    [#link(<ch-4-3>)[4.3], #link(<ch-4-4>)[4.4]],
+    [Under the frame and ownership bounds, a borrowed copy read through an older frame takes one tick. Disjoint `sink` moves conserve owners. An `out` write initializes a moved projection with the incoming value.],
+    [#_core("pcg_join_preserves_linear_agreement", "vesper_total_linear_exhaustion") #_unified("unified_total_linear_exhaustion", "unified_linear_exhaustion_from_store")],
+    [#link(<ch-5-5>)[5.5], #link(<ch-7-5>)[8.5]],
+    [Successful joins of nonpoisoned inputs agree on live linear bindings. For a copy result with no exposed user effects, runs ending in a value or abort release initial and new linear owners exactly once and empty the guard stack (*Theorem 2*).],
+    [#_open("prefix_balance", "terminal_per_kind", "unified_exhaustion", "returned_owners", "clocked_return")],
+    [#link(<ch-3-3>)[3.3], #link(<ch-5-5>)[5.5]],
+    [With a fresh counter, each prefix balances ticks, owners and guards. At any effect row, a typed run ending in abort or a discardable value consumes each linear handle and resumes each linear continuation once. A returned value owns exactly the unreleased linear obligations.],
+    [#_modal("modevec_le_trans", "capsule_seal_produces_portable_uncontended")],
+    [#link(<ch-3-1>)[3.1], #link(<ch-3-3>)[3.3]],
+    [Mode ordering is transitive. Sealing an uncontended, unordered capsule requires evidence of unique ownership and the absence of external aliases, outer capabilities and thread-affine handles.],
+    [#_modal("lifo_rejects_out_of_order_irq_restore") #_unified("out_of_order_consume_rejected", "GuardTyping.single_guard_typing")],
+    [#link(<ch-3-3>)[3.3]],
+    [Only the top guard can be consumed. If at most one identifier is marked, ordinary resource typing and the live store determine a safe guard stack.],
+    [#_modal("ghost_linear_token_zero_runtime_footprint") #_unified("unified_ghost_erasure_bisimulation", "clocked_ghost_erasure_bisimulation", "GuardTyping.checked_ghost_erasure")],
+    [#link(<ch-3-4>)[3.4], #link(<ch-5-5>)[5.5]],
+    [Erasure preserves and reflects order-checked traces after draining annotations. A certified graph justifies lifting every runtime trace. Only runtime steps spend clock ticks (*Theorem 4* for this model).],
+    [#_modal("out_split_slice_disjoint_and_exhaustive") #_unified("Exchange.checked_exchange", "FrameSlice.checked_slice_exchanges", "FrameSlice.exchanges_balance_handles")],
+    [#link(<ch-4-4>)[4.4]],
+    [Split intervals partition the original slice. With fresh, uniquely owned inputs, each left-side exchange has a checked one-tick execution. The writes preserve the right side and account for transferred handles.],
+    [#_modal("semver_refinement_variance_sound", "graded_region_loop_elides_limit_checks") #_unified("unified_resumption_at_most_once")],
+    [#link(<ch-5-3>)[5.3], #link(<ch-11-2>)[12.2]],
+    [Predicate variance composes, and a total loop budget bounds each prefix. With fresh resource identifiers the charge for a given resumption is at most one use.],
+    [#_modal("uncompacted_zset_eq_compacted") #_unified("observation_ignores_annotations", "clocked_observation_iff", "publicObservation_force", "Reachable.nonempty_not_clock_closed")],
+    [#link(<ch-5-4>)[5.4], #link(<ch-36>)[39]],
+    [Two sample tiles agree modulo total weight. At each budget, configurations with the same runtime and guards agree on observations. Forcing under universal clock closure requires the observation at zero ticks, hence an empty runtime trace.],
+    [#_unified("Reachable.public_observation_budget", "Reachable.delayed_observation_exact", "Reachable.terminal_observation", "Reachable.dispatch_observation")],
+    [#link(<ch-5-4>)[5.4], #link(<ch-5-5>)[5.5]],
+    [Delayed validity for every number of spare ticks is equivalent to a run within the stated minimum budget. The two-handle program admits a terminal observation exactly when the budget is at least 13 ticks.],
+    [#_open("certified_iteration", "Recursion.repeated_execution", "Recursion.diverges", "Recursion.reversed_rejected", "Recursion.unhandled")],
+    [#link(<ch-5-4>)[5.4], #link(<ch-5-5>)[5.5]],
+    [On zero input the recursive example runs indefinitely, allocating and releasing two handles every ten ticks. Reversing the releases violates order when both guards are marked. A positive input exposes an unhandled request.],
+    [#_modal("sugar_shared_hole_forbids_hidden_mutation", "sugar_out_hole_disjoint_from_reads")],
+    [#link(<ch-6-sugar>)[7.5]],
+    [The pass table permits only shared uses of an `in` hole and only `out` uses of an `out` hole. Actual rule expansion remains outside this model.],
   ),
   kind: table,
 )
@@ -14547,7 +14273,7 @@ inductive ResumptionMode : Type where
   | .affine => .affine
   | .linear => .linear
 abbrev EffectRow := List ResumptionMode
-@[simp] def EffectRow.res : EffectRow -> Mode
+@[simp] noncomputable def EffectRow.res : EffectRow -> Mode
   | []      => .linear
   | q :: qs => Mode.meet q.toMode (EffectRow.res qs)
 @[simp] def FrameSafe (liveModes : List Mode) (eff1 : EffectRow) : Prop :=
@@ -14592,7 +14318,7 @@ theorem unconsumed_txn_across_question_rejected :
 abbrev LocalId  := Nat
 abbrev FieldIdx := Nat
 abbrev LeafPath := List FieldIdx
-@[simp] def PathPrefix : LeafPath -> LeafPath -> Prop
+@[simp] noncomputable def PathPrefix : LeafPath -> LeafPath -> Prop
   | [], _             => True
   | _ :: _, []        => False
   | f1 :: t1, f2 :: t2 => f1 = f2 /\ PathPrefix t1 t2
@@ -14671,8 +14397,7 @@ inductive Val : Type where
   | nat       : Nat -> Val
   | linHandle : ResId -> Val
   | pair      : Val -> Val → Val
-  deriving DecidableEq, Repr
-@[simp] def Val.linResources : Val -> List ResId
+@[simp] noncomputable def Val.linResources : Val -> List ResId
   | .unit        => []
   | .nat _       => []
   | .linHandle r => [r]
@@ -14720,7 +14445,6 @@ inductive HasType : Option Mode -> Expr -> Mode -> EffectRow -> Prop where
 inductive Outcome : Type where
   | val     : Val -> Outcome
   | aborted : Outcome
-  deriving DecidableEq, Repr
 inductive EvalDet : Option Val -> Expr -> Nat -> List ResId -> List ResId -> Outcome -> Nat -> Prop where
   | evVar (v : Val) (n : Nat) :
       EvalDet (some v) .var n [] [] (.val v) n
@@ -14748,10 +14472,10 @@ def EnvTyped : Option Val -> Option Mode -> Prop
   | none, none     => True
   | some v, some m => ValTyped v m
   | _, _           => False
-@[simp] def EnvResources : Option Val -> List ResId
+@[simp] noncomputable def EnvResources : Option Val -> List ResId
   | none   => []
   | some v => v.linResources
-@[simp] def OutcomeResources : Outcome -> List ResId
+@[simp] noncomputable def OutcomeResources : Outcome -> List ResId
   | .val v   => v.linResources
   | .aborted => []
 theorem discardable_env_has_no_linear_resources
@@ -15264,12 +14988,11 @@ structure GradedBinding where
   valOrPerm : Nat
   deriving DecidableEq, Repr
 
-@[simp] def eraseGhostBindings : List GradedBinding → List Nat
-  | [] => []
-  | b :: rest =>
-      match b.pres with
-      | .ghost0 => eraseGhostBindings rest
-      | .runtime1 => b.valOrPerm :: eraseGhostBindings rest
+@[simp] def eraseGhostBindings (bindings : List GradedBinding) : List Nat :=
+  bindings.filterMap fun binding =>
+    match binding.pres with
+    | .ghost0 => none
+    | .runtime1 => some binding.valOrPerm
 
 theorem ghost_linear_token_zero_runtime_footprint
     (permId : Nat) (ctx : List GradedBinding) :

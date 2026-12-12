@@ -64,9 +64,13 @@ abbrev JsonObject := List (JsonKey × JsonVal)
 
 namespace JsonSpec
 
-def findField (key : JsonKey) : JsonObject → Option JsonVal
-  | [] => none
-  | (k, v) :: rest => if k = key then some v else findField key rest
+def findField (key : JsonKey) (obj : JsonObject) : Option JsonVal :=
+  obj.findSome? (fun (k, v) => if k = key then some v else none)
+
+@[simp] theorem findField_cons (key k : JsonKey) (v : JsonVal) (rest : JsonObject) :
+    findField key ((k, v) :: rest) =
+      if k = key then some v else findField key rest := by
+  by_cases h : k = key <;> simp [findField, h]
 
 def encodeTelemetryPoint (pt : TelemetryPoint) : JsonObject :=
   [ (.tsUnixMs,   .int pt.tsUnixMs)
@@ -125,27 +129,27 @@ def decodeTelemetryPoint (obj : JsonObject) : Except TileError TelemetryPoint :=
 
 private theorem findField_encode_ts (pt : TelemetryPoint) :
     findField .tsUnixMs (encodeTelemetryPoint pt) = some (.int pt.tsUnixMs) := by
-  simp [findField, encodeTelemetryPoint]
+  simp [encodeTelemetryPoint]
 
 private theorem findField_encode_lat (pt : TelemetryPoint) :
     findField .latencyUs (encodeTelemetryPoint pt) =
       some (.int (Int.ofNat pt.latencyUs)) := by
-  simp [findField, encodeTelemetryPoint]
+  simp [encodeTelemetryPoint]
 
 private theorem findField_encode_status (pt : TelemetryPoint) :
     findField .statusCode (encodeTelemetryPoint pt) =
       some (.int (Int.ofNat pt.statusCode)) := by
-  simp [findField, encodeTelemetryPoint]
+  simp [encodeTelemetryPoint]
 
 private theorem findField_encode_flags (pt : TelemetryPoint) :
     findField .flags (encodeTelemetryPoint pt) =
       some (.int (Int.ofNat pt.flags)) := by
-  simp [findField, encodeTelemetryPoint]
+  simp [encodeTelemetryPoint]
 
 private theorem findField_encode_trace (pt : TelemetryPoint) :
     findField .traceIdHex (encodeTelemetryPoint pt) =
       some (.str pt.traceIdHex.text) := by
-  simp [findField, encodeTelemetryPoint]
+  simp [encodeTelemetryPoint]
 
 /-- §29.5 `TelemetryPoint` JSON encode/decode roundtrip theorem. -/
 theorem telemetry_point_json_roundtrip (pt : TelemetryPoint) :
@@ -172,7 +176,7 @@ theorem findField_other_prefix (k : JsonKey) (id : Nat) (v : JsonVal) (obj : Jso
     (h_known : k ≠ .other id) :
     findField k ((.other id, v) :: obj) = findField k obj := by
   have h_neq : JsonKey.other id ≠ k := fun h_eq => h_known h_eq.symm
-  simp [findField, h_neq]
+  simp [h_neq]
 
 theorem telemetry_point_decode_ignores_unknown_fields
     (id : Nat) (v : JsonVal) (pt : TelemetryPoint) :

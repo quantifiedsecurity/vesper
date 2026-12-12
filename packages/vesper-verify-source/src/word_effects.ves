@@ -11,7 +11,7 @@ use @vesper/front::kinds::{
     k_suffixed_int, k_true, k_upper, k_wrap_add, k_wrap_sub, k_wrap_mul, k_wrap_shl, k_wrap_shr,
     k_pipe, k_caret
 };
-use @vesper/front::lex::{token_end, token_sym};
+use @vesper/front::lex::{token_end, token_sym, trivia_kind};
 use @vesper/front::parse::integer_word;
 use @vesper/front::util::{integer_suffix_start, w32};
 use @vesper/check-lower-input::lowered_for_verification;
@@ -1159,6 +1159,40 @@ pub fn discover_projection(inout p: Parser, in src: Slice[u8]) -> Option[ScalarP
     result
 }
 
+pub fn include_literal_helpers(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout projection: ScalarProjection
+) {
+    let pos = p.pos;
+    let end = p.last_end;
+    let mut boundary = true;
+    let mut depth = 0u64;
+    while kind(in p) != k_eof() {
+        let first = p.pos;
+        if boundary && self::integer_proposition::consume_word_literal_helper(inout p, in src) {
+            append(
+                inout projection.declarations,
+                in src,
+                w32(in p.tokens.start, first),
+                p.last_end
+            );
+            continue;
+        }
+        let token = kind(in p);
+        if token == k_l_brace() || token == k_l_paren() || token == k_l_bracket() {
+            depth = wrapping_add(depth, 1);
+        }
+        if (token == k_r_brace() || token == k_r_paren() || token == k_r_bracket()) && depth > 0 {
+            depth = wrapping_sub(depth, 1);
+        }
+        boundary = depth == 0 && (token == k_r_brace() || token == k_semi());
+        advance(inout p);
+    }
+    p.pos = pos;
+    p.last_end = end;
+}
+
 pub fn consume_forwarder(inout p: Parser, inout projection: ScalarProjection) -> bool {
     let forwarder = match projection.forwarders.try_get(projection.consumed) {
         Option::Some(value) => value,
@@ -1181,6 +1215,84 @@ pub fn consume_forwarder(inout p: Parser, inout projection: ScalarProjection) ->
 
 pub fn projection_consumed(in projection: ScalarProjection) -> bool {
     projection.consumed == projection.forwarders.len()
+}
+
+fn signed_leaf_header(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    let public = take_word(inout p, in src, in PUBLIC_DECLARATION);
+    if !take(inout p, k_fn()) {
+        return Option::None;
+    }
+    let function = name(inout p, k_lower())?;
+    if !take(inout p, k_l_paren()) || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    advance(inout p);
+    if !take(inout p, k_colon())
+        || !take_word(inout p, in src, in "i64")
+        || !take(inout p, k_r_paren())
+        || !take(inout p, k_arrow())
+        || !(take_word(inout p, in src, in "i8")
+            || take_word(inout p, in src, in "i16")
+            || take_word(inout p, in src, in "i32"))
+        || kind(in p) != k_l_brace()
+    {
+        return Option::None;
+    }
+    Option::Some(function.sym)
+}
+
+// Copy only unannotated helper declarations named by the selected body.
+// The PlaceIR interpreter independently checks their resolved signatures and bodies.
+pub fn include_signed_leaves(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout declarations: ChunkSeq[u8],
+    body: u64,
+    after_body: u64
+) {
+    let saved = p.pos;
+    let saved_end = p.last_end;
+    p.pos = 0;
+    while trivia_kind(kind(in p)) {
+        advance(inout p);
+    }
+    let mut depth = 0u64;
+    let mut boundary = true;
+    let mut selected: Option[u64] = Option::None;
+    while kind(in p) != k_eof() {
+        let start = p.pos;
+        if boundary {
+            if let Option::Some(symbol) = signed_leaf_header(inout p, in src) {
+                for token in body..after_body {
+                    if p.tokens.kind.try_get(token) == Option::Some(k_lower())
+                        && token_sym(in p.tokens, token) == symbol
+                    {
+                        selected = Option::Some(w32(in p.tokens.start, start));
+                        break;
+                    }
+                }
+            } else {
+                p.pos = start;
+            }
+        }
+        let token = kind(in p);
+        if token == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if token == k_r_brace() && depth != 0 {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                if let Option::Some(first) = selected {
+                    append(inout declarations, in src, first, token_end(in p.tokens, p.pos));
+                    declarations.extend(in "\n".as_bytes());
+                }
+                selected = Option::None;
+            }
+        }
+        boundary = depth == 0 && (token == k_r_brace() || token == k_semi());
+        advance(inout p);
+    }
+    p.pos = saved;
+    p.last_end = saved_end;
 }
 
 pub fn projection(

@@ -85,13 +85,18 @@ theorem bbrv3_edt_launch_monotonic (prev now delay : Nat)
   omega
 
 /-- Launch times for a sequence of `(now, delay)` requests. -/
-def edtRun (prev : Nat) : List (Nat × Nat) → List Nat
-  | [] => []
-  | (now, delay) :: rest =>
-    let s := edtStep prev now delay
-    s.1 :: edtRun s.2 rest
+def edtRun (prev : Nat) (requests : List (Nat × Nat)) : List Nat :=
+  requests.foldr (fun (now, delay) scheduleTail previous =>
+    let (launch, next) := edtStep previous now delay
+    launch :: scheduleTail next) (fun _ => []) prev
 
-def Ascending : List Nat → Prop
+@[simp] theorem edtRun_nil (prev : Nat) : edtRun prev [] = [] := rfl
+
+@[simp] theorem edtRun_cons (prev now delay : Nat) (rest : List (Nat × Nat)) :
+    edtRun prev ((now, delay) :: rest) =
+      (edtStep prev now delay).1 :: edtRun (edtStep prev now delay).2 rest := rfl
+
+noncomputable def Ascending : List Nat → Prop
   | [] => True
   | [_] => True
   | a :: b :: rest => a ≤ b ∧ Ascending (b :: rest)
@@ -106,7 +111,7 @@ theorem edtRun_spec (xs : List (Nat × Nat)) :
     ∀ prev, prev ≤ U64MAX → (∀ x ∈ xs, x.1 ≤ U64MAX) →
       (∀ l ∈ edtRun prev xs, prev ≤ l ∧ l ≤ U64MAX) ∧ Ascending (edtRun prev xs) := by
   induction xs with
-  | nil => intro prev _ _; exact ⟨(fun _ h => nomatch h), by simp [edtRun, Ascending]⟩
+  | nil => intro prev _ _; exact ⟨(fun _ h => nomatch h), by simp [Ascending]⟩
   | cons x rest ih =>
     intro prev hprev hall
     obtain ⟨now, delay⟩ := x
@@ -115,7 +120,7 @@ theorem edtRun_spec (xs : List (Nat × Nat)) :
     have hstep := bbrv3_edt_launch_monotonic prev now delay hprev hnow
     obtain ⟨_, hl, hln, _, hlmax, hnmax⟩ := hstep
     obtain ⟨ihmem, ihasc⟩ := ih _ hnmax hrest
-    simp only [edtRun]
+    simp only [edtRun_cons]
     refine ⟨?_, ?_⟩
     · intro l hmem
       cases hmem with

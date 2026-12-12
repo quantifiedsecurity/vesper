@@ -1,0 +1,194 @@
+// Split on the complete Boolean domain. Literal casts preserve the low 64 bits,
+// so equality of signed results is equality of the corresponding bit patterns.
+use self::boolean_contract::{Parser, Report, erase_span, kind, spells, take_word, unlocated, words};
+use self::affine_state::{Inequality, new, variable, literal, contradiction_with_receipts};
+use self::generic_slice_read::unsigned_literal;
+use self::pact_contract::symbol;
+use self::replay::Capture;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{VERIFIED, REFUTED, UNKNOWN, INVALID};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_eof, k_lower};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
+
+const SIGN: u64 = 9223372036854775808;
+const CHOICES: u64 = 2;
+
+fn signed(inout p: Parser, in src: Slice[u8], body: bool) -> Option[u64] {
+    if body && take_word(inout p, in src, in "wrapping_i64") {
+        if !take_word(inout p, in src, in "(") {
+            return Option::None;
+        }
+        let value = unsigned_literal(inout p, in src)?;
+        if !take_word(inout p, in src, in ")") {
+            return Option::None;
+        }
+        return Option::Some(value);
+    }
+    let negative = take_word(inout p, in src, in "-");
+    let magnitude = unsigned_literal(inout p, in src)?;
+    if magnitude > SIGN || (!negative && magnitude == SIGN) {
+        return Option::None;
+    }
+    Option::Some(
+        if negative {
+            wrapping_sub(0, magnitude)
+        } else {
+            magnitude
+        }
+    )
+}
+
+fn prove(
+    actual: u64,
+    expected: u64,
+    choice: bool,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut arena = new(1);
+    let selector = variable(inout arena, 0)?;
+    let selected = literal(inout arena, if choice { 1 } else { 0 });
+    let mut domain = ChunkSeq::new[Inequality]();
+    domain.push(Inequality { lhs: selector, rhs: selected, strict: false });
+    domain.push(Inequality { lhs: selected, rhs: selector, strict: false });
+    let path = ChunkSeq::new[Inequality]();
+    if contradiction_with_receipts(
+        in arena,
+        in domain,
+        in path,
+        Option::None,
+        in clause,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return Option::None;
+    }
+    let a = literal(inout arena, actual);
+    let b = literal(inout arena, expected);
+    for direction in 0..CHOICES {
+        let lt = if direction == 0 {
+            Inequality { lhs: a, rhs: b, strict: true }
+        } else {
+            Inequality { lhs: b, rhs: a, strict: true }
+        };
+        let status = contradiction_with_receipts(
+            in arena,
+            in domain,
+            in path,
+            Option::Some(lt),
+            in clause,
+            budget,
+            inout receipts
+        );
+        if status != VERIFIED {
+            return Option::Some(status);
+        }
+    }
+    Option::Some(VERIFIED)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())?;
+    if !take_word(inout p, in src, in "(")
+        || spells(in p, in src, in "result")
+        || spells(in p, in src, in "r#result")
+        || spells(in p, in src, in "_")
+    {
+        return Option::None;
+    }
+    let flag = symbol(inout p, k_lower())?;
+    if !words(inout p, in src, in ": bool ) -> i64") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    let mut expected = ChunkSeq::new[u64]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    for i in 0..CHOICES {
+        starts.push(w32(in p.tokens.start, p.pos));
+        if !take_word(inout p, in src, in "ensures")
+            || (i != 0 && !take_word(inout p, in src, in "!"))
+            || symbol(inout p, k_lower()) != Option::Some(flag)
+            || !words(inout p, in src, in "== > result ==")
+        {
+            return Option::None;
+        }
+        expected.push(signed(inout p, in src, false)?);
+        ends.push(p.last_end);
+    }
+    let end = p.last_end;
+    if !words(inout p, in src, in "{ if") {
+        return Option::None;
+    }
+    let invert = take_word(inout p, in src, in "!");
+    if symbol(inout p, k_lower()) != Option::Some(flag) || !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let yes = signed(inout p, in src, true)?;
+    if !words(inout p, in src, in "} else {") {
+        return Option::None;
+    }
+    let no = signed(inout p, in src, true)?;
+    if !words(inout p, in src, in "} }") || kind(in p) != k_eof() {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut decline = 0u64;
+    let l = lowered_from_source(in source.as_str(), inout decline)?;
+    if l.program.fn_count() != 1 {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(CHOICES);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        let mut place = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout place);
+        bind_program(inout receipts, in place.as_slice());
+    }
+    for i in 0..CHOICES {
+        let choice = i == 0;
+        let actual = if choice != invert { yes } else { no };
+        let lo = starts.try_get(i)?;
+        let hi = ends.try_get(i)?;
+        let status = prove(
+            actual,
+            expected.try_get(i)?,
+            choice,
+            in src[lo..hi],
+            budget,
+            inout receipts
+        )
+            .unwrap_or(INVALID);
+        if status != VERIFIED {
+            return Option::Some(Report { status: status, start: lo, end: hi });
+        }
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

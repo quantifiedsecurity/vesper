@@ -1,0 +1,98 @@
+"""Exercise the strict audit when Lean combines names from different imports."""
+
+load("./lib/process.axl", "capture", "command", "scratch_dir")
+
+_PROOF = "theorem diamond : True := True.intro\n"
+_PRIVATE = "private theorem helper : True := True.intro\ntheorem equation : True := helper\n"
+_MODULES = {
+    "First": _PROOF,
+    "Exact": _PROOF,
+    "Second": "theorem diamond : True := Eq.mp (Eq.refl True) True.intro\n",
+    "Postulate": "axiom diamond : True\n",
+    "Clean": "import First\nimport Exact\ntheorem clean : True := diamond\n",
+    "Conflict": "import First\nimport Second\ntheorem conflict : True := diamond\n",
+    "Subsumed": "import First\nimport Postulate\ntheorem subsumed : True := diamond\n",
+    "Split": "module\npublic theorem visible : True := True.intro\nprivate theorem hidden : True := True.intro\n",
+    "LeftPrivate": _PRIVATE,
+    # Only this helper depends on propext. The equation using the helper
+    # has the same header and private shape as the one in LeftPrivate.
+    "RightPrivate": _PRIVATE.replace("True.intro", "Eq.mp (propext (Iff.rfl : True ↔ True)) True.intro"),
+    "RightPublic": _PRIVATE.removeprefix("private "),
+    "RightRenamed": _PRIVATE.replace("helper", "different"),
+    "PrivatePair": "import LeftPrivate\nimport RightPrivate\n",
+    "ChangedVisibility": "import LeftPrivate\nimport RightPublic\n",
+    "ChangedHelper": "import LeftPrivate\nimport RightRenamed\n",
+}
+
+def _run(ctx, lean, args, root, env, expected_code = 0):
+    result = command(ctx, lean, ["-j1"] + args, root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    output = result.stdout + result.stderr
+    if result.status.code != expected_code or "PANIC" in output:
+        fail("Unexpected Lean result for %s, wanted exit %d\n%s" % (args, expected_code, output))
+    return output
+
+def _test(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    helper = root + "/tools/proof-audit"
+    lean = ctx.std.env.var("VESPER_LEAN") or ctx.std.process.which("lean")
+    if not lean:
+        fail("Cannot find Lean")
+    expected = ctx.std.fs.read_to_string(root + "/lean-toolchain").strip().rpartition(":v")[2]
+    if not expected or "version " + expected + "," not in capture(ctx, lean, ["--version"], root):
+        fail("Expected Lean " + expected)
+    work = scratch_dir(ctx, "vesper-model-audit-test-")
+    artifacts = work + "/artifacts"
+    ctx.std.fs.create_dir(artifacts)
+    _run(ctx, lean, ["-o", work + "/Audit.olean", "Audit.lean"], helper, {"LEAN_PATH": work})
+    # All examples must elaborate, including those for which the merged
+    # environment would conceal a conflicting raw declaration.
+    for name, source in _MODULES.items():
+        ctx.std.fs.write(artifacts + "/" + name + ".lean", source)
+        _run(ctx, lean, ["-o", name + ".olean", name + ".lean"], artifacts, {"LEAN_PATH": artifacts})
+    for name, code, evidence in [
+        ("Clean", 0, ["checked Clean:", "module Exact", "module First"]),
+        ("Split", 0, ["checked Split: 2 declarations", "module Split"]),
+        ("Subsumed", 1, ["axiom declared by Postulate: diamond"]),
+        ("Conflict", 1, ["import changed declaration in ", ": diamond"]),
+        ("PrivatePair", 0, ["checked PrivatePair:", "module LeftPrivate", "module RightPrivate"]),
+        ("ChangedVisibility", 1, ["import changed declaration in ", ": equation"]),
+        ("ChangedHelper", 1, ["import changed declaration in ", ": equation"]),
+    ]:
+        env = {"LEAN_PATH": work, "VESPER_ARTIFACT_ROOT": artifacts, "VESPER_AUDIT_MODULE": name, "VESPER_AUDIT_REPORT": work + "/report.jsonl"}
+        output = _run(ctx, lean, ["ModelAudit.lean"], helper, env, code)
+        if not all([fragment in output for fragment in evidence]):
+            fail("Missing audit evidence for %s\n%s" % (name, output))
+        if not code:
+            report = json.decode(output.splitlines()[-1])
+            origins = {row["module"]: row for row in report["originals"]}
+            if sorted(origins.keys()) != sorted(report["modules"]):
+                fail("Missing original module in " + name)
+            if name == "Clean" and [origins[m]["theorems"] for m in ["First", "Exact"]] != [["diamond"], ["diamond"]]:
+                fail("Missing original theorem after coalescing duplicate")
+            if name == "Split" and len(origins[name]["theorems"]) != 2:
+                fail("Missing theorem from split module")
+            assumptions = report["theorem_axioms"]
+            if sorted(assumptions.keys()) != sorted(report["theorems"]):
+                fail("Missing theorem dependencies in " + name)
+            if name == "Clean" and (assumptions["diamond"] or assumptions["clean"]):
+                fail("Unexpected dependencies of trivial proofs")
+            aliases = report["proof_aliases"]
+            expected = 1 if name == "PrivatePair" else 0
+            if report["proof_alias_count"] != expected or len(aliases) != expected:
+                fail("Incorrect proof alias count for " + name)
+            if aliases:
+                alias = aliases[0]
+                if alias["source_module"] not in ["LeftPrivate", "RightPrivate"] or alias["original_name"] != "equation" or alias["original_group"] != ["equation"] or not alias["name"].startswith("VesperModelAudit.ProofAlias."):
+                    fail("Incorrect proof alias provenance for " + name)
+                right = alias["source_module"] == "RightPrivate"
+                if alias["axioms"] != (["propext"] if right else []) or assumptions["equation"] != ([] if right else ["propext"]):
+                    fail("Conflated canonical and alternate theorem dependencies in " + name)
+        ctx.std.io.stdout.write("Verified %s audit result (exit %d)\n" % (name, code))
+    return 0
+
+model_audit_test = task(
+    kind = "model-audit",
+    group = ["ci", "tests"],
+    summary = "Check duplicate proof bodies, hidden axioms and split Lean modules",
+    implementation = _test,
+)

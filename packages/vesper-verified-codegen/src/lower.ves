@@ -23,12 +23,13 @@
 //   with more than 63 failure types is answered `not ported`.
 
 use self::machine::{
-    BIT_AND, BIT_OR, BIT_XOR, C_EQ, C_GE, C_GT, C_LE, C_LT, C_NE, K_BOOL, K_F64, K_I64, K_U32,
-    K_U64, K_U8, LIR_ARITH, LIR_BITWISE, LIR_BRANCH_ZERO, LIR_CALL, LIR_COMPARE, LIR_CONST,
-    LIR_ENTER, LIR_FARITH, LIR_FCOMPARE, LIR_FNEG, LIR_JUMP, LIR_LABEL, LIR_LOAD_IN, LIR_LOAD_OUT,
-    LIR_LOAD_PTR, LIR_MOVE, LIR_NEG, LIR_NOT, LIR_RETURN, LIR_SCOPE, LIR_STORE_IN, LIR_STORE_OUT,
-    LIR_STORE_PTR, LIR_TRAP, LIR_WRAPPING, Lir, Lowered, lowered_new, OP_ADD, OP_DIV, OP_MUL,
-    OP_REM, OP_SUB, T_DIV0, T_OVERFLOW, T_REGION, T_UNREACHABLE, catchable_traps
+    LIR_READ_OUT, WORD_RAW, WORD_SIGNED, WORD_UNSIGNED, BIT_AND, BIT_OR, BIT_XOR, C_EQ, C_GE, C_GT,
+    C_LE, C_LT, C_NE, K_BOOL, K_F64, K_I64, K_U32, K_U64, K_U8, LIR_ARITH, LIR_BITWISE,
+    LIR_BRANCH_ZERO, LIR_CALL, LIR_COMPARE, LIR_CONST, LIR_ENTER, LIR_FARITH, LIR_FCOMPARE,
+    LIR_FNEG, LIR_JUMP, LIR_LABEL, LIR_LOAD_IN, LIR_LOAD_OUT, LIR_LOAD_PTR, LIR_MOVE, LIR_NEG,
+    LIR_NOT, LIR_RETURN, LIR_SCOPE, LIR_STORE_IN, LIR_STORE_OUT, LIR_STORE_PTR, LIR_TRAP,
+    LIR_WRAPPING, Lir, Lowered, lowered_new, OP_ADD, OP_DIV, OP_MUL, OP_REM, OP_SUB, T_DIV0,
+    T_OVERFLOW, T_REGION, T_UNREACHABLE, catchable_traps
 };
 use self::certificate::{put_debug};
 use self::evidence::{Sites, less, sites_new};
@@ -717,6 +718,22 @@ fn sh_len(s: Sh) -> u64 {
 
 fn sh_kind(in lw: Lw, s: Sh, i: u64) -> u8 {
     lw.sword(add(s.a, i)).kind
+}
+
+fn word_read(in lw: Lw, s: Sh, i: u64) -> u8 {
+    let word = lw.sword(add(s.a, i));
+    if word.kind == K_I64 {
+        return WORD_SIGNED;
+    }
+    if word.kind == K_U64 {
+        for j in 0..word.pn {
+            if u32_at(in lw.paths, add(word.pa, j)) == lw.sy.payload {
+                return WORD_RAW;
+            }
+        }
+        return WORD_UNSIGNED;
+    }
+    WORD_RAW
 }
 
 // `Shape::range`: the words whose path starts with `path` (symbols
@@ -3392,10 +3409,16 @@ fn handle_fail(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
     call(inout lw, inout fl, in plan, ret, in args2, dst);
     push(inout fl, lir(LIR_JUMP, 0, 0, end, 0, 0));
     push(inout fl, lir(LIR_LABEL, 0, 0, handler, 0, 0));
-    let words = words_of(inout lw, h.error, fl.f.name);
-    let payload = alloc(in lw, inout fl, words);
-    for k in 0..words {
-        push(inout fl, lir(LIR_LOAD_OUT, 0, 0, add(payload, k), inc(k), 0));
+    let sh = shape(inout lw, h.error, fl.f.name);
+    let payload = alloc(in lw, inout fl, sh.n);
+    for k in 0..sh.n {
+        let mode = word_read(in lw, sh, k);
+        let tag = if mode == WORD_RAW {
+            LIR_LOAD_OUT
+        } else {
+            LIR_READ_OUT
+        };
+        push(inout fl, lir(tag, mode, 0, add(payload, k), inc(k), 0));
     }
     let args3 = nested_args(inout lw, inout fl, in plan, raisef, aliases, h.raise_bind, payload);
     call(inout lw, inout fl, in plan, raisef, in args3, dst);
@@ -3410,9 +3433,9 @@ fn word(in lw: Lw, inout fl: Fl, v: u64) -> u64 eff [Fail[VErr]] {
     dst
 }
 
-fn load_ptr(in lw: Lw, inout fl: Fl, ptr: u64, offset: u64) -> u64 eff [Fail[VErr]] {
+fn load_heap_word(in lw: Lw, inout fl: Fl, ptr: u64, offset: u64) -> u64 eff [Fail[VErr]] {
     let dst = alloc(in lw, inout fl, 1);
-    push(inout fl, lir(LIR_LOAD_PTR, 0, 0, dst, ptr, offset));
+    push(inout fl, lir(LIR_LOAD_PTR, WORD_UNSIGNED, 0, dst, ptr, offset));
     dst
 }
 
@@ -3428,16 +3451,19 @@ fn add_u64(in lw: Lw, inout fl: Fl, a: u64, b: u64) -> u64 eff [Fail[VErr]] {
 
 // Abort with the region trap unless `a <= b` (unsigned).
 fn region_bound(in lw: Lw, inout fl: Fl, a: u64, b: u64) eff [Fail[VErr]] {
-    let ok = alloc(in lw, inout fl, 1);
-    push(inout fl, lir(LIR_COMPARE, C_LE, K_U64, ok, a, b));
-    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, ok, widen_u64(T_REGION), 0));
+    let exceeded = alloc(in lw, inout fl, 1);
+    let within_bound = fresh(inout fl);
+    push(inout fl, lir(LIR_COMPARE, C_GT, K_U64, exceeded, a, b));
+    push(inout fl, lir(LIR_BRANCH_ZERO, 0, 0, exceeded, within_bound, 0));
+    push(inout fl, lir(LIR_TRAP, T_REGION, 0, 0, 0, 0));
+    push(inout fl, lir(LIR_LABEL, 0, 0, within_bound, 0, 0));
 }
 
 // `heap_alloc`: bump-allocate `words` heap words: (globals pointer, first
 // word, words in use before, words in use after).
 fn heap_alloc(in lw: Lw, inout fl: Fl, words: u64) -> (u64, u64, u64, u64) eff [Fail[VErr]] {
     let globals = word(in lw, inout fl, 0);
-    let top = load_ptr(in lw, inout fl, globals, G_TOP);
+    let top = load_heap_word(in lw, inout fl, globals, G_TOP);
     let base = word(in lw, inout fl, GLOBALS);
     let first = add_u64(in lw, inout fl, top, base);
     let n = word(in lw, inout fl, words);
@@ -3487,7 +3513,7 @@ fn region_block(
     let (globals, header, top, after) = heap_alloc(in lw, inout fl, HEADER);
     let zero = word(in lw, inout fl, 0);
     let cap = word(in lw, inout fl, capacity);
-    let prev = load_ptr(in lw, inout fl, globals, G_INNER);
+    let prev = load_heap_word(in lw, inout fl, globals, G_INNER);
     store_ptr(inout fl, header, H_USED, zero);
     store_ptr(inout fl, header, H_ALLOCS, zero);
     store_ptr(inout fl, header, H_PREV, prev);
@@ -3517,10 +3543,10 @@ fn region_block(
 // (the pin).
 fn region_close(inout lw: Lw, inout fl: Fl, header: u64) eff [Fail[VErr]] {
     let globals = word(in lw, inout fl, 0);
-    let prev = load_ptr(in lw, inout fl, header, H_PREV);
+    let prev = load_heap_word(in lw, inout fl, header, H_PREV);
     store_ptr(inout fl, globals, G_INNER, prev);
-    let start = load_ptr(in lw, inout fl, header, H_START);
-    let pin = load_ptr(in lw, inout fl, globals, G_PIN);
+    let start = load_heap_word(in lw, inout fl, header, H_START);
+    let pin = load_heap_word(in lw, inout fl, globals, G_PIN);
     let keep = alloc(in lw, inout fl, 1);
     push(inout fl, lir(LIR_COMPARE, C_GT, K_U64, keep, pin, start));
     let use_start = fresh(inout fl);
@@ -3593,12 +3619,12 @@ fn region_operation(
             Fail::raise(err(E_LIMIT, sink d));
         }
         // `vesper.region.accounting/1`: the bytes, then the count.
-        let used = load_ptr(in lw, inout fl, header, H_USED);
+        let used = load_heap_word(in lw, inout fl, header, H_USED);
         let b = word(in lw, inout fl, bytes);
         let used2 = add_u64(in lw, inout fl, used, b);
-        let cap = load_ptr(in lw, inout fl, header, H_CAP);
+        let cap = load_heap_word(in lw, inout fl, header, H_CAP);
         region_bound(in lw, inout fl, used2, cap);
-        let allocs = load_ptr(in lw, inout fl, header, H_ALLOCS);
+        let allocs = load_heap_word(in lw, inout fl, header, H_ALLOCS);
         let one = word(in lw, inout fl, 1);
         let allocs2 = add_u64(in lw, inout fl, allocs, one);
         let max = word(in lw, inout fl, MAX_ALLOCATIONS);
@@ -3611,7 +3637,7 @@ fn region_operation(
         let (globals, first, top, after) = heap_alloc(in lw, inout fl, words);
         // An allocation in a region that is not the innermost pins the heap
         // words below it until the outer region closes.
-        let inner = load_ptr(in lw, inout fl, globals, G_INNER);
+        let inner = load_heap_word(in lw, inout fl, globals, G_INNER);
         let outer = alloc(in lw, inout fl, 1);
         push(inout fl, lir(LIR_COMPARE, C_NE, K_U64, outer, inner, header));
         let skip = fresh(inout fl);
@@ -3629,7 +3655,8 @@ fn region_operation(
         let (ptr, ps) = value(in lw, in fl, region_arg(in lw, callee, a, n, 0));
         let (dst, sh) = value_of(inout lw, inout fl, dest, ins.ty);
         for k in 0..sh.n {
-            push(inout fl, lir(LIR_LOAD_PTR, 0, 0, add(dst, k), ptr, k));
+            let mode = word_read(in lw, sh, k);
+            push(inout fl, lir(LIR_LOAD_PTR, mode, 0, add(dst, k), ptr, k));
         }
         return;
     }
@@ -3645,7 +3672,7 @@ fn region_operation(
     }
     if callee == sy.rused {
         let (dst, sh) = value_of(inout lw, inout fl, dest, ins.ty);
-        push(inout fl, lir(LIR_LOAD_PTR, 0, 0, dst, header, H_USED));
+        push(inout fl, lir(LIR_LOAD_PTR, WORD_UNSIGNED, 0, dst, header, H_USED));
         return;
     }
     let mut d = tx("region operation '");
@@ -4577,7 +4604,30 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         }
         fl.stubs.clear();
         push(inout fl, lir(LIR_SCOPE, 0, 0, widen_u64(T_OVERFLOW), widen_u64(T_DIV0), 0));
+        // Keep the scope reset inside this frame even if reached.
+        push(inout fl, lir(LIR_TRAP, T_UNREACHABLE, 0, 0, 0, 0));
     }
+    // A label can be jumped to, and scope markers define trap destinations
+    // lexically. Other rows after an unconditional transfer have no entry.
+    let mut retained = ChunkSeq::new[Lir]();
+    let mut reachable = true;
+    for i in 0..fl.rows.len() {
+        match fl.rows.try_get(i) {
+            Option::Some(r) => {
+                if r.tag == LIR_LABEL || r.tag == LIR_SCOPE {
+                    reachable = true;
+                }
+                if reachable {
+                    retained.push(r);
+                }
+                if r.tag == LIR_RETURN || r.tag == LIR_TRAP || r.tag == LIR_JUMP {
+                    reachable = false;
+                }
+            }
+            Option::None => {}
+        };
+    }
+    fl.rows = retained;
     let slots = compact_frame(inout fl.rows, fl.next_slot);
     let words = add(slots, fl.out_words);
     if words > MAX_FRAME_WORDS {
@@ -4777,7 +4827,7 @@ const SLOT_F3: u8 = 4;
 // uses f1. The reads use ascending field order, before any write.
 fn slot_fields(r: Lir) -> (u8, u8) {
     let t = r.tag;
-    if t == LIR_CONST || t == LIR_LOAD_OUT || t == LIR_LOAD_IN {
+    if t == LIR_CONST || t == LIR_LOAD_OUT || t == LIR_LOAD_IN || t == LIR_READ_OUT {
         return (0, SLOT_F1);
     }
     if t == LIR_BRANCH_ZERO {

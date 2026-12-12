@@ -1,0 +1,284 @@
+// Project normal returns of the name resolver. A call that raises a Fail
+// effect has no normal edge. Only cross initializers with no non-local exit.
+// All selected expressions are pure on their normal paths.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, ordinary_module, spells, take_word, unlocated, words
+};
+use self::declaration_context::{EFFECTS, skip_to};
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, VERIFIED, UNKNOWN};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+
+pub const TAG: Str = "c_function_tag";
+const ONE: Str = "( at : i64 ) ->";
+const PARAMS: Str = "( at : i64 , named : bool , depth : i64 ) ->";
+const DEPTH: Str = "depth > c_max_type_depth ( )";
+const NONFUNCTION: Str = "ensures ( depth <= c_max_type_depth ( ) &&";
+const FUNCTION_TEST: Str = ". tag == c_function_tag ( )";
+const COMPARISON: Str = ". tag != c_function_tag ( ) ) == > result == c_same (";
+
+fn init(inout p: Parser, in src: Slice[u8], in prefix: Str) -> bool {
+    words(inout p, in src, in prefix) && skip_to(inout p, in src, in ";")
+}
+
+fn declaration(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "ensures result . start == c_token ( at ) . start {")
+        && words(inout p, in src, in "let head = c_token ( at ) ; let start = head . start ;")
+        && init(inout p, in src, in "let first =")
+        && init(inout p, in src, in "let mode =")
+        && init(inout p, in src, in "let at =")
+        && init(inout p, in src, in "let kind =")
+        && init(inout p, in src, in "let name =")
+        && init(inout p, in src, in "let body =")
+        && words(inout p, in src, in "if c_kind ( body ) == lbracket_kind ( ) {")
+        && init(inout p, in src, in "let unsupported =")
+        && words(
+            inout p,
+            in src,
+            in "CDecl { kind : kind , mode : mode , name : name , start : start , body : body , end : body }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "} else { CDecl { kind : kind , mode : mode , name : name , start : start , body : body , end : c_group ( body , 0 ) } } }"
+        )
+}
+
+fn signature(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "ensures result . effects >= 0 == > result . body == c_row_end ( result . effects ) {"
+    )
+        && init(inout p, in src, in "let next =")
+        && init(inout p, in src, in "let next =")
+        && init(inout p, in src, in "let next =")
+        && init(inout p, in src, in "let params =")
+        && init(inout p, in src, in "let next =")
+        && init(inout p, in src, in "let ret =")
+        && init(inout p, in src, in "let effects =")
+        && words(
+            inout p,
+            in src,
+            in "let body = if effects < 0 { ret . next } else { c_row_end ( effects ) } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "CSignature { params : params , result : ret . ty , effects : effects , body : body } }"
+        )
+}
+
+fn comparison(inout p: Parser, in src: Slice[u8], join: bool) -> bool {
+    let left = if join { "a" } else { "expected" };
+    let right = if join { "b" } else { "actual" };
+    let args = if join {
+        "a , b , depth )"
+    } else {
+        "expected , actual , depth )"
+    };
+    words(inout p, in src, in NONFUNCTION)
+        && take_word(inout p, in src, in left)
+        && words(inout p, in src, in COMPARISON)
+        && words(inout p, in src, in args)
+        && words(inout p, in src, in "{ if")
+        && words(inout p, in src, in DEPTH)
+        && words(inout p, in src, in "{")
+        && skip_to(inout p, in src, in "}")
+        && words(inout p, in src, in "else if")
+        && take_word(inout p, in src, in left)
+        && words(inout p, in src, in FUNCTION_TEST)
+        && words(inout p, in src, in "&&")
+        && take_word(inout p, in src, in right)
+        && words(inout p, in src, in FUNCTION_TEST)
+        && take_word(inout p, in src, in "{")
+        && skip_to(inout p, in src, in "}")
+        && words(inout p, in src, in "else { c_same (")
+        && words(inout p, in src, in args)
+        && words(inout p, in src, in "} }")
+}
+
+fn type_at(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in NONFUNCTION)
+        && words(
+            inout p,
+            in src,
+            in "c_token ( at ) . kind == fn_kind ( ) ) == > result . ty . tag == c_function_tag ( ) { if"
+        )
+        && words(inout p, in src, in DEPTH)
+        && take_word(inout p, in src, in "{")
+        && skip_to(inout p, in src, in "}")
+        && words(
+            inout p,
+            in src,
+            in "else { let t = c_token ( at ) ; if t . kind == fn_kind ( ) || ( mode_token ( t . kind ) && c_kind ( t . end ) == fn_kind ( ) ) {"
+        )
+        && init(inout p, in src, in "let sig =")
+        && words(
+            inout p,
+            in src,
+            in "CTypeAt { ty : CType { tag : c_function_tag ( ) , at : t . start } , next : sig . body } }"
+        )
+        && words(inout p, in src, in "else if")
+        && skip_to(inout p, in src, in "{")
+        && take_word(inout p, in src, in "{")
+        && skip_to(inout p, in src, in "}")
+        && words(inout p, in src, in "else if")
+        && skip_to(inout p, in src, in "{")
+        && take_word(inout p, in src, in "{")
+        && skip_to(inout p, in src, in "}")
+        && words(inout p, in src, in "else {")
+        && skip_to(inout p, in src, in "}")
+        && words(inout p, in src, in "} }")
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let named = take_word(inout p, in src, in "c_function_named");
+    let param = take_word(inout p, in src, in "c_param");
+    let sig = take_word(inout p, in src, in "c_signature");
+    let decl = take_word(inout p, in src, in "c_decl");
+    let ty = take_word(inout p, in src, in "c_type");
+    let join = take_word(inout p, in src, in "c_join_shape");
+    let compatible = take_word(inout p, in src, in "c_compatible");
+    let header = if named || decl {
+        words(inout p, in src, in ONE)
+            && take_word(inout p, in src, in if named { "bool" } else { "CDecl" })
+    } else if param || sig {
+        words(inout p, in src, in PARAMS)
+            && take_word(inout p, in src, in if param { "CParam" } else { "CSignature" })
+    } else if ty {
+        words(inout p, in src, in "( at : i64 , depth : i64 ) -> CTypeAt")
+    } else if join {
+        words(inout p, in src, in "( a : CType , b : CType , depth : i64 ) -> bool")
+    } else {
+        compatible
+            && words(
+                inout p,
+                in src,
+                in "( expected : CType , actual : CType , depth : i64 ) -> bool"
+            )
+    };
+    if !header || !words(inout p, in src, in EFFECTS) {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    let begin = p.pos;
+    if !skip_to(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let end = p.last_end;
+    p.pos = begin;
+    let ok = if named {
+        words(
+            inout p,
+            in src,
+            in "ensures result == ( c_kind ( c_next ( c_function_head ( at ) ) ) == lower_kind ( ) )"
+        )
+            && words(
+                inout p,
+                in src,
+                in "{ c_kind ( c_next ( c_function_head ( at ) ) ) == lower_kind ( ) }"
+            )
+    } else if param {
+        words(inout p, in src, in "ensures result . pass == c_pass ( c_kind ( at ) ) {")
+            && init(inout p, in src, in "let start =")
+            && init(inout p, in src, in "let name =")
+            && init(inout p, in src, in "let ty_at =")
+            && init(inout p, in src, in "let ty =")
+            && words(
+                inout p,
+                in src,
+                in "CParam { name : name , ty : ty . ty , pass : c_pass ( c_kind ( at ) ) , next : ty . next } }"
+            )
+    } else if decl {
+        declaration(inout p, in src)
+    } else if sig {
+        signature(inout p, in src)
+    } else if ty {
+        type_at(inout p, in src)
+    } else {
+        comparison(inout p, in src, join)
+    };
+    if !ok {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+        || !self::ghost_linear::ordinary_checked(in executable.as_str())
+    {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    // Project to an arbitrary Boolean observation of the selected field.
+    // Keep the unselected arm unconstrained on conditional returns.
+    let mut f = formula_new();
+    let depth_ok = atom(inout f)?;
+    let tag = atom(inout f)?;
+    let other_tag = atom(inout f)?;
+    let value = atom(inout f)?;
+    let other = atom(inout f)?;
+    let limit = atom(inout f)?;
+    let guard = if ty || compatible || join {
+        assertion(inout f, depth_ok, tag)?
+    } else {
+        tag
+    };
+    let observed = if ty || compatible || join {
+        let inner = if ty {
+            branch(inout f, tag, value, other)?
+        } else {
+            let fallback = branch(inout f, other_tag, other, value)?;
+            branch(inout f, tag, value, fallback)?
+        };
+        branch(inout f, depth_ok, inner, limit)?
+    } else if sig {
+        branch(inout f, tag, value, other)?
+    } else {
+        value
+    };
+    let forward = assume(inout f, observed, value)?;
+    let reverse = assume(inout f, value, observed)?;
+    let same = assertion(inout f, forward, reverse)?;
+    let goal = if ty || compatible || join || sig {
+        assume(inout f, guard, same)?
+    } else {
+        same
+    };
+    let truth = assume(inout f, value, value)?;
+    if check_with_receipts(in f.tags, in f.a, in f.b, truth, goal, budget, inout receipts)
+        != VERIFIED
+    {
+        return Option::None;
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

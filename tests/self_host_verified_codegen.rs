@@ -36,11 +36,14 @@ mod check_harness;
 mod check_words;
 #[path = "common/ir_words.rs"]
 mod ir_words;
+#[path = "common/verified_certificate_words.rs"]
+mod verified_certificate_words;
 #[path = "common/verified_words.rs"]
 mod verified_words;
 
 use check_harness::*;
 use std::sync::OnceLock;
+use verified_certificate_words::*;
 use verified_words::*;
 use vesper::verified_codegen::{self as verified, Lir};
 
@@ -51,73 +54,6 @@ fn package() -> &'static Package {
 
 fn entry(name: &str) -> Entry {
     package().entry(name, true)
-}
-
-fn arith(op: verified::ArithOp) -> u64 {
-    op as u64
-}
-
-fn kind(k: verified::Kind) -> u64 {
-    k as u64
-}
-
-/// One row as the package reads it: `tag | op << 8 | kind << 16`, then the
-/// variant's other fields in declaration order.
-fn encode_row(row: &Lir, out: &mut Vec<u64>) {
-    let head = |tag: u64, op: u64, k: u64| tag | op << 8 | k << 16;
-    let w = |x: u32| u64::from(x);
-    let words: [u64; 4] = match *row {
-        Lir::Const { dst, word } => [head(0, 0, 0), w(dst), word, 0],
-        Lir::Move { dst, src } => [head(1, 0, 0), w(dst), w(src), 0],
-        Lir::Arith {
-            op,
-            kind: k,
-            dst,
-            a,
-            b,
-        } => [head(2, arith(op), kind(k)), w(dst), w(a), w(b)],
-        Lir::Wrapping {
-            op,
-            kind: k,
-            dst,
-            a,
-            b,
-        } => [head(3, op as u64, kind(k)), w(dst), w(a), w(b)],
-        Lir::Neg { kind: k, dst, a } => [head(4, 0, kind(k)), w(dst), w(a), 0],
-        Lir::Not { dst, a } => [head(5, 0, 0), w(dst), w(a), 0],
-        Lir::Compare {
-            cond,
-            kind: k,
-            dst,
-            a,
-            b,
-        } => [head(6, cond as u64, kind(k)), w(dst), w(a), w(b)],
-        Lir::FArith { op, dst, a, b } => [head(7, op as u64, 0), w(dst), w(a), w(b)],
-        Lir::FNeg { dst, a } => [head(8, 0, 0), w(dst), w(a), 0],
-        Lir::FCompare { cond, dst, a, b } => [head(9, cond as u64, 0), w(dst), w(a), w(b)],
-        Lir::StoreOut { index, src } => [head(10, 0, 0), w(index), w(src), 0],
-        Lir::LoadOut { dst, index } => [head(11, 0, 0), w(dst), w(index), 0],
-        Lir::LoadIn { dst, index } => [head(12, 0, 0), w(dst), w(index), 0],
-        Lir::StoreIn { index, src } => [head(13, 0, 0), w(index), w(src), 0],
-        Lir::LoadPtr { dst, ptr, offset } => [head(14, 0, 0), w(dst), w(ptr), w(offset)],
-        Lir::StorePtr { ptr, offset, src } => [head(15, 0, 0), w(ptr), w(offset), w(src)],
-        Lir::Call { callee } => [head(16, 0, 0), w(callee), 0, 0],
-        Lir::Label(l) => [head(17, 0, 0), w(l), 0, 0],
-        Lir::Jump(l) => [head(18, 0, 0), w(l), 0, 0],
-        Lir::BranchZero { cond, target } => [head(19, 0, 0), w(cond), w(target), 0],
-        Lir::Enter { words } => [head(20, 0, 0), w(words), 0, 0],
-        Lir::Return => [head(21, 0, 0), 0, 0, 0],
-        Lir::Trap(k) => [head(22, k as u64, 0), 0, 0, 0],
-        Lir::Bitwise {
-            op,
-            kind: k,
-            dst,
-            a,
-            b,
-        } => [head(24, op as u64, kind(k)), w(dst), w(a), w(b)],
-        Lir::Scope { ovf, div0 } => [head(23, 0, 0), w(ovf), w(div0), 0],
-    };
-    out.extend(words);
 }
 
 fn input(rows: &[Lir]) -> Vec<u8> {
@@ -206,7 +142,7 @@ fn random_rows(n: usize) -> Vec<Lir> {
         let cmp_kinds = [Kind::U8, Kind::U32, Kind::U64, Kind::I64, Kind::Bool];
         let ck = cmp_kinds[(r >> 8) as usize % cmp_kinds.len()];
         let cond = Cond::ALL[(r >> 16) as usize % Cond::ALL.len()];
-        let row = match r % 25 {
+        let row = match r % 26 {
             0 => Lir::Const {
                 dst: x,
                 word: next(),
@@ -260,6 +196,7 @@ fn random_rows(n: usize) -> Vec<Lir> {
                 dst: x,
                 ptr: y,
                 offset: z,
+                mode: verified::WordRead::ALL[(r >> 16) as usize % 3],
             },
             15 => Lir::StorePtr {
                 ptr: x,
@@ -280,7 +217,12 @@ fn random_rows(n: usize) -> Vec<Lir> {
                 a: y,
                 b: z,
             },
-            _ => Lir::Scope { ovf: x, div0: y },
+            24 => Lir::Scope { ovf: x, div0: y },
+            _ => Lir::ReadOut {
+                dst: x,
+                index: y,
+                mode: verified::WordRead::ALL[(r >> 16) as usize % 3],
+            },
         };
         rows.push(row);
     }
@@ -613,59 +555,6 @@ use verified::certificate::{self, Certificate};
 /// `Artifact::lir`: each function's name and slot-IR rows.
 type Program = Vec<(String, Vec<Lir>)>;
 
-fn loc_key(l: verified::Loc) -> u64 {
-    match l {
-        verified::Loc::Slot(i) => u64::from(i),
-        verified::Loc::Out(i) => 1 << 32 | u64::from(i),
-        verified::Loc::In(i) => 2 << 32 | u64::from(i),
-    }
-}
-
-fn fact_word(l: verified::Loc, k: verified::Kind) -> u64 {
-    loc_key(l) << 3 | k as u64
-}
-
-fn put_name(name: &str, words: &mut Vec<u64>) {
-    words.push(name.len() as u64);
-    for chunk in name.as_bytes().chunks(8) {
-        let mut b = [0u8; 8];
-        b[..chunk.len()].copy_from_slice(chunk);
-        words.push(u64::from_le_bytes(b));
-    }
-}
-
-fn program_words(program: &[(String, Vec<Lir>)], words: &mut Vec<u64>) {
-    words.push(program.len() as u64);
-    for (name, rows) in program {
-        put_name(name, words);
-        words.push(rows.len() as u64);
-        for r in rows {
-            encode_row(r, words);
-        }
-    }
-}
-
-fn cert_words(cert: &Certificate, words: &mut Vec<u64>) {
-    let facts = |a: &[(verified::Loc, verified::Kind)], words: &mut Vec<u64>| {
-        words.push(a.len() as u64);
-        words.extend(a.iter().map(|(l, k)| fact_word(*l, *k)));
-    };
-    words.push(cert.functions.len() as u64);
-    for f in &cert.functions {
-        words.push(f.annotations.len() as u64);
-        for a in &f.annotations {
-            facts(a, words);
-        }
-        facts(&f.post, words);
-        words.push(f.signed_constants.len() as u64);
-        words.extend(f.signed_constants.iter().map(|pc| *pc as u64));
-    }
-}
-
-fn bytes_of(words: &[u64]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
 /// `put_cert` of the Vesper package.
 fn cert_text(cert: &Certificate) -> String {
     use std::fmt::Write as _;
@@ -692,6 +581,15 @@ fn cert_text(cert: &Certificate) -> String {
         }
         out.push('\n');
     }
+    if !cert.variants.is_empty() {
+        let mut words = Vec::new();
+        variant_words(&cert.variants, &mut words);
+        out.push_str("guarded:");
+        for word in words {
+            write!(out, " {word}").unwrap();
+        }
+        out.push('\n');
+    }
     out
 }
 
@@ -708,22 +606,31 @@ fn check_input(program: &[(String, Vec<Lir>)]) -> Vec<u8> {
     bytes_of(&words)
 }
 
-/// Every corpus program the Rust backend lowers (host target), as
-/// `Artifact::lir`.
+/// Preserve the original stride over all checked worlds before filtering
+/// by entry or encodability. At unit stride library-only worlds can be
+/// skipped up front since neither operation can lower them at `main`.
+fn for_each_codegen_case(mut visit: impl FnMut(Case)) {
+    let stride = stride();
+    if stride == 1 {
+        for_each_main_case(visit);
+    } else {
+        for_each_corpus_case_where(|i| i.is_multiple_of(stride), |_, case| visit(case));
+    }
+}
+
+/// Every corpus program the Rust backend lowers before certificate enforcement.
 fn corpus_programs() -> Vec<(String, Program)> {
     let Some(target) = verified::Target::host() else {
         return vec![];
     };
     let options = verified::Options::new(target);
-    corpus()
-        .iter()
-        .step_by(stride())
-        .filter_map(|case| {
-            verified::compile(&case.world, "main", &options)
-                .ok()
-                .map(|a| (case.name.clone(), a.lir))
-        })
-        .collect()
+    let mut programs = Vec::new();
+    for_each_codegen_case(|case| {
+        if let Ok((_, _, Ok(lir))) = verified::lowering_for_test(&case.world, "main", &options) {
+            programs.push((case.name, lir));
+        }
+    });
+    programs
 }
 
 fn check_differs(check: &Entry, what: &str, program: &[(String, Vec<Lir>)]) -> bool {
@@ -834,7 +741,7 @@ fn random_program(rng: &mut Rng) -> Vec<(String, Vec<Lir>)> {
                 4 => (1 << 63) + rng.below(5),
                 _ => rng.next(),
             };
-            let row = match rng.below(26) {
+            let row = match rng.below(27) {
                 0..=2 => Lir::Const { dst: s(rng), word },
                 3 => Lir::Move {
                     dst: s(rng),
@@ -896,6 +803,7 @@ fn random_program(rng: &mut Rng) -> Vec<(String, Vec<Lir>)> {
                     dst: s(rng),
                     ptr: s(rng),
                     offset: 8,
+                    mode: verified::WordRead::ALL[rng.below(3) as usize],
                 },
                 17 => Lir::Call {
                     callee: if rng.below(8) == 0 {
@@ -925,11 +833,16 @@ fn random_program(rng: &mut Rng) -> Vec<(String, Vec<Lir>)> {
                     ovf: if rng.below(2) == 0 { 0 } else { label(rng, f) },
                     div0: if rng.below(2) == 0 { 1 } else { label(rng, f) },
                 },
-                _ => Lir::FCompare {
+                25 => Lir::FCompare {
                     cond: Cond::ALL[rng.below(6) as usize],
                     dst: s(rng),
                     a: s(rng),
                     b: s(rng),
+                },
+                _ => Lir::ReadOut {
+                    dst: s(rng),
+                    index: rng.below(3) as u32,
+                    mode: verified::WordRead::ALL[rng.below(3) as usize],
                 },
             };
             rows.push(row);
@@ -1130,6 +1043,431 @@ fn validate_matches_rust_on_mutated_certificates() {
     println!("flip-gate differential differences={bad} cases={total}");
     assert!(rejected > total / 10, "only {rejected} rejections");
     assert_eq!(bad, 0);
+}
+
+#[test]
+fn nonreturning_call_matches_rust_before_and_after_return_insertion() {
+    use verified::certificate;
+    use verified::{Kind, Loc};
+
+    let validate = entry("validate_text");
+    let mut program = vec![
+        (
+            "main".to_string(),
+            vec![
+                Lir::Label(10),
+                Lir::Enter { words: 1 },
+                Lir::Call { callee: 20 },
+                Lir::Return,
+            ],
+        ),
+        (
+            "forever".to_string(),
+            vec![
+                Lir::Label(20),
+                Lir::Enter { words: 0 },
+                Lir::Label(21),
+                Lir::Jump(21),
+            ],
+        ),
+    ];
+    let mut cert = certificate::generate(&program);
+    cert.functions[0].annotations[3] = vec![(Loc::Out(0), Kind::Bool)];
+    let check = |program: &[(String, Vec<Lir>)], expected: &str| {
+        let mut words = vec![];
+        program_words(program, &mut words);
+        cert_words(&cert, &mut words);
+        assert_eq!(validate.text(&bytes_of(&words)), expected);
+    };
+
+    certificate::validate(&program, &cert).unwrap();
+    check(&program, "ok\n");
+    program[1].1[3] = Lir::Return;
+    let rejected = certificate::validate(&program, &cert).unwrap_err();
+    check(&program, &format!("{rejected}\n"));
+}
+
+#[test]
+fn guarded_certificate_matches_rust_before_and_after_mutation() {
+    use verified::certificate::{
+        self, FunctionCertificate, GuardedFunctionCertificate, GuardedRange, TagTest, VariantState,
+    };
+    use verified::{Cond, Kind, Loc::Slot};
+
+    let validate = entry("validate_text");
+    let rows = vec![
+        Lir::Label(10),
+        Lir::Enter { words: 4 },
+        Lir::Const { dst: 0, word: 1 },
+        Lir::BranchZero {
+            cond: 0,
+            target: 40,
+        },
+        Lir::Const { dst: 1, word: 1 },
+        Lir::Const { dst: 2, word: 200 },
+        Lir::Jump(60),
+        Lir::Label(40),
+        Lir::Const { dst: 1, word: 0 },
+        Lir::Const { dst: 2, word: 1 },
+        Lir::Label(60),
+        Lir::BranchZero {
+            cond: 1,
+            target: 80,
+        },
+        Lir::Return,
+        Lir::Label(80),
+        Lir::Not { dst: 3, a: 2 },
+        Lir::Return,
+    ];
+    let mut annotations = vec![vec![]; rows.len()];
+    annotations[3].push((Slot(0), Kind::Bool));
+    for pc in [5, 6, 9, 10, 11] {
+        annotations[pc].push((Slot(1), Kind::Bool));
+    }
+    for pc in [13, 14] {
+        annotations[pc].push((Slot(2), Kind::Bool));
+    }
+    let mut program = vec![("main".into(), rows)];
+    let mut cert = Certificate {
+        functions: vec![FunctionCertificate {
+            annotations,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut states = vec![vec![VariantState::default(); 12]];
+    for pc in [5, 6] {
+        states[0][pc].values.push((Slot(1), 1));
+    }
+    for pc in [10, 11] {
+        states[0][pc].guards.push(GuardedRange {
+            tag: Slot(1),
+            discriminant: 0,
+            payload: Slot(2),
+            kind: Kind::Bool,
+        });
+    }
+    let check_guarded = |program: &[(String, Vec<Lir>)],
+                         cert: &Certificate,
+                         states: &[GuardedFunctionCertificate],
+                         accepted: bool| {
+        let mut cert = cert.clone();
+        cert.variants = states.to_vec();
+        let rust = certificate::validate(program, &cert);
+        assert_eq!(rust.is_ok(), accepted);
+        let expected = rust.map_or_else(|rejection| format!("{rejection}\n"), |_| "ok\n".into());
+        let mut words = vec![];
+        program_words(program, &mut words);
+        cert_words(&cert, &mut words);
+        assert_eq!(validate.text(&bytes_of(&words)), expected);
+    };
+    let check = |program: &[(String, Vec<Lir>)],
+                 cert: &Certificate,
+                 states: &[Vec<VariantState>],
+                 accepted: bool| {
+        let guarded: Vec<_> = states
+            .iter()
+            .map(|states| GuardedFunctionCertificate {
+                states: states.clone(),
+                ..Default::default()
+            })
+            .collect();
+        check_guarded(program, cert, &guarded, accepted);
+    };
+    check(&program, &cert, &states, true);
+    states[0][11].guards.push(GuardedRange {
+        tag: Slot(1),
+        discriminant: 2,
+        payload: Slot(3),
+        kind: Kind::Bool,
+    });
+    check(&program, &cert, &states, true);
+    states[0][11].guards[1].discriminant = 1;
+    check(&program, &cert, &states, false);
+    states[0][11].guards.pop();
+    let inferred = certificate::check_guarded(&program).expect("generated join guard");
+    check_guarded(&program, &inferred, &inferred.variants, true);
+    let mut fallthrough = program.clone();
+    fallthrough[0].1.push(Lir::Scope {
+        ovf: verified::TrapKind::Overflow.label(),
+        div0: verified::TrapKind::DivisionByZero.label(),
+    });
+    let mut unsealed = inferred.clone();
+    unsealed.functions[0].annotations.push(vec![]);
+    unsealed.variants[0].states.push(VariantState::default());
+    check_guarded(&fallthrough, &unsealed, &unsealed.variants, false);
+    let generate = entry("guarded_certificate_text");
+    assert_eq!(generate.text(&check_input(&program)), cert_text(&inferred));
+    let fallback = entry("certificate_text");
+    for (name, source) in [
+        (
+            "mixed enum",
+            "copy enum E { Byte(u8), Flag(bool) }
+         fn f(e: E) -> bool { match e { E::Flag(b) => !b, E::Byte(_) => false } }
+         fn main() -> (bool, bool) { (f(E::Byte(7)), f(E::Flag(true))) }",
+        ),
+        (
+            "implicit Fail",
+            include_str!("fixtures/verified_codegen/fail_implicit.ves"),
+        ),
+        (
+            "nested explicit Fail",
+            include_str!("fixtures/verified_codegen/fail_try.ves"),
+        ),
+        (
+            "region unit",
+            include_str!("fixtures/verified_codegen/region_unit.ves"),
+        ),
+        (
+            "regions",
+            include_str!("fixtures/verified_codegen/regions.ves"),
+        ),
+        (
+            "Fail across a region",
+            include_str!("fixtures/verified_codegen/region_fail.ves"),
+        ),
+        (
+            "exhausted region",
+            include_str!("fixtures/verified_codegen/region_exhausted.ves"),
+        ),
+        (
+            "syntax pages",
+            include_str!("fixtures/verified_codegen/syntax_pages.ves"),
+        ),
+    ] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let target = verified::Target::from_triple("x86_64-unknown-linux-gnu").unwrap();
+        let lowered = verified::compile(
+            &checked.world,
+            "main",
+            &verified::Options {
+                require_certificate: true,
+                ..verified::Options::new(target)
+            },
+        )
+        .unwrap();
+        assert!(!check_differs(&fallback, name, &lowered.lir));
+    }
+    states[0][10].guards[0].discriminant = 1;
+    check(&program, &cert, &states, false);
+    states[0][10].guards[0].discriminant = 0;
+    states[0][0].values.push((Slot(0), 1));
+    check(&program, &cert, &states, false);
+    states[0][0].values.clear();
+
+    // Refine on the nonzero result of comparing the tag with a literal.
+    let rows = &mut program[0].1;
+    rows[1] = Lir::Enter { words: 7 };
+    rows.splice(
+        11..13,
+        [
+            Lir::Const { dst: 4, word: 0 },
+            Lir::Compare {
+                cond: Cond::Eq,
+                kind: Kind::U64,
+                dst: 5,
+                a: 1,
+                b: 4,
+            },
+            Lir::Not { dst: 6, a: 5 },
+            Lir::BranchZero {
+                cond: 5,
+                target: 70,
+            },
+        ],
+    );
+    rows.extend([Lir::Label(70), Lir::Return]);
+    let annotations = &mut cert.functions[0].annotations;
+    annotations.splice(
+        12..13,
+        [
+            vec![(Slot(1), Kind::Bool), (Slot(4), Kind::Bool)],
+            vec![(Slot(5), Kind::Bool)],
+            vec![(Slot(5), Kind::Bool)],
+        ],
+    );
+    annotations.extend([vec![], vec![]]);
+    let guards = states[0][11].guards.clone();
+    states[0].extend([
+        VariantState {
+            guards: guards.clone(),
+            values: vec![(Slot(4), 0)],
+            ..Default::default()
+        },
+        VariantState {
+            guards,
+            tests: vec![TagTest {
+                condition: 5,
+                tag: Slot(1),
+                discriminant: 0,
+            }],
+            ..Default::default()
+        },
+    ]);
+    let before_branch = states[0][13].clone();
+    states[0].push(before_branch);
+    check(&program, &cert, &states, true);
+    states[0][13].tests[0].discriminant = 1;
+    check(&program, &cert, &states, false);
+    states[0][13].tests[0].discriminant = 0;
+    program[0].1[13] = Lir::Not { dst: 5, a: 5 };
+    check(&program, &cert, &states, false);
+
+    // The caller sends a non-Boolean payload with a different tag.
+    // The callee may read the payload as Boolean only on the guarded edge.
+    use verified::Loc::{In, Out};
+    let caller = vec![
+        Lir::Label(10),
+        Lir::Enter { words: 2 },
+        Lir::Const { dst: 0, word: 1 },
+        Lir::Const { dst: 1, word: 200 },
+        Lir::StoreOut { index: 0, src: 0 },
+        Lir::StoreOut { index: 1, src: 1 },
+        Lir::Call { callee: 20 },
+        Lir::Return,
+    ];
+    let callee = vec![
+        Lir::Label(20),
+        Lir::Enter { words: 3 },
+        Lir::LoadIn { dst: 0, index: 0 },
+        Lir::LoadIn { dst: 1, index: 1 },
+        Lir::BranchZero {
+            cond: 0,
+            target: 22,
+        },
+        Lir::Return,
+        Lir::Label(22),
+        Lir::Not { dst: 2, a: 1 },
+        Lir::Return,
+    ];
+    let ranges = |len, locations: &[(usize, verified::Loc)]| {
+        let mut annotations = vec![vec![]; len];
+        for &(pc, loc) in locations {
+            annotations[pc].push((loc, Kind::Bool));
+        }
+        FunctionCertificate {
+            annotations,
+            ..Default::default()
+        }
+    };
+    let cert = Certificate {
+        functions: vec![
+            ranges(
+                caller.len(),
+                &[(3, Slot(0)), (4, Slot(0)), (5, Out(0)), (6, Out(0))],
+            ),
+            ranges(
+                callee.len(),
+                &[
+                    (0, In(0)),
+                    (1, In(0)),
+                    (2, In(0)),
+                    (3, Slot(0)),
+                    (4, Slot(0)),
+                    (6, Slot(1)),
+                    (7, Slot(1)),
+                ],
+            ),
+        ],
+        ..Default::default()
+    };
+    let program = vec![("caller".into(), caller), ("callee".into(), callee)];
+    let guard = |tag, payload| GuardedRange {
+        tag,
+        discriminant: 0,
+        payload,
+        kind: Kind::Bool,
+    };
+    let mut states = vec![
+        vec![VariantState::default(); 7],
+        vec![VariantState::default(); 5],
+    ];
+    states[0][3].values.push((Slot(0), 1));
+    for (pc, tag, payload) in [
+        (4, Slot(0), Slot(1)),
+        (5, Out(0), Slot(1)),
+        (6, Out(0), Out(1)),
+    ] {
+        states[0][pc].guards.push(guard(tag, payload));
+    }
+    for (pc, tag, payload) in [
+        (0, In(0), In(1)),
+        (1, In(0), In(1)),
+        (2, In(0), In(1)),
+        (3, Slot(0), In(1)),
+        (4, Slot(0), Slot(1)),
+    ] {
+        states[1][pc].guards.push(guard(tag, payload));
+    }
+    check(&program, &cert, &states, true);
+    states[1][0].guards[0].discriminant = 1;
+    check(&program, &cert, &states, false);
+    states[1][0].guards[0].discriminant = 0;
+    let mut guarded: Vec<_> = states
+        .into_iter()
+        .map(|states| GuardedFunctionCertificate {
+            states,
+            ..Default::default()
+        })
+        .collect();
+    let returned = guard(In(0), In(1));
+    guarded[0].states.push(VariantState {
+        guards: vec![guard(Out(0), Out(1))],
+        ..Default::default()
+    });
+    check_guarded(&program, &cert, &guarded, false);
+    for state in &mut guarded[1].states[3..] {
+        state.guards.push(returned);
+    }
+    guarded[1]
+        .states
+        .resize_with(program[1].1.len(), || VariantState {
+            guards: vec![returned],
+            ..Default::default()
+        });
+    guarded[1].post.push(returned);
+    check_guarded(&program, &cert, &guarded, true);
+    guarded[0].states[7].guards.clear();
+    guarded[1].post[0].discriminant = 1;
+    check_guarded(&program, &cert, &guarded, false);
+    guarded[1].post[0] = GuardedRange {
+        kind: Kind::F64,
+        ..returned
+    };
+    check_guarded(&program, &cert, &guarded, false);
+    guarded[1].post[0] = guard(Slot(0), In(1));
+    check_guarded(&program, &cert, &guarded, false);
+
+    let mut program = vec![(
+        "signed_word".into(),
+        vec![
+            Lir::Label(10),
+            Lir::Enter { words: 1 },
+            Lir::Const { dst: 0, word: 0 },
+            Lir::Return,
+        ],
+    )];
+    let mut cert = certificate::generate(&program);
+    for facts in &mut cert.functions[0].annotations {
+        facts.clear();
+    }
+    cert.functions[0].signed_constants.insert(2);
+    let mut states = vec![vec![VariantState::default(); 4]];
+    states[0][3].values.push((Slot(0), -WORD_MODULUS));
+    check(&program, &cert, &states, true);
+    cert.functions[0].signed_constants.clear();
+    check(&program, &cert, &states, false);
+    const LARGE_POSITIVE: u64 = 1 << 32;
+    program[0].1[2] = Lir::Const {
+        dst: 0,
+        word: LARGE_POSITIVE,
+    };
+    cert.functions[0].annotations[3].push((Slot(0), Kind::I64));
+    states[0][3].values[0].1 = i128::from(LARGE_POSITIVE);
+    check(&program, &cert, &states, true);
 }
 
 /// ABBA: Rust's `certificate::check` against the Vesper entry with its
@@ -1689,20 +2027,42 @@ const TRIPLES: [&str; 5] = [
 
 #[test]
 fn compile_matches_rust_on_the_corpus() {
+    const MODES: [bool; 2] = [true, false];
+    const PROTOCOLS: [verified::ResultProtocol; 2] = [
+        verified::ResultProtocol::ExitStatus,
+        verified::ResultProtocol::Words,
+    ];
+    const REPORT_LIMIT: usize = 5;
     let compile = entry("compile_words");
+    let mut worlds = 0usize;
+    let mut front_skips = 0;
+    let mut unencodable = 0;
+    let mut byte_differences = 0;
     let mut bad = 0;
     let mut compared = 0;
     let mut built = 0;
-    for optimize in [true, false] {
-        let mut base = verified::Options::new(verified::Target::from_triple(TRIPLES[0]).unwrap());
-        base.optimize = optimize;
-        for case in front_cases(&base) {
-            let world = &corpus()[case.world].world;
+    for_each_codegen_case(|case| {
+        worlds += 1;
+        drop(case.module);
+        let world = &case.world;
+        for optimize in MODES {
+            let mut base =
+                verified::Options::new(verified::Target::from_triple(TRIPLES[0]).unwrap());
+            base.optimize = optimize;
+            // Same input and eligibility as front_cases. Only the outer
+            // optimized-program error skips a case. Both compilers still
+            // have to agree on every subsequent refusal.
+            let Ok((program, max)) = verified::optimized_program(world, "main", &base) else {
+                front_skips += 1;
+                continue;
+            };
+            let Some((front, _)) = mono_input(world, &program, "main", max, Some(&base)) else {
+                unencodable += 1;
+                continue;
+            };
+            drop(program);
             for triple in TRIPLES {
-                for protocol in [
-                    verified::ResultProtocol::ExitStatus,
-                    verified::ResultProtocol::Words,
-                ] {
+                for protocol in PROTOCOLS {
                     let options = verified::Options {
                         protocol,
                         optimize,
@@ -1713,7 +2073,7 @@ fn compile_matches_rust_on_the_corpus() {
                         .iter()
                         .flat_map(|w| w.to_le_bytes())
                         .collect();
-                    input.extend_from_slice(&case.input);
+                    input.extend_from_slice(&front);
                     let vesper = vesper_compile(&compile, &input);
                     compared += 1;
                     if !rust.0.starts_with("error: ") {
@@ -1721,10 +2081,20 @@ fn compile_matches_rust_on_the_corpus() {
                     }
                     if vesper != rust {
                         bad += 1;
-                        if bad <= 5 {
+                        byte_differences += usize::from(vesper.1 != rust.1);
+                        if bad <= REPORT_LIMIT {
                             let d = first_difference(&rust.0, &vesper.0);
+                            let at = rust
+                                .1
+                                .iter()
+                                .zip(&vesper.1)
+                                .position(|(r, v)| r != v)
+                                .or_else(|| {
+                                    (rust.1.len() != vesper.1.len())
+                                        .then_some(rust.1.len().min(vesper.1.len()))
+                                });
                             eprintln!(
-                                "verified compile ({}, {triple}, {protocol:?}, optimize {optimize}): text difference {d:?}, {} vs {} bytes",
+                                "verified compile ({}, {triple}, {protocol:?}, optimize {optimize}): text difference {d:?}, first byte difference {at:?}, {} vs {} bytes",
                                 case.name,
                                 rust.1.len(),
                                 vesper.1.len()
@@ -1734,9 +2104,13 @@ fn compile_matches_rust_on_the_corpus() {
                 }
             }
         }
-    }
-    eprintln!("verified compile corpus: {bad} of {compared} builds differ ({built} built)");
+    });
+    eprintln!(
+        "verified compile corpus: {bad} of {compared} builds differ ({built} built, {byte_differences} byte mismatches), {worlds} worlds, {front_skips} front skips, {unencodable} unencodable inputs"
+    );
     println!("flip-gate differential differences={bad} cases={compared}");
+    let inputs = worlds * MODES.len() - front_skips - unencodable;
+    assert_eq!(compared, inputs * TRIPLES.len() * PROTOCOLS.len());
     assert!(built > 200, "only {built} corpus builds");
     assert_eq!(bad, 0);
 }

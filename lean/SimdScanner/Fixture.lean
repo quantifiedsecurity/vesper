@@ -1,7 +1,7 @@
 import SimdScanner
 
 /-!
-Stdin driver for the executable Lean model (not audited; contains `partial` IO).
+Stdin driver for the executable Lean model using a batch of input lines.
 
 Build and run (the Rust test `crates/vesper-simd/tests/model.rs` does this):
 
@@ -24,38 +24,36 @@ def hexNibble (c : Char) : Option Nat :=
   else if 'a' ≤ c ∧ c ≤ 'f' then some (c.toNat - 'a'.toNat + 10)
   else none
 
-def parseHex : List Char → Option (List Byte)
-  | [] => some []
-  | a :: b :: rest => do
-    let hi ← hexNibble a
-    let lo ← hexNibble b
-    let tl ← parseHex rest
-    pure (BitVec.ofNat 8 (hi * 16 + lo) :: tl)
-  | [_] => none
+def parseHex (chars : List Char) : Option (List Byte) := do
+  let (pending, bytes) ← chars.foldlM (fun (pending, bytes) c => do
+    let nibble ← hexNibble c
+    match pending with
+    | none => pure (some nibble, bytes)
+    | some hi => pure (none, BitVec.ofNat 8 (hi * 16 + nibble) :: bytes))
+    ((none, []) : Option Nat × List Byte)
+  if pending.isNone then some bytes.reverse else none
 
-partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  let fields := line.trimAsciiEnd.toString.splitOn " "
-  -- An empty slice is sent as `base delim` with no third field.
-  let fields := if fields.length == 2 then fields ++ [""] else fields
-  match fields with
-  | [base, delim, hex] =>
-    match base.toNat?, delim.toNat?, parseHex hex.toList with
-    | some b, some dv, some bytes =>
-      if dv < 256 then
-        match runFixture (BitVec.ofNat 64 b) (BitVec.ofNat 8 dv) bytes.toArray with
-        | some o =>
-          let inBounds := o.reads.all fun r =>
-            let (lo, hi) := r.range
-            decide (b ≤ lo ∧ hi ≤ b + bytes.length)
-          stdout.putStrLn s!"{o.count.toNat} {o.xor.toNat} {o.reads.length} {inBounds}"
-        | none => stdout.putStrLn "error fuel"
-      else stdout.putStrLn "error delimiter"
-    | _, _, _ => stdout.putStrLn "error parse"
-  | _ => stdout.putStrLn "error fields"
-  stdout.flush
-  loop stdin stdout
+def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
+  for line in (← stdin.lines) do
+    let fields := line.trimAsciiEnd.toString.splitOn " "
+    -- An empty slice is sent as `base delim` with no third field.
+    let fields := if fields.length == 2 then fields ++ [""] else fields
+    match fields with
+    | [base, delim, hex] =>
+      match base.toNat?, delim.toNat?, parseHex hex.toList with
+      | some b, some dv, some bytes =>
+        if dv < 256 then
+          match runFixture (BitVec.ofNat 64 b) (BitVec.ofNat 8 dv) bytes.toArray with
+          | some o =>
+            let inBounds := o.reads.all fun r =>
+              let (lo, hi) := r.range
+              decide (b ≤ lo ∧ hi ≤ b + bytes.length)
+            stdout.putStrLn s!"{o.count.toNat} {o.xor.toNat} {o.reads.length} {inBounds}"
+          | none => stdout.putStrLn "error fuel"
+        else stdout.putStrLn "error delimiter"
+      | _, _, _ => stdout.putStrLn "error parse"
+    | _ => stdout.putStrLn "error fields"
+    stdout.flush
 
 end Vesper.SimdScanner.Fixture
 

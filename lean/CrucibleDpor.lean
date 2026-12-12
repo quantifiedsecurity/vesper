@@ -55,12 +55,16 @@ variable {σ α : Type}
 variable (step : σ → α → Option σ) (acts : List α) (indep : α → α → Bool)
 
 /-- Run a word; `none` if some action is not enabled when it is reached. -/
-def run : σ → List α → Option σ
-  | s, [] => some s
-  | s, a :: w =>
+def run (s : σ) (word : List α) : Option σ := word.foldlM step s
+
+private theorem run_nil_eq (s : σ) : run step s [] = some s := rfl
+
+private theorem run_step_eq (s : σ) (a : α) (w : List α) :
+    run step s (a :: w) =
     match step s a with
-    | some s' => run s' w
-    | none => none
+    | some s' => run step s' w
+    | none => none := by
+  cases h : step s a <;> simp [run, h]
 
 /-- One swap of adjacent independent actions. -/
 inductive Swap : List α → List α → Prop
@@ -129,7 +133,7 @@ theorem equiv_length {x y : List α} (h : Equiv indep x y) : x.length = y.length
 
 theorem run_cons {s t : σ} {a : α} {w : List α} (h : run step s (a :: w) = some t) :
     ∃ s', step s a = some s' ∧ run step s' w = some t := by
-  unfold run at h
+  rw [run_step_eq] at h
   split at h
   · exact ⟨_, by assumption, h⟩
   · cases h
@@ -145,13 +149,13 @@ theorem run_swap (hcomm : Commutes step indep) {x y : List α} (h : Swap indep x
       obtain ⟨s2, h2, hx⟩ := run_cons hx
       obtain ⟨s1', h1', h2'⟩ := hcomm s s1 s2 a b hab h1 h2
       show run step s (b :: a :: v) = some t
-      simp only [run, h1', h2']
+      simp only [run_step_eq, h1', h2']
       exact hx
     | cons c u ih =>
       intro s t hx
       obtain ⟨s1, h1, hx⟩ := run_cons hx
       show run step s (c :: (u ++ b :: a :: v)) = some t
-      simp only [run, h1]
+      simp only [run_step_eq, h1]
       exact ih hx
 
 theorem run_equiv (hcomm : Commutes step indep) {x y : List α} (h : Equiv indep x y) :
@@ -184,25 +188,40 @@ def maximal (s : σ) : Bool :=
   acts.all fun a => (step s a).isNone
 
 /-- One level of the search at `s`: try each action of the list in order. -/
-def exploreAt (rec : σ → List α → List (List α)) (s : σ) :
-    List α → List α → List (List α)
-  | [], _ => []
-  | a :: as, sl =>
+def exploreAt (rec : σ → List α → List (List α)) (s : σ)
+    (actions sleeping : List α) : List (List α) :=
+  actions.foldr (fun a exploreTail sl =>
     match step s a with
-    | none => exploreAt rec s as sl
+    | none => exploreTail sl
     | some s' =>
-      if a ∈ sl then exploreAt rec s as sl
+      if a ∈ sl then exploreTail sl
       else
-        ((rec s' (sl.filter fun q => indep a q)).map (a :: ·)) ++
-          exploreAt rec s as (a :: sl)
+        ((rec s' (sl.filter fun q => indep a q)).map (a :: ·)) ++ exploreTail (a :: sl))
+    (fun _ => []) sleeping
+
+private theorem exploreAt_cons_eq (rec : σ → List α → List (List α)) (s : σ)
+    (a : α) (actions sl : List α) :
+    exploreAt step indep rec s (a :: actions) sl =
+      match step s a with
+      | none => exploreAt step indep rec s actions sl
+      | some s' =>
+        if a ∈ sl then exploreAt step indep rec s actions sl
+        else ((rec s' (sl.filter fun q => indep a q)).map (a :: ·)) ++
+          exploreAt step indep rec s actions (a :: sl) := rfl
 
 /-- Sleep-set depth-first search; returns the explored maximal executions.
 A branch whose every enabled action is asleep contributes nothing. -/
-def explore : Nat → σ → List α → List (List α)
-  | 0, s, _ => if maximal step acts s then [[]] else []
-  | n + 1, s, sl =>
-    if maximal step acts s then [[]]
-    else exploreAt step indep (explore n) s acts sl
+def explore (fuel : Nat) : σ → List α → List (List α) :=
+  Nat.rec (fun s _ => if maximal step acts s then [[]] else [])
+    (fun _ descend s sl => if maximal step acts s then [[]]
+      else exploreAt step indep descend s acts sl) fuel
+
+private theorem explore_zero_eq (s : σ) (sl : List α) :
+    explore step acts indep 0 s sl = if maximal step acts s then [[]] else [] := rfl
+
+private theorem explore_succ_eq (n : Nat) (s : σ) (sl : List α) :
+    explore step acts indep (n + 1) s sl = if maximal step acts s then [[]]
+      else exploreAt step indep (explore step acts indep n) s acts sl := rfl
 
 variable {step acts indep}
 
@@ -227,7 +246,7 @@ theorem exploreAt_complete
         cases hp with
         | head => exact absurd rfl hne
         | tail _ h => exact h, hcp⟩
-    unfold exploreAt
+    rw [exploreAt_cons_eq]
     split
     · rename_i hnone
       apply ih sl hsl
@@ -281,24 +300,24 @@ theorem explore_complete
     intro s sl w t hw ht hlen _
     match w, hw, hlen with
     | [], hw, _ =>
-      simp only [run, Option.some.injEq] at hw
+      simp only [run_nil_eq, Option.some.injEq] at hw
       subst hw
-      exact ⟨[], by simp [explore, ht], Equiv.refl _⟩
+      exact ⟨[], by simp [explore_zero_eq, ht], Equiv.refl _⟩
     | _ :: _, _, hlen => simp at hlen
   | succ m ihm =>
     intro s sl w t hw ht hlen hsl
     match w, hw, hlen, hsl with
     | [], hw, _, _ =>
-      simp only [run, Option.some.injEq] at hw
+      simp only [run_nil_eq, Option.some.injEq] at hw
       subst hw
-      exact ⟨[], by simp [explore, ht], Equiv.refl _⟩
+      exact ⟨[], by simp [explore_succ_eq, ht], Equiv.refl _⟩
     | a :: rest, hw, hlen, hsl =>
       obtain ⟨s1, h1, _⟩ := run_cons hw
       have hnm : maximal step acts s = false := by
         unfold maximal
         rw [List.all_eq_false]
         exact ⟨a, hacts s s1 a h1, by simp [h1]⟩
-      unfold explore
+      rw [explore_succ_eq]
       rw [ite_eq_right (by simp [hnm])]
       exact exploreAt_complete hcomm m ihm hw ht hlen acts sl hsl
         ⟨a, hacts s s1 a h1, rest, Equiv.refl _⟩
@@ -314,7 +333,7 @@ theorem exploreAt_sound (m : Nat)
   | nil => intro _ _ hv; cases hv
   | cons a as ih =>
     intro sl v hv
-    unfold exploreAt at hv
+    rw [exploreAt_cons_eq] at hv
     split at hv
     · exact ih sl v hv
     · rename_i s' hsome
@@ -323,7 +342,7 @@ theorem exploreAt_sound (m : Nat)
       · rcases List.mem_append.mp hv with hv | hv
         · obtain ⟨v', hv', rfl⟩ := List.mem_map.mp hv
           obtain ⟨t, hrun, ht⟩ := IH s' _ v' hv'
-          exact ⟨t, by simp only [run, hsome]; exact hrun, ht⟩
+          exact ⟨t, by simp only [run_step_eq, hsome]; exact hrun, ht⟩
         · exact ih _ v hv
 
 theorem explore_sound :
@@ -333,7 +352,7 @@ theorem explore_sound :
   induction n with
   | zero =>
     intro s sl v hv
-    unfold explore at hv
+    rw [explore_zero_eq] at hv
     split at hv
     · rename_i hm
       simp at hv
@@ -342,7 +361,7 @@ theorem explore_sound :
     · cases hv
   | succ m ihm =>
     intro s sl v hv
-    unfold explore at hv
+    rw [explore_succ_eq] at hv
     split at hv
     · rename_i hm
       simp at hv

@@ -75,6 +75,8 @@ pub struct Parser {
     params: ChunkSeq[u32],
     mutable_params: u64,
     option_result: bool,
+    word_result_width: u64,
+    mixed_word_result: bool,
     pact_receiver: bool,
     law_methods: ChunkSeq[self::pact_law::Interpretation],
     law_self_params: u64,
@@ -585,6 +587,8 @@ pub fn signature_head(inout p: Parser, in src: Slice[u8]) -> Option[String] {
     p.params.truncate(0);
     p.mutable_params = 0;
     p.option_result = false;
+    p.word_result_width = 0;
+    p.mixed_word_result = false;
     p.unit_result = false;
     p.sequence_params.truncate(0);
     p.chunk_sequence_params = 0;
@@ -726,7 +730,16 @@ pub fn typed_signature(
                         && self::word_contract::take_type(inout p, in src, width, signed)
                         && take(inout p, @vesper/front::kinds::k_r_bracket())
                 } else {
-                    self::word_contract::take_type(inout p, in src, width, signed)
+                    let result_width = if width == self::word_contract::DOUBLE_BITS
+                        && self::word_contract::take_type(inout p, in src, width, !signed)
+                    {
+                        p.mixed_word_result = true;
+                        width
+                    } else {
+                        self::word_contract::take_result_width(inout p, in src, width, signed)
+                    };
+                    p.word_result_width = result_width;
+                    result_width != 0
                 }
             } else {
                 take_word(inout p, in src, in BOOL_TYPE)
@@ -1271,7 +1284,7 @@ fn plain_function(
     Option::None
 }
 
-fn unannotated(in tokens: Tokens, in source: Slice[u8], start: u64, end: u64) -> bool {
+pub fn unannotated(in tokens: Tokens, in source: Slice[u8], start: u64, end: u64) -> bool {
     for i in start..end {
         if token_spells(in tokens, i, in source, in REQUIRES)
             || token_spells(in tokens, i, in source, in ENSURES)
@@ -1434,21 +1447,7 @@ fn check_file_collect(
         inout batch
     )
 }
-fn check_executable_file(
-    in source: Str,
-    in name: Str,
-    all: bool,
-    budget: u64,
-    emit: bool,
-    inout output: ChunkSeq[u8],
-    inout receipts: Receipts,
-    inout capture: Capture,
-    inout evidence: self::premise_core::Premises,
-    collect: bool,
-    inout exports: ChunkSeq[Export],
-    inout batch: self::component_cache::Batch
-) -> Report {
-    let src = source.as_bytes();
+pub fn spec_parser(in src: Slice[u8], induction_query: bool) -> Option[Parser] {
     let mut d = diags_new();
     let tokens = lex_spec_with_limits(
         in src,
@@ -1458,10 +1457,10 @@ fn check_executable_file(
         max_diagnostics()
     );
     if tokens.rejected || tokens.limited || d.code.len() != 0 {
-        return unlocated(INVALID);
+        return Option::None;
     }
-    let mut p = Parser {
-        induction_query: batch.induction_query,
+    Option::Some(Parser {
+        induction_query: induction_query,
         tokens: tokens,
         pos: 0,
         last_end: 0,
@@ -1469,6 +1468,8 @@ fn check_executable_file(
         params: ChunkSeq::new[u32](),
         mutable_params: 0,
         option_result: false,
+        word_result_width: 0,
+        mixed_word_result: false,
         pact_receiver: false,
         law_methods: ChunkSeq::new[self::pact_law::Interpretation](),
         law_self_params: 0,
@@ -1501,11 +1502,635 @@ fn check_executable_file(
         locals: ChunkSeq::new[Local](),
         rows: 1,
         domain: 1
+    })
+}
+
+fn check_executable_file(
+    in source: Str,
+    in name: Str,
+    all: bool,
+    budget: u64,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    inout receipts: Receipts,
+    inout capture: Capture,
+    inout evidence: self::premise_core::Premises,
+    collect: bool,
+    inout exports: ChunkSeq[Export],
+    inout batch: self::component_cache::Batch
+) -> Report {
+    let src = source.as_bytes();
+    let mut p = match spec_parser(in src, batch.induction_query) {
+        Option::Some(initial) => initial,
+        Option::None => return unlocated(INVALID),
     };
     skip(inout p);
+    if find(in src, in self::resolution_projection::TAG.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::resolution_projection::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in ENSURES.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::validator_guards::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::lexer_contract::MARKER.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::lexer_contract::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::checker_limit::LIMIT_RESULT.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::checker_limit::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::certificate_bounds::OFFSETS.as_bytes()) != Option::None
+        || find(in src, in self::certificate_bounds::DIVISOR.as_bytes()) != Option::None
+        || find(in src, in self::certificate_bounds::FARKAS.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::certificate_bounds::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::reader_contract::LIST.as_bytes()) != Option::None
+        || find(in src, in self::reader_contract::BUFFER.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::reader_contract::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::mixed_validation::DATABASE.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::mixed_validation::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::cursor_return::CONTEXT.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::cursor_return::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::sort_boundary::CONTROL.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::sort_boundary::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::database_contract::MARKER.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::database_contract::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::cursor_motion::CLAIM.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::cursor_motion::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::lrat_contract::BUILDER.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::lrat_contract::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::parser_entry::ITEM_LOOP.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::parser_entry::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::parser_driver::SCOPED.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::parser_driver::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::slice_word::CHUNK_SEQ.as_bytes()) != Option::None
+        && find(in src, in ENSURES.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::acceptance_guard::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if spells(in p, in src, in "impl") {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::table_size::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in "mul_wide".as_bytes()) != Option::None
+        && find(in src, in ENSURES.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::wide_clamp::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in "bool".as_bytes()) != Option::None
+        && find(in src, in ENSURES.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::signed_choice::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in "ArithOverflow".as_bytes()) != Option::None
+        && find(in src, in ENSURES.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::scan_bound::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::affine_exchange::MUTABLE_GET.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::affine_exchange::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::cert_integer::EXACT.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::cert_integer::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::btree_read::CURSOR.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::btree_read::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::btree_edit_contract::ARENA.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::btree_edit_contract::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::btree_driver::VALID.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::btree_driver::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::arena_contract::RECORD.as_bytes()) != Option::None
+        || find(in src, in self::arena_contract::SPLIT.as_bytes()) != Option::None
+        || find(in src, in self::arena_contract::RADIX.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::arena_contract::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::flat_helpers::TABLE.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::flat_helpers::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::flat_mutation::INDEX_VALID.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::flat_mutation::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::checker_status::CHECKER_ERROR.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::checker_status::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in self::declaration_traversal::ORDERED.as_bytes()) != Option::None {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::declaration_traversal::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in "cmp".as_bytes()) != Option::None
+        || find(in src, in "swap_at".as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::sort_contract::helper(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
     if find(in src, in EXISTENTIAL.as_bytes()) != Option::None {
         let saved = p.pos;
         let end = p.last_end;
+        if let Option::Some(report) = self::sort_contract::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
         if let Option::Some(report) = self::recursive_lookup::check(
             inout p,
             in src,
@@ -1514,7 +2139,8 @@ fn check_executable_file(
             emit,
             inout output,
             budget,
-            inout receipts
+            inout receipts,
+            inout capture
         ) {
             return report;
         }
@@ -1534,7 +2160,8 @@ fn check_executable_file(
             emit,
             inout output,
             budget,
-            inout receipts
+            inout receipts,
+            inout capture
         ) {
             return report;
         }
@@ -1554,7 +2181,44 @@ fn check_executable_file(
             emit,
             inout output,
             budget,
-            inout receipts
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+    }
+    if find(in src, in ".".as_bytes()) != Option::None
+        && find(in src, in ENSURES.as_bytes()) != Option::None
+    {
+        let saved = p.pos;
+        let end = p.last_end;
+        if let Option::Some(report) = self::edit_length::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        ) {
+            return report;
+        }
+        p.pos = saved;
+        p.last_end = end;
+        if let Option::Some(report) = self::collection_length::check(
+            inout p,
+            in src,
+            in name,
+            all,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
         ) {
             return report;
         }
@@ -1562,7 +2226,8 @@ fn check_executable_file(
         p.last_end = end;
     }
     if (find(in src, in self::generic_slice_read::TRY_GET.as_bytes()) != Option::None
-        || find(in src, in self::slice_word::SLICE.as_bytes()) != Option::None)
+        || find(in src, in self::slice_word::SLICE.as_bytes()) != Option::None
+        || find(in src, in self::slice_word::CHUNK_SEQ.as_bytes()) != Option::None)
         && find(in src, in ENSURES.as_bytes()) != Option::None
     {
         let saved = p.pos;
@@ -1575,7 +2240,8 @@ fn check_executable_file(
             emit,
             inout output,
             budget,
-            inout receipts
+            inout receipts,
+            inout capture
         ) {
             return report;
         }
@@ -1616,7 +2282,8 @@ fn check_executable_file(
             emit,
             inout output,
             budget,
-            inout receipts
+            inout receipts,
+            inout capture
         ) {
             return report;
         }
@@ -1710,6 +2377,7 @@ fn check_executable_file(
     } else {
         self::word_effects::empty_projection()
     };
+    self::word_effects::include_literal_helpers(inout p, in src, inout scalar_projection);
     let mut pact = self::pact_contract::items();
     let mut contracts = ChunkSeq::new[Contract]();
     let mut bodies = ChunkSeq::new[ExecutableBody]();
@@ -2013,6 +2681,9 @@ fn check_executable_file(
         if self::word_effects::consume_forwarder(inout p, inout scalar_projection) {
             continue;
         }
+        if self::integer_proposition::consume_literal_constant(inout p, in src) {
+            continue;
+        }
         if self::integer_proposition::executable_detected(in p, in src) {
             let saved = p.pos;
             let end = p.last_end;
@@ -2021,7 +2692,8 @@ fn check_executable_file(
                 in src,
                 budget,
                 inout erased,
-                inout receipts
+                inout receipts,
+                inout capture
             );
             if report.status == VERIFIED {
                 if all || same_name(in function_name.as_str(), in name) {
@@ -2037,11 +2709,9 @@ fn check_executable_file(
         }
         let width = self::word_contract::signature_width(in p, in src);
         if width != 0 {
-            if has_stack {
-                if let Option::Some(body) = plain_function(inout p, in src, true) {
-                    bodies.push(body);
-                    continue;
-                }
+            if let Option::Some(body) = plain_function(inout p, in src, true) {
+                bodies.push(body);
+                continue;
             }
             let (function_name, report) = self::word_contract::verify_with_evidence(
                 inout p,
@@ -2207,6 +2877,16 @@ fn check_executable_file(
     let found = selected.len() != 0 || proved || (all && has_logic(in p));
     if !found {
         return unlocated(INVALID);
+    }
+    if capture == Capture::CountGoals {
+        if !proved && contracts.len() == 1 && selected.len() == 1 {
+            if let Option::Some(contract) = contracts.try_get(0) {
+                if contract.posts.len() != 0 {
+                    capture = Capture::CountedBooleanGoals(contract.posts.len());
+                }
+            }
+        }
+        return unlocated(UNKNOWN);
     }
     if receipts.coverage_required
         && receipts.complete

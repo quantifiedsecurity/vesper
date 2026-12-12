@@ -158,11 +158,15 @@ def transfer (T : Table) (t : Nat) (h : Handle) (to : Nat) : Except Err (Table �
   | .error e => .error e
 
 /-- Teardown of tenant `t`: release its live slots in ascending index order. -/
-def reclaimFrom (t : Nat) : Nat → List Slot → Table × Nat → Table × Nat
-  | _, [], acc => acc
-  | i, s :: rest, (T, n) =>
-    let acc := if s.live ∧ s.owner = t then (release T i s, n + 1) else (T, n)
-    reclaimFrom t (i + 1) rest acc
+def reclaimFrom (t i : Nat) (slots : List Slot) (acc : Table × Nat) : Table × Nat :=
+  (slots.foldl (fun (j, T, n) s =>
+    (j + 1, if s.live ∧ s.owner = t then (release T j s, n + 1) else (T, n)))
+    (i, acc)).2
+
+theorem reclaimFrom_cons (t i : Nat) (s : Slot) (rest : List Slot) (T : Table) (n : Nat) :
+    reclaimFrom t i (s :: rest) (T, n) =
+      reclaimFrom t (i + 1) rest
+        (if s.live ∧ s.owner = t then (release T i s, n + 1) else (T, n)) := rfl
 
 def reclaim (T : Table) (t : Nat) : Table × Nat :=
   reclaimFrom t 0 T.slots (T, 0)
@@ -205,9 +209,8 @@ def step (T : Table) : Op → Table × Out
     | .error e => (T, .err e)
   | .reclaim t => let (T', n) := reclaim T t; (T', .count n)
 
-def run (T : Table) : List Op → Table
-  | [] => T
-  | o :: os => run (step T o).1 os
+def run (T : Table) (ops : List Op) : Table :=
+  ops.foldl (fun table op => (step table op).1) T
 
 /-! ## Non-forgery -/
 
@@ -396,7 +399,7 @@ theorem reclaimFrom_gen (t : Nat) :
       have h := hrest 0 (by simp)
       rw [Nat.add_zero] at h
       exact h
-    simp only [reclaimFrom]
+    simp only [reclaimFrom_cons]
     split
     · -- released slot i; later slots are untouched by the set at i
       have hrest' : ∀ k (hk : k < rest.length),

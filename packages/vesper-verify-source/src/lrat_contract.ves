@@ -1,0 +1,584 @@
+// Structural checks for the LRAT readers and live-record builders. Model
+// all decoder continuations after the checked size guard as arbitrary.
+// Size is shared across both reader calls because all inputs are borrowed.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, spec_parser, spells, take_word,
+    unlocated, words
+};
+use self::declaration_context::select_function;
+use self::flat_index::body;
+use self::replay::Capture;
+use self::affine_state::{Inequality, new, variable, literal, combine};
+use @vesper/check-lower-input::lowered_option_source;
+use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VERIFIED, check_with_receipts};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/front::kinds::{k_eof, k_l_brace};
+use @vesper/front::util::w32;
+
+pub const BUILDER: Str = "HintAssembly";
+const RUP: Str = "check_rup";
+const MIXED: Str = "check_mixed";
+const SOURCE: Str = "( in input_literals : ChunkSeq [ u64 ] , in input_offsets : ChunkSeq [ u64 ] , in";
+const BYTES: Str = ": Slice [ u8 ] ) ->";
+const BUFFER: Str = "input";
+const TEXT: Str = "text";
+const DECODER: Str = "result == >";
+const GUARD: Str = ". len ( ) > MAX_BYTES";
+const REJECT: Str = "{ return false ; }";
+const ACTUALS: Str = "( in input_literals , in input_offsets , in";
+const SIZE: Str = "records . kinds . len ( ) == wrapping_add ( old ( records . kinds . len ( ) ) , 1 )";
+const EVENT: Str = "finish_record ( inout records ,";
+const NEW: Str = ": ChunkSeq :: new [ u64 ] ( ) ,";
+const APPEND: Str = ". push ( 0 ) ;";
+const MAX_BYTES: u64 = 16777216;
+
+copy enum Operation {
+    LratNew,
+    LratPrefix,
+    LratHint,
+    LratDelete,
+    LratAdd,
+    LratLive,
+    LratRup,
+    LratMixed,
+    LratEither
+}
+copy struct Clause {
+    op: Operation,
+    text: bool,
+    start: u64,
+    end: u64
+}
+
+fn reader(inout p: Parser, in src: Slice[u8], text: bool) -> bool {
+    words(inout p, in src, in SOURCE)
+        && take_word(inout p, in src, in if text { TEXT } else { BUFFER })
+        && words(inout p, in src, in BYTES)
+}
+fn postcondition(inout p: Parser, in src: Slice[u8], op: Operation, text: bool) -> bool {
+    if !take_word(inout p, in src, in "ensures") {
+        return false;
+    }
+    match op {
+        Operation::LratNew =>
+            words(
+                inout p,
+                in src,
+                in "result . kinds . len ( ) == 0 && result . clause_offsets . len ( ) == 1 && result . target_offsets . len ( ) == 1"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "&& result . rup_offsets . len ( ) == 1 && result . rat_offsets . len ( ) == 1"
+                ),
+        Operation::LratPrefix =>
+            words(inout p, in src, in "result . prefix . len ( ) == 0 && ! result . has_targets"),
+        Operation::LratHint => words(inout p, in src, in "result == > id != 0"),
+        Operation::LratDelete => words(inout p, in src, in SIZE),
+        Operation::LratAdd => words(inout p, in src, in DECODER) && words(inout p, in src, in SIZE),
+        Operation::LratLive =>
+            words(
+                inout p,
+                in src,
+                in "result == > records . kinds . len ( ) != 0 && records . ids . len ( ) == records . kinds . len ( ) && records . pivots . len ( ) == records . kinds . len ( )"
+            ),
+        _ =>
+            words(inout p, in src, in DECODER)
+                && take_word(inout p, in src, in if text { TEXT } else { BUFFER })
+                && words(inout p, in src, in ". len ( ) <= MAX_BYTES")
+                && (op != Operation::LratRup
+                    || !text
+                    || words(inout p, in src, in "&& input_offsets . len ( ) != 0")),
+    }
+}
+
+fn clause(inout p: Parser, in src: Slice[u8], in name: Str, all: bool) -> Option[Clause] {
+    if !words(inout p, in src, in "pub fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let mut text = false;
+    let op = if take_word(inout p, in src, in "records_new")
+        && words(inout p, in src, in "( ) -> Records")
+    {
+        Operation::LratNew
+    } else if take_word(inout p, in src, in "hint_assembly")
+        && words(inout p, in src, in "( ) -> HintAssembly")
+    {
+        Operation::LratPrefix
+    } else if take_word(inout p, in src, in "hint")
+        && words(
+            inout p,
+            in src,
+            in "( inout records : Records , inout build : HintAssembly , id : u64 , target : bool ) -> bool"
+        )
+    {
+        Operation::LratHint
+    } else if take_word(inout p, in src, in "delete_record")
+        && words(inout p, in src, in "( inout records : Records )")
+    {
+        Operation::LratDelete
+    } else if take_word(inout p, in src, in "add_record")
+        && words(
+            inout p,
+            in src,
+            in "( inout records : Records , in hints : HintAssembly , id : u64 , start : u64 ) -> bool"
+        )
+    {
+        Operation::LratAdd
+    } else {
+        let op = if take_word(inout p, in src, in RUP) {
+            Operation::LratRup
+        } else if take_word(inout p, in src, in MIXED) {
+            Operation::LratMixed
+        } else if take_word(inout p, in src, in "check") {
+            Operation::LratEither
+        } else {
+            return Option::None;
+        };
+        let saved = p.pos;
+        let end = p.last_end;
+        if op == Operation::LratEither
+            && words(
+                inout p,
+                in src,
+                in "( in input : ChunkSeq [ u64 ] , in input_offsets : ChunkSeq [ u64 ] , in records : Records ) -> bool"
+            )
+        {
+            Operation::LratLive
+        } else {
+            p.pos = saved;
+            p.last_end = end;
+            if !words(inout p, in src, in SOURCE) {
+                return Option::None;
+            }
+            text = take_word(inout p, in src, in TEXT);
+            if (!text && !take_word(inout p, in src, in BUFFER))
+                || !words(inout p, in src, in BYTES)
+                || !take_word(inout p, in src, in "bool")
+            {
+                return Option::None;
+            }
+            op
+        }
+    };
+    let start = w32(in p.tokens.start, p.pos);
+    if !postcondition(inout p, in src, op, text) || !spells(in p, in src, in "{") {
+        return Option::None;
+    }
+    Option::Some(Clause { op: op, text: text, start: start, end: p.last_end })
+}
+
+// The zero-ID counterexample uses empty u64 sequences in each input field
+// and false for has_targets. Check that both records really admit it.
+fn fields(inout p: Parser, in src: Slice[u8], declaration: bool) -> bool {
+    for field in [
+        "kinds", "ids", "pivots", "clauses", "clause_offsets", "targets", "target_offsets",
+        "rup_hints", "rup_offsets", "rat_hints", "rat_offsets"
+    ] {
+        if (declaration && !take_word(inout p, in src, in "pub"))
+            || !take_word(inout p, in src, in field)
+            || (declaration && !words(inout p, in src, in ": ChunkSeq [ u64 ] ,"))
+            || (!declaration && !words(inout p, in src, in NEW))
+        {
+            return false;
+        }
+    }
+    take_word(inout p, in src, in "}")
+}
+
+// Index only top-level definitions. Methods, callable aliases and custom
+// containers would invalidate this interpretation.
+fn index(inout p: Parser, in src: Slice[u8], decoder: bool) -> Option[ChunkSeq[u64]] {
+    let mut positions = ChunkSeq::new[u64]();
+    let mut bound = false;
+    let mut records = false;
+    let mut hints = false;
+    while kind(in p) != k_eof() {
+        take_word(inout p, in src, in "pub");
+        if take_word(inout p, in src, in "const") {
+            if take_word(inout p, in src, in "MAX_BYTES") {
+                if !words(inout p, in src, in ": u64 =")
+                    || self::generic_slice_read::unsigned_literal(inout p, in src)
+                        != Option::Some(MAX_BYTES)
+                    || !take_word(inout p, in src, in ";")
+                {
+                    return Option::None;
+                }
+                bound = true;
+            } else {
+                while take_word(inout p, in src, in ";") == false {
+                    if kind(in p) == k_eof() || kind(in p) == k_l_brace() {
+                        return Option::None;
+                    }
+                    advance(inout p);
+                }
+            }
+            continue;
+        }
+        if take_word(inout p, in src, in "fn") {
+            if spells(in p, in src, in "wrapping_add") {
+                return Option::None;
+            }
+            positions.push(p.pos);
+        } else if !take_word(inout p, in src, in "struct")
+            || spells(in p, in src, in "ChunkSeq")
+            || spells(in p, in src, in "Option")
+        {
+            return Option::None;
+        } else if take_word(inout p, in src, in "Records") {
+            if records || !take_word(inout p, in src, in "{") || !fields(inout p, in src, true) {
+                return Option::None;
+            }
+            records = true;
+            continue;
+        } else if take_word(inout p, in src, in BUILDER) {
+            if hints
+                || !words(inout p, in src, in "{ prefix : ChunkSeq [ u64 ] , has_targets : bool }")
+            {
+                return Option::None;
+            }
+            hints = true;
+            continue;
+        }
+        while kind(in p) != k_l_brace() {
+            if kind(in p) == k_eof() {
+                return Option::None;
+            }
+            advance(inout p);
+        }
+        if !body(inout p) {
+            return Option::None;
+        }
+    }
+    if !records || !hints || (decoder && !bound) {
+        return Option::None;
+    }
+    Option::Some(positions)
+}
+fn call(inout p: Parser, in src: Slice[u8], in op: Str, text: bool) -> bool {
+    take_word(inout p, in src, in op)
+        && words(inout p, in src, in ACTUALS)
+        && take_word(inout p, in src, in if text { TEXT } else { BUFFER })
+        && take_word(inout p, in src, in ")")
+}
+
+fn size_guard(inout p: Parser, in src: Slice[u8], text: bool, rup: bool) -> bool {
+    if !take_word(inout p, in src, in "if")
+        || !take_word(inout p, in src, in if text { TEXT } else { BUFFER })
+        || !words(inout p, in src, in GUARD)
+    {
+        return false;
+    }
+    if rup && !text {
+        return words(inout p, in src, in "{ return Option :: None ; }");
+    }
+    (!rup || words(inout p, in src, in "|| input_offsets . len ( ) == 0"))
+        && words(inout p, in src, in REJECT)
+}
+
+fn run_reader(
+    inout p: Parser,
+    in src: Slice[u8],
+    in positions: ChunkSeq[u64],
+    text: bool,
+    rup: bool
+) -> bool {
+    if rup && !text {
+        if !call(inout p, in src, in "replay_rup", false)
+            || !words(inout p, in src, in ". unwrap_or ( false ) }")
+            || !select_function(inout p, in src, in positions, in "replay_rup")
+            || !reader(inout p, in src, false)
+            || !words(inout p, in src, in "Option [ bool ] {")
+        {
+            return false;
+        }
+    }
+    size_guard(inout p, in src, text, rup)
+}
+
+fn either(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64], text: bool) -> bool {
+    call(inout p, in src, in RUP, text)
+        && take_word(inout p, in src, in "||")
+        && call(inout p, in src, in MIXED, text)
+        && take_word(inout p, in src, in "}")
+        && select_function(inout p, in src, in positions, in RUP)
+        && reader(inout p, in src, text)
+        && words(inout p, in src, in "bool {")
+        && run_reader(inout p, in src, in positions, text, true)
+        && select_function(inout p, in src, in positions, in MIXED)
+        && reader(inout p, in src, text)
+        && words(inout p, in src, in "bool {")
+        && run_reader(inout p, in src, in positions, text, false)
+}
+
+fn fresh(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !words(inout p, in src, in "let mut records = Records {")
+        || !fields(inout p, in src, false)
+        || !take_word(inout p, in src, in ";")
+    {
+        return false;
+    }
+    for field in ["clause_offsets", "target_offsets", "rup_offsets", "rat_offsets"] {
+        if !words(inout p, in src, in "records .")
+            || !take_word(inout p, in src, in field)
+            || !words(inout p, in src, in APPEND)
+        {
+            return false;
+        }
+    }
+    words(inout p, in src, in "records }")
+}
+
+fn finish(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64]) -> bool {
+    select_function(inout p, in src, in positions, in "finish_record")
+        && words(
+            inout p,
+            in src,
+            in "( inout records : Records , kind : u64 , id : u64 , pivot : u64 ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "records . kinds . push ( kind ) ; records . ids . push ( id ) ; records . pivots . push ( pivot ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "records . clause_offsets . push ( records . clauses . len ( ) ) ; records . target_offsets . push ( records . targets . len ( ) ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "records . rup_offsets . push ( records . rup_hints . len ( ) ) ; }"
+        )
+}
+
+fn add(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "let empty = start == records . clauses . len ( ) ; let pivot = records . clauses . try_get ( start ) . unwrap_or ( 0 ) ;"
+    )
+        && words(
+            inout p,
+            in src,
+            in "if hints . has_targets { if empty { return false ; } records . rat_offsets . push ( records . rat_hints . len ( ) ) ;"
+        )
+        && words(inout p, in src, in EVENT)
+        && words(
+            inout p,
+            in src,
+            in "RAT , id , pivot ) ; } else { records . rup_hints . extend ( in hints . prefix . as_slice ( ) ) ;"
+        )
+        && words(inout p, in src, in EVENT)
+        && words(
+            inout p,
+            in src,
+            in "if empty { RUP } else { RUP_OR_PURE_RAT } , id , pivot ) ; } true }"
+        )
+}
+
+fn live(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "let count = records . kinds . len ( ) ; if count == 0 || count > MAX_CLAUSES || records . ids . len ( ) != count || records . pivots . len ( ) != count"
+    )
+        && words(
+            inout p,
+            in src,
+            in "|| records . clause_offsets . len ( ) != wrapping_add ( count , 1 ) || records . target_offsets . len ( ) != wrapping_add ( count , 1 )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "|| records . rup_offsets . len ( ) != wrapping_add ( count , 1 ) || records . rat_offsets . len ( ) != wrapping_add ( records . targets . len ( ) , 1 )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "|| ! valid_offsets ( in records . clause_offsets , records . clauses . len ( ) ) || ! valid_offsets ( in records . target_offsets , records . targets . len ( ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "|| ! valid_offsets ( in records . rup_offsets , records . rup_hints . len ( ) ) || ! valid_offsets ( in records . rat_offsets , records . rat_hints . len ( ) )"
+        )
+        && words(inout p, in src, in REJECT)
+}
+
+fn verified_path(
+    inout p: Parser,
+    in src: Slice[u8],
+    in positions: ChunkSeq[u64],
+    c: Clause
+) -> bool {
+    match c.op {
+        Operation::LratNew => fresh(inout p, in src),
+        Operation::LratPrefix =>
+            words(
+                inout p,
+                in src,
+                in "HintAssembly { prefix : ChunkSeq :: new [ u64 ] ( ) , has_targets : false } }"
+            ),
+        Operation::LratDelete =>
+            words(inout p, in src, in EVENT)
+                && words(inout p, in src, in "DELETE , 0 , 0 ) ; }")
+                && finish(inout p, in src, in positions),
+        Operation::LratAdd => add(inout p, in src) && finish(inout p, in src, in positions),
+        Operation::LratLive => live(inout p, in src),
+        Operation::LratRup => run_reader(inout p, in src, in positions, c.text, true),
+        Operation::LratMixed => run_reader(inout p, in src, in positions, c.text, false),
+        Operation::LratEither => either(inout p, in src, in positions, c.text),
+        _ => false,
+    }
+}
+// Observe all continuations as independent Boolean results. The common
+// guard is required for both branches of the reader disjunction. For
+// replay it is the conjunction of shape checks on the three parallel rows.
+fn acceptance(c: Clause, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let permitted = atom(inout f)?;
+    let valid = atom(inout f)?;
+    let first = atom(inout f)?;
+    let second = atom(inout f)?;
+    let yes = assume(inout f, valid, valid)?;
+    let second_arm = assertion(inout f, permitted, second)?;
+    let mut post = permitted;
+    let mut first_guard = permitted;
+    if c.op == Operation::LratLive {
+        let pivots = atom(inout f)?;
+        let shape = assertion(inout f, permitted, valid)?;
+        post = assertion(inout f, shape, pivots)?;
+        first_guard = assertion(inout f, post, second)?;
+    } else if c.text {
+        first_guard = assertion(inout f, permitted, valid)?;
+        if c.op == Operation::LratRup {
+            post = first_guard;
+        }
+    }
+    let first_arm = assertion(inout f, first_guard, first)?;
+    let actual = if c.op == Operation::LratEither {
+        branch(inout f, first_arm, yes, second_arm)?
+    } else if c.op == Operation::LratMixed {
+        second_arm
+    } else {
+        first_arm
+    };
+    let goal = assume(inout f, actual, post)?;
+    Option::Some(check_with_receipts(in f.tags, in f.a, in f.b, yes, goal, budget, inout receipts))
+}
+
+// All push effects are interpreted as length increments on normal return.
+// The constructor seeds each of its four offset vectors with a single
+// zero. Both update branches append one kind, independent of the payload.
+fn length(
+    op: Operation,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut a = new(1);
+    let old = variable(inout a, 0)?;
+    let zero = literal(inout a, 0);
+    let one = literal(inout a, 1);
+    let mut path = ChunkSeq::new[Inequality]();
+    path.push(Inequality { lhs: zero, rhs: old, strict: false });
+    let (expected, actual) = if op == Operation::LratNew {
+        (one, combine(inout a, zero, one, false)?)
+    } else if op == Operation::LratPrefix {
+        (zero, zero)
+    } else {
+        (combine(inout a, old, one, false)?, combine(inout a, one, old, false)?)
+    };
+    Option::Some(
+        self::scan_guard::discharge(
+            in a,
+            in path,
+            expected,
+            actual,
+            in clause,
+            budget,
+            inout receipts
+        )
+    )
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let c = clause(inout p, in src, in name, all)?;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, c.start, c.end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let mut unit = spec_parser(in erased.as_slice(), false)?;
+    let reader = c.op == Operation::LratRup
+        || c.op == Operation::LratMixed
+        || c.op == Operation::LratEither;
+    let positions = index(inout unit, in erased.as_slice(), reader)?;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    // Helper positions are in the erased unit. One declaration with
+    // clauses precedes them, so use that token stream for all lookups.
+    unit.pos = 0;
+    while kind(in unit) != k_l_brace() {
+        if kind(in unit) == k_eof() {
+            return Option::None;
+        }
+        advance(inout unit);
+    }
+    advance(inout unit);
+    let accepts = if c.op == Operation::LratHint {
+        if !words(inout p, in src, in "if id == 0 { return") {
+            return Option::None;
+        }
+        let yes = take_word(inout p, in src, in "true");
+        if (!yes && !take_word(inout p, in src, in "false")) || !words(inout p, in src, in "; }") {
+            return Option::None;
+        }
+        yes
+    } else {
+        if !verified_path(inout unit, in erased.as_slice(), in positions, c) {
+            return Option::None;
+        }
+        false
+    };
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut code = 0u64;
+    let _l = lowered_option_source(in source.as_str(), inout code)?;
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    let status = if c.op == Operation::LratHint {
+        self::acceptance_guard::obligation(accepts, budget, inout receipts)
+    } else if reader || c.op == Operation::LratLive {
+        acceptance(c, budget, inout receipts)
+    } else {
+        length(c.op, in src[c.start..c.end], budget, inout receipts)
+    };
+    let result = status.unwrap_or(INVALID);
+    if result != VERIFIED && (!accepts || result != REFUTED) {
+        return Option::Some(unlocated(INVALID));
+    }
+    if result == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: result, start: c.start, end: c.end })
+}

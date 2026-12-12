@@ -184,9 +184,27 @@ fn compare_with(
     }
 }
 
+fn assert_source_build_requires_a_certificate(entry: &Entry) {
+    let target = verified::Target::from_triple("x86_64-unknown-linux-gnu").unwrap();
+    let options = verified::Options::new(target);
+    let source = "fn spin() -> i64 { spin() }
+                  fn main() -> i64 eff [Fail[ArithOverflow]] { spin() + 1 }";
+    let words = entry.words(&case_input(&options, false, source));
+    assert_eq!(words.first(), Some(&INPUT_BUILT));
+    let Err(error) = decode_build(&words[1..], target) else {
+        panic!("uncertified source produced an executable");
+    };
+    assert!(
+        error.to_string().contains("range certificate rejected"),
+        "{error}"
+    );
+    assert_eq!(words.last(), Some(&0), "a rejected build emitted bytes");
+}
+
 #[test]
 fn fixtures_build_the_same_executables() {
     let entry = package().entry("verified_compile_case", true);
+    assert_source_build_requires_a_certificate(&entry);
     let mut tally = Tally::default();
     let dir = repo().join("tests/fixtures/verified_codegen");
     let mut names: Vec<_> = std::fs::read_dir(&dir)

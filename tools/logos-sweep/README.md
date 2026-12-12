@@ -42,12 +42,9 @@ not part of the required BuildBuddy checks; the fixed three-closure
 
 ## Declines
 
-Logos can *decline* a declaration on a resource limit (it never accepts it).
-The sweep then withholds that declaration and every declaration that uses it,
-replays the rest, and reports them as checked by Lean's kernel only. Every
-decline must be listed with a reason in `expected-declines.json`; an
-unlisted decline, a listed declaration that Logos now accepts, or any Logos
-*rejection* fails the sweep.
+Logos can *decline* a declaration when it reaches a resource limit. The sweep
+allows zero declines and reports the failing declaration. Any Logos
+*rejection* also fails the sweep.
 
 ## What it does not establish
 

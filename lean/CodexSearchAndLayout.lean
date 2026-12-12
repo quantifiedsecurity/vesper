@@ -59,17 +59,17 @@ structure WireSpan where
   size : Nat
   deriving DecidableEq, Repr
 
-def contiguousSpans : Nat → List WireSpan → Nat → Prop
+noncomputable def contiguousSpans : Nat → List WireSpan → Nat → Prop
   | cursor, [], totalEnd => cursor = totalEnd
   | cursor, s :: rest, totalEnd =>
       s.offset = cursor ∧ contiguousSpans (cursor + s.size) rest totalEnd
 
-def checkContiguousSpans : Nat → List WireSpan → Nat → Bool
+noncomputable def checkContiguousSpans : Nat → List WireSpan → Nat → Bool
   | cursor, [], totalEnd => cursor == totalEnd
   | cursor, s :: rest, totalEnd =>
       s.offset == cursor && checkContiguousSpans (cursor + s.size) rest totalEnd
 
-def totalWireSize : List WireSpan → Nat
+noncomputable def totalWireSize : List WireSpan → Nat
   | [] => 0
   | s :: rest => s.size + totalWireSize rest
 

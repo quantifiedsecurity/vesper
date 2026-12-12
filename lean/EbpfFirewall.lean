@@ -387,7 +387,7 @@ def cstep (e : Pkt) (r : Nat → Nat) : Insn → Out
     if e.data ≤ r s + k ∧ r s + k < e.dend then .cont (upd r d (e.mem (r s + k)))
     else .fault
 
-def crun (e : Pkt) (r : Nat → Nat) : List Insn → Out
+noncomputable def crun (e : Pkt) (r : Nat → Nat) : List Insn → Out
   | [] => .cont r
   | i :: is =>
     match cstep e r i with
@@ -426,12 +426,15 @@ def astep (a : Nat → AVal) : Insn → Option (Nat → AVal)
     | .pkt o _ g => if o + k + 1 ≤ g then some (upd a d (.scalar 255)) else none
     | _ => none
 
-def verify (a : Nat → AVal) : List Insn → Bool
-  | [] => true
-  | i :: is =>
-    match astep a i with
-    | some a' => verify a' is
-    | none => false
+def verify (a : Nat → AVal) (insns : List Insn) : Bool :=
+  (insns.foldlM astep a).isSome
+
+private theorem verify_cons (a : Nat → AVal) (i : Insn) (is : List Insn) :
+    verify a (i :: is) =
+      match astep a i with
+      | some a' => verify a' is
+      | none => false := by
+  cases h : astep a i <;> simp [verify, h]
 
 def conc (e : Pkt) : AVal → Nat → Prop
   | .unknown, _ => True
@@ -556,7 +559,7 @@ theorem run_sound (e : Pkt) : ∀ (p : List Insn) (a : Nat → AVal) (r : Nat �
     Agree e a r → verify a p = true → crun e r p ≠ .fault
   | [], _, _, _, _ => by simp [crun]
   | i :: is, a, r, h, hv => by
-    simp only [verify] at hv
+    simp only [verify_cons] at hv
     cases hs : astep a i with
     | none => rw [hs] at hv; simp at hv
     | some a' =>

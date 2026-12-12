@@ -1,0 +1,530 @@
+// Source side conditions for CompilerDeclarationTraversal and CheckerCalleeExecution.
+// Work over the actual top-level definitions in the checked, closed Fail unit.
+// Lexing payloads, scanner lengths, validator outcomes and branch decisions may
+// vary. A failed call never contributes a completion to a normal return.
+use self::boolean_contract::{Parser, advance, kind, spells, take_word, words};
+use self::generic_slice_read::unsigned_literal;
+use @vesper/front::kinds::{k_fn, k_eof, k_int, k_l_brace, k_r_brace, k_lower};
+use @vesper/front::lex::token_end;
+use @vesper/front::util::w32;
+
+pub const EFFECTS: Str = "eff [ Fail [ CheckError ] , Fail [ Diag ] , Fail [ ArithOverflow ] ]";
+const LEX_EFFECTS: Str = "eff [ Fail [ Diag ] , Fail [ ArithOverflow ] ]";
+const ORIGIN_DEPTH: u64 = 64;
+
+// Only module-level functions can discharge call hypotheses. In particular
+// do not pick up a nested item, a method, or a contract mentioning a name.
+pub fn functions(inout p: Parser, in src: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    let mut positions = ChunkSeq::new[u64]();
+    while kind(in p) != k_eof() {
+        if kind(in p) == k_fn() {
+            advance(inout p);
+            positions.push(p.pos);
+        } else if !take_word(inout p, in src, in "copy")
+            || !(take_word(inout p, in src, in "struct") || take_word(inout p, in src, in "enum"))
+        {
+            return Option::None;
+        }
+        while kind(in p) != k_l_brace() {
+            if kind(in p) == k_eof() {
+                return Option::None;
+            }
+            advance(inout p);
+        }
+        advance(inout p);
+        let mut depth = 1u64;
+        while depth != 0 {
+            if kind(in p) == k_eof() {
+                return Option::None;
+            }
+            if kind(in p) == k_l_brace() {
+                depth = wrapping_add(depth, 1);
+            } else if kind(in p) == k_r_brace() {
+                depth = wrapping_sub(depth, 1);
+            }
+            advance(inout p);
+        }
+    }
+    Option::Some(positions)
+}
+
+pub fn select_function(
+    inout p: Parser,
+    in src: Slice[u8],
+    in positions: ChunkSeq[u64],
+    in name: Str
+) -> bool {
+    for i in 0..positions.len() {
+        p.pos = positions.try_get(i).unwrap_or(p.tokens.kind.len());
+        if take_word(inout p, in src, in name) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn equation(
+    inout p: Parser,
+    in src: Slice[u8],
+    in positions: ChunkSeq[u64],
+    in name: Str,
+    in signature: Str,
+    in body: Str
+) -> bool {
+    select_function(inout p, in src, in positions, in name)
+        && words(inout p, in src, in signature)
+        && words(inout p, in src, in EFFECTS)
+        && words(inout p, in src, in body)
+}
+
+fn tag(
+    inout p: Parser,
+    in src: Slice[u8],
+    in positions: ChunkSeq[u64],
+    in name: Str,
+    inout tags: ChunkSeq[u64]
+) -> bool {
+    if !select_function(inout p, in src, in positions, in name)
+        || !words(inout p, in src, in "( ) -> i64 {")
+    {
+        return false;
+    }
+    let value = match unsigned_literal(inout p, in src) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    for i in 0..tags.len() {
+        if tags.try_get(i) == Option::Some(value) {
+            return false;
+        }
+    }
+    tags.push(value);
+    take_word(inout p, in src, in "}")
+}
+
+// Skip a non-result subexpression up to a delimiter. No function exit can
+// bypass a checked tail. The only allowed 'return' is a handler arm.
+pub fn skip_to(inout p: Parser, in src: Slice[u8], in delimiter: Str) -> bool {
+    let mut depth = 0u64;
+    while kind(in p) != k_eof() {
+        if depth == 0 && spells(in p, in src, in delimiter) {
+            if kind(in p) != k_l_brace() {
+                advance(inout p);
+            }
+            return true;
+        }
+        if spells(in p, in src, in "return") {
+            if !words(inout p, in src, in "return value => value ,") {
+                return false;
+            }
+        } else if take_word(inout p, in src, in "(")
+            || take_word(inout p, in src, in "{")
+            || take_word(inout p, in src, in "[")
+        {
+            depth = wrapping_add(depth, 1);
+        } else if take_word(inout p, in src, in ")")
+            || take_word(inout p, in src, in "}")
+            || take_word(inout p, in src, in "]")
+        {
+            if depth == 0 {
+                return false;
+            }
+            depth = wrapping_sub(depth, 1);
+        } else {
+            advance(inout p);
+        }
+    }
+    false
+}
+
+fn builder(in p: Parser, in src: Slice[u8]) -> bool {
+    spells(in p, in src, in "integer_token")
+        || spells(in p, in src, in "number")
+        || spells(in p, in src, in "character_token")
+        || spells(in p, in src, in "punct")
+}
+
+// Structural induction on the normal token-producing exits. A call of
+// another checked builder passes the cursor unchanged. The induction on
+// finite evaluations also covers a recursive call.
+fn preserves_start(inout p: Parser, in src: Slice[u8], in origin: Str, fuel: u64) -> bool {
+    if fuel == 0 {
+        return false;
+    }
+    let smaller = wrapping_sub(fuel, 1);
+    if take_word(inout p, in src, in "{") {
+        while take_word(inout p, in src, in "let") {
+            if kind(in p) != k_lower()
+                || spells(in p, in src, in origin)
+                || builder(in p, in src)
+                || spells(in p, in src, in "tok")
+                || spells(in p, in src, in "fail_tok")
+                || @vesper-std/bytes::views::starts_with(
+                    in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)],
+                    in "r#".as_bytes()
+                )
+            {
+                return false;
+            }
+            advance(inout p);
+            if !take_word(inout p, in src, in "=") || !skip_to(inout p, in src, in ";") {
+                return false;
+            }
+        }
+        return preserves_start(inout p, in src, in origin, smaller)
+            && take_word(inout p, in src, in "}");
+    }
+    if take_word(inout p, in src, in "if") {
+        if spells(in p, in src, in "let") || !skip_to(inout p, in src, in "{") {
+            return false;
+        }
+        return preserves_start(inout p, in src, in origin, smaller)
+            && take_word(inout p, in src, in "else")
+            && preserves_start(inout p, in src, in origin, smaller);
+    }
+    if take_word(inout p, in src, in "match") {
+        if !words(inout p, in src, in "c {") {
+            return false;
+        }
+        while kind(in p) != k_r_brace() {
+            if kind(in p) != k_int() && !spells(in p, in src, in "_") {
+                return false;
+            }
+            advance(inout p);
+            if !take_word(inout p, in src, in "=>")
+                || !preserves_start(inout p, in src, in origin, smaller)
+                || !take_word(inout p, in src, in ",")
+            {
+                return false;
+            }
+        }
+        advance(inout p);
+        return true;
+    }
+    if take_word(inout p, in src, in "tok") {
+        return take_word(inout p, in src, in "(")
+            && skip_to(inout p, in src, in ",")
+            && take_word(inout p, in src, in origin)
+            && take_word(inout p, in src, in ",")
+            && skip_to(inout p, in src, in ")");
+    }
+    if builder(in p, in src) {
+        advance(inout p);
+        return take_word(inout p, in src, in "(")
+            && take_word(inout p, in src, in origin)
+            && (take_word(inout p, in src, in ")")
+                || take_word(inout p, in src, in ",") && skip_to(inout p, in src, in ")"));
+    }
+    words(inout p, in src, in "fail_tok (") && skip_to(inout p, in src, in ")")
+}
+
+fn lexer(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64]) -> bool {
+    // The host byte function is pure and returns the sentinel at negative
+    // offsets. The inventory supplies the constant empty-input instance.
+    if !select_function(inout p, in src, in positions, in "source_byte")
+        || !words(inout p, in src, in "( i : i64 ) -> i64 {")
+    {
+        return false;
+    }
+    if take_word(inout p, in src, in "if") {
+        if !words(inout p, in src, in "i < 0 { - 1 } else {") || !skip_to(inout p, in src, in "}") {
+            return false;
+        }
+    } else if !words(inout p, in src, in "- 1") {
+        return false;
+    }
+    if !take_word(inout p, in src, in "}")
+        || !select_function(inout p, in src, in positions, in "tok")
+        || !words(
+            inout p,
+            in src,
+            in "( kind : i64 , start : i64 , end : i64 ) -> Tok { Tok { kind : kind , start : start , end : end } }"
+        )
+        || !select_function(inout p, in src, in positions, in "fail_tok")
+        || !words(
+            inout p,
+            in src,
+            in "( d : Diag ) -> Tok eff [ Fail [ Diag ] ] { let r : Result [ Tok , Diag ] = Err ( d ) ; r ? }"
+        )
+        || !select_function(inout p, in src, in positions, in "integer_token")
+        || !words(
+            inout p,
+            in src,
+            in "( start : i64 , digits_end : i64 ) -> Tok eff [ Fail [ ArithOverflow ] ]"
+        )
+        || !preserves_start(inout p, in src, in "start", ORIGIN_DEPTH)
+        || !select_function(inout p, in src, in positions, in "number")
+        || !words(inout p, in src, in "( i : i64 ) -> Tok eff [ Fail [ ArithOverflow ] ]")
+        || !preserves_start(inout p, in src, in "i", ORIGIN_DEPTH)
+        || !select_function(inout p, in src, in positions, in "character_token")
+        || !words(inout p, in src, in "( start : i64 , bytes : bool ) -> Tok")
+        || !words(inout p, in src, in LEX_EFFECTS)
+        || !preserves_start(inout p, in src, in "start", ORIGIN_DEPTH)
+        || !select_function(inout p, in src, in positions, in "punct")
+        || !words(inout p, in src, in "( i : i64 , c : i64 ) -> Tok")
+        || !words(inout p, in src, in LEX_EFFECTS)
+        || !preserves_start(inout p, in src, in "i", ORIGIN_DEPTH)
+        || !select_function(inout p, in src, in positions, in "lex_at")
+        || !words(inout p, in src, in "( i : i64 ) -> Tok")
+        || !words(inout p, in src, in LEX_EFFECTS)
+        || !words(
+            inout p,
+            in src,
+            in "{ let c = source_byte ( i ) ; if c == - 1 { tok ( eof_kind ( ) , i , i ) } else"
+        )
+        || !preserves_start(inout p, in src, in "i", ORIGIN_DEPTH)
+        || !take_word(inout p, in src, in "}")
+    {
+        return false;
+    }
+    select_function(inout p, in src, in positions, in "next_sig")
+        && words(inout p, in src, in "( i : i64 ) -> Tok")
+        && words(inout p, in src, in LEX_EFFECTS)
+        && words(
+            inout p,
+            in src,
+            in "{ let t = lex_at ( i ) ; if is_trivia ( t . kind ) { next_sig ( t . end ) } else { t } }"
+        )
+}
+
+// A declaration is built solely from the significant token. Even when the
+// traversal cursor points into trivia, re-reading head.start yields the same
+// payload. The tag check ensures the two namespaces are disjoint.
+fn decoder(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64]) -> bool {
+    let mut tags = ChunkSeq::new[u64]();
+    if !tag(inout p, in src, in positions, in "fn_kind", inout tags)
+        || !tag(inout p, in src, in positions, in "enum_kind", inout tags)
+        || !tag(inout p, in src, in positions, in "struct_kind", inout tags)
+        || !tag(inout p, in src, in positions, in "c_any_adt_kind", inout tags)
+        || !tag(inout p, in src, in positions, in "eof_kind", inout tags)
+    {
+        return false;
+    }
+    equation(
+        inout p,
+        in src,
+        in positions,
+        in "c_token",
+        in "( at : i64 ) -> Tok",
+        in "{ next_sig ( at ) }"
+    )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_kind",
+            in "( at : i64 ) -> i64",
+            in "{ c_token ( at ) . kind }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_next",
+            in "( at : i64 ) -> i64",
+            in "{ c_token ( at ) . end }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_unsupported",
+            in "( rule : i64 , at : i64 ) -> i64",
+            in "{ let t = next_sig ( at ) ; let r : Result [ i64 , CheckError ] = Err ( CheckError :: Unsupported ( rule , t . start , t . end ) ) ; r ? }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_decl",
+            in "( at : i64 ) -> CDecl",
+            in "{ let head = c_token ( at ) ; let start = head . start ; let first = head . kind ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mode = if first == copy_kind ( ) { c_copy_mode ( ) } else if first == linear_kind ( ) { c_linear_mode ( ) } else { c_affine_mode ( ) } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let at = if first == copy_kind ( ) || first == affine_kind ( ) || first == linear_kind ( ) { head . end } else { start } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let kind = c_kind ( at ) ; let name = c_token ( c_next ( at ) ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let body = if kind == fn_kind ( ) { c_signature ( at , true , 0 ) . body } else if kind == struct_kind ( ) || kind == enum_kind ( ) { name . end } else { c_unsupported ( c_rule_item ( ) , at ) } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if c_kind ( body ) == lbracket_kind ( ) { let unsupported = c_unsupported ( 1 , body ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "CDecl { kind : kind , mode : mode , name : name , start : start , body : body , end : body } } else {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "CDecl { kind : kind , mode : mode , name : name , start : start , body : body , end : c_group ( body , 0 ) } } }"
+        )
+}
+
+// Corresponding inductive steps are NameReturns, LessReturns, Find and Reserve.
+// In particular a found duplicate cannot return through the error continuation.
+fn reserve(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64]) -> bool {
+    equation(
+        inout p,
+        in src,
+        in positions,
+        in "c_equal_bytes",
+        in "( a : i64 , b : i64 , n : i64 ) -> bool",
+        in "{ if n == 0 { true } else if source_byte ( a ) != source_byte ( b ) { false } else { c_equal_bytes ( a + 1 , b + 1 , n - 1 ) } }"
+    )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_name",
+            in "( a : Tok , b : Tok ) -> bool",
+            in "{ a . end - a . start == b . end - b . start && c_equal_bytes ( a . start , b . start , a . end - a . start ) }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_less_bytes",
+            in "( a : i64 , ae : i64 , b : i64 , be : i64 ) -> bool",
+            in "{ if a == ae { b != be } else if b == be { false } else if source_byte ( a ) == source_byte ( b ) { c_less_bytes ( a + 1 , ae , b + 1 , be ) } else { source_byte ( a ) < source_byte ( b ) } }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_less",
+            in "( a : Tok , b : Tok ) -> bool",
+            in "{ c_less_bytes ( a . start , a . end , b . start , b . end ) }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_error",
+            in "( code : i64 , start : i64 , end : i64 ) -> i64",
+            in "{ let r : Result [ i64 , CheckError ] = Err ( CheckError :: Semantic ( code , start , end ) ) ; r ? }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_find",
+            in "( name : Tok , kind : i64 , at : i64 ) -> i64",
+            in "{ if c_kind ( at ) == eof_kind ( ) { - 1 } else { let d = c_decl ( at ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if ( d . kind == kind || kind == c_any_adt_kind ( ) && ( d . kind == struct_kind ( ) || d . kind == enum_kind ( ) ) ) && c_name ( d . name , name )"
+        )
+        && words(inout p, in src, in "{ d . start } else { c_find ( name , kind , d . end ) } } }")
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_validate_decls",
+            in "( at : i64 ) -> i64",
+            in "{ if c_kind ( at ) == eof_kind ( ) { 0 } else { let d = c_decl ( at ) ; let reserved = c_reserved_decl ( d ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let duplicate = c_find ( d . name , if d . kind == struct_kind ( ) || d . kind == enum_kind ( ) { c_any_adt_kind ( ) } else { d . kind } , d . end ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let valid = if duplicate >= 0 { let other = c_decl ( duplicate ) ; c_error ( c_e_reserved_type ( ) , other . start , other . end ) } else { 0 } ;"
+        )
+        && words(inout p, in src, in "c_validate_decls ( d . end ) } }")
+}
+
+// Select scans the entire suffix. Visit processes the selected declaration
+// before moving its lower bound. Only the leaf calls may be opaque.
+fn visits(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64]) -> bool {
+    equation(
+        inout p,
+        in src,
+        in positions,
+        in "c_next_decl",
+        in "( last : Tok , kind : i64 , at : i64 , best : i64 ) -> i64",
+        in "{ if c_kind ( at ) == eof_kind ( ) { best } else { let d = c_decl ( at ) ;"
+    )
+        && words(
+            inout p,
+            in src,
+            in "let eligible = d . kind == kind || kind == c_any_adt_kind ( ) && ( d . kind == struct_kind ( ) || d . kind == enum_kind ( ) ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let later = last . kind == eof_kind ( ) || c_less ( last , d . name ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let better = if best < 0 { true } else { c_less ( d . name , c_decl ( best ) . name ) } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "c_next_decl ( last , kind , d . end , if eligible && later && better { d . start } else { best } ) } }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_validate_adts",
+            in "( last : Tok ) -> i64",
+            in "{ let at = c_next_decl ( last , c_any_adt_kind ( ) , 0 , - 1 ) ; if at < 0 { 0 } else { let d = c_decl ( at ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let valid = if d . kind == struct_kind ( ) { c_validate_fields ( c_next ( d . body ) , true , d ) } else { c_validate_variants ( c_next ( d . body ) , d ) } ;"
+        )
+        && words(inout p, in src, in "c_validate_adts ( d . name ) } }")
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_functions",
+            in "( last : Tok ) -> i64",
+            in "{ let at = c_next_decl ( last , fn_kind ( ) , 0 , - 1 ) ; if at < 0 { 0 } else { let d = c_decl ( at ) ; let valid = c_function ( d ) ; c_functions ( d . name ) } }"
+        )
+}
+
+pub fn checked(inout p: Parser, in src: Slice[u8]) -> bool {
+    let positions = match functions(inout p, in src) {
+        Option::Some(items) => items,
+        Option::None => return false,
+    };
+    equation(
+        inout p,
+        in src,
+        in positions,
+        in "c_limit",
+        in "( at : i64 ) -> i64",
+        in "{ let r : Result [ i64 , CheckError ] = Err ( CheckError :: Limit ( at ) ) ; r ? }"
+    )
+        && lexer(inout p, in src, in positions)
+        && decoder(inout p, in src, in positions)
+        && reserve(inout p, in src, in positions)
+        && visits(inout p, in src, in positions)
+}

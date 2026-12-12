@@ -1,7 +1,7 @@
 import WarpBbr
 
 /-!
-Stdin driver for the executable Lean model (not audited; contains `partial` IO).
+Stdin driver for the executable Lean model using a batch of input lines.
 
 Build and run (the Rust test `crates/vesper-warp-bbr/tests/lean_model.rs`
 does this):
@@ -21,16 +21,14 @@ An unparseable line prints `error`.
 namespace Vesper.WarpBbr.Fixture
 open Vesper.WarpBbr
 
-partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  let fields := (line.trimAsciiEnd.toString.splitOn " ").map String.toNat?
-  let out :=
-    if fields.all Option.isSome then
-      (runCase (fields.filterMap id)).getD "error"
-    else "error"
-  stdout.putStrLn out
-  loop stdin stdout
+def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
+  for line in (← stdin.lines) do
+    let fields := (line.trimAsciiEnd.toString.splitOn " ").map String.toNat?
+    let out :=
+      if fields.all Option.isSome then
+        (runCase (fields.filterMap id)).getD "error"
+      else "error"
+    stdout.putStrLn out
 
 end Vesper.WarpBbr.Fixture
 

@@ -1,0 +1,81 @@
+"""Closed, single-file source projections for arithmetic and EUF replay."""
+
+load("./bounded-stdio.axl", "utf8")
+
+_CERT = "packages/vesper-cert/src/"
+_INT = "packages/vesper-std/verify/src/lib.ves"
+_PROOF = _CERT + "theory.ves"
+_BIG = _CERT + "big_farkas.ves"
+_FIXED = _CERT + "farkas.ves"
+_ROOT = _CERT + "lib.ves"
+_EUF = _CERT + "euf.ves"
+_STEP = _CERT + "refutation_step.ves"
+_RUP = _CERT + "rup_occurrence.ves"
+_SMALL_THEORY = _CERT + "arith_theory.ves"
+_BIG_THEORY = _CERT + "big_arith_theory.ves"
+ARITHMETIC_MODULES = [_PROOF, _BIG, _FIXED, _SMALL_THEORY, _BIG_THEORY]
+ARITHMETIC_DEPENDENCIES = [_INT, _ROOT, _EUF, _STEP, _RUP]
+
+def _accept_rejected(suffix):
+    rejected = suffix + "\n        return false;"
+    return (rejected, rejected.replace("return false;", "return true;"))
+
+_OFFSETS = _accept_rejected("input_offsets.try_get(0).unwrap_or(1) != 0 {")
+ARITHMETIC_MUTATIONS = {
+    _PROOF: {"check": _OFFSETS, "check_many": _OFFSETS},
+    _SMALL_THEORY: {"check_integer_many": _OFFSETS},
+    _BIG_THEORY: {"check_integer_many": _OFFSETS},
+    _FIXED: {"check_lemma": _accept_rejected("clause.len() > MAX_ROWS {")},
+    _BIG: {
+        "check_conflict": _accept_rejected("weights.len() != bounds.len() {"),
+        "check_rounded_conflict": _accept_rejected("weights.len() != bounds.len()\n    {"),
+        "check_lemma": _accept_rejected("weights.len() != clause.len()\n    {"),
+        "check_rounded_lemma": _accept_rejected("divisors.len() != clause.len()\n    {"),
+    },
+}
+
+def _section(text, first, last):
+    _, start, tail = text.partition("\n" + first)
+    part, end, _ = tail.partition("\n" + last)
+    if not start or not end:
+        fail("Missing arithmetic source interval: " + first + " to " + last)
+    return start + part + "\n"
+
+def _source(ctx, root, path):
+    return ctx.std.fs.read_to_string(root + "/" + path)
+
+def _refutation(ctx, root, library):
+    # Retain the live RUP checker, including its occurrence and terminal rules.
+    return (_section(library, "fn literal_valid(", "// Validate one resolution-asymmetric") +
+            _section(library, "pub fn check_refutation(", "// Return the position of a live") +
+            _section(library, "pub fn valid_offsets(", "const INVALID_ASSIGNMENT:") +
+            _source(ctx, root, _STEP) + "\n" + _source(ctx, root, _RUP))
+
+def arithmetic_context(ctx, root, path, source, start, end):
+    # The prefix contains only imports and module-level documentation. Remove
+    # imports by resolving them to their actual declarations in this checkout.
+    library = _source(ctx, root, _ROOT)
+    remaining = utf8(source[:start]) + utf8(source[end:])
+    prefix = "pub struct Terms {" if path == _PROOF else "pub struct Atoms {"
+    context = _section(library, "pub const FIRST_LITERAL:", "pub fn word_at(")
+    if path in [_PROOF, _SMALL_THEORY, _BIG_THEORY]:
+        context += _section(remaining, prefix, "test {")
+        context += _refutation(ctx, root, library)
+        if path == _PROOF:
+            euf = _source(ctx, root, _EUF)
+            context += _section(euf, "pub const REFL:", "use self::{word_at as at};")
+            context += _section(euf, "pub fn valid_term_dag(", "test {")
+            context += _section(library, "pub fn word_at(", "pub struct ClauseDatabase").replace("fn word_at(", "fn at(")
+            return context
+        context += _section(_source(ctx, root, _PROOF), "pub struct Refutation {", "// All proof dependencies")
+    big = path in [_BIG, _BIG_THEORY]
+    farkas = _BIG if big else _FIXED
+    helper = remaining if path == farkas else _source(ctx, root, farkas)
+    context += _section(helper, "pub const MAX_ROWS:" if big else "const LITERAL_RADIX:", "test {")
+    if big:
+        # Keep the representation and arithmetic. Eq and Ord implementations
+        # are unused by this checker, which calls compare directly.
+        integers = _source(ctx, root, _INT)
+        context += _section(integers, "const BASE:", "impl Eq for Int")
+        context += _section(integers, "pub fn zero(", "test {")
+    return context

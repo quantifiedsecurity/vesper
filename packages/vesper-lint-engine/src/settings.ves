@@ -1,0 +1,56 @@
+// A package walk validates the same hierarchical policy as a single-file
+// run. Keep the levels and JSON provenance below the per-file heap mark.
+use @vesper/lint::{LintFail};
+use @vesper/lint::policy::{lint_count, read_hierarchical_policy};
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use self::{hex_digit, put, put_json_string, put_number};
+
+pub const MAX_CONFIG_BYTES: u64 = 65536;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+
+pub struct Policy {
+    levels: ChunkSeq[u64],
+    provenance: ChunkSeq[u8],
+}
+
+pub fn configured_policy(
+    in path: Slice[u8],
+    in bytes: Slice[u8],
+    explicit: bool,
+    json: bool
+) -> Option[Policy] {
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let levels = handle Fail[LintFail] in {
+        read_hierarchical_policy(in text.as_str())
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u64](),
+    };
+    if levels.len() < lint_count() {
+        return Option::None;
+    }
+    let mut o = ChunkSeq::new[u8]();
+    if json && path.len() != 0 {
+        put(inout o, in "{\"kind\":\"");
+        put(inout o, in if explicit { "explicit" } else { "discovered" });
+        put(inout o, in "\",\"path\":");
+        put_json_string(inout o, in path);
+        put(inout o, in ",\"bytes\":");
+        put_number(inout o, bytes.len());
+        put(inout o, in ",\"blake3\":\"");
+        let mut hash = ChunkSeq::new[u8]();
+        digest_bytes(blake3(in bytes), inout hash);
+        for b in hash {
+            o.push(hex_digit(b >> NIBBLE_BITS));
+            o.push(hex_digit(b & NIBBLE_MASK));
+        }
+        put(inout o, in "\"}");
+    } else if json {
+        put(inout o, in "{\"kind\":\"default\"}");
+    }
+    Option::Some(Policy { levels: levels, provenance: o })
+}

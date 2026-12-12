@@ -73,15 +73,15 @@ inductive Edge (Slots Item Error : Type) where
   | fail (error : Error)
 
 -- Fuel bounds the modeled internal graph steps between observable yields.
-def runGraph (edge : Nat → Slots → Edge Slots Item Error) :
-    Nat → Nat → Slots → Option (Step Slots Item Error)
-  | 0, _, _ => none
-  | fuel + 1, pc, slots =>
-    match edge pc slots with
-    | .jump target slots => runGraph edge fuel target slots
-    | .yieldItem item resume slots => some (.yielded item resume slots)
-    | .finish => some .finished
-    | .fail error => some (.aborted error)
+def runGraph (edge : Nat → Slots → Edge Slots Item Error) (fuel : Nat) :
+    Nat → Slots → Option (Step Slots Item Error) :=
+  Nat.rec (motive := fun _ => Nat → Slots → Option (Step Slots Item Error))
+    (fun _ _ => none)
+    (fun _ recur pc slots => match edge pc slots with
+      | .jump target slots => recur target slots
+      | .yieldItem item resume slots => some (.yielded item resume slots)
+      | .finish => some .finished
+      | .fail error => some (.aborted error)) fuel
 
 inductive GraphFailure (Error : Type) where
   | step (error : Error)
@@ -131,7 +131,12 @@ theorem delegated_exhaustion_runs_successor (edge : Nat → Slots → Edge Slots
     (slots updated : Slots) (hp : poll slots = .ok (none, updated))
     (he : edge pc slots = delegate poll pc after slots) :
     runGraph edge (fuel + 1) pc slots = runGraph edge fuel after updated := by
-  simp [runGraph, he, delegate, hp]
+  change (match edge pc slots with
+    | .jump target slots => runGraph edge fuel target slots
+    | .yieldItem item resume slots => some (.yielded item resume slots)
+    | .finish => some .finished
+    | .fail error => some (.aborted error)) = _
+  simp [he, delegate, hp]
 
 -- A linear continuation owns the payload of exactly one active state.
 -- An idle state cannot contain the owners of a suspended computation.
@@ -259,9 +264,8 @@ def transfer : Phase → Action → Option Phase
   | phase, .administrative => some phase
   | _, _ => none
 
-def actions (phase : Phase) : List Action → Option Phase
-  | [] => some phase
-  | action :: rest => (transfer phase action).bind (fun next => actions next rest)
+def actions (phase : Phase) (code : List Action) : Option Phase :=
+  code.foldlM transfer phase
 
 theorem work_after_fused_prefix (before outgoing : Phase)
     (preceding remaining : List Action)

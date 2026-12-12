@@ -74,29 +74,36 @@ theorem two_majorities_overlap (n a b : Nat)
 
 /-! ## Vote vectors -/
 
-def count : List Bool → Nat
-  | [] => 0
-  | b :: bs => (if b then 1 else 0) + count bs
+def count (ballots : List Bool) : Nat :=
+  ballots.foldr (fun ballot total => (if ballot then 1 else 0) + total) 0
 
-def both : List Bool → List Bool → List Bool
-  | a :: as, b :: bs => (a && b) :: both as bs
-  | _, _ => []
+def both (left right : List Bool) : List Bool := List.zipWith (· && ·) left right
+
+@[simp] theorem count_nil : count [] = 0 := rfl
+@[simp] theorem count_cons (b : Bool) (bs : List Bool) :
+    count (b :: bs) = (if b then 1 else 0) + count bs := rfl
+
+@[simp] theorem both_nil_left (bs : List Bool) : both [] bs = [] := rfl
+@[simp] theorem both_nil_right (bs : List Bool) : both bs [] = [] := by
+  cases bs <;> rfl
+@[simp] theorem both_cons (a b : Bool) (as bs : List Bool) :
+    both (a :: as) (b :: bs) = (a && b) :: both as bs := rfl
 
 theorem count_le_length : ∀ xs : List Bool, count xs ≤ xs.length
-  | [] => by simp [count]
+  | [] => by simp
   | b :: bs => by
     have := count_le_length bs
-    cases b <;> simp [count] <;> omega
+    cases b <;> simp <;> omega
 
 theorem inclusion_exclusion :
     ∀ xs ys : List Bool, xs.length = ys.length →
       count xs + count ys ≤ xs.length + count (both xs ys)
-  | [], [], _ => by simp [count, both]
+  | [], [], _ => by simp
   | [], _ :: _, h => by simp at h
   | _ :: _, [], h => by simp at h
   | a :: as, b :: bs, h => by
     have ih := inclusion_exclusion as bs (by simpa using h)
-    cases a <;> cases b <;> simp [count, both] <;> omega
+    cases a <;> cases b <;> simp <;> omega
 
 theorem majority_quorums_intersect (xs ys : List Bool)
     (hl : xs.length = ys.length)
@@ -108,8 +115,8 @@ theorem majority_quorums_intersect (xs ys : List Bool)
 theorem exists_common_voter :
     ∀ xs ys : List Bool, count (both xs ys) ≥ 1 →
       ∃ i : Nat, xs[i]? = some true ∧ ys[i]? = some true
-  | [], _, h => by simp [both, count] at h
-  | _ :: _, [], h => by simp [both, count] at h
+  | [], _, h => by simp at h
+  | _ :: _, [], h => by simp at h
   | a :: as, b :: bs, h => by
     by_cases hab : (a && b) = true
     · refine ⟨0, ?_⟩
@@ -117,7 +124,7 @@ theorem exists_common_voter :
       simp [hab.1, hab.2]
     · have hab' : (a && b) = false := by simpa using hab
       have : count (both as bs) ≥ 1 := by
-        simp [both, count, hab'] at h; exact h
+        simp [hab'] at h; exact h
       obtain ⟨i, hi⟩ := exists_common_voter as bs this
       exact ⟨i + 1, by simpa using hi⟩
 

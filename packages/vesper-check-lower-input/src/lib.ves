@@ -83,7 +83,7 @@ use @vesper/check-data::diag::{diags_new};
 use @vesper/check-diagnostics::trace::{
     TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, merge_diags, trace_rows
 };
-use @vesper/check-diagnostics::generators::{ShellLowering, lowered_standalone};
+use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells, lowered_standalone};
 use @vesper/check-diagnostics::out_dest::{
     DestinationFormals, Destinations, collect_destinations, destination_conflict,
     destination_formals, destinations, destinations_with_formals, STORAGE_REQUIRED
@@ -119,6 +119,7 @@ pub use self::editor_lens::{EditorLens, HoverRows, editor_lens_empty};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks, read_modes, sorted_syms};
+use self::lint_input::{facts_with_prelude};
 use self::isa::{isa_input};
 pub use self::lint_input::{
     LINT_DECLINED_BODY, LINT_DECLINED_CALLEE, LINT_DECLINED_FUNCTIONS, LINT_DECLINED_SURFACE,
@@ -554,16 +555,52 @@ fn typed_for_lowering(
 // call instantiations core typing recorded: `vesper lint`'s facts start
 // (lint_input.ves), or None with the decline code in `code`.
 pub fn lint_world_of(in source: Str, in a: Ast, inout code: u64) -> Option[LintWorld] {
-    let mut t = typed_of(in source, in a, inout code)?;
+    let (world, _option) = lint_world_kind(in source, in a, false, inout code)?;
+    Option::Some(world)
+}
+
+// Analyze the same lowered frames and next methods as the generator checker.
+// All span, effect, and function lookups must use this returned module too.
+pub fn lint_module(
+    in source: Str,
+    sink parsed: Ast,
+    inout code: u64
+) -> Option[(Ast, LintWorld, LintFacts)] {
+    let generators = has_generator(in parsed);
+    let a = if generators {
+        match lower_shells(in source, sink parsed) {
+            ShellLowering::Lowered(a) => a,
+            ShellLowering::Refused(_) => {
+                code = DECLINED_WORLD;
+                return Option::None;
+            },
+        }
+    } else {
+        parsed
+    };
+    let (checked, option) = lint_world_kind(in source, in a, generators, inout code)?;
+    let mut world = checked;
+    let (module, facts) = facts_with_prelude(sink a, sink option, inout world);
+    Option::Some((module, world, facts))
+}
+
+fn lint_world_kind(
+    in source: Str,
+    in a: Ast,
+    generators: bool,
+    inout code: u64
+) -> Option[(LintWorld, Ast)] {
+    let mut t = typed_of_kind(in source, in a, generators, inout code)?;
     // Rust numbers the hidden bindings of rewritten `for` loops from past the
     // module's last function span (`after` in src/check.rs).
     let after = wrapping_add(lint_last_function_end(in a), 1);
     let l = lowered_world_from(inout t, false, false, after, inout code)?;
-    Option::Some(LintWorld {
+    let world = LintWorld {
         l: l,
         calls: copy_seq(in t.ck.calls),
         call_vars: copy_seq(in t.ck.call_vars)
-    })
+    };
+    Option::Some((world, t.w.s.option))
 }
 
 // What the editor tools read of a module the Vesper checker accepts
@@ -2285,6 +2322,21 @@ pub fn post_checks_packed(in source: Str) -> ChunkSeq[u64] {
 // None with the decline code in `code`: @vesper/run-input's start.
 pub fn lowered_from_source(in source: Str, inout code: u64) -> Option[L] {
     lowered_source(in source, false, false, inout code)
+}
+
+// As in post_checks_of, desugar Option propagation before checking.
+// A try nested in another expression can require this rewrite for typing
+// itself. Always collect, type and lower the resulting module from scratch.
+pub fn lowered_option_source(in source: Str, inout code: u64) -> Option[L] {
+    let input = lower_source(in source);
+    if input.p.d.code.len() != 0 || input.desync != 0 {
+        code = DECLINED_WORLD;
+        return Option::None;
+    }
+    match option_try_module(in source, in input.ast) {
+        Option::Some(module) => lowered_of(in source, in module, inout code),
+        Option::None => lowered_of(in source, in input.ast, inout code),
+    }
 }
 
 // The lowered program of the module `a` the caller parsed (a package

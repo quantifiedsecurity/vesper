@@ -19,21 +19,44 @@ structure Parsed where
 private def flushWord (word : List Char) (tokens : List String) :=
   if word.isEmpty then tokens else String.ofList word.reverse :: tokens
 
-private def lex : List Char → List Char → List String → Bool → Except String (List String)
-  | [], word, tokens, _ => pure (flushWord word tokens).reverse
-  | c :: cs, _, tokens, true => lex cs [] tokens (c != '\n')
-  | '/' :: '/' :: cs, word, tokens, false => lex cs [] (flushWord word tokens) true
-  | '-' :: '>' :: cs, word, tokens, false => lex cs [] ("->" :: flushWord word tokens) false
-  | '=' :: '=' :: cs, word, tokens, false => lex cs [] ("==" :: flushWord word tokens) false
-  | ':' :: ':' :: cs, word, tokens, false => lex cs [] ("::" :: flushWord word tokens) false
-  | c :: cs, word, tokens, false =>
-    if c.isAlphanum || c == '_' then lex cs (c :: word) tokens false
-    else if c.isWhitespace then lex cs [] (flushWord word tokens) false
-    else if "(){}[]:;,=<-".toList.contains c then
-      lex cs [] (String.singleton c :: flushWord word tokens) false
-    else throw s!"unsupported source character '{c}'"
+private structure LexState where
+  word : List Char := []
+  tokens : List String := []
+  pending : Option Char := none
+  inComment : Bool := false
 
-def tokenize (source : String) : Except String (List String) := lex source.toList [] [] false
+private def scanChar (state : LexState) (c : Char) : Except String LexState :=
+  if c == '/' || c == '-' || c == '=' || c == ':' then
+    pure { tokens := flushWord state.word state.tokens, pending := some c }
+  else if c.isAlphanum || c == '_' then
+    pure { state with word := c :: state.word }
+  else if c.isWhitespace then
+    pure { tokens := flushWord state.word state.tokens }
+  else if "(){}[];,<".toList.contains c then
+    pure { tokens := String.singleton c :: flushWord state.word state.tokens }
+  else throw s!"unsupported source character '{c}'"
+
+private def scanPair (state : LexState) (first second : Char) : Except String LexState :=
+  match first, second with
+  | '/', '/' => pure { tokens := state.tokens, inComment := true }
+  | '-', '>' => pure { tokens := "->" :: state.tokens }
+  | '=', '=' => pure { tokens := "==" :: state.tokens }
+  | ':', ':' => pure { tokens := "::" :: state.tokens }
+  | '/', _ => throw "unsupported source character '/'"
+  | _, _ => scanChar { tokens := String.singleton first :: state.tokens } second
+
+def tokenizeChars (chars : List Char) : Except String (List String) := do
+  let state ← chars.foldlM (init := { word := [] : LexState }) fun state c =>
+    if state.inComment then pure { state with inComment := c != '\n' }
+    else match state.pending with
+      | none => scanChar state c
+      | some first => scanPair state first c
+  match state.pending with
+  | none => pure (flushWord state.word state.tokens).reverse
+  | some '/' => throw "unsupported source character '/'"
+  | some first => pure (String.singleton first :: state.tokens).reverse
+
+def tokenize (source : String) : Except String (List String) := tokenizeChars source.toList
 
 private abbrev Parser := StateT (List String) (Except String)
 
@@ -67,42 +90,44 @@ private def signedLiteral : Parser Int := do
 
 -- Every nested expression, branch, or following statement consumes a token.
 -- Token-count fuel keeps the decoder reducible in the Lean kernel.
-private def expression : Nat → Parser YieldExpr
-  | 0 => throw "expected a yield expression"
-  | fuel + 1 => do
-    if ← accept "low" then return .low
-    if ← accept "high" then return .high
-    if ← accept "wrapping_add" then
-      expect "("
-      let l ← expression fuel
-      expect ","
-      let r ← expression fuel
-      expect ")"
-      return .wrappingAdd l r
-    return .literal (← signedLiteral)
+private def expression (fuel : Nat) : Parser YieldExpr :=
+  Nat.rec (motive := fun _ => Parser YieldExpr)
+    (throw "expected a yield expression")
+    (fun _ recur => do
+      if ← accept "low" then return .low
+      if ← accept "high" then return .high
+      if ← accept "wrapping_add" then
+        expect "("
+        let l ← recur
+        expect ","
+        let r ← recur
+        expect ")"
+        return .wrappingAdd l r
+      return .literal (← signedLiteral)) fuel
 
 -- Consume the closing brace as part of the body, including an empty body.
-private def body : Nat → Parser YieldBody
-  | 0 => throw "unterminated generator body"
-  | fuel + 1 => do
-    if ← accept "}" then return .done
-    let stmt ← if ← accept "yield" then do
-        let value ← expression fuel
-        expect ";"
-        pure (YieldBody.emit value)
-      else if ← accept "{" then do
-        let nested ← body fuel
-        let _ ← accept ";"
-        pure nested
-      else do
-        expect "if"
-        expect "enabled"
-        expect "{"
-        let yes ← body fuel
-        let no ← if ← accept "else" then do expect "{"; body fuel else pure .done
-        let _ ← accept ";"
-        pure (YieldBody.branch yes no)
-    return .seq stmt (← body fuel)
+private def body (fuel : Nat) : Parser YieldBody :=
+  Nat.rec (motive := fun _ => Parser YieldBody)
+    (throw "unterminated generator body")
+    (fun depth recur => do
+      if ← accept "}" then return .done
+      let stmt ← if ← accept "yield" then do
+          let value ← expression depth
+          expect ";"
+          pure (YieldBody.emit value)
+        else if ← accept "{" then do
+          let nested ← recur
+          let _ ← accept ";"
+          pure nested
+        else do
+          expect "if"
+          expect "enabled"
+          expect "{"
+          let yes ← recur
+          let no ← if ← accept "else" then do expect "{"; recur else pure .done
+          let _ ← accept ";"
+          pure (YieldBody.branch yes no)
+      return .seq stmt (← recur)) fuel
 
 private def mutableBody : Parser Form := do
   expect "let"
@@ -180,12 +205,10 @@ inductive TicketExpr where
   | variable (slot : Nat)
   | call (op : TicketOp) (argument : TicketExpr)
   | branch (slot equals : Nat) (yes no : TicketExpr)
-  deriving Repr, DecidableEq
 
 inductive TicketBody where
   | bind (value : TicketExpr) (rest : TicketBody)
   | transfer (value : TicketExpr)
-  deriving Repr, DecidableEq
 
 -- A transparent decimal reader lets the kernel replay the value of a
 -- literal from the same characters that the lexer consumed.
@@ -196,47 +219,49 @@ def ticketLiteral (text : String) : Option Nat := do
     guard ('0' ≤ c && c ≤ '9')
     return 10 * n + (c.toNat - '0'.toNat)
 
-private def ticketExpr (names : List String) : Nat → Parser TicketExpr
-  | 0 => throw "expected ticket expression"
-  | fuel + 1 => do
-    let name ← identifier
-    if name == "if" then
-      let tested ← identifier
-      let some slot := names.idxOf? tested | throw s!"unbound ticket value {tested}"
-      expect "=="
-      let some literal := ticketLiteral (← token) | throw "expected a u64 branch literal"
-      unless literal < 2^64 do throw "branch literal outside the unsigned u64 range"
-      expect "{"
-      let yes ← ticketExpr names fuel
-      for t in ["}", "else", "{"] do expect t
-      let no ← ticketExpr names fuel
-      expect "}"
-      return .branch slot literal yes no
-    if ← accept "::" then
-      let op ← match name, ← identifier with
-        | "Measure", "read" => pure TicketOp.measure
-        | "Check", "validate" => pure TicketOp.check
-        | _, _ => throw "unknown ticket operation"
-      expect "("
-      let arg ← ticketExpr names fuel
-      expect ")"
-      return .call op arg
-    let some slot := names.idxOf? name | throw s!"unbound ticket value {name}"
-    return .variable slot
-
-private def ticketBody (names : List String) : Nat → Parser TicketBody
-  | 0 => throw "missing transfer of ticket"
-  | fuel + 1 => do
-    if ← accept "let" then
+private def ticketExpr (fuel : Nat) (names : List String) : Parser TicketExpr :=
+  Nat.rec (motive := fun _ => List String → Parser TicketExpr)
+    (fun _ => throw "expected ticket expression")
+    (fun _ recur names => do
       let name ← identifier
-      expect "="
-      let value ← ticketExpr names fuel
-      expect ";"
-      return .bind value (← ticketBody (name :: names) fuel)
-    for t in ["yield", "Ticket", "{", "value", ":"] do expect t
-    let value ← ticketExpr names fuel
-    for t in ["}", ";", "}"] do expect t
-    return .transfer value
+      if name == "if" then
+        let tested ← identifier
+        let some slot := names.idxOf? tested | throw s!"unbound ticket value {tested}"
+        expect "=="
+        let some literal := ticketLiteral (← token) | throw "expected a u64 branch literal"
+        unless literal < 2^64 do throw "branch literal outside the unsigned u64 range"
+        expect "{"
+        let yes ← recur names
+        for t in ["}", "else", "{"] do expect t
+        let no ← recur names
+        expect "}"
+        return .branch slot literal yes no
+      if ← accept "::" then
+        let op ← match name, ← identifier with
+          | "Measure", "read" => pure TicketOp.measure
+          | "Check", "validate" => pure TicketOp.check
+          | _, _ => throw "unknown ticket operation"
+        expect "("
+        let arg ← recur names
+        expect ")"
+        return .call op arg
+      let some slot := names.idxOf? name | throw s!"unbound ticket value {name}"
+      return .variable slot) fuel names
+
+private def ticketBody (fuel : Nat) (names : List String) : Parser TicketBody :=
+  Nat.rec (motive := fun _ => List String → Parser TicketBody)
+    (fun _ => throw "missing transfer of ticket")
+    (fun depth recur names => do
+      if ← accept "let" then
+        let name ← identifier
+        expect "="
+        let value ← ticketExpr depth names
+        expect ";"
+        return .bind value (← recur (name :: names))
+      for t in ["yield", "Ticket", "{", "value", ":"] do expect t
+      let value ← ticketExpr depth names
+      for t in ["}", ";", "}"] do expect t
+      return .transfer value) fuel names
 
 private def ticketDeclaration (fuel : Nat) : Parser TicketBody := do
   for t in ["linear", "struct", "Ticket", "{", "value", ":", "u64", "}"] do expect t
@@ -248,14 +273,16 @@ private def ticketDeclaration (fuel : Nat) : Parser TicketBody := do
   let owner ← identifier
   for t in [":", "Ticket", ")", "->", "Ticket", "eff", "[", "Measure", ",", "Check", "]",
             "{", "let", "Ticket", "{", "value", "}", "=", owner, ";"] do expect t
-  let result ← ticketBody ["value"] fuel
+  let result ← ticketBody fuel ["value"]
   unless (← get).isEmpty do throw "unexpected declaration after ticket generator"
   return result
 
-def parseTicketChars (chars : List Char) : Except String TicketBody := do
-  let tokens ← lex chars [] [] false
+def parseTicketTokens (tokens : List String) : Except String TicketBody := do
   let (program, _) ← (ticketDeclaration (tokens.length + 1)).run tokens
   return program
+
+def parseTicketChars (chars : List Char) : Except String TicketBody :=
+  tokenizeChars chars >>= parseTicketTokens
 
 def parseTicket (source : String) : Except String TicketBody :=
   parseTicketChars source.toList

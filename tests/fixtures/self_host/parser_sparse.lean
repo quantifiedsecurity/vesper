@@ -99,4 +99,39 @@ theorem syntax_run_store (page : Page 4) (i j : Nat) (v : Int64)
     read 4 (write 4 page i v) j = if j = i then v else read 4 page j :=
   read_after_write 4 page i j v hi hj
 
+-- The native receipt uses one Boolean for equality at each selected slot.
+-- The final conjunction stands for equality of the two in-bounds addresses.
+def samePath : Nat → Nat → Nat → Bool
+  | 0, i, j => digit j == digit i
+  | n+1, i, j =>
+    samePath n (i % width n) (j % width n) &&
+      (digit (j / width n) == digit (i / width n))
+
+theorem samePath_iff (n i j : Nat) (hi : i < width n) (hj : j < width n) :
+    samePath n i j = true ↔ j = i := by
+  induction n generalizing i j with
+  | zero =>
+    simp only [samePath, beq_iff_eq]
+    exact digit_eq hj hi
+  | succ n ih =>
+    simp only [samePath, Bool.and_eq_true, beq_iff_eq,
+      digit_eq (quotient_fits hj) (quotient_fits hi),
+      ih _ _ (Nat.mod_lt _ (width_pos n)) (Nat.mod_lt _ (width_pos n))]
+    constructor
+    · rintro ⟨rem, quot⟩
+      have a := Nat.div_add_mod j (width n)
+      have b := Nat.div_add_mod i (width n)
+      rw [rem, quot] at a
+      omega
+    · rintro rfl
+      exact ⟨rfl, rfl⟩
+
+theorem frame_observation (page : Page 4) (i j : Nat) (v : Int64)
+    (hi : i < syntax_buffer_cells.toInt.toNat) (hj : j < syntax_buffer_cells.toInt.toNat)
+    (observe : Int64 → Bool) :
+    observe (read 4 (write 4 page i v) j) =
+      if samePath 4 i j then observe v else observe (read 4 page j) := by
+  simp only [syntax_run_store page i j v hi hj, samePath_iff 4 i j hi hj]
+  split <;> rfl
+
 end ParserSparse

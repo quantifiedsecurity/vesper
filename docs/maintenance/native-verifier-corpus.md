@@ -1,12 +1,14 @@
 # Native verifier corpus
 
-The production coverage measurement uses ordinary receipt-checked `vesper verify` across the original selection and a broader sample of standard library, compiler and certificate functions. It reports whole-function verdicts, covered postconditions and independently checked receipt queries. [Production coverage](native-verifier-coverage.md)
+The production measurement uses receipt-checked `vesper verify` across the standard library, compiler, CLIF and certificate package. The same 760 functions now have 951 verified postconditions. Lean replayed 878 model records and 6,606 refutations. All 268 mutation controls were refuted. These results concern the stated contracts, including conditional properties and guards. [Production coverage](native-verifier-coverage.md)
 
-The v7 native checker verifies 11 of the original 18 functions and two supporting functions. For an arbitrary in-bounds index, the CLIF `set_u64` writer proves both readback and preservation of the entire sequence view. Deleting its store refutes the postcondition. [v7 source results](native-verifier-corpus-v7.json)
+The [complete inventory](native-verifier-corpus-complete.json) verifies all 18 selected functions and both supporting functions. Run `aspect ci inventory-native-contracts -- --corpus-only --require-complete` to reproduce it. This selection is a subset of the 760-function production sample.
 
-## The seven remaining public functions
+The frozen v7 inventory recorded verification of 11 of the original 18 functions and two supporting functions. For an arbitrary in-bounds index, the CLIF `set_u64` writer proves both readback and preservation of the entire sequence view. Deleting its store refutes the postcondition. [v7 source results](native-verifier-corpus-v7.json)
 
-Ordinary `vesper verify` reports `invalid` for each of the seven functions below. Run `aspect ci inventory-native-contracts -- --refinements` to replay their source-linked results. The runner checks the public contract against the versioned corpus and records the source byte ranges, theorem names, axioms and typed-source checks. The combined run checked 211 distinct theorems, 15 extraction cases and 25 typed production tests. A source-linked proof contributes to the ordinary coverage count once the packaged verifier accepts its receipt. [Refinement replay](native-verifier-refinements-v5.json) · [Ordinary verification results](native-verifier-coverage-v1.json)
+## The seven invalid functions in v7
+
+In v7, ordinary `vesper verify` reported `invalid` for each function below. The table describes the proof gaps at that baseline. See the production coverage report for current results. Run `aspect ci inventory-native-contracts -- --refinements` to replay their source-linked results. The runner checks the public contract against the versioned corpus and records the source byte ranges, theorem names, axioms and typed-source checks. The combined run checked 211 distinct theorems, 15 extraction cases and 25 typed production tests. A source-linked proof contributes to the ordinary coverage count once the packaged verifier accepts its receipt. [Refinement replay](native-verifier-refinements-v5.json) · [Ordinary verification results](native-verifier-coverage-v1.json)
 
 | Public body | What the source-linked proofs cover | Remaining correspondence |
 | --- | --- | --- |
@@ -26,7 +28,7 @@ The refinement runner translates the generic `index_valid` method's guards, coun
 
 BTree's proof follows comparator-directed search through an arbitrary number of ancestor rows. Leaf entries store dense value IDs. Under the tree's allocation and reverse-key invariants, inserting a fresh key or replacing an equivalent key returns the previous binding, and every other lookup retains its value. Production extraction covers row search, allocation, overlapping leaf shifts, split copies, parent splicing, internal row writes, and the value arena. The generic package checks follow the insertion and lookup drivers through each branch and loop backedge. The recursive row-copy workers use extracted fuel companions with explicit sufficient fuel. An independent oracle checks all 81 four-write histories over three keys and a 160-key trace crossing both leaf and internal splits. Writing the leaf slot as the value ID fails the extracted arena theorem and the executable oracle. [BTree model](../../lean/BTreeInsertion.lean) · [Source refinement replay](native-verifier-collection-refinements-v3.json)
 
-These map results use the source refinement runner. Standalone native verification of the two public `insert` declarations still returns `invalid`. Their full contracts also include representation-validity obligations beyond lookup. The inventory records those verdicts alongside the bounded checks.
+The current inventory checks both `insert` declarations with their helper definitions, generic laws and representation invariants. The bounded checks remain separate evidence.
 
 The v5 native checker verifies 11 of the original 18 package functions. All 18 have written contracts. Stable sort's `write_next` also passes parsing, checking, formatting and ghost erasure. Its contract specifies the destination's entire post-write view and the next output index. The report lists it under `supporting_members` so the original denominator stays comparable across versions. [v5 source results](native-verifier-corpus-v5.json)
 

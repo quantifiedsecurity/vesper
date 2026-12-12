@@ -7,6 +7,49 @@ open FlatTableIndex FlatTableSourceIndex FlatTableSlotOf FlatTableMutation
 
 variable {K V : Type} {eq : K → K → Bool} {hash : K → UInt64}
 
+-- The two xor folds around each odd multiplication are reversible.
+-- Shift composition is proved on bit vectors before it reaches a full
+-- word, since a single UInt64 shift by 66 would instead wrap its count.
+def mixDistance : UInt64 := 33
+def firstFactor : UInt64 := 18397679294719823053
+def secondFactor : UInt64 := 14181476777654086739
+def firstInverse : UInt64 := 5725274745694666757
+def secondInverse : UInt64 := 11291846944257947611
+
+def xorFold (h : UInt64) := h ^^^ (h >>> mixDistance)
+def flatMix (h : UInt64) := xorFold (xorFold (xorFold h * firstFactor) * secondFactor)
+def undoFlatMix (h : UInt64) := xorFold (xorFold (xorFold h * secondInverse) * firstInverse)
+
+theorem xorFold_twice (h : UInt64) : xorFold (xorFold h) = h := by
+  have dropped : (h >>> mixDistance) >>> mixDistance = 0 := by
+    apply UInt64.toBitVec_inj.mp
+    change (h.toBitVec >>> (33 : Nat)) >>> (33 : Nat) = 0#64
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, Nat.zero_mod,
+      Nat.shiftRight_eq_div_pow, Nat.div_div_eq_div_mul]
+    apply Nat.div_eq_of_lt
+    exact Nat.lt_of_lt_of_le h.toBitVec.isLt (by decide)
+  simp [xorFold, UInt64.shiftRight_xor, dropped, UInt64.xor_assoc]
+
+theorem unmix_mix (h : UInt64) : undoFlatMix (flatMix h) = h := by
+  have first : firstFactor * firstInverse = 1 := by decide
+  have second : secondFactor * secondInverse = 1 := by decide
+  simp only [flatMix, undoFlatMix, xorFold_twice, UInt64.mul_assoc, first, second, UInt64.mul_one]
+
+theorem mix_unmix (h : UInt64) : flatMix (undoFlatMix h) = h := by
+  have first : firstInverse * firstFactor = 1 := by decide
+  have second : secondInverse * secondFactor = 1 := by decide
+  simp only [flatMix, undoFlatMix, xorFold_twice, UInt64.mul_assoc, first, second, UInt64.mul_one]
+
+theorem mix_eq_iff (a b : UInt64) : flatMix a = flatMix b ↔ a = b := by
+  constructor
+  · intro e
+    simpa only [unmix_mix] using congrArg undoFlatMix e
+  · exact congrArg flatMix
+
+theorem mix_zero_iff (h : UInt64) : flatMix h = 0 ↔ h = 0 := by
+  simpa only [show flatMix 0 = 0 by decide] using mix_eq_iff h 0
+
 -- Both branches of place are observable: a tombstone consumes one tomb
 -- and an empty slot leaves the count alone.
 noncomputable def placeWord (slots : Array UInt64) (h : UInt64) (entry : Nat) := do
@@ -301,5 +344,158 @@ theorem insert_contract (laws : LawfulKeys eq hash) (t : Table K V) (k : K) (v :
         (fun j => (t.vals.push v)[j]?) = some v
       rw [written, ak, ah, slotSize]
       exact binding
+
+-- Native observation rule for the public drivers. A failed payload lookup
+-- implies a failed *key* lookup only because every reachable position
+-- indexes a payload. This implication is needed for !contains_key.
+theorem presence (laws : LawfulKeys eq hash) (t : Table K V) (k : K)
+    (valid : Valid laws t) :
+    (lookup laws t k).isSome = (position laws t k).isSome := by
+  unfold lookup position rawPosition
+  cases found : rawFind laws (words t.slots) (rows t.keys) (rows t.hashes) t.slots.size k with
+  | none => rfl
+  | some p =>
+    obtain ⟨_, cell⟩ := raw_slot_refines laws (rows t.keys) (words t.slots)
+      (fun j => (rows t.hashes j).getD 0) k _ p found
+    have fits : denseIndex (words t.slots p) < t.vals.size := by
+      rw [valid.values]
+      exact ((source_index_refines valid.raw).decoded _ _ _ cell).1
+    simp [rows, fits]
+
+-- The propositional checker observes an arbitrary predicate on snapshots.
+-- Equality for every observation is complete even without an Eq instance.
+theorem observations_iff (x y : Option V) :
+    (∀ observe : Option V → Bool, observe x = observe y) ↔ x = y := by
+  classical
+  constructor
+  · intro h
+    simpa using h (fun z => decide (x = z))
+  · intro h observe
+    exact congrArg observe h
+
+-- The source permits skipping either side of an edit and discarding the
+-- return. A receipt must still justify *each* requested observation. The
+-- proper public drivers choose both edits and preserve the previous value.
+structure Action where
+  changesHit : Bool
+  returnsHit : Bool
+  appends : Bool
+
+noncomputable def editAction (laws : LawfulKeys eq hash)
+    (t : Table K V) (k : K) (incoming : Option V) :=
+  match incoming with
+  | some v => insert laws t k v
+  | none => remove laws t k
+
+noncomputable def runAction (a : Action) (laws : LawfulKeys eq hash)
+    (t : Table K V) (k : K) (incoming : Option V) : Option (Table K V × Option V) :=
+  if (if (position laws t k).isSome then a.changesHit else a.appends && incoming.isSome) then
+    (editAction laws t k incoming).map fun pair => (pair.1, if a.returnsHit then pair.2 else none)
+  else some (t, none)
+
+theorem action_observations (a : Action) (laws : LawfulKeys eq hash)
+    (t : Table K V) (k : K) (incoming : Option V) (valid : Valid laws t)
+    (bound : incoming.isSome → t.slots.size ≤ maxLoadCapacity)
+    (returns : a.returnsHit → a.changesHit) :
+    let hit := (position laws t k).isSome
+    ∃ next result, runAction a laws t k incoming = some (next, result) ∧ Valid laws next ∧
+      (∀ observe : Option V → Bool,
+        observe result = (if hit && a.returnsHit then observe (lookup laws t k) else observe none) ∧
+        observe (lookup laws next k) =
+          (if hit then (if a.changesHit then observe incoming else observe (lookup laws t k))
+           else if a.appends then observe incoming else observe none)) ∧
+      (incoming = none → ∀ q, eq q k = false → lookup laws next q = lookup laws t q) := by
+  have miss : (position laws t k).isSome = false → lookup laws t k = none := by
+    rw [← presence laws t k valid]
+    cases lookup laws t k <;> simp
+  have step : ∃ next result,
+      editAction laws t k incoming = some (next, result) ∧
+      Valid laws next ∧ lookup laws next k = incoming ∧ result = lookup laws t k ∧
+      (incoming = none → ∀ q, eq q k = false → lookup laws next q = lookup laws t q) := by
+    cases incoming with
+    | none =>
+      obtain ⟨next, result, ran, kept, absent, old, other⟩ := remove_contract laws t k valid
+      exact ⟨next, result, ran, kept, by simp [lookup, absent], old, fun _ => other⟩
+    | some v =>
+      obtain ⟨next, result, ran, kept, read, old⟩ := insert_contract laws t k v valid (bound rfl)
+      exact ⟨next, result, ran, kept, read, old, by simp⟩
+  obtain ⟨next, result, ran, kept, read, old, other⟩ := step
+  dsimp only
+  unfold runAction
+  by_cases edit : (if (position laws t k).isSome then a.changesHit else a.appends && incoming.isSome) = true
+  · rw [ite_eq_left edit, ran]
+    refine ⟨next, if a.returnsHit then result else none, rfl, kept, ?_, other⟩
+    intro observe
+    rw [read, old]
+    grind
+  · rw [ite_eq_right edit]
+    refine ⟨t, none, rfl, valid, ?_, fun _ _ _ => rfl⟩
+    intro observe
+    cases incoming <;> grind
+
+theorem insert_action (laws : LawfulKeys eq hash) (t : Table K V) (k : K) (v : V) :
+    runAction ⟨true, true, true⟩ laws t k (some v) = insert laws t k v := by
+  simp [runAction, editAction]
+
+theorem remove_action (laws : LawfulKeys eq hash) (t : Table K V) (k : K) :
+    runAction ⟨true, true, false⟩ laws t k none = remove laws t k := by
+  cases found : rawFind laws (words t.slots) (rows t.keys) (rows t.hashes) t.slots.size k with
+  | none => simp [runAction, position, rawPosition, found, remove, removeWith]
+  | some _ => simp [runAction, position, rawPosition, found, editAction]
+
+-- No validity, capacity or termination hypothesis is needed for a
+-- normal-return bound. The masked home and every later masked index
+-- satisfy the same bound even after unsigned increment wraps.
+def probeIndex (hashWord mask : UInt64) : Nat → UInt64
+  | 0 => hashWord &&& mask
+  | n + 1 => (probeIndex hashWord mask n + 1) &&& mask
+
+theorem probe_index_bound (hashWord mask : UInt64) (n : Nat) :
+    probeIndex hashWord mask n ≤ mask := by
+  apply UInt64.le_iff_toNat_le.mpr
+  cases n <;> simp only [probeIndex, UInt64.toNat_and] <;> exact Nat.and_le_right
+
+-- Unlike dense_edits, the length projections do not require a valid
+-- hole or a last index equal to the tail. A failed update is a no-op.
+theorem dense_lengths (xs : Array V) (hole last : Nat) :
+    (editRows xs hole last).size = xs.size - 1 ∧
+    (editValues xs hole last).size = xs.size - 1 := by
+  constructor
+  · unfold editRows
+    split
+    · simp
+    · split <;> simp
+  · unfold editValues
+    split
+    · simp
+    · split <;> simp
+
+theorem keys_into_length (out keys : Array K) :
+    UInt64.ofNat (out ++ keys).size = UInt64.ofNat out.size + UInt64.ofNat keys.size := by
+  rw [Array.size_append, UInt64.ofNat_add]
+
+theorem missing_entry (keys : Array K) (vals : Array V) (i : Nat)
+    (outside : keys.size ≤ i ∨ vals.size ≤ i) :
+    (keys[i]?.bind fun k => vals[i]?.map fun v => (k, v)) = none := by
+  rcases outside with h | h
+  · simp [Array.getElem?_eq_none h]
+  · cases keys[i]? <;> simp [Array.getElem?_eq_none h]
+
+theorem entry_exact (keys : Array K) (vals : Array V) (i : Nat) :
+    (keys[i]?.bind fun k => vals[i]?.map fun v => (k, v)) =
+      if h : i < keys.size ∧ i < vals.size then some (keys[i]'h.1, vals[i]'h.2) else none := by
+  split
+  · rename_i h
+    simp [h.1, h.2]
+  · exact missing_entry keys vals i (by omega)
+
+-- A normal callback result is always wrapped in some, including when R
+-- itself is optional. Only the pre-call lookup determines the outer tag.
+theorem callback_tag (vals : Array V) (i : Nat) (f : V → R) :
+    vals[i]?.map f = none ↔ vals.size ≤ i := by
+  by_cases h : i < vals.size
+  · simp [h, Nat.not_le_of_gt h]
+  · have outside := Nat.le_of_not_gt h
+    simp [outside]
 
 end Vesper.FlatTableGrowth

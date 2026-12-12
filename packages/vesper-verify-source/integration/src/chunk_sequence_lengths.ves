@@ -4,6 +4,92 @@ use @vesper/verify-source::boolean_contract::file_report;
 const SEARCH_BUDGET: u64 = 4096;
 
 test {
+    fn test_decoder_frame_follows_mutable_helper_calls() -> bool {
+        let rows = "fn read_func(in b:Slice[u8])->Func ensures result.r#out.len()==0 {let mut f=Func{r#out:ChunkSeq::new[u64](),rows:ChunkSeq::new[u64]()}; add(inout f);f} struct Func{r#out:ChunkSeq[u64],rows:ChunkSeq[u64]} fn add(inout f:Func){f.rows.push(0);}";
+        let edits = "fn read_func(in b:Slice[u8])->Func ensures result.r#out.len()==0 {let mut f=Func{r#out:ChunkSeq::new[u64](),rows:ChunkSeq::new[u64]()}; add(inout f);f} struct Func{r#out:ChunkSeq[u64],rows:ChunkSeq[u64]} fn add(inout f:Func){f.r#out.push(0);}";
+        file_report(in rows, SEARCH_BUDGET).status == VERIFIED
+            && file_report(in edits, SEARCH_BUDGET).status != VERIFIED
+    }
+
+    fn test_guarded_lookup_matches_the_first_return_and_table() -> bool {
+        let same = "fn lookup(in self:T,i:u32)->u32 ensures (widen_u64(i)>=self.x.len()) ==> result==i {if widen_u64(i)>=self.x.len(){return i;} 0} struct T{x:ChunkSeq[u32]}";
+        let changed = "fn lookup(in self:T,i:u32)->u32 ensures (widen_u64(i)>=self.x.len()) ==> result==i {if widen_u64(i)>=self.x.len(){return 0;} 0} struct T{x:ChunkSeq[u32]}";
+        let other = "fn lookup(in self:T,i:u32)->u32 ensures (self.x.len()==0) ==> result==0 {if self.y.len()==0{return 0;} i} struct T{x:ChunkSeq[u32],y:ChunkSeq[u32]}";
+        file_report(in same, SEARCH_BUDGET).status == VERIFIED
+            && file_report(in changed, SEARCH_BUDGET).status == REFUTED
+            && file_report(in other, SEARCH_BUDGET).status == INVALID
+    }
+
+    fn test_cursor_stride_uses_the_original_position() -> bool {
+        let step = "pub fn word(inout self:Reader,in b:Slice[u8])->u64 ensures self.pos==wrapping_add(old(self.pos),8) {let x=b.try_read_u64_le(self.pos).unwrap_or(0); self.pos=wrapping_add(self.pos,8);x} pub struct Reader {pos:u64}";
+        let short = "pub fn word(inout self:Reader,in b:Slice[u8])->u64 ensures self.pos==wrapping_add(old(self.pos),8) {let x=b.try_read_u64_le(self.pos).unwrap_or(0); self.pos=wrapping_add(self.pos,4);x} pub struct Reader {pos:u64}";
+        let reset = "pub fn word(inout self:Reader,in b:Slice[u8])->u64 ensures self.pos==wrapping_add(old(self.pos),8) {self.pos=0;let x=b.try_read_u64_le(self.pos).unwrap_or(0); self.pos=wrapping_add(self.pos,8);x} pub struct Reader {pos:u64}";
+        let unrelated = "pub fn word(inout self:Reader,in b:Slice[u8])->u64 ensures self.pos==wrapping_add(old(self.pos),8) {let x=b.try_read_u64_le(self.pos).unwrap_or(0); self.pos=wrapping_add(0,8);x} pub struct Reader {pos:u64}";
+        file_report(in step, SEARCH_BUDGET).status == VERIFIED
+            && file_report(in short, SEARCH_BUDGET).status == REFUTED
+            && file_report(in reset, SEARCH_BUDGET).status == INVALID
+            && file_report(in unrelated, SEARCH_BUDGET).status == INVALID
+    }
+
+    fn test_paired_outputs_require_a_common_reset_and_balanced_iteration() -> bool {
+        let pairs = "fn rows(in self:Log,n:u32,inout a:ChunkSeq[u32],inout b:ChunkSeq[u32]) ensures a.len()==b.len() { a.clear();b.clear();for i in 0..widen_u64(n) { a.push(n);b.push(n); } } struct Log { x:u64 }";
+        let one_sided = "fn rows(in self:Log,n:u32,inout a:ChunkSeq[u32],inout b:ChunkSeq[u32]) ensures a.len()==b.len() { a.clear();b.clear();for i in 0..widen_u64(n) { a.push(n); } } struct Log { x:u64 }";
+        let no_reset = "fn rows(in self:Log,n:u32,inout a:ChunkSeq[u32],inout b:ChunkSeq[u32]) ensures a.len()==b.len() { a.clear(); a.push(n); b.push(n); } struct Log { x:u64 }";
+        file_report(in pairs, SEARCH_BUDGET).status == VERIFIED
+            && file_report(in one_sided, SEARCH_BUDGET).status == INVALID
+            && file_report(in no_reset, SEARCH_BUDGET).status == INVALID
+    }
+
+    fn test_minimum_growth_requires_an_unconditional_prefix() -> bool {
+        let prefix = "fn edits(inout self:Log,n:u64) ensures self.words.len()>=old(self.words.len())+1 { self.words.push(n);for i in 0..n {self.words.push(i);} } struct Log { words:ChunkSeq[u64] }";
+        let optional = "fn edits(inout self:Log,n:u64) ensures self.words.len()>=old(self.words.len())+1 { if n>0 {self.words.push(n);} } struct Log { words:ChunkSeq[u64] }";
+        let empty = "fn edits(inout self:Log,n:u64) ensures self.words.len()>=old(self.words.len())+1 {   } struct Log { words:ChunkSeq[u64] }";
+        file_report(in prefix, SEARCH_BUDGET).status == VERIFIED
+            && file_report(in optional, SEARCH_BUDGET).status == INVALID
+            && file_report(in empty, SEARCH_BUDGET).status == REFUTED
+    }
+
+    fn test_edit_counts_only_disjoint_helpers_and_direct_pushes() -> bool {
+        let good = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len())+1 { self.other(x); self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] } impl Log { fn other(inout self,x:u64) { self.ids.push(x); } }";
+        let extra = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len())+1 { self.words.push(x); self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        file_report(in good, SEARCH_BUDGET).status == VERIFIED
+            && file_report(in extra, SEARCH_BUDGET).status == REFUTED
+    }
+
+    fn test_edit_distinguishes_balanced_exits_and_length_preserving_stores() -> bool {
+        let balanced = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len())+1 { if x==0 { self.words.push(1); return; } self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        let frame = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len()) { let stored=self.words.try_set(0,x); self.ids.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        let grew = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len()) { self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        file_report(in balanced, SEARCH_BUDGET).status == VERIFIED
+            && file_report(in frame, SEARCH_BUDGET).status == VERIFIED
+            && file_report(in grew, SEARCH_BUDGET).status == REFUTED
+    }
+
+    fn test_edit_requires_a_sequence_field_even_for_a_frame() -> bool {
+        let missing = "fn edit(inout self:Log,x:u64) ensures self.missing.len()==old(self.missing.len()) { self.ids.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        let scalar = "fn edit(inout self:Log,x:u64) ensures self.marker.len()==old(self.marker.len()) { self.ids.push(x); } struct Log { marker: u64, ids:ChunkSeq[u64] }";
+        file_report(in missing, SEARCH_BUDGET).status == INVALID
+            && file_report(in scalar, SEARCH_BUDGET).status == INVALID
+    }
+
+    fn test_edit_declines_unbalanced_exits_and_hidden_growth() -> bool {
+        let early = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len())+1 { if x==0 { return; } self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        let repeated = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len())+1 { for i in 0..x { self.words.push(i); } self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        let helper = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len())+1 { self.other(x); self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] } impl Log { fn other(inout self,x:u64) { self.words.push(x); } }";
+        file_report(in early, SEARCH_BUDGET).status == INVALID
+            && file_report(in repeated, SEARCH_BUDGET).status == INVALID
+            && file_report(in helper, SEARCH_BUDGET).status == INVALID
+    }
+
+    fn test_edit_declines_overwrite_or_distinct_entry_field() -> bool {
+        let cleared = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len())+1 { self.words.clear(); self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        let replaced = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.words.len())+1 { self.words=ChunkSeq::new[u64](); self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        let mixed = "fn edit(inout self:Log,x:u64) ensures self.words.len()==old(self.ids.len())+1 { self.words.push(x); } struct Log { words:ChunkSeq[u64], ids:ChunkSeq[u64] }";
+        file_report(in cleared, SEARCH_BUDGET).status == INVALID
+            && file_report(in replaced, SEARCH_BUDGET).status == INVALID
+            && file_report(in mixed, SEARCH_BUDGET).status == INVALID
+    }
+
     fn test_chunk_sequence_length_does_not_depend_on_element_width() -> bool {
         file_report(
             in "fn count(in xs:ChunkSeq[Option[u8]])->u64 ensures result==xs.len() {xs.len()}",

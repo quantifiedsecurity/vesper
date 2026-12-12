@@ -115,6 +115,7 @@ fn front_end_functions_with_fail_effects_compile_and_agree() {
         assert!(handled_user_errors > 0, "{handled_user_errors}");
         let p = program(&format!("{front}{wrappers}"), b"");
         let mut compiled = 0;
+        let mut independently_certified = 0;
         let mut raised = 0;
         let mut refusals = std::collections::BTreeMap::<String, usize>::new();
         for (w, n) in &names {
@@ -123,6 +124,7 @@ fn front_end_functions_with_fail_effects_compile_and_agree() {
             runtime.fuel = 2_000_000_000;
             let expected = runtime.run(w, vec![]).map(|v| v.to_string());
             let mut any = false;
+            let mut certified = false;
             for target in [
                 vc::Target::X86_64_LINUX,
                 vc::Target::AARCH64_LINUX,
@@ -131,6 +133,9 @@ fn front_end_functions_with_fail_effects_compile_and_agree() {
                 let options = vc::Options {
                     optimize: false,
                     protocol: vc::ResultProtocol::Words,
+                    // This sweep compares emitted behavior even for lowering
+                    // cases the default certificate gate rejects.
+                    require_certificate: false,
                     // Keep the whole parser (`parse_tree_main`, 1-5 MB of
                     // code per target) out of this sweep: building and
                     // running it three times takes minutes. Its native
@@ -160,6 +165,7 @@ fn front_end_functions_with_fail_effects_compile_and_agree() {
                     Err(e) => panic!("{n}: {e}"),
                 };
                 any = true;
+                certified |= artifact.certificate.is_ok();
                 let Some(prefix) = runner(target) else {
                     continue;
                 };
@@ -177,9 +183,10 @@ fn front_end_functions_with_fail_effects_compile_and_agree() {
                 }
             }
             compiled += usize::from(any);
+            independently_certified += usize::from(certified);
         }
         eprintln!(
-            "{} wrappers: {compiled} compile ({raised} target runs took a raise clause); other refusals {refusals:?}",
+            "{} wrappers: {compiled} lower, {independently_certified} certify, {raised} target runs took a raise clause, and other refusals {refusals:?}",
             names.len()
         );
         // 22 compiled before Milestone 7 (every handler was refused).

@@ -1,0 +1,190 @@
+// Predicates on dense slot snapshots are arbitrary. Equality for every
+// predicate yields snapshot equality, even for nonreflexive keys/values.
+use self::boolean_constants;
+use self::affine_state::{Inequality, new, variable, literal, combine};
+use @vesper/coma::recipe::{formula_new, Formula, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/coma::contract::check_with_receipts;
+
+pub copy enum Claim {
+    PopKey,
+    PopValue,
+    EmptyNew,
+    Aligned,
+    FindBound,
+    SlotBound,
+    TombChange,
+    Mask,
+    Absent,
+    FlatContains,
+    EmptyClear,
+    FlatAppend,
+    KeyRead,
+    ReadBorrow,
+    WriteBorrow,
+    ValueRead,
+    PairRead
+}
+
+fn equal(inout f: Formula, actual: u64, expected: u64) -> Option[u64] {
+    let forward = assume(inout f, actual, expected)?;
+    let backward = assume(inout f, expected, actual)?;
+    assertion(inout f, forward, backward)
+}
+
+// Pop is the sole length change. On the nonempty path, writing the old
+// length as tail+1 also proves wrapping subtraction agrees with subtraction.
+// For extend, induction over the copied slice uses (len+1)+(n-1)=len+n.
+// An empty suffix contributes zero. The sum projects modulo the word size.
+fn length(
+    append: bool,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut arena = new(2);
+    let len = variable(inout arena, 0)?;
+    let count = variable(inout arena, 1)?;
+    let zero = literal(inout arena, 0);
+    let one = literal(inout arena, 1);
+    let mut path = ChunkSeq::new[Inequality]();
+    path.push(Inequality { lhs: zero, rhs: len, strict: false });
+    path.push(Inequality { lhs: zero, rhs: count, strict: append });
+    let next = combine(inout arena, len, one, false)?;
+    let (actual, expected) = if append {
+        let rest = combine(inout arena, count, one, true)?;
+        let extended = combine(inout arena, next, rest, false)?;
+        let sum = combine(inout arena, len, count, false)?;
+        (extended, sum)
+    } else {
+        (len, combine(inout arena, next, one, true)?)
+    };
+    Option::Some(
+        self::scan_guard::discharge(
+            in arena,
+            in path,
+            expected,
+            actual,
+            in clause,
+            budget,
+            inout receipts
+        )
+    )
+}
+
+pub fn prove(
+    rule: Claim,
+    reads: bool,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    if rule == Claim::PopKey || rule == Claim::PopValue || rule == Claim::FlatAppend {
+        return length(rule == Claim::FlatAppend, in clause, budget, inout receipts);
+    }
+    let mut f = formula_new();
+    let (truth, falsity) = boolean_constants(inout f);
+    let x = atom(inout f)?;
+    let y = atom(inout f)?;
+    let z = atom(inout f)?;
+    let w = atom(inout f)?;
+    let post = match rule {
+        // Each probe index is masked *both* initially and on the back edge.
+        // Pointwise bit containment implies unsigned <= by summing binary
+        // place values. The early exit returning none_id needs no bound.
+        Claim::FindBound => {
+            let masked = assertion(inout f, x, y)?;
+            let subset = assume(inout f, masked, y)?;
+            branch(inout f, z, truth, subset)?
+        },
+        Claim::SlotBound => {
+            let masked = assertion(inout f, x, y)?;
+            assume(inout f, masked, y)?
+        },
+        // x denotes the tombstone test. No other branch writes tombs.
+        // Observe the result with any predicate true on both allowed values.
+        Claim::TombChange => {
+            let permitted = assertion(inout f, y, z)?;
+            let actual = branch(inout f, x, z, y)?;
+            assume(inout f, permitted, actual)?
+        },
+        // The store of wrapping_sub(capacity,1) dominates the reinsertion
+        // loop. Both outcomes of place preserve its bits, including on wrap.
+        Claim::Mask => {
+            let preserved = branch(inout f, x, y, y)?;
+            equal(inout f, preserved, y)?
+        },
+        Claim::Aligned => {
+            let lengths = assertion(inout f, y, z)?;
+            let layout = assertion(inout f, x, lengths)?;
+            let accepted = branch(inout f, layout, w, falsity)?;
+            assume(inout f, accepted, layout)?
+        },
+        // Constructor and clear assign a fresh empty sequence to each
+        // dense vector. Neither the slots loop nor rebuild writes any of
+        // the three vectors. Check the conjunction for arbitrary observations
+        // of the three empty vectors on both loop continuations.
+        Claim::EmptyNew => {
+            let first = assertion(inout f, x, y)?;
+            let expected = assertion(inout f, first, z)?;
+            let rest = assertion(inout f, y, z)?;
+            let fields = assertion(inout f, x, rest)?;
+            let actual = branch(inout f, w, fields, fields)?;
+            equal(inout f, actual, expected)?
+        },
+        Claim::EmptyClear => {
+            let first = assertion(inout f, x, y)?;
+            let cleared = assertion(inout f, first, z)?;
+            let after = branch(inout f, w, cleared, cleared)?;
+            equal(inout f, after, cleared)?
+        },
+        Claim::FlatContains => {
+            let missing = assume(inout f, x, falsity)?;
+            let present = branch(inout f, missing, falsity, truth)?;
+            equal(inout f, present, x)?
+        },
+        Claim::Absent => {
+            let missing = assume(inout f, x, falsity)?;
+            let result_absent = branch(inout f, missing, truth, y)?;
+            assume(inout f, missing, result_absent)?
+        },
+        Claim::KeyRead => {
+            let outside = assume(inout f, x, falsity)?;
+            let expected = branch(inout f, outside, z, y)?;
+            let actual = if reads { branch(inout f, x, y, z)? } else { z };
+            equal(inout f, actual, expected)?
+        },
+        Claim::ValueRead => {
+            let outside = assume(inout f, x, falsity)?;
+            let actual = branch(inout f, x, y, z)?;
+            let expected = branch(inout f, outside, z, y)?;
+            equal(inout f, actual, expected)?
+        },
+        Claim::PairRead => {
+            let in_both = assertion(inout f, x, y)?;
+            let value = branch(inout f, y, w, z)?;
+            let actual = branch(inout f, x, value, z)?;
+            let expected = branch(inout f, in_both, w, z)?;
+            equal(inout f, actual, expected)?
+        },
+        _ => {
+            if rule != Claim::ReadBorrow && rule != Claim::WriteBorrow {
+                return Option::None;
+            }
+            // Observe the outer tag only. A callback returning normally
+            // is wrapped in Some, even if its return value is itself None.
+            let outside = assume(inout f, x, falsity)?;
+            let absent = branch(inout f, x, falsity, truth)?;
+            equal(inout f, absent, outside)?
+        },
+    };
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        truth,
+        post,
+        budget,
+        inout receipts
+    ))
+}

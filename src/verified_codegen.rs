@@ -21,15 +21,15 @@
 //!    preconditions for every reachable row. It does not verify Rust lowering
 //!    or establish those preconditions for compiler output. `CodegenControlFlow`
 //!    additionally checks abstract branches, jumps, halts and loop divergence
-//!    under an explicit program invariant and label resolver. Physical control
-//!    addresses and calling conventions remain outside those proofs.
+//!    under an explicit program invariant and label resolver.
 //!    `CodegenValidation` and `CodegenFlowValidation` provide executable Lean
 //!    validators that establish the operand conditions and invariant for
-//!    accepted model programs. [`certificate`] generates a per-row range
-//!    certificate for every lowered function and checks it with a Rust
-//!    mirror of `validateProgram` (differentially tested against Lean
-//!    `#eval`) plus conservative, unproved rules for `Enter`, `Call` and
-//!    `Return`. The outcome is [`Artifact::certificate`];
+//!    accepted model programs. `CodegenFailScope` extends the model to
+//!    guarded frame entry, calls, returns, and caught traps. `CodegenCallEncoding`
+//!    checks selected call encodings at in-range addresses. [`certificate`]
+//!    generates and validates per-row facts and function summaries for
+//!    lowered functions. Differential tests compare these checks with Lean.
+//!    The outcome is [`Artifact::certificate`].
 //!    [`Options::require_certificate`] refuses a rejected program before
 //!    any code is selected.
 //! 3. **Encoding** (`x86_64.rs`, `aarch64.rs`) of each abstract instruction
@@ -99,7 +99,7 @@ pub use cli::build_command;
 pub use coverage::{Coverage, FunctionCoverage, coverage, install_coverage_listing};
 pub use machine::{
     ArithOp, BitOp, Cond, FIRST_FREE_LABEL, FloatOp, Kind, Label, Lir, Loc, M, Reg, Sign, Slot,
-    TrapKind, WrapOp, select, table_listing, table_rows,
+    TrapKind, WordRead, WrapOp, select, table_listing, table_rows,
 };
 pub use riscv64::encoding_listing as rv64_encoding_listing;
 pub use x86_64::encoding_listing as x64_encoding_listing;
@@ -237,10 +237,8 @@ pub struct Options {
     /// Calls reach ±128 MiB on AArch64 (`bl`) and ±2 GiB elsewhere; a
     /// function's own branches must stay within ±1 MiB.
     pub max_code_bytes: usize,
-    /// Refuse a program whose range certificate ([`certificate`]) is
-    /// rejected. Off by default until the certificates track enum payload
-    /// ranges per variant and non-returning calls; the outcome is always in
-    /// [`Artifact::certificate`].
+    /// Refuse a program whose certificate ([`certificate`]) is rejected.
+    /// Enabled by default. The outcome is always in [`Artifact::certificate`].
     pub require_certificate: bool,
 }
 impl Options {
@@ -252,7 +250,7 @@ impl Options {
             max_functions: 4096,
             max_rows: 1_000_000,
             max_code_bytes: 1 << 26,
-            require_certificate: false,
+            require_certificate: true,
         }
     }
 }

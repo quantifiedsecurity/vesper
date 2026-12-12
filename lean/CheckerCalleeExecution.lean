@@ -193,6 +193,88 @@ theorem contract_of_run (fields : CheckerInput (Int × D)) (p : Decoder D)
     (sourceInput fields p).Contract result trace :=
   source_driver_contract fields p lowered (run_returns _ ok h)
 
+-- checker_status.ves follows the transitive closure of tail calls. The
+-- discarded initializers and argument computations may abort. In a normal
+-- execution they have completed, so the remaining choices can be arbitrary.
+namespace Status
+
+inductive Exit where
+  | literal (status : Int)
+  | abort
+  | forward (target : Nat)
+  | branch (yes no : Exit)
+
+def ClosedAt (expected : Int) (included : Nat → Prop) : Exit → Prop
+  | .literal status => status = expected
+  | .abort => True
+  | .forward target => included target
+  | .branch yes no => ClosedAt expected included yes ∧ ClosedAt expected included no
+
+abbrev Closed := ClosedAt 0
+
+inductive Returns (program : Nat → Exit) : Exit → Int → Prop where
+  | literal : Returns program (.literal status) status
+  | forward : Returns program (program target) status → Returns program (.forward target) status
+  | yes : Returns program yes status → Returns program (.branch yes no) status
+  | no : Returns program no status → Returns program (.branch yes no) status
+
+private theorem normal_value {program : Nat → Exit} {included : Nat → Prop} {expected : Int}
+    (checked : ∀ i, included i → ClosedAt expected included (program i))
+    {body status} (run : Returns program body status) (closed : ClosedAt expected included body) :
+    status = expected := by
+  induction run with
+  | literal => exact closed
+  | forward _ ih => exact ih (checked _ closed)
+  | yes _ ih => exact ih (And.left closed)
+  | no _ ih => exact ih (And.right closed)
+
+theorem normal_status {program : Nat → Exit} {included : Nat → Prop}
+    (checked : ∀ i, included i → Closed included (program i))
+    {body status} (run : Returns program body status) (closed : Closed included body) :
+    status = 0 := normal_value checked run closed
+
+-- For CExpr results, project the place field at each exit. Direct
+-- constructors and c_result both store the supplied place unchanged.
+theorem normal_place {program : Nat → Exit} {included : Nat → Prop}
+    (checked : ∀ i, included i → ClosedAt (-1) included (program i))
+    {body place} (run : Returns program body place) (closed : ClosedAt (-1) included body) :
+    place = -1 := normal_value checked run closed
+
+end Status
+
+-- The test and value may perform failing observations. A short-circuited
+-- disjunction does not require the second test to return. The alternative
+-- body is unconstrained, including the result of any recursive call in it.
+namespace Boundary
+
+def observe (first second : Option Bool) : Option Bool := do
+  if ← first then return true else second
+
+def select (first second : Option Bool) (hit miss : Option D) : Option D := do
+  if ← observe first second then hit else miss
+
+theorem normal_boundary {first second : Option Bool} {hit miss : Option D} {result : D}
+    (run : select first second hit miss = some result) :
+    ∃ guard, observe first second = some guard ∧ (guard = true → hit = some result) := by
+  unfold select at run
+  cases eq : observe first second with
+  | none => simp [eq] at run
+  | some b =>
+    refine ⟨b, rfl, ?_⟩
+    rintro rfl
+    simpa [eq] using run
+
+theorem optional_cursor {first : Option Bool} {next : Option Int} {start result : Int}
+    (run : select first (some false) next (some start) = some result) :
+    result = start ∨ next = some result := by
+  obtain ⟨guard, eq, hit⟩ := normal_boundary run
+  cases guard
+  · left
+    simpa [select, eq, eq_comm] using run
+  · exact Or.inr (hit rfl)
+
+end Boundary
+
 
 -- Offsets zero, one and two describe one struct, one enum and one function.
 -- Letters repeat across namespaces; a repetition within the ADT namespace

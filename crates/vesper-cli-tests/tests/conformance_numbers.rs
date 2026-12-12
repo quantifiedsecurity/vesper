@@ -278,15 +278,10 @@ fn lean_extraction_models_the_numeric_kinds() {
     assert!(floats.contains("Float32"), "{floats}");
 }
 
-/// Lean refuses the operators and float intrinsics it does not model.
+/// Lean refuses the float intrinsics it does not model. Bitwise operators
+/// are modelled since #7496 (`tests/fixtures/lean_extract/bitwise.ves`).
 #[test]
 fn lean_extraction_refuses_unmodelled_operators() {
-    assert_emit_refused(
-        "bit_and",
-        "fn main() -> u8 { let x: u8 = 3; x & 1 }",
-        "lean",
-        "&",
-    );
     for (name, source) in [
         ("sqrt", "fn main() -> f32 { let x: f32 = 2.0; sqrt(x) }"),
         ("fma", "fn main() -> f64 { fma(1.0, 2.0, 3.0) }"),

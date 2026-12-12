@@ -633,7 +633,7 @@ def InsertionReturn (cmp : α → α → Ordering) (lo hi : Nat) (before after :
   readRange lo hi after = SortRunComposition.insertRun cmp (readRange lo hi before) ∧
   ∀ k, k < lo ∨ hi ≤ k → after k = before k
 
-private theorem insertion_return_correct (cmp : α → α → Ordering)
+theorem insertion_return_correct (cmp : α → α → Ordering)
     (laws : SortRunComposition.Lawful cmp) {lo hi : Nat} {before after : Nat → α}
     (step : InsertionReturn cmp lo hi before after) :
     Ordered (fun a b => cmp a b ≠ .gt) lo hi after ∧ Permutes lo hi before after := by
@@ -686,6 +686,22 @@ inductive SortReturn (cmp : α → α → Ordering) : Nat → (Nat → α) → (
       (InsertionReturn cmp) (HeapReturn (fun a b => cmp a b ≠ .gt)) 0 n view out →
       SortReturn cmp n view out
 
+theorem heap_return_correct (cmp : α → α → Ordering) (laws : SortRunComposition.Lawful cmp)
+    {lo hi : Nat} {before after : Nat → α}
+    (run : HeapReturn (fun a b => cmp a b ≠ .gt) lo hi before after) :
+    Ordered (fun a b => cmp a b ≠ .gt) lo hi after ∧ Permutes lo hi before after := by
+  obtain ⟨⟨heap, built, drain⟩, frame⟩ := run
+  obtain ⟨sorted, perm⟩ := Heap.heapsort _ (fun a => by simp [laws.refl a]) laws.trans built drain
+  exact Heap.range _ sorted perm frame
+
+theorem range_contract (cmp : α → α → Ordering) (laws : SortRunComposition.Lawful cmp)
+    {lo hi : Nat} {before after : Nat → α}
+    (run : QuickReturns (fun a b => cmp a b ≠ .gt)
+      (InsertionReturn cmp) (HeapReturn (fun a b => cmp a b ≠ .gt)) lo hi before after) :
+    Ordered (fun a b => cmp a b ≠ .gt) lo hi after ∧ Permutes lo hi before after := by
+  exact quick_correct _ laws.trans (fun _ _ _ _ => insertion_return_correct cmp laws)
+    (fun _ _ _ _ => heap_return_correct cmp laws) run
+
 theorem sort_contract (cmp : α → α → Ordering) (laws : SortRunComposition.Lawful cmp)
     {n : Nat} {before after : Nat → α} (run : SortReturn cmp n before after) :
     Ordered (fun a b => cmp a b ≠ .gt) 0 n after ∧
@@ -694,12 +710,7 @@ theorem sort_contract (cmp : α → α → Ordering) (laws : SortRunComposition.
   have correct : Ordered (fun a b => cmp a b ≠ .gt) 0 n after ∧ Permutes 0 n before after := by
     cases run with
     | trivial short => exact ⟨fun i j _ ij hj => by omega, Heap.Permutes.refl _ _ _⟩
-    | quick _ q =>
-      apply quick_correct _ laws.trans (fun _ _ _ _ => insertion_return_correct cmp laws) _ q
-      intro lo hi view out h
-      obtain ⟨⟨heap, built, drain⟩, frame⟩ := h
-      obtain ⟨sorted, perm⟩ := Heap.heapsort _ (fun a => by simp [laws.refl a]) laws.trans built drain
-      exact Heap.range _ sorted perm frame
+    | quick _ q => exact range_contract cmp laws q
   obtain ⟨sorted, map, injective, inside, _, payload⟩ := correct
   refine ⟨sorted, List.ofFn (fun i : Fin n => map i.val), by simp, ?_, ?_⟩
   · rw [List.nodup_iff_pairwise_ne, List.pairwise_iff_getElem]

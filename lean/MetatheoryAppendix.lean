@@ -114,7 +114,7 @@ inductive ResumptionMode : Type where
   | .affine => .affine
   | .linear => .linear
 abbrev EffectRow := List ResumptionMode
-@[simp] def EffectRow.res : EffectRow -> Mode
+@[simp] noncomputable def EffectRow.res : EffectRow -> Mode
   | []      => .linear
   | q :: qs => Mode.meet q.toMode (EffectRow.res qs)
 @[simp] def FrameSafe (liveModes : List Mode) (eff1 : EffectRow) : Prop :=
@@ -159,7 +159,7 @@ theorem unconsumed_txn_across_question_rejected :
 abbrev LocalId  := Nat
 abbrev FieldIdx := Nat
 abbrev LeafPath := List FieldIdx
-@[simp] def PathPrefix : LeafPath -> LeafPath -> Prop
+@[simp] noncomputable def PathPrefix : LeafPath -> LeafPath -> Prop
   | [], _             => True
   | _ :: _, []        => False
   | f1 :: t1, f2 :: t2 => f1 = f2 /\ PathPrefix t1 t2
@@ -238,8 +238,7 @@ inductive Val : Type where
   | nat       : Nat -> Val
   | linHandle : ResId -> Val
   | pair      : Val -> Val → Val
-  deriving DecidableEq, Repr
-@[simp] def Val.linResources : Val -> List ResId
+@[simp] noncomputable def Val.linResources : Val -> List ResId
   | .unit        => []
   | .nat _       => []
   | .linHandle r => [r]
@@ -287,7 +286,6 @@ inductive HasType : Option Mode -> Expr -> Mode -> EffectRow -> Prop where
 inductive Outcome : Type where
   | val     : Val -> Outcome
   | aborted : Outcome
-  deriving DecidableEq, Repr
 inductive EvalDet : Option Val -> Expr -> Nat -> List ResId -> List ResId -> Outcome -> Nat -> Prop where
   | evVar (v : Val) (n : Nat) :
       EvalDet (some v) .var n [] [] (.val v) n
@@ -315,10 +313,10 @@ def EnvTyped : Option Val -> Option Mode -> Prop
   | none, none     => True
   | some v, some m => ValTyped v m
   | _, _           => False
-@[simp] def EnvResources : Option Val -> List ResId
+@[simp] noncomputable def EnvResources : Option Val -> List ResId
   | none   => []
   | some v => v.linResources
-@[simp] def OutcomeResources : Outcome -> List ResId
+@[simp] noncomputable def OutcomeResources : Outcome -> List ResId
   | .val v   => v.linResources
   | .aborted => []
 theorem discardable_env_has_no_linear_resources

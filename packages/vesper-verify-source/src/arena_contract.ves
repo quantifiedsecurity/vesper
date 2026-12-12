@@ -1,0 +1,580 @@
+// Necessary conditions for acceptance, verified at a modular boundary.
+// Validators called through another module are opaque. On normal return
+// their results are arbitrary, including the model and LRAT checks.
+// Only at() and checked_clauses() contribute callee facts. Require the
+// actual alias implementation or the complete rejection prefix below.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, ordinary_module, spells, take_word,
+    unlocated, words
+};
+use self::flat_index::body;
+use self::arena_evidence::Case;
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{INVALID, VERIFIED, UNKNOWN};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_eof, k_r_brace};
+use @vesper/front::util::w32;
+
+pub const RECORD: Str = "struct Arena";
+pub const SPLIT: Str = "INTEGER_SPLIT_REFUTATION";
+pub const RADIX: Str = "LITERAL_RADIX";
+const INPUT: Str = "( in input : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] , in a : Arena ,";
+const LEMMAS: Str = "in lemmas : ChunkSeq [ Lemma ] ) -> Option [ ClauseDatabase ]";
+const EVIDENCE: Str = "tag : u8 , in evidence : Slice [ u8 ] ) -> bool";
+const CLAUSE_LIMIT: Str = "if ! valid ( in a ) || ! valid_offsets ( in offsets , input . len ( ) ) || lemmas . len ( ) > MAX_LEMMAS { return Option :: None ; }";
+
+fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Case] {
+    let (rule, sig) = if take_word(inout p, in src, in "count") {
+        (Case::FieldCount, "( in a : Arena , i : u64 ) -> u64")
+    } else if take_word(inout p, in src, in "child") {
+        (Case::ChildRead, "( in a : Arena , i : u64 , k : u64 ) -> u64")
+    } else if take_word(inout p, in src, in "valid") {
+        (Case::ArenaShape, "( in a : Arena ) -> bool")
+    } else if take_word(inout p, in src, in "initial") {
+        (
+            Case::InitialModel,
+            "( in a : Arena , in model : ChunkSeq [ u64 ] ) -> Option [ ChunkSeq [ u64 ] ]"
+        )
+    } else if take_word(inout p, in src, in "apply") {
+        (
+            Case::StepBounds,
+            "( in a : Arena , inout classes : ChunkSeq [ u64 ] , step : Step ) -> bool"
+        )
+    } else if take_word(inout p, in src, in "replay") {
+        (
+            Case::ReplayBound,
+            "( in a : Arena , in model : ChunkSeq [ u64 ] , in proof : Proof ) -> bool"
+        )
+    } else if take_word(inout p, in src, in "clashes") {
+        (
+            Case::ClashBounds,
+            "( in a : Arena , in classes : ChunkSeq [ u64 ] , in model : ChunkSeq [ u64 ] , in clash : Clash ) -> bool"
+        )
+    } else if take_word(inout p, in src, in "checked_clauses") {
+        if !words(inout p, in src, in INPUT) || !words(inout p, in src, in LEMMAS) {
+            return Option::None;
+        }
+        return Option::Some(Case::LemmaBound);
+    } else if take_word(inout p, in src, in "check") {
+        if !words(inout p, in src, in INPUT) || !take_word(inout p, in src, in "in") {
+            return Option::None;
+        }
+        if spells(in p, in src, in "data") {
+            (Case::DataBound, "data : Slice [ u8 ] ) -> bool")
+        } else {
+            (Case::TheoryBound, "receipt : Receipt ) -> bool")
+        }
+    } else if take_word(inout p, in src, in "encode") {
+        (
+            Case::EncodeBounds,
+            "( in a : Arena , in lemmas : ChunkSeq [ Lemma ] , in lrat : Slice [ u8 ] ) -> Option [ ChunkSeq [ u8 ] ]"
+        )
+    } else if take_word(inout p, in src, in "blocking_clause") {
+        (Case::BlockingLength, "( in model : ChunkSeq [ u64 ] ) -> ChunkSeq [ u64 ]")
+    } else if take_word(inout p, in src, in "check_cnf") {
+        (
+            Case::CnfTag,
+            "( variables : u64 , in literals : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] , tag : u8 , in evidence : Slice [ u8 ] ) -> CnfDecision"
+        )
+    } else {
+        let (tag, first) = if take_word(inout p, in src, in "check_mixed") {
+            (Case::MixedTag, "( in query : Query ,")
+        } else if take_word(inout p, in src, in "check_datatype") {
+            (
+                Case::DatatypeTag,
+                "( in literals : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] , in arena : Arena ,"
+            )
+        } else if take_word(inout p, in src, in "check_integer") {
+            (
+                Case::IntegerTag,
+                "( columns : u64 , in coefficients : ChunkSeq [ Int ] , in bounds : ChunkSeq [ Int ] , budget : u64 ,"
+            )
+        } else {
+            return Option::None;
+        };
+        if !words(inout p, in src, in first) || !words(inout p, in src, in EVIDENCE) {
+            return Option::None;
+        }
+        return Option::Some(tag);
+    };
+    if words(inout p, in src, in sig) {
+        Option::Some(rule)
+    } else {
+        Option::None
+    }
+}
+
+fn post(inout p: Parser, in src: Slice[u8], rule: Case) -> bool {
+    let expected = match rule {
+        Case::FieldCount =>
+            "result == wrapping_sub ( a . terms . offsets . try_get ( wrapping_add ( i , 1 ) ) . unwrap_or ( 0 ) , a . terms . offsets . try_get ( i ) . unwrap_or ( 0 ) )",
+        Case::ChildRead =>
+            "result == a . terms . children . try_get ( wrapping_add ( a . terms . offsets . try_get ( i ) . unwrap_or ( 0 ) , k ) ) . unwrap_or ( 0 )",
+        Case::ArenaShape =>
+            "result == > ( a . terms . symbols . len ( ) > 0 && a . terms . symbols . len ( ) <= MAX_TERMS && a . sorts . len ( ) == a . terms . symbols . len ( ) && a . constructors . len ( ) == a . terms . symbols . len ( ) && a . terms . atom_left . len ( ) <= MAX_ATOMS && a . terms . atom_right . len ( ) == a . terms . atom_left . len ( ) && a . terms . children . len ( ) <= MAX_FIELDS )",
+        Case::InitialModel =>
+            "match result { Option :: Some ( _ ) => model . len ( ) == a . terms . atom_left . len ( ) , Option :: None => true , }",
+        Case::StepBounds =>
+            "result == > ( step . a < a . sorts . len ( ) && step . b < a . sorts . len ( ) )",
+        Case::ReplayBound => "result == > proof . steps . len ( ) < a . sorts . len ( )",
+        Case::ClashBounds =>
+            "result == > match clash { Clash :: NegativeAtom ( i ) => i < model . len ( ) , Clash :: DistinctConstructors ( x , y ) => x < a . sorts . len ( ) && y < a . sorts . len ( ) , Clash :: InfiniteTerm ( path ) => path . len ( ) <= a . sorts . len ( ) , }",
+        Case::LemmaBound =>
+            "match result { Option :: Some ( _ ) => lemmas . len ( ) <= MAX_LEMMAS , Option :: None => true , }",
+        Case::TheoryBound => "result == > receipt . lemmas . len ( ) <= MAX_LEMMAS",
+        Case::DataBound => "result == > data . len ( ) <= MAX_BYTES",
+        Case::EncodeBounds =>
+            "match result { Option :: Some ( _ ) => a . terms . symbols . len ( ) <= MAX_TERMS && a . terms . atom_left . len ( ) <= MAX_ATOMS && lemmas . len ( ) <= MAX_LEMMAS , Option :: None => true , }",
+        Case::BlockingLength => "result . len ( ) == model . len ( )",
+        Case::CnfTag =>
+            "match result { CnfDecision :: CnfModel => tag == MODEL && evidence . len ( ) == variables , CnfDecision :: CnfRefuted => tag == REFUTATION , CnfDecision :: CnfDeclined => true , }",
+        Case::MixedTag => "result == > tag == MIXED_REFUTATION",
+        Case::DatatypeTag => "result == > tag == DATATYPE_REFUTATION",
+        Case::IntegerTag =>
+            "result == > ( tag == INTEGER_SPLIT_REFUTATION || tag == ROUNDED_INTEGER_REFUTATION || tag == INTEGER_REFUTATION )",
+    };
+    take_word(inout p, in src, in "ensures") && words(inout p, in src, in expected)
+}
+
+fn clash_paths(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "let n = a . sorts . len ( ) ; match clash { Clash :: NegativeAtom ( i ) => i < model . len ( )"
+    )
+        && words(
+            inout p,
+            in src,
+            in "&& at ( in model , i ) == 0 && at ( in classes , at ( in a . terms . atom_left , i ) ) == at ( in classes , at ( in a . terms . atom_right , i ) ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Clash :: DistinctConstructors ( x , y ) => x < n && y < n && constructor ( in a , x ) && constructor ( in a , y )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& head ( in a , x ) != head ( in a , y ) && at ( in classes , x ) == at ( in classes , y ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Clash :: InfiniteTerm ( path ) => { let first = match path . try_get ( 0 ) { Option :: Some ( edge ) => edge . parent , Option :: None => return false , } ;"
+        )
+        && words(inout p, in src, in "if first >= n || path . len ( ) > n { return false ; }")
+        && tail_match(inout p, in src)
+}
+
+// The two short-circuit arms are expressions. Discarding the match
+// result before a later return would invalidate their bounds.
+fn tail_match(inout p: Parser, in src: Slice[u8]) -> bool {
+    while kind(in p) != k_r_brace() {
+        if kind(in p) == k_eof() {
+            return false;
+        }
+        if spells(in p, in src, in "{") {
+            if !body(inout p) {
+                return false;
+            }
+        } else {
+            advance(inout p);
+        }
+    }
+    words(inout p, in src, in "} , } }")
+}
+
+// Only complete rejection guards permit an unconstrained suffix. Rewind
+// to the saved opener and consume the entire balanced body in that case.
+fn guard(inout p: Parser, in src: Slice[u8], rule: Case) -> bool {
+    match rule {
+        Case::ArenaShape =>
+            words(
+                inout p,
+                in src,
+                in "let n = a . terms . symbols . len ( ) ; let atoms = a . terms . atom_left . len ( ) ;"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "if n == 0 || n > MAX_TERMS || a . sorts . len ( ) != n || a . constructors . len ( ) != n || atoms > MAX_ATOMS"
+                )
+                && words(
+                    inout p,
+                    in src,
+                    in "|| a . terms . atom_right . len ( ) != atoms || a . terms . children . len ( ) > MAX_FIELDS || ! valid_term_dag ( n , in a . terms . offsets , in a . terms . children ) { return false ; }"
+                ),
+        Case::InitialModel =>
+            words(
+                inout p,
+                in src,
+                in "if ! valid ( in a ) || model . len ( ) != a . terms . atom_left . len ( ) { return Option :: None ; }"
+            ),
+        Case::StepBounds =>
+            words(
+                inout p,
+                in src,
+                in "let x = step . a ; let y = step . b ; if x >= a . sorts . len ( ) || y >= a . sorts . len ( ) || head ( in a , x ) != head ( in a , y ) { return false ; }"
+            ),
+        Case::ReplayBound =>
+            words(
+                inout p,
+                in src,
+                in "let mut classes = match initial ( in a , in model ) { Option :: Some ( v ) => v , Option :: None => return false , } ; if proof . steps . len ( ) >= a . sorts . len ( ) { return false ; }"
+            ),
+        Case::ClashBounds => clash_paths(inout p, in src),
+        Case::LemmaBound => words(inout p, in src, in CLAUSE_LIMIT),
+        Case::TheoryBound =>
+            words(
+                inout p,
+                in src,
+                in "let database = match checked_clauses ( in input , in offsets , in a , in receipt . lemmas ) { Option :: Some ( value ) => value , Option :: None => return false , } ;"
+            ),
+        Case::EncodeBounds =>
+            words(
+                inout p,
+                in src,
+                in "let terms = a . terms . symbols . len ( ) ; let atoms = a . terms . atom_left . len ( ) ; if terms > MAX_TERMS || atoms > MAX_ATOMS || lemmas . len ( ) > MAX_LEMMAS { return Option :: None ; }"
+            ),
+        Case::DataBound =>
+            words(inout p, in src, in "if data . len ( ) > MAX_BYTES { return false ; }"),
+        _ => false,
+    }
+}
+
+fn cnf(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(
+        inout p,
+        in src,
+        in "if tag == MODEL && evidence . len ( ) == variables { let mut model = ChunkSeq :: new [ u64 ] ( ) ;"
+    )
+        || !words(
+            inout p,
+            in src,
+            in "for bit in evidence { model . push ( widen_u64 ( bit ) ) ; } if self :: check_model ( in literals , in offsets , in model ) { return CnfDecision :: CnfModel ; } }"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "else if tag == REFUTATION && self :: lrat_binary :: check_rup ( in literals , in offsets , in evidence ) { return CnfDecision :: CnfRefuted ; } CnfDecision ::"
+        )
+    {
+        return Option::None;
+    }
+    let declines = take_word(inout p, in src, in "CnfDeclined");
+    if !declines && !take_word(inout p, in src, in "CnfModel") {
+        return Option::None;
+    }
+    Option::Some(declines)
+}
+
+fn pushes(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(
+        inout p,
+        in src,
+        in "let mut clause = ChunkSeq :: new [ u64 ] ( ) ; for i in 0 .. model . len ( ) { let positive = wrapping_mul ( wrapping_add ( i , 1 ) , LITERAL_RADIX ) ;"
+    ) {
+        return Option::None;
+    }
+    let append = spells(in p, in src, in "clause");
+    if append
+        && !words(
+            inout p,
+            in src,
+            in "clause . push ( wrapping_add ( positive , model . try_get ( i ) . unwrap_or ( 0 ) ) ) ;"
+        )
+    {
+        return Option::None;
+    }
+    if !words(inout p, in src, in "} clause") {
+        return Option::None;
+    }
+    Option::Some(append)
+}
+
+fn action(inout p: Parser, in src: Slice[u8], rule: Case) -> Option[bool] {
+    let opening = p.pos;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut normal = true;
+    let complete = match rule {
+        Case::FieldCount =>
+            words(
+                inout p,
+                in src,
+                in "wrapping_sub ( at ( in a . terms . offsets , wrapping_add ( i , 1 ) ) , at ( in a . terms . offsets , i ) )"
+            ),
+        Case::ChildRead =>
+            words(
+                inout p,
+                in src,
+                in "at ( in a . terms . children , wrapping_add ( at ( in a . terms . offsets , i ) , k ) )"
+            ),
+        Case::CnfTag => {
+            normal = cnf(inout p, in src)?;
+            true
+        },
+        Case::BlockingLength => {
+            normal = pushes(inout p, in src)?;
+            true
+        },
+        Case::MixedTag =>
+            words(
+                inout p,
+                in src,
+                in "tag == MIXED_REFUTATION && self :: mixed_receipt :: check ( in query , in evidence )"
+            ),
+        Case::DatatypeTag =>
+            words(
+                inout p,
+                in src,
+                in "tag == DATATYPE_REFUTATION && self :: datatype_receipt :: check ( in literals , in offsets , in arena , in evidence )"
+            ),
+        Case::IntegerTag =>
+            words(
+                inout p,
+                in src,
+                in "if tag == INTEGER_SPLIT_REFUTATION { return self :: integer_receipt :: check_split ( columns , in coefficients , in bounds , in evidence , budget ) ; }"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "let rounded = tag == ROUNDED_INTEGER_REFUTATION ; ( rounded || tag == INTEGER_REFUTATION ) && self :: integer_receipt :: check ( columns , in coefficients , in bounds , rounded , in evidence , budget )"
+                ),
+        _ => {
+            if !guard(inout p, in src, rule) {
+                return Option::None;
+            }
+            p.pos = opening;
+            if !body(inout p) {
+                return Option::None;
+            }
+            return Option::Some(true);
+        },
+    };
+    if !complete || !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(normal)
+}
+
+fn terms(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "pub struct Terms { pub symbols : ChunkSeq [ u64 ] , pub offsets : ChunkSeq [ u64 ] , pub children : ChunkSeq [ u64 ] ,"
+    )
+        && words(
+            inout p,
+            in src,
+            in "pub atom_left : ChunkSeq [ u64 ] , pub atom_right : ChunkSeq [ u64 ] , }"
+        )
+}
+
+fn layout(inout p: Parser, in src: Slice[u8]) -> bool {
+    terms(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "pub struct Arena { pub terms : Terms , pub sorts : ChunkSeq [ u64 ] , pub constructors : ChunkSeq [ bool ] }"
+        )
+}
+
+fn tags(inout p: Parser, in src: Slice[u8], rule: Case) -> bool {
+    if !words(
+        inout p,
+        in src,
+        in "pub const MODEL : u8 = 1 ; pub const REFUTATION : u8 = 2 ; pub const MIXED_REFUTATION : u8 = 3 ;"
+    )
+        || !words(
+            inout p,
+            in src,
+            in "pub const INTEGER_REFUTATION : u8 = 4 ; pub const ROUNDED_INTEGER_REFUTATION : u8 = 5 ;"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "pub const DATATYPE_REFUTATION : u8 = 6 ; pub const INTEGER_SPLIT_REFUTATION : u8 = 7 ;"
+        )
+    {
+        return false;
+    }
+    match rule {
+        Case::CnfTag =>
+            words(
+                inout p,
+                in src,
+                in "pub copy enum CnfDecision { CnfDeclined , CnfModel , CnfRefuted }"
+            ),
+        Case::DatatypeTag => layout(inout p, in src),
+        Case::MixedTag =>
+            terms(inout p, in src)
+                && words(inout p, in src, in "pub struct Atoms")
+                && body(inout p)
+                && words(inout p, in src, in "pub struct Query")
+                && body(inout p),
+        Case::IntegerTag => {
+            // Int is an opaque coefficient type. The tag proof never
+            // depends on a property of integer arithmetic.
+            if !take_word(inout p, in src, in "use") {
+                return false;
+            }
+            while kind(in p) != k_eof() && !spells(in p, in src, in ";") {
+                advance(inout p);
+            }
+            take_word(inout p, in src, in ";")
+        },
+        _ => false,
+    }
+}
+
+fn context(inout p: Parser, in src: Slice[u8], rule: Case) -> bool {
+    if rule == Case::BlockingLength {
+        return words(inout p, in src, in "pub const LITERAL_RADIX : u64 = 2 ;");
+    }
+    if rule == Case::CnfTag
+        || rule == Case::IntegerTag
+        || rule == Case::MixedTag
+        || rule == Case::DatatypeTag
+    {
+        return tags(inout p, in src, rule);
+    }
+    if !layout(inout p, in src) {
+        return false;
+    }
+    if rule == Case::FieldCount || rule == Case::ChildRead {
+        return words(
+            inout p,
+            in src,
+            in "pub fn at ( in values : ChunkSeq [ u64 ] , index : u64 ) -> u64 { values . try_get ( index ) . unwrap_or ( 0 ) }"
+        );
+    }
+    if !words(
+        inout p,
+        in src,
+        in "pub copy enum Rule { ApplyCongruence , ProjectField } pub copy struct Step { pub rule : Rule , pub a : u64 , pub b : u64 , pub field : u64 }"
+    )
+        || !words(
+            inout p,
+            in src,
+            in "pub copy struct Edge { pub parent : u64 , pub field : u64 } pub enum Clash { DistinctConstructors ( u64 , u64 ) , NegativeAtom ( u64 ) , InfiniteTerm ( ChunkSeq [ Edge ] ) }"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "pub struct Proof { pub steps : ChunkSeq [ Step ] , pub clash : Clash }"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "pub const MAX_TERMS : u64 = 128 ; pub const MAX_FIELDS : u64 = 1024 ; pub const MAX_ATOMS : u64 = 256 ;"
+        )
+    {
+        return false;
+    }
+    if rule != Case::DataBound
+        && rule != Case::EncodeBounds
+        && rule != Case::TheoryBound
+        && rule != Case::LemmaBound
+    {
+        return true;
+    }
+    if !words(
+        inout p,
+        in src,
+        in "pub struct Lemma { pub model : ChunkSeq [ u64 ] , pub proof : Proof } pub const MAX_LEMMAS : u64 = 256 ;"
+    ) {
+        return false;
+    }
+    if rule == Case::DataBound || rule == Case::EncodeBounds {
+        return words(inout p, in src, in "pub const MAX_BYTES : u64 = 16777216 ;");
+    }
+    if !words(
+        inout p,
+        in src,
+        in "pub struct ClauseDatabase { pub literals : ChunkSeq [ u64 ] , pub offsets : ChunkSeq [ u64 ] }"
+    ) {
+        return false;
+    }
+    if rule == Case::LemmaBound {
+        return true;
+    }
+    if !words(inout p, in src, in "pub struct Refutation")
+        || !body(inout p)
+        || !words(
+            inout p,
+            in src,
+            in "pub struct Receipt { pub lemmas : ChunkSeq [ Lemma ] , pub refutation : Refutation } pub fn checked_clauses"
+        )
+        || !words(inout p, in src, in INPUT)
+        || !words(inout p, in src, in LEMMAS)
+    {
+        return false;
+    }
+    let opener = p.pos;
+    if !take_word(inout p, in src, in "{") || !words(inout p, in src, in CLAUSE_LIMIT) {
+        return false;
+    }
+    p.pos = opener;
+    body(inout p)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in "pub fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let rule = signature(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !post(inout p, in src, rule) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let normal = action(inout p, in src, rule)?;
+    if !context(inout p, in src, rule) || kind(in p) != k_eof() {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+    {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = self::arena_evidence::prove(
+        rule,
+        normal,
+        in src[start..end],
+        budget,
+        inout receipts
+    )
+        .unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

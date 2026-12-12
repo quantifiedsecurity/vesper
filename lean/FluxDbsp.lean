@@ -58,19 +58,28 @@ format, the content-addressed store, SimPulse or the cluster protocol.
 -/
 
 /-- Fold a deterministic step over an input log, collecting outputs. -/
-def run {S I O : Type} (step : S → I → S × O) : S → List I → S × List O
-  | s, [] => (s, [])
-  | s, i :: is =>
-    let r := run step (step s i).1 is
-    (r.1, (step s i).2 :: r.2)
+def run {S I O : Type} (step : S → I → S × O) (s : S) (inputs : List I) : S × List O :=
+  inputs.foldr (fun input replayTail state =>
+    let (next, output) := step state input
+    let (final, outputs) := replayTail next
+    (final, output :: outputs)) (fun state => (state, [])) s
+
+@[simp] theorem run_nil {S I O : Type} (step : S → I → S × O) (s : S) :
+    run step s [] = (s, []) := rfl
+
+@[simp] theorem run_cons {S I O : Type} (step : S → I → S × O) (s : S) (i : I)
+    (inputs : List I) :
+    run step s (i :: inputs) =
+      ((run step (step s i).1 inputs).1, (step s i).2 :: (run step (step s i).1 inputs).2) := by
+  simp only [run, List.foldr_cons]
 
 theorem run_append {S I O : Type} (step : S → I → S × O) (s : S) (xs ys : List I) :
     run step s (xs ++ ys) =
       ((run step (run step s xs).1 ys).1,
        (run step s xs).2 ++ (run step (run step s xs).1 ys).2) := by
   induction xs generalizing s with
-  | nil => simp [run]
-  | cons x xs ih => simp [run, ih]
+  | nil => simp
+  | cons x xs ih => simp [ih]
 
 /-- Transactional restore: a rejected image keeps the live state. -/
 def restore {S C : Type} (dec : C → Option S) (image : C) (live : S) : S :=
@@ -121,9 +130,13 @@ theorem repeated_recovery_eq_uninterrupted {S I O C : Type}
 
 /-- Z-sets as finitely supported functions are modelled as total functions;
 `zsum` adds a list of worker-local Z-sets pointwise. -/
-def zsum {α : Type} : List (α → Int) → α → Int
-  | [] => fun _ => 0
-  | f :: fs => fun a => f a + zsum fs a
+def zsum {α : Type} (parts : List (α → Int)) (a : α) : Int :=
+  parts.foldr (fun part total => part a + total) 0
+
+@[simp] theorem zsum_nil {α : Type} (a : α) : zsum [] a = 0 := rfl
+
+@[simp] theorem zsum_cons {α : Type} (f : α → Int) (fs : List (α → Int)) (a : α) :
+    zsum (f :: fs) a = f a + zsum fs a := rfl
 
 /-- A linear (additive, zero-preserving) operator commutes with the sum of
 worker partitions: summing worker outputs equals the single-worker output. -/
@@ -133,7 +146,7 @@ theorem linear_distributes_over_partitions {α β : Type}
     (zero : L (fun _ => 0) = fun _ => 0) (parts : List (α → Int)) :
     L (zsum parts) = zsum (parts.map L) := by
   induction parts with
-  | nil => simpa [zsum] using zero
+  | nil => exact zero
   | cons f fs ih =>
     show L (fun a => f a + zsum fs a) = fun b => L f b + zsum (fs.map L) b
     rw [additive, ih]
@@ -199,7 +212,7 @@ theorem zsum_append {α : Type} (xs ys : List (α → Int)) (a : α) :
 theorem spine_append_delta {α : Type} (spine : List (α → Int)) (current : α → Int) (a : α) :
     zsum (spine ++ [fun x => current x - zsum spine x]) a = current a := by
   rw [zsum_append]
-  simp only [zsum]
+  simp only [zsum_cons, zsum_nil]
   omega
 
 /-- Compaction: merging two adjacent batches preserves the spine sum. -/
@@ -207,7 +220,7 @@ theorem spine_merge_preserves_sum {α : Type} (pre post : List (α → Int)) (f 
     (a : α) :
     zsum (pre ++ f :: g :: post) a = zsum (pre ++ (fun x => f x + g x) :: post) a := by
   rw [zsum_append, zsum_append]
-  simp only [zsum]
+  simp only [zsum_cons]
   omega
 
 /-- Rows of `f` that `r` routes to worker `w`. -/
@@ -369,10 +382,9 @@ def reroute {α W : Type} [DecidableEq W] (ws : List W) (r : α → W) (parts : 
   fun j => zsum (ws.map fun i => restrict r j (parts i))
 
 /-- A sequence of steps, applied in order (gradual migration). -/
-def migrate {α W : Type} [DecidableEq W] (ws : List W) : List (α → W) → (W → α → Int) →
-    W → α → Int
-  | [], parts => parts
-  | r :: rs, parts => migrate ws rs (reroute ws r parts)
+def migrate {α W : Type} [DecidableEq W] (ws : List W) (steps : List (α → W))
+    (parts : W → α → Int) : W → α → Int :=
+  steps.foldl (fun current route => reroute ws route current) parts
 
 /-- Gradual migration loses and duplicates nothing: after any number of
 steps, each re-routing the previous step's parts, the parts still sum to

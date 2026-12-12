@@ -556,37 +556,41 @@ end Canonical
 
 section Preservation
 
-/-- A head step keeps the type and row; generation extends Σ with the
-counter's label at the handler's signature. -/
-theorem head_pres {L e n e' n' τ ε} (hf : L.Fresh n) (h : HasType L [] e τ ε)
+/-- A lexical step either leaves the entire signature table alone or fills
+exactly its next slot. In particular, earlier gaps stay empty. -/
+inductive Allocation (L : LCtx) (n : Nat) : LCtx → Nat → Prop where
+  | unchanged : Allocation L n L n
+  | generated (signature : Sig) : Allocation L n (L.ext n signature) (n + 1)
+
+theorem head_pres_exact {L e n e' n' τ ε} (hf : L.Fresh n) (h : HasType L [] e τ ε)
     (hs : Head e n e' n') :
-    ∃ L', LCtx.Sub L L' ∧ L'.Fresh n' ∧ HasType L' [] e' τ ε := by
+    ∃ L', Allocation L n L' n' ∧ LCtx.Sub L L' ∧ L'.Fresh n' ∧ HasType L' [] e' τ ε := by
   cases hs with
   | beta hv =>
     cases h with
     | app hf' ha hsub =>
       cases hf' with
       | lam hb =>
-        refine ⟨L, LCtx.sub_refl L, hf, ?_⟩
+        refine ⟨L, .unchanged, LCtx.sub_refl L, hf, ?_⟩
         exact weaken_row (subst_ty (Γ₁ := []) (Γ₂ := []) hb (value_row hv ha)) hsub
   | @gen b r c _ =>
     cases h with
     | @handle _ _ _ _ _ s τb _ εh _ hb hr hc hsub =>
       have hn : L n = none := hf n (Nat.le_refl n)
       have hL := LCtx.sub_ext s hn
-      refine ⟨L.ext n s, hL, LCtx.fresh_ext hf s, ?_⟩
+      refine ⟨L.ext n s, .generated s, hL, LCtx.fresh_ext hf s, ?_⟩
       refine .hnd (LCtx.ext_self L n s) ?_ (weaken_sig hr hL) (weaken_sig hc hL) hsub
       exact subst_ty (Γ₁ := []) (Γ₂ := []) (hb n hn)
         (fun _ => .lbl (LCtx.ext_self L n s))
   | ret hv =>
     cases h with
     | hnd _ hb hr _ hsub =>
-      refine ⟨L, LCtx.sub_refl L, hf, ?_⟩
+      refine ⟨L, .unchanged, LCtx.sub_refl L, hf, ?_⟩
       exact weaken_row (subst_ty (Γ₁ := []) (Γ₂ := []) hr (value_row hv hb)) hsub
   | @capture ι E v r c _ hv _ =>
     cases h with
     | @hnd _ _ _ _ _ _ s τb _ εh _ hs hb hr hc hsub =>
-      refine ⟨L, LCtx.sub_refl L, hf, ?_⟩
+      refine ⟨L, .unchanged, LCtx.sub_refl L, hf, ?_⟩
       obtain ⟨τh, εp, hp, hrep⟩ := decompose E hb
       cases hp with
       | @perform _ _ _ _ ι₂ s₂ _ hl ha hs₂ _ =>
@@ -602,16 +606,28 @@ theorem head_pres {L e n e' n' τ ε} (hf : L.Fresh n) (h : HasType L [] e τ ε
         have h2 := subst_ty (Γ₁ := []) (Γ₂ := []) h1 (value_row hv ha)
         exact weaken_row h2 hsub
 
+theorem head_pres {L e n e' n' τ ε} (hf : L.Fresh n) (h : HasType L [] e τ ε)
+    (hs : Head e n e' n') :
+    ∃ L', LCtx.Sub L L' ∧ L'.Fresh n' ∧ HasType L' [] e' τ ε := by
+  obtain ⟨L', _, result⟩ := head_pres_exact hf h hs
+  exact ⟨L', result⟩
+
+theorem preservation_exact {L e n e' n' τ ε} (hf : L.Fresh n) (h : HasType L [] e τ ε)
+    (hs : Step e n e' n') :
+    ∃ L', Allocation L n L' n' ∧ LCtx.Sub L L' ∧ L'.Fresh n' ∧ HasType L' [] e' τ ε := by
+  cases hs with
+  | @ctx E e₀ _ e₀' _ hh =>
+    obtain ⟨τh, εh, he, hrep⟩ := decompose E h
+    obtain ⟨L', allocation, hL, hf', he'⟩ := head_pres_exact hf he hh
+    exact ⟨L', allocation, hL, hf', hrep L' [] e₀' hL he'⟩
+
 /-- **Preservation**: a step of a closed typed configuration keeps its type and
 row under a label context that extends Σ and stays fresh above the counter. -/
 theorem preservation {L e n e' n' τ ε} (hf : L.Fresh n) (h : HasType L [] e τ ε)
     (hs : Step e n e' n') :
     ∃ L', LCtx.Sub L L' ∧ L'.Fresh n' ∧ HasType L' [] e' τ ε := by
-  cases hs with
-  | @ctx E e₀ _ e₀' _ hh =>
-    obtain ⟨τh, εh, he, hrep⟩ := decompose E h
-    obtain ⟨L', hL, hf', he'⟩ := head_pres hf he hh
-    exact ⟨L', hL, hf', hrep L' [] e₀' hL he'⟩
+  obtain ⟨L', _, result⟩ := preservation_exact hf h hs
+  exact ⟨L', result⟩
 
 theorem preservation_steps {L e n e' n' τ ε} (hf : L.Fresh n) (h : HasType L [] e τ ε)
     (hs : Steps e n e' n') :
@@ -737,10 +753,18 @@ theorem no_unhandled_effect {L e τ n e' n' ι} (hf : L.Fresh n) (h : HasType L 
 theorem gen_label_fresh {L : LCtx} {n ι : Nat} {s : Sig} (hf : L.Fresh n) (hι : L ι = some s) :
     ι ≠ n := Nat.ne_of_lt (LCtx.allocated_below hf hι)
 
-/-- Every frame of a typed configuration carries an allocated label, which
-lies below the counter. -/
-theorem frame_allocated {L Γ E e τ ε n ι} (hf : L.Fresh n) (h : HasType L Γ (plug E e) τ ε)
-    (hι : ι ∈ E.frames) : ι < n := by
+/-- A later allocation cannot reuse an earlier instance's label, including
+when both handlers use the same operation signature. -/
+theorem reachable_allocation_non_aliasing {L e τ ε n e' n' ι s}
+    (hf : L.Fresh n) (ht : HasType L [] e τ ε) (run : Steps e n e' n')
+    (allocated : L ι = some s) :
+    ∃ L', HasType L' [] e' τ ε ∧ L' ι = some s ∧ ι < n' ∧ L' n' = none := by
+  obtain ⟨L', extension, fresh, typed⟩ := preservation_steps hf ht run
+  have retained := extension ι s allocated
+  exact ⟨L', typed, retained, LCtx.allocated_below fresh retained, fresh n' (Nat.le_refl _)⟩
+
+theorem frame_signature {L Γ E e τ ε ι} (h : HasType L Γ (plug E e) τ ε)
+    (hι : ι ∈ E.frames) : ∃ signature, L ι = some signature := by
   induction E generalizing τ ε with
   | hole => cases hι
   | appL E _ ih => cases h with | app hf' _ _ => exact ih hf' hι
@@ -751,8 +775,15 @@ theorem frame_allocated {L Γ E e τ ε n ι} (hf : L.Fresh n) (h : HasType L Γ
     cases h with
     | hnd hs hb _ _ _ =>
       cases hι with
-      | head => exact LCtx.allocated_below hf hs
+      | head => exact ⟨_, hs⟩
       | tail _ h => exact ih hb h
+
+/-- Every frame of a typed configuration carries an allocated label, which
+lies below the counter. -/
+theorem frame_allocated {L Γ E e τ ε n ι} (hf : L.Fresh n) (h : HasType L Γ (plug E e) τ ε)
+    (hι : ι ∈ E.frames) : ι < n := by
+  obtain ⟨_, signature⟩ := frame_signature h hι
+  exact LCtx.allocated_below hf signature
 
 /-- An upper bound on the labels of a row. -/
 def rowBound : Row → Nat
@@ -944,6 +975,9 @@ end Vesper.Metatheory.Labels
 #print axioms Vesper.Metatheory.Labels.canon_arrow
 #print axioms Vesper.Metatheory.Labels.canon_cap
 #print axioms Vesper.Metatheory.Labels.head_pres
+#print axioms Vesper.Metatheory.Labels.head_pres_exact
+#print axioms Vesper.Metatheory.Labels.preservation_exact
+#print axioms Vesper.Metatheory.Labels.frame_signature
 #print axioms Vesper.Metatheory.Labels.preservation
 #print axioms Vesper.Metatheory.Labels.preservation_steps
 #print axioms Vesper.Metatheory.Labels.progress_gen
@@ -953,6 +987,7 @@ end Vesper.Metatheory.Labels
 #print axioms Vesper.Metatheory.Labels.reachable_perform_handled
 #print axioms Vesper.Metatheory.Labels.no_unhandled_effect
 #print axioms Vesper.Metatheory.Labels.gen_label_fresh
+#print axioms Vesper.Metatheory.Labels.reachable_allocation_non_aliasing
 #print axioms Vesper.Metatheory.Labels.frame_allocated
 #print axioms Vesper.Metatheory.Labels.lt_rowBound
 #print axioms Vesper.Metatheory.Labels.capability_escape_rejected

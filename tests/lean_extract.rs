@@ -181,11 +181,51 @@ fn recursion_gets_total_fuel_companions() {
         &[
             ("length", Totality::Fuel),
             ("drain", Totality::Fuel),
+            ("drain_state", Totality::Fuel),
             ("is_even", Totality::Fuel),
             ("is_odd", Totality::Fuel),
             ("main", Totality::Fuel),
         ],
         "2",
+    );
+}
+
+#[test]
+fn bitwise_and_wrapping_shifts_preserve_word_semantics() {
+    let (source, proofs) = fixture!("bitwise");
+    proves(
+        source,
+        proofs,
+        &[
+            ("mask_u64", Totality::Total),
+            ("xor_i64", Totality::Total),
+            ("shift_signed", Totality::Total),
+            ("shift_unsigned", Totality::Total),
+            ("shift_down", Totality::Fuel),
+            ("xor_down", Totality::Fuel),
+            ("main", Totality::Total),
+        ],
+        "42",
+    );
+}
+
+#[test]
+fn checked_shifts_guard_the_original_integer_count() {
+    let (source, proofs) = fixture!("checked_shift");
+    proves(
+        source,
+        proofs,
+        &[
+            ("checked_left", Totality::Total),
+            ("checked_right", Totality::Total),
+            ("fixed_high_word", Totality::Total),
+            ("handle_left", Totality::Total),
+            ("handle_right", Totality::Total),
+            ("shift_after_write", Totality::Total),
+            ("state_after_shift_failure", Totality::Total),
+            ("main", Totality::Total),
+        ],
+        "42",
     );
 }
 

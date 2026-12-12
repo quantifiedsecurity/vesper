@@ -1,7 +1,7 @@
 import KineticColoring
 
 /-!
-Stdin driver for the executable Lean model (not audited; contains `partial` IO).
+Stdin driver for the executable Lean model using a batch of input lines.
 
 Build and run (the Rust test `crates/vesper-kinetic/tests/lean_model.rs`
 does this):
@@ -23,18 +23,24 @@ each output line answers one input line. An unparseable line prints `error`.
 namespace Vesper.KineticColoring.Fixture
 open Vesper.KineticColoring
 
-def pairs : List Nat → Option (List Constraint)
-  | [] => some []
-  | a :: b :: rest => (pairs rest).map ((a, b) :: ·)
-  | [_] => none
+def pairs (bodies : List Nat) : Option (List Constraint) :=
+  let (pending, constraints) := bodies.foldl (fun (pending, constraints) body =>
+    match pending with
+    | none => (some body, constraints)
+    | some first => (none, (first, body) :: constraints))
+    ((none, []) : Option Nat × List Constraint)
+  if pending.isNone then some constraints.reverse else none
 
 /-- Length-prefixed body lists: `k b1 .. bk k' ...`. -/
-def sets : List Nat → Nat → Option (List SetConstraint)
-  | [], _ => some []
-  | _, 0 => none
-  | k :: rest, fuel + 1 =>
-    if k = 0 || rest.length < k then none
-    else (sets (rest.drop k) fuel).map ((rest.take k) :: ·)
+def sets (bodies : List Nat) (fuel : Nat) : Option (List SetConstraint) :=
+  Nat.rec (fun remaining => if remaining.isEmpty then some [] else none)
+    (fun _ readTail remaining =>
+      match remaining with
+      | [] => some []
+      | k :: rest =>
+        if k = 0 || rest.length < k then none
+        else (readTail (rest.drop k)).map ((rest.take k) :: ·))
+    fuel bodies
 
 def runCase : List Nat → Option String
   | [0, x, y, z] =>
@@ -47,16 +53,14 @@ def runCase : List Nat → Option String
     " ".intercalate ((colorAllSets cs).map (fun x => toString x.2))
   | _ => none
 
-partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  let fields := (line.trimAsciiEnd.toString.splitOn " ").filter (· ≠ "") |>.map String.toNat?
-  let out :=
-    if fields.all Option.isSome then
-      (runCase (fields.filterMap id)).getD "error"
-    else "error"
-  stdout.putStrLn out
-  loop stdin stdout
+def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
+  for line in (← stdin.lines) do
+    let fields := (line.trimAsciiEnd.toString.splitOn " ").filter (· ≠ "") |>.map String.toNat?
+    let out :=
+      if fields.all Option.isSome then
+        (runCase (fields.filterMap id)).getD "error"
+      else "error"
+    stdout.putStrLn out
 
 end Vesper.KineticColoring.Fixture
 

@@ -3,9 +3,17 @@ import Std
 /-! Handwritten arithmetic models for §41. These do not prove the Rust harness,
 clock, PMU access, statistics assumptions, compiler lowering or hardware behavior.
 No proof of spill-free black_box, automatic ratio cancellation or full confidence
-inference is claimed. The counter lemma is a selected width-64 modular model;
+inference is claimed. The counter lemmas cover 48-bit and 64-bit modular models;
 the executable helper requires an explicit actual width and a <modulus bound. -/
 namespace Vesper.MetronomeArithmetic
+
+def pmuModulus48 : Nat := 2 ^ 48
+
+theorem width48_modular_delta_exact (start delta : Nat)
+    (hs : start < pmuModulus48) (hd : delta < pmuModulus48) :
+    (((start + delta) % pmuModulus48 + pmuModulus48 - start) % pmuModulus48) = delta := by
+  simp only [pmuModulus48] at *
+  omega
 
 theorem width64_modular_delta_exact (start delta : Nat)
     (hs : start < 18446744073709551616)
@@ -27,6 +35,7 @@ theorem scaled_u64_difference_fits_i128 (a b : Int)
     -170141183460469231731687303715884105728 ≤ (b - a) * 10000 ∧
     (b - a) * 10000 ≤ 170141183460469231731687303715884105727 := by omega
 
+#print axioms width48_modular_delta_exact
 #print axioms width64_modular_delta_exact
 #print axioms paired_additive_drift_difference
 #print axioms common_drift_ratio_counterexample

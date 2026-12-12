@@ -343,4 +343,145 @@ theorem ordered_leaf_insertion (laws : Laws cmp) (entries : List (K × V)) (key 
     · exact before a ha
     · exact cross a ha b rest⟩
 
+-- Unlike ordered traversal, row bounds require neither a lawful comparison
+-- nor a complete arena. A missing cell stops the search at the row length.
+def rowProbe (read : UInt64 → Option K) (stop : K → Bool) (base count i : UInt64) :
+    Option UInt64 :=
+  if i ≥ count then some count
+  else match read (base + i) with
+    | none => some count
+    | some x => if stop x then some i else none
+
+theorem rowProbe_bound (read : UInt64 → Option K) (stop : K → Bool)
+    (base count i : UInt64) :
+    match rowProbe read stop base count i with
+    | some bound => bound ≤ count
+    | none => i < count := by
+  by_cases hi : i ≥ count
+  · simp [rowProbe, hi]
+  have lt : i < count := UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_not_ge (fun ge => hi (UInt64.le_iff_toNat_le.mpr ge)))
+  cases h : read (base + i) with
+  | none => simp [rowProbe, hi, h]
+  | some value =>
+    have le := UInt64.le_iff_toNat_le.mpr (Nat.le_of_lt (UInt64.lt_iff_toNat_lt.mp lt))
+    cases hs : stop value <;> simp [rowProbe, hi, h, hs, lt, le]
+
+private theorem rowProbe_decreases (read : UInt64 → Option K) (stop : K → Bool)
+    (base count i : UInt64) (step : rowProbe read stop base count i = none) :
+    count.toNat - (i + 1).toNat < count.toNat - i.toNat := by
+  have h := rowProbe_bound read stop base count i
+  rw [step] at h
+  change i < count at h
+  have lt := UInt64.lt_iff_toNat_lt.mp h
+  have room : i.toNat + 1 < UInt64.size := Nat.lt_of_le_of_lt
+    (Nat.succ_le_of_lt lt) count.toNat_lt
+  rw [UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt room]
+  omega
+
+-- Instantiating stop with the two comparison directions gives child_slot
+-- and leaf_pos. The counter cannot wrap on a continuation, even at max u64.
+def rowScan (read : UInt64 → Option K) (stop : K → Bool) (base count i : UInt64) : UInt64 :=
+  match step : rowProbe read stop base count i with
+  | some bound => bound
+  | none => rowScan read stop base count (i + 1)
+termination_by count.toNat - i.toNat
+decreasing_by exact rowProbe_decreases read stop base count i step
+
+theorem rowScan_bound (read : UInt64 → Option K) (stop : K → Bool) (base count i : UInt64) :
+    rowScan read stop base count i ≤ count := by
+  rw [rowScan]
+  split
+  · rename_i bound step
+    have h := rowProbe_bound read stop base count i
+    rw [step] at h
+    exact h
+  · exact rowScan_bound read stop base count (i + 1)
+termination_by count.toNat - i.toNat
+decreasing_by exact rowProbe_decreases read stop base count i (by assumption)
+
+-- The fallback path is total even on malformed arenas. Addressing uses
+-- modular words, separately from the no-overflow proof for valid rows.
+def noneId : UInt64 := UInt64.ofNat (UInt64.size - 1)
+def childrenPerRow : UInt64 := 17
+def entriesPerRow : UInt64 := 16
+
+theorem read_exact (xs : Array V) (i : UInt64) (fallback : V) :
+    xs[i.toNat]?.getD fallback = if h : i.toNat < xs.size then xs[i.toNat] else fallback := by
+  by_cases h : i.toNat < xs.size
+  · simp [h]
+  · simp [h]
+
+theorem kid_exact (kids : Array UInt64) (node slot : UInt64) :
+    let i := node * childrenPerRow + slot
+    kids[i.toNat]?.getD noneId = if h : i.toNat < kids.size then kids[i.toNat] else noneId :=
+  read_exact _ _ _
+
+def descendWord (child : UInt64 → UInt64) (node : UInt64) : Nat → UInt64
+  | 0 => node
+  | h + 1 => descendWord child (child node) h
+
+theorem descend_last (child : UInt64 → UInt64) (node : UInt64) (h : Nat) :
+    descendWord child node (h + 1) = child (descendWord child node h) := by
+  induction h generalizing node with
+  | zero => rfl
+  | succ h ih => exact ih (child node)
+
+theorem find_leaf_contract (child : UInt64 → UInt64) (root height : UInt64) :
+    let leaf := descendWord child root height.toNat
+    if height = 0 then leaf = root else ∃ node, leaf = child node := by
+  dsimp only
+  split
+  · subst height
+    rfl
+  · rename_i nonzero
+    cases h : height.toNat with
+    | zero => exact False.elim (nonzero (UInt64.toNat_inj.mp h))
+    | succ n => exact ⟨_, descend_last _ _ n⟩
+
+def positionAt (keys : Array K) (ids : Array UInt64) (k : K) (root leaf count pos : UInt64) : UInt64 :=
+  if root = noneId then noneId
+  else if pos ≥ count then noneId
+  else
+    let i := (leaf * entriesPerRow + pos).toNat
+    match keys[i]? with
+    | some found => if cmp found k = .eq then ids[i]?.getD noneId else noneId
+    | none => noneId
+
+theorem position_witness (keys : Array K) (ids : Array UInt64) (k : K) (root leaf count pos : UInt64) :
+    let result := positionAt cmp keys ids k root leaf count pos
+    result = noneId ∨ (root ≠ noneId ∧ ∃ i : UInt64, ∃ a : i.toNat < keys.size,
+      ∃ b : i.toNat < ids.size, cmp keys[i.toNat] k = .eq ∧ ids[i.toNat] = result) := by
+  let i := leaf * entriesPerRow + pos
+  dsimp only [positionAt]
+  split
+  · exact .inl rfl
+  rename_i nonempty
+  split
+  · exact .inl rfl
+  by_cases a : i.toNat < keys.size
+  · rw [Array.getElem?_eq_getElem a]
+    dsimp only
+    split
+    · rename_i eq
+      by_cases b : i.toNat < ids.size
+      · exact .inr ⟨nonempty, i, a, b, eq, by rw [Array.getElem?_eq_getElem b]; rfl⟩
+      · rw [Array.getElem?_eq_none (Nat.le_of_not_gt b)]
+        exact .inl rfl
+    · exact .inl rfl
+  · rw [Array.getElem?_eq_none (Nat.le_of_not_gt a)]
+    exact .inl rfl
+
+theorem empty_lookup (keys : Array K) (ids : Array UInt64) (k : K) (leaf count pos : UInt64)
+    (values : Array V) (fits : values.size < UInt64.size) :
+    let i := positionAt cmp keys ids k noneId leaf count pos
+    i = noneId ∧ values[i.toNat]? = none := by
+  have absent : values.size ≤ noneId.toNat := by
+    change values.size ≤ UInt64.size - 1
+    omega
+  simp [positionAt, Array.getElem?_eq_none absent]
+
+theorem lookup_hit_mutant :
+    let i := positionAt compare #[(3 : Nat)] #[0] 3 0 0 1 0
+    i ≠ noneId ∧ #[true][i.toNat]? ≠ (none : Option Bool) := by decide
+
 end Vesper.BTreeDescent

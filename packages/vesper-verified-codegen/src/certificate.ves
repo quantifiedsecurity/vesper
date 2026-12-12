@@ -11,6 +11,9 @@
 // through the conservative rules of the Rust module's header (calls,
 // prologues, returns, labels, trap scopes). `check` widens every comparison
 // to the widest kind of its signedness first.
+// If the range-only certificate fails on a program with branches,
+// generation retries with the transfer and branch rules of Lean's
+// VariantFacts. The validation harness can also read the guarded witnesses.
 //
 // Representation (the Rust module uses ordered maps and sets):
 //
@@ -28,12 +31,12 @@
 
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use self::machine::{
-    BIT_AND, BIT_OR, K_BOOL, K_F64, K_I64, K_U32, K_U64, K_U8, LIR_ARITH, LIR_BITWISE,
-    LIR_BRANCH_ZERO, LIR_CALL, LIR_COMPARE, LIR_CONST, LIR_ENTER, LIR_FARITH, LIR_FCOMPARE,
-    LIR_FNEG, LIR_JUMP, LIR_LABEL, LIR_LOAD_IN, LIR_LOAD_OUT, LIR_LOAD_PTR, LIR_MOVE, LIR_NEG,
-    LIR_NOT, LIR_RETURN, LIR_SCOPE, LIR_STORE_IN, LIR_STORE_OUT, LIR_STORE_PTR, LIR_TRAP,
-    LIR_WRAPPING, L_IN, L_OUT, L_SLOT, Lir, Lowered, T_DIV0, T_OVERFLOW, catchable_traps,
-    put_decimal
+    LIR_READ_OUT, WORD_SIGNED, WORD_UNSIGNED, BIT_AND, BIT_OR, C_EQ, K_BOOL, K_F64, K_I64, K_U32,
+    K_U64, K_U8, LIR_ARITH, LIR_BITWISE, LIR_BRANCH_ZERO, LIR_CALL, LIR_COMPARE, LIR_CONST,
+    LIR_ENTER, LIR_FARITH, LIR_FCOMPARE, LIR_FNEG, LIR_JUMP, LIR_LABEL, LIR_LOAD_IN, LIR_LOAD_OUT,
+    LIR_LOAD_PTR, LIR_MOVE, LIR_NEG, LIR_NOT, LIR_RETURN, LIR_SCOPE, LIR_STORE_IN, LIR_STORE_OUT,
+    LIR_STORE_PTR, LIR_TRAP, LIR_WRAPPING, L_IN, L_OUT, L_SLOT, Lir, Lowered, T_DIV0, T_OVERFLOW,
+    catchable_traps, put_decimal
 };
 
 // No kind (a location without a fact).
@@ -482,7 +485,28 @@ struct Cert {
     post_at: ChunkSeq[u64],
     post: ChunkSeq[u64],
     signed_at: ChunkSeq[u64],
-    signed: ChunkSeq[u64]
+    signed: ChunkSeq[u64],
+    variant_functions: ChunkSeq[u64],
+    variant_at: ChunkSeq[u64],
+    variants: ChunkSeq[VariantFact],
+    variant_post_at: ChunkSeq[u64],
+    variant_post: ChunkSeq[VariantFact]
+}
+
+const VARIANT_GUARD: u8 = 0;
+const VARIANT_VALUE: u8 = 1;
+const VARIANT_TEST: u8 = 2;
+
+// Guards use both locations and a kind. Exact values use only the tag.
+// Tests use the second location for the result of the comparison.
+// A mathematical integer is a word and a flag for its negative reading.
+copy struct VariantFact {
+    form: u8,
+    tag: u64,
+    other: u64,
+    word: u64,
+    negative: bool,
+    kind: u8
 }
 
 fn cert_new() -> Cert {
@@ -499,7 +523,12 @@ fn cert_new() -> Cert {
         post_at: post_at,
         post: ChunkSeq::new[u64](),
         signed_at: signed_at,
-        signed: ChunkSeq::new[u64]()
+        signed: ChunkSeq::new[u64](),
+        variant_functions: ChunkSeq::new[u64](),
+        variant_at: ChunkSeq::new[u64](),
+        variants: ChunkSeq::new[VariantFact](),
+        variant_post_at: ChunkSeq::new[u64](),
+        variant_post: ChunkSeq::new[VariantFact]()
     }
 }
 
@@ -514,6 +543,11 @@ fn cert_clear(inout c: Cert) {
     c.signed_at.clear();
     c.signed_at.push(0);
     c.signed.clear();
+    c.variant_functions.clear();
+    c.variant_at.clear();
+    c.variants.clear();
+    c.variant_post_at.clear();
+    c.variant_post.clear();
 }
 
 // Start the next function's annotations.
@@ -660,6 +694,8 @@ fn destination(in r: Lir) -> u64 {
         || t == LIR_FARITH
         || t == LIR_FNEG
         || t == LIR_FCOMPARE
+        || t == LIR_LOAD_PTR
+        || t == LIR_READ_OUT
     {
         r.f1
     } else {
@@ -715,9 +751,15 @@ fn transfer(inout f: ChunkSeq[u64], in r: Lir) {
         copy_fact(inout f, loc(L_SLOT, r.f1), loc(L_IN, r.f2));
     } else if t == LIR_STORE_IN {
         copy_fact(inout f, loc(L_IN, r.f1), loc(L_SLOT, r.f2));
-    } else if t == LIR_LOAD_PTR {
-        // A heap load knows nothing; this mirror tracks no heap words.
-        put_fact(inout f, loc(L_SLOT, r.f1), NONE);
+    } else if t == LIR_LOAD_PTR || t == LIR_READ_OUT {
+        let kind = if r.op == WORD_UNSIGNED {
+            K_U64
+        } else if r.op == WORD_SIGNED {
+            K_I64
+        } else {
+            NONE
+        };
+        put_fact(inout f, loc(L_SLOT, r.f1), kind);
     }
 }
 
@@ -796,6 +838,480 @@ fn lean_check_node(in t: FlatTable[u64, u64], in c: Cert, f: u64, pc: u64, in r:
         transfer(inout after, in r);
         entails(in after, in c.ann, nlo, nhi)
     }
+}
+
+fn variant_bounds(in c: Cert, f: u64, pc: u64) -> (u64, u64) {
+    if at(in c.variant_functions, f) == 0 || pc >= annotation_count(in c, f) {
+        return (0, 0);
+    }
+    let i = wrapping_add(at(in c.fa, f), pc);
+    (at(in c.variant_at, i), at(in c.variant_at, wrapping_add(i, 1)))
+}
+
+fn variant_implies(
+    in facts: ChunkSeq[u64],
+    in have: Slice[VariantFact],
+    wanted: VariantFact
+) -> bool {
+    if wanted.form == VARIANT_GUARD {
+        let tag_kind = get_kind(in facts, wanted.tag);
+        if supports(in facts, wanted.other, wanted.kind)
+            || (tag_kind <= K_BOOL && !fits(tag_kind, wanted.word, wanted.negative))
+        {
+            return true;
+        }
+    }
+    for i in 0..have.len() {
+        let fact = match have.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break
+        };
+        let same_value = fact.word == wanted.word && fact.negative == wanted.negative;
+        if fact.tag == wanted.tag {
+            if fact.form == wanted.form
+                && same_value
+                && fact.other == wanted.other
+                && fact.kind == wanted.kind
+            {
+                return true;
+            }
+            if wanted.form == VARIANT_GUARD && fact.form == VARIANT_VALUE && !same_value {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn variant_join(
+    in facts: ChunkSeq[u64],
+    in have: Slice[VariantFact],
+    in wanted: Slice[VariantFact]
+) -> bool {
+    variant_join_with(in facts, in facts, in have, in wanted)
+}
+
+fn variant_join_with(
+    in facts: ChunkSeq[u64],
+    in extra: ChunkSeq[u64],
+    in have: Slice[VariantFact],
+    in wanted: Slice[VariantFact]
+) -> bool {
+    for i in 0..wanted.len() {
+        let fact = match wanted.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break
+        };
+        if !variant_implies(in facts, in have, fact)
+            && !(fact.form == VARIANT_GUARD && supports(in extra, fact.other, fact.kind))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn variant_join_row(
+    in c: Cert,
+    f: u64,
+    pc: u64,
+    in facts: ChunkSeq[u64],
+    in state: Slice[VariantFact]
+) -> bool {
+    let (lo, hi) = variant_bounds(in c, f, pc);
+    let all = c.variants.as_slice();
+    variant_join(in facts, in state, in all[lo..hi])
+}
+
+fn incoming_variant_guard(fact: VariantFact) -> bool {
+    fact.form == VARIANT_GUARD && is_in(fact.tag) && is_in(fact.other)
+}
+
+fn variant_entry_ok(in c: Cert, f: u64) -> bool {
+    let (lo, hi) = variant_bounds(in c, f, 0);
+    for i in lo..hi {
+        let fact = match c.variants.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => return false
+        };
+        if f == 0 || !incoming_variant_guard(fact) {
+            return false;
+        }
+    }
+    true
+}
+
+fn variant_enter(in c: Cert, f: u64, pc: u64, in facts: ChunkSeq[u64]) -> bool {
+    let (lo, hi) = variant_bounds(in c, f, pc);
+    let mut preserved = ChunkSeq::new[VariantFact]();
+    for i in lo..hi {
+        let fact = match c.variants.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => return false
+        };
+        if incoming_variant_guard(fact) {
+            preserved.push(fact);
+        }
+    }
+    variant_join_row(in c, f, wrapping_add(pc, 1), in facts, in preserved.as_slice())
+}
+
+fn outgoing_guard(fact: VariantFact) -> VariantFact {
+    VariantFact {
+        form: fact.form,
+        tag: loc(L_OUT, fact.tag & LOW32),
+        other: loc(L_OUT, fact.other & LOW32),
+        word: fact.word,
+        negative: fact.negative,
+        kind: fact.kind
+    }
+}
+
+fn variant_post_ok(in c: Cert, f: u64) -> bool {
+    for i in at(in c.variant_post_at, f)..at(in c.variant_post_at, wrapping_add(f, 1)) {
+        match c.variant_post.try_get(i) {
+            Option::Some(fact) => {
+                if !incoming_variant_guard(fact) {
+                    return false;
+                }
+            }
+            Option::None => return false
+        };
+    }
+    true
+}
+
+fn variant_names_f64(in c: Cert, f: u64) -> bool {
+    let next = wrapping_add(f, 1);
+    let lo = at(in c.variant_at, at(in c.fa, f));
+    let hi = at(in c.variant_at, at(in c.fa, next));
+    for i in lo..hi {
+        match c.variants.try_get(i) {
+            Option::Some(fact) => {
+                if fact.form == VARIANT_GUARD && fact.kind == K_F64 {
+                    return true;
+                }
+            }
+            Option::None => {}
+        };
+    }
+    for i in at(in c.variant_post_at, f)..at(in c.variant_post_at, next) {
+        match c.variant_post.try_get(i) {
+            Option::Some(fact) => {
+                if fact.kind == K_F64 {
+                    return true;
+                }
+            }
+            Option::None => {}
+        };
+    }
+    false
+}
+
+fn variant_return(in c: Cert, f: u64, pc: u64, in facts: ChunkSeq[u64]) -> bool {
+    let (lo, hi) = variant_bounds(in c, f, pc);
+    let all = c.variants.as_slice();
+    let post = c.variant_post.as_slice();
+    let plo = at(in c.variant_post_at, f);
+    let phi = at(in c.variant_post_at, wrapping_add(f, 1));
+    variant_join(in facts, in all[lo..hi], in post[plo..phi])
+}
+
+fn variant_continuation(in c: Cert, f: u64, pc: u64, callee: u64, in facts: ChunkSeq[u64]) -> bool {
+    let mut returned = ChunkSeq::new[VariantFact]();
+    for i in at(in c.variant_post_at, callee)..at(in c.variant_post_at, wrapping_add(callee, 1)) {
+        match c.variant_post.try_get(i) {
+            Option::Some(fact) => {
+                if !incoming_variant_guard(fact) {
+                    return false;
+                }
+                returned.push(outgoing_guard(fact));
+            }
+            Option::None => return false
+        };
+    }
+    variant_join_row(in c, f, wrapping_add(pc, 1), in facts, in returned.as_slice())
+}
+
+fn variant_call_entry(in c: Cert, f: u64, pc: u64, callee: u64, in facts: ChunkSeq[u64]) -> bool {
+    let (lo, hi) = variant_bounds(in c, f, pc);
+    let all = c.variants.as_slice();
+    let (entry_lo, entry_hi) = variant_bounds(in c, callee, 0);
+    for i in entry_lo..entry_hi {
+        let fact = match c.variants.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => return false
+        };
+        if !incoming_variant_guard(fact) {
+            return false;
+        }
+        let mapped = outgoing_guard(fact);
+        if !variant_implies(in facts, in all[lo..hi], mapped) {
+            return false;
+        }
+    }
+    true
+}
+
+fn variant_edge(
+    in c: Cert,
+    f: u64,
+    pc: u64,
+    in facts: ChunkSeq[u64],
+    in state: Slice[VariantFact]
+) -> bool {
+    entails(in facts, in c.ann, ann_lo(in c, f, pc), ann_hi(in c, f, pc))
+        && variant_join_row(in c, f, pc, in facts, in state)
+}
+
+fn variant_copy(
+    in state: Slice[VariantFact],
+    src: u64,
+    dst: u64,
+    inout next: ChunkSeq[VariantFact]
+) {
+    for i in 0.. state.len() {
+        let fact = match state.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break
+        };
+        if fact.form == VARIANT_GUARD
+            && (fact.tag == src || fact.other == src)
+            && (src == dst || (fact.tag != dst && fact.other != dst))
+        {
+            next.push(VariantFact {
+                form: fact.form,
+                tag: if fact.tag == src { dst } else { fact.tag },
+                other: if fact.other == src { dst } else { fact.other },
+                word: fact.word,
+                negative: fact.negative,
+                kind: fact.kind
+            });
+        } else if fact.form == VARIANT_VALUE && fact.tag == src {
+            next.push(VariantFact {
+                form: fact.form,
+                tag: dst,
+                other: fact.other,
+                word: fact.word,
+                negative: fact.negative,
+                kind: fact.kind
+            });
+        }
+    }
+}
+
+fn variant_transfer(
+    in state: Slice[VariantFact],
+    in r: Lir,
+    negative: bool
+) -> ChunkSeq[VariantFact] {
+    let mut next = ChunkSeq::new[VariantFact]();
+    let t = r.tag;
+    if t == LIR_SCOPE {
+        next.extend(in state);
+        return next;
+    }
+    let compares = t == LIR_COMPARE && r.op == C_EQ && r.kind == K_U64;
+    let writes_slot = t == LIR_CONST
+        || t == LIR_ARITH
+        || t == LIR_WRAPPING
+        || t == LIR_BITWISE
+        || t == LIR_NEG
+        || t == LIR_NOT
+        || t == LIR_COMPARE
+        || t == LIR_FARITH
+        || t == LIR_FNEG
+        || t == LIR_FCOMPARE
+        || t == LIR_LOAD_PTR
+        || t == LIR_READ_OUT;
+    let src = if t == LIR_LOAD_IN {
+        loc(L_IN, r.f2)
+    } else if t == LIR_LOAD_OUT {
+        loc(L_OUT, r.f2)
+    } else if t == LIR_STORE_IN || t == LIR_STORE_OUT || t == LIR_MOVE {
+        loc(L_SLOT, r.f2)
+    } else {
+        MISSING
+    };
+    if src == MISSING && !writes_slot {
+        return next;
+    }
+    let dst = if t == LIR_STORE_IN {
+        loc(L_IN, r.f1)
+    } else if t == LIR_STORE_OUT {
+        loc(L_OUT, r.f1)
+    } else {
+        loc(L_SLOT, r.f1)
+    };
+    for i in 0.. state.len() {
+        let fact = match state.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break
+        };
+        if fact.tag != dst && (fact.form == VARIANT_VALUE || fact.other != dst) {
+            next.push(fact);
+        }
+    }
+    if src != MISSING {
+        variant_copy(in state, src, dst, inout next);
+    } else if t == LIR_CONST {
+        prepend_variant(
+            inout next,
+            VariantFact {
+                form: VARIANT_VALUE,
+                tag: dst,
+                other: 0,
+                word: r.f2,
+                negative: negative,
+                kind: 0
+            }
+        );
+    } else if compares && r.f1 != r.f2 {
+        for i in 0.. state.len() {
+            let fact = match state.try_get(i) {
+                Option::Some(fact) => fact,
+                Option::None => break
+            };
+            if fact.form == VARIANT_VALUE && fact.tag == loc(L_SLOT, r.f3) {
+                prepend_variant(
+                    inout next,
+                    VariantFact {
+                        form: VARIANT_TEST,
+                        tag: loc(L_SLOT, r.f2),
+                        other: dst,
+                        word: fact.word,
+                        negative: fact.negative,
+                        kind: 0
+                    }
+                );
+                break;
+            }
+        }
+    }
+    next
+}
+
+fn prepend_variant(inout facts: ChunkSeq[VariantFact], fact: VariantFact) {
+    let mut i = facts.len();
+    facts.push(fact);
+    loop {
+        if i == 0 {
+            break;
+        }
+        let prior = wrapping_sub(i, 1);
+        match facts.try_get(prior) {
+            Option::Some(value) => {
+                let _ = facts.try_set(i, value);
+                i = prior;
+            }
+            Option::None => break
+        };
+    }
+    let _ = facts.try_set(0, fact);
+}
+
+fn variant_payloads(
+    in state: Slice[VariantFact],
+    tag: u64,
+    word: u64,
+    negative: bool,
+    inout refined: ChunkSeq[u64]
+) {
+    for i in 0.. state.len() {
+        let fact = match state.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break
+        };
+        if fact.form == VARIANT_GUARD
+            && fact.tag == tag
+            && fact.word == word
+            && fact.negative == negative
+            && get_kind(in refined, fact.other) == NONE
+        {
+            put_fact(inout refined, fact.other, fact.kind);
+        }
+    }
+}
+
+fn variant_branch(
+    in c: Cert,
+    f: u64,
+    next: u64,
+    target: u64,
+    condition: u64,
+    in facts: ChunkSeq[u64],
+    in state: Slice[VariantFact]
+) -> bool {
+    if !supports(in facts, condition, K_BOOL) || target == next {
+        return false;
+    }
+    let mut fall = ChunkSeq::new[u64]();
+    let mut zero = ChunkSeq::new[u64]();
+    for i in 0.. state.len() {
+        let fact = match state.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break
+        };
+        if fact.form == VARIANT_TEST && fact.other == condition {
+            variant_payloads(in state, fact.tag, fact.word, fact.negative, inout fall);
+        }
+    }
+    variant_payloads(in state, condition, 0, false, inout zero);
+    for i in 0..facts.len() {
+        let e = at(in facts, i);
+        let key = fact_key(e);
+        if get_kind(in fall, key) == NONE {
+            put_fact(inout fall, key, fact_kind(e));
+        }
+        if get_kind(in zero, key) == NONE {
+            put_fact(inout zero, key, fact_kind(e));
+        }
+    }
+    variant_edge(in c, f, next, in fall, in state)
+        && variant_edge(in c, f, target, in zero, in state)
+}
+
+fn variant_check_node(in t: FlatTable[u64, u64], in c: Cert, f: u64, pc: u64, in r: Lir) -> bool {
+    let mut facts = facts_of(in c.ann, ann_lo(in c, f, pc), ann_hi(in c, f, pc));
+    let (lo, hi) = variant_bounds(in c, f, pc);
+    let all = c.variants.as_slice();
+    let next = wrapping_add(pc, 1);
+    if r.tag == LIR_BRANCH_ZERO {
+        let target = label_row(in t, f, r.f2);
+        return variant_branch(in c, f, next, target, loc(L_SLOT, r.f1), in facts, in all[lo..hi]);
+    }
+    if r.tag == LIR_JUMP {
+        return variant_edge(in c, f, label_row(in t, f, r.f1), in facts, in all[lo..hi]);
+    }
+    if r.tag == LIR_LABEL {
+        return variant_edge(in c, f, next, in facts, in all[lo..hi]);
+    }
+    if !check_row(in facts, in r) {
+        return false;
+    }
+    if r.tag == LIR_TRAP {
+        return true;
+    }
+    let negative = signed_has(in c, f, pc);
+    let after = variant_transfer(in all[lo..hi], in r, negative);
+    if r.tag == LIR_CONST {
+        let nlo = ann_lo(in c, f, next);
+        let nhi = ann_hi(in c, f, next);
+        if !check_const(in facts, r.f1, r.f2, negative, in c, nlo, nhi) {
+            return false;
+        }
+        put_fact(inout facts, loc(L_SLOT, r.f1), constant_kind(r.f2, negative));
+        let certified = facts_of(in c.ann, nlo, nhi);
+        let (next_lo, next_hi) = variant_bounds(in c, f, next);
+        return variant_join_with(
+            in facts,
+            in certified,
+            in after.as_slice(),
+            in all[next_lo..next_hi]
+        );
+    }
+    transfer(inout facts, in r);
+    variant_edge(in c, f, next, in facts, in after.as_slice())
 }
 
 // ---------------------------------------------------------------------------
@@ -903,6 +1419,19 @@ fn field(inout r#out: ChunkSeq[u8], in name: Str, v: u64, last: bool) {
     }
 }
 
+fn put_word_mode(inout r#out: ChunkSeq[u8], mode: u8) {
+    puts(
+        inout r#out,
+        if mode == WORD_UNSIGNED {
+            "mode: Unsigned }"
+        } else if mode == WORD_SIGNED {
+            "mode: Signed }"
+        } else {
+            "mode: Raw }"
+        }
+    );
+}
+
 // `{row:?}` of the Rust `Lir`.
 pub fn put_debug(inout r#out: ChunkSeq[u8], in r: Lir) {
     let t = r.tag;
@@ -995,11 +1524,17 @@ pub fn put_debug(inout r#out: ChunkSeq[u8], in r: Lir) {
         }
         field(inout r#out, "dst", r.f1, false);
         field(inout r#out, "index", r.f2, true);
+    } else if t == LIR_READ_OUT {
+        puts(inout r#out, "ReadOut { ");
+        field(inout r#out, "dst", r.f1, false);
+        field(inout r#out, "index", r.f2, false);
+        put_word_mode(inout r#out, r.op);
     } else if t == LIR_LOAD_PTR {
         puts(inout r#out, "LoadPtr { ");
         field(inout r#out, "dst", r.f1, false);
         field(inout r#out, "ptr", r.f2, false);
-        field(inout r#out, "offset", r.f3, true);
+        field(inout r#out, "offset", r.f3, false);
+        put_word_mode(inout r#out, r.op);
     } else if t == LIR_STORE_PTR {
         puts(inout r#out, "StorePtr { ");
         field(inout r#out, "ptr", r.f1, false);
@@ -1096,6 +1631,7 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
     }
     let mut entries: FlatTable[u64, u64] = flat_table_new[u64, u64]();
     let mut all: FlatTable[u64, u8] = flat_table_new[u64, u8]();
+    let mut has_return = ChunkSeq::new[u64]();
     for f in 0..n {
         let r0 = row_of(in p, f, 0);
         if r0.tag != LIR_LABEL {
@@ -1104,8 +1640,12 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
             return false;
         }
         let _ = entries.insert(r0.f1, f);
+        let mut returns: u64 = 0;
         for pc in 0..row_count(in p, f) {
             let r = row_of(in p, f, pc);
+            if r.tag == LIR_RETURN {
+                returns = 1;
+            }
             if r.tag == LIR_LABEL {
                 if all.contains_key(r.f1) {
                     reject(inout r#out, in p, f, pc);
@@ -1117,12 +1657,20 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
                 let _ = all.insert(r.f1, 0);
             }
         }
+        has_return.push(returns);
     }
     // Every shape first: a call reads its callee's entry annotation.
     for f in 0..n {
         if annotation_count(in c, f) != row_count(in p, f) {
             reject(inout r#out, in p, f, 0);
             puts(inout r#out, "one annotation per row");
+            return false;
+        }
+    }
+    for f in 0..n {
+        if !variant_post_ok(in c, f) {
+            reject(inout r#out, in p, f, 0);
+            puts(inout r#out, "a guarded exit summary names a non-incoming word");
             return false;
         }
     }
@@ -1167,6 +1715,18 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
             puts(inout r#out, "the program entry has a precondition");
             return false;
         }
+        let guarded = at(in c.variant_functions, f) != 0;
+        if guarded && !variant_entry_ok(in c, f) {
+            reject(inout r#out, in p, f, 0);
+            puts(inout r#out, "the function entry assumes guarded facts");
+            return false;
+        }
+        if variant_names_f64(in c, f) {
+            reject(inout r#out, in p, f, 0);
+            puts(inout r#out, "a guarded annotation names f64");
+            return false;
+        }
+        let all_variants = c.variants.as_slice();
         let entry = row_of(in p, f, 0).f1;
         let base = first_row(in p, f);
         for pc in 0..rows {
@@ -1207,7 +1767,17 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
                         let facts = facts_of(in c.ann, lo, hi);
                         let tlo = ann_lo(in c, f, target);
                         let thi = ann_hi(in c, f, target);
-                        if !entails(in facts, in c.ann, tlo, thi) {
+                        let (vlo, vhi) = variant_bounds(in c, f, pc);
+                        if !entails(in facts, in c.ann, tlo, thi)
+                            || (guarded
+                                && !variant_join_row(
+                                    in c,
+                                    f,
+                                    target,
+                                    in facts,
+                                    in all_variants[vlo..vhi]
+                                ))
+                        {
                             reject(inout r#out, in p, f, pc);
                             puts(inout r#out, "the handler at label ");
                             put_decimal(inout r#out, t);
@@ -1227,6 +1797,7 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
                 let mut facts = facts_of(in c.ann, lo, hi);
                 retain_in(inout facts);
                 entails(in facts, in c.ann, nlo, nhi)
+                    && (!guarded || variant_enter(in c, f, pc, in facts))
             } else if r.tag == LIR_CALL {
                 let g = match entries.get(r.f1) {
                     Option::Some(g) => g,
@@ -1245,32 +1816,48 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
                     puts(inout r#out, "'");
                     return false;
                 }
-                retain_not_out(inout facts);
-                // `facts_of (in_to_out post)`: the first fact a word wins.
-                let mut results = ChunkSeq::new[u64]();
-                let mut j = at(in c.post_at, g);
-                let jhi = at(in c.post_at, wrapping_add(g, 1));
-                loop {
-                    if !(j < jhi) {
-                        break;
-                    }
-                    let e = at(in c.post, j);
-                    if is_in(fact_key(e)) {
-                        let key = loc(L_OUT, fact_key(e) & LOW32);
-                        if get_kind(in results, key) == NONE {
-                            put_fact(inout results, key, fact_kind(e));
+                if at(in c.variant_functions, g) != 0
+                    && !variant_call_entry(in c, f, pc, g, in facts)
+                {
+                    reject(inout r#out, in p, f, pc);
+                    puts(inout r#out, "arguments do not establish the guarded entry of '");
+                    put_name(inout r#out, in p, g);
+                    puts(inout r#out, "'");
+                    return false;
+                }
+                if at(in has_return, g) == 0 {
+                    true
+                } else {
+                    retain_not_out(inout facts);
+                    // `facts_of (in_to_out post)`: the first fact a word wins.
+                    let mut results = ChunkSeq::new[u64]();
+                    let mut j = at(in c.post_at, g);
+                    let jhi = at(in c.post_at, wrapping_add(g, 1));
+                    loop {
+                        if !(j < jhi) {
+                            break;
                         }
+                        let e = at(in c.post, j);
+                        if is_in(fact_key(e)) {
+                            let key = loc(L_OUT, fact_key(e) & LOW32);
+                            if get_kind(in results, key) == NONE {
+                                put_fact(inout results, key, fact_kind(e));
+                            }
+                        }
+                        j = wrapping_add(j, 1);
                     }
-                    j = wrapping_add(j, 1);
+                    for j in 0..results.len() {
+                        let e = at(in results, j);
+                        put_fact(inout facts, fact_key(e), fact_kind(e));
+                    }
+                    entails(in facts, in c.ann, nlo, nhi)
+                        && (!guarded || variant_continuation(in c, f, pc, g, in facts))
                 }
-                for j in 0..results.len() {
-                    let e = at(in results, j);
-                    put_fact(inout facts, fact_key(e), fact_kind(e));
-                }
-                entails(in facts, in c.ann, nlo, nhi)
             } else if r.tag == LIR_RETURN {
                 let facts = facts_of(in c.ann, lo, hi);
-                entails(in facts, in c.post, plo, phi)
+                entails(in facts, in c.post, plo, phi) && variant_return(in c, f, pc, in facts)
+            } else if guarded {
+                variant_check_node(in labels, in c, f, pc, in r)
             } else {
                 lean_check_node(in labels, in c, f, pc, in r)
             };
@@ -1281,6 +1868,13 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
                 return false;
             }
         }
+        let last_pc = wrapping_sub(rows, 1);
+        let last = row_of(in p, f, last_pc).tag;
+        if last != LIR_RETURN && last != LIR_TRAP && last != LIR_JUMP {
+            reject(inout r#out, in p, f, last_pc);
+            puts(inout r#out, "fallthrough leaves the function body");
+            return false;
+        }
     }
     true
 }
@@ -1288,25 +1882,31 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
 // ---------------------------------------------------------------------------
 // The generator (untrusted: everything it produces is validated).
 //
-// A state is a facts map and the origins of its large constants. `Summ`
-// holds one optional state per row or per function.
+// A state holds ranges, the origins of large constants and, during guarded
+// discovery, guarded facts. `Summ` stores an optional state per row or per
+// function.
 
 struct Summ {
     f: ChunkSeq[ChunkSeq[u64]],
     o: ChunkSeq[ChunkSeq[u64]],
+    v: ChunkSeq[ChunkSeq[VariantFact]],
     h: ChunkSeq[bool]
 }
 
-fn summ_new(n: u64) -> Summ {
+fn summ_new(n: u64, discover: bool) -> Summ {
     let mut f = ChunkSeq::new[ChunkSeq[u64]]();
     let mut o = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut v = ChunkSeq::new[ChunkSeq[VariantFact]]();
     let mut h = ChunkSeq::new[bool]();
     for i in 0..n {
         f.push(ChunkSeq::new[u64]());
         o.push(ChunkSeq::new[u64]());
+        if discover {
+            v.push(ChunkSeq::new[VariantFact]());
+        }
         h.push(false);
     }
-    Summ { f: f, o: o, h: h }
+    Summ { f: f, o: o, v: v, h: h }
 }
 
 fn summ_facts(in s: Summ, i: u64) -> ChunkSeq[u64] {
@@ -1321,6 +1921,196 @@ fn summ_origins(in s: Summ, i: u64) -> ChunkSeq[u64] {
         Option::Some(x) => copy_of(in x),
         Option::None => ChunkSeq::new[u64](),
     }
+}
+
+fn summ_variants(in s: Summ, i: u64) -> ChunkSeq[VariantFact] {
+    let mut facts = ChunkSeq::new[VariantFact]();
+    match s.v.try_get(i) {
+        Option::Some(found) => facts.extend(in found.as_slice()),
+        Option::None => {}
+    };
+    facts
+}
+
+fn same_variant(a: VariantFact, b: VariantFact) -> bool {
+    a.form == b.form
+        && a.tag == b.tag
+        && a.other == b.other
+        && a.word == b.word
+        && a.negative == b.negative
+        && a.kind == b.kind
+}
+
+fn variant_present(in facts: Slice[VariantFact], fact: VariantFact) -> bool {
+    for i in 0..facts.len() {
+        match facts.try_get(i) {
+            Option::Some(other) => {
+                if same_variant(fact, other) {
+                    return true;
+                }
+            }
+            Option::None => {}
+        };
+    }
+    false
+}
+
+fn variant_rank(kind: u8) -> u64 {
+    if kind == K_BOOL {
+        0
+    } else {
+        wrapping_add(widen_u64(kind), 1)
+    }
+}
+
+fn guard_before(a: VariantFact, b: VariantFact) -> bool {
+    if a.tag != b.tag {
+        return a.tag < b.tag;
+    }
+    if a.negative != b.negative {
+        return a.negative;
+    }
+    if a.word != b.word {
+        return a.word < b.word;
+    }
+    if a.other != b.other {
+        return a.other < b.other;
+    }
+    variant_rank(a.kind) < variant_rank(b.kind)
+}
+
+fn insert_guard(inout guards: ChunkSeq[VariantFact], guard: VariantFact) {
+    let mut i = guards.len();
+    guards.push(guard);
+    loop {
+        if i == 0 {
+            break;
+        }
+        let prior = wrapping_sub(i, 1);
+        match guards.try_get(prior) {
+            Option::Some(fact) => {
+                if !guard_before(guard, fact) {
+                    break;
+                }
+                let _ = guards.try_set(i, fact);
+                i = prior;
+            }
+            Option::None => break
+        };
+    }
+    let _ = guards.try_set(i, guard);
+}
+
+fn collect_guards(
+    in own: ChunkSeq[u64],
+    in own_variants: Slice[VariantFact],
+    in other: ChunkSeq[u64],
+    in other_variants: Slice[VariantFact],
+    in joined: ChunkSeq[u64],
+    inout guards: ChunkSeq[VariantFact]
+) {
+    for i in 0..own_variants.len() {
+        let fact = match own_variants.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break
+        };
+        if fact.form == VARIANT_GUARD {
+            if variant_implies(in other, in other_variants, fact)
+                && !variant_present(in guards.as_slice(), fact)
+            {
+                insert_guard(inout guards, fact);
+            }
+        } else if fact.form == VARIANT_VALUE {
+            for j in 0..own.len() {
+                let entry = at(in own, j);
+                let payload = fact_key(entry);
+                let kind = fact_kind(entry);
+                if fact.tag != payload && !supports(in joined, payload, kind) {
+                    let guard = VariantFact {
+                        form: VARIANT_GUARD,
+                        tag: fact.tag,
+                        other: payload,
+                        word: fact.word,
+                        negative: fact.negative,
+                        kind: kind
+                    };
+                    if variant_implies(in other, in other_variants, guard)
+                        && !variant_present(in guards.as_slice(), guard)
+                    {
+                        insert_guard(inout guards, guard);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn join_variants(
+    in a: ChunkSeq[u64],
+    in av: Slice[VariantFact],
+    in b: ChunkSeq[u64],
+    in bv: Slice[VariantFact],
+    in joined: ChunkSeq[u64]
+) -> ChunkSeq[VariantFact] {
+    let mut result = ChunkSeq::new[VariantFact]();
+    collect_guards(in a, in av, in b, in bv, in joined, inout result);
+    collect_guards(in b, in bv, in a, in av, in joined, inout result);
+    for i in 0..av.len() {
+        match av.try_get(i) {
+            Option::Some(fact) => {
+                if fact.form != VARIANT_GUARD && variant_present(in bv, fact) {
+                    result.push(fact);
+                }
+            }
+            Option::None => {}
+        };
+    }
+    result
+}
+
+fn return_guards(in summary: Summ, f: u64) -> ChunkSeq[VariantFact] {
+    let facts = summ_facts(in summary, f);
+    let variants = summ_variants(in summary, f);
+    let none = ChunkSeq::new[u64]();
+    let mut guards = ChunkSeq::new[VariantFact]();
+    collect_guards(
+        in facts,
+        in variants.as_slice(),
+        in facts,
+        in variants.as_slice(),
+        in none,
+        inout guards
+    );
+    guards
+}
+
+fn same_variants(in a: ChunkSeq[VariantFact], in b: ChunkSeq[VariantFact]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        match a.try_get(i) {
+            Option::Some(left) => match b.try_get(i) {
+                Option::Some(right) => {
+                    if !same_variant(left, right) {
+                        return false;
+                    }
+                }
+                Option::None => return false
+            },
+            Option::None => return false
+        };
+    }
+    true
+}
+
+fn store_variants(inout s: Summ, i: u64, sink variants: ChunkSeq[VariantFact]) {
+    match s.v.try_get_mut(i) {
+        Option::Some(slot) => {
+            let _ = replace(inout slot, sink variants);
+        }
+        Option::None => {}
+    };
 }
 
 // The first origin pair (as a pair index) whose location is not below
@@ -1576,10 +2366,21 @@ fn join_origins(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> ChunkSeq[u64] {
 }
 
 // `join_into`: whether slot `i` of `s` changed.
-fn join_into(inout s: Summ, i: u64, in nf: ChunkSeq[u64], in no: ChunkSeq[u64]) -> bool {
+fn join_into(
+    inout s: Summ,
+    i: u64,
+    in nf: ChunkSeq[u64],
+    in no: ChunkSeq[u64],
+    in nv: ChunkSeq[VariantFact]
+) -> bool {
     if !at_bool(in s.h, i) {
         set_seq(inout s.f, i, copy_of(in nf));
         set_seq(inout s.o, i, copy_of(in no));
+        if s.v.len() != 0 {
+            let mut copied = ChunkSeq::new[VariantFact]();
+            copied.extend(in nv.as_slice());
+            store_variants(inout s, i, sink copied);
+        }
         let ok = s.h.try_set(i, true);
         return true;
     }
@@ -1599,7 +2400,17 @@ fn join_into(inout s: Summ, i: u64, in nf: ChunkSeq[u64], in no: ChunkSeq[u64]) 
         Option::Some(old) => seq_eq(in old, in jo),
         Option::None => true,
     };
-    if same_f && same_o {
+    let mut same_v = true;
+    if s.v.len() != 0 {
+        let old_f = summ_facts(in s, i);
+        let old_v = summ_variants(in s, i);
+        let jv = join_variants(in old_f, in old_v.as_slice(), in nf, in nv.as_slice(), in jf);
+        same_v = same_variants(in jv, in old_v);
+        if !same_v {
+            store_variants(inout s, i, sink jv);
+        }
+    }
+    if same_f && same_o && same_v {
         return false;
     }
     set_seq(inout s.f, i, sink jf);
@@ -1627,7 +2438,7 @@ fn live_locations(
             set_insert(inout ins, loc(L_IN, r.f2));
         } else if r.tag == LIR_STORE_IN {
             set_insert(inout ins, loc(L_IN, r.f1));
-        } else if r.tag == LIR_LOAD_OUT {
+        } else if r.tag == LIR_LOAD_OUT || r.tag == LIR_READ_OUT {
             set_insert(inout outs, loc(L_OUT, r.f2));
         } else if r.tag == LIR_STORE_OUT {
             set_insert(inout outs, loc(L_OUT, r.f1));
@@ -1777,6 +2588,90 @@ fn live_locations(
     }
 }
 
+fn rename_variants(
+    in values: ChunkSeq[VariantFact],
+    from: u8,
+    to: u8,
+    guards_only: bool,
+    in written: ChunkSeq[u64],
+    restrict: bool
+) -> ChunkSeq[VariantFact] {
+    let mut moved = ChunkSeq::new[VariantFact]();
+    for i in 0..values.len() {
+        let fact = match values.try_get(i) {
+            Option::Some(fact) => fact,
+            Option::None => break
+        };
+        if loc_tag(fact.tag) != from || (restrict && !set_contains(in written, fact.tag)) {
+            continue;
+        }
+        if fact.form == VARIANT_GUARD {
+            if loc_tag(fact.other) == from && (!restrict || set_contains(in written, fact.other)) {
+                moved.push(VariantFact {
+                    form: fact.form,
+                    tag: loc(to, fact.tag & LOW32),
+                    other: loc(to, fact.other & LOW32),
+                    word: fact.word,
+                    negative: fact.negative,
+                    kind: fact.kind
+                });
+            }
+        } else if !guards_only && fact.form == VARIANT_VALUE {
+            moved.push(VariantFact {
+                form: fact.form,
+                tag: loc(to, fact.tag & LOW32),
+                other: fact.other,
+                word: fact.word,
+                negative: fact.negative,
+                kind: fact.kind
+            });
+        }
+    }
+    moved
+}
+
+fn refine_variant_branch(
+    in plan: Cert,
+    f: u64,
+    pc: u64,
+    condition: u64,
+    inout fall: ChunkSeq[u64],
+    inout zero: ChunkSeq[u64]
+) {
+    let (lo, hi) = variant_bounds(in plan, f, pc);
+    if lo == hi {
+        return;
+    }
+    let all = plan.variants.as_slice();
+    let mut active = ChunkSeq::new[u64]();
+    let mut taken = ChunkSeq::new[u64]();
+    for i in lo..hi {
+        match plan.variants.try_get(i) {
+            Option::Some(fact) => {
+                if fact.form == VARIANT_TEST && fact.other == condition {
+                    variant_payloads(
+                        in all[lo..hi],
+                        fact.tag,
+                        fact.word,
+                        fact.negative,
+                        inout active
+                    );
+                }
+            }
+            Option::None => {}
+        };
+    }
+    variant_payloads(in all[lo..hi], condition, 0, false, inout taken);
+    for i in 0..active.len() {
+        let fact = at(in active, i);
+        put_fact(inout fall, fact_key(fact), fact_kind(fact));
+    }
+    for i in 0..taken.len() {
+        let fact = at(in taken, i);
+        put_fact(inout zero, fact_key(fact), fact_kind(fact));
+    }
+}
+
 struct Gen {
     labels: FlatTable[u64, u64],
     entries: FlatTable[u64, u64],
@@ -1786,7 +2681,8 @@ struct Gen {
     pre: Summ,
     post: Summ,
     flips: ChunkSeq[u64],
-    signed: ChunkSeq[u64]
+    signed: ChunkSeq[u64],
+    discover: bool
 }
 
 // Pass a successor state on to row `target` (`s.retain(live)`, then
@@ -1800,7 +2696,8 @@ fn succ(
     n: u64,
     target: u64,
     inout sf: ChunkSeq[u64],
-    inout so: ChunkSeq[u64]
+    inout so: ChunkSeq[u64],
+    in sv: ChunkSeq[VariantFact]
 ) {
     if target >= n {
         return;
@@ -1809,15 +2706,21 @@ fn succ(
         Option::Some(l) => retain_set(inout sf, inout so, in l),
         Option::None => {}
     }
-    if join_into(inout st, target, in sf, in so) && !at_bool(in queued, target) {
+    if join_into(inout st, target, in sf, in so, in sv) && !at_bool(in queued, target) {
         let ok = queued.try_set(target, true);
         work.push(target);
     }
 }
 
 // Write function `f`'s annotations from its row states.
-fn write_annotations(inout c: Cert, in st: Summ, n: u64) {
+fn write_annotations(inout c: Cert, in st: Summ, n: u64, discover: bool) {
     begin_function(inout c);
+    if discover {
+        if c.variant_at.len() == 0 {
+            c.variant_at.push(0);
+        }
+        c.variant_functions.push(n);
+    }
     for pc in 0..n {
         if at_bool(in st.h, pc) {
             match st.f.try_get(pc) {
@@ -1834,18 +2737,25 @@ fn write_annotations(inout c: Cert, in st: Summ, n: u64) {
             }
         }
         end_annotation(inout c);
+        if discover {
+            match st.v.try_get(pc) {
+                Option::Some(found) => c.variants.extend(in found.as_slice()),
+                Option::None => {}
+            };
+            c.variant_at.push(c.variants.len());
+        }
     }
 }
 
 // Analyse function `f` under the current summaries, writing the state
 // before each row as its annotation; whether a summary changed.
-fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
+fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64, in plan: Cert) -> bool {
     let base = first_row(in p, f);
     let n = row_count(in p, f);
-    let mut st = summ_new(n);
+    let mut st = summ_new(n, g.discover);
     let mut changed = false;
     if !at_bool(in g.pre.h, f) || n == 0 {
-        write_annotations(inout cert, in st, n);
+        write_annotations(inout cert, in st, n, g.discover);
         return false;
     }
     let mut written = ChunkSeq::new[u64]();
@@ -1861,7 +2771,10 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
         Option::Some(l) => retain_set(inout pf, inout po, in l),
         Option::None => {}
     }
-    let _ = join_into(inout st, 0, in pf, in po);
+    let none = ChunkSeq::new[u64]();
+    let pre_variants = summ_variants(in g.pre, f);
+    let entry_guards = rename_variants(in pre_variants, L_IN, L_IN, true, in none, false);
+    let _ = join_into(inout st, 0, in pf, in po, in entry_guards);
     let mut work = ChunkSeq::new[u64]();
     work.push(0);
     let mut queued = ChunkSeq::new[bool]();
@@ -1880,6 +2793,7 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
             let ok = queued.try_set(pc, false);
             let mut sf = summ_facts(in st, pc);
             let mut so = summ_origins(in st, pc);
+            let mut sv = summ_variants(in st, pc);
             let r = row_at(in p, wrapping_add(base, pc));
             for w in 0..2 {
                 let e = required(in r, w);
@@ -1910,13 +2824,28 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                             n,
                             target,
                             inout cf,
-                            inout co
+                            inout co,
+                            in sv
                         );
                     }
                 }
             }
             let next = wrapping_add(pc, 1);
             let t = r.tag;
+            if g.discover
+                && t != LIR_JUMP
+                && t != LIR_BRANCH_ZERO
+                && t != LIR_LABEL
+                && t != LIR_ENTER
+                && t != LIR_CALL
+                && t != LIR_RETURN
+                && t != LIR_TRAP
+            {
+                let neg = t == LIR_CONST
+                    && r.f2 >= TWO_63
+                    && set_contains(in g.signed, (f << 32) | pc);
+                sv = variant_transfer(in sv.as_slice(), in r, neg);
+            }
             if t == LIR_JUMP {
                 let target = label_row(in g.labels, f, r.f1);
                 if target != MISSING {
@@ -1929,7 +2858,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                         n,
                         target,
                         inout sf,
-                        inout so
+                        inout so,
+                        in sv
                     );
                 }
             } else if t == LIR_BRANCH_ZERO {
@@ -1937,6 +2867,16 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                 if target != MISSING {
                     let mut cf = copy_of(in sf);
                     let mut co = copy_of(in so);
+                    if target != next {
+                        refine_variant_branch(
+                            in plan,
+                            f,
+                            pc,
+                            loc(L_SLOT, r.f1),
+                            inout sf,
+                            inout cf
+                        );
+                    }
                     succ(
                         inout st,
                         inout queued,
@@ -1946,7 +2886,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                         n,
                         target,
                         inout cf,
-                        inout co
+                        inout co,
+                        in sv
                     );
                 }
                 succ(
@@ -1958,7 +2899,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             } else if t == LIR_TRAP {} else if t == LIR_RETURN {
                 if !seeded {
@@ -1968,12 +2910,14 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     let mut xo = ChunkSeq::new[u64]();
                     rename(in sf, in so, L_IN, L_IN, inout xf, inout xo);
                     retain_set(inout xf, inout xo, in written);
-                    if join_into(inout g.post, f, in xf, in xo) {
+                    let returned = rename_variants(in sv, L_IN, L_IN, false, in written, true);
+                    if join_into(inout g.post, f, in xf, in xo, in returned) {
                         changed = true;
                     }
                 }
             } else if t == LIR_ENTER {
                 retain_tag(inout sf, inout so, 0);
+                sv = rename_variants(in sv, L_IN, L_IN, true, in none, false);
                 succ(
                     inout st,
                     inout queued,
@@ -1983,7 +2927,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             } else if t == LIR_CALL {
                 match g.entries.get(r.f1) {
@@ -1992,7 +2937,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                             let mut af = ChunkSeq::new[u64]();
                             let mut ao = ChunkSeq::new[u64]();
                             rename(in sf, in so, L_OUT, L_IN, inout af, inout ao);
-                            if join_into(inout g.pre, callee, in af, in ao) {
+                            let args = rename_variants(in sv, L_OUT, L_IN, false, in none, false);
+                            if join_into(inout g.pre, callee, in af, in ao, in args) {
                                 changed = true;
                             }
                         }
@@ -2012,6 +2958,15 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                                 so.clear();
                                 so.extend(in joined.as_slice());
                             }
+                            let result_variants = return_guards(in g.post, callee);
+                            sv = rename_variants(
+                                in result_variants,
+                                L_IN,
+                                L_OUT,
+                                true,
+                                in none,
+                                false
+                            );
                             succ(
                                 inout st,
                                 inout queued,
@@ -2021,7 +2976,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                                 n,
                                 next,
                                 inout sf,
-                                inout so
+                                inout so,
+                                in sv
                             );
                         }
                     }
@@ -2055,7 +3011,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             } else if t == LIR_MOVE {
                 state_copy(inout sf, inout so, loc(L_SLOT, r.f1), loc(L_SLOT, r.f2));
@@ -2068,7 +3025,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             } else if t == LIR_STORE_OUT {
                 state_copy(inout sf, inout so, loc(L_OUT, r.f1), loc(L_SLOT, r.f2));
@@ -2081,7 +3039,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             } else if t == LIR_LOAD_OUT {
                 state_copy(inout sf, inout so, loc(L_SLOT, r.f1), loc(L_OUT, r.f2));
@@ -2094,7 +3053,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             } else if t == LIR_LOAD_IN {
                 state_copy(inout sf, inout so, loc(L_SLOT, r.f1), loc(L_IN, r.f2));
@@ -2107,7 +3067,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             } else if t == LIR_STORE_IN {
                 state_copy(inout sf, inout so, loc(L_IN, r.f1), loc(L_SLOT, r.f2));
@@ -2120,7 +3081,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             } else {
                 transfer(inout sf, in r);
@@ -2138,7 +3100,8 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
                     n,
                     next,
                     inout sf,
-                    inout so
+                    inout so,
+                    in sv
                 );
             }
         }
@@ -2154,17 +3117,24 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64) -> bool {
         seeded = true;
         let none_f = ChunkSeq::new[u64]();
         let none_o = ChunkSeq::new[u64]();
-        let _ = join_into(inout st, first, in none_f, in none_o);
+        let none_v = ChunkSeq::new[VariantFact]();
+        let _ = join_into(inout st, first, in none_f, in none_o, in none_v);
         let ok = queued.try_set(first, true);
         work.push(first);
     }
-    write_annotations(inout cert, in st, n);
+    write_annotations(inout cert, in st, n, g.discover);
     changed
 }
 
 // `generate`: a certificate for `p` (function 0 is the program entry).
 // Rows the analysis never reaches get empty annotations.
 fn generate(in p: Prog) -> Cert {
+    let no_plan = cert_new();
+    generate_mode(in p, false, in no_plan)
+}
+
+fn generate_mode(in p: Prog, guarded: bool, in plan: Cert) -> Cert {
+    let discover = guarded && plan.variant_functions.len() == 0;
     let n = nfun(in p);
     let mut entries: FlatTable[u64, u64] = flat_table_new[u64, u64]();
     for f in 0..n {
@@ -2178,8 +3148,10 @@ fn generate(in p: Prog) -> Cert {
     let mut c2 = ChunkSeq::new[u64]();
     caught_targets(in p, inout c1, inout c2);
     let mut live = ChunkSeq::new[ChunkSeq[u64]]();
-    for f in 0..n {
-        live_locations(in p, f, in labels, in c1, in c2, inout live);
+    if !guarded {
+        for f in 0..n {
+            live_locations(in p, f, in labels, in c1, in c2, inout live);
+        }
     }
     let mut g = Gen {
         labels: labels,
@@ -2187,26 +3159,28 @@ fn generate(in p: Prog) -> Cert {
         c1: c1,
         c2: c2,
         live: live,
-        pre: summ_new(n),
-        post: summ_new(n),
+        pre: summ_new(n, discover),
+        post: summ_new(n, discover),
         flips: ChunkSeq::new[u64](),
-        signed: ChunkSeq::new[u64]()
+        signed: ChunkSeq::new[u64](),
+        discover: discover
     };
     let mut cert = cert_new();
     loop {
-        g.pre = summ_new(n);
-        g.post = summ_new(n);
+        g.pre = summ_new(n, discover);
+        g.post = summ_new(n, discover);
         if n > 0 {
             let none_f = ChunkSeq::new[u64]();
             let none_o = ChunkSeq::new[u64]();
-            let _ = join_into(inout g.pre, 0, in none_f, in none_o);
+            let none_v = ChunkSeq::new[VariantFact]();
+            let _ = join_into(inout g.pre, 0, in none_f, in none_o, in none_v);
         }
         loop {
             let mut changed = false;
             cert_clear(inout cert);
             g.flips.clear();
             for f in 0..n {
-                if analyse(in p, inout g, inout cert, f) {
+                if analyse(in p, inout g, inout cert, f, in plan) {
                     changed = true;
                 }
             }
@@ -2227,6 +3201,9 @@ fn generate(in p: Prog) -> Cert {
         set_union_into(inout g.signed, in flips);
     }
     finish_cert(inout cert);
+    if discover {
+        cert.variant_post_at.push(0);
+    }
     for f in 0..n {
         if at_bool(in g.post.h, f) {
             match g.post.f.try_get(f) {
@@ -2235,6 +3212,11 @@ fn generate(in p: Prog) -> Cert {
             }
         }
         cert.post_at.push(cert.post.len());
+        if discover {
+            let guards = return_guards(in g.post, f);
+            cert.variant_post.extend(in guards.as_slice());
+            cert.variant_post_at.push(cert.variant_post.len());
+        }
         for i in 0..g.signed.len() {
             let id = at(in g.signed, i);
             if (id >> 32) == f {
@@ -2248,6 +3230,18 @@ fn generate(in p: Prog) -> Cert {
         cert.signed_at.push(cert.signed.len());
     }
     cert
+}
+
+fn generate_guarded(in p: Prog) -> Cert {
+    let empty = cert_new();
+    let discovery = generate_mode(in p, true, in empty);
+    let mut refined = generate_mode(in p, true, in discovery);
+    refined.variant_functions.extend(in discovery.variant_functions.as_slice());
+    refined.variant_at.extend(in discovery.variant_at.as_slice());
+    refined.variants.extend(in discovery.variants.as_slice());
+    refined.variant_post_at.extend(in discovery.variant_post_at.as_slice());
+    refined.variant_post.extend(in discovery.variant_post.as_slice());
+    refined
 }
 
 // `widen`: a comparison at the widest kind of the same signedness.
@@ -2357,6 +3351,95 @@ fn read_cert(in b: Slice[u8], inout pos: u64) -> Cert {
     c
 }
 
+const VARIANT_FACT_WORDS: u64 = 6;
+const CERT_WORD_BYTES: u64 = 8;
+
+fn read_variant_state(
+    in b: Slice[u8],
+    inout pos: u64,
+    end: u64,
+    inout output: ChunkSeq[VariantFact]
+) -> bool {
+    if pos >= end {
+        return false;
+    }
+    let facts = word_at(in b, pos);
+    pos = wrapping_add(pos, 1);
+    if facts > wrapping_sub(end, pos) / VARIANT_FACT_WORDS {
+        return false;
+    }
+    for i in 0..facts {
+        let form = word_at(in b, pos);
+        let tag = word_at(in b, wrapping_add(pos, 1));
+        let other = word_at(in b, wrapping_add(pos, 2));
+        let word = word_at(in b, wrapping_add(pos, 3));
+        let negative = word_at(in b, wrapping_add(pos, 4));
+        let kind = word_at(in b, wrapping_add(pos, 5));
+        pos = wrapping_add(pos, VARIANT_FACT_WORDS);
+        if form > widen_u64(VARIANT_TEST)
+            || negative > 1
+            || tag > loc(L_IN, LOW32)
+            || other > loc(L_IN, LOW32)
+            || (form == widen_u64(VARIANT_TEST) && loc_tag(other) != L_SLOT)
+            || (form == widen_u64(VARIANT_VALUE) && other != 0)
+            || (form == widen_u64(VARIANT_GUARD) && kind > widen_u64(K_F64))
+            || (form != widen_u64(VARIANT_GUARD) && kind != 0)
+        {
+            return false;
+        }
+        output.push(VariantFact {
+            form: wrapping_u8(form),
+            tag: tag,
+            other: other,
+            word: word,
+            negative: negative == 1,
+            kind: wrapping_u8(kind)
+        });
+    }
+    true
+}
+
+// An optional suffix has one state count per function, followed by the
+// states and a guarded exit summary for that function. Zero states selects
+// range-only checking of ordinary rows.
+// Each state is a count and fixed-width facts in VariantFact field order.
+fn read_variants(in b: Slice[u8], inout pos: u64, inout c: Cert) -> bool {
+    let end = b.len() / CERT_WORD_BYTES;
+    if b.len() % CERT_WORD_BYTES != 0 || pos > end {
+        return false;
+    }
+    if pos == end {
+        return true;
+    }
+    c.variant_at.push(0);
+    c.variant_post_at.push(0);
+    for f in 0..cert_functions(in c) {
+        if pos >= end {
+            return false;
+        }
+        let count = word_at(in b, pos);
+        pos = wrapping_add(pos, 1);
+        let rows = annotation_count(in c, f);
+        if count > rows {
+            return false;
+        }
+        c.variant_functions.push(count);
+        for pc in 0..rows {
+            if pc < count {
+                if !read_variant_state(in b, inout pos, end, inout c.variants) {
+                    return false;
+                }
+            }
+            c.variant_at.push(c.variants.len());
+        }
+        if !read_variant_state(in b, inout pos, end, inout c.variant_post) {
+            return false;
+        }
+        c.variant_post_at.push(c.variant_post.len());
+    }
+    pos == end
+}
+
 fn put_facts(inout r#out: ChunkSeq[u8], in list: ChunkSeq[u64], lo: u64, hi: u64) {
     let mut i = lo;
     loop {
@@ -2372,6 +3455,32 @@ fn put_facts(inout r#out: ChunkSeq[u8], in list: ChunkSeq[u64], lo: u64, hi: u64
         r#out.push(46);
         put_decimal(inout r#out, widen_u64(fact_kind(e)));
         i = wrapping_add(i, 1);
+    }
+}
+
+fn put_variant_word(inout r#out: ChunkSeq[u8], word: u64) {
+    r#out.push(32);
+    put_decimal(inout r#out, word);
+}
+
+fn put_variant_words(inout r#out: ChunkSeq[u8], in facts: ChunkSeq[VariantFact], lo: u64, hi: u64) {
+    put_variant_word(inout r#out, wrapping_sub(hi, lo));
+    for form in 0..wrapping_add(widen_u64(VARIANT_TEST), 1) {
+        for i in lo..hi {
+            match facts.try_get(i) {
+                Option::Some(fact) => {
+                    if widen_u64(fact.form) == form {
+                        put_variant_word(inout r#out, form);
+                        put_variant_word(inout r#out, fact.tag);
+                        put_variant_word(inout r#out, fact.other);
+                        put_variant_word(inout r#out, fact.word);
+                        put_variant_word(inout r#out, if fact.negative { 1 } else { 0 });
+                        put_variant_word(inout r#out, widen_u64(fact.kind));
+                    }
+                }
+                Option::None => {}
+            };
+        }
     }
 }
 
@@ -2410,6 +3519,58 @@ fn put_cert(inout r#out: ChunkSeq[u8], in c: Cert) {
         }
         r#out.push(10);
     }
+    if c.variant_functions.len() != 0 {
+        // The decimal words use the same order as the guarded input suffix.
+        puts(inout r#out, "guarded:");
+        for f in 0..cert_functions(in c) {
+            let count = at(in c.variant_functions, f);
+            put_variant_word(inout r#out, count);
+            for pc in 0..count {
+                let (lo, hi) = variant_bounds(in c, f, pc);
+                put_variant_words(inout r#out, in c.variants, lo, hi);
+            }
+            put_variant_words(
+                inout r#out,
+                in c.variant_post,
+                at(in c.variant_post_at, f),
+                at(in c.variant_post_at, wrapping_add(f, 1))
+            );
+        }
+        r#out.push(10);
+    }
+}
+
+fn generated_certificate(in p: Prog, inout why: ChunkSeq[u8]) -> Option[Cert] {
+    let c = generate(in p);
+    if validate(in p, in c, inout why) {
+        return Option::Some(c);
+    }
+    for i in 0..p.rows.len() {
+        if row_at(in p, i).tag == LIR_BRANCH_ZERO {
+            let guarded = generate_guarded(in p);
+            let mut guarded_why = ChunkSeq::new[u8]();
+            if validate(in p, in guarded, inout guarded_why) {
+                return Option::Some(guarded);
+            }
+            break;
+        }
+    }
+    Option::None
+}
+
+fn certify_program(in p: Prog, inout r#out: ChunkSeq[u8]) -> bool {
+    let mut why = ChunkSeq::new[u8]();
+    match generated_certificate(in p, inout why) {
+        Option::Some(c) => {
+            put_cert(inout r#out, in c);
+            true
+        }
+        Option::None => {
+            r#out.extend(in why.as_slice());
+            r#out.push(10);
+            false
+        }
+    }
 }
 
 // `check` (widen, generate, validate): the certificate as `put_cert`
@@ -2417,7 +3578,13 @@ fn put_cert(inout r#out: ChunkSeq[u8], in c: Cert) {
 pub fn check_input(in b: Slice[u8], inout r#out: ChunkSeq[u8]) {
     let mut pos: u64 = 0;
     let p = read_program(in b, inout pos, true);
-    let c = generate(in p);
+    let _ = certify_program(in p, inout r#out);
+}
+
+pub fn check_guarded_input(in b: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let mut pos: u64 = 0;
+    let p = read_program(in b, inout pos, true);
+    let c = generate_guarded(in p);
     let mut why = ChunkSeq::new[u8]();
     if validate(in p, in c, inout why) {
         put_cert(inout r#out, in c);
@@ -2445,23 +3612,19 @@ pub fn certify(in lo: Lowered, inout r#out: ChunkSeq[u8]) -> bool {
     p.starts.extend(in lo.starts.as_slice());
     p.names.extend(in lo.names.as_slice());
     p.name_at.extend(in lo.name_at.as_slice());
-    let c = generate(in p);
-    let mut why = ChunkSeq::new[u8]();
-    if validate(in p, in c, inout why) {
-        put_cert(inout r#out, in c);
-        true
-    } else {
-        r#out.extend(in why.as_slice());
-        r#out.push(10);
-        false
-    }
+    certify_program(in p, inout r#out)
 }
 
 // `validate` of a given certificate: `ok` or the rejection, and a newline.
 pub fn validate_input(in b: Slice[u8], inout r#out: ChunkSeq[u8]) {
     let mut pos: u64 = 0;
     let p = read_program(in b, inout pos, false);
-    let c = read_cert(in b, inout pos);
+    let mut c = read_cert(in b, inout pos);
+    if !read_variants(in b, inout pos, inout c) {
+        reject(inout r#out, in p, 0, 0);
+        puts(inout r#out, "malformed guarded certificate\n");
+        return;
+    }
     let mut why = ChunkSeq::new[u8]();
     if validate(in p, in c, inout why) {
         puts(inout r#out, "ok");

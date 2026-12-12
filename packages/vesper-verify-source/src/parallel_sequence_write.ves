@@ -1,0 +1,215 @@
+// A straight-line update at a shared index across disjoint inout sequences.
+use self::boolean_contract::{Parser, Report, erase_span, kind, spells, take_word, unlocated, words};
+use self::generic_slice_write::{WriteClaim, has, ident, placed, post, same, update_obligation};
+use self::pact_contract::symbol;
+use self::replay::Capture;
+use self::sequence_store::Operation;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, VERIFIED};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_eof, k_lower, k_r_brace, k_upper};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
+
+fn store_element(inout p: Parser, in src: Slice[u8], generic: Option[u32]) -> Option[u32] {
+    if spells(in p, in src, in "bool")
+        || spells(in p, in src, in "u8")
+        || spells(in p, in src, in "u16")
+        || spells(in p, in src, in "u32")
+        || spells(in p, in src, in "u64")
+    {
+        return symbol(inout p, k_lower());
+    }
+    let ty = symbol(inout p, k_upper())?;
+    if generic == Option::Some(ty) {
+        Option::Some(ty)
+    } else {
+        Option::None
+    }
+}
+
+pub copy struct StoreParam {
+    pub name: u32,
+    pub element: u32
+}
+
+copy struct StorePost {
+    claim: WriteClaim,
+    start: u64,
+    end: u64
+}
+
+// Every root has its own length, old view, and update goal. The shared index
+// is in bounds for each root, and the inout parameters give disjoint borrows.
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    first: StoreParam,
+    generic: Option[u32],
+    selected: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let mut roots = ChunkSeq::new[StoreParam]();
+    let mut names = ChunkSeq::new[u32]();
+    roots.push(first);
+    names.push(first.name);
+    while take_word(inout p, in src, in "inout") {
+        let name = ident(inout p, in src)?;
+        if has(in names, name)
+            || !take_word(inout p, in src, in ":")
+            || (!take_word(inout p, in src, in "Slice")
+                && !take_word(inout p, in src, in "ChunkSeq"))
+            || !take_word(inout p, in src, in "[")
+        {
+            return Option::None;
+        }
+        let element = store_element(inout p, in src, generic)?;
+        if !words(inout p, in src, in "] ,") {
+            return Option::None;
+        }
+        roots.push(StoreParam { name: name, element: element });
+        names.push(name);
+    }
+    let index = ident(inout p, in src)?;
+    if has(in names, index) || !words(inout p, in src, in ": u64") {
+        return Option::None;
+    }
+    names.push(index);
+    let mut args = ChunkSeq::new[StoreParam]();
+    while take_word(inout p, in src, in ",") {
+        let name = ident(inout p, in src)?;
+        if has(in names, name) || !take_word(inout p, in src, in ":") {
+            return Option::None;
+        }
+        let element = store_element(inout p, in src, generic)?;
+        args.push(StoreParam { name: name, element: element });
+        names.push(name);
+    }
+    if !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    for root in roots {
+        if !take_word(inout p, in src, in "requires")
+            || !same(inout p, in src, index)
+            || !take_word(inout p, in src, in "<")
+            || !same(inout p, in src, root.name)
+            || !words(inout p, in src, in ". len ( )")
+        {
+            return Option::None;
+        }
+    }
+    let indices = ChunkSeq::new[u32]();
+    let mut posts = ChunkSeq::new[StorePost]();
+    for root in roots {
+        let clause = w32(in p.tokens.start, p.pos);
+        if !take_word(inout p, in src, in "ensures") {
+            return Option::None;
+        }
+        let typed = arguments_of_type(in args, root.element);
+        let claim = post(
+            inout p,
+            in src,
+            root.name,
+            Option::None,
+            index,
+            generic == Option::Some(root.element),
+            false,
+            in typed,
+            in indices
+        )?;
+        posts.push(StorePost { claim: claim, start: clause, end: p.last_end });
+    }
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut stores = ChunkSeq::new[Operation]();
+    while kind(in p) != k_r_brace() {
+        let owner = placed(inout p, in src)?;
+        let mut element: Option[u32] = Option::None;
+        for root in roots {
+            if root.name == owner.sym {
+                element = Option::Some(root.element);
+            }
+        }
+        let typed = arguments_of_type(in args, element?);
+        if !words(inout p, in src, in ". try_set (") {
+            return Option::None;
+        }
+        let at = placed(inout p, in src)?;
+        if at.sym != index || !take_word(inout p, in src, in ",") {
+            return Option::None;
+        }
+        let value = placed(inout p, in src)?;
+        if !has(in typed, value.sym) || !words(inout p, in src, in ") ;") {
+            return Option::None;
+        }
+        stores.push(Operation::Write(owner, at, value));
+    }
+    if !take_word(inout p, in src, in "}") || kind(in p) != k_eof() {
+        return Option::None;
+    }
+    if !selected {
+        return Option::Some(unlocated(INVALID));
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut decline = 0u64;
+    let l = lowered_from_source(in executable.as_str(), inout decline)?;
+    if !self::sequence_store::agree(in l, in src, in stores) {
+        return Option::Some(unlocated(INVALID));
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(posts.len());
+        return Option::Some(unlocated(@vesper/coma::contract::UNKNOWN));
+    }
+    if receipts.enabled {
+        let mut ir = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout ir);
+        bind_program(inout receipts, in ir.as_slice());
+    }
+    for i in 0..posts.len() {
+        let root = roots.try_get(i)?;
+        let goal = posts.try_get(i)?;
+        let (wanted, readback) = match goal.claim {
+            WriteClaim::Updated(wanted, readback) => (wanted, readback),
+            WriteClaim::Frame(_) => return Option::None,
+        };
+        let typed = arguments_of_type(in args, root.element);
+        let status = update_obligation(
+            in stores,
+            in typed,
+            root.name,
+            index,
+            wanted,
+            readback,
+            budget,
+            inout receipts
+        )
+            .unwrap_or(INVALID);
+        if status != VERIFIED {
+            return Option::Some(Report { status: status, start: goal.start, end: goal.end });
+        }
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}
+
+fn arguments_of_type(in args: ChunkSeq[StoreParam], element: u32) -> ChunkSeq[u32] {
+    let mut typed = ChunkSeq::new[u32]();
+    for arg in args {
+        if arg.element == element {
+            typed.push(arg.name);
+        }
+    }
+    typed
+}

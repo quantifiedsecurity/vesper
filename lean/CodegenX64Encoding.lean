@@ -165,15 +165,27 @@ def regOf (m : Nat) : Nat := m / 8 % 8
 def rmOf (m : Nat) : Nat := m % 8
 
 /-- `k` little-endian bytes of `n`. -/
-def le : Nat → Nat → List Nat
-  | 0, _ => []
-  | k + 1, n => n % 256 :: le k (n / 256)
+def le (bytes word : Nat) : List Nat :=
+  Nat.rec (motive := fun _ => Nat → List Nat) (fun _ => [])
+    (fun _ rest n => n % 256 :: rest (n / 256)) bytes word
 
 /-- Read a `k`-byte little-endian field. -/
-def rdLE : Nat → List Nat → Option (Nat × List Nat)
-  | 0, bs => some (0, bs)
-  | _ + 1, [] => none
-  | k + 1, b :: bs => (rdLE k bs).map fun (n, r) => (b + 256 * n, r)
+def rdLE (bytes : Nat) (input : List Nat) : Option (Nat × List Nat) :=
+  Nat.rec (motive := fun _ => List Nat → Option (Nat × List Nat)) (fun bs => some (0, bs))
+    (fun _ read bs => match bs with
+      | [] => none
+      | b :: rest => (read rest).map fun (n, r) => (b + 256 * n, r)) bytes input
+
+theorem le_zero (word : Nat) : le 0 word = [] := rfl
+
+theorem le_succ (bytes word : Nat) :
+    le (bytes + 1) word = word % 256 :: le bytes (word / 256) := rfl
+
+theorem rdLE_zero (input : List Nat) : rdLE 0 input = some (0, input) := rfl
+
+theorem rdLE_succ_cons (bytes byte : Nat) (rest : List Nat) :
+    rdLE (bytes + 1) (byte :: rest) =
+      (rdLE bytes rest).map (fun (word, left) => (byte + 256 * word, left)) := rfl
 
 /-- A register-direct ModRM byte (`mod = 11`): `(reg, r/m)`. -/
 def regModRM : List Nat → Option ((Nat × Nat) × List Nat)
@@ -382,10 +394,10 @@ instance (i : Inst) : Decidable i.Wf := by
 
 theorem le_lt (k n : Nat) : ∀ b ∈ le k n, b < 256 := by
   induction k generalizing n with
-  | zero => simp [le]
+  | zero => simp [le_zero]
   | succ k ih =>
     intro b hb
-    simp only [le, List.mem_cons] at hb
+    simp only [le_succ, List.mem_cons] at hb
     rcases hb with rfl | hb
     · omega
     · exact ih _ b hb
@@ -393,12 +405,12 @@ theorem le_lt (k n : Nat) : ∀ b ∈ le k n, b < 256 := by
 theorem rdLE_le (k n : Nat) (rest : List Nat) (h : n < 2 ^ (8 * k)) :
     rdLE k (le k n ++ rest) = some (n, rest) := by
   induction k generalizing n with
-  | zero => simp [le, rdLE]; omega
+  | zero => simp [le_zero, rdLE_zero]; omega
   | succ k ih =>
     have : n / 256 < 2 ^ (8 * k) := by
       rw [Nat.div_lt_iff_lt_mul (by decide)]
       rw [show 8 * (k + 1) = 8 * k + 8 by omega, Nat.pow_add] at h; omega
-    simp only [le, List.cons_append, rdLE, ih _ this, Option.map_some]
+    simp only [le_succ, List.cons_append, rdLE_succ_cons, ih _ this, Option.map_some]
     congr; omega
 
 theorem rr_fields (g m : Nat) (hg : g < 8) (hm : m < 8) :
@@ -599,18 +611,28 @@ theorem encode_ne_nil (i : Inst) : encode i ≠ [] := by
 
 /-- Decode a byte stream into instructions (at most `fuel` of them), with
 nothing left over. -/
-def decodeAll : Nat → List Nat → Option (List Inst)
-  | _, [] => some []
-  | 0, _ :: _ => none
-  | f + 1, bs@(_ :: _) =>
-    match decode bs with
-    | some (i, r) => (decodeAll f r).map (i :: ·)
-    | none => none
+def decodeAll (fuel : Nat) (input : List Nat) : Option (List Inst) :=
+  Nat.rec (motive := fun _ => List Nat → Option (List Inst))
+    (fun bs => if bs.isEmpty then some [] else none)
+    (fun _ decodeRest bs =>
+      if bs.isEmpty then some [] else
+        match decode bs with
+        | some (i, r) => (decodeRest r).map (i :: ·)
+        | none => none) fuel input
+
+@[simp] theorem decodeAll_nil (fuel : Nat) : decodeAll fuel [] = some [] := by
+  cases fuel <;> rfl
+
+theorem decodeAll_succ_cons (fuel byte : Nat) (rest : List Nat) :
+    decodeAll (fuel + 1) (byte :: rest) =
+      match decode (byte :: rest) with
+      | some (i, left) => (decodeAll fuel left).map (i :: ·)
+      | none => none := rfl
 
 theorem decodeAll_encodeAll (is : List Inst) (h : ∀ i ∈ is, i.Wf) (f : Nat)
     (hf : is.length ≤ f) : decodeAll f (is.flatMap encode) = some is := by
   induction is generalizing f with
-  | nil => cases f <;> simp [decodeAll]
+  | nil => simp
   | cons i is ih =>
     obtain ⟨f, rfl⟩ : ∃ g, f = g + 1 := ⟨f - 1, by simp at hf; omega⟩
     have hi := decode_encode i (h i (by simp)) (is.flatMap encode)
@@ -620,7 +642,7 @@ theorem decodeAll_encodeAll (is : List Inst) (h : ∀ i ∈ is, i.Wf) (f : Nat)
       | nil => exact absurd e (encode_ne_nil i)
       | cons b bs => exact ⟨b, bs, rfl⟩
     rw [hb] at hi
-    simp only [List.flatMap_cons, hb, List.cons_append, decodeAll]
+    simp only [List.flatMap_cons, hb, List.cons_append, decodeAll_succ_cons]
     simp only [List.cons_append] at hi
     rw [hi]; simp [tail]
 
@@ -797,13 +819,32 @@ def Item.at (p n : Nat) : Item → Inst
   | .ins i => i
   | .br k l => k.inst (rel32 ((if l < firstFree then 0 else (n : Int)) - ((p + k.size : Nat) : Int)))
 
-def place (n : Nat) : Nat → List Item → List Inst
-  | _, [] => []
-  | p, it :: rest => it.at p n :: place n (p + it.size) rest
+def place (n position : Nat) (items : List Item) : List Inst :=
+  items.foldr (fun item rest position => item.at position n :: rest (position + item.size)) (fun _ => []) position
+
+@[simp] theorem place_nil (n position : Nat) : place n position [] = [] := rfl
+
+@[simp] theorem place_cons (n position : Nat) (item : Item) (rest : List Item) :
+    place n position (item :: rest) = item.at position n :: place n (position + item.size) rest := rfl
 
 def size (items : List Item) : Nat := (items.map Item.size).sum
 
 def layout (items : List Item) : List Inst := place (size items) 0 items
+
+/-- Resolve the selected near call relative to the next instruction's address. -/
+theorem selected_call_at (win : Bool) (frame label : Nat) (pc target : Int)
+    (reachable : -2 ^ 31 ≤ target - (pc + 5) ∧ target - (pc + 5) < 2 ^ 31) :
+    let field := rel32 (target - (pc + 5))
+    let displacement : Int := if field < 2 ^ 31 then field else (field : Int) - 2 ^ 32
+    (select (.call label)).flatMap (emit win frame) = [.br .call label] ∧
+    decode (encode (.call field)) = some (.call field, []) ∧
+    pc + 5 + displacement = target := by
+  dsimp only
+  have fieldFits : rel32 (target - (pc + 5)) < 2 ^ 32 := by unfold rel32; omega
+  refine ⟨rfl, ?_, ?_⟩
+  · simpa only [List.append_nil] using decode_encode (.call _) fieldFits []
+  · unfold rel32
+    split <;> omega
 
 def Br.Ok : Br → Prop
   | .jcc cc => cc < 16
@@ -830,7 +871,7 @@ theorem place_wf (n : Nat) :
   | nil => intro _ _ i hi; cases hi
   | cons it rest ih =>
     intro p hok i hi
-    simp only [place, List.mem_cons] at hi
+    simp only [place_cons, List.mem_cons] at hi
     rcases hi with rfl | hi
     · have := hok it (by simp)
       cases it with
@@ -991,5 +1032,11 @@ def listing : String :=
 #print axioms Vesper.VerifiedCodegen.X64.prologue_ok
 #print axioms Vesper.VerifiedCodegen.X64.emit_ok
 #print axioms Vesper.VerifiedCodegen.X64.emit_decodes
+#print axioms Vesper.VerifiedCodegen.X64.selected_call_at
+#print axioms Vesper.VerifiedCodegen.X64.le_zero
+#print axioms Vesper.VerifiedCodegen.X64.le_succ
+#print axioms Vesper.VerifiedCodegen.X64.rdLE_zero
+#print axioms Vesper.VerifiedCodegen.X64.rdLE_succ_cons
+#print axioms Vesper.VerifiedCodegen.X64.decodeAll_succ_cons
 
 end Vesper.VerifiedCodegen.X64

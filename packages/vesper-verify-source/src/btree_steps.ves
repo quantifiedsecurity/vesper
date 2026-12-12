@@ -1,0 +1,749 @@
+// Premises of the fixed-width arena insertion rule. The three modules are
+// separate source inputs with their own private sentinel and total read.
+// Validate each local definition before coalescing them for type checking.
+// No user-supplied declaration can replace a helper with a summary.
+use self::boolean_contract::{Parser, advance, kind, take_word, words};
+use self::flat_index::body;
+use self::generic_slice_read::unsigned_literal;
+use @vesper/front::kinds::{k_eof, k_r_brace, k_l_brace};
+
+const KEY_WIDTH: u64 = 16;
+const PIVOT: u64 = 8;
+const AFFINE_TREE: Str = "impl [ K : mod copy + Ord , V : mod affine ] CacheBTree [ K , V ] {";
+const COPY_TREE: Str = "impl [ K : mod copy + Ord , V : mod copy ] CacheBTree [ K , V ]";
+const KEY_ARENAS: Str = "( inout keys : ChunkSeq [ K ] , inout ids : ChunkSeq [ u64 ] ,";
+const PARENT_ARENAS: Str = "( inout keys : ChunkSeq [ K ] , inout kids : ChunkSeq [ u64 ] ,";
+const LEAF_WRITE: Str = "( inout keys , inout ids ,";
+const BUFFER: Str = "inout keys , inout kids , in source_keys , in source_kids , key_base , child_base ,";
+const FIELDS: Str = "inout self . ikeys , inout self . ikids , inout self . icount ,";
+const PARENT_SLOT: Str = "in source_keys : Slice [ K ] , in source_kids : Slice [ u64 ] ,";
+const BRANCH_WIDTH: Str = "INTERNAL_KEY_WIDTH";
+
+fn dimension(inout p: Parser, in src: Slice[u8], in name: Str, size: u64) -> bool {
+    take_word(inout p, in src, in "const")
+        && take_word(inout p, in src, in name)
+        && words(inout p, in src, in ": u64 =")
+        && unsigned_literal(inout p, in src) == Option::Some(size)
+        && take_word(inout p, in src, in ";")
+}
+
+fn total_read(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "fn none_id ( ) -> u64 { 18446744073709551615 }")
+        && words(
+            inout p,
+            in src,
+            in "fn at [ T : mod copy ] ( in s : Slice [ T ] , i : u64 , fallback : T ) -> T {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "match s . try_get ( i ) { Option :: Some ( x ) => x , Option :: None => fallback , } }"
+        )
+}
+
+// Read the high source cell before the overlapping shift, or from an
+// independent temporary buffer when writing an internal row.
+fn copy_range(inout p: Parser, in src: Slice[u8], leaf: bool) -> bool {
+    let operation = if leaf {
+        "copy_leaf_range"
+    } else {
+        "copy_parent_range"
+    };
+    take_word(inout p, in src, in "fn")
+        && take_word(inout p, in src, in operation)
+        && words(inout p, in src, in "[ T : mod copy ] ( inout")
+        && (
+            if leaf {
+                words(inout p, in src, in "arena : ChunkSeq [ T ] ,")
+            } else {
+                words(inout p, in src, in "target : ChunkSeq [ T ] , in buffer : Slice [ T ] ,")
+            }
+        )
+        && words(
+            inout p,
+            in src,
+            in "source : u64 , destination : u64 , count : u64 , fallback : T ) {"
+        )
+        && words(inout p, in src, in "if count != 0 { let last = wrapping_sub ( count , 1 ) ;")
+        && (
+            if leaf {
+                words(inout p, in src, in "let value = at ( in arena . as_slice ( ) ,")
+            } else {
+                words(inout p, in src, in "let v = at ( in buffer ,")
+            }
+        )
+        && words(inout p, in src, in "wrapping_add ( source , last ) , fallback ) ;")
+        && take_word(inout p, in src, in if leaf { "arena" } else { "target" })
+        && words(inout p, in src, in ". try_set ( wrapping_add ( destination , last ) ,")
+        && take_word(inout p, in src, in if leaf { "value" } else { "v" })
+        && words(inout p, in src, in ") ;")
+        && take_word(inout p, in src, in operation)
+        && (
+            if leaf {
+                words(inout p, in src, in "( inout arena ,")
+            } else {
+                words(inout p, in src, in "( inout target , in buffer ,")
+            }
+        )
+        && words(inout p, in src, in "source , destination , last , fallback ) ; } }")
+}
+
+fn leaf_operation(inout p: Parser, in src: Slice[u8], in op: Str) -> bool {
+    take_word(inout p, in src, in "fn")
+        && take_word(inout p, in src, in op)
+        && words(inout p, in src, in "[ K : mod copy ]")
+        && words(inout p, in src, in KEY_ARENAS)
+}
+
+// Stores to parallel arenas may commute. They must have the same slot
+// and carry the key and value ID respectively.
+fn paired(inout p: Parser, in src: Slice[u8], in first: Str, in second: Str) -> bool {
+    let pos = p.pos;
+    let end = p.last_end;
+    if words(inout p, in src, in first) {
+        return words(inout p, in src, in second);
+    }
+    p.pos = pos;
+    p.last_end = end;
+    words(inout p, in src, in second) && words(inout p, in src, in first)
+}
+
+fn leaf_rows(inout p: Parser, in src: Slice[u8]) -> bool {
+    leaf_operation(inout p, in src, in "write_leaf_entry")
+        && words(inout p, in src, in "slot : u64 , key : K , value_id : u64 ) {")
+        && paired(
+            inout p,
+            in src,
+            in "keys . try_set ( slot , key ) ;",
+            in "ids . try_set ( slot , value_id ) ;"
+        )
+        && take_word(inout p, in src, in "}")
+        && copy_range(inout p, in src, true)
+        && leaf_operation(inout p, in src, in "copy_leaf_entries")
+        && words(
+            inout p,
+            in src,
+            in "source : u64 , destination : u64 , count : u64 , key_fallback : K , id_fallback : u64 ) {"
+        )
+        && paired(
+            inout p,
+            in src,
+            in "copy_leaf_range ( inout keys , source , destination , count , key_fallback ) ;",
+            in "copy_leaf_range ( inout ids , source , destination , count , id_fallback ) ;"
+        )
+        && take_word(inout p, in src, in "}")
+        && leaf_operation(inout p, in src, in "insert_leaf_entries")
+        && words(
+            inout p,
+            in src,
+            in "slot : u64 , count : u64 , k : K , v : u64 ) { copy_leaf_entries"
+        )
+        && words(inout p, in src, in LEAF_WRITE)
+        && words(
+            inout p,
+            in src,
+            in "slot , wrapping_add ( slot , 1 ) , count , k , v ) ; write_leaf_entry"
+        )
+        && words(inout p, in src, in LEAF_WRITE)
+        && words(inout p, in src, in "slot , k , v ) ; }")
+        && leaf_operation(inout p, in src, in "insert_leaf_row")
+        && words(
+            inout p,
+            in src,
+            in "inout counts : ChunkSeq [ u64 ] , leaf : u64 , pos : u64 , k : K , v : u64 ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let base = wrapping_mul ( leaf , LEAF_WIDTH ) ; let n = at ( in counts . as_slice ( ) , leaf , 0 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let shifted = if pos < n { wrapping_sub ( n , pos ) } else { 0 } ; insert_leaf_entries"
+        )
+        && words(inout p, in src, in LEAF_WRITE)
+        && words(
+            inout p,
+            in src,
+            in "wrapping_add ( base , pos ) , shifted , k , v ) ; counts . try_set ( leaf , wrapping_add ( n , 1 ) ) ; }"
+        )
+        && leaf_operation(inout p, in src, in "split_leaf_rows")
+        && words(
+            inout p,
+            in src,
+            in "inout counts : ChunkSeq [ u64 ] , leaf : u64 , right : u64 , k : K ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let base = wrapping_mul ( leaf , LEAF_WIDTH ) ; let rbase = wrapping_mul ( right , LEAF_WIDTH ) ; copy_leaf_entries"
+        )
+        && words(inout p, in src, in LEAF_WRITE)
+        && words(
+            inout p,
+            in src,
+            in "wrapping_add ( base , LEAF_SPLIT_AT ) , rbase , LEAF_SPLIT_AT , k , none_id ( ) ) ;"
+        )
+        && paired(
+            inout p,
+            in src,
+            in "counts . try_set ( leaf , LEAF_SPLIT_AT ) ;",
+            in "counts . try_set ( right , LEAF_SPLIT_AT ) ;"
+        )
+        && take_word(inout p, in src, in "}")
+}
+
+fn payloads(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn push_value [ K : mod copy , V : mod affine ] ( inout vals : ChunkSeq [ V ] , inout vkeys : ChunkSeq [ K ] , k : K , sink v : V ) -> u64 {"
+    )
+        && words(inout p, in src, in "let id = vals . len ( ) ;")
+        && paired(inout p, in src, in "vals . push ( sink v ) ;", in "vkeys . push ( k ) ;")
+        && words(
+            inout p,
+            in src,
+            in "id } fn replace_value [ V : mod affine ] ( inout values : ChunkSeq [ V ] , id : u64 , sink v : V ) -> Option [ V ] {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "match values . try_get_mut ( id ) { Option :: Some ( slot ) => Option :: Some ( replace ( inout slot , sink v ) ) , Option :: None => Option :: None , } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn link_leaf_after ( inout forward : ChunkSeq [ u64 ] , inout backward : ChunkSeq [ u64 ] , leaf : u64 , right : u64 , next : u64 ) {"
+        )
+        && paired(
+            inout p,
+            in src,
+            in "forward . try_set ( right , next ) ;",
+            in "backward . try_set ( right , leaf ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if next != none_id ( ) { backward . try_set ( next , right ) ; } forward . try_set ( leaf , right ) ; }"
+        )
+}
+
+// The parent buffer has one more child than key. Its insertion position
+// is the selected child slot, so the new child follows that child.
+fn buffer_signature(inout p: Parser, in src: Slice[u8], in operation: Str) -> bool {
+    take_word(inout p, in src, in "fn")
+        && take_word(inout p, in src, in operation)
+        && words(inout p, in src, in "[ K : mod copy ]")
+        && words(inout p, in src, in PARENT_ARENAS)
+        && words(inout p, in src, in PARENT_SLOT)
+        && words(
+            inout p,
+            in src,
+            in "key_base : u64 , child_base : u64 , i : u64 , count : u64 , slot : u64 , sep : K , child : u64 ) {"
+        )
+}
+
+fn internal_rows(inout p: Parser, in src: Slice[u8]) -> bool {
+    buffer_signature(inout p, in src, in "append_parent_entries")
+        && words(inout p, in src, in "if i == slot { keys . push ( sep ) ; }")
+        && words(
+            inout p,
+            in src,
+            in "if i < count { keys . push ( at ( in source_keys , wrapping_add ( key_base , i ) , sep ) ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "kids . push ( at ( in source_kids , wrapping_add ( child_base , i ) , child ) ) ;"
+        )
+        && words(inout p, in src, in "if i == slot { kids . push ( child ) ; } }")
+        && buffer_signature(inout p, in src, in "append_parent_row")
+        && words(inout p, in src, in "append_parent_entries (")
+        && words(inout p, in src, in BUFFER)
+        && words(inout p, in src, in "i , count , slot , sep , child ) ;")
+        && words(inout p, in src, in "if i < count { append_parent_row (")
+        && words(inout p, in src, in BUFFER)
+        && words(inout p, in src, in "wrapping_add ( i , 1 ) , count , slot , sep , child ) ; } }")
+        && copy_range(inout p, in src, false)
+        && words(inout p, in src, in "fn write_internal_row [ K : mod copy ]")
+        && words(inout p, in src, in PARENT_ARENAS)
+        && words(inout p, in src, in "inout counts : ChunkSeq [ u64 ] ,")
+        && words(inout p, in src, in PARENT_SLOT)
+        && words(
+            inout p,
+            in src,
+            in "node : u64 , from : u64 , count : u64 , kfill : K , cfill : u64 ) {"
+        )
+        && paired(
+            inout p,
+            in src,
+            in "copy_parent_range ( inout keys , in source_keys , from , wrapping_mul ( node , INTERNAL_KEY_WIDTH ) , count , kfill ) ;",
+            in "copy_parent_range ( inout kids , in source_kids , from , wrapping_mul ( node , INTERNAL_CHILD_WIDTH ) , wrapping_add ( count , 1 ) , cfill ) ;"
+        )
+        && words(inout p, in src, in "counts . try_set ( node , count ) ; }")
+}
+
+fn allocate(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn pad_node_row [ T : mod copy ] ( inout arena : ChunkSeq [ T ] , count : u64 , value : T ) {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "if count != 0 { arena . push ( value ) ; pad_node_row ( inout arena , wrapping_sub ( count , 1 ) , value ) ; } }"
+        )
+        && leaf_operation(inout p, in src, in "allocate_leaf")
+        && words(
+            inout p,
+            in src,
+            in "inout counts : ChunkSeq [ u64 ] , inout next : ChunkSeq [ u64 ] , inout prev : ChunkSeq [ u64 ] , key : K ) -> u64 {"
+        )
+        && words(inout p, in src, in "let leaf = counts . len ( ) ;")
+        && paired(
+            inout p,
+            in src,
+            in "pad_node_row ( inout keys , LEAF_WIDTH , key ) ;",
+            in "pad_node_row ( inout ids , LEAF_WIDTH , none_id ( ) ) ;"
+        )
+        && words(inout p, in src, in "counts . push ( 0 ) ;")
+        && paired(
+            inout p,
+            in src,
+            in "next . push ( none_id ( ) ) ;",
+            in "prev . push ( none_id ( ) ) ;"
+        )
+        && words(inout p, in src, in "leaf } fn allocate_internal [ K : mod copy ]")
+        && words(inout p, in src, in PARENT_ARENAS)
+        && words(
+            inout p,
+            in src,
+            in "inout counts : ChunkSeq [ u64 ] , key : K ) -> u64 { let node = counts . len ( ) ;"
+        )
+        && paired(
+            inout p,
+            in src,
+            in "pad_node_row ( inout keys , INTERNAL_KEY_WIDTH , key ) ;",
+            in "pad_node_row ( inout kids , INTERNAL_CHILD_WIDTH , none_id ( ) ) ;"
+        )
+        && words(inout p, in src, in "counts . push ( 0 ) ; node }")
+        && words(inout p, in src, in AFFINE_TREE)
+        && words(inout p, in src, in "fn new_leaf ( inout self , k : K ) -> u64 { allocate_leaf (")
+        && words(
+            inout p,
+            in src,
+            in "inout self . lkeys , inout self . lvids , inout self . lcount , inout self . lnext , inout self . lprev , k ) }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn new_internal ( inout self , k : K ) -> u64 { allocate_internal ("
+        )
+        && words(inout p, in src, in FIELDS)
+        && words(inout p, in src, in "k ) }")
+}
+
+// Index zero of the right half becomes the promoted key. Keep neither
+// that separator nor an extra copy of the corresponding child.
+fn split_halves(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !words(inout p, in src, in "let up = at ( in self . split_keys . as_slice ( ) ,")
+        || unsigned_literal(inout p, in src) != Option::Some(PIVOT)
+        || !words(inout p, in src, in ", sep ) ; let right = self . new_internal ( sep ) ;")
+    {
+        return false;
+    }
+    let mut left = false;
+    let mut right = false;
+    while left == false || !right {
+        if !words(inout p, in src, in "self . write_internal (") {
+            return false;
+        }
+        let offset = if !left && take_word(inout p, in src, in "node") {
+            left = true;
+            0u64
+        } else if !right && take_word(inout p, in src, in "right") {
+            right = true;
+            wrapping_add(PIVOT, 1)
+        } else {
+            return false;
+        };
+        if !take_word(inout p, in src, in ",")
+            || unsigned_literal(inout p, in src) != Option::Some(offset)
+            || !take_word(inout p, in src, in ",")
+            || unsigned_literal(inout p, in src) != Option::Some(PIVOT)
+            || !words(inout p, in src, in ", sep , child ) ;")
+        {
+            return false;
+        }
+    }
+    paired(inout p, in src, in "sep = up ;", in "child = right ;")
+}
+
+fn propagate(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn insert_parent ( inout self , first_sep : K , first_child : u64 ) {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "let mut sep = first_sep ; let mut child = first_child ; let mut depth = self . path . len ( ) ; loop {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if depth == 0 { let top = self . new_internal ( sep ) ; let tbase = wrapping_mul ( top , INTERNAL_CHILD_WIDTH ) ; let old = self . root ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . ikids . try_set ( tbase , old ) ; self . ikids . try_set ( wrapping_add ( tbase , 1 ) , child ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . ikeys . try_set ( wrapping_mul ( top , INTERNAL_KEY_WIDTH ) , sep ) ; self . icount . try_set ( top , 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . root = top ; self . height = wrapping_add ( self . height , 1 ) ; break ; }"
+        )
+        && words(inout p, in src, in "depth = wrapping_sub ( depth , 1 ) ;")
+        && words(
+            inout p,
+            in src,
+            in "let node = at ( in self . path . as_slice ( ) , depth , 0 ) ; let slot = at ( in self . slots . as_slice ( ) , depth , 0 ) ;"
+        )
+        && words(inout p, in src, in "let n = at ( in self . icount . as_slice ( ) , node , 0 ) ;")
+        && words(
+            inout p,
+            in src,
+            in "let kbase = wrapping_mul ( node , INTERNAL_KEY_WIDTH ) ; let cbase = wrapping_mul ( node , INTERNAL_CHILD_WIDTH ) ;"
+        )
+        && paired(
+            inout p,
+            in src,
+            in "self . split_keys . clear ( ) ;",
+            in "self . split_kids . clear ( ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "append_parent_row ( inout self . split_keys , inout self . split_kids , in self . ikeys . as_slice ( ) , in self . ikids . as_slice ( ) ,"
+        )
+        && words(inout p, in src, in "kbase , cbase , 0 , n , slot , sep , child ) ;")
+        && words(
+            inout p,
+            in src,
+            in "if n < INTERNAL_KEY_WIDTH { self . write_internal ( node , 0 , wrapping_add ( n , 1 ) , sep , child ) ; break ; }"
+        )
+        && split_halves(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "} } fn write_internal ( inout self , node : u64 , from : u64 , count : u64 , kfill : K , cfill : u64 ) {"
+        )
+        && words(inout p, in src, in "write_internal_row (")
+        && words(inout p, in src, in FIELDS)
+        && words(
+            inout p,
+            in src,
+            in "in self . split_keys . as_slice ( ) , in self . split_kids . as_slice ( ) , node , from , count , kfill , cfill ) ; }"
+        )
+}
+
+// Only ordinary methods outside the reachable graph and test blocks can
+// be omitted from the structural proof. Check the methods with the merged
+// module even when no observation needs their bodies.
+fn unrelated(inout p: Parser, in src: Slice[u8]) -> bool {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") {
+        return false;
+    }
+    while kind(in p) != k_l_brace() {
+        if kind(in p) == k_eof() || kind(in p) == k_r_brace() {
+            return false;
+        }
+        advance(inout p);
+    }
+    body(inout p)
+}
+fn remaining(inout p: Parser, in src: Slice[u8]) -> bool {
+    while kind(in p) != k_r_brace() {
+        if !unrelated(inout p, in src) {
+            return false;
+        }
+    }
+    advance(inout p);
+    true
+}
+
+// Both scans pick the first stopping position. Equality descends to the
+// right at an internal separator, but stops on the equal key in a leaf.
+fn probe(inout p: Parser, in src: Slice[u8], leaf: bool) -> bool {
+    let op = if leaf { "leaf_probe" } else { "child_probe" };
+    take_word(inout p, in src, in "fn")
+        && take_word(inout p, in src, in op)
+        && words(
+            inout p,
+            in src,
+            in "[ K : mod copy ] ( in keys : ChunkSeq [ K ] , base : u64 , n : u64 , i : u64 , key : K , less : fn ( in K , in K ) -> bool ) -> Option [ u64 ] {"
+        )
+        && words(inout p, in src, in "row_probe ( in keys , base , n , i , | in x |")
+        && (
+            if leaf {
+                words(inout p, in src, in "! less ( in x , in key )")
+            } else {
+                words(inout p, in src, in "less ( in key , in x )")
+            }
+        )
+        && words(inout p, in src, in ") }")
+}
+fn scan(inout p: Parser, in src: Slice[u8], leaf: bool) -> bool {
+    if leaf {
+        if !words(
+            inout p,
+            in src,
+            in "fn leaf_pos ( in self , leaf : u64 , k : K ) -> u64 { let n = self . leaf_count ( leaf ) ; let base = wrapping_mul ( leaf ,"
+        ) {
+            return false;
+        }
+    } else if !words(
+        inout p,
+        in src,
+        in "fn child_slot ( in self , node : u64 , k : K ) -> u64 { let n = at ( in self . icount . as_slice ( ) , node , 0 ) ; let base = wrapping_mul ( node ,"
+    ) {
+        return false;
+    }
+    unsigned_literal(inout p, in src) == Option::Some(KEY_WIDTH)
+        && words(inout p, in src, in ") ; let mut i : u64 = 0 ; loop { match")
+        && (
+            if leaf {
+                words(inout p, in src, in "leaf_probe ( in self . lkeys ,")
+            } else {
+                words(inout p, in src, in "child_probe ( in self . ikeys ,")
+            }
+        )
+        && words(inout p, in src, in "base , n , i , k , | in a , in b | a . cmp ( b ) == Less ) {")
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( bound ) => { break bound ; } , Option :: None => { i = wrapping_add ( i , 1 ) ; } , } } }"
+        )
+}
+
+fn search(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn row_probe [ K : mod copy ] ( in keys : ChunkSeq [ K ] , base : u64 , count : u64 , i : u64 , stop : fn ( in K ) -> bool ) -> Option [ u64 ] {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "if i >= count { Option :: Some ( count ) } else { match keys . try_get ( wrapping_add ( base , i ) ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( x ) => if stop ( in x ) { Option :: Some ( i ) } else { Option :: None } , Option :: None => Option :: Some ( count ) , } } }"
+        )
+        && probe(inout p, in src, true)
+        && probe(inout p, in src, false)
+        && unrelated(inout p, in src)
+        && words(inout p, in src, in AFFINE_TREE)
+        && unrelated(inout p, in src)
+        && unrelated(inout p, in src)
+        && unrelated(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "fn leaf_count ( in self , leaf : u64 ) -> u64 { at ( in self . lcount . as_slice ( ) , leaf , 0 ) }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn leaf_next ( in self , leaf : u64 ) -> u64 { at ( in self . lnext . as_slice ( ) , leaf , none_id ( ) ) }"
+        )
+        && unrelated(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "fn kid ( in self , node : u64 , slot : u64 ) -> u64 { at ( in self . ikids . as_slice ( ) , wrapping_add ( wrapping_mul ( node ,"
+        )
+        && unsigned_literal(inout p, in src) == Option::Some(wrapping_add(KEY_WIDTH, 1))
+        && words(inout p, in src, in ") , slot ) , none_id ( ) ) }")
+        && scan(inout p, in src, false)
+        && scan(inout p, in src, true)
+        && remaining(inout p, in src)
+        && words(inout p, in src, in COPY_TREE)
+        && body(inout p)
+}
+
+fn cursor(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in AFFINE_TREE)
+        && words(
+            inout p,
+            in src,
+            in "fn settle ( in self , c : BTreeCursor ) -> BTreeCursor { let mut leaf = c . leaf ; let mut pos = c . pos ; loop {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if leaf == none_id ( ) { break BTreeCursor { leaf : none_id ( ) , pos : 0 } ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if pos < self . leaf_count ( leaf ) { break BTreeCursor { leaf : leaf , pos : pos } ; } leaf = self . leaf_next ( leaf ) ; pos = 0 ; } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub fn cursor_first ( in self ) -> BTreeCursor { if self . root == none_id ( ) { return BTreeCursor { leaf : none_id ( ) , pos : 0 } ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mut node = self . root ; let mut h = self . height ; loop { if h == 0 { break ; } node = self . kid ( node , 0 ) ; h = wrapping_sub ( h , 1 ) ; }"
+        )
+        && words(inout p, in src, in "self . settle ( BTreeCursor { leaf : node , pos : 0 } ) }")
+        && unrelated(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "pub fn entry_position ( in self , c : BTreeCursor ) -> Option [ ( K , u64 ) ] { if c . leaf == none_id ( ) { return Option :: None ; }"
+        )
+        && words(inout p, in src, in "let i = wrapping_add ( wrapping_mul ( c . leaf ,")
+        && unsigned_literal(inout p, in src) == Option::Some(KEY_WIDTH)
+        && words(inout p, in src, in ") , c . pos ) ; match self . lkeys . try_get ( i ) {")
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( k ) => Option :: Some ( ( k , at ( in self . lvids . as_slice ( ) , i , none_id ( ) ) ) ) , Option :: None => Option :: None , } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub fn advance ( in self , c : BTreeCursor ) -> BTreeCursor { if c . leaf == none_id ( ) { return c ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . settle ( BTreeCursor { leaf : c . leaf , pos : wrapping_add ( c . pos , 1 ) } ) } }"
+        )
+        && words(inout p, in src, in COPY_TREE)
+        && body(inout p)
+}
+
+pub fn layout(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "pub copy struct BTreeCursor { leaf : u64 , pos : u64 } pub struct CacheBTree [ K , V ] {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "lkeys : ChunkSeq [ K ] , lvids : ChunkSeq [ u64 ] , vals : ChunkSeq [ V ] , vkeys : ChunkSeq [ K ] ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "lcount : ChunkSeq [ u64 ] , lnext : ChunkSeq [ u64 ] , lprev : ChunkSeq [ u64 ] ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "ikeys : ChunkSeq [ K ] , ikids : ChunkSeq [ u64 ] , icount : ChunkSeq [ u64 ] ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "path : ChunkSeq [ u64 ] , slots : ChunkSeq [ u64 ] , split_keys : ChunkSeq [ K ] , split_kids : ChunkSeq [ u64 ] ,"
+        )
+        && words(inout p, in src, in "root : u64 , height : u64 , len : u64 }")
+}
+
+pub fn reassemble(
+    inout p: Parser,
+    in src: Slice[u8],
+    in method: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    if !words(inout p, in src, in "use self :: btree :: CacheBTree ;") {
+        return Option::None;
+    }
+    let edits = p.last_end;
+    if !dimension(inout p, in src, in "LEAF_WIDTH", KEY_WIDTH)
+        || !dimension(inout p, in src, in "LEAF_SPLIT_AT", PIVOT)
+        || !dimension(inout p, in src, in BRANCH_WIDTH, KEY_WIDTH)
+        || !dimension(inout p, in src, in "INTERNAL_CHILD_WIDTH", wrapping_add(KEY_WIDTH, 1))
+        || !total_read(inout p, in src)
+        || !leaf_rows(inout p, in src)
+        || !payloads(inout p, in src)
+        || !internal_rows(inout p, in src)
+        || !allocate(inout p, in src)
+    {
+        return Option::None;
+    }
+    let site = p.last_end;
+    if !propagate(inout p, in src) || !remaining(inout p, in src) {
+        return Option::None;
+    }
+    let end_edits = p.last_end;
+    if !take_word(inout p, in src, in "test")
+        || !body(inout p)
+        || !words(inout p, in src, in "fn none_id ( ) -> u64 { 18446744073709551615 }")
+    {
+        return Option::None;
+    }
+    let records = p.last_end;
+    if !layout(inout p, in src) {
+        return Option::None;
+    }
+    let end_records = p.last_end;
+    if !words(
+        inout p,
+        in src,
+        in "fn at [ T : mod copy ] ( in s : Slice [ T ] , i : u64 , fallback : T ) -> T {"
+    )
+        || !words(
+            inout p,
+            in src,
+            in "match s . try_get ( i ) { Option :: Some ( x ) => x , Option :: None => fallback , } }"
+        )
+    {
+        return Option::None;
+    }
+    let scans = p.last_end;
+    if !search(inout p, in src) {
+        return Option::None;
+    }
+    let end_scans = p.last_end;
+    if !words(inout p, in src, in "use self :: btree :: { CacheBTree , BTreeCursor } ;")
+        || !total_read(inout p, in src)
+    {
+        return Option::None;
+    }
+    let traversal = p.last_end;
+    if !cursor(inout p, in src) {
+        return Option::None;
+    }
+    let end_traversal = p.last_end;
+    if !take_word(inout p, in src, in "test") || !body(inout p) || kind(in p) != k_eof() {
+        return Option::None;
+    }
+    let mut merged = ChunkSeq::new[u8]();
+    merged.extend(in src[records..end_records]);
+    merged.extend(in src[scans..end_scans]);
+    merged.extend(in src[edits..site]);
+    merged.extend(in method);
+    merged.extend(in src[site..end_edits]);
+    merged.extend(in src[traversal..end_traversal]);
+    Option::Some(merged)
+}

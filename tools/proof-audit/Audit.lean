@@ -316,7 +316,38 @@ def macroMarker? (name : Name) (info : ConstantInfo) : IO (Option String) := do
     | _ => fail s!"macro provenance marker is not a definition: {name}"
   | _ => return none
 
-def audit (request : Request) : IO Json := do
+/-- The compiler may attach a partial implementation to a total kernel
+definition. Exclude only a matching companion in the same imported module.
+The replay environment never receives that implementation. -/
+def compilerRecursionCompanion (env : Environment) (info : ConstantInfo) : Bool := Id.run do
+  let .defnInfo auxiliary := info | return false
+  unless auxiliary.safety == .partial && auxiliary.hints == .opaque do return false
+  let .str parent "_unsafe_rec" := auxiliary.name | return false
+  let some module := env.getModuleIdxFor? parent | return false
+  let some (.defnInfo owner) := env.find? parent | return false
+  unless owner.safety == .safe && owner.all.contains parent do return false
+  let companions := owner.all.map (fun name => .str name "_unsafe_rec")
+  unless auxiliary.all == companions do return false
+  let mut seen : NameSet := {}
+  for member in owner.all do
+    if seen.contains member then return false
+    seen := seen.insert member
+    let companion := Name.str member "_unsafe_rec"
+    unless env.getModuleIdxFor? member == some module && env.getModuleIdxFor? companion == some module do
+      return false
+    let some (.defnInfo logical) := env.find? member | return false
+    let some (.defnInfo implementation) := env.find? companion | return false
+    unless logical.safety == .safe && logical.all == owner.all &&
+        implementation.safety == .partial && implementation.hints == .opaque &&
+        implementation.all == companions && implementation.type == logical.type &&
+        implementation.levelParams == logical.levelParams do
+      return false
+  return true
+
+/-- Inspect only after exact comparison with the checked kernel environment.
+Use this hook for CI audits of all declarations, including unnamed dependencies. -/
+def auditWithInspection (request : Request)
+    (inspect : Environment → Std.HashMap Name ConstantInfo → NameSet → IO Unit) : IO Json := do
   let library ← IO.FS.realPath (request.toolchainPrefix / "lib" / "lean")
   if within library request.root || within request.root library then
     fail "artifact and toolchain roots must not overlap"
@@ -370,7 +401,9 @@ def audit (request : Request) : IO Json := do
         fail s!"trusted declaration changed in imported environment: {name}"
     else
       if info.isUnsafe || info.isPartial then
-        fail s!"unsupported unsafe or partial artifact declaration: {name}"
+        unless compilerRecursionCompanion imported info do
+          fail s!"unsupported unsafe or partial artifact declaration: {name}"
+        continue
       additions := additions.insert name info
 
   for name in request.theorems do
@@ -383,6 +416,8 @@ def audit (request : Request) : IO Json := do
       fail s!"kernel replay omitted declaration: {name}"
     unless sameInfo expected checked do
       fail s!"kernel replay changed declaration: {name}"
+
+  inspect replayed additions targetModules
 
   for (name, expectedType) in request.expectedTypes do
     let some (.thmInfo theoremInfo) := replayed.toKernelEnv.find? name |
@@ -435,6 +470,9 @@ def audit (request : Request) : IO Json := do
     ("macro_markers", Json.arr <| markers.map fun (name, value) =>
       Json.mkObj [("name", toJson name), ("value", toJson value)]),
     ("modules", Json.arr modules)]
+
+def audit (request : Request) : IO Json :=
+  auditWithInspection request fun _ _ _ => pure ()
 
 end VesperProofAudit
 

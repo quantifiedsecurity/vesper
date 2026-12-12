@@ -30,9 +30,7 @@ def modelId : String := "vesper.crucible.shrink-model/1"
 def modelClaim : String :=
   "Lean model of tape shrinking; proofs cover the model, not Rust"
 
-def tapeSum : List Nat → Nat
-  | [] => 0
-  | x :: xs => x + tapeSum xs
+def tapeSum (tape : List Nat) : Nat := tape.sum
 
 def key (t : List Nat) : Nat × Nat := (t.length, tapeSum t)
 
@@ -91,14 +89,14 @@ theorem PointwiseLe.sum_le : ∀ {a b : List Nat}, PointwiseLe a b → tapeSum a
   | _, _, .nil => Nat.le_refl _
   | _, _, .cons hxy h => by
       have := h.sum_le
-      simp only [tapeSum]
+      change _ + tapeSum _ ≤ _ + tapeSum _
       omega
 
 theorem PointwiseLe.sum_lt : ∀ {a b : List Nat}, PointwiseLe a b → a ≠ b →
     tapeSum a < tapeSum b
   | _, _, .nil, hne => absurd rfl hne
   | x :: xs, y :: ys, .cons hxy h, hne => by
-      simp only [tapeSum]
+      change x + tapeSum xs < y + tapeSum ys
       by_cases hx : x = y
       · subst hx
         have hne' : xs ≠ ys := fun e => hne (by rw [e])
@@ -151,7 +149,7 @@ theorem set_lower_smaller (t : List Nat) (i v : Nat) (h : i < t.length) (hv : v 
 the property on it and proposes it only if it still fails and is valid); the
 loop accepts it only if it is `Smaller`. Lean accepts this definition by
 well-founded recursion on `Smaller`, so it terminates for every oracle. -/
-def shrink (propose : List Nat → Option (List Nat)) (t : List Nat) : List Nat :=
+noncomputable def shrink (propose : List Nat → Option (List Nat)) (t : List Nat) : List Nat :=
   match propose t with
   | some c =>
       if _hs : smallerB c t = true then shrink propose c else t

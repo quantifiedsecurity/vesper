@@ -1,9 +1,93 @@
-use @vesper/coma::contract::{INVALID, VERIFIED, REFUTED};
+use @vesper/coma::contract::{INVALID, VERIFIED, REFUTED, UNKNOWN};
 use @vesper/verify-source::boolean_contract::{
     file_report, erase_checked, has_contract, ordinary_module
 };
 
 test {
+    fn test_validator_guard_requires_the_exact_input_check() -> bool {
+        file_report(
+            in "fn valid(in x:ChunkSeq[u64],in y:ChunkSeq[u64])->bool ensures result ==> !(x.len()==0 || x.len()!=y.len()) {if x.len()==0 || x.len()!=y.len(){return false;} x.try_get(0)==y.try_get(0)}",
+            1024
+        )
+            .status
+            == VERIFIED
+            && file_report(
+                in "fn valid(in x:ChunkSeq[u64],in y:ChunkSeq[u64])->bool ensures result ==> !(x.len()==0 || x.len()!=y.len()) {if x.len()==0 || x.len()!=y.len(){return true;} false}",
+                1024
+            )
+                .status
+                == REFUTED
+            && file_report(
+                in "fn valid(in x:ChunkSeq[u64],in y:ChunkSeq[u64])->bool ensures result ==> !(x.len()==0 || x.len()!=y.len()) {if x.len()==0 || x.len()!=x.len(){return false;} true}",
+                1024
+            )
+                .status
+                == INVALID
+            && file_report(
+                in "fn valid(in x:ChunkSeq[i64])->bool ensures result ==> !(x.len()!=x.len()) {if x.len()!=x.len(){return true;} true}",
+                1024
+            )
+                .status
+                == UNKNOWN
+    }
+
+    fn test_equality_scan_checks_both_sequences_and_all_exits() -> bool {
+        file_report(
+            in "fn eq(in a:ChunkSeq[u64],in b:ChunkSeq[u64])->bool ensures result==(a.view() =~= b.view()) {if a.len()!=b.len(){return false;} for i in 0..a.len(){if a.try_get(i)!=b.try_get(i){return false;}} true}",
+            16384
+        )
+            .status
+            == VERIFIED
+            && file_report(
+                in "fn eq(in a:ChunkSeq[u64],in b:ChunkSeq[u64])->bool ensures result==(a.view() =~= b.view()) {if a.len()!=b.len(){return false;} for i in 0..a.len(){if a.try_get(i)!=b.try_get(i){return true;}} true}",
+                16384
+            )
+                .status
+                == REFUTED
+            && file_report(
+                in "fn eq(in a:ChunkSeq[u64],in b:ChunkSeq[u64])->bool ensures result==(a.view() =~= b.view()) {if a.len()!=b.len(){return false;} for i in 0..a.len(){if a.try_get(i)!=a.try_get(i){return false;}} true}",
+                16384
+            )
+                .status
+                == INVALID
+    }
+
+    fn test_offset_scan_requires_the_preceding_value() -> bool {
+        file_report(
+            in "fn valid(in xs:ChunkSeq[u64],n:u64)->bool ensures result==(xs.len()>0 && xs[0]==0 && xs[xs.len()-1]==n && forall(|i:Int| (1<=i && i<xs.len()) ==> xs[i-1]<=xs[i])) {if xs.try_get(0).unwrap_or(1)!=0{return false;} let mut p:u64=0; for x in xs.as_slice(){if x<p{return false;} p=x;} p==n}",
+            16384
+        )
+            .status
+            == VERIFIED
+            && file_report(
+                in "fn valid(in xs:ChunkSeq[u64],n:u64)->bool ensures result==(xs.len()>0 && xs[0]==0 && xs[xs.len()-1]==n && forall(|i:Int| (1<=i && i<xs.len()) ==> xs[i-1]<=xs[i])) {if xs.try_get(0).unwrap_or(1)!=0{return false;} let mut p:u64=0; for x in xs.as_slice(){if x<p{return false;} p=0;} p==n}",
+                16384
+            )
+                .status
+                == INVALID
+    }
+
+    fn test_scalar_record_read_binds_the_full_sequence_path_and_default() -> bool {
+        file_report(
+            in "fn lookup(in a:Outer,i:u64)->u64 ensures (i<a.inner.x.len())==>result==a.inner.x[i] ensures (i>=a.inner.x.len())==>result==0 {a.inner.x.try_get(i).unwrap_or(0)} struct Inner{x:ChunkSeq[u64],y:ChunkSeq[u64]} struct Outer{inner:Inner}",
+            1024
+        )
+            .status
+            == VERIFIED
+            && file_report(
+                in "fn lookup(in a:Outer,i:u64)->u64 ensures (i<a.inner.x.len())==>result==a.inner.x[i] ensures (i>=a.inner.x.len())==>result==0 {a.inner.x.try_get(i).unwrap_or(1)} struct Inner{x:ChunkSeq[u64],y:ChunkSeq[u64]} struct Outer{inner:Inner}",
+                1024
+            )
+                .status
+                == REFUTED
+            && file_report(
+                in "fn lookup(in a:Outer,i:u64)->u64 ensures (i<a.inner.x.len())==>result==a.inner.x[i] ensures (i>=a.inner.x.len())==>result==0 {a.inner.y.try_get(i).unwrap_or(0)} struct Inner{x:ChunkSeq[u64],y:ChunkSeq[u64]} struct Outer{inner:Inner}",
+                1024
+            )
+                .status
+                == INVALID
+    }
+
     fn test_generic_slice_fallback_erases_with_byte_offsets_preserved() -> bool {
         let src = "fn pick[A:mod copy](in xs:Slice[A],at:u64,a:A,b:A)->A requires at>=xs.len() ensures result =~= b {match xs.try_get(at){Option::None=>b,Option::Some(x)=>x,}}";
         match erase_checked(in src, 1024) {

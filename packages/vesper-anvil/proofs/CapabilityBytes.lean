@@ -240,4 +240,16 @@ theorem accepted_capabilities_are_in_production (production published : Array (A
       index (by simp) (by simpa only [UInt64.toNat_zero, length, Nat.zero_add] using indexValid)
       name publishedName nameFits
 
+theorem extracted_capability_gate_is_subset (production published : Array (Array UInt8))
+    (productionFits : ∀ (idx : Nat) (name : Array UInt8),
+      production[idx]? = some name → name.size < 2 ^ 64)
+    (publishedFits : published.size < 2 ^ 64)
+    (namesFit : ∀ (idx : Nat) (name : Array UInt8),
+      published[idx]? = some name → name.size < 2 ^ 64)
+    (fuel : Nat) (accepted : «first_missing$fuel» (m := Option) fuel production published = some none) :
+    AnvilIntegrationSafety.CapabilitySubset production published := by
+  intro index name here
+  exact accepted_capabilities_are_in_production production published productionFits publishedFits
+    fuel accepted index name here (namesFit index name here)
+
 end Vesper

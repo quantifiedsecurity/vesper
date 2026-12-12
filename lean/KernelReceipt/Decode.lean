@@ -159,6 +159,74 @@ theorem kernelWord_eq_word (k : Nat) (bytes : List UInt8) :
                 dsimp [radix, maxWord] at *; omega
               simp [hn, huge]; omega
 
+noncomputable abbrev payloadBits := 7
+noncomputable abbrev retainedBits := 64 - payloadBits
+noncomputable abbrev digitRadix := radix
+noncomputable abbrev overflowUnit := 2^retainedBits
+
+/-- Fixed-width recurrence of read_varint_bounded. The overflow and digit
+operations are parameters so the same proof can use freshly extracted code. -/
+noncomputable def sourceVarint (overflow : UInt64 → UInt64) (append : UInt64 → UInt64 → UInt64) :
+    Nat → List UInt8 → Option (UInt64 × List UInt8)
+  | 0, _ | _, [] => none
+  | k+1, b :: bs =>
+    if b.toNat < radix then some (b.toUInt64, bs) else do
+      let (high, rest) ← sourceVarint overflow append k bs
+      if high == 0 || overflow high != 0 then none
+      else some (append high b.toUInt64, rest)
+
+theorem sourceVarint_exact (overflow : UInt64 → UInt64) (append : UInt64 → UInt64 → UInt64)
+    (overflowSpec : ∀ v, (overflow v).toNat = v.toNat / overflowUnit)
+    (appendSpec : ∀ v b, (append v b).toNat = (v.toNat * radix + b.toNat % radix) % 2^64)
+    (k : Nat) (xs : List UInt8) :
+    (sourceVarint overflow append k xs).map (fun (n,rest) => (n.toNat,rest)) = word k xs := by
+  rw [← kernelWord_eq_word]
+  induction k generalizing xs with
+  | zero => rfl
+  | succ k ih =>
+    cases xs with
+    | nil => rfl
+    | cons b bs =>
+      rw [sourceVarint, kernelWord]
+      split
+      · simp
+      · rw [← ih]
+        cases sourceVarint overflow append k bs with
+        | none => rfl
+        | some pair =>
+          obtain ⟨v, rest⟩ := pair
+          have zero : ∀ n : UInt64, n = 0 ↔ n.toNat = 0 := by
+            intro n
+            exact UInt64.toNat_inj.symm
+          simp [zero, overflowSpec, overflowUnit, retainedBits, payloadBits]
+          split <;> simp [appendSpec]
+
+/-- Byte-level correspondence for successful and malformed inputs.
+In particular the consumed prefix fits UInt64 and is minimally encoded. -/
+theorem sourceVarint_iff {overflow : UInt64 → UInt64} {append : UInt64 → UInt64 → UInt64}
+    (overflowSpec : ∀ v, (overflow v).toNat = v.toNat / overflowUnit)
+    (appendSpec : ∀ v b, (append v b).toNat = (v.toNat * radix + b.toNat % radix) % 2^64)
+    (k : Nat) (input rest : List UInt8) (value : UInt64) :
+    sourceVarint overflow append k input = some (value,rest) ↔
+      ∃ field, input = field ++ rest ∧ field.length ≤ k ∧ EncodesWord field value.toNat := by
+  have spec := sourceVarint_exact overflow append overflowSpec appendSpec k input
+  constructor
+  · intro accepted
+    rw [accepted] at spec
+    obtain ⟨field, h, _, fit, enc, _⟩ := word_spec
+      (show word k input = some (value.toNat,rest) from spec.symm)
+    exact ⟨field, h, fit, enc⟩
+  · rintro ⟨field, rfl, fit, enc⟩
+    have bound : value.toNat ≤ maxWord := by
+      have := value.toNat_lt
+      unfold maxWord
+      omega
+    rw [word_complete enc bound rest k fit] at spec
+    obtain ⟨⟨v, bs⟩, h, equal⟩ := Option.map_eq_some_iff.mp spec
+    simp only [Prod.mk.injEq, UInt64.toNat_inj] at equal
+    rw [h, equal.1, equal.2]
+
+
 private structure Addition where
   id : Nat
   clause : Array Int := #[]

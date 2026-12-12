@@ -4,6 +4,8 @@ namespace Vesper.Generator.Source
 
 example : tokenize "x = = y : : z" = .ok ["x", "=", "=", "y", ":", ":", "z"] := by cbv
 example : tokenize "x == y::z" = .ok ["x", "==", "y", "::", "z"] := by cbv
+example : tokenize "n->i64// skip :\nvalue-" = .ok ["n", "->", "i64", "value", "-"] := by cbv
+example : tokenize "value/" = .error "unsupported source character '/'" := by cbv
 
 -- The local named in the update must be the same one that was yielded.
 -- In particular a comment cannot supply a missing decrement or binding.

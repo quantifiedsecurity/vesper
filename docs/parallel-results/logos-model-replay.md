@@ -40,6 +40,24 @@ written by every run; CI prints its summary at the end of the step.
 
 ## Declines
 
+The 10 December sweep checked 3,675,553 declarations in 33 batches across
+249 modules, including 21 Stage 2 extraction fixtures. It recorded zero
+rejections and zero declines. The coverage control refused the stream with
+the omitted inventory entry.
+
+A focused 11 December replay checked 206,876 declarations in the closure of
+the mixed-width checked-shift correspondence fixture, with zero rejections or
+declines. Both the unsigned left shift and signed right shift are proved
+against freshly extracted Stage 2 Lean.
+
+The focused sort depth replay checked 116,872 declarations with zero
+rejections or declines. The proof checks the Stage 2 extraction of the
+leading-zero computation and the word arithmetic in `depth_limit`.
+
+The results below describe the earlier sweep. The RV64 and AArch64 encoding
+modules replay after separating decoder dispatch from the field arithmetic.
+The repository sweep now requires zero declines.
+
 Logos at the pinned revision declines
 `Vesper.VerifiedCodegen.Rv64.decode_encode` (`lean/CodegenRv64Encoding.lean`):
 "recursion depth limit reached". Its evaluator has a fixed depth limit

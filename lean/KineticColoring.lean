@@ -91,22 +91,24 @@ theorem disjoint_of_not_shares {p q : Constraint} (h : shares p q = false) :
   simp [shares] at h
   exact ⟨h.1.1.1, h.1.1.2, h.1.2, h.2⟩
 
-def maxList : List Nat → Nat
-  | [] => 0
-  | a :: l => max a (maxList l)
+def maxList (xs : List Nat) : Nat := xs.foldr max 0
 
 theorem le_maxList {x : Nat} : ∀ {l : List Nat}, x ∈ l → x ≤ maxList l
   | [], h => by cases h
   | a :: l, h => by
-    simp only [maxList]
+    change x ≤ max a (maxList l)
     cases List.mem_cons.mp h with
     | inl e => subst e; exact Nat.le_max_left _ _
     | inr m => exact Nat.le_trans (le_maxList m) (Nat.le_max_right _ _)
 
 /-- Search `c, c+1, ...` for `fuel` steps; fall back to `maxList used + 1`. -/
-def firstFreeFrom (used : List Nat) : Nat → Nat → Nat
-  | _, 0 => maxList used + 1
-  | c, fuel + 1 => if c ∈ used then firstFreeFrom used (c + 1) fuel else c
+def firstFreeFrom (used : List Nat) (candidate fuel : Nat) : Nat :=
+  Nat.rec (fun _ => maxList used + 1)
+    (fun _ search c => if c ∈ used then search (c + 1) else c) fuel candidate
+
+private theorem firstFreeFrom_succ (used : List Nat) (c fuel : Nat) :
+    firstFreeFrom used c (fuel + 1) =
+      if c ∈ used then firstFreeFrom used (c + 1) fuel else c := rfl
 
 def firstFree (used : List Nat) : Nat := firstFreeFrom used 0 (used.length + 1)
 
@@ -114,11 +116,11 @@ theorem firstFreeFrom_not_mem (used : List Nat) :
     ∀ (fuel c : Nat), firstFreeFrom used c fuel ∉ used
   | 0, c => by
     intro h
-    simp only [firstFreeFrom] at h
+    change maxList used + 1 ∈ used at h
     have := le_maxList h
     omega
   | fuel + 1, c => by
-    simp only [firstFreeFrom]
+    simp only [firstFreeFrom_succ]
     split
     · exact firstFreeFrom_not_mem used fuel (c + 1)
     · assumption
@@ -315,15 +317,25 @@ theorem colorAll_eq_colorAllSets (cs : List Constraint) :
 
 /-! ## Morton interleaving -/
 
-def interleave : Nat → Nat → Nat → Nat → Nat
-  | 0, _, _, _ => 0
-  | n + 1, x, y, z =>
-    x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * interleave n (x / 2) (y / 2) (z / 2)
+def interleave (n : Nat) : Nat → Nat → Nat → Nat :=
+  Nat.rec (fun _ _ _ => 0)
+    (fun _ pack x y z =>
+      x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * pack (x / 2) (y / 2) (z / 2)) n
+
+private theorem interleave_succ (n x y z : Nat) :
+    interleave (n + 1) x y z =
+      x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * interleave n (x / 2) (y / 2) (z / 2) := rfl
+
+@[simp] theorem interleave_zero (x y z : Nat) : interleave 0 x y z = 0 := rfl
 
 /-- Gather bits `0, 3, 6, ...` of `m` into consecutive bits. -/
-def gather : Nat → Nat → Nat
-  | 0, _ => 0
-  | n + 1, m => m % 2 + 2 * gather n (m / 8)
+def gather (n : Nat) : Nat → Nat :=
+  Nat.rec (fun _ => 0) (fun _ unpack m => m % 2 + 2 * unpack (m / 8)) n
+
+private theorem gather_succ (n m : Nat) :
+    gather (n + 1) m = m % 2 + 2 * gather n (m / 8) := rfl
+
+@[simp] theorem gather_zero (m : Nat) : gather 0 m = 0 := rfl
 
 def deinterleaveX (n m : Nat) : Nat := gather n m
 def deinterleaveY (n m : Nat) : Nat := gather n (m / 2)
@@ -334,9 +346,9 @@ theorem mod_two_mul (x m : Nat) : x % (2 * m) = x % 2 + 2 * (x / 2 % m) :=
 
 theorem gather_interleave_x :
     ∀ (n x y z : Nat), gather n (interleave n x y z) = x % 2 ^ n
-  | 0, x, _, _ => by simp [gather, Nat.mod_one]
+  | 0, x, _, _ => by simp [Nat.mod_one]
   | n + 1, x, y, z => by
-    simp only [gather, interleave]
+    simp only [gather_succ, interleave_succ]
     have h1 : (x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * interleave n (x / 2) (y / 2) (z / 2)) % 2
         = x % 2 := by omega
     have h2 : (x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * interleave n (x / 2) (y / 2) (z / 2)) / 8
@@ -351,9 +363,9 @@ theorem morton_deinterleave_interleave (n x y z : Nat) :
   refine ⟨gather_interleave_x n x y z, ?_, ?_⟩
   · unfold deinterleaveY
     induction n generalizing x y z with
-    | zero => simp [gather, Nat.mod_one]
+    | zero => simp [Nat.mod_one]
     | succ n ih =>
-      simp only [gather, interleave]
+      simp only [gather_succ, interleave_succ]
       have h1 : (x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * interleave n (x / 2) (y / 2) (z / 2))
           / 2 % 2 = y % 2 := by omega
       have h2 : (x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * interleave n (x / 2) (y / 2) (z / 2))
@@ -361,9 +373,9 @@ theorem morton_deinterleave_interleave (n x y z : Nat) :
       rw [h1, h2, ih (x / 2) (y / 2) (z / 2), Nat.pow_succ, Nat.mul_comm _ 2, mod_two_mul]
   · unfold deinterleaveZ
     induction n generalizing x y z with
-    | zero => simp [gather, Nat.mod_one]
+    | zero => simp [Nat.mod_one]
     | succ n ih =>
-      simp only [gather, interleave]
+      simp only [gather_succ, interleave_succ]
       have h1 : (x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * interleave n (x / 2) (y / 2) (z / 2))
           / 4 % 2 = z % 2 := by omega
       have h2 : (x % 2 + 2 * (y % 2) + 4 * (z % 2) + 8 * interleave n (x / 2) (y / 2) (z / 2))
@@ -391,13 +403,13 @@ theorem morton_10bit_injective (x y z x' y' z' : Nat)
   exact ⟨a.1.symm.trans b.1, a.2.1.symm.trans b.2.1, a.2.2.symm.trans b.2.2⟩
 
 theorem interleave_lt : ∀ (n x y z : Nat), interleave n x y z < 2 ^ (3 * n)
-  | 0, _, _, _ => by simp [interleave]
+  | 0, _, _, _ => by simp
   | n + 1, x, y, z => by
     have ih := interleave_lt n (x / 2) (y / 2) (z / 2)
     have e : 2 ^ (3 * (n + 1)) = 8 * 2 ^ (3 * n) := by
       rw [show 3 * (n + 1) = 3 * n + 3 by omega, Nat.pow_add]
       omega
-    simp only [interleave]
+    simp only [interleave_succ]
     rw [e]
     omega
 

@@ -196,7 +196,7 @@ noncomputable def widthChoice : GroupChoice := fun _ width col doc =>
 noncomputable def render (width col : Nat) (mode : Mode) (doc : Doc) : List Piece :=
   renderWith widthChoice width col mode doc
 
-theorem comments_render_invariant (doc : Doc) (width col : Nat) :
+theorem stylus_format_preserves_comments (doc : Doc) (width col : Nat) :
     commentsOf (render width col .flat doc) =
     commentsOf (render width col .broken doc) := by
   exact (comments_renderWith widthChoice doc width col .flat).trans
@@ -204,13 +204,26 @@ theorem comments_render_invariant (doc : Doc) (width col : Nat) :
 
 -- Generic §39.4 subset/disjointness implication. This theorem does not assert
 -- that a production autofix satisfies its explicit subset premise.
-theorem projection_narrowing_preserves_disjointness
+theorem lint_autofix_preserves_caller_disjointness
     (leavesNew leavesOld callerOther : Nat -> Bool)
     (h_subset : forall f, leavesNew f = true -> leavesOld f = true)
     (h_disj : forall f, ¬(leavesOld f = true /\ callerOther f = true)) :
     forall f, ¬(leavesNew f = true /\ callerOther f = true) := by
   intro f h
   exact h_disj f ⟨h_subset f h.1, h.2⟩
+
+-- Names used by the formatter's proof bundle and audit reports.
+theorem comments_render_invariant (doc : Doc) (width col : Nat) :
+    commentsOf (render width col .flat doc) =
+    commentsOf (render width col .broken doc) :=
+  stylus_format_preserves_comments doc width col
+
+theorem projection_narrowing_preserves_disjointness
+    (leavesNew leavesOld callerOther : Nat -> Bool)
+    (h_subset : forall f, leavesNew f = true -> leavesOld f = true)
+    (h_disj : forall f, ¬(leavesOld f = true /\ callerOther f = true)) :
+    forall f, ¬(leavesNew f = true /\ callerOther f = true) :=
+  lint_autofix_preserves_caller_disjointness leavesNew leavesOld callerOther h_subset h_disj
 
 -- Closed checks expose the layout distinction, not merely a length/count.
 example : render 100 0 .flat (.concat [.comment "/* first */", .softLineOrSpace,
@@ -270,9 +283,9 @@ theorem narrowing_requires_subset :
 #print axioms docComments_concat
 #print axioms commentsOf_append
 #print axioms layoutWith_comments
-#print axioms comments_render_invariant
+#print axioms stylus_format_preserves_comments
 #print axioms comments_renderWith
 #print axioms comments_renderWith_invariant
-#print axioms projection_narrowing_preserves_disjointness
+#print axioms lint_autofix_preserves_caller_disjointness
 end Vesper.StylusSafety
 end

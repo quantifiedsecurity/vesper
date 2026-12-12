@@ -1,0 +1,157 @@
+// A single checked store into a sequence field of an inout record.
+use self::boolean_contract::{Parser, Report, erase_span, kind, take_word, unlocated, words};
+use self::collection_length::{FieldSpan, writable_receiver};
+use self::generic_slice_write::{
+    WriteClaim, ident, placed, post, receiver_place, same, same_place, update_obligation
+};
+use self::pact_contract::symbol;
+use self::replay::Capture;
+use self::sequence_store::Operation;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_r_brace, k_upper};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    owner: u32,
+    selected: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let receiver = symbol(inout p, k_upper())?;
+    if !take_word(inout p, in src, in ",") {
+        return Option::None;
+    }
+    let index = ident(inout p, in src)?;
+    if index == owner || !words(inout p, in src, in ": u64 ,") {
+        return Option::None;
+    }
+    let value = ident(inout p, in src)?;
+    if value == owner || value == index || !take_word(inout p, in src, in ":") {
+        return Option::None;
+    }
+    let element = symbol(inout p, k_upper())?;
+    if !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "requires")
+        || !same(inout p, in src, index)
+        || !take_word(inout p, in src, in "<")
+        || !same_place(inout p, in src, owner, Option::None)
+        || !take_word(inout p, in src, in ".")
+    {
+        return Option::None;
+    }
+    let field = placed(inout p, in src)?;
+    if !words(inout p, in src, in ". len ( )") {
+        return Option::None;
+    }
+    let first = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures") {
+        return Option::None;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    args.push(value);
+    let indices = ChunkSeq::new[u32]();
+    let (wanted, readback) = match post(
+        inout p,
+        in src,
+        owner,
+        Option::Some(field.sym),
+        index,
+        true,
+        false,
+        in args,
+        in indices
+    )? {
+        WriteClaim::Updated(wanted, readback) => (wanted, readback),
+        WriteClaim::Frame(_) => return Option::None,
+    };
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut stores = ChunkSeq::new[Operation]();
+    if kind(in p) != k_r_brace() {
+        if take_word(inout p, in src, in "let") {
+            let local = ident(inout p, in src)?;
+            if local == owner
+                || local == index
+                || local == value
+                || !take_word(inout p, in src, in "=")
+            {
+                return Option::None;
+            }
+        }
+        let actual_owner = receiver_place(inout p, in src)?;
+        if actual_owner.sym != owner || !take_word(inout p, in src, in ".") {
+            return Option::None;
+        }
+        let actual_field = placed(inout p, in src)?;
+        if actual_field.sym != field.sym || !words(inout p, in src, in ". try_set (") {
+            return Option::None;
+        }
+        let at = placed(inout p, in src)?;
+        if at.sym != index || !take_word(inout p, in src, in ",") {
+            return Option::None;
+        }
+        let row = placed(inout p, in src)?;
+        if row.sym != value || !words(inout p, in src, in ") ;") {
+            return Option::None;
+        }
+        stores.push(Operation::WriteField(actual_owner, actual_field, at, row));
+    }
+    let described = FieldSpan { start: field.start, end: field.end };
+    if !take_word(inout p, in src, in "}")
+        || !writable_receiver(inout p, in src, receiver, described, element)
+    {
+        return Option::None;
+    }
+    if !selected {
+        return Option::Some(unlocated(INVALID));
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut decline = 0u64;
+    let l = lowered_from_source(in executable.as_str(), inout decline)?;
+    if !self::sequence_store::agree(in l, in src, in stores) {
+        return Option::Some(unlocated(INVALID));
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        let mut ir = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout ir);
+        bind_program(inout receipts, in ir.as_slice());
+    }
+    let status = update_obligation(
+        in stores,
+        in args,
+        owner,
+        index,
+        wanted,
+        readback,
+        budget,
+        inout receipts
+    )
+        .unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: first, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

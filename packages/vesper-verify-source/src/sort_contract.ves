@@ -1,0 +1,471 @@
+// Normal-return induction on two sorting schemes. The structural premises
+// instantiate SortRunComposition.stableSort_contract and
+// SortPartitionSource.quick_refines / IntrosortPartition.sort_contract.
+// Both need the same comparator and held-item transfer, independently
+// checked below over arbitrary payload observations. No helper declarations
+// other than the parsed closed graph participate in this rule.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, ordinary_module, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use self::generic_slice_read::unsigned_literal;
+use self::sort_steps::{Insertion, insertion, passes, quick, standard_control};
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, INVALID, REFUTED, VERIFIED, UNKNOWN};
+use @vesper/coma::recipe::{Formula, formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+use @vesper/sugar::driver::{expand_module, imports_none};
+
+const TRANSFER_GOALS: u64 = 2;
+const FIRST_ORDERED_PAIR: u64 = 2;
+
+fn laws(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "requires forall ( | a : T | a . cmp ( a ) == Equal )")
+        && words(
+            inout p,
+            in src,
+            in "requires forall ( | a : T , b : T | ( a . cmp ( b ) == Less ) == ( b . cmp ( a ) == Greater ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "requires forall ( | a : T , b : T , c : T | ( a . cmp ( b ) != Greater && b . cmp ( c ) != Greater ) == > a . cmp ( c ) != Greater )"
+        )
+}
+
+fn ordered(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "ensures forall ( | i : Int , j : Int | ( 0 <= i && i < j && j < s . view ( ) . len ( ) ) == >"
+    )
+        && words(inout p, in src, in "s . view ( ) [ i ] . cmp ( s . view ( ) [ j ] ) != Greater )")
+}
+
+// The mapping is injective on the whole index interval. A comparison tie
+// is deliberately weaker than logical equality of the original payload.
+fn origins(inout p: Parser, in src: Slice[u8], stable: bool) -> bool {
+    words(
+        inout p,
+        in src,
+        in "ensures exists ( | p : Seq [ Int ] | p . len ( ) == old ( s . view ( ) ) . len ( ) && p . len ( ) == s . view ( ) . len ( )"
+    )
+        && words(
+            inout p,
+            in src,
+            in "&& forall ( | i : Int | ( 0 <= i && i < p . len ( ) ) == > ( 0 <= p [ i ] && p [ i ] < p . len ( )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& s . view ( ) [ i ] = ~ = old ( s . view ( ) ) [ p [ i ] ] ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& forall ( | i : Int , j : Int | ( 0 <= i && i < j && j < p . len ( ) ) == > p [ i ] != p [ j ] )"
+        )
+        && (!stable
+            || (words(
+                inout p,
+                in src,
+                in "&& forall ( | i : Int , j : Int | ( 0 <= i && i < j && j < p . len ( ) &&"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "s . view ( ) [ i ] . cmp ( s . view ( ) [ j ] ) == Equal ) == > p [ i ] < p [ j ] )"
+                )))
+        && take_word(inout p, in src, in ")")
+}
+
+fn driver(inout p: Parser, in src: Slice[u8], stable: bool) -> Option[bool] {
+    let relation = if stable { "<" } else { ">=" };
+    if !words(inout p, in src, in "{ let n = s . len ( ) ; if n")
+        || !take_word(inout p, in src, in relation)
+    {
+        return Option::None;
+    }
+    // The branch is monotone in n. Establishing that the first pair
+    // reaches the sorting path therefore covers every longer input too.
+    let cutoff = unsigned_literal(inout p, in src)?;
+    if cutoff < FIRST_ORDERED_PAIR {
+        return Option::None;
+    }
+    let includes_pair = cutoff == FIRST_ORDERED_PAIR;
+    if stable {
+        if !words(inout p, in src, in "{ return ; } let mut lo : u64 = 0 ; while lo < n {")
+            || !words(
+                inout p,
+                in src,
+                in "let hi = run_end ( lo , RUN , n ) ; insertion ( inout s , lo , hi ) ; lo = hi ; } ;"
+            )
+            || !words(
+                inout p,
+                in src,
+                in "if n <= RUN { return ; } when let Option :: Some ( first ) = s . try_get ( 0 ) {"
+            )
+            || !words(inout p, in src, in "merge_runs ( inout s , n , RUN , first ) ; } }")
+            || !passes(inout p, in src)
+        {
+            return Option::None;
+        }
+    } else if !words(inout p, in src, in "{ quick ( inout s , 0 , n , depth_limit ( n ) ) ; } }") {
+        return Option::None;
+    }
+    Option::Some(includes_pair)
+}
+
+fn equal(inout f: Formula, a: u64, b: u64) -> Option[u64] {
+    let forward = assume(inout f, a, b)?;
+    let backward = assume(inout f, b, a)?;
+    assertion(inout f, forward, backward)
+}
+
+// Equality of selected observations for all distinguishable heads is
+// equivalent to selection by strict order. This checks the dictionary
+// independently of the writes. A skipped pair fails on input [1,0].
+pub fn decision(
+    step: Insertion,
+    includes_pair: bool,
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut f = formula_new();
+    let less = atom(inout f)?;
+    let earlier = atom(inout f)?;
+    let later = atom(inout f)?;
+    let expected = branch(inout f, less, later, earlier)?;
+    let on_less = if step.on_less && includes_pair {
+        later
+    } else {
+        earlier
+    };
+    let otherwise = if step.otherwise && includes_pair {
+        later
+    } else {
+        earlier
+    };
+    let actual = branch(inout f, less, on_less, otherwise)?;
+    let agrees = equal(inout f, actual, expected)?;
+    let every = assume(inout f, less, less)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        every,
+        agrees,
+        budget,
+        inout receipts
+    ))
+}
+
+// On a shift, the held element occupies the predecessor's hole and its
+// predecessor moves right. Otherwise the old position remains untouched.
+// Check both destinations for every observation, including unequal probes
+// on entries with equal keys (SortPartitionSource.shift_observations).
+pub fn payload(step: Insertion, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let shift = atom(inout f)?;
+    let held = atom(inout f)?;
+    let old = atom(inout f)?;
+    let placed = if step.places_held { held } else { old };
+    let moved = if step.moves_old { old } else { held };
+    let left = branch(inout f, shift, placed, old)?;
+    let right = branch(inout f, shift, moved, placed)?;
+    let want_left = branch(inout f, shift, held, old)?;
+    let want_right = branch(inout f, shift, old, held)?;
+    let lhs = equal(inout f, left, want_left)?;
+    let rhs = equal(inout f, right, want_right)?;
+    let agrees = assertion(inout f, lhs, rhs)?;
+    let every = assume(inout f, shift, shift)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        every,
+        agrees,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in "pub fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let stable = take_word(inout p, in src, in "stable_sort");
+    if (!stable && !take_word(inout p, in src, in "sort"))
+        || !words(inout p, in src, in "[ T : mod copy + Ord ] ( inout s : Slice [ T ] )")
+    {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !laws(inout p, in src) {
+        return Option::None;
+    }
+    let order = w32(in p.tokens.start, p.pos);
+    if !ordered(inout p, in src) {
+        return Option::None;
+    }
+    let order_end = p.last_end;
+    let permutation = w32(in p.tokens.start, p.pos);
+    if !origins(inout p, in src, stable) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let includes_pair = driver(inout p, in src, stable)?;
+    let step = insertion(inout p, in src, stable)?;
+    if (!stable && !quick(inout p, in src)) || !standard_control(inout p, in src) {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let expanded = match expand_module(in erased, in imports_none()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::Some(unlocated(INVALID)),
+    };
+    let executable = String::from_utf8(in expanded.source.as_slice())?;
+    if has_contract(in expanded.source.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+    {
+        return Option::Some(unlocated(INVALID));
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(TRANSFER_GOALS);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in expanded.source.as_slice());
+    }
+    let status = decision(step, includes_pair, budget, inout receipts).unwrap_or(INVALID);
+    if status != VERIFIED {
+        // A failed induction step alone need not be a counterexample.
+        if status == REFUTED && includes_pair {
+            return Option::Some(unlocated(INVALID));
+        }
+        return Option::Some(Report { status: status, start: order, end: order_end });
+    }
+    let moved = payload(step, budget, inout receipts).unwrap_or(INVALID);
+    if moved != VERIFIED {
+        return Option::Some(Report {
+            status: if moved == REFUTED { INVALID } else { moved },
+            start: permutation,
+            end: end
+        });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}
+
+// For a Boolean result, equality of arbitrary observations of true and
+// false is equivalent to equality of the returned truth values.
+fn compare_goal(
+    indexed: bool,
+    on_less: bool,
+    otherwise: bool,
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut f = formula_new();
+    let less = atom(inout f)?;
+    let yes = atom(inout f)?;
+    let no = atom(inout f)?;
+    let mut actual = branch(
+        inout f,
+        less,
+        if on_less { yes } else { no },
+        if otherwise { yes } else { no }
+    )?;
+    let mut test = less;
+    if indexed {
+        let i = atom(inout f)?;
+        let j = atom(inout f)?;
+        let second = branch(inout f, j, actual, no)?;
+        actual = branch(inout f, i, second, no)?;
+        let present = assertion(inout f, i, j)?;
+        test = assertion(inout f, present, less)?;
+    }
+    let wanted = branch(inout f, test, yes, no)?;
+    let agrees = equal(inout f, actual, wanted)?;
+    let every = assume(inout f, less, less)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        every,
+        agrees,
+        budget,
+        inout receipts
+    ))
+}
+
+// At an arbitrary probe k, try_set changes the observation only if the
+// store reaches k. Coincident indices imply equal original observations.
+// Otherwise both guarded reads must succeed before either store runs.
+pub fn exchange_goal(restores: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let i = atom(inout f)?;
+    let j = atom(inout f)?;
+    let at_i = atom(inout f)?;
+    let at_j = atom(inout f)?;
+    let a = atom(inout f)?;
+    let b = atom(inout f)?;
+    let prior = atom(inout f)?;
+    let same = assertion(inout f, at_i, at_j)?;
+    let equal_values = equal(inout f, a, b)?;
+    let premise = assume(inout f, same, equal_values)?;
+    let first = branch(inout f, at_i, b, prior)?;
+    let second = branch(inout f, at_j, if restores { a } else { b }, first)?;
+    let after_j = branch(inout f, j, second, prior)?;
+    let actual = branch(inout f, i, after_j, prior)?;
+    let enabled = assertion(inout f, i, j)?;
+    let right = branch(inout f, at_j, a, prior)?;
+    let moved = branch(inout f, at_i, b, right)?;
+    let wanted = branch(inout f, enabled, moved, prior)?;
+    let agrees = equal(inout f, actual, wanted)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        premise,
+        agrees,
+        budget,
+        inout receipts
+    ))
+}
+
+fn exchanged(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "ensures ( ( i < s . len ( ) && j < s . len ( ) ) == > ( s . try_get ( i ) = ~ = old ( s . try_get ( j ) )"
+    )
+        && words(inout p, in src, in "&& s . try_get ( j ) = ~ = old ( s . try_get ( i ) ) ) )")
+        && words(
+            inout p,
+            in src,
+            in "&& forall ( | k : Int | ( 0 <= k && k < s . view ( ) . len ( )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& ( i >= s . len ( ) || j >= s . len ( ) || ( k != i . view ( ) && k != j . view ( ) ) ) )"
+        )
+        && words(inout p, in src, in "== > s . view ( ) [ k ] = ~ = old ( s . view ( ) ) [ k ] )")
+}
+
+pub fn helper(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let saved = p.pos;
+    let last = p.last_end;
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let indexed = spells(in p, in src, in "lt_at");
+    let exchange = spells(in p, in src, in "swap_at");
+    p.pos = saved;
+    p.last_end = last;
+    let header = if indexed {
+        self::sort_steps::INDEX_HEADER
+    } else if exchange {
+        self::sort_steps::SWAP_HEADER
+    } else {
+        self::sort_steps::COMPARE_HEADER
+    };
+    if !words(inout p, in src, in header) {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    let claim = if indexed {
+        words(
+            inout p,
+            in src,
+            in "ensures result == ( i < s . len ( ) && j < s . len ( ) && s [ i ] . cmp ( s [ j ] ) == Less )"
+        )
+    } else if exchange {
+        exchanged(inout p, in src)
+    } else {
+        words(inout p, in src, in "ensures result == ( a . cmp ( b ) == Less )")
+    };
+    if !claim {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let (on_less, otherwise) = if exchange {
+        (self::sort_steps::exchange_pair(inout p, in src)?, false)
+    } else if indexed {
+        if !self::sort_steps::load_pair(inout p, in src) {
+            return Option::None;
+        }
+        let constant = take_word(inout p, in src, in "false");
+        if (!constant && !words(inout p, in src, in "lt ( a , b )"))
+            || !take_word(inout p, in src, in "}")
+            || !words(inout p, in src, in self::sort_steps::COMPARE_HEADER)
+        {
+            return Option::None;
+        }
+        let (yes, no) = self::sort_steps::comparator(inout p, in src)?;
+        (!constant && yes, !constant && no)
+    } else {
+        self::sort_steps::comparator(inout p, in src)?
+    };
+    if ((indexed || exchange) && !self::sort_steps::guard_rule(inout p, in src))
+        || self::boolean_contract::kind(in p) != @vesper/front::kinds::k_eof()
+    {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let expanded = match expand_module(in erased, in imports_none()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::Some(unlocated(INVALID)),
+    };
+    let executable = String::from_utf8(in expanded.source.as_slice())?;
+    if !ordinary_module(in executable.as_str()) || !checked_collects_clean(in executable.as_str()) {
+        return Option::Some(unlocated(INVALID));
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in expanded.source.as_slice());
+    }
+    let result = if exchange {
+        exchange_goal(on_less, budget, inout receipts)
+    } else {
+        compare_goal(indexed, on_less, otherwise, budget, inout receipts)
+    };
+    let status = result.unwrap_or(INVALID);
+    if status == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: status, start: start, end: end })
+}

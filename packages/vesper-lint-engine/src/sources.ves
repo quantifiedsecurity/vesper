@@ -1,0 +1,460 @@
+// Stage 2 package lint. Resolve manifest policy before inspecting any sources.
+// WASI paths are relative to the preopened directory. Do not follow links or
+// let ".." or a symlink hide an enclosing manifest.
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper-std/fs::{IoError, kind_dir, kind_file, read_nofollow_limit, symlink_metadata_path};
+use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use self::{
+    MAX_SOURCE_BYTES, analyze_source, invalid_report, lint_refusal, put, put_json_string,
+    put_number, same_text
+};
+use self::settings::{MAX_CONFIG_BYTES, Policy, configured_policy};
+
+const SEP: u8 = 47;
+const DOT: u8 = 46;
+const LF: u8 = 10;
+const BACKSLASH: u8 = 92;
+const HERE: Str = ".";
+const MANIFEST: Str = "Loom.toml";
+const SOURCE: Str = ".ves";
+const BUILD: Str = "target";
+const BAZEL: Str = "bazel-";
+// SourceLimits::default() in src/tooling/doc/sources.rs.
+const FILE_LIMIT: u64 = 1024;
+const ENTRY_LIMIT: u64 = 65536;
+// Space retained below the per-file analysis scratch on Stage 2's bump heap.
+const REPORT_SPARE: u64 = 65536;
+const DEPTH_LIMIT: u64 = 64;
+const ANCESTOR_LIMIT: u64 = 256;
+const REFUSED: Str = "lint source exceeds the supported Stage 2 analysis";
+const DENIED: Str = "lint policy denied remaining findings or unavailable analysis";
+const INVALID_POLICY: Str = "cannot load bounded lint policy";
+const DISCOVERY_LIMIT: Str = "lint package exceeds source discovery limits";
+
+pub struct Output {
+    stdout: ChunkSeq[u8],
+    error: ChunkSeq[u8],
+}
+
+struct Sources {
+    entries: u64,
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+const CHECKED_FILE: u64 = 0;
+const DENIED_FILE: u64 = 1;
+const FAILED_FILE: u64 = 2;
+
+fn text(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    o.extend(in bytes);
+    o
+}
+
+fn invalid(in reason: Str, json: bool) -> Output {
+    let message = text(in reason.as_bytes());
+    let stdout = if json {
+        invalid_report(in message.as_slice())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    Output { stdout: stdout, error: message }
+}
+
+fn join(in base: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut full = text(in base);
+    if base.len() != 0 {
+        full.push(SEP);
+    }
+    full.extend(in name);
+    full
+}
+
+fn kind(in path: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        symlink_metadata_path(in path).kind
+    } with {
+        return v => v,
+        raise(_e, _) => 0,
+    }
+}
+
+fn manifest(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let file = join(in dir, in MANIFEST.as_bytes());
+    kind(in file.as_slice()) == kind_file()
+}
+
+// Check every path component before using it. Normalize "." and repeated
+// separators so walking back up cannot skip the nearest manifest.
+fn normalize(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if path.len() == 0 || path.try_get(0).unwrap_or(0) == SEP {
+        return Option::None;
+    }
+    let mut dir = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(path.len(), 1) {
+        let c = path.try_get(i).unwrap_or(SEP);
+        if c == BACKSLASH {
+            return Option::None;
+        }
+        if c != SEP {
+            continue;
+        }
+        if start < i && !same_text(in path, start, i, in HERE.as_bytes()) {
+            if same_text(in path, start, i, in "..".as_bytes()) {
+                return Option::None;
+            }
+            if dir.len() != 0 {
+                dir.push(SEP);
+            }
+            dir.extend(in path[start..i]);
+            let k = kind(in dir.as_slice());
+            if k != kind_dir() && (i != path.len() || k != kind_file()) {
+                return Option::None;
+            }
+        }
+        start = wrapping_add(i, 1);
+    }
+    if dir.len() == 0 {
+        dir.push(DOT);
+    }
+    Option::Some(dir)
+}
+
+fn parent(inout dir: ChunkSeq[u8]) {
+    let mut n: u64 = 0;
+    for i in 0..dir.len() {
+        if dir.try_get(i).unwrap_or(0) == SEP {
+            n = i;
+        }
+    }
+    dir.truncate(n);
+    if n == 0 {
+        dir.push(DOT);
+    }
+}
+
+fn read_bounded(in path: Slice[u8], limit: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let opened = read_nofollow_limit(in path, wrapping_add(limit, 1));
+        if opened.id.regular && opened.id.size <= limit && opened.bytes.len() <= limit {
+            Option::Some(opened.bytes)
+        } else {
+            Option::None
+        }
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+fn check_file(
+    in path: Slice[u8],
+    in policy: Policy,
+    json: bool,
+    inout denied: bool
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let bytes = match read_bounded(in path, MAX_SOURCE_BYTES) {
+        Option::Some(b) => b,
+        Option::None => return Result::Err(text(in "cannot read bounded lint source".as_bytes())),
+    };
+    let refusal = lint_refusal(in bytes.as_slice());
+    if refusal.found {
+        return Result::Err(refusal.error);
+    }
+    let run = analyze_source(
+        in bytes.as_slice(),
+        json,
+        in policy.levels.as_slice(),
+        in policy.provenance.as_slice()
+    );
+    if run.error.as_bytes().len() != 0 {
+        return Result::Err(text(in run.error.as_bytes()));
+    }
+    if run.declined {
+        return Result::Err(text(in REFUSED.as_bytes()));
+    }
+    denied = run.denied;
+    Result::Ok(run.stdout)
+}
+
+fn file_report(
+    inout output: ChunkSeq[u8],
+    in name: Slice[u8],
+    in path: Slice[u8],
+    in policy: Policy,
+    json: bool
+) -> u64 eff [Ffi[StdFs]] {
+    let mut status = CHECKED_FILE;
+    if json {
+        put(inout output, in "{\"path\":");
+        put_json_string(inout output, in name);
+    }
+    let mut denied = false;
+    match check_file(in path, in policy, json, inout denied) {
+        Result::Ok(report) => {
+            if denied {
+                status = DENIED_FILE;
+            }
+            if json {
+                put(inout output, in ",\"report\":");
+                output.extend(in report.as_slice());
+            } else {
+                let mut start: u64 = 0;
+                for i in 0..report.len() {
+                    if report.try_get(i).unwrap_or(0) == LF {
+                        output.extend(in name);
+                        put(inout output, in ": ");
+                        let end = wrapping_add(i, 1);
+                        output.extend(in report[start..end]);
+                        start = end;
+                    }
+                }
+            }
+        },
+        Result::Err(message) => {
+            status = FAILED_FILE;
+            if json {
+                put(inout output, in ",\"error\":");
+                put_json_string(inout output, in message.as_slice());
+            } else {
+                output.extend(in name);
+                put(inout output, in ": error: ");
+                output.extend(in message.as_slice());
+                output.push(LF);
+            }
+        },
+    }
+    if json {
+        put(inout output, in "}");
+    }
+    status
+}
+
+// Visit in sorted path-component order. Recurse only into ordinary
+// directories without a manifest. Fail the package on a partial walk.
+fn visit(
+    inout sources: Sources,
+    in dir: Slice[u8],
+    in relative: Slice[u8],
+    depth: u64
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    if depth > DEPTH_LIMIT {
+        return false;
+    }
+    let entries = list_dir_path(in dir);
+    let count = entry_count(in entries);
+    if count > wrapping_sub(ENTRY_LIMIT, sources.entries) {
+        return false;
+    }
+    sources.entries = wrapping_add(sources.entries, count);
+    for i in 0..count {
+        let start = entry_start(in entries, i);
+        let end = entry_end(in entries, i);
+        let name = entries.bytes[start..end];
+        match String::from_utf8(in name) {
+            Option::Some(_) => {},
+            Option::None => return false,
+        }
+        if name.try_get(0).unwrap_or(0) == DOT
+            || same_text(in name, 0, name.len(), in BUILD.as_bytes())
+            || same_text(in name, 0, BAZEL.len(), in BAZEL.as_bytes())
+        {
+            continue;
+        }
+        let k = entry_kind(in entries, i);
+        let full = join(in dir, in name);
+        let local = join(in relative, in name);
+        if k == kind_dir() && !manifest(in full.as_slice()) {
+            if !visit(
+                inout sources,
+                in full.as_slice(),
+                in local.as_slice(),
+                wrapping_add(depth, 1)
+            ) {
+                return false;
+            }
+        } else if k == kind_file()
+            && name.len() >= SOURCE.len()
+            && same_text(
+                in name,
+                wrapping_sub(name.len(), SOURCE.len()),
+                name.len(),
+                in SOURCE.as_bytes()
+            )
+        {
+            if sources.ends.len() >= FILE_LIMIT {
+                return false;
+            }
+            sources.names.extend(in local.as_slice());
+            let boundary = sources.names.len();
+            sources.ends.push(boundary);
+        }
+    }
+    true
+}
+
+fn package_report(
+    in dir: Slice[u8],
+    in policy: Policy,
+    in config: Slice[u8],
+    json: bool
+) -> Output eff [Ffi[StdFs]] {
+    // Discovery must succeed in full before we inspect the first file.
+    let mut sources = Sources {
+        entries: 0,
+        names: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64]()
+    };
+    let walked = handle Fail[IoError] in {
+        visit(inout sources, in dir, in "".as_bytes(), 0)
+    } with {
+        return v => Option::Some(v),
+        raise(_e, _) => Option::None,
+    };
+    let complete = match walked {
+        Option::Some(done) => done,
+        Option::None => return invalid(in "could not enumerate lint package", json),
+    };
+    if !complete {
+        return invalid(in DISCOVERY_LIMIT, json);
+    }
+    if sources.ends.len() == 0 {
+        return invalid(in "no .ves sources found under package root", json);
+    }
+    let mut output = ChunkSeq::new[u8]();
+    let mut failed: u64 = 0;
+    let mut denied: u64 = 0;
+    if json {
+        put(inout output, in "{\"files\":[");
+    }
+    let mut start: u64 = 0;
+    for i in 0..sources.ends.len() {
+        let end = sources.ends.try_get(i).unwrap_or(start);
+        let local = sources.names[start..end];
+        if json && i != 0 {
+            put(inout output, in ",");
+        }
+        // The report only grows. When the append fits the reserved space,
+        // all live buffers are below the mark. Keep the counters in scalar locals. A larger report
+        // may have moved the buffer, in which case keep the new allocation.
+        output.reserve(REPORT_SPARE);
+        let reserved = wrapping_add(output.len(), REPORT_SPARE);
+        let scratch = stage2_heap_mark();
+        let full = join(in dir, in local);
+        let status = file_report(inout output, in local, in full.as_slice(), in policy, json);
+        if scratch != 0 && output.len() <= reserved {
+            stage2_heap_reset(scratch);
+        }
+        if status == FAILED_FILE {
+            failed = wrapping_add(failed, 1);
+        }
+        if status == DENIED_FILE {
+            denied = wrapping_add(denied, 1);
+        }
+        start = end;
+    }
+    let mut error = ChunkSeq::new[u8]();
+    if failed != 0 {
+        put(inout error, in "lint failed on ");
+        put_number(inout error, failed);
+        put(inout error, in " source file(s)");
+    } else if denied != 0 {
+        put(inout error, in DENIED);
+    }
+    if json {
+        put(inout output, in "],\"manifest\":");
+        if config.len() != 0 {
+            put_json_string(inout output, in config);
+        } else {
+            put(inout output, in "null");
+        }
+        put(inout output, in ",\"root\":");
+        put_json_string(inout output, in dir);
+        put(inout output, in ",\"schema_version\":1,\"status\":\"");
+        put(
+            inout output,
+            in if failed != 0 {
+                "failed"
+            } else if denied != 0 {
+                "denied"
+            } else {
+                "passed"
+            }
+        );
+        put(inout output, in "\"}\n");
+    } else {
+        put(inout output, in "lint: ");
+        put_number(inout output, sources.ends.len());
+        put(inout output, in " file(s) under ");
+        output.extend(in dir);
+        put(inout output, in ", ");
+        put_number(inout output, failed);
+        put(inout output, in " failed, ");
+        put_number(inout output, denied);
+        put(inout output, in " denied\n");
+    }
+    Output { stdout: output, error: error }
+}
+
+pub fn lint_path(
+    has_path: bool,
+    in path: Slice[u8],
+    json: bool,
+    explicit: bool,
+    in config: Slice[u8]
+) -> Output eff [Ffi[StdFs]] {
+    let start = if has_path {
+        match normalize(in path) {
+            Option::Some(p) => p,
+            Option::None => return invalid(in "expected a regular relative lint path", json),
+        }
+    } else {
+        text(in HERE.as_bytes())
+    };
+    if kind(in start.as_slice()) != kind_dir() {
+        return invalid(in "expected a lint package directory", json);
+    }
+    let mut dir = text(in start.as_slice());
+    let mut discovered = ChunkSeq::new[u8]();
+    for _level in 0..ANCESTOR_LIMIT {
+        if manifest(in dir.as_slice()) {
+            discovered = join(in dir.as_slice(), in MANIFEST.as_bytes());
+            break;
+        }
+        if same_text(in dir.as_slice(), 0, dir.len(), in HERE.as_bytes()) {
+            break;
+        }
+        parent(inout dir);
+    }
+    let selected = if explicit {
+        match normalize(in config) {
+            Option::Some(p) => p,
+            Option::None => return invalid(in INVALID_POLICY, json),
+        }
+    } else {
+        text(in discovered.as_slice())
+    };
+    let bytes = if selected.len() == 0 {
+        ChunkSeq::new[u8]()
+    } else {
+        match read_bounded(in selected.as_slice(), MAX_CONFIG_BYTES) {
+            Option::Some(b) => b,
+            Option::None => return invalid(in INVALID_POLICY, json),
+        }
+    };
+    let policy = match configured_policy(
+        in selected.as_slice(),
+        in bytes.as_slice(),
+        explicit,
+        json
+    ) {
+        Option::Some(p) => p,
+        Option::None => return invalid(in INVALID_POLICY, json),
+    };
+    if discovered.len() == 0 {
+        return package_report(in start.as_slice(), in policy, in discovered.as_slice(), json);
+    }
+    package_report(in dir.as_slice(), in policy, in discovered.as_slice(), json)
+}

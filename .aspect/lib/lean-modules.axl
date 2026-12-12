@@ -1,0 +1,45 @@
+"""Locate repository Lean modules and order them after their imports."""
+
+load("./process.axl", "capture")
+
+def lean_modules(ctx, root):
+    paths = capture(ctx, "find", [root, "-type", "f", "-name", "*.lean", "-print0"], root).split("\x00")[:-1]
+    modules = {}
+    for path in sorted(paths):
+        relative = path[len(root.rstrip("/")) + 1:]
+        name = relative[:-5].replace("/", ".")
+        imports = []
+        for line in ctx.std.fs.read_to_string(path).splitlines():
+            words = line.strip().split()
+            if words and words[0] == "public":
+                words = words[1:]
+            if words and words[0] == "import":
+                imports.extend(words[1:])
+        modules[name] = struct(tree = root, relative = relative, imports = imports)
+    return modules
+
+def lean_order(modules, roots = None):
+    order, states = [], {}
+    # Iterate over explicit DFS frames. Each node is entered and left once,
+    # and every import can add one pending frame.
+    limit = len(modules) * 2
+    for node in modules.values():
+        limit += len(node.imports)
+    pending = [(name, False) for name in reversed(modules.keys() if roots == None else roots)]
+    for _ in range(limit):
+        if not pending:
+            break
+        name, leaving = pending.pop()
+        state = states.get(name)
+        if leaving:
+            states[name] = "done"
+            order.append(name)
+        elif name in modules and state != "done":
+            if state == "active":
+                fail("Lean import cycle through " + name)
+            states[name] = "active"
+            pending.append((name, True))
+            pending.extend([(dependency, False) for dependency in reversed(modules[name].imports)])
+    if pending:
+        fail("Incomplete Lean import traversal")
+    return order

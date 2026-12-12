@@ -7,10 +7,13 @@ const LEAF_SPLIT_AT: u64 = 8;
 const INTERNAL_KEY_WIDTH: u64 = 16;
 const INTERNAL_CHILD_WIDTH: u64 = 17;
 
+// @verify ensures result == 18446744073709551615
 fn none_id() -> u64 {
     18446744073709551615
 }
 
+// @verify ensures (i < s.len()) ==> result =~= s[i]
+// @verify ensures (i >= s.len()) ==> result =~= fallback
 fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
     match s.try_get(i) {
         Option::Some(x) => x,
@@ -19,6 +22,10 @@ fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
 }
 
 // Each occupied leaf slot pairs a key with its position in the dense arena.
+// @verify requires slot < keys.len()
+// @verify requires slot < ids.len()
+// @verify ensures Option::Some(keys.view()) =~= old(keys.view()).updated(slot, key)
+// @verify ensures Option::Some(ids.view()) =~= old(ids.view()).updated(slot, value_id)
 fn write_leaf_entry[K: mod copy](
     inout keys: ChunkSeq[K],
     inout ids: ChunkSeq[u64],
@@ -33,6 +40,7 @@ fn write_leaf_entry[K: mod copy](
 // Both leaf shifts and sibling copies move toward higher addresses. Copy the
 // high end first so an overlapping insertion keeps its lower source intact.
 // An occupied row bounds recursion by the BTree fanout.
+// @verify ensures arena.len() == old(arena.len())
 fn copy_leaf_range[T: mod copy](
     inout arena: ChunkSeq[T],
     source: u64,
@@ -48,6 +56,7 @@ fn copy_leaf_range[T: mod copy](
     }
 }
 
+// @verify ensures keys.len() == old(keys.len()) && ids.len() == old(ids.len())
 fn copy_leaf_entries[K: mod copy](
     inout keys: ChunkSeq[K],
     inout ids: ChunkSeq[u64],
@@ -61,6 +70,7 @@ fn copy_leaf_entries[K: mod copy](
     copy_leaf_range(inout ids, source, destination, count, id_fallback);
 }
 
+// @verify ensures slot < ids.len() ==> ids[slot] == v
 fn insert_leaf_entries[K: mod copy](
     inout keys: ChunkSeq[K],
     inout ids: ChunkSeq[u64],
@@ -74,6 +84,7 @@ fn insert_leaf_entries[K: mod copy](
 }
 
 // Insert an entry into a leaf with room, advancing its occupied count.
+// @verify ensures leaf < counts.len() ==> counts[leaf] == wrapping_add(old(counts[leaf]), 1)
 fn insert_leaf_row[K: mod copy](
     inout keys: ChunkSeq[K],
     inout ids: ChunkSeq[u64],
@@ -91,6 +102,7 @@ fn insert_leaf_row[K: mod copy](
 }
 
 // Move the upper half to a newly allocated leaf and expose both occupied rows.
+// @verify ensures right < counts.len() ==> counts[right] == LEAF_SPLIT_AT
 fn split_leaf_rows[K: mod copy](
     inout keys: ChunkSeq[K],
     inout ids: ChunkSeq[u64],
@@ -115,6 +127,7 @@ fn split_leaf_rows[K: mod copy](
 }
 
 // Append the owned value and its reverse key at the same dense index.
+// @verify ensures result == old(vals.len()) && result < vals.len()
 fn push_value[K: mod copy, V: mod affine](
     inout vals: ChunkSeq[V],
     inout vkeys: ChunkSeq[K],
@@ -128,6 +141,9 @@ fn push_value[K: mod copy, V: mod affine](
 }
 
 // Exchange the payload at a dense value slot and return its previous owner.
+// @verify ensures result =~= old(values.try_get(id))
+// @verify ensures (id < old(values.len())) ==> Option::Some(values.view()) =~= old(values.view()).updated(id, old(v))
+// @verify ensures (id >= old(values.len())) ==> values.view() =~= old(values.view())
 fn replace_value[V: mod affine](inout values: ChunkSeq[V], id: u64, sink v: V) -> Option[V] {
     match values.try_get_mut(id) {
         Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
@@ -136,6 +152,7 @@ fn replace_value[V: mod affine](inout values: ChunkSeq[V], id: u64, sink v: V) -
 }
 
 // Splice a newly allocated right leaf into the cursor chain.
+// @verify ensures leaf < forward.len() ==> forward[leaf] == right
 fn link_leaf_after(
     inout forward: ChunkSeq[u64],
     inout backward: ChunkSeq[u64],
@@ -153,6 +170,7 @@ fn link_leaf_after(
 
 // Extend the scratch rows by one column of the parent, inserting the
 // propagated separator before the old key and its child after the old child.
+// @verify ensures kids.len() > old(kids.len())
 fn append_parent_entries[K: mod copy](
     inout keys: ChunkSeq[K],
     inout kids: ChunkSeq[u64],
@@ -180,6 +198,7 @@ fn append_parent_entries[K: mod copy](
 
 // Visit all occupied columns, including the last child. An internal row
 // contains at most one more child than the separator fanout.
+// @verify ensures kids.len() > old(kids.len())
 fn append_parent_row[K: mod copy](
     inout keys: ChunkSeq[K],
     inout kids: ChunkSeq[u64],
@@ -225,6 +244,7 @@ fn append_parent_row[K: mod copy](
 
 // Copy occupied columns from the temporary split row to their arena slots.
 // The temporary keys and children are independent of the destination arenas.
+// @verify ensures target.len() == old(target.len())
 fn copy_parent_range[T: mod copy](
     inout target: ChunkSeq[T],
     in buffer: Slice[T],
@@ -241,6 +261,7 @@ fn copy_parent_range[T: mod copy](
     }
 }
 
+// @verify ensures node < counts.len() ==> counts[node] == count
 fn write_internal_row[K: mod copy](
     inout keys: ChunkSeq[K],
     inout kids: ChunkSeq[u64],
@@ -274,6 +295,7 @@ fn write_internal_row[K: mod copy](
 
 // Append a fixed number of padding slots. Both callers bound the count by
 // the node fanout; earlier rows keep their arena indices.
+// @verify ensures arena.len() == wrapping_add(old(arena.len()), count)
 fn pad_node_row[T: mod copy](inout arena: ChunkSeq[T], count: u64, value: T) {
     if count != 0 {
         arena.push(value);
@@ -281,6 +303,7 @@ fn pad_node_row[T: mod copy](inout arena: ChunkSeq[T], count: u64, value: T) {
     }
 }
 
+// @verify ensures result == old(counts.len()) && result < counts.len()
 fn allocate_leaf[K: mod copy](
     inout keys: ChunkSeq[K],
     inout ids: ChunkSeq[u64],
@@ -298,6 +321,7 @@ fn allocate_leaf[K: mod copy](
     leaf
 }
 
+// @verify ensures result == old(counts.len()) && result < counts.len()
 fn allocate_internal[K: mod copy](
     inout keys: ChunkSeq[K],
     inout kids: ChunkSeq[u64],
@@ -313,6 +337,7 @@ fn allocate_internal[K: mod copy](
 
 impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     // A new empty leaf, padded with `k`.
+    // @verify ensures result == old(self.lcount.len()) && result < self.lcount.len()
     fn new_leaf(inout self, k: K) -> u64 {
         allocate_leaf(
             inout self.lkeys,
@@ -325,6 +350,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     }
 
     // A new empty internal node, padded with `k`.
+    // @verify ensures result == old(self.icount.len()) && result < self.icount.len()
     fn new_internal(inout self, k: K) -> u64 {
         allocate_internal(inout self.ikeys, inout self.ikids, inout self.icount, k)
     }
@@ -434,6 +460,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
 
     // After the child at `slots[depth]` of `path[depth]` split, insert the
     // separator `sep` and the new right child, splitting upwards.
+    // @verify ensures self.len == old(self.len)
     fn insert_parent(inout self, first_sep: K, first_child: u64) {
         let mut sep = first_sep;
         let mut child = first_child;
@@ -490,6 +517,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
 
     // Fill `node` with `count` separators from `split_keys[from..]` and
     // `count + 1` children from `split_kids[from..]`.
+    // @verify ensures node < self.icount.len() ==> self.icount[node] == count
     fn write_internal(inout self, node: u64, from: u64, count: u64, kfill: K, cfill: u64) {
         write_internal_row(
             inout self.ikeys,
@@ -507,6 +535,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
 
     // Move the value at position `id` (of key `k`) out. The last value
     // takes its position, and its leaf entry is renamed.
+    // @verify ensures id >= old(self.vals.len()) ==> result =~= Option::None
     fn take_value(inout self, id: u64, k: K) -> Option[V] {
         let n = self.vals.len();
         if id >= n {
@@ -534,6 +563,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     }
 
     // Remove `k`; its value, moved out, if it was present.
+    // @verify ensures old(self.root) == none_id() ==> result =~= Option::None
     pub fn remove(inout self, k: K) -> Option[V] {
         if self.root == none_id() {
             return Option::None;

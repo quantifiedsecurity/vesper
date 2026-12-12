@@ -1,0 +1,328 @@
+// BTreeArenaContract.ParentCells.execute_insert_stores supplies the
+// root/replace/leaf/cascade rules. Use the exact arena, cursor and comparator
+// operations from the checked unit before joining the four exits.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, ordinary_module, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use self::btree_steps::reassemble;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, UNKNOWN, INVALID, VERIFIED};
+use @vesper/coma::recipe::{Formula, formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+
+pub const VALID: Str = "btree_valid";
+const PUSH: Str = "let id = push_value ( inout self . vals , inout self . vkeys , k , sink v ) ;";
+const ARENAS: Str = "( inout self . lkeys , inout self . lvids , inout self . lcount ,";
+const REPLACE: Str = "replace_value ( inout self . vals , id , sink v ) ;";
+const MISS: Str = "return Option :: None ;";
+
+copy enum Claim {
+    TreeShape,
+    TreeBindings,
+    TreeReplaced,
+    CursorOrder
+}
+
+copy struct Post {
+    claim: Claim,
+    start: u64,
+    end: u64
+}
+copy struct Edit {
+    replaces: bool,
+    return_old: bool,
+    increment: bool
+}
+
+fn laws(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "requires forall ( | a : K | a . cmp ( a ) == Equal )")
+        && words(
+            inout p,
+            in src,
+            in "requires forall ( | a : K , b : K | ( a . cmp ( b ) == Less ) == ( b . cmp ( a ) == Greater ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "requires forall ( | a : K , b : K , c : K | ( a . cmp ( b ) != Greater && b . cmp ( c ) != Greater ) == > a . cmp ( c ) != Greater )"
+        )
+        && words(inout p, in src, in "requires btree_valid ( self )")
+}
+fn observation(inout p: Parser, in src: Slice[u8]) -> Option[Claim] {
+    if take_word(inout p, in src, in VALID) {
+        if words(inout p, in src, in "( self )") {
+            return Option::Some(Claim::TreeShape);
+        }
+    } else if take_word(inout p, in src, in "result") {
+        if words(inout p, in src, in "= ~ = old ( btree_bindings ( self ) ) . get ( k )") {
+            return Option::Some(Claim::TreeReplaced);
+        }
+    } else if take_word(inout p, in src, in "btree_bindings") {
+        if words(
+            inout p,
+            in src,
+            in "( self ) = ~ = old ( btree_bindings ( self ) ) . inserted ( k , old ( v ) )"
+        ) {
+            return Option::Some(Claim::TreeBindings);
+        }
+    } else if words(inout p, in src, in "is_sorted ( btree_keys ( self ) )") {
+        return Option::Some(Claim::CursorOrder);
+    }
+    Option::None
+}
+
+fn insert_row(inout p: Parser, in src: Slice[u8], in leaf: Str, in index: Str) -> bool {
+    take_word(inout p, in src, in "insert_leaf_row")
+        && words(inout p, in src, in ARENAS)
+        && take_word(inout p, in src, in leaf)
+        && take_word(inout p, in src, in ",")
+        && words(inout p, in src, in index)
+        && words(inout p, in src, in ", k , id ) ;")
+}
+fn fresh_root(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "if self . root == none_id ( ) { let leaf = self . new_leaf ( k ) ;")
+        && words(inout p, in src, in PUSH)
+        && insert_row(inout p, in src, in "leaf", in "0")
+        && words(inout p, in src, in "self . root = leaf ; self . height = 0 ; self . len = 1 ;")
+        && words(inout p, in src, in MISS)
+        && take_word(inout p, in src, in "}")
+}
+fn descend(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "self . path . clear ( ) ; self . slots . clear ( ) ;")
+        && words(
+            inout p,
+            in src,
+            in "let mut node = self . root ; let mut h = self . height ; loop { if h == 0 { break ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let slot = self . child_slot ( node , k ) ; self . path . push ( node ) ; self . slots . push ( slot ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "node = self . kid ( node , slot ) ; h = wrapping_sub ( h , 1 ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let leaf = node ; let n = self . leaf_count ( leaf ) ; let pos = self . leaf_pos ( leaf , k ) ; let base = wrapping_mul ( leaf , LEAF_WIDTH ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if pos < n { let found = at ( in self . lkeys . as_slice ( ) , wrapping_add ( base , pos ) , k ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "match found . cmp ( k ) { Equal => { let id = at ( in self . lvids . as_slice ( ) , wrapping_add ( base , pos ) , none_id ( ) ) ;"
+        )
+}
+
+fn fresh_leaf(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "if n < LEAF_WIDTH {")
+        && insert_row(inout p, in src, in "leaf", in "pos")
+        && words(inout p, in src, in MISS)
+        && words(
+            inout p,
+            in src,
+            in "} let right = self . new_leaf ( k ) ; let rbase = wrapping_mul ( right , LEAF_WIDTH ) ; split_leaf_rows"
+        )
+        && words(inout p, in src, in ARENAS)
+        && words(inout p, in src, in "leaf , right , k ) ; let next = self . leaf_next ( leaf ) ;")
+        && words(
+            inout p,
+            in src,
+            in "link_leaf_after ( inout self . lnext , inout self . lprev , leaf , right , next ) ;"
+        )
+        && words(inout p, in src, in "if pos <= LEAF_SPLIT_AT {")
+        && insert_row(inout p, in src, in "leaf", in "pos")
+        && words(inout p, in src, in "} else {")
+        && insert_row(inout p, in src, in "right", in "wrapping_sub ( pos , LEAF_SPLIT_AT )")
+        && words(
+            inout p,
+            in src,
+            in "} let sep = at ( in self . lkeys . as_slice ( ) , rbase , k ) ; self . insert_parent ( sep , right ) ; Option :: None }"
+        )
+}
+
+fn driver(inout p: Parser, in src: Slice[u8]) -> Option[Edit] {
+    if !take_word(inout p, in src, in "{")
+        || !fresh_root(inout p, in src)
+        || !descend(inout p, in src)
+    {
+        return Option::None;
+    }
+    let returns = take_word(inout p, in src, in "return");
+    let replaced = spells(in p, in src, in "replace_value");
+    if replaced && !words(inout p, in src, in REPLACE) {
+        return Option::None;
+    }
+    if !returns && !take_word(inout p, in src, in "return") {
+        return Option::None;
+    }
+    if (!returns || !replaced) && !words(inout p, in src, in "Option :: None ;") {
+        return Option::None;
+    }
+    if !words(inout p, in src, in "} , _ => { } , } }") {
+        return Option::None;
+    }
+    let increment = spells(in p, in src, in "self");
+    if increment && !words(inout p, in src, in "self . len = wrapping_add ( self . len , 1 ) ;") {
+        return Option::None;
+    }
+    if !words(inout p, in src, in PUSH) || !fresh_leaf(inout p, in src) {
+        return Option::None;
+    }
+    Option::Some(Edit { replaces: replaced, return_old: returns && replaced, increment: increment })
+}
+
+fn exits(
+    inout f: Formula,
+    empty: u64,
+    found: u64,
+    short: u64,
+    root: u64,
+    hit: u64,
+    leaf: u64,
+    split: u64
+) -> Option[u64] {
+    let fresh = branch(inout f, short, leaf, split)?;
+    let active = branch(inout f, found, hit, fresh)?;
+    branch(inout f, empty, root, active)
+}
+
+// Observe a single arbitrary query q. If it is comparator-equivalent to
+// k, its binding after insertion must be Some(v). The old result is None
+// on all three fresh paths. Equality is tested for an arbitrary predicate
+// on Option[V], without invoking the payload's runtime Eq operation.
+fn obligation(claim: Claim, edit: Edit, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let valid = atom(inout f)?;
+    let empty = atom(inout f)?;
+    let found = atom(inout f)?;
+    let short = atom(inout f)?;
+    let same = atom(inout f)?;
+    let old = atom(inout f)?;
+    let other = atom(inout f)?;
+    let value = atom(inout f)?;
+    let none = atom(inout f)?;
+    let yes = assume(inout f, valid, valid)?;
+    let (actual, expected) = match claim {
+        Claim::TreeShape => {
+            // Observe the increment bit for the count and the value
+            // arena. Every new binding must advance them together.
+            let unchanged = atom(inout f)?;
+            let added = atom(inout f)?;
+            let increase = if edit.increment { added } else { unchanged };
+            let count = exits(inout f, empty, found, short, added, unchanged, increase, increase)?;
+            let active = branch(inout f, found, unchanged, added)?;
+            let dense = branch(inout f, empty, added, active)?;
+            (count, dense)
+        },
+        Claim::TreeReplaced => {
+            let previous = if edit.return_old { old } else { none };
+            let key = branch(inout f, found, old, none)?;
+            (
+                exits(inout f, empty, found, short, none, previous, none, none)?,
+                branch(inout f, empty, none, key)?
+            )
+        },
+        Claim::TreeBindings => {
+            let replaced = if edit.replaces { value } else { old };
+            let root = branch(inout f, same, value, none)?;
+            let hit = branch(inout f, same, replaced, other)?;
+            let fresh = branch(inout f, same, value, other)?;
+            let prior = branch(inout f, empty, none, other)?;
+            (
+                exits(inout f, empty, found, short, root, hit, fresh, fresh)?,
+                branch(inout f, same, value, prior)?
+            )
+        },
+        Claim::CursorOrder => {
+            // A singleton is sorted. Replacing a value frames the key
+            // traversal. The splice and split preserve strict ordering.
+            (exits(inout f, empty, found, short, yes, valid, valid, valid)?, yes)
+        },
+    };
+    let forward = assume(inout f, actual, expected)?;
+    let backward = assume(inout f, expected, actual)?;
+    let equal = assertion(inout f, forward, backward)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        valid,
+        equal,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in "pub fn")
+        || (!all && !spells(in p, in src, in name))
+        || !words(inout p, in src, in "insert ( inout self , k : K , sink v : V ) -> Option [ V ]")
+    {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !laws(inout p, in src) {
+        return Option::None;
+    }
+    let mut posts = ChunkSeq::new[Post]();
+    while spells(in p, in src, in "ensures") {
+        let begin = w32(in p.tokens.start, p.pos);
+        take_word(inout p, in src, in "ensures");
+        let claim = observation(inout p, in src)?;
+        posts.push(Post { claim: claim, start: begin, end: p.last_end });
+    }
+    if posts.len() == 0 {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let edit = driver(inout p, in src)?;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let cut = p.last_end;
+    let whole = reassemble(inout p, in src, in erased[0..cut])?;
+    let executable = String::from_utf8(in whole.as_slice())?;
+    if has_contract(in whole.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+    {
+        return Option::Some(unlocated(INVALID));
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(posts.len());
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in whole.as_slice());
+    }
+    for post in posts {
+        let status = obligation(post.claim, edit, budget, inout receipts).unwrap_or(INVALID);
+        if status != VERIFIED {
+            return Option::Some(Report { status: status, start: post.start, end: post.end });
+        }
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

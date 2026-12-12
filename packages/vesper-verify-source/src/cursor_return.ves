@@ -1,0 +1,797 @@
+// Normal-return contracts for the lexer and literal cursor. These rules are
+// compositional: inspect the selected branch and prove each helper premise
+// from its declaration in this same typed unit. An unchecked branch is only
+// skipped when excluded by the antecedent. Recursive calls use induction on
+// the height of a finite returning evaluation, never a termination assumption.
+use self::boolean_contract::{
+    Parser, Report, advance, kind, take_word, spells, words, unlocated, erase_span, has_contract
+};
+use self::parser_scanner::functions;
+use self::replay::Capture;
+use @vesper/front::kinds::{k_int, k_eof, k_l_brace, k_r_brace};
+use @vesper/front::util::w32;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{check_with_receipts, VERIFIED, INVALID, UNKNOWN};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+
+pub const CONTEXT: Str = "copy struct Lexer";
+const ARITH: Str = "eff [ Fail [ ArithOverflow ] ]";
+const DIAG: Str = "eff [ Fail [ Diag ] , Fail [ ArithOverflow ] ]";
+const READ: Str = "( i : i64 ) -> Tok";
+const INDEX: Str = "( p : P , n : i64 ) -> Tok";
+const WORD: Str = "( t : Tok , packed : i64 ) -> bool";
+const TOKEN_VALUE: Str = "( t : Tok ) -> i64";
+const CURSOR: Str = "( p : P ) -> P";
+const ACCUMULATE: Str = "( i : i64 , end : i64 , base : i64 , v : i64 ) -> i64";
+const SKIP: Str = "( i : i64 , end : i64 ) -> i64";
+const COUNT: Str = "( i : i64 , end : i64 , n : i64 ) -> i64";
+const DIGITS: Str = "( t : Tok ) -> Tok";
+const LEXER_STEPS: Str = "( k : i64 , s : Lexer ) -> Lexer";
+const TRIVIA: Str = "! is_trivia ( result . kind )";
+const NONSUFFIX: Str = "t . kind != suffixed_integer_kind ( )";
+const NONSUFFIX_RESULT: Str = "t . kind != suffixed_integer_kind ( ) == > result . start == t . start";
+const BASE: Str = "i >= end == > result == 0";
+const TOKEN_MATCH: Str = "result == > t . kind == lower_kind ( )";
+const EMPTY_INPUT: Str = "t . start == t . end == > result == 0";
+const RADIX: Str = "t . start == t . end == > result == decimal_radix ( )";
+const STEP: Str = "result > i";
+
+copy struct Rule {
+    start: u64,
+    end: u64,
+    delegated: bool,
+    recursive: bool,
+}
+
+// Match a function head and its entire postcondition separately from the
+// executable. Erase exactly the tokens consumed by the contract parser.
+fn head(
+    inout p: Parser,
+    in src: Slice[u8],
+    in signature: Str,
+    in effects: Str,
+    in claim: Str
+) -> Option[Rule] {
+    if !words(inout p, in src, in signature) || !words(inout p, in src, in effects) {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures") || !words(inout p, in src, in claim) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    Option::Some(Rule { start: start, end: end, delegated: false, recursive: false })
+}
+
+// A helper must be a top-level definition following the target, with the
+// exact parameter and effect types expected by its application.
+fn helper(
+    inout p: Parser,
+    in src: Slice[u8],
+    in items: ChunkSeq[u64],
+    in name: Str,
+    in signature: Str,
+    in effects: Str
+) -> bool {
+    for pos in items {
+        p.pos = pos;
+        if take_word(inout p, in src, in name) {
+            return words(inout p, in src, in signature)
+                && words(inout p, in src, in effects)
+                && take_word(inout p, in src, in "{");
+        }
+    }
+    false
+}
+
+// Discard a balanced block only after proving its guard false. Require
+// that the if expression is the final value, not an ignored statement.
+fn block(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !take_word(inout p, in src, in "{") {
+        return false;
+    }
+    let mut depth = 1u64;
+    while depth != 0 {
+        if kind(in p) == k_eof() {
+            return false;
+        }
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if kind(in p) == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+        }
+        advance(inout p);
+    }
+    true
+}
+
+fn tail(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !take_word(inout p, in src, in "else") {
+        return false;
+    }
+    while take_word(inout p, in src, in "if") {
+        while kind(in p) != k_l_brace() {
+            if kind(in p) == k_eof() || kind(in p) == k_r_brace() || spells(in p, in src, in ";") {
+                return false;
+            }
+            advance(inout p);
+        }
+        if !block(inout p, in src) || !take_word(inout p, in src, in "else") {
+            return false;
+        }
+    }
+    block(inout p, in src) && take_word(inout p, in src, in "}")
+}
+
+fn guarded(inout p: Parser, in src: Slice[u8], in guard: Str, in result: Str) -> bool {
+    take_word(inout p, in src, in "if")
+        && words(inout p, in src, in guard)
+        && take_word(inout p, in src, in "{")
+        && words(inout p, in src, in result)
+        && take_word(inout p, in src, in "}")
+        && tail(inout p, in src)
+}
+
+fn unsuffixed(inout p: Parser, in src: Slice[u8]) -> bool {
+    // The explicit return bypasses the remainder of the function.
+    if !take_word(inout p, in src, in "if")
+        || !words(inout p, in src, in NONSUFFIX)
+        || !words(inout p, in src, in "{ return t ; }")
+    {
+        return false;
+    }
+    let mut depth = 1u64;
+    while depth != 0 {
+        if kind(in p) == k_eof() {
+            return false;
+        }
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if kind(in p) == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+        }
+        advance(inout p);
+    }
+    true
+}
+
+fn peek(inout p: Parser, in src: Slice[u8]) -> bool {
+    guarded(inout p, in src, in "n == 0 || p . cur . kind == eof_kind ( )", in "p . cur")
+}
+
+fn zero_length(inout p: Parser, in src: Slice[u8]) -> bool {
+    // Equal endpoints make the checked subtraction zero, so the prefix
+    // probe is skipped. This argument needs no byte-provider axiom.
+    words(
+        inout p,
+        in src,
+        in "if t . end - t . start > 1 && source_byte ( t . start ) == zero_byte ( )"
+    )
+        && block(inout p, in src)
+        && words(inout p, in src, in "else { decimal_radix ( ) } }")
+}
+
+fn small(inout p: Parser, in src: Slice[u8]) -> bool {
+    guarded(inout p, in src, in "i >= end || v > small_value_limit ( )", in "v")
+}
+
+fn base(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if take_word(inout p, in src, in "lex_one") {
+        let r = head(
+            inout p,
+            in src,
+            in "( s : Lexer ) -> Lexer",
+            in DIAG,
+            in "s . done == > result . done"
+        )?;
+        if guarded(inout p, in src, in "s . done", in "s") {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "lex_steps") {
+        let r = head(
+            inout p,
+            in src,
+            in LEXER_STEPS,
+            in DIAG,
+            in "( k == 0 || s . done ) == > result . pos == s . pos"
+        )?;
+        if guarded(inout p, in src, in "k == 0 || s . done", in "s") {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "nth") {
+        let r = head(
+            inout p,
+            in src,
+            in INDEX,
+            in DIAG,
+            in "n == 0 == > result . kind == p . cur . kind"
+        )?;
+        if peek(inout p, in src) {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "digit_count") {
+        let r = head(inout p, in src, in COUNT, in ARITH, in "i >= end == > result == n")?;
+        if guarded(inout p, in src, in "i >= end", in "n") {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "compare_max") {
+        let r = head(
+            inout p,
+            in src,
+            in "( i : i64 , end : i64 , k : i64 ) -> i64",
+            in ARITH,
+            in BASE
+        )?;
+        if guarded(inout p, in src, in "i >= end", in "0") {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "check_escapes") {
+        let r = head(
+            inout p,
+            in src,
+            in "( start : i64 , i : i64 , end : i64 , multiline : bool ) -> i64",
+            in DIAG,
+            in BASE
+        )?;
+        if guarded(inout p, in src, in "i >= end", in "0") {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "integer_digit_end") {
+        let r = head(
+            inout p,
+            in src,
+            in "( at : i64 , end : i64 ) -> i64",
+            in ARITH,
+            in "at >= end == > result == end"
+        )?;
+        if guarded(inout p, in src, in "at >= end", in "end") {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "integer_digits") {
+        let r = head(inout p, in src, in DIGITS, in ARITH, in NONSUFFIX_RESULT)?;
+        if unsuffixed(inout p, in src) {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "small_value") {
+        let r = head(inout p, in src, in ACCUMULATE, in ARITH, in "i >= end == > result == v")?;
+        if small(inout p, in src) {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "literal_radix") {
+        let r = head(inout p, in src, in TOKEN_VALUE, in ARITH, in RADIX)?;
+        if zero_length(inout p, in src) {
+            return Option::Some(r);
+        }
+    }
+    Option::None
+}
+
+fn returns_after(inout p: Parser, in src: Slice[u8]) -> bool {
+    // At the stopping branch the current token is not trivia. At the
+    // other branch the same invariant comes from the strict subevaluation.
+    words(
+        inout p,
+        in src,
+        in "let t = lex_at ( i ) ; if is_trivia ( t . kind ) { next_sig ( t . end ) } else { t } }"
+    )
+}
+
+fn on_word(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "t . kind == lower_kind ( ) && word ( t . start , t . end ) == packed }"
+    )
+}
+
+fn fail_int(inout p: Parser, in src: Slice[u8], in items: ChunkSeq[u64]) -> bool {
+    helper(
+        inout p,
+        in src,
+        in items,
+        in "fail_i",
+        in "( d : Diag ) -> i64",
+        in "eff [ Fail [ Diag ] ]"
+    )
+        && words(inout p, in src, in "let r : Result [ i64 , Diag ] = Err ( d ) ; r ? }")
+}
+
+fn scalar_end(inout p: Parser, in src: Slice[u8]) -> bool {
+    // A direct result consumes one byte. The recursive case advances the
+    // starting index by one before applying the strict induction bound.
+    words(
+        inout p,
+        in src,
+        in "let c = source_byte ( i ) ; if i >= end { fail_i ( Diag :: Invalid ( start ) ) }"
+    )
+        && words(
+            inout p,
+            in src,
+            in "else if c == rbrace_byte ( ) && digits != 0 && value <= max_unicode_scalar ( )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& ! ( value >= surrogate_first ( ) && value <= surrogate_last ( ) ) { i + 1 }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "else if digits < max_escape_digits ( ) && escape_digit ( c ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "braced_scalar_end ( start , i + 1 , end , digits + 1 , value * hex_radix ( ) + hex_digit ( c ) ) }"
+        )
+        && words(inout p, in src, in "else { fail_i ( Diag :: Invalid ( start ) ) } }")
+}
+
+fn terminal(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if take_word(inout p, in src, in "lex_until_eof") {
+        let mut r = head(inout p, in src, in LEXER_STEPS, in DIAG, in "result . done")?;
+        if words(
+            inout p,
+            in src,
+            in "let next = lex_steps ( k , s ) ; if next . done { next } else { lex_until_eof ( k * 2 , next ) } }"
+        ) {
+            r.recursive = true;
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "next_sig") {
+        let mut r = head(inout p, in src, in READ, in DIAG, in TRIVIA)?;
+        if returns_after(inout p, in src) {
+            r.recursive = true;
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "nth_from") {
+        let mut r = head(inout p, in src, in "( i : i64 , n : i64 ) -> Tok", in DIAG, in TRIVIA)?;
+        if words(
+            inout p,
+            in src,
+            in "let t = next_sig ( i ) ; if n == 0 || t . kind == eof_kind ( ) { t } else { nth_from ( t . end , n - 1 ) } }"
+        ) {
+            let items = functions(inout p, in src);
+            if helper(inout p, in src, in items, in "next_sig", in READ, in DIAG)
+                && returns_after(inout p, in src)
+            {
+                r.recursive = true;
+                r.delegated = true;
+                return Option::Some(r);
+            }
+        }
+    } else if take_word(inout p, in src, in "hex_byte_end") {
+        let mut r = head(
+            inout p,
+            in src,
+            in "( start : i64 , i : i64 , end : i64 ) -> i64",
+            in DIAG,
+            in STEP
+        )?;
+        if words(
+            inout p,
+            in src,
+            in "if i + 2 <= end && escape_digit ( source_byte ( i ) ) && escape_digit ( source_byte ( i + 1 ) )"
+        )
+            && words(
+                inout p,
+                in src,
+                in "{ i + 2 } else { fail_i ( Diag :: Invalid ( start ) ) } }"
+            )
+        {
+            let items = functions(inout p, in src);
+            if fail_int(inout p, in src, in items) {
+                r.delegated = true;
+                return Option::Some(r);
+            }
+        }
+    } else if take_word(inout p, in src, in "braced_scalar_end") {
+        let mut r = head(
+            inout p,
+            in src,
+            in "( start : i64 , i : i64 , end : i64 , digits : i64 , value : i64 ) -> i64",
+            in DIAG,
+            in STEP
+        )?;
+        if scalar_end(inout p, in src) {
+            let items = functions(inout p, in src);
+            if fail_int(inout p, in src, in items) {
+                r.recursive = true;
+                r.delegated = true;
+                return Option::Some(r);
+            }
+        }
+    }
+    Option::None
+}
+
+fn float_member(inout p: Parser, in src: Slice[u8]) -> bool {
+    // The spelling and the prefix constants are immaterial. Accept arbitrary
+    // numeric literals, but never a redefinition of member or its kind.
+    for binding in ["from_prefix", "from_suffix"] {
+        if !take_word(inout p, in src, in "let")
+            || !take_word(inout p, in src, in binding)
+            || !take_word(inout p, in src, in "=")
+            || kind(in p) != k_int()
+        {
+            return false;
+        }
+        advance(inout p);
+        if !take_word(inout p, in src, in ";") {
+            return false;
+        }
+    }
+    if !words(inout p, in src, in "let prefix_len = word_bytes ( ) ; let member_len =")
+        || kind(in p) != k_int()
+    {
+        return false;
+    }
+    advance(inout p);
+    words(
+        inout p,
+        in src,
+        in "; ( text_is ( root , f32_word ( ) ) || text_is ( root , f64_word ( ) ) )"
+    )
+        && words(
+            inout p,
+            in src,
+            in "&& sep . kind == colon_colon_kind ( ) && member . kind == lower_kind ( )"
+        )
+        && words(inout p, in src, in "&& member . end - member . start == member_len")
+        && words(
+            inout p,
+            in src,
+            in "&& word ( member . start , member . start + prefix_len ) == from_prefix"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& word ( member . start + prefix_len , member . end ) == from_suffix }"
+        )
+}
+
+fn matching(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if take_word(inout p, in src, in "text_is") {
+        let r = head(inout p, in src, in WORD, in ARITH, in TOKEN_MATCH)?;
+        if on_word(inout p, in src) {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "float_bits_path") {
+        let r = head(
+            inout p,
+            in src,
+            in "( root : Tok , sep : Tok , member : Tok ) -> bool",
+            in ARITH,
+            in "result == > member . kind == lower_kind ( )"
+        )?;
+        if float_member(inout p, in src) {
+            return Option::Some(r);
+        }
+    } else if take_word(inout p, in src, in "at_word") {
+        let mut r = head(
+            inout p,
+            in src,
+            in "( p : P , n : i64 , packed : i64 ) -> bool",
+            in DIAG,
+            in "n == 0 && result == > p . cur . kind == lower_kind ( )"
+        )?;
+        if words(inout p, in src, in "text_is ( nth ( p , n ) , packed ) }") {
+            let items = functions(inout p, in src);
+            if helper(inout p, in src, in items, in "nth", in INDEX, in DIAG)
+                && peek(inout p, in src)
+                && helper(inout p, in src, in items, in "text_is", in WORD, in ARITH)
+                && on_word(inout p, in src)
+            {
+                r.delegated = true;
+                return Option::Some(r);
+            }
+        }
+    } else if take_word(inout p, in src, in "required_mode") {
+        let mut r = head(inout p, in src, in CURSOR, in DIAG, in "result . pos != p . pos")?;
+        if words(
+            inout p,
+            in src,
+            in "let q = mode ( p ) ; if ate ( p , q ) { q } else { fail_p ( Diag :: Expected ( linear_kind ( ) , nth ( p , 0 ) . start ) ) } }"
+        ) {
+            let items = functions(inout p, in src);
+            if helper(inout p, in src, in items, in "ate", in "( p : P , q : P ) -> bool", in "")
+                && words(inout p, in src, in "q . pos != p . pos }")
+                && helper(
+                    inout p,
+                    in src,
+                    in items,
+                    in "fail_p",
+                    in "( d : Diag ) -> P",
+                    in "eff [ Fail [ Diag ] ]"
+                )
+                && words(inout p, in src, in "let r : Result [ P , Diag ] = Err ( d ) ; r ? }")
+            {
+                r.delegated = true;
+                return Option::Some(r);
+            }
+        }
+    }
+    Option::None
+}
+
+// Only the decimal arm is reachable for an empty span. The nondecimal
+// alternative is skipped as a balanced block after checking the radix helper.
+fn empty_span(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if take_word(inout p, in src, in "int_small") {
+        let mut r = head(inout p, in src, in TOKEN_VALUE, in ARITH, in EMPTY_INPUT)?;
+        if words(
+            inout p,
+            in src,
+            in "let radix = literal_radix ( t ) ; let start = if radix == decimal_radix ( ) { t . start } else"
+        )
+            && block(inout p, in src)
+            && words(inout p, in src, in "; small_value ( start , t . end , radix , 0 ) }")
+        {
+            let items = functions(inout p, in src);
+            if helper(inout p, in src, in items, in "literal_radix", in TOKEN_VALUE, in ARITH)
+                && zero_length(inout p, in src)
+                && helper(inout p, in src, in items, in "small_value", in ACCUMULATE, in ARITH)
+                && small(inout p, in src)
+            {
+                r.delegated = true;
+                return Option::Some(r);
+            }
+        }
+    } else if take_word(inout p, in src, in "int_over") {
+        let mut r = head(
+            inout p,
+            in src,
+            in "( token : Tok ) -> bool",
+            in ARITH,
+            in "token . kind != suffixed_integer_kind ( ) && token . start == token . end == > ! result"
+        )?;
+        if words(
+            inout p,
+            in src,
+            in "let t = integer_digits ( token ) ; let radix = literal_radix ( t ) ; if radix != decimal_radix ( )"
+        )
+            && block(inout p, in src)
+            && words(
+                inout p,
+                in src,
+                in "else { let first = first_significant ( t . start , t . end ) ; let n = digit_count ( first , t . end , 0 ) ;"
+            )
+            && words(
+                inout p,
+                in src,
+                in "n > u128_max_digits ( ) || n == u128_max_digits ( ) && compare_max ( first , t . end , 0 ) > 0 } }"
+            )
+        {
+            let items = functions(inout p, in src);
+            if helper(inout p, in src, in items, in "integer_digits", in DIGITS, in ARITH)
+                && unsuffixed(inout p, in src)
+                && helper(inout p, in src, in items, in "literal_radix", in TOKEN_VALUE, in ARITH)
+                && zero_length(inout p, in src)
+                && helper(inout p, in src, in items, in "first_significant", in SKIP, in ARITH)
+                && words(
+                    inout p,
+                    in src,
+                    in "let c = source_byte ( i ) ; if i < end && ( c == zero_byte ( ) || c == underscore_byte ( ) )"
+                )
+                && block(inout p, in src)
+                && words(inout p, in src, in "else { i } }")
+                && helper(inout p, in src, in items, in "digit_count", in COUNT, in ARITH)
+                && guarded(inout p, in src, in "i >= end", in "n")
+                && helper(inout p, in src, in items, in "u128_max_digits", in "( ) -> i64", in "")
+                && words(inout p, in src, in "39 }")
+            {
+                r.delegated = true;
+                return Option::Some(r);
+            }
+        }
+    }
+    Option::None
+}
+
+fn fold(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if take_word(inout p, in src, in "mix_token") {
+        let r = head(
+            inout p,
+            in src,
+            in "( h : i64 , t : Tok ) -> i64",
+            in ARITH,
+            in "result == mix ( mix ( mix ( h , t . kind ) , t . start ) , t . end )"
+        )?;
+        if words(
+            inout p,
+            in src,
+            in "mix ( mix ( mix ( h , t . kind ) , t . start ) , t . end ) }"
+        ) {
+            let items = functions(inout p, in src);
+            // A pure fold is deterministic even if its implementation
+            // changes. The contract fixes the ordering of all three fields.
+            if helper(
+                inout p,
+                in src,
+                in items,
+                in "mix",
+                in "( h : i64 , x : i64 ) -> i64",
+                in ""
+            ) {
+                return Option::Some(r);
+            }
+        }
+    } else if take_word(inout p, in src, in "lex_digest") {
+        let mut r = head(inout p, in src, in "( ) -> i64", in DIAG, in "result >= 0")?;
+        if words(
+            inout p,
+            in src,
+            in "let s = lex_until_eof ( 1 , Lexer { pos : 0 , h : offset_basis ( ) , count : 0 , done : false } ) ; digest ( mix ( s . h , s . count ) ) }"
+        ) {
+            let items = functions(inout p, in src);
+            // XOR with the all-ones word flips the sign bit on the negative
+            // branch. No facts about the token stream or the mix are needed.
+            if helper(inout p, in src, in items, in "digest", in "( h : i64 ) -> i64", in "")
+                && words(inout p, in src, in "if h < 0 { h ^ - 1 } else { h } }")
+            {
+                r.delegated = true;
+                return Option::Some(r);
+            }
+        }
+    }
+    Option::None
+}
+
+fn derive(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    let entry = p.pos;
+    if let Option::Some(rule) = base(inout p, in src) {
+        return Option::Some(rule);
+    }
+    p.pos = entry;
+    if let Option::Some(rule) = terminal(inout p, in src) {
+        return Option::Some(rule);
+    }
+    p.pos = entry;
+    if let Option::Some(rule) = matching(inout p, in src) {
+        return Option::Some(rule);
+    }
+    p.pos = entry;
+    if let Option::Some(rule) = empty_span(inout p, in src) {
+        return Option::Some(rule);
+    }
+    p.pos = entry;
+    fold(inout p, in src)
+}
+
+// For a selected path, observe the result through an arbitrary Boolean
+// predicate. Equality for all such observations implies equality of the
+// transported value. The unselected observation is completely arbitrary.
+// A delegated case additionally transfers the guard through the checked
+// callee. The recursive case proves preservation across either exit.
+fn discharge(r: Rule, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let selected = atom(inout f)?;
+    let observed = atom(inout f)?;
+    let other = atom(inout f)?;
+    let merged = branch(inout f, selected, observed, other)?;
+    let premise = if r.delegated {
+        let entry = atom(inout f)?;
+        let transfer = assume(inout f, entry, selected)?;
+        assertion(inout f, entry, transfer)?
+    } else {
+        selected
+    };
+    let pre = if r.recursive {
+        // On a direct exit the guard establishes the invariant on the
+        // returned record. On a recursive exit use the induction hypothesis.
+        let stop = assume(inout f, selected, observed)?;
+        assertion(inout f, stop, other)?
+    } else {
+        premise
+    };
+    let post = if r.recursive {
+        merged
+    } else {
+        let left = assume(inout f, observed, merged)?;
+        let right = assume(inout f, merged, observed)?;
+        assertion(inout f, left, right)?
+    };
+    Option::Some(check_with_receipts(in f.tags, in f.a, in f.b, pre, post, budget, inout receipts))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let file = p.pos;
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let trivia = spells(in p, in src, in "next_sig") || spells(in p, in src, in "nth_from");
+    let lower = spells(in p, in src, in "text_is")
+        || spells(in p, in src, in "float_bits_path")
+        || spells(in p, in src, in "at_word");
+    let decimal = spells(in p, in src, in "literal_radix")
+        || spells(in p, in src, in "int_over")
+        || spells(in p, in src, in "int_small");
+    let suffix = spells(in p, in src, in "integer_digits") || spells(in p, in src, in "int_over");
+    let escape = spells(in p, in src, in "hex_byte_end")
+        || spells(in p, in src, in "braced_scalar_end");
+    let digest = spells(in p, in src, in "lex_digest");
+    let rule = derive(inout p, in src)?;
+    // Check both the types of all transported fields and the purity of
+    // observations mentioned in erased clauses. In particular, two calls
+    // to an effectful kind provider may not be substituted for each other.
+    p.pos = file;
+    let items = functions(inout p, in src);
+    if items.len() == 0
+        || !self::cursor_motion::offsets(inout p, in src, true)
+        || (trivia
+            && !helper(
+                inout p,
+                in src,
+                in items,
+                in "is_trivia",
+                in "( kind : i64 ) -> bool",
+                in ""
+            ))
+        || (lower && !helper(inout p, in src, in items, in "lower_kind", in "( ) -> i64", in ""))
+        || (decimal
+            && !helper(inout p, in src, in items, in "decimal_radix", in "( ) -> i64", in ""))
+        || (suffix
+            && !helper(
+                inout p,
+                in src,
+                in items,
+                in "suffixed_integer_kind",
+                in "( ) -> i64",
+                in ""
+            ))
+    {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, rule.start, rule.end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut code = 0u64;
+    let _lowered = lowered_from_source(in executable.as_str(), inout code)?;
+    if capture == Capture::CountGoals {
+        let arms = if digest || (escape && rule.recursive) {
+            self::cursor_arithmetic::BOTH_ARMS
+        } else {
+            1
+        };
+        capture = Capture::CountedCompilerStructuralGoals(arms);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let answer = if escape {
+        self::cursor_arithmetic::progress(
+            rule.recursive,
+            in src[rule.start..rule.end],
+            budget,
+            inout receipts
+        )
+    } else if digest {
+        self::cursor_arithmetic::sign(in src[rule.start..rule.end], budget, inout receipts)
+    } else {
+        discharge(rule, budget, inout receipts)
+    };
+    let status = answer.unwrap_or(INVALID);
+    if status == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(status))
+}

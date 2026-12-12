@@ -1,7 +1,7 @@
 import NexusHandles
 
 /-!
-Stdin driver for the executable table model (not audited; contains `partial` IO).
+Stdin driver for the executable table model using a batch of input lines.
 
 Build and run (the Rust test `crates/vesper-nexus/tests/lean_model.rs` does this):
 
@@ -44,12 +44,12 @@ def stepLine (T : Table) (line : String) : Table × String :=
     | some o => let (T', out) := step T o; (T', out.render)
     | none => (T, "unknown")
 
-partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) (T : Table) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  let (T', out) := stepLine T line.trimAsciiEnd.toString
-  stdout.putStrLn out
-  loop stdin stdout T'
+def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) (initial : Table) : IO Unit := do
+  let mut T := initial
+  for line in (← stdin.lines) do
+    let (T', out) := stepLine T line.trimAsciiEnd.toString
+    stdout.putStrLn out
+    T := T'
 
 def main : IO Unit := do
   let stdout ← IO.getStdout

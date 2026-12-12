@@ -32,29 +32,35 @@ private def symbols2 : List String := ["->", "=>", "<=", ">=", "==", "!="]
 private def symbols1 : List Char :=
   ['(', ')', '{', '}', '[', ']', ',', ';', ':', '+', '-', '*', '/', '%', '<', '>', '=']
 
-partial def lex (cs : List Char) (acc : Array Tok) : Except String (Array Tok) :=
+private def lexLayer (recur : List Char → Array Tok → Except String (Array Tok))
+    (cs : List Char) (acc : Array Tok) : Except String (Array Tok) :=
   match cs with
   | [] => .ok acc
-  | '/' :: '/' :: rest => lex (rest.dropWhile (· != '\n')) acc
+  | '/' :: '/' :: rest => recur (rest.dropWhile (· != '\n')) acc
   | c :: rest =>
-    if c.isWhitespace then lex rest acc
+    if c.isWhitespace then recur rest acc
     else if c.isDigit then
       let digits := cs.takeWhile Char.isDigit
       let n := digits.foldl (fun n d => n * 10 + (d.toNat - '0'.toNat)) 0
-      lex (cs.drop digits.length) (acc.push (.num n))
+      recur (cs.drop digits.length) (acc.push (.num n))
     else if isIdentStart c then
       let word := cs.takeWhile isIdentChar
-      lex (cs.drop word.length) (acc.push (.ident (String.ofList word)))
+      recur (cs.drop word.length) (acc.push (.ident (String.ofList word)))
     else
       match rest with
       | d :: rest' =>
         let two := String.ofList [c, d]
-        if symbols2.contains two then lex rest' (acc.push (.sym two))
-        else if symbols1.contains c then lex rest (acc.push (.sym (String.ofList [c])))
+        if symbols2.contains two then recur rest' (acc.push (.sym two))
+        else if symbols1.contains c then recur rest (acc.push (.sym (String.ofList [c])))
         else .error s!"unexpected character {c}"
       | [] =>
-        if symbols1.contains c then lex rest (acc.push (.sym (String.ofList [c])))
+        if symbols1.contains c then recur rest (acc.push (.sym (String.ofList [c])))
         else .error s!"unexpected character {c}"
+
+def lex (cs : List Char) (acc : Array Tok) : Except String (Array Tok) :=
+  Nat.rec (motive := fun _ => List Char → Array Tok → Except String (Array Tok))
+    (fun _ _ => .error "lexer exceeded its input bound")
+    (fun _ recur => lexLayer recur) (cs.length + 1) cs acc
 
 inductive BinOp where
   | add | sub | mul | div | rem | lt | le | gt | ge | eq | ne
@@ -73,7 +79,43 @@ inductive Expr where
   | ite (c t e : Expr)
   | letIn (name : String) (value body : Expr)
   | handle (kind : FailKind) (body : Expr) (retVar : String) (onReturn onRaise : Expr)
-  deriving Repr, Inhabited
+  deriving Inhabited
+
+-- Lean derives a partial printer for a nested inductive. Recurse explicitly
+-- through the arguments of a call so the kernel can check the whole printer.
+open Std in
+private def formatCtor (name : Lean.Name) (args : List Format) (prec : Nat) : Format :=
+  let indent := if prec >= max_prec then 1 else 2
+  let app := Format.joinSep (Format.text name.toString :: args) Format.line
+  Repr.addAppParen (Format.group (Format.nest indent app)) prec
+
+mutual
+private def formatExpr (e : Expr) (prec : Nat) : Std.Format :=
+  match e with
+  | .lit n => formatCtor ``Expr.lit [reprArg n] prec
+  | .var x => formatCtor ``Expr.var [reprArg x] prec
+  | .neg x => formatCtor ``Expr.neg [formatExpr x max_prec] prec
+  | .bin op a b =>
+    formatCtor ``Expr.bin [reprArg op, formatExpr a max_prec, formatExpr b max_prec] prec
+  | .call f xs =>
+    let args := match formatArgs xs with
+      | [] => Std.Format.text "[]"
+      | ys => Std.Format.bracket "[" (Std.Format.joinSep ys ("," ++ Std.Format.line)) "]"
+    formatCtor ``Expr.call [reprArg f, args] prec
+  | .ite c t f =>
+    formatCtor ``Expr.ite [formatExpr c max_prec, formatExpr t max_prec, formatExpr f max_prec] prec
+  | .letIn x v b =>
+    formatCtor ``Expr.letIn [reprArg x, formatExpr v max_prec, formatExpr b max_prec] prec
+  | .handle k b x r h =>
+    formatCtor ``Expr.handle [reprArg k, formatExpr b max_prec, reprArg x,
+      formatExpr r max_prec, formatExpr h max_prec] prec
+
+private def formatArgs : List Expr → List Std.Format
+  | [] => []
+  | x :: xs => formatExpr x 0 :: formatArgs xs
+end
+
+instance : Repr Expr := ⟨formatExpr⟩
 
 structure FnDef where
   name : String
@@ -111,25 +153,53 @@ private def failKind : String → P FailKind
   | "RuntimeError" => return .runtime
   | k => throw s!"unsupported failure {k}"
 
-mutual
-  partial def block : P Expr := do
+private structure ParserLayer where
+  block : P Expr
+  blockBody : P Expr
+  expr : P Expr
+  additiveRest : Expr → P Expr
+  additive : P Expr
+  multiplicativeRest : Expr → P Expr
+  multiplicative : P Expr
+  unary : P Expr
+  args : P (List Expr)
+  ifExpr : P Expr
+  handleExpr : P Expr
+  primary : P Expr
+
+private def parserExhausted : ParserLayer where
+  block := throw "parser exceeded its token bound"
+  blockBody := throw "parser exceeded its token bound"
+  expr := throw "parser exceeded its token bound"
+  additiveRest := fun _ => throw "parser exceeded its token bound"
+  additive := throw "parser exceeded its token bound"
+  multiplicativeRest := fun _ => throw "parser exceeded its token bound"
+  multiplicative := throw "parser exceeded its token bound"
+  unary := throw "parser exceeded its token bound"
+  args := throw "parser exceeded its token bound"
+  ifExpr := throw "parser exceeded its token bound"
+  handleExpr := throw "parser exceeded its token bound"
+  primary := throw "parser exceeded its token bound"
+
+private def parserLayer (previous : ParserLayer) : ParserLayer where
+  block := do
     expectSym "{"
-    let e ← blockBody
+    let e ← previous.blockBody
     expectSym "}"
     return e
 
-  partial def blockBody : P Expr := do
+  blockBody := do
     if ← isKw "let" then
       advance
       let name ← ident
       expectSym "="
-      let value ← expr
+      let value ← previous.expr
       expectSym ";"
-      return .letIn name value (← blockBody)
-    else expr
+      return .letIn name value (← previous.blockBody)
+    else previous.expr
 
-  partial def expr : P Expr := do
-    let a ← additive
+  expr := do
+    let a ← previous.additive
     let op? : Option BinOp ← match ← peek with
       | some (.sym "<") => pure (some .lt)
       | some (.sym "<=") => pure (some .le)
@@ -139,56 +209,56 @@ mutual
       | some (.sym "!=") => pure (some .ne)
       | _ => pure none
     match op? with
-    | some op => advance; return .bin op a (← additive)
+    | some op => advance; return .bin op a (← previous.additive)
     | none => return a
 
-  partial def additiveRest (a : Expr) : P Expr := do
+  additiveRest a := do
     match ← peek with
-    | some (.sym "+") => advance; additiveRest (.bin .add a (← multiplicative))
-    | some (.sym "-") => advance; additiveRest (.bin .sub a (← multiplicative))
+    | some (.sym "+") => advance; previous.additiveRest (.bin .add a (← previous.multiplicative))
+    | some (.sym "-") => advance; previous.additiveRest (.bin .sub a (← previous.multiplicative))
     | _ => return a
 
-  partial def additive : P Expr := do additiveRest (← multiplicative)
+  additive := do previous.additiveRest (← previous.multiplicative)
 
-  partial def multiplicativeRest (a : Expr) : P Expr := do
+  multiplicativeRest a := do
     match ← peek with
-    | some (.sym "*") => advance; multiplicativeRest (.bin .mul a (← unary))
-    | some (.sym "/") => advance; multiplicativeRest (.bin .div a (← unary))
-    | some (.sym "%") => advance; multiplicativeRest (.bin .rem a (← unary))
+    | some (.sym "*") => advance; previous.multiplicativeRest (.bin .mul a (← previous.unary))
+    | some (.sym "/") => advance; previous.multiplicativeRest (.bin .div a (← previous.unary))
+    | some (.sym "%") => advance; previous.multiplicativeRest (.bin .rem a (← previous.unary))
     | _ => return a
 
-  partial def multiplicative : P Expr := do multiplicativeRest (← unary)
+  multiplicative := do previous.multiplicativeRest (← previous.unary)
 
-  partial def unary : P Expr := do
-    if ← isSym "-" then advance; return .neg (← unary) else primary
+  unary := do
+    if ← isSym "-" then advance; return .neg (← previous.unary) else previous.primary
 
-  partial def args : P (List Expr) := do
+  args := do
     if ← isSym ")" then advance; return []
-    let first ← expr
-    if ← isSym "," then advance; return first :: (← args)
+    let first ← previous.expr
+    if ← isSym "," then advance; return first :: (← previous.args)
     expectSym ")"
     return [first]
 
-  partial def ifExpr : P Expr := do
-    let c ← expr
-    let t ← block
+  ifExpr := do
+    let c ← previous.expr
+    let t ← previous.block
     expectKw "else"
-    if ← isKw "if" then advance; return .ite c t (← ifExpr)
-    return .ite c t (← block)
+    if ← isKw "if" then advance; return .ite c t (← previous.ifExpr)
+    return .ite c t (← previous.block)
 
-  partial def handleExpr : P Expr := do
+  handleExpr := do
     expectKw "Fail"
     expectSym "["
     let kind ← failKind (← ident)
     expectSym "]"
     expectKw "in"
-    let body ← block
+    let body ← previous.block
     expectKw "with"
     expectSym "{"
     expectKw "return"
     let v ← ident
     expectSym "=>"
-    let onReturn ← expr
+    let onReturn ← previous.expr
     expectSym ","
     expectKw "raise"
     expectSym "("
@@ -197,41 +267,62 @@ mutual
     let _ ← ident
     expectSym ")"
     expectSym "=>"
-    let onRaise ← expr
+    let onRaise ← previous.expr
     if ← isSym "," then advance
     expectSym "}"
     return .handle kind body v onReturn onRaise
 
-  partial def primary : P Expr := do
+  primary := do
     match ← peek with
     | some (.num n) => advance; return .lit n
-    | some (.sym "(") => advance; let e ← expr; expectSym ")"; return e
-    | some (.sym "{") => block
-    | some (.ident "if") => advance; ifExpr
-    | some (.ident "handle") => advance; handleExpr
+    | some (.sym "(") => advance; let e ← previous.expr; expectSym ")"; return e
+    | some (.sym "{") => previous.block
+    | some (.ident "if") => advance; previous.ifExpr
+    | some (.ident "handle") => advance; previous.handleExpr
     | some (.ident name) =>
       advance
-      if ← isSym "(" then advance; return .call name (← args)
+      if ← isSym "(" then advance; return .call name (← previous.args)
       return .var name
     | _ => throw "expected expression"
-end
+
+-- The longest chain of parser calls that leaves the token cursor unchanged
+-- runs from a block body through expression precedence to a primary.
+private def parserCallsPerToken : Nat := 8
+
+def block : P Expr := do
+  let tokens ← get
+  let fuel := (tokens.length + 1) * parserCallsPerToken
+  let layer := Nat.rec (motive := fun _ => ParserLayer)
+    parserExhausted (fun _ previous => parserLayer previous) fuel
+  layer.block
 
 /-- Skip a bracketed effect row; its contents do not affect evaluation. -/
-private partial def skipRow (depth : Nat) : P Unit := do
-  match ← peek with
-  | some (.sym "[") => advance; skipRow (depth + 1)
-  | some (.sym "]") => advance; if depth > 1 then skipRow (depth - 1)
-  | some _ => advance; skipRow depth
-  | none => throw "unterminated effect row"
+private def skipRow (initialDepth : Nat) : P Unit := do
+  let mut depth := initialDepth
+  for _ in [: (← get).length] do
+    match ← peek with
+    | some (.sym "[") => advance; depth := depth + 1
+    | some (.sym "]") =>
+      advance
+      if depth ≤ 1 then return
+      depth := depth - 1
+    | some _ => advance
+    | none => throw "unterminated effect row"
+  throw "unterminated effect row"
 
-private partial def params : P (List String) := do
-  if ← isSym ")" then advance; return []
-  let name ← ident
-  expectSym ":"
-  expectKw "i64"
-  if ← isSym "," then advance; return name :: (← params)
-  expectSym ")"
-  return [name]
+private def params : P (List String) := do
+  let mut result := #[]
+  for _ in [: (← get).length + 1] do
+    if ← isSym ")" then advance; return result.toList
+    let name ← ident
+    expectSym ":"
+    expectKw "i64"
+    result := result.push name
+    if ← isSym "," then advance
+    else
+      expectSym ")"
+      return result.toList
+  throw "parameters exceeded their token bound"
 
 private def fnDef : P FnDef := do
   expectKw "fn"
@@ -246,10 +337,13 @@ private def fnDef : P FnDef := do
     skipRow 1
   return { name, params := ps, body := ← block }
 
-partial def program : P (List FnDef) := do
-  match ← peek with
-  | none => return []
-  | some _ => return (← fnDef) :: (← program)
+def program : P (List FnDef) := do
+  let mut functions := #[]
+  for _ in [: (← get).length + 1] do
+    if (← peek).isNone then return functions.toList
+    let function ← fnDef
+    functions := functions.push function
+  throw "program exceeded its token bound"
 
 /-! ## Evaluation -/
 

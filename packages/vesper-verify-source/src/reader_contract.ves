@@ -1,0 +1,303 @@
+// Normal-return contracts for a counted list decoder and a fresh edit buffer.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, kind, spells, take_word, unlocated, words
+};
+use self::affine_state::{Inequality, WORD_MAX, combine, literal, new, variable};
+use self::replay::Capture;
+use self::scan_guard::discharge;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::k_eof;
+use @vesper/front::util::w32;
+use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag, Term, dump_program};
+use @vesper/place-ir-lower::lower::L;
+
+pub const LIST: Str = "wrapping_sub(pool.len()";
+pub const BUFFER: Str = "result.r#out.len()";
+const EDIT_FIELD: Str = "out";
+const NEW: Str = "New";
+const BIND_WORDS: u64 = 5;
+const BIND_NAME: u64 = 4;
+const TWO_LENGTHS: u64 = 2;
+const LIST_GOALS: u64 = 2;
+
+// A successful iteration appends exactly one element. Only the length of
+// the pool is observed, so no interpretation of the bytes being read is
+// needed. Check the word reader as well, for the empty-input counterexample.
+fn counted(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(inout p, in src, in "{ let n = r . word ( in b ) ; for k in 0 .. n {")
+        || !words(inout p, in src, in "pool . push ( n32 ( r . word ( in b ) ) ) ; } n32 (")
+    {
+        return Option::None;
+    }
+    let constant = take_word(inout p, in src, in "1");
+    if (!constant && !take_word(inout p, in src, in "n"))
+        || !words(inout p, in src, in ") } pub struct Reader { pos : u64 , } impl Reader {")
+        || !words(inout p, in src, in "pub fn word ( inout self , in b : Slice [ u8 ] ) -> u64 {")
+        || !words(
+            inout p,
+            in src,
+            in "let x = b . try_read_u64_le ( self . pos ) . unwrap_or ( 0 ) ;"
+        )
+        || !words(inout p, in src, in "self . pos = wrapping_add ( self . pos , 8 ) ; x } }")
+        || !words(inout p, in src, in "pub fn n32 ( x : u64 ) -> u32 { wrapping_u32 ( x ) }")
+        || kind(in p) != k_eof()
+    {
+        return Option::None;
+    }
+    Option::Some(constant)
+}
+
+// Invariant at k: length = initial + k. At k = 0 the addition is the
+// identity. Prove the successor step, then recover the count at k = n,
+// before applying the same low-32-bit projection to both sides.
+fn list_proof(
+    constant: bool,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut a = new(TWO_LENGTHS);
+    let initial = variable(inout a, 0)?;
+    let k = variable(inout a, 1)?;
+    let zero = literal(inout a, 0);
+    let one = literal(inout a, 1);
+    let top = literal(inout a, WORD_MAX);
+    let length = combine(inout a, initial, k, false)?;
+    let pushed = combine(inout a, length, one, false)?;
+    let next = combine(inout a, k, one, false)?;
+    let wanted = combine(inout a, initial, next, false)?;
+    let mut path = ChunkSeq::new[Inequality]();
+    path.push(Inequality { lhs: zero, rhs: initial, strict: false });
+    path.push(Inequality { lhs: zero, rhs: k, strict: false });
+    path.push(Inequality { lhs: length, rhs: top, strict: false });
+    if discharge(in a, in path, wanted, pushed, in clause, budget, inout receipts) != VERIFIED {
+        return Option::None;
+    }
+    let delta = combine(inout a, length, initial, true)?;
+    if constant {
+        // Empty input and an empty pool realize both zeroes. The word
+        // reader falls back to zero, so no push or allocation is needed.
+        path.push(Inequality { lhs: initial, rhs: zero, strict: false });
+        path.push(Inequality { lhs: k, rhs: zero, strict: false });
+    }
+    let returned = if constant { one } else { k };
+    Option::Some(discharge(in a, in path, delta, returned, in clause, budget, inout receipts))
+}
+
+// Follow the sole normal return back to the slot holding the function.
+fn returned(in l: L, f: FnRow) -> Option[u64] {
+    let mut result_slot: Option[u64] = Option::None;
+    for i in 0..f.bc {
+        let block = l.program.block(wrapping_add(f.b0, i));
+        if block.term == Term::Return {
+            if result_slot != Option::None
+                || block.ic == 0
+                || block.tn != 1
+                || l.program.tag(block.ta) != Tag::Value
+            {
+                return Option::None;
+            }
+            let read = l.program.inst(wrapping_sub(wrapping_add(block.i0, block.ic), 1));
+            if read.op != Op::Read
+                || widen_u64(read.dest) != l.program.op(block.ta)
+                || l.program.path(l.program.op(wrapping_add(read.a, 1))).n != 0
+            {
+                return Option::None;
+            }
+            result_slot = Option::Some(l.program.op(read.a));
+        }
+    }
+    result_slot
+}
+
+// Inspect every direct callee as well as the constructor. A helper can
+// receive a mutable whole record, but cannot replace it or touch the edit
+// field. All ordinary calls must resolve inside the checked unit.
+fn preserves(in l: L, inst: InstRow, slot: u64, main: bool) -> bool {
+    let op = inst.op;
+    if op == Op::Read {
+        let path = l.program.path(l.program.op(wrapping_add(inst.a, 1)));
+        for i in 0..path.n {
+            if l.ctx.names.spells(
+                l.program.path_name(l.program.op(wrapping_add(inst.a, 1)), i),
+                in EDIT_FIELD.as_bytes()
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if op == Op::Write {
+        let place = wrapping_u32(l.program.op(inst.a));
+        return widen_u64(place) != slot
+            && !l.ctx.names.contains(place, in ".out".as_bytes())
+            && (l.ctx.names.has_prefix(place, in self::edit_length::LOCAL.as_bytes())
+                || l.ctx.names.has_prefix(place, in self::edit_length::LOOP_INDEX.as_bytes())
+                || l.ctx.names.spells(place, in "self.pos".as_bytes()));
+    }
+    if op == Op::Call {
+        let target = l.program.op(inst.a);
+        for i in 0..l.program.fn_count() {
+            if widen_u64(l.program.function(i).name) == target {
+                return true;
+            }
+        }
+        return false;
+    }
+    op == Op::Seq
+        || op == Op::Binary
+        || op == Op::Unary
+        || op == Op::Bind
+        || op == Op::Const
+        || op == Op::Data
+        || op == Op::Unit
+        || op == Op::Loop
+        || (!main && op == Op::Exit)
+}
+
+fn fresh(in l: L) -> Option[bool] {
+    let entry = l.ctx.names.lookup(in "read_func".as_bytes());
+    let mut result_slot: Option[u64] = Option::None;
+    for i in 0..l.program.fn_count() {
+        let f = l.program.function(i);
+        if f.name == entry {
+            if result_slot != Option::None {
+                return Option::None;
+            }
+            result_slot = Option::Some(returned(in l, f)?);
+        }
+    }
+    let slot = result_slot?;
+    let mut initialized = false;
+    for i in 0..l.program.fn_count() {
+        let f = l.program.function(i);
+        let main = f.name == entry;
+        if !l.program.trailer_plain(f) {
+            return Option::None;
+        }
+        for j in 0..f.bc {
+            let block = l.program.block(wrapping_add(f.b0, j));
+            for k in 0..block.ic {
+                let pos = wrapping_add(block.i0, k);
+                let inst = l.program.inst(pos);
+                if !preserves(in l, inst, slot, main) {
+                    return Option::None;
+                }
+                if main
+                    && inst.op == Op::Bind
+                    && inst.n == BIND_WORDS
+                    && l.program.op(wrapping_add(inst.a, 1)) == Pat::Bind
+                    && l.program.op(wrapping_add(inst.a, BIND_NAME)) == slot
+                {
+                    if k == 0 || initialized {
+                        return Option::None;
+                    }
+                    let data = l.program.inst(wrapping_sub(pos, 1));
+                    if data.op != Op::Data || widen_u64(data.dest) != l.program.op(inst.a) {
+                        return Option::None;
+                    }
+                    let field = self::collection_length::constructed_field(
+                        in l,
+                        block,
+                        data,
+                        in EDIT_FIELD.as_bytes()
+                    )?;
+                    if field.op != Op::Seq
+                        || !self::sequence_store::operation(in l, field, 0, in NEW)
+                    {
+                        return Option::None;
+                    }
+                    initialized = true;
+                }
+            }
+        }
+    }
+    Option::Some(initialized)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let list = take_word(inout p, in src, in "read_list");
+    if list {
+        if !words(
+            inout p,
+            in src,
+            in "( inout r : Reader , in b : Slice [ u8 ] , inout pool : ChunkSeq [ u32 ] ) -> u32"
+        ) {
+            return Option::None;
+        }
+    } else if !words(inout p, in src, in "read_func ( in b : Slice [ u8 ] ) -> Func") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if list {
+        if !words(
+            inout p,
+            in src,
+            in "ensures result == wrapping_u32 ( wrapping_sub ( pool . len ( ) , old ( pool . len ( ) ) ) )"
+        ) {
+            return Option::None;
+        }
+    } else if !words(inout p, in src, in "ensures result . r#out . len ( ) == 0") {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let constant = if list {
+        counted(inout p, in src)?
+    } else {
+        false
+    };
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut decline = 0u64;
+    let l = lowered_from_source(in source.as_str(), inout decline)?;
+    if !list && !fresh(in l)? {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(if list { LIST_GOALS } else { 1 });
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        let mut program = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout program);
+        bind_program(inout receipts, in program.as_slice());
+    }
+    let status = if list {
+        list_proof(constant, in src[start..end], budget, inout receipts).unwrap_or(INVALID)
+    } else {
+        // New gives length zero. Every inspected transition preserves that
+        // length, including all branches, loop back edges and helper calls.
+        let mut a = new(1);
+        let length = variable(inout a, 0)?;
+        let zero = literal(inout a, 0);
+        let mut path = ChunkSeq::new[Inequality]();
+        path.push(Inequality { lhs: zero, rhs: length, strict: false });
+        path.push(Inequality { lhs: length, rhs: zero, strict: false });
+        discharge(in a, in path, zero, length, in src[start..end], budget, inout receipts)
+    };
+    if status == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: status, start: start, end: end })
+}

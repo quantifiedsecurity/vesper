@@ -1,7 +1,7 @@
 import WarpUmem
 
 /-!
-Stdin driver for the executable count model (not audited; contains `partial` IO).
+Stdin driver for the executable count model using a batch of input lines.
 
 Build and run (the Rust test `crates/vesper-warp-umem/tests/lean_model.rs` does this):
 
@@ -53,12 +53,12 @@ def stepLine (c : Census) (line : String) : Census × String :=
     | none => (c, "unknown")
   | _ => (c, "unknown")
 
-partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) (c : Census) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  let (c', out) := stepLine c line.trimAsciiEnd.toString
-  stdout.putStrLn out
-  loop stdin stdout c'
+def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) (initial : Census) : IO Unit := do
+  let mut c := initial
+  for line in (← stdin.lines) do
+    let (c', out) := stepLine c line.trimAsciiEnd.toString
+    stdout.putStrLn out
+    c := c'
 
 end Vesper.WarpUmem.Fixture
 

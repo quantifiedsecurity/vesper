@@ -2,9 +2,182 @@
 
 This is a partial response to the review of commit `dab991a3827711198436490c528e021ff3b64eb8`. The manuscript remains a draft, not a validated language standard or security specification. Warnings in the manuscript identify known gaps; they are not substitutes for the missing implementations or proofs.
 
+## Owner review requested for Lean listing synchronization
+
+Review the source citations, declaration signatures, and proof-scope wording in
+`content.typ`, the verification instructions in `README.md`, this status record,
+and the rebuilt publication receipts in `VALIDATION.md` and
+`source-manifest.json`. The latest check replayed the 85 named theorems
+in Appendix A.1. Review how the table describes their premises,
+especially the O entries on effects and returned ownership.
+The cited proofs cover the modeled transitions and
+their stated assumptions. Hardware completion, physical execution timing, and
+operating-system behavior require additional evidence where the models assume
+those properties.
+
+Appendix A.1 identifies the module for each theorem. Review the distinction
+between the modular results and the unified runtime. For a typed state
+with no exposed user effects, a closed graph of local control and guard
+checks exists exactly when all runtime prefixes respect guard order.
+The graph may be infinite. The compiler would still need to construct
+evidence for accepted programs. Clocked execution charges one tick per
+runtime reduction. The owned-frame model checks initialization. For
+fresh, uniquely owned inputs, each modeled exchange on the left of a
+split has an individual one-tick execution and preserves the right view.
+The borrow theorem covers copy reads through older frames. The `sink`
+and `out` results check the transferred values and ownership bounds.
+Full place and slice typing and general source correspondence for
+generative labels remain open.
+
+Review the O entries for `MetatheoryOpen`. A control graph proves
+progress even when the effect row permits user requests. Its absence for
+a well-typed state has a finite witness, either a guard order violation
+or a stuck request. This gives no bound on finding such a witness.
+For a given terminal execution, the guard checker can replace the graph
+premise. Exact exhaustion applies on abort or a discardable result.
+A linear result can transfer an obligation and its guard to the caller.
+
+Review the new contextual handler-entry rule in Appendix A. A pending
+installation uses a fresh label under already allocated handlers and carries
+the resource store, ghosts, and ordered guards into the installed state.
+The context rules derive the typing of the installed term from the nested
+`let` and handler frames. The ordered model additionally checks the guard
+stack. A lexical generation step enables installation when the ready
+template matches the signature and enclosing labels. General translation
+of source bodies into matching templates remains open. For the affine
+abort example, the lexical and runtime executions return unit to their
+respective contexts. The runtime releases its new handle and preserves
+the enclosing guards. The terminal-run result counts owners and guards
+already held at installation alongside those acquired during the run.
+
+The separate dispatch proof matches active handler labels, identifies the
+nearest handler and derives discardability of its typed capture. It models
+two affine clauses. One forwards a natural failure code and the other
+supplies a fallback on cancellation. For two distinct ordered handles
+allocated below the fresh counter, the proof relates the lexical answer
+and runtime result to a typed place exchange and releases both owners
+exactly once. The result leaves scheduler cancellation and general handler
+clauses open.
+
+The closed version starts with an empty store and mints both handles.
+Review the 13-tick run and its safety theorem for every erased prefix.
+A fixed nonempty trace cannot satisfy the original clock closure premise
+because the delayed observation at index one requires zero ticks. The
+new formulation charges a minimum budget and quantifies over spare
+ticks. Thirteen ticks are necessary and sufficient for any terminal
+observation of this program. The matrix also records the restriction
+to nonpoisoned join inputs, the uncontended capsule premise and the
+Chapter 39 reference for Z-Set compaction.
+
+Chapter 11 states both round trips for the canonical command-line codec.
+Review the canonical input domain and the separate host cleanup assumption.
+
+Review the Chapter 9 distinction between the proposed WAL extraction and
+the checked reference storage model. The independent checker excludes
+opposite verdicts on the same supported query. The separate Lean wrapper
+requires independently supplied Boolean formulas and labels. Insertion
+uses four caller-supplied choices about comparison and payload movement.
+The wrapper is outside the shipped checker. The mapping from production
+source to those choices and obligations needs independent justification.
+The independent source checker covers one three-Boolean guard and its
+result equation. The four named clients also fix their signatures,
+argument order and expected postconditions. The reverse unit propagation
+application assumes decoded clauses and hints. The projection application
+requires matching symbols and constructor classification, equal arities
+and class equality evidence.
+The proofs leave general source parsing and the surrounding functions open.
+The binary reverse unit propagation proof takes the clauses from the
+caller and the commands from the proof stream. The Lean model handles
+sparse identifiers and deletion. It uses selected extracted helpers but
+models the native loop and clause storage. Review this boundary and the
+exclusion of mixed resolution asymmetric tautology proofs.
+Chapter 10 separates bootstrap and verification
+goals from the checked slot-IR and machine models.
+
+## Owner review requested for guarded code-generation certificates
+
+Appendix A records the framed and scoped prefix simulation, the displacement
+bounds for calls, jumps and zero branches, and the guarded fallback in both compiler
+implementations. Builds require a certificate by default. Full-width reads
+of explicit failure payloads are selected according to the payload type.
+Review the assumptions of the executable Lean model and the differential
+tests of the two compiler implementations.
+For AArch64 and x86-64, review the stack projection of finite balanced
+calls. The proof decodes call, entry, store and return bytes under
+displacement, frame-size and memory-layout assumptions. It takes other
+control edges and the values to store from the source semantics. Its
+offsets use compacted rows without extra inter-function abort stubs.
+The image checker validates the contiguous bytes with supplied addresses
+for external exits. For fixed rows, labels, ownership, target and external
+addresses it accepts at most one byte sequence.
+Separate proofs recover jump and zero-branch destinations from checked
+AArch64 and x86-64 images. Review the requirements on label resolution,
+slot placement, agreement after an omitted reload and x86-64 addressing.
+The compacted scoped RV64 model also proves that finite balanced call traces
+run from checked function-body bytes, including nested calls and caught
+failures. Review the frame-layout, address, and scratch-result premises.
+The RV64 extension in `CodegenImageExit` permits different results and
+return rows for different scratch inputs. Each input still needs a source
+trace satisfying the postcondition, and later steps must support every
+permitted result. AArch64 and x86-64 retain the stack projection.
+Uncaught failures reach the supplied exit address. Execution of the
+external stub and the operating system remains outside these proofs.
+For a failing arithmetic row on AArch64 or x86-64, the proof decodes
+the physical branch using the abstract operation's inputs. It does not
+derive the native flags by executing every preceding instruction.
+The Rust probe checks one program on each of the three targets. General
+correspondence with both compilers’ emitted images remains open.
+
+The sequential extractor model now compares an independent continuation
+translation with the PlaceIR interpreter at every program counter and
+finite fuel budget. The scalar proofs cover checked, saturating and
+wrapping addition, subtraction and multiplication at the admitted signed
+and unsigned word widths. The measured tail recursion theorem relates
+fuelled execution to well-founded execution under strict decrease on
+each updated input. Review the distinction between this model and the
+specific compiler outputs checked by the fixtures. General correspondence
+with the emitted Lean text remains open.
+
+The input proof starts with a quoted JSON tree. It checks the decoder
+against a proposed PlaceIR program and compares its behavior with the
+formal translation. Parsing the text, including the handling of duplicate
+keys, remains outside the proof.
+Additional checks cover selected callees, call modes, argument types,
+whole mutable outputs, branch edges and nonnegative integer literals.
+They leave dominance of definitions over uses and constructor field typing
+open.
+
+The arithmetic fixture compares fresh Stage 2 PlaceIR and Lean for
+every operand pair in each of the eight admitted integer types. Review
+the conversion of checked overflow to an absent result and the order of
+the six mutable outputs for the total operations.
+For a single block using one word type, the target composes operations
+selected from 24 emitted checked primitives. The proof permits input
+reads, literals and defined registers and requires positive fuel.
+A separate comparison uses the
+emitted body of the four-argument byte expression. Review the quantifiers
+over lawful monads, overflow handlers and continuations.
+
+Review the new Appendix A early-return fixture. The proof compares both
+return paths in the freshly emitted PlaceIR and Lean outputs and checks the
+order and values of both `inout` results.
+
+Review the recursive `inout` fixture's PlaceIR intake and fuel accounting.
+For an unsigned initial counter `n`, the PlaceIR evaluator needs fuel of at
+least `2n + 3`.
+The Lean companion with fuel `k` agrees with PlaceIR at fuel `2k + 1`,
+including exhaustion and the final counter.
+
+The measured-call model also allows work after a recursive return.
+The list-length fixture checks the Stage 2 outputs at fuel `k` and
+`2k + 1` respectively for Lean and PlaceIR. It agrees with the
+well-founded model when `k` exceeds the list length. Review the distinction
+between replay of the total `$fuel` companion and execution of a recursive
+wrapper omitted from the proof projection.
+
 ## Owner review requested for cross-platform scripting
 
-Sections 2.2 and 11.6–11.9 describe single-file launch, Loom manifests and locks, execution tiers, and process handling. Command literals, typed CLI derivation, implicit text borrowing for `OsStrView`, Windows long absolute paths, typed pipeline composition, explicit batch launch, and Windows launcher job cleanup are implemented. Linux and Windows AOT and JIT passed the scripting integration suite, including native pipelines. On Linux, checked pipelines reaped their stages after `SIGINT` and `SIGTERM` in both tiers. The Windows GUI launcher propagated the script's exit status. The sandbox supervisor passed typed argument, help, range-error, environment, and directory permission checks. A Linux CLI test build using the hybrid's gated WASI registration and component wrapper passed the sandbox launch and filesystem permission checks. The Linux AOT regression exercised caller-object reuse after a leaf body edit and invalidation after an interface change. Cross-compilation checked matching Apple Silicon Mach-O import and export symbols. Native macOS execution is covered by the automatic platform test suite. The full hybrid launcher path remains to be verified. The Lean process-safety listings are illustrative models.
+Sections 2.2 and 11.6–11.9 describe single-file launch, Loom manifests and locks, execution tiers, and process handling. Command literals, typed CLI derivation, implicit text borrowing for `OsStrView`, Windows long absolute paths, typed pipeline composition, explicit batch launch, and Windows launcher job cleanup are implemented. Linux and Windows AOT and JIT passed the scripting integration suite, including native pipelines. On Linux, checked pipelines reaped their stages after `SIGINT` and `SIGTERM` in both tiers. The Windows GUI launcher propagated the script's exit status. The sandbox supervisor passed typed argument, help, range-error, environment, and directory permission checks. A Linux CLI test build using the hybrid's gated WASI registration and component wrapper passed the sandbox launch and filesystem permission checks. The Linux AOT regression exercised caller-object reuse after a leaf body edit and invalidation after an interface change. Cross-compilation checked matching Apple Silicon Mach-O import and export symbols. Native macOS execution is covered by the automatic platform test suite. The full hybrid launcher path remains to be verified. The Lean process-safety model checks a canonical quoted Windows command line and conservation of child handles under successful cleanup. The codec uses a separate program-token rule and admits NUL-free arguments with no literal quote in the program token.
 
 ## Editorial revision: 16 November 2026
 
@@ -93,11 +266,11 @@ Flux's ingestion tests cover bounded pull batches, a preserved source tail, prod
 - TYPE-10: The displayed function rule now requires unchanged passing modes and includes effect subsumption. Source compatibility is explicitly separate from layout-sensitive and binary compatibility; complete ABI contracts and model-brand transport remain open.
 - TYPE-04: Rust and Lean capsule admission now require unique ownership, unordered obligations, and explicit evidence of no external aliases, free outer capabilities, or thread-affine handles. Lean proves rejection for each isolation violation and ordered ownership; exhaustive Rust tests cover all 24 modes and invalid evidence. Deriving those facts from a real heap graph remains open.
 - SYS-05 (channel binding): The wire header carries only a prefix, but the actual policy checks the full authenticated 48-byte binding. The listing now reflects this boundary; the other attestation and constant-time findings remain open.
-- SYS-06 (Nexus listing): Require the owning tenant when ending a borrow. The actual `end_borrow_raw` already checks the tenant; the listing is illustrative.
+- SYS-06 (Nexus listing): `end_borrow_raw` checks the owning tenant when ending a borrow. The manuscript listing cites the checked Lean model.
 - ECO-01: Preserve the original argument count and dynamically growing allocation in the proposed lint rewrite; remove the claim that the current lint verifies it.
 - Publication hierarchy: Nest chapters and appendices under Parts in the outline, avoid forced separate Part opener pages, and detect sparse body pages excluding headers and footers.
 - Selected bibliography: Correct author, title, and canonical links for Affect, PacSolve, SMTpip, Cargo Sherlock, reproducible builds, FIP, and other sources; remove an unverified DOI.
-- Theorem and proof-path claims: Mark the soundness theorems as goals, identify nonexistent Lean paths as illustrative, and scope the extractor and proof-audit claims. The four larger operational developments have source-hygiene and per-theorem axiom audits; manuscript-wide signature and correspondence checking remains open.
+- Theorem and proof-path claims: Retain the stated scope of soundness theorems and check proof-path references during owner review. Manuscript verification checks the cited Lean signatures and standard axioms. Source-to-model correspondence remains open where the proof scope identifies a gap.
 
 ## Operational proof coverage
 
@@ -113,15 +286,15 @@ The larger existing calculi have now also been checked: `MetatheoryFull`, `Metat
 
 The proof-admission boundary now rejects compiler-trust axioms consistently in extraction, standalone auditing, and publication, including Lean 4.35's generated `_native` axioms. Extraction cache hits are compared against a fresh compilation before replay, closing substitution of a valid unrelated artifact under the current source key. Chapter 8 now describes these actual gates and removes its permissive illustrative audit implementation. Explicit extraction contract requests now require complete coverage and exact replayed signatures with no extra hypotheses. The gate rejects unrelated proofs and hidden section-instance assumptions. Explicit contract admission now also requires an exact closed proof of the generated existential input precondition for every contract and permits only standard Lean axioms. This closes the contradictory-precondition admission gap. Termination, extraction correctness, publication integration, and native executable correspondence still require separate justification.
 
-Every Lean module under `lean/` and every §11 extraction fixture is now independently replayed (nightly, and on PRs touching Lean or the extractor) by the pinned Logos checker from the sealed `tools/logos42` root (`tools/logos-sweep`, `docs/parallel-results/logos-model-replay.md`): 158 modules, no rejections, with exact name/kind coverage and a refused coverage control. Logos declines the RV64 and AArch64 `decode_encode` encoding theorems on its fixed depth limit; they and their users remain checked by Lean's kernel only. This replay is not an axiom audit or a proof of the checker, exporter or compiler.
+The pinned Logos checker replays the models and extraction fixtures from the sealed `tools/logos42` root. The earlier 158-module replay found reduction-depth limits in the RV64 and AArch64 decoding proofs. The modular bit-field proofs now pass under the zero-decline policy, and the coverage control rejects an incomplete inventory. The replay checks the declarations imported from the audited artifacts.
 
 `lean/CodegenComposition.lean` composes the existing direct-backend instruction-selection theorem over finite straight-line row streams. It preserves source/target results and aborts and excludes abstract hardware faults under explicit reachable-row operand preconditions. Worked examples cover normal addition, overflow short-circuiting, and rejection of an ill-typed continuation. `lean/CodegenControlFlow.lean` extends this to abstract branches, jumps, halts, finite prefixes, and preservation/reflection of divergence under an explicit inductive invariant. It interprets control instructions in the actual selected blocks and includes a counterexample showing why Boolean operand bounds cannot be dropped. These models do not prove Rust lowering, discharge the invariant for compiler output, or establish calls, frame layout, physical control addresses, byte encodings, or hardware semantics.
 
-`lean/CodegenValidation.lean` adds an executable conservative validator for finite data-row streams. Acceptance establishes the straight-line simulation's operand conditions for every store satisfying its input facts, including programs with no input assumptions. The transfer proof covers aliased destinations and frame-area copies, while regressions reject stale facts and unknown/unrepresentable operands. Successful remainder results retain their proved kind ranges, including the signed-minimum/minus-one boundary. `lean/CodegenFlowValidation.lean` checks finite per-row certificates across branches, jumps, and back edges and proves that acceptance establishes the control-flow invariant. It derives prefix simulation, hardware-fault exclusion, and divergence equivalence, with checked loop/branch results and rejection of forged ranges and invalid edges. Missing labels still produce the modeled unreachable abort. The flow checker also lets a constant claim any kind containing its value, gives aborts no successor, and `widened_validation_sound` transfers acceptance of comparison-widened rows (same selected instructions and source steps) to the original rows. `src/verified_codegen/certificate.rs` generates certificates for compiler output by an interprocedural range analysis and validates them with a Rust mirror of `validateProgram` that is differentially tested against Lean `#eval` on accepted and mutated certificates; every verified build records the outcome, and `Options::require_certificate` refuses rejected programs (off by default until facts are variant-sensitive for enum payload words and `Fail` status words, which the milestone 7 fixtures need, and cover continuations of non-returning calls). Its rules for `Enter`, `Call` (entry and exit summaries over the incoming area), `Return` and trap-scope handler edges (a caught failure must establish the handler's annotation from the failing row's facts) are conservative but not proved in Lean, and the mirror itself is tested, not proved; these checks do not prove termination, absence of all language aborts, calls, physical addresses, or native byte encodings.
+The executable range and guarded checkers establish operand facts at reachable rows. `CodegenFlowValidation` and `CodegenFailScope` prove frame-aware prefix simulation, including caught failures. `CodegenCallEncoding` connects selected calls, jumps, and zero branches to concrete encodings and displacement bounds in row order. For RV64 zero branches, the full-text proof loads the certified Boolean from its modeled frame slot, then fetches the BNE and, on the zero path, the JAL. It reaches the same successor as the source row and preserves the frame header. The decoded RV64 far-call pair reaches the callee address and saves the continuation address under the modeled address bounds and alignment assumptions. The full-text proof fetches both call instructions and establishes the guarded invariant for the source stack after pushing the caller frame. The decoded RV64 entry sequences save both header words on the immediate and register-sized allocation paths, assuming stack alignment and sufficient space. The full-text far-call and entry proof establishes in one instruction trace that both allocation paths save the certified caller continuation address. The decoded RV64 return sequence restores the stack and frame pointers and jumps to the continuation given the saved frame words. A body trace preserves those words when its instructions leave the stack and frame pointers alone and each store resolves to a valid frame or heap location. The emitted RV64 frame and heap store proofs establish header preservation for short and wide offsets under the modeled address premises. Successful certified data rows now preserve the header through instruction selection and RV64 execution under the frame-fit and heap-index premises. The proof composes across consecutive successful data rows and retains the certificate at the end of the prefix. When the next row is a return, that certificate and the preserved header suffice for the decoded epilogue to reach the caller continuation. The joined trace fetches the prefix and epilogue from consecutive locations in the same text image. The full-layout theorem derives that span from the row table, resolves row labels to their assigned offsets, and uses supplied addresses for external labels. An RV64 JAL within its displacement bounds fetches from the full modeled text and preserves the state and certificate at the target row. The finite same-frame trace theorem composes successful data rows, labels, jumps, and zero branches, including back edges. When that trace reaches a certified return, the decoded epilogue consumes its preserved header in the same text and reaches the caller continuation. A full-text call, entry, finite same-frame body, and return compose under the initial memory and layout premises. After return, the machine agrees with the resumed caller at every valid modeled location. The caller's outgoing words reflect the callee's incoming words, both frames see the same updated heap, and the caller's local and incoming words stay intact. The same trace reestablishes the active caller frame relation at the certified continuation, preserves both saved header words, and preserves addresses at or above the caller stack pointer outside its valid modeled locations. The successful RV64 trace theorem now composes local control flow and completed calls to arbitrary finite depth. The proof requires modeled frame layouts, address bounds, and a resumed caller result that agrees for each initial callee scratch store. After a successful prefix, a certified terminal data-row failure reaches the corresponding RV64 trap address while the source semantics discard their pending continuations. The scoped RV64 layout resolves explicit caught overflow and division-by-zero traps to their lexical handlers. The full-text proof fetches the decoded jump, preserves the frame and pending source continuations, and carries the guarded certificate to the handler. The checked data-row proof covers caught arithmetic overflow and division by zero at both forward and backward lexical handlers. The modeled instruction trace preserves all memory and both frame registers at the handler. A forward overflow probe reached its handler after the failing row and left the result slot unchanged. The mixed same-frame theorem combines successful data rows, labels, bounded jumps, and caught data-row failures in one scoped text. It preserves the pending source continuations and reestablishes the frame relation and certificate at the endpoint. Both outcomes of a scoped zero branch use the same decoded branch proof as the unscoped text. A mixed scoped trace extends through the decoded epilogue to restore the caller at its certified continuation, including after a caught failure. A scoped far call and either frame-allocation path save the caller continuation in the same text as the callee handlers. The combined call, callee trace, and return reestablish the caller frame relation and memory at the certified continuation. The nested scoped trace theorem composes completed calls at any finite depth, with catches and resumption in each active frame. It requires frame-layout and displacement evidence and a caller result that agrees across initial callee scratch stores. A resolved-text check derives the normal jump, conditional-branch, and far-call displacement premises. A checked scoped trace has the same execution when fetching and decoding the words produced by the modeled encoder. The byte-fetch proof reconstructs each 32-bit word from the little-endian text and preserves and reflects decoded execution. An executable image check transfers the scoped trace theorem to any supplied text image that matches the model. The adjacent frame-slot reload optimization preserves the abstract machine result for an entire selected instruction sequence. A 52-byte Rust-compiled function body matches the compacted Lean encoding. The compacted layout keeps each row’s retained operations and resolves normal and scoped labels against their compacted offsets. A Rust fixture with 89 rows, a nested call, and a forward overflow handler matched all 692 function-body bytes. Lean execution of the supplied bytes entered the handler and returned 42, and the image check rejected a one-byte mutation. Consecutive successful compacted data rows now carry the slot-store agreement required by the next omitted reload. A label breaks reload adjacency without changing the byte address, and a checked compacted image preserves and reflects the modeled trace. Compacted failing rows preserve memory and frame registers and resume after their lexical handler label. A mixed trace of successful data prefixes and caught failures executes from an accepted compacted image. Compacted jumps and both zero-branch outcomes compose with data rows and caught failures in checked byte images. A branch uses either the retained load or the value already in the condition register, and taken edges resume after a label. The optimized far-call proof reaches the callee label and saves the compacted continuation through either frame-allocation path. An optimized callee trace with caught failures can execute the decoded return and restore the saved caller frame at that address. The joined optimized call, label, entry, callee trace, and return proof preserves caller-private words, reflects updates to shared arguments and heap, and reestablishes the caller certificate and reload agreement at its continuation. The compacted image theorem composes balanced calls to arbitrary finite depth. Its premises include modeled frame layouts, representable addresses and displacements, and the same caller-visible callee result for every initial scratch store. Self-hosted image checks and extraction of those trace premises remain open. Rust and self-hosted Vesper generate and check guarded certificates when a range-only attempt fails. Differential tests compare the generated certificates and rejection reasons. `Options::require_certificate` rejects failed certificates by default. Heap-bound verification and correspondence for the full lowering and native execution pipeline remain open.
 
 ## Still open or only cautioned
 
-- REPO-02: Validate cited theorem signatures and prose claims; the source checker now checks file and theorem-name existence only. Remove or justify `partial` definitions.
+- REPO-02: The source checker validates cited declaration signatures and replays cited proof artifacts. Prose claims still require owner review.
 - GRAM-01–06: Design and implement a complete unambiguous grammar and parser tests for manuscript examples. The draft now acknowledges its ambiguity; it is not a normative grammar.
 - TYPE-03–10: Integrate the heap-field havoc/lens, capsule admission, ghost, handler, and place results into a single calculus with dependent heap updates, graded effects, guarded proof recursion, quotients, ordered contexts, solver limits, and SemVer/ABI/model-brand rules. Existing stateful-handler and borrowing safety proofs cover their separate operational models; explanatory cautions do not establish the combined system.
 - COMP-01–05: Rework phase ordering and extraction; build and audit a complete proof-admission gate; substantiate DDC, rewrite witnesses, macro provenance, FFI authority, and operational proofs. A zero-`sorryAx` count alone is insufficient.
@@ -134,4 +307,4 @@ The checked-in PDF was rebuilt from the revised draft. `VALIDATION.md` describes
 
 ## Continuation-fission chapter
 
-The supplied continuation-fission proposal is now Chapter 6 in Part I; former Chapters 6–41 are Chapters 7–42. Its standalone Lean listing is explicitly illustrative because the cited module is absent. The insertion does not establish the proposed grammar, continuation/external-DMA semantics, reaper completion, constant-time detachment, quarantine admission bounds, or production lowering. Existing anchors remain stable; displayed chapter and section references have been renumbered.
+Chapter 6 in Part I proposes continuation fission. `lean/ContinuationFission.lean` proves preservation of escrow custody through detachment and matched completion and shows when the selected ticket reaches a terminal state. The model assumes installed loans and a correct terminal acknowledgement from the I/O boundary. The grammar, production lowering, hardware completion guarantees, detachment timing, and quarantine admission bounds remain open.

@@ -70,13 +70,11 @@ def runProg (prog : List (List Op)) : String :=
   let finals := words.filterMap fun v => (run (stepI prog) s0 v).map showSt
   s!"{words.length}|" ++ " ".intercalate finals
 
-partial def loop (stdin : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  match parseProg line.trimAsciiEnd.toString with
-  | some prog => IO.println (runProg prog)
-  | none => IO.println "parse-error"
-  loop stdin
+def loop (stdin : IO.FS.Stream) : IO Unit := do
+  for line in (← stdin.lines) do
+    match parseProg line.trimAsciiEnd.toString with
+    | some prog => IO.println (runProg prog)
+    | none => IO.println "parse-error"
 
 def main : IO Unit := do
   IO.println s!"{modelId} | {modelClaim}"

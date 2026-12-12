@@ -1,0 +1,437 @@
+// Operational premises of the open-addressing rule. A caller cannot supply
+// summaries for these operations. Reconstruct the enclosing implementation
+// from its actual declarations, including the non-exported helpers.
+//
+// FlatTableSlotOf, FlatTableSourceIndex and FlatTableGrowth prove the
+// occupied, tombstone and empty cases for these probes. The generic key
+// operation is a deterministic word mixer, with no injectivity requirement.
+use self::boolean_contract::{Parser, kind, advance, words, spells, take_word};
+use @vesper/front::kinds::{k_eof, k_int, k_l_brace, k_r_brace};
+
+// Skip only *unreferenced* bodies. Their enclosing declarations are checked
+// with the ordinary frontend as part of the reassembled module.
+pub fn body(inout p: Parser) -> bool {
+    if kind(in p) != k_l_brace() {
+        return false;
+    }
+    advance(inout p);
+    let mut depth = 1u64;
+    while depth != 0 {
+        if kind(in p) == k_eof() {
+            return false;
+        }
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if kind(in p) == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+        }
+        advance(inout p);
+    }
+    true
+}
+
+fn literal(inout p: Parser) -> bool {
+    if kind(in p) != k_int() {
+        return false;
+    }
+    advance(inout p);
+    true
+}
+
+// Different constants or even the identity mixer are admissible. Hash
+// compatibility lifts through any such pure function by congruence.
+fn mixer(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !words(inout p, in src, in "fn mix ( h : u64 ) -> u64 {") {
+        return false;
+    }
+    if take_word(inout p, in src, in "h") {
+        return take_word(inout p, in src, in "}");
+    }
+    words(inout p, in src, in "let a = wrapping_mul ( h ^ ( h >> 33 ) ,")
+        && literal(inout p)
+        && words(inout p, in src, in ") ; let b = wrapping_mul ( a ^ ( a >> 33 ) ,")
+        && literal(inout p)
+        && words(inout p, in src, in ") ; b ^ ( b >> 33 ) }")
+}
+
+// targetCapacity: at most seven occupied positions per eight. Even after
+// rounding a full table up, doubling stays representable under the bound.
+fn growth(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "const MAX_LOAD_TEST_CAPACITY : u64 = 1152921504606846976 ;")
+        && words(inout p, in src, in "const KEEP_INDEX : u64 = 0 ;")
+        && words(
+            inout p,
+            in src,
+            in "fn rebuild_capacity ( capacity : u64 , size : u64 , tombs : u64 ) -> u64 {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let load_parts : u64 = 8 ; let occupied_parts : u64 = 7 ; let growth_factor : u64 = 2 ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let used = wrapping_add ( wrapping_add ( size , tombs ) , 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if wrapping_mul ( used , load_parts ) > wrapping_mul ( capacity , occupied_parts ) {"
+        )
+        && words(inout p, in src, in "let live = wrapping_add ( size , 1 ) ;")
+        && words(
+            inout p,
+            in src,
+            in "if wrapping_mul ( live , growth_factor ) > capacity { wrapping_mul ( capacity , growth_factor ) }"
+        )
+        && words(inout p, in src, in "else { capacity } } else { 0 } }")
+}
+
+// A value slot is an affine snapshot. Removing pops first, replacing at
+// the hole only if the old tail is distinct. Keys are copyable and move
+// before pop. See flat_table_{keys,values}.proofs.lean.
+fn dense(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn at [ T : mod copy ] ( in s : Slice [ T ] , i : u64 , fallback : T ) -> T {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "match s . try_get ( i ) { Option :: Some ( x ) => x , Option :: None => fallback , } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn move_last_key [ K : mod copy ] ( inout keys : ChunkSeq [ K ] , hole : u64 , last : u64 ) {"
+        )
+        && words(inout p, in src, in "if hole != last { match keys . try_get ( last ) {")
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( k ) => { keys . try_set ( hole , k ) ; } , Option :: None => { } , } } keys . pop ( ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn replace_binding [ V : mod affine ] ( inout values : ChunkSeq [ V ] , e : u64 , sink v : V ) -> Option [ V ] {"
+        )
+        && words(inout p, in src, in "match values . try_get_mut ( e ) {")
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( slot ) => Option :: Some ( replace ( inout slot , sink v ) ) , Option :: None => Option :: None , } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn remove_binding [ V : mod affine ] ( inout values : ChunkSeq [ V ] , e : u64 , last : u64 ) -> Option [ V ] {"
+        )
+        && words(inout p, in src, in "match values . pop ( ) { Option :: Some ( moved ) => {")
+        && words(
+            inout p,
+            in src,
+            in "if e == last { Option :: Some ( moved ) } else { replace_binding ( inout values , e , sink moved ) }"
+        )
+        && words(inout p, in src, in "} , Option :: None => Option :: None , } }")
+}
+
+fn initializer(inout p: Parser, in src: Slice[u8], strict: bool) -> bool {
+    if !strict {
+        return body(inout p);
+    }
+    words(
+        inout p,
+        in src,
+        in "{ let mut slots : ChunkSeq [ u64 ] = ChunkSeq :: new [ u64 ] ( ) ; let mut i : u64 = 0 ;"
+    )
+        && words(
+            inout p,
+            in src,
+            in "loop { if i >= 8 { break ; } slots . push ( 0 ) ; i = wrapping_add ( i , 1 ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "FlatTable { keys : ChunkSeq :: new [ K ] ( ) , vals : ChunkSeq :: new [ V ] ( ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "hashes : ChunkSeq :: new [ u64 ] ( ) , slots : slots , mask : 7 , tombs : 0 } }"
+        )
+}
+
+fn representation(inout p: Parser, in src: Slice[u8], strict: bool) -> bool {
+    words(
+        inout p,
+        in src,
+        in "pub struct FlatTable [ K , V ] { keys : ChunkSeq [ K ] , vals : ChunkSeq [ V ] ,"
+    )
+        && words(
+            inout p,
+            in src,
+            in "hashes : ChunkSeq [ u64 ] , slots : ChunkSeq [ u64 ] , mask : u64 , tombs : u64 }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub fn flat_table_new [ K : mod copy + Eq + Hash , V : mod affine ] ( ) -> FlatTable [ K , V ]"
+        )
+        && initializer(inout p, in src, strict)
+        && words(
+            inout p,
+            in src,
+            in "impl [ K : mod copy + Eq + Hash , V : mod affine ] FlatTable [ K , V ] {"
+        )
+        && words(inout p, in src, in "pub fn len ( in self ) -> u64")
+        && body(inout p)
+        && words(inout p, in src, in "pub fn is_empty ( in self ) -> bool")
+        && body(inout p)
+}
+
+// public_index_iff establishes both directions. The two counts prevent
+// orphan slots and account for the tombstone budget. The empty-slot test
+// must precede the second loop, because that loop itself probes the table.
+fn invariant(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "fn index_valid ( in self ) -> bool {")
+        && words(
+            inout p,
+            in src,
+            in "let capacity = self . slots . len ( ) ; let size = self . keys . len ( ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if capacity == 0 || ( capacity & wrapping_sub ( capacity , 1 ) ) != 0"
+        )
+        && words(
+            inout p,
+            in src,
+            in "|| self . mask != wrapping_sub ( capacity , 1 ) || self . vals . len ( ) != size || self . hashes . len ( ) != size { return false ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mut empty = false ; let mut occupied : u64 = 0 ; let mut tombstones : u64 = 0 ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "for i in 0 .. capacity { let slot = at ( in self . slots . as_slice ( ) , i , 0 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if slot == 0 { empty = true ; } else if slot == none_id ( ) { tombstones = wrapping_add ( tombstones , 1 ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "else if slot > size { return false ; } else { occupied = wrapping_add ( occupied , 1 ) ; } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if ! empty || occupied != size || tombstones != self . tombs { return false ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "for i in 0 .. size { match self . keys . try_get ( i ) { Option :: Some ( key ) => {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if self . hashes . try_get ( i ) != Option :: Some ( mix ( key . hash ( ) ) ) || self . position ( key ) != i { return false ; }"
+        )
+        && words(inout p, in src, in "} , Option :: None => return false , } } true }")
+}
+
+fn probe_start(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "{ let mut i = h & self . mask ; loop { let s = at ( in self . slots . as_slice ( ) , i , 0 ) ;"
+    )
+}
+fn probe_step(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "i = wrapping_add ( i , 1 ) & self . mask ; } }")
+}
+fn search(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "fn find_slot ( in self , k : K , h : u64 ) -> u64")
+        && probe_start(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if s == 0 { break none_id ( ) ; } if s != none_id ( ) { let e = wrapping_sub ( s , 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if at ( in self . hashes . as_slice ( ) , e , 0 ) == h { match self . keys . try_get ( e ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( x ) => { if x . eq ( k ) { break i ; } } , Option :: None => { } , } } }"
+        )
+        && probe_step(inout p, in src)
+        && words(inout p, in src, in "fn slot_of ( in self , h : u64 , value : u64 ) -> u64")
+        && probe_start(inout p, in src)
+        && words(inout p, in src, in "if s == value || s == 0 { break i ; }")
+        && probe_step(inout p, in src)
+}
+fn placement(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "fn place ( inout self , h : u64 , e : u64 )")
+        && probe_start(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if s == 0 || s == none_id ( ) { if s == none_id ( ) { self . tombs = wrapping_sub ( self . tombs , 1 ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . slots . try_set ( i , wrapping_add ( e , 1 ) ) ; break ; }"
+        )
+        && probe_step(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "fn rebuild ( inout self , capacity : u64 ) { self . slots . clear ( ) ; let mut i : u64 = 0 ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "loop { if i >= capacity { break ; } self . slots . push ( 0 ) ; i = wrapping_add ( i , 1 ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . mask = wrapping_sub ( capacity , 1 ) ; self . tombs = 0 ;"
+        )
+        && words(inout p, in src, in "let n = self . keys . len ( ) ; let mut e : u64 = 0 ;")
+        && words(
+            inout p,
+            in src,
+            in "loop { if e >= n { break ; } let h = at ( in self . hashes . as_slice ( ) , e , 0 ) ;"
+        )
+        && words(inout p, in src, in "self . place ( h , e ) ; e = wrapping_add ( e , 1 ) ; } }")
+}
+pub fn dispatch(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "let h = mix ( k . hash ( ) ) ; let s = self . find_slot ( k , h ) ;")
+}
+pub fn decode(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "wrapping_sub ( at ( in self . slots . as_slice ( ) , s , 1 ) , 1 )")
+}
+fn observers(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "pub fn position ( in self , k : K ) -> u64 {")
+        && dispatch(inout p, in src)
+        && words(inout p, in src, in "if s == none_id ( ) { return none_id ( ) ; }")
+        && decode(inout p, in src)
+        && words(inout p, in src, in "} pub fn contains_key ( in self , k : K ) -> bool {")
+        && words(
+            inout p,
+            in src,
+            in "let h = mix ( k . hash ( ) ) ; self . find_slot ( k , h ) != none_id ( ) }"
+        )
+}
+
+// Require a closed probe implementation. The constructor is independent
+// of insertion/removal but part of the standalone helper proof family.
+fn prefix(inout p: Parser, in src: Slice[u8], strict: bool) -> bool {
+    words(inout p, in src, in "fn none_id ( ) -> u64 { 18446744073709551615 }")
+        && growth(inout p, in src)
+        && dense(inout p, in src)
+        && mixer(inout p, in src)
+        && representation(inout p, in src, strict)
+        && invariant(inout p, in src)
+        && search(inout p, in src)
+        && placement(inout p, in src)
+}
+
+pub fn complete_probes(inout p: Parser, in src: Slice[u8]) -> bool {
+    prefix(inout p, in src, true)
+        && words(
+            inout p,
+            in src,
+            in "pub fn insert ( inout self , k : K , sink v : V ) -> Option [ V ]"
+        )
+        && body(inout p)
+        && observers(inout p, in src)
+        && words(inout p, in src, in "pub fn remove ( inout self , k : K ) -> Option [ V ]")
+        && body(inout p)
+}
+
+// Return the insertion point of the detached method within the affine
+// impl. The other public mutation is never called by the selected one.
+pub fn context(inout p: Parser, in src: Slice[u8], inserting: bool) -> Option[u64] {
+    if !prefix(inout p, in src, false) {
+        return Option::None;
+    }
+    let after_rebuild = p.last_end;
+    if !inserting
+        && (!words(
+            inout p,
+            in src,
+            in "pub fn insert ( inout self , k : K , sink v : V ) -> Option [ V ]"
+        )
+            || !body(inout p))
+    {
+        return Option::None;
+    }
+    if !observers(inout p, in src) {
+        return Option::None;
+    }
+    let after_observers = p.last_end;
+    if inserting
+        && (!words(inout p, in src, in "pub fn remove ( inout self , k : K ) -> Option [ V ]")
+            || !body(inout p))
+    {
+        return Option::None;
+    }
+    // No trailing constant, import, alternate impl or free function can
+    // shadow the primitives above. Only unrelated methods and tests remain.
+    while take_word(inout p, in src, in "pub") {
+        if !take_word(inout p, in src, in "fn") {
+            return Option::None;
+        }
+        while kind(in p) != k_l_brace() {
+            if kind(in p) == k_eof() || kind(in p) == k_r_brace() {
+                return Option::None;
+            }
+            advance(inout p);
+        }
+        if !body(inout p) {
+            return Option::None;
+        }
+    }
+    if !words(
+        inout p,
+        in src,
+        in "} impl [ K : mod copy + Eq + Hash , V : mod copy ] FlatTable [ K , V ]"
+    )
+        || !body(inout p)
+    {
+        return Option::None;
+    }
+    if spells(in p, in src, in "test") {
+        advance(inout p);
+        if !body(inout p) {
+            return Option::None;
+        }
+    }
+    if kind(in p) != k_eof() {
+        return Option::None;
+    }
+    Option::Some(
+        if inserting {
+            after_rebuild
+        } else {
+            after_observers
+        }
+    )
+}

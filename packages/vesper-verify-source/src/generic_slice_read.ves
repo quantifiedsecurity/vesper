@@ -3,15 +3,16 @@
 // equality compares those values in the ghost model without calling an Eq
 // implementation. Check the ordinary function before applying this rule.
 //
-// A read of a concrete scalar slice, such as `Slice[u64]` or `Slice[bool]`,
-// may also compare with runtime `==`, return a literal fallback, and use
-// `unwrap_or` in place of the match. Runtime equality on these types is value
-// identity, and distinct literals are distinct values.
+// A concrete scalar read from a slice or ChunkSeq may also compare with
+// runtime `==`, return a literal fallback, and use `unwrap_or`. Runtime
+// equality on these types is value identity, and distinct literals are
+// distinct values.
 use self::boolean_contract::{
     Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
 };
 use self::pact_contract::symbol;
-use self::slice_word::SLICE;
+use self::replay::Capture;
+use self::slice_word::{CHUNK_SEQ, SLICE};
 use self::word_contract::RESULT_NAME;
 use @vesper/coma::contract::{check_with_receipts, INVALID, REFUTED, VERIFIED};
 use @vesper/coma::recipe::{formula_new, atom, branch, assertion, assume};
@@ -80,6 +81,10 @@ fn literal(inout p: Parser, in src: Slice[u8], in ty: Element) -> Option[u64] {
         }
         return Option::None;
     }
+    unsigned_literal(inout p, in src)
+}
+
+pub fn unsigned_literal(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
     if kind(in p) != k_int() {
         return Option::None;
     }
@@ -288,6 +293,92 @@ fn arms(
     Option::Some((hit?, miss?))
 }
 
+// The guard makes [index, index + 1) a one-element view and ensures
+// its upper endpoint fits in u64. The body returns from the first iteration.
+fn singleton_arm(
+    inout p: Parser,
+    in src: Slice[u8],
+    index: u32,
+    slice: u32,
+    in values: ChunkSeq[u32],
+    in ty: Element
+) -> Option[Origin] {
+    if index_bound(inout p, in src, index, slice) != Option::Some(true)
+        || !words(inout p, in src, in "{ let")
+    {
+        return Option::None;
+    }
+    let view = value_name(inout p, in src)?;
+    if view == index
+        || view == slice
+        || contains(in values, view)
+        || !take_word(inout p, in src, in "=")
+        || value_name(inout p, in src) != Option::Some(slice)
+        || !words(inout p, in src, in ". as_slice ( ) ; for")
+    {
+        return Option::None;
+    }
+    let selected = value_name(inout p, in src)?;
+    if selected == index
+        || selected == slice
+        || selected == view
+        || contains(in values, selected)
+        || !take_word(inout p, in src, in "in")
+        || value_name(inout p, in src) != Option::Some(view)
+        || !take_word(inout p, in src, in "[")
+        || value_name(inout p, in src) != Option::Some(index)
+        || !words(inout p, in src, in ".. wrapping_add (")
+        || value_name(inout p, in src) != Option::Some(index)
+        || !words(inout p, in src, in ", 1 ) ] { return")
+    {
+        return Option::None;
+    }
+    let returned = if names(in p, selected) {
+        advance(inout p);
+        Origin::Element
+    } else {
+        value_origin(inout p, in src, in values, in ty)?
+    };
+    if !words(inout p, in src, in "; } }") {
+        return Option::None;
+    }
+    Option::Some(returned)
+}
+
+fn singleton_fallback(
+    inout p: Parser,
+    in src: Slice[u8],
+    in values: ChunkSeq[u32],
+    in ty: Element
+) -> Option[Origin] {
+    if kind(in p) != k_upper() {
+        let origin = value_origin(inout p, in src, in values, in ty)?;
+        if !take_word(inout p, in src, in "}") {
+            return Option::None;
+        }
+        return Option::Some(origin);
+    }
+    // A standalone verification unit may carry the reader's named fallback.
+    let name = symbol(inout p, k_upper())?;
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "const")
+        || symbol(inout p, k_upper()) != Option::Some(name)
+        || !take_word(inout p, in src, in ":")
+        || !element_type(inout p, in ty)
+        || !take_word(inout p, in src, in "=")
+    {
+        return Option::None;
+    }
+    let value = literal(inout p, in src, in ty)?;
+    if !take_word(inout p, in src, in ";") {
+        return Option::None;
+    }
+    Option::Some(Origin::Constant(value))
+}
+
 // Observe each distinct value origin through the same arbitrary Boolean
 // predicate. Under the stated bound the match selects its corresponding
 // arm. Equal observations for all predicates give ghost value equality.
@@ -333,6 +424,394 @@ fn read_obligation(
     ))
 }
 
+copy struct ComparisonExits {
+    rejected: bool,
+    mismatch: bool,
+    exhausted: Option[bool]
+}
+copy enum ScanKind {
+    CompareSequenceExits(ComparisonExits),
+    GuardedIndex(bool)
+}
+copy struct Scan {
+    start: u64,
+    end: u64,
+    rule: ScanKind
+}
+
+// Interpret an arbitrary predicate on the two Boolean outcomes. Induct on
+// the number of remaining comparisons. A nonempty suffix either rejects the
+// current pair or continues on the shorter suffix. Exhaustion returns true
+// for pointwise equality and tests the endpoint for a monotone offset scan.
+fn scan_obligation(rule: ComparisonExits, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let initial = atom(inout f)?;
+    let more = atom(inout f)?;
+    let head = atom(inout f)?;
+    let tail = atom(inout f)?;
+    let yes = atom(inout f)?;
+    let no = atom(inout f)?;
+    let pairs = assertion(inout f, head, tail)?;
+    let endpoint = if rule.exhausted == Option::None {
+        atom(inout f)?
+    } else {
+        assume(inout f, more, more)?
+    };
+    let suffix = branch(inout f, more, pairs, endpoint)?;
+    let accepted = assertion(inout f, initial, suffix)?;
+    let expected = branch(inout f, accepted, yes, no)?;
+    let recur = branch(inout f, tail, yes, no)?;
+    let step = branch(inout f, head, recur, if rule.mismatch { yes } else { no })?;
+    let final_value = match rule.exhausted {
+        Option::Some(v) => if v { yes } else { no },
+        Option::None => branch(inout f, endpoint, yes, no)?,
+    };
+    let scan = branch(inout f, more, step, final_value)?;
+    let actual = branch(inout f, initial, scan, if rule.rejected { yes } else { no })?;
+    let forward = assume(inout f, actual, expected)?;
+    let backward = assume(inout f, expected, actual)?;
+    let equivalent = assertion(inout f, forward, backward)?;
+    let domain = assume(inout f, initial, initial)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        domain,
+        equivalent,
+        budget,
+        inout receipts
+    ))
+}
+
+fn returned_bool(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if take_word(inout p, in src, in TRUE) {
+        Option::Some(true)
+    } else if take_word(inout p, in src, in FALSE) {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+fn equality_scan(inout p: Parser, in src: Slice[u8], left: u32, in ty: Element) -> Option[Scan] {
+    let right = value_name(inout p, in src)?;
+    if right == left
+        || !words(inout p, in src, in ": ChunkSeq [")
+        || !element_type(inout p, in ty)
+        || !words(inout p, in src, in "] ) -> bool")
+    {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result == (")
+        || value_name(inout p, in src) != Option::Some(left)
+        || !words(inout p, in src, in ". view ( ) = ~ =")
+        || value_name(inout p, in src) != Option::Some(right)
+        || !words(inout p, in src, in ". view ( ) )")
+    {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !words(inout p, in src, in "{ if")
+        || value_name(inout p, in src) != Option::Some(left)
+        || !words(inout p, in src, in ". len ( ) !=")
+        || value_name(inout p, in src) != Option::Some(right)
+        || !words(inout p, in src, in ". len ( ) { return")
+    {
+        return Option::None;
+    }
+    let mismatch = returned_bool(inout p, in src)?;
+    if !words(inout p, in src, in "; } for") {
+        return Option::None;
+    }
+    let i = value_name(inout p, in src)?;
+    if i == left
+        || i == right
+        || !words(inout p, in src, in "in 0 ..")
+        || value_name(inout p, in src) != Option::Some(left)
+        || !words(inout p, in src, in ". len ( ) { if")
+        || value_name(inout p, in src) != Option::Some(left)
+        || !read_call(inout p, in src, i)
+        || !take_word(inout p, in src, in "!=")
+        || value_name(inout p, in src) != Option::Some(right)
+        || !read_call(inout p, in src, i)
+        || !words(inout p, in src, in "{ return")
+    {
+        return Option::None;
+    }
+    let different = returned_bool(inout p, in src)?;
+    if !words(inout p, in src, in "; } }") {
+        return Option::None;
+    }
+    let exhausted = returned_bool(inout p, in src)?;
+    Option::Some(Scan {
+        start: start,
+        end: end,
+        rule: ScanKind::CompareSequenceExits(ComparisonExits {
+            rejected: mismatch,
+            mismatch: different,
+            exhausted: Option::Some(exhausted)
+        })
+    })
+}
+
+// The first guard excludes empty sequences and fixes the first value at
+// zero. The first comparison therefore succeeds. Each subsequent comparison
+// is between adjacent elements, and previous holds the last element on exit.
+fn offset_scan(inout p: Parser, in src: Slice[u8], xs: u32, limit: u32) -> Option[Scan] {
+    if !words(inout p, in src, in ") -> bool") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result == (")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". len ( ) > 0 &&")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in "[ 0 ] == 0 &&")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !take_word(inout p, in src, in "[")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". len ( ) - 1 ] ==")
+        || value_name(inout p, in src) != Option::Some(limit)
+        || !words(inout p, in src, in "&& forall ( |")
+    {
+        return Option::None;
+    }
+    let i = value_name(inout p, in src)?;
+    if i == xs
+        || i == limit
+        || !words(inout p, in src, in ": Int | ( 1 <=")
+        || value_name(inout p, in src) != Option::Some(i)
+        || !words(inout p, in src, in "&&")
+        || value_name(inout p, in src) != Option::Some(i)
+        || !take_word(inout p, in src, in "<")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". len ( ) ) == >")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !take_word(inout p, in src, in "[")
+        || value_name(inout p, in src) != Option::Some(i)
+        || !words(inout p, in src, in "- 1 ] <=")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !take_word(inout p, in src, in "[")
+        || value_name(inout p, in src) != Option::Some(i)
+        || !words(inout p, in src, in "] ) )")
+    {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !words(inout p, in src, in "{ if")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". try_get ( 0 ) . unwrap_or ( 1 ) != 0 { return")
+    {
+        return Option::None;
+    }
+    let rejected = returned_bool(inout p, in src)?;
+    if !words(inout p, in src, in "; } let mut") {
+        return Option::None;
+    }
+    let previous = value_name(inout p, in src)?;
+    if previous == xs || previous == limit || !words(inout p, in src, in ": u64 = 0 ; for") {
+        return Option::None;
+    }
+    let current = value_name(inout p, in src)?;
+    if current == previous
+        || current == xs
+        || current == limit
+        || !take_word(inout p, in src, in "in")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". as_slice ( ) { if")
+        || value_name(inout p, in src) != Option::Some(current)
+        || !take_word(inout p, in src, in "<")
+        || value_name(inout p, in src) != Option::Some(previous)
+        || !words(inout p, in src, in "{ return")
+    {
+        return Option::None;
+    }
+    let mismatch = returned_bool(inout p, in src)?;
+    if !words(inout p, in src, in "; }")
+        || value_name(inout p, in src) != Option::Some(previous)
+        || !take_word(inout p, in src, in "=")
+        || value_name(inout p, in src) != Option::Some(current)
+        || !words(inout p, in src, in "; }")
+        || value_name(inout p, in src) != Option::Some(previous)
+        || !take_word(inout p, in src, in "==")
+        || value_name(inout p, in src) != Option::Some(limit)
+    {
+        return Option::None;
+    }
+    Option::Some(Scan {
+        start: start,
+        end: end,
+        rule: ScanKind::CompareSequenceExits(ComparisonExits {
+            rejected: rejected,
+            mismatch: mismatch,
+            exhausted: Option::None
+        })
+    })
+}
+
+// A search can propose any index. Only the final bound and element check
+// justify returning that index. No ordering assumption is made about the
+// table, so this rule does not infer absence from the length sentinel.
+fn candidate_obligation(equal: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let inside = atom(inout f)?;
+    let matches = atom(inout f)?;
+    let sentinel = assume(inout f, inside, inside)?;
+    let found = assertion(inout f, inside, matches)?;
+    let selected = if equal {
+        branch(inout f, matches, found, sentinel)?
+    } else {
+        branch(inout f, matches, sentinel, found)?
+    };
+    let safe = branch(inout f, inside, selected, sentinel)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        sentinel,
+        safe,
+        budget,
+        inout receipts
+    ))
+}
+
+fn candidate_scan(inout p: Parser, in src: Slice[u8], xs: u32, target: u32) -> Option[Scan] {
+    if !words(inout p, in src, in ") -> u64") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result ==")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". len ( ) || ( result <")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". len ( ) &&")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in "[ result ] ==")
+        || value_name(inout p, in src) != Option::Some(target)
+        || !take_word(inout p, in src, in ")")
+    {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !words(inout p, in src, in "{ let mut") {
+        return Option::None;
+    }
+    let lo = value_name(inout p, in src)?;
+    if lo == xs || lo == target || !words(inout p, in src, in ": u64 = 0 ; let mut") {
+        return Option::None;
+    }
+    let hi = value_name(inout p, in src)?;
+    if hi == xs
+        || hi == target
+        || hi == lo
+        || !take_word(inout p, in src, in "=")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". len ( ) ; while")
+        || value_name(inout p, in src) != Option::Some(lo)
+        || !take_word(inout p, in src, in "<")
+        || value_name(inout p, in src) != Option::Some(hi)
+        || !words(inout p, in src, in "{ let")
+    {
+        return Option::None;
+    }
+    // Check the entire loop to exclude early exits, mutations of the input
+    // or target, and shadowing of the values used by the final guard.
+    let mid = value_name(inout p, in src)?;
+    if mid == lo
+        || mid == hi
+        || mid == xs
+        || mid == target
+        || !words(inout p, in src, in "= wrapping_add (")
+        || value_name(inout p, in src) != Option::Some(lo)
+        || !words(inout p, in src, in ", wrapping_sub (")
+        || value_name(inout p, in src) != Option::Some(hi)
+        || !take_word(inout p, in src, in ",")
+        || value_name(inout p, in src) != Option::Some(lo)
+        || !words(inout p, in src, in ") / 2 ) ; if")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !read_call(inout p, in src, mid)
+        || !words(inout p, in src, in ". unwrap_or ( 0 ) <")
+        || value_name(inout p, in src) != Option::Some(target)
+        || !take_word(inout p, in src, in "{")
+        || value_name(inout p, in src) != Option::Some(lo)
+        || !words(inout p, in src, in "= wrapping_add (")
+        || value_name(inout p, in src) != Option::Some(mid)
+        || !words(inout p, in src, in ", 1 ) ; } else {")
+        || value_name(inout p, in src) != Option::Some(hi)
+        || !take_word(inout p, in src, in "=")
+        || value_name(inout p, in src) != Option::Some(mid)
+        || !words(inout p, in src, in "; } } if")
+    {
+        return Option::None;
+    }
+    if value_name(inout p, in src) != Option::Some(lo)
+        || !take_word(inout p, in src, in "<")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". len ( ) &&")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !read_call(inout p, in src, lo)
+        || !words(inout p, in src, in ". unwrap_or ( 0 )")
+    {
+        return Option::None;
+    }
+    let equal = take_word(inout p, in src, in "==");
+    if (!equal && !take_word(inout p, in src, in "!="))
+        || value_name(inout p, in src) != Option::Some(target)
+        || !take_word(inout p, in src, in "{")
+        || value_name(inout p, in src) != Option::Some(lo)
+        || !words(inout p, in src, in "} else {")
+        || value_name(inout p, in src) != Option::Some(xs)
+        || !words(inout p, in src, in ". len ( ) }")
+    {
+        return Option::None;
+    }
+    Option::Some(Scan { start: start, end: end, rule: ScanKind::GuardedIndex(equal) })
+}
+
+fn check_scan(
+    inout p: Parser,
+    in src: Slice[u8],
+    rule: Scan,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let start = rule.start;
+    let end = rule.end;
+    if !take_word(inout p, in src, in "}") || kind(in p) != k_eof() {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut decline: u64 = 0;
+    let l = lowered_from_source(in source.as_str(), inout decline)?;
+    if receipts.enabled {
+        let mut ir = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout ir);
+        bind_program(inout receipts, in ir.as_slice());
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(@vesper/coma::contract::UNKNOWN));
+    }
+    let status = match rule.rule {
+        ScanKind::CompareSequenceExits(exits) => scan_obligation(exits, budget, inout receipts)?,
+        ScanKind::GuardedIndex(equal) => candidate_obligation(equal, budget, inout receipts)?,
+    };
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}
+
 pub fn check(
     inout p: Parser,
     in src: Slice[u8],
@@ -341,7 +820,8 @@ pub fn check(
     emit: bool,
     inout output: ChunkSeq[u8],
     budget: u64,
-    inout receipts: Receipts
+    inout receipts: Receipts,
+    inout capture: Capture
 ) -> Option[Report] {
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "fn") || kind(in p) != k_lower() {
@@ -369,12 +849,14 @@ pub fn check(
         return Option::None;
     }
     let slice = value_name(inout p, in src)?;
-    if !take_word(inout p, in src, in ":")
-        || !take_word(inout p, in src, in SLICE)
-        || !take_word(inout p, in src, in "[")
-    {
+    if !take_word(inout p, in src, in ":") {
         return Option::None;
     }
+    let chunk = ty.concrete && take_word(inout p, in src, in CHUNK_SEQ);
+    if (!chunk && !take_word(inout p, in src, in SLICE)) || !take_word(inout p, in src, in "[") {
+        return Option::None;
+    }
+    let word_table = chunk && spells(in p, in src, in "u64");
     if ty.concrete {
         if !scalar(in p, in src) {
             return Option::None;
@@ -387,12 +869,56 @@ pub fn check(
     if !take_word(inout p, in src, in "]") || !take_word(inout p, in src, in ",") {
         return Option::None;
     }
+    if chunk && take_word(inout p, in src, in "in") {
+        if !all && !src[fn_start..fn_end].eq(in name.as_bytes()) {
+            return Option::Some(unlocated(INVALID));
+        }
+        let rule = equality_scan(inout p, in src, slice, in ty)?;
+        return check_scan(
+            inout p,
+            in src,
+            rule,
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        );
+    }
     let index = value_name(inout p, in src)?;
     if index == slice
         || !take_word(inout p, in src, in ":")
         || !take_word(inout p, in src, in "u64")
     {
         return Option::None;
+    }
+    if word_table && spells(in p, in src, in ")") {
+        let saved = p.pos;
+        let end = p.last_end;
+        let parsed = if let Option::Some(rule) = offset_scan(inout p, in src, slice, index) {
+            Option::Some(rule)
+        } else {
+            p.pos = saved;
+            p.last_end = end;
+            candidate_scan(inout p, in src, slice, index)
+        };
+        if let Option::Some(rule) = parsed {
+            if !all && !src[fn_start..fn_end].eq(in name.as_bytes()) {
+                return Option::Some(unlocated(INVALID));
+            }
+            return check_scan(
+                inout p,
+                in src,
+                rule,
+                emit,
+                inout output,
+                budget,
+                inout receipts,
+                inout capture
+            );
+        }
+        p.pos = saved;
+        p.last_end = end;
     }
     let mut values = ChunkSeq::new[u32]();
     while take_word(inout p, in src, in ",") {
@@ -427,11 +953,18 @@ pub fn check(
     if claims.len() == 0 || !take_word(inout p, in src, in "{") {
         return Option::None;
     }
-    // The body reads the slice by a match or by `unwrap_or`, or a concrete
-    // body returns one value without reading it.
+    // A concrete body can also use a singleton view or return a constant.
     let matched = take_word(inout p, in src, in "match");
+    let singleton = chunk && take_word(inout p, in src, in "if");
     let mut unwrapped = false;
-    let (hit, miss, reading) = if matched {
+    let (hit, miss, reading) = if singleton {
+        if src[fn_start..fn_end].eq(in "wrapping_add".as_bytes()) {
+            return Option::None;
+        }
+        let hit = singleton_arm(inout p, in src, index, slice, in values, in ty)?;
+        let miss = singleton_fallback(inout p, in src, in values, in ty)?;
+        (hit, miss, false)
+    } else if matched {
         if value_name(inout p, in src) != Option::Some(slice)
             || !read_call(inout p, in src, index)
         {
@@ -466,7 +999,7 @@ pub fn check(
     } else {
         return Option::None;
     };
-    if !take_word(inout p, in src, in "}") || kind(in p) != k_eof() {
+    if (!singleton && !take_word(inout p, in src, in "}")) || kind(in p) != k_eof() {
         return Option::None;
     }
     if !all && !src[fn_start..fn_end].eq(in name.as_bytes()) {
@@ -491,7 +1024,7 @@ pub fn check(
             }
             if copies != 1
                 || (!unwrapped && l.program.fn_count() != 1)
-                || l.program.pool.len() != (if reading { 1 } else { 0 })
+                || (!singleton && l.program.pool.len() != (if reading { 1 } else { 0 }))
             {
                 return Option::Some(unlocated(INVALID));
             }
@@ -510,6 +1043,10 @@ pub fn check(
             }
         },
         Option::None => return Option::Some(unlocated(INVALID)),
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(claims.len());
+        return Option::Some(unlocated(@vesper/coma::contract::UNKNOWN));
     }
     // Both guards are inhabited (i=0, length 1 or 0). Independent value
     // origins can differ at T=bool, including the Some payload vs an argument.

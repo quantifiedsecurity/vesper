@@ -1,0 +1,674 @@
+// Necessary conditions on arithmetic and theory certificates. An arbitrary
+// continuation can reject even a well-formed input. It cannot turn a
+// completed negative guard or a propagated None into acceptance.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use @vesper/check-lower-input::lowered_option_source;
+use @vesper/coma::contract::{check_with_receipts, UNKNOWN, VERIFIED, REFUTED};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_eof, k_fn, k_l_brace, k_r_brace};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
+
+pub const OFFSETS: Str = "input_offsets[0]";
+pub const DIVISOR: Str = "divisor > 0";
+pub const FARKAS: Str = "MAX_ROWS";
+const INPUTS: Str = "( in input : ChunkSeq [ u64 ] , in input_offsets : ChunkSeq [ u64 ] ,";
+const BOOL: Str = ") -> bool";
+const SHAPE: Str = "columns <= MAX_COLUMNS && bounds . len ( ) > 0 && bounds . len ( ) <= MAX_ROWS && coefficients . len ( ) == wrapping_mul ( columns , bounds . len ( ) )";
+const SIZE: Str = "valid_shape ( columns , in coefficients , in bounds )";
+const CLAUSE_LIMITS: Str = "clause . len ( ) != 0 && clause . len ( ) <= MAX_ROWS";
+const NARROW_ROWS: Str = "in coefficients : ChunkSeq [ i64 ] , in bounds : ChunkSeq [ i64 ]";
+const BIG_ROWS: Str = "in coefficients : ChunkSeq [ Int ] , in bounds : ChunkSeq [ Int ]";
+const RANGE_FACTS: u64 = 2;
+const MATRIX_FACTS: u64 = 4;
+const OFFSET_FACTS: u64 = 4;
+
+copy enum Form {
+    Shape,
+    Normalize,
+    Offsets(bool, bool, bool),
+    Conflict(bool, bool),
+    Lemma(bool, bool),
+}
+
+// Seek only top-level functions. A method or nested declaration cannot
+// discharge a direct-call premise. The typed unit rejects duplicate names.
+fn helper(inout p: Parser, in src: Slice[u8], in name: Str) -> bool {
+    p.pos = 0;
+    let mut depth = 0u64;
+    while kind(in p) != k_eof() {
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if kind(in p) == k_r_brace() {
+            if depth == 0 {
+                return false;
+            }
+            depth = wrapping_sub(depth, 1);
+        } else if depth == 0 && kind(in p) == k_fn() {
+            advance(inout p);
+            if take_word(inout p, in src, in name) {
+                return true;
+            }
+            continue;
+        }
+        advance(inout p);
+    }
+    false
+}
+
+fn offsets_header(inout p: Parser, in src: Slice[u8]) -> Option[Form] {
+    let plain = take_word(inout p, in src, in "check");
+    let integer = !plain && take_word(inout p, in src, in "check_integer");
+    if !plain
+        && !integer
+        && !take_word(inout p, in src, in "check_integer_many")
+        && !take_word(inout p, in src, in "check_many")
+    {
+        return Option::None;
+    }
+    if !words(inout p, in src, in INPUTS) {
+        return Option::None;
+    }
+    let arithmetic = take_word(inout p, in src, in "in") && take_word(inout p, in src, in "atoms");
+    let many = !plain && !integer;
+    if arithmetic {
+        if !words(inout p, in src, in ": Atoms ,") {
+            return Option::None;
+        }
+    } else if integer || !words(inout p, in src, in "terms : Terms ,") {
+        return Option::None;
+    }
+    if many {
+        if !words(inout p, in src, in "in lemmas : ChunkSeq [") {
+            return Option::None;
+        }
+    } else if !words(inout p, in src, in "in lemma :") {
+        return Option::None;
+    }
+    let matched = if arithmetic && !plain {
+        take_word(inout p, in src, in "IntegerLemma")
+    } else {
+        take_word(inout p, in src, in "Lemma")
+    };
+    if !matched
+        || (many && !take_word(inout p, in src, in "]"))
+        || !words(inout p, in src, in ", in proof : Refutation")
+    {
+        return Option::None;
+    }
+    let big = arithmetic && take_word(inout p, in src, in ",");
+    if (big && !words(inout p, in src, in "work_budget : u64"))
+        || !words(inout p, in src, in BOOL)
+    {
+        return Option::None;
+    }
+    Option::Some(Form::Offsets(arithmetic && !many, integer, big))
+}
+
+fn header(inout p: Parser, in src: Slice[u8]) -> Option[Form] {
+    if take_word(inout p, in src, in "normalize_integer_row") {
+        if !words(
+            inout p,
+            in src,
+            in "( in coefficients : ChunkSeq [ i64 ] , bound : i64 , divisor : i64 ) -> Option [ ( ChunkSeq [ i64 ] , i64 ) ]"
+        ) {
+            return Option::None;
+        }
+        return Option::Some(Form::Normalize);
+    }
+    let shape = take_word(inout p, in src, in "valid_shape");
+    let rounded = spells(in p, in src, in "check_rounded_conflict")
+        || spells(in p, in src, in "check_rounded_lemma");
+    let lemma = !shape
+        && (take_word(inout p, in src, in "check_lemma")
+            || take_word(inout p, in src, in "check_rounded_lemma"));
+    if !shape
+        && !lemma
+        && !take_word(inout p, in src, in "check_conflict")
+        && !take_word(inout p, in src, in "check_rounded_conflict")
+    {
+        return offsets_header(inout p, in src);
+    }
+    if !words(inout p, in src, in "( columns : u64 ,") {
+        return Option::None;
+    }
+    let big = if lemma {
+        let saved = p.pos;
+        let large = words(
+            inout p,
+            in src,
+            in "in atom_coefficients : ChunkSeq [ Int ] , in atom_bounds : ChunkSeq [ Int ]"
+        );
+        if !large {
+            p.pos = saved;
+            if !words(inout p, in src, in NARROW_ROWS) {
+                return Option::None;
+            }
+        }
+        if !words(inout p, in src, in ", in clause : ChunkSeq [ u64 ]") {
+            return Option::None;
+        }
+        large
+    } else {
+        let saved = p.pos;
+        let large = words(inout p, in src, in BIG_ROWS);
+        if !large {
+            p.pos = saved;
+            if !words(inout p, in src, in NARROW_ROWS) {
+                return Option::None;
+            }
+        }
+        large
+    };
+    if shape {
+        if !big || !words(inout p, in src, in BOOL) {
+            return Option::None;
+        }
+        return Option::Some(Form::Shape);
+    }
+    if big {
+        if (rounded && !words(inout p, in src, in ", in divisors : ChunkSeq [ Int ]"))
+            || !words(inout p, in src, in ", in weights : ChunkSeq [ Int ] , work_budget : u64")
+        {
+            return Option::None;
+        }
+    } else if (rounded && !words(inout p, in src, in ", in divisors : ChunkSeq [ i64 ]"))
+        || !words(inout p, in src, in ", in multipliers : ChunkSeq [ i64 ]")
+    {
+        return Option::None;
+    }
+    if !words(inout p, in src, in BOOL) {
+        return Option::None;
+    }
+    Option::Some(
+        if lemma {
+            Form::Lemma(big, rounded)
+        } else {
+            Form::Conflict(big, rounded)
+        }
+    )
+}
+
+fn claim(inout p: Parser, in src: Slice[u8], form: Form) -> bool {
+    match form {
+        Form::Shape =>
+            words(inout p, in src, in "ensures result == (")
+                && words(inout p, in src, in SHAPE)
+                && take_word(inout p, in src, in ")"),
+        Form::Normalize =>
+            words(
+                inout p,
+                in src,
+                in "ensures match result { Option :: Some ( _ ) => divisor > 0 , Option :: None => true , }"
+            ),
+        Form::Offsets(_, _, _) =>
+            words(
+                inout p,
+                in src,
+                in "ensures result == > ( input_offsets . len ( ) > 0 && input_offsets [ 0 ] == 0"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "&& input_offsets [ input_offsets . len ( ) - 1 ] == input . len ( )"
+                )
+                && words(
+                    inout p,
+                    in src,
+                    in "&& forall ( | i : Int | ( 1 <= i && i < input_offsets . len ( ) ) == > input_offsets [ i - 1 ] <= input_offsets [ i ] ) )"
+                ),
+        Form::Conflict(big, rounded) =>
+            words(inout p, in src, in "ensures result == > (")
+                && (
+                    if big {
+                        words(inout p, in src, in SIZE)
+                            && (!rounded
+                                || words(
+                                    inout p,
+                                    in src,
+                                    in "&& divisors . len ( ) == bounds . len ( )"
+                                ))
+                            && words(inout p, in src, in "&& weights . len ( ) == bounds . len ( )")
+                    } else {
+                        words(
+                            inout p,
+                            in src,
+                            in "bounds . len ( ) != 0 && multipliers . len ( ) == bounds . len ( )"
+                        )
+                            && (!rounded
+                                || words(
+                                    inout p,
+                                    in src,
+                                    in "&& divisors . len ( ) == bounds . len ( )"
+                                ))
+                    }
+                )
+                && take_word(inout p, in src, in ")"),
+        Form::Lemma(big, rounded) =>
+            words(inout p, in src, in "ensures result == > (")
+                && (
+                    if rounded && !big {
+                        words(inout p, in src, in "clause . len ( ) != 0")
+                    } else {
+                        words(inout p, in src, in CLAUSE_LIMITS)
+                    }
+                )
+                && (!big || words(inout p, in src, in "&& weights . len ( ) == clause . len ( )"))
+                && (!rounded
+                    || words(inout p, in src, in "&& divisors . len ( ) == clause . len ( )"))
+                && take_word(inout p, in src, in ")"),
+    }
+}
+
+// The first rejection edge has a concrete counterexample when changed to
+// true. The other checks are premises, never accepted as such a witness.
+fn rejection(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(inout p, in src, in "{ return") {
+        return Option::None;
+    }
+    let accepts = take_word(inout p, in src, in "true");
+    if (!accepts && !take_word(inout p, in src, in "false")) || !words(inout p, in src, in "; }") {
+        return Option::None;
+    }
+    Option::Some(accepts)
+}
+
+// In the scalar-lemma variants the first check is arbitrary. The only
+// successful exit forwards the original, borrowed CNF and offsets.
+fn forwarding(inout p: Parser, in src: Slice[u8], integer: bool, big: bool) -> bool {
+    if !words(inout p, in src, in "if !") {
+        return false;
+    }
+    if integer {
+        if !take_word(inout p, in src, in "check_rounded_lemma") {
+            return false;
+        }
+    } else if !take_word(inout p, in src, in "check_lemma") {
+        return false;
+    }
+    if !words(
+        inout p,
+        in src,
+        in "( atoms . columns , in atoms . coefficients , in atoms . bounds , in lemma . clause ,"
+    )
+        || (integer && !words(inout p, in src, in "in lemma . divisors ,"))
+    {
+        return false;
+    }
+    if big {
+        if !words(inout p, in src, in "in lemma . weights , work_budget") {
+            return false;
+        }
+    } else if !words(inout p, in src, in "in lemma . multipliers") {
+        return false;
+    }
+    words(
+        inout p,
+        in src,
+        in ") { return false ; } replay ( in input , in input_offsets , in lemma . clause , in proof ) }"
+    )
+        && helper(inout p, in src, in "replay")
+        && words(inout p, in src, in INPUTS)
+        && words(
+            inout p,
+            in src,
+            in "in clause : ChunkSeq [ u64 ] , in proof : Refutation ) -> bool {"
+        )
+}
+
+// For each i in range, try_get(i) succeeds. At i>0, previous is precisely
+// offsets[i-1] by the last assignment in the loop. After its nonempty
+// traversal the final equality therefore fixes the last offset.
+fn offsets(
+    inout p: Parser,
+    in src: Slice[u8],
+    forwarded: bool,
+    integer: bool,
+    big: bool
+) -> Option[bool] {
+    if (forwarded && !forwarding(inout p, in src, integer, big))
+        || !words(
+            inout p,
+            in src,
+            in "if input_offsets . len ( ) == 0 || input_offsets . try_get ( 0 ) . unwrap_or ( 1 ) != 0"
+        )
+    {
+        return Option::None;
+    }
+    let accepts = rejection(inout p, in src)?;
+    if (accepts && forwarded)
+        || !words(
+            inout p,
+            in src,
+            in "let mut previous : u64 = 0 ; for i in 0 .. input_offsets . len ( ) {"
+        )
+        || !words(inout p, in src, in "let end = input_offsets . try_get ( i ) . unwrap_or ( 0 ) ;")
+        || !words(
+            inout p,
+            in src,
+            in "if end < previous || end > input . len ( ) { return false ; } previous = end ; }"
+        )
+        || !words(inout p, in src, in "if previous != input . len ( ) { return false ; }")
+    {
+        return Option::None;
+    }
+    Option::Some(accepts)
+}
+
+// For conflict checks an empty clause selects bounds.len() as the
+// combination count. A rejected shape propagates None through unwrap_or.
+fn combination(inout p: Parser, in src: Slice[u8], rounded: bool) -> bool {
+    if !words(inout p, in src, in "let clause = ChunkSeq :: new [ u64 ] ( ) ;") {
+        return false;
+    }
+    if rounded {
+        if !words(inout p, in src, in "divisors . len ( ) == bounds . len ( ) &&") {
+            return false;
+        }
+    } else if !words(inout p, in src, in "let divisors = ChunkSeq :: new [ i64 ] ( ) ;") {
+        return false;
+    }
+    words(
+        inout p,
+        in src,
+        in "combination ( columns , in coefficients , in bounds , in clause , in divisors , in multipliers ) . unwrap_or ( false ) }"
+    )
+        && helper(inout p, in src, in "combination")
+        && words(inout p, in src, in "( columns : u64 ,")
+        && words(inout p, in src, in NARROW_ROWS)
+        && words(
+            inout p,
+            in src,
+            in ", in clause : ChunkSeq [ u64 ] , in divisors : ChunkSeq [ i64 ] , in weights : ChunkSeq [ i64 ] ) -> Option [ bool ] {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let count = if clause . len ( ) == 0 { bounds . len ( ) } else { clause . len ( ) } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if columns > MAX_COLUMNS || bounds . len ( ) == 0 || bounds . len ( ) > MAX_ROWS"
+        )
+        && words(inout p, in src, in "|| count > MAX_ROWS || weights . len ( ) != count")
+        && words(
+            inout p,
+            in src,
+            in "|| coefficients . len ( ) != wrapping_mul ( columns , bounds . len ( ) ) { return Option :: None ; }"
+        )
+}
+
+fn positive(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "let rounded = normalized_entry ( bound , divisor , false , true ) ? ;"
+    )
+        && helper(inout p, in src, in "normalized_entry")
+        && words(
+            inout p,
+            in src,
+            in "( value : i64 , divisor : i64 , complemented : bool , bound : bool ) -> Option [ i64 ] {"
+        )
+        && words(inout p, in src, in "if divisor <= 0 { return Option :: None ; }")
+}
+
+fn shape(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in SHAPE) && take_word(inout p, in src, in "}")
+}
+
+fn transitions(inout p: Parser, in src: Slice[u8], form: Form) -> Option[bool] {
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let ok = match form {
+        Form::Shape => shape(inout p, in src),
+        Form::Normalize => positive(inout p, in src),
+        Form::Offsets(forwarded, integer, big) =>
+            return offsets(inout p, in src, forwarded, integer, big),
+        Form::Conflict(big, rounded) => if big {
+            if !words(inout p, in src, in "if !")
+                || !words(inout p, in src, in SIZE)
+                || (rounded
+                    && !words(inout p, in src, in "|| divisors . len ( ) != bounds . len ( )"))
+                || !words(inout p, in src, in "|| weights . len ( ) != bounds . len ( )")
+            {
+                return Option::None;
+            }
+            let accepts = rejection(inout p, in src)?;
+            if !helper(inout p, in src, in "valid_shape")
+                || !words(inout p, in src, in "( columns : u64 ,")
+                || !words(inout p, in src, in BIG_ROWS)
+                || !words(inout p, in src, in ") -> bool {")
+                || !shape(inout p, in src)
+            {
+                return Option::None;
+            }
+            return Option::Some(accepts);
+        } else {
+            combination(inout p, in src, rounded)
+        },
+        Form::Lemma(big, rounded) => if big {
+            if !words(
+                inout p,
+                in src,
+                in "if columns > MAX_COLUMNS || atom_bounds . len ( ) == 0 || atom_bounds . len ( ) > MAX_ROWS"
+            )
+                || !words(
+                    inout p,
+                    in src,
+                    in "|| atom_coefficients . len ( ) != wrapping_mul ( columns , atom_bounds . len ( ) )"
+                )
+                || !words(
+                    inout p,
+                    in src,
+                    in "|| clause . len ( ) == 0 || clause . len ( ) > MAX_ROWS || weights . len ( ) != clause . len ( )"
+                )
+                || (rounded
+                    && !words(inout p, in src, in "|| divisors . len ( ) != clause . len ( )"))
+            {
+                return Option::None;
+            }
+            return rejection(inout p, in src);
+        } else if rounded {
+            words(
+                inout p,
+                in src,
+                in "clause . len ( ) != 0 && divisors . len ( ) == clause . len ( )"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "&& combination ( columns , in coefficients , in bounds , in clause , in divisors , in multipliers ) . unwrap_or ( false ) }"
+                )
+        } else {
+            if !words(
+                inout p,
+                in src,
+                in "if clause . len ( ) == 0 || clause . len ( ) > MAX_ROWS"
+            ) {
+                return Option::None;
+            }
+            return rejection(inout p, in src);
+        },
+    };
+    if ok {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+// Empty sequences witness all the directly reversed rejection guards.
+// Require records in such a witness to have constructors made only from
+// scalars and empty sequences; never infer inhabitance of an opaque type.
+fn empty_records(inout p: Parser, in src: Slice[u8]) -> bool {
+    p.pos = 0;
+    while kind(in p) != k_eof() {
+        if take_word(inout p, in src, in "enum") {
+            return false;
+        }
+        if !take_word(inout p, in src, in "struct") {
+            advance(inout p);
+            continue;
+        }
+        if kind(in p) == k_eof() {
+            return false;
+        }
+        advance(inout p);
+        if !take_word(inout p, in src, in "{") {
+            return false;
+        }
+        loop {
+            if take_word(inout p, in src, in "}") {
+                break;
+            }
+            take_word(inout p, in src, in "pub");
+            if kind(in p) == k_eof() {
+                return false;
+            }
+            advance(inout p);
+            if !take_word(inout p, in src, in ":") {
+                return false;
+            }
+            if take_word(inout p, in src, in "ChunkSeq") {
+                if !take_word(inout p, in src, in "[") || kind(in p) == k_eof() {
+                    return false;
+                }
+                advance(inout p);
+                if !take_word(inout p, in src, in "]") {
+                    return false;
+                }
+            } else if !take_word(inout p, in src, in "u64")
+                && !take_word(inout p, in src, in "bool")
+            {
+                return false;
+            }
+            take_word(inout p, in src, in ",");
+        }
+    }
+    true
+}
+
+// Each necessary observation is independent. The guard can check extra
+// predicates and the suffix can refuse any input. For the exact matrix
+// shape predicate there is neither a suffix nor an additional condition.
+fn prove(form: Form, accepts: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let count = match form {
+        Form::Shape => MATRIX_FACTS,
+        Form::Normalize => 1,
+        Form::Offsets(_, _, _) => OFFSET_FACTS,
+        Form::Conflict(_, rounded) => if rounded {
+            wrapping_add(RANGE_FACTS, 1)
+        } else {
+            RANGE_FACTS
+        },
+        Form::Lemma(big, rounded) => if big {
+            if rounded {
+                MATRIX_FACTS
+            } else {
+                wrapping_add(RANGE_FACTS, 1)
+            }
+        } else {
+            RANGE_FACTS
+        },
+    };
+    let exact = match form {
+        Form::Shape => true,
+        _ => false
+    };
+    let mut f = formula_new();
+    let first = atom(inout f)?;
+    let truth = assume(inout f, first, first)?;
+    let mut required = first;
+    let mut path = first;
+    for _ in 1..count {
+        let fact = atom(inout f)?;
+        required = assertion(inout f, required, fact)?;
+        path = assertion(inout f, fact, path)?;
+    }
+    let goal = if exact {
+        let necessary = assume(inout f, path, required)?;
+        let sufficient = assume(inout f, required, path)?;
+        assertion(inout f, necessary, sufficient)?
+    } else {
+        let suffix = atom(inout f)?;
+        let reject = if accepts {
+            truth
+        } else {
+            let id = f.tags.len();
+            f.tags.push(@vesper/coma::NOT);
+            f.a.push(truth);
+            f.b.push(0);
+            id
+        };
+        let result = branch(inout f, path, suffix, reject)?;
+        assume(inout f, result, required)?
+    };
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        truth,
+        goal,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in "pub fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let form = header(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !claim(inout p, in src, form) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let accepts = transitions(inout p, in src, form)?;
+    if accepts && !empty_records(inout p, in src) {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut decline = 0u64;
+    let l = lowered_option_source(in source.as_str(), inout decline)?;
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        let mut program = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout program);
+        bind_program(inout receipts, in program.as_slice());
+    }
+    let status = prove(form, accepts, budget, inout receipts)?;
+    if accepts && status != REFUTED {
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if status == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: status, start: start, end: end })
+}

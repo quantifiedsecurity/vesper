@@ -1,0 +1,260 @@
+// Normal entry paths of the Stage 1 parser. The host's length is a
+// symbolic i64 even when the type-checking provider is the empty source.
+// Use the same typed module, scanner equations, handler and cursor operations
+// as parse_build, and check each additional handler arm before composition.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, spec_parser, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use self::parser_equations::{at_fn, checked};
+use self::parser_scanner::functions;
+use self::parser_memory::closed;
+use self::parser_driver::{driver, items};
+use self::affine_state::{Inequality, new, variable, literal, combine, contradiction_with_receipts};
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, VERIFIED, REFUTED, UNKNOWN, check_with_receipts};
+use @vesper/coma::recipe::{formula_new, atom, assume, assertion, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+
+pub const ITEM_LOOP: Str = "parse_items";
+const TREE: Str = "parse_tree_main";
+const TRANSPORT: Str = "parse_transport";
+const EFFECTS: Str = "eff [ SyntaxMemory , Fail [ Diag ] , Fail [ ArithOverflow ] ]";
+const LIMIT_CLAUSE: Str = "ensures source_len ( ) > syntax_max_source_len ( ) == > result == - 1 - limit_result_code ( ) * result_code_scale ( )";
+const MAX_SOURCE: u64 = 1048576;
+const LIMIT: u64 = 5;
+const SCALE: u64 = 4294967296;
+const SIGNED_MAX: u64 = 9223372036854775807;
+
+fn transport(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "( ) -> i64 eff [ SyntaxMemory ] { handle Fail [ ArithOverflow ] in { handle Fail [ Diag ] in { parse_build ( ) }"
+    )
+        && words(
+            inout p,
+            in src,
+            in "with { return value => value , raise ( error , resume ) => diag_code ( error ) , } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "with { return value => value , raise ( error , resume ) => overflow_result ( ) , } }"
+        )
+}
+
+// parser_memory.closed checks the two handlers in parse_tree_main, the
+// installed memory representation and the propagation of Err by fail_i.
+// parser_equations.checked checks all reset addresses, the size guard,
+// syntax_lex, the encoding expression, and the result scale.
+fn entry(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !closed(inout p, in src) {
+        return false;
+    }
+    let offsets = functions(inout p, in src);
+    at_fn(inout p, in src, in offsets, in TRANSPORT)
+        && transport(inout p, in src)
+        && at_fn(inout p, in src, in offsets, in "parse_build")
+        && words(inout p, in src, in "( ) -> i64")
+        && words(inout p, in src, in EFFECTS)
+        && driver(inout p, in src) == Option::Some(false)
+        && at_fn(inout p, in src, in offsets, in "limit_result_code")
+        && words(inout p, in src, in "( ) -> i64 {")
+        && self::generic_slice_read::unsigned_literal(inout p, in src) == Option::Some(LIMIT)
+        && take_word(inout p, in src, in "}")
+        && at_fn(inout p, in src, in offsets, in "diag_code")
+        && words(
+            inout p,
+            in src,
+            in "( d : Diag ) -> i64 eff [ Fail [ ArithOverflow ] ] { match d {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Diag :: Lex ( at ) => encode ( lex_result_code ( ) , at ) , Diag :: Expected ( k , at ) => encode ( expected_result_code ( ) , at ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Diag :: Unsupported ( what , at ) => encode ( unsupported_result_base ( ) + what , at ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Diag :: Invalid ( at ) => encode ( invalid_result_code ( ) , at ) , Diag :: Limit ( at ) => encode ( limit_result_code ( ) , at ) , } }"
+        )
+}
+
+fn matches(in src: Slice[u8], loop_case: bool) -> bool {
+    let text = match String::from_utf8(in src) {
+        Option::Some(text) => text,
+        Option::None => return false,
+    };
+    let mut code = 0u64;
+    let l = match lowered_from_source(in text.as_str(), inout code) {
+        Option::Some(l) => l,
+        Option::None => return false,
+    };
+    let mut p = match spec_parser(in src, false) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let boundary = if loop_case {
+        items(inout p, in src)
+    } else {
+        entry(inout p, in src)
+    };
+    p.pos = 0;
+    p.last_end = 0;
+    boundary && checked(inout p, in src, in l)
+}
+
+// Equality of arbitrary observations implies equality of cursor snapshots.
+// The recursive branch remains completely unconstrained when not at EOF.
+fn fixed_point(budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let eof = atom(inout f)?;
+    let input = atom(inout f)?;
+    let recursive = atom(inout f)?;
+    let result = branch(inout f, eof, input, recursive)?;
+    let left = assume(inout f, input, result)?;
+    let right = assume(inout f, result, input)?;
+    let equal = assertion(inout f, left, right)?;
+    Option::Some(check_with_receipts(in f.tags, in f.a, in f.b, eof, equal, budget, inout receipts))
+}
+
+// Multiplication by the literal diagnostic code is repeated addition.
+// Prove both signed bounds before projecting to the normal handler exit.
+// The model for the guard must be satisfiable at a representable length.
+fn oversized(in clause: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut arena = new(1);
+    // Use the excess above the bound as the free coordinate. This is
+    // bijective on the oversized range, with excess 1 its first witness.
+    let excess = variable(inout arena, 0)?;
+    let max = literal(inout arena, SIGNED_MAX);
+    let bound = literal(inout arena, MAX_SOURCE);
+    let len = combine(inout arena, bound, excess, false)?;
+    let zero = literal(inout arena, 0);
+    let one = literal(inout arena, 1);
+    let scale = literal(inout arena, SCALE);
+    let mut product = zero;
+    for _ in 0..LIMIT {
+        product = combine(inout arena, product, scale, false)?;
+    }
+    let folded = literal(inout arena, wrapping_mul(LIMIT, SCALE));
+    let minus_one = combine(inout arena, zero, one, true)?;
+    let minimum = combine(inout arena, minus_one, max, true)?;
+    let encoded = combine(inout arena, minus_one, product, true)?;
+    let claim = combine(inout arena, minus_one, folded, true)?;
+    let mut pre = ChunkSeq::new[Inequality]();
+    pre.push(Inequality { lhs: bound, rhs: len, strict: true });
+    pre.push(Inequality { lhs: len, rhs: max, strict: false });
+    let path = ChunkSeq::new[Inequality]();
+    if contradiction_with_receipts(
+        in arena,
+        in pre,
+        in path,
+        Option::None,
+        in clause,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return Option::None;
+    }
+    let overflow = Inequality { lhs: max, rhs: product, strict: true };
+    let underflow = Inequality { lhs: encoded, rhs: minimum, strict: true };
+    let before = Inequality { lhs: encoded, rhs: claim, strict: true };
+    let after = Inequality { lhs: claim, rhs: encoded, strict: true };
+    for wrong in [overflow, underflow, before, after] {
+        if contradiction_with_receipts(
+            in arena,
+            in pre,
+            in path,
+            Option::Some(wrong),
+            in clause,
+            budget,
+            inout receipts
+        )
+            != VERIFIED
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(VERIFIED)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let loop_case = take_word(inout p, in src, in ITEM_LOOP);
+    let tree = !loop_case && take_word(inout p, in src, in TREE);
+    let valid = if loop_case {
+        words(inout p, in src, in "( p : ParseCursor ) -> ParseCursor")
+            && words(inout p, in src, in EFFECTS)
+    } else if tree {
+        words(inout p, in src, in "( ) -> i64")
+    } else {
+        take_word(inout p, in src, in TRANSPORT)
+            && words(inout p, in src, in "( ) -> i64 eff [ SyntaxMemory ]")
+    };
+    if !valid {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !tree
+        && !loop_case
+        && !words(inout p, in src, in "requires handled_by ( SyntaxMemory , syntax_run )")
+    {
+        return Option::None;
+    }
+    let post = w32(in p.tokens.start, p.pos);
+    let claim = if loop_case {
+        words(inout p, in src, in "ensures p . cur . kind == eof_kind ( ) == > result = ~ = p")
+    } else {
+        words(inout p, in src, in LIMIT_CLAUSE)
+    };
+    if !claim || !spells(in p, in src, in "{") {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) || !matches(in erased.as_slice(), loop_case) {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let result = if loop_case {
+        fixed_point(budget, inout receipts)
+    } else {
+        oversized(in src[post..end], budget, inout receipts)
+    };
+    if result != Option::Some(VERIFIED) {
+        return Option::Some(unlocated(INVALID));
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

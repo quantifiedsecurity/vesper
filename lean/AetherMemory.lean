@@ -141,7 +141,7 @@ theorem cow_write_other_pages (mem : Nat → Nat) (page value q : Nat) (ne : q �
 The compiled VMM filter loads `nr` and runs a chain of `jeq k, ALLOW, next`
 instructions, falling through to the default action. `scan` is that chain. -/
 
-def scan : List Nat → Nat → Bool
+noncomputable def scan : List Nat → Nat → Bool
   | [], _ => false
   | k :: ks, nr => if nr = k then true else scan ks nr
 
@@ -163,12 +163,12 @@ theorem scan_denies_unlisted (l : List Nat) (nr : Nat) (h : nr ∉ l) : scan l n
 A contiguous run of `len` pages is issued as batches of at most `batch`
 pages; `fuel` bounds the recursion (any `fuel ≥ len` suffices). -/
 
-def chunks (batch : Nat) : Nat → Nat → Nat → List (Nat × Nat)
+noncomputable def chunks (batch : Nat) : Nat → Nat → Nat → List (Nat × Nat)
   | 0, _, _ => []
   | fuel + 1, start, len =>
     if len = 0 then [] else (start, min batch len) :: chunks batch fuel (start + min batch len) (len - min batch len)
 
-def total : List (Nat × Nat) → Nat
+noncomputable def total : List (Nat × Nat) → Nat
   | [] => 0
   | p :: ps => p.2 + total ps
 
@@ -254,7 +254,7 @@ was not written to its full length, or at the last completion of the pass
 within a batch every buffer before the last (the ones the driver infers
 without a used entry of their own) was fully written. -/
 
-def closeBatches : List Bool → List Bool → List (List Bool)
+noncomputable def closeBatches : List Bool → List Bool → List (List Bool)
   | cur, [] => if cur.isEmpty then [] else [cur.reverse]
   | cur, b :: rest =>
       if b = false ∨ rest = [] then (b :: cur).reverse :: closeBatches [] rest

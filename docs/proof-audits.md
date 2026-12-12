@@ -15,7 +15,9 @@ cargo run -- proof-audit Model --root /tmp/vesper-proofs \
 
 `--root` names an artifact directory, not an arbitrary Lean search path. The command copies supported `.olean`, `.olean.server`, `.olean.private` and `.ir` files into private staging before checking them. It never elaborates the directory's `.lean` source files. Module/theorem names use qualified ASCII identifiers, and entry modules cannot occupy the toolchain's `Init`, `Std`, `Lean` or `Lake` namespaces.
 
-The generated auditor is elaborated using only the selected toolchain. It imports artifact data without plugins or package environment-extension initialization, constructs a separate base containing only trusted toolchain declarations, and checks every artifact declaration with Lean's kernel. Requested names must be actual artifact theorems. Replayed constants are checked against the original metadata, including reconstructed inductive constructors and recursors. Version 1 rejects artifacts containing unsafe or partial declarations instead of claiming those skipped declarations were checked.
+The generated auditor is elaborated using only the selected toolchain. It imports artifact data without plugins or package environment-extension initialization and constructs a separate base containing only trusted toolchain declarations. Requested names must be actual artifact theorems. The auditor replays logical declarations through Lean’s kernel and compares them with the original metadata, including reconstructed inductive constructors and recursors.
+
+Lean may generate a partial `_unsafe_rec` implementation alongside a total recursive definition. The auditor excludes that implementation only when the safe owner, type, universe parameters and mutual group match in the same imported module. It replays the logical definition and rejects references to the excluded implementation. Other unsafe and partial declarations fail the audit.
 
 The trusted base loads the artifact’s direct toolchain imports and their normal transitive closure. Lean 4.35 may store different proof realizations of a trusted theorem in separate toolchain modules; their theorem headers must agree. Artifact declarations retain exact comparisons, and raw package entries may never replace a trusted name.
 
@@ -62,3 +64,59 @@ The input witness must prove `Vesper.«answer$admissible»`: an existential over
 These are partial-correctness proofs of the extracted model with inhabited preconditions, under the reported standard axioms. Input inhabitation does not prove that the function terminates or returns successfully. The checks do not establish termination of fuel-based models, the correctness of extraction, or native executable behavior. Proof-script elaboration uses the trusted Lean toolchain and can execute metaprograms; it is not an OS sandbox.
 
 `--olean-store` records artifacts in the local CAS. A cache hit must match a fresh compilation of the current source/proof bundle before kernel replay of the fresh artifact closure. CAS integrity alone does not prove that a valid artifact belongs to its claimed source. Cache hits therefore still incur compilation and checking.
+
+## Complete local model audit
+
+Set `VESPER_BIN` to the built compiler and run `aspect ci lean`. The task uses
+`VESPER_LEAN` or the `lean` on PATH and checks its version against
+`lean-toolchain`. A precompiled Stage 2 component also needs `WASMTIME_BIN`.
+It generates fresh extraction fixtures, compiles the models with their
+imports in a private directory and replays every artifact module. The task
+records a module as covered only after its import closure passes replay.
+This includes modules with no named theorem. For a machine-readable record,
+set `VESPER_AUDIT_REPORT` to a JSON Lines output path. Each successful root
+lists its checked modules, logical declaration count, axiom set and theorem
+names. The `originals` array lists each contributing module with its theorem
+names, logical declaration count and excluded compiler companions. Independent
+roots can share dependencies, so the counts overlap.
+The `theorem_axioms` field maps each canonical theorem to the axioms
+reachable through its type and proof in this replay. The report follows
+the same declaration references in reverse from each permitted axiom,
+including references through mutual definitions. Each alternate proof
+has a separate `axioms` array in `proof_aliases` derived from its own
+references. The check of all declarations runs even without a report.
+
+A missing module, failed compilation, Lean panic or incomplete replay
+fails the task. The audit checks the declarations in each original module
+against the replayed inventory, including private entries in split modules.
+An import can merge an axiom with a theorem or hide a second proof under
+the same name. Two modules can also generate the same equation independently
+and refer to different module-private helpers. If the headers and mutual
+groups match exactly and only private name prefixes differ, CI checks the
+original second proof under a fresh name in an isolated kernel environment.
+It traverses the original proof's dependencies and records the alias with
+its source module in the ledger. Aliases do not increase the number of
+theorems reported. Run `aspect ci tests model-audit` for these cases, an
+exact duplicate, a split module and the rejection controls.
+
+`tools/proof-audit/ModelAudit.lean` takes every added logical declaration as
+a root in the kernel environment that passed exact metadata comparison.
+It follows type and value references, projections, inductives, constructors
+and recursor rules. No axiom may be introduced by an artifact. Only
+`propext`, `Classical.choice` and `Quot.sound` are permitted in the reachable
+toolchain axioms. The helper and pinned Lean toolchain are trusted.
+
+Some recursive fixture emitters also produce partial executable entry
+points. For those fixtures this gate prints the omitted executable names
+and compiles the total fuel definitions and their proofs. It checks for a
+unique companion and rejects unmatched partial definitions. These proofs
+concern the fuel-indexed model. They do not establish equivalence to the
+omitted entry points or termination of arbitrary source programs. The
+separate sealed Logos run uses the original emissions and reports any
+declarations outside its eligible set.
+
+The extraction inventory covers the fixture and proof pairs, shared proof
+scripts and selected production declarations in `.aspect/logos-sweep.axl`.
+Its named modules are recorded under `extracted_fixture_modules`. Generator
+execution tests in `tests/lean_ir_ast.rs` and proofs run only by
+`inventory-native-contracts -- --refinements` are separate checks.

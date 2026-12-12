@@ -19,6 +19,7 @@
 // (`try_get_mut` to update) is the same lookup written out. `position` is
 // `none_id()` for an absent key.
 
+// @verify ensures result == 18446744073709551615
 fn none_id() -> u64 {
     18446744073709551615
 }
@@ -29,6 +30,11 @@ const KEEP_INDEX: u64 = 0;
 
 // Return the new slot count, or KEEP_INDEX when another entry fits. An
 // insertion that reuses the capacity removes all tombstones by rebuilding.
+// @verify ensures (((size +% tombs +% 1) *% 8) <= (capacity *% 7)) ==> result == 0
+// @verify ensures (((size +% tombs +% 1) *% 8) > (capacity *% 7)
+// @verify     && ((size +% 1) *% 2) <= capacity) ==> result == capacity
+// @verify ensures (((size +% tombs +% 1) *% 8) > (capacity *% 7)
+// @verify     && ((size +% 1) *% 2) > capacity) ==> result == (capacity *% 2)
 fn rebuild_capacity(capacity: u64, size: u64, tombs: u64) -> u64 {
     let load_parts: u64 = 8;
     let occupied_parts: u64 = 7;
@@ -42,7 +48,7 @@ fn rebuild_capacity(capacity: u64, size: u64, tombs: u64) -> u64 {
             capacity
         }
     } else {
-        KEEP_INDEX
+        0
     }
 }
 
@@ -56,6 +62,7 @@ fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
 }
 
 // The last dense key takes the removed entry's position.
+// @verify ensures old(keys.len()) > 0 ==> keys.len() == old(keys.len()) -% 1
 fn move_last_key[K: mod copy](inout keys: ChunkSeq[K], hole: u64, last: u64) {
     if hole != last {
         match keys.try_get(last) {
@@ -68,6 +75,9 @@ fn move_last_key[K: mod copy](inout keys: ChunkSeq[K], hole: u64, last: u64) {
     keys.pop();
 }
 
+// @verify ensures result =~= old(values.try_get(e))
+// @verify ensures (e < old(values.len())) ==> Option::Some(values.view()) =~= old(values.view()).updated(e, old(v))
+// @verify ensures (e >= old(values.len())) ==> values.view() =~= old(values.view())
 fn replace_binding[V: mod affine](inout values: ChunkSeq[V], e: u64, sink v: V) -> Option[V] {
     match values.try_get_mut(e) {
         Option::Some(slot) => Option::Some(replace(inout slot, sink v)),
@@ -75,6 +85,7 @@ fn replace_binding[V: mod affine](inout values: ChunkSeq[V], e: u64, sink v: V) 
     }
 }
 
+// @verify ensures old(values.len()) > 0 ==> values.len() == old(values.len()) -% 1
 fn remove_binding[V: mod affine](inout values: ChunkSeq[V], e: u64, last: u64) -> Option[V] {
     match values.pop() {
         Option::Some(moved) => {
@@ -90,8 +101,12 @@ fn remove_binding[V: mod affine](inout values: ChunkSeq[V], e: u64, last: u64) -
 
 // The builtin `Hash` (FNV-style, deterministic) with its bits mixed so
 // that the low bits used for probing depend on every input bit.
-// @verify requires h == 0
-// @verify ensures result == 0
+// The second product and its shifted copy are written separately so the
+// contract depends only on the input, never on a local in the implementation.
+// @verify ensures result == (((((h ^ (h >>% 33)) *% 18397679294719823053)
+// @verify     ^ (((h ^ (h >>% 33)) *% 18397679294719823053) >>% 33)) *% 14181476777654086739)
+// @verify     ^ (((((h ^ (h >>% 33)) *% 18397679294719823053)
+// @verify     ^ (((h ^ (h >>% 33)) *% 18397679294719823053) >>% 33)) *% 14181476777654086739) >>% 33))
 fn mix(h: u64) -> u64 {
     let a = wrapping_mul(h ^ (h >> 33), 18397679294719823053);
     let b = wrapping_mul(a ^ (a >> 33), 14181476777654086739);
@@ -108,6 +123,7 @@ pub struct FlatTable[K, V] {
 }
 
 // An empty table.
+// @verify ensures result.keys.len() == 0 && result.vals.len() == 0 && result.hashes.len() == 0
 pub fn flat_table_new[K: mod copy + Eq + Hash, V: mod affine]() -> FlatTable[K, V] {
     let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut i: u64 = 0;
@@ -129,16 +145,19 @@ pub fn flat_table_new[K: mod copy + Eq + Hash, V: mod affine]() -> FlatTable[K, 
 }
 
 impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
+    // @verify ensures result == self.keys.len()
     pub fn len(in self) -> u64 {
         self.keys.len()
     }
 
+    // @verify ensures result == (self.keys.len() == 0)
     pub fn is_empty(in self) -> bool {
         self.keys.len() == 0
     }
 
     // Model predicate for the source contracts. Check the existence of an
     // empty slot before calling find_slot, so malformed inputs terminate too.
+    // @verify ensures result ==> self.slots.len() > 0 && self.vals.len() == self.keys.len() && self.hashes.len() == self.keys.len()
     fn index_valid(in self) -> bool {
         let capacity = self.slots.len();
         let size = self.keys.len();
@@ -186,6 +205,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     }
 
     // The slot holding `k`, or `none_id()`.
+    // @verify ensures result == none_id() || result <= self.mask
     fn find_slot(in self, k: K, h: u64) -> u64 {
         let mut i = h & self.mask;
         loop {
@@ -211,6 +231,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     }
 
     // The slot whose value is `value` on the probe path of hash `h`.
+    // @verify ensures result <= self.mask
     fn slot_of(in self, h: u64, value: u64) -> u64 {
         let mut i = h & self.mask;
         loop {
@@ -223,6 +244,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     }
 
     // Put entry position `e` (hash `h`) in the first free slot of its path.
+    // @verify ensures self.tombs == old(self.tombs) || self.tombs == old(self.tombs) -% 1
     fn place(inout self, h: u64, e: u64) {
         let mut i = h & self.mask;
         loop {
@@ -239,6 +261,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     }
 
     // Rebuild the index with `capacity` slots (a power of two).
+    // @verify ensures self.mask == capacity -% 1
     fn rebuild(inout self, capacity: u64) {
         self.slots.clear();
         let mut i: u64 = 0;
@@ -295,6 +318,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
 
     // The entry position of `k` (its value's index in `vals`), or
     // `none_id()` when `k` is absent.
+    // @verify ensures !self.contains_key(k) ==> result == none_id()
     pub fn position(in self, k: K) -> u64 {
         let h = mix(k.hash());
         let s = self.find_slot(k, h);
@@ -304,6 +328,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
         wrapping_sub(at(in self.slots.as_slice(), s, 1), 1)
     }
 
+    // @verify ensures result == (self.find_slot(k, mix(k.hash())) != none_id())
     pub fn contains_key(in self, k: K) -> bool {
         let h = mix(k.hash());
         self.find_slot(k, h) != none_id()
@@ -343,6 +368,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     }
 
     // Remove every entry.
+    // @verify ensures self.keys.len() == 0 && self.vals.len() == 0 && self.hashes.len() == 0
     pub fn clear(inout self) {
         self.keys.clear();
         self.vals.clear();
@@ -351,11 +377,13 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     }
 
     // Append every key to `out`, in entry order.
+    // @verify ensures r#out.len() == old(r#out.len()) +% self.keys.len()
     pub fn keys_into(in self, inout r#out: ChunkSeq[K]) {
         r#out.extend(in self.keys.as_slice());
     }
 
     // The key at entry position `i` (0 ..< len).
+    // @verify ensures result =~= self.keys.try_get(i)
     pub fn key_at(in self, i: u64) -> Option[K] {
         self.keys.try_get(i)
     }
@@ -363,6 +391,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // Call `f` on the value of `k`, read in place, and return its result;
     // `None` (and `f` not called) when `k` is absent. `f` is a lent closure
     // (§4.2): it may read the caller's names, and nothing is copied.
+    // @verify ensures (result =~= Option::None) == (self.position(k) >= self.vals.len())
     pub fn with_ref[R, e: eff](in self, k: K, f: fn(in V) -> R eff [e]) -> Option[R] eff [e] {
         match self.vals.try_get(self.position(k)) {
             Option::Some(v) => Option::Some(f(in v)),
@@ -372,6 +401,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
 
     // Call `f` on the value of `k`, lent `inout` in place, and return its
     // result; `None` (and `f` not called) when `k` is absent.
+    // @verify ensures (result =~= Option::None) == (old(self.position(k)) >= old(self.vals.len()))
     pub fn with_mut[R, e: eff](inout self, k: K, f: fn(inout V) -> R eff [e]) -> Option[R] eff [e] {
         let i = self.position(k);
         match self.vals.try_get_mut(i) {
@@ -383,12 +413,15 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
 
 impl [K: mod copy + Eq + Hash, V: mod copy] FlatTable[K, V] {
     // The value for `k`, if present.
+    // @verify ensures result =~= self.vals.try_get(self.position(k))
     pub fn get(in self, k: K) -> Option[V] {
         self.vals.try_get(self.position(k))
     }
 
     // The entry at position `i` (0 ..< len), in the deterministic entry
     // order described above.
+    // @verify ensures result =~= if i < self.keys.len() && i < self.vals.len() {
+    // @verify     Option::Some((self.keys[i], self.vals[i])) } else { Option::None }
     pub fn entry_at(in self, i: u64) -> Option[(K, V)] {
         match self.keys.try_get(i) {
             Option::Some(k) => {

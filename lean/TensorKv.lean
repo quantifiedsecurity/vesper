@@ -47,28 +47,28 @@ structure Pool where
   seqs : List Seq
 deriving Repr
 
-def held : List Seq → Nat
+noncomputable def held : List Seq → Nat
   | [] => 0
   | s :: rest => s.pages + held rest
 
-def Pool.active (p : Pool) : Nat := held p.seqs
+noncomputable def Pool.active (p : Pool) : Nat := held p.seqs
 
-def Pool.total (p : Pool) : Nat := p.free + p.active
+noncomputable def Pool.total (p : Pool) : Nat := p.free + p.active
 
 /-- Pages held under `id` (all sequences with that id). -/
-def pagesOf (id : Nat) : List Seq → Nat
+noncomputable def pagesOf (id : Nat) : List Seq → Nat
   | [] => 0
   | s :: rest => (if s.id = id then s.pages else 0) + pagesOf id rest
 
-def find? (id : Nat) : List Seq → Option Seq
+noncomputable def find? (id : Nat) : List Seq → Option Seq
   | [] => none
   | s :: rest => if s.id = id then some s else find? id rest
 
-def replaceFirst (id : Nat) (s' : Seq) : List Seq → List Seq
+noncomputable def replaceFirst (id : Nat) (s' : Seq) : List Seq → List Seq
   | [] => []
   | s :: rest => if s.id = id then s' :: rest else s :: replaceFirst id s' rest
 
-def dropId (id : Nat) : List Seq → List Seq
+noncomputable def dropId (id : Nat) : List Seq → List Seq
   | [] => []
   | s :: rest => if s.id = id then dropId id rest else s :: dropId id rest
 
@@ -81,7 +81,7 @@ deriving Repr
 
 /-- One pool operation; the flag reports success. A failed operation
     returns the pool unchanged (as the Rust pool does). -/
-def step (p : Pool) : Op → Pool × Bool
+noncomputable def step (p : Pool) : Op → Pool × Bool
   | .begin id =>
     match find? id p.seqs with
     | some _ => (p, false)
@@ -106,7 +106,7 @@ def step (p : Pool) : Op → Pool × Bool
   | .release id =>
     ({ free := p.free + pagesOf id p.seqs, seqs := dropId id p.seqs }, true)
 
-def run (p : Pool) : List Op → Pool
+noncomputable def run (p : Pool) : List Op → Pool
   | [] => p
   | op :: rest => run (step p op).1 rest
 
@@ -306,11 +306,11 @@ inductive Outcome where
   | disconnect
 deriving Repr
 
-def release (id : Nat) (p : Pool) : Pool := (step p (.release id)).1
+noncomputable def release (id : Nat) (p : Pool) : Pool := (step p (.release id)).1
 
 /-- Decode until EOS, disconnect, out-of-pages or the end of the events;
     every exit releases the sequence. -/
-def decodeLoop (id : Nat) : List Outcome → Pool → Pool
+noncomputable def decodeLoop (id : Nat) : List Outcome → Pool → Pool
   | [], p => release id p
   | .eos :: _, p => release id p
   | .disconnect :: _, p => release id p
@@ -320,14 +320,14 @@ def decodeLoop (id : Nat) : List Outcome → Pool → Pool
     | (p', false) => release id p'
 
 /-- Prefill `n` prompt tokens; out-of-pages releases and reports failure. -/
-def prefillOrRelease (id : Nat) : Nat → Pool → Pool × Bool
+noncomputable def prefillOrRelease (id : Nat) : Nat → Pool → Pool × Bool
   | 0, p => (p, true)
   | n + 1, p =>
     match step p (.append id) with
     | (p', true) => prefillOrRelease id n p'
     | (p', false) => (release id p', false)
 
-def streamCompletion (id prompt : Nat) (events : List Outcome) (p : Pool) : Pool :=
+noncomputable def streamCompletion (id prompt : Nat) (events : List Outcome) (p : Pool) : Pool :=
   match step p (.begin id) with
   | (p1, false) => p1
   | (p1, true) =>

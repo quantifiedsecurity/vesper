@@ -9,6 +9,9 @@ _VERIFIED = "verified"
 _STATUSES = [_VERIFIED, "uncertified", "refuted", "invalid", "unknown", "unstable", "vacuous", "weak-callee-contract", "weak-loop-invariant"]
 _TIMEOUT_SECONDS = 120
 _OUTPUT_LIMIT = 64 * 1024
+_MODEL_KINDS = ["model", "word-model", "integer-model", "datatype-model"]
+_REFUTATION_KINDS = ["goal", "word-refutation", "integer", "mixed", "datatype"]
+GOAL_KINDS = ["word", "integer_proposition", "collection", "boolean", "compiler_structural"]
 
 def coverage_summary(members):
     outcomes = {}
@@ -16,9 +19,16 @@ def coverage_summary(members):
     written = 0
     postconditions = 0
     proved = 0
+    goals = {kind: {} for kind in GOAL_KINDS}
+    counted = {kind: 0 for kind in GOAL_KINDS}
     for row in members:
         status = row["status"]
         outcomes[status] = outcomes.get(status, 0) + 1
+        for kind in GOAL_KINDS:
+            field = kind + "_goals"
+            if field in row:
+                counted[kind] += 1
+                goals[kind][status] = goals[kind].get(status, 0) + row[field]
         n = row["postconditions"]
         if n:
             written += 1
@@ -27,11 +37,25 @@ def coverage_summary(members):
             proved += n
             for kind, count in row["receipt_queries"].items():
                 queries[kind] = queries.get(kind, 0) + count
-    return dict(
+    models = 0
+    refutations = 0
+    for kind, count in queries.items():
+        if kind in _MODEL_KINDS:
+            models += count
+        elif kind in _REFUTATION_KINDS:
+            refutations += count
+        else:
+            fail("Unclassified receipt query kind: " + kind)
+    summary = dict(
         selected = len(members), with_postcondition = written, verified = outcomes.get(_VERIFIED, 0),
         outcomes = outcomes, postconditions = postconditions, postconditions_in_verified_functions = proved,
         receipt_queries = queries,
+        receipt_models = models, receipt_refutations = refutations,
     )
+    for kind in GOAL_KINDS:
+        summary["functions_with_" + kind + "_goals"] = counted[kind]
+        summary[kind + "_goals_by_status"] = goals[kind]
+    return summary
 
 def lift_corpus_declaration(source_bytes, start, body, end, clauses):
     if not (0 <= start and start < body and body < end and end <= len(source_bytes)) or not clauses:
@@ -53,8 +77,23 @@ def run_shipped_verdict(ctx, work, wasmtime, cli, source, name):
         fail("Unexpected verifier response for %s: %s" % (name, utf8(result.stdout)))
     return report
 
-def run_shipped_contract(ctx, work, wasmtime, runtime, source, name = "coverage.ves"):
+def count_goals(ctx, work, wasmtime, counter, source):
+    ctx.std.fs.write(work + "/input.ves", source)
+    raw = capture(ctx, wasmtime, [
+        "run", "--allow-precompiled", "--dir", work + "::.", "--invoke", "main()", counter,
+    ], work).strip()
+    value = json.decode(raw)
+    if value == "":
+        return {}
+    kind, _, amount = value.partition(" ")
+    if kind not in GOAL_KINDS or not amount or int(amount) <= 0:
+        fail("Invalid goal count: " + raw)
+    return {kind + "_goals": int(amount)}
+
+def run_shipped_contract(ctx, work, wasmtime, runtime, source, name = "coverage.ves", measure_goals = True):
     report = run_shipped_verdict(ctx, work, wasmtime, runtime.cli, source, name)
+    if measure_goals:
+        report.update(count_goals(ctx, work, wasmtime, runtime.counter, source))
     if report["status"] == _VERIFIED:
         # Regenerate the complete query stream for this exact lifted source. Count
         # records only after the independent Lean checker accepts the whole stream.

@@ -26,7 +26,7 @@ the emitter uses:
 frame the slots, every valid frame word holds the abstract memory, and every
 register and memory word is a 64-bit word. `RSim` says that the code reaches
 its end in a related state when `Mach.step` succeeds, and reaches the
-failure's trap label (outside the code, below it) when it aborts. The
+failure's trap label when it aborts. The
 `.fault` abort of a zero divisor, which `trapzero` rules out before every
 divide, carries no obligation.
 
@@ -174,6 +174,108 @@ inductive Steps (base : Int) (code : List Inst) : St → St → Prop
   | step (s s' s'' : St) (i : Inst) : fetch code s.pc = some i → exec base i s = some s' →
       Steps base code s' s'' → Steps base code s s''
 
+/-- Fetch and decode the 32-bit word at a text-relative byte address. -/
+def fetchEncoded (words : List Nat) (pc : Int) : Option Inst :=
+  if 0 ≤ pc ∧ pc % 4 = 0 then words[(pc / 4).toNat]?.bind decode else none
+
+/-- Instruction traces fetched from the encoded text. -/
+inductive EncodedSteps (base : Int) (words : List Nat) : St → St → Prop
+  | refl (s : St) : EncodedSteps base words s s
+  | step (s s' s'' : St) (i : Inst) : fetchEncoded words s.pc = some i → exec base i s = some s' →
+      EncodedSteps base words s' s'' → EncodedSteps base words s s''
+
+theorem fetchEncoded_encode (code : List Inst) (pc : Int)
+    (formed : ∀ i ∈ code, i.Wf) : fetchEncoded (code.map encode) pc = fetch code pc := by
+  unfold fetchEncoded fetch
+  split
+  · rw [List.getElem?_map]
+    cases found : code[(pc / 4).toNat]? with
+    | none => rfl
+    | some instruction =>
+      exact (decode_encode instruction (formed instruction (List.mem_of_getElem? found))).2
+  · rfl
+
+/-- Well-formed text has the same traces before encoding and after decoding. -/
+theorem encodedSteps_encode_iff (formed : ∀ i ∈ code, i.Wf) :
+    EncodedSteps base (code.map encode) initial final ↔ Steps base code initial final := by
+  constructor
+  · intro run
+    induction run with
+    | refl => exact .refl _
+    | step _ _ _ instruction fetched executed _ ih =>
+      exact .step _ _ _ instruction ((fetchEncoded_encode code _ formed).symm ▸ fetched) executed ih
+  · intro run
+    induction run with
+    | refl => exact .refl _
+    | step _ _ _ instruction fetched executed _ ih =>
+      exact .step _ _ _ instruction (fetchEncoded_encode code _ formed ▸ fetched) executed ih
+
+/-- Decode the first four bytes as a little-endian instruction word. -/
+def readWordLE : List Nat → Option Nat
+  | a :: b :: c :: d :: _ =>
+    if a < 256 ∧ b < 256 ∧ c < 256 ∧ d < 256 then
+      some (a + 256 * b + 256 ^ 2 * c + 256 ^ 3 * d)
+    else none
+  | _ => none
+
+private theorem readWordLE_bytes (w : Nat) (bound : w < 2 ^ 32) (tail : List Nat) :
+    readWordLE (bytes w ++ tail) = some w := by
+  have top : w / 2 ^ 24 < 256 := by omega
+  simp only [bytes, List.cons_append, List.nil_append, readWordLE, Nat.mod_lt _ (by decide : 0 < 256),
+    top, and_self, ite_true, Option.some.injEq]
+  change w % 256 + 256 * (w / 256 % 256) + 65536 * (w / 65536 % 256) +
+    16777216 * (w / 16777216) = w
+  omega
+
+private theorem readWordLE_drop (words : List Nat) (n : Nat)
+    (bounded : ∀ word ∈ words, word < 2 ^ 32) :
+    readWordLE ((words.flatMap bytes).drop (4 * n)) = words[n]? := by
+  induction words generalizing n with
+  | nil => cases n <;> rfl
+  | cons word rest ih =>
+    cases n with
+    | zero => exact readWordLE_bytes word (bounded word (by simp)) _
+    | succ n =>
+      rw [show 4 * (n + 1) = 4 * n + 4 by omega]
+      change readWordLE (((bytes word).drop 4 ++ rest.flatMap bytes).drop (4 * n)) = rest[n]?
+      exact ih n (fun w member => bounded w (List.mem_cons_of_mem word member))
+
+/-- Fetch four bytes at an aligned text-relative byte address and decode
+them as one RV64 instruction. Short and unaligned fetches fail. -/
+def fetchBytes (text : List Nat) (pc : Int) : Option Inst :=
+  if 0 ≤ pc ∧ pc % 4 = 0 then (readWordLE (text.drop pc.toNat)).bind decode else none
+
+theorem fetchBytes_words (words : List Nat) (pc : Int)
+    (bounded : ∀ word ∈ words, word < 2 ^ 32) :
+    fetchBytes (words.flatMap bytes) pc = fetchEncoded words pc := by
+  unfold fetchBytes fetchEncoded
+  split
+  · rename_i aligned
+    have offset : pc.toNat = 4 * (pc / 4).toNat := by omega
+    rw [offset, readWordLE_drop words _ bounded]
+  · rfl
+
+/-- Instruction traces fetched directly from the little-endian byte stream. -/
+inductive ByteSteps (base : Int) (text : List Nat) : St → St → Prop
+  | refl (s : St) : ByteSteps base text s s
+  | step (s s' s'' : St) (i : Inst) : fetchBytes text s.pc = some i → exec base i s = some s' →
+      ByteSteps base text s' s'' → ByteSteps base text s s''
+
+/-- Serializing bounded words preserves and reflects every decoded trace. -/
+theorem byteSteps_words_iff (bounded : ∀ word ∈ words, word < 2 ^ 32) :
+    ByteSteps base (words.flatMap bytes) initial final ↔ EncodedSteps base words initial final := by
+  constructor
+  · intro run
+    induction run with
+    | refl => exact .refl _
+    | step _ _ _ instruction fetched executed _ ih =>
+      exact .step _ _ _ instruction ((fetchBytes_words words _ bounded).symm ▸ fetched) executed ih
+  · intro run
+    induction run with
+    | refl => exact .refl _
+    | step _ _ _ instruction fetched executed _ ih =>
+      exact .step _ _ _ instruction (fetchBytes_words words _ bounded ▸ fetched) executed ih
+
 /-! ## Layout with label addresses -/
 
 def atL (lab : Nat → Int) (k : Nat) : Item → Inst
@@ -182,9 +284,13 @@ def atL (lab : Nat → Int) (k : Nat) : Item → Inst
   | .farHi rd l => .auipc rd (hiOf (lab l - 4 * k))
   | .farLo rd l => .jalr rd rd (loOf (lab l - 4 * k + 4))
 
-def placeL (lab : Nat → Int) : Nat → List Item → List Inst
-  | _, [] => []
-  | k, it :: rest => atL lab k it :: placeL lab (k + 1) rest
+def placeL (lab : Nat → Int) (k : Nat) (items : List Item) : List Inst :=
+  items.foldr (fun it rest atWord => atL lab atWord it :: rest (atWord + 1)) (fun _ => []) k
+
+@[simp] theorem placeL_nil (lab : Nat → Int) (k : Nat) : placeL lab k [] = [] := rfl
+
+@[simp] theorem placeL_cons (lab : Nat → Int) (k : Nat) (it : Item) (items : List Item) :
+    placeL lab k (it :: items) = atL lab k it :: placeL lab (k + 1) items := rfl
 
 def code (lab : Nat → Int) (items : List Item) : List Inst := placeL lab 0 items
 
@@ -296,13 +402,13 @@ theorem setPc_setPc (s : St) (p q : Int) : setPc (setPc s p) q = setPc s q := rf
 theorem placeL_length (lab : Nat → Int) : ∀ (k : Nat) (xs : List Item),
     (placeL lab k xs).length = xs.length
   | _, [] => rfl
-  | k, _ :: rest => by simp [placeL, placeL_length lab (k + 1) rest]
+  | k, _ :: rest => by simp [placeL_cons, placeL_length lab (k + 1) rest]
 
 theorem placeL_append (lab : Nat → Int) : ∀ (k : Nat) (xs ys : List Item),
     placeL lab k (xs ++ ys) = placeL lab k xs ++ placeL lab (k + xs.length) ys
   | _, [], _ => rfl
   | k, x :: rest, ys => by
-    simp only [List.cons_append, placeL, placeL_append lab (k + 1) rest ys, List.length_cons,
+    simp only [List.cons_append, placeL_nil, placeL_cons, placeL_append lab (k + 1) rest ys, List.length_cons,
       List.cons_append, show k + 1 + rest.length = k + (rest.length + 1) by omega]
 
 /-- Label addresses seen from `n` instructions further on. -/
@@ -312,7 +418,7 @@ theorem placeL_shift (lab : Nat → Int) (n : Nat) : ∀ (j : Nat) (ys : List It
     placeL lab (n + j) ys = placeL (shiftLab lab n) j ys
   | _, [] => rfl
   | j, y :: rest => by
-    simp only [placeL]
+    simp only [placeL_cons]
     rw [show n + j + 1 = n + (j + 1) by omega, placeL_shift lab n (j + 1) rest]
     congr 1
     cases y <;> simp only [atL, shiftLab]
@@ -347,6 +453,57 @@ def Word (v : Int) : Prop := 0 ≤ v ∧ v < W
 
 theorem word_mod (v : Int) : Word (v % W) := by unfold Word W; omega
 
+private theorem exec_preserves_words (state nextState : St)
+    (registers : ∀ r, Word (state.x r)) (memory : ∀ a, Word (state.mem a))
+    (executed : exec base instruction state = some nextState) :
+    (∀ r, Word (nextState.x r)) ∧ (∀ a, Word (nextState.mem a)) := by
+  have register (r : Nat) (v pc : Int) :
+      (∀ reg, Word ((setPc (wx state r v) pc).x reg)) ∧
+      (∀ a, Word ((setPc (wx state r v) pc).mem a)) := by
+    refine ⟨fun reg => ?_, memory⟩
+    simp only [setPc_x, wx_x]
+    split
+    · exact word_mod _
+    · exact registers _
+  cases instruction with
+  | sd value reg offset =>
+    simp only [exec] at executed
+    split at executed
+    · cases executed
+      refine ⟨registers, fun a => ?_⟩
+      simp only [next_mem, wmem_mem]
+      split
+      · unfold rx
+        split
+        · exact ⟨by decide, by decide⟩
+        · exact registers _
+      · exact memory _
+    · contradiction
+  | ld dest reg offset =>
+    simp only [exec] at executed
+    split at executed
+    · cases executed
+      exact register _ _ _
+    · contradiction
+  | fp op dest left right =>
+    cases op <;> simp only [exec, Option.some.injEq] at executed <;> subst nextState
+    all_goals first | exact register _ _ _ | exact ⟨registers, memory⟩
+  | ecall => contradiction
+  | _ =>
+    simp only [exec, Option.some.injEq] at executed
+    subst nextState
+    first | exact register _ _ _ | exact ⟨registers, memory⟩
+
+/-- A fetch-and-execute trace preserves the machine word domain. -/
+theorem Steps.preserves_words {text : List Inst} (run : Steps base text initial final)
+    (registers : ∀ r, Word (initial.x r)) (memory : ∀ a, Word (initial.mem a)) :
+    (∀ r, Word (final.x r)) ∧ (∀ a, Word (final.mem a)) := by
+  induction run with
+  | refl => exact ⟨registers, memory⟩
+  | step state nextState final instruction _ executed _ ih =>
+    obtain ⟨nextRegisters, nextMemory⟩ := exec_preserves_words state nextState registers memory executed
+    exact ih nextRegisters nextMemory
+
 structure Frame where
   sp : Int
   out : Nat
@@ -375,6 +532,117 @@ def Frame.Valid (fr : Frame) : Loc → Prop
   | .out n => n < fr.out
   | .inn n => n < fr.inWords
   | .heap n => n < fr.heapWords
+
+/-- Machine writes to modeled locations cannot reach either saved word. -/
+theorem Frame.addr_ne_header (fr : Frame) (ok : fr.Ok) (valid : fr.Valid loc) :
+    fr.addr loc ≠ fr.sp + 8 * fr.words ∧ fr.addr loc ≠ fr.sp + 8 * fr.words + 8 := by
+  have bounds := ok.out_le
+  have apart := ok.apart
+  cases loc <;> simp only [Frame.addr, Frame.Valid] at valid ⊢ <;> omega
+
+/-- Body instructions may update ordinary registers and modeled memory.
+The resolved address of a store must name a valid location in the frame or heap. -/
+def FrameBodyInstruction (fr : Frame) (state : St) : Inst → Prop
+  | .r _ dest _ _ | .i _ dest _ _ | .slli dest _ _ | .srai dest _ _
+  | .ld dest _ _ | .jal dest _ | .jalr dest _ _ | .auipc dest _ | .fmvXD dest _ =>
+      dest ≠ sp ∧ dest ≠ s0
+  | .fp .feqD dest _ _ | .fp .fltD dest _ _ | .fp .fleD dest _ _ =>
+      dest ≠ sp ∧ dest ≠ s0
+  | .sd _ reg offset => ∃ loc, fr.Valid loc ∧ enc (rx state reg + offset) = fr.addr loc
+  | _ => True
+
+/-- The stack and frame pointers and both saved header words agree. -/
+def SameFrameHeader (fr : Frame) (initial final : St) : Prop :=
+  let header := fr.sp + 8 * fr.words
+  rx final sp = rx initial sp ∧ rx final s0 = rx initial s0 ∧
+    final.mem header = initial.mem header ∧ final.mem (header + 8) = initial.mem (header + 8)
+
+theorem SameFrameHeader.trans (first : SameFrameHeader fr initial middle)
+    (second : SameFrameHeader fr middle final) : SameFrameHeader fr initial final :=
+  ⟨second.1.trans first.1, second.2.1.trans first.2.1,
+    second.2.2.1.trans first.2.2.1, second.2.2.2.trans first.2.2.2⟩
+
+/-- The frame header agrees and memory outside the valid locations is unchanged. -/
+structure FramePreserved (fr : Frame) (initial final : St) : Prop where
+  header : SameFrameHeader fr initial final
+  outside : ∀ address, (∀ loc, fr.Valid loc → address ≠ fr.addr loc) →
+    final.mem address = initial.mem address
+
+theorem FramePreserved.trans (first : FramePreserved fr initial middle)
+    (second : FramePreserved fr middle final) : FramePreserved fr initial final :=
+  ⟨first.header.trans second.header,
+    fun address separate => (second.outside address separate).trans (first.outside address separate)⟩
+
+/-- An active frame can call into the stack below its pointer. Its saved
+header and addresses above the pointer outside its modeled locations agree. -/
+structure ActiveFramePreserved (fr : Frame) (initial final : St) : Prop where
+  header : SameFrameHeader fr initial final
+  outside : ∀ address, fr.sp ≤ address →
+    (∀ loc, fr.Valid loc → address ≠ fr.addr loc) → final.mem address = initial.mem address
+
+theorem ActiveFramePreserved.trans (first : ActiveFramePreserved fr initial middle)
+    (second : ActiveFramePreserved fr middle final) : ActiveFramePreserved fr initial final :=
+  ⟨first.header.trans second.header,
+    fun address lower separate =>
+      (second.outside address lower separate).trans (first.outside address lower separate)⟩
+
+theorem FramePreserved.active (h : FramePreserved fr initial final) :
+    ActiveFramePreserved fr initial final :=
+  ⟨h.header, fun address _ separate => h.outside address separate⟩
+
+theorem frame_header_exec (ok : fr.Ok) (allowed : FrameBodyInstruction fr state instruction)
+    (executed : exec base instruction state = some nextState) : FramePreserved fr state nextState := by
+  have register (destination : Nat) (value pc : Int) (separate : destination ≠ sp ∧ destination ≠ s0) :
+      FramePreserved fr state (setPc (wx state destination value) pc) := by
+    refine ⟨?_, fun _ _ => rfl⟩
+    have stack := Ne.symm separate.1
+    have frame := Ne.symm separate.2
+    simp only [SameFrameHeader, rx_setPc, rx_wx, setPc_mem, wx_mem,
+      show sp ≠ 0 by decide, show s0 ≠ 0 by decide, stack, frame, reduceIte, and_self]
+  cases instruction with
+  | sd value reg offset =>
+    obtain ⟨loc, valid, address⟩ := allowed
+    have separate := fr.addr_ne_header ok valid
+    simp only [exec, address] at executed
+    split at executed
+    · cases executed
+      refine ⟨?_, ?_⟩
+      · simp [SameFrameHeader, Ne.symm separate.1, Ne.symm separate.2]
+      · intro a outside
+        simp [outside loc valid]
+    · contradiction
+  | ld dest reg offset =>
+    simp only [exec] at executed
+    split at executed
+    · cases executed
+      exact register _ _ _ allowed
+    · contradiction
+  | fp op dest left right =>
+    cases op <;> simp only [exec, Option.some.injEq] at executed <;> subst nextState
+    all_goals first | exact register _ _ _ allowed | exact ⟨⟨rfl, rfl, rfl, rfl⟩, fun _ _ => rfl⟩
+  | ecall => contradiction
+  | _ =>
+    simp only [exec, Option.some.injEq] at executed
+    subst nextState
+    first | exact register _ _ _ allowed | exact ⟨⟨rfl, rfl, rfl, rfl⟩, fun _ _ => rfl⟩
+
+theorem checked_body_keeps_frame_header {code : List Inst} (ok : fr.Ok)
+    (run : Steps base code initial final)
+    (checked : ∀ current instruction next, Steps base code initial current →
+      fetch code current.pc = some instruction → exec base instruction current = some next →
+      Steps base code next final → FrameBodyInstruction fr current instruction) :
+    FramePreserved fr initial final := by
+  have along : ∀ current last, Steps base code current last → Steps base code initial current →
+      Steps base code last final → FramePreserved fr current last := by
+    intro current last segment
+    induction segment with
+    | refl => intro _ _; exact ⟨⟨rfl, rfl, rfl, rfl⟩, fun _ _ => rfl⟩
+    | step current next last instruction fetched executed tail ih =>
+      intro reached rest
+      have allowed := checked current instruction next reached fetched executed (tail.trans rest)
+      have first := frame_header_exec ok allowed executed
+      exact first.trans (ih (reached.trans (.step _ _ _ instruction fetched executed (.refl _))) rest)
+  exact along initial final run (.refl _) (.refl _)
 
 /-- Locations `ld`/`st` reach through the frame registers. -/
 def FrameLoc : Loc → Prop
@@ -685,8 +953,8 @@ theorem upd_frame {fr : Frame} {l : Loc} {A : Int} (hok : fr.Ok) (hv : fr.Valid 
 section Instr
 set_option linter.unusedSectionVars false
 variable (fr : Frame) (base : Int) (lab : Nat → Int) (k : Bool) (m : Mach) (s : St)
-  (hc : Corr fr k m s) (hp : s.pc = 0) (hl : ∀ f, lab (trapLabel f) < 0)
-include hc hp hl
+  (hc : Corr fr k m s) (hp : s.pc = 0)
+include hc hp
 
 /-- The simplifier set for pc equations and register reads of a symbolic run. -/
 macro "rv_simp" "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic|
@@ -719,7 +987,7 @@ macro "rv" k:num "[" hs:Lean.Parser.Tactic.simpLemma,* "]" : tactic => `(tactic|
   refine lands_step $k (by rv_simp [$hs,*] <;> first | omega | rv_arith) rfl rfl ?_)
 
 macro "rv_unfold" : tactic => `(tactic|
-  simp only [emit, branchTo, code, placeL, atL, ovf, intMin, Rv64.lt, Rv64.addi, fopOf,
+  simp only [emit, branchTo, code, placeL_nil, placeL_cons, atL, ovf, intMin, Rv64.lt, Rv64.addi, fopOf,
     List.cons_append, List.nil_append, a0, a1, a2, t0, t1, zero, Sign.s, reduceIte])
 
 
@@ -762,7 +1030,6 @@ theorem sim_addchk_u :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl0 := hl .overflow
   by_cases h : m.reg .r0 + m.reg .r1 ≥ W
   · rw [ite_eq_left h]; intro _
     rv_unfold
@@ -784,7 +1051,6 @@ theorem sim_addchk_s :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl0 := hl .overflow
   by_cases h : neg? (m.reg .r0) = neg? (m.reg .r1) ∧
       neg? ((m.reg .r0 + m.reg .r1) % W) ≠ neg? (m.reg .r0)
   · rw [ite_eq_left h]; intro _
@@ -815,7 +1081,6 @@ theorem sim_subchk_u :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl0 := hl .overflow
   by_cases h : m.reg .r0 < m.reg .r1
   · rw [ite_eq_left h]; intro _
     rv_unfold
@@ -836,7 +1101,6 @@ theorem sim_subchk_s :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl0 := hl .overflow
   by_cases h : neg? (m.reg .r0) ≠ neg? (m.reg .r1) ∧
       neg? ((m.reg .r0 - m.reg .r1) % W) ≠ neg? (m.reg .r0)
   · rw [ite_eq_left h]; intro _
@@ -879,7 +1143,6 @@ theorem sim_trapgtu (h2 : k = true) :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl0 := hl .overflow
   have e2 := hc.r2 h2
   rw [e2] at hc2
   by_cases h : m.reg .r0 > m.reg .r2
@@ -900,7 +1163,6 @@ theorem sim_trapzero :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl1 := hl .divZero
   by_cases h : m.reg .r1 = 0
   · rw [ite_eq_left h]; intro _
     rv_unfold
@@ -920,7 +1182,6 @@ theorem sim_trapdivovf :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl0 := hl .overflow
   by_cases h : m.reg .r0 = H ∧ m.reg .r1 = W - 1
   · rw [ite_eq_left h]; intro _
     rv_unfold
@@ -953,7 +1214,6 @@ theorem sim_negchk_s :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl0 := hl .overflow
   by_cases h : m.reg .r0 = H
   · rw [ite_eq_left h]; intro _
     rv_unfold
@@ -978,7 +1238,6 @@ theorem sim_negchk_u :
   rw [h0] at ha; rw [h1] at hb
   unfold Word W at ha hb hc2
   simp only [Mach.step]
-  have hl0 := hl .overflow
   by_cases h : m.reg .r0 ≠ 0
   · rw [ite_eq_left h]; intro _
     rv_unfold
@@ -993,7 +1252,6 @@ theorem sim_negchk_u :
 
 theorem sim_trap (f : Failure) :
     RSim fr base lab (flag (.trap f) k) (code lab (emit (.trap f))) s (Mach.step (.trap f) m) := by
-  have hlf := hl f
   simp only [Mach.step]
   intro _
   rv_unfold
@@ -1013,7 +1271,6 @@ theorem sim_mulchk_s :
   unfold W at ha hb hc2 hm
   simp only [Mach.step]
   rw [hP]
-  have hl0 := hl .overflow
   by_cases h : toS (P % W) ≠ P
   · rw [ite_eq_left h]; intro _
     rv_unfold
@@ -1044,7 +1301,6 @@ theorem sim_mulchk_u :
   unfold W at ha hb hc2
   simp only [Mach.step]
   rw [hP]
-  have hl0 := hl .overflow
   by_cases h : P / W ≠ 0
   · rw [ite_eq_left h]; intro _
     rv_unfold
@@ -1247,7 +1503,7 @@ theorem sim_imm (r : Reg) (w : Int) (hw : Word w) :
   refine imm_lands (regX r) _ (by cases r <;> decide) (by omega) hp ?_
   rw [hn]
   cases r <;>
-  · refine lands_done ⟨by simp only [setPc_pc, code, imm, placeL, List.length_cons, List.length_nil, List.append_nil]; rfl, ?_⟩
+  · refine lands_done ⟨by simp only [setPc_pc, code, imm, placeL_nil, placeL_cons, List.length_cons, List.length_nil, List.append_nil]; rfl, ?_⟩
     rv_corr hc [hp, hw', regX, a0, a1, a2]
 theorem sim_ld (r : Reg) (l : Loc) (hok : fr.Ok) (hv : fr.Valid l) (hfl : FrameLoc l) :
     RSim fr base lab (flag (.ld r l) k) (code lab (emit (.ld r l))) s (Mach.step (.ld r l) m) := by
@@ -1292,53 +1548,100 @@ theorem sim_ld (r : Reg) (l : Loc) (hok : fr.Ok) (hv : fr.Valid l) (hfl : FrameL
       refine lands_done ⟨by rv_simp [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
       rv_corr hc [hp, hsp, hs0, regX, a0, a1, a2, t0, sp, s0, hfr]
 
-theorem sim_st (l : Loc) (r : Reg) (hok : fr.Ok) (hv : fr.Valid l) (hfl : FrameLoc l) (hrv : rx s (regX r) = m.reg r) :
-    RSim fr base lab (flag (.st l r) k) (code lab (emit (.st l r))) s (Mach.step (.st l r) m) := by
+/-- The emitted frame store preserves the saved header for either offset encoding. -/
+theorem sim_st_keeps_header (l : Loc) (r : Reg) (hok : fr.Ok) (hv : fr.Valid l)
+    (hfl : FrameLoc l) (hrv : rx s (regX r) = m.reg r) :
+    Lands base (code lab (emit (.st l r))) s fun final =>
+      final.pc = 4 * (code lab (emit (.st l r))).length ∧
+      Corr fr k {m with mem := upd m.mem l (m.reg r)} final ∧
+      FramePreserved fr s final := by
+  have disjoint := fr.addr_ne_header hok hv
   have hsp := hc.sp; have hs0 := hc.s0
   have h0 := hc.r0; have h1 := hc.r1
   have ⟨hn, ha8, hle, hfit, _, _⟩ := hok
-  simp only [Mach.step, RSim]
   unfold W at hfit
   by_cases hb : 2048 ≤ (frame l).2 <;>
     rcases l with n | n | n | n <;> simp only [FrameLoc] at hfl <;> simp only [Frame.Valid] at hv <;>
-    simp only [frame] at hb <;> simp only [emit, ldst, frame, hb, reduceIte, ite_true, ite_false]
+    simp only [Frame.addr] at disjoint <;> simp only [frame] at hb <;> simp only [emit, ldst, frame, hb, reduceIte, ite_true, ite_false]
   · refine imm_lands t0 _ (by decide) (by omega) hp ?_
     cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
     · rv 11 [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
       rvm 12 exec_sd (fr.sp + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .slot n) hok hv (A := fr.sp + 8 * n) rfl]
+      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
+      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .slot n) hok hv (A := fr.sp + 8 * n) rfl]
+      · refine ⟨?_, ?_⟩
+        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
+        · intro address outside
+          have different := outside (.slot n) hv
+          simp only [Frame.addr] at different
+          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
   · refine imm_lands t0 _ (by decide) (by omega) hp ?_
     cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
     · rv 11 [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
       rvm 12 exec_sd (fr.sp + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .out n) hok hv (A := fr.sp + 8 * n) rfl]
+      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
+      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .out n) hok hv (A := fr.sp + 8 * n) rfl]
+      · refine ⟨?_, ?_⟩
+        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
+        · intro address outside
+          have different := outside (.out n) hv
+          simp only [Frame.addr] at different
+          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
   · refine imm_lands t0 _ (by decide) (by omega) hp ?_
     cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
     · rv 11 [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
       rvm 12 exec_sd (fr.sp + 8 * fr.words + 16 + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .inn n) hok hv (A := fr.sp + 8 * fr.words + 16 + 8 * n) rfl]
+      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
+      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .inn n) hok hv (A := fr.sp + 8 * fr.words + 16 + 8 * n) rfl]
+      · refine ⟨?_, ?_⟩
+        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
+        · intro address outside
+          have different := outside (.inn n) hv
+          simp only [Frame.addr] at different
+          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
   · cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
     · rvm 0 exec_sd (fr.sp + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .slot n) hok hv (A := fr.sp + 8 * n) rfl]
+      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
+      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .slot n) hok hv (A := fr.sp + 8 * n) rfl]
+      · refine ⟨?_, ?_⟩
+        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
+        · intro address outside
+          have different := outside (.slot n) hv
+          simp only [Frame.addr] at different
+          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
   · cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
     · rvm 0 exec_sd (fr.sp + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .out n) hok hv (A := fr.sp + 8 * n) rfl]
+      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
+      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .out n) hok hv (A := fr.sp + 8 * n) rfl]
+      · refine ⟨?_, ?_⟩
+        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
+        · intro address outside
+          have different := outside (.out n) hv
+          simp only [Frame.addr] at different
+          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
   · cases r <;> simp only [regX, a0, a1, a2] at hrv <;>
     · rvm 0 exec_sd (fr.sp + 8 * fr.words + 16 + 8 * n) [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]
-      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_⟩
-      rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .inn n) hok hv (A := fr.sp + 8 * fr.words + 16 + 8 * n) rfl]
+      refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0]; rfl, ?_, ?_⟩
+      · rv_corr hc [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, upd_frame (l := .inn n) hok hv (A := fr.sp + 8 * fr.words + 16 + 8 * n) rfl]
+      · refine ⟨?_, ?_⟩
+        · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
+        · intro address outside
+          have different := outside (.inn n) hv
+          simp only [Frame.addr] at different
+          rv_simp [hp, hsp, hs0, h0, h1, regX, a0, a1, a2, t0, sp, s0, hrv, different]
+
+theorem sim_st (l : Loc) (r : Reg) (hok : fr.Ok) (hv : fr.Valid l) (hfl : FrameLoc l) (hrv : rx s (regX r) = m.reg r) :
+    RSim fr base lab (flag (.st l r) k) (code lab (emit (.st l r))) s (Mach.step (.st l r) m) := by
+  obtain ⟨final, run, next, related, _⟩ :=
+    sim_st_keeps_header fr base lab k m s hc hp l r hok hv hfl hrv
+  exact ⟨final, run, next, related⟩
 
 /-- A trap scope emits no code and leaves the machine unchanged. -/
 theorem sim_scope (o d : Nat) :
     RSim fr base lab (flag (.scope o d) k) (code lab (emit (.scope o d))) s
       (Mach.step (.scope o d) m) := by
   simp only [Mach.step, RSim, emit, flag]
-  exact lands_done ⟨by simp only [code, placeL, List.length_nil, hp]; rfl, hc⟩
+  exact lands_done ⟨by simp only [code, placeL_nil, placeL_cons, List.length_nil, hp]; rfl, hc⟩
 
 theorem sim_ldh (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.ldh off) m) :
     RSim fr base lab (flag (.ldh off) k) (code lab (emit (.ldh off))) s
@@ -1378,9 +1681,12 @@ theorem sim_ldh (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.ldh off) m) :
     refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_⟩
     rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, hfr]
 
-theorem sim_sth (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.sth off) m) :
-    RSim fr base lab (flag (.sth off) k) (code lab (emit (.sth off))) s
-      (Mach.step (.sth off) m) := by
+/-- The emitted heap store preserves the saved header at every admitted heap index. -/
+theorem sim_sth_keeps_header (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.sth off) m) :
+    Lands base (code lab (emit (.sth off))) s fun final =>
+      final.pc = 4 * (code lab (emit (.sth off))).length ∧
+      Corr fr k {m with mem := upd m.mem (.heap ((m.reg .r1).toNat + off)) (m.reg .r0)} final ∧
+      FramePreserved fr s final := by
   simp only [HeapIdx] at hh
   have hfr := hc.frame (.heap ((m.reg .r1).toNat + off)) hh
   have hmw := hc.mwords (fr.addr (.heap ((m.reg .r1).toNat + off)))
@@ -1389,10 +1695,11 @@ theorem sim_sth (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.sth off) m) :
   have ha1 := hc.word 11
   rw [h1] at ha1; unfold Word W at ha1
   have hbn : (((m.reg .r1).toNat : Nat) : Int) = m.reg .r1 := Int.toNat_of_nonneg ha1.1
+  have disjoint := fr.addr_ne_header hok (loc := .heap ((m.reg .r1).toNat + off)) hh
+  simp only [Frame.addr, Int.natCast_add, hbn] at disjoint
   have hhf := hok.heap_fits; unfold W at hhf
   simp only [Frame.addr, Int.natCast_add, hbn] at hfr hmw
   rw [hfr] at hmw; unfold Word W at hmw
-  simp only [Mach.step, RSim]
   by_cases hb : 2048 ≤ off * 8
   · simp only [emit, heapAt, heapDisp, hb, reduceIte, ite_true, memOp, List.append_assoc,
       List.cons_append, List.nil_append]
@@ -1404,8 +1711,14 @@ theorem sim_sth (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.sth off) m) :
       (by simp only [next_pc, wx_pc, hp]; omega) (rest := [.r .add t0 t0 t1, .sd a0 t0 0]) rfl ?_
     rv 15 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
     rvm 16 exec_sd (268435456 + 8 * (m.reg .r1 + (off : Int))) [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_⟩
-    rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, upd_frame (l := .heap ((m.reg .r1).toNat + off)) hok hh (A := (268435456 + 8 * (m.reg .r1 + (off : Int)))) (by simp only [Frame.addr, Int.natCast_add, hbn])]
+    refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_, ?_⟩
+    · rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, upd_frame (l := .heap ((m.reg .r1).toNat + off)) hok hh (A := (268435456 + 8 * (m.reg .r1 + (off : Int)))) (by simp only [Frame.addr, Int.natCast_add, hbn])]
+    · refine ⟨?_, ?_⟩
+      · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
+      · intro address outside
+        have different := outside (.heap ((m.reg .r1).toNat + off)) hh
+        simp only [Frame.addr, Int.natCast_add, hbn] at different
+        rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, different]
   · simp only [emit, heapAt, heapDisp, hb, reduceIte, ite_false, memOp, List.append_nil,
       List.cons_append, List.nil_append]
     rv 0 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
@@ -1413,8 +1726,21 @@ theorem sim_sth (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.sth off) m) :
     rv 2 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
     rv 3 [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
     rvm 4 exec_sd (268435456 + 8 * (m.reg .r1 + (off : Int))) [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]
-    refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_⟩
-    rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, upd_frame (l := .heap ((m.reg .r1).toNat + off)) hok hh (A := (268435456 + 8 * (m.reg .r1 + (off : Int)))) (by simp only [Frame.addr, Int.natCast_add, hbn])]
+    refine lands_done ⟨by rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi]; rfl, ?_, ?_⟩
+    · rv_corr hc [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, upd_frame (l := .heap ((m.reg .r1).toNat + off)) hok hh (A := (268435456 + 8 * (m.reg .r1 + (off : Int)))) (by simp only [Frame.addr, Int.natCast_add, hbn])]
+    · refine ⟨?_, ?_⟩
+      · rv_simp [SameFrameHeader, hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, Ne.symm disjoint.1, Ne.symm disjoint.2, and_self, true_and]
+      · intro address outside
+        have different := outside (.heap ((m.reg .r1).toNat + off)) hh
+        simp only [Frame.addr, Int.natCast_add, hbn] at different
+        rv_simp [hp, hsp, hs0, h0, h1, ha1, hbn, regX, a0, a1, a2, t0, t1, sp, s0, zero, Rv64.addi, different]
+
+theorem sim_sth (off : Nat) (hok : fr.Ok) (hh : HeapIdx fr (.sth off) m) :
+    RSim fr base lab (flag (.sth off) k) (code lab (emit (.sth off))) s
+      (Mach.step (.sth off) m) := by
+  obtain ⟨final, run, next, related, _⟩ :=
+    sim_sth_keeps_header fr base lab k m s hc hp off hok hh
+  exact ⟨final, run, next, related⟩
 
 /-- Every data instruction's emitted RV64 sequence implements `Mach.step`. -/
 theorem emit_sim (i : M) (hok : fr.Ok) (hn : FNegFlips) (hd : DataM i) (hf : Fits fr i)
@@ -1422,35 +1748,35 @@ theorem emit_sim (i : M) (hok : fr.Ok) (hn : FNegFlips) (hd : DataM i) (hf : Fit
     (h2 : needs2 i = true → k = true) :
     RSim fr base lab (flag i k) (code lab (emit i)) s (Mach.step i m) := by
   cases i with
-  | ld r l => exact sim_ld _ _ _ _ _ _ hc hp hl r l hok hf.1 hf.2
+  | ld r l => exact sim_ld _ _ _ _ _ _ hc hp r l hok hf.1 hf.2
   | st l r =>
-    refine sim_st _ _ _ _ _ _ hc hp hl l r hok hf.1 hf.2 ?_
+    refine sim_st _ _ _ _ _ _ hc hp l r hok hf.1 hf.2 ?_
     cases r
     · exact hc.r0
     · exact hc.r1
     · exact hc.r2 (h2 rfl)
-  | imm r w => exact sim_imm _ _ _ _ _ _ hc hp hl r w hf
-  | addchk sg => cases sg; exact sim_addchk_s _ _ _ _ _ _ hc hp hl; exact sim_addchk_u _ _ _ _ _ _ hc hp hl
-  | subchk sg => cases sg; exact sim_subchk_s _ _ _ _ _ _ hc hp hl; exact sim_subchk_u _ _ _ _ _ _ hc hp hl
-  | mulchk sg => cases sg; exact sim_mulchk_s _ _ _ _ _ _ hc hp hl; exact sim_mulchk_u _ _ _ _ _ _ hc hp hl
-  | wrap op => exact sim_wrap _ _ _ _ _ _ hc hp hl op
-  | andr2 => exact sim_andr2 _ _ _ _ _ _ hc hp hl (h2 rfl)
-  | bit op => exact sim_bit _ _ _ _ _ _ hc hp hl op
-  | trapgtu => exact sim_trapgtu _ _ _ _ _ _ hc hp hl (h2 rfl)
-  | trapzero => exact sim_trapzero _ _ _ _ _ _ hc hp hl
-  | trapdivovf => exact sim_trapdivovf _ _ _ _ _ _ hc hp hl
-  | div sg => cases sg; exact sim_div_s _ _ _ _ _ _ hc hp hl; exact sim_div_u _ _ _ _ _ _ hc hp hl
-  | rem sg => cases sg; exact sim_rem_s _ _ _ _ _ _ hc hp hl; exact sim_rem_u _ _ _ _ _ _ hc hp hl
-  | negchk sg => cases sg; exact sim_negchk_s _ _ _ _ _ _ hc hp hl; exact sim_negchk_u _ _ _ _ _ _ hc hp hl
-  | xorone => exact sim_xorone _ _ _ _ _ _ hc hp hl
-  | cmp c sg => exact sim_cmp _ _ _ _ _ _ hc hp hl c sg
-  | fop op => exact sim_fop _ _ _ _ _ _ hc hp hl op
-  | fneg => exact sim_fneg _ _ _ _ _ _ hc hp hl hn
-  | fcmp c => exact sim_fcmp _ _ _ _ _ _ hc hp hl c
-  | trap f => exact sim_trap _ _ _ _ _ _ hc hp hl f
-  | scope o d => exact sim_scope _ _ _ _ _ _ hc hp hl o d
-  | ldh off => exact sim_ldh _ _ _ _ _ _ hc hp hl off hok hh
-  | sth off => exact sim_sth _ _ _ _ _ _ hc hp hl off hok hh
+  | imm r w => exact sim_imm _ _ _ _ _ _ hc hp r w hf
+  | addchk sg => cases sg; exact sim_addchk_s _ _ _ _ _ _ hc hp; exact sim_addchk_u _ _ _ _ _ _ hc hp
+  | subchk sg => cases sg; exact sim_subchk_s _ _ _ _ _ _ hc hp; exact sim_subchk_u _ _ _ _ _ _ hc hp
+  | mulchk sg => cases sg; exact sim_mulchk_s _ _ _ _ _ _ hc hp; exact sim_mulchk_u _ _ _ _ _ _ hc hp
+  | wrap op => exact sim_wrap _ _ _ _ _ _ hc hp op
+  | andr2 => exact sim_andr2 _ _ _ _ _ _ hc hp (h2 rfl)
+  | bit op => exact sim_bit _ _ _ _ _ _ hc hp op
+  | trapgtu => exact sim_trapgtu _ _ _ _ _ _ hc hp (h2 rfl)
+  | trapzero => exact sim_trapzero _ _ _ _ _ _ hc hp
+  | trapdivovf => exact sim_trapdivovf _ _ _ _ _ _ hc hp
+  | div sg => cases sg; exact sim_div_s _ _ _ _ _ _ hc hp; exact sim_div_u _ _ _ _ _ _ hc hp
+  | rem sg => cases sg; exact sim_rem_s _ _ _ _ _ _ hc hp; exact sim_rem_u _ _ _ _ _ _ hc hp
+  | negchk sg => cases sg; exact sim_negchk_s _ _ _ _ _ _ hc hp; exact sim_negchk_u _ _ _ _ _ _ hc hp
+  | xorone => exact sim_xorone _ _ _ _ _ _ hc hp
+  | cmp c sg => exact sim_cmp _ _ _ _ _ _ hc hp c sg
+  | fop op => exact sim_fop _ _ _ _ _ _ hc hp op
+  | fneg => exact sim_fneg _ _ _ _ _ _ hc hp hn
+  | fcmp c => exact sim_fcmp _ _ _ _ _ _ hc hp c
+  | trap f => exact sim_trap _ _ _ _ _ _ hc hp f
+  | scope o d => exact sim_scope _ _ _ _ _ _ hc hp o d
+  | ldh off => exact sim_ldh _ _ _ _ _ _ hc hp off hok hh
+  | sth off => exact sim_sth _ _ _ _ _ _ hc hp off hok hh
   | label | jmp | bz | call | enter | leave => exact hd.elim
 
 /-- `bz l` jumps to label `l` exactly when `r0` is zero, and otherwise falls
@@ -1479,38 +1805,150 @@ theorem sim_jmp (l : Nat) :
 
 end Instr
 
+private theorem placeL_frame_body {fr : Frame} {items : List Item}
+    (checked : ∀ item ∈ items, ∀ lab index state, FrameBodyInstruction fr state (atL lab index item)) :
+    ∀ lab index instruction, instruction ∈ placeL lab index items →
+      ∀ state, FrameBodyInstruction fr state instruction := by
+  induction items with
+  | nil => simp [placeL]
+  | cons item rest ih =>
+    intro lab index instruction found state
+    simp only [placeL_cons, List.mem_cons] at found
+    rcases found with rfl | found
+    · exact checked item (by simp) lab index state
+    · exact ih (fun t ht => checked t (List.mem_cons_of_mem item ht)) lab (index + 1) instruction found state
+
+private theorem emitted_nonstore_frame_body (operation : M) (data : DataM operation)
+    (noFrameStore : ∀ l r, operation ≠ .st l r)
+    (noHeapStore : ∀ off, operation ≠ .sth off) :
+    ∀ item ∈ emit operation, ∀ lab index state, FrameBodyInstruction fr state (atL lab index item) := by
+  have register (r : Reg) : regX r ≠ sp ∧ regX r ≠ s0 := by cases r <;> decide
+  cases operation with
+  | st l r => exact (noFrameStore l r rfl).elim
+  | sth off => exact (noHeapStore off rfl).elim
+  | label | jmp | bz | call | enter | leave => exact data.elim
+  | ld r l =>
+    cases r <;> simp [emit, ldst, memOp] <;> split <;>
+      simp [imm, Rv64.addi, atL, FrameBodyInstruction, regX, a0, a1, a2, t0, sp, s0]
+  | imm r value =>
+    simp [emit, literal]
+    split <;> simp [imm, Rv64.addi, atL, FrameBodyInstruction, register]
+  | ldh off =>
+    by_cases wide : 2048 ≤ off * 8 <;>
+      simp [emit, heapAt, memOp, wide, imm, Rv64.addi, atL, FrameBodyInstruction, t0, t1, a0, sp, s0]
+  | addchk sign | subchk sign | mulchk sign | div sign | rem sign | negchk sign =>
+    cases sign <;> simp [emit, branchTo, intMin, Rv64.addi, atL, FrameBodyInstruction,
+      zero, sp, s0, a0, a1, a2, t0, t1]
+  | wrap op | bit op =>
+    cases op <;> simp [emit, atL, FrameBodyInstruction, a0, sp, s0]
+  | cmp op sign =>
+    cases op <;> simp [emit, Rv64.lt, atL, FrameBodyInstruction, a0, t0, sp, s0]
+  | fcmp op =>
+    cases op <;> simp [emit, atL, FrameBodyInstruction, a0, sp, s0]
+  | fop op =>
+    cases op <;> simp [emit, fopOf, atL, FrameBodyInstruction, a0, sp, s0]
+  | _ =>
+    simp [emit, branchTo, intMin, Rv64.addi, atL, FrameBodyInstruction,
+      zero, sp, s0, a0, a1, a2, t0, t1]
+
+/-- A non-store data operation preserves both frame registers and all memory,
+even when its emitted trace takes a trap branch. -/
+theorem nonstore_steps_preserve_memory (i : M) (data : DataM i)
+    (noFrameStore : ∀ l r, i ≠ .st l r) (noHeapStore : ∀ off, i ≠ .sth off)
+    (run : Steps base (code lab (emit i)) initial final) :
+    rx final sp = rx initial sp ∧ rx final s0 = rx initial s0 ∧ final.mem = initial.mem := by
+  let empty : Frame := ⟨0, 0, 0, 0, 0⟩
+  have emptyOk : empty.Ok := by
+    exact ⟨by decide, by decide, by decide, by decide, by decide, Or.inl (by decide)⟩
+  have safe := emitted_nonstore_frame_body (fr := empty) i data noFrameStore noHeapStore
+  have preserved := checked_body_keeps_frame_header emptyOk run (by
+    intro current instruction nextState _ fetched _ _
+    apply placeL_frame_body safe lab 0 instruction _ current
+    unfold fetch at fetched
+    split at fetched
+    · exact List.mem_of_getElem? fetched
+    · contradiction)
+  exact ⟨preserved.header.1, preserved.header.2.1, funext fun address =>
+    preserved.outside address (by intro loc valid; cases loc <;> simp [empty, Frame.Valid] at valid)⟩
+
+/-- A successful emitted data operation preserves the complete frame header.
+The store cases use the layout and heap-bound premises of the simulation. -/
+theorem emit_sim_keeps_header (fr : Frame) (base : Int) (lab : Nat → Int) (k : Bool)
+    (m : Mach) (s : St) (hc : Corr fr k m s) (hp : s.pc = 0)
+    (i : M) (hok : fr.Ok) (hn : FNegFlips)
+    (hd : DataM i) (hf : Fits fr i) (hh : HeapIdx fr i m) (h2 : needs2 i = true → k = true)
+    (success : Mach.step i m = .ok updated) :
+    Lands base (code lab (emit i)) s fun final =>
+      final.pc = 4 * (code lab (emit i)).length ∧ Corr fr (flag i k) updated final ∧
+      FramePreserved fr s final := by
+  by_cases frameStore : ∃ l r, i = .st l r
+  · obtain ⟨l, r, rfl⟩ := frameStore
+    have value : rx s (regX r) = m.reg r := by
+      cases r
+      · exact hc.r0
+      · exact hc.r1
+      · exact hc.r2 (h2 rfl)
+    cases success
+    exact sim_st_keeps_header fr base lab k m s hc hp l r hok hf.1 hf.2 value
+  by_cases heapStore : ∃ off, i = .sth off
+  · obtain ⟨off, rfl⟩ := heapStore
+    cases success
+    exact sim_sth_keeps_header fr base lab k m s hc hp off hok hh
+  have sim := emit_sim fr base lab k m s hc hp i hok hn hd hf hh h2
+  rw [success] at sim
+  obtain ⟨final, run, next, related⟩ := sim
+  have checked := emitted_nonstore_frame_body (fr := fr) i hd
+    (fun l r eq => frameStore ⟨l, r, eq⟩) (fun off eq => heapStore ⟨off, eq⟩)
+  refine ⟨final, run, next, related, checked_body_keeps_frame_header hok run ?_⟩
+  intro current instruction nextState _ fetched _ _
+  apply placeL_frame_body checked lab 0 instruction _ current
+  unfold fetch at fetched
+  split at fetched
+  · exact List.mem_of_getElem? fetched
+  · contradiction
+
 /-! ## Instruction sequences and rows -/
 
 /-- Whether `a2` holds `m.reg .r2` after a sequence. -/
-def flagL : List M → Bool → Bool
-  | [], k => k
-  | i :: is, k => flagL is (flag i k)
+def flagL (is : List M) (k : Bool) : Bool :=
+  is.foldl (fun valid i => flag i valid) k
+
+@[simp] theorem flagL_nil (k : Bool) : flagL [] k = k := rfl
+
+@[simp] theorem flagL_cons (i : M) (is : List M) (k : Bool) :
+    flagL (i :: is) k = flagL is (flag i k) := rfl
 
 /-- Every instruction that reads `r2` finds it related. -/
-def R2Ok : Bool → List M → Prop
-  | _, [] => True
-  | k, i :: is => (needs2 i = true → k = true) ∧ R2Ok (flag i k) is
+def R2Ok (k : Bool) (is : List M) : Prop :=
+  is.foldr (fun i rest valid => (needs2 i = true → valid = true) ∧ rest (flag i valid))
+    (fun _ => True) k
+
+@[simp] theorem R2Ok_nil (k : Bool) : R2Ok k [] = True := rfl
+
+@[simp] theorem R2Ok_cons (k : Bool) (i : M) (is : List M) :
+    R2Ok k (i :: is) = ((needs2 i = true → k = true) ∧ R2Ok (flag i k) is) := rfl
 
 /-- Every heap access along the run is in bounds. -/
-def HeapOk (fr : Frame) : List M → Mach → Prop
-  | [], _ => True
-  | i :: is, m => HeapIdx fr i m ∧ ∀ m', Mach.step i m = .ok m' → HeapOk fr is m'
+def HeapOk (fr : Frame) (is : List M) (m : Mach) : Prop :=
+  is.foldr
+    (fun i rest state => HeapIdx fr i state ∧ ∀ next, Mach.step i state = .ok next → rest next)
+    (fun _ => True) m
 
 /-- A straight-line run of data instructions: the concatenated RV64 code
 reaches its end in a related state, or a trap label when the machine aborts. -/
 theorem run_sim (fr : Frame) (hok : fr.Ok) (hn : FNegFlips) :
     ∀ (is : List M) (base : Int) (lab : Nat → Int) (k : Bool) (m : Mach) (s : St),
       (∀ i ∈ is, DataM i ∧ Fits fr i) → R2Ok k is → HeapOk fr is m → Corr fr k m s →
-      s.pc = 0 → (∀ f, lab (trapLabel f) < 0) →
+      s.pc = 0 →
       RSim fr base lab (flagL is k) (code lab (is.flatMap emit)) s (run is m)
-  | [], base, lab, k, m, s, _, _, _, hc, hp, _ => by
-    simp only [run, RSim, List.flatMap_nil, flagL]
-    exact lands_done ⟨by simp only [code, placeL, List.length_nil, hp]; rfl, hc⟩
-  | i :: is, base, lab, k, m, s, hd, hr, hh, hc, hp, hl => by
-    have hi := emit_sim fr base lab k m s hc hp hl i hok hn (hd i (List.mem_cons_self ..)).1
+  | [], base, lab, k, m, s, _, _, _, hc, hp => by
+    simp only [run, RSim, List.flatMap_nil, flagL_nil]
+    exact lands_done ⟨by simp only [code, placeL_nil, placeL_cons, List.length_nil, hp]; rfl, hc⟩
+  | i :: is, base, lab, k, m, s, hd, hr, hh, hc, hp => by
+    have hi := emit_sim fr base lab k m s hc hp i hok hn (hd i (List.mem_cons_self ..)).1
       (hd i (List.mem_cons_self ..)).2 hh.1 hr.1
     have hd' : ∀ j ∈ is, DataM j ∧ Fits fr j := fun j hj => hd j (List.mem_cons_of_mem _ hj)
-    simp only [run, List.flatMap_cons, flagL]
+    simp only [run, List.flatMap_cons, flagL_cons]
     revert hi
     have hh2 := hh.2
     revert hh2
@@ -1530,7 +1968,6 @@ theorem run_sim (fr : Frame) (hok : fr.Ok) (hn : FNegFlips) :
       simp only [Res.bind_ok]
       have ih := run_sim fr hok hn is (base + 4 * (emit i).length) (shiftLab lab (emit i).length)
         (flag i k) m' (setPc s1 0) hd' hr.2 (hh2 m' rfl) (hc1.setPc 0) rfl
-        (by intro f; unfold shiftLab; have := hl f; omega)
       revert ih
       cases run is m' with
       | ok m'' =>
@@ -1545,6 +1982,38 @@ theorem run_sim (fr : Frame) (hok : fr.Ok) (hn : FNegFlips) :
         refine ⟨_, steps_seq hs1 hpc1 hs2, ?_⟩
         simp only [setPc_pc, hpc2, shiftLab]; omega
 
+/-- Successful straight-line data sequences preserve the frame header while
+implementing the entire abstract run. -/
+theorem run_sim_keeps_header (fr : Frame) (hok : fr.Ok) (hn : FNegFlips) :
+    ∀ (is : List M) (base : Int) (lab : Nat → Int) (k : Bool) (m updated : Mach) (s : St),
+      (∀ i ∈ is, DataM i ∧ Fits fr i) → R2Ok k is → HeapOk fr is m → Corr fr k m s →
+      s.pc = 0 → run is m = .ok updated →
+      Lands base (code lab (is.flatMap emit)) s fun final =>
+        final.pc = 4 * (code lab (is.flatMap emit)).length ∧ Corr fr (flagL is k) updated final ∧
+        FramePreserved fr s final
+  | [], _, _, _, _, _, _, _, _, _, hc, hp, success => by
+    cases success
+    exact lands_done ⟨by simpa [code_length] using hp, hc, ⟨rfl, rfl, rfl, rfl⟩, fun _ _ => rfl⟩
+  | i :: is, base, lab, k, m, updated, s, hd, hr, hh, hc, hp, success => by
+    cases step : Mach.step i m with
+    | abort reason => simp [run, step, Res.bind] at success
+    | ok middle =>
+      obtain ⟨s1, hs1, hpc1, hc1, header1⟩ :=
+        emit_sim_keeps_header fr base lab k m s hc hp i hok hn (hd i (by simp)).1
+          (hd i (by simp)).2 hh.1 hr.1 step
+      rw [code_length] at hpc1
+      have hd' : ∀ j ∈ is, DataM j ∧ Fits fr j := fun j hj => hd j (List.mem_cons_of_mem _ hj)
+      have suffix : run is middle = .ok updated := by simpa [run, step, Res.bind] using success
+      obtain ⟨s2, hs2, hpc2, hc2, header2⟩ :=
+        run_sim_keeps_header fr hok hn is (base + 4 * (emit i).length) (shiftLab lab (emit i).length)
+          (flag i k) middle updated (setPc s1 0) hd' hr.2 (hh.2 middle step) (hc1.setPc 0) rfl suffix
+      refine ⟨_, steps_seq hs1 hpc1 hs2, ?_, hc2.setPc _, ?_⟩
+      · rw [code_length] at hpc2 ⊢
+        simp only [setPc_pc, hpc2, List.flatMap_cons, List.length_append]
+        omega
+      · exact ⟨header1.header.trans header2.header,
+          fun address outside => (header2.outside address outside).trans (header1.outside address outside)⟩
+
 theorem select_data (r : Lir) (hd : DataRow r) : ∀ i ∈ select r, DataM i := by
   cases r <;> simp only [DataRow] at hd <;>
     simp only [select, binary, rangeCheck, List.cons_append, List.nil_append, List.mem_cons,
@@ -1558,19 +2027,19 @@ theorem select_data (r : Lir) (hd : DataRow r) : ∀ i ∈ select r, DataM i := 
 
 theorem select_r2 (r : Lir) : R2Ok false (select r) := by
   cases r <;>
-    simp only [select, binary, rangeCheck, List.cons_append, List.nil_append, R2Ok, needs2, flag,
+    simp only [select, binary, rangeCheck, List.cons_append, List.nil_append, R2Ok_nil, R2Ok_cons, needs2, flag,
       true_and, imp_self, and_true, Bool.false_eq_true, false_implies, and_self] <;>
     first
     | trivial
     | (rename_i op k _ _ _; cases op <;> cases k <;>
-        simp [Kind.mask, Kind.sign, R2Ok, needs2, flag, rangeCheck])
-    | (rename_i op k _ _ _; cases k <;> simp [Kind.mask, R2Ok, needs2, flag])
-    | (rename_i c k _ _ _; cases k <;> simp [R2Ok, needs2, flag])
-    | simp [R2Ok, needs2, flag]
+        simp [Kind.mask, Kind.sign, R2Ok_nil, R2Ok_cons, needs2, flag, rangeCheck])
+    | (rename_i op k _ _ _; cases k <;> simp [Kind.mask, R2Ok_nil, R2Ok_cons, needs2, flag])
+    | (rename_i c k _ _ _; cases k <;> simp [R2Ok_nil, R2Ok_cons, needs2, flag])
+    | simp [R2Ok_nil, R2Ok_cons, needs2, flag]
 
 /-- The heap rows' word index lies in the heap. -/
 def RowHeap (fr : Frame) : Lir → Store → Prop
-  | .loadPtr _ p off, st | .storePtr p off _, st => (enc (st (.slot p))).toNat + off < fr.heapWords
+  | .loadPtr _ p off _, st | .storePtr p off _, st => (enc (st (.slot p))).toNat + off < fr.heapWords
   | _, _ => True
 
 theorem heapOk_free (fr : Frame) :
@@ -1605,7 +2074,7 @@ theorem select_noheap (r : Lir) (h : ¬ IsHeapRow r) : ∀ i ∈ select r, NoHea
 theorem select_heapOk (fr : Frame) (r : Lir) (st : Store) (m : Mach) (hR : Rel st m)
     (h : RowHeap fr r st) : HeapOk fr (select r) m := by
   cases r with
-  | loadPtr d p off =>
+  | loadPtr d p off mode =>
     simp only [RowHeap] at h
     refine ⟨trivial, fun m' e => ⟨?_, fun _ _ => ⟨trivial, fun _ _ => trivial⟩⟩⟩
     simp only [Mach.step, Res.ok.injEq] at e
@@ -1621,20 +2090,119 @@ theorem select_heapOk (fr : Frame) (r : Lir) (st : Store) (m : Mach) (hR : Rel s
     exact heapOk_free fr _ m fun i hi _ =>
       heapIdx_of (select_noheap _ (by simp only [IsHeapRow, not_false_eq_true]) i hi)
 
+private theorem select_no_r2_load (row : Lir) (loc : Loc) : M.ld .r2 loc ∉ select row := by
+  cases row <;> simp [select, binary, rangeCheck]
+  · rename_i op kind _ _ _
+    cases op <;> cases kind <;> simp [Kind.mask]
+  · rename_i op kind _ _ _
+    cases op <;> cases kind <;> simp [Kind.mask]
+
+private theorem compactSlotReloads_r2
+    (safe : R2Ok k ops) (noR2Load : ∀ loc, M.ld .r2 loc ∉ ops) :
+    R2Ok k (compactSlotReloadsFrom previous ops) := by
+  induction ops generalizing previous k with
+  | nil => trivial
+  | cons op rest ih =>
+    have tail : ∀ loc, M.ld .r2 loc ∉ rest :=
+      fun loc member => noR2Load loc (List.mem_cons_of_mem op member)
+    by_cases skip : dropsSlotReload previous op = true
+    · have unchanged : flag op k = k := by
+        obtain ⟨r, n, rfl⟩ := droppedSlotReload_is_load skip
+        cases r <;> simp only [flag]
+        exact (noR2Load _ (List.mem_cons_self ..)).elim
+      simp only [compactSlotReloadsFrom, scanSlotReloads, List.foldr_cons, skip, ite_true]
+      exact ih (unchanged ▸ safe.2) tail
+    · simp only [compactSlotReloadsFrom, scanSlotReloads, List.foldr_cons, skip, Bool.false_eq_true, ite_false, R2Ok_cons]
+      exact ⟨safe.1, ih safe.2 tail⟩
+
+private theorem compactSlotReloads_heap
+    (agrees : PreviousSlotStoreAgrees previous m) (safe : HeapOk fr ops m) :
+    HeapOk fr (compactSlotReloadsFrom previous ops) m := by
+  induction ops generalizing previous m with
+  | nil => trivial
+  | cons op rest ih =>
+    by_cases skip : dropsSlotReload previous op = true
+    · simp only [compactSlotReloadsFrom, scanSlotReloads, List.foldr_cons, skip, ite_true]
+      exact ih agrees (safe.2 _ (droppedSlotReload_preserves skip agrees))
+    · simp only [compactSlotReloadsFrom, scanSlotReloads, List.foldr_cons, skip, Bool.false_eq_true, ite_false]
+      exact ⟨safe.1, fun next step =>
+        ih (previousSlotStoreAgrees_of_step step) (safe.2 next step)⟩
+
+/-- The retained row keeps the original data, register, and heap safety
+conditions under its incoming store agreement. -/
+theorem compacted_row_requirements (r : Lir) (st : Store) (m : Mach) (fr : Frame)
+    (previous : Option M) (hR : Rel st m) (hd : DataRow r)
+    (hfit : ∀ i ∈ select r, Fits fr i) (hh : RowHeap fr r st)
+    (agrees : PreviousSlotStoreAgrees previous m) :
+    let ops := compactSlotReloadsFrom previous (select r)
+    (∀ i ∈ ops, DataM i ∧ Fits fr i) ∧ R2Ok false ops ∧ HeapOk fr ops m :=
+  ⟨fun i hi => let original := compactSlotReloadsFrom_mem hi
+      ⟨select_data r hd i original, hfit i original⟩,
+    compactSlotReloads_r2 (select_r2 r) (select_no_r2_load r),
+    compactSlotReloads_heap agrees (select_heapOk fr r st m hR hh)⟩
+
+/-- A compacted successful row realizes the source result and supplies the
+last-store agreement for the next row. -/
+theorem compacted_row_sim_keeps_header (r : Lir) (st updated : Store) (m : Mach) (s : St)
+    (fr : Frame) (base : Int) (lab : Nat → Int) (previous : Option M)
+    (hok : fr.Ok) (hn : FNegFlips) (hR : Rel st m) (hd : DataRow r) (ht : Typed r st)
+    (hfit : ∀ i ∈ select r, Fits fr i) (hh : RowHeap fr r st)
+    (hc : Corr fr false m s) (hp : s.pc = 0) (agrees : PreviousSlotStoreAgrees previous m)
+    (success : lirStep r st = .ok updated) :
+    let selected := scanSlotReloads previous (select r)
+    ∃ after, Rel updated after ∧ PreviousSlotStoreAgrees selected.1 after ∧
+      Lands base (code lab (selected.2.flatMap emit)) s fun final =>
+        final.pc = 4 * (code lab (selected.2.flatMap emit)).length ∧
+        Corr fr (flagL selected.2 false) after final ∧ FramePreserved fr s final := by
+  have related := select_simulates r st m hR hd ht
+  rw [success] at related
+  cases done : run (select r) m with
+  | abort reason => rw [done] at related; exact related.elim
+  | ok after =>
+    rw [done] at related
+    have compactDone : run (compactSlotReloadsFrom previous (select r)) m = .ok after :=
+      (compactSlotReloadsFrom_sound _ _ _ agrees).trans done
+    refine ⟨after, related, scanSlotReloads_success agrees done, ?_⟩
+    have requirements := compacted_row_requirements r st m fr previous hR hd hfit hh agrees
+    exact run_sim_keeps_header fr hok hn (compactSlotReloadsFrom previous (select r)) base lab false
+      m after s requirements.1 requirements.2.1 requirements.2.2 hc hp compactDone
+
 /-- A data row of the slot IR: the abstract machine simulates the row
 (`select_simulates`), and the RV64 code emitted for the row's instructions
 simulates the abstract machine. -/
 theorem row_sim (r : Lir) (st : Store) (m : Mach) (s : St) (fr : Frame) (base : Int)
     (lab : Nat → Int) (hok : fr.Ok) (hn : FNegFlips) (hR : Rel st m) (hd : DataRow r)
     (ht : Typed r st) (hfit : ∀ i ∈ select r, Fits fr i) (hh : RowHeap fr r st)
-    (hc : Corr fr false m s) (hp : s.pc = 0) (hl : ∀ f, lab (trapLabel f) < 0) :
+    (hc : Corr fr false m s) (hp : s.pc = 0) :
     Sim (lirStep r st) (run (select r) m) ∧
       RSim fr base lab (flagL (select r) false) (code lab ((select r).flatMap emit)) s
         (run (select r) m) :=
   ⟨select_simulates r st m hR hd ht,
    run_sim fr hok hn (select r) base lab false m s
      (fun i hi => ⟨select_data r hd i hi, hfit i hi⟩) (select_r2 r)
-     (select_heapOk fr r st m hR hh) hc hp hl⟩
+     (select_heapOk fr r st m hR hh) hc hp⟩
+
+/-- The emitted instructions of a successful slot-IR data row preserve
+the frame header while realizing the row's abstract result. -/
+theorem row_sim_keeps_header (r : Lir) (st updated : Store) (m : Mach) (s : St)
+    (fr : Frame) (base : Int) (lab : Nat → Int) (hok : fr.Ok) (hn : FNegFlips)
+    (hR : Rel st m) (hd : DataRow r) (ht : Typed r st)
+    (hfit : ∀ i ∈ select r, Fits fr i) (hh : RowHeap fr r st)
+    (hc : Corr fr false m s) (hp : s.pc = 0)
+    (success : lirStep r st = .ok updated) :
+    ∃ after, Rel updated after ∧
+      Lands base (code lab ((select r).flatMap emit)) s fun final =>
+        final.pc = 4 * (code lab ((select r).flatMap emit)).length ∧
+        Corr fr (flagL (select r) false) after final ∧ FramePreserved fr s final := by
+  have related := select_simulates r st m hR hd ht
+  rw [success] at related
+  cases done : run (select r) m with
+  | abort reason => rw [done] at related; exact related.elim
+  | ok after =>
+    rw [done] at related
+    exact ⟨after, related, run_sim_keeps_header fr hok hn (select r) base lab false m after s
+      (fun i hi => ⟨select_data r hd i hi, hfit i hi⟩) (select_r2 r)
+      (select_heapOk fr r st m hR hh) hc hp done⟩
 
 end Vesper.VerifiedCodegen.Rv64.Sem
 
@@ -1740,6 +2308,8 @@ end Vesper.VerifiedCodegen.Rv64.Sem
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_fneg
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_fcmp
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_imm
+#print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_st_keeps_header
+#print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_sth_keeps_header
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_ld
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_st
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.sim_scope
@@ -1757,3 +2327,5 @@ end Vesper.VerifiedCodegen.Rv64.Sem
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.select_noheap
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.select_heapOk
 #print axioms Vesper.VerifiedCodegen.Rv64.Sem.row_sim
+#print axioms Vesper.VerifiedCodegen.Rv64.Sem.row_sim_keeps_header
+#print axioms Vesper.VerifiedCodegen.Rv64.Sem.compacted_row_sim_keeps_header

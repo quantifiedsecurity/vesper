@@ -9,14 +9,15 @@ Pass --corpus-only to reproduce the current corpus. The v1 baseline is archived.
 load("./lib/verify-comments.axl", "adjacent_clauses")
 load("./native-verifier-refinements.axl", "replay_refinements")
 load("./certificate-replay.axl", "build_receipt_checker")
-load("./expanded-verifier-coverage.axl", "expanded_coverage")
-load("./lib/verify-coverage.axl", "coverage_summary", "lift_corpus_declaration", "run_shipped_contract")
+load("./expanded-verifier-coverage.axl", "CHECKER_UNIT", "coverage_mutation", "expanded_coverage")
+load("./lib/verify-coverage.axl", "GOAL_KINDS", "count_goals", "coverage_summary", "lift_corpus_declaration", "run_shipped_contract")
 load("./collection-readback.axl", "bounded_collection_checks")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_witness", "witness_reproduced")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 load("./lib/strict-json.axl", "decode_object")
+load("./parser-driver-flow.axl", "parser_parts")
 
 _STAGE2 = "//:stage2_compiler"
 _PACKAGE = "packages/vesper-verify-inventory"
@@ -27,6 +28,40 @@ _SCAN_FAILURES = ["read-failed", "lex-failed"]
 _SCAN_TIMEOUT_SECONDS = 120
 _SCAN_OUTPUT_LIMIT = 4 * 1024 * 1024
 _SCAN_STDERR_LIMIT = 64 * 1024
+_COVERAGE_PERCENT = 90
+_AUDIT_PACKAGE = "packages/vesper-verify-source/kernel-audit"
+_WORD_GOAL_COUNT_CONTROL = """pub fn identity(x: u64) -> u64
+ensures result == x
+ensures result <= x
+{ x }
+"""
+_INTEGER_GOAL_COUNT_CONTROL = """pub fn positive(x: i64) -> bool
+ensures result == (x > 0)
+ensures (x <= 0) ==> result == false
+{ x > 0 }
+"""
+_COLLECTION_GOAL_COUNT_CONTROL = """pub fn read_at(in s: Slice[u32], i: u64, d: u32) -> u32
+ensures (i < s.len()) ==> result == s[i]
+ensures (i >= s.len()) ==> result == d
+{ s.try_get(i).unwrap_or(d) }
+"""
+_BOOLEAN_GOAL_COUNT_CONTROL = """pub fn test_flag(x: bool) -> bool
+ensures result == x
+ensures x ==> result
+{ x }
+"""
+_GOAL_COUNT_CONTROLS = [
+    (_WORD_GOAL_COUNT_CONTROL, "{ x }", "{ 0 }", {"word_goals": 2}),
+    (_INTEGER_GOAL_COUNT_CONTROL, "{ x > 0 }", "{ false }", {"integer_proposition_goals": 2}),
+    (_COLLECTION_GOAL_COUNT_CONTROL, "{ s.try_get(i).unwrap_or(d) }", "{ d }", {"collection_goals": 2}),
+    (_BOOLEAN_GOAL_COUNT_CONTROL, "{ x }", "{ false }", {"boolean_goals": 2}),
+]
+_POPULATIONS = {
+    "vesper-std": "standard_library",
+    "vesper-compiler": "compiler",
+    "vesper-clif": "clif",
+    "vesper-cert": "certificate",
+}
 _CORPUS_ONLY = "--corpus-only"
 _REQUIRE_COMPLETE = "--require-complete"
 _REFINEMENTS = "--refinements"
@@ -47,15 +82,18 @@ _VALUE_EQUALITIES = {
 }
 _LEX_STEP = (_COMPILER + "cursor.ves", "lex_step")
 _C_FIND = (_COMPILER + "resolve_core.ves", "c_find")
-_VERIFIED_SINCE_V2 = [_LEX_STEP, _C_FIND]
+_C_CHECK = (_COMPILER + "check_driver.ves", "c_check")
+_VERIFIED_SINCE_V2 = [_LEX_STEP, _C_FIND, _C_CHECK, (_FLAT_TABLE, "insert"), (_FLAT_TABLE, "remove"), (_BTREE_EDIT, "insert")]
 # The Stage 1 checker's compilation order is shared with tests/self_host_check.rs.
 # The selected declaration's own module is already supplied to the runner.
 _PROOF_CONTEXT = {
+    # These methods use the helpers and impl in their own module.
+    (_FLAT_TABLE, "insert"): [],
+    (_FLAT_TABLE, "remove"): [],
+    (_BTREE_EDIT, "insert"): [_COLLECTIONS + "btree.ves", _COLLECTIONS + "btree_cursor.ves"],
     _LEX_STEP: [_COMPILER + "lexer.ves", COMPILER_INPUT],
-    _C_FIND: [_COMPILER + name + ".ves" for name in [
-        "lexer", "cursor", "types_items", "expressions", "driver", "ast_core",
-        "check_modes", "check_adt", "check_expr", "check_blocks", "check_driver",
-    ]] + [COMPILER_INPUT],
+    _C_FIND: [path for path in CHECKER_UNIT if path != _C_FIND[0]],
+    _C_CHECK: [path for path in CHECKER_UNIT if path != _C_CHECK[0]],
 }
 _FILL_CONTRACT = "ensures result.len() == n\nensures forall(|i: Int| #[trigger(result[i])] (0 <= i && i < result.len()) ==> result[i] == v)"
 _ORDER_LAWS = [
@@ -81,24 +119,42 @@ _SCOPE_CHANGES = {
     ],
 }
 
+# These contracts now describe every branch of their original corpus members.
+_FLAT_MIX = (_FLAT_TABLE, "mix")
+_BTREE_AT = (_COLLECTIONS + "btree.ves", "at")
+_MAX_DEPTH = (_COMPILER + "lexer.ves", "max_depth")
+_MIX_FIRST = "((h ^ (h >>% 33)) *% 18397679294719823053)"
+_MIX_SECOND = "((%s ^ (%s >>%% 33)) *%% 14181476777654086739)" % (_MIX_FIRST, _MIX_FIRST)
+_MIN_U64 = (_SORT + "stable.ves", "min_u64")
+_SATURATING_SUB_U64 = ("packages/vesper-std/core/src/saturating.ves", "saturating_sub_u64")
+_DIGEST = (_COMPILER + "cursor.ves", "digest")
+_TOTAL_CONTRACTS = {
+    _FLAT_MIX: ["ensures result == (%s ^ (%s >>%% 33))" % (_MIX_SECOND, _MIX_SECOND)],
+    _BTREE_AT: ["ensures (i < s.len()) ==> result =~= s[i]", "ensures (i >= s.len()) ==> result =~= fallback"],
+    _MAX_DEPTH: ["ensures result > 0", "ensures result == 120"],
+    _MIN_U64: ["ensures (a < b) ==> result == a", "ensures (a >= b) ==> result == b"],
+    _SATURATING_SUB_U64: ["ensures (a < b) ==> result == 0", "ensures (a >= b) ==> result == wrapping_sub(a, b)"],
+    _DIGEST: ["ensures (h < 0) ==> result == (h ^ -1)", "ensures (h >= 0) ==> result == h", "ensures result >= 0"],
+}
+
 # Versioned sampling frame. The last field records the expected obligation,
 # including for functions where no source contract has yet been written.
 _MEMBERS = [
     ("ChunkSeq", "packages/vesper-std/graph/src/util.ves", "filled32", _FILL_CONTRACT),
     ("ChunkSeq", "packages/vesper-std/graph/src/util.ves", "filled_bool", _FILL_CONTRACT),
-    ("FlatTable", _COLLECTIONS + "flat_table.ves", "mix", "requires h == 0\nensures result == 0"),
+    ("FlatTable", _FLAT_MIX[0], _FLAT_MIX[1], "\n".join(_TOTAL_CONTRACTS[_FLAT_MIX])),
     ("FlatTable", _COLLECTIONS + "flat_table.ves", "insert", "Lookup returns the inserted value and insertion returns the previous binding."),
     ("FlatTable", _COLLECTIONS + "flat_table.ves", "remove", "The key becomes absent and other bindings are preserved."),
     ("BTree", _COLLECTIONS + "btree.ves", "none_id", "ensures result == 18446744073709551615"),
-    ("BTree", _COLLECTIONS + "btree.ves", "at", "requires i >= s.len()\nensures result =~= fallback"),
+    ("BTree", _BTREE_AT[0], _BTREE_AT[1], "\n".join(_TOTAL_CONTRACTS[_BTREE_AT])),
     ("BTree", _COLLECTIONS + "btree_edit.ves", "insert", "The binding is updated while ordered traversal remains sorted."),
-    ("sort", _SORT + "stable.ves", "min_u64", "requires b == 0\nensures result == 0"),
+    ("sort", _MIN_U64[0], _MIN_U64[1], "\n".join(_TOTAL_CONTRACTS[_MIN_U64])),
     ("sort", _SORT + "stable.ves", "stable_sort", "Output is a sorted permutation preserving the order of equal elements."),
     ("sort", _SORT + "unstable.ves", "sort", "Output is a sorted permutation of the input."),
-    ("core", "packages/vesper-std/core/src/saturating.ves", "saturating_sub_u64", "requires a < b\nensures result == 0"),
+    ("core", _SATURATING_SUB_U64[0], _SATURATING_SUB_U64[1], "\n".join(_TOTAL_CONTRACTS[_SATURATING_SUB_U64])),
     ("lexer", _COMPILER + "cursor.ves", "lex_step", "A successful non-EOF step advances the source cursor."),
-    ("lexer", _COMPILER + "cursor.ves", "digest", "requires h < 0\nensures result >= 0"),
-    ("parser", _COMPILER + "lexer.ves", "max_depth", "ensures result > 0"),
+    ("lexer", _DIGEST[0], _DIGEST[1], "\n".join(_TOTAL_CONTRACTS[_DIGEST])),
+    ("parser", _MAX_DEPTH[0], _MAX_DEPTH[1], "\n".join(_TOTAL_CONTRACTS[_MAX_DEPTH])),
     ("parser", _COMPILER + "parse_driver.ves", "parse_build", "A successful parse consumes the item stream through EOF."),
     ("name resolution", _COMPILER + "resolve_core.ves", "c_find", "A successful lookup identifies a declaration with the requested name and compatible kind."),
     ("type checking", _COMPILER + "check_driver.ves", "c_check", "Success requires each declaration and function to pass validation."),
@@ -108,6 +164,65 @@ _SUPPORT = [
     ("ChunkSeq", _CLIF + "/src/lib.ves", "set_u64", "requires i < s.len()\nensures Option::Some(s.view()) =~= old(s.view()).updated(i, x) && s.view()[i] == x"),
     ("sort", _SORT + "stable.ves", "write_next", "requires index < dst.len()\nensures Option::Some(dst.view()) =~= old(dst.view()).updated(index, value)\nensures result == wrapping_add(index, 1)"),
 ]
+
+_STABLE_SORT = (_SORT + "stable.ves", "stable_sort")
+_INTRO_SORT = (_SORT + "unstable.ves", "sort")
+_SORT_SUGAR = "packages/vesper-std/sugar/src/lib.ves"
+_SORT_HELPERS = {
+    _STABLE_SORT: [(_STABLE_SORT[0], "RUN", "const")] +
+                  [(_STABLE_SORT[0], name, "fn") for name in ["min_u64", "run_end", "write_next", "merge", "pass", "merge_runs"]] +
+                  [(_INTRO_SORT[0], name, "fn") for name in ["lt", "insertion"]],
+    _INTRO_SORT: [(_INTRO_SORT[0], name, "fn") for name in [
+        "lt", "lt_at", "swap_at", "insertion", "sift", "heapsort", "median3", "partition_at", "quick", "depth_limit",
+    ]],
+}
+
+_PARSE_BUILD = (_COMPILER + "parse_driver.ves", "parse_build")
+
+def _parser_closure(ctx, root, row, blobs):
+    # Preserve declaration offsets in the original driver. The inventory
+    # and packaged verifier both append exactly these source byte ranges.
+    module = _PARSE_BUILD[0]
+    source = bytes(ctx.std.fs.read_to_string(root + "/" + module))
+    spans = [(module, 0, source[:row["start"]]), (module, row["end"], source[row["end"]:])]
+    for path, part in parser_parts(ctx, root):
+        if path != module:
+            spans.append((path, 0, bytes(part)))
+    text = ""
+    ranges = []
+    for path, start, fragment in spans:
+        if not len(fragment):
+            continue
+        if path not in blobs:
+            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+        text += "\n" + utf8(fragment)
+        ranges.extend([path, str(start), str(start + len(fragment))])
+    return text, ranges
+
+def _sort_closure(ctx, root, wasmtime, inventory, key, blobs):
+    # Keep actual callee bodies, including the standard sugar definitions.
+    # This projection excludes tests and unrelated contract comments.
+    for module in [_INTRO_SORT[0]] + ([_STABLE_SORT[0]] if key == _STABLE_SORT else []):
+        contents = ctx.std.fs.read_to_string(root + "/" + module)
+        uses = [line.strip() for line in contents.splitlines() if line.strip().startswith("use ")]
+        expected = ["use @vesper-std/core::iter::all;", "use @vesper-std/sugar::{guard, when, while};"]
+        if module == _STABLE_SORT[0]:
+            expected = ["use self::unstable::{lt, insertion};", "use @vesper-std/core::anvil::test;"] + expected
+        if uses[:len(expected)] != expected or any([not line.startswith("use model ") for line in uses[len(expected):]]):
+            fail("Review helper resolution before projecting sort imports from " + module)
+    ranges = []
+    text = ""
+    for path, symbol, kind in _SORT_HELPERS[key] + [(_SORT_SUGAR, name, "sugar") for name in ["guard", "when", "while"]]:
+        if path not in blobs:
+            blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+        span = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", path, symbol, kind], root)
+        start, _, end = [int(n) for n in span.split()]
+        source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
+        if not (0 <= start and start < end and end <= len(source)):
+            fail("Missing helper " + symbol + " in " + path)
+        text += "\n" + utf8(source[start:end])
+        ranges.extend([path, str(start), str(end)])
+    return text, ranges
 
 def _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan):
     source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
@@ -190,7 +305,7 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
             equality = _VALUE_EQUALITIES.get(key)
             if equality:
                 prior_clauses = [clause.replace(equality, equality.replace("==", "=~=")) for clause in prior_clauses]
-            if clauses != additions + prior_clauses:
+            if clauses != _TOTAL_CONTRACTS.get(key, additions + prior_clauses):
                 fail("Source clauses differ from the scoped corpus obligation for %s in %s" % (name, path))
         if additions:
             row["added_preconditions"] = [c for c in additions if c.startswith("requires ")]
@@ -202,12 +317,18 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
             for clause in row["clauses"]:
                 offsets.extend([clause["start"], clause["end"]])
             context = _PROOF_CONTEXT.get(key, [])
-            if context:
+            if key in _PROOF_CONTEXT:
                 row["context"] = context
                 for dependency in context:
                     if dependency not in blobs:
                         blobs[dependency] = capture(ctx, "git", ["hash-object", "--", dependency], root).strip()
-            proof_args = [str(i) for i in offsets] + (["--context"] + context if context else [])
+            proof_args = [str(i) for i in offsets] + (["--context"] + context if key in _PROOF_CONTEXT else [])
+            if key == _PARSE_BUILD:
+                _, ranges = _parser_closure(ctx, root, row, blobs)
+                proof_args.extend(["--helper-ranges"] + ranges)
+            if key in _SORT_HELPERS:
+                _, ranges = _sort_closure(ctx, root, wasmtime, artifact, key, blobs)
+                proof_args.extend(["--helper-ranges"] + ranges)
             result = bounded_run(
                 ctx, root, work, wasmtime,
                 ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--proof", path] + proof_args,
@@ -220,7 +341,7 @@ def _corpus(ctx, root, work, wasmtime, artifact, scans, evidence):
             outcome = row["outcome"]["proof"]
             row.update(evidence.get(key, {}))
             allowed = ["invalid", "unknown", "refuted"]
-            proof_required = expected.startswith(("requires ", "ensures ")) or key in _VERIFIED_SINCE_V2
+            proof_required = expected.startswith(("requires ", "ensures ")) or key in _VERIFIED_SINCE_V2 or key in _SORT_HELPERS or key == _PARSE_BUILD
             if outcome != "verified" and (proof_required or outcome not in allowed):
                 fail("Unexpected proof outcome for %s in %s: %s" % (name, path, outcome))
         else:
@@ -359,16 +480,30 @@ def _selected_coverage(ctx, root, work, wasmtime, inventory, runtime):
         postconditions = len([c for c in row["clauses"] if c["kind"] in ["ensures", "try_ensures"]])
         status = "missing-postcondition" if row["clauses"] else "missing-contract"
         result = {}
+        signature = ""
+        executable = ""
+        context = ""
         if postconditions:
             start, end = row["start"], row["end"]
             unit = lift_corpus_declaration(source, start, body, end, row["clauses"])
-            if deps:
-                unit += "\n" + utf8(source[:start]) + utf8(source[end:]) + "\n" + "\n".join([ctx.std.fs.read_to_string(root + "/" + dep) for dep in deps])
-            result = run_shipped_contract(ctx, work, wasmtime, runtime, unit, name + ".ves")
+            if (path, name) == _PARSE_BUILD:
+                context, _ = _parser_closure(ctx, root, row, blobs)
+            if (path, name) in _PROOF_CONTEXT:
+                context = "\n" + utf8(source[:start]) + utf8(source[end:]) + "\n" + "\n".join([ctx.std.fs.read_to_string(root + "/" + dep) for dep in deps])
+            if (path, name) in _SORT_HELPERS:
+                context, _ = _sort_closure(ctx, root, wasmtime, inventory, (path, name), blobs)
+            result = run_shipped_contract(ctx, work, wasmtime, runtime, unit + context, name + ".ves")
             status = result["status"]
+            executable = utf8(source[body:end])
+            signature = unit[:len(unit) - len(executable)]
         member = dict(area = area, path = path, function = name, status = status, postconditions = postconditions)
+        member.update(coverage_mutation(ctx, work, wasmtime, runtime, path, name, signature, executable, context, status))
         if "receipt_queries" in result:
             member["receipt_queries"] = result["receipt_queries"]
+        for kind in GOAL_KINDS:
+            field = kind + "_goals"
+            if field in result:
+                member[field] = result[field]
         members.append(member)
     return dict(members = members, source_blobs = blobs, summary = coverage_summary(members))
 
@@ -385,29 +520,53 @@ def _measure_coverage(ctx: TaskContext) -> int:
     _, compiled, args = _build_inventory(ctx, root, work, wasmtime, compiler)
     inputs = {name: capture(ctx, "git", ["hash-object", "--no-filters", "--", path], root).strip() for name, path in [("stage2", compiler), ("cli", cli)]}
     exporter = work + "/export.wasm"
-    check(ctx, aspect, args + [compiler, "packages/vesper-verify-source/kernel-audit", exporter], root)
+    check(ctx, aspect, args + [compiler, _AUDIT_PACKAGE, exporter], root)
     cached_exporter = work + "/export.cwasm"
     check(ctx, wasmtime, ["compile", exporter, "-o", cached_exporter], root)
+    counter = work + "/goal-count.wasm"
+    check(ctx, aspect, args + [compiler, _AUDIT_PACKAGE, counter, "goal_count"], root)
+    cached_counter = work + "/goal-count.cwasm"
+    check(ctx, wasmtime, ["compile", counter, "-o", cached_counter], root)
+    for source, body, mutation, expected in _GOAL_COUNT_CONTROLS:
+        for candidate in [source, source.replace(body, mutation)]:
+            if count_goals(ctx, work, wasmtime, cached_counter, candidate) != expected:
+                fail("Goal counter did not enumerate the expected goals: " + str(expected))
+    inputs["goal_counter"] = capture(ctx, "git", ["hash-object", "--no-filters", "--", counter], root).strip()
     ctx.std.fs.write(work + "/component.txt", "")
     ctx.std.fs.write(work + "/pins.txt", "")
     if not cli.endswith(".cwasm"):
         precompiled = work + "/cli.cwasm"
         check(ctx, wasmtime, ["compile", cli, "-o", precompiled], root)
         cli = precompiled
-    runtime = struct(cli = cli, root = root, exporter = cached_exporter, checker = build_receipt_checker(ctx, root, work))
+    runtime = struct(cli = cli, root = root, exporter = cached_exporter, counter = cached_counter,
+                     checker = build_receipt_checker(ctx, root, work))
     selected = _selected_coverage(ctx, root, work, wasmtime, compiled, runtime)
     expansion = expanded_coverage(ctx, root, work, wasmtime, compiled, runtime)
+    members = selected["members"] + expansion["members"]
+    summary = coverage_summary(members)
+    populations = {name: [] for name in _POPULATIONS.values()}
+    for member in members:
+        path = member["path"]
+        package = path.split("/")[1]
+        if package not in _POPULATIONS:
+            fail("Unclassified coverage population: " + path)
+        populations[_POPULATIONS[package]].append(member)
     ctx.std.io.stdout.write(json.encode(dict(
         schema = "vesper.shipped-verifier-coverage/1", artifacts = inputs,
         selected = selected, expansion = expansion,
-        summary = coverage_summary(selected["members"] + expansion["members"]),
+        summary = summary,
+        populations = {name: coverage_summary(rows) for name, rows in populations.items()},
     )) + "\n")
+    if (100 * summary["verified"] <= _COVERAGE_PERCENT * summary["selected"] or
+        100 * summary["postconditions_in_verified_functions"] <= _COVERAGE_PERCENT * summary["postconditions"]):
+        ctx.std.io.stderr.write("Certified coverage must exceed %d%% for both functions and written postconditions.\n" % _COVERAGE_PERCENT)
+        return 1
     return 0
 
 measure_verifier_coverage = task(
     kind = "measure-verifier-coverage",
     group = ["ci"],
-    summary = "Measure whole-function coverage with the packaged verify command",
+    summary = "Measure and enforce production coverage with the packaged verify command",
     implementation = _measure_coverage,
     args = {"tool_args": args.trailing_var_args(description = "Optional Stage 2 compiler and packaged CLI paths (.wasm or .cwasm).")},
 )

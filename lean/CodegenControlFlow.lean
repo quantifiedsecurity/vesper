@@ -16,15 +16,21 @@ open Vesper.VerifiedCodegen
 inductive Control | fall | jump (label : Nat) | halt
   deriving DecidableEq
 
+def blockInstruction (instruction : M) (rest : Mach → Res (Control × Mach))
+    (m : Mach) : Res (Control × Mach) :=
+  match instruction with
+  | .jmp label => .ok (.jump label, m)
+  | .bz label => if m.reg .r0 = 0 then .ok (.jump label, m) else rest m
+  | .leave => .ok (.halt, m)
+  | .call _ | .enter _ => .abort .fault
+  | data => (Mach.step data m).bind rest
+
 /-- Execute a selected block up to its first control transfer or abort. -/
-def runBlock : List M → Mach → Res (Control × Mach)
-  | [], m => .ok (.fall, m)
-  | .jmp label :: _, m => .ok (.jump label, m)
-  | .bz label :: rest, m =>
-      if m.reg .r0 = 0 then .ok (.jump label, m) else runBlock rest m
-  | .leave :: _, m => .ok (.halt, m)
-  | .call _ :: _, _ | .enter _ :: _, _ => .abort .fault
-  | instruction :: rest, m => (Mach.step instruction m).bind (runBlock rest)
+def runBlock (code : List M) : Mach → Res (Control × Mach) :=
+  code.foldr blockInstruction (fun m => .ok (.fall, m))
+
+@[simp] theorem runBlock_cons (instruction : M) (rest : List M) (m : Mach) :
+    runBlock (instruction :: rest) m = blockInstruction instruction (runBlock rest) m := rfl
 
 def DataInstruction : M → Prop
   | .jmp _ | .bz _ | .leave | .call _ | .enter _ => False
@@ -42,7 +48,7 @@ theorem runBlock_data (code : List M) (m : Mach)
     have restRun (next : Mach) := ih next tail
     cases instruction <;> simp only [DataInstruction] at head
     all_goals try contradiction
-    all_goals simp only [runBlock, run]
+    all_goals simp only [runBlock_cons, blockInstruction, run]
     all_goals cases h : Mach.step _ m <;> simp [Res.bind, restRun]
 
 theorem selected_data_instructions (row : Lir) (data : DataRow row) :
@@ -132,14 +138,14 @@ theorem row_simulates (labels : Labels) (pc : Nat) (row : Lir)
         simp only [enc, W]; omega
       have mem := related (.slot slot)
       by_cases condition : s (.slot slot) = 0
-      · simpa [sourceRow, targetRow, select, runBlock, Mach.step, Res.bind,
+      · simpa [sourceRow, targetRow, select, runBlock, blockInstruction, Mach.step, Res.bind,
           setReg, mem, zero, condition, finish, enc] using
           jump_related labels label s (setReg m .r0 (m.mem (.slot slot))) related
-      · simp [sourceRow, targetRow, select, runBlock, Mach.step, Res.bind,
+      · simp [sourceRow, targetRow, select, runBlock, blockInstruction, Mach.step, Res.bind,
           setReg, mem, zero, condition, finish, Related]
         exact related
     | jump label => exact jump_related labels label s m related
-    | label label => simpa [sourceRow, targetRow, select, runBlock, Mach.step,
+    | label label => simpa [sourceRow, targetRow, select, runBlock, blockInstruction, Mach.step,
         Res.bind, finish, Related] using related
     | ret => exact related
     | call label => exact False.elim supported
@@ -179,21 +185,24 @@ theorem step_simulates (program : Program) (condition : Nat → Store → Prop)
       row_simulates program.labels pc instruction s m supported operands related
 
 /-- Fuel limits observations; exhaustion returns the residual state, not an abort. -/
-def runSource : Nat → Program → Nat → Store → Outcome Store
-  | 0, _, pc, s => .next pc s
-  | fuel + 1, program, pc, s =>
-      match sourceStep program pc s with
-      | .next next state => runSource fuel program next state
+def runSteps (step : Nat → α → Outcome α) (fuel : Nat) : Nat → α → Outcome α :=
+  Nat.rec (motive := fun _ => Nat → α → Outcome α)
+    Outcome.next (fun _ smaller pc current => match step pc current with
+      | .next next state => smaller next state
       | .halt state => .halt state
-      | .abort failure => .abort failure
+      | .abort failure => .abort failure) fuel
 
-def runTarget : Nat → Program → Nat → Mach → Outcome Mach
-  | 0, _, pc, m => .next pc m
-  | fuel + 1, program, pc, m =>
-      match targetStep program pc m with
-      | .next next state => runTarget fuel program next state
+@[simp] theorem runSteps_zero (step : Nat → α → Outcome α) (pc : Nat) (state : α) :
+    runSteps step 0 pc state = .next pc state := rfl
+
+@[simp] theorem runSteps_succ (step : Nat → α → Outcome α) (fuel pc : Nat) (state : α) :
+    runSteps step (fuel + 1) pc state = (match step pc state with
+      | .next next state => runSteps step fuel next state
       | .halt state => .halt state
-      | .abort failure => .abort failure
+      | .abort failure => .abort failure) := rfl
+
+def runSource (fuel : Nat) (program : Program) := runSteps (sourceStep program) fuel
+def runTarget (fuel : Nat) (program : Program) := runSteps (targetStep program) fuel
 
 /-- Every finite execution prefix agrees, including terminal outcomes. -/
 theorem prefixes_simulate (program : Program) (condition : Nat → Store → Prop)
@@ -204,7 +213,7 @@ theorem prefixes_simulate (program : Program) (condition : Nat → Store → Pro
   | zero => exact ⟨rfl, related⟩
   | succ fuel ih =>
     have sim := step_simulates program condition invariant pc s m holds related
-    simp only [runSource, runTarget]
+    simp only [runSource, runTarget, runSteps_succ]
     cases hs : sourceStep program pc s with
     | next next state =>
       cases ht : targetStep program pc m with
@@ -292,7 +301,7 @@ theorem source_prefix_has_no_fault (program : Program) (condition : Nat → Stor
   induction fuel generalizing pc s with
   | zero => simp [runSource]
   | succ fuel ih =>
-    simp only [runSource]
+    simp only [runSource, runSteps_succ]
     cases step : sourceStep program pc s with
     | next next state => exact ih next state (invariant.preserved pc s next state holds step)
     | halt state => simp
@@ -348,8 +357,211 @@ theorem branch_range_required :
     Rel s m ∧ ¬ Related
       (sourceRow (fun _ => some 5) 0 (.branchZero 0 0) s)
       (targetRow (fun _ => some 5) 0 (.branchZero 0 0) m) := by
-  simp [Rel, sourceRow, targetRow, select, runBlock, Mach.step, Res.bind,
+  simp [Rel, sourceRow, targetRow, select, runBlock, blockInstruction, Mach.step, Res.bind,
     finish, jump, Related, setReg, enc, W]
+
+namespace Calls
+
+/-- Frame words are separate from shared heap words. Fresh local and outgoing
+words are unconstrained at entry. Inputs and the heap retain their values. -/
+def enterFrame (scratch memory : Loc → Int) : Loc → Int
+  | .inn index => memory (.inn index)
+  | .heap index => memory (.heap index)
+  | location => scratch location
+
+/-- The callee sees the caller's outgoing area as its incoming area. -/
+def callInput (scratch caller : Loc → Int) : Loc → Int
+  | .inn index => caller (.out index)
+  | .heap index => caller (.heap index)
+  | location => scratch location
+
+/-- A return copies the callee's incoming area back to the caller's
+outgoing area. The heap always comes from the callee's final state. -/
+def returnOutput (caller callee : Loc → Int) : Loc → Int
+  | .out index => callee (.inn index)
+  | .heap index => callee (.heap index)
+  | location => caller location
+
+theorem enter_related (related : Rel source target)
+    (scratch : ∀ location, targetScratch location = enc (sourceScratch location)) :
+    Rel (enterFrame sourceScratch source) { target with mem := enterFrame targetScratch target.mem } := by
+  intro location
+  cases location <;> first | exact scratch _ | exact related _
+
+theorem call_input_related (related : Rel source target)
+    (scratch : ∀ location, targetScratch location = enc (sourceScratch location)) :
+    Rel (callInput sourceScratch source) { target with mem := callInput targetScratch target.mem } := by
+  intro location
+  cases location <;> first | exact scratch _ | exact related _
+
+theorem return_output_related (caller : Rel sourceCaller targetCaller)
+    (callee : Rel sourceCallee targetCallee) :
+    Rel (returnOutput sourceCaller sourceCallee)
+      { targetCallee with mem := returnOutput targetCaller.mem targetCallee.mem } := by
+  intro location
+  cases location <;> first | exact caller _ | exact callee _
+
+structure Frame (α : Type) where
+  continuation : Nat
+  caller : α
+
+def resumeSource (frame : Frame Store) : Outcome Store → Outcome Store
+  | .halt callee => .next frame.continuation (returnOutput frame.caller callee)
+  | .abort failure => .abort failure
+  | .next pc callee => .next pc callee
+
+def resumeTarget (frame : Frame Mach) : Outcome Mach → Outcome Mach
+  | .halt callee =>
+    .next frame.continuation { callee with mem := returnOutput frame.caller.mem callee.mem }
+  | .abort failure => .abort failure
+  | .next pc callee => .next pc callee
+
+theorem resume_related {source : Frame Store} {target : Frame Mach}
+    (samePc : source.continuation = target.continuation)
+    (callers : Rel source.caller target.caller) (callees : Related sourceOutcome targetOutcome) :
+    Related (resumeSource source sourceOutcome) (resumeTarget target targetOutcome) := by
+  cases sourceOutcome <;> cases targetOutcome <;> simp_all [Related, resumeSource, resumeTarget,
+    return_output_related]
+
+theorem abort_never_resumes (frame : Frame Store) (failure : Failure) :
+    resumeSource frame (.abort failure) = .abort failure := rfl
+
+/-- The call stack is explicit. Terminal failure discards the pending continuation. -/
+def advanceFrame (resume : Frame α → Outcome α → Outcome α)
+    (frames : List (Frame α)) (outcome : Outcome α) : Outcome α × List (Frame α) :=
+  match outcome, frames with
+  | .halt state, frame :: rest => (resume frame (.halt state), rest)
+  | .abort failure, _ => (.abort failure, [])
+  | result, stack => (result, stack)
+
+def FrameRelated (source : Frame Store) (target : Frame Mach) : Prop :=
+  source.continuation = target.continuation ∧ Rel source.caller target.caller
+
+inductive FramesRelated : List (Frame Store) → List (Frame Mach) → Prop
+  | nil : FramesRelated [] []
+  | cons : FrameRelated source target → FramesRelated sources targets →
+      FramesRelated (source :: sources) (target :: targets)
+
+def StackRelated (source : Outcome Store × List (Frame Store))
+    (target : Outcome Mach × List (Frame Mach)) : Prop :=
+  Related source.1 target.1 ∧ FramesRelated source.2 target.2
+
+theorem advance_frame_related (related : Related source target)
+    (frames : FramesRelated sourceFrames targetFrames) :
+    StackRelated (advanceFrame resumeSource sourceFrames source)
+      (advanceFrame resumeTarget targetFrames target) := by
+  cases source <;> cases target <;> simp only [Related] at related
+  all_goals try contradiction
+  all_goals cases frames
+  all_goals simp_all [advanceFrame, StackRelated, Related, FrameRelated,
+    resumeSource, resumeTarget, return_output_related, FramesRelated.nil]
+  exact FramesRelated.cons (by assumption) (by assumption)
+
+def callJump (labels : Labels) (label pc : Nat) (caller callee : α)
+    (frames : List (Frame α)) : Outcome α × List (Frame α) :=
+  match labels label with
+  | some entry => (.next entry callee, ⟨pc + 1, caller⟩ :: frames)
+  | none => (.abort .unreachable, [])
+
+def sourceFrameRow (labels : Labels) (pc : Nat) (row : Lir) (scratch memory : Store)
+    (frames : List (Frame Store)) : Outcome Store × List (Frame Store) :=
+  match row with
+  | .enter _ => (.next (pc + 1) (enterFrame scratch memory), frames)
+  | .call label => callJump labels label pc memory (callInput scratch memory) frames
+  | _ => advanceFrame resumeSource frames (sourceRow labels pc row memory)
+
+def targetFrameCode (labels : Labels) (pc : Nat) (code : List M) (scratch : Store) (machine : Mach)
+    (frames : List (Frame Mach)) : Outcome Mach × List (Frame Mach) :=
+  match code with
+  | [.enter _] => (.next (pc + 1) { machine with mem := enterFrame scratch machine.mem }, frames)
+  | [.call label] =>
+    callJump labels label pc machine { machine with mem := callInput scratch machine.mem } frames
+  | code => advanceFrame resumeTarget frames (finish labels pc (runBlock code machine))
+
+def targetFrameRow (labels : Labels) (pc : Nat) (row : Lir) (scratch : Store) (machine : Mach)
+    (frames : List (Frame Mach)) : Outcome Mach × List (Frame Mach) :=
+  targetFrameCode labels pc (select row) scratch machine frames
+
+theorem frame_call_simulates (related : Rel source target) (frames : FramesRelated sources targets)
+    (scratch : ∀ location, targetScratch location = enc (sourceScratch location)) :
+    StackRelated (sourceFrameRow labels pc (.call label) sourceScratch source sources)
+      (targetFrameRow labels pc (.call label) targetScratch target targets) := by
+  simp only [sourceFrameRow, targetFrameRow, targetFrameCode, select, callJump]
+  cases labels label <;> simp only [StackRelated, Related, true_and]
+  · exact FramesRelated.nil
+  · exact ⟨call_input_related related scratch, FramesRelated.cons ⟨rfl, related⟩ frames⟩
+
+theorem frame_enter_simulates (related : Rel source target) (frames : FramesRelated sources targets)
+    (scratch : ∀ location, targetScratch location = enc (sourceScratch location)) :
+    StackRelated (sourceFrameRow labels pc (.enter words) sourceScratch source sources)
+      (targetFrameRow labels pc (.enter words) targetScratch target targets) :=
+  ⟨⟨rfl, enter_related related scratch⟩, frames⟩
+
+theorem frame_return_simulates (related : Rel source target) (frames : FramesRelated sources targets) :
+    StackRelated (sourceFrameRow labels pc .ret sourceScratch source sources)
+      (targetFrameRow labels pc .ret targetScratch target targets) :=
+  advance_frame_related (source := .halt source) (target := .halt target) related frames
+
+private theorem frame_code_data (code : List M)
+    (data : ∀ instruction ∈ code, DataInstruction instruction) :
+    targetFrameCode labels pc code scratch machine frames =
+      advanceFrame resumeTarget frames (finish labels pc (runBlock code machine)) := by
+  cases code with
+  | nil => rfl
+  | cons instruction tail =>
+    have head := data instruction (by simp)
+    cases instruction <;> simp only [DataInstruction] at head
+    all_goals first | contradiction | rfl
+
+theorem frame_row_simulates (row : Lir) (frames : FramesRelated sources targets)
+    (related : Rel source target) (typed : Operands row source)
+    (allowed : row ≠ .trap .fault)
+    (scratch : ∀ location, targetScratch location = enc (sourceScratch location)) :
+    StackRelated (sourceFrameRow labels pc row sourceScratch source sources)
+      (targetFrameRow labels pc row targetScratch target targets) := by
+  by_cases data : DataRow row
+  · have sourceData : sourceFrameRow labels pc row sourceScratch source sources =
+        advanceFrame resumeSource sources (sourceRow labels pc row source) := by
+      cases row <;> simp_all only [DataRow, sourceFrameRow]
+    have supported : Supported row := by cases row <;> simp_all [DataRow, Supported]
+    rw [sourceData, targetFrameRow, frame_code_data _ (selected_data_instructions row data)]
+    exact advance_frame_related (row_simulates labels pc row source target supported typed related) frames
+  · cases row <;> simp only [DataRow] at data
+    all_goals try contradiction
+    case call => exact frame_call_simulates related frames scratch
+    case enter => exact frame_enter_simulates related frames scratch
+    case ret => exact frame_return_simulates related frames
+    all_goals
+      exact advance_frame_related
+        (row_simulates labels pc _ source target (by trivial) typed related) frames
+
+def sourceFrameStep (program : Program) (pc : Nat) (scratch memory : Store)
+    (frames : List (Frame Store)) : Outcome Store × List (Frame Store) :=
+  match program.rows pc with
+  | some row => sourceFrameRow program.labels pc row scratch memory frames
+  | none => (.abort .unreachable, [])
+
+def targetFrameStep (program : Program) (pc : Nat) (scratch : Store) (machine : Mach)
+    (frames : List (Frame Mach)) : Outcome Mach × List (Frame Mach) :=
+  match program.rows pc with
+  | some row => targetFrameRow program.labels pc row scratch machine frames
+  | none => (.abort .unreachable, [])
+
+theorem frame_step_simulates (program : Program) (pc : Nat)
+    (premise : ∀ row, program.rows pc = some row → Operands row source ∧ row ≠ .trap .fault)
+    (frames : FramesRelated sources targets) (related : Rel source target)
+    (scratch : ∀ location, targetScratch location = enc (sourceScratch location)) :
+    StackRelated (sourceFrameStep program pc sourceScratch source sources)
+      (targetFrameStep program pc targetScratch target targets) := by
+  cases found : program.rows pc with
+  | none =>
+    simp [sourceFrameStep, targetFrameStep, found, StackRelated, Related, FramesRelated.nil]
+  | some row =>
+    obtain ⟨typed, allowed⟩ := premise row found
+    simpa only [sourceFrameStep, targetFrameStep, found] using
+      frame_row_simulates row frames related typed allowed scratch
+
+end Calls
 
 end Vesper.CodegenControlFlow
 
@@ -371,3 +583,12 @@ end Vesper.CodegenControlFlow
 #print axioms Vesper.CodegenControlFlow.loop_prefix
 #print axioms Vesper.CodegenControlFlow.loop_diverges
 #print axioms Vesper.CodegenControlFlow.branch_range_required
+#print axioms Vesper.CodegenControlFlow.Calls.enter_related
+#print axioms Vesper.CodegenControlFlow.Calls.call_input_related
+#print axioms Vesper.CodegenControlFlow.Calls.return_output_related
+#print axioms Vesper.CodegenControlFlow.Calls.resume_related
+#print axioms Vesper.CodegenControlFlow.Calls.frame_call_simulates
+#print axioms Vesper.CodegenControlFlow.Calls.frame_enter_simulates
+#print axioms Vesper.CodegenControlFlow.Calls.frame_return_simulates
+#print axioms Vesper.CodegenControlFlow.Calls.frame_row_simulates
+#print axioms Vesper.CodegenControlFlow.Calls.frame_step_simulates

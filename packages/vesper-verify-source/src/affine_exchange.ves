@@ -1,0 +1,256 @@
+// A generic ChunkSeq exchange consumes the new payload and returns the
+// old one. Option snapshots distinguish a missing slot from every payload,
+// including NaN and values with no runtime equality operation.
+use self::boolean_contract::{
+    Parser, Report, kind, erase_span, spells, take_word, unlocated, words, ordinary_module
+};
+use self::generic_slice_write::{ident, same};
+use self::pact_contract::symbol;
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, INVALID, UNKNOWN, VERIFIED};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_upper, k_eof};
+use @vesper/front::util::w32;
+
+pub const MUTABLE_GET: Str = "try_get_mut";
+const REPLACE: Str = "replace";
+const OLD: Str = "old";
+const POST: Str = "ensures";
+const NONE: Str = "Option :: None";
+
+copy struct Exchange {
+    owner: u32,
+    index: u32,
+    input: u32
+}
+copy enum Law {
+    ReturnedSnapshot,
+    OccupiedSlot,
+    MissingSlot
+}
+copy struct Clause {
+    law: Law,
+    start: u64,
+    end: u64
+}
+
+fn argument(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    if spells(in p, in src, in REPLACE) || spells(in p, in src, in OLD) {
+        return Option::None;
+    }
+    ident(inout p, in src)
+}
+fn signature(inout p: Parser, in src: Slice[u8], in name: Str, all: bool) -> Option[Exchange] {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let function = argument(inout p, in src)?;
+    if !take_word(inout p, in src, in "[")
+        || spells(in p, in src, in "Option")
+        || spells(in p, in src, in "ChunkSeq")
+    {
+        return Option::None;
+    }
+    let ty = symbol(inout p, k_upper())?;
+    if !words(inout p, in src, in ": mod affine ] ( inout") {
+        return Option::None;
+    }
+    let owner = argument(inout p, in src)?;
+    if !words(inout p, in src, in ": ChunkSeq [")
+        || symbol(inout p, k_upper()) != Option::Some(ty)
+        || !words(inout p, in src, in "] ,")
+    {
+        return Option::None;
+    }
+    let index = argument(inout p, in src)?;
+    if !words(inout p, in src, in ": u64 , sink") {
+        return Option::None;
+    }
+    let input = argument(inout p, in src)?;
+    if owner == index
+        || owner == input
+        || index == input
+        || !take_word(inout p, in src, in ":")
+        || symbol(inout p, k_upper()) != Option::Some(ty)
+        || !words(inout p, in src, in ") -> Option [")
+        || symbol(inout p, k_upper()) != Option::Some(ty)
+        || !take_word(inout p, in src, in "]")
+    {
+        return Option::None;
+    }
+    Option::Some(Exchange { owner: owner, index: index, input: input })
+}
+
+fn post(inout p: Parser, in src: Slice[u8], x: Exchange) -> Option[Law] {
+    if take_word(inout p, in src, in "result") {
+        if words(inout p, in src, in "= ~ = old (")
+            && same(inout p, in src, x.owner)
+            && words(inout p, in src, in ". try_get (")
+            && same(inout p, in src, x.index)
+            && words(inout p, in src, in ") )")
+        {
+            return Option::Some(Law::ReturnedSnapshot);
+        }
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "(") || !same(inout p, in src, x.index) {
+        return Option::None;
+    }
+    let occupied = take_word(inout p, in src, in "<");
+    if (!occupied && !take_word(inout p, in src, in ">="))
+        || !words(inout p, in src, in "old (")
+        || !same(inout p, in src, x.owner)
+        || !words(inout p, in src, in ". len ( ) ) ) == >")
+        || (occupied && !words(inout p, in src, in "Option :: Some ("))
+        || !same(inout p, in src, x.owner)
+        || !words(inout p, in src, in ". view ( )")
+        || (occupied && !take_word(inout p, in src, in ")"))
+        || !words(inout p, in src, in "= ~ = old (")
+        || !same(inout p, in src, x.owner)
+        || !words(inout p, in src, in ". view ( ) )")
+    {
+        return Option::None;
+    }
+    if !occupied {
+        return Option::Some(Law::MissingSlot);
+    }
+    if words(inout p, in src, in ". updated (")
+        && same(inout p, in src, x.index)
+        && words(inout p, in src, in ", old (")
+        && same(inout p, in src, x.input)
+        && words(inout p, in src, in ") )")
+    {
+        return Option::Some(Law::OccupiedSlot);
+    }
+    Option::None
+}
+
+// A successful borrow identifies the very same cell at which the write
+// occurs. If the arm simply returns None the array remains untouched.
+fn borrow_effect(inout p: Parser, in src: Slice[u8], x: Exchange) -> Option[bool] {
+    if !words(inout p, in src, in "{ match")
+        || !same(inout p, in src, x.owner)
+        || !words(inout p, in src, in ". try_get_mut (")
+        || !same(inout p, in src, x.index)
+        || !words(inout p, in src, in ") { Option :: Some (")
+    {
+        return Option::None;
+    }
+    let slot = argument(inout p, in src)?;
+    if slot == x.owner
+        || slot == x.index
+        || slot == x.input
+        || !words(inout p, in src, in ") => Option ::")
+    {
+        return Option::None;
+    }
+    let writes = take_word(inout p, in src, in "Some");
+    if writes {
+        if !words(inout p, in src, in "( replace ( inout")
+            || !same(inout p, in src, slot)
+            || !words(inout p, in src, in ", sink")
+            || !same(inout p, in src, x.input)
+            || !words(inout p, in src, in ") )")
+        {
+            return Option::None;
+        }
+    } else if !take_word(inout p, in src, in "None") {
+        return Option::None;
+    }
+    if !words(inout p, in src, in ", Option :: None =>")
+        || !words(inout p, in src, in NONE)
+        || !words(inout p, in src, in ", } }")
+        || kind(in p) != k_eof()
+    {
+        return Option::None;
+    }
+    Option::Some(writes)
+}
+
+fn obligation(law: Law, writes: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let inside = atom(inout f)?;
+    let selected = atom(inout f)?;
+    let old_slot = atom(inout f)?;
+    let old_probe = atom(inout f)?;
+    let incoming = atom(inout f)?;
+    let missing = atom(inout f)?;
+    let always = assume(inout f, inside, inside)?;
+    let hit = assertion(inout f, inside, selected)?;
+    let probe = if writes {
+        branch(inout f, hit, incoming, old_probe)?
+    } else {
+        old_probe
+    };
+    let returned = if writes {
+        branch(inout f, inside, old_slot, missing)?
+    } else {
+        missing
+    };
+    let (pre, actual, expected) = match law {
+        Law::ReturnedSnapshot => (always, returned, branch(inout f, inside, old_slot, missing)?),
+        Law::OccupiedSlot => (inside, probe, branch(inout f, selected, incoming, old_probe)?),
+        Law::MissingSlot => {
+            let frozen = branch(inout f, inside, old_probe, probe)?;
+            (always, frozen, old_probe)
+        },
+    };
+    let forward = assume(inout f, actual, expected)?;
+    let backward = assume(inout f, expected, actual)?;
+    let equal = assertion(inout f, forward, backward)?;
+    Option::Some(check_with_receipts(in f.tags, in f.a, in f.b, pre, equal, budget, inout receipts))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let x = signature(inout p, in src, in name, all)?;
+    let start = w32(in p.tokens.start, p.pos);
+    let mut goals = ChunkSeq::new[Clause]();
+    while spells(in p, in src, in POST) {
+        let begin = w32(in p.tokens.start, p.pos);
+        take_word(inout p, in src, in POST);
+        let law = post(inout p, in src, x)?;
+        goals.push(Clause { law: law, start: begin, end: p.last_end });
+    }
+    if goals.len() == 0 {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let writes = borrow_effect(inout p, in src, x)?;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if !ordinary_module(in executable.as_str()) || !checked_collects_clean(in executable.as_str()) {
+        return Option::Some(unlocated(INVALID));
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(goals.len());
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    for goal in goals {
+        let status = obligation(goal.law, writes, budget, inout receipts).unwrap_or(INVALID);
+        if status != VERIFIED {
+            return Option::Some(Report { status: status, start: goal.start, end: goal.end });
+        }
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

@@ -91,30 +91,67 @@ def check_wire_differential(ctx, root, work, compiler, lean, env, manifest, data
             accepted += 1
     ctx.std.io.stdout.write("Binary receipt differential: %s inputs, %s accepted, %s rejected, 0 discrepancies\n" % (len(cases), accepted, len(cases)-accepted))
 
-BOUNDS_SOURCE = "packages/vesper-coma/src/receipt_bounds.ves"
+RECEIPT_SOURCES = [
+    "packages/vesper-coma/src/receipt_bounds.ves",
+    "packages/vesper-cert/src/rup_occurrence.ves",
+    "packages/vesper-cert/src/varint_digit.ves",
+    "packages/vesper-cert/src/varint_overflow.ves",
+    "packages/vesper-cert/src/clause_id.ves",
+    "packages/vesper-cert/src/lrat_signed.ves",
+    "packages/vesper-cert/src/model_lookup.ves",
+]
 BOUNDS_MODEL = "ExtractedReceiptBounds"
 _BOUNDS_PROOF = "lean/KernelSourceBounds.lean"
+_RUP_DRIVER_PROOF = "lean/KernelRupDriver.lean"
+
+def receipt_source(ctx, root, work):
+    # Emit the standalone production helpers together to share the Lean prelude.
+    path = work + "/receipt_helpers.ves"
+    ctx.std.fs.write(path, "\n".join([ctx.std.fs.read_to_string(root + "/" + name) for name in RECEIPT_SOURCES]))
+    return path
 
 def _extract_bounds(ctx, root, work, vesper, lean, source):
     emitted = work + "/" + BOUNDS_MODEL + ".lean"
-    check(ctx, vesper, ["emit", source, "--emit", "lean", "-o", emitted], root)
+    if vesper.endswith(".cwasm"):
+        directory, _, name = source.rpartition("/")
+        runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+        output = capture(ctx, runtime, [
+            "run", "--allow-precompiled", "--dir", directory + "::.",
+            "--argv0", "vesper", vesper, "emit", name, "--emit", "lean",
+        ], root)
+        ctx.std.fs.write(emitted, output)
+    else:
+        check(ctx, vesper, ["emit", source, "--emit", "lean", "-o", emitted], root)
     check(ctx, lean, ["-o", BOUNDS_MODEL + ".olean", BOUNDS_MODEL + ".lean"], work)
 
 def check_source_bounds(ctx, root, work, lean):
     # The proof imports the actual emitted CFG rather than a hand-written body.
     vesper = ctx.std.env.var("VESPER_BIN") or executable(ctx, root, VESPER)
     env = {"LEAN_PATH": work}
-    _extract_bounds(ctx, root, work, vesper, lean, root + "/" + BOUNDS_SOURCE)
-    check(ctx, lean, ["-DwarningAsError=true", _BOUNDS_PROOF], root, env)
-    guard = "size > wrapping_sub(length, payload)"
-    source = ctx.std.fs.read_to_string(root + "/" + BOUNDS_SOURCE)
-    if source.count(guard) != 1:
-        fail("Payload-boundary mutation did not identify a unique guard")
-    changed = work + "/bounds-mutation.ves"
-    ctx.std.fs.write(changed, source.replace(guard, "size >= wrapping_sub(length, payload)"))
-    mutant_dir = work + "/bounds-mutation"
-    ctx.std.fs.create_dir_all(mutant_dir)
-    _extract_bounds(ctx, root, mutant_dir, vesper, lean, changed)
-    result = command(ctx, lean, ["-DwarningAsError=true", _BOUNDS_PROOF], root, {"LEAN_PATH": mutant_dir}).stdout("piped").stderr("piped").spawn().wait_with_output()
-    if result.status.code != 1 or "unsolved goals" not in str(result.stdout):
-        fail("The extracted exact-end mutant must invalidate the production framing theorem")
+    path = receipt_source(ctx, root, work)
+    _extract_bounds(ctx, root, work, vesper, lean, path)
+    check(ctx, lean, ["-DwarningAsError=true", "-R", "lean", "-o", work + "/KernelSourceBounds.olean", _BOUNDS_PROOF], root, env)
+    # Recheck the complete fast-path model and its concrete byte controls
+    # against precisely the helpers emitted for this run.
+    check(ctx, lean, ["-DwarningAsError=true", _RUP_DRIVER_PROOF], root, env)
+    source = ctx.std.fs.read_to_string(path)
+    for name, guard, replacement, expected in [
+        ("exact-end", "size > wrapping_sub(length, payload)", "size >= wrapping_sub(length, payload)", "unsolved goals"),
+        ("competing-unit", "        falsified || !competing", "        falsified || competing", "rup_occurrence_allowed false false"),
+        ("magnitude", "encoded >>% 1", "encoded >>% 2", "signed_magnitude n"),
+        ("varint-overflow", "retained_bits = 57u64", "retained_bits = 58u64", "varint_overflow_bits high"),
+        ("varint-digit", "payload_mask = 127u64", "payload_mask = 63u64", "append_varint_digit high byte"),
+    ]:
+        if source.count(guard) != 1:
+            fail(name + " mutation did not identify a unique helper")
+        changed = work + "/" + name + ".ves"
+        ctx.std.fs.write(changed, source.replace(guard, replacement))
+        mutant_dir = work + "/" + name
+        ctx.std.fs.create_dir_all(mutant_dir)
+        _extract_bounds(ctx, root, mutant_dir, vesper, lean, changed)
+        separator = ";" if ctx.std.env.os() == "windows" else ":"
+        paths = {"LEAN_PATH": mutant_dir + separator + work}
+        result = command(ctx, lean, ["-DwarningAsError=true", _BOUNDS_PROOF], root, paths).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if result.status.code != 1 or expected not in str(result.stdout):
+            fail("The extracted " + name + " mutant must invalidate the corresponding production theorem")
+        ctx.std.io.stdout.write("Rejected extracted receipt mutation " + name + "\n")

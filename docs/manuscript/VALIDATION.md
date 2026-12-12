@@ -2,6 +2,257 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Section 19.7 and Appendix B.7 publication
+
+The rebuilt PDF has 302 pages, 375 bookmarks, 775 links and eight embedded
+font subsets. QPDF found no syntax or stream encoding errors. Typst
+reported 206 code blocks, including 43 Lean listings. The new Section 19.7
+listing cites the fresh-spelling theorem in `SugarFoldAndClippySafety`.
+The Tempest history listings now cite `TempestHistory`.
+
+Both `aspect manuscript test` and `aspect manuscript verify` passed on
+this edition. The verifier confirmed preservation of all 206 code blocks,
+audited 41 cited Lean modules and 85 matrix theorems, and reported no
+layout errors.
+
+## Earlier Appendix A correspondence and publication
+
+Both `aspect manuscript test` and `aspect manuscript verify` passed on
+the expanded matrix. The 294-page PDF has eight parts, 44 chapters,
+Appendices A and B, 367 bookmarks, 752 links and eight embedded font
+subsets. All 202 code blocks survived PDF extraction. The layout check
+reported no errors.
+
+The 42 rendered Lean blocks in that edition matched the source fences. Forty cite 39
+distinct modules, and two explain the proposed prelude and extraction
+output in Chapter 9. There are no illustrative module citations. Appendix
+A.1 adds `MetatheoryUnified` and `MetatheoryOpen` to the audit. Lean
+4.35.0 compiled 55 modules including dependencies. Kernel replay covered
+the 41 cited modules and all 85 distinct matrix theorems. Interpretation
+of the proofs and their assumptions remains subject to owner review.
+
+Lean 4.35.0 reported only standard axioms for all 36 results in
+`MetatheoryOpen`. The recursive example allocates and releases two handles
+per ten ticks. Reversing two marked releases fails the check, and a
+positive input instead reaches an unhandled request. The return examples
+distinguish a live handle transferred to the caller from a retained
+affine continuation after a pre-existing guard has been released.
+
+The Stage 2 and Rust compilers emitted identical PlaceIR JSON and Lean
+text for all 33 functions in the word arithmetic fixture. Lean reported
+only standard axioms for the four focused results on both outputs. The
+general block result compares compositions of checked primitives. The
+expression `(a + b) * (c - d)` also has a direct comparison to the emitted
+byte function, including early overflow. At zero entry fuel, PlaceIR
+returns no result even when adding zero to one would succeed.
+
+Lean reported only standard axioms for 14 `CodegenImageExit` theorems.
+The RV64 entry proofs use incoming register and memory facts and a checked
+frame certificate to cover the prologue through return or transfer to an
+uncaught failure stub. The general proofs still assume the source trace,
+image bounds and floating-point sign behavior. A direct return example
+discharges the image and entry checks for a concrete relocated body.
+On AArch64 and x86-64 the results cover the stack projection and explicit
+trap transfers.
+The six `CodegenFailureEdges` results also report only standard axioms.
+They locate the failing operation and branch in a checked image and
+compose the resulting transfers with projected calls. Branch conditions
+use abstract operation inputs.
+In the compiled 89-row example, a probe of row 78 reached the handler
+for 256 and fell through for 255 on both AArch64 and x86-64. A separate
+synthetic probe tested 11 arithmetic conditions in both branch directions,
+with both outcomes, on AArch64, System V x86-64 and Windows x86-64.
+
+The early-return proof also checks finite branching callers built from a
+three-block PlaceIR driver and the extracted `choose` callee. It covers both
+mutable outputs, a later overflow and a per-call fuel budget of at least
+five. The driver is synthetic. The proof does not establish correspondence
+for arbitrary printed callers or writeback from a failing callee.
+
+In the binary RUP replay model, assuming the initial clause count fits in
+the word range, successful prefixes preserve strictly increasing identifiers
+and slot alignment. The new lookup and deletion results use this invariant.
+They cover the Lean model of the search and its updates. Native arena
+representation and compiler execution remain separate obligations.
+
+The separate guard checker accepted the original datatype projection, clause
+addition, refutation and literal occurrence sources. Each used a model
+and a goal, totaling eight records already counted in production coverage.
+Focused tests rejected 16 source mutations, four substituted source files
+and one swapped receipt. The `aspect ci verify-guard-receipts` check
+also rejected all four attempts to use a valid guard for the wrong rule.
+The 14 reported `GuardSource` theorems use only standard
+axioms. These checks do not establish general equivalence between the
+production parser and the guard grammar.
+
+## Earlier publication check and focused proofs
+
+Before the open effect row extension, publication verification covered
+294 pages, 367 bookmarks, 744 links, 202 code blocks, eight embedded
+font subsets, 40 distinct modules and 66 matrix theorems.
+
+The expanded matrix names the source module for each theorem. It separates the modular laws from the unified execution model. The handler example checks lexical generation and runtime capture for matching contexts. The frame results check individual reads, exchanges and transferred values under the stated ownership bounds. The expanded matrix and the revised proof boundaries in Chapters 9 and 10 require owner review.
+
+Before the dispatch extension, a focused `MetatheoryUnified` audit replayed 6,268 constants and checked the axiom dependencies of 27 theorems. These include the equivalence between a local guard certificate and order safety on typed states with no exposed user effects. The only reported axioms were `propext`, `Classical.choice` and `Quot.sound`.
+
+Lean reported only standard axioms for the 16 dispatch results. The worked exchange has nine runtime steps and projects to three place steps. Two distinct ordered handles must already be allocated below the fresh counter. The lexical handler returns a natural value on the ordinary path and handles either a failure code or cancellation on the affine path. The model releases the displaced handle first and the incoming handle second. Negative examples reject a linear capture and the reversed guard order.
+
+The closed variant checks all prefixes from an empty store for any assignment of guard modes. Allocation adds four runtime steps. A terminal observation exists exactly at budgets of at least 13 ticks. The universal delayed observation at an unshifted clock cannot hold for a nonempty trace. With a minimum budget, it is equivalent to a run that fits within that budget.
+
+The Stage 2 word arithmetic fixture compares all nine combinations of overflow behavior and arithmetic operation at each of eight integer types. The focused audit replayed 2,882 constants and checked 15 theorems, including the control-flow and measured-call results, under the same axiom policy. Replacing saturating byte addition with subtraction or checked signed 64-bit multiplication with addition broke the corresponding proof.
+
+Lean checked the quoted JSON inputs against independently generated PlaceIR terms for the early-return, recursion, word-arithmetic and signed-product fixtures. All four rejected substitution of the empty program. The early-return theorem covers both outcomes. The recursive list-length result compares the decoded tree at fuel `2k + 1` with the emitted Lean companion at fuel `k` for all finite lists.
+
+The additional edge checker accepts a byte literal of 255 and rejects 256 and a call to an absent function. For each accepted tree, `checked_invocation_iff` relates the resulting invocation to the formal translation. This still assumes a parsed tree and covers the admitted subset.
+
+With `VESPER_BIN` set, `aspect ci lean` includes fresh extraction fixtures. For recursive fixtures the audit uses the total `$fuel` proof projection. It retains the companion bodies, checks their names and reports omitted executable definitions and control-flow wrappers. The separate Logos sweep processes the original fixture modules and reports which declarations the exporter skips. Replay of a companion alone establishes no equivalence to an omitted implementation.
+
+For the AArch64 and x86-64 stack projection, Lean checked entry into a non-returning callee and preservation of saved words through finite balanced calls. A nested example takes a caught overflow edge. A regression rejects a Windows frame-size mismatch of one word. The targeted audit of `CodegenCallEncoding` replayed 8,391 constants with no forbidden axioms. The scoped sealed Logos run checked all 73,762 exported declarations. The exporter skipped 601 unsafe or partial declarations in the import closure and none in the target module.
+
+The separate `CodegenFrameImage` proof establishes uniqueness of accepted AArch64 and x86-64 body bytes for fixed inputs. In an executable comparison, the Rust compiler generated three Linux ELF files for a single 89-row program with nested calls and a caught overflow. The Lean probe accepted 556 AArch64, 589 x86-64 and 692 RV64 function-body bytes. For each target it flipped one bit in each of the 66 nonempty rows in turn. All 198 checks rejected the changed rows. The comparison excludes startup code and does not establish a general compiler translation theorem.
+
+The subsequent `CodegenImageBranches` proofs extend uniqueness to RV64 and check individual physical branch destinations on AArch64 and x86-64. For each of the latter two images, the probe checked both outcomes of three branches with omitted reloads and the destinations of four jumps. A separate backward-branch probe used a retained load and an opposite register value on AArch64, System V x86-64 and Windows x86-64.
+
+The independent receipt test reported the axioms of 33 theorems and compared 935 binary inputs. Both implementations accepted 51 and rejected 884, with zero differences. All five helper mutations were rejected. A fresh component build matched the checked-in checker byte for byte. The opposite-verdict theorem concerns the same parsed query in each manifest. It leaves the translation from production source to those queries as a separate obligation.
+
+The binary reverse unit propagation model checked eight byte examples, including sparse identifiers, deleted clauses and a noncanonical integer. Lean reported only standard axioms for `NativeRUP.check_trace`, `check_sound`, `lookup_live`, `erase_spec` and `append_rup_exact`. These checks concern the modeled loop using selected extracted helpers.
+
+The Boolean contract wrapper matches independently supplied formulas to decoded goals. The insertion tests check two matches and eight rejections against fixed production goal tables. They exercise the formula matcher separately from receipt replay. The general insertion result assumes wrapper acceptance for the caller's comparison and movement choices, a lawful comparator and an upper index that fits in 64 bits.
+
+## Earlier proof and publication checks
+
+An earlier full sealed Logos sweep checked 4,670,782 declarations across 262 modules and 40 batches with zero declines. The later extraction and receipt refinements have focused replays.
+
+Lean checked the finite-classifier pruning rule and the exact ten-tag classifier extracted from Stage 2. The strict artifact audits replayed 328 constants for the arithmetic model and 255 for the cursor model under the standard axiom policy. The scoped sealed Logos replay completed 116,594 checks with zero declines. The receipt suite compared 935 binary inputs with zero discrepancies.
+
+The sequential PlaceIR call rule and its emitted state action preserve every local whose root is outside the ordered `inout` writeback list. A worked call updates two locals and preserves an arbitrary third value. The artifact audit replayed 2,444 constants under the standard axiom policy. A scoped Logos replay of the revised extractor and total countdown projection completed 207,026 checks with zero declines.
+
+For the recursive `inout` countdown, the sweep generates both the PlaceIR and Lean from the same Stage 2 fixture. Lean checks the compiled word comparison, branch, assignment, and recursive writeback. The exact PlaceIR fuel threshold is `2n + 3` for an initial counter `n`. At fuel `2k + 1`, PlaceIR agrees with the emitted Lean companion at fuel `k`, including both the returned value and final counter. Changing the decrement from one to two gives a concrete discrepancy for an initial counter of one. The scoped Logos replay completed 207,050 checks with zero declines. The artifact audit replayed 2,634 constants under the standard axiom policy using the Rust proof projection, whose countdown companion matches Stage 2's emitted declaration apart from the `noncomputable` modifier. The Appendix A revision is flagged for owner review.
+
+For the early-return fixture, Lean checked that the compiler-emitted result agrees with the admitted PlaceIR interpreter on both return paths. The proof covers both mutable parameters for all input words, including the parameter left untouched by each branch. The intake rejects an exit attributed to another function. The audit replayed 2,507 constants under the standard axiom policy, and the scoped Logos replay reported 206,890 checks with zero declines. The updated 293-page PDF passed publication verification with 39 audited Lean modules and no layout errors. The Appendix A wording is flagged for owner review.
+
+The contextual handler-entry revision passed publication verification with 293 pages, 367 bookmarks, 735 links, 202 preserved code blocks, eight embedded font subsets, 39 audited Lean modules, and no layout errors. Lean checked the pending installation rule, its freshness and store-preservation properties, the rejection of an unallocated enclosing label, and a worked affine-handler run. Terminal runs with the stated typing premises also release linear owners already live at entry. The model checks an initially held guard that the run releases without acquiring it again. The artifact audit replayed 6,154 constants under the standard axiom policy, and the scoped Logos replay reported 122,165 checks with zero declines. The Appendix A revision is flagged for manuscript owner review.
+
+After synchronizing thirty-two Lean listings and adding the sugar model listing, the Aspect publication check passed with 292 pages, 367 bookmarks, 731 links, 202 preserved code blocks, eight embedded font subsets, and no layout errors. It matched the displayed declaration headers and replayed 39 cited Lean modules using the standard axiom policy. Two explanatory Lean blocks accompany the cited listings.
+
+The subsequent Appendix A update passed publication verification with 292 pages, 367 bookmarks, 734 links, 202 preserved code blocks, eight embedded font subsets, and 39 audited Lean modules.
+
+For the Appendix A handler-entry model, Lean checked that a typed fresh-label installation lifts a terminal erased execution to a clocked, typed run. The theorem accounts for the runtime ticks and proves that the run releases its linear resources and balances its ordered guard events. It uses the template's typing and order-safety premises. The artifact audit replayed 6,102 constants under the standard axiom policy. Logos accepted all 122,113 exported declarations with zero declines. The exporter skipped two compiler-generated unsafe recursion helpers in this module.
+
+The guarded-frame revision retained those publication counts. The full Logos sweep checked 3,675,249 declarations over 249 modules with zero declines. A separate replay checked 71,600 exported declarations in the updated guarded-flow, scoped-frame, and call-encoding closure, including the rule that excludes a discriminant outside the known tag range.
+
+For RV64 zero branches, Lean checked the decoded BNE and JAL against the certified source successor after the condition load. Both paths preserve memory, floating-point state, and observable integer registers. The artifact audit replayed 6,988 constants under the standard axiom policy, and Logos accepted all 72,359 exported declarations with zero declines.
+
+For RV64 far calls, Lean checked that the decoded AUIPC and JALR reach the certified callee's row address and save the continuation row's address in the link register. The proof assumes an aligned code base and representable target and link addresses. The artifact audit replayed 6,996 constants under the standard axiom policy, and Logos accepted all 72,367 exported declarations with zero declines.
+
+For RV64 framed returns, Lean executed the five decoded epilogue instructions in the ISA model. Given the saved frame pointer and continuation address in the frame header, the epilogue restores the stack and frame pointers and reaches the certified continuation while preserving memory and floating-point state. The artifact audit replayed 7,013 constants under the standard axiom policy, and Logos accepted all 72,384 exported declarations with zero declines.
+
+For an RV64 frame with fewer than 2,048 local bytes, Lean executed the decoded entry sequence and checked that it allocates the frame, saves both caller header words at the offsets used by the epilogue, and reaches the certified next row. The proof assumes an aligned stack pointer with space for the frame. The entry and return audit replayed 7,031 constants under the standard axiom policy, and Logos accepted all 72,402 exported declarations with zero declines.
+
+For larger RV64 frames, Lean checked that the emitted words decode to the frame-entry sequence, including the six-chunk allocation constant and the register subtraction. The row-local ISA execution saves the same header words, preserves memory outside them, and reaches the offset of the certified successor. The artifact audit replayed 7,047 constants under the standard axiom policy, and Logos accepted all 72,418 exported declarations with zero declines.
+
+Lean composed the decoded RV64 far call with both frame-entry paths. The prologue saves the exact continuation address generated by the call and preserves the source certificate through the callee's entry step. The artifact audit replayed 7,048 constants under the standard axiom policy, and Logos accepted all 72,419 exported declarations with zero declines.
+
+Lean checked that valid frame and heap locations are disjoint from both RV64 header words. A body trace preserves the header when its instructions leave the frame and stack pointer registers alone and each store resolves to a valid location. The body-to-return theorem carries the saved words into the decoded epilogue and reaches the certified continuation. The artifact audit replayed 7,065 constants under the standard axiom policy, and Logos accepted all 72,436 exported declarations with zero declines.
+
+The emitted RV64 frame-store and heap-store simulations now show that the exact instruction sequences preserve both saved header words and both frame registers. The proofs cover short and wide displacements and use the existing valid-location and heap-bound premises. The artifact audit replayed 3,151 constants, and Logos accepted all 68,522 exported declarations in the RV64 semantics closure with zero declines.
+
+Lean composed frame-header preservation across successful emitted RV64 data sequences and through the selected instructions of a certified slot-IR data row. The certificate supplies operand typing and the local edge check. The ISA proof assumes the modeled frame layout and heap bounds and reaches the assigned fallthrough address. The artifact audit replayed 7,111 constants, and Logos accepted all 72,482 exported declarations with zero declines.
+
+Lean composed those data-row proofs over consecutive successful source rows. The concatenated RV64 code preserves the frame header and reaches the physical offset of the next row. The proof preserves ownership and certificate facts at that row and uses the modeled frame-fit and heap-index premises at each step. The artifact audit replayed 7,130 constants, and Logos accepted all 72,501 exported declarations with zero declines.
+
+When the certified data prefix ends at a return, Lean used the prefix's final state and certificate as inputs to the decoded epilogue. The epilogue starts at the return row's text offset, restores the caller's frame, and reaches the certified continuation. The artifact audit replayed 7,133 constants, and Logos accepted all 72,504 exported declarations with zero declines.
+
+The strengthened prefix-to-return theorem gives a single RV64 fetch-and-execute trace across both the prefix and epilogue. It places the span after text of the certified starting length and fetches the epilogue at the certified return offset. The artifact audit replayed 7,141 constants, and Logos accepted all 72,512 exported declarations with zero declines.
+
+The full RV64 text-layout theorem derives the preceding text and the data-and-return span from the row table. It resolves row labels to their text offsets and uses supplied addresses for external labels, including trap stubs. Lean checked that execution in the complete modeled text reaches the certified continuation. The artifact audit replayed 7,152 constants, and Logos accepted all 72,523 exported declarations with zero declines.
+
+For an RV64 unconditional jump within its displacement bounds, Lean checked the JAL encoding and its fetch from the complete modeled text. It proved that the instruction reaches the certified target row, maintains the target certificate, and preserves integer and floating-point register observations and memory. The artifact audit replayed 7,160 constants, and Logos accepted all 72,531 exported declarations with zero declines.
+
+For a certified RV64 zero branch, Lean composed the emitted frame load with the BNE and JAL in the complete modeled text. Both outcomes reach the certified successor, carry its certificate facts, and preserve the saved frame header. The proof uses a valid frame slot and an in-range jump displacement. The artifact audit replayed 7,168 constants, and Logos accepted all 72,539 exported declarations with zero declines.
+
+Lean composed successful data rows, labels, jumps, and zero branches into finite same-frame traces in the complete modeled RV64 text, including repeated visits through back edges. These traces preserve the frame header and carry the certificate to their endpoint under the per-step layout and memory bounds. The artifact audit replayed 7,192 constants, and Logos accepted all 72,563 exported declarations with zero declines.
+
+When such a same-frame trace ends at a certified return, Lean uses its preserved header and endpoint certificate to fetch and execute the epilogue in the same text. The resulting trace restores the caller's stack pointer, frame pointer and link register and reaches the certified continuation. The artifact audit replayed 7,195 constants, and Logos accepted all 72,566 exported declarations with zero declines.
+
+For a certified RV64 far call, Lean checked the fetch and execution of both call instructions in the complete text layout. The decoded instructions reach the callee and set the link register to the source continuation's text address under the address-bounds and alignment premises. The proof also establishes the guarded source-stack invariant for the pushed caller frame. The artifact audit replayed 7,201 constants, and Logos accepted all 72,572 exported declarations with zero declines.
+
+Lean composed the full-text RV64 far call with each frame-allocation path. The resulting instruction trace saves the source continuation's exact text address in the callee's header and reaches the first certified row after entry, with the guarded caller frame still on the source stack. The artifact audit replayed 7,206 constants, and Logos accepted all 72,577 exported declarations with zero declines.
+
+Lean joined the RV64 far call, either frame entry, the finite same-frame callee body and the return in one full-text trace. The proof derives the callee entry relation from initial agreement on local, outgoing, incoming and heap words. It shows that the epilogue restores the caller's pointers and reaches its certified continuation. The artifact audit replayed 7,214 constants, and Logos accepted all 72,585 exported declarations with zero declines.
+
+Lean strengthened the full-text RV64 return theorem to relate final machine memory to the resumed caller at every valid modeled location. The proof carries shared outgoing and heap words through the callee and uses its write bounds to preserve the caller's private words. The Lean 4.35.0 model check passed. The artifact audit replayed 7,243 constants, and Logos accepted all 72,614 exported declarations with zero declines.
+The full-text RV64 return theorem now reestablishes the caller frame relation at the certified continuation and preserves its saved header. It also preserves each address at or above the caller stack pointer outside the caller's valid modeled locations. The Lean 4.35.0 model check passed. The artifact audit replayed 7,259 constants, and Logos accepted all 72,630 exported declarations with zero declines.
+The RV64 body trace simulation now covers arbitrarily nested successful calls in finite traces. A call uses the machine's private scratch words to select a callee derivation with the agreed caller result. The Lean 4.35.0 model check passed. The artifact audit replayed 7,283 constants, and Logos accepted all 72,654 exported declarations with zero declines.
+A certified terminal data-row failure after a successful RV64 body trace transfers to the corresponding trap address in the full modeled text. The Lean 4.35.0 model check passed. The artifact audit replayed 7,286 constants, and Logos accepted all 72,657 exported declarations with zero declines.
+The scoped RV64 text now resolves explicit caught overflow and division-by-zero traps to their lexical handlers. The decoded jump preserves the frame and resumes with the guarded handler certificate. The Lean 4.35.0 model check passed. The artifact audit replayed 7,622 constants, and Logos accepted all 72,993 exported declarations with zero declines.
+Caught RV64 data-row failures now reach the lexical handler under the backward trap-address premise. The failing trace preserves all memory and both frame registers. The clean Lean 4.35.0 model check passed after compiling the scoped model before its importer. The artifact audit replayed 7,649 constants, and Logos accepted all 73,020 exported declarations with zero declines.
+The RV64 arithmetic and row simulations now admit trap addresses on either side of the failing row. A forward overflow probe reached its handler at byte 72 from a jump at byte 44 and left the result slot unchanged. The Lean 4.35.0 model check passed. The artifact audit replayed 7,644 constants, and Logos accepted all 73,015 exported declarations with zero declines.
+The scoped same-frame simulation composes successful data rows, labels, bounded jumps, and caught data-row failures in one RV64 text. The source trace preserves the pending continuations, and the machine trace reestablishes the active frame and certificate at the endpoint. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,680 constants, and Logos accepted all 73,051 exported declarations with zero declines.
+The scoped RV64 trace now checks both zero-branch outcomes and can continue through the decoded return after a caught failure. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,686 constants, and Logos accepted all 73,057 exported declarations with zero declines.
+The scoped RV64 call and either frame-allocation path now compose with the handler-capable callee trace and decoded return in one text. The composed trace reestablishes the caller frame relation and memory at its certified continuation. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,694 constants, and Logos accepted all 73,065 exported declarations with zero declines.
+The nested scoped RV64 trace theorem composes completed calls and caught failures at any finite depth in one text. It carries the checked active frame and certificate through each return under the frame-layout, address, and scratch-result premises. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,701 constants, and Logos accepted all 73,072 exported declarations with zero declines.
+The executable resolved-text check establishes jump, conditional-branch, and far-call displacement bounds. Checked traces execute by fetching and decoding the modeled encoder’s words. The Lean probe accepted the forward handler and rejected out-of-range jump and call fixups. The Lean 4.35.0 model check passed. The artifact audit replayed 7,725 constants, and Logos accepted all 73,096 exported declarations with zero declines.
+Little-endian RV64 byte fetch preserves and reflects decoded word execution. An accepted supplied text image inherits the scoped trace theorem. The byte-fetch probe reached the forward handler and rejected short, unaligned, and non-byte input. The image check rejected a one-byte mutation. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,760 constants, and Logos accepted all 73,131 exported declarations with zero declines.
+The adjacent slot-reload optimization preserves both successful results and aborts in the abstract data machine. A Rust compiler probe extracted the selected rows of a certified constant-return function and found its entry through the encoded trampoline. The 52-byte function body matched Lean’s compacted encoding, and the uncompacted image check rejected it. The clean Lean 4.35.0 model check passed. The artifact audit replayed 1,326 constants, and Logos accepted all 66,697 exported declarations with zero declines.
+The row-aware RV64 compaction preserves the abstract result and resolves control transfers using compacted row offsets. The image check accepted all 692 function-body bytes for an 89-row certified Rust fixture with a nested call and a forward overflow handler. The byte trace reached the handler and returned 42, and a one-byte mutation was rejected. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,804 constants, and Logos accepted all 73,175 exported declarations with zero declines.
+The optimized RV64 data-prefix proof carries the previous slot-store agreement across successful rows. Label entry resets the agreement without changing the address, and an accepted optimized image preserves and reflects instruction execution. The 89-row Rust image probe still passed and rejected its one-byte mutation. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,874 constants, and Logos accepted all 73,245 exported declarations with zero declines.
+Compacted failing data rows preserve memory and frame registers and resume after the lexical handler label. Mixed traces of successful prefixes and caught data-row failures execute from an accepted optimized image. The 89-row Rust image probe still passed and rejected its one-byte mutation. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,895 constants, and Logos accepted all 73,266 exported declarations with zero declines.
+Compacted labels, jumps, and both zero-branch outcomes now compose with successful data rows and caught failures from an accepted image. Byte probes exercised both outcomes with the condition load present and removed. The 89-row Rust image probe still passed and rejected a one-byte change. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,916 constants, and Logos accepted all 73,287 exported declarations with zero declines.
+The optimized far-call proof reaches the callee label and saves the compacted continuation through either frame-allocation path. An optimized callee trace can recover from caught failures and execute the decoded return to that saved address. The 89-row Rust image probe still passed and rejected a one-byte mutation. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,932 constants, and Logos accepted all 73,303 exported declarations with zero declines.
+The joined optimized RV64 call, callee label, frame entry, handler-capable body, and return proof preserves caller-private words and reflects updates to shared arguments and heap. The caller regains its certificate and reload agreement at the compacted continuation. The 89-row Rust image probe passed and rejected its one-byte mutation. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,941 constants, and Logos accepted all 73,312 exported declarations with zero declines.
+The optimized byte-image theorem composes balanced RV64 calls at any finite depth, including bodies that reach caught failure handlers. It tracks the source stack and preserves the checked continuation, active frame header, and protected memory through each return. The result uses the stated frame, address, and scratch-result premises. The clean Lean 4.35.0 model check passed. The artifact audit replayed 7,981 constants, and Logos accepted all 73,352 exported declarations with zero declines. The 89-row Rust image probe passed and rejected a one-byte mutation.
+
+The sequential-extraction revision passed the same publication checks after a fresh Typst 0.15.1 build. The Lean artifact audit accepted the signed and unsigned arithmetic theorems under the standard axiom policy. Logos replayed all 206,403 exported declarations in the updated extractor closure, including the measured tail-recursion model.
+
+Lean proved that unsigned saturation after a widened multiply gives the exact product clamped to the narrow bound. It also proved the same result for the rule that saturates when the high product word is nonzero. The audit checked both word models, and Logos accepted all 206,695 declarations exported for that extractor revision. A separate audit checked the clamping theorem against the identical Lean that Rust and Stage 2 emitted for the production `saturating_mul_u8` body.
+
+The unsigned division cutoff theorem proves strict and inclusive quotient comparisons against their unbounded scaled cutoffs for all positive word divisors. Lean audited both equivalences, and Logos replayed all 206,778 declarations in the extractor closure with zero declines.
+
+For the sequential PlaceIR block model, Lean checked that a failed emitted action exposes the state after the successful source prefix at the first failing instruction. If all instructions succeed and assembling the return tuple fails, the emitted action exposes the final source state. The artifact audit replayed 2,399 constants for these two equivalences under the standard axiom policy. Logos replayed all 206,782 exported declarations with zero declines.
+
+The signed wrapping subtraction theorem decodes the result as the exact difference when it fits and as the difference plus the word modulus when subtracting a nonnegative word crosses the lower bound. Lean audited the theorem, and Logos accepted all 206,777 declarations exported for its extractor closure with zero declines.
+
+The production `u64` proof checks the Stage 2 extraction of `mul_wide` against the four 32-bit partial products, including the carry into the high word. It proves that the two returned words are the remainder and quotient of the exact product at radix `2^64`, then checks that `saturating_mul_u64` returns the product clamped to the largest `u64`. Reversing the high-word test in the production source invalidated the proof. The signed proof checks `magnitude_i64` for all inputs, including the minimum signed value, and proves that `saturating_mul_i64` clamps the exact product to the signed 64-bit range. Changing the negative overflow branch to return the positive bound invalidated the signed proof. Lean 4.35.0 audited all three theorem roots and replayed 2,821 constants. The Logos sweep compiles these proofs against a fresh extraction of the standard library module. Logos accepted all 207,204 exported declarations with zero declines.
+
+The Lean printers and extractors now represent scalar AND, OR and XOR directly. Lean checked the bit-vector equations for the emitted unsigned mask and signed XOR and evaluated XOR inside the fuelled recursion. Changing the mask's AND to OR invalidated the proof. Logos accepted all 116,098 declarations exported for that Stage 2 fixture.
+
+The shift model checks the count before a checked shift, and uses its nonnegative remainder modulo the word width for a wrapping shift. Lean proved agreement with its signed and unsigned 64-bit operations after count normalization. A Vesper runtime probe returned `-1` for a wrapping right shift of `-128` by `-1` and reached the `ArithOverflow` handler for the checked shift. Logos accepted all 206,744 declarations exported for that revision.
+
+Both extractors now lower wrapping shifts by reducing the count as a mathematical integer before constructing the destination word. The Stage 2 fixture covers mixed-width operands, negative counts, and wrapping shifts inside a fuelled recursive function. Replacing the signed count with zero invalidated the fixture proof. Lean also checked the exact signed right-shift term emitted by Stage 2 against the model for every `Int64` value and `Int8` count. Logos accepted all 206,854 declarations exported for that proof.
+
+Checked shift lowering now checks the original count before converting it to the destination word. The Stage 2 proof covers the signed right-shift and unsigned left-shift guards for all inputs of the tested widths. The fixture checks negative counts, counts at the word width, a wide count that would appear valid after truncation, and preservation of an `inout` write made before the failure. Changing the checked left shift to a wrapping shift invalidated the proof. The Lean artifact audit checked the emitted signed right shift against the shift model, and Logos accepted all 116,100 declarations exported for the updated fixture.
+
+The heap-read revision passed publication verification with 293 pages, 367 bookmarks, 734 links, 202 preserved code blocks, eight embedded font subsets, and 39 audited Lean modules. The selection, transfer, and RV64 row simulation passed the artifact audit. Logos replayed 72,290 exported declarations with no skipped declarations at the five code-generation roots. The direct backend certified the zero-word region, repeated allocation, exhaustion, and syntax-pages fixtures. The x86-64 exhaustion executable returned 104. The repeated-allocation fixture also built for AArch64 and RV64.
+
+After removing unreachable instructions between an unconditional transfer and the next label or scope marker, the direct backend also certified the explicit failure that exits a region.
+
+The default-gate revision certified every code-generation fixture, including nested explicit failure. The certificate mutation that replaces interpreted failure payload reads with raw loads was rejected. The code-generation runtime suite passed 17 tests, and Rust and self-hosted Vesper agreed on the focused certificate cases and all 4,000 randomized programs. The proof auditor accepted the three-ISA branch and jump offset theorems. Logos replayed 72,322 declarations with no declarations withheld or skipped at the five code-generation roots. The final branch-address publication check retained the 293-page layout and audited all 39 cited Lean modules.
+
+The sequential extractor audit replayed each admitted instruction's modeled state action and the function-invocation correspondence under the standard axiom policy. A concrete call with two `inout` parameters checks writeback order, and the early-return example checks that the tuple reads the updated frame. Logos checked all 206,484 declarations in the extractor closure with no withheld declarations.
+
+The clock-indexed Appendix A semantics prove that a run spends exactly one tick per runtime action and no ticks on ghost steps. Logos checked all 122,050 declarations in the updated closure. The emitted countdown fixture also proves that its fuel companion succeeds exactly when the budget exceeds the unsigned counter and agrees with a well-founded countdown at every sufficient budget. The Rust and Stage 2 proof-mode commands replayed the countdown theorems after omitting the recursive executable definitions. Logos checked 116,165 declarations in the emitted fixture closure.
+
+The measured tail-recursion model now characterizes successful fuelled evaluation by a trace whose cost fits the budget. Every such result tuple agrees with the well-founded model, including when the budget falls below the rank-based sufficient bound. The artifact audit replayed both theorems under the standard axiom policy. Logos checked all 206,525 exported declarations in the updated extractor closure. A recursive `inout` countdown checks the actual fuel companion emitted identically by Rust and Stage 2. Its result and final counter agree with the measured countdown when the fuel exceeds the initial counter, and its `Option` result is `none` at every other budget. Lean rejected the same proof after restoring the old counter instead of keeping the recursive writeback. The Rust CLI audited the total proof projection, and Logos checked all 116,183 declarations exported for the updated recursion fixture.
+
+The call-encoding audit checked that all three selected machine return addresses agree with the next row in the call layout. A joint theorem connects those addresses and the decoded call target to the stack and callee state established by the guarded abstract call, under the encoding range premises. The return theorem checks each selected epilogue's terminal instruction and relates the resumed certificate state to the same continuation row. Logos checked all 71,386 declarations exported for the revised call and return closure. The artifact auditor checks the total definitions in Lean's kernel and omits only metadata-matched compiler recursion companions. Explicit partial definitions and unsafe lookalikes are rejected.
+
+The unsampled Rust and Stage 2 certificate differential passed on all 127 corpus programs that lowered, including 118 accepted by the certificate checker. Both implementations returned the same verdict on all 9,762 validation cases, including 9,584 rejections. They also agreed on 4,000 generated programs in the separate randomized differential.
+
+The artifact audit replayed both directions of the canonical Windows command-line round trip. It also checked output initialization in the owned-frame model, including disjointness from a live loan and a witness that initializes one linear owner alongside another. Logos checked all 65,518 exported declarations in the updated script closure and all 122,060 in the updated Appendix A closure. The revised 293-page PDF passed publication verification with 367 bookmarks, 734 links, 202 preserved code blocks, eight embedded font subsets, no layout errors, and 39 audited Lean modules.
+
+The sequential PlaceIR model admits wrapping, saturating, and checked addition, subtraction, and multiplication at signed and unsigned 8-, 16-, 32-, and 64-bit widths after checking operand and destination types. Checked arithmetic requires an unlabelled `Fail[ArithOverflow]` row. The model proves the overflow bounds and preserves the frame at a failing instruction. Rust and Stage 2 emitted identical PlaceIR for the unsigned wrapping and saturation fixture and for the checked arithmetic fixture. Lean checked agreement with both extractors on successful and overflowing inputs in the checked fixture. It also checked the Stage 2 extraction for unsigned wrapping and saturation and for signed saturation at all four widths. The intake rejected a changed operand width, an out-of-range signed literal, and a changed effect label. Focused Logos replays checked 206,724 declarations for unsigned wrapping and saturation, 206,734 for signed wrapping and saturation, and 206,752 for checked arithmetic. Separate audits checked signed and unsigned examples printed by the Rust arithmetic term builder.
+
+The block model returns the state at the first failed instruction. A kernel-audited witness updates a local, encounters checked addition overflow, and retains that update while skipping a later write.
+
+A focused Logos replay checked all 212,699 declarations exported for the call-layout and block-failure developments, with zero declined declarations. The Stage 2 verified backend produced a certifiable executable for each of x86-64, AArch64, and RV64 and rejected the uncertifiable fixture on all three targets without writing an executable. The x86-64 executable returned 42. A sampled certificate run found zero Rust and Stage 2 differences on 37 corpus programs and 9,222 generated or mutated certificates. The corpus input lists were sampled with stride four.
+
+The renewed full Logos sweep checked 3,675,553 declarations in 33 batches across 249 modules, including 21 Stage 2 extraction fixtures. It recorded zero rejections and zero declines. A subsequent kernel audit checked the proof that two disjoint output writes preserve the existing borrow slots, observations of initialized loans, and the exact owner count. Its witness initializes two sibling outputs beside a third initialized field. The same audit checked that instantiating a closed row abstraction after lexical allocation takes one silent step, preserves the value's type, and leaves the resource store unchanged. Logos replayed 122,064 declarations in that metatheory closure. A further kernel audit checked that successive exchanges in the left part of a split frame preserve stack typing, live loans, and reads in the right part. For each handle, the final frame count plus the number returned equals the initial count plus the number supplied. Logos checked all 122,085 declarations exported for that revision.
+
+Later audits checked progress and preservation for the handler entry relation, from fresh installation through the ordinary runtime transitions. They also checked progress with a positive tick budget, preservation through a clocked run, and exact accounting of ticks and linear resources at a finished state. Logos accepted all 122,097 declarations exported for the updated metatheory module.
+
+The supply audit checked an arbitrary sequence of handler installations. Each new signature occupies its offset from the initial counter, previously allocated signatures remain available, and the counter advances by the number of installations. Logos accepted all 122,112 declarations exported for this revision.
+
 `verify.py` passed for the 16 November 2026 editorial revision: 223 pages, Parts I–VIII, Chapters 1–42, Appendices A and B, 294 bookmarks, 530 links, 160 preserved code blocks, and seven embedded font subsets. It found no missing text glyphs, checked-margin overflows, or sparse body pages under its current line-count and height thresholds. The verifier also checked that named theorems in explicitly cited Lean listings exist, without checking their signatures or proofs.
 
 These are publication checks, not an audit of language rules, examples, proofs, implementations, security claims, or the completeness of spill-page detection.

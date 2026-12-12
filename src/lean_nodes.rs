@@ -342,7 +342,10 @@ pub(crate) fn saturating_machine_integer(
     target: IntegerKind,
     operand: Term,
 ) -> Result<Term, String> {
-    let exact = exact_machine_integer(source, operand);
+    clamp_machine_integer(target, exact_machine_integer(source, operand))
+}
+
+fn clamp_machine_integer(target: IntegerKind, exact: Term) -> Result<Term, String> {
     let (minimum, maximum) = machine_integer_limits(target);
     let upper_bounded = Term::app(global(&["Min", "min"]), [exact, maximum]);
     let bounded = Term::app(global(&["Max", "max"]), [minimum, upper_bounded]);
@@ -364,6 +367,55 @@ fn exact_machine_integer(source: IntegerKind, operand: Term) -> Term {
     } else {
         Term::app(global(&["Int", "ofNat"]), [project(operand, "toNat")])
     }
+}
+
+pub(crate) fn shift_count_in_range(
+    kind: Option<IntegerKind>,
+    count_kind: Option<IntegerKind>,
+    count: Term,
+) -> Result<Term, String> {
+    let (kind, count_kind) = shift_kinds(kind, count_kind)?;
+    let count = exact_machine_integer(count_kind, count);
+    Ok(decide(Term::binary(
+        BinaryOp::And,
+        Term::binary(BinaryOp::Le, nat(0), count.clone()),
+        Term::binary(BinaryOp::Lt, count, nat(kind.bits().into())),
+    )))
+}
+
+fn shift_kinds(
+    kind: Option<IntegerKind>,
+    count_kind: Option<IntegerKind>,
+) -> Result<(IntegerKind, IntegerKind), String> {
+    match (
+        kind.filter(|kind| kind.bits() <= 64),
+        count_kind.filter(|kind| kind.bits() <= 64),
+    ) {
+        (Some(kind), Some(count_kind)) => Ok((kind, count_kind)),
+        _ => Err("Lean shift needs machine words of at most 64 bits".into()),
+    }
+}
+
+pub(crate) fn shift_term(
+    direction: &str,
+    kind: Option<IntegerKind>,
+    count_kind: Option<IntegerKind>,
+    value: Term,
+    count: Term,
+) -> Result<Term, String> {
+    let (kind, count_kind) = shift_kinds(kind, count_kind)?;
+    let amount = Term::binary(
+        BinaryOp::Mod,
+        exact_machine_integer(count_kind, count),
+        nat(kind.bits().into()),
+    );
+    let amount = machine_integer_constructor(kind, "ofInt", amount)?;
+    let operator = match direction {
+        "<<" => global(&["HShiftLeft", "hShiftLeft"]),
+        ">>" => global(&["HShiftRight", "hShiftRight"]),
+        _ => return Err("unknown Lean shift direction".into()),
+    };
+    Ok(Term::app(operator, [value, amount]))
 }
 
 fn machine_integer_constructor(
@@ -449,6 +501,22 @@ pub(crate) fn arith_term(
     a: Term,
     b: Term,
 ) -> Result<Term, String> {
+    if let Some(operator) = match op {
+        "+|" => Some(BinaryOp::Add),
+        "-|" => Some(BinaryOp::Sub),
+        "*|" => Some(BinaryOp::Mul),
+        _ => None,
+    } {
+        let kind = kind.filter(|kind| kind.bits() <= 64).ok_or_else(|| {
+            "Lean saturating arithmetic needs a machine word of at most 64 bits".to_owned()
+        })?;
+        let exact = Term::binary(
+            operator,
+            exact_machine_integer(kind, a),
+            exact_machine_integer(kind, b),
+        );
+        return clamp_machine_integer(kind, exact);
+    }
     let operator = match op {
         "+" => BinaryOp::Add,
         "-" => BinaryOp::Sub,
@@ -463,6 +531,9 @@ pub(crate) fn arith_term(
         ">=" => BinaryOp::Ge,
         "&&" => BinaryOp::BoolAnd,
         "||" => BinaryOp::BoolOr,
+        "&" => BinaryOp::BitAnd,
+        "|" => BinaryOp::BitOr,
+        "^" => BinaryOp::BitXor,
         _ => return Err(format!("unsupported Lean binary operator {op:?}")),
     };
     if op == "%" && kind.is_some_and(IntegerKind::signed) {

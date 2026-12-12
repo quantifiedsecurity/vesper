@@ -91,6 +91,32 @@ inductive Cond | eq | ne | lt | le | gt | ge
 inductive Failure | overflow | divZero | unreachable | fault | region
   deriving DecidableEq, Repr
 
+/-- A word read can preserve the abstract value or give the machine word
+one of its two full-width integer interpretations. -/
+inductive WordRead | raw | unsigned | signed
+  deriving DecidableEq, Repr
+
+def WordRead.value : WordRead → Int → Int
+  | .raw, v => v
+  | .unsigned, v => enc v
+  | .signed, v => toS (enc v)
+
+def WordRead.kind : WordRead → Option Kind
+  | .raw => none
+  | .unsigned => some .u64
+  | .signed => some .i64
+
+theorem WordRead.inRange (mode : WordRead) (v : Int) (k : Kind)
+    (h : mode.kind = some k) : InRange k (mode.value v) := by
+  have bounds := enc_lt v
+  cases mode <;> simp [WordRead.kind] at h
+  · subst k
+    exact ⟨bounds.1, Int.le_sub_one_of_lt bounds.2⟩
+  · subst k
+    simp only [WordRead.value, InRange, Kind.lo, Kind.hi, toS]
+    unfold W H at *
+    split <;> omega
+
 /-- A frame word: a local slot, the outgoing call area, the incoming area;
 or a word of the program heap (region payloads), by word index. -/
 inductive Loc | slot (n : Nat) | out (n : Nat) | inn (n : Nat) | heap (n : Nat)
@@ -111,6 +137,7 @@ inductive Lir
   | fcompare (c : Cond) (d a b : Nat)
   | storeOut (i src : Nat)
   | loadOut (d i : Nat)
+  | readOut (d i : Nat) (mode : WordRead)
   | loadIn (d i : Nat)
   | storeIn (i src : Nat)
   | branchZero (c target : Nat)
@@ -121,7 +148,7 @@ inductive Lir
   | ret
   | trap (f : Failure)
   -- Milestone 8 (regions): a heap word at a pointer slot plus an offset.
-  | loadPtr (d p off : Nat)
+  | loadPtr (d p off : Nat) (mode : WordRead)
   | storePtr (p off src : Nat)
   -- Milestone 7 (abort-only `Fail[E]`): from here on in emission order,
   -- `overflow` aborts go to label `ovf` and `divZero` aborts to `div0`
@@ -252,11 +279,14 @@ def lirStep (r : Lir) (s : Store) : Res Store :=
       .ok (upd s (.slot d) (if fcond c (fbits (s (.slot a))) (fbits (s (.slot b))) then 1 else 0))
   | .storeOut i src => .ok (upd s (.out i) (s (.slot src)))
   | .loadOut d i => .ok (upd s (.slot d) (s (.out i)))
+  | .readOut d i mode => .ok (upd s (.slot d) (mode.value (s (.out i))))
   | .loadIn d i => .ok (upd s (.slot d) (s (.inn i)))
   | .storeIn i src => .ok (upd s (.inn i) (s (.slot src)))
   | .trap f => .abort f
   -- A pointer is the word index its slot holds (as a machine word).
-  | .loadPtr d p off => .ok (upd s (.slot d) (s (.heap ((enc (s (.slot p))).toNat + off))))
+  | .loadPtr d p off mode =>
+      let value := s (.heap ((enc (s (.slot p))).toNat + off))
+      .ok (upd s (.slot d) (mode.value value))
   | .storePtr p off src => .ok (upd s (.heap ((enc (s (.slot p))).toNat + off)) (s (.slot src)))
   | _ => .ok s
 
@@ -376,7 +406,7 @@ def Mach.step (i : M) (m : Mach) : Res Mach :=
   | .sth off => .ok { m with mem := upd m.mem (.heap (b.toNat + off)) a }
   | _ => .ok m
 
-def run : List M → Mach → Res Mach
+noncomputable def run : List M → Mach → Res Mach
   | [], m => .ok m
   | i :: is, m => (Mach.step i m).bind (run is)
 
@@ -387,6 +417,135 @@ theorem adjacent_slot_reload (m : Mach) (r : Reg) (s : Nat) :
   simp [run, Mach.step, Res.bind, setReg, upd]
   funext q
   split <;> simp_all
+
+/-- The reload eliminated by both native emitters. Only a preceding
+committed frame-slot store to the same slot from the same register qualifies. -/
+def dropsSlotReload : Option M → M → Bool
+  | some (.st (.slot dst) stored), .ld loaded (.slot src) =>
+    decide (src = dst ∧ loaded = stored)
+  | _, _ => false
+
+/-- Scan selected operations, returning the last emitted operation along
+with the retained operations. Skipped reloads leave the previous operation
+in place, including at a row boundary. -/
+def scanSlotReloads (previous : Option M) (ops : List M) : Option M × List M :=
+  ops.foldr (fun op rest prior =>
+    if dropsSlotReload prior op then rest prior
+    else
+      let result := rest (some op)
+      (result.1, op :: result.2)) (fun prior => (prior, [])) previous
+
+def compactSlotReloadsFrom (previous : Option M) (ops : List M) : List M :=
+  (scanSlotReloads previous ops).2
+
+theorem scanSlotReloads_append (previous : Option M) (left right : List M) :
+    scanSlotReloads previous (left ++ right) =
+      let first := scanSlotReloads previous left
+      let second := scanSlotReloads first.1 right
+      (second.1, first.2 ++ second.2) := by
+  induction left generalizing previous with
+  | nil => rfl
+  | cons op rest ih =>
+    by_cases skip : dropsSlotReload previous op = true
+    · simpa only [List.cons_append, scanSlotReloads, List.foldr_cons, skip, ite_true] using ih previous
+    · simpa only [List.cons_append, scanSlotReloads, List.foldr_cons, skip, Bool.false_eq_true, ite_false] using
+        congrArg (fun result : Option M × List M => (result.1, op :: result.2)) (ih (some op))
+
+def compactSlotReloads (ops : List M) : List M :=
+  compactSlotReloadsFrom none ops
+
+/-- If the last emitted operation was a slot store, the slot and its register agree. -/
+def PreviousSlotStoreAgrees (previous : Option M) (m : Mach) : Prop :=
+  ∀ slot reg, previous = some (.st (.slot slot) reg) → m.mem (.slot slot) = m.reg reg
+
+theorem previousSlotStoreAgrees_of_step (step : Mach.step op m = .ok next) :
+    PreviousSlotStoreAgrees (some op) next := by
+  intro slot reg prior
+  simp only [Option.some.injEq] at prior
+  subst op
+  simp only [Mach.step, Res.ok.injEq] at step
+  subst next
+  simp [upd]
+
+theorem droppedSlotReload_preserves (skip : dropsSlotReload previous op = true)
+    (agrees : PreviousSlotStoreAgrees previous m) : Mach.step op m = .ok m := by
+  unfold dropsSlotReload at skip
+  split at skip
+  · rename_i dst stored loaded src
+    obtain ⟨rfl, rfl⟩ := of_decide_eq_true skip
+    have value := agrees _ _ rfl
+    simp [Mach.step, value, setReg]
+    cases m
+    congr
+    funext reg
+    split <;> simp_all
+  · contradiction
+
+theorem compactSlotReloadsFrom_sound (ops : List M) (previous : Option M) (m : Mach)
+    (agrees : PreviousSlotStoreAgrees previous m) :
+    run (compactSlotReloadsFrom previous ops) m = run ops m := by
+  induction ops generalizing previous m with
+  | nil => rfl
+  | cons op rest ih =>
+    cases skip : dropsSlotReload previous op with
+    | true =>
+      simp only [compactSlotReloadsFrom, scanSlotReloads, List.foldr_cons, skip, ite_true, run,
+        droppedSlotReload_preserves skip agrees, Res.bind_ok]
+      exact ih previous m agrees
+    | false =>
+      simp only [compactSlotReloadsFrom, scanSlotReloads, List.foldr_cons, skip, Bool.false_eq_true, ite_false, run]
+      cases step : Mach.step op m with
+      | abort _ => rfl
+      | ok next =>
+        exact ih (some op) next (previousSlotStoreAgrees_of_step step)
+
+theorem compactSlotReloadsFrom_mem (member : op ∈ compactSlotReloadsFrom previous ops) :
+    op ∈ ops := by
+  induction ops generalizing previous with
+  | nil => contradiction
+  | cons head rest ih =>
+    by_cases skip : dropsSlotReload previous head = true
+    · simp only [compactSlotReloadsFrom, scanSlotReloads, List.foldr_cons, skip, ite_true] at member
+      exact List.mem_cons_of_mem head (ih member)
+    · simp only [compactSlotReloadsFrom, scanSlotReloads, List.foldr_cons, skip, Bool.false_eq_true, ite_false, List.mem_cons] at member
+      exact member.elim (fun same => List.mem_cons.mpr (Or.inl same))
+        (fun tail => List.mem_cons_of_mem head (ih tail))
+
+/-- A successful compacted chunk supplies the store agreement needed by
+its next chunk. A skipped reload preserves the existing agreement. -/
+theorem scanSlotReloads_success (agrees : PreviousSlotStoreAgrees previous m)
+    (success : run ops m = .ok updated) :
+    PreviousSlotStoreAgrees (scanSlotReloads previous ops).1 updated := by
+  induction ops generalizing previous m with
+  | nil =>
+    have same : m = updated := Res.ok.inj success
+    exact same ▸ agrees
+  | cons op rest ih =>
+    by_cases skip : dropsSlotReload previous op = true
+    · have tail : run rest m = .ok updated := by
+        simpa only [run, droppedSlotReload_preserves skip agrees, Res.bind_ok] using success
+      simpa only [scanSlotReloads, List.foldr_cons, skip, ite_true] using ih agrees tail
+    · cases step : Mach.step op m with
+      | abort f => simp [run, step, Res.bind] at success
+      | ok next =>
+        have tail : run rest next = .ok updated := by
+          simpa only [run, step, Res.bind_ok] using success
+        simpa only [scanSlotReloads, List.foldr_cons, skip, Bool.false_eq_true, ite_false] using
+          ih (previousSlotStoreAgrees_of_step step) tail
+
+/-- A dropped operation is one of the ordinary frame-slot load forms. -/
+theorem droppedSlotReload_is_load (skip : dropsSlotReload previous op = true) :
+    ∃ r n, op = .ld r (.slot n) := by
+  unfold dropsSlotReload at skip
+  split at skip
+  · exact ⟨_, _, rfl⟩
+  · contradiction
+
+/-- Removing these loads preserves successful states and the exact abort
+result of any straight-line sequence in the abstract data machine. -/
+theorem compactSlotReloads_sound (ops : List M) (m : Mach) :
+    run (compactSlotReloads ops) m = run ops m :=
+  compactSlotReloadsFrom_sound ops none m (by intro _ _ impossible; contradiction)
 
 /-! ## The instruction-selection table -/
 
@@ -432,7 +591,7 @@ def select : Lir → List M
   | .fneg d a => [.ld .r0 (.slot a), .fneg, .st (.slot d) .r0]
   | .fcompare c d a b => binary a b [.fcmp c] d
   | .storeOut i src => [.ld .r0 (.slot src), .st (.out i) .r0]
-  | .loadOut d i => [.ld .r0 (.out i), .st (.slot d) .r0]
+  | .loadOut d i | .readOut d i _ => [.ld .r0 (.out i), .st (.slot d) .r0]
   | .loadIn d i => [.ld .r0 (.inn i), .st (.slot d) .r0]
   | .storeIn i src => [.ld .r0 (.slot src), .st (.inn i) .r0]
   | .branchZero c t => [.ld .r0 (.slot c), .bz t]
@@ -442,9 +601,62 @@ def select : Lir → List M
   | .enter n => [.enter n]
   | .ret => [.leave]
   | .trap f => [.trap f]
-  | .loadPtr d p off => [.ld .r1 (.slot p), .ldh off, .st (.slot d) .r0]
+  | .loadPtr d p off _ => [.ld .r1 (.slot p), .ldh off, .st (.slot d) .r0]
   | .storePtr p off src => [.ld .r1 (.slot p), .ld .r0 (.slot src), .sth off]
   | .scope o d => [.scope o d]
+
+/-- Keep one compacted instruction chunk per source row, including empty
+rows. The compiler's labels and scope markers still break reload adjacency. -/
+def compactSelectedRowsFrom (previous : Option M) (rows : List Lir) : List (List M) :=
+  rows.foldr (fun row rest prior =>
+    let selected := scanSlotReloads prior (select row)
+    selected.2 :: rest selected.1) (fun _ => []) previous
+
+def compactSelectedRows (rows : List Lir) : List (List M) :=
+  compactSelectedRowsFrom none rows
+
+theorem compactSelectedRows_length (rows : List Lir) (previous : Option M) :
+    (compactSelectedRowsFrom previous rows).length = rows.length := by
+  induction rows generalizing previous with
+  | nil => rfl
+  | cons row rest ih =>
+    change ((scanSlotReloads previous (select row)).2 ::
+      compactSelectedRowsFrom (scanSlotReloads previous (select row)).1 rest).length = _
+    simp [ih]
+
+theorem compactSelectedRows_flatten (rows : List Lir) (previous : Option M) :
+    (compactSelectedRowsFrom previous rows).flatten = compactSlotReloadsFrom previous (rows.flatMap select) := by
+  induction rows generalizing previous with
+  | nil => rfl
+  | cons row rest ih =>
+    change (scanSlotReloads previous (select row)).2 ++
+      (compactSelectedRowsFrom (scanSlotReloads previous (select row)).1 rest).flatten =
+        (scanSlotReloads previous (select row ++ rest.flatMap select)).2
+    rw [ih, scanSlotReloads_append]
+    rfl
+
+theorem compactSelectedRows_sound (rows : List Lir) (m : Mach) :
+    run (compactSelectedRows rows).flatten m = run (rows.flatMap select) m := by
+  rw [compactSelectedRows, compactSelectedRows_flatten]
+  exact compactSlotReloads_sound _ m
+
+theorem compactSelectedRows_lookup (lookup : rows[pc]? = some row) (previous : Option M) :
+    (compactSelectedRowsFrom previous rows)[pc]? =
+      some (compactSlotReloadsFrom (scanSlotReloads previous ((rows.take pc).flatMap select)).1
+        (select row)) := by
+  induction rows generalizing pc previous with
+  | nil => cases pc <;> contradiction
+  | cons first rest ih =>
+    cases pc with
+    | zero =>
+      have same : first = row := Option.some.inj lookup
+      subst first
+      rfl
+    | succ pc =>
+      have restLookup : rest[pc]? = some row := lookup
+      change (compactSelectedRowsFrom (scanSlotReloads previous (select first)).1 rest)[pc]? = _
+      rw [ih restLookup]
+      simp only [List.take_succ_cons, List.flatMap_cons, scanSlotReloads_append]
 
 /-! ## The simulation relation and the theorem -/
 
@@ -488,6 +700,18 @@ theorem enc_upd (s : Store) (m : Mach) (h : Rel s m) (l : Loc) (v w : Int)
 
 theorem enc_idem (v : Int) : enc (enc v) = enc v := by
   unfold enc W; omega
+
+theorem WordRead.enc_value (mode : WordRead) (v : Int) :
+    enc (mode.value v) = enc v := by
+  cases mode with
+  | raw => rfl
+  | unsigned => exact enc_idem v
+  | signed =>
+    simp only [WordRead.value, toS]
+    split
+    · exact enc_idem v
+    · unfold enc W
+      omega
 
 /-- A product overflows the signed range iff its low word, read signed,
 differs from it. -/
@@ -605,10 +829,10 @@ theorem sim_trap (f : Failure) :
     Sim (lirStep (.trap f) s) (run (select (.trap f)) m) := by
   simp [lirStep, select, run, Mach.step, Sim]
 
-theorem sim_loadPtr (d p off : Nat) :
-    Sim (lirStep (.loadPtr d p off) s) (run (select (.loadPtr d p off)) m) := by
+theorem sim_loadPtr (d p off : Nat) (mode : WordRead) :
+    Sim (lirStep (.loadPtr d p off mode) s) (run (select (.loadPtr d p off mode)) m) := by
   simp only [lirStep, select, run, Mach.step, setReg, Sim]
-  exact enc_upd s _ hR _ _ _ (by simp [hR (.slot p), hR (.heap _)])
+  exact enc_upd s _ hR _ _ _ (by simp [hR (.slot p), hR (.heap _), WordRead.enc_value])
 
 theorem rel_st (l : Loc) (v w : Int) (r : Reg → Int) (hw : w = enc v) :
     Rel (upd s l v) { mem := upd m.mem l w, reg := r } := by
@@ -786,10 +1010,13 @@ theorem select_simulates (r : Lir) (s : Store) (m : Mach) (hR : Rel s m) (hd : D
   | fcompare c d a b => exact sim_fcompare s m hR c d a b
   | storeOut i a => exact sim_storeOut s m hR i a
   | loadOut d i => exact sim_loadOut s m hR d i
+  | readOut d i mode =>
+    simp only [lirStep, select, run, Mach.step, setReg, Sim]
+    exact enc_upd s _ hR _ _ _ (by simp [hR (.out i), WordRead.enc_value])
   | loadIn d i => exact sim_loadIn s m hR d i
   | storeIn i a => exact sim_storeIn s m hR i a
   | trap f => exact sim_trap s m f
-  | loadPtr d p off => exact sim_loadPtr s m hR d p off
+  | loadPtr d p off mode => exact sim_loadPtr s m hR d p off mode
   | storePtr p off src => exact sim_storePtr s m hR p off src
   | scope o d => exact sim_scope s m hR o d
   | branchZero => simp [DataRow] at hd
@@ -902,7 +1129,7 @@ def tableRows : List (String × Lir) :=
    ("trap ovf", .trap .overflow), ("trap div0", .trap .divZero),
    ("trap unreachable", .trap .unreachable)] ++
   -- Milestone 8 (regions).
-  [("loadptr", .loadPtr 0 1 3), ("storeptr", .storePtr 1 3 2), ("trap region", .trap .region)] ++
+  [("loadptr", .loadPtr 0 1 3 .raw), ("storeptr", .storePtr 1 3 2), ("trap region", .trap .region)] ++
   -- Milestone 7 (abort-only `Fail[E]`)
   [("scope", .scope 9 10)]
 
@@ -957,3 +1184,17 @@ def listing : String :=
 #print axioms Vesper.VerifiedCodegen.Res.bind_ite
 
 end Vesper.VerifiedCodegen
+#print axioms Vesper.VerifiedCodegen.compactSlotReloads_sound
+#print axioms Vesper.VerifiedCodegen.compactSelectedRows_sound
+#print axioms Vesper.VerifiedCodegen.WordRead.inRange
+#print axioms Vesper.VerifiedCodegen.scanSlotReloads_append
+#print axioms Vesper.VerifiedCodegen.previousSlotStoreAgrees_of_step
+#print axioms Vesper.VerifiedCodegen.droppedSlotReload_preserves
+#print axioms Vesper.VerifiedCodegen.compactSlotReloadsFrom_sound
+#print axioms Vesper.VerifiedCodegen.compactSlotReloadsFrom_mem
+#print axioms Vesper.VerifiedCodegen.scanSlotReloads_success
+#print axioms Vesper.VerifiedCodegen.droppedSlotReload_is_load
+#print axioms Vesper.VerifiedCodegen.compactSelectedRows_length
+#print axioms Vesper.VerifiedCodegen.compactSelectedRows_flatten
+#print axioms Vesper.VerifiedCodegen.compactSelectedRows_lookup
+#print axioms Vesper.VerifiedCodegen.WordRead.enc_value

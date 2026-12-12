@@ -12,14 +12,27 @@ inductive Scalar where
   | captured (payload : Payload)
   | initialSaved
   | wrappingAdd (left right : Scalar)
-  deriving DecidableEq
+
+private noncomputable def scalarEq (left right : Scalar) : Decidable (left = right) := by
+  cases left <;> cases right
+  case literal.literal l r => exact decidable_of_iff (l = r) (by simp)
+  case captured.captured l r => exact decidable_of_iff (l = r) (by simp)
+  case initialSaved.initialSaved => exact isTrue rfl
+  case wrappingAdd.wrappingAdd l₁ r₁ l₂ r₂ =>
+    letI := scalarEq l₁ l₂
+    letI := scalarEq r₁ r₂
+    exact decidable_of_iff (l₁ = l₂ ∧ r₁ = r₂) (by simp)
+  all_goals exact isFalse (by intro h; cases h)
+termination_by structural left
+
+noncomputable instance : DecidableEq Scalar := scalarEq
 
 structure Inputs where
   low : Int64
   high : Int64
   saved : Option Int64
 
-def Scalar.eval (inputs : Inputs) : Scalar → Option Int64
+noncomputable def Scalar.eval (inputs : Inputs) : Scalar → Option Int64
   | .literal value => some (Int64.ofInt value)
   | .captured .low => some inputs.low
   | .captured .high => some inputs.high
@@ -86,7 +99,6 @@ structure Frame where
 structure ScalarFrame where
   resume : Int
   saved : Option Scalar
-  deriving DecidableEq
 
 private structure Machine where
   frame : ScalarFrame
@@ -142,11 +154,10 @@ private def evalOp (m : Machine) : Op → Option (Value × Machine)
     let b ← (m.values right).bind scalar
     pure (.comparison a b, m)
 
-private def execute : List (Nat × Op) → Machine → Option Machine
-  | [], m => some m
-  | (dest, op) :: rest, m => do
+private def execute (code : List (Nat × Op)) (initial : Machine) : Option Machine :=
+  code.foldlM (fun m (dest, op) => do
     let (value, next) ← evalOp m op
-    execute rest { next with values := set next.values dest value }
+    pure { next with values := set next.values dest value }) initial
 
 private def bindArgs (m : Machine) (params : List Nat) (args : List Value) : Option Machine :=
   if params.length = args.length then
@@ -159,9 +170,20 @@ inductive PollResult where
   | unavailable
   | returned (item : Option Scalar) (frame : ScalarFrame)
   | compare (left right : Scalar) (yes no : PollResult)
-  deriving DecidableEq
 
-def PollResult.observe (inputs : Inputs) : PollResult → Option (Option Int64 × Frame)
+private def PollResult.finishedAt (fused : Int) : PollResult → Bool
+  | .returned none ⟨resume, none⟩ => resume == fused
+  | _ => false
+
+private theorem PollResult.finishedAt_eq_true (fused : Int) (result : PollResult) :
+    result.finishedAt fused = true ↔ result = .returned none ⟨fused, none⟩ := by
+  cases result with
+  | returned item frame =>
+    cases frame with
+    | mk resume saved => cases item <;> cases saved <;> simp [finishedAt]
+  | unavailable | compare => simp [finishedAt]
+
+noncomputable def PollResult.observe (inputs : Inputs) : PollResult → Option (Option Int64 × Frame)
   | .unavailable => none
   | .returned item frame => do
     let item ← item.mapM (Scalar.eval inputs)
@@ -172,67 +194,80 @@ def PollResult.observe (inputs : Inputs) : PollResult → Option (Option Int64 �
     let b ← right.eval inputs
     if decide (a < b) then yes.observe inputs else no.observe inputs
 
-private def run (graph : Graph) : Nat → Nat → List Value → Machine → PollResult
-  | 0, _, _, _ => .unavailable
-  | fuel + 1, pc, args, m =>
-    let executed : Option (Exit × Machine) := do
-      let block ← graph[pc]?
-      let bound ← bindArgs m block.params args
-      let next ← execute block.code bound
-      pure (block.exit, next)
-    match executed with
-    | none => .unavailable
-    | some (exit, next) =>
-      match exit with
-      | .ret operand =>
-        match next.values operand with
-        | some (.item item) => .returned item next.frame
-        | _ => .unavailable
-      | .jump target operands =>
-        match operands.mapM next.values with
-        | some passed => run graph fuel target passed next
-        | none => .unavailable
-      | .branch operand yes no =>
-        match next.values operand with
-        | some (.flag enabled) => run graph fuel (if enabled then yes else no) [] next
-        | some (.comparison left right) =>
-          .compare left right (run graph fuel yes [] next) (run graph fuel no [] next)
-        | _ => .unavailable
-      | .dispatch operand arms =>
-        let selected : Option (Guard × Nat) := do
-          let value ← next.values operand
-          arms.find? (fun (guard, _) => matchesGuard guard value)
-        match selected with
-        | some (_, target) => run graph fuel target [] next
-        | none => .unavailable
-      | .unreachable => .unavailable
+private def runLayer (graph : Graph)
+    (recur : Nat → List Value → Machine → PollResult)
+    (pc : Nat) (args : List Value) (m : Machine) : PollResult :=
+  let executed : Option (Exit × Machine) := do
+    let block ← graph[pc]?
+    let bound ← bindArgs m block.params args
+    let next ← execute block.code bound
+    pure (block.exit, next)
+  match executed with
+  | none => .unavailable
+  | some (exit, next) =>
+    match exit with
+    | .ret operand =>
+      match next.values operand with
+      | some (.item item) => .returned item next.frame
+      | _ => .unavailable
+    | .jump target operands =>
+      match operands.mapM next.values with
+      | some passed => recur target passed next
+      | none => .unavailable
+    | .branch operand yes no =>
+      match next.values operand with
+      | some (.flag enabled) => recur (if enabled then yes else no) [] next
+      | some (.comparison left right) =>
+        .compare left right (recur yes [] next) (recur no [] next)
+      | _ => .unavailable
+    | .dispatch operand arms =>
+      let selected : Option (Guard × Nat) := do
+        let value ← next.values operand
+        arms.find? (fun (guard, _) => matchesGuard guard value)
+      match selected with
+      | some (_, target) => recur target [] next
+      | none => .unavailable
+    | .unreachable => .unavailable
+
+private def run (graph : Graph) (fuel : Nat) : Nat → List Value → Machine → PollResult :=
+  Nat.rec (motive := fun _ => Nat → List Value → Machine → PollResult)
+    (fun _ _ _ => .unavailable) (fun _ recur => runLayer graph recur) fuel
 
 def pollTree (graph : Graph) (enabled : Bool) (resume : Int) (hasSaved : Bool) : PollResult :=
   let saved := if hasSaved then some Scalar.initialSaved else none
   run graph graph.length 0 [] { frame := ⟨resume, saved⟩, enabled }
 
-def pollFrame (graph : Graph) (enabled : Bool) (low high : Int64) (frame : Frame) :
+noncomputable def pollFrame (graph : Graph) (enabled : Bool) (low high : Int64) (frame : Frame) :
     Option (Option Int64 × Frame) :=
   (pollTree graph enabled frame.resume frame.saved.isSome).observe ⟨low, high, frame.saved⟩
 
-def poll (graph : Graph) (enabled : Bool) (low high : Int64) (resume : Int) :
+noncomputable def poll (graph : Graph) (enabled : Bool) (low high : Int64) (resume : Int) :
     Option (Option Int64 × Int) := do
   let (item, next) ← pollFrame graph enabled low high ⟨resume, none⟩
   pure (item, next.resume)
 
-def trace (step : State → Option (Item × State)) : Nat → State → Option (List Item × State)
-  | 0, state => some ([], state)
-  | count + 1, state => do
-    let (item, next) ← step state
-    let (rest, final) ← trace step count next
-    pure (item :: rest, final)
+def trace (step : State → Option (Item × State)) (count : Nat) :
+    State → Option (List Item × State) :=
+  Nat.rec (motive := fun _ => State → Option (List Item × State))
+    (fun state => some ([], state))
+    (fun _ recur state => do
+      let (item, next) ← step state
+      let (rest, final) ← recur next
+      pure (item :: rest, final)) count
 
-def sourceTrace (step : Source → Item × Source) : Nat → Source → List Item × Source
-  | 0, state => ([], state)
-  | count + 1, state =>
-    let (item, next) := step state
-    let (rest, final) := sourceTrace step count next
-    (item :: rest, final)
+def sourceTrace (step : Source → Item × Source) (count : Nat) : Source → List Item × Source :=
+  Nat.rec (motive := fun _ => Source → List Item × Source)
+    (fun state => ([], state))
+    (fun _ recur state =>
+      let (item, next) := step state
+      let (rest, final) := recur next
+      (item :: rest, final)) count
+
+private theorem trace_succ (step : State → Option (Item × State)) (count : Nat) (state : State) :
+    trace step (count + 1) state = (do
+      let (item, next) ← step state
+      let (rest, final) ← trace step count next
+      pure (item :: rest, final)) := rfl
 
 theorem trace_correspondence (encode : Source → State)
     (compiled : State → Option (Item × State)) (source : Source → Item × Source)
@@ -243,7 +278,7 @@ theorem trace_correspondence (encode : Source → State)
   induction count generalizing state with
   | zero => rfl
   | succ n ih =>
-    rw [trace, single]
+    rw [trace_succ, single]
     change (trace compiled n (encode (source state).2)).bind
       (fun result => some ((source state).1 :: result.1, result.2)) = _
     rw [ih]
@@ -257,13 +292,14 @@ inductive YieldExpr where
   | high
   | wrappingAdd (left right : YieldExpr)
 
-def YieldExpr.eval (low high : Int64) : YieldExpr → Int64
+-- These source interpretations are reduced by the kernel in trace witnesses.
+noncomputable def YieldExpr.eval (low high : Int64) : YieldExpr → Int64
   | .literal value => Int64.ofInt value
   | .low => low
   | .high => high
   | .wrappingAdd l r => l.eval low high + r.eval low high
 
-def YieldExpr.symbolic : YieldExpr → Scalar
+noncomputable def YieldExpr.symbolic : YieldExpr → Scalar
   | .literal value => .literal value
   | .low => .captured .low
   | .high => .captured .high
@@ -279,7 +315,8 @@ inductive YieldBody where
   | seq (first rest : YieldBody)
   | branch (yes no : YieldBody)
 
-def YieldBody.items (enabled : Bool) : YieldBody → List YieldExpr
+-- The source-side list is reduced by the kernel in correspondence witnesses.
+noncomputable def YieldBody.items (enabled : Bool) : YieldBody → List YieldExpr
   | .done => []
   | .emit value => [value]
   | .seq first rest => first.items enabled ++ rest.items enabled
@@ -287,22 +324,40 @@ def YieldBody.items (enabled : Bool) : YieldBody → List YieldExpr
 
 -- Follow the emitted continuations, checking both the payload expression
 -- and absence of spills. After the last item require an absorbing empty poll.
-def validatesYields (graph : Graph) (enabled : Bool) (fused : Int) :
-    List YieldExpr → Int → Bool
-  | [], resume =>
-    let finished := PollResult.returned none ⟨fused, none⟩
-    pollTree graph enabled resume false == finished &&
-      pollTree graph enabled fused false == finished
-  | value :: rest, resume =>
+noncomputable def validatesYields (graph : Graph) (enabled : Bool) (fused : Int) :
+    List YieldExpr → Int → Bool :=
+  let finish (resume : Int) :=
+    (pollTree graph enabled resume false).finishedAt fused &&
+      (pollTree graph enabled fused false).finishedAt fused
+  List.foldr (fun value remaining resume =>
     match pollTree graph enabled resume false with
     | .returned (some actual) ⟨next, none⟩ =>
-      actual == value.symbolic && validatesYields graph enabled fused rest next
-    | _ => false
+      actual == value.symbolic && remaining next
+    | _ => false) finish
 
-def sourceYieldTrace (low high : Int64) : Nat → List YieldExpr → List (Option Int64)
-  | 0, _ => []
-  | n + 1, [] => none :: sourceYieldTrace low high n []
-  | n + 1, x :: xs => some (x.eval low high) :: sourceYieldTrace low high n xs
+private theorem validatesYields_cons (graph : Graph) (enabled : Bool) (fused : Int)
+    (value : YieldExpr) (rest : List YieldExpr) (resume : Int) :
+    validatesYields graph enabled fused (value :: rest) resume =
+      (match pollTree graph enabled resume false with
+       | .returned (some actual) ⟨next, none⟩ =>
+         actual == value.symbolic && validatesYields graph enabled fused rest next
+       | _ => false) := rfl
+
+noncomputable def sourceYieldTrace (low high : Int64) (count : Nat) :
+    List YieldExpr → List (Option Int64) :=
+  Nat.rec (motive := fun _ => List YieldExpr → List (Option Int64))
+    (fun _ => [])
+    (fun _ recur values => match values with
+      | [] => none :: recur []
+      | x :: xs => some (x.eval low high) :: recur xs) count
+
+private theorem sourceYieldTrace_nil_succ (low high : Int64) (n : Nat) :
+    sourceYieldTrace low high (n + 1) [] = none :: sourceYieldTrace low high n [] := rfl
+
+private theorem sourceYieldTrace_cons_succ (low high : Int64) (n : Nat) (x : YieldExpr)
+    (xs : List YieldExpr) :
+    sourceYieldTrace low high (n + 1) (x :: xs) =
+      some (x.eval low high) :: sourceYieldTrace low high n xs := rfl
 
 private theorem validated_trace (g : Graph) (enabled : Bool) (fused : Int)
     (low high : Int64) (count : Nat) (xs : List YieldExpr) (resume : Int)
@@ -314,18 +369,18 @@ private theorem validated_trace (g : Graph) (enabled : Bool) (fused : Int)
   | succ n ih =>
     cases xs with
     | nil =>
-      simp only [validatesYields, Bool.and_eq_true, beq_iff_eq] at valid
+      simp only [validatesYields, List.foldr_nil, Bool.and_eq_true, PollResult.finishedAt_eq_true] at valid
       have step : poll g enabled low high resume = some (none, fused) := by
         simp [poll, pollFrame, valid.1, PollResult.observe]
       have again : validatesYields g enabled fused [] fused = true := by
-        simp [validatesYields, valid.2]
+        simp [validatesYields, PollResult.finishedAt_eq_true, valid.2]
       have tail := ih [] fused again
       cases h : trace (poll g enabled low high) n fused with
       | none => simp [h] at tail
-      | some p => simpa [trace, step, h, sourceYieldTrace] using (show
+      | some p => simpa [trace_succ, step, h, sourceYieldTrace_nil_succ] using (show
           p.1 = sourceYieldTrace low high n [] from by simpa [h] using tail)
     | cons x xs =>
-      simp only [validatesYields] at valid
+      simp only [validatesYields_cons] at valid
       split at valid <;> try contradiction
       rename_i actual next tree
       simp only [Bool.and_eq_true, beq_iff_eq] at valid
@@ -334,7 +389,7 @@ private theorem validated_trace (g : Graph) (enabled : Bool) (fused : Int)
       have tail := ih xs next valid.2
       cases h : trace (poll g enabled low high) n next with
       | none => simp [h] at tail
-      | some p => simpa [trace, step, h, sourceYieldTrace] using (show
+      | some p => simpa [trace_succ, step, h, sourceYieldTrace_cons_succ] using (show
           p.1 = sourceYieldTrace low high n xs from by simpa [h] using tail)
 
 -- For any source in this fragment and any projected lowering that passes
@@ -352,31 +407,33 @@ theorem finite_generator_correspondence (body : YieldBody) (g : Graph) (entry fu
 
 -- Check a productive period, retaining its end PC so the caller can certify
 -- both a cold entry and the back edge without assigning source-level labels.
-def scanPeriod (g : Graph) : List YieldExpr → Int → Option Int
-  | [], pc => some pc
-  | x :: xs, pc => do
-    let .returned (some actual) ⟨next, none⟩ := pollTree g true pc false | none
-    if actual != x.symbolic then none else
-      scanPeriod g xs next
+private noncomputable def scanYield (g : Graph) (pc : Int) (x : YieldExpr) : Option Int := do
+  let .returned (some actual) ⟨next, none⟩ := pollTree g true pc false | none
+  if actual != x.symbolic then none else some next
+
+noncomputable def scanPeriod (g : Graph) (yields : List YieldExpr) (pc : Int) : Option Int :=
+  yields.foldlM (scanYield g) pc
 
 private theorem scan_cons (g : Graph) (x : YieldExpr) (xs : List YieldExpr) (pc stop : Int)
     (ok : scanPeriod g (x :: xs) pc = some stop) :
     ∃ next, (∀ low high, poll g true low high pc = some (some (x.eval low high), next)) ∧
       scanPeriod g xs next = some stop := by
-  simp only [scanPeriod] at ok
+  simp only [scanPeriod, List.foldlM_cons, scanYield] at ok
   split at ok <;> try contradiction
   rename_i actual next tree
   by_cases h : actual = x.symbolic
   · exact ⟨next, fun low high => by
         simp [poll, pollFrame, tree, h, PollResult.observe, eval_symbolic],
-      by simpa [h] using ok⟩
+      by simpa [h, scanPeriod] using ok⟩
   · simp [h] at ok
 
-def periodTrace (low high : Int64) (first : YieldExpr) (rest : List YieldExpr) :
-    Nat → List YieldExpr → List (Option Int64)
-  | 0, _ => []
-  | n + 1, [] => some (first.eval low high) :: periodTrace low high first rest n rest
-  | n + 1, x :: xs => some (x.eval low high) :: periodTrace low high first rest n xs
+noncomputable def periodTrace (low high : Int64) (first : YieldExpr) (rest : List YieldExpr) (count : Nat) :
+    List YieldExpr → List (Option Int64) :=
+  Nat.rec (motive := fun _ => List YieldExpr → List (Option Int64))
+    (fun _ => [])
+    (fun _ recur suffix => match suffix with
+      | [] => some (first.eval low high) :: recur rest
+      | x :: xs => some (x.eval low high) :: recur xs) count
 
 theorem periodic_generator_correspondence (g : Graph) (first : YieldExpr)
     (rest : List YieldExpr) (loopPc : Int)
@@ -396,7 +453,7 @@ theorem periodic_generator_correspondence (g : Graph) (first : YieldExpr)
       have tail := ih xs next following
       cases h : trace (poll g true low high) n next with
       | none => simp [h] at tail
-      | some p => simpa [trace, obs, h] using (show
+      | some p => simpa [trace_succ, obs, h] using (show
           p.1 = periodTrace low high first rest n xs from by simpa [h] using tail)
     cases suffix with
     | nil =>
@@ -404,7 +461,7 @@ theorem periodic_generator_correspondence (g : Graph) (first : YieldExpr)
       exact step (eq ▸ cycle)
     | cons x xs => exact step valid
 
-def whileTrace (enabled : Bool) (period : List YieldExpr) (low high : Int64) (count : Nat) :
+noncomputable def whileTrace (enabled : Bool) (period : List YieldExpr) (low high : Int64) (count : Nat) :
     List (Option Int64) :=
   if enabled then
     match period with

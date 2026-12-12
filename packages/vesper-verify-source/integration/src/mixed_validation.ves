@@ -1,0 +1,53 @@
+use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
+use @vesper/verify-source::boolean_contract::check_all;
+use @vesper/coma::contract::VERIFIED;
+
+const RECORDS: Str = " pub struct ClauseDatabase {pub literals:ChunkSeq[u64],pub offsets:ChunkSeq[u64]}";
+const GUARD: Str = "pub fn validate(in clauses:ClauseDatabase)->bool ensures result ==> !(clauses.offsets.len()==0) ";
+const FROM_CALL: Str = "pub fn forward(x:u64)->Option[u64] ensures match result {Option::Some(_) => match positive(x) {Option::Some(_) => true,Option::None => false,},Option::None => true,} ";
+const PROBE: Str = " fn positive(x:u64)->Option[u64] {if x==0 {Option::None} else {Option::Some(x)}}";
+const MATCH_CALL: Str = "pub fn valid(x:u64)->bool ensures result ==> match positive(x) {Option::Some(_) => true,Option::None => false,} ";
+const PROJECT: Str = "pub fn consistent(in kinds:ChunkSeq[u64])->bool ensures result ==> clause_has_kind(in kinds) ";
+const HELPERS: Str = " fn clause_has_kind(in kinds:ChunkSeq[u64])->bool {kinds.len()>0} fn check(in kinds:ChunkSeq[u64])->bool {kinds.len()<2}";
+
+fn accepts(in signature: Str, in body: Str, in helpers: Str) -> bool {
+    let mut text = String::new();
+    text.push_str(in signature);
+    text.push_str(in body);
+    text.push_str(in helpers);
+    text.push_str(in RECORDS);
+    check_all(in text.as_str(), DEFAULT_SEARCH_BUDGET) == VERIFIED
+}
+
+test {
+    fn test_initial_guard_rejects_on_the_claimed_field() -> bool {
+        accepts(in GUARD, in "{if clauses.offsets.len()==0 {return false;} true}", in "")
+            && !accepts(in GUARD, in "{if clauses.literals.len()==0 {return false;} true}", in "")
+            && !accepts(in GUARD, in "{if clauses.offsets.len()==0 {return true;} true}", in "")
+    }
+    fn test_option_propagation_requires_the_same_argument() -> bool {
+        accepts(in FROM_CALL, in "{let y=positive(x)?;Option::Some(y)}", in PROBE)
+            && !accepts(in FROM_CALL, in "{let y=positive(1)?;Option::Some(y)}", in PROBE)
+    }
+    fn test_option_rejection_must_abort_before_success() -> bool {
+        accepts(
+            in MATCH_CALL,
+            in "{let y=match positive(x){Option::Some(v)=>v,Option::None=>return false,};y!=0}",
+            in PROBE
+        )
+            && !accepts(
+                in MATCH_CALL,
+                in "{let y=match positive(x){Option::Some(v)=>v,Option::None=>return true,};y!=0}",
+                in PROBE
+            )
+    }
+    fn test_required_conjunct_cannot_be_bypassed() -> bool {
+        accepts(in PROJECT, in "{clause_has_kind(in kinds)&&check(in kinds)}", in HELPERS)
+            && !accepts(in PROJECT, in "{clause_has_kind(in kinds)||check(in kinds)}", in HELPERS)
+            && !accepts(
+                in PROJECT,
+                in "{clause_has_kind(in kinds)&&check(in kinds)||true}",
+                in HELPERS
+            )
+    }
+}

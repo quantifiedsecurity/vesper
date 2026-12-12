@@ -1,0 +1,359 @@
+// Source-level postconditions for the closed lexer equations. All scans use
+// induction on finite normal executions. Checked arithmetic on such paths
+// agrees with integer arithmetic. No concrete input accessor is evaluated.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use self::affine_state::{Inequality, new, variable, literal, combine, contradiction_with_receipts};
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, VERIFIED, REFUTED, UNKNOWN, check_with_receipts};
+use @vesper/coma::recipe::{formula_new, atom, assume, assertion};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_eof, k_l_brace, k_fn};
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, trivia_kind
+};
+use @vesper/front::diag::diags_new;
+use @vesper/front::util::w32;
+
+const PAYLOAD: u64 = 1;
+const STEP: u64 = 2;
+const NONDECREASING: u64 = 3;
+const RAW: u64 = 4;
+const END: u64 = 5;
+const START: u64 = 6;
+const OFFSET: u64 = 7;
+const SUFFIX: u64 = 8;
+const EXPONENT: u64 = 9;
+const KEYWORD: u64 = 10;
+const EMPTY_WORD: u64 = 11;
+const QUOTE: u64 = 12;
+const INDENT: u64 = 13;
+const PROJECTION_DIRECTIONS: u64 = 2;
+const LEFT: u64 = 0;
+const RIGHT: u64 = 1;
+const MIDDLE: u64 = 2;
+const COLUMN_COUNT: u64 = 3;
+const FENCE_WIDTH: u64 = 3;
+pub const MARKER: Str = "fn triple_quote";
+
+fn select(in p: Parser, in src: Slice[u8]) -> Option[u64] {
+    if spells(in p, in src, in "fail_tok")
+        || spells(in p, in src, in "fail_p")
+        || spells(in p, in src, in "fail_i")
+        || spells(in p, in src, in "fail_lexer")
+    {
+        return Option::Some(PAYLOAD);
+    }
+    if spells(in p, in src, in "scan_block")
+        || spells(in p, in src, in "scan_string")
+        || spells(in p, in src, in "scan_multiline")
+    {
+        return Option::Some(STEP);
+    }
+    if spells(in p, in src, in "scan_quoted_end") {
+        return Option::Some(NONDECREASING);
+    }
+    if spells(in p, in src, in "scan_raw_string") {
+        return Option::Some(RAW);
+    }
+    if spells(in p, in src, in "check_byte_string") {
+        return Option::Some(END);
+    }
+    if spells(in p, in src, in "character_token") || spells(in p, in src, in "integer_token") {
+        return Option::Some(START);
+    }
+    if spells(in p, in src, in "number")
+        || spells(in p, in src, in "punct")
+        || spells(in p, in src, in "lex_at")
+    {
+        return Option::Some(OFFSET);
+    }
+    if spells(in p, in src, in "integer_suffix_end")
+        || spells(in p, in src, in "float_suffix_end")
+    {
+        return Option::Some(SUFFIX);
+    }
+    if spells(in p, in src, in "exponent_end") {
+        return Option::Some(EXPONENT);
+    }
+    if spells(in p, in src, in "keyword") {
+        return Option::Some(KEYWORD);
+    }
+    if spells(in p, in src, in "word") {
+        return Option::Some(EMPTY_WORD);
+    }
+    if spells(in p, in src, in "triple_quote") {
+        return Option::Some(QUOTE);
+    }
+    if spells(in p, in src, in "valid_multiline_indent") {
+        return Option::Some(INDENT);
+    }
+    Option::None
+}
+
+fn clause(inout p: Parser, in src: Slice[u8], rule: u64) -> bool {
+    if rule == PAYLOAD {
+        return words(inout p, in src, in "try_ensures Fail [ Diag ] ( code ) => code = ~ = d");
+    }
+    if !take_word(inout p, in src, in "ensures") {
+        return false;
+    }
+    if rule == STEP {
+        return words(inout p, in src, in "result > i");
+    }
+    if rule == RAW {
+        return words(inout p, in src, in "hashes >= 0 == > result > i");
+    }
+    if rule == NONDECREASING {
+        return words(inout p, in src, in "result >= i");
+    }
+    if rule == END {
+        return words(inout p, in src, in "result == end");
+    }
+    if rule == START {
+        return words(inout p, in src, in "result . start == start");
+    }
+    if rule == OFFSET {
+        return words(inout p, in src, in "result . start == i");
+    }
+    if rule == SUFFIX {
+        return words(inout p, in src, in "result >= at");
+    }
+    if rule == EXPONENT {
+        return words(inout p, in src, in "result == - 1 || result > i");
+    }
+    if rule == KEYWORD {
+        return words(inout p, in src, in "result >= 0");
+    }
+    if rule == EMPTY_WORD {
+        return words(inout p, in src, in "end == start == > result == 0");
+    }
+    if rule == QUOTE {
+        return words(inout p, in src, in "result == > source_byte ( i ) == quote_byte ( )");
+    }
+    rule == INDENT && words(inout p, in src, in "result == > t . end > t . start")
+}
+
+fn closed(inout p: Parser, in erased: Slice[u8]) -> Option[u64] {
+    if has_contract(in erased) {
+        return Option::None;
+    }
+    let source = String::from_utf8(in erased)?;
+    let mut decline = 0u64;
+    let l = lowered_from_source(in source.as_str(), inout decline)?;
+    let mut d = diags_new();
+    let mut tokens = lex_spec_with_limits(
+        in erased,
+        inout d,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if tokens.rejected || tokens.limited || d.code.len() != 0 {
+        return Option::None;
+    }
+    swap(inout p.tokens, inout tokens);
+    p.pos = 0;
+    p.last_end = 0;
+    while trivia_kind(kind(in p)) {
+        advance(inout p);
+    }
+    let seed = self::parser_scanner::lexer_equations(inout p, in erased, in l);
+    swap(inout p.tokens, inout tokens);
+    seed
+}
+
+// When triple_quote returns true, every comparison succeeded. The byte
+// provider may give arbitrary answers, but the first comparison is shared.
+fn quote_implication(budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let first = atom(inout f)?;
+    let second = atom(inout f)?;
+    let third = atom(inout f)?;
+    let pair = assertion(inout f, first, second)?;
+    let result = assertion(inout f, pair, third)?;
+    let truth = assume(inout f, first, first)?;
+    let goal = assume(inout f, result, first)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        truth,
+        goal,
+        budget,
+        inout receipts
+    ))
+}
+
+fn le(x: u64, y: u64) -> Inequality {
+    Inequality { lhs: x, rhs: y, strict: false }
+}
+
+fn lt(x: u64, y: u64) -> Inequality {
+    Inequality { lhs: x, rhs: y, strict: true }
+}
+
+fn equality(rule: u64) -> bool {
+    rule == PAYLOAD || rule == END || rule == START || rule == OFFSET || rule == EMPTY_WORD
+}
+
+fn arithmetic(
+    rule: u64,
+    seed: u64,
+    in vc: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut a = new(COLUMN_COUNT);
+    let x = variable(inout a, LEFT)?;
+    let y = variable(inout a, RIGHT)?;
+    let m = variable(inout a, MIDDLE)?;
+    let zero = literal(inout a, 0);
+    let one = literal(inout a, 1);
+    let next = combine(inout a, x, one, false)?;
+    let empty = ChunkSeq::new[Inequality]();
+    let mut path = ChunkSeq::new[Inequality]();
+    let mut violations = ChunkSeq::new[Inequality]();
+    if equality(rule) {
+        // x is an arbitrary observable of the input. Err(d)? propagates
+        // d unchanged. Every token start argument is forwarded unchanged,
+        // and recursive byte validation retains its original end parameter.
+        // Substituting the constructor projection leaves the same term.
+        let mut expected = x;
+        let mut actual = x;
+        if rule == EMPTY_WORD {
+            // Equal bounds select pack's immediate return of its seed.
+            path.push(le(x, y));
+            path.push(le(y, x));
+            expected = zero;
+            actual = literal(inout a, seed);
+        }
+        violations.push(lt(actual, expected));
+        violations.push(lt(expected, actual));
+    } else if rule == INDENT {
+        // Use the interior positions x = t.start + 3 and y = t.end - 3.
+        // Success implies x <= opening_break < indent <= y, since
+        // indent_left never advances. Recover the original span endpoints.
+        let width = literal(inout a, FENCE_WIDTH);
+        let opening = combine(inout a, x, width, true)?;
+        let closing = combine(inout a, y, width, false)?;
+        path.push(lt(x, m));
+        path.push(le(m, y));
+        violations.push(le(closing, opening));
+    } else if rule == KEYWORD || rule == SUFFIX {
+        // Each checked kind literal is nonnegative. The suffix alternatives
+        // likewise return at plus a nonnegative literal (including zero).
+        let base = if rule == KEYWORD { zero } else { x };
+        path.push(le(zero, m));
+        let end = combine(inout a, base, m, false)?;
+        violations.push(lt(end, base));
+    } else {
+        // The scan equations either return the original position (quoted
+        // delimiter), advance at least once, or recurse on a later index.
+        // For exponent_end the -1 arm satisfies the first disjunct directly.
+        // Otherwise scan_decimal begins at i+1 or i+2 and cannot retreat.
+        // For raw_quote the recursive start is at least i+1 and the closing
+        // delimiter advances by one plus the nonnegative hash count.
+        let strict = rule != NONDECREASING;
+        if rule == RAW {
+            path.push(le(zero, m));
+            let close = combine(inout a, next, m, false)?;
+            violations.push(le(close, x));
+        }
+        if !strict {
+            violations.push(lt(x, x));
+        }
+        path.push(le(next, y));
+        violations.push(if strict { le(y, x) } else { lt(y, x) });
+    }
+    if contradiction_with_receipts(
+        in a,
+        in empty,
+        in path,
+        Option::None,
+        in vc,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return Option::None;
+    }
+    for violation in violations {
+        let status = contradiction_with_receipts(
+            in a,
+            in empty,
+            in path,
+            Option::Some(violation),
+            in vc,
+            budget,
+            inout receipts
+        );
+        if status != VERIFIED {
+            return Option::Some(status);
+        }
+    }
+    Option::Some(VERIFIED)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let rule = select(in p, in src)?;
+    loop {
+        if spells(in p, in src, in "ensures") || spells(in p, in src, in "try_ensures") {
+            break;
+        }
+        if kind(in p) == k_l_brace() || kind(in p) == k_eof() || kind(in p) == k_fn() {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !clause(inout p, in src, rule) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !spells(in p, in src, in "{") {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let seed = closed(inout p, in erased.as_slice())?;
+    if capture == Capture::CountGoals {
+        let count = if equality(rule) || rule == RAW || rule == NONDECREASING {
+            PROJECTION_DIRECTIONS
+        } else {
+            1
+        };
+        capture = Capture::CountedCompilerStructuralGoals(count);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = if rule == QUOTE {
+        quote_implication(budget, inout receipts)
+    } else {
+        arithmetic(rule, seed, in src[start..end], budget, inout receipts)
+    };
+    let verdict = status.unwrap_or(INVALID);
+    if verdict == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: verdict, start: start, end: end })
+}

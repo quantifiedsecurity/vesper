@@ -1,0 +1,458 @@
+// Structural premises for the run and partition induction rules. Only a
+// closed helper graph is accepted. A call by itself supplies no summary.
+// The held item and predecessor are tracked through separate writes.
+use self::boolean_contract::{Parser, kind, words, take_word};
+use self::generic_slice_read::unsigned_literal;
+use @vesper/front::kinds::k_eof;
+
+pub copy struct Insertion {
+    pub on_less: bool,
+    pub otherwise: bool,
+    pub moves_old: bool,
+    pub places_held: bool
+}
+
+pub fn choice(inout p: Parser, in src: Slice[u8], in yes: Str, in no: Str) -> Option[bool] {
+    if take_word(inout p, in src, in yes) {
+        return Option::Some(true);
+    }
+    if take_word(inout p, in src, in no) {
+        return Option::Some(false);
+    }
+    Option::None
+}
+
+pub const COMPARE_HEADER: Str = "pub fn lt [ T : mod copy + Ord ] ( a : T , b : T ) -> bool";
+pub const INDEX_HEADER: Str = "fn lt_at [ T : mod copy + Ord ] ( in s : Slice [ T ] , i : u64 , j : u64 ) -> bool";
+pub const SWAP_HEADER: Str = "pub fn swap_at [ T : mod copy ] ( inout s : Slice [ T ] , i : u64 , j : u64 )";
+
+pub fn load_pair(inout p: Parser, in src: Slice[u8]) -> bool {
+    take_word(inout p, in src, in "{")
+        && words(
+            inout p,
+            in src,
+            in "guard let Option :: Some ( a ) = s . try_get ( i ) else { return false ; } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "guard let Option :: Some ( b ) = s . try_get ( j ) else { return false ; } ;"
+        )
+}
+
+pub fn exchange_pair(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !(take_word(inout p, in src, in "{")
+        && words(
+            inout p,
+            in src,
+            in "guard let Option :: Some ( a ) = s . try_get ( i ) else { return ; } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "guard let Option :: Some ( b ) = s . try_get ( j ) else { return ; } ;"
+        )
+        && words(inout p, in src, in "s . try_set ( i , b ) ; s . try_set ( j ,"))
+    {
+        return Option::None;
+    }
+    let restores = choice(inout p, in src, in "a", in "b")?;
+    if !words(inout p, in src, in ") ; }") {
+        return Option::None;
+    }
+    Option::Some(restores)
+}
+
+pub fn comparator(inout p: Parser, in src: Slice[u8]) -> Option[(bool, bool)] {
+    if !words(inout p, in src, in "{ match a . cmp ( b ) { Less =>") {
+        return Option::None;
+    }
+    let on_less = choice(inout p, in src, in "true", in "false")?;
+    if !words(inout p, in src, in ", _ =>") {
+        return Option::None;
+    }
+    let otherwise = choice(inout p, in src, in "true", in "false")?;
+    if !words(inout p, in src, in ", } }") {
+        return Option::None;
+    }
+    Option::Some((on_less, otherwise))
+}
+
+pub fn insertion(inout p: Parser, in src: Slice[u8], stable: bool) -> Option[Insertion] {
+    if !words(inout p, in src, in COMPARE_HEADER) {
+        return Option::None;
+    }
+    let (on_less, otherwise) = comparator(inout p, in src)?;
+    if !stable
+        && !(words(inout p, in src, in INDEX_HEADER)
+            && load_pair(inout p, in src)
+            && words(inout p, in src, in "lt ( a , b ) }")
+            && words(inout p, in src, in SWAP_HEADER)
+            && exchange_pair(inout p, in src) == Option::Some(true))
+    {
+        return Option::None;
+    }
+    if !words(
+        inout p,
+        in src,
+        in "pub fn insertion [ T : mod copy + Ord ] ( inout s : Slice [ T ] , lo : u64 , hi : u64 ) {"
+    )
+        || !words(inout p, in src, in "let mut i = wrapping_add ( lo , 1 ) ; while i < hi {")
+        || !words(
+            inout p,
+            in src,
+            in "when let Option :: Some ( x ) = s . try_get ( i ) { let mut j = i ; while lo < j {"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "let k = wrapping_sub ( j , 1 ) ; let y = s . try_get ( k ) . unwrap_or ( x ) ;"
+        )
+        || !words(inout p, in src, in "if ! lt ( x , y ) { break ; } s . try_set ( j ,")
+    {
+        return Option::None;
+    }
+    let moves_old = choice(inout p, in src, in "y", in "x")?;
+    if !words(inout p, in src, in ") ; j = k ; }") {
+        return Option::None;
+    }
+    let places_held = if take_word(inout p, in src, in "s") {
+        if !words(inout p, in src, in ". try_set ( j , x ) ;") {
+            return Option::None;
+        }
+        true
+    } else {
+        false
+    };
+    if !words(inout p, in src, in "} i = wrapping_add ( i , 1 ) ; } }") {
+        return Option::None;
+    }
+    Option::Some(Insertion {
+        on_less: on_less,
+        otherwise: otherwise,
+        moves_old: moves_old,
+        places_held: places_held
+    })
+}
+
+// The natural run boundary theorem requires a positive initial width.
+// run_end_word_toNat proves the literal word code on the entire interval.
+fn boundaries(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !words(inout p, in src, in "const RUN : u64 =") {
+        return false;
+    }
+    let width = unsigned_literal(inout p, in src).unwrap_or(0);
+    width > 0
+        && words(
+            inout p,
+            in src,
+            in "; fn min_u64 ( a : u64 , b : u64 ) -> u64 { if a < b { a } else { b } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn run_end ( start : u64 , width : u64 , limit : u64 ) -> u64 {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if width <= wrapping_sub ( limit , start ) { wrapping_add ( start , width ) } else { limit } }"
+        )
+}
+
+// The left run wins ties. Check the surviving slice endpoints as well as
+// the ordinary write, so both terminal arms implement merge_frame.
+fn merge(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn write_next [ T : mod copy ] ( inout dst : Slice [ T ] , index : u64 , value : T ) -> u64 {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "dst . try_set ( index , value ) ; wrapping_add ( index , 1 ) }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn merge [ T : mod copy + Ord ] ( in src : Slice [ T ] , inout dst : Slice [ T ] , lo : u64 , mid : u64 , hi : u64 ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mut left = lo ; let mut right = mid ; let mut r#out = lo ; loop { if left >= mid || right >= hi { break ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "guard let Option :: Some ( a ) = src . try_get ( left ) else { left = mid ; continue ; } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "guard let Option :: Some ( b ) = src . try_get ( right ) else { right = hi ; continue ; } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let value = if lt ( b , a ) { right = wrapping_add ( right , 1 ) ; b } else { left = wrapping_add ( left , 1 ) ; a } ;"
+        )
+        && words(inout p, in src, in "r#out = write_next ( inout dst , r#out , value ) ; }")
+        && words(
+            inout p,
+            in src,
+            in "if left < mid { dst . try_copy_from ( r#out , in src [ left .. mid ] ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "else if right < hi { dst . try_copy_from ( r#out , in src [ right .. hi ] ) ; } }"
+        )
+}
+
+pub fn passes(inout p: Parser, in src: Slice[u8]) -> bool {
+    boundaries(inout p, in src)
+        && merge(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "fn pass [ T : mod copy + Ord ] ( in src : Slice [ T ] , inout dst : Slice [ T ] , n : u64 , width : u64 ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mut lo : u64 = 0 ; while lo < n { let mid = run_end ( lo , width , n ) ; let hi = run_end ( mid , width , n ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "merge ( in src , inout dst , lo , mid , hi ) ; lo = hi ; } ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn merge_runs [ T : mod copy + Ord ] ( inout s : Slice [ T ] , n : u64 , run : u64 , first : T ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mut scratch : ChunkSeq [ T ] = ChunkSeq :: with_capacity [ T ] ( n ) ; scratch . resize ( n , first ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mut width = min_u64 ( run , n ) ; let mut in_scratch = false ; while width < n {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if in_scratch { pass ( in scratch . as_slice ( ) , inout s , n , width ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "else { pass ( in s , inout scratch . as_slice_mut ( ) , n , width ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "in_scratch = ! in_scratch ; width = run_end ( width , width , n ) ; } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if in_scratch { s . try_copy_from ( 0 , in scratch . as_slice ( ) ) ; } }"
+        )
+}
+
+// Child selection and the two decreasing loops instantiate
+// SortPartitionSource.sift_refines and Heap.BuildRun / Heap.DrainRun.
+fn heap(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn sift [ T : mod copy + Ord ] ( inout s : Slice [ T ] , lo : u64 , start : u64 , n : u64 ) {"
+    )
+        && words(inout p, in src, in "let mut root = start ; loop { if root >= n >> 1 { break ; }")
+        && words(
+            inout p,
+            in src,
+            in "let left = wrapping_add ( wrapping_mul ( root , 2 ) , 1 ) ; let mut child = left ; let right = wrapping_add ( left , 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if right < n && lt_at ( in s , wrapping_add ( lo , left ) , wrapping_add ( lo , right ) ) { child = right ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if ! lt_at ( in s , wrapping_add ( lo , root ) , wrapping_add ( lo , child ) ) { break ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "swap_at ( inout s , wrapping_add ( lo , root ) , wrapping_add ( lo , child ) ) ; root = child ; } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub fn heapsort [ T : mod copy + Ord ] ( inout s : Slice [ T ] , lo : u64 , hi : u64 ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let n = wrapping_sub ( hi , lo ) ; let mut i = n >> 1 ; loop { if i == 0 { break ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "i = wrapping_sub ( i , 1 ) ; sift ( inout s , lo , i , n ) ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mut end = n ; loop { if end < 2 { break ; } end = wrapping_sub ( end , 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "swap_at ( inout s , lo , wrapping_add ( lo , end ) ) ; sift ( inout s , lo , 0 , end ) ; } }"
+        )
+}
+
+// median_preparation allows every choice of conditional swaps. The
+// following scans must use the cached payloads from the current iteration.
+fn partition(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn median3 [ T : mod copy + Ord ] ( inout s : Slice [ T ] , a : u64 , b : u64 , c : u64 ) {"
+    )
+        && words(inout p, in src, in "if lt_at ( in s , b , a ) { swap_at ( inout s , a , b ) ; }")
+        && words(inout p, in src, in "if lt_at ( in s , c , b ) { swap_at ( inout s , b , c ) ;")
+        && words(
+            inout p,
+            in src,
+            in "if lt_at ( in s , b , a ) { swap_at ( inout s , a , b ) ; } } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn partition_at [ T : mod copy + Ord ] ( inout s : Slice [ T ] , lo : u64 , hi : u64 , p : T ) -> u64 {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let last = wrapping_sub ( hi , 1 ) ; let mut i = lo ; let mut j = hi ; let mut xi = p ; let mut xj = p ; loop {"
+        )
+        && words(inout p, in src, in "loop { i = wrapping_add ( i , 1 ) ; if i >= last { break ; }")
+        && words(
+            inout p,
+            in src,
+            in "xi = s . try_get ( i ) . unwrap_or ( p ) ; if ! lt ( xi , p ) { break ; } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "loop { j = wrapping_sub ( j , 1 ) ; xj = s . try_get ( j ) . unwrap_or ( p ) ; if ! lt ( p , xj ) { break ; } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if i >= j { break ; } s . try_set ( i , xj ) ; s . try_set ( j , xi ) ; }"
+        )
+        && words(inout p, in src, in "s . try_set ( lo , xj ) ; s . try_set ( j , p ) ; j }")
+}
+
+pub fn quick(inout p: Parser, in src: Slice[u8]) -> bool {
+    heap(inout p, in src)
+        && partition(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "fn quick [ T : mod copy + Ord ] ( inout s : Slice [ T ] , lo0 : u64 , hi0 : u64 , limit0 : u64 ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let mut lo = lo0 ; let mut hi = hi0 ; let mut limit = limit0 ; loop {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if wrapping_sub ( hi , lo ) <= 16 { insertion ( inout s , lo , hi ) ; break ; }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if limit == 0 { heapsort ( inout s , lo , hi ) ; break ; } limit = wrapping_sub ( limit , 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let last = wrapping_sub ( hi , 1 ) ; let mid = wrapping_add ( lo , wrapping_sub ( hi , lo ) >> 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "median3 ( inout s , lo , mid , last ) ; swap_at ( inout s , lo , mid ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let p = match s . try_get ( lo ) { Option :: Some ( v ) => partition_at ( inout s , lo , hi , v ) , Option :: None => lo , } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let after = wrapping_add ( p , 1 ) ; if wrapping_sub ( p , lo ) < wrapping_sub ( hi , after ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "quick ( inout s , lo , p , limit ) ; lo = after ; } else { quick ( inout s , after , hi , limit ) ; hi = p ; } } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub fn depth_limit ( n : u64 ) -> u64 { wrapping_mul ( widen_u64 ( wrapping_sub ( 64 , leading_zeros_u64 ( n ) ) ) , 2 ) }"
+        )
+}
+
+// The control constructs must denote the actual hygienic templates.
+// The proof never assumes that a caller-supplied sugar has its usual meaning.
+pub fn guard_rule(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "pub sugar guard : stmt { rule ( guard let $ pat : pat = $ rhs : expr else $ diverge : block ; $ .. rest : stmts ) => {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "match $ rhs { $ pat => { $ .. rest } , _ => { let rejected : Never = $ diverge ; rejected } , } } }"
+        )
+}
+
+pub fn standard_control(inout p: Parser, in src: Slice[u8]) -> bool {
+    guard_rule(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "pub sugar when : stmt { rule ( when let $ pat : pat = $ rhs : expr $ body : block ) => { match $ rhs { $ pat => $ body , _ => { } , } } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub sugar while : expr { rule ( while $ left : ident < $ right : ident $ body : block ) => {"
+        )
+        && words(inout p, in src, in "loop { if ! ( $ left < $ right ) { break ; } $ body ; } }")
+        && words(
+            inout p,
+            in src,
+            in "rule ( while ( $ condition : block ) $ body : block ) => { loop { if ! ( $ condition ) { break ; } $ body ; } } }"
+        )
+        && kind(in p) == k_eof()
+}

@@ -1,0 +1,401 @@
+// Necessary conditions for accepting a mixed proof. Compare the live entry
+// guard to the postcondition before abstracting the continuation as arbitrary.
+// Borrowed parameters are immutable. Calls in a guard have no effects, blocks
+// or assignments; the same tokens must appear in both observations.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use @vesper/check-lower-input::lowered_option_source;
+use @vesper/coma::contract::{check_with_receipts, VERIFIED, INVALID, UNKNOWN};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{
+    k_lower, k_upper, k_int, k_in, k_l_paren, k_r_paren, k_comma, k_dot, k_and, k_or, k_ne, k_eq_eq,
+    k_bang, k_lt, k_le, k_gt, k_ge, k_slash, k_l_bracket, k_r_bracket, k_colon
+};
+use @vesper/front::lex::{token_end, trivia_kind};
+use @vesper/front::util::w32;
+
+pub const DATABASE: Str = "pub struct ClauseDatabase";
+const SOME: Str = "match result { Option :: Some ( _ ) =>";
+const NONE: Str = ", Option :: None => true , }";
+const PRESENT: Str = "{ Option :: Some ( _ ) => true , Option :: None => false , }";
+const INPUTS: Str = "( in input : ChunkSeq [ u64 ] , in kinds : ChunkSeq [ u64 ] ) -> bool";
+const OFFSET_PROOF: Str = "forall ( | i : Int | ( 0 <= i && i < input . len ( ) ) == > input [ i ] >= FIRST_LITERAL && input [ i ] / LITERAL_RADIX <= kinds . len ( ) )";
+
+fn reserved(in p: Parser, in src: Slice[u8]) -> bool {
+    spells(in p, in src, in "result")
+        || spells(in p, in src, in "r#result")
+        || spells(in p, in src, in "return")
+        || spells(in p, in src, in "break")
+        || spells(in p, in src, in "continue")
+}
+
+fn header(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let moved = take_word(inout p, in src, in "sink");
+    if moved && !words(inout p, in src, in "base : ClauseDatabase ,") {
+        return Option::None;
+    }
+    while kind(in p) != k_r_paren() {
+        let k = kind(in p);
+        if (k != k_lower()
+            && k != k_upper()
+            && k != k_in()
+            && k != k_comma()
+            && k != k_l_bracket()
+            && k != k_r_bracket()
+            && k != k_colon())
+            || reserved(in p, in src)
+            || spells(in p, in src, in "inout")
+        {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    if !words(inout p, in src, in ") ->") {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in "bool") {
+        return Option::Some(false);
+    }
+    if !words(inout p, in src, in "Option [") {
+        return Option::None;
+    }
+    let mut depth = 1u64;
+    while depth != 0 {
+        let k = kind(in p);
+        if k == k_l_bracket() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_bracket() {
+            depth = wrapping_sub(depth, 1);
+        } else if k != k_upper()
+            && k != k_lower()
+            && k != k_comma()
+            && k != k_l_paren()
+            && k != k_r_paren()
+        {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    Option::Some(true)
+}
+
+fn guard_atom(k: u8) -> bool {
+    k == k_lower()
+        || k == k_upper()
+        || k == k_int()
+        || k == k_in()
+        || k == k_dot()
+        || k == k_and()
+        || k == k_or()
+        || k == k_ne()
+        || k == k_eq_eq()
+        || k == k_bang()
+        || k == k_lt()
+        || k == k_le()
+        || k == k_gt()
+        || k == k_ge()
+        || k == k_slash()
+}
+
+// Read through the matching close parenthesis. Commas only occur in
+// nested calls. Reject names moved or introduced by the prologue.
+fn arguments(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !take_word(inout p, in src, in "(") {
+        return false;
+    }
+    let mut depth = 1u64;
+    while depth != 0 {
+        let k = kind(in p);
+        if k == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_paren() {
+            depth = wrapping_sub(depth, 1);
+        } else if (k != k_comma() && !guard_atom(k))
+            || reserved(in p, in src)
+            || spells(in p, in src, in "db")
+            || spells(in p, in src, in "base")
+            || spells(in p, in src, in "r#db")
+            || spells(in p, in src, in "r#base")
+        {
+            return false;
+        }
+        advance(inout p);
+    }
+    true
+}
+
+fn same(inout p: Parser, in src: Slice[u8], first: u64, stop: u64) -> bool {
+    for i in first..stop {
+        if trivia_kind(p.tokens.kind.try_get(i).unwrap_or(0)) {
+            continue;
+        }
+        let expected = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
+        let actual = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+        if p.tokens.kind.try_get(i) != Option::Some(kind(in p)) || !actual.eq(in expected) {
+            return false;
+        }
+        advance(inout p);
+    }
+    true
+}
+
+fn open_body(inout p: Parser, in src: Slice[u8], optional: bool) -> Option[u64] {
+    if optional && !words(inout p, in src, in NONE) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if take_word(inout p, in src, in "{") {
+        Option::Some(end)
+    } else {
+        Option::None
+    }
+}
+
+fn rejection(inout p: Parser, in src: Slice[u8], optional: bool) -> Option[u64] {
+    let first = p.pos;
+    if !arguments(inout p, in src) {
+        return Option::None;
+    }
+    let after = p.pos;
+    let mut stop = after;
+    while stop > first && trivia_kind(p.tokens.kind.try_get(wrapping_sub(stop, 1)).unwrap_or(0)) {
+        stop = wrapping_sub(stop, 1);
+    }
+    if stop <= wrapping_add(first, 1) {
+        return Option::None;
+    }
+    let end = open_body(inout p, in src, optional)?;
+    if spells(in p, in src, in "let") && !words(inout p, in src, in "let mut db = base ;") {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "if")
+        || !same(inout p, in src, wrapping_add(first, 1), wrapping_sub(stop, 1))
+        || !words(inout p, in src, in "{ return")
+    {
+        return Option::None;
+    }
+    if optional {
+        if !words(inout p, in src, in "Option :: None ; }") {
+            return Option::None;
+        }
+    } else if !words(inout p, in src, in "false ; }") {
+        return Option::None;
+    }
+    Option::Some(end)
+}
+
+// Failure of a fallible computation must abort before an accepting value
+// can be constructed. Accept either an explicit match or Option propagation.
+fn propagation(inout p: Parser, in src: Slice[u8], optional: bool) -> Option[u64] {
+    let first = p.pos;
+    let multiply = spells(in p, in src, in "checked_mul_u64");
+    if multiply {
+        if !words(inout p, in src, in "checked_mul_u64 ( links . len ( ) , LINK_WORDS )") {
+            return Option::None;
+        }
+    } else {
+        if kind(in p) != k_lower() || reserved(in p, in src) {
+            return Option::None;
+        }
+        advance(inout p);
+        if !arguments(inout p, in src) {
+            return Option::None;
+        }
+    }
+    let stop = p.pos;
+    if !words(inout p, in src, in PRESENT) {
+        return Option::None;
+    }
+    let end = open_body(inout p, in src, optional)?;
+    if multiply {
+        if !optional
+            || !words(
+                inout p,
+                in src,
+                in "let mut data = ChunkSeq :: new [ u8 ] ( ) ; if ! has_words ( in data ,"
+            )
+            || !same(inout p, in src, first, stop)
+            || !words(inout p, in src, in "? ) { return Option :: None ; }")
+        {
+            return Option::None;
+        }
+        return Option::Some(end);
+    }
+    if !take_word(inout p, in src, in "let") || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    advance(inout p);
+    if !take_word(inout p, in src, in "=") {
+        return Option::None;
+    }
+    if optional {
+        if !same(inout p, in src, first, stop) || !words(inout p, in src, in "? ;") {
+            return Option::None;
+        }
+    } else if !take_word(inout p, in src, in "match")
+        || !same(inout p, in src, first, stop)
+        || !words(inout p, in src, in "{ Option :: Some (")
+        || kind(in p) != k_lower()
+    {
+        return Option::None;
+    } else {
+        let variable = p.pos;
+        advance(inout p);
+        let after = p.pos;
+        if !words(inout p, in src, in ") =>")
+            || !same(inout p, in src, variable, after)
+            || !words(inout p, in src, in ", Option :: None => return false , } ;")
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(end)
+}
+
+// No trailing disjunction, shadowing statement or early return may bypass
+// the first conjunct. The validator on the right may return either value.
+fn conjunct(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    let first = p.pos;
+    if !take_word(inout p, in src, in "clause_has_kind") || !arguments(inout p, in src) {
+        return Option::None;
+    }
+    let stop = p.pos;
+    let end = open_body(inout p, in src, false)?;
+    if !same(inout p, in src, first, stop)
+        || !take_word(inout p, in src, in "&&")
+        || kind(in p) != k_lower()
+        || reserved(in p, in src)
+    {
+        return Option::None;
+    }
+    advance(inout p);
+    if !arguments(inout p, in src) || !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(end)
+}
+
+// Fix any index within the input. Successful return passes the check on
+// that iteration. The earlier tag loop either rejects or leaves both
+// immutable sequences unchanged.
+fn universal(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    if !words(inout p, in src, in OFFSET_PROOF) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !words(
+        inout p,
+        in src,
+        in "{ for kind in kinds { if kind != BOOLEAN_ATOM && kind != EUF_ATOM && kind != INTEGER_ATOM { return false ; } }"
+    )
+        || !words(
+            inout p,
+            in src,
+            in "for lit in input { if lit < FIRST_LITERAL || lit / LITERAL_RADIX > kinds . len ( ) { return false ; } } true }"
+        )
+    {
+        return Option::None;
+    }
+    Option::Some(end)
+}
+
+fn proof(inout p: Parser, in src: Slice[u8], optional: bool, quantified: bool) -> Option[u64] {
+    if optional {
+        if !words(inout p, in src, in SOME) {
+            return Option::None;
+        }
+    } else if !words(inout p, in src, in "result == >") {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in "!") {
+        rejection(inout p, in src, optional)
+    } else if take_word(inout p, in src, in "match") {
+        propagation(inout p, in src, optional)
+    } else if !optional && quantified {
+        universal(inout p, in src)
+    } else if !optional {
+        conjunct(inout p, in src)
+    } else {
+        Option::None
+    }
+}
+
+// Acceptance must pass the necessary condition and the rest of the
+// computation. For a loop, instantiate at an arbitrary index. The body
+// checks that index only when it is in bounds.
+fn discharge(quantified: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let passes = atom(inout f)?;
+    let rest = atom(inout f)?;
+    let truth = assume(inout f, passes, passes)?;
+    let in_range = if quantified { atom(inout f)? } else { truth };
+    let success = assertion(inout f, passes, rest)?;
+    let replay = branch(inout f, in_range, success, rest)?;
+    let required = assume(inout f, in_range, passes)?;
+    let post = assume(inout f, replay, required)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        truth,
+        post,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in "pub fn")
+        || kind(in p) != k_lower()
+        || (!all && !spells(in p, in src, in name))
+    {
+        return Option::None;
+    }
+    advance(inout p);
+    let saved = p.pos;
+    let quantified = words(inout p, in src, in INPUTS);
+    p.pos = saved;
+    let optional = header(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures") {
+        return Option::None;
+    }
+    let end = proof(inout p, in src, optional, quantified)?;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut code = 0u64;
+    let _lowered = lowered_option_source(in executable.as_str(), inout code)?;
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = discharge(quantified, budget, inout receipts).unwrap_or(INVALID);
+    if emit && status == VERIFIED {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(status))
+}

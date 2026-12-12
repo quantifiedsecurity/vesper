@@ -1,0 +1,354 @@
+// A successful checker traversal returns zero, or a value with no place
+// for a block expression. Prove the chosen property by
+// induction on the depth of a normal call tree, including mutual recursion.
+// Every directly forwarded result must be a checked callee in the same unit.
+// There is no induction premise for an initializer: it can abort, but its
+// value is discarded. Non-local exits inside skipped expressions are refused.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, ordinary_module, spells, take_word,
+    unlocated, words
+};
+use self::declaration_context::{EFFECTS, functions, skip_to};
+use self::pact_contract::symbol;
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, VERIFIED, UNKNOWN};
+use @vesper/coma::recipe::{Formula, formula_new, atom, assertion, assume, branch};
+use self::checker_guard::{Claim};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/front::kinds::{k_lower, k_upper};
+use @vesper/front::lex::{token_end, token_sym};
+use @vesper/front::util::w32;
+
+pub const CHECKER_ERROR: Str = "CheckError";
+const MAX_NESTING: u64 = 64;
+const MAX_CALLEES: u64 = 64;
+
+fn has(in names: ChunkSeq[u32], id: u32) -> bool {
+    for x in names {
+        if x == id {
+            return true;
+        }
+    }
+    false
+}
+
+fn identifier(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    if kind(in p) != k_lower()
+        || @vesper-std/bytes::views::starts_with(
+            in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)],
+            in "r#".as_bytes()
+        )
+    {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())
+}
+
+fn parameters(inout p: Parser, in src: Slice[u8]) -> Option[ChunkSeq[u32]] {
+    let mut locals = ChunkSeq::new[u32]();
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    while kind(in p) != @vesper/front::kinds::k_r_paren() {
+        locals.push(identifier(inout p, in src)?);
+        if !take_word(inout p, in src, in ":")
+            || !(kind(in p) == k_upper()
+                || spells(in p, in src, in "i64")
+                || spells(in p, in src, in "bool"))
+        {
+            return Option::None;
+        }
+        advance(inout p);
+        if !take_word(inout p, in src, in ",") && !spells(in p, in src, in ")") {
+            return Option::None;
+        }
+    }
+    advance(inout p);
+    if !take_word(inout p, in src, in "->") {
+        return Option::None;
+    }
+    Option::Some(locals)
+}
+
+struct Induction {
+    f: Formula,
+    no_place: bool,
+    calls: ChunkSeq[u32],
+    hypothesis: u64,
+    success: u64,
+    bases: u64
+}
+
+// Both arms must preserve the status. A fresh choice overapproximates the
+// guard, so every path is considered. Reject any tail call that could name
+// a local binding. Keeping bindings after the branch is conservative.
+fn exits(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout induction: Induction,
+    inout locals: ChunkSeq[u32],
+    depth: u64
+) -> Option[u64] {
+    if depth == 0 {
+        return Option::None;
+    }
+    let smaller = wrapping_sub(depth, 1);
+    if take_word(inout p, in src, in "{") {
+        while take_word(inout p, in src, in "let") {
+            let local = identifier(inout p, in src)?;
+            if take_word(inout p, in src, in ":") {
+                // The checked Result is Err and ? propagates Fail. Neither
+                // construction nor propagation has a normal continuation.
+                if !words(inout p, in src, in "Result [ i64 , CheckError ] = Err (")
+                    || !skip_to(inout p, in src, in ")")
+                    || !take_word(inout p, in src, in ";")
+                    || identifier(inout p, in src)? != local
+                    || !words(inout p, in src, in "? }")
+                {
+                    return Option::None;
+                }
+                return Option::Some(induction.success);
+            }
+            locals.push(local);
+            if !take_word(inout p, in src, in "=") || !skip_to(inout p, in src, in ";") {
+                return Option::None;
+            }
+        }
+        let value = exits(inout p, in src, inout induction, inout locals, smaller)?;
+        if !take_word(inout p, in src, in "}") {
+            return Option::None;
+        }
+        return Option::Some(value);
+    }
+    if take_word(inout p, in src, in "if") {
+        if spells(in p, in src, in "let") || !skip_to(inout p, in src, in "{") {
+            return Option::None;
+        }
+        let guard = atom(inout induction.f)?;
+        let yes = exits(inout p, in src, inout induction, inout locals, smaller)?;
+        if !take_word(inout p, in src, in "else") {
+            return Option::None;
+        }
+        let no = exits(inout p, in src, inout induction, inout locals, smaller)?;
+        return branch(inout induction.f, guard, yes, no);
+    }
+    if (induction.no_place && spells(in p, in src, in "CExpr"))
+        || (!induction.no_place && take_word(inout p, in src, in "0"))
+    {
+        if induction.no_place && !self::checker_place::literal(inout p, in src) {
+            return Option::None;
+        }
+        induction.bases = wrapping_add(induction.bases, 1);
+        return Option::Some(induction.success);
+    }
+    let constructor = induction.no_place && spells(in p, in src, in "c_result");
+    let target = identifier(inout p, in src)?;
+    if has(in locals, target) || !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    if constructor {
+        if !self::checker_place::argument(inout p, in src) {
+            return Option::None;
+        }
+        induction.bases = wrapping_add(induction.bases, 1);
+        return Option::Some(induction.success);
+    }
+    if !skip_to(inout p, in src, in ")") {
+        return Option::None;
+    }
+    if !has(in induction.calls, target) {
+        if induction.calls.len() >= MAX_CALLEES {
+            return Option::None;
+        }
+        induction.calls.push(target);
+    }
+    Option::Some(induction.hypothesis)
+}
+
+fn find_callee(inout p: Parser, in positions: ChunkSeq[u64], target: u32) -> bool {
+    for pos in positions {
+        if token_sym(in p.tokens, pos) == target {
+            p.pos = pos;
+            advance(inout p);
+            return true;
+        }
+    }
+    false
+}
+
+// Optional markers consume at most one significant token. The true edge
+// returns the next cursor. The other returns the original one, so the
+// disjunction short-circuits without requiring a call that did not complete.
+fn cursor_goal(inout p: Parser, in src: Slice[u8], inout f: Formula, truth: u64) -> Option[u64] {
+    if take_word(inout p, in src, in "let") && !words(inout p, in src, in "k = c_kind ( at ) ;") {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "if")
+        || spells(in p, in src, in "let")
+        || !skip_to(inout p, in src, in "{")
+        || !words(inout p, in src, in "{ c_next ( at ) } else { at } }")
+    {
+        return Option::None;
+    }
+    let chosen = atom(inout f)?;
+    let unchanged = atom(inout f)?;
+    let next = atom(inout f)?;
+    let claim = branch(inout f, unchanged, truth, next)?;
+    let advanced = assume(inout f, next, claim)?;
+    let kept = assume(inout f, unchanged, claim)?;
+    branch(inout f, chosen, advanced, kept)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let root = identifier(inout p, in src)?;
+    let params = p.pos;
+    let cursor = words(inout p, in src, in "( at : i64 ) -> i64");
+    p.pos = params;
+    let mut locals = parameters(inout p, in src)?;
+    let scalar = take_word(inout p, in src, in "i64");
+    let record = !scalar
+        && (take_word(inout p, in src, in "CEnv") || take_word(inout p, in src, in "CType"));
+    let no_place = !scalar && !record && take_word(inout p, in src, in "CExpr");
+    if !scalar && !record && !no_place && !take_word(inout p, in src, in "bool") {
+        return Option::None;
+    }
+    if !words(inout p, in src, in EFFECTS) {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures") {
+        return Option::None;
+    }
+    let guarded = take_word(inout p, in src, in "(");
+    let claim: Option[Claim] = if no_place {
+        if guarded || !words(inout p, in src, in "result . place == - 1") {
+            return Option::None;
+        }
+        Option::None
+    } else if guarded {
+        Option::Some(self::checker_guard::clause(inout p, in src, record)?)
+    } else {
+        if !scalar || !words(inout p, in src, in "result ==") {
+            return Option::None;
+        }
+        Option::None
+    };
+    let status_result = no_place || (!guarded && take_word(inout p, in src, in "0"));
+    if !guarded
+        && !status_result
+        && !(cursor && words(inout p, in src, in "at || result == c_next ( at )"))
+    {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let mut f = formula_new();
+    let hypothesis = atom(inout f)?;
+    let success = assume(inout f, hypothesis, hypothesis)?;
+    let mut induction = Induction {
+        f: f,
+        no_place: no_place,
+        calls: ChunkSeq::new[u32](),
+        hypothesis: hypothesis,
+        success: success,
+        bases: 0
+    };
+    induction.calls.push(root);
+    let saved = p.pos;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut goal = if guarded {
+        let claim_value = claim?;
+        self::checker_guard::goal(inout p, in src, claim_value, inout induction.f, success)?
+    } else if !status_result {
+        cursor_goal(inout p, in src, inout induction.f, success)?
+    } else if !no_place
+        && self::generic_slice_read::unsigned_literal(inout p, in src).unwrap_or(0) != 0
+        && take_word(inout p, in src, in "}")
+    {
+        // A literal nonzero return is an unconditional counterexample.
+        induction.bases = 1;
+        let bad = induction.f.tags.len();
+        induction.f.tags.push(@vesper/coma::NOT);
+        induction.f.a.push(success);
+        induction.f.b.push(0);
+        bad
+    } else {
+        p.pos = saved;
+        exits(inout p, in src, inout induction, inout locals, MAX_NESTING)?
+    };
+    let positions = functions(inout p, in src)?;
+    if no_place && !self::checker_place::constructor(inout p, in src, in positions) {
+        return Option::None;
+    }
+    if !status_result && !self::checker_guard::context(inout p, in src, in positions) {
+        return Option::None;
+    }
+    let mut index = 1u64;
+    while index < induction.calls.len() {
+        let call = induction.calls.try_get(index)?;
+        if !find_callee(inout p, in positions, call) {
+            return Option::None;
+        }
+        let mut bindings = parameters(inout p, in src)?;
+        let same_type = if no_place {
+            take_word(inout p, in src, in "CExpr")
+        } else {
+            take_word(inout p, in src, in "i64")
+        };
+        if !same_type || !words(inout p, in src, in EFFECTS) {
+            return Option::None;
+        }
+        let callee = exits(inout p, in src, inout induction, inout bindings, MAX_NESTING)?;
+        goal = assertion(inout induction.f, goal, callee)?;
+        index = wrapping_add(index, 1);
+    }
+    if status_result && induction.bases == 0 {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+        || !self::ghost_linear::ordinary_checked(in executable.as_str())
+    {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    let status = check_with_receipts(
+        in induction.f.tags,
+        in induction.f.a,
+        in induction.f.b,
+        if status_result { hypothesis } else { success },
+        goal,
+        budget,
+        inout receipts
+    );
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

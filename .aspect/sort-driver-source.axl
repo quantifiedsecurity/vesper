@@ -8,8 +8,10 @@ _NAMESPACE = "vesper_2std__sort__"
 _STABLE = _NAMESPACE + "stable__"
 _QUICK = _NAMESPACE + "unstable__quick"
 _RUN = _STABLE + "const$RUN"
-_SCALARS = {_NAMESPACE + "unstable__depth_1limit": "depth", _STABLE + "run_1end": "runEnd"}
+_DEPTH = _NAMESPACE + "unstable__depth_1limit"
+_SCALARS = {_DEPTH: "depth", _STABLE + "run_1end": "runEnd"}
 _OPS = {"<": "<", "<=": "≤", ">": ">", ">=": "≥"}
+_WORD = {"Named": ["u64", []]}
 
 def _scalar(node, env):
     kind = node["kind"]
@@ -51,6 +53,29 @@ def _quick(function):
     args = _args(branch["then"]["kind"]["Block"]["statements"][0]["Expr"], _QUICK,
                  ["Inout", "In", "In", "In"], receiver, env)
     return "if %s then some (%s) else none" % (_scalar(branch["condition"], env), ", ".join(args))
+
+def _depth_call(node, name, arity):
+    call = node["kind"].get("Call")
+    if not call or call["callee"]["kind"] != {"Name": name} or call["types"] or [a["pass"] for a in call["args"]] != ["In"] * arity:
+        fail("Unsupported call to " + name + " in depth_limit")
+    return [a["expr"] for a in call["args"]]
+
+def _depth(function):
+    params = function["params"]
+    if len(params) != 1 or params[0]["ty"] != _WORD or params[0]["pass"] != "In" or params[0]["projections"] or function["result"] != _WORD or function["generics"] or function["effects"] != {"instances": [], "tail": None}:
+        fail("Unsupported depth_limit signature")
+    block = function["body"]["kind"]["Block"]
+    if block["statements"]:
+        fail("Expected a single depth_limit expression")
+    scaled, multiplier = _depth_call(block["tail"], "wrapping_mul", 2)
+    difference = _depth_call(scaled, "widen_u64", 1)[0]
+    width, leading = _depth_call(difference, "wrapping_sub", 2)
+    word = _depth_call(leading, "leading_zeros_u64", 1)[0]
+    if word["kind"] != {"Name": params[0]["name"]}:
+        fail("Expected depth_limit to count the input's leading zeroes")
+    return "((((%s : BitVec 32) - n.clz.setWidth 32).setWidth 64) * %s)" % (
+        width["kind"]["Literal"]["Int"], multiplier["kind"]["Literal"]["Int"],
+    )
 
 def _empty_return(branch):
     then = branch["then"]["kind"]["Block"]
@@ -108,7 +133,7 @@ def _stable(function):
 def _functions(hir):
     return {i["Function"]["name"]: i["Function"] for i in hir["items"] if "Function" in i}
 
-def check_sort_source(ctx, root, work, lean, hir, quick_mutant, loop_mutant, partition_mutant):
+def check_sort_source(ctx, root, work, lean, hir, quick_mutant, loop_mutant, partition_mutant, depth_mutant, insertion_cutoff):
     functions = _functions(hir)
     stable = _STABLE + "stable_1sort"
     quick = _NAMESPACE + "unstable__sort"
@@ -126,6 +151,25 @@ def runEnd (lo width n : Nat) := lo + min width (n - lo)
 def quickCall (depth : Nat → Nat) (n : Nat) : Option (Nat × Nat × Nat) := %s
 def skippedFirst (depth : Nat → Nat) (n : Nat) : Option (Nat × Nat × Nat) := %s
 theorem skipped_first_rejected : quickCall (fun _ => 0) 2 ≠ skippedFirst (fun _ => 0) 2 := by decide
+theorem insertion_cutoff_matches : SortPartitionSource.insertionThreshold = %s := rfl
+
+def depthHelper (n : BitVec 64) : BitVec 64 := %s
+def alteredDepth (n : BitVec 64) : BitVec 64 := %s
+theorem depth_helper_matches (n : BitVec 64) : depthHelper n = SortPartitionSource.depthLimitWord n := rfl
+theorem altered_depth_rejected : depthHelper 1 ≠ alteredDepth 1 := by decide
+def depthBudget (n : Nat) : Nat := (depthHelper (BitVec.ofNat 64 n)).toNat
+theorem depth_budget_exact (n : Nat) (fits : n < UInt64.size) :
+    depthBudget n = if n = 0 then 0 else 2 * (n.log2 + 1) := by
+  let word := BitVec.ofNat 64 n
+  have roundtrip : word.toNat = n := Nat.mod_eq_of_lt fits
+  have zero : word = 0#64 ↔ n = 0 := by
+    rw [← BitVec.toNat_inj, roundtrip]
+    rfl
+  unfold depthBudget
+  rw [depth_helper_matches]
+  change (SortPartitionSource.depthLimitWord word).toNat = _
+  rw [SortPartitionSource.depthLimitWord_value, roundtrip]
+  simp only [zero]
 
 def insertInterval (lo n : Nat) : Option (Nat × Nat × Nat) := %s
 def skippedRuns (lo n : Nat) : Option (Nat × Nat × Nat) := %s
@@ -149,30 +193,33 @@ theorem stable_normal_return (cmp : α → α → Ordering) (laws : Lawful cmp) 
   cases first : (initialBuffer cmp runWidth (by decide) xs)[0]? <;>
     simpa [publicStable, init, stableSort, trivial, short, List.head?_eq_getElem?, first] using h
 
-def PublicReturn (cmp : α → α → Ordering) (depth : Nat → Nat) (n : Nat) (before after : Nat → α) : Prop :=
-  match quickCall depth n with
+def PublicReturn (cmp : α → α → Ordering) (n : Nat) (before after : Nat → α) : Prop :=
+  match quickCall depthBudget n with
   | none => after = before
-  | some (lo, hi, _) => SortPartitionSource.QuickRun cmp (ops cmp) n lo hi before after
+  | some (lo, hi, limit) => SortPartitionSource.BudgetedQuickRun cmp (ops cmp) n limit lo hi before after
 
-theorem quick_normal_return (cmp : α → α → Ordering) (laws : Lawful cmp) (depth : Nat → Nat)
-    {n : Nat} {before after : Nat → α} (word : n < UInt64.size) (h : PublicReturn cmp depth n before after) :
+theorem quick_normal_return (cmp : α → α → Ordering) (laws : Lawful cmp)
+    {n : Nat} {before after : Nat → α} (word : n < UInt64.size) (h : PublicReturn cmp n before after) :
     Ordered (fun a b => cmp a b ≠ .gt) 0 n after ∧
     ∃ p : List Nat, p.length = n ∧ p.Nodup ∧
       ∀ i (hi : i < p.length), p[i] < n ∧ after i = before p[i] := by
   apply sort_contract cmp laws
   by_cases large : 2 ≤ n
   · apply SortReturn.quick large
-    apply SortPartitionSource.quick_refines laws word
-    simpa [PublicReturn, quickCall, large, partition_blocks] using h
+    have run : SortPartitionSource.BudgetedQuickRun cmp (reference cmp) n (depthBudget n) 0 n before after := by
+      simpa [PublicReturn, quickCall, large, partition_blocks] using h
+    exact SortPartitionSource.quick_refines laws word run.forgetBudget
   · have same : after = before := by simpa [PublicReturn, quickCall, large] using h
     subst after
     exact .trivial (by omega)
 end Vesper.SortDriverSource
-""" % (partition_source(hir, partition_mutant), width, _quick(functions[quick]), _quick(_functions(quick_mutant)[quick]), step, mutated_step, body)
+""" % (partition_source(hir, partition_mutant), width, _quick(functions[quick]), _quick(_functions(quick_mutant)[quick]), insertion_cutoff,
+       _depth(functions[_DEPTH]), _depth(_functions(depth_mutant)[_DEPTH]), step, mutated_step, body)
     file = work + "/" + _MODULE + ".lean"
     ctx.std.fs.write(file, code)
     check(ctx, lean, ["--root=" + work, "-DwarningAsError=true", "-o", work + "/" + _MODULE + ".olean", file], root, {"LEAN_PATH": work})
     return dict(module = _MODULE, generated_lean_blob = capture(ctx, "git", ["hash-object", "--", file], root).strip(),
                 theorems = ["Vesper." + _MODULE + "." + t for t in ["stable_normal_return", "quick_normal_return",
-                                                                     "insert_interval", "skipped_runs_rejected", "skipped_first_rejected",
+                                                                     "insert_interval", "skipped_runs_rejected", "skipped_first_rejected", "insertion_cutoff_matches",
+                                                                     "depth_helper_matches", "altered_depth_rejected", "depth_budget_exact",
                                                                      "partition_blocks", "partition_registers", "partition_normal_return", "comparator_dictionary", "duplicated_payload_rejected"]])

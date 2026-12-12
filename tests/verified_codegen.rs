@@ -914,7 +914,14 @@ fn trap_scopes_only_where_implicit_failures_are_caught() {
     assert_eq!(scopes.len(), 2, "{bump:?}");
     assert!(scopes[0].0 != ovf && scopes[0].1 == div0);
     assert_eq!(scopes[1], (ovf, div0));
-    assert!(matches!(bump.last(), Some(vc::Lir::Scope { .. })));
+    assert!(matches!(
+        bump.as_slice(),
+        [
+            ..,
+            vc::Lir::Scope { .. },
+            vc::Lir::Trap(vc::TrapKind::Unreachable)
+        ]
+    ));
 }
 
 /// Milestone 11: tail-resumptive user-effect handlers by evidence passing,

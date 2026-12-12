@@ -1,0 +1,119 @@
+"""Closed, single-module source projections for mixed certificate replay."""
+
+load("./bounded-stdio.axl", "utf8")
+
+_CERT = "packages/vesper-cert/src/"
+_MIXED = "mixed"
+_MODULES = ["arrangement", "combined_theory", "mixed_receipt"]
+_COMMON = ["lib", "rup_occurrence", "refutation_step"]
+_SUPPORT = [
+    "theory", "arith_theory", "farkas", "euf", "receipt_words", "lrat_binary",
+    "clause_id", "varint_digit", "varint_overflow", "lrat_signed",
+]
+
+def _definition(module, name, source):
+    # Only unindented declarations count. Each helper keeps its exact
+    # executable body, with the module's import aliases resolved below.
+    text = "\n" + source
+    for prefix in ["fn ", "pub fn "]:
+        header = "\n" + prefix + name + "("
+        if header not in text:
+            continue
+        if text.count(header) != 1:
+            fail("Ambiguous mixed helper " + name)
+        _, start, tail = text.partition(header)
+        code, close, _ = tail.partition("\n}")
+        if not close:
+            fail("Incomplete mixed helper " + name)
+        return start + code + close + "\n"
+    fail("Missing mixed helper " + module + "." + name)
+
+def _symbols(modules, path):
+    definitions = {}
+    layout = []
+    constants = {}
+    raw = path == _MIXED
+    for module, text in modules.items():
+        for line in text.splitlines():
+            declaration = line.removeprefix("pub ")
+            if declaration.startswith("const "):
+                key = declaration.removeprefix("const ").partition(":")[0]
+                if key in constants and constants[key] != declaration:
+                    fail("Conflicting literal constant " + key)
+                constants[key] = declaration
+            elif declaration.removeprefix("copy ").startswith("struct "):
+                symbol = declaration.removeprefix("copy struct ").removeprefix("struct ").partition(" ")[0]
+                if module == "arith_theory" and symbol == "Lemma":
+                    continue
+                _, start, tail = text.partition(line + "\n")
+                fields, close, _ = tail.partition("\n}")
+                if not start or not close:
+                    fail("Missing mixed record " + symbol)
+                record = start + fields + close
+                if module == "theory" and symbol == "Lemma":
+                    record = record.replace("struct Lemma ", "struct EufLemma ")
+                layout.append(record)
+            elif declaration.startswith("fn "):
+                symbol = declaration.removeprefix("fn ").partition("(")[0]
+                if symbol == "check" and module != "combined_theory" and not raw:
+                    continue
+                if symbol == "check_rup" and module == "lib" and not raw:
+                    continue
+                if symbol in ["check_integer", "check_integer_many", "check_many", "replay", "check_mixed", "check_lrat_rup", "check_model"]:
+                    continue
+                if raw and module == "lib" and symbol == "valid_offsets":
+                    symbol = "mixed_core_offsets"
+                if not raw and module == "lib" and symbol == "word_at":
+                    symbol = "at"
+                if symbol in definitions:
+                    fail("Ambiguous projected helper " + symbol)
+                definitions[symbol] = module
+    return definitions, "\n" + "\n".join(layout + constants.values()) + "\n"
+
+def mixed_context(ctx, root, wasmtime, inventory, path, name, source):
+    target = path.removeprefix(_CERT).removesuffix(".ves")
+    if target not in _MODULES + [_MIXED] or name == "difference_coefficient":
+        return ""
+    raw = target == _MIXED
+    scope = _COMMON + ([_MIXED] if raw else _SUPPORT + _MODULES)
+    modules = {}
+    for module in scope:
+        text = utf8(source) if module == target else ctx.std.fs.read_to_string(root + "/" + _CERT + module + ".ves")
+        modules[module] = text.partition("\ntest {")[0]
+    if not raw:
+        for module in ["arrangement", "combined_theory", "mixed_receipt"]:
+            if "Lemma as EufLemma" not in modules[module]:
+                fail("Missing EUF lemma import in " + module)
+        for module in ["arrangement", "combined_theory", "euf"]:
+            if "word_at as at" not in modules[module]:
+                fail("Missing word access alias in " + module)
+    definitions, layout = _symbols(modules, target)
+    frontier = _definition(target, name, modules[target])
+    helpers = {}
+    for _ in definitions:
+        before = len(helpers)
+        for symbol, module in definitions.items():
+            if symbol == name or symbol in helpers or not _called(frontier, symbol):
+                continue
+            original = symbol
+            if symbol == "mixed_core_offsets":
+                original = "valid_offsets"
+            if symbol == "at" and module == "lib":
+                original = "word_at"
+            body = _definition(module, original, modules[module])
+            if raw and module == "lib":
+                # mixed.ves defines its own valid_offsets. Keep both algorithms.
+                body = body.replace("valid_offsets(", "mixed_core_offsets(")
+            if original == "word_at":
+                body = body.replace("fn word_at(", "fn at(")
+            helpers[symbol] = body
+            frontier += body
+        if len(helpers) == before:
+            break
+    return layout + "".join(helpers.values())
+
+def _called(frontier, symbol):
+    # Exclude methods (e.g. db.offsets.extend), longer names and partial
+    # identifiers. All these modules use canonical call spacing.
+    parts = frontier.split(symbol + "(")
+    return any([part and part[-1] in " \n(!=,;" for part in parts[:-1]])

@@ -11,22 +11,22 @@
 //!   function by a forward range analysis over the slot IR. It is
 //!   interprocedural: each function gets an entry summary (`In` facts every
 //!   caller establishes) and an exit summary (`In` facts at every `Return`).
-//! * [`validate`] (the trusted part) re-checks the certificate. For every
-//!   row the Lean model covers, the check is [`lean_check_node`], a
+//! * [`validate`] (the trusted part) re-checks the certificate. For ordinary
+//!   range-only rows the check is [`lean_check_node`], a
 //!   line-by-line mirror of `checkNode` (and through it `checkRow`,
 //!   `transfer`, `supports`, `entails` and `constantKind` from
 //!   `CodegenValidation`, and `checkConst`; an abort row constrains no
 //!   successor). [`validate_lean`] is the mirror of
 //!   `validateProgram` alone, which the tests compare against Lean `#eval`.
+//!   [`validate`] also accepts row-local guarded witnesses and
+//!   uses the transfer and branch checks in Lean's `VariantFacts` namespace.
 //! * [`check`] widens every comparison to the widest kind of its
 //!   signedness ([`widen`]; Lean `widened_validation_sound`: the machine code
 //!   and the source steps do not change), then generates and validates. The outcome is
 //!   `Artifact::certificate`; with `Options::require_certificate`,
 //!   compilation emits no code for a program whose certificate is rejected.
-//!   The gate is off by default because the facts are not yet
-//!   variant-sensitive: an enum payload word that holds a `u8` in one variant
-//!   and a `bool` in another gets their join even after the tag test, and a
-//!   call that never returns leaves its continuation without facts.
+//!   If the ordinary range proof fails on a program with branches, the
+//!   generator retries with guarded facts. The gate is enabled by default.
 //!
 //! Integer constants are 64-bit words in the slot IR and mathematical
 //! integers in the Lean model. A word at or above 2^63 is the Lean constant
@@ -52,7 +52,8 @@
 //!   support the callee's entry summary with `In i` read as `Out i`; after
 //!   the call every `Out` fact is dropped and replaced by the callee's exit
 //!   summary, again with `In i` read as `Out i`, and the result must support
-//!   the next row's annotation.
+//!   the next row's annotation. A callee with no `Return` rows needs only
+//!   the entry check because it cannot resume the caller.
 //! * `Return` must support the function's exit summary (`post`), which may
 //!   name only `In` words.
 //! * Labels are unique across the program; `Jump` and `BranchZero` targets
@@ -69,7 +70,7 @@
 //! Lean simulation needs (no hardware division fault, every checked row on
 //! in-range operands). It does not prove the lowering correct, termination,
 //! absence of language aborts, or the byte encodings.
-use super::machine::{Kind, Label, Lir, Loc};
+use super::machine::{Cond, Kind, Label, Lir, Loc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The range facts that hold before a row (Lean `Annotation`).
@@ -90,6 +91,9 @@ pub struct FunctionCertificate {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Certificate {
     pub functions: Vec<FunctionCertificate>,
+    /// Optional guarded certificates in the same order as the functions.
+    /// An empty list selects the original range-only format.
+    pub variants: Vec<GuardedFunctionCertificate>,
 }
 
 /// Why the validator refused a certificate.
@@ -113,12 +117,46 @@ impl std::fmt::Display for Rejection {
 /// Widen, generate and validate the certificate of `program` (the rows the
 /// code is selected from).
 pub fn check(program: &[(String, Vec<Lir>)]) -> Result<Certificate, Rejection> {
-    let widened: Vec<(String, Vec<Lir>)> = program
+    check_with_mode(program, false)
+}
+
+/// Synthesize and validate a guarded certificate for the widened slot IR.
+pub fn check_guarded(program: &[(String, Vec<Lir>)]) -> Result<Certificate, Rejection> {
+    check_with_mode(program, true)
+}
+
+fn check_with_mode(
+    program: &[(String, Vec<Lir>)],
+    guarded: bool,
+) -> Result<Certificate, Rejection> {
+    let widened: Vec<_> = program
         .iter()
         .map(|(name, rows)| (name.clone(), rows.iter().map(widen).collect()))
         .collect();
-    let certificate = generate(&widened);
-    validate(&widened, &certificate)?;
+    if !guarded {
+        let certificate = generate(&widened);
+        return match validate(&widened, &certificate) {
+            Ok(()) => Ok(certificate),
+            Err(original)
+                if widened.iter().any(|(_, rows)| {
+                    rows.iter().any(|row| matches!(row, Lir::BranchZero { .. }))
+                }) =>
+            {
+                validate_generated_guards(&widened).or(Err(original))
+            }
+            Err(original) => Err(original),
+        };
+    }
+    validate_generated_guards(&widened)
+}
+
+fn validate_generated_guards(widened: &[(String, Vec<Lir>)]) -> Result<Certificate, Rejection> {
+    // Discover guards before refining branches. A later predecessor can
+    // establish a guard at a join and narrow a provisional branch range.
+    let discovery = generate_with_mode(widened, true, &[]);
+    let mut certificate = generate_with_mode(widened, true, &discovery.variants);
+    certificate.variants = discovery.variants;
+    validate(widened, &certificate)?;
     Ok(certificate)
 }
 
@@ -129,6 +167,7 @@ pub fn check(program: &[(String, Vec<Lir>)]) -> Result<Certificate, Rejection> {
 pub type Facts = BTreeMap<Loc, Kind>;
 
 const TWO_64: i128 = 1 << 64;
+const SIGN_BIT: u64 = 1 << (u64::BITS - 1);
 
 /// Whether `kind` exists in the Lean model (`Kind`).
 fn lean_kind(kind: Kind) -> bool {
@@ -238,6 +277,7 @@ pub fn check_row(facts: &Facts, row: &Lir) -> bool {
         | Lir::FCompare { .. }
         | Lir::StoreOut { .. }
         | Lir::LoadOut { .. }
+        | Lir::ReadOut { .. }
         | Lir::LoadIn { .. }
         | Lir::StoreIn { .. }
         | Lir::Scope { .. }
@@ -272,7 +312,14 @@ pub fn transfer(facts: &Facts, row: &Lir, signed: bool) -> Facts {
         Lir::StoreIn { index, src } => put(&mut next, In(index), facts.get(&Slot(src)).copied()),
         // A heap load knows nothing. A store would forget every heap fact,
         // but this mirror tracks none (`Loc` has no heap words).
-        Lir::LoadPtr { dst, .. } => put(&mut next, Slot(dst), None),
+        Lir::LoadPtr { dst, mode, .. } | Lir::ReadOut { dst, mode, .. } => {
+            let kind = match mode {
+                super::WordRead::Raw => None,
+                super::WordRead::Unsigned => Some(Kind::U64),
+                super::WordRead::Signed => Some(Kind::I64),
+            };
+            put(&mut next, Slot(dst), kind);
+        }
         _ => {}
     }
     next
@@ -375,6 +422,234 @@ pub fn validate_lean(
         .all(|(pc, row)| lean_check_node(labels, annotations, signed, pc, row))
 }
 
+/// A payload range that holds when the tag equals the discriminant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuardedRange {
+    pub tag: Loc,
+    pub discriminant: i128,
+    pub payload: Loc,
+    pub kind: Kind,
+}
+
+/// A comparison whose nonzero result establishes a discriminant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagTest {
+    pub condition: u32,
+    pub tag: Loc,
+    pub discriminant: i128,
+}
+
+/// The extra facts at a row in Lean's `VariantFacts.VariantCertificate`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VariantState {
+    pub guards: Vec<GuardedRange>,
+    pub values: Vec<(Loc, i128)>,
+    pub tests: Vec<TagTest>,
+}
+
+/// Guarded row annotations and the guarantees made at every return.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuardedFunctionCertificate {
+    pub states: Vec<VariantState>,
+    pub post: Vec<GuardedRange>,
+}
+
+impl VariantState {
+    fn forget_write(&self, dst: Loc) -> Self {
+        let mut next = self.clone();
+        next.guards.retain(|g| g.tag != dst && g.payload != dst);
+        next.values.retain(|(loc, _)| *loc != dst);
+        next.tests
+            .retain(|t| Loc::Slot(t.condition) != dst && t.tag != dst);
+        next
+    }
+
+    fn copy(&self, src: Loc, dst: Loc) -> Self {
+        let mut next = self.forget_write(dst);
+        let remap = |loc| if loc == src { dst } else { loc };
+        for guard in &self.guards {
+            if (guard.tag == src || guard.payload == src)
+                && (src == dst || (guard.tag != dst && guard.payload != dst))
+            {
+                next.guards.push(GuardedRange {
+                    tag: remap(guard.tag),
+                    payload: remap(guard.payload),
+                    ..*guard
+                });
+            }
+        }
+        next.values.extend(
+            self.values
+                .iter()
+                .filter_map(|&(location, value)| (location == src).then_some((dst, value))),
+        );
+        next
+    }
+
+    fn transfer(&self, row: &Lir, signed: bool) -> Self {
+        use Loc::{In, Out, Slot};
+        match *row {
+            Lir::Const { dst, word } => {
+                let mut next = self.forget_write(Slot(dst));
+                next.values
+                    .insert(0, (Slot(dst), constant_value(word, signed)));
+                next
+            }
+            Lir::Move { dst, src } => self.copy(Slot(src), Slot(dst)),
+            Lir::StoreOut { index, src } => self.copy(Slot(src), Out(index)),
+            Lir::LoadIn { dst, index } => self.copy(In(index), Slot(dst)),
+            Lir::LoadOut { dst, index } => self.copy(Out(index), Slot(dst)),
+            Lir::StoreIn { index, src } => self.copy(Slot(src), In(index)),
+            Lir::Compare {
+                cond: Cond::Eq,
+                kind: Kind::U64,
+                dst,
+                a,
+                b,
+            } => {
+                let mut next = self.forget_write(Slot(dst));
+                if a != dst
+                    && let Some((_, value)) = self.values.iter().find(|(loc, _)| *loc == Slot(b))
+                {
+                    next.tests.insert(
+                        0,
+                        TagTest {
+                            condition: dst,
+                            tag: Slot(a),
+                            discriminant: *value,
+                        },
+                    );
+                }
+                next
+            }
+            Lir::LoadPtr { dst, .. } | Lir::ReadOut { dst, .. } => self.forget_write(Slot(dst)),
+            Lir::Scope { .. } => self.clone(),
+            _ => destination(row).map_or_else(Self::default, |dst| self.forget_write(Slot(dst))),
+        }
+    }
+
+    fn entails(&self, ranges: &Facts, required: &Self) -> bool {
+        self.entails_with(ranges, &Facts::new(), required)
+    }
+
+    fn entails_with(&self, ranges: &Facts, extra: &Facts, required: &Self) -> bool {
+        required
+            .guards
+            .iter()
+            .all(|g| self.entails_guard(ranges, *g) || supports(extra, g.payload, g.kind))
+            && required.values.iter().all(|v| self.values.contains(v))
+            && required.tests.iter().all(|t| self.tests.contains(t))
+    }
+
+    fn entails_guard(&self, ranges: &Facts, guard: GuardedRange) -> bool {
+        self.guards.contains(&guard)
+            || supports(ranges, guard.payload, guard.kind)
+            || ranges
+                .get(&guard.tag)
+                .is_some_and(|kind| !fits(*kind, guard.discriminant))
+            || self
+                .values
+                .iter()
+                .any(|&(loc, value)| loc == guard.tag && value != guard.discriminant)
+    }
+
+    fn payloads(&self, tag: Loc, discriminant: i128) -> impl Iterator<Item = (Loc, Kind)> + '_ {
+        self.guards
+            .iter()
+            .filter(move |g| g.tag == tag && g.discriminant == discriminant)
+            .map(|g| (g.payload, g.kind))
+    }
+}
+
+fn refine(before: &Facts, payloads: impl Iterator<Item = (Loc, Kind)>) -> Facts {
+    let mut facts = Facts::new();
+    for (payload, kind) in payloads {
+        facts.entry(payload).or_insert(kind);
+    }
+    for (&loc, &kind) in before {
+        facts.entry(loc).or_insert(kind);
+    }
+    facts
+}
+
+/// Check the intraprocedural fragment of Lean's `validateVariantProgram`.
+/// The caller supplies the initial annotation. Production entry and call
+/// checks are separate and cannot assume initial variant facts.
+pub fn validate_variant_lean(
+    rows: &[Lir],
+    labels: &HashMap<Label, usize>,
+    annotations: &[Annotation],
+    signed: &BTreeSet<usize>,
+    states: &[VariantState],
+) -> bool {
+    rows.iter()
+        .enumerate()
+        .all(|(pc, row)| variant_check_node(labels, annotations, signed, states, pc, row))
+}
+
+fn variant_check_node(
+    labels: &HashMap<Label, usize>,
+    annotations: &[Annotation],
+    signed: &BTreeSet<usize>,
+    states: &[VariantState],
+    pc: usize,
+    row: &Lir,
+) -> bool {
+    let empty = VariantState::default();
+    let at = |pc| states.get(pc).unwrap_or(&empty);
+    let edge = |pc, facts: &Facts, state: &VariantState| {
+        entails(facts, annotation(annotations, pc)) && state.entails(facts, at(pc))
+    };
+    let facts = facts_of(annotation(annotations, pc));
+    let state = at(pc);
+    match *row {
+        Lir::BranchZero { cond, target } => {
+            let target = labels.get(&target).copied();
+            if !supports(&facts, Loc::Slot(cond), Kind::Bool) || target == Some(pc + 1) {
+                return false;
+            }
+            let fall = refine(
+                &facts,
+                state
+                    .tests
+                    .iter()
+                    .filter(|t| t.condition == cond)
+                    .flat_map(|t| state.payloads(t.tag, t.discriminant)),
+            );
+            edge(pc + 1, &fall, state)
+                && target.is_none_or(|taken| {
+                    let zero = refine(&facts, state.payloads(Loc::Slot(cond), 0));
+                    edge(taken, &zero, state)
+                })
+        }
+        Lir::Jump(label) => labels
+            .get(&label)
+            .is_none_or(|&target| edge(target, &facts, state)),
+        Lir::Label(_) => edge(pc + 1, &facts, state),
+        Lir::Const { dst, word } => {
+            let signed = signed.contains(&pc);
+            let after = annotation(annotations, pc + 1);
+            check_const(&facts, dst, constant_value(word, signed), after)
+                && state.transfer(row, signed).entails_with(
+                    &transfer(&facts, row, signed),
+                    &facts_of(after),
+                    at(pc + 1),
+                )
+        }
+        Lir::Return => true,
+        Lir::Trap(_) => check_row(&facts, row),
+        _ => {
+            let signed = signed.contains(&pc);
+            check_row(&facts, row)
+                && edge(
+                    pc + 1,
+                    &transfer(&facts, row, signed),
+                    &state.transfer(row, signed),
+                )
+        }
+    }
+}
+
 /// The label resolver of one function: each `Label` row's label to its row.
 pub fn labels_of(rows: &[Lir]) -> HashMap<Label, usize> {
     let mut labels = HashMap::new();
@@ -439,12 +714,30 @@ fn only_in(annotation: &[(Loc, Kind)]) -> bool {
     annotation.iter().all(|(l, _)| matches!(l, Loc::In(_)))
 }
 
-/// Validate `certificate` for `program` (the functions in `Artifact::lir`
-/// order, the program entry first).
+fn incoming_guard(guard: &GuardedRange) -> bool {
+    matches!((guard.tag, guard.payload), (Loc::In(_), Loc::In(_)))
+}
+
+fn outgoing_guard(guard: GuardedRange) -> Option<GuardedRange> {
+    let (Loc::In(tag), Loc::In(payload)) = (guard.tag, guard.payload) else {
+        return None;
+    };
+    Some(GuardedRange {
+        tag: Loc::Out(tag),
+        payload: Loc::Out(payload),
+        ..guard
+    })
+}
+
+/// Validate the certificate in `Artifact::lir` order, program entry first.
+/// A callee can require guards over incoming words and publish guards over
+/// result words. Functions with no guarded row annotations use range-only
+/// checks for ordinary rows.
 pub fn validate(
     program: &[(String, Vec<Lir>)],
     certificate: &Certificate,
 ) -> Result<(), Rejection> {
+    let variants = &certificate.variants;
     let reject = |f: usize, row: usize, reason: String| Rejection {
         function: program.get(f).map(|(n, _)| n.clone()).unwrap_or_default(),
         row,
@@ -453,9 +746,14 @@ pub fn validate(
     if certificate.functions.len() != program.len() {
         return Err(reject(0, 0, "one function certificate per function".into()));
     }
+    if !variants.is_empty() && variants.len() != program.len() {
+        return Err(reject(0, 0, "one guarded certificate per function".into()));
+    }
     let mut entries = HashMap::new();
     let mut all_labels = HashSet::new();
+    let mut has_return = Vec::with_capacity(program.len());
     for (f, (_, rows)) in program.iter().enumerate() {
+        has_return.push(rows.iter().any(|row| matches!(row, Lir::Return)));
         match rows.first() {
             Some(Lir::Label(l)) => {
                 entries.insert(*l, f);
@@ -476,9 +774,50 @@ pub fn validate(
             return Err(reject(f, 0, "one annotation per row".into()));
         }
     }
+    for (f, guarded) in variants.iter().enumerate() {
+        if !guarded.post.iter().all(incoming_guard) {
+            return Err(reject(
+                f,
+                0,
+                "a guarded exit summary names a non-incoming word".into(),
+            ));
+        }
+    }
     let caught = caught_targets(program);
+    let empty = VariantState::default();
+    let no_variants = GuardedFunctionCertificate::default();
     for (f, ((_, rows), cert)) in program.iter().zip(&certificate.functions).enumerate() {
         let annotations = &cert.annotations;
+        let guarded = variants.get(f).unwrap_or(&no_variants);
+        let states = &guarded.states;
+        if states.len() > rows.len() {
+            return Err(reject(
+                f,
+                0,
+                "guarded state past the end of the function".into(),
+            ));
+        }
+        let at = |pc| states.get(pc).unwrap_or(&empty);
+        let entry_state = at(0);
+        if (f == 0 && entry_state != &empty)
+            || !entry_state.values.is_empty()
+            || !entry_state.tests.is_empty()
+            || !entry_state.guards.iter().all(incoming_guard)
+        {
+            return Err(reject(
+                f,
+                0,
+                "the function entry assumes guarded facts".into(),
+            ));
+        }
+        if states
+            .iter()
+            .flat_map(|state| &state.guards)
+            .chain(&guarded.post)
+            .any(|guard| !lean_kind(guard.kind))
+        {
+            return Err(reject(f, 0, "a guarded annotation names f64".into()));
+        }
         if let Some(pc) = cert
             .signed_constants
             .iter()
@@ -528,7 +867,10 @@ pub fn validate(
             for t in &caught[f][pc] {
                 match labels.get(t) {
                     Some(target) if t != entry => {
-                        if !entails(&facts(), annotation(annotations, *target)) {
+                        let before = facts();
+                        if !entails(&before, annotation(annotations, *target))
+                            || !at(pc).entails(&before, at(*target))
+                        {
                             return Err(reject(
                                 f,
                                 pc,
@@ -549,7 +891,17 @@ pub fn validate(
                 Lir::Enter { .. } => {
                     let mut facts = facts();
                     facts.retain(|l, _| matches!(l, Loc::In(_)));
-                    entails(&facts, next)
+                    let guards = at(pc)
+                        .guards
+                        .iter()
+                        .filter(|g| incoming_guard(g))
+                        .copied()
+                        .collect();
+                    let preserved = VariantState {
+                        guards,
+                        ..VariantState::default()
+                    };
+                    entails(&facts, next) && preserved.entails(&facts, at(pc + 1))
                 }
                 Lir::Call { callee } => {
                     let Some(&g) = entries.get(&callee) else {
@@ -564,18 +916,69 @@ pub fn validate(
                             format!("arguments do not establish the entry of '{}'", program[g].0),
                         ));
                     }
-                    facts.retain(|l, _| !matches!(l, Loc::Out(_)));
-                    for (l, k) in facts_of(&in_to_out(&callee.post)) {
-                        facts.insert(l, k);
+                    let callee_guards = variants.get(g).unwrap_or(&no_variants);
+                    if let Some(entry_state) = callee_guards.states.first()
+                        && !entry_state.guards.iter().all(|guard| {
+                            outgoing_guard(*guard)
+                                .is_some_and(|mapped| at(pc).entails_guard(&facts, mapped))
+                        })
+                    {
+                        return Err(reject(
+                            f,
+                            pc,
+                            format!(
+                                "arguments do not establish the guarded entry of '{}'",
+                                program[g].0
+                            ),
+                        ));
                     }
-                    entails(&facts, next)
+                    if has_return[g] {
+                        facts.retain(|l, _| !matches!(l, Loc::Out(_)));
+                        for (l, k) in facts_of(&in_to_out(&callee.post)) {
+                            facts.insert(l, k);
+                        }
+                        let returned = VariantState {
+                            guards: callee_guards
+                                .post
+                                .iter()
+                                .copied()
+                                .filter_map(outgoing_guard)
+                                .collect(),
+                            ..VariantState::default()
+                        };
+                        entails(&facts, next) && returned.entails(&facts, at(pc + 1))
+                    } else {
+                        true
+                    }
                 }
-                Lir::Return => entails(&facts(), &cert.post),
+                Lir::Return => {
+                    let facts = facts();
+                    entails(&facts, &cert.post)
+                        && guarded
+                            .post
+                            .iter()
+                            .all(|g| at(pc).entails_guard(&facts, *g))
+                }
+                _ if !states.is_empty() => variant_check_node(
+                    &labels,
+                    annotations,
+                    &cert.signed_constants,
+                    states,
+                    pc,
+                    row,
+                ),
                 _ => lean_check_node(&labels, annotations, &cert.signed_constants, pc, row),
             };
             if !accepted {
                 return Err(reject(f, pc, format!("{row:?} is not established")));
             }
+        }
+        if !matches!(rows.last(), Some(Lir::Return | Lir::Trap(_) | Lir::Jump(_))) {
+            return Err(reject(
+                f,
+                rows.len() - 1,
+                "fallthrough leaves the function body".into(),
+            ));
         }
     }
     Ok(())
@@ -593,6 +996,7 @@ type ConstId = (usize, usize);
 struct State {
     facts: Facts,
     origins: BTreeMap<Loc, BTreeSet<ConstId>>,
+    variant: VariantState,
 }
 
 /// The narrowest Lean kind containing both ranges.
@@ -617,7 +1021,70 @@ impl State {
         for (l, o) in &other.origins {
             origins.entry(*l).or_default().extend(o.iter().copied());
         }
-        State { facts, origins }
+        let mut variant = VariantState::default();
+        // Keep established conditional facts even when this particular join
+        // also establishes an unconditional payload range.
+        let inferred = self
+            .inferred_guards()
+            .chain(other.inferred_guards())
+            .filter(|guard| !supports(&facts, guard.payload, guard.kind));
+        for guard in self
+            .variant
+            .guards
+            .iter()
+            .chain(&other.variant.guards)
+            .copied()
+            .chain(inferred)
+        {
+            if self.variant.entails_guard(&self.facts, guard)
+                && other.variant.entails_guard(&other.facts, guard)
+                && !variant.guards.contains(&guard)
+            {
+                variant.guards.push(guard);
+            }
+        }
+        variant.guards.sort_by_key(guard_order);
+        variant.values = self
+            .variant
+            .values
+            .iter()
+            .copied()
+            .filter(|value| other.variant.values.contains(value))
+            .collect();
+        variant.tests = self
+            .variant
+            .tests
+            .iter()
+            .copied()
+            .filter(|test| other.variant.tests.contains(test))
+            .collect();
+        State {
+            facts,
+            origins,
+            variant,
+        }
+    }
+
+    fn inferred_guards(&self) -> impl Iterator<Item = GuardedRange> + '_ {
+        self.variant.values.iter().flat_map(|&(tag, discriminant)| {
+            self.facts.iter().filter_map(move |(&payload, &kind)| {
+                (tag != payload).then_some(GuardedRange {
+                    tag,
+                    discriminant,
+                    payload,
+                    kind,
+                })
+            })
+        })
+    }
+
+    /// Carry the exact return discriminants as guards over the typed payloads.
+    fn return_guards(&self) -> Vec<GuardedRange> {
+        let mut guards = self.variant.guards.clone();
+        guards.extend(self.inferred_guards());
+        guards.sort_by_key(guard_order);
+        guards.dedup();
+        guards
     }
 
     fn copy(&mut self, dst: Loc, src: Loc) {
@@ -641,6 +1108,13 @@ impl State {
     fn retain(&mut self, keep: impl Fn(&Loc) -> bool) {
         self.facts.retain(|l, _| keep(l));
         self.origins.retain(|l, _| keep(l));
+        self.variant
+            .guards
+            .retain(|g| keep(&g.tag) && keep(&g.payload));
+        self.variant.values.retain(|(loc, _)| keep(loc));
+        self.variant
+            .tests
+            .retain(|t| keep(&Loc::Slot(t.condition)) && keep(&t.tag));
     }
 
     /// The `In` part, renamed to `Out` (or back).
@@ -656,8 +1130,39 @@ impl State {
                 .iter()
                 .filter_map(|(l, o)| from(l).map(|l| (l, o.clone())))
                 .collect(),
+            variant: VariantState {
+                guards: self
+                    .variant
+                    .guards
+                    .iter()
+                    .filter_map(|g| {
+                        Some(GuardedRange {
+                            tag: from(&g.tag)?,
+                            payload: from(&g.payload)?,
+                            ..*g
+                        })
+                    })
+                    .collect(),
+                values: self
+                    .variant
+                    .values
+                    .iter()
+                    .filter_map(|(loc, value)| Some((from(loc)?, *value)))
+                    .collect(),
+                tests: vec![],
+            },
         }
     }
+}
+
+fn guard_order(g: &GuardedRange) -> (Loc, i128, Loc, i128, Kind) {
+    (
+        g.tag,
+        g.discriminant,
+        g.payload,
+        hi(g.kind) - lo(g.kind),
+        g.kind,
+    )
 }
 
 fn out_as_in(l: &Loc) -> Option<Loc> {
@@ -721,7 +1226,9 @@ fn live_locations(rows: &[Lir], caught: &[Vec<Label>]) -> Vec<BTreeSet<Loc>> {
             Lir::LoadIn { index, .. } | Lir::StoreIn { index, .. } => {
                 ins.insert(Loc::In(index));
             }
-            Lir::LoadOut { index, .. } | Lir::StoreOut { index, .. } => {
+            Lir::LoadOut { index, .. }
+            | Lir::ReadOut { index, .. }
+            | Lir::StoreOut { index, .. } => {
                 outs.insert(Loc::Out(index));
             }
             _ => {}
@@ -803,6 +1310,8 @@ struct Program<'a> {
     entries: HashMap<Label, usize>,
     lives: Vec<Vec<BTreeSet<Loc>>>,
     caught: Vec<Vec<Vec<Label>>>,
+    guarded: bool,
+    guard_plan: &'a [GuardedFunctionCertificate],
 }
 
 fn analyse(
@@ -832,7 +1341,12 @@ fn analyse(
         return (states, false);
     }
     let mut pre = pre;
-    pre.retain(|l| live[0].contains(l));
+    if whole.guarded {
+        pre.variant.values.clear();
+        pre.variant.tests.clear();
+    } else {
+        pre.retain(|l| live[0].contains(l));
+    }
     states[0] = Some(pre);
     let mut work = vec![0usize];
     let mut queued = vec![false; rows.len()];
@@ -856,15 +1370,48 @@ fn analyse(
                 .iter()
                 .filter_map(|t| labels.get(t).map(|target| (*target, state.clone())))
                 .collect();
+            if whole.guarded
+                && whole.guard_plan.is_empty()
+                && !matches!(
+                    row,
+                    Lir::Jump(_)
+                        | Lir::BranchZero { .. }
+                        | Lir::Label(_)
+                        | Lir::Enter { .. }
+                        | Lir::Call { .. }
+                        | Lir::Return
+                        | Lir::Trap(_)
+                )
+            {
+                let negative = matches!(row, Lir::Const { word, .. } if *word >= SIGN_BIT)
+                    && signed.contains(&(f, pc));
+                state.variant = state.variant.transfer(row, negative);
+            }
             match *row {
                 Lir::Jump(l) => {
                     if let Some(t) = labels.get(&l) {
                         successors.push((*t, state));
                     }
                 }
-                Lir::BranchZero { target, .. } => {
+                Lir::BranchZero { cond, target } => {
                     if let Some(t) = labels.get(&target) {
-                        successors.push((*t, state.clone()));
+                        let mut taken = state.clone();
+                        if *t != pc + 1
+                            && let Some(guarded) =
+                                whole.guard_plan.get(f).and_then(|f| f.states.get(pc))
+                        {
+                            taken.facts =
+                                refine(&state.facts, guarded.payloads(Loc::Slot(cond), 0));
+                            state.facts = refine(
+                                &state.facts,
+                                guarded
+                                    .tests
+                                    .iter()
+                                    .filter(|t| t.condition == cond)
+                                    .flat_map(|t| guarded.payloads(t.tag, t.discriminant)),
+                            );
+                        }
+                        successors.push((*t, taken));
                     }
                     successors.push((pc + 1, state));
                 }
@@ -880,6 +1427,8 @@ fn analyse(
                 }
                 Lir::Enter { .. } => {
                     state.retain(|l| matches!(l, Loc::In(_)));
+                    state.variant.values.clear();
+                    state.variant.tests.clear();
                     successors.push((pc + 1, state));
                 }
                 Lir::Call { callee } => {
@@ -890,8 +1439,13 @@ fn analyse(
                         if let Some(post) = &summaries.post[g] {
                             state.retain(|l| !matches!(l, Loc::Out(_)));
                             let results = post.rename(in_as_out);
+                            let guards = results.return_guards();
                             state.facts.extend(results.facts);
                             state.origins.extend(results.origins);
+                            state.variant = VariantState {
+                                guards,
+                                ..VariantState::default()
+                            };
                             successors.push((pc + 1, state));
                         }
                     }
@@ -901,7 +1455,7 @@ fn analyse(
                     // or above 2^63); the others get `constantKind` and remember
                     // their row if an `i64` use could need the flag.
                     let flagged = signed.contains(&(f, pc));
-                    let value = constant_value(word, flagged && word >= 1 << 63);
+                    let value = constant_value(word, flagged && word >= SIGN_BIT);
                     let kind = if flagged && fits(Kind::I64, value) {
                         Some(Kind::I64)
                     } else {
@@ -940,6 +1494,7 @@ fn analyse(
                     let mut next = State {
                         facts,
                         origins: state.origins,
+                        variant: state.variant,
                     };
                     if let Some(dst) = destination(row) {
                         next.origins.remove(&Loc::Slot(dst));
@@ -951,7 +1506,9 @@ fn analyse(
                 if target >= rows.len() {
                     continue;
                 }
-                s.retain(|l| live[target].contains(l));
+                if !whole.guarded {
+                    s.retain(|l| live[target].contains(l));
+                }
                 if join_into(&mut states[target], &s) && !queued[target] {
                     queued[target] = true;
                     work.push(target);
@@ -981,7 +1538,9 @@ fn destination(row: &Lir) -> Option<u32> {
         | Lir::Compare { dst, .. }
         | Lir::FArith { dst, .. }
         | Lir::FNeg { dst, .. }
-        | Lir::FCompare { dst, .. } => Some(dst),
+        | Lir::FCompare { dst, .. }
+        | Lir::ReadOut { dst, .. }
+        | Lir::LoadPtr { dst, .. } => Some(dst),
         _ => None,
     }
 }
@@ -995,6 +1554,14 @@ fn to_annotation(state: Option<&State>) -> Annotation {
 /// Compute a certificate for `program` (function 0 is the program entry).
 /// Rows the analysis never reaches get empty annotations.
 pub fn generate(program: &[(String, Vec<Lir>)]) -> Certificate {
+    generate_with_mode(program, false, &[])
+}
+
+fn generate_with_mode(
+    program: &[(String, Vec<Lir>)],
+    guarded: bool,
+    guard_plan: &[GuardedFunctionCertificate],
+) -> Certificate {
     let mut entries = HashMap::new();
     for (f, (_, rows)) in program.iter().enumerate() {
         if let Some(Lir::Label(l)) = rows.first() {
@@ -1012,6 +1579,8 @@ pub fn generate(program: &[(String, Vec<Lir>)]) -> Certificate {
         entries,
         lives,
         caught,
+        guarded,
+        guard_plan,
     };
     let mut signed = BTreeSet::new();
     loop {
@@ -1058,7 +1627,7 @@ pub fn generate(program: &[(String, Vec<Lir>)]) -> Certificate {
                                     *g == f
                                         && matches!(
                                             program[f].1[*pc],
-                                            Lir::Const { word, .. } if word >= 1 << 63
+                                            Lir::Const { word, .. } if word >= SIGN_BIT
                                         )
                                 })
                                 .map(|(_, pc)| *pc)
@@ -1066,6 +1635,29 @@ pub fn generate(program: &[(String, Vec<Lir>)]) -> Certificate {
                         }
                     })
                     .collect(),
+                variants: if guarded {
+                    states
+                        .iter()
+                        .enumerate()
+                        .map(|(f, rows)| GuardedFunctionCertificate {
+                            states: rows
+                                .iter()
+                                .map(|state| {
+                                    state
+                                        .as_ref()
+                                        .map(|s| s.variant.clone())
+                                        .unwrap_or_default()
+                                })
+                                .collect(),
+                            post: summaries.post[f]
+                                .as_ref()
+                                .map(State::return_guards)
+                                .unwrap_or_default(),
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                },
             };
         }
         signed.extend(new);

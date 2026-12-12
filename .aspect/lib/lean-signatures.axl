@@ -1,0 +1,143 @@
+"""Read written Lean declaration headers for the manuscript citation check."""
+
+_DECLARATIONS = ["theorem", "lemma", "def", "structure", "inductive"]
+_BLOCKS = ["namespace", "section", "mutual", "end"]
+_OTHER_COMMANDS = ["abbrev", "axiom", "class", "example", "instance", "opaque", "open", "set_option", "variable", "universe", "#", "deriving"]
+_MODIFIERS = ["private", "protected", "public", "noncomputable", "partial", "unsafe", "scoped", "local"]
+_DELIMITERS = {"(": ")", "[": "]", "{": "}", "⟨": "⟩", "⦃": "⦄"}
+_SYMBOLS = [":=", "->", "<->", "=>", "<=", ">=", "==", "!=", "/\\", "\\/", "@[", "&&", "||", "++"]
+_NOTATION = {"->": "→", "<->": "↔", "<=": "≤", ">=": "≥", "/\\": "∧", "\\/": "∨", "forall": "∀"}
+
+def _word(char):
+    return char.isalnum() or char in "_'!?′"
+
+def _quoted_end(chars, start, close):
+    escaped = False
+    for i in range(start + 1, len(chars)):
+        char = chars[i]
+        if escaped:
+            escaped = False
+        elif char == close:
+            return i + 1
+        elif char == "\\" and close != "»":
+            escaped = True
+    return len(chars)
+
+def _tokens(source):
+    tokens = []
+    comment_depth = 0
+    for line in source.splitlines():
+        chars = list(line.elems())
+        end = 0
+        first = True
+        for i, char in enumerate(chars):
+            if i < end:
+                continue
+            pair = "".join(chars[i:i + 2])
+            if pair == "/-":
+                comment_depth += 1
+                end = i + 2
+                continue
+            if comment_depth:
+                if pair == "-/":
+                    comment_depth -= 1
+                    end = i + 2
+                continue
+            if pair == "--":
+                break
+            if char.isspace():
+                continue
+            end = i + 1
+            if char in ['"', "«", "'"]:
+                end = _quoted_end(chars, i, "»" if char == "«" else char)
+            elif _word(char):
+                for j in range(end, len(chars)):
+                    if not _word(chars[j]):
+                        break
+                    end = j + 1
+            else:
+                triple = "".join(chars[i:i + 3])
+                if triple in _SYMBOLS:
+                    end = i + 3
+                elif pair in _SYMBOLS:
+                    end = i + 2
+            tokens.append(struct(text = "".join(chars[i:end]), first = first))
+            first = False
+    return tokens
+
+def _commands(tokens):
+    commands = []
+    leading = True
+    attribute = 0
+    for index, token in enumerate(tokens):
+        if attribute:
+            if token.text in ["@[", "["]:
+                attribute += 1
+            elif token.text == "]":
+                attribute -= 1
+            continue
+        if token.first:
+            leading = True
+        if not leading:
+            continue
+        if token.text == "@[":
+            attribute = 1
+        elif token.text not in _MODIFIERS:
+            leading = False
+            if token.text in _DECLARATIONS + _BLOCKS + _OTHER_COMMANDS:
+                commands.append(index)
+    return commands
+
+def _name(tokens, start):
+    if start >= len(tokens) or tokens[start].first:
+        return ""
+    pieces = [tokens[start].text]
+    for index in range(start + 1, len(tokens) - 1, 2):
+        if tokens[index].first or tokens[index].text != "." or tokens[index + 1].first:
+            break
+        pieces.extend([".", tokens[index + 1].text])
+    return "".join(pieces)
+
+def _header(tokens, start, end):
+    delimiters = []
+    signature = []
+    lets = 0
+    for token in tokens[start:end]:
+        text = token.text
+        if not delimiters:
+            if text in ["where", "|"]:
+                break
+            if text == "let":
+                lets += 1
+            elif text == ":=":
+                if not lets:
+                    break
+                lets -= 1
+        if text in _DELIMITERS:
+            delimiters.append(_DELIMITERS[text])
+        elif delimiters and text == delimiters[-1]:
+            delimiters.pop()
+        signature.append(_NOTATION.get(text, text))
+    return signature
+
+def lean_headers(source):
+    tokens = _tokens(source)
+    commands = _commands(tokens) + [len(tokens)]
+    scopes = []
+    declarations = []
+    for ordinal, index in enumerate(commands[:-1]):
+        kind = tokens[index].text
+        name = _name(tokens, index + 1)
+        if kind == "namespace":
+            scopes.append(name)
+        elif kind in ["section", "mutual"]:
+            scopes.append("")
+        elif kind == "end":
+            if scopes:
+                scopes.pop()
+        elif kind in _DECLARATIONS:
+            namespace = ".".join([scope for scope in scopes if scope])
+            qualified = name[7:] if name.startswith("_root_.") else ".".join([part for part in [namespace, name] if part])
+            declarations.append(struct(name = name, qualified = qualified, kind = kind,
+                                       signature = _header(tokens, index, commands[ordinal + 1])))
+    return declarations

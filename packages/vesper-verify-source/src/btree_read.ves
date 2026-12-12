@@ -1,0 +1,605 @@
+// Lookups and reset operations on the fixed-width B+tree arenas. Require
+// the actual layout and local helper definitions, including both probes.
+// Interpret comparator results and payload observations as arbitrary bits.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, kind, ordinary_module, spells, take_word, unlocated,
+    words
+};
+use self::replay::Capture;
+use self::btree_steps::layout;
+use @vesper/check-collect::checked_collects_clean;
+use self::boolean_constants;
+use @vesper/coma::contract::{check_with_receipts, UNKNOWN, INVALID, VERIFIED};
+use @vesper/coma::recipe::{Formula, formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+use @vesper/front::kinds::k_eof;
+
+pub const CURSOR: Str = "BTreeCursor";
+const ROW: Str = "[ K : mod copy ] ( in keys : ChunkSeq [ K ] , base : u64 , count : u64 , i : u64 , stop : fn ( in K ) -> bool ) -> Option [ u64 ]";
+const PROBE: Str = "[ K : mod copy ] ( in keys : ChunkSeq [ K ] , base : u64 , n : u64 , i : u64 , key : K , less : fn ( in K , in K ) -> bool ) -> Option [ u64 ]";
+const COUNT_BOUND: Str = "match result { Option :: Some ( bound ) => bound <= count , Option :: None => i < count , }";
+const ROW_BOUND: Str = "match result { Option :: Some ( bound ) => bound <= n , Option :: None => i < n , }";
+const LEAF: Str = "( in self , leaf : u64 ) -> u64";
+const SEARCH: Str = "( in self , k : K ) -> u64";
+const SENTINEL: Str = "none_id ( )";
+const KEY_STRIDE: Str = "16";
+const CHILD_STRIDE: Str = "17";
+const NO_CLAUSE: u64 = 0;
+
+copy enum Rule {
+    Probe,
+    Scan,
+    Empty,
+    Read,
+    Height,
+    Position,
+    Contains,
+    Lookup,
+    CopiedValue
+}
+
+copy struct Goal {
+    target: u64,
+    start: u64,
+    end: u64,
+    rule: Rule,
+    changed: bool
+}
+
+// Only one clause can be active. A changed return is a counterexample
+// only to a clause on that very body, never to an unrelated helper.
+fn declaration(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout g: Goal,
+    in name: Str,
+    in signature: Str,
+    in post: Str,
+    rule: Rule
+) -> bool {
+    if !take_word(inout p, in src, in "fn") {
+        return false;
+    }
+    let target = p.pos;
+    if !take_word(inout p, in src, in name) || !words(inout p, in src, in signature) {
+        return false;
+    }
+    if spells(in p, in src, in "ensures") {
+        if g.start != NO_CLAUSE {
+            return false;
+        }
+        let start = w32(in p.tokens.start, p.pos);
+        if !take_word(inout p, in src, in "ensures") || !words(inout p, in src, in post) {
+            return false;
+        }
+        g = Goal { target: target, start: start, end: p.last_end, rule: rule, changed: false };
+    }
+    take_word(inout p, in src, in "{")
+}
+
+fn choice(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout g: Goal,
+    in name: Str,
+    in expected: Str,
+    in other: Str
+) -> bool {
+    let first = p.pos;
+    let end = p.last_end;
+    if words(inout p, in src, in expected) {
+        return true;
+    }
+    p.pos = g.target;
+    let selected = g.start != NO_CLAUSE && spells(in p, in src, in name);
+    p.pos = first;
+    p.last_end = end;
+    if !selected || !words(inout p, in src, in other) {
+        return false;
+    }
+    g.changed = true;
+    true
+}
+
+fn probes(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
+    declaration(inout p, in src, inout g, in "row_probe", in ROW, in COUNT_BOUND, Rule::Probe)
+        && words(
+            inout p,
+            in src,
+            in "if i >= count { Option :: Some ( count ) } else { match keys . try_get ( wrapping_add ( base , i ) ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( x ) => if stop ( in x ) { Option :: Some ( i ) } else { Option :: None } , Option :: None => Option :: Some ( count ) , } } }"
+        )
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "leaf_probe",
+            in PROBE,
+            in ROW_BOUND,
+            Rule::Probe
+        )
+        && words(
+            inout p,
+            in src,
+            in "row_probe ( in keys , base , n , i , | in x | ! less ( in x , in key ) ) }"
+        )
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "child_probe",
+            in PROBE,
+            in ROW_BOUND,
+            Rule::Probe
+        )
+        && words(
+            inout p,
+            in src,
+            in "row_probe ( in keys , base , n , i , | in x | less ( in key , in x ) ) }"
+        )
+}
+
+fn reset(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
+    take_word(inout p, in src, in "pub")
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "btree_new",
+            in "[ K : mod copy + Ord , V : mod affine ] ( ) -> CacheBTree [ K , V ]",
+            in "result . len == 0 && result . height == 0 && result . root == none_id ( )",
+            Rule::Empty
+        )
+        && words(
+            inout p,
+            in src,
+            in "CacheBTree { lkeys : ChunkSeq :: new [ K ] ( ) , lvids : ChunkSeq :: new [ u64 ] ( ) , vals : ChunkSeq :: new [ V ] ( ) , vkeys : ChunkSeq :: new [ K ] ( ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "lcount : ChunkSeq :: new [ u64 ] ( ) , lnext : ChunkSeq :: new [ u64 ] ( ) , lprev : ChunkSeq :: new [ u64 ] ( ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "ikeys : ChunkSeq :: new [ K ] ( ) , ikids : ChunkSeq :: new [ u64 ] ( ) , icount : ChunkSeq :: new [ u64 ] ( ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "path : ChunkSeq :: new [ u64 ] ( ) , slots : ChunkSeq :: new [ u64 ] ( ) , split_keys : ChunkSeq :: new [ K ] ( ) , split_kids : ChunkSeq :: new [ u64 ] ( ) ,"
+        )
+        && words(inout p, in src, in "root : none_id ( ) , height : 0 , len :")
+        && choice(inout p, in src, inout g, in "btree_new", in "0", in "1")
+        && words(
+            inout p,
+            in src,
+            in "} } impl [ K : mod copy + Ord , V : mod affine ] CacheBTree [ K , V ] {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub fn len ( in self ) -> u64 { self . len } pub fn is_empty ( in self ) -> bool { self . len == 0 } pub"
+        )
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "clear",
+            in "( inout self )",
+            in "self . len == 0 && self . height == 0 && self . root == none_id ( )",
+            Rule::Empty
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . lkeys . clear ( ) ; self . lvids . clear ( ) ; self . vals . clear ( ) ; self . vkeys . clear ( ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . lcount . clear ( ) ; self . lnext . clear ( ) ; self . lprev . clear ( ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . ikeys . clear ( ) ; self . ikids . clear ( ) ; self . icount . clear ( ) ;"
+        )
+        && words(inout p, in src, in "self . root = none_id ( ) ; self . height = 0 ; self . len =")
+        && choice(inout p, in src, inout g, in "clear", in "0", in "1")
+        && words(inout p, in src, in "; }")
+}
+
+fn accessor(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout g: Goal,
+    in name: Str,
+    in field: Str,
+    in clause: Str,
+    in expected: Str,
+    in other: Str
+) -> bool {
+    declaration(inout p, in src, inout g, in name, in LEAF, in clause, Rule::Read)
+        && words(inout p, in src, in "at ( in self .")
+        && take_word(inout p, in src, in field)
+        && words(inout p, in src, in ". as_slice ( ) , leaf ,")
+        && choice(inout p, in src, inout g, in name, in expected, in other)
+        && words(inout p, in src, in ") }")
+}
+
+fn reads(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
+    accessor(
+        inout p,
+        in src,
+        inout g,
+        in "leaf_count",
+        in "lcount",
+        in "result == if leaf < self . lcount . len ( ) { self . lcount [ leaf ] } else { 0 }",
+        in "0",
+        in "1"
+    )
+        && accessor(
+            inout p,
+            in src,
+            inout g,
+            in "leaf_next",
+            in "lnext",
+            in "result == if leaf < self . lnext . len ( ) { self . lnext [ leaf ] } else { none_id ( ) }",
+            in SENTINEL,
+            in "0"
+        )
+        && accessor(
+            inout p,
+            in src,
+            inout g,
+            in "leaf_prev",
+            in "lprev",
+            in "result == if leaf < self . lprev . len ( ) { self . lprev [ leaf ] } else { none_id ( ) }",
+            in SENTINEL,
+            in "0"
+        )
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "kid",
+            in "( in self , node : u64 , slot : u64 ) -> u64",
+            in "result == if wrapping_add ( wrapping_mul ( node , 17 ) , slot ) < self . ikids . len ( ) { self . ikids [ wrapping_add ( wrapping_mul ( node , 17 ) , slot ) ] } else { none_id ( ) }",
+            Rule::Read
+        )
+        && words(
+            inout p,
+            in src,
+            in "at ( in self . ikids . as_slice ( ) , wrapping_add ( wrapping_mul ( node ,"
+        )
+        && take_word(inout p, in src, in CHILD_STRIDE)
+        && words(inout p, in src, in ") , slot ) ,")
+        && choice(inout p, in src, inout g, in "kid", in SENTINEL, in "0")
+        && words(inout p, in src, in ") }")
+}
+
+fn scan(inout p: Parser, in src: Slice[u8], inout g: Goal, leaf: bool) -> bool {
+    if leaf {
+        if !declaration(
+            inout p,
+            in src,
+            inout g,
+            in "leaf_pos",
+            in "( in self , leaf : u64 , k : K ) -> u64",
+            in "result <= self . leaf_count ( leaf )",
+            Rule::Scan
+        )
+            || !words(
+                inout p,
+                in src,
+                in "let n = self . leaf_count ( leaf ) ; let base = wrapping_mul ( leaf ,"
+            )
+        {
+            return false;
+        }
+    } else if !declaration(
+        inout p,
+        in src,
+        inout g,
+        in "child_slot",
+        in "( in self , node : u64 , k : K ) -> u64",
+        in "result <= at ( in self . icount . as_slice ( ) , node , 0 )",
+        Rule::Scan
+    )
+        || !words(
+            inout p,
+            in src,
+            in "let n = at ( in self . icount . as_slice ( ) , node , 0 ) ; let base = wrapping_mul ( node ,"
+        )
+    {
+        return false;
+    }
+    take_word(inout p, in src, in KEY_STRIDE)
+        && words(inout p, in src, in ") ; let mut i : u64 = 0 ; loop { match")
+        && (
+            if leaf {
+                words(inout p, in src, in "leaf_probe ( in self . lkeys ,")
+            } else {
+                words(inout p, in src, in "child_probe ( in self . ikeys ,")
+            }
+        )
+        && words(inout p, in src, in "base , n , i , k , | in a , in b | a . cmp ( b ) == Less ) {")
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( bound ) => { break bound ; } , Option :: None => { i = wrapping_add ( i , 1 ) ; } , } } }"
+        )
+}
+
+fn lookup(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
+    declaration(
+        inout p,
+        in src,
+        inout g,
+        in "find_leaf",
+        in SEARCH,
+        in "if self . height == 0 { result == self . root } else { exists ( | node : u64 | result == self . kid ( node , self . child_slot ( node , k ) ) ) }",
+        Rule::Height
+    )
+        && words(
+            inout p,
+            in src,
+            in "let mut node = self . root ; let mut h = self . height ; loop { if h == 0 { break node ; } node = self . kid ( node , self . child_slot ( node , k ) ) ; h = wrapping_sub ( h , 1 ) ; } } pub"
+        )
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "position",
+            in SEARCH,
+            in "result == none_id ( ) || ( self . root != none_id ( ) && exists ( | i : u64 | i < self . lkeys . len ( ) && i < self . lvids . len ( ) && self . lkeys [ i ] . cmp ( k ) == Equal && self . lvids [ i ] == result ) )",
+            Rule::Position
+        )
+        && words(inout p, in src, in "if self . root == none_id ( ) { return none_id ( ) ; }")
+        && words(
+            inout p,
+            in src,
+            in "let leaf = self . find_leaf ( k ) ; let n = self . leaf_count ( leaf ) ; let pos = self . leaf_pos ( leaf , k ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if pos >= n { return none_id ( ) ; } let i = wrapping_add ( wrapping_mul ( leaf ,"
+        )
+        && take_word(inout p, in src, in KEY_STRIDE)
+        && words(
+            inout p,
+            in src,
+            in ") , pos ) ; match self . lkeys . try_get ( i ) { Option :: Some ( found ) => { match found . cmp ( k ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Equal => at ( in self . lvids . as_slice ( ) , i , none_id ( ) ) , _ => none_id ( ) , } } , Option :: None => none_id ( ) , } }"
+        )
+}
+
+fn options(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
+    take_word(inout p, in src, in "pub")
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "contains_key",
+            in "( in self , k : K ) -> bool",
+            in "result == ( self . position ( k ) != none_id ( ) )",
+            Rule::Contains
+        )
+        && words(inout p, in src, in "self . position ( k )")
+        && choice(inout p, in src, inout g, in "contains_key", in "!=", in "==")
+        && words(inout p, in src, in "none_id ( ) } pub")
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "with_ref",
+            in "[ R , e : eff ] ( in self , k : K , f : fn ( in V ) -> R eff [ e ] ) -> Option [ R ] eff [ e ]",
+            in "( result = ~ = Option :: None ) == ( self . position ( k ) >= self . vals . len ( ) )",
+            Rule::Lookup
+        )
+        && words(
+            inout p,
+            in src,
+            in "match self . vals . try_get ( self . position ( k ) ) { Option :: Some ( v ) => Option :: Some ( f ( in v ) ) , Option :: None => Option :: None , } } pub"
+        )
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "with_mut",
+            in "[ R , e : eff ] ( inout self , k : K , f : fn ( inout V ) -> R eff [ e ] ) -> Option [ R ] eff [ e ]",
+            in "( result = ~ = Option :: None ) == ( old ( self . position ( k ) ) >= old ( self . vals . len ( ) ) )",
+            Rule::Lookup
+        )
+        && words(
+            inout p,
+            in src,
+            in "let i = self . position ( k ) ; match self . vals . try_get_mut ( i ) { Option :: Some ( v ) => Option :: Some ( f ( inout v ) ) , Option :: None => Option :: None , } } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "impl [ K : mod copy + Ord , V : mod copy ] CacheBTree [ K , V ] { pub"
+        )
+        && declaration(
+            inout p,
+            in src,
+            inout g,
+            in "get",
+            in "( in self , k : K ) -> Option [ V ]",
+            in "result = ~ = self . vals . try_get ( self . position ( k ) )",
+            Rule::CopiedValue
+        )
+        && choice(
+            inout p,
+            in src,
+            inout g,
+            in "get",
+            in "self . vals . try_get ( self . position ( k ) )",
+            in "Option :: None"
+        )
+        && words(inout p, in src, in "} }")
+}
+
+fn unit(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
+    words(inout p, in src, in "fn none_id ( ) -> u64 { 18446744073709551615 }")
+        && layout(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "fn at [ T : mod copy ] ( in s : Slice [ T ] , i : u64 , fallback : T ) -> T {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "match s . try_get ( i ) { Option :: Some ( x ) => x , Option :: None => fallback , } }"
+        )
+        && probes(inout p, in src, inout g)
+        && reset(inout p, in src, inout g)
+        && reads(inout p, in src, inout g)
+        && scan(inout p, in src, inout g, false)
+        && scan(inout p, in src, inout g, true)
+        && lookup(inout p, in src, inout g)
+        && options(inout p, in src, inout g)
+        && kind(in p) == k_eof()
+}
+
+// At any iteration i, a row can only return n (always bounded), return i
+// after i<n, or continue after i<n. This universal step also covers the
+// final iteration of a scan, independently of comparator consistency.
+fn probe_wp(inout f: Formula, below: u64, yes: u64, looping: bool) -> Option[u64] {
+    let present = atom(inout f)?;
+    let stop = atom(inout f)?;
+    let continuing = if looping { yes } else { below };
+    let occupied = branch(inout f, stop, below, continuing)?;
+    let active = branch(inout f, present, occupied, yes)?;
+    branch(inout f, below, active, yes)
+}
+
+fn obligation(in g: Goal, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let guard = atom(inout f)?;
+    let (yes, no) = boolean_constants(inout f);
+    let other = atom(inout f)?;
+    let value = atom(inout f)?;
+    let fallback = atom(inout f)?;
+    let actual = if g.changed { other } else { fallback };
+    let (pre, observed, expected) = match g.rule {
+        Rule::Probe => (yes, probe_wp(inout f, guard, yes, false)?, yes),
+        Rule::Scan => (yes, probe_wp(inout f, guard, yes, true)?, yes),
+        Rule::Empty => {
+            let shape = assertion(inout f, guard, value)?;
+            (yes, assertion(inout f, shape, actual)?, assertion(inout f, fallback, shape)?)
+        },
+        Rule::Read => {
+            let got = branch(inout f, guard, value, actual)?;
+            let want = branch(inout f, guard, value, fallback)?;
+            (yes, got, want)
+        },
+        Rule::Height => {
+            // A zero-height return observes the root. Otherwise the
+            // last assignment to node supplies a parent witness.
+            let positive = assume(inout f, guard, no)?;
+            let got = branch(inout f, guard, value, other)?;
+            (yes, got, branch(inout f, positive, other, value)?)
+        },
+        Rule::Position => {
+            // The key and value-id probes use the same wrapping index.
+            // A non-sentinel id witnesses both reads and equality. It
+            // need not be a valid index into vals for a malformed tree.
+            let below_count = atom(inout f)?;
+            let key_present = atom(inout f)?;
+            let equal = atom(inout f)?;
+            let id_present = atom(inout f)?;
+            let non_sentinel = atom(inout f)?;
+            let id_read = branch(inout f, id_present, non_sentinel, no)?;
+            let matched = branch(inout f, equal, id_read, no)?;
+            let present = branch(inout f, key_present, matched, no)?;
+            let counted = branch(inout f, below_count, present, no)?;
+            let hit = branch(inout f, guard, counted, no)?;
+            let readable = assertion(inout f, key_present, id_present)?;
+            let found = assertion(inout f, readable, equal)?;
+            let witness = assertion(inout f, guard, found)?;
+            (yes, assume(inout f, hit, witness)?, yes)
+        },
+        Rule::Contains => {
+            let missing = assume(inout f, guard, no)?;
+            let present = branch(inout f, missing, no, yes)?;
+            (yes, if g.changed { missing } else { present }, guard)
+        },
+        Rule::Lookup => {
+            // On normal return, wrapping the callback in Some always
+            // gives a present result. No callback axiom is needed.
+            let absent = branch(inout f, guard, no, yes)?;
+            (yes, absent, assume(inout f, guard, no)?)
+        },
+        Rule::CopiedValue => {
+            let missing = assume(inout f, guard, no)?;
+            let expected = branch(inout f, missing, fallback, value)?;
+            let found = if g.changed { fallback } else { value };
+            (yes, branch(inout f, guard, found, fallback)?, expected)
+        },
+    };
+    let forward = assume(inout f, observed, expected)?;
+    let backward = assume(inout f, expected, observed)?;
+    let goal = assertion(inout f, forward, backward)?;
+    Option::Some(check_with_receipts(in f.tags, in f.a, in f.b, pre, goal, budget, inout receipts))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let mut g = Goal { target: 0, start: NO_CLAUSE, end: 0, rule: Rule::Probe, changed: false };
+    if !unit(inout p, in src, inout g) || g.start == NO_CLAUSE {
+        return Option::None;
+    }
+    p.pos = g.target;
+    if !all && !spells(in p, in src, in name) {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, g.start, g.end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+    {
+        return Option::Some(unlocated(INVALID));
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = obligation(in g, budget, inout receipts).unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: g.start, end: g.end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

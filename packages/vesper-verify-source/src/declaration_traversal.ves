@@ -1,0 +1,239 @@
+// Verify normal returns of a three-pass declaration checker. The callee rules
+// come from CompilerDeclarationTraversal. The proof context must establish
+// their equations, including actual recursive arguments, before they apply.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, ordinary_module, spells, take_word, unlocated, words
+};
+use self::declaration_context::{EFFECTS, checked};
+use self::generic_slice_read::unsigned_literal;
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, INVALID, VERIFIED, UNKNOWN};
+use @vesper/coma::recipe::{Formula, formula_new, atom, assertion, assume};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/front::util::w32;
+
+pub const ORDERED: Str = "returned_in_order";
+const INITIAL: Str = "( Tok { kind : eof_kind ( ) , start : 0 , end : 0 } )";
+const DECLARATIONS: Str = "c_validate_decls ( 0 )";
+const POSTCONDITIONS: u64 = 4;
+
+copy enum Validation {
+    Declarations,
+    Adts,
+    Functions
+}
+
+fn validation(inout p: Parser, in src: Slice[u8]) -> Option[Validation] {
+    if spells(in p, in src, in "c_validate_decls") {
+        if words(inout p, in src, in DECLARATIONS) {
+            return Option::Some(Validation::Declarations);
+        }
+    } else if take_word(inout p, in src, in "c_validate_adts") {
+        if words(inout p, in src, in INITIAL) {
+            return Option::Some(Validation::Adts);
+        }
+    } else if take_word(inout p, in src, in "c_functions") && words(inout p, in src, in INITIAL) {
+        return Option::Some(Validation::Functions);
+    }
+    Option::None
+}
+
+fn clauses(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "ensures result == 0 ensures")
+        && take_word(inout p, in src, in ORDERED)
+        && take_word(inout p, in src, in "(")
+        && validation(inout p, in src) == Option::Some(Validation::Declarations)
+        && take_word(inout p, in src, in ",")
+        && validation(inout p, in src) == Option::Some(Validation::Adts)
+        && take_word(inout p, in src, in ",")
+        && validation(inout p, in src) == Option::Some(Validation::Functions)
+        && words(
+            inout p,
+            in src,
+            in ") ensures forall ( | d : CDecl | source_declarations ( ) . contains ( d ) == > returned ( c_reserved_decl ( d ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& ( d . kind == fn_kind ( ) == > returned ( c_function ( d ) ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& ( d . kind == struct_kind ( ) == > returned ( c_validate_fields ( c_next ( d . body ) , true , d ) ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& ( d . kind == enum_kind ( ) == > returned ( c_validate_variants ( c_next ( d . body ) , d ) ) ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "ensures forall ( | a : CDecl , b : CDecl | ( source_declarations ( ) . contains ( a ) && source_declarations ( ) . contains ( b ) && a . start != b . start"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& ( a . kind == b . kind || ( ( a . kind == struct_kind ( ) || a . kind == enum_kind ( ) ) && ( b . kind == struct_kind ( ) || b . kind == enum_kind ( ) ) ) ) )"
+        )
+        && words(inout p, in src, in "== > ! c_name ( a . name , b . name ) )")
+}
+
+copy struct Driver {
+    first: Validation,
+    second: Validation,
+    third: Validation,
+    result: u64
+}
+
+fn driver(inout p: Parser, in src: Slice[u8]) -> Option[Driver] {
+    if !words(
+        inout p,
+        in src,
+        in "{ if source_len ( ) > c_max_source_len ( ) { c_limit ( 0 ) } else { let budget = c_budget ( 0 , 0 , 0 , 0 ) ; let declarations ="
+    ) {
+        return Option::None;
+    }
+    let first = validation(inout p, in src)?;
+    if !words(inout p, in src, in "; let adts =") {
+        return Option::None;
+    }
+    let second = validation(inout p, in src)?;
+    if !words(inout p, in src, in "; let functions =") {
+        return Option::None;
+    }
+    let third = validation(inout p, in src)?;
+    if !words(inout p, in src, in "; let syntax = parse_digest ( ) ;") {
+        return Option::None;
+    }
+    let result = unsigned_literal(inout p, in src)?;
+    if !words(inout p, in src, in "} }") {
+        return Option::None;
+    }
+    Option::Some(Driver { first: first, second: second, third: third, result: result })
+}
+
+fn fact(inout f: Formula, truth: u64, b: bool) -> u64 {
+    if b {
+        return truth;
+    }
+    let id = f.tags.len();
+    f.tags.push(@vesper/coma::NOT);
+    f.a.push(truth);
+    f.b.push(0);
+    id
+}
+
+fn completion(pass: Validation, declarations: u64, adts: u64, functions: u64) -> u64 {
+    match pass {
+        Validation::Declarations => declarations,
+        Validation::Adts => adts,
+        Validation::Functions => functions,
+    }
+}
+
+fn discharge(in f: Formula, pre: u64, post: u64, budget: u64, inout receipts: Receipts) -> u64 {
+    check_with_receipts(in f.tags, in f.a, in f.b, pre, post, budget, inout receipts)
+}
+
+// Pass facts denote completions with the checked initial arguments. The
+// oversized arm propagates an Err, so normal execution implies completion of
+// all three actual calls. Reserve implies the reserved and namespace facts.
+// For an arbitrary decoded list with distinct names, each Visit covers its
+// namespace. These Horn clauses instantiate the inductive traversal lemmas.
+fn obligations(d: Driver, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let declarations = atom(inout f)?;
+    let adts = atom(inout f)?;
+    let functions = atom(inout f)?;
+    let truth = assume(inout f, declarations, declarations)?;
+    let first = completion(d.first, declarations, adts, functions);
+    let second = completion(d.second, declarations, adts, functions);
+    let third = completion(d.third, declarations, adts, functions);
+    let pair = assertion(inout f, first, second)?;
+    let normal = assertion(inout f, pair, third)?;
+    let zero = fact(inout f, truth, d.result == 0);
+    let value_status = discharge(in f, normal, zero, budget, inout receipts);
+    if value_status != VERIFIED {
+        return Option::Some(value_status);
+    }
+    let order = fact(inout f, truth, first == declarations && second == adts && third == functions);
+    let order_status = discharge(in f, normal, order, budget, inout receipts);
+    if order_status != VERIFIED {
+        return Option::Some(order_status);
+    }
+    let reserved = atom(inout f)?;
+    let distinct = atom(inout f)?;
+    let fields_and_variants = atom(inout f)?;
+    let bodies = atom(inout f)?;
+    let reserve_post = assertion(inout f, reserved, distinct)?;
+    let reserve_rule = assume(inout f, declarations, reserve_post)?;
+    let base = assertion(inout f, normal, reserve_rule)?;
+    let adt_pre = assertion(inout f, adts, distinct)?;
+    let adt_rule = assume(inout f, adt_pre, fields_and_variants)?;
+    let fn_pre = assertion(inout f, functions, distinct)?;
+    let fn_rule = assume(inout f, fn_pre, bodies)?;
+    let rules = assertion(inout f, adt_rule, fn_rule)?;
+    let pre = assertion(inout f, base, rules)?;
+    let visits = assertion(inout f, fields_and_variants, bodies)?;
+    let all = assertion(inout f, reserved, visits)?;
+    let visit_status = discharge(in f, pre, all, budget, inout receipts);
+    if visit_status != VERIFIED {
+        return Option::Some(visit_status);
+    }
+    Option::Some(discharge(in f, base, distinct, budget, inout receipts))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !take_word(inout p, in src, in "fn")
+        || (!all && !spells(in p, in src, in name))
+        || !words(inout p, in src, in "c_check ( ) -> i64")
+        || !words(inout p, in src, in EFFECTS)
+    {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !clauses(inout p, in src) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let d = driver(inout p, in src)?;
+    if !checked(inout p, in src) {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+        || !self::ghost_linear::ordinary_checked(in executable.as_str())
+    {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(POSTCONDITIONS);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    let status = obligations(d, budget, inout receipts).unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

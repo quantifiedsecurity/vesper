@@ -1,0 +1,442 @@
+// Transfer rules for the CNF database and the receipt word cursor. All
+// effects on the selected field are checked in a closed typed projection.
+// Uninspected suffixes of pure validators have arbitrary Boolean results.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, spells, take_word, unlocated, words
+};
+use self::affine_state::{Inequality, new, variable, literal, combine, contradiction_with_receipts};
+use self::replay::Capture;
+use @vesper/check-lower-input::lowered_option_source;
+use @vesper/coma::contract::{check_with_receipts, VERIFIED, UNKNOWN, REFUTED};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+
+pub const MARKER: Str = "pub fn";
+const WORD_WIDTH: u64 = 8;
+const AND_INPUTS: u64 = 2;
+const BINARY_CLAUSE_WIDTH: u64 = 2;
+const TERNARY_CLAUSE_WIDTH: u64 = 3;
+const AND_LITERALS: u64 = 7;
+const AND_OFFSETS: u64 = 3;
+const OFFSET_PUSH: Str = "offsets . push ( literals . len ( ) ) ;";
+
+copy enum Rule {
+    AndAppend,
+    RupInput,
+    RupCopy,
+    RupOffset,
+    ValidModelOffsets,
+    ValidCoreOffsets,
+    CoreCardinality,
+    WordAppend,
+    WordAdvance
+}
+
+fn header(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if take_word(inout p, in src, in "append_and")
+        && words(
+            inout p,
+            in src,
+            in "( inout literals : ChunkSeq [ u64 ] , inout offsets : ChunkSeq [ u64 ] , output : u64 , left : u64 , right : u64 )"
+        )
+    {
+        return Option::Some(Rule::AndAppend);
+    }
+    if take_word(inout p, in src, in "check_rup")
+        && words(
+            inout p,
+            in src,
+            in "( in literals : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] , in candidate : ChunkSeq [ u64 ] , in hints : ChunkSeq [ u64 ] ) -> bool"
+        )
+    {
+        return Option::Some(Rule::RupInput);
+    }
+    if take_word(inout p, in src, in "rup_database")
+        && words(
+            inout p,
+            in src,
+            in "( in literals : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] ) -> Option [ RupDatabase ]"
+        )
+    {
+        return Option::Some(Rule::RupCopy);
+    }
+    if take_word(inout p, in src, in "append_rup")
+        && words(
+            inout p,
+            in src,
+            in "( inout db : RupDatabase , in clause : ChunkSeq [ u64 ] , in hints : ChunkSeq [ u64 ] ) -> bool"
+        )
+    {
+        return Option::Some(Rule::RupOffset);
+    }
+    if take_word(inout p, in src, in "check_model")
+        && words(
+            inout p,
+            in src,
+            in "( in literals : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] , in model : ChunkSeq [ u64 ] ) -> bool"
+        )
+    {
+        return Option::Some(Rule::ValidModelOffsets);
+    }
+    if take_word(inout p, in src, in "select")
+        && words(
+            inout p,
+            in src,
+            in "( in input : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] , in clauses : ChunkSeq [ u64 ] , omit : Option [ u64 ] ) -> Option [ Formula ]"
+        )
+    {
+        return Option::Some(Rule::ValidCoreOffsets);
+    }
+    if take_word(inout p, in src, in "check_minimal")
+        && words(
+            inout p,
+            in src,
+            in "( in input : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] , in core : Core ) -> bool"
+        )
+    {
+        return Option::Some(Rule::CoreCardinality);
+    }
+    if take_word(inout p, in src, in "write_word")
+        && words(inout p, in src, in "( inout data : ChunkSeq [ u8 ] , value : u64 )")
+    {
+        return Option::Some(Rule::WordAppend);
+    }
+    if take_word(inout p, in src, in "read_word")
+        && words(
+            inout p,
+            in src,
+            in "( in data : Slice [ u8 ] , inout pos : u64 ) -> Option [ u64 ]"
+        )
+    {
+        return Option::Some(Rule::WordAdvance);
+    }
+    Option::None
+}
+fn clause(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
+    match rule {
+        Rule::AndAppend =>
+            words(
+                inout p,
+                in src,
+                in "literals . len ( ) == wrapping_add ( old ( literals . len ( ) ) , 7 ) && offsets . len ( ) == wrapping_add ( old ( offsets . len ( ) ) , 3 )"
+            ),
+        Rule::RupInput =>
+            words(inout p, in src, in "result == > valid_database ( in literals , in offsets )"),
+        Rule::RupCopy =>
+            words(
+                inout p,
+                in src,
+                in "match result { Option :: Some ( _ ) => valid_database ( in literals , in offsets ) , Option :: None => ! valid_database ( in literals , in offsets ) , }"
+            ),
+        Rule::RupOffset =>
+            words(
+                inout p,
+                in src,
+                in "db . offsets . len ( ) == if result { wrapping_add ( old ( db . offsets . len ( ) ) , 1 ) } else { old ( db . offsets . len ( ) ) }"
+            ),
+        Rule::ValidModelOffsets =>
+            words(
+                inout p,
+                in src,
+                in "result == > valid_offsets ( in offsets , literals . len ( ) )"
+            ),
+        Rule::ValidCoreOffsets =>
+            words(
+                inout p,
+                in src,
+                in "match result { Option :: Some ( _ ) => valid_offsets ( in offsets , input . len ( ) ) , Option :: None => true , }"
+            ),
+        Rule::CoreCardinality =>
+            words(
+                inout p,
+                in src,
+                in "result == > core . clauses . len ( ) > 0 && core . omission_models . len ( ) == core . clauses . len ( )"
+            ),
+        Rule::WordAppend =>
+            words(
+                inout p,
+                in src,
+                in "data . len ( ) == wrapping_add ( old ( data . len ( ) ) , WORD_BYTES )"
+            ),
+        Rule::WordAdvance =>
+            words(
+                inout p,
+                in src,
+                in "pos == match result { Option :: Some ( _ ) => wrapping_add ( old ( pos ) , WORD_BYTES ) , Option :: None => old ( pos ) , }"
+            ),
+    }
+}
+
+// A complete binary gate consists of two implications and one ternary
+// clause. Count the final offset separately so deleting it leaves a real
+// witness at two initially empty output sequences.
+fn gate(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(
+        inout p,
+        in src,
+        in "for input in [ left , right ] { literals . push ( output ^ 1 ) ; literals . push ( input ) ;"
+    )
+        || !words(inout p, in src, in OFFSET_PUSH)
+        || !words(
+            inout p,
+            in src,
+            in "} literals . push ( output ) ; literals . push ( left ^ 1 ) ; literals . push ( right ^ 1 ) ;"
+        )
+    {
+        return Option::None;
+    }
+    let last = words(inout p, in src, in OFFSET_PUSH);
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(last)
+}
+
+fn transition(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
+    match rule {
+        Rule::RupInput =>
+            words(
+                inout p,
+                in src,
+                in "valid_database ( in literals , in offsets ) && check_rup_validated ( in literals , in offsets , in candidate , in hints ) }"
+            ),
+        Rule::RupCopy =>
+            words(
+                inout p,
+                in src,
+                in "if ! valid_database ( in literals , in offsets ) { return Option :: None ; }"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "let mut db = RupDatabase { literals : ChunkSeq :: new [ u64 ] ( ) , offsets : ChunkSeq :: new [ u64 ] ( ) } ;"
+                )
+                && words(
+                    inout p,
+                    in src,
+                    in "db . literals . extend ( in literals . as_slice ( ) ) ; db . offsets . extend ( in offsets . as_slice ( ) ) ; Option :: Some ( db ) }"
+                ),
+        Rule::RupOffset =>
+            words(
+                inout p,
+                in src,
+                in "if ! check_rup_validated ( in db . literals , in db . offsets , in clause , in hints ) { return false ; }"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "db . literals . extend ( in clause . as_slice ( ) ) ; db . offsets . push ( db . literals . len ( ) ) ; true }"
+                ),
+        Rule::ValidModelOffsets =>
+            words(
+                inout p,
+                in src,
+                in "if ! valid_offsets ( in offsets , literals . len ( ) ) { return false ; }"
+            ),
+        Rule::ValidCoreOffsets =>
+            words(
+                inout p,
+                in src,
+                in "if ! valid_offsets ( in offsets , input . len ( ) ) { return Option :: None ; }"
+            ),
+        Rule::CoreCardinality =>
+            words(
+                inout p,
+                in src,
+                in "if core . clauses . len ( ) == 0 || core . omission_models . len ( ) != core . clauses . len ( ) { return false ; }"
+            ),
+        Rule::WordAppend =>
+            words(
+                inout p,
+                in src,
+                in "let mut rest = value ; for _ in 0 .. WORD_BYTES { data . push ( wrapping_u8 ( rest % BYTE_RADIX ) ) ; rest = rest / BYTE_RADIX ; } }"
+            )
+                && words(inout p, in src, in "pub const WORD_BYTES : u64 = 8 ;"),
+        Rule::WordAdvance =>
+            words(
+                inout p,
+                in src,
+                in "let value = data . try_read_u64_le ( pos ) ? ; pos = wrapping_add ( pos , WORD_BYTES ) ; Option :: Some ( value ) }"
+            )
+                && words(inout p, in src, in "pub const WORD_BYTES : u64 = 8 ;"),
+        Rule::AndAppend => false,
+    }
+}
+
+// Repeated unit updates in mathematical integers. Project equal sums
+// modulo 2^64 only after proving both directions, so carry is immaterial.
+fn updates(
+    actual: u64,
+    expected: u64,
+    in claim: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut a = new(1);
+    let old_size = variable(inout a, 0)?;
+    let one = literal(inout a, 1);
+    let mut after = old_size;
+    for _ in 0..actual {
+        after = combine(inout a, after, one, false)?;
+    }
+    let delta = literal(inout a, expected);
+    let goal = combine(inout a, old_size, delta, false)?;
+    let pre = ChunkSeq::new[Inequality]();
+    let path = ChunkSeq::new[Inequality]();
+    if contradiction_with_receipts(
+        in a,
+        in pre,
+        in path,
+        Option::None,
+        in claim,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return Option::None;
+    }
+    let low = Inequality { lhs: after, rhs: goal, strict: true };
+    let high = Inequality { lhs: goal, rhs: after, strict: true };
+    for diff in [low, high] {
+        let outcome = contradiction_with_receipts(
+            in a,
+            in pre,
+            in path,
+            Option::Some(diff),
+            in claim,
+            budget,
+            inout receipts
+        );
+        if outcome != VERIFIED {
+            return Option::Some(outcome);
+        }
+    }
+    Option::Some(VERIFIED)
+}
+
+fn branches(rule: Rule, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let valid = atom(inout f)?;
+    let second = atom(inout f)?;
+    let suffix = atom(inout f)?;
+    let truth = assume(inout f, valid, valid)?;
+    let guard = if rule == Rule::CoreCardinality {
+        assertion(inout f, valid, second)?
+    } else {
+        valid
+    };
+    let result = if rule == Rule::RupCopy {
+        guard
+    } else {
+        assertion(inout f, guard, suffix)?
+    };
+    let consequence = assume(inout f, result, guard)?;
+    let goal = if rule == Rule::RupCopy {
+        let reverse = assume(inout f, guard, result)?;
+        assertion(inout f, consequence, reverse)?
+    } else {
+        consequence
+    };
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        truth,
+        goal,
+        budget,
+        inout receipts
+    ))
+}
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in MARKER) || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let rule = header(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures") || !clause(inout p, in src, rule) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let final_offset = if rule == Rule::AndAppend {
+        gate(inout p, in src)?
+    } else {
+        if !transition(inout p, in src, rule) {
+            return Option::None;
+        }
+        true
+    };
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut decline = 0u64;
+    let _program = lowered_option_source(in executable.as_str(), inout decline)?;
+    let pair = rule == Rule::AndAppend || rule == Rule::WordAdvance || rule == Rule::RupOffset;
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(if pair { 2 } else { 1 });
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let claim = src[start..end];
+    let status = if rule == Rule::AndAppend {
+        let literals = wrapping_add(
+            wrapping_mul(AND_INPUTS, BINARY_CLAUSE_WIDTH),
+            TERNARY_CLAUSE_WIDTH
+        );
+        if updates(literals, AND_LITERALS, in claim, budget, inout receipts)? != VERIFIED {
+            return Option::None;
+        }
+        let count = if final_offset {
+            wrapping_add(AND_INPUTS, 1)
+        } else {
+            AND_INPUTS
+        };
+        updates(count, AND_OFFSETS, in claim, budget, inout receipts)?
+    } else if rule == Rule::WordAppend {
+        updates(WORD_WIDTH, WORD_WIDTH, in claim, budget, inout receipts)?
+    } else if pair {
+        // Failure returns before the only write. Success appends a single
+        // database boundary, or advances by the decoded word's width.
+        if updates(0, 0, in claim, budget, inout receipts)? != VERIFIED {
+            return Option::None;
+        }
+        let width = if rule == Rule::WordAdvance {
+            WORD_WIDTH
+        } else {
+            1
+        };
+        updates(width, width, in claim, budget, inout receipts)?
+    } else {
+        branches(rule, budget, inout receipts)?
+    };
+    if status != VERIFIED {
+        if !final_offset && status == REFUTED {
+            return Option::Some(Report { status: status, start: start, end: end });
+        }
+        return Option::None;
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

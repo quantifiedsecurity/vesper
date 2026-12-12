@@ -8,9 +8,20 @@ _EOF_TEST = "if parse_at(p, eof_kind()) {\n        p\n"
 _EARLY_RETURN = "if !parse_at(p, eof_kind()) {\n        p\n"
 _STORE = "syntax_write_4(root, i, value);"
 _ZERO_STORE = "syntax_write_4(root, i, 0);"
+_SPLIT_CALL = "syntax_lex_steps(k - k / 2, syntax_lex_steps(k / 2, s))"
+_SHORT_CALL = "syntax_lex_steps(k / 2, syntax_lex_steps(k / 2, s))"
 _REGION_PREFIX = "$region:"
 _HIR = "parser-driver"
 _FRAGMENT = "parser-driver-source.lean"
+_GRAMMAR_UNIT = "parser-grammar.ves"
+_GRAMMAR_RENDERERS = "\nfn syntax_message_len("
+_GRAMMAR_TEXT = "\nfn syntax_text_"
+_GRAMMAR_MUTATIONS = [
+    ("parse_expect(parse_variants(r), rbrace_kind())", "parse_expect(parse_variants(r), eof_kind())"),
+    ("depth: outer.depth,\n        index: p.index,", "depth: outer.depth,\n        index: outer.index,"),
+    ("let start = parse_nth(p, 0).start;", "syntax_put(syntax_open_node_cell(), 1); let start = parse_nth(p, 0).start;"),
+    ("parse_fields(parse_generics(parse_upper(parse_bump(q)), false))", "parse_close(parse_fields(parse_generics(parse_upper(parse_bump(q)), false)))"),
+]
 _MEMORY = {"name": "SyntaxMemory", "label": None, "args": []}
 _REGION = {"name": "Region", "label": "r", "args": []}
 _RESETS = ["syntax_token_count_cell", "syntax_node_count_cell", "syntax_diag_count_cell",
@@ -99,6 +110,27 @@ def _loop(f):
     phases = [item, _recursion(retry["then"], q), _recursion(retry["otherwise"], q)]
     return "⟨%s, %s⟩" % ("false" if cond == eof else "true", ", ".join(["[" + ", ".join(p) + "]" for p in phases]))
 
+def _scanner_split(f):
+    # Keep the exact residual count of the second recursive call. For odd
+    # budgets it must include the extra leaf not visited by the first call.
+    k, s = [p["name"] for p in f["params"]]
+    if len({k: True, s: True, "syntax_lex_step": True, "syntax_lex_steps": True}) != 4:
+        fail("Ambiguous syntax_lex_steps binding")
+    idle = _only(f["body"])["kind"]["If"]
+    if _expr(idle["condition"]) != ("||", ("==", k, 0), _field(s, "done")) or _expr(_only(idle["then"])) != s:
+        fail("Unsupported scanner idle transition")
+    leaf = idle["otherwise"]["kind"]["If"]
+    if _expr(leaf["condition"]) != ("==", k, 1) or _expr(_only(leaf["then"])) != _call("syntax_lex_step", s):
+        fail("Unsupported scanner leaf transition")
+    half = ("/", k, 2)
+    first = _call("syntax_lex_steps", half, s)
+    split = _expr(_only(leaf["otherwise"]))
+    if split == _call("syntax_lex_steps", ("-", k, half), first):
+        return "k - k / 2"
+    if split == _call("syntax_lex_steps", half, first):
+        return "k / 2"
+    fail("Unsupported scanner split transition")
+
 def _identity(handler):
     ret = handler["ret"]
     return ret["name"] == "return" and len(ret["pats"]) == 1 and _expr(ret["body"]) == ret["pats"][0]["kind"]["Bind"]
@@ -182,21 +214,58 @@ def _methods(ctx, root, work, vesper, source):
     ctx.std.fs.write(unit, source)
     capture(ctx, vesper, ["check", unit, "--json"], root)
     check(ctx, vesper, ["emit", unit, "--emit", "hir", "--no-opt", "-o", hir], root)
-    wanted = ["parse_tree_main", "parse_build", "parse_items", "syntax_run"]
+    wanted = ["parse_tree_main", "parse_build", "parse_items", "syntax_run", "syntax_lex_steps"]
     return {i["Function"]["name"]: i["Function"] for i in json.decode(ctx.std.fs.read_to_string(hir))["items"]
             if "Function" in i and i["Function"]["name"] in wanted}
+
+def parser_parts(ctx, root):
+    # Omit the diagnostic text renderer and its byte tables. They are
+    # unreachable from parsing and use a RuntimeError handler that the
+    # verifier's ordinary lowering cannot yet represent.
+    parts = []
+    for path in parser_source_paths(ctx, root):
+        part = ctx.std.fs.read_to_string(root + "/" + path)
+        if path.startswith(_COMPILER + "syntax_text"):
+            # Message identifiers preceding the first renderer are used by
+            # the import grammar and must be included in the typed unit.
+            part = part.partition(_GRAMMAR_TEXT)[0]
+        if path == _COMPILER + "syntax_diagnostics.ves":
+            if part.count(_GRAMMAR_RENDERERS) != 1:
+                fail("Ambiguous parser diagnostic renderer")
+            part = part.partition(_GRAMMAR_RENDERERS)[0]
+        if part:
+            parts.append((path, part))
+    return parts
+
+def check_parser_grammar(ctx, root, work, wasmtime, inventory):
+    source = "\n".join([part for _, part in parser_parts(ctx, root)])
+    file = work + "/" + _GRAMMAR_UNIT
+    result = []
+    for before, after in [("", "")] + _GRAMMAR_MUTATIONS:
+        if before and source.count(before) != 1:
+            fail("Ambiguous grammar mutation: " + before)
+        ctx.std.fs.write(file, source.replace(before, after) if before else source)
+        # An unsupported lowering is an error, never evidence against a mutant.
+        actual = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", work + "::.", inventory, "--parser-grammar", _GRAMMAR_UNIT], work).strip()
+        if actual != ("rejected" if before else "balanced"):
+            fail("Unexpected native grammar verdict for %s: %s" % (before, actual))
+        result.append(dict(original = before, replacement = after, status = actual,
+                           unit_blob = capture(ctx, "git", ["hash-object", "--", file], root).strip()))
+    return result
 
 def lower_parser_driver(ctx, root, work, vesper):
     paths = parser_source_paths(ctx, root)
     source = "\n".join([ctx.std.fs.read_to_string(root + "/" + p) for p in paths])
-    if source.count(_EOF_TEST) != 1 or source.count(_STORE) != 1:
+    if source.count(_EOF_TEST) != 1 or source.count(_STORE) != 1 or source.count(_SPLIT_CALL) != 1:
         fail("Ambiguous parser mutation")
     methods = _methods(ctx, root, work, vesper, source)
     _public(methods)
     actual = _loop(methods["parse_items"])
     handler = _installed(methods["syntax_run"])
-    # Mutations affect disjoint functions; both are typechecked in this unit.
-    changed = _methods(ctx, root, work, vesper, source.replace(_EOF_TEST, _EARLY_RETURN).replace(_STORE, _ZERO_STORE))
+    residual = _scanner_split(methods["syntax_lex_steps"])
+    # Mutations affect disjoint functions and are typechecked in one unit.
+    changed = _methods(ctx, root, work, vesper, source.replace(_EOF_TEST, _EARLY_RETURN).replace(_STORE, _ZERO_STORE).replace(_SPLIT_CALL, _SHORT_CALL))
+    short = _scanner_split(changed["syntax_lex_steps"])
     bad_loop = _loop(changed["parse_items"])
     bad_write = _installed(changed["syntax_run"])
     code = """namespace ParserSource
@@ -207,10 +276,13 @@ noncomputable def handler : Handler (ParserSparse.Page storeDepth) Addr := %s
 noncomputable def wrongWrite : Handler (ParserSparse.Page storeDepth) Addr := %s
 def items : Driver := %s
 def earlyReturn : Driver := %s
+def remaining (k : Nat) := %s
+def shortRemaining (k : Nat) := %s
 end ParserSource
-""" % (handler, bad_write, actual, bad_loop)
+""" % (handler, bad_write, actual, bad_loop, residual, short)
     file = work + "/" + _FRAGMENT
     ctx.std.fs.write(file, code)
     return dict(input_paths = paths + [".aspect/parser-driver-flow.axl", ".aspect/compiler-corpus-witness.axl"],
                 source_file = _FRAGMENT, generated_lean_blob = capture(ctx, "git", ["hash-object", "--", file], root).strip(),
-                mutations = [dict(old = _EOF_TEST.strip(), replacement = _EARLY_RETURN.strip()), dict(old = _STORE, replacement = _ZERO_STORE)])
+                mutations = [dict(old = _EOF_TEST.strip(), replacement = _EARLY_RETURN.strip()), dict(old = _STORE, replacement = _ZERO_STORE),
+                             dict(old = _SPLIT_CALL, replacement = _SHORT_CALL)])

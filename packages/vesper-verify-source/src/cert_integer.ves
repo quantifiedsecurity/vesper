@@ -1,0 +1,493 @@
+// Exact-integer validation paths. Check the unchanged input guard against
+// the executable before treating all other normal returns as arbitrary.
+// Arguments borrowed inout are observed before the first write. Replays
+// that forward a helper's rejection also need its actual definition.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, spells, take_word, unlocated, words
+};
+use self::flat_index::body;
+use self::replay::Capture;
+use @vesper/check-lower-input::lowered_option_source;
+use @vesper/coma::contract::{check_with_receipts, INVALID, UNKNOWN, VERIFIED};
+use @vesper/coma::recipe::{formula_new, atom, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_eof, k_l_brace};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
+
+pub const EXACT: Str = "pub struct Int {";
+const MATRIX: Str = "( columns : u64 , in coefficients : ChunkSeq [ Int ] , in bounds : ChunkSeq [ Int ] ,";
+const PRODUCTS: Str = "( in input : Atoms , in products : ChunkSeq [ Product ] ,";
+const FIXED: Str = "budget : u64 ) -> Option [ Atoms ]";
+const BRANCH: Str = "column : u64 , in floor : Int , left : bool ) -> Option [ BranchRows ]";
+const CHUNKS: Str = "data . len ( ) > MAX_BYTES || ! valid_shape ( columns , in coefficients , in bounds )";
+const UNIT: Str = "row >= input . bounds . len ( ) || variable >= input . columns";
+const WORK: Str = "work . bounds . len ( ) >= MAX_ROWS || work . columns != input . columns";
+const WRITE: Str = "data . len ( ) > wrapping_sub ( MAX_BYTES , WORD_BYTES )";
+const COLUMNS: Str = "columns == 0 || columns > MAX_COLUMNS || formula . len ( ) == 0 || formula . len ( ) > MAX_STEPS || budget < formula . len ( )";
+const CONGRUENCE: Str = "reps . len ( ) != steps . len ( ) || steps . len ( ) == 0 || steps . len ( ) > MAX_STEPS || steps . len ( ) > budget || columns == 0 || columns > MAX_COLUMNS";
+const BOUNDS: Str = "! valid_shape ( columns , in coefficients , in bounds ) || bounds . len ( ) == MAX_ROWS || column >= columns || limb_count ( in floor ) > MAX_INPUT_LIMBS";
+const PRODUCT_CAP: Str = "products . len ( ) == 0 || products . len ( ) > budget";
+const SOME: Str = "match result { Option :: Some ( _ ) =>";
+const NONE: Str = ", Option :: None => true , }";
+const REJECT: Str = "{ return Option :: None ; }";
+
+copy enum Rule {
+    Length,
+    Matrix,
+    Split,
+    Rows,
+    BranchPair,
+    Context,
+    UnitSign,
+    AppendNiaCut,
+    Cuts,
+    Square,
+    SquareReplay,
+    Product,
+    ProductReplay,
+    Grid,
+    Congruence
+}
+
+fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if take_word(inout p, in src, in "write_values") {
+        if words(
+            inout p,
+            in src,
+            in "( inout data : ChunkSeq [ u8 ] , in values : ChunkSeq [ Int ] ) -> bool"
+        ) {
+            return Option::Some(Rule::Length);
+        }
+    } else if take_word(inout p, in src, in "write_split") {
+        if words(
+            inout p,
+            in src,
+            in "( inout data : ChunkSeq [ u8 ] , in proof : IntegerSplit ) -> bool"
+        ) {
+            return Option::Some(Rule::Length);
+        }
+    } else if take_word(inout p, in src, in "check") {
+        if words(inout p, in src, in MATRIX)
+            && words(
+                inout p,
+                in src,
+                in "rounded : bool , in data : Slice [ u8 ] , budget : u64 ) -> bool"
+            )
+        {
+            return Option::Some(Rule::Matrix);
+        }
+    } else if take_word(inout p, in src, in "check_split") {
+        if words(inout p, in src, in MATRIX)
+            && words(inout p, in src, in "in data : Slice [ u8 ] , budget : u64 ) -> bool")
+        {
+            return Option::Some(Rule::Split);
+        }
+    } else if take_word(inout p, in src, in "branch_rows") {
+        if words(inout p, in src, in MATRIX) && words(inout p, in src, in BRANCH) {
+            return Option::Some(Rule::Rows);
+        }
+    } else if take_word(inout p, in src, in "check_split_proof") {
+        if words(inout p, in src, in MATRIX)
+            && words(inout p, in src, in "in proof : IntegerSplit , budget : u64 ) -> bool")
+        {
+            return Option::Some(Rule::BranchPair);
+        }
+    } else if take_word(inout p, in src, in "linear_context") {
+        if words(inout p, in src, in "( in input : Atoms ) -> Option [ Atoms ]") {
+            return Option::Some(Rule::Context);
+        }
+    } else if take_word(inout p, in src, in "unit_sign") {
+        if words(inout p, in src, in "( in input : Atoms , row : u64 , variable : u64 ) -> i64") {
+            return Option::Some(Rule::UnitSign);
+        }
+    } else if take_word(inout p, in src, in "append_cut") {
+        if words(inout p, in src, in PRODUCTS)
+            && words(inout p, in src, in "cut : Cut , inout work : Atoms ) -> bool")
+        {
+            return Option::Some(Rule::AppendNiaCut);
+        }
+    } else if take_word(inout p, in src, in "replay") {
+        if words(inout p, in src, in PRODUCTS)
+            && words(
+                inout p,
+                in src,
+                in "in cuts : ChunkSeq [ Cut ] , in weights : ChunkSeq [ Int ] , budget : u64 ) -> bool"
+            )
+        {
+            return Option::Some(Rule::Cuts);
+        }
+    } else if take_word(inout p, in src, in "square_relaxation") {
+        if words(
+            inout p,
+            in src,
+            in "( in input : Atoms , in products : ChunkSeq [ Product ] ) -> Option [ Atoms ]"
+        ) {
+            return Option::Some(Rule::Square);
+        }
+    } else if take_word(inout p, in src, in "fixed_product_relaxation") {
+        if words(inout p, in src, in PRODUCTS) && words(inout p, in src, in FIXED) {
+            return Option::Some(Rule::Product);
+        }
+    } else if spells(in p, in src, in "replay_squares")
+        || spells(in p, in src, in "replay_fixed_products")
+    {
+        let square = spells(in p, in src, in "replay_squares");
+        advance(inout p);
+        if words(inout p, in src, in PRODUCTS)
+            && words(inout p, in src, in "in weights : ChunkSeq [ Int ] , budget : u64 ) -> bool")
+        {
+            return Option::Some(
+                if square {
+                    Rule::SquareReplay
+                } else {
+                    Rule::ProductReplay
+                }
+            );
+        }
+    } else if take_word(inout p, in src, in "check_zero") {
+        if words(
+            inout p,
+            in src,
+            in "( in formula : ChunkSeq [ Step ] , columns : u64 , budget : u64 ) -> Verdict"
+        ) {
+            return Option::Some(Rule::Grid);
+        }
+    } else if take_word(inout p, in src, in "check_congruence") {
+        if words(
+            inout p,
+            in src,
+            in "( in steps : ChunkSeq [ Step ] , in reps : ChunkSeq [ u64 ] , columns : u64 , budget : u64 ) -> bool"
+        ) {
+            return Option::Some(Rule::Congruence);
+        }
+    }
+    Option::None
+}
+
+fn guard(inout p: Parser, in src: Slice[u8], rule: Rule, old_state: bool) -> bool {
+    match rule {
+        Rule::Length => if old_state {
+            words(
+                inout p,
+                in src,
+                in "old ( data . len ( ) ) > wrapping_sub ( MAX_BYTES , WORD_BYTES )"
+            )
+        } else {
+            words(inout p, in src, in WRITE)
+        },
+        Rule::Matrix => words(inout p, in src, in CHUNKS),
+        Rule::Split =>
+            words(inout p, in src, in CHUNKS)
+                && words(inout p, in src, in "|| bounds . len ( ) == MAX_ROWS"),
+        Rule::Rows => words(inout p, in src, in BOUNDS),
+        Rule::Context =>
+            words(
+                inout p,
+                in src,
+                in "input . columns == 0 || input . columns > MAX_COLUMNS || input . bounds . len ( ) > MAX_ROWS || input . coefficients . len ( ) != wrapping_mul ( input . columns , input . bounds . len ( ) )"
+            ),
+        Rule::UnitSign => words(inout p, in src, in UNIT),
+        Rule::AppendNiaCut => if old_state {
+            words(
+                inout p,
+                in src,
+                in "old ( work . bounds . len ( ) ) >= MAX_ROWS || old ( work . columns ) != input . columns"
+            )
+        } else {
+            words(inout p, in src, in WORK)
+        },
+        Rule::Cuts =>
+            words(inout p, in src, in "cuts . len ( ) > MAX_ROWS || cuts . len ( ) > budget"),
+        Rule::SquareReplay => words(inout p, in src, in "products . len ( ) > budget"),
+        Rule::Product => words(inout p, in src, in PRODUCT_CAP),
+        Rule::ProductReplay => words(inout p, in src, in PRODUCT_CAP),
+        Rule::Grid => words(inout p, in src, in COLUMNS),
+        Rule::Congruence => words(inout p, in src, in CONGRUENCE),
+        _ => false,
+    }
+}
+
+fn option_rule(rule: Rule) -> bool {
+    match rule {
+        Rule::Rows => true,
+        Rule::Context => true,
+        Rule::Product => true,
+        _ => false,
+    }
+}
+
+fn post(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
+    if !take_word(inout p, in src, in "ensures") {
+        return false;
+    }
+    if option_rule(rule) {
+        return words(inout p, in src, in SOME)
+            && words(inout p, in src, in "! (")
+            && guard(inout p, in src, rule, true)
+            && take_word(inout p, in src, in ")")
+            && words(inout p, in src, in NONE);
+    }
+    match rule {
+        Rule::Square =>
+            words(inout p, in src, in SOME)
+                && words(inout p, in src, in "products . len ( ) > 0")
+                && words(inout p, in src, in NONE),
+        Rule::BranchPair => words(inout p, in src, in "result == > proof . column < columns"),
+        Rule::UnitSign =>
+            take_word(inout p, in src, in "(")
+                && guard(inout p, in src, rule, true)
+                && words(inout p, in src, in ") == > result == 0"),
+        Rule::Grid =>
+            take_word(inout p, in src, in "(")
+                && guard(inout p, in src, rule, true)
+                && words(inout p, in src, in ") == > result = ~ = Verdict :: Inconclusive"),
+        _ =>
+            words(inout p, in src, in "result == > ! (")
+                && guard(inout p, in src, rule, true)
+                && take_word(inout p, in src, in ")"),
+    }
+}
+
+// Select the declaration itself, never an identifier in a nested item,
+// comment, or expression. Checked collection rules out duplicate bindings.
+fn select(inout p: Parser, in src: Slice[u8], in keyword: Str, in name: Str) -> bool {
+    p.pos = 0;
+    while kind(in p) != k_eof() {
+        if kind(in p) == k_l_brace() {
+            if !body(inout p) {
+                return false;
+            }
+        } else if take_word(inout p, in src, in keyword) {
+            if take_word(inout p, in src, in name) {
+                return true;
+            }
+        } else {
+            advance(inout p);
+        }
+    }
+    false
+}
+
+fn paired(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "{ let left_budget = budget / SPLIT_BRANCHES ;")
+        && words(
+            inout p,
+            in src,
+            in "let left = branch_rows ( columns , in coefficients , in bounds , proof . column , in proof . floor , true ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if ! valid_branch ( columns , sink left , in proof . left_weights , left_budget ) { return false ; }"
+        )
+        && select(inout p, in src, in "fn", in "branch_rows")
+        && words(inout p, in src, in MATRIX)
+        && words(inout p, in src, in BRANCH)
+        && words(inout p, in src, in "{ if")
+        && words(inout p, in src, in BOUNDS)
+        && words(inout p, in src, in REJECT)
+        && select(inout p, in src, in "fn", in "valid_branch")
+        && words(
+            inout p,
+            in src,
+            in "( columns : u64 , sink rows : Option [ BranchRows ] , in weights : ChunkSeq [ Int ] , budget : u64 ) -> bool { match rows {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( branch ) => check_conflict ( columns , in branch . coefficients , in branch . bounds , in weights , budget ) , Option :: None => false , } }"
+        )
+        && select(inout p, in src, in "struct", in "IntegerSplit")
+        && words(
+            inout p,
+            in src,
+            in "{ pub column : u64 , pub floor : Int , pub left_weights : ChunkSeq [ Int ] , pub right_weights : ChunkSeq [ Int ] }"
+        )
+}
+
+fn forwarded(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "{ match fixed_product_relaxation ( in input , in products , budget ) {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( work ) => check_conflict ( work . columns , in work . coefficients , in work . bounds , in weights , budget ) , Option :: None => false , } }"
+        )
+        && select(inout p, in src, in "fn", in "fixed_product_relaxation")
+        && words(inout p, in src, in PRODUCTS)
+        && words(inout p, in src, in FIXED)
+        && words(inout p, in src, in "{ if")
+        && words(inout p, in src, in PRODUCT_CAP)
+        && words(inout p, in src, in REJECT)
+}
+
+fn squares(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "{ let mut work = match linear_context ( in input ) { Option :: Some ( v ) => v , Option :: None => return Option :: None , } ;"
+    )
+        && words(inout p, in src, in "let mut appended = false ; for p in products")
+        && body(inout p)
+        && words(
+            inout p,
+            in src,
+            in "if appended { Option :: Some ( work ) } else { Option :: None } }"
+        )
+}
+
+fn executed(inout p: Parser, in src: Slice[u8], rule: Rule, inout accepts: bool) -> bool {
+    match rule {
+        Rule::BranchPair => return paired(inout p, in src),
+        Rule::ProductReplay => return forwarded(inout p, in src),
+        Rule::Square => return squares(inout p, in src),
+        _ => {},
+    }
+    if !words(inout p, in src, in "{ if") || !guard(inout p, in src, rule, false) {
+        return false;
+    }
+    if option_rule(rule) {
+        return words(inout p, in src, in REJECT);
+    }
+    match rule {
+        Rule::Grid => words(inout p, in src, in "{ return Verdict :: Inconclusive ; }"),
+        Rule::UnitSign => words(inout p, in src, in "{ return 0 ; }"),
+        _ => {
+            if !words(inout p, in src, in "{ return") {
+                return false;
+            }
+            accepts = take_word(inout p, in src, in "true");
+            if !accepts {
+                return words(inout p, in src, in "false ; }");
+            }
+            // The empty step sequence witnesses the first check. One
+            // cut and a zero budget witness the second, independently
+            // of the original matrix and product facts.
+            if !words(inout p, in src, in "; }") {
+                return false;
+            }
+            match rule {
+                Rule::Congruence => true,
+                Rule::Cuts =>
+                    select(inout p, in src, in "struct", in "Cut")
+                        && words(
+                            inout p,
+                            in src,
+                            in "{ pub product : u64 , pub x_row : u64 , pub y_row : u64 }"
+                        )
+                        && select(inout p, in src, in "struct", in "Atoms")
+                        && words(
+                            inout p,
+                            in src,
+                            in "{ pub columns : u64 , pub coefficients : ChunkSeq [ Int ] , pub bounds : ChunkSeq [ Int ] }"
+                        ),
+                _ => false,
+            }
+        },
+    }
+}
+
+// Under the failing condition, the selected helper returns None. The
+// forwarding match therefore cannot reach the success continuation.
+// For square relaxation an empty sequence takes zero iterations and
+// the final branch observes the initial false flag.
+fn composition(rule: Rule, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let blocked = atom(inout f)?;
+    let other = atom(inout f)?;
+    let suffix = atom(inout f)?;
+    let rejection = atom(inout f)?;
+    let yes = assume(inout f, blocked, blocked)?;
+    let unable = match rule {
+        Rule::BranchPair => {
+            // Column outside the matrix is one disjunct of branch_rows.
+            let invalid_shape = atom(inout f)?;
+            let no_rows = branch(inout f, invalid_shape, yes, blocked)?;
+            branch(inout f, no_rows, yes, other)?
+        },
+        Rule::Square => {
+            let no_context = atom(inout f)?;
+            let unchanged = branch(inout f, blocked, yes, other)?;
+            branch(inout f, no_context, yes, unchanged)?
+        },
+        _ => branch(inout f, blocked, yes, other)?,
+    };
+    let actual = branch(inout f, unable, rejection, suffix)?;
+    let goal = assume(inout f, actual, rejection)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        blocked,
+        goal,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in "pub fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let rule = signature(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !post(inout p, in src, rule) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let mut accepts = false;
+    if !executed(inout p, in src, rule, inout accepts) {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice()) {
+        return Option::Some(unlocated(INVALID));
+    }
+    let mut decline = 0u64;
+    let lowered = lowered_option_source(in executable.as_str(), inout decline)?;
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        let mut ir = ChunkSeq::new[u8]();
+        dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
+        bind_program(inout receipts, in ir.as_slice());
+    }
+    let indirect = match rule {
+        Rule::Square => true,
+        Rule::BranchPair => true,
+        Rule::ProductReplay => true,
+        _ => false,
+    };
+    let status = if indirect {
+        composition(rule, budget, inout receipts)
+    } else {
+        self::acceptance_guard::obligation(accepts, budget, inout receipts)
+    };
+    let result = status.unwrap_or(INVALID);
+    if result != VERIFIED {
+        return Option::Some(Report { status: result, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

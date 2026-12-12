@@ -12,13 +12,16 @@ use self::boolean_contract::{
     REQUIRES, ENSURES, RESULT, BOOL_TYPE, UNIT_TYPE
 };
 use self::integer_contract::{INT_TYPE, MAX_NESTING, MAX_LITERAL_DIGITS};
+use self::integer_classifiers::{Classifier, classifiers, executable_token};
+use self::replay::Capture;
 use self::linear_integer::{Row, copy_row, contradiction};
 use @vesper/front::lex::{token_sym, token_end, trivia_kind};
+use @vesper/front::parse::integer_word;
 use @vesper/front::util::w32;
 use @vesper/front::kinds::{
     k_eof, k_fn, k_lower, k_int, k_true, k_false, k_l_paren, k_r_paren, k_l_brace, k_r_brace,
     k_colon, k_comma, k_arrow, k_plus, k_minus, k_lt, k_le, k_gt, k_ge, k_eq_eq, k_ne, k_and, k_or,
-    k_bang
+    k_bang, k_eq, k_fat_arrow, k_match, k_semi, k_upper, k_wrap_sub, k_slash
 };
 use @vesper/coma::contract::{VERIFIED, REFUTED, VACUOUS, UNKNOWN, INVALID};
 use @vesper/coma::receipt_stream::{Receipts, record_integer_model};
@@ -26,12 +29,15 @@ use @vesper/sundance::big_lia::{MAX_COLUMNS, MAX_ROWS, MAX_INPUT_LIMBS};
 use @vesper/sundance::simplex::find_integer_model;
 use @vesper/sundance::difference::{Edge, Answer, solve};
 use @vesper-std/verify::{
-    Int, zero, from_i64, from_decimal, copy_int, subtract, multiply, compare, limb_count,
+    Int, zero, from_i64, from_u64, from_decimal, copy_int, subtract, multiply, compare, limb_count,
     add as add_int
 };
 
 const PUBLIC: Str = "pub";
+const CONSTANT: Str = "const";
 const BORROWED: Str = "in";
+// Token symbols index the bounded interner and cannot reach this value.
+const NO_PARAMETER: u32 = 4294967295;
 // Bound the alternatives of one clause before they multiply.
 const MAX_CASES: u64 = 1024;
 // Bound the refinement tree of one obligation.
@@ -83,6 +89,7 @@ struct Scope {
     booleans: ChunkSeq[bool],
     helpers: ChunkSeq[u32],
     helper_values: ChunkSeq[Int],
+    classifiers: ChunkSeq[Classifier],
     bounded: bool,
     low: Int,
     high: Int,
@@ -402,14 +409,51 @@ fn product_exceeds_cases(left: u64, right: u64) -> bool {
     }
 }
 
+// Adding these two rows cancels every coefficient and leaves a negative bound.
+fn opposite_bounds(in a: Row, in b: Row) -> bool {
+    let z = zero();
+    if a.coefficients.len() != b.coefficients.len()
+        || compare(in add_int(in a.bound, in b.bound), in z) >= 0
+    {
+        return false;
+    }
+    for i in 0..a.coefficients.len() {
+        let cancels = match a.coefficients.try_get(i) {
+            Option::Some(left) => match b.coefficients.try_get(i) {
+                Option::Some(right) => compare(in add_int(in left, in right), in z) == 0,
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        if !cancels {
+            return false;
+        }
+    }
+    true
+}
+
+fn disjoint_conjuncts(in left: Conjunct, in right: Conjunct) -> bool {
+    for a in left.rows {
+        for b in right.rows {
+            if opposite_bounds(in a, in b) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // The intersection of two unions, distributed into a union.
-fn both(in a: Cases, in b: Cases) -> Cases {
+fn intersect(in a: Cases, in b: Cases, prune: bool) -> Cases {
     if a.overflow || b.overflow || product_exceeds_cases(a.items.len(), b.items.len()) {
         return overflowed();
     }
     let mut items = ChunkSeq::new[Conjunct]();
     for x in a.items {
         for y in b.items {
+            if prune && disjoint_conjuncts(in x, in y) {
+                continue;
+            }
             let mut joined = copy_conjunct(in x);
             for row in y.rows {
                 joined.rows.push(copy_row(in row));
@@ -418,6 +462,10 @@ fn both(in a: Cases, in b: Cases) -> Cases {
         }
     }
     Cases { items: items, overflow: false }
+}
+
+fn both(in a: Cases, in b: Cases) -> Cases {
+    intersect(in a, in b, false)
 }
 
 // value <= 0, or -value <= 0 when negated; strictly when strict.
@@ -527,7 +575,9 @@ fn disjunction(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) 
             return Option::None;
         }
         let holds = either(in left.holds, in right.holds);
-        let fails = both(in left.fails, in right.fails);
+        // Each excluded interval in a classifier can split its complement.
+        // Discard incompatible bounds before building the next disjunct.
+        let fails = intersect(in left.fails, in right.fails, true);
         left = proposition(scope.columns, sink holds, sink fails);
     }
     Option::Some(left)
@@ -548,6 +598,15 @@ fn conjunction(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) 
 }
 
 fn comparison(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
+    if scope.bounded
+        && kind(in p) == k_lower()
+        && kind_at(in p, next(in p, p.pos)) == k_wrap_sub()
+    {
+        return wrapped_subtraction_comparison(inout p, in src, in scope, depth);
+    }
+    if scope.bounded && kind(in p) == k_lower() && kind_at(in p, next(in p, p.pos)) == k_slash() {
+        return unsigned_division_comparison(inout p, in src, in scope, depth);
+    }
     let left = sum(inout p, in src, in scope, depth)?;
     let op = kind(in p);
     if !comparison_kind(op) || arrow_at(in p, p.pos) {
@@ -567,6 +626,144 @@ fn comparison(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -
     }
     let d = combine(in left.linear, in right.linear, in from_i64(-1))?;
     compared(scope.columns, op, in d)
+}
+
+fn parameter_term(
+    inout p: Parser,
+    in src: Slice[u8],
+    in scope: Scope,
+    depth: u64
+) -> Option[Value] {
+    let name = token_sym(in p.tokens, p.pos);
+    let mut parameter = false;
+    for symbol in p.params {
+        parameter = parameter || symbol == name;
+    }
+    if !parameter {
+        return Option::None;
+    }
+    let value = primary(inout p, in src, in scope, depth)?;
+    if value.proposition {
+        return Option::None;
+    }
+    Option::Some(sink value)
+}
+
+fn nonnegative_constant(
+    inout p: Parser,
+    in src: Slice[u8],
+    in scope: Scope,
+    depth: u64
+) -> Option[Value] {
+    let amount = primary(inout p, in src, in scope, depth)?;
+    if amount.proposition {
+        return Option::None;
+    }
+    let z = zero();
+    for coefficient in amount.linear.coefficients {
+        if compare(in coefficient, in z) != 0 {
+            return Option::None;
+        }
+    }
+    if compare(in amount.linear.constant, in z) < 0
+        || compare(in amount.linear.constant, in scope.high) > 0
+    {
+        return Option::None;
+    }
+    Option::Some(sink amount)
+}
+
+// Division of an unsigned parameter by a positive constant rounds down.
+// The cutoff is formed with unbounded integers, even when it exceeds the word.
+fn unsigned_division_comparison(
+    inout p: Parser,
+    in src: Slice[u8],
+    in scope: Scope,
+    depth: u64
+) -> Option[Value] {
+    let z = zero();
+    if compare(in scope.low, in z) != 0 {
+        return Option::None;
+    }
+    let value = parameter_term(inout p, in src, in scope, depth)?;
+    if !take(inout p, k_slash()) {
+        return Option::None;
+    }
+    let divisor = nonnegative_constant(inout p, in src, in scope, depth)?;
+    if compare(in divisor.linear.constant, in z) <= 0 {
+        return Option::None;
+    }
+    let op = kind(in p);
+    if op != k_lt() && op != k_le() && op != k_ge() && op != k_gt() {
+        return Option::None;
+    }
+    advance(inout p);
+    let right = sum(inout p, in src, in scope, depth)?;
+    if right.proposition {
+        return Option::None;
+    }
+    let scaled = combine(
+        in value.linear,
+        in right.linear,
+        in subtract(in z, in divisor.linear.constant)
+    )?;
+    let delta = if op == k_le() || op == k_gt() {
+        combine(in scaled, in divisor.linear, in from_i64(-1))?
+    } else {
+        scaled
+    };
+    compared(
+        scope.columns,
+        if op == k_lt() || op == k_le() {
+            k_lt()
+        } else {
+            k_ge()
+        },
+        in delta
+    )
+}
+
+// A word parameter minus a nonnegative constant can wrap once below the
+// lower bound. Check the comparison in both ranges using exact integers.
+fn wrapped_subtraction_comparison(
+    inout p: Parser,
+    in src: Slice[u8],
+    in scope: Scope,
+    depth: u64
+) -> Option[Value] {
+    let value = parameter_term(inout p, in src, in scope, depth)?;
+    if !take(inout p, k_wrap_sub()) {
+        return Option::None;
+    }
+    let amount = nonnegative_constant(inout p, in src, in scope, depth)?;
+    let op = kind(in p);
+    if !comparison_kind(op) || arrow_at(in p, p.pos) {
+        return Option::None;
+    }
+    advance(inout p);
+    let right = sum(inout p, in src, in scope, depth)?;
+    if right.proposition {
+        return Option::None;
+    }
+    let difference = combine(in value.linear, in amount.linear, in from_i64(-1))?;
+    let bound = constant(scope.columns, copy_int(in scope.low));
+    let offset = combine(in difference, in bound, in from_i64(-1))?;
+    let fits = compared(scope.columns, k_ge(), in offset)?;
+    let plain_delta = combine(in difference, in right.linear, in from_i64(-1))?;
+    let plain = compared(scope.columns, op, in plain_delta)?;
+    let span = subtract(in scope.high, in scope.low);
+    let radix = constant(scope.columns, add_int(in span, in from_i64(1)));
+    let wrapped_delta = combine(in plain_delta, in radix, in from_i64(1))?;
+    let wrapped = compared(scope.columns, op, in wrapped_delta)?;
+    let holds = either(
+        in both(in fits.holds, in plain.holds),
+        in both(in fits.fails, in wrapped.holds)
+    );
+    let fails = either(
+        in both(in fits.holds, in plain.fails),
+        in both(in fits.fails, in wrapped.fails)
+    );
+    Option::Some(proposition(scope.columns, sink holds, sink fails))
 }
 
 // Where two propositions agree, or differ when not equal.
@@ -639,6 +836,89 @@ fn flag(columns: u64, column: u64) -> Option[Value] {
     Option::Some(proposition(columns, sink holds, sink fails))
 }
 
+fn classifier_call(
+    inout p: Parser,
+    in src: Slice[u8],
+    in scope: Scope,
+    symbol: u32,
+    argument: u64,
+    close: u64,
+    depth: u64
+) -> Option[Value] {
+    if kind_at(in p, argument) != k_lower() || kind_at(in p, close) != k_r_paren() {
+        return Option::None;
+    }
+    let actual = token_sym(in p.tokens, argument);
+    for callee in scope.classifiers {
+        if callee.name != symbol {
+            continue;
+        }
+        let mut parameters = ChunkSeq::new[u32]();
+        let mut found = false;
+        for parameter in p.params {
+            let matches = parameter == actual;
+            found = found || matches;
+            parameters.push(
+                if matches {
+                    callee.parameter
+                } else {
+                    NO_PARAMETER
+                }
+            );
+        }
+        if !found {
+            return Option::None;
+        }
+        p.pos = callee.first;
+        swap(inout p.params, inout parameters);
+        let result = implication(inout p, in src, in scope, wrapping_add(depth, 1));
+        let at_end = p.pos == callee.end;
+        swap(inout p.params, inout parameters);
+        if at_end {
+            let value = result?;
+            if value.proposition {
+                p.pos = close;
+                advance(inout p);
+                return Option::Some(sink value);
+            }
+        }
+        return Option::None;
+    }
+    Option::None
+}
+
+fn literal_helper(in scope: Scope, symbol: u32) -> Option[Value] {
+    for i in 0..scope.helpers.len() {
+        if scope.helpers.try_get(i) == Option::Some(symbol) {
+            let value = match scope.helper_values.try_get(i) {
+                Option::Some(v) => copy_int(in v),
+                Option::None => return Option::None,
+            };
+            return Option::Some(term(constant(scope.columns, sink value)));
+        }
+    }
+    Option::None
+}
+
+// Keep arbitrary-precision decimal literals and use the front end's checked
+// word decoder for other integer token spellings.
+fn integer_literal(in src: Slice[u8], start: u64, end: u64) -> Option[Int] {
+    if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
+        return Option::None;
+    }
+    match from_decimal(in src[start..end]) {
+        Option::Some(value) => Option::Some(value),
+        Option::None => {
+            let (ok, value) = integer_word(in src, start, end);
+            if ok {
+                Option::Some(from_u64(value))
+            } else {
+                Option::None
+            }
+        },
+    }
+}
+
 fn primary(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> Option[Value] {
     let k = kind(in p);
     if k == k_true() || k == k_false() {
@@ -648,10 +928,7 @@ fn primary(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> O
     if k == k_int() {
         let start = w32(in p.tokens.start, p.pos);
         let end = token_end(in p.tokens, p.pos);
-        if wrapping_sub(end, start) > MAX_LITERAL_DIGITS {
-            return Option::None;
-        }
-        let value = from_decimal(in src[start..end])?;
+        let value = integer_literal(in src, start, end)?;
         if limb_count(in value) > MAX_INPUT_LIMBS
             || (scope.bounded
                 && (compare(in value, in scope.low) < 0 || compare(in value, in scope.high) > 0))
@@ -661,6 +938,11 @@ fn primary(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> O
         advance(inout p);
         return Option::Some(term(constant(scope.columns, sink value)));
     }
+    if scope.bounded && k == k_upper() {
+        let value = literal_helper(in scope, token_sym(in p.tokens, p.pos))?;
+        advance(inout p);
+        return Option::Some(sink value);
+    }
     if k == k_lower() {
         let symbol = token_sym(in p.tokens, p.pos);
         if scope.result && spells_at(in p, p.pos, in src, in RESULT) {
@@ -669,22 +951,23 @@ fn primary(inout p: Parser, in src: Slice[u8], in scope: Scope, depth: u64) -> O
         }
         let call = next(in p, p.pos);
         if kind_at(in p, call) == k_l_paren() {
-            if kind_at(in p, next(in p, call)) != k_r_paren() {
-                return Option::None;
+            let argument = next(in p, call);
+            if kind_at(in p, argument) != k_r_paren() {
+                return classifier_call(
+                    inout p,
+                    in src,
+                    in scope,
+                    symbol,
+                    argument,
+                    next(in p, argument),
+                    depth
+                );
             }
-            for h in 0..scope.helpers.len() {
-                if scope.helpers.try_get(h) == Option::Some(symbol) {
-                    let value = match scope.helper_values.try_get(h) {
-                        Option::Some(v) => copy_int(in v),
-                        Option::None => return Option::None,
-                    };
-                    advance(inout p);
-                    advance(inout p);
-                    advance(inout p);
-                    return Option::Some(term(constant(scope.columns, sink value)));
-                }
-            }
-            return Option::None;
+            let value = literal_helper(in scope, symbol)?;
+            advance(inout p);
+            advance(inout p);
+            advance(inout p);
+            return Option::Some(sink value);
         }
         for column in 0..p.params.len() {
             if p.params.try_get(column) == Option::Some(symbol) {
@@ -1167,41 +1450,6 @@ fn span(in p: Parser, at: u64) -> (u64, u64) {
     (w32(in p.tokens.start, at), token_end(in p.tokens, at))
 }
 
-// A token an executable classifier's clauses or body may hold: a parameter,
-// result inside a postcondition, a call of a zero-argument function, an
-// integer or bool literal, a comparison, a connective or a parenthesis.
-fn executable_token(
-    in p: Parser,
-    in src: Slice[u8],
-    at: u64,
-    in params: ChunkSeq[u32],
-    post: bool
-) -> bool {
-    let k = kind_at(in p, at);
-    if k == k_lower() {
-        if post && spells_at(in p, at, in src, in RESULT) {
-            return true;
-        }
-        let symbol = token_sym(in p.tokens, at);
-        for param in params {
-            if param == symbol {
-                return true;
-            }
-        }
-        let open = next(in p, at);
-        return kind_at(in p, open) == k_l_paren() && kind_at(in p, next(in p, open)) == k_r_paren();
-    }
-    k == k_int()
-        || comparison_kind(k)
-        || k == k_and()
-        || k == k_or()
-        || k == k_bang()
-        || k == k_true()
-        || k == k_false()
-        || k == k_l_paren()
-        || k == k_r_paren()
-}
-
 // Claim a function from machine-word parameters to bool whose body and
 // clauses compare those words with literals and zero-argument constants
 // and join the comparisons with connectives. No arithmetic can overflow.
@@ -1267,7 +1515,7 @@ pub fn executable_detected(in p: Parser, in src: Slice[u8]) -> bool {
         } else if spells_at(in p, i, in src, in REQUIRES) {
             post = false;
             clauses = wrapping_add(clauses, 1);
-        } else if clauses == 0 || !executable_token(in p, in src, i, in params, post) {
+        } else if clauses == 0 || !executable_token(in p, in src, i, in params, post, true) {
             return false;
         }
         i = next(in p, i);
@@ -1276,8 +1524,11 @@ pub fn executable_detected(in p: Parser, in src: Slice[u8]) -> bool {
         return false;
     }
     i = next(in p, i);
+    if kind_at(in p, i) == k_match() {
+        return true;
+    }
     while kind_at(in p, i) != k_r_brace() {
-        if arrow_at(in p, i) || !executable_token(in p, in src, i, in params, false) {
+        if arrow_at(in p, i) || !executable_token(in p, in src, i, in params, false, true) {
             return false;
         }
         i = next(in p, i);
@@ -1285,9 +1536,155 @@ pub fn executable_detected(in p: Parser, in src: Slice[u8]) -> bool {
     true
 }
 
-// The top-level functions spelled fn name() -> word { literal }, with the
-// literal within the word's range. A name declared twice, or shadowed by a
-// parameter, is not resolved.
+// Interpret a scalar match whose arms return Boolean literals. Each arm
+// receives the part of the domain where no previous arm matched.
+fn match_body(inout p: Parser, in src: Slice[u8], in scope: Scope) -> Option[Value] {
+    let selector = primary(inout p, in src, in scope, 0)?;
+    if selector.proposition || !take(inout p, k_l_brace()) {
+        return Option::None;
+    }
+    let mut remaining = single(ChunkSeq::new[Row]());
+    let mut holds = Cases { items: ChunkSeq::new[Conjunct](), overflow: false };
+    let mut fails = Cases { items: ChunkSeq::new[Conjunct](), overflow: false };
+    loop {
+        let wildcard = take_word(inout p, in src, in "_");
+        let selected = if wildcard {
+            copy_cases(in remaining)
+        } else {
+            if kind(in p) != k_int() {
+                return Option::None;
+            }
+            let pattern = primary(inout p, in src, in scope, 0)?;
+            let difference = combine(in selector.linear, in pattern.linear, in from_i64(-1))?;
+            let equal = compared(scope.columns, k_eq_eq(), in difference)?;
+            let cases = both(in remaining, in equal.holds);
+            remaining = both(in remaining, in equal.fails);
+            cases
+        };
+        if !take(inout p, k_fat_arrow()) {
+            return Option::None;
+        }
+        if take(inout p, k_true()) {
+            holds = either(in holds, in selected);
+        } else if take(inout p, k_false()) {
+            fails = either(in fails, in selected);
+        } else {
+            return Option::None;
+        }
+        let comma = take(inout p, k_comma());
+        if wildcard {
+            if !take(inout p, k_r_brace()) {
+                return Option::None;
+            }
+            return Option::Some(proposition(scope.columns, sink holds, sink fails));
+        }
+        if !comma || remaining.overflow || holds.overflow || fails.overflow {
+            return Option::None;
+        }
+    }
+}
+
+fn constant_tokens(in p: Parser, declaration: u64) -> Option[(u64, u64, u64)] {
+    let named = next(in p, declaration);
+    let colon = next(in p, named);
+    let ty = next(in p, colon);
+    let equals = next(in p, ty);
+    let literal = next(in p, equals);
+    let end = next(in p, literal);
+    if kind_at(in p, named) != k_upper()
+        || kind_at(in p, colon) != k_colon()
+        || kind_at(in p, equals) != k_eq()
+        || kind_at(in p, literal) != k_int()
+        || kind_at(in p, end) != k_semi()
+    {
+        return Option::None;
+    }
+    Option::Some((named, ty, literal))
+}
+
+pub fn consume_literal_constant(inout p: Parser, in src: Slice[u8]) -> bool {
+    let declaration = if spells_at(in p, p.pos, in src, in PUBLIC) {
+        next(in p, p.pos)
+    } else {
+        p.pos
+    };
+    if !spells_at(in p, declaration, in src, in CONSTANT) {
+        return false;
+    }
+    let (_, ty, literal) = match constant_tokens(in p, declaration) {
+        Option::Some(tokens) => tokens,
+        Option::None => return false,
+    };
+    let (start, end) = span(in p, ty);
+    let bounds = match word_range(in src[start..end]) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let (start, end) = span(in p, literal);
+    let value = match integer_literal(in src, start, end) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if compare(in value, in bounds.low) < 0 || compare(in value, in bounds.high) > 0 {
+        return false;
+    }
+    let end = next(in p, literal);
+    while p.pos != end {
+        advance(inout p);
+    }
+    advance(inout p);
+    true
+}
+
+fn literal_function_tokens(in p: Parser, declaration: u64) -> Option[(u64, u64, u64)] {
+    let named = next(in p, declaration);
+    let open = next(in p, named);
+    let close = next(in p, open);
+    let arrow = next(in p, close);
+    let ty = next(in p, arrow);
+    let brace = next(in p, ty);
+    let literal = next(in p, brace);
+    let end = next(in p, literal);
+    if kind_at(in p, named) != k_lower()
+        || kind_at(in p, open) != k_l_paren()
+        || kind_at(in p, close) != k_r_paren()
+        || kind_at(in p, arrow) != k_arrow()
+        || kind_at(in p, brace) != k_l_brace()
+        || kind_at(in p, literal) != k_int()
+        || kind_at(in p, end) != k_r_brace()
+    {
+        return Option::None;
+    }
+    Option::Some((named, ty, literal))
+}
+
+pub fn consume_word_literal_helper(inout p: Parser, in src: Slice[u8]) -> bool {
+    let declaration = if spells_at(in p, p.pos, in src, in PUBLIC) {
+        next(in p, p.pos)
+    } else {
+        p.pos
+    };
+    if kind_at(in p, declaration) != k_fn() {
+        return false;
+    }
+    let (_, ty, literal) = match literal_function_tokens(in p, declaration) {
+        Option::Some(tokens) => tokens,
+        Option::None => return false,
+    };
+    let (start, end) = span(in p, ty);
+    match word_range(in src[start..end]) {
+        Option::Some(_) => {},
+        Option::None => return false,
+    }
+    let close = next(in p, literal);
+    while p.pos != close {
+        advance(inout p);
+    }
+    advance(inout p);
+    true
+}
+
+// Admit only closed integer literals at the caller's declared word width.
 fn constants(
     in p: Parser,
     in src: Slice[u8],
@@ -1297,6 +1694,7 @@ fn constants(
     inout values: ChunkSeq[Int]
 ) -> bool {
     let mut depth: u64 = 0;
+    let mut declarations = ChunkSeq::new[u32]();
     for i in 0..p.tokens.kind.len() {
         let k = kind_at(in p, i);
         if k == k_l_brace() {
@@ -1304,27 +1702,30 @@ fn constants(
         } else if k == k_r_brace() {
             depth = wrapping_sub(depth, 1);
         }
-        if depth != 0 || k != k_fn() {
+        if depth != 0 {
             continue;
         }
-        let named = next(in p, i);
-        let open = next(in p, named);
-        let close = next(in p, open);
-        let arrow = next(in p, close);
-        let ty = next(in p, arrow);
-        let brace = next(in p, ty);
-        let literal = next(in p, brace);
-        let end = next(in p, literal);
-        if kind_at(in p, named) != k_lower()
-            || kind_at(in p, open) != k_l_paren()
-            || kind_at(in p, close) != k_r_paren()
-            || kind_at(in p, arrow) != k_arrow()
-            || kind_at(in p, brace) != k_l_brace()
-            || kind_at(in p, literal) != k_int()
-            || kind_at(in p, end) != k_r_brace()
-        {
-            continue;
-        }
+        let tokens = if k == k_fn() {
+            literal_function_tokens(in p, i)
+        } else if spells_at(in p, i, in src, in CONSTANT) {
+            let named = next(in p, i);
+            if kind_at(in p, named) == k_upper() {
+                let symbol = token_sym(in p.tokens, named);
+                for prior in declarations {
+                    if prior == symbol {
+                        return false;
+                    }
+                }
+                declarations.push(symbol);
+            }
+            constant_tokens(in p, i)
+        } else {
+            Option::None
+        };
+        let (named, ty, literal) = match tokens {
+            Option::Some(fields) => fields,
+            Option::None => continue,
+        };
         let (from, to) = span(in p, ty);
         if !src[from..to].eq(in word) {
             continue;
@@ -1341,10 +1742,7 @@ fn constants(
             }
         }
         let (from, to) = span(in p, literal);
-        if wrapping_sub(to, from) > MAX_LITERAL_DIGITS {
-            return false;
-        }
-        let value = match from_decimal(in src[from..to]) {
+        let value = match integer_literal(in src, from, to) {
             Option::Some(v) => v,
             Option::None => return false,
         };
@@ -1364,10 +1762,14 @@ pub fn check_executable(
     in src: Slice[u8],
     budget: u64,
     inout erased: ChunkSeq[u8],
-    inout receipts: Receipts
+    inout receipts: Receipts,
+    inout capture: Capture
 ) -> (String, Report) {
     let invalid = unlocated(INVALID);
     let signature_start = w32(in p.tokens.start, p.pos);
+    if capture == Capture::CountGoals && signature_start != 0 {
+        return (String::new(), invalid);
+    }
     let name = match signature_head(inout p, in src) {
         Option::Some(value) => value,
         Option::None => return (String::new(), invalid),
@@ -1451,11 +1853,16 @@ pub fn check_executable(
     if !constants(in p, in src, in word, in bounds, inout helpers, inout helper_values) {
         return (name, invalid);
     }
+    let predicates = match classifiers(in p, in src, in word) {
+        Option::Some(value) => value,
+        Option::None => return (name, invalid),
+    };
     let mut scope = Scope {
         columns: columns,
         booleans: booleans,
         helpers: helpers,
         helper_values: helper_values,
+        classifiers: predicates,
         bounded: true,
         low: copy_int(in bounds.low),
         high: copy_int(in bounds.high),
@@ -1489,7 +1896,12 @@ pub fn check_executable(
         return (name, invalid);
     }
     scope.result = false;
-    let body = match implication(inout p, in src, in scope, 0) {
+    let evaluated = if take(inout p, k_match()) {
+        match_body(inout p, in src, in scope)
+    } else {
+        implication(inout p, in src, in scope, 0)
+    };
+    let body = match evaluated {
         Option::Some(v) => v,
         Option::None => return (name, invalid),
     };
@@ -1502,6 +1914,20 @@ pub fn check_executable(
     };
     let tied = equivalence(columns, true, in answer, in body);
     clauses.push(copy_cases(in tied.holds));
+    if capture == Capture::CountGoals {
+        for cases in clauses {
+            if cases.overflow {
+                return (name, unlocated(UNKNOWN));
+            }
+        }
+        for goal in goals {
+            if goal.fails.overflow {
+                return (name, unlocated(UNKNOWN));
+            }
+        }
+        capture = Capture::CountedIntegerGoals(goals.len());
+        return (name, unlocated(UNKNOWN));
+    }
     let contract = src[signature_start..p.last_end];
     let report = conclude(
         columns,
@@ -1591,6 +2017,7 @@ pub fn check_with_receipts(
         booleans: booleans,
         helpers: ChunkSeq::new[u32](),
         helper_values: ChunkSeq::new[Int](),
+        classifiers: ChunkSeq::new[Classifier](),
         bounded: false,
         low: zero(),
         high: zero(),

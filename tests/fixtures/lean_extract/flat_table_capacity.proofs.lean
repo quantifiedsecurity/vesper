@@ -6,6 +6,20 @@ theorem capacity_limit_spec :
     max_load_test_capacity.toNat = 2 ^ 60 ∧
     max_load_test_capacity.toNat < UInt64.size - 1 := by decide
 
+/-- All three branches of the emitted decision, with word arithmetic at the call boundary. -/
+theorem rebuild_capacity_decision (capacity size tombs : UInt64) :
+    rebuild_capacity capacity size tombs =
+      (if (size + tombs + 1) * 8 ≤ capacity * 7 then 0
+       else if (size + 1) * 2 ≤ capacity then capacity
+       else capacity * 2) := by
+  simp [rebuild_capacity, Id.run, pure]
+  by_cases loads : (size + tombs + 1) * 8 ≤ capacity * 7
+  · simp [loads, UInt64.not_lt.mpr loads]
+  · have rebuild := UInt64.not_le.mp loads
+    by_cases room : (size + 1) * 2 ≤ capacity
+    · simp [loads, rebuild, room, UInt64.not_lt.mpr room]
+    · simp [loads, rebuild, room, UInt64.not_le.mp room]
+
 -- The actual u64 arithmetic in FlatTable.insert's capacity decision.
 -- The first branch retains tombstones. Rebuilding discards them, so the
 -- second branch needs room only for the live keys and the new binding.

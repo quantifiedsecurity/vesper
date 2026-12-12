@@ -5,6 +5,29 @@ namespace Vesper.ParserBuild
 
 open ParserEof (Token State)
 
+/-- Complementing a negative parser digest preserves its previous word value. -/
+theorem digest_complement_eq_subtract (hash : BitVec 64) :
+    hash ^^^ (-1#64) = (-1#64) - hash := by
+  rw [BitVec.neg_one_eq_allOnes, BitVec.xor_allOnes, BitVec.not_eq_neg_add,
+    ← BitVec.neg_one_eq_allOnes]
+  simp only [BitVec.sub_eq_add_neg]
+  exact BitVec.add_comm _ _
+
+/-- The normalized digest remains outside the negative diagnostic range. -/
+theorem normalized_digest_nonnegative (hash : BitVec 64) :
+    0 ≤ (if hash.toInt < 0 then hash ^^^ (-1#64) else hash).toInt := by
+  split
+  · rename_i negative
+    rw [BitVec.neg_one_eq_allOnes, BitVec.xor_allOnes]
+    apply BitVec.toInt_nonneg_of_msb_false
+    have sign : hash.msb = true := by
+      cases isSet : hash.msb
+      · have nonnegative := BitVec.toInt_nonneg_of_msb_false isSet
+        omega
+      · rfl
+    simp [BitVec.msb_not, sign]
+  · omega
+
 -- A normal syntax_lex_steps execution writes one row per live leaf.
 -- Later grammar operations preserve these columns. The row address is
 -- always the old count, both for ordinary and recovered tokens.

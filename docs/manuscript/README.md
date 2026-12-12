@@ -14,7 +14,7 @@ The published manuscript is [vesper-lang.org/vesper-specification.pdf](https://v
 - `content.typ`: the complete native Typst specification monograph across Parts I–VIII, including inference-rule layouts, tables, code listings, mathematics, and internal anchors.
 - `source-manifest.json`: source provenance, taxonomy metadata, transformation summary, and SHA-256 content digests.
 - `supplements/continuation-fission.typ`: the uploaded Chapter 6 source retained as provenance; edit the integrated chapter in `content.typ`.
-- [Manuscript Aspect tasks](../../.aspect/manuscript.axl) check the compiled document's part, chapter and appendix inventory, bookmarks, code preservation, cited Lean theorem names, embedded fonts, and page geometry.
+- [Manuscript Aspect tasks](../../.aspect/manuscript.axl) check the compiled document's part, chapter and appendix inventory, bookmarks, code preservation, cited Lean declarations, embedded fonts and page geometry.
 
 Regular builds require only Typst 0.15.1; no package downloads, external credentials, Pandoc, or system fonts are needed.
 
@@ -37,12 +37,17 @@ The current manuscript edition is 29 November 2026. Chapter 2 records the numeri
 
 ## Verify
 
-Publication verification requires Aspect, Typst 0.15.1, Poppler utilities,
-QPDF and ICU's `uconv`. Run the fixture tests and verify the compiled PDF.
+Publication verification requires Aspect, Typst 0.15.1, Lean 4.35.0, a Vesper
+binary with `proof-audit`, Poppler utilities, QPDF and ICU's `uconv`.
+Run the fixture tests and verify the compiled PDF.
 
 ```sh
 aspect manuscript test
-aspect manuscript verify -- --typst /path/to/typst
+aspect manuscript verify -- --typst /path/to/typst --lean /path/to/lean --vesper /path/to/vesper
 ```
 
-The verification covers document structure (Parts I–VIII, Chapters 1–44, and Appendices A–B), source-code preservation, font embedding, and page geometry. Implementation workflows are documented in [the documentation index](../README.md).
+Verification compares the rendered Lean blocks with the source fences. It checks the displayed declaration headers against the cited Lean sources and kernel-replays the listed theorems under the standard axiom policy. Two Chapter 9 examples show the proposed prelude and extractor output. They have no module citation. Illustrative module citations fail verification.
+
+In Appendix A.1 each table entry generates both the displayed names and the qualified theorem references for replay. The check establishes that the referenced theorems exist and pass the audit. Reviewers still need to compare the stated claims and their assumptions with the proofs.
+
+The task also checks document structure (Parts I–VIII, Chapters 1–44, and Appendices A–B), source-code preservation, font embedding, and page geometry. Implementation workflows are documented in [the documentation index](../README.md).

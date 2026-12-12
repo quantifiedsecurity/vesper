@@ -256,7 +256,7 @@ inductive Entry where
 def frame (g : List Rec) : List Entry := g.map Entry.upd ++ [Entry.commit]
 
 /-- Records of complete groups; `pend` holds the current group's records. -/
-def complete : List Entry → List Rec → List Rec
+noncomputable def complete : List Entry → List Rec → List Rec
   | [], _ => []
   | .upd r :: es, pend => complete es (pend ++ [r])
   | .commit :: es, pend => pend ++ complete es []
@@ -287,7 +287,7 @@ theorem complete_groups (tail : List Rec) :
     rw [complete_frame, complete_groups tail gs]
     simp
 
-def recover (d : Disk) (log : List Entry) : Disk := redo d (complete log [])
+noncomputable def recover (d : Disk) (log : List Entry) : Disk := redo d (complete log [])
 
 theorem recovery_ignores_torn_tail (gs : List (List Rec)) (tail : List Rec)
     (ho : Ordered gs.flatten) (hpos : ∀ r ∈ gs.flatten, 0 < r.lsn) (d : Disk)
@@ -318,7 +318,7 @@ def undoStep (loser : Nat → Bool) (s : Table) (w : Write) : Table :=
 def undo (loser : Nat → Bool) (s : Table) (log : List Write) : Table :=
   log.reverse.foldl (undoStep loser) s
 
-def Consistent : Table → List Write → Prop
+noncomputable def Consistent : Table → List Write → Prop
   | _, [] => True
   | s, w :: rest => w.before = s w.key ∧ Consistent (set s w.key w.after) rest
 
@@ -454,7 +454,7 @@ inductive ScanError where
 
 /-- Pin each page, check its CRC, read it, unpin it; on a CRC error unpin and
 stop with the error. Collects values at least `min`. -/
-def scan (min : Nat) : Pool → List Nat → List Nat → Pool × Except ScanError (List Nat)
+noncomputable def scan (min : Nat) : Pool → List Nat → List Nat → Pool × Except ScanError (List Nat)
   | P, [], acc => (P, .ok acc.reverse)
   | P, p :: ps, acc =>
     let P1 := P.pin p
@@ -482,6 +482,31 @@ theorem scan_restores_pool (min : Nat) :
 theorem scan_conserves_page_pins (min : Nat) (P : Pool) (pages frames acc : List Nat) :
     (scan min P pages acc).1.pinnedFrameCount frames = P.pinnedFrameCount frames := by
   rw [scan_restores_pool]
+
+/-! ## 5. Tenant-scoped order selection -/
+
+structure OrderRow where
+  orgId : Nat
+  totalCents : Int
+
+def materializeOrders (rows : List OrderRow) (org : Nat) (minCents : Int) : List OrderRow :=
+  rows.filter (fun row => decide (row.orgId = org ∧ minCents ≤ row.totalCents))
+
+theorem fetch_org_revenue_tenant_isolated
+    (rows : List OrderRow) (targetOrg : Nat) (minCents : Int) (row : OrderRow) :
+    row ∈ materializeOrders rows targetOrg minCents ↔
+      row ∈ rows ∧ row.orgId = targetOrg ∧ minCents ≤ row.totalCents := by
+  simp [materializeOrders]
+
+theorem selection_checks_both_tenant_and_threshold :
+    materializeOrders [⟨1, 100⟩, ⟨2, 200⟩, ⟨1, 50⟩] 1 100 = [⟨1, 100⟩] := rfl
+
+private def corruptPool : Pool := ⟨fun _ => 1, (· == 2), fun _ => 100⟩
+
+theorem corrupt_scan_releases_pin_and_discards_rows :
+    (scan 50 corruptPool [1, 2] []).2 = .error (.crc 2) ∧
+    (scan 50 corruptPool [1, 2] []).1.pinnedFrameCount [1, 2] = 2 :=
+  ⟨rfl, scan_conserves_page_pins 50 corruptPool [1, 2] [1, 2] []⟩
 
 end Vesper.QuarryWal
 

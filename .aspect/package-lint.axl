@@ -1,0 +1,96 @@
+"""Exercise package lint with the Rust-free compiler, including failure propagation."""
+
+load("./lib/process.axl", "command", "exit_code", "root_path", "scratch_dir")
+
+_UNUSED = "effect E { fn e() -> i64; }\nfn pure() -> i64 eff [E] { 1 }\n"
+_SIMPLE = "fn main() -> i64 { 1 }\n"
+_BROKEN = "fn broken( {\n"
+_POLICY = "[lints.vesper]\nunused_effect_capability = \"%s\"\n"
+_GENERATORS = [
+    "failing_generator",
+    "generator_division",
+    "generator_effect_row",
+    "linear_generator",
+    "owned_effect_branch",
+    "owned_effect_nested",
+    "owned_effect_trace",
+]
+
+def _run(ctx, cli, cwd, args, code):
+    result = command(ctx, cli[0], cli[1:] + ["lint"] + args, cwd).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if exit_code(result.status) != code:
+        fail("lint %s: expected exit %d, got %d: %s%s" % (args, code, exit_code(result.status), result.stdout, result.stderr))
+    return json.decode(result.stdout) if "--json" in args else result.stdout
+
+def _test(ctx):
+    args = ctx.args.tool_args
+    if len(args) != 1:
+        ctx.std.process.exit(2, "Expected a Stage 2 CLI or local precompiled component")
+    compiler = root_path(ctx.std.env.current_dir(), args[0])
+    work = scratch_dir(ctx, "vesper-package-lint-")
+    cli = [compiler]
+    if compiler.endswith(".cwasm"):
+        cli = [ctx.std.env.var("WASMTIME_BIN") or "wasmtime", "run", "--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", compiler]
+    fs = ctx.std.fs
+    for directory in ["src", "target", ".hidden", "bazel-out", "src/nested"]:
+        fs.create_dir_all(work + "/" + directory)
+    for directory in ["target", ".hidden", "bazel-out", "src/nested"]:
+        fs.write(work + "/" + directory + "/invalid.ves", _BROKEN)
+    fs.write(work + "/src/nested/Loom.toml", "")
+    fs.write(work + "/src/b.ves", _SIMPLE)
+    fs.write(work + "/a.ves", _UNUSED)
+    text = _run(ctx, cli, work, [], 0)
+    if "a.ves: Warn L0102" not in text or "lint: 2 file(s)" not in text:
+        fail("unexpected default policy or source inventory: " + text)
+    fs.write(work + "/Loom.toml", _POLICY % "deny")
+    report = _run(ctx, cli, work, ["src", "--json"], 1)
+    if report["status"] != "denied" or [f["path"] for f in report["files"]] != ["a.ves", "src/b.ves"]:
+        fail("did not discover and lint the enclosing package")
+    source = report["files"][0]["report"]
+    if source["outcome"]["remaining_denied"] != 1 or source["policy"]["provenance"]["kind"] != "discovered":
+        fail("missing policy evidence")
+    fs.write(work + "/config.toml", _POLICY % "allow")
+    args = ["--config", "config.toml", "--json"]
+    report = _run(ctx, cli, work, args, 0)
+    source = report["files"][0]["report"]
+    if report["status"] != "passed" or source["diagnostics"] or source["outcome"]["suppressed"] != 1:
+        fail("explicit policy did not suppress the finding")
+    fs.write(work + "/src/b.ves", _BROKEN)
+    report = _run(ctx, cli, work, ["--json"], 1)
+    if report["status"] != "failed" or not report["files"][1].get("error"):
+        fail("failed source did not override denial")
+    fs.write(work + "/config.toml", _POLICY % "unknown")
+    if _run(ctx, cli, work, args, 1)["status"] != "invalid":
+        fail("invalid policy did not fail closed")
+    # Exercise the checker and the lint engine on the same lowered frames.
+    # Read every file in one process to exercise per-file heap reclamation.
+    fixtures = ctx.std.env.aspect_root_dir() + "/tests/fixtures/lean_extract/"
+    fs.write(work + "/Loom.toml", "")
+    fs.write(work + "/a.ves", _SIMPLE)
+    fs.write(work + "/src/b.ves", _SIMPLE)
+    for name in _GENERATORS:
+        fs.copy(fixtures + name + ".ves", work + "/" + name + ".ves")
+    report = _run(ctx, cli, work, ["--json"], 0)
+    files = {entry["path"]: entry["report"] for entry in report["files"]}
+    if report["status"] != "passed" or any([name + ".ves" not in files for name in _GENERATORS]):
+        fail("generator analysis did not cover the whole package")
+    findings = files["generator_division.ves"]["diagnostics"]
+    if len(findings) != 1 or findings[0]["code"] != "L0101" or findings[0]["function"] != "_generator_frame_values::next":
+        fail("missing frame projection diagnostic")
+    if findings[0]["detail"]["read_paths"] != [["dividend"], ["divisor"], ["remainder"]]:
+        fail("wrong captures reported for the generator frame")
+    unsupported = "generator_captured_callback.ves"
+    fs.copy(fixtures + unsupported, work + "/" + unsupported)
+    report = _run(ctx, cli, work, ["--json"], 1)
+    errors = [entry["path"] for entry in report["files"] if entry.get("error")]
+    if report["status"] != "failed" or errors != [unsupported]:
+        fail("unsupported generator was skipped or unrelated sources failed")
+    return 0
+
+test_package_lint = task(
+    kind = "test-package-lint",
+    group = ["ci"],
+    summary = "Check Stage 2 package lint discovery, policy and error handling",
+    implementation = _test,
+    args = {"tool_args": args.trailing_var_args(description = "Stage 2 compiler")},
+)

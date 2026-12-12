@@ -1,0 +1,384 @@
+// Induction step for recursive grammar calls. Each returning callee leaves
+// its caller's node stack unchanged, and may retain any prior valid cursor.
+// Primitive transitions, write ranges and scanner facts are separate premises.
+use @vesper/check-data::util::{w, n32, inc, add};
+use @vesper/check-data::types::{TyPass, TyKind};
+use @vesper/place-ir::{FnRow, InstRow, Op, Lit, Term, Tag, Pat};
+use @vesper/place-ir-lower::lower::{L, FIELD_PATH_SEPARATOR};
+use @vesper/check-lower-input::lowered_from_source;
+
+const MISSING: u64 = 18446744073709551615;
+const INDIRECT_LIMIT: u64 = 64;
+const BIND_NAME: u64 = 4;
+const HEADER_WORDS: u64 = 4;
+const INCOMING_WORDS: u64 = 2;
+const JUMP_VALUES: u64 = 2;
+const FIELD_WORDS: u64 = 2;
+const COUNTED_FIELDS: u64 = 3;
+const CALL_ARGS: u64 = 2;
+const ARG_WORDS: u64 = 4;
+const EXPECTED_KIND: u64 = 7;
+const LITERAL_HIGH: u64 = 2;
+
+fn named(in l: L, in spelling: Str) -> u32 {
+    l.ctx.names.lookup(in spelling.as_bytes())
+}
+
+fn by_name(in l: L, sym: u32) -> Option[FnRow] {
+    for i in 0..l.program.fn_count() {
+        let f = l.program.function(i);
+        if f.name == sym {
+            return Option::Some(f);
+        }
+    }
+    Option::None
+}
+
+pub fn constant(in l: L, sym: u32) -> Option[u64] {
+    let f = by_name(in l, sym)?;
+    if f.bc != 1 || l.program.op(f.ha) != 0 {
+        return Option::None;
+    }
+    let block = l.program.block(f.b0);
+    if block.ic != 1 || block.term != Term::Return {
+        return Option::None;
+    }
+    let value = l.program.inst(block.i0);
+    if l.program.op(block.ta) == w(value.dest)
+        && value.op == Op::Const
+        && l.program.op(value.a) == Lit::Int
+        && l.program.op(add(value.a, LITERAL_HIGH)) == 0
+    {
+        return Option::Some(l.program.op(inc(value.a)));
+    }
+    Option::None
+}
+
+fn definition(in l: L, f: FnRow, value: u64) -> Option[InstRow] {
+    for bi in 0..f.bc {
+        let b = l.program.block(add(f.b0, bi));
+        for i in 0..b.ic {
+            let ins = l.program.inst(add(b.i0, i));
+            if w(ins.dest) == value {
+                return Option::Some(ins);
+            }
+        }
+    }
+    Option::None
+}
+
+fn immutable(in l: L, f: FnRow, root: u64) -> bool {
+    for bi in 0..f.bc {
+        let b = l.program.block(add(f.b0, bi));
+        for i in 0..b.ic {
+            let ins = l.program.inst(add(b.i0, i));
+            if ins.op == Op::Write && l.program.op(ins.a) == root {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn cursor(in l: L, f: FnRow, ins: InstRow) -> bool {
+    let mut root = MISSING;
+    let mut count = 0u64;
+    for i in 0..l.program.op(inc(ins.a)) {
+        let field = add(ins.a, wrapping_mul(inc(i), FIELD_WORDS));
+        let name = n32(l.program.op(field));
+        if name == named(in l, in "index")
+            || name == named(in l, in "token_pos")
+            || name == named(in l, in "cur")
+        {
+            let value = match definition(in l, f, l.program.op(inc(field))) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let path = l.program.op(inc(value.a));
+            if value.op != Op::Read
+                || l.program.path(path).n != 1
+                || l.program.path_name(path, 0) != name
+                || (root != MISSING && root != l.program.op(value.a))
+            {
+                return false;
+            }
+            root = l.program.op(value.a);
+            count = inc(count);
+        }
+    }
+    count == COUNTED_FIELDS && immutable(in l, f, root)
+}
+
+// The closing delimiter can be selected by an if expression. Trace every
+// incoming arm of a join, with no inference from names or a single branch.
+fn non_eof(in l: L, f: FnRow, value: u64, eof: u64, fuel: u64) -> bool {
+    if fuel == 0 {
+        return false;
+    }
+    let next = wrapping_sub(fuel, 1);
+    if let Option::Some(ins) = definition(in l, f, value) {
+        if ins.op == Op::Call && l.program.op(inc(ins.a)) == 0 {
+            return match constant(in l, n32(l.program.op(ins.a))) {
+                Option::Some(k) => k != eof,
+                Option::None => false,
+            };
+        }
+        let slot = l.program.op(ins.a);
+        if ins.op != Op::Read
+            || l.program.path(l.program.op(inc(ins.a))).n != 0
+            || !immutable(in l, f, slot)
+        {
+            return false;
+        }
+        let mut found = false;
+        for bi in 0..f.bc {
+            let b = l.program.block(add(f.b0, bi));
+            for i in 0..b.ic {
+                let v = l.program.inst(add(b.i0, i));
+                if v.op == Op::Bind
+                    && l.program.op(inc(v.a)) == Pat::Bind
+                    && l.program.op(add(v.a, BIND_NAME)) == slot
+                {
+                    if found || !non_eof(in l, f, l.program.op(v.a), eof, next) {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+        }
+        return found;
+    }
+    for bi in 0..f.bc {
+        let b = l.program.block(add(f.b0, bi));
+        let start = add(HEADER_WORDS, wrapping_mul(l.program.op(inc(b.ha)), INCOMING_WORDS));
+        for i in start..b.hn {
+            if l.program.op(add(b.ha, i)) == value {
+                let offset = add(JUMP_VALUES, wrapping_sub(i, start));
+                let mut found = false;
+                for pred in 0..f.bc {
+                    let a = l.program.block(add(f.b0, pred));
+                    if a.term == Term::Jump && l.program.op(a.ta) == bi {
+                        if offset >= a.tn
+                            || !non_eof(in l, f, l.program.op(add(a.ta, offset)), eof, next)
+                        {
+                            return false;
+                        }
+                        found = true;
+                    }
+                }
+                return found;
+            }
+        }
+    }
+    false
+}
+
+pub fn neutral(in l: L, sym: u32) -> bool {
+    let index = l.ast.fn_index(sym);
+    if index >= l.ast.fns.len() {
+        return false;
+    }
+    let f = l.ast.function(index);
+    let ty = l.ctx.types.node(f.effects);
+    // A pure producer can still smuggle an invented cursor inside a tuple
+    // or record. Only scalar results may bypass recursive inspection.
+    let result_name = l.ctx.types.name(f.result);
+    if ty.kind != TyKind::Row
+        || (result_name != named(in l, in "i64") && result_name != named(in l, in "bool"))
+    {
+        return false;
+    }
+    let row = l.ctx.types.row(ty.r2);
+    for j in 0..w(row.n) {
+        if l.ctx.types.effect_at(add(w(row.a), j)).name != named(in l, in "Fail") {
+            return false;
+        }
+    }
+    row.tail == 0
+}
+
+fn schedule(inout queue: ChunkSeq[u32], callee: u32) {
+    for sym in queue {
+        if sym == callee {
+            return;
+        }
+    }
+    queue.push(callee);
+}
+
+fn balanced(in l: L, f: FnRow, eof: u64, inout queue: ChunkSeq[u32]) -> Option[u64] {
+    let mut heights = ChunkSeq::new[u64]();
+    heights.resize(f.bc, MISSING);
+    let mut todo = ChunkSeq::new[u64]();
+    todo.push(0);
+    let entered = heights.try_set(0, 0);
+    let mut seen = 0u64;
+    while seen < todo.len() {
+        let pc = todo.try_get(seen)?;
+        seen = inc(seen);
+        let mut height = heights.try_get(pc)?;
+        let block = l.program.block(add(f.b0, pc));
+        let mut stopped = false;
+        for i in 0..block.ic {
+            let ins = l.program.inst(add(block.i0, i));
+            let at = ins.a;
+            if ins.op == Op::Call {
+                let callee = n32(l.program.op(at));
+                for arg in 0..l.program.op(inc(at)) {
+                    if l.program.op(add(add(at, CALL_ARGS), wrapping_mul(arg, ARG_WORDS)))
+                        != TyPass::In
+                    {
+                        return Option::None;
+                    }
+                }
+                if callee == named(in l, in "syntax_diag")
+                    && f.name != named(in l, in "syntax_issue")
+                    && f.name != named(in l, in "syntax_expected")
+                    && f.name != named(in l, in "syntax_bounds")
+                {
+                    return Option::None;
+                }
+                if callee == named(in l, in "syntax_bounds") && f.name != callee {
+                    let index = definition(
+                        in l,
+                        f,
+                        l.program.op(add(at, add(EXPECTED_KIND, ARG_WORDS)))
+                    )?;
+                    if index.op != Op::Const
+                        || l.program.op(index.a) != Lit::Int
+                        || l.program.op(inc(index.a)) != 0
+                        || l.program.op(add(index.a, LITERAL_HIGH)) != 0
+                    {
+                        return Option::None;
+                    }
+                }
+                if callee == named(in l, in "parse_open") {
+                    height = inc(height);
+                } else if callee == named(in l, in "parse_close") {
+                    if height == 0 {
+                        return Option::None;
+                    }
+                    height = wrapping_sub(height, 1);
+                } else if callee == named(in l, in "parse_bump")
+                    || callee == named(in l, in "syntax_cell")
+                {
+                    continue;
+                } else if callee == named(in l, in "parse_expect") {
+                    if !non_eof(
+                        in l,
+                        f,
+                        l.program.op(add(at, EXPECTED_KIND)),
+                        eof,
+                        INDIRECT_LIMIT
+                    ) {
+                        return Option::None;
+                    }
+                } else if callee == named(in l, in "fail_i")
+                    || callee == named(in l, in "parse_fail_p")
+                {
+                    stopped = true;
+                    break;
+                } else if callee == named(in l, in "syntax_put") {
+                    if f.name != named(in l, in "syntax_name")
+                        && f.name != named(in l, in "syntax_diag")
+                        && f.name != named(in l, in "parse_generics")
+                        && f.name != named(in l, in "parse_generic_bounds")
+                    {
+                        return Option::None;
+                    }
+                } else if callee == named(in l, in "parse_advance")
+                    || callee == named(in l, in "syntax_attach")
+                    || callee == named(in l, in "syntax_open")
+                    || callee == named(in l, in "syntax_close")
+                {
+                    return Option::None;
+                } else if !neutral(in l, callee) {
+                    schedule(inout queue, callee);
+                }
+            } else if ins.op == Op::Data {
+                if n32(l.program.op(at)) == named(in l, in "ParseCursor") && !cursor(in l, f, ins) {
+                    return Option::None;
+                }
+            } else if ins.op == Op::Exit {
+                if height != 0 || n32(l.program.op(inc(at))) != f.name {
+                    return Option::None;
+                }
+            } else if ins.op == Op::Handle {
+                if f.name != named(in l, in "parse_literal") {
+                    return Option::None;
+                }
+            } else if ins.op == Op::Write {
+                // Whole-cursor assignment preserves the invariant. Updating
+                // just its index, token_pos or a field of cur breaks it.
+                let mut target = ChunkSeq::new[u8]();
+                l.ctx.names.write(n32(l.program.op(at)), inout target);
+                for j in 0..target.len() {
+                    if target.try_get(j) == Option::Some(FIELD_PATH_SEPARATOR) {
+                        return Option::None;
+                    }
+                }
+            } else if ins.op != Op::Read
+                && ins.op != Op::Unit
+                && ins.op != Op::Const
+                && ins.op != Op::Bind
+                && ins.op != Op::Unary
+                && ins.op != Op::Binary
+                && ins.op != Op::Tuple
+                && ins.op != Op::Try
+                && ins.op != Op::Loop
+                && ins.op != Op::Project
+            {
+                return Option::None;
+            }
+        }
+        if stopped {
+            continue;
+        }
+        if block.term == Term::Return && height != 0 {
+            return Option::None;
+        }
+        for j in block.ta..add(block.ta, block.tn) {
+            if l.program.tag(j) == Tag::Block {
+                let target = l.program.op(j);
+                let prior = heights.try_get(target)?;
+                if prior == MISSING {
+                    let wrote = heights.try_set(target, height);
+                    todo.push(target);
+                } else if prior != height {
+                    return Option::None;
+                }
+            }
+        }
+    }
+    Option::Some(seen)
+}
+
+// This proves only the control-flow and provenance premises. The source
+// refinement task independently checks the primitives and the write frame.
+// A rejected lowering is distinct from a well-typed failing control.
+pub fn grammar(in source: Str) -> Option[bool] {
+    let mut code = 0u64;
+    let l = lowered_from_source(in source, inout code)?;
+    grammar_of(in l)
+}
+
+pub fn grammar_of(in l: L) -> Option[bool] {
+    let mut queue = ChunkSeq::new[u32]();
+    queue.push(named(in l, in "parse_item"));
+    queue.push(named(in l, in "syntax_issue"));
+    queue.push(named(in l, in "syntax_expected"));
+    let eof = constant(in l, named(in l, in "eof_kind"))?;
+    let mut i = 0u64;
+    while i < queue.len() {
+        let name = queue.try_get(i)?;
+        let f = match by_name(in l, name) {
+            Option::Some(row) => row,
+            Option::None => return Option::Some(false),
+        };
+        if balanced(in l, f, eof, inout queue) == Option::None {
+            return Option::Some(false);
+        }
+        i = inc(i);
+    }
+    Option::Some(true)
+}

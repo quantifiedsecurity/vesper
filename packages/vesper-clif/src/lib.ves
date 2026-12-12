@@ -112,6 +112,7 @@ pub struct Reader {
 }
 
 impl Reader {
+    // @verify ensures self.pos == wrapping_add(old(self.pos), 8)
     pub fn word(inout self, in b: Slice[u8]) -> u64 {
         let x = b.try_read_u64_le(self.pos).unwrap_or(0);
         self.pos = wrapping_add(self.pos, 8);
@@ -119,14 +120,17 @@ impl Reader {
     }
 }
 
+// @verify ensures result == widen_u64(x)
 pub fn w(x: u32) -> u64 {
     widen_u64(x)
 }
 
+// @verify ensures result == wrapping_u32(x)
 pub fn n32(x: u64) -> u32 {
     wrapping_u32(x)
 }
 
+// @verify ensures result == wrapping_add(x, 1)
 pub fn inc(x: u64) -> u64 {
     wrapping_add(x, 1)
 }
@@ -134,26 +138,32 @@ pub fn inc(x: u64) -> u64 {
 // The element readers go through a one-element view: `try_get` builds a
 // heap `Option` per call (16 bytes Stage 2 never frees), and the graph
 // passes read table words in loops over every instruction.
+// @verify ensures (i < s.len()) ==> result == s[i]
+// @verify ensures (i >= s.len()) ==> result == 4294967295
 pub fn u32_at(in s: ChunkSeq[u32], i: u64) -> u32 {
     if i < s.len() {
         let view = s.as_slice();
-        for x in view[i..inc(i)] {
+        for x in view[i..wrapping_add(i, 1)] {
             return x;
         }
     }
     NONE
 }
 
+// @verify ensures (i < s.len()) ==> result == s[i]
+// @verify ensures (i >= s.len()) ==> result == 0
 pub fn u64_at(in s: ChunkSeq[u64], i: u64) -> u64 {
     if i < s.len() {
         let view = s.as_slice();
-        for x in view[i..inc(i)] {
+        for x in view[i..wrapping_add(i, 1)] {
             return x;
         }
     }
     0
 }
 
+// @verify requires i < s.len()
+// @verify ensures Option::Some(s.view()) =~= old(s.view()).updated(i, x) && s.view()[i] == x
 pub fn set_u32(inout s: ChunkSeq[u32], i: u64, x: u32) {
     let ok = s.try_set(i, x);
 }
@@ -164,10 +174,22 @@ pub fn set_u64(inout s: ChunkSeq[u64], i: u64, x: u64) {
     let ok = s.try_set(i, x);
 }
 
+// @verify ensures result.kind == 2
+// @verify ensures result.a == 4294967295
+// @verify ensures result.b == 0
+// @verify ensures result.ty == 0
 fn no_val() -> Val {
     Val { kind: V_ALIAS, a: NONE, b: 0, ty: TY_OTHER }
 }
 
+// @verify ensures result.p0 == 0
+// @verify ensures result.pn == 0
+// @verify ensures result.first == 4294967295
+// @verify ensures result.last == 4294967295
+// @verify ensures result.prev == 4294967295
+// @verify ensures result.next == 4294967295
+// @verify ensures result.placed == false
+// @verify ensures result.cold == false
 fn no_blk() -> Blk {
     Blk {
         p0: 0,
@@ -181,6 +203,21 @@ fn no_blk() -> Blk {
     }
 }
 
+// @verify ensures result.op == 0
+// @verify ensures result.eff == 0
+// @verify ensures result.cond == 0
+// @verify ensures result.imm == 0
+// @verify ensures result.off == 0
+// @verify ensures result.mem == 0
+// @verify ensures result.a0 == 0
+// @verify ensures result.an == 0
+// @verify ensures result.r0 == 0
+// @verify ensures result.rn == 0
+// @verify ensures result.d0 == 0
+// @verify ensures result.dn == 0
+// @verify ensures result.block == 4294967295
+// @verify ensures result.prev == 4294967295
+// @verify ensures result.next == 4294967295
 fn no_ins() -> Ins {
     Ins {
         op: 0,
@@ -201,6 +238,7 @@ fn no_ins() -> Ins {
     }
 }
 
+// @verify ensures result == wrapping_u32(wrapping_sub(pool.len(), old(pool.len())))
 fn read_list(inout r: Reader, in b: Slice[u8], inout pool: ChunkSeq[u32]) -> u32 {
     let n = r.word(in b);
     for k in 0..n {
@@ -210,6 +248,7 @@ fn read_list(inout r: Reader, in b: Slice[u8], inout pool: ChunkSeq[u32]) -> u32
 }
 
 // Reads the words of `clif_words::encode`.
+// @verify ensures result.r#out.len() == 0
 pub fn read_func(in b: Slice[u8]) -> Func {
     let mut r = Reader { pos: 0 };
     let version = r.word(in b);
@@ -273,9 +312,10 @@ pub fn read_func(in b: Slice[u8]) -> Func {
         if f.llast == NONE {
             f.lfirst = n32(blk);
         } else {
-            let mut p = f.blk(w(f.llast));
+            let last = w(f.llast);
+            let mut p = f.blk(last);
             p.next = n32(blk);
-            f.put_blk(w(f.llast), p);
+            f.put_blk(last, p);
         }
         f.llast = n32(blk);
         let n = r.word(in b);
@@ -332,21 +372,33 @@ pub fn read_func(in b: Slice[u8]) -> Func {
 }
 
 impl Func {
+    // @verify ensures result == self.vals.len()
     pub fn nvalues(in self) -> u64 {
         self.vals.len()
     }
 
-    // The shape number of `i` (NONE when the words have none for it): two
+    // The shape number of `i` (NONE64 when the words have none for it): two
     // instructions with one number print the same but for their values
     // and blocks.
+    // @verify ensures (widen_u64(i) < self.shapes.len()) ==> result == self.shapes[widen_u64(i)]
+    // @verify ensures (widen_u64(i) >= self.shapes.len()) ==> result == 18446744073709551615
     pub fn shape(in self, i: u32) -> u64 {
-        self.shapes.try_get(w(i)).unwrap_or(NONE64)
+        let at = widen_u64(i);
+        if at < self.shapes.len() {
+            let view = self.shapes.as_slice();
+            for value in view[at..wrapping_add(at, 1)] {
+                return value;
+            }
+        }
+        NONE64
     }
 
+    // @verify ensures result == self.insts.len()
     pub fn ninsts(in self) -> u64 {
         self.insts.len()
     }
 
+    // @verify ensures result == self.blks.len()
     pub fn nblocks(in self) -> u64 {
         self.blks.len()
     }
@@ -356,56 +408,75 @@ impl Func {
     // frees, and the optimizer's graph passes (`cfg_refill`) read rows
     // once per instruction per edit, which ran the object step of
     // hybrid_verified_codegen out of its 6 GiB heap.
+    // @verify ensures result == if v < self.vals.len() { self.vals[v] }
+    // @verify     else { Val { kind: 2, a: 4294967295, b: 0, ty: 0 } }
     pub fn val(in self, v: u64) -> Val {
         if v < self.vals.len() {
             let view = self.vals.as_slice();
-            for row in view[v..inc(v)] {
+            for row in view[v..wrapping_add(v, 1)] {
                 return row;
             }
         }
         no_val()
     }
 
+    // @verify ensures result == if b < self.blks.len() { self.blks[b] } else {
+    // @verify     Blk { p0: 0, pn: 0, first: 4294967295, last: 4294967295,
+    // @verify           prev: 4294967295, next: 4294967295, placed: false, cold: false } }
     pub fn blk(in self, b: u64) -> Blk {
         if b < self.blks.len() {
             let view = self.blks.as_slice();
-            for row in view[b..inc(b)] {
+            for row in view[b..wrapping_add(b, 1)] {
                 return row;
             }
         }
         no_blk()
     }
 
+    // @verify ensures result == if i < self.insts.len() { self.insts[i] } else {
+    // @verify     Ins { op: 0, eff: 0, cond: 0, imm: 0, off: 0, mem: 0,
+    // @verify           a0: 0, an: 0, r0: 0, rn: 0, d0: 0, dn: 0,
+    // @verify           block: 4294967295, prev: 4294967295, next: 4294967295 } }
     pub fn inst(in self, i: u64) -> Ins {
         if i < self.insts.len() {
             let view = self.insts.as_slice();
-            for row in view[i..inc(i)] {
+            for row in view[i..wrapping_add(i, 1)] {
                 return row;
             }
         }
         no_ins()
     }
 
+    // @verify ensures result == if d < self.dests.len() { self.dests[d] }
+    // @verify     else { Dst { block: 4294967295, a0: 0, an: 0 } }
     pub fn dest_row(in self, d: u64) -> Dst {
         if d < self.dests.len() {
             let view = self.dests.as_slice();
-            for row in view[d..inc(d)] {
+            for row in view[d..wrapping_add(d, 1)] {
                 return row;
             }
         }
         Dst { block: NONE, a0: 0, an: 0 }
     }
 
+    // @verify requires b < self.blks.len()
+    // @verify ensures Option::Some(self.blks.view()) =~= old(self.blks.view()).updated(b, row)
     fn put_blk(inout self, b: u64, row: Blk) {
         let ok = self.blks.try_set(b, row);
     }
 
+    // @verify requires i < self.insts.len()
+    // @verify ensures Option::Some(self.insts.view()) =~= old(self.insts.view()).updated(i, row)
     fn put_inst(inout self, i: u64, row: Ins) {
         let ok = self.insts.try_set(i, row);
     }
 
     // `resolve_aliases`: an alias the passes make may name another.
+    // @verify ensures (widen_u64(v0) >= self.vals.len()) ==> result == v0
     pub fn resolve(in self, v0: u32) -> u32 {
+        if widen_u64(v0) >= self.vals.len() {
+            return v0;
+        }
         let mut v = v0;
         for _ in 0..self.vals.len() {
             let x = self.val(w(v));
@@ -417,24 +488,45 @@ impl Func {
         v
     }
 
+    // @verify ensures (widen_u64(v) < self.vals.len()) ==> result == self.vals[widen_u64(v)].ty
+    // @verify ensures (widen_u64(v) >= self.vals.len()) ==> result == 0
     pub fn value_type(in self, v: u32) -> u64 {
-        self.val(w(v)).ty
+        let at = widen_u64(v);
+        if at < self.vals.len() {
+            let view = self.vals.as_slice();
+            for row in view[at..wrapping_add(at, 1)] {
+                return row.ty;
+            }
+        }
+        TY_OTHER
     }
 
     // The instruction whose result `v` (resolved) is, and which result; NONE
     // when it is not an instruction result.
+    // @verify ensures (widen_u64(v) >= self.vals.len()) ==> result == 4294967295
     pub fn def_inst(in self, v: u32) -> u32 {
+        if widen_u64(v) >= self.vals.len() {
+            return NONE;
+        }
         let x = self.val(w(self.resolve(v)));
         if x.kind == V_RESULT { x.a } else { NONE }
     }
 
+    // @verify ensures (widen_u64(v) >= self.vals.len()) ==> result == 0
     pub fn def_num(in self, v: u32) -> u32 {
+        if widen_u64(v) >= self.vals.len() {
+            return 0;
+        }
         self.val(w(self.resolve(v))).b
     }
 
     // The block that defines `v`, or NONE (`def_block` of the passes: an
     // instruction outside the layout or a union has none).
+    // @verify ensures (widen_u64(v) >= self.vals.len()) ==> result == 4294967295
     pub fn def_block(in self, v: u32) -> u32 {
+        if widen_u64(v) >= self.vals.len() {
+            return NONE;
+        }
         let x = self.val(w(self.resolve(v)));
         if x.kind == V_RESULT {
             self.inst(w(x.a)).block
@@ -445,124 +537,245 @@ impl Func {
         }
     }
 
+    // @verify ensures (widen_u64(b) < self.blks.len())
+    // @verify     ==> result == widen_u64(self.blks[widen_u64(b)].pn)
+    // @verify ensures (widen_u64(b) >= self.blks.len()) ==> result == 0
     pub fn nparams(in self, b: u32) -> u64 {
-        w(self.blk(w(b)).pn)
+        let at = widen_u64(b);
+        if at < self.blks.len() {
+            let view = self.blks.as_slice();
+            for row in view[at..wrapping_add(at, 1)] {
+                return widen_u64(row.pn);
+            }
+        }
+        0
     }
 
+    // @verify ensures (self.params.len() == 0) ==> result == 4294967295
     pub fn param(in self, b: u32, k: u64) -> u32 {
+        if self.params.len() == 0 {
+            return NONE;
+        }
         let row = self.blk(w(b));
         u32_at(in self.params, wrapping_add(w(row.p0), k))
     }
 
+    // @verify ensures result == self.lfirst
     pub fn first_block(in self) -> u32 {
         self.lfirst
     }
 
+    // @verify ensures (widen_u64(b) < self.blks.len()) ==> result == self.blks[widen_u64(b)].next
+    // @verify ensures (widen_u64(b) >= self.blks.len()) ==> result == 4294967295
     pub fn next_block(in self, b: u32) -> u32 {
-        self.blk(w(b)).next
-    }
-
-    pub fn first_inst(in self, b: u32) -> u32 {
-        self.blk(w(b)).first
-    }
-
-    pub fn last_inst(in self, b: u32) -> u32 {
-        self.blk(w(b)).last
-    }
-
-    // The one-field readers below return the field from inside the view
-    // loop, so the 88-byte row is not copied out and back per call.
-    pub fn next_inst(in self, i: u32) -> u32 {
-        let at = w(i);
-        if at < self.insts.len() {
-            let view = self.insts.as_slice();
-            for row in view[at..inc(at)] {
+        let at = widen_u64(b);
+        if at < self.blks.len() {
+            let view = self.blks.as_slice();
+            for row in view[at..wrapping_add(at, 1)] {
                 return row.next;
             }
         }
         NONE
     }
 
-    pub fn op(in self, i: u32) -> u64 {
-        let at = w(i);
+    // @verify ensures (widen_u64(b) < self.blks.len()) ==> result == self.blks[widen_u64(b)].first
+    // @verify ensures (widen_u64(b) >= self.blks.len()) ==> result == 4294967295
+    pub fn first_inst(in self, b: u32) -> u32 {
+        let at = widen_u64(b);
+        if at < self.blks.len() {
+            let view = self.blks.as_slice();
+            for row in view[at..wrapping_add(at, 1)] {
+                return row.first;
+            }
+        }
+        NONE
+    }
+
+    // @verify ensures (widen_u64(b) < self.blks.len()) ==> result == self.blks[widen_u64(b)].last
+    // @verify ensures (widen_u64(b) >= self.blks.len()) ==> result == 4294967295
+    pub fn last_inst(in self, b: u32) -> u32 {
+        let at = widen_u64(b);
+        if at < self.blks.len() {
+            let view = self.blks.as_slice();
+            for row in view[at..wrapping_add(at, 1)] {
+                return row.last;
+            }
+        }
+        NONE
+    }
+
+    // The one-field readers below return the field from inside the view
+    // loop, so the 88-byte row is not copied out and back per call.
+    // @verify ensures (widen_u64(i) < self.insts.len()) ==> result == self.insts[widen_u64(i)].next
+    // @verify ensures (widen_u64(i) >= self.insts.len()) ==> result == 4294967295
+    pub fn next_inst(in self, i: u32) -> u32 {
+        let at = widen_u64(i);
         if at < self.insts.len() {
             let view = self.insts.as_slice();
-            for row in view[at..inc(at)] {
+            for row in view[at..wrapping_add(at, 1)] {
+                return row.next;
+            }
+        }
+        NONE
+    }
+
+    // @verify ensures (widen_u64(i) < self.insts.len()) ==> result == self.insts[widen_u64(i)].op
+    // @verify ensures (widen_u64(i) >= self.insts.len()) ==> result == 0
+    pub fn op(in self, i: u32) -> u64 {
+        let at = widen_u64(i);
+        if at < self.insts.len() {
+            let view = self.insts.as_slice();
+            for row in view[at..wrapping_add(at, 1)] {
                 return row.op;
             }
         }
         0
     }
 
+    // @verify ensures (widen_u64(i) < self.insts.len())
+    // @verify     ==> result == widen_u64(self.insts[widen_u64(i)].an)
+    // @verify ensures (widen_u64(i) >= self.insts.len()) ==> result == 0
     pub fn nargs(in self, i: u32) -> u64 {
-        let at = w(i);
+        let at = widen_u64(i);
         if at < self.insts.len() {
             let view = self.insts.as_slice();
-            for row in view[at..inc(at)] {
-                return w(row.an);
+            for row in view[at..wrapping_add(at, 1)] {
+                return widen_u64(row.an);
             }
         }
         0
     }
 
     // Argument `k` of `i`, unresolved.
+    // @verify ensures result == if widen_u64(i) < self.insts.len()
+    // @verify     && k < widen_u64(self.insts[widen_u64(i)].an)
+    // @verify     && wrapping_add(widen_u64(self.insts[widen_u64(i)].a0), k) < self.args.len()
+    // @verify     { self.args[wrapping_add(widen_u64(self.insts[widen_u64(i)].a0), k)] }
+    // @verify     else { 4294967295 }
     pub fn arg(in self, i: u32, k: u64) -> u32 {
-        let row = self.inst(w(i));
-        if k >= w(row.an) {
-            return NONE;
+        let at = widen_u64(i);
+        if at < self.insts.len() {
+            let rows = self.insts.as_slice();
+            for row in rows[at..wrapping_add(at, 1)] {
+                if k < widen_u64(row.an) {
+                    let offset = wrapping_add(widen_u64(row.a0), k);
+                    if offset < self.args.len() {
+                        let values = self.args.as_slice();
+                        for value in values[offset..wrapping_add(offset, 1)] {
+                            return value;
+                        }
+                    }
+                }
+            }
         }
-        u32_at(in self.args, wrapping_add(w(row.a0), k))
+        NONE
     }
 
+    // @verify ensures (widen_u64(i) < self.insts.len())
+    // @verify     ==> result == widen_u64(self.insts[widen_u64(i)].rn)
+    // @verify ensures (widen_u64(i) >= self.insts.len()) ==> result == 0
     pub fn nresults(in self, i: u32) -> u64 {
-        let at = w(i);
+        let at = widen_u64(i);
         if at < self.insts.len() {
             let view = self.insts.as_slice();
-            for row in view[at..inc(at)] {
-                return w(row.rn);
+            for row in view[at..wrapping_add(at, 1)] {
+                return widen_u64(row.rn);
             }
         }
         0
     }
 
+    // @verify ensures result == if widen_u64(i) < self.insts.len()
+    // @verify     && k < widen_u64(self.insts[widen_u64(i)].rn)
+    // @verify     && wrapping_add(widen_u64(self.insts[widen_u64(i)].r0), k) < self.results.len()
+    // @verify     { self.results[wrapping_add(widen_u64(self.insts[widen_u64(i)].r0), k)] }
+    // @verify     else { 4294967295 }
     pub fn result(in self, i: u32, k: u64) -> u32 {
-        let row = self.inst(w(i));
-        if k >= w(row.rn) {
-            return NONE;
+        let at = widen_u64(i);
+        if at < self.insts.len() {
+            let rows = self.insts.as_slice();
+            for row in rows[at..wrapping_add(at, 1)] {
+                if k < widen_u64(row.rn) {
+                    let offset = wrapping_add(widen_u64(row.r0), k);
+                    if offset < self.results.len() {
+                        let values = self.results.as_slice();
+                        for value in values[offset..wrapping_add(offset, 1)] {
+                            return value;
+                        }
+                    }
+                }
+            }
         }
-        u32_at(in self.results, wrapping_add(w(row.r0), k))
+        NONE
     }
 
+    // @verify ensures (widen_u64(i) < self.insts.len())
+    // @verify     ==> result == widen_u64(self.insts[widen_u64(i)].dn)
+    // @verify ensures (widen_u64(i) >= self.insts.len()) ==> result == 0
     pub fn ndests(in self, i: u32) -> u64 {
-        let at = w(i);
+        let at = widen_u64(i);
         if at < self.insts.len() {
             let view = self.insts.as_slice();
-            for row in view[at..inc(at)] {
-                return w(row.dn);
+            for row in view[at..wrapping_add(at, 1)] {
+                return widen_u64(row.dn);
             }
         }
         0
     }
 
+    // @verify ensures result == if widen_u64(i) < self.insts.len()
+    // @verify     && k < widen_u64(self.insts[widen_u64(i)].dn)
+    // @verify     && wrapping_add(widen_u64(self.insts[widen_u64(i)].d0), k) < self.dests.len()
+    // @verify     { self.dests[wrapping_add(widen_u64(self.insts[widen_u64(i)].d0), k)].block } else { 4294967295 }
     pub fn dest_block(in self, i: u32, k: u64) -> u32 {
-        let row = self.inst(w(i));
-        if k >= w(row.dn) {
-            return NONE;
+        let at = widen_u64(i);
+        if at < self.insts.len() {
+            let rows = self.insts.as_slice();
+            for row in rows[at..wrapping_add(at, 1)] {
+                if k < widen_u64(row.dn) {
+                    let offset = wrapping_add(widen_u64(row.d0), k);
+                    if offset < self.dests.len() {
+                        let values = self.dests.as_slice();
+                        for value in values[offset..wrapping_add(offset, 1)] {
+                            return value.block;
+                        }
+                    }
+                }
+            }
         }
-        self.dest_row(wrapping_add(w(row.d0), k)).block
+        NONE
     }
 
+    // @verify ensures result == if widen_u64(i) < self.insts.len()
+    // @verify     && k < widen_u64(self.insts[widen_u64(i)].dn)
+    // @verify     && wrapping_add(widen_u64(self.insts[widen_u64(i)].d0), k) < self.dests.len()
+    // @verify     { widen_u64(self.dests[wrapping_add(widen_u64(self.insts[widen_u64(i)].d0), k)].an) } else { 0 }
     pub fn dest_nargs(in self, i: u32, k: u64) -> u64 {
-        let row = self.inst(w(i));
-        if k >= w(row.dn) {
-            return 0;
+        let at = widen_u64(i);
+        if at < self.insts.len() {
+            let rows = self.insts.as_slice();
+            for row in rows[at..wrapping_add(at, 1)] {
+                if k < widen_u64(row.dn) {
+                    let offset = wrapping_add(widen_u64(row.d0), k);
+                    if offset < self.dests.len() {
+                        let values = self.dests.as_slice();
+                        for value in values[offset..wrapping_add(offset, 1)] {
+                            return widen_u64(value.an);
+                        }
+                    }
+                }
+            }
         }
-        w(self.dest_row(wrapping_add(w(row.d0), k)).an)
+        0
     }
 
     // Block argument `a` of destination `k` of `i` (NONE when it is not a
     // value).
+    // @verify ensures (self.args.len() == 0) ==> result == 4294967295
     pub fn dest_arg(in self, i: u32, k: u64, a: u64) -> u32 {
+        if self.args.len() == 0 {
+            return NONE;
+        }
         let row = self.inst(w(i));
         let d = self.dest_row(wrapping_add(w(row.d0), k));
         if a >= w(d.an) {
@@ -573,6 +786,7 @@ impl Func {
 
     // The predecessors of `b` as (block, branch) pairs: every instruction
     // that has `b` among its destinations, once (`ControlFlowGraph`).
+    // @verify ensures pb.len() == pi.len()
     pub fn preds(in self, b: u32, inout pb: ChunkSeq[u32], inout pi: ChunkSeq[u32]) {
         pb.clear();
         pi.clear();
@@ -598,6 +812,7 @@ impl Func {
 
     // ----- edits ------------------------------------------------------------
 
+    // @verify ensures self.vals.len() == old(self.vals.len()) + 1
     fn new_value(inout self, kind: u64, a: u32, b: u32, ty: u64) -> u32 {
         let v = n32(self.vals.len());
         self.vals.push(Val { kind: kind, a: a, b: b, ty: ty });
@@ -605,6 +820,7 @@ impl Func {
     }
 
     // `make_block`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 2
     pub fn make_block(inout self) -> u32 {
         let b = n32(self.blks.len());
         self.blks.push(no_blk());
@@ -614,6 +830,7 @@ impl Func {
     }
 
     // `append_block_param`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 4
     pub fn append_param(inout self, b: u32, ty: u64) -> u32 {
         let mut row = self.blk(w(b));
         let end = wrapping_add(w(row.p0), w(row.pn));
@@ -640,6 +857,7 @@ impl Func {
     }
 
     // `layout.insert_block(b, before)`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 3
     pub fn insert_block(inout self, b: u32, before: u32) {
         let mut row = self.blk(w(b));
         let mut at = self.blk(w(before));
@@ -662,6 +880,7 @@ impl Func {
     }
 
     // `layout.insert_block_after(b, after)`, written as `E_PLACE_AFTER`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 3
     pub fn insert_block_after(inout self, b: u32, after: u32) {
         let mut row = self.blk(w(b));
         let mut at = self.blk(w(after));
@@ -684,6 +903,7 @@ impl Func {
     }
 
     // Every destination of `i` at `from` goes to `to`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 4
     pub fn retarget(inout self, i: u32, from: u32, to: u32) {
         let row = self.inst(w(i));
         for k in 0..w(row.dn) {
@@ -700,6 +920,7 @@ impl Func {
         self.r#out.push(w(to));
     }
 
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     fn append_inst(inout self, b: u32, i: u32) {
         let mut row = self.inst(w(i));
         let mut br = self.blk(w(b));
@@ -721,6 +942,7 @@ impl Func {
     // `clone_inst(i)` with its values (`inst_values` order: arguments, then
     // each destination's arguments) replaced by `vals`, at the bottom of
     // `b`. Returns the new instruction.
+    // @verify ensures self.insts.len() == old(self.insts.len()) + 1
     pub fn clone_at_bottom(inout self, b: u32, i: u32, in vals: ChunkSeq[u32]) -> u32 {
         let src = self.inst(w(i));
         let new = n32(self.insts.len());
@@ -768,6 +990,7 @@ impl Func {
     // `ty` is the type the builder takes, if any; `dests` are rows of
     // (block, n, args...) in `dws`. Returns the new instruction; its
     // results are `result(i, k)`.
+    // @verify ensures self.insts.len() == old(self.insts.len()) + 1
     pub fn ins(
         inout self,
         b: u32,
@@ -843,7 +1066,8 @@ impl Func {
             rn = 1;
         } else if op == OP_SELECT {
             // The builder's controlling type is the first selected value's.
-            self.result_of(new, 0, self.value_type(u32_at(in a, 1)));
+            let selected_ty = self.value_type(u32_at(in a, 1));
+            self.result_of(new, 0, selected_ty);
             rn = 1;
         } else if op == OP_SWIDEN_LOW || op == OP_SWIDEN_HIGH {
             let t = if a0t == TY_I8X16 {
@@ -886,6 +1110,7 @@ impl Func {
     // ----- the cold outliner's stub (made by `clif_words::apply`, not by an
     // edit op of its own: these only keep the tables in step) -------------
 
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     pub fn set_cold(inout self, b: u32) {
         let mut row = self.blk(w(b));
         row.cold = true;
@@ -893,6 +1118,7 @@ impl Func {
     }
 
     // `layout.remove_inst` of every instruction of `b`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     pub fn clear_block(inout self, b: u32) {
         let mut row = self.blk(w(b));
         let mut i = row.first;
@@ -914,6 +1140,7 @@ impl Func {
     }
 
     // `layout.remove_block(b)`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     pub fn remove_block(inout self, b: u32) {
         let mut row = self.blk(w(b));
         if row.prev == NONE {
@@ -938,6 +1165,7 @@ impl Func {
 
     // `make_inst` + `make_inst_results` + `layout.append_inst` of an
     // instruction with no destinations.
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     fn stub_inst(
         inout self,
         b: u32,
@@ -969,6 +1197,7 @@ impl Func {
     }
 
     // `stack_addr ptr, slot`: its value.
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     pub fn stub_stack_addr(inout self, b: u32, slot: u32) -> u32 {
         let none = ChunkSeq::new[u32]();
         let mut tys = ChunkSeq::new[u64]();
@@ -979,6 +1208,7 @@ impl Func {
 
     // The call of the helper; it returns the signature's returns when
     // `returns`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     pub fn stub_call(inout self, b: u32, in a: ChunkSeq[u32], returns: bool) -> u32 {
         let mut tys = ChunkSeq::new[u64]();
         if returns {
@@ -987,6 +1217,7 @@ impl Func {
         self.stub_inst(b, OP_CALL, F_CALL | F_SIDE_EFFECTS, 0, in a, in tys)
     }
 
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     pub fn stub_return(inout self, b: u32, call: u32) {
         let mut a = ChunkSeq::new[u32]();
         for k in 0..self.nresults(call) {
@@ -996,6 +1227,7 @@ impl Func {
         let i = self.stub_inst(b, OP_RETURN, F_TERMINATOR | F_RETURN, 0, in a, in none);
     }
 
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     pub fn stub_trap(inout self, b: u32, code: u64) {
         let a = ChunkSeq::new[u32]();
         let none = ChunkSeq::new[u64]();
@@ -1009,12 +1241,14 @@ impl Func {
         );
     }
 
+    // @verify ensures self.results.len() == old(self.results.len()) + 1
     fn result_of(inout self, i: u32, k: u32, ty: u64) {
         let v = self.new_value(V_RESULT, i, k, ty);
         self.results.push(v);
     }
 
     // `layout.remove_inst(i)`, written as `E_REMOVE_INST`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 2
     pub fn remove_inst(inout self, i: u32) {
         self.unlink_inst(i);
         self.r#out.push(E_REMOVE_INST);
@@ -1022,6 +1256,7 @@ impl Func {
     }
 
     // `i` out of the layout, in the tables only.
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     fn unlink_inst(inout self, i: u32) {
         let mut x = self.inst(w(i));
         if x.block != NONE {
@@ -1050,6 +1285,7 @@ impl Func {
 
     // `layout.remove_block(b)` of an emptied block, written as
     // `E_REMOVE_BLOCK`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 2
     pub fn remove_block_edit(inout self, b: u32) {
         self.remove_block(b);
         self.r#out.push(E_REMOVE_BLOCK);
@@ -1057,6 +1293,7 @@ impl Func {
     }
 
     // `dfg.replace(i).jump(to, args)`, written as `E_JUMP`.
+    // @verify ensures self.results.len() == old(self.results.len())
     pub fn replace_jump(inout self, i: u32, to: u32, in args: ChunkSeq[u32]) {
         let mut x = self.inst(w(i));
         x.op = OP_JUMP;
@@ -1084,6 +1321,7 @@ impl Func {
 
     // `dfg.replace(i).f64const(bits)` (or `f32const` for `TY_F32`), written
     // as `E_FCONST`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 4
     pub fn replace_fconst(inout self, i: u32, ty: u64, bits: u64) {
         let mut x = self.inst(w(i));
         x.op = if ty == TY_F32 {
@@ -1105,6 +1343,7 @@ impl Func {
     }
 
     // The fixed arguments of `i` replaced by `vals`, written as `E_ARGS`.
+    // @verify ensures self.results.len() == old(self.results.len())
     pub fn set_args(inout self, i: u32, in vals: ChunkSeq[u32]) {
         let mut x = self.inst(w(i));
         x.a0 = n32(self.args.len());
@@ -1119,10 +1358,13 @@ impl Func {
         }
     }
 
+    // @verify ensures result == self.slots.len()
     pub fn nslots(in self) -> u64 {
         self.slots.len()
     }
 
+    // @verify ensures result == if s < self.slots.len() { self.slots[s] }
+    // @verify     else { Slot { kind: 1, size: 0, align_shift: 0 } }
     pub fn slot(in self, s: u64) -> Slot {
         match self.slots.try_get(s) {
             Option::Some(x) => x,
@@ -1131,6 +1373,7 @@ impl Func {
     }
 
     // A sized slot's size, written as `E_SLOT_SIZE`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 3
     pub fn set_slot_size(inout self, s: u64, size: u64) {
         let mut x = self.slot(s);
         x.size = size;
@@ -1142,6 +1385,7 @@ impl Func {
 
     // `dfg.remove_block_param(p)`: the later parameters of its block move
     // down one. Written as `E_REMOVE_PARAM`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 2
     pub fn remove_param(inout self, p: u32) {
         let x = self.val(w(p));
         let b = x.a;
@@ -1167,6 +1411,7 @@ impl Func {
     }
 
     // `dfg.change_to_alias(dest, src)`, written as `E_ALIAS`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 3
     pub fn alias(inout self, dest: u32, src: u32) {
         let to = self.resolve(src);
         let mut x = self.val(w(dest));
@@ -1181,6 +1426,7 @@ impl Func {
 
     // `layout.remove_inst(i)` then `layout.append_inst(i, b)`, written as
     // `E_MOVE_INST`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 3
     pub fn move_to_bottom(inout self, i: u32, b: u32) {
         self.unlink_inst(i);
         self.append_inst(b, i);
@@ -1191,6 +1437,7 @@ impl Func {
 
     // Argument `a` of destination `k` of `i` removed, written as
     // `E_REMOVE_DEST_ARG`.
+    // @verify ensures self.results.len() == old(self.results.len())
     pub fn remove_dest_arg(inout self, i: u32, k: u64, a: u64) {
         let row = self.inst(w(i));
         if k >= w(row.dn) {
@@ -1215,6 +1462,7 @@ impl Func {
     }
 
     // `i` put back in the layout just before `before`, in the tables only.
+    // @verify ensures self.r#out.len() == old(self.r#out.len())
     fn place_before(inout self, i: u32, before: u32) {
         let mut at = self.inst(w(before));
         let mut row = self.inst(w(i));
@@ -1237,6 +1485,7 @@ impl Func {
 
     // [`ins`] just before the instruction `before` (a cursor `at_inst`),
     // written as `E_INS_BEFORE` with `before` in place of the block.
+    // @verify ensures self.blks.len() == old(self.blks.len())
     pub fn ins_before(
         inout self,
         before: u32,
@@ -1254,8 +1503,8 @@ impl Func {
         let new = self.ins(b, op, ty, cond, imm, off, mem, in a, in dws);
         self.unlink_inst(new);
         self.place_before(new, before);
-        set_u64(inout self.r#out, at, E_INS_BEFORE);
-        set_u64(inout self.r#out, inc(at), w(before));
+        let tag_set = self.r#out.try_set(at, E_INS_BEFORE);
+        let anchor_set = self.r#out.try_set(inc(at), w(before));
         new
     }
 
@@ -1263,6 +1512,7 @@ impl Func {
 
     // `v` appended to the arguments of destination `k` of `i`, written as
     // `E_APPEND_DEST_ARG`.
+    // @verify ensures self.results.len() == old(self.results.len())
     pub fn append_dest_arg(inout self, i: u32, k: u64, v: u32) {
         let row = self.inst(w(i));
         if k >= w(row.dn) {
@@ -1286,12 +1536,14 @@ impl Func {
     }
 
     // A new destination row for `to` with `args`.
+    // @verify ensures self.dests.len() == old(self.dests.len()) + 1
     fn push_dest(inout self, to: u32, in args: ChunkSeq[u32]) {
         let a0 = n32(self.args.len());
         self.args.extend(in args.as_slice());
         self.dests.push(Dst { block: to, a0: a0, an: n32(args.len()) });
     }
 
+    // @verify ensures self.r#out.len() >= old(self.r#out.len()) + 1
     fn put_values(inout self, in vals: ChunkSeq[u32]) {
         self.r#out.push(vals.len());
         for k in 0..vals.len() {
@@ -1301,6 +1553,7 @@ impl Func {
 
     // Destination `k` of `i` becomes `to` with `args`
     // (`dfg.block_call`), written as `E_SET_DEST`.
+    // @verify ensures self.results.len() == old(self.results.len())
     pub fn set_dest(inout self, i: u32, k: u64, to: u32, in args: ChunkSeq[u32]) {
         let row = self.inst(w(i));
         if k >= w(row.dn) {
@@ -1318,6 +1571,7 @@ impl Func {
     }
 
     // `dfg.replace(i).brif(cond, t, ta, e, ea)`, written as `E_BRIF`.
+    // @verify ensures self.results.len() == old(self.results.len())
     pub fn replace_brif(
         inout self,
         i: u32,
@@ -1352,6 +1606,7 @@ impl Func {
     }
 
     // `dfg.detach_inst_results(i)`, written as `E_DETACH_RESULTS`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 2
     pub fn detach_results(inout self, i: u32) {
         let mut x = self.inst(w(i));
         x.rn = 0;
@@ -1362,6 +1617,7 @@ impl Func {
 
     // `dfg.replace(i).iconst(ty, imm)`: its result stays. Written as
     // `E_ICONST`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 4
     pub fn replace_iconst(inout self, i: u32, ty: u64, imm: u64) {
         let mut x = self.inst(w(i));
         x.op = OP_ICONST;
@@ -1382,6 +1638,7 @@ impl Func {
     // `dfg.replace(i)` as the one-argument immediate opcode `op`
     // (`iadd_imm` and the like): its result stays. Written as
     // `E_REPLACE_IMM`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 5
     pub fn replace_imm(inout self, i: u32, op: u64, arg: u32, imm: u64) {
         let mut x = self.inst(w(i));
         x.op = op;
@@ -1404,6 +1661,7 @@ impl Func {
 
     // `dfg.replace(i).icmp_imm(cond, arg, imm)`, written as
     // `E_REPLACE_ICMP_IMM`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 5
     pub fn replace_icmp_imm(inout self, i: u32, cond: u64, arg: u32, imm: u64) {
         let mut x = self.inst(w(i));
         x.op = OP_ICMP_IMM;
@@ -1426,6 +1684,7 @@ impl Func {
 
     // The address (argument `at`: 0 for a load, 1 for a store) and offset
     // of a memory access, written as `E_MEM_ADDR`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 4
     pub fn set_mem_addr(inout self, i: u32, at: u64, addr: u32, off: u64) {
         let mut x = self.inst(w(i));
         let mut vals = ChunkSeq::new[u32]();
@@ -1445,6 +1704,7 @@ impl Func {
 
     // `dfg.insts[i] = Unary { op, arg }`: its results stay. Written as
     // `E_SET_UNARY`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 4
     pub fn set_unary(inout self, i: u32, op: u64, arg: u32) {
         let mut x = self.inst(w(i));
         x.op = op;
@@ -1466,6 +1726,7 @@ impl Func {
 
     // `dfg.insts[i] = Binary { op, [a, b] }` (`dfg.replace(i)` as `band`
     // and the like): its results stay. Written as `E_SET_BINARY`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 5
     pub fn set_binary(inout self, i: u32, op: u64, a: u32, b: u32) {
         let mut x = self.inst(w(i));
         x.op = op;
@@ -1489,6 +1750,7 @@ impl Func {
 
     // `create_sized_stack_slot` of an explicit slot: its number. Written
     // as `E_NEW_SLOT`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 4
     pub fn new_slot(inout self, size: u64, align_shift: u64) -> u64 {
         let s = self.slots.len();
         self.slots.push(Slot { kind: S_EXPLICIT, size: size, align_shift: align_shift });
@@ -1502,6 +1764,7 @@ impl Func {
     // A zero of `ty` just before `before` (`vconst` for a vector,
     // `f32const`, `f64const`, else `iconst`): its value. Written as
     // `E_ZERO_BEFORE`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 4
     pub fn zero_before(inout self, before: u32, ty: u64) -> u32 {
         let op = if is_vector_type(ty) {
             OP_VCONST
@@ -1534,6 +1797,7 @@ impl Func {
 
     // `dfg.replace(i).bitcast(ty, mem, arg)`: its result stays. Written as
     // `E_REPLACE_BITCAST`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 5
     pub fn replace_bitcast(inout self, i: u32, ty: u64, mem: u64, arg: u32) {
         let mut x = self.inst(w(i));
         x.op = OP_BITCAST;
@@ -1556,6 +1820,7 @@ impl Func {
 
     // `dfg.replace(i).store(mem, value, addr, off)`, written as
     // `E_REPLACE_STORE`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 6
     pub fn replace_store(inout self, i: u32, mem: u64, value: u32, addr: u32, off: u64) {
         let mut x = self.inst(w(i));
         x.op = OP_STORE;
@@ -1579,6 +1844,7 @@ impl Func {
 
     // `layout.remove_inst(i)` then `layout.insert_inst(i, before)`,
     // written as `E_MOVE_BEFORE`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 3
     pub fn move_before(inout self, i: u32, before: u32) {
         self.unlink_inst(i);
         self.place_before(i, before);
@@ -1589,6 +1855,7 @@ impl Func {
 
     // A load's flags become `MemFlags::trusted()` with its alias region
     // kept, written as `E_TRUST_LOAD`.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 2
     pub fn trust_load(inout self, i: u32) {
         let mut x = self.inst(w(i));
         x.mem = M_NOTRAP | M_ALIGNED | (x.mem & M_REGION_MASK);
@@ -1602,6 +1869,11 @@ impl Func {
     // at exact capacity. Rows are rebuilt field by field so that nothing
     // points at the old copy, which lets a caller copy into a heap hole and
     // reset away the edits' dead rows (#5054).
+    // @verify ensures result.simd == self.simd
+    // @verify ensures result.no_outline == self.no_outline
+    // @verify ensures result.ptr_ty == self.ptr_ty
+    // @verify ensures result.lfirst == self.lfirst
+    // @verify ensures result.llast == self.llast
     pub fn compacted(in self) -> Func {
         let nv = self.vals.len();
         let ni = self.insts.len();
@@ -1690,11 +1962,13 @@ impl Func {
         }
     }
 
+    // @verify ensures result == self.r#out.len()
     pub fn edit_word_count(in self) -> u64 {
         self.r#out.len()
     }
 
     // The edit script, ended.
+    // @verify ensures self.r#out.len() == old(self.r#out.len()) + 1
     pub fn script(inout self) -> ChunkSeq[u64] {
         self.r#out.push(E_END);
         let mut o = ChunkSeq::with_capacity[u64](self.r#out.len());
@@ -1704,6 +1978,7 @@ impl Func {
 }
 
 // A 128-bit vector type of the codes.
+// @verify ensures result == (10 <= ty && ty <= 15)
 fn is_vector_type(ty: u64) -> bool {
     ty == TY_I8X16
         || ty == TY_I16X8
@@ -1714,6 +1989,7 @@ fn is_vector_type(ty: u64) -> bool {
 }
 
 // Opcodes the builder makes with no result.
+// @verify ensures result == (op == 25 || (33 <= op && op <= 35))
 fn is_sink(op: u64) -> bool {
     op == OP_STORE || op == OP_BRIF || op == OP_JUMP || op == OP_BR_TABLE
 }

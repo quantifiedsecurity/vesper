@@ -499,6 +499,7 @@ fn checked_arithmetic_overflow(
     let kind = overflow_kind(world, instruction, failure)?;
     match &instruction.op {
         Op::Binary(op, ..) if matches!(op.as_str(), "+" | "-" | "*") => Some(kind),
+        Op::Binary(op, ..) if crate::numeric::is_shift(op) => Some(kind),
         Op::Unary(op, _) if op == "-" && kind.signed() => Some(kind),
         _ => None,
     }
@@ -1164,6 +1165,13 @@ impl Emitter<'_> {
                 Op::Unary(_, operand) => {
                     nodes::in_range("neg", kind, value(*operand)?, Term::Tuple(vec![]))
                 }
+                Op::Binary(op, _, b) if crate::numeric::is_shift(op) => {
+                    Some(nodes::shift_count_in_range(
+                        Some(kind),
+                        self.f.values.get(b).and_then(IntegerKind::from_type),
+                        value(*b)?,
+                    )?)
+                }
                 Op::Binary(op, a, b) => nodes::in_range(op, kind, value(*a)?, value(*b)?),
                 _ => None,
             }
@@ -1332,7 +1340,21 @@ impl Emitter<'_> {
             },
             Op::Binary(op, a, b) => {
                 let op = crate::numeric::wrapping_intrinsic(op).unwrap_or(op);
-                if let Some(op) = match op {
+                if let Some(direction) = crate::numeric::wrapping_shift(op)
+                    .or_else(|| crate::numeric::is_shift(op).then_some(op))
+                {
+                    let kind = self
+                        .f
+                        .values
+                        .get(a)
+                        .and_then(crate::numeric::IntegerKind::from_type);
+                    let count_kind = self
+                        .f
+                        .values
+                        .get(b)
+                        .and_then(crate::numeric::IntegerKind::from_type);
+                    nodes::shift_term(direction, kind, count_kind, value(*a)?, value(*b)?)?
+                } else if let Some(op) = match op {
                     "<" => Some(syntax::BinaryOp::Lt),
                     "<=" => Some(syntax::BinaryOp::Le),
                     ">" => Some(syntax::BinaryOp::Gt),

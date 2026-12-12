@@ -144,9 +144,8 @@ def apply (c : Census) (t : Trans) : Option Census :=
     let c1 := c.set t.src (c.get t.src - 1)
     some (c1.set t.dst (c1.get t.dst + 1))
 
-def run (c : Census) : List Trans → Option Census
-  | [] => some c
-  | t :: ts => (apply c t).bind (fun c' => run c' ts)
+def run (c : Census) (transitions : List Trans) : Option Census :=
+  transitions.foldlM apply c
 
 theorem total_set (c : Census) (l : Loc) (n : Nat) :
     (c.set l n).total + c.get l = c.total + n := by
@@ -173,11 +172,12 @@ theorem run_preserves_total (ts : List Trans) :
   induction ts with
   | nil =>
     intro c c' h
-    simp only [run, Option.some.injEq] at h
+    change some c = some c' at h
+    injection h with h
     rw [h]
   | cons t ts ih =>
     intro c c' h
-    simp only [run] at h
+    change (apply c t).bind (fun next => run next ts) = some c' at h
     cases ha : apply c t with
     | none => rw [ha] at h; contradiction
     | some c1 =>

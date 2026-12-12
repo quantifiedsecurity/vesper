@@ -1,0 +1,80 @@
+"""Build fresh Lean models and audit every logical declaration, including unlisted ones."""
+
+load("./lib/process.axl", "capture", "command", "root_path", "scratch_dir")
+load("./logos-sweep.axl", "compile_model_sources")
+
+_BUILD_JOBS = 2
+_AUDIT_MARKER = "checked "
+_MODULE_MARKER = "module "
+
+def _audit_models(ctx: TaskContext) -> int:
+    repository = ctx.std.env.aspect_root_dir()
+    helper = repository + "/tools/proof-audit"
+    lean = ctx.std.env.var("VESPER_LEAN") or ctx.std.process.which("lean")
+    if not lean:
+        ctx.std.process.exit(1, "Cannot find Lean")
+    expected = ctx.std.fs.read_to_string(repository + "/lean-toolchain").strip().rpartition(":v")[2]
+    version = capture(ctx, lean, ["--version"], repository).strip()
+    if not expected or "version " + expected + "," not in version:
+        ctx.std.process.exit(1, "Expected Lean " + expected + ", got " + version)
+    ctx.std.io.stdout.write(version + "\n")
+    compiler = ctx.std.env.var("VESPER_BIN")
+    if not compiler:
+        ctx.std.process.exit(1, "Set VESPER_BIN to the compiler for fresh Lean extractions")
+    compiler = root_path(ctx.std.env.current_dir(), compiler)
+    work = scratch_dir(ctx, "vesper-model-audit-")
+    order = compile_model_sources(ctx, repository, lean, work, compiler, _BUILD_JOBS)
+    if not order:
+        ctx.std.process.exit(1, "Empty model inventory")
+    # Keep trusted helper modules outside the artifact search path. ModelAudit
+    # invokes the same replay as proof-audit, then traverses every dependency.
+    build = command(ctx, lean, ["-j1", "-o", work + "/Audit.olean", "Audit.lean"], helper, {"LEAN_PATH": work}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if not build.status.success or "PANIC" in build.stdout + build.stderr:
+        ctx.std.process.exit(1, "Audit helper compilation failed\n" + build.stdout + build.stderr)
+    report = ctx.std.env.var("VESPER_AUDIT_REPORT")
+    records = []
+    failures = []
+    # Audit each root independently. Overlapping imports count only when the
+    # helper has reported their exact artifact module after successful replay.
+    covered = {}
+    for name in reversed(order):
+        if name in covered:
+            continue
+        env = {"LEAN_PATH": work, "VESPER_ARTIFACT_ROOT": work + "/olean", "VESPER_AUDIT_MODULE": name}
+        if report:
+            env["VESPER_AUDIT_REPORT"] = report
+        result = command(ctx, lean, ["-j1", "ModelAudit.lean"], helper, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if not result.status.success or "PANIC" in result.stdout + result.stderr or not result.stdout.startswith(_AUDIT_MARKER + name + ":"):
+            ctx.std.io.stderr.write("Audit failed for %s\n%s%s\n" % (name, result.stdout, result.stderr))
+            failures.append(name)
+        else:
+            lines = result.stdout.splitlines()
+            names = [line[len(_MODULE_MARKER):] for line in lines if line.startswith(_MODULE_MARKER)]
+            if name not in names:
+                ctx.std.process.exit(1, "Audit did not replay " + name)
+            if report:
+                row = json.decode(lines[-1])
+                if row["root"] != name or sorted(row["modules"]) != sorted(names):
+                    ctx.std.process.exit(1, "Incorrect audit report for " + name)
+                if sorted(row["theorem_axioms"].keys()) != sorted(row["theorems"]):
+                    ctx.std.process.exit(1, "Incomplete theorem axiom inventory for " + name)
+                records.append(lines[-1])
+            for item in names:
+                covered[item] = True
+            ctx.std.io.stdout.write(lines[0] + "\n")
+    if failures:
+        ctx.std.process.exit(1, "Failed artifact audits: " + ", ".join(failures))
+    missing = [name for name in order if name not in covered]
+    if missing:
+        ctx.std.process.exit(1, "Missing module audits: " + ", ".join(missing))
+    if report:
+        ctx.std.fs.write(root_path(ctx.std.env.current_dir(), report), "\n".join(records) + "\n")
+    ctx.std.io.stdout.write("Kernel replay and standard axiom checks passed for %d modules\n" % len(order))
+    return 0
+
+model_audit = task(
+    kind = "lean",
+    group = ["ci"],
+    summary = "Compile and independently audit the complete Lean model tree and VESPER_BIN extractions",
+    implementation = _audit_models,
+)

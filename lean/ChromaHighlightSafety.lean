@@ -42,21 +42,21 @@ theorem chroma_wcag_aaa_gate_sound
 
 /-- `Contiguous c spans e`: the spans start at `c`, each starts where the
 previous one ended, none runs backwards, and the last ends at `e`. -/
-def Contiguous : Nat → List (Nat × Nat) → Nat → Prop
+noncomputable def Contiguous : Nat → List (Nat × Nat) → Nat → Prop
   | c, [], e => c = e
   | c, (s, t) :: rest, e => s = c ∧ s ≤ t ∧ Contiguous t rest e
 
 /-- The model of `verify_lossless_spans`, started at cursor `c`. -/
-def verify : Nat → List (Nat × Nat) → Nat → Bool
+noncomputable def verify : Nat → List (Nat × Nat) → Nat → Bool
   | c, [], n => c == n
   | c, (s, t) :: rest, n => s == c && decide (s ≤ t) && verify t rest n
 
-def totalLen : List (Nat × Nat) → Nat
+noncomputable def totalLen : List (Nat × Nat) → Nat
   | [] => 0
   | (s, t) :: rest => (t - s) + totalLen rest
 
 /-- Concatenation of the slices `src[s..t]`. -/
-def slices (src : List α) : List (Nat × Nat) → List α
+noncomputable def slices (src : List α) : List (Nat × Nat) → List α
   | [] => []
   | (s, t) :: rest => (src.drop s).take (t - s) ++ slices src rest
 

@@ -1,0 +1,232 @@
+// A pure Boolean validator rejects its entire first guard before running
+// the remaining code. Check the exact same input expression in the contract
+// and the executable, including receiver names and all call arguments.
+// The proof treats the suffix result as an arbitrary Boolean.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use @vesper/check-lower-input::lowered_option_source;
+use @vesper/coma::contract::{check_with_receipts, INVALID, UNKNOWN, VERIFIED};
+use @vesper/coma::recipe::{formula_new, atom, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{
+    k_lower, k_upper, k_int, k_in, k_l_paren, k_r_paren, k_comma, k_dot, k_and, k_or, k_ne, k_eq_eq,
+    k_bang, k_lt, k_le, k_gt, k_ge, k_slash, k_amp
+};
+use @vesper/front::lex::{token_end, token_sym, trivia_kind};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
+
+fn parameter(inout p: Parser, in src: Slice[u8], inout sequences: ChunkSeq[u32]) -> bool {
+    let borrowed = take_word(inout p, in src, in "in");
+    if kind(in p) != k_lower()
+        || spells(in p, in src, in "result")
+        || spells(in p, in src, in "r#result")
+    {
+        return false;
+    }
+    if borrowed {
+        sequences.push(token_sym(in p.tokens, p.pos));
+    }
+    advance(inout p);
+    if !take_word(inout p, in src, in ":") {
+        return false;
+    }
+    if borrowed {
+        return words(inout p, in src, in "ChunkSeq [")
+            && (take_word(inout p, in src, in "u64") || take_word(inout p, in src, in "i64"))
+            && take_word(inout p, in src, in "]");
+    }
+    take_word(inout p, in src, in "u64") || take_word(inout p, in src, in "bool")
+}
+
+// Admit only comparisons, read-only arguments, scalar expressions and
+// calls in an empty effect row. Exclude assignments, blocks and early exits.
+fn expression_token(k: u8) -> bool {
+    k == k_lower()
+        || k == k_upper()
+        || k == k_int()
+        || k == k_in()
+        || k == k_comma()
+        || k == k_dot()
+        || k == k_and()
+        || k == k_or()
+        || k == k_ne()
+        || k == k_eq_eq()
+        || k == k_bang()
+        || k == k_lt()
+        || k == k_le()
+        || k == k_gt()
+        || k == k_ge()
+        || k == k_slash()
+        || k == k_amp()
+}
+
+fn matching_guard(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    let first = p.pos;
+    let mut depth = 0u64;
+    loop {
+        let k = kind(in p);
+        if k == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_paren() {
+            if depth == 0 {
+                break;
+            }
+            depth = wrapping_sub(depth, 1);
+        } else if !expression_token(k) || spells(in p, in src, in "result") {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    let stop = p.pos;
+    if first == stop || !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !words(inout p, in src, in "{ if") {
+        return Option::None;
+    }
+    for i in first..stop {
+        if trivia_kind(p.tokens.kind.try_get(i)?) {
+            continue;
+        }
+        let expected = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
+        let actual = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+        if kind(in p) != p.tokens.kind.try_get(i)? || !actual.eq(in expected) {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    Option::Some(end)
+}
+
+pub fn obligation(accepts: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let guard = atom(inout f)?;
+    let suffix = atom(inout f)?;
+    let domain = assume(inout f, guard, guard)?;
+    // Observe each return through an arbitrary predicate. Under the guard,
+    // every observation of the actual result must hold of false.
+    let no = atom(inout f)?;
+    let yes = atom(inout f)?;
+    let result = branch(inout f, guard, if accepts { yes } else { no }, suffix)?;
+    let target = assume(inout f, result, no)?;
+    let goal = assume(inout f, guard, target)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        domain,
+        goal,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let public = take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let id = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+    if !all && !id.eq(in name.as_bytes()) {
+        return Option::None;
+    }
+    advance(inout p);
+    let saved_params = p.pos;
+    let params_end = p.last_end;
+    if let Option::Some(report) = self::word_validation::check(
+        inout p,
+        in src,
+        emit,
+        inout output,
+        budget,
+        inout receipts,
+        inout capture
+    ) {
+        return Option::Some(report);
+    }
+    p.pos = saved_params;
+    p.last_end = params_end;
+    let mut sequences = ChunkSeq::new[u32]();
+    if !take_word(inout p, in src, in "(") || !parameter(inout p, in src, inout sequences) {
+        return Option::None;
+    }
+    while take_word(inout p, in src, in ",") {
+        if !parameter(inout p, in src, inout sequences) {
+            return Option::None;
+        }
+    }
+    if sequences.len() == 0 || !words(inout p, in src, in ") -> bool") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result == > ! (") {
+        return Option::None;
+    }
+    // A rejected abstract guard need not be realizable. Only report a
+    // counterexample when the first disjunct has an empty-sequence witness.
+    let saved = p.pos;
+    let prior_end = p.last_end;
+    let mut empty_witness = false;
+    if kind(in p) == k_lower() {
+        for sequence in sequences {
+            if sequence == token_sym(in p.tokens, p.pos) {
+                advance(inout p);
+                empty_witness = words(inout p, in src, in ". len ( ) == 0 ||");
+                break;
+            }
+        }
+    }
+    p.pos = saved;
+    p.last_end = prior_end;
+    let end = matching_guard(inout p, in src)?;
+    if !words(inout p, in src, in "{ return") {
+        return Option::None;
+    }
+    let accepts = take_word(inout p, in src, in "true");
+    if (!accepts && !take_word(inout p, in src, in "false")) || !words(inout p, in src, in "; }") {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut decline: u64 = 0;
+    let l = lowered_option_source(in source.as_str(), inout decline)?;
+    if accepts && !empty_witness {
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        let mut ir = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout ir);
+        bind_program(inout receipts, in ir.as_slice());
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    let status = obligation(accepts, budget, inout receipts).unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

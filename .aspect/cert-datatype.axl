@@ -1,0 +1,74 @@
+"""Source declarations for datatype and tag-dispatch contract projections."""
+
+load("./bounded-stdio.axl", "utf8")
+load("./lib/process.axl", "capture")
+
+_CERT = "packages/vesper-cert/src/"
+_ARENA = _CERT + "datatype.ves"
+_ACCEPT = _CERT + "acceptance.ves"
+_THEORY = _CERT + "datatype_theory.ves"
+_RECEIPT = _CERT + "datatype_receipt.ves"
+_LIBRARY = _CERT + "lib.ves"
+
+def _read(ctx, root, path):
+    return ctx.std.fs.read_to_string(root + "/" + path)
+
+def _definition(source, header):
+    _, prefix, tail = source.partition("\n" + header + " {")
+    fields, suffix, _ = tail.partition("\n}\n")
+    if not prefix or not suffix:
+        fail("Missing datatype definition " + header)
+    return prefix + fields + suffix
+
+def _constant(source, name):
+    rows = [line for line in source.split("\n") if line.startswith("pub const " + name + ":")]
+    if len(rows) != 1:
+        fail("Missing or ambiguous datatype bound " + name)
+    return "\n" + rows[0] + "\n"
+
+def _function(ctx, root, wasmtime, inventory, path, name):
+    located = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", path, name], root)
+    start, _, end = [int(offset) for offset in located.split()]
+    return "\n" + utf8(bytes(_read(ctx, root, path))[start:end]) + "\n"
+
+def datatype_context(ctx, root, wasmtime, inventory, path, name, source):
+    # The selected declaration remains unmodified. Only the pure helper
+    # equations used by the proof need implementations. The checked suffix
+    # is independent of the return value of any opaque validator.
+    if path not in [_ARENA, _ACCEPT, _THEORY, _RECEIPT] or name in ["constructor", "head"]:
+        return ""
+    local = utf8(source)
+    theory = _read(ctx, root, _CERT + "theory.ves")
+    terms = _definition(theory, "pub struct Terms")
+    arena = _read(ctx, root, _ARENA)
+    layout = terms + _definition(arena, "pub struct Arena")
+    if path == _ACCEPT:
+        tags = "\n" + "\n".join([line for line in local.split("\n") if line.startswith("pub const ")]) + "\n"
+        if name == "check_cnf":
+            return tags + _definition(local, "pub copy enum CnfDecision")
+        if name == "check_mixed":
+            return tags + terms + _definition(_read(ctx, root, _CERT + "arith_theory.ves"), "pub struct Atoms") + _definition(_read(ctx, root, _CERT + "mixed_receipt.ves"), "pub struct Query")
+        if name == "check_integer":
+            return tags + "\n".join([line for line in local.split("\n") if line.startswith("use @vesper-std/verify::")]) + "\n"
+        return tags + layout
+    if name == "blocking_clause":
+        return _constant(_read(ctx, root, _CERT + "quantified.ves"), "LITERAL_RADIX")
+    if name in ["count", "child"]:
+        if "word_at as at" not in arena:
+            fail("Missing datatype word_at alias")
+        at = _function(ctx, root, wasmtime, inventory, _LIBRARY, "word_at")
+        return layout + at.replace("fn word_at(", "fn at(")
+    for header in ["pub copy enum Rule", "pub copy struct Step", "pub copy struct Edge", "pub enum Clash", "pub struct Proof"]:
+        layout += _definition(arena, header)
+    layout += "".join([_constant(arena, limit) for limit in ["MAX_TERMS", "MAX_FIELDS", "MAX_ATOMS"]])
+    if path == _ARENA:
+        return layout
+    datatype = _read(ctx, root, _THEORY)
+    layout += _definition(datatype, "pub struct Lemma") + _constant(datatype, "MAX_LEMMAS")
+    if path == _RECEIPT:
+        return layout + _constant(_read(ctx, root, _CERT + "lrat_binary.ves"), "MAX_BYTES")
+    layout += _definition(_read(ctx, root, _LIBRARY), "pub struct ClauseDatabase")
+    if name == "check":
+        layout += _definition(theory, "pub struct Refutation") + _definition(datatype, "pub struct Receipt")
+        layout += _function(ctx, root, wasmtime, inventory, _THEORY, "checked_clauses")
+    return layout

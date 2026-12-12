@@ -1,7 +1,7 @@
 import ChronoReplay
 
 /-!
-Stdin driver for the lineage log model (not audited; contains `partial` IO).
+Stdin driver for the lineage log model using a batch of input lines.
 
 Build and run (the Rust test `crates/vesper-chrono/tests/lean_model.rs` does this):
 
@@ -36,12 +36,8 @@ def hopOfToken (tok : String) : Option Hop :=
       | _ => none
   | _ => none
 
-def insertSorted (x : Nat) : List Nat → List Nat
-  | [] => [x]
-  | y :: ys => if x ≤ y then x :: y :: ys else y :: insertSorted x ys
-
 def render (st : St) : String :=
-  let done := st.done.foldl (fun acc x => insertSorted x acc) []
+  let done := st.done.mergeSort
   String.intercalate " " ("ok" :: done.map toString)
 
 def lineOut (line : String) : String :=
@@ -53,11 +49,9 @@ def lineOut (line : String) : String :=
     | some st => render st
     | none => "reject"
 
-partial def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  stdout.putStrLn (lineOut line.trimAsciiEnd.toString)
-  loop stdin stdout
+def loop (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
+  for line in (← stdin.lines) do
+    stdout.putStrLn (lineOut line.trimAsciiEnd.toString)
 
 end Vesper.ChronoReplay.Fixture
 

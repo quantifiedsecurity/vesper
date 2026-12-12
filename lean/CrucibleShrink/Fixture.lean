@@ -9,17 +9,15 @@ open CrucibleShrink
 def parseList (s : String) : Option (List Nat) :=
   if s.isEmpty then some [] else (s.splitOn ",").mapM String.toNat?
 
-partial def loop (stdin : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return
-  let line := line.trimAsciiEnd.toString
-  match line.splitOn ";" with
-  | [a, b] =>
-    match parseList a, parseList b with
-    | some xs, some ys => IO.println (if smallerB xs ys then "true" else "false")
-    | _, _ => IO.println "parse-error"
-  | _ => IO.println "parse-error"
-  loop stdin
+def loop (stdin : IO.FS.Stream) : IO Unit := do
+  for line in (← stdin.lines) do
+    let line := line.trimAsciiEnd.toString
+    match line.splitOn ";" with
+    | [a, b] =>
+      match parseList a, parseList b with
+      | some xs, some ys => IO.println (if smallerB xs ys then "true" else "false")
+      | _, _ => IO.println "parse-error"
+    | _ => IO.println "parse-error"
 
 def main : IO Unit := do
   IO.println s!"{modelId} | {modelClaim}"

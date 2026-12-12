@@ -171,7 +171,7 @@ def encodeBatch (cap : Nat) (d : List String) (fields : List Nat) (strs : List S
     (strs.foldl intern [], ⟨true, strs.foldl intern [], strs.map (indexIn (strs.foldl intern [])), fields⟩)
 
 /-- The encoder sees only exported data: span fields and dictionary strings. -/
-def encodeExported (cap : Nat) : List String → List (List Nat × List String) → List Msg
+noncomputable def encodeExported (cap : Nat) : List String → List (List Nat × List String) → List Msg
   | _, [] => []
   | d, (fields, strs) :: rest =>
     let r := encodeBatch cap d fields strs
@@ -180,7 +180,7 @@ def encodeExported (cap : Nat) : List String → List (List Nat × List String) 
 def exportBatch (fp : String → Nat) (batch : List Span) : List Nat × List String :=
   (batch.map Span.fields, batchStrings fp batch)
 
-def encodeStream (fp : String → Nat) (cap : Nat) (d : List String)
+noncomputable def encodeStream (fp : String → Nat) (cap : Nat) (d : List String)
     (batches : List (List Span)) : List Msg :=
   encodeExported cap d (batches.map (exportBatch fp))
 
@@ -337,15 +337,15 @@ def leafTok (fp : String → Nat) (l : Label) (s : String) : Tok :=
   | .pii .fingerprint => .tag (fp s)
 
 mutual
-def exportVal (fp : String → Nat) : Val → List Tok
+noncomputable def exportVal (fp : String → Nat) : Val → List Tok
   | .leaf l s => [leafTok fp l s]
   | .num n => [.num n]
   | .slice xs => .openSlice :: (exportVals fp xs ++ [.close])
   | .map fs => .openMap :: (exportFields fp fs ++ [.close])
-def exportVals (fp : String → Nat) : Vals → List Tok
+noncomputable def exportVals (fp : String → Nat) : Vals → List Tok
   | .nil => []
   | .cons v rest => exportVal fp v ++ exportVals fp rest
-def exportFields (fp : String → Nat) : Fields → List Tok
+noncomputable def exportFields (fp : String → Nat) : Fields → List Tok
   | .nil => []
   | .cons k v rest => .text k :: (exportVal fp v ++ exportFields fp rest)
 end
@@ -404,7 +404,7 @@ structure StructAttr where
   key : String
   value : Val
 
-def exportStructAttr (fp : String → Nat) (a : StructAttr) : String × List Tok :=
+noncomputable def exportStructAttr (fp : String → Nat) (a : StructAttr) : String × List Tok :=
   (a.key, exportVal fp a.value)
 
 def structAttrLow (fp : String → Nat) (a b : StructAttr) : Prop :=
@@ -419,16 +419,16 @@ theorem struct_attrs_noninterference (fp : String → Nat) {xs ys : List StructA
 -- Text a value may legitimately put on the wire: map keys, public leaves
 -- and the marker.
 mutual
-def valTexts : Val → List String
+noncomputable def valTexts : Val → List String
   | .leaf .pub s => [s]
   | .leaf (.pii _) _ => [marker]
   | .num _ => []
   | .slice xs => valsTexts xs
   | .map fs => fieldsTexts fs
-def valsTexts : Vals → List String
+noncomputable def valsTexts : Vals → List String
   | .nil => []
   | .cons v rest => valTexts v ++ valsTexts rest
-def fieldsTexts : Fields → List String
+noncomputable def fieldsTexts : Fields → List String
   | .nil => []
   | .cons k v rest => k :: (valTexts v ++ fieldsTexts rest)
 end

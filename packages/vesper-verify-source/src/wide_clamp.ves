@@ -1,0 +1,228 @@
+// Universal doubleword clamp rule. The wide primitive returns the exact
+// magnitude split at 2^64. ProductionWideMultiply and ProductionSignedMultiply
+// prove the high-word and low-word tests, including the signed minimum.
+// Compare the selected payload at an arbitrary bit position. Never assume
+// that a low word, its negation, or either saturation constant coincide.
+use self::boolean_contract::{Parser, Report, erase_span, kind, spells, take_word, unlocated, words};
+use self::pact_contract::symbol;
+use self::replay::Capture;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{VERIFIED, REFUTED, INVALID, UNKNOWN, check_with_receipts};
+use @vesper/coma::recipe::{assertion, assume, atom, branch, formula_new};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_eof, k_lower};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
+
+const PRODUCT: Str = "a . view ( ) * b . view ( )";
+// The checker injects the proved mul_wide prelude in both modules.
+const SIGNED_MODULE_SIZE: u64 = 4;
+const UNSIGNED_MODULE_SIZE: u64 = 2;
+
+fn specification(inout p: Parser, in src: Slice[u8], signed: bool) -> bool {
+    if !words(inout p, in src, in "ensures result . view ( ) == if")
+        || !words(inout p, in src, in PRODUCT)
+    {
+        return false;
+    }
+    if signed {
+        if !words(inout p, in src, in "< - 9223372036854775808 { - 9223372036854775808 } else if")
+            || !words(inout p, in src, in PRODUCT)
+            || !words(inout p, in src, in "> 9223372036854775807 { 9223372036854775807 } else {")
+        {
+            return false;
+        }
+    } else if !words(inout p, in src, in "> 18446744073709551615 { 18446744073709551615 } else {") {
+        return false;
+    }
+    words(inout p, in src, in PRODUCT) && take_word(inout p, in src, in "}")
+}
+
+fn sense(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if take_word(inout p, in src, in "!=") {
+        return Option::Some(true);
+    }
+    if take_word(inout p, in src, in "==") {
+        return Option::Some(false);
+    }
+    Option::None
+}
+
+fn unsigned_body(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(inout p, in src, in "{ let ( lo , hi ) = mul_wide ( a , b ) ; if hi") {
+        return Option::None;
+    }
+    let high = sense(inout p, in src)?;
+    if !words(inout p, in src, in "0 { 18446744073709551615 } else { lo } }") {
+        return Option::None;
+    }
+    Option::Some(high)
+}
+
+fn signed_body(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(inout p, in src, in "{ let negative = ( a < 0 )") {
+        return Option::None;
+    }
+    let different = sense(inout p, in src)?;
+    if !words(
+        inout p,
+        in src,
+        in "( b < 0 ) ; let ( lo , hi ) = mul_wide ( magnitude_i64 ( a ) , magnitude_i64 ( b ) ) ;"
+    )
+        || !words(
+            inout p,
+            in src,
+            in "if negative { if hi != 0 || lo > 9223372036854775808 { bound_i64 ( true ) }"
+        )
+        || !words(inout p, in src, in "else { wrapping_i64 ( wrapping_sub ( 0 , lo ) ) } } else {")
+        || !words(
+            inout p,
+            in src,
+            in "if hi != 0 || lo > 9223372036854775807 { bound_i64 ( false ) } else { wrapping_i64 ( lo ) } } }"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "fn magnitude_i64 ( x : i64 ) -> u64 { let u = wrapping_u64 ( x ) ; if x < 0 { wrapping_sub ( 0 , u ) } else { u } }"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "fn bound_i64 ( negative : bool ) -> i64 { if negative { wrapping_i64 ( 9223372036854775808 ) } else { 9223372036854775807 } }"
+        )
+    {
+        return Option::None;
+    }
+    Option::Some(different)
+}
+
+fn prove(signed: bool, sense: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let high = atom(inout f)?;
+    let low = atom(inout f)?;
+    let max = atom(inout f)?;
+    let every = assume(inout f, high, high)?;
+    let (condition, yes, no) = if signed {
+        let opposite = atom(inout f)?;
+        let min = atom(inout f)?;
+        let negated = atom(inout f)?;
+        let past_min = atom(inout f)?;
+        let past_max = atom(inout f)?;
+        let neg_low = branch(inout f, past_min, min, negated)?;
+        let pos_low = branch(inout f, past_max, max, low)?;
+        let negative = branch(inout f, high, min, neg_low)?;
+        let positive = branch(inout f, high, max, pos_low)?;
+        (opposite, negative, positive)
+    } else {
+        (high, max, low)
+    };
+    let actual = branch(
+        inout f,
+        condition,
+        if sense { yes } else { no },
+        if sense { no } else { yes }
+    )?;
+    let on_true = assume(inout f, actual, yes)?;
+    let from_true = assume(inout f, yes, actual)?;
+    let on_false = assume(inout f, actual, no)?;
+    let from_false = assume(inout f, no, actual)?;
+    let left = assertion(inout f, on_true, from_true)?;
+    let right = assertion(inout f, on_false, from_false)?;
+    let post = branch(inout f, condition, left, right)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        every,
+        post,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn")
+        || (!all && !spells(in p, in src, in name))
+        || spells(in p, in src, in "mul_wide")
+        || spells(in p, in src, in "r#mul_wide")
+    {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())?;
+    if !words(inout p, in src, in "( a :") {
+        return Option::None;
+    }
+    let signed = take_word(inout p, in src, in "i64");
+    if signed {
+        if !words(inout p, in src, in ", b : i64 ) -> i64") {
+            return Option::None;
+        }
+    } else if !words(inout p, in src, in "u64 , b : u64 ) -> u64") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !specification(inout p, in src, signed) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let polarity = if signed {
+        signed_body(inout p, in src)?
+    } else {
+        unsigned_body(inout p, in src)?
+    };
+    if kind(in p) != k_eof() {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut decline = 0u64;
+    let l = lowered_from_source(in source.as_str(), inout decline)?;
+    let count = if signed {
+        SIGNED_MODULE_SIZE
+    } else {
+        UNSIGNED_MODULE_SIZE
+    };
+    if l.program.fn_count() != count {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        let mut place = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout place);
+        bind_program(inout receipts, in place.as_slice());
+    }
+    // A polarity mismatch has the concrete witness a=b=1: the incorrect
+    // unsigned branch returns MAX and the incorrect signed branch returns -1.
+    let status = prove(signed, polarity, budget, inout receipts).unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report {
+            status: if status == REFUTED && polarity {
+                INVALID
+            } else {
+                status
+            },
+            start: start,
+            end: end
+        });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

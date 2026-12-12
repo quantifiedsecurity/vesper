@@ -334,4 +334,203 @@ theorem checkWitness_sound {q ds b} (h : checkWitness q ds b = true) : Inhabited
       List.any_eq_true, List.mem_finRange, forall_const] at ok
     exact ⟨w, ok.1.1.1.1, ok.1.1.1.2, ok.1.1.2, ok.1.2, ok.2⟩
 
+/-- Free values built from the externally supplied signatures, with field
+sorts checked in declaration order. -/
+inductive HasSort (ds : List Signature) : Nat → Value → Prop where
+  | constructor {d : Signature} {args : List Value} (declared : d ∈ ds)
+      (arity : args.length = d.fields.length)
+      (fields : ∀ i (ha : i < args.length) (hs : i < d.fields.length),
+        HasSort ds d.fields[i] args[i]) :
+      HasSort ds d.sort (.data d.symbol args)
+
+-- Expand each shared ground node to a finite constructor tree. Out-of-range
+-- indices and forward edges have a total default, excluded by the checks.
+private noncomputable def expand (w : Witness) (i : Nat) : Value :=
+  match w.ground[i]? with
+  | none => .integer 0
+  | some n => .data n.symbol (n.children.map fun j =>
+      if _h : j < i then expand w j else .integer 0)
+termination_by i
+
+private abbrev Typed (ds : List Signature) (w : Witness) :=
+  ∀ i, wellTypedGround ds w i = true
+
+private theorem typedNode {ds w} (ok : Typed ds w) (i : Nat) (hi : i < w.ground.size) :
+    ∃ d ∈ ds, signature ds w.ground[i].symbol = some d ∧
+      d.symbol = w.ground[i].symbol ∧
+      (∀ j ∈ w.ground[i].children, j < i) ∧
+      w.ground[i].children.map (sortOf ds w) = d.fields.map some := by
+  have h := ok ⟨i,hi⟩
+  unfold wellTypedGround at h
+  dsimp only at h
+  split at h <;> try contradiction
+  rename_i d sig
+  unfold signature at sig
+  have hs := List.find?_some sig
+  refine ⟨d, List.mem_of_find?_eq_some sig, sig, eq_of_beq hs, ?_⟩
+  simpa [List.all_eq_true] using h
+
+private theorem expandNode {ds w} (ok : Typed ds w) (i : Nat) (hi : i < w.ground.size) :
+    expand w i = .data w.ground[i].symbol (w.ground[i].children.map (expand w)) := by
+  obtain ⟨_, _, _, _, prev, _⟩ := typedNode ok i hi
+  rw [expand, Array.getElem?_eq_getElem hi]
+  apply congrArg (Value.data w.ground[i].symbol)
+  exact List.map_congr_left fun j hj => dite_eq_left (prev j hj)
+
+private theorem sortedValue {ds w} (ok : Typed ds w) {i s : Nat}
+    (found : sortOf ds w i = some s) : HasSort ds s (expand w i) := by
+  induction i using Nat.strongRecOn generalizing s with
+  | ind i ih =>
+    have hi : i < w.ground.size := by
+      apply Classical.byContradiction; intro h
+      simp [sortOf, Array.getElem?_eq_none (Nat.le_of_not_gt h)] at found
+    obtain ⟨d, mem, sig, symbol, prev, fields⟩ := typedNode ok i hi
+    have sortEq : d.sort = s := by simpa [sortOf, hi, sig] using found
+    have arity : w.ground[i].children.length = d.fields.length := by
+      simpa using congrArg List.length fields
+    rw [expandNode ok i hi, ← symbol, ← sortEq]
+    refine .constructor mem (by simpa using arity) ?_
+    intro k hk hs
+    have hchild : k < w.ground[i].children.length := by simpa using hk
+    rw [List.getElem_map]
+    apply ih _ (prev _ (List.getElem_mem hchild))
+    have nth := congrArg (fun l => l[k]?) fields
+    simpa [List.getElem?_eq_getElem hchild, List.getElem?_eq_getElem hs] using nth
+
+-- Unique rows imply unique trees, even with sharing. Index disequality
+-- therefore suffices for negative equality literals.
+private theorem expand_injective {ds w} (ok : Typed ds w) (unique : w.ground.toList.Nodup)
+    {i j : Nat} (hi : i < w.ground.size) (hj : j < w.ground.size)
+    (same : expand w i = expand w j) : i = j := by
+  induction i using Nat.strongRecOn generalizing j with
+  | ind i ih =>
+    rw [expandNode ok i hi, expandNode ok j hj] at same
+    obtain ⟨symbol, fields⟩ := Value.data.inj same
+    obtain ⟨_, _, _, _, prev, _⟩ := typedNode ok i hi
+    obtain ⟨_, _, _, _, prev', _⟩ := typedNode ok j hj
+    have children : w.ground[i].children = w.ground[j].children := by
+      apply List.ext_getElem (by simpa using congrArg List.length fields)
+      intro k hx hy
+      have sameChild := congrArg (fun l => l[k]?) fields
+      exact ih _ (prev _ (List.getElem_mem hx)) (Nat.lt_trans (prev _ (List.getElem_mem hx)) hi)
+        (Nat.lt_trans (prev' _ (List.getElem_mem hy)) hj)
+        (by simpa [List.getElem?_eq_getElem hx, List.getElem?_eq_getElem hy] using sameChild)
+    apply (unique.getElem_inj (hi := by simpa using hi) (hj := by simpa using hj)).mp
+    rw [Array.getElem_toList, Array.getElem_toList]
+    exact (show ∀ a b : GroundNode, a.symbol = b.symbol → a.children = b.children → a = b
+      from by rintro ⟨_,_⟩ ⟨_,_⟩ rfl rfl; rfl) _ _ symbol children
+
+
+private abbrev Interpreted (q : Query) (ds : List Signature) (w : Witness) :=
+  ∀ i, interprets q ds w i = true
+
+private noncomputable def index (w : Witness) (i : Nat) : Nat := w.values[i]?.getD w.ground.size
+
+private theorem index_sorted {q ds w} (ok : Interpreted q ds w) (i : Fin q.nodes.size) :
+    sortOf ds w (index w i) = some q.nodes[i].sort := by
+  have h := ok i
+  unfold interprets at h
+  split at h <;> try contradiction
+  rename_i v found
+  simpa [index, found] using (Bool.and_eq_true_iff.mp h).1
+
+private theorem index_bound {q ds w} (ok : Interpreted q ds w) (i : Fin q.nodes.size) :
+    index w i < w.ground.size := by
+  have h := index_sorted ok i
+  apply Classical.byContradiction; intro out
+  simp [sortOf, Array.getElem?_eq_none (Nat.le_of_not_gt out)] at h
+
+-- Every uninterpreted node in a witness is nullary. Choose one occurrence
+-- of each symbol and use its value for all occurrences.
+private noncomputable def symbolValue (q : Query) (w : Witness) (symbol : Nat) : Value := by
+  classical
+  exact if h : ∃ i : Fin q.nodes.size, q.nodes[i].symbol = symbol then
+    expand w (index w h.choose)
+  else .integer 0
+
+private theorem interpretNode {q ds w} (typed : Typed ds w) (ok : Interpreted q ds w)
+    (i : Fin q.nodes.size) :
+    expand w (index w i) =
+      (if q.nodes[i].constructor then Value.data else fun s _ => symbolValue q w s)
+        q.nodes[i].symbol (q.nodes[i].children.map (expand w ∘ index w)) := by
+  have h := ok i
+  unfold interprets at h
+  split at h <;> try contradiction
+  rename_i v found
+  have valid := (Bool.and_eq_true_iff.mp h).2
+  split at valid
+  next ctor =>
+    have bound := index_bound ok i
+    have idx : index w i = v := by simp [index, found]
+    rw [idx] at bound
+    have row := eq_of_beq valid
+    rw [Array.getElem?_eq_getElem bound, Option.some.injEq] at row
+    rw [idx, expandNode typed _ bound, row, ite_eq_left ctor]
+    simp [List.map_map, index, Function.comp_def]
+  next free =>
+    have witness : ∃ j : Fin q.nodes.size, q.nodes[j].symbol = q.nodes[i].symbol := ⟨i,rfl⟩
+    have same := List.all_eq_true.mp (Bool.and_eq_true_iff.mp valid).2
+      witness.choose (List.mem_finRange _)
+    have eq : w.values[i.val]? = w.values[witness.choose.val]? := by
+      rw [witness.choose_spec] at same
+      simpa using same
+    rw [ite_eq_right free, symbolValue, dite_eq_left witness]
+    simp [index, eq]
+
+private noncomputable def asModel {q ds w} (typed : Typed ds w) (ok : Interpreted q ds w) :
+    Model (theory q) where
+  val := expand w ∘ index w
+  fnValue s _ := symbolValue q w s
+  point _ := 0
+  bits _ := false
+  interpret := by
+    intro i n entry
+    obtain ⟨node, hn, rfl⟩ := Option.map_eq_some_iff.mp entry
+    obtain ⟨hi, rfl⟩ := Array.getElem_of_getElem? hn
+    exact interpretNode typed ok ⟨i, hi⟩
+  shared := by intro i col h; contradiction
+
+
+private theorem modelsLiteral {q ds w} (typed : Typed ds w) (ok : Interpreted q ds w)
+    (unique : w.ground.toList.Nodup) (size : w.values.size = q.nodes.size)
+    {lit : Nat} (holds : holdsLiteral q w lit = true) :
+    assignment (asModel typed ok) (lit / 2 - 1) != (lit % 2 == 1) := by
+  unfold holdsLiteral at holds
+  simp only [Id.run] at holds
+  split at holds <;> try contradiction
+  split at holds <;> try contradiction
+  rename_i a atom
+  split at holds <;> try contradiction
+  rename_i x hx
+  split at holds <;> try contradiction
+  rename_i y hy
+  have l : a.left < q.nodes.size := size ▸ (Array.getElem_of_getElem? hx).choose
+  have r : a.right < q.nodes.size := size ▸ (Array.getElem_of_getElem? hy).choose
+  have iff : expand w (index w a.left) = expand w (index w a.right) ↔ x = y := by
+    have e : index w a.left = index w a.right ↔ x = y := by simp [index, hx, hy]
+    exact ⟨fun h => e.mp (expand_injective typed unique (index_bound ok ⟨_,l⟩)
+      (index_bound ok ⟨_,r⟩) h), fun h => congrArg _ (e.mpr h)⟩
+  change ((x == y) != (lit % 2 == 1)) = true at holds
+  simpa [assignment, theory, atom, asModel, iff, Bool.beq_eq_decide_eq] using holds
+
+/-- Turn the checked wire table into a model of the same free-constructor
+theory used by refutations. Every node receives a value of its declared
+sort, and each original clause holds under structural value equality. -/
+theorem InhabitedQuery.model {q ds} (h : InhabitedQuery q ds) :
+    ∃ m : Model (theory q),
+      (∀ i : Fin q.nodes.size, HasSort ds q.nodes[i].sort (m.val i)) ∧
+      ∀ c ∈ q.clauses, ∃ lit ∈ c, assignment m (lit / 2 - 1) != (lit % 2 == 1) := by
+  obtain ⟨w, size, unique, typed, ok, clauses⟩ := h
+  refine ⟨asModel typed ok, fun i => sortedValue typed (index_sorted ok i), ?_⟩
+  intro c hc
+  obtain ⟨lit, mem, holds⟩ := clauses c hc
+  exact ⟨lit, mem, modelsLiteral typed ok unique size holds⟩
+
+/-- No proof payload can refute a query with a checked ground witness. -/
+theorem checkWitness_excludes_refutation {q ds b} (h : checkWitness q ds b = true)
+    (proof : ByteArray) : check q proof = false := by
+  obtain ⟨m, _, sat⟩ := (checkWitness_sound h).model
+  exact Bool.eq_false_iff.mpr fun accepted => check_sound accepted m sat
+
+
 end Vesper.Kernel.Datatype

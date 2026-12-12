@@ -1,0 +1,435 @@
+// Necessary checks on successful bit-vector validation. Treat every helper
+// result as arbitrary. Only the same pure call on unchanged arguments can
+// discharge a guard. Any early ? below propagates None, never Some.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use self::affine_state::{Inequality, new, variable, literal, combine, contradiction_with_receipts};
+use @vesper/check-lower-input::lowered_option_source;
+use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VERIFIED};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+use @vesper/place-ir::dump_program;
+
+const GRAPH: Str = "( inputs : u64 , in left : ChunkSeq [ u64 ] , in right : ChunkSeq [ u64 ]";
+const PAIR: Str = ", in a : ChunkSeq [ u64 ] , in b : ChunkSeq [ u64 ]";
+const SOME: Str = "ensures match result { Option :: Some ( _ ) =>";
+const ELSE_NONE: Str = ", Option :: None => true , }";
+const NO_RESULT: Str = "{ return Option :: None ; }";
+const ZERO_WIRE: Str = "let zero = false_wire ( inputs , in left , in right ) ? ;";
+const VALID: Str = "valid_words ( inputs , in left , in right , in a , in b , in a )";
+const PROJECT_VALID: Str = "valid_words ( inputs , in left , in right , in numerator , in divisor , in numerator )";
+const PROJECT_ARGS: Str = ", in numerator : ChunkSeq [ u64 ] , in divisor : ChunkSeq [ u64 ]";
+const WIRE_GUARD: Str = "left . len ( ) == 0 || ( at ( in left , 0 ) ^ 1 ) != at ( in right , 0 )";
+const SUM_GUARD: Str = "a . len ( ) == 0 || a . len ( ) > MAX_WIDTH || a . len ( ) != b . len ( )";
+const TABLE: Str = "checked_table ( inputs , in left , in right , root , budget )";
+const WORD_RESULT: Str = ") -> Option [ ChunkSeq [ u64 ] ]";
+const WIRE_RESULT: Str = ") -> Option [ u64 ]";
+
+copy enum Rule {
+    ValidateWire,
+    ValidateArithmetic,
+    ValidatePredicate,
+    ValidateSum,
+    ValidatePair,
+    ValidateTable,
+    ValidateConstantTable,
+    ValidateGround,
+    ValidateDivision,
+    ValidateProjection,
+    ValidateProduct,
+    ValidateShift,
+    ValidateTrim
+}
+
+fn shape(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if !words(inout p, in src, in GRAPH) {
+        return Option::None;
+    }
+    if spells(in p, in src, in ")") {
+        if words(inout p, in src, in WIRE_RESULT) {
+            return Option::Some(Rule::ValidateWire);
+        }
+    } else if words(inout p, in src, in ",") {
+        if take_word(inout p, in src, in "root") {
+            if !words(inout p, in src, in ": u64 , budget : u64 ) -> Option [") {
+                return Option::None;
+            }
+            if words(inout p, in src, in "bool ]") {
+                return Option::Some(Rule::ValidateGround);
+            }
+            if words(inout p, in src, in "u64 ]") {
+                return Option::Some(Rule::ValidateConstantTable);
+            }
+            if words(inout p, in src, in "ChunkSeq [ u64 ] ]") {
+                return Option::Some(Rule::ValidateTable);
+            }
+        } else if take_word(inout p, in src, in "in") {
+            if take_word(inout p, in src, in "divisor")
+                && words(inout p, in src, in ": ChunkSeq [ u64 ] , symbolic : bool")
+                && words(inout p, in src, in WIRE_RESULT)
+            {
+                return Option::Some(Rule::ValidateDivision);
+            }
+            if take_word(inout p, in src, in "value")
+                && words(
+                    inout p,
+                    in src,
+                    in ": ChunkSeq [ u64 ] , in count : ChunkSeq [ u64 ] , leftward : bool , in output : ChunkSeq [ u64 ] ) -> bool"
+                )
+            {
+                return Option::Some(Rule::ValidateShift);
+            }
+        }
+    }
+    Option::None
+}
+
+fn pair_shape(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if !words(inout p, in src, in GRAPH) {
+        return Option::None;
+    }
+    let saved = p.pos;
+    let end = p.last_end;
+    if words(inout p, in src, in PROJECT_ARGS) && words(inout p, in src, in WORD_RESULT) {
+        return Option::Some(Rule::ValidateProjection);
+    }
+    p.pos = saved;
+    p.last_end = end;
+    if !words(inout p, in src, in PAIR) {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in ",") {
+        if take_word(inout p, in src, in "multiply") {
+            if words(inout p, in src, in ": bool") && words(inout p, in src, in WORD_RESULT) {
+                return Option::Some(Rule::ValidateArithmetic);
+            }
+        } else if take_word(inout p, in src, in "less") {
+            if words(inout p, in src, in ": bool") && words(inout p, in src, in WIRE_RESULT) {
+                return Option::Some(Rule::ValidatePredicate);
+            }
+        } else if take_word(inout p, in src, in "op") {
+            if words(inout p, in src, in ": u64") && words(inout p, in src, in WORD_RESULT) {
+                return Option::Some(Rule::ValidatePair);
+            }
+        } else if words(
+            inout p,
+            in src,
+            in "in trace : ChunkSeq [ u64 ] , in output : ChunkSeq [ u64 ] ) -> bool"
+        ) {
+            return Option::Some(Rule::ValidateProduct);
+        }
+    } else if words(inout p, in src, in ") -> Option [") {
+        if words(inout p, in src, in "BoundaryTest ]") {
+            return Option::Some(Rule::ValidatePair);
+        }
+        if words(inout p, in src, in "ChunkSeq [ u64 ] ]") {
+            return Option::Some(Rule::ValidateSum);
+        }
+    }
+    Option::None
+}
+
+fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    let saved = p.pos;
+    let end = p.last_end;
+    if let Option::Some(rule) = shape(inout p, in src) {
+        return Option::Some(rule);
+    }
+    p.pos = saved;
+    p.last_end = end;
+    if words(inout p, in src, in "( in word : ChunkSeq [ u64 ] , zero : u64 ) -> u64") {
+        return Option::Some(Rule::ValidateTrim);
+    }
+    p.pos = saved;
+    p.last_end = end;
+    pair_shape(inout p, in src)
+}
+
+const PRODUCT_VALID: Str = "! valid_words ( inputs , in left , in right , in a , in b , in output ) || trace . len ( ) != wrapping_mul (";
+const SHIFT_VALID: Str = "! valid_words ( inputs , in left , in right , in value , in count , in output ) || (";
+
+fn claim(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
+    if rule == Rule::ValidateTrim {
+        return words(inout p, in src, in "ensures result <= word . len ( )");
+    }
+    if rule == Rule::ValidateProduct || rule == Rule::ValidateShift {
+        if !words(inout p, in src, in "ensures result == > ! (") {
+            return false;
+        }
+        if rule == Rule::ValidateProduct {
+            return words(inout p, in src, in PRODUCT_VALID)
+                && words(inout p, in src, in "a . len ( ) , a . len ( ) ) )");
+        }
+        return words(inout p, in src, in SHIFT_VALID)
+            && words(
+                inout p,
+                in src,
+                in "value . len ( ) & wrapping_sub ( value . len ( ) , 1 ) ) != 0 )"
+            );
+    }
+    if !words(inout p, in src, in SOME) {
+        return false;
+    }
+    let ok = match rule {
+        Rule::ValidateWire =>
+            words(inout p, in src, in "! (")
+                && words(inout p, in src, in WIRE_GUARD)
+                && take_word(inout p, in src, in ")"),
+        Rule::ValidateSum =>
+            words(inout p, in src, in "! (")
+                && words(inout p, in src, in SUM_GUARD)
+                && take_word(inout p, in src, in ")"),
+        Rule::ValidateDivision => words(inout p, in src, in "! ( divisor . len ( ) > MAX_WIDTH )"),
+        Rule::ValidateGround =>
+            words(
+                inout p,
+                in src,
+                in "! ( inputs > MAX_INPUTS || left . len ( ) > MAX_GATES || left . len ( ) > budget || left . len ( ) != right . len ( ) )"
+            ),
+        Rule::ValidateProjection => words(inout p, in src, in PROJECT_VALID),
+        Rule::ValidateTable => table_claim(inout p, in src),
+        Rule::ValidateConstantTable => table_claim(inout p, in src),
+        _ => words(inout p, in src, in VALID),
+    };
+    ok && words(inout p, in src, in ELSE_NONE)
+}
+fn table_claim(inout p: Parser, in src: Slice[u8]) -> bool {
+    take_word(inout p, in src, in "match")
+        && words(inout p, in src, in TABLE)
+        && words(inout p, in src, in "{ Option :: Some ( _ ) => true , Option :: None => false , }")
+}
+
+fn pair_prefix(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
+    if rule != Rule::ValidatePair
+        && !(rule == Rule::ValidatePredicate && spells(in p, in src, in "if"))
+    {
+        if !words(inout p, in src, in ZERO_WIRE)
+            || !words(
+                inout p,
+                in src,
+                in "let x = word_from_literals ( in a , zero ) ? ; let y = word_from_literals ( in b , zero ) ? ;"
+            )
+        {
+            return false;
+        }
+        if rule == Rule::ValidateArithmetic
+            && !words(
+                inout p,
+                in src,
+                in "let mut value = if multiply { wrapping_mul ( x , y ) } else { wrapping_add ( x , y ) } ;"
+            )
+        {
+            return false;
+        }
+    }
+    words(inout p, in src, in "if !")
+        && words(inout p, in src, in VALID)
+        && words(inout p, in src, in NO_RESULT)
+}
+
+// For a direct forwarding call, substitute all five arguments and look at
+// the guard of the actual helper declaration in the same typed unit. The
+// selector is immaterial because the check precedes the first use of it.
+fn projection(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "power_two_projection ( inputs , in left , in right , in numerator , in divisor ,"
+    )
+        && (take_word(inout p, in src, in "true") || take_word(inout p, in src, in "false"))
+        && words(inout p, in src, in ") } fn power_two_projection")
+        && words(inout p, in src, in GRAPH)
+        && words(inout p, in src, in PROJECT_ARGS)
+        && words(inout p, in src, in ", remainder : bool")
+        && words(inout p, in src, in WORD_RESULT)
+        && words(inout p, in src, in "{ if !")
+        && words(inout p, in src, in PROJECT_VALID)
+        && words(inout p, in src, in NO_RESULT)
+}
+
+fn transitions(inout p: Parser, in src: Slice[u8], rule: Rule) -> Option[bool] {
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    // The empty graph concretely witnesses the bad Some return without
+    // evaluating the second disjunct or any helper.
+    if rule == Rule::ValidateWire {
+        if !take_word(inout p, in src, in "if")
+            || !words(inout p, in src, in WIRE_GUARD)
+            || !words(inout p, in src, in "{ return Option ::")
+        {
+            return Option::None;
+        }
+        let accepts = take_word(inout p, in src, in "Some");
+        if (accepts && !words(inout p, in src, in "( 0 )"))
+            || (!accepts && !take_word(inout p, in src, in "None"))
+            || !words(inout p, in src, in "; }")
+        {
+            return Option::None;
+        }
+        return Option::Some(accepts);
+    }
+    let valid = match rule {
+        Rule::ValidateProjection => projection(inout p, in src),
+        Rule::ValidateTrim =>
+            words(
+                inout p,
+                in src,
+                in "let mut width = word . len ( ) ; while width != 0 && word . try_get ( wrapping_sub ( width , 1 ) ) == Option :: Some ( zero ) { width = wrapping_sub ( width , 1 ) ; } width }"
+            ),
+        Rule::ValidateProduct =>
+            words(inout p, in src, in "let width = a . len ( ) ; if")
+                && words(inout p, in src, in PRODUCT_VALID)
+                && words(inout p, in src, in "width , width ) { return false ; }"),
+        Rule::ValidateShift =>
+            words(inout p, in src, in "let width = value . len ( ) ; if")
+                && words(inout p, in src, in SHIFT_VALID)
+                && words(
+                    inout p,
+                    in src,
+                    in "width & wrapping_sub ( width , 1 ) ) != 0 { return false ; }"
+                ),
+        Rule::ValidateGround =>
+            words(
+                inout p,
+                in src,
+                in "let gates = left . len ( ) ; if inputs > MAX_INPUTS || gates > MAX_GATES || gates > budget || gates != right . len ( )"
+            )
+                && words(inout p, in src, in NO_RESULT),
+        Rule::ValidateDivision =>
+            words(inout p, in src, in "if divisor . len ( ) > MAX_WIDTH")
+                && words(inout p, in src, in NO_RESULT),
+        Rule::ValidateSum =>
+            words(inout p, in src, in ZERO_WIRE)
+                && words(
+                    inout p,
+                    in src,
+                    in "let mut a_zero = true ; let mut b_zero = true ; let mut same = true ; if"
+                )
+                && words(inout p, in src, in SUM_GUARD)
+                && words(inout p, in src, in NO_RESULT),
+        Rule::ValidateTable => table_prefix(inout p, in src),
+        Rule::ValidateConstantTable =>
+            words(inout p, in src, in ZERO_WIRE) && table_prefix(inout p, in src),
+        _ => pair_prefix(inout p, in src, rule),
+    };
+    if valid {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+fn table_prefix(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "let ( support , blocks ) =")
+        && words(inout p, in src, in TABLE)
+        && words(inout p, in src, in "? ;")
+}
+
+// The initial width is the length itself. On each taken step, establish
+// that subtraction is exact in u64 and preserves the upper bound. The
+// second conjunct of the loop test can only remove steps.
+const LENGTH: u64 = 0;
+const WIDTH: u64 = 1;
+const COLUMNS: u64 = 2;
+fn bound(in clause: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut a = new(COLUMNS);
+    let len = variable(inout a, LENGTH)?;
+    let width = variable(inout a, WIDTH)?;
+    let zero = literal(inout a, 0);
+    let one = literal(inout a, 1);
+    let next = combine(inout a, width, one, true)?;
+    let mut pre = ChunkSeq::new[Inequality]();
+    let path = ChunkSeq::new[Inequality]();
+    pre.push(Inequality { lhs: zero, rhs: width, strict: true });
+    pre.push(Inequality { lhs: width, rhs: len, strict: false });
+    if contradiction_with_receipts(
+        in a,
+        in pre,
+        in path,
+        Option::None,
+        in clause,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return Option::None;
+    }
+    let wraps = Inequality { lhs: next, rhs: zero, strict: true };
+    if contradiction_with_receipts(
+        in a,
+        in pre,
+        in path,
+        Option::Some(wraps),
+        in clause,
+        budget,
+        inout receipts
+    )
+        != VERIFIED
+    {
+        return Option::None;
+    }
+    let grows = Inequality { lhs: len, rhs: next, strict: true };
+    Option::Some(contradiction_with_receipts(
+        in a,
+        in pre,
+        in path,
+        Option::Some(grows),
+        in clause,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let rule = signature(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !claim(inout p, in src, rule) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let accepts = transitions(inout p, in src, rule)?;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut decline: u64 = 0;
+    let l = lowered_option_source(in source.as_str(), inout decline)?;
+    if receipts.enabled {
+        let mut ir = ChunkSeq::new[u8]();
+        dump_program(in l.program, in l.ctx.types, in l.ctx.names, inout ir);
+        bind_program(inout receipts, in ir.as_slice());
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    let status = (
+        if rule == Rule::ValidateTrim {
+            bound(in src[start..end], budget, inout receipts)
+        } else {
+            self::acceptance_guard::obligation(accepts, budget, inout receipts)
+        }
+    ).unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

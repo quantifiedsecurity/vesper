@@ -7,7 +7,7 @@ from solver unknowns and successful proofs.
 
 load("./lib/kernel-decoding.axl", "check_decoder_contracts")
 load("./native-verifier-project-proofs.axl", "check_project_contracts")
-load("./lib/verify-comments.axl", "lift_header")
+load("./lib/verify-comments.axl", "adjacent_clauses", "lift_header")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 load("./lib/strict-json.axl", "decode_object")
@@ -592,6 +592,197 @@ _WORD_STABILITY = """fn masked(x:u8)->u8
 }
 """
 
+_UNSIGNED_CAST_BODY = "widen_u64(wrapping_u32(x))"
+_SIGNED_PRODUCT_LOW = "ensures (widen_i64(a) *% widen_i64(b) < -128i64) ==> result == -128"
+_SIGNED_PRODUCT = """fn signed_product(a: i8, b: i8) -> i8
+    """ + _SIGNED_PRODUCT_LOW + """
+    ensures (widen_i64(a) *% widen_i64(b) > 127i64) ==> result == 127
+    ensures (widen_i64(a) *% widen_i64(b) >= -128i64 && widen_i64(a) *% widen_i64(b) <= 127i64)
+        ==> result == wrapping_i8(widen_i64(a) *% widen_i64(b))
+{
+    let p = wrapping_mul(widen_i64(a), widen_i64(b));
+    if p < -128i64 {
+        -128
+    } else if p > 127i64 {
+        127
+    } else {
+        wrapping_i8(p)
+    }
+}
+"""
+_DISTINCT_SIGNED_PRODUCTS = """fn different_products(a: i8, b: i8) -> i8
+    requires a == -4 && b == 2
+    ensures result == wrapping_i8(widen_i64(a) *% widen_i64(b))
+    ensures wrapping_i8(widen_i64(b) *% widen_i64(b)) == 4
+    ensures wrapping_i8(widen_i64(b) *% widen_i64(a)) == -8
+{
+    wrapping_i8(wrapping_mul(widen_i64(a), widen_i64(b)))
+}
+"""
+_SIGNED_TAIL_CALL = """fn signed_product(a: i8, b: i8) -> i8
+    """ + _SIGNED_PRODUCT_LOW + """
+    ensures (widen_i64(a) *% widen_i64(b) > 127i64) ==> result == 127
+    ensures (widen_i64(a) *% widen_i64(b) >= -128i64 && widen_i64(a) *% widen_i64(b) <= 127i64)
+        ==> result == wrapping_i8(widen_i64(a) *% widen_i64(b))
+{
+    clamp(wrapping_mul(widen_i64(a), widen_i64(b)))
+}
+
+fn clamp(x: i64) -> i8 {
+    let lo: i64 = 0 - 128;
+    let hi: i64 = 127;
+    if x < lo {
+        wrapping_i8(lo)
+    } else if x > hi {
+        wrapping_i8(hi)
+    } else {
+        wrapping_i8(x)
+    }
+}
+"""
+_UNSIGNED_CAST = """fn low_word(x: u64) -> u64
+    ensures result == (x & 4294967295)
+{
+    %s
+}
+""" % _UNSIGNED_CAST_BODY
+
+_UNSIGNED_CAST_ROUNDTRIP = """fn roundtrip(x: u32) -> u32
+    ensures result == x
+{
+    wrapping_u32(widen_u64(x))
+}
+"""
+
+_SIGNED_QUOTIENT = """fn quotient(x: i64) -> i64
+    ensures x == -15 ==> result == -1
+    ensures result == x / 8
+{
+    x / 8
+}
+"""
+
+_SIGNED_QUOTIENT_BOUNDARY = """fn quotient(x: i64) -> i64
+    ensures x == -9223372036854775808 ==> result == -1152921504606846976
+    ensures x == 9223372036854775807 ==> result == 1152921504606846975
+    ensures x == -7 ==> result == 0
+{
+    x / 8
+}
+"""
+
+_CURSOR_FIELD_READ = "    cursor.token.kind\n"
+_NESTED_RECORD_READ = """fn read(cursor: Cursor) -> i64
+    ensures result == cursor.token.kind
+{
+%s}
+
+copy struct Token { kind: i64, start: i64 }
+copy struct Cursor { token: Token }
+""" % _CURSOR_FIELD_READ
+
+_CURSOR_POSITION_TEST = "    after.offset != before.offset\n"
+_CURSOR_POSITION_COMPARISON = """fn moved(before: Cursor, after: Cursor) -> bool
+    ensures result == (before.offset != after.offset)
+{
+%s}
+
+copy struct Cursor { offset: i64 }
+""" % _CURSOR_POSITION_TEST
+
+_SELECTOR_TEST_BODY = "    token(cursor) == expected\n"
+_SELECTOR_COMPARISON = """fn current(cursor: Cursor, expected: i64) -> bool
+    ensures result == (cursor.kind == expected)
+{
+%s}
+
+fn token(cursor: Cursor) -> i64 { cursor.kind }
+copy struct Cursor { kind: i64, offset: i64 }
+""" % _SELECTOR_TEST_BODY
+
+_SELECTOR_EOF_CHECK = "    tag == expected || tag == eof()\n"
+_SELECTOR_EOF = """fn current_or_eof(cursor: Cursor, expected: i64) -> bool
+    ensures result == (cursor.kind == expected || cursor.kind == 70)
+{
+    let tag = token(cursor);
+%s}
+
+fn token(cursor: Cursor) -> i64 { cursor.kind }
+fn eof() -> i64 { 70 }
+copy struct Cursor { kind: i64 }
+""" % _SELECTOR_EOF_CHECK
+
+_RESULT_RECORD = """fn absent() -> Entry
+    ensures result.index == 4294967295
+    ensures result.active == false
+{
+    Entry { active: false, index: MISSING }
+}
+
+copy struct Entry { index: u32, active: bool }
+const MISSING: u32 = 4294967295;
+"""
+
+_INPUT_RECORD = """fn bounds(lo: i64, hi: i64) -> Bounds
+    ensures result.lo == lo
+    ensures result.hi == hi
+{
+    Bounds { lo: lo, hi: hi }
+}
+
+copy struct Bounds { lo: i64, hi: i64 }
+"""
+
+_WHOLE_ROW_POST = "ensures result == if i < table.rows.len() { table.rows[i] } else { Row { id: 7, live: false } }"
+_WHOLE_ROW = """fn read_row(in table: Table, i: u64) -> Row
+    %s
+{
+    if i < table.rows.len() {
+        let rows = table.rows.as_slice();
+        for row in rows[i..wrapping_add(i, 1)] {
+            return row;
+        }
+    }
+    missing()
+}
+
+fn missing() -> Row { Row { id: 7, live: false } }
+copy struct Row { id: u32, live: bool }
+struct Table { rows: ChunkSeq[Row] }
+""" % _WHOLE_ROW_POST
+
+_CHECKED_WHOLE_ROW = """fn read_row(in table: Table, i: u64) -> Row
+    %s
+{
+    match table.rows.try_get(i) {
+        Option::Some(row) => row,
+        Option::None => Row { id: 7, live: false },
+    }
+}
+
+copy struct Row { id: u32, live: bool }
+struct Table { rows: ChunkSeq[Row] }
+""" % _WHOLE_ROW_POST
+
+_SIGNED_WIDEN = """fn widen(x: i8) -> i64
+    ensures (x < 0) ==> result < 0i64
+    ensures (x >= 0) ==> result >= 0i64
+    ensures wrapping_i8(result) == x
+{
+    widen_i64(x)
+}
+"""
+
+_LEADING_ZERO_COUNT = """fn count(n: u64) -> u32
+    requires n == %s
+    ensures result == %su32
+{
+    leading_zeros_u64(n)
+}
+"""
+_ALL_WORD_BITS_SET = "18446744073709551615"
+_SHADOWED_LEADING_ZERO_COUNT = (_LEADING_ZERO_COUNT % ("0", "64")) + "\nfn leading_zeros_u64(n: u64) -> u32 { 0 }\n"
+
 # Source fixture data for the native verifier. The executable-source formatter
 # does not yet parse the contract clauses used by these files.
 _FINITE_MAP = """use @vesper-std/verify::Map;
@@ -674,6 +865,24 @@ fn colon_byte() -> i64 {
 }
 """ % (_DIGIT_CLASS_GOAL, _DIGIT_CLASS_BODY)
 
+_RADIX_CLASSIFIER_GOAL = "ensures result == (n == 0o37 || n == 0b100000)"
+_RADIX_CLASSIFIER = """fn classify(n: i64) -> bool
+""" + _RADIX_CLASSIFIER_GOAL + """
+{
+    n == threshold() || n == 0x20
+}
+fn threshold() -> i64 { 0x1_f }
+"""
+_FINITE_CLASS_GOAL = """ensures result == (k == 5 || k == 6 || k == 7 || k == 30 || k == 31
+        || k == 99 || k == 100 || k == 101 || k == 102 || k == 103)"""
+_FINITE_CLASS = """fn is_literal(k: i64) -> bool
+    %s
+{
+    k == 5 || k == 6 || k == 7 || k == 30 || k == 31
+        || k == 99 || k == 100 || k == 101 || k == 102 || k == 103
+}
+""" % _FINITE_CLASS_GOAL
+
 _FILLED_LENGTH = "ensures result.len() == n"
 _FILLED_EACH = "ensures forall(|i: Int| #[trigger(result[i])] (0 <= i && i < result.len()) ==> result[i] == v)"
 _FILLED_RESIZE = "s.resize(n, v);"
@@ -697,6 +906,29 @@ _WRITE_NEXT = """fn write_next[T: mod copy](inout dst: Slice[T], index: u64, val
     dst.try_set(index, value);
     %s
 """ % (_WRITE_NEXT_RESULT, _WRITE_NEXT_STEP)
+
+_PAIRED_SECOND = "ensures Option::Some(ys.view()) =~= old(ys.view()).updated(i, b)"
+_PAIRED_WRITE = """fn write_pair(inout xs: ChunkSeq[u64], inout ys: ChunkSeq[u64], i: u64, a: u64, b: u64)
+    requires i < xs.len()
+    requires i < ys.len()
+    ensures Option::Some(xs.view()) =~= old(xs.view()).updated(i, a)
+    %s
+{
+    xs.try_set(i, a);
+    ys.try_set(i, b);
+}
+""" % _PAIRED_SECOND
+
+_FIELD_STORE_CLAIM = "ensures Option::Some(self.rows.view()) =~= old(self.rows.view()).updated(i, row)"
+_FIELD_STORE_BODY = "    let ok = self.rows.try_set(i, row);\n"
+_FIELD_STORE = """fn store(inout self: Table, i: u64, row: Row)
+    requires i < self.rows.len()
+    %s
+{
+%s}
+copy struct Row { value: u64 }
+struct Table { rows: ChunkSeq[Row], other: ChunkSeq[Row] }
+""" % (_FIELD_STORE_CLAIM, _FIELD_STORE_BODY)
 
 # Each branch of a minimum is checked as its own path, and both directions of
 # one comparison share a comparator, so the order facts are certified.
@@ -802,7 +1034,7 @@ def _outcome(ctx, binary, artifact, directory, name, source, expected, diagnosti
     ctx.std.io.stdout.write(name + " " + status + "\n")
     return status
 
-def _source_probe(ctx, root, path, signature, contract):
+def _source_probe(ctx, root, path, signature, contract = None):
     # The coverage probes use standalone top-level functions. A changed header
     # must be reviewed with its contract before the probe can run again.
     module = ctx.std.fs.read_to_string(root + "/" + path)
@@ -811,6 +1043,13 @@ def _source_probe(ctx, root, path, signature, contract):
     if len(parts) != 2 or "\n}\n" not in parts[1]:
         fail("Expected one standalone function for %s in %s" % (signature, path))
     body = parts[1].partition("\n}\n")[0]
+    if contract == None:
+        clauses = adjacent_clauses(parts[0], "")
+        if not any([c["text"].startswith("ensures ") for c in clauses]):
+            fail("No production postcondition for " + signature)
+        contract = "\n    ".join([c["text"] for c in clauses])
+    if not contract:
+        return signature + " {\n" + body + "\n}\n"
     return signature + "\n    " + contract + "\n{\n" + body + "\n}\n"
 
 def _sole_receipt_file(ctx, folder, excluding = ""):
@@ -907,11 +1146,21 @@ def _recursive_handler_receipts(ctx, binary, artifact, directory):
 
 def _project_outcomes(ctx, root, binary, artifact, directory, probes):
     counts = {_VERIFIED: 0, _UNCERTIFIED: 0, _UNKNOWN: 0, _INVALID: 0}
+    supplemental = {}
     for name, path, signature, contract in probes:
-        source = _source_probe(ctx, root, path, signature, contract)
-        status = _outcome(ctx, binary, artifact, directory, name, source, _VALID_PROBE_OUTCOMES)
+        # Retain the original handwritten probes, including the length-only
+        # resize and the generic equality unsupported for a copy-only type.
+        # Their outcomes remain visible alongside the actual annotations.
+        prior = _source_probe(ctx, root, path, signature, contract)
+        expected = [_INVALID, _VERIFIED] if name in ["chunk_seq_filled.ves", "btree_default_read.ves"] else [_VERIFIED]
+        supplemental[name] = _outcome(ctx, binary, artifact, directory, "probe_" + name, prior, expected)
+        source = _source_probe(ctx, root, path, signature)
+        if name == "lexer_digit.ves":
+            for helper in ["fn zero_byte() -> i64", "fn colon_byte() -> i64"]:
+                source += _source_probe(ctx, root, path, helper, "")
+        status = _outcome(ctx, binary, artifact, directory, name, source, [_VERIFIED])
         counts[status] += 1
-    return {"total": len(probes), "outcomes": counts}
+    return {"total": len(probes), "outcomes": counts, "supplemental_probes": supplemental}
 
 def _corpus_outcomes(ctx, root, binary, artifact, directory):
     changed = _TRANSFER.replace("        Fail::raise", "        src.id = amount;\n        Fail::raise")
@@ -968,7 +1217,16 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         "fn run(n:u64)->u64 " + _INDUCTIVE_STATE_CONTRACT,
         "fn run()->u64 ensures result==46",
     ).replace("{step(n)}", "{step(8u64)}").replace("resume(prior,prior+%2)", "resume(prior,prior)")
+    scan = "fn scan(i:i64)->i64 eff [Fail[ArithOverflow]] ensures result>=i {if i==0 {scan(i+1)} else {i}}"
+    pick_minimum = "ensures lower ==> result == -9223372036854775808"
+    pick = "fn pick(lower:bool)->i64 " + pick_minimum + " ensures !lower ==> result == 7 {if lower {wrapping_i64(9223372036854775808)} else {7}}"
     fixtures = [
+        ("forward_scan.ves", scan, [_VERIFIED], "", "", False),
+        ("backward_scan.ves", scan.replace(">=i", "<=i").replace("i+1", "i-1"), [_VERIFIED], "", "", False),
+        ("scan_wrong_direction.ves", scan.replace("i+1", "i-1"), [_INVALID], "", "", False),
+        ("scan_shadowed_cursor.ves", scan.replace("{if", "{let i=i-1; if"), [_INVALID], "", "", False),
+        ("pick_bound.ves", pick, [_VERIFIED], "", "", False),
+        ("pick_wrong_bound.ves", pick.replace("if lower", "if !lower"), [_REFUTED], _POSTCONDITION, pick_minimum, False),
         ("nested_result.ves", _NESTED_RESULT, [_VERIFIED], "", "", False),
         ("nested_result_mutant.ves", _NESTED_RESULT.replace("Flag::On => true", "Flag::On => false"), [_REFUTED], _POSTCONDITION, "ensures result", False),
         # The native semantics of these receipt-free branches are also tested
@@ -979,6 +1237,41 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("transfer.ves", _TRANSFER, [_VERIFIED], "", "", False),
         ("transfer_mutant.ves", changed, [_REFUTED], _POSTCONDITION, _TRANSFER_FAILURE, False),
         ("loop_mutant.ves", _LOOP_MUTANT, [_REFUTED], _INVARIANT, "while", False),
+        ("unsigned_cast.ves", _UNSIGNED_CAST, [_VERIFIED], "", "", True),
+        ("unsigned_cast_roundtrip.ves", _UNSIGNED_CAST_ROUNDTRIP, [_VERIFIED], "", "", True),
+        ("unsigned_cast_mutant.ves", _UNSIGNED_CAST.replace(_UNSIGNED_CAST_BODY, _UNSIGNED_CAST_BODY + " ^ 1"), [_REFUTED], "", "", False),
+        ("signed_quotient.ves", _SIGNED_QUOTIENT, [_VERIFIED], "", "", True),
+        ("signed_quotient_boundary.ves", _SIGNED_QUOTIENT_BOUNDARY, [_VERIFIED], "", "", True),
+        ("signed_quotient_mutant.ves", _SIGNED_QUOTIENT.replace("    x / 8", "    x / 16"), [_REFUTED], "", "", False),
+        ("nested_record_read.ves", _NESTED_RECORD_READ, [_VERIFIED], "", "", True),
+        ("nested_record_wrong_field.ves", _NESTED_RECORD_READ.replace(_CURSOR_FIELD_READ, "    cursor.token.start\n"), [_REFUTED], _POSTCONDITION, "ensures result == cursor.token.kind", False),
+        ("nested_record_raw_field.ves", _NESTED_RECORD_READ.replace(_CURSOR_FIELD_READ, "    cursor . token . r#kind\n"), [_VERIFIED], "", "", True),
+        ("record_comparison_reversed.ves", _CURSOR_POSITION_COMPARISON, [_VERIFIED], "", "", True),
+        ("record_comparison_mutant.ves", _CURSOR_POSITION_COMPARISON.replace(_CURSOR_POSITION_TEST, "    after.offset == before.offset\n"), [_REFUTED], _POSTCONDITION, "ensures result == (before.offset != after.offset)", False),
+        ("selector_comparison.ves", _SELECTOR_COMPARISON, [_VERIFIED], "", "", True),
+        ("selector_comparison_mutant.ves", _SELECTOR_COMPARISON.replace(_SELECTOR_TEST_BODY, "    token(cursor) != expected\n"), [_REFUTED], _POSTCONDITION, "ensures result == (cursor.kind == expected)", False),
+        ("selector_projection_mutant.ves", _SELECTOR_COMPARISON.replace("{ cursor.kind }", "{ cursor.offset }"), [_INVALID], "", "", False),
+        ("selector_eof.ves", _SELECTOR_EOF, [_VERIFIED], "", "", True),
+        ("selector_eof_mutant.ves", _SELECTOR_EOF.replace(_SELECTOR_EOF_CHECK, "    tag == expected\n"), [_REFUTED], _POSTCONDITION, "ensures result == (cursor.kind == expected || cursor.kind == 70)", False),
+        ("selector_eof_helper_mutant.ves", _SELECTOR_EOF.replace("fn eof() -> i64 { 70 }", "fn eof() -> i64 { 71 }"), [_INVALID], "", "", False),
+        ("selector_shadowed_argument.ves", _SELECTOR_EOF.replace("let tag", "let expected").replace(_SELECTOR_EOF_CHECK, "    expected == expected || expected == eof()\n"), [_INVALID], "", "", False),
+        ("record_result.ves", _RESULT_RECORD, [_VERIFIED], "", "", True),
+        ("record_result_mutant.ves", _RESULT_RECORD.replace("active: false", "active: true"), [_REFUTED], _POSTCONDITION, "ensures result.active == false", False),
+        ("record_result_out_of_width.ves", _RESULT_RECORD.replace("result.index == 4294967295", "result.index == 4294967296"), [_INVALID], "", "", False),
+        ("record_input_fields.ves", _INPUT_RECORD, [_VERIFIED], "", "", True),
+        ("record_input_fields_swapped.ves", _INPUT_RECORD.replace("Bounds { lo: lo, hi: hi }", "Bounds { lo: hi, hi: lo }"), [_REFUTED], _POSTCONDITION, "ensures result.lo == lo", False),
+        ("record_input_result_shadow.ves", _INPUT_RECORD.replace("bounds(lo:", "bounds(result:").replace("result.lo == lo", "result.lo == result").replace("Bounds { lo: lo", "Bounds { lo: result"), [_INVALID], "", "", False),
+        ("whole_row.ves", _WHOLE_ROW, [_VERIFIED], "", "", True),
+        ("whole_row_fallback_mutant.ves", _WHOLE_ROW.replace("fn missing() -> Row { Row { id: 7", "fn missing() -> Row { Row { id: 0"), [_REFUTED], _POSTCONDITION, _WHOLE_ROW_POST, False),
+        ("whole_row_incomplete_contract.ves", _WHOLE_ROW.replace(_WHOLE_ROW_POST, _WHOLE_ROW_POST.replace(", live: false", "")), [_INVALID], "", "", False),
+        ("checked_whole_row.ves", _CHECKED_WHOLE_ROW, [_VERIFIED], "", "", True),
+        ("checked_whole_row_fallback_mutant.ves", _CHECKED_WHOLE_ROW.replace("Option::None => Row { id: 7", "Option::None => Row { id: 0"), [_REFUTED], _POSTCONDITION, _WHOLE_ROW_POST, False),
+        ("checked_whole_row_wrong_element.ves", _CHECKED_WHOLE_ROW.replace("ChunkSeq[Row]", "ChunkSeq[u32]"), [_INVALID], "", "", False),
+        ("signed_widen.ves", _SIGNED_WIDEN, [_VERIFIED], "", "", True),
+        ("signed_widen_mutant.ves", _SIGNED_WIDEN.replace("widen_i64(x)", "widen_i64(wrapping_add(x, 1))"), [_REFUTED], "", "", False),
+        ("leading_zeros_zero.ves", _LEADING_ZERO_COUNT % ("0", "64"), [_VERIFIED], "", "", True),
+        ("leading_zeros_all_set.ves", _LEADING_ZERO_COUNT % (_ALL_WORD_BITS_SET, "0"), [_VERIFIED], "", "", True),
+        ("leading_zeros_shadow.ves", _SHADOWED_LEADING_ZERO_COUNT, [_INVALID], "", "", False),
         ("stateful_handler_loop.ves", _STATEFUL_HANDLER_LOOP, [_VERIFIED], "", "", False),
         ("stateful_handler_loop_lost_write.ves", lost_write, [_REFUTED], _DECREASES, _STATEFUL_DECREASES, False),
         ("stateful_handler_loop_invalid_resume.ves", invalid_resume, [_INVALID], "", "", False),
@@ -1056,24 +1349,40 @@ def _corpus_outcomes(ctx, root, binary, artifact, directory):
         ("integer_proposition.ves", _INTEGER_PROPOSITION, [_VERIFIED], "", "", False),
         ("integer_proposition_mutant.ves", _INTEGER_PROPOSITION.replace(_INTEGER_PROPOSITION_GOAL, _INTEGER_PROPOSITION_MUTANT_GOAL), [_REFUTED], _POSTCONDITION, _INTEGER_PROPOSITION_MUTANT_GOAL, False),
         ("integer_proposition_vacuous.ves", _INTEGER_PROPOSITION.replace("requires 0 <= start", "requires 0 <= start && start < 0"), [_VACUOUS], "", "", False),
+        ("radix_classifier.ves", _RADIX_CLASSIFIER, [_VERIFIED], "", "", False),
+        ("radix_classifier_mutant.ves", _RADIX_CLASSIFIER.replace("{ 0x1_f }", "{ 0x1_e }"), [_REFUTED], _POSTCONDITION, _RADIX_CLASSIFIER_GOAL, False),
+        ("radix_classifier_overflow.ves", _RADIX_CLASSIFIER.replace("{ 0x1_f }", "{ 0x10000000000000000 }"), [_INVALID], "", "", False),
         ("default_read.ves", _DEFAULT_READ, [_VERIFIED], "", "", False),
         ("default_read_ignores_slice.ves", _DEFAULT_READ.replace(_DEFAULT_READ_BODY, "d"), [_REFUTED], _POSTCONDITION, _DEFAULT_READ_HIT, False),
         ("default_read_ignores_fallback.ves", _DEFAULT_READ.replace(_DEFAULT_READ_BODY, "s.try_get(i).unwrap_or(0)"), [_REFUTED], _POSTCONDITION, _DEFAULT_READ_MISS, False),
         ("digit_class.ves", _DIGIT_CLASS, [_VERIFIED], "", "", False),
         ("digit_class_wider.ves", _DIGIT_CLASS.replace(_DIGIT_CLASS_BODY, "c >= 48 && c <= 58"), [_REFUTED], _POSTCONDITION, _DIGIT_CLASS_GOAL, False),
         ("digit_class_constant.ves", _DIGIT_CLASS.replace(_DIGIT_CLASS_BODY, "false"), [_REFUTED], _POSTCONDITION, _DIGIT_CLASS_GOAL, False),
+        ("finite_class.ves", _FINITE_CLASS, [_VERIFIED], "", "", False),
+        ("finite_class_missing_literal.ves", _FINITE_CLASS.replace("    k == 5 || k == 6 || k == 7", "    k == 5 || k == 7"), [_REFUTED], _POSTCONDITION, _FINITE_CLASS_GOAL, False),
         ("filled.ves", _FILLED, [_VERIFIED], "", "", False),
         ("filled_zero.ves", _FILLED.replace(_FILLED_RESIZE, "s.resize(n, 0);"), [_REFUTED], _POSTCONDITION, _FILLED_EACH, False),
         ("filled_empty.ves", _FILLED.replace(_FILLED_RESIZE, "s.resize(0, v);"), [_REFUTED], _POSTCONDITION, _FILLED_LENGTH, False),
         ("write_next.ves", _WRITE_NEXT, [_VERIFIED], "", "", False),
         ("write_next_skip.ves", _WRITE_NEXT.replace(_WRITE_NEXT_STEP, "wrapping_add(index, 2)\n}"), [_REFUTED], _POSTCONDITION, _WRITE_NEXT_RESULT, False),
+        ("write_pair.ves", _PAIRED_WRITE, [_VERIFIED], "", "", False),
+        ("write_pair_wrong_value.ves", _PAIRED_WRITE.replace("ys.try_set(i, b);", "ys.try_set(i, a);"), [_REFUTED], _POSTCONDITION, _PAIRED_SECOND, False),
+        ("field_store.ves", _FIELD_STORE, [_VERIFIED], "", "", False),
+        ("field_store_missing.ves", _FIELD_STORE.replace(_FIELD_STORE_BODY, ""), [_REFUTED], _POSTCONDITION, _FIELD_STORE_CLAIM, False),
+        ("field_store_other_sequence.ves", _FIELD_STORE.replace("self.rows.try_set", "self.other.try_set"), [_INVALID], "", "", False),
         ("min.ves", _MIN, [_VERIFIED], "", "", False),
         ("min_larger.ves", _MIN.replace(_MIN_BODY, "if a < b { b } else { a }"), [_REFUTED], _POSTCONDITION, _MIN_FIRST_BOUND, False),
         ("reversed_order.ves", _REVERSED_ORDER, [_VERIFIED], "", "", False),
         ("dense_product.ves", _DENSE_PRODUCT, [_VERIFIED], "", "", False),
-        # The false claim is not certified; finding its counterexample needs a
-        # wider search than the budget allows, so it stays unknown.
-        ("dense_product_offset.ves", _DENSE_PRODUCT.replace("wrapping_mul(h, 255)", "wrapping_add(wrapping_mul(h, 255), 1)"), [_UNKNOWN], "", "", False),
+        ("signed_product_i8.ves", _SIGNED_PRODUCT, [_VERIFIED], "", "", False),
+        ("signed_product_i16.ves", _SIGNED_PRODUCT.replace("i8", "i16").replace("128", "32768").replace("127", "32767"), [_VERIFIED], "", "", False),
+        ("signed_product_i32.ves", _SIGNED_PRODUCT.replace("i8", "i32").replace("128", "2147483648").replace("127", "2147483647"), [_VERIFIED], "", "", False),
+        ("distinct_signed_products.ves", _DISTINCT_SIGNED_PRODUCTS, [_VERIFIED], "", "", False),
+        ("signed_product_wrong_clamp.ves", _SIGNED_PRODUCT.replace("    " + _SIGNED_PRODUCT_LOW, "    requires a == -128 && b == 2\n    " + _SIGNED_PRODUCT_LOW).replace("        -128\n", "        -127\n"), [_REFUTED], _POSTCONDITION, _SIGNED_PRODUCT_LOW, False),
+        ("signed_tail_call.ves", _SIGNED_TAIL_CALL, [_VERIFIED], "", "", False),
+        ("signed_tail_call_wrong_callee.ves", _SIGNED_TAIL_CALL.replace("    " + _SIGNED_PRODUCT_LOW, "    requires a == -128 && b == 2\n    " + _SIGNED_PRODUCT_LOW).replace("wrapping_i8(lo)", "wrapping_i8(hi)"), [_REFUTED], _POSTCONDITION, _SIGNED_PRODUCT_LOW, False),
+        # The zero-input model exposes the added offset in the result.
+        ("dense_product_offset.ves", _DENSE_PRODUCT.replace("wrapping_mul(h, 255)", "wrapping_add(wrapping_mul(h, 255), 1)"), [_REFUTED], _POSTCONDITION, _DENSE_PRODUCT_RESULT, False),
     ]
     counts = {_VERIFIED: 0, _UNCERTIFIED: 0, _REFUTED: 0, _VACUOUS: 0, _UNKNOWN: 0, _INVALID: 0}
     for name, source, expected, diagnostic, marker, stable in fixtures:

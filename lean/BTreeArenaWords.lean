@@ -9,6 +9,74 @@ def keysPerRow : Nat := 16
 def childrenPerRow : Nat := keysPerRow + 1
 def noNode : UInt64 := 0 - 1
 
+/-- A bounded `try_set` updates the addressed element and keeps the length. -/
+def trySetView (old : List α) (slot : Nat) (value : α) : List α :=
+  if slot < old.length then old.set slot value else old
+
+/-- The two stores in a leaf entry have separate lengths and preserve all
+observations at other slots. -/
+theorem write_leaf_entry_observations (keys : List K) (ids : List UInt64)
+    (slot : Nat) (key : K) (id : UInt64) (keyBound : slot < keys.length)
+    (idBound : slot < ids.length) (probe : Nat) :
+    let nextKeys := trySetView keys slot key
+    let nextIds := trySetView ids slot id
+    nextKeys.length = keys.length ∧ nextIds.length = ids.length ∧
+    nextKeys[probe]? = (if probe = slot then some key else keys[probe]?) ∧
+    nextIds[probe]? = (if probe = slot then some id else ids[probe]?) := by
+  by_cases same : probe = slot
+  · subst probe
+    simp [trySetView, keyBound, idBound]
+  · simp [trySetView, keyBound, idBound, List.getElem?_set_ne (Ne.symm same), same]
+
+/-- The model copies the highest remaining source element before proceeding
+to the lower part of the range, as the production leaf shift does. -/
+def copyBackward (source destination : Nat) (fallback : K) (count : Nat) : Array K → Array K :=
+  Nat.rec id (fun offset rest arena =>
+    rest (arena.setIfInBounds (destination + offset) (arena[source + offset]?.getD fallback))) count
+
+theorem copyBackward_size (arena : Array K) (source destination count : Nat) (fallback : K) :
+    (copyBackward source destination fallback count arena).size = arena.size := by
+  induction count generalizing arena with
+  | zero => rfl
+  | succ n ih =>
+    change (copyBackward source destination fallback n
+      (arena.setIfInBounds (destination + n) (arena[source + n]?.getD fallback))).size = arena.size
+    simp [ih]
+
+theorem copyBackward_snapshot (arena : Array K) (source destination count : Nat) (fallback : K)
+    (direction : source ≤ destination) (within : destination + count ≤ arena.size)
+    (probe : Nat) :
+    (copyBackward source destination fallback count arena)[probe]? =
+      if destination ≤ probe ∧ probe < destination + count then
+        some (arena[source + (probe - destination)]?.getD fallback)
+      else arena[probe]? := by
+  induction count generalizing arena with
+  | zero =>
+    change arena[probe]? = _
+    have outside : ¬(destination ≤ probe ∧ probe < destination + 0) := by omega
+    rw [ite_eq_right outside]
+  | succ n ih =>
+    let changed := arena.setIfInBounds (destination + n) (arena[source + n]?.getD fallback)
+    change (copyBackward source destination fallback n changed)[probe]? = _
+    have shorter : destination + n ≤ changed.size := by
+      simp only [changed, Array.size_setIfInBounds]
+      omega
+    rw [ih changed shorter]
+    by_cases lower : destination ≤ probe ∧ probe < destination + n
+    · have inside : destination ≤ probe ∧ probe < destination + (n + 1) := by omega
+      have untouched : destination + n ≠ source + (probe - destination) := by omega
+      rw [ite_eq_left lower, ite_eq_left inside]
+      simp only [changed, Array.getElem?_setIfInBounds_ne untouched]
+    · by_cases highest : probe = destination + n
+      · have inside : destination ≤ probe ∧ probe < destination + (n + 1) := by omega
+        have index : probe - destination = n := by omega
+        have bound : destination + n < arena.size := by omega
+        rw [ite_eq_right lower, ite_eq_left inside, index, highest]
+        exact Array.getElem?_setIfInBounds_self_of_lt bound
+      · have outside : ¬(destination ≤ probe ∧ probe < destination + (n + 1)) := by omega
+        rw [ite_eq_right lower, ite_eq_right outside]
+        exact Array.getElem?_setIfInBounds_ne (Ne.symm highest)
+
 theorem allocated_offset (rows width : Nat) (row slot : UInt64)
     (allocated : row.toNat < rows) (within : slot.toNat < width)
     (fits : rows * width < UInt64.size) :

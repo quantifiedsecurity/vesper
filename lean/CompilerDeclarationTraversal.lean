@@ -1069,6 +1069,59 @@ theorem source_driver_contract (fields : CheckerInput (Int × D)) (p : Decoder D
     cases h
     rfl
 
+-- The native structural rule parses three calls at the initial cursors and a
+-- literal result. Its first two obligations compare the literal and the three
+-- completion identities. A wrong order has a witness even if a pass happens
+-- to visit no declarations.
+inductive ValidationPass where
+  | declarations | adts | functions
+  deriving DecidableEq
+
+namespace ValidationPass
+
+def op : ValidationPass → DriverCall
+  | .declarations => .declarations
+  | .adts => .adts
+  | .functions => .functions
+
+def event : ValidationPass → Completion D
+  | .declarations => .declPass
+  | .adts => .adtPass
+  | .functions => .fnPass
+
+def plan (a b c : ValidationPass) (value : Int) : Driver :=
+  ⟨[.limit], [.budget, a.op, b.op, c.op, .digest], value⟩
+
+def accepts (a b c : ValidationPass) (value : Int) : Bool :=
+  decide (value = 0 ∧ a = .declarations ∧ b = .adts ∧ c = .functions)
+
+theorem accepted_contract (fields : CheckerInput (Int × D)) (p : Decoder D)
+    {a b c value over result trace}
+    (ok : accepts a b c value = true)
+    (run : Driver.Returns (sourceInput fields p) (plan a b c value) over result trace) :
+    (sourceInput fields p).Contract result trace := by
+  obtain ⟨rfl, rfl, rfl, rfl⟩ := of_decide_eq_true ok
+  exact source_driver_contract fields p rfl run
+
+private theorem empty_call (empty : s.read 0 = some none) (a : ValidationPass) :
+    s.CallReturns a.op [a.event] := by
+  cases a with
+  | declarations => exact .declarations (.eof empty)
+  | adts => exact .adts (.stop (.eof empty) (by decide))
+  | functions => exact .functions (.stop (.eof empty) (by decide))
+
+theorem rejected_counterexample (empty : s.read 0 = some none) {a b c value}
+    (bad : accepts a b c value = false) :
+    ∃ trace, Driver.Returns s (plan a b c value) false value trace ∧ ¬ s.Contract value trace := by
+  refine ⟨[a.event, b.event, c.event], ⟨?_, rfl⟩, ?_⟩
+  · exact .step .budget (.step (empty_call s empty a) (.step (empty_call s empty b)
+      (.step (empty_call s empty c) (.step .digest .done))))
+  · intro h
+    obtain ⟨rfl, order, _⟩ := h
+    cases a <;> cases b <;> cases c <;> simp [event, accepts] at order bad
+
+end ValidationPass
+
 -- Empty input still completes every top-level pass. A driver that repeats
 -- ADT validation and skips function validation returns normally on it, but
 -- its trace violates the public ordering clause.
@@ -1077,13 +1130,8 @@ theorem skipped_function_counterexample (empty : s.read 0 = some none)
     (lowered : body = ⟨[.limit], [.budget, .declarations, .adts, .adts, .digest], 0⟩) :
     ∃ result trace, Driver.Returns s body false result trace ∧ ¬ s.Contract result trace := by
   subst body
-  have noAdts : s.Visit (fun d => s.ns d == 1) none [] :=
-    .stop (.eof empty) (by decide)
-  have normal : s.SequenceReturns [.budget, .declarations, .adts, .adts, .digest]
-      [.declPass, .adtPass, .adtPass] :=
-    .step .budget (.step (.declarations (.eof empty)) (.step (.adts noAdts)
-      (.step (.adts noAdts) (.step .digest .done))))
-  exact ⟨0, _, ⟨normal, rfl⟩, fun h => by cases h.2.1⟩
+  exact ⟨0, ValidationPass.rejected_counterexample s empty (a := .declarations)
+    (b := .adts) (c := .adts) (value := 0) (by decide)⟩
 
 end CheckerInput
 end

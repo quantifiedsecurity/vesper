@@ -1,0 +1,350 @@
+// Arena projections for the fixed-width BTree edit module. Reuse exactly
+// the checked cell transitions, recursive calls, dimensions and receiver
+// layout of the insertion proof. The public insertion driver is not needed.
+use self::boolean_contract::{
+    Parser, Report, advance, kind, erase_span, has_contract, ordinary_module, spells, take_word,
+    unlocated, words
+};
+use self::replay::Capture;
+use self::btree_steps::reassemble;
+use self::flat_index::body;
+use self::affine_state::{Inequality, new, variable, literal, combine, contradiction_with_receipts};
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, UNKNOWN, INVALID, VERIFIED, REFUTED};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, trivia_kind
+};
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_l_brace, k_eof};
+use @vesper/front::util::w32;
+
+pub const ARENA: Str = "copy_leaf_range";
+const EDIT_IMPORT: Str = "use self :: btree :: CacheBTree ;";
+const TAKE_GUARD: Str = "{ let n = self . vals . len ( ) ; if id >= n { return Option :: None ; }";
+const EMPTY_TREE: Str = "{ if self . root == none_id ( ) { return Option :: None ; }";
+
+copy enum Rule {
+    ArenaFrame,
+    ArenaPair,
+    ArenaStore,
+    ArenaFresh,
+    ArenaReject,
+    ArenaPad,
+    ArenaAppend
+}
+copy struct Post {
+    rule: Rule,
+    start: u64,
+    end: u64
+}
+
+fn claim(inout p: Parser, in src: Slice[u8], op: u64) -> Option[Rule] {
+    let start = p.pos;
+    p.pos = op;
+    let (rule, pattern) = if spells(in p, in src, in ARENA) {
+        (Rule::ArenaFrame, "arena . len ( ) == old ( arena . len ( ) )")
+    } else if spells(in p, in src, in "copy_parent_range") {
+        (Rule::ArenaFrame, "target . len ( ) == old ( target . len ( ) )")
+    } else if spells(in p, in src, in "copy_leaf_entries") {
+        (
+            Rule::ArenaPair,
+            "keys . len ( ) == old ( keys . len ( ) ) && ids . len ( ) == old ( ids . len ( ) )"
+        )
+    } else if spells(in p, in src, in "insert_leaf_entries") {
+        (Rule::ArenaStore, "slot < ids . len ( ) == > ids [ slot ] == v")
+    } else if spells(in p, in src, in "insert_leaf_row") {
+        (
+            Rule::ArenaStore,
+            "leaf < counts . len ( ) == > counts [ leaf ] == wrapping_add ( old ( counts [ leaf ] ) , 1 )"
+        )
+    } else if spells(in p, in src, in "split_leaf_rows") {
+        (Rule::ArenaStore, "right < counts . len ( ) == > counts [ right ] == LEAF_SPLIT_AT")
+    } else if spells(in p, in src, in "push_value") {
+        (Rule::ArenaFresh, "result == old ( vals . len ( ) ) && result < vals . len ( )")
+    } else if spells(in p, in src, in "link_leaf_after") {
+        (Rule::ArenaStore, "leaf < forward . len ( ) == > forward [ leaf ] == right")
+    } else if spells(in p, in src, in "append_parent_entries")
+        || spells(in p, in src, in "append_parent_row")
+    {
+        (Rule::ArenaAppend, "kids . len ( ) > old ( kids . len ( ) )")
+    } else if spells(in p, in src, in "write_internal_row") {
+        (Rule::ArenaStore, "node < counts . len ( ) == > counts [ node ] == count")
+    } else if spells(in p, in src, in "pad_node_row") {
+        (Rule::ArenaPad, "arena . len ( ) == wrapping_add ( old ( arena . len ( ) ) , count )")
+    } else if spells(in p, in src, in "allocate_leaf")
+        || spells(in p, in src, in "allocate_internal")
+    {
+        (Rule::ArenaFresh, "result == old ( counts . len ( ) ) && result < counts . len ( )")
+    } else if spells(in p, in src, in "new_leaf") {
+        (
+            Rule::ArenaFresh,
+            "result == old ( self . lcount . len ( ) ) && result < self . lcount . len ( )"
+        )
+    } else if spells(in p, in src, in "new_internal") {
+        (
+            Rule::ArenaFresh,
+            "result == old ( self . icount . len ( ) ) && result < self . icount . len ( )"
+        )
+    } else if spells(in p, in src, in "insert_parent") {
+        (Rule::ArenaFrame, "self . len == old ( self . len )")
+    } else if spells(in p, in src, in "write_internal") {
+        (Rule::ArenaStore, "node < self . icount . len ( ) == > self . icount [ node ] == count")
+    } else if spells(in p, in src, in "take_value") {
+        (Rule::ArenaReject, "id >= old ( self . vals . len ( ) ) == > result = ~ = Option :: None")
+    } else if spells(in p, in src, in "remove") {
+        (Rule::ArenaReject, "old ( self . root ) == none_id ( ) == > result = ~ = Option :: None")
+    } else {
+        return Option::None;
+    };
+    p.pos = start;
+    if !words(inout p, in src, in pattern) || kind(in p) != k_l_brace() {
+        return Option::None;
+    }
+    // These two methods are not reachable by insert. Check their signatures
+    // and early-return paths explicitly. No later path can change the result.
+    if rule == Rule::ArenaReject {
+        let post = p.pos;
+        let end = p.last_end;
+        p.pos = op;
+        let take = take_word(inout p, in src, in "take_value");
+        let signature = if take {
+            words(inout p, in src, in "( inout self , id : u64 , k : K ) -> Option [ V ]")
+        } else {
+            words(inout p, in src, in "remove ( inout self , k : K ) -> Option [ V ]")
+        };
+        p.pos = post;
+        if !signature || !words(inout p, in src, in if take { TAKE_GUARD } else { EMPTY_TREE }) {
+            return Option::None;
+        }
+        p.last_end = end;
+    }
+    Option::Some(rule)
+}
+
+fn selected(inout p: Parser, in src: Slice[u8], in name: Str, all: bool) -> Option[Post] {
+    if !words(inout p, in src, in EDIT_IMPORT) {
+        return Option::None;
+    }
+    let mut receiver = false;
+    while kind(in p) != k_eof() && !spells(in p, in src, in "test") {
+        if spells(in p, in src, in "impl") {
+            receiver = true;
+        }
+        if !take_word(inout p, in src, in "fn") {
+            advance(inout p);
+            continue;
+        }
+        let op = p.pos;
+        // A same-named method cannot claim a free helper's summary.
+        let method = spells(in p, in src, in "new_leaf")
+            || spells(in p, in src, in "new_internal")
+            || spells(in p, in src, in "insert_parent")
+            || spells(in p, in src, in "write_internal")
+            || spells(in p, in src, in "take_value")
+            || spells(in p, in src, in "remove");
+        let wanted = receiver == method && (all || spells(in p, in src, in name));
+        while kind(in p) != k_l_brace() {
+            if kind(in p) == k_eof() {
+                return Option::None;
+            }
+            let start = w32(in p.tokens.start, p.pos);
+            if take_word(inout p, in src, in "ensures") {
+                if !wanted {
+                    return Option::None;
+                }
+                let rule = claim(inout p, in src, op)?;
+                return Option::Some(Post { rule: rule, start: start, end: p.last_end });
+            }
+            advance(inout p);
+        }
+        if !body(inout p) {
+            return Option::None;
+        }
+    }
+    Option::None
+}
+
+// Use an arbitrary Boolean observation of the selected word or option.
+// A checked final try_set updates that observation precisely on a live
+// index. Propagation leaves the dense length untouched on either exit.
+// The copy recurrence consists only of a try_set (length preserving)
+// followed by its shorter recursive call.
+fn observe(rule: Rule, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let guard = atom(inout f)?;
+    let old = atom(inout f)?;
+    let value = atom(inout f)?;
+    let other = atom(inout f)?;
+    let mut pre = assume(inout f, guard, guard)?;
+    let (actual, expected) = match rule {
+        Rule::ArenaStore => (branch(inout f, guard, value, old)?, value),
+        Rule::ArenaReject => (branch(inout f, guard, value, other)?, value),
+        Rule::ArenaFrame => {
+            // value is the observation returned by the shorter invocation.
+            // On the recursive edge, instantiate the preservation IH.
+            let forward = assume(inout f, value, old)?;
+            let backward = assume(inout f, old, value)?;
+            let ih = assertion(inout f, forward, backward)?;
+            pre = assume(inout f, guard, ih)?;
+            (branch(inout f, guard, value, old)?, old)
+        },
+        Rule::ArenaPair => {
+            let first = branch(inout f, guard, old, old)?;
+            let second = branch(inout f, guard, other, other)?;
+            (branch(inout f, value, first, second)?, branch(inout f, value, old, other)?)
+        },
+        _ => return Option::None,
+    };
+    let forward = assume(inout f, actual, expected)?;
+    let backward = assume(inout f, expected, actual)?;
+    let same = assertion(inout f, forward, backward)?;
+    let post = if rule == Rule::ArenaStore || rule == Rule::ArenaReject {
+        assume(inout f, guard, same)?
+    } else {
+        same
+    };
+    Option::Some(check_with_receipts(in f.tags, in f.a, in f.b, pre, post, budget, inout receipts))
+}
+
+// A successful push adds one to the mathematical length. No allocation
+// failure is a normal return. The unconditional child push precedes an
+// optional one and any recursion, all of which can only increase length.
+// For allocation the returned local is the entry length by substitution,
+// and the single push makes this index live (the extra suffix is empty).
+// For padding, prove (len+1)+(n-1) = len+n, then project modulo 2^64.
+// The count-zero edge returns the original length directly.
+fn growth(rule: Rule, in clause: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let padding = rule == Rule::ArenaPad;
+    let mut arena = new(2);
+    let len = variable(inout arena, 0)?;
+    let extra = variable(inout arena, 1)?;
+    let zero = literal(inout arena, 0);
+    let one = literal(inout arena, 1);
+    let pushed = combine(inout arena, len, one, false)?;
+    let mut pre = ChunkSeq::new[Inequality]();
+    pre.push(Inequality { lhs: zero, rhs: len, strict: false });
+    pre.push(Inequality { lhs: zero, rhs: extra, strict: padding });
+    let path = ChunkSeq::new[Inequality]();
+    let rest = if padding {
+        combine(inout arena, extra, one, true)?
+    } else if rule == Rule::ArenaFresh {
+        zero
+    } else {
+        extra
+    };
+    let actual = combine(inout arena, pushed, rest, false)?;
+    let expected = if padding {
+        combine(inout arena, len, extra, false)?
+    } else {
+        len
+    };
+    if contradiction_with_receipts(
+        in arena,
+        in pre,
+        in path,
+        Option::None,
+        in clause,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return Option::None;
+    }
+    let low = Inequality { lhs: actual, rhs: expected, strict: padding };
+    let status = contradiction_with_receipts(
+        in arena,
+        in pre,
+        in path,
+        Option::Some(low),
+        in clause,
+        budget,
+        inout receipts
+    );
+    if status != VERIFIED || !padding {
+        return Option::Some(status);
+    }
+    let high = Inequality { lhs: expected, rhs: actual, strict: true };
+    Option::Some(contradiction_with_receipts(
+        in arena,
+        in pre,
+        in path,
+        Option::Some(high),
+        in clause,
+        budget,
+        inout receipts
+    ))
+}
+
+fn typed_unit(inout p: Parser, in src: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut d = diags_new();
+    let mut tokens = lex_spec_with_limits(
+        in src,
+        inout d,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if tokens.rejected || tokens.limited || d.code.len() != 0 {
+        return Option::None;
+    }
+    swap(inout p.tokens, inout tokens);
+    p.pos = 0;
+    p.last_end = 0;
+    while trivia_kind(kind(in p)) {
+        p.pos = wrapping_add(p.pos, 1);
+    }
+    let merged = reassemble(inout p, in src, in "".as_bytes());
+    swap(inout p.tokens, inout tokens);
+    let whole = merged?;
+    let executable = String::from_utf8(in whole.as_slice())?;
+    if !ordinary_module(in executable.as_str()) || !checked_collects_clean(in executable.as_str()) {
+        return Option::None;
+    }
+    Option::Some(whole)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let post = selected(inout p, in src, in name, all)?;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, post.start, post.end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let whole = typed_unit(inout p, in erased.as_slice())?;
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in whole.as_slice());
+    }
+    let result = if post.rule == Rule::ArenaAppend
+        || post.rule == Rule::ArenaPad
+        || post.rule == Rule::ArenaFresh
+    {
+        growth(post.rule, in src[post.start..post.end], budget, inout receipts)
+    } else {
+        observe(post.rule, budget, inout receipts)
+    };
+    if result != Option::Some(VERIFIED) {
+        return Option::Some(unlocated(INVALID));
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

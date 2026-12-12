@@ -1,0 +1,490 @@
+// Executions of the helpers in the closed sort graph. The same
+// transition checks used by sort and stable_sort validate every helper.
+// Each annotation is projected back onto its actual declaration.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, ordinary_module, spec_parser, spells,
+    take_word, unlocated, words
+};
+use self::sort_steps::{Insertion, insertion, passes, quick, standard_control};
+use self::replay::Capture;
+use @vesper/front::kinds::{k_eof, k_fn};
+use @vesper/front::util::w32;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, REFUTED, VERIFIED, UNKNOWN};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/sugar::driver::{expand_module, imports_none};
+
+pub const CONTROL: Str = "pub sugar while";
+const PAIR_GOALS: u64 = 2;
+const RANGE_GOALS: u64 = 3;
+copy enum Step {
+    Sorted,
+    BoundaryGuard,
+    InsertRange,
+    QuickRange,
+    Sift,
+    Heap,
+    Merge,
+    Median,
+    Pivot
+}
+
+fn clause(inout p: Parser, in src: Slice[u8], target: u64) -> Option[Step] {
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "merge")
+        && words(
+            inout p,
+            in src,
+            in "lo == mid && mid == hi == > dst . view ( ) = ~ = old ( dst . view ( ) )"
+        )
+    {
+        return Option::Some(Step::Merge);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "pass")
+        && words(inout p, in src, in "n == 0 == > dst . view ( ) = ~ = old ( dst . view ( ) )")
+    {
+        return Option::Some(Step::BoundaryGuard);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "merge_runs")
+        && words(inout p, in src, in "n <= run == > s . view ( ) = ~ = old ( s . view ( ) )")
+    {
+        return Option::Some(Step::BoundaryGuard);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "is_sorted")
+        && words(inout p, in src, in "s . len ( ) <= 1 == > result")
+    {
+        return Option::Some(Step::Sorted);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "insertion")
+        && words(
+            inout p,
+            in src,
+            in "wrapping_add ( lo , 1 ) >= hi == > s . view ( ) = ~ = old ( s . view ( ) )"
+        )
+    {
+        return Option::Some(Step::InsertRange);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "sift")
+        && words(
+            inout p,
+            in src,
+            in "start >= ( n >> 1 ) == > s . view ( ) = ~ = old ( s . view ( ) )"
+        )
+    {
+        return Option::Some(Step::Sift);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "heapsort")
+        && words(
+            inout p,
+            in src,
+            in "wrapping_sub ( hi , lo ) <= 1 == > s . view ( ) = ~ = old ( s . view ( ) )"
+        )
+    {
+        return Option::Some(Step::Heap);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "median3")
+        && words(
+            inout p,
+            in src,
+            in "forall ( | i : u64 | ( i < s . len ( ) && i != a && i != b && i != c ) == > s [ i ] = ~ = old ( s [ i ] ) )"
+        )
+    {
+        return Option::Some(Step::Median);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "partition_at")
+        && words(inout p, in src, in "result < s . len ( ) == > s [ result ] = ~ = p")
+    {
+        return Option::Some(Step::Pivot);
+    }
+    if self::boolean_contract::token_spells(in p.tokens, target, in src, in "quick")
+        && words(
+            inout p,
+            in src,
+            in "lo0 < hi0 && wrapping_sub ( hi0 , lo0 ) == 1 == > s . view ( ) = ~ = old ( s . view ( ) )"
+        )
+    {
+        return Option::Some(Step::QuickRange);
+    }
+    Option::None
+}
+
+// Read the polarity separately. Both polarities type-check, but the
+// unnegated predicate rejects the ordered pair [0, 0].
+fn sorted(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(
+        inout p,
+        in src,
+        in "pub fn is_sorted [ T : mod copy + Ord ] ( in s : Slice [ T ] ) -> bool { all { {"
+    ) {
+        return Option::None;
+    }
+    let negated = take_word(inout p, in src, in "!");
+    if !(
+        words(
+            inout p,
+            in src,
+            in "lt_at ( in s , i , wrapping_sub ( i , 1 ) ) } | i in 1 .. s . len ( ) } }"
+        )
+            && words(inout p, in src, in self::sort_steps::COMPARE_HEADER)
+            && self::sort_steps::comparator(inout p, in src) == Option::Some((true, false))
+            && words(inout p, in src, in self::sort_steps::INDEX_HEADER)
+            && self::sort_steps::load_pair(inout p, in src)
+            && words(inout p, in src, in "lt ( a , b ) }")
+            // The first pattern only matches zip. Check that the next pattern
+        // iterates the supplied range with a true initial accumulator.
+        && words(
+            inout p,
+            in src,
+            in "pub sugar all : tag { rule ( all { $ predicate : block | $ pair : pat in zip {"
+        )
+            && self::declaration_context::skip_to(inout p, in src, in "}")
+            && words(inout p, in src, in "} ) => {")
+            && self::declaration_context::skip_to(inout p, in src, in "}")
+            && words(
+                inout p,
+                in src,
+                in "rule ( all { $ predicate : block | $ element : pat in $ lo : expr .. $ hi : expr } ) => { {"
+            )
+            && words(
+                inout p,
+                in src,
+                in "let mut accepted = true ; for $ element in $ lo .. $ hi { if ! $ predicate { accepted = false ; break ; } } accepted } }"
+            )
+            && words(
+                inout p,
+                in src,
+                in "rule ( all { $ predicate : block | $ element : pat in $ source : expr } ) => {"
+            )
+            && self::declaration_context::skip_to(inout p, in src, in "}")
+            && take_word(inout p, in src, in "}")
+    ) {
+        return Option::None;
+    }
+    Option::Some(negated)
+}
+
+fn range_order(step: Step) -> bool {
+    step == Step::InsertRange
+        || step == Step::QuickRange
+        || step == Step::Heap
+        || step == Step::Pivot
+}
+
+fn law_guard(inout p: Parser, in src: Slice[u8], step: Step) -> bool {
+    let interval = if step == Step::QuickRange {
+        words(inout p, in src, in "ensures ( lo0 <= hi0 && hi0 <= s . len ( )")
+    } else if step == Step::Pivot {
+        words(
+            inout p,
+            in src,
+            in "ensures ( lo < hi && wrapping_add ( lo , 1 ) < hi && hi <= s . len ( ) && p = ~ = old ( s [ lo ] )"
+        )
+    } else {
+        words(inout p, in src, in "ensures ( lo <= hi && hi <= s . len ( )")
+    };
+    interval
+        && words(inout p, in src, in "&& forall ( | a : T | a . cmp ( a ) == Equal )")
+        && words(
+            inout p,
+            in src,
+            in "&& forall ( | a : T , b : T | ( a . cmp ( b ) == Less ) == ( b . cmp ( a ) == Greater ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "&& forall ( | a : T , b : T , c : T | ( a . cmp ( b ) != Greater && b . cmp ( c ) != Greater ) == > a . cmp ( c ) != Greater ) ) == >"
+        )
+}
+
+fn ordered_cells(inout p: Parser, in src: Slice[u8], step: Step) -> bool {
+    if step == Step::Pivot {
+        return words(
+            inout p,
+            in src,
+            in "lo <= result && result < hi && forall ( | i : u64 | ( lo <= i && i < result ) == > s [ i ] . cmp ( p ) != Greater )"
+        )
+            && words(
+                inout p,
+                in src,
+                in "&& forall ( | i : u64 | ( result < i && i < hi ) == > p . cmp ( s [ i ] ) != Greater )"
+            );
+    }
+    if step == Step::QuickRange {
+        return words(
+            inout p,
+            in src,
+            in "forall ( | i : u64 , j : u64 | ( lo0 <= i && i < j && j < hi0 ) == > s [ i ] . cmp ( s [ j ] ) != Greater )"
+        );
+    }
+    words(
+        inout p,
+        in src,
+        in "forall ( | i : u64 , j : u64 | ( lo <= i && i < j && j < hi ) == > s [ i ] . cmp ( s [ j ] ) != Greater )"
+    )
+}
+
+// The law and frame bounds must refer to this declaration's own cursors.
+// A guarded swap preserves origins even for invalid indices and arbitrary
+// comparators, so sift and median3 require no law or interval premise.
+fn range_claims(inout p: Parser, in src: Slice[u8], step: Step) -> bool {
+    if range_order(step) {
+        if !law_guard(inout p, in src, step)
+            || !ordered_cells(inout p, in src, step)
+            || !law_guard(inout p, in src, step)
+        {
+            return false;
+        }
+    } else if step == Step::Sift || step == Step::Median {
+        if !take_word(inout p, in src, in "ensures") {
+            return false;
+        }
+    } else {
+        return true;
+    }
+    if !words(inout p, in src, in "exists ( | q : Seq [ u64 ] | q . len ( ) == s . len ( )")
+        || !words(
+            inout p,
+            in src,
+            in "&& forall ( | i : u64 | i < s . len ( ) == > q [ i ] < s . len ( ) && s [ i ] = ~ = old ( s [ q [ i ] ] ) )"
+        )
+    {
+        return false;
+    }
+    if step == Step::QuickRange {
+        if !words(
+            inout p,
+            in src,
+            in "&& forall ( | i : u64 | ( i < s . len ( ) && ( i < lo0 || i >= hi0 ) ) == > q [ i ] == i )"
+        ) {
+            return false;
+        }
+    } else if range_order(step)
+        && !words(
+            inout p,
+            in src,
+            in "&& forall ( | i : u64 | ( i < s . len ( ) && ( i < lo || i >= hi ) ) == > q [ i ] == i )"
+        )
+    {
+        return false;
+    }
+    words(
+        inout p,
+        in src,
+        in "&& forall ( | i : u64 , j : u64 | ( i < j && j < s . len ( ) ) == > q [ i ] != q [ j ] ) )"
+    )
+}
+
+fn graph(in src: Slice[u8], step: Step) -> Option[(bool, Option[Insertion])] {
+    let mut t = spec_parser(in src, false)?;
+    let mut negated = true;
+    let mut checked: Option[Insertion] = Option::None;
+    if step == Step::Sorted {
+        negated = sorted(inout t, in src)?;
+    } else {
+        let stable = spells(in t, in src, in "const");
+        if stable && !passes(inout t, in src) {
+            return Option::None;
+        }
+        let held = insertion(inout t, in src, stable)?;
+        checked = Option::Some(held);
+        if !held.on_less
+            || held.otherwise
+            || !held.moves_old
+            || !held.places_held
+            || (!stable && !quick(inout t, in src))
+        {
+            return Option::None;
+        }
+    }
+    if !standard_control(inout t, in src) {
+        return Option::None;
+    }
+    Option::Some((negated, checked))
+}
+
+// One step of the range rule of all. The implementation tests this
+// pair before the remaining pairs. The specification requires both
+// conjuncts. Quantify over the suffix result and distinguishable return
+// observations. SortPartitionSource.sorted_scan proves the range induction.
+fn adjacent(negated: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let less = atom(inout f)?;
+    let rest = atom(inout f)?;
+    let yes = atom(inout f)?;
+    let no = atom(inout f)?;
+    let suffix = branch(inout f, rest, yes, no)?;
+    let actual = if negated {
+        branch(inout f, less, no, suffix)?
+    } else {
+        branch(inout f, less, suffix, no)?
+    };
+    let ordered = branch(inout f, less, no, yes)?;
+    let expected = branch(inout f, rest, ordered, no)?;
+    let forward = assume(inout f, actual, expected)?;
+    let reverse = assume(inout f, expected, actual)?;
+    let agrees = assertion(inout f, forward, reverse)?;
+    let every = assume(inout f, less, less)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        every,
+        agrees,
+        budget,
+        inout receipts
+    ))
+}
+
+fn transfer(step: Step, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let before = atom(inout f)?;
+    let changed = atom(inout f)?;
+    let first = atom(inout f)?;
+    let second = atom(inout f)?;
+    let third = atom(inout f)?;
+    let truth = assume(inout f, before, before)?;
+    let expected = if step == Step::Sorted { truth } else { before };
+    // Observations range over arbitrary payload bits. For the final
+    // partition store, before denotes the supplied pivot, and changed
+    // denotes the previous destination. For a loop these are the old
+    // cell and the unconstrained outcome after entering the loop.
+    let (guard, after) = if step == Step::Median {
+        let pair = assertion(inout f, first, second)?;
+        let outside = assertion(inout f, pair, third)?;
+        let ab = branch(inout f, pair, before, changed)?;
+        let bc = assertion(inout f, second, third)?;
+        let middle = branch(inout f, bc, ab, changed)?;
+        let last = branch(inout f, pair, middle, changed)?;
+        (outside, last)
+    } else if step == Step::Merge || step == Step::Heap {
+        let both = assertion(inout f, first, second)?;
+        let next = branch(inout f, first, before, changed)?;
+        (both, branch(inout f, second, next, changed)?)
+    } else {
+        (first, branch(inout f, first, expected, changed)?)
+    };
+    let forward = assume(inout f, after, expected)?;
+    let reverse = assume(inout f, expected, after)?;
+    let same = assertion(inout f, forward, reverse)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        guard,
+        same,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let mut selected: Option[u64] = Option::None;
+    while kind(in p) != k_eof() && !spells(in p, in src, in "ensures") {
+        if kind(in p) == k_fn() {
+            advance(inout p);
+            selected = if all || spells(in p, in src, in name) {
+                Option::Some(p.pos)
+            } else {
+                Option::None
+            };
+        } else {
+            advance(inout p);
+        }
+    }
+    let target = selected?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures") {
+        return Option::None;
+    }
+    let step = clause(inout p, in src, target)?;
+    let comparison = w32(in p.tokens.start, p.pos);
+    if !range_claims(inout p, in src, step) {
+        return Option::None;
+    }
+    if step == Step::Sorted
+        && !words(
+            inout p,
+            in src,
+            in "ensures result == forall ( | i : u64 | ( 0 < i && i < s . len ( ) ) == > s [ i ] . cmp ( s [ wrapping_sub ( i , 1 ) ] ) != Less )"
+        )
+    {
+        return Option::None;
+    }
+    if !spells(in p, in src, in "{") {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let (negated, checked) = graph(in erased.as_slice(), step)?;
+    let expanded = match expand_module(in erased, in imports_none()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::None,
+    };
+    let executable = String::from_utf8(in expanded.source.as_slice())?;
+    if !ordinary_module(in executable.as_str()) || !checked_collects_clean(in executable.as_str()) {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        let count = if range_order(step) {
+            RANGE_GOALS
+        } else if step == Step::Sorted || step == Step::Sift || step == Step::Median {
+            PAIR_GOALS
+        } else {
+            1
+        };
+        capture = Capture::CountedCollectionGoals(count);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in expanded.source.as_slice());
+    }
+    if transfer(step, budget, inout receipts)? != VERIFIED {
+        return Option::None;
+    }
+    if step == Step::Sorted {
+        let status = adjacent(negated, budget, inout receipts)?;
+        if status == REFUTED && !negated {
+            return Option::Some(Report { status: status, start: comparison, end: end });
+        }
+        if status != VERIFIED || !negated {
+            return Option::None;
+        }
+    }
+    if range_order(step)
+        && self::sort_contract::decision(checked?, true, budget, inout receipts)? != VERIFIED
+    {
+        return Option::None;
+    }
+    if step == Step::InsertRange || step == Step::QuickRange {
+        if self::sort_contract::payload(checked?, budget, inout receipts)? != VERIFIED {
+            return Option::None;
+        }
+    } else if step == Step::Heap
+        || step == Step::Pivot
+        || step == Step::Median
+        || step == Step::Sift
+    {
+        if self::sort_contract::exchange_goal(true, budget, inout receipts)? != VERIFIED {
+            return Option::None;
+        }
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

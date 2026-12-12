@@ -517,7 +517,56 @@ fn lean_cases(r: &mut Runner, lean: &str) {
         "Loop",
         "partial def Example.loop (n : Nat) : Nat := Example.loop n\ntheorem Example.ok : True := True.intro\n",
     );
-    audit(r, root, "Loop", &["--theorem", "Example.ok", "--json"]);
+    assert!(
+        !audit(r, root, "Loop", &["--theorem", "Example.ok", "--json"])
+            .status
+            .success()
+    );
+    compile(
+        lean,
+        root,
+        "TotalRecursion",
+        r#"namespace Example
+inductive Frame where
+  | hole
+  | add (inner : Frame) (offset : Nat)
+
+def plug : Frame → Nat → Nat
+  | .hole, value => value
+  | .add inner offset, value => plug inner value + offset
+
+theorem plug_two : plug (.add .hole 1) 1 = 2 := rfl
+end Example
+"#,
+    );
+    assert!(
+        audit(
+            r,
+            root,
+            "TotalRecursion",
+            &["--theorem", "Example.plug_two", "--json"]
+        )
+        .status
+        .success()
+    );
+    compile(
+        lean,
+        root,
+        "UnsafeLookalike",
+        "def Example.count (n : Nat) : Nat := n\n\
+         unsafe def Example.count._unsafe_rec (n : Nat) : Nat := n\n\
+         theorem Example.count_two : Example.count 2 = 2 := rfl\n",
+    );
+    assert!(
+        !audit(
+            r,
+            root,
+            "UnsafeLookalike",
+            &["--theorem", "Example.count_two", "--json"]
+        )
+        .status
+        .success()
+    );
     // A timeout too short for any replay.
     audit(
         r,

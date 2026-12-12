@@ -13,6 +13,17 @@ pub type Slot = u32;
 /// A code label (function entries, blocks and abort exits).
 pub type Label = u32;
 
+/// How a machine word is interpreted by the range model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordRead {
+    Raw,
+    Unsigned,
+    Signed,
+}
+impl WordRead {
+    pub const ALL: [Self; 3] = [Self::Raw, Self::Unsigned, Self::Signed];
+}
+
 /// Abort exits: every trap jumps to one of these program-wide labels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrapKind {
@@ -284,6 +295,11 @@ pub enum Lir {
         dst: Slot,
         index: u32,
     },
+    ReadOut {
+        dst: Slot,
+        index: u32,
+        mode: WordRead,
+    },
     /// Incoming area (parameters, results, `inout` write-back).
     LoadIn {
         dst: Slot,
@@ -293,12 +309,13 @@ pub enum Lir {
         index: u32,
         src: Slot,
     },
-    /// `dst := heap[slot ptr + offset]`: a word of a region payload. Heap
-    /// words are addressed by word index; region handles are such indices.
+    /// `dst := heap[slot ptr + offset]`. Heap words are addressed by word
+    /// index. An interpreted load reads the full-width signed or unsigned word.
     LoadPtr {
         dst: Slot,
         ptr: Slot,
         offset: u32,
+        mode: WordRead,
     },
     /// `heap[slot ptr + offset] := src`.
     StorePtr {
@@ -564,10 +581,14 @@ pub fn select(row: &Lir) -> Vec<M> {
         Lir::FNeg { dst, a } => vec![Ld(R0, Loc::Slot(a)), FNeg, St(Loc::Slot(dst), R0)],
         Lir::FCompare { cond, dst, a, b } => binary(a, b, &[FCmp(cond)], dst),
         Lir::StoreOut { index, src } => vec![Ld(R0, Loc::Slot(src)), St(Loc::Out(index), R0)],
-        Lir::LoadOut { dst, index } => vec![Ld(R0, Loc::Out(index)), St(Loc::Slot(dst), R0)],
+        Lir::LoadOut { dst, index } | Lir::ReadOut { dst, index, .. } => {
+            vec![Ld(R0, Loc::Out(index)), St(Loc::Slot(dst), R0)]
+        }
         Lir::LoadIn { dst, index } => vec![Ld(R0, Loc::In(index)), St(Loc::Slot(dst), R0)],
         Lir::StoreIn { index, src } => vec![Ld(R0, Loc::Slot(src)), St(Loc::In(index), R0)],
-        Lir::LoadPtr { dst, ptr, offset } => {
+        Lir::LoadPtr {
+            dst, ptr, offset, ..
+        } => {
             vec![Ld(R1, Loc::Slot(ptr)), LdH(offset), St(Loc::Slot(dst), R0)]
         }
         Lir::StorePtr { ptr, offset, src } => {
@@ -694,6 +715,7 @@ pub fn table_rows() -> Vec<(String, Lir)> {
                 dst,
                 ptr: a,
                 offset: 3,
+                mode: WordRead::Raw,
             },
         ),
         (

@@ -5,13 +5,16 @@ use @vesper-std/fs::{IoError, read_path_limit, write};
 use @vesper-std/hash::blake3::Digest;
 use @vesper/verify-source::replay::Capture;
 use @vesper/verify-source::trusted::{TrustPolicy, empty, parse_pin};
-use @vesper/verify-source::boolean_contract::{file_report_with_trust, file_report_with_batch};
+use @vesper/verify-source::boolean_contract::{
+    file_report_with_trust, file_report_with_batch, file_report_with_replay
+};
 use @vesper/verify-source::component_cache::{plan, load, named_group};
 use @vesper/coma::receipt_stream::{
     Receipts, disabled, begin, enable_audit, require_coverage, all_replayed, manifest,
     MAX_RECEIPT_BYTES
 };
 use @vesper/coma::contract::VERIFIED;
+use @vesper/coma::receipt_manifest::num;
 
 const SOURCE: Str = "input.ves";
 const COMPONENT: Str = "component.txt";
@@ -157,5 +160,51 @@ pub fn main(reuse: bool, budget: u64, complete: bool) -> bool eff [Ffi[StdFs]] {
     } with {
         return result => result,
         raise(_, _) => false,
+    }
+}
+
+fn counted_goals(in kind: Str, count: u64) -> String {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in kind.as_bytes());
+    bytes.extend(in " ".as_bytes());
+    num(inout bytes, count);
+    String::from_utf8(in bytes.as_slice()).unwrap_or(String::new())
+}
+
+// The coverage task supplies one lifted contract, with any plain helpers.
+// An empty result means no verifier enumerated a complete goal list.
+pub fn goal_count() -> String eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let source = read_path_limit(
+            in SOURCE.as_bytes(),
+            wrapping_add(max_contract_source_bytes(), 1)
+        );
+        if source.len() > max_contract_source_bytes() {
+            return String::new();
+        }
+        let text = match String::from_utf8(in source.as_slice()) {
+            Option::Some(text) => text,
+            Option::None => return String::new(),
+        };
+        let mut tape = disabled();
+        let mut capture = Capture::CountGoals;
+        let _report = file_report_with_replay(
+            in text.as_str(),
+            DEFAULT_SEARCH_BUDGET,
+            inout tape,
+            inout capture
+        );
+        match capture {
+            Capture::CountedWordGoals(count) => counted_goals(in "word", count),
+            Capture::CountedIntegerGoals(count) => counted_goals(in "integer_proposition", count),
+            Capture::CountedCollectionGoals(count) => counted_goals(in "collection", count),
+            Capture::CountedBooleanGoals(count) => counted_goals(in "boolean", count),
+            Capture::CountedCompilerStructuralGoals(count) =>
+                counted_goals(in "compiler_structural", count),
+            _ => String::new(),
+        }
+    } with {
+        return result => result,
+        raise(_, _) => String::new(),
     }
 }

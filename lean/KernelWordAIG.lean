@@ -27,6 +27,23 @@ private def unpack (wire : Nat) : Lit := (wire / 2 - 1, wire % 2 == 0)
 private def value (v : Assignment) (l : Lit) : Bool := v l.1 == l.2
 private def neg (l : Lit) : Lit := (l.1, !l.2)
 private def gate (q : Query) (i : Nat) : Gate := q.gates[i]?.getD default
+
+/-- The receipt kernel stores a literal's polarity in its low bit. Toggling
+that bit decodes to negation of the original literal. -/
+theorem unpack_xor_one (wire : UInt64) :
+    unpack (wire ^^^ 1).toNat = neg (unpack wire.toNat) := by
+  have quotient : (wire ^^^ 1).toNat / 2 = wire.toNat / 2 := by
+    rw [UInt64.toNat_xor]
+    change (wire.toNat ^^^ 1) / 2 = _
+    simp [Nat.xor_div_two]
+  have flipped : (wire ^^^ 1).toNat % 2 = 1 ↔ wire.toNat % 2 = 0 := by
+    rw [UInt64.toNat_xor]
+    change (wire.toNat ^^^ 1) % 2 = 1 ↔ _
+    rw [Nat.xor_mod_two_eq_one]
+    omega
+  have opposite : (wire ^^^ 1).toNat % 2 = 0 ↔ ¬wire.toNat % 2 = 0 := by omega
+  simp only [unpack, neg, quotient, Bool.beq_eq_decide_eq, opposite, decide_not]
+
 private def consistent (q : Query) (v : Assignment) : Prop :=
   ∀ i < q.gates.size, v (q.inputs + i) = (value v (gate q i).1 && value v (gate q i).2)
 

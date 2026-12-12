@@ -538,4 +538,20 @@ theorem manifest_to_capability_projection (parse : ByteArray → Option (Documen
     (committed_row_exact reran settled p c).symm)
 
 end LoomProjection
+
+theorem extracted_test_tables_preserve_published_capabilities {Entry State Caps : Type}
+    (root table : Entry → Bool) (name : Entry → String)
+    (decode : State → Entry → State) (publish : State → Caps) (initial : State)
+    (before overlay after : List Entry)
+    (testOnly : ∀ entry ∈ overlay, root entry = true ∧ table entry = true ∧
+      (name entry = "dev-dependencies" ∨ name entry = "test-sandbox" ∨
+        name entry = "test-containers" ∨ name entry = "test-artifacts")) :
+    let skip := fun entry => omit_unknown_field (root entry) (table entry) (name entry)
+    let step := AnvilIntegrationSafety.productionStep skip decode
+    publish ((before ++ overlay ++ after).foldl step initial) =
+      publish ((before ++ after).foldl step initial) := by
+  exact AnvilIntegrationSafety.dev_sandbox_preserves_published_capabilities
+    _ decode publish initial before overlay after
+    (fun entry mem => (omitted_fields_are_exact _ _ _).2 (testOnly entry mem))
+
 end Vesper

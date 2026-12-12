@@ -1,0 +1,173 @@
+// Projection obligations. A false rejection and an absent Option are
+// both represented by the failure bit. All subsequent results and all
+// outcomes of opaque callees are independent propositional variables.
+use self::boolean_constants;
+use self::affine_state::{Inequality, new, variable, literal, combine};
+use @vesper/coma::recipe::{Formula, formula_new, atom, assume, assertion, branch};
+use @vesper/coma::receipt_stream::Receipts;
+use @vesper/coma::contract::check_with_receipts;
+
+pub copy enum Case {
+    FieldCount,
+    ChildRead,
+    ArenaShape,
+    InitialModel,
+    StepBounds,
+    ReplayBound,
+    ClashBounds,
+    LemmaBound,
+    TheoryBound,
+    EncodeBounds,
+    DataBound,
+    BlockingLength,
+    CnfTag,
+    MixedTag,
+    IntegerTag,
+    DatatypeTag
+}
+
+const ARENA_COMPARISONS: u64 = 7;
+const ENCODE_COMPARISONS: u64 = 3;
+const STEP_COMPARISONS: u64 = 2;
+
+// The empty range starts with a new sequence. After i iterations,
+// length = i. Prove the successor step with an unconstrained natural
+// index. The missing push has the concrete counterexample model=[0].
+fn length(push: bool, in clause: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut a = new(1);
+    let i = variable(inout a, 0)?;
+    let zero = literal(inout a, 0);
+    let one = literal(inout a, 1);
+    let mut path = ChunkSeq::new[Inequality]();
+    path.push(Inequality { lhs: zero, rhs: i, strict: false });
+    let expected = combine(inout a, i, one, false)?;
+    let actual = if push {
+        combine(inout a, one, i, false)?
+    } else {
+        i
+    };
+    Option::Some(
+        self::scan_guard::discharge(
+            in a,
+            in path,
+            expected,
+            actual,
+            in clause,
+            budget,
+            inout receipts
+        )
+    )
+}
+
+// For any bit of any read, compare the fallback selected by at with
+// try_get(...).unwrap_or(0). Congruence through wrapping arithmetic
+// then applies at the two call sites, even at the maximum word index.
+fn read_bit(inout f: Formula, truth: u64, falsity: u64) -> Option[u64] {
+    let inside = atom(inout f)?;
+    let bit = atom(inout f)?;
+    let outside = assume(inout f, inside, falsity)?;
+    let actual = branch(inout f, inside, bit, falsity)?;
+    let expected = branch(inout f, outside, falsity, bit)?;
+    let opposite = assume(inout f, expected, falsity)?;
+    let same = branch(inout f, actual, expected, opposite)?;
+    assume(inout f, truth, same)
+}
+
+fn guard(inout f: Formula, n: u64, truth: u64, falsity: u64) -> Option[u64] {
+    let mut suffix = atom(inout f)?;
+    let mut required = truth;
+    for _ in 0..n {
+        let permitted = atom(inout f)?;
+        let rejects = assume(inout f, permitted, falsity)?;
+        suffix = branch(inout f, rejects, falsity, suffix)?;
+        required = assertion(inout f, required, permitted)?;
+    }
+    assume(inout f, suffix, required)
+}
+
+fn clash(inout f: Formula, truth: u64, falsity: u64) -> Option[u64] {
+    let negative = atom(inout f)?;
+    let pair = atom(inout f)?;
+    let neg_post = guard(inout f, 1, truth, falsity)?;
+    let pair_post = guard(inout f, STEP_COMPARISONS, truth, falsity)?;
+    let path_post = guard(inout f, 1, truth, falsity)?;
+    let rest = branch(inout f, pair, pair_post, path_post)?;
+    branch(inout f, negative, neg_post, rest)
+}
+
+fn cnf(inout f: Formula, declines: bool, truth: u64) -> Option[u64] {
+    let model = atom(inout f)?;
+    let size = atom(inout f)?;
+    let refute = atom(inout f)?;
+    let model_ok = atom(inout f)?;
+    let proof_ok = atom(inout f)?;
+    let gate = assertion(inout f, model, size)?;
+    // A tag outside the six proof tags and the model tag reaches the
+    // fallback without invoking any validator.
+    let fallback = if declines { truth } else { gate };
+    let first = branch(inout f, model_ok, gate, fallback)?;
+    let proof = assertion(inout f, refute, proof_ok)?;
+    let second = branch(inout f, proof, refute, fallback)?;
+    branch(inout f, gate, first, second)
+}
+
+fn integer(inout f: Formula, truth: u64) -> Option[u64] {
+    let split = atom(inout f)?;
+    let rounded = atom(inout f)?;
+    let plain = atom(inout f)?;
+    let split_ok = atom(inout f)?;
+    let ordinary_ok = atom(inout f)?;
+    let tags = branch(inout f, rounded, truth, plain)?;
+    let valid = branch(inout f, split, truth, tags)?;
+    let checked = assertion(inout f, tags, ordinary_ok)?;
+    let result = branch(inout f, split, split_ok, checked)?;
+    assume(inout f, result, valid)
+}
+
+pub fn prove(
+    rule: Case,
+    normal: bool,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    if rule == Case::BlockingLength {
+        return length(normal, in clause, budget, inout receipts);
+    }
+    let mut f = formula_new();
+    let (truth, falsity) = boolean_constants(inout f);
+    let post = match rule {
+        Case::FieldCount => read_bit(inout f, truth, falsity)?,
+        Case::ChildRead => read_bit(inout f, truth, falsity)?,
+        Case::CnfTag => cnf(inout f, normal, truth)?,
+        Case::IntegerTag => integer(inout f, truth)?,
+        Case::ArenaShape => guard(inout f, ARENA_COMPARISONS, truth, falsity)?,
+        Case::StepBounds => guard(inout f, STEP_COMPARISONS, truth, falsity)?,
+        Case::ClashBounds => clash(inout f, truth, falsity)?,
+        Case::EncodeBounds => guard(inout f, ENCODE_COMPARISONS, truth, falsity)?,
+        Case::TheoryBound => {
+            let bound = atom(inout f)?;
+            let checked = atom(inout f)?;
+            let valid = atom(inout f)?;
+            let some = assertion(inout f, bound, checked)?;
+            let accepted = branch(inout f, some, valid, falsity)?;
+            assume(inout f, accepted, bound)?
+        },
+        Case::InitialModel => guard(inout f, 1, truth, falsity)?,
+        Case::ReplayBound => guard(inout f, 1, truth, falsity)?,
+        Case::LemmaBound => guard(inout f, 1, truth, falsity)?,
+        Case::DataBound => guard(inout f, 1, truth, falsity)?,
+        Case::MixedTag => guard(inout f, 1, truth, falsity)?,
+        Case::DatatypeTag => guard(inout f, 1, truth, falsity)?,
+        Case::BlockingLength => return Option::None,
+    };
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        truth,
+        post,
+        budget,
+        inout receipts
+    ))
+}

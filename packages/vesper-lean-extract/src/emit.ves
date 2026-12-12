@@ -17,14 +17,15 @@ use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{InstRow, Program};
 use self::arithmetic::{
     int_kind, integer_widens_to, narrow_machine_integer, overflow_check, overflow_guard,
-    saturating_machine_integer, total_machine_integer
+    saturating_arithmetic, saturating_machine_integer, saturation_operator, total_machine_integer,
+    shift_count_guard, shift_direction, shift_term
 };
 use self::build::{
-    B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_PARTIAL, OP_ADD, OP_BOOL_AND, OP_BOOL_EQ,
-    OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BIND,
-    P_BOOL, P_CTOR, P_INT, P_STRING, P_TUPLE, P_WILD, S_BIND, S_LET, SYNC, T_APP, T_ARROW,
-    T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH, T_NAT, T_PRODUCT, T_PROJECT, T_REF, T_STRING,
-    T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG, put_decimal
+    B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_PARTIAL, OP_ADD, OP_BIT_AND, OP_BIT_OR,
+    OP_BIT_XOR, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT,
+    OP_MOD, OP_MUL, OP_SUB, P_BIND, P_BOOL, P_CTOR, P_INT, P_STRING, P_TUPLE, P_WILD, S_BIND, S_LET,
+    SYNC, T_APP, T_ARROW, T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH, T_NAT, T_PRODUCT,
+    T_PROJECT, T_REF, T_STRING, T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG, put_decimal
 };
 use self::ty::{emit_ty, primitive, spells, ty_check};
 use self::fn_input::{Fns, Sig, SigParam};
@@ -1179,6 +1180,12 @@ fn arith_code(in builder: B, op: u32) -> u64 {
         OP_BOOL_AND
     } else if spells(in builder, op, in "||") {
         OP_BOOL_OR
+    } else if spells(in builder, op, in "&") {
+        OP_BIT_AND
+    } else if spells(in builder, op, in "|") {
+        OP_BIT_OR
+    } else if spells(in builder, op, in "^") {
+        OP_BIT_XOR
     } else {
         NONE64
     }
@@ -1196,6 +1203,28 @@ fn signed_mod(inout builder: B, in lhs: ChunkSeq[u64], in rhs: ChunkSeq[u64]) {
     builder.binary(OP_MOD);
     builder.paste(in lhs);
     builder.paste(in rhs);
+}
+
+// Build the structured term in scratch space and keep only its final encoding.
+fn emit_saturating(
+    inout builder: B,
+    operator: u64,
+    kind: u64,
+    in lhs: ChunkSeq[u64],
+    in rhs: ChunkSeq[u64]
+) {
+    let scratch = builder.at();
+    builder.paste(in lhs);
+    let left = builder.since(scratch);
+    let right_at = builder.at();
+    builder.paste(in rhs);
+    let right = builder.since(right_at);
+    let term = saturating_arithmetic(inout builder, operator, kind, left, right);
+    let final_at = builder.at();
+    builder.put(term);
+    let words = builder.cut(final_at);
+    builder.words.truncate(scratch);
+    builder.paste(in words);
 }
 
 // `wrapping_intrinsic(op).unwrap_or(op)`.
@@ -1286,6 +1315,7 @@ fn arithmetic_overflow_guard(
     inout builder: B,
     in types: Types,
     in program: Program,
+    in func: Fun,
     inst: InstRow
 ) {
     let op = n32(program.op(inst.a));
@@ -1301,7 +1331,14 @@ fn arithmetic_overflow_guard(
         value(inout builder, program.op(add(inst.a, 2)));
         builder.since(right_at)
     };
-    match overflow_check(inout builder, op, neg, kind, left, right) {
+    let check = if !neg && shift_direction(in builder, op) != Option::None {
+        let count_value = program.op(add(inst.a, 2));
+        let count_kind = int_kind(in builder, in types, func.value_ty(count_value));
+        Option::Some(shift_count_guard(inout builder, kind, count_kind, right))
+    } else {
+        overflow_check(inout builder, op, neg, kind, left, right)
+    };
+    match check {
         Option::Some(check) => {
             // Keep only the finished statement in the block's word stream.
             let statement = builder.cut(check.a);
@@ -1628,7 +1665,7 @@ fn instruction(
         value(inout builder, divisor);
         builder.zero_divisor_end();
     } else if overflow {
-        arithmetic_overflow_guard(inout builder, in types, in env.program, inst);
+        arithmetic_overflow_guard(inout builder, in types, in env.program, in emitter.func, inst);
     }
     let_dest(inout builder, in types, in env, inst);
     if op == Op::Const {
@@ -1696,6 +1733,27 @@ fn instruction(
             builder.binary(cmp);
             value(inout builder, left_value);
             value(inout builder, right_value);
+        } else if let Option::Some(shift_left) = shift_direction(in builder, op_sym) {
+            let kind = int_kind(in builder, in types, emitter.func.value_ty(left_value));
+            let count_kind = int_kind(in builder, in types, emitter.func.value_ty(right_value));
+            let scratch = builder.at();
+            value(inout builder, left_value);
+            let left = builder.since(scratch);
+            let at = builder.at();
+            value(inout builder, right_value);
+            let right = builder.since(at);
+            let term = shift_term(inout builder, shift_left, kind, count_kind, left, right);
+            let words = builder.cut(term.a);
+            builder.words.truncate(scratch);
+            builder.paste(in words);
+        } else if let Option::Some(operator) = saturation_operator(in builder, op_sym) {
+            let kind = int_kind(in builder, in types, emitter.func.value_ty(left_value));
+            let operand_mark = builder.slice_len();
+            value(inout builder, left_value);
+            let lhs = builder.cut(operand_mark);
+            value(inout builder, right_value);
+            let rhs = builder.cut(operand_mark);
+            emit_saturating(inout builder, operator, kind, in lhs, in rhs);
         } else {
             let signed = signed_kind(in builder, in types, emitter.func.value_ty(left_value));
             let how = arith_prefix(inout builder, op_sym, signed);

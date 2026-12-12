@@ -27,6 +27,7 @@ const BODY_ARG: u64 = 4;
 const END_ARG: u64 = 5;
 const FIRST_CLAUSE: u64 = 6;
 const CONTEXT: Str = "--context";
+const HELPER_RANGES: Str = "--helper-ranges";
 const RANGE_WORDS: u64 = 2;
 const FORMAT_INPUT: u64 = 1048576;
 const FORMAT_OUTPUT: u64 = 4194304;
@@ -46,6 +47,7 @@ pub fn locate() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         Option::Some(s) => s,
         Option::None => return 1,
     };
+    let mut is_sugar = false;
     let (item_kind, is_const) = match arg_bytes(KIND_ARG) {
         Option::None => (k_fn(), false),
         Option::Some(value) => {
@@ -60,6 +62,9 @@ pub fn locate() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
                 (k_effect(), false)
             } else if word.eq(in "const".as_bytes()) {
                 (k_lower(), true)
+            } else if word.eq(in "sugar".as_bytes()) {
+                is_sugar = true;
+                (k_lower(), false)
             } else {
                 return 1;
             }
@@ -135,6 +140,8 @@ pub fn locate() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
         }
         after_keyword = if is_const {
             token_spells(in tokens, i, in src, in "const")
+        } else if is_sugar {
+            token_spells(in tokens, i, in src, in "sugar")
         } else {
             tokens.kind.try_get(i) == Option::Some(item_kind)
         };
@@ -231,6 +238,7 @@ pub fn proof() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
     input.extend(in src[start..body]);
     input.extend(in "\n".as_bytes());
     let mut i = FIRST_CLAUSE;
+    let mut ranges = false;
     if i >= arg_count() {
         return 1;
     }
@@ -239,7 +247,8 @@ pub fn proof() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
             Option::Some(value) => value,
             Option::None => return 1,
         };
-        if argument.as_slice().eq(in CONTEXT.as_bytes()) {
+        ranges = argument.as_slice().eq(in HELPER_RANGES.as_bytes());
+        if ranges || argument.as_slice().eq(in CONTEXT.as_bytes()) {
             break;
         }
         let lo = offset(i, invalid);
@@ -257,13 +266,13 @@ pub fn proof() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
     if with_context {
         // Complete the ordinary compilation unit around the annotated item.
         // These declarations are type-checked together in their package.
-        input.extend(in "\n".as_bytes());
-        input.extend(in src[0..start]);
-        input.extend(in src[end..src.len()]);
-        i = wrapping_add(i, 1);
-        if i >= arg_count() {
-            return 1;
+        if !ranges {
+            input.extend(in "\n".as_bytes());
+            input.extend(in src[0..start]);
+            input.extend(in src[end..src.len()]);
         }
+        i = wrapping_add(i, 1);
+        // An impl can depend solely on the surrounding module.
         while i < arg_count() {
             let dependency = match arg_bytes(i) {
                 Option::Some(value) => value,
@@ -273,9 +282,19 @@ pub fn proof() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
             if !external.id.regular || external.id.size != external.bytes.len() {
                 return 1;
             }
-            input.extend(in "\n".as_bytes());
-            input.extend(in external.bytes.as_slice());
             i = wrapping_add(i, 1);
+            let mut lo = 0u64;
+            let mut hi = external.bytes.len();
+            if ranges {
+                lo = offset(i, external.bytes.len());
+                hi = offset(wrapping_add(i, 1), 0);
+                if lo >= hi || hi > external.bytes.len() {
+                    return 1;
+                }
+                i = wrapping_add(i, RANGE_WORDS);
+            }
+            input.extend(in "\n".as_bytes());
+            input.extend(in external.bytes.as_slice()[lo..hi]);
         }
     }
     let contract = match String::from_utf8(in input.as_slice()) {

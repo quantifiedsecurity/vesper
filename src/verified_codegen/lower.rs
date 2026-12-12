@@ -4,7 +4,8 @@
 use super::evidence::Sites;
 use super::fail::{self, Fails, Handler};
 use super::machine::{
-    ArithOp, BitOp, Cond, FIRST_FREE_LABEL, FloatOp, Kind, Label, Lir, Slot, TrapKind, WrapOp,
+    ArithOp, BitOp, Cond, FIRST_FREE_LABEL, FloatOp, Kind, Label, Lir, Slot, TrapKind, WordRead,
+    WrapOp,
 };
 use super::{Unsupported, VerifiedError};
 use crate::ast::{Literal, Pass, Pattern, PatternKind, Type, substitute};
@@ -18,6 +19,13 @@ pub struct Shape(pub Vec<(Vec<String>, Kind)>);
 impl Shape {
     pub fn len(&self) -> u32 {
         self.0.len() as u32
+    }
+    fn word_read(path: &[String], kind: Kind) -> WordRead {
+        match kind {
+            Kind::I64 => WordRead::Signed,
+            Kind::U64 if !path.iter().any(|part| part == PAYLOAD) => WordRead::Unsigned,
+            _ => WordRead::Raw,
+        }
     }
     /// The word range of the sub-value at `path`.
     fn range(&self, path: &[String]) -> Option<(u32, u32)> {
@@ -2127,12 +2135,19 @@ impl FnLower<'_> {
         self.call(ret, &args, dst, None)?;
         self.push(Lir::Jump(end))?;
         self.push(Lir::Label(handler))?;
-        let words = self.words(&h.error)?;
-        let payload = self.alloc(words)?;
-        for w in 0..words {
-            self.push(Lir::LoadOut {
-                dst: payload + w,
-                index: 1 + w,
+        // The status word selects the payload type in the shared result area.
+        // Read its full-width scalar fields in that type's representation.
+        let shape = shape(self.world, &h.error, &self.f.name)?;
+        let payload = self.alloc(shape.len())?;
+        for (w, (path, kind)) in shape.0.iter().enumerate() {
+            let w = w as u32;
+            let dst = payload + w;
+            let index = 1 + w;
+            let mode = Shape::word_read(path, *kind);
+            self.push(if mode == WordRead::Raw {
+                Lir::LoadOut { dst, index }
+            } else {
+                Lir::ReadOut { dst, index, mode }
             })?;
         }
         let bind = h.raise_bind.as_deref().map(|b| (b, payload));
@@ -2169,9 +2184,14 @@ impl FnLower<'_> {
         self.push(Lir::Const { dst, word })?;
         Ok(dst)
     }
-    fn load_ptr(&mut self, ptr: Slot, offset: u32) -> Result<Slot, VerifiedError> {
+    fn load_heap_word(&mut self, ptr: Slot, offset: u32) -> Result<Slot, VerifiedError> {
         let dst = self.alloc(1)?;
-        self.push(Lir::LoadPtr { dst, ptr, offset })?;
+        self.push(Lir::LoadPtr {
+            dst,
+            ptr,
+            offset,
+            mode: WordRead::Unsigned,
+        })?;
         Ok(dst)
     }
     fn add_u64(&mut self, a: Slot, b: Slot) -> Result<Slot, VerifiedError> {
@@ -2187,24 +2207,27 @@ impl FnLower<'_> {
     }
     /// Abort with [`TrapKind::Region`] unless `a <= b` (unsigned).
     fn region_bound(&mut self, a: Slot, b: Slot) -> Result<(), VerifiedError> {
-        let ok = self.alloc(1)?;
+        let exceeded = self.alloc(1)?;
+        let within_bound = self.fresh();
         self.push(Lir::Compare {
-            cond: Cond::Le,
+            cond: Cond::Gt,
             kind: Kind::U64,
-            dst: ok,
+            dst: exceeded,
             a,
             b,
         })?;
         self.push(Lir::BranchZero {
-            cond: ok,
-            target: TrapKind::Region.label(),
-        })
+            cond: exceeded,
+            target: within_bound,
+        })?;
+        self.push(Lir::Trap(TrapKind::Region))?;
+        self.push(Lir::Label(within_bound))
     }
     /// Bump-allocate `words` heap words: `(globals pointer, first word,
     /// words in use before, words in use after)`.
     fn heap_alloc(&mut self, words: u32) -> Result<(Slot, Slot, Slot, Slot), VerifiedError> {
         let globals = self.word(0)?;
-        let top = self.load_ptr(globals, G_TOP)?;
+        let top = self.load_heap_word(globals, G_TOP)?;
         let base = self.word(u64::from(GLOBALS))?;
         let first = self.add_u64(top, base)?;
         let n = self.word(u64::from(words))?;
@@ -2251,7 +2274,7 @@ impl FnLower<'_> {
         let (globals, header, top, _) = self.heap_alloc(HEADER)?;
         let zero = self.word(0)?;
         let cap = self.word(capacity as u64)?;
-        let prev = self.load_ptr(globals, G_INNER)?;
+        let prev = self.load_heap_word(globals, G_INNER)?;
         for (offset, src) in [
             (H_USED, zero),
             (H_ALLOCS, zero),
@@ -2291,14 +2314,14 @@ impl FnLower<'_> {
         // above the block's start are free unless an outer region allocated
         // while it was open (`pin`).
         let globals = self.word(0)?;
-        let prev = self.load_ptr(header, H_PREV)?;
+        let prev = self.load_heap_word(header, H_PREV)?;
         self.push(Lir::StorePtr {
             ptr: globals,
             offset: G_INNER,
             src: prev,
         })?;
-        let start = self.load_ptr(header, H_START)?;
-        let pin = self.load_ptr(globals, G_PIN)?;
+        let start = self.load_heap_word(header, H_START)?;
+        let pin = self.load_heap_word(globals, G_PIN)?;
         let keep = self.alloc(1)?;
         self.push(Lir::Compare {
             cond: Cond::Gt,
@@ -2373,12 +2396,12 @@ impl FnLower<'_> {
                     )));
                 }
                 // `vesper.region.accounting/1`: the bytes, then the count.
-                let used = self.load_ptr(header, H_USED)?;
+                let used = self.load_heap_word(header, H_USED)?;
                 let b = self.word(bytes)?;
                 let used2 = self.add_u64(used, b)?;
-                let cap = self.load_ptr(header, H_CAP)?;
+                let cap = self.load_heap_word(header, H_CAP)?;
                 self.region_bound(used2, cap)?;
-                let allocs = self.load_ptr(header, H_ALLOCS)?;
+                let allocs = self.load_heap_word(header, H_ALLOCS)?;
                 let one = self.word(1)?;
                 let allocs2 = self.add_u64(allocs, one)?;
                 let max = self.word(crate::regions::store::MAX_ALLOCATIONS as u64)?;
@@ -2398,7 +2421,7 @@ impl FnLower<'_> {
                 let (globals, first, _, after) = self.heap_alloc(shape.len().max(1))?;
                 // An allocation in a region that is not the innermost pins
                 // the heap words below it until the outer region closes.
-                let inner = self.load_ptr(globals, G_INNER)?;
+                let inner = self.load_heap_word(globals, G_INNER)?;
                 let outer = self.alloc(1)?;
                 self.push(Lir::Compare {
                     cond: Cond::Ne,
@@ -2432,11 +2455,14 @@ impl FnLower<'_> {
             "get" => {
                 let (ptr, _) = self.value(arg(0)?)?;
                 let (dst, shape) = self.value_of(i.dest, &i.ty)?;
-                for w in 0..shape.len() {
+                for (offset, (path, kind)) in shape.0.iter().enumerate() {
+                    let mode = Shape::word_read(path, *kind);
+                    let offset = offset as u32;
                     self.push(Lir::LoadPtr {
-                        dst: dst + w,
+                        dst: dst + offset,
                         ptr,
-                        offset: w,
+                        offset,
+                        mode,
                     })?;
                 }
                 Ok(())
@@ -2460,6 +2486,7 @@ impl FnLower<'_> {
                     dst,
                     ptr: header,
                     offset: H_USED,
+                    mode: WordRead::Unsigned,
                 })
             }
             other => Err(self.err(
@@ -2786,7 +2813,23 @@ impl FnLower<'_> {
                 ovf: TrapKind::Overflow.label(),
                 div0: TrapKind::DivisionByZero.label(),
             })?;
+            // Keep the scope reset inside this frame even if reached.
+            self.push(Lir::Trap(TrapKind::Unreachable))?;
         }
+        // Instructions after an unconditional transfer cannot be entered
+        // directly. Keep scope markers because they define the lexical
+        // trap destinations used by subsequent rows.
+        let mut reachable = true;
+        self.rows.retain(|row| {
+            if matches!(row, Lir::Label(_) | Lir::Scope { .. }) {
+                reachable = true;
+            }
+            let keep = reachable;
+            if matches!(row, Lir::Return | Lir::Trap(_) | Lir::Jump(_)) {
+                reachable = false;
+            }
+            keep
+        });
         let slots = compact_frame(&mut self.rows, self.next_slot);
         let words = slots
             .checked_add(self.out_words)
@@ -2825,9 +2868,10 @@ enum SlotAccess {
 fn visit_slots(row: &mut Lir, mut visit: impl FnMut(&mut Slot, SlotAccess)) {
     use SlotAccess::{Read, Write};
     match row {
-        Lir::Const { dst, .. } | Lir::LoadOut { dst, .. } | Lir::LoadIn { dst, .. } => {
-            visit(dst, Write)
-        }
+        Lir::Const { dst, .. }
+        | Lir::LoadOut { dst, .. }
+        | Lir::ReadOut { dst, .. }
+        | Lir::LoadIn { dst, .. } => visit(dst, Write),
         Lir::Move { dst, src } => {
             visit(src, Read);
             visit(dst, Write);

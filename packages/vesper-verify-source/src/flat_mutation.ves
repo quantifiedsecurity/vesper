@@ -1,0 +1,347 @@
+// Public open-addressing mutation driver. Source rules below are for the
+// operations in FlatTableGrowth.insertWith and FlatTableMutation.removeWith.
+// Their physical index proofs supply the primitive transition summaries.
+// Parse the effect and each requested observation independently. In
+// particular, returning None, dropping a replacement, and returning the
+// previous binding all have distinct predicate transformers.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, ordinary_module, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use self::flat_index::{dispatch, decode, context};
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, UNKNOWN, INVALID, VERIFIED};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+
+pub const INDEX_VALID: Str = "index_valid";
+
+copy enum Observation {
+    ValidIndex,
+    ReadBack,
+    PreviousBinding,
+    KeyAbsent,
+    OtherBinding
+}
+copy struct Goal {
+    what: Observation,
+    start: u64,
+    end: u64
+}
+copy struct Action {
+    changes_hit: bool,
+    returns_hit: bool,
+    appends: bool
+}
+
+fn laws(inout p: Parser, in src: Slice[u8], inserting: bool) -> bool {
+    words(inout p, in src, in "requires self . index_valid ( )")
+        && (!inserting
+            || words(
+                inout p,
+                in src,
+                in "requires self . slots . len ( ) <= MAX_LOAD_TEST_CAPACITY"
+            ))
+        && words(inout p, in src, in "requires forall ( | a : K | a . eq ( a ) )")
+        && words(
+            inout p,
+            in src,
+            in "requires forall ( | a : K , b : K | a . eq ( b ) == > b . eq ( a ) && a . hash ( ) == b . hash ( ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "requires forall ( | a : K , b : K , c : K | a . eq ( b ) && b . eq ( c ) == > a . eq ( c ) )"
+        )
+}
+fn observation(inout p: Parser, in src: Slice[u8], inserting: bool) -> Option[Observation] {
+    if take_word(inout p, in src, in "result") {
+        if words(
+            inout p,
+            in src,
+            in "= ~ = old ( self . vals . try_get ( self . position ( k ) ) )"
+        ) {
+            return Option::Some(Observation::PreviousBinding);
+        }
+    } else if take_word(inout p, in src, in "self") {
+        if !take_word(inout p, in src, in ".") {
+            return Option::None;
+        }
+        if take_word(inout p, in src, in INDEX_VALID) {
+            if words(inout p, in src, in "( )") {
+                return Option::Some(Observation::ValidIndex);
+            }
+        } else if inserting
+            && words(
+                inout p,
+                in src,
+                in "vals . try_get ( self . position ( k ) ) = ~ = Option :: Some ( old ( v ) )"
+            )
+        {
+            return Option::Some(Observation::ReadBack);
+        }
+    } else if take_word(inout p, in src, in "!") {
+        if words(inout p, in src, in "self . contains_key ( k )") {
+            return Option::Some(Observation::KeyAbsent);
+        }
+    } else if !inserting
+        && words(inout p, in src, in "forall ( | q : K | ! q . eq ( k ) == >")
+        && words(
+            inout p,
+            in src,
+            in "self . vals . try_get ( self . position ( q ) ) = ~ = old ( self . vals . try_get ( self . position ( q ) ) ) )"
+        )
+    {
+        return Option::Some(Observation::OtherBinding);
+    }
+    Option::None
+}
+
+fn append(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !words(inout p, in src, in "let capacity = wrapping_add ( self . mask , 1 ) ;")
+        || !words(
+            inout p,
+            in src,
+            in "let grown = rebuild_capacity ( capacity , self . keys . len ( ) , self . tombs ) ;"
+        )
+        || !words(inout p, in src, in "if grown != KEEP_INDEX { self . rebuild ( grown ) ; }")
+        || !words(inout p, in src, in "let e = self . keys . len ( ) ;")
+    {
+        return false;
+    }
+    // Independent stores to the three disjoint arrays may be permuted.
+    let mut keys = false;
+    let mut vals = false;
+    let mut hashes = false;
+    while keys == false || !vals || !hashes {
+        if !words(inout p, in src, in "self .") {
+            return false;
+        }
+        if !keys && take_word(inout p, in src, in "keys") {
+            if !words(inout p, in src, in ". push ( k ) ;") {
+                return false;
+            }
+            keys = true;
+        } else if !vals && take_word(inout p, in src, in "vals") {
+            if !words(inout p, in src, in ". push ( sink v ) ;") {
+                return false;
+            }
+            vals = true;
+        } else if !hashes && words(inout p, in src, in "hashes . push ( h ) ;") {
+            hashes = true;
+        } else {
+            return false;
+        }
+    }
+    words(inout p, in src, in "self . place ( h , e ) ;")
+}
+
+fn hole(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "let e =")
+        && decode(inout p, in src)
+        && take_word(inout p, in src, in ";")
+}
+
+fn delete(inout p: Parser, in src: Slice[u8]) -> bool {
+    hole(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "self . slots . try_set ( s , none_id ( ) ) ; self . tombs = wrapping_add ( self . tombs , 1 ) ;"
+        )
+        && words(inout p, in src, in "let last = wrapping_sub ( self . keys . len ( ) , 1 ) ;")
+        && words(
+            inout p,
+            in src,
+            in "if e != last { let lh = at ( in self . hashes . as_slice ( ) , last , 0 ) ;"
+        )
+        && words(inout p, in src, in "let ls = self . slot_of ( lh , wrapping_add ( last , 1 ) ) ;")
+        && words(inout p, in src, in "self . slots . try_set ( ls , wrapping_add ( e , 1 ) ) ;")
+        && words(inout p, in src, in "self . hashes . try_set ( e , lh ) ; }")
+        && words(
+            inout p,
+            in src,
+            in "move_last_key ( inout self . keys , e , last ) ; self . hashes . pop ( ) ;"
+        )
+        && words(inout p, in src, in "remove_binding ( inout self . vals , e , last )")
+}
+
+fn driver(inout p: Parser, in src: Slice[u8], inserting: bool) -> Option[Action] {
+    if !take_word(inout p, in src, in "{") || !dispatch(inout p, in src) {
+        return Option::None;
+    }
+    let mut changes = false;
+    let mut returns = false;
+    let mut pushes = false;
+    if inserting {
+        if !words(inout p, in src, in "if s != none_id ( ) {") {
+            return Option::None;
+        }
+        if spells(in p, in src, in "let") {
+            if !hole(inout p, in src) {
+                return Option::None;
+            }
+            returns = take_word(inout p, in src, in "return");
+            if !words(inout p, in src, in "replace_binding ( inout self . vals , e , sink v ) ;") {
+                return Option::None;
+            }
+            changes = true;
+        }
+        if !returns && !words(inout p, in src, in "return Option :: None ;") {
+            return Option::None;
+        }
+        if !take_word(inout p, in src, in "}") {
+            return Option::None;
+        }
+        if spells(in p, in src, in "let") {
+            if !append(inout p, in src) {
+                return Option::None;
+            }
+            pushes = true;
+        }
+        if !words(inout p, in src, in "Option :: None") {
+            return Option::None;
+        }
+    } else {
+        if !words(inout p, in src, in "if s == none_id ( ) { return Option :: None ; }") {
+            return Option::None;
+        }
+        if spells(in p, in src, in "let") {
+            if !delete(inout p, in src) {
+                return Option::None;
+            }
+            changes = true;
+            returns = !take_word(inout p, in src, in ";");
+        }
+        if !returns && !words(inout p, in src, in "Option :: None") {
+            return Option::None;
+        }
+    }
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(Action { changes_hit: changes, returns_hit: returns, appends: pushes })
+}
+
+// Each opaque value is observed by an arbitrary predicate on Option[V].
+// Extensionality over these observations also works for affine snapshots
+// and for Eq implementations that do not implement bitwise equality.
+fn obligation(
+    what: Observation,
+    a: Action,
+    inserting: bool,
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut f = formula_new();
+    let valid = atom(inout f)?;
+    let hit = atom(inout f)?;
+    let old = atom(inout f)?;
+    let none = atom(inout f)?;
+    let incoming = atom(inout f)?;
+    let other = atom(inout f)?;
+    let previous = branch(inout f, hit, old, none)?;
+    let prior = if a.returns_hit { old } else { none };
+    let replaced = if a.changes_hit {
+        if inserting { incoming } else { none }
+    } else {
+        old
+    };
+    let added = if a.appends { incoming } else { none };
+    // Index validity and frame facts are supplied by the physical edit
+    // lemmas for the changed arms and by identity on an omitted edit.
+    let (actual, expected) = match what {
+        Observation::ValidIndex => (branch(inout f, hit, valid, valid)?, valid),
+        Observation::ReadBack => (branch(inout f, hit, replaced, added)?, incoming),
+        Observation::PreviousBinding => (branch(inout f, hit, prior, none)?, previous),
+        Observation::KeyAbsent => (branch(inout f, hit, replaced, added)?, none),
+        Observation::OtherBinding => (branch(inout f, hit, other, other)?, other),
+    };
+    let forward = assume(inout f, actual, expected)?;
+    let backward = assume(inout f, expected, actual)?;
+    let equal = assertion(inout f, forward, backward)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        valid,
+        equal,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in "pub fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let inserting = take_word(inout p, in src, in "insert");
+    if (!inserting && !take_word(inout p, in src, in "remove"))
+        || !words(inout p, in src, in "( inout self , k : K")
+        || (inserting && !words(inout p, in src, in ", sink v : V"))
+        || !words(inout p, in src, in ") -> Option [ V ]")
+    {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !laws(inout p, in src, inserting) {
+        return Option::None;
+    }
+    let mut goals = ChunkSeq::new[Goal]();
+    while spells(in p, in src, in "ensures") {
+        let begin = w32(in p.tokens.start, p.pos);
+        take_word(inout p, in src, in "ensures");
+        let what = observation(inout p, in src, inserting)?;
+        goals.push(Goal { what: what, start: begin, end: p.last_end });
+    }
+    if goals.len() == 0 {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let action = driver(inout p, in src, inserting)?;
+    let cut = p.last_end;
+    let at = context(inout p, in src, inserting)?;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let mut whole = ChunkSeq::new[u8]();
+    whole.extend(in src[cut..at]);
+    whole.extend(in erased[0..cut]);
+    whole.extend(in src[at..src.len()]);
+    let executable = String::from_utf8(in whole.as_slice())?;
+    if has_contract(in whole.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+    {
+        return Option::Some(unlocated(INVALID));
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(goals.len());
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in whole.as_slice());
+    }
+    for goal in goals {
+        let status = obligation(goal.what, action, inserting, budget, inout receipts)
+            .unwrap_or(INVALID);
+        if status != VERIFIED {
+            return Option::Some(Report { status: status, start: goal.start, end: goal.end });
+        }
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

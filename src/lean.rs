@@ -1,8 +1,9 @@
 //! Lean extraction through structured syntax. Mutable parameters become explicit
 //! returned state; unhandled effects become monadic evidence, not axioms.
 use crate::lean_nodes::{
-    arith_term, effectful_arrow, global, ident, in_range, literal, recursive_structs, source_name,
-    source_ref, tiled_op_term, ty_monad_with_fip, ty_with_fip,
+    arith_term, effectful_arrow, global, ident, in_range, literal, recursive_structs,
+    shift_count_in_range, shift_term, source_name, source_ref, tiled_op_term, ty_monad_with_fip,
+    ty_with_fip,
 };
 use crate::{ast::*, check::World};
 use std::{
@@ -3249,8 +3250,23 @@ impl Generator<'_> {
                     .type_of(a)
                     .as_ref()
                     .and_then(crate::numeric::IntegerKind::from_type);
+                let wrapping_shift = crate::numeric::wrapping_shift(op);
+                let shift = wrapping_shift
+                    .or_else(|| crate::numeric::is_shift(op).then_some(op.as_str()))
+                    .map(|direction| {
+                        let count_kind = self
+                            .type_of(b)
+                            .as_ref()
+                            .and_then(crate::numeric::IntegerKind::from_type);
+                        (direction, count_kind)
+                    });
                 let vs = self.operands(&[a, b], out)?;
                 let (a, b) = (vs[0].clone(), vs[1].clone());
+                if let Some((direction, count_kind)) = shift
+                    && wrapping_shift.is_some()
+                {
+                    return shift_term(direction, kind, count_kind, a, b);
+                }
                 if let Some(op) = crate::numeric::wrapping_operator(op)
                     .and_then(crate::numeric::wrapping_intrinsic)
                 {
@@ -3264,19 +3280,34 @@ impl Generator<'_> {
                     let mut statements = vec![];
                     let_local(&mut statements, left.clone(), a, None, false);
                     let_local(&mut statements, right.clone(), b, None, false);
-                    statements.extend(self.failure_checks(
-                        op,
-                        kind,
-                        key,
-                        reference(&left),
-                        reference(&right),
-                    ));
-                    let action = sequence(
-                        statements,
-                        pure(arith_term(op, kind, reference(&left), reference(&right))?),
-                    );
+                    let result = if let Some((direction, count_kind)) = shift {
+                        statements.push(overflow_check(shift_count_in_range(
+                            kind,
+                            count_kind,
+                            reference(&right),
+                        )?));
+                        shift_term(
+                            direction,
+                            kind,
+                            count_kind,
+                            reference(&left),
+                            reference(&right),
+                        )?
+                    } else {
+                        statements.extend(self.failure_checks(
+                            op,
+                            kind,
+                            key,
+                            reference(&left),
+                            reference(&right),
+                        ));
+                        arith_term(op, kind, reference(&left), reference(&right))?
+                    };
+                    let action = sequence(statements, pure(result));
                     bind_local(out, t.clone(), action, None);
                     reference(&t)
+                } else if let Some((direction, count_kind)) = shift {
+                    shift_term(direction, kind, count_kind, a, b)?
                 } else if matches!(op.as_str(), "<" | "<=" | ">" | ">=") {
                     let comparison = Term::binary(
                         match op.as_str() {

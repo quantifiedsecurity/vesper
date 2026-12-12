@@ -1,0 +1,387 @@
+// Source side of ParserSparse.syntax_run_store. Each directory selects one
+// of sixteen fresh boxes. The quotient chooses a slot and the remainder
+// is passed to the next level. No resumed write may skip an allocation.
+use self::boolean_contract::{Parser, advance, kind, take_word, words};
+use self::generic_slice_read::unsigned_literal;
+use @vesper/front::kinds::{k_eof, k_l_brace, k_r_brace};
+use @vesper/coma::contract::check_with_receipts;
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume, branch};
+use @vesper/coma::receipt_stream::Receipts;
+
+const FANOUT: u64 = 16;
+const ROOT_DEPTH: u64 = 4;
+const REGION_BYTES: u64 = 268435456;
+
+// The caller checks the entire unit before using these equations. Only
+// look at module-level definitions, never tokens in another function.
+fn seek(inout p: Parser, in src: Slice[u8], in name: Str) -> bool {
+    let mut depth = 0u64;
+    while kind(in p) != k_eof() {
+        if depth == 0 && take_word(inout p, in src, in "fn") {
+            if take_word(inout p, in src, in name) {
+                return true;
+            }
+            continue;
+        }
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if kind(in p) == k_r_brace() {
+            if depth == 0 {
+                return false;
+            }
+            depth = wrapping_sub(depth, 1);
+        }
+        advance(inout p);
+    }
+    false
+}
+
+fn entry(inout p: Parser, in src: Slice[u8]) -> bool {
+    seek(inout p, in src, in "parse_tree_main")
+        && words(
+            inout p,
+            in src,
+            in "( ) -> i64 { handle Fail [ ArithOverflow ] in { handle Fail [ Diag ] in { syntax_run ( parse_build ) }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "with { return value => value , raise ( d , resume ) => diag_code ( d ) , } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "with { return value => value , raise ( overflow , resume ) => overflow_result ( ) , } }"
+        )
+        && seek(inout p, in src, in "fail_i")
+        && words(
+            inout p,
+            in src,
+            in "( d : Diag ) -> i64 eff [ Fail [ Diag ] ] { let r : Result [ i64 , Diag ] = Err ( d ) ; r ? }"
+        )
+}
+
+fn size(inout p: Parser, in src: Slice[u8], expected: u64) -> bool {
+    words(inout p, in src, in "( ) -> i64 {")
+        && unsigned_literal(inout p, in src) == Option::Some(expected)
+        && take_word(inout p, in src, in "}")
+}
+
+fn boxes(inout p: Parser, in src: Slice[u8], in initial: Str) -> bool {
+    if !words(inout p, in src, in "SyntaxSlots { slots : (") {
+        return false;
+    }
+    for i in 0..FANOUT {
+        if (i != 0 && !take_word(inout p, in src, in ","))
+            || !words(inout p, in src, in "r . box (")
+            || !take_word(inout p, in src, in initial)
+            || !take_word(inout p, in src, in ")")
+        {
+            return false;
+        }
+    }
+    words(inout p, in src, in ") } }")
+}
+
+fn storage(inout p: Parser, in src: Slice[u8]) -> bool {
+    let mut width = FANOUT;
+    if !seek(inout p, in src, in "syntax_level_1_slot_cells") || !size(inout p, in src, width) {
+        return false;
+    }
+    width = wrapping_mul(width, FANOUT);
+    if !words(inout p, in src, in "fn syntax_level_2_slot_cells") || !size(inout p, in src, width) {
+        return false;
+    }
+    width = wrapping_mul(width, FANOUT);
+    if !words(inout p, in src, in "fn syntax_level_3_slot_cells") || !size(inout p, in src, width) {
+        return false;
+    }
+    width = wrapping_mul(width, FANOUT);
+    if !words(inout p, in src, in "fn syntax_level_4_slot_cells") || !size(inout p, in src, width) {
+        return false;
+    }
+    if !words(inout p, in src, in "fn syntax_buffer_cells")
+        || !size(inout p, in src, wrapping_mul(width, FANOUT))
+        || !words(
+            inout p,
+            in src,
+            in "linear effect SyntaxMemory { fn read ( index : i64 ) -> i64 ; fn write ( index : i64 , value : i64 ) ; }"
+        )
+        || !words(inout p, in src, in "copy struct SyntaxSlots [ T : mod copy ] { slots : (")
+    {
+        return false;
+    }
+    for i in 0..FANOUT {
+        if (i != 0 && !take_word(inout p, in src, in ",")) || !take_word(inout p, in src, in "T") {
+            return false;
+        }
+    }
+    words(
+        inout p,
+        in src,
+        in ") } fn syntax_directory [ T : mod copy ] ( ) -> SyntaxSlots [ RegionBox [ r , Option [ T ] ] ] eff [ r : Region ] {"
+    )
+        && words(inout p, in src, in "let empty : Option [ T ] = Option :: None ;")
+        && boxes(inout p, in src, in "empty")
+        && words(
+            inout p,
+            in src,
+            in "fn syntax_words ( ) -> SyntaxSlots [ RegionBox [ r , i64 ] ] eff [ r : Region ] {"
+        )
+        && boxes(inout p, in src, in "0")
+}
+
+fn access(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn syntax_cell ( index : i64 ) -> i64 eff [ SyntaxMemory , Fail [ Diag ] ] {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "if index < 0 || index >= syntax_buffer_cells ( ) { fail_i ( Diag :: Limit ( 0 ) ) } else { SyntaxMemory :: read ( index ) } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "fn syntax_put ( index : i64 , value : i64 ) -> Unit eff [ SyntaxMemory , Fail [ Diag ] ] {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if index < 0 || index >= syntax_buffer_cells ( ) || value < 0 { let ignored = fail_i ( Diag :: Limit ( 0 ) ) ; ( ) }"
+        )
+        && words(inout p, in src, in "else { SyntaxMemory :: write ( index , value ) } }")
+}
+
+fn page(inout p: Parser, in src: Slice[u8], depth: u64) -> bool {
+    for _ in 0..depth {
+        if !words(inout p, in src, in "SyntaxSlots [ RegionBox [ r , Option [") {
+            return false;
+        }
+    }
+    if !words(inout p, in src, in "SyntaxSlots [ RegionBox [ r , i64 ] ]") {
+        return false;
+    }
+    for _ in 0..depth {
+        if !words(inout p, in src, in "] ] ]") {
+            return false;
+        }
+    }
+    true
+}
+
+fn leaf(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !words(inout p, in src, in "fn syntax_read_0 ( page :")
+        || !page(inout p, in src, 0)
+        || !words(
+            inout p,
+            in src,
+            in ", index : i64 ) -> i64 eff [ r : Region ] { r . get ( syntax_slot ( page , index ) ) }"
+        )
+        || !words(inout p, in src, in "fn syntax_write_0 ( page :")
+        || !page(inout p, in src, 0)
+        || !words(
+            inout p,
+            in src,
+            in ", index : i64 , value : i64 ) -> Unit eff [ r : Region ] { r . set ( syntax_slot ( page , index ) , value ) }"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "fn syntax_slot [ T : mod copy ] ( page : SyntaxSlots [ T ] , index : i64 ) -> T { match index {"
+        )
+    {
+        return false;
+    }
+    for i in 0..FANOUT {
+        if i == wrapping_sub(FANOUT, 1) {
+            if !take_word(inout p, in src, in "_") {
+                return false;
+            }
+        } else if unsigned_literal(inout p, in src) != Option::Some(i) {
+            return false;
+        }
+        if !words(inout p, in src, in "=> page . slots [")
+            || unsigned_literal(inout p, in src) != Option::Some(i)
+            || !words(inout p, in src, in "] ,")
+        {
+            return false;
+        }
+    }
+    words(inout p, in src, in "} }")
+}
+
+fn level(
+    inout p: Parser,
+    in src: Slice[u8],
+    depth: u64,
+    in read: Str,
+    in write: Str,
+    in child_read: Str,
+    in child_write: Str,
+    in stride: Str
+) -> bool {
+    let child = wrapping_sub(depth, 1);
+    if !seek(inout p, in src, in read)
+        || !words(inout p, in src, in "( page :")
+        || !page(inout p, in src, depth)
+        || !words(
+            inout p,
+            in src,
+            in ", index : i64 ) -> i64 eff [ r : Region ] { match r . get ( syntax_slot ( page , index /"
+        )
+        || !take_word(inout p, in src, in stride)
+        || !words(inout p, in src, in "( ) ) ) { Option :: None => 0 , Option :: Some ( next ) =>")
+        || !take_word(inout p, in src, in child_read)
+        || !words(inout p, in src, in "( next , index %")
+        || !take_word(inout p, in src, in stride)
+        || !words(inout p, in src, in "( ) ) , } } fn")
+        || !take_word(inout p, in src, in write)
+        || !words(inout p, in src, in "( page :")
+        || !page(inout p, in src, depth)
+        || !words(
+            inout p,
+            in src,
+            in ", index : i64 , value : i64 ) -> Unit eff [ r : Region ] { let slot = syntax_slot ( page , index /"
+        )
+        || !take_word(inout p, in src, in stride)
+        || !words(
+            inout p,
+            in src,
+            in "( ) ) ; let next = match r . get ( slot ) { Option :: Some ( existing ) => existing , Option :: None => { let fresh :"
+        )
+        || !page(inout p, in src, child)
+        || !take_word(inout p, in src, in "=")
+    {
+        return false;
+    }
+    if child == 0 {
+        if !take_word(inout p, in src, in "syntax_words") {
+            return false;
+        }
+    } else if !take_word(inout p, in src, in "syntax_directory") {
+        return false;
+    }
+    words(inout p, in src, in "( ) ; r . set ( slot , Option :: Some ( fresh ) ) ; fresh } , } ;")
+        && take_word(inout p, in src, in child_write)
+        && words(inout p, in src, in "( next , index %")
+        && take_word(inout p, in src, in stride)
+        && words(inout p, in src, in "( ) , value ) }")
+}
+
+fn handler(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "fn syntax_run [ T : mod copy ] ( sink consume : fn ( ) -> T eff [ SyntaxMemory , Fail [ Diag ] , Fail [ ArithOverflow ] ] )"
+    )
+        && words(
+            inout p,
+            in src,
+            in "-> T eff [ Fail [ Diag ] , Fail [ ArithOverflow ] ] { region r ("
+        )
+        && unsigned_literal(inout p, in src) == Option::Some(REGION_BYTES)
+        && words(inout p, in src, in ") { let root :")
+        && page(inout p, in src, ROOT_DEPTH)
+        && words(
+            inout p,
+            in src,
+            in "= syntax_directory ( ) ; handle SyntaxMemory in { consume ( ) } with { return value => value ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "read ( i , resume ) => resume ( syntax_read_4 ( root , i ) ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "write ( i , value , resume ) => { syntax_write_4 ( root , i , value ) ; resume ( ( ) ) } , } } }"
+        )
+}
+
+pub fn closed(inout p: Parser, in src: Slice[u8]) -> bool {
+    let saved = p.pos;
+    let end = p.last_end;
+    let ok = entry(inout p, in src)
+        && storage(inout p, in src)
+        && access(inout p, in src)
+        && leaf(inout p, in src)
+        && level(
+            inout p,
+            in src,
+            1,
+            in "syntax_read_1",
+            in "syntax_write_1",
+            in "syntax_read_0",
+            in "syntax_write_0",
+            in "syntax_level_1_slot_cells"
+        )
+        && level(
+            inout p,
+            in src,
+            2,
+            in "syntax_read_2",
+            in "syntax_write_2",
+            in "syntax_read_1",
+            in "syntax_write_1",
+            in "syntax_level_2_slot_cells"
+        )
+        && level(
+            inout p,
+            in src,
+            3,
+            in "syntax_read_3",
+            in "syntax_write_3",
+            in "syntax_read_2",
+            in "syntax_write_2",
+            in "syntax_level_3_slot_cells"
+        )
+        && level(
+            inout p,
+            in src,
+            ROOT_DEPTH,
+            in "syntax_read_4",
+            in "syntax_write_4",
+            in "syntax_read_3",
+            in "syntax_write_3",
+            in "syntax_level_4_slot_cells"
+        )
+        && handler(inout p, in src);
+    p.pos = saved;
+    p.last_end = end;
+    ok
+}
+
+// The addresses coincide exactly when the leaf slot and all four
+// directory selections coincide. A disagreement at any level preserves
+// the prior bit. Compare that path against the flat store's selection.
+pub fn frame(budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let prior = atom(inout f)?;
+    let value = atom(inout f)?;
+    let leaf_equal = atom(inout f)?;
+    let mut actual = branch(inout f, leaf_equal, value, prior)?;
+    let mut same = leaf_equal;
+    for _ in 0..ROOT_DEPTH {
+        let digit_equal = atom(inout f)?;
+        actual = branch(inout f, digit_equal, actual, prior)?;
+        same = assertion(inout f, same, digit_equal)?;
+    }
+    let expected = branch(inout f, same, value, prior)?;
+    let forward = assume(inout f, actual, expected)?;
+    let backward = assume(inout f, expected, actual)?;
+    let equal = assertion(inout f, forward, backward)?;
+    let every = assume(inout f, prior, prior)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        every,
+        equal,
+        budget,
+        inout receipts
+    ))
+}

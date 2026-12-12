@@ -1,0 +1,596 @@
+// Structural checks for pure word, projection and quantified validators.
+// A successful result must pass the tested guard even if the remaining
+// computation has an arbitrary result. The projection frame is checked in
+// the caller and in the only helper receiving a mutable projection.
+use self::boolean_contract::{
+    Parser, Report, advance, kind, spells, words, take_word, unlocated, has_contract,
+    ordinary_module, erase_span
+};
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/check-lower-input::lower_input_words;
+use @vesper/coma::contract::{check_with_receipts, VERIFIED, INVALID, UNKNOWN};
+use @vesper/coma::recipe::{formula_new, atom, assume, assertion, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_l_brace, k_r_brace, k_eof, k_fn};
+use @vesper/front::util::w32;
+
+const PRODUCED: u64 = 1;
+const ALL: Str = "ensures result == >";
+const NO: Str = "{ return false ; }";
+const NONE: Str = "{ return Option :: None ; }";
+const SOME: Str = "ensures match result { Option :: Some ( _ ) => left . len ( ) == right . len ( )";
+const DEFAULT: Str = ", Option :: None => true , }";
+const GRAPH: Str = "( inputs : u64 , in left : ChunkSeq [ u64 ] , in right : ChunkSeq [ u64 ] ,";
+const GUARD: Str = "in guard : Operation ,";
+const GOAL: Str = "in goal : Operation";
+const TERMS: Str = "( in t : Terms , in sorts : ChunkSeq [ u64 ]";
+const VALID: Str = "valid_offsets ( in offsets , input . len ( ) )";
+const ENDPOINTS: Str = "same ( in guard . a , in goal . b ) && same ( in guard . b , in goal . a )";
+const STRICT: Str = "( ! strict || first_strict || second_strict )";
+const POSITIVE: Str = "same ( in goal . a , in guard . a )";
+
+copy enum Rule {
+    GuardedLess,
+    Reverse,
+    Chain,
+    Successor,
+    Interpolation,
+    GuardedDifference,
+    Ground,
+    Schema,
+    Instance,
+    Universal,
+    Rename,
+    Encoding,
+    Map,
+    Project,
+    GuardedFrame
+}
+
+fn signature(inout p: Parser, in src: Slice[u8]) -> Option[Rule] {
+    if take_word(inout p, in src, in "renamed") {
+        if words(
+            inout p,
+            in src,
+            in "( inputs : u64 , in mapping : ChunkSeq [ u64 ] , literal : u64 ) -> Option [ u64 ]"
+        ) {
+            return Option::Some(Rule::Rename);
+        }
+    } else if take_word(inout p, in src, in "mapped") {
+        if words(inout p, in src, in "( in p : Projection , wire : u64 ) -> Option [ u64 ]") {
+            return Option::Some(Rule::Map);
+        }
+    } else if take_word(inout p, in src, in "valid_terms") {
+        if words(inout p, in src, in TERMS) && words(inout p, in src, in ") -> bool") {
+            return Option::Some(Rule::Ground);
+        }
+    } else if take_word(inout p, in src, in "valid_schema") {
+        if words(inout p, in src, in "( in s : Schema ) -> bool") {
+            return Option::Some(Rule::Schema);
+        }
+    } else if take_word(inout p, in src, in "check_instance") {
+        if words(inout p, in src, in TERMS)
+            && words(inout p, in src, in ", in s : Schema , in instance : Instance ) -> bool")
+        {
+            return Option::Some(Rule::Instance);
+        }
+    } else if take_word(inout p, in src, in "check") {
+        if words(
+            inout p,
+            in src,
+            in "( in input : ChunkSeq [ u64 ] , in offsets : ChunkSeq [ u64 ] , in t : Terms , in sorts : ChunkSeq [ u64 ] ,"
+        )
+            && words(
+                inout p,
+                in src,
+                in "in axioms : ChunkSeq [ Schema ] , in instances : ChunkSeq [ Instance ] , in proof : Refutation ) -> bool"
+            )
+        {
+            return Option::Some(Rule::Universal);
+        }
+    } else if take_word(inout p, in src, in "project") {
+        if words(inout p, in src, in GRAPH)
+            && words(
+                inout p,
+                in src,
+                in "root : u64 , in cuts : ChunkSeq [ u64 ] ) -> Option [ Projection ]"
+            )
+        {
+            return Option::Some(Rule::Project);
+        }
+    } else if take_word(inout p, in src, in "encode") {
+        if words(inout p, in src, in GRAPH)
+            && words(inout p, in src, in "goal : u64 ) -> Option [ Cnf ]")
+        {
+            return Option::Some(Rule::Encoding);
+        }
+    } else if take_word(inout p, in src, in "strengthen") {
+        if words(inout p, in src, in GRAPH)
+            && words(
+                inout p,
+                in src,
+                in "in ops : ChunkSeq [ Operation ] , inout p : Projection , budget : u64 )"
+            )
+        {
+            return Option::Some(Rule::GuardedFrame);
+        }
+    } else if take_word(inout p, in src, in "checked_less") {
+        if words(inout p, in src, in GRAPH)
+            && words(inout p, in src, in "in op : Operation ) -> bool")
+        {
+            return Option::Some(Rule::GuardedLess);
+        }
+    } else if take_word(inout p, in src, in "excludes_reverse") {
+        if words(inout p, in src, in GRAPH)
+            && words(inout p, in src, in GUARD)
+            && words(inout p, in src, in GOAL)
+            && words(inout p, in src, in ") -> bool")
+        {
+            return Option::Some(Rule::Reverse);
+        }
+    } else if take_word(inout p, in src, in "ordered_chain") {
+        if words(inout p, in src, in GRAPH)
+            && words(
+                inout p,
+                in src,
+                in "in first : Operation , first_strict : bool , in second : Operation , second_strict : bool ,"
+            )
+            && words(inout p, in src, in GOAL)
+            && words(inout p, in src, in ", strict : bool ) -> bool")
+        {
+            return Option::Some(Rule::Chain);
+        }
+    } else if take_word(inout p, in src, in "successor_bound") {
+        if words(inout p, in src, in GRAPH)
+            && words(inout p, in src, in GUARD)
+            && words(inout p, in src, in GOAL)
+            && words(inout p, in src, in ", positive : bool ) -> bool")
+        {
+            return Option::Some(Rule::Successor);
+        }
+    } else if take_word(inout p, in src, in "interpolation") {
+        if words(inout p, in src, in GRAPH)
+            && words(inout p, in src, in GUARD)
+            && words(
+                inout p,
+                in src,
+                in "in comparison : Operation , positive : bool , in difference : Operation , in quotient : Operation , in sum : Operation ) -> bool"
+            )
+        {
+            return Option::Some(Rule::Interpolation);
+        }
+    } else if take_word(inout p, in src, in "difference_upper") {
+        if words(inout p, in src, in GRAPH)
+            && words(inout p, in src, in GUARD)
+            && words(inout p, in src, in "strict : bool , in difference : Operation ,")
+            && words(inout p, in src, in GOAL)
+            && words(inout p, in src, in ") -> bool")
+        {
+            return Option::Some(Rule::GuardedDifference);
+        }
+    }
+    Option::None
+}
+
+fn clause(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
+    match rule {
+        Rule::Rename =>
+            words(
+                inout p,
+                in src,
+                in "ensures ( literal / FIRST_LITERAL > 0 && literal / FIRST_LITERAL <= inputs ) == > result == Option :: Some ( literal )"
+            ),
+        Rule::Map =>
+            words(
+                inout p,
+                in src,
+                in "ensures p . variables . len ( ) == 0 == > result == Option :: None"
+            ),
+        Rule::GuardedFrame =>
+            words(
+                inout p,
+                in src,
+                in "ensures p . variables . view ( ) = ~ = old ( p . variables . view ( ) )"
+            ),
+        Rule::Encoding =>
+            words(inout p, in src, in SOME)
+                && words(inout p, in src, in "&& goal >= FIRST_LITERAL")
+                && words(inout p, in src, in DEFAULT),
+        Rule::Project => words(inout p, in src, in SOME) && words(inout p, in src, in DEFAULT),
+        Rule::Successor =>
+            words(inout p, in src, in "ensures result && positive == >")
+                && words(inout p, in src, in POSITIVE),
+        Rule::Reverse => words(inout p, in src, in ALL) && words(inout p, in src, in ENDPOINTS),
+        Rule::Chain => words(inout p, in src, in ALL) && words(inout p, in src, in STRICT),
+        Rule::GuardedLess =>
+            words(inout p, in src, in ALL)
+                && words(
+                    inout p,
+                    in src,
+                    in "op . kind == RangeOp :: UnsignedLess && op . result . len ( ) == 1"
+                ),
+        Rule::Interpolation =>
+            words(inout p, in src, in ALL)
+                && words(
+                    inout p,
+                    in src,
+                    in "difference . kind == RangeOp :: Difference && quotient . kind == RangeOp :: Quotient && sum . kind == RangeOp :: Sum"
+                ),
+        Rule::GuardedDifference =>
+            words(inout p, in src, in ALL)
+                && words(
+                    inout p,
+                    in src,
+                    in "difference . kind == RangeOp :: Difference && same ( in goal . a , in difference . a ) && same ( in goal . b , in difference . result )"
+                ),
+        Rule::Ground =>
+            words(inout p, in src, in ALL)
+                && words(
+                    inout p,
+                    in src,
+                    in "t . symbols . len ( ) == sorts . len ( ) && t . atom_left . len ( ) == t . atom_right . len ( )"
+                ),
+        Rule::Schema =>
+            words(inout p, in src, in ALL)
+                && words(
+                    inout p,
+                    in src,
+                    in "s . variables <= s . trigger && s . trigger < s . sorts . len ( ) && s . left . len ( ) != 0 && s . left . len ( ) == s . right . len ( )"
+                ),
+        Rule::Instance =>
+            words(inout p, in src, in ALL)
+                && words(
+                    inout p,
+                    in src,
+                    in "instance . image . len ( ) == s . sorts . len ( ) && instance . clause . len ( ) == s . left . len ( )"
+                ),
+        Rule::Universal => words(inout p, in src, in ALL) && words(inout p, in src, in VALID),
+    }
+}
+
+// The only uses of the mutable projection may be a shared borrow, an
+// append to one of its other fields, or the checked helper call below.
+// A recursive call, argument escape or write of the whole record declines.
+fn frame_body(inout p: Parser, in src: Slice[u8], caller: bool) -> bool {
+    let mut depth = 1u64;
+    let mut called = false;
+    while depth > 0 {
+        if kind(in p) == k_eof() || kind(in p) == k_fn() || spells(in p, in src, in "r#p") {
+            return false;
+        }
+        if take_word(inout p, in src, in "adjacent") {
+            if !caller
+                || called
+                || !words(
+                    inout p,
+                    in src,
+                    in "( inputs , in left , in right , in ops , in terms , in edges , inout p ) ;"
+                )
+            {
+                return false;
+            }
+            called = true;
+        } else if take_word(inout p, in src, in "mapped") {
+            if !words(inout p, in src, in "( in p , output )") {
+                return false;
+            }
+        } else if take_word(inout p, in src, in "p") {
+            if !take_word(inout p, in src, in ".") {
+                return false;
+            }
+            let lits = take_word(inout p, in src, in "literals");
+            if (!lits && !take_word(inout p, in src, in "offsets"))
+                || !take_word(inout p, in src, in ".")
+            {
+                return false;
+            }
+            if take_word(inout p, in src, in "len") {
+                if !words(inout p, in src, in "( )") {
+                    return false;
+                }
+            } else if !words(inout p, in src, in "push (") {
+                return false;
+            }
+        } else {
+            if kind(in p) == k_l_brace() {
+                depth = wrapping_add(depth, 1);
+            } else if kind(in p) == k_r_brace() {
+                depth = wrapping_sub(depth, 1);
+            }
+            advance(inout p);
+        }
+    }
+    called == caller
+}
+
+fn frame(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !frame_body(inout p, in src, true) {
+        return false;
+    }
+    let mut depth = 0u64;
+    while kind(in p) != k_eof() {
+        if depth == 0 && kind(in p) == k_fn() {
+            advance(inout p);
+            if take_word(inout p, in src, in "adjacent") {
+                return words(inout p, in src, in GRAPH)
+                    && words(
+                        inout p,
+                        in src,
+                        in "in ops : ChunkSeq [ Operation ] , in terms : ChunkSeq [ ChunkSeq [ u64 ] ] , in edges : ChunkSeq [ Edge ] , inout p : Projection ) {"
+                    )
+                    && frame_body(inout p, in src, false);
+            }
+        } else {
+            if kind(in p) == k_l_brace() {
+                depth = wrapping_add(depth, 1);
+            } else if kind(in p) == k_r_brace() {
+                if depth == 0 {
+                    return false;
+                }
+                depth = wrapping_sub(depth, 1);
+            }
+            advance(inout p);
+        }
+    }
+    false
+}
+
+// The first failing test always returns false or None. Subsequent code
+// is unconstrained. In the conjunction cases check the complete tail,
+// since a trailing disjunction could otherwise bypass the premise.
+fn guard(inout p: Parser, in src: Slice[u8], rule: Rule) -> bool {
+    match rule {
+        Rule::GuardedLess =>
+            words(
+                inout p,
+                in src,
+                in "if op . kind != RangeOp :: UnsignedLess || op . result . len ( ) != 1"
+            )
+                && words(inout p, in src, in NO),
+        Rule::Reverse =>
+            words(inout p, in src, in ENDPOINTS)
+                && words(
+                    inout p,
+                    in src,
+                    in "&& checked_less ( inputs , in left , in right , in guard ) && checked_less ( inputs , in left , in right , in goal ) }"
+                ),
+        Rule::Chain =>
+            words(inout p, in src, in STRICT)
+                && words(
+                    inout p,
+                    in src,
+                    in "&& same_endpoint ( in first , ! first_strict , in second , second_strict ) && same_endpoint ( in first , first_strict , in goal , strict )"
+                )
+                && words(
+                    inout p,
+                    in src,
+                    in "&& same_endpoint ( in second , ! second_strict , in goal , ! strict ) && checked_less ( inputs , in left , in right , in first )"
+                )
+                && words(
+                    inout p,
+                    in src,
+                    in "&& checked_less ( inputs , in left , in right , in second ) && checked_less ( inputs , in left , in right , in goal ) }"
+                ),
+        Rule::Successor =>
+            words(inout p, in src, in "let next_on_right = if positive { if !")
+                && words(inout p, in src, in POSITIVE)
+                && words(inout p, in src, in NO),
+        Rule::Interpolation =>
+            words(
+                inout p,
+                in src,
+                in "if difference . kind != RangeOp :: Difference || quotient . kind != RangeOp :: Quotient || sum . kind != RangeOp :: Sum"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "|| ! same ( in guard . a , in difference . b ) || ! same ( in guard . b , in difference . a ) || ! same ( in difference . result , in quotient . a )"
+                )
+                && words(
+                    inout p,
+                    in src,
+                    in "|| ! ( ( same ( in sum . a , in guard . a ) && same ( in sum . b , in quotient . result ) )"
+                )
+                && words(
+                    inout p,
+                    in src,
+                    in "|| ( same ( in sum . b , in guard . a ) && same ( in sum . a , in quotient . result ) ) )"
+                )
+                && words(inout p, in src, in NO),
+        Rule::GuardedDifference =>
+            words(
+                inout p,
+                in src,
+                in "if difference . kind != RangeOp :: Difference || ! same ( in goal . a , in difference . a ) || ! same ( in goal . b , in difference . result )"
+            )
+                && words(inout p, in src, in NO),
+        Rule::Ground =>
+            words(
+                inout p,
+                in src,
+                in "if t . symbols . len ( ) != sorts . len ( ) || t . atom_left . len ( ) != t . atom_right . len ( ) || ! valid_term_dag ( sorts . len ( ) , in t . offsets , in t . children )"
+            )
+                && words(inout p, in src, in NO),
+        Rule::Schema =>
+            words(
+                inout p,
+                in src,
+                in "let n = s . sorts . len ( ) ; if n != s . symbols . len ( ) || s . variables > n || s . trigger < s . variables || s . trigger >= n"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "|| s . left . len ( ) == 0 || s . left . len ( ) != s . right . len ( ) || ! valid_term_dag ( n , in s . offsets , in s . children )"
+                )
+                && words(inout p, in src, in NO),
+        Rule::Instance =>
+            words(
+                inout p,
+                in src,
+                in "if ! valid_terms ( in t , in sorts ) || ! valid_schema ( in s ) || instance . image . len ( ) != s . sorts . len ( ) || instance . clause . len ( ) != s . left . len ( )"
+            )
+                && words(inout p, in src, in NO),
+        Rule::Universal =>
+            words(inout p, in src, in "if !")
+                && words(inout p, in src, in VALID)
+                && words(inout p, in src, in NO),
+        Rule::Encoding =>
+            words(
+                inout p,
+                in src,
+                in "let variables = wrapping_add ( inputs , left . len ( ) ) ; if inputs > MAX_INPUTS || left . len ( ) > MAX_GATES"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "|| left . len ( ) != right . len ( ) || goal < FIRST_LITERAL || goal / FIRST_LITERAL > variables"
+                )
+                && words(inout p, in src, in NONE),
+        Rule::Project =>
+            words(inout p, in src, in "if left . len ( ) != right . len ( )")
+                && words(inout p, in src, in NONE),
+        Rule::Map =>
+            words(
+                inout p,
+                in src,
+                in "for i in 0 .. p . variables . len ( ) { if p . variables . try_get ( i ) == Option :: Some ( wire / LITERAL_RADIX ) {"
+            )
+                && words(
+                    inout p,
+                    in src,
+                    in "return Option :: Some ( wrapping_mul ( wrapping_add ( i , 1 ) , LITERAL_RADIX ) | ( wire & 1 ) ) ; } } Option :: None }"
+                ),
+        Rule::GuardedFrame => frame(inout p, in src),
+        Rule::Rename => false,
+    }
+}
+
+// A changed input branch has the concrete witness inputs = 1,
+// literal = FIRST_LITERAL, with an empty mapping. Validate the divisor
+// in the projected constant declaration before allowing refutation.
+fn rename(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(inout p, in src, in "let variable = literal / FIRST_LITERAL ; if variable == 0")
+        || !words(inout p, in src, in NONE)
+        || !words(inout p, in src, in "if variable <= inputs { return Option ::")
+    {
+        return Option::None;
+    }
+    let dropped = take_word(inout p, in src, in "None");
+    if !dropped && !words(inout p, in src, in "Some ( literal )") {
+        return Option::None;
+    }
+    if !words(inout p, in src, in "; }")
+        || !words(
+            inout p,
+            in src,
+            in "let index = wrapping_sub ( wrapping_sub ( variable , inputs ) , 1 ) ; let target = mapping . try_get ( index ) . unwrap_or ( 0 ) ;"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "if target <= inputs || target > wrapping_add ( inputs , mapping . len ( ) )"
+        )
+        || !words(inout p, in src, in NONE)
+        || !words(
+            inout p,
+            in src,
+            in "Option :: Some ( wrapping_add ( wrapping_mul ( target , FIRST_LITERAL ) , literal & 1 ) ) } const FIRST_LITERAL : u64 = 2 ;"
+        )
+    {
+        return Option::None;
+    }
+    Option::Some(dropped)
+}
+
+// Abstract only the suffix. On a normal successful edge the necessary
+// conjunct must survive both the first check and every remaining test.
+// On the positive successor edge the antecedent also requires positive.
+fn proof(rule: Rule, dropped: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    if rule == Rule::Rename || rule == Rule::Map {
+        return self::acceptance_guard::obligation(dropped, budget, inout receipts);
+    }
+    let mut f = formula_new();
+    let required = atom(inout f)?;
+    let suffix = atom(inout f)?;
+    let domain = assume(inout f, required, required)?;
+    let mut success = assertion(inout f, required, suffix)?;
+    if rule == Rule::Successor {
+        let positive = atom(inout f)?;
+        let other = atom(inout f)?;
+        let result = branch(inout f, positive, success, other)?;
+        success = assertion(inout f, positive, result)?;
+    } else if rule == Rule::GuardedFrame {
+        // An arbitrary observation of the variable sequence is preserved
+        // both by skipping the helper and by every checked write site.
+        success = branch(inout f, suffix, required, required)?;
+    }
+    let goal = assume(inout f, success, required)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        domain,
+        goal,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let rule = signature(inout p, in src)?;
+    let start = w32(in p.tokens.start, p.pos);
+    if !clause(inout p, in src, rule) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut dropped = false;
+    if rule == Rule::Rename {
+        dropped = rename(inout p, in src)?;
+    } else if !guard(inout p, in src, rule) {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let source = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in source.as_str())
+        || !checked_collects_clean(in source.as_str())
+    {
+        return Option::None;
+    }
+    let words = lower_input_words(in source.as_str());
+    if words.try_get(0) != Option::Some(PRODUCED) {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = proof(rule, dropped, budget, inout receipts).unwrap_or(INVALID);
+    if status == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: status, start: start, end: end })
+}

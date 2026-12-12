@@ -1,12 +1,28 @@
 """Measure source verification on production functions beyond the v7 selection."""
 
 load("./bounded-stdio.axl", "utf8")
+load("./cert-arithmetic.axl", "ARITHMETIC_DEPENDENCIES", "ARITHMETIC_MODULES", "ARITHMETIC_MUTATIONS", "arithmetic_context")
+load("./cert-datatype.axl", "datatype_context")
+load("./cert-integer.axl", "integer_context")
+load("./cert-lrat.axl", "lrat_context")
+load("./cert-mixed.axl", "mixed_context")
+load("./cert-words.axl", "CERT_WORDS", "cert_words_context")
+load("./compiler-corpus-witness.axl", "COMPILER_INPUT")
+load("./parser-driver-flow.axl", "parser_parts")
 load("./lib/process.axl", "capture")
 load("./lib/strict-json.axl", "decode_object")
 load("./lib/verify-comments.axl", "adjacent_clauses", "lift_header")
-load("./lib/verify-coverage.axl", "coverage_summary", "run_shipped_contract")
+load("./lib/verify-coverage.axl", "GOAL_KINDS", "coverage_summary", "run_shipped_contract")
 
 _CERT = "packages/vesper-cert/src"
+_SORT_INDEXED = "packages/vesper-std/sort/src/unstable.ves"
+_SORT_MERGE = "packages/vesper-std/sort/src/stable.ves"
+_SORT_ITER = "packages/vesper-std/core/src/iter.ves"
+_MERGE_STEPS = ["merge", "pass", "merge_runs"]
+_INTRO_STEPS = ["insertion", "sift", "heapsort", "median3", "partition_at", "quick"]
+_SORT_SUGAR = "packages/vesper-std/sugar/src/lib.ves"
+_DATATYPE = _CERT + "/datatype.ves"
+_THEORY = _CERT + "/theory.ves"
 _CHECK_BLOCKS = "packages/vesper-compiler/src/check_blocks.ves"
 _BASELINE = "docs/maintenance/native-verifier-corpus-v7.json"
 _FUNCTION = "fn "
@@ -16,23 +32,814 @@ _PRECONDITION = "requires "
 _MISSING = "missing-contract"
 _PRECONDITION_ONLY = "missing-postcondition"
 _VERIFIED = "verified"
+_CURSOR = "packages/vesper-compiler/src/cursor.ves"
+_CHECK_DRIVER = "packages/vesper-compiler/src/check_driver.ves"
+_DRIVER = "packages/vesper-compiler/src/driver.ves"
 _LEXER = "packages/vesper-compiler/src/lexer.ves"
+# Scanner induction needs the helper equations as well as the public body.
+_LEXER_EQUATIONS = [
+    "fail_tok", "fail_p", "fail_i", "fail_lexer", "scan_block", "scan_string",
+    "scan_quoted_end", "character_token", "check_byte_string", "scan_raw_string",
+    "triple_quote", "scan_multiline", "valid_multiline_indent", "word", "keyword",
+    "exponent_end", "integer_suffix_end", "float_suffix_end", "integer_token",
+    "number", "punct", "lex_at",
+]
+_AST_CORE = "packages/vesper-compiler/src/ast_core.ves"
+_RESOLVE = "packages/vesper-compiler/src/resolve_core.ves"
+_CHECKER_HELPERS = {
+    _CHECK_BLOCKS: ["c_block", "c_statements", "c_if", "c_match", "c_match_arms"],
+    _CHECK_DRIVER: [
+        "check_main", "c_finish_error",
+        "c_fn_at", "c_next_decl", "c_validate_adts", "c_bind_params",
+        "c_valid_row", "c_function", "c_functions", "c_budget",
+    ],
+    _RESOLVE: [
+        "c_function_named", "c_param", "c_signature", "c_type", "c_decl", "c_join_shape", "c_compatible",
+        "c_function_head", "c_pass_next", "c_params_end", "c_row_end",
+        "c_valid_type", "c_valid_params", "c_same", "c_same_params", "c_expect_type",
+        "c_row_has", "c_row_subset", "c_compatible_params", "c_type_has_effects",
+        "c_params_have_effects", "c_row_satisfies", "c_join_type",
+    ],
+}
+CHECKER_UNIT = ["packages/vesper-compiler/src/" + m + ".ves" for m in [
+    "lexer", "cursor", "types_items", "expressions", "driver", "ast_core",
+    "resolve_core", "check_modes", "check_adt", "check_expr", "check_blocks", "check_driver",
+]] + [COMPILER_INPUT]
+_SATURATING = "packages/vesper-std/core/src/saturating.ves"
+CHECKER_PASS_HELPERS = {
+    _LEXER: ["inout_kind", "sink_kind"],
+    _AST_CORE: ["c_in_pass", "c_inout_pass", "c_sink_pass"],
+}
+_CONTEXT_HELPERS = {
+    (_RESOLVE, "c_pass"): CHECKER_PASS_HELPERS,
+    (_CHECK_DRIVER, "c_encode"): {_DRIVER: ["result_code_scale"], _AST_CORE: ["c_start_scale"]},
+    (_SATURATING, "saturating_mul_i8"): {_SATURATING: ["clamp_i8"]},
+    (_SATURATING, "saturating_mul_i16"): {_SATURATING: ["clamp_i16"]},
+    (_SATURATING, "saturating_mul_i32"): {_SATURATING: ["clamp_i32"]},
+    (_SATURATING, "saturating_mul_i64"): {_SATURATING: ["magnitude_i64", "bound_i64"]},
+}
 _GRAPH = "packages/vesper-std/graph/src/util.ves"
+_CLIF = "packages/vesper-clif/src/lib.ves"
+_CLIF_CODES = "packages/vesper-clif/src/codes.ves"
+_CLIF_DIRECT_METHODS = ["nvalues", "ninsts", "nblocks", "nslots", "edit_word_count", "first_block"]
+_CLIF_STORE_METHODS = ["put_blk", "put_inst"]
+_CLIF_GUARDS = ["resolve", "def_inst", "def_num", "def_block", "param", "dest_arg"]
+# Replacing operands and destinations preserves the result pool.
+_CLIF_RESULT_FRAMES = [
+    "replace_jump", "set_args", "remove_dest_arg", "append_dest_arg", "set_dest", "replace_brif",
+]
+# Table-only and outlining helpers must not emit any edit words.
+_CLIF_EDIT_FRAMES = {
+    "append_inst": "self.put_blk(w(b), br);",
+    "set_cold": "self.put_blk(w(b), row);",
+    "clear_block": "self.put_blk(w(b), row);",
+    "remove_block": "self.put_blk(w(b), row);",
+    "stub_inst": "self.append_inst(b, new);",
+    "stub_stack_addr": "self.result(i, 0)",
+    "stub_call": "self.stub_inst(b, OP_CALL",
+    "stub_return": "let i = self.stub_inst(",
+    "stub_trap": "let i = self.stub_inst(",
+    "unlink_inst": "self.put_inst(w(i), x);",
+    "place_before": "self.put_inst(w(i), row);",
+}
+# Duplicate a single push in each edit. The length contract must reject
+# the extra word or row even when the rest of the edit is unchanged.
+_CLIF_EDIT_PUSHES = {
+    "clone_at_bottom": "self.insts.push(row);",
+    "ins": "self.insts.push(row);",
+    "new_value": "self.vals.push(Val { kind: kind, a: a, b: b, ty: ty });",
+    "make_block": "self.r#out.push(E_BLOCK);",
+    "append_param": "self.r#out.push(E_PARAM);",
+    "insert_block": "self.r#out.push(E_PLACE);",
+    "insert_block_after": "self.r#out.push(E_PLACE_AFTER);",
+    "retarget": "self.r#out.push(E_RETARGET);",
+    "result_of": "self.results.push(v);",
+    "remove_inst": "self.r#out.push(E_REMOVE_INST);",
+    "remove_block_edit": "self.r#out.push(E_REMOVE_BLOCK);",
+    "replace_fconst": "self.r#out.push(E_FCONST);",
+    "set_slot_size": "self.r#out.push(E_SLOT_SIZE);",
+    "remove_param": "self.r#out.push(E_REMOVE_PARAM);",
+    "alias": "self.r#out.push(E_ALIAS);",
+    "move_to_bottom": "self.r#out.push(E_MOVE_INST);",
+    "push_dest": "self.dests.push(Dst { block: to, a0: a0, an: n32(args.len()) });",
+    "detach_results": "self.r#out.push(E_DETACH_RESULTS);",
+    "replace_iconst": "self.r#out.push(E_ICONST);",
+    "replace_imm": "self.r#out.push(E_REPLACE_IMM);",
+    "replace_icmp_imm": "self.r#out.push(E_REPLACE_ICMP_IMM);",
+    "set_mem_addr": "self.r#out.push(E_MEM_ADDR);",
+    "set_unary": "self.r#out.push(E_SET_UNARY);",
+    "set_binary": "self.r#out.push(E_SET_BINARY);",
+    "new_slot": "self.r#out.push(E_NEW_SLOT);",
+    "zero_before": "self.r#out.push(E_ZERO_BEFORE);",
+    "replace_bitcast": "self.r#out.push(E_REPLACE_BITCAST);",
+    "replace_store": "self.r#out.push(E_REPLACE_STORE);",
+    "move_before": "self.r#out.push(E_MOVE_BEFORE);",
+    "trust_load": "self.r#out.push(E_TRUST_LOAD);",
+    "script": "self.r#out.push(E_END);",
+}
+_CLIF_INDEXED_METHODS = ["op", "nargs", "nresults", "ndests", "nparams", "dest_nargs"]
+_CLIF_SENTINELS = {
+    "arg": ("NONE", "0"),
+    "result": ("NONE", "0"),
+    "dest_block": ("NONE", "0"),
+    "next_inst": ("NONE", "0"),
+    "next_block": ("NONE", "0"),
+    "first_inst": ("NONE", "0"),
+    "last_inst": ("NONE", "0"),
+    "shape": ("NONE64", "0"),
+    "value_type": ("TY_OTHER", "1"),
+}
+_CLIF_RECEIVER = "Func"
+_CLIF_READER = "Reader"
+_CLIF_CONSTRUCTORS = {
+    "no_val": ["V_ALIAS", "NONE", "TY_OTHER"],
+    "no_blk": ["NONE"],
+    "no_ins": ["NONE"],
+}
+_CLIF_WHOLE_ROWS = {"val": "no_val", "blk": "no_blk", "inst": "no_ins", "dest_row": "", "slot": ""}
+_AIG = _CERT + "/aig.ves"
+_BITVEC = _CERT + "/bitvec.ves"
+_TABLE_HELPERS = ["checked_table", "table_support", "table_dependency", "table_block", "table_wire"]
+_WORD_CHECKS = {
+    "check_wrapping_product": ["check_add"],
+    "false_wire": [],
+    "literal_arithmetic": ["word_from_literals"],
+    "simple_sum": [],
+    "literal_predicate": ["word_from_literals"],
+    "ground_constant": ["known_value"],
+    "fixed_word_implies": ["fixed_wire"],
+    "small_constant": _TABLE_HELPERS,
+    "small_input_model": _TABLE_HELPERS,
+    "power_two_quotient": ["power_two_projection"],
+    "power_two_remainder": ["power_two_projection"],
+    "division_width": [],
+    "check_division": ["division_width", "without_leading_zeroes", "check_unsigned_less", "check_add", "check_select"],
+    "reflexive_predicate": ["uniform"],
+    "order_boundary": ["uniform", "complemented", "check_add"],
+    "rewrite_bitwise": [],
+    "check_wrapping_shift": [],
+}
+_EUF = _CERT + "/euf.ves"
+_PB = _CERT + "/pb.ves"
+_CERT_ROOT = _CERT + "/lib.ves"
+_RECEIPT_WORDS = _CERT + "/receipt_words.ves"
+_CORE = _CERT + "/core.ves"
+_MODEL_READ = "self::model_lookup::read_model_assignment"
+_BASE_CHECKS = ["check_rup", "rup_database", "append_rup", "check_model"]
+_INTEGER_CHECKS = [_CERT + "/" + m + ".ves" for m in ["integer_receipt", "ring", "nia"]]
+_MIXED_CHECKS = [_CERT + "/" + m + ".ves" for m in ["arrangement", "combined_theory", "mixed", "mixed_receipt"]]
+_LRAT_CHECKS = [_CERT + "/" + m + ".ves" for m in ["live", "lrat_binary", "lrat_text"]]
+_DATATYPE_CHECKS = [_CERT + "/" + m + ".ves" for m in ["acceptance", "datatype", "datatype_theory", "datatype_receipt"]]
+_CERT_GUARDS = {
+    _AIG: ["check_slice", "check_encoding"],
+    _BITVEC: ["check_add", "check_bitwise", "check_unsigned_less", "check_signed_less", "check_equal", "check_select"] + _WORD_CHECKS.keys(),
+    _EUF: ["valid_term_dag", "check_equality", "check_horn_lemma"],
+    _PB: ["check_conflict"],
+    _CERT_ROOT: ["check_rat", "check_refutation", "check_lrat_rup"],
+}
+_CONSTANT_CONTEXT = dict({
+    (_CLIF, "u32_at"): (_CLIF_CODES, ["NONE"]),
+    (_CLIF, "is_vector_type"): (_CLIF_CODES, ["TY_I8X16", "TY_I16X8", "TY_I32X4", "TY_I64X2", "TY_F32X4", "TY_F64X2"]),
+    (_CLIF, "is_sink"): (_CLIF_CODES, ["OP_STORE", "OP_BRIF", "OP_JUMP", "OP_BR_TABLE"]),
+    (_AIG, "gate_operands"): (_AIG, ["FIRST_LITERAL"]),
+}.items() + [((_CLIF, name), (_CLIF_CODES, [sentinel])) for name, (sentinel, _) in _CLIF_SENTINELS.items()] +
+             [((_CLIF, name), (_CLIF_CODES, symbols)) for name, symbols in _CLIF_CONSTRUCTORS.items()] +
+             [((_CLIF, name), (_CLIF_CODES, _CLIF_CONSTRUCTORS.get(helper, ["S_OTHER"] if name == "slot" else ["NONE"]))) for name, helper in _CLIF_WHOLE_ROWS.items()])
 _LEXER_HELPERS = {
     "is_digit": ["zero_byte", "colon_byte"],
     "is_upper": ["upper_a_byte", "upper_z_byte"],
     "is_lower_start": ["lower_a_byte", "lower_z_byte", "underscore_byte"],
+    "is_ident": [
+        "is_digit",
+        "is_upper",
+        "is_lower_start",
+        "upper_a_byte",
+        "upper_z_byte",
+        "lower_a_byte",
+        "lower_z_byte",
+        "underscore_byte",
+    ],
+    "is_hex": [
+        "is_digit",
+        "lower_a_byte",
+        "lower_f_byte",
+        "upper_a_byte",
+        "upper_f_byte",
+        "underscore_byte",
+    ],
+    "is_space": ["space_byte", "tab_byte", "newline_byte", "carriage_return_byte", "form_feed_byte"],
+    "is_trivia": ["whitespace_kind", "comment_kind", "block_comment_kind"],
+    "option_operator": ["coalesce_kind", "require_some_kind"],
+    "indent_space": ["space_byte", "tab_byte"],
+    "radix_digit": ["is_digit", "zero_byte"],
 }
-_MUTATIONS = {
-    "packages/vesper-std/collections/src/flat_table.ves": {"at": "match s.try_get(i) { Option::Some(x) => fallback, Option::None => fallback, }"},
+# Guards are arbitrary in the proof. Supply the compiler's empty-input provider
+# for type checking only. Both edges are checked without evaluating this body.
+_SCAN_HELPERS = {
+    "scan_space": ["is_space"] + _LEXER_HELPERS["is_space"],
+    "scan_ident": ["is_ident"] + _LEXER_HELPERS["is_ident"],
+    "scan_decimal": ["is_digit", "underscore_byte"],
+    "scan_hex": ["is_hex"] + _LEXER_HELPERS["is_hex"],
+    "scan_radix": ["radix_digit", "underscore_byte"] + _LEXER_HELPERS["radix_digit"],
+    "scan_line": ["newline_byte"],
+    "raw_quote": ["hash_byte"],
+    "indent_left": ["indent_space"] + _LEXER_HELPERS["indent_space"],
+    "indent_right": ["indent_space"] + _LEXER_HELPERS["indent_space"],
+    "character_utf8_tail": [],
+    "raw_character": ["space_byte", "non_ascii_byte", "character_utf8_tail"],
+    "same_indent": [],
+    "multiline_rows": [
+        "indent_right", "indent_space", "space_byte", "tab_byte", "newline_byte",
+        "carriage_return_byte", "same_indent", "scan_line",
+    ],
+    "pack": ["byte_radix"],
+    "first_significant": ["zero_byte", "underscore_byte"],
+}
+CURSOR_LITERAL_KINDS = [
+    "float_kind", "int_kind", "string_kind", "true_kind", "false_kind", "character_kind",
+    "byte_kind", "byte_string_kind", "suffixed_integer_kind", "suffixed_float_kind",
+]
+CURSOR_PRIMITIVE_WORDS = ["u8_word", "u32_word", "u64_word", "i64_word", "f32_word", "f64_word", "bool_word"]
+_CURSOR_MOTION = [
+    "advance", "bump", "expect", "ident", "lower", "upper", "eat", "mode", "pass",
+    "skip_mod", "enter", "open", "close",
+    "mix_token", "lex_one", "lex_steps", "lex_until_eof", "lex_digest", "next_sig",
+    "nth", "nth_from", "text_is", "float_bits_path", "at_word", "required_mode",
+    "digit_count", "compare_max", "literal_radix", "integer_digit_end", "integer_digits",
+    "int_over", "small_value", "int_small", "hex_byte_end", "braced_scalar_end",
+    "check_escapes", "literal",
+]
+_CURSOR_HELPERS = {
+    "at_literal": CURSOR_LITERAL_KINDS,
+    "mode_token": ["copy_kind", "affine_kind", "linear_kind"],
+    "primitive": ["lower_kind"],
+    "escape_digit": _LEXER_HELPERS["is_hex"] + ["is_hex"],
+    "hex_digit": ["lower_a_byte", "upper_a_byte", "zero_byte"],
+}
+_LITERAL_HELPERS = {
+    _LEXER: {
+        "byte_prefix": ["lower_b_byte"],
+        "prefix_radix": [
+            "upper_b_byte", "lower_b_byte", "upper_o_byte", "lower_o_byte", "upper_x_byte",
+            "lower_x_byte", "binary_radix", "octal_radix", "hex_radix", "decimal_radix",
+        ],
+    },
+    _CURSOR: {
+        "hex_digit": ["lower_hex_offset", "upper_hex_offset"],
+        "mix": ["digest_prime", "digest_feedback"],
+        "primitive": CURSOR_PRIMITIVE_WORDS,
+    },
+}
+_FLAT_MODULE = "packages/vesper-std/collections/src/flat_table.ves"
+_FLAT_HELPERS = [
+    "move_last_key", "remove_binding", "flat_table_new", "index_valid",
+    "find_slot", "slot_of", "place", "rebuild", "position", "contains_key",
+    "clear", "keys_into", "key_at", "with_ref", "with_mut", "get", "entry_at",
+]
+_TREE_MODULE = "packages/vesper-std/collections/src/btree.ves"
+_TREE_EDIT_MODULE = "packages/vesper-std/collections/src/btree_edit.ves"
+_PARSE_DRIVER = "packages/vesper-compiler/src/parse_driver.ves"
+_TREE_EDIT_CONTEXT = [_TREE_MODULE, "packages/vesper-std/collections/src/btree_cursor.ves"]
+_SIZE_RECEIVERS = {_FLAT_MODULE: "FlatTable", _TREE_MODULE: "CacheBTree"}
+_SCANNER_NUMBER_MUTATIONS = {
+    "tab_byte": "32",
+    "newline_byte": "13",
+    "form_feed_byte": "11",
+    "carriage_return_byte": "10",
+    "space_byte": "9",
+    "zero_byte": "49",
+    "upper_a_byte": "97",
+    "lower_x_byte": "88",
+    "non_ascii_byte": "127",
+    "hex_radix": "10",
+    "byte_radix": "128",
+    "word_bytes": "5",
+    "max_tokens": "65535",
+}
+_SYNTAX_TAG_MUTATIONS = {
+    "unsupported_trait": "2",
+    "unsupported_package_trait": "7",
+    "whitespace_kind": "1",
+    "lower_kind": "3",
+    "handle_kind": "25",
+    "arrow_kind": "47",
+    "eof_kind": "69",
+    "dollar_kind": "70",
+    "pipe_eq_kind": "74",
+    "wrap_mul_kind": "88",
+    "suffixed_integer_kind": "102",
+    "require_some_kind": "104",
+    "module_node": "201",
+}
+_ZERO_WIDTH_ACCEPTED = (
+    "if a.len() == 0 || a.len() > MAX_WIDTH || a.len() != b.len() {\n        return false;",
+    "if a.len() == 0 || a.len() > MAX_WIDTH || a.len() != b.len() {\n        return true;",
+)
+_MUTATIONS = dict(ARITHMETIC_MUTATIONS.items() + {
+    _CERT + "/live.ves": {
+        "hint": ("if id == 0 {\n        return false;", "if id == 0 {\n        return true;"),
+    },
+    _CERT + "/acceptance.ves": {
+        "check_cnf": ("    CnfDecision::CnfDeclined\n", "    CnfDecision::CnfModel\n"),
+    },
+    _CERT + "/datatype_theory.ves": {
+        "blocking_clause": ("clause.push(wrapping_add(positive, model.try_get(i).unwrap_or(0)));", ""),
+    },
+    _CERT + "/ring.ves": {
+        "check_congruence": ("|| columns > MAX_COLUMNS\n    {\n        return false;", "|| columns > MAX_COLUMNS\n    {\n        return true;"),
+    },
+    _CERT + "/nia.ves": {
+        "replay": ("cuts.len() > budget {\n        return false;", "cuts.len() > budget {\n        return true;"),
+    },
+    _PARSE_DRIVER: {
+        "parse_build": ("syntax_close(source_len());", "syntax_close(source_len());\n    syntax_put(syntax_token_count_cell(), 0);"),
+    },
+    _TREE_MODULE: {
+        "at": ("Option::Some(x) => x,", "Option::Some(x) => fallback,"),
+        "len": "0",
+        "is_empty": ("== 0", "!= 0"),
+        "btree_new": ("len: 0", "len: 1"),
+        "clear": ("self.len = 0", "self.len = 1"),
+        "leaf_count": ("leaf, 0", "leaf, 1"),
+        "leaf_next": ("leaf, none_id()", "leaf, 0"),
+        "leaf_prev": ("leaf, none_id()", "leaf, 0"),
+        "kid": ("slot), none_id()", "slot), 0"),
+        "contains_key": ("!= none_id()", "== none_id()"),
+        "get": ("self.vals.try_get(self.position(k))", "Option::None"),
+    },
+    _RESOLVE: {
+        "c_pass": ("    } else if k == sink_kind() {\n        c_sink_pass()\n", ""),
+    },
+    _TREE_EDIT_MODULE: {
+        "replace_value": ("Option::Some(replace(inout slot, sink v))", "Option::None"),
+        "insert": ("return replace_value(inout self.vals, id, sink v);", "replace_value(inout self.vals, id, sink v);\n                    return Option::None;"),
+        "write_leaf_entry": ("    ids.try_set(slot, value_id);\n", ""),
+        "at": "match s.try_get(i) { Option::Some(x) => fallback, Option::None => fallback, }",
+        "none_id": "0",
+    },
+    _FLAT_MODULE: {
+        "mix": ("b ^ (b >> 33)", "b ^ (b >> 32)"),
+        "key_at": ("self.keys.try_get(i)", "Option::None"),
+        "replace_binding": ("Option::Some(replace(inout slot, sink v))", "Option::None"),
+        "len": "0",
+        "is_empty": ("== 0", "!= 0"),
+        "insert": ("return replace_binding(inout self.vals, e, sink v);", "replace_binding(inout self.vals, e, sink v);\n            return Option::None;"),
+        "remove": ("remove_binding(inout self.vals, e, last)", "remove_binding(inout self.vals, e, last);\n        Option::None"),
+        "at": "match s.try_get(i) { Option::Some(x) => fallback, Option::None => fallback, }",
+        "none_id": "0",
+        "rebuild_capacity": ("        0\n", "        capacity\n"),
+    },
+    "packages/vesper-std/sort/src/stable.ves": {
+        "run_end": ("        limit\n", "        start\n"),
+        "stable_sort": ("if n < 2 {", "if n < 3 {"),
+    },
+    _SORT_INDEXED: {
+        "is_sorted": ("!lt_at(in s, i, wrapping_sub(i, 1))", "lt_at(in s, i, wrapping_sub(i, 1))"),
+        "depth_limit": ("), 2)\n", "), 3)\n"),
+        "sort": ("if n >= 2 {", "if n >= 3 {"),
+        "lt": ("Less => true", "Less => false"),
+        "lt_at": ("lt(a, b)", "false"),
+        "swap_at": ("s.try_set(j, a);", "s.try_set(j, b);"),
+    },
+    _SATURATING: {
+        "saturating_mul_i8": "-127",
+        "saturating_mul_i16": "-32767",
+        "saturating_mul_i32": "-2147483647",
+        "magnitude_i64": "wrapping_u64(x)",
+        "saturating_mul_u64": ("if hi != 0", "if hi == 0"),
+        "saturating_mul_i64": ("(a < 0) != (b < 0)", "(a < 0) == (b < 0)"),
+        "bound_i64": ("if negative {", "if !negative {"),
+        "clamp_i8": ("        wrapping_i8(lo)\n", "        wrapping_i8(hi)\n"),
+        "clamp_i16": ("        wrapping_i16(lo)\n", "        wrapping_i16(hi)\n"),
+        "clamp_i32": ("        wrapping_i32(lo)\n", "        wrapping_i32(hi)\n"),
+        "saturating_add_i8": "wrapping_add(a, b)",
+        "saturating_add_i16": "wrapping_add(a, b)",
+        "saturating_add_i32": "wrapping_add(a, b)",
+        "saturating_add_i64": "wrapping_add(a, b)",
+        "saturating_add_u8": "wrapping_add(a, b)",
+        "saturating_add_u16": "wrapping_add(a, b)",
+        "saturating_add_u32": "wrapping_add(a, b)",
+        "saturating_add_u64": "wrapping_add(a, b)",
+        "saturating_sub_i8": "wrapping_sub(a, b)",
+        "saturating_sub_i16": "wrapping_sub(a, b)",
+        "saturating_sub_i32": "wrapping_sub(a, b)",
+        "saturating_sub_i64": "wrapping_sub(a, b)",
+        "saturating_sub_u8": "wrapping_sub(a, b)",
+        "saturating_sub_u16": "wrapping_sub(a, b)",
+        "saturating_sub_u32": "wrapping_sub(a, b)",
+        "saturating_mul_u8": ("        wrapping_u8(255)\n", "        wrapping_u8(254)\n"),
+        "saturating_mul_u16": ("        wrapping_u16(65535)\n", "        wrapping_u16(65534)\n"),
+        "saturating_mul_u32": ("        wrapping_u32(4294967295)\n", "        wrapping_u32(4294967294)\n"),
+    },
     _GRAPH: {"get32": "0", "get64": "0", "get_bool": "false"},
-    _LEXER: {name: "false" for name in _LEXER_HELPERS},
-    "packages/vesper-clif/src/lib.ves": {"set_u64": ""},
-}
+    _CERT + "/lib.ves": {
+        "append_and": ("    literals.push(right ^ 1);\n    offsets.push(literals.len());", "    literals.push(right ^ 1);"),
+        "negate": "lit",
+        "word_at": "0",
+        "clause_index": ("unwrap_or(0) == target", "unwrap_or(0) != target"),
+        "valid_offsets": (
+            "if current < previous {\n            return false;",
+            "if current < previous {\n            return true;",
+        ),
+    },
+    _BITVEC: {
+        "first_consumer": "1",
+        "false_wire": ("return Option::None;", "return Option::Some(0);"),
+        "check_equal": _ZERO_WIDTH_ACCEPTED,
+        "check_unsigned_less": _ZERO_WIDTH_ACCEPTED,
+        "check_signed_less": _ZERO_WIDTH_ACCEPTED,
+    },
+    _CERT + "/arrangement.ves": {"difference_coefficient": ("-1", "1")},
+    _DATATYPE: {
+        "constructor": ("unwrap_or(false)", "unwrap_or(true)"),
+        "head": ("unwrap_or(0)", "unwrap_or(1)"),
+    },
+    _CERT + "/word_range.ves": {
+        "same": (
+            "if a.try_get(i) != b.try_get(i) {\n            return false;",
+            "if a.try_get(i) != b.try_get(i) {\n            return true;",
+        ),
+    },
+    _AIG: {
+        "gate_operands": ("a / FIRST_LITERAL < gate", "a / FIRST_LITERAL <= gate"),
+        "renamed": ("return Option::Some(literal);", "return Option::None;"),
+    },
+    _CHECK_DRIVER: {
+        "c_finish_error": ("c_encode(c_limit_code(), at, at)", "c_encode(c_limit_code(), at, 0)"),
+        "c_check": ("let functions = c_functions(", "let functions = c_validate_adts("),
+        "c_valid_row": "1",
+        "c_limit_result": "-1",
+        "c_encode": "0",
+    },
+    _CURSOR: {
+        "digest": "h",
+        "kind": "p.cur.start",
+        "ate": "q.pos == p.pos",
+        "leave": ("depth: outer.depth", "depth: p.depth"),
+        "with_flags": ("rows: rows", "rows: p.rows"),
+        "at": "kind(p) != k",
+        "at_end": ("    c == k || c == eof_kind()\n", "    c == k\n"),
+        "mix": (
+            "    wrapping_add(m, m / digest_feedback())\n",
+            "    wrapping_add(wrapping_add(m, m / digest_feedback()), 1)\n",
+        ),
+        "digest_feedback": "1073741824",
+        "mod_word": "0x4d6f64",
+        "runtime_error_word_tail": "0x654572726f73",
+        "u128_max_digits": "38",
+        "max_unicode_scalar": "0x100000",
+        "mode_token": "false",
+        "primitive": ("            || w == bool_word())", "            || w == f64_word())"),
+        "at_literal": ("    k == float_kind()\n", "    k == int_kind()\n"),
+        "simple_escape": "false",
+        "escape_digit": "is_hex(c)",
+        "hex_digit": "0",
+        "max_u128_digit": ("        0 => 3,", "        0 => 4,"),
+    },
+    _LEXER: dict(_SCANNER_NUMBER_MUTATIONS.items() + _SYNTAX_TAG_MUTATIONS.items() +
+                 [(name, "false") for name in _LEXER_HELPERS if name != "radix_digit"] + [
+                     ("max_depth", "121"),
+                     ("byte_prefix", "0"),
+                     ("prefix_radix", "if c == upper_b_byte() || c == lower_b_byte() { octal_radix() } else { decimal_radix() }"),
+                     ("radix_digit", (" < radix", " <= radix")),
+                     ("character_utf8_tail", ("        value\n", "        0\n")),
+                     ("raw_character", ("if i >= end {\n        return false;", "if i >= end {\n        return true;")),
+                     ("same_indent", ("        true\n", "        false\n")),
+                     ("multiline_rows", ("        true\n", "        false\n")),
+                     ("pack", ("        acc\n", "        0\n")),
+                     ("word", ("pack(start, end, 0)", "pack(start, end, 1)")),
+                     ("tok", ("start: start, end: end", "start: end, end: start")),
+                 ]),
+    _CLIF: dict({
+        "read_list": ("    n32(n)\n", "    n32(1)\n"),
+        "resolve": ("return v0;", "return 0;"),
+        "def_inst": ("return NONE;", "return 0;"),
+        "def_num": ("return 0;", "return 1;"),
+        "def_block": ("return NONE;", "return 0;"),
+        "param": ("return NONE;", "return 0;"),
+        "dest_arg": ("self.args.len() == 0 {\n            return NONE;", "self.args.len() == 0 {\n            return 0;"),
+        "w": "widen_u64(x ^ 1)",
+        "n32": "wrapping_u32(x ^ 1)",
+        "inc": "x",
+        "u32_at": ("return x;", "return 0;"),
+        "u64_at": ("return x;", "return 0;"),
+        "set_u32": "",
+        "set_u64": "",
+        "no_val": ("a: NONE", "a: 0"),
+        "no_blk": ("placed: false", "placed: true"),
+        "no_ins": ("block: NONE", "block: 0"),
+        "val": ("a: NONE", "a: 0"),
+        "blk": ("placed: false", "placed: true"),
+        "inst": ("block: NONE", "block: 0"),
+        "dest_row": ("block: NONE", "block: 0"),
+        "slot": ("kind: S_OTHER", "kind: 0"),
+        "is_vector_type": "false",
+        "is_sink": "false",
+        "preds": ("pi.clear();", "pi.clear(); pi.push(0);"),
+        "ins_before": ("self.place_before(new, before);", "self.blks.push(no_blk()); self.place_before(new, before);"),
+        "put_values": "",
+        "compacted": ("simd: self.simd,", "simd: self.no_outline,"),
+        "word": ("wrapping_add(self.pos, 8)", "wrapping_add(self.pos, 4)"),
+    }.items() + [(name, "0") for name in _CLIF_DIRECT_METHODS] +
+                 [(name, "") for name in _CLIF_STORE_METHODS] +
+                 [(name, (push, push + " " + push)) for name, push in _CLIF_EDIT_PUSHES.items()] +
+                 [(name, (tail, "self.r#out.push(0); " + tail)) for name, tail in _CLIF_EDIT_FRAMES.items()] +
+                 [(name, ("{\n        let ", "{\n        self.results.push(0);\n        let ")) for name in _CLIF_RESULT_FRAMES] +
+                 [(name, ("        0\n", "        1\n")) for name in _CLIF_INDEXED_METHODS] +
+                 [(name, ("        " + sentinel + "\n", "        " + replacement + "\n"))
+                  for name, (sentinel, replacement) in _CLIF_SENTINELS.items()]),
+}.items())
 
 def _locate(ctx, root, wasmtime, inventory, path, name):
     located = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", path, name], root)
     return [int(offset) for offset in located.split()]
+
+def _check_adjacent_goal(ctx, root, work, runtime):
+    # The first goal is the empty-range rule. Only the second one states
+    # the inductive step, which must use exactly the DAG in the Lean proof.
+    goals = [q for q in decode_object(ctx.std.fs.read_to_string(work + "/obligations.json"))["obligations"] if q["kind"] == "goal"]
+    if len(goals) != 2 or goals[1]["declared"]:
+        fail("Expected the is_sorted base and axiom-free step goals")
+    step = goals[1]
+    if any([type(x) != "int" or x < 0 for x in step["tags"] + step["a"] + step["b"] + [step["root"]]]):
+        fail("Expected natural numbers in the is_sorted goal")
+    lean, env = runtime.checker
+    for model in ["SortRunComposition", "IntrosortPartition", "SortPartitionSource"]:
+        capture(ctx, lean, ["-DwarningAsError=true", "-o", work + "/" + model + ".olean", "lean/" + model + ".lean"], root, env)
+    proof = ctx.std.fs.read_to_string(root + "/lean/SortAdjacencyReceipt.lean")
+    source = work + "/SortAdjacencyReceipt.lean"
+    ctx.std.fs.write(source, proof + """
+open Vesper.Kernel Vesper.SortAdjacencyReceipt
+
+theorem live_adjacent_goal :
+    let expected := adjacentGoal true
+    let actual := GoalInput.fromTables #%s #%s #%s %s []
+    (actual.map fun q => (q.nodes, q.root, q.declared)) =
+      some (expected.nodes, expected.root, expected.declared) := by decide +kernel
+""" % tuple([json.encode(step[field]) for field in ["tags", "a", "b", "root"]]))
+    capture(ctx, lean, ["--root=" + work, "-DwarningAsError=true", source], root, env)
+
+def _sort_steps(ctx, root, wasmtime, inventory, path, name, lifted):
+    # Use exactly the driver helper order. Only the selected declaration
+    # carries executable clauses, including when it occurs mid-module.
+    if path == _SORT_MERGE:
+        parts = [(path, "RUN", "const")] + [(path, f, "fn") for f in ["min_u64", "run_end", "write_next"] + _MERGE_STEPS]
+        parts += [(_SORT_INDEXED, f, "fn") for f in ["lt", "insertion"]]
+    elif name == "is_sorted":
+        parts = [(path, f, "fn") for f in ["is_sorted", "lt", "lt_at"]] + [(_SORT_ITER, "all", "sugar")]
+    else:
+        parts = [(path, f, "fn") for f in ["lt", "lt_at", "swap_at"] + _INTRO_STEPS + ["depth_limit"]]
+    output = []
+    for module, symbol, kind in parts + [(_SORT_SUGAR, s, "sugar") for s in ["guard", "when", "while"]]:
+        if module == path and symbol == name:
+            output.append(lifted)
+        else:
+            span = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", module, symbol, kind], root)
+            lo, _, hi = [int(n) for n in span.split()]
+            output.append(utf8(bytes(ctx.std.fs.read_to_string(root + "/" + module))[lo:hi]))
+    return "\n".join(output)
+
+def coverage_mutation(ctx, work, wasmtime, runtime, path, name, signature, executable, context, status):
+    mutant = _MUTATIONS.get(path, {}).get(name)
+    if mutant == None:
+        return {}
+    if status != _VERIFIED:
+        fail("Mutation control baseline is %s for %s in %s" % (status, name, path))
+    if type(mutant) == "tuple":
+        before, after = mutant
+        uses_helper = path == _CLIF and _CLIF_WHOLE_ROWS.get(name, "") != ""
+        target = context if uses_helper else executable
+        if len(target.split(before)) != 2:
+            fail("Mutation must identify exactly one source snippet in " + name)
+        modified = signature + (executable + context.replace(before, after) if uses_helper else executable.replace(before, after) + context)
+    else:
+        modified = signature + "{ " + mutant + " }" + context
+    rejected = run_shipped_contract(ctx, work, wasmtime, runtime, modified, name + "_mutant.ves", measure_goals = False)
+    if rejected["status"] != "refuted" or rejected.get("code") != "E0701":
+        fail("Expected a postcondition counterexample for " + name)
+    return {"mutation": rejected["status"]}
+
+def _clif_records(source, last):
+    first = "\npub copy struct Val {"
+    _, start, tail = source.partition(first)
+    records, end, _ = tail.partition(last)
+    if not start or not end:
+        fail("Could not locate the CLIF record declarations")
+    return start + records
+
+def _record_definition(source, name):
+    opening = "\npub struct " + name + " {"
+    _, start, tail = source.partition(opening)
+    fields, end, _ = tail.partition("\n}\n")
+    if not start or not end:
+        fail("Missing record declaration for " + name)
+    return start + fields + end
+
+def _clif_method_context(source, before, header, name):
+    boundary = None
+    for line in reversed(before.split("\n")):
+        if line == "}" or line.startswith("impl "):
+            boundary = line
+            break
+    owner = _CLIF_READER if name == "word" else _CLIF_RECEIVER
+    mutable = name == "word" or name in _CLIF_STORE_METHODS or (_clif_edit(name) and name not in ["preds", "compacted"])
+    receiver = "inout self" if mutable else "in self"
+    receiver += ")" if receiver + ")" in header else ","
+    if not header.partition("(")[2].lstrip().startswith(receiver):
+        fail("Expected the CLIF receiver as the first argument")
+    if boundary != "impl " + owner + " {" or len(header.split(receiver)) != 2:
+        fail("Expected the CLIF accessor to borrow its " + owner + " receiver")
+    records = _record_definition(source, owner) if owner == _CLIF_READER else _clif_records(source, "\npub struct " + _CLIF_READER + " {")
+    return header.replace(receiver, receiver[:-1] + ": " + owner + receiver[-1:]), records
+
+def _clif_reader_context(ctx, root, wasmtime, inventory, source, name):
+    # Include the real Reader method, narrowing operation and all table writes.
+    text = utf8(source)
+    context = _record_definition(text, _CLIF_READER)
+    lo, _, hi = _locate(ctx, root, wasmtime, inventory, _CLIF, "word")
+    context += "\nimpl Reader {\n" + utf8(source[lo:hi]) + "\n}"
+    free = ["n32"]
+    if name == "read_func":
+        context += _clif_records(text, "\npub struct " + _CLIF_READER + " {")
+        free += ["w", "no_blk", "no_ins", "read_list"]
+    for helper in free:
+        lo, _, hi = _locate(ctx, root, wasmtime, inventory, _CLIF, helper)
+        context += "\n" + utf8(source[lo:hi])
+    if name == "read_func":
+        context += "\nimpl Func {"
+        for method in ["blk", "inst", "put_blk", "put_inst"]:
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, _CLIF, method)
+            context += "\n" + utf8(source[lo:hi])
+        context += "\n}"
+        for line in ctx.std.fs.read_to_string(root + "/" + _CLIF_CODES).split("\n"):
+            if line.startswith("pub const ") and line.removeprefix("pub const ").partition(":")[0] in ["H_SIMD", "H_NO_OUTLINE", "NONE"]:
+                context += "\n" + line
+    return context
+
+def _clif_edit(name):
+    return name in _CLIF_EDIT_PUSHES or name in _CLIF_EDIT_FRAMES or name in _CLIF_RESULT_FRAMES or name in ["preds", "ins_before", "put_values", "compacted"]
+
+def _clif_edit_context(ctx, root, wasmtime, inventory, source, executable, guarded):
+    # Lift the actual callees, including their bodies. The verifier checks
+    # the frame of each helper and declines an unresolved call.
+    methods = [
+        "ins", "last_inst", "next_block", "ndests", "dest_block",
+        "value_type", "push_dest", "put_values",
+        "stub_inst", "nresults", "result_of", "new_value", "unlink_inst", "append_inst", "place_before", "remove_block",
+        "resolve", "result", "dest_row", "blk", "inst", "val", "slot", "put_blk", "put_inst",
+    ]
+    free = ["w", "n32", "inc", "u32_at", "u64_at", "no_val", "no_blk", "no_ins", "is_vector_type", "is_sink"]
+    selected = {}
+    text = executable
+    for _ in methods + free:
+        previous = len(selected)
+        for helper in methods + free:
+            call = ("self." if helper in methods else "") + helper + "("
+            if helper not in selected and call in text:
+                lo, _, hi = _locate(ctx, root, wasmtime, inventory, _CLIF, helper)
+                selected[helper] = "\n" + utf8(source[lo:hi])
+                text += selected[helper]
+        if len(selected) == previous:
+            break
+    context = "".join([selected[h] for h in free if h in selected])
+    members = "".join([selected[h] for h in methods if h in selected])
+    if members:
+        context += "\nimpl " + _CLIF_RECEIVER + " {" + members + "\n}"
+    for line in ctx.std.fs.read_to_string(root + "/" + _CLIF_CODES).split("\n"):
+        if line.startswith("pub const ") and line.removeprefix("pub const ").partition(":")[0] in text:
+            if guarded and line.startswith("pub const NONE:"):
+                # The guard rule resolves the sentinel immediately after the receiver.
+                context = "\n" + line + context
+            else:
+                context += "\n" + line
+    return context
+
+def _word_context(ctx, root, wasmtime, inventory, name, source):
+    # The public forwarding functions and their private callee form a
+    # single rule. Keep the target immediately after the forwarding body.
+    context = ""
+    for helper in _WORD_CHECKS[name] + ["false_wire"]:
+        if helper != name:
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, _BITVEC, helper)
+            context += "\n" + utf8(source[lo:hi])
+    if name == "order_boundary":
+        context += _record_definition(utf8(source), "BoundaryTest")
+    for record in ["copy struct FixedCases", "struct TableSupport"]:
+        if record.split()[-1] in context:
+            _, head, tail = utf8(source).partition("\n" + record + " {")
+            fields, close, _ = tail.partition("\n}\n")
+            if not head or not close:
+                fail("Missing bit-vector record " + record)
+            context += head + fields + close
+    dependencies = []
+    if "gate_operands(" in context or name == "ground_constant":
+        dependencies.append((_AIG, "gate_operands"))
+    if name == "check_wrapping_shift":
+        dependencies.append((_CERT + "/word_range.ves", "same"))
+    for module, helper in dependencies:
+        lo, _, hi = _locate(ctx, root, wasmtime, inventory, module, helper)
+        context += "\n" + utf8(bytes(ctx.std.fs.read_to_string(root + "/" + module))[lo:hi])
+    for module, symbol in [(_CERT + "/quantified.ves", "LITERAL_RADIX"), (_AIG, "FIRST_LITERAL")]:
+        declarations = ctx.std.fs.read_to_string(root + "/" + module).split("\n")
+        matches = [line for line in declarations if line.removeprefix("pub ").startswith("const " + symbol + ":")]
+        if len(matches) != 1:
+            fail("Missing literal encoding constant " + symbol)
+        context += "\n" + matches[0]
+    return context
+
+def _cert_guard_context(ctx, root, wasmtime, inventory, path, name, source):
+    # Keep the actual transitive helper bodies in the standalone unit. The
+    # local import of word_at as at is preserved in the projection.
+    support = []
+    if path == _BITVEC:
+        helpers = ["first_consumer", "and_gate", "xor_gate", "or_gate", "valid_words", "less_wire", "different_wire"]
+        if name == "check_signed_less":
+            helpers.append("check_unsigned_less")
+        support = ["word_at", "negate"]
+    elif path == _EUF:
+        helpers = ["valid_term_dag", "valid_pairs", "earlier_equal", "check_equality"]
+        support = ["word_at", "valid_offsets"]
+    elif path == _AIG:
+        helpers = ["gate_operands"]
+        if name == "check_slice":
+            helpers.append("renamed")
+            support = ["word_at"]
+        else:
+            helpers.extend(["encode", "equal_words"])
+            support = ["append_and"]
+    elif path == _CERT_ROOT:
+        helpers = ["valid_offsets", "literal_valid", "contains", "negate", "check_rup_validated"]
+        if name != "check_rat":
+            helpers.extend(["valid_database", "rup_database", "append_rup"])
+        if name == "check_lrat_rup":
+            helpers.extend(["clause_index", "check_refutation"])
+    else:
+        helpers = ["at", "ceiling_divide"]
+    context = "\n" + "\n".join([
+        line for line in utf8(source).splitlines()
+        if line.removeprefix("pub ").startswith("const ")
+    ])
+    if path == _AIG and name == "check_encoding":
+        context += _record_definition(utf8(source), "Cnf")
+    if path == _BITVEC and name in _WORD_CHECKS:
+        context = _word_context(ctx, root, wasmtime, inventory, name, source) + context
+    for helper in helpers:
+        if helper != name:
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, helper)
+            context += "\n" + utf8(source[lo:hi])
+    library = bytes(ctx.std.fs.read_to_string(root + "/" + _CERT_ROOT))
+    if path == _CERT_ROOT:
+        predicates = {"rup_occurrence": "rup_occurrence_allowed"}
+        if name != "check_rat":
+            context += _record_definition(utf8(source), "RupDatabase")
+            predicates["refutation_step"] = "refutation_step_allowed"
+        if name == "check_lrat_rup":
+            predicates["clause_id"] = "input_clause_id"
+        for module, predicate in predicates.items():
+            predicate_path = _CERT + "/" + module + ".ves"
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, predicate_path, predicate)
+            context += "\n" + utf8(bytes(ctx.std.fs.read_to_string(root + "/" + predicate_path))[lo:hi])
+    for helper in support:
+        lo, _, hi = _locate(ctx, root, wasmtime, inventory, _CERT_ROOT, helper)
+        declaration = utf8(library[lo:hi])
+        if helper == "word_at":
+            if "word_at as at" not in utf8(source):
+                fail("Expected the production word_at import alias in " + path)
+            declaration = declaration.replace("fn word_at(", "fn at(")
+        context += "\n" + declaration
+    return context
+
+def _base_context(ctx, root, wasmtime, inventory, path, name, source):
+    if path == _RECEIPT_WORDS:
+        return "\n" + utf8(source).partition("pub fn write_word")[0]
+    library = bytes(ctx.std.fs.read_to_string(root + "/" + _CERT_ROOT))
+    if path == _CERT_ROOT and name != "check_model":
+        return _cert_guard_context(ctx, root, wasmtime, inventory, path, name, source)
+    context = ""
+    helpers = []
+    if path == _CORE:
+        text = utf8(source)
+        context += _record_definition(text, "Formula")
+        lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, "at")
+        context += "\n" + utf8(source[lo:hi])
+        if name == "check_minimal":
+            context += _record_definition(text, "Core")
+            context += _record_definition(ctx.std.fs.read_to_string(root + "/" + _THEORY), "Refutation")
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, "select")
+            context += "\n" + utf8(source[lo:hi])
+            context += _cert_guard_context(ctx, root, wasmtime, inventory, _CERT_ROOT, "check_refutation", library)
+            helpers = ["check_model", "check_refutation"]
+        else:
+            helpers = ["valid_offsets"]
+    else:
+        context += "\n" + "\n".join([line for line in utf8(library).splitlines() if line.removeprefix("pub ").startswith("const ")])
+        helpers = ["valid_offsets", "literal_valid"]
+    if name in ["check_model", "check_minimal"]:
+        context += "\n" + ctx.std.fs.read_to_string(root + "/" + _CERT + "/model_lookup.ves")
+    for helper in helpers:
+        lo, _, hi = _locate(ctx, root, wasmtime, inventory, _CERT_ROOT, helper)
+        context += "\n" + utf8(library[lo:hi]).replace(_MODEL_READ, "read_model_assignment")
+    return context
 
 def _outcome(ctx, root, work, wasmtime, inventory, cli, path, name, source, expected_start):
     start, body, end = _locate(ctx, root, wasmtime, inventory, path, name)
@@ -44,28 +851,189 @@ def _outcome(ctx, root, work, wasmtime, inventory, cli, path, name, source, expe
     clauses = [clause["text"] for clause in preceding]
     written = clauses + [line.strip() for line in header.splitlines()]
     postconditions = len([line for line in written if line.startswith(_ENSURES)])
+    mutant = _MUTATIONS.get(path, {}).get(name)
     if not postconditions:
+        if mutant != None:
+            fail("Mutation control has no postcondition for %s in %s" % (name, path))
         if any([line.startswith(_PRECONDITION) for line in written]):
             return dict(status = _PRECONDITION_ONLY, postconditions = 0)
         return dict(status = _MISSING, postconditions = 0)
-    signature = header + "\n" + "\n".join(clauses) + "\n"
     context = ""
-    if path == _LEXER:
-        for helper in _LEXER_HELPERS.get(name, []):
+    if ((path == _TREE_MODULE and name not in ["len", "is_empty"]) or
+        (path == _FLAT_MODULE and name in _FLAT_HELPERS)):
+        # Lift only this clause at the original method position, retaining
+        # generic bounds, private probe helpers and both receiver impls.
+        header = utf8(source[:start]) + header
+        context = utf8(source[end:])
+    elif path in _SIZE_RECEIVERS and name in ["len", "is_empty"]:
+        # Preserve the actual generic bounds, method receiver and record fields.
+        _, marker, tail = before.rpartition("\nimpl ")
+        bounds = tail.partition("\n")[0]
+        receiver = _SIZE_RECEIVERS[path] + "[K, V]"
+        if not marker or not bounds.endswith(receiver + " {"):
+            fail("Could not recover enclosing implementation of " + name)
+        header = marker + bounds + "\n" + header
+        context = "\n}\n" + _record_definition(utf8(source), receiver)
+    elif path == _CURSOR and name in _CURSOR_MOTION:
+        context = "\n" + utf8(source[:start]) + utf8(source[end:])
+        context += "\n" + ctx.std.fs.read_to_string(root + "/" + _LEXER)
+        context += "\n" + ctx.std.fs.read_to_string(root + "/" + COMPILER_INPUT)
+    elif name in _CHECKER_HELPERS.get(path, []):
+        context = "\n" + utf8(source[:start]) + utf8(source[end:]) + "\n" + "\n".join([
+            ctx.std.fs.read_to_string(root + "/" + dependency)
+            for dependency in CHECKER_UNIT if dependency != path
+        ])
+    elif path == _CLIF and name in ["read_func", "read_list"]:
+        context = _clif_reader_context(ctx, root, wasmtime, inventory, source, name)
+    elif path == _CLIF and name == "word":
+        header, context = _clif_method_context(utf8(source), before, header, name)
+    elif path == _CLIF and (_clif_edit(name) or name in _CLIF_GUARDS):
+        header, context = _clif_method_context(utf8(source), before, header, name)
+        context += _clif_edit_context(ctx, root, wasmtime, inventory, source, utf8(source[body:end]), name in _CLIF_GUARDS)
+    elif path == _CLIF and (name in _CLIF_DIRECT_METHODS + _CLIF_INDEXED_METHODS + _CLIF_STORE_METHODS or name in _CLIF_SENTINELS or name in _CLIF_WHOLE_ROWS):
+        header, context = _clif_method_context(utf8(source), before, header, name)
+        helper = _CLIF_WHOLE_ROWS.get(name, "")
+        if helper:
             lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, helper)
+            context = "\n" + utf8(source[lo:hi]) + context
+    elif path == _CLIF and name in _CLIF_CONSTRUCTORS:
+        context = _clif_records(utf8(source), "\npub copy struct Dst {")
+    elif path in ARITHMETIC_MODULES:
+        context = arithmetic_context(ctx, root, path, source, start, end)
+    elif path in _INTEGER_CHECKS:
+        context = integer_context(ctx, root, wasmtime, inventory, path, name, source)
+    elif path in _MIXED_CHECKS and name != "difference_coefficient":
+        context = mixed_context(ctx, root, wasmtime, inventory, path, name, source)
+    elif path in _LRAT_CHECKS:
+        context = lrat_context(ctx, root, wasmtime, inventory, path, name, source)
+    elif path in _DATATYPE_CHECKS and name not in ["constructor", "head"]:
+        context = datatype_context(ctx, root, wasmtime, inventory, path, name, source)
+    elif name in CERT_WORDS.get(path, []):
+        context = cert_words_context(ctx, root, path, name)
+    elif path in [_CORE, _RECEIPT_WORDS] or (path == _CERT_ROOT and name in _BASE_CHECKS):
+        context = _base_context(ctx, root, wasmtime, inventory, path, name, source)
+    elif name in _CERT_GUARDS.get(path, []):
+        context = _cert_guard_context(ctx, root, wasmtime, inventory, path, name, source)
+    elif path == _DATATYPE and name in ["constructor", "head"]:
+        theory = ctx.std.fs.read_to_string(root + "/" + _THEORY)
+        context = _record_definition(theory, "Terms") + _record_definition(utf8(source), "Arena")
+    elif path == _LEXER and name == "tok":
+        _, record_header, tail = utf8(source).partition("\ncopy struct Tok {")
+        fields, record_close, _ = tail.partition("\n}\n")
+        if not record_header or not record_close:
+            fail("Could not locate the compiler token record declaration")
+        context = record_header + fields + record_close
+    if path == _PARSE_DRIVER:
+        context = "\n" + utf8(source[:start]) + "\n" + utf8(source[end:])
+        context += "\n" + "\n".join([part for module, part in parser_parts(ctx, root) if module != path])
+    if path == _TREE_EDIT_MODULE and name not in ["none_id", "at", "write_leaf_entry", "replace_value"]:
+        # Match the insertion rule's typed arena projection. The public
+        # insertion driver is a caller of these helpers and is checked separately.
+        insert_start, _, insert_end = _locate(ctx, root, wasmtime, inventory, path, "insert")
+        if end <= insert_start:
+            header = utf8(source[:start]) + header
+            context = utf8(source[end:insert_start]) + utf8(source[insert_end:])
+        elif insert_end <= start:
+            header = utf8(source[:insert_start]) + utf8(source[insert_end:start]) + header
+            context = utf8(source[end:])
+        else:
+            fail("Overlapping BTree edit declarations")
+        context += "\n" + "\n".join([ctx.std.fs.read_to_string(root + "/" + dep) for dep in _TREE_EDIT_CONTEXT])
+    signature = header + "\n" + "\n".join(clauses) + "\n"
+    helpers = []
+    if path == _CURSOR and name in ["kind", "ate", "at", "at_end", "leave", "with_flags"]:
+        if name in ["at", "at_end"]:
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, "kind")
             context += "\n" + utf8(source[lo:hi])
-    unit = signature + utf8(source[body:end]) + context
+            if name == "at_end":
+                lo, _, hi = _locate(ctx, root, wasmtime, inventory, _LEXER, "eof_kind")
+                context += "\n" + utf8(bytes(ctx.std.fs.read_to_string(root + "/" + _LEXER))[lo:hi])
+        lexer = ctx.std.fs.read_to_string(root + "/" + _LEXER)
+        _, first, tail = lexer.partition("\ncopy struct Tok {")
+        records, last, errors = tail.partition("\ncopy enum Diag {")
+        if not first or not last:
+            fail("Could not locate the compiler cursor record declarations")
+        context += first + records
+        if name in ["at", "at_end"]:
+            error_body, close, _ = errors.partition("\n}\n")
+            if not close:
+                fail("Could not locate the compiler diagnostic variants")
+            context += last + error_body + close
+    if path == _LEXER:
+        helpers = _LEXER_HELPERS.get(name, [])
+        if name in _LEXER_EQUATIONS:
+            context = "\n" + utf8(source[:start]) + utf8(source[end:])
+            context += "\n" + ctx.std.fs.read_to_string(root + "/" + _CURSOR)
+            context += "\n" + ctx.std.fs.read_to_string(root + "/" + COMPILER_INPUT)
+        if name == "raw_character":
+            cursor = bytes(ctx.std.fs.read_to_string(root + "/" + _CURSOR))
+            for bound in ["max_unicode_scalar", "surrogate_first", "surrogate_last"]:
+                lo, _, hi = _locate(ctx, root, wasmtime, inventory, _CURSOR, bound)
+                context += "\n" + utf8(cursor[lo:hi])
+    elif path == _CURSOR:
+        helpers = _CURSOR_HELPERS.get(name, [])
+    if path in [_LEXER, _CURSOR] and name in _SCAN_HELPERS:
+        helpers = _SCAN_HELPERS[name]
+        context += "\n" + ctx.std.fs.read_to_string(root + "/" + COMPILER_INPUT)
+    if helpers:
+        helper_source = source if path == _LEXER else bytes(ctx.std.fs.read_to_string(root + "/" + _LEXER))
+        for helper in helpers:
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, _LEXER, helper)
+            context += "\n" + utf8(helper_source[lo:hi])
+    if path == _SORT_INDEXED and name in ["lt_at", "swap_at"]:
+        if name == "lt_at":
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, "lt")
+            context += "\n" + utf8(source[lo:hi])
+        span = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", _SORT_SUGAR, "guard", "sugar"], root)
+        lo, _, hi = [int(n) for n in span.split()]
+        context += "\n" + utf8(bytes(ctx.std.fs.read_to_string(root + "/" + _SORT_SUGAR))[lo:hi])
+    for helper in _LITERAL_HELPERS.get(path, {}).get(name, []):
+        lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, helper)
+        context += "\n" + utf8(source[lo:hi])
+    for helper_path, names in _CONTEXT_HELPERS.get((path, name), {}).items():
+        helper_source = bytes(ctx.std.fs.read_to_string(root + "/" + helper_path))
+        for helper in names:
+            lo, _, hi = _locate(ctx, root, wasmtime, inventory, helper_path, helper)
+            context += "\n" + utf8(helper_source[lo:hi])
+    if (path, name) in _CONSTANT_CONTEXT:
+        constants_path, symbols = _CONSTANT_CONTEXT[(path, name)]
+        declarations = ctx.std.fs.read_to_string(root + "/" + constants_path).split("\n")
+        for symbol in symbols:
+            matches = [line for line in declarations if line.removeprefix("pub ").startswith("const " + symbol + ":")]
+            if len(matches) != 1:
+                fail("Expected one declaration for %s in %s" % (symbol, constants_path))
+            context += "\n" + matches[0]
+    executable = utf8(source[body:end])
+    if path == _CERT_ROOT and name == "check_model":
+        executable = executable.replace(_MODEL_READ, "read_model_assignment")
+    if path in _LRAT_CHECKS and name == "check_mixed":
+        executable = executable.replace("self::live::check(", "live_check(")
+    if path == _BITVEC and name in _WORD_CHECKS:
+        # Resolve qualified module references against their literal
+        # declarations from the same checkout in this single-file unit.
+        for qualified, local in [("self::quantified::LITERAL_RADIX", "LITERAL_RADIX"), ("self::word_range::same", "same")]:
+            executable = executable.replace(qualified, local)
+            context = context.replace(qualified, local)
+    unit = signature + executable + context
+    if (path == _SORT_MERGE and name in _MERGE_STEPS) or (path == _SORT_INDEXED and name in _INTRO_STEPS + ["is_sorted"]):
+        unit = _sort_steps(ctx, root, wasmtime, inventory, path, name, unit)
+        if name == "is_sorted":
+            # The selected declaration comes first. Supply the actual
+            # comparator and sugar templates to its mutation control too.
+            if not unit.startswith(signature + executable):
+                fail("Expected is_sorted at the start of its helper graph")
+            context = unit[len(signature + executable):]
     report = run_shipped_contract(ctx, work, wasmtime, cli, unit, name + ".ves")
+    if path == _SORT_INDEXED and name == "is_sorted" and report["status"] == _VERIFIED:
+        _check_adjacent_goal(ctx, root, work, cli)
     result = dict(status = report["status"], postconditions = postconditions)
+    for kind in GOAL_KINDS:
+        field = kind + "_goals"
+        if field in report:
+            result[field] = report[field]
     if report["status"] == _VERIFIED:
         result["receipt_queries"] = report["receipt_queries"]
-        mutant = _MUTATIONS.get(path, {}).get(name)
-        if mutant != None:
-            modified = signature + "{ " + mutant + " }" + context
-            rejected = run_shipped_contract(ctx, work, wasmtime, cli, modified, name + "_mutant.ves")
-            if rejected["status"] != "refuted" or rejected.get("code") != "E0701":
-                fail("Expected a postcondition counterexample for " + name)
-            result["mutation"] = rejected["status"]
+    result.update(coverage_mutation(ctx, work, wasmtime, cli, path, name, signature, executable, context, report["status"]))
     return result
 
 def _declarations(module, public_only):
@@ -97,7 +1065,13 @@ def expanded_coverage(ctx, root, work, wasmtime, inventory_cwasm, runtime):
     scope = modules + [_CHECK_BLOCKS, _CERT]
     files = capture(ctx, "git", ["ls-files", "-z", "--"] + scope, root).split("\x00")
     members = []
-    blobs = {}
+    blobs = {_CLIF_CODES: capture(ctx, "git", ["hash-object", "--", _CLIF_CODES], root).strip()}
+    for dependency in CHECKER_UNIT + [_SORT_SUGAR, _SORT_ITER] + ARITHMETIC_DEPENDENCIES:
+        blobs[dependency] = capture(ctx, "git", ["hash-object", "--", dependency], root).strip()
+    for helpers in _CONTEXT_HELPERS.values():
+        for helper_path in helpers:
+            if helper_path not in blobs:
+                blobs[helper_path] = capture(ctx, "git", ["hash-object", "--", helper_path], root).strip()
     for path in sorted([entry for entry in files if entry.endswith(".ves")]):
         module = ctx.std.fs.read_to_string(root + "/" + path)
         source = bytes(module)

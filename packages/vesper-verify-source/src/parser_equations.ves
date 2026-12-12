@@ -1,0 +1,618 @@
+// Bridge from checked source to the primitive equations of parse_build.
+// The grammar checker handles recursive productions. Here each exceptional
+// exit and state-changing primitive has a closed transition, including its
+// formal parameters and the order of memory accesses.
+use @vesper/place-ir-lower::lower::L;
+use self::boolean_contract::{Parser, take_word, words};
+use self::parser_grammar::{constant, grammar_of, neutral};
+use self::parser_scanner::{functions};
+
+fn literal(in l: L, in name: Str, expected: u64) -> bool {
+    constant(in l, l.ctx.names.lookup(in name.as_bytes())) == Option::Some(expected)
+}
+
+fn isolated(in l: L, in name: Str) -> bool {
+    neutral(in l, l.ctx.names.lookup(in name.as_bytes()))
+}
+
+// Each expected value is indexed by its role in vesper.syntax.flat/1.
+fn layout(in l: L) -> bool {
+    literal(in l, in "syntax_token_count_cell", 0)
+        && literal(in l, in "syntax_node_count_cell", 1)
+        && literal(in l, in "syntax_diag_count_cell", 2)
+        && literal(in l, in "syntax_name_count_cell", 3)
+        && literal(in l, in "syntax_open_node_cell", 4)
+        && literal(in l, in "syntax_legacy_code_cell", 6)
+        && literal(in l, in "syntax_bound_count_cell", 7)
+        && literal(in l, in "syntax_token_base", 16)
+        && literal(in l, in "syntax_token_cells", 4)
+        && literal(in l, in "syntax_token_budget", 65537)
+        && literal(in l, in "max_tokens", 65536)
+        && literal(in l, in "syntax_max_source_len", 1048576)
+        && literal(in l, in "syntax_node_base", 270000)
+        && literal(in l, in "syntax_node_cells", 4)
+        && literal(in l, in "syntax_max_nodes", 131072)
+        && literal(in l, in "syntax_start_field", 1)
+        && literal(in l, in "syntax_end_field", 2)
+        && literal(in l, in "syntax_parent_field", 3)
+        && literal(in l, in "syntax_name_base", 800000)
+        && literal(in l, in "syntax_name_cells", 3)
+        && literal(in l, in "syntax_max_names", 65536)
+        && literal(in l, in "syntax_name_end_field", 1)
+        && literal(in l, in "syntax_name_previous_field", 2)
+        && literal(in l, in "syntax_bound_base", 997000)
+        && literal(in l, in "syntax_bound_cells", 2)
+        && literal(in l, in "syntax_max_bounds", 128)
+        && literal(in l, in "syntax_bound_end_field", 1)
+        && literal(in l, in "syntax_diag_base", 1000000)
+        && literal(in l, in "syntax_diag_cells", 6)
+        && literal(in l, in "syntax_max_diags", 128)
+        && literal(in l, in "syntax_diag_template_field", 1)
+        && literal(in l, in "syntax_diag_start_field", 2)
+        && literal(in l, in "syntax_diag_end_field", 3)
+        && literal(in l, in "syntax_diag_first_arg_field", 4)
+        && literal(in l, in "syntax_diag_second_arg_field", 5)
+}
+
+pub fn at_fn(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64], in name: Str) -> bool {
+    for i in 0..offsets.len() {
+        p.pos = match offsets.try_get(i) {
+            Option::Some(pos) => pos,
+            Option::None => return false,
+        };
+        if take_word(inout p, in src, in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn transport(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "eff [ SyntaxMemory , Fail [ Diag ] , Fail [ ArithOverflow ] ] {")
+}
+
+fn token_stream(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64]) -> bool {
+    at_fn(inout p, in src, in offsets, in "syntax_lex_step")
+        && words(inout p, in src, in "( s : Lexer ) -> Lexer")
+        && transport(inout p, in src)
+        && words(inout p, in src, in "if s . done { s } else { let start = s . pos ;")
+        && words(
+            inout p,
+            in src,
+            in "let t = handle Fail [ Diag ] in { lex_at ( start ) } with { return value => value ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "raise ( error , resume ) => tok ( error_kind ( ) , start , syntax_lex_error_end ( start ) ) , } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if t . kind == error_kind ( ) { syntax_diag ( invalid_token_message ( ) , t . start , t . end , 0 , 0 , lex_result_code ( ) ) ; } else { ( ) } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if t . kind != eof_kind ( ) && s . count >= max_tokens ( ) { fail_lexer ( Diag :: Limit ( s . pos ) ) } else {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let base = syntax_token_base ( ) + s . count * syntax_token_cells ( ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base , t . kind ) ; syntax_put ( base + syntax_start_field ( ) , t . start ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base + syntax_end_field ( ) , t . end ) ; syntax_put ( base + syntax_parent_field ( ) , 0 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Lexer { pos : t . end , h : mix_token ( s . h , t ) , count : s . count + 1 , done : t . kind == eof_kind ( ) } } } }"
+        )
+        && at_fn(inout p, in src, in offsets, in "syntax_lex_steps")
+        && words(inout p, in src, in "( k : i64 , s : Lexer ) -> Lexer")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if k == 0 || s . done { s } else if k == 1 { syntax_lex_step ( s ) } else { syntax_lex_steps ( k - k / 2 , syntax_lex_steps ( k / 2 , s ) ) } }"
+        )
+        && at_fn(inout p, in src, in offsets, in "syntax_lex")
+        && words(inout p, in src, in "( ) -> i64")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if source_len ( ) > syntax_max_source_len ( ) { fail_i ( Diag :: Limit ( 0 ) ) } else {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let s = syntax_lex_steps ( syntax_token_budget ( ) , Lexer { pos : 0 , h : offset_basis ( ) , count : 0 , done : false } ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( syntax_token_count_cell ( ) , s . count ) ; digest ( mix ( s . h , s . count ) ) } }"
+        )
+}
+
+fn ownership(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64]) -> bool {
+    at_fn(inout p, in src, in offsets, in "syntax_attach")
+        && words(inout p, in src, in "( first : i64 , end : i64 ) -> Unit")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if first < end { syntax_put ( syntax_token_base ( ) + first * syntax_token_cells ( ) + syntax_parent_field ( ) , syntax_cell ( syntax_open_node_cell ( ) ) ) ;"
+        )
+        && words(inout p, in src, in "syntax_attach ( first + 1 , end ) } else { ( ) } }")
+        && at_fn(inout p, in src, in offsets, in "syntax_open")
+        && words(inout p, in src, in "( kind : i64 , start : i64 ) -> Unit")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "let id = syntax_cell ( syntax_node_count_cell ( ) ) ; if id >= syntax_max_nodes ( ) { let ignored = fail_i ( Diag :: Limit ( start ) ) ; ( ) } else {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let base = syntax_node_base ( ) + id * syntax_node_cells ( ) ; syntax_put ( base , kind ) ; syntax_put ( base + syntax_start_field ( ) , start ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base + syntax_parent_field ( ) , syntax_cell ( syntax_open_node_cell ( ) ) ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( syntax_node_count_cell ( ) , id + 1 ) ; syntax_put ( syntax_open_node_cell ( ) , id + 1 ) } }"
+        )
+        && at_fn(inout p, in src, in offsets, in "syntax_close")
+        && words(inout p, in src, in "( end : i64 ) -> Unit")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "let base = syntax_node_base ( ) + ( syntax_cell ( syntax_open_node_cell ( ) ) - 1 ) * syntax_node_cells ( ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base + syntax_end_field ( ) , end ) ; syntax_put ( syntax_open_node_cell ( ) , syntax_cell ( base + syntax_parent_field ( ) ) ) }"
+        )
+        && at_fn(inout p, in src, in offsets, in "syntax_name")
+        && words(inout p, in src, in "( t : Tok , previous : i64 ) -> i64")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "let id = syntax_cell ( syntax_name_count_cell ( ) ) + 1 ; if id > syntax_max_names ( ) { fail_i ( Diag :: Limit ( t . start ) ) } else {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let base = syntax_name_base ( ) + ( id - 1 ) * syntax_name_cells ( ) ; syntax_put ( base , t . start ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base + syntax_name_end_field ( ) , t . end ) ; syntax_put ( base + syntax_name_previous_field ( ) , previous ) ;"
+        )
+        && words(inout p, in src, in "syntax_put ( syntax_name_count_cell ( ) , id ) ; id } }")
+}
+
+fn cursor_fields(inout p: Parser, in src: Slice[u8], moved: bool) -> bool {
+    if !words(
+        inout p,
+        in src,
+        in "nostruct : p . nostruct , rows : p . rows , bounds : p . bounds , depth : p . depth ,"
+    ) {
+        return false;
+    }
+    let motion = if moved {
+        words(
+            inout p,
+            in src,
+            in "index : syntax_sig ( p . index + 1 ) , token_pos : p . index + 1 ,"
+        )
+    } else {
+        words(inout p, in src, in "index : p . index , token_pos : p . token_pos ,")
+    };
+    motion && words(inout p, in src, in "row_head : p . row_head , value_head : p . value_head } }")
+}
+
+fn movement(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64]) -> bool {
+    at_fn(inout p, in src, in offsets, in "syntax_tok")
+        && words(inout p, in src, in "( i : i64 ) -> Tok")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "let base = syntax_token_base ( ) + i * syntax_token_cells ( ) ; Tok { kind : syntax_cell ( base ) ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "start : syntax_cell ( base + syntax_start_field ( ) ) , end : syntax_cell ( base + syntax_end_field ( ) ) } }"
+        )
+        && at_fn(inout p, in src, in offsets, in "syntax_sig")
+        && words(inout p, in src, in "( i : i64 ) -> i64")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if is_trivia ( syntax_tok ( i ) . kind ) { syntax_sig ( i + 1 ) } else { i } }"
+        )
+        && at_fn(inout p, in src, in offsets, in "is_trivia")
+        && words(
+            inout p,
+            in src,
+            in "( kind : i64 ) -> bool { kind == whitespace_kind ( ) || kind == comment_kind ( ) || kind == block_comment_kind ( ) }"
+        )
+        && at_fn(inout p, in src, in offsets, in "parse_kind")
+        && words(
+            inout p,
+            in src,
+            in "( p : ParseCursor ) -> i64 eff [ SyntaxMemory ] { p . cur . kind }"
+        )
+        && at_fn(inout p, in src, in offsets, in "parse_at")
+        && words(inout p, in src, in "( p : ParseCursor , k : i64 ) -> bool")
+        && transport(inout p, in src)
+        && words(inout p, in src, in "parse_kind ( p ) == k }")
+        && at_fn(inout p, in src, in offsets, in "parse_advance")
+        && words(inout p, in src, in "( p : ParseCursor ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "syntax_attach ( p . token_pos , p . index + 1 ) ; ParseCursor { pos : p . cur . end , cur : syntax_tok ( syntax_sig ( p . index + 1 ) ) , h : p . h ,"
+        )
+        && cursor_fields(inout p, in src, true)
+        && at_fn(inout p, in src, in offsets, in "parse_bump")
+        && words(inout p, in src, in "( p : ParseCursor ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if p . cur . kind == eof_kind ( ) { parse_fail_p ( Diag :: Expected ( eof_kind ( ) , p . cur . start ) ) } else { parse_advance ( p ) } }"
+        )
+        && at_fn(inout p, in src, in offsets, in "parse_expect")
+        && words(inout p, in src, in "( p : ParseCursor , k : i64 ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if p . cur . kind == k { parse_advance ( p ) } else { syntax_expected ( p , k ) } }"
+        )
+}
+
+fn frames(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64]) -> bool {
+    at_fn(inout p, in src, in offsets, in "parse_open")
+        && words(
+            inout p,
+            in src,
+            in "( p : ParseCursor , node : i64 ) -> ParseCursor eff [ SyntaxMemory , Fail [ ArithOverflow ] , Fail [ Diag ] ] {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_open ( node , p . pos ) ; ParseCursor { pos : p . pos , cur : p . cur , h : mix ( mix ( p . h , node + cst_open_tag ( ) ) , p . pos ) ,"
+        )
+        && cursor_fields(inout p, in src, false)
+        && at_fn(inout p, in src, in offsets, in "parse_close")
+        && words(
+            inout p,
+            in src,
+            in "( p : ParseCursor ) -> ParseCursor eff [ SyntaxMemory , Fail [ ArithOverflow ] , Fail [ Diag ] ] {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_close ( p . pos ) ; ParseCursor { pos : p . pos , cur : p . cur , h : mix ( mix ( p . h , cst_close_tag ( ) ) , p . pos ) ,"
+        )
+        && cursor_fields(inout p, in src, false)
+}
+
+fn diagnostic(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64]) -> bool {
+    at_fn(inout p, in src, in offsets, in "syntax_diag")
+        && words(
+            inout p,
+            in src,
+            in "( message : i64 , start : i64 , end : i64 , a : i64 , b : i64 , legacy : i64 ) -> Unit"
+        )
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "let count = syntax_cell ( syntax_diag_count_cell ( ) ) ; if count >= syntax_max_diags ( ) { let ignored = fail_i ( Diag :: Limit ( start ) ) ; ( ) } else {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let base = syntax_diag_base ( ) + count * syntax_diag_cells ( ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base , if message == invalid_token_message ( ) { lexical_diag_code ( ) } else { syntax_diag_code ( ) } ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base + syntax_diag_template_field ( ) , message ) ; syntax_put ( base + syntax_diag_start_field ( ) , start ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base + syntax_diag_end_field ( ) , end ) ; syntax_put ( base + syntax_diag_first_arg_field ( ) , a ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base + syntax_diag_second_arg_field ( ) , b ) ; syntax_put ( syntax_diag_count_cell ( ) , count + 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if count == 0 { syntax_put ( syntax_legacy_code_cell ( ) , legacy ) ; } else { ( ) } } }"
+        )
+        && at_fn(inout p, in src, in offsets, in "syntax_issue")
+        && words(inout p, in src, in "( p : ParseCursor , message : i64 ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "syntax_diag ( message , p . cur . start , p . cur . end , 0 , 0 ,"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if message == integer_range_message ( ) || message == string_escape_message ( ) || message == region_capacity_range_message ( )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "|| message == region_capacity_message ( ) || message == negative_pattern_message ( ) || message == cast_target_message ( )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "{ invalid_result_code ( ) } else { expected_result_code ( ) } ) ; p }"
+        )
+        && at_fn(inout p, in src, in offsets, in "syntax_expected")
+        && words(inout p, in src, in "( p : ParseCursor , expected : i64 ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "syntax_diag ( expected_found_message ( ) , p . cur . start , p . cur . end , expected , p . cur . kind , expected_result_code ( ) ) ; p }"
+        )
+        && at_fn(inout p, in src, in offsets, in "encode")
+        && words(
+            inout p,
+            in src,
+            in "( code : i64 , at : i64 ) -> i64 eff [ Fail [ ArithOverflow ] ] { - 1 - ( code * result_code_scale ( ) + at ) }"
+        )
+}
+
+fn bounds(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64]) -> bool {
+    at_fn(inout p, in src, in offsets, in "syntax_bounds")
+        && words(inout p, in src, in "( p : ParseCursor , message : i64 , i : i64 ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "if i >= syntax_cell ( syntax_bound_count_cell ( ) ) { p } else { let base = syntax_bound_base ( ) + i * syntax_bound_cells ( ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_diag ( message , syntax_cell ( base ) , syntax_cell ( base + syntax_bound_end_field ( ) ) , 0 , 0 , expected_result_code ( ) ) ;"
+        )
+        && words(inout p, in src, in "syntax_bounds ( p , message , i + 1 ) } }")
+        && at_fn(inout p, in src, in offsets, in "parse_generics")
+        && words(inout p, in src, in "( p : ParseCursor , track : bool ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( syntax_bound_count_cell ( ) , 0 ) ; let q = parse_eat ( p , lbracket_kind ( ) ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if parse_ate ( p , q ) { parse_expect ( parse_generic_list ( q , track ) , rbracket_kind ( ) ) } else { p } }"
+        )
+        && at_fn(inout p, in src, in offsets, in "parse_generic_bounds")
+        && words(inout p, in src, in "( p : ParseCursor ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "let mut cursor = p ; let mut saw_mode = false ; loop { let q = if parse_at ( cursor , upper_kind ( ) ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let bound = parse_trait_ref ( cursor ) ; let count = syntax_cell ( syntax_bound_count_cell ( ) ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if count >= syntax_max_bounds ( ) { let ignored = fail_i ( Diag :: Limit ( cursor . cur . start ) ) ; } else { ( ) } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let base = syntax_bound_base ( ) + count * syntax_bound_cells ( ) ; syntax_put ( base , cursor . cur . start ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_put ( base + syntax_bound_end_field ( ) , bound . pos ) ; syntax_put ( syntax_bound_count_cell ( ) , count + 1 ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "parse_with_flags ( bound , bound . nostruct , bound . rows , true ) } else { let mark = parse_skip_mod ( cursor ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let md = if saw_mode { syntax_issue ( mark , duplicate_generic_mode ( ) ) } else { mark } ; saw_mode = true ; parse_required_mode ( md ) } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "cursor = parse_eat ( q , plus_kind ( ) ) ; if ! parse_ate ( q , cursor ) { return q ; } } }"
+        )
+}
+
+fn failures(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64]) -> bool {
+    at_fn(inout p, in src, in offsets, in "fail_i")
+        && words(
+            inout p,
+            in src,
+            in "( d : Diag ) -> i64 eff [ Fail [ Diag ] ] { let r : Result [ i64 , Diag ] = Err ( d ) ; r ? }"
+        )
+        && at_fn(inout p, in src, in offsets, in "fail_lexer")
+        && words(
+            inout p,
+            in src,
+            in "( d : Diag ) -> Lexer eff [ Fail [ Diag ] ] { let r : Result [ Lexer , Diag ] = Err ( d ) ; r ? }"
+        )
+        && at_fn(inout p, in src, in offsets, in "parse_fail_p")
+        && words(
+            inout p,
+            in src,
+            in "( d : Diag ) -> ParseCursor eff [ Fail [ Diag ] ] { let r : Result [ ParseCursor , Diag ] = Err ( d ) ; r ? }"
+        )
+        && at_fn(inout p, in src, in offsets, in "parse_literal")
+        && words(inout p, in src, in "( p : ParseCursor ) -> ParseCursor")
+        && transport(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "let t = p . cur ; let invalid_string = if t . kind == string_kind ( ) && source_byte ( t . start ) != lower_r_byte ( ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "handle Fail [ Diag ] in { if triple_quote ( t . start ) { ! valid_multiline_indent ( t ) || check_escapes ( t . start , t . start + 3 , t . end - 3 , true ) != 0"
+        )
+        && words(
+            inout p,
+            in src,
+            in "} else { check_escapes ( t . start , t . start + 1 , t . end - 1 , false ) != 0 } } with { return value => value , raise ( error , resume ) => true , } } else { false } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let q = parse_bump ( p ) ; if ( t . kind == int_kind ( ) || t . kind == suffixed_integer_kind ( ) ) && int_over ( t ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "syntax_issue ( q , integer_range_message ( ) ) } else if invalid_string { syntax_issue ( q , string_escape_message ( ) ) } else { q } }"
+        )
+}
+
+// For the reset mutant the empty-input witness traverses a complete
+// successful execution. Purity alone would permit divergence here.
+fn hashes(inout p: Parser, in src: Slice[u8], in offsets: ChunkSeq[u64]) -> bool {
+    !at_fn(inout p, in src, in offsets, in "wrapping_mul")
+        && !at_fn(inout p, in src, in offsets, in "wrapping_add")
+        && at_fn(inout p, in src, in offsets, in "mix")
+        && words(
+            inout p,
+            in src,
+            in "( h : i64 , x : i64 ) -> i64 { let m = wrapping_mul ( wrapping_add ( h , x ) , digest_prime ( ) ) ;"
+        )
+        && words(inout p, in src, in "wrapping_add ( m , m / digest_feedback ( ) ) }")
+        && at_fn(inout p, in src, in offsets, in "mix_token")
+        && words(
+            inout p,
+            in src,
+            in "( h : i64 , t : Tok ) -> i64 eff [ Fail [ ArithOverflow ] ] { mix ( mix ( mix ( h , t . kind ) , t . start ) , t . end ) }"
+        )
+        && at_fn(inout p, in src, in offsets, in "digest")
+        && words(inout p, in src, in "( h : i64 ) -> i64 { if h < 0 { h ^ - 1 } else { h } }")
+        && at_fn(inout p, in src, in offsets, in "offset_basis")
+        && words(inout p, in src, in "( ) -> i64 { - 3750763034362895579 }")
+}
+
+fn dependencies(in l: L) -> bool {
+    literal(in l, in "whitespace_kind", 0)
+        && literal(in l, in "comment_kind", 1)
+        && literal(in l, in "block_comment_kind", 2)
+        && literal(in l, in "error_kind", 69)
+        && literal(in l, in "eof_kind", 70)
+        && literal(in l, in "lex_result_code", 1)
+        && literal(in l, in "expected_result_code", 2)
+        && literal(in l, in "invalid_result_code", 4)
+        && literal(in l, in "result_code_scale", 4294967296)
+        && literal(in l, in "module_node", 200)
+        && literal(in l, in "digest_prime", 1099511628211)
+        && literal(in l, in "digest_feedback", 2147483648)
+        && isolated(in l, in "item_node")
+        && literal(in l, in "cst_open_tag", 1000)
+        && literal(in l, in "cst_close_tag", 3000)
+        && isolated(in l, in "expected_declaration_message")
+        && isolated(in l, in "invalid_token_message")
+        && isolated(in l, in "lexical_diag_code")
+        && isolated(in l, in "syntax_diag_code")
+        && isolated(in l, in "string_kind")
+        && isolated(in l, in "lower_r_byte")
+        && isolated(in l, in "triple_quote")
+        && isolated(in l, in "valid_multiline_indent")
+        && isolated(in l, in "check_escapes")
+        && isolated(in l, in "int_kind")
+        && isolated(in l, in "suffixed_integer_kind")
+        && isolated(in l, in "int_over")
+        && isolated(in l, in "integer_range_message")
+        && isolated(in l, in "string_escape_message")
+}
+
+// A concrete refutation needs a reachable input satisfying the source
+// assumptions. Universal verification may instead assume the reader laws.
+pub fn empty_source(inout p: Parser, in src: Slice[u8]) -> bool {
+    let pos = p.pos;
+    let end = p.last_end;
+    let offsets = functions(inout p, in src);
+    let empty = at_fn(inout p, in src, in offsets, in "source_len")
+        && words(inout p, in src, in "( ) -> i64 { 0 }")
+        && at_fn(inout p, in src, in offsets, in "source_byte")
+        && words(inout p, in src, in "( i : i64 ) -> i64 { - 1 }");
+    p.pos = pos;
+    p.last_end = end;
+    empty
+}
+
+pub fn checked(inout p: Parser, in src: Slice[u8], in l: L) -> bool {
+    let offsets = functions(inout p, in src);
+    if !layout(in l)
+        || !dependencies(in l)
+        || !self::parser_scanner::checked(inout p, in src, in l)
+    {
+        return false;
+    }
+    hashes(inout p, in src, in offsets)
+        && token_stream(inout p, in src, in offsets)
+        && ownership(inout p, in src, in offsets)
+        && movement(inout p, in src, in offsets)
+        && frames(inout p, in src, in offsets)
+        && diagnostic(inout p, in src, in offsets)
+        && bounds(inout p, in src, in offsets)
+        && failures(inout p, in src, in offsets)
+        && grammar_of(in l) == Option::Some(true)
+}

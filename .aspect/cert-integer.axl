@@ -1,0 +1,48 @@
+"""Close integer checks over the live exact-integer library and local helpers."""
+
+load("./bounded-stdio.axl", "utf8")
+load("./lib/process.axl", "capture")
+
+_CERT = "packages/vesper-cert/src/"
+_VERIFY = "packages/vesper-std/verify/src/lib.ves"
+_FARKAS = _CERT + "big_farkas.ves"
+_NIA = _CERT + "nia.ves"
+_RING = _CERT + "ring.ves"
+_RECEIPT = _CERT + "integer_receipt.ves"
+_STARTS = {
+    _NIA: "pub copy struct Product {",
+    _RING: "pub enum Step {",
+    _RECEIPT: "const DECIMAL_DIGITS_PER_LIMB:",
+}
+
+def _from(text, start):
+    _, marker, body = text.partition(start)
+    if not marker or start in body:
+        fail("Ambiguous integer certificate declaration: " + start)
+    return "\n" + marker + body.partition("\ntest {")[0]
+
+def integer_context(ctx, root, wasmtime, inventory, path, name, source):
+    """Use source spans to remove only the declaration already lifted."""
+    if path not in _STARTS:
+        return ""
+    location = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", path, name], root)
+    start, _, end = [int(offset) for offset in location.split()]
+    context = _from(utf8(source[:start]) + utf8(source[end:]), _STARTS[path])
+    read = ctx.std.fs.read_to_string
+    farkas = _from(read(root + "/" + _FARKAS), "pub const MAX_ROWS:")
+    if path == _NIA:
+        context += _from(read(root + "/" + _CERT + "big_arith_theory.ves"), "pub struct Atoms {").partition("\npub struct Lemma {")[0]
+        context += farkas.partition("\nfn charge_division(")[0]
+    elif path == _RING:
+        context += farkas.partition("\npub fn valid_shape(")[0]
+    else:
+        context += farkas.partition("\npub fn check_lemma(")[0]
+        context += "\n" + read(root + "/" + _CERT + "receipt_words.ves")
+        context += _from(read(root + "/" + _CERT + "lrat_binary.ves"), "pub const MAX_BYTES:").partition("\nconst MAX_STEPS:")[0]
+    # These checks call free arithmetic functions. Omit the unrelated
+    # comparison impl blocks, which prevent standalone Option lowering.
+    integers = _from(read(root + "/" + _VERIFY), "const BASE:")
+    record, marker, implementations = integers.partition("\nimpl Eq for Int {")
+    if not marker:
+        fail("Missing integer record boundary")
+    return context + record + _from(implementations, "pub fn zero() -> Int {")

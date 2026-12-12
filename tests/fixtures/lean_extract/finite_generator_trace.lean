@@ -33,7 +33,7 @@ private def countdownTree (current : Scalar) : PollResult :=
     (.returned none ⟨fusedLabel, some current⟩)
 
 private theorem compiled_first_tree :
-    pollTree emittedCountdown false countdownEntry false = countdownTree (.captured .low) := by decide
+    pollTree emittedCountdown false countdownEntry false = countdownTree (.captured .low) := rfl
 
 theorem compiled_countdown_first_poll (start : Int64) :
     pollFrame emittedCountdown false start 0 freshCountdown =
@@ -45,7 +45,7 @@ theorem compiled_countdown_first_poll (start : Int64) :
 
 private theorem compiled_resumed_tree :
     pollTree emittedCountdown false countdownResume true =
-      countdownTree (.wrappingAdd .initialSaved (.literal sourceStride.toInt)) := by decide
+      countdownTree (.wrappingAdd .initialSaved (.literal sourceStride.toInt)) := rfl
 
 private theorem observe_countdown_tree (inputs : Inputs) (current : Scalar) (value : Int64)
     (evaluated : current.eval inputs = some value) :
@@ -97,6 +97,13 @@ private def countdownItems : Nat → List (Option Int64)
   | 0 => [none]
   | n + 1 => some (Int64.ofInt (n + 1 : Nat)) :: countdownItems n
 
+-- Expose one poll while keeping the rest of the trace folded for induction.
+private theorem countdown_step (start : Int64) (n : Nat) (state : CountdownState) :
+    sourceTrace (countdownPoll start) (n + 1) state =
+      let poll := countdownPoll start state
+      let rest := sourceTrace (countdownPoll start) n poll.2
+      (poll.1 :: rest.1, rest.2) := rfl
+
 private theorem exact_countdown (start : Int64) (n : Nat) (state : CountdownState) (current : Int64)
     (atCurrent : currentAt start state = some current) (value : current.toInt = n) :
     sourceTrace (countdownPoll start) (n + 1) state = (countdownItems n, .finished 0) := by
@@ -119,14 +126,11 @@ private theorem exact_countdown (start : Int64) (n : Nat) (state : CountdownStat
     have represented : current = Int64.ofInt ((n + 1 : Nat) : Int) := by
       rw [← value, Int64.ofInt_toInt]
     have rest := ih (.afterYield current) (current + -1) rfl decrement
-    rw [sourceTrace]
-    have emit : pollValue current = (some current, .afterYield current) :=
-      if_pos (show sourceThreshold < current from positive)
-    simp only [countdownPoll, atCurrent, emit, countdownItems]
-    change (some current :: (sourceTrace (countdownPoll start) (n + 1) (.afterYield current)).1,
-      (sourceTrace (countdownPoll start) (n + 1) (.afterYield current)).2) = _
-    rw [rest]
-    simp [represented]
+    have emit : countdownPoll start state = (some current, .afterYield current) := by
+      simp only [countdownPoll, atCurrent, pollValue, source_threshold_zero, ite_eq_left positive]
+    rw [countdown_step, emit]
+    simp only [rest, countdownItems]
+    rw [represented]
 
 -- The source count is exact for every representable nonnegative start.
 theorem source_countdown_terminates (start : Int64) (n : Nat) (value : start.toInt = n) :
@@ -156,7 +160,7 @@ theorem compiled_countdown_nonpositive (start : Int64) (notPositive : ¬ 0 < sta
       some (List.replicate (extra + 1) none, ⟨fusedLabel, some start⟩) := by
   have inactive : ¬ decide (0 < start) = true := by
     simpa only [decide_eq_true_eq] using notPositive
-  rw [trace, compiled_countdown_first_poll, ite_eq_right inactive]
+  rw [trace_succ, compiled_countdown_first_poll, ite_eq_right inactive]
   change (trace (pollFrame emittedCountdown false start 0) extra ⟨fusedLabel, some start⟩).bind
     (fun result => some (none :: result.1, result.2)) = _
   rw [compiled_countdown_stays_fused]
@@ -170,15 +174,15 @@ private theorem trace_append (step : State → Option (Item × State))
       pure (front ++ back, final)) := by
   induction before generalizing state with
   | zero =>
-    cases evaluated : trace step after state with
-    | none => simp [trace, evaluated]
-    | some result => cases result <;> simp [trace, evaluated]
+    change trace step after state = (trace step after state).bind (fun result => some result)
+    cases trace step after state <;> rfl
   | succ n ih =>
+    change trace step ((after + n) + 1) state = _
+    rw [trace_succ, trace_succ step n]
     cases performed : step state with
-    | none => simp [trace, performed]
+    | none => rfl
     | some result =>
       obtain ⟨item, next⟩ := result
-      simp only [trace, performed]
       change (trace step (after + n) next).bind (fun r => some (item :: r.1, r.2)) = _
       rw [ih]
       cases front : trace step n next with

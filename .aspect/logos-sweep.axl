@@ -1,11 +1,94 @@
 """Compile and independently replay every eligible Lean model with Logos."""
 
 load("@std//time.axl", "monotonic_ns", "sleep_iter")
+load("./expanded-verifier-coverage.axl", "CHECKER_PASS_HELPERS", "CURSOR_LITERAL_KINDS", "CURSOR_PRIMITIVE_WORDS")
 load("./lib/flip-statistics.axl", "natural")
-load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "BOUNDS_SOURCE")
+load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "RECEIPT_SOURCES", "receipt_source")
+load("./lib/lean-modules.axl", _modules = "lean_modules", _topological = "lean_order")
 load("./lib/process.axl", "capture", "exit_code", "root_path", "scratch_dir")
 
-_MAX_DECLINES = 8
+_MAX_DECLINES = 0
+_SATURATING_SOURCE = "packages/vesper-std/core/src/saturating.ves"
+_SATURATING_PROOF = "packages/vesper-std/core/proofs/ProductionWideMultiply.lean"
+_SATURATING_MODEL = "SaturatingProduction.lean"
+_SIGNED_PRODUCT_PROOF = "tests/fixtures/lean_extract/signed_product.correspondence.lean"
+_SIGNED_PRODUCT_FUNCTIONS = [
+    "saturating_mul_i8",
+    "clamp_i8",
+    "saturating_mul_i16",
+    "clamp_i16",
+    "saturating_mul_i32",
+    "clamp_i32",
+    "saturating_mul_u64",
+    "saturating_mul_i64",
+    "mul_wide",
+    "magnitude_i64",
+    "bound_i64",
+]
+_SORT_DEPTH_SOURCE = "packages/vesper-std/sort/src/unstable.ves"
+_SORT_DEPTH_HEADER = "pub fn depth_limit(n: u64) -> u64 {"
+_SORT_DEPTH_PROOF = "tests/fixtures/lean_extract/sort_depth.proofs.lean"
+_BTREE_EDIT_SOURCE = "packages/vesper-std/collections/src/btree_edit.ves"
+_BTREE_LEAF_ENTRY_HEADER = """fn write_leaf_entry[K: mod copy](
+    inout keys: ChunkSeq[K],
+    inout ids: ChunkSeq[u64],
+    slot: u64,
+    key: K,
+    value_id: u64
+) {"""
+_BTREE_LEAF_ENTRY_PROOF = "tests/fixtures/lean_extract/btree_leaf_entry.proofs.lean"
+_BTREE_AT_HEADER = "fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {"
+_BTREE_LEAF_COPY_HEADER = """fn copy_leaf_range[T: mod copy](
+    inout arena: ChunkSeq[T],
+    source: u64,
+    destination: u64,
+    count: u64,
+    fallback: T
+) {"""
+_BTREE_LEAF_COPY_PROOF = "tests/fixtures/lean_extract/btree_leaf_copy.proofs.lean"
+_BTREE_COPY_EXECUTABLE = "\nmutual\n  partial def «copy_leaf_range» "
+_BTREE_COPY_COMPANION = "\nend\nmutual\n  def «copy_leaf_range$fuel» "
+_CLIF_CAST_SOURCE = "packages/vesper-clif/src/lib.ves"
+_CLIF_CAST_HEADERS = ["pub fn w(x: u32) -> u64 {", "pub fn n32(x: u64) -> u32 {"]
+_CLIF_CAST_PROOF = "tests/fixtures/lean_extract/clif_casts.proofs.lean"
+_CLIF_RECORD_HEADERS = ["pub copy struct Val {", "pub copy struct Blk {", "pub copy struct Ins {"]
+_CLIF_CONSTRUCTOR_HEADERS = ["fn no_val() -> Val {", "fn no_blk() -> Blk {", "fn no_ins() -> Ins {"]
+_CLIF_CODES = "packages/vesper-clif/src/codes.ves"
+_CLIF_SENTINEL_NAMES = ["V_ALIAS", "NONE", "TY_OTHER"]
+_CLIF_CONSTRUCTOR_PROOF = "tests/fixtures/lean_extract/clif_constructors.proofs.lean"
+_CLIF_STORE_PROOF = "tests/fixtures/lean_extract/clif_stores.proofs.lean"
+_CLIF_STORE_HEADERS = [
+    "fn put_blk(inout self, b: u64, row: Blk) {",
+    "fn put_inst(inout self, i: u64, row: Ins) {",
+]
+_CLIF_STORE_RECORD_HEADERS = ["pub copy struct Dst {", "pub copy struct Slot {", "pub struct Func {"]
+_CURSOR_SOURCE = "packages/vesper-compiler/src/cursor.ves"
+_CURSOR_DIGEST_HEADERS = [
+    "fn mix(h: i64, x: i64) -> i64 {",
+    "fn digest_prime() -> i64 {",
+    "fn digest_feedback() -> i64 {",
+]
+_CURSOR_DIGEST_PROOF = "tests/fixtures/lean_extract/cursor_digest.proofs.lean"
+_CURSOR_RECORD_SOURCE = "packages/vesper-compiler/src/lexer.ves"
+_CURSOR_LEXER_HEADERS = [
+    "copy struct Tok {",
+    "copy struct P {",
+    "copy enum Diag {",
+    "fn eof_kind() -> i64 {",
+    "fn lower_kind() -> i64 {",
+    "fn tok(kind: i64, start: i64, end: i64) -> Tok {",
+] + ["fn " + name + "() -> i64 {" for name in CURSOR_LITERAL_KINDS]
+_CURSOR_FIELD_HEADERS = [
+    "fn kind(p: P) -> i64 {",
+    "fn ate(p: P, q: P) -> bool {",
+    "fn at(p: P, k: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {",
+    "fn at_end(p: P, k: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {",
+    "fn at_literal(k: i64) -> bool {",
+    "fn primitive(k: i64, w: i64) -> bool {",
+] + ["fn " + name + "() -> i64 {" for name in CURSOR_PRIMITIVE_WORDS]
+_CURSOR_RECORD_PROOF = "tests/fixtures/lean_extract/cursor_record.proofs.lean"
+_CHECKER_PASS_SOURCE = "packages/vesper-compiler/src/resolve_core.ves"
+_CHECKER_PASS_HEADER = "fn c_pass(k: i64) -> i64 {"
 _USAGE = """aspect maintenance logos-sweep sweep -- --root SEALED --driver LOGOS42 --lean LEAN --report JSON
     [--vesper VESPER] [--work ABSENT_DIR] [--jobs N] [--batch-jobs N]"""
 _LAKEFILE = """name = "vesperLogosSweep"
@@ -34,6 +117,16 @@ def _parent(path):
     return path.rsplit("/", 1)[0] or "/"
 
 def _command(ctx, cwd, argv, env):
+    # Use the packaged Stage 2 CLI directly when supplied as a local
+    # precompiled component. Extraction reads just the source directory.
+    if argv[0].endswith(".cwasm") and argv[1:2] == ["emit"]:
+        _require(len(argv) == 5 and argv[3] == "--emit", "unexpected extractor invocation")
+        source = root_path(cwd, argv[2])
+        runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+        argv = [
+            runtime, "run", "--allow-precompiled", "--dir", _parent(source) + "::.",
+            "--argv0", "vesper", argv[0], "emit", source.rsplit("/", 1)[-1],
+        ] + argv[3:]
     child = ctx.std.process.command(argv[0]).args(argv[1:]).current_dir(cwd)
     for key, value in env.items():
         child.env(key, value)
@@ -65,50 +158,31 @@ def _cancel(jobs):
 def _json(ctx, path):
     return json.decode(ctx.std.fs.read_to_string(path))
 
-def _modules(ctx, root):
-    paths = capture(ctx, "find", [root, "-type", "f", "-name", "*.lean", "-print0"], root).split("\x00")[:-1]
-    modules = {}
-    for path in sorted(paths):
-        relative = path[len(root.rstrip("/")) + 1:]
-        name = relative[:-5].replace("/", ".")
-        imports = []
-        for line in ctx.std.fs.read_to_string(path).splitlines():
-            words = line.strip().split()
-            if words and words[0] == "public":
-                words = words[1:]
-            if words and words[0] == "import":
-                imports.extend(words[1:])
-        modules[name] = struct(tree = root, relative = relative, imports = imports)
-    return modules
 
-def _topological(modules):
-    order, states = [], {}
-    # Iterate over explicit DFS frames. Each node is entered and left once,
-    # and every import can add one pending frame.
-    limit = len(modules) * 2
-    for node in modules.values():
-        limit += len(node.imports)
-    pending = [(name, False) for name in reversed(modules.keys())]
-    for _ in range(limit):
-        if not pending:
-            break
-        name, leaving = pending.pop()
-        state = states.get(name)
-        if leaving:
-            states[name] = "done"
-            order.append(name)
-        elif name in modules and state != "done":
-            _require(state != "active", "import cycle through " + name)
-            states[name] = "active"
-            pending.append((name, True))
-            pending.extend([(dependency, False) for dependency in reversed(modules[name].imports)])
-    _require(not pending, "incomplete import traversal")
-    return order
-
+_INPUT_REDUCTION_DEPTH = 100000
 _TICKET_FIXTURE = "owned_effect_trace"
 _TICKET_BODIES = [_TICKET_FIXTURE, "owned_effect_nested", "owned_effect_branch"]
 _SHARED_PROOFS = {
     "generator_captured_callback": "generator_residual_callback",
+}
+_EARLY_RETURN_FIXTURE = "early_return"
+_RECURSION_FIXTURE = "recursion"
+_WORD_FIXTURE = "word_arithmetic"
+_WORD_FUNCTIONS = [
+    operation + "_" + kind
+    for kind in ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"]
+    for operation in ["total", "add", "sub", "mul"]
+] + ["checked_mix_u8"]
+_CORRESPONDENCE_PROOFS = {
+    "checked_shift": "CheckedShiftCorrespondence",
+    _EARLY_RETURN_FIXTURE: "EarlyReturnCorrespondence",
+    _RECURSION_FIXTURE: "RecursionCorrespondence",
+    _WORD_FIXTURE: "WordArithmeticCorrespondence",
+}
+_CORRESPONDENCE_PLACE_IR = {
+    _EARLY_RETURN_FIXTURE: ("EarlyReturn", ["choose"]),
+    _RECURSION_FIXTURE: ("Recursion", ["drain_state", "length"]),
+    _WORD_FIXTURE: ("WordArithmetic", _WORD_FUNCTIONS),
 }
 
 # The fixtures whose Lean the Stage 2 `vesper` still declines, each with the
@@ -121,7 +195,190 @@ def _emit_lean(ctx, cwd, compiler, source):
     child = _command(ctx, cwd, [compiler, "emit", source, "--emit", "lean"], {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
     return struct(code = exit_code(child.status), stdout = child.stdout, stderr = child.stderr)
 
-def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED):
+def _production_definition(source, header, indent = ""):
+    functions = ("\n" + source).split("\n" + indent + header + "\n")
+    _require(len(functions) == 2, "expected a unique definition for " + header)
+    body, close, _ = functions[1].partition("\n" + indent + "}\n")
+    _require(close, "missing closing brace for " + header)
+    return header + "\n" + body + close
+
+def _extract_sort_depth(ctx, repository, compiler, destination, package):
+    source = ctx.std.fs.read_to_string(repository + "/" + _SORT_DEPTH_SOURCE)
+    unit = destination + "/sort_depth_input.ves"
+    ctx.std.fs.write(unit, _production_definition(source, _SORT_DEPTH_HEADER))
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proof = ctx.std.fs.read_to_string(repository + "/" + _SORT_DEPTH_PROOF)
+    ctx.std.fs.write(package + "/SortDepth.lean", "\n".join([
+        "import SortDepthCount\nimport SortPartitionSource\nimport WordCastWire", extracted, proof,
+    ]))
+
+def _extract_btree_leaf_entry(ctx, repository, compiler, destination, package):
+    source = ctx.std.fs.read_to_string(repository + "/" + _BTREE_EDIT_SOURCE)
+    unit = destination + "/btree_leaf_entry_input.ves"
+    ctx.std.fs.write(unit, _production_definition(source, _BTREE_LEAF_ENTRY_HEADER))
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proof = ctx.std.fs.read_to_string(repository + "/" + _BTREE_LEAF_ENTRY_PROOF)
+    ctx.std.fs.write(package + "/BTreeLeafEntry.lean", "\n".join(["import BTreeArenaWords", extracted, proof]))
+
+def _btree_copy_proof_model(extracted):
+    preamble, executable, definitions = extracted.partition(_BTREE_COPY_EXECUTABLE)
+    _, boundary, companion = definitions.partition(_BTREE_COPY_COMPANION)
+    _require(executable and boundary, "expected the emitted leaf copy and its fuel companion")
+    # Keep the fresh companion's body verbatim. The proof model needs only its
+    # total fuel semantics, so exclude the executable group and skip codegen.
+    model = preamble + "\nmutual\n  noncomputable def «copy_leaf_range$fuel» " + companion
+    _require("partial def " not in model, "unexpected partial definition in the leaf copy model")
+    return model
+
+def _extract_btree_leaf_copy(ctx, repository, compiler, destination, package, run):
+    source = ctx.std.fs.read_to_string(repository + "/" + _BTREE_EDIT_SOURCE)
+    unit = destination + "/btree_leaf_copy_input.ves"
+    ctx.std.fs.write(unit, "\n".join([_production_definition(source, header) for header in [_BTREE_AT_HEADER, _BTREE_LEAF_COPY_HEADER]]))
+    extracted = _btree_copy_proof_model(run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"]))
+    proof = ctx.std.fs.read_to_string(repository + "/" + _BTREE_LEAF_COPY_PROOF)
+    ctx.std.fs.write(package + "/BTreeLeafCopy.lean", "\n".join(["import BTreeArenaWords", extracted, proof]))
+
+def _extract_clif_casts(ctx, repository, compiler, destination, package):
+    source = ctx.std.fs.read_to_string(repository + "/" + _CLIF_CAST_SOURCE)
+    unit = destination + "/clif_casts_input.ves"
+    ctx.std.fs.write(unit, "".join([_production_definition(source, header) for header in _CLIF_CAST_HEADERS]))
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proof = ctx.std.fs.read_to_string(repository + "/" + _CLIF_CAST_PROOF)
+    ctx.std.fs.write(package + "/ClifCasts.lean", "\n".join(["import WordCastWire", extracted, proof]))
+
+def _extract_clif_constructors(ctx, repository, compiler, destination, package):
+    source = ctx.std.fs.read_to_string(repository + "/" + _CLIF_CAST_SOURCE)
+    declarations = [_production_definition(source, header) for header in _CLIF_CONSTRUCTOR_HEADERS + _CLIF_RECORD_HEADERS]
+    codes = ctx.std.fs.read_to_string(repository + "/" + _CLIF_CODES).splitlines()
+    for name in _CLIF_SENTINEL_NAMES:
+        matching = [line for line in codes if line.startswith("pub const " + name + ":")]
+        _require(len(matching) == 1, "expected a unique CLIF constant " + name)
+        declarations.append(matching[0].removeprefix("pub ") + "\n")
+    unit = destination + "/clif_constructors_input.ves"
+    ctx.std.fs.write(unit, "".join(declarations))
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proof = ctx.std.fs.read_to_string(repository + "/" + _CLIF_CONSTRUCTOR_PROOF)
+    ctx.std.fs.write(package + "/ClifConstructors.lean", "\n".join([extracted, proof]))
+
+def _extract_clif_stores(ctx, repository, compiler, destination, package):
+    source = ctx.std.fs.read_to_string(repository + "/" + _CLIF_CAST_SOURCE)
+    records = [_production_definition(source, header) for header in _CLIF_RECORD_HEADERS + _CLIF_STORE_RECORD_HEADERS]
+    methods = [_production_definition(source, header, "    ").replace("(inout self,", "(inout self: Func,")
+               for header in _CLIF_STORE_HEADERS]
+    unit = destination + "/clif_stores_input.ves"
+    ctx.std.fs.write(unit, "".join(records + methods))
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proof = ctx.std.fs.read_to_string(repository + "/" + _CLIF_STORE_PROOF)
+    ctx.std.fs.write(package + "/ClifStores.lean", "\n".join([extracted, proof]))
+
+def _extract_cursor_digest(ctx, repository, compiler, destination, package):
+    source = ctx.std.fs.read_to_string(repository + "/" + _CURSOR_SOURCE)
+    unit = destination + "/cursor_digest_input.ves"
+    ctx.std.fs.write(unit, "".join([_production_definition(source, header) for header in _CURSOR_DIGEST_HEADERS]))
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proof = ctx.std.fs.read_to_string(repository + "/" + _CURSOR_DIGEST_PROOF)
+    ctx.std.fs.write(package + "/CursorDigest.lean", "\n".join(["import CheckedArithmetic", extracted, proof]))
+
+def _extract_cursor_record(ctx, repository, compiler, destination, package):
+    source = ctx.std.fs.read_to_string(repository + "/" + _CURSOR_RECORD_SOURCE)
+    cursor = ctx.std.fs.read_to_string(repository + "/" + _CURSOR_SOURCE)
+    records = [_production_definition(source, header) for header in _CURSOR_LEXER_HEADERS]
+    unit = destination + "/cursor_record_input.ves"
+    readers = [_production_definition(cursor, header) for header in _CURSOR_FIELD_HEADERS]
+    pass_source = ctx.std.fs.read_to_string(repository + "/" + _CHECKER_PASS_SOURCE)
+    pass_helpers = []
+    for path, names in CHECKER_PASS_HELPERS.items():
+        declarations = ctx.std.fs.read_to_string(repository + "/" + path)
+        pass_helpers.extend([_production_definition(declarations, "fn " + name + "() -> i64 {") for name in names])
+    ctx.std.fs.write(unit, "".join(records + readers + pass_helpers + [_production_definition(pass_source, _CHECKER_PASS_HEADER)]))
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proof = ctx.std.fs.read_to_string(repository + "/" + _CURSOR_RECORD_PROOF)
+    ctx.std.fs.write(package + "/CursorRecord.lean", "\n".join([extracted, proof]))
+
+# Only use this for proof-audit. The sealed Logos sweep still compiles the
+# full executable modules and replays all their eligible declarations.
+# Both Lean printers emit one line per generated function. As in
+# src/lean.rs::extract_report, a recursive family includes the callers for
+# which the printer emitted a total $fuel companion and their CFG blocks.
+_FUEL_SUFFIX = "$fuel"
+_BLOCK_PREFIX = "$block_"
+_PARTIAL_DEF = "partial def "
+_DEF_PREFIXES = ["def ", "abbrev ", "@[simp] def ", _PARTIAL_DEF]
+
+def _function_header(line):
+    stripped = line.lstrip()
+    for prefix in _DEF_PREFIXES:
+        if stripped.startswith(prefix + "«"):
+            name, closing, body = stripped.removeprefix(prefix + "«").partition("» ")
+            _require(closing and name and " := " in body, "unexpected generated definition header")
+            return prefix, name
+    return "", ""
+
+def _proof_module(source):
+    if _PARTIAL_DEF not in source:
+        return source, []
+    # Identify only actual, top-level companion declarations. A reference
+    # inside an expression cannot justify omitting a partial definition.
+    rows = [(line, _function_header(line)) for line in source.splitlines()]
+    owners = {}
+    for _, (prefix, name) in rows:
+        if name.endswith(_FUEL_SUFFIX):
+            owner = name[:-len(_FUEL_SUFFIX)]
+            _require(owner and prefix == "def " and owner not in owners, "invalid or duplicate fuel companion " + name)
+            owners[owner] = True
+    omitted = {}
+    proof = []
+    for line, (prefix, name) in rows:
+        if name.endswith(_FUEL_SUFFIX):
+            proof.append(line.replace("def «", "noncomputable def «", 1))
+            continue
+        owner = name
+        if name.startswith(_BLOCK_PREFIX):
+            fn, _, index = name[len(_BLOCK_PREFIX):].rpartition("_")
+            if fn and index.isdigit():
+                owner = fn
+        if owner in owners:
+            _require(name not in omitted, "duplicate executable declaration " + name)
+            omitted[name] = True
+            continue
+        _require(prefix != _PARTIAL_DEF, "no total fuel companion for " + name)
+        if line == "end" and proof and proof[-1] == "mutual":
+            proof.pop()
+        else:
+            proof.append(line)
+    _require(all([owner in omitted for owner in owners]), "fuel companion lacks its executable definition")
+    model = "\n".join(proof) + "\n"
+    _require(_PARTIAL_DEF not in model, "unsupported partial declaration in proof module")
+    return model, sorted(omitted)
+
+def _input_module(model, ir, functions):
+    # Quote the whole input separately from the proposed decoded program.
+    # Only a kernel equality on the fixed tree and name list binds the two.
+    namespace = "VesperProofs." + model
+    tree = json.encode(ir)
+    names = json.encode(functions)
+    return "\n".join([
+        "import CheckedEdges",
+        "",
+        "namespace " + namespace,
+        "open Vesper.Generator Vesper.Generator.OwnedIR Vesper.ExtractorSoundness",
+        "set_option maxHeartbeats 0",
+        "set_option maxRecDepth " + str(_INPUT_REDUCTION_DEPTH),
+        "noncomputable def sourceTree : Intake.J := placeIRJSON% " + tree,
+        "def sourceNames : List String := " + names,
+        "def sourceProgram : Program := ownedPlaceIR% " + tree + " " + names,
+        "theorem sourceProgram_checked :",
+        "    decodeProgram ticketPatternDepth sourceNames sourceTree = .ok sourceProgram := rfl",
+        "theorem sourceProgram_validated :",
+        "    Validation.checkedInput sourceNames sourceTree = .ok sourceProgram := rfl",
+        "theorem empty_program_rejected :",
+        "    decodeProgram ticketPatternDepth sourceNames sourceTree ≠ .ok [] :=",
+        "  wrong_program_rejected sourceProgram_checked (by intro h; cases h)",
+        "end " + namespace,
+        "",
+    ])
+
+def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False):
     fixtures = repository + "/tests/fixtures/lean_extract"
     package = destination + "/VesperExtracted"
     ctx.std.fs.create_dir_all(package)
@@ -141,6 +398,10 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED):
             continue
         _checked(answer, answer.code, "vesper")
         extracted = answer.stdout
+        if proof_projection:
+            extracted, omitted = _proof_module(extracted)
+            if omitted:
+                _log(ctx, name + " total fuel proof projection omits executables " + ", ".join(omitted))
         module = "".join([part[:1].upper() + part[1:].lower() for part in name.split("_")])
         parts = [extracted]
         if ticket:
@@ -153,10 +414,33 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED):
         if name == _TICKET_FIXTURE:
             parts.append(ctx.std.fs.read_to_string(fixtures + "/owned_effect_abort.proofs.lean"))
         ctx.std.fs.write(package + "/" + module + ".lean", "\n".join(parts))
+        if name in _CORRESPONDENCE_PLACE_IR:
+            model, functions = _CORRESPONDENCE_PLACE_IR[name]
+            ir = _run(ctx, repository, [compiler, "emit", path + ".ves", "--emit", "ir"]).strip()
+            ctx.std.fs.write(package + "/" + model + "Input.lean", _input_module(model, ir, functions))
+        if name in _CORRESPONDENCE_PROOFS:
+            correspondence = ctx.std.fs.read_to_string(path + ".correspondence.lean")
+            ctx.std.fs.write(package + "/" + _CORRESPONDENCE_PROOFS[name] + ".lean", correspondence)
     # `lean/KernelSourceBounds.lean` imports the model extracted from the
-    # production receipt bounds source, so it sits at the root of the tree.
-    bounds = _run(ctx, repository, [compiler, "emit", repository + "/" + BOUNDS_SOURCE, "--emit", "lean"])
+    # production receipt helpers, so it sits at the root of the tree.
+    receipt = receipt_source(ctx, repository, destination)
+    bounds = _run(ctx, repository, [compiler, "emit", receipt, "--emit", "lean"])
     ctx.std.fs.write(destination + "/" + BOUNDS_MODEL + ".lean", bounds)
+    saturating = _run(ctx, repository, [compiler, "emit", repository + "/" + _SATURATING_SOURCE, "--emit", "lean"])
+    ctx.std.fs.write(package + "/" + _SATURATING_MODEL, saturating)
+    ctx.std.fs.write(package + "/ProductionWideMultiply.lean", ctx.std.fs.read_to_string(repository + "/" + _SATURATING_PROOF))
+    signed_products = _run(ctx, repository, [compiler, "emit", repository + "/" + _SATURATING_SOURCE, "--emit", "ir"]).strip()
+    ctx.std.fs.write(package + "/SignedProductInput.lean", _input_module("SignedProduct", signed_products, _SIGNED_PRODUCT_FUNCTIONS))
+    ctx.std.fs.write(package + "/SignedProductCorrespondence.lean",
+                    ctx.std.fs.read_to_string(repository + "/" + _SIGNED_PRODUCT_PROOF))
+    _extract_sort_depth(ctx, repository, compiler, destination, package)
+    _extract_btree_leaf_entry(ctx, repository, compiler, destination, package)
+    _extract_btree_leaf_copy(ctx, repository, compiler, destination, package, run_copy)
+    _extract_clif_casts(ctx, repository, compiler, destination, package)
+    _extract_clif_constructors(ctx, repository, compiler, destination, package)
+    _extract_clif_stores(ctx, repository, compiler, destination, package)
+    _extract_cursor_digest(ctx, repository, compiler, destination, package)
+    _extract_cursor_record(ctx, repository, compiler, destination, package)
     return _modules(ctx, destination)
 
 def _compile(ctx, repository, lean, work, env, jobs, extracted):
@@ -182,19 +466,28 @@ def _compile(ctx, repository, lean, work, env, jobs, extracted):
                 continue
             target = olean + "/" + source.relative[:-5] + ".olean"
             ctx.std.fs.create_dir_all(_parent(target))
-            running[name] = _spawn(ctx, source.tree, [lean, "-o", target, source.relative], env, logs + "/" + name)
+            # The module worker pool owns the requested parallelism. Nested
+            # elaboration pools can exhaust memory on the larger extractions.
+            running[name] = _spawn(ctx, source.tree, [lean, "-j1", "-o", target, source.relative], env, logs + "/" + name)
         pending = remaining
         for name, job in list(running.items()):
             status = job.child.try_wait()
             if status != None:
                 running.pop(name)
-                if not status.success:
+                result = _read_result(ctx, job)
+                if not status.success or "PANIC" in result.stdout + result.stderr:
                     _cancel(running.values())
-                    _checked(_read_result(ctx, job), exit_code(status), "Lean model " + name)
+                    _checked(result, exit_code(status) or 1, "Lean model " + name)
                 done[name] = True
         if not pending and not running:
             break
     return _topological(models) + _topological(extracted)
+
+def compile_model_sources(ctx, repository, lean, work, compiler, jobs):
+    """Compile models and the total proof projection of fresh fixture inputs."""
+    extracted = _extract(ctx, repository, compiler, work + "/extracted", proof_projection = True) if compiler else {}
+    env = {"LEAN_PATH": work + "/olean"}
+    return _compile(ctx, repository, lean, work, env, jobs, extracted)
 
 def _build(ctx, repository, sealed, work, lake, env):
     package = work + "/sweeper"
@@ -259,7 +552,7 @@ def _complete(ctx, state):
         "check_seconds": state["check_seconds"], "exclusions": state["exclusions"],
     }
 
-def _advance(ctx, h, state, status, control, declined):
+def _advance(ctx, h, state, status, control, declined, max_declines = _MAX_DECLINES):
     job, phase = state["job"], state["phase"]
     result = _read_result(ctx, job)
     code = exit_code(status)
@@ -287,9 +580,10 @@ def _advance(ctx, h, state, status, control, declined):
             return None
         return _complete(ctx, state)
     name, detail = _decline(result.stderr)
-    _require(name, "batch %d (%r): %s" % (state["index"], state["batch"], detail))
+    _require(name, "batch %d (%r), checker exit %d: %s" % (state["index"], state["batch"], code, detail))
     _require(name not in state["exclusions"], name + " declined again after exclusion")
-    _require(len(state["exclusions"]) < _MAX_DECLINES, "batch %d exceeded %d declines" % (state["index"], _MAX_DECLINES))
+    _require(len(state["exclusions"]) < max_declines,
+             "batch %d exceeded %d allowed declines: %s" % (state["index"], max_declines, detail))
     _log(ctx, "Logos declined %s: %s" % (name, detail))
     declined[name] = detail
     state["exclusions"].append(name)
@@ -460,6 +754,30 @@ def _test_error(call, fragment, *argv):
 # `_extract` reads the ticket sources by their full path: `read_dir` yields
 # bare file names, which would resolve against the task's own directory.
 def _test_extract(ctx):
+    recursive = """def «unrelated» : Nat := 0
+mutual
+  partial def «$block_drain_state_0» : Nat := «drain_state»
+  partial def «drain_state» : Nat := «$block_drain_state_0»
+end
+def «entry» : Nat := «drain_state»
+mutual
+  def «drain_state$fuel» : Nat := 1
+end
+def «entry$fuel» : Nat := «drain_state$fuel»
+def «entry$contract» : Prop := «entry$fuel» = 1
+"""
+    model, omitted = _proof_module(recursive)
+    _require(model == """def «unrelated» : Nat := 0
+mutual
+  noncomputable def «drain_state$fuel» : Nat := 1
+end
+noncomputable def «entry$fuel» : Nat := «drain_state$fuel»
+def «entry$contract» : Prop := «entry$fuel» = 1
+""", "preserve fuel bodies, contracts and unrelated declarations in the audit model")
+    _require(omitted == ["$block_drain_state_0", "drain_state", "entry"], "account for every omitted executable")
+    _test_error(_proof_module, "no total fuel companion", recursive.replace("def «entry$fuel»", "partial def «unbacked»"))
+    _test_error(_proof_module, "duplicate fuel companion", recursive + "def «entry$fuel» : Nat := 1\n")
+    _test_error(_proof_module, "lacks its executable", recursive + "def «unpaired$fuel» : Nat := 1\n")
     repository = scratch_dir(ctx, "logos-extract-test-")
     fixtures = repository + "/tests/fixtures/lean_extract"
     ctx.std.fs.create_dir_all(fixtures)
@@ -467,13 +785,174 @@ def _test_extract(ctx):
     ctx.std.fs.write(fixtures + "/" + _TICKET_FIXTURE + ".ves", source)
     ctx.std.fs.write(fixtures + "/" + _TICKET_FIXTURE + ".proofs.lean", "-- proofs\n")
     ctx.std.fs.write(fixtures + "/owned_effect_abort.proofs.lean", "-- abort proofs\n")
+    ctx.std.fs.write(fixtures + "/checked_shift.ves", source)
+    ctx.std.fs.write(fixtures + "/checked_shift.proofs.lean", "-- checked shift proofs\n")
+    ctx.std.fs.write(fixtures + "/checked_shift.correspondence.lean",
+                     "import ExtractorSoundness\nimport VesperExtracted.CheckedShift\n")
+    early_return = fixtures + "/" + _EARLY_RETURN_FIXTURE
+    ctx.std.fs.write(early_return + ".ves", source)
+    ctx.std.fs.write(early_return + ".proofs.lean", "-- early return proofs\n")
+    ctx.std.fs.write(early_return + ".correspondence.lean",
+                     "import ExtractorSoundness\nimport VesperExtracted.EarlyReturn\nimport VesperExtracted.EarlyReturnInput\n")
+    recursion = fixtures + "/" + _RECURSION_FIXTURE
+    ctx.std.fs.write(recursion + ".ves", source)
+    ctx.std.fs.write(recursion + ".proofs.lean", "-- recursion proofs\n")
+    ctx.std.fs.write(recursion + ".correspondence.lean",
+                     "import ExtractorSoundness\nimport VesperExtracted.Recursion\nimport VesperExtracted.RecursionInput\n")
+    words = fixtures + "/" + _WORD_FIXTURE
+    ctx.std.fs.write(words + ".ves", source)
+    ctx.std.fs.write(words + ".proofs.lean", "-- machine word proofs\n")
+    ctx.std.fs.write(words + ".correspondence.lean",
+                     "import ExtractorSoundness\nimport VesperExtracted.WordArithmetic\nimport VesperExtracted.WordArithmeticInput\n")
     # A fixture without proofs is skipped before the compiler runs.
     ctx.std.fs.write(fixtures + "/unproved.ves", source)
+    for receipt in RECEIPT_SOURCES:
+        ctx.std.fs.create_dir_all(_parent(repository + "/" + receipt))
+        ctx.std.fs.write(repository + "/" + receipt, "// " + receipt + "\n" + source)
+    production_proofs = repository + "/" + _SATURATING_PROOF
+    ctx.std.fs.create_dir_all(_parent(production_proofs))
+    ctx.std.fs.write(production_proofs, "import VesperExtracted.SaturatingProduction\n")
+    ctx.std.fs.write(repository + "/" + _SIGNED_PRODUCT_PROOF,
+                     "import ExtractorSoundness\nimport VesperExtracted.ProductionWideMultiply\nimport VesperExtracted.SaturatingProduction\nimport VesperExtracted.SignedProductInput\n")
+    sort_source = repository + "/" + _SORT_DEPTH_SOURCE
+    ctx.std.fs.create_dir_all(_parent(sort_source))
+    sort_depth = _SORT_DEPTH_HEADER + "\n    n\n}\n"
+    ctx.std.fs.write(sort_source, sort_depth + source)
+    ctx.std.fs.write(repository + "/" + _SORT_DEPTH_PROOF, "-- depth proofs\n")
+    clif_source = repository + "/" + _CLIF_CAST_SOURCE
+    ctx.std.fs.create_dir_all(_parent(clif_source))
+    clif_casts = [header + "\n    x\n}\n" for header in _CLIF_CAST_HEADERS]
+    clif_constructors = [header + "\n    0\n}\n" for header in _CLIF_CONSTRUCTOR_HEADERS]
+    clif_records = [header + "\n    field: u64\n}\n" for header in _CLIF_RECORD_HEADERS]
+    clif_store_records = [header + "\n    field: u64\n}\n" for header in _CLIF_STORE_RECORD_HEADERS]
+    clif_stores = ["    " + header + "\n        0\n    }\n" for header in _CLIF_STORE_HEADERS]
+    clif_constants = ["const " + name + ": u64 = 0;\n" for name in _CLIF_SENTINEL_NAMES]
+    ctx.std.fs.write(clif_source, source + "\n".join(clif_casts + clif_constructors + clif_records + clif_store_records + clif_stores))
+    ctx.std.fs.write(repository + "/" + _CLIF_CODES, "".join(["pub " + line for line in clif_constants]))
+    ctx.std.fs.write(repository + "/" + _CLIF_CAST_PROOF, "-- CLIF cast proofs\n")
+    ctx.std.fs.write(repository + "/" + _CLIF_CONSTRUCTOR_PROOF, "-- CLIF constructor proofs\n")
+    ctx.std.fs.write(repository + "/" + _CLIF_STORE_PROOF, "-- CLIF store proofs\n")
+    cursor_source = repository + "/" + _CURSOR_SOURCE
+    ctx.std.fs.create_dir_all(_parent(cursor_source))
+    cursor_digest = [header + "\n    0\n}\n" for header in _CURSOR_DIGEST_HEADERS]
+    cursor_readers = [header + "\n    0\n}\n" for header in _CURSOR_FIELD_HEADERS]
+    ctx.std.fs.write(cursor_source, source + "\n".join(cursor_digest + cursor_readers))
+    cursor_record_source = repository + "/" + _CURSOR_RECORD_SOURCE
+    cursor_records = [header + "\n    field: i64\n}\n" for header in _CURSOR_LEXER_HEADERS]
+    ctx.std.fs.write(cursor_record_source, "\n".join(cursor_records))
+    pass_helpers = []
+    for path, names in CHECKER_PASS_HELPERS.items():
+        definitions = ["fn " + name + "() -> i64 {\n    0\n}\n" for name in names]
+        pass_helpers.extend(definitions)
+        target = repository + "/" + path
+        existing = ctx.std.fs.try_read_to_string(target) or ""
+        ctx.std.fs.write(target, existing + "\n" + "\n".join(definitions))
+    pass_reader = _CHECKER_PASS_HEADER + "\n    0\n}\n"
+    ctx.std.fs.write(repository + "/" + _CHECKER_PASS_SOURCE, pass_reader)
+    ctx.std.fs.write(repository + "/" + _CURSOR_RECORD_PROOF, "-- cursor record proofs\n")
+    ctx.std.fs.write(repository + "/" + _CURSOR_DIGEST_PROOF, "-- cursor digest proofs\n")
+    btree_source = repository + "/" + _BTREE_EDIT_SOURCE
+    ctx.std.fs.create_dir_all(_parent(btree_source))
+    ctx.std.fs.write(btree_source, "".join([header + "\n    0\n}\n" for header in [_BTREE_LEAF_ENTRY_HEADER, _BTREE_AT_HEADER, _BTREE_LEAF_COPY_HEADER]]))
+    ctx.std.fs.write(repository + "/" + _BTREE_LEAF_ENTRY_PROOF, "-- leaf entry proofs\n")
+    ctx.std.fs.write(repository + "/" + _BTREE_LEAF_COPY_PROOF, "-- leaf copy proofs\n")
     # `echo` stands in for the compiler: its Lean output is its arguments.
-    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {})
-    _require(sorted(modules.keys()) == [BOUNDS_MODEL, "VesperExtracted.OwnedEffectTrace"], "only proved fixtures and the bounds model are extracted")
+    raw_copy = _BTREE_COPY_EXECUTABLE + "omitted executable" + _BTREE_COPY_COMPANION + "kept companion\nend"
+    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy)
+    _require(sorted(modules.keys()) == [
+        BOUNDS_MODEL,
+        "VesperExtracted.BTreeLeafCopy",
+        "VesperExtracted.BTreeLeafEntry",
+        "VesperExtracted.CheckedShift",
+        "VesperExtracted.CheckedShiftCorrespondence",
+        "VesperExtracted.ClifCasts",
+        "VesperExtracted.ClifConstructors",
+        "VesperExtracted.ClifStores",
+        "VesperExtracted.CursorDigest",
+        "VesperExtracted.CursorRecord",
+        "VesperExtracted.EarlyReturn",
+        "VesperExtracted.EarlyReturnCorrespondence",
+        "VesperExtracted.EarlyReturnInput",
+        "VesperExtracted.OwnedEffectTrace",
+        "VesperExtracted.ProductionWideMultiply",
+        "VesperExtracted.Recursion",
+        "VesperExtracted.RecursionCorrespondence",
+        "VesperExtracted.RecursionInput",
+        "VesperExtracted.SaturatingProduction",
+        "VesperExtracted.SignedProductCorrespondence",
+        "VesperExtracted.SignedProductInput",
+        "VesperExtracted.SortDepth",
+        "VesperExtracted.WordArithmetic",
+        "VesperExtracted.WordArithmeticCorrespondence",
+        "VesperExtracted.WordArithmeticInput",
+    ], "proved fixtures and checked production modules are extracted")
+    leaf_copy = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/BTreeLeafCopy.lean")
+    _require("noncomputable def «copy_leaf_range$fuel» kept companion" in leaf_copy and "omitted executable" not in leaf_copy,
+             "the audited leaf copy retains the emitted fuel companion")
     bounds = ctx.std.fs.read_to_string(repository + "/extracted/" + BOUNDS_MODEL + ".lean")
-    _require(repository + "/" + BOUNDS_SOURCE in bounds, "the bounds model comes from the production source")
+    receipt = repository + "/extracted/receipt_helpers.ves"
+    _require(receipt in bounds, "the bounds model comes from the combined receipt helpers")
+    source_text = ctx.std.fs.read_to_string(receipt)
+    _require(all([source_text.count("// " + path + "\n") == 1 for path in RECEIPT_SOURCES]),
+             "each production receipt helper is present once")
+    saturating = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/" + _SATURATING_MODEL)
+    _require(repository + "/" + _SATURATING_SOURCE in saturating, "the saturation model comes from the production source")
+    _require(modules["VesperExtracted.ProductionWideMultiply"].imports == ["VesperExtracted.SaturatingProduction"],
+             "the production proof imports the emitted model")
+    _require(modules["VesperExtracted.SignedProductCorrespondence"].imports ==
+             ["ExtractorSoundness", "VesperExtracted.ProductionWideMultiply", "VesperExtracted.SaturatingProduction", "VesperExtracted.SignedProductInput"],
+             "the product correspondence imports both compiler outputs and the arithmetic proof")
+    product_ir = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/SignedProductInput.lean")
+    _require(("ownedPlaceIR% " + json.encode("emit " + repository + "/" + _SATURATING_SOURCE + " --emit ir")) in product_ir,
+             "the signed product proof uses fresh production PlaceIR")
+    _require(modules["VesperExtracted.CheckedShiftCorrespondence"].imports ==
+             ["ExtractorSoundness", "VesperExtracted.CheckedShift"],
+             "the shift correspondence imports the specification and emitted fixture")
+    _require(modules["VesperExtracted.EarlyReturnCorrespondence"].imports ==
+             ["ExtractorSoundness", "VesperExtracted.EarlyReturn", "VesperExtracted.EarlyReturnInput"],
+             "the return correspondence imports the semantics and both compiler outputs")
+    early_ir = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/EarlyReturnInput.lean")
+    _require(("ownedPlaceIR% " + json.encode("emit " + early_return + ".ves --emit ir")) in early_ir,
+             "the return proof uses fresh PlaceIR from the fixture")
+    _require(modules["VesperExtracted.RecursionCorrespondence"].imports ==
+             ["ExtractorSoundness", "VesperExtracted.Recursion", "VesperExtracted.RecursionInput"],
+             "the recursion correspondence imports the semantics and both compiler outputs")
+    recursion_ir = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/RecursionInput.lean")
+    _require(("ownedPlaceIR% " + json.encode("emit " + recursion + ".ves --emit ir")) in recursion_ir,
+             "the recursion proof uses fresh PlaceIR from the fixture")
+    _require(modules["VesperExtracted.WordArithmeticCorrespondence"].imports ==
+             ["ExtractorSoundness", "VesperExtracted.WordArithmetic", "VesperExtracted.WordArithmeticInput"],
+             "the word arithmetic proof imports both compiler outputs")
+    word_ir = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/WordArithmeticInput.lean")
+    _require(("ownedPlaceIR% " + json.encode("emit " + words + ".ves --emit ir") + " " + json.encode(_WORD_FUNCTIONS)) in word_ir,
+             "the word arithmetic proof uses all checked and total functions from fresh PlaceIR")
+    for proof_input in [product_ir, early_ir, recursion_ir, word_ir]:
+        _require("placeIRJSON% " in proof_input and
+                 "decodeProgram ticketPatternDepth sourceNames sourceTree = .ok sourceProgram := rfl" in proof_input and
+                 "Validation.checkedInput sourceNames sourceTree = .ok sourceProgram := rfl" in proof_input and
+                 "wrong_program_rejected sourceProgram_checked" in proof_input,
+                 "the kernel must bind the proposed program to the complete input and reject an empty substitute")
+    _require(ctx.std.fs.read_to_string(repository + "/extracted/sort_depth_input.ves") == sort_depth,
+             "the depth proof fixture uses the production definition")
+    _require(modules["VesperExtracted.SortDepth"].imports == ["SortDepthCount", "SortPartitionSource", "WordCastWire"],
+             "the depth proof imports the count, sort and cast models")
+    _require(ctx.std.fs.read_to_string(repository + "/extracted/clif_casts_input.ves") == "".join(clif_casts),
+             "the CLIF cast proof fixture uses both production definitions")
+    _require(modules["VesperExtracted.ClifCasts"].imports == ["WordCastWire"],
+             "the CLIF proofs import the cast model")
+    _require(ctx.std.fs.read_to_string(repository + "/extracted/clif_constructors_input.ves") ==
+             "".join(clif_constructors + clif_records + clif_constants),
+             "the CLIF constructor proof uses the production functions, records, and constants")
+    stores = ctx.std.fs.read_to_string(repository + "/extracted/clif_stores_input.ves")
+    _require(all([header.replace("(inout self,", "(inout self: Func,") in stores for header in _CLIF_STORE_HEADERS]),
+             "the CLIF store proofs use the production methods with typed receivers")
+    _require(ctx.std.fs.read_to_string(repository + "/extracted/cursor_digest_input.ves") == "".join(cursor_digest),
+             "the cursor digest proof uses the three production definitions")
+    _require(modules["VesperExtracted.CursorDigest"].imports == ["CheckedArithmetic"],
+             "the cursor digest proofs import the signed quotient model")
+    _require(ctx.std.fs.read_to_string(repository + "/extracted/cursor_record_input.ves") ==
+             "".join(cursor_records + cursor_readers + pass_helpers + [pass_reader]),
+             "the cursor and pass proofs use the production definitions")
     module = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/OwnedEffectTrace.lean")
     for fragment in ["def ownedInput : String := " + json.encode(source), "-- proofs", "-- abort proofs"]:
         _require(fragment in module, "ticket module is missing " + fragment)
@@ -523,8 +1002,10 @@ def _test(ctx):
         ctx.std.fs.write(prefix + ".summary.json", json.encode(report))
         _require(_advance(ctx, h, state, struct(code = 0), 0, declined) == None and state["phase"] == "check", "check follows export")
         if not attempt:
+            _test_error(_advance, "checker exit 1", ctx, h, state, struct(code = 1), 0, declined)
             ctx.std.fs.write(state["job"].stderr, "Logos declined: resource limit at declaration 'A.name'")
-            _require(_advance(ctx, h, state, struct(code = 1), 0, declined) == None and state["phase"] == "export", "a permitted decline is retried")
+            _test_error(_advance, "exceeded 0 allowed declines", ctx, h, state, struct(code = 1), 0, declined)
+            _require(_advance(ctx, h, state, struct(code = 1), 0, declined, max_declines = 1) == None and state["phase"] == "export", "a permitted decline is retried")
             _require(_json(ctx, prefix + ".exclude.json") == ["A.name"], "retry writes the exact exclusion")
     ctx.std.fs.write(state["job"].stdout, json.encode({"checked": 1, "validated_primitives": 1}))
     _require(_advance(ctx, h, state, struct(code = 0), 0, declined) == None and state["phase"] == "control", "coverage control follows a successful replay")

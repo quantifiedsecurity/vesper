@@ -5,12 +5,13 @@ use self::boolean_contract::{
     Parser, Report, advance, erase_span, kind, spells, take_word, unlocated, words
 };
 use self::pact_contract::symbol;
+use self::replay::Capture;
 use @vesper/check-lower-input::lowered_from_source;
 use @vesper/coma::contract::{check_with_receipts, INVALID, REFUTED, VERIFIED};
 use @vesper/coma::recipe::{Formula, formula_new, atom, assertion, assume, branch};
 use @vesper/coma::receipt_stream::{Receipts, bind_program, uncovered};
 use @vesper/place-ir::dump_program;
-use @vesper/front::kinds::{k_eof, k_int, k_lower, k_upper};
+use @vesper/front::kinds::{k_eof, k_int, k_lower, k_self_kw, k_upper};
 use @vesper/front::lex::token_end;
 use @vesper/front::util::w32;
 use self::record_layout::Name;
@@ -23,7 +24,7 @@ use @vesper-std/verify::{Int, from_i64, from_u64, subtract};
 pub const UPDATED: Str = "updated";
 const INTRINSIC: Str = "wrapping_add";
 
-fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+pub fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
     let text = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
     if @vesper-std/bytes::views::starts_with(in text, in "r#".as_bytes())
         || spells(in p, in src, in "_")
@@ -34,16 +35,39 @@ fn ident(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
     }
     symbol(inout p, k_lower())
 }
-fn placed(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
+pub fn placed(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
     let start = w32(in p.tokens.start, p.pos);
     let end = token_end(in p.tokens, p.pos);
     let sym = ident(inout p, in src)?;
     Option::Some(Name { start: start, end: end, sym: sym })
 }
-fn same(inout p: Parser, in src: Slice[u8], id: u32) -> bool {
+pub fn same(inout p: Parser, in src: Slice[u8], id: u32) -> bool {
     ident(inout p, in src) == Option::Some(id)
 }
-fn has(in ids: ChunkSeq[u32], id: u32) -> bool {
+fn receiver(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    if kind(in p) == k_self_kw() {
+        advance(inout p);
+        Option::Some(self::pact_contract::SELF_SYMBOL)
+    } else {
+        ident(inout p, in src)
+    }
+}
+pub fn receiver_place(inout p: Parser, in src: Slice[u8]) -> Option[Name] {
+    let start = w32(in p.tokens.start, p.pos);
+    let end = token_end(in p.tokens, p.pos);
+    let sym = receiver(inout p, in src)?;
+    Option::Some(Name { start: start, end: end, sym: sym })
+}
+pub fn same_place(inout p: Parser, in src: Slice[u8], root: u32, field: Option[u32]) -> bool {
+    if receiver(inout p, in src) != Option::Some(root) {
+        return false;
+    }
+    match field {
+        Option::None => true,
+        Option::Some(member) => take_word(inout p, in src, in ".") && same(inout p, in src, member),
+    }
+}
+pub fn has(in ids: ChunkSeq[u32], id: u32) -> bool {
     for v in ids {
         if v == id {
             return true;
@@ -83,14 +107,15 @@ fn offset(inout p: Parser, in src: Slice[u8], index: u32) -> Option[u64] {
     }
 }
 
-copy enum WriteClaim {
+pub copy enum WriteClaim {
     Updated(u32, u32),
     Frame(u32)
 }
-fn post(
+pub fn post(
     inout p: Parser,
     in src: Slice[u8],
     dst: u32,
+    field: Option[u32],
     index: u32,
     generic: bool,
     constrained: bool,
@@ -103,9 +128,9 @@ fn post(
             return Option::None;
         }
         if !words(inout p, in src, in "Option :: Some (")
-            || !same(inout p, in src, dst)
+            || !same_place(inout p, in src, dst, field)
             || !words(inout p, in src, in ". view ( ) ) = ~ = old (")
-            || !same(inout p, in src, dst)
+            || !same_place(inout p, in src, dst, field)
             || !words(inout p, in src, in ". view ( ) ) . updated (")
             || !same(inout p, in src, index)
             || !take_word(inout p, in src, in ",")
@@ -118,7 +143,7 @@ fn post(
         }
         let mut readback = wanted;
         if take_word(inout p, in src, in "&&") {
-            if !same(inout p, in src, dst)
+            if !same_place(inout p, in src, dst, field)
                 || !words(inout p, in src, in ". view ( ) [")
                 || !same(inout p, in src, index)
                 || !take_word(inout p, in src, in "]")
@@ -138,13 +163,13 @@ fn post(
         }
         Option::Some(WriteClaim::Updated(wanted, readback))
     } else {
-        if !same(inout p, in src, dst) || !words(inout p, in src, in ". try_get (") {
+        if !same_place(inout p, in src, dst, field) || !words(inout p, in src, in ". try_get (") {
             return Option::None;
         }
         let observed = ident(inout p, in src)?;
         if !has(in indices, observed)
             || !words(inout p, in src, in ") = ~ = old (")
-            || !same(inout p, in src, dst)
+            || !same_place(inout p, in src, dst, field)
             || !words(inout p, in src, in ". try_get (")
             || !same(inout p, in src, observed)
             || !words(inout p, in src, in ") )")
@@ -174,7 +199,7 @@ fn equivalent(inout f: Formula, a: u64, b: u64) -> Option[u64] {
 // than i, try_set preserves both its presence and its old value. The input
 // bound makes updated return Some and enables the write at i; neither
 // operation changes length. All admitted writes are checked against Place IR.
-fn update_obligation(
+pub fn update_obligation(
     in stores: ChunkSeq[Operation],
     in args: ChunkSeq[u32],
     dst: u32,
@@ -195,8 +220,11 @@ fn update_obligation(
     let mut actual = old_probe;
     for event in stores {
         match event {
-            Operation::Write(owner, at, value) => {
-                if owner.sym != dst || at.sym != index {
+            Operation::Write(owner, at, value) | Operation::WriteField(owner, _, at, value) => {
+                if owner.sym != dst {
+                    continue;
+                }
+                if at.sym != index {
                     return Option::None;
                 }
                 let written = argument_atom(in args, value.sym)?;
@@ -261,7 +289,8 @@ pub fn check(
     emit: bool,
     inout output: ChunkSeq[u8],
     budget: u64,
-    inout receipts: Receipts
+    inout receipts: Receipts,
+    inout capture: Capture
 ) -> Option[Report] {
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "fn") {
@@ -286,9 +315,28 @@ pub fn check(
     if !words(inout p, in src, in "( inout") {
         return Option::None;
     }
-    let dst = ident(inout p, in src)?;
-    if !take_word(inout p, in src, in ":")
-        || !(take_word(inout p, in src, in "Slice") || take_word(inout p, in src, in "ChunkSeq"))
+    let dst = receiver(inout p, in src)?;
+    if !take_word(inout p, in src, in ":") {
+        return Option::None;
+    }
+    if !generic
+        && kind(in p) == k_upper()
+        && !spells(in p, in src, in "Slice")
+        && !spells(in p, in src, in "ChunkSeq")
+    {
+        return self::record_sequence_write::check(
+            inout p,
+            in src,
+            dst,
+            all || fn_name.eq(in name.as_bytes()),
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        );
+    }
+    if !(take_word(inout p, in src, in "Slice") || take_word(inout p, in src, in "ChunkSeq"))
         || !take_word(inout p, in src, in "[")
     {
         return Option::None;
@@ -310,6 +358,25 @@ pub fn check(
     }
     if !words(inout p, in src, in "] ,") {
         return Option::None;
+    }
+    if spells(in p, in src, in "inout") {
+        let parameter = if generic {
+            Option::Some(ty)
+        } else {
+            Option::None
+        };
+        return self::parallel_sequence_write::check(
+            inout p,
+            in src,
+            self::parallel_sequence_write::StoreParam { name: dst, element: ty },
+            parameter,
+            all || fn_name.eq(in name.as_bytes()),
+            emit,
+            inout output,
+            budget,
+            inout receipts,
+            inout capture
+        );
     }
     let index = ident(inout p, in src)?;
     if dst == index || !words(inout p, in src, in ": u64") {
@@ -398,6 +465,7 @@ pub fn check(
         inout p,
         in src,
         dst,
+        Option::None,
         index,
         generic,
         separate != Option::None,
@@ -496,6 +564,13 @@ pub fn check(
             }
         },
         Option::None => return Option::Some(unlocated(INVALID)),
+    }
+    if capture == Capture::CountGoals {
+        if let WriteClaim::Updated(_, _) = claim {
+            // The view and readback share one goal. A returned offset adds a second.
+            capture = Capture::CountedCollectionGoals(if returns_offset { 2 } else { 1 });
+        }
+        return Option::Some(unlocated(@vesper/coma::contract::UNKNOWN));
     }
     if receipts.enabled && actual_offset == expected_offset {
         if let WriteClaim::Updated(wanted, readback) = claim {

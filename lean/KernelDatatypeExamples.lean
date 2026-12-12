@@ -49,4 +49,24 @@ private def inhabitant := modelBytes [2,0,0,2,1,0,0,0,1,1]
 #guard !checkWitness modelQuery declarations (modelBytes [2,0,0,2,1,0,1,1,0,0])
 #guard !checkWitness modelQuery declarations (inhabitant.push 0)
 
+-- The two Pair nodes have identical heads and shared children. Their
+-- distinct leaves must make the enclosing constructor values unequal.
+private def sharedNodes : Array NodeInput :=
+  #[⟨10,0,false,[]⟩, ⟨11,0,false,[]⟩, ⟨2,1,true,[0,0]⟩, ⟨2,1,true,[1,1]⟩,
+    ⟨3,2,true,[2]⟩, ⟨3,2,true,[3]⟩]
+private def sharedQuery : Query := ⟨[[3],[5]], sharedNodes, #[⟨2,3⟩,⟨4,5⟩]⟩
+private def sharedDeclarations : List Signature :=
+  [⟨0,0,[]⟩, ⟨1,0,[]⟩, ⟨2,1,[0,0]⟩, ⟨3,2,[1]⟩]
+private def sharedTable := [6, 0,0, 1,0, 2,2,0,0, 2,2,1,1, 3,1,2, 3,1,3]
+private def sharedWitness := modelBytes (sharedTable ++ [0,1,2,3,4,5])
+
+#guard checkWitness sharedQuery sharedDeclarations sharedWitness
+#guard !checkWitness {sharedQuery with clauses := [[3],[4]]} sharedDeclarations sharedWitness
+#guard !checkWitness {sharedQuery with nodes := sharedNodes.set! 1 ⟨10,0,false,[]⟩}
+  sharedDeclarations sharedWitness
+#guard !checkWitness sharedQuery sharedDeclarations (modelBytes (sharedTable ++ [0,1,2,3,4,4]))
+#guard !checkWitness sharedQuery sharedDeclarations
+  (modelBytes [6, 0,0, 1,0, 2,2,0,0, 2,2,0,0, 3,1,2, 3,1,3, 0,0,2,3,4,5])
+
+
 end Vesper.Kernel.Datatype.Examples

@@ -4,7 +4,8 @@
   1. `verify_tag_16_ct_sound`: the branchless 128-bit tag comparison
      `VaultSpec.verifyTag16Ct` (xor the two 64-bit halves, or them, then the
      branchless zero test `((x ||| -x) >>> 63) == 0`) equals equality on all
-     2^256 input pairs. Proved by `bv_decide` (SAT bit-blasting). It mirrors
+     2^256 input pairs, by relating the zero test to the top bit of the
+     folded word and its modular negation. It mirrors
      `vesper_vault::verify_tag_16_ct` and `SecU64::ct_is_zero`, but it is a
      theorem about this Lean definition, not about the Rust code or the
      machine code compiled from it.
@@ -23,7 +24,7 @@
   `tagKernel` is the tag comparison written for the machine; `tagKernel_ct`
   instantiates the theorem for it.
 -/
-import Std.Tactic.BVDecide
+import Std
 
 namespace VaultSpec
 
@@ -35,10 +36,49 @@ def verifyTag16Ct (expected computed : BitVec 128) : Bool :=
   let c := lo ||| hi
   ((c ||| (0 - c)) >>> 63) == 0
 
+private theorem high_bit_zero (word : BitVec 64) :
+    word >>> 63 = 0#64 ↔ word.msb = false := by
+  rw [BitVec.toNat_eq, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+    BitVec.msb_eq_false_iff_two_mul_lt]
+  change word.toNat / 2 ^ 63 = 0 ↔ 2 * word.toNat < 2 ^ 64
+  omega
+
+private theorem folded_tag_zero (word : BitVec 64) :
+    (word ||| (0#64 - word)) >>> 63 = 0#64 ↔ word = 0#64 := by
+  by_cases hz : word = 0#64
+  · simp [hz]
+  · have hpos : 0#64 < word := by
+      rw [BitVec.toNat_eq] at hz
+      change word.toNat ≠ 0 at hz
+      change 0 < word.toNat
+      omega
+    have hhigh : (word ||| -word).msb = true := by
+      rw [BitVec.msb_or]
+      cases hm : word.msb with
+      | true => rfl
+      | false =>
+          have hsmall := BitVec.toNat_lt_of_msb_false hm
+          have hneg := BitVec.toNat_neg_of_pos hpos
+          simp only [Bool.false_or]
+          apply BitVec.msb_eq_true_iff_two_mul_ge.mpr
+          omega
+    rw [BitVec.zero_sub, high_bit_zero, hhigh]
+    simp [hz]
+
 theorem verify_tag_16_ct_sound (expected computed : BitVec 128) :
     verifyTag16Ct expected computed = decide (expected = computed) := by
-  unfold verifyTag16Ct
-  bv_decide
+  apply Bool.eq_iff_iff.mpr
+  simp only [verifyTag16Ct, beq_iff_eq, decide_eq_true_eq]
+  change ((_ ||| (0#64 - _)) >>> 63 = 0#64) ↔ _
+  rw [folded_tag_zero, BitVec.or_eq_zero_iff]
+  constructor
+  · intro ⟨hlo, hhi⟩
+    apply BitVec.xor_eq_zero_iff.mp
+    rw [← BitVec.extractLsb'_append_extractLsb' (w := 64) (len := 64)
+      (x := expected ^^^ computed), hhi, hlo]
+    rfl
+  · rintro rfl
+    simp
 
 end VaultSpec
 
@@ -120,7 +160,7 @@ def step (i : Instr) (pc : Nat) (s : State) : State × Event × Nat :=
       (s, .branch pc taken, if taken then pc + 1 + n else pc + 1)
 
 /-- `LeakageTrace`: the events of running `p` from `pc` for `fuel` steps. -/
-def LeakageTrace (p : List Instr) : Nat → Nat → State → List Event
+noncomputable def LeakageTrace (p : List Instr) : Nat → Nat → State → List Event
   | 0, _, _ => []
   | fuel + 1, pc, s =>
       match p[pc]? with

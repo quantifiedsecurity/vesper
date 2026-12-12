@@ -6,35 +6,161 @@
 //! * The Rust mirror of `validateProgram` agrees with Lean `#eval` of
 //!   `lean/CodegenFlowValidation.lean` on accepted and mutated certificates
 //!   (with `VESPER_LEAN` set, as in CI).
+//! * Rust, Vesper and Lean also validate the same complete frames, including
+//!   their calls, guarded states, scoped failures and entry preconditions.
+#[path = "common/check_harness.rs"]
+mod check_harness;
+#[path = "common/verified_certificate_words.rs"]
+mod verified_certificate_words;
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use vesper::verified_codegen::certificate::{
     self, Annotation, Certificate, constant_value, labels_of, validate, validate_lean, widen,
 };
 use vesper::verified_codegen::{
-    self as vc, ArithOp, Cond, FloatOp, Kind, Label, Lir, Loc, Options, Target, TrapKind, WrapOp,
+    self as vc, ArithOp, Cond, FloatOp, Kind, Label, Lir, Loc, Options, Target, TrapKind, WordRead,
+    WrapOp,
 };
 use vesper::{check, parser};
 
 type Program = Vec<(String, Vec<Lir>)>;
 
-fn lower(source: &str) -> Program {
-    lower_with(source, true)
+#[test]
+fn guarded_checker_matches_lean_variant_witness() {
+    use Loc::Slot;
+    use certificate::{
+        GuardedFunctionCertificate, GuardedRange, VariantState, validate_variant_lean,
+    };
+
+    // The rows, ranges and mutations are also evaluated in CodegenFlowValidation.lean.
+    let rows = [
+        Lir::BranchZero {
+            cond: 0,
+            target: 40,
+        },
+        Lir::Const { dst: 1, word: 1 },
+        Lir::Const { dst: 2, word: 200 },
+        Lir::Jump(60),
+        Lir::Const { dst: 1, word: 0 },
+        Lir::Const { dst: 2, word: 1 },
+        Lir::BranchZero {
+            cond: 1,
+            target: 80,
+        },
+        Lir::Return,
+        Lir::Not { dst: 3, a: 2 },
+        Lir::Return,
+    ];
+    let labels = HashMap::from([(40, 4), (60, 6), (80, 8)]);
+    let ranges = [
+        vec![(Slot(0), Kind::Bool)],
+        vec![],
+        vec![(Slot(1), Kind::Bool)],
+        vec![(Slot(1), Kind::Bool)],
+        vec![],
+        vec![(Slot(1), Kind::Bool)],
+        vec![(Slot(1), Kind::Bool)],
+        vec![],
+        vec![(Slot(2), Kind::Bool)],
+        vec![],
+    ];
+    let signed = BTreeSet::new();
+    let mut states = vec![VariantState::default(); 7];
+    states[2].values.push((Slot(1), 1));
+    states[3].values.push((Slot(1), 1));
+    states[6].guards.push(GuardedRange {
+        tag: Slot(1),
+        discriminant: 0,
+        payload: Slot(2),
+        kind: Kind::Bool,
+    });
+    assert!(validate_variant_lean(
+        &rows, &labels, &ranges, &signed, &states
+    ));
+    states[6].guards[0].discriminant = 1;
+    assert!(!validate_variant_lean(
+        &rows, &labels, &ranges, &signed, &states
+    ));
+    assert!(!validate_lean(&rows, &labels, &ranges, &signed));
+
+    // An uncaught trap has no fallthrough, even when the next row has facts.
+    let mut unreachable = VariantState::default();
+    unreachable.values.push((Slot(0), 1));
+    assert!(validate_variant_lean(
+        &[Lir::Trap(TrapKind::Overflow), Lir::Return],
+        &HashMap::new(),
+        &[vec![], vec![(Slot(0), Kind::Bool)]],
+        &signed,
+        &[VariantState::default(), unreachable],
+    ));
+
+    let program = vec![(
+        "main".into(),
+        vec![
+            Lir::Label(10),
+            Lir::Enter { words: 4 },
+            Lir::Const { dst: 0, word: 1 },
+            rows[0].clone(),
+            rows[1].clone(),
+            rows[2].clone(),
+            rows[3].clone(),
+            Lir::Label(40),
+            rows[4].clone(),
+            rows[5].clone(),
+            Lir::Label(60),
+            rows[6].clone(),
+            Lir::Return,
+            Lir::Label(80),
+            rows[8].clone(),
+            Lir::Return,
+        ],
+    )];
+    let mut annotations = vec![vec![]; program[0].1.len()];
+    for (pc, range) in [
+        (3, 0),
+        (5, 2),
+        (6, 3),
+        (9, 5),
+        (10, 6),
+        (11, 6),
+        (13, 8),
+        (14, 8),
+    ] {
+        annotations[pc] = ranges[range].clone();
+    }
+    let mut cert = Certificate {
+        functions: vec![certificate::FunctionCertificate {
+            annotations,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(validate(&program, &cert).is_err());
+    cert.variants = vec![GuardedFunctionCertificate {
+        states: vec![VariantState::default(); 12],
+        ..Default::default()
+    }];
+    cert.variants[0].states[5] = states[2].clone();
+    cert.variants[0].states[6] = states[3].clone();
+    cert.variants[0].states[10] = states[6].clone();
+    cert.variants[0].states[11] = states[6].clone();
+    assert!(validate(&program, &cert).is_err());
+    cert.variants[0].states[10].guards[0].discriminant = 0;
+    cert.variants[0].states[11].guards[0].discriminant = 0;
+    validate(&program, &cert).unwrap();
+    cert.variants[0].states[0].values.push((Slot(0), 1));
+    assert!(validate(&program, &cert).is_err());
 }
 
-/// Lower `source` to the widened rows the certificate is checked on; with
-/// `require`, compilation refuses a rejected certificate.
-fn lower_with(source: &str, require: bool) -> Program {
+/// Lower `source` to the widened rows and require a valid certificate.
+fn lower(source: &str) -> Program {
     let p = parser::parse(source);
     assert!(p.diagnostics.is_empty(), "{:?}", p.diagnostics);
     let c = check::check(&p.module);
     assert!(c.diagnostics.is_empty(), "{:?}", c.diagnostics);
     let target = Target::from_triple("x86_64-unknown-linux-gnu").unwrap();
-    let options = Options {
-        require_certificate: require,
-        ..Options::new(target)
-    };
-    let artifact = vc::compile(&c.world, "main", &options).expect("compiles");
+    let artifact = vc::compile(&c.world, "main", &Options::new(target)).expect("compiles");
     artifact
         .lir
         .into_iter()
@@ -42,22 +168,16 @@ fn lower_with(source: &str, require: bool) -> Program {
         .collect()
 }
 
-/// Fixtures whose certificates the facts cannot establish yet:
-/// - the status protocol of `Fail` (milestone 7) returns a payload word
-///   that is only meaningful on one side of a status test, which needs
-///   status-guarded facts (the same follow-up as enum payloads);
-/// - region programs (milestone 8): the bump allocator's checked `u64`
-///   arithmetic reads heap words (`LoadPtr`), and a heap load carries no
-///   range fact in `CodegenValidation` (heap facts are a follow-up).
-const IMPRECISE: [&str; 7] = [
-    "fail_implicit.ves",
-    "fail_try.ves",
-    "region_exhausted.ves",
-    "region_fail.ves",
-    "region_unit.ves",
-    "regions.ves",
-    "syntax_pages.ves",
-];
+// The same large constant at i64 and u64, and words above 2^63.
+fn wide_constants() -> Program {
+    lower(
+        "fn f(a: i64) -> i64 eff [Fail[ArithOverflow]] { a + 4294967296 }\n\
+         fn g(a: u64) -> u64 eff [Fail[ArithOverflow]] { a + 4294967296 }\n\
+         fn main() -> (i64, u64, i64, u64) eff [Fail[ArithOverflow]] {\n\
+           (f(-9223372036854775807), g(18446744069414584319), -1, 18446744073709551615)\n\
+         }",
+    )
+}
 
 fn fixtures() -> Vec<(String, Program)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/verified_codegen");
@@ -70,28 +190,28 @@ fn fixtures() -> Vec<(String, Program)> {
     let mut out: Vec<(String, Program)> = names
         .iter()
         .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
-        .filter(|(name, _)| !IMPRECISE.contains(&name.as_str()))
         .map(|(name, p)| (name, lower(&std::fs::read_to_string(p).unwrap())))
         .collect();
-    // A constant in [2^32, 2^63) at `i64` and at `u64`, and words above 2^63.
-    out.push((
-        "wide".into(),
-        lower(
-            "fn f(a: i64) -> i64 eff [Fail[ArithOverflow]] { a + 4294967296 }\n\
-             fn g(a: u64) -> u64 eff [Fail[ArithOverflow]] { a + 4294967296 }\n\
-             fn main() -> (i64, u64, i64, u64) eff [Fail[ArithOverflow]] {\n\
-               (f(-9223372036854775807), g(18446744069414584319), -1, 18446744073709551615)\n\
-             }",
-        ),
-    ));
+    out.push(("wide".into(), wide_constants()));
+    let bits = lower(
+        "fn combine(a: u64, b: u64) -> (u64, u64, u64) { (a & b, a | b, a ^ b) }\n\
+         fn main() -> (u64, u64, u64) { combine(5, 3) }",
+    );
+    for op in vc::BitOp::ALL {
+        assert!(
+            bits.iter()
+                .flat_map(|(_, rows)| rows)
+                .any(|row| matches!(row, Lir::Bitwise { op: actual, .. } if *actual == op))
+        );
+    }
+    out.push(("bitwise".into(), bits));
     out
 }
 
 #[test]
 fn every_fixture_has_an_accepted_certificate() {
     for (name, program) in fixtures() {
-        let cert = certificate::generate(&program);
-        validate(&program, &cert).unwrap_or_else(|r| panic!("{name}: {r}"));
+        let cert = certificate::check(&program).unwrap_or_else(|r| panic!("{name}: {r}"));
         let facts: usize = cert
             .functions
             .iter()
@@ -103,21 +223,8 @@ fn every_fixture_has_an_accepted_certificate() {
 }
 
 #[test]
-fn imprecise_fixtures_still_compile_and_record_the_rejection() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/verified_codegen");
-    for name in IMPRECISE {
-        let program = lower_with(&std::fs::read_to_string(dir.join(name)).unwrap(), false);
-        let cert = certificate::generate(&program);
-        assert!(
-            validate(&program, &cert).is_err(),
-            "{name} is certified now: move it out of IMPRECISE"
-        );
-    }
-}
-
-#[test]
 fn negative_and_large_constants_get_their_reading() {
-    let (_, program) = fixtures().pop().unwrap();
+    let program = wide_constants();
     let cert = certificate::generate(&program);
     let main = &cert.functions[0];
     let signed: Vec<u64> = main
@@ -141,6 +248,42 @@ fn first_rejection(program: &Program, cert: &Certificate) -> String {
     validate(program, cert).expect_err("rejected").reason
 }
 
+fn nonreturning_callee() -> (Program, Certificate) {
+    let program = vec![
+        (
+            "main".into(),
+            vec![
+                Lir::Label(10),
+                Lir::Enter { words: 1 },
+                Lir::Call { callee: 20 },
+                Lir::Return,
+            ],
+        ),
+        (
+            "forever".into(),
+            vec![
+                Lir::Label(20),
+                Lir::Enter { words: 0 },
+                Lir::Label(21),
+                Lir::Jump(21),
+            ],
+        ),
+    ];
+    let mut cert = certificate::generate(&program);
+    cert.functions[0].annotations[3] = vec![(Loc::Out(0), Kind::Bool)];
+    (program, cert)
+}
+
+#[test]
+fn a_callee_without_a_return_needs_no_continuation_facts() {
+    let (mut program, cert) = nonreturning_callee();
+    validate(&program, &cert).unwrap();
+
+    program[1].1[3] = Lir::Return;
+    let rejected = validate(&program, &cert).unwrap_err();
+    assert_eq!(rejected.row, 2);
+}
+
 /// The first row of `f` whose next annotation names a slot, and that slot.
 fn some_fact(cert: &Certificate) -> (usize, usize, usize) {
     for (f, fc) in cert.functions.iter().enumerate() {
@@ -153,12 +296,16 @@ fn some_fact(cert: &Certificate) -> (usize, usize, usize) {
     panic!("no slot fact")
 }
 
-#[test]
-fn forged_certificates_are_rejected() {
-    let program = lower(
+fn addition_call() -> Program {
+    lower(
         "fn add(a: u8, b: u8) -> u8 eff [Fail[ArithOverflow]] { a + b }\n\
          fn main() -> u8 eff [Fail[ArithOverflow]] { add(200, 3) }",
-    );
+    )
+}
+
+#[test]
+fn forged_certificates_are_rejected() {
+    let program = addition_call();
     let good = certificate::generate(&program);
     validate(&program, &good).unwrap();
 
@@ -234,6 +381,7 @@ fn malformed_programs_are_rejected() {
     assert!(reject(&|p| p[1].1.push(Lir::Jump(add_label))).contains("outside the body"));
     assert!(reject(&|p| p[1].1.push(Lir::Jump(9997))).contains("outside the body"));
     assert!(reject(&|p| p[1].1.push(Lir::Label(add_label))).contains("defined twice"));
+    assert!(reject(&|p| p[0].1.push(Lir::Label(9997))).contains("fallthrough"));
     assert!(reject(&|p| p[1].1.insert(0, Lir::Return)).contains("entry label"));
 }
 
@@ -263,48 +411,51 @@ fn world(source: &str) -> vesper::check::World {
     c.world
 }
 
-/// Programs the facts are not yet precise enough for still compile by
-/// default (the rejection is recorded) and are refused when the gate is on.
+const MIXED_ENUM_SOURCE: &str = "copy enum E { Byte(u8), Flag(bool) }
+    fn f(e: E) -> bool { match e { E::Flag(b) => !b, E::Byte(_) => false } }
+    fn main() -> (bool, bool) { (f(E::Byte(7)), f(E::Flag(true))) }";
+
 #[test]
-fn imprecise_programs_compile_unless_the_gate_is_required() {
+fn generated_guards_certify_mixed_variant_payloads() {
+    let program = lower(MIXED_ENUM_SOURCE);
+    let mut guarded = certificate::check(&program).expect("guarded enum certificate");
+    let flag = guarded
+        .variants
+        .iter_mut()
+        .filter_map(|f| f.states.first_mut())
+        .flat_map(|entry| &mut entry.guards)
+        .find(|g| matches!((g.tag, g.payload), (Loc::In(_), Loc::In(_))) && g.kind == Kind::Bool)
+        .expect("callee's Boolean payload guard");
+    flag.discriminant = 1 - flag.discriminant;
+    assert!(validate(&program, &guarded).is_err());
+}
+
+#[test]
+fn imprecise_programs_require_disabling_the_default_gate() {
     let target = Target::from_triple("x86_64-unknown-linux-gnu").unwrap();
-    for (source, construct) in [
-        (
-            // The payload word is a `u8` for one call and a `bool` for the
-            // other; the join forgets that `Flag` holds a `bool`.
-            "copy enum E { Byte(u8), Flag(bool) }
-             fn f(e: E) -> bool { match e { E::Flag(b) => !b, E::Byte(_) => false } }
-             fn main() -> (bool, bool) { (f(E::Byte(7)), f(E::Flag(true))) }",
-            "Not",
-        ),
-        (
-            // `spin` never returns, so its continuation has no facts.
-            "fn spin() -> i64 { spin() }
-             fn main() -> i64 eff [Fail[ArithOverflow]] { spin() + 1 }",
-            "Arith",
-        ),
-    ] {
-        let w = world(source);
-        let artifact = vc::compile(&w, "main", &Options::new(target)).expect("compiles");
-        let rejection = artifact.certificate.expect_err("imprecise");
-        assert!(rejection.reason.contains(construct), "{rejection}");
-        let strict = Options {
-            require_certificate: true,
-            ..Options::new(target)
-        };
-        let err = vc::compile(&w, "main", &strict).expect_err("refused");
-        assert!(
-            err.to_string().contains("range certificate rejected"),
-            "{err}"
-        );
-    }
+    // `spin` never returns, so its continuation has no facts.
+    let source = "fn spin() -> i64 { spin() }
+                  fn main() -> i64 eff [Fail[ArithOverflow]] { spin() + 1 }";
+    let world = world(source);
+    let err = vc::compile(&world, "main", &Options::new(target)).expect_err("refused");
+    assert!(
+        err.to_string().contains("range certificate rejected"),
+        "{err}"
+    );
+    let unchecked = Options {
+        require_certificate: false,
+        ..Options::new(target)
+    };
+    let artifact = vc::compile(&world, "main", &unchecked).expect("compiles");
+    let rejection = artifact.certificate.expect_err("imprecise");
+    assert!(rejection.reason.contains("Arith"), "{rejection}");
 }
 
 /// Under a trap scope a failing row jumps to the handler with its incoming
 /// store, so the handler's annotation must follow from the row's facts.
-#[test]
-fn trap_scope_handlers_are_checked() {
-    let rows = |handler: Label| {
+fn scoped_arithmetic(handler: Label) -> Program {
+    vec![(
+        "main".into(),
         vec![
             Lir::Label(3),
             Lir::Enter { words: 4 },
@@ -325,9 +476,13 @@ fn trap_scope_handlers_are_checked() {
             Lir::Label(9),
             Lir::Not { dst: 3, a: 0 },
             Lir::Return,
-        ]
-    };
-    let program: Program = vec![("main".into(), rows(9))];
+        ],
+    )]
+}
+
+#[test]
+fn trap_scope_handlers_are_checked() {
+    let program = scoped_arithmetic(9);
     let cert = certificate::check(&program).expect("the handler reads a fact the row has");
     assert!(
         cert.functions[0].annotations[7].contains(&(Loc::Slot(0), Kind::Bool)),
@@ -339,7 +494,7 @@ fn trap_scope_handlers_are_checked() {
     forged.functions[0].annotations[7].push((Loc::Slot(2), Kind::U8));
     assert!(first_rejection(&program, &forged).contains("handler at label 9"));
     // A handler must be a label of the same function.
-    let program: Program = vec![("main".into(), rows(77))];
+    let program = scoped_arithmetic(77);
     let cert = certificate::generate(&program);
     assert!(first_rejection(&program, &cert).contains("outside the body"));
 }
@@ -512,6 +667,14 @@ fn loc(l: Loc) -> String {
 }
 
 /// The Lean term of a row; `None` when it has no Lean counterpart.
+fn word_read(mode: WordRead) -> &'static str {
+    match mode {
+        WordRead::Raw => ".raw",
+        WordRead::Unsigned => ".unsigned",
+        WordRead::Signed => ".signed",
+    }
+}
+
 fn lean_row(pc: usize, row: &Lir, signed: &BTreeSet<usize>) -> Option<String> {
     Some(match *row {
         Lir::Const { dst, word } => {
@@ -535,6 +698,20 @@ fn lean_row(pc: usize, row: &Lir, signed: &BTreeSet<usize>) -> Option<String> {
             a,
             b,
         } if k != Kind::F64 => format!("Lir.wrapping {} {} {dst} {a} {b}", wrap(op), kind(k)),
+        Lir::Bitwise {
+            op,
+            kind: k,
+            dst,
+            a,
+            b,
+        } if k != Kind::F64 => {
+            let operation = match op {
+                vc::BitOp::And => ".and",
+                vc::BitOp::Or => ".or",
+                vc::BitOp::Xor => ".xor",
+            };
+            format!("Lir.bitwise {operation} {} {dst} {a} {b}", kind(k))
+        }
         Lir::Neg { kind: k, dst, a } if k != Kind::F64 => format!("Lir.neg {} {dst} {a}", kind(k)),
         Lir::Not { dst, a } => format!("Lir.not {dst} {a}"),
         Lir::Compare {
@@ -549,8 +726,20 @@ fn lean_row(pc: usize, row: &Lir, signed: &BTreeSet<usize>) -> Option<String> {
         Lir::FCompare { cond: c, dst, a, b } => format!("Lir.fcompare {} {dst} {a} {b}", cond(c)),
         Lir::StoreOut { index, src } => format!("Lir.storeOut {index} {src}"),
         Lir::LoadOut { dst, index } => format!("Lir.loadOut {dst} {index}"),
+        Lir::ReadOut { dst, index, mode } => {
+            format!("Lir.readOut {dst} {index} {}", word_read(mode))
+        }
         Lir::LoadIn { dst, index } => format!("Lir.loadIn {dst} {index}"),
         Lir::StoreIn { index, src } => format!("Lir.storeIn {index} {src}"),
+        Lir::LoadPtr {
+            dst,
+            ptr,
+            offset,
+            mode,
+        } => {
+            format!("Lir.loadPtr {dst} {ptr} {offset} {}", word_read(mode))
+        }
+        Lir::StorePtr { ptr, offset, src } => format!("Lir.storePtr {ptr} {offset} {src}"),
         Lir::BranchZero { cond, target } => format!("Lir.branchZero {cond} {target}"),
         Lir::Jump(l) => format!("Lir.jump {l}"),
         Lir::Label(l) => format!("Lir.label {l}"),
@@ -560,6 +749,7 @@ fn lean_row(pc: usize, row: &Lir, signed: &BTreeSet<usize>) -> Option<String> {
         Lir::Trap(TrapKind::Overflow) => "Lir.trap .overflow".into(),
         Lir::Trap(TrapKind::DivisionByZero) => "Lir.trap .divZero".into(),
         Lir::Trap(TrapKind::Unreachable) => "Lir.trap .unreachable".into(),
+        Lir::Trap(TrapKind::Region) => "Lir.trap .region".into(),
         Lir::Scope { ovf, div0 } => format!("Lir.scope {ovf} {div0}"),
         _ => return None,
     })
@@ -598,6 +788,156 @@ fn lean_case(i: usize, case: &Case) -> Option<String> {
     ))
 }
 
+fn lean_range(facts: &Annotation) -> String {
+    let entries: Vec<_> = facts
+        .iter()
+        .map(|(l, k)| format!("({}, {})", loc(*l), kind(*k)))
+        .collect();
+    format!("[{}]", entries.join(", "))
+}
+
+fn lean_guards(guards: &[certificate::GuardedRange]) -> String {
+    let entries: Vec<_> = guards
+        .iter()
+        .map(|g| {
+            format!(
+                "⟨{}, ({}), {}, {}⟩",
+                loc(g.tag),
+                g.discriminant,
+                loc(g.payload),
+                kind(g.kind)
+            )
+        })
+        .collect();
+    format!("[{}]", entries.join(", "))
+}
+
+fn lean_guarded_state(state: &certificate::VariantState) -> String {
+    let values: Vec<_> = state
+        .values
+        .iter()
+        .map(|(l, value)| format!("({}, ({}))", loc(*l), value))
+        .collect();
+    let tests: Vec<_> = state
+        .tests
+        .iter()
+        .map(|test| {
+            format!(
+                "⟨{}, {}, ({})⟩",
+                test.condition,
+                loc(test.tag),
+                test.discriminant
+            )
+        })
+        .collect();
+    format!(
+        "{{guards := {}, values := [{}], tests := [{}]}}",
+        lean_guards(&state.guards),
+        values.join(", "),
+        tests.join(", ")
+    )
+}
+
+// The paged syntax fixture is too large to elaborate as one literal within
+// Lean's default heartbeat budget. Preserve the exact sequence and let Lean
+// flatten the chunks before validating the complete control-flow graph.
+fn lean_table(name: &str, element: &str, rows: &[String]) -> String {
+    use std::fmt::Write as _;
+    const ROWS_PER_DEFINITION: usize = 128;
+    let mut output = String::new();
+    let mut parts = Vec::new();
+    for (index, rows) in rows.chunks(ROWS_PER_DEFINITION).enumerate() {
+        let part = format!("{name}_part{index}");
+        writeln!(
+            output,
+            "def {part} : List {element} := [{}]",
+            rows.join(", ")
+        )
+        .unwrap();
+        parts.push(part);
+    }
+    writeln!(
+        output,
+        "def {name} : List {element} := List.flatten [{}]",
+        parts.join(", ")
+    )
+    .unwrap();
+    output
+}
+
+fn lean_guarded_program(i: usize, program: &Program, cert: &Certificate) -> String {
+    use std::fmt::Write as _;
+    let mut program_rows = Vec::new();
+    let mut ranges = Vec::new();
+    let mut variants = Vec::new();
+    let mut labels = std::collections::BTreeMap::new();
+    let mut entries = String::new();
+    let mut owners = String::new();
+    let mut posts = String::new();
+    assert_eq!(program.len(), cert.functions.len());
+    assert!(cert.variants.is_empty() || cert.variants.len() == program.len());
+    let unguarded = certificate::GuardedFunctionCertificate::default();
+    for (index, ((_, rows), function)) in program.iter().zip(&cert.functions).enumerate() {
+        let guarded = cert.variants.get(index).unwrap_or(&unguarded);
+        assert_eq!(function.annotations.len(), rows.len());
+        assert!(guarded.states.len() <= rows.len());
+        let entry = program_rows.len();
+        for (pc, row) in rows.iter().enumerate() {
+            if let Lir::Label(label) = row {
+                labels.insert(*label, entry + pc);
+            }
+            program_rows.push(lean_row(pc, row, &function.signed_constants).expect("modeled row"));
+        }
+        ranges.extend(function.annotations.iter().map(lean_range));
+        // Both validators default missing states to empty. Fill gaps
+        // between functions to maintain global PCs for later states.
+        if !guarded.states.is_empty() {
+            variants.resize_with(entry, || "{}".to_owned());
+            variants.extend(guarded.states.iter().map(lean_guarded_state));
+        }
+        writeln!(
+            entries,
+            "  | {entry} => some ⟨{}, {}⟩",
+            lean_range(&function.annotations[0]),
+            lean_range(&function.post)
+        )
+        .unwrap();
+        writeln!(posts, "  | {entry} => {}", lean_guards(&guarded.post)).unwrap();
+        writeln!(
+            owners,
+            "  if pc < {} then some {entry} else",
+            program_rows.len()
+        )
+        .unwrap();
+    }
+    let mut label_arms = String::new();
+    for (label, pc) in labels {
+        writeln!(label_arms, "  | {label} => some {pc}").unwrap();
+    }
+    let rows = lean_table(&format!("guardedRows{i}"), "Lir", &program_rows);
+    let ranges = lean_table(&format!("guardedRanges{i}"), "Annotation", &ranges);
+    let states = lean_table(
+        &format!("guardedStates{i}"),
+        "VariantFacts.VariantState",
+        &variants,
+    );
+    format!(
+        "{rows}{ranges}{states}\
+         def guardedLabels{i} : Labels := fun label => match label with\n{label_arms}  | _ => none\n\
+         def guardedEntries{i} : Nat → Option CallSummaries.Summary := fun pc => match pc with\n{entries}  | _ => none\n\
+         def guardedOwners{i} : Nat → Option Nat := fun pc =>\n{owners}  none\n\
+         def guardedPosts{i} : Nat → List VariantFacts.GuardedRange := fun pc => match pc with\n{posts}  | _ => []\n\
+         def guardedCert{i} : VariantFacts.VariantCertificate := ⟨guardedRanges{i}, guardedStates{i}⟩\n\
+         #eval guardedRows{i}.zipIdx.forM fun (row, pc) => do\n\
+           unless CallSummaries.checkFrameEdges guardedLabels{i} guardedOwners{i} guardedRows{i}.length pc row do\n\
+             IO.println s!\"guarded {i} row {{pc}} has an invalid frame edge\"\n\
+           unless CallSummaries.checkGuardedFrameNode guardedRows{i} guardedLabels{i} guardedEntries{i} guardedOwners{i} guardedPosts{i} guardedCert{i} pc row do\n\
+             IO.println s!\"guarded {i} row {{pc}} has invalid facts\"\n\
+         #eval IO.println s!\"case guarded{i} {{Vesper.CodegenFailScope.ScopedVariants.validateEntryFrames \
+            guardedRows{i} guardedLabels{i} guardedEntries{i} guardedOwners{i} guardedPosts{i} guardedCert{i} 0}}\"\n",
+    )
+}
+
 fn cases() -> Vec<Case> {
     let mut rng = Lcg(0x5eed_c0de);
     let mut out = vec![];
@@ -631,8 +971,89 @@ fn rust_mirror_accepts_and_rejects_a_mix() {
     assert!(verdicts.len() - accepted >= 10, "too few rejections");
 }
 
+struct FrameCase {
+    definitions: String,
+    expected: String,
+    name: String,
+}
+
+// Always compare both production validators, even on a host without Lean.
+// Serialize the same inputs before discarding the mutable test objects.
+fn full_frame_cases() -> (Vec<FrameCase>, usize) {
+    let validator = check_harness::Package::load("packages/vesper-verified-codegen")
+        .entry("validate_text", true);
+    let mut frames = Vec::new();
+    let mut accepted = 0;
+    let mut compare = |name: &str, program: &Program, cert: &Certificate, valid: bool| {
+        let rust = validate(program, cert);
+        assert_eq!(rust.is_ok(), valid, "{name}: {rust:?}");
+        let mut words = Vec::new();
+        verified_certificate_words::program_words(program, &mut words);
+        verified_certificate_words::cert_words(cert, &mut words);
+        let vesper = validator.text(&verified_certificate_words::bytes_of(&words));
+        let verdict = match rust {
+            Ok(()) => "ok\n".to_owned(),
+            Err(rejection) => format!("{rejection}\n"),
+        };
+        assert_eq!(vesper, verdict, "{name}");
+        accepted += usize::from(valid);
+        let id = frames.len();
+        frames.push(FrameCase {
+            definitions: lean_guarded_program(id, program, cert),
+            expected: format!("case guarded{id} {valid}"),
+            name: name.to_owned(),
+        });
+    };
+    for (name, program) in fixtures()
+        .into_iter()
+        .chain([("mixed enum".into(), lower(MIXED_ENUM_SOURCE))])
+    {
+        let cert = certificate::check(&program).unwrap_or_else(|e| panic!("{name}: {e}"));
+        compare(&name, &program, &cert, true);
+        // The entry must supply its own facts. Each source also gets a
+        // mutation that fails independently of the behavior of its callees.
+        let mut forged = cert.clone();
+        forged.functions[0].annotations[0].push((Loc::In(0), Kind::U8));
+        compare(&format!("{name} entry"), &program, &forged, false);
+        if name == "mixed enum" || name == "fail_implicit.ves" {
+            let mut forged = cert;
+            let mut guards = forged.variants.iter_mut().flat_map(|f| {
+                f.states
+                    .first_mut()
+                    .into_iter()
+                    .flat_map(|state| &mut state.guards)
+                    .chain(&mut f.post)
+            });
+            guards.next().expect("at least one boundary guard").tag = Loc::Slot(0);
+            compare(&format!("{name} tag"), &program, &forged, false);
+        }
+    }
+    let (mut program, cert) = nonreturning_callee();
+    compare("nonreturning", &program, &cert, true);
+    program[1].1[3] = Lir::Return;
+    compare("return inserted", &program, &cert, false);
+
+    let program = addition_call();
+    let cert = certificate::generate(&program);
+    compare("addition", &program, &cert, true);
+    let mut forged = cert.clone();
+    forged.functions[1].annotations[0].clear();
+    compare("missing callee input", &program, &forged, false);
+    let mut forged = cert;
+    forged.functions[1].post = vec![(Loc::In(0), Kind::Bool)];
+    compare("forged callee output", &program, &forged, false);
+
+    let program = scoped_arithmetic(9);
+    let mut cert = certificate::check(&program).unwrap();
+    compare("arithmetic handler", &program, &cert, true);
+    cert.functions[0].annotations[7].push((Loc::Slot(2), Kind::U8));
+    compare("unwritten handler result", &program, &cert, false);
+    (frames, accepted)
+}
+
 #[test]
 fn rust_mirror_agrees_with_lean_eval() {
+    let (frames, accepted) = full_frame_cases();
     let Ok(lean) = std::env::var("VESPER_LEAN") else {
         eprintln!(
             "VESPER_LEAN unset; Lean differential check of the certificate validator skipped"
@@ -662,6 +1083,7 @@ fn rust_mirror_agrees_with_lean_eval() {
         "CodegenControlFlow",
         "CodegenValidation",
         "CodegenFlowValidation",
+        "CodegenFailScope",
     ] {
         let file = dir.join(format!("{module}.lean"));
         std::fs::copy(root.join(format!("lean/{module}.lean")), &file).unwrap();
@@ -681,37 +1103,130 @@ fn rust_mirror_agrees_with_lean_eval() {
         );
     }
     let cases = cases();
-    let mut source = String::from(
-        "import CodegenFlowValidation\nopen Vesper.VerifiedCodegen Vesper.CodegenValidation \
-         Vesper.CodegenControlFlow Vesper.CodegenFlowValidation\n\n",
-    );
+    let header = "import CodegenFailScope\nopen Vesper.VerifiedCodegen Vesper.CodegenValidation \
+                  Vesper.CodegenControlFlow Vesper.CodegenFlowValidation\nset_option maxRecDepth 4096\n\n";
+    let file = dir.join("CertificateDifferential.lean");
+    let run_batch = |source: &str, expected: &[String]| {
+        std::fs::write(&file, source).unwrap();
+        let out = std::process::Command::new(&lean)
+            .current_dir(&dir)
+            .env("LEAN_PATH", &dir)
+            .arg(&file)
+            .output()
+            .expect("spawn Lean");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success(),
+            "Lean failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.starts_with("case "))
+            .collect();
+        assert_eq!(
+            got.len(),
+            expected.len(),
+            "Lean reported fewer cases than expected"
+        );
+        for (actual, expected) in got.into_iter().zip(expected) {
+            assert_eq!(
+                actual,
+                expected,
+                "{}",
+                stdout
+                    .lines()
+                    .filter(|line| line.starts_with("guarded "))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
+    };
+    let mut source = String::from(header);
+    const LEAN_BATCH_BYTES: usize = 512 * 1024;
     let mut expected = vec![];
+    let mut names = Vec::new();
+    let count = frames.len();
+    for frame in frames {
+        names.push(frame.name);
+        source.push_str(&frame.definitions);
+        expected.push(frame.expected);
+        if source.len() >= LEAN_BATCH_BYTES {
+            eprintln!("frame cases: {names:?}");
+            run_batch(&source, &expected);
+            source.truncate(header.len());
+            expected.clear();
+            names.clear();
+        }
+    }
+    if !expected.is_empty() {
+        eprintln!("frame cases: {names:?}");
+        run_batch(&source, &expected);
+    }
+    source.truncate(header.len());
+    expected.clear();
+    let mut checked = 0;
     for (i, case) in cases.iter().enumerate() {
-        let Some(defs) = lean_case(i, case) else {
-            continue;
-        };
+        let defs = lean_case(i, case).unwrap_or_else(|| panic!("unmodeled row in case {i}"));
         source.push_str(&defs);
         source.push_str(&format!(
             "#eval IO.println s!\"case {i} {{validateProgram rows{i} labels{i} cert{i}}}\"\n\n"
         ));
         let verdict = validate_lean(&case.rows, &case.labels, &case.annotations, &case.signed);
         expected.push(format!("case {i} {verdict}"));
+        // Keep the Lean elaborator from retaining one enormous module.
+        if source.len() >= LEAN_BATCH_BYTES {
+            run_batch(&source, &expected);
+            checked += expected.len();
+            source.truncate(header.len());
+            expected.clear();
+        }
     }
-    assert!(expected.len() >= 50, "{} Lean cases", expected.len());
-    let file = dir.join("CertificateDifferential.lean");
-    std::fs::write(&file, &source).unwrap();
-    let out = std::process::Command::new(&lean)
-        .current_dir(&dir)
-        .env("LEAN_PATH", &dir)
-        .arg(&file)
-        .output()
-        .expect("spawn Lean");
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        out.status.success(),
-        "Lean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
+    if !expected.is_empty() {
+        run_batch(&source, &expected);
+        checked += expected.len();
+    }
+    assert!(checked >= 50, "{checked} Lean cases");
+    assert_eq!(checked, cases.len());
+    eprintln!(
+        "{checked} Rust/Lean projected cases, {count} Rust/Vesper/Lean full frame cases ({accepted} accepted, {} rejected)",
+        count - accepted
     );
-    let got: Vec<&str> = stdout.lines().filter(|l| l.starts_with("case ")).collect();
-    assert_eq!(got, expected, "the Rust mirror disagrees with Lean");
+}
+
+#[test]
+fn generated_guards_certify_implicit_fail_payloads() {
+    let program = lower(include_str!("fixtures/verified_codegen/fail_implicit.ves"));
+    let certificate = certificate::check(&program).expect("guarded status certificate");
+    assert!(certificate.variants.iter().any(|f| !f.post.is_empty()));
+}
+
+#[test]
+fn raw_heap_load_cannot_supply_an_interpreted_range() {
+    let mut program = lower(include_str!("fixtures/verified_codegen/region_unit.ves"));
+    let certificate = certificate::check(&program).expect("region certificate");
+    let mode = program
+        .iter_mut()
+        .flat_map(|(_, rows)| rows)
+        .find_map(|row| match row {
+            Lir::LoadPtr { mode, .. } if *mode == WordRead::Unsigned => Some(mode),
+            _ => None,
+        })
+        .expect("allocator metadata load");
+    *mode = WordRead::Raw;
+    assert!(validate(&program, &certificate).is_err());
+}
+
+#[test]
+fn raw_failure_payload_loads_cannot_supply_interpreted_ranges() {
+    let mut program = lower(include_str!("fixtures/verified_codegen/fail_try.ves"));
+    let certificate = certificate::check(&program).expect("nested failure certificate");
+    for (_, rows) in &mut program {
+        for row in rows {
+            if let Lir::ReadOut { dst, index, .. } = *row {
+                *row = Lir::LoadOut { dst, index };
+            }
+        }
+    }
+    assert!(validate(&program, &certificate).is_err());
 }

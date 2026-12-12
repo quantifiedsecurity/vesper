@@ -858,4 +858,294 @@ theorem execute_insert_contract {cmp : K → K → Ordering} (laws : Laws cmp)
     rw [unique observed walks]
     exact ready.valid.physical.2.reachableLeaves.ordered
 
+-- The parent loop updates two flat arrays with different strides. A
+-- normal store copies the occupied prefix and leaves the remaining cells
+-- unobserved. Apply this concrete readback equation to every write in a
+-- cascade, including allocation of siblings and the new root.
+namespace ParentCells
+
+open BTreeArenaRoutes (NodeRow edits)
+open BTreePropagation (rowCapacity splitPivot)
+
+structure Heap (K : Type) where
+  counts : Nat → UInt64
+  keys : Nat → Option K
+  kids : Nat → Option UInt64
+
+def childrenPerRow := rowCapacity + 1
+
+def copyRow (cells : Nat → Option α) (stride id : Nat) (source : List α) (atCell : Nat) :=
+  if stride * id ≤ atCell ∧ atCell < stride * id + source.length then
+    source[atCell - stride * id]?
+  else cells atCell
+
+def kidWords (xs : List Addr) : List UInt64 := xs.map fun a => (nodeId a).toUInt64
+
+def write (heap : Heap K) (w : NodeRow K) : Heap K :=
+  ⟨fun i => if i = w.id then w.seps.length.toUInt64 else heap.counts i,
+   copyRow heap.keys rowCapacity w.id w.seps,
+   copyRow heap.kids childrenPerRow w.id (kidWords w.physical.2)⟩
+
+-- No hypothesis on unoccupied padding bytes. Child words store the node
+-- ID alone; the current height determines which arena is addressed.
+structure Represents (heap : Heap K) (seps : Nat → List K)
+    (kids : BTreeArenaReach.Arena) : Prop where
+  counts : ∀ i, heap.counts i = (seps i).length.toUInt64
+  keys : ∀ i j, j < (seps i).length → j < rowCapacity →
+    heap.keys (rowCapacity * i + j) = (seps i)[j]?
+  children : ∀ i j, j < (kids i).length → j < childrenPerRow →
+    heap.kids (childrenPerRow * i + j) = (kidWords (kids i))[j]?
+
+theorem copy_readback (cells : Nat → Option α) (stride id : Nat) (source : List α)
+    (fits : source.length ≤ stride) (i j : Nat) (slot : j < stride)
+    (written : i = id → j < source.length) :
+    copyRow cells stride id source (stride * i + j) =
+      if i = id then source[j]? else cells (stride * i + j) := by
+  unfold copyRow
+  rcases Nat.lt_trichotomy i id with before | same | after
+  · have stop := Nat.mul_le_mul_left stride before
+    rw [Nat.mul_succ] at stop
+    rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+  · subst i
+    simp [written]
+  · have stop := Nat.mul_le_mul_left stride after
+    rw [Nat.mul_succ] at stop
+    rw [ite_eq_right (by omega), ite_eq_right (by omega)]
+
+theorem write_represents (heap : Heap K) (seps : Nat → List K) (kids : BTreeArenaReach.Arena)
+    (w : NodeRow K) (was : Represents heap seps kids) (fits : w.edges.length ≤ rowCapacity) :
+    Represents (write heap w) (fun i => if i = w.id then w.seps else seps i)
+      (BTreeArenaReach.write kids w.physical) := by
+  have keys : w.seps.length ≤ rowCapacity := by simpa [NodeRow.seps] using fits
+  have children : (kidWords w.physical.2).length ≤ childrenPerRow := by
+    simpa [kidWords, NodeRow.physical, NodeRow.kids, childrenPerRow] using fits
+  constructor
+  · intro i
+    by_cases h : i = w.id <;> simp [write, h, was.counts]
+  · intro i j occupied slot
+    change copyRow _ _ _ _ _ = _
+    rw [copy_readback _ _ _ _ keys i j slot (by intro h; simpa [h] using occupied)]
+    by_cases h : i = w.id
+    · simp [h]
+    · simp only [ite_eq_right h] at occupied ⊢
+      exact was.keys _ _ occupied slot
+  · intro i j occupied slot
+    change copyRow _ _ _ _ _ = _
+    rw [copy_readback _ _ _ _ children i j slot (by
+      intro h; simpa [h, kidWords, BTreeArenaReach.write, NodeRow.physical] using occupied)]
+    by_cases h : i = w.id
+    · simp [h, BTreeArenaReach.write, NodeRow.physical]
+    · simp [BTreeArenaReach.write, NodeRow.physical, h] at occupied ⊢
+      exact was.children _ _ occupied slot
+
+theorem writes_represent (heap : Heap K) (seps : Nat → List K) (kids : BTreeArenaReach.Arena)
+    (ws : List (NodeRow K)) (was : Represents heap seps kids)
+    (fits : ∀ w ∈ ws, w.edges.length ≤ rowCapacity) :
+    Represents (ws.foldl write heap) (BTreeArenaRoutes.install seps ws)
+      (BTreeArenaReach.install kids (ws.map NodeRow.physical)) := by
+  induction ws generalizing heap seps kids with
+  | nil => exact was
+  | cons w ws ih =>
+    exact ih _ _ _ (write_represents heap seps kids w was (fits w (.head _)))
+      (fun v hv => fits v (.tail _ hv))
+
+private theorem edits_fit {cmp : K → K → Ordering}
+    (row : Nat → List (K × Nat)) (fs : List (KeyFrame K))
+    (left right : Tree) (sep : K) (fresh : Nat) {lo hi}
+    (path : BTreeRouting.Path cmp lo hi (fs.map (KeyFrame.logical row))) :
+    ∀ w ∈ edits fs left sep right fresh, w.edges.length ≤ rowCapacity := by
+  induction fs generalizing left right sep fresh lo hi with
+  | nil => simp [edits, rowCapacity]
+  | cons f fs ih =>
+    cases path with
+    | parent ctx rest =>
+      let w := BTreeArenaRoutes.build f left right sep
+      have bound : w.edges.length ≤ rowCapacity + 1 := by
+        have cap : f.before.length + f.after.length ≤ rowCapacity := by
+          simpa [KeyFrame.logical] using ctx.capacity
+        have count := congrArg List.length
+          (BTreeArenaRoutes.prefix_seps f.id f.before left ((sep, right) :: f.after))
+        change w.seps.length = _ at count
+        simp [NodeRow.seps] at count
+        omega
+      rw [edits]
+      rw [show BTreeArenaRoutes.build f left right sep = w from rfl]
+      split
+      · intro v mem
+        obtain rfl := List.mem_singleton.mp mem
+        assumption
+      · cases cut : w.edges.drop splitPivot with
+        | nil => simp
+        | cons pair tail =>
+          obtain ⟨up, next⟩ := pair
+          intro v mem
+          rcases List.mem_cons.mp mem with rfl | mem
+          · simp [rowCapacity, splitPivot]; omega
+          rcases List.mem_cons.mp mem with rfl | mem
+          · have size := congrArg List.length cut
+            simp [rowCapacity, splitPivot] at bound size ⊢
+            omega
+          · exact ih _ _ _ (fresh+1) rest _ mem
+
+noncomputable def propagate (heap : Heap K) (cmp : K → K → Ordering)
+    (before : ArenaState K V) (fs : List (KeyFrame K)) (leaf : Nat) (key : K) :=
+  let carry := BTreeComposition.splitCarry (before.data.leaves.row leaf)
+    (insertSlot cmp before leaf key) (key, before.data.vals.size)
+  (edits fs (.leaf leaf) carry.separator (.leaf before.leafLimit) before.branchLimit).foldl write heap
+
+-- No per-ancestor premise about a successful write. A full selected row
+-- produces two bounded copies before the carry passes to its parent.
+theorem cascade_represents {cmp : K → K → Ordering} (laws : Laws cmp)
+    (before : ArenaState K V) (heap : Heap K) (key : K) (value : V)
+    (valid : WellFormed cmp before) (rep : Represents heap before.seps before.kids)
+    {t fs leaf} (tree : before.tree = some t)
+    (path : BTreeArenaPath.Selected cmp before.seps key before.height t fs leaf) :
+    let next := insertCascade cmp before fs leaf key value
+    Represents (propagate heap cmp before fs leaf key) next.seps next.kids := by
+  have old : AllocatedRoot cmp before.data before.kids before.seps before.height t
+      before.leafLimit before.branchLimit := by simpa [WellFormed, tree] using valid
+  obtain ⟨lo, hi, route, _⟩ := BTreeArenaFences.selected_bounds laws path old.valid.layout old.fences
+  let carry := BTreeComposition.splitCarry (before.data.leaves.row leaf)
+    (insertSlot cmp before leaf key) (key, before.data.vals.size)
+  have result := writes_represent heap before.seps before.kids _ rep
+    (edits_fit _ _ (.leaf leaf) (.leaf before.leafLimit) carry.separator before.branchLimit route)
+  rw [BTreeArenaRoutes.physical_edits] at result
+  exact result
+
+-- The companion leaf arrays also use flat addresses. The cursor follows
+-- next/prev, and each occupied ID selects an entry in the value arena.
+structure LeafCells (K : Type) where
+  counts : Nat → UInt64
+  keys : Nat → Option K
+  ids : Nat → Option UInt64
+  next : Nat → Option Nat
+  prev : Nat → Option Nat
+
+structure LeafRep (heap : LeafCells K) (arena : LeafArena K) : Prop where
+  counts : ∀ i, heap.counts i = (arena.row i).length.toUInt64
+  keys : ∀ i j, j < (arena.row i).length → j < rowCapacity →
+    heap.keys (rowCapacity * i + j) = ((arena.row i)[j]?).map Prod.fst
+  ids : ∀ i j, j < (arena.row i).length → j < rowCapacity →
+    heap.ids (rowCapacity * i + j) = ((arena.row i)[j]?).map (fun e => e.2.toUInt64)
+  next : heap.next = arena.forward
+  prev : heap.prev = arena.backward
+
+def writeLeaf (heap : LeafCells K) (id : Nat) (entries : List (Pair K)) : LeafCells K :=
+  { heap with
+    counts := fun i => if i = id then entries.length.toUInt64 else heap.counts i
+    keys := copyRow heap.keys rowCapacity id (entries.map Prod.fst)
+    ids := copyRow heap.ids rowCapacity id (entries.map fun e => e.2.toUInt64) }
+
+theorem leaf_write_represents (heap : LeafCells K) (arena : LeafArena K)
+    (id : Nat) (entries : List (Pair K)) (was : LeafRep heap arena)
+    (fit : entries.length ≤ rowCapacity) :
+    LeafRep (writeLeaf heap id entries) (setRow arena id entries) := by
+  refine ⟨?_, ?_, ?_, was.next, was.prev⟩
+  · intro i
+    by_cases h : i = id <;> simp [writeLeaf, setRow, h, was.counts]
+  · intro i j occupied slot
+    change copyRow _ _ _ _ _ = _
+    rw [copy_readback _ _ _ _ (by simpa using fit) i j slot (by
+      intro h; simpa [setRow, h] using occupied)]
+    by_cases h : i = id
+    · simp [setRow, h]
+    · simp [setRow, h] at occupied ⊢
+      exact was.keys _ _ occupied slot
+  · intro i j occupied slot
+    change copyRow _ _ _ _ _ = _
+    rw [copy_readback _ _ _ _ (by simpa using fit) i j slot (by
+      intro h; simpa [setRow, h] using occupied)]
+    by_cases h : i = id
+    · simp [setRow, h]
+    · simp [setRow, h] at occupied ⊢
+      exact was.ids _ _ occupied slot
+
+def linkAfter (heap : LeafCells K) (id fresh : Nat) : LeafCells K :=
+  { heap with
+    next := fun i => if i = id then some fresh else if i = fresh then heap.next id else heap.next i
+    prev := fun i => if i = fresh then some id else if heap.next id = some i then some fresh else heap.prev i }
+
+theorem split_represents (heap : LeafCells K) (arena : LeafArena K)
+    (id fresh : Nat) (left right : List (Pair K)) (was : LeafRep heap arena)
+    (l : left.length ≤ rowCapacity) (r : right.length ≤ rowCapacity) :
+    LeafRep (linkAfter (writeLeaf (writeLeaf heap fresh right) id left) id fresh)
+      (splitLeaf arena id fresh left right) := by
+  have ready := leaf_write_represents _ _ id left (leaf_write_represents _ _ fresh right was r) l
+  exact ⟨ready.counts, ready.keys, ready.ids,
+    by simp [linkAfter, writeLeaf, splitLeaf, was.next],
+    by simp [linkAfter, writeLeaf, splitLeaf, was.next, was.prev]⟩
+
+-- On ordinary returns both flattened parent and leaf writes implement
+-- the same addressed traversal that supplies the public observations.
+inductive Stores (cmp : K → K → Ordering) (before : ArenaState K V) (key : K)
+    (leaves : LeafCells K) (parents : Heap K) : LeafCells K → Heap K → Prop
+  | empty : Stores cmp before key leaves parents
+      (let s := writeLeaf leaves before.leafLimit [(key, 0)]
+      {s with next := fun i => if i = before.leafLimit then none else s.next i
+              prev := fun i => if i = before.leafLimit then none else s.prev i}) parents
+  | replace : Stores cmp before key leaves parents leaves parents
+  | short (leaf : Nat) :
+    Stores cmp before key leaves parents
+      (writeLeaf leaves leaf (BTreeInsertion.splice (before.data.leaves.row leaf)
+        (insertSlot cmp before leaf key) (key, before.data.vals.size))) parents
+  | full (fs : List (KeyFrame K)) (leaf : Nat) : Stores cmp before key leaves parents
+      (let carry := BTreeComposition.splitCarry (before.data.leaves.row leaf)
+         (insertSlot cmp before leaf key) (key, before.data.vals.size)
+       linkAfter (writeLeaf (writeLeaf leaves before.leafLimit carry.right) leaf carry.left)
+        leaf before.leafLimit)
+      (propagate parents cmp before fs leaf key)
+
+theorem normal_stores {cmp : K → K → Ordering} (laws : Laws cmp)
+    {before after : ArenaState K V} {key : K} {value : V} {result : Option V}
+    (leaves : LeafCells K) (parents : Heap K)
+    (valid : WellFormed cmp before) (lrep : LeafRep leaves before.data.leaves)
+    (prep : Represents parents before.seps before.kids)
+    (run : InsertReturn cmp before key value after result) :
+    ∃ ls ps, Stores cmp before key leaves parents ls ps ∧
+      LeafRep ls after.data.leaves ∧ Represents ps after.seps after.kids := by
+  cases run with
+  | empty _ =>
+    have written := leaf_write_represents _ _ before.leafLimit [(key, 0)] lrep (by simp [rowCapacity])
+    refine ⟨_, _, .empty, ⟨written.counts, written.keys, written.ids, ?_, ?_⟩, prep⟩
+    · simp [freshRoot, Appended, emptyLeaf, writeLeaf, lrep.next]
+    · simp [freshRoot, Appended, emptyLeaf, writeLeaf, lrep.prev]
+  | found _ _ => exact ⟨_, _, .replace, lrep, prep⟩
+  | @short t _ _ room =>
+    refine ⟨_, _, .short (pickedLeaf cmp before t key), ?_, prep⟩
+    apply leaf_write_represents _ _ _ _ lrep
+    simp [BTreeInsertion.splice]
+    omega
+  | @full t fs leaf tree _ full path =>
+    have old : AllocatedRoot cmp before.data before.kids before.seps before.height t
+        before.leafLimit before.branchLimit := by simpa [WellFormed, tree] using valid
+    have picked : pickedLeaf cmp before t key = leaf :=
+      (BTreeComposition.path_matches_descent cmp
+        (BTreeArenaPath.selected_descent path old.valid.layout old.valid.physical.1.exactRows)).1
+    rw [picked] at full
+    refine ⟨_, _, .full fs leaf, ?_, cascade_represents laws before parents key value valid prep tree path⟩
+    apply split_represents _ _ _ _ _ _ lrep <;>
+      simp only [BTreeComposition.splitCarry] <;> split <;>
+      simp [BTreeInsertion.splice, full, rowCapacity, splitPivot] <;> omega
+
+theorem execute_insert_stores {cmp : K → K → Ordering} (laws : Laws cmp)
+    (before : ArenaState K V) (key : K) (value : V)
+    (leaves : LeafCells K) (parents : Heap K)
+    (was : WellFormed cmp before) (lrep : LeafRep leaves before.data.leaves)
+    (prep : Represents parents before.seps before.kids) :
+    ∃ after returned ls ps, executeInsert cmp before key value = some (after, returned) ∧
+      Stores cmp before key leaves parents ls ps ∧ LeafRep ls after.data.leaves ∧
+      Represents ps after.seps after.kids ∧ WellFormed cmp after ∧
+      returned = get cmp before key ∧
+      (∀ q, get cmp after q = if cmp key q = .eq then some value else get cmp before q) ∧
+      (∃ observed, CursorEntries after observed) ∧
+      ∀ observed, CursorEntries after observed → BTreeComposition.Ordered cmp observed := by
+  obtain ⟨after, result, ran, run⟩ := execute_insert_return laws before key value was
+  obtain ⟨ls, ps, stores, newLeaves, newParents⟩ := normal_stores laws leaves parents was lrep prep run
+  obtain ⟨other, previous, ready, post⟩ := execute_insert_contract laws before key value was
+  rw [ran] at ready
+  cases ready
+  exact ⟨_, _, _, _, ran, stores, newLeaves, newParents, post⟩
+
+end ParentCells
+
 end Vesper.BTreeArenaContract

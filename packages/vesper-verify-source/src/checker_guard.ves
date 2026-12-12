@@ -1,0 +1,206 @@
+// Conditional checker contracts. Match the guard and its return expression
+// with unchanged bindings. No behavior is assumed for the other result.
+use self::boolean_contract::{Parser, advance, kind, spells, take_word, words};
+use self::declaration_context::{equation, skip_to};
+use @vesper/coma::recipe::{Formula, atom, assume, branch};
+use @vesper/front::kinds::{k_lower, k_r_paren, k_l_paren, k_or, k_eq_eq, k_ne, k_lt, k_dot};
+use @vesper/front::lex::{token_end, trivia_kind};
+use @vesper/front::util::w32;
+
+pub copy struct Claim {
+    from: u64,
+    until: u64,
+    value: u64,
+    stop: u64,
+    alternatives: bool
+}
+
+// The expression must also occur verbatim in the checked ordinary code.
+// Restrict comparisons to immutable observations without jumps or bindings.
+fn expression(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    let mut depth = 0u64;
+    let mut alternatives = false;
+    let begin = p.pos;
+    while kind(in p) != k_r_paren() || depth != 0 {
+        let k = kind(in p);
+        if k == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_paren() {
+            depth = wrapping_sub(depth, 1);
+        } else if k == k_or() && depth == 0 && !alternatives {
+            alternatives = true;
+        } else if k == k_lower() {
+            if spells(in p, in src, in "result")
+                || @vesper-std/bytes::views::starts_with(
+                    in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)],
+                    in "r#".as_bytes()
+                )
+            {
+                return Option::None;
+            }
+        } else if !(depth > 0 && k == @vesper/front::kinds::k_comma())
+            && k != k_eq_eq()
+            && k != k_ne()
+            && k != k_lt()
+            && k != k_dot()
+            && !spells(in p, in src, in "0")
+            && !spells(in p, in src, in "false")
+            && !spells(in p, in src, in "true")
+        {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    if begin == p.pos {
+        return Option::None;
+    }
+    Option::Some(alternatives)
+}
+
+pub fn clause(inout p: Parser, in src: Slice[u8], record: bool) -> Option[Claim] {
+    let begin = p.pos;
+    let alternatives = expression(inout p, in src)?;
+    let end = p.pos;
+    if !words(inout p, in src, in ") ==")
+        || w32(in p.tokens.start, p.pos) != p.last_end
+        || !words(inout p, in src, in "> result")
+    {
+        return Option::None;
+    }
+    if record {
+        if !words(inout p, in src, in "= ~ =") {
+            return Option::None;
+        }
+    } else if !take_word(inout p, in src, in "==") {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let value = p.pos;
+    if expression(inout p, in src)? {
+        return Option::None;
+    }
+    let stop = p.pos;
+    advance(inout p);
+    Option::Some(Claim {
+        from: begin,
+        until: end,
+        value: value,
+        stop: stop,
+        alternatives: alternatives
+    })
+}
+
+fn identical(inout p: Parser, in src: Slice[u8], start: u64, stop: u64) -> bool {
+    for i in start..stop {
+        if !trivia_kind(p.tokens.kind.try_get(i).unwrap_or(@vesper/front::kinds::k_eof())) {
+            let expected = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
+            let actual = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+            if !actual.eq(in expected) {
+                return false;
+            }
+            advance(inout p);
+        }
+    }
+    true
+}
+
+pub fn goal(
+    inout p: Parser,
+    in src: Slice[u8],
+    claim: Claim,
+    inout f: Formula,
+    truth: u64
+) -> Option[u64] {
+    // The optional preceding depth check can only raise Fail. Check its
+    // actual helper in the same closed unit below.
+    if !take_word(inout p, in src, in "if") {
+        return Option::None;
+    }
+    if spells(in p, in src, in "depth") {
+        if !words(inout p, in src, in "depth > c_max_type_depth ( ) { let limit = c_limit (")
+            || !skip_to(inout p, in src, in ")")
+            || !words(inout p, in src, in "; false } else if")
+        {
+            return Option::None;
+        }
+    }
+    if !identical(inout p, in src, claim.from, claim.until)
+        || !take_word(inout p, in src, in "{")
+        || !identical(inout p, in src, claim.value, claim.stop)
+        || !words(inout p, in src, in "} else")
+    {
+        return Option::None;
+    }
+    // Check that this is the entire tail. A following statement could
+    // discard the matched result even on a successful guard.
+    while take_word(inout p, in src, in "if") {
+        if !skip_to(inout p, in src, in "{")
+            || !take_word(inout p, in src, in "{")
+            || !skip_to(inout p, in src, in "}")
+            || !take_word(inout p, in src, in "else")
+        {
+            return Option::None;
+        }
+    }
+    if !take_word(inout p, in src, in "{")
+        || !skip_to(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "}")
+    {
+        return Option::None;
+    }
+    // A matching arm establishes equality by substitution. Check the
+    // implication on each short-circuit edge with an arbitrary other result.
+    let first = atom(inout f)?;
+    let second = if claim.alternatives {
+        atom(inout f)?
+    } else {
+        first
+    };
+    let condition = branch(inout f, first, truth, second)?;
+    let equal = atom(inout f)?;
+    let post = assume(inout f, condition, equal)?;
+    let hit = assume(inout f, equal, post)?;
+    let miss = if claim.alternatives {
+        branch(inout f, second, hit, post)?
+    } else {
+        post
+    };
+    branch(inout f, first, hit, miss)
+}
+
+pub fn context(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64]) -> bool {
+    equation(
+        inout p,
+        in src,
+        in positions,
+        in "c_limit",
+        in "( at : i64 ) -> i64",
+        in "{ let r : Result [ i64 , CheckError ] = Err ( CheckError :: Limit ( at ) ) ; r ? }"
+    )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_token",
+            in "( at : i64 ) -> Tok",
+            in "{ next_sig ( at ) }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_kind",
+            in "( at : i64 ) -> i64",
+            in "{ c_token ( at ) . kind }"
+        )
+        && equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_next",
+            in "( at : i64 ) -> i64",
+            in "{ c_token ( at ) . end }"
+        )
+}

@@ -38,6 +38,104 @@ def tokenRow (cells : Cells) (i : Nat) : ParserEof.Token :=
    (cells (tokenCell i syntax_start_field.toInt.toNat)).toInt,
    (cells (tokenCell i syntax_end_field.toInt.toNat)).toInt⟩
 
+-- Project the lexer onto the three columns that survive grammar writes.
+-- The leaf corresponds to the checked syntax_lex_step transition. Failure
+-- of a write, arithmetic operation or diagnostic has no normal successor.
+structure ScanState where
+  lexer : ParserBuild.Lexer
+  rows : Nat → ParserEof.Token
+
+def storeToken (s : ScanState) (t : ParserEof.Token) : Option ScanState :=
+  if 0 ≤ t.stop ∧ (t.kind = eof_kind.toInt ∨ s.lexer.count < max_tokens.toInt.toNat) then
+    some ⟨ParserBuild.emit s.lexer t eof_kind.toInt,
+      fun i => if i = s.lexer.count then t else s.rows i⟩
+  else none
+
+noncomputable def scanSteps (remaining : Nat → Nat) (scan : Int → Option ParserEof.Token)
+    (recover : Int → Int) : Nat → Nat → ScanState → Option ScanState
+  | 0, _, _ => none
+  | fuel+1, k, s =>
+    if k = 0 ∨ s.lexer.scanState.done_ = true then some s
+    else if k = 1 then
+      let pos := s.lexer.scanState.pos
+      storeToken s ((scan pos).getD ⟨error_kind.toInt, pos, recover pos⟩)
+    else do
+      let mid ← scanSteps remaining scan recover fuel (k / 2) s
+      scanSteps remaining scan recover fuel (remaining k) mid
+
+def matchesRows (row : Nat → ParserEof.Token) (s : ScanState) : Prop :=
+  ∀ i < s.lexer.count, row i = s.rows i
+
+-- Trace reconstruction runs backwards across each split. The second
+-- subtree preserves every previously emitted row, so its input supplies
+-- the row correspondence needed for the first subtree.
+theorem scanner_trace {row scan recover fuel k s t}
+    (run : scanSteps ParserSource.remaining scan recover fuel k s = some t)
+    (written : matchesRows row t) :
+    ParserBuild.Lex row max_tokens.toInt.toNat scan (fun i j => recover i = j)
+      eof_kind.toInt error_kind.toInt k s.lexer t.lexer ∧ matchesRows row s := by
+  induction fuel generalizing k s t with
+  | zero => simp [scanSteps] at run
+  | succ fuel ih =>
+    rw [scanSteps] at run
+    split at run
+    · rename_i idle
+      cases run
+      exact ⟨.idle idle, written⟩
+    rename_i active
+    have live : s.lexer.scanState.done_ = false := Bool.eq_false_iff.mpr (fun h => active (.inr h))
+    split at run
+    · rename_i one
+      subst k
+      let pos := s.lexer.scanState.pos
+      let tok := (scan pos).getD ⟨error_kind.toInt, pos, recover pos⟩
+      change storeToken s tok = some t at run
+      unfold storeToken at run
+      split at run
+      · rename_i valid
+        cases run
+        have record : row s.lexer.count = tok := by
+          simpa using written s.lexer.count (Nat.lt_succ_self _)
+        refine ⟨?_, fun i inside => ?_⟩
+        · cases read : scan pos with
+          | some token =>
+            have value : tok = token := by simp [tok, read]
+            rw [← record]
+            exact .token live (by rw [record, value]; exact read) (record.symm ▸ valid.1)
+              (record.symm ▸ valid.2)
+          | none =>
+            have value : tok = ⟨error_kind.toInt, pos, recover pos⟩ := by simp [tok, read]
+            have ne : tok.kind ≠ eof_kind.toInt := by
+              rw [value]
+              exact (by decide : error_kind.toInt ≠ eof_kind.toInt)
+            rw [← record]
+            exact ParserBuild.Lex.recovered (recover := fun i j => recover i = j) live read
+              (finish := recover pos) rfl (record.trans value)
+              (by simpa [value] using valid.1) (valid.2.resolve_left ne)
+        · simpa [Nat.ne_of_lt inside] using written i (Nat.lt_succ_of_lt inside)
+      · contradiction
+    rename_i many
+    cases first : scanSteps ParserSource.remaining scan recover fuel (k / 2) s with
+    | none => simp [first] at run
+    | some mid =>
+      simp only [first] at run
+      have nonzero : k ≠ 0 := fun h => active (.inl h)
+      obtain ⟨right, middle⟩ := ih run written
+      obtain ⟨left, before⟩ := ih first middle
+      exact ⟨.split (by omega) live left right, before⟩
+
+-- A three-leaf scan ending at byte two loses its EOF when the second
+-- subtree is given floor(k / 2) instead of the remaining budget.
+theorem scanner_split_counterexample :
+    let scan := fun i : Int =>
+      some (if i = 2 then ParserEof.Token.mk eof_kind.toInt i i
+        else ParserEof.Token.mk whitespace_kind.toInt i (i + 1))
+    let start : ScanState := ⟨ParserBuild.initial, fun _ => ⟨0, 0, 0⟩⟩
+    let done_ := fun split =>
+      (scanSteps split scan id 3 3 start).map (fun s => s.lexer.scanState.done_)
+    done_ ParserSource.remaining = some true ∧ done_ ParserSource.shortRemaining = some false := by
+  decide
+
 -- The lexer count and grammar owner/stack projections refer to the concrete
 -- cells at the return of parse_items. The conclusion observes those cells
 -- after running the extracted syntax_attach and syntax_close.
@@ -64,6 +162,7 @@ theorem parse_build_poststate (cells output : Cells) (length : Int64) {scan reco
     (success : ParserBuild.returnValue machine.memory.diagnostics code scale offset digest ≥ 0)
     (returned : finish cursor.first (lex.count-1-cursor.first) cells length = some ((), output)) :
     0 < (output syntax_token_count_cell).toInt ∧
+    (output syntax_token_count_cell).toInt.toNat ≤ syntax_token_budget.toInt.toNat ∧
     let endIndex := (output syntax_token_count_cell).toInt.toNat - 1
     (tokenRow output endIndex).kind = eof ∧ (tokenRow output endIndex).start = length.toInt ∧
     ∀ i < endIndex, trivia (tokenRow output i).kind = false → 1 < (output (ownerCell i)).toInt := by
@@ -94,7 +193,7 @@ theorem parse_build_poststate (cells output : Cells) (length : Int64) {scan reco
       data syntax_end_field.toInt.toNat (by decide) (by decide)]
   rw [header, countHeader]
   simp only [Int.toNat_natCast]
-  refine ⟨by exact_mod_cast nonempty, ?_⟩
+  refine ⟨by exact_mod_cast nonempty, capacity, ?_⟩
   have lastIn : lex.count-1 < lex.count := by omega
   rw [tokenFrame _ lastIn]
   refine ⟨lastKind, lastStart, ?_⟩
@@ -113,5 +212,62 @@ theorem parse_build_poststate (cells output : Cells) (length : Int64) {scan reco
   rw [physical, ownerColumn i inTable]
   simp [earlier] at claimed
   exact_mod_cast claimed
+
+def sourceTrivia (kind : Int) : Bool := is_trivia (Int64.ofInt kind)
+
+-- Use the actual diagnostic branch and read back all three postconditions
+-- through syntax_cell and syntax_tok. Scanner and grammar runs are related
+-- to projections of the same handler state at the return of parse_items.
+theorem parse_build_contract (cells output : Cells) (length result : Int64)
+    {scan recover scanFuel prior lex}
+    (sourceEnd : scan length.toInt = some ⟨eof_kind.toInt, length.toInt, length.toInt⟩)
+    (bounds : ∀ i t, scan i = some t → 0 ≤ i → i ≤ length.toInt →
+      t.stop ≤ length.toInt ∧ (t.kind = eof_kind.toInt → t.start = length.toInt))
+    (recovery : ∀ i, i < length.toInt → recover i ≤ length.toInt)
+    (validEnd : 0 ≤ length)
+    (scanned : scanSteps ParserSource.remaining scan recover scanFuel syntax_token_budget.toInt.toNat
+      ⟨ParserBuild.initial, prior⟩ = some lex)
+    (written : matchesRows (tokenRow cells) lex)
+    (countHeader : (cells syntax_token_count_cell).toInt = lex.lexer.count)
+    {owners diagnostics first machine cursor}
+    (sig : ParserOwnership.Significant (fun i => sourceTrivia ((tokenRow cells i).kind)) 0 first)
+    (calls : Calls (fun i => sourceTrivia ((tokenRow cells i).kind))
+      (ParserBuild.isEof (tokenRow cells) eof_kind.toInt))
+    {fuel returnedPos}
+    (grammar : loop ParserSource.items (ParserBuild.isEof (tokenRow cells) eof_kind.toInt) calls.call fuel
+      ⟨⟨⟨owners, diagnostics⟩, [⟨0, first⟩], [1], 1⟩, ⟨0, first⟩, 0⟩ = some ⟨machine, cursor, returnedPos⟩)
+    (stackHeader : (cells syntax_open_node_cell).toInt = (machine.stack.headD 0 : Nat))
+    (rootParent : cells (syntax_node_base + syntax_parent_field) = 0)
+    (ownerColumn : ∀ i < lex.lexer.count, (cells (ownerCell i)).toInt = (machine.memory.owner i : Nat))
+    (returned : finish cursor.first (lex.lexer.count-1-cursor.first) cells length = some ((), output))
+    (diagHeader : (output syntax_diag_count_cell).toInt = (machine.memory.diagnostics : Nat))
+    (validCode : 0 ≤ output syntax_legacy_code_cell)
+    (validOffset : 0 ≤ output (syntax_diag_base + syntax_diag_start_field))
+    (diagnostic : 0 < output syntax_diag_count_cell → encodeDiagnostic
+      (output syntax_legacy_code_cell) (output (syntax_diag_base + syntax_diag_start_field)) = some result) :
+    0 ≤ result → observedContract output length := by
+  intro ok
+  have clean : ¬ machine.memory.diagnostics > 0 := by
+    intro issues
+    have encoded := diagnostic (Int64.lt_iff_toInt_lt.mpr (by
+      rw [diagHeader]
+      change 0 < (machine.memory.diagnostics : Int)
+      omega))
+    exact Int64.not_lt.mpr ok (recovery_is_negative _ _ _ validCode validOffset encoded)
+  have success : ParserBuild.returnValue machine.memory.diagnostics
+      (output syntax_legacy_code_cell).toInt.toNat result_code_scale.toInt.toNat
+      (output (syntax_diag_base + syntax_diag_start_field)).toInt.toNat result.toInt ≥ 0 := by
+    rw [ParserBuild.returnValue, ite_eq_right clean]
+    exact Int64.le_iff_toInt_le.mp ok
+  have lexed := (scanner_trace scanned written).1
+  obtain ⟨positive, capacity, kind, start, owners⟩ := parse_build_poststate
+    (recover := fun i j => recover i = j) cells output length
+    sourceEnd bounds (fun i j eq hi => eq ▸ recovery i hi) (by decide) validEnd lexed countHeader sourceTrivia (by decide)
+    sig calls grammar stackHeader rootParent ownerColumn success returned
+  apply observe_rows output length positive capacity
+  refine ⟨Int64.toInt_inj.mp kind, Int64.toInt_inj.mp start, ?_⟩
+  intro i hi significant
+  apply owners i hi
+  simpa only [sourceTrivia, tokenRow, storedToken, Int64.ofInt_toInt] using significant
 
 end ParserAttachment

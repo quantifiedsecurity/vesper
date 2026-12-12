@@ -49,7 +49,8 @@ private def binary (op : String) (left right : Term) : Term :=
 
 -- The goal is in an elaborated, fixed-type signature. Reject implicit
 -- instances other than the ordinary Int ones at every overloaded operation.
-private partial def term (names : Names) (value : Expr) : MetaM Translation := do
+private def translateLayer (names : Names) (recur : Expr → MetaM Translation)
+    (value : Expr) : MetaM Translation := do
   let e := value.consumeMData
   if let .fvar id := e then
     return (names.lookup id).elim (.error "untranslated proof or variable") (Except.ok ∘ atom)
@@ -57,7 +58,7 @@ private partial def term (names : Names) (value : Expr) : MetaM Translation := d
   if e.isConstOf ``False then return .ok (atom "false")
   if let .forallE _ a b _ := e then
     if b.hasLooseBVars || !(← isProp a) then return .error "dependent or higher-order quantifier"
-    return binary "==>" <$> (← term names a) <*> (← term names b)
+    return binary "==>" <$> (← recur a) <*> (← recur b)
   let name := e.getAppFn.constName?.getD .anonymous
   let args := e.getAppArgs
   let int := mkConst ``Int
@@ -67,11 +68,11 @@ private partial def term (names : Names) (value : Expr) : MetaM Translation := d
     if !(← isDefEq e expected) then return .error "nonstandard integer literal"
     return .ok (atom (toString n))
   if name == ``Not && args.size == 1 then
-    return unary "!" <$> (← term names args[0]!)
+    return unary "!" <$> (← recur args[0]!)
   if name == ``Neg.neg && args.size == 3 && args[0]! == int then
     let expected ← mkAppM ``Neg.neg #[args[2]!]
     if !(← isDefEq expected e) then return .error "nonstandard negation"
-    return unary "-" <$> (← term names args[2]!)
+    return unary "-" <$> (← recur args[2]!)
   let ops := [(``And, "&&"), (``Or, "||"), (``Eq, "=="), (``Ne, "!="), (``LT.lt, "<"),
               (``LE.le, "<="), (``GT.gt, ">"), (``GE.ge, ">="), (``HAdd.hAdd, "+"), (``HSub.hSub, "-")]
   let some op := ops.lookup name | return .error s!"unsupported constant {name}"
@@ -91,7 +92,12 @@ private partial def term (names : Names) (value : Expr) : MetaM Translation := d
   else
     unless (← isDefEq (← inferType a) int) && (← isDefEq (← inferType b) int) do
       return .error s!"non-Int operand of {name}"
-  return binary op <$> (← term names a) <*> (← term names b)
+  return binary op <$> (← recur a) <*> (← recur b)
+
+private def term (names : Names) (value : Expr) : MetaM Translation :=
+  Nat.rec (motive := fun _ => Expr → MetaM Translation)
+    (fun _ => pure (.error "expression exceeds its structural traversal bound"))
+    (fun _ recur => translateLayer names recur) value.sizeWithoutSharing value
 
 private def exportType (name : String) (ty : Expr) : MetaM Json := do
   forallTelescope ty fun xs goal => do

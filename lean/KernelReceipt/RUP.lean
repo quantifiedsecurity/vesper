@@ -27,6 +27,69 @@ private def scan (assigned : List Lit) (c : Clause) : Hint :=
   | [] => .conflict
   | x :: rest => if rest.all (· == x) then .unit x else .reject
 
+/-- State of the single-pass loop in check_rup_validated. A pending
+conflict means no unit has yet been found. Rejection ends the scan. -/
+private noncomputable def visit (allowed : Bool → Bool → Bool → Bool) (assigned : List Lit)
+    (pending : Hint) (l : Lit) : Hint :=
+  let satisfied := assigned.contains l
+  let falsified := !satisfied && assigned.contains (opposite l)
+  let competing := match pending with
+    | .unit old => old != l
+    | _ => false
+  match pending with
+  | .reject => .reject
+  | _ =>
+    if allowed satisfied falsified competing then
+      if falsified then pending else .unit l
+    else .reject
+
+private noncomputable def remaining (assigned : List Lit) (pending : Hint) (c : Clause) : Hint :=
+  match pending with
+  | .reject => .reject
+  | .conflict => scan assigned c
+  | .unit old =>
+    if c.any assigned.contains then .reject else
+      if (c.filter (fun l => !assigned.contains (opposite l))).all (· == old)
+      then .unit old else .reject
+
+private theorem visit_spec (allowed : Bool → Bool → Bool → Bool)
+    (spec : ∀ s f c, allowed s f c = (!s && (f || !c))) (assigned : List Lit)
+    (pending : Hint) (l : Lit) (tail : Clause) :
+    remaining assigned (visit allowed assigned pending l) tail =
+      remaining assigned pending (l :: tail) := by
+  cases pending with
+  | reject => rfl
+  | conflict =>
+    cases hs : assigned.contains l <;> cases hf : assigned.contains (opposite l) <;>
+      simp only [visit, spec, hs, hf, remaining, scan, List.any_cons, List.filter_cons,
+        Bool.false_or, Bool.true_or, Bool.not_false, Bool.not_true, Bool.true_and, Bool.false_and,
+        ite_true, Bool.false_eq_true, ite_false]
+  | unit old =>
+    by_cases eq : old = l
+    · subst old
+      cases hs : assigned.contains l <;> cases hf : assigned.contains (opposite l) <;>
+        simp only [visit, spec, hs, hf, remaining, List.any_cons, List.filter_cons,
+          Bool.false_or, Bool.true_or, Bool.not_false, Bool.not_true, Bool.true_and, Bool.false_and,
+          ite_true, Bool.false_eq_true, ite_false, bne_self_eq_false, List.all_cons, beq_self_eq_true]
+    · cases hs : assigned.contains l <;> cases hf : assigned.contains (opposite l) <;>
+        simp only [visit, spec, hs, hf, remaining, List.any_cons, List.filter_cons, Bool.false_or] <;>
+        simp [eq, Ne.symm eq]
+
+/-- For every assignment and occurrence order, including repeated units,
+the streaming loop agrees with the independent filter-based rule. -/
+theorem scan_eq_fold (allowed : Bool → Bool → Bool → Bool)
+    (spec : ∀ s f c, allowed s f c = (!s && (f || !c))) (assigned : List Lit)
+    (c : Clause) :
+    c.foldl (visit allowed assigned) .conflict = scan assigned c := by
+  suffices ∀ pending, c.foldl (visit allowed assigned) pending = remaining assigned pending c from
+    this .conflict
+  induction c with
+  | nil => intro pending; cases pending <;> rfl
+  | cons l tail ih =>
+    intro pending
+    rw [List.foldl_cons, ih, visit_spec allowed spec]
+
+
 private def consistent (a : Nat → Bool) : Hint → Prop
   | .reject => True
   | .conflict => False
@@ -139,5 +202,103 @@ theorem replay_sound {db : Array Clause} {actions : List IntAction}
       rcases Array.mem_push.mp mem with old | rfl
       · exact model _ old
       · exact checkClause_sound step a model
+
+private noncomputable def assumeOpposite (state : Option (List Lit)) (l : Lit) : Option (List Lit) :=
+  match state with
+  | none => none
+  | some assigned =>
+    if assigned.contains l then none
+    else if assigned.contains (opposite l) then some assigned
+    else some (assigned ++ [opposite l])
+
+private theorem seed_respects {a : Nat → Bool} {c : Clause} {assigned : List Lit}
+    (no : ¬holds a c) (formed : c.foldl assumeOpposite (some []) = some assigned) :
+    respects a assigned := by
+  let invariant := fun state : Option (List Lit) => ∀ ls, state = some ls → respects a ls
+  have inv : invariant (c.foldl assumeOpposite (some [])) := by
+    apply List.foldlRecOn (motive := invariant)
+    · rintro ls h
+      obtain rfl := Option.some.inj h
+      simp [respects]
+    · intro state ih l mem ls next
+      cases state with
+      | none => contradiction
+      | some old =>
+        have valid := ih old rfl
+        simp only [assumeOpposite] at next
+        split at next <;> try contradiction
+        split at next
+        · obtain rfl := Option.some.inj next
+          exact valid
+        · obtain rfl := Option.some.inj next
+          intro m hm
+          rcases List.mem_append.mp hm with before | last
+          · exact valid _ before
+          obtain rfl := List.mem_singleton.mp last
+          have ne : a l.1 ≠ l.2 := fun eq => no ⟨l, mem, eq⟩
+          simp only [opposite]
+          exact Bool.eq_not.mpr ne
+  exact inv assigned formed
+
+-- Vesper uses zero-based dense slots from the live-ID lookup, and pushes
+-- propagated units at the end of the assignment.
+private noncomputable def runHints (allowed : Bool → Bool → Bool → Bool)
+    (db : Array Clause) (assigned : List Lit) : List Nat → Bool
+  | [] => false
+  | slot :: rest =>
+    match db[slot]? with
+    | none => false
+    | some c =>
+      match c.foldl (visit allowed assigned) .conflict with
+      | .reject => false
+      | .conflict => rest.isEmpty
+      | .unit l => runHints allowed db (assigned ++ [l]) rest
+
+private theorem runHints_no_model {allowed : Bool → Bool → Bool → Bool}
+    (spec : ∀ s f c, allowed s f c = (!s && (f || !c))) {db : Array Clause} {a : Nat → Bool}
+    (model : ∀ d ∈ db, holds a d) {assigned : List Lit} (ok : respects a assigned)
+    (slots : List Nat) : runHints allowed db assigned slots = false := by
+  induction slots generalizing assigned with
+  | nil => rfl
+  | cons slot tail ih =>
+    unfold runHints
+    split
+    · rfl
+    next c found =>
+      rw [scan_eq_fold allowed spec]
+      have valid := scan_consistent ok (model c (Array.mem_of_getElem? found))
+      split
+      · rfl
+      next h => rw [h] at valid; exact False.elim valid
+      next l h =>
+        rw [h] at valid
+        apply ih
+        intro x hx
+        rcases List.mem_append.mp hx with old | last
+        · exact ok x old
+        · obtain rfl := List.mem_singleton.mp last
+          exact valid
+
+/-- Literal and slot inputs have been decoded. The remaining loops follow
+the Vesper checker, including assignment deduplication and conflict order. -/
+noncomputable def sourceCheck (allowed : Bool → Bool → Bool → Bool)
+    (db : Array Clause) (candidate : Clause) (slots : List Nat) : Bool :=
+  match candidate.foldl assumeOpposite (some []) with
+  | none => false
+  | some assigned => runHints allowed db assigned slots
+
+theorem sourceCheck_sound {allowed : Bool → Bool → Bool → Bool}
+    (spec : ∀ s f c, allowed s f c = (!s && (f || !c)))
+    {db : Array Clause} {candidate : Clause} {slots : List Nat}
+    (ok : sourceCheck allowed db candidate slots = true)
+    (a : Nat → Bool) (model : ∀ d ∈ db, holds a d) : holds a candidate := by
+  apply Classical.byContradiction
+  intro no
+  unfold sourceCheck at ok
+  split at ok <;> try contradiction
+  rename_i assigned seed
+  rw [runHints_no_model spec model (seed_respects no seed)] at ok
+  contradiction
+
 
 end Vesper.Kernel.RUP

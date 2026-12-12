@@ -298,148 +298,262 @@ theorem FOp.code_lt (op : FOp) : op.code.1 < 128 ∧ op.code.2 < 8 := by cases o
 theorem IOp.code_lt (op : IOp) : op.code < 8 := by cases op <;> decide
 theorem BOp.code_lt (op : BOp) : op.code < 8 := by cases op <;> decide
 
+private theorem decode_r_fields (w : Nat) (op : ROp) (rd rs1 rs2 : Nat)
+    (ho : opcode w = 0x33) (hr : rdF w = rd) (h3 : funct3 w = op.code.2)
+    (hs1 : rs1F w = rs1) (hs2 : rs2F w = rs2) (h7 : funct7 w = op.code.1) :
+    decode w = some (.r op rd rs1 rs2) := by
+  rw [decode, ho, hr, h3, hs1, hs2, h7]
+  cases op <;> rfl
+
+private theorem decode_encode_r (h : (Inst.r op rd rs1 rs2).Wf) :
+    encode (Inst.r op rd rs1 rs2) < 2 ^ 32 ∧ decode (encode (Inst.r op rd rs1 rs2)) = some (Inst.r op rd rs1 rs2) := by
+  obtain ⟨hd, h1, h2⟩ := h
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R op.code_lt.1 h2 h1 op.code_lt.2 hd (by decide : 0x33 < 128)
+  exact ⟨lt, decode_r_fields _ op rd rs1 rs2 ho hr h3 hs1 hs2 h7⟩
+
+private theorem decode_fp_fields (w : Nat) (op : FOp) (rd rs1 rs2 : Nat)
+    (ho : opcode w = 0x53) (hr : rdF w = rd) (h3 : funct3 w = op.code.2)
+    (hs1 : rs1F w = rs1) (hs2 : rs2F w = rs2) (h7 : funct7 w = op.code.1) :
+    decode w = some (.fp op rd rs1 rs2) := by
+  rw [decode, ho, hr, h3, hs1, hs2, h7]
+  cases op <;> rfl
+
+private theorem decode_encode_fp (h : (Inst.fp op rd rs1 rs2).Wf) :
+    encode (Inst.fp op rd rs1 rs2) < 2 ^ 32 ∧ decode (encode (Inst.fp op rd rs1 rs2)) = some (Inst.fp op rd rs1 rs2) := by
+  obtain ⟨hd, h1, h2⟩ := h
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R op.code_lt.1 h2 h1 op.code_lt.2 hd (by decide : 0x53 < 128)
+  exact ⟨lt, decode_fp_fields _ op rd rs1 rs2 ho hr h3 hs1 hs2 h7⟩
+
+private theorem decode_encode_fmvDX (h : (Inst.fmvDX rd rs1).Wf) :
+    encode (Inst.fmvDX rd rs1) < 2 ^ 32 ∧ decode (encode (Inst.fmvDX rd rs1)) = some (Inst.fmvDX rd rs1) := by
+  obtain ⟨hd, h1⟩ := h
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (by decide : 0x79 < 128) (by decide : 0 < 32) h1 (by decide : 0 < 8) hd
+      (by decide : 0x53 < 128)
+  refine ⟨lt, ?_⟩
+  rw [encode, decode, ho, hr, h3, hs1, hs2, h7]
+  rfl
+
+private theorem decode_encode_fmvXD (h : (Inst.fmvXD rd rs1).Wf) :
+    encode (Inst.fmvXD rd rs1) < 2 ^ 32 ∧ decode (encode (Inst.fmvXD rd rs1)) = some (Inst.fmvXD rd rs1) := by
+  obtain ⟨hd, h1⟩ := h
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (by decide : 0x71 < 128) (by decide : 0 < 32) h1 (by decide : 0 < 8) hd
+      (by decide : 0x53 < 128)
+  refine ⟨lt, ?_⟩
+  rw [encode, decode, ho, hr, h3, hs1, hs2, h7]
+  rfl
+
+private theorem decode_i_fields (w : Nat) (op : IOp) (rd rs1 : Nat) (imm : Int)
+    (ho : opcode w = 0x13) (hr : rdF w = rd) (h3 : funct3 w = op.code)
+    (hs1 : rs1F w = rs1) (hi : immI w = imm) :
+    decode w = some (.i op rd rs1 imm) := by
+  rw [decode, ho, hr, h3, hs1, hi]
+  cases op <;> rfl
+
+private theorem decode_encode_i (h : (Inst.i op rd rs1 imm).Wf) :
+    encode (Inst.i op rd rs1 imm) < 2 ^ 32 ∧ decode (encode (Inst.i op rd rs1 imm)) = some (Inst.i op rd rs1 imm) := by
+  obtain ⟨hd, h1, hi⟩ := h
+  have hb := bits12_lt imm
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (f7 := bits 12 imm / 32) (rs2 := bits 12 imm % 32) (by omega) (by omega) h1
+      op.code_lt hd (by decide : 0x13 < 128)
+  have hx : bits 12 imm / 32 * 32 + bits 12 imm % 32 = bits 12 imm := by omega
+  have immediate : immI (encode (.i op rd rs1 imm)) = imm := by
+    rw [encode, encI, immI_fields, h7, hs2, hx, sext_bits12 imm hi]
+  exact ⟨lt, decode_i_fields _ op rd rs1 imm ho hr h3 hs1 immediate⟩
+
+private theorem decode_slli_fields (w rd rs1 sh : Nat)
+    (ho : opcode w = 0x13) (hr : rdF w = rd) (h3 : funct3 w = 1)
+    (hs1 : rs1F w = rs1) (h6 : funct6 w = 0) (shift : shamt w = sh) :
+    decode w = some (.slli rd rs1 sh) := by
+  rw [decode, ho, hr, h3, hs1, h6, shift]
+  rfl
+
+private theorem decode_encode_slli (h : (Inst.slli rd rs1 sh).Wf) :
+    encode (Inst.slli rd rs1 sh) < 2 ^ 32 ∧ decode (encode (Inst.slli rd rs1 sh)) = some (Inst.slli rd rs1 sh) := by
+  obtain ⟨hd, h1, hs⟩ := h
+  have hb : bits 12 (sh : Int) = sh := by unfold bits; omega
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (f7 := sh / 32) (rs2 := sh % 32) (by omega) (by omega) h1
+      (by decide : 1 < 8) hd (by decide : 0x13 < 128)
+  have h6 := shift_fields (encR (sh / 32) (sh % 32) rs1 1 rd 0x13)
+  rw [h7, hs2] at h6
+  simp only [encode, encI, hb]
+  refine ⟨lt, decode_slli_fields _ rd rs1 sh ho hr h3 hs1 ?_ ?_⟩
+  · rw [h6.1]
+    omega
+  · rw [h6.2]
+    omega
+
+private theorem decode_srai_fields (w rd rs1 sh : Nat)
+    (ho : opcode w = 0x13) (hr : rdF w = rd) (h3 : funct3 w = 5)
+    (hs1 : rs1F w = rs1) (h6 : funct6 w = 16) (shift : shamt w = sh) :
+    decode w = some (.srai rd rs1 sh) := by
+  rw [decode, ho, hr, h3, hs1, h6, shift]
+  rfl
+
+private theorem decode_encode_srai (h : (Inst.srai rd rs1 sh).Wf) :
+    encode (Inst.srai rd rs1 sh) < 2 ^ 32 ∧ decode (encode (Inst.srai rd rs1 sh)) = some (Inst.srai rd rs1 sh) := by
+  obtain ⟨hd, h1, hs⟩ := h
+  have hb : bits 12 (0x400 + (sh : Int)) = 1024 + sh := by unfold bits; omega
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (f7 := (1024 + sh) / 32) (rs2 := (1024 + sh) % 32) (by omega) (by omega) h1
+      (by decide : 5 < 8) hd (by decide : 0x13 < 128)
+  have h6 := shift_fields (encR ((1024 + sh) / 32) ((1024 + sh) % 32) rs1 5 rd 0x13)
+  rw [h7, hs2] at h6
+  simp only [encode, encI, hb]
+  refine ⟨lt, decode_srai_fields _ rd rs1 sh ho hr h3 hs1 ?_ ?_⟩
+  · rw [h6.1]
+    omega
+  · rw [h6.2]
+    omega
+
+private theorem decode_ld_fields (w rd rs1 : Nat) (imm : Int)
+    (ho : opcode w = 0x03) (hr : rdF w = rd) (h3 : funct3 w = 3)
+    (hs1 : rs1F w = rs1) (hi : immI w = imm) :
+    decode w = some (.ld rd rs1 imm) := by
+  rw [decode, ho, hr, h3, hs1, hi]
+  rfl
+
+private theorem decode_encode_ld (h : (Inst.ld rd rs1 imm).Wf) :
+    encode (Inst.ld rd rs1 imm) < 2 ^ 32 ∧ decode (encode (Inst.ld rd rs1 imm)) = some (Inst.ld rd rs1 imm) := by
+  obtain ⟨hd, h1, hi⟩ := h
+  have hb := bits12_lt imm
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (f7 := bits 12 imm / 32) (rs2 := bits 12 imm % 32) (by omega) (by omega) h1
+      (by decide : 3 < 8) hd (by decide : 0x03 < 128)
+  have hx : bits 12 imm / 32 * 32 + bits 12 imm % 32 = bits 12 imm := by omega
+  have immediate : immI (encode (.ld rd rs1 imm)) = imm := by
+    rw [encode, encI, immI_fields, h7, hs2, hx, sext_bits12 imm hi]
+  exact ⟨lt, decode_ld_fields _ rd rs1 imm ho hr h3 hs1 immediate⟩
+
+private theorem decode_jalr_fields (w rd rs1 : Nat) (imm : Int)
+    (ho : opcode w = 0x67) (hr : rdF w = rd) (h3 : funct3 w = 0)
+    (hs1 : rs1F w = rs1) (hi : immI w = imm) :
+    decode w = some (.jalr rd rs1 imm) := by
+  rw [decode, ho, hr, h3, hs1, hi]
+  rfl
+
+private theorem decode_encode_jalr (h : (Inst.jalr rd rs1 imm).Wf) :
+    encode (Inst.jalr rd rs1 imm) < 2 ^ 32 ∧ decode (encode (Inst.jalr rd rs1 imm)) = some (Inst.jalr rd rs1 imm) := by
+  obtain ⟨hd, h1, hi⟩ := h
+  have hb := bits12_lt imm
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (f7 := bits 12 imm / 32) (rs2 := bits 12 imm % 32) (by omega) (by omega) h1
+      (by decide : 0 < 8) hd (by decide : 0x67 < 128)
+  have hx : bits 12 imm / 32 * 32 + bits 12 imm % 32 = bits 12 imm := by omega
+  have immediate : immI (encode (.jalr rd rs1 imm)) = imm := by
+    rw [encode, encI, immI_fields, h7, hs2, hx, sext_bits12 imm hi]
+  exact ⟨lt, decode_jalr_fields _ rd rs1 imm ho hr h3 hs1 immediate⟩
+
+private theorem decode_sd_fields (w rs2 rs1 : Nat) (imm : Int)
+    (ho : opcode w = 0x23) (h3 : funct3 w = 3)
+    (hs1 : rs1F w = rs1) (hs2 : rs2F w = rs2) (hi : immS w = imm) :
+    decode w = some (.sd rs2 rs1 imm) := by
+  rw [decode, ho, h3, hs1, hs2, hi]
+  rfl
+
+private theorem decode_encode_sd (h : (Inst.sd rs2 rs1 imm).Wf) :
+    encode (Inst.sd rs2 rs1 imm) < 2 ^ 32 ∧ decode (encode (Inst.sd rs2 rs1 imm)) = some (Inst.sd rs2 rs1 imm) := by
+  obtain ⟨h2, h1, hi⟩ := h
+  have hb := bits12_lt imm
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (f7 := bits 12 imm / 32) (rd := bits 12 imm % 32) (by omega) h2 h1
+      (by decide : 3 < 8) (by omega) (by decide : 0x23 < 128)
+  have hx : bits 12 imm / 32 * 32 + bits 12 imm % 32 = bits 12 imm := by omega
+  have immediate : immS (encode (.sd rs2 rs1 imm)) = imm := by
+    rw [encode, encS, immS, hr, h7, hx, sext_bits12 imm hi]
+  exact ⟨lt, decode_sd_fields _ rs2 rs1 imm ho h3 hs1 hs2 immediate⟩
+
+private theorem decode_branch_fields (w : Nat) (op : BOp) (rs1 rs2 : Nat) (off : Int)
+    (ho : opcode w = 0x63) (h3 : funct3 w = op.code)
+    (hs1 : rs1F w = rs1) (hs2 : rs2F w = rs2) (hi : immB w = off) :
+    decode w = some (.branch op rs1 rs2 off) := by
+  rw [decode, ho, h3, hs1, hs2, hi]
+  cases op <;> rfl
+
+private theorem decode_encode_branch (h : (Inst.branch op rs1 rs2 off).Wf) :
+    encode (Inst.branch op rs1 rs2 off) < 2 ^ 32 ∧ decode (encode (Inst.branch op rs1 rs2 off)) = some (Inst.branch op rs1 rs2 off) := by
+  obtain ⟨h1, h2, hoff⟩ := h
+  have hb := bits13_lt off
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (f7 := bits 13 off / 4096 % 2 * 64 + bits 13 off / 32 % 64)
+      (rd := bits 13 off / 2 % 16 * 2 + bits 13 off / 2048 % 2) (by omega) h2 h1
+      op.code_lt (by omega) (by decide : 0x63 < 128)
+  have hx := sext_bits13 off hoff
+  have immediate : immB (encode (.branch op rs1 rs2 off)) = off := by
+    rw [encode, encB, immB_fields, h7, hr, hx]
+  exact ⟨lt, decode_branch_fields _ op rs1 rs2 off ho h3 hs1 hs2 immediate⟩
+
+private theorem decode_jal_fields (w rd : Nat) (off : Int)
+    (ho : opcode w = 0x6f) (hr : rdF w = rd) (hi : immJ w = off) :
+    decode w = some (.jal rd off) := by
+  rw [decode, ho, hr, hi]
+  rfl
+
+private theorem decode_encode_jal (h : (Inst.jal rd off).Wf) :
+    encode (Inst.jal rd off) < 2 ^ 32 ∧ decode (encode (Inst.jal rd off)) = some (Inst.jal rd off) := by
+  obtain ⟨hd, hoff⟩ := h
+  have hb := bits21_lt off
+  obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
+    fields_R (f7 := bits 21 off / 2 ^ 20 % 2 * 64 + bits 21 off / 32 % 64)
+      (rs2 := bits 21 off / 2 % 16 * 2 + bits 21 off / 2048 % 2)
+      (rs1 := bits 21 off / 2 ^ 15 % 32) (f3 := bits 21 off / 4096 % 8)
+      (by omega) (by omega) (by omega) (by omega) hd (by decide : 0x6f < 128)
+  have hx := sext_bits21 off hoff
+  have immediate : immJ (encode (.jal rd off)) = off := by
+    rw [encode, encJ, immJ_fields, h7, hs1, h3, hs2, hx]
+  exact ⟨lt, decode_jal_fields _ rd off ho hr immediate⟩
+
+private theorem decode_auipc_fields (w rd : Nat) (imm : Int)
+    (ho : opcode w = 0x17) (hr : rdF w = rd) (hi : immU w = imm) :
+    decode w = some (.auipc rd imm) := by
+  rw [decode, ho, hr, hi]
+  rfl
+
+private theorem decode_encode_auipc (h : (Inst.auipc rd imm).Wf) :
+    encode (Inst.auipc rd imm) < 2 ^ 32 ∧ decode (encode (Inst.auipc rd imm)) = some (Inst.auipc rd imm) := by
+  obtain ⟨hd, hlo, hhi⟩ := h
+  have hb : bits 20 imm < 2 ^ 20 := by unfold bits; omega
+  have hv : ((bits 20 imm : Nat) : Int) = imm % 1048576 := by unfold bits; omega
+  have lt : encode (.auipc rd imm) < 2 ^ 32 := by simp only [encode]; omega
+  have ho : opcode (encode (.auipc rd imm)) = 0x17 := by
+    simp only [encode, opcode, Nat.reducePow]; omega
+  have hr : rdF (encode (.auipc rd imm)) = rd := by
+    simp only [encode, rdF, Nat.reducePow]; omega
+  have hu : immU (encode (.auipc rd imm)) = imm := by
+    have e : (bits 20 imm * 2 ^ 12 + rd * 2 ^ 7 + 0x17) / 2 ^ 12 % 2 ^ 20 = bits 20 imm := by
+      simp only [Nat.reducePow] at *; omega
+    simp only [immU, encode, e]
+    unfold sext; simp only [Nat.reducePow] at *; split <;> omega
+  exact ⟨lt, decode_auipc_fields _ rd imm ho hr hu⟩
+
+private theorem decode_encode_ecall (_ : Inst.ecall.Wf) :
+    encode Inst.ecall < 2 ^ 32 ∧ decode (encode Inst.ecall) = some Inst.ecall := by
+  exact ⟨by decide, rfl⟩
+
 /-- Every well-formed instruction encodes to a 32-bit word that the
 specification decodes back to the same instruction. -/
 theorem decode_encode (i : Inst) (h : i.Wf) :
     encode i < 2 ^ 32 ∧ decode (encode i) = some i := by
   cases i with
-  | r op rd rs1 rs2 =>
-    obtain ⟨hd, h1, h2⟩ := h
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R op.code_lt.1 h2 h1 op.code_lt.2 hd (by decide : 0x33 < 128)
-    refine ⟨lt, ?_⟩
-    rw [encode, decode, ho, hr, h3, hs1, hs2, h7]
-    cases op <;> rfl
-  | fp op rd rs1 rs2 =>
-    obtain ⟨hd, h1, h2⟩ := h
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R op.code_lt.1 h2 h1 op.code_lt.2 hd (by decide : 0x53 < 128)
-    refine ⟨lt, ?_⟩
-    rw [encode, decode, ho, hr, h3, hs1, hs2, h7]
-    cases op <;> rfl
-  | fmvDX rd rs1 =>
-    obtain ⟨hd, h1⟩ := h
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (by decide : 0x79 < 128) (by decide : 0 < 32) h1 (by decide : 0 < 8) hd
-        (by decide : 0x53 < 128)
-    refine ⟨lt, ?_⟩
-    rw [encode, decode, ho, hr, h3, hs1, hs2, h7]
-    rfl
-  | fmvXD rd rs1 =>
-    obtain ⟨hd, h1⟩ := h
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (by decide : 0x71 < 128) (by decide : 0 < 32) h1 (by decide : 0 < 8) hd
-        (by decide : 0x53 < 128)
-    refine ⟨lt, ?_⟩
-    rw [encode, decode, ho, hr, h3, hs1, hs2, h7]
-    rfl
-  | i op rd rs1 imm =>
-    obtain ⟨hd, h1, hi⟩ := h
-    have hb := bits12_lt imm
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (f7 := bits 12 imm / 32) (rs2 := bits 12 imm % 32) (by omega) (by omega) h1
-        op.code_lt hd (by decide : 0x13 < 128)
-    have hx : bits 12 imm / 32 * 32 + bits 12 imm % 32 = bits 12 imm := by omega
-    refine ⟨lt, ?_⟩
-    rw [encode, encI, decode, ho, hr, h3, hs1, immI_fields, h7, hs2, hx, sext_bits12 imm hi]
-    cases op <;> rfl
-  | slli rd rs1 sh =>
-    obtain ⟨hd, h1, hs⟩ := h
-    have hb : bits 12 (sh : Int) = sh := by unfold bits; omega
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (f7 := sh / 32) (rs2 := sh % 32) (by omega) (by omega) h1
-        (by decide : 1 < 8) hd (by decide : 0x13 < 128)
-    have h6 := shift_fields (encR (sh / 32) (sh % 32) rs1 1 rd 0x13)
-    rw [h7, hs2] at h6
-    simp only [encode, encI, hb]
-    refine ⟨lt, ?_⟩
-    rw [decode, ho, hr, h3, hs1, h6.1, h6.2, show sh / 32 / 2 = 0 by omega,
-      show sh / 32 % 2 * 32 + sh % 32 = sh by omega]
-    rfl
-  | srai rd rs1 sh =>
-    obtain ⟨hd, h1, hs⟩ := h
-    have hb : bits 12 (0x400 + (sh : Int)) = 1024 + sh := by unfold bits; omega
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (f7 := (1024 + sh) / 32) (rs2 := (1024 + sh) % 32) (by omega) (by omega) h1
-        (by decide : 5 < 8) hd (by decide : 0x13 < 128)
-    have h6 := shift_fields (encR ((1024 + sh) / 32) ((1024 + sh) % 32) rs1 5 rd 0x13)
-    rw [h7, hs2] at h6
-    simp only [encode, encI, hb]
-    refine ⟨lt, ?_⟩
-    rw [decode, ho, hr, h3, hs1, h6.1, h6.2, show (1024 + sh) / 32 / 2 = 16 by omega,
-      show (1024 + sh) / 32 % 2 * 32 + (1024 + sh) % 32 = sh by omega]
-    rfl
-  | ld rd rs1 imm =>
-    obtain ⟨hd, h1, hi⟩ := h
-    have hb := bits12_lt imm
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (f7 := bits 12 imm / 32) (rs2 := bits 12 imm % 32) (by omega) (by omega) h1
-        (by decide : 3 < 8) hd (by decide : 0x03 < 128)
-    have hx : bits 12 imm / 32 * 32 + bits 12 imm % 32 = bits 12 imm := by omega
-    refine ⟨lt, ?_⟩
-    rw [encode, encI, decode, ho, hr, h3, hs1, immI_fields, h7, hs2, hx, sext_bits12 imm hi]
-    rfl
-  | jalr rd rs1 imm =>
-    obtain ⟨hd, h1, hi⟩ := h
-    have hb := bits12_lt imm
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (f7 := bits 12 imm / 32) (rs2 := bits 12 imm % 32) (by omega) (by omega) h1
-        (by decide : 0 < 8) hd (by decide : 0x67 < 128)
-    have hx : bits 12 imm / 32 * 32 + bits 12 imm % 32 = bits 12 imm := by omega
-    refine ⟨lt, ?_⟩
-    rw [encode, encI, decode, ho, hr, h3, hs1, immI_fields, h7, hs2, hx, sext_bits12 imm hi]
-    rfl
-  | sd rs2 rs1 imm =>
-    obtain ⟨h2, h1, hi⟩ := h
-    have hb := bits12_lt imm
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (f7 := bits 12 imm / 32) (rd := bits 12 imm % 32) (by omega) h2 h1
-        (by decide : 3 < 8) (by omega) (by decide : 0x23 < 128)
-    have hx : bits 12 imm / 32 * 32 + bits 12 imm % 32 = bits 12 imm := by omega
-    refine ⟨lt, ?_⟩
-    rw [encode, encS, decode, ho, immS, hr, h3, hs1, hs2, h7, hx, sext_bits12 imm hi]
-    rfl
-  | branch op rs1 rs2 off =>
-    obtain ⟨h1, h2, hoff⟩ := h
-    have hb := bits13_lt off
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (f7 := bits 13 off / 4096 % 2 * 64 + bits 13 off / 32 % 64)
-        (rd := bits 13 off / 2 % 16 * 2 + bits 13 off / 2048 % 2) (by omega) h2 h1
-        op.code_lt (by omega) (by decide : 0x63 < 128)
-    have hx := sext_bits13 off hoff
-    refine ⟨lt, ?_⟩
-    rw [encode, encB, decode, ho, immB_fields, h3, hs1, hs2, h7, hr, hx]
-    cases op <;> rfl
-  | jal rd off =>
-    obtain ⟨hd, hoff⟩ := h
-    have hb := bits21_lt off
-    obtain ⟨lt, ho, hr, h3, hs1, hs2, h7⟩ :=
-      fields_R (f7 := bits 21 off / 2 ^ 20 % 2 * 64 + bits 21 off / 32 % 64)
-        (rs2 := bits 21 off / 2 % 16 * 2 + bits 21 off / 2048 % 2)
-        (rs1 := bits 21 off / 2 ^ 15 % 32) (f3 := bits 21 off / 4096 % 8)
-        (by omega) (by omega) (by omega) (by omega) hd (by decide : 0x6f < 128)
-    have hx := sext_bits21 off hoff
-    refine ⟨lt, ?_⟩
-    rw [encode, encJ, decode, ho, immJ_fields, hr, h7, hs1, h3, hs2, hx]
-    rfl
-  | auipc rd imm =>
-    obtain ⟨hd, hlo, hhi⟩ := h
-    have hb : bits 20 imm < 2 ^ 20 := by unfold bits; omega
-    have hv : ((bits 20 imm : Nat) : Int) = imm % 1048576 := by unfold bits; omega
-    have lt : encode (.auipc rd imm) < 2 ^ 32 := by simp only [encode]; omega
-    have ho : opcode (encode (.auipc rd imm)) = 0x17 := by
-      simp only [encode, opcode, Nat.reducePow]; omega
-    have hr : rdF (encode (.auipc rd imm)) = rd := by
-      simp only [encode, rdF, Nat.reducePow]; omega
-    have hu : immU (encode (.auipc rd imm)) = imm := by
-      have e : (bits 20 imm * 2 ^ 12 + rd * 2 ^ 7 + 0x17) / 2 ^ 12 % 2 ^ 20 = bits 20 imm := by
-        simp only [Nat.reducePow] at *; omega
-      simp only [immU, encode, e]
-      unfold sext; simp only [Nat.reducePow] at *; split <;> omega
-    refine ⟨lt, ?_⟩
-    rw [decode, ho, hr, hu]
-    rfl
-  | ecall => exact ⟨by decide, rfl⟩
+  | r op rd rs1 rs2 => exact decode_encode_r h
+  | fp op rd rs1 rs2 => exact decode_encode_fp h
+  | fmvDX rd rs1 => exact decode_encode_fmvDX h
+  | fmvXD rd rs1 => exact decode_encode_fmvXD h
+  | i op rd rs1 imm => exact decode_encode_i h
+  | slli rd rs1 sh => exact decode_encode_slli h
+  | srai rd rs1 sh => exact decode_encode_srai h
+  | ld rd rs1 imm => exact decode_encode_ld h
+  | jalr rd rs1 imm => exact decode_encode_jalr h
+  | sd rs2 rs1 imm => exact decode_encode_sd h
+  | branch op rs1 rs2 off => exact decode_encode_branch h
+  | jal rd off => exact decode_encode_jal h
+  | auipc rd imm => exact decode_encode_auipc h
+  | ecall => exact decode_encode_ecall h
 
 theorem encode_lt (i : Inst) (h : i.Wf) : encode i < 2 ^ 32 := (decode_encode i h).1
 
@@ -630,11 +744,34 @@ def Item.at (k n : Nat) : Item → Inst
   -- Relative to the `auipc` just before.
   | .farLo rd l => .jalr rd rd (loOf (labelOff k n l + 4))
 
-def place (n : Nat) : Nat → List Item → List Inst
-  | _, [] => []
-  | k, it :: rest => it.at k n :: place n (k + 1) rest
+def place (n position : Nat) (items : List Item) : List Inst :=
+  items.foldr (fun item rest position => item.at position n :: rest (position + 1)) (fun _ => []) position
+
+@[simp] theorem place_nil (n position : Nat) : place n position [] = [] := rfl
+
+@[simp] theorem place_cons (n position : Nat) (item : Item) (rest : List Item) :
+    place n position (item :: rest) = item.at position n :: place n (position + 1) rest := rfl
 
 def layout (items : List Item) : List Inst := place items.length 0 items
+
+/-- Resolve the selected far call relative to the address of its `auipc`. -/
+theorem selected_call_at (label : Nat) (pc target : Int)
+    (reachable : -2 ^ 19 ≤ hiOf (target - pc) ∧ hiOf (target - pc) < 2 ^ 19)
+    (aligned : target % 2 = 0) :
+    let hi := hiOf (target - pc)
+    let lo := loOf (target - pc)
+    (select (.call label)).flatMap emit = [.farHi ra label, .farLo ra label] ∧
+    decode (encode (.auipc ra hi)) = some (.auipc ra hi) ∧
+    decode (encode (.jalr ra ra lo)) = some (.jalr ra ra lo) ∧
+    let address := pc + hi * 4096 + lo
+    address - address % 2 = target := by
+  dsimp only
+  refine ⟨rfl, (decode_encode (.auipc ra (hiOf (target - pc))) ⟨by decide, reachable⟩).2,
+    (decode_encode (.jalr ra ra (loOf (target - pc))) ⟨by decide, by decide, ?_⟩).2, ?_⟩
+  · unfold Imm12 loOf hiOf
+    omega
+  · unfold loOf
+    omega
 
 def Item.Ok : Item → Prop
   | .ins i => i.Wf
@@ -653,7 +790,7 @@ theorem place_wf (n : Nat) (hn : n < 2 ^ 18) :
   | nil => intro _ _ _ i hi; cases hi
   | cons it rest ih =>
     intro k hk hok i hi
-    simp only [place, List.mem_cons] at hi
+    simp only [place_cons, List.mem_cons] at hi
     rcases hi with rfl | hi
     · have := hok it (by simp)
       cases it with
@@ -849,5 +986,6 @@ def listing : String :=
 #print axioms Vesper.VerifiedCodegen.Rv64.emit_ok
 #print axioms Vesper.VerifiedCodegen.Rv64.emit_length
 #print axioms Vesper.VerifiedCodegen.Rv64.emit_decodes
+#print axioms Vesper.VerifiedCodegen.Rv64.selected_call_at
 
 end Vesper.VerifiedCodegen.Rv64

@@ -1,0 +1,211 @@
+// Source shapes allowed by the executable integer proposition checker.
+use self::boolean_contract::{Parser, token_spells};
+use @vesper/front::lex::{token_sym, token_end, trivia_kind};
+use @vesper/front::util::w32;
+use @vesper/front::kinds::{
+    k_and, k_arrow, k_bang, k_colon, k_eof, k_eq_eq, k_false, k_fn, k_ge, k_gt, k_int, k_l_brace,
+    k_l_paren, k_le, k_lower, k_lt, k_minus, k_ne, k_or, k_r_brace, k_r_paren, k_true, k_upper,
+    k_wrap_sub, k_slash, k_plus
+};
+
+const RESULT: Str = "result";
+const BOOL_TYPE: Str = "bool";
+const MAX_CLASSIFIER_EXPANSIONS: u64 = 64;
+
+fn kind_at(in p: Parser, at: u64) -> u8 {
+    p.tokens.kind.try_get(at).unwrap_or(k_eof())
+}
+
+fn next(in p: Parser, at: u64) -> u64 {
+    let mut i = wrapping_add(at, 1);
+    while trivia_kind(kind_at(in p, i)) {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+fn spells_at(in p: Parser, at: u64, in src: Slice[u8], in word: Str) -> bool {
+    token_spells(in p.tokens, at, in src, in word)
+}
+
+fn arrow_at(in p: Parser, at: u64) -> bool {
+    kind_at(in p, at) == k_eq_eq() && kind_at(in p, wrapping_add(at, 1)) == k_gt()
+}
+
+fn comparison_kind(k: u8) -> bool {
+    k == k_lt() || k == k_le() || k == k_gt() || k == k_ge() || k == k_eq_eq() || k == k_ne()
+}
+
+fn span(in p: Parser, at: u64) -> (u64, u64) {
+    (w32(in p.tokens.start, at), token_end(in p.tokens, at))
+}
+
+pub copy struct Classifier {
+    pub name: u32,
+    pub parameter: u32,
+    pub first: u64,
+    pub end: u64,
+    pub expansions: u64
+}
+
+// A token an executable classifier's clauses or body may hold: a parameter,
+// result inside a postcondition, a permitted call, a named word constant,
+// an integer or bool literal, a comparison, a connective or a parenthesis.
+pub fn executable_token(
+    in p: Parser,
+    in src: Slice[u8],
+    at: u64,
+    in params: ChunkSeq[u32],
+    post: bool,
+    allow_classifier: bool
+) -> bool {
+    let k = kind_at(in p, at);
+    if k == k_lower() {
+        if post && spells_at(in p, at, in src, in RESULT) {
+            return true;
+        }
+        let symbol = token_sym(in p.tokens, at);
+        for param in params {
+            if param == symbol {
+                return kind_at(in p, next(in p, at)) != k_l_paren();
+            }
+        }
+        let open = next(in p, at);
+        if kind_at(in p, open) != k_l_paren() {
+            return false;
+        }
+        let argument = next(in p, open);
+        return kind_at(in p, argument) == k_r_paren()
+            || (allow_classifier
+                && kind_at(in p, argument) == k_lower()
+                && kind_at(in p, next(in p, argument)) == k_r_paren());
+    }
+    k == k_int()
+        || k == k_upper()
+        || comparison_kind(k)
+        || k == k_and()
+        || k == k_or()
+        || k == k_bang()
+        || k == k_true()
+        || k == k_false()
+        || k == k_l_paren()
+        || k == k_r_paren()
+        || k == k_wrap_sub()
+        || k == k_slash()
+        || (post && (k == k_minus() || k == k_plus()))
+}
+
+// A nested classifier call forwards the current argument to a previously
+// collected classifier. Declaration order makes this call graph acyclic.
+fn call_expansions(
+    in p: Parser,
+    at: u64,
+    formal: u32,
+    in found: ChunkSeq[Classifier]
+) -> Option[u64] {
+    let open = next(in p, at);
+    if kind_at(in p, at) != k_lower() || kind_at(in p, open) != k_l_paren() {
+        return Option::Some(0);
+    }
+    let argument = next(in p, open);
+    if kind_at(in p, argument) == k_r_paren() {
+        return Option::Some(0);
+    }
+    if token_sym(in p.tokens, argument) != formal {
+        return Option::None;
+    }
+    let name = token_sym(in p.tokens, at);
+    for callee in found {
+        if callee.name == name {
+            return Option::Some(callee.expansions);
+        }
+    }
+    Option::None
+}
+
+// A classifier has one same-word parameter and a single Boolean expression.
+// Its body admits that parameter, closed literal helpers and earlier classifiers.
+pub fn classifiers(
+    in p: Parser,
+    in src: Slice[u8],
+    in word: Slice[u8]
+) -> Option[ChunkSeq[Classifier]] {
+    let mut found = ChunkSeq::new[Classifier]();
+    let mut depth = 0u64;
+    for i in 0..p.tokens.kind.len() {
+        let k = kind_at(in p, i);
+        if k == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+        }
+        if depth != 0 || k != k_fn() {
+            continue;
+        }
+        let named = next(in p, i);
+        let open = next(in p, named);
+        let parameter = next(in p, open);
+        let colon = next(in p, parameter);
+        let ty = next(in p, colon);
+        let close = next(in p, ty);
+        let arrow = next(in p, close);
+        let result = next(in p, arrow);
+        let brace = next(in p, result);
+        let (from, to) = span(in p, ty);
+        if kind_at(in p, named) != k_lower()
+            || kind_at(in p, open) != k_l_paren()
+            || kind_at(in p, parameter) != k_lower()
+            || spells_at(in p, parameter, in src, in RESULT)
+            || kind_at(in p, colon) != k_colon()
+            || !src[from..to].eq(in word)
+            || kind_at(in p, close) != k_r_paren()
+            || kind_at(in p, arrow) != k_arrow()
+            || !spells_at(in p, result, in src, in BOOL_TYPE)
+            || kind_at(in p, brace) != k_l_brace()
+        {
+            continue;
+        }
+        let symbol = token_sym(in p.tokens, named);
+        let formal = token_sym(in p.tokens, parameter);
+        let mut locals = ChunkSeq::new[u32]();
+        locals.push(formal);
+        let first = next(in p, brace);
+        let mut end = first;
+        let mut expansions: u64 = 1;
+        while executable_token(in p, in src, end, in locals, false, true) {
+            if arrow_at(in p, end) {
+                break;
+            }
+            let extra = match call_expansions(in p, end, formal, in found) {
+                Option::Some(count) => count,
+                Option::None => break,
+            };
+            expansions = wrapping_add(expansions, extra);
+            if expansions > MAX_CLASSIFIER_EXPANSIONS {
+                break;
+            }
+            end = next(in p, end);
+        }
+        if end == first || kind_at(in p, end) != k_r_brace() {
+            continue;
+        }
+        for prior in found {
+            if prior.name == symbol {
+                return Option::None;
+            }
+        }
+        for actual in p.params {
+            if actual == symbol {
+                return Option::None;
+            }
+        }
+        found.push(Classifier {
+            name: symbol,
+            parameter: formal,
+            first: first,
+            end: end,
+            expansions: expansions
+        });
+    }
+    Option::Some(sink found)
+}

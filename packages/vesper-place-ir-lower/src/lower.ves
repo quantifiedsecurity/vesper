@@ -2741,6 +2741,62 @@ fn scalar_match(inout l: L, ex: Ex) -> Option[u32] {
     Option::Some(lower_conditional(inout l, equal, BR_EXPR, a, BR_EXPR, b, ex.s0, ex.s1))
 }
 
+// A finite word table has no bindings or arm effects. In verification mode
+// invert each exact equality into the fallthrough to the next row.
+fn scalar_word_table(inout l: L, ex: Ex) -> Option[u32] {
+    let scrutinee = l.ast.ex(ex.a);
+    let ty = span_type(in l, scrutinee.s0, scrutinee.s1);
+    let known = l.ctx.world.k;
+    let name = l.ctx.types.name(ty);
+    if l.ctx.types.kind(ty) != TyKind::Named
+        || !(name == known.u8_
+            || name == known.u16_
+            || name == known.u32_
+            || name == known.u64_
+            || name == known.i64_)
+    {
+        return Option::None;
+    }
+    let last = wrapping_sub(ex.n, 1);
+    for i in 0..ex.n {
+        let pat = l.ast.pt(l.ast.match_pattern(ex, i));
+        let body = l.ast.ex(l.ast.match_body(ex, i));
+        if (i == last && pat.kind != Pat::Wild)
+            || (i != last && (pat.kind != Pat::Literal || pat.a != Lit::Int || pat.c != 0))
+            || body.kind != X_LITERAL
+            || body.a != Lit::Int
+            || body.c != 0
+        {
+            return Option::None;
+        }
+    }
+    let value = expr(inout l, ex.a);
+    let join = new_block(inout l);
+    let result = fresh(inout l);
+    let result_type = type_at(inout l, ex.s0, ex.s1);
+    set_val(inout l, result, result_type);
+    set_param(inout l, join, result);
+    let bool_ = bool_type(inout l);
+    for i in 0..last {
+        let pat = l.ast.pt(l.ast.match_pattern(ex, i));
+        let operands = l.operands.len();
+        put_literal(inout l, pat.a, pat.b, pat.c);
+        let literal = emit_at(inout l, Op::Const, operands, pat.s0, pat.s1, ty);
+        let matches = binary_at(inout l, l.eq_sym, value, literal, pat.s0, bool_);
+        let yes = new_block(inout l);
+        let no = new_block(inout l);
+        branch(inout l, l.cur_block, matches, yes, no);
+        l.cur_block = yes;
+        let arm = expr(inout l, l.ast.match_body(ex, i));
+        jump(inout l, l.cur_block, join, arm);
+        l.cur_block = no;
+    }
+    let default = expr(inout l, l.ast.match_body(ex, last));
+    jump(inout l, l.cur_block, join, default);
+    l.cur_block = join;
+    Option::Some(result)
+}
+
 fn lower_match(inout l: L, ex: Ex) -> u32 {
     let mut previous: u64 = NONE64;
     for i in 0..ex.n {
@@ -2754,6 +2810,11 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
         match scalar_match(inout l, ex) {
             Option::Some(v) => return v,
             Option::None => {},
+        }
+    }
+    if l.verification_matches && ex.n > SCALAR_MATCH_ARMS {
+        if let Option::Some(result) = scalar_word_table(inout l, ex) {
+            return result;
         }
     }
     let value = expr(inout l, ex.a);

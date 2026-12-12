@@ -22,13 +22,14 @@ LEAN_PATH="$prefix/lib/lean" "$lean" --run tools/proof-audit/Audit.lean request.
 ```
 
 The helper sets an exact runtime search path, with the toolchain first. It loads
-target artifacts without plugins or environment-extension initialization,
-constructs an independent environment containing only toolchain imports, and
-sends every new artifact declaration through `Lean.Environment.replay`. It
-rejects unsafe/partial declarations, attempted toolchain declaration shadowing,
-missing or non-theorem requests, declarations omitted by replay, and changed
-replayed constant information. Requested names must belong to the artifact
-declaration set, not merely to its trusted standard library imports.
+target artifacts without plugins or environment-extension initialization and
+constructs an independent kernel environment containing only toolchain imports.
+It excludes compiler recursion companions whose safe owners and mutual groups
+match their metadata in the same imported module. It replays the remaining
+artifact declarations through the kernel and rejects references to the excluded
+companions. Other unsafe and partial declarations, toolchain declaration
+shadowing, missing or non-theorem requests, and incomplete or changed replay
+results cause the audit to fail. Requested theorems must belong to the artifact.
 
 One successful line begins with `VESPER_PROOF_AUDIT_V1:` and contains JSON with
 `kernel_replayed`, theorem names/types and actual transitive axiom lists, the

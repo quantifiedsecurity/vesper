@@ -1,0 +1,84 @@
+use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
+use @vesper/verify-source::boolean_contract::check_all;
+use @vesper/coma::contract::VERIFIED;
+
+const ERRORS: Str = " copy enum CheckError { Limit(i64) } copy enum Diag { Invalid(i64) }";
+const STATUS: Str = "fn validate(x:i64)->i64 eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] ensures result == 0 ";
+const FORWARD: Str = "{if x <= 0 {0} else {again(x-1)}}";
+const VALUE: Str = "fn value(ty:CType,env:CEnv,n:i64)->CExpr eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] ensures result.place == -1 ";
+const BUILDER: Str = " copy struct CType {tag:i64} copy struct CEnv {count:i64} copy struct CExpr {ty:CType,next:i64,env:CEnv,start:i64,end:i64,place:i64,value_start:i64,value_end:i64} fn c_result(ty:CType,next:i64,env:CEnv,start:i64,end:i64,place:i64)->CExpr eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] {CExpr {ty:ty,next:next,env:env,start:start,end:end,place:place,value_start:start,value_end:end}}";
+const FORWARDED_VALUE: Str = "{if n>0 {value(ty,env,n-1)} else {c_result(ty,n,env,n,n,-1)}}";
+const WRONG_ARGUMENT: Str = "{if n>0 {value(ty,env,n-1)} else {c_result(ty,n,env,n,n,0)}}";
+const WRONG_FIELD: Str = "{CExpr {ty:ty,next:n,env:env,start:n,end:n,place:n,value_start:n,value_end:n}}";
+const DIRECT_VALUE: Str = "{CExpr {ty:ty,next:n,env:env,start:n,end:n,place:-1,value_start:n,value_end:n}}";
+const BOUNDARY: Str = "fn absent(x:i64)->bool eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] ensures (x < 0 || c_kind(x) == 0) ==> result == (false) ";
+const CONTEXT: Str = " copy struct Tok {kind:i64,end:i64} fn next_sig(x:i64)->Tok {Tok {kind:x,end:x}} fn c_token(at:i64)->Tok eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] {next_sig(at)} fn c_next(at:i64)->i64 eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] {c_token(at).end} fn c_kind(at:i64)->i64 eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] {c_token(at).kind} fn c_limit(at:i64)->i64 eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] {let r:Result[i64,CheckError]=Err(CheckError::Limit(at));r?}";
+
+fn accepted(in header: Str, in body: Str, in context: Str) -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in header.as_bytes());
+    bytes.extend(in body.as_bytes());
+    bytes.extend(in context.as_bytes());
+    bytes.extend(in ERRORS.as_bytes());
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) => check_all(in text.as_str(), DEFAULT_SEARCH_BUDGET) == VERIFIED,
+        Option::None => false,
+    }
+}
+
+test {
+    fn test_type_join_checks_the_fallback_and_early_exits() -> bool {
+        let header = "fn c_join_shape(a:CType,b:CType,depth:i64)->bool eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] ensures (depth <= c_max_type_depth() && a.tag != c_function_tag()) ==> result == c_same(a,b,depth) ";
+        let helpers = " copy struct CType {tag:i64} fn c_function_tag()->i64 {1} fn c_max_type_depth()->i64 {5} fn c_same(a:CType,b:CType,d:i64)->bool {a.tag == b.tag}";
+        accepted(
+            in header,
+            in "{if depth>c_max_type_depth(){false}else if a.tag==c_function_tag() && b.tag==c_function_tag(){true}else{c_same(a,b,depth)}}",
+            in helpers
+        )
+            && !accepted(
+                in header,
+                in "{if depth>c_max_type_depth(){false}else if a.tag==c_function_tag() && b.tag==c_function_tag(){true}else{c_same(a,a,depth)}}",
+                in helpers
+            )
+            && !accepted(
+                in header,
+                in "{return true; if depth>c_max_type_depth(){false}else if a.tag==c_function_tag() && b.tag==c_function_tag(){true}else{c_same(a,b,depth)}}",
+                in helpers
+            )
+    }
+
+    fn test_block_values_check_constructor_fields_and_recursive_calls() -> bool {
+        accepted(in VALUE, in FORWARDED_VALUE, in BUILDER)
+            && accepted(in VALUE, in DIRECT_VALUE, in BUILDER)
+            && !accepted(in VALUE, in WRONG_ARGUMENT, in BUILDER)
+            && !accepted(in VALUE, in WRONG_FIELD, in BUILDER)
+    }
+
+    fn test_status_checks_transitive_forwarded_result() -> bool {
+        accepted(
+            in STATUS,
+            in FORWARD,
+            in " fn again(x:i64)->i64 eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] {validate(x)}"
+        )
+            && !accepted(
+                in STATUS,
+                in FORWARD,
+                in " fn again(x:i64)->i64 eff [Fail[CheckError],Fail[Diag],Fail[ArithOverflow]] {1}"
+            )
+            && !accepted(in STATUS, in "{let z = if x == 0 {return 1;} else {0}; 0}", in "")
+    }
+
+    fn test_boundary_requires_identical_guard_and_return_position() -> bool {
+        accepted(in BOUNDARY, in "{if x < 0 || c_kind(x) == 0 {false} else {true}}", in CONTEXT)
+            && !accepted(
+                in BOUNDARY,
+                in "{if x < 0 && c_kind(x) == 0 {false} else {true}}",
+                in CONTEXT
+            )
+            && !accepted(
+                in BOUNDARY,
+                in "{let v=if x < 0 || c_kind(x) == 0 {false} else {true}; true}",
+                in CONTEXT
+            )
+    }
+}

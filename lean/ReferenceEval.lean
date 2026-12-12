@@ -150,11 +150,53 @@ def Ty.isLinear : Ty → Bool
   | .kont _ _ l _ => l
   | _ => false
 
+/- Nested syntax uses explicit recursion through each child list so the
+kernel can check termination. Keep Lean's constructor, list and tuple
+layout for diagnostics, including grouping and application precedence. -/
+open Std (Format)
+
+private def reprNode (name : String) (args : List Format) (prec : Nat) : Format :=
+  let body := args.foldl (fun acc arg => acc ++ Format.line ++ arg) (Format.text name)
+  Repr.addAppParen (Format.group (Format.nest (if prec >= max_prec then 1 else 2) body)) prec
+
+private def reprChildren : List Format → Format
+  | [] => "[]"
+  | items => Format.bracket "[" (Format.joinSep items ("," ++ Format.line)) "]"
+
+private def reprPair (left right : Format) : Format :=
+  Format.bracket "(" (Format.joinSep [left, right] ("," ++ Format.line)) ")"
+
 inductive Pat : Type where
   | wild
   | bind (x : String)
   | ctor (name : String) (subs : List Pat)
-  deriving Repr, BEq, Inhabited
+  deriving Inhabited
+
+mutual
+private def Pat.format : Pat → Nat → Format
+  | .wild, p => reprNode "Vesper.ReferenceEval.Pat.wild" [] p
+  | .bind x, p => reprNode "Vesper.ReferenceEval.Pat.bind" [reprArg x] p
+  | .ctor n xs, p =>
+    reprNode "Vesper.ReferenceEval.Pat.ctor" [reprArg n, reprChildren (Pat.formatList xs)] p
+private def Pat.formatList : List Pat → List Format
+  | [] => []
+  | x :: xs => Pat.format x 0 :: Pat.formatList xs
+end
+
+mutual
+private def Pat.same : Pat → Pat → Bool
+  | .wild, .wild => true
+  | .bind x, .bind y => x == y
+  | .ctor n xs, .ctor m ys => n == m && Pat.sameList xs ys
+  | _, _ => false
+private def Pat.sameList : List Pat → List Pat → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => Pat.same x y && Pat.sameList xs ys
+  | _, _ => false
+end
+
+instance : Repr Pat := ⟨Pat.format⟩
+instance : BEq Pat := ⟨Pat.same⟩
 
 /-- Expressions. Integer kinds on operations are filled in by the checker
 (elaboration); the wire format carries `i64` placeholders. -/
@@ -180,7 +222,92 @@ inductive Expr : Type where
       (opParams : List String) (k : String) (opBody : Expr)
   | perform (eff op : String) (args : List Expr)
   | resume (k : String) (arg : Expr)
-  deriving Repr, BEq, Inhabited
+  deriving Inhabited
+
+private def exprNode (name : String) (args : List Format) (p : Nat) :=
+  reprNode ("Vesper.ReferenceEval.Expr." ++ name) args p
+
+mutual
+private def Expr.format : Expr → Nat → Format
+  | .int n, p => exprNode "int" [reprArg n] p
+  | .bool b, p => exprNode "bool" [reprArg b] p
+  | .unit, p => exprNode "unit" [] p
+  | .var x, p => exprNode "var" [reprArg x] p
+  | .neg k e, p => exprNode "neg" [reprArg k, Expr.format e max_prec] p
+  | .not e, p => exprNode "not" [Expr.format e max_prec] p
+  | .bin op k a b, p =>
+    exprNode "bin" [reprArg op, reprArg k, Expr.format a max_prec, Expr.format b max_prec] p
+  | .wrap op k a b, p =>
+    exprNode "wrap" [reprArg op, reprArg k, Expr.format a max_prec, Expr.format b max_prec] p
+  | .letE x t v b, p =>
+    exprNode "letE" [reprArg x, reprArg t, Expr.format v max_prec, Expr.format b max_prec] p
+  | .seq a b, p => exprNode "seq" [Expr.format a max_prec, Expr.format b max_prec] p
+  | .ite c t e, p =>
+    exprNode "ite" [Expr.format c max_prec, Expr.format t max_prec, Expr.format e max_prec] p
+  | .call f xs, p => exprNode "call" [reprArg f, reprChildren (Expr.formatList xs)] p
+  | .mkStruct n fs, p => exprNode "mkStruct" [reprArg n, reprChildren (Expr.formatFields fs)] p
+  | .field e f, p => exprNode "field" [Expr.format e max_prec, reprArg f] p
+  | .ctor n xs, p => exprNode "ctor" [reprArg n, reprChildren (Expr.formatList xs)] p
+  | .matchE e arms, p =>
+    exprNode "matchE" [Expr.format e max_prec, reprChildren (Expr.formatArms arms)] p
+  | .handle eff b x r op ps k ob, p =>
+    exprNode "handle" [reprArg eff, Expr.format b max_prec, reprArg x, Expr.format r max_prec,
+      reprArg op, reprArg ps, reprArg k, Expr.format ob max_prec] p
+  | .perform eff op xs, p =>
+    exprNode "perform" [reprArg eff, reprArg op, reprChildren (Expr.formatList xs)] p
+  | .resume k a, p => exprNode "resume" [reprArg k, Expr.format a max_prec] p
+private def Expr.formatList : List Expr → List Format
+  | [] => []
+  | x :: xs => Expr.format x 0 :: Expr.formatList xs
+private def Expr.formatFields : List (String × Expr) → List Format
+  | [] => []
+  | (k, v) :: fs => reprPair (repr k) (Expr.format v 0) :: Expr.formatFields fs
+private def Expr.formatArms : List (Pat × Expr) → List Format
+  | [] => []
+  | (k, v) :: arms => reprPair (repr k) (Expr.format v 0) :: Expr.formatArms arms
+end
+
+mutual
+private def Expr.same : Expr → Expr → Bool
+  | .int a, .int b => a == b
+  | .bool a, .bool b => a == b
+  | .unit, .unit => true
+  | .var a, .var b => a == b
+  | .neg k a, .neg l b => k == l && Expr.same a b
+  | .not a, .not b => Expr.same a b
+  | .bin op k a b, .bin op' k' a' b' =>
+    op == op' && k == k' && Expr.same a a' && Expr.same b b'
+  | .wrap op k a b, .wrap op' k' a' b' =>
+    op == op' && k == k' && Expr.same a a' && Expr.same b b'
+  | .letE x t v e, .letE y u w f => x == y && t == u && Expr.same v w && Expr.same e f
+  | .seq a b, .seq c d => Expr.same a c && Expr.same b d
+  | .ite c t e, .ite c' t' e' => Expr.same c c' && Expr.same t t' && Expr.same e e'
+  | .call n xs, .call m ys | .ctor n xs, .ctor m ys => n == m && Expr.sameList xs ys
+  | .mkStruct n xs, .mkStruct m ys => n == m && Expr.sameFields xs ys
+  | .field a x, .field b y => Expr.same a b && x == y
+  | .matchE e xs, .matchE f ys => Expr.same e f && Expr.sameArms xs ys
+  | .handle eff b x r op ps k ob, .handle eff' b' x' r' op' ps' k' ob' =>
+    eff == eff' && Expr.same b b' && x == x' && Expr.same r r' &&
+      op == op' && ps == ps' && k == k' && Expr.same ob ob'
+  | .perform e op xs, .perform f op' ys => e == f && op == op' && Expr.sameList xs ys
+  | .resume k a, .resume l b => k == l && Expr.same a b
+  | _, _ => false
+private def Expr.sameList : List Expr → List Expr → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => Expr.same x y && Expr.sameList xs ys
+  | _, _ => false
+private def Expr.sameFields : List (String × Expr) → List (String × Expr) → Bool
+  | [], [] => true
+  | (k, v) :: xs, (l, w) :: ys => k == l && Expr.same v w && Expr.sameFields xs ys
+  | _, _ => false
+private def Expr.sameArms : List (Pat × Expr) → List (Pat × Expr) → Bool
+  | [], [] => true
+  | (k, v) :: xs, (l, w) :: ys => k == l && Expr.same v w && Expr.sameArms xs ys
+  | _, _ => false
+end
+
+instance : Repr Expr := ⟨Expr.format⟩
+instance : BEq Expr := ⟨Expr.same⟩
 
 structure StructDecl where
   name : String
@@ -910,7 +1037,49 @@ inductive Val : Type where
   | variant (name : String) (args : List Val)
   /-- a one-shot continuation, by store id -/
   | kont (id : Nat)
-  deriving Repr, BEq, Inhabited
+  deriving Inhabited
+
+mutual
+private def Val.format : Val → Nat → Format
+  | .int n, p => reprNode "Vesper.ReferenceEval.Val.int" [reprArg n] p
+  | .bool b, p => reprNode "Vesper.ReferenceEval.Val.bool" [reprArg b] p
+  | .unit, p => reprNode "Vesper.ReferenceEval.Val.unit" [] p
+  | .struct n fields, p =>
+    reprNode "Vesper.ReferenceEval.Val.struct" [reprArg n, reprChildren (Val.formatFields fields)] p
+  | .variant n xs, p =>
+    reprNode "Vesper.ReferenceEval.Val.variant" [reprArg n, reprChildren (Val.formatList xs)] p
+  | .kont n, p => reprNode "Vesper.ReferenceEval.Val.kont" [reprArg n] p
+private def Val.formatList : List Val → List Format
+  | [] => []
+  | x :: xs => Val.format x 0 :: Val.formatList xs
+private def Val.formatFields : List (String × Val) → List Format
+  | [] => []
+  | (k, v) :: fs => reprPair (repr k) (Val.format v 0) :: Val.formatFields fs
+end
+
+-- Structural equality retains field order. Runtime equality below looks
+-- fields up by name and recurses using the runtime relation.
+mutual
+private def Val.same : Val → Val → Bool
+  | .int a, .int b => a == b
+  | .bool a, .bool b => a == b
+  | .unit, .unit => true
+  | .struct n xs, .struct m ys => n == m && Val.sameFields xs ys
+  | .variant n xs, .variant m ys => n == m && Val.sameList xs ys
+  | .kont i, .kont j => i == j
+  | _, _ => false
+private def Val.sameList : List Val → List Val → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => Val.same x y && Val.sameList xs ys
+  | _, _ => false
+private def Val.sameFields : List (String × Val) → List (String × Val) → Bool
+  | [], [] => true
+  | (k, v) :: xs, (l, w) :: ys => k == l && Val.same v w && Val.sameFields xs ys
+  | _, _ => false
+end
+
+instance : Repr Val := ⟨Val.format⟩
+instance : BEq Val := ⟨Val.same⟩
 
 mutual
 /-- `runtime::equal`: struct fields compare by name, not by position. -/
@@ -1229,7 +1398,19 @@ end
 inductive SExp : Type where
   | atom (s : String)
   | list (xs : List SExp)
-  deriving Repr, Inhabited
+  deriving Inhabited
+
+mutual
+private def SExp.format : SExp → Nat → Format
+  | .atom s, p => reprNode "Vesper.ReferenceEval.SExp.atom" [reprArg s] p
+  | .list xs, p =>
+    reprNode "Vesper.ReferenceEval.SExp.list" [reprChildren (SExp.formatList xs)] p
+private def SExp.formatList : List SExp → List Format
+  | [] => []
+  | x :: xs => SExp.format x 0 :: SExp.formatList xs
+end
+
+instance : Repr SExp := ⟨SExp.format⟩
 
 /-- Tokenize: parentheses and whitespace-separated atoms. -/
 def tokenize (s : String) : List String :=

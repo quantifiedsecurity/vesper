@@ -70,11 +70,16 @@ open Lean in
 elab "ownedChars%" : term => return toExpr (← sourceLiteral).toList
 
 open Lean in
+elab "ownedTokens%" : term => do
+  return toExpr (← ofExcept (tokenize (← sourceLiteral)))
+
+open Lean in
 elab "ownedBody%" : term => do
   let body ← ofExcept (parseTicket (← sourceLiteral))
   return quoteBody body
 
 private def sourceChars : List Char := ownedChars%
+private def sourceTokens : List String := ownedTokens%
 private def program : TicketBody := ownedBody%
 
 private def exprInScope (size : Nat) : TicketExpr → Bool
@@ -90,7 +95,8 @@ private theorem scope_checked : bodyInScope 1 program = true := by decide
 
 theorem source_checked : parseTicket ownedInput = .ok program := by
   have raw : ownedInput = String.ofList sourceChars := rfl
-  rw [raw, parseTicket_ofList]
+  have lexed : tokenizeChars sourceChars = .ok sourceTokens := rfl
+  rw [raw, parseTicket_ofList, parseTicketChars, lexed]
   rfl
 
 def source : Ticket → Poll Request (fun _ => UInt64) Ticket State

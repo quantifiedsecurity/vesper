@@ -143,12 +143,11 @@ structure GradedBinding where
   valOrPerm : Nat
   deriving DecidableEq, Repr
 
-@[simp] def eraseGhostBindings : List GradedBinding → List Nat
-  | [] => []
-  | b :: rest =>
-      match b.pres with
-      | .ghost0 => eraseGhostBindings rest
-      | .runtime1 => b.valOrPerm :: eraseGhostBindings rest
+@[simp] def eraseGhostBindings (bindings : List GradedBinding) : List Nat :=
+  bindings.filterMap fun binding =>
+    match binding.pres with
+    | .ghost0 => none
+    | .runtime1 => some binding.valOrPerm
 
 theorem ghost_linear_token_zero_runtime_footprint
     (permId : Nat) (ctx : List GradedBinding) :

@@ -1,0 +1,332 @@
+// Public parse_build rule. ParserAttachment.parse_build_contract supplies
+// the scanner, frame and grammar composition. Validate the actual effects,
+// observation addresses and the normal loop edges before applying it.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, spells, take_word, unlocated, words
+};
+use self::replay::Capture;
+use self::affine_state::{Inequality, new, variable, literal, combine, contradiction_with_receipts};
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{INVALID, VERIFIED, REFUTED, UNKNOWN, check_with_receipts};
+use @vesper/coma::recipe::{formula_new, atom, assume, assertion, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+
+pub const SCOPED: Str = "handled_by";
+const ROW: Str = "eff [ SyntaxMemory , Fail [ Diag ] , Fail [ ArithOverflow ] ]";
+const SUCCESS: Str = "ensures result >= 0 == >";
+const LAST: Str = "syntax_tok ( syntax_cell ( syntax_token_count_cell ( ) ) - 1 ) .";
+const RESET_COUNT: Str = "syntax_put ( syntax_token_count_cell ( ) , 0 ) ;";
+const POST_COUNT: u64 = 3;
+const FRAME_GOALS: u64 = 1;
+
+fn scope(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "requires handled_by ( SyntaxMemory , syntax_run )")
+        && words(
+            inout p,
+            in src,
+            in "requires source_len ( ) >= 0 && forall ( | i : i64 | ( 0 <= i && i < source_len ( ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "== > ( 0 <= source_byte ( i ) && source_byte ( i ) <= 255 ) )"
+        )
+        && words(
+            inout p,
+            in src,
+            in "requires forall ( | i : i64 | ( i < 0 || i >= source_len ( ) ) == > source_byte ( i ) == - 1 )"
+        )
+}
+
+fn claims(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in SUCCESS)
+        && words(inout p, in src, in "syntax_cell ( syntax_token_count_cell ( ) ) > 0")
+        && words(inout p, in src, in SUCCESS)
+        && words(inout p, in src, in LAST)
+        && words(inout p, in src, in "kind == eof_kind ( ) &&")
+        && words(inout p, in src, in LAST)
+        && words(inout p, in src, in "start == source_len ( )")
+        && words(inout p, in src, in SUCCESS)
+        && words(
+            inout p,
+            in src,
+            in "forall ( | i : i64 | ( 0 <= i && i < syntax_cell ( syntax_token_count_cell ( ) ) - 1"
+        )
+        && words(inout p, in src, in "&& ! is_trivia ( syntax_tok ( i ) . kind ) ) == >")
+        && words(
+            inout p,
+            in src,
+            in "syntax_cell ( syntax_token_base ( ) + i * syntax_token_cells ( ) + syntax_parent_field ( ) ) > 1 )"
+        )
+}
+
+pub fn driver(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !take_word(inout p, in src, in "{")
+        || !words(inout p, in src, in RESET_COUNT)
+        || !words(
+            inout p,
+            in src,
+            in "syntax_put ( syntax_node_count_cell ( ) , 0 ) ; syntax_put ( syntax_diag_count_cell ( ) , 0 ) ;"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "syntax_put ( syntax_name_count_cell ( ) , 0 ) ; syntax_put ( syntax_open_node_cell ( ) , 0 ) ;"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "syntax_put ( syntax_legacy_code_cell ( ) , 0 ) ; syntax_put ( syntax_bound_count_cell ( ) , 0 ) ;"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "let lexed = syntax_lex ( ) ; let p = parse_items ( parse_open ( ParseCursor { pos : 0 ,"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "cur : syntax_tok ( syntax_sig ( 0 ) ) , h : offset_basis ( ) , nostruct : false , rows : false ,"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "bounds : false , depth : 0 , index : syntax_sig ( 0 ) , token_pos : 0 , row_head : 0 , value_head : 0 } , module_node ( ) ) ) ;"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "syntax_attach ( p . token_pos , syntax_cell ( syntax_token_count_cell ( ) ) - 1 ) ; syntax_close ( source_len ( ) ) ;"
+        )
+    {
+        return Option::None;
+    }
+    let reset = spells(in p, in src, in "syntax_put");
+    if (reset && !words(inout p, in src, in RESET_COUNT))
+        || !words(
+            inout p,
+            in src,
+            in "if syntax_cell ( syntax_diag_count_cell ( ) ) > 0 { encode ( syntax_cell ( syntax_legacy_code_cell ( ) ) ,"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "syntax_cell ( syntax_diag_base ( ) + syntax_diag_start_field ( ) ) ) } else {"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "digest ( mix ( mix ( p . h , cst_close_tag ( ) ) , source_len ( ) ) ) } }"
+        )
+    {
+        return Option::None;
+    }
+    Option::Some(reset)
+}
+
+pub fn items(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "fn parse_items ( p : ParseCursor ) -> ParseCursor")
+        && words(inout p, in src, in ROW)
+        && words(inout p, in src, in "{ if parse_at ( p , eof_kind ( ) ) { p } else {")
+        && words(
+            inout p,
+            in src,
+            in "let q = parse_close ( parse_item ( parse_open ( p , item_node ( ) ) ) ) ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if q . pos == p . pos { parse_items ( parse_bump ( syntax_issue ( q , expected_declaration_message ( ) ) ) ) }"
+        )
+        && words(inout p, in src, in "else { parse_items ( q ) } } }")
+}
+
+// The completed scan stored one final EOF row. The frame rule preserves
+// the count header unless the driver writes it again after closing the root.
+fn positive_count(
+    reset: bool,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut arena = new(1);
+    let last = variable(inout arena, 0)?;
+    let zero = literal(inout arena, 0);
+    let one = literal(inout arena, 1);
+    let count = if reset {
+        zero
+    } else {
+        combine(inout arena, last, one, false)?
+    };
+    let mut scan = ChunkSeq::new[Inequality]();
+    scan.push(Inequality { lhs: zero, rhs: last, strict: false });
+    let path = ChunkSeq::new[Inequality]();
+    if contradiction_with_receipts(
+        in arena,
+        in scan,
+        in path,
+        Option::None,
+        in clause,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return Option::None;
+    }
+    let violation = Inequality { lhs: count, rhs: zero, strict: false };
+    Option::Some(contradiction_with_receipts(
+        in arena,
+        in scan,
+        in path,
+        Option::Some(violation),
+        in clause,
+        budget,
+        inout receipts
+    ))
+}
+
+// Recover the exact final row from the persisted count. The scanner rule
+// identifies its two data columns as eof_kind() and the source length.
+// No ownership write is allowed to change either data column.
+fn final_row(in clause: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut arena = new(1);
+    let index = variable(inout arena, 0)?;
+    let zero = literal(inout arena, 0);
+    let one = literal(inout arena, 1);
+    let count = combine(inout arena, index, one, false)?;
+    let read = combine(inout arena, count, one, true)?;
+    let mut scan = ChunkSeq::new[Inequality]();
+    scan.push(Inequality { lhs: zero, rhs: index, strict: false });
+    let path = ChunkSeq::new[Inequality]();
+    if contradiction_with_receipts(
+        in arena,
+        in scan,
+        in path,
+        Option::None,
+        in clause,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return Option::None;
+    }
+    let earlier = Inequality { lhs: read, rhs: index, strict: true };
+    let later = Inequality { lhs: index, rhs: read, strict: true };
+    for violation in [earlier, later] {
+        let status = contradiction_with_receipts(
+            in arena,
+            in scan,
+            in path,
+            Option::Some(violation),
+            in clause,
+            budget,
+            inout receipts
+        );
+        if status != VERIFIED {
+            return Option::Some(status);
+        }
+    }
+    Option::Some(VERIFIED)
+}
+
+// Instantiate the ownership invariant at an arbitrary nontrivia row before
+// EOF. With no reported diagnostics, that row was consumed by an item and
+// has owner > 1. Only the remaining trivia suffix is attached to the root.
+fn owner(budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let success = atom(inout f)?;
+    let clean = atom(inout f)?;
+    let significant = atom(inout f)?;
+    let consumed = atom(inout f)?;
+    let nested = atom(inout f)?;
+    let root = atom(inout f)?;
+    let diagnostic = assume(inout f, success, clean)?;
+    let nontrivia = assertion(inout f, clean, significant)?;
+    let earlier = assertion(inout f, consumed, nested)?;
+    let ownership = assume(inout f, nontrivia, earlier)?;
+    let pre = assertion(inout f, diagnostic, ownership)?;
+    let final_owner = branch(inout f, consumed, nested, root)?;
+    let at_index = assume(inout f, significant, final_owner)?;
+    let goal = assume(inout f, success, at_index)?;
+    Option::Some(check_with_receipts(in f.tags, in f.a, in f.b, pre, goal, budget, inout receipts))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !take_word(inout p, in src, in "fn")
+        || (!all && !spells(in p, in src, in name))
+        || !words(inout p, in src, in "parse_build ( ) -> i64")
+        || !words(inout p, in src, in ROW)
+    {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !scope(inout p, in src) {
+        return Option::None;
+    }
+    let post = w32(in p.tokens.start, p.pos);
+    if !claims(inout p, in src) {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let reset = driver(inout p, in src)?;
+    let rest = p.pos;
+    let last = p.last_end;
+    if !items(inout p, in src) {
+        return Option::None;
+    }
+    p.pos = rest;
+    p.last_end = last;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let source = String::from_utf8(in erased.as_slice())?;
+    let mut decline = 0u64;
+    let l = lowered_from_source(in source.as_str(), inout decline)?;
+    if !self::parser_memory::closed(inout p, in src)
+        || (reset && !self::parser_equations::empty_source(inout p, in src))
+        || !self::parser_equations::checked(inout p, in src, in l)
+    {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(wrapping_add(POST_COUNT, FRAME_GOALS));
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    if self::parser_memory::frame(budget, inout receipts) != Option::Some(VERIFIED) {
+        return Option::Some(unlocated(INVALID));
+    }
+    let count = positive_count(reset, in src[post..end], budget, inout receipts).unwrap_or(INVALID);
+    if count != VERIFIED {
+        // On the empty input the parse succeeds with one EOF row. Resetting
+        // the count after syntax_close leaves zero visible to the caller.
+        return Option::Some(Report { status: count, start: post, end: end });
+    }
+    if final_row(in src[post..end], budget, inout receipts) != Option::Some(VERIFIED)
+        || owner(budget, inout receipts) != Option::Some(VERIFIED)
+    {
+        return Option::Some(unlocated(INVALID));
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

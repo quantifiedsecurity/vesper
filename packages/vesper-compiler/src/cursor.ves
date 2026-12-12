@@ -3,42 +3,51 @@
 // concatenated in the order listed in ../Loom.toml.
 // Digest: a 64-bit multiply-add fold with a high-bit feedback, mirrored
 // exactly by the differential test.
+// @verify ensures result == ((h +% x) *% 1099511628211)
+// @verify     +% (((h +% x) *% 1099511628211) / 2147483648)
 fn mix(h: i64, x: i64) -> i64 {
     let m = wrapping_mul(wrapping_add(h, x), digest_prime());
     wrapping_add(m, m / digest_feedback())
 }
 
+// @verify ensures result == 1099511628211
 fn digest_prime() -> i64 {
     0x100000001b3
 }
 
 // The high bits fed back into the low bits of each step: 2^31.
+// @verify ensures result == 2147483648
 fn digest_feedback() -> i64 {
     2147483648
 }
 
 // CST events: an open adds this to the node kind; a close mixes its own tag.
+// @verify ensures result == 1000
 fn cst_open_tag() -> i64 {
     1000
 }
 
+// @verify ensures result == 3000
 fn cst_close_tag() -> i64 {
     3000
 }
 
+// @verify ensures result == mix(mix(mix(h, t.kind), t.start), t.end)
 fn mix_token(h: i64, t: Tok) -> i64 eff [Fail[ArithOverflow]] {
     mix(mix(mix(h, t.kind), t.start), t.end)
 }
 
+// @verify ensures result == -3750763034362895579
 fn offset_basis() -> i64 {
     -3750763034362895579
 }
 
-// Clears the sign bit so that digests never look like error codes.
-// @verify requires h < 0
+// Complements negative hashes so that digests never look like error codes.
+// @verify ensures (h < 0) ==> result == (h ^ -1)
+// @verify ensures (h >= 0) ==> result == h
 // @verify ensures result >= 0
 fn digest(h: i64) -> i64 {
-    if h < 0 { wrapping_sub(-1, h) } else { h }
+    if h < 0 { h ^ -1 } else { h }
 }
 
 // Lexer phase: every token, trivia and the EOF sentinel included. The loop
@@ -57,6 +66,7 @@ fn lex_step(s: Lexer) -> Lexer eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures s.done ==> result.done
 fn lex_one(s: Lexer) -> Lexer eff [Fail[Diag], Fail[ArithOverflow]] {
     if s.done {
         s
@@ -76,6 +86,7 @@ fn lex_one(s: Lexer) -> Lexer eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures (k == 0 || s.done) ==> result.pos == s.pos
 fn lex_steps(k: i64, s: Lexer) -> Lexer eff [Fail[Diag], Fail[ArithOverflow]] {
     if k == 0 || s.done {
         s
@@ -86,6 +97,7 @@ fn lex_steps(k: i64, s: Lexer) -> Lexer eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result.done
 fn lex_until_eof(k: i64, s: Lexer) -> Lexer eff [Fail[Diag], Fail[ArithOverflow]] {
     let next = lex_steps(k, s);
     if next.done {
@@ -95,6 +107,7 @@ fn lex_until_eof(k: i64, s: Lexer) -> Lexer eff [Fail[Diag], Fail[ArithOverflow]
     }
 }
 
+// @verify ensures result >= 0
 fn lex_digest() -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
     let s = lex_until_eof(1, Lexer { pos: 0, h: offset_basis(), count: 0, done: false });
     digest(mix(s.h, s.count))
@@ -104,6 +117,7 @@ fn lex_digest() -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
 // consumed with the following token, as in the seed's CST), the CST digest,
 // the no-struct-literal flag, whether a row generic is in scope, whether the
 // latest generics held trait bounds, and the CST nesting depth.
+// @verify ensures !is_trivia(result.kind)
 fn next_sig(i: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
     let t = lex_at(i);
     if is_trivia(t.kind) {
@@ -113,6 +127,7 @@ fn next_sig(i: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures n == 0 ==> result.kind == p.cur.kind
 fn nth(p: P, n: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
     if n == 0 || p.cur.kind == eof_kind() {
         p.cur
@@ -121,6 +136,7 @@ fn nth(p: P, n: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures !is_trivia(result.kind)
 fn nth_from(i: i64, n: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
     let t = next_sig(i);
     if n == 0 || t.kind == eof_kind() {
@@ -130,185 +146,230 @@ fn nth_from(i: i64, n: i64) -> Tok eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result == p.cur.kind
 fn kind(p: P) -> i64 {
     p.cur.kind
 }
 
+// @verify ensures result == (p.cur.kind == k)
 fn at(p: P, k: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
     kind(p) == k
 }
 
+// @verify ensures result == (p.cur.kind == k || p.cur.kind == 70)
 fn at_end(p: P, k: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
     let c = kind(p);
     c == k || c == eof_kind()
 }
 
+// @verify ensures result ==> t.kind == lower_kind()
 fn text_is(t: Tok, packed: i64) -> bool eff [Fail[ArithOverflow]] {
     t.kind == lower_kind() && word(t.start, t.end) == packed
 }
 
 // Packed source words (see `word`), longer names split into six-byte parts.
+// @verify ensures result == 24947
 fn as_word() -> i64 {
     0x6173
 }
 
+// @verify ensures result == 6713202
 fn for_word() -> i64 {
     0x666f72
 }
 
+// @verify ensures result == 7697253
 fn use_word() -> i64 {
     0x757365
 }
 
+// @verify ensures result == 7370082
 fn pub_word() -> i64 {
     0x707562
 }
 
+// @verify ensures result == 6580589
 fn dim_word() -> i64 {
     0x64696d
 }
 
+// @verify ensures result == 1954115685
 fn type_word() -> i64 {
     0x74797065
 }
 
 // `mod`, the optional legacy marker before a usage bound (#4760).
+// @verify ensures result == 7171940
 fn mod_word() -> i64 {
     0x6d6f64
 }
 
+// @verify ensures result == 2003399269
 fn wire_word() -> i64 {
     0x77697265
 }
 
+// @verify ensures result == 418430673267
 fn alias_word() -> i64 {
     0x616c696173
 }
 
+// @verify ensures result == 470020285804
 fn model_word() -> i64 {
     0x6d6f64656c
 }
 
+// @verify ensures result == 500135192948
 fn trait_word() -> i64 {
     0x7472616974
 }
 
+// @verify ensures result == 512852587109
 fn where_word() -> i64 {
     0x7768657265
 }
 
+// @verify ensures result == 125779852226414
 fn region_word() -> i64 {
     0x726567696f6e
 }
 
+// @verify ensures result == 95
 fn wildcard_word() -> i64 {
     0x5f
 }
 
+// @verify ensures result == 30008
 fn u8_word() -> i64 {
     0x7538
 }
 
+// @verify ensures result == 7680818
 fn u32_word() -> i64 {
     0x753332
 }
 
+// @verify ensures result == 7681588
 fn u64_word() -> i64 {
     0x753634
 }
 
+// @verify ensures result == 6895156
 fn i64_word() -> i64 {
     0x693634
 }
 
+// @verify ensures result == 6697778
 fn f32_word() -> i64 {
     0x663332
 }
 
+// @verify ensures result == 6698548
 fn f64_word() -> i64 {
     0x663634
 }
 
+// @verify ensures result == 1651470188
 fn bool_word() -> i64 {
     0x626f6f6c
 }
 
+// @verify ensures result == 20331
 fn ok_word() -> i64 {
     0x4f6b
 }
 
+// @verify ensures result == 4551282
 fn err_word() -> i64 {
     0x457272
 }
 
+// @verify ensures result == 1399811429
 fn some_word() -> i64 {
     0x536f6d65
 }
 
+// @verify ensures result == 1315925605
 fn none_word() -> i64 {
     0x4e6f6e65
 }
 
+// @verify ensures result == 1433299316
 fn unit_word() -> i64 {
     0x556e6974
 }
 
+// @verify ensures result == 1180789100
 fn fail_word() -> i64 {
     0x4661696c
 }
 
+// @verify ensures result == 336709707122
 fn never_word() -> i64 {
     0x4e65766572
 }
 
+// @verify ensures result == 91759600823911
 fn string_word() -> i64 {
     0x537472696e67
 }
 
+// @verify ensures result == 87344407998318
 fn option_word() -> i64 {
     0x4f7074696f6e
 }
 
+// @verify ensures result == 90595682249844
 fn result_word() -> i64 {
     0x526573756c74
 }
 
+// @verify ensures result == 90664317774189
 fn runtime_word_head() -> i64 {
     0x52756e74696d
 }
 
+// @verify ensures result == 111348947251058
 fn runtime_error_word_tail() -> i64 {
     0x654572726f72
 }
 
+// @verify ensures result == 71959651313743
 fn arith_word_head() -> i64 {
     0x41726974684f
 }
 
+// @verify ensures result == 130178083089519
 fn arith_overflow_word_middle() -> i64 {
     0x766572666c6f
 }
 
+// @verify ensures result == 119
 fn arith_overflow_word_tail() -> i64 {
     0x77
 }
 
+// @verify ensures result == 131333144735849
 fn wrapping_word_head() -> i64 {
     0x777261707069
 }
 
+// @verify ensures result == 121390260905060
 fn wrapping_add_word_tail() -> i64 {
     0x6e675f616464
 }
 
+// @verify ensures result == 121390262089058
 fn wrapping_sub_word_tail() -> i64 {
     0x6e675f737562
 }
 
+// @verify ensures result == 121390261695852
 fn wrapping_mul_word_tail() -> i64 {
     0x6e675f6d756c
 }
 
+// @verify ensures result ==> member.kind == lower_kind()
 fn float_bits_path(root: Tok, sep: Tok, member: Tok) -> bool eff [Fail[ArithOverflow]] {
     let from_prefix = 0x66726f6d5f62;
     let from_suffix = 0x697473;
@@ -322,11 +383,13 @@ fn float_bits_path(root: Tok, sep: Tok, member: Tok) -> bool eff [Fail[ArithOver
         && word(member.start + prefix_len, member.end) == from_suffix
 }
 
+// @verify ensures n == 0 && result ==> p.cur.kind == lower_kind()
 fn at_word(p: P, n: i64, packed: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
     text_is(nth(p, n), packed)
 }
 
 // Skips the contextual `mod` before a usage bound.
+// @verify ensures result.pos == p.pos || result.pos == p.cur.end
 fn skip_mod(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if at_word(p, 0, mod_word()) {
         advance(p)
@@ -336,6 +399,7 @@ fn skip_mod(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
 }
 
 // Consumes the current token (and the trivia before it).
+// @verify ensures result.pos == p.cur.end
 fn advance(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     P {
         pos: p.cur.end,
@@ -348,6 +412,7 @@ fn advance(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result.pos == p.cur.end
 fn bump(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if p.cur.kind == eof_kind() {
         fail_p(Diag::Expected(eof_kind(), p.cur.start))
@@ -356,14 +421,17 @@ fn bump(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result.pos == p.pos || result.pos == p.cur.end
 fn eat(p: P, k: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if at(p, k) { bump(p) } else { p }
 }
 
+// @verify ensures result == (p.pos != q.pos)
 fn ate(p: P, q: P) -> bool {
     q.pos != p.pos
 }
 
+// @verify ensures result.pos == p.cur.end
 fn expect(p: P, k: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if p.cur.kind == k {
         advance(p)
@@ -372,6 +440,7 @@ fn expect(p: P, k: i64) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result.pos == p.pos
 fn open(p: P, node: i64) -> P eff [Fail[ArithOverflow]] {
     P {
         pos: p.pos,
@@ -389,6 +458,7 @@ fn open(p: P, node: i64) -> P eff [Fail[ArithOverflow]] {
 // block, if, type, type arguments, pattern, place tree), so an input the
 // seed rejects at its 128-level limit is rejected here too; the bound is a
 // little lower than the seed's to stay on the rejecting side.
+// @verify ensures result.pos == p.pos
 fn enter(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if p.depth >= max_depth() {
         fail_p(Diag::Limit(p.pos))
@@ -406,6 +476,12 @@ fn enter(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
 }
 
 // Restores the depth of `outer` after a guarded descent.
+// @verify ensures result.pos == p.pos
+// @verify ensures result.h == p.h
+// @verify ensures result.nostruct == p.nostruct
+// @verify ensures result.rows == p.rows
+// @verify ensures result.bounds == p.bounds
+// @verify ensures result.depth == outer.depth
 fn leave(p: P, outer: P) -> P {
     P {
         pos: p.pos,
@@ -418,6 +494,7 @@ fn leave(p: P, outer: P) -> P {
     }
 }
 
+// @verify ensures result.pos == p.pos
 fn close(p: P) -> P eff [Fail[ArithOverflow]] {
     P {
         pos: p.pos,
@@ -430,6 +507,12 @@ fn close(p: P) -> P eff [Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result.pos == p.pos
+// @verify ensures result.h == p.h
+// @verify ensures result.nostruct == nostruct
+// @verify ensures result.rows == rows
+// @verify ensures result.bounds == bounds
+// @verify ensures result.depth == p.depth
 fn with_flags(p: P, nostruct: bool, rows: bool, bounds: bool) -> P {
     P {
         pos: p.pos,
@@ -442,6 +525,7 @@ fn with_flags(p: P, nostruct: bool, rows: bool, bounds: bool) -> P {
     }
 }
 
+// @verify ensures result.pos == p.cur.end
 fn ident(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let k = kind(p);
     if k == lower_kind() || k == upper_kind() || k == self_kind() {
@@ -451,6 +535,7 @@ fn ident(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result.pos == p.cur.end
 fn lower(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let k = kind(p);
     if k == lower_kind() || k == self_kind() {
@@ -460,18 +545,22 @@ fn lower(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result.pos == p.cur.end
 fn upper(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     expect(p, upper_kind())
 }
 
+// @verify ensures result == (k == 14 || k == 15 || k == 16)
 fn mode_token(k: i64) -> bool {
     k == copy_kind() || k == affine_kind() || k == linear_kind()
 }
 
+// @verify ensures result.pos == p.pos || result.pos == p.cur.end
 fn mode(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     if mode_token(kind(p)) { bump(p) } else { p }
 }
 
+// @verify ensures result.pos != p.pos
 fn required_mode(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let q = mode(p);
     if ate(p, q) {
@@ -481,6 +570,7 @@ fn required_mode(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures result.pos == p.pos || result.pos == p.cur.end
 fn pass(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let k = kind(p);
     if k == in_kind() || k == inout_kind() || k == sink_kind() {
@@ -490,24 +580,37 @@ fn pass(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     }
 }
 
-fn primitive(t: Tok) -> bool eff [Fail[ArithOverflow]] {
-    let primitive_word = match word(t.start, t.end) {
-        0x7538 => true,
-        0x753332 => true,
-        0x753634 => true,
-        0x693634 => true,
-        0x663332 => true,
-        0x663634 => true,
-        0x626f6f6c => true,
-        _ => false,
-    };
-    t.kind == lower_kind() && primitive_word
+// @verify ensures result == (k == 4 && (w == 0x7538 || w == 0x753332 || w == 0x753634
+// @verify     || w == 0x693634 || w == 0x663332 || w == 0x663634 || w == 0x626f6f6c))
+fn primitive(k: i64, w: i64) -> bool {
+    k == lower_kind()
+        && (w == u8_word()
+            || w == u32_word()
+            || w == u64_word()
+            || w == i64_word()
+            || w == f32_word()
+            || w == f64_word()
+            || w == bool_word())
 }
 
 // Literals: integer range and JSON string escapes are checked as the seed
 // does; `\u` escapes are rejected as unsupported. The seed accepts any
 // integer literal up to u128::MAX (`integer_magnitude`); Vesper has no
 // u128 conversion, so the range check compares digit strings.
+// @verify ensures (k == 2 || k == 11 || k == 25) ==> result == 0
+// @verify ensures (k == 29 || k == 34 || k == 35) ==> result == 1
+// @verify ensures (k == 3 || k == 5 || k == 10 || k == 33) ==> result == 2
+// @verify ensures (k == 0 || k == 6 || k == 13 || k == 17 || k == 20 || k == 21 || k == 28)
+// @verify     ==> result == 3
+// @verify ensures (k == 1 || k == 15 || k == 18 || k == 23 || k == 27 || k == 36)
+// @verify     ==> result == 4
+// @verify ensures (k == 37 || k == 38) ==> result == 5
+// @verify ensures (k == 7 || k == 8 || k == 16 || k == 19 || k == 24 || k == 31)
+// @verify     ==> result == 6
+// @verify ensures (k == 22 || k == 26 || k == 30) ==> result == 7
+// @verify ensures (k == 4 || k == 14 || k == 32) ==> result == 8
+// @verify ensures (k == 9 || k == 12) ==> result == 9
+// @verify ensures (k < 0 || k >= 39) ==> result == 5
 fn max_u128_digit(k: i64) -> i64 {
     match k {
         0 => 3,
@@ -553,6 +656,7 @@ fn max_u128_digit(k: i64) -> i64 {
 }
 
 // First byte of the significant digits: skips leading zeros and `_`.
+// @verify ensures result >= i
 fn first_significant(i: i64, end: i64) -> i64 eff [Fail[ArithOverflow]] {
     let c = source_byte(i);
     if i < end && (c == zero_byte() || c == underscore_byte()) {
@@ -562,6 +666,7 @@ fn first_significant(i: i64, end: i64) -> i64 eff [Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures i >= end ==> result == n
 fn digit_count(i: i64, end: i64, n: i64) -> i64 eff [Fail[ArithOverflow]] {
     if i >= end {
         n
@@ -573,11 +678,13 @@ fn digit_count(i: i64, end: i64, n: i64) -> i64 eff [Fail[ArithOverflow]] {
 }
 
 // u128::MAX has 39 decimal digits.
+// @verify ensures result == 39
 fn u128_max_digits() -> i64 {
     39
 }
 
 // Compares 39 decimal digits with u128::MAX: positive when larger.
+// @verify ensures i >= end ==> result == 0
 fn compare_max(i: i64, end: i64, k: i64) -> i64 eff [Fail[ArithOverflow]] {
     if i >= end {
         0
@@ -596,6 +703,7 @@ fn compare_max(i: i64, end: i64, k: i64) -> i64 eff [Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures t.start == t.end ==> result == decimal_radix()
 fn literal_radix(t: Tok) -> i64 eff [Fail[ArithOverflow]] {
     if t.end - t.start > 1 && source_byte(t.start) == zero_byte() {
         prefix_radix(source_byte(t.start + 1))
@@ -605,6 +713,7 @@ fn literal_radix(t: Tok) -> i64 eff [Fail[ArithOverflow]] {
 }
 
 // The seed rejects literals above u64::MAX and prefixes without digits.
+// @verify ensures at >= end ==> result == end
 fn integer_digit_end(at: i64, end: i64) -> i64 eff [Fail[ArithOverflow]] {
     if at >= end {
         end
@@ -615,6 +724,7 @@ fn integer_digit_end(at: i64, end: i64) -> i64 eff [Fail[ArithOverflow]] {
     }
 }
 
+// @verify ensures t.kind != suffixed_integer_kind() ==> result.start == t.start
 fn integer_digits(t: Tok) -> Tok eff [Fail[ArithOverflow]] {
     if t.kind != suffixed_integer_kind() {
         return t;
@@ -628,6 +738,7 @@ fn integer_digits(t: Tok) -> Tok eff [Fail[ArithOverflow]] {
     tok(int_kind(), t.start, integer_digit_end(start, t.end))
 }
 
+// @verify ensures token.kind != suffixed_integer_kind() && token.start == token.end ==> !result
 fn int_over(token: Tok) -> bool eff [Fail[ArithOverflow]] {
     let t = integer_digits(token);
     let radix = literal_radix(t);
@@ -659,14 +770,19 @@ fn int_over(token: Tok) -> bool eff [Fail[ArithOverflow]] {
 }
 
 // `a` and `A` less ten, so that a letter maps to its hexadecimal digit value.
+// @verify ensures result == 87
 fn lower_hex_offset() -> i64 {
     87
 }
 
+// @verify ensures result == 55
 fn upper_hex_offset() -> i64 {
     55
 }
 
+// @verify ensures (c >= 97) ==> result == wrapping_sub(c, 87)
+// @verify ensures (c >= 65 && c < 97) ==> result == wrapping_sub(c, 55)
+// @verify ensures (c < 65) ==> result == wrapping_sub(c, 48)
 fn hex_digit(c: i64) -> i64 {
     if c >= lower_a_byte() {
         wrapping_sub(c, lower_hex_offset())
@@ -678,10 +794,12 @@ fn hex_digit(c: i64) -> i64 {
 }
 
 // Value saturated above 2^40, enough for the region-capacity check.
+// @verify ensures result == 1099511627776
 fn small_value_limit() -> i64 {
     1099511627776
 }
 
+// @verify ensures i >= end ==> result == v
 fn small_value(i: i64, end: i64, base: i64, v: i64) -> i64 eff [Fail[ArithOverflow]] {
     if i >= end || v > small_value_limit() {
         v
@@ -695,6 +813,7 @@ fn small_value(i: i64, end: i64, base: i64, v: i64) -> i64 eff [Fail[ArithOverfl
     }
 }
 
+// @verify ensures t.start == t.end ==> result == 0
 fn int_small(t: Tok) -> i64 eff [Fail[ArithOverflow]] {
     let radix = literal_radix(t);
     let start = if radix == decimal_radix() {
@@ -706,6 +825,8 @@ fn int_small(t: Tok) -> i64 eff [Fail[ArithOverflow]] {
 }
 
 // Simple cooked escapes.
+// @verify ensures result == (d == 34 || d == 39 || d == 48 || d == 92
+// @verify         || d == 110 || d == 114 || d == 116)
 fn simple_escape(d: i64) -> bool {
     match d {
         34 => true,
@@ -719,10 +840,13 @@ fn simple_escape(d: i64) -> bool {
     }
 }
 
+// @verify ensures result == ((48 <= c && c <= 57) || (65 <= c && c <= 70)
+// @verify         || (97 <= c && c <= 102))
 fn escape_digit(c: i64) -> bool {
     is_hex(c) && c != underscore_byte()
 }
 
+// @verify ensures result > i
 fn hex_byte_end(start: i64, i: i64, end: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
     if i + 2 <= end && escape_digit(source_byte(i)) && escape_digit(source_byte(i + 1)) {
         i + 2
@@ -732,22 +856,27 @@ fn hex_byte_end(start: i64, i: i64, end: i64) -> i64 eff [Fail[Diag], Fail[Arith
 }
 
 // Unicode scalar values: at most six hex digits, up to U+10FFFF, no surrogates.
+// @verify ensures result == 6
 fn max_escape_digits() -> i64 {
     6
 }
 
+// @verify ensures result == 1114111
 fn max_unicode_scalar() -> i64 {
     0x10ffff
 }
 
+// @verify ensures result == 55296
 fn surrogate_first() -> i64 {
     0xd800
 }
 
+// @verify ensures result == 57343
 fn surrogate_last() -> i64 {
     0xdfff
 }
 
+// @verify ensures result > i
 fn braced_scalar_end(
     start: i64,
     i: i64,
@@ -771,6 +900,7 @@ fn braced_scalar_end(
     }
 }
 
+// @verify ensures i >= end ==> result == 0
 fn check_escapes(
     start: i64,
     i: i64,
@@ -804,8 +934,9 @@ fn check_escapes(
     }
 }
 
-fn at_literal(p: P) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
-    let k = kind(p);
+// @verify ensures result == (k == 5 || k == 6 || k == 7 || k == 30 || k == 31
+// @verify     || k == 99 || k == 100 || k == 101 || k == 102 || k == 103)
+fn at_literal(k: i64) -> bool {
     k == float_kind()
         || k == int_kind()
         || k == string_kind()
@@ -818,6 +949,7 @@ fn at_literal(p: P) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
         || k == suffixed_float_kind()
 }
 
+// @verify ensures result.pos == p.cur.end
 fn literal(p: P) -> P eff [Fail[Diag], Fail[ArithOverflow]] {
     let t = nth(p, 0);
     if (t.kind == int_kind() || t.kind == suffixed_integer_kind()) && int_over(t) {

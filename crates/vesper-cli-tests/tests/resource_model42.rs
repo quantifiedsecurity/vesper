@@ -1044,26 +1044,22 @@ fn control_fixtures(base: &Fixture) {
                 &read_source(&directory.join(format!("{module}.lean"))).text,
             )
             .success();
-        if module == "ResourceSnapshotTotal" {
-            let raw = original.audit(module, &roots);
-            assert!(!raw.status.success());
-            let report = raw.json();
-            assert_eq!(report["status"], "error");
-            assert!(
-                report["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("unsupported unsafe or partial artifact declaration")
-            );
-        }
+        // The direct audit and the independent projection must both retain
+        // the logical definitions, including the safe helper-like name.
+        let raw = positive_audit(&original, module, &roots);
         let projected = original.project(
             module,
             &format!("{module}Kernel"),
             &BTreeSet::from([module.to_owned()]),
         );
         assert_eq!(projected.report["omitted_constants"], omissions);
+        assert_eq!(
+            raw["checked_constants"],
+            projected.report["retained_constants"]
+        );
         let all_roots = all_projection_roots(&projected, &roots);
         let audited = positive_audit(&projected.fixture, &projected.module, &all_roots);
+        assert_eq!(raw["theorems"], audited["theorems"]);
         assert_eq!(
             audited["checked_constants"],
             projected.report["output_constants"]
@@ -1081,6 +1077,16 @@ fn control_fixtures(base: &Fixture) {
                 &read_source(&directory.join(format!("{module}.lean"))).text,
             )
             .success();
+        // A genuine partial or unsafe declaration must still fail direct
+        // replay, even if it mimics the compiler's recursion suffix.
+        let raw = original.audit(module, &[format!("{module}.anchor")]);
+        assert!(
+            raw.diagnostic()
+                .contains("unsupported unsafe or partial artifact declaration"),
+            "{}",
+            raw.diagnostic()
+        );
+        assert_audit_error(raw, module);
         let (output, projected, _, _) =
             original.snapshot_attempt(module, &format!("{module}Kernel"));
         assert!(!output.status.success());

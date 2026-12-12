@@ -59,7 +59,7 @@ inductive Prog (α : Type) where
 abbrev Tape := List (Nat × Nat)
 
 /-- Run against a live environment indexed by position and question. -/
-def recordRun {α : Type} (env : Nat → Nat → Nat) : Nat → Prog α → α × Tape
+noncomputable def recordRun {α : Type} (env : Nat → Nat → Nat) : Nat → Prog α → α × Tape
   | _, .pure a => (a, [])
   | pos, .ask op k =>
     let answer := env pos op
@@ -69,7 +69,7 @@ def recordRun {α : Type} (env : Nat → Nat → Nat) : Nat → Prog α → α �
 /-- Run answering from the tape only. Returns the result, the events it
 re-recorded and the unconsumed rest; fails if the program asks a different
 question than the one recorded or the tape runs out. -/
-def replay {α : Type} : Tape → Prog α → Option (α × Tape × Tape)
+noncomputable def replay {α : Type} : Tape → Prog α → Option (α × Tape × Tape)
   | rest, .pure a => some (a, [], rest)
   | [], .ask _ _ => none
   | (op', answer) :: rest, .ask op k =>
@@ -115,12 +115,8 @@ theorem replay_ignores_environment {α : Type} (env env' : Nat → Nat → Nat) 
 
 /-! ## Step-back from a snapshot -/
 
-def runSteps {S E : Type} (step : S → E → Option S) : S → List E → Option S
-  | s, [] => some s
-  | s, e :: es =>
-    match step s e with
-    | some s' => runSteps step s' es
-    | none => none
+def runSteps {S E : Type} (step : S → E → Option S) (initial : S) (events : List E) : Option S :=
+  events.foldlM step initial
 
 theorem replay_from_snapshot {S E : Type} (step : S → E → Option S) :
     ∀ (s : S) (pre post : List E),
@@ -130,7 +126,7 @@ theorem replay_from_snapshot {S E : Type} (step : S → E → Option S) :
   | nil => intro post; simp [runSteps]
   | cons e es ih =>
     intro post
-    simp only [List.cons_append, runSteps]
+    simp only [List.cons_append, runSteps, List.foldlM_cons]
     cases step s e with
     | none => rfl
     | some s' => exact ih s' post
@@ -206,7 +202,7 @@ theorem check_minted :
   | nil => intro s s' h i hi; simp [checkLog, runSteps] at h; subst h; exact Or.inl hi
   | cons h hs ih =>
     intro s s' hc i hi
-    simp only [checkLog, runSteps] at hc
+    simp only [checkLog, runSteps, List.foldlM_cons] at hc
     cases hstep : step s h with
     | none => rw [hstep] at hc; cases hc
     | some t =>
@@ -236,7 +232,7 @@ theorem lineage_creation_precedes (pre post : List Hop) (h : Hop) (st : St)
   | none => rw [hpre] at hc; cases hc
   | some s =>
     rw [hpre] at hc
-    simp only [Option.bind_some, runSteps] at hc
+    simp only [Option.bind_some, runSteps, List.foldlM_cons] at hc
     cases hstep : step s h with
     | none => rw [hstep] at hc; cases hc
     | some t =>

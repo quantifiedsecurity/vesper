@@ -1,0 +1,179 @@
+// Read-only size projections on generic collection records. For an arbitrary
+// word, bit equality proves extensional equality. For an emptiness query the
+// atom instead denotes equality to zero. Both observations can vary freely.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, kind, ordinary_module, spells, take_word, unlocated,
+    words
+};
+use self::pact_contract::symbol;
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{check_with_receipts, UNKNOWN, INVALID, VERIFIED};
+use @vesper/coma::recipe::{formula_new, atom, assertion, assume};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_eof, k_lower, k_upper};
+use @vesper/front::util::w32;
+
+fn observe(inout p: Parser, in src: Slice[u8]) -> Option[(u32, bool)] {
+    if !words(inout p, in src, in "self .") {
+        return Option::None;
+    }
+    let field = symbol(inout p, k_lower())?;
+    let sequence = take_word(inout p, in src, in ".");
+    if sequence && !words(inout p, in src, in "len ( )") {
+        return Option::None;
+    }
+    Option::Some((field, sequence))
+}
+
+fn fields(inout p: Parser, in src: Slice[u8], owner: u32, field: u32, sequence: bool) -> bool {
+    if !words(inout p, in src, in "pub struct")
+        || symbol(inout p, k_upper()) != Option::Some(owner)
+        || !words(inout p, in src, in "[ K , V ] {")
+    {
+        return false;
+    }
+    let mut found = false;
+    loop {
+        let target = symbol(inout p, k_lower()) == Option::Some(field);
+        if !take_word(inout p, in src, in ":") {
+            return false;
+        }
+        let seq = take_word(inout p, in src, in "ChunkSeq");
+        if seq {
+            if !take_word(inout p, in src, in "[")
+                || !(take_word(inout p, in src, in "K")
+                    || take_word(inout p, in src, in "V")
+                    || take_word(inout p, in src, in "u64"))
+                || !take_word(inout p, in src, in "]")
+            {
+                return false;
+            }
+        } else if !take_word(inout p, in src, in "u64") {
+            return false;
+        }
+        if target {
+            if found || sequence != seq {
+                return false;
+            }
+            found = true;
+        }
+        if !take_word(inout p, in src, in ",") {
+            break;
+        }
+    }
+    found && take_word(inout p, in src, in "}") && kind(in p) == k_eof()
+}
+
+fn projection(agrees: bool, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let observed = atom(inout f)?;
+    let truth = assume(inout f, observed, observed)?;
+    let actual = if agrees { observed } else { atom(inout f)? };
+    let left = assume(inout f, observed, actual)?;
+    let right = assume(inout f, actual, observed)?;
+    let same = assertion(inout f, left, right)?;
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        truth,
+        same,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !words(inout p, in src, in "impl [ K : mod copy +")
+        || !(take_word(inout p, in src, in "Ord") || words(inout p, in src, in "Eq + Hash"))
+        || !words(inout p, in src, in ", V : mod affine ]")
+    {
+        return Option::None;
+    }
+    let owner = symbol(inout p, k_upper())?;
+    if !words(inout p, in src, in "[ K , V ] { pub fn")
+        || (!all && !spells(in p, in src, in name))
+    {
+        return Option::None;
+    }
+    symbol(inout p, k_lower())?;
+    if !words(inout p, in src, in "( in self ) ->") {
+        return Option::None;
+    }
+    let empty = take_word(inout p, in src, in "bool");
+    if !empty && !take_word(inout p, in src, in "u64") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result ==")
+        || (empty && !take_word(inout p, in src, in "("))
+    {
+        return Option::None;
+    }
+    let (field, sequence) = observe(inout p, in src)?;
+    if empty && !words(inout p, in src, in "== 0 )") {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let agrees = if !empty && take_word(inout p, in src, in "0") {
+        false
+    } else {
+        let (actual, length) = observe(inout p, in src)?;
+        if actual != field || sequence != length {
+            return Option::None;
+        }
+        let inverted = empty && take_word(inout p, in src, in "!=");
+        if empty
+            && ((!inverted && !take_word(inout p, in src, in "=="))
+                || !take_word(inout p, in src, in "0"))
+        {
+            return Option::None;
+        }
+        ! inverted
+    };
+    if !words(inout p, in src, in "} }") || !fields(inout p, in src, owner, field, sequence) {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let source = String::from_utf8(in erased.as_slice())?;
+    // Generic impls are checked before monomorphization. The grammar above
+    // discharges typing directly: only a borrowed u64 or ChunkSeq length
+    // can be observed, with no other methods or writes in the closed unit.
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in source.as_str())
+        || !checked_collects_clean(in source.as_str())
+    {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = projection(agrees, budget, inout receipts).unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

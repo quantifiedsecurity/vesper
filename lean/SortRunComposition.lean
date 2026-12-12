@@ -1,4 +1,5 @@
 import Init.Data.List.Sort.Lemmas
+import Init.Data.BitVec.Lemmas
 
 /-! List-level obligations for the runs in `@vesper-std/sort`. A leaf carries
 one input element. Nodes merge contiguous runs, including appending a
@@ -238,6 +239,43 @@ theorem insertion_frame (x hole : α) (rev pre post : List α) :
         _ = pre ++ shiftInsert cmp x rest ++ y :: post := ih y (y :: post)
         _ = _ := by simp [shiftInsert, h, List.append_assoc]
     · simp [insertInto, shiftInsert, h, List.append_assoc]
+
+/-- Branching before the addition implements the clamped run boundary,
+including when the unsigned subtraction wraps. -/
+theorem run_end_word (start width limit : BitVec 64) :
+    (if width ≤ limit - start then start + width else limit) =
+      start + (if width < limit - start then width else limit - start) := by
+  have finish : start + (limit - start) = limit := by
+    rw [BitVec.add_comm, BitVec.sub_add_cancel]
+  by_cases shorter : width < limit - start
+  · simp [shorter, BitVec.le_of_lt shorter]
+  · simp only [shorter, ite_false, finish]
+    split
+    · rename_i fits
+      have same : width = limit - start := BitVec.le_antisymm fits (Nat.le_of_not_lt shorter)
+      rw [same, finish]
+    · rfl
+
+/-- The caller's index-order invariant rules out wrapping and gives the
+same exclusive boundary as the list-level split. -/
+theorem run_end_word_toNat (start width limit : BitVec 64) (ordered : start ≤ limit) :
+    (if width ≤ limit - start then start + width else limit).toNat =
+      start.toNat + min width.toNat (limit.toNat - start.toNat) := by
+  have distance := BitVec.toNat_sub_of_le ordered
+  have startLe : start.toNat ≤ limit.toNat := ordered
+  split
+  · rename_i fits
+    have widthLe : width.toNat ≤ limit.toNat - start.toNat := by
+      rw [← distance]
+      exact fits
+    have limitFits := limit.isLt
+    rw [Nat.min_eq_left widthLe, BitVec.toNat_add_of_lt (by omega)]
+  · rename_i clipped
+    have widthGe : limit.toNat - start.toNat ≤ width.toNat := by
+      have tooWide : ¬ width.toNat ≤ (limit - start).toNat := clipped
+      omega
+    rw [Nat.min_eq_right widthGe]
+    omega
 
 -- During the initial loop, run_end selects this bounded prefix. A
 -- completed prefix stays in place while the loop advances to the tail.
@@ -640,3 +678,6 @@ theorem stableSort_contract (laws : Lawful cmp) (width : Nat) (positive : 0 < wi
       · exact .large (by omega) initial (mergeBuffers_steps cmp positive runs _ (by simp [size]))
 
 end Vesper.SortRunComposition
+
+#print axioms Vesper.SortRunComposition.run_end_word
+#print axioms Vesper.SortRunComposition.run_end_word_toNat

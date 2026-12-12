@@ -2,7 +2,8 @@
 
 load("./certificate-replay.axl", "build_receipt_checker", "expect_rejection", "replay_files")
 load("./lib/bazel_exec.axl", "executable")
-load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/verify-comments.axl", "lift_header")
 
 _MAX_U64 = 18446744073709551615
 _PACKAGE = "packages/vesper-verify-source/kernel-audit"
@@ -212,4 +213,90 @@ test_source_receipts = task(
     summary = "Check cold, cached and explicitly trusted source proofs through the independent kernel",
     implementation = _test,
     args = {"tool_args": args.trailing_var_args(description = "Optional Stage2 compiler from this checkout.")},
+)
+
+# One complete declaration per file. The exporter sees the lifted contract.
+# The independent parser must start at the original file, including its
+# annotation, and check the connection to the same manifest and receipt.
+_PROJECTION = "datatype_projection"
+_ADDITION = "lrat_addition"
+_GUARDS = {
+    _PROJECTION: "can_project",
+    _ADDITION: "lrat_addition_allowed",
+    "refutation_step": "refutation_step_allowed",
+    "rup_occurrence": "rup_occurrence_allowed",
+}
+_GUARD_ROOT = "packages/vesper-cert/src/"
+_GUARD_RUNNER = "tools/proof-audit/GuardReplay.lean"
+
+def _guard_result(ctx, root, checker, source, manifest, receipt, rule, label, valid):
+    lean, env = checker
+    args = ["--run", _GUARD_RUNNER, source, manifest, receipt, _GUARDS[rule]]
+    result = command(ctx, lean, args, root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    code, expected = (0, "accepted") if valid else (1, "rejected")
+    if exit_code(result.status) != code or result.stdout.strip() != expected or result.stderr:
+        fail("Guard replay %s expected %s, got %d: %s%s" % (label, expected, exit_code(result.status), result.stdout, result.stderr))
+    ctx.std.io.stdout.write("%s: %s\n" % (label, expected))
+
+def _guard_mutants(ctx, root, original):
+    claim = "// @verify ensures result == (is_constructor && equal_instances && field_present)"
+    operands = "equal_instances && field_present"
+    changed = "equal_instances || field_present"
+    return {
+        "missing claim": original.replace(claim, ""),
+        "changed body": original.replace(operands, changed).replace(claim.replace(operands, changed), claim),
+        "changed body and claim": original.replace(operands, changed),
+        "duplicate parameter": original.replace("field_present: bool", "is_constructor: bool"),
+        "extra declaration": original + "\nfn extra() -> bool { true }\n",
+        "substituted source": ctx.std.fs.read_to_string(root + "/" + _GUARD_ROOT + _ADDITION + ".ves"),
+    }
+
+def _guard_checks(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    args = ctx.args.tool_args
+    if len(args) > 1:
+        fail("usage: aspect ci verify-guard-receipts -- [STAGE2_COMPILER]")
+    compiler = root_path(ctx.std.env.current_dir(), args[0]) if args else ""
+    work = scratch_dir(ctx, "vesper-guard-replay-")
+    runtime, binary = _build(ctx, root, work, compiler)
+    checker = build_receipt_checker(ctx, root, work)
+    lean, env = checker
+    check(ctx, lean, ["-j1", "-DwarningAsError=true", "-o", work + "/GuardSource.olean", "lean/GuardSource.lean"], root, env)
+    fs = ctx.std.fs
+    fs.write(work + "/component.txt", "")
+    fs.write(work + "/pins.txt", "")
+    receipt, manifest = work + "/receipt.bin", work + "/obligations.json"
+    for name in _GUARDS:
+        path = root + "/" + _GUARD_ROOT + name + ".ves"
+        original = fs.read_to_string(path)
+        fs.write(work + "/input.ves", lift_header(original))
+        if not _export(ctx, root, work, runtime, binary, False, complete = True):
+            fail("Missing complete export for " + name)
+        replay_files(ctx, root, manifest, receipt, checker = checker)
+        _guard_result(ctx, root, checker, path, manifest, receipt, name, name, True)
+        # Supplying a valid source and its own matching proof for a different
+        # rule must fail, even if every manifest entry has the correct key.
+        other = _ADDITION if name == _PROJECTION else _PROJECTION
+        _guard_result(ctx, root, checker, path, manifest, receipt, other, name + " as " + other, False)
+        if name == _PROJECTION:
+            mutants = _guard_mutants(ctx, root, original)
+            if len({value: True for value in mutants.values()}) != len(mutants):
+                fail("Guard controls must be distinct")
+            for label, mutant in mutants.items():
+                if mutant == original:
+                    fail("Ineffective mutation: " + label)
+                wrong = work + "/mutant.ves"
+                fs.write(wrong, mutant)
+                _guard_result(ctx, root, checker, wrong, manifest, receipt, name, label, False)
+            fs.copy(receipt, work + "/prior-projection.bin")
+        elif name == _ADDITION:
+            _guard_result(ctx, root, checker, path, manifest, work + "/prior-projection.bin", name, "substituted receipt", False)
+    return 0
+
+test_guard_receipts = task(
+    group = ["ci"],
+    kind = "verify-guard-receipts",
+    summary = "Check raw production guard declarations against their exported Boolean obligations and receipts",
+    implementation = _guard_checks,
+    args = {"tool_args": args.trailing_var_args(description = "Optional Stage 2 compiler from this checkout.")},
 )

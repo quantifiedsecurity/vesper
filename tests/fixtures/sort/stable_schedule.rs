@@ -19,6 +19,7 @@ enum V {
     ScratchView,
     Length,
     Run,
+    InitialWidth,
     Width,
     Doubled,
     Lo,
@@ -85,6 +86,7 @@ struct State<'a> {
 const STABLE: &str = "vesper_2std__sort__stable__";
 const UNSTABLE: &str = "vesper_2std__sort__unstable__";
 const RUN_END: &str = "vesper_2std__sort__stable__run_1end";
+const MIN_U64: &str = "vesper_2std__sort__stable__min_1u64";
 const INITIAL_RUN: i128 = 16;
 
 impl State<'_> {
@@ -134,7 +136,9 @@ impl State<'_> {
                     .keys()
                     .find(|key| key.ends_with("_in_scratch"))
                     .unwrap();
-                assert_eq!(self.slots.insert(w, Width), Some(Run));
+                // The first pass starts at min(run, n). Require the clamp
+                // before abstracting to an arbitrary loop-header width.
+                assert_eq!(self.slots.insert(w, Width), Some(InitialWidth));
                 assert_eq!(
                     self.slots.insert(side, Bool(self.case.in_scratch)),
                     Some(Bool(false))
@@ -201,6 +205,10 @@ impl State<'_> {
                 == Some(self.instance)
         };
         match inputs {
+            [Run, Length] if name == MIN_U64 && matches!(self.function, Function::MergeRuns) => {
+                assert!(args.iter().all(|a| a.pass == Pass::In));
+                InitialWidth
+            }
             [Lo, Word(INITIAL_RUN) | Width, Length] if name == RUN_END => Mid,
             [Mid, Width, Length] if name == RUN_END => Hi,
             [Width, Width, Length] if name == RUN_END => Doubled,

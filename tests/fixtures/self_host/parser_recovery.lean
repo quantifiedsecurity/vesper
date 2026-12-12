@@ -4,6 +4,8 @@ open Vesper
 local instance : Effect_Fail ArithOverflow Option where
   raise _ := none
 
+abbrev encodeDiagnostic := encode (m := Option)
+
 private theorem mul_failure (code offset : Int64)
     (hm : inI64 (code.toInt * result_code_scale.toInt) = false) :
     encode (m := Option) code offset = none := by

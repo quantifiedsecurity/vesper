@@ -166,6 +166,117 @@ private theorem owner_address {i : Nat} (hi : i < syntax_token_budget.toInt.toNa
     (ownerCell i).toInt = 16 + (i : Int) * 4 + 3 :=
   token_address (field := syntax_parent_field.toInt.toNat) hi (by decide)
 
+def storedToken (cells : Cells) (i : Nat) : Tok :=
+  ⟨cells (tokenCell i 0), cells (tokenCell i syntax_start_field.toInt.toNat),
+    cells (tokenCell i syntax_end_field.toInt.toNat)⟩
+
+private theorem observed_cell (addr : Int64) (lo : 0 ≤ addr.toInt)
+    (hi : addr.toInt < syntax_buffer_cells.toInt) :
+    syntax_cell (m := Memory) addr = fun cells => some (cells addr, cells) := by
+  have nonnegative : ¬ addr < 0 := Int64.not_lt.mpr (Int64.le_iff_toInt_le.mpr lo)
+  have inside : ¬ addr ≥ syntax_buffer_cells := Int64.not_le.mpr (Int64.lt_iff_toInt_lt.mpr hi)
+  simp only [syntax_cell, decide_eq_false nonnegative, decide_eq_false inside, Bool.or_self,
+    Bool.false_eq_true, ite_false, bind_pure]
+  rfl
+
+-- Read the actual record through the extracted checked address calculations
+-- and all three effectful loads. A misplaced column invalidates this equality.
+theorem syntax_tok_readback (cells : Cells) (i : Nat) (row : i < syntax_token_budget.toInt.toNat) :
+    syntax_tok (m := Memory) (Int64.ofNat i) cells = some (storedToken cells i, cells) := by
+  have val := token_address (field := 0) row (by decide)
+  have start := token_address (field := syntax_start_field.toInt.toNat) row (by decide)
+  have stop := token_address (field := syntax_end_field.toInt.toNat) row (by decide)
+  let base := syntax_token_base + Int64.ofNat i * syntax_token_cells
+  change (base + 0).toInt = 16 + (i : Int) * 4 + 0 at val
+  rw [Int64.add_zero, Int.add_zero] at val
+  change base.toInt = 16 + (i : Int) * 4 at val
+  change (base + syntax_start_field).toInt = 16 + (i : Int) * 4 + 1 at start
+  change (base + syntax_end_field).toInt = 16 + (i : Int) * 4 + 2 at stop
+  change i < 65537 at row
+  have size : syntax_buffer_cells.toInt = 1048576 := rfl
+  have kindRead := observed_cell base (by omega) (by omega)
+  have startRead := observed_cell (base + syntax_start_field) (by omega) (by omega)
+  have stopRead := observed_cell (base + syntax_end_field) (by omega) (by omega)
+  have index := Int64.toInt_ofNat_of_lt (n := i) (by omega)
+  have product := Int64.toInt_ofNat_of_lt (n := i * 4) (by omega)
+  rw [Int64.ofNat_mul] at product
+  change (Int64.ofNat i * syntax_token_cells).toInt = ((i * 4 : Nat) : Int) at product
+  have mulOk : inI64 ((Int64.ofNat i).toInt * syntax_token_cells.toInt) = true := by
+    change decide (_ ≤ _ * (4 : Int) ∧ _ * 4 ≤ _) = true
+    exact decide_eq_true (by omega)
+  have baseOk : inI64 (syntax_token_base.toInt + (Int64.ofNat i * syntax_token_cells).toInt) = true := by
+    change decide (_ ≤ (16 : Int) + _ ∧ 16 + _ ≤ _) = true
+    exact decide_eq_true (by omega)
+  have startOk : inI64 (base.toInt + syntax_start_field.toInt) = true := by
+    change decide (_ ≤ _ + (1 : Int) ∧ _ + 1 ≤ _) = true
+    exact decide_eq_true (by omega)
+  have stopOk : inI64 (base.toInt + syntax_end_field.toInt) = true := by
+    change decide (_ ≤ _ + (2 : Int) ∧ _ + 2 ≤ _) = true
+    exact decide_eq_true (by omega)
+  dsimp only [base] at kindRead startRead stopRead startOk stopOk
+  simp only [syntax_tok, mulOk, baseOk, startOk, stopOk, Bool.not_true, Bool.false_eq_true,
+    ite_false, pure_bind, kindRead, startRead, stopRead, storedToken, tokenCell, show Int64.ofNat 0 = 0 from rfl,
+    Int64.add_zero]
+  rfl
+
+-- The three source postconditions, including actual state-preserving reads.
+-- Indices and the count subtraction here have the source's signed word type.
+def observedContract (cells : Cells) (length : Int64) : Prop :=
+  ∃ count : Int64, syntax_cell (m := Memory) syntax_token_count_cell cells = some (count, cells) ∧
+    0 < count ∧ inI64 (count.toInt - 1) = true ∧
+    (∃ last, syntax_tok (m := Memory) (count - 1) cells = some (last, cells) ∧
+      last.kind = eof_kind ∧ last.start = length) ∧
+    ∀ i : Int64, 0 ≤ i → i < count - 1 →
+      ∃ t, syntax_tok (m := Memory) i cells = some (t, cells) ∧
+        (is_trivia t.kind = false →
+          ∃ owner, syntax_cell (m := Memory)
+            (syntax_token_base + i * syntax_token_cells + syntax_parent_field) cells =
+              some (owner, cells) ∧ 1 < owner)
+
+theorem observe_rows (cells : Cells) (length : Int64)
+    (positive : 0 < (cells syntax_token_count_cell).toInt)
+    (capacity : (cells syntax_token_count_cell).toInt.toNat ≤ syntax_token_budget.toInt.toNat)
+    (rows : let last := (cells syntax_token_count_cell).toInt.toNat - 1
+            (storedToken cells last).kind = eof_kind ∧ (storedToken cells last).start = length ∧
+            ∀ i < last, is_trivia (storedToken cells i).kind = false → 1 < (cells (ownerCell i)).toInt) :
+    observedContract cells length := by
+  let count := cells syntax_token_count_cell
+  let last := count.toInt.toNat - 1
+  change 0 < count.toInt at positive
+  change count.toInt.toNat ≤ 65537 at capacity
+  have lastRow : last < syntax_token_budget.toInt.toNat := by
+    change count.toInt.toNat - 1 < 65537
+    omega
+  have sub : (count - 1).toInt = count.toInt - 1 := by
+    rw [Int64.toInt_sub]
+    exact Int.bmod_eq_of_le (by change -9223372036854775808 ≤ count.toInt - 1; omega)
+      (by change count.toInt - 1 < 9223372036854775808; omega)
+  have lastWord : count - 1 = Int64.ofNat last := by
+    apply Int64.toInt_inj.mp
+    rw [sub, Int64.toInt_ofNat_of_lt (by change count.toInt.toNat - 1 < 9223372036854775808; omega)]
+    dsimp only [last]
+    omega
+  refine ⟨count, ?_, Int64.lt_iff_toInt_lt.mpr positive, decide_eq_true (by omega), ?_, ?_⟩
+  · rw [observed_cell _ (by decide) (by decide)]
+  · rw [lastWord]
+    exact ⟨_, syntax_tok_readback cells last lastRow, rows.1, rows.2.1⟩
+  intro i lo hi
+  have low : 0 ≤ i.toInt := Int64.le_iff_toInt_le.mp lo
+  have high := Int64.lt_iff_toInt_lt.mp hi
+  let n := i.toInt.toNat
+  have earlier : n < last := by dsimp only [n, last]; omega
+  have inside := Nat.lt_trans earlier lastRow
+  have index : i = Int64.ofNat n := by
+    apply Int64.toInt_inj.mp
+    rw [Int64.toInt_ofNat_of_lt (by dsimp only [n]; omega)]
+    exact (Int.toNat_of_nonneg low).symm
+  rw [index]
+  refine ⟨_, syntax_tok_readback cells n inside, fun significant => ?_⟩
+  have addr := owner_address inside
+  have bound : n < 65537 := inside
+  have read := observed_cell (ownerCell n) (by omega) (by change _ < 1048576; omega)
+  exact ⟨_, congrFun read cells, Int64.lt_iff_toInt_lt.mpr (rows.2.2 n earlier significant)⟩
+
 -- This is the exact successful poststate of the final attachment followed
 -- by syntax_close in parse_build. A change to either write is visible here.
 noncomputable def finish (first count : Nat) (cells : Cells) (last : Int64) : Option (Unit × Cells) := do

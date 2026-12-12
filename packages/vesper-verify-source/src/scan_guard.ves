@@ -1,0 +1,267 @@
+// Base-case postconditions over a leading comparison of immutable inputs.
+// The continuation is unconstrained: on that edge the antecedent is false.
+// The selected edge must return immediately, or be the complete then arm
+// of a tail expression. In particular a discarded if-expression never counts.
+use self::boolean_contract::{
+    Parser, Report, advance, erase_span, has_contract, kind, ordinary_module, spells, take_word,
+    unlocated, words
+};
+use self::scan_bound::identifier;
+use self::replay::Capture;
+use self::affine_state::{Arena, Inequality, new, variable, literal, contradiction_with_receipts};
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{INVALID, VERIFIED, REFUTED, UNKNOWN};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::kinds::{k_l_brace, k_r_brace, k_eof};
+use @vesper/front::util::w32;
+
+const EQUALITY_DIRECTIONS: u64 = 2;
+
+fn column(inout p: Parser, in src: Slice[u8], in params: ChunkSeq[u32]) -> Option[u64] {
+    let name = identifier(inout p, in src)?;
+    for i in 0..params.len() {
+        if params.try_get(i) == Option::Some(name) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn scalar(
+    inout p: Parser,
+    in src: Slice[u8],
+    in params: ChunkSeq[u32],
+    boolean: bool,
+    inout arena: Arena
+) -> Option[u64] {
+    if boolean {
+        if take_word(inout p, in src, in "true") {
+            return Option::Some(literal(inout arena, 1));
+        }
+        if take_word(inout p, in src, in "false") {
+            return Option::Some(literal(inout arena, 0));
+        }
+        return Option::None;
+    }
+    if take_word(inout p, in src, in "0") {
+        return Option::Some(literal(inout arena, 0));
+    }
+    let id = column(inout p, in src, in params)?;
+    variable(inout arena, id)
+}
+
+fn tail_else(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !words(inout p, in src, in "} else") {
+        return false;
+    }
+    // Restrict chained guards to a comparison of two pure byte reads.
+    // This keeps the boundary of the discarded arm syntactically explicit.
+    if take_word(inout p, in src, in "if") {
+        if !words(inout p, in src, in "source_byte (")
+            || identifier(inout p, in src) == Option::None
+            || !words(inout p, in src, in ") == source_byte (")
+            || identifier(inout p, in src) == Option::None
+            || !words(inout p, in src, in ") {")
+        {
+            return false;
+        }
+        let mut nested = 1u64;
+        while nested != 0 {
+            if kind(in p) == k_eof() {
+                return false;
+            }
+            if kind(in p) == k_l_brace() {
+                nested = wrapping_add(nested, 1);
+            } else if kind(in p) == k_r_brace() {
+                nested = wrapping_sub(nested, 1);
+            }
+            advance(inout p);
+        }
+        if !take_word(inout p, in src, in "else") {
+            return false;
+        }
+    }
+    if !take_word(inout p, in src, in "{") {
+        return false;
+    }
+    let mut depth = 1u64;
+    while depth != 0 {
+        if kind(in p) == k_eof() {
+            return false;
+        }
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if kind(in p) == k_r_brace() {
+            depth = wrapping_sub(depth, 1);
+        }
+        advance(inout p);
+    }
+    take_word(inout p, in src, in "}")
+}
+
+// Inputs are compared to each other or to zero, so any strict ordering
+// witness can be realized with signed values in the range [-arity,arity].
+pub fn discharge(
+    in arena: Arena,
+    in path: ChunkSeq[Inequality],
+    expected: u64,
+    actual: u64,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> u64 {
+    let empty = ChunkSeq::new[Inequality]();
+    if contradiction_with_receipts(
+        in arena,
+        in empty,
+        in path,
+        Option::None,
+        in clause,
+        budget,
+        inout receipts
+    )
+        != REFUTED
+    {
+        return INVALID;
+    }
+    let smaller = Inequality { lhs: actual, rhs: expected, strict: true };
+    let greater = Inequality { lhs: expected, rhs: actual, strict: true };
+    for violation in [smaller, greater] {
+        let status = contradiction_with_receipts(
+            in arena,
+            in empty,
+            in path,
+            Option::Some(violation),
+            in clause,
+            budget,
+            inout receipts
+        );
+        if status != VERIFIED {
+            return status;
+        }
+    }
+    VERIFIED
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    take_word(inout p, in src, in "pub");
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let function = identifier(inout p, in src)?;
+    if !take_word(inout p, in src, in "(") {
+        return Option::None;
+    }
+    let mut params = ChunkSeq::new[u32]();
+    loop {
+        let param = identifier(inout p, in src)?;
+        if param == function || !take_word(inout p, in src, in ":") {
+            return Option::None;
+        }
+        if take_word(inout p, in src, in "i64") {
+            params.push(param);
+        } else if !take_word(inout p, in src, in "bool") {
+            return Option::None;
+        }
+        if !take_word(inout p, in src, in ",") {
+            break;
+        }
+    }
+    if !words(inout p, in src, in ") ->") {
+        return Option::None;
+    }
+    let boolean = take_word(inout p, in src, in "bool");
+    if (!boolean && !take_word(inout p, in src, in "i64"))
+        || !words(inout p, in src, in "eff [ Fail [ ArithOverflow ] ]")
+    {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !take_word(inout p, in src, in "ensures") {
+        return Option::None;
+    }
+    let left = column(inout p, in src, in params)?;
+    let equal = take_word(inout p, in src, in "==");
+    if !equal && !take_word(inout p, in src, in ">=") {
+        return Option::None;
+    }
+    let right = column(inout p, in src, in params)?;
+    if !words(inout p, in src, in "== > result ==") {
+        return Option::None;
+    }
+    let mut arena = new(params.len());
+    let expected = scalar(inout p, in src, in params, boolean, inout arena)?;
+    let end = p.last_end;
+    if !words(inout p, in src, in "{ if")
+        || column(inout p, in src, in params)? != left
+        || !(
+            if equal {
+                take_word(inout p, in src, in "==")
+            } else {
+                take_word(inout p, in src, in ">=")
+            }
+        )
+        || column(inout p, in src, in params)? != right
+        || !take_word(inout p, in src, in "{")
+    {
+        return Option::None;
+    }
+    let immediate = take_word(inout p, in src, in "return");
+    let actual = scalar(inout p, in src, in params, boolean, inout arena)?;
+    if immediate {
+        if !words(inout p, in src, in "; }") {
+            return Option::None;
+        }
+    } else if !tail_else(inout p, in src) {
+        return Option::None;
+    }
+
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+        || !self::ghost_linear::ordinary_checked(in executable.as_str())
+    {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(EQUALITY_DIRECTIONS);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let x = variable(inout arena, left)?;
+    let y = variable(inout arena, right)?;
+    let mut path = ChunkSeq::new[Inequality]();
+    path.push(Inequality { lhs: y, rhs: x, strict: false });
+    if equal {
+        path.push(Inequality { lhs: x, rhs: y, strict: false });
+    }
+    let status = discharge(
+        in arena,
+        in path,
+        expected,
+        actual,
+        in src[start..end],
+        budget,
+        inout receipts
+    );
+    if status == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: status, start: start, end: end })
+}

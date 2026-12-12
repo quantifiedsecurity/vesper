@@ -59,6 +59,26 @@ private def words (b : ByteArray) := items b 1 b.size (word b)
 private def signed (n : Nat) : Int :=
   if n < 2^63 then (n : Int) else (n : Int) - 2^64
 
+private theorem signed_eq_int64 (x : UInt64) :
+    signed x.toNat = x.toInt64.toInt := by
+  change signed x.toNat = x.toBitVec.toInt
+  rw [BitVec.toInt_eq_toNat_cond, UInt64.toNat_toBitVec]
+  unfold signed
+  split <;> split <;> omega
+
+/-- The signed multipliers and divisors in mixed_receipt.read_signed use
+wrapping_i64 on the little-endian word. No mathematical precision is lost
+in the independent decoder, including at the signed minimum. -/
+theorem read_signed_exact {bytes : ByteArray} {pos n : Nat}
+    (h : Frame.readWord bytes pos = some n) :
+    n < 2^64 ∧ signed n = n.toUInt64.toInt64.toInt := by
+  obtain ⟨⟨value, stop⟩, found, eq⟩ := Option.map_eq_some_iff.mp h
+  change value = n at eq
+  subst value
+  have bound := (Vesper.KernelReceipt.readLE64_spec.mp found).2.2.2
+  exact ⟨bound, by rw [← signed_eq_int64, show n.toUInt64.toNat = n from Nat.mod_eq_of_lt bound]⟩
+
+
 private def maxLemmas := 256
 private def linkFields := 3
 private def equalityLemmaFields := 6

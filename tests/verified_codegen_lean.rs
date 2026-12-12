@@ -520,3 +520,92 @@ fn lean_x64_encoding_model_compiles_and_prints_the_rust_bytes() {
         vesper::verified_codegen::x64_encoding_listing(),
     );
 }
+
+/// Check actual linked function bodies for a nested call and caught overflow.
+/// The Lean probe also modifies each nonempty row and checks its rejection.
+#[test]
+fn lean_checks_scoped_compiler_images() {
+    use vesper::{check, parser, verified_codegen as vc};
+
+    let Ok(lean) = std::env::var("VESPER_LEAN") else {
+        eprintln!("VESPER_LEAN unset; scoped image replay skipped");
+        return;
+    };
+    const SOURCE: &str = "fn add(a: u8, b: u8) -> u8 eff [Fail[ArithOverflow]] { a + b }
+fn main() -> u8 { handle Fail[ArithOverflow] in { add(255, 1) } with { return value => value, raise(_, _) => 42, } }";
+    let parsed = parser::parse(SOURCE);
+    assert!(parsed.diagnostics.is_empty());
+    let checked = check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty());
+    let dir = scratch("scoped-images");
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let mut images = Vec::new();
+    for (name, target) in [
+        ("arm", vc::Target::AARCH64_LINUX),
+        ("x86", vc::Target::X86_64_LINUX),
+        ("riscv", vc::Target::RISCV64_LINUX),
+    ] {
+        let mut options = vc::Options::new(target);
+        options.optimize = false;
+        let artifact = vc::compile(&checked.world, "main", &options).expect("compile scoped call");
+        assert!(
+            artifact.certificate.is_ok(),
+            "missing certificate for {name}"
+        );
+        let image = dir.join(name);
+        std::fs::write(&image, artifact.bytes).unwrap();
+        images.push(image);
+    }
+    let models = model().parent().unwrap().to_owned();
+    for module in [
+        "VerifiedCodegen",
+        "CodegenRv64Encoding",
+        "CodegenRv64Semantics",
+        "CodegenA64Encoding",
+        "CodegenX64Encoding",
+        "CodegenComposition",
+        "CodegenControlFlow",
+        "CodegenValidation",
+        "CodegenFlowValidation",
+        "CodegenFailScope",
+        "CodegenCallEncoding",
+        "CodegenFrameImage",
+    ] {
+        let file = format!("{module}.lean");
+        std::fs::copy(models.join(&file), dir.join(&file)).unwrap();
+        let out = std::process::Command::new(&lean)
+            .current_dir(&dir)
+            .env("LEAN_PATH", &dir)
+            .args(["-j1", "-o", &format!("{module}.olean"), &file])
+            .output()
+            .expect("spawn Lean");
+        assert!(
+            out.status.success(),
+            "{module} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    const PROBE: &str = include_str!("fixtures/verified_codegen/frame_image_probe.lean");
+    std::fs::write(dir.join("Probe.lean"), PROBE).unwrap();
+    let replay = std::process::Command::new(lean)
+        .current_dir(&dir)
+        .env("LEAN_PATH", &dir)
+        .args(["-j1", "--run", "Probe.lean"])
+        .args(images)
+        .output()
+        .expect("run the compiler image probe");
+    assert!(
+        replay.status.success(),
+        "image check failed:\n{}\n{}",
+        String::from_utf8_lossy(&replay.stdout),
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    eprint!("{}", String::from_utf8_lossy(&replay.stdout));
+}

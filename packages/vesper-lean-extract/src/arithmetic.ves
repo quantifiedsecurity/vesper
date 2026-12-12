@@ -4,7 +4,7 @@ use @vesper/check-data::types::{Types, TyKind};
 use @vesper/check-data::util::{add};
 use self::build::{
     ARITH_OVERFLOW_TYPE, B, OP_ADD, OP_AND, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_LE, OP_MUL,
-    OP_SUB, T, U_BOOL_NOT, U_NEG
+    OP_LT, OP_MOD, OP_SUB, T, U_BOOL_NOT, U_NEG
 };
 use self::cfg::{NONE32};
 use self::tm::{
@@ -282,10 +282,44 @@ pub fn saturating_machine_integer(
     operand: T
 ) -> T {
     let exact = exact_machine_integer(inout builder, source, operand);
+    clamp_machine_integer(inout builder, target, in lean_type, exact)
+}
+
+fn clamp_machine_integer(inout builder: B, target: u64, in lean_type: Str, exact: T) -> T {
     let (minimum, maximum) = machine_integer_limits(inout builder, target);
     let upper_bounded = gapp2(inout builder, in "Min", in "min", exact, maximum);
     let bounded = gapp2(inout builder, in "Max", in "max", minimum, upper_bounded);
     gapp1(inout builder, in lean_type, in "ofInt", bounded)
+}
+
+pub fn saturation_operator(in builder: B, op: u32) -> Option[u64] {
+    if op_is(in builder, op, in "+|") {
+        Option::Some(OP_ADD)
+    } else if op_is(in builder, op, in "-|") {
+        Option::Some(OP_SUB)
+    } else if op_is(in builder, op, in "*|") {
+        Option::Some(OP_MUL)
+    } else {
+        Option::None
+    }
+}
+
+pub fn saturating_arithmetic(inout builder: B, operator: u64, kind: u64, left: T, right: T) -> T {
+    let signed = kind_signed(kind);
+    let lean_type = match kind_bits(kind) {
+        8 => if signed { "Int8" } else { "UInt8" },
+        16 => if signed { "Int16" } else { "UInt16" },
+        32 => if signed { "Int32" } else { "UInt32" },
+        64 => if signed { "Int64" } else { "UInt64" },
+        _ => {
+            builder.fail(in "Lean saturating arithmetic needs a machine word of at most 64 bits");
+            return left;
+        },
+    };
+    let a = exact_machine_integer(inout builder, kind, left);
+    let b = exact_machine_integer(inout builder, kind, right);
+    let exact = binary(inout builder, operator, a, b);
+    clamp_machine_integer(inout builder, kind, in lean_type, exact)
 }
 
 fn machine_integer_limits(inout builder: B, target: u64) -> (T, T) {
@@ -304,5 +338,65 @@ fn exact_machine_integer(inout builder: B, source: u64, operand: T) -> T {
     } else {
         let natural = project_fixed(inout builder, operand, in "toNat");
         gapp1(inout builder, in "Int", in "ofNat", natural)
+    }
+}
+
+pub fn shift_direction(in builder: B, op: u32) -> Option[bool] {
+    if op_is(in builder, op, in "<<%") || op_is(in builder, op, in "<<") {
+        Option::Some(true)
+    } else if op_is(in builder, op, in ">>%") || op_is(in builder, op, in ">>") {
+        Option::Some(false)
+    } else {
+        Option::None
+    }
+}
+
+pub fn shift_count_guard(inout builder: B, kind: u64, count_kind: u64, count: T) -> T {
+    if kind == 0 || kind_bits(kind) > 64 || count_kind == 0 || kind_bits(count_kind) > 64 {
+        builder.fail(in "Lean shift needs machine words of at most 64 bits");
+        return count;
+    }
+    let count = exact_machine_integer(inout builder, count_kind, count);
+    let zero = nat_u64(inout builder, 0);
+    let width = nat_u64(inout builder, kind_bits(kind));
+    let lower = binary(inout builder, OP_LE, zero, count);
+    let upper = binary(inout builder, OP_LT, count, width);
+    let range = binary(inout builder, OP_AND, lower, upper);
+    let fits = decide(inout builder, range);
+    overflow_guard(inout builder, fits)
+}
+
+pub fn shift_term(
+    inout builder: B,
+    shift_left: bool,
+    kind: u64,
+    count_kind: u64,
+    value: T,
+    count: T
+) -> T {
+    let signed = kind_signed(kind);
+    let width = kind_bits(kind);
+    let lean_type = match width {
+        8 => if signed { "Int8" } else { "UInt8" },
+        16 => if signed { "Int16" } else { "UInt16" },
+        32 => if signed { "Int32" } else { "UInt32" },
+        64 => if signed { "Int64" } else { "UInt64" },
+        _ => {
+            builder.fail(in "Lean shift needs machine words of at most 64 bits");
+            return value;
+        },
+    };
+    if count_kind == 0 || kind_bits(count_kind) > 64 {
+        builder.fail(in "Lean shift needs machine words of at most 64 bits");
+        return value;
+    }
+    let exact = exact_machine_integer(inout builder, count_kind, count);
+    let modulus = nat_u64(inout builder, width);
+    let reduced = binary(inout builder, OP_MOD, exact, modulus);
+    let amount = gapp1(inout builder, in lean_type, in "ofInt", reduced);
+    if shift_left {
+        gapp2(inout builder, in "HShiftLeft", in "hShiftLeft", value, amount)
+    } else {
+        gapp2(inout builder, in "HShiftRight", in "hShiftRight", value, amount)
     }
 }

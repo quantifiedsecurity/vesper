@@ -36,6 +36,9 @@ private def moduleOf (env : Environment) (name : Name) : Name :=
 /-- `excluded` plus every eligible declaration that transitively uses one. -/
 private def withDependents (all : Array (Name × ConstantInfo)) (excluded : NameHashSet) :
     NameHashSet := Id.run do
+  -- With no excluded roots the transitive closure is empty. Avoid building
+  -- the reverse dependency graph of the toolchain for every clean batch.
+  if excluded.isEmpty then return excluded
   let mut users : Std.HashMap Name (Array Name) := {}
   for (n, ci) in all do
     for d in ci.getUsedConstantsAsSet do

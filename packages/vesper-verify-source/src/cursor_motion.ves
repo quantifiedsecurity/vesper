@@ -1,0 +1,424 @@
+// Normal exits of a one-token cursor transition. Guard truth is arbitrary.
+// Only a direct copy, a checked constructor or a separately checked callee
+// can supply a returning value. Failed expectations propagate Err.
+use self::boolean_contract::{
+    Parser, Report, advance, kind, take_word, spells, words, unlocated, erase_span, has_contract
+};
+use self::parser_scanner::functions;
+use self::replay::Capture;
+use @vesper/front::kinds::{k_lower, k_l_brace, k_r_brace, k_eof};
+use @vesper/front::util::w32;
+use @vesper/check-lower-input::lowered_from_source;
+use @vesper/coma::contract::{check_with_receipts, VERIFIED, INVALID, UNKNOWN};
+use @vesper/coma::recipe::{formula_new, atom, assume, branch};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+
+const STAY: u64 = 1;
+const MOVE: u64 = 2;
+const EITHER: u64 = 3;
+const CURSOR: Str = "( p : P ) -> P eff [ Fail [ Diag ] , Fail [ ArithOverflow ] ]";
+const EXPECT: Str = "( p : P , k : i64 ) -> P eff [ Fail [ Diag ] , Fail [ ArithOverflow ] ]";
+pub const CLAIM: Str = "result.pos == p.";
+
+fn step(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "P { pos : p . cur . end , cur : next_sig ( p . cur . end ) , h : p . h ,"
+    )
+        && words(
+            inout p,
+            in src,
+            in "nostruct : p . nostruct , rows : p . rows , bounds : p . bounds , depth : p . depth }"
+        )
+}
+
+fn select(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64], in name: Str) -> bool {
+    for i in 0..positions.len() {
+        p.pos = match positions.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if take_word(inout p, in src, in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bump(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "if p . cur . kind == eof_kind ( ) { fail_p ( Diag :: Expected ( eof_kind ( ) , p . cur . start ) ) } else { advance ( p ) }"
+    )
+}
+
+fn expect(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "if p . cur . kind == k { advance ( p ) } else { fail_p ( Diag :: Expected ( k , p . cur . start ) ) }"
+    )
+}
+
+// The equality atoms require reflexive scalar equality for both offsets.
+// Only top-level record declarations can establish their types.
+pub fn offsets(inout p: Parser, in src: Slice[u8], need_lexer: bool) -> bool {
+    let mut depth = 0u64;
+    let mut token = false;
+    let mut cursor = false;
+    let mut lexer = false;
+    while kind(in p) != k_eof() {
+        if depth == 0 && take_word(inout p, in src, in "copy") {
+            if take_word(inout p, in src, in "struct") {
+                if take_word(inout p, in src, in "Tok") {
+                    if !words(inout p, in src, in "{ kind : i64 , start : i64 , end : i64 }") {
+                        return false;
+                    }
+                    token = true;
+                } else if need_lexer && take_word(inout p, in src, in "Lexer") {
+                    if !words(
+                        inout p,
+                        in src,
+                        in "{ pos : i64 , h : i64 , count : i64 , done : bool }"
+                    ) {
+                        return false;
+                    }
+                    lexer = true;
+                } else if take_word(inout p, in src, in "P") {
+                    if !words(
+                        inout p,
+                        in src,
+                        in "{ pos : i64 , cur : Tok , h : i64 , nostruct : bool , rows : bool , bounds : bool , depth : i64 }"
+                    ) {
+                        return false;
+                    }
+                    cursor = true;
+                }
+            }
+            continue;
+        }
+        if kind(in p) == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if kind(in p) == k_r_brace() {
+            if depth == 0 {
+                return false;
+            }
+            depth = wrapping_sub(depth, 1);
+        }
+        advance(inout p);
+    }
+    token && cursor && (!need_lexer || lexer) && depth == 0
+}
+
+fn premises(
+    inout p: Parser,
+    in src: Slice[u8],
+    need_step: bool,
+    need_bump: bool,
+    need_expect: bool
+) -> bool {
+    let positions = functions(inout p, in src);
+    if !offsets(inout p, in src, false)
+        || !select(inout p, in src, in positions, in "fail_p")
+        || !words(
+            inout p,
+            in src,
+            in "( d : Diag ) -> P eff [ Fail [ Diag ] ] { let r : Result [ P , Diag ] = Err ( d ) ; r ? }"
+        )
+    {
+        return false;
+    }
+    if need_step
+        && (!select(inout p, in src, in positions, in "advance")
+            || !words(inout p, in src, in CURSOR)
+            || !take_word(inout p, in src, in "{")
+            || !step(inout p, in src)
+            || !take_word(inout p, in src, in "}"))
+    {
+        return false;
+    }
+    if need_bump
+        && (!select(inout p, in src, in positions, in "bump")
+            || !words(inout p, in src, in CURSOR)
+            || !take_word(inout p, in src, in "{")
+            || !bump(inout p, in src)
+            || !take_word(inout p, in src, in "}"))
+    {
+        return false;
+    }
+    ! need_expect
+        || (select(inout p, in src, in positions, in "expect")
+            && words(inout p, in src, in EXPECT)
+            && take_word(inout p, in src, in "{")
+            && expect(inout p, in src)
+            && take_word(inout p, in src, in "}"))
+}
+
+fn stationary(inout p: Parser, in src: Slice[u8]) -> bool {
+    let descent = take_word(inout p, in src, in "if");
+    if descent
+        && !words(
+            inout p,
+            in src,
+            in "p . depth >= max_depth ( ) { fail_p ( Diag :: Limit ( p . pos ) ) } else {"
+        )
+    {
+        return false;
+    }
+    if !words(inout p, in src, in "P { pos : p . pos , cur : p . cur , h :") {
+        return false;
+    }
+    if descent {
+        if !words(inout p, in src, in "p . h ,") {
+            return false;
+        }
+    } else {
+        if !words(inout p, in src, in "mix ( mix ( p . h ,") {
+            return false;
+        }
+        if take_word(inout p, in src, in "node") {
+            if !words(inout p, in src, in "+ cst_open_tag") {
+                return false;
+            }
+        } else if !take_word(inout p, in src, in "cst_close_tag") {
+            return false;
+        }
+        if !words(inout p, in src, in "( ) ) , p . pos ) ,") {
+            return false;
+        }
+    }
+    words(
+        inout p,
+        in src,
+        in "nostruct : p . nostruct , rows : p . rows , bounds : p . bounds , depth : p . depth"
+    )
+        && (!descent || words(inout p, in src, in "+ 1 }"))
+        && take_word(inout p, in src, in "}")
+}
+
+// Literal validation may reject, but every normal arm advances exactly
+// once. Do not infer anything from the truth of the validation predicates.
+fn validated_literal(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "let t = nth ( p , 0 ) ; if ( t . kind == int_kind ( ) || t . kind == suffixed_integer_kind ( ) ) && int_over ( t )"
+    )
+        && words(
+            inout p,
+            in src,
+            in "{ fail_p ( Diag :: Invalid ( t . start ) ) } else if t . kind == string_kind ( ) && source_byte ( t . start ) != lower_r_byte ( ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let invalid = if triple_quote ( t . start ) { ! valid_multiline_indent ( t ) || check_escapes ( t . start , t . start + 3 , t . end - 3 , true ) != 0 }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "else { check_escapes ( t . start , t . start + 1 , t . end - 1 , false ) != 0 } ;"
+        )
+        && words(
+            inout p,
+            in src,
+            in "if invalid { fail_p ( Diag :: Invalid ( t . start ) ) } else { bump ( p ) } } else { bump ( p ) } }"
+        )
+}
+
+fn body(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    let start = p.pos;
+    if validated_literal(inout p, in src) && premises(inout p, in src, true, true, false) {
+        return Option::Some(MOVE);
+    }
+    p.pos = start;
+    if step(inout p, in src)
+        && take_word(inout p, in src, in "}")
+        && premises(inout p, in src, false, false, false)
+    {
+        return Option::Some(MOVE);
+    }
+    p.pos = start;
+    if stationary(inout p, in src)
+        && take_word(inout p, in src, in "}")
+        && premises(inout p, in src, false, false, false)
+    {
+        return Option::Some(STAY);
+    }
+    p.pos = start;
+    let is_bump = bump(inout p, in src);
+    if !is_bump {
+        p.pos = start;
+    }
+    if (is_bump || expect(inout p, in src))
+        && take_word(inout p, in src, in "}")
+        && premises(inout p, in src, true, false, false)
+    {
+        return Option::Some(MOVE);
+    }
+    p.pos = start;
+    if words(inout p, in src, in "expect ( p , upper_kind ( ) ) }")
+        && premises(inout p, in src, true, false, true)
+    {
+        return Option::Some(MOVE);
+    }
+    p.pos = start;
+    if spells(in p, in src, in "let") && !words(inout p, in src, in "let k = kind ( p ) ;") {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "if") {
+        return Option::None;
+    }
+    while kind(in p) != k_l_brace() {
+        if kind(in p) == k_eof()
+            || spells(in p, in src, in "return")
+            || spells(in p, in src, in "let")
+            || spells(in p, in src, in ";")
+        {
+            return Option::None;
+        }
+        advance(inout p);
+    }
+    advance(inout p);
+    let guarded = take_word(inout p, in src, in "bump");
+    if (!guarded && !take_word(inout p, in src, in "advance"))
+        || !words(inout p, in src, in "( p ) } else {")
+    {
+        return Option::None;
+    }
+    let result = if take_word(inout p, in src, in "p") {
+        EITHER
+    } else if words(
+        inout p,
+        in src,
+        in "fail_p ( Diag :: Expected ( lower_kind ( ) , nth ( p , 0 ) . start ) )"
+    ) {
+        MOVE
+    } else {
+        return Option::None;
+    };
+    if words(inout p, in src, in "} }") && premises(inout p, in src, true, guarded, false) {
+        Option::Some(result)
+    } else {
+        Option::None
+    }
+}
+
+fn obligation(actual: u64, claim: u64, budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut f = formula_new();
+    let same = atom(inout f)?;
+    let moved = atom(inout f)?;
+    let truth = assume(inout f, same, same)?;
+    let either = branch(inout f, same, truth, moved)?;
+    let relation = if actual == MOVE {
+        moved
+    } else if actual == STAY {
+        same
+    } else {
+        either
+    };
+    let post = if claim == MOVE {
+        moved
+    } else if claim == STAY {
+        same
+    } else {
+        either
+    };
+    Option::Some(check_with_receipts(
+        in f.tags,
+        in f.a,
+        in f.b,
+        relation,
+        post,
+        budget,
+        inout receipts
+    ))
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !take_word(inout p, in src, in "fn")
+        || kind(in p) != k_lower()
+        || (!all && !spells(in p, in src, in name))
+    {
+        return Option::None;
+    }
+    advance(inout p);
+    if !words(inout p, in src, in "( p : P") {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in ",") {
+        if (!take_word(inout p, in src, in "k") && !take_word(inout p, in src, in "node"))
+            || !words(inout p, in src, in ": i64")
+        {
+            return Option::None;
+        }
+    }
+    if !words(inout p, in src, in ") -> P eff [ Fail [") {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in "Diag") && !words(inout p, in src, in "] , Fail [") {
+        return Option::None;
+    }
+    if !words(inout p, in src, in "ArithOverflow ] ]") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result . pos == p .") {
+        return Option::None;
+    }
+    let claim = if take_word(inout p, in src, in "pos") {
+        if take_word(inout p, in src, in "||") {
+            if !words(inout p, in src, in "result . pos == p . cur . end") {
+                return Option::None;
+            }
+            EITHER
+        } else {
+            STAY
+        }
+    } else if words(inout p, in src, in "cur . end") {
+        MOVE
+    } else {
+        return Option::None;
+    };
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let actual = body(inout p, in src)?;
+    if actual != claim && claim != EITHER {
+        return Option::None;
+    }
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    if has_contract(in erased.as_slice()) {
+        return Option::None;
+    }
+    let executable = String::from_utf8(in erased.as_slice())?;
+    let mut code = 0u64;
+    let _lowered = lowered_from_source(in executable.as_str(), inout code)?;
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = obligation(actual, claim, budget, inout receipts).unwrap_or(INVALID);
+    if status == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: status, start: start, end: end })
+}

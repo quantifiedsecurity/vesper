@@ -16,17 +16,20 @@ inductive J where
   deriving Inhabited
 -- All values compared by the decoder are scalar tags, capture names, or
 -- simple signature types, at most Option[i64]. Deeper terms fail closed.
-private def shapeEq : Nat → J → J → Bool
-  | 0, _, _ => false
-  | _ + 1, .null, .null => true
-  | _ + 1, .bool a, .bool b => a == b
-  | _ + 1, .str a, .str b => a == b
-  | _ + 1, .number a, .number b => a == b
-  | fuel + 1, .array xs, .array ys =>
-    xs.length == ys.length && (xs.zip ys).all (fun (x,y) => shapeEq fuel x y)
-  | fuel + 1, .object xs, .object ys =>
-    xs.length == ys.length && (xs.zip ys).all (fun ((a,x),(b,y)) => a == b && shapeEq fuel x y)
-  | _ + 1, _, _ => false
+private def shapeEqLayer (recur : J → J → Bool) : J → J → Bool
+  | .null, .null => true
+  | .bool a, .bool b => a == b
+  | .str a, .str b => a == b
+  | .number a, .number b => a == b
+  | .array xs, .array ys =>
+    xs.length == ys.length && (xs.zip ys).all (fun (x, y) => recur x y)
+  | .object xs, .object ys =>
+    xs.length == ys.length && (xs.zip ys).all (fun ((a, x), (b, y)) => a == b && recur x y)
+  | _, _ => false
+
+private def shapeEq (fuel : Nat) : J → J → Bool :=
+  Nat.rec (motive := fun _ => J → J → Bool) (fun _ _ => false)
+    (fun _ recur => shapeEqLayer recur) fuel
 private def signatureDepth := 12
 instance : BEq J := ⟨shapeEq signatureDepth⟩
 def fields : J → R (List (String × J))
@@ -39,13 +42,45 @@ def nat : J → R Nat | .number (.ofNat n) => .ok n | _ => .error "expected natu
 private def int : J → R Int | .number n => .ok n | _ => .error "expected integer"
 def arr : J → R (List J) | .array xs => .ok xs | _ => .error "expected array"
 private def keys (j : J) : R (List String) := return (← fields j).map Prod.fst
-partial def wire : Json → R J
+private structure Nesting where
+  inString : Bool := false
+  escaped : Bool := false
+  depth : Nat := 0
+  peak : Nat := 0
+
+private def Nesting.read (state : Nesting) (c : Char) : Nesting :=
+  if state.escaped then { state with escaped := false }
+  else if state.inString then
+    if c == '"' then { state with inString := false }
+    else { state with escaped := c == '\\' }
+  else if c == '"' then { state with inString := true }
+  else if c == '[' || c == '{' then
+    let depth := state.depth + 1
+    { state with depth, peak := max state.peak depth }
+  else if c == ']' || c == '}' then { state with depth := state.depth - 1 }
+  else state
+
+-- Containers increase the depth by one. A scalar at the deepest level
+-- still needs one step. Json.parse checks the syntax independently.
+private def wireDepth (raw : String) : Nat :=
+  (raw.foldl Nesting.read {}).peak + 1
+
+private def wireLayer (recur : Json → R J) : Json → R J
   | .null => pure .null
   | .bool b => pure (.bool b)
   | .num n => return .number (← (Json.num n).getInt?)
   | .str s => pure (.str s)
-  | .arr a => return .array (← a.toList.mapM wire)
-  | .obj o => return .object (← o.toList.mapM fun (k,v) => return (k, ← wire v))
+  | .arr a => return .array (← a.toList.mapM recur)
+  | .obj o => return .object (← o.toList.mapM fun (k,v) => return (k, ← recur v))
+
+private def wireWithFuel (fuel : Nat) : Json → R J :=
+  Nat.rec (motive := fun _ => Json → R J)
+    (fun _ => .error "JSON exceeds its structural traversal bound")
+    (fun _ recur => wireLayer recur) fuel
+
+def wire (json : Json) : R J := wireWithFuel (wireDepth json.compress) json
+
+def parseWire (raw : String) : R J := Json.parse raw >>= wireWithFuel (wireDepth raw)
 private def need (ok : Bool) (msg : String) : R Unit := unless ok do throw msg
 private def singleton (j : J) : R (String × J) := do
   let [(k,v)] ← fields j | throw "invalid serde enum"
@@ -251,16 +286,16 @@ def decodeProgram (source : String) (program : J) : R (Source.Parsed × Int × G
   return (s, entry, graph)
 
 def decode (source raw : String) : R (Source.Parsed × Int × Graph) := do
-  decodeProgram source (← wire (← Json.parse raw))
+  decodeProgram source (← parseWire raw)
 
-def sourceTraceFor (form : Source.Form) (flag : Bool) (low high : Int64) (count : Nat) :
+noncomputable def sourceTraceFor (form : Source.Form) (flag : Bool) (low high : Int64) (count : Nat) :
     List (Option Int64) :=
   match form with
   | .finite body => sourceYieldTrace low high count (body.items flag)
   | .periodic body => whileTrace flag (body.items true) low high count
   | _ => []
 
-def validForm (form : Source.Form) (g : Graph) (entry fused : Int) : Bool :=
+noncomputable def validForm (form : Source.Form) (g : Graph) (entry fused : Int) : Bool :=
   match form with
   | .finite body => validatesYields g true fused (body.items true) entry &&
       validatesYields g false fused (body.items false) entry
@@ -290,11 +325,11 @@ theorem checkedTrace (form : Source.Form) (g : Graph) (entry fused : Int)
 -- Observe the decoded machine and the independently parsed source directly.
 -- A fixture instantiates the two parsing equations with proofs by evaluation;
 -- readers of the resulting theorem need no candidate graph or source syntax.
-def observeProgram (source : String) (raw : J) (flag : Bool) (low high : Int64) (n : Nat) :=
+noncomputable def observeProgram (source : String) (raw : J) (flag : Bool) (low high : Int64) (n : Nat) :=
   (decodeProgram source raw).toOption.bind fun (_,pc,g) =>
     (trace (poll g flag low high) n pc).map Prod.fst
 
-def observeSource (source : String) (flag : Bool) (low high : Int64) (n : Nat) :=
+noncomputable def observeSource (source : String) (flag : Bool) (low high : Int64) (n : Nat) :=
   (Source.parse source).toOption.map fun s => sourceTraceFor s.kind flag low high n
 
 theorem checkedInputTrace (source : String) (raw : J) (s : Source.Parsed) (pc fused : Int)
@@ -363,13 +398,10 @@ def phaseCfg (g : Graph) : Option PollCfg.Cfg := do
     return (⟨if i == 0 then .entry else .fused, acts, exit⟩ : PollCfg.Block)
   return ⟨rows,header⟩
 
-deriving instance Repr for Payload, Scalar, Value, Op, Guard, Exit, Block
-deriving instance Repr for YieldExpr, YieldBody, Source.Form, Source.Parsed
-
 -- Quote JSON as data, without serializing any semantic projection. Building
 -- constructor expressions directly avoids elaborating thousands of generic
 -- numeric literals and TreeMap insertions in the ordinary json% notation.
-private partial def quoteWire (j : J) : MetaM Expr := do
+private def quoteWireLayer (recur : J → MetaM Expr) (j : J) : MetaM Expr := do
   let jt := mkConst ``J
   match j with
   | .null => return mkConst ``J.null
@@ -377,30 +409,132 @@ private partial def quoteWire (j : J) : MetaM Expr := do
   | .str s => return mkApp (mkConst ``J.str) (toExpr s)
   | .number n => return mkApp (mkConst ``J.number) (toExpr n)
   | .array xs =>
-    return mkApp (mkConst ``J.array) (← Meta.mkListLit jt (← xs.mapM quoteWire))
+    return mkApp (mkConst ``J.array) (← Meta.mkListLit jt (← xs.mapM recur))
   | .object fs =>
     let pt := mkApp2 (mkConst ``Prod [.zero,.zero]) (mkConst ``String) jt
     let items ← fs.mapM fun (k,v) => do
-      return mkApp4 (mkConst ``Prod.mk [.zero,.zero]) (mkConst ``String) jt (toExpr k) (← quoteWire v)
+      return mkApp4 (mkConst ``Prod.mk [.zero,.zero]) (mkConst ``String) jt (toExpr k) (← recur v)
     return mkApp (mkConst ``J.object) (← Meta.mkListLit pt items)
 
 open Elab Term in
 elab "placeIRJSON% " raw:str : term => do
-  let json ← ofExcept (Json.parse raw.getString >>= wire)
-  quoteWire json
+  let json ← ofExcept (parseWire raw.getString)
+  Nat.rec (motive := fun _ => J → MetaM Expr)
+    (fun _ => throwError "wire data exceeds its structural traversal bound")
+    (fun _ recur => quoteWireLayer recur) (wireDepth raw.getString) json
 
--- Elaborate compact constructor terms directly from Lean's decoded values.
--- All names from input pass through Repr (escaped string literals); no
--- source or IR string is interpreted as a Lean expression.
+private def quotePayload : Payload → Expr
+  | .low => mkConst ``Payload.low
+  | .high => mkConst ``Payload.high
+
+private def quoteGuard : Guard → Expr
+  | .any => mkConst ``Guard.any
+  | .label value => mkAppN (mkConst ``Guard.label) #[toExpr value]
+  | .hasSaved => mkConst ``Guard.hasSaved
+
+private def quoteScalar (fuel : Nat) : Scalar → MetaM Expr :=
+  Nat.rec (motive := fun _ => Scalar → MetaM Expr)
+    (fun _ => throwError "decoded scalar exceeds its JSON depth")
+    (fun _ recur value => match value with
+      | .literal number => pure (mkApp (mkConst ``Scalar.literal) (toExpr number))
+      | .captured payload => pure (mkApp (mkConst ``Scalar.captured) (quotePayload payload))
+      | .initialSaved => pure (mkConst ``Scalar.initialSaved)
+      | .wrappingAdd left right => do
+        return mkApp2 (mkConst ``Scalar.wrappingAdd) (← recur left) (← recur right)) fuel
+
+private def quoteOptionalScalar (quote : Scalar → MetaM Expr) : Option Scalar → MetaM Expr
+  | none => Meta.mkNone (mkConst ``Scalar)
+  | some value => do Meta.mkSome (mkConst ``Scalar) (← quote value)
+
+private def quoteValue (quote : Scalar → MetaM Expr) : Value → MetaM Expr
+  | .label n => pure (mkApp (mkConst ``Value.label) (toExpr n))
+  | .flag b => pure (mkApp (mkConst ``Value.flag) (toExpr b))
+  | .comparison l r => do return mkApp2 (mkConst ``Value.comparison) (← quote l) (← quote r)
+  | .payload value => do return mkApp (mkConst ``Value.payload) (← quote value)
+  | .item value => do return mkApp (mkConst ``Value.item) (← quoteOptionalScalar quote value)
+  | .savedTuple value => do return mkApp (mkConst ``Value.savedTuple) (← quoteOptionalScalar quote value)
+  | .unit => pure (mkConst ``Value.unit)
+
+private def quoteOp (quoteValue : Value → MetaM Expr) : Op → MetaM Expr
+  | .literal value => do return mkAppN (mkConst ``Op.literal) #[← quoteValue value]
+  | .readResume => pure <| mkConst ``Op.readResume
+  | .readFlag => pure <| mkConst ``Op.readFlag
+  | .readPayload payload => pure <| mkAppN (mkConst ``Op.readPayload) #[quotePayload payload]
+  | .readSaved => pure <| mkConst ``Op.readSaved
+  | .readLocal slot => pure <| mkAppN (mkConst ``Op.readLocal) #[toExpr slot]
+  | .writeLocal slot value => pure <| mkAppN (mkConst ``Op.writeLocal) #[toExpr slot, toExpr value]
+  | .assignLocal slot value => pure <| mkAppN (mkConst ``Op.assignLocal) #[toExpr slot, toExpr value]
+  | .loopHeader => pure <| mkConst ``Op.loopHeader
+  | .writeResume value => pure <| mkAppN (mkConst ``Op.writeResume) #[toExpr value]
+  | .writeSaved value => pure <| mkAppN (mkConst ``Op.writeSaved) #[toExpr value]
+  | .requireLabel operand label => pure <| mkAppN (mkConst ``Op.requireLabel) #[toExpr operand, toExpr label]
+  | .someItem payload => pure <| mkAppN (mkConst ``Op.someItem) #[toExpr payload]
+  | .wrapSaved operand => pure <| mkAppN (mkConst ``Op.wrapSaved) #[toExpr operand]
+  | .restoreSaved slot operand => pure <| mkAppN (mkConst ``Op.restoreSaved) #[toExpr slot, toExpr operand]
+  | .wrappingAdd left right => pure <| mkAppN (mkConst ``Op.wrappingAdd) #[toExpr left, toExpr right]
+  | .signedLess left right => pure <| mkAppN (mkConst ``Op.signedLess) #[toExpr left, toExpr right]
+
+private def quoteExit : Exit → MetaM Expr
+  | .ret value => pure (mkApp (mkConst ``Exit.ret) (toExpr value))
+  | .jump target args => pure (mkApp2 (mkConst ``Exit.jump) (toExpr target) (toExpr args))
+  | .branch condition yes no =>
+    pure (mkApp3 (mkConst ``Exit.branch) (toExpr condition) (toExpr yes) (toExpr no))
+  | .dispatch value arms => do
+    let ty := mkApp2 (mkConst ``Prod [.zero, .zero]) (mkConst ``Guard) (mkConst ``Nat)
+    let arms ← arms.mapM fun (guard, target) => Meta.mkAppM ``Prod.mk #[quoteGuard guard, toExpr target]
+    return mkApp2 (mkConst ``Exit.dispatch) (toExpr value) (← Meta.mkListLit ty arms)
+  | .unreachable => pure (mkConst ``Exit.unreachable)
+
+private def quoteGraph (scalarDepth : Nat) (graph : Graph) : MetaM Expr := do
+  let ty := mkApp2 (mkConst ``Prod [.zero, .zero]) (mkConst ``Nat) (mkConst ``Op)
+  let quote := quoteOp (quoteValue (quoteScalar scalarDepth))
+  let blocks ← graph.mapM fun block => do
+    let code ← block.code.mapM fun (dest, op) => do
+      Meta.mkAppM ``Prod.mk #[toExpr dest, ← quote op]
+    return mkApp3 (mkConst ``Block.mk) (toExpr block.params) (← Meta.mkListLit ty code)
+      (← quoteExit block.exit)
+  Meta.mkListLit (mkConst ``Block) blocks
+
+private def quoteYieldExpr (fuel : Nat) : YieldExpr → MetaM Expr :=
+  Nat.rec (motive := fun _ => YieldExpr → MetaM Expr)
+    (fun _ => throwError "decoded yield expression exceeds its source length")
+    (fun _ recur value => match value with
+      | .literal number => pure (mkApp (mkConst ``YieldExpr.literal) (toExpr number))
+      | .low => pure (mkConst ``YieldExpr.low)
+      | .high => pure (mkConst ``YieldExpr.high)
+      | .wrappingAdd left right => do
+        return mkApp2 (mkConst ``YieldExpr.wrappingAdd) (← recur left) (← recur right)) fuel
+
+private def quoteYieldBody (fuel : Nat) : YieldBody → MetaM Expr :=
+  let quote := quoteYieldExpr fuel
+  Nat.rec (motive := fun _ => YieldBody → MetaM Expr)
+    (fun _ => throwError "decoded yield body exceeds its source length")
+    (fun _ recur value => match value with
+      | .done => pure (mkConst ``YieldBody.done)
+      | .emit expr => do return mkApp (mkConst ``YieldBody.emit) (← quote expr)
+      | .seq first rest => do return mkApp2 (mkConst ``YieldBody.seq) (← recur first) (← recur rest)
+      | .branch yes no => do return mkApp2 (mkConst ``YieldBody.branch) (← recur yes) (← recur no)) fuel
+
+private def quoteForm (fuel : Nat) : Source.Form → MetaM Expr
+  | .finite body => do return mkApp (mkConst ``Source.Form.finite) (← quoteYieldBody fuel body)
+  | .periodic body => do return mkApp (mkConst ``Source.Form.periodic) (← quoteYieldBody fuel body)
+  | .counted threshold stride =>
+    pure (mkApp2 (mkConst ``Source.Form.counted) (toExpr threshold) (toExpr stride))
+  | .tally stride => pure (mkApp (mkConst ``Source.Form.tally) (toExpr stride))
+  | .bounded threshold stride =>
+    pure (mkApp2 (mkConst ``Source.Form.bounded) (toExpr threshold) (toExpr stride))
+
+-- Quote decoded values directly as typed constructor terms.
 open Elab Term in
 elab "generatorInput% " source:str raw:str : term => do
-  let parsed ← match decode source.getString raw.getString with
+  let (parsed, pc, graph) ← match decode source.getString raw.getString with
     | .ok v => pure v
     | .error e => throwError "invalid generator certificate input: {e}"
-  let stx ← ofExcept <| Parser.runParserCategory (← getEnv) `term (reprStr parsed)
-  let expected := mkApp2 (mkConst ``Prod [.zero,.zero]) (mkConst ``Source.Parsed)
-    (mkApp2 (mkConst ``Prod [.zero,.zero]) (mkConst ``Int) (mkConst ``Graph))
-  elabTerm stx (some expected)
+  let form ← quoteForm (source.getString.length + 1) parsed.kind
+  let sourceTerm := mkApp2 (mkConst ``Source.Parsed.mk) (toExpr parsed.name) form
+  let graphTerm ← quoteGraph (wireDepth raw.getString) graph
+  let target ← Meta.mkAppM ``Prod.mk #[toExpr pc, graphTerm]
+  Meta.mkAppM ``Prod.mk #[sourceTerm, target]
 
 -- The source's token list, computed while elaborating. Proofs check it against
 -- `Source.tokenize` in the kernel (`decide`); see `Source.parse_of_tokens`.

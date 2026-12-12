@@ -1,0 +1,316 @@
+// Normal returns of dense storage operations and open-addressing helpers.
+// A single postcondition is lifted at its declaration, inside the original
+// module. The same representation, search and placement rules as the
+// public mutations validate the helper bodies after erasure.
+use self::boolean_contract::{
+    Parser, Report, advance, kind, words, spells, take_word, unlocated, erase_span, has_contract,
+    ordinary_module
+};
+use self::flat_index::{body, complete_probes};
+use self::flat_observations::Claim;
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+use @vesper/front::kinds::{k_l_brace, k_r_brace, k_eof};
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, trivia_kind
+};
+
+pub const TABLE: Str = "struct FlatTable";
+
+fn observation(in p: Parser, in src: Slice[u8]) -> Option[Claim] {
+    if spells(in p, in src, in "move_last_key") {
+        return Option::Some(Claim::PopKey);
+    }
+    if spells(in p, in src, in "remove_binding") {
+        return Option::Some(Claim::PopValue);
+    }
+    if spells(in p, in src, in "flat_table_new") {
+        return Option::Some(Claim::EmptyNew);
+    }
+    if spells(in p, in src, in "index_valid") {
+        return Option::Some(Claim::Aligned);
+    }
+    if spells(in p, in src, in "find_slot") {
+        return Option::Some(Claim::FindBound);
+    }
+    if spells(in p, in src, in "slot_of") {
+        return Option::Some(Claim::SlotBound);
+    }
+    if spells(in p, in src, in "place") {
+        return Option::Some(Claim::TombChange);
+    }
+    if spells(in p, in src, in "rebuild") {
+        return Option::Some(Claim::Mask);
+    }
+    if spells(in p, in src, in "position") {
+        return Option::Some(Claim::Absent);
+    }
+    if spells(in p, in src, in "contains_key") {
+        return Option::Some(Claim::FlatContains);
+    }
+    if spells(in p, in src, in "clear") {
+        return Option::Some(Claim::EmptyClear);
+    }
+    if spells(in p, in src, in "keys_into") {
+        return Option::Some(Claim::FlatAppend);
+    }
+    if spells(in p, in src, in "key_at") {
+        return Option::Some(Claim::KeyRead);
+    }
+    if spells(in p, in src, in "with_ref") {
+        return Option::Some(Claim::ReadBorrow);
+    }
+    if spells(in p, in src, in "with_mut") {
+        return Option::Some(Claim::WriteBorrow);
+    }
+    if spells(in p, in src, in "get") {
+        return Option::Some(Claim::ValueRead);
+    }
+    if spells(in p, in src, in "entry_at") {
+        return Option::Some(Claim::PairRead);
+    }
+    Option::None
+}
+
+fn claim(inout p: Parser, in src: Slice[u8], rule: Claim) -> bool {
+    let expected = match rule {
+        Claim::PopKey =>
+            "old ( keys . len ( ) ) > 0 == > keys . len ( ) == old ( keys . len ( ) ) -% 1",
+        Claim::PopValue =>
+            "old ( values . len ( ) ) > 0 == > values . len ( ) == old ( values . len ( ) ) -% 1",
+        Claim::EmptyNew =>
+            "result . keys . len ( ) == 0 && result . vals . len ( ) == 0 && result . hashes . len ( ) == 0",
+        Claim::Aligned =>
+            "result == > self . slots . len ( ) > 0 && self . vals . len ( ) == self . keys . len ( ) && self . hashes . len ( ) == self . keys . len ( )",
+        Claim::FindBound => "result == none_id ( ) || result <= self . mask",
+        Claim::SlotBound => "result <= self . mask",
+        Claim::TombChange =>
+            "self . tombs == old ( self . tombs ) || self . tombs == old ( self . tombs ) -% 1",
+        Claim::Mask => "self . mask == capacity -% 1",
+        Claim::Absent => "! self . contains_key ( k ) == > result == none_id ( )",
+        Claim::FlatContains =>
+            "result == ( self . find_slot ( k , mix ( k . hash ( ) ) ) != none_id ( ) )",
+        Claim::EmptyClear =>
+            "self . keys . len ( ) == 0 && self . vals . len ( ) == 0 && self . hashes . len ( ) == 0",
+        Claim::FlatAppend => "r#out . len ( ) == old ( r#out . len ( ) ) +% self . keys . len ( )",
+        Claim::KeyRead => "result = ~ = self . keys . try_get ( i )",
+        Claim::ReadBorrow =>
+            "( result = ~ = Option :: None ) == ( self . position ( k ) >= self . vals . len ( ) )",
+        Claim::WriteBorrow =>
+            "( result = ~ = Option :: None ) == ( old ( self . position ( k ) ) >= old ( self . vals . len ( ) ) )",
+        Claim::ValueRead => "result = ~ = self . vals . try_get ( self . position ( k ) )",
+        Claim::PairRead =>
+            "result = ~ = if i < self . keys . len ( ) && i < self . vals . len ( ) { Option :: Some ( ( self . keys [ i ] , self . vals [ i ] ) ) } else { Option :: None }",
+    };
+    words(inout p, in src, in expected) && kind(in p) == k_l_brace()
+}
+
+// Visit only headers. A function type in a callback parameter must not
+// change which receiver owns the clause. Test blocks are never selected.
+fn selected(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool
+) -> Option[(Claim, u64, u64)] {
+    if !spells(in p, in src, in "fn") {
+        return Option::None;
+    }
+    while kind(in p) != k_eof() && !spells(in p, in src, in "test") {
+        if take_word(inout p, in src, in "impl") {
+            while kind(in p) != k_l_brace() {
+                if kind(in p) == k_eof() {
+                    return Option::None;
+                }
+                advance(inout p);
+            }
+            advance(inout p);
+        } else if take_word(inout p, in src, in "fn") {
+            let wanted = all || spells(in p, in src, in name);
+            let rule = observation(in p, in src);
+            while kind(in p) != k_l_brace() {
+                if kind(in p) == k_eof() || kind(in p) == k_r_brace() {
+                    return Option::None;
+                }
+                let start = w32(in p.tokens.start, p.pos);
+                if take_word(inout p, in src, in "ensures") {
+                    let target = rule?;
+                    if !wanted || !claim(inout p, in src, target) {
+                        return Option::None;
+                    }
+                    return Option::Some((target, start, p.last_end));
+                }
+                advance(inout p);
+            }
+            if !body(inout p) {
+                return Option::None;
+            }
+        } else if kind(in p) == k_l_brace() {
+            if !body(inout p) {
+                return Option::None;
+            }
+        } else {
+            advance(inout p);
+        }
+    }
+    Option::None
+}
+
+fn borrowers(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "pub fn with_ref [ R , e : eff ] ( in self , k : K , f : fn ( in V ) -> R eff [ e ] ) -> Option [ R ] eff [ e ] {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "match self . vals . try_get ( self . position ( k ) ) { Option :: Some ( v ) => Option :: Some ( f ( in v ) ) , Option :: None => Option :: None , } }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub fn with_mut [ R , e : eff ] ( inout self , k : K , f : fn ( inout V ) -> R eff [ e ] ) -> Option [ R ] eff [ e ] {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "let i = self . position ( k ) ; match self . vals . try_get_mut ( i ) { Option :: Some ( v ) => Option :: Some ( f ( inout v ) ) , Option :: None => Option :: None , } }"
+        )
+}
+
+fn copy_reads(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "} impl [ K : mod copy + Eq + Hash , V : mod copy ] FlatTable [ K , V ] {"
+    )
+        && words(
+            inout p,
+            in src,
+            in "pub fn get ( in self , k : K ) -> Option [ V ] { self . vals . try_get ( self . position ( k ) ) }"
+        )
+        && words(
+            inout p,
+            in src,
+            in "pub fn entry_at ( in self , i : u64 ) -> Option [ ( K , V ) ] { match self . keys . try_get ( i ) {"
+        )
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( k ) => { match self . vals . try_get ( i ) { Option :: Some ( v ) => Option :: Some ( ( k , v ) ) , Option :: None => Option :: None , } } ,"
+        )
+        && words(inout p, in src, in "Option :: None => Option :: None , } } }")
+}
+
+fn actions(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !complete_probes(inout p, in src)
+        || !words(
+            inout p,
+            in src,
+            in "pub fn clear ( inout self ) { self . keys . clear ( ) ; self . vals . clear ( ) ; self . hashes . clear ( ) ; self . rebuild ( 8 ) ; }"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "pub fn keys_into ( in self , inout r#out : ChunkSeq [ K ] ) { r#out . extend ( in self . keys . as_slice ( ) ) ; }"
+        )
+        || !words(inout p, in src, in "pub fn key_at ( in self , i : u64 ) -> Option [ K ] {")
+    {
+        return Option::None;
+    }
+    let reads = spells(in p, in src, in "self");
+    if reads {
+        if !words(inout p, in src, in "self . keys . try_get ( i )") {
+            return Option::None;
+        }
+    } else if !words(inout p, in src, in "Option :: None") {
+        return Option::None;
+    }
+    if !take_word(inout p, in src, in "}")
+        || !borrowers(inout p, in src)
+        || !copy_reads(inout p, in src)
+    {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in "test") && !body(inout p) {
+        return Option::None;
+    }
+    if kind(in p) != k_eof() {
+        return Option::None;
+    }
+    Option::Some(reads)
+}
+
+fn checked_actions(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    let mut d = diags_new();
+    let mut tokens = lex_spec_with_limits(
+        in src,
+        inout d,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if tokens.rejected || tokens.limited || d.code.len() != 0 {
+        return Option::None;
+    }
+    swap(inout p.tokens, inout tokens);
+    p.pos = 0;
+    while trivia_kind(kind(in p)) {
+        advance(inout p);
+    }
+    let reads = actions(inout p, in src);
+    swap(inout p.tokens, inout tokens);
+    reads
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    let (rule, start, end) = selected(inout p, in src, in name, all)?;
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+    {
+        return Option::None;
+    }
+    let reads = checked_actions(inout p, in erased.as_slice())?;
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCollectionGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = self::flat_observations::prove(
+        rule,
+        reads,
+        in src[start..end],
+        budget,
+        inout receipts
+    )
+        .unwrap_or(INVALID);
+    if status != VERIFIED {
+        return Option::Some(Report { status: status, start: start, end: end });
+    }
+    if emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(unlocated(VERIFIED))
+}

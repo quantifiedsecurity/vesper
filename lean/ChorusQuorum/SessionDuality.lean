@@ -58,21 +58,52 @@ inductive L where
   | sel (bs : Ls)
   | off (bs : Ls)
   | stop
-deriving DecidableEq
 inductive Ls where
   | nil
   | cons (label : Nat) (k : L) (rest : Ls)
-deriving DecidableEq
 end
 
 mutual
-def dual : L → L
+private noncomputable def decideLocal (left right : L) : Decidable (left = right) := by
+  cases left <;> cases right
+  all_goals try solve | exact isFalse (by intro h; contradiction)
+  case send.send l x r y =>
+    letI := decideLocal x y
+    exact decidable_of_iff (l = r ∧ x = y) (by simp)
+  case recv.recv l x r y =>
+    letI := decideLocal x y
+    exact decidable_of_iff (l = r ∧ x = y) (by simp)
+  case sel.sel xs ys =>
+    letI := decideBranches xs ys
+    exact decidable_of_iff (xs = ys) (by simp)
+  case off.off xs ys =>
+    letI := decideBranches xs ys
+    exact decidable_of_iff (xs = ys) (by simp)
+  case stop.stop => exact isTrue rfl
+termination_by structural left
+
+private noncomputable def decideBranches (left right : Ls) : Decidable (left = right) := by
+  cases left <;> cases right
+  all_goals try solve | exact isFalse (by intro h; contradiction)
+  case nil.nil => exact isTrue rfl
+  case cons.cons l x xs r y ys =>
+    letI := decideLocal x y
+    letI := decideBranches xs ys
+    exact decidable_of_iff (l = r ∧ x = y ∧ xs = ys) (by simp)
+termination_by structural left
+end
+
+noncomputable instance : DecidableEq L := decideLocal
+noncomputable instance : DecidableEq Ls := decideBranches
+
+mutual
+noncomputable def dual : L → L
   | .send l k => .recv l (dual k)
   | .recv l k => .send l (dual k)
   | .sel bs => .off (dualBs bs)
   | .off bs => .sel (dualBs bs)
   | .stop => .stop
-def dualBs : Ls → Ls
+noncomputable def dualBs : Ls → Ls
   | .nil => .nil
   | .cons l k r => .cons l (dual k) (dualBs r)
 end
@@ -91,7 +122,7 @@ end
 
 mutual
 /-- Role `a`'s view of its interactions with role `b`. -/
-def proj (a b : Nat) : G → Option L
+noncomputable def proj (a b : Nat) : G → Option L
   | .msg p q l k =>
     if p = a ∧ q = b then (proj a b k).map (L.send l)
     else if p = b ∧ q = a then (proj a b k).map (L.recv l)
@@ -103,7 +134,7 @@ def proj (a b : Nat) : G → Option L
   | .act _ _ k => proj a b k
   | .done => some .stop
 /-- The views of every branch, when `a` and `b` are the choosing pair. -/
-def projBs (a b : Nat) : Bs → Option Ls
+noncomputable def projBs (a b : Nat) : Bs → Option Ls
   | .nil => some .nil
   | .cons l g r =>
     match proj a b g, projBs a b r with
@@ -111,7 +142,7 @@ def projBs (a b : Nat) : Bs → Option Ls
     | _, _ => none
 /-- A choice `a` and `b` do not take part in: every branch must give the
 same view (an empty choice has none). -/
-def mergeAll (a b : Nat) : Bs → Option L
+noncomputable def mergeAll (a b : Nat) : Bs → Option L
   | .nil => none
   | .cons _ g r =>
     match r with
@@ -245,7 +276,7 @@ theorem proj_defined_symm (a b : Nat) (hab : a ≠ b) (g : G) :
 /-! ## The §25.4 statement for the Chorus choreographies -/
 
 /-- Two optional views are defined and dual. -/
-def SessionDual : Option L → Option L → Bool
+noncomputable def SessionDual : Option L → Option L → Bool
   | some x, some y => decide (dual x = y)
   | _, _ => false
 
@@ -268,7 +299,7 @@ def deny : Nat := 22
 
 /-- `projectRole r chor`: the role's view of its peer in a two-role
 choreography. -/
-def projectRole (r : Nat) (chor : G) : Option L := proj r (1 - r) chor
+noncomputable def projectRole (r : Nat) (chor : G) : Option L := proj r (1 - r) chor
 
 /-- `raft_replicate_slot`: Leader → Follower AppendEntries; Follower
 persists; Follower → Leader {Accept, Reject}. -/

@@ -423,12 +423,8 @@ fn main() -> i64 {
     );
 }
 
-#[test]
-fn owned_delegation_corresponds_to_the_checked_place_ir() {
-    let (declarations, _) = include_str!("fixtures/lean_extract/linear_generator.ves")
-        .split_once("fn main()")
-        .expect("linear generator declarations before the test driver");
-    let modules = [
+fn owned_ir_models() -> String {
+    [
         include_str!("../lean/GeneratorStateSafety.lean"),
         include_str!("../lean/GeneratorPollTrace.lean"),
         include_str!("../lean/GeneratorSource.lean"),
@@ -440,7 +436,197 @@ fn owned_delegation_corresponds_to_the_checked_place_ir() {
     .flat_map(str::lines)
     .filter(|line| !line.starts_with("import "))
     .collect::<Vec<_>>()
+    .join("\n")
+}
+
+#[test]
+fn machine_arithmetic_corresponds_to_rust_extraction() {
+    // The Logos sweep uses the same proof with both artifacts from Stage 2.
+    const RETAIN_IR: bool = true;
+    const OPTIMIZE_IR: bool = true;
+    let source = include_str!("fixtures/lean_extract/word_arithmetic.ves");
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let mut checked = check::CheckedCompilation::new(&parsed.module, RETAIN_IR);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let ir = checked.take_ir(OPTIMIZE_IR).unwrap();
+    let names = serde_json::to_string(&ir.functions.keys().collect::<Vec<_>>()).unwrap();
+    let program = serde_json::to_string(&serde_json::to_string(&ir).unwrap()).unwrap();
+    let emitted = lean::rust_extract(&checked.world).unwrap();
+    let models = owned_ir_models();
+    let binding = format!(
+        r#"namespace VesperProofs.WordArithmetic
+open Vesper.Generator Vesper.Generator.OwnedIR
+set_option maxHeartbeats 0
+set_option maxRecDepth 100000
+noncomputable def sourceTree : Intake.J := placeIRJSON% {program}
+def sourceNames : List String := {names}
+def sourceProgram : Program := ownedPlaceIR% {program} {names}
+theorem sourceProgram_checked :
+    decodeProgram ticketPatternDepth sourceNames sourceTree = .ok sourceProgram := rfl
+theorem sourceProgram_validated :
+    Validation.checkedInput sourceNames sourceTree = .ok sourceProgram := rfl
+end VesperProofs.WordArithmetic"#
+    );
+    let proofs = [
+        include_str!("../lean/ExtractorSoundness.lean"),
+        include_str!("../lean/ExtractorInput.lean"),
+        include_str!("../lean/CheckedEdges.lean"),
+        binding.as_str(),
+        include_str!("fixtures/lean_extract/word_arithmetic.proofs.lean"),
+        include_str!("fixtures/lean_extract/word_arithmetic.correspondence.lean"),
+    ]
+    .into_iter()
+    .flat_map(str::lines)
+    .filter(|line| !line.starts_with("import "))
+    .collect::<Vec<_>>()
     .join("\n");
+    check_lean(&format!(
+        r#"import Lean
+{emitted}
+{models}
+{proofs}
+"#
+    ));
+}
+
+#[test]
+fn arithmetic_intake_matches_lean_extraction() {
+    let source = r#"
+fn wrapped8() -> u8 { wrapping_add(wrapping_sub(0, 1), wrapping_mul(2, 3)) }
+fn wrapped16() -> u16 { wrapping_add(wrapping_sub(0, 1), wrapping_mul(2, 3)) }
+fn wrapped32() -> u32 { wrapping_add(wrapping_sub(0, 1), wrapping_mul(2, 3)) }
+fn wrapped64() -> u64 { wrapping_add(wrapping_sub(0, 1), wrapping_mul(2, 3)) }
+fn clipped_add() -> u8 { 255 +| 1 }
+fn clipped_sub() -> u16 { 0 -| 1 }
+fn clipped_mul() -> u32 { 2147483648 *| 2 }
+fn signed_add() -> i8 { 127 +| 1 }
+fn signed_sub() -> i16 { -32768 -| 1 }
+fn signed_mul() -> i32 { -1073741824 *| 3 }
+fn signed_add64() -> i64 { 9223372036854775807 +| 1 }
+fn signed_wrap() -> i8 { wrapping_add(wrapping_sub(-128, 1), wrapping_mul(-128, 3)) }
+fn checked_add(a: u8, b: u8) -> u8 eff [Fail[ArithOverflow]] { a + b }
+fn checked_sub(a: u16, b: u16) -> u16 eff [Fail[ArithOverflow]] { a - b }
+fn checked_mul(a: i32, b: i32) -> i32 eff [Fail[ArithOverflow]] { a * b }
+fn checked_double(a: i64) -> i64 eff [Fail[ArithOverflow]] { a + a }
+fn through_closure() -> u8 {
+    let increment = |value: u8| value +| 1;
+    increment(255)
+}
+"#;
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut ir = serde_json::to_value(vesper::ir::lower(&checked)).unwrap();
+    let program = serde_json::to_string(&ir.to_string()).unwrap();
+    let function = &mut ir["functions"]["wrapped64"];
+    let operand = function["blocks"][0]["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|row| row["op"]["Binary"][1].as_u64())
+        .expect("wrapping binary instruction")
+        .to_string();
+    function["values"][operand]["Named"][0] = serde_json::json!("u32");
+    ir["functions"]["signed_add"]["blocks"][0]["instructions"][0]["op"]["Constant"]["Int"] =
+        serde_json::json!(-129);
+    ir["functions"]["checked_add"]["effects"]["instances"][0]["label"] = serde_json::json!("other");
+    let invalid = serde_json::to_string(&ir.to_string()).unwrap();
+    let emitted = lean::extract(&checked.world).unwrap();
+    let models = owned_ir_models();
+    let simulation = include_str!("../lean/ExtractorSoundness.lean")
+        .lines()
+        .filter(|line| !line.starts_with("import "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    check_lean(&format!(
+        r#"import Lean
+{emitted}
+{models}
+{simulation}
+
+open Vesper.Generator.OwnedIR Vesper.ExtractorSoundness
+private def arithmeticProgram : Program :=
+  ownedPlaceIR% {program} ["wrapped8", "wrapped16", "wrapped32", "wrapped64",
+    "clipped_add", "clipped_sub", "clipped_mul", "signed_add", "signed_sub",
+    "signed_mul", "signed_add64", "signed_wrap", "checked_add", "checked_sub",
+    "checked_mul", "checked_double"]
+private def invalidArithmetic := placeIRJSON% {invalid}
+
+private def runArithmetic (name : String) (fuel : Nat) :=
+  (invokeEmitted arithmeticProgram (fuel + 1) name []).map (fun r => (r.value, r.outputs))
+
+private def runChecked (name : String) (fuel : Nat) (args : List UInt64) :=
+  (invokeEmitted arithmeticProgram (fuel + 1) name (args.map Value.word))
+    |>.map (fun r => (r.value, r.outputs))
+
+private def observeChecked (toWord : α → UInt64) (result : Except Vesper.ArithOverflow α) :
+    Option (Value × List Value) :=
+  match result with
+  | .ok value => some (.word (toWord value), [])
+  | .error _ => none
+
+example (fuel : Nat) :
+    runArithmetic "wrapped8" fuel = some (.word Vesper.wrapped8.toUInt64, []) ∧
+    runArithmetic "wrapped16" fuel = some (.word Vesper.wrapped16.toUInt64, []) ∧
+    runArithmetic "wrapped32" fuel = some (.word Vesper.wrapped32.toUInt64, []) ∧
+    runArithmetic "wrapped64" fuel = some (.word Vesper.wrapped64, []) ∧
+    runArithmetic "clipped_add" fuel = some (.word Vesper.clipped_add.toUInt64, []) ∧
+    runArithmetic "clipped_sub" fuel = some (.word Vesper.clipped_sub.toUInt64, []) ∧
+    runArithmetic "clipped_mul" fuel = some (.word Vesper.clipped_mul.toUInt64, []) := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+example (fuel : Nat) :
+    runArithmetic "signed_add" fuel = some (.word Vesper.signed_add.toUInt8.toUInt64, []) ∧
+    runArithmetic "signed_sub" fuel = some (.word Vesper.signed_sub.toUInt16.toUInt64, []) ∧
+    runArithmetic "signed_mul" fuel = some (.word Vesper.signed_mul.toUInt32.toUInt64, []) ∧
+    runArithmetic "signed_add64" fuel = some (.word Vesper.signed_add64.toUInt64, []) ∧
+    runArithmetic "signed_wrap" fuel = some (.word Vesper.signed_wrap.toUInt8.toUInt64, []) := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+example (fuel : Nat) :
+    runChecked "checked_add" fuel [254, 1] =
+      observeChecked UInt8.toUInt64 (Vesper.checked_add 254 1) ∧
+    runChecked "checked_add" fuel [255, 1] =
+      observeChecked UInt8.toUInt64 (Vesper.checked_add 255 1) ∧
+    runChecked "checked_sub" fuel [9, 3] =
+      observeChecked UInt16.toUInt64 (Vesper.checked_sub 9 3) ∧
+    runChecked "checked_sub" fuel [3, 9] =
+      observeChecked UInt16.toUInt64 (Vesper.checked_sub 3 9) ∧
+    runChecked "checked_mul" fuel [4294967294, 2] =
+      observeChecked (fun value => value.toUInt32.toUInt64) (Vesper.checked_mul (-2) 2) ∧
+    runChecked "checked_mul" fuel [2147483648, 2] =
+      observeChecked (fun value => value.toUInt32.toUInt64) (Vesper.checked_mul (-2147483648) 2) ∧
+    runChecked "checked_double" fuel [42] =
+      observeChecked Int64.toUInt64 (Vesper.checked_double 42) ∧
+    runChecked "checked_double" fuel [9223372036854775807] =
+      observeChecked Int64.toUInt64 (Vesper.checked_double 9223372036854775807) := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+example :
+    decodeProgram ticketPatternDepth ["wrapped64"] invalidArithmetic =
+      .error "expected matching word result and left operand" := by rfl
+
+example :
+    decodeProgram ticketPatternDepth ["signed_add"] invalidArithmetic =
+      .error "signed literal is out of range" := by rfl
+
+example :
+    decodeProgram ticketPatternDepth ["checked_add"] invalidArithmetic =
+      .error "unmodeled CFG effect" := by rfl
+
+example : Vesper.through_closure = 255 := by rfl
+"#
+    ));
+}
+
+#[test]
+fn owned_delegation_corresponds_to_the_checked_place_ir() {
+    let (declarations, _) = include_str!("fixtures/lean_extract/linear_generator.ves")
+        .split_once("fn main()")
+        .expect("linear generator declarations before the test driver");
+    let modules = owned_ir_models();
     for source in [
         declarations.to_owned(),
         declarations.replace(

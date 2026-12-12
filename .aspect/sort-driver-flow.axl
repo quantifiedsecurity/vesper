@@ -20,8 +20,10 @@ _RETURN = event("return", ["()"])
 _MUTATIONS = [
     ("unstable", "quick(inout s, 0, n, depth_limit(n));", "quick(inout s, 1, n, depth_limit(n));", "unstable__sort"),
     ("stable", "lo = hi;\n    };\n    if n <= RUN", "lo = n;\n    };\n    if n <= RUN", "stable__stable_sort"),
+    ("stable", "min_u64(run, n)", "min_u64(n, n)", "stable__merge_runs"),
     ("stable", "if in_scratch {\n        s.try_copy_from", "if !in_scratch {\n        s.try_copy_from", "stable__merge_runs"),
     ("unstable", "hi = p;\n", "hi = after;\n", "unstable__quick"),
+    ("unstable", "limit = wrapping_sub(limit, 1);", "limit = wrapping_sub(limit, 0);", "unstable__quick"),
 ]
 
 def _branch(expr, choice):
@@ -103,7 +105,8 @@ def _cases():
     merge = {}
     head = [
         event(_ALLOCATE, ["n"], "new sequence"), event(".resize", ["new sequence", "n", "first"]),
-        event("loop head", result = [("new sequence", "scratch"), ("run", "width"), (False, "in scratch")]),
+        event("stable__min_u64", ["run", "n"], "initial width"),
+        event("loop head", result = [("new sequence", "scratch"), ("initial width", "width"), (False, "in scratch")]),
     ]
     for in_scratch in (False, True):
         pass_args = [("slice", "scratch"), _inout("s")] if in_scratch else ["s", _inout("scratch view")]
@@ -193,7 +196,15 @@ def check_sort_driver_flow(ctx, root, compiled_models, vesper, lean):
     partition_mutant = read_collection_hir(ctx, root, vesper, check_dir)
     controls.append(dict(method = "unstable__partition_at", theorem = "Vesper.SortDriverSource.duplicated_payload_rejected",
                          original = old, replacement = new))
-    source = check_sort_source(ctx, root, compiled_models, lean, hir, mutants["unstable__sort"], mutants["stable__stable_sort"], partition_mutant)
+    depth_tail = "widen_u64(wrapping_sub(64, leading_zeros_u64(n))),"
+    old, new = depth_tail + " 2)", depth_tail + " 3)"
+    if len(live.split(old)) != 2:
+        fail("Expected a unique depth_limit multiplier")
+    ctx.std.fs.write(check_dir + path, live.replace(old, new))
+    depth_mutant = read_collection_hir(ctx, root, vesper, check_dir)
+    controls.append(dict(method = "unstable__depth_limit", theorem = "Vesper.SortDriverSource.altered_depth_rejected",
+                         original = old, replacement = new))
+    source = check_sort_source(ctx, root, compiled_models, lean, hir, mutants["unstable__sort"], mutants["stable__stable_sort"], partition_mutant, depth_mutant, _INSERTION_CUTOFF)
     return dict(paths = checked, mutations = controls, extracted = source,
                 source_blobs = {p: capture(ctx, "git", ["hash-object", "--", p], root).strip() for p in paths},
                 representation = "type-checked generic package HIR before optimization")

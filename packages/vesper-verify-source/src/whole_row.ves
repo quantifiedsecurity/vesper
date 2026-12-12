@@ -1,0 +1,327 @@
+// Check a guarded singleton or checked lookup and its complete record fallback.
+use self::boolean_contract::{Parser, advance, kind, spells, take_word, words};
+use self::collection_length::{
+    FieldSpan, ResultField, constructor_fields, field_name, projection, receiver_records,
+    same_member, singleton_loop, INDEXED_GOALS
+};
+use self::generic_slice_read::unsigned_literal;
+use self::pact_contract::symbol;
+use @vesper/coma::receipt_stream::disabled;
+use @vesper/front::kinds::{k_eof, k_lower, k_upper};
+use @vesper/front::util::w32;
+
+// Calling unwrap_or lowers the reader alongside the prelude definitions
+// of Option::is_none, Option::is_some, Option::or and Option::unwrap_or.
+const SCALAR_LOOKUP_FUNCTIONS: u64 = 5;
+
+fn expected_row(inout p: Parser, in src: Slice[u8], row: u32) -> Option[ChunkSeq[ResultField]] {
+    if symbol(inout p, k_upper()) != Option::Some(row) || !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let mut fields = ChunkSeq::new[ResultField]();
+    loop {
+        if take_word(inout p, in src, in "}") {
+            break;
+        }
+        let start = w32(in p.tokens.start, p.pos);
+        if !field_name(inout p) {
+            return Option::None;
+        }
+        let field = FieldSpan { start: start, end: p.last_end };
+        for existing in fields {
+            if src[existing.field.start..existing.field.end].eq(in src[start..field.end]) {
+                return Option::None;
+            }
+        }
+        if !take_word(inout p, in src, in ":") {
+            return Option::None;
+        }
+        let (boolean, value) = if take_word(inout p, in src, in "true") {
+            (true, 1)
+        } else if take_word(inout p, in src, in "false") {
+            (true, 0)
+        } else {
+            (false, unsigned_literal(inout p, in src)?)
+        };
+        fields.push(ResultField {
+            field: field,
+            start: start,
+            end: p.last_end,
+            value: value,
+            boolean: boolean,
+            parameter: Option::None,
+            member: FieldSpan { start: 0, end: 0 }
+        });
+        if !take_word(inout p, in src, in ",") && !spells(in p, in src, in "}") {
+            return Option::None;
+        }
+    }
+    Option::Some(fields)
+}
+
+fn checked_lookup(
+    inout p: Parser,
+    in src: Slice[u8],
+    in receiver: Slice[u8],
+    in table: Slice[u8],
+    index: u32
+) -> bool {
+    if !same_member(inout p, in src, in receiver, in table)
+        || !words(inout p, in src, in ". try_get (")
+        || symbol(inout p, k_lower()) != Option::Some(index)
+        || !words(inout p, in src, in ") { Option :: Some (")
+    {
+        return false;
+    }
+    let selected = symbol(inout p, k_lower());
+    selected != Option::None
+        && words(inout p, in src, in ") =>")
+        && symbol(inout p, k_lower()) == selected
+        && words(inout p, in src, in ", Option :: None =>")
+}
+
+// A total scalar lookup can select a sequence in a nested record. Bind the
+// complete projection once, then require the guards, value and executable
+// lookup to use the identical path and index. Only ordinary inhabited
+// records are admitted, so both empty and nonempty tables are possible.
+fn scalar_table(inout p: Parser, in src: Slice[u8], in receiver: Slice[u8]) -> Option[FieldSpan] {
+    let start = w32(in p.tokens.start, p.pos);
+    if symbol(inout p, k_lower()) == Option::None
+        || !src[start..p.last_end].eq(in receiver)
+        || receiver.eq(in self::word_contract::RESULT_NAME.as_bytes())
+        || !take_word(inout p, in src, in ".")
+        || !field_name(inout p)
+    {
+        return Option::None;
+    }
+    loop {
+        let pos = p.pos;
+        let end = p.last_end;
+        if !take_word(inout p, in src, in ".") {
+            break;
+        }
+        if spells(in p, in src, in self::collection_length::LENGTH)
+            || spells(in p, in src, in self::generic_slice_read::TRY_GET)
+        {
+            p.pos = pos;
+            p.last_end = end;
+            break;
+        }
+        if !field_name(inout p) {
+            return Option::None;
+        }
+    }
+    Option::Some(FieldSpan { start: start, end: p.last_end })
+}
+
+fn same_table(
+    inout p: Parser,
+    in src: Slice[u8],
+    in receiver: Slice[u8],
+    table: FieldSpan
+) -> bool {
+    match scalar_table(inout p, in src, in receiver) {
+        Option::Some(path) => src[path.start..path.end].eq(in src[table.start..table.end]),
+        Option::None => false,
+    }
+}
+
+fn scalar_default(inout p: Parser, in src: Slice[u8], boolean: bool) -> Option[u64] {
+    if !boolean {
+        return unsigned_literal(inout p, in src);
+    }
+    if take_word(inout p, in src, in "false") {
+        Option::Some(0)
+    } else if take_word(inout p, in src, in "true") {
+        Option::Some(1)
+    } else {
+        Option::None
+    }
+}
+
+fn scalar_lookup(
+    inout p: Parser,
+    in src: Slice[u8],
+    in receiver: Slice[u8],
+    receiver_type: u32,
+    index: u32
+) -> Option[(u64, u64, bool, u64, u64)] {
+    let boolean = take_word(inout p, in src, in self::boolean_contract::BOOL_TYPE);
+    if !boolean && !take_word(inout p, in src, in "u64") {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures (")
+        || spells(in p, in src, in self::word_contract::RESULT_NAME)
+        || symbol(inout p, k_lower()) != Option::Some(index)
+        || !take_word(inout p, in src, in "<")
+    {
+        return Option::None;
+    }
+    let table = scalar_table(inout p, in src, in receiver)?;
+    if !words(inout p, in src, in ". len ( ) ) == > result ==")
+        || !same_table(inout p, in src, in receiver, table)
+        || !take_word(inout p, in src, in "[")
+        || symbol(inout p, k_lower()) != Option::Some(index)
+        || !words(inout p, in src, in "] ensures (")
+        || symbol(inout p, k_lower()) != Option::Some(index)
+        || !take_word(inout p, in src, in ">=")
+        || !same_table(inout p, in src, in receiver, table)
+        || !words(inout p, in src, in ". len ( ) ) == > result ==")
+    {
+        return Option::None;
+    }
+    let expected = scalar_default(inout p, in src, boolean)?;
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{")
+        || !same_table(inout p, in src, in receiver, table)
+        || !words(inout p, in src, in ". try_get (")
+        || symbol(inout p, k_lower()) != Option::Some(index)
+        || !words(inout p, in src, in ") . unwrap_or (")
+    {
+        return Option::None;
+    }
+    let actual = scalar_default(inout p, in src, boolean)?;
+    if !words(inout p, in src, in ") }")
+        || !self::collection_length::inhabited_receiver(
+            inout p,
+            in src,
+            receiver_type,
+            false,
+            false
+        )
+    {
+        return Option::None;
+    }
+    Option::Some((start, end, actual == expected, INDEXED_GOALS, SCALAR_LOOKUP_FUNCTIONS))
+}
+
+pub fn whole_row_contract(
+    inout p: Parser,
+    in src: Slice[u8],
+    in receiver: Slice[u8],
+    receiver_type: u32,
+    index: u32
+) -> Option[(u64, u64, bool, u64, u64)] {
+    if !words(inout p, in src, in ") ->") {
+        return Option::None;
+    }
+    if kind(in p) == k_lower() {
+        return scalar_lookup(inout p, in src, in receiver, receiver_type, index);
+    }
+    let row_start = w32(in p.tokens.start, p.pos);
+    let row = symbol(inout p, k_upper())?;
+    let row_end = p.last_end;
+    let start = w32(in p.tokens.start, p.pos);
+    if !words(inout p, in src, in "ensures result == if")
+        || symbol(inout p, k_lower()) != Option::Some(index)
+        || !take_word(inout p, in src, in "<")
+    {
+        return Option::None;
+    }
+    let (table_start, table_end) = projection(inout p, in src, in receiver)?;
+    let table = src[table_start..table_end];
+    if !take_word(inout p, in src, in "{")
+        || !same_member(inout p, in src, in receiver, in table)
+        || !take_word(inout p, in src, in "[")
+        || symbol(inout p, k_lower()) != Option::Some(index)
+        || !words(inout p, in src, in "] } else {")
+    {
+        return Option::None;
+    }
+    let expected = expected_row(inout p, in src, row)?;
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    let end = p.last_end;
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let checked = take_word(inout p, in src, in "match");
+    if checked {
+        if !checked_lookup(inout p, in src, in receiver, in table, index) {
+            return Option::None;
+        }
+    } else {
+        let selected = singleton_loop(inout p, in src, in receiver, index, in table)?;
+        if !take_word(inout p, in src, in "return")
+            || symbol(inout p, k_lower()) != Option::Some(selected)
+            || !words(inout p, in src, in "; } }")
+        {
+            return Option::None;
+        }
+    }
+    let helper: Option[u32] = if checked {
+        Option::None
+    } else {
+        symbol(inout p, k_lower())
+    };
+    if let Option::Some(name) = helper {
+        if !words(inout p, in src, in "( ) } fn")
+            || symbol(inout p, k_lower()) != Option::Some(name)
+            || !words(inout p, in src, in "( ) ->")
+            || symbol(inout p, k_upper()) != Option::Some(row)
+            || !take_word(inout p, in src, in "{")
+        {
+            return Option::None;
+        }
+    }
+    let literal = w32(in p.tokens.start, p.pos);
+    if symbol(inout p, k_upper()) != Option::Some(row) || !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    while kind(in p) != k_eof() {
+        if spells(in p, in src, in "}") {
+            break;
+        }
+        advance(inout p);
+    }
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    let literal_end = p.last_end;
+    if checked {
+        let comma = take_word(inout p, in src, in ",");
+        if !take_word(inout p, in src, in "}") {
+            return Option::None;
+        }
+    }
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    let declarations = p.last_end;
+    let selected = FieldSpan { start: table_start, end: table_end };
+    if !receiver_records(
+        inout p,
+        in src,
+        receiver_type,
+        true,
+        false,
+        Option::Some((selected, row))
+    ) {
+        return Option::None;
+    }
+    // Lower the isolated fallback using the same record and constant declarations.
+    let mut unit = ChunkSeq::new[u8]();
+    unit.extend(in "fn fallback() -> ".as_bytes());
+    unit.extend(in src[row_start..row_end]);
+    unit.extend(in " { ".as_bytes());
+    unit.extend(in src[literal..literal_end]);
+    unit.extend(in " }\n".as_bytes());
+    unit.extend(in src[declarations..src.len()]);
+    let parameters = ChunkSeq::new[FieldSpan]();
+    let mut local_receipts = disabled();
+    let agrees = constructor_fields(
+        in unit.as_slice(),
+        in src,
+        in expected,
+        in parameters,
+        true,
+        inout local_receipts
+    )?;
+    let mut equal = true;
+    for field_agrees in agrees {
+        equal = equal && field_agrees;
+    }
+    Option::Some((start, end, equal, INDEXED_GOALS, if helper == Option::None { 1 } else { 2 }))
+}

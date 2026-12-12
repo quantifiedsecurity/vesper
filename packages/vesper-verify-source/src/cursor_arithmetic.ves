@@ -1,0 +1,96 @@
+// On a normal edge checked i64 additions agree with mathematical addition.
+// Separate model and refutation records cover each reachable arithmetic arm.
+use self::affine_state::{
+    Arena, Inequality, new, variable, literal, combine, contradiction_with_receipts
+};
+use @vesper/coma::contract::{VERIFIED, REFUTED};
+use @vesper/coma::receipt_stream::Receipts;
+
+const ESCAPE_COLUMNS: u64 = 2;
+const HEX_BYTES: u64 = 2;
+pub const BOTH_ARMS: u64 = 2;
+
+fn proves(
+    in a: Arena,
+    in path: ChunkSeq[Inequality],
+    violation: Inequality,
+    in claim: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> bool {
+    let empty = ChunkSeq::new[Inequality]();
+    contradiction_with_receipts(
+        in a,
+        in empty,
+        in path,
+        Option::None,
+        in claim,
+        budget,
+        inout receipts
+    )
+        == REFUTED
+        && contradiction_with_receipts(
+            in a,
+            in empty,
+            in path,
+            Option::Some(violation),
+            in claim,
+            budget,
+            inout receipts
+        )
+            == VERIFIED
+}
+
+pub fn progress(
+    recursive: bool,
+    in claim: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut arena = new(ESCAPE_COLUMNS);
+    let i = variable(inout arena, 0)?;
+    let answer = variable(inout arena, 1)?;
+    let delta = literal(inout arena, if recursive { 1 } else { HEX_BYTES });
+    let next = combine(inout arena, i, delta, false)?;
+    let mut path = ChunkSeq::new[Inequality]();
+    let stop = Inequality { lhs: next, rhs: i, strict: false };
+    if !proves(in arena, in path, stop, in claim, budget, inout receipts) {
+        return Option::None;
+    }
+    if recursive {
+        // The recursive call starts at i+1. Its normal return is strictly
+        // beyond this new start, independent of its other arguments.
+        path.push(Inequality { lhs: next, rhs: answer, strict: true });
+        let stalled = Inequality { lhs: answer, rhs: i, strict: false };
+        if !proves(in arena, in path, stalled, in claim, budget, inout receipts) {
+            return Option::None;
+        }
+    }
+    Option::Some(VERIFIED)
+}
+
+pub fn sign(in claim: Slice[u8], budget: u64, inout receipts: Receipts) -> Option[u64] {
+    let mut arena = new(1);
+    let zero = literal(inout arena, 0);
+    let one = literal(inout arena, 1);
+    let magnitude = variable(inout arena, 0)?;
+    let mut path = ChunkSeq::new[Inequality]();
+    // Nonnegative input h = magnitude is preserved.
+    path.push(Inequality { lhs: zero, rhs: magnitude, strict: false });
+    let identity = Inequality { lhs: magnitude, rhs: zero, strict: true };
+    if !proves(in arena, in path, identity, in claim, budget, inout receipts) {
+        return Option::None;
+    }
+    // On the other branch h = -magnitude. The signed interpretation of
+    // h XOR -1 is -1-h, including for the minimum signed input.
+    path.truncate(0);
+    let h = combine(inout arena, zero, magnitude, true)?;
+    let all_ones = combine(inout arena, zero, one, true)?;
+    let flipped = combine(inout arena, all_ones, h, true)?;
+    path.push(Inequality { lhs: h, rhs: zero, strict: true });
+    let negative = Inequality { lhs: flipped, rhs: zero, strict: true };
+    if !proves(in arena, in path, negative, in claim, budget, inout receipts) {
+        return Option::None;
+    }
+    Option::Some(VERIFIED)
+}

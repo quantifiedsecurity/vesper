@@ -5,13 +5,15 @@
 // `encode`, which @vesper/lint's `analyze` reads.
 //
 // Only modules `lint_surface_ok` admits are covered: free functions and ADTs
-// (generic or not), inherent impls and effects without generics. A
+// (generic or not), inherent impls, generated stream forwarders and effects
+// with declaration-level type parameters. A
 // function's declaration is the one written in the source (the Rust world
 // keeps it as parsed); its actions are the
 // instructions of its lowered body, as `program_facts` reads them.
 use @vesper/ast::{Ast, Lit, expr_at, list_at, list_len, lit_at, none, type_at};
 use @vesper/ast::{TYPE_FUNCTION, TYPE_INT_LITERAL, TYPE_NAMED, TYPE_ROW, TYPE_TUPLE, LIT_INT};
 use @vesper/check-collect::{name_text};
+use @vesper/ast::merge::{ast_merge};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode, Types};
 use @vesper/check-data::util::{n32, w};
@@ -774,16 +776,9 @@ const RESULT_NAME: Str = "Result";
 const RESULT_ARITY: u64 = 2;
 const RESULT_ERROR_ARG: u64 = 1;
 
-// The actions of the lowered body `fi` of the function `fname` as
-// `program_facts` lists them, or false when a call is one the facts do not
-// model.
-// The `Fail::raise` call at `at` (the prelude effect `Fail[E]`): a `Perform`
-// of `Fail` with the call's `E` as its argument. False when the call is not
-// that or its `E` is not known.
-// The `Perform` of an effect operation without generics, a body or outgoing
-// effects: the capability label after the call's arguments and types, the
-// effect, no arguments.
-fn put_perform_plain(inout f: Facts, in l: L, at: u64, in effect: Slice[u8]) {
+// The capability label after the call's arguments and types, then the
+// effect name. The caller appends the declaration's type arguments.
+fn put_perform_head(inout f: Facts, in l: L, at: u64, in effect: Slice[u8]) {
     let nargs = l.program.op(wrapping_add(at, CALL_ARGS));
     let types_at = wrapping_add(
         wrapping_add(at, CALL_ARGS),
@@ -799,8 +794,6 @@ fn put_perform_plain(inout f: Facts, in l: L, at: u64, in effect: Slice[u8]) {
         put_ctx_name(inout f.acts, in l.ctx.names, n32(wrapping_sub(cap, 1)));
     }
     put_ctx_name(inout f.acts, in l.ctx.names, l.ctx.names.lookup(in effect));
-    f.acts.words.push(0);
-    count_action(inout f);
 }
 
 // Whether `operation` is one of the built-in `Region` effect's (the region
@@ -886,6 +879,52 @@ const REGION_USED: Str = "used";
 const RAISE_NAME: Str = "raise";
 // The generic parameter of the prelude effect `Fail[E]`.
 const FAIL_GENERIC: Str = "E";
+
+// program_facts reads an operation's substitutions by parameter name in
+// declaration order. An absent binding is an inferred type, never an
+// omitted argument or a substitution from another call.
+fn put_effect_arguments(
+    inout f: Facts,
+    in l: L,
+    in a: Ast,
+    decl: u32,
+    row: u64,
+    in calls: ChunkSeq[u64],
+    in call_vars: ChunkSeq[u32],
+    in table: CallTable
+) -> bool {
+    let params = lint_effect_decl_node(in a, decl).generics;
+    let count = if params == none() {
+        0
+    } else {
+        list_len(in a, params)
+    };
+    f.acts.words.push(count);
+    for i in 0..count {
+        let param = generic_node(in a, list_at(in a, params, i));
+        let key = name_text(in a, param.name);
+        let mut arg = NONE32;
+        if row != NONE64 {
+            let n = calls
+                .try_get(wrapping_add(wrapping_mul(row, CALL_ROW_WIDTH), CALL_ROW_VAR_COUNT))
+                .unwrap_or(0);
+            let first = table.firsts.try_get(row).unwrap_or(0);
+            for v in 0..n {
+                let base = wrapping_add(first, wrapping_mul(v, CALL_VAR_WIDTH));
+                let name = ctx_text(in l.ctx.names, call_vars.try_get(base).unwrap_or(NONE32));
+                if lint_bytes_eq(in name.as_slice(), in key.as_bytes()) {
+                    arg = call_vars.try_get(wrapping_add(base, 1)).unwrap_or(NONE32);
+                }
+            }
+        }
+        if arg == NONE32 {
+            f.acts.words.push(WIRE_INFER);
+        } else if !put_ctx_type(inout f.acts, in l.ctx.names, in l.ctx.types, arg, 0) {
+            return false;
+        }
+    }
+    true
+}
 
 fn put_actions(
     inout f: Facts,
@@ -1004,7 +1043,9 @@ fn put_actions(
                                 && lint_bytes_eq(in left.as_slice(), in REGION_NAME.as_bytes())
                             {
                                 if is_region_operation(in right.as_slice()) {
-                                    put_perform_plain(inout f, in l, at, in left.as_slice());
+                                    put_perform_head(inout f, in l, at, in left.as_slice());
+                                    f.acts.words.push(0);
+                                    count_action(inout f);
                                 } else {
                                     put_opaque(inout f, OPAQUE_OPERATION_MISSING);
                                 }
@@ -1044,7 +1085,25 @@ fn put_actions(
                                 {
                                     put_opaque(inout f, OPAQUE_OPERATION);
                                 } else {
-                                    put_perform_plain(inout f, in l, at, in left.as_slice());
+                                    put_perform_head(inout f, in l, at, in left.as_slice());
+                                    let row = call_row(
+                                        in calls,
+                                        in table,
+                                        span_key(inst.s0, inst.s1)
+                                    );
+                                    if !put_effect_arguments(
+                                        inout f,
+                                        in l,
+                                        in a,
+                                        decl,
+                                        row,
+                                        in calls,
+                                        in call_vars,
+                                        in table
+                                    ) {
+                                        return false;
+                                    }
+                                    count_action(inout f);
                                 }
                             }
                         }
@@ -1200,6 +1259,35 @@ pub fn lint_facts_unbudgeted(in a: Ast, inout w: LintWorld) -> LintFacts {
 }
 
 fn lint_facts_admitted(in a: Ast, inout w: LintWorld) -> LintFacts {
+    let builtins = ChunkSeq::new[u8]();
+    encode_module(in a, inout w, in builtins)
+}
+
+// Include methods from the checker's actual Option prelude as non-source
+// functions. Check the unmerged module first so prelude support never admits
+// generic implementations written in source. Shadowed prelude methods fail
+// the inventory check below.
+pub fn facts_with_prelude(sink a: Ast, sink option: Ast, inout w: LintWorld) -> (Ast, LintFacts) {
+    if option.m_items.len() == 0 || !lint_surface_ok(in a) {
+        let facts = lint_facts(in a, inout w);
+        return (a, facts);
+    }
+    let ids = sorted_entries(in option);
+    let mut builtins = ChunkSeq::new[u8]();
+    for i in 0..ids.len() {
+        let name = entry_name(in option, ids.try_get(i).unwrap_or(0));
+        builtins.extend(in name.as_slice());
+        builtins.push(0);
+    }
+    let mut modules = ChunkSeq::new[Ast]();
+    modules.push(sink a);
+    modules.push(sink option);
+    let combined = ast_merge(in modules);
+    let facts = encode_module(in combined, inout w, in builtins);
+    (combined, facts)
+}
+
+fn encode_module(in a: Ast, inout w: LintWorld, in builtins: ChunkSeq[u8]) -> LintFacts {
     let ids = sorted_entries(in a);
     // The world's functions are the module's own: the lowered program has
     // those and the functions lifted from closures and handlers, nothing else.
@@ -1241,18 +1329,34 @@ fn lint_facts_admitted(in a: Ast, inout w: LintWorld) -> LintFacts {
         starts.push(name_start);
         lens.push(wrapping_sub(f.acts.blob.len(), name_start));
         bases.push(f.actions);
-        f.acts.words.push(1);
+        f.acts.words.push(flag(!lists_name(in builtins.as_slice(), in full_name.as_slice())));
         f.acts.words.push(flag(node.body != none()));
         f.acts.words.push(widen_u64(node.start));
         f.acts.words.push(widen_u64(node.end));
+        let owner = entry_owner(ids.try_get(i).unwrap_or(0));
+        let outer = if owner == none() {
+            none()
+        } else {
+            lint_impl_node(in a, owner).generics
+        };
         let ng = if node.generics == none() {
             0
         } else {
             list_len(in a, node.generics)
         };
-        f.acts.words.push(ng);
-        for g in 0..ng {
-            let gn = generic_node(in a, list_at(in a, node.generics, g));
+        let no = if outer == none() {
+            0
+        } else {
+            list_len(in a, outer)
+        };
+        f.acts.words.push(wrapping_add(no, ng));
+        for g in 0..wrapping_add(no, ng) {
+            let id = if g < no {
+                list_at(in a, outer, g)
+            } else {
+                list_at(in a, node.generics, wrapping_sub(g, no))
+            };
+            let gn = generic_node(in a, id);
             put_parse_name(inout f.acts, in a, gn.name);
             f.acts.words.push(widen_u64(gn.bound));
             f.acts.words.push(flag(gn.row));
@@ -1407,8 +1511,8 @@ fn put_struct_fields(inout o: Out, in a: Ast, in l: L, id: u32, self_ty: u32) {
 // instruction field initialized from a plain sink read of a local, the
 // function's name, the field's name and the read's span, as a blob range
 // each and the span: `function start, length, field start, length, start,
-// end`. A candidate in a lifted function is not modeled: the first word is
-// then `NONE64` and the result holds that alone.
+// end`. Mark lifted function names with a NONE64 length so the caller can
+// check the original source tokens before declining a genuine finding.
 pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1488,14 +1592,13 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
                     let value = n32(w.l.program.op(wrapping_add(field_at, PAIR_SECOND)));
                     for r in 0..read_values.len() {
                         if read_values.try_get(r).unwrap_or(NONE32) == value {
-                            if has_prefix_dollar(in fname.as_slice()) {
-                                let mut lifted: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                                lifted.push(NONE64);
-                                return lifted;
-                            }
                             rows.push(blob.len());
-                            rows.push(fname.len());
-                            blob.extend(in fname.as_slice());
+                            if has_prefix_dollar(in fname.as_slice()) {
+                                rows.push(NONE64);
+                            } else {
+                                rows.push(fname.len());
+                                blob.extend(in fname.as_slice());
+                            }
                             let ftext = ctx_text(in w.l.ctx.names, field);
                             rows.push(blob.len());
                             rows.push(ftext.len());

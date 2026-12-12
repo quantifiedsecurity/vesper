@@ -1202,6 +1202,13 @@ fn finite_operator_vocabulary_has_lean_checked_meanings() {
         let (left, right) = if op == BinaryOp::Sub { (7, 3) } else { (10, 3) };
         declarations.push(check_eq(Term::binary(op, n(left), n(right)), n(expected)));
     }
+    for (op, expected) in [
+        (BinaryOp::BitAnd, 2),
+        (BinaryOp::BitOr, 7),
+        (BinaryOp::BitXor, 5),
+    ] {
+        declarations.push(check_eq(Term::binary(op, n(6), n(3)), n(expected)));
+    }
     for (op, left, right, expected) in [
         (BinaryOp::BoolEq, true, true, true),
         (BinaryOp::BoolNe, true, false, true),

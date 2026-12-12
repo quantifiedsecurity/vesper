@@ -1,0 +1,42 @@
+"""Project the LRAT readers and live database with their actual production callees."""
+
+load("./bounded-stdio.axl", "utf8")
+load("./lib/process.axl", "capture")
+
+_BASE = "packages/vesper-cert/src/"
+_LIVE = _BASE + "live.ves"
+_BINARY = _BASE + "lrat_binary.ves"
+_TEXT = _BASE + "lrat_text.ves"
+_COMMON = ["clause_id", "lrat_addition", "rup_occurrence", "refutation_step"]
+_VARINT = ["lrat_signed", "varint_digit", "varint_overflow"]
+_MODEL = "\nconst INVALID_ASSIGNMENT:"
+
+def _module(text):
+    return "\n".join([line for line in text.partition("\ntest {")[0].split("\n") if not line.startswith("use self::")])
+
+def lrat_context(ctx, root, wasmtime, inventory, path, name, source):
+    """Keep the selected header and body first; resolve private names locally."""
+    if path not in [_LIVE, _BINARY, _TEXT]:
+        return ""
+    located = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", path, name], root)
+    start, _, end = [int(offset) for offset in located.split()]
+    rest = _module(utf8(source[:start]) + "\n" + utf8(source[end:]))
+    library = _module(ctx.std.fs.read_to_string(root + "/" + _BASE + "lib.ves"))
+    # The model evaluator is not reachable from any of these functions.
+    if library.count(_MODEL) != 1:
+        fail("Ambiguous certificate model boundary")
+    library = library.partition(_MODEL)[0]
+    for symbol in ["valid_offsets(", "contains(", "negate(", "FIRST_LITERAL"]:
+        library = library.replace(symbol, "database_" + symbol if symbol != "FIRST_LITERAL" else "DATABASE_FIRST_LITERAL")
+    modules = [rest]
+    if path != _LIVE:
+        modules = [rest.replace("self::live::check(", "live_check(")]
+        live = _module(ctx.std.fs.read_to_string(root + "/" + _LIVE))
+        # The decoder and the database each have a check_rup function.
+        library = library.replace("check_rup(", "database_check_rup(")
+        live = live.replace("check_rup(", "database_check_rup(").replace("check(", "live_check(").replace("find(", "live_find(")
+        modules.append(live)
+    modules.append(library)
+    for helper in _COMMON + (_VARINT if path == _BINARY else []):
+        modules.append(_module(ctx.std.fs.read_to_string(root + "/" + _BASE + helper + ".ves")))
+    return "\n" + "\n".join(modules)

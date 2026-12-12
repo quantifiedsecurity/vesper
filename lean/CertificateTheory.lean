@@ -2,7 +2,8 @@ import Std
 
 /-! Semantic replay of the theory rules used by source verification receipts.
 Indices in decoded rows, clauses, and term tables refer to the supplied query.
-The arithmetic checker uses mathematical integers throughout. -/
+The arithmetic checker uses mathematical integers throughout. Its executable
+list operations use standard-library folds and zips for artifact replay. -/
 namespace Vesper.CertificateTheory
 
 structure Row where
@@ -12,31 +13,37 @@ deriving Repr, DecidableEq
 
 abbrev Point := Nat → Int
 
-def dot : List Int → Point → Int
-  | [], _ => 0
-  | a :: t, x => a * x 0 + dot t (fun i => x (i+1))
+def dot (coeffs : List Int) : Point → Int :=
+  coeffs.foldr (fun a tail x => a * x 0 + tail (fun i => x (i+1))) (fun _ => 0)
+
+@[simp] theorem dot_nil (x : Point) : dot [] x = 0 := rfl
+
+@[simp] theorem dot_cons (a : Int) (coeffs : List Int) (x : Point) :
+    dot (a :: coeffs) x = a * x 0 + dot coeffs (fun i => x (i+1)) := rfl
 
 def Row.Holds (r : Row) (x : Point) := dot r.coeffs x ≤ r.bound
 
-private def addCoeffs : List Int → List Int → List Int
-  | [], b => b
-  | a, [] => a
-  | a::as, b::bs => (a+b)::addCoeffs as bs
+private def addCoeffs (as bs : List Int) : List Int :=
+  List.zipWithAll (fun a b => a.getD 0 + b.getD 0) as bs
 
 private theorem dot_add (as bs : List Int) (x : Point) :
     dot (addCoeffs as bs) x = dot as x + dot bs x := by
   induction as generalizing bs x with
-  | nil => simp [addCoeffs, dot]
+  | nil => simp [addCoeffs]
   | cons a as ih =>
     cases bs with
-    | nil => simp [addCoeffs, dot]
-    | cons b bs => simp [addCoeffs, dot, ih, Int.add_mul]; omega
+    | nil => simp [addCoeffs]
+    | cons b bs =>
+      have smaller := ih bs (fun i => x (i+1))
+      unfold addCoeffs at smaller
+      simp [addCoeffs, Int.add_mul]
+      omega
 
 private theorem dot_scale (w : Int) (as : List Int) (x : Point) :
     dot (as.map (w * ·)) x = w * dot as x := by
   induction as generalizing x with
-  | nil => simp [dot]
-  | cons a as ih => simp [dot, ih, Int.mul_add, Int.mul_assoc]
+  | nil => simp
+  | cons a as ih => simp [ih, Int.mul_add, Int.mul_assoc]
 
 private def reduce (r : Row) (d : Int) : Option Row :=
   if d > 0 && r.coeffs.all (fun a => a % d == 0) then
@@ -58,14 +65,22 @@ private theorem reduce_sound {r s : Row} {d : Int} (h : reduce r d = some s)
 
 -- Each accepted row contributes exactly w times a sound, optionally rounded
 -- inequality. Mismatched lists, a nonpositive divisor or a negative weight reject.
-private def combine : List Row → List Int → List Int → Option Row
-  | [], [], [] => some ⟨[], 0⟩
-  | r::rs, w::ws, d::ds => do
+private def combineRow (r : Row) (next : List Int → List Int → Option Row) :
+    List Int → List Int → Option Row
+  | w::ws, d::ds => do
     if w < 0 then return ← none
     let reduced ← reduce r d
-    let tail ← combine rs ws ds
+    let tail ← next ws ds
     return ⟨addCoeffs (reduced.coeffs.map (w * ·)) tail.coeffs, w * reduced.bound + tail.bound⟩
-  | _, _, _ => none
+  | _, _ => none
+
+private def combine (rows : List Row) : List Int → List Int → Option Row :=
+  rows.foldr combineRow (fun ws ds => match ws, ds with
+    | [], [] => some ⟨[], 0⟩
+    | _, _ => none)
+
+private theorem combine_cons (r : Row) (rs : List Row) :
+    combine (r :: rs) = combineRow r (combine rs) := rfl
 
 private theorem combine_sound {rs : List Row} {ws ds : List Int} {s : Row} {x : Point}
     (h : combine rs ws ds = some s) (holds : ∀ r ∈ rs, r.Holds x) : s.Holds x := by
@@ -74,25 +89,25 @@ private theorem combine_sound {rs : List Row} {ws ds : List Int} {s : Row} {x : 
     cases ws <;> cases ds <;> simp [combine] at h; subst s; exact Int.le_refl 0
   | cons r rs ih =>
     cases ws with
-    | nil => simp [combine] at h
+    | nil => simp [combine_cons, combineRow] at h
     | cons w ws =>
       cases ds with
-      | nil => simp [combine] at h
+      | nil => simp [combine_cons, combineRow] at h
       | cons d ds =>
         by_cases hw : 0 ≤ w
         · cases hr : reduce r d with
-          | none => simp [combine, show ¬ w < 0 by omega, hr] at h
+          | none => simp [combine_cons, combineRow, show ¬ w < 0 by omega, hr] at h
           | some rr =>
             cases ht : combine rs ws ds with
-            | none => simp [combine, show ¬ w < 0 by omega, hr, ht] at h
+            | none => simp [combine_cons, combineRow, show ¬ w < 0 by omega, hr, ht] at h
             | some tail =>
-              simp [combine, show ¬ w < 0 by omega, hr, ht] at h
+              simp [combine_cons, combineRow, show ¬ w < 0 by omega, hr, ht] at h
               subst s
               exact (show dot (addCoeffs (rr.coeffs.map (w * ·)) tail.coeffs) x ≤ _ from by
                 rw [dot_add, dot_scale]
                 exact Int.add_le_add (Int.mul_le_mul_of_nonneg_left (reduce_sound hr (holds r (by simp))) hw)
                   (ih ht (fun a ha => holds a (by simp [ha]))))
-        · simp [combine, show w < 0 by omega] at h
+        · simp [combine_cons, combineRow, show w < 0 by omega] at h
 
 -- Supply one divisor per row; unrounded Farkas proofs use an all-ones vector.
 def checkInteger (rows : List Row) (weights divisors : List Int) : Bool :=
@@ -103,7 +118,19 @@ def checkInteger (rows : List Row) (weights divisors : List Int) : Bool :=
 private theorem dot_zero {as : List Int} (h : ∀ a ∈ as, a = 0) (x : Point) : dot as x = 0 := by
   induction as generalizing x with
   | nil => rfl
-  | cons a as ih => simp [dot, h a (by simp), ih (fun v hv => h v (by simp [hv]))]
+  | cons a as ih => simp [h a (by simp), ih (fun v hv => h v (by simp [hv]))]
+
+/-- The source verifier may omit an intersection containing opposite rows
+with a strictly negative combined bound. -/
+theorem opposite_rows_inconsistent (a b : Row) (x : Point)
+    (cancel : ∀ c ∈ addCoeffs a.coeffs b.coeffs, c = 0)
+    (negative : a.bound + b.bound < 0) :
+    ¬ (a.Holds x ∧ b.Holds x) := by
+  intro ⟨ha, hb⟩
+  unfold Row.Holds at ha hb
+  have sum := dot_add a.coeffs b.coeffs x
+  rw [dot_zero cancel x] at sum
+  omega
 
 theorem checkInteger_sound {rs ws ds} (h : checkInteger rs ws ds = true) (x : Point) :
     ¬ ∀ r ∈ rs, r.Holds x := by
@@ -121,9 +148,9 @@ def unitCoeffs (column : Nat) (sign : Int) := List.replicate column 0 ++ [sign]
 private theorem dot_unit (column : Nat) (sign : Int) (x : Point) :
     dot (unitCoeffs column sign) x = sign * x column := by
   induction column generalizing x with
-  | zero => simp [unitCoeffs, dot]
+  | zero => simp [unitCoeffs]
   | succ n ih =>
-    simpa [unitCoeffs, List.replicate_succ, dot] using ih (fun i => x (i + 1))
+    simpa [unitCoeffs, List.replicate_succ] using ih (fun i => x (i + 1))
 
 def checkSplit (rows : List Row) (column : Nat) (floor : Int) (left right : List Int) : Bool :=
   let divisors := List.replicate (rows.length + 1) (1 : Int)
@@ -264,11 +291,15 @@ private theorem selected_sound {q c l r} {m : Model q} (mem : l ∈ c)
   · exact ne
   · exact (complement_holds b m.point).2 (by simpa [Row.Holds] using ne)
 
-private def trim : List Int → List Int
-  | [] => []
-  | a :: xs => match trim xs with
+private def trim (coeffs : List Int) : List Int :=
+  coeffs.foldr (fun a tail => match tail with
     | [] => if a == 0 then [] else [a]
-    | b :: ys => a :: b :: ys
+    | b :: ys => a :: b :: ys) []
+
+private theorem trim_cons (a : Int) (xs : List Int) :
+    trim (a :: xs) = (match trim xs with
+      | [] => if a == 0 then [] else [a]
+      | b :: ys => a :: b :: ys) := rfl
 
 private theorem dot_trim (xs : List Int) (x : Point) : dot (trim xs) x = dot xs x := by
   induction xs generalizing x with
@@ -279,8 +310,8 @@ private theorem dot_trim (xs : List Int) (x : Point) : dot (trim xs) x = dot xs 
     | nil =>
       rw [ht] at e
       change 0 = _ at e
-      by_cases ha : a = 0 <;> simp [trim, ht, ha, dot, ← e]
-    | cons b ys => simp_all [trim, dot]
+      by_cases ha : a = 0 <;> simp [trim_cons, ht, ha, ← e]
+    | cons b ys => simp_all [trim_cons]
 
 def Row.normalize (r : Row) : Row := ⟨trim r.coeffs, r.bound⟩
 

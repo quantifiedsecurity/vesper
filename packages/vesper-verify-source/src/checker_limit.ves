@@ -1,0 +1,301 @@
+// Diagnostic packing on the checker limit path. Check the raised constructor,
+// handler routing and scalar helper equations before doing affine arithmetic.
+use self::boolean_contract::{
+    Parser, Report, erase_span, has_contract, ordinary_module, spells, take_word, unlocated, words
+};
+use self::declaration_context::{EFFECTS, equation, functions, select_function, skip_to};
+use self::generic_slice_read::unsigned_literal;
+use self::affine_state::{Inequality, combine, literal, new, variable};
+use self::replay::Capture;
+use @vesper/check-collect::checked_collects_clean;
+use @vesper/coma::contract::{UNKNOWN, VERIFIED, REFUTED};
+use @vesper/coma::receipt_stream::{Receipts, bind_program};
+use @vesper/front::util::w32;
+
+pub const LIMIT_RESULT: Str = "c_limit_result()";
+const FINISH: Str = "( error : CheckError ) -> i64 eff [ Fail [ Diag ] , Fail [ ArithOverflow ] ]";
+const CODE_SCALE: u64 = 4294967296;
+const MAX_CODE: u64 = 2147483647;
+const OFFSET_BITS: u64 = 16;
+const OFFSET_SCALE: u64 = 65536;
+const MAX_SIGNED: u64 = 9223372036854775807;
+
+fn number(
+    inout p: Parser,
+    in src: Slice[u8],
+    in positions: ChunkSeq[u64],
+    in name: Str
+) -> Option[u64] {
+    if !select_function(inout p, in src, in positions, in name)
+        || !words(inout p, in src, in "( ) -> i64 {")
+    {
+        return Option::None;
+    }
+    let value = unsigned_literal(inout p, in src)?;
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
+fn packing(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64]) -> Option[u64] {
+    let code = number(inout p, in src, in positions, in "c_limit_code")?;
+    if code > MAX_CODE
+        || number(inout p, in src, in positions, in "result_code_scale")? != CODE_SCALE
+        || number(inout p, in src, in positions, in "c_start_scale")? != OFFSET_SCALE
+        || !select_function(inout p, in src, in positions, in "c_encode")
+        || !words(
+            inout p,
+            in src,
+            in "( code : i64 , start : i64 , end : i64 ) -> i64 eff [ Fail [ ArithOverflow ] ]"
+        )
+        || !words(
+            inout p,
+            in src,
+            in "{ - 1 - ( code * result_code_scale ( ) + start * c_start_scale ( ) + end ) }"
+        )
+        || !select_function(inout p, in src, in positions, in "c_limit_result")
+        || !words(inout p, in src, in "( ) -> i64 { let code : i64 =")
+        || unsigned_literal(inout p, in src)? != code
+        || !words(inout p, in src, in "; let scale : i64 =")
+        || unsigned_literal(inout p, in src)? != CODE_SCALE
+        || !words(inout p, in src, in "; wrapping_sub ( - 1 , wrapping_mul ( code , scale ) ) }")
+    {
+        return Option::None;
+    }
+    for i in 0..positions.len() {
+        p.pos = positions.try_get(i)?;
+        if spells(in p, in src, in "wrapping_mul")
+            || spells(in p, in src, in "wrapping_sub")
+            || spells(in p, in src, in "r#wrapping_mul")
+            || spells(in p, in src, in "r#wrapping_sub")
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(wrapping_mul(code, CODE_SCALE))
+}
+
+// Other constructors cannot enter the limit arm. Skip their expressions,
+// but require the limit arm to be the entire normal result on that edge.
+fn finish(inout p: Parser, in src: Slice[u8]) -> Option[bool] {
+    if !words(
+        inout p,
+        in src,
+        in "{ match error { CheckError :: Semantic ( code , start , end ) =>"
+    )
+        || !skip_to(inout p, in src, in ",")
+        || !words(inout p, in src, in "CheckError :: Unsupported ( rule , start , end ) =>")
+        || !skip_to(inout p, in src, in ",")
+        || !words(
+            inout p,
+            in src,
+            in "CheckError :: Limit ( at ) => c_encode ( c_limit_code ( ) , at ,"
+        )
+    {
+        return Option::None;
+    }
+    let lost_end = take_word(inout p, in src, in "0");
+    if (!lost_end && !take_word(inout p, in src, in "at"))
+        || !words(inout p, in src, in ") , } }")
+    {
+        return Option::None;
+    }
+    Option::Some(lost_end)
+}
+
+// On oversized input c_check raises CheckError::Limit(0) immediately.
+// Packing a bounded code with two zero offsets cannot overflow, so both
+// remaining handlers take their identity returns.
+fn handlers(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "{ handle Fail [ ArithOverflow ] in { handle Fail [ Diag ] in {")
+        && words(inout p, in src, in "handle Fail [ CheckError ] in { region checker_arena (")
+        && unsigned_literal(inout p, in src) != Option::None
+        && words(inout p, in src, in ") { c_check ( ) } } with { return value => value ,")
+        && words(inout p, in src, in "raise ( error , resume ) => c_finish_error ( error ) , }")
+        && words(inout p, in src, in "} with { return value => value , raise ( error , resume ) =>")
+        && skip_to(inout p, in src, in ",")
+        && words(
+            inout p,
+            in src,
+            in "} } with { return value => value , raise ( error , resume ) => c_limit_result ( ) , } }"
+        )
+}
+
+fn oversized(inout p: Parser, in src: Slice[u8], in positions: ChunkSeq[u64]) -> Option[u64] {
+    let max = number(inout p, in src, in positions, in "c_max_source_len")?;
+    if max >= MAX_SIGNED
+        || !select_function(inout p, in src, in positions, in "source_len")
+        || !words(inout p, in src, in "( ) -> i64 {")
+        || !select_function(inout p, in src, in positions, in "c_check")
+        || !words(inout p, in src, in "( ) -> i64")
+        || !words(inout p, in src, in EFFECTS)
+        || !words(
+            inout p,
+            in src,
+            in "{ if source_len ( ) > c_max_source_len ( ) { c_limit ( 0 ) } else {"
+        )
+        || !skip_to(inout p, in src, in "}")
+        || !take_word(inout p, in src, in "}")
+        || !equation(
+            inout p,
+            in src,
+            in positions,
+            in "c_limit",
+            in "( at : i64 ) -> i64",
+            in "{ let r : Result [ i64 , CheckError ] = Err ( CheckError :: Limit ( at ) ) ; r ? }"
+        )
+        || !select_function(inout p, in src, in positions, in "c_finish_error")
+        || !words(inout p, in src, in FINISH)
+        || finish(inout p, in src)?
+    {
+        return Option::None;
+    }
+    Option::Some(max)
+}
+
+// All successful checked operations agree with mathematical integers.
+// Equality before reduction implies equality after the wrapping projection.
+// For check_main the single variable is the excess above max+1, leaving
+// the host's source length arbitrary despite the type-checking stub.
+fn prove(
+    base: u64,
+    maximum: Option[u64],
+    lost_end: bool,
+    in clause: Slice[u8],
+    budget: u64,
+    inout receipts: Receipts
+) -> Option[u64] {
+    let mut a = new(1);
+    let x = variable(inout a, 0)?;
+    let zero = literal(inout a, 0);
+    let one = literal(inout a, 1);
+    let packed = literal(inout a, base);
+    let negative_one = combine(inout a, zero, one, true)?;
+    let folded = combine(inout a, negative_one, packed, true)?;
+    let mut path = ChunkSeq::new[Inequality]();
+    let at = if let Option::Some(max) = maximum {
+        let excess_limit = literal(inout a, wrapping_sub(MAX_SIGNED, wrapping_add(max, 1)));
+        path.push(Inequality { lhs: zero, rhs: x, strict: false });
+        path.push(Inequality { lhs: x, rhs: excess_limit, strict: false });
+        zero
+    } else {
+        x
+    };
+    if lost_end {
+        // Limit(1) packs without overflow and witnesses the missing low
+        // offset. Never use a restricted domain to certify a declaration.
+        path.push(Inequality { lhs: x, rhs: one, strict: false });
+        path.push(Inequality { lhs: one, rhs: x, strict: false });
+    }
+    let mut scaled = at;
+    for _ in 0..OFFSET_BITS {
+        scaled = combine(inout a, scaled, scaled, false)?;
+    }
+    let first = combine(inout a, packed, scaled, false)?;
+    let final_end = if lost_end { zero } else { at };
+    let encoded = combine(inout a, first, final_end, false)?;
+    let actual = combine(inout a, negative_one, encoded, true)?;
+    let offsets = combine(inout a, scaled, at, false)?;
+    let expected = if maximum != Option::None {
+        folded
+    } else {
+        combine(inout a, folded, offsets, true)?
+    };
+    let status = self::scan_guard::discharge(
+        in a,
+        in path,
+        expected,
+        actual,
+        in clause,
+        budget,
+        inout receipts
+    );
+    if lost_end && status != REFUTED {
+        return Option::None;
+    }
+    Option::Some(status)
+}
+
+pub fn check(
+    inout p: Parser,
+    in src: Slice[u8],
+    in name: Str,
+    all: bool,
+    emit: bool,
+    inout output: ChunkSeq[u8],
+    budget: u64,
+    inout receipts: Receipts,
+    inout capture: Capture
+) -> Option[Report] {
+    if !take_word(inout p, in src, in "fn") || (!all && !spells(in p, in src, in name)) {
+        return Option::None;
+    }
+    let main = take_word(inout p, in src, in "check_main");
+    if main {
+        if !words(inout p, in src, in "( ) -> i64") {
+            return Option::None;
+        }
+    } else if !take_word(inout p, in src, in "c_finish_error")
+        || !words(inout p, in src, in FINISH)
+    {
+        return Option::None;
+    }
+    let start = w32(in p.tokens.start, p.pos);
+    if main {
+        if !words(
+            inout p,
+            in src,
+            in "ensures source_len ( ) > c_max_source_len ( ) == > result == c_limit_result ( )"
+        ) {
+            return Option::None;
+        }
+    } else if !words(
+        inout p,
+        in src,
+        in "ensures match error { CheckError :: Limit ( at ) => result == c_limit_result ( )"
+    )
+        || !words(inout p, in src, in "-% ( ( at *% c_start_scale ( ) ) +% at ) , _ => true , }")
+    {
+        return Option::None;
+    }
+    let end = p.last_end;
+    let lost_end = if main {
+        if !handlers(inout p, in src) {
+            return Option::None;
+        }
+        false
+    } else {
+        finish(inout p, in src)?
+    };
+    let positions = functions(inout p, in src)?;
+    let base = packing(inout p, in src, in positions)?;
+    let maximum = if main {
+        Option::Some(oversized(inout p, in src, in positions)?)
+    } else {
+        Option::None
+    };
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in src);
+    erase_span(inout erased, start, end);
+    let executable = String::from_utf8(in erased.as_slice())?;
+    if has_contract(in erased.as_slice())
+        || !ordinary_module(in executable.as_str())
+        || !checked_collects_clean(in executable.as_str())
+        || !self::ghost_linear::ordinary_checked(in executable.as_str())
+    {
+        return Option::None;
+    }
+    if capture == Capture::CountGoals {
+        capture = Capture::CountedCompilerStructuralGoals(1);
+        return Option::Some(unlocated(UNKNOWN));
+    }
+    if receipts.enabled {
+        bind_program(inout receipts, in erased.as_slice());
+    }
+    let status = prove(base, maximum, lost_end, in src[start..end], budget, inout receipts)?;
+    if status == VERIFIED && emit {
+        output.extend(in erased.as_slice());
+    }
+    Option::Some(Report { status: status, start: start, end: end })
+}

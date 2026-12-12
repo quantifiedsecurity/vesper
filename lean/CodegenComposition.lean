@@ -11,16 +11,18 @@ namespace Vesper.CodegenComposition
 open Vesper.VerifiedCodegen
 
 /-- Slot execution stops at the first abort. -/
-def execute : List Lir → Store → Res Store
-  | [], s => .ok s
-  | row :: rest, s => (lirStep row s).bind (execute rest)
+def execute (rows : List Lir) : Store → Res Store :=
+  rows.foldr (fun row rest store => (lirStep row store).bind rest) Res.ok
+
+@[simp] theorem execute_cons (row : Lir) (rest : List Lir) (store : Store) :
+    execute (row :: rest) store = (lirStep row store).bind (execute rest) := rfl
 
 /-- Flatten the actual selection table, without introducing a new selector. -/
 def compile (rows : List Lir) : List M := rows.flatMap select
 
 /-- Preconditions for every reachable row, computed over source execution.
 An abort does not require facts about its unreachable suffix. -/
-def Admissible : List Lir → Store → Prop
+noncomputable def Admissible : List Lir → Store → Prop
   | [], _ => True
   | row :: rest, s => DataRow row ∧ row ≠ .trap .fault ∧ Typed row s ∧
       ∀ next, lirStep row s = .ok next → Admissible rest next
@@ -42,7 +44,7 @@ theorem execute_append (first second : List Lir) (s : Store) :
   induction first generalizing s with
   | nil => rfl
   | cons row rest ih =>
-    simp only [List.cons_append, execute]
+    simp only [List.cons_append, execute_cons]
     cases h : lirStep row s <;> simp [Res.bind, ih]
 
 /-- Forward simulation of the entire flattened instruction stream. -/
@@ -54,7 +56,7 @@ theorem compiled_program_simulates (rows : List Lir) (s : Store) (m : Mach)
   | cons row rest ih =>
     obtain ⟨data, _, operands, tail⟩ := typed
     have sim := select_simulates row s m related data operands
-    simp only [compile, List.flatMap_cons, run_append, execute]
+    simp only [compile, List.flatMap_cons, run_append, execute_cons]
     cases hs : lirStep row s with
     | ok next =>
       cases hm : run (select row) m with
@@ -84,7 +86,7 @@ theorem execution_has_no_fault (rows : List Lir) (s : Store)
   | cons row rest ih =>
     obtain ⟨_, safe, _, tail⟩ := typed
     have noFault := row_has_no_fault row s safe
-    simp only [execute]
+    simp only [execute_cons]
     cases hs : lirStep row s with
     | ok next => simpa [Res.bind] using ih next (tail next hs)
     | abort failure => simpa [hs, Res.bind] using noFault
