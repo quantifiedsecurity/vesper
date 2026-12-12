@@ -43,7 +43,10 @@ use @vesper/ast::{
     ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
-use @vesper/ast::try_option::{desugar_option_tries, desugar_view_args, functions_end};
+use @vesper/ast::try_option::{
+    FACT_ELEMENT, FACT_INTERVAL, FACT_RECEIVER, desugar_element_paths, desugar_option_tries,
+    desugar_view_args, functions_end, push_element_fact
+};
 use @vesper/check-collect::{
     collected_of, name_text, plain_conformance_module, telemetrable_injected, uses_tensor_types,
     word32
@@ -59,7 +62,7 @@ use @vesper/check-core-typing::exprs::{
     REGION_CALL_CALLEE, REGION_CALL_COUNT, REGION_CALL_HEADER, answered_diagnostic,
     answered_function, stream_query, check_exprs, ck_new, ex_site, fn_index, frozen_fact,
     FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE,
-    place_of
+    mode, place_of
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -118,15 +121,17 @@ use self::unknown_types::{
     invalid_isa_entries, invalid_vector_types, type_at
 };
 use self::effects::{isa_profile_nodes, maybe_invalid_rows, unknown_signature_effects};
-use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, is_string, seq_elem};
+use @vesper/check-core-typing::methods::{
+    NO_RECEIVER_PASS, builtin_receiver_pass, is_method, is_seq_or_slice, is_string, seq_elem
+};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use @vesper/check-core-typing::floats::{is_float_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
     FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, ex_type, op_index, push_span, span_count,
-    span_end, span_start, wrapping_intrinsic
+    FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, ex_type, method_fn, op_index, param_pass_of,
+    push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{
     MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
@@ -1239,7 +1244,7 @@ pub fn option_try_module(in source: Str, in a: Ast) -> Option[Ast] {
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let answers = ChunkSeq::new[u64]();
     let texts = ChunkSeq::new[u8]();
-    let (ck, _) = typed_run(in bytes, in answers, in texts);
+    let (ck, _) = typed_run(in bytes, in answers, in texts, false);
     if ck.option_tries.len() == 0 || !option_try_rewritable(in ck) {
         return Option::None;
     }
@@ -1260,7 +1265,7 @@ pub fn struct_update_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let answers = ChunkSeq::new[u64]();
     let texts = ChunkSeq::new[u8]();
-    let (typed, _) = typed_run(in bytes, in answers, in texts);
+    let (typed, _) = typed_run(in bytes, in answers, in texts, false);
     let mut ck = typed;
     if ck.struct_updates.len() == 0 {
         return Option::None;
@@ -1282,7 +1287,7 @@ pub fn view_args_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let answers = ChunkSeq::new[u64]();
     let texts = ChunkSeq::new[u8]();
-    let (typed, _) = typed_run(in bytes, in answers, in texts);
+    let (typed, _) = typed_run(in bytes, in answers, in texts, false);
     let mut ck = typed;
     if ck.view_sites.len() == 0 || !view_rewrite_alone(inout ck) {
         return Option::None;
@@ -1464,6 +1469,136 @@ fn rewrites_element_paths(in ck: Ck) -> bool {
         }
     }
     false
+}
+
+// A chain through an element whose base core typing left unsettled: the
+// rewrite cannot say whether the element is copy.
+fn element_chain_unsettled(in ck: Ck) -> bool {
+    for i in 0..ck.exs.len() {
+        let ex = ex_at(in ck, i);
+        if (ex.kind == E_FIELD || ex.kind == E_INDEX)
+            && element_bottom(in ck, n32(i)) == BOTTOM_UNKNOWN
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// How many operands of the call `ex` go through an element: its receiver and
+// its explicit `inout` arguments. Rust gives each its own group, which a
+// second element in one call needs (`swap`, two disjoint borrows); the
+// rewrite here does not model that.
+fn call_element_operands(in ck: Ck, ex: Ex) -> u64 {
+    let mut count: u64 = 0;
+    let callee = ck.ex(ex.x);
+    if callee.kind == E_FIELD && element_bottom(in ck, callee.x) != BOTTOM_NONE {
+        count = wrapping_add(count, 1);
+    }
+    for k in 0..widen_u64(ex.n) {
+        let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), k));
+        if arg.explicit
+            && arg.pass == PASS_INOUT
+            && element_bottom(in ck, arg.expr) != BOTTOM_NONE
+        {
+            count = wrapping_add(count, 1);
+        }
+    }
+    count
+}
+
+// `FACT_ELEMENT` values: the elements of the sequence are copy or not.
+const ELEMENT_COPY: u64 = 1;
+const ELEMENT_OWNED: u64 = 0;
+// The value of a fact that carries none (`FACT_INTERVAL`).
+const NO_FACT_VALUE: u64 = 0;
+
+// A `FACT_RECEIVER` value (`IN_PASS`, `INOUT_PASS` of the rewrite) and the
+// `inout` pass of a declared receiver.
+const FACT_PASS_IN: u8 = 0;
+const FACT_PASS_INOUT: u8 = 1;
+const RECEIVER_INOUT: u8 = 1;
+
+// The most element operands one call may have for the rewrite to take it.
+const MAX_CALL_ELEMENTS: u64 = 1;
+
+// The module Rust checks in place of `a`, where `a` has field paths through
+// sequence elements (`element_paths::desugar`): an assignment, or a call with
+// a receiver or an `inout` argument, through an element becomes a match on an
+// element view. `ck` is the module's own typing (the scout run); `after` is
+// past every span its checked world uses. None when there is nothing to
+// rewrite, when a chain's base is unsettled, or when one call borrows two
+// elements.
+fn element_path_module(in a: Ast, inout ck: Ck, after: u64) -> Option[Ast] {
+    if !rewrites_element_paths(in ck) || element_chain_unsettled(in ck) {
+        return Option::None;
+    }
+    let mut facts = ChunkSeq::new[u64]();
+    for i in 0..ck.exs.len() {
+        let ex = ex_at(in ck, i);
+        if ex.kind == E_INDEX {
+            if ex.y != NO_INTERVAL {
+                push_element_fact(
+                    inout facts,
+                    FACT_INTERVAL,
+                    widen_u64(ex.start),
+                    widen_u64(ex.end),
+                    NO_FACT_VALUE
+                );
+            } else if name_place(in ck, ex.x) {
+                let ty = ex_type(in ck, ex.x);
+                if ty != NONE32 && is_seq_or_slice(in ck, ty) {
+                    let elem = seq_elem(in ck, ty);
+                    let copy = if mode(inout ck, elem) == TyMode::Copy {
+                        ELEMENT_COPY
+                    } else {
+                        ELEMENT_OWNED
+                    };
+                    push_element_fact(
+                        inout facts,
+                        FACT_ELEMENT,
+                        widen_u64(ex.start),
+                        widen_u64(ex.end),
+                        copy
+                    );
+                }
+            }
+        } else if ex.kind == E_CALL {
+            if call_element_operands(in ck, ex) > MAX_CALL_ELEMENTS {
+                return Option::None;
+            }
+            let callee = ck.ex(ex.x);
+            if callee.kind == E_FIELD {
+                let ty = ex_type(in ck, callee.x);
+                if ty != NONE32 {
+                    let mut pass = builtin_receiver_pass(in ck, ty, callee.y, ex.n);
+                    if pass == NO_RECEIVER_PASS {
+                        // The declaration the receiver's own type selects
+                        // (`Rewriter::receiver_pass`); the rewrite falls back to
+                        // any declaration of the name when there is none.
+                        let declared = method_fn(inout ck, ty, callee.y);
+                        if declared != NONE32 {
+                            pass = if param_pass_of(in ck, declared, 0) == RECEIVER_INOUT {
+                                FACT_PASS_INOUT
+                            } else {
+                                FACT_PASS_IN
+                            };
+                        }
+                    }
+                    if pass != NO_RECEIVER_PASS {
+                        push_element_fact(
+                            inout facts,
+                            FACT_RECEIVER,
+                            widen_u64(ex.start),
+                            widen_u64(ex.end),
+                            widen_u64(pass)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    desugar_element_paths(in a, in facts, after)
 }
 
 // The world checks `check_core` runs after an error too, which the chain
@@ -3392,7 +3527,7 @@ pub fn injected_answers(
         return (answers, texts);
     }
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
-    let (first, _) = typed_run(in bytes, in answers, in texts);
+    let (first, _) = typed_run(in bytes, in answers, in texts, false);
     let mut ck = first;
     for _ in 0..MAX_RESOLVE_RUNS {
         if ck.queries.len() == 0
@@ -3400,7 +3535,7 @@ pub fn injected_answers(
         {
             break;
         }
-        let (next, _) = typed_run(in bytes, in answers, in texts);
+        let (next, _) = typed_run(in bytes, in answers, in texts, false);
         ck = next;
     }
     (answers, texts)
@@ -4101,7 +4236,9 @@ const MAX_RESOLVE_RUNS: u64 = 64;
 fn typed_run(
     in bytes: ChunkSeq[u8],
     in answers: ChunkSeq[u64],
-    in texts: ChunkSeq[u8]
+    in texts: ChunkSeq[u8],
+    // The scout run of a module with element paths (`Ck::element_scout`).
+    elements: bool
 ) -> (Ck, u64) {
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes.as_slice());
@@ -4109,6 +4246,7 @@ fn typed_run(
     let mut ck = ck_new(sink ctx);
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
+    ck.element_scout = elements;
     check_exprs(inout reader, in bytes.as_slice(), inout ck);
     (ck, input_types)
 }
@@ -4452,7 +4590,7 @@ fn pact_failures(in source: Str, in a: Ast, inout d: Diags) -> bool {
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut answers = ChunkSeq::new[u64]();
     let mut texts = ChunkSeq::new[u8]();
-    let (ck, _) = typed_run(in bytes, in answers, in texts);
+    let (ck, _) = typed_run(in bytes, in answers, in texts, false);
     if !answer_queries(in ck, in a, inout answers, inout texts) {
         return false;
     }
@@ -4476,6 +4614,8 @@ fn typed_first(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    // Type the module as the scout run of its element paths.
+    elements: bool,
     inout d: Diags
 ) -> FirstRun {
     let from = stage2_heap_mark();
@@ -4506,7 +4646,7 @@ fn typed_first(
     let mut answers = ChunkSeq::new[u64]();
     let mut texts = ChunkSeq::new[u8]();
     let base = stage2_heap_mark();
-    let (first, input_types) = typed_run(in bytes, in answers, in texts);
+    let (first, input_types) = typed_run(in bytes, in answers, in texts, elements);
     let mut ck = first;
     if plain && !resolving {
         // Every conformance is an inherent method here, so a stream method
@@ -4516,7 +4656,7 @@ fn typed_first(
             if !silent_stream_answers(in ck, inout answers, inout texts) {
                 break;
             }
-            let (next, _) = typed_run(in bytes, in answers, in texts);
+            let (next, _) = typed_run(in bytes, in answers, in texts, elements);
             ck = next;
         }
     }
@@ -4531,7 +4671,7 @@ fn typed_first(
             // garbage once the answers are in: only they and the later runs
             // sit above `base`.
             free_superseded_run(base, inout answers, inout texts);
-            let (next, _) = typed_run(in bytes, in answers, in texts);
+            let (next, _) = typed_run(in bytes, in answers, in texts, elements);
             ck = next;
         }
     }
@@ -4640,7 +4780,7 @@ fn scout_struct_update(
     resolving: bool
 ) -> (Option[Ast], u64) {
     let mut scratch = diags_new();
-    match typed_first(in source, in a, plain, in original, resolving, inout scratch) {
+    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
         FirstRun::Built(first, _) => {
             let mut ck = first;
             if ck.struct_updates.len() == 0 || !marked_receivers_supported(in a, inout ck) {
@@ -4659,6 +4799,92 @@ fn scout_struct_update(
             let after = option_try_after(in a, in ck);
             let mut why = WHY_NONE;
             (struct_update_module(in a, inout ck, after, inout why), after)
+        },
+        FirstRun::Finished(_) => (Option::None, 0),
+    }
+}
+
+// The `Field` and `Index` expression kinds of `@vesper/ast`.
+const AST_EX_FIELD: u8 = 7;
+const AST_EX_INDEX: u8 = 8;
+
+// Whether `a` has a field or index taken of an element index `xs[i].f`
+// (`xs[i][j]`): what `element_paths::desugar` looks at.
+fn has_element_chain(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        match a.exprs.at(i) {
+            Option::Some(node) => {
+                if (node.kind == AST_EX_FIELD || node.kind == AST_EX_INDEX)
+                    && expr_at(in a, node.a).kind == AST_EX_INDEX
+                {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// The module Rust checks in place of `a` where its first typing run answers no
+// row but goes through elements (`element_path_module`), with the first span
+// past it; none otherwise. The run's heap is freed again, as
+// `struct_update_scout` does.
+fn element_path_scout(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> (Option[Ast], u64) {
+    let mut scratch = String::new();
+    let from = stage2_heap_mark();
+    let (found, after) = scout_element_paths(in source, in a, plain, in original, resolving);
+    let rewritten = match found {
+        Option::Some(rewritten) => rewritten,
+        Option::None => {
+            if from != NO_HEAP_MARK {
+                stage2_heap_reset(from);
+            }
+            return (Option::None, after);
+        },
+    };
+    let top = stage2_heap_mark();
+    let high = ast_clone_in_heap(in rewritten, inout scratch);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || need > wrapping_sub(top, from) {
+        return (Option::Some(high), after);
+    }
+    stage2_heap_reset(from);
+    (Option::Some(ast_clone_in_heap(in high, inout scratch)), after)
+}
+
+fn scout_element_paths(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> (Option[Ast], u64) {
+    let mut scratch = diags_new();
+    match typed_first(in source, in a, plain, in original, resolving, true, inout scratch) {
+        FirstRun::Built(first, _) => {
+            let mut ck = first;
+            if !marked_receivers_supported(in a, inout ck) {
+                return (Option::None, 0);
+            }
+            let world = collected_of(in a);
+            if world.c.diags.len() != 0 {
+                return (Option::None, 0);
+            }
+            if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) {
+                return (Option::None, 0);
+            }
+            if scratch.rows.len() != 0 {
+                return (Option::None, 0);
+            }
+            let after = option_try_after(in a, in ck);
+            (element_path_module(in a, inout ck, after), after)
         },
         FirstRun::Finished(_) => (Option::None, 0),
     }
@@ -4698,7 +4924,7 @@ fn scout_words(
 ) -> ChunkSeq[u64] {
     let mut scratch = diags_new();
     let mut words = ChunkSeq::new[u64]();
-    match typed_first(in source, in a, plain, in original, resolving, inout scratch) {
+    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
         FirstRun::Built(ck, _) => {
             if ck.option_tries.len() != 0 && option_try_rewritable(in ck) {
                 words.push(SCOUT_REWRITE);
@@ -4848,12 +5074,60 @@ fn checked_typed(
             Option::None => (),
         }
     }
+    // Rust checks the module again with each path through a sequence element
+    // as a match on an element view (`element_paths::desugar`). The scout run
+    // types the assignments and receivers on those paths (a read of one is
+    // typed in every run); a module with one it rewrites is checked again
+    // until none is left, the rewritten module's rows being the answer.
+    if !second && has_element_chain(in a) {
+        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
+        match found {
+            Option::Some(rewritten) => {
+                d.synthetic_from = if d.synthetic_from != NONE64 {
+                    d.synthetic_from
+                } else {
+                    after
+                };
+                let loops = if loops_after != NONE64 {
+                    loops_after
+                } else {
+                    after
+                };
+                if !plain && !resolving {
+                    return checked_typed(
+                        in source,
+                        in rewritten,
+                        false,
+                        in rewritten,
+                        false,
+                        scan_len,
+                        false,
+                        loops,
+                        inout d
+                    );
+                }
+                return checked_typed(
+                    in source,
+                    in rewritten,
+                    plain,
+                    in original,
+                    resolving,
+                    scan_len,
+                    false,
+                    loops,
+                    inout d
+                );
+            },
+            Option::None => (),
+        }
+    }
     let (first, input_types) = match typed_first(
         in source,
         in a,
         plain,
         in original,
         resolving,
+        false,
         inout d
     ) {
         FirstRun::Built(ck, input_types) => (ck, input_types),
@@ -5893,14 +6167,14 @@ pub fn pact_mono_computed_dump(in source: Str) -> ChunkSeq[u64] {
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut answers = ChunkSeq::new[u64]();
     let mut texts = ChunkSeq::new[u8]();
-    let (first, first_types) = typed_run(in bytes, in answers, in texts);
+    let (first, first_types) = typed_run(in bytes, in answers, in texts, false);
     let mut ck = first;
     let mut input_types = first_types;
     for _ in 0..MAX_RESOLVE_RUNS {
         if ck.queries.len() == 0 || !answer_queries(in ck, in a, inout answers, inout texts) {
             break;
         }
-        let (next, next_types) = typed_run(in bytes, in answers, in texts);
+        let (next, next_types) = typed_run(in bytes, in answers, in texts, false);
         ck = next;
         input_types = next_types;
     }

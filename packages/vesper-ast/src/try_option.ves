@@ -19,9 +19,9 @@
 // agree with Rust's.
 
 use self::{
-    Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ListRef, PatNode,
-    StmtNode, TraitNode, TypeNode, TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, expr_at, list_at,
-    list_len, none, EX_NAME, PAT_CONSTRUCTOR
+    Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ListRef, ParamNode,
+    PatNode, StmtNode, TraitNode, TypeNode, TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, expr_at,
+    list_at, list_len, none, EX_LITERAL, EX_NAME, PAT_CONSTRUCTOR
 };
 use self::lower::{push_decimal};
 use @vesper-std/arena::{idx_from_raw};
@@ -118,7 +118,13 @@ struct Rewrite {
     // The `start, end` pairs of the places `desugar_view_args` views.
     views: ChunkSeq[u64],
     as_slice: u32,
+    // The element facts of `desugar_element_paths` (`ELEMENT_FACT_WORDS` each).
+    elements: ChunkSeq[u64],
+    // The names of the methods some declaration of which takes `inout self`.
+    inouts: ChunkSeq[u32],
     next: u64,
+    // The `after` of this pass: names of one pass stay unique across passes.
+    pass: u64,
     count: u64,
     some: u32,
     absent: u32,
@@ -207,8 +213,9 @@ fn payload_name(inout r: Rewrite, in prefix: Str, k: u64) -> u32 {
     r.ast.names.intern(in text).id()
 }
 
-fn rewrite_list(inout r: Rewrite, list: u32, paired: bool) {
-    let len = list_len(in r.ast, list);
+// The expressions of the list `list`, the second of each pair when `paired`.
+fn list_exprs(in a: Ast, list: u32, paired: bool, inout acc: ChunkSeq[u32]) {
+    let len = list_len(in a, list);
     let count = if paired { len / PAIR_WORDS } else { len };
     for i in 0..count {
         let at = if paired {
@@ -216,74 +223,79 @@ fn rewrite_list(inout r: Rewrite, list: u32, paired: bool) {
         } else {
             i
         };
-        let expr = list_at(in r.ast, list, at);
-        rewrite_expr(inout r, expr);
+        acc.push(list_at(in a, list, at));
     }
 }
 
-fn rewrite_statement(inout r: Rewrite, id: u32) {
-    if let Option::Some(stmt) = r.ast.stmts.get(idx_from_raw[StmtNode](id)) {
-        rewrite_expr(inout r, stmt.value);
+// The children of `node` in `children`'s order (a NONE one may be among them).
+fn child_exprs(in a: Ast, node: ExprNode, inout acc: ChunkSeq[u32]) {
+    let x = node.a;
+    let b = node.b;
+    let c = node.c;
+    match node.kind {
+        EX_TUPLE => list_exprs(in a, x, false, inout acc),
+        EX_STRUCT => list_exprs(in a, b, true, inout acc),
+        EX_BLOCK => {
+            for i in 0..list_len(in a, x) {
+                let stmt = list_at(in a, x, i);
+                if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](stmt)) {
+                    acc.push(stmt.value);
+                }
+            }
+            acc.push(b);
+        },
+        EX_CALL => {
+            acc.push(x);
+            for i in 0..list_len(in a, c) {
+                let arg = list_at(in a, c, i);
+                if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](arg)) {
+                    acc.push(arg.expr);
+                }
+            }
+        },
+        EX_FIELD | EX_TRY | EX_LOOP | EX_BREAK | EX_RETURN => acc.push(x),
+        EX_UNARY => acc.push(b),
+        EX_INDEX | EX_RANGE => {
+            acc.push(x);
+            acc.push(b);
+        },
+        EX_BINARY | EX_ASSIGN | EX_FOR => {
+            acc.push(b);
+            acc.push(c);
+        },
+        EX_IF => {
+            acc.push(x);
+            acc.push(b);
+            acc.push(c);
+        },
+        EX_MATCH => {
+            acc.push(x);
+            list_exprs(in a, b, true, inout acc);
+        },
+        EX_CLOSURE => acc.push(node.e),
+        EX_HANDLE => {
+            if b != none() {
+                acc.push(c);
+            }
+            acc.push(node.d);
+            for i in 0..list_len(in a, node.e) {
+                let clause = list_at(in a, node.e, i);
+                if let Option::Some(clause) = a.clauses.get(idx_from_raw[ClauseNode](clause)) {
+                    acc.push(clause.body);
+                }
+            }
+        },
+        _ => (),
     }
 }
 
 // The children of `node` in `children`'s order.
 fn rewrite_children(inout r: Rewrite, node: ExprNode) {
-    let a = node.a;
-    let b = node.b;
-    let c = node.c;
-    match node.kind {
-        EX_TUPLE => rewrite_list(inout r, a, false),
-        EX_STRUCT => rewrite_list(inout r, b, true),
-        EX_BLOCK => {
-            for i in 0..list_len(in r.ast, a) {
-                let stmt = list_at(in r.ast, a, i);
-                rewrite_statement(inout r, stmt);
-            }
-            rewrite_expr(inout r, b);
-        },
-        EX_CALL => {
-            rewrite_expr(inout r, a);
-            for i in 0..list_len(in r.ast, c) {
-                let arg = list_at(in r.ast, c, i);
-                if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](arg)) {
-                    rewrite_expr(inout r, arg.expr);
-                }
-            }
-        },
-        EX_FIELD | EX_TRY | EX_LOOP | EX_BREAK | EX_RETURN => rewrite_expr(inout r, a),
-        EX_UNARY => rewrite_expr(inout r, b),
-        EX_INDEX | EX_RANGE => {
-            rewrite_expr(inout r, a);
-            rewrite_expr(inout r, b);
-        },
-        EX_BINARY | EX_ASSIGN | EX_FOR => {
-            rewrite_expr(inout r, b);
-            rewrite_expr(inout r, c);
-        },
-        EX_IF => {
-            rewrite_expr(inout r, a);
-            rewrite_expr(inout r, b);
-            rewrite_expr(inout r, c);
-        },
-        EX_MATCH => {
-            rewrite_expr(inout r, a);
-            rewrite_list(inout r, b, true);
-        },
-        EX_CLOSURE => rewrite_expr(inout r, node.e),
-        EX_HANDLE => {
-            if b != none() {
-                rewrite_expr(inout r, c);
-            }
-            rewrite_expr(inout r, node.d);
-            for i in 0..list_len(in r.ast, node.e) {
-                let clause = list_at(in r.ast, node.e, i);
-                if let Option::Some(clause) = r.ast.clauses.get(idx_from_raw[ClauseNode](clause)) {
-                    rewrite_expr(inout r, clause.body);
-                }
-            }
-        },
-        _ => (),
+    let mut kids = ChunkSeq::new[u32]();
+    child_exprs(in r.ast, node, inout kids);
+    for i in 0..kids.len() {
+        let kid = kids.try_get(i).unwrap_or(none());
+        rewrite_expr(inout r, kid);
     }
 }
 
@@ -546,6 +558,9 @@ fn rewrite_expr(inout r: Rewrite, id: u32) {
     if r.views.len() != 0 && viewed(in r, node.start, node.end) {
         rewrite_view(inout r, id, node);
     }
+    if r.elements.len() != 0 && (node.kind == EX_ASSIGN || node.kind == EX_CALL) {
+        rewrite_element_anchor(inout r, id, node);
+    }
 }
 
 // Whether the place spanning `start..end` is one of `r.views`.
@@ -803,6 +818,9 @@ pub fn desugar_option_tries(in a: Ast, in tries: ChunkSeq[u64], after: u64) -> A
         updates: ChunkSeq::new[u64](),
         views: ChunkSeq::new[u64](),
         as_slice: 0,
+        elements: ChunkSeq::new[u64](),
+        inouts: ChunkSeq::new[u32](),
+        pass: after,
         next: after,
         count: 0,
         some: some,
@@ -829,6 +847,9 @@ pub fn desugar_struct_updates(sink ast: Ast, in plan: ChunkSeq[u64], after: u64)
         updates: copied,
         views: ChunkSeq::new[u64](),
         as_slice: 0,
+        elements: ChunkSeq::new[u64](),
+        inouts: ChunkSeq::new[u32](),
+        pass: after,
         next: after,
         count: 0,
         some: field,
@@ -857,6 +878,9 @@ pub fn desugar_view_args(in a: Ast, in views: ChunkSeq[u64], after: u64) -> Opti
         updates: ChunkSeq::new[u64](),
         views: copied,
         as_slice: as_slice,
+        elements: ChunkSeq::new[u64](),
+        inouts: ChunkSeq::new[u32](),
+        pass: after,
         next: after,
         count: 0,
         some: as_slice,
@@ -864,6 +888,562 @@ pub fn desugar_view_args(in a: Ast, in views: ChunkSeq[u64], after: u64) -> Opti
         ok: as_slice,
         err: as_slice,
         field: as_slice
+    };
+    rewrite_module(inout r);
+    if r.count == 0 {
+        return Option::None;
+    }
+    Option::Some(sink r.ast)
+}
+
+// ----- element paths (`src/seq/element_paths.rs`) ----------------------------
+//
+// `xs[i].f = v`, `f(inout xs[i].f)` and `xs[i].f.m()` borrow one element of a
+// sequence in place. Rust checks and lowers the module in which each is
+// `match xs.try_get_mut(i) { Option::Some($elem) => $elem.f = v, Option::None
+// => Fail::raise(RuntimeError::IndexOutOfBounds) }`, so every later stage sees
+// an ordinary element view. `desugar_element_paths` is that rewrite over the
+// `Ast` for the forms above: an assignment through an element, a call whose
+// receiver or explicit argument goes through one. A read of a non-copy element
+// is not rewritten (the body hook answers it), nor is `xs.swap(i, j)` or a call
+// that borrows two elements of one sequence.
+//
+// What only the checker knows comes in `facts`, `ELEMENT_FACT_WORDS` words
+// each: the kind, the span's start and end, and a value. The caller records one
+// for each index expression and each call whose receiver is a sequence,
+// slice or text, and the rewrite is repeated on the module the caller checks
+// again until no path is left (a path through two elements takes two passes).
+
+pub const ELEMENT_FACT_WORDS: u64 = 4;
+const ELEMENT_KIND_WORD: u64 = 0;
+const ELEMENT_START_WORD: u64 = 1;
+const ELEMENT_END_WORD: u64 = 2;
+const ELEMENT_VALUE_WORD: u64 = 3;
+// An index `xs[i]` of a sequence or slice place; the value is 1 when its
+// elements are copy.
+pub const FACT_ELEMENT: u64 = 1;
+// An interval `xs[lo..hi]`, which ends a chain.
+pub const FACT_INTERVAL: u64 = 2;
+// A method call on a sequence, slice or text; the value is the receiver's pass.
+pub const FACT_RECEIVER: u64 = 3;
+const NO_FACT: u64 = 18446744073709551615;
+const COPY_ELEMENTS: u64 = 1;
+
+const IN_PASS: u8 = 0;
+const INOUT_PASS: u8 = 1;
+
+const VIEW_PREFIX: Str = "$elem";
+const OPERAND_PREFIX: Str = "$operand";
+const VIEW_MUT_METHOD: Str = "try_get_mut";
+const ELEMENT_VIEW_METHOD: Str = "try_get";
+const INDEX_TYPE: Str = "u64";
+const RAISE_FUNCTION: Str = "Fail::raise";
+const INDEX_ERROR: Str = "RuntimeError::IndexOutOfBounds";
+const SELF_NAME: Str = "self";
+
+// Records one fact in `facts`.
+pub fn push_element_fact(inout facts: ChunkSeq[u64], kind: u64, start: u64, end: u64, value: u64) {
+    facts.push(kind);
+    facts.push(start);
+    facts.push(end);
+    facts.push(value);
+}
+
+// The value of the fact of `kind` at `start..end`, NO_FACT if there is none.
+fn element_fact(in r: Rewrite, kind: u64, start: u32, end: u32) -> u64 {
+    let total = r.elements.len();
+    let mut at: u64 = 0;
+    loop {
+        if at >= total {
+            break;
+        }
+        if u64_at(in r.elements, wrapping_add(at, ELEMENT_KIND_WORD)) == kind
+            && u64_at(in r.elements, wrapping_add(at, ELEMENT_START_WORD)) == widen_u64(start)
+            && u64_at(in r.elements, wrapping_add(at, ELEMENT_END_WORD)) == widen_u64(end)
+        {
+            return u64_at(in r.elements, wrapping_add(at, ELEMENT_VALUE_WORD));
+        }
+        at = wrapping_add(at, ELEMENT_FACT_WORDS);
+    }
+    NO_FACT
+}
+
+// `Rewriter::bottom`: the index `xs[i]` of a sequence or slice place that the
+// field and index chain `e` goes through, nearest the root, where `e` is
+// `xs[i]` followed by at least one field or index; NONE otherwise.
+fn element_bottom(in r: Rewrite, e: u32) -> u32 {
+    let mut cur = e;
+    let mut found = none();
+    let limit = r.ast.exprs.len();
+    let mut steps: u64 = 0;
+    loop {
+        if cur == none() || steps >= limit {
+            break;
+        }
+        steps = wrapping_add(steps, 1);
+        let n = expr_at(in r.ast, cur);
+        if n.kind == EX_FIELD {
+            cur = n.a;
+        } else if n.kind == EX_INDEX {
+            if element_fact(in r, FACT_INTERVAL, n.start, n.end) != NO_FACT {
+                break;
+            }
+            if cur != e && element_fact(in r, FACT_ELEMENT, n.start, n.end) != NO_FACT {
+                found = cur;
+            }
+            cur = n.a;
+        } else {
+            break;
+        }
+    }
+    found
+}
+
+// Whether the elements of the sequence indexed at `site` are copy.
+fn element_copy(in r: Rewrite, site: u32) -> bool {
+    let n = expr_at(in r.ast, site);
+    element_fact(in r, FACT_ELEMENT, n.start, n.end) == COPY_ELEMENTS
+}
+
+// The name `e` is rooted at (`Place::root`), NONE for any other expression.
+fn place_root(in a: Ast, e: u32) -> u32 {
+    let mut cur = e;
+    for _ in 0..a.exprs.len() {
+        if cur == none() {
+            return none();
+        }
+        let n = expr_at(in a, cur);
+        if n.kind == EX_NAME {
+            return n.a;
+        }
+        if n.kind != EX_FIELD {
+            return none();
+        }
+        cur = n.a;
+    }
+    none()
+}
+
+fn has_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(none()) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the expression `id` names one of `roots` anywhere (`free_names`,
+// without scopes: a name a closure or `let` rebinds counts too).
+fn expr_mentions(in a: Ast, id: u32, in roots: ChunkSeq[u32]) -> bool {
+    let mut work = ChunkSeq::new[u32]();
+    work.push(id);
+    let mut at: u64 = 0;
+    loop {
+        if at >= work.len() {
+            break;
+        }
+        let cur = work.try_get(at).unwrap_or(none());
+        at = wrapping_add(at, 1);
+        if cur != none() {
+            let n = expr_at(in a, cur);
+            if n.kind == EX_NAME && has_name(in roots, n.a) {
+                return true;
+            }
+            child_exprs(in a, n, inout work);
+        }
+    }
+    false
+}
+
+// Whether `e`, an operand of an anchor that views elements of `roots`, runs
+// before the views (`Rewriter::hoisted`).
+fn operand_hoisted(in a: Ast, e: u32, in roots: ChunkSeq[u32]) -> bool {
+    if e == none() {
+        return false;
+    }
+    expr_at(in a, e).kind != EX_LITERAL && expr_mentions(in a, e, in roots)
+}
+
+// `Rewriter::receiver_pass`: how the method of `call` borrows its receiver.
+// A sequence, slice or text receiver has a fact; otherwise some declaration
+// of the method taking `inout self` decides.
+fn element_receiver_pass(in r: Rewrite, call: ExprNode, callee: ExprNode) -> u8 {
+    let fact = element_fact(in r, FACT_RECEIVER, call.start, call.end);
+    if fact != NO_FACT {
+        return wrapping_u8(fact);
+    }
+    if has_name(in r.inouts, callee.b) {
+        INOUT_PASS
+    } else {
+        IN_PASS
+    }
+}
+
+// The name of a fresh view or operand: `prefix`, the pass and the count.
+fn element_name(inout r: Rewrite, in prefix: Str) -> u32 {
+    r.count = wrapping_add(r.count, 1);
+    let mut text = String::new();
+    text.push_str(in prefix);
+    push_decimal(inout text, r.pass);
+    text.push_str(in "x");
+    push_decimal(inout text, r.count);
+    r.ast.names.intern(in text).id()
+}
+
+fn alloc_arg(inout r: Rewrite, pass: u8, value: u32) -> u32 {
+    r.ast.args.alloc(ArgNode { pass: pass, explicit: false, expr: value, projections: 0 }).raw()
+}
+
+// A use of the name `name` with a fresh span.
+fn name_use(inout r: Rewrite, name: u32) -> u32 {
+    let at = fresh(inout r);
+    alloc_expr(inout r, EX_NAME, at, wrapping_add(at, FRESH_WIDTH), name, none(), none())
+}
+
+// `let name: ty = value;` with a fresh span for the binding.
+fn element_let(inout r: Rewrite, name: u32, ty: u32, value: u32) -> u32 {
+    let at = fresh(inout r);
+    let binder = alloc_pat(
+        inout r,
+        PAT_BIND,
+        at,
+        wrapping_add(at, FRESH_WIDTH),
+        name,
+        none(),
+        none()
+    );
+    alloc_stmt(inout r, binder, ty, value)
+}
+
+// `Fail::raise(RuntimeError::IndexOutOfBounds)` for the element spanning
+// `start..end`: the call takes that span without its last byte, which no
+// other node has, so a diagnostic about the raise points into the source.
+fn element_raise(inout r: Rewrite, start: u64, end: u64) -> u32 {
+    let error_name = r.ast.names.intern(in INDEX_ERROR).id();
+    let error = name_use(inout r, error_name);
+    let raise_name = r.ast.names.intern(in RAISE_FUNCTION).id();
+    let callee = name_use(inout r, raise_name);
+    let arg = alloc_arg(inout r, IN_PASS, error);
+    let mut args = ChunkSeq::new[u32]();
+    args.push(arg);
+    let arg_list = alloc_list(inout r, in args);
+    let last = if end > 0 { wrapping_sub(end, 1) } else { 0 };
+    let stop = if last > wrapping_add(start, 1) {
+        last
+    } else {
+        wrapping_add(start, 1)
+    };
+    alloc_expr(inout r, EX_CALL, start, stop, callee, 0, arg_list)
+}
+
+// `match base.try_get[_mut](index) { Option::Some(name) => body,
+// Option::None => raise }`; the scrutinee takes the span of the source's
+// `xs[i]`, so a diagnostic about the view points at the element.
+fn element_view(
+    inout r: Rewrite,
+    base: u32,
+    index: u32,
+    pass: u8,
+    name: u32,
+    start: u64,
+    end: u64,
+    body: u32
+) -> u32 {
+    let method = if pass == INOUT_PASS {
+        VIEW_MUT_METHOD
+    } else {
+        ELEMENT_VIEW_METHOD
+    };
+    let method_name = r.ast.names.intern(in method).id();
+    let callee_at = fresh(inout r);
+    let callee = alloc_expr(
+        inout r,
+        EX_FIELD,
+        callee_at,
+        wrapping_add(callee_at, FRESH_WIDTH),
+        base,
+        method_name,
+        none()
+    );
+    let arg = alloc_arg(inout r, IN_PASS, index);
+    let mut args = ChunkSeq::new[u32]();
+    args.push(arg);
+    let arg_list = alloc_list(inout r, in args);
+    let scrutinee = alloc_expr(inout r, EX_CALL, start, end, callee, 0, arg_list);
+    let bind_at = fresh(inout r);
+    let binder = alloc_pat(
+        inout r,
+        PAT_BIND,
+        bind_at,
+        wrapping_add(bind_at, FRESH_WIDTH),
+        name,
+        none(),
+        none()
+    );
+    let mut fields = ChunkSeq::new[u32]();
+    fields.push(r.field);
+    fields.push(binder);
+    let field_list = alloc_list(inout r, in fields);
+    let some_at = fresh(inout r);
+    let some = alloc_pat(
+        inout r,
+        PAT_CONSTRUCTOR,
+        some_at,
+        wrapping_add(some_at, FRESH_WIDTH),
+        r.some,
+        field_list,
+        0
+    );
+    let absent_at = fresh(inout r);
+    let absent = alloc_pat(
+        inout r,
+        PAT_CONSTRUCTOR,
+        absent_at,
+        wrapping_add(absent_at, FRESH_WIDTH),
+        r.absent,
+        0,
+        0
+    );
+    let raise = element_raise(inout r, start, end);
+    let mut arms = ChunkSeq::new[u32]();
+    arms.push(some);
+    arms.push(body);
+    arms.push(absent);
+    arms.push(raise);
+    let arm_list = alloc_list(inout r, in arms);
+    let at = fresh(inout r);
+    alloc_expr(inout r, EX_MATCH, at, wrapping_add(at, FRESH_WIDTH), scrutinee, arm_list, none())
+}
+
+// Replaces the anchor `id` (the assignment or call `node`) by one element view
+// per site, outermost first, after binding the operands that must be evaluated
+// before the views (`Rewriter::wrap`): an index that is no literal, and a value
+// operand that names a viewed sequence. The anchor moves to a new node, and `id`
+// takes the outermost view.
+fn wrap_element_sites(
+    inout r: Rewrite,
+    id: u32,
+    node: ExprNode,
+    in sites: ChunkSeq[u32],
+    in passes: ChunkSeq[u8]
+) {
+    let mut lets = ChunkSeq::new[u32]();
+    let mut bases = ChunkSeq::new[u32]();
+    let mut indexes = ChunkSeq::new[u32]();
+    let mut names = ChunkSeq::new[u32]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut roots = ChunkSeq::new[u32]();
+    for k in 0..sites.len() {
+        let site = sites.try_get(k).unwrap_or(none());
+        let element = expr_at(in r.ast, site);
+        let name = element_name(inout r, in VIEW_PREFIX);
+        let at = fresh(inout r);
+        let replaced = r.ast.exprs.set(
+            idx_from_raw[ExprNode](site),
+            ExprNode {
+                kind: EX_NAME,
+                start: n32(at),
+                end: n32(wrapping_add(at, FRESH_WIDTH)),
+                a: name,
+                b: none(),
+                c: none(),
+                d: none(),
+                e: none()
+            }
+        );
+        let mut index = element.b;
+        if expr_at(in r.ast, index).kind != EX_LITERAL {
+            let bound = element_name(inout r, in OPERAND_PREFIX);
+            let u64_name = r.ast.names.intern(in INDEX_TYPE).id();
+            let ty = alloc_type(inout r, TYPE_NAMED, u64_name, 0);
+            lets.push(element_let(inout r, bound, ty, index));
+            index = name_use(inout r, bound);
+        }
+        bases.push(element.a);
+        indexes.push(index);
+        names.push(name);
+        starts.push(widen_u64(element.start));
+        ends.push(widen_u64(element.end));
+        let root = place_root(in r.ast, element.a);
+        if root != none() {
+            roots.push(root);
+        }
+    }
+    let inferred = r.ast.types.alloc(TypeNode { kind: TYPE_INFER, a: 0, b: 0, c: 0, d: 0 }).raw();
+    let mut moved = node;
+    if node.kind == EX_ASSIGN {
+        if operand_hoisted(in r.ast, node.c, in roots) {
+            let bound = element_name(inout r, in OPERAND_PREFIX);
+            let use_at = name_use(inout r, bound);
+            lets.push(element_let(inout r, bound, inferred, node.c));
+            moved.c = use_at;
+        }
+    } else {
+        for i in 0..list_len(in r.ast, node.c) {
+            let arg_id = list_at(in r.ast, node.c, i);
+            if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
+                let place = arg.explicit && arg.pass != SINK_PASS;
+                if !place && operand_hoisted(in r.ast, arg.expr, in roots) {
+                    let bound = element_name(inout r, in OPERAND_PREFIX);
+                    let use_at = name_use(inout r, bound);
+                    lets.push(element_let(inout r, bound, inferred, arg.expr));
+                    let kept = r.ast.args.set(
+                        idx_from_raw[ArgNode](arg_id),
+                        ArgNode {
+                            pass: arg.pass,
+                            explicit: arg.explicit,
+                            expr: use_at,
+                            projections: arg.projections
+                        }
+                    );
+                }
+            }
+        }
+    }
+    let mut body = r.ast.exprs.alloc(moved).raw();
+    let mut k = sites.len();
+    loop {
+        if k == 0 {
+            break;
+        }
+        k = wrapping_sub(k, 1);
+        body = element_view(
+            inout r,
+            bases.try_get(k).unwrap_or(none()),
+            indexes.try_get(k).unwrap_or(none()),
+            passes.try_get(k).unwrap_or(IN_PASS),
+            names.try_get(k).unwrap_or(none()),
+            starts.try_get(k).unwrap_or(0),
+            ends.try_get(k).unwrap_or(0),
+            body
+        );
+    }
+    if lets.len() != 0 {
+        let at = fresh(inout r);
+        let statements = alloc_list(inout r, in lets);
+        body = alloc_expr(
+            inout r,
+            EX_BLOCK,
+            at,
+            wrapping_add(at, FRESH_WIDTH),
+            statements,
+            body,
+            none()
+        );
+    }
+    let outer = expr_at(in r.ast, body);
+    let installed = r.ast.exprs.set(idx_from_raw[ExprNode](id), outer);
+}
+
+// `Rewriter::rewrite` for an assignment, and for a call whose receiver or
+// explicit argument is a path through an element.
+fn rewrite_element_anchor(inout r: Rewrite, id: u32, node: ExprNode) {
+    let mut sites = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    if node.kind == EX_ASSIGN {
+        let site = element_bottom(in r, node.b);
+        if site != none() {
+            sites.push(site);
+            passes.push(INOUT_PASS);
+        }
+    } else {
+        let callee = expr_at(in r.ast, node.a);
+        if callee.kind == EX_FIELD {
+            let site = element_bottom(in r, callee.a);
+            if site != none() {
+                let pass = element_receiver_pass(in r, node, callee);
+                if pass == INOUT_PASS || !element_copy(in r, site) {
+                    sites.push(site);
+                    passes.push(pass);
+                }
+            }
+        }
+        for i in 0..list_len(in r.ast, node.c) {
+            let arg_id = list_at(in r.ast, node.c, i);
+            if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
+                if arg.explicit && arg.pass != SINK_PASS {
+                    let site = element_bottom(in r, arg.expr);
+                    if site != none() && (arg.pass == INOUT_PASS || !element_copy(in r, site)) {
+                        sites.push(site);
+                        passes.push(arg.pass);
+                    }
+                }
+            }
+        }
+    }
+    if sites.len() != 0 {
+        wrap_element_sites(inout r, id, node, in sites, in passes);
+    }
+}
+
+// The names of the methods of `list` (methods of an impl, trait or
+// conformance) that take `inout self`.
+fn note_inout_methods(in a: Ast, list: u32, self_name: u32, inout acc: ChunkSeq[u32]) {
+    for k in 0..list_len(in a, list) {
+        let id = list_at(in a, list, k);
+        if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](id)) {
+            if list_len(in a, f.params) != 0 {
+                let first = list_at(in a, f.params, 0);
+                if let Option::Some(p) = a.params.get(idx_from_raw[ParamNode](first)) {
+                    if p.name == self_name && p.pass == INOUT_PASS {
+                        acc.push(f.name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `a` with every assignment, and every call whose receiver or explicit argument
+// is a path through a sequence element, rewritten as element views (see above).
+// `after` is past every span the module's checked world uses. None when `facts`
+// leave nothing to rewrite.
+pub fn desugar_element_paths(in a: Ast, in facts: ChunkSeq[u64], after: u64) -> Option[Ast] {
+    let mut scratch = String::new();
+    let mut ast = ast_clone_in_heap(in a, inout scratch);
+    let some = ast.names.intern(in OPTION_SOME).id();
+    let absent = ast.names.intern(in OPTION_NONE).id();
+    let field = ast.names.intern(in PAYLOAD_FIELD).id();
+    let self_name = ast.names.intern(in SELF_NAME).id();
+    let mut inouts = ChunkSeq::new[u32]();
+    for i in 0..ast.m_items.len() {
+        let id = ast.m_items.try_get(i).unwrap_or(none());
+        if let Option::Some(item) = ast.items.get(idx_from_raw[ItemNode](id)) {
+            if item.kind == ITEM_IMPL {
+                if let Option::Some(imp) = ast.impls.get(idx_from_raw[ImplNode](item.node)) {
+                    note_inout_methods(in ast, imp.methods, self_name, inout inouts);
+                }
+            } else if item.kind == ITEM_TRAIT {
+                if let Option::Some(t) = ast.traits.get(idx_from_raw[TraitNode](item.node)) {
+                    note_inout_methods(in ast, t.methods, self_name, inout inouts);
+                }
+            } else if item.kind == ITEM_CONFORMANCE {
+                if let Option::Some(c) = ast.confs.get(idx_from_raw[ConfNode](item.node)) {
+                    note_inout_methods(in ast, c.methods, self_name, inout inouts);
+                }
+            }
+        }
+    }
+    let mut copied = ChunkSeq::new[u64]();
+    copied.extend(in facts.as_slice());
+    let mut r = Rewrite {
+        ast: ast,
+        tries: ChunkSeq::new[u64](),
+        updates: ChunkSeq::new[u64](),
+        views: ChunkSeq::new[u64](),
+        as_slice: 0,
+        elements: copied,
+        inouts: inouts,
+        next: after,
+        pass: after,
+        count: 0,
+        some: some,
+        absent: absent,
+        ok: field,
+        err: field,
+        field: field
     };
     rewrite_module(inout r);
     if r.count == 0 {

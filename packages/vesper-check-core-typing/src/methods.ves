@@ -17,7 +17,7 @@ use self::exprs::{
     fn_index, fn_generics, is_named, lookup, named, place_of, record, constrain_literals,
     literal_unconstrained, trait_call_index, trait_method, join, TRAIT_REPORTED, integer,
     mark_shared_view_operand, note_place_marker, previous_pass_type, E_BYTE_STRING,
-    drop_unchecked_expr, ctor_of
+    drop_unchecked_expr, ctor_of, element_chain, expr_lent
 };
 use self::report::{error, fail, widening_error};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
@@ -410,7 +410,7 @@ fn expr_receiver(inout ck: Ck, base: u32) -> u32 {
         ck.view_base_start = at.start;
         ck.view_base_end = at.end;
     }
-    let ty = expr(inout ck, base);
+    let ty = expr_lent(inout ck, base);
     ck.view_base_start = NONE64;
     ck.view_base_end = NONE64;
     ty
@@ -1187,7 +1187,9 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let base = callee.x;
-    let place = is_place(in ck, base);
+    // A receiver through an element (`xs[i].f.m()`) is typed in place by the
+    // scout run, which the rewrite then makes an element view.
+    let place = is_place(in ck, base) || (ck.element_scout && element_chain(in ck, base));
     let mut base_ty = peek_type(inout ck, base);
     let mut view = if ck.ex(base).kind == E_BYTE_STRING {
         base
@@ -1317,7 +1319,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if updates || element_view == P_INOUT {
         record(inout ck, base, base_ty);
     } else {
-        expr(inout ck, base);
+        expr_lent(inout ck, base);
     }
     if ck.skip {
         return typed_as(hole);
@@ -1596,7 +1598,17 @@ pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
         }
         return slice_view(inout ck, base, lo, hi);
     }
-    let base_ty = peek_type(inout ck, base);
+    // A base that goes through an element (`xs[i].f[j]`) was not typed
+    // before: it is typed here, in place.
+    let chained = element_chain(in ck, base);
+    let base_ty = if chained {
+        expr_lent(inout ck, base)
+    } else {
+        peek_type(inout ck, base)
+    };
+    if ck.skip {
+        return hole;
+    }
     if !is_seq_or_slice(in ck, base_ty) {
         return tuple_index(inout ck, ex);
     }
@@ -1605,7 +1617,9 @@ pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
     // lent to an `in` parameter (an element view, §13); `Box` elements
     // are foreign.
     let lent = ck.lent_element == ex.start;
-    expr(inout ck, base);
+    if !chained {
+        expr(inout ck, base);
+    }
     if ck.skip {
         return hole;
     }
