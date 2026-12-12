@@ -7,9 +7,9 @@ mod ergonomics_support;
 use ergonomics_support::{agree, rejects};
 
 // The standalone literal cases now run in tests/vesper/str_literals.
-// Keep the negative checks until Stage 2 also reports the borrowed local
-// move and rejects cmp on non-byte sequences. The generated comparison
-// matrix uses Rust slice ordering as its oracle until the retirement tag.
+// Keep the static text checks until Stage 2 also reports the borrowed
+// local move. The generated comparison matrix uses Rust slice ordering
+// as its oracle until the retirement tag.
 
 #[test]
 fn only_static_text_may_be_returned_as_str() {
@@ -105,27 +105,4 @@ fn main() -> u64 {{
 "
     );
     assert_eq!(agree("bytes_cmp", &source), expected);
-}
-
-#[test]
-fn cmp_reads_both_views_of_one_sequence_and_literal_views() {
-    let source = r#"
-fn enc(x: i32) -> u64 { if x < 0 { 2 } else if x == 0 { 0 } else { 1 } }
-fn main() -> u64 {
-    let mut s: ChunkSeq[u8] = ChunkSeq::new();
-    s.push(97);
-    s.push(98);
-    let lit = "ab".as_bytes();
-    let mut h = enc(s.cmp(in lit));
-    h = wrapping_add(wrapping_mul(h, 3), enc(s.cmp(in "abc".as_bytes())));
-    h = wrapping_add(wrapping_mul(h, 3), enc(lit.cmp(in "a".as_bytes())));
-    h = wrapping_add(wrapping_mul(h, 3), enc(s.cmp(in s.as_slice())));
-    h
-}
-"#;
-    assert_eq!(agree("bytes_cmp_views", source), (2 * 3 + 1) * 3);
-    rejects(
-        "fn main() -> i32 { let mut s: ChunkSeq[u64] = ChunkSeq::new(); s.cmp(in s.as_slice()) }",
-        "E1525",
-    );
 }

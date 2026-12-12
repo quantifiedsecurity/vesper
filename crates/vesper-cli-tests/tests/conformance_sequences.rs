@@ -151,6 +151,30 @@ fn executables_run_sequences() {
     }
 }
 
+/// The negative half of the byte comparison test in tests/str_literals.rs,
+/// plus related scans and a wide access through a slice.
+#[test]
+fn byte_methods_reject_non_byte_elements() {
+    for (index, source) in [
+        "fn main() -> i32 { let mut s: ChunkSeq[u64] = ChunkSeq::new(); s.cmp(in s.as_slice()) }",
+        "fn f(in s: Slice[u16]) -> i32 { s.cmp(in s) }",
+        "fn f(in s: Slice[u32]) -> bool { s.eq(in s) }",
+        "fn f(in s: Slice[u32]) -> u64 { s.sum_be16() }",
+        "fn f(in s: Slice[u16]) -> Option[u32] { s.try_read_u32_le(0) }",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_rejected(
+            &format!("non_byte_method_{index}"),
+            source,
+            "E1525",
+            "reads and writes bytes",
+        );
+    }
+    assert_accepted("byte_cmp", "fn f(in s: Slice[u8]) -> i32 { s.cmp(in s) }");
+}
+
 /// An interval past the end of a sequence.
 const INTERVAL_FAULT: &str = "fn total(in x: Slice[u64]) -> u64 { x.len() }
 fn main() -> u64 { let mut s: ChunkSeq[u64] = ChunkSeq::new[u64](); s.push(1); s.push(2); total(in s[1..5]) }";
