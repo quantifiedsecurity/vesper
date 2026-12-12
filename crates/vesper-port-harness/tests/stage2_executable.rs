@@ -85,6 +85,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("sequence_last", true),
     ("sequence_truncate_drop", true),
     ("sequence_try_set_drop", true),
+    ("sequence_extend_reversed", true),
     ("copy_sequence_temp", true),
     ("generic_inline", true),
 ];

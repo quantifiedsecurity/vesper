@@ -76,7 +76,7 @@ use @vesper/ffi-emit::{
     CWSTR_UNIT_BYTES, foreign_cstr_list, foreign_cwstr, foreign_cwstr_copy, pack_u32_wire,
     restore_u32_wire
 };
-use @vesper/codegen-seq-emit::seq_ops::{sub_slice};
+use @vesper/codegen-seq-emit::seq_ops::{seq_copy_reversed, sub_slice};
 use @vesper/codegen-seq-emit::hoist::{bounds_guard};
 use @vesper/codegen-seq-emit::strings::{emit_str_order, str_append, str_push_char, str_sub_str};
 use @vesper/codegen-seq-emit::bytes::{
@@ -384,6 +384,7 @@ const SEQ_EMPTY: Str = "vesper_seq_empty";
 // A `ChunkSeq`'s `resize` and `extend` (#2750).
 const SEQ_RESIZE: u64 = 38;
 const SEQ_EXTEND: u64 = 39;
+const SEQ_EXTEND_REVERSED: u64 = 79;
 // `SeqOp::BoundsGuard` (#2653), and where its form's terms start among
 // its operands (after `lo`, `hi` and the sequence).
 const SEQ_BOUNDS_GUARD: u64 = 51;
@@ -397,6 +398,7 @@ const TAIL_PUSH: u64 = 0;
 const TAIL_RESIZE: u64 = 1;
 const TAIL_EXTEND: u64 = 2;
 const TAIL_RESERVE: u64 = 3;
+const TAIL_EXTEND_REVERSED: u64 = 4;
 // A `ChunkSeq`'s `reserve` (`seq_reserve_then` with no tail).
 const SEQ_RESERVE: u64 = 63;
 // A `String`'s `reserve` (#2653), and the byte stride its growth takes.
@@ -4992,9 +4994,9 @@ impl Body {
             self.ensure_runtime(inout b, inout m);
             return self.seq_resize(inout b, inout m, inout w, x, y, z);
         }
-        if form == SEQ_EXTEND {
+        if form == SEQ_EXTEND || form == SEQ_EXTEND_REVERSED {
             self.ensure_runtime(inout b, inout m);
-            return self.seq_extend(inout b, inout m, inout w, x, y);
+            return self.seq_extend(inout b, inout m, inout w, x, y, form == SEQ_EXTEND_REVERSED);
         }
         if form == SEQ_RESERVE {
             self.ensure_runtime(inout b, inout m);
@@ -6620,9 +6622,17 @@ impl Body {
         inout m: Module,
         inout w: Words,
         x: Value,
-        y: Value
+        y: Value,
+        reversed: bool
     ) -> Value eff [Ffi[Cranelift]] {
         let stride = w.next();
+        let desc = if reversed {
+            let flags = w.next();
+            let ty = w.next();
+            ElemDesc { flags: flags, size_or_ty: ty, stride: wrapping_i64(stride) }
+        } else {
+            ElemDesc { flags: 0, size_or_ty: 0, stride: 0 }
+        };
         let local = w.next();
         let from_seq = w.next() != 0;
         // A field receiver's offsets from its root local (#2653).
@@ -6639,13 +6649,17 @@ impl Body {
         let len = self.seq_word(inout b, x, HEADER_LEN);
         let needed = ins_iadd(inout b, len, slen);
         let t = Tail {
-            form: TAIL_EXTEND,
+            form: if reversed {
+                TAIL_EXTEND_REVERSED
+            } else {
+                TAIL_EXTEND
+            },
             len: len,
             to: needed,
             value: y,
             stride: stride,
             kind: 0,
-            desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+            desc: desc,
             source: source,
         };
         self.reserve_then(inout b, inout m, x, needed, local, in steps, t);
@@ -6720,8 +6734,12 @@ impl Body {
             let zero = ins_iconst(inout b, ty_i64(), 0);
             let dst = self.seq_elem_addr(inout b, h, zero, t.len, t.stride);
             let src = self.seq_elem_addr(inout b, sh, sstart, zero, t.stride);
-            let bytes = ins_imul_imm(inout b, slen, wrapping_i64(t.stride));
-            seq_move(inout b, in m, dst, src, bytes);
+            if t.form == TAIL_EXTEND_REVERSED {
+                seq_copy_reversed(inout b, in m, dst, src, slen, t.desc, self.optimize);
+            } else {
+                let bytes = ins_imul_imm(inout b, slen, wrapping_i64(t.stride));
+                seq_move(inout b, in m, dst, src, bytes);
+            }
             let some = ins_icmp_imm(inout b, cc_ne(), slen, 0);
             seq_set_len_if(inout b, h, some, t.to);
         }

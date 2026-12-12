@@ -326,6 +326,8 @@ const SEQ_RESIZE: u64 = 38;
 // whether the source is a sequence, then a field receiver's offset count
 // and offsets from that local (none for the local itself).
 const SEQ_EXTEND: u64 = 39;
+// The reverse copy also needs the element descriptor after its stride.
+const SEQ_EXTEND_REVERSED: u64 = 79;
 // `seq_elem_desc`'s flag bits and the shift of its integer bit count.
 // `seq_elem_desc`'s aggregate flag: the element is a struct or enum whose
 // size (not a scalar type code) follows.
@@ -510,6 +512,7 @@ const REPLACE_LABEL: Str = "Replace";
 const REPLACE_OPERANDS: u64 = 2;
 const STR_CLEAR_LABEL: Str = "Str(Clear)";
 const EXTEND_LOWER_LABEL: Str = "ExtendAsciiLowercase";
+const EXTEND_REVERSED_LABEL: Str = "ExtendReversed";
 const SUB_SLICE_OPERANDS: u64 = 3;
 // `SeqOp::BoundsGuard` (#2653), after its sequence-ness flag:
 // `guard_form`'s fields, then whether an earlier guard's verdict is its
@@ -6799,8 +6802,9 @@ impl Gen {
             extra.extend(in steps.as_slice());
             return true;
         }
-        if chunk && n == 2 && label == ops_s.seq_extend {
-            let (word_stride, _) = self.body_elem(receiver);
+        let reversed = self.ctx.names.spells(label, in EXTEND_REVERSED_LABEL.as_bytes());
+        if chunk && n == 2 && (label == ops_s.seq_extend || reversed) {
+            let (word_stride, lane) = self.body_elem(receiver);
             let mut stride = word_stride;
             if stride == 0 {
                 // A struct or enum element with nothing to drop: the
@@ -6827,8 +6831,25 @@ impl Gen {
             if stride == 0 || l == NONE64 || !(from_seq || from_slice) {
                 return false;
             }
-            extra.push(SEQ_EXTEND);
+            extra.push(
+                if reversed {
+                    SEQ_EXTEND_REVERSED
+                } else {
+                    SEQ_EXTEND
+                }
+            );
             extra.push(stride);
+            if reversed {
+                if word_stride == 0 {
+                    extra.push(ELEM_AGGREGATE);
+                    extra.push(stride);
+                } else {
+                    let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                    let (flags, ty) = self.body_elem_desc(elem, stride, lane);
+                    extra.push(flags);
+                    extra.push(ty);
+                }
+            }
             extra.push(l);
             extra.push(if from_seq { 1 } else { 0 });
             extra.push(steps.len());
@@ -8671,6 +8692,7 @@ impl Gen {
                 if pool.label == self.ops.seq_push
                     || pool.label == self.ops.seq_resize
                     || pool.label == self.ops.seq_extend
+                    || self.ctx.names.spells(pool.label, in EXTEND_REVERSED_LABEL.as_bytes())
                     || pool.label == self.ops.seq_reserve
                     || pool.label == self.ops.seq_str_reserve
                     || pool.label == self.ops.seq_with_capacity
