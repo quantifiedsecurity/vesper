@@ -1,0 +1,374 @@
+// Counting-allocator evidence for a single measuring thread (#7074).
+// A live allocation count cannot distinguish no allocations from an
+// allocation followed by a free. Sample all four cumulative counters.
+// The host must keep the observer and every sample on the same thread.
+pub copy struct AllocationCounts {
+    allocations: u64,
+    reallocations: u64,
+    deallocations: u64,
+    bytes: u64
+}
+
+pub copy enum AllocationError {
+    AllocatorNotInstalled,
+    AllocationWindowActive,
+    AllocationWindowInactive,
+    AllocationCounterRegression,
+    AllocationMissingCounts,
+    AllocationCountOverflow,
+    NoMeasuredWindows
+}
+
+// The probe must allocate a real block that the host cannot elide.
+// Only the thread's allocator counters can establish instrumentation.
+pub linear effect AllocationHost {
+    fn thread_counts() -> AllocationCounts;
+    fn probe_allocation() -> Unit;
+}
+
+pub struct AllocationObserver {
+    start: Option[AllocationCounts]
+}
+
+pub fn open_allocations() -> Result[AllocationObserver, AllocationError] eff [AllocationHost] {
+    let before = AllocationHost::thread_counts();
+    AllocationHost::probe_allocation();
+    let after = AllocationHost::thread_counts();
+    if after.allocations <= before.allocations {
+        return Result::Err(AllocationError::AllocatorNotInstalled);
+    }
+    Result::Ok(AllocationObserver { start: Option::None })
+}
+
+pub fn begin_allocations(
+    inout observer: AllocationObserver
+) -> Result[Unit, AllocationError] eff [AllocationHost] {
+    if let Option::Some(_) = observer.start {
+        return Result::Err(AllocationError::AllocationWindowActive);
+    }
+    observer.start = Option::Some(AllocationHost::thread_counts());
+    Result::Ok(())
+}
+
+pub fn allocation_delta(
+    start: AllocationCounts,
+    end: AllocationCounts
+) -> Result[AllocationCounts, AllocationError] {
+    if end.allocations < start.allocations
+        || end.reallocations < start.reallocations
+        || end.deallocations < start.deallocations
+        || end.bytes < start.bytes
+    {
+        return Result::Err(AllocationError::AllocationCounterRegression);
+    }
+    Result::Ok(AllocationCounts {
+        allocations: wrapping_sub(end.allocations, start.allocations),
+        reallocations: wrapping_sub(end.reallocations, start.reallocations),
+        deallocations: wrapping_sub(end.deallocations, start.deallocations),
+        bytes: wrapping_sub(end.bytes, start.bytes)
+    })
+}
+
+pub fn end_allocations(
+    inout observer: AllocationObserver
+) -> Result[AllocationCounts, AllocationError] eff [AllocationHost] {
+    let end = AllocationHost::thread_counts();
+    let start = match observer.start {
+        Option::Some(v) => v,
+        Option::None => return Result::Err(AllocationError::AllocationWindowInactive),
+    };
+    // Close even when the final sample regresses.
+    observer.start = Option::None;
+    allocation_delta(start, end)
+}
+
+pub fn zero_allocation(c: AllocationCounts) -> bool {
+    c.allocations == 0 && c.reallocations == 0
+}
+
+pub copy struct AllocationWindow {
+    warmup: bool,
+    counts: Option[AllocationCounts]
+}
+
+pub copy struct AllocationEvidence {
+    measured_windows: u64,
+    allocating_windows: u64,
+    total: AllocationCounts
+}
+
+// Fold only after timing. No missing or overflowing sample may certify
+// a zero-allocation run. Freeing an older block alone is permitted.
+pub fn allocation_evidence(
+    in windows: Slice[AllocationWindow]
+) -> Result[AllocationEvidence, AllocationError] {
+    let mut total = AllocationCounts {
+        allocations: 0,
+        reallocations: 0,
+        deallocations: 0,
+        bytes: 0
+    };
+    let mut measured: u64 = 0;
+    let mut allocating: u64 = 0;
+    for window in windows {
+        if window.warmup {
+            continue;
+        }
+        let c = match window.counts {
+            Option::Some(v) => v,
+            Option::None => return Result::Err(AllocationError::AllocationMissingCounts),
+        };
+        let next = AllocationCounts {
+            allocations: wrapping_add(total.allocations, c.allocations),
+            reallocations: wrapping_add(total.reallocations, c.reallocations),
+            deallocations: wrapping_add(total.deallocations, c.deallocations),
+            bytes: wrapping_add(total.bytes, c.bytes)
+        };
+        if next.allocations < total.allocations
+            || next.reallocations < total.reallocations
+            || next.deallocations < total.deallocations
+            || next.bytes < total.bytes
+        {
+            return Result::Err(AllocationError::AllocationCountOverflow);
+        }
+        total = next;
+        measured = wrapping_add(measured, 1);
+        if !zero_allocation(c) {
+            allocating = wrapping_add(allocating, 1);
+        }
+    }
+    if measured == 0 {
+        return Result::Err(AllocationError::NoMeasuredWindows);
+    }
+    Result::Ok(AllocationEvidence {
+        measured_windows: measured,
+        allocating_windows: allocating,
+        total: total
+    })
+}
+
+test {
+    fn counts(a: u64, r: u64, d: u64, b: u64) -> AllocationCounts {
+        AllocationCounts { allocations: a, reallocations: r, deallocations: d, bytes: b }
+    }
+
+    fn sample(n: u64) -> AllocationCounts {
+        counts(n, wrapping_mul(n, 2), wrapping_mul(n, 3), wrapping_mul(n, 32))
+    }
+
+    fn observer_run() -> bool eff [AllocationHost] {
+        let mut observer = match open_allocations() {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        if let Result::Err(_) = begin_allocations(inout observer) {
+            return false;
+        }
+        match begin_allocations(inout observer) {
+            Result::Err(AllocationError::AllocationWindowActive) => {},
+            _ => return false,
+        }
+        let c = match end_allocations(inout observer) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        if c.allocations != 1 || c.reallocations != 2 || c.deallocations != 3 || c.bytes != 32 {
+            return false;
+        }
+        match end_allocations(inout observer) {
+            Result::Err(AllocationError::AllocationWindowInactive) => true,
+            _ => false,
+        }
+    }
+
+    @test
+    fn detects_the_allocator_and_enforces_window_order() -> bool {
+        let missing = handle AllocationHost in {
+            match open_allocations() {
+                Result::Err(AllocationError::AllocatorNotInstalled) => true,
+                _ => false,
+            }
+        } with {
+            return x => x,
+            thread_counts(k) => k(sample(0)),
+            probe_allocation(k) => k(()),
+        };
+        let valid = handle AllocationHost state tick = 0 in {
+            observer_run()
+        } with {
+            return (x, tick) => x && tick == 6,
+            thread_counts(tick, k) => k(sample(tick), wrapping_add(tick, 1)),
+            probe_allocation(tick, k) => k((), wrapping_add(tick, 1)),
+        };
+        valid && missing
+    }
+
+    fn regressed(c: AllocationCounts) -> bool {
+        match allocation_delta(counts(1, 1, 1, 1), c) {
+            Result::Err(AllocationError::AllocationCounterRegression) => true,
+            _ => false,
+        }
+    }
+
+    fn overflowed(c: AllocationCounts) -> bool {
+        let mut windows = ChunkSeq::new[AllocationWindow]();
+        windows.push(AllocationWindow { warmup: false, counts: Option::Some(c) });
+        windows.push(AllocationWindow { warmup: false, counts: Option::Some(sample(1)) });
+        match allocation_evidence(in windows.as_slice()) {
+            Result::Err(AllocationError::AllocationCountOverflow) => true,
+            _ => false,
+        }
+    }
+
+    @test
+    fn rejects_missing_regressing_and_overflowing_counts() -> bool {
+        if !regressed(counts(0, 1, 1, 1))
+            || !regressed(counts(1, 0, 1, 1))
+            || !regressed(counts(1, 1, 0, 1))
+            || !regressed(counts(1, 1, 1, 0))
+        {
+            return false;
+        }
+        let max: u64 = wrapping_sub(0, 1);
+        if !overflowed(counts(max, 0, 0, 0))
+            || !overflowed(counts(0, max, 0, 0))
+            || !overflowed(counts(0, 0, max, 0))
+            || !overflowed(counts(0, 0, 0, max))
+        {
+            return false;
+        }
+        if !zero_allocation(counts(0, 0, 3, 0)) || zero_allocation(counts(0, 1, 0, 0)) {
+            return false;
+        }
+        let mut windows = ChunkSeq::new[AllocationWindow]();
+        windows.push(AllocationWindow { warmup: true, counts: Option::None });
+        match allocation_evidence(in windows.as_slice()) {
+            Result::Err(AllocationError::NoMeasuredWindows) => {},
+            _ => return false,
+        }
+        windows.push(AllocationWindow { warmup: false, counts: Option::None });
+        match allocation_evidence(in windows.as_slice()) {
+            Result::Err(AllocationError::AllocationMissingCounts) => true,
+            _ => false,
+        }
+    }
+
+    // Snapshots from AllocationCounts::thread_now around real allocations,
+    // resizes and frees. Compare each delta with Rust before folding, with
+    // the first two windows reserved for warmup.
+    fn verify(
+        inout windows: ChunkSeq[AllocationWindow],
+        start: AllocationCounts,
+        end: AllocationCounts,
+        expected: AllocationCounts,
+        zero: bool,
+        warmup: bool
+    ) -> bool {
+        let c = match allocation_delta(start, end) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        windows.push(AllocationWindow { warmup, counts: Option::Some(c) });
+        c.allocations == expected.allocations
+            && c.reallocations == expected.reallocations
+            && c.deallocations == expected.deallocations
+            && c.bytes == expected.bytes
+            && zero_allocation(c) == zero
+    }
+
+    @test
+    fn replays_measuring_thread_snapshots() -> bool {
+        let mut windows = ChunkSeq::new[AllocationWindow]();
+        if !verify(
+            inout windows,
+            counts(3, 0, 1, 549),
+            counts(3, 0, 1, 549),
+            counts(0, 0, 0, 0),
+            true,
+            true
+        ) {
+            return false;
+        }
+        if !verify(
+            inout windows,
+            counts(4, 0, 1, 1573),
+            counts(5, 0, 2, 1575),
+            counts(1, 0, 1, 2),
+            false,
+            true
+        ) {
+            return false;
+        }
+        if !verify(
+            inout windows,
+            counts(5, 0, 2, 1575),
+            counts(7, 2, 4, 1721),
+            counts(2, 2, 2, 146),
+            false,
+            false
+        ) {
+            return false;
+        }
+        if !verify(
+            inout windows,
+            counts(7, 2, 4, 1721),
+            counts(10, 2, 7, 1745),
+            counts(3, 0, 3, 24),
+            false,
+            false
+        ) {
+            return false;
+        }
+        if !verify(
+            inout windows,
+            counts(10, 2, 7, 1745),
+            counts(14, 6, 11, 2101),
+            counts(4, 4, 4, 356),
+            false,
+            false
+        ) {
+            return false;
+        }
+        if !verify(
+            inout windows,
+            counts(14, 6, 11, 2101),
+            counts(19, 6, 16, 2191),
+            counts(5, 0, 5, 90),
+            false,
+            false
+        ) {
+            return false;
+        }
+        if !verify(
+            inout windows,
+            counts(19, 6, 16, 2191),
+            counts(25, 12, 22, 2869),
+            counts(6, 6, 6, 678),
+            false,
+            false
+        ) {
+            return false;
+        }
+        if !verify(
+            inout windows,
+            counts(25, 12, 22, 2869),
+            counts(25, 12, 22, 2869),
+            counts(0, 0, 0, 0),
+            true,
+            false
+        ) {
+            return false;
+        }
+        match allocation_evidence(in windows.as_slice()) {
+            Result::Ok(e) => {
+                e.measured_windows == 6
+                    && e.allocating_windows == 5
+                    && e.total.allocations == 20
+                    && e.total.reallocations == 12
+                    && e.total.deallocations == 20
+                    && e.total.bytes == 1294
+            },
+            Result::Err(_) => false,
+        }
+    }
+}

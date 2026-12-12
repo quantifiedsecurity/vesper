@@ -102,6 +102,10 @@ LOOM_CRATES = {
                 "perf-windows.vsys",
             ],
         ),
+        struct(
+            name = "alloc_package",
+            directory = "vesper/alloc",
+        ),
     ],
     "crates/vesper-bench": [
         struct(

@@ -29,12 +29,13 @@ fn pmu_imports() -> ffi_lowering::Imports {
 fn check_pmu_driver(source: &str) -> ffi_lowering::ForeignChecked {
     let dir = Temp::new("bench-pmu-port");
     let pmu_pkg = std::fs::canonicalize("crates/vesper-bench-pmu/vesper").unwrap();
+    let alloc_pkg = pmu_pkg.join("alloc");
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("Loom.toml"),
         format!(
-            "[package]\nname = \"@test/bench-pmu-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@vesper/bench-pmu\" = {{ version = \"^0.1\", path = {:?} }}\n",
-            pmu_pkg
+            "[package]\nname = \"@test/bench-pmu-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@vesper/bench-pmu\" = {{ version = \"^0.1\", path = {:?} }}\n\"@vesper/bench-alloc\" = {{ version = \"^0.1\", path = {:?} }}\n",
+            pmu_pkg, alloc_pkg
         ),
     )
     .unwrap();
@@ -350,4 +351,48 @@ pub fn probe_group() -> u64 eff [Ffi[PerfSys]] {{
         MEASURED => eprintln!("Linux hardware counters measured a fully scheduled window"),
         _ => panic!("unexpected probe result {got}"),
     }
+}
+
+/// Differential over monotone samples, including nonzero starting values.
+/// Timing and the OS allocator vary, so compare the counts directly.
+#[test]
+fn measuring_thread_deltas_match_checked_rust_arithmetic() {
+    use std::fmt::Write;
+    let mut driver = String::from(
+        r#"
+use @vesper/bench-alloc::{AllocationCounts, allocation_delta, zero_allocation};
+
+fn counts(a: u64, r: u64, d: u64, b: u64) -> AllocationCounts {
+    AllocationCounts { allocations: a, reallocations: r, deallocations: d, bytes: b }
+}
+
+fn verify(start: AllocationCounts, end: AllocationCounts, expected: AllocationCounts, zero: bool) -> bool {
+    match allocation_delta(start, end) {
+        Result::Err(_) => false,
+        Result::Ok(c) => c.allocations == expected.allocations && c.reallocations == expected.reallocations
+            && c.deallocations == expected.deallocations && c.bytes == expected.bytes
+            && zero_allocation(c) == zero,
+    }
+}
+
+pub fn compare_counts() -> u64 {
+"#,
+    );
+    for base in [0u64, 1, 1 << 40, u64::MAX - 512] {
+        for [a, r, d, b] in [
+            [0, 0, 0, 0],
+            [0, 0, 1, 0],
+            [0, 1, 0, 128],
+            [1, 0, 1, 64],
+            [16, 8, 16, 512],
+        ] {
+            let [alloc, realloc, dealloc, bytes] =
+                [a, r, d, b].map(|n| base.checked_add(n).unwrap());
+            let zero = alloc == base && realloc == base;
+            writeln!(driver, "    if !verify(counts({base},{base},{base},{base}), counts({alloc},{realloc},{dealloc},{bytes}), counts({a},{r},{d},{b}), {zero}) {{ return 0; }}").unwrap();
+        }
+    }
+    driver.push_str("    1\n}\n");
+    let checked = check_pmu_driver(&driver);
+    assert_eq!(agree(&checked, "compare_counts", &MODES), 1);
 }
