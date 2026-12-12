@@ -1,0 +1,381 @@
+// The structural preflight of vesper_doc::parse_query_json. Walk the
+// protocol tape before looking at a URI or opening a checked snapshot.
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::commands::{get, kind_is, method_is, token};
+use @vesper/serde::{Doc, Kind};
+use @vesper/lsp-features::json::{put_string};
+use self::answer::{Answer, invalid_params};
+
+enum Contract: _ {
+    Query = 0,
+    Parameter = 1,
+    Function = 2,
+    Effects = 3,
+    Instance = 4
+}
+
+pub const MAX_PARAMETERS: u64 = 64;
+const MAX_EFFECT_INSTANCES: u64 = 64;
+const MAX_TYPE_DEPTH: u64 = 48;
+
+fn allowed(role: u64, in name: Slice[u8]) -> bool {
+    if role == Contract::Query {
+        return method_is(in name, in "parameters")
+            || method_is(in name, in "result")
+            || method_is(in name, in "result_max_mode")
+            || method_is(in name, in "effect_ceiling");
+    }
+    if role == Contract::Parameter {
+        return method_is(in name, in "pass")
+            || method_is(in name, in "mode")
+            || method_is(in name, in "ty")
+            || method_is(in name, in "selector");
+    }
+    if role == Contract::Function {
+        return method_is(in name, in "params")
+            || method_is(in name, in "result")
+            || method_is(in name, in "effects")
+            || method_is(in name, in "mode");
+    }
+    if role == Contract::Effects {
+        return method_is(in name, in "instances") || method_is(in name, in "tail");
+    }
+    method_is(in name, in "label") || method_is(in name, in "name") || method_is(in name, in "args")
+}
+
+// serde_json::Value iterates object keys in lexical order, regardless of
+// the order in which the client wrote them.
+fn earlier(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    for i in 0..a.len() {
+        if i >= b.len() {
+            return false;
+        }
+        let x = a.try_get(i).unwrap_or(0);
+        let y = b.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+fn keys(in doc: Doc, in body: Slice[u8], at: u64, role: u64, inout reason: ChunkSeq[u8]) -> bool {
+    if !kind_is(in doc, at, Kind::Object) {
+        reason.extend(in "query contract object expected".as_bytes());
+        return false;
+    }
+    let mut first = ChunkSeq::new[u8]();
+    let mut found = false;
+    let mut i = wrapping_add(at, 1);
+    let end = token(in doc, at).next;
+    loop {
+        if i >= end {
+            break;
+        }
+        let mut name = ChunkSeq::new[u8]();
+        decoded(in doc, in body, i, inout name);
+        if !allowed(role, in name.as_slice())
+            && (!found || earlier(in name.as_slice(), in first.as_slice()))
+        {
+            first = name;
+            found = true;
+        }
+        i = token(in doc, wrapping_add(i, 1)).next;
+    }
+    if found {
+        reason.extend(in "unsupported query contract field '".as_bytes());
+        reason.extend(in first.as_slice());
+        reason.extend(in "'".as_bytes());
+    }
+    ! found
+}
+
+pub fn second(in doc: Doc, at: u64) -> u64 {
+    if kind_is(in doc, at, Kind::Array) {
+        let end = token(in doc, at).next;
+        let first = wrapping_add(at, 1);
+        if first < end && token(in doc, first).next < end {
+            return token(in doc, first).next;
+        }
+    }
+    NO_TOKEN
+}
+
+pub fn exceeds(in doc: Doc, at: u64, limit: u64) -> bool {
+    let end = token(in doc, at).next;
+    let mut i = wrapping_add(at, 1);
+    for _ in 0..limit {
+        if i >= end {
+            return false;
+        }
+        i = token(in doc, i).next;
+    }
+    i < end
+}
+
+fn types(
+    in doc: Doc,
+    in body: Slice[u8],
+    at: u64,
+    depth: u64,
+    pairs: bool,
+    inout reason: ChunkSeq[u8]
+) -> bool {
+    if !kind_is(in doc, at, Kind::Array) {
+        return true;
+    }
+    let end = token(in doc, at).next;
+    let mut i = wrapping_add(at, 1);
+    loop {
+        if i >= end {
+            return true;
+        }
+        let child = if pairs { second(in doc, i) } else { i };
+        if !structural(in doc, in body, child, depth, inout reason) {
+            return false;
+        }
+        i = token(in doc, i).next;
+    }
+}
+
+fn effects(
+    in doc: Doc,
+    in body: Slice[u8],
+    at: u64,
+    depth: u64,
+    inout reason: ChunkSeq[u8]
+) -> bool {
+    if at == NO_TOKEN {
+        return true;
+    }
+    if !keys(in doc, in body, at, Contract::Effects, inout reason) {
+        return false;
+    }
+    let rows = get(in doc, in body, at, in "instances");
+    if !kind_is(in doc, rows, Kind::Array) {
+        return true;
+    }
+    if exceeds(in doc, rows, MAX_EFFECT_INSTANCES) {
+        reason.extend(in "query effect limit exceeded".as_bytes());
+        return false;
+    }
+    let mut i = wrapping_add(rows, 1);
+    let end = token(in doc, rows).next;
+    loop {
+        if i >= end {
+            return true;
+        }
+        if !keys(in doc, in body, i, Contract::Instance, inout reason) {
+            return false;
+        }
+        let args = get(in doc, in body, i, in "args");
+        if !types(in doc, in body, args, wrapping_add(depth, 1), false, inout reason) {
+            return false;
+        }
+        i = token(in doc, i).next;
+    }
+}
+
+fn structural(
+    in doc: Doc,
+    in body: Slice[u8],
+    at: u64,
+    depth: u64,
+    inout reason: ChunkSeq[u8]
+) -> bool {
+    if at == NO_TOKEN {
+        return true;
+    }
+    if depth > MAX_TYPE_DEPTH {
+        reason.extend(in "query type depth exceeded".as_bytes());
+        return false;
+    }
+    let mut tag = ChunkSeq::new[u8]();
+    if kind_is(in doc, at, Kind::String) {
+        decoded(in doc, in body, at, inout tag);
+        if method_is(in tag.as_slice(), in "Infer") {
+            return true;
+        }
+    }
+    if !kind_is(in doc, at, Kind::Object) {
+        reason.extend(in "structural type object expected".as_bytes());
+        return false;
+    }
+    let key = wrapping_add(at, 1);
+    let payload = wrapping_add(key, 1);
+    let end = token(in doc, at).next;
+    if key == end || token(in doc, payload).next != end {
+        reason.extend(in "one structural type variant expected".as_bytes());
+        return false;
+    }
+    decoded(in doc, in body, key, inout tag);
+    let next = wrapping_add(depth, 1);
+    if method_is(in tag.as_slice(), in "Named") {
+        return types(in doc, in body, second(in doc, payload), next, false, inout reason);
+    }
+    if method_is(in tag.as_slice(), in "Tuple") {
+        return types(in doc, in body, payload, next, false, inout reason);
+    }
+    if method_is(in tag.as_slice(), in "Row") {
+        return effects(in doc, in body, payload, next, inout reason);
+    }
+    if method_is(in tag.as_slice(), in "Function") {
+        if !keys(in doc, in body, payload, Contract::Function, inout reason) {
+            return false;
+        }
+        let params = get(in doc, in body, payload, in "params");
+        let result = get(in doc, in body, payload, in "result");
+        let row = get(in doc, in body, payload, in "effects");
+        return types(in doc, in body, params, next, true, inout reason)
+            && structural(in doc, in body, result, next, inout reason)
+            && effects(in doc, in body, row, next, inout reason);
+    }
+    if method_is(in tag.as_slice(), in "IntLiteral") {
+        return true;
+    }
+    reason.extend(in "unsupported structural type variant '".as_bytes());
+    reason.extend(in tag.as_slice());
+    reason.extend(in "'".as_bytes());
+    false
+}
+
+fn preflight(in doc: Doc, in body: Slice[u8], query: u64, inout reason: ChunkSeq[u8]) -> bool {
+    if !keys(in doc, in body, query, Contract::Query, inout reason) {
+        return false;
+    }
+    let params = get(in doc, in body, query, in "parameters");
+    if kind_is(in doc, params, Kind::Array) {
+        if exceeds(in doc, params, MAX_PARAMETERS) {
+            reason.extend(in "query parameter limit exceeded".as_bytes());
+            return false;
+        }
+        let mut i = wrapping_add(params, 1);
+        let end = token(in doc, params).next;
+        loop {
+            if i >= end {
+                break;
+            }
+            if !keys(in doc, in body, i, Contract::Parameter, inout reason) {
+                return false;
+            }
+            let ty = get(in doc, in body, i, in "ty");
+            if !structural(in doc, in body, ty, 0, inout reason) {
+                return false;
+            }
+            i = token(in doc, i).next;
+        }
+    }
+    let result = get(in doc, in body, query, in "result");
+    let ceiling = get(in doc, in body, query, in "effect_ceiling");
+    structural(in doc, in body, result, 0, inout reason)
+        && effects(in doc, in body, ceiling, 0, inout reason)
+}
+
+// Search charges values (not object keys), all decoded strings and the
+// pretty JSON representation including its final newline. Count the
+// indentation on the tape, independent of input whitespace and key order.
+const MAX_QUERY_BYTES: u64 = 32768;
+const MAX_QUERY_NODES: u64 = 8192;
+const MAX_QUERY_DEPTH: u64 = 64;
+const INDENT_BYTES: u64 = 2;
+const DELIMITERS: u64 = 2;
+const COLON_SPACE: u64 = 2;
+const COMMA_NEWLINE: u64 = 2;
+
+pub fn validate_query(
+    in doc: Doc,
+    in body: Slice[u8],
+    query: u64,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    if !kind_is(in doc, query, Kind::Object) {
+        return Answer::AnsDeclined;
+    }
+    let root = token(in doc, query);
+    let mut nodes: u64 = 1;
+    let mut strings: u64 = 0;
+    let mut pretty: u64 = 0;
+    let mut deep = false;
+    let mut numeric = false;
+    let mut decoded_text = ChunkSeq::new[u8]();
+    let mut quoted = ChunkSeq::new[u8]();
+    for i in query..root.next {
+        let t = token(in doc, i);
+        let depth = wrapping_sub(t.depth, root.depth);
+        if depth > MAX_QUERY_DEPTH {
+            deep = true;
+        }
+        if t.kind == Kind::Object || t.kind == Kind::Array {
+            let object = t.kind == Kind::Object;
+            let mut j = wrapping_add(i, 1);
+            let indent = wrapping_mul(depth, INDENT_BYTES);
+            pretty = wrapping_add(pretty, DELIMITERS);
+            if j < t.next {
+                // The last element has no comma and the close has a newline.
+                pretty = wrapping_add(pretty, indent);
+            }
+            loop {
+                if j >= t.next {
+                    break;
+                }
+                nodes = wrapping_add(nodes, 1);
+                pretty = wrapping_add(
+                    pretty,
+                    wrapping_add(indent, wrapping_add(INDENT_BYTES, COMMA_NEWLINE))
+                );
+                if object {
+                    pretty = wrapping_add(pretty, COLON_SPACE);
+                    j = wrapping_add(j, 1);
+                }
+                j = token(in doc, j).next;
+            }
+        } else if t.kind == Kind::String {
+            strings = wrapping_add(strings, t.decoded_len);
+            decoded_text.truncate(0);
+            quoted.truncate(0);
+            decoded(in doc, in body, i, inout decoded_text);
+            put_string(inout quoted, in decoded_text.as_slice());
+            pretty = wrapping_add(pretty, quoted.len());
+        } else {
+            if t.kind == Kind::Number {
+                numeric = true;
+            }
+            pretty = wrapping_add(pretty, wrapping_sub(t.end, t.start));
+        }
+    }
+    // Multiple simultaneous violations require Rust's sorted traversal.
+    if (deep && (strings > MAX_QUERY_BYTES || nodes > MAX_QUERY_NODES))
+        || (strings > MAX_QUERY_BYTES && nodes > MAX_QUERY_NODES)
+    {
+        return Answer::AnsDeclined;
+    }
+    if deep {
+        return invalid_params(inout result, in "search query depth limit exceeded".as_bytes());
+    }
+    if nodes > MAX_QUERY_NODES {
+        return invalid_params(
+            inout result,
+            in "search query pending node limit exceeded".as_bytes()
+        );
+    }
+    if strings > MAX_QUERY_BYTES {
+        return invalid_params(inout result, in "search query string limit exceeded".as_bytes());
+    }
+    if pretty >= MAX_QUERY_BYTES {
+        if numeric {
+            return Answer::AnsDeclined;
+        }
+        if pretty == MAX_QUERY_BYTES {
+            return invalid_params(inout result, in "output byte budget exceeded".as_bytes());
+        }
+        return invalid_params(
+            inout result,
+            in "bounded JSON output: output byte budget exceeded".as_bytes()
+        );
+    }
+    let mut reason = ChunkSeq::new[u8]();
+    if !preflight(in doc, in body, query, inout reason) {
+        return invalid_params(inout result, in reason.as_slice());
+    }
+    Answer::AnsResult
+}

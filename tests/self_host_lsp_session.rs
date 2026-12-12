@@ -949,6 +949,282 @@ fn vesper_request_in(
     (reply, record)
 }
 
+#[test]
+fn structural_query_errors_match_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    const OVER_LIMIT: usize = 65;
+    const QUERY_BYTES: usize = 32_768;
+    const QUERY_NODES: usize = 8192;
+    const OVER_NAME_LIMIT: usize = 257;
+    let overhead = serde_json::to_vec_pretty(&json!({"x":""})).unwrap().len();
+    let fill = QUERY_BYTES - overhead;
+    for query in [
+        json!({"x":"a".repeat(QUERY_BYTES)}),
+        json!({"x":"a".repeat(fill + 1)}),
+        json!({"x":"a".repeat(fill)}),
+        json!({"x":"a".repeat(fill - 1)}),
+        json!({"x":vec![false; QUERY_NODES]}),
+        json!({}),
+        json!({"parameters":[]}),
+        json!({"parameters":[],"result":{"Tuple":[]}}),
+        json!({"parameters":[],"result":{"Tuple":[]},"result_max_mode":"Linear"}),
+        json!({"parameters":null}),
+        json!({"parameters":42}),
+        json!({"parameters":false}),
+        json!({"parameters":"a"}),
+        json!({"parameters":{}}),
+        json!({"effect_ceiling":{"instances":42}}),
+        json!({"parameters":[{"mode":42}]}),
+        json!({"parameters":[{"pass":null}]}),
+        json!({"result_max_mode":null}),
+        json!({"effect_ceiling":{}}),
+        json!({"effect_ceiling":{"instances":null}}),
+        json!({"parameters":[],"result":{"Tuple":[]},"result_max_mode":"Other","effect_ceiling":{"instances":[]}}),
+        json!({"parameters":[],"result":"Infer","result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
+        json!({"parameters":[],"result":{"IntLiteral":-1},"result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
+        json!({"parameters":[],"result":{"Row":{"instances":[]}},"result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
+        json!({"parameters":[],"result":{"Named":["x".repeat(OVER_NAME_LIMIT),[]]},"result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
+        json!({"z":true, "a":false}),
+        json!({"parameters":[null]}),
+        json!({"parameters":[{}]}),
+        json!({"parameters":[{"pass":"In"}]}),
+        json!({"parameters":[{"pass":"In","mode":"Copy"}]}),
+        json!({"parameters":[{"pass":"In","mode":"Copy","ty":{"Tuple":[]}}]}),
+        json!({"parameters":[{"mode":"Other","pass":"Other"}]}),
+        json!({"parameters":[{"pass":"Other"}]}),
+        json!({"parameters":[{"selector":null}]}),
+        json!({"parameters":[{"selector":{}}]}),
+        json!({"parameters":[{"selector":{"kind":"Other"}}]}),
+        json!({"parameters":[{"selector":{"kind":"Paths"}}]}),
+        json!({"parameters":[{"selector":{"kind":"Paths","paths":null}}]}),
+        json!({"parameters":[{"selector":{"kind":"All","paths":[]}}]}),
+        json!({"parameters":[{"extra":0}]}),
+        json!({"parameters":[{"ty":{"Named":["List",[false]]}}]}),
+        json!({"parameters":vec![json!({}); OVER_LIMIT]}),
+        json!({"result":{}}),
+        json!({"result":{"Tuple":[],"Named":[]}}),
+        json!({"result":{"Tuple":["Infer",{"Unknown":null}]}}),
+        json!({"result":{"Function":{"params":[["In",42]]}}}),
+        json!({"result":{"Function":{"effects":{"bad":null}}}}),
+        json!({"result":{"Row":{"instances":[{"unexpected":1}]}}}),
+        json!({"effect_ceiling":false}),
+        json!({"effect_ceiling":{"instances":vec![json!({}); OVER_LIMIT]}}),
+        json!({"effect_ceiling":{"instances":[{"args":[{"bad'\"λ":true}]}]}}),
+    ] {
+        let params = json!({"uri":false, "query":query});
+        let expected = rust_request(json!({}), &[], METHOD, params.clone());
+        assert!(matches!(expected, Reply::Error(_)));
+        assert_eq!(
+            vesper_request(0, &[], METHOD, params.clone()),
+            expected,
+            "{params}"
+        );
+    }
+}
+
+#[test]
+fn checked_signature_matches_equal_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    let docs = [
+        Open {
+            uri: "file:///a.ves",
+            version: 1,
+            text: "fn zero() -> u64 { 0 } fn another() -> u64 { 1 } fn other() -> bool { false }",
+        },
+        Open {
+            uri: "file:///b.ves",
+            version: 2,
+            text: "fn echo(x: u64) -> u64 { x } fn fallible() -> u64 eff [Fail[bool]] { 3 }",
+        },
+    ];
+    let mut query = json!({"parameters": [], "result": {"Named":["u64",[]]},
+        "result_max_mode":"Copy", "effect_ceiling":{"instances":[],"tail":null}});
+    let mut cases = vec![
+        json!({"query":query}),
+        json!({"query":query,"uri":docs[0].uri}),
+    ];
+    const OVER_ITEM_LIMIT: usize = 257;
+    let arrow = json!({"Function":{"params":[["In",{"Named":["u64",[]]}]],
+        "result":{"Named":["Unit",[]]},"effects":{"instances":[],"tail":null},"mode":"Copy"}});
+    let mut returning = query.clone();
+    returning["result"] = arrow.clone();
+    cases.push(json!({"query":returning}));
+    returning["result"]["Function"]["effects"]["tail"] = json!("r");
+    let effectful_arrow = json!({"query":returning});
+    let expected = rust_request(json!({}), &docs, METHOD, effectful_arrow.clone());
+    assert!(matches!(expected, Reply::Error(_)), "{expected:?}");
+    assert_eq!(vesper_request(0, &docs, METHOD, effectful_arrow), expected);
+    let mut accepting = query.clone();
+    accepting["parameters"] =
+        json!([{"ty":arrow,"mode":"Copy","pass":"In","selector":{"kind":"All"}}]);
+    cases.push(json!({"query":accepting}));
+    const ABOVE_REPORT_LIMIT: usize = 33;
+    let functions: String = (0..ABOVE_REPORT_LIMIT)
+        .map(|i| format!("fn f{i}() -> u64 {{ {i} }}"))
+        .collect();
+    const EMPTY_STRUCT_LIMIT: usize = 128;
+    let types: String = (0..EMPTY_STRUCT_LIMIT)
+        .map(|i| format!("struct D{i}{{}}"))
+        .collect();
+    for text in ["", functions.as_str(), types.as_str()] {
+        let checked = [Open {
+            uri: "file:///checked.ves",
+            version: 1,
+            text,
+        }];
+        let params = json!({"query":query});
+        let expected = rust_request(json!({}), &checked, METHOD, params.clone());
+        assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+        assert_eq!(vesper_request(0, &checked, METHOD, params), expected);
+    }
+    let excess_members = format!("{types}struct Extra{{}}");
+    let declarations = [Open {
+        uri: "file:///members.ves",
+        version: 1,
+        text: &excess_members,
+    }];
+    let params = json!({"query":query});
+    let error = rust_request(json!({}), &declarations, METHOD, params.clone());
+    assert!(matches!(error, Reply::Error(_)), "{error:?}");
+    assert_eq!(vesper_request(0, &declarations, METHOD, params), error);
+    let metadata: String = (0..OVER_ITEM_LIMIT)
+        .map(|i| format!("struct D{i}{{}}"))
+        .collect();
+    let oversized = [Open {
+        uri: "opaque:metadata",
+        version: 1,
+        text: &metadata,
+    }];
+    let params = json!({"query":query});
+    let error = rust_request(json!({}), &oversized, METHOD, params.clone());
+    assert!(matches!(error, Reply::Error(_)), "{error:?}");
+    assert_eq!(vesper_request(0, &oversized, METHOD, params), error);
+    query["result_max_mode"] = json!("Linear");
+    cases.push(json!({"query":query}));
+    let mut effectful = query.clone();
+    effectful["result_max_mode"] = json!("Copy");
+    let instance = json!({"label":null,"name":"Fail","args":[{"Named":["bool",[]]}]});
+    effectful["effect_ceiling"]["instances"] = json!([instance, instance]);
+    cases.push(json!({"query":effectful}));
+    effectful["effect_ceiling"]["tail"] = json!("e");
+    let open = json!({"query":effectful,"uri":false});
+    let error = rust_request(json!({}), &docs, METHOD, open.clone());
+    assert!(matches!(error, Reply::Error(_)));
+    assert_eq!(vesper_request(0, &docs, METHOD, open), error);
+    query["parameters"] =
+        json!([{"ty":{"Named":["u64",[]]},"mode":"Copy","pass":"In","selector":{"kind":"All"}}]);
+    cases.push(json!({"query":query,"uri":docs[1].uri}));
+    let mut output = query.clone();
+    output["parameters"][0]["pass"] = json!("Out");
+    cases.push(json!({"query":output}));
+    let mut projected = query.clone();
+    projected["parameters"][0]["selector"] = json!({"kind":"Paths","paths":[["a","b"],["c"]]});
+    cases.push(json!({"query":projected}));
+    const TOO_MANY_SEGMENTS: usize = 33;
+    const TOO_MANY_PATHS: usize = 65;
+    const TOO_MANY_NAME_BYTES: usize = 130;
+    for paths in [
+        json!([]),
+        json!([[]]),
+        json!([["a"], [""]]),
+        json!([vec!["a"; TOO_MANY_SEGMENTS]]),
+        json!(vec![["a"]; TOO_MANY_PATHS]),
+        json!([["a".repeat(TOO_MANY_NAME_BYTES)]]),
+    ] {
+        projected["parameters"][0]["selector"]["paths"] = paths;
+        let params = json!({"query":projected, "uri":false});
+        let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+        assert!(matches!(expected, Reply::Error(_)));
+        assert_eq!(
+            vesper_request(0, &docs, METHOD, params.clone()),
+            expected,
+            "{params}"
+        );
+    }
+    query["parameters"][0]["mode"] = json!("Affine");
+    cases.push(json!({"query":query}));
+    query["result"] = json!({"Tuple":[{"Named":["ChunkSeq",[{"Named":["bool",[]]}]]}]});
+    cases.push(json!({"query":query}));
+    for params in cases {
+        let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+        assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+        assert_eq!(
+            vesper_request(0, &docs, METHOD, params.clone()),
+            expected,
+            "{params}"
+        );
+    }
+}
+
+#[test]
+fn signature_snapshot_precedence_matches_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    const PUBLICATION_BOUND: usize = 4096;
+    const ABOVE_MEMBER_LIMIT: usize = 129;
+    let params = json!({"query":{"parameters": [], "result": {"Named":["u64",[]]},
+        "result_max_mode":"Copy", "effect_ceiling":{"instances":[],"tail":null}}});
+    let padded = format!("{}fn large() -> u64 {{ 4 }}", " ".repeat(PUBLICATION_BOUND));
+    let large = [Open {
+        uri: "file:///large.ves",
+        version: 1,
+        text: &padded,
+    }];
+    let expected = rust_request(json!({}), &large, METHOD, params.clone());
+    assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+    assert_eq!(vesper_request(0, &large, METHOD, params.clone()), expected);
+    let types: String = (0..ABOVE_MEMBER_LIMIT)
+        .map(|i| format!("struct D{i}{{}}"))
+        .collect();
+    let docs = [
+        Open {
+            uri: "file:///a.ves",
+            version: 1,
+            text: &types,
+        },
+        Open {
+            uri: "file:///b.ves",
+            version: 2,
+            text: "fn bad() -> bool { 1 }",
+        },
+    ];
+    let error = rust_request(json!({}), &docs, METHOD, params.clone());
+    assert!(matches!(error, Reply::Error(_)), "{error:?}");
+    assert_eq!(vesper_request(0, &docs, METHOD, params), error);
+}
+
+#[test]
+fn signature_local_modes_match_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    let docs = [Open {
+        uri: "file:///types.ves",
+        version: 1,
+        text: "copy struct Pair { left: u64, right: u64 }
+              affine struct Ticket { value: u64 }
+              fn left(in pair: Pair) -> u64 { pair.left }
+              fn issue() -> Ticket { Ticket { value: 4 } }
+              fn both() -> (Pair, Ticket) { (Pair { left: 1, right: 2 }, issue()) }",
+    }];
+    let pair = json!({"Named":["Pair",[]]});
+    let ticket = json!({"Named":["Ticket",[]]});
+    let input = json!({"ty":pair,"mode":"Copy","pass":"In","selector":{"kind":"All"}});
+    for (parameters, result, mode) in [
+        (json!([input]), json!({"Named":["u64",[]]}), "Copy"),
+        (json!([]), ticket.clone(), "Copy"),
+        (json!([]), ticket.clone(), "Affine"),
+        (json!([]), json!({"Tuple":[pair,ticket]}), "Linear"),
+    ] {
+        let params = json!({"query":{"parameters":parameters,"result":result,
+            "result_max_mode":mode,"effect_ceiling":{"instances":[],"tail":null}}});
+        let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+        assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+        assert_eq!(vesper_request(0, &docs, METHOD, params), expected);
+    }
+}
+
 /// What a sweep of one request kind saw.
 #[derive(Default)]
 struct Sweep {

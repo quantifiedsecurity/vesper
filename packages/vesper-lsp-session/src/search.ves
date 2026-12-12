@@ -1,0 +1,878 @@
+// A structural query over the doc engine's checked function signatures.
+use @vesper/doc::json::{PRETTY_OK, PRETTY_TEXT_OVER, pretty};
+use @vesper/doc-engine::sets::{set_add};
+use @vesper/ast::lower::{lower_source};
+use @vesper/doc-engine::report::{
+    search_document_items, SignatureQuery, search_mode, search_signatures, valid_search_mode,
+    valid_search_pass
+};
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::commands::{get, int32, kind_is, method_is, token};
+use @vesper/lsp-features::json::{put, put_string};
+use @vesper/serde::{Doc, Kind};
+use self::answer::{Answer, analysis_unavailable, find_document, invalid_params};
+use self::publish::{Standing, analyze_snapshot, source_digest_hex};
+use self::query::{MAX_PARAMETERS, exceeds, second, validate_query};
+use self::unavailable::{semantic_unavailable};
+
+const MAX_NAME_BYTES: u64 = 256;
+const MAX_DOCUMENTS: u64 = 32;
+const MAX_DOCUMENT_ITEMS: u64 = 256;
+const MAX_URI_BYTES: u64 = 4096;
+const MAX_SOURCE_BYTES: u64 = 2097152;
+const MAX_OUTPUT_BYTES: u64 = 1048576;
+const ENVELOPE_RESERVE_BYTES: u64 = 1024;
+const RESULT_OVERHEAD_BYTES: u64 = 8;
+const TEXT_OVER: Str = "bounded JSON output: output byte budget exceeded";
+const NEWLINE_OVER: Str = "output byte budget exceeded";
+const WORD_BYTES: u64 = 8;
+const NAMED_PARTS: u64 = 2;
+const FIRST_MEMBER_OFFSET: u64 = 2;
+const JSON_COMMA: u8 = 44;
+const JSON_CLOSE: u8 = 125;
+
+fn string_at(in doc: Doc, in body: Slice[u8], at: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if kind_is(in doc, at, Kind::String) {
+        decoded(in doc, in body, at, inout text);
+    }
+    text
+}
+
+// A pure arrow has ordered pass/type pairs. Canonicalize nested Unit
+// types in exactly the same way as top-level parameters and results.
+fn arrow_shape(in doc: Doc, in body: Slice[u8], at: u64, inout shape: ChunkSeq[u8]) -> bool {
+    let effects = get(in doc, in body, at, in "effects");
+    let instances = get(in doc, in body, effects, in "instances");
+    let tail = get(in doc, in body, effects, in "tail");
+    !effectful_arrow(in doc, instances, tail) && arrow_signature(in doc, in body, at, inout shape)
+}
+
+fn effectful_arrow(in doc: Doc, instances: u64, tail: u64) -> bool {
+    !kind_is(in doc, instances, Kind::Array)
+        || token(in doc, instances).next != wrapping_add(instances, 1)
+        || (tail != NO_TOKEN && !kind_is(in doc, tail, Kind::Null))
+}
+
+fn arrow_signature(in doc: Doc, in body: Slice[u8], at: u64, inout shape: ChunkSeq[u8]) -> bool {
+    let params = get(in doc, in body, at, in "params");
+    let mode = string_at(in doc, in body, get(in doc, in body, at, in "mode"));
+    if !valid_search_mode(search_mode(in mode.as_slice()))
+        || !kind_is(in doc, params, Kind::Array)
+        || exceeds(in doc, params, MAX_PARAMETERS)
+    {
+        return false;
+    }
+    put(inout shape, in "{\"Function\":{\"params\":[");
+    let mut i = wrapping_add(params, 1);
+    let end = token(in doc, params).next;
+    while i < end {
+        let ty = second(in doc, i);
+        if !kind_is(in doc, i, Kind::Array)
+            || ty == NO_TOKEN
+            || token(in doc, ty).next != token(in doc, i).next
+        {
+            return false;
+        }
+        let pass = string_at(in doc, in body, wrapping_add(i, 1));
+        if !valid_search_pass(in pass.as_slice()) {
+            return false;
+        }
+        put(inout shape, in "[");
+        put_string(inout shape, in pass.as_slice());
+        shape.push(JSON_COMMA);
+        if !type_shape(in doc, in body, ty, inout shape) {
+            return false;
+        }
+        put(inout shape, in "]");
+        i = token(in doc, i).next;
+        if i < end {
+            shape.push(JSON_COMMA);
+        }
+    }
+    put(inout shape, in "],\"result\":");
+    if !type_shape(in doc, in body, get(in doc, in body, at, in "result"), inout shape) {
+        return false;
+    }
+    put(inout shape, in ",\"effects\":{\"instances\":[],\"tail\":null},\"mode\":");
+    put_string(inout shape, in mode.as_slice());
+    put(inout shape, in "}}");
+    true
+}
+
+fn type_shape(in doc: Doc, in body: Slice[u8], at: u64, inout shape: ChunkSeq[u8]) -> bool {
+    if !kind_is(in doc, at, Kind::Object) {
+        return false;
+    }
+    let arrow = get(in doc, in body, at, in "Function");
+    if arrow != NO_TOKEN {
+        return arrow_shape(in doc, in body, arrow, inout shape);
+    }
+    let named = get(in doc, in body, at, in "Named");
+    let mut args = get(in doc, in body, at, in "Tuple");
+    if named != NO_TOKEN {
+        args = second(in doc, named);
+        if args == NO_TOKEN
+            || token(in doc, args).next != token(in doc, named).next
+            || args != wrapping_add(named, NAMED_PARTS)
+        {
+            return false;
+        }
+        let key = wrapping_add(named, 1);
+        if !kind_is(in doc, key, Kind::String) {
+            return false;
+        }
+        let name = string_at(in doc, in body, key);
+        if name.len() > MAX_NAME_BYTES || !kind_is(in doc, args, Kind::Array) {
+            return false;
+        }
+        if method_is(in name.as_slice(), in "Unit")
+            && token(in doc, args).next == wrapping_add(args, 1)
+        {
+            put(inout shape, in "{\"Tuple\":[]}");
+            return true;
+        }
+        put(inout shape, in "{\"Named\":[");
+        put_string(inout shape, in name.as_slice());
+        put(inout shape, in ",[");
+    } else {
+        put(inout shape, in "{\"Tuple\":[");
+    }
+    if !kind_is(in doc, args, Kind::Array) {
+        return false;
+    }
+    let mut i = wrapping_add(args, 1);
+    let end = token(in doc, args).next;
+    loop {
+        if i >= end {
+            break;
+        }
+        if !type_shape(in doc, in body, i, inout shape) {
+            return false;
+        }
+        i = token(in doc, i).next;
+        if i < end {
+            shape.push(JSON_COMMA);
+        }
+    }
+    if named != NO_TOKEN {
+        put(inout shape, in "]]}");
+    } else {
+        put(inout shape, in "]}");
+    }
+    true
+}
+
+const MAX_LOCAL_NAME_BYTES: u64 = 128;
+const MAX_EFFECT_ARGS: u64 = 64;
+const MAX_SELECTOR_PATHS: u64 = 64;
+const MAX_SELECTOR_SEGMENTS: u64 = 32;
+
+fn exceeds_object_pair(in doc: Doc, at: u64) -> bool {
+    let value = wrapping_add(at, FIRST_MEMBER_OFFSET);
+    let next = wrapping_add(token(in doc, value).next, 1);
+    token(in doc, next).next != token(in doc, at).next
+}
+
+// Serde checks the complete nested array before the search engine checks
+// selector limits. Keep these errors separate so a later type error wins.
+fn read_paths(in doc: Doc, paths: u64, inout invalid: bool) -> bool {
+    if !kind_is(in doc, paths, Kind::Array) {
+        return false;
+    }
+    let end = token(in doc, paths).next;
+    let mut i = wrapping_add(paths, 1);
+    if i == end || exceeds(in doc, paths, MAX_SELECTOR_PATHS) {
+        invalid = true;
+    }
+    loop {
+        if i >= end {
+            return true;
+        }
+        if !kind_is(in doc, i, Kind::Array) {
+            return false;
+        }
+        let stop = token(in doc, i).next;
+        if wrapping_add(i, 1) == stop || exceeds(in doc, i, MAX_SELECTOR_SEGMENTS) {
+            invalid = true;
+        }
+        i = wrapping_add(i, 1);
+        loop {
+            if i >= stop {
+                break;
+            }
+            if !kind_is(in doc, i, Kind::String) {
+                return false;
+            }
+            if token(in doc, i).decoded_len == 0
+                || token(in doc, i).decoded_len > MAX_LOCAL_NAME_BYTES
+            {
+                invalid = true;
+            }
+            i = token(in doc, i).next;
+        }
+    }
+}
+
+fn read_effects(
+    in doc: Doc,
+    in body: Slice[u8],
+    instances: u64,
+    inout ceiling: ChunkSeq[u8]
+) -> bool {
+    let mut i = wrapping_add(instances, 1);
+    let end = token(in doc, instances).next;
+    loop {
+        if i >= end {
+            return true;
+        }
+        let label = get(in doc, in body, i, in "label");
+        let name = string_at(in doc, in body, get(in doc, in body, i, in "name"));
+        let args = get(in doc, in body, i, in "args");
+        if name.len() == 0
+            || name.len() > MAX_NAME_BYTES
+            || !kind_is(in doc, args, Kind::Array)
+            || exceeds(in doc, args, MAX_EFFECT_ARGS)
+        {
+            return false;
+        }
+        let mut item = ChunkSeq::new[u8]();
+        put(inout item, in "{\"label\":");
+        if label == NO_TOKEN || kind_is(in doc, label, Kind::Null) {
+            put(inout item, in "null");
+        } else {
+            let text = string_at(in doc, in body, label);
+            if text.len() == 0 || text.len() > MAX_LOCAL_NAME_BYTES {
+                return false;
+            }
+            put_string(inout item, in text.as_slice());
+        }
+        put(inout item, in ",\"name\":");
+        put_string(inout item, in name.as_slice());
+        put(inout item, in ",\"args\":[");
+        let mut j = wrapping_add(args, 1);
+        let stop = token(in doc, args).next;
+        loop {
+            if j >= stop {
+                break;
+            }
+            if !type_shape(in doc, in body, j, inout item) {
+                return false;
+            }
+            j = token(in doc, j).next;
+            if j < stop {
+                item.push(JSON_COMMA);
+            }
+        }
+        put(inout item, in "]}");
+        set_add(inout ceiling, in item.as_slice());
+        i = token(in doc, i).next;
+    }
+}
+
+const MODE_VARIANTS: Str = "one of `Copy`, `Affine`, `Linear`";
+const PASS_VARIANTS: Str = "one of `In`, `Inout`, `Sink`, `Out`";
+const SELECTOR_VARIANTS: Str = "`All` or `Paths`";
+const SEQUENCE_EXPECTED: Str = "a sequence";
+const ENUM_EXPECTED: Str = "string or map";
+
+// Serde reports the JSON kind and scalar spelling of the first invalid
+// supplied field. An object may be an externally tagged enum variant.
+fn wrong_kind(
+    in doc: Doc,
+    in body: Slice[u8],
+    at: u64,
+    in expected: Str,
+    inout answer: ChunkSeq[u8]
+) -> u64 {
+    let value = token(in doc, at);
+    let mut reason = ChunkSeq::new[u8]();
+    put(inout reason, in "invalid type: ");
+    if value.kind == Kind::Null {
+        put(inout reason, in "null");
+    } else if value.kind == Kind::Object && expected == SEQUENCE_EXPECTED {
+        put(inout reason, in "map");
+    } else if value.kind == Kind::Array {
+        put(inout reason, in "sequence");
+    } else if value.kind == Kind::String {
+        let text = string_at(in doc, in body, at);
+        put(inout reason, in "string ");
+        put_string(inout reason, in text.as_slice());
+    } else if value.kind == Kind::Bool || int32(in doc, in body, at).is_some() {
+        if value.kind == Kind::Bool {
+            put(inout reason, in "boolean `");
+        } else {
+            put(inout reason, in "integer `");
+        }
+        reason.extend(in body[value.start..value.end]);
+        put(inout reason, in "`");
+    } else {
+        return Answer::AnsDeclined;
+    }
+    put(inout reason, in ", expected ");
+    put(inout reason, in expected);
+    invalid_params(inout answer, in reason.as_slice())
+}
+
+fn unknown_variant(inout answer: ChunkSeq[u8], in name: Slice[u8], in variants: Str) -> u64 {
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, in "unknown variant `");
+    message.extend(in name);
+    put(inout message, in "`, expected ");
+    put(inout message, in variants);
+    invalid_params(inout answer, in message.as_slice())
+}
+
+fn selector_status(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkSeq[u8]) -> u64 {
+    if kind_is(in doc, at, Kind::Null) {
+        return invalid_params(
+            inout answer,
+            in "invalid type: null, expected adjacently tagged enum Selector".as_bytes()
+        );
+    }
+    if !kind_is(in doc, at, Kind::Object) {
+        return Answer::AnsDeclined;
+    }
+    let kind = get(in doc, in body, at, in "kind");
+    let paths = get(in doc, in body, at, in "paths");
+    if wrapping_add(at, 1) == token(in doc, at).next {
+        return invalid_params(inout answer, in "missing field `kind`".as_bytes());
+    }
+    if !kind_is(in doc, kind, Kind::String) {
+        return Answer::AnsDeclined;
+    }
+    let tag = string_at(in doc, in body, kind);
+    if paths == NO_TOKEN {
+        if token(in doc, at).next != wrapping_add(kind, 1)
+            || kind != wrapping_add(at, FIRST_MEMBER_OFFSET)
+        {
+            return Answer::AnsDeclined;
+        }
+        if method_is(in tag.as_slice(), in "All") {
+            return Answer::AnsResult;
+        }
+        if method_is(in tag.as_slice(), in "Paths") {
+            return invalid_params(inout answer, in "missing field `paths`".as_bytes());
+        }
+        return unknown_variant(inout answer, in tag.as_slice(), in SELECTOR_VARIANTS);
+    }
+    if exceeds_object_pair(in doc, at) {
+        return Answer::AnsDeclined;
+    }
+    if method_is(in tag.as_slice(), in "Paths") {
+        if !kind_is(in doc, paths, Kind::Array) {
+            return wrong_kind(in doc, in body, paths, in SEQUENCE_EXPECTED, inout answer);
+        }
+        let mut invalid = false;
+        if read_paths(in doc, paths, inout invalid) {
+            return Answer::AnsResult;
+        }
+    } else if method_is(in tag.as_slice(), in "All") && kind_is(in doc, paths, Kind::Array) {
+        return invalid_params(
+            inout answer,
+            in "invalid type: sequence, expected unit variant Selector::All".as_bytes()
+        );
+    }
+    Answer::AnsDeclined
+}
+
+// The JSON object handed to Serde has sorted keys. Visit supplied fields
+// in that order before reporting missing fields in declaration order.
+fn parameter_status(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkSeq[u8]) -> u64 {
+    let mode = get(in doc, in body, at, in "mode");
+    let pass = get(in doc, in body, at, in "pass");
+    let selector = get(in doc, in body, at, in "selector");
+    let ty = get(in doc, in body, at, in "ty");
+    if mode != NO_TOKEN {
+        if !kind_is(in doc, mode, Kind::String) {
+            return wrong_kind(in doc, in body, mode, in ENUM_EXPECTED, inout answer);
+        }
+        let name = string_at(in doc, in body, mode);
+        if !valid_search_mode(search_mode(in name.as_slice())) {
+            return unknown_variant(inout answer, in name.as_slice(), in MODE_VARIANTS);
+        }
+    }
+    if pass != NO_TOKEN {
+        if !kind_is(in doc, pass, Kind::String) {
+            return wrong_kind(in doc, in body, pass, in ENUM_EXPECTED, inout answer);
+        }
+        let name = string_at(in doc, in body, pass);
+        if !valid_search_pass(in name.as_slice()) {
+            return unknown_variant(inout answer, in name.as_slice(), in PASS_VARIANTS);
+        }
+    }
+    if selector != NO_TOKEN {
+        let status = selector_status(in doc, in body, selector, inout answer);
+        if status != Answer::AnsResult {
+            return status;
+        }
+    }
+    let mut shape = ChunkSeq::new[u8]();
+    if ty != NO_TOKEN && !type_shape(in doc, in body, ty, inout shape) {
+        return Answer::AnsDeclined;
+    }
+    if pass == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `pass`".as_bytes());
+    }
+    if mode == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `mode`".as_bytes());
+    }
+    if ty == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `ty`".as_bytes());
+    }
+    if selector == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `selector`".as_bytes());
+    }
+    Answer::AnsResult
+}
+
+// Serde decodes supplied fields first, then checks missing fields in
+// declaration order. Defer a verdict if a supplied contract is unsupported.
+fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkSeq[u8]) -> u64 {
+    let params = get(in doc, in body, at, in "parameters");
+    let result = get(in doc, in body, at, in "result");
+    let mode = get(in doc, in body, at, in "result_max_mode");
+    let row = get(in doc, in body, at, in "effect_ceiling");
+    let instances = get(in doc, in body, row, in "instances");
+    let tail = get(in doc, in body, row, in "tail");
+    if instances == NO_TOKEN && row != NO_TOKEN && tail == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `instances`".as_bytes());
+    }
+    if instances != NO_TOKEN && !kind_is(in doc, instances, Kind::Array) {
+        return wrong_kind(in doc, in body, instances, in SEQUENCE_EXPECTED, inout answer);
+    }
+    if row != NO_TOKEN
+        && (!kind_is(in doc, instances, Kind::Array)
+            || token(in doc, instances).next != wrapping_add(instances, 1)
+            || (tail != NO_TOKEN && !kind_is(in doc, tail, Kind::Null)))
+    {
+        return Answer::AnsDeclined;
+    }
+    if params != NO_TOKEN {
+        if !kind_is(in doc, params, Kind::Array) {
+            return wrong_kind(in doc, in body, params, in SEQUENCE_EXPECTED, inout answer);
+        }
+        let mut i = wrapping_add(params, 1);
+        while i < token(in doc, params).next {
+            let status = parameter_status(in doc, in body, i, inout answer);
+            if status != Answer::AnsResult {
+                return status;
+            }
+            i = token(in doc, i).next;
+        }
+    }
+    let mut shape = ChunkSeq::new[u8]();
+    let name = string_at(in doc, in body, result);
+    let literal = get(in doc, in body, result, in "IntLiteral");
+    let inferred = method_is(in name.as_slice(), in "Infer")
+        || match int32(in doc, in body, literal)
+    {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let result_row = get(in doc, in body, result, in "Row");
+    let arrow = get(in doc, in body, result, in "Function");
+    let effects = get(in doc, in body, arrow, in "effects");
+    let nested = get(in doc, in body, effects, in "instances");
+    let binder = get(in doc, in body, effects, in "tail");
+    let mut ceiling = ChunkSeq::new[u8]();
+    let unsupported_arrow = arrow != NO_TOKEN
+        && kind_is(in doc, nested, Kind::Array)
+        && (binder == NO_TOKEN
+            || kind_is(in doc, binder, Kind::Null)
+            || kind_is(in doc, binder, Kind::String))
+        && effectful_arrow(in doc, nested, binder)
+        && read_effects(in doc, in body, nested, inout ceiling)
+        && arrow_signature(in doc, in body, arrow, inout shape);
+    let result_instances = get(in doc, in body, result_row, in "instances");
+    let result_tail = get(in doc, in body, result_row, in "tail");
+    let empty_row = kind_is(in doc, result_instances, Kind::Array)
+        && token(in doc, result_instances).next == wrapping_add(result_instances, 1)
+        && (result_tail == NO_TOKEN || kind_is(in doc, result_tail, Kind::Null));
+    let named = get(in doc, in body, result, in "Named");
+    let args = second(in doc, named);
+    let long_name = args != NO_TOKEN
+        && args == wrapping_add(named, NAMED_PARTS)
+        && kind_is(in doc, wrapping_add(named, 1), Kind::String)
+        && token(in doc, wrapping_add(named, 1)).decoded_len > MAX_NAME_BYTES
+        && kind_is(in doc, args, Kind::Array)
+        && token(in doc, args).next == wrapping_add(args, 1)
+        && token(in doc, args).next == token(in doc, named).next;
+    if result != NO_TOKEN
+        && !unsupported_arrow
+        && !inferred
+        && !empty_row
+        && !long_name
+        && !type_shape(in doc, in body, result, inout shape)
+    {
+        return Answer::AnsDeclined;
+    }
+    if mode != NO_TOKEN {
+        if !kind_is(in doc, mode, Kind::String) {
+            return wrong_kind(in doc, in body, mode, in ENUM_EXPECTED, inout answer);
+        }
+        let value = string_at(in doc, in body, mode);
+        if !valid_search_mode(search_mode(in value.as_slice())) {
+            return unknown_variant(inout answer, in value.as_slice(), in MODE_VARIANTS);
+        }
+    }
+    if params == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `parameters`".as_bytes());
+    }
+    if result == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `result`".as_bytes());
+    }
+    if mode == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `result_max_mode`".as_bytes());
+    }
+    if row == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `effect_ceiling`".as_bytes());
+    }
+    if long_name {
+        return invalid_params(inout answer, in "type name limit exceeded".as_bytes());
+    }
+    if unsupported_arrow {
+        return invalid_params(
+            inout answer,
+            in "unsupported query contract: effectful arrow binder matching unsupported".as_bytes()
+        );
+    }
+    if empty_row {
+        return invalid_params(
+            inout answer,
+            in "unsupported query contract: row-valued type requires a richer scoped contract"
+                .as_bytes()
+        );
+    }
+    if inferred {
+        return invalid_params(
+            inout answer,
+            in "unsupported query contract: unresolved type".as_bytes()
+        );
+    }
+    Answer::AnsDeclined
+}
+
+fn read_query(
+    in doc: Doc,
+    in body: Slice[u8],
+    at: u64,
+    inout query: SignatureQuery,
+    inout invalid_selector: bool
+) -> bool {
+    let ceiling = get(in doc, in body, at, in "effect_ceiling");
+    let instances = get(in doc, in body, ceiling, in "instances");
+    let tail = get(in doc, in body, ceiling, in "tail");
+    if !kind_is(in doc, instances, Kind::Array)
+        || !read_effects(in doc, in body, instances, inout query.ceiling)
+        || (tail != NO_TOKEN
+            && !kind_is(in doc, tail, Kind::Null)
+            && !kind_is(in doc, tail, Kind::String))
+    {
+        return false;
+    }
+    let mode = string_at(in doc, in body, get(in doc, in body, at, in "result_max_mode"));
+    query.result_mode = search_mode(in mode.as_slice());
+    let result = get(in doc, in body, at, in "result");
+    if !valid_search_mode(query.result_mode)
+        || !type_shape(in doc, in body, result, inout query.shape)
+    {
+        return false;
+    }
+    let params = get(in doc, in body, at, in "parameters");
+    if !kind_is(in doc, params, Kind::Array) {
+        return false;
+    }
+    let mut i = wrapping_add(params, 1);
+    let end = token(in doc, params).next;
+    loop {
+        if i >= end {
+            return true;
+        }
+        let selector = get(in doc, in body, i, in "selector");
+        let kind = get(in doc, in body, selector, in "kind");
+        let tag = string_at(in doc, in body, kind);
+        if method_is(in tag.as_slice(), in "Paths") {
+            let paths = get(in doc, in body, selector, in "paths");
+            if !read_paths(in doc, paths, inout invalid_selector)
+                || exceeds_object_pair(in doc, selector)
+            {
+                return false;
+            }
+            // The doc engine admits only whole-parameter selectors. All is
+            // never contained in a Paths restriction.
+            query.restricted = true;
+        } else if !method_is(in tag.as_slice(), in "All")
+            || token(in doc, selector).next != wrapping_add(kind, 1)
+            || kind != wrapping_add(selector, FIRST_MEMBER_OFFSET)
+        {
+            return false;
+        }
+        let pass = string_at(in doc, in body, get(in doc, in body, i, in "pass"));
+        let offered = string_at(in doc, in body, get(in doc, in body, i, in "mode"));
+        let value = search_mode(in offered.as_slice());
+        if !valid_search_mode(value) || !valid_search_pass(in pass.as_slice()) {
+            return false;
+        }
+        query.modes.push(value);
+        query.shape.extend(in pass.as_slice());
+        if !type_shape(in doc, in body, get(in doc, in body, i, in "ty"), inout query.shape) {
+            return false;
+        }
+        i = token(in doc, i).next;
+    }
+}
+
+fn search_unavailable(inout result: ChunkSeq[u8], in reason: Str, in uri: Slice[u8]) -> u64 {
+    let mut data = ChunkSeq::new[u8]();
+    put(inout data, in "{\"kind\":\"search\",\"reason\":");
+    put_string(inout data, in reason.as_bytes());
+    put(inout data, in ",\"status\":\"analysis_unavailable\",\"uri\":");
+    if uri.len() == 0 {
+        put(inout data, in "null");
+    } else {
+        put_string(inout data, in uri);
+    }
+    data.push(JSON_CLOSE);
+    analysis_unavailable(
+        inout result,
+        in "Signature search is unavailable".as_bytes(),
+        in data.as_slice()
+    )
+}
+
+fn unavailable(inout result: ChunkSeq[u8], in reason: Str) -> u64 {
+    search_unavailable(inout result, in reason, in "".as_bytes())
+}
+
+fn check_snapshot(
+    inout result: ChunkSeq[u8],
+    in uri: Slice[u8],
+    version: i64,
+    in source: Slice[u8]
+) -> u64 {
+    let text = match String::from_utf8(in source) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    let standing = analyze_snapshot(in text.as_str(), inout count, inout fields);
+    if standing == Standing::StRejected {
+        return semantic_unavailable(
+            inout result,
+            in uri,
+            version,
+            in source,
+            count,
+            in fields.as_slice()
+        );
+    }
+    if standing != Standing::StChecked {
+        return Answer::AnsDeclined;
+    }
+    Answer::AnsResult
+}
+
+fn append_document(
+    inout result: ChunkSeq[u8],
+    in query: SignatureQuery,
+    in uri: Slice[u8],
+    in source: Slice[u8],
+    total: u64,
+    inout remaining: u64
+) -> u64 {
+    let base = result.len();
+    if uri.len() > MAX_URI_BYTES {
+        return unavailable(inout result, in "signature search URI limit exceeded");
+    }
+    if total > MAX_SOURCE_BYTES {
+        return unavailable(inout result, in "signature search total source limit exceeded");
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let lowered = lower_source(in text.as_str());
+    if lowered.ast.m_items.len() > MAX_DOCUMENT_ITEMS {
+        return search_unavailable(
+            inout result,
+            in "documentation source/item budget exceeded",
+            in uri
+        );
+    }
+    if search_document_items(in lowered.ast) > MAX_DOCUMENT_ITEMS {
+        return search_unavailable(inout result, in "documentation item budget exceeded", in uri);
+    }
+    put(inout result, in "{\"result\":");
+    if !search_signatures(in lowered.ast, in source, in query, inout result) {
+        return Answer::AnsDeclined;
+    }
+    let hex = source_digest_hex(in source);
+    put(inout result, in ",\"source_blake3\":");
+    put_string(inout result, in hex.as_bytes());
+    put(inout result, in ",\"uri\":");
+    put_string(inout result, in uri);
+    result.push(JSON_CLOSE);
+    let mut encoded = ChunkSeq::new[u8]();
+    let status = pretty(in result.as_slice(), base, result.len(), remaining, inout encoded);
+    if status == PRETTY_TEXT_OVER {
+        return search_unavailable(inout result, in TEXT_OVER, in uri);
+    }
+    if status != PRETTY_OK {
+        return search_unavailable(inout result, in NEWLINE_OVER, in uri);
+    }
+    let cost = wrapping_add(encoded.len(), RESULT_OVERHEAD_BYTES);
+    if cost > remaining {
+        return unavailable(inout result, in "signature search output limit exceeded");
+    }
+    remaining = wrapping_sub(remaining, cost);
+    Answer::AnsResult
+}
+
+fn search_open(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    in query: SignatureQuery,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let selected = get(in doc, in body, params, in "uri");
+    let mut remaining = wrapping_sub(MAX_OUTPUT_BYTES, ENVELOPE_RESERVE_BYTES);
+    put(inout result, in "{\"documents\":[");
+    if selected != NO_TOKEN {
+        if !kind_is(in doc, selected, Kind::String) {
+            return invalid_params(inout result, in "uri must be a string".as_bytes());
+        }
+        let uri = string_at(in doc, in body, selected);
+        let found = find_document(in docs, in uri.as_slice());
+        if !found.ok {
+            return invalid_params(inout result, in "document URI is not open".as_bytes());
+        }
+        let end = wrapping_add(found.text_at, found.text_len);
+        let snapshot = check_snapshot(
+            inout result,
+            in uri.as_slice(),
+            found.version,
+            in docs[found.text_at..end]
+        );
+        if snapshot != Answer::AnsResult {
+            return snapshot;
+        }
+        let answer = append_document(
+            inout result,
+            in query,
+            in uri.as_slice(),
+            in docs[found.text_at..end],
+            found.text_len,
+            inout remaining
+        );
+        if answer != Answer::AnsResult {
+            return answer;
+        }
+    } else {
+        let count = docs.try_read_u64_le(0).unwrap_or(0);
+        // The server collects all checked snapshots before applying any
+        // search limit or extracting the first document's signatures.
+        let mut checking = true;
+        loop {
+            let mut at = WORD_BYTES;
+            let mut total: u64 = 0;
+            for i in 0..count {
+                let uri_len = docs.try_read_u64_le(at).unwrap_or(0);
+                let uri_at = wrapping_add(at, WORD_BYTES);
+                let version_at = wrapping_add(uri_at, uri_len);
+                let version = wrapping_i64(docs.try_read_u64_le(version_at).unwrap_or(0));
+                let size_at = wrapping_add(version_at, WORD_BYTES);
+                let size = docs.try_read_u64_le(size_at).unwrap_or(0);
+                let start = wrapping_add(size_at, WORD_BYTES);
+                at = wrapping_add(start, size);
+                if checking {
+                    let snapshot = check_snapshot(
+                        inout result,
+                        in docs[uri_at..version_at],
+                        version,
+                        in docs[start..at]
+                    );
+                    if snapshot != Answer::AnsResult {
+                        return snapshot;
+                    }
+                    continue;
+                }
+                total = wrapping_add(total, size);
+                if i != 0 {
+                    result.push(JSON_COMMA);
+                }
+                let answer = append_document(
+                    inout result,
+                    in query,
+                    in docs[uri_at..version_at],
+                    in docs[start..at],
+                    total,
+                    inout remaining
+                );
+                if answer != Answer::AnsResult {
+                    return answer;
+                }
+            }
+            if count > MAX_DOCUMENTS {
+                return unavailable(inout result, in "signature search document limit exceeded");
+            }
+            if !checking {
+                break;
+            }
+            checking = false;
+        }
+    }
+    put(inout result, in "],\"proof_status\":\"unverified\",\"scope\":\"open checked buffers\"}");
+    let mut encoded = ChunkSeq::new[u8]();
+    let status = pretty(in result.as_slice(), 0, result.len(), MAX_OUTPUT_BYTES, inout encoded);
+    if status == PRETTY_TEXT_OVER {
+        return unavailable(inout result, in TEXT_OVER);
+    }
+    if status != PRETTY_OK {
+        return unavailable(inout result, in NEWLINE_OVER);
+    }
+    Answer::AnsResult
+}
+
+pub fn search_answer(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let at = get(in doc, in body, params, in "query");
+    let status = validate_query(in doc, in body, at, inout result);
+    if status != Answer::AnsResult {
+        return status;
+    }
+    let mut query = SignatureQuery {
+        result_mode: 0,
+        shape: ChunkSeq::new[u8](),
+        modes: ChunkSeq::new[u8](),
+        ceiling: ChunkSeq::new[u8](),
+        restricted: false
+    };
+    let mut invalid_selector = false;
+    if !read_query(in doc, in body, at, inout query, inout invalid_selector) {
+        return contract_error(in doc, in body, at, inout result);
+    }
+    let row = get(in doc, in body, at, in "effect_ceiling");
+    if kind_is(in doc, get(in doc, in body, row, in "tail"), Kind::String) {
+        return invalid_params(
+            inout result,
+            in "open query effect ceilings are unsupported".as_bytes()
+        );
+    }
+    if invalid_selector {
+        return invalid_params(inout result, in "invalid query field selector".as_bytes());
+    }
+    let answer = search_open(in doc, in body, params, in docs, in query, inout result);
+    if answer == Answer::AnsDeclined {
+        result.truncate(0);
+    }
+    answer
+}
