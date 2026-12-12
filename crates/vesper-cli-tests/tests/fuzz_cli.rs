@@ -72,6 +72,11 @@ impl Math {
 {"op":"target","name":"generic","role":"contract"}
 {"op":"target","name":"tuple","role":"target"}
 {"op":"target","name":"unknown","role":"contract"}
+{"op":"native","name":"missing","tail":"-> i64","args":[]}
+{"op":"native","name":"positive","tail":"-> bool","args":[]}
+{"op":"native","name":"positive","tail":"-> i64","args":[{"carrier":"i64","value":3}]}
+{"op":"native","name":"positive","tail":"-> bool","args":[1]}
+{"op":"native","name":"positive","tail":"-> bool","args":[{"carrier":"str","value":1}]}
 {"op":"check","text":"fn z() {} fn a() {}"}
 {"op":"check","text":"fn bad() -> i64 { false }"}
 {"op":"check","text":"fn broken("}
@@ -94,6 +99,11 @@ impl Math {
 {"error":"contract 'generic' is generic; fuzz a concrete instance"}
 {"error":"target 'tuple' parameter 'pair' has type ; supported: i64, u64, u32, u8, bool"}
 {"error":"contract 'unknown' is not a function of the module"}
+{"compile_error":"2 semantic error(s); first: E0201 unknown name 'missing'"}
+{"compile_error":"1 semantic error(s); first: E0207 'positive' expects 1 arguments, found 0"}
+{"compile_error":"2 semantic error(s); first: E0200 expected i64, found bool"}
+{"error":"fuzz-serve: argument without a carrier"}
+{"error":"fuzz-serve: unknown carrier 'str'"}
 {"functions":["a","z"]}
 {"error":"2 semantic error(s); first: E0200 expected i64, found bool"}
 {"error":"3 syntax error(s); first: E0002 expected RParen, found Eof"}
