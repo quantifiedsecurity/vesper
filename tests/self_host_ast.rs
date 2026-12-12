@@ -1554,6 +1554,29 @@ fn refused_generators_keep_the_inferred_item_type() {
     }
 }
 
+/// A generator method lowers every parameter with a written, owned type that
+/// it cannot copy into its frame into an optional slot, as Rust's flow
+/// lowering does, whatever its passing mode and whether its type is declared. A method cannot wait for the probe
+/// pass, so the Vesper lowering no longer refuses these (fuzz round 1641).
+#[test]
+fn generator_methods_slot_uncopyable_parameters_like_rust() {
+    for source in [
+        "impl b gen fn k self",
+        "impl B { gen fn k(self) { yield 1; } }",
+        "impl B { gen fn k(sink self) { yield 1; } }",
+        "struct B {} impl B { gen fn k(self) { yield 1; } }",
+        "struct B { x: u64 } impl B { gen fn k(self) { yield self.x; } }",
+        "struct B {} impl B { gen fn k(self, b: B) -> u64 { yield 1; } }",
+        // Rust still refuses a parameter without a written type or with a view.
+        "copy struct H { v: i64 } impl H { gen fn one(self, n) -> i64 { yield self.v; } }",
+        "struct Seed {\n    values: ChunkSeq[u64]\n}\nimpl Seed {\n    pub gen fn lengths(sink s",
+        "struct B {} impl B { gen fn k(self, s: Str) -> u64 { yield 1; } }",
+        "struct B {} impl B { gen fn k(self, s: Str) { yield 1; } }",
+    ] {
+        assert_eq!(compare(source), None, "{source}");
+    }
+}
+
 /// A constant's unary `-` or `~` initializer is replaced by its folded
 /// literal only under a signed result type, as Rust's `computed_constant`
 /// does (#6745).
