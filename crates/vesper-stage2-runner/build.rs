@@ -181,6 +181,9 @@ fn flat(t: Ty) -> &'static str {
 }
 
 fn main() {
+    if !cfg!(feature = "vcl-host") {
+        return;
+    }
     println!("cargo:rerun-if-env-changed=VESPER_CRANELIFT_VSYS");
     let vsys = match std::env::var_os("VESPER_CRANELIFT_VSYS") {
         Some(p) => PathBuf::from(p),

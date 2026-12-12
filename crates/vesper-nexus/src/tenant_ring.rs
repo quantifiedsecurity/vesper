@@ -16,17 +16,16 @@
 //! for: presenting another tenant's lease is [`TenantRingError::CrossTenantLease`],
 //! and a lease from another `TenantRings` is a `ForeignLease` ring error.
 //!
-//! The isolation boundary is Wasm memory safety in Wasmtime (bounds-checked
-//! or guard-page-checked linear memory), not hardware Domain-1/MPK
-//! protection, which is not exercised here.
+//! Each engine enforces WebAssembly linear memory bounds independently
+//! for each tenant.
 
 use crate::ring::{
-    FILTER_EXPORT, FilterError, PluginSliceGrant, RingError, SharedPluginRing, SlotLease,
-    TenantUdfMetrics, run_filter,
+    FilterError, PluginSliceGrant, RingError, SharedPluginRing, SlotLease, TenantUdfMetrics,
+    run_filter,
 };
+use crate::ring_engine::{self, Engine, Module, Store, TypedFunc};
 use crate::table::TenantId;
 use std::fmt;
-use wasmtime::{Config, Engine, Instance, Module, Store, Trap, TypedFunc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TenantRingError {
@@ -74,10 +73,7 @@ pub struct TenantRings {
 
 impl TenantRings {
     pub fn new() -> Result<Self, TenantRingError> {
-        let mut c = Config::new();
-        c.consume_fuel(true);
-        let engine = Engine::new(&c)
-            .map_err(|e| TenantRingError::Filter(FilterError::InitFailed(format!("{e:?}"))))?;
+        let engine = ring_engine::engine()?;
         Ok(Self {
             engine,
             tenants: Vec::new(),
@@ -99,21 +95,10 @@ impl TenantRings {
         if self.index(tenant).is_ok() {
             return Err(TenantRingError::DuplicateTenant(tenant));
         }
-        let init = |e: wasmtime::Error| FilterError::InitFailed(format!("{e:?}"));
-        let module = Module::new(&self.engine, module_text_or_binary).map_err(init)?;
+        let module = Module::new(&self.engine, module_text_or_binary).map_err(ring_engine::init)?;
         let mut store = Store::new(&self.engine, ());
         let ring = SharedPluginRing::new(&mut store, slots, slot_bytes)?;
-        store.set_fuel(fuel_per_call).map_err(init)?;
-        let instance =
-            Instance::new(&mut store, &module, &[ring.memory().into()]).map_err(|e| match e
-                .downcast_ref::<Trap>()
-            {
-                Some(Trap::OutOfFuel) => FilterError::InitOutOfFuel,
-                _ => init(e),
-            })?;
-        let filter = instance
-            .get_typed_func::<i32, i32>(&mut store, FILTER_EXPORT)
-            .map_err(init)?;
+        let filter = ring_engine::instantiate(&mut store, &module, ring.memory(), fuel_per_call)?;
         self.tenants.push(TenantRing {
             tenant,
             store,

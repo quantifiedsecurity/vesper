@@ -3,6 +3,8 @@
 //! measured with a counting global allocator, for the shared broker and for
 //! `TenantRings` (one ring per tenant).
 
+#![cfg(any(feature = "ring-host", feature = "component-host"))]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -146,6 +148,35 @@ fn two_tenants_transform_records_in_place() {
 }
 
 #[test]
+fn binary_and_text_filters_transform_the_same_records() {
+    // Add one to the value lane of an in-place (key, value) record.
+    const INCREMENT_WAT: &str = r#"
+        (module (import "nexus" "ring" (memory 1))
+          (func (export "filter") (param $grant i32) (result i32)
+            (local $at i32)
+            (local.set $at (i32.load (local.get $grant)))
+            (v128.store (local.get $at)
+              (i64x2.add (v128.load (local.get $at)) (v128.const i64x2 0 1)))
+            (i32.load offset=4 (local.get $grant))))
+    "#;
+    let binary = wat::parse_str(INCREMENT_WAT).expect("binary filter");
+    let mut broker = StreamFilterBroker::new(2, 4096).unwrap();
+    for (tenant, source) in [(A, INCREMENT_WAT.as_bytes()), (B, binary.as_slice())] {
+        broker.add_tenant(tenant, source, 1_000_000).unwrap();
+        let lease = broker.lease(tenant).unwrap();
+        for value in [0, 99, u64::MAX] {
+            let n = fill(broker.payload_mut(&lease).unwrap(), &[(tenant, value)]);
+            let written = broker.apply(&lease, n, 1, 0).unwrap();
+            assert_eq!(
+                decode(broker.payload(&lease, written).unwrap()),
+                [(tenant, value.wrapping_add(1))]
+            );
+        }
+        broker.release(lease).unwrap();
+    }
+}
+
+#[test]
 fn over_budget_and_contract_violations_are_typed_errors() {
     let mut b = StreamFilterBroker::new(2, 1 << 16).unwrap();
     b.add_tenant(A, FILTER_THRESHOLD_WAT.as_bytes(), 500)
@@ -223,7 +254,7 @@ fn host_steady_state_allocates_nothing() {
         b.release(lease).unwrap();
         first
     };
-    // Warm up (lazy Wasmtime state, first-call paths).
+    // Warm up the engine and first-call paths.
     for i in 0..64 {
         step(&mut b, i);
     }

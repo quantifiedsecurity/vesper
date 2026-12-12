@@ -3,6 +3,8 @@
 //! same hostile filters succeed against the shared broker, which is why the
 //! shared ring is for mutually trusting tenants only.
 
+#![cfg(any(feature = "ring-host", feature = "component-host"))]
+
 use vesper_nexus::ring::{
     FILTER_EVEN_DOUBLE_WAT, FILTER_THRESHOLD_WAT, FilterError, RECORD_BYTES, RingError,
     StreamFilterBroker,

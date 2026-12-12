@@ -2,28 +2,118 @@
 
 load("./lib/process.axl", "capture", "check", "scratch_dir")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
+load("./cranelift-dependencies.axl", "is_cranelift")
 load("./hosted-sequence.axl", "hosted_sequence_env")
 
 _NATIVE_LINK = "vesper-native-link"
 _FIBER_ABI = "vesper-fiber-abi"
+_SIMD = "vesper-simd"
+_RESONANCE = "vesper-resonance"
 _SIMD_PACKAGE = "crates/vesper-simd/modules/native"
 _SIMD_COMPONENT = "simd-native.wasm"
 _STAGE2_GATE = "vesper-stage2-gate"
+_SERIAL = "vesper-stage2-serial"
+_CHROMA_GUEST = "vesper-highlight"
+_CHROMA_HOST = "vesper-highlight-seed"
+_CHROMA_TEST = "wasm_module_matches_native_and_is_measured"
+_CHROMA_RECEIPT = "Chroma Wasmi matched native output for 5 samples and 64 edits"
+_EXAMPLE = "examples/fibonacci.ves"
+_GUEST_OUT = "/out"
 _NATIVE_OBJECT_TEST = "stage2_native_objects"
 _HOSTED_SEQUENCE_TEST = "hosted_sequence_runtime_objects"
 _SIMD_ACCEPTANCE = ["test-simd-x86-64", "test-simd-aarch64"]
 
-def _require_independent_crate(ctx: TaskContext, root: str, package: str):
+def _require_independent_crate(ctx: TaskContext, root: str, package: str, edges = "normal,build"):
     tree = capture(ctx, "cargo", [
-        "tree", "--locked", "-p", package, "--edges", "normal,build", "--prefix", "none",
+        "tree", "--locked", "-p", package, "--target", "all", "--edges", edges, "--prefix", "none",
     ], root)
-    found = {}
-    for line in tree.splitlines():
-        fields = line.split()
-        if fields and (fields[0].startswith("cranelift-") or fields[0] in ["vesper-cranelift-sys", "wasmtime-internal-cranelift"]):
-            found[fields[0]] = True
+    crates = {line.split()[0]: True for line in tree.splitlines() if line.strip()}
+    if package not in crates:
+        ctx.std.process.exit(1, "Cargo did not report a dependency tree for " + package)
+    found = [name for name in crates if is_cranelift(name)]
     if found:
         ctx.std.process.exit(1, "%s depends on %s" % (package, ", ".join(sorted(found))))
+
+def _serial_compiler(ctx, root):
+    stream = capture(ctx, "cargo", [
+        "build", "--locked", "--message-format=json", "-p", _SERIAL, "--bin", _SERIAL,
+    ], root)
+    for line in stream.splitlines():
+        event = json.decode(line)
+        if event["reason"] == "compiler-artifact" and event["target"]["name"] == _SERIAL and event.get("executable"):
+            return event["executable"]
+    fail("Cargo did not return the serial host executable")
+
+def _qualify_serial(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    fetch_seed(ctx, root)
+    aspect = ctx.std.env.current_exe()
+    check(ctx, "cargo", ["test", "--locked", "-p", _SERIAL], root)
+    serial = _serial_compiler(ctx, root)
+    check(ctx, aspect, ["ci", "check-cranelift-artifact", "--", serial], root)
+    serial_env = {"VESPER_STAGE2_SERIAL": serial}
+    bootstrap = ["bootstrap", "stage2", "--"]
+    selected = capture(ctx, aspect, bootstrap + ["which-host"], root, serial_env).strip()
+    if selected != serial:
+        fail("Bootstrap selected the wrong Stage 2 host: " + selected)
+    reference = capture(ctx, aspect, bootstrap + ["which"], root, {"VESPER_ALLOW_UNPINNED_WASMTIME": "0"}).strip()
+    work = scratch_dir(ctx, "vesper-serial-")
+    for name, binary in [("component", reference), ("core", selected)]:
+        path = work + "/" + name
+        ctx.std.fs.create_dir_all(path + "/pkg/src")
+        ctx.std.fs.copy(root + "/" + _EXAMPLE, path + "/pkg/src/main.ves")
+        ctx.std.fs.write(path + "/pkg/Loom.toml", '[package]\nname = "probe"\nversion = "0.1.0"\n')
+        args = [
+            "run", "--dir", root + "::.", "--dir", path + "::" + _GUEST_OUT,
+            "--argv0", "stage2", SEED,
+        ]
+        if name == "core":
+            check(ctx, aspect, bootstrap + ["run", SEED, _GUEST_OUT + "/pkg", path + "/pkg.wasm"], root, serial_env)
+        else:
+            check(ctx, binary, args + [_GUEST_OUT + "/pkg", _GUEST_OUT + "/pkg.wasm", "main"], root)
+        # Invoke each engine directly to compare Stage 2's error diagnostic.
+        # The bootstrap task itself treats .err.txt as a command failure.
+        check(ctx, binary, args + [_GUEST_OUT + "/missing", _GUEST_OUT + "/missing.wasm", "main"], root)
+        if ctx.std.fs.exists(path + "/missing.wasm") or ctx.std.fs.exists(path + "/pkg.wasm.err.txt"):
+            fail("Unexpected seed output under " + name)
+    for output in ["pkg.wasm", "missing.wasm.err.txt"]:
+        expected = work + "/component/" + output
+        actual = work + "/core/" + output
+        if not ctx.std.fs.exists(expected) or not ctx.std.fs.metadata(expected).size:
+            fail("Missing or empty reference output: " + expected)
+        check(ctx, "cmp", [expected, actual], root)
+    return 0
+
+qualify_stage2_serial = task(
+    kind = "qualify-stage2-serial",
+    group = ["ci"],
+    summary = "Compare serial Wasmi seed output and diagnostics to the Wasmtime component",
+    implementation = _qualify_serial,
+)
+
+def _qualify_chroma(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if ctx.std.env.var("VESPER_CHROMA_WASM") != None:
+        fail("Chroma qualification builds the current guest. Unset VESPER_CHROMA_WASM.")
+    _require_independent_crate(ctx, root, _CHROMA_GUEST)
+    # The ordinary developer test can skip when wasm32 std is absent. Only
+    # a completed comparison emits this receipt, so a skipped, ignored or
+    # missing test cannot qualify the host.
+    output = capture(ctx, "cargo", [
+        "test", "--locked", "-p", _CHROMA_HOST, "--test", "highlight_wasm",
+        "--", "--exact", _CHROMA_TEST, "--nocapture",
+    ], root)
+    print(output)
+    if _CHROMA_RECEIPT not in output.splitlines():
+        fail("Chroma did not compare the Wasm module with the native seed. Install wasm32-unknown-unknown.")
+    return 0
+
+qualify_chroma_wasm = task(
+    kind = "qualify-chroma-wasm",
+    group = ["ci"],
+    summary = "Compare the wasm32 Chroma guest on Wasmi with the native seed",
+    implementation = _qualify_chroma,
+)
 
 def _qualify(ctx: TaskContext) -> int:
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
@@ -31,8 +121,11 @@ def _qualify(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     aspect = ctx.std.env.current_exe()
     fetch_seed(ctx, root)
-    for package in [_NATIVE_LINK, _FIBER_ABI]:
+    for package in [_NATIVE_LINK, _FIBER_ABI, _SIMD]:
         _require_independent_crate(ctx, root, package)
+    # Workspace-wide feature unification also enables the compiler's
+    # call-graph adapter. Check this package's own test closure separately.
+    _require_independent_crate(ctx, root, _RESONANCE, edges = "normal,build,dev")
     check(ctx, "cargo", ["test", "--locked", "-p", _NATIVE_LINK], root)
     fixed_point = ["test", "--locked", "-p", _STAGE2_GATE, "--test", "fixed_point"]
     registered = capture(ctx, "cargo", fixed_point + ["--", "--list"], root)

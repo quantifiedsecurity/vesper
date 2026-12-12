@@ -2,7 +2,7 @@
 //!
 //! [`SimPulseScheduler`] implements [`QuantumScheduler`] on a
 //! `vesper_simpulse::Simulator`: each admitted plugin call becomes a SimPulse
-//! task whose payload is the job index, [`NexusEngine::run_scheduled`]
+//! task whose payload is the job index, `NexusEngine::run_scheduled`
 //! asks SimPulse's run queue which task to dispatch for every fuel quantum,
 //! and a preempted guest is handed back with `yield_task` (it stays ready)
 //! while a returned or trapped one leaves with `finish`. SimPulse's seeded,
@@ -17,8 +17,6 @@
 //!
 //! This is SimPulse, the deterministic kernel, not a `PulseWorkerShard`:
 //! nothing here runs on an OS thread pool or harvests io_uring completions.
-//!
-//! [`NexusEngine::run_scheduled`]: crate::host::NexusEngine::run_scheduled
 
 use crate::fuel::QuantumScheduler;
 use crate::table::TenantId;

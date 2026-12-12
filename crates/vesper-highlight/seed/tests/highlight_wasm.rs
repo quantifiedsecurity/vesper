@@ -1,28 +1,33 @@
 //! `vesper-chroma.wasm` (§43.1 item 4): the `vesper-highlight` crate built
 //! for `wasm32-unknown-unknown` as a `cdylib` with a size profile, run under
-//! Wasmtime with no imports, compared record-for-record with the native
+//! Wasmi with no imports, compared record-for-record with the native
 //! build, and measured (stripped size, re-highlight time for a 4 KiB edit).
 //!
 //! The module comes from `VESPER_CHROMA_WASM` if set; otherwise the test
 //! builds it with the Cargo that runs it, when the `wasm32-unknown-unknown`
 //! standard library is installed. Without either (Bazel, or a toolchain
-//! without the target) it reports a skip.
+//! without the target) it reports a skip. CI requires an actual comparison.
 use std::{
     path::{Path, PathBuf},
     process::Command,
     time::Instant,
 };
 use vesper_highlight::{highlight_tier0_tokens, wire};
-use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
+use wasmi::{Engine, Instance, Memory, Module, Store, TypedFunc};
 
 /// The design's size target for the module.
 const TARGET_BYTES: usize = 26 * 1024;
 /// Regression ceiling for the measured module; the size target is not met.
 const CEILING_BYTES: usize = 96 * 1024;
 
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
+const WAL_TXN: &str = include_str!("../../../../tests/fixtures/highlight/wal_txn.ves");
+const ABORT_ACROSS_INOUT: &str =
+    include_str!("../../../../tests/fixtures/highlight/abort_across_inout.ves");
+const EDIT_BUFFER_BYTES: usize = 4 * 1024;
+const EDIT_COUNT: usize = 64;
+const EDIT_STRIDE: usize = 61;
+const TIMING_ROUNDS: u32 = 8;
+const ERR_UTF8: u32 = 2;
 
 fn build_module() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("VESPER_CHROMA_WASM") {
@@ -55,7 +60,7 @@ fn build_module() -> Option<PathBuf> {
         .unwrap_or_else(std::env::temp_dir)
         .join("vesper-chroma-wasm");
     let status = Command::new(cargo)
-        .current_dir(root())
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "rustc",
             "--locked",
@@ -105,14 +110,14 @@ impl Chroma {
         let mut store = Store::new(&engine, ());
         let instance = Instance::new(&mut store, &module, &[]).expect("instantiate");
         let memory = instance
-            .get_memory(&mut store, "memory")
+            .get_memory(&store, "memory")
             .expect("memory export");
-        let alloc = instance.get_typed_func(&mut store, "chroma_alloc").unwrap();
-        let highlight = instance.get_typed_func(&mut store, "highlight").unwrap();
+        let alloc = instance.get_typed_func(&store, "chroma_alloc").unwrap();
+        let highlight = instance.get_typed_func(&store, "highlight").unwrap();
         let output = instance
-            .get_typed_func(&mut store, "chroma_output_ptr")
+            .get_typed_func(&store, "chroma_output_ptr")
             .unwrap();
-        let error = instance.get_typed_func(&mut store, "chroma_error").unwrap();
+        let error = instance.get_typed_func(&store, "chroma_error").unwrap();
         Self {
             store,
             memory,
@@ -142,13 +147,11 @@ impl Chroma {
 }
 
 fn four_kib_source() -> String {
-    let unit =
-        std::fs::read_to_string(root().join("tests/fixtures/highlight/wal_txn.ves")).unwrap();
     let mut src = String::new();
-    while src.len() < 4096 {
-        src.push_str(&unit);
+    while src.len() < EDIT_BUFFER_BYTES {
+        src.push_str(WAL_TXN);
     }
-    let mut cut = 4096;
+    let mut cut = EDIT_BUFFER_BYTES;
     while !src.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -162,7 +165,7 @@ fn wasm_module_matches_native_and_is_measured() {
         return;
     };
     let bytes = std::fs::read(&path).expect("read vesper-chroma.wasm");
-    eprintln!(
+    println!(
         "vesper-chroma.wasm: {} bytes ({:.1} KiB) stripped, opt-level z, LTO, panic=abort; target {} KiB",
         bytes.len(),
         bytes.len() as f64 / 1024.0,
@@ -171,30 +174,30 @@ fn wasm_module_matches_native_and_is_measured() {
     assert!(bytes.len() <= CEILING_BYTES, "{} bytes", bytes.len());
     let mut chroma = Chroma::new(&bytes);
 
-    let mut samples: Vec<String> = ["wal_txn.ves", "abort_across_inout.ves"]
-        .iter()
-        .map(|f| std::fs::read_to_string(root().join("tests/fixtures/highlight").join(f)).unwrap())
-        .collect();
-    samples.push(String::new());
-    samples.push("fn main( -> u64 { let x = \"é🦀".into());
-    samples.push(four_kib_source());
-    for src in &samples {
+    let base = four_kib_source();
+    let samples = [
+        WAL_TXN,
+        ABORT_ACROSS_INOUT,
+        "",
+        "fn main( -> u64 { let x = \"é🦀",
+        &base,
+    ];
+    for src in samples {
         let native = wire::encode(&highlight_tier0_tokens(src).unwrap()).unwrap();
         assert_eq!(chroma.run(src.as_bytes()).unwrap(), native);
     }
     assert_eq!(
         chroma.run(&[0xff, 0xfe]),
-        Err(2),
+        Err(ERR_UTF8),
         "invalid UTF-8 is error 2"
     );
 
     // Re-highlight after a one-byte edit of a 4 KiB buffer (the playground's
     // keystroke path: copy the buffer in, highlight, read the records).
-    let base = four_kib_source();
     let mut edits = vec![];
-    for i in 0..64 {
+    for i in 0..EDIT_COUNT {
         let mut s = base.clone();
-        let mut at = (i * 61) % s.len();
+        let mut at = (i * EDIT_STRIDE) % s.len();
         while !s.is_char_boundary(at) {
             at -= 1;
         }
@@ -202,18 +205,23 @@ fn wasm_module_matches_native_and_is_measured() {
         edits.push(s);
     }
     for e in &edits {
-        chroma.run(e.as_bytes()).unwrap();
+        let native = wire::encode(&highlight_tier0_tokens(e).unwrap()).unwrap();
+        assert_eq!(chroma.run(e.as_bytes()).unwrap(), native);
     }
-    let rounds = 8;
     let start = Instant::now();
-    for _ in 0..rounds {
+    for _ in 0..TIMING_ROUNDS {
         for e in &edits {
             std::hint::black_box(chroma.run(e.as_bytes()).unwrap());
         }
     }
-    let per = start.elapsed() / (rounds * edits.len() as u32);
-    eprintln!(
-        "re-highlight of a {} byte buffer after a 1-byte edit under Wasmtime 50 (Cranelift): {per:?}",
+    let per = start.elapsed() / (TIMING_ROUNDS * edits.len() as u32);
+    println!(
+        "re-highlight of a {} byte buffer after a 1-byte edit under Wasmi: {per:?}",
         base.len()
+    );
+    println!(
+        "Chroma Wasmi matched native output for {} samples and {} edits",
+        samples.len(),
+        edits.len()
     );
 }

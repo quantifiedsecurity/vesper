@@ -11,14 +11,16 @@
 //! memory per thread, `wasi:thread-spawn`, bulk decommit, and a trap protocol
 //! that never leaves thread 0 parked on a dead worker.
 //!
-//! The crate depends on Wasmtime and libc only: it has no `vesper` dependency
-//! and outlives the Rust compiler.
+//! The default `vcl-host` feature links Vesper's Cranelift shim for legacy
+//! builders. Without it, the runner still uses Wasmtime to execute Wasm.
 
 pub mod component;
 pub mod ctl;
+mod engine;
 pub mod shared;
 pub mod sources;
 pub mod threads;
+#[cfg(feature = "vcl-host")]
 pub mod vcl;
 pub mod wasi;
 

@@ -21,15 +21,14 @@
 //!   need one ring each: [`crate::tenant_ring::TenantRings`]. Domain-1
 //!   hardware protection (MPK) is not exercised.
 
+use crate::ring_engine::{
+    self, AsContext, AsContextMut, Memory, Module, Store, StoreContextMut, TypedFunc,
+};
 use crate::table::{LeakAuditor, Obligation, TenantId};
 use std::fmt;
 use vesper_ffi::{
     Declaration, Endian, Field, Integer, Registry, ViewError, WireLayout, WireType, split_wire_mut,
     view_wire,
-};
-use wasmtime::{
-    AsContext, AsContextMut, Config, Engine, Instance, Memory, MemoryType, Module, Store, Trap,
-    TypedFunc,
 };
 
 /// Wasm page size.
@@ -155,10 +154,7 @@ impl SharedPluginRing {
     /// growth), so its base address is stable for the store's lifetime.
     pub fn new<T>(store: &mut Store<T>, slots: u32, slot_bytes: u32) -> Result<Self, RingError> {
         let pages = Self::ring_geometry_pages(slots, slot_bytes)?;
-        let ty =
-            MemoryType::new(pages, Some(pages)).map_err(|e| RingError::Config(format!("{e:?}")))?;
-        let memory =
-            Memory::new(&mut *store, ty).map_err(|e| RingError::Config(format!("{e:?}")))?;
+        let memory = ring_engine::memory(store, pages)?;
         Ok(Self {
             memory,
             slot_bytes,
@@ -258,7 +254,7 @@ impl SharedPluginRing {
     /// The slot's whole payload area, for the producer to fill in place.
     pub fn payload_mut<'a, T: 'static>(
         &self,
-        store: impl Into<wasmtime::StoreContextMut<'a, T>>,
+        store: impl Into<StoreContextMut<'a, T>>,
         lease: &SlotLease,
     ) -> Result<&'a mut [u8], RingError> {
         self.check(lease)?;
@@ -405,9 +401,7 @@ pub struct StreamFilterBroker {
 
 impl StreamFilterBroker {
     pub fn new(slots: u32, slot_bytes: u32) -> Result<Self, FilterError> {
-        let mut c = Config::new();
-        c.consume_fuel(true);
-        let engine = Engine::new(&c).map_err(|e| FilterError::InitFailed(format!("{e:?}")))?;
+        let engine = ring_engine::engine()?;
         let mut store = Store::new(&engine, ());
         let ring = SharedPluginRing::new(&mut store, slots, slot_bytes)?;
         Ok(Self {
@@ -426,19 +420,10 @@ impl StreamFilterBroker {
         module_text_or_binary: &[u8],
         fuel_per_call: u64,
     ) -> Result<(), FilterError> {
-        let init = |e: wasmtime::Error| FilterError::InitFailed(format!("{e:?}"));
-        let module = Module::new(self.store.engine(), module_text_or_binary).map_err(init)?;
-        // A start function runs during instantiation: bound it by the same
-        // per-call budget so a looping start cannot hang the broker.
-        self.store.set_fuel(fuel_per_call).map_err(init)?;
-        let instance = Instance::new(&mut self.store, &module, &[self.ring.memory().into()])
-            .map_err(|e| match e.downcast_ref::<Trap>() {
-                Some(Trap::OutOfFuel) => FilterError::InitOutOfFuel,
-                _ => init(e),
-            })?;
-        let filter = instance
-            .get_typed_func::<i32, i32>(&mut self.store, FILTER_EXPORT)
-            .map_err(init)?;
+        let module =
+            Module::new(self.store.engine(), module_text_or_binary).map_err(ring_engine::init)?;
+        let filter =
+            ring_engine::instantiate(&mut self.store, &module, self.ring.memory(), fuel_per_call)?;
         self.tenants.push(TenantFilter {
             tenant,
             filter,
@@ -566,9 +551,10 @@ pub(crate) fn run_filter(
         }
         Err(e) => {
             metrics.udf_traps += 1;
-            Err(match e.downcast_ref::<Trap>() {
-                Some(Trap::OutOfFuel) => FilterError::OutOfFuel,
-                _ => FilterError::GuestTrapped(format!("{e:?}")),
+            Err(if ring_engine::out_of_fuel(&e) {
+                FilterError::OutOfFuel
+            } else {
+                FilterError::GuestTrapped(format!("{e:?}"))
             })
         }
     }

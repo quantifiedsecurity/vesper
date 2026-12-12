@@ -1,11 +1,13 @@
-"""Run Stage 2 Wasm packages with the pinned Wasmtime CLI."""
+"""Run Stage 2 with the pinned Wasmtime CLI or the explicit serial interpreter."""
 
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
 
 _VERSION = "51.0.1"
 _TARGET = "@wasmtime//:wasmtime"
-_USAGE = "usage: aspect bootstrap stage2 -- <which|precompile|run|core|exe-builder-core|verify|refresh-seed|port-builder-memory> ..."
+_SERIAL_ENV = "VESPER_STAGE2_SERIAL"
+_SERIAL_VERSION = "vesper-stage2-serial 0.1.0"
+_USAGE = "usage: aspect bootstrap stage2 -- <which|which-host|precompile|run|core|exe-builder-core|verify|refresh-seed|port-builder-memory> ..."
 
 _STAGE2_PACKAGE = "packages/vesper-stage2"
 
@@ -55,6 +57,23 @@ def _version(ctx: TaskContext, binary: str, cwd: str) -> str:
     if (len(fields) < 2 or fields[1] != _VERSION) and ctx.std.env.var("VESPER_ALLOW_UNPINNED_WASMTIME") != "1":
         ctx.std.process.exit(1, "Expected wasmtime %s, got: %s (set VESPER_ALLOW_UNPINNED_WASMTIME=1 to override)" % (_VERSION, version))
     return version
+
+def _stage2_host(ctx: TaskContext, root: str, cwd: str, precompiled: bool = False):
+    # 'which' serves commands requiring the full component model. Only the
+    # Stage 2 bootstrap and 'which-host' opt into the serial interpreter.
+    serial = ctx.std.env.var(_SERIAL_ENV)
+    if serial == None:
+        binary = _wasmtime(ctx, root, cwd)
+        return binary, _version(ctx, binary, cwd)
+    if precompiled:
+        ctx.std.process.exit(2, _SERIAL_ENV + " cannot precompile or execute Wasmtime's precompiled artifacts")
+    binary = root_path(cwd, serial)
+    if not _executable(ctx, binary):
+        ctx.std.process.exit(1, _SERIAL_ENV + " must name an executable file: " + binary)
+    version = capture(ctx, binary, ["--version"], cwd).strip()
+    if version != _SERIAL_VERSION:
+        ctx.std.process.exit(1, "Expected %s, got: %s" % (_SERIAL_VERSION, version))
+    return binary, version
 
 def _precompile(ctx: TaskContext, binary: str, cwd: str, source: str, output: str):
     ctx.std.fs.create_dir_all(_parent(root_path(cwd, output)))
@@ -114,15 +133,17 @@ def _stage2(ctx: TaskContext) -> int:
         binary = _wasmtime(ctx, root, cwd)
         _version(ctx, binary, cwd)
         ctx.std.io.stdout.write(binary + "\n")
+    elif mode == "which-host" and not values:
+        binary, _ = _stage2_host(ctx, root, cwd)
+        ctx.std.io.stdout.write(binary + "\n")
     elif mode == "precompile" and len(values) in [1, 2]:
-        binary = _wasmtime(ctx, root, cwd)
-        _version(ctx, binary, cwd)
+        binary, _ = _stage2_host(ctx, root, cwd, precompiled = True)
         output = values[1] if len(values) == 2 else values[0].removesuffix(".wasm") + ".cwasm"
         _precompile(ctx, binary, cwd, values[0], output)
         ctx.std.io.stdout.write(output + "\n")
     elif mode == "run":
         options, values = _parse(ctx, values, mode, "--precompiled", 3, 4)
-        binary = _wasmtime(ctx, root, cwd)
+        binary, _ = _stage2_host(ctx, root, cwd, precompiled = bool(options))
         _run(ctx, binary, root, cwd, values[0], values[1], values[2], (values[3] or "main") if len(values) == 4 else "main", options, syms)
     elif mode == "core" and len(values) in [2, 3]:
         work = root_path(cwd, values[2]) if len(values) == 3 else root + "/target/bootstrap-stage2"
@@ -134,8 +155,8 @@ def _stage2(ctx: TaskContext) -> int:
         options, values = _parse(ctx, values, mode, "--precompile", 1, 2)
         original = values[0]
         work = root_path(cwd, values[1]) if len(values) == 2 else root + "/target/bootstrap-stage2"
-        binary = _wasmtime(ctx, root, cwd)
-        ctx.std.io.stdout.write("== Using %s (%s)\n" % (_version(ctx, binary, cwd), binary))
+        binary, version = _stage2_host(ctx, root, cwd, precompiled = bool(options))
+        ctx.std.io.stdout.write("== Using %s (%s)\n" % (version, binary))
         source = original
         if options:
             source = work + "/stage2.cwasm"
@@ -144,7 +165,7 @@ def _stage2(ctx: TaskContext) -> int:
         _run(ctx, binary, root, cwd, source, "packages/vesper-stage2", stage3, "main", options, syms or "1")
         if not command(ctx, "cmp", ["-s", "--", original, stage3], cwd).status().success:
             ctx.std.process.exit(1, "stage2 fixed-point mismatch: %s differs from %s" % (original, stage3))
-        ctx.std.io.stdout.write("== Stage 2 fixed-point verified under wasmtime: stage2 == stage3 (%d bytes)\n" % ctx.std.fs.metadata(stage3).size)
+        ctx.std.io.stdout.write("== Stage 2 fixed-point verified under %s: stage2 == stage3 (%d bytes)\n" % (version, ctx.std.fs.metadata(stage3).size))
     elif mode == "refresh-seed" and len(values) <= 1:
         _refresh_seed(ctx, root, cwd, root_path(cwd, values[0]) if values else root + "/target/bootstrap-stage2", syms)
     elif mode == "port-builder-memory" and len(values) <= 1:
@@ -165,8 +186,7 @@ _STAGE2_HEAP_PAGES = 262144
 _HEAP_PAGES_ENV = "VESPER_STAGE2_HEAP_PAGES="
 
 def _port_builder_memory(ctx: TaskContext, root: str, cwd: str, work: str, syms: str):
-    binary = _wasmtime(ctx, root, cwd)
-    _version(ctx, binary, cwd)
+    binary, _ = _stage2_host(ctx, root, cwd)
     stage_a = work + "/stage2_a.wasm"
     stage_b = work + "/stage2_b.wasm"
     wide = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
@@ -182,8 +202,7 @@ def _port_builder_memory(ctx: TaskContext, root: str, cwd: str, work: str, syms:
 _EXE_BUILDER_PACKAGE = "packages/vesper-exe-builder"
 
 def _exe_builder_core(ctx: TaskContext, root: str, cwd: str, output: str, work: str, syms: str):
-    binary = _wasmtime(ctx, root, cwd)
-    _version(ctx, binary, cwd)
+    binary, _ = _stage2_host(ctx, root, cwd)
     stage_a = work + "/stage2_a.wasm"
     stage_b = work + "/stage2_b.wasm"
     wide = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
@@ -196,8 +215,7 @@ def _core(ctx: TaskContext, root: str, cwd: str, package: str, output: str, work
     # The seed builds stage A from today's sources, and stage A builds
     # `package` as a bare core module (VESPER_STAGE2_CORE), for hosts without
     # the component model such as the website's tour (#2978).
-    binary = _wasmtime(ctx, root, cwd)
-    _version(ctx, binary, cwd)
+    binary, _ = _stage2_host(ctx, root, cwd)
     stage_a = work + "/stage2_a.wasm"
     _run(ctx, binary, root, cwd, root + "/" + SEED, _STAGE2_PACKAGE, stage_a, "main", [], syms)
     _run(ctx, binary, root, cwd, stage_a, package, output, "main", ["--env", "VESPER_STAGE2_CORE=1"], syms)
@@ -213,8 +231,8 @@ def _refresh_seed(ctx: TaskContext, root: str, cwd: str, work: str, syms: str):
     # wide heap: a compiler's heap is fixed when it is built, so a seed built
     # with the default 4 GiB heap can compile only what fits in 4 GiB (#7082).
     wide = ["--env", _HEAP_PAGES_ENV + str(_STAGE2_HEAP_PAGES)]
-    binary = _wasmtime(ctx, root, cwd)
-    ctx.std.io.stdout.write("== Using %s (%s)\n" % (_version(ctx, binary, cwd), binary))
+    binary, version = _stage2_host(ctx, root, cwd)
+    ctx.std.io.stdout.write("== Using %s (%s)\n" % (version, binary))
     seed = root + "/" + SEED
     stage_a = work + "/stage2_a.wasm"
     _run(ctx, binary, root, cwd, seed, _STAGE2_PACKAGE, stage_a, "main", wide, syms or "1")
@@ -233,7 +251,7 @@ def _refresh_seed(ctx: TaskContext, root: str, cwd: str, work: str, syms: str):
 stage2 = task(
     kind = "stage2",
     group = ["bootstrap"],
-    summary = "Run, precompile, verify, or refresh the seed of Stage 2 using Wasmtime",
+    summary = "Run or verify Stage 2 with Wasmtime or VESPER_STAGE2_SERIAL, or precompile with Wasmtime",
     implementation = _stage2,
     args = {"tool_args": args.trailing_var_args(description = "Stage 2 subcommand and its flags and paths.")},
 )

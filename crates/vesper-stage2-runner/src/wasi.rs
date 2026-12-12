@@ -11,25 +11,24 @@
 //! Layouts follow the canonical ABI of wasi:filesystem@0.2.0 and
 //! wasi:io/streams@0.2.0; `tests/seed_core.rs` checks them against the seed.
 
-use crate::threads::HostState;
+use crate::engine::{Caller, Extern, HostResult, HostState, Linker, host_error, memory_span};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use wasmtime::{Caller, Extern, Linker};
 
-const ENVIRONMENT: &str = "wasi:cli/environment@0.2.0";
-const PREOPENS: &str = "wasi:filesystem/preopens@0.2.0";
-const TYPES: &str = "wasi:filesystem/types@0.2.0";
-const STDOUT: &str = "wasi:cli/stdout@0.2.0";
-const STDERR: &str = "wasi:cli/stderr@0.2.0";
-const STREAMS: &str = "wasi:io/streams@0.2.0";
+pub(crate) const ENVIRONMENT: &str = "wasi:cli/environment@0.2.0";
+pub(crate) const PREOPENS: &str = "wasi:filesystem/preopens@0.2.0";
+pub(crate) const TYPES: &str = "wasi:filesystem/types@0.2.0";
+pub(crate) const STDOUT: &str = "wasi:cli/stdout@0.2.0";
+pub(crate) const STDERR: &str = "wasi:cli/stderr@0.2.0";
+pub(crate) const STREAMS: &str = "wasi:io/streams@0.2.0";
 /// The guest's allocator and memory, as a component's core module exports
 /// them.
-const REALLOC_EXPORT: &str = "cabi_realloc";
-const MEMORY_EXPORT: &str = "memory";
+pub(crate) const REALLOC_EXPORT: &str = "cabi_realloc";
+pub(crate) const MEMORY_EXPORT: &str = "memory";
 
 /// `error-code` of wasi:filesystem@0.2.0 (the cases Stage 2 can see).
 mod code {
@@ -238,68 +237,60 @@ pub(crate) struct Guest {
     len: usize,
 }
 
-pub(crate) fn guest(c: &mut Caller<'_, HostState>) -> wasmtime::Result<Guest> {
+pub(crate) fn guest(c: &mut Caller<'_, HostState>) -> HostResult<Guest> {
     // Looking the export up by name costs a hash per call; the handle is
     // the same for the life of the instance.
-    let cached = c.data().memory.get().cloned();
-    let export = match cached {
-        Some(e) => Some(e),
-        None => {
-            let e = c.get_export(MEMORY_EXPORT);
-            if let Some(found) = e.clone() {
-                let _ = c.data().memory.set(found);
-            }
-            e
-        }
-    };
-    match export {
-        Some(Extern::Memory(m)) => Ok(Guest {
-            ptr: m.data_ptr(&*c),
-            len: m.data_size(&*c),
-        }),
-        Some(Extern::SharedMemory(m)) => {
-            let d = m.data();
-            Ok(Guest {
-                ptr: d.as_ptr() as *mut u8,
-                len: d.len(),
-            })
-        }
-        _ => Err(wasmtime::format_err!("the module exports no `memory`")),
+    if c.data().memory.get().is_none()
+        && let Some(memory) = c.get_export(MEMORY_EXPORT)
+    {
+        let _ = c.data().memory.set(memory);
     }
+    let (ptr, len) = c
+        .data()
+        .memory
+        .get()
+        .and_then(|memory| memory_span(c, memory))
+        .ok_or_else(|| host_error("the module exports no `memory`"))?;
+    Ok(Guest { ptr, len })
 }
 
 impl Guest {
     pub(crate) fn base(&self) -> *mut u8 {
         self.ptr
     }
-    pub(crate) fn slice(&self, at: u32, len: u32) -> wasmtime::Result<&[u8]> {
+    pub(crate) fn slice(&self, at: u32, len: u32) -> HostResult<&[u8]> {
         let end = at as usize + len as usize;
         if end > self.len {
-            wasmtime::bail!("guest pointer {at:#x}+{len:#x} is out of bounds");
+            return Err(host_error(format!(
+                "guest pointer {at:#x}+{len:#x} is out of bounds"
+            )));
         }
         // SAFETY: bounds checked; the guest does not run during a host call
         // on this thread.
-        Ok(unsafe { std::slice::from_raw_parts(self.ptr.add(at as usize), len as usize) })
+        Ok(unsafe { std::slice::from_raw_parts(self.base().add(at as usize), len as usize) })
     }
-    pub(crate) fn put(&self, at: u32, bytes: &[u8]) -> wasmtime::Result<()> {
+    pub(crate) fn put(&self, at: u32, bytes: &[u8]) -> HostResult<()> {
         let end = at as usize + bytes.len();
         if end > self.len {
-            wasmtime::bail!("guest pointer {at:#x}+{:#x} is out of bounds", bytes.len());
+            return Err(host_error(format!(
+                "guest pointer {at:#x}+{:#x} is out of bounds",
+                bytes.len()
+            )));
         }
         // SAFETY: bounds checked.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(at as usize), bytes.len())
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base().add(at as usize), bytes.len())
         };
         Ok(())
     }
-    fn str(&self, at: u32, len: u32) -> wasmtime::Result<String> {
+    fn str(&self, at: u32, len: u32) -> HostResult<String> {
         Ok(String::from_utf8_lossy(self.slice(at, len)?).into_owned())
     }
 }
 
-fn alloc(c: &mut Caller<'_, HostState>, len: u32, align: i32) -> wasmtime::Result<u32> {
+fn alloc(c: &mut Caller<'_, HostState>, len: u32, align: i32) -> HostResult<u32> {
     let Some(Extern::Func(f)) = c.get_export(REALLOC_EXPORT) else {
-        wasmtime::bail!("the module exports no `cabi_realloc`");
+        return Err(host_error("the module exports no `cabi_realloc`"));
     };
     let p = f
         .typed::<(i32, i32, i32, i32), i32>(&*c)?
@@ -308,21 +299,21 @@ fn alloc(c: &mut Caller<'_, HostState>, len: u32, align: i32) -> wasmtime::Resul
 }
 
 /// Allocates a copy of `bytes` in the guest.
-fn alloc_bytes(c: &mut Caller<'_, HostState>, bytes: &[u8]) -> wasmtime::Result<u32> {
+fn alloc_bytes(c: &mut Caller<'_, HostState>, bytes: &[u8]) -> HostResult<u32> {
     let p = alloc(c, bytes.len() as u32, BYTE_ALIGN)?;
     guest(c)?.put(p, bytes)?;
     Ok(p)
 }
 
-fn put_u32(g: &Guest, at: u32, v: u32) -> wasmtime::Result<()> {
+fn put_u32(g: &Guest, at: u32, v: u32) -> HostResult<()> {
     g.put(at, &v.to_le_bytes())
 }
-fn put_u64(g: &Guest, at: u32, v: u64) -> wasmtime::Result<()> {
+fn put_u64(g: &Guest, at: u32, v: u64) -> HostResult<()> {
     g.put(at, &v.to_le_bytes())
 }
 
 /// `result<_, error-code>` at `ret`.
-fn unit_result(c: &mut Caller<'_, HostState>, ret: u32, r: Result<(), u8>) -> wasmtime::Result<()> {
+fn unit_result(c: &mut Caller<'_, HostState>, ret: u32, r: Result<(), u8>) -> HostResult<()> {
     let g = guest(c)?;
     match r {
         Ok(()) => g.put(ret, &[RESULT_OK]),
@@ -331,11 +322,7 @@ fn unit_result(c: &mut Caller<'_, HostState>, ret: u32, r: Result<(), u8>) -> wa
 }
 
 /// `result<u32 handle, error-code>` at `ret`.
-fn handle_result(
-    c: &mut Caller<'_, HostState>,
-    ret: u32,
-    r: Result<u32, u8>,
-) -> wasmtime::Result<()> {
+fn handle_result(c: &mut Caller<'_, HostState>, ret: u32, r: Result<u32, u8>) -> HostResult<()> {
     let g = guest(c)?;
     match r {
         Ok(h) => {
@@ -349,7 +336,7 @@ fn handle_result(
     }
 }
 
-fn datetime(g: &Guest, at: u32, t: std::io::Result<SystemTime>) -> wasmtime::Result<()> {
+fn datetime(g: &Guest, at: u32, t: std::io::Result<SystemTime>) -> HostResult<()> {
     match t.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()) {
         Some(d) => {
             g.put(at, &[1])?;
@@ -364,7 +351,7 @@ fn stat_result(
     c: &mut Caller<'_, HostState>,
     ret: u32,
     r: std::io::Result<std::fs::Metadata>,
-) -> wasmtime::Result<()> {
+) -> HostResult<()> {
     let g = guest(c)?;
     match r {
         Ok(m) => {
@@ -390,7 +377,7 @@ macro_rules! host {
 }
 
 /// Defines every import a Stage 2 core module has.
-pub fn add_to_linker(l: &mut Linker<HostState>) -> wasmtime::Result<()> {
+pub fn add_to_linker(l: &mut Linker<HostState>) -> HostResult<()> {
     l.func_wrap(
         ENVIRONMENT,
         "get-arguments",
@@ -733,7 +720,7 @@ enum PathOp {
     Unlink,
 }
 
-fn stat_err(c: &mut Caller<'_, HostState>, ret: u32, e: u8) -> wasmtime::Result<()> {
+fn stat_err(c: &mut Caller<'_, HostState>, ret: u32, e: u8) -> HostResult<()> {
     let g = guest(c)?;
     g.put(ret, &[RESULT_ERR])?;
     g.put(ret + PAYLOAD_64, &[e])
@@ -785,7 +772,7 @@ fn write_strings(
     ret: u32,
     items: Vec<Vec<&str>>,
     fields: u32,
-) -> wasmtime::Result<()> {
+) -> HostResult<()> {
     let elem = if fields == 1 {
         STRING_BYTES
     } else {

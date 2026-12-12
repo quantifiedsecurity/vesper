@@ -1,0 +1,460 @@
+"""Track remaining Cargo edges and audit the shipped compiler for #3607."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "root_path")
+
+_SHIM = "vesper-cranelift-sys"
+_COMPONENT = "vesper-cranelift-component"
+_RUNNER = "vesper-stage2-runner"
+_SERIAL = "vesper-stage2-serial"
+_NEXUS = "vesper-nexus"
+_CHROMA = "vesper-highlight-seed"
+_WASMTIME_BACKEND = "wasmtime-internal-cranelift"
+_DEV = "dev"
+_FEATURE_SETS = {"default": [], "all": ["--all-features"]}
+_CARGO_METADATA = ["metadata", "--locked", "--format-version=1"]
+_ROOT_LOCK = "Cargo.lock"
+_MANIFEST = "Cargo.toml"
+_AUXILIARY_LOCKS = [
+    "crates/vesper-forge-runner/fixtures/guest/Cargo.lock",
+    "crates/vesper-loom-sandbox/fixtures/guest/Cargo.lock",
+    "crates/vesper-loom-sandbox/fixtures/quotation/guest/Cargo.lock",
+    "crates/vesper-prism-h3/interop/Cargo.lock",
+    "tools/logos42/Cargo.lock",
+]
+_SHIPPED_COMPILER = "//:vesper_shipped_compiler"
+_PURE_PROVIDER = "//packages/vesper-cranelift-native:"
+_VCL_PREFIX = "vcl_"
+_PURE_PROVIDER_SYMBOL = "vesper_cranelift_native"
+_VESPER_FUNCTION = "vesper_function_"
+_PROVIDER_MODULE = "vesper__cranelift_2native__"
+_VCL_LOWERING = ["__vcl_1host__", "__vcl_1decls__", "__vcl__"]
+_CRANELIFT_SYMBOL = "cranelift"
+_ELF_ENTRY = "_start"
+
+# Delete each entry with the edge it describes. Exact equality catches stale
+# entries too, so a dependency removed today cannot silently return tomorrow.
+# Include paths through ordinary libraries as well as the shim and Wasmtime.
+_NATIVE = ["cranelift-codegen", "cranelift-frontend", "cranelift-module", "cranelift-native", "cranelift-object"]
+_VERIFIER = ["cranelift-codegen", "dev:cranelift-frontend"]
+_WASM = ["wasmtime", "wasmtime-wasi"]
+_WASM_TEST = ["dev:" + name for name in _WASM]
+
+# A new transitive release of the backend can hide behind an unchanged
+# first hop. Pin the actual resolved packages independently of the edges.
+_NATIVE_VERSION = "0.125.4"
+_WASMTIME_CODEGEN_VERSION = "0.138.1"
+_BOTH = [_NATIVE_VERSION, _WASMTIME_CODEGEN_VERSION]
+_REMAINING_PACKAGES = {
+    "cranelift-assembler-x64": _BOTH,
+    "cranelift-assembler-x64-meta": _BOTH,
+    "cranelift-bforest": _BOTH,
+    "cranelift-bitset": _BOTH,
+    "cranelift-codegen": _BOTH,
+    "cranelift-codegen-meta": _BOTH,
+    "cranelift-codegen-shared": _BOTH,
+    "cranelift-control": _BOTH,
+    "cranelift-entity": _BOTH,
+    "cranelift-frontend": _BOTH,
+    "cranelift-isle": _BOTH,
+    "cranelift-module": [_NATIVE_VERSION],
+    "cranelift-native": _BOTH,
+    "cranelift-object": [_NATIVE_VERSION],
+    "cranelift-srcgen": _BOTH,
+    _WASMTIME_BACKEND: ["51.0.1"],
+    _SHIM: ["0.1.0"],
+    _COMPONENT: ["0.1.0"],
+}
+_REMAINING = {
+    "native-pulse-experiment": ["vesper-fiber-codegen"],
+    "vesper": _NATIVE + _WASM_TEST + [
+        "dev:vesper-nexus", _SHIM, "vesper-forge-seed", "vesper-kinetic-seed",
+        "vesper-native-machine", "vesper-resonance-seed", "vesper-silicon-seed",
+        "vesper-test", "vesper-vault-seed",
+    ],
+    "vesper-aegis": ["vesper-vault"],
+    "vesper-chrono": ["dev:vesper-fiber-codegen"],
+    "vesper-codegen-swap-test": ["vesper", _SHIM],
+    _COMPONENT: [_SHIM],
+    _SHIM: _NATIVE + _WASM_TEST,
+    "vesper-fiber-abi": ["dev:vesper-fiber-codegen"],
+    "vesper-fiber-codegen": _NATIVE + [_SHIM],
+    "vesper-forge": ["dev:vesper-forge-seed", "vesper-loom-sandbox"],
+    "vesper-forge-runner": ["vesper-forge", "vesper-loom-sandbox"],
+    "vesper-forge-seed": ["vesper-loom-sandbox-seed"],
+    "vesper-gpu-compute": ["vesper-kinetic"],
+    # Main gained the Slang guest in #7407. It needs Wasm exceptions
+    # (exnref), which the serial Wasmi host cannot execute.
+    "vesper-ignis-shader": ["vesper-loom-sandbox"],
+    "vesper-ignis-vulkan": ["vesper-ignis-shader"],
+    "vesper-kinetic": _VERIFIER + ["dev:vesper-kinetic-seed"],
+    "vesper-kinetic-gpu": ["vesper-gpu-compute", "vesper-kinetic"],
+    "vesper-kinetic-seed": _VERIFIER,
+    "vesper-loom-build": ["vesper-loom-sandbox"],
+    "vesper-loom-sandbox": _WASM,
+    "vesper-loom-sandbox-seed": _WASM,
+    "vesper-native-encoder-tests": ["dev:" + name for name in _NATIVE + [_SHIM, "vesper-native-machine"]],
+    "vesper-native-machine": ["cranelift-codegen", "cranelift-module"],
+    _NEXUS: ["wasmtime"],
+    "vesper-resonance": ["dev:vesper-resonance-seed"],
+    "vesper-resonance-seed": _VERIFIER,
+    "vesper-silicon": _VERIFIER + ["dev:vesper-silicon-seed"],
+    "vesper-silicon-seed": _VERIFIER,
+    "vesper-stage2-gate": _WASM_TEST,
+    _RUNNER: ["dev:wasmtime-wasi", _SHIM, "wasmtime"],
+    "vesper-test": ["vesper-vault-seed"],
+    "vesper-vault": _VERIFIER + ["dev:vesper-vault-seed"],
+    "vesper-vault-seed": _VERIFIER,
+}
+
+# Cargo cannot see the prebuilt Wasmtime CLI, the component composition,
+# or the static archive in the Stage 2 build. Track the workspace targets
+# that use them in the shipped Linux configuration. The pure Vesper API
+# does not count as a host dependency, but its .vsys file still does.
+_SHIPPED_HOSTS = (
+    "let closure = deps(%s) in " % VESPER +
+    'let api = filter("^@*//packages/vesper-cranelift(-native)?:", $closure) in ' +
+    'let banned = (filter("cranelift|//:wasmtime$", $closure) except $api) + ' +
+    'filter(":cranelift[.]vsys$", $closure) in ' +
+    'filter("^@*//", rdeps($closure, $banned, 1)) except $banned'
+)
+_REMAINING_HOSTS = [
+    "//:exe_builder",
+    "//:port_builder",
+    "//:shipped_receipt_unix",
+    "//:shipped_stage2_receipt_unix",
+    "//:stage2_compiler",
+    "//:vesper_shipped_stage2",
+    "//packages/vesper-cranelift:package",
+    "//tools/bazel:stage2_port_tools",
+]
+
+def is_cranelift(name):
+    return "cranelift" in name.replace("_", "-").split("-")
+
+def _cargo_packages(packages):
+    found = {}
+    for package in packages:
+        if is_cranelift(package["name"]):
+            found.setdefault(package["name"], []).append(package["version"])
+    return found
+
+def _cargo_edges(metadata):
+    # Cargo's package IDs distinguish versions and resolve renamed dependencies.
+    # Traverse *into* a member's dev dependencies, never through another
+    # package's dev dependencies. E.g. the fiber runtime's tests link codegen
+    # but that does not make every user of the runtime depend on it.
+    members = metadata["workspace_members"]
+    names = {p["id"]: p["name"] for p in metadata["packages"]}
+    nodes = {n["id"]: n["deps"] for n in metadata["resolve"]["nodes"]}
+    if not members or not nodes or any([member not in nodes for member in members]):
+        fail("Cargo metadata did not resolve the whole workspace")
+    parents = {}
+    for parent, deps in nodes.items():
+        for dep in deps:
+            if dep["pkg"] not in nodes or not dep["dep_kinds"]:
+                fail("Incomplete dependency resolution for " + parent)
+            if any([kind["kind"] != _DEV for kind in dep["dep_kinds"]]):
+                parents.setdefault(dep["pkg"], []).append(parent)
+    affected = {id: True for id in nodes if is_cranelift(names[id])}
+    frontier = list(affected)
+    for _ in range(len(nodes)):
+        following = []
+        for child in frontier:
+            for parent in parents.get(child, []):
+                if parent not in affected:
+                    affected[parent] = True
+                    following.append(parent)
+        if not following:
+            break
+        frontier = following
+    edges = {}
+    for id in members:
+        by_name = {}
+        for dep in nodes[id]:
+            child = dep["pkg"]
+            if child in affected:
+                for kind in dep["dep_kinds"]:
+                    key = names[child]
+                    if kind["kind"]:
+                        key = kind["kind"] + ":" + key
+                    by_name[key] = True
+        if by_name:
+            edges[names[id]] = sorted(by_name)
+    return edges
+
+def _difference(actual, expected, baseline = "_REMAINING"):
+    errors = []
+    for name in sorted(dict(expected, **actual)):
+        for dep in actual.get(name, []):
+            if dep not in expected.get(name, []):
+                errors.append("new path to Cranelift: %s -> %s" % (name, dep))
+        for dep in expected.get(name, []):
+            if dep not in actual.get(name, []):
+                errors.append("remove retired path from %s: %s -> %s" % (baseline, name, dep))
+    return errors
+
+def _lock_errors(lock, allowed):
+    packages = lock.get("package", [])
+    if not packages or any([not pkg.get("name") or not pkg.get("version") for pkg in packages]):
+        return ["empty or incomplete Cargo package list"]
+    found = _cargo_packages(packages)
+    errors = _difference(found, allowed, "_REMAINING_PACKAGES")
+    for name, versions in found.items():
+        if len(versions) != len({version: True for version in versions}):
+            errors.append("multiple sources for the same Cranelift package: " + name)
+    return errors
+
+def _check_lockfiles(ctx, root, allowed):
+    # Cargo metadata stops at workspace boundaries. The fixture guests have
+    # independent resolutions, and the Logos workspace is assembled only
+    # during setup. Read their actual TOML locks, including inactive edges.
+    paths = capture(ctx, "git", [
+        "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+        _ROOT_LOCK, "*/" + _ROOT_LOCK, _MANIFEST, "*/" + _MANIFEST,
+    ], root).split("\x00")
+    locks = sorted({path: True for path in paths if path.endswith(_ROOT_LOCK)})
+    for path in [_ROOT_LOCK] + _AUXILIARY_LOCKS:
+        if path not in locks:
+            fail("Missing Cargo dependency audit input: " + path)
+    # Discover new workspaces even if they have never been built on CI.
+    # Read TOML only. This pulls no interop or fixture dependencies into
+    # the main build and accounts for virtual and package workspaces.
+    manifests = sorted({path: True for path in paths if path.endswith(_MANIFEST)})
+    if _MANIFEST not in manifests:
+        fail("Missing Cargo workspace manifest")
+    workspaces = capture(ctx, "yq", [
+        "eval", "--input-format", "toml", "--output-format", "yaml", "--no-doc",
+        'select(has("workspace")) | filename',
+    ] + manifests, root).splitlines()
+    if _MANIFEST not in workspaces:
+        fail("Could not identify the Cargo workspace")
+    for manifest in workspaces:
+        lock_path = manifest[:-len(_MANIFEST)] + _ROOT_LOCK
+        if lock_path not in locks:
+            fail("Missing independent Cargo workspace lockfile: " + lock_path)
+    for path in locks:
+        lock = json.decode(capture(ctx, "yq", [
+            "eval", "--input-format", "toml", "--output-format", "json", root + "/" + path,
+        ], root))
+        errors = _lock_errors(lock, allowed if path == _ROOT_LOCK else {})
+        if errors:
+            ctx.std.process.exit(1, "%s\n%s" % (path, "\n".join(errors)))
+    print("Audited %d Cargo lockfiles, with exceptions confined to the root workspace" % len(locks))
+
+def _bazel_labels(output):
+    # cquery includes an opaque configuration hash after the label.
+    return sorted({line.split()[0].lstrip("@"): True for line in output.splitlines() if line.strip()})
+
+def _bazel_paths(output):
+    labels = _bazel_labels(output)
+    if VESPER not in labels:
+        return ["Bazel dependency graph did not include " + VESPER]
+    return [label for label in labels if (
+        ("cranelift" in label and not label.startswith(_PURE_PROVIDER)) or
+        label.endswith("//:wasmtime")
+    )]
+
+def _cquery(ctx: TaskContext, query: str, startup = []):
+    bazel = ctx.std.env.var("BAZEL") or "bazel"
+    flags = (ctx.std.env.var("BAZEL_FLAGS") or "").split()
+    return capture(ctx, bazel, startup + ["cquery"] + flags + ["--output=label", query], ctx.std.env.aspect_root_dir())
+
+def _check_hosts(ctx: TaskContext) -> int:
+    if not _REMAINING_HOSTS:
+        paths = _bazel_paths(_cquery(ctx, "deps(%s)" % VESPER, ctx.args.tool_args))
+        if paths:
+            ctx.std.process.exit(1, "Bazel dependency audit failed:\n" + "\n".join(paths))
+        return 0
+    hosts = _bazel_labels(_cquery(ctx, _SHIPPED_HOSTS, ctx.args.tool_args))
+    errors = _difference({VESPER: hosts}, {VESPER: _REMAINING_HOSTS}, "_REMAINING_HOSTS")
+    if errors:
+        ctx.std.process.exit(1, "Bazel dependency audit failed:\n" + "\n".join(errors))
+    print("Bazel: %d targets still consume Cranelift in the shipped build" % len(hosts))
+    return 0
+
+def _has_backend_symbol(symbol):
+    # A native Vesper name starts with a function ordinal. The provider's
+    # package can also occur in a type argument of a generic function.
+    if symbol.startswith(_VESPER_FUNCTION):
+        ordinal, sep, name = symbol[len(_VESPER_FUNCTION):].partition("_")
+        if sep and ordinal and ordinal.isdigit():
+            symbol = name.replace(_PROVIDER_MODULE, "")
+    return symbol.startswith(_VCL_PREFIX) or "wasmtime" in symbol.lower() or (
+        symbol != _PURE_PROVIDER_SYMBOL and _CRANELIFT_SYMBOL in symbol.lower()
+    )
+
+def _symbol_errors(output):
+    symbols = output.splitlines()
+    if _ELF_ENTRY not in symbols:
+        return ["cannot verify a stripped or missing Linux entry point"]
+    return [symbol for symbol in symbols if (
+        _has_backend_symbol(symbol) or any([part in symbol for part in _VCL_LOWERING])
+    )]
+
+def _audit_compiler(ctx: TaskContext, compiler: str) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    symbols = capture(ctx, "nm", ["--format=just-symbols", compiler], root)
+    errors = _symbol_errors(symbols)
+    if errors:
+        ctx.std.process.exit(1, "Compiler symbol audit failed: " + errors[0])
+    dynamic = capture(ctx, "readelf", ["--dynamic", compiler], root)
+    if not dynamic.strip() or "cranelift" in dynamic.lower() or "libwasmtime" in dynamic.lower():
+        ctx.std.process.exit(1, "Compiler dynamic dependency audit failed:\n" + dynamic)
+    return 0
+
+def _check_artifact(ctx: TaskContext) -> int:
+    if len(ctx.args.tool_args) != 1:
+        fail("Pass one unstripped Linux executable after --")
+    return _audit_compiler(ctx, root_path(ctx.std.env.current_dir(), ctx.args.tool_args[0]))
+
+def _retired(ctx: TaskContext) -> int:
+    # No exceptions in this check. Run the inexpensive whole-workspace check
+    # before fetching toolchains or building the compiler.
+    root = ctx.std.env.aspect_root_dir()
+    data = json.decode(capture(ctx, "cargo", _CARGO_METADATA + _FEATURE_SETS["all"], root))
+    edges = _cargo_edges(data)
+    forbidden = sorted(_cargo_packages(data["packages"]))
+    if forbidden:
+        ctx.std.process.exit(1, "Cranelift remains in Cargo (%d workspace packages affected): %s" % (
+            len(edges), ", ".join(forbidden),
+        ))
+    _check_lockfiles(ctx, root, {})
+    paths = _bazel_paths(_cquery(ctx, "deps(%s)" % VESPER))
+    if paths:
+        ctx.std.process.exit(1, "Bazel dependency audit failed:\n" + "\n".join(paths))
+    return _audit_compiler(ctx, executable(ctx, root, _SHIPPED_COMPILER))
+
+def _check(ctx: TaskContext) -> int:
+    if not _REMAINING:
+        return _retired(ctx)
+    root = ctx.std.env.aspect_root_dir()
+    _check_lockfiles(ctx, root, _REMAINING_PACKAGES)
+    for mode, opts in _FEATURE_SETS.items():
+        data = json.decode(capture(ctx, "cargo", _CARGO_METADATA + opts, root))
+        edges = _cargo_edges(data)
+        errors = _difference(edges, _REMAINING)
+        errors.extend(_difference(_cargo_packages(data["packages"]), _REMAINING_PACKAGES, "_REMAINING_PACKAGES"))
+        if errors:
+            ctx.std.process.exit(1, "Cargo (%s features)\n%s" % (mode, "\n".join(errors)))
+        print("Cargo (%s features): %d workspace packages still reach Cranelift" % (mode, len(edges)))
+    # Workspace feature unification above intentionally includes the reference
+    # host. Check the actual no-default runner graph in isolation as well.
+    tree = capture(ctx, "cargo", [
+        "tree", "--locked", "-p", _RUNNER, "--no-default-features",
+        "--target", "all", "--edges", "normal,build,dev", "--prefix", "none",
+    ], root)
+    crates = [line.split()[0] for line in tree.splitlines() if line.strip()]
+    if _RUNNER not in crates or _SHIM in crates or _COMPONENT in crates:
+        ctx.std.process.exit(1, "Expected the Stage 2 runner without Vesper's Cranelift shim")
+    for package, features in [
+        (_SERIAL, ["--all-features"]),
+        (_NEXUS, ["--no-default-features", "--features", "ring-host"]),
+        (_CHROMA, ["--all-features"]),
+    ]:
+        tree = capture(ctx, "cargo", [
+            "tree", "--locked", "-p", package,
+        ] + features + [
+            "--target", "all", "--edges", "normal,build,dev", "--prefix", "none",
+        ], root)
+        crates = [line.split()[0] for line in tree.splitlines() if line.strip()]
+        if package not in crates or "wasmi" not in crates or any([is_cranelift(name) or name == "wasmtime" for name in crates]):
+            ctx.std.process.exit(1, "Expected a Wasmi-only %s %s build, including tests:\n%s" % (package, " ".join(features), tree))
+    return 0
+
+check_cranelift_dependencies = task(
+    kind = "check-cranelift-dependencies",
+    group = ["ci"],
+    summary = "Reject new workspace paths to Cranelift, including transitive and test dependencies",
+    implementation = _check,
+)
+
+check_cranelift_bazel = task(
+    kind = "check-cranelift-bazel",
+    group = ["ci"],
+    summary = "Reject new Cranelift consumers in the shipped Linux Bazel graph",
+    implementation = _check_hosts,
+    args = {"tool_args": args.trailing_var_args(description = "Optional Bazel startup flags.")},
+)
+
+check_cranelift_artifact = task(
+    kind = "check-cranelift-artifact",
+    group = ["ci"],
+    summary = "Reject Cranelift symbols and dynamic dependencies in an unstripped Linux executable",
+    implementation = _check_artifact,
+    args = {"tool_args": args.trailing_var_args(description = "Path to the executable to inspect.")},
+)
+
+check_cranelift_retirement = task(
+    kind = "check-cranelift-retirement",
+    group = ["ci"],
+    summary = "Require zero Cranelift dependencies in Cargo, Bazel and the shipped Linux compiler",
+    implementation = _retired,
+)
+
+def _test(ctx: TaskContext) -> int:
+    # The test-only edge must not leak into the application, but the optional
+    # build dependency of the application must reach the renamed backend.
+    def edge(id, kind = None):
+        return {"pkg": id, "dep_kinds": [{"kind": kind}]}
+
+    graph = {
+        "app": [edge("helper"), edge("build", "build")],
+        "helper": [edge("indirect", _DEV)],
+        "build": [edge("indirect")],
+        "indirect": [edge("alias")],
+        "alias": [],
+    }
+    metadata = {
+        "workspace_members": ["app", "helper"],
+        "packages": [{"id": id, "name": "cranelift-codegen" if id == "alias" else id} for id in graph],
+        "resolve": {"nodes": [{"id": id, "deps": deps} for id, deps in graph.items()]},
+    }
+    found = _cargo_edges(metadata)
+    if found != {"app": ["build:build"], "helper": ["dev:indirect"]}:
+        fail("Unexpected Cranelift paths: %r" % found)
+    if not _difference(found, {}) or not _difference({}, found) or _difference(found, found):
+        fail("Both new dependencies and stale exceptions must fail")
+    if not all([is_cranelift(name) for name in [_COMPONENT, _SHIM, _WASMTIME_BACKEND, "cranelift-isle"]]):
+        fail("Missing Cranelift dependency")
+    guest = {"name": "guest", "version": "0.1.0"}
+    backend = {"name": _WASMTIME_BACKEND, "version": "51.0.1"}
+    lock = {"package": [guest, backend]}
+    allowed = {_WASMTIME_BACKEND: [backend["version"]]}
+    if _lock_errors({"package": [guest]}, {}) or _lock_errors(lock, allowed):
+        fail("Rejected a clean auxiliary lock or the known root backend")
+    if not _lock_errors({}, {}) or not _lock_errors(lock, {}):
+        fail("Accepted an empty lock or a backend in an independent Cargo workspace")
+    if not _lock_errors({"package": [backend, backend]}, allowed):
+        fail("Accepted a second source of an existing backend version")
+    graph_root = "@@" + VESPER + " (cfg)\n"
+    if _bazel_paths(graph_root + "@@//packages/vesper-cranelift-native:package (cfg)"):
+        fail("The pure Vesper provider is allowed")
+    if not _bazel_paths("") or not _bazel_paths("@@//unrelated:target (cfg)"):
+        fail("Accepted a missing Bazel root")
+    for output in ["@@cargo+cranelift-codegen//:lib", "@wasmtime//:wasmtime", "//crates/vesper-cranelift-sys:lib"]:
+        if not _bazel_paths(graph_root + output):
+            fail("Accepted unqualified Bazel closure: " + output)
+    for output in ["", "main", "_start\nvcl_module_new", "_start\n_ZN17cranelift_codegen5buildE", "_start\ncranelift_bitset"]:
+        if not _symbol_errors(output):
+            fail("Accepted unqualified compiler symbols: " + output)
+    if _symbol_errors("_start\nmain\nvesper_cranelift_native"):
+        fail("Unexpected compiler symbol rejection")
+    provider = "vesper_function_42_vesper__cranelift_2native__machine_1ops__complement"
+    generic = "vesper_function_9_vesper_2std__core__unwrap_1or___Named__vesper__cranelift_2native__func__AbiParam"
+    if _symbol_errors("_start\n" + provider + "\n" + generic):
+        fail("Rejected machine code generated from the Vesper provider")
+    for symbol in [provider + "__cranelift_codegen", "vesper_function_x_vesper__cranelift_2native__f", "wasmtime_runtime", "vesper_cranelift_native_sys"]:
+        if not _symbol_errors("_start\n" + symbol):
+            fail("Accepted backend symbol " + symbol)
+    for part in _VCL_LOWERING:
+        if not _symbol_errors("_start\nvesper_function_1_vesper__wit_2component" + part + "vcl_1lowers"):
+            fail("Accepted retired component lowering in an SH7 artifact")
+    return 0
+
+test_cranelift_dependencies = task(
+    kind = "cranelift-dependencies",
+    group = ["ci", "tests"],
+    summary = "Test the Cranelift dependency audit",
+    implementation = _test,
+)

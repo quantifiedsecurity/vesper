@@ -21,10 +21,14 @@ core module (`VESPER_STAGE2_CORE=1`) and runs it itself.
 With `VESPER_STAGE2_RUNNER_FULL=1` it builds `@vesper/stage2` itself both
 ways: identical.
 
-The seed does not import `vesper:cranelift/vcl`. The port and exe builders do:
-they are composed with the Cranelift component today. Serving those imports
-natively (the frozen-ISA path of `vesper-cranelift-sys`) is not in this crate
-yet.
+The seed can run without Vesper's native code generator. Build the runner
+with `cargo build --locked -p vesper-stage2-runner --no-default-features`
+to omit the `vesper-cranelift-sys` dependency and reject any builder that
+still imports `vesper:cranelift/vcl`. The default `vcl-host` feature serves
+these imports for the reference port and executable builders. Both builds
+still use Wasmtime's own Cranelift backend to execute Wasm. The separate
+[`vesper-stage2-serial`](../vesper-stage2-serial/) interpreter runs the seed
+and serial builders without either Cranelift dependency.
 
 ## Threads
 

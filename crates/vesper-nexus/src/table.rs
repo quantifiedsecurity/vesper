@@ -34,6 +34,7 @@ pub type TenantId = u64;
 const FIRST_GENERATION: u32 = 1;
 /// A generation no slot ever carries (slots start at [`FIRST_GENERATION`]),
 /// for handles that name no issued slot.
+#[cfg(feature = "component-host")]
 pub(crate) const UNISSUED_GENERATION: u32 = 0;
 /// Bit offset of the generation in a handle's 64-bit guest integer form.
 const GENERATION_SHIFT: u32 = u32::BITS;
@@ -158,6 +159,7 @@ impl Obligation {
             armed: true,
         }
     }
+    #[cfg(any(feature = "ring-host", feature = "component-host"))]
     pub(crate) fn same_auditor(&self, auditor: &LeakAuditor) -> bool {
         self.auditor.same(auditor)
     }

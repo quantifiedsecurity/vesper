@@ -33,6 +33,36 @@ const SCRATCH: u32 = 2;
 const THREAD_SPAWN: u32 = 0;
 const DECOMMIT: u32 = 1;
 
+/// A builder must fail to link even an unused VCL import in a shim-free run.
+#[test]
+fn only_the_reference_host_resolves_vcl_imports() {
+    const VCL: &str = "vesper:cranelift/vcl@0.1.0";
+    const NEW_DATA: &str = "vcl-data-new";
+    let mut types = TypeSection::new();
+    types.ty().function([], [ValType::I64]);
+    let mut imports = ImportSection::new();
+    imports.import(VCL, NEW_DATA, EntityType::Function(0));
+    let mut funcs = FunctionSection::new();
+    funcs.function(0);
+    let mut exports = ExportSection::new();
+    exports.export("run", ExportKind::Func, 1);
+    let mut code = CodeSection::new();
+    let mut entry = Function::new([]);
+    entry.instruction(&Instruction::I64Const(0));
+    entry.instruction(&Instruction::End);
+    code.function(&entry);
+    let mut module = Module::new();
+    module.section(&types).section(&imports).section(&funcs);
+    module.section(&exports).section(&code);
+    let result = run_with_timeout(module.finish(), options());
+    if cfg!(feature = "vcl-host") {
+        assert_eq!(result.unwrap().exit, 0);
+    } else {
+        let err = result.unwrap_err();
+        assert!(err.contains(VCL) && err.contains(NEW_DATA), "{err}");
+    }
+}
+
 fn mem(memory_index: u32) -> MemArg {
     MemArg {
         offset: 0,
