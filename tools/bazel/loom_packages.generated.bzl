@@ -98,6 +98,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-ffi-lowering/rewrite",
     "packages/vesper-forge-engine",
     "packages/vesper-front",
+    "packages/vesper-git-baseline",
+    "packages/vesper-git-baseline/archive",
     "packages/vesper-ir-check",
     "packages/vesper-ir-inline",
     "packages/vesper-ir-opt",

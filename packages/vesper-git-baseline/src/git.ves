@@ -1,0 +1,353 @@
+// Resolve the source identity before touching the store. Git arguments
+// always go through exec, never through a command interpreter.
+use self::{Baseline, request, lookup, publish, LONG_SOURCE};
+use @vesper/bench-archive::archive::SOURCE_LIMIT;
+use @vesper-std/bytes::ascii::{
+    COLON, HYPHEN, DELETE, SPACE, CARRIAGE_RETURN, TAB, DIGIT_ZERO, DIGIT_NINE, UPPER_A, UPPER_F,
+    LOWER_A, LOWER_F
+};
+use @vesper-std/fs::{IoError, error_text, not_found};
+use @vesper-std/process::{Output, command, arg, arg_bytes, env, output, success};
+use @vesper-std/unicode::utf8::{decode_at, byte_len, code_point};
+use @vesper/cas-fs::{cfs_canonicalize, cfs_sep};
+use @vesper/cas-store::report::{push_io, push_lossy, push_decimal};
+use @vesper/tool-kit::{parse_decimal, byte_at};
+
+const GIT: Str = "git";
+const RESOLVE: Str = "rev-parse";
+const CAT: Str = "cat-file";
+const SIZE: Str = "-s";
+const SHOW: Str = "blob";
+const MAX_REV: u64 = 256;
+const MAX_TEXT: u64 = 4096;
+const MAX_ERROR_CHARS: u64 = 512;
+const SHA1_WIDTH: u64 = 40;
+const SHA256_WIDTH: u64 = 64;
+const BAD_REV: Str = "--compare git:REV requires a revision without whitespace, ':' or a leading '-'";
+const BAD_PATH: Str = "candidate path is not UTF-8";
+const GIT_MISSING: Str = "git unavailable: no git executable on PATH";
+const NO_BREAK_SPACE: u64 = 160;
+const NEXT_LINE: u64 = 133;
+const OGHAM_SPACE: u64 = 5760;
+const EN_QUAD: u64 = 8192;
+const HAIR_SPACE: u64 = 8202;
+const LINE_SEPARATOR: u64 = 8232;
+const PARAGRAPH_SEPARATOR: u64 = 8233;
+const NARROW_SPACE: u64 = 8239;
+const MATH_SPACE: u64 = 8287;
+const IDEOGRAPHIC_SPACE: u64 = 12288;
+
+fn whitespace(c: u64) -> bool {
+    (c >= widen_u64(TAB) && c <= widen_u64(CARRIAGE_RETURN))
+        || c == widen_u64(SPACE)
+        || c == NEXT_LINE
+        || c == NO_BREAK_SPACE
+        || c == OGHAM_SPACE
+        || (c >= EN_QUAD && c <= HAIR_SPACE)
+        || c == LINE_SEPARATOR
+        || c == PARAGRAPH_SEPARATOR
+        || c == NARROW_SPACE
+        || c == MATH_SPACE
+        || c == IDEOGRAPHIC_SPACE
+}
+
+pub fn valid_rev(in rev: Str) -> bool {
+    let bytes = rev.as_bytes();
+    if bytes.len() == 0 || bytes.len() > MAX_REV || byte_at(in bytes, 0) == HYPHEN {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < bytes.len() {
+        let d = decode_at(in bytes, i);
+        let c = code_point(d);
+        if c == widen_u64(COLON)
+            || whitespace(c)
+            || c < widen_u64(SPACE)
+            || (c >= widen_u64(DELETE) && c < NO_BREAK_SPACE)
+        {
+            return false;
+        }
+        i = wrapping_add(i, byte_len(d));
+    }
+    true
+}
+
+fn trimmed(in bytes: Slice[u8], limit: u64, inout dst: ChunkSeq[u8]) {
+    let mut i: u64 = 0;
+    let mut start = bytes.len();
+    let mut end = start;
+    let mut count: u64 = 0;
+    while i < bytes.len() {
+        let d = decode_at(in bytes, i);
+        let next = wrapping_add(i, byte_len(d));
+        if !whitespace(code_point(d)) {
+            if start == bytes.len() {
+                start = i;
+            }
+            end = next;
+        }
+        if start != bytes.len() {
+            count = wrapping_add(count, 1);
+            if count == limit && next < bytes.len() {
+                let mut j = next;
+                while j < bytes.len() {
+                    let tail = decode_at(in bytes, j);
+                    if !whitespace(code_point(tail)) {
+                        end = next;
+                        break;
+                    }
+                    j = wrapping_add(j, byte_len(tail));
+                }
+                break;
+            }
+        }
+        i = next;
+    }
+    dst.extend(in bytes[start..end]);
+}
+
+fn fail(inout msg: ChunkSeq[u8], in why: Str) -> bool {
+    msg.extend(in why.as_bytes());
+    false
+}
+
+fn invalid_text(in bytes: Slice[u8]) -> bool {
+    match String::from_utf8(in bytes) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+fn git(
+    in dir: Slice[u8],
+    in op: Str,
+    in mode: Str,
+    in spec: Slice[u8],
+    inout dst: ChunkSeq[u8],
+    inout msg: ChunkSeq[u8]
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let mut cmd = command(in GIT);
+    arg(inout cmd, in "-C");
+    arg_bytes(inout cmd, in dir);
+    arg(inout cmd, in op);
+    arg(inout cmd, in mode);
+    if spec.len() > 0 {
+        if op.as_bytes().eq(in RESOLVE.as_bytes()) {
+            arg(inout cmd, in "--quiet");
+            arg(inout cmd, in "--end-of-options");
+        }
+        arg_bytes(inout cmd, in spec);
+    }
+    env(inout cmd, in "GIT_TERMINAL_PROMPT", in "0");
+    let result = handle Fail[IoError] in {
+        let ok: Result[Output, IoError] = Result::Ok(output(sink cmd));
+        ok
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let err: Result[Output, IoError] = Result::Err(e);
+            err
+        },
+    };
+    match result {
+        Result::Ok(answer) => {
+            if !success(answer.status) {
+                msg.extend(in "git ".as_bytes());
+                msg.extend(in op.as_bytes());
+                msg.extend(in ": ".as_bytes());
+                let mut text = ChunkSeq::new[u8]();
+                push_lossy(inout text, in answer.stderr.as_slice());
+                let before = msg.len();
+                trimmed(in text.as_slice(), MAX_ERROR_CHARS, inout msg);
+                if before == msg.len() {
+                    if answer.status.exited {
+                        msg.extend(in "exit status: ".as_bytes());
+                        push_decimal(inout msg, wrapping_u64(answer.status.code));
+                    } else {
+                        msg.extend(in "signal: ".as_bytes());
+                        push_decimal(inout msg, widen_u64(answer.status.signal));
+                    }
+                }
+                false
+            } else if mode.as_bytes().eq(in SHOW.as_bytes()) {
+                dst.extend(in answer.stdout.as_slice());
+                true
+            } else if answer.stdout.len() > MAX_TEXT || invalid_text(in answer.stdout.as_slice()) {
+                msg.extend(in "git ".as_bytes());
+                msg.extend(in op.as_bytes());
+                if answer.stdout.len() > MAX_TEXT {
+                    fail(inout msg, in ": oversized output")
+                } else {
+                    fail(inout msg, in ": non-UTF-8 output")
+                }
+            } else {
+                trimmed(in answer.stdout.as_slice(), MAX_TEXT, inout dst);
+                true
+            }
+        },
+        Result::Err(e) => {
+            if e.kind == not_found() {
+                fail(inout msg, in GIT_MISSING)
+            } else {
+                let text = error_text(e);
+                msg.extend(in "git unavailable: ".as_bytes());
+                msg.extend(in text.as_slice());
+                false
+            }
+        },
+    }
+}
+
+fn normalize(inout hash: ChunkSeq[u8]) -> bool {
+    if hash.len() != SHA1_WIDTH && hash.len() != SHA256_WIDTH {
+        return false;
+    }
+    for i in 0..hash.len() {
+        let c = hash.try_get(i).unwrap_or(0);
+        if c >= UPPER_A && c <= UPPER_F {
+            hash.try_set(i, wrapping_add(LOWER_A, wrapping_sub(c, UPPER_A)));
+        } else if !(c >= LOWER_A && c <= LOWER_F) && !(c >= DIGIT_ZERO && c <= DIGIT_NINE) {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_blob(
+    in dir: Slice[u8],
+    inout b: Baseline,
+    inout msg: ChunkSeq[u8]
+) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut spec = ChunkSeq::new[u8]();
+    spec.extend(in b.commit.as_bytes());
+    spec.push(COLON);
+    spec.extend(in b.path.as_bytes());
+    let mut text = ChunkSeq::new[u8]();
+    let mut error = ChunkSeq::new[u8]();
+    if !git(in dir, in CAT, in SIZE, in spec.as_slice(), inout text, inout error) {
+        msg.extend(in b.path.as_bytes());
+        msg.extend(in " at ".as_bytes());
+        msg.extend(in b.commit.as_bytes());
+        msg.extend(in ": ".as_bytes());
+        msg.extend(in error.as_slice());
+        return false;
+    }
+    let mut size: u64 = 0;
+    if !parse_decimal(in text.as_slice(), inout size) {
+        return fail(inout msg, in "git cat-file -s: not a size");
+    }
+    if size > SOURCE_LIMIT {
+        return fail(inout msg, in LONG_SOURCE);
+    }
+    let mut blob = ChunkSeq::new[u8]();
+    if !git(in dir, in CAT, in SHOW, in spec.as_slice(), inout blob, inout msg) {
+        return false;
+    }
+    if blob.len() != size {
+        return fail(inout msg, in "git cat-file returned a different size than it reported");
+    }
+    match String::from_utf8(in blob.as_slice()) {
+        Option::Some(source) => publish(inout b, in source.as_str(), inout msg),
+        Option::None => fail(inout msg, in "baseline source must be UTF-8"),
+    }
+}
+
+// Canonicalization removes symlinks and dot components. Check the root at
+// a component boundary so a sibling directory with the same prefix fails.
+fn relative(in file: Slice[u8], in root: Slice[u8], inout path: ChunkSeq[u8]) -> bool {
+    if root.len() == 0 || root.len() >= file.len() || !file[0..root.len()].eq(in root) {
+        return false;
+    }
+    let mut start = root.len();
+    if byte_at(in root, wrapping_sub(start, 1)) != cfs_sep() {
+        if byte_at(in file, start) != cfs_sep() {
+            return false;
+        }
+        start = wrapping_add(start, 1);
+    }
+    path.extend(in file[start..file.len()]);
+    true
+}
+
+pub fn load(
+    in store: Slice[u8],
+    in candidate: Str,
+    in rev: Str,
+    inout msg: ChunkSeq[u8]
+) -> Option[Baseline] eff [Ffi[StdProcess], Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    if !valid_rev(in rev) {
+        msg.extend(in BAD_REV.as_bytes());
+        return Option::None;
+    }
+    let mut err: u64 = 0;
+    let file = cfs_canonicalize(in candidate.as_bytes(), inout err);
+    if err != 0 {
+        msg.extend(in candidate.as_bytes());
+        msg.extend(in ": ".as_bytes());
+        push_io(inout msg, err);
+        return Option::None;
+    }
+    let mut parent = file.len();
+    while parent > 1 && byte_at(in file.as_slice(), wrapping_sub(parent, 1)) != cfs_sep() {
+        parent = wrapping_sub(parent, 1);
+    }
+    if file.len() <= 1 {
+        msg.extend(in "candidate has no parent directory".as_bytes());
+        return Option::None;
+    }
+    let dir = file[0..parent];
+    let mut spec = ChunkSeq::new[u8]();
+    spec.extend(in rev.as_bytes());
+    spec.extend(in "^{commit}".as_bytes());
+    let mut commit = ChunkSeq::new[u8]();
+    let mut why = ChunkSeq::new[u8]();
+    if !git(in dir, in RESOLVE, in "--verify", in spec.as_slice(), inout commit, inout why) {
+        msg.extend(in "cannot resolve git:".as_bytes());
+        msg.extend(in rev.as_bytes());
+        msg.extend(in ": ".as_bytes());
+        msg.extend(in why.as_slice());
+        return Option::None;
+    }
+    if !normalize(inout commit) {
+        msg.extend(in "git:".as_bytes());
+        msg.extend(in rev.as_bytes());
+        msg.extend(in " did not resolve to a full commit ID".as_bytes());
+        return Option::None;
+    }
+    let mut top = ChunkSeq::new[u8]();
+    if !git(in dir, in RESOLVE, in "--show-toplevel", in "".as_bytes(), inout top, inout msg) {
+        return Option::None;
+    }
+    let root = cfs_canonicalize(in top.as_slice(), inout err);
+    if err != 0 {
+        msg.extend(in "git toplevel ".as_bytes());
+        msg.extend(in top.as_slice());
+        msg.extend(in ": ".as_bytes());
+        push_io(inout msg, err);
+        return Option::None;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    if !relative(in file.as_slice(), in root.as_slice(), inout path) {
+        msg.extend(in "candidate is outside its git work tree".as_bytes());
+        return Option::None;
+    }
+    let hash = match String::from_utf8(in commit.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let name = match String::from_utf8(in path.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => {
+            msg.extend(in BAD_PATH.as_bytes());
+            return Option::None;
+        },
+    };
+    let mut b = request(sink hash, sink name);
+    if !lookup(in store, inout b, inout msg) {
+        return Option::None;
+    }
+    if !b.hit && !read_blob(in dir, inout b, inout msg) {
+        return Option::None;
+    }
+    Option::Some(b)
+}

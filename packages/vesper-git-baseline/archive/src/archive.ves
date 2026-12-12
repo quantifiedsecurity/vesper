@@ -1,0 +1,105 @@
+// The on-disk JSON and error precedence of vesper-tools/src/bench.rs.
+// Only the source is cached. A hit never supplies native code.
+use @vesper/json-doc::json::{Doc, STRING, failed, field, kind, parse, put_str_of, root, str_is};
+use @vesper/tool-kit::{json_string, utf8_error};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+pub const SCHEMA: Str = "vesper.bench.baseline/1";
+pub const SOURCE_LIMIT: u64 = 262144;
+const ARCHIVE_LIMIT: u64 = 2097152;
+const COMMIT: Str = "commit";
+const PATH: Str = "path";
+const VERSION: Str = "schema";
+const SOURCE: Str = "source";
+const HASH: Str = "source_blake3";
+const CORRUPT: Str = "CAS baseline archive rejected: ";
+const TOO_LARGE: Str = "oversized";
+const NOT_JSON: Str = "not JSON";
+const BAD_VERSION: Str = "unknown schema";
+const BAD_KEY: Str = "commit/path differ from the derivation";
+const MISSING: Str = "no source";
+const LONG_SOURCE: Str = "source exceeds 256 KiB";
+const BAD_HASH: Str = "source hash mismatch";
+
+fn digest(in bytes: Slice[u8]) -> String {
+    let mut hex = String::new();
+    digest_hex(blake3(in bytes), inout hex);
+    hex
+}
+
+fn member(inout dst: ChunkSeq[u8], in name: Str, in value: Str) {
+    json_string(inout dst, in name.as_bytes());
+    dst.extend(in ":".as_bytes());
+    json_string(inout dst, in value.as_bytes());
+}
+
+// serde_json's default map order, without a trailing newline.
+pub fn encode(in commit: Str, in path: Str, in source: Str) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    let hash = digest(in source.as_bytes());
+    data.extend(in "{".as_bytes());
+    member(inout data, in COMMIT, in commit);
+    data.extend(in ",".as_bytes());
+    member(inout data, in PATH, in path);
+    data.extend(in ",".as_bytes());
+    member(inout data, in VERSION, in SCHEMA);
+    data.extend(in ",".as_bytes());
+    member(inout data, in SOURCE, in source);
+    data.extend(in ",".as_bytes());
+    member(inout data, in HASH, in hash.as_str());
+    data.extend(in "}".as_bytes());
+    data
+}
+
+fn matches(in doc: Doc, in name: Str, in expected: Str) -> bool {
+    str_is(in doc, field(in doc, root(in doc), in name), in expected.as_bytes())
+}
+
+fn reject(inout failure: ChunkSeq[u8], in message: Str) -> bool {
+    failure.extend(in CORRUPT.as_bytes());
+    failure.extend(in message.as_bytes());
+    false
+}
+
+pub fn decode(
+    in bytes: Slice[u8],
+    in commit: Str,
+    in path: Str,
+    inout source: ChunkSeq[u8],
+    inout failure: ChunkSeq[u8]
+) -> bool {
+    if bytes.len() > ARCHIVE_LIMIT {
+        return reject(inout failure, in TOO_LARGE);
+    }
+    // The document reader expects UTF-8. serde_json::from_slice rejects
+    // invalid bytes even in fields that the archive consumer never reads.
+    let mut invalid = ChunkSeq::new[u8]();
+    if utf8_error(in bytes, inout invalid) {
+        return reject(inout failure, in NOT_JSON);
+    }
+    let doc = parse(in bytes);
+    if failed(in doc) {
+        return reject(inout failure, in NOT_JSON);
+    }
+    if !matches(in doc, in VERSION, in SCHEMA) {
+        return reject(inout failure, in BAD_VERSION);
+    }
+    if !matches(in doc, in COMMIT, in commit) || !matches(in doc, in PATH, in path) {
+        return reject(inout failure, in BAD_KEY);
+    }
+    let value = field(in doc, root(in doc), in SOURCE);
+    if kind(in doc, value) != STRING {
+        return reject(inout failure, in MISSING);
+    }
+    let mut decoded = ChunkSeq::new[u8]();
+    put_str_of(inout decoded, in doc, value);
+    if decoded.len() > SOURCE_LIMIT {
+        return reject(inout failure, in LONG_SOURCE);
+    }
+    let hex = digest(in decoded.as_slice());
+    if !matches(in doc, in HASH, in hex.as_str()) {
+        return reject(inout failure, in BAD_HASH);
+    }
+    source.extend(in decoded.as_slice());
+    true
+}

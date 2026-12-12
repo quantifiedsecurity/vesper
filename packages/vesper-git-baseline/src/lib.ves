@@ -1,0 +1,143 @@
+// Git resolution supplies the canonical full commit and work-tree path.
+// Only a miss invokes cat-file. Keeping both names in the pending request
+// ties the bytes published later to the derivation that was looked up.
+use @vesper/bench-archive::locator;
+use self::key::{derivation, ARTIFACT_DOMAIN};
+use @vesper/bench-archive::archive::{SOURCE_LIMIT, encode, decode};
+use @vesper/cas-store::{
+    is_ok, store_lookup_derivation, store_open, store_publish_derivation, store_put_blob, store_read
+};
+use @vesper/cas-store::report::error_text_of;
+const SOURCE_DOMAIN: u8 = 1;
+const BLOB: u8 = 1;
+const ID_BYTES: u64 = 34;
+const HIT: u8 = 1;
+const DURABLE: bool = true;
+pub const LONG_SOURCE: Str = "baseline source exceeds 256 KiB";
+const BAD_DERIVATION: Str = "CAS: cannot encode benchmark baseline derivation";
+
+pub struct Baseline {
+    pub commit: String,
+    pub path: String,
+    key: ChunkSeq[u8],
+    pub root: ChunkSeq[u8],
+    pub archive: ChunkSeq[u8],
+    pub source: ChunkSeq[u8],
+    pub hit: bool
+}
+
+pub fn request(sink commit: String, sink path: String) -> Baseline {
+    Baseline {
+        commit: commit,
+        path: path,
+        key: ChunkSeq::new[u8](),
+        root: ChunkSeq::new[u8](),
+        archive: ChunkSeq::new[u8](),
+        source: ChunkSeq::new[u8](),
+        hit: false
+    }
+}
+
+fn failed(in reply: Slice[u8], inout failure: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    failure.extend(in "CAS: ".as_bytes());
+    let message = error_text_of(in reply);
+    failure.extend(in message.as_slice());
+    false
+}
+
+// A false return is a hard failure, including a corrupt hit. Only true
+// with hit == false authorizes fetching and publishing a Git blob.
+pub fn lookup(
+    in dir: Slice[u8],
+    inout b: Baseline,
+    inout failure: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    b.root.truncate(0);
+    b.source.truncate(0);
+    b.archive.truncate(0);
+    b.key.truncate(0);
+    b.hit = false;
+    let opened = store_open(in dir, DURABLE);
+    if !is_ok(in opened.as_slice()) {
+        let message = error_text_of(in opened.as_slice());
+        failure.extend(in "CAS ".as_bytes());
+        failure.extend(in dir);
+        failure.extend(in ": ".as_bytes());
+        failure.extend(in message.as_slice());
+        return false;
+    }
+    b.root.extend(in opened[0..wrapping_sub(opened.len(), 1)]);
+    let name = locator(in b.commit.as_str(), in b.path.as_str());
+    let stored = store_put_blob(in b.root.as_slice(), DURABLE, SOURCE_DOMAIN, in name.as_slice());
+    if !is_ok(in stored.as_slice()) {
+        return failed(in stored.as_slice(), inout failure);
+    }
+    let key = derivation(in b.commit.as_str(), in b.path.as_str(), in stored[0..ID_BYTES]);
+    if key.len() == 0 {
+        failure.extend(in BAD_DERIVATION.as_bytes());
+        return false;
+    }
+    let found = store_lookup_derivation(in b.root.as_slice(), in key.as_slice());
+    if !is_ok(in found.as_slice()) {
+        return failed(in found.as_slice(), inout failure);
+    }
+    if found.try_get(0) != Option::Some(HIT) {
+        b.key = key;
+        return true;
+    }
+    let id = found[1..wrapping_add(1, ID_BYTES)];
+    let read = store_read(in b.root.as_slice(), in id, BLOB);
+    if !is_ok(in read.as_slice()) {
+        return failed(in read.as_slice(), inout failure);
+    }
+    if !decode(
+        in read[0..wrapping_sub(read.len(), 1)],
+        in b.commit.as_str(),
+        in b.path.as_str(),
+        inout b.source,
+        inout failure
+    ) {
+        return false;
+    }
+    b.hit = true;
+    b.archive.extend(in id);
+    true
+}
+
+pub fn publish(
+    inout b: Baseline,
+    in source: Str,
+    inout failure: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    if b.key.len() == 0 {
+        failure.extend(in BAD_DERIVATION.as_bytes());
+        return false;
+    }
+    if source.len() > SOURCE_LIMIT {
+        failure.extend(in LONG_SOURCE.as_bytes());
+        return false;
+    }
+    let bytes = encode(in b.commit.as_str(), in b.path.as_str(), in source);
+    let stored = store_put_blob(
+        in b.root.as_slice(),
+        DURABLE,
+        ARTIFACT_DOMAIN,
+        in bytes.as_slice()
+    );
+    if !is_ok(in stored.as_slice()) {
+        return failed(in stored.as_slice(), inout failure);
+    }
+    let recorded = store_publish_derivation(
+        in b.root.as_slice(),
+        DURABLE,
+        in b.key.as_slice(),
+        in stored[0..ID_BYTES]
+    );
+    if !is_ok(in recorded.as_slice()) {
+        return failed(in recorded.as_slice(), inout failure);
+    }
+    b.key.truncate(0);
+    b.archive.extend(in stored[0..ID_BYTES]);
+    b.source.extend(in source.as_bytes());
+    true
+}

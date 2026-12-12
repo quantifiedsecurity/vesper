@@ -1,0 +1,82 @@
+// Captured from the Rust command with --compare git:HEAD --deterministic.
+// Check the stored bytes independently of this package's decoder.
+use self::archive::{decode, encode};
+use self::locator;
+
+const COMMIT: Str = "9b10b856ed6b87c6ab6c064e188f4d2b9099022e";
+const PATH: Str = "src/kernel λ.ves";
+const SOURCE: Str = "// \"pressure\" \\ β\t\nfn main() -> u64 { 42 }\n\n";
+const ARCHIVE: Str = "{\"commit\":\"9b10b856ed6b87c6ab6c064e188f4d2b9099022e\",\"path\":\"src/kernel λ.ves\",\"schema\":\"vesper.bench.baseline/1\",\"source\":\"// \\\"pressure\\\" \\\\ β\\t\\nfn main() -> u64 { 42 }\\n\\n\",\"source_blake3\":\"709812cc78ae4d072210829123e4189a57fe7a0f86abfa6333ac0f2834d6fa73\"}";
+const LOCATOR: Str = "vesper.bench.baseline/1\ncommit 9b10b856ed6b87c6ab6c064e188f4d2b9099022e\npath src/kernel λ.ves\n";
+
+fn refused(in archive: Str, in commit: Str, in path: Str, in expected: Str) -> bool {
+    let mut failure = ChunkSeq::new[u8]();
+    let mut source = ChunkSeq::new[u8]();
+    !decode(in archive.as_bytes(), in commit, in path, inout source, inout failure)
+        && source.len() == 0
+        && failure.as_slice().eq(in expected.as_bytes())
+}
+
+test {
+    fn test_malformed_utf8_in_unknown_field() -> bool {
+        let mut data = ChunkSeq::new[u8]();
+        data.extend(in "{\"ignored\":\"".as_bytes());
+        data.push(255);
+        data.extend(in "\",\"schema\":null}".as_bytes());
+        let mut source = ChunkSeq::new[u8]();
+        let mut failure = ChunkSeq::new[u8]();
+        !decode(in data.as_slice(), in COMMIT, in PATH, inout source, inout failure)
+            && source.len() == 0
+            && failure.as_slice().eq(in "CAS baseline archive rejected: not JSON".as_bytes())
+    }
+    fn test_matches_rust_bytes() -> bool {
+        let reference = locator(in COMMIT, in PATH);
+        let archive = encode(in COMMIT, in PATH, in SOURCE);
+        reference.as_slice().eq(in LOCATOR.as_bytes())
+            && archive.as_slice().eq(in ARCHIVE.as_bytes())
+    }
+    fn test_reads_rust_archive() -> bool {
+        let mut failure = ChunkSeq::new[u8]();
+        let mut source = ChunkSeq::new[u8]();
+        decode(in ARCHIVE.as_bytes(), in COMMIT, in PATH, inout source, inout failure)
+            && source.as_slice().eq(in SOURCE.as_bytes())
+            && failure.len() == 0
+    }
+    fn test_checks_identity_before_decoding() -> bool {
+        refused(
+            in ARCHIVE,
+            in "other",
+            in PATH,
+            in "CAS baseline archive rejected: commit/path differ from the derivation"
+        )
+            && refused(
+                in ARCHIVE,
+                in COMMIT,
+                in "other",
+                in "CAS baseline archive rejected: commit/path differ from the derivation"
+            )
+    }
+    fn test_rejects_untrusted_metadata() -> bool {
+        refused(in "{", in COMMIT, in PATH, in "CAS baseline archive rejected: not JSON")
+            && refused(
+                in "{}",
+                in COMMIT,
+                in PATH,
+                in "CAS baseline archive rejected: unknown schema"
+            )
+            && refused(
+                in "{\"commit\":\"9b10b856ed6b87c6ab6c064e188f4d2b9099022e\",\"path\":\"src/kernel λ.ves\",\"schema\":\"vesper.bench.baseline/1\",\"source\":\"// \\\"pressure\\\" \\\\ β\\t\\nfn main() -> u64 { 42 }\\n\\n\",\"source_blake3\":\"wrong\"}",
+                in COMMIT,
+                in PATH,
+                in "CAS baseline archive rejected: source hash mismatch"
+            )
+    }
+    fn test_last_key_wins() -> bool {
+        refused(
+            in "{\"commit\":\"9b10b856ed6b87c6ab6c064e188f4d2b9099022e\",\"path\":\"src/kernel λ.ves\",\"schema\":\"vesper.bench.baseline/1\",\"source\":\"// \\\"pressure\\\" \\\\ β\\t\\nfn main() -> u64 { 42 }\\n\\n\",\"source_blake3\":\"709812cc78ae4d072210829123e4189a57fe7a0f86abfa6333ac0f2834d6fa73\",\"sour\\u0063e\":null}",
+            in COMMIT,
+            in PATH,
+            in "CAS baseline archive rejected: no source"
+        )
+    }
+}
