@@ -413,6 +413,8 @@ const SWAP_OPERANDS: u64 = 2;
 const SWAP_LOCAL: u64 = 0;
 // A narrow element view's local (`SWAP_VIEW`): the local, then its stride.
 const SWAP_VIEW: u64 = 2;
+const NARROW_ADDRESS: u64 = 1;
+const NARROW_STRIDE: u64 = 2;
 const NARROW_WORDS: u64 = 3;
 const NO_SWAP_LOCAL: u64 = 18446744073709551615;
 // `extend_ascii_lowercase` of a byte `ChunkSeq` (#4621).
@@ -2832,23 +2834,27 @@ impl Body {
         }
     }
 
-    fn use_local(inout self, inout b: Builder, l: u64) -> Value eff [Ffi[Cranelift]] {
-        // A narrow element view reads its element at its width
-        // (`use_var` of a `narrow_homes` variable).
+    // The address variable and packed width of a borrowed element.
+    fn narrow_home(in self, l: u64) -> (u32, u64) {
         for k in 0..self.narrow.len() / NARROW_WORDS {
             let at = wrapping_mul(k, NARROW_WORDS);
             if at64(in self.narrow, at) == l {
-                let home = use_var(
-                    inout b,
-                    Var { id: wrapping_u32(at64(in self.narrow, wrapping_add(at, 1))) }
-                );
-                return load_elem(
-                    inout b,
-                    home,
-                    at64(in self.narrow, wrapping_add(at, 2)),
-                    LANE_I64
+                return (
+                    wrapping_u32(at64(in self.narrow, wrapping_add(at, NARROW_ADDRESS))),
+                    at64(in self.narrow, wrapping_add(at, NARROW_STRIDE))
                 );
             }
+        }
+        (invalid(), 0)
+    }
+
+    fn use_local(inout self, inout b: Builder, l: u64) -> Value eff [Ffi[Cranelift]] {
+        // A narrow element view reads its element at its width
+        // (`use_var` of a `narrow_homes` variable).
+        let (home, stride) = self.narrow_home(l);
+        if home != invalid() {
+            let pointer = use_var(inout b, Var { id: home });
+            return load_elem(inout b, pointer, stride, LANE_I64);
         }
         let local_var = var_at(in self.locals, l);
         let raw = use_var(inout b, local_var);
@@ -2875,6 +2881,14 @@ impl Body {
     fn def_local(inout self, inout b: Builder, l: u64, v: Value) eff [Ffi[Cranelift]] {
         def_var(inout b, var_at(in self.locals, l), v);
         self.tag_note_def(var_at(in self.locals, l).id, v);
+        // Codegen::def_homes writes through a mutable element borrow even
+        // when no subsequent instruction reads the binding.
+        let (home, stride) = self.narrow_home(l);
+        if home != invalid() {
+            let pointer = use_var(inout b, Var { id: home });
+            let kind = at64(in self.kinds, l);
+            self.store_elem(inout b, pointer, v, stride, kind);
+        }
         let address = at32(in self.addresses, l);
         if address != invalid() {
             let pointer = use_var(inout b, Var { id: address });
@@ -6223,16 +6237,8 @@ impl Body {
         stride: u64,
         value: Value
     ) -> Value eff [Ffi[Cranelift]] {
-        let mut address = invalid();
-        for k in 0..self.narrow.len() / NARROW_WORDS {
-            if at64(in self.narrow, wrapping_mul(k, NARROW_WORDS)) == l {
-                address = wrapping_u32(at64(
-                    in self.narrow,
-                    wrapping_add(wrapping_mul(k, NARROW_WORDS), 1)
-                ));
-            }
-        }
-        if address == invalid() {
+        let (address, width) = self.narrow_home(l);
+        if address == invalid() || width != stride {
             return Value { id: invalid() };
         }
         let pointer = use_var(inout b, Var { id: address });
@@ -7199,6 +7205,9 @@ impl Body {
                 let address = declare_var(inout b, pointer_ty);
                 def_var(inout b, address, addr);
                 if narrow {
+                    // The borrowed element replaces the initial spill slot.
+                    // A word-sized store here would clobber its neighbors.
+                    let _ = self.addresses.try_set(local, invalid());
                     self.narrow.push(local);
                     self.narrow.push(widen_u64(address.id));
                     self.narrow.push(stride);

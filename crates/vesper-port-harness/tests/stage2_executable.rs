@@ -44,6 +44,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("fib", true),
     ("float_remainders", true),
     ("wide_rotations", true),
+    ("checked_element_write", true),
     ("checked_wide", true),
     ("checked_unsigned_product", true),
     ("mul_wide", true),
@@ -436,6 +437,66 @@ fn stage2_executables_match_rust() {
         failures.join("\n")
     );
     assert!(compared > 0);
+    println!("flip-gate differential differences=0 cases={compared}");
+}
+
+/// A successful Wasm builder run says nothing about the code generated
+/// by the native compiler it produced. In particular a lost packed write
+/// in the compiler's symbol table broke all sequence runtime lookups.
+#[test]
+fn sh7_native_programs_match_rust() {
+    if Backend::from_environment().unwrap() != Backend::Sh7 {
+        return;
+    }
+    const CANDIDATE: &str = "VESPER_SH7_COMPILER";
+    let candidate = env_path(CANDIDATE).expect("SH7 requires the freshly built native CLI");
+    let reference =
+        env_path(vesper_port_harness::COMPILER_ENV).expect("SH7 needs a Rust reference");
+    assert!(candidate.is_file() && reference.is_file());
+    assert_ne!(candidate, reference, "the reference must be independent");
+    let scratch = tempfile::tempdir().unwrap();
+    let fixtures = FIXTURES
+        .iter()
+        .chain(FOREIGN_FIXTURES)
+        .copied()
+        .chain([(STATEFUL_FIXTURE, true)]);
+    let mut compared = 0;
+    let mut failures = Vec::new();
+    for (name, defined) in fixtures {
+        let dir = scratch.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let compile = |compiler: &Path, output: &str| {
+            let exe = dir.join(output);
+            checked(
+                Command::new(compiler)
+                    .args(["build", "--target", TRIPLE])
+                    .arg(self::fixtures().join(name))
+                    .arg("-o")
+                    .arg(&exe),
+            )?;
+            run(&mut Command::new(exe))
+        };
+        match (
+            compile(&reference, "rust"),
+            compile(&candidate, "candidate"),
+        ) {
+            (Ok(expected), Ok(actual))
+                if expected.status.code().is_some()
+                    && actual.status.code().is_some()
+                    && (!defined || expected.status == actual.status)
+                    && expected.stdout == actual.stdout
+                    && expected.stderr == actual.stderr =>
+            {
+                compared += 1;
+                eprintln!("{name}: matched");
+            }
+            (expected, actual) => {
+                failures.push(format!("{name}: Rust {expected:?}, SH7 {actual:?}"))
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(compared, FIXTURES.len() + FOREIGN_FIXTURES.len() + 1);
     println!("flip-gate differential differences=0 cases={compared}");
 }
 
