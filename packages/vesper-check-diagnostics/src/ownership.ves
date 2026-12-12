@@ -15,7 +15,8 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic, is_vector_store};
 use @vesper/check-core-typing::methods::{
-    is_method, is_seq_or_slice, is_text, seq_elem, sequence_view_pass, shared_view_base
+    builtin_receiver_pass, is_method, is_seq, is_seq_or_slice, is_text, seq_elem,
+    sequence_view_pass, shared_view_base
 };
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT};
 use @vesper/check-data::types::{TyKind, TyMode};
@@ -95,6 +96,7 @@ const OWNERSHIP_CALL: Str = "ownership-call";
 const OWNERSHIP_CAPTURE: Str = "ownership-capture";
 const OWNERSHIP_MOVE: Str = "ownership-move";
 const OWNERSHIP_SHARED: Str = "ownership-shared";
+const AS_SLICE_METHOD: Str = "as_slice";
 const OWNERSHIP_VIEW_SOURCE: Str = "ownership-view-source";
 const OWNERSHIP_MATCH: Str = "ownership-match";
 // Spans the desugared loop takes before its element call's scrutinee: after
@@ -126,7 +128,10 @@ copy struct Write {
     // A move of the place, not a write or an `inout` loan.
     moved: bool,
     // The binder start of the written binding, or NONE64 when unresolved.
-    site: u64
+    site: u64,
+    // A builtin receiver counted as written only because `receiver_pass` is
+    // conservative: the operation itself reads it (`builtin_receiver_pass`).
+    assumed: bool
 }
 
 // A sequence place (a name or a field path) a `for` iterates, whose body
@@ -791,6 +796,11 @@ pub fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
     }
     // `seq::SeqOp::SumBe16` reads a byte sequence or slice and returns an integer.
     if ex.n == 0 && seq && is_method(in ck, method, "sum_be16") {
+        return true;
+    }
+    // `s.as_slice()` of a sequence is a shared whole view: it reads the place
+    // (the view's own loan is `sequence_view_pass`'s).
+    if ex.n == 0 && is_seq(in ck, ty) && is_method(in ck, method, AS_SLICE_METHOD) {
         return true;
     }
     // `as_str` and `as_bytes` view a `String` or `Str` without writing it.
@@ -1523,7 +1533,9 @@ fn call_conflicts(
                 start: ex.start,
                 end: ex.end,
                 moved: false,
-                site: root_site(in ck, callee.x)
+                site: root_site(in ck, callee.x),
+                assumed: builtin_receiver_pass(in ck, ex_type(in ck, callee.x), callee.y, ex.n)
+                    == P_IN
             });
             if root != NONE32 {
                 let receiver = ck.ex(callee.x);
@@ -1589,7 +1601,14 @@ fn call_conflicts(
                 site = root_site(in ck, view.x);
             }
         }
-        writes.push(Write { root: root, start: a.start, end: a.end, moved: false, site: site });
+        writes.push(Write {
+            root: root,
+            start: a.start,
+            end: a.end,
+            moved: false,
+            site: site,
+            assumed: false
+        });
         if root == NONE32 {
             continue;
         }
@@ -3647,7 +3666,8 @@ pub fn maybe_ownership_error(
                     start: ex.start,
                     end: target.end,
                     moved: false,
-                    site: root_site(in ck, ex.x)
+                    site: root_site(in ck, ex.x),
+                    assumed: false
                 });
             }
         } else if ex.kind == E_BINARY && ex.y >= B_EQ && ex.y <= B_GE {
@@ -3848,7 +3868,8 @@ pub fn maybe_ownership_error(
                 start: ex.start,
                 end: ex.end,
                 moved: true,
-                site: root_site(in ck, e)
+                site: root_site(in ck, e),
+                assumed: false
             });
         }
     }
@@ -3925,7 +3946,8 @@ pub fn maybe_ownership_error(
             continue;
         }
         // A local that shadows a parameter's name is no write of the parameter.
-        if (wr.site == NONE64 || is_param_site(in ck, wr.root, wr.site))
+        if !wr.assumed
+            && (wr.site == NONE64 || is_param_site(in ck, wr.root, wr.site))
             && borrowed_param(inout ck, in user, in spans, wr.start, wr.root, false, false)
         {
             return OWNERSHIP_SHARED;
