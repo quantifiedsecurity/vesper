@@ -1576,6 +1576,136 @@ fn main() -> u64 {
     0
 }
 "#,
+    // A scalar computed before the `inout` view holds no loan (blake3 parent).
+    r#"struct Hasher { key: ChunkSeq[u32], r#out: ChunkSeq[u32], flags: u32 }
+fn flag() -> u32 { 4 }
+fn compress(in key: Slice[u32], flags: u32, inout r#out: Slice[u32]) {
+    r#out.try_set(0, flags);
+}
+impl Hasher {
+    fn block(inout self) {
+        compress(
+            in self.key.as_slice(),
+            self.flags | flag(),
+            inout self.r#out.as_slice_mut()
+        );
+    }
+}
+fn main() -> u64 {
+    let mut h = Hasher { key: ChunkSeq::new[u32](), r#out: ChunkSeq::new[u32](), flags: 0 };
+    h.r#out.push(0);
+    h.block();
+    0
+}
+"#,
+    // A non-copy element of an `in` slice viewed by `try_get` is no write of it.
+    r#"fn same(in a: Slice[u8], in b: Slice[u8]) -> bool { a.len() == b.len() }
+fn has(in names: Slice[ChunkSeq[u8]], in needle: Slice[u8], start: u64) -> bool {
+    match names.try_get(start) {
+        Option::Some(name) => same(in name.as_slice(), in needle),
+        Option::None => false,
+    }
+}
+fn main() -> u64 {
+    let mut v: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    v.push(ChunkSeq::new[u8]());
+    let n: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if has(v.as_slice(), n.as_slice(), 0) { 1 } else { 0 }
+}
+"#,
+    // A whole view of an `in` parameter is a shared read of it.
+    r#"fn same_bytes(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    a.as_slice().eq(in b.as_slice())
+}
+fn main() -> u64 {
+    let x: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let y: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if same_bytes(x, y) { 1 } else { 0 }
+}
+"#,
+    // A builtin text method is no checkpoint while a linear handle is live.
+    r#"const HPACK_LITERAL_NEW_NAME: u8 = 0;
+const TRAILER_PREFIX_BYTES: u64 = 3;
+const STATUS_NAME: Str = "grpc-status";
+const MAX_GRPC_STATUS: u32 = 16;
+const DECIMAL_RADIX: u32 = 10;
+const ASCII_ZERO: u8 = 48;
+const FRAME_HEADER_BYTES: u64 = 9;
+const HEADERS_FRAME: u8 = 1;
+const END_STREAM: u8 = 1;
+const END_HEADERS: u8 = 4;
+pub linear struct GrpcHttp2Response {
+    stream_id: u32,
+}
+fn frame_header(inout output: ChunkSeq[u8], stream_id: u32, length: u64, kind: u8, flags: u8) {
+    output.push(kind);
+    output.push(flags);
+}
+fn decimal_digit(value: u32) -> u8 {
+    wrapping_add(ASCII_ZERO, wrapping_u8(value))
+}
+pub fn finish_grpc_http2_response(
+    sink response: GrpcHttp2Response,
+    status: u32,
+    max_output_bytes: u64
+) -> Result[ChunkSeq[u8], GrpcHttp2Response] {
+    let length = wrapping_add(wrapping_add(TRAILER_PREFIX_BYTES, STATUS_NAME.len()), 1);
+    if status > MAX_GRPC_STATUS {
+        return Result::Err(response);
+    }
+    let GrpcHttp2Response { stream_id } = response;
+    let mut output = ChunkSeq::new[u8]();
+    Result::Ok(output)
+}
+fn main() -> u64 { 0 }
+"#,
+    // A copy field of a field of a lent element is a borrow (`prior.name.start`).
+    r#"pub copy struct ByteRange { start: u64, end: u64 }
+pub struct Decl { name: ByteRange, values: ChunkSeq[u64] }
+pub struct Enums { names: ChunkSeq[u8], declarations: ChunkSeq[Decl] }
+fn unique(inout result: Enums, inout work: u64, in full: ChunkSeq[u8]) -> bool {
+    for prior in result.declarations {
+        if work == 0 {
+            return false;
+        }
+        work = wrapping_sub(work, 1);
+        if result.names[prior.name.start..prior.name.end].eq(in full.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+fn main() -> u64 { 0 }
+"#,
+    // A view of a field of a lent element, iterated in the body, is read in place.
+    r#"pub copy struct Member { number: u32 }
+pub struct Decl { values: ChunkSeq[Member], tag: u64 }
+pub struct Enums { declarations: ChunkSeq[Decl] }
+fn total(in enums: Enums) -> u64 {
+    let mut t: u64 = 0;
+    for declaration in enums.declarations {
+        for member in declaration.values.as_slice() {
+            t = wrapping_add(t, widen_u64(member.number));
+        }
+        t = wrapping_add(t, declaration.tag);
+    }
+    t
+}
+fn main() -> u64 { 0 }
+"#,
+    // Moves of two sibling fields of a `sink` parameter inside one call.
+    r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
+pub struct Output { source: ChunkSeq[u8], source_map: ChunkSeq[u8] }
+fn bounded(sink generated: Mapped, limit: u64) -> Result[Output, u64] {
+    if generated.source.len() > limit
+        || generated.map.len() > wrapping_sub(limit, generated.source.len())
+    {
+        return Result::Err(1);
+    }
+    Result::Ok(Output { source: generated.source, source_map: generated.map })
+}
+fn main() -> u64 { 0 }
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1702,6 +1832,153 @@ fn main() -> u64 {
     h.block();
     0
 }
+"#,
+    // A place argument read before the `inout` one stays lent: E0301.
+    r#"struct W { n: u64, m: u64 }
+fn first(in a: u64, inout b: u64) { b = a; }
+fn go(inout w: W) {
+    first(in w.n, inout w.n);
+}
+fn main() -> u64 { 0 }
+"#,
+    // A write inside the match of an element view of the same place: E0301.
+    r#"fn bad(inout names: ChunkSeq[ChunkSeq[u8]]) -> bool {
+    match names.try_get(0) {
+        Option::Some(name) => {
+            names.push(ChunkSeq::new[u8]());
+            name.len() == 0
+        },
+        Option::None => false,
+    }
+}
+fn main() -> u64 { 0 }
+"#,
+    // Moving a non-copy field out of a lent element: E0305.
+    r#"pub copy struct ByteRange { start: u64, end: u64 }
+pub struct Decl { name: ByteRange, values: ChunkSeq[u64] }
+pub struct Enums { names: ChunkSeq[u8], declarations: ChunkSeq[Decl] }
+fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() }
+fn bad(inout result: Enums) -> u64 {
+    let mut total: u64 = 0;
+    for prior in result.declarations {
+        total = wrapping_add(total, eat(sink prior.values));
+    }
+    total
+}
+fn main() -> u64 { 0 }
+"#,
+    // Moving the immutable source of a view the loop lends from: E1531.
+    r#"struct Node { id: u64, kids: ChunkSeq[u64] }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { id: 1, kids: ChunkSeq::new[u64]() });
+    v
+}
+fn eat(sink rows: ChunkSeq[Node]) -> u64 { rows.len() }
+fn total() -> u64 {
+    let rows = make();
+    for row in rows.as_slice() {
+        let n = eat(sink rows);
+        return wrapping_add(n, row.id);
+    }
+    0
+}
+fn main() -> u64 { total() }
+"#,
+    // An `inout` method on a nested copy field of a lent element: E0307.
+    r#"pub copy struct Counter { n: u64 }
+impl Counter {
+    fn bump(inout self) { self.n = wrapping_add(self.n, 1); }
+}
+pub copy struct Inner { counter: Counter }
+pub struct Row { inner: Inner, name: ChunkSeq[u8] }
+fn bad(inout rows: ChunkSeq[Row]) -> u64 {
+    for row in rows {
+        row.inner.counter.bump();
+    }
+    0
+}
+fn main() -> u64 { 0 }
+"#,
+    // An earlier closure argument borrows the whole binding: E0301.
+    r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
+fn take(f: fn() -> u64, sink a: ChunkSeq[u8]) -> u64 { wrapping_add(f(), a.len()) }
+fn both(sink g: Mapped) -> u64 {
+    take(|| g.map.len(), sink g.source)
+}
+fn main() -> u64 { 0 }
+"#,
+    // Moving one field twice inside a call: E0301 and E0303.
+    r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
+fn eat(sink a: ChunkSeq[u8], sink b: ChunkSeq[u8]) -> u64 { wrapping_add(a.len(), b.len()) }
+fn both(sink g: Mapped) -> u64 {
+    eat(sink g.source, sink g.source)
+}
+fn main() -> u64 { 0 }
+"#,
+    // Writing a nested copy field of a lent element: E0307.
+    r#"pub copy struct Inner { value: u64 }
+pub struct Row { inner: Inner, name: ChunkSeq[u8] }
+fn make() -> ChunkSeq[Row] {
+    let mut v: ChunkSeq[Row] = ChunkSeq::new[Row]();
+    v.push(Row { inner: Inner { value: 0 }, name: ChunkSeq::new[u8]() });
+    v
+}
+fn bad(inout rows: ChunkSeq[Row]) -> u64 {
+    for row in rows {
+        row.inner.value = 1;
+    }
+    0
+}
+fn main() -> u64 { 0 }
+"#,
+    // Writing a copy field of a lent element: E0307.
+    r#"pub struct Row { id: u64, name: ChunkSeq[u8] }
+fn bad(inout rows: ChunkSeq[Row]) -> u64 {
+    for row in rows {
+        row.id = 1;
+    }
+    0
+}
+fn main() -> u64 { 0 }
+"#,
+    // A failing text method is an abortable checkpoint for a live linear handle.
+    r#"pub linear struct Handle { id: u32 }
+fn finish(sink h: Handle, in s: Str, i: u64) -> Result[u64, Handle] {
+    let c = s.char_at(i);
+    let Handle { id } = h;
+    Result::Ok(widen_u64(id))
+}
+fn main() -> u64 { 0 }
+"#,
+    // A field moved beside the whole binding in a call: E0301 and E0303.
+    r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
+fn eat(sink a: ChunkSeq[u8], sink b: Mapped) -> u64 { a.len() }
+fn both(sink g: Mapped) -> u64 {
+    eat(sink g.source, sink g)
+}
+fn main() -> u64 { 0 }
+"#,
+    // A user method named `as_slice` is not the builtin view: its own pass counts.
+    r#"struct Node { id: u64 }
+impl Node {
+    fn as_slice(inout self) -> u64 { self.id = wrapping_add(self.id, 1); self.id }
+}
+fn observe(in v: u64) -> u64 { v }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { id: 1 });
+    v
+}
+fn run() -> u64 {
+    let nodes = make();
+    let mut t: u64 = 0;
+    for row in nodes.as_slice() {
+        t = wrapping_add(t, observe(row.as_slice()));
+    }
+    t
+}
+fn main() -> u64 { run() }
 "#,
 ];
 

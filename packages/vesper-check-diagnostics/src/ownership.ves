@@ -391,6 +391,34 @@ fn call_of_callee(in ck: Ck, e: u32) -> u32 {
     NONE32
 }
 
+// Whether the field expression `e` is the target of an assignment, an `inout`
+// argument of a call or the receiver of a method that does not take it `in`.
+fn field_written(inout ck: Ck, e: u32) -> bool {
+    for j in 0..ck.exs.len() {
+        let p = ck.ex(wrapping_u32(j));
+        if (p.kind == E_ASSIGN || p.kind == E_ARRAY_WRITE) && p.x == e {
+            return true;
+        }
+        if p.kind == E_CALL {
+            for k in 0..widen_u64(p.n) {
+                let arg = arg_at(in ck, wrapping_add(widen_u64(p.a), k));
+                if arg.expr == e && arg_pass(inout ck, p, k, arg) == P_INOUT {
+                    return true;
+                }
+            }
+            // The receiver of a method that does not take it `in`.
+            let callee = ck.ex(p.x);
+            if callee.kind == E_FIELD
+                && callee.x == e
+                && receiver_pass(inout ck, wrapping_u32(j), p, callee) != P_IN
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Whether the expression `e` (a lent element view or a field path of one)
 // is used where it is only borrowed: the receiver of an `in` method, an
 // argument of an `in` parameter, or a copy field read.
@@ -407,7 +435,11 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                     // A shared view of the element (`field.name.as_slice()`)
                     // borrows it for as long as the view lives: it is a
                     // borrow when the view itself is only borrowed.
-                    if shared_view_base(in ck, c) == at {
+                    let at_ty = ex_type(in ck, at);
+                    if shared_view_base(in ck, c) == at
+                        && at_ty != NONE32
+                        && (is_seq_or_slice(in ck, at_ty) || is_text(in ck, at_ty))
+                    {
                         next = c;
                         break;
                     }
@@ -415,12 +447,13 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                     return shared_builtin_read(inout ck, ty, p.y, ck.ex(c))
                         || method_pass_on(in ck, p.y, 0, ty) == P_IN;
                 }
+                // An inner field of a longer path has no recorded type: the
+                // outer fields decide (`row.name.start`).
                 let field_ty = ex_type(in ck, parent);
-                if field_ty == NONE32 {
-                    return false;
-                }
-                if mode_at(inout ck, field_ty, p.start) == TyMode::Copy {
-                    return true;
+                if field_ty != NONE32 && mode_at(inout ck, field_ty, p.start) == TyMode::Copy {
+                    // A copy field is a read unless it is assigned or lent
+                    // `inout` (E0307 on the shared element view).
+                    return !field_written(inout ck, parent);
                 }
                 next = parent;
                 break;
@@ -432,6 +465,11 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                         return arg_pass(inout ck, p, k, arg) == P_IN;
                     }
                 }
+            }
+            // A shared view iterated by a `for` (`for m in element.values.as_slice()`)
+            // is read in place.
+            if p.kind == E_FOR && p.x == at && ck.ex(at).kind == E_CALL {
+                return true;
             }
         }
         if next == NONE32 {
@@ -961,6 +999,17 @@ fn view_place(in ck: Ck, e: u32) -> u32 {
     }
 }
 
+// Whether the `for` starting at `start` iterates a view bound to a hidden
+// binding (a view of an `in` parameter or an immutable `let`).
+fn bound_view_loop(in ck: Ck, start: u64) -> bool {
+    for i in 0..ck.bound_view_loops.len() {
+        if ck.bound_view_loops.try_get(i).unwrap_or(NONE64) == start {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the places arguments `i` and `j` of `call` lend may overlap: a
 // place that is not a field chain of a local, bindings that may differ, or a
 // path of one that is a prefix of a path of the other. A parameter with
@@ -1164,13 +1213,17 @@ fn names_outside_views(
             }
             let inside = ck.ex(arg.expr);
             // Rust exempts a scalar read only after the reserved `inout` loan
-            // (argument order), and not an `inout` argument itself.
+            // (argument order), and not an `inout` argument itself. A scalar
+            // computed before it (`self.flags | flag()`) holds no loan: only
+            // a place argument stays lent across the call.
             if name.start >= inside.start
                 && name.end <= inside.end
                 && (disjoint_args(inout ck, in proj, call, call_id, i, j)
-                    || (j > i
-                        && arg_pass(inout ck, call, j, arg) != P_INOUT
-                        && reads_only(inout ck, root, arg.expr)))
+                    || (arg_pass(inout ck, call, j, arg) != P_INOUT
+                        && reads_only(inout ck, root, arg.expr)
+                        && (j > i
+                            || (place_root(in ck, arg.expr) == NONE32
+                                && scalar_value(inout ck, ex_type(in ck, arg.expr))))))
             {
                 covered = true;
             }
@@ -1414,6 +1467,26 @@ fn self_source(in ck: Ck, start: u64, end: u64) -> bool {
     false
 }
 
+// Whether `xs.try_get(i)` (or the checked index) of a sequence or slice that
+// is a borrowed parameter views one non-copy element: a shared loan of the
+// parameter, no write to it.
+fn shared_element_view(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    ex: Ex,
+    callee: Ex
+) -> bool {
+    if !is_method(in ck, callee.y, "try_get") && !is_method(in ck, callee.y, CHECKED_INDEX) {
+        return false;
+    }
+    if !element_view_call(inout ck, ex) {
+        return false;
+    }
+    let root = place_root(in ck, callee.x);
+    root != NONE32 && borrowed_param(inout ck, in user, in spans, ex.start, root, false, false)
+}
+
 fn call_conflicts(
     inout ck: Ck,
     in user: ChunkSeq[u8],
@@ -1436,7 +1509,10 @@ fn call_conflicts(
         || slice_loan(inout ck, ex, inout found)
         || projected_pair(inout ck, in proj, e, ex, inout found);
     if callee.kind == E_FIELD {
-        let pass = receiver_pass(inout ck, e, ex, callee);
+        let mut pass = receiver_pass(inout ck, e, ex, callee);
+        if pass == P_INOUT && shared_element_view(inout ck, in user, in spans, ex, callee) {
+            pass = P_IN;
+        }
         if pass != P_SINK {
             mark(inout borrowed, callee.x);
         }
@@ -2701,8 +2777,10 @@ fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool, scope: u64, loo
         if around.start < scope {
             continue;
         }
+        // An earlier closure argument borrows its whole captured binding.
         if around.kind == E_CALL
-            && names_binding(in ck, root, site, around.start, moved.start, moved)
+            && (names_binding_overlapping(in ck, root, site, around.start, moved.start, moved, e)
+                || captured_later(in ck, root, around.start, moved.start))
         {
             return true;
         }
@@ -3596,6 +3674,15 @@ pub fn maybe_ownership_error(
                 {
                     return OWNERSHIP_LOOP_PLACE;
                 }
+            }
+            // The hidden view binding keeps its source lent: a move or write
+            // of the source in the body is E1531.
+            let view_source = shared_view_base(in ck, ex.x);
+            if view_source != NONE32
+                && bound_view_loop(in ck, ex.start)
+                && loop_place_touched(in ck, view_source, body.start, body.end)
+            {
+                return OWNERSHIP_VIEW_SOURCE;
             }
             if !lent_uses_ok(inout ck, ex, body) {
                 return OWNERSHIP_LENT;
