@@ -10,6 +10,64 @@ mod std_io_support;
 
 use std_io_support::{MODES, Mode, Temp, agree, check_driver, lit};
 
+#[test]
+fn child_input_round_trip_and_close() {
+    let sort = if cfg!(windows) {
+        "sort.exe"
+    } else {
+        "/usr/bin/sort"
+    };
+    let source = r#"use @vesper-std/process::{
+    command, pipe_input, send_input, close_input, stdio, stdout_stream, capture, spawn,
+    stdout, wait_timeout, release, discard, success
+};
+
+const DEADLINE_MS: u64 = 5000;
+
+pub fn round_trip() -> u64 eff [Ffi[StdProcess]] {
+    let mut c = command(in "SORT_PATH");
+    if !pipe_input(inout c) {
+        discard(sink c);
+        return 0;
+    }
+    stdio(inout c, stdout_stream(), capture());
+    let mut child = match spawn(sink c) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return 0,
+    };
+    let input = "b\r\na\r\n".as_bytes();
+    let sent = match send_input(inout child, in input, DEADLINE_MS) {
+        Result::Ok(n) => n == input.len(),
+        Result::Err(_) => false,
+    };
+    close_input(inout child);
+    close_input(inout child);
+    let closed = match send_input(inout child, in input, DEADLINE_MS) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    let ok = match wait_timeout(inout child, DEADLINE_MS) {
+        Result::Ok(Option::Some(status)) => success(status),
+        _ => false,
+    };
+    let bytes = stdout(in child);
+    release(sink child);
+    let expected = "a\r\nb\r\n".as_bytes();
+    if !sent || !closed || !ok || bytes.len() != expected.len() {
+        return 0;
+    }
+    for i in 0..expected.len() {
+        if bytes.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(1) {
+            return 0;
+        }
+    }
+    1
+}
+"#
+    .replace("SORT_PATH", sort);
+    assert_eq!(agree(&check_driver(&source), "round_trip", &MODES), 1);
+}
+
 const DRIVER: &str = r#"use @vesper-std/fs::IoError;
 use @vesper-std/process::{
     ExitStatus, Output, command, arg, env, env_remove, env_clear, cwd, stdio, discard, spawn,

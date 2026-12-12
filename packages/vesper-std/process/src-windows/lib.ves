@@ -1,5 +1,5 @@
 // @vesper-std/process (Windows): child processes directly over kernel32.
-use @vesper-std/fs::{IoError, error_of, invalid_input, program_not_found, unsupported, write_zero};
+use @vesper-std/fs::{IoError, error_of, invalid_input, program_not_found, write_zero};
 
 pub copy struct ExitStatus {
     pub code: i64,
@@ -87,6 +87,7 @@ pub linear struct ProcCommand {
 // `cut` is set once a captured stream went past `limit` bytes.
 pub linear struct ProcChild {
     h_process: u64,
+    stdin_h: u64,
     stdout_h: u64,
     stderr_h: u64,
     stdout_buf: ChunkSeq[u8],
@@ -1357,12 +1358,29 @@ fn spawn_command(
             },
         }
     }
-    let mut nul_in: u64 = 0;
+    let mut owned_input: u64 = 0;
+    let mut input_writer: u64 = 0;
     let h_in = if input != 0 {
         input
+    } else if c.stdin_mode == PIPE_INPUT_MODE {
+        match input_pipe() {
+            Result::Ok((r, w)) => {
+                owned_input = r;
+                input_writer = w;
+                r
+            },
+            Result::Err(error) => {
+                close_handle_if(out_r);
+                close_handle_if(out_w);
+                close_handle_if(err_r);
+                close_handle_if(err_w);
+                discard(sink c);
+                return Result::Err(error);
+            },
+        }
     } else if c.stdin_mode == null() {
-        nul_in = open_nul_handle(false);
-        nul_in
+        owned_input = open_nul_handle(false);
+        owned_input
     } else {
         StdProcess::GetStdHandle(StdProcess::STD_INPUT_HANDLE)
     };
@@ -1396,7 +1414,8 @@ fn spawn_command(
             close_handle_if(out_w);
             close_handle_if(err_r);
             close_handle_if(err_w);
-            close_handle_if(nul_in);
+            close_handle_if(owned_input);
+            close_handle_if(input_writer);
             close_handle_if(nul_out);
             close_handle_if(nul_err);
             discard(sink c);
@@ -1445,12 +1464,13 @@ fn spawn_command(
     free_heap_ptr(cwd_ptr);
     close_handle_if(out_w);
     close_handle_if(err_w);
-    close_handle_if(nul_in);
+    close_handle_if(owned_input);
     close_handle_if(nul_out);
     close_handle_if(nul_err);
     match res {
         Result::Ok(()) => {},
         Result::Err(error) => {
+            close_handle_if(input_writer);
             close_handle_if(out_r);
             close_handle_if(err_r);
             return Result::Err(error);
@@ -1464,6 +1484,7 @@ fn spawn_command(
                 let _ = StdProcess::WaitForSingleObject(pi.h_process, StdProcess::INFINITE);
                 close_handle_if(pi.h_thread);
                 close_handle_if(pi.h_process);
+                close_handle_if(input_writer);
                 close_handle_if(out_r);
                 close_handle_if(err_r);
                 return Result::Err(error);
@@ -1475,6 +1496,7 @@ fn spawn_command(
     close_handle_if(pi.h_thread);
     Result::Ok(ProcChild {
         h_process: pi.h_process,
+        stdin_h: input_writer,
         stdout_h: out_r,
         stderr_h: err_r,
         stdout_buf: ChunkSeq::new[u8](),
@@ -1573,6 +1595,7 @@ fn read_exit_status(process: u64) -> Result[ExitStatus, IoError] eff [Ffi[StdPro
 }
 
 fn finish(inout ch: ProcChild) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
+    close_input(inout ch);
     let status = read_exit_status(ch.h_process);
     close_handle_if(ch.h_process);
     ch.h_process = 0;
@@ -1691,6 +1714,7 @@ pub fn child_id(in ch: ProcChild) -> u64 eff [Ffi[StdProcess]] {
 pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
     let ProcChild {
         h_process,
+        stdin_h,
         stdout_h,
         stderr_h,
         stdout_buf,
@@ -1700,6 +1724,7 @@ pub fn release(sink ch: ProcChild) eff [Ffi[StdProcess]] {
         limit,
         cut,
     } = ch;
+    close_handle_if(stdin_h);
     close_handle_if(stdout_h);
     close_handle_if(stderr_h);
     if !waited && h_process != 0 {
@@ -2078,20 +2103,70 @@ pub fn write_all(stream: u64, in data: Slice[u8]) -> Result[u64, IoError] eff [F
     Result::Ok(done)
 }
 
-// This target has no writable child input stream.
-pub fn pipe_input(inout _: ProcCommand) -> bool eff [Ffi[StdProcess]] {
-    false
+const PIPE_INPUT_MODE: u32 = 3;
+const INPUT_RETRY_MILLIS: u32 = 1;
+
+// Only the parent writer is nonblocking. The child's reader keeps its
+// ordinary blocking stdin semantics and is duplicated by the launcher.
+fn input_pipe() -> Result[(u64, u64), IoError] eff [Ffi[StdProcess]] {
+    let (reader, writer) = match make_pipe() {
+        Result::Ok(pair) => pair,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let mut mode = StdProcess::PIPE_NOWAIT;
+    let (ok, error) = StdProcess::SetNamedPipeHandleState(writer, inout mode, 0, 0);
+    if ok == 0 {
+        close_handle_if(reader);
+        close_handle_if(writer);
+        return Result::Err(error_of(widen_u64(error)));
+    }
+    Result::Ok((reader, writer))
+}
+
+pub fn pipe_input(inout command: ProcCommand) -> bool eff [Ffi[StdProcess]] {
+    command.stdin_mode = PIPE_INPUT_MODE;
+    true
 }
 
 pub fn send_input(
-    inout _child: ProcChild,
-    in _bytes: Slice[u8],
-    _deadline: u64
+    inout child: ProcChild,
+    in bytes: Slice[u8],
+    millis: u64
 ) -> Result[u64, IoError] eff [Ffi[StdProcess]] {
-    Result::Err(io_err(unsupported()))
+    if child.waited || !valid_handle(child.stdin_h) {
+        return Result::Err(io_err(invalid_input()));
+    }
+    let origin = StdProcess::GetTickCount64();
+    let mut sent: u64 = 0;
+    while sent < bytes.len() {
+        let mut count: u32 = 0;
+        let (ok, error) = StdProcess::WriteFile(
+            child.stdin_h,
+            in bytes[sent..bytes.len()],
+            inout count,
+            0
+        );
+        if ok == 0 {
+            return Result::Err(error_of(widen_u64(error)));
+        }
+        sent = wrapping_add(sent, widen_u64(count));
+        if sent == bytes.len() || wrapping_sub(StdProcess::GetTickCount64(), origin) >= millis {
+            break;
+        }
+        if count == 0 {
+            StdProcess::Sleep(INPUT_RETRY_MILLIS);
+            if wrapping_sub(StdProcess::GetTickCount64(), origin) >= millis {
+                break;
+            }
+        }
+    }
+    Result::Ok(sent)
 }
 
-pub fn close_input(inout _: ProcChild) eff [Ffi[StdProcess]] {}
+pub fn close_input(inout child: ProcChild) eff [Ffi[StdProcess]] {
+    close_handle_if(child.stdin_h);
+    child.stdin_h = 0;
+}
 
 const NANOSECONDS_PER_SECOND: u64 = 1000000000;
 
