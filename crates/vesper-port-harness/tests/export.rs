@@ -6,11 +6,17 @@
 //! [`vesper_port_harness::COMPILER_ENV`], as a process (#2836): this crate
 //! no longer links the Rust compiler. Bazel passes it. Under Cargo the
 //! test falls back to the workspace's `target/debug/vesper` and otherwise
-//! says so and passes.
+//! says so and passes. SH7 qualification requires the CLI produced by the
+//! executable differential and keeps the independent compiler as an oracle.
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use vesper_port_harness::stage2::backend::Backend;
 
+#[path = "stage2_executable/foreign_object.rs"]
+mod foreign_object;
+
+const SH7_COMPILER_ENV: &str = "VESPER_SH7_COMPILER";
 /// The export ABI the interface file names.
 const EXPORT_ABI: &str = "vesper.native.export-abi/1";
 /// The pilot's library name (and symbol prefix).
@@ -30,6 +36,9 @@ fn bazel() -> bool {
 /// The compiler: [`vesper_port_harness::COMPILER_ENV`], else the
 /// workspace's debug build when it exists.
 fn compiler() -> Option<PathBuf> {
+    if Backend::from_environment().unwrap() == Backend::Sh7 {
+        return Some(qualified_compilers().0.clone());
+    }
     if let Some(path) = std::env::var_os(vesper_port_harness::COMPILER_ENV) {
         let path = PathBuf::from(path);
         return Some(std::fs::canonicalize(&path).unwrap_or(path));
@@ -54,6 +63,33 @@ fn compiler() -> Option<PathBuf> {
         vesper_port_harness::COMPILER_ENV
     );
     None
+}
+
+fn qualified_compilers() -> &'static (PathBuf, PathBuf) {
+    static PAIR: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
+    PAIR.get_or_init(|| {
+        let required = |name: &str| {
+            let path = std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| panic!("SH7 qualification requires {name}"));
+            std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        let candidate = required(SH7_COMPILER_ENV);
+        let reference = required(vesper_port_harness::COMPILER_ENV);
+        let digest = |path: &Path| {
+            let mut hasher = blake3::Hasher::new();
+            hasher
+                .update_reader(std::fs::File::open(path).unwrap())
+                .unwrap();
+            hasher.finalize()
+        };
+        assert_ne!(
+            digest(&candidate),
+            digest(&reference),
+            "SH7 needs an independent reference compiler"
+        );
+        (candidate, reference)
+    })
 }
 
 /// What one `vesper build --lib` produced.
@@ -222,6 +258,20 @@ fn objects_build_for_every_hosted_target() {
         let a = pilot_library(&compiler, Some(target));
         let b = pilot_library(&compiler, Some(target));
         assert_eq!(a.object, b.object, "{target}: objects are deterministic");
+        let reference = if Backend::from_environment().unwrap() == Backend::Sh7 {
+            pilot_library(&qualified_compilers().1, Some(target))
+        } else {
+            b
+        };
+        assert_eq!(
+            a.interface, reference.interface,
+            "{target}: ABI metadata differs"
+        );
+        assert_eq!(
+            a.binding, reference.binding,
+            "{target}: Rust binding differs"
+        );
+        foreign_object::compare(target, &a.object, &reference.object).unwrap();
         let found = a
             .object
             .windows(symbol.len())

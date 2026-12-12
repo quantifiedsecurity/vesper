@@ -11,7 +11,7 @@ builds these with `//:vesper-port-builder.wasm` on x86_64 Linux without
 `--config=stage2-ports`, still falling back to `//:vesper_shipped_compiler` if the
 builder declines. crates/vesper-port-harness/tests/stage2_builder.rs fails if
 a listed library's Stage 2 object is declined or does not reproduce, so add a
-library here in the PR that makes its object build (and raise `MIN_OBJECTS`).
+library here in the PR that makes its object build. The test reads both lists.
 
 Keep one quoted name per line: the differential reads this file.
 """

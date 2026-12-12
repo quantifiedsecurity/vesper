@@ -33,6 +33,9 @@
 //!    `<target dir>/vesper-port-compiler`, so a plain
 //!    `cargo test -p <crate>` works with nothing installed.
 //!
+//! With [`stage2::backend::BACKEND_ENV`] set to `sh7` for qualification,
+//! the builder is required and prebuilt, skipped and fallback builds fail.
+//!
 //! Under `cargo clippy`, or with [`CHECK_ONLY_ENV`] set to `1`, no object
 //! is built (nothing links one) and no binding is checked; the crate still
 //! gets [`CFG`], so the same code is linted and type-checked.
@@ -46,6 +49,7 @@
 //!     .rust_types("crate")
 //!     .build();
 //! ```
+use stage2::backend::{BACKEND_ENV, Backend};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -100,6 +104,38 @@ fn check_only_build() -> bool {
         std::env::var_os(CLIPPY_ENV).as_deref(),
         std::env::var(CHECK_ONLY_ENV).ok().as_deref(),
     )
+}
+
+/// Decide whether Cargo will run a Stage 2 builder before resolving any
+/// reference compiler, prebuilt library, or check-only shortcut.
+fn port_builder(
+    backend: Backend,
+    library: &str,
+    configured: Option<OsString>,
+    check_only: bool,
+    prebuilt: bool,
+) -> Result<Option<PathBuf>, String> {
+    let builder = configured.filter(|s| !s.is_empty()).map(PathBuf::from);
+    if backend.forbids_fallback() {
+        let why = if check_only {
+            Some(format!(
+                "unset {CHECK_ONLY_ENV} and {CLIPPY_ENV} to compile ports"
+            ))
+        } else if prebuilt {
+            Some("cannot qualify a prebuilt port object".to_owned())
+        } else if builder.is_none() {
+            Some(format!("set {} to a raw builder", stage2::BUILDER_ENV))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return Err(format!(
+                "{BACKEND_ENV}={} for {library}: {why}",
+                backend.name()
+            ));
+        }
+    }
+    Ok(builder)
 }
 
 /// One Vesper library linked into the crate being built.
@@ -206,7 +242,7 @@ impl Port {
             stage2::WASMTIME_ENV,
             stage2::WASMTIME_FALLBACK_ENV,
             stage2::VERBOSE_ENV,
-            stage2::backend::BACKEND_ENV,
+            BACKEND_ENV,
             &object_env,
             &binding_env,
         ] {
@@ -218,6 +254,16 @@ impl Port {
             Some(_) => None,
             None => std::env::var_os(own).or_else(|| std::env::var_os(shared)),
         };
+        let backend = Backend::from_environment()?;
+        let prebuilt_object = prebuilt_env(&object_env, OBJECT_ENV);
+        let check_only = check_only_build();
+        let builder = port_builder(
+            backend,
+            &self.library,
+            std::env::var_os(stage2::BUILDER_ENV),
+            check_only,
+            prebuilt_object.is_some(),
+        )?;
         if std::env::var_os(IN_COMPILER_BUILD_ENV).is_some() {
             return Err(format!(
                 "{} is port-backed but is being built inside the vesper compiler's own \
@@ -240,10 +286,10 @@ impl Port {
             // prebuilt object or compiles no port needs no source directory,
             // and Bazel's build-script directory has no package beside the
             // crate (a hybrid module that lives in packages/, #6811).
-            Err(_) if check_only_build() || prebuilt_env(&object_env, OBJECT_ENV).is_some() => {}
+            Err(_) if check_only || prebuilt_object.is_some() => {}
             Err(e) => return Err(e),
         }
-        if check_only_build() {
+        if check_only {
             return Ok(());
         }
         let extension = if target.contains("windows") {
@@ -252,7 +298,7 @@ impl Port {
             "o"
         };
         let object = out.join(format!("vesper_{}.{extension}", self.library));
-        let generated = match prebuilt_env(&object_env, OBJECT_ENV) {
+        let generated = match prebuilt_object {
             Some(prebuilt) => {
                 if !self.edits.is_empty() {
                     return Err(format!(
@@ -275,8 +321,23 @@ impl Port {
                 let input = prepare_source(&source, &out.join("edited"), &self.edits)?;
                 let binding = out.join(format!("vesper_{}_binding.rs", self.library));
                 let interface = out.join(format!("vesper_{}.json", self.library));
-                if self.stage2_built(&input, &target, &out, &object, &interface, &binding)? {
-                    return self.finish(&dir, &source, &target, &object, Some(binding));
+                if let Some(builder) = builder {
+                    println!("cargo:rerun-if-changed={}", builder.display());
+                    let request = stage2::Request {
+                        builder: &builder,
+                        wasmtime: &stage2::wasmtime(),
+                        package: &input,
+                        library: &self.library,
+                        target: &target,
+                        object: &object,
+                        interface: &interface,
+                        binding: &binding,
+                        rust_types: self.types_path.as_deref(),
+                        scratch: &out.join("stage2"),
+                    };
+                    if self.stage2_built(&request, &out, backend)? {
+                        return self.finish(&dir, &source, &target, &object, Some(binding));
+                    }
                 }
                 let compiler = compiler()?;
                 let mut command = Command::new(&compiler);
@@ -312,45 +373,20 @@ impl Port {
         self.finish(&dir, &source, &target, &object, generated)
     }
 
-    /// Build the outputs with the Stage 2 port builder when
-    /// [`stage2::BUILDER_ENV`] names one. False when it is off or declines
-    /// any output (the Rust compiler then builds all three).
+    /// False only when the selected backend allows a fallback.
     fn stage2_built(
         &self,
-        input: &Path,
-        target: &str,
+        request: &stage2::Request<'_>,
         out: &Path,
-        object: &Path,
-        interface: &Path,
-        binding: &Path,
+        backend: Backend,
     ) -> Result<bool, String> {
-        let Some(builder) = std::env::var_os(stage2::BUILDER_ENV) else {
-            return Ok(false);
-        };
-        let builder = PathBuf::from(builder);
-        println!("cargo:rerun-if-changed={}", builder.display());
-        let wasmtime = stage2::wasmtime();
-        let request = stage2::Request {
-            builder: &builder,
-            wasmtime: &wasmtime,
-            package: input,
-            library: &self.library,
-            target,
-            object,
-            interface,
-            binding,
-            rust_types: self.types_path.as_deref(),
-            scratch: &out.join("stage2"),
-        };
-        let outcome = stage2::build_cached(&request, &out.join("vesper-port-cas"));
+        let outcome = stage2::build_cached(request, &out.join("vesper-port-cas"), backend);
         let built = matches!(outcome, Ok(o) if o.built());
-        let backend = stage2::backend::Backend::from_environment()?;
-        if !built && backend.forbids_fallback(&self.library) {
+        if !built && backend.forbids_fallback() {
             return Err(format!(
                 "the Stage 2 port builder did not build {} and {} forbids leaving it to the \
                  Rust compiler: {outcome:?}",
-                self.library,
-                stage2::backend::BACKEND_ENV
+                self.library, BACKEND_ENV
             ));
         }
         if !built && std::env::var(stage2::VERBOSE_ENV).as_deref() == Ok("1") {
@@ -560,6 +596,12 @@ pub fn check_binding(path: &Path, expected: &str) -> Result<(), String> {
         return Ok(());
     }
     if std::env::var(BLESS_ENV).as_deref() == Ok("1") {
+        if Backend::from_environment()? == Backend::Sh7 {
+            return Err(format!(
+                "cannot rewrite {} during SH7 qualification",
+                path.display()
+            ));
+        }
         return std::fs::write(path, expected).map_err(|e| format!("{}: {e}", path.display()));
     }
     Err(format!(
@@ -1037,7 +1079,43 @@ fn env(name: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_only, vsys_target};
+    use super::{Backend, check_only, port_builder, vsys_target};
+
+    #[test]
+    fn sh7_requires_a_builder_for_every_port_including_unlisted_ones() {
+        let builder = || Some("builder.wasm".into());
+        for library in ["pilot", "unlisted"] {
+            for (configured, check_only, prebuilt) in [
+                (None, false, false),
+                (Some("".into()), false, false),
+                (builder(), true, false),
+                (builder(), false, true),
+            ] {
+                let error = port_builder(
+                    Backend::Sh7,
+                    library,
+                    configured.clone(),
+                    check_only,
+                    prebuilt,
+                )
+                .unwrap_err();
+                assert!(error.contains(library), "{error}");
+                port_builder(
+                    Backend::Cranelift,
+                    library,
+                    configured,
+                    check_only,
+                    prebuilt,
+                )
+                .unwrap();
+            }
+            assert!(
+                port_builder(Backend::Sh7, library, builder(), false, false)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
 
     #[test]
     fn clippy_and_the_check_only_flag_skip_port_builds() {

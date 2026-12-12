@@ -5,7 +5,7 @@
 //! [`vesper_port_harness::stage2::BUILDER_ENV`].
 //!
 //! ```text
-//! vesper-port-build --builder <wasm> --wasmtime <cli> --vesper <compiler>
+//! vesper-port-build --builder <wasm> --wasmtime <cli> [--vesper <compiler>]
 //!     --library <name> [--target <triple>] --input <package or .ves>
 //!     --object <out> --interface <out> --binding <out>
 //!     [--rust-types <path>]
@@ -14,8 +14,8 @@
 //! Bazel supplies `--precompiled-builder` instead of `--builder` when it
 //! has already compiled the component with the same pinned Wasmtime CLI.
 //!
-//! Without `--target` (a configuration with no Vesper target) the Rust
-//! compiler builds the port for the host, as before.
+//! Without `--target` the Rust compiler builds the port for the host,
+//! except during SH7 qualification, which requires the raw builder.
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -439,8 +439,10 @@ fn main_inner() -> Result<(), String> {
         }
         _ => (),
     }
-    let a = parse()?;
-    let vesper = need(a.vesper, "--vesper")?;
+    build_port(parse()?, Backend::from_environment()?)
+}
+
+fn build_port(a: Args, backend: Backend) -> Result<(), String> {
     let library = need(a.library, "--library")?;
     let input = need(a.input, "--input")?;
     let object = need(a.object, "--object")?;
@@ -464,17 +466,14 @@ fn main_inner() -> Result<(), String> {
         } else {
             stage2::build(&request)
         };
+        if backend.forbids_fallback() {
+            return outcome.and_then(|o| o.require_built(&request)).map(|_| ()).map_err(|e| {
+                format!("the Stage 2 port builder did not build {library}, and {BACKEND_ENV} forbids fallback: {e}")
+            });
+        }
         match outcome {
             Ok(o) if o.built() => return Ok(()),
             outcome => {
-                // The SH7 gate (#6826): a fallback to the Rust compiler would
-                // give the port tests a Cranelift object.
-                if Backend::from_environment()?.forbids_fallback(&library) {
-                    return Err(format!(
-                        "the Stage 2 port builder did not build {library}, and {BACKEND_ENV} \
-                         forbids leaving it to the Rust compiler: {outcome:?}"
-                    ));
-                }
                 // A listed library always says so: its object should be
                 // Stage 2's, and a builder that cannot run at all would
                 // otherwise leave every listed port on Rust unnoticed (#6549).
@@ -491,7 +490,13 @@ fn main_inner() -> Result<(), String> {
                 }
             }
         }
+    } else if backend.forbids_fallback() {
+        return Err(format!(
+            "{BACKEND_ENV}={} requires --builder, --wasmtime and --target for {library}",
+            backend.name()
+        ));
     }
+    let vesper = need(a.vesper, "--vesper")?;
     let mut command = Command::new(&vesper);
     command.args(["build", "--lib", "--lib-name", &library]);
     if let Some(target) = &a.target {
@@ -533,6 +538,29 @@ mod shipping_tests {
     use super::*;
 
     #[test]
+    fn sh7_rejects_incomplete_port_requests_before_invoking_the_reference() {
+        for missing in ["--builder", "--wasmtime", "--target"] {
+            let args = Args {
+                builder: (missing != "--builder").then(|| "builder.wasm".into()),
+                wasmtime: (missing != "--wasmtime").then(|| "wasmtime".into()),
+                target: (missing != "--target").then(|| "x86_64-unknown-linux-gnu".into()),
+                library: Some("unlisted".into()),
+                vesper: Some("unavailable-reference".into()),
+                input: Some("sample".into()),
+                object: Some("sample.o".into()),
+                interface: Some("sample.json".into()),
+                binding: Some("sample.rs".into()),
+                ..Args::default()
+            };
+            let error = build_port(args, Backend::Sh7).unwrap_err();
+            assert!(
+                error.contains(BACKEND_ENV) && error.contains(missing),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn interrupted_shipping_scratch_does_not_block_the_next_request() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("vesper");
@@ -554,10 +582,18 @@ mod shipping_tests {
         )
         .unwrap();
         let missing_runtime = dir.path().join("missing-wasmtime");
+        let builder = dir.path().join("builder.wasm");
+        let command = wat::parse_str(
+            r#"(component
+                (core module (func (export "wasi:cli/run@0.2.0#run")))
+                (instance (export "wasi:cli/run@0.2.0")))"#,
+        )
+        .unwrap();
+        std::fs::write(&builder, command).unwrap();
 
         let error = stage2_exe(&[
             missing_runtime.clone().into_os_string(),
-            "builder.wasm".into(),
+            builder.into_os_string(),
             "packages/retry".into(),
             output.as_os_str().into(),
             sources.into_os_string(),

@@ -1,0 +1,156 @@
+"""Exercise capability-driven verification across the parked native request."""
+
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./lib/binary-fixture.axl", "le", "read_le", "write_bytes")
+
+_FIXTURES = "tests/fixtures/capability_verifiers/"
+_REALTIME = "crates/vesper-port-harness/tests/stage2_executable/declined_realtime/src/main.ves"
+_GENERIC = "accept/consttime_generic.ves"
+_SELECT = "accept/consttime_select.ves"
+_CANONICAL = "accept/detfloat_canonical.ves"
+_FLOAT_REMAINDER = "reject/realtime_fmod.ves"
+_CLOSURE = "reject/realtime_closure_fmod.ves"
+_REQUIRED = [_GENERIC, _SELECT, _CANONICAL, _FLOAT_REMAINDER, _CLOSURE]
+_EXPECT = "// expect: "
+_FLOAT_ENTRY = "fn main() -> f64"
+_STATUS = "object 0"
+_REFUSED = "object 2"
+_PARKED = "object 7"
+_MALFORMED = "malformed native-lib request"
+_VERIFIED = "verified "
+_FINDING = "error["
+_NOTE = "note: "
+_WORD = 8
+_STRINGS = ["triple", "ISA flags", "module name"]
+_VERIFY_SOURCE = 2
+_MANIFEST = """[package]
+name = "@sh7/capability"
+version = "0.1.0"
+edition = "2026"
+"""
+# The executable builder requires an integer entry point. Keep the whole
+# floating-point computation in both compilers' input and observe its sign.
+_FLOAT_DRIVER = """
+pub fn main() -> u64 {
+    if sample_energy() > 0.0 { 1 } else { 0 }
+}
+"""
+
+def _cases(ctx, root):
+    found = []
+    for kind in ["accept", "reject"]:
+        for entry in ctx.std.fs.read_dir(root + "/" + _FIXTURES + kind):
+            if entry.path.endswith(".ves"):
+                found.append(kind + "/" + entry.path.rpartition("/")[-1])
+    for required in _REQUIRED:
+        if required not in found:
+            fail("missing verifier fixture " + required)
+    return [_REALTIME] + [_FIXTURES + case for case in sorted(found)]
+
+def _run(ctx, cwd, binary, argv):
+    answer = command(ctx, binary, argv, cwd, {"VESPER_BUILD_UI": "simple"}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    return (exit_code(answer.status), answer.stdout, answer.stderr)
+
+def _skip_bytes(data, offset):
+    return offset + _WORD + read_le(data, offset, _WORD)
+
+def _missing_section(ctx, directory, runtime, builder, target):
+    # Corrupt real parked requests. Neither a missing source table nor
+    # an unmarked extra table may select the ordinary unverified path.
+    argv = [
+        "run", "--dir", directory + "::.", "--argv0", "exe-builder", builder,
+        "sample", target, "request",
+    ]
+    check(ctx, runtime, argv + ["request-status", "request"], directory)
+    if ctx.std.fs.read_to_string(directory + "/request-status").strip() != _PARKED:
+        fail("could not park the verifier request")
+    path = directory + "/request"
+    data = ctx.std.fs.open(path).read()
+    cursor = 0
+    for _ in _STRINGS:
+        cursor = _skip_bytes(data, cursor)
+    flags = cursor + _WORD  # skip keep-clif
+    options = read_le(data, flags, _WORD)
+    cursor = flags + _WORD
+    exports = read_le(data, cursor, _WORD)
+    cursor += _WORD
+    for _ in range(exports):
+        cursor = _skip_bytes(data, _skip_bytes(data, cursor))
+    cursor = _skip_bytes(data, cursor)  # calls
+    if not (options & _VERIFY_SOURCE) or cursor >= len(data) or _skip_bytes(data, cursor) != len(data):
+        fail("missing verifier source metadata")
+    unmarked = data[:flags] + le(options - _VERIFY_SOURCE, _WORD) + data[flags + _WORD:]
+    for name, malformed in [("missing", data[:cursor]), ("unmarked", unmarked)]:
+        write_bytes(ctx, path, malformed)
+        check(ctx, runtime, argv + [name, "walk"], directory)
+        status = ctx.std.fs.read_to_string(directory + "/" + name)
+        if not status.startswith(_REFUSED + "\n") or _MALFORMED not in status:
+            fail("accepted %s verifier metadata: %s" % (name, status))
+
+def _verdict(text):
+    # Discard only the CLI and builder status lines. Source path, line,
+    # column, every note and each complete finding must match verbatim.
+    return [line for line in text.splitlines() if line.startswith(_NOTE) or _FINDING in line]
+
+def _check_case(ctx, root, scratch, runtime, builder, reference, target, path):
+    source = ctx.std.fs.read_to_string(root + "/" + path)
+    expected = [line.removeprefix(_EXPECT) for line in source.splitlines() if line.startswith(_EXPECT)]
+    if ("/reject/" in path) != bool(expected):
+        fail("missing or unexpected verifier rule in " + path)
+    if _FLOAT_ENTRY in source:
+        source = source.replace(_FLOAT_ENTRY, "fn sample_energy() -> f64") + _FLOAT_DRIVER
+    elif "pub fn main(" not in source:
+        source = source.replace("fn main(", "pub fn main(")
+    directory = scratch + "/" + path.rpartition("/")[-1].removesuffix(".ves")
+    ctx.std.fs.create_dir_all(directory + "/sample/src")
+    ctx.std.fs.write(directory + "/sample/Loom.toml", _MANIFEST)
+    ctx.std.fs.write(directory + "/sample/src/main.ves", source)
+    ref_code, _, ref_err = _run(ctx, directory, reference, ["build", "--target", target, "sample", "-o", "reference"])
+    code, _, err = _run(ctx, directory, runtime, [
+        "run", "--dir", directory + "::.", "--argv0", "exe-builder", builder,
+        "sample", target, "candidate.o", "status",
+    ])
+    report = ctx.std.fs.try_read_to_string(directory + "/status") or ""
+    if code != 0 or not report:
+        return "builder failed: " + err
+    if expected:
+        if ref_code != 1 or not report.startswith(_REFUSED + "\n"):
+            return "expected verifier rejection: reference=%s, candidate=%s" % (ref_err, report)
+        for rule in expected:
+            token = _FINDING + rule + "]"
+            if token not in ref_err or token not in report:
+                return "expected %s: reference=%s, candidate=%s" % (token, ref_err, report)
+        if _verdict(ref_err) != _verdict(report):
+            return "finding mismatch: reference=%s, candidate=%s" % (ref_err, report)
+        if ctx.std.fs.metadata(directory + "/candidate.o").size:
+            return "refused build published object bytes"
+    else:
+        if ref_code != 0 or _VERIFIED not in ref_err or report.strip() != _STATUS:
+            return "expected verification: reference=%s, candidate=%s" % (ref_err, report)
+        if err != ref_err:
+            return "verdict mismatch: reference=%s, candidate=%s" % (ref_err, err)
+        check(ctx, "cc", ["candidate.o", "-lm", "-o", "candidate"], directory)
+        baseline = _run(ctx, directory, directory + "/reference", [])
+        answer = _run(ctx, directory, directory + "/candidate", [])
+        if answer != baseline:
+            return "execution mismatch: reference=%s, candidate=%s" % (baseline, answer)
+        if path == _REALTIME:
+            _missing_section(ctx, directory, runtime, builder, target)
+    return ""
+
+def qualify_verifiers(ctx, root, builder, reference):
+    runtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    target = capture(ctx, "rustc", ["--print", "host-tuple"], root).strip()
+    scratch = scratch_dir(ctx, "vesper-sh7-verifiers-")
+    cases = _cases(ctx, root)
+    failures = []
+    for path in cases:
+        problem = _check_case(ctx, root, scratch, runtime, root_path(root, builder), root_path(root, reference), target, path)
+        if problem:
+            failures.append(path + ": " + problem)
+        else:
+            ctx.std.io.stdout.write(path + " passed\n")
+    if failures:
+        ctx.std.process.exit(1, "\n".join(failures))
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % len(cases))
+    return 0

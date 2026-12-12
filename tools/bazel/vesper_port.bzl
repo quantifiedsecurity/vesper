@@ -28,6 +28,8 @@ R1, #2834). A port with `edits` (a deliberately divergent object) stays with
 Under `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag),
 every port tries the builder first the same way (#2666). The builder itself
 is built with the flag off.
+Under `--config=sh7-ports`, every port runs the explicit raw SH7 builder
+with the reference compiler omitted from the action and its dependencies.
 
 Port objects must never be dependencies of `//:vesper` or of
 `//crates/vesper-codegen-verified`; crates/vesper-port-harness/BUILD.bazel
@@ -98,9 +100,10 @@ vesper_package = rule(
 )
 
 Stage2PortToolsInfo = provider(
-    doc = "What vesper_port_object needs to try the Stage 2 port builder; all None when off.",
+    doc = "Tools used to build a port. The SH7 action has only a builder.",
     fields = {
         "builder": "The Wasm or precompiled port builder (a File), or None.",
+        "compiler": "The shipped compiler (FilesToRunProvider), absent for SH7 qualification.",
         "tool": "`vesper-port-build` (FilesToRunProvider), or None.",
         "wasmtime": "The pinned wasmtime CLI (FilesToRunProvider), or None.",
     },
@@ -108,6 +111,8 @@ Stage2PortToolsInfo = provider(
 
 _STAGE2_PORTS = "//tools/bazel:stage2_ports"
 _NO_STAGE2_PORTS = "//tools/bazel:no_stage2_ports"
+_BACKEND_ENV = "VESPER_STAGE2_BACKEND"
+_BACKEND_SH7 = "sh7"
 
 # The builder on the platform the differential checks STAGE2_OBJECTS on
 # (x86_64 Linux), and `_STAGE2_PORTS` elsewhere.
@@ -132,11 +137,18 @@ _without_stage2_ports = transition(
 )
 
 def _stage2_port_tools_impl(ctx):
+    compiler = ctx.attr.compiler[DefaultInfo].files_to_run if ctx.attr.compiler else None
+
     # A transitioned attribute is a list, empty when the label is unset.
-    if not ctx.files.builder:
-        return [Stage2PortToolsInfo(builder = None, tool = None, wasmtime = None)]
+    if not ctx.attr.builder and compiler:
+        return [Stage2PortToolsInfo(builder = None, compiler = compiler, tool = None, wasmtime = None)]
+    if not compiler and (len(ctx.files.builder) != 1 or ctx.files.builder[0].extension != "wasm"):
+        fail("--config=sh7-ports requires --//tools/bazel:sh7_builder=<label> providing one raw .wasm component")
+    if len(ctx.files.builder) != 1 or ctx.files.builder[0].extension not in ["wasm", "cwasm"]:
+        fail("expected one .wasm or .cwasm Stage 2 builder")
     return [Stage2PortToolsInfo(
         builder = ctx.files.builder[0],
+        compiler = compiler,
         tool = ctx.attr.tool[DefaultInfo].files_to_run,
         wasmtime = ctx.attr.wasmtime[DefaultInfo].files_to_run,
     )]
@@ -150,9 +162,16 @@ names one of these. Its default names one without a builder, so a query of
 a port object's dependencies never reaches the builder.""",
     attrs = {
         "builder": attr.label(
-            allow_single_file = [".wasm", ".cwasm"],
+            # Check the file count and extension in the implementation so
+            # the empty SH7 flag default reports the required label.
+            allow_files = True,
             cfg = _without_stage2_ports,
             doc = "`//:vesper-port-builder.cwasm` or the raw Wasm component.",
+        ),
+        "compiler": attr.label(
+            executable = True,
+            cfg = "target",
+            doc = "The shipped compiler without its tools, omitted to require SH7 on every port.",
         ),
         "tool": attr.label(
             executable = True,
@@ -236,7 +255,13 @@ def _vesper_port_object_impl(ctx):
         args = ctx.actions.args()
         args.add("--precompiled-builder" if builder.extension == "cwasm" else "--builder", builder)
         args.add("--wasmtime", wasmtime)
-        args.add("--vesper", ctx.executable._vesper)
+        tools = [stage2.wasmtime]
+        env = {}
+        if stage2.compiler:
+            args.add("--vesper", stage2.compiler.executable)
+            tools.append(stage2.compiler)
+        else:
+            env[_BACKEND_ENV] = _BACKEND_SH7
         args.add("--library", ctx.attr.library)
         args.add("--target", ctx.attr.target)
         args.add("--input", input_path)
@@ -249,7 +274,8 @@ def _vesper_port_object_impl(ctx):
             executable = stage2.tool,
             arguments = [args],
             inputs = inputs + [builder],
-            tools = [ctx.attr._vesper[DefaultInfo].files_to_run, stage2.wasmtime],
+            tools = tools,
+            env = env,
             outputs = [out, interface, binding],
             mnemonic = "VesperLibStage2",
             progress_message = "Compiling Vesper library %s with the Stage 2 port builder" % ctx.attr.library,
@@ -266,7 +292,7 @@ def _vesper_port_object_impl(ctx):
         if ctx.attr.rust_types:
             args.add("--rust-types", ctx.attr.rust_types)
         ctx.actions.run(
-            executable = ctx.executable._vesper,
+            executable = stage2.compiler,
             arguments = [args],
             inputs = inputs,
             outputs = [out, interface, binding],
@@ -297,13 +323,6 @@ vesper_port_object = rule(
         "rust_types": attr.string(doc = "`--rust-types` for the generated binding (for example `crate`)."),
         "src": attr.label(allow_single_file = [".ves"], doc = "One `.ves` file (instead of `package`)."),
         "target": attr.string(doc = "Target triple; use VESPER_TARGET."),
-        "_vesper": attr.label(
-            # The shipped compiler without its tools: the tools link port
-            # objects, so //:vesper_shipped would be a cycle.
-            default = "//:vesper_shipped_compiler",
-            executable = True,
-            cfg = "target",
-        ),
         "_stage2_ports": attr.label(
             default = _stage2_tools,
             providers = [Stage2PortToolsInfo],

@@ -1,15 +1,29 @@
 """Run the Cargo port shards with a shared compiler."""
 
-load("./lib/process.axl", "check")
+load("./lib/process.axl", "check", "root_path")
 load("./port-abi.axl", "port_compiler", "run_port_abi")
 load("./port-shards.axl", "load_port_harness_plan")
+
+_BACKEND = "VESPER_STAGE2_BACKEND"
+_SH7 = "sh7"
+_CANDIDATE = "VESPER_SH7_COMPILER"
 
 def _port_harness(ctx: TaskContext) -> int:
     task_root = ctx.std.env.aspect_root_dir()
     root = ctx.std.env.var("PLATFORM_WORKSPACE") or task_root
     compiler = port_compiler(ctx, root)
     env = {"VESPER_PORT_COMPILER": compiler}
-    ctx.std.io.stdout.write("compiling ports with " + compiler + "\n")
+    candidate = None
+    if ctx.std.env.var(_BACKEND) == _SH7:
+        candidate = ctx.std.env.var(_CANDIDATE)
+        if not candidate:
+            ctx.std.process.exit(1, "SH7 qualification requires " + _CANDIDATE)
+        candidate = root_path(root, candidate)
+        info = ctx.std.fs.try_metadata(candidate)
+        if info == None or not info.is_file or not info.size or candidate == root_path(root, compiler):
+            ctx.std.process.exit(1, "SH7 requires a built candidate distinct from the reference: " + candidate)
+        env[_CANDIDATE] = candidate
+    ctx.std.io.stdout.write("compiling ports with " + (candidate or compiler) + "\n")
 
     plan, own_plan = load_port_harness_plan(ctx, root)
     shard = ctx.std.env.var("VESPER_PORT_HARNESS_SHARD") or ""
@@ -32,6 +46,14 @@ def _port_harness(ctx: TaskContext) -> int:
     if abi_only:
         ctx.std.io.stdout.write("export ABI tier done (VESPER_PORT_HARNESS_SCOPE=abi); ports run on Linux\n")
         return 0
+
+    # The ABI tier runs the executable differentials, which need both CLIs.
+    # Direct consumers in the crate suites (sim-host, lint facts, Resonance
+    # realtime verification) must run the candidate, including when an outer
+    # environment configured VESPER_COMPILER for a developer build.
+    if candidate:
+        env["VESPER_PORT_COMPILER"] = candidate
+        env["VESPER_COMPILER"] = candidate
 
     for index, checks in enumerate(plan, start = 1):
         if shard and shard != str(index):

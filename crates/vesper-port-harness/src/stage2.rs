@@ -9,7 +9,10 @@
 //!
 //! [`BUILDER_ENV`] turns it on for [`crate::Port::build`];
 //! `vesper-port-build` (src/bin) does the same for
-//! tools/bazel/vesper_port.bzl under `--config=stage2-ports`.
+//! tools/bazel/vesper_port.bzl under `--config=stage2-ports`. SH7
+//! qualification (`--config=sh7-ports`) requires a raw builder without
+//! the component and rejects declines instead of falling back.
+use backend::Backend;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -78,6 +81,9 @@ const GUEST_ROOT: &str = "/w";
 /// The status file's tags (packages/vesper-port-builder/src/lib.ves).
 const TAG_EXPORT: &str = "export";
 const TAG_OBJECT: &str = "object";
+/// @vesper/port-builder leaves these two diagnostics in the object file.
+const OBJECT_NO_CALLS: u64 = 1;
+const OBJECT_NATIVE_LIB_ERROR: u64 = 2;
 /// The object reason of a run that trapped in native-lib
 /// (`OBJECT_TRAPPED` of @vesper/port-builder).
 pub const OBJECT_TRAPPED: u64 = 4;
@@ -134,6 +140,35 @@ impl Outcome {
     pub fn built(&self) -> bool {
         self.export == BUILT && self.object == BUILT
     }
+
+    /// Read the refusal before the temporary build directory disappears.
+    /// A frontend rejection and a native-lib error leave details where the
+    /// object would have gone. A trap leaves them beside the status instead.
+    pub fn first_refusal(&self, object: &Path, scratch: &Path, library: &str) -> String {
+        match self.object {
+            OBJECT_NO_CALLS | OBJECT_NATIVE_LIB_ERROR => {
+                let bytes = std::fs::read(object).unwrap_or_default();
+                String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            }
+            OBJECT_TRAPPED => trap_message(scratch, library).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// A mandatory build must report any refusal before discarding scratch.
+    pub fn require_built(self, request: &Request<'_>) -> Result<Self, String> {
+        if self.built() {
+            Ok(self)
+        } else {
+            let why = self.first_refusal(request.object, request.scratch, request.library);
+            Err(format!("{} declined ({self:?}) {why}", request.library))
+        }
+    }
 }
 
 /// One `vesper build --lib` the builder runs.
@@ -166,13 +201,21 @@ pub fn wasmtime() -> PathBuf {
 /// `Err` is a failure to run it at all (missing CLI, trap, unreadable
 /// status), which callers also answer with the Rust compiler.
 pub fn build(r: &Request<'_>) -> Result<Outcome, String> {
-    build_port(r, false)
+    let backend = Backend::from_environment()?;
+    backend.verify_builder(r.builder)?;
+    build_port(r, false, backend)
 }
 
 /// Run the port builder from a trusted artifact built by the same Wasmtime
 /// for this execution platform. Wasmtime loads precompiled artifacts as native code.
 pub fn build_precompiled(r: &Request<'_>) -> Result<Outcome, String> {
-    build_port(r, true)
+    let backend = Backend::from_environment()?;
+    if backend.forbids_fallback() {
+        return Err(
+            "SH7 qualification requires the raw port builder, not a precompiled artifact".into(),
+        );
+    }
+    build_port(r, true, backend)
 }
 
 fn prepare_package(r: &Request<'_>, input: &Path) -> Result<PathBuf, String> {
@@ -186,7 +229,7 @@ fn prepare_package(r: &Request<'_>, input: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
+fn build_port(r: &Request<'_>, precompiled: bool, backend: Backend) -> Result<Outcome, String> {
     std::fs::create_dir_all(r.scratch).map_err(|e| format!("{}: {e}", r.scratch.display()))?;
     let input = r.scratch.join(if crate::is_package(r.package) {
         "input"
@@ -194,20 +237,46 @@ fn build_port(r: &Request<'_>, precompiled: bool) -> Result<Outcome, String> {
         "wrapped"
     });
     let package = prepare_package(r, &input)?;
-    run_prepared(r, precompiled, &package)
+    run_prepared(r, precompiled, &package, backend)
 }
 
-fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Outcome, String> {
+fn discard_previous(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn require_output(path: &Path) -> Result<(), String> {
+    let info = path
+        .symlink_metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !info.is_file() || info.len() == 0 {
+        return Err(format!(
+            "SH7 builder did not produce a nonempty file at {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn run_prepared(
+    r: &Request<'_>,
+    precompiled: bool,
+    package: &Path,
+    backend: Backend,
+) -> Result<Outcome, String> {
     let status = r.scratch.join(format!("vesper_{}.status", r.library));
     let trap = trap_path(r.scratch, r.library);
-    for diagnostic in [&status, &trap] {
-        match std::fs::remove_file(diagnostic) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", diagnostic.display())),
+    discard_previous(&status)?;
+    discard_previous(&trap)?;
+    let products = [r.object, r.interface, r.binding];
+    for out in products {
+        // A successful status alone cannot certify files from a prior build.
+        if backend == Backend::Sh7 {
+            discard_previous(out)?;
         }
-    }
-    for out in [r.object, r.interface, r.binding] {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
@@ -259,10 +328,17 @@ fn run_prepared(r: &Request<'_>, precompiled: bool, package: &Path) -> Result<Ou
         &status,
         &trap,
     )?;
-    if first.object != OBJECT_PHASES_PENDING {
-        return Ok(first);
+    let outcome = if first.object == OBJECT_PHASES_PENDING && first.export == BUILT {
+        run_builder(command_with(FLAG_OBJECT_ONLY)?, r.wasmtime, &status, &trap)?
+    } else {
+        first
+    };
+    if outcome.built() && backend == Backend::Sh7 {
+        for out in products {
+            require_output(out)?;
+        }
     }
-    run_builder(command_with(FLAG_OBJECT_ONLY)?, r.wasmtime, &status, &trap)
+    Ok(outcome)
 }
 
 /// Runs one builder process and reads the status it left.
@@ -358,8 +434,8 @@ pub fn parse_status(text: &str) -> Option<Outcome> {
         let (tag, reason) = line.split_once(' ')?;
         let reason = reason.parse().ok()?;
         match tag {
-            TAG_EXPORT => export = Some(reason),
-            TAG_OBJECT => object = Some(reason),
+            TAG_EXPORT if export.is_none() => export = Some(reason),
+            TAG_OBJECT if object.is_none() => object = Some(reason),
             _ => return None,
         }
     }
@@ -433,13 +509,24 @@ mod tests {
             rust_types: None,
             scratch: &dir,
         };
-        let error = run_prepared(&request, false, &dir).unwrap_err();
+        for path in [request.object, request.interface, request.binding] {
+            std::fs::write(path, "previous build").unwrap();
+        }
+        let error = run_prepared(&request, false, &dir, Backend::Sh7).unwrap_err();
         assert!(
             error.starts_with(&format!("{}: ", missing_runtime.display())),
             "{error}"
         );
         assert!(!status.exists());
         assert_eq!(trap_message(&dir, "example"), None);
+        for path in [request.object, request.interface, request.binding] {
+            assert!(!path.exists());
+            assert!(require_output(path).is_err());
+            std::fs::write(path, "").unwrap();
+            assert!(require_output(path).is_err());
+            std::fs::write(path, "new build").unwrap();
+            require_output(path).unwrap();
+        }
     }
 
     #[test]
@@ -471,6 +558,8 @@ mod tests {
         assert_eq!(parse_status("export 0\n"), None);
         assert_eq!(parse_status("export x\nobject 0\n"), None);
         assert_eq!(parse_status("other 0\nobject 0\n"), None);
+        assert_eq!(parse_status("export 0\nobject 1\nobject 0\n"), None);
+        assert_eq!(parse_status("export 1\nexport 0\nobject 0\n"), None);
     }
 
     #[test]
@@ -710,6 +799,7 @@ fn read_link_plan(path: &Path, base: &Path) -> Result<Vec<ExeLinkInput>, String>
 /// it parked, one run each (`EXE_PHASES`). An `Err` is a failure to run it
 /// at all (missing CLI, a trap before native-lib, unreadable status).
 pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
+    Backend::from_environment()?.verify_builder(r.builder)?;
     let whole = run_exe_builder(r, None)?;
     if whole.object != EXE_OBJECT_TRAPPED {
         return Ok(whole);
@@ -719,6 +809,7 @@ pub fn build_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
 
 /// Run the shipping front end through lowering and persist its native request.
 pub fn park_executable_request(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
+    Backend::from_environment()?.verify_builder(r.builder)?;
     run_exe_builder(r, Some(EXE_REQUEST_PHASE))
 }
 
@@ -872,12 +963,14 @@ fn run_exe_builder_for(
     package: &Path,
 ) -> Result<ExeOutcome, String> {
     let status = r.scratch.join("vesper_exe.status");
-    let _ = std::fs::remove_file(&status);
+    discard_previous(&status)?;
+    let backend = Backend::from_environment()?;
     if matches!(phase, None | Some(EXE_REQUEST_PHASE)) {
-        // A plan from an earlier build of this object is not this one's.
-        let mut stale = r.object.as_os_str().to_owned();
-        stale.push(EXE_LINK_SUFFIX);
-        let _ = std::fs::remove_file(stale);
+        // Preserve the staged request and plan only between phases.
+        discard_previous(&exe_sidecar(r.object, EXE_LINK_SUFFIX))?;
+        if backend == Backend::Sh7 {
+            discard_previous(r.object)?;
+        }
     }
     if let Some(parent) = r.object.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -956,6 +1049,10 @@ fn run_exe_builder_for(
     let mut plan_path = r.object.as_os_str().to_owned();
     plan_path.push(EXE_LINK_SUFFIX);
     outcome.link = read_link_plan(Path::new(&plan_path), &base)?;
+    backend.verify_link_plan(&outcome.link)?;
+    if backend == Backend::Sh7 && outcome.object == BUILT {
+        require_output(r.object)?;
+    }
     Ok(outcome)
 }
 
@@ -999,6 +1096,7 @@ pub fn link_executable(
     dir: &Path,
     exe: &Path,
 ) -> Result<(), String> {
+    Backend::from_environment()?.verify_link_plan(plan)?;
     let extension = |file: &Path| file.extension().and_then(|e| e.to_str()).map(str::to_owned);
     let mut objects = Vec::new();
     for (index, input) in plan.iter().enumerate() {

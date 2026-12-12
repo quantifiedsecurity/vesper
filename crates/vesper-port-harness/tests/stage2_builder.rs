@@ -28,11 +28,12 @@
 //! checked; everything else is, and the per-library outcome (built, or
 //! declined with its first refusal line, and the object size) goes to the
 //! report [`COVERAGE_REPORT_ENV`] names. The SH7 path has no per-function
-//! Cranelift fallback, so every listed library must build there.
+//! Cranelift fallback, so every listed library must build there. Check each
+//! object's executable symbols against both the interface and the independent
+//! committed binding before counting the build.
 //!
-//! [`MIN_EXPORTS`] libraries must write an interface and binding, and
-//! [`MIN_OBJECTS`] an object. [`MIN_OBJECTS`] is also the size of both lists
-//! of crates/vesper-port-harness/stage2_objects.bzl, which
+//! [`MIN_EXPORTS`] libraries must write an interface and binding. Both lists
+//! in crates/vesper-port-harness/stage2_objects.bzl determine the required objects, which
 //! tools/bazel/vesper_port.bzl builds with the builder by default (#2834):
 //! every listed library must build, and the test prints the buildable
 //! libraries the list leaves out, to add there. [`ONLY_ENV`]
@@ -47,13 +48,15 @@
 //! `TEST_TOTAL_SHARDS`): library `i` of the list belongs to shard
 //! `i % total`, so the large libraries spread over the shards. A shard
 //! checks every library it owns exactly as the unsharded run does. The
-//! counts that span the whole list ([`MIN_EXPORTS`], [`MIN_OBJECTS`]) are
-//! checked per shard as a share of the misses they allow; `MIN_OBJECTS` is
-//! also the size of both lists of stage2_objects.bzl, so the listed-library
-//! check of each shard covers it exactly.
+//! export count is checked per shard as a share of the misses it allows.
+//! SH7 qualification requires a complete, unfiltered run.
 #[allow(dead_code)]
 #[path = "../../../tests/common/corpus_shard.rs"]
 mod corpus_shard;
+#[path = "stage2_executable/foreign_object.rs"]
+mod foreign_object;
+#[path = "stage2_builder/port_object.rs"]
+mod port_object;
 #[allow(dead_code)]
 #[path = "../../../tests/self_host_codegen_export/ports.rs"]
 mod ports;
@@ -67,9 +70,6 @@ use vesper_port_harness::stage2::backend::{BACKEND_ENV, Backend, COVERAGE_REPORT
 
 /// Libraries whose interface and binding must be written.
 const MIN_EXPORTS: usize = 48;
-/// Libraries whose object must be written: `STAGE2_OBJECTS` and
-/// `STAGE2_SCHEDULED_OBJECTS` together.
-const MIN_OBJECTS: usize = 50;
 /// Limits the run to a comma-separated list of library names.
 const ONLY_ENV: &str = "VESPER_PORT_ONLY";
 /// The older name of [`ONLY_ENV`].
@@ -94,13 +94,6 @@ const EXPORT_DECLINES: &[&str] = &[
     "syntax or assembly errors",
     "a target without .vsys support",
 ];
-/// `OBJECT_DECLINES`' no calls input, whose reason the object path holds.
-const OBJECT_NO_CALLS: u64 = 1;
-/// `OBJECT_DECLINES`' native-lib error, whose text the object path holds.
-const OBJECT_NATIVE_LIB_ERROR: u64 = 2;
-/// `OBJECT_DECLINES`' trapped object step, whose reason the scratch directory
-/// holds ([`stage2::trap_message`]).
-const OBJECT_TRAPPED: u64 = stage2::OBJECT_TRAPPED;
 /// The one library that is not a port crate's: the machine encoders
 /// (packages/vesper-native-backend) that crates/vesper-native-encoder-tests
 /// links, with its committed binding. The name keeps the `hybrid_` prefix of
@@ -198,7 +191,7 @@ fn bazel() -> bool {
 
 /// A path from the environment, absolute (Bazel gives runfiles paths).
 fn env_path(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os(name)?);
+    let path = PathBuf::from(std::env::var_os(name).filter(|v| !v.is_empty())?);
     Some(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
@@ -231,12 +224,17 @@ struct Tally {
 
 impl Tally {
     /// Counts `library` as reproducible when both builds wrote the same bytes.
-    fn compare(&mut self, library: &'static str, first: &Path, second: &Path) {
-        if std::fs::read(first).ok() == std::fs::read(second).ok() {
+    fn compare(&mut self, library: &'static str, first: &Path, second: &Path) -> bool {
+        if let (Ok(a), Ok(b)) = (std::fs::read(first), std::fs::read(second))
+            && !a.is_empty()
+            && a == b
+        {
             self.same += 1;
             self.identical.push(library);
+            true
         } else {
             self.differ.push(library);
+            false
         }
     }
 
@@ -258,6 +256,20 @@ impl Tally {
             eprintln!("  differ: {:?}", self.differ);
         }
     }
+}
+
+#[test]
+fn two_absent_or_empty_outputs_are_not_reproducible() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join(FIRST_BUILD);
+    let second = dir.path().join(SECOND_BUILD);
+    let mut tally = Tally::default();
+    tally.compare("absent", &first, &second);
+    std::fs::write(&first, []).unwrap();
+    std::fs::write(&second, []).unwrap();
+    tally.compare("empty", &first, &second);
+    assert_eq!(tally.differ, ["absent", "empty"]);
+    assert_eq!(tally.same, 0);
 }
 
 // The decline reason of a builder run that ended without a status.
@@ -349,39 +361,25 @@ fn request<'a>(
 /// What the builder did with one build: its outcome, or why it did not run.
 type Built = Result<stage2::Outcome, String>;
 
-/// A port's build outcome as the report names it: the first refusal line,
-/// for a declined object.
-fn first_refusal(
-    outcome: &stage2::Outcome,
-    object: &Path,
-    scratch: &Path,
-    library: &str,
-) -> String {
-    // A refused object's path holds native-lib's error, or why Stage 2's
-    // front end made no calls input.
-    let error = if outcome.object == OBJECT_NATIVE_LIB_ERROR || outcome.object == OBJECT_NO_CALLS {
-        std::fs::read(object).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let error = String::from_utf8_lossy(&error);
-    // A trapped object step leaves why in the scratch directory: a Rust
-    // panic in native-lib is not Stage 2 running out of memory, and a bare
-    // wasm trap (`unreachable`) is its heap running out.
-    let trapped = (outcome.object == OBJECT_TRAPPED)
-        .then(|| stage2::trap_message(scratch, library))
-        .flatten();
-    trapped
-        .as_deref()
-        .unwrap_or_else(|| error.lines().next().unwrap_or(""))
-        .trim()
-        .to_string()
+/// Preserve progress even if a later compiler-sized library exhausts the host.
+/// Only a completed differential emits the receipt consumed by the flip gate.
+fn write_coverage(repo: &Path, coverage: &Coverage) {
+    if let Some(path) = std::env::var_os(COVERAGE_REPORT_ENV).filter(|p| !p.is_empty()) {
+        let path = repo.join(path);
+        std::fs::write(&path, coverage.report())
+            .unwrap_or_else(|e| panic!("{COVERAGE_REPORT_ENV}: {e}"));
+    }
 }
 
 #[test]
 fn stage2_port_builder_is_reproducible() {
+    let backend = Backend::from_environment().unwrap();
     let Some(builder) = env_path(stage2::BUILDER_ENV) else {
-        assert!(!bazel(), "Bazel must pass {}", stage2::BUILDER_ENV);
+        assert!(
+            !bazel() && backend != Backend::Sh7,
+            "missing {}",
+            stage2::BUILDER_ENV
+        );
         eprintln!(
             "{} is not set; the Stage 2 port builder gate did not run",
             stage2::BUILDER_ENV
@@ -390,13 +388,18 @@ fn stage2_port_builder_is_reproducible() {
     };
     // The second build uses the precompiled builder when there is one.
     let precompiled = env_path(PRECOMPILED_BUILDER_ENV);
-    if bazel() {
+    if backend == Backend::Sh7 {
+        assert!(
+            precompiled.is_none(),
+            "SH7 must verify both builds from the raw component"
+        );
+        backend.verify_builder(&builder).unwrap();
+    } else if bazel() {
         assert!(
             precompiled.is_some(),
             "Bazel must pass {PRECOMPILED_BUILDER_ENV}"
         );
     }
-    let backend = Backend::from_environment().unwrap_or_else(|e| panic!("{e}"));
     let wasmtime = stage2::wasmtime();
     let wasmtime = std::fs::canonicalize(&wasmtime).unwrap_or(wasmtime);
     let repo = repo();
@@ -406,6 +409,7 @@ fn stage2_port_builder_is_reproducible() {
     let (mut interface, mut binding, mut object) =
         (Tally::default(), Tally::default(), Tally::default());
     let all = all_ports(&repo);
+    let listed = required_objects(&all);
     let shard = Shard::from_environment();
     let ports: Vec<&Port> = all
         .iter()
@@ -413,6 +417,10 @@ fn stage2_port_builder_is_reproducible() {
         .filter(|(i, p)| selected(p.1) && i % shard.total == shard.index)
         .map(|(_, p)| p)
         .collect();
+    if backend == Backend::Sh7 {
+        assert_eq!(shard.total, 1, "SH7 requires an unsharded coverage report");
+        assert_eq!(ports.len(), all.len(), "SH7 requires every port");
+    }
     // What the builder did with each object, for the coverage report.
     let mut coverage = Coverage::default();
     let goldens = read_goldens(&repo);
@@ -430,11 +438,16 @@ fn stage2_port_builder_is_reproducible() {
     let mut built_objects: Vec<&'static str> = Vec::new();
     for port in &ports {
         let (krate, library, _, _, committed) = **port;
+        if backend == Backend::Sh7 {
+            write_coverage(&repo, &coverage);
+            eprintln!("SH7: compiling {library}");
+        }
         let dir = scratch.join(library);
         std::fs::create_dir_all(dir.join("input")).unwrap();
         let input = match port_input(port, &repo, &dir.join("input")) {
             Ok(input) => input,
             Err(e) => {
+                coverage.record_declined(library, &format!("input: {e}"));
                 failed.push((library, format!("input: {e}")));
                 continue;
             }
@@ -483,6 +496,7 @@ fn stage2_port_builder_is_reproducible() {
             stage2::build(&request)
         };
         if !matches!(&again, Ok(o) if *o == outcome) {
+            coverage.record_declined(library, "second build did not reproduce the first status");
             failed.push((
                 library,
                 format!(
@@ -499,7 +513,7 @@ fn stage2_port_builder_is_reproducible() {
             // The committed binding is what the compiler generates.
             let path = repo.join(CRATES_DIR).join(krate).join(committed);
             let text = std::fs::read_to_string(&first.binding).unwrap_or_default();
-            if path.is_file()
+            if (path.is_file() || backend == Backend::Sh7)
                 && let Err(e) = vesper_port_harness::check_binding(&path, &text)
             {
                 failed.push((library, e));
@@ -510,12 +524,26 @@ fn stage2_port_builder_is_reproducible() {
             binding.decline(library, why);
         }
         if outcome.object == 0 {
-            object.compare(library, &first.object, &second.object);
-            built_objects.push(library);
+            let reproduced = object.compare(library, &first.object, &second.object);
+            if reproduced && backend == Backend::Sh7 {
+                let binding = repo.join(CRATES_DIR).join(krate).join(committed);
+                if let Err(e) = port_object::verify(&first, &binding, library) {
+                    let why = format!("invalid port object: {e}");
+                    coverage.record_declined(library, &why);
+                    failed.push((library, why));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                }
+            }
             // The sizes of the reference objects are gone with the Rust
             // compiler: only this object's size is recorded.
             let size = std::fs::metadata(&first.object).map_or(0, |m| m.len());
-            coverage.record_built(library, NO_REFERENCE_BYTES, size);
+            if reproduced {
+                built_objects.push(library);
+                coverage.record_built(library, NO_REFERENCE_BYTES, size);
+            } else {
+                coverage.record_declined(library, "missing, empty or different object");
+            }
             // Only Cranelift's bytes are the recorded ones.
             if krate == FROZEN_CRATE && backend == Backend::Cranelift {
                 let actual = digest(&first.object);
@@ -543,7 +571,7 @@ fn stage2_port_builder_is_reproducible() {
             }
         } else {
             object.decline(library, reason(OBJECT_DECLINES, outcome.object));
-            let first_line = first_refusal(&outcome, &first.object, &first_scratch, library);
+            let first_line = outcome.first_refusal(&first.object, &first_scratch, library);
             let why = if first_line.is_empty() {
                 reason(OBJECT_DECLINES, outcome.object)
             } else {
@@ -568,10 +596,7 @@ fn stage2_port_builder_is_reproducible() {
     interface.report("interfaces", ports.len());
     binding.report("bindings", ports.len());
     object.report("objects", ports.len());
-    if let Some(path) = std::env::var_os(COVERAGE_REPORT_ENV).filter(|p| !p.is_empty()) {
-        std::fs::write(&path, coverage.report())
-            .unwrap_or_else(|e| panic!("{COVERAGE_REPORT_ENV}: {e}"));
-    }
+    write_coverage(&repo, &coverage);
     for (library, error) in &refusals {
         eprintln!("  {library}: {error}");
     }
@@ -591,10 +616,6 @@ fn stage2_port_builder_is_reproducible() {
         interface.differ.is_empty() && binding.differ.is_empty() && object.differ.is_empty(),
         "the port builder is not reproducible: two builds of the same input wrote different bytes"
     );
-    // The scheduled objects must stay buildable too, though Bazel builds
-    // them with the Rust compiler.
-    let mut listed = stage2::default_objects();
-    listed.extend(stage2::scheduled_objects());
     let unlisted: Vec<_> = object
         .identical
         .iter()
@@ -603,10 +624,14 @@ fn stage2_port_builder_is_reproducible() {
     if !unlisted.is_empty() {
         eprintln!("  reproducible objects not in stage2_objects.bzl yet: {unlisted:?}");
     }
-    let lost: Vec<_> = ports
+    let required: Vec<_> = ports
         .iter()
         .map(|p| p.1)
-        .filter(|l| listed.contains(l) && !built_objects.contains(l))
+        .filter(|l| listed.contains(l))
+        .collect();
+    let lost: Vec<_> = required
+        .iter()
+        .filter(|l| !built_objects.contains(l))
         .collect();
     assert!(
         lost.is_empty(),
@@ -621,7 +646,7 @@ fn stage2_port_builder_is_reproducible() {
             "only {exports} interfaces and bindings written"
         );
         assert!(
-            object.same >= MIN_OBJECTS,
+            object.same >= listed.len(),
             "only {} objects written",
             object.same
         );
@@ -638,6 +663,18 @@ fn stage2_port_builder_is_reproducible() {
             all.len().saturating_sub(MIN_EXPORTS)
         );
     }
+    if backend == Backend::Sh7 {
+        for library in &listed {
+            assert!(
+                interface.identical.contains(library) && binding.identical.contains(library),
+                "SH7 did not reproduce the interface and binding for {library}"
+            );
+        }
+        println!(
+            "flip-gate differential differences=0 cases={}",
+            listed.len()
+        );
+    }
 }
 
 /// tools/bazel/vesper_port.bzl builds each listed library with the
@@ -647,12 +684,26 @@ fn stage2_port_builder_is_reproducible() {
 /// with other Wasmtime options than it runs with) leaves every listed port
 /// on Rust while a gate that only runs the raw component stays green. Build
 /// one listed library with each and require the same bytes (#6549). Only the
-/// first shard runs it.
+/// first shard runs it. SH7 runs the same raw probe and requires that
+/// invoking the precompiled path fail before it can run a component.
 #[test]
 fn precompiled_builder_builds_a_listed_port() {
     let builder = env_path(stage2::BUILDER_ENV);
     let precompiled = env_path(PRECOMPILED_BUILDER_ENV);
-    let (Some(builder), Some(precompiled)) = (builder, precompiled) else {
+    let sh7 = Backend::from_environment().unwrap() == Backend::Sh7;
+    if sh7 {
+        assert!(builder.is_some(), "SH7 requires {}", stage2::BUILDER_ENV);
+        assert!(
+            precompiled.is_none(),
+            "SH7 forbids {PRECOMPILED_BUILDER_ENV}"
+        );
+        assert_eq!(
+            Shard::from_environment().total,
+            1,
+            "SH7 requires the complete probe"
+        );
+    }
+    if builder.is_none() || (!sh7 && precompiled.is_none()) {
         assert!(
             !bazel(),
             "Bazel must pass {} and {PRECOMPILED_BUILDER_ENV}",
@@ -663,7 +714,8 @@ fn precompiled_builder_builds_a_listed_port() {
             stage2::BUILDER_ENV
         );
         return;
-    };
+    }
+    let builder = builder.unwrap();
     if Shard::from_environment().index != 0 {
         return;
     }
@@ -704,14 +756,21 @@ fn precompiled_builder_builds_a_listed_port() {
         "the port builder declined {library}: {expected:?}"
     );
     let outcome = stage2::build_precompiled(&request(
-        &precompiled,
+        precompiled.as_deref().unwrap_or(&builder),
         &wasmtime,
         &input,
         port,
         &fast,
         &dir.join("scratch-precompiled"),
-    ))
-    .unwrap_or_else(|e| {
+    ));
+    if sh7 {
+        let error = outcome.unwrap_err();
+        assert!(error.contains("requires the raw port builder"), "{error}");
+        assert!(!fast.object.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    let outcome = outcome.unwrap_or_else(|e| {
         panic!(
             "the precompiled port builder did not run, so vesper-port-build builds every \
              listed library with the Rust compiler: {e}"
@@ -737,18 +796,29 @@ fn precompiled_builder_builds_a_listed_port() {
 /// Every library tools/bazel/vesper_port.bzl builds with the builder by
 /// default is a port library or the native backend, so a typo cannot leave a
 /// port on Rust.
-#[test]
-fn default_objects_are_port_libraries() {
-    let all = all_ports(&repo());
+fn required_objects(all: &[Port]) -> Vec<&'static str> {
+    let mut listed = Vec::new();
     for library in stage2::default_objects()
         .into_iter()
         .chain(stage2::scheduled_objects())
     {
         assert!(
-            all.iter().any(|p| p.1 == library),
-            "stage2_objects.bzl lists {library}, which no port links"
+            !listed.contains(&library),
+            "duplicate required object {library}"
         );
+        assert!(
+            all.iter().filter(|p| p.1 == library).count() == 1,
+            "stage2_objects.bzl must name exactly one port for {library}"
+        );
+        listed.push(library);
     }
+    assert!(!listed.is_empty(), "no required Stage 2 objects");
+    listed
+}
+
+#[test]
+fn default_objects_are_port_libraries() {
+    required_objects(&all_ports(&repo()));
 }
 
 /// Every library of [`FROZEN_CRATE`] has a recorded digest, so a new pilot

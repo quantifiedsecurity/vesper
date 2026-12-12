@@ -74,6 +74,7 @@ pub fn link_executable(
     dir: &Path,
     exe: &Path,
 ) -> Result<(), String> {
+    super::backend::Backend::from_environment()?.verify_link_plan(plan)?;
     let mut command = tool(
         HOST_LINKER,
         &[

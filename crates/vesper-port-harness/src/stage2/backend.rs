@@ -11,12 +11,14 @@
 //! needs coverage: every listed library must build, and a library the
 //! backend declines is a failure, not a fallback.
 //!
-//! [`BACKEND_ENV`] picks the policy. The harness tests read it and nothing
-//! else changes: the builder they run (`VESPER_PORT_BUILDER`,
-//! `VESPER_PORT_EXE_BUILDER`) is whichever component Bazel passes, so the
-//! gate follows however the switch selects the backend.
+//! [`BACKEND_ENV`] picks the policy. SH7 requires inspectable builder
+//! components and every port must go through one, including ports only
+//! reached by the acceptance suites.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::Path;
+
+mod component;
 
 /// Names the backend the builder under test emits with: [`BACKEND_CRANELIFT`]
 /// (the default when unset or empty) or [`BACKEND_SH7`].
@@ -58,7 +60,11 @@ impl Backend {
 
     /// The backend [`BACKEND_ENV`] names; Cranelift when it is unset.
     pub fn from_environment() -> Result<Self, String> {
-        Self::parse(&std::env::var(BACKEND_ENV).unwrap_or_default())
+        match std::env::var(BACKEND_ENV) {
+            Ok(name) => Self::parse(&name),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Cranelift),
+            Err(e) => Err(format!("{BACKEND_ENV}: {e}")),
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -75,16 +81,42 @@ impl Backend {
         self == Self::Cranelift
     }
 
-    /// Whether the builder declining `library` must fail the build instead
-    /// of leaving the library to the Rust compiler. Under SH7 a fallback
-    /// would hand the tests a Cranelift object and the gate would pass on
-    /// code the backend never produced, so each of the compiler's own
-    /// objects ([`super::default_objects`] and [`super::scheduled_objects`])
-    /// must come from the builder. Under Cranelift the fallback stays.
-    pub fn forbids_fallback(self, library: &str) -> bool {
-        !self.objects_equal_rust()
-            && (super::default_objects().contains(&library)
-                || super::scheduled_objects().contains(&library))
+    /// Falling back on any port would let the SH7 gate test a reference
+    /// object. The Stage 2 object lists specify minimum coverage only.
+    pub fn forbids_fallback(self) -> bool {
+        self == Self::Sh7
+    }
+
+    /// Check the actual component, including the modules inside a composed
+    /// builder. The backend environment variable alone is no provenance.
+    pub fn verify_builder(self, builder: &Path) -> Result<(), String> {
+        if self == Self::Sh7 {
+            let bytes =
+                std::fs::read(builder).map_err(|e| format!("{}: {e}", builder.display()))?;
+            component::check(&bytes)
+                .map_err(|e| format!("SH7 builder {}: {e}", builder.display()))?;
+        }
+        Ok(())
+    }
+
+    /// The builder and the executable it produces must both be independent
+    /// of the shim. In particular, check the CLI's static link inputs.
+    pub(super) fn verify_link_plan(self, plan: &[super::ExeLinkInput]) -> Result<(), String> {
+        if self == Self::Sh7 {
+            for input in plan {
+                let name = match input {
+                    super::ExeLinkInput::Library { name, .. } => name.as_str(),
+                    super::ExeLinkInput::Object(path) => path
+                        .file_name()
+                        .and_then(|file| file.to_str())
+                        .ok_or_else(|| format!("invalid link input {}", path.display()))?,
+                };
+                if name.to_ascii_lowercase().contains(component::CRANELIFT) {
+                    return Err(format!("SH7 link plan depends on Cranelift: {name}"));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -212,16 +244,35 @@ mod tests {
     }
 
     #[test]
-    fn sh7_forbids_a_rust_fallback_only_for_the_compilers_own_objects() {
-        let listed = super::super::default_objects();
-        let scheduled = super::super::scheduled_objects();
-        // The scheduled list may be empty (#7046 emptied it).
-        assert!(!listed.is_empty());
-        for library in listed.into_iter().chain(scheduled) {
-            assert!(Backend::Sh7.forbids_fallback(library), "{library}");
-            assert!(!Backend::Cranelift.forbids_fallback(library), "{library}");
+    fn only_sh7_forbids_all_reference_fallbacks() {
+        assert!(Backend::Sh7.forbids_fallback());
+        assert!(!Backend::Cranelift.forbids_fallback());
+    }
+
+    #[test]
+    fn sh7_refuses_linking_the_shim_by_library_name_or_object_path() {
+        use super::super::ExeLinkInput;
+        let c = ExeLinkInput::Library {
+            name: "c".into(),
+            statically: false,
+        };
+        Backend::Sh7.verify_link_plan(&[c]).unwrap();
+        for input in [
+            ExeLinkInput::Library {
+                name: "vesper_cranelift_sys".into(),
+                statically: true,
+            },
+            ExeLinkInput::Object("lib/vesper_cranelift_sys.lib".into()),
+        ] {
+            let plan = [input];
+            assert!(
+                Backend::Sh7
+                    .verify_link_plan(&plan)
+                    .unwrap_err()
+                    .contains("vesper_cranelift_sys")
+            );
+            Backend::Cranelift.verify_link_plan(&plan).unwrap();
         }
-        assert!(!Backend::Sh7.forbids_fallback("not_a_listed_library"));
     }
 
     fn sample() -> Coverage {

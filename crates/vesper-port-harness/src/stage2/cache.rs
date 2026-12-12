@@ -1,4 +1,4 @@
-use super::{BUILT, Outcome, Request, prepare_package, run_prepared};
+use super::{BUILT, Outcome, Request, backend::Backend, prepare_package, run_prepared};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -98,7 +98,11 @@ fn copy_outputs(from: &Path, r: &Request<'_>) -> io::Result<()> {
 /// Cargo calls this after applying any divergent source edits. The guest sees
 /// only a fresh copy of the closure and its output directory. A cache failure
 /// leaves the ordinary compilation path available.
-pub(crate) fn build_cached(r: &Request<'_>, cache_dir: &Path) -> Result<Outcome, String> {
+pub(crate) fn build_cached(
+    r: &Request<'_>,
+    cache_dir: &Path,
+    backend: Backend,
+) -> Result<Outcome, String> {
     fs::create_dir_all(r.scratch).map_err(|e| e.to_string())?;
     let stage = tempfile::tempdir_in(r.scratch).map_err(|e| e.to_string())?;
     let root = fs::canonicalize(stage.path())
@@ -111,6 +115,7 @@ pub(crate) fn build_cached(r: &Request<'_>, cache_dir: &Path) -> Result<Outcome,
     // one snapshot of it, kept outside the directory visible to the guest.
     let builder = stage.path().join("builder.wasm");
     fs::copy(r.builder, &builder).map_err(|e| format!("{}: {e}", r.builder.display()))?;
+    backend.verify_builder(&builder)?;
     let out = root.join("output");
     let staged = Request {
         builder: &builder,
@@ -121,9 +126,16 @@ pub(crate) fn build_cached(r: &Request<'_>, cache_dir: &Path) -> Result<Outcome,
         scratch: &root,
         ..r.clone()
     };
-    let cache = Store::open(cache_dir).ok().and_then(|store| {
-        derivation(&store, &staged, &input, &package, engine.as_deref()?).map(|key| (store, key))
-    });
+    // Qualification must run the backend, even if the same derivation
+    // was previously built in another mode.
+    let cache = if backend == Backend::Sh7 {
+        None
+    } else {
+        Store::open(cache_dir).ok().and_then(|store| {
+            derivation(&store, &staged, &input, &package, engine.as_deref()?)
+                .map(|key| (store, key))
+        })
+    };
     if let Some((store, key)) = &cache
         && let Ok(Some(tree)) = store.lookup_derivation(key)
     {
@@ -139,7 +151,10 @@ pub(crate) fn build_cached(r: &Request<'_>, cache_dir: &Path) -> Result<Outcome,
             });
         }
     }
-    let outcome = run_prepared(&staged, false, &package)?;
+    let outcome = run_prepared(&staged, false, &package, backend)?;
+    if backend.forbids_fallback() {
+        outcome.require_built(&staged)?;
+    }
     if outcome.built() {
         copy_outputs(&out, r).map_err(|e| e.to_string())?;
         if let Some((store, key)) = &cache
@@ -190,7 +205,14 @@ mod tests {
         for (_, path) in outputs(&request) {
             fs::remove_file(path).unwrap();
         }
-        assert!(build_cached(&request, store.root()).unwrap().built());
+        // The cached outputs exist, but SH7 must check the actual builder.
+        let error = build_cached(&request, store.root(), Backend::Sh7).unwrap_err();
+        assert!(error.contains("raw WebAssembly component"), "{error}");
+        assert!(
+            build_cached(&request, store.root(), Backend::Cranelift)
+                .unwrap()
+                .built()
+        );
         for (label, path) in outputs(&request) {
             assert_eq!(fs::read_to_string(path).unwrap(), label);
         }
@@ -200,8 +222,8 @@ mod tests {
             rust_types: Some("crate"),
             ..request.clone()
         };
-        assert!(build_cached(&other, store.root()).is_err());
+        assert!(build_cached(&other, store.root(), Backend::Cranelift).is_err());
         fs::write(&source, "pub fn value() -> u64 { 2 }").unwrap();
-        assert!(build_cached(&request, store.root()).is_err());
+        assert!(build_cached(&request, store.root(), Backend::Cranelift).is_err());
     }
 }

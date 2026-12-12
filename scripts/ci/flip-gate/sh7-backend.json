@@ -1,10 +1,11 @@
 {
   "notes": [
-    "SH7 switch gate (#6826 of #2216): the Vesper machine backend (packages/vesper-cranelift-native) replaces Cranelift in Stage 2's native path. SH7 objects can never be byte-identical with Cranelift's, so crates/vesper-port-harness/tests/stage2_builder.rs's byte comparison cannot judge them; this gate judges them by behaviour, with the Cranelift-built objects (the Rust compiler and the Cranelift builders) as the reference until the Rust compiler is deleted.",
-    "Run it with the SH7 builders and the Cranelift reference in the environment: VESPER_PORT_BUILDER (the SH7 vesper-port-builder.wasm), VESPER_EXE_BUILDER (the SH7 vesper-exe-builder.wasm), VESPER_PORT_COMPILER (the Rust compiler, the reference) and WASMTIME_BIN. VESPER_STAGE2_BACKEND=sh7 is set here. Pointed at the Cranelift builders instead, the gate runs its own pipeline with every listed object built and equal sizes, which is its self-test.",
-    "tests: the port crates' own tests run on the SH7 objects (aspect acceptance test-port-harness builds every port through VESPER_PORT_BUILDER). With VESPER_STAGE2_BACKEND=sh7 the builder must build every listed object: vesper-port-build and the Cargo build script fail a listed library the builder declines instead of leaving it to the Rust compiler, because a fallback would hand the tests a Cranelift object and the gate would pass on code the backend never produced.",
-    "differential: stage2_builder builds every listed library (the 87 compiler objects, STAGE2_OBJECTS and STAGE2_SCHEDULED_OBJECTS) with the SH7 builder: interfaces and bindings must still equal the Rust compiler's byte for byte, every object must build (coverage: no per-function Cranelift fallback on this path), and the per-library result with the object sizes against Cranelift's goes to target/flip-gate/sh7-coverage.tsv. stage2_executable links the fixture executables the SH7 exe builder emits and compares their exit status and output with the Rust-built ones; its object bytes comparison is off.",
-    "abba is empty until the SH7 builders are targets of their own: record build time (port builder on a listed library) and generated-code runtime (the stage2_executable fixtures) here. Recorded, not enforced (Matt, 2026-11-30)."
+    "Set VESPER_PORT_BUILDER and VESPER_EXE_BUILDER to raw SH7 components, VESPER_STAGE2_CLI to the SH7 WASI command, VESPER_SCRIPT_SANDBOX_HOST to the script sandbox, VESPER_LEAN to Lean 4.35.0, VESPER_PORT_COMPILER to the independent reference compiler and WASMTIME_BIN to the pinned runtime. Provide the corresponding SH7 source tree under target/sh7, including packages/vesper-cli. The normal Cranelift builders are invalid candidates.",
+    "Require every default and scheduled library in stage2_objects.bzl. Reproduce objects, interfaces and bindings and check committed bindings. The port tests run with fallback disabled. The report is relative to the repository.",
+    "Compare linked executables with the reference and build and exercise @vesper/cli. Each exact test must report nonzero completed cases.",
+    "Audit both the unstripped Linux CLI and the executable it generates for static Cranelift symbols and dynamic dependencies before timing them.",
+    "Set VESPER_PUBLISHED_STAGE2 to an independent published native Stage 2 CLI. Compare package JIT values and diagnostics on both candidate CLIs with this binary and the Rust reference.",
+    "Build the candidate CLI before port acceptance. Time both compilers on the same program, then time its generated executables separately. Each run checks the result."
   ],
   "name": "sh7-backend",
   "lane": "#6826",
@@ -22,57 +23,208 @@
   },
   "build": [
     [
-      "mkdir",
-      "-p",
-      "target/flip-gate"
+      "aspect",
+      "ci",
+      "sh7-qualification",
+      "--",
+      "preflight"
+    ],
+    [
+      "aspect",
+      "ci",
+      "sh7-qualification",
+      "--",
+      "stage2_executable",
+      "stage2_builds_the_rust_free_vesper"
+    ],
+    [
+      "aspect",
+      "ci",
+      "check-cranelift-artifact",
+      "--",
+      "target/flip-gate/vesper-sh7"
+    ],
+    [
+      "target/flip-gate/vesper-reference",
+      "build",
+      "--target",
+      "x86_64-unknown-linux-gnu",
+      "crates/vesper-port-harness/tests/stage2_executable/sh7_fib",
+      "-o",
+      "target/flip-gate/fib-reference"
+    ],
+    [
+      "target/flip-gate/vesper-sh7",
+      "build",
+      "--target",
+      "x86_64-unknown-linux-gnu",
+      "crates/vesper-port-harness/tests/stage2_executable/sh7_fib",
+      "-o",
+      "target/flip-gate/fib-sh7"
+    ],
+    [
+      "aspect",
+      "ci",
+      "check-cranelift-artifact",
+      "--",
+      "target/flip-gate/fib-sh7"
+    ],
+    [
+      "target/flip-gate/fib-reference"
+    ],
+    [
+      "target/flip-gate/fib-sh7"
     ]
   ],
   "tests": [
     {
       "run": [
         "aspect",
-        "acceptance",
-        "test-port-harness"
+        "ci",
+        "sh7-qualification",
+        "--",
+        "ports"
       ]
     }
   ],
   "differential": {
     "run": {
       "sequence": [
-        {
-          "argv": [
-            "cargo",
-            "test",
-            "--locked",
-            "--release",
-            "-p",
-            "vesper-port-harness",
-            "--test",
-            "stage2_builder",
-            "--",
-            "--nocapture",
-            "--exact",
-            "stage2_port_builder_matches_rust"
-          ]
-        },
-        {
-          "argv": [
-            "cargo",
-            "test",
-            "--locked",
-            "--release",
-            "-p",
-            "vesper-port-harness",
-            "--test",
-            "stage2_executable",
-            "--",
-            "--nocapture",
-            "--exact",
-            "stage2_executables_match_rust"
-          ]
-        }
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "verifiers"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "jit"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_builder",
+          "stage2_port_builder_is_reproducible"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "stage2_executables_match_rust"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "stage2_cross_target_vsys_builds_match_rust"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "rust_free_vesper_build_matches_rust"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "rust_free_vesper_builds_single_files_like_rust"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "rust_free_vesper_build_lib_no_opt_handler_builds"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "rust_free_vesper_build_lib_matches_rust"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "rust_free_vesper_emit_object_matches_rust"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "rust_free_vesper_emit_bare_metal_triples_match_rust"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "rust_free_vesper_emit_split_optimizer_flags_match_rust"
+        ],
+        [
+          "aspect",
+          "ci",
+          "sh7-qualification",
+          "--",
+          "stage2_executable",
+          "rust_free_vesper_emit_clif_matches_rust"
+        ]
       ]
     }
   },
-  "abba": []
+  "abba": [
+    {
+      "workload": "compile-fib",
+      "rust": [
+        "target/flip-gate/vesper-reference",
+        "build",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "crates/vesper-port-harness/tests/stage2_executable/sh7_fib",
+        "-o",
+        "target/flip-gate/fib-reference"
+      ],
+      "vesper": [
+        "target/flip-gate/vesper-sh7",
+        "build",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "crates/vesper-port-harness/tests/stage2_executable/sh7_fib",
+        "-o",
+        "target/flip-gate/fib-sh7"
+      ]
+    },
+    {
+      "workload": "run-fib",
+      "rust": [
+        "target/flip-gate/fib-reference"
+      ],
+      "vesper": [
+        "target/flip-gate/fib-sh7"
+      ]
+    }
+  ]
 }

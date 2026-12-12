@@ -1,0 +1,179 @@
+"""Compare package JIT values and diagnostics on independently built CLIs."""
+
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+
+_EXECUTABLES = "crates/vesper-port-harness/tests/stage2_executable"
+_PACKAGES = "tests/fixtures/packages"
+_SCALARS = _PACKAGES + "/jit_scalars"
+_ENTRIES = ["main", "maximum", "signed_size", "unsigned_size", "decision", "opposite"]
+_MODES = [[], ["--no-ast-opt"], ["--no-ir-opt"], ["--no-opt"]]
+_USAGE = "aspect ci sh7-jit -- CANDIDATE[.wasm] PUBLISHED_STAGE2 RUST_REFERENCE"
+_BINARY_COUNT = 3
+_OK = 0
+_ERROR = 1
+_DECLINED = "not yet in the Rust-free vesper"
+
+def _packages(ctx, root, directory):
+    cases = []
+    for entry in ctx.std.fs.read_dir(root + "/" + directory):
+        name = entry.path.rpartition("/")[-1]
+        # Include packages the driver dispatches before entry lowering, e.g.
+        # those with .vsys imports. A front-end refusal is also observable.
+        if entry.is_dir and ctx.std.fs.exists(root + "/" + directory + "/" + name + "/Loom.toml"):
+            cases.append(directory + "/" + name)
+    if not cases:
+        fail("empty package JIT corpus in " + directory)
+    return sorted(cases)
+
+def _candidate(ctx, root, binary):
+    if not binary.lower().endswith(".wasm"):
+        return [binary]
+    # Only run precompiled machine code produced here from the raw component.
+    # Its WASI command exit status, stdout and stderr are the CLI's answers.
+    wasm = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    triple = capture(ctx, "rustc", ["--print", "host-tuple"], root).strip()
+    if not triple:
+        fail("rustc did not report the native host triple")
+    artifact = scratch_dir(ctx, "vesper-sh7-jit-") + "/vesper.cwasm"
+    check(ctx, wasm, ["compile", binary, "-o", artifact], root)
+    return [
+        wasm, "run", "--allow-precompiled", "--dir", root + "::.",
+        "--env", "VESPER_BUILD_UI=simple", "--env", "VESPER_NATIVE_HOST=" + triple,
+        "--argv0", "vesper", artifact,
+    ]
+
+def _answer(ctx, root, runner, argv):
+    binary = runner[0]
+    output = command(ctx, binary, runner[1:] + argv, root, {"VESPER_BUILD_UI": "simple"}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    return (exit_code(output.status), output.stdout, output.stderr)
+
+def _valid_answer(answer):
+    code, stdout, stderr = answer
+    if code == _OK:
+        return bool(stdout.strip()) and not stderr
+    return code == _ERROR and bool(stderr.strip())
+
+def _compare(candidate, published, rust, invalid):
+    # Report a crash or a missing answer on any side as a failing case.
+    # Still run the rest of the corpus to expose independent differences.
+    if not all([_valid_answer(answer) for answer in [candidate, published, rust]]):
+        return False
+    # Existing values must agree with both references. A newly supported
+    # program must produce Rust's value. A front-end refusal is never a
+    # diagnostic. If the published CLI refused, require Rust's answer.
+    if _DECLINED in candidate[2]:
+        return False
+    if invalid and any([answer[0] != _ERROR for answer in [candidate, published, rust]]):
+        return False
+    if _DECLINED in published[2]:
+        return candidate == rust
+    if published[0] == _OK:
+        return candidate == published and candidate == rust
+    if candidate[0] == _OK:
+        return candidate == rust
+    return rust[0] == _ERROR and candidate == published
+
+def _jit(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    binaries = [root_path(root, name) for name in ctx.args.tool_args]
+    if len(binaries) != _BINARY_COUNT:
+        ctx.std.process.exit(2, _USAGE)
+    if any([name.lower().endswith(".cwasm") for name in binaries]):
+        fail("precompiled .cwasm inputs are not accepted")
+    if any([name.lower().endswith(".wasm") for name in binaries[1:]]):
+        fail("package JIT references must be native executables")
+    hashes = capture(ctx, "git", ["hash-object", "--no-filters", "--"] + binaries, root).splitlines()
+    if len({digest: True for digest in hashes}) != _BINARY_COUNT:
+        fail("package JIT requires three independent binaries")
+    runners = [_candidate(ctx, root, binaries[0]), [binaries[1]], [binaries[2]]]
+    positives = _packages(ctx, root, _EXECUTABLES) + _packages(ctx, root, _PACKAGES + "/accept")
+    positives.append(_PACKAGES + "/workspace/app")
+    negatives = _packages(ctx, root, _PACKAGES + "/reject")
+    cases = [(path, mode, False) for path in positives for mode in _MODES]
+    cases.extend([(_SCALARS, ["--entry", entry] + mode, False) for entry in _ENTRIES for mode in _MODES])
+    cases.append((_EXECUTABLES + "/fib", ["--fuel", "1"], False))
+    cases.extend([(_SCALARS, ["--entry", entry], True) for entry in ["mix", "absent"]])
+    cases.extend([(path, [], True) for path in negatives])
+    matched = 0
+    added = 0
+    diagnostics = 0
+    failed = 0
+    for path, mode, invalid in cases:
+        argv = ["jit", path] + mode
+        candidate, published, rust = [_answer(ctx, root, runner, argv) for runner in runners]
+        if not _compare(candidate, published, rust, invalid):
+            failed += 1
+            ctx.std.io.stderr.write("%s\n  candidate %s\n  published %s\n  Rust %s\n" % (argv, candidate, published, rust))
+        elif candidate[0] == _ERROR:
+            diagnostics += 1
+        elif published[0] == _OK:
+            matched += 1
+        else:
+            added += 1
+    ctx.std.io.stdout.write("package JIT: %d preserved values, %d additional Rust matches, %d matched diagnostics, %d differences\n" % (matched, added, diagnostics, failed))
+    if not matched or not diagnostics or failed:
+        ctx.std.process.exit(1, "package JIT comparison failed")
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%s\n" % len(cases))
+    return 0
+
+sh7_jit = task(
+    kind = "sh7-jit",
+    group = ["ci"],
+    summary = "Compare package JIT results with a published Stage 2 CLI and Rust",
+    implementation = _jit,
+    args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)
+
+def _test(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    for directory, name in [
+        (_EXECUTABLES, "fib"),
+        (_EXECUTABLES, "vsys_stdout"),
+        (_PACKAGES + "/accept", "traits_across_modules"),
+        (_PACKAGES + "/reject", "version_mismatch"),
+    ]:
+        if directory + "/" + name not in _packages(ctx, root, directory):
+            fail("missing package JIT fixture " + name)
+    value = (_OK, "42\n", "")
+    other = (_OK, "0\n", "")
+    diagnostic = (_ERROR, "", "missing entry")
+    declined = (_ERROR, "", "vesper: " + _DECLINED)
+    if not _compare(value, value, value, False) or not _compare(value, declined, value, False):
+        fail("failed to recognize a matching value")
+    if not _compare(diagnostic, diagnostic, diagnostic, True):
+        fail("failed to recognize an unchanged package error")
+    type_error = (_ERROR, "", "[E0200] Error: expected bool, found integer literal 1\n")
+    for invalid in [True, False]:
+        if not _compare(type_error, declined, type_error, invalid):
+            fail("rejected Rust's diagnostic for a formerly declined package")
+        if _compare(value, declined, type_error, invalid) or _compare(diagnostic, declined, type_error, invalid):
+            fail("accepted a value or an unrelated error for a type error")
+    if any([
+        _compare(value, value, value, True),
+        _compare(value, declined, value, True),
+        _compare(value, diagnostic, diagnostic, True),
+        _compare(other, value, value, False),
+        _compare(value, other, value, False),
+        _compare(other, declined, value, False),
+        _compare(declined, declined, value, False),
+        _compare(value, diagnostic, diagnostic, False),
+        _compare(declined, declined, diagnostic, True),
+        _compare(declined, declined, diagnostic, False),
+        _compare(diagnostic, declined, (_ERROR, "", "wrong"), True),
+    ]):
+        fail("accepted a JIT discrepancy")
+    for broken in [(_OK, "", ""), (_OK, "42\n", "error"), (_ERROR, "", ""), (139, "", "")]:
+        if any([
+            _compare(broken, broken, broken, False),
+            _compare(value, broken, value, False),
+            _compare(diagnostic, diagnostic, broken, True),
+        ]):
+            fail("accepted a missing answer or crashed reference")
+    return 0
+
+test_sh7_jit = task(
+    kind = "sh7-jit",
+    group = ["ci", "tests"],
+    summary = "Reject JIT regressions and newly accepted invalid programs",
+    implementation = _test,
+)
