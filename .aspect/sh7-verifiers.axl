@@ -19,6 +19,9 @@ _PARKED = "object 7"
 _MALFORMED = "malformed native-lib request"
 _VERIFIED = "verified "
 _FINDING = "error["
+_CLI_PREFIX = "vesper: "
+_MAIN = "fn main("
+_PUBLIC_MAIN = "pub fn main("
 _NOTE = "note: "
 _WORD = 8
 _STRINGS = ["triple", "ISA flags", "module name"]
@@ -92,19 +95,46 @@ def _verdict(text):
     # column, every note and each complete finding must match verbatim.
     return [line for line in text.splitlines() if line.startswith(_NOTE) or _FINDING in line]
 
-def _check_case(ctx, root, scratch, runtime, builder, reference, target, path):
+def _fixture(ctx, root, scratch, path):
     source = ctx.std.fs.read_to_string(root + "/" + path)
     expected = [line.removeprefix(_EXPECT) for line in source.splitlines() if line.startswith(_EXPECT)]
     if ("/reject/" in path) != bool(expected):
         fail("missing or unexpected verifier rule in " + path)
     if _FLOAT_ENTRY in source:
         source = source.replace(_FLOAT_ENTRY, "fn sample_energy() -> f64") + _FLOAT_DRIVER
-    elif "pub fn main(" not in source:
-        source = source.replace("fn main(", "pub fn main(")
+    elif _PUBLIC_MAIN not in source:
+        source = source.replace(_MAIN, _PUBLIC_MAIN)
     directory = scratch + "/" + path.rpartition("/")[-1].removesuffix(".ves")
     ctx.std.fs.create_dir_all(directory + "/sample/src")
     ctx.std.fs.write(directory + "/sample/Loom.toml", _MANIFEST)
     ctx.std.fs.write(directory + "/sample/src/main.ves", source)
+    return directory, expected
+
+def realtime_jit_rejections(ctx, root, reference, modes, evaluate):
+    # Rust's JIT bypasses native verification. Use the object emitter, which
+    # runs it and accepts both independent optimizer switches. A package JIT
+    # failure must identify the exact same location and produce no result.
+    scratch = scratch_dir(ctx, "vesper-jit-realtime-")
+    failures = []
+    count = 0
+    for fixture in [_FLOAT_REMAINDER, _CLOSURE]:
+        directory, expected = _fixture(ctx, root, scratch, _FIXTURES + fixture)
+        for mode in modes:
+            emitted, _, report = _run(ctx, directory, reference, ["emit", "--emit", "object", "sample/src/main.ves", "-o", "reference.o"] + mode)
+            code, result, err = evaluate(directory, ["jit", "sample"] + mode)
+            findings = _verdict(report)
+            actual = err.removeprefix(_CLI_PREFIX).splitlines()
+            if emitted != 1 or not findings or not all([_FINDING + rule + "]" in report for rule in expected]):
+                failures.append("%s %s: missing reference rejection: %s" % (fixture, mode, report))
+            elif code != 1 or result or actual != findings:
+                failures.append("%s %s: expected %s, got %s" % (fixture, mode, findings, (code, result, err)))
+            count += 1
+    if not count:
+        fail("no Realtime JIT rejections compared")
+    return count, failures
+
+def _check_case(ctx, root, scratch, runtime, builder, reference, target, path):
+    directory, expected = _fixture(ctx, root, scratch, path)
     ref_code, _, ref_err = _run(ctx, directory, reference, ["build", "--target", target, "sample", "-o", "reference"])
     code, _, err = _run(ctx, directory, runtime, [
         "run", "--dir", directory + "::.", "--argv0", "exe-builder", builder,
