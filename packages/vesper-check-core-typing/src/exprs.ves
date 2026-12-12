@@ -180,6 +180,8 @@ const HANDLER_ROW_SHIFT: u64 = 32;
 
 // The array method `arrays::lower_world` rewrites to its length.
 const ARRAY_LEN: Str = "len";
+const ARRAY_SET: Str = "set";
+const SET_ARGUMENTS: u32 = 2;
 
 // The receiver generic of a vtable stub (`mono::stub_declarations`).
 const STUB_SELF: Str = "$Self";
@@ -7768,6 +7770,35 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         let known = ck.ctx.world.k;
         return named(inout ck, known.u64_);
     }
+    if array_set_call(inout ck, callee) {
+        if ex.n != SET_ARGUMENTS {
+            // E0207: not ported.
+            ck.skip = true;
+            return hole;
+        }
+        // `a.set(i, v)` is the element write `a[i] = v` whose operand pair
+        // spans the callee `a.set` (`array_write`'s `set_form`).
+        let mut pair = callee;
+        pair.kind = E_TUPLE;
+        pair.a = n32(ck.kids.len());
+        pair.n = ELEMENT_WRITE_OPERANDS;
+        pair.x = 0;
+        pair.z = 0;
+        ck.kids.push(ck.arg(w(ex.a)).expr);
+        ck.field_names.push(0);
+        ck.kids.push(ck.arg(add(w(ex.a), 1)).expr);
+        ck.field_names.push(0);
+        let kept = ck.exs.try_set(w(ex.x), pair);
+        let mut write = ex;
+        write.kind = E_ARRAY_WRITE;
+        write.y = 0;
+        write.x = callee.x;
+        write.z = ex.x;
+        // Later passes (the failure walk) see the call as the array write
+        // it is, so an index that is not provably in bounds raises `Fail`.
+        let rewritten = ck.exs.try_set(w(e), write);
+        return array_write(inout ck, write);
+    }
     let peeked = peek_type(inout ck, callee.x);
     let declared = if peeked == hole && root == NONE32 {
         receiver_type(inout ck, callee.x)
@@ -7941,14 +7972,56 @@ pub fn trait_call_index(
     NONE32
 }
 
+// `array_receiver_type`'s second case: the declared result of a call with no
+// type arguments and no arguments of a non-generic function that no local
+// shadows, else the hole.
+fn nullary_call_result(in ck: Ck, e: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let call = ck.ex(e);
+    if call.kind != E_CALL || call.n != 0 || call.m != 0 {
+        return hole;
+    }
+    let callee = ck.ex(call.x);
+    if callee.kind != E_NAME || lookup(in ck, callee.x) != NONE32 {
+        return hole;
+    }
+    let index = fn_index(in ck, callee.x);
+    if index == NONE32 {
+        return hole;
+    }
+    let sig = ck.fsig(index);
+    if sig.generic_count != 0 {
+        return hole;
+    }
+    sig.result
+}
+
 // Whether `callee` is `len` on an array (`arrays::element`: a non-empty
 // tuple of one element type) whose type is known before checking it
 // (`array_receiver_type` of a typed place).
 fn array_len_call(inout ck: Ck, callee: Ex) -> bool {
-    if callee.y != ck.ctx.names.lookup(in ARRAY_LEN.as_bytes()) {
+    array_method_receiver(inout ck, callee, ARRAY_LEN, false)
+}
+
+// `array_method_call`'s `set`: `a.set(i, v)` on an array place.
+fn array_set_call(inout ck: Ck, callee: Ex) -> bool {
+    array_method_receiver(inout ck, callee, ARRAY_SET, true)
+}
+
+// `scalar_only`: the element must be an integer, float or `bool`. Rust's
+// `array_element_write` rejects an element that can hold a function value
+// (`holds_function`, E1540), which is not ported, so a write of any other
+// element declines.
+fn array_method_receiver(inout ck: Ck, callee: Ex, method: Str, scalar_only: bool) -> bool {
+    if callee.y != ck.ctx.names.lookup(in method.as_bytes()) {
         return false;
     }
-    let ty = peek_type(inout ck, callee.x);
+    let peeked = peek_type(inout ck, callee.x);
+    let ty = if peeked == ck.ctx.types.infer && !ck.skip {
+        nullary_call_result(in ck, callee.x)
+    } else {
+        peeked
+    };
     let node = ck.ctx.types.node(ty);
     if ck.skip || node.kind != TyKind::Tuple || node.n == 0 {
         return false;
@@ -7958,6 +8031,13 @@ fn array_len_call(inout ck: Ck, callee: Ex) -> bool {
         if item(in ck.ctx.types, add(w(node.a), i)) != first {
             return false;
         }
+    }
+    if scalar_only {
+        let known = ck.ctx.world.k;
+        return integer_named(in ck, first)
+            || is_named(in ck, first, known.f32_)
+            || is_named(in ck, first, known.f64_)
+            || is_named(in ck, first, known.bool_);
     }
     true
 }
