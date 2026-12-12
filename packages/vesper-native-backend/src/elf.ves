@@ -1,9 +1,10 @@
 use @vesper/codegen-freestanding::codes::{
-    Ehdr, Em, Et, Ident, Page, RelEnt, Shdr, Shf, Shn, Sht, Stb, Stt, Stv, SymEnt
+    Ehdr, Em, Et, Ident, Page, RelEnt, RelType, RvOpcode, Shdr, Shf, Shn, Sht, Stb, Stt, Stv, SymEnt
 };
 use @vesper/codegen-freestanding::obj::{section_header};
 use @vesper/codegen-freestanding::util::{align_up, grow, max64, push16, push32, push64, put64};
 use self::object_bytes::{pad_to, valid_name};
+use self::dwarf::{FUNCTION_LENGTH, FUNCTION_WORDS, frame_section};
 use self::scalar::{
     GOT_DATA, PLT_CALL, RELATIVE_DATA, WIN64_CALL, WIN64_FUNCTION_ADDRESS, X86_FUNCTION_GOT
 };
@@ -17,7 +18,7 @@ use self::aarch64::{
 // symbol names. BSS contributes no bytes.
 // Symbols contain name offset, name length, value, size, kind, and section.
 // Relocations contain source section, offset, symbol index, kind, and addend.
-// AArch64 inputs use ELF relocation numbers as kinds.
+// AArch64 and RV64 inputs use ELF relocation numbers as kinds.
 const TEXT: u64 = 0;
 pub const RODATA: u64 = 1;
 const RELRO: u64 = 2;
@@ -55,6 +56,7 @@ pub const RELOC_SYMBOL: u64 = 2;
 pub const RELOC_KIND: u64 = 3;
 const RELOC_ADDEND: u64 = 4;
 const ABS64: u64 = 1;
+pub const ABS32: u64 = 10;
 pub const PC32: u64 = 2;
 pub const PLT32: u64 = 3;
 pub const GOTPCREL: u64 = 4;
@@ -64,12 +66,27 @@ const R_X86_64_64: u64 = 1;
 const R_X86_64_PC32: u64 = 2;
 const R_X86_64_PLT32: u64 = 4;
 const R_X86_64_GOTPCREL: u64 = 9;
+pub const R_AARCH64_ABS32: u64 = 258;
 const R_AARCH64_ABS64: u64 = 257;
-const R_AARCH64_ADR_PREL_PG_HI21: u64 = 275;
-const R_AARCH64_ADD_ABS_LO12_NC: u64 = 277;
+const R_AARCH64_PREL32: u64 = 261;
+pub const R_AARCH64_ADR_PREL_PG_HI21: u64 = 275;
+pub const R_AARCH64_ADD_ABS_LO12_NC: u64 = 277;
 pub const R_AARCH64_CALL26: u64 = 283;
 pub const R_AARCH64_ADR_GOT_PAGE: u64 = 311;
 pub const R_AARCH64_LD64_GOT_LO12_NC: u64 = 312;
+pub const R_RISCV_32: u64 = 1;
+pub const R_RISCV_64: u64 = RelType::Riscv64;
+pub const R_RISCV_CALL_PLT: u64 = RelType::RiscvCallPlt;
+pub const R_RISCV_GOT_HI20: u64 = 20;
+pub const R_RISCV_PCREL_LO12_I: u64 = 24;
+pub const RV_INSTRUCTION_BYTES: u64 = 4;
+const EF_RISCV_FLOAT_ABI_DOUBLE: u32 = 4;
+const RV_LD: u32 = 0x3003;
+const RV_CALL_BYTES: u64 = RV_INSTRUCTION_BYTES * 2;
+const RV_RD_SHIFT: u32 = 7;
+const RV_RS1_SHIFT: u32 = 15;
+const RV_REGISTER_MASK: u32 = 31;
+const RV_FUNCT3_MASK: u32 = 0x7000;
 const ABS64_FIELD_BYTES: u64 = 8;
 const PC32_FIELD_BYTES: u64 = 4;
 pub const AARCH64_INSTRUCTION_BYTES: u64 = 4;
@@ -311,6 +328,7 @@ struct Symbols {
     names: ChunkSeq[u8],
     indices: ChunkSeq[u64],
     first_global: u64,
+    text_symbol: u64,
 }
 
 fn word(in words: Slice[u64], at: u64) -> u64 {
@@ -338,7 +356,8 @@ fn make_symbols(
     in sections: ChunkSeq[Layout],
     payload_size: u64,
     count: u64,
-    symbol_start: u64
+    symbol_start: u64,
+    unwind: bool
 ) -> Option[Symbols] {
     let mut table = ChunkSeq::new[u8]();
     let mut names = ChunkSeq::new[u8]();
@@ -348,6 +367,7 @@ fn make_symbols(
     indices.resize(count, 0);
     let mut elf_index: u64 = 1;
     let mut first_global: u64 = 1;
+    let mut text_symbol: u64 = 0;
     let local_pass: u64 = 0;
     let symbol_passes: u64 = 2;
     for pass in 0..symbol_passes {
@@ -431,6 +451,32 @@ fn make_symbols(
             elf_index = wrapping_add(elf_index, 1);
         }
         if pass == local_pass {
+            if unwind {
+                // FDEs describe this object's code even when another
+                // definition of an exported symbol preempts the function.
+                // Relocate against a local symbol for each code section.
+                let split = sections.len() > SECTION_COUNT;
+                let start = if split { SECTION_COUNT } else { TEXT };
+                let end = if split {
+                    sections.len()
+                } else {
+                    wrapping_add(TEXT, 1)
+                };
+                text_symbol = elf_index;
+                for section in start..end {
+                    let text = match sections.try_get(section) {
+                        Option::Some(layout) => layout,
+                        Option::None => return Option::None,
+                    };
+                    push32(inout table, 0);
+                    table.push(Stt::Section);
+                    table.push(0);
+                    push16(inout table, wrapping_u16(text.index));
+                    push64(inout table, 0);
+                    push64(inout table, 0);
+                    elf_index = wrapping_add(elf_index, 1);
+                }
+            }
             first_global = elf_index;
         }
     }
@@ -438,8 +484,33 @@ fn make_symbols(
         table: table,
         names: names,
         indices: indices,
-        first_global: first_global
+        first_global: first_global,
+        text_symbol: text_symbol
     })
+}
+
+// An R_RISCV_CALL(_PLT) describes one AUIPC/JALR instruction pair. The
+// freestanding linker patches both immediates and keeps the registers.
+fn rv_call_pair(in file: ChunkSeq[u8], at: u64) -> bool {
+    let auipc = file.try_read_u32_le(at).unwrap_or(0);
+    let jalr = file.try_read_u32_le(wrapping_add(at, RV_INSTRUCTION_BYTES)).unwrap_or(0);
+    let base = (auipc >> RV_RD_SHIFT) & RV_REGISTER_MASK;
+    (auipc & RvOpcode::Mask) == RvOpcode::Auipc
+        && (jalr & (RvOpcode::Mask | RV_FUNCT3_MASK)) == RvOpcode::Jalr
+        && base != 0
+        && base == ((jalr >> RV_RS1_SHIFT) & RV_REGISTER_MASK)
+}
+
+// %got_pcrel_hi(symbol) belongs to AUIPC and %pcrel_lo(anchor)
+// to the load from the GOT. Both instructions use the same base.
+fn rv_got_pair(in file: ChunkSeq[u8], at: u64) -> bool {
+    let hi = file.try_read_u32_le(at).unwrap_or(0);
+    let lo = file.try_read_u32_le(wrapping_add(at, RV_INSTRUCTION_BYTES)).unwrap_or(0);
+    let base = (hi >> RV_RD_SHIFT) & RV_REGISTER_MASK;
+    (hi & RvOpcode::Mask) == RvOpcode::Auipc
+        && (lo & (RvOpcode::Mask | RV_FUNCT3_MASK)) == RV_LD
+        && base != 0
+        && base == ((lo >> RV_RS1_SHIFT) & RV_REGISTER_MASK)
 }
 
 fn append_relocations(
@@ -449,7 +520,7 @@ fn append_relocations(
     source: u64,
     section_count: u64,
     in layout: Layout,
-    aarch64: bool
+    machine: u16
 ) -> bool {
     if words.len() % RELOC_WORDS != 0 {
         return false;
@@ -468,9 +539,59 @@ fn append_relocations(
         }
         let kind = word(in words, wrapping_add(at, RELOC_KIND));
         let offset = word(in words, wrapping_add(at, RELOC_OFFSET));
-        let (relocation, field_size) = if aarch64 {
+        let (relocation, field_size) = if machine == Em::Riscv {
+            if kind == R_RISCV_64 {
+                (kind, ABS64_FIELD_BYTES)
+            } else if kind == R_RISCV_32 {
+                (kind, PC32_FIELD_BYTES)
+            } else if kind == R_RISCV_GOT_HI20 || kind == R_RISCV_PCREL_LO12_I {
+                let high = kind == R_RISCV_GOT_HI20;
+                let first = if high {
+                    offset
+                } else {
+                    wrapping_sub(offset, RV_INSTRUCTION_BYTES)
+                };
+                let peer = if high {
+                    wrapping_add(at, RELOC_WORDS)
+                } else {
+                    wrapping_sub(at, RELOC_WORDS)
+                };
+                let other = if high {
+                    R_RISCV_PCREL_LO12_I
+                } else {
+                    R_RISCV_GOT_HI20
+                };
+                let second = wrapping_add(first, RV_INSTRUCTION_BYTES);
+                if r#out.try_read_u32_le(Ehdr::Flags) != Option::Some(EF_RISCV_FLOAT_ABI_DOUBLE)
+                    || (source != TEXT && source < SECTION_COUNT)
+                    || first % RV_INSTRUCTION_BYTES != 0
+                    || !fits(first, RV_CALL_BYTES, layout.size)
+                    || !rv_got_pair(in r#out, wrapping_add(layout.offset, first))
+                    || !fits(peer, RELOC_WORDS, words.len())
+                    || word(in words, wrapping_add(peer, RELOC_SOURCE)) != source
+                    || word(in words, wrapping_add(peer, RELOC_KIND)) != other
+                    || word(in words, wrapping_add(peer, RELOC_OFFSET))
+                        != (if high { second } else { first })
+                {
+                    return false;
+                }
+                (kind, RV_INSTRUCTION_BYTES)
+            } else {
+                if (kind != RelType::RiscvCall && kind != R_RISCV_CALL_PLT)
+                    || (source != TEXT && source < SECTION_COUNT)
+                    || offset % RV_INSTRUCTION_BYTES != 0
+                    || !fits(offset, RV_CALL_BYTES, layout.size)
+                    || !rv_call_pair(in r#out, wrapping_add(layout.offset, offset))
+                {
+                    return false;
+                }
+                (kind, RV_CALL_BYTES)
+            }
+        } else if machine == Em::Aarch64 {
             if kind == R_AARCH64_ABS64 {
                 (kind, ABS64_FIELD_BYTES)
+            } else if kind == R_AARCH64_ABS32 {
+                (kind, PC32_FIELD_BYTES)
             } else {
                 if offset % AARCH64_INSTRUCTION_BYTES != 0 {
                     return false;
@@ -485,6 +606,7 @@ fn append_relocations(
         } else {
             match kind {
                 ABS64 => (R_X86_64_64, ABS64_FIELD_BYTES),
+                ABS32 => (ABS32, PC32_FIELD_BYTES),
                 PC32 => (R_X86_64_PC32, PC32_FIELD_BYTES),
                 PLT32 => (R_X86_64_PLT32, PC32_FIELD_BYTES),
                 GOTPCREL => (R_X86_64_GOTPCREL, PC32_FIELD_BYTES),
@@ -536,7 +658,7 @@ fn relocation_name(ordinal: u64) -> Str {
     }
 }
 
-fn header(inout r#out: ChunkSeq[u8], aarch64: bool) {
+fn header(inout r#out: ChunkSeq[u8], machine: u16, flags: u32) {
     r#out.push(Ident::Mag0);
     r#out.push(Ident::Mag1);
     r#out.push(Ident::Mag2);
@@ -546,10 +668,10 @@ fn header(inout r#out: ChunkSeq[u8], aarch64: bool) {
     r#out.push(Ident::Current);
     r#out.resize(Ehdr::Kind, 0);
     push16(inout r#out, Et::Rel);
-    push16(inout r#out, if aarch64 { Em::Aarch64 } else { EM_X86_64 });
+    push16(inout r#out, machine);
     push32(inout r#out, Ident::Current);
     r#out.resize(Ehdr::Flags, 0);
-    push32(inout r#out, 0);
+    push32(inout r#out, flags);
     push16(inout r#out, Ehdr::Bytes);
     r#out.resize(Ehdr::Shentsize, 0);
     push16(inout r#out, Shdr::Bytes);
@@ -557,6 +679,80 @@ fn header(inout r#out: ChunkSeq[u8], aarch64: bool) {
 }
 
 pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> ChunkSeq[u8] {
+    write_elf_unwind(in words, in bytes, aarch64, in words[0..0], in bytes[0..0])
+}
+
+// RV64 freestanding uses the integer LP64 ABI and uncompressed instructions.
+// Keep e_flags zero, as in the boot stub. There are no host unwind records.
+pub fn write_riscv64_elf(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    write_object(in words, in bytes, Em::Riscv, 0, in words[0..0], in bytes[0..0], in words[0..0])
+}
+
+// Linux RV64GC uses LP64D, including for modules with only integer
+// signatures. The freestanding linker requires LP64 instead.
+pub fn write_riscv64gc_linux_elf(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    write_object(
+        in words,
+        in bytes,
+        Em::Riscv,
+        EF_RISCV_FLOAT_ABI_DOUBLE,
+        in words[0..0],
+        in bytes[0..0],
+        in words[0..0]
+    )
+}
+
+// Keep the symbol and relocation request unchanged. Each unwind descriptor
+// names the start in .text, code size, program offset and program length.
+// With split text, give one descriptor per subsection in section order,
+// with the start relative to that subsection.
+pub fn write_elf_unwind(
+    in words: Slice[u64],
+    in bytes: Slice[u8],
+    aarch64: bool,
+    in functions: Slice[u64],
+    in programs: Slice[u8]
+) -> ChunkSeq[u8] {
+    write_elf_unwind_sections(
+        in words,
+        in bytes,
+        aarch64,
+        in functions,
+        in programs,
+        in words[0..0]
+    )
+}
+
+// A module may mix encoded functions with raw bodies lacking unwind
+// information. For split text, give the zero-based subsection of each
+// described function in ascending order. An empty map retains the dense
+// interface's requirement of one descriptor per subsection.
+pub fn write_elf_unwind_sections(
+    in words: Slice[u64],
+    in bytes: Slice[u8],
+    aarch64: bool,
+    in functions: Slice[u64],
+    in programs: Slice[u8],
+    in subsections: Slice[u64]
+) -> ChunkSeq[u8] {
+    let machine: u16 = if aarch64 { Em::Aarch64 } else { EM_X86_64 };
+    write_object(in words, in bytes, machine, 0, in functions, in programs, in subsections)
+}
+
+fn write_object(
+    in words: Slice[u64],
+    in bytes: Slice[u8],
+    machine: u16,
+    elf_flags: u32,
+    in functions: Slice[u64],
+    in programs: Slice[u8],
+    in subsections: Slice[u64]
+) -> ChunkSeq[u8] {
+    let aarch64 = machine == Em::Aarch64;
+    let unwind = functions.len() != 0;
+    if !unwind && programs.len() != 0 {
+        return ChunkSeq::new[u8]();
+    }
     let tagged_count = word(in words, SYMBOL_COUNT);
     let extended = (tagged_count & HAS_TEXT_SUBSECTIONS) != 0;
     let count = tagged_count & wrapping_sub(HAS_TEXT_SUBSECTIONS, 1);
@@ -567,6 +763,20 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
     };
     if extended && (extra == 0 || extra >= Shn::Loreserve) {
         return ChunkSeq::new[u8]();
+    }
+    if subsections.len() != 0 {
+        if subsections.len() > extra
+            || functions.len() != wrapping_mul(subsections.len(), FUNCTION_WORDS)
+        {
+            return ChunkSeq::new[u8]();
+        }
+        let mut next = 0;
+        for index in subsections {
+            if index < next || index >= extra {
+                return ChunkSeq::new[u8]();
+            }
+            next = wrapping_add(index, 1);
+        }
     }
     let section_count = wrapping_add(SECTION_COUNT, extra);
     let symbol_start = if extended {
@@ -581,7 +791,7 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
         return ChunkSeq::new[u8]();
     }
     let mut r#out = ChunkSeq::new[u8]();
-    header(inout r#out, aarch64);
+    header(inout r#out, machine, elf_flags);
     let mut names = ChunkSeq::new[u8]();
     names.push(0);
     let mut sections = ChunkSeq::with_capacity[Layout](section_count);
@@ -637,11 +847,34 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
         in sections,
         payload,
         count,
-        symbol_start
+        symbol_start,
+        unwind
     ) {
         Option::Some(symbols) => symbols,
         Option::None => return ChunkSeq::new[u8](),
     };
+    let frame_index = next_index;
+    let mut frame_name = 0;
+    let mut frame_offset = 0;
+    let mut frame_size = 0;
+    let mut frame_relocs = ChunkSeq::new[u64]();
+    if unwind {
+        if extended
+            && subsections.len() == 0
+            && functions.len() != wrapping_mul(extra, FUNCTION_WORDS)
+        {
+            return ChunkSeq::new[u8]();
+        }
+        let frame = frame_section(in functions, in programs, aarch64, true, inout frame_relocs);
+        if frame.len() == 0 {
+            return ChunkSeq::new[u8]();
+        }
+        frame_name = append_name(inout names, in ".eh_frame".as_bytes());
+        frame_offset = pad(inout r#out, ELF_WORD_ALIGNMENT);
+        frame_size = frame.len();
+        r#out.extend(in frame.as_slice());
+        next_index = wrapping_add(next_index, 1);
+    }
     let reloc_start = wrapping_add(symbol_start, wrapping_mul(count, SYMBOL_WORDS));
     if wrapping_sub(words.len(), reloc_start) % RELOC_WORDS != 0 {
         return ChunkSeq::new[u8]();
@@ -675,7 +908,7 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
             ordinal,
             section_count,
             in layout,
-            aarch64
+            machine
         ) {
             return ChunkSeq::new[u8]();
         }
@@ -689,6 +922,46 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
     }
     if extended && cursor != words.len() {
         return ChunkSeq::new[u8]();
+    }
+    let mut frame_rela_name = 0;
+    let mut frame_rela_offset = 0;
+    let mut frame_rela_size = 0;
+    if unwind {
+        frame_rela_name = append_name(inout names, in ".rela.eh_frame".as_bytes());
+        frame_rela_offset = pad(inout r#out, ELF_WORD_ALIGNMENT);
+        let kind = if aarch64 {
+            R_AARCH64_PREL32
+        } else {
+            R_X86_64_PC32
+        };
+        for i in 0..frame_relocs.len() {
+            let at = wrapping_mul(i, FUNCTION_WORDS);
+            let value = word(in functions, at);
+            let size = word(in functions, wrapping_add(at, FUNCTION_LENGTH));
+            let subsection = subsections.try_get(i).unwrap_or(i);
+            let ordinal = if extended {
+                wrapping_add(SECTION_COUNT, subsection)
+            } else {
+                TEXT
+            };
+            let text = match sections.try_get(ordinal) {
+                Option::Some(layout) => layout,
+                Option::None => return ChunkSeq::new[u8](),
+            };
+            if !fits(value, size, text.size) {
+                return ChunkSeq::new[u8]();
+            }
+            let symbol = if extended {
+                wrapping_add(symbols.text_symbol, subsection)
+            } else {
+                symbols.text_symbol
+            };
+            push64(inout r#out, word(in frame_relocs.as_slice(), i));
+            push64(inout r#out, wrapping_shl_u64(symbol, REL_SYMBOL_SHIFT) | kind);
+            push64(inout r#out, value);
+        }
+        frame_rela_size = wrapping_sub(r#out.len(), frame_rela_offset);
+        next_index = wrapping_add(next_index, 1);
     }
     let symbol_section = next_index;
     let strings_section = wrapping_add(symbol_section, 1);
@@ -748,6 +1021,20 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
             Option::None => return ChunkSeq::new[u8](),
         };
     }
+    if unwind {
+        section_header(
+            inout r#out,
+            frame_name,
+            Sht::Progbits,
+            Shf::Alloc,
+            frame_offset,
+            frame_size,
+            0,
+            0,
+            ELF_WORD_ALIGNMENT,
+            0
+        );
+    }
     for ordinal in 0..section_count {
         match sections.try_get(ordinal) {
             Option::Some(layout) => {
@@ -768,6 +1055,20 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
             },
             Option::None => return ChunkSeq::new[u8](),
         };
+    }
+    if unwind {
+        section_header(
+            inout r#out,
+            frame_rela_name,
+            Sht::Rela,
+            Shf::InfoLink,
+            frame_rela_offset,
+            frame_rela_size,
+            symbol_section,
+            frame_index,
+            ELF_WORD_ALIGNMENT,
+            RelEnt::RelaBytes
+        );
     }
     section_header(
         inout r#out,

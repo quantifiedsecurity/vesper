@@ -33,6 +33,11 @@ const OP_CALL: u64 = 38;
 const OP_ADD_IMMEDIATE: u64 = 52;
 const OP_BRANCH_ZERO: u64 = 28;
 const OP_EARLY_RETURN: u64 = 29;
+const OP_STACK_SLOT: u64 = 30;
+const OP_STACK_LOAD: u64 = 32;
+const OP_STACK_STORE: u64 = 36;
+const STACK_ALIGNMENT: u64 = 16;
+const PROBE_INTERVAL: u64 = 4096;
 const WIDTH: u64 = 64;
 
 // DWARF numbers of the registers the backend may save, with the value the
@@ -238,6 +243,79 @@ fn a_frame_with_a_spill_is_described_across_the_call() {
     assert_eq!(outcome.hits, 1);
     assert!(outcome.saved.is_empty());
     assert!(outcome.cfa_offsets[0] > size_of::<u64>() as i64);
+}
+
+// Keep one value at the high end of a large frame. The call tests stack
+// alignment, CFI recovery and register preservation with all probes live.
+fn frame_tape(size: u64) -> Vec<u64> {
+    let offset = size - WORD_BYTES as u64;
+    let mut tape = vec![1, 5];
+    tape.extend([OP_STACK_SLOT, size, STACK_ALIGNMENT, 0]);
+    tape.extend([OP_STACK_STORE, 0, 0, offset]);
+    tape.extend([OP_CALL, PROBE_SYMBOL as u64, 0, 0]);
+    tape.extend([OP_STACK_LOAD, 0, offset, WIDTH]);
+    tape.extend([OP_ADD, 3, 4, WIDTH]);
+    tape
+}
+
+fn probed_allocation(code: &[u8], pages: u64) -> (usize, u32) {
+    const STORE_RAX_BELOW_RSP: [u8; 4] = [0x48, 0x89, 0x84, 0x24];
+    const SUB_RSP: [u8; 3] = [0x48, 0x81, 0xec];
+    let mut rest = code;
+    for page in 1..=pages {
+        rest = rest.strip_prefix(&STORE_RAX_BELOW_RSP).unwrap();
+        let (disp, next) = rest.split_first_chunk().unwrap();
+        assert_eq!(i32::from_le_bytes(*disp), -((page * PROBE_INTERVAL) as i32));
+        rest = next;
+    }
+    rest = rest.strip_prefix(&SUB_RSP).unwrap();
+    let (allocation, body) = rest.split_first_chunk().unwrap();
+    (code.len() - body.len(), u32::from_le_bytes(*allocation))
+}
+
+#[test]
+fn large_stack_probes_precede_the_cfa_change_and_preserve_arguments() {
+    const EXTENDED_ADVANCE_PAGES: u64 = 9;
+    for pages in [1, 2, EXTENDED_ADVANCE_PAGES] {
+        let tape = frame_tape(pages * PROBE_INTERVAL);
+        let packet = binding::x86_64_system_v_function(&tape);
+        let code = &packet[WORD_BYTES..][..word(&packet, 0) as usize];
+        let (_, allocation) = probed_allocation(code, pages);
+        let outcome = run(&tape, 431);
+        assert_eq!(outcome.result, 431 + PROBE_RESULT);
+        assert_eq!(outcome.hits, 1);
+        assert_eq!(
+            outcome.cfa_offsets,
+            [i64::from(allocation) + WORD_BYTES as i64]
+        );
+    }
+    let invalid = frame_tape(i32::MAX as u64);
+    assert!(binding::x86_64_system_v_function(&invalid).is_empty());
+}
+
+#[test]
+fn win64_large_allocation_unwind_points_past_the_probes() {
+    const WINDOWS_ABI: u64 = 1 << (u64::BITS - 1);
+    const PAGES: u64 = 2;
+    const PROLOGUE_SIZE: usize = 1;
+    const CODE_COUNT: usize = 2;
+    const HEADER_SIZE: usize = 4;
+    const CODE_BYTES: usize = 2;
+    const ALLOC_LARGE_CODES: usize = 2;
+    const ALLOC_LARGE: u8 = 1;
+    let mut tape = frame_tape(PAGES * PROBE_INTERVAL);
+    tape[0] |= WINDOWS_ABI;
+    let packet = binding::x86_64_windows_function(&tape);
+    let length = word(&packet, 0) as usize;
+    let (code, rest) = packet[WORD_BYTES..].split_at(length);
+    let (committed, allocation) = probed_allocation(code, PAGES);
+    let info = &rest[WORD_BYTES..][..word(rest, 0) as usize];
+    assert!(info[PROLOGUE_SIZE] as usize >= committed);
+    let alloc_at = HEADER_SIZE + (info[CODE_COUNT] as usize - ALLOC_LARGE_CODES) * CODE_BYTES;
+    let (op, size) = info[alloc_at..].split_at(CODE_BYTES);
+    assert_eq!(op, [committed as u8, ALLOC_LARGE]);
+    let slots = u16::from_le_bytes(*size.first_chunk().unwrap());
+    assert_eq!(u32::from(slots) * WORD_BYTES as u32, allocation);
 }
 
 #[test]

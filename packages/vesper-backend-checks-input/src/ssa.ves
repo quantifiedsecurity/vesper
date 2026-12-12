@@ -1,0 +1,88 @@
+// Each use (including an argument transferred to a successor) must
+// resolve to an attached definition that dominates the use. Instruction
+// numbers are allocation order, so compare layout ranks within a block.
+use @vesper-std/graph::{graph_builder};
+use @vesper-std/graph::dom::{Dominators, dominators};
+use @vesper/cranelift-native::func::{Func, NONE, ValKind, n32, u32_at, w};
+use @vesper/cranelift-native::types::{lane, lane_bits};
+use self::layout::{check_layout};
+use self::signatures::{check_signature};
+
+fn valid_use(in f: Func, in dom: Dominators, in rank: ChunkSeq[u32], i: u32, arg: u32) -> bool {
+    let v = f.resolve(arg);
+    let origin = f.val(v);
+    if origin.ty != f.value_type(arg) || lane_bits(lane(origin.ty)) == 0 {
+        return false;
+    }
+    let b = f.inst_block(i);
+    let mut owner = origin.a;
+    if origin.kind == ValKind::Result {
+        if f.result(origin.a, origin.b) != v || u32_at(in rank, w(origin.a)) == NONE {
+            return false;
+        }
+        owner = f.inst_block(origin.a);
+        if owner == b {
+            return u32_at(in rank, w(origin.a)) < u32_at(in rank, w(i));
+        }
+    } else if origin.kind != ValKind::Param || f.param(owner, origin.b) != v {
+        // Includes circular alias chains.
+        return false;
+    }
+    f.is_inserted(owner) && (dom.idom(b) == NONE || dom.dominates(owner, b))
+}
+
+fn valid_inst(in f: Func, in dom: Dominators, in rank: ChunkSeq[u32], i: u32) -> bool {
+    let row = f.inst(i);
+    for k in 0..w(row.rn) {
+        let def = f.val(f.result(i, n32(k)));
+        if def.kind != ValKind::Result
+            || def.a != i
+            || w(def.b) != k
+            || lane_bits(lane(def.ty)) == 0
+        {
+            return false;
+        }
+    }
+    for k in 0..w(row.an) {
+        if !valid_use(in f, in dom, in rank, i, f.arg(i, n32(k))) {
+            return false;
+        }
+    }
+    for k in 0..w(f.ndests(i)) {
+        let dest = f.dest(f.dest_id(i, n32(k)));
+        for j in 0..w(dest.an) {
+            let v = u32_at(in f.args, wrapping_add(w(dest.a0), j));
+            if !valid_use(in f, in dom, in rank, i, v) {
+                return false;
+            }
+        }
+    }
+    check_signature(in f, i)
+}
+
+pub fn verify_function(in f: Func) -> bool {
+    let mut cfg = graph_builder(n32(f.nblocks()));
+    let mut rank = ChunkSeq::new[u32]();
+    if !check_layout(in f, inout cfg, inout rank) {
+        return false;
+    }
+    let graph = cfg.build();
+    let dom = dominators(in graph, f.first_block());
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            return true;
+        }
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            if !valid_inst(in f, in dom, in rank, i) {
+                return false;
+            }
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+}

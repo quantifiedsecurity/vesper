@@ -1,0 +1,65 @@
+test {
+    use @vesper/backend-checks::input::{WORD_BYTES};
+    use @vesper/check-data::names::{names_new};
+    use @vesper/cranelift-native::func::{w};
+    use @vesper/cranelift-native::module::{
+        LIBCALL_MEMCPY, LIBCALL_MEMMOVE, LIBCALL_MEMSET, PACKET_PLT_LIBCALL
+    };
+    use self::machine::{CODE_COMPILED};
+    use self::packet::{MEMCPY, MEMMOVE, MEMSET, packet_section};
+
+    fn append_word(inout bytes: ChunkSeq[u8], word: u64) {
+        let at = bytes.len();
+        bytes.resize(wrapping_add(at, WORD_BYTES), 0);
+        let ok = bytes.try_write_u64_le(at, word);
+    }
+
+    fn test_packet_preserves_partial_words_and_orders_libcalls() -> bool {
+        let mut packet = ChunkSeq::new[u8]();
+        append_word(inout packet, 1);
+        packet.push(0xc3);
+        append_word(inout packet, 0);
+        for id in [LIBCALL_MEMSET, LIBCALL_MEMCPY, LIBCALL_MEMCPY, LIBCALL_MEMMOVE] {
+            append_word(inout packet, 0);
+            append_word(inout packet, PACKET_PLT_LIBCALL);
+            append_word(inout packet, id);
+        }
+        let mut names = names_new();
+        let mut words = ChunkSeq::new[u64]();
+        if !packet_section(in packet.as_slice(), true, false, inout names, inout words) {
+            return false;
+        }
+        let expected: [u64; 9] = [
+            CODE_COMPILED,
+            1,
+            1,
+            0xc3,
+            0,
+            3,
+            w(names.intern(in MEMCPY.as_bytes())),
+            w(names.intern(in MEMMOVE.as_bytes())),
+            w(names.intern(in MEMSET.as_bytes()))
+        ];
+        let mut k: u64 = 0;
+        for value in expected {
+            if words.try_get(k) != Option::Some(value) {
+                return false;
+            }
+            k = wrapping_add(k, 1);
+        }
+        // No partial write when a trailing record is truncated.
+        packet.push(0);
+        !packet_section(in packet.as_slice(), true, false, inout names, inout words)
+            && words.len() == k
+    }
+
+    fn test_packet_rejects_overflowing_length() -> bool {
+        let mut packet = ChunkSeq::new[u8]();
+        append_word(inout packet, 18446744073709551615);
+        append_word(inout packet, 0);
+        let mut names = names_new();
+        let mut words = ChunkSeq::new[u64]();
+        !packet_section(in packet.as_slice(), false, false, inout names, inout words)
+            && words.len() == 0
+    }
+}

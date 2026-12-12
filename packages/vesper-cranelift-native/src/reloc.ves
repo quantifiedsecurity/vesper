@@ -1,0 +1,168 @@
+// The public machine-code boundary is a sequence of five-word relocations.
+// Keep the target namespace and signed addend independent until the writer
+// has placed all symbols. Offsets are relative to the function's own code.
+use self::codes::{RelocKind as K, RelocTarget as T, RelocLibcall as L};
+use self::func::{NONE, w};
+
+pub const WORDS: u64 = 5;
+const KIND: u64 = 1;
+const TARGET_KIND: u64 = 2;
+const TARGET: u64 = 3;
+const ADDEND: u64 = 4;
+pub const ELF_GOT: u64 = 0;
+pub const COFF_TLS_INDEX: u64 = 1;
+// Slots following the supported external library routines in the symbol map.
+const GOT_SLOT: u64 = 17;
+pub const TLS_SLOT: u64 = 18;
+pub const EXTERNAL_COUNT: u64 = 19;
+pub const INVALID: u64 = 18446744073709551615;
+pub const REL32_ADDEND: u64 = 18446744073709551612;
+const POSITIVE_I32_LIMIT: u64 = 2147483647;
+const NEGATIVE_I32_LIMIT: u64 = 18446744071562067968;
+const DWORD: u64 = 4;
+const QWORD: u64 = 8;
+
+pub copy struct Reloc {
+    offset: u64,
+    kind: u32,
+    space: u32,
+    target: u64,
+    addend: u64,
+}
+
+pub fn record(offset: u64, kind: u32, space: u32, target: u64, addend: u64) -> Reloc {
+    Reloc { offset: offset, kind: kind, space: space, target: target, addend: addend }
+}
+
+fn code(in words: Slice[u64], at: u64) -> u32 {
+    let value = words.try_get(at).unwrap_or(INVALID);
+    if value >= w(NONE) {
+        NONE
+    } else {
+        wrapping_u32(value)
+    }
+}
+
+pub fn read(in words: Slice[u64], at: u64) -> Reloc {
+    record(
+        words.try_get(at).unwrap_or(INVALID),
+        code(in words, wrapping_add(at, KIND)),
+        code(in words, wrapping_add(at, TARGET_KIND)),
+        words.try_get(wrapping_add(at, TARGET)).unwrap_or(INVALID),
+        words.try_get(wrapping_add(at, ADDEND)).unwrap_or(0)
+    )
+}
+
+// Return an external spelling only for library symbols the native target
+// can resolve. In particular the old compiler's private helpers cannot be
+// linked into a standalone SH7 object.
+pub fn external_name(slot: u64) -> Str {
+    if slot == GOT_SLOT {
+        return "_GLOBAL_OFFSET_TABLE_";
+    }
+    if slot == TLS_SLOT {
+        return "_tls_index";
+    }
+    if slot > w(L::ElfTlsGetOffset) {
+        return "";
+    }
+    match wrapping_u32(slot) {
+        L::Memmove => "memmove",
+        L::Memcpy => "memcpy",
+        L::Memset => "memset",
+        L::Memcmp => "memcmp",
+        L::CeilF32 => "ceilf",
+        L::CeilF64 => "ceil",
+        L::FloorF32 => "floorf",
+        L::FloorF64 => "floor",
+        L::TruncF32 => "truncf",
+        L::TruncF64 => "trunc",
+        L::NearestF32 => "nearbyintf",
+        L::NearestF64 => "nearbyint",
+        L::FmaF32 => "fmaf",
+        L::FmaF64 => "fma",
+        L::ElfTlsGetAddr => "__tls_get_addr",
+        L::ElfTlsGetOffset => "__tls_get_offset",
+        _ => "",
+    }
+}
+
+impl Reloc {
+    pub fn append(in self, inout words: ChunkSeq[u64]) {
+        words.push(self.offset);
+        words.push(w(self.kind));
+        words.push(w(self.space));
+        words.push(self.target);
+        words.push(self.addend);
+    }
+
+    pub fn absolute(in self) -> bool {
+        self.kind == K::Abs4 || self.kind == K::Abs8
+    }
+
+    pub fn width(in self) -> u64 {
+        if self.kind == K::Abs8 || self.kind == K::RiscvCallPlt {
+            QWORD
+        } else {
+            DWORD
+        }
+    }
+
+    pub fn fits(in self, len: u64) -> bool {
+        self.offset <= w(NONE)
+            && self.offset <= len
+            && self.width() <= wrapping_sub(len, self.offset)
+    }
+
+    pub fn external(in self) -> u64 {
+        if self.space == T::KnownSymbol {
+            if self.target == ELF_GOT {
+                return GOT_SLOT;
+            }
+            if self.target == COFF_TLS_INDEX {
+                return TLS_SLOT;
+            }
+        }
+        if self.space == T::Libcall && self.target != 0 && self.target <= w(L::ElfTlsGetOffset) {
+            return self.target;
+        }
+        INVALID
+    }
+
+    // The layout's external indices include ELF's file symbol. Both other
+    // formats start at the first function and omit that symbol.
+    pub fn symbol(in self, nfuncs: u64, ndatas: u64, in externals: Slice[u64]) -> u64 {
+        if self.space == T::Function && self.target < nfuncs {
+            return self.target;
+        }
+        if self.space == T::Data && self.target < ndatas {
+            return wrapping_add(nfuncs, self.target);
+        }
+        let id = externals.try_get(self.external()).unwrap_or(INVALID);
+        if id == INVALID || id == 0 {
+            INVALID
+        } else {
+            wrapping_sub(id, 1)
+        }
+    }
+
+    // x86 COFF and Mach-O use the end of the field as PC. ELF and the
+    // public interface use the address of the field itself.
+    pub fn implicit(in self) -> u64 {
+        if self.absolute() || self.kind == K::X86SecRel {
+            self.addend
+        } else {
+            wrapping_sub(self.addend, REL32_ADDEND)
+        }
+    }
+
+    pub fn implicit_fits(in self) -> bool {
+        let value = self.implicit();
+        let limit = if self.absolute() {
+            w(NONE)
+        } else {
+            POSITIVE_I32_LIMIT
+        };
+        self.width() == QWORD || value <= limit || value >= NEGATIVE_I32_LIMIT
+    }
+}

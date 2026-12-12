@@ -39,6 +39,8 @@ mod check_words;
 mod codegen_calls_words;
 #[path = "common/cranelift_native.rs"]
 mod cranelift_native;
+#[path = "../../../tests/common/effects_words.rs"]
+mod effects_words;
 #[path = "../../../tests/self_host_codegen_export/words.rs"]
 mod export_words;
 #[path = "../../../tests/common/ir_words.rs"]
@@ -1505,6 +1507,134 @@ fn cranelift_native_lowers_the_same_machine_words() {
 /// tables (#6829).
 const BACKEND_CHECKS_INPUT: &str = "packages/vesper-backend-checks-input";
 
+fn verifier_package() -> &'static check_harness::Package {
+    static INPUT: OnceLock<check_harness::Package> = OnceLock::new();
+    INPUT.get_or_init(|| check_harness::Package::load(BACKEND_CHECKS_INPUT))
+}
+
+/// The independent reference encodes source policy from the checked world.
+/// SH7 gets only the effect checker's typed program, before native lowering.
+/// Compare names by spelling, including direct callees and parameter names.
+#[test]
+fn backend_checks_input_capabilities_match_rust() {
+    const FROM_BACKEND: u64 = 0;
+    const FROM_EFFECTS: u64 = 1;
+    let entry = verifier_package().entry("source_trace", true);
+    let policy = vesper::native_verifiers::NativeVerifierPolicy::default();
+    let requested = Default::default();
+    let mode = backend_checks_input::Mode::Capabilities(&requested, &policy);
+    let mut compared = 0;
+    for group in [
+        "capability_effects/accept",
+        "capability_effects/more/accept",
+        "capability_verifiers/accept",
+        "capability_verifiers/reject",
+    ] {
+        let dir = repo().join("tests/fixtures").join(group);
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{dir:?}: {e}"))
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "ves"))
+            .collect();
+        assert!(!files.is_empty(), "no fixtures in {dir:?}");
+        files.sort();
+        for file in files {
+            let source = std::fs::read_to_string(&file).unwrap();
+            let parsed = vesper::parser::parse(&source);
+            assert!(
+                parsed.diagnostics.is_empty(),
+                "{file:?}: {:?}",
+                parsed.diagnostics
+            );
+            let checked = vesper::check::check(&parsed.module);
+            assert!(
+                checked.diagnostics.is_empty(),
+                "{file:?}: {:?}",
+                checked.diagnostics
+            );
+            let world = &checked.world;
+            let mut reference = FROM_BACKEND.to_le_bytes().to_vec();
+            reference.extend(backend_checks_input::encode(
+                world,
+                &[],
+                Some(TRIPLE),
+                &mode,
+                "test.ves",
+                &source,
+            ));
+            let mut candidate = FROM_EFFECTS.to_le_bytes().to_vec();
+            candidate.extend(effects_words::encode_world(world));
+            let want = entry.words(&reference);
+            assert!(!world.functions.is_empty(), "{file:?}: empty checker world");
+            assert_eq!(want.first().copied(), Some(world.functions.len() as u64));
+            assert_eq!(entry.words(&candidate), want, "{file:?}");
+            compared += 1;
+        }
+    }
+    eprintln!("SH7 source and capability policy rows: {compared} matching worlds");
+}
+
+/// Check the verdict the DetFloat audit consumes over the same builder
+/// calls on both sides. A failed replay cannot count as a verifier rejection.
+#[test]
+fn backend_checks_input_verdicts_match_cranelift() {
+    const VERDICT_OK: u64 = 0;
+    const VERDICT_INVALID: u64 = 1;
+    let verify = verifier_package().entry("verify_trace", true);
+    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    let mut functions = 0;
+    let mut failures = vec![];
+    for (library, source) in LIBRARIES {
+        let (_, record) = match rust_build_passes_on(library, source) {
+            Ok(built) => built,
+            Err(why)
+                if DROP_SLOT_REFUSED.contains(library) && why.ends_with(": frees drop slots") =>
+            {
+                continue;
+            }
+            Err(why) => panic!("{library}: failed to build reference: {why}"),
+        };
+        let q = request(&record);
+        vesper_cranelift_sys::trace::start();
+        let answer = call(&q);
+        let traced = vesper_cranelift_sys::trace::take();
+        assert_eq!(
+            read_word(&answer, &mut 0),
+            BUILT,
+            "{library}: driver failed"
+        );
+        assert!(!traced.is_empty(), "{library}: no builder traces");
+        for (n, t) in traced.iter().enumerate() {
+            let bytes: Vec<u8> = t.calls.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let result = cranelift_codegen::verify_function(&t.func, &flags);
+            let want = if result.is_ok() {
+                VERDICT_OK
+            } else {
+                VERDICT_INVALID
+            };
+            let mut malformed = t.func.clone();
+            let entry = malformed.layout.entry_block().expect("entry block");
+            let last = malformed.layout.last_inst(entry).expect("entry terminator");
+            malformed.layout.remove_inst(last);
+            assert!(cranelift_codegen::verify_function(&malformed, &flags).is_err());
+            let got = verify.words(&bytes);
+            functions += 1;
+            if got != [cranelift_native::REPLAYED, want, VERDICT_INVALID] {
+                failures.push(format!(
+                    "{library} function {n}: Rust {result:?}, Vesper {got:?}\n{}",
+                    t.clif
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "SH7 verifier: {} of {functions} verdict pairs the same",
+        functions - failures.len()
+    );
+    assert!(functions > 0, "no functions verified");
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 /// `put_text_words`' layout: the byte length, then the bytes eight to a
 /// word, the last zero-padded.
 fn text_words(text: &str) -> Vec<u64> {
@@ -1524,7 +1654,7 @@ fn text_words(text: &str) -> Vec<u64> {
 #[test]
 fn backend_checks_input_opcodes_match_cranelift() {
     use cranelift_codegen::ir::InstructionData;
-    let rows = check_harness::Package::load(BACKEND_CHECKS_INPUT).entry("opcode_rows", true);
+    let rows = verifier_package().entry("opcode_rows", true);
     let pairs = cranelift_native::shape_ops();
     let input: Vec<u8> = pairs
         .iter()
@@ -1565,7 +1695,7 @@ fn backend_checks_input_opcodes_match_cranelift() {
 #[test]
 fn backend_checks_input_clif_matches_the_cranelift_encoder() {
     let replay = check_harness::Package::load(CRANELIFT_NATIVE).entry("replay_trace", true);
-    let section = check_harness::Package::load(BACKEND_CHECKS_INPUT).entry("clif_trace", true);
+    let section = verifier_package().entry("clif_trace", true);
     let mut functions = 0;
     let mut failures = vec![];
     for (library, source) in LIBRARIES {

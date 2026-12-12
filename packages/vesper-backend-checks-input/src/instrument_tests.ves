@@ -1,0 +1,130 @@
+test {
+    use @vesper/backend-checks::coverage::{MAX_ARGS, OP_TABLE, SITE_CASES, SITE_OP, SITE_WORDS};
+    use @vesper/cranelift-native::clif_codes::{TE_SELECT};
+    use @vesper/cranelift-native::func::{NONE, n32};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, CC_ULT};
+    use @vesper/cranelift-native::machine_cfg::{TARGET_X86};
+    use @vesper/cranelift-native::module::{LINKAGE_EXPORT, Module, module_new};
+    use @vesper/cranelift-native::types::{TY_I32, TY_I64};
+    use self::instrument::{Instrumenter, block_label, define_buffer};
+
+    const CASES: u64 = 4;
+    // Independent Rust BLAKE3("clamp" || 0u64.to_le_bytes()).
+    const CLAMP_EDGE: u64 = 3950;
+
+    fn dispatch(inout m: Module, inout inst: Instrumenter) -> Option[u32] {
+        let sig = m.sig_new(CC_SYSTEM_V);
+        m.sig_param(sig, TY_I32);
+        m.sig_return(sig, TY_I64);
+        let id = m.declare_function(in "dispatch".as_bytes(), LINKAGE_EXPORT, sig);
+        let mut b = m.builder_for(sig)?;
+        let entry = b.create_block();
+        let otherwise = b.create_block();
+        let x = b.append_block_param(entry, TY_I32);
+        let mut indices = ChunkSeq::new[u64]();
+        let mut targets = ChunkSeq::new[u32]();
+        for k in 0..CASES {
+            indices.push(k);
+            targets.push(b.create_block());
+        }
+        b.switch_to_block(entry);
+        b.switch(x, otherwise, in indices.as_slice(), in targets.as_slice());
+        targets.push(otherwise);
+        let mut value = ChunkSeq::new[u32]();
+        for k in 0..targets.len() {
+            let block = targets.try_get(k)?;
+            b.switch_to_block(block);
+            value.clear();
+            value.push(b.iconst(TY_I64, k));
+            b.return_(in value.as_slice());
+        }
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return Option::None;
+        }
+        let mut f = b.into_func();
+        let first = inst.sites.len();
+        if !inst.rewrite(inout f, 1, "dispatch")
+            || inst.branch_tables != 1
+            || inst.sites.try_get(wrapping_add(first, SITE_OP)) != Option::Some(OP_TABLE)
+            || inst.sites.try_get(wrapping_add(first, SITE_CASES)) != Option::Some(CASES)
+            || !m.define_function_func(id, in f)
+        {
+            return Option::None;
+        }
+        Option::Some(id)
+    }
+
+    fn wrapper(
+        inout m: Module,
+        inout inst: Instrumenter,
+        in name: Str,
+        arg: Option[u64]
+    ) -> Option[u32] {
+        let sig = m.sig_new(CC_SYSTEM_V);
+        if arg == Option::None {
+            m.sig_param(sig, TY_I64);
+        }
+        m.sig_return(sig, TY_I64);
+        let id = m.declare_function(in name.as_bytes(), LINKAGE_EXPORT, sig);
+        let b = m.builder_for(sig)?;
+        let mut f = b.into_func();
+        if inst.replace(inout f, Option::Some(MAX_ARGS))
+            || !inst.replace(inout f, arg)
+            || !m.define_function_func(id, in f)
+        {
+            return Option::None;
+        }
+        Option::Some(id)
+    }
+
+    fn coverage_object() -> Option[ChunkSeq[u8]] {
+        let mut m = module_new(in "coverage".as_bytes(), TARGET_X86)?;
+        let buffer = define_buffer(inout m, "buffer");
+        let mut inst = buffer?;
+        let sig = m.sig_new(CC_SYSTEM_V);
+        m.sig_param(sig, TY_I64);
+        m.sig_return(sig, TY_I64);
+        let id = m.declare_function(in "clamp".as_bytes(), LINKAGE_EXPORT, sig);
+        let mut b = m.builder_for(sig)?;
+        let entry = b.create_block();
+        let x = b.append_block_param(entry, TY_I64);
+        b.switch_to_block(entry);
+        let limit = b.iconst(TY_I64, 10);
+        let cond = b.icmp(n32(CC_ULT), x, limit);
+        let y = b.ternary(TE_SELECT, cond, x, limit);
+        let mut vals = ChunkSeq::new[u32]();
+        vals.push(y);
+        b.return_(in vals.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return Option::None;
+        }
+        let mut f = b.into_func();
+        if id == NONE
+            || !inst.rewrite(inout f, 0, "clamp")
+            || inst.sites.len() != 2 * SITE_WORDS
+            || inst.selects != 1
+            || inst.edges.len() != 1
+            || inst.fuel_checks != 1
+            || block_label("clamp", 0) != CLAMP_EDGE
+            || !m.define_function_func(id, in f)
+        {
+            return Option::None;
+        }
+        let table = dispatch(inout m, inout inst);
+        let _ = table?;
+        let arg = wrapper(inout m, inout inst, "test_arg", Option::Some(2));
+        let _ = arg?;
+        let result = wrapper(inout m, inout inst, "test_result", Option::None);
+        let _ = result?;
+        Option::Some(m.finish())
+    }
+
+    fn test_native_coverage_object() -> bool {
+        match coverage_object() {
+            Option::Some(bytes) => bytes.len() > 0,
+            Option::None => false
+        }
+    }
+}

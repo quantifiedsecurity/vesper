@@ -59,8 +59,10 @@ const QUERY_RMW_HAZARD: u64 = 1;
 const QUERY_CONSUMING_READ: u64 = 2;
 
 const WORD_BITS: u64 = 64;
+const REG_FIRST_FIELD: u64 = 1;
+const REG_FIELD_COUNT: u64 = 2;
 
-fn unknown_register() -> u64 {
+pub fn unknown_register() -> u64 {
     18446744073709551615
 }
 
@@ -225,6 +227,64 @@ fn modify_findings(
     }
     if (set & ro_mask(in regs, in fields, at)) != 0 {
         report(inout acc, op, RULE_WRITE_RO, DETAIL_MODIFY_BITS, 0);
+    }
+}
+
+// Check the bounds once before handling accesses extracted from SSA. The
+// caller supplies one address and consume permission per register.
+pub fn model_fits(in regs: Slice[u64], in fields: Slice[u64], count: u64) -> bool {
+    if regs.len() % REG_STRIDE != 0
+        || regs.len() / REG_STRIDE != count
+        || fields.len() % FIELD_STRIDE != 0
+    {
+        return false;
+    }
+    let limit = fields.len() / FIELD_STRIDE;
+    for i in 0..count {
+        let at = wrapping_mul(i, REG_STRIDE);
+        let first = word(in regs, wrapping_add(at, REG_FIRST_FIELD));
+        let len = word(in regs, wrapping_add(at, REG_FIELD_COUNT));
+        if first > limit || len > wrapping_sub(limit, first) {
+            return false;
+        }
+    }
+    true
+}
+
+// check_function in src/hazard.rs. The load has its own instruction and
+// findings, so unlike a trace Modify, a store depending on a load emits
+// just the RMW finding before the write checks. A dynamic value still
+// cannot be written to a read-only register.
+pub fn check_access(
+    in regs: Slice[u64],
+    in fields: Slice[u64],
+    reg: u64,
+    inst: u64,
+    store: bool,
+    consume: bool,
+    rmw: bool,
+    value: Option[u64],
+    inout acc: ChunkSeq[u64]
+) {
+    if reg >= regs.len() / REG_STRIDE {
+        report(inout acc, inst, RULE_UNKNOWN, DETAIL_NONE, 0);
+        return;
+    }
+    let at = wrapping_mul(reg, REG_STRIDE);
+    if !store {
+        read_findings(in regs, in fields, at, consume, inst, inout acc);
+        return;
+    }
+    if rmw && any_field(in regs, in fields, at, QUERY_RMW_HAZARD) {
+        report(inout acc, inst, RULE_RMW_W1C, DETAIL_NONE, 0);
+    }
+    match value {
+        Option::Some(v) => write_findings(in regs, in fields, at, v, inst, inout acc),
+        Option::None => {
+            if !any_field(in regs, in fields, at, QUERY_WRITABLE) {
+                report(inout acc, inst, RULE_WRITE_RO, DETAIL_WRITE_REGISTER, 0);
+            }
+        }
     }
 }
 

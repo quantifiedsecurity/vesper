@@ -1,0 +1,257 @@
+// Silicon's atomic-context call graph. Vertices are interned Silicon
+// symbols, so the graph can include external functions and the libcalls
+// introduced by machine lowering. Successors retain call-site order.
+use @vesper-std/graph::{Graph, graph_builder};
+use @vesper-std/graph::reach::{reachable_from_all};
+use @vesper/backend-checks::input::{
+    Cx, F_INSTS, F_LIBCALLS, F_NAME, F_NINSTS, I_CALL, I_EXT, IW, fw, iw, pw
+};
+use @vesper/backend-checks::ops::{CALL_DIRECT, CALL_INDIRECT};
+use @vesper/backend-checks::report::{raw_finding};
+use @vesper/backend-checks::stack::{symbol};
+use @vesper/backend-checks::util::{NONE, contains, filled, g, put, puts, st};
+use @vesper/cranelift-native::func::{n32, w};
+
+const SLEEP: Str = "silicon.irq.sleep_in_atomic";
+const ALLOC: Str = "silicon.irq.alloc_in_atomic";
+const ISR_SLEEP: Str = "silicon.irq.suspend_in_isr";
+const ISR_ALLOC: Str = "silicon.irq.alloc_in_isr";
+pub const UNRESOLVED: Str = "silicon.irq.unresolved_call_in_atomic";
+
+pub copy struct LockSpec {
+    name: u64,
+    acquire: u64,
+    release: u64,
+    isr_shared: bool
+}
+
+// None marks a known empty set. An absent caller is unresolved.
+pub copy struct IndirectTarget {
+    caller: u64,
+    target: Option[u64]
+}
+
+pub struct AtomicPolicy {
+    guard_acquire: ChunkSeq[u64],
+    guard_release: ChunkSeq[u64],
+    locks: ChunkSeq[LockSpec],
+    suspending: ChunkSeq[u64],
+    allocating: ChunkSeq[u64],
+    isr_roots: ChunkSeq[u64],
+    indirect_targets: ChunkSeq[IndirectTarget]
+}
+
+pub fn atomic_policy() -> AtomicPolicy {
+    AtomicPolicy {
+        guard_acquire: ChunkSeq::new[u64](),
+        guard_release: ChunkSeq::new[u64](),
+        locks: ChunkSeq::new[LockSpec](),
+        suspending: ChunkSeq::new[u64](),
+        allocating: ChunkSeq::new[u64](),
+        isr_roots: ChunkSeq::new[u64](),
+        indirect_targets: ChunkSeq::new[IndirectTarget]()
+    }
+}
+
+pub struct Calls {
+    graph: Graph,
+    direct: ChunkSeq[u64],
+    unresolved: ChunkSeq[u64],
+    defined: ChunkSeq[u64],
+    in_isr: ChunkSeq[bool],
+    isr_only: ChunkSeq[bool]
+}
+
+pub fn calls(inout ctx: Cx, in p: AtomicPolicy) -> Calls {
+    // Intern all direct call names before sizing the graph.
+    let mut direct = filled(ctx.insts.len() / IW, NONE);
+    for row in 0..direct.len() {
+        if iw(in ctx, row, I_CALL) == CALL_DIRECT {
+            let ext = iw(in ctx, row, I_EXT);
+            let name = symbol(inout ctx, ext);
+            st(inout direct, row, name);
+        }
+    }
+    let mut edges = graph_builder(n32(ctx.names.len()));
+    let mut defined = filled(ctx.names.len(), 0);
+    let mut unresolved = filled(ctx.names.len(), 0);
+    for i in 0..ctx.fn_count {
+        let name = fw(in ctx, i, F_NAME);
+        st(inout defined, name, 1);
+        let first = fw(in ctx, i, F_INSTS);
+        for j in 0..fw(in ctx, i, F_NINSTS) {
+            let row = wrapping_add(first, j);
+            let kind = iw(in ctx, row, I_CALL);
+            if kind == CALL_DIRECT {
+                edges.add_edge(n32(name), n32(g(in direct, row)));
+            } else if kind == CALL_INDIRECT {
+                let mut known = false;
+                for edge in p.indirect_targets.as_slice() {
+                    if edge.caller == name {
+                        known = true;
+                        match edge.target {
+                            Option::Some(t) => {
+                                edges.add_edge(n32(name), n32(t));
+                            }
+                            Option::None => {}
+                        }
+                    }
+                }
+                if !known {
+                    st(inout unresolved, name, 1);
+                }
+            }
+        }
+        let libs = fw(in ctx, i, F_LIBCALLS);
+        for k in 0..fw(in ctx, i, wrapping_add(F_LIBCALLS, 1)) {
+            edges.add_edge(n32(name), n32(pw(in ctx, wrapping_add(libs, k))));
+        }
+    }
+    let graph = edges.build();
+    let mut roots = ChunkSeq::new[u32]();
+    for root in p.isr_roots.as_slice() {
+        if g(in defined, root) == 1 {
+            roots.push(n32(root));
+        }
+    }
+    let in_isr = reachable_from_all(in graph, in roots.as_slice());
+    // A helper also callable from thread context still needs a guard.
+    // Propagate that context from the complement, stopping at ISR roots.
+    let mut isr_only = ChunkSeq::new[bool]();
+    isr_only.extend(in in_isr.as_slice());
+    let mut queue = ChunkSeq::new[u32]();
+    for i in 0..ctx.fn_count {
+        let name = fw(in ctx, i, F_NAME);
+        if !in_isr.try_get(name).unwrap_or(false) {
+            queue.push(n32(name));
+        }
+    }
+    let mut head: u64 = 0;
+    loop {
+        if head >= queue.len() {
+            break;
+        }
+        let v = queue.try_get(head).unwrap_or(0);
+        head = wrapping_add(head, 1);
+        let (lo, hi) = graph.succ_range(v);
+        for e in lo..hi {
+            let next = graph.succ_edge(e);
+            let id = w(next);
+            if isr_only.try_get(id).unwrap_or(false) && !contains(in p.isr_roots, id) {
+                isr_only[? id] = false;
+                queue.push(next);
+            }
+        }
+    }
+    Calls {
+        graph: graph,
+        direct: direct,
+        unresolved: unresolved,
+        defined: defined,
+        in_isr: in_isr,
+        isr_only: isr_only
+    }
+}
+
+fn forbidden(in p: AtomicPolicy, name: u64) -> bool {
+    contains(in p.suspending, name) || contains(in p.allocating, name)
+}
+
+// Breadth first, testing an unresolved indirect call before its caller's
+// direct edges, just as atomic::check_atomic does. Return the path in
+// reverse order, using NONE for an unknown indirect target.
+fn path(in c: Calls, in p: AtomicPolicy, start: u64, isr: bool) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    if !isr && forbidden(in p, start) {
+        result.push(start);
+        return result;
+    }
+    let mut prev = filled(c.graph.node_count(), NONE);
+    let mut queue = ChunkSeq::new[u64]();
+    queue.push(start);
+    st(inout prev, start, start);
+    let mut head: u64 = 0;
+    loop {
+        if head >= queue.len() {
+            return result;
+        }
+        let mut v = g(in queue, head);
+        head = wrapping_add(head, 1);
+        if g(in c.unresolved, v) == 1 {
+            result.push(NONE);
+        } else {
+            let (lo, hi) = c.graph.succ_range(n32(v));
+            for edge in lo..hi {
+                let next = w(c.graph.succ_edge(edge));
+                if forbidden(in p, next) {
+                    result.push(next);
+                    break;
+                }
+                if g(in c.defined, next) == 1 && g(in prev, next) == NONE {
+                    st(inout prev, next, v);
+                    queue.push(next);
+                }
+            }
+        }
+        if result.len() != 0 {
+            loop {
+                result.push(v);
+                if v == start {
+                    return result;
+                }
+                v = g(in prev, v);
+            }
+        }
+    }
+}
+
+pub fn check_effect(
+    inout ctx: Cx,
+    in c: Calls,
+    in p: AtomicPolicy,
+    caller: u64,
+    inst: u64,
+    start: u64,
+    isr: bool
+) {
+    let at = ctx.report.text.len();
+    if isr && g(in c.defined, start) == 0 {
+        put(inout ctx.report.text, "@isr root is not a function of this program");
+        raw_finding(inout ctx, caller, false, 0, ISR_SLEEP, at);
+        return;
+    }
+    let chain = path(in c, in p, start, isr);
+    if chain.len() == 0 {
+        return;
+    }
+    if isr {
+        put(inout ctx.report.text, "@isr handler reaches a forbidden effect: ");
+    } else {
+        put(inout ctx.report.text, "call in atomic context reaches a forbidden effect: ");
+    }
+    for k in 0..chain.len() {
+        if k != 0 {
+            put(inout ctx.report.text, " -> ");
+        }
+        let name = g(in chain, wrapping_sub(chain.len(), wrapping_add(k, 1)));
+        if name == NONE {
+            put(inout ctx.report.text, "<indirect call>");
+        } else {
+            puts(inout ctx.report.text, in ctx.names, name);
+        }
+    }
+    let effect = g(in chain, 0);
+    if effect == NONE {
+        raw_finding(inout ctx, caller, !isr, inst, UNRESOLVED, at);
+    } else if contains(in p.suspending, effect) {
+        if isr {
+            raw_finding(inout ctx, caller, false, 0, ISR_SLEEP, at);
+        } else {
+            raw_finding(inout ctx, caller, true, inst, SLEEP, at);
+        }
+    } else if isr {
+        raw_finding(inout ctx, caller, false, 0, ISR_ALLOC, at);
+    } else {
+        raw_finding(inout ctx, caller, true, inst, ALLOC, at);
+    }
+}

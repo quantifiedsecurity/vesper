@@ -2,6 +2,8 @@
 // linear path walk, the labeled CFG with frame homes, and
 // `integer_program`'s choice between them.
 
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/native-backend::scalar::{FLOAT_PAIR_LAYOUT, MAX_PROBED_FRAME};
 use self::func::{Cat, Func, NONE, ValKind, n32, u32_at, w};
 use self::machine::{
     ABSENT, Decls, CC_APPLE_AARCH64, CC_SYSTEM_V, CC_TAIL, CC_WINDOWS, CFG_HOME_BYTES,
@@ -25,6 +27,7 @@ const EXIT_RETURN: u64 = 1;
 const EXIT_TRAP: u64 = 2;
 
 const WORD_BITS: u64 = 64;
+const NO_HEAP_MARK: u64 = 0;
 const ALIGN_SHIFT_LIMIT: u32 = 64;
 // Fibonacci hashing for the (group, value) set.
 const HASH_MULTIPLIER: u64 = 11400714819323198485;
@@ -106,15 +109,19 @@ fn filled_u8(n: u64) -> ChunkSeq[u8] {
     s
 }
 
-fn bit_get(in s: ChunkSeq[u64], base: u64, k: u64) -> bool {
-    let word = s.try_get(wrapping_add(base, k / WORD_BITS)).unwrap_or(0);
-    (wrapping_shr_u64(word, wrapping_u32(k % WORD_BITS)) & 1) != 0
-}
-
-fn bit_set(inout s: ChunkSeq[u64], base: u64, k: u64) {
-    let at = wrapping_add(base, k / WORD_BITS);
-    let word = s.try_get(at).unwrap_or(0);
-    let ok = s.try_set(at, word | wrapping_shl_u64(1, wrapping_u32(k % WORD_BITS)));
+// Queue each predecessor group once. Keep the nonempty word indices so
+// short lifetimes do not scan the entire bitmap for every candidate cell.
+fn mark_live(inout live: Slice[u64], inout words: ChunkSeq[u64], group: u32) -> bool {
+    let at = w(group) / WORD_BITS;
+    let word = live.try_get(at).unwrap_or(0);
+    let bit = wrapping_shl_u64(1, wrapping_u32(w(group) % WORD_BITS));
+    if (word & bit) != 0 {
+        return false;
+    }
+    if word == 0 {
+        words.push(at);
+    }
+    live.try_set(at, word | bit)
 }
 
 // Rows grouped by key: items[start[k]..start[k+1]] hold key k's values
@@ -303,7 +310,7 @@ fn follow_jumps(
 }
 
 // `returned`: (true, low, high or ABSENT) for a matching `return`.
-fn returned(in m: Machine, in f: Func, terminator: u32, in values: Values) -> (bool, u64, u64) {
+fn returned(inout m: Machine, in f: Func, terminator: u32, in values: Values) -> (bool, u64, u64) {
     let row = f.inst(terminator);
     if row.cat != Cat::Return {
         return (false, 0, 0);
@@ -321,7 +328,7 @@ fn returned(in m: Machine, in f: Func, terminator: u32, in values: Values) -> (b
         return (true, NO_VALUE, ABSENT);
     }
     let first = f.resolve(f.arg(terminator, 0));
-    let low = values.lo(first);
+    let low = m.outgoing(values.lo(first), return_of(in f, NONE, 0));
     if low == ABSENT {
         return (false, 0, 0);
     }
@@ -336,13 +343,63 @@ fn returned(in m: Machine, in f: Func, terminator: u32, in values: Values) -> (b
         return (true, low, ABSENT);
     }
     if n == 2 {
-        let high = values.lo(f.resolve(f.arg(terminator, 1)));
+        let high = m.outgoing(values.lo(f.resolve(f.arg(terminator, 1))), return_of(in f, NONE, 1));
         if high == ABSENT {
             return (false, 0, 0);
         }
         return (true, low, high);
     }
     (false, 0, 0)
+}
+
+// Count the branches path_exit would expand, including repeated suffixes.
+// On compiler-sized functions, saving full SSA tables on each fork before
+// discovering a loop or the branch limit can exhaust the Stage 2 heap.
+// A jump-only chain longer than the block table necessarily contains a loop.
+fn needs_labels(in f: Func, entry: u32) -> bool {
+    let mut pending = ChunkSeq::new[u32]();
+    let mut block = entry;
+    let mut branches: u64 = 0;
+    let mut jumps: u64 = 0;
+    loop {
+        if !f.is_inserted(block) {
+            return false;
+        }
+        let end = f.last_inst(block);
+        if end == NONE {
+            return false;
+        }
+        let cat = f.inst(end).cat;
+        if cat == Cat::BrTable {
+            return true;
+        }
+        if cat == Cat::Jump {
+            jumps = wrapping_add(jumps, 1);
+            if jumps >= f.nblocks() {
+                return true;
+            }
+            block = f.dest(f.dest_id(end, 0)).block;
+            continue;
+        }
+        jumps = 0;
+        if cat == Cat::Brif {
+            if branches == MAX_LINEARIZED_BRANCHES {
+                return true;
+            }
+            branches = wrapping_add(branches, 1);
+            pending.push(f.dest(f.dest_id(end, 1)).block);
+            block = f.dest(f.dest_id(end, 0)).block;
+            continue;
+        }
+        if cat != Cat::Return && cat != Cat::Trap {
+            return false;
+        }
+        block = match pending.pop() {
+            Option::Some(next) => next,
+            Option::None => return false,
+        };
+    }
+    false
 }
 
 // `path_exit`: (EXIT_*, low, high or ABSENT). Each arm follows its path to
@@ -367,7 +424,7 @@ fn path_exit(
         if m.emits_trap(in f, terminator) {
             return (EXIT_TRAP, 0, 0);
         }
-        let (ok, low, high) = returned(in m, in f, terminator, in values);
+        let (ok, low, high) = returned(inout m, in f, terminator, in values);
         if ok {
             return (EXIT_RETURN, low, high);
         }
@@ -691,16 +748,20 @@ fn cfg_incoming(in f: Func, entry: u32, inout c: Cfg) -> bool {
 
 // Gives each home value a run of frame cells that no other value with an
 // overlapping lifetime holds.
-fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
+fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
     let nblocks = f.nblocks();
     let stride = wrapping_add(nblocks, wrapping_sub(WORD_BITS, 1)) / WORD_BITS;
-    let max_cells = STACK_PROBE_INTERVAL / CFG_HOME_BYTES;
+    // The hosted x86 encoder probes each page of the final frame, including
+    // spills and these homes. Its signed-displacement limit still applies.
+    let max_cells = if x86 {
+        MAX_PROBED_FRAME / CFG_HOME_BYTES
+    } else {
+        STACK_PROBE_INTERVAL / CFG_HOME_BYTES
+    };
     let uses = csr(f.nvalues(), in c.in_value, in c.in_group);
     let mut classes = ChunkSeq::new[u32]();
     let mut occupied = ChunkSeq::new[u64]();
     let mut live = filled_u64(stride, 0);
-    let mut members = ChunkSeq::new[u32]();
-    let mut pending = ChunkSeq::new[u32]();
     for h in 0..c.home_values.len() {
         let value = u32_at(in c.home_values, h);
         let ty = f.value_type(value);
@@ -710,14 +771,12 @@ fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
         } else if integer_width(ty) == 0 && float_width(ty) == 0 {
             return false;
         }
-        // Walk back from the loads to the definition. A parameter's
-        // lifetime starts at its block, which each incoming edge writes.
-        for k in 0..members.len() {
-            let b = w(u32_at(in members, k));
-            let ok = live.try_set(b / WORD_BITS, 0);
-        }
-        members.clear();
-        pending.clear();
+        // Only the fixed bitmap and the chosen cell survive the search.
+        // On Stage 2 the worklist and boxed table reads otherwise accumulate
+        // across every value in a large graph.
+        let scratch = stage2_heap_mark();
+        let mut words = ChunkSeq::new[u64]();
+        let mut pending = ChunkSeq::new[u32]();
         let def = owner(in f, value);
         if def == NONE {
             return false;
@@ -726,24 +785,27 @@ fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
         if home_group == NONE {
             return false;
         }
-        bit_set(inout live, 0, w(home_group));
-        members.push(home_group);
+        // Walk backwards from the loads, stopping at the definition.
+        if !mark_live(inout live.as_slice_mut(), inout words, home_group) {
+            return false;
+        }
         for k in 0..uses.count(value) {
-            pending.push(uses.item(value, k));
+            let group = uses.item(value, k);
+            if mark_live(inout live.as_slice_mut(), inout words, group) {
+                pending.push(group);
+            }
         }
         loop {
             let b = match pending.pop() {
                 Option::Some(b) => b,
                 Option::None => break,
             };
-            if !bit_get(in live, 0, w(b)) {
-                bit_set(inout live, 0, w(b));
-                members.push(b);
-                for k in 0..c.preds.count(b) {
-                    let g = u32_at(in c.groups, w(c.preds.item(b, k)));
-                    if g == NONE {
-                        return false;
-                    }
+            for k in 0..c.preds.count(b) {
+                let g = u32_at(in c.groups, w(c.preds.item(b, k)));
+                if g == NONE {
+                    return false;
+                }
+                if mark_live(inout live.as_slice_mut(), inout words, g) {
                     pending.push(g);
                 }
             }
@@ -760,8 +822,10 @@ fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
                         break;
                     }
                     let base = wrapping_mul(cell, stride);
-                    for k in 0..members.len() {
-                        if bit_get(in occupied, base, w(u32_at(in members, k))) {
+                    for k in 0..words.len() {
+                        let at = u64_at(in words, k);
+                        let mask = u64_at(in live, at);
+                        if (u64_at(in occupied, wrapping_add(base, at)) & mask) != 0 {
                             fits = false;
                             break;
                         }
@@ -776,6 +840,9 @@ fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
                 }
             }
         }
+        if scratch != NO_HEAP_MARK {
+            stage2_heap_reset(scratch);
+        }
         if start == ncells {
             if wrapping_add(start, width) > max_cells {
                 return false;
@@ -787,10 +854,16 @@ fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
                 }
             }
         }
-        for j in 0..width {
-            let base = wrapping_mul(wrapping_add(start, j), stride);
-            for k in 0..members.len() {
-                bit_set(inout occupied, base, w(u32_at(in members, k)));
+        for k in 0..stride {
+            let bits = u64_at(in live, k);
+            if bits != 0 {
+                for j in 0..width {
+                    let base = wrapping_mul(wrapping_add(start, j), stride);
+                    let at = wrapping_add(base, k);
+                    let mask = u64_at(in occupied, at);
+                    set_u64(inout occupied, at, mask | bits);
+                }
+                set_u64(inout live, k, 0);
             }
         }
         set_u64(inout c.homes, w(value), wrapping_mul(start, CFG_HOME_BYTES));
@@ -979,7 +1052,7 @@ fn cfg_terminator(
     let mut low = TRAP_VALUE;
     let mut high: u64 = 0;
     if !m.emits_trap(in f, end) {
-        let (ok, l, h) = returned(in m, in f, end, in values);
+        let (ok, l, h) = returned(inout m, in f, end, in values);
         if !ok {
             return false;
         }
@@ -998,6 +1071,7 @@ fn cfg_group(
     in f: Func,
     in c: Cfg,
     in incoming: Csr,
+    inout values: Values,
     entry: u32,
     block: u32,
     slot: u64,
@@ -1014,7 +1088,7 @@ fn cfg_group(
         return false;
     }
     let labeled = m.append(OP_BLOCK_LABEL, label, home_slot, results);
-    let mut values = new_values(f.nvalues());
+    values.next_group();
     if block == entry && !entry_values(inout m, in f, block, inout values) {
         return false;
     }
@@ -1071,7 +1145,7 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
     if !cfg_incoming(in f, entry, inout c) {
         return false;
     }
-    if !cfg_homes(in f, inout c) {
+    if !cfg_homes(in f, inout c, m.t.x86) {
         return false;
     }
     let incoming = csr(nblocks, in c.in_group, in c.in_value);
@@ -1079,12 +1153,15 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
     if c.home_bytes != 0 {
         let declared = m.append(OP_STACK_SLOT, c.home_bytes, CFG_HOME_BYTES, 0);
     }
-    let results = if m.float_return {
+    let results = if m.float_return && m.return_cells == GP_RESULTS {
+        FLOAT_PAIR_LAYOUT
+    } else if m.float_return {
         FLOAT_RETURN_LAYOUT
     } else {
         m.return_cells
     };
     let mut next_edge = c.label_count;
+    let mut values = new_values(f.nvalues());
     for k in 0..c.order.len() {
         let block = u32_at(in c.order, k);
         if u32_at(in c.groups, w(block)) != block {
@@ -1095,6 +1172,7 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
             in f,
             in c,
             in incoming,
+            inout values,
             entry,
             block,
             slot,
@@ -1146,7 +1224,7 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
         arity = cells;
     }
     let float_return = returns_float(in f, NONE);
-    let mut return_cells: u64 = 1;
+    let mut return_cells = w(f.sig.rn);
     if !float_return {
         return_cells = integer_return_cells(in f, NONE);
         if return_cells == ABSENT {
@@ -1173,11 +1251,7 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
         needs_cfg: false,
         has_entry: has_entry,
         entry: entry,
-        decls: Decls {
-            present: decls.present,
-            functions: decls.functions,
-            data_local: copy_u8s(in decls.data_local)
-        },
+        decls: self::machine::used_decls(in f, in decls),
         failed: NONE
     };
     for k in 0..f.slots.len() {
@@ -1207,12 +1281,18 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
         set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
         return one_program(in m.words, true);
     }
-    let mut visited = filled_u8(f.nblocks());
-    let (kind, low, high) = path_exit(inout m, in f, block, inout values, inout visited);
+    let (kind, low, high) = if needs_labels(in f, block) {
+        m.needs_cfg = true;
+        (EXIT_NONE, 0, 0)
+    } else {
+        let mut visited = filled_u8(f.nblocks());
+        path_exit(inout m, in f, block, inout values, inout visited)
+    };
     if kind == EXIT_RETURN {
         set_u64(inout m.words, RETURN_VALUE, low);
         if high != ABSENT {
-            let pair = m.append(OP_RETURN_PAIR, high, 0, 0);
+            let layout = if float_return { FLOAT_PAIR_LAYOUT } else { 0 };
+            let pair = m.append(OP_RETURN_PAIR, high, 0, layout);
         } else if float_return {
             let fr = m.append(OP_FLOAT_RETURN, 0, 0, 0);
         }
@@ -1356,4 +1436,292 @@ pub fn machine_answer(in f: Func, bits: u64) -> ChunkSeq[u64] {
     r#out.push(if p.fallback_relocations { 1 } else { 0 });
     push_words(inout r#out, in p.fallback);
     r#out
+}
+
+test {
+    use @vesper/native-backend::scalar::{VECTOR_WIDEN};
+    use self::builder::{new_builder, row};
+    use self::clif_apply::{made};
+    use self::clif_codes::{UN_SCALAR_TO_VECTOR, UN_SWIDEN_LOW, UN_SWIDEN_HIGH};
+    use self::codes::{Ext, Trap};
+    use self::func::{AbiParam, SigData, new_func};
+    use self::machine::{
+        AARCH64_GP_ARGUMENTS, OP_SIGN_EXTEND, OP_ZERO_EXTEND, OP_VECTOR_CONSTANT, OP_VECTOR_INSERT
+    };
+    use self::types::{TY_I8, TY_I16, TY_I64, TY_F32, TY_F64, vector};
+
+    // Construct the rows written by the CLIF vectorizer. A splat here
+    // would silently duplicate the source in the upper half of a reduction.
+    fn edited_vector(target: u64, widen: u32) -> bool {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I32, ext: Ext::Unextended });
+        abi.push(AbiParam { ty: TY_I64, ext: Ext::Unextended });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 1 };
+        let mut f = new_func(sig, in abi.as_slice());
+        let entry = f.make_block();
+        f.append_block(entry);
+        let value = f.append_param(entry, TY_I32);
+        let narrow = vector(TY_I32, 2);
+        let wide = vector(TY_I64, 1);
+        let mut args = ChunkSeq::new[u32]();
+        let mut results = ChunkSeq::new[u32]();
+        args.push(value);
+        results.push(narrow);
+        let init = row(Cat::Unary, UN_SCALAR_TO_VECTOR, narrow);
+        let a = made(inout f, init, in args.as_slice(), in results.as_slice(), entry, NONE);
+        args.clear();
+        args.push(f.result(a, 0));
+        results.clear();
+        results.push(wide);
+        let extend = row(Cat::Unary, widen, narrow);
+        let b = made(inout f, extend, in args.as_slice(), in results.as_slice(), entry, NONE);
+        args.clear();
+        args.push(f.result(b, 0));
+        results.clear();
+        results.push(TY_I64);
+        let lane = row(Cat::Extractlane, 0, wide);
+        let c = made(inout f, lane, in args.as_slice(), in results.as_slice(), entry, NONE);
+        args.clear();
+        args.push(f.result(c, 0));
+        results.clear();
+        let ret = row(Cat::Return, 0, 0);
+        let _ = made(inout f, ret, in args.as_slice(), in results.as_slice(), entry, NONE);
+        let decls = Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() };
+        let flags = target_flags(target);
+        let program = hosted_program(in f, flags, in decls);
+        let mut zero = false;
+        let mut inserted = false;
+        let mut widened = false;
+        let mut at = HEADER_WORDS;
+        while at < program.words.len() {
+            let op = u64_at(in program.words, at);
+            if op == OP_VECTOR_CONSTANT {
+                zero = u64_at(in program.words, wrapping_add(at, 1)) == 0
+                    && u64_at(in program.words, wrapping_add(at, 2)) == 0;
+            } else if op == OP_VECTOR_INSERT {
+                inserted = zero;
+            } else if op == VECTOR_WIDEN {
+                widened = inserted;
+            }
+            at = wrapping_add(at, INSTRUCTION_WORDS);
+        }
+        let packet = self::encode::encode_hosted(in f, flags, in decls);
+        program.ok && widened && packet.len() != 0
+    }
+
+    fn test_vectorized_scalar_insert_and_signed_widen() -> bool {
+        edited_vector(TARGET_X86, UN_SWIDEN_LOW)
+            && edited_vector(TARGET_X86 | TARGET_SSE41, UN_SWIDEN_HIGH)
+            && edited_vector(TARGET_AARCH64, UN_SWIDEN_LOW)
+            && edited_vector(TARGET_AARCH64, UN_SWIDEN_HIGH)
+    }
+
+    // Every false arm rejoins the exit. The true arms form a chain whose
+    // length is exactly the number of forks in the linear walk.
+    fn fork_chain(count: u64) -> bool {
+        let params = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut builder = new_builder(sig, in params.as_slice());
+        let entry = builder.create_block();
+        let exit = builder.create_block();
+        let empty = ChunkSeq::new[u32]();
+        builder.switch_to_block(entry);
+        for _ in 0..count {
+            let next = builder.create_block();
+            let condition = builder.iconst(TY_I8, 1);
+            builder.brif(condition, next, in empty.as_slice(), exit, in empty.as_slice());
+            builder.switch_to_block(next);
+        }
+        builder.return_(in empty.as_slice());
+        builder.switch_to_block(exit);
+        builder.return_(in empty.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let decls = Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() };
+        let program = hosted_program(in f, target_flags(TARGET_X86), in decls);
+        program.ok && needs_labels(in f, entry) == (count > MAX_LINEARIZED_BRANCHES)
+    }
+
+    fn test_linear_branch_budget_includes_both_arms() -> bool {
+        fork_chain(MAX_LINEARIZED_BRANCHES) && fork_chain(wrapping_add(MAX_LINEARIZED_BRANCHES, 1))
+    }
+
+    fn test_live_groups_share_words_but_only_queue_once() -> bool {
+        let mut live = filled_u64(2, 0);
+        let mut words = ChunkSeq::new[u64]();
+        let last = wrapping_sub(WORD_BITS, 1);
+        mark_live(inout live.as_slice_mut(), inout words, n32(last))
+            && mark_live(inout live.as_slice_mut(), inout words, n32(WORD_BITS))
+            && mark_live(inout live.as_slice_mut(), inout words, 0)
+            && !mark_live(inout live.as_slice_mut(), inout words, n32(last))
+            && !mark_live(inout live.as_slice_mut(), inout words, n32(WORD_BITS))
+            && words.len() == live.len()
+            && u64_at(in words, 0) == 0
+            && u64_at(in words, 1) == 1
+            && u64_at(in live, 0) == (1 | wrapping_shl_u64(1, n32(last)))
+            && u64_at(in live, 1) == 1
+    }
+
+    // Keep one word more than a page live across a back edge. The landing
+    // block must receive every parameter through its own frame cell.
+    fn test_x86_back_edge_homes_can_span_multiple_pages() -> bool {
+        let params = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut builder = new_builder(sig, in params.as_slice());
+        let entry = builder.create_block();
+        let header = builder.create_block();
+        let exit = builder.create_block();
+        builder.switch_to_block(entry);
+        let mut initial = ChunkSeq::new[u32]();
+        let mut carried = ChunkSeq::new[u32]();
+        let count = wrapping_add(STACK_PROBE_INTERVAL / CFG_HOME_BYTES, 1);
+        for i in 0..count {
+            initial.push(builder.iconst(self::types::TY_I64, i));
+            carried.push(builder.append_block_param(header, self::types::TY_I64));
+        }
+        builder.jump(header, in initial.as_slice());
+        builder.switch_to_block(header);
+        let empty = ChunkSeq::new[u32]();
+        let condition = builder.iconst(TY_I8, 0);
+        builder.brif(condition, header, in carried.as_slice(), exit, in empty.as_slice());
+        builder.switch_to_block(exit);
+        builder.return_(in empty.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let decls = Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() };
+        let packet = self::encode::encode_hosted(in f, target_flags(TARGET_X86), in decls);
+        packet.len() > 0
+    }
+
+    // Both extensions must precede the argument records, even with more
+    // parameters than the ABI has integer registers. The result needs a
+    // separate sign extension after the incoming value is normalized.
+    fn narrow_call(cc: u32, target: u64) -> bool {
+        let signed = AbiParam { ty: TY_I8, ext: Ext::Sext };
+        let unsigned = AbiParam { ty: TY_I16, ext: Ext::Uext };
+        let mut results = ChunkSeq::new[AbiParam]();
+        results.push(signed);
+        let signature = SigData { cc: cc, p0: 0, pn: 0, r0: 0, rn: 1 };
+        let mut builder = new_builder(signature, in results.as_slice());
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let byte = builder.iconst(TY_I8, 0xff);
+        let half = builder.iconst(TY_I16, 0xffff);
+        let mut params = ChunkSeq::new[AbiParam]();
+        let mut args = ChunkSeq::new[u32]();
+        for _ in 0..AARCH64_GP_ARGUMENTS {
+            params.push(signed);
+            args.push(byte);
+        }
+        params.push(unsigned);
+        args.push(half);
+        params.push(signed);
+        args.push(byte);
+        let callee = builder
+            .import_function(0, cc, in params.as_slice(), in results.as_slice(), true);
+        if builder.call(callee, in args.as_slice()) != 1 {
+            return false;
+        }
+        let mut values = ChunkSeq::new[u32]();
+        values.push(builder.inst_result(0));
+        builder.return_(in values.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let decls = Decls { present: true, functions: 1, data_local: ChunkSeq::new[u8]() };
+        let program = hosted_program(in f, target_flags(target), in decls);
+        let mut sign: u64 = 0;
+        let mut zero: u64 = 0;
+        let mut at = HEADER_WORDS;
+        while at < program.words.len() {
+            let op = u64_at(in program.words, at);
+            if op == OP_SIGN_EXTEND {
+                sign = wrapping_add(sign, 1);
+            } else if op == OP_ZERO_EXTEND {
+                zero = wrapping_add(zero, 1);
+            }
+            at = wrapping_add(at, INSTRUCTION_WORDS);
+        }
+        program.ok && program.relocations && sign == args.len() && zero == 1
+    }
+
+    fn test_narrow_abi_extensions_on_call_and_return() -> bool {
+        narrow_call(CC_SYSTEM_V, TARGET_X86)
+            && narrow_call(CC_WINDOWS, TARGET_X86)
+            && narrow_call(CC_SYSTEM_V, TARGET_AARCH64)
+            && narrow_call(CC_APPLE_AARCH64, TARGET_AARCH64)
+    }
+
+    // Checked scalar callees use independent FP and integer return
+    // registers. A trapping exit forces the labeled CFG representation.
+    fn mixed_pair(target: u64, ty: u32, indirect: bool) -> bool {
+        let mut results = ChunkSeq::new[AbiParam]();
+        results.push(AbiParam { ty: ty, ext: Ext::Unextended });
+        results.push(AbiParam { ty: TY_I64, ext: Ext::Unextended });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: n32(GP_RESULTS) };
+        let mut b = new_builder(sig, in results.as_slice());
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let args = ChunkSeq::new[u32]();
+        let params = ChunkSeq::new[AbiParam]();
+        let count = if indirect {
+            let callee = b.import_signature(
+                CC_SYSTEM_V,
+                in params.as_slice(),
+                in results.as_slice()
+            );
+            let address = b.iconst(TY_I64, 0);
+            b.call_indirect(callee, address, in args.as_slice())
+        } else {
+            let callee = b.import_function(
+                0,
+                CC_SYSTEM_V,
+                in params.as_slice(),
+                in results.as_slice(),
+                true
+            );
+            b.call(callee, in args.as_slice())
+        };
+        if w(count) != GP_RESULTS {
+            return false;
+        }
+        let mut values = ChunkSeq::new[u32]();
+        let value = b.inst_result(0);
+        let status = b.inst_result(1);
+        values.push(value);
+        values.push(status);
+        if indirect {
+            let error = b.create_block();
+            let done = b.create_block();
+            b.brif(status, error, in args.as_slice(), done, in args.as_slice());
+            b.switch_to_block(error);
+            b.trap(Trap::IntegerOverflow);
+            b.switch_to_block(done);
+        }
+        b.return_(in values.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let decls = Decls { present: true, functions: 1, data_local: ChunkSeq::new[u8]() };
+        let flags = target_flags(target | TARGET_HARDWARE_FAULTS);
+        let encoded = self::encode::encode_hosted(in f, flags, in decls);
+        encoded.len() != 0
+    }
+
+    fn test_checked_float_call_and_return() -> bool {
+        mixed_pair(TARGET_X86, TY_F32, false)
+            && mixed_pair(TARGET_X86, TY_F64, true)
+            && mixed_pair(TARGET_AARCH64, TY_F32, false)
+            && mixed_pair(TARGET_AARCH64, TY_F64, true)
+    }
 }

@@ -1,0 +1,135 @@
+// Module-local index over names or immutable data. Store offsets into the
+// existing byte pool so a compiler-sized build does not copy its symbols.
+// One name can designate either a function or data. For constants the key
+// includes the required alignment as well as the payload.
+use @vesper/check-data::util::{copy_seq};
+use self::func::{NONE, n32, w};
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+// Powers of two so probing wraps with the capacity mask.
+const FIRST_CAPACITY: u64 = 16;
+const GROWTH: u64 = 2;
+const MAX_LOAD_DENOMINATOR: u64 = 2;
+
+pub copy struct Symbol {
+    id: u32,
+    function: bool,
+    at: u64,
+    len: u64,
+    align: u64,
+    hash: u64,
+}
+
+pub struct Index {
+    buckets: ChunkSeq[u32],
+    entries: ChunkSeq[Symbol],
+}
+
+pub fn copy_index(in index: Index) -> Index {
+    let mut entries = ChunkSeq::with_capacity[Symbol](index.entries.len());
+    for i in 0..index.entries.len() {
+        match index.entries.try_get(i) {
+            Option::Some(s) =>
+                entries.push(Symbol {
+                    id: s.id,
+                    function: s.function,
+                    at: s.at,
+                    len: s.len,
+                    align: s.align,
+                    hash: s.hash
+                }),
+            Option::None => {},
+        }
+    }
+    Index { buckets: copy_seq(in index.buckets), entries: entries }
+}
+
+pub fn empty_index() -> Index {
+    Index { buckets: ChunkSeq::new[u32](), entries: ChunkSeq::new[Symbol]() }
+}
+
+fn missing() -> Symbol {
+    Symbol { id: NONE, function: false, at: 0, len: 0, align: 0, hash: 0 }
+}
+
+fn key(in bytes: Slice[u8], align: u64) -> u64 {
+    let mut hash = FNV_OFFSET ^ align;
+    for byte in bytes {
+        hash = wrapping_mul(hash ^ widen_u64(byte), FNV_PRIME);
+    }
+    hash
+}
+
+fn matches(in pool: Slice[u8], at: u64, in bytes: Slice[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if pool.try_get(wrapping_add(at, i)).unwrap_or(0) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+impl Index {
+    pub fn lookup(in self, in pool: Slice[u8], in bytes: Slice[u8], align: u64) -> Symbol {
+        let n = self.buckets.len();
+        if n == 0 {
+            return missing();
+        }
+        let hash = key(in bytes, align);
+        let mask = wrapping_sub(n, 1);
+        let mut pos = hash & mask;
+        loop {
+            let i = self.buckets.try_get(pos).unwrap_or(NONE);
+            if i == NONE {
+                return missing();
+            }
+            let entry = self.entries.try_get(w(i)).unwrap_or(missing());
+            if entry.hash == hash
+                && entry.len == bytes.len()
+                && entry.align == align
+                && matches(in pool, entry.at, in bytes)
+            {
+                return entry;
+            }
+            pos = wrapping_add(pos, 1) & mask;
+        }
+    }
+
+    fn insert(inout self, hash: u64, index: u32) {
+        let mask = wrapping_sub(self.buckets.len(), 1);
+        let mut pos = hash & mask;
+        while self.buckets.try_get(pos).unwrap_or(NONE) != NONE {
+            pos = wrapping_add(pos, 1) & mask;
+        }
+        self.buckets[? pos] = index;
+    }
+
+    pub fn add(inout self, in bytes: Slice[u8], at: u64, align: u64, id: u32, function: bool) {
+        let count = self.entries.len();
+        let n = self.buckets.len();
+        if count >= n / MAX_LOAD_DENOMINATOR {
+            let capacity = if n == 0 {
+                FIRST_CAPACITY
+            } else {
+                wrapping_mul(n, GROWTH)
+            };
+            self.buckets.clear();
+            self.buckets.resize(capacity, NONE);
+            for i in 0..count {
+                let entry = self.entries.try_get(i).unwrap_or(missing());
+                self.insert(entry.hash, n32(i));
+            }
+        }
+        let hash = key(in bytes, align);
+        self.entries.push(Symbol {
+            id: id,
+            function: function,
+            at: at,
+            len: bytes.len(),
+            align: align,
+            hash: hash
+        });
+        self.insert(hash, n32(count));
+    }
+}

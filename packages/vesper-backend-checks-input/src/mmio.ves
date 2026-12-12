@@ -1,0 +1,226 @@
+// Extract Silicon MMIO hazards directly from SH7's SSA (#6860).
+// Registers and fields use @vesper/silicon::hazard's tables. Addresses
+// follow DeviceModel iteration order. A caller maps its function name to
+// one consume permission per register, and formats the resulting findings
+// (instruction, rule, detail, mask) as it does for hazard::check_ops.
+use @vesper-std/graph::{Graph, GraphBuilder, graph_builder};
+use @vesper-std/graph::reach::{reaches};
+use @vesper/cranelift-native::builder::{bits_of, mask, sign_extend_32};
+use @vesper/cranelift-native::clif_codes::{
+    BIN_IADD, IMM_IADD, ST_ISTORE8, ST_ISTORE16, ST_ISTORE32
+};
+use @vesper/cranelift-native::func::{Cat, Func, NONE, ValKind, n32, u32_at, w};
+use @vesper/silicon::hazard::{check_access, model_fits, unknown_register};
+use self::ssa::{verify_function};
+
+const MAX_CONST_DEPTH: u64 = 16;
+const SIGN_BIT: u64 = 0x8000000000000000;
+const BYTE_BITS: u64 = 8;
+const HALF_BITS: u64 = 16;
+const WORD_BITS: u64 = 32;
+
+pub struct MmioReport {
+    findings: ChunkSeq[u64],
+    mmio_accesses: u64,
+    non_constant_accesses: u64
+}
+
+// CLIF immediates are signed i64. When adding equal signs the result
+// must retain that sign, even when the final address is used as u64.
+fn checked_sum(a: u64, b: u64) -> Option[u64] {
+    let sum = wrapping_add(a, b);
+    if ((sum ^ a) & (sum ^ b) & SIGN_BIT) != 0 {
+        Option::None
+    } else {
+        Option::Some(sum)
+    }
+}
+
+fn constant(in f: Func, v: u32, depth: u64) -> Option[u64] {
+    let def = f.val(f.resolve(v));
+    if depth > MAX_CONST_DEPTH || def.kind != ValKind::Result {
+        return Option::None;
+    }
+    let row = f.inst(def.a);
+    if row.cat == Cat::Iconst {
+        return Option::Some(row.imm);
+    }
+    let immediate = row.cat == Cat::BinaryImm && row.op == IMM_IADD;
+    if !immediate && !(row.cat == Cat::Binary && row.op == BIN_IADD) {
+        return Option::None;
+    }
+    let next = wrapping_add(depth, 1);
+    let x = constant(in f, f.arg(def.a, 0), next)?;
+    if immediate {
+        return checked_sum(x, row.imm);
+    }
+    let y = constant(in f, f.arg(def.a, 1), next)?;
+    checked_sum(x, y)
+}
+
+fn address(in f: Func, i: u32) -> Option[u64] {
+    let row = f.inst(i);
+    let index: u32 = if row.cat == Cat::Store { 1 } else { 0 };
+    let base = constant(in f, f.arg(i, index), 0)?;
+    checked_sum(base, sign_extend_32(row.offset))
+}
+
+fn stored(in f: Func, i: u32) -> Option[u64] {
+    let v = f.arg(i, 0);
+    let value = constant(in f, v, 0)?;
+    let op = f.inst(i).op;
+    let bits = if op == ST_ISTORE8 {
+        BYTE_BITS
+    } else if op == ST_ISTORE16 {
+        HALF_BITS
+    } else if op == ST_ISTORE32 {
+        WORD_BITS
+    } else {
+        bits_of(f.value_type(v))
+    };
+    Option::Some(mask(value, bits))
+}
+
+fn register_at(in addresses: Slice[u64], addr: u64) -> u64 {
+    for k in 0..addresses.len() {
+        if addresses.try_get(k) == Option::Some(addr) {
+            return k;
+        }
+    }
+    unknown_register()
+}
+
+// The graph contains a vertex for each SSA value followed by one per
+// register. Link each result back to its inputs, stopping at all loading
+// opcodes. Only plain constant-address loads link to registers.
+fn add_sources(in f: Func, i: u32, in addresses: Slice[u64], inout g: GraphBuilder) {
+    let row = f.inst(i);
+    if row.cat == Cat::Load {
+        match address(in f, i) {
+            Option::Some(addr) => {
+                let reg = register_at(in addresses, addr);
+                if reg != unknown_register() {
+                    g.add_edge(f.result(i, 0), n32(wrapping_add(f.nvalues(), reg)));
+                }
+            }
+            Option::None => {}
+        }
+        return;
+    }
+    if row.cat == Cat::AtomicLoad
+        || row.cat == Cat::AtomicCas
+        || row.cat == Cat::AtomicRmw
+        || row.cat == Cat::StackLoad
+    {
+        return;
+    }
+    for k in 0..w(row.rn) {
+        let v = f.result(i, n32(k));
+        for j in 0..w(row.an) {
+            g.add_edge(v, f.resolve(f.arg(i, n32(j))));
+        }
+    }
+    for k in 0..w(f.ndests(i)) {
+        let dest = f.dest(f.dest_id(i, n32(k)));
+        for j in 0..w(dest.an) {
+            let arg = u32_at(in f.args, wrapping_add(w(dest.a0), j));
+            g.add_edge(f.param(dest.block, n32(j)), f.resolve(arg));
+        }
+    }
+}
+
+fn sources(in f: Func, in addresses: Slice[u64]) -> Graph {
+    let mut g = graph_builder(n32(wrapping_add(f.nvalues(), addresses.len())));
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            return g.build();
+        }
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            add_sources(in f, i, in addresses, inout g);
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+}
+
+pub fn check_function(
+    in f: Func,
+    in regs: Slice[u64],
+    in fields: Slice[u64],
+    in addresses: Slice[u64],
+    in consumers: Slice[bool]
+) -> Option[MmioReport] {
+    if !verify_function(in f)
+        || !model_fits(in regs, in fields, addresses.len())
+        || consumers.len() != addresses.len()
+        || addresses.len() > wrapping_sub(w(NONE), f.nvalues())
+    {
+        return Option::None;
+    }
+    let g = sources(in f, in addresses);
+    let mut report = MmioReport {
+        findings: ChunkSeq::new[u64](),
+        mmio_accesses: 0,
+        non_constant_accesses: 0
+    };
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            return Option::Some(report);
+        }
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            let cat = f.inst(i).cat;
+            let store = cat == Cat::Store;
+            if store || cat == Cat::Load {
+                match address(in f, i) {
+                    Option::None => {
+                        report
+                            .non_constant_accesses = wrapping_add(report.non_constant_accesses, 1);
+                    }
+                    Option::Some(addr) => {
+                        let reg = register_at(in addresses, addr);
+                        let known = reg != unknown_register();
+                        if known {
+                            report.mmio_accesses = wrapping_add(report.mmio_accesses, 1);
+                        }
+                        let consume = consumers.try_get(reg).unwrap_or(false);
+                        let rmw = known
+                            && store
+                            && reaches(
+                                in g,
+                                f.resolve(f.arg(i, 0)),
+                                n32(wrapping_add(f.nvalues(), reg))
+                            );
+                        let value = if known && store {
+                            stored(in f, i)
+                        } else {
+                            Option::None
+                        };
+                        check_access(
+                            in regs,
+                            in fields,
+                            reg,
+                            w(i),
+                            store,
+                            consume,
+                            rmw,
+                            value,
+                            inout report.findings
+                        );
+                    }
+                }
+            }
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+}

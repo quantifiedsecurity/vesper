@@ -1,0 +1,1459 @@
+// Integer code for RV64IMAC, AArch64 and Linux RV64GC. Every SSA definition
+// gets a stable stack home, and block arguments move in parallel via scratch
+// homes. A call can therefore clobber every argument register. This path
+// keeps freestanding absolute addresses and Linux PIC relocations distinct.
+use self::codes::{Bin, BinImm, Cv, Ext, IntCc, Load, MemFlag, Overflow, Store, Ternary, Trap, Un};
+use self::func::{AbiParam, Cat, Dest, Func, InstData, LibCall, NameKind, NONE, n32, u32_at, w};
+use self::machine::{CC_SYSTEM_V, GP_RESULTS, integer_bits, sign_extend};
+use self::module::{LIBCALL_MEMMOVE, LIBCALL_MEMSET, PACKET_PLT_LIBCALL};
+use self::types::{TY_I8, TY_I16, TY_I32, TY_I64, bytes, lane_bits};
+
+pub enum BareTarget: _ {
+    Hosted = 0,
+    Arm64 = 1,
+    Rv64 = 2,
+    Rv64Linux = 3,
+}
+
+pub const CALL: u64 = 0;
+pub const ADDRESS: u64 = 1;
+pub const FUNCTION_GOT: u64 = 2;
+
+pub struct BareCode {
+    bytes: ChunkSeq[u8],
+    // (offset, CALL or ADDRESS, module id).
+    relocations: ChunkSeq[u64],
+    // Offset of the faulting instruction and the runtime's raw trap number.
+    traps: ChunkSeq[u64],
+}
+
+pub struct Failure {
+    instruction: u32,
+    detail: ChunkSeq[u8],
+}
+
+const INSTRUCTION: u64 = 4;
+pub const WORD: u64 = 8;
+const STACK_ALIGNMENT: u64 = 16;
+const SAVED_REGISTERS: u64 = 16;
+pub const INTEGER_ARGUMENTS: u32 = 8;
+const MAX_FRAME: u64 = 2032; // largest 16-aligned positive RV I-immediate
+// A positive upper immediate in LUI plus a signed low 12-bit displacement.
+const RV_FRAME_LIMIT: u64 = 0x7ffff000;
+const RV_UPPER_ROUND: u32 = 0x800;
+const MAX_SLOT_SHIFT: u32 = 4;
+const NO_ADDRESS: u64 = 0xffffffffffffffff;
+const FIRST_RESERVED: u64 = 251; // TrapCode::as_raw
+const SKIP_ONE: u64 = 2; // displacement in instructions
+const FIRST: u32 = 0;
+const SECOND: u32 = 1;
+const THIRD: u32 = 2;
+
+// RV64: ABI a0..a7, and I/S/R instruction fields.
+const RV_A0: u32 = 10;
+const RV_SP: u32 = 2;
+const RV_FP: u32 = 8;
+const RV_RA: u32 = 1;
+const RV_T0: u32 = 5;
+const RV_T1: u32 = 6;
+const RV_RD: u32 = 7;
+const RV_RS1: u32 = 15;
+const RV_RS2: u32 = 20;
+const RV_IMM: u32 = 20;
+const RV_IMM_MASK: u32 = 0xfff;
+const RV_LOW: u32 = 31;
+const RV_UPPER: u32 = 0xfe0;
+const RV_STORE_SHIFT: u32 = 20;
+const RV_MAX_JUMP: u64 = 1048576;
+const RV_CHUNK: u32 = 10;
+const RV_CHUNK_MASK: u32 = 1023;
+const RV_XLEN: u64 = 64;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u32 = 255;
+const RV_SIGN_BIT: u32 = 63;
+const OVERFLOW_RESULTS: u32 = 2;
+const RV_A1: u32 = RV_A0 + SECOND;
+const RV_A2: u32 = RV_A0 + THIRD;
+const RV_A3: u32 = 13;
+const RV_A4: u32 = 14;
+const ATOMIC_ADD: u32 = 1;
+
+enum Rv: _ {
+    Addi = 0x13,
+    Slli = 0x1013,
+    Andi = 0x7013,
+    Srli = 0x5013,
+    Srai = 0x40005013,
+    Xori = 0x4013,
+    Sd = 0x3023,
+    Sw = 0x2023,
+    Sh = 0x1023,
+    Sb = 0x23,
+    Ld = 0x3003,
+    Lwu = 0x6003,
+    Lhu = 0x5003,
+    Lw = 0x2003,
+    Lh = 0x1003,
+    Lb = 0x0003,
+    Lbu = 0x4003,
+    Add = 0x33,
+    Sub = 0x40000033,
+    Mul = 0x02000033,
+    Mulhu = 0x02003033,
+    Mulh = 0x02001033,
+    Divu = 0x02005033,
+    Div = 0x02004033,
+    Rem = 0x02006033,
+    Remu = 0x02007033,
+    And = 0x7033,
+    Or = 0x6033,
+    Xor = 0x4033,
+    Sll = 0x1033,
+    Srl = 0x5033,
+    Sra = 0x40005033,
+    Slt = 0x2033,
+    Sltu = 0x3033,
+    Jal = 0x6f,
+    Jalr = 0x67,
+    Lui = 0x37,
+    Beq = 0x63,
+    Bne = 0x1063,
+    Ret = 0x8067,
+    AuipcRa = 0x97,
+    JalrRa = 0x80e7,
+    Fence = 0x0330000f,
+    AmoAddDaqrl = 0x0600302f,
+    LrDaqrl = 0x1600302f,
+    ScDrl = 0x1a00302f,
+    // bne a3, a1, +12 (failed comparison); bne a4, zero, -12 (retry)
+    CasMismatch = 0x00b69663,
+    CasRetry = 0xfe071ae3,
+    // auipc a0,0; ld a0,16(a0); j +16; nop; .quad <data>
+    AuipcA0 = 0x517,
+    LoadLiteral = 0x01053503,
+    SkipLiteral = 0x0100006f,
+    Illegal = 0,
+}
+
+// AArch64: x0..x7 arguments, x29 frame pointer, x30 link register.
+const ARM_SP: u32 = 31;
+const ARM_FP: u32 = 29;
+const ARM_LR: u32 = 30;
+const ARM_RN: u32 = 5;
+const ARM_IMM: u32 = 10;
+const ARM_IMM16: u32 = 5;
+const ARM_HW: u32 = 21;
+const ARM_COND: u32 = 12;
+const ARM_HALFWORDS: u64 = 4;
+const HALFWORD_BITS: u64 = 16;
+const HALFWORD_MASK: u32 = 0xffff;
+const ARM_DISP_MASK: u32 = 0x03ffffff;
+const ARM_DISP_SHIFT: u32 = 2;
+
+enum Arm: _ {
+    AddImm = 0x91000000,
+    SubImm = 0xd1000000,
+    Movz = 0xd2800000,
+    Movk = 0xf2800000,
+    Str = 0xf9000000,
+    StrW = 0xb9000000,
+    StrB = 0x39000000,
+    Ldr = 0xf9400000,
+    LdrW = 0xb9400000,
+    LdrB = 0x39400000,
+    // Register operations below take x0 and x1 and write x0.
+    Add = 0x8b010000,
+    Sub = 0xcb010000,
+    Mul = 0x9b017c00,
+    Udiv = 0x9ac10800,
+    And = 0x8a010000,
+    Orr = 0xaa010000,
+    Eor = 0xca010000,
+    Lsl = 0x9ac12000,
+    Lsr = 0x9ac12400,
+    Asr = 0x9ac12800,
+    Neg = 0xcb0003e0,
+    Cmp = 0xeb01001f,
+    Cset = 0x9a9f07e0,
+    MovX1 = 0xaa0103e0,
+    MovX2 = 0xaa0203e0,
+    B = 0x14000000,
+    Bl = 0x94000000,
+    Cbz = 0xb4000000,
+    Cbnz = 0xb5000000,
+    Ret = 0xd65f03c0,
+    Nop = 0xd503201f,
+    // ldr x0, +8; b +12; .quad <data>
+    LoadLiteral = 0x58000040,
+    SkipLiteral = 0x14000003,
+    Undefined = 0xc11f,
+}
+
+enum ArmCond: _ {
+    Eq = 0,
+    Ne = 1,
+    Hs = 2,
+    Lo = 3,
+    Hi = 8,
+    Ls = 9,
+    Ge = 10,
+    Lt = 11,
+    Gt = 12,
+    Le = 13,
+}
+
+copy struct Jump {
+    at: u64,
+    block: u32,
+}
+
+struct Emitter {
+    rv: bool,
+    linux: bool,
+    body: BareCode,
+    labels: ChunkSeq[u64],
+    jumps: ChunkSeq[Jump],
+    slots: ChunkSeq[u64],
+    outgoing: u64,
+    scratch: u64,
+    frame: u64,
+}
+
+fn rv_i(op: u32, rd: u32, base: u32, imm: u32) -> u32 {
+    op | (rd << RV_RD) | (base << RV_RS1) | ((imm & RV_IMM_MASK) << RV_IMM)
+}
+
+fn rv_store(op: u32, src: u32, base: u32, imm: u32) -> u32 {
+    op
+        | ((imm & RV_LOW) << RV_RD)
+        | (base << RV_RS1)
+        | (src << RV_RS2)
+        | ((imm & RV_UPPER) << RV_STORE_SHIFT)
+}
+
+fn rv_alu(op: u32, lhs: u32, rhs: u32) -> u32 {
+    rv_r(op, RV_A0, lhs, rhs)
+}
+
+fn rv_r(op: u32, rd: u32, lhs: u32, rhs: u32) -> u32 {
+    op | (rd << RV_RD) | (lhs << RV_RS1) | (rhs << RV_RS2)
+}
+
+fn arm_i(op: u32, rd: u32, base: u32, imm: u32) -> u32 {
+    op | rd | (base << ARM_RN) | (imm << ARM_IMM)
+}
+
+fn aligned(n: u64, alignment: u64) -> u64 {
+    let mask = wrapping_sub(alignment, 1);
+    wrapping_add(n, mask) & ~mask
+}
+
+fn home(v: u32) -> u64 {
+    wrapping_mul(w(v), WORD)
+}
+
+// LP64D integer arguments beyond a7 occupy successive XLEN words at sp.
+// Reserve the largest outgoing list once below the SSA and scratch homes.
+// A call_indirect's first operand is the callee, not a parameter.
+fn outgoing_bytes(in f: Func) -> u64 {
+    let mut count = INTEGER_ARGUMENTS;
+    for i in 0..f.ninsts() {
+        let inst = f.inst(n32(i));
+        if inst.cat == Cat::Call && inst.an > count {
+            count = inst.an;
+        } else if inst.cat == Cat::CallIndirect && inst.an > count {
+            count = wrapping_sub(inst.an, 1);
+        }
+    }
+    home(wrapping_sub(count, INTEGER_ARGUMENTS))
+}
+
+impl Emitter {
+    fn value_home(in self, v: u32) -> u64 {
+        wrapping_add(self.outgoing, home(v))
+    }
+
+    fn integer(in self, ty: u32) -> bool {
+        ty == TY_I64 || (self.linux && ty >= TY_I8 && ty <= TY_I32)
+    }
+
+    // Homes hold the low bits of each SSA value. Reconstitute a signed
+    // operand only when the instruction or ABI needs one.
+    fn extend(inout self, reg: u32, ty: u32, signed: bool) {
+        if ty != TY_I64 && self.linux {
+            let shift = n32(wrapping_sub(RV_XLEN, lane_bits(ty)));
+            let rd = wrapping_add(RV_A0, reg);
+            self.push(rv_i(Rv::Slli, rd, rd, shift));
+            self.push(rv_i(if signed { Rv::Srai } else { Rv::Srli }, rd, rd, shift));
+        }
+    }
+
+    fn argument(inout self, in f: Func, value: u32, index: u32, abi: AbiParam) -> bool {
+        if !self.integer(abi.ty)
+            || f.value_type(value) != abi.ty
+            || !self.read(in f, index, value)
+        {
+            return false;
+        }
+        // The RISC-V psABI widens to i32 according to signedness, then
+        // sign extends the word to XLEN even when it is a u32.
+        self.extend(index, abi.ty, abi.ty == TY_I32 || abi.ext == Ext::Sext);
+        true
+    }
+
+    fn call_arguments(inout self, in f: Func, i: u32, sig: u32, start: u32) -> bool {
+        let mut registers = f.sig_data(sig).pn;
+        if registers > INTEGER_ARGUMENTS {
+            if !self.linux {
+                return false;
+            }
+            // Fill the stack before the registers so a0 can be scratch.
+            // t0 holds an indirect call target and t1 addresses large slots.
+            for k in w(INTEGER_ARGUMENTS)..w(registers) {
+                let arg = f.arg(i, wrapping_add(start, n32(k)));
+                if !self.argument(in f, arg, FIRST, f.sig_param_abi(sig, n32(k))) {
+                    return false;
+                }
+                self.store(FIRST, home(wrapping_sub(n32(k), INTEGER_ARGUMENTS)));
+            }
+            registers = INTEGER_ARGUMENTS;
+        }
+        for k in 0..w(registers) {
+            let arg = f.arg(i, wrapping_add(start, n32(k)));
+            if !self.argument(in f, arg, n32(k), f.sig_param_abi(sig, n32(k))) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn overflow(inout self, in f: Func, i: u32, row: InstData) -> bool {
+        if !self.integer(row.ty)
+            || row.rn != OVERFLOW_RESULTS
+            || !self.read(in f, FIRST, f.arg(i, FIRST))
+            || !self.read(in f, SECOND, f.arg(i, SECOND))
+        {
+            return false;
+        }
+        if row.ty != TY_I64 {
+            let signed = row.op == Overflow::SaddOverflow
+                || row.op == Overflow::SsubOverflow
+                || row.op == Overflow::SmulOverflow;
+            let op = if row.op == Overflow::UaddOverflow || row.op == Overflow::SaddOverflow {
+                Rv::Add
+            } else if row.op == Overflow::UsubOverflow || row.op == Overflow::SsubOverflow {
+                Rv::Sub
+            } else if row.op == Overflow::UmulOverflow || row.op == Overflow::SmulOverflow {
+                Rv::Mul
+            } else {
+                return false;
+            };
+            // Even a 32x32 product fits XLEN. Compare the full value with
+            // the narrowed result re-extended to the operand signedness.
+            self.extend(FIRST, row.ty, signed);
+            self.extend(SECOND, row.ty, signed);
+            self.push(rv_r(op, RV_A2, RV_A0, RV_A1));
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A2, 0));
+            self.extend(FIRST, row.ty, signed);
+            self.push(rv_alu(Rv::Xor, RV_A2, RV_A0));
+            self.push(rv_alu(Rv::Sltu, 0, RV_A0));
+            self.extend(THIRD, row.ty, false);
+        } else if row.op == Overflow::UaddOverflow {
+            self.push(rv_r(Rv::Add, RV_A2, RV_A0, RV_A1));
+            self.push(rv_alu(Rv::Sltu, RV_A2, RV_A0));
+        } else if row.op == Overflow::UsubOverflow {
+            self.push(rv_r(Rv::Sub, RV_A2, RV_A0, RV_A1));
+            self.push(rv_alu(Rv::Sltu, RV_A0, RV_A1));
+        } else if row.op == Overflow::UmulOverflow {
+            self.push(rv_r(Rv::Mul, RV_A2, RV_A0, RV_A1));
+            self.push(rv_alu(Rv::Mulhu, RV_A0, RV_A1));
+            self.push(rv_alu(Rv::Sltu, 0, RV_A0));
+        } else if row.op == Overflow::SmulOverflow {
+            self.push(rv_r(Rv::Mul, RV_A2, RV_A0, RV_A1));
+            self.push(rv_alu(Rv::Mulh, RV_A0, RV_A1));
+            self.push(rv_i(Rv::Srai, RV_A1, RV_A2, RV_SIGN_BIT));
+            self.push(rv_alu(Rv::Xor, RV_A1, RV_A0));
+            self.push(rv_alu(Rv::Sltu, 0, RV_A0));
+        } else if row.op == Overflow::SaddOverflow || row.op == Overflow::SsubOverflow {
+            let add = row.op == Overflow::SaddOverflow;
+            self.push(rv_r(if add { Rv::Add } else { Rv::Sub }, RV_A2, RV_A0, RV_A1));
+            self.push(rv_r(Rv::Xor, RV_A1, RV_A1, if add { RV_A2 } else { RV_A0 }));
+            self.push(rv_alu(Rv::Xor, RV_A0, RV_A2));
+            self.push(rv_alu(Rv::And, RV_A0, RV_A1));
+            self.push(rv_alu(Rv::Slt, RV_A0, 0));
+        } else {
+            return false;
+        }
+        self.store(THIRD, self.value_home(f.result(i, FIRST)));
+        self.store(FIRST, self.value_home(f.result(i, SECOND)));
+        true
+    }
+
+    fn atomic(inout self, in f: Func, i: u32, row: InstData) -> bool {
+        let store = row.cat == Cat::AtomicStore;
+        let ty = if store {
+            f.value_type(f.arg(i, FIRST))
+        } else {
+            row.ty
+        };
+        if ty != TY_I64
+            || (row.flags & MemFlag::BigEndian) != 0
+            || !self.read(in f, FIRST, f.arg(i, if store { SECOND } else { FIRST }))
+        {
+            return false;
+        }
+        if row.cat == Cat::AtomicLoad {
+            self.push(Rv::Fence);
+            self.push(rv_i(Rv::Ld, RV_A0, RV_A0, 0));
+            self.push(Rv::Fence);
+            return true;
+        }
+        if !self.read(in f, SECOND, f.arg(i, if store { FIRST } else { SECOND })) {
+            return false;
+        }
+        if store {
+            self.push(Rv::Fence);
+            self.push(rv_store(Rv::Sd, RV_A1, RV_A0, 0));
+            self.push(Rv::Fence);
+        } else if row.cat == Cat::AtomicRmw && row.op == ATOMIC_ADD {
+            self.push(rv_alu(Rv::AmoAddDaqrl, RV_A0, RV_A1));
+        } else if row.cat == Cat::AtomicCas && self.read(in f, THIRD, f.arg(i, THIRD)) {
+            self.push(rv_r(Rv::LrDaqrl, RV_A3, RV_A0, 0));
+            self.push(Rv::CasMismatch);
+            self.push(rv_r(Rv::ScDrl, RV_A4, RV_A0, RV_A2));
+            self.push(Rv::CasRetry);
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A3, 0));
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn push(inout self, instruction: u32) {
+        let at = self.body.bytes.len();
+        self.body.bytes.resize(wrapping_add(at, INSTRUCTION), 0);
+        let _ = self.body.bytes.try_write_u32_le(at, instruction);
+    }
+
+    fn ins(inout self, rv: u32, arm: u32) {
+        self.push(if self.rv { rv } else { arm });
+    }
+
+    fn relocate(inout self, kind: u64, index: u32) {
+        self.body.relocations.push(self.body.bytes.len());
+        self.body.relocations.push(kind);
+        self.body.relocations.push(w(index));
+    }
+
+    // Stable homes can exceed one load/store displacement in a function
+    // with hundreds of SSA definitions. Add the signed, rounded high
+    // displacement in t1 and use the low bits in the following instruction.
+    fn stack_base(inout self, base: u32, offset: u64) -> u32 {
+        if !self.linux || offset <= MAX_FRAME {
+            return base;
+        }
+        let high = wrapping_add(n32(offset), RV_UPPER_ROUND) & ~RV_IMM_MASK;
+        self.push(high | (RV_T1 << RV_RD) | Rv::Lui);
+        self.push(rv_r(Rv::Add, RV_T1, RV_T1, base));
+        RV_T1
+    }
+
+    fn store(inout self, reg: u32, offset: u64) {
+        let base = self.stack_base(RV_SP, offset);
+        self.ins(
+            rv_store(Rv::Sd, wrapping_add(RV_A0, reg), base, n32(offset)),
+            arm_i(Arm::Str, reg, ARM_SP, n32(offset / WORD))
+        );
+    }
+
+    fn load(inout self, reg: u32, offset: u64) {
+        let base = self.stack_base(RV_SP, offset);
+        self.ins(
+            rv_i(Rv::Ld, wrapping_add(RV_A0, reg), base, n32(offset)),
+            arm_i(Arm::Ldr, reg, ARM_SP, n32(offset / WORD))
+        );
+    }
+
+    fn prologue(inout self) {
+        if self.linux && self.frame > MAX_FRAME {
+            self.push(rv_i(Rv::Addi, RV_SP, RV_SP, wrapping_sub(0, n32(SAVED_REGISTERS))));
+            self.push(rv_store(Rv::Sd, RV_RA, RV_SP, n32(WORD)));
+            self.push(rv_store(Rv::Sd, RV_FP, RV_SP, 0));
+            self.push(rv_i(Rv::Addi, RV_FP, RV_SP, n32(SAVED_REGISTERS)));
+            let rest = n32(wrapping_sub(self.frame, SAVED_REGISTERS));
+            self.push(
+                (wrapping_add(rest, RV_UPPER_ROUND) & ~RV_IMM_MASK) | (RV_T1 << RV_RD) | Rv::Lui
+            );
+            self.push(rv_i(Rv::Addi, RV_T1, RV_T1, rest));
+            self.push(rv_r(Rv::Sub, RV_SP, RV_SP, RV_T1));
+            return;
+        }
+        let size = n32(self.frame);
+        let saved = n32(wrapping_sub(self.frame, SAVED_REGISTERS));
+        let link = n32(wrapping_sub(self.frame, WORD));
+        self.ins(
+            rv_i(Rv::Addi, RV_SP, RV_SP, wrapping_sub(0, size)),
+            arm_i(Arm::SubImm, ARM_SP, ARM_SP, size)
+        );
+        self.ins(
+            rv_store(Rv::Sd, RV_RA, RV_SP, link),
+            arm_i(Arm::Str, ARM_LR, ARM_SP, n32(w(link) / WORD))
+        );
+        self.ins(
+            rv_store(Rv::Sd, RV_FP, RV_SP, saved),
+            arm_i(Arm::Str, ARM_FP, ARM_SP, n32(w(saved) / WORD))
+        );
+        self.ins(rv_i(Rv::Addi, RV_FP, RV_SP, size), arm_i(Arm::AddImm, ARM_FP, ARM_SP, saved));
+    }
+
+    fn epilogue(inout self) {
+        if self.linux && self.frame > MAX_FRAME {
+            self.push(rv_i(Rv::Addi, RV_SP, RV_FP, 0));
+            self.push(rv_i(Rv::Ld, RV_RA, RV_SP, wrapping_sub(0, n32(WORD))));
+            self.push(rv_i(Rv::Ld, RV_FP, RV_SP, wrapping_sub(0, n32(SAVED_REGISTERS))));
+            self.push(Rv::Ret);
+            return;
+        }
+        let size = n32(self.frame);
+        let saved = n32(wrapping_sub(self.frame, SAVED_REGISTERS));
+        let link = n32(wrapping_sub(self.frame, WORD));
+        self.ins(
+            rv_i(Rv::Ld, RV_RA, RV_SP, link),
+            arm_i(Arm::Ldr, ARM_LR, ARM_SP, n32(w(link) / WORD))
+        );
+        self.ins(
+            rv_i(Rv::Ld, RV_FP, RV_SP, saved),
+            arm_i(Arm::Ldr, ARM_FP, ARM_SP, n32(w(saved) / WORD))
+        );
+        self.ins(rv_i(Rv::Addi, RV_SP, RV_SP, size), arm_i(Arm::AddImm, ARM_SP, ARM_SP, size));
+        self.ins(Rv::Ret, Arm::Ret);
+    }
+
+    fn imm(inout self, reg: u32, bits: u64) {
+        if self.rv {
+            let rd = wrapping_add(RV_A0, reg);
+            let mut shift: u32 = 0;
+            let mut remaining = bits;
+            while remaining > w(RV_CHUNK_MASK) {
+                remaining = wrapping_shr_u64(remaining, RV_CHUNK);
+                shift = wrapping_add(shift, RV_CHUNK);
+            }
+            self.push(rv_i(Rv::Addi, rd, 0, n32(remaining)));
+            while shift != 0 {
+                shift = wrapping_sub(shift, RV_CHUNK);
+                self.push(rv_i(Rv::Slli, rd, rd, RV_CHUNK));
+                let part = n32(wrapping_shr_u64(bits, shift)) & RV_CHUNK_MASK;
+                if part != 0 {
+                    self.push(rv_i(Rv::Addi, rd, rd, part));
+                }
+            }
+        } else {
+            for k in 0..ARM_HALFWORDS {
+                let part = n32(wrapping_shr_u64(bits, n32(wrapping_mul(k, HALFWORD_BITS))))
+                    & HALFWORD_MASK;
+                let op = if k == 0 { Arm::Movz } else { Arm::Movk };
+                if k == 0 || part != 0 {
+                    self.push(op | (n32(k) << ARM_HW) | (part << ARM_IMM16) | reg);
+                }
+            }
+        }
+    }
+
+    fn symbol(inout self, kind: u64, index: u32) {
+        if self.linux {
+            self.relocate(kind, index);
+            self.push(Rv::AuipcA0);
+            self.push(rv_i(Rv::Ld, RV_A0, RV_A0, 0));
+            return;
+        }
+        if self.body.bytes.len() % WORD != 0 {
+            self.ins(Rv::Addi, Arm::Nop);
+        }
+        if self.rv {
+            self.push(Rv::AuipcA0);
+            self.push(Rv::LoadLiteral);
+            self.push(Rv::SkipLiteral);
+            self.push(Rv::Addi);
+        } else {
+            self.push(Arm::LoadLiteral);
+            self.push(Arm::SkipLiteral);
+        }
+        self.relocate(ADDRESS, index);
+        self.push(0);
+        self.push(0);
+    }
+
+    fn call(inout self, kind: u64, index: u32) {
+        self.relocate(kind, index);
+        if self.rv {
+            self.push(Rv::AuipcRa);
+            self.push(Rv::JalrRa);
+        } else {
+            self.push(Arm::Bl);
+        }
+    }
+
+    fn trap(inout self, code: u64) -> bool {
+        let raw = if code >= w(Trap::StackOverflow) && code <= w(Trap::BadConversionToInteger) {
+            wrapping_add(FIRST_RESERVED, wrapping_sub(code, w(Trap::StackOverflow)))
+        } else if code > w(Trap::UserBase)
+            && wrapping_sub(code, w(Trap::UserBase)) < FIRST_RESERVED
+        {
+            wrapping_sub(code, w(Trap::UserBase))
+        } else {
+            return false;
+        };
+        self.body.traps.push(self.body.bytes.len());
+        self.body.traps.push(raw);
+        self.ins(Rv::Illegal, Arm::Undefined);
+        true
+    }
+
+    // Short forward branches only skip the immediately following code.
+    fn skip(inout self, reg: u32, if_zero: bool, instructions: u64) {
+        let rv_op = if if_zero { Rv::Beq } else { Rv::Bne };
+        let arm_op = if if_zero { Arm::Cbz } else { Arm::Cbnz };
+        self.ins(
+            rv_op
+                | (wrapping_add(RV_A0, reg) << RV_RS1)
+                | (n32(wrapping_mul(instructions, INSTRUCTION)) << RV_RD),
+            arm_op | (n32(instructions) << ARM_RN) | reg
+        );
+    }
+
+    fn patch(inout self, at: u64, destination: u64) -> bool {
+        if destination == NO_ADDRESS {
+            return false;
+        }
+        let distance = if destination > at {
+            wrapping_sub(destination, at)
+        } else {
+            wrapping_sub(at, destination)
+        };
+        if distance >= RV_MAX_JUMP {
+            return false;
+        }
+        let disp = n32(wrapping_sub(destination, at));
+        // JAL x0: imm[20|10:1|11|19:12] occupies bits 31..12.
+        let op = if self.rv {
+            Rv::Jal
+                | ((disp & J_SIGN) << J_SIGN_SHIFT)
+                | ((disp & J_LOW) << J_LOW_SHIFT)
+                | ((disp & J_MIDDLE) << J_MIDDLE_SHIFT)
+                | (disp & J_HIGH)
+        } else {
+            Arm::B | ((disp >> ARM_DISP_SHIFT) & ARM_DISP_MASK)
+        };
+        self.body.bytes.try_write_u32_le(at, op)
+    }
+
+    fn read(inout self, in f: Func, reg: u32, v: u32) -> bool {
+        if w(v) >= f.nvalues() {
+            return false;
+        }
+        let resolved = f.resolve(v);
+        if w(resolved) >= f.nvalues() {
+            return false;
+        }
+        self.load(reg, self.value_home(resolved));
+        true
+    }
+
+    fn edge(inout self, in f: Func, d: Dest) -> bool {
+        if w(d.block) >= f.nblocks() || d.an != f.nparams(d.block) {
+            return false;
+        }
+        for k in 0..w(d.an) {
+            let value = u32_at(in f.args, wrapping_add(w(d.a0), k));
+            if !self.read(in f, FIRST, value) {
+                return false;
+            }
+            self.store(FIRST, wrapping_add(self.scratch, home(n32(k))));
+        }
+        for k in 0..w(d.an) {
+            self.load(FIRST, wrapping_add(self.scratch, home(n32(k))));
+            self.store(FIRST, self.value_home(f.param(d.block, n32(k))));
+        }
+        self.jumps.push(Jump { at: self.body.bytes.len(), block: d.block });
+        self.push(0);
+        true
+    }
+
+    fn compare(inout self, cc: u32) -> bool {
+        if cc > IntCc::Ule {
+            return false;
+        }
+        if self.rv {
+            let a1 = wrapping_add(RV_A0, SECOND);
+            if cc == IntCc::Eq || cc == IntCc::Ne {
+                self.push(rv_alu(Rv::Xor, RV_A0, a1));
+                self.push(rv_alu(Rv::Sltu, 0, RV_A0));
+            } else {
+                let op = if cc >= IntCc::Ult { Rv::Sltu } else { Rv::Slt };
+                if cc == IntCc::Sgt || cc == IntCc::Sle || cc == IntCc::Ugt || cc == IntCc::Ule {
+                    self.push(rv_alu(op, a1, RV_A0));
+                } else {
+                    self.push(rv_alu(op, RV_A0, a1));
+                }
+            }
+            if cc == IntCc::Eq
+                || cc == IntCc::Sge
+                || cc == IntCc::Sle
+                || cc == IntCc::Uge
+                || cc == IntCc::Ule
+            {
+                self.push(rv_i(Rv::Xori, RV_A0, RV_A0, 1));
+            }
+        } else {
+            let cond = if cc == IntCc::Eq {
+                ArmCond::Eq
+            } else if cc == IntCc::Ne {
+                ArmCond::Ne
+            } else if cc == IntCc::Slt {
+                ArmCond::Lt
+            } else if cc == IntCc::Sge {
+                ArmCond::Ge
+            } else if cc == IntCc::Sgt {
+                ArmCond::Gt
+            } else if cc == IntCc::Sle {
+                ArmCond::Le
+            } else if cc == IntCc::Ult {
+                ArmCond::Lo
+            } else if cc == IntCc::Uge {
+                ArmCond::Hs
+            } else if cc == IntCc::Ugt {
+                ArmCond::Hi
+            } else {
+                ArmCond::Ls
+            };
+            self.push(Arm::Cmp);
+            self.push(Arm::Cset | ((cond ^ 1) << ARM_COND));
+        }
+        true
+    }
+
+    fn binary(inout self, op: u32) -> bool {
+        let a1 = wrapping_add(RV_A0, SECOND);
+        if self.linux
+            && (op == Bin::Umin || op == Bin::Umax || op == Bin::Smin || op == Bin::Smax)
+        {
+            let signed = op == Bin::Smin || op == Bin::Smax;
+            self.push(rv_r(if signed { Rv::Slt } else { Rv::Sltu }, RV_A2, RV_A0, RV_A1));
+            self.skip(THIRD, op == Bin::Umax || op == Bin::Smax, SKIP_ONE);
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A1, 0));
+        } else if op == Bin::Iadd {
+            self.ins(rv_alu(Rv::Add, RV_A0, a1), Arm::Add);
+        } else if op == Bin::Isub {
+            self.ins(rv_alu(Rv::Sub, RV_A0, a1), Arm::Sub);
+        } else if op == Bin::Imul {
+            self.ins(rv_alu(Rv::Mul, RV_A0, a1), Arm::Mul);
+        } else if op == Bin::Udiv {
+            self.skip(SECOND, false, SKIP_ONE);
+            if !self.trap(w(Trap::IntegerDivisionByZero)) {
+                return false;
+            }
+            self.ins(rv_alu(Rv::Divu, RV_A0, a1), Arm::Udiv);
+        } else if self.linux && (op == Bin::BandNot || op == Bin::BorNot || op == Bin::BxorNot) {
+            self.push(rv_i(Rv::Xori, RV_A1, RV_A1, RV_IMM_MASK));
+            let code = if op == Bin::BandNot {
+                Rv::And
+            } else if op == Bin::BorNot {
+                Rv::Or
+            } else {
+                Rv::Xor
+            };
+            self.push(rv_alu(code, RV_A0, RV_A1));
+        } else if op == Bin::Band {
+            self.ins(rv_alu(Rv::And, RV_A0, a1), Arm::And);
+        } else if op == Bin::Bor {
+            self.ins(rv_alu(Rv::Or, RV_A0, a1), Arm::Orr);
+        } else if op == Bin::Bxor {
+            self.ins(rv_alu(Rv::Xor, RV_A0, a1), Arm::Eor);
+        } else if op == Bin::Ishl {
+            self.ins(rv_alu(Rv::Sll, RV_A0, a1), Arm::Lsl);
+        } else if op == Bin::Ushr {
+            self.ins(rv_alu(Rv::Srl, RV_A0, a1), Arm::Lsr);
+        } else if op == Bin::Sshr {
+            self.ins(rv_alu(Rv::Sra, RV_A0, a1), Arm::Asr);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn divide(inout self, op: u32, ty: u32) -> bool {
+        let signed = op == Bin::Sdiv || op == Bin::Srem;
+        self.extend(FIRST, ty, signed);
+        self.extend(SECOND, ty, signed);
+        self.skip(SECOND, false, SKIP_ONE);
+        if !self.trap(w(Trap::IntegerDivisionByZero)) {
+            return false;
+        }
+        // DIV returns MIN on MIN / -1. CLIF requires a trap there instead.
+        if op == Bin::Sdiv {
+            let minimum = wrapping_shl_u64(1, n32(wrapping_sub(lane_bits(ty), 1)));
+            self.imm(THIRD, minimum);
+            self.extend(THIRD, ty, true);
+            self.push(rv_r(Rv::Xor, RV_A2, RV_A2, RV_A0));
+            self.push(rv_i(Rv::Addi, RV_A3, RV_A1, 1));
+            self.push(rv_r(Rv::Or, RV_A2, RV_A2, RV_A3));
+            self.skip(THIRD, false, SKIP_ONE);
+            if !self.trap(w(Trap::IntegerOverflow)) {
+                return false;
+            }
+        }
+        let code = if op == Bin::Sdiv {
+            Rv::Div
+        } else if signed {
+            Rv::Rem
+        } else {
+            Rv::Remu
+        };
+        self.push(rv_alu(code, RV_A0, RV_A1));
+        true
+    }
+
+    fn high_product(inout self, signed: bool, ty: u32) {
+        if ty == TY_I64 {
+            self.push(rv_alu(if signed { Rv::Mulh } else { Rv::Mulhu }, RV_A0, RV_A1));
+            return;
+        }
+        self.extend(FIRST, ty, signed);
+        self.extend(SECOND, ty, signed);
+        self.push(rv_alu(Rv::Mul, RV_A0, RV_A1));
+        self.push(rv_i(Rv::Srli, RV_A0, RV_A0, n32(lane_bits(ty))));
+    }
+
+    // RV64GC does not require Zbb. Both complementary shifts must be
+    // reduced modulo the CLIF type's width, including a rotation by zero.
+    fn rotate(inout self, left: bool, ty: u32) {
+        let mask = n32(wrapping_sub(lane_bits(ty), 1));
+        self.push(rv_i(Rv::Andi, RV_A1, RV_A1, mask));
+        self.push(rv_r(Rv::Sub, RV_A2, 0, RV_A1));
+        self.push(rv_i(Rv::Andi, RV_A2, RV_A2, mask));
+        self.push(rv_r(if left { Rv::Sll } else { Rv::Srl }, RV_A1, RV_A0, RV_A1));
+        self.push(rv_alu(if left { Rv::Srl } else { Rv::Sll }, RV_A0, RV_A2));
+        self.push(rv_alu(Rv::Or, RV_A0, RV_A1));
+    }
+
+    fn reverse_bytes(inout self, ty: u32) {
+        self.push(rv_i(Rv::Addi, RV_A1, 0, 0));
+        for k in 0..bytes(ty) {
+            self.push(rv_i(Rv::Andi, RV_A2, RV_A0, BYTE_MASK));
+            self.push(rv_i(Rv::Slli, RV_A1, RV_A1, BYTE_BITS));
+            self.push(rv_r(Rv::Or, RV_A1, RV_A1, RV_A2));
+            self.push(rv_i(Rv::Srli, RV_A0, RV_A0, BYTE_BITS));
+        }
+        self.push(rv_i(Rv::Addi, RV_A0, RV_A1, 0));
+    }
+
+    fn memory(inout self, row: InstData, in f: Func, i: u32) -> bool {
+        let store = row.cat == Cat::Store;
+        if (row.flags & MemFlag::BigEndian) != 0 {
+            return false;
+        }
+        let src = f.arg(i, if store { SECOND } else { FIRST });
+        if !self.read(in f, FIRST, src) {
+            return false;
+        }
+        // A raw builder can pass an Offset32 either as its low word or
+        // already sign-extended. Both denote the same byte displacement.
+        let displacement = sign_extend(row.offset, lane_bits(TY_I32));
+        if displacement != 0 {
+            self.imm(SECOND, displacement);
+            let _ = self.binary(Bin::Iadd);
+        }
+        if store {
+            let value = f.arg(i, FIRST);
+            let ty = f.value_type(value);
+            if !self.read(in f, SECOND, value) || !self.integer(ty) {
+                return false;
+            }
+            let a1 = wrapping_add(RV_A0, SECOND);
+            if row.op == Store::Store && ty == TY_I64 {
+                self.ins(rv_store(Rv::Sd, a1, RV_A0, 0), Arm::Str | SECOND);
+            } else if row.op == Store::Istore8 || (row.op == Store::Store && ty == TY_I8) {
+                self.ins(rv_store(Rv::Sb, a1, RV_A0, 0), Arm::StrB | SECOND);
+            } else if self.linux
+                && (row.op == Store::Istore16 || (row.op == Store::Store && ty == TY_I16))
+            {
+                self.push(rv_store(Rv::Sh, a1, RV_A0, 0));
+            } else if row.op == Store::Istore32 || (row.op == Store::Store && ty == TY_I32) {
+                self.ins(rv_store(Rv::Sw, a1, RV_A0, 0), Arm::StrW | SECOND);
+            } else {
+                return false;
+            }
+        } else if !self.integer(row.ty) {
+            return false;
+        } else if self.linux {
+            let op = if row.op == Load::Load {
+                if row.ty == TY_I8 {
+                    Rv::Lbu
+                } else if row.ty == TY_I16 {
+                    Rv::Lhu
+                } else if row.ty == TY_I32 {
+                    Rv::Lwu
+                } else {
+                    Rv::Ld
+                }
+            } else if row.op == Load::Sload8 {
+                Rv::Lb
+            } else if row.op == Load::Sload16 {
+                Rv::Lh
+            } else if row.op == Load::Sload32 {
+                Rv::Lw
+            } else if row.op == Load::Uload8 {
+                Rv::Lbu
+            } else if row.op == Load::Uload16 {
+                Rv::Lhu
+            } else if row.op == Load::Uload32 {
+                Rv::Lwu
+            } else {
+                return false;
+            };
+            self.push(rv_i(op, RV_A0, RV_A0, 0));
+        } else if row.op == Load::Load {
+            self.ins(rv_i(Rv::Ld, RV_A0, RV_A0, 0), Arm::Ldr);
+        } else if row.op == Load::Uload8 {
+            self.ins(rv_i(Rv::Lbu, RV_A0, RV_A0, 0), Arm::LdrB);
+        } else if row.op == Load::Uload32 {
+            self.ins(rv_i(Rv::Lwu, RV_A0, RV_A0, 0), Arm::LdrW);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn instruction(inout self, in f: Func, i: u32) -> bool {
+        let r = f.inst(i);
+        if self.linux && r.cat == Cat::Overflow {
+            return self.overflow(in f, i, r);
+        }
+        if w(r.rn) > GP_RESULTS || (r.rn > 1 && r.cat != Cat::Call && r.cat != Cat::CallIndirect) {
+            return false;
+        }
+        if r.cat == Cat::Iconst && (self.integer(r.ty) || r.ty == TY_I8) {
+            self.imm(FIRST, r.imm);
+        } else if self.linux
+            && r.cat == Cat::Convert
+            && (r.op == Cv::Ireduce || r.op == Cv::Uextend || r.op == Cv::Sextend)
+        {
+            let value = f.arg(i, FIRST);
+            let ty = f.value_type(value);
+            if !self.integer(ty) || !self.read(in f, FIRST, value) {
+                return false;
+            }
+            self.extend(FIRST, ty, r.op == Cv::Sextend);
+        } else if self.linux
+            && (r.cat == Cat::AtomicLoad
+                || r.cat == Cat::AtomicStore
+                || r.cat == Cat::AtomicRmw
+                || r.cat == Cat::AtomicCas)
+        {
+            if !self.atomic(in f, i, r) {
+                return false;
+            }
+        } else if r.cat == Cat::Jump {
+            return self.edge(in f, f.dest(f.dest_id(i, 0)));
+        } else if self.linux && r.cat == Cat::BrTable {
+            let count = f.ndests(i);
+            if count == 0 {
+                return false;
+            }
+            // Destination zero is the default. Each taken edge uses the
+            // same parallel block-argument moves as an ordinary branch.
+            for k in 1..w(count) {
+                if !self.read(in f, FIRST, f.arg(i, FIRST)) {
+                    return false;
+                }
+                self.imm(SECOND, wrapping_sub(k, 1));
+                self.push(rv_alu(Rv::Xor, RV_A0, RV_A1));
+                self.skip(FIRST, true, SKIP_ONE);
+                let next = self.body.bytes.len();
+                self.push(0);
+                if !self.edge(in f, f.dest(f.dest_id(i, n32(k)))) {
+                    return false;
+                }
+                let here = self.body.bytes.len();
+                if !self.patch(next, here) {
+                    return false;
+                }
+            }
+            return self.edge(in f, f.dest(f.dest_id(i, 0)));
+        } else if r.cat == Cat::Brif {
+            if !self.read(in f, FIRST, f.arg(i, 0)) {
+                return false;
+            }
+            self.skip(FIRST, false, SKIP_ONE);
+            let to_false = self.body.bytes.len();
+            self.push(0);
+            if !self.edge(in f, f.dest(f.dest_id(i, 0))) {
+                return false;
+            }
+            let otherwise = self.body.bytes.len();
+            return self.patch(to_false, otherwise) && self.edge(in f, f.dest(f.dest_id(i, 1)));
+        } else if r.cat == Cat::Trap {
+            return self.trap(r.imm);
+        } else if r.cat == Cat::Trapnz || r.cat == Cat::Trapz {
+            if !self.read(in f, FIRST, f.arg(i, 0)) {
+                return false;
+            }
+            self.skip(FIRST, r.cat == Cat::Trapnz, SKIP_ONE);
+            return self.trap(r.imm);
+        } else if self.linux && r.cat == Cat::CallIndirect {
+            let sig = f.sig_data(r.ent);
+            if sig.cc != CC_SYSTEM_V
+                || wrapping_add(sig.pn, 1) != r.an
+                || sig.rn != r.rn
+                || !self.read(in f, FIRST, f.arg(i, FIRST))
+            {
+                return false;
+            }
+            self.push(rv_i(Rv::Addi, RV_T0, RV_A0, 0));
+            if !self.call_arguments(in f, i, r.ent, 1) {
+                return false;
+            }
+            self.push(rv_i(Rv::Jalr, RV_RA, RV_T0, 0));
+        } else if r.cat == Cat::Return || r.cat == Cat::Call {
+            if r.cat == Cat::Return {
+                if r.an != f.sig.rn {
+                    return false;
+                }
+                for k in 0..w(r.an) {
+                    if !self.argument(in f, f.arg(i, n32(k)), n32(k), f.return_abi(n32(k))) {
+                        return false;
+                    }
+                }
+                self.epilogue();
+                return true;
+            }
+            let callee = f.ext_func(r.ent);
+            let sig = f.sig_data(callee.sig);
+            if sig.cc != CC_SYSTEM_V || sig.pn != r.an || sig.rn != r.rn {
+                return false;
+            }
+            if !self.call_arguments(in f, i, callee.sig, 0) {
+                return false;
+            }
+            if callee.kind == NameKind::User {
+                self.call(CALL, callee.index);
+            } else if self.linux
+                && callee.kind == NameKind::LibCall
+                && (callee.index == LibCall::Memmove || callee.index == LibCall::Memset)
+            {
+                let code = if callee.index == LibCall::Memmove {
+                    LIBCALL_MEMMOVE
+                } else {
+                    LIBCALL_MEMSET
+                };
+                self.call(PACKET_PLT_LIBCALL, n32(code));
+            } else {
+                return false;
+            }
+        } else if self.linux && r.cat == Cat::FuncAddr {
+            let callee = f.ext_func(r.ent);
+            if callee.kind != NameKind::User {
+                return false;
+            }
+            self.symbol(FUNCTION_GOT, callee.index);
+        } else if r.cat == Cat::SymbolValue || r.cat == Cat::GlobalValue {
+            let g = f.global(r.ent);
+            if g.tls || g.offset != 0 {
+                return false;
+            }
+            self.symbol(ADDRESS, g.index);
+        } else if r.cat == Cat::StackAddr
+            || (self.linux && (r.cat == Cat::StackLoad || r.cat == Cat::StackStore))
+        {
+            let at = self.slots.try_get(w(r.ent)).unwrap_or(NO_ADDRESS);
+            let offset = wrapping_add(at, r.offset);
+            if at == NO_ADDRESS || offset < at || offset >= self.frame {
+                return false;
+            }
+            if r.cat == Cat::StackAddr {
+                let base = self.stack_base(RV_SP, offset);
+                self.ins(
+                    rv_i(Rv::Addi, RV_A0, base, n32(offset)),
+                    arm_i(Arm::AddImm, FIRST, ARM_SP, n32(offset))
+                );
+            } else {
+                let size = match f.slots.try_get(w(r.ent)) {
+                    Option::Some(slot) => w(slot.size),
+                    Option::None => return false,
+                };
+                if r.offset > size || wrapping_sub(size, r.offset) < WORD {
+                    return false;
+                }
+                if r.cat == Cat::StackLoad && r.ty == TY_I64 {
+                    self.load(FIRST, offset);
+                } else if r.cat == Cat::StackStore
+                    && f.value_type(f.arg(i, FIRST)) == TY_I64
+                    && self.read(in f, FIRST, f.arg(i, FIRST))
+                {
+                    self.store(FIRST, offset);
+                } else {
+                    return false;
+                }
+            }
+        } else if r.cat == Cat::Load || r.cat == Cat::Store {
+            if !self.memory(r, in f, i) {
+                return false;
+            }
+        } else if self.linux
+            && r.cat == Cat::Unary
+            && self.integer(r.ty)
+            && (r.op == Un::Bnot || r.op == Un::Bswap)
+        {
+            if !self.read(in f, FIRST, f.arg(i, FIRST)) {
+                return false;
+            }
+            if r.op == Un::Bnot {
+                self.push(rv_i(Rv::Xori, RV_A0, RV_A0, RV_IMM_MASK));
+            } else {
+                self.reverse_bytes(r.ty);
+            }
+        } else if r.cat == Cat::Unary && r.op == Un::Ineg && self.integer(r.ty) {
+            if !self.read(in f, FIRST, f.arg(i, 0)) {
+                return false;
+            }
+            self.ins(rv_alu(Rv::Sub, 0, RV_A0), Arm::Neg);
+        } else if r.cat == Cat::Ternary && r.op == Ternary::Select {
+            for k in 0..w(SELECT_ARGS) {
+                if !self.read(in f, n32(k), f.arg(i, n32(k))) {
+                    return false;
+                }
+            }
+            self.skip(FIRST, true, SKIP_TWO);
+            self.ins(rv_i(Rv::Addi, RV_A0, wrapping_add(RV_A0, SECOND), 0), Arm::MovX1);
+            self.ins(RV_SKIP_NEXT, Arm::B | n32(SKIP_ONE));
+            self.ins(rv_i(Rv::Addi, RV_A0, wrapping_add(RV_A0, THIRD), 0), Arm::MovX2);
+        } else if self.integer(r.ty)
+            && (r.cat == Cat::Binary
+                || r.cat == Cat::BinaryImm
+                || r.cat == Cat::Icmp
+                || r.cat == Cat::IcmpImm)
+        {
+            if !self.read(in f, FIRST, f.arg(i, 0)) {
+                return false;
+            }
+            if r.cat == Cat::Binary || r.cat == Cat::Icmp {
+                if !self.read(in f, SECOND, f.arg(i, 1)) {
+                    return false;
+                }
+            } else if r.cat == Cat::BinaryImm && r.op == BinImm::UdivImm {
+                // Both the zero-divisor guard and DIVU read this register.
+                self.imm(SECOND, integer_bits(r.imm, r.ty));
+            } else {
+                self.imm(SECOND, r.imm);
+            }
+            if r.cat == Cat::Icmp || r.cat == Cat::IcmpImm {
+                let signed = r.flags >= IntCc::Slt && r.flags <= IntCc::Sle;
+                self.extend(FIRST, r.ty, signed);
+                self.extend(SECOND, r.ty, signed);
+                if !self.compare(r.flags) {
+                    return false;
+                }
+            } else {
+                let op = if r.cat == Cat::BinaryImm {
+                    immediate_opcode(r.op)
+                } else {
+                    r.op
+                };
+                if r.ty != TY_I64 && (op == Bin::Sshr || op == Bin::Ishl || op == Bin::Ushr) {
+                    if op == Bin::Sshr {
+                        self.extend(FIRST, r.ty, true);
+                    }
+                    self.push(rv_i(Rv::Andi, RV_A1, RV_A1, n32(wrapping_sub(lane_bits(r.ty), 1))));
+                }
+                if op == Bin::Smin || op == Bin::Smax {
+                    self.extend(FIRST, r.ty, true);
+                    self.extend(SECOND, r.ty, true);
+                }
+                if self.linux && (op == Bin::Umulhi || op == Bin::Smulhi) {
+                    self.high_product(op == Bin::Smulhi, r.ty);
+                } else if self.linux && (op == Bin::Rotl || op == Bin::Rotr) {
+                    self.rotate(op == Bin::Rotl, r.ty);
+                } else if self.linux && r.cat == Cat::BinaryImm && r.op == BinImm::IrsubImm {
+                    self.push(rv_alu(Rv::Sub, RV_A1, RV_A0));
+                } else if self.linux && (op == Bin::Sdiv || op == Bin::Urem || op == Bin::Srem) {
+                    if !self.divide(op, r.ty) {
+                        return false;
+                    }
+                } else if !self.binary(op) {
+                    return false;
+                }
+            }
+        } else {
+            return false;
+        }
+        // Save both return registers (a0/a1 or x0/x1) before the next instruction.
+        for k in 0..w(r.rn) {
+            let reg = n32(k);
+            let result = f.result(i, reg);
+            let ty = f.value_type(result);
+            if !self.integer(ty) && ty != TY_I8 {
+                return false;
+            }
+            self.extend(reg, ty, false);
+            self.store(reg, self.value_home(result));
+        }
+        true
+    }
+}
+
+const SELECT_ARGS: u32 = 3;
+const SKIP_TWO: u64 = 3;
+const RV_SKIP_NEXT: u32 = 0x0080006f;
+const J_SIGN: u32 = 0x100000;
+const J_SIGN_SHIFT: u32 = 11;
+const J_LOW: u32 = 0x7fe;
+const J_LOW_SHIFT: u32 = 20;
+const J_MIDDLE: u32 = 0x800;
+const J_MIDDLE_SHIFT: u32 = 9;
+const J_HIGH: u32 = 0xff000;
+
+fn immediate_opcode(op: u32) -> u32 {
+    if op == BinImm::IaddImm {
+        Bin::Iadd
+    } else if op == BinImm::ImulImm {
+        Bin::Imul
+    } else if op == BinImm::UdivImm {
+        Bin::Udiv
+    } else if op == BinImm::SdivImm {
+        Bin::Sdiv
+    } else if op == BinImm::SremImm {
+        Bin::Srem
+    } else if op == BinImm::UremImm {
+        Bin::Urem
+    } else if op == BinImm::BandImm {
+        Bin::Band
+    } else if op == BinImm::BorImm {
+        Bin::Bor
+    } else if op == BinImm::BxorImm {
+        Bin::Bxor
+    } else if op == BinImm::IshlImm {
+        Bin::Ishl
+    } else if op == BinImm::UshrImm {
+        Bin::Ushr
+    } else if op == BinImm::SshrImm {
+        Bin::Sshr
+    } else if op == BinImm::RotlImm {
+        Bin::Rotl
+    } else if op == BinImm::RotrImm {
+        Bin::Rotr
+    } else {
+        NONE
+    }
+}
+
+pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[BareCode] {
+    let entry = f.first_block();
+    if (target != BareTarget::Rv64
+        && target != BareTarget::Arm64
+        && target != BareTarget::Rv64Linux)
+        || entry == NONE
+        || f.sig.cc != CC_SYSTEM_V
+        || w(f.sig.rn) > GP_RESULTS
+        || f.sig.pn != f.nparams(entry)
+        || (target != BareTarget::Rv64Linux && f.sig.pn > INTEGER_ARGUMENTS)
+    {
+        failure.detail.extend(in "integer encoder: unsupported signature".as_bytes());
+        return Option::None;
+    }
+    let outgoing = if target == BareTarget::Rv64Linux {
+        outgoing_bytes(in f)
+    } else {
+        0
+    };
+    let mut e = Emitter {
+        rv: target != BareTarget::Arm64,
+        linux: target == BareTarget::Rv64Linux,
+        body: BareCode {
+            bytes: ChunkSeq::new[u8](),
+            relocations: ChunkSeq::new[u64](),
+            traps: ChunkSeq::new[u64]()
+        },
+        labels: ChunkSeq::new[u64](),
+        jumps: ChunkSeq::new[Jump](),
+        slots: ChunkSeq::new[u64](),
+        outgoing: outgoing,
+        scratch: wrapping_add(outgoing, wrapping_mul(WORD, f.nvalues())),
+        frame: 0
+    };
+    e.labels.resize(f.nblocks(), NO_ADDRESS);
+    let mut params = 0;
+    for b in 0..f.nblocks() {
+        let n = f.nparams(n32(b));
+        if n > params {
+            params = n;
+        }
+    }
+    let mut next = wrapping_add(e.scratch, home(params));
+    for slot in f.slots.as_slice() {
+        if slot.align_shift > MAX_SLOT_SHIFT {
+            failure.detail.extend(in "integer encoder: over-aligned stack slot".as_bytes());
+            return Option::None;
+        }
+        next = aligned(next, wrapping_shl_u64(1, slot.align_shift));
+        e.slots.push(next);
+        next = wrapping_add(next, w(slot.size));
+    }
+    e.frame = aligned(wrapping_add(next, SAVED_REGISTERS), STACK_ALIGNMENT);
+    if e.frame > (if e.linux { RV_FRAME_LIMIT } else { MAX_FRAME }) {
+        failure.detail.extend(in "integer encoder: frame exceeds addressable range".as_bytes());
+        return Option::None;
+    }
+    e.prologue();
+    for k in 0..w(f.sig.pn) {
+        let ty = f.param_abi(n32(k)).ty;
+        if !e.integer(ty) {
+            failure.detail.extend(in "integer encoder: unsupported argument type".as_bytes());
+            return Option::None;
+        }
+        let mut reg = n32(k);
+        if reg >= INTEGER_ARGUMENTS {
+            // s0/fp is the caller's sp for both small and large frames.
+            // All incoming register arguments have already been saved.
+            let offset = home(wrapping_sub(reg, INTEGER_ARGUMENTS));
+            let base = e.stack_base(RV_FP, offset);
+            e.push(rv_i(Rv::Ld, RV_A0, base, n32(offset)));
+            reg = FIRST;
+        }
+        e.extend(reg, ty, false);
+        e.store(reg, e.value_home(f.param(entry, n32(k))));
+    }
+    let mut block = entry;
+    while block != NONE {
+        e.labels[? w(block)] = e.body.bytes.len();
+        let mut i = f.first_inst(block);
+        while i != NONE {
+            if !e.instruction(in f, i) {
+                failure.instruction = i;
+                return Option::None;
+            }
+            i = f.next_inst(i);
+        }
+        let end = f.inst(f.last_inst(block)).cat;
+        if end != Cat::Brif
+            && end != Cat::Jump
+            && end != Cat::BrTable
+            && end != Cat::Return
+            && end != Cat::Trap
+        {
+            failure.detail.extend(in "integer encoder: unsupported terminator".as_bytes());
+            return Option::None;
+        }
+        block = f.next_block(block);
+    }
+    for n in 0..e.jumps.len() {
+        let j = match e.jumps.try_get(n) {
+            Option::Some(x) => x,
+            Option::None => return Option::None,
+        };
+        let target_at = e.labels.try_get(w(j.block)).unwrap_or(NO_ADDRESS);
+        if !e.patch(j.at, target_at) {
+            failure.detail.extend(in "integer encoder: branch target out of range".as_bytes());
+            return Option::None;
+        }
+    }
+    Option::Some(e.body)
+}
+
+test {
+    use self::builder::{Builder, new_builder};
+    use self::func::{SigData};
+
+    fn unary_builder(ty: u32) -> Builder {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: ty, ext: Ext::Unextended });
+        abi.push(AbiParam { ty: ty, ext: Ext::Unextended });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 1 };
+        new_builder(sig, in abi.as_slice())
+    }
+
+    fn emitted(sink builder: Builder, result: u32, target: u32) -> ChunkSeq[u8] {
+        let mut b = builder;
+        let mut results = ChunkSeq::new[u32]();
+        results.push(result);
+        b.return_(in results.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return ChunkSeq::new[u8]();
+        }
+        let f = b.into_func();
+        let mut failure = Failure { instruction: NONE, detail: ChunkSeq::new[u8]() };
+        match bare_code(in f, target, inout failure) {
+            Option::Some(code) => code.bytes,
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn same_code(in left: ChunkSeq[u8], in right: ChunkSeq[u8]) -> bool {
+        if left.len() == 0 || left.len() != right.len() {
+            return false;
+        }
+        for k in 0..left.len() {
+            if left.try_get(k) != right.try_get(k) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn unsigned_division(ty: u32, divisor: u64) -> ChunkSeq[u8] {
+        let mut b = unary_builder(ty);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let value = b.block_param(entry, FIRST);
+        let quotient = b.binary_imm(BinImm::UdivImm, value, divisor);
+        emitted(sink b, quotient, BareTarget::Rv64Linux)
+    }
+
+    fn narrow_division(ty: u32, max: u64) -> bool {
+        // All ones must divide as the unsigned lane maximum. An immediate
+        // with only a bit above the lane must take the zero-divisor trap.
+        let negative = unsigned_division(ty, wrapping_sub(0, 1));
+        let maximum = unsigned_division(ty, max);
+        let overflowed = unsigned_division(ty, wrapping_add(max, 1));
+        let zero = unsigned_division(ty, 0);
+        same_code(in negative, in maximum)
+            && same_code(in overflowed, in zero)
+            && !same_code(in maximum, in zero)
+    }
+
+    fn test_rv64_linux_masks_unsigned_divisors_before_the_zero_check() -> bool {
+        narrow_division(TY_I8, 0xff)
+            && narrow_division(TY_I16, 0xffff)
+            && narrow_division(TY_I32, 0xffffffff)
+    }
+
+    fn increment_word(target: u32, displacement: u64) -> ChunkSeq[u8] {
+        let mut b = unary_builder(TY_I64);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let base = b.block_param(entry, FIRST);
+        let old = b.load(Load::Uload32, TY_I64, MemFlag::Notrap, base, displacement);
+        let next = b.binary_imm(BinImm::IaddImm, old, 1);
+        b.store(Store::Istore32, MemFlag::Notrap, next, base, displacement);
+        emitted(sink b, old, target)
+    }
+
+    fn signed_offsets(target: u32) -> bool {
+        let low = increment_word(target, 0xfffffffc);
+        let extended = increment_word(target, 0xfffffffffffffffc);
+        let positive = increment_word(target, 4);
+        let minimum = increment_word(target, 0x80000000);
+        let signed_minimum = increment_word(target, 0xffffffff80000000);
+        same_code(in low, in extended)
+            && same_code(in minimum, in signed_minimum)
+            && !same_code(in low, in positive)
+    }
+
+    fn test_integer_load_store_use_signed_offset32() -> bool {
+        signed_offsets(BareTarget::Rv64Linux)
+            && signed_offsets(BareTarget::Rv64)
+            && signed_offsets(BareTarget::Arm64)
+    }
+}

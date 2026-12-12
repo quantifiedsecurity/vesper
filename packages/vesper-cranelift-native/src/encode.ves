@@ -1,16 +1,31 @@
 use @vesper/native-backend::{
-    aarch64_relocatable_block, x86_64_relocatable_block, x86_64_windows_function
+    aarch64_darwin_function, aarch64_darwin_relocatable_block, aarch64_relocatable_block,
+    aarch64_system_v_function, x86_64_relocatable_block, x86_64_system_v_function,
+    x86_64_windows_function
 };
+use @vesper/native-backend::dwarf::{frame_size};
 use self::func::{Func};
-use self::machine::{CC_WINDOWS, Decls, Target};
+use self::machine::{CC_APPLE_AARCH64, CC_WINDOWS, Decls, Target};
 use self::machine_cfg::{hosted_program};
 
-fn encode_words(in words: Slice[u64], aarch64: bool, windows: bool) -> ChunkSeq[u8] {
+fn encode_words(in words: Slice[u64], aarch64: bool, convention: u32, cfi: bool) -> ChunkSeq[u8] {
     if aarch64 {
+        if convention == CC_APPLE_AARCH64 {
+            if cfi {
+                return aarch64_darwin_function(in words);
+            }
+            return aarch64_darwin_relocatable_block(in words);
+        }
+        if cfi {
+            return aarch64_system_v_function(in words);
+        }
         return aarch64_relocatable_block(in words);
     }
-    if windows {
+    if convention == CC_WINDOWS {
         return x86_64_windows_function(in words);
+    }
+    if cfi {
+        return x86_64_system_v_function(in words);
     }
     x86_64_relocatable_block(in words)
 }
@@ -19,6 +34,30 @@ fn encode_words(in words: Slice[u64], aarch64: bool, windows: bool) -> ChunkSeq[
 // means the machine lowering or byte encoder declined. The linear fallback
 // represents the same function with fewer frame homes.
 pub fn encode_hosted(in function: Func, target: Target, in declarations: Decls) -> ChunkSeq[u8] {
+    encode_packet(in function, target, in declarations, false)
+}
+
+// The code and unwind program are each prefixed by their length in bytes
+// (u64 little endian), followed by the same relocations as encode_hosted.
+// The program is DWARF call-frame instructions, or UNWIND_INFO on Windows.
+pub fn encode_with_unwind(
+    in function: Func,
+    target: Target,
+    in declarations: Decls
+) -> ChunkSeq[u8] {
+    encode_packet(in function, target, in declarations, true)
+}
+
+pub fn system_v_frame_size(in program: Slice[u8], aarch64: bool) -> Option[u64] {
+    frame_size(in program, aarch64)
+}
+
+fn encode_packet(
+    in function: Func,
+    target: Target,
+    in declarations: Decls,
+    cfi: bool
+) -> ChunkSeq[u8] {
     if target.aarch64 == target.x86 {
         return ChunkSeq::new[u8]();
     }
@@ -26,10 +65,10 @@ pub fn encode_hosted(in function: Func, target: Target, in declarations: Decls) 
     if !program.ok {
         return ChunkSeq::new[u8]();
     }
-    let windows = function.sig.cc == CC_WINDOWS;
-    let packet = encode_words(in program.words.as_slice(), target.aarch64, windows);
+    let convention = function.sig.cc;
+    let packet = encode_words(in program.words.as_slice(), target.aarch64, convention, cfi);
     if packet.len() == 0 && program.has_fallback {
-        return encode_words(in program.fallback.as_slice(), target.aarch64, windows);
+        return encode_words(in program.fallback.as_slice(), target.aarch64, convention, cfi);
     }
     packet
 }
@@ -37,7 +76,7 @@ pub fn encode_hosted(in function: Func, target: Target, in declarations: Decls) 
 test {
     use self::builder::{new_builder};
     use self::func::{AbiParam, SigData};
-    use self::machine::{CC_APPLE_AARCH64, CC_SYSTEM_V};
+    use self::machine::{CC_SYSTEM_V};
     use self::machine_cfg::{TARGET_AARCH64, TARGET_X86, target_flags};
     use self::types::{TY_I64};
 

@@ -1,0 +1,86 @@
+test {
+    use @vesper/cranelift-native::builder::{new_builder};
+    use @vesper/cranelift-native::clif_codes::{BIN_IADD, IMM_IADD, LD_LOAD, ST_ISTORE8, ST_STORE};
+    use @vesper/cranelift-native::func::{AbiParam, SigData};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V};
+    use @vesper/cranelift-native::types::{TY_I64};
+    use self::mmio::{check_function};
+
+    fn test_mmio_follows_block_params_and_truncates_writes() -> bool {
+        // W1C, read-only, and read-to-clear registers.
+        let reg_rows: [u64; 9] = [8, 0, 1, 8, 1, 1, 8, 2, 1];
+        let field_rows: [u64; 9] = [0, 8, 3, 0, 8, 1, 0, 8, 4];
+        let device: [u64; 3] = [0x1000, 0x1004, 0x1008];
+        let mut regs = ChunkSeq::new[u64]();
+        let mut fields = ChunkSeq::new[u64]();
+        let mut addresses = ChunkSeq::new[u64]();
+        let mut consumers = ChunkSeq::new[bool]();
+        for word in reg_rows {
+            regs.push(word);
+        }
+        for word in field_rows {
+            fields.push(word);
+        }
+        for addr in device {
+            addresses.push(addr);
+            consumers.push(addr == 0x1008);
+        }
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 0 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        let entry = b.create_block();
+        let dynamic = b.append_block_param(entry, TY_I64);
+        let exit = b.create_block();
+        let phi = b.append_block_param(exit, TY_I64);
+        b.switch_to_block(entry);
+        let base = b.iconst(TY_I64, 0x1000);
+        let plus = b.binary_imm(IMM_IADD, base, 4);
+        let loaded = b.load(LD_LOAD, TY_I64, 0, plus, 0xfffffffc);
+        let mut args = ChunkSeq::new[u32]();
+        args.push(loaded);
+        b.jump(exit, in args.as_slice());
+        b.switch_to_block(exit);
+        let value = b.binary(BIN_IADD, phi, dynamic);
+        b.store(ST_STORE, 0, value, base, 0);
+        b.store(ST_STORE, 0, value, plus, 0);
+        b.store(ST_ISTORE8, 0, plus, base, 0);
+        let _ = b.load(LD_LOAD, TY_I64, 0, base, 8);
+        let _ = b.load(LD_LOAD, TY_I64, 0, dynamic, 0);
+        let _ = b.load(LD_LOAD, TY_I64, 0, base, 12);
+        let max = b.iconst(TY_I64, 0x7fffffffffffffff);
+        let _ = b.load(LD_LOAD, TY_I64, 0, max, 1);
+        let empty = ChunkSeq::new[u32]();
+        b.return_(in empty.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let result = check_function(
+            in f,
+            in regs.as_slice(),
+            in fields.as_slice(),
+            in addresses.as_slice(),
+            in consumers.as_slice()
+        );
+        match result {
+            Option::None => false,
+            Option::Some(report) => {
+                // RMW of W1C through the block parameter, dynamic write
+                // to RO and unmodelled address. No range error for istore8.
+                let expected: [u64; 12] = [5, 1, 0, 0, 6, 3, 1, 0, 10, 0, 0, 0];
+                let mut k: u64 = 0;
+                for word in expected {
+                    if report.findings.try_get(k) != Option::Some(word) {
+                        return false;
+                    }
+                    k = wrapping_add(k, 1);
+                }
+                report.findings.len() == k
+                    && report.mmio_accesses == 5
+                    && report.non_constant_accesses == 2
+            }
+        }
+    }
+}

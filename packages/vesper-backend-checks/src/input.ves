@@ -350,6 +350,9 @@ pub struct Cx {
     fns: ChunkSeq[u64],
     vals: ChunkSeq[u64],
     blocks: ChunkSeq[u64],
+    // Original SH7 block numbers in layout order, used for Silicon
+    // diagnostics. The encoded Rust differential has no such map.
+    original_blocks: ChunkSeq[u64],
     insts: ChunkSeq[u64],
     code: ChunkSeq[u64],
     report: Report,
@@ -638,17 +641,17 @@ fn read_fn(inout ctx: Cx, inout reader: Reader, in bytes: Slice[u8]) {
     st(inout ctx.fns, wrapping_add(base, F_ENTS), entity_map);
 }
 
-pub fn read_input(in bytes: Slice[u8]) -> Cx {
-    let mut reader = Reader { pos: 0 };
-    let mut names = names_new();
-    read_strings(inout reader, in bytes, inout names);
-    let word_count = reader.word(in bytes);
-    let mode = reader.word(in bytes);
-    let requested = reader.word(in bytes);
-    let file = reader.word(in bytes);
-    let source = reader.word(in bytes);
-    let canonical_nan = reader.word(in bytes) == 1;
-    let mut ctx = Cx {
+// A build can add functions as they are emitted. Share the same tables
+// and decoder with the encoded whole-program differential input.
+pub fn new_context(
+    sink names: Names,
+    mode: u64,
+    requested: u64,
+    file: u64,
+    source: u64,
+    canonical_nan: bool
+) -> Cx {
+    Cx {
         names: names,
         mode: mode,
         requested: requested,
@@ -670,6 +673,7 @@ pub fn read_input(in bytes: Slice[u8]) -> Cx {
         fns: ChunkSeq::new[u64](),
         vals: ChunkSeq::new[u64](),
         blocks: ChunkSeq::new[u64](),
+        original_blocks: ChunkSeq::new[u64](),
         insts: ChunkSeq::new[u64](),
         code: ChunkSeq::new[u64](),
         report: report_new(),
@@ -681,7 +685,40 @@ pub fn read_input(in bytes: Slice[u8]) -> Cx {
         by_key: ChunkSeq::new[u64](),
         derived_notes: ChunkSeq::new[u64](),
         raw_findings: ChunkSeq::new[u64](),
-    };
+    }
+}
+
+// An internally generated read_fn record, including its CLIF section.
+// Refuse a length mismatch rather than interpreting the next record as
+// part of this one.
+pub fn append_function(inout ctx: Cx, in words: Slice[u64]) -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(wrapping_mul(words.len(), WORD_BYTES), 0);
+    let mut at: u64 = 0;
+    for word in words {
+        bytes.try_write_u64_le(at, word);
+        at = wrapping_add(at, WORD_BYTES);
+    }
+    let mut reader = Reader { pos: 0 };
+    read_fn(inout ctx, inout reader, in bytes.as_slice());
+    if reader.pos != bytes.len() {
+        return false;
+    }
+    ctx.fn_count = wrapping_add(ctx.fn_count, 1);
+    true
+}
+
+pub fn read_input(in bytes: Slice[u8]) -> Cx {
+    let mut reader = Reader { pos: 0 };
+    let mut names = names_new();
+    read_strings(inout reader, in bytes, inout names);
+    let word_count = reader.word(in bytes);
+    let mode = reader.word(in bytes);
+    let requested = reader.word(in bytes);
+    let file = reader.word(in bytes);
+    let source = reader.word(in bytes);
+    let canonical_nan = reader.word(in bytes) == 1;
+    let mut ctx = new_context(sink names, mode, requested, file, source, canonical_nan);
     let world_fn_count = reader.word(in bytes);
     for i in 0..world_fn_count {
         let name = reader.word(in bytes);

@@ -1,0 +1,97 @@
+test {
+    use @vesper/backend-checks::input::{
+        F_COMPILE, F_FRAME_SIZE, SRW, SR_HAS_WORST, SR_WITHIN, SR_WORST, V_DF, V_STACK, fw
+    };
+    use @vesper/backend-checks::verify::{run};
+    use @vesper/cranelift-native::builder::{new_builder};
+    use @vesper/cranelift-native::func::{AbiParam, Func, SigData, w};
+    use @vesper/cranelift-native::machine::{CC_APPLE_AARCH64, CC_SYSTEM_V, CC_WINDOWS, Decls};
+    use @vesper/cranelift-native::machine_cfg::{TARGET_AARCH64, TARGET_X86, target_flags};
+    use @vesper/cranelift-native::types::{TY_I64};
+    use self::build::{Emitted, begin, emit, world_function};
+    use self::machine::{CODE_COMPILED};
+
+    const RETURN_ADDRESS_BYTES: u64 = 8;
+    const SLOT_BYTES: u32 = 32;
+    const SLOT_ALIGNMENT_LOG2: u32 = 3;
+
+    // The verifier reads the prologue independently of the unwind
+    // program. At the exact unwind size plus return address the root
+    // must fit. A budget one byte smaller must fail.
+    fn tight_budget(in f: Func, bits: u64, shortfall: u64, within: u64) -> bool {
+        let target = target_flags(bits);
+        let mut ctx = begin(target, "fixture.ves", "", V_STACK | V_DF, false);
+        let key = w(ctx.names.intern(in "leaf".as_bytes()));
+        let params = ChunkSeq::new[u64]();
+        world_function(inout ctx, key, 0, 0, 0, 0, false, false, in params.as_slice());
+        let meta = Emitted {
+            key: key,
+            source: key,
+            symbol: key,
+            id: 0,
+            optimized: false,
+            inlined: ChunkSeq::new[u64](),
+            callees: ChunkSeq::new[u64](),
+            bound: ChunkSeq::new[u64](),
+            instance_error: Option::None,
+            sret: 0,
+            sret_message: 0,
+            params: params
+        };
+        let decls = Decls { present: true, functions: 1, data_local: ChunkSeq::new[u8]() };
+        if !emit(inout ctx, in meta, in f, target, in decls)
+            || fw(in ctx, 0, F_COMPILE) != CODE_COMPILED
+        {
+            return false;
+        }
+        let pushed = if target.x86 { RETURN_ADDRESS_BYTES } else { 0 };
+        let expected = wrapping_add(fw(in ctx, 0, F_FRAME_SIZE), pushed);
+        if expected == 0 {
+            return false;
+        }
+        ctx.policy.stack_roots.push(key);
+        ctx.policy.stack_roots.push(wrapping_sub(expected, shortfall));
+        run(inout ctx);
+        !ctx.failed
+            && ctx.report.functions == 1
+            && ctx.report.has_stack
+            && ctx.report.sr.len() == SRW
+            && ctx.report.sr.try_get(SR_HAS_WORST) == Option::Some(1)
+            && ctx.report.sr.try_get(SR_WORST) == Option::Some(expected)
+            && ctx.report.sr.try_get(SR_WITHIN) == Option::Some(within)
+            && (ctx.report.findings.len() == 0) == (within == 1)
+    }
+
+    fn tight_frame(bits: u64, cc: u32, include_slot: bool) -> bool {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        let sig = SigData { cc: cc, p0: 0, pn: 0, r0: 0, rn: 1 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let mut values = ChunkSeq::new[u32]();
+        let value = b.iconst(TY_I64, 42);
+        if include_slot {
+            let slot = b.stack_slot(SLOT_BYTES, SLOT_ALIGNMENT_LOG2);
+            b.stack_store(value, slot, 0);
+            values.push(b.stack_load(TY_I64, slot, 0));
+        } else {
+            values.push(value);
+        }
+        b.return_(in values.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        tight_budget(in f, bits, 0, 1) && tight_budget(in f, bits, 1, 0)
+    }
+
+    fn test_sh7_tight_stack_and_detfloat() -> bool {
+        tight_frame(TARGET_X86, CC_SYSTEM_V, false)
+            && tight_frame(TARGET_X86, CC_SYSTEM_V, true)
+            && tight_frame(TARGET_X86, CC_WINDOWS, true)
+            && tight_frame(TARGET_AARCH64, CC_SYSTEM_V, true)
+            && tight_frame(TARGET_AARCH64, CC_APPLE_AARCH64, true)
+    }
+}

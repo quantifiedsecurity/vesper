@@ -1,0 +1,87 @@
+use @vesper/backend-checks::input::{BYTE_BITS};
+
+// The Win64 encoder writes SAVE_NONVOL and SAVE_XMM128 entries in reverse
+// order, followed by one ALLOC_SMALL or scaled ALLOC_LARGE entry. A
+// frameless leaf has no UNWIND_INFO. Decline unknown formats.
+const UNWIND_VERSION: u8 = 1;
+const UNWIND_HEADER: u64 = 4;
+const COUNT_AT: u64 = 2;
+const CODE_BYTES: u64 = 2;
+const CODE_OP: u64 = 1;
+const OP_MASK: u8 = 15;
+const INFO_SHIFT: u32 = 4;
+const ALLOC_LARGE: u8 = 1;
+const ALLOC_SMALL: u8 = 2;
+const SAVE_NONVOL: u8 = 4;
+const SAVE_XMM128: u8 = 8;
+const TWO_CODES: u64 = 2;
+const FRAME_SLOT: u64 = 8;
+
+pub fn windows_frame_size(in info: Slice[u8]) -> Option[u64] {
+    if info.len() == 0 {
+        return Option::Some(0);
+    }
+    if info.try_get(0) != Option::Some(UNWIND_VERSION) {
+        return Option::None;
+    }
+    let count = widen_u64(info.try_get(COUNT_AT).unwrap_or(0));
+    let padded = wrapping_add(count, count % TWO_CODES);
+    if wrapping_add(UNWIND_HEADER, wrapping_mul(padded, CODE_BYTES)) != info.len() {
+        return Option::None;
+    }
+    let mut index: u64 = 0;
+    loop {
+        if index >= count {
+            return Option::None;
+        }
+        let at = wrapping_add(UNWIND_HEADER, wrapping_mul(index, CODE_BYTES));
+        let opcode = info.try_get(wrapping_add(at, CODE_OP)).unwrap_or(0);
+        let kind = opcode & OP_MASK;
+        let left = wrapping_sub(count, index);
+        if kind == ALLOC_SMALL && left == 1 {
+            let slots = wrapping_add(wrapping_shr_u64(widen_u64(opcode), INFO_SHIFT), 1);
+            return Option::Some(wrapping_mul(slots, FRAME_SLOT));
+        }
+        if opcode == ALLOC_LARGE && left == TWO_CODES {
+            let lo = wrapping_add(at, CODE_BYTES);
+            let slots = widen_u64(info.try_get(lo).unwrap_or(0))
+                | (widen_u64(info.try_get(wrapping_add(lo, 1)).unwrap_or(0)) << BYTE_BITS);
+            if slots == 0 {
+                return Option::None;
+            }
+            return Option::Some(wrapping_mul(slots, FRAME_SLOT));
+        }
+        if kind != SAVE_NONVOL && kind != SAVE_XMM128 {
+            return Option::None;
+        }
+        index = wrapping_add(index, TWO_CODES);
+    }
+}
+
+test {
+    fn test_windows_unwind_frame_sizes() -> bool {
+        // One save and ALLOC_SMALL 40. ALLOC_LARGE 320. A truncated save.
+        let small: [u8; 12] = [1, 10, 3, 0, 10, 0x34, 2, 0, 4, 0x42, 0, 0];
+        let large: [u8; 8] = [1, 7, 2, 0, 7, 1, 40, 0];
+        let short: [u8; 8] = [1, 7, 3, 0, 7, 4, 40, 0];
+        let mut info = ChunkSeq::new[u8]();
+        for byte in small {
+            info.push(byte);
+        }
+        if windows_frame_size(in info.as_slice()) != Option::Some(40) {
+            return false;
+        }
+        info.clear();
+        for byte in large {
+            info.push(byte);
+        }
+        if windows_frame_size(in info.as_slice()) != Option::Some(320) {
+            return false;
+        }
+        info.clear();
+        for byte in short {
+            info.push(byte);
+        }
+        windows_frame_size(in info.as_slice()) == Option::None
+    }
+}

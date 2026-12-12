@@ -1,0 +1,271 @@
+// Operand counts and type constraints of SH7's non-call instructions.
+use @vesper/cranelift-native::builder::{bits_of};
+use @vesper/cranelift-native::codes::{
+    Bin, BinImm, Cv, FloatCc, IntCc, Load, Overflow, Store, Ternary, Un
+};
+use @vesper/cranelift-native::func::{Cat, Func};
+use @vesper/cranelift-native::types::{
+    TY_F32, TY_F64, TY_I8, TY_I32, TY_I64, double, half, is_float_lane, is_int_lane, is_vector,
+    lane, lanes_log2, truthy, vector
+};
+
+const PAIR: u32 = 2;
+const TRIPLE: u32 = 3;
+const F32X4_LOG2: u32 = 2;
+const F64X2_LOG2: u32 = 1;
+// CLIF's largest fixed-length vector has 256 lanes.
+const MAX_LANES_LOG2: u32 = 8;
+
+fn pointer(ty: u32) -> bool {
+    ty == TY_I32 || ty == TY_I64
+}
+
+fn binary(op: u32, x: u32, y: u32, result: u32) -> bool {
+    if op < Bin::Iadd || op > Bin::SsubSat || result != x {
+        return false;
+    }
+    if op >= Bin::Ishl && op <= Bin::Rotr {
+        return is_int_lane(lane(x)) && is_int_lane(y);
+    }
+    if op == Bin::Swizzle {
+        return is_vector(x) && is_vector(y) && lane(x) == TY_I8 && x == y;
+    }
+    if x != y {
+        return false;
+    }
+    if op >= Bin::Fadd && op <= Bin::Fcopysign {
+        return is_float_lane(lane(x));
+    }
+    if op >= Bin::Band && op <= Bin::BxorNot {
+        return true;
+    }
+    is_int_lane(lane(x))
+}
+
+// The builder supplies a result type even for ill-typed operands. Check
+// the instruction's type variable independently of that chosen type.
+fn unary(op: u32, x: u32, result: u32) -> bool {
+    let integer = is_int_lane(lane(x));
+    let floating = is_float_lane(lane(x));
+    if (!integer && !floating) || lanes_log2(x) > MAX_LANES_LOG2 {
+        return false;
+    }
+    if op == Un::VanyTrue || op == Un::VallTrue {
+        return is_vector(x) && result == TY_I8;
+    }
+    if op == Un::FvpromoteLow {
+        return x == vector(TY_F32, F32X4_LOG2) && result == vector(TY_F64, F64X2_LOG2);
+    }
+    if op == Un::Fvdemote {
+        return x == vector(TY_F64, F64X2_LOG2) && result == vector(TY_F32, F32X4_LOG2);
+    }
+    if result != x {
+        return false;
+    }
+    if op == Un::Bnot {
+        // Bitwise complement operates on any bit pattern, including floats.
+        return true;
+    }
+    if op == Un::Ineg || op == Un::Iabs || op == Un::Popcnt {
+        return integer;
+    }
+    if op == Un::Clz || op == Un::Ctz || op == Un::Cls || op == Un::Bitrev {
+        return is_int_lane(x);
+    }
+    if op == Un::Bswap {
+        return is_int_lane(x) && x != TY_I8;
+    }
+    op >= Un::Fneg && op <= Un::Nearest && floating
+}
+
+fn convert(op: u32, x: u32, result: u32) -> bool {
+    if op == Cv::Bitcast || op == Cv::BitcastLe {
+        return bits_of(x) == bits_of(result);
+    }
+    if op == Cv::Splat {
+        return x == lane(result) && is_vector(result);
+    }
+    if op == Cv::VhighBits {
+        return is_vector(x) && is_int_lane(result);
+    }
+    if lanes_log2(x) != lanes_log2(result) {
+        return false;
+    }
+    if op == Cv::Uextend || op == Cv::Sextend || op == Cv::Ireduce {
+        if !is_int_lane(lane(x)) || !is_int_lane(lane(result)) {
+            return false;
+        }
+        return if op == Cv::Ireduce {
+            bits_of(x) > bits_of(result)
+        } else {
+            bits_of(x) < bits_of(result)
+        };
+    }
+    if op == Cv::Fpromote || op == Cv::Fdemote {
+        return if op == Cv::Fpromote {
+            lane(x) == TY_F32 && lane(result) == TY_F64
+        } else {
+            lane(x) == TY_F64 && lane(result) == TY_F32
+        };
+    }
+    if op >= Cv::FcvtToUint && op <= Cv::FcvtToSintSat {
+        return is_float_lane(lane(x)) && is_int_lane(lane(result));
+    }
+    (op == Cv::FcvtFromUint || op == Cv::FcvtFromSint)
+        && is_int_lane(lane(x))
+        && is_float_lane(lane(result))
+}
+
+fn args(cat: u32) -> u32 {
+    if cat == Cat::Ternary || cat == Cat::AtomicCas {
+        TRIPLE
+    } else if cat == Cat::Binary
+        || cat == Cat::Overflow
+        || cat == Cat::Icmp
+        || cat == Cat::Fcmp
+        || cat == Cat::Store
+        || cat == Cat::Insertlane
+        || cat == Cat::Shuffle
+        || cat == Cat::AtomicRmw
+        || cat == Cat::AtomicStore
+        || cat == Cat::Iconcat
+    {
+        PAIR
+    } else if cat == Cat::BinaryImm
+        || cat == Cat::Unary
+        || cat == Cat::Convert
+        || cat == Cat::IcmpImm
+        || cat == Cat::Load
+        || cat == Cat::StackStore
+        || cat == Cat::Extractlane
+        || cat == Cat::AtomicLoad
+        || cat == Cat::Isplit
+        || cat == Cat::Brif
+        || cat == Cat::BrTable
+        || cat == Cat::Trapz
+        || cat == Cat::Trapnz
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn results(cat: u32) -> u32 {
+    if cat == Cat::Isplit || cat == Cat::Overflow {
+        PAIR
+    } else if cat == Cat::Store
+        || cat == Cat::StackStore
+        || cat == Cat::AtomicStore
+        || cat == Cat::Jump
+        || cat == Cat::Brif
+        || cat == Cat::BrTable
+        || cat == Cat::Trap
+        || cat == Cat::Trapz
+        || cat == Cat::Trapnz
+    {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn valid_operands(in f: Func, i: u32) -> bool {
+    let row = f.inst(i);
+    let cat = row.cat;
+    if cat < Cat::Iconst || cat > Cat::Trapnz || row.an != args(cat) || row.rn != results(cat) {
+        return false;
+    }
+    let x = f.value_type(f.arg(i, 0));
+    let y = f.value_type(f.arg(i, 1));
+    let result = f.value_type(f.result(i, 0));
+    if cat == Cat::Brif || cat == Cat::Trapz || cat == Cat::Trapnz {
+        return is_int_lane(x);
+    }
+    if cat == Cat::BrTable {
+        return x == TY_I32;
+    }
+    if cat == Cat::Binary {
+        return binary(row.op, x, y, result);
+    }
+    if cat == Cat::Unary {
+        return row.ty == result && unary(row.op, x, result);
+    }
+    if cat == Cat::BinaryImm {
+        return result == x
+            && ((row.op >= BinImm::IaddImm && row.op <= BinImm::IrsubImm)
+                || (row.op >= BinImm::BandImm && row.op <= BinImm::BxorImm)
+                || (row.op >= BinImm::IshlImm && row.op <= BinImm::RotrImm));
+    }
+    if cat == Cat::Convert {
+        return row.ty == result && convert(row.op, x, result);
+    }
+    if cat == Cat::Iconst {
+        return is_int_lane(result) && result == row.ty;
+    }
+    if cat == Cat::Overflow {
+        return row.op >= Overflow::UaddOverflow
+            && row.op <= Overflow::SmulOverflow
+            && is_int_lane(x)
+            && x == y
+            && x == result
+            && f.value_type(f.result(i, 1)) == TY_I8;
+    }
+    if cat == Cat::Icmp || cat == Cat::Fcmp || cat == Cat::IcmpImm {
+        let allowed = if cat == Cat::Fcmp {
+            row.flags <= FloatCc::Uge && is_float_lane(lane(x))
+        } else {
+            row.flags <= IntCc::Ule && is_int_lane(lane(x))
+        };
+        return allowed && (cat == Cat::IcmpImm || x == y) && result == truthy(x);
+    }
+    if cat == Cat::Isplit {
+        return result == half(x) && result == f.value_type(f.result(i, 1));
+    }
+    if cat == Cat::Iconcat {
+        return x == y && result == double(x);
+    }
+    if cat == Cat::Ternary {
+        let select = row.op == Ternary::Select || row.op == Ternary::SelectSpectreGuard;
+        let ok = if select {
+            is_int_lane(x)
+        } else {
+            x == y
+                && (row.op == Ternary::Bitselect
+                    || (row.op == Ternary::Fma && is_float_lane(lane(x))))
+        };
+        return ok && y == f.value_type(f.arg(i, PAIR)) && result == y;
+    }
+    if cat == Cat::AtomicRmw || cat == Cat::AtomicCas {
+        return pointer(x)
+            && is_int_lane(y)
+            && result == y
+            && (cat != Cat::AtomicCas || y == f.value_type(f.arg(i, PAIR)));
+    }
+    if cat == Cat::Load {
+        return pointer(x) && row.op >= Load::Load && row.op <= Load::Sload32 && result == row.ty;
+    }
+    if cat == Cat::Store {
+        return pointer(y) && row.op >= Store::Store && row.op <= Store::Istore32;
+    }
+    if cat == Cat::AtomicLoad {
+        return pointer(x) && is_int_lane(result) && result == row.ty;
+    }
+    if cat == Cat::AtomicStore {
+        return pointer(y) && is_int_lane(x);
+    }
+    if cat == Cat::Extractlane || cat == Cat::Insertlane {
+        if !is_vector(x) || row.imm >= wrapping_shl_u64(1, lanes_log2(x)) {
+            return false;
+        }
+        return if cat == Cat::Extractlane {
+            lane(x) == result
+        } else {
+            lane(x) == y && result == x
+        };
+    }
+    if cat == Cat::F32const || cat == Cat::F64const {
+        return result == (if cat == Cat::F32const { TY_F32 } else { TY_F64 });
+    }
+    row.rn == 0 || result == row.ty
+}

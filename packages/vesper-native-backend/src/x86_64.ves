@@ -4,6 +4,7 @@ const RCX: u8 = 1;
 pub const RDX: u8 = 2;
 const RBX: u8 = 3;
 pub const RSP: u8 = 4;
+pub const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
 const R8: u8 = 8;
@@ -294,7 +295,8 @@ const U32_MAX_BITS: u64 = 0xffffffff;
 const I32_MIN_BITS: u64 = 0xffffffff80000000;
 const DISP8_MAX: u32 = 0x7f;
 const DISP8_MIN_AS_DISP32: u32 = 0xffffff80;
-const DISP32_MAX: u64 = 0x7fffffff;
+pub const DISP32_MAX: u64 = 0x7fffffff;
+pub const STACK_PROBE_INTERVAL: u64 = 4096;
 const IMM32_BYTES: u64 = 4;
 const IMM64_BYTES: u64 = 8;
 
@@ -353,7 +355,7 @@ pub copy enum AtomicMemory {
     FetchAdd,
     CompareExchange,
     Exchange,
-    Add,
+    AtomicAdd,
     Subtract,
 }
 
@@ -438,7 +440,7 @@ pub copy enum Instruction {
     MultiplyImmediate(u8, u8, u32, u64),
     Fixed(FixedArithmetic, u8, u64),
     PowerDivision(u8, u8, u64, u64, bool, bool, bool),
-    Atomic(AtomicMemory, u8, u8, u64),
+    X86Atomic(AtomicMemory, u8, u8, u64),
     AtomicUpdate(AtomicUpdate, u8, u64),
     Fence,
     ByteSwap(u8, u64),
@@ -447,7 +449,7 @@ pub copy enum Instruction {
     ShiftRegister(u8, u8, u8, u64),
     Load(u8, u8, u32, u64),
     Store(u8, u8, u32, u64),
-    Compare(u8, u8, u8, u8, u64),
+    X86Compare(u8, u8, u8, u8, u64),
     CompareImmediate(u8, u8, u32, u8, u64),
     SetCondition(u8, u8),
     Select(u8, u8, u8, u8, u8),
@@ -457,7 +459,7 @@ pub copy enum Instruction {
     BranchWithFlags(u8),
     BranchCompare(u8, u8, u8, u64),
     BranchCompareImmediate(u8, u32, u8, u64),
-    Jump,
+    X86Jump,
     FrameEnter(u32),
     FrameLeave(u32),
     StackAddress(u8, u32),
@@ -467,7 +469,7 @@ pub copy enum Instruction {
 }
 
 pub copy enum PackedInteger {
-    Add,
+    PackedAdd,
     Subtract,
     SignedSaturatingAdd,
     UnsignedSaturatingAdd,
@@ -479,7 +481,7 @@ pub copy enum PackedInteger {
 pub fn packed_integer_opcode(in op: PackedInteger, width: u64) -> u8 {
     let byte = width == BYTE_BITS;
     match op {
-        PackedInteger::Add => match width {
+        PackedInteger::PackedAdd => match width {
             BYTE_BITS => PADDB,
             WORD_BITS => PADDW,
             DWORD_BITS => PADDD,
@@ -808,6 +810,18 @@ fn adjust_stack(inout r#out: ChunkSeq[u8], extension: u8, size: u32) {
     if size == 0 {
         return;
     }
+    if extension == ALU_SUB_EXTENSION {
+        // Touch each guard page in order before committing the allocation.
+        // RSP still points at the return address throughout these stores,
+        // so faults and asynchronous unwinds use the entry CFA. No argument
+        // register or incoming stack slot is modified.
+        let mut probe = STACK_PROBE_INTERVAL;
+        while probe < widen_u64(size) {
+            let offset = wrapping_u32(wrapping_sub(0, probe));
+            store_memory(inout r#out, RAX, RSP, offset, QWORD_BITS);
+            probe = wrapping_add(probe, STACK_PROBE_INTERVAL);
+        }
+    }
     r#out.push(REX_W);
     if size <= DISP8_MAX {
         r#out.push(ALU_RM64_IMM8);
@@ -982,7 +996,7 @@ fn atomic_memory(
             r#out.push(if byte { CMPXCHG_RM_R8 } else { CMPXCHG_RM_R64 });
         },
         AtomicMemory::Exchange => r#out.push(if byte { XCHG_RM_R8 } else { XCHG_RM_R64 }),
-        AtomicMemory::Add => r#out.push(if byte { ADD_RM_R8 } else { ADD_RM_R64 }),
+        AtomicMemory::AtomicAdd => r#out.push(if byte { ADD_RM_R8 } else { ADD_RM_R64 }),
         AtomicMemory::Subtract => r#out.push(if byte { SUB_RM_R8 } else { SUB_RM_R64 }),
     };
     memory_operand(inout r#out, register, base, 0);
@@ -2610,7 +2624,7 @@ fn float_compare(
 
 pub fn emit(inout r#out: ChunkSeq[u8], in instruction: Instruction) {
     match instruction {
-        Instruction::Atomic(op, register, base, width) =>
+        Instruction::X86Atomic(op, register, base, width) =>
             atomic_memory(inout r#out, in op, register, base, width),
         Instruction::AtomicUpdate(op, base, width) =>
             atomic_update(inout r#out, in op, base, width),
@@ -2879,7 +2893,7 @@ pub fn emit(inout r#out: ChunkSeq[u8], in instruction: Instruction) {
                 store_memory(inout r#out, source, base, displacement, width);
             }
         },
-        Instruction::Compare(destination, left, right, cc, width) => {
+        Instruction::X86Compare(destination, left, right, cc, width) => {
             compare_registers(inout r#out, left, right, width);
             set_condition(inout r#out, destination, cc);
         },
@@ -2927,7 +2941,7 @@ pub fn emit(inout r#out: ChunkSeq[u8], in instruction: Instruction) {
             compare_immediate(inout r#out, left, bits, width);
             conditional_jump(inout r#out, cc);
         },
-        Instruction::Jump => {
+        Instruction::X86Jump => {
             let _ = emit_direct_jump(inout r#out);
         },
         Instruction::FrameEnter(size) => adjust_stack(inout r#out, ALU_SUB_EXTENSION, size),

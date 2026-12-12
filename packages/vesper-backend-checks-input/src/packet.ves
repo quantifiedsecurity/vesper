@@ -1,0 +1,98 @@
+use @vesper/backend-checks::input::{BYTE_BITS, WORD_BYTES};
+use @vesper/check-data::names::{Names};
+use @vesper/cranelift-native::encode::{system_v_frame_size};
+use @vesper/cranelift-native::func::{w};
+use @vesper/cranelift-native::module::{
+    LIBCALL_COUNT, LIBCALL_MEMCPY, LIBCALL_MEMMOVE, LIBCALL_MEMSET, PACKET_ARM64_LIBCALL,
+    PACKET_PLT_LIBCALL, RECORD_WORDS
+};
+use self::machine::{CODE_COMPILED};
+use self::windows_frame::{windows_frame_size};
+
+pub const MEMCPY: Str = "libcall:Memcpy";
+pub const MEMMOVE: Str = "libcall:Memmove";
+pub const MEMSET: Str = "libcall:Memset";
+const RECORD_KIND: u64 = 1;
+const RECORD_TARGET: u64 = 2;
+
+fn write_libcall(mask: u64, id: u64, in text: Str, inout names: Names, inout r#out: ChunkSeq[u64]) {
+    if (mask & wrapping_shl_u64(1, wrapping_u32(id))) != 0 {
+        r#out.push(w(names.intern(in text.as_bytes())));
+    }
+}
+
+// The packet is [length, code bytes, length, unwind bytes] followed by
+// (offset, kind, symbol) relocation triples. Validate before emitting any
+// words so a failed packet cannot shift the following function's rows.
+pub fn packet_section(
+    in packet: Slice[u8],
+    windows: bool,
+    aarch64: bool,
+    inout names: Names,
+    inout r#out: ChunkSeq[u64]
+) -> bool {
+    let length = packet.try_read_u64_le(0).unwrap_or(0);
+    if length == 0 || length > wrapping_sub(packet.len(), WORD_BYTES) {
+        return false;
+    }
+    let end = wrapping_add(WORD_BYTES, length);
+    let unwind = match packet.try_read_u64_le(end) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    let start = wrapping_add(end, WORD_BYTES);
+    if unwind > wrapping_sub(packet.len(), start) {
+        return false;
+    }
+    let records_at = wrapping_add(start, unwind);
+    let stride = RECORD_WORDS * WORD_BYTES;
+    let rest = wrapping_sub(packet.len(), records_at);
+    if rest % stride != 0 || (aarch64 && windows) {
+        return false;
+    }
+    let frame = if windows {
+        windows_frame_size(in packet[start..records_at])
+    } else {
+        system_v_frame_size(in packet[start..records_at], aarch64)
+    };
+    let size = match frame {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    let mut mask: u64 = 0;
+    for i in 0..rest / stride {
+        let at = wrapping_add(records_at, wrapping_mul(i, stride));
+        let kind = packet.try_read_u64_le(wrapping_add(at, RECORD_KIND * WORD_BYTES)).unwrap_or(0);
+        if kind == PACKET_PLT_LIBCALL || kind == PACKET_ARM64_LIBCALL {
+            let id = packet
+                .try_read_u64_le(wrapping_add(at, RECORD_TARGET * WORD_BYTES))
+                .unwrap_or(LIBCALL_COUNT);
+            if id >= LIBCALL_COUNT || (kind == PACKET_ARM64_LIBCALL) != aarch64 {
+                return false;
+            }
+            mask = mask | wrapping_shl_u64(1, wrapping_u32(id));
+        }
+    }
+    r#out.push(CODE_COMPILED);
+    r#out.push(length);
+    let words = wrapping_add(length, wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES;
+    r#out.push(words);
+    for i in 0..words {
+        let at = wrapping_add(WORD_BYTES, wrapping_mul(i, WORD_BYTES));
+        let mut word = packet.try_read_u64_le(at).unwrap_or(0);
+        let available = wrapping_sub(end, at);
+        if available < WORD_BYTES {
+            let bits = wrapping_u32(wrapping_mul(available, BYTE_BITS));
+            word = word & wrapping_sub(wrapping_shl_u64(1, bits), 1);
+        }
+        r#out.push(word);
+    }
+    r#out.push(size);
+    // Rust writes a BTreeSet of strings, so the order is lexical rather
+    // than relocation order or libcall number.
+    r#out.push(widen_u64(count_ones_u64(mask)));
+    write_libcall(mask, LIBCALL_MEMCPY, in MEMCPY, inout names, inout r#out);
+    write_libcall(mask, LIBCALL_MEMMOVE, in MEMMOVE, inout names, inout r#out);
+    write_libcall(mask, LIBCALL_MEMSET, in MEMSET, inout names, inout r#out);
+    true
+}

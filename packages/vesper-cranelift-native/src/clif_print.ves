@@ -1,0 +1,726 @@
+// Diagnostic CLIF for finalized, post-pass functions. The writer shares
+// type-variable selection and immediate widths with the shape encoder.
+// Entity IDs are those in Func, including value aliases and imported names.
+use @vesper/check-data::util::{push_decimal, push_signed};
+use self::builder::{bits_of};
+use self::clif_words::{printed_type, sign_extend_from};
+use self::codes::{Cv, Ext, MemFlag, Trap};
+use self::func::{
+    Bytes, Cat, Func, InstData, LibCall, NAME_NS_SHIFT, NONE, NameKind, SigData, ValKind, n32,
+    u32_at, w
+};
+use self::types::{lane, lanes_log2};
+
+// Index each spelling table by the corresponding enum in codes.ves or
+// func.ves. A dash is a reserved opcode, never a printable placeholder.
+const CATEGORIES: Str = "- iconst f32const f64const - - - - - - icmp icmp_imm fcmp - - stack_addr stack_load stack_store extractlane insertlane vconst shuffle atomic_rmw atomic_load atomic_store atomic_cas isplit iconcat func_addr symbol_value global_value get_stack_pointer call call_indirect return_call jump brif br_table return trap trapz trapnz";
+const BINARY: Str = "- iadd isub imul udiv sdiv urem srem umulhi smulhi band bor bxor band_not bor_not bxor_not ishl ushr sshr rotl rotr umin umax smin smax fadd fsub fmul fdiv fmin fmax fcopysign swizzle iadd_pairwise avg_round uadd_sat sadd_sat usub_sat ssub_sat";
+const BINARY_IMM: Str = "- iadd_imm imul_imm udiv_imm sdiv_imm urem_imm srem_imm irsub_imm - - band_imm bor_imm bxor_imm - - - ishl_imm ushr_imm sshr_imm rotl_imm rotr_imm";
+const UNARY: Str = "- ineg bnot clz ctz popcnt bswap bitrev cls iabs fneg fabs sqrt ceil floor trunc nearest - vany_true vall_true fvpromote_low fvdemote scalar_to_vector swiden_low swiden_high";
+const CONVERSION: Str = "- uextend sextend ireduce bitcast fpromote fdemote fcvt_to_uint fcvt_to_sint fcvt_to_uint_sat fcvt_to_sint_sat fcvt_from_uint fcvt_from_sint splat vhigh_bits bitcast";
+const TERNARY: Str = "- select bitselect fma select_spectre_guard";
+const OVERFLOW: Str = "- uadd_overflow sadd_overflow usub_overflow ssub_overflow umul_overflow smul_overflow";
+const LOAD: Str = "- load uload8 sload8 uload16 sload16 uload32 sload32";
+const STORE: Str = "- store istore8 istore16 istore32";
+const INT_CC: Str = "eq ne slt sge sgt sle ult uge ugt ule";
+const FLOAT_CC: Str = "ord uno eq ne one ueq lt le gt ge ult ule ugt uge";
+const ATOMIC_RMW: Str = "- add sub and nand or xor xchg umin umax smin smax";
+const TYPE_LANES: Str = "- i8 i16 i32 i64 i128 f32 f64";
+const CONVENTIONS: Str = "- system_v windows_fastcall apple_aarch64 tail fast cold";
+const TRAPS: Str = "- stk_ovf int_ovf heap_oob int_divz bad_toint";
+
+const SPACE: u8 = 32;
+const RESERVED: u8 = 45;
+const NEWLINE: u8 = 10;
+const INDENT: u64 = 4;
+const SOURCE_COLUMN: u64 = 32;
+const SOURCE_DIGITS: u64 = 4;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u64 = 15;
+const GROUP_DIGITS: u64 = 4;
+const BYTE_DIGITS: u64 = 2;
+const HEX_THRESHOLD: u64 = 10000;
+const OFFSET_BITS: u64 = 32;
+const F32_EXPONENT: u32 = 8;
+const F32_FRACTION: u32 = 23;
+const F64_EXPONENT: u32 = 11;
+const F64_FRACTION: u32 = 52;
+
+struct Text {
+    bytes: ChunkSeq[u8],
+    valid: bool,
+}
+
+impl Text {
+    fn put(inout self, in text: Str) {
+        self.bytes.extend(in text.as_bytes());
+    }
+
+    fn spaces(inout self, n: u64) {
+        for _ in 0..n {
+            self.bytes.push(SPACE);
+        }
+    }
+
+    fn line(inout self) {
+        self.bytes.push(NEWLINE);
+    }
+
+    fn decimal(inout self, n: u64) {
+        push_decimal(inout self.bytes, n);
+    }
+
+    fn name(inout self, in table: Str, index: u32) {
+        let bytes = table.as_bytes();
+        let mut at = 0;
+        let mut start = 0;
+        for end in 0..wrapping_add(bytes.len(), 1) {
+            if bytes.try_get(end).unwrap_or(SPACE) == SPACE {
+                if at == w(index) {
+                    if start == end || bytes.try_get(start) == Option::Some(RESERVED) {
+                        self.valid = false;
+                        return;
+                    }
+                    self.bytes.extend(in bytes[start..end]);
+                    return;
+                }
+                start = wrapping_add(end, 1);
+                at = wrapping_add(at, 1);
+            }
+        }
+        self.valid = false;
+    }
+
+    fn entity(inout self, in prefix: Str, id: u32) {
+        self.put(in prefix);
+        self.decimal(w(id));
+    }
+
+    fn user(inout self, ns: u32, index: u32) {
+        self.entity(in "u", if ns == NONE { 0 } else { ns });
+        self.entity(in ":", index);
+    }
+
+    fn ty(inout self, ty: u32) {
+        self.name(in TYPE_LANES, lane(ty));
+        let log = lanes_log2(ty);
+        if log != 0 {
+            self.put(in "x");
+            self.decimal(wrapping_shl_u64(1, log));
+        }
+    }
+
+    fn hexadecimal(inout self, bits: u64, minimum: u64, grouped: bool) {
+        let mut digits = minimum;
+        let mut n = bits;
+        let mut count = 0;
+        loop {
+            if n == 0 {
+                break;
+            }
+            count = wrapping_add(count, 1);
+            n = wrapping_shr_u64(n, NIBBLE_BITS);
+        }
+        if count > digits {
+            digits = count;
+        }
+        if grouped {
+            let rest = digits % GROUP_DIGITS;
+            if rest != 0 {
+                digits = wrapping_add(digits, wrapping_sub(GROUP_DIGITS, rest));
+            }
+        }
+        let alphabet = HEX_DIGITS.as_bytes();
+        for i in 0..digits {
+            let left = wrapping_sub(digits, i);
+            if grouped && i != 0 && left % GROUP_DIGITS == 0 {
+                self.put(in "_");
+            }
+            let shift = wrapping_mul(n32(wrapping_sub(left, 1)), NIBBLE_BITS);
+            let digit = wrapping_shr_u64(bits, shift) & NIBBLE_MASK;
+            self.bytes.push(alphabet.try_get(digit).unwrap_or(SPACE));
+        }
+    }
+
+    fn number(inout self, bits: u64) {
+        if wrapping_i64(bits) < wrapping_i64(HEX_THRESHOLD) {
+            push_signed(inout self.bytes, wrapping_i64(bits));
+        } else {
+            self.put(in "0x");
+            self.hexadecimal(bits, GROUP_DIGITS, true);
+        }
+    }
+
+    fn displacement(inout self, offset: u64) {
+        let signed = sign_extend_from(offset, OFFSET_BITS);
+        if wrapping_i64(signed) < 0 {
+            self.put(in "-");
+            self.number(wrapping_sub(0, signed));
+        } else if signed != 0 {
+            self.put(in "+");
+            self.number(signed);
+        }
+    }
+
+    // CLIF uses exact hexadecimal floats and preserves signed zero,
+    // signaling NaNs and payloads. The fraction is left aligned.
+    fn float_bits(inout self, bits: u64, exponent: u32, fraction: u32) {
+        let sign = wrapping_add(exponent, fraction);
+        let negative = (wrapping_shr_u64(bits, sign) & 1) != 0;
+        if negative {
+            self.put(in "-");
+        }
+        let max = wrapping_sub(wrapping_shl_u64(1, exponent), 1);
+        let e = wrapping_shr_u64(bits, fraction) & max;
+        let t = bits & wrapping_sub(wrapping_shl_u64(1, fraction), 1);
+        if e == max {
+            if !negative {
+                self.put(in "+");
+            }
+            if t == 0 {
+                self.put(in "Inf");
+                return;
+            }
+            let quiet = wrapping_shl_u64(1, wrapping_sub(fraction, 1));
+            let payload = t & wrapping_sub(quiet, 1);
+            if (t & quiet) == 0 {
+                self.put(in "s");
+            }
+            self.put(in "NaN");
+            if payload != 0 {
+                self.put(in ":0x");
+                self.hexadecimal(payload, 1, false);
+            }
+            return;
+        }
+        if e == 0 && t == 0 {
+            self.put(in "0.0");
+            return;
+        }
+        let bias = wrapping_shr_u64(max, 1);
+        let digits = wrapping_add(fraction, wrapping_sub(NIBBLE_BITS, 1)) / NIBBLE_BITS;
+        let pad = wrapping_sub(wrapping_mul(digits, NIBBLE_BITS), fraction);
+        if e == 0 {
+            self.put(in "0x0.");
+        } else {
+            self.put(in "0x1.");
+        }
+        self.hexadecimal(wrapping_shl_u64(t, pad), w(digits), false);
+        self.put(in "p");
+        let unbiased = wrapping_sub(if e == 0 { 1 } else { e }, bias);
+        push_signed(inout self.bytes, wrapping_i64(unbiased));
+    }
+
+    fn constant(inout self, row: InstData) {
+        if row.cat == Cat::F32const {
+            self.float_bits(row.imm, F32_EXPONENT, F32_FRACTION);
+        } else if row.cat == Cat::F64const {
+            self.float_bits(row.imm, F64_EXPONENT, F64_FRACTION);
+        } else if row.cat == Cat::Vconst {
+            self.entity(in "const", row.ent);
+        } else {
+            self.number(sign_extend_from(row.imm, bits_of(row.ty)));
+        }
+    }
+
+    fn raw_bytes(inout self, in f: Func, data: Bytes) {
+        self.put(in "0x");
+        let end = wrapping_add(w(data.b0), w(data.bn));
+        for i in 0..w(data.bn) {
+            let pos = wrapping_sub(wrapping_sub(end, i), 1);
+            self.hexadecimal(widen_u64(f.bytes.try_get(pos).unwrap_or(0)), BYTE_DIGITS, false);
+        }
+    }
+
+    fn parameters(inout self, in f: Func, start: u32, count: u32) {
+        for i in 0..w(count) {
+            if i != 0 {
+                self.put(in ", ");
+            }
+            let arg = match f.abi.try_get(wrapping_add(w(start), i)) {
+                Option::Some(x) => x,
+                Option::None => {
+                    self.valid = false;
+                    return;
+                }
+            };
+            self.ty(arg.ty);
+            if arg.ext == Ext::Uext {
+                self.put(in " uext");
+            }
+            if arg.ext == Ext::Sext {
+                self.put(in " sext");
+            }
+        }
+    }
+
+    fn signature(inout self, in f: Func, sig: SigData) {
+        self.put(in "(");
+        self.parameters(in f, sig.p0, sig.pn);
+        self.put(in ")");
+        if sig.rn != 0 {
+            self.put(in " -> ");
+            self.parameters(in f, sig.r0, sig.rn);
+        }
+        self.put(in " ");
+        self.name(in CONVENTIONS, sig.cc);
+    }
+
+    fn binding(inout self, in prefix: Str, i: u64) {
+        self.spaces(INDENT);
+        self.entity(in prefix, n32(i));
+        self.put(in " = ");
+    }
+
+    fn declarations(inout self, in f: Func) {
+        for i in 0..f.slots.len() {
+            let slot = match f.slots.try_get(i) {
+                Option::Some(x) => x,
+                Option::None => {
+                    self.valid = false;
+                    return;
+                }
+            };
+            self.binding(in "ss", i);
+            self.entity(in "explicit_slot ", slot.size);
+            if slot.align_shift != 0 {
+                self.put(in ", align = ");
+                self.decimal(wrapping_shl_u64(1, slot.align_shift));
+            }
+            self.line();
+        }
+        for i in 0..f.globals.len() {
+            let g = f.global(n32(i));
+            let key = wrapping_shl_u64(w(g.ns), NAME_NS_SHIFT) | w(g.index);
+            self.binding(in "gv", i);
+            self.put(in "symbol ");
+            if g.colocated {
+                self.put(in "colocated ");
+            }
+            if g.tls {
+                self.put(in "tls ");
+            }
+            let mut index = NONE;
+            for k in 0..f.nnames() {
+                if f.name_at(k) == key {
+                    index = n32(k);
+                    break;
+                }
+            }
+            if index == NONE {
+                self.valid = false;
+                return;
+            }
+            self.entity(in "userextname", index);
+            if g.offset != 0 {
+                if wrapping_i64(g.offset) > 0 {
+                    self.put(in "+");
+                }
+                self.number(g.offset);
+            }
+            self.line();
+        }
+        for i in 0..f.sigs.len() {
+            self.binding(in "sig", i);
+            self.signature(in f, f.sig_data(n32(i)));
+            self.line();
+        }
+        for i in 0..f.ext_funcs.len() {
+            let e = f.ext_func(n32(i));
+            if e.sig == NONE {
+                continue;
+            }
+            self.binding(in "fn", i);
+            if e.colocated {
+                self.put(in "colocated ");
+            }
+            if e.kind == NameKind::User {
+                self.user(e.ns, e.index);
+            } else if e.index == LibCall::Memmove {
+                self.put(in "%Memmove");
+            } else if e.index == LibCall::Memset {
+                self.put(in "%Memset");
+            } else {
+                self.valid = false;
+                return;
+            }
+            self.entity(in " sig", e.sig);
+            self.line();
+        }
+        for i in 0..f.constants.len() {
+            let data = match f.constants.try_get(i) {
+                Option::Some(x) => x,
+                Option::None => {
+                    self.valid = false;
+                    return;
+                }
+            };
+            self.binding(in "const", i);
+            self.raw_bytes(in f, data);
+            self.line();
+        }
+    }
+
+    fn opcode(inout self, row: InstData) {
+        let cat = row.cat;
+        if cat == Cat::Binary {
+            self.name(in BINARY, row.op);
+        } else if cat == Cat::BinaryImm {
+            self.name(in BINARY_IMM, row.op);
+        } else if cat == Cat::Unary {
+            self.name(in UNARY, row.op);
+        } else if cat == Cat::Convert {
+            self.name(in CONVERSION, row.op);
+        } else if cat == Cat::Ternary {
+            self.name(in TERNARY, row.op);
+        } else if cat == Cat::Overflow {
+            self.name(in OVERFLOW, row.op);
+        } else if cat == Cat::Load {
+            self.name(in LOAD, row.op);
+        } else if cat == Cat::Store {
+            self.name(in STORE, row.op);
+        } else {
+            self.name(in CATEGORIES, cat);
+        }
+    }
+
+    fn memory_flags(inout self, flags: u32) {
+        if (flags & MemFlag::Notrap) != 0 {
+            self.put(in " notrap");
+        }
+        if (flags & MemFlag::Aligned) != 0 {
+            self.put(in " aligned");
+        }
+        if (flags & MemFlag::Readonly) != 0 {
+            self.put(in " readonly");
+        }
+        if (flags & MemFlag::CanMove) != 0 {
+            self.put(in " can_move");
+        }
+        if (flags & MemFlag::BigEndian) != 0 {
+            self.put(in " big");
+        }
+        if (flags & MemFlag::LittleEndian) != 0 {
+            self.put(in " little");
+        }
+    }
+
+    fn arguments(inout self, in f: Func, start: u32, count: u32) {
+        for k in 0..w(count) {
+            if k != 0 {
+                self.put(in ", ");
+            }
+            self.entity(in "v", u32_at(in f.args, wrapping_add(w(start), k)));
+        }
+    }
+
+    fn destination(inout self, in f: Func, inst: u32, index: u32) {
+        let dest = f.dest(f.dest_id(inst, index));
+        self.entity(in "block", dest.block);
+        if dest.an != 0 {
+            self.put(in "(");
+            self.arguments(in f, dest.a0, dest.an);
+            self.put(in ")");
+        }
+    }
+
+    fn operands(inout self, in f: Func, inst: u32, row: InstData) {
+        let cat = row.cat;
+        if cat == Cat::Load
+            || cat == Cat::Store
+            || cat == Cat::AtomicLoad
+            || cat == Cat::AtomicStore
+        {
+            self.memory_flags(row.flags);
+        } else if cat == Cat::Convert && row.op == Cv::BitcastLe {
+            self.put(in " little");
+        } else if cat == Cat::Icmp || cat == Cat::IcmpImm {
+            self.put(in " ");
+            self.name(in INT_CC, row.flags);
+        } else if cat == Cat::Fcmp {
+            self.put(in " ");
+            self.name(in FLOAT_CC, row.flags);
+        } else if cat == Cat::AtomicRmw {
+            self.put(in " ");
+            self.name(in ATOMIC_RMW, row.op);
+        }
+        if cat == Cat::Return && row.an == 0 {
+            return;
+        }
+        self.put(in " ");
+        if cat == Cat::Call || cat == Cat::ReturnCall || cat == Cat::CallIndirect {
+            let mut start = row.a0;
+            let mut count = row.an;
+            if cat == Cat::CallIndirect {
+                self.entity(in "sig", row.ent);
+                self.entity(in ", v", f.arg(inst, 0));
+                start = wrapping_add(start, 1);
+                count = wrapping_sub(count, 1);
+            } else {
+                self.entity(in "fn", row.ent);
+            }
+            self.put(in "(");
+            self.arguments(in f, start, count);
+            self.put(in ")");
+            return;
+        }
+        self.arguments(in f, row.a0, row.an);
+        if cat == Cat::BinaryImm || cat == Cat::IcmpImm {
+            self.put(in ", ");
+            self.constant(row);
+        } else if cat == Cat::Iconst
+            || cat == Cat::F32const
+            || cat == Cat::F64const
+            || cat == Cat::Vconst
+        {
+            self.constant(row);
+        } else if cat == Cat::Load || cat == Cat::Store {
+            self.displacement(row.offset);
+        } else if cat == Cat::StackAddr || cat == Cat::StackLoad || cat == Cat::StackStore {
+            if cat == Cat::StackStore {
+                self.put(in ", ");
+            }
+            self.entity(in "ss", row.ent);
+            self.displacement(row.offset);
+        } else if cat == Cat::FuncAddr {
+            self.entity(in "fn", row.ent);
+        } else if cat == Cat::GlobalValue || cat == Cat::SymbolValue {
+            self.entity(in "gv", row.ent);
+        } else if cat == Cat::Insertlane || cat == Cat::Extractlane {
+            self.put(in ", ");
+            self.decimal(row.imm);
+        } else if cat == Cat::Shuffle {
+            self.put(in ", ");
+            match f.immediates.try_get(w(row.ent)) {
+                Option::Some(data) => self.raw_bytes(in f, data),
+                Option::None => {
+                    self.valid = false;
+                },
+            }
+        } else if cat == Cat::Trap || cat == Cat::Trapz || cat == Cat::Trapnz {
+            if cat != Cat::Trap {
+                self.put(in ", ");
+            }
+            if row.imm >= w(Trap::UserBase) {
+                self.put(in "user");
+                self.decimal(wrapping_sub(row.imm, w(Trap::UserBase)));
+            } else {
+                self.name(in TRAPS, n32(row.imm));
+            }
+        } else if cat == Cat::Jump {
+            self.destination(in f, inst, 0);
+        } else if cat == Cat::Brif {
+            self.put(in ", ");
+            self.destination(in f, inst, 0);
+            self.put(in ", ");
+            self.destination(in f, inst, 1);
+        } else if cat == Cat::BrTable {
+            self.put(in ", ");
+            self.destination(in f, inst, 0);
+            self.put(in ", [");
+            for i in 1..w(f.ndests(inst)) {
+                if i != 1 {
+                    self.put(in ", ");
+                }
+                self.destination(in f, inst, n32(i));
+            }
+            self.put(in "]");
+        }
+    }
+
+    fn annotations(inout self, in f: Func, i: u32) {
+        let row = f.inst(i);
+        let mut first = true;
+        for part in 0..wrapping_add(1, w(f.ndests(i))) {
+            let mut start = row.a0;
+            let mut count = row.an;
+            if part != 0 {
+                let dest = f.dest(f.dest_id(i, n32(wrapping_sub(part, 1))));
+                start = dest.a0;
+                count = dest.an;
+            }
+            for k in 0..w(count) {
+                let v = u32_at(in f.args, wrapping_add(w(start), k));
+                let def = f.val(f.resolve(v));
+                if def.kind != ValKind::Result {
+                    continue;
+                }
+                let source = f.inst(def.a);
+                let cat = source.cat;
+                if cat != Cat::Iconst
+                    && cat != Cat::F32const
+                    && cat != Cat::F64const
+                    && cat != Cat::Vconst
+                {
+                    continue;
+                }
+                if first {
+                    self.put(in "  ; ");
+                } else {
+                    self.put(in ", ");
+                }
+                first = false;
+                self.entity(in "v", v);
+                self.put(in " = ");
+                self.constant(source);
+            }
+        }
+    }
+
+    fn instruction(inout self, in f: Func, i: u32, indent: u64) {
+        let row = f.inst(i);
+        let before = self.bytes.len();
+        if row.srcloc != NONE {
+            self.put(in "@");
+            self.hexadecimal(w(row.srcloc), SOURCE_DIGITS, false);
+        }
+        let printed = wrapping_sub(self.bytes.len(), before);
+        if printed < indent {
+            self.spaces(wrapping_sub(indent, printed));
+        }
+        for k in 0..w(row.rn) {
+            if k != 0 {
+                self.put(in ", ");
+            }
+            self.entity(in "v", f.result(i, n32(k)));
+        }
+        if row.rn != 0 {
+            self.put(in " = ");
+        }
+        self.opcode(row);
+        let ty = printed_type(in f, i);
+        if ty != NONE {
+            self.put(in ".");
+            self.ty(ty);
+        }
+        self.operands(in f, i, row);
+        self.annotations(in f, i);
+        self.line();
+    }
+
+    fn block_header(inout self, in f: Func, block: u32, indent: u64) {
+        self.spaces(wrapping_sub(indent, INDENT));
+        self.entity(in "block", block);
+        let count = w(f.nparams(block));
+        if count != 0 {
+            self.put(in "(");
+            for k in 0..count {
+                if k != 0 {
+                    self.put(in ", ");
+                }
+                let v = f.param(block, n32(k));
+                self.entity(in "v", v);
+                self.put(in ": ");
+                self.ty(f.value_type(v));
+            }
+            self.put(in ")");
+        }
+        if f.blk(block).cold {
+            self.put(in " cold");
+        }
+        self.put(in ":");
+        self.line();
+    }
+}
+
+// Sort each referent's aliases by value number, and emit nested aliases
+// with a stack so even a long alias chain takes linear time.
+struct Aliases {
+    first: ChunkSeq[u32],
+    next: ChunkSeq[u32],
+    stack: ChunkSeq[u32],
+}
+
+fn alias_map(in f: Func) -> Aliases {
+    let mut first = ChunkSeq::new[u32]();
+    let mut next = ChunkSeq::new[u32]();
+    first.resize(f.nvalues(), NONE);
+    next.resize(f.nvalues(), NONE);
+    for step in 0..f.nvalues() {
+        let id = wrapping_sub(wrapping_sub(f.nvalues(), step), 1);
+        let v = f.val(n32(id));
+        if v.kind == ValKind::Alias && v.a != NONE {
+            next[? id] = u32_at(in first, w(v.a));
+            first[? w(v.a)] = n32(id);
+        }
+    }
+    Aliases { first: first, next: next, stack: ChunkSeq::new[u32]() }
+}
+
+impl Aliases {
+    fn emit_aliases(inout self, inout text: Text, value: u32, indent: u64) {
+        let mut current = value;
+        loop {
+            let mut alias = u32_at(in self.first, w(current));
+            loop {
+                if alias == NONE {
+                    break;
+                }
+                text.spaces(indent);
+                text.entity(in "v", alias);
+                text.entity(in " -> v", current);
+                text.line();
+                self.stack.push(alias);
+                alias = u32_at(in self.next, w(alias));
+            }
+            match self.stack.pop() {
+                Option::Some(v) => {
+                    current = v;
+                }
+                Option::None => break,
+            }
+        }
+    }
+}
+
+pub fn function_text(in f: Func) -> Option[ChunkSeq[u8]] {
+    let mut text = Text { bytes: ChunkSeq::new[u8](), valid: true };
+    text.put(in "function ");
+    text.user(f.name_ns, f.name_index);
+    text.signature(in f, f.sig);
+    text.put(in " {");
+    text.line();
+    let start = text.bytes.len();
+    text.declarations(in f);
+    let mut indent = INDENT;
+    for row in f.insts.as_slice() {
+        if row.srcloc != NONE {
+            indent = wrapping_add(indent, SOURCE_COLUMN);
+            break;
+        }
+    }
+    let mut aliases = alias_map(in f);
+    let mut block = f.first_block();
+    loop {
+        if block == NONE {
+            break;
+        }
+        if text.bytes.len() != start {
+            text.line();
+        }
+        text.block_header(in f, block, indent);
+        for k in 0..w(f.nparams(block)) {
+            aliases.emit_aliases(inout text, f.param(block, n32(k)), indent);
+        }
+        let mut i = f.first_inst(block);
+        loop {
+            if i == NONE {
+                break;
+            }
+            text.instruction(in f, i, indent);
+            for k in 0..w(f.nresults(i)) {
+                aliases.emit_aliases(inout text, f.result(i, n32(k)), indent);
+            }
+            i = f.next_inst(i);
+        }
+        block = f.next_block(block);
+    }
+    text.put(in "}");
+    text.line();
+    if text.valid {
+        Option::Some(text.bytes)
+    } else {
+        Option::None
+    }
+}

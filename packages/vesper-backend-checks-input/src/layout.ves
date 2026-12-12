@@ -1,0 +1,121 @@
+// Verify the layout before following untrusted table links to compute
+// dominators. Detached blocks/instructions left by optimization are legal.
+use @vesper-std/graph::{GraphBuilder};
+use @vesper/cranelift-native::func::{Cat, Func, NONE, ValKind, n32, u32_at, w};
+use @vesper/cranelift-native::types::{lane, lane_bits};
+
+const BRIF_DESTINATIONS: u32 = 2;
+
+fn terminal(cat: u32) -> bool {
+    cat == Cat::Return
+        || cat == Cat::ReturnCall
+        || cat == Cat::Trap
+        || cat == Cat::Jump
+        || cat == Cat::Brif
+        || cat == Cat::BrTable
+}
+
+fn valid_targets(in f: Func, i: u32, inout cfg: GraphBuilder) -> bool {
+    let row = f.inst(i);
+    let count = f.ndests(i);
+    if row.cat == Cat::Brif {
+        if count != BRIF_DESTINATIONS {
+            return false;
+        }
+    } else if row.cat == Cat::Jump {
+        if count != 1 {
+            return false;
+        }
+    } else if row.cat == Cat::BrTable {
+        if count == 0 {
+            return false;
+        }
+    } else {
+        return count == 0;
+    }
+    for k in 0..w(count) {
+        let dest = f.dest(f.dest_id(i, n32(k)));
+        if !f.is_inserted(dest.block)
+            || dest.block == f.first_block()
+            || dest.an != f.nparams(dest.block)
+            || !cfg.add_edge(row.block, dest.block)
+        {
+            return false;
+        }
+        for j in 0..w(dest.an) {
+            let v = u32_at(in f.args, wrapping_add(w(dest.a0), j));
+            if f.value_type(v) != f.value_type(f.param(dest.block, n32(j))) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn valid_params(in f: Func, b: u32) -> bool {
+    if b == f.first_block() && f.nparams(b) != f.sig.pn {
+        return false;
+    }
+    for k in 0..w(f.nparams(b)) {
+        let def = f.val(f.param(b, n32(k)));
+        if def.kind != ValKind::Param
+            || def.a != b
+            || w(def.b) != k
+            || lane_bits(lane(def.ty)) == 0
+        {
+            return false;
+        }
+        if b == f.first_block() && def.ty != f.param_abi(n32(k)).ty {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn check_layout(in f: Func, inout cfg: GraphBuilder, inout rank: ChunkSeq[u32]) -> bool {
+    rank.resize(f.ninsts(), NONE);
+    let mut prev = NONE;
+    let mut b = f.first_block();
+    let mut blocks: u64 = 0;
+    let mut count: u64 = 0;
+    loop {
+        if b == NONE {
+            break;
+        }
+        if blocks >= f.nblocks()
+            || !f.is_inserted(b)
+            || f.blk(b).prev != prev
+            || f.first_inst(b) == NONE
+            || !valid_params(in f, b)
+        {
+            return false;
+        }
+        blocks = wrapping_add(blocks, 1);
+        let mut last = NONE;
+        let mut i = f.first_inst(b);
+        loop {
+            if i == NONE {
+                break;
+            }
+            let row = f.inst(i);
+            if count >= f.ninsts()
+                || row.prev != last
+                || row.block != b
+                || terminal(row.cat) != (row.next == NONE)
+                || !valid_targets(in f, i, inout cfg)
+            {
+                return false;
+            }
+            rank[? w(i)] = n32(count);
+            count = wrapping_add(count, 1);
+            last = i;
+            i = row.next;
+        }
+        if last != f.last_inst(b) {
+            return false;
+        }
+        prev = b;
+        b = f.next_block(b);
+    }
+    blocks > 0 && prev == f.llast
+}

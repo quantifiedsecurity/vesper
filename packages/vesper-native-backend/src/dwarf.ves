@@ -1,4 +1,4 @@
-// DWARF call-frame information for System V x86-64 functions (#6854).
+// DWARF call-frame information for System V x86-64 and AArch64 (#6854).
 //
 // The encoder records frame events while it emits a function (four words
 // each: kind, code offset, two operands). `system_v_program` turns them into
@@ -8,7 +8,10 @@
 // own: `sub rsp, size` after entry, callee-saved stores at fixed slots,
 // restores and `add rsp, size` before each return or tail jump, and no frame
 // pointer, so the CFA is `rsp + size + 8` between prologue and epilogue.
+// AArch64 uses SP + size, and the return address is in the link register
+// until the function saves it. ELF objects use PC-relative FDE addresses.
 use @vesper/codegen-freestanding::util::{push32, push64, put32};
+use self::x86_64::{XMM0};
 
 pub const EVENT_WORDS: u64 = 4;
 pub const EVENT_KIND: u64 = 0;
@@ -16,22 +19,24 @@ pub const EVENT_OFFSET: u64 = 1;
 pub const EVENT_FIRST: u64 = 2;
 pub const EVENT_SECOND: u64 = 3;
 
-// Code offset after `sub rsp, size`; first operand is the frame size.
+// Code offset after allocating the frame; first operand is the frame size.
 pub const EVENT_ENTER: u64 = 1;
 // Code offset after storing a callee-saved register; operands are its
-// hardware register code and its byte offset from rsp.
+// hardware register code and its byte offset from the stack pointer.
 pub const EVENT_SAVE: u64 = 2;
-// Code offset after `add rsp, size`: the frame is gone until the next return.
+// Code offset after freeing the frame.
 pub const EVENT_LEAVE: u64 = 3;
 // Code offset after a return or tail jump: the body's frame state resumes.
 pub const EVENT_RESUME: u64 = 4;
 
 const DW_CFA_ADVANCE_LOC: u8 = 0x40;
 const DW_CFA_OFFSET: u8 = 0x80;
+const DW_CFA_RESTORE: u8 = 0xc0;
 const DW_CFA_NOP: u8 = 0x00;
 const DW_CFA_ADVANCE_LOC1: u8 = 0x02;
 const DW_CFA_ADVANCE_LOC2: u8 = 0x03;
 const DW_CFA_ADVANCE_LOC4: u8 = 0x04;
+const DW_CFA_SAME_VALUE: u8 = 0x08;
 const DW_CFA_REMEMBER_STATE: u8 = 0x0a;
 const DW_CFA_RESTORE_STATE: u8 = 0x0b;
 const DW_CFA_DEF_CFA: u8 = 0x0c;
@@ -39,6 +44,9 @@ const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
 
 const DW_REGISTER_RSP: u8 = 7;
 const DW_REGISTER_RETURN_ADDRESS: u8 = 16;
+const DW_REGISTER_XMM0: u8 = 17;
+const DW_REGISTER_SP: u8 = 31;
+const DW_REGISTER_LR: u8 = 30;
 const RETURN_ADDRESS_BYTES: u64 = 8;
 const SLOT_SHIFT: u32 = 3;
 
@@ -48,25 +56,43 @@ const ADVANCE2_LIMIT: u64 = 0x10000;
 const ULEB_PAYLOAD_SHIFT: u32 = 7;
 const ULEB_PAYLOAD_MASK: u64 = 0x7f;
 const ULEB_CONTINUE: u8 = 0x80;
+const ADVANCE_LOC2_BYTES: u64 = 2;
+const ADVANCE_LOC4_BYTES: u64 = 4;
+const LAST_ULEB_SHIFT: u32 = 63;
 const BYTE_MASK: u64 = 0xff;
 const BYTE_SHIFT: u32 = 8;
 
-// CIE: version 1, augmentation "zR" with absolute 8-byte FDE addresses,
-// code alignment 1, data alignment -8 (sleb 0x78), return address column 16.
+// CIE: version 1, augmentation "zR", code alignment 1, data alignment -8.
 const CIE_VERSION: u8 = 1;
 const CIE_AUGMENTATION_Z: u8 = 0x7a;
 const CIE_AUGMENTATION_R: u8 = 0x52;
 const CIE_DATA_ALIGNMENT: u8 = 0x78;
 const CIE_AUGMENTATION_BYTES: u64 = 1;
 const DW_EH_PE_ABSPTR: u8 = 0x00;
+const DW_EH_PE_PCREL_SDATA4: u8 = 0x1b;
+const MAX_SDATA4: u64 = 0x7fffffff;
 const CIE_IDENTIFIER: u32 = 0;
 const ENTRY_ALIGNMENT: u64 = 8;
-const FUNCTION_WORDS: u64 = 4;
+pub const FUNCTION_WORDS: u64 = 4;
+pub const FUNCTION_LENGTH: u64 = 1;
+const PROGRAM_OFFSET: u64 = 2;
+const PROGRAM_LENGTH: u64 = 3;
 const LENGTH_FIELD_BYTES: u64 = 4;
+const MAX_ENTRY_LENGTH: u64 = 0xffffffff;
+
+pub fn cfi_event(inout cfi: ChunkSeq[u64], kind: u64, offset: u64, first: u64, second: u64) {
+    cfi.push(kind);
+    cfi.push(offset);
+    cfi.push(first);
+    cfi.push(second);
+}
 
 // DWARF numbers the x86-64 registers rax, rdx, rcx, rbx, rsi, rdi, rbp, rsp
 // where the hardware codes run rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi.
 pub fn dwarf_register(hardware: u64) -> u8 {
+    if hardware >= widen_u64(XMM0) {
+        return wrapping_add(DW_REGISTER_XMM0, wrapping_sub(wrapping_u8(hardware), XMM0));
+    }
     match hardware {
         1 => 2,
         2 => 1,
@@ -114,10 +140,13 @@ fn push_advance(inout buf: ChunkSeq[u8], inout location: u64, target: u64) {
 
 // The FDE instructions for one function from its recorded events. Offsets
 // past `code_len` (a resume after the final return) are dropped.
-pub fn system_v_program(in events: Slice[u64], code_len: u64) -> ChunkSeq[u8] {
+pub fn system_v_program(in events: Slice[u64], code_len: u64, aarch64: bool) -> ChunkSeq[u8] {
     let mut buf = ChunkSeq::new[u8]();
     let mut location: u64 = 0;
-    let mut cfa: u64 = RETURN_ADDRESS_BYTES;
+    let initial = if aarch64 { 0 } else { RETURN_ADDRESS_BYTES };
+    let mut cfa = initial;
+    let mut saved = ChunkSeq::new[u8]();
+    let mut leaving = false;
     let count = events.len() / EVENT_WORDS;
     for index in 0..count {
         let base = wrapping_mul(index, EVENT_WORDS);
@@ -130,24 +159,79 @@ pub fn system_v_program(in events: Slice[u64], code_len: u64) -> ChunkSeq[u8] {
         }
         if kind == EVENT_ENTER {
             push_advance(inout buf, inout location, offset);
-            cfa = wrapping_add(first, RETURN_ADDRESS_BYTES);
+            cfa = wrapping_add(first, initial);
             buf.push(DW_CFA_DEF_CFA_OFFSET);
             push_uleb(inout buf, cfa);
         } else if kind == EVENT_SAVE {
             push_advance(inout buf, inout location, offset);
-            buf.push(DW_CFA_OFFSET | dwarf_register(first));
+            let register = if aarch64 {
+                wrapping_u8(first)
+            } else {
+                dwarf_register(first)
+            };
+            saved.push(register);
+            buf.push(DW_CFA_OFFSET | register);
             push_uleb(inout buf, wrapping_shr_u64(wrapping_sub(cfa, second), SLOT_SHIFT));
         } else if kind == EVENT_LEAVE {
             push_advance(inout buf, inout location, offset);
             buf.push(DW_CFA_REMEMBER_STATE);
+            leaving = true;
             buf.push(DW_CFA_DEF_CFA_OFFSET);
-            push_uleb(inout buf, RETURN_ADDRESS_BYTES);
-        } else if kind == EVENT_RESUME {
+            push_uleb(inout buf, initial);
+            for register in saved.as_slice() {
+                buf.push(DW_CFA_RESTORE | register);
+            }
+        } else if kind == EVENT_RESUME && leaving {
             push_advance(inout buf, inout location, offset);
             buf.push(DW_CFA_RESTORE_STATE);
+            leaving = false;
         }
     }
     buf
+}
+
+// Read the prologue emitted by system_v_program. The allocation includes
+// the AArch64 link-register slot, but excludes the x86-64 caller's return
+// address. A frameless function uses just the rules in the CIE.
+pub fn frame_size(in program: Slice[u8], aarch64: bool) -> Option[u64] {
+    if program.len() == 0 {
+        return Option::Some(0);
+    }
+    // On x86-64, guard-page probes before the stack adjustment can
+    // extend the first advance beyond the compact encoding.
+    let advance = byte_at(in program, 0);
+    let extra = if advance > DW_CFA_ADVANCE_LOC && advance < DW_CFA_OFFSET {
+        0
+    } else {
+        match advance {
+            DW_CFA_ADVANCE_LOC1 => 1,
+            DW_CFA_ADVANCE_LOC2 => ADVANCE_LOC2_BYTES,
+            DW_CFA_ADVANCE_LOC4 => ADVANCE_LOC4_BYTES,
+            _ => return Option::None,
+        }
+    };
+    let opcode = wrapping_add(1, extra);
+    if byte_at(in program, opcode) != DW_CFA_DEF_CFA_OFFSET {
+        return Option::None;
+    }
+    let mut cfa: u64 = 0;
+    let mut shift: u32 = 0;
+    for i in wrapping_add(opcode, 1)..program.len() {
+        let byte = byte_at(in program, i);
+        if shift == LAST_ULEB_SHIFT && byte > 1 {
+            return Option::None;
+        }
+        cfa = cfa | wrapping_shl_u64(widen_u64(byte) & ULEB_PAYLOAD_MASK, shift);
+        if (byte & ULEB_CONTINUE) == 0 {
+            let initial = if aarch64 { 0 } else { RETURN_ADDRESS_BYTES };
+            if cfa < initial {
+                return Option::None;
+            }
+            return Option::Some(wrapping_sub(cfa, initial));
+        }
+        shift = wrapping_add(shift, ULEB_PAYLOAD_SHIFT);
+    }
+    Option::None
 }
 
 fn event_word(in events: Slice[u64], at: u64) -> u64 {
@@ -174,7 +258,31 @@ fn byte_at(in bytes: Slice[u8], at: u64) -> u8 {
 // words per function: start address, code length, offset of its program in
 // `programs`, program length. A malformed range yields an empty result.
 pub fn write_eh_frame(in functions: Slice[u64], in programs: Slice[u8]) -> ChunkSeq[u8] {
+    absolute_frame(in functions, in programs, false)
+}
+
+pub fn absolute_frame(
+    in functions: Slice[u64],
+    in programs: Slice[u8],
+    aarch64: bool
+) -> ChunkSeq[u8] {
+    let mut ignored = ChunkSeq::new[u64]();
+    frame_section(in functions, in programs, aarch64, false, inout ignored)
+}
+
+// For ELF each start is an offset into the function's text section. Record
+// the FDE field offsets for the writer to turn into PC-relative RELAs.
+pub fn frame_section(
+    in functions: Slice[u64],
+    in programs: Slice[u8],
+    aarch64: bool,
+    relative: bool,
+    inout relocations: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
     let mut buf = ChunkSeq::new[u8]();
+    if functions.len() % FUNCTION_WORDS != 0 {
+        return buf;
+    }
     let count = functions.len() / FUNCTION_WORDS;
     // CIE.
     let cie_start = buf.len();
@@ -186,14 +294,33 @@ pub fn write_eh_frame(in functions: Slice[u64], in programs: Slice[u8]) -> Chunk
     buf.push(0);
     push_uleb(inout buf, 1);
     buf.push(CIE_DATA_ALIGNMENT);
-    buf.push(DW_REGISTER_RETURN_ADDRESS);
+    buf.push(
+        if aarch64 {
+            DW_REGISTER_LR
+        } else {
+            DW_REGISTER_RETURN_ADDRESS
+        }
+    );
     push_uleb(inout buf, CIE_AUGMENTATION_BYTES);
-    buf.push(DW_EH_PE_ABSPTR);
+    buf.push(
+        if relative {
+            DW_EH_PE_PCREL_SDATA4
+        } else {
+            DW_EH_PE_ABSPTR
+        }
+    );
     buf.push(DW_CFA_DEF_CFA);
-    buf.push(DW_REGISTER_RSP);
-    push_uleb(inout buf, RETURN_ADDRESS_BYTES);
-    buf.push(DW_CFA_OFFSET | DW_REGISTER_RETURN_ADDRESS);
-    push_uleb(inout buf, 1);
+    if aarch64 {
+        buf.push(DW_REGISTER_SP);
+        push_uleb(inout buf, 0);
+        buf.push(DW_CFA_SAME_VALUE);
+        buf.push(DW_REGISTER_LR);
+    } else {
+        buf.push(DW_REGISTER_RSP);
+        push_uleb(inout buf, RETURN_ADDRESS_BYTES);
+        buf.push(DW_CFA_OFFSET | DW_REGISTER_RETURN_ADDRESS);
+        push_uleb(inout buf, 1);
+    }
     pad_entry(inout buf, cie_start);
     put32(
         inout buf,
@@ -203,29 +330,47 @@ pub fn write_eh_frame(in functions: Slice[u64], in programs: Slice[u8]) -> Chunk
     for index in 0..count {
         let base = wrapping_mul(index, FUNCTION_WORDS);
         let start = event_word(in functions, base);
-        let length = event_word(in functions, wrapping_add(base, 1));
-        let offset = event_word(in functions, wrapping_add(base, 2));
-        let size = event_word(in functions, wrapping_add(base, 3));
-        if length == 0 || wrapping_add(offset, size) > programs.len() {
+        let length = event_word(in functions, wrapping_add(base, FUNCTION_LENGTH));
+        let offset = event_word(in functions, wrapping_add(base, PROGRAM_OFFSET));
+        let size = event_word(in functions, wrapping_add(base, PROGRAM_LENGTH));
+        if length == 0
+            || wrapping_add(start, length) < start
+            || offset > programs.len()
+            || size > wrapping_sub(programs.len(), offset)
+            || (relative && length > MAX_SDATA4)
+            || wrapping_add(buf.len(), LENGTH_FIELD_BYTES) > MAX_ENTRY_LENGTH
+        {
             return ChunkSeq::new[u8]();
         }
         let fde_start = buf.len();
         push32(inout buf, 0);
         // The CIE pointer is the distance from this field back to the CIE.
         push32(inout buf, wrapping_u32(wrapping_sub(buf.len(), cie_start)));
-        push64(inout buf, start);
-        push64(inout buf, length);
+        if relative {
+            relocations.push(buf.len());
+            push32(inout buf, 0);
+            push32(inout buf, wrapping_u32(length));
+        } else {
+            push64(inout buf, start);
+            push64(inout buf, length);
+        }
         push_uleb(inout buf, 0);
         for at in 0..size {
             buf.push(byte_at(in programs, wrapping_add(offset, at)));
         }
         pad_entry(inout buf, fde_start);
+        if wrapping_sub(buf.len(), fde_start) > MAX_ENTRY_LENGTH {
+            return ChunkSeq::new[u8]();
+        }
         put32(
             inout buf,
             fde_start,
             wrapping_u32(wrapping_sub(wrapping_sub(buf.len(), fde_start), LENGTH_FIELD_BYTES))
         );
     }
-    push32(inout buf, 0);
+    // The linker concatenates .eh_frame sections and adds the terminator.
+    if !relative {
+        push32(inout buf, 0);
+    }
     buf
 }

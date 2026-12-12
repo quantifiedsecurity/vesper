@@ -1,0 +1,121 @@
+// Insert SSA instructions at a stable point. The buffer is a relocatable
+// data symbol owned by the AOT harness, never a compiler process address.
+use @vesper/backend-checks::input::{WORD_BYTES};
+use @vesper/cranelift-native::builder::{row};
+use @vesper/cranelift-native::clif_apply::{made};
+use @vesper/cranelift-native::clif_codes::{CV_UEXTEND, LD_LOAD, ST_STORE, TE_SELECT};
+use @vesper/cranelift-native::codes::{MemFlag};
+use @vesper/cranelift-native::func::{Cat, Func, InstData, NONE, n32};
+use @vesper/cranelift-native::types::{TY_I8, TY_I64};
+
+pub const TRUSTED: u32 = MemFlag::Notrap | MemFlag::Aligned;
+const BRANCH_TARGETS: u32 = 2;
+
+pub copy struct Cursor {
+    block: u32,
+    before: u32
+}
+
+pub fn word(slot: u64) -> u64 {
+    wrapping_mul(slot, WORD_BYTES)
+}
+
+impl Cursor {
+    fn insert(self, inout f: Func, data: InstData, ty: u32, x: u32, y: u32, z: u32) -> u32 {
+        let mut args = ChunkSeq::new[u32]();
+        let mut types = ChunkSeq::new[u32]();
+        if x != NONE {
+            args.push(x);
+        }
+        if y != NONE {
+            args.push(y);
+        }
+        if z != NONE {
+            args.push(z);
+        }
+        if ty != 0 {
+            types.push(ty);
+        }
+        let inst = made(
+            inout f,
+            data,
+            in args.as_slice(),
+            in types.as_slice(),
+            self.block,
+            self.before
+        );
+        f.result(inst, 0)
+    }
+
+    pub fn base(self, inout f: Func, global: u32) -> u32 {
+        let mut data = row(Cat::SymbolValue, 0, TY_I64);
+        data.ent = global;
+        self.insert(inout f, data, TY_I64, NONE, NONE, NONE)
+    }
+
+    pub fn literal(self, inout f: Func, cat: u32, ty: u32, bits: u64) -> u32 {
+        let mut data = row(cat, 0, ty);
+        data.imm = bits;
+        self.insert(inout f, data, ty, NONE, NONE, NONE)
+    }
+
+    pub fn iconst(self, inout f: Func, bits: u64) -> u32 {
+        self.literal(inout f, Cat::Iconst, TY_I64, bits)
+    }
+
+    pub fn widen(self, inout f: Func, value: u32) -> u32 {
+        if f.value_type(value) == TY_I64 {
+            return value;
+        }
+        let data = row(Cat::Convert, CV_UEXTEND, TY_I64);
+        self.insert(inout f, data, TY_I64, value, NONE, NONE)
+    }
+
+    pub fn load(self, inout f: Func, base: u32, slot: u64) -> u32 {
+        let mut data = row(Cat::Load, LD_LOAD, TY_I64);
+        data.flags = TRUSTED;
+        data.offset = word(slot);
+        self.insert(inout f, data, TY_I64, base, NONE, NONE)
+    }
+
+    pub fn store(self, inout f: Func, value: u32, base: u32, slot: u64) {
+        let mut data = row(Cat::Store, ST_STORE, 0);
+        data.flags = TRUSTED;
+        data.offset = word(slot);
+        self.insert(inout f, data, 0, value, base, NONE);
+    }
+
+    pub fn binary(self, inout f: Func, op: u32, x: u32, y: u32) -> u32 {
+        let ty = f.value_type(x);
+        self.insert(inout f, row(Cat::Binary, op, ty), ty, x, y, NONE)
+    }
+
+    pub fn imm(self, inout f: Func, op: u32, x: u32, immediate: u64) -> u32 {
+        let mut data = row(Cat::BinaryImm, op, TY_I64);
+        data.imm = immediate;
+        self.insert(inout f, data, TY_I64, x, NONE, NONE)
+    }
+
+    pub fn compare(self, inout f: Func, cc: u64, x: u32, y: u32) -> u32 {
+        let mut data = row(Cat::Icmp, 0, TY_I64);
+        data.flags = n32(cc);
+        self.insert(inout f, data, TY_I8, x, y, NONE)
+    }
+
+    pub fn select(self, inout f: Func, cond: u32, x: u32, y: u32) -> u32 {
+        self.insert(inout f, row(Cat::Ternary, TE_SELECT, TY_I64), TY_I64, cond, x, y)
+    }
+
+    pub fn sp(self, inout f: Func) -> u32 {
+        self.insert(inout f, row(Cat::GetStackPointer, 0, TY_I64), TY_I64, NONE, NONE, NONE)
+    }
+
+    pub fn branch(self, inout f: Func, cond: u32, yes: u32, no: u32) {
+        let mut data = row(Cat::Brif, 0, 0);
+        let empty = ChunkSeq::new[u32]();
+        data.d0 = f.push_dest(yes, in empty.as_slice());
+        f.push_dest(no, in empty.as_slice());
+        data.dn = BRANCH_TARGETS;
+        self.insert(inout f, data, 0, cond, NONE, NONE);
+    }
+}

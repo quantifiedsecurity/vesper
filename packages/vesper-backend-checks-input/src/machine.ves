@@ -1,0 +1,92 @@
+// Stack verifier input (#6859). The independent lower bound on the frame
+// comes from the encoder's unwind information. The stack verifier measures
+// the prologue in the actual code bytes and checks it against that bound.
+use @vesper/check-data::names::{Names};
+use @vesper/cranelift-native::encode::{encode_with_unwind};
+use @vesper/cranelift-native::func::{Func, w};
+use @vesper/cranelift-native::machine::{CC_WINDOWS, Decls, Target};
+use self::packet::{packet_section};
+
+// F_COMPILE of @vesper/backend-checks::input.
+pub const CODE_COMPILED: u64 = 0;
+pub const CODE_FAILED: u64 = 1;
+pub const CODE_NO_ISA: u64 = 2;
+pub const CODE_NOT_REACHED: u64 = 3;
+const DECLINED: Str = "SH7 could not encode the function";
+const INVALID_PACKET: Str = "invalid SH7 machine code or unwind information";
+
+pub fn machine_section(
+    in f: Func,
+    target: Target,
+    in decls: Decls,
+    inout names: Names,
+    inout r#out: ChunkSeq[u64]
+) -> bool {
+    let packet = encode_with_unwind(in f, target, in decls);
+    if packet_section(
+        in packet.as_slice(),
+        f.sig.cc == CC_WINDOWS,
+        target.aarch64,
+        inout names,
+        inout r#out
+    ) {
+        return true;
+    }
+    r#out.push(CODE_FAILED);
+    let error = if packet.len() == 0 {
+        DECLINED
+    } else {
+        INVALID_PACKET
+    };
+    r#out.push(w(names.intern(in error.as_bytes())));
+    false
+}
+
+test {
+    use @vesper/check-data::names::{names_new};
+    use @vesper/cranelift-native::builder::{new_builder};
+    use @vesper/cranelift-native::func::{AbiParam, SigData};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V};
+    use @vesper/cranelift-native::machine_cfg::{TARGET_AARCH64, TARGET_X86, target_flags};
+    use @vesper/cranelift-native::types::{TY_I64};
+
+    fn callee_frame(target: u64, cc: u32) -> bool {
+        let mut results = ChunkSeq::new[AbiParam]();
+        results.push(AbiParam { ty: TY_I64, ext: 0 });
+        let sig = SigData { cc: cc, p0: 0, pn: 0, r0: 0, rn: 1 };
+        let mut builder = new_builder(sig, in results.as_slice());
+        let params = ChunkSeq::new[AbiParam]();
+        let callee = builder
+            .import_function(0, cc, in params.as_slice(), in results.as_slice(), true);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let mut values = ChunkSeq::new[u32]();
+        if builder.call(callee, in values.as_slice()) != 1 {
+            return false;
+        }
+        values.push(builder.inst_result(0));
+        builder.return_(in values.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let decls = Decls { present: true, functions: 1, data_local: ChunkSeq::new[u8]() };
+        let mut names = names_new();
+        let mut words = ChunkSeq::new[u64]();
+        if !machine_section(in f, target_flags(target), in decls, inout names, inout words) {
+            return false;
+        }
+        let count = words.try_get(2).unwrap_or(0);
+        count > 0
+            && words.len() == wrapping_add(count, 5)
+            && words.try_get(wrapping_add(count, 3)).unwrap_or(0) > 0
+            && words.try_get(wrapping_add(count, 4)) == Option::Some(0)
+    }
+
+    fn test_calls_have_a_measurable_frame_on_each_host() -> bool {
+        callee_frame(TARGET_X86, CC_SYSTEM_V)
+            && callee_frame(TARGET_X86, CC_WINDOWS)
+            && callee_frame(TARGET_AARCH64, CC_SYSTEM_V)
+    }
+}

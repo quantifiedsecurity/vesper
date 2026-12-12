@@ -1,0 +1,349 @@
+// Native coverage (#6861). Rewrite completed SH7 tables before AOT
+// lowering. The harness defines a writable, word-aligned BUFFER_WORDS
+// data object; every instrumented function references its module id.
+// This preserves the CLIF sites that do not exist in source evaluation.
+use @vesper-std/hash::blake3::{blake3_new};
+use @vesper/backend-checks::coverage::{
+    ARGS, BUFFER_WORDS, CMP_COUNT, CMP_LOG, EDGES, EDGE_SLOTS, EXHAUSTED, FUEL, KIND_EQ, KIND_GE,
+    KIND_GT, KIND_LE, KIND_LT, KIND_NE, MAX_ARGS, MAX_CMP_LOG, OP_COMPARE, OP_SELECT, OP_TABLE,
+    PREV, RECORD, RECORD_LHS, RECORD_RHS, RESULT, STACK_HIT, STACK_LIMIT
+};
+use @vesper/backend-checks::input::{WORD_BITS, WORD_BYTES};
+use @vesper/cranelift-native::builder::{bits_of, mask, new_builder, row};
+use @vesper/cranelift-native::clif_apply::{made};
+use @vesper/cranelift-native::clif_codes::{
+    BIN_BAND, BIN_BOR, BIN_IADD, IMM_BXOR, IMM_IADD, IMM_IMUL, IMM_ISHL, LD_LOAD, ST_STORE,
+    TE_SELECT
+};
+use @vesper/cranelift-native::func::{Cat, Func, GlobalData, NONE, n32, w};
+use @vesper/cranelift-native::machine::{
+    CC_EQ, CC_NE, CC_SGT, CC_SLE, CC_SLT, CC_UGE, CC_UGT, CC_ULE, CC_ULT, DATA_NAMESPACE
+};
+use @vesper/cranelift-native::module::{Module, LINKAGE_HIDDEN, data_new};
+use @vesper/cranelift-native::types::{TY_F32, TY_F64, TY_I64, is_int_lane};
+use self::instrument_emit::{Cursor, TRUSTED, word};
+use self::ssa::{verify_function};
+
+const WORD_SHIFT: u64 = 3;
+const MINUS_ONE: u64 = 0xffffffffffffffff;
+
+pub fn define_buffer(inout module: Module, in name: Str) -> Option[Instrumenter] {
+    let id = module.declare_data(in name.as_bytes(), LINKAGE_HIDDEN, true, false);
+    if id == NONE {
+        return Option::None;
+    }
+    let mut data = data_new();
+    data.zeroinit(word(BUFFER_WORDS));
+    data.set_align(WORD_BYTES);
+    if !module.define_data(id, sink data) {
+        return Option::None;
+    }
+    Option::Some(instrumenter(id))
+}
+
+pub copy struct EdgeSite {
+    key: u64,
+    block: u64,
+    label: u64,
+    location: u32
+}
+
+pub copy struct CmpLocation {
+    key: u64,
+    location: u32
+}
+
+pub struct Instrumenter {
+    data_id: u32,
+    // Five words per site as consumed by backend-checks::coverage.
+    sites: ChunkSeq[u64],
+    locations: ChunkSeq[CmpLocation],
+    edges: ChunkSeq[EdgeSite],
+    functions: u64,
+    stubs: u64,
+    sinks: u64,
+    selects: u64,
+    branch_tables: u64,
+    fuel_checks: u64
+}
+
+pub fn instrumenter(data_id: u32) -> Instrumenter {
+    Instrumenter {
+        data_id: data_id,
+        sites: ChunkSeq::new[u64](),
+        locations: ChunkSeq::new[CmpLocation](),
+        edges: ChunkSeq::new[EdgeSite](),
+        functions: 0,
+        stubs: 0,
+        sinks: 0,
+        selects: 0,
+        branch_tables: 0,
+        fuel_checks: 0
+    }
+}
+
+// BLAKE3(instance key || little-endian block index), low edge-map bits.
+pub fn block_label(in key: Str, index: u64) -> u64 {
+    let mut hash = blake3_new();
+    hash.update(in key.as_bytes());
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(WORD_BYTES, 0);
+    bytes.try_write_u64_le(0, index);
+    hash.update(in bytes.as_slice());
+    bytes.clear();
+    hash.finalize_xof(WORD_BYTES, inout bytes);
+    bytes.try_read_u64_le(0).unwrap_or(0) & (EDGE_SLOTS - 1)
+}
+
+fn kind(cc: u64) -> u64 {
+    if cc == CC_EQ {
+        KIND_EQ
+    } else if cc == CC_NE {
+        KIND_NE
+    } else if cc == CC_SLT || cc == CC_ULT {
+        KIND_LT
+    } else if cc == CC_SLE || cc == CC_ULE {
+        KIND_LE
+    } else if cc == CC_SGT || cc == CC_UGT {
+        KIND_GT
+    } else {
+        KIND_GE
+    }
+}
+
+fn comparison(inout inst: Instrumenter, inout f: Func, global: u32, i: u32, key: u64) {
+    let data = f.inst(i);
+    let mut op = OP_COMPARE;
+    let mut cc = w(data.flags);
+    let mut cases: u64 = 0;
+    let mut imm = data.imm;
+    if data.cat == Cat::Ternary && data.op == TE_SELECT {
+        op = OP_SELECT;
+        cc = CC_NE;
+        imm = 0;
+    } else if data.cat == Cat::BrTable {
+        op = OP_TABLE;
+        cc = CC_ULT;
+        // The destinations include the default, the case count does not.
+        cases = wrapping_sub(w(f.ndests(i)), 1);
+        imm = cases;
+    } else if data.cat != Cat::Icmp && data.cat != Cat::IcmpImm {
+        return;
+    }
+    let lhs = f.arg(i, 0);
+    let ty = f.value_type(lhs);
+    let bits = bits_of(ty);
+    if !is_int_lane(ty) || bits > WORD_BITS {
+        return;
+    }
+    let site = inst.locations.len();
+    inst.locations.push(CmpLocation { key: key, location: data.srcloc });
+    inst.sites.push(kind(cc));
+    inst.sites.push(if cc >= CC_SLT && cc <= CC_SLE { 1 } else { 0 });
+    inst.sites.push(bits);
+    inst.sites.push(op);
+    inst.sites.push(cases);
+    if op == OP_SELECT {
+        inst.selects = wrapping_add(inst.selects, 1);
+    } else if op == OP_TABLE {
+        inst.branch_tables = wrapping_add(inst.branch_tables, 1);
+    }
+    let pos = Cursor { block: data.block, before: i };
+    let left = pos.widen(inout f, lhs);
+    let right = if data.cat == Cat::Icmp {
+        let rhs = f.arg(i, 1);
+        pos.widen(inout f, rhs)
+    } else {
+        pos.iconst(inout f, mask(imm, bits))
+    };
+    let base = pos.base(inout f, global);
+    let count = pos.load(inout f, base, CMP_COUNT);
+    let cap = pos.iconst(inout f, MAX_CMP_LOG);
+    // Clamp overflow to the scratch record, continuing the true count.
+    let room = pos.compare(inout f, CC_ULT, count, cap);
+    let slot = pos.select(inout f, room, count, cap);
+    let offset = pos.imm(inout f, IMM_IMUL, slot, word(RECORD));
+    let record = pos.binary(inout f, BIN_IADD, base, offset);
+    let label = pos.iconst(inout f, site);
+    pos.store(inout f, label, record, CMP_LOG);
+    pos.store(inout f, left, record, CMP_LOG + RECORD_LHS);
+    pos.store(inout f, right, record, CMP_LOG + RECORD_RHS);
+    let next = pos.imm(inout f, IMM_IADD, count, 1);
+    pos.store(inout f, next, base, CMP_COUNT);
+}
+
+fn edge_and_fuel(inout f: Func, global: u32, block: u32, label: u64) -> u32 {
+    let pos = Cursor { block: block, before: f.first_inst(block) };
+    let base = pos.base(inout f, global);
+    let prev = pos.load(inout f, base, PREV);
+    let slot = pos.imm(inout f, IMM_BXOR, prev, label);
+    let offset = pos.imm(inout f, IMM_ISHL, slot, WORD_SHIFT);
+    let at = pos.binary(inout f, BIN_IADD, base, offset);
+    let hits = pos.load(inout f, at, EDGES);
+    let more = pos.imm(inout f, IMM_IADD, hits, 1);
+    pos.store(inout f, more, at, EDGES);
+    let shifted = pos.iconst(inout f, label >> 1);
+    pos.store(inout f, shifted, base, PREV);
+    let fuel = pos.load(inout f, base, FUEL);
+    let zero = pos.iconst(inout f, 0);
+    let mut ok = pos.compare(inout f, CC_NE, fuel, zero);
+    if block == f.first_block() {
+        let sp = pos.sp(inout f);
+        let limit = pos.load(inout f, base, STACK_LIMIT);
+        let deep = pos.compare(inout f, CC_ULT, sp, limit);
+        let deep64 = pos.widen(inout f, deep);
+        let hit = pos.load(inout f, base, STACK_HIT);
+        let flagged = pos.binary(inout f, BIN_BOR, hit, deep64);
+        pos.store(inout f, flagged, base, STACK_HIT);
+        let room = pos.compare(inout f, CC_UGE, sp, limit);
+        ok = pos.binary(inout f, BIN_BAND, ok, room);
+    }
+    let less = pos.imm(inout f, IMM_IADD, fuel, MINUS_ONE);
+    let left = pos.select(inout f, ok, less, zero);
+    pos.store(inout f, left, base, FUEL);
+    ok
+}
+
+fn exit_block(inout f: Func, global: u32, block: u32) {
+    let pos = Cursor { block: block, before: NONE };
+    let base = pos.base(inout f, global);
+    let one = pos.iconst(inout f, 1);
+    pos.store(inout f, one, base, EXHAUSTED);
+    let mut args = ChunkSeq::new[u32]();
+    for k in 0..w(f.sig.rn) {
+        let ty = f.return_abi(n32(k)).ty;
+        let cat = if ty == TY_F64 {
+            Cat::F64const
+        } else if ty == TY_F32 {
+            Cat::F32const
+        } else {
+            Cat::Iconst
+        };
+        args.push(pos.literal(inout f, cat, ty, 0));
+    }
+    let types = ChunkSeq::new[u32]();
+    made(inout f, row(Cat::Return, 0, 0), in args.as_slice(), in types.as_slice(), block, NONE);
+}
+
+// Split at the first *original* instruction, preserving the order of
+// comparison logging relative to fuel exhaustion in native_coverage.rs.
+fn split(inout f: Func, b: u32, first: u32, ok: u32, exit: u32) {
+    let rest = f.make_block();
+    f.insert_block_after(rest, b);
+    let mut i = first;
+    loop {
+        if i == NONE {
+            break;
+        }
+        let next = f.next_inst(i);
+        f.remove_inst(i);
+        f.append_inst(i, rest);
+        i = next;
+    }
+    let end = Cursor { block: b, before: NONE };
+    end.branch(inout f, ok, rest, exit);
+}
+
+impl Instrumenter {
+    // Rewrite one ordinary function. Reject unsupported return types
+    // before inserting any instructions.
+    pub fn rewrite(inout self, inout f: Func, key: u64, in spelling: Str) -> bool {
+        if !verify_function(in f) {
+            return false;
+        }
+        for k in 0..w(f.sig.rn) {
+            let ty = f.return_abi(n32(k)).ty;
+            if ty != TY_F32 && ty != TY_F64 && (!is_int_lane(ty) || bits_of(ty) > WORD_BITS) {
+                return false;
+            }
+        }
+        let global = f.new_global(GlobalData {
+            ns: DATA_NAMESPACE,
+            index: self.data_id,
+            offset: 0,
+            colocated: true,
+            tls: false
+        });
+        self.functions = wrapping_add(self.functions, 1);
+        let mut blocks = ChunkSeq::new[u32]();
+        let mut firsts = ChunkSeq::new[u32]();
+        let mut b = f.first_block();
+        loop {
+            if b == NONE {
+                break;
+            }
+            blocks.push(b);
+            let mut i = f.first_inst(b);
+            firsts.push(i);
+            loop {
+                if i == NONE {
+                    break;
+                }
+                let next = f.next_inst(i);
+                comparison(inout self, inout f, global, i, key);
+                i = next;
+            }
+            b = f.next_block(b);
+        }
+        let exit = f.make_block();
+        f.append_block(exit);
+        for k in 0..blocks.len() {
+            let block = blocks.try_get(k).unwrap_or(NONE);
+            let first = firsts.try_get(k).unwrap_or(NONE);
+            let label = block_label(in spelling, k);
+            self.edges.push(EdgeSite {
+                key: key,
+                block: k,
+                label: label,
+                location: f.inst(first).srcloc
+            });
+            let ok = edge_and_fuel(inout f, global, block, label);
+            split(inout f, block, first, ok, exit);
+            self.fuel_checks = wrapping_add(self.fuel_checks, 1);
+        }
+        exit_block(inout f, global, exit);
+        verify_function(in f)
+    }
+
+    // Some(index) replaces an argument stub; None replaces the result
+    // sink. These bodies use the same relocatable buffer as rewrite.
+    pub fn replace(inout self, inout f: Func, arg: Option[u64]) -> bool {
+        if f.sig.rn != 1 || f.return_abi(0).ty != TY_I64 {
+            return false;
+        }
+        let mut b = new_builder(f.sig, in f.abi.as_slice());
+        b.set_func_name(f.name_ns, f.name_index);
+        let global = b.import_data(self.data_id, true, false);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let base = b.symbol_value(TY_I64, global);
+        let mut args = ChunkSeq::new[u32]();
+        match arg {
+            Option::Some(index) => {
+                if f.sig.pn != 0 || index >= MAX_ARGS {
+                    return false;
+                }
+                args.push(b.load(LD_LOAD, TY_I64, TRUSTED, base, word(wrapping_add(ARGS, index))));
+                self.stubs = wrapping_add(self.stubs, 1);
+            }
+            Option::None => {
+                if f.sig.pn != 1 || f.param_abi(0).ty != TY_I64 {
+                    return false;
+                }
+                let value = b.block_param(entry, 0);
+                b.store(ST_STORE, TRUSTED, value, base, word(RESULT));
+                args.push(b.iconst(TY_I64, 0));
+                self.sinks = wrapping_add(self.sinks, 1);
+            }
+        }
+        b.return_(in args.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let mut replacement = b.into_func();
+        swap(inout f, inout replacement);
+        verify_function(in f)
+    }
+}

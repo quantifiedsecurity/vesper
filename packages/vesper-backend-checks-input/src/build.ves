@@ -1,0 +1,189 @@
+// A verification context populated directly by a native build. World,
+// capability, policy and EmittedFunction names are symbols in ctx.names.
+// The caller sets ctx.policy (NativeVerifierPolicy) before adding
+// functions, and invokes @vesper/backend-checks::verify::run once after
+// the last successful emission. Function bodies need not be retained.
+use @vesper/backend-checks::input::{
+    ARCH_AARCH64, ARCH_X86_64, CALLEE_WORDS, Cx, MODE_CAPABILITIES, MODE_EMITTED, PARAM_WORDS, V_DF,
+    V_STACK, WFW, append_function, new_context
+};
+use @vesper/backend-checks::util::{put, put_at};
+use @vesper/check-data::names::{names_new};
+use @vesper/cranelift-native::func::{Func, NONE, w};
+use @vesper/cranelift-native::machine::{Decls, Target};
+use self::{function_section};
+
+pub fn begin(
+    target: Target,
+    in file: Str,
+    in source: Str,
+    requested: u64,
+    capabilities: bool
+) -> Cx {
+    let mut names = names_new();
+    let file_id = w(names.intern(in file.as_bytes()));
+    let source_id = w(names.intern(in source.as_bytes()));
+    let mode = if capabilities {
+        MODE_CAPABILITIES
+    } else {
+        MODE_EMITTED
+    };
+    let mut ctx = new_context(
+        sink names,
+        mode,
+        requested,
+        file_id,
+        source_id,
+        target.canonicalize_nans
+    );
+    ctx.arch = if target.x86 {
+        ARCH_X86_64
+    } else {
+        ARCH_AARCH64
+    };
+    if target.aarch64 == target.x86 {
+        ctx.isa_err = true;
+        ctx.arch_name = w(ctx.names.intern(in "invalid SH7 target".as_bytes()));
+    } else if target.x86 {
+        ctx.arch_name = w(ctx.names.intern(in "x86_64".as_bytes()));
+    } else {
+        ctx.arch_name = w(ctx.names.intern(in "aarch64".as_bytes()));
+    }
+    ctx
+}
+
+fn flag(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+
+fn list(inout pool: ChunkSeq[u64], inout rows: ChunkSeq[u64], in values: Slice[u64]) {
+    rows.push(pool.len());
+    rows.push(values.len());
+    pool.extend(in values);
+}
+
+pub fn world_function(
+    inout ctx: Cx,
+    name: u64,
+    start: u64,
+    end: u64,
+    own_effects: u64,
+    closure_effects: u64,
+    specialized: bool,
+    gate: bool,
+    in params: Slice[u64]
+) {
+    let index = ctx.world_fns.len() / WFW;
+    put_at(inout ctx.world_by_name, name, wrapping_add(index, 1));
+    ctx.world_fns.push(name);
+    ctx.world_fns.push(start);
+    ctx.world_fns.push(end);
+    ctx.world_fns.push(own_effects);
+    ctx.world_fns.push(closure_effects);
+    ctx.world_fns.push(flag(specialized));
+    ctx.world_fns.push(flag(gate));
+    list(inout ctx.pool, inout ctx.world_fns, in params);
+}
+
+pub fn constant_time(
+    inout ctx: Cx,
+    name: u64,
+    in secret: Slice[u64],
+    in declassify: Slice[u64],
+    in trusted: Slice[u64]
+) {
+    ctx.cap_const_time.push(name);
+    list(inout ctx.pool, inout ctx.cap_const_time, in secret);
+    list(inout ctx.pool, inout ctx.cap_const_time, in declassify);
+    list(inout ctx.pool, inout ctx.cap_const_time, in trusted);
+}
+
+pub fn realtime(inout ctx: Cx, name: u64, budget: Option[u64]) {
+    ctx.cap_realtime.push(name);
+    ctx.cap_realtime.push(flag(budget != Option::None));
+    ctx.cap_realtime.push(budget.unwrap_or(0));
+}
+
+pub fn det_float(inout ctx: Cx, name: u64, in allowed: Slice[u64], allow_fma: bool) {
+    ctx.cap_det_float.push(name);
+    list(inout ctx.pool, inout ctx.cap_det_float, in allowed);
+    ctx.cap_det_float.push(flag(allow_fma));
+}
+
+pub struct Emitted {
+    key: u64,
+    source: u64,
+    symbol: u64,
+    id: u32,
+    optimized: bool,
+    inlined: ChunkSeq[u64],
+    // Pairs of function id and symbol.
+    callees: ChunkSeq[u64],
+    bound: ChunkSeq[u64],
+    instance_error: Option[u64],
+    sret: u64,
+    sret_message: u64,
+    // Triples of name, layout tag and layout error message.
+    params: ChunkSeq[u64]
+}
+
+fn header(in meta: Emitted, inout words: ChunkSeq[u64]) -> bool {
+    if meta.callees.len() % CALLEE_WORDS != 0 || meta.params.len() % PARAM_WORDS != 0 {
+        return false;
+    }
+    words.push(meta.key);
+    words.push(meta.source);
+    words.push(meta.symbol);
+    words.push(w(meta.id));
+    words.push(flag(meta.optimized));
+    words.push(meta.inlined.len());
+    words.extend(in meta.inlined.as_slice());
+    words.push(meta.callees.len() / CALLEE_WORDS);
+    words.extend(in meta.callees.as_slice());
+    words.push(meta.bound.len());
+    words.extend(in meta.bound.as_slice());
+    match meta.instance_error {
+        Option::Some(msg) => {
+            words.push(1);
+            words.push(msg);
+        }
+        Option::None => {
+            words.push(0);
+            words.push(meta.sret);
+            words.push(meta.sret_message);
+            words.push(meta.params.len() / PARAM_WORDS);
+            words.extend(in meta.params.as_slice());
+        }
+    }
+    true
+}
+
+pub fn emit(inout ctx: Cx, in meta: Emitted, in f: Func, target: Target, in decls: Decls) -> bool {
+    if ctx.failed {
+        return false;
+    }
+    let mut words = ChunkSeq::new[u64]();
+    let caps = ctx.mode == MODE_CAPABILITIES;
+    let audit = caps || (ctx.requested & V_DF) != 0;
+    let stack = caps || (ctx.requested & V_STACK) != 0;
+    if !header(in meta, inout words)
+        || target.x86 != (ctx.arch == ARCH_X86_64)
+        || target.aarch64 != (ctx.arch == ARCH_AARCH64)
+        || target.canonicalize_nans != ctx.canonical_nan
+        || !function_section(in f, target, in decls, audit, stack, inout ctx.names, inout words)
+        || !append_function(inout ctx, in words.as_slice())
+    {
+        ctx.failed = true;
+        put(inout ctx.error_text, "invalid SH7 function, target or emission metadata");
+        return false;
+    }
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        ctx.original_blocks.push(w(b));
+        b = f.next_block(b);
+    }
+    true
+}

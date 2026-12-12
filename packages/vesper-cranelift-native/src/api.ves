@@ -1,0 +1,2222 @@
+// Typed API of the hosted source-to-object path. Module, Builder, Data and
+// Object are owned values. Entity numbers refer to the same tables used by
+// the CLIF optimizer and the machine lowering.
+use @vesper/check-data::util::{push_decimal, stage2_heap_mark, stage2_heap_reset};
+use self::clif_print::{function_text};
+use self::builder::{
+    Builder as NativeBuilder, BATCH_ICONST, BATCH_BINARY, BATCH_BINARY_IMM, BATCH_UNARY, BATCH_ICMP,
+    BATCH_ICMP_IMM, BATCH_CONVERT, BATCH_TERNARY, BATCH_LOAD, BATCH_STORE, BATCH_UNSIGNED_LOW_WORD,
+    BATCH_OP_SHIFT, BATCH_TY_SHIFT, BATCH_RESULT
+};
+use self::clif_apply::{EDIT_APPLIED};
+use self::clif_words::{WORDS_SHAPES, WORDS_SIMD, clif_function_words};
+use self::codes::{
+    Bin, BinImm, CallConv, Cv, Ext, IntCc, Lanes, Linkage, Load, MemFlag, Overflow, Store, Ternary,
+    Trap, TyCode, Un
+};
+use self::func::{AbiParam, Func, NONE, n32, w};
+use self::isa::{Config, config, missing_binary_format};
+use self::machine_cfg::{TARGET_X86, TARGET_PSHUFB};
+use self::module::{Module as NativeModule, binds_locally, copy_module, module_new_target};
+use self::bare::{BareTarget};
+use self::types::{TY_I64, lane_bits};
+pub use self::module::{Data};
+
+pub copy struct Value {
+    id: u32,
+}
+pub copy struct Block {
+    id: u32,
+}
+pub copy struct Ty {
+    code: u32,
+}
+pub copy struct Var {
+    id: u32,
+}
+pub copy struct Slot {
+    id: u32,
+}
+pub copy struct FuncRef {
+    id: u32,
+}
+pub copy struct SigRef {
+    id: u32,
+}
+pub copy struct GlobalValue {
+    id: u32,
+}
+pub copy struct FuncId {
+    id: u32,
+}
+pub copy struct DataId {
+    id: u32,
+}
+pub copy struct SigId {
+    id: u32,
+}
+
+pub fn invalid() -> u32 {
+    NONE
+}
+pub fn is_invalid(v: Value) -> bool {
+    v.id == invalid()
+}
+
+// ---------------------------------------------------------------------------
+// Types (`lane | log2(lanes) << 8`).
+
+pub fn ty_i8() -> Ty {
+    Ty { code: TyCode::I8 }
+}
+pub fn ty_i16() -> Ty {
+    Ty { code: TyCode::I16 }
+}
+pub fn ty_i32() -> Ty {
+    Ty { code: TyCode::I32 }
+}
+pub fn ty_i64() -> Ty {
+    Ty { code: TyCode::I64 }
+}
+pub fn ty_i128() -> Ty {
+    Ty { code: TyCode::I128 }
+}
+pub fn ty_f32() -> Ty {
+    Ty { code: TyCode::F32 }
+}
+pub fn ty_f64() -> Ty {
+    Ty { code: TyCode::F64 }
+}
+// `lanes_log2` of 4 makes I8X16 from I8.
+pub fn ty_vector(lane: Ty, lanes_log2: u32) -> Ty {
+    Ty { code: lane.code | (lanes_log2 << Lanes::Shift) }
+}
+
+// ---------------------------------------------------------------------------
+// Linkage, calling conventions, condition codes, memory flags, traps.
+
+pub fn linkage_import() -> u32 {
+    Linkage::Import
+}
+pub fn linkage_local() -> u32 {
+    Linkage::Local
+}
+pub fn linkage_preemptible() -> u32 {
+    Linkage::Preemptible
+}
+pub fn linkage_hidden() -> u32 {
+    Linkage::Hidden
+}
+pub fn linkage_export() -> u32 {
+    Linkage::Export
+}
+pub fn call_conv_default() -> u32 {
+    CallConv::Default
+}
+pub fn call_conv_system_v() -> u32 {
+    CallConv::SystemV
+}
+pub fn call_conv_windows_fastcall() -> u32 {
+    CallConv::WindowsFastcall
+}
+pub fn call_conv_apple_aarch64() -> u32 {
+    CallConv::AppleAarch64
+}
+pub fn call_conv_tail() -> u32 {
+    CallConv::Tail
+}
+
+pub fn cc_eq() -> u32 {
+    IntCc::Eq
+}
+pub fn cc_ne() -> u32 {
+    IntCc::Ne
+}
+pub fn cc_slt() -> u32 {
+    IntCc::Slt
+}
+pub fn cc_sge() -> u32 {
+    IntCc::Sge
+}
+pub fn cc_sgt() -> u32 {
+    IntCc::Sgt
+}
+pub fn cc_sle() -> u32 {
+    IntCc::Sle
+}
+pub fn cc_ult() -> u32 {
+    IntCc::Ult
+}
+pub fn cc_uge() -> u32 {
+    IntCc::Uge
+}
+pub fn cc_ugt() -> u32 {
+    IntCc::Ugt
+}
+pub fn cc_ule() -> u32 {
+    IntCc::Ule
+}
+
+pub fn mem_notrap() -> u32 {
+    MemFlag::Notrap
+}
+pub fn mem_aligned() -> u32 {
+    MemFlag::Aligned
+}
+pub fn mem_readonly() -> u32 {
+    MemFlag::Readonly
+}
+// `MemFlags::trusted()`: notrap and aligned.
+pub fn mem_trusted() -> u32 {
+    MemFlag::Notrap | MemFlag::Aligned
+}
+pub fn mem_big_endian() -> u32 {
+    MemFlag::BigEndian
+}
+pub fn mem_little_endian() -> u32 {
+    MemFlag::LittleEndian
+}
+pub fn mem_can_move() -> u32 {
+    MemFlag::CanMove
+}
+
+// Target architectures returned by `isa_triple_arch`.
+pub fn arch_other() -> u32 {
+    0
+}
+pub fn arch_x86_64() -> u32 {
+    1
+}
+pub fn arch_aarch64() -> u32 {
+    2
+}
+pub fn arch_riscv64() -> u32 {
+    3
+}
+
+pub fn trap_stack_overflow() -> u32 {
+    Trap::StackOverflow
+}
+pub fn trap_integer_overflow() -> u32 {
+    Trap::IntegerOverflow
+}
+pub fn trap_heap_out_of_bounds() -> u32 {
+    Trap::HeapOutOfBounds
+}
+pub fn trap_integer_division_by_zero() -> u32 {
+    Trap::IntegerDivisionByZero
+}
+// `TrapCode::user(n)`.
+pub fn trap_user(n: u32) -> u32 {
+    wrapping_add(Trap::UserBase, n)
+}
+pub fn ext_none() -> u32 {
+    Ext::Unextended
+}
+pub fn ext_uext() -> u32 {
+    Ext::Uext
+}
+pub fn ext_sext() -> u32 {
+    Ext::Sext
+}
+pub fn value_of_word(w: u64) -> Value {
+    Value { id: wrapping_u32(w) }
+}
+pub fn value_word(v: Value) -> u64 {
+    widen_u64(v.id)
+}
+pub fn block_of_word(w: u64) -> Block {
+    Block { id: wrapping_u32(w) }
+}
+pub fn block_word(blk: Block) -> u64 {
+    widen_u64(blk.id)
+}
+// A type code word (`codegen_swap::ty_code`).
+pub fn ty_of_word(w: u64) -> Ty {
+    Ty { code: wrapping_u32(w) }
+}
+pub fn var_of_word(w: u64) -> Var {
+    Var { id: wrapping_u32(w) }
+}
+pub fn var_word(x: Var) -> u64 {
+    widen_u64(x.id)
+}
+pub fn is_invalid_var(x: Var) -> bool {
+    x.id == invalid()
+}
+pub fn slot_of_word(w: u64) -> Slot {
+    Slot { id: wrapping_u32(w) }
+}
+pub fn slot_word(x: Slot) -> u64 {
+    widen_u64(x.id)
+}
+pub fn is_invalid_slot(x: Slot) -> bool {
+    x.id == invalid()
+}
+pub fn func_ref_of_word(w: u64) -> FuncRef {
+    FuncRef { id: wrapping_u32(w) }
+}
+pub fn func_ref_word(x: FuncRef) -> u64 {
+    widen_u64(x.id)
+}
+pub fn is_invalid_func_ref(x: FuncRef) -> bool {
+    x.id == invalid()
+}
+pub fn sig_ref_of_word(w: u64) -> SigRef {
+    SigRef { id: wrapping_u32(w) }
+}
+pub fn sig_ref_word(x: SigRef) -> u64 {
+    widen_u64(x.id)
+}
+pub fn is_invalid_sig_ref(x: SigRef) -> bool {
+    x.id == invalid()
+}
+pub fn global_value_of_word(w: u64) -> GlobalValue {
+    GlobalValue { id: wrapping_u32(w) }
+}
+pub fn global_value_word(x: GlobalValue) -> u64 {
+    widen_u64(x.id)
+}
+pub fn is_invalid_global_value(x: GlobalValue) -> bool {
+    x.id == invalid()
+}
+pub fn func_of_word(w: u64) -> FuncId {
+    FuncId { id: wrapping_u32(w) }
+}
+pub fn func_word(x: FuncId) -> u64 {
+    widen_u64(x.id)
+}
+pub fn is_invalid_func(x: FuncId) -> bool {
+    x.id == invalid()
+}
+pub fn data_of_word(w: u64) -> DataId {
+    DataId { id: wrapping_u32(w) }
+}
+pub fn data_word(x: DataId) -> u64 {
+    widen_u64(x.id)
+}
+pub fn is_invalid_data(x: DataId) -> bool {
+    x.id == invalid()
+}
+pub fn sig_of_word(w: u64) -> SigId {
+    SigId { id: wrapping_u32(w) }
+}
+pub fn sig_word(x: SigId) -> u64 {
+    widen_u64(x.id)
+}
+pub fn is_invalid_sig(x: SigId) -> bool {
+    x.id == invalid()
+}
+pub fn ty_word(t: Ty) -> u64 {
+    widen_u64(t.code)
+}
+
+copy struct Trampoline {
+    target: u32,
+    key: u64,
+    function: u32,
+}
+
+pub struct Module {
+    raw: NativeModule,
+    config: Config,
+    trampolines: ChunkSeq[Trampoline],
+    keep_clif: bool,
+    clif: ChunkSeq[u8],
+}
+
+pub struct Builder {
+    raw: NativeBuilder,
+    helpers: ChunkSeq[Func],
+}
+
+pub struct Object {
+    bytes: ChunkSeq[u8],
+}
+
+fn snapshot(in m: Module) -> Module {
+    let mut records = ChunkSeq::with_capacity[Trampoline](m.trampolines.len());
+    for i in 0..m.trampolines.len() {
+        match m.trampolines.try_get(i) {
+            Option::Some(t) =>
+                records.push(Trampoline { target: t.target, key: t.key, function: t.function }),
+            Option::None => {},
+        }
+    }
+    let c = m.config;
+    Module {
+        raw: copy_module(in m.raw),
+        config: Config {
+            bits: c.bits,
+            bare: c.bare,
+            format: c.format,
+            cc: c.cc,
+            avx: c.avx,
+            avx2: c.avx2,
+            fma: c.fma,
+            avx512f: c.avx512f,
+            avx512vl: c.avx512vl,
+            split: c.split,
+            unwind: c.unwind
+        },
+        trampolines: records,
+        keep_clif: m.keep_clif,
+        clif: module_clif(in m)
+    }
+}
+
+// The caller has drained every builder since the checkpoint. Only the
+// module can escape. Measure the high copy before overwriting any scratch
+// to ensure the destination cannot overlap its source.
+pub fn compact_module(in m: Module, checkpoint: u64) -> Module {
+    let top = stage2_heap_mark();
+    let high = snapshot(in m);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if checkpoint == 0 || top < checkpoint || need > wrapping_sub(top, checkpoint) {
+        return high;
+    }
+    stage2_heap_reset(checkpoint);
+    snapshot(in high)
+}
+
+const DEFAULT_NAME: Str = "vesper";
+const NEW_ERROR: Str = "SH7 could not construct the target or serialize the object";
+const UNKNOWN_FORMAT: Str = "Backend error: binary format is unknown";
+
+pub fn module_new(in triple: Slice[u8], in flags: Slice[u8], in name: Slice[u8]) -> Option[Module] {
+    let cfg = match config(in triple, in flags) {
+        Option::Some(c) => c,
+        Option::None => return Option::None,
+    };
+    let built = if name.len() == 0 {
+        module_new_target(in DEFAULT_NAME.as_bytes(), cfg.bits, cfg.format, cfg.bare)
+    } else {
+        module_new_target(in name, cfg.bits, cfg.format, cfg.bare)
+    };
+    match built {
+        Option::Some(m) => {
+            let mut raw = m;
+            raw.split = cfg.split;
+            raw.emit_dwarf = cfg.unwind;
+            Option::Some(Module {
+                raw: raw,
+                config: cfg,
+                trampolines: ChunkSeq::new[Trampoline](),
+                keep_clif: false,
+                clif: ChunkSeq::new[u8]()
+            })
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Reconstruct the target diagnostic without mutable last-error state.
+pub fn module_new_error(in triple: Slice[u8]) -> ChunkSeq[u8] {
+    if !missing_binary_format(in triple) {
+        return new_error_text();
+    }
+    let mut reason = ChunkSeq::new[u8]();
+    reason.extend(in UNKNOWN_FORMAT.as_bytes());
+    reason
+}
+
+// No thread-local state crosses failed construction or a consumed module.
+pub fn new_error_text() -> ChunkSeq[u8] {
+    let mut reason = ChunkSeq::new[u8]();
+    reason.extend(in NEW_ERROR.as_bytes());
+    reason
+}
+
+pub fn new_error_len() -> u64 {
+    NEW_ERROR.len()
+}
+
+pub fn module_free(sink m: Module) {}
+pub fn module_error_len(in m: Module) -> u64 {
+    m.raw.error.len()
+}
+pub fn module_error_text(in m: Module) -> ChunkSeq[u8] {
+    m.raw.error_text()
+}
+
+// Toggling retention affects future definitions only. Callers record a
+// byte offset before issuing a definition and collect its suffix afterward.
+pub fn module_keep_clif(inout m: Module, keep: bool) {
+    m.keep_clif = keep;
+}
+
+pub fn module_clif_len(in m: Module) -> u64 {
+    m.clif.len()
+}
+
+pub fn module_clif_from(in m: Module, from: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if from < m.clif.len() {
+        text.extend(in m.clif[from..m.clif.len()]);
+    }
+    text
+}
+
+pub fn module_clif(in m: Module) -> ChunkSeq[u8] {
+    module_clif_from(in m, 0)
+}
+pub fn module_pointer_type(in m: Module) -> Ty {
+    ty_i64()
+}
+pub fn module_code_bytes(in m: Module) -> u64 {
+    m.raw.code.len()
+}
+pub fn module_kind(in m: Module) -> u32 {
+    if m.config.bare == BareTarget::Hosted || m.config.bare == BareTarget::Rv64Linux {
+        module_object()
+    } else {
+        module_freestanding()
+    }
+}
+pub fn module_last_traps(in m: Module) -> ChunkSeq[u64] {
+    let mut records = ChunkSeq::new[u64]();
+    records.extend(in m.raw.last_traps.as_slice());
+    records
+}
+pub fn module_last_code(in m: Module) -> ChunkSeq[u8] {
+    m.raw.last_code()
+}
+pub fn module_last_relocs(in m: Module) -> ChunkSeq[u64] {
+    m.raw.last_relocs()
+}
+pub fn reloc_target_function() -> u64 {
+    w(self::codes::RelocTarget::Function)
+}
+pub fn reloc_target_data() -> u64 {
+    w(self::codes::RelocTarget::Data)
+}
+pub fn reloc_target_libcall() -> u64 {
+    w(self::codes::RelocTarget::Libcall)
+}
+pub fn reloc_target_known_symbol() -> u64 {
+    w(self::codes::RelocTarget::KnownSymbol)
+}
+pub fn reloc_target_function_offset() -> u64 {
+    w(self::codes::RelocTarget::FunctionOffset)
+}
+pub fn reloc_target_user_name() -> u64 {
+    w(self::codes::RelocTarget::UserName)
+}
+pub fn module_object() -> u32 {
+    0
+}
+pub fn module_jit() -> u32 {
+    1
+}
+pub fn module_freestanding() -> u32 {
+    2
+}
+
+pub fn isa_triple_arch(in m: Module) -> u32 {
+    if m.config.bare == BareTarget::Rv64 || m.config.bare == BareTarget::Rv64Linux {
+        arch_riscv64()
+    } else if (m.config.bits & TARGET_X86) != 0 {
+        arch_x86_64()
+    } else {
+        arch_aarch64()
+    }
+}
+pub fn has_x86_pshufb_lowering(in m: Module) -> bool {
+    (m.config.bits & TARGET_PSHUFB) != 0
+}
+
+enum Profile: _ {
+    Baseline128 = 0,
+    Avx2 = 1,
+    Avx512 = 2,
+}
+
+pub fn isa_profile_enabled(in m: Module, profile: u32) -> bool {
+    if profile == Profile::Baseline128 {
+        true
+    } else if profile == Profile::Avx2 {
+        m.config.avx2 && m.config.fma
+    } else {
+        profile == Profile::Avx512 && m.config.avx512f && m.config.avx512vl
+    }
+}
+
+pub fn sig_new(inout m: Module, call_conv: u32) -> SigId {
+    let cc = if call_conv == CallConv::Default {
+        m.config.cc
+    } else {
+        call_conv
+    };
+    SigId { id: m.raw.sig_new(cc) }
+}
+
+pub fn sig_param_ext(inout m: Module, sig: SigId, ty: Ty, ext: u32) {
+    let _ = m.raw.sig_append(sig.id, AbiParam { ty: ty.code, ext: ext }, false);
+}
+pub fn sig_return_ext(inout m: Module, sig: SigId, ty: Ty, ext: u32) {
+    let _ = m.raw.sig_append(sig.id, AbiParam { ty: ty.code, ext: ext }, true);
+}
+pub fn sig_param(inout m: Module, sig: SigId, ty: Ty) {
+    sig_param_ext(inout m, sig, ty, Ext::Unextended);
+}
+pub fn sig_return(inout m: Module, sig: SigId, ty: Ty) {
+    sig_return_ext(inout m, sig, ty, Ext::Unextended);
+}
+
+pub fn declare_function(inout m: Module, in name: Slice[u8], linkage: u32, sig: SigId) -> FuncId {
+    FuncId { id: m.raw.declare_function(in name, linkage, sig.id) }
+}
+pub fn declare_data(inout m: Module, in name: Slice[u8], linkage: u32, writable: bool) -> DataId {
+    DataId { id: m.raw.declare_data(in name, linkage, writable, false) }
+}
+pub fn declare_anonymous_data(inout m: Module, writable: bool, tls: bool) -> DataId {
+    DataId { id: m.raw.declare_anonymous_data(writable, tls) }
+}
+pub fn intern_readonly_data(inout m: Module, in bytes: Slice[u8], align: u64) -> DataId {
+    DataId { id: m.raw.intern_readonly_data(in bytes, align) }
+}
+
+pub fn module_function_count(in m: Module) -> u32 {
+    m.raw.next_function_index()
+}
+pub fn module_function_at(inout m: Module, i: u32) -> Option[FuncId] {
+    if i < module_function_count(in m) {
+        Option::Some(FuncId { id: i })
+    } else {
+        Option::None
+    }
+}
+pub fn module_get_function(inout m: Module, in name: Slice[u8]) -> Option[FuncId] {
+    let id = m.raw.find(in name, true);
+    module_function_at(inout m, id)
+}
+pub fn module_function_name(in m: Module, func: FuncId) -> ChunkSeq[u8] {
+    m.raw.symbol_name(func.id, true)
+}
+pub fn module_function_linkage(inout m: Module, func: FuncId) -> u32 {
+    m.raw.function_linkage(func.id)
+}
+pub fn module_function_signature(inout m: Module, func: FuncId) -> SigId {
+    SigId { id: m.raw.function_signature(func.id) }
+}
+pub fn module_data_count(in m: Module) -> u32 {
+    m.raw.next_data_index()
+}
+pub fn module_data_at(inout m: Module, i: u32) -> Option[DataId] {
+    if i < module_data_count(in m) {
+        Option::Some(DataId { id: i })
+    } else {
+        Option::None
+    }
+}
+pub fn module_get_data(inout m: Module, in name: Slice[u8]) -> Option[DataId] {
+    let id = m.raw.find(in name, false);
+    module_data_at(inout m, id)
+}
+pub fn module_data_name(in m: Module, data: DataId) -> ChunkSeq[u8] {
+    m.raw.symbol_name(data.id, false)
+}
+pub fn module_data_linkage(inout m: Module, data: DataId) -> u32 {
+    m.raw.data_linkage(data.id)
+}
+
+pub fn data_new() -> Option[Data] {
+    Option::Some(self::module::data_new())
+}
+pub fn data_free(sink d: Data) {}
+pub fn data_define(inout d: Data, in bytes: Slice[u8]) {
+    d.define(in bytes);
+}
+pub fn data_zeroinit(inout d: Data, size: u64) {
+    d.zeroinit(size);
+}
+pub fn data_align(inout d: Data, align: u64) {
+    d.set_align(align);
+}
+pub fn data_func_addr(inout d: Data, in m: Module, offset: u32, func: FuncId) {
+    d.func_addr(w(offset), func.id);
+}
+pub fn data_data_addr(inout d: Data, in m: Module, offset: u32, data: DataId, addend: i64) {
+    d.data_addr(w(offset), data.id, wrapping_u64(addend));
+}
+pub fn define_data(inout m: Module, data: DataId, sink d: Data) -> bool {
+    m.raw.define_data(data.id, sink d)
+}
+
+pub fn module_finish(sink m: Module) -> Option[Object] {
+    if module_error_len(in m) != 0 {
+        return Option::None;
+    }
+    let bytes = m.raw.finish();
+    if bytes.len() == 0 {
+        return Option::None;
+    }
+    Option::Some(Object { bytes: bytes })
+}
+pub fn object_len(in o: Object) -> u64 {
+    o.bytes.len()
+}
+pub fn object_bytes(sink o: Object) -> ChunkSeq[u8] {
+    o.bytes
+}
+pub fn object_free(sink o: Object) {}
+
+// Builders and imports.
+
+pub fn builder_new(in m: Module, sig: SigId) -> Option[Builder] {
+    match m.raw.builder_for(sig.id) {
+        Option::Some(raw) => Option::Some(Builder { raw: raw, helpers: ChunkSeq::new[Func]() }),
+        Option::None => Option::None,
+    }
+}
+
+pub fn builder_error_len(in b: Builder) -> u64 {
+    b.raw.error.len()
+}
+
+pub fn import_function(inout b: Builder, inout m: Module, func: FuncId) -> FuncRef {
+    let id = m.raw.import_function(inout b.raw, func.id);
+    if id == NONE {
+        b.raw.fail("unknown function import");
+    }
+    FuncRef { id: id }
+}
+
+pub fn import_function_colocated(
+    inout b: Builder,
+    inout m: Module,
+    func: FuncId,
+    colocated: bool
+) -> FuncRef {
+    let reference = import_function(inout b, inout m, func);
+    if reference.id != NONE {
+        b.raw.set_import_colocated(reference.id, colocated);
+    }
+    reference
+}
+
+pub fn import_signature(inout b: Builder, in m: Module, sig: SigId) -> SigRef {
+    let (data, abi) = m.raw.abi_of(sig.id);
+    if data.cc == NONE {
+        b.raw.fail("unknown signature import");
+        return SigRef { id: NONE };
+    }
+    let split = w(data.pn);
+    let end = abi.len();
+    let all = abi.as_slice();
+    SigRef { id: b.raw.import_signature(data.cc, in all[0..split], in all[split..end]) }
+}
+
+pub fn import_data_colocated(
+    inout b: Builder,
+    in m: Module,
+    data: DataId,
+    colocated: bool
+) -> GlobalValue {
+    if data.id >= module_data_count(in m) {
+        b.raw.fail("unknown data import");
+        return GlobalValue { id: NONE };
+    }
+    GlobalValue { id: b.raw.import_data(data.id, colocated, false) }
+}
+pub fn import_data(inout b: Builder, in m: Module, data: DataId) -> GlobalValue {
+    let colocated = binds_locally(m.raw.data_linkage(data.id));
+    import_data_colocated(inout b, in m, data, colocated)
+}
+
+pub fn create_block(inout b: Builder) -> Block {
+    Block { id: b.raw.create_block() }
+}
+pub fn append_block_param(inout b: Builder, blk: Block, ty: Ty) -> Value {
+    Value { id: b.raw.append_block_param(blk.id, ty.code) }
+}
+pub fn append_block_params_for_function_params(inout b: Builder, blk: Block) -> u32 {
+    b.raw.append_block_params_for_function_params(blk.id)
+}
+pub fn block_param(inout b: Builder, blk: Block, i: u32) -> Value {
+    Value { id: b.raw.block_param(blk.id, i) }
+}
+pub fn switch_to_block(inout b: Builder, blk: Block) {
+    b.raw.switch_to_block(blk.id);
+}
+pub fn seal_block(inout b: Builder, blk: Block) {
+    b.raw.seal_block(blk.id);
+}
+pub fn seal_all_blocks(inout b: Builder) {
+    b.raw.seal_all_blocks();
+}
+pub fn declare_var(inout b: Builder, ty: Ty) -> Var {
+    Var { id: b.raw.declare_var(ty.code) }
+}
+pub fn def_var(inout b: Builder, var: Var, v: Value) {
+    b.raw.def_var(var.id, v.id);
+}
+pub fn use_var(inout b: Builder, var: Var) -> Value {
+    Value { id: b.raw.use_var(var.id) }
+}
+pub fn create_stack_slot(inout b: Builder, size: u32, align_shift: u32) -> Slot {
+    Slot { id: b.raw.stack_slot(size, align_shift) }
+}
+// Result `i` of the last instruction emitted (the overflow flag of
+// `ins_uadd_overflow` is result 1).
+pub fn inst_result(inout b: Builder, i: u32) -> Value {
+    Value { id: b.raw.inst_result(i) }
+}
+pub fn value_type(inout b: Builder, v: Value) -> Ty {
+    Ty { code: b.raw.value_type(v.id) }
+}
+pub fn ins_binary(inout b: Builder, op: u32, x: Value, y: Value) -> Value {
+    Value { id: b.raw.binary(op, x.id, y.id) }
+}
+pub fn ins_binary_imm(inout b: Builder, op: u32, x: Value, imm: i64) -> Value {
+    Value { id: b.raw.binary_imm(op, x.id, wrapping_u64(imm)) }
+}
+pub fn ins_unary(inout b: Builder, op: u32, x: Value) -> Value {
+    Value { id: b.raw.unary(op, x.id) }
+}
+pub fn ins_convert(inout b: Builder, op: u32, ty: Ty, x: Value) -> Value {
+    Value { id: b.raw.convert(op, ty.code, x.id) }
+}
+pub fn ins_overflow(inout b: Builder, op: u32, x: Value, y: Value) -> Value {
+    Value { id: b.raw.overflow(op, x.id, y.id) }
+}
+
+pub fn ins_iconst(inout b: Builder, ty: Ty, imm: i64) -> Value {
+    Value { id: b.raw.iconst(ty.code, wrapping_u64(imm)) }
+}
+pub fn ins_f32const(inout b: Builder, bits: u32) -> Value {
+    Value { id: b.raw.f32const(bits) }
+}
+pub fn ins_f64const(inout b: Builder, bits: u64) -> Value {
+    Value { id: b.raw.f64const(bits) }
+}
+pub fn ins_iadd(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Iadd, x, y)
+}
+pub fn ins_isub(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Isub, x, y)
+}
+pub fn ins_imul(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Imul, x, y)
+}
+pub fn ins_udiv(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Udiv, x, y)
+}
+pub fn ins_sdiv(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Sdiv, x, y)
+}
+pub fn ins_urem(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Urem, x, y)
+}
+pub fn ins_srem(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Srem, x, y)
+}
+pub fn ins_umulhi(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Umulhi, x, y)
+}
+pub fn ins_smulhi(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Smulhi, x, y)
+}
+pub fn ins_band(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Band, x, y)
+}
+pub fn ins_bor(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Bor, x, y)
+}
+pub fn ins_bxor(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Bxor, x, y)
+}
+pub fn ins_band_not(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::BandNot, x, y)
+}
+pub fn ins_ishl(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Ishl, x, y)
+}
+pub fn ins_ushr(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Ushr, x, y)
+}
+pub fn ins_sshr(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Sshr, x, y)
+}
+pub fn ins_rotl(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Rotl, x, y)
+}
+pub fn ins_rotr(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Rotr, x, y)
+}
+pub fn ins_umin(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Umin, x, y)
+}
+pub fn ins_umax(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Umax, x, y)
+}
+pub fn ins_smin(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Smin, x, y)
+}
+pub fn ins_smax(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Smax, x, y)
+}
+pub fn ins_fadd(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Fadd, x, y)
+}
+pub fn ins_fsub(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Fsub, x, y)
+}
+pub fn ins_fmul(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Fmul, x, y)
+}
+pub fn ins_fdiv(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Fdiv, x, y)
+}
+pub fn ins_iadd_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+    ins_binary_imm(inout b, BinImm::IaddImm, x, imm)
+}
+pub fn ins_imul_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+    ins_binary_imm(inout b, BinImm::ImulImm, x, imm)
+}
+pub fn ins_band_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+    ins_binary_imm(inout b, BinImm::BandImm, x, imm)
+}
+pub fn ins_bor_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+    ins_binary_imm(inout b, BinImm::BorImm, x, imm)
+}
+pub fn ins_bxor_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+    ins_binary_imm(inout b, BinImm::BxorImm, x, imm)
+}
+pub fn ins_ishl_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+    ins_binary_imm(inout b, BinImm::IshlImm, x, imm)
+}
+pub fn ins_ushr_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+    ins_binary_imm(inout b, BinImm::UshrImm, x, imm)
+}
+pub fn ins_sshr_imm(inout b: Builder, x: Value, imm: i64) -> Value {
+    ins_binary_imm(inout b, BinImm::SshrImm, x, imm)
+}
+pub fn ins_ineg(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Ineg, x)
+}
+pub fn ins_bnot(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Bnot, x)
+}
+pub fn ins_clz(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Clz, x)
+}
+pub fn ins_ctz(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Ctz, x)
+}
+pub fn ins_popcnt(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Popcnt, x)
+}
+pub fn ins_bswap(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Bswap, x)
+}
+pub fn ins_fneg(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Fneg, x)
+}
+pub fn ins_fabs(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Fabs, x)
+}
+pub fn ins_uextend(inout b: Builder, ty: Ty, x: Value) -> Value {
+    ins_convert(inout b, Cv::Uextend, ty, x)
+}
+pub fn ins_sextend(inout b: Builder, ty: Ty, x: Value) -> Value {
+    ins_convert(inout b, Cv::Sextend, ty, x)
+}
+pub fn ins_ireduce(inout b: Builder, ty: Ty, x: Value) -> Value {
+    ins_convert(inout b, Cv::Ireduce, ty, x)
+}
+pub fn ins_bitcast(inout b: Builder, ty: Ty, x: Value) -> Value {
+    ins_convert(inout b, Cv::Bitcast, ty, x)
+}
+pub fn ins_uadd_overflow(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_overflow(inout b, Overflow::UaddOverflow, x, y)
+}
+pub fn ins_umul_overflow(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_overflow(inout b, Overflow::UmulOverflow, x, y)
+}
+// `x * y` as unsigned 64-bit words and the flag that it overflowed
+// (`native::umul_overflow`). Cranelift's RISC-V backend has no lowering for
+// `umul_overflow`, so there the product and its high word are taken apart;
+// every other target keeps the one instruction.
+pub fn unsigned_product(inout b: Builder, in m: Module, x: Value, y: Value) -> (Value, Value) {
+    if isa_triple_arch(in m) == arch_riscv64() {
+        let product = ins_imul(inout b, x, y);
+        let high = ins_umulhi(inout b, x, y);
+        let overflow = ins_icmp_imm(inout b, cc_ne(), high, 0);
+        (product, overflow)
+    } else {
+        let product = ins_umul_overflow(inout b, x, y);
+        (product, inst_result(inout b, 1))
+    }
+}
+pub fn ins_swizzle(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_binary(inout b, Bin::Swizzle, x, y)
+}
+pub fn ins_vany_true(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::VanyTrue, x)
+}
+pub fn ins_vall_true(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::VallTrue, x)
+}
+pub fn ins_vhigh_bits(inout b: Builder, ty: Ty, x: Value) -> Value {
+    ins_convert(inout b, Cv::VhighBits, ty, x)
+}
+pub fn ins_smul_overflow(inout b: Builder, x: Value, y: Value) -> Value {
+    ins_overflow(inout b, Overflow::SmulOverflow, x, y)
+}
+pub fn ins_icmp(inout b: Builder, cc: u32, x: Value, y: Value) -> Value {
+    Value { id: b.raw.icmp(cc, x.id, y.id) }
+}
+pub fn ins_icmp_imm(inout b: Builder, cc: u32, x: Value, imm: i64) -> Value {
+    Value { id: b.raw.icmp_imm(cc, x.id, wrapping_u64(imm)) }
+}
+pub fn ins_fcmp(inout b: Builder, cc: u32, x: Value, y: Value) -> Value {
+    Value { id: b.raw.fcmp(cc, x.id, y.id) }
+}
+pub fn ins_select(inout b: Builder, c: Value, x: Value, y: Value) -> Value {
+    Value { id: b.raw.ternary(Ternary::Select, c.id, x.id, y.id) }
+}
+pub fn ins_fma(inout b: Builder, x: Value, y: Value, z: Value) -> Value {
+    Value { id: b.raw.ternary(Ternary::Fma, x.id, y.id, z.id) }
+}
+pub fn ins_bitselect(inout b: Builder, c: Value, x: Value, y: Value) -> Value {
+    Value { id: b.raw.ternary(Ternary::Bitselect, c.id, x.id, y.id) }
+}
+
+// Memory. `op` 1 is `load`; 2-7 are uload8, sload8, uload16, sload16,
+// uload32, sload32. Stores: 1 store, 2 istore8, 3 istore16, 4 istore32.
+
+pub fn ins_load(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+    Value { id: b.raw.load(Load::Load, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset))) }
+}
+pub fn ins_uload8(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+    Value { id: b.raw.load(Load::Uload8, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset))) }
+}
+pub fn ins_sload8(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+    Value { id: b.raw.load(Load::Sload8, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset))) }
+}
+pub fn ins_uload16(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+    Value {
+        id: b.raw.load(Load::Uload16, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset)))
+    }
+}
+pub fn ins_sload16(inout b: Builder, ty: Ty, flags: u32, addr: Value, offset: i32) -> Value {
+    Value {
+        id: b.raw.load(Load::Sload16, ty.code, flags, addr.id, wrapping_u64(widen_i64(offset)))
+    }
+}
+pub fn ins_uload32(inout b: Builder, flags: u32, addr: Value, offset: i32) -> Value {
+    Value { id: b.raw.load(Load::Uload32, TY_I64, flags, addr.id, wrapping_u64(widen_i64(offset))) }
+}
+pub fn ins_sload32(inout b: Builder, flags: u32, addr: Value, offset: i32) -> Value {
+    Value { id: b.raw.load(Load::Sload32, TY_I64, flags, addr.id, wrapping_u64(widen_i64(offset))) }
+}
+pub fn ins_store(inout b: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
+    b.raw.store(Store::Store, flags, x.id, addr.id, wrapping_u64(widen_i64(offset)));
+}
+pub fn ins_istore8(inout b: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
+    b.raw.store(Store::Istore8, flags, x.id, addr.id, wrapping_u64(widen_i64(offset)));
+}
+pub fn ins_istore16(inout b: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
+    b.raw.store(Store::Istore16, flags, x.id, addr.id, wrapping_u64(widen_i64(offset)));
+}
+pub fn ins_istore32(inout b: Builder, flags: u32, x: Value, addr: Value, offset: i32) {
+    b.raw.store(Store::Istore32, flags, x.id, addr.id, wrapping_u64(widen_i64(offset)));
+}
+pub fn ins_stack_addr(inout b: Builder, ty: Ty, slot: Slot, offset: i32) -> Value {
+    Value { id: b.raw.stack_addr(ty.code, slot.id, wrapping_u64(widen_i64(offset))) }
+}
+pub fn ins_stack_load(inout b: Builder, ty: Ty, slot: Slot, offset: i32) -> Value {
+    Value { id: b.raw.stack_load(ty.code, slot.id, wrapping_u64(widen_i64(offset))) }
+}
+pub fn ins_stack_store(inout b: Builder, x: Value, slot: Slot, offset: i32) {
+    b.raw.stack_store(x.id, slot.id, wrapping_u64(widen_i64(offset)));
+}
+pub fn ins_extractlane(inout b: Builder, x: Value, lane: u32) -> Value {
+    Value { id: b.raw.extractlane(x.id, lane) }
+}
+pub fn ins_insertlane(inout b: Builder, x: Value, y: Value, lane: u32) -> Value {
+    Value { id: b.raw.insertlane(x.id, y.id, lane) }
+}
+pub fn ins_splat(inout b: Builder, ty: Ty, x: Value) -> Value {
+    ins_convert(inout b, Cv::Splat, ty, x)
+}
+pub fn ins_vconst(inout b: Builder, ty: Ty, in bytes: Slice[u8]) -> Value {
+    Value { id: b.raw.vconst(ty.code, in bytes) }
+}
+pub fn ins_shuffle(inout b: Builder, x: Value, y: Value, in mask: Slice[u8]) -> Value {
+    Value { id: b.raw.shuffle(x.id, y.id, in mask) }
+}
+// `op` 1 add, 2 sub, 3 and, 4 nand, 5 or, 6 xor, 7 xchg, 8 umin, 9 umax,
+// 10 smin, 11 smax.
+pub fn ins_atomic_rmw(
+    inout b: Builder,
+    op: u32,
+    ty: Ty,
+    flags: u32,
+    addr: Value,
+    x: Value
+) -> Value {
+    Value { id: b.raw.atomic_rmw(op, ty.code, flags, addr.id, x.id) }
+}
+pub fn ins_atomic_load(inout b: Builder, ty: Ty, flags: u32, addr: Value) -> Value {
+    Value { id: b.raw.atomic_load(ty.code, flags, addr.id) }
+}
+pub fn ins_atomic_store(inout b: Builder, flags: u32, x: Value, addr: Value) {
+    b.raw.atomic_store(flags, x.id, addr.id);
+}
+pub fn ins_atomic_cas(
+    inout b: Builder,
+    flags: u32,
+    addr: Value,
+    expected: Value,
+    replacement: Value
+) -> Value {
+    Value { id: b.raw.atomic_cas(flags, addr.id, expected.id, replacement.id) }
+}
+// Returns `lo`; read `hi` with `inst_result(inout b, 1)`.
+pub fn ins_isplit(inout b: Builder, x: Value) -> Value {
+    Value { id: b.raw.isplit(x.id) }
+}
+pub fn ins_iconcat(inout b: Builder, lo: Value, hi: Value) -> Value {
+    Value { id: b.raw.iconcat(lo.id, hi.id) }
+}
+pub fn ins_func_addr(inout b: Builder, ty: Ty, f: FuncRef) -> Value {
+    Value { id: b.raw.func_addr(ty.code, f.id) }
+}
+pub fn ins_symbol_value(inout b: Builder, ty: Ty, gv: GlobalValue) -> Value {
+    Value { id: b.raw.symbol_value(ty.code, gv.id) }
+}
+pub fn ins_global_value(inout b: Builder, ty: Ty, gv: GlobalValue) -> Value {
+    Value { id: b.raw.global_value(ty.code, gv.id) }
+}
+
+// Control flow. Argument lists are sequences of value numbers (`vals`
+// builds one); the 0-3 argument forms need none.
+pub fn vals1(a: Value) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::with_capacity[u32](1);
+    s.push(a.id);
+    s
+}
+pub fn vals2(a: Value, c: Value) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::with_capacity[u32](2);
+    s.push(a.id);
+    s.push(c.id);
+    s
+}
+pub fn vals3(a: Value, c: Value, d: Value) -> ChunkSeq[u32] {
+    let mut s = ChunkSeq::with_capacity[u32](3);
+    s.push(a.id);
+    s.push(c.id);
+    s.push(d.id);
+    s
+}
+pub fn ins_call(inout b: Builder, f: FuncRef, in args: Slice[u32]) -> u32 {
+    b.raw.call(f.id, in args)
+}
+// A call with one result.
+pub fn ins_call1(inout b: Builder, f: FuncRef, in args: Slice[u32]) -> Value {
+    b.raw.call(f.id, in args);
+    inst_result(inout b, 0)
+}
+pub fn ins_call_indirect(inout b: Builder, sig: SigRef, callee: Value, in args: Slice[u32]) -> u32 {
+    b.raw.call_indirect(sig.id, callee.id, in args)
+}
+pub fn ins_jump(inout b: Builder, blk: Block, in args: Slice[u32]) {
+    b.raw.jump(blk.id, in args);
+}
+pub fn ins_jump0(inout b: Builder, blk: Block) {
+    let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    b.raw.jump(blk.id, in none.as_slice());
+}
+pub fn ins_brif(
+    inout b: Builder,
+    c: Value,
+    yes: Block,
+    in yes_args: Slice[u32],
+    no: Block,
+    in no_args: Slice[u32]
+) {
+    b.raw.brif(c.id, yes.id, in yes_args, no.id, in no_args);
+}
+pub fn ins_brif0(inout b: Builder, c: Value, yes: Block, no: Block) {
+    let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    b.raw.brif(c.id, yes.id, in none.as_slice(), no.id, in none.as_slice());
+}
+pub fn ins_return(inout b: Builder, in vals: Slice[u32]) {
+    b.raw.return_(in vals);
+}
+pub fn ins_return1(inout b: Builder, v: Value) {
+    let vs = vals1(v);
+    b.raw.return_(in vs.as_slice());
+}
+pub fn ins_trap(inout b: Builder, code: u32) {
+    b.raw.trap(code);
+}
+pub fn ins_trapnz(inout b: Builder, c: Value, code: u32) {
+    b.raw.trap_if(c.id, true, code);
+}
+pub fn ins_trapz(inout b: Builder, c: Value, code: u32) {
+    b.raw.trap_if(c.id, false, code);
+}
+pub fn unsigned_low_words(inout b: Builder, lhs: Value, rhs: Value) -> (Value, Value) {
+    let mut query = ChunkSeq::new[u64]();
+    query.push(BATCH_UNSIGNED_LOW_WORD);
+    query.push(batch_value(lhs));
+    query.push(BATCH_UNSIGNED_LOW_WORD);
+    query.push(batch_value(rhs));
+    let mut answers = ChunkSeq::new[u32]();
+    answers.push(invalid());
+    answers.push(invalid());
+    let _ = emit(inout b, in query.as_slice(), inout answers.as_slice_mut());
+    (
+        Value { id: answers.try_get(0).unwrap_or(invalid()) },
+        Value { id: answers.try_get(1).unwrap_or(invalid()) }
+    )
+}
+
+pub fn batch_ref(i: u32) -> u64 {
+    BATCH_RESULT | widen_u64(i)
+}
+pub fn batch_value(v: Value) -> u64 {
+    widen_u64(v.id)
+}
+fn head(kind: u64, op: u32, ty: u32) -> u64 {
+    kind | (widen_u64(op) << BATCH_OP_SHIFT) | (widen_u64(ty) << BATCH_TY_SHIFT)
+}
+pub fn batch_iconst(inout code: ChunkSeq[u64], ty: Ty, imm: i64) {
+    code.push(head(BATCH_ICONST, 0, ty.code));
+    code.push(wrapping_u64(imm));
+}
+pub fn batch_binary(inout code: ChunkSeq[u64], op: u32, x: u64, y: u64) {
+    code.push(head(BATCH_BINARY, op, 0));
+    code.push(x);
+    code.push(y);
+}
+pub fn batch_binary_imm(inout code: ChunkSeq[u64], op: u32, x: u64, imm: i64) {
+    code.push(head(BATCH_BINARY_IMM, op, 0));
+    code.push(x);
+    code.push(wrapping_u64(imm));
+}
+pub fn batch_unary(inout code: ChunkSeq[u64], op: u32, x: u64) {
+    code.push(head(BATCH_UNARY, op, 0));
+    code.push(x);
+}
+pub fn batch_icmp(inout code: ChunkSeq[u64], cc: u32, x: u64, y: u64) {
+    code.push(head(BATCH_ICMP, cc, 0));
+    code.push(x);
+    code.push(y);
+}
+pub fn batch_icmp_imm(inout code: ChunkSeq[u64], cc: u32, x: u64, imm: i64) {
+    code.push(head(BATCH_ICMP_IMM, cc, 0));
+    code.push(x);
+    code.push(wrapping_u64(imm));
+}
+pub fn batch_select(inout code: ChunkSeq[u64], c: u64, x: u64, y: u64) {
+    code.push(head(BATCH_TERNARY, Ternary::Select, 0));
+    code.push(c);
+    code.push(x);
+    code.push(y);
+}
+pub fn batch_convert(inout code: ChunkSeq[u64], op: u32, ty: Ty, x: u64) {
+    code.push(head(BATCH_CONVERT, op, ty.code));
+    code.push(x);
+}
+pub fn batch_uload8(inout code: ChunkSeq[u64], ty: Ty, flags: u32, addr: u64, offset: i32) {
+    code.push(head(BATCH_LOAD, Load::Uload8, ty.code));
+    code.push(widen_u64(flags));
+    code.push(addr);
+    code.push(wrapping_u64(widen_i64(offset)));
+}
+pub fn batch_store(inout code: ChunkSeq[u64], flags: u32, x: u64, addr: u64, offset: i32) {
+    code.push(head(BATCH_STORE, Store::Store, 0));
+    code.push(widen_u64(flags));
+    code.push(x);
+    code.push(addr);
+    code.push(wrapping_u64(widen_i64(offset)));
+}
+// Emit `code`; `out` gets one value number per instruction. Returns how
+// many were emitted, or `invalid()`.
+pub fn emit(inout b: Builder, in code: Slice[u64], inout r#out: Slice[u32]) -> u32 {
+    let mut results = ChunkSeq::with_capacity[u32](r#out.len());
+    let count = b.raw.emit(in code, inout results);
+    if results.len() > r#out.len() {
+        b.raw.fail("batch result buffer is too small");
+        return NONE;
+    }
+    for i in 0..results.len() {
+        let _ = r#out.try_set(i, results.try_get(i).unwrap_or(NONE));
+    }
+    count
+}
+
+pub fn set_srcloc(inout b: Builder, loc: u32) {
+    b.raw.set_srcloc(loc);
+}
+pub fn set_cold_block(inout b: Builder, blk: Block) {
+    b.raw.set_cold_block(blk.id);
+}
+// The block being emitted into (`is_invalid_block` if none).
+pub fn current_block(inout b: Builder) -> Block {
+    Block { id: b.raw.current_block() }
+}
+pub fn is_invalid_block(blk: Block) -> bool {
+    blk.id == invalid()
+}
+// `UserFuncName::user(ns, index)`.
+pub fn set_func_name(inout b: Builder, ns: u32, index: u32) {
+    b.raw.set_func_name(ns, index);
+}
+pub fn ins_switch(
+    inout b: Builder,
+    x: Value,
+    otherwise: Block,
+    in indices: Slice[u64],
+    in blocks: Slice[u32]
+) {
+    b.raw.switch(x.id, otherwise.id, in indices, in blocks);
+}
+pub fn ins_fvpromote_low(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::FvpromoteLow, x)
+}
+pub fn ins_fvdemote(inout b: Builder, x: Value) -> Value {
+    ins_unary(inout b, Un::Fvdemote, x)
+}
+pub fn call_memset(inout b: Builder, in m: Module, dst: Value, val: Value, count: Value) {
+    b.raw.call_memset(TY_I64, m.config.cc, dst.id, val.id, count.id);
+}
+pub fn call_memmove(inout b: Builder, in m: Module, dst: Value, src: Value, count: Value) {
+    b.raw.call_memmove(TY_I64, m.config.cc, dst.id, src.id, count.id);
+}
+
+// Finalized functions remain as tables while the passes run.
+
+pub fn words_simd() -> u32 {
+    WORDS_SIMD
+}
+pub fn words_shapes() -> u32 {
+    WORDS_SHAPES
+}
+
+pub fn builder_finalize(inout b: Builder) -> bool {
+    if b.raw.is_finalized() {
+        return builder_error_len(in b) == 0;
+    }
+    b.raw.finalize()
+}
+
+fn ready(inout b: Builder) -> bool {
+    if !b.raw.is_finalized() {
+        b.raw.fail("the pass needs a finalized builder");
+    }
+    builder_error_len(in b) == 0
+}
+
+pub fn function_words(inout b: Builder, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] {
+    if !ready(inout b) {
+        return ChunkSeq::new[u8]();
+    }
+    clif_function_words(in b.raw.f, flags, ptr_ty)
+}
+
+pub fn apply_edits(inout b: Builder, in edits: Slice[u64]) -> bool {
+    if !ready(inout b) {
+        return false;
+    }
+    if self::clif_apply::apply_edits(inout b.raw.f, in edits) != EDIT_APPLIED {
+        b.raw.fail("invalid edit script");
+        return false;
+    }
+    true
+}
+
+// The table outliner assigns each helper the next consecutive function ID.
+// Declare them in that order, retaining the definitions until their parent
+// has been emitted. Each pop must yield the next helper to be defined.
+fn declare_helper(inout m: Module, in f: Func) -> bool {
+    let sig = m.raw.sig_new(f.sig.cc);
+    for i in 0..w(f.sig.pn) {
+        let _ = m.raw.sig_append(sig, f.param_abi(n32(i)), false);
+    }
+    for i in 0..w(f.sig.rn) {
+        let _ = m.raw.sig_append(sig, f.return_abi(n32(i)), true);
+    }
+    m.raw.declare_anonymous_function(sig) == f.name_index
+}
+
+fn drained(sink functions: ChunkSeq[Func]) {
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(sink functions)
+    } with {
+        return u => u,
+        raise(e, k) => (),
+    }
+}
+
+pub fn outline_cold(inout b: Builder, inout m: Module, in edits: Slice[u64]) -> u32 {
+    if !ready(inout b) || b.helpers.len() != 0 {
+        b.raw.fail("outline_cold requires a finalized function with no pending helpers");
+        return NONE;
+    }
+    let mut helpers = ChunkSeq::new[Func]();
+    let status = self::clif_outline::outline_cold(
+        inout b.raw.f,
+        in edits,
+        m.raw.next_function_index(),
+        TY_I64,
+        inout helpers
+    );
+    let mut order = ChunkSeq::new[Func]();
+    loop {
+        match helpers.pop() {
+            Option::Some(f) => order.push(sink f),
+            Option::None => break,
+        }
+    }
+    drained(sink helpers);
+    let mut good = status == EDIT_APPLIED;
+    let mut reversed = ChunkSeq::new[Func]();
+    loop {
+        match order.pop() {
+            Option::Some(f) => {
+                if good && !declare_helper(inout m, in f) {
+                    good = false;
+                }
+                reversed.push(sink f);
+            },
+            Option::None => break,
+        }
+    }
+    drained(sink order);
+    loop {
+        match reversed.pop() {
+            Option::Some(f) => b.helpers.push(sink f),
+            Option::None => break,
+        }
+    }
+    drained(sink reversed);
+    if !good {
+        b.raw.fail("invalid outline script");
+        return NONE;
+    }
+    n32(b.helpers.len())
+}
+
+pub fn take_cold_helper(inout b: Builder) -> Option[Builder] {
+    let f = match b.helpers.pop() {
+        Option::Some(cold) => cold,
+        Option::None => return Option::None,
+    };
+    let mut raw = self::builder::new_builder(f.sig, in f.abi.as_slice());
+    raw.f = f;
+    raw.finalized = true;
+    Option::Some(Builder { raw: raw, helpers: ChunkSeq::new[Func]() })
+}
+
+pub fn cold_helper_func(in b: Builder) -> FuncId {
+    FuncId { id: b.raw.f.name_index }
+}
+
+pub fn builder_free(sink b: Builder) {
+    let mut builders = b.helpers;
+    loop {
+        match builders.pop() {
+            Option::Some(f) => (),
+            Option::None => break,
+        }
+    }
+    drained(sink builders);
+}
+
+const CLIF_NEWLINE: u8 = 10;
+const COLD_HEADER: Str = "; outlined::cold#";
+
+fn emit_definition(inout m: Module, id: u32, in f: Func, separated: bool, cold: bool) -> bool {
+    if m.keep_clif {
+        let text = match function_text(in f) {
+            Option::Some(bytes) => bytes,
+            Option::None => {
+                m.raw.fail("cannot format the finalized function as CLIF");
+                return false;
+            },
+        };
+        if cold {
+            m.clif.extend(in COLD_HEADER.as_bytes());
+            push_decimal(inout m.clif, f.cold_index);
+            m.clif.push(CLIF_NEWLINE);
+        }
+        m.clif.extend(in text.as_slice());
+        if separated {
+            m.clif.push(CLIF_NEWLINE);
+        }
+    }
+    m.raw.define_function_func(id, in f)
+}
+
+fn emit_builder(inout m: Module, func: FuncId, sink b: Builder, separated: bool) -> bool {
+    let mut owned = b;
+    if !builder_finalize(inout owned) {
+        m.raw.fail("defining a function failed to finalize its builder");
+        builder_free(sink owned);
+        return false;
+    }
+    let mut ok = emit_definition(inout m, func.id, in owned.raw.f, separated, false);
+    loop {
+        match owned.helpers.pop() {
+            Option::Some(f) => {
+                if ok {
+                    ok = emit_definition(inout m, f.name_index, in f, separated, true);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    drained(sink owned.helpers);
+    ok
+}
+
+pub fn define_with_cold_helpers(inout m: Module, func: FuncId, sink b: Builder) -> bool {
+    emit_builder(inout m, func, sink b, true)
+}
+
+pub fn define_function(inout m: Module, func: FuncId, sink b: Builder) -> bool {
+    if b.helpers.len() != 0 {
+        m.raw.fail("define_function requires all cold helpers to be taken");
+        builder_free(sink b);
+        return false;
+    }
+    emit_builder(inout m, func, sink b, false)
+}
+
+pub fn define_function_bytes(
+    inout m: Module,
+    func: FuncId,
+    align: u64,
+    in bytes: Slice[u8],
+    in relocs: Slice[u64]
+) -> bool {
+    m.raw.define_bytes(func.id, align, in bytes, in relocs)
+}
+
+fn convert_word(inout b: Builder, value: Value, ty: Ty, signed: bool) -> Value {
+    let from = value_type(inout b, value);
+    if from.code == ty.code {
+        value
+    } else if lane_bits(from.code) > lane_bits(ty.code) {
+        ins_ireduce(inout b, ty, value)
+    } else if signed {
+        ins_sextend(inout b, ty, value)
+    } else {
+        ins_uextend(inout b, ty, value)
+    }
+}
+
+// C callback signatures are module-local. Construct the wrapper once per
+// (callee, callback type), extending arguments according to C's ABI.
+pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) -> Option[FuncId] {
+    for i in 0..m.trampolines.len() {
+        match m.trampolines.try_get(i) {
+            Option::Some(t) => if t.target == target.id && t.key == key {
+                return Option::Some(FuncId { id: t.function });
+            },
+            Option::None => (),
+        }
+    }
+    let (c, outer) = m.raw.abi_of(sig.id);
+    let (v, inner) = m.raw.abi_of(m.raw.function_signature(target.id));
+    if c.cc == NONE || v.cc == NONE || c.pn != v.pn || c.rn > v.rn || v.rn > 1 {
+        m.raw.fail("callback does not match the target's compiled signature");
+        return Option::None;
+    }
+    let id = m.raw.declare_anonymous_function(sig.id);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(body) => body,
+        Option::None => return Option::None,
+    };
+    let block = create_block(inout b);
+    append_block_params_for_function_params(inout b, block);
+    switch_to_block(inout b, block);
+    let callee = import_function(inout b, inout m, target);
+    let mut args = ChunkSeq::with_capacity[u32](w(c.pn));
+    let missing = AbiParam { ty: NONE, ext: NONE };
+    for i in 0..w(c.pn) {
+        let arg = block_param(inout b, block, n32(i));
+        let ty = Ty { code: inner.try_get(i).unwrap_or(missing).ty };
+        let signed = outer.try_get(i).unwrap_or(missing).ext == Ext::Sext;
+        args.push(convert_word(inout b, arg, ty, signed).id);
+    }
+    let _ = ins_call(inout b, callee, in args.as_slice());
+    if c.rn == 0 {
+        let empty = ChunkSeq::new[u32]();
+        ins_return(inout b, in empty.as_slice());
+    } else {
+        let ret = outer.try_get(w(c.r0)).unwrap_or(missing);
+        let result = inst_result(inout b, 0);
+        let value = convert_word(inout b, result, Ty { code: ret.ty }, ret.ext == Ext::Sext);
+        ins_return1(inout b, value);
+    }
+    seal_all_blocks(inout b);
+    let trampoline = FuncId { id: id };
+    if !define_function(inout m, trampoline, sink b) {
+        return Option::None;
+    }
+    m.trampolines.push(Trampoline { target: target.id, key: key, function: id });
+    Option::Some(trampoline)
+}
+
+test {
+    use self::codes::{RelocKind, RelocLibcall};
+    use self::reloc::{REL32_ADDEND};
+    const TEST_TARGET: Str = "x86_64-unknown-linux-gnu";
+    const TEST_FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true;opt_level=speed;vesper_definition_readback=false";
+
+    fn sample_module() -> Option[Module] {
+        module_new(in TEST_TARGET.as_bytes(), in TEST_FLAGS.as_bytes(), in "demo".as_bytes())
+    }
+
+    // A real tail jump followed by an address table. The target namespaces
+    // intentionally overlap, using both function #0 and data #0.
+    fn relocated_object(in target: Str) -> ChunkSeq[u8] {
+        let mut m = match module_new(
+            in target.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "placed".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_return(inout m, sig, ty_i32());
+        let answer = declare_function(inout m, in "answer".as_bytes(), linkage_export(), sig);
+        let main_id = declare_function(inout m, in "main".as_bytes(), linkage_export(), sig);
+        let data = intern_readonly_data(inout m, in "abcdef".as_bytes(), 1);
+        let mut bytes = ChunkSeq::new[u8]();
+        let mut words = ChunkSeq::new[u64]();
+        // mov eax,42 ; ret
+        bytes.push(0xb8);
+        bytes.push(42);
+        bytes.resize(5, 0);
+        bytes.push(0xc3);
+        if !define_function_bytes(inout m, answer, 16, in bytes.as_slice(), in words.as_slice()) {
+            return ChunkSeq::new[u8]();
+        }
+        bytes.truncate(0);
+        bytes.push(0xe9);
+        bytes.resize(32, 0);
+        words.push(1);
+        words.push(w(RelocKind::X86CallPltRel4));
+        words.push(reloc_target_function());
+        words.push(func_word(answer));
+        words.push(REL32_ADDEND);
+        words.push(8);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_data());
+        words.push(data_word(data));
+        words.push(3);
+        words.push(16);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_function_offset());
+        words.push(1);
+        words.push(2);
+        words.push(24);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_libcall());
+        words.push(w(RelocLibcall::Memcpy));
+        words.push(0);
+        if !define_function_bytes(inout m, main_id, 16, in bytes.as_slice(), in words.as_slice()) {
+            return ChunkSeq::new[u8]();
+        }
+        let actual = module_last_relocs(in m);
+        let code = module_last_code(in m);
+        if actual.len() != words.len() || code.len() != bytes.len() {
+            return ChunkSeq::new[u8]();
+        }
+        for i in 0..actual.len() {
+            if actual.try_get(i) != words.try_get(i) {
+                return ChunkSeq::new[u8]();
+            }
+        }
+        for i in 0..code.len() {
+            if code.try_get(i) != bytes.try_get(i) {
+                return ChunkSeq::new[u8]();
+            }
+        }
+        let fresh = snapshot(in m);
+        match module_finish(sink fresh) {
+            Option::Some(obj) => object_bytes(sink obj),
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn test_native_api_relocates_machine_code() -> bool {
+        let elf = relocated_object(in TEST_TARGET);
+        let macho = relocated_object(in "x86_64-apple-darwin");
+        let coff = relocated_object(in "x86_64-pc-windows-msvc");
+        elf.len() != 0 && macho.len() != 0 && coff.len() != 0
+    }
+
+    fn test_native_api_refuses_bad_relocations_before_definition() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let f = declare_function(inout m, in "bad".as_bytes(), linkage_local(), sig);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(8, 0);
+        let mut words = ChunkSeq::new[u64]();
+        words.push(0);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_function());
+        words.push(func_word(f));
+        words.push(0);
+        words.push(1);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_function());
+        words.push(func_word(f));
+        if define_function_bytes(inout m, f, 8, in bytes.as_slice(), in words.as_slice()) {
+            return false;
+        }
+        words.push(0);
+        !define_function_bytes(inout m, f, 8, in bytes.as_slice(), in words.as_slice())
+            && module_code_bytes(in m) == 0
+            && module_error_len(in m) != 0
+    }
+
+    fn test_native_api_emits_a_batched_function_and_c_callback() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let callback = sig_new(inout m, call_conv_system_v());
+        sig_param(inout m, sig, ty_i64());
+        sig_param_ext(inout m, callback, ty_i32(), ext_sext());
+        sig_return(inout m, sig, ty_i64());
+        sig_return(inout m, callback, ty_i32());
+        let imported = declare_function(inout m, in "add5".as_bytes(), linkage_import(), sig);
+        let func = declare_function(inout m, in "add5".as_bytes(), linkage_export(), sig);
+        if imported.id != func.id
+            || module_function_count(in m) != 1
+            || module_function_linkage(inout m, func) != linkage_export()
+        {
+            return false;
+        }
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(builder) => builder,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let x = block_param(inout b, entry, 0);
+        let mut code = ChunkSeq::new[u64]();
+        batch_iconst(inout code, ty_i64(), 5);
+        batch_binary(inout code, Bin::Iadd, batch_value(x), batch_ref(0));
+        let mut slots = ChunkSeq::new[u32]();
+        slots.resize(2, invalid());
+        if emit(inout b, in code.as_slice(), inout slots.as_slice_mut()) != 2 {
+            builder_free(sink b);
+            return false;
+        }
+        let result = Value { id: slots.try_get(1).unwrap_or(NONE) };
+        ins_return1(inout b, result);
+        seal_all_blocks(inout b);
+        let finalized = builder_finalize(inout b);
+        let words = function_words(inout b, words_shapes(), TY_I64);
+        if !finalized || words.len() == 0 {
+            builder_free(sink b);
+            return false;
+        }
+        if !define_with_cold_helpers(inout m, func, sink b) || module_code_bytes(in m) == 0 {
+            return false;
+        }
+        let first = match define_trampoline(inout m, func, 123, callback) {
+            Option::Some(id) => id,
+            Option::None => return false,
+        };
+        match define_trampoline(inout m, func, 123, callback) {
+            Option::Some(id) => if id.id != first.id || module_function_count(in m) != 2 {
+                return false;
+            },
+            Option::None => return false,
+        }
+        let object = match module_finish(sink m) {
+            Option::Some(o) => o,
+            Option::None => return false,
+        };
+        let bytes = object_bytes(sink object);
+        bytes.try_get(0) == Option::Some(127)
+            && bytes.try_get(1) == Option::Some(69)
+            && bytes.try_get(2) == Option::Some(76)
+            && bytes.try_get(3) == Option::Some(70)
+    }
+
+    fn clif_constant(inout m: Module, in name: Str, index: u32, separated: bool) -> bool {
+        let sig = sig_new(inout m, call_conv_system_v());
+        sig_return(inout m, sig, ty_i64());
+        let func = declare_function(inout m, in name.as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(builder) => builder,
+            Option::None => return false,
+        };
+        set_func_name(inout b, 0, index);
+        let entry = create_block(inout b);
+        switch_to_block(inout b, entry);
+        let value = ins_iconst(inout b, ty_i64(), 65537);
+        ins_return1(inout b, value);
+        seal_all_blocks(inout b);
+        if separated {
+            define_with_cold_helpers(inout m, func, sink b)
+        } else {
+            define_function(inout m, func, sink b)
+        }
+    }
+
+    fn test_native_api_keeps_only_requested_clif_and_preserves_marks() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        if !clif_constant(inout m, in "skip", 0, false) || module_clif_len(in m) != 0 {
+            return false;
+        }
+        module_keep_clif(inout m, true);
+        if !clif_constant(inout m, in "first", 1, false) {
+            return false;
+        }
+        let mark = module_clif_len(in m);
+        let first = module_clif(in m);
+        let plain = "function u0:1() -> i64 system_v {\nblock0:\n    v0 = iconst.i64 0x0001_0001\n    return v0  ; v0 = 0x0001_0001\n}\n";
+        if !first.as_slice().eq(in plain.as_bytes())
+            || !clif_constant(inout m, in "second", 2, true)
+        {
+            return false;
+        }
+        module_keep_clif(inout m, false);
+        if !clif_constant(inout m, in "finish", 3, false) {
+            return false;
+        }
+        let suffix = module_clif_from(in m, mark);
+        let empty = module_clif_from(in m, module_clif_len(in m));
+        let separated = "function u0:2() -> i64 system_v {\nblock0:\n    v0 = iconst.i64 0x0001_0001\n    return v0  ; v0 = 0x0001_0001\n}\n\n";
+        suffix.as_slice().eq(in separated.as_bytes())
+            && module_clif_len(in m) == wrapping_add(mark, suffix.len())
+            && empty.len() == 0
+            && module_error_len(in m) == 0
+    }
+
+    fn test_native_api_lowers_wide_immediates() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        sig_return(inout m, sig, ty_i64());
+        let func = declare_function(inout m, in "wide".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(builder) => builder,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let x = block_param(inout b, entry, 0);
+        let wide = ins_uextend(inout b, ty_i128(), x);
+        let product = ins_imul_imm(inout b, wide, -3);
+        let low_mask = ins_band_imm(inout b, product, -1);
+        let next = ins_iadd_imm(inout b, low_mask, -1);
+        let guarded = ins_icmp_imm(inout b, cc_ne(), next, -1);
+        let result = ins_uextend(inout b, ty_i64(), guarded);
+        ins_return1(inout b, result);
+        seal_all_blocks(inout b);
+        define_function(inout m, func, sink b) && module_code_bytes(in m) != 0
+    }
+
+    fn rounding_function(inout m: Module, ty: Ty, op: u32, in name: Str) -> bool {
+        let sig = sig_new(inout m, call_conv_system_v());
+        let vector = (ty.code >> Lanes::Shift) != 0;
+        if vector {
+            sig_param(inout m, sig, ty_i64());
+            sig_param(inout m, sig, ty_i64());
+        } else {
+            sig_param(inout m, sig, ty);
+            sig_return(inout m, sig, ty);
+        }
+        let f = declare_function(inout m, in name.as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(builder) => builder,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let first = block_param(inout b, entry, 0);
+        if vector {
+            let destination = block_param(inout b, entry, 1);
+            let value = ins_load(inout b, ty, mem_notrap(), first, 0);
+            let rounded = ins_unary(inout b, op, value);
+            ins_store(inout b, mem_notrap(), rounded, destination, 0);
+            // Keep the original live across every lane's rounding.
+            let vector_bytes: i32 = 16;
+            ins_store(inout b, mem_notrap(), value, destination, vector_bytes);
+            let none = ChunkSeq::new[u32]();
+            ins_return(inout b, in none.as_slice());
+        } else {
+            let rounded = ins_unary(inout b, op, first);
+            ins_return1(inout b, rounded);
+        }
+        seal_all_blocks(inout b);
+        define_function(inout m, f, sink b)
+    }
+
+    fn rounding_object(in flags: Str) -> ChunkSeq[u8] {
+        let mut m = match module_new(
+            in TEST_TARGET.as_bytes(),
+            in flags.as_bytes(),
+            in "round".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let singles = ty_vector(ty_f32(), 2);
+        let doubles = ty_vector(ty_f64(), 1);
+        if !rounding_function(inout m, ty_f32(), Un::Ceil, in "round_up32")
+            || !rounding_function(inout m, ty_f32(), Un::Floor, in "round_down32")
+            || !rounding_function(inout m, ty_f32(), Un::Trunc, in "round_zero32")
+            || !rounding_function(inout m, ty_f32(), Un::Nearest, in "round_even32")
+            || !rounding_function(inout m, ty_f64(), Un::Ceil, in "round_up64")
+            || !rounding_function(inout m, ty_f64(), Un::Floor, in "round_down64")
+            || !rounding_function(inout m, ty_f64(), Un::Trunc, in "round_zero64")
+            || !rounding_function(inout m, ty_f64(), Un::Nearest, in "round_even64")
+            || !rounding_function(inout m, singles, Un::Ceil, in "packed_up32")
+            || !rounding_function(inout m, singles, Un::Floor, in "packed_down32")
+            || !rounding_function(inout m, singles, Un::Trunc, in "packed_zero32")
+            || !rounding_function(inout m, singles, Un::Nearest, in "packed_even32")
+            || !rounding_function(inout m, doubles, Un::Ceil, in "packed_up64")
+            || !rounding_function(inout m, doubles, Un::Floor, in "packed_down64")
+            || !rounding_function(inout m, doubles, Un::Trunc, in "packed_zero64")
+            || !rounding_function(inout m, doubles, Un::Nearest, in "packed_even64")
+        {
+            return ChunkSeq::new[u8]();
+        }
+        match module_finish(sink m) {
+            Option::Some(obj) => object_bytes(sink obj),
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn test_native_api_baseline_rounding() -> bool {
+        let standard = rounding_object(in TEST_FLAGS);
+        let canonical = rounding_object(in "enable_nan_canonicalization=true");
+        standard.len() != 0 && canonical.len() != 0
+    }
+
+    fn test_native_api_interns_by_contents_and_alignment() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let a = intern_readonly_data(inout m, in "abc".as_bytes(), 8);
+        let b = intern_readonly_data(inout m, in "abcd".as_bytes(), 8);
+        let c = intern_readonly_data(inout m, in "abc".as_bytes(), 4);
+        let d = intern_readonly_data(inout m, in "abc".as_bytes(), 8);
+        !is_invalid_data(a)
+            && a.id == d.id
+            && a.id != b.id
+            && a.id != c.id
+            && module_data_count(in m) == 3
+            && module_error_len(in m) == 0
+    }
+
+    fn test_native_api_refuses_incompatible_redeclarations() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let other = sig_new(inout m, call_conv_default());
+        sig_return(inout m, other, ty_i32());
+        let _ = declare_function(inout m, in "f".as_bytes(), linkage_import(), sig);
+        let bad = declare_function(inout m, in "f".as_bytes(), linkage_import(), other);
+        is_invalid_func(bad) && module_error_len(in m) > 0
+    }
+
+    fn test_native_api_rejects_truncated_batches() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(builder) => builder,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        switch_to_block(inout b, entry);
+        let mut code = ChunkSeq::new[u64]();
+        batch_iconst(inout code, ty_i64(), 5);
+        let mut slots = ChunkSeq::new[u32]();
+        slots.push(0);
+        let batch = code.as_slice();
+        let result = emit(inout b, in batch[0..1], inout slots.as_slice_mut());
+        let rejected = result == invalid() && builder_error_len(in b) != 0;
+        builder_free(sink b);
+        rejected
+    }
+
+    // Check that the fault offset identifies the emitted instruction, not
+    // an IR index, and that the raw user code reaches the runtime unchanged.
+    fn bare_trap(in triple: Str, raw_trap: u32, machine: u16) -> bool {
+        let mut m = match module_new(
+            in triple.as_bytes(),
+            in "vesper_definition_readback=traps".as_bytes(),
+            in "test".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let func = declare_function(inout m, in "abort".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(body) => body,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        switch_to_block(inout b, entry);
+        ins_trap(inout b, trap_user(17));
+        seal_all_blocks(inout b);
+        if !define_function(inout m, func, sink b) {
+            return false;
+        }
+        let traps = module_last_traps(in m);
+        let pc = traps.try_get(0).unwrap_or(0);
+        if traps.len() != 2
+            || traps.try_get(1) != Option::Some(17)
+            || m.raw.code.try_read_u32_le(pc) != Option::Some(raw_trap)
+        {
+            return false;
+        }
+        match module_finish(sink m) {
+            Option::Some(o) => o.bytes.try_read_u16_le(ELF_MACHINE) == Option::Some(machine),
+            Option::None => false,
+        }
+    }
+
+    const ELF_MACHINE: u64 = 18;
+    const EM_AARCH64: u16 = 183;
+    const EM_RISCV: u16 = 243;
+    const ARM_UNDEFINED: u32 = 0xc11f;
+    const RV_ILLEGAL: u32 = 0;
+
+    fn test_native_freestanding_traps_and_elf_architecture() -> bool {
+        bare_trap(in "aarch64", ARM_UNDEFINED, EM_AARCH64)
+            && bare_trap(in "riscv64", RV_ILLEGAL, EM_RISCV)
+    }
+
+    const ELF_FLAGS: u64 = 48;
+    const RISCV_LP64D: u32 = 4;
+    const RV64_LINUX: Str = "riscv64gc-unknown-linux-gnu";
+
+    // Forward C arguments through a large frame, keeping a0 and a separate
+    // stack slot live across the call. Exercise narrow stack arguments and
+    // the caller's use of a0 for the result.
+    fn rv64_forward(count: u32, indirect: bool) -> ChunkSeq[u8] {
+        let mut m = match module_new(
+            in RV64_LINUX.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "abi".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let first_stack = w(self::bare::INTEGER_ARGUMENTS);
+        for k in 0..w(count) {
+            if k == first_stack {
+                sig_param_ext(inout m, sig, ty_i8(), ext_sext());
+            } else if k == wrapping_add(first_stack, 1) {
+                sig_param_ext(inout m, sig, ty_i32(), ext_uext());
+            } else {
+                sig_param(inout m, sig, ty_i64());
+            }
+        }
+        sig_return(inout m, sig, ty_i64());
+        let callee = declare_function(inout m, in "consume".as_bytes(), linkage_import(), sig);
+        let func = declare_function(inout m, in "forward".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(body) => body,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let mut args = ChunkSeq::new[u32]();
+        for k in 0..w(count) {
+            let arg = block_param(inout b, entry, n32(k));
+            args.push(arg.id);
+        }
+        let first = block_param(inout b, entry, 0);
+        let last = block_param(inout b, entry, wrapping_sub(count, 1));
+        let slot = create_stack_slot(inout b, 4096, 3);
+        ins_stack_store(inout b, last, slot, 4088);
+        let f = import_function(inout b, inout m, callee);
+        if indirect {
+            let addr = ins_func_addr(inout b, ty_i64(), f);
+            let body_sig = import_signature(inout b, in m, sig);
+            let _ = ins_call_indirect(inout b, body_sig, addr, in args.as_slice());
+        } else {
+            let _ = ins_call(inout b, f, in args.as_slice());
+        }
+        let value = inst_result(inout b, 0);
+        let kept = ins_stack_load(inout b, ty_i64(), slot, 4088);
+        let partial = ins_iadd(inout b, value, kept);
+        let result = ins_iadd(inout b, partial, first);
+        ins_return1(inout b, result);
+        seal_all_blocks(inout b);
+        if !define_function(inout m, func, sink b) {
+            return ChunkSeq::new[u8]();
+        }
+        match module_finish(sink m) {
+            Option::Some(obj) => object_bytes(sink obj),
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn rv64_stack_arguments(count: u32) -> bool {
+        let direct = rv64_forward(count, false);
+        let indirect = rv64_forward(count, true);
+        direct.try_read_u16_le(ELF_MACHINE) == Option::Some(EM_RISCV)
+            && indirect.try_read_u16_le(ELF_MACHINE) == Option::Some(EM_RISCV)
+    }
+
+    fn test_native_rv64gc_linux_stack_arguments() -> bool {
+        // The last stack argument of the third case is past a signed
+        // twelve-bit load/store displacement from both sp and fp.
+        rv64_stack_arguments(self::bare::INTEGER_ARGUMENTS)
+            && rv64_stack_arguments(11)
+            && rv64_stack_arguments(266)
+    }
+
+    // An explicit ELF request is distinct from building a bare image. A
+    // call that reverses two results needs both integer return registers.
+    fn explicit_elf_pair(in target: Str, machine: u16, flags: u32) -> bool {
+        let mut m = match module_new(
+            in target.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "pair".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_return(inout m, sig, ty_i64());
+        sig_return(inout m, sig, ty_i64());
+        let callee = declare_function(inout m, in "source".as_bytes(), linkage_import(), sig);
+        let func = declare_function(inout m, in "swap".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(body) => body,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        switch_to_block(inout b, entry);
+        let f = import_function(inout b, inout m, callee);
+        let args = ChunkSeq::new[u32]();
+        let _ = ins_call(inout b, f, in args.as_slice());
+        let first = inst_result(inout b, 0);
+        let second = inst_result(inout b, 1);
+        let results = vals2(second, first);
+        ins_return(inout b, in results.as_slice());
+        seal_all_blocks(inout b);
+        if !define_function(inout m, func, sink b) {
+            return false;
+        }
+        match module_finish(sink m) {
+            Option::Some(o) =>
+                o.bytes.try_read_u16_le(ELF_MACHINE) == Option::Some(machine)
+                    && o.bytes.try_read_u32_le(ELF_FLAGS) == Option::Some(flags),
+            Option::None => false,
+        }
+    }
+
+    fn test_native_explicit_elf_return_pair() -> bool {
+        explicit_elf_pair(in "riscv64imac-unknown-none-elf", EM_RISCV, RISCV_LP64D)
+            && explicit_elf_pair(in "aarch64-unknown-none-elf", EM_AARCH64, 0)
+    }
+
+    fn test_native_rv64gc_linux_function_address() -> bool {
+        let mut m = match module_new(
+            in RV64_LINUX.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "pic".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        if module_kind(in m) != module_object() || isa_triple_arch(in m) != arch_riscv64() {
+            return false;
+        }
+        let sig = sig_new(inout m, call_conv_default());
+        sig_return(inout m, sig, ty_i64());
+        let callee = declare_function(inout m, in "origin".as_bytes(), linkage_import(), sig);
+        let func = declare_function(inout m, in "address".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(body) => body,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        switch_to_block(inout b, entry);
+        let f = import_function(inout b, inout m, callee);
+        let address = ins_func_addr(inout b, ty_i64(), f);
+        ins_return1(inout b, address);
+        seal_all_blocks(inout b);
+        if !define_function(inout m, func, sink b) {
+            return false;
+        }
+        match module_finish(sink m) {
+            Option::Some(o) =>
+                o.bytes.try_read_u16_le(ELF_MACHINE) == Option::Some(EM_RISCV)
+                    && o.bytes.try_read_u32_le(ELF_FLAGS) == Option::Some(RISCV_LP64D),
+            Option::None => false,
+        }
+    }
+
+    fn test_native_rv64gc_linux_large_stack_slot() -> bool {
+        let mut m = match module_new(
+            in RV64_LINUX.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "stack".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        sig_return(inout m, sig, ty_i64());
+        let func = declare_function(inout m, in "high_square".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(body) => body,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let value = block_param(inout b, entry, 0);
+        // The final word is beyond the signed 12-bit SD/LD displacement.
+        let slot = create_stack_slot(inout b, 4096, 3);
+        let last: i32 = 4088;
+        ins_stack_store(inout b, value, slot, last);
+        let other = ins_stack_load(inout b, ty_i64(), slot, last);
+        let high = ins_umulhi(inout b, value, other);
+        ins_return1(inout b, high);
+        seal_all_blocks(inout b);
+        if !define_function(inout m, func, sink b) {
+            return false;
+        }
+        match module_finish(sink m) {
+            Option::Some(o) => o.bytes.try_read_u16_le(ELF_MACHINE) == Option::Some(EM_RISCV),
+            Option::None => false,
+        }
+    }
+}

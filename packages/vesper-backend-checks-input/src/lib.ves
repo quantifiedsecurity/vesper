@@ -7,19 +7,91 @@
 //   @vesper/cranelift-native `Func` it built.
 // - opcodes.ves: the Cranelift opcode and properties of each instruction
 //   shape.
+// - ssa.ves: check the finished function's layout, control flow, SSA
+//   dominance, operands and signatures.
+// - machine.ves: stack verifier inputs measured from SH7 code, unwind
+//   records and relocations.
 //
 // The entries are for the differentials of
 // crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs.
 
-use @vesper/check-data::names::{names_new};
+use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::util::{n32};
+use @vesper/cranelift-native::func::{Func, w};
+use @vesper/cranelift-native::machine::{Decls, Target};
 use @vesper/cranelift-native::replay::{REPLAYED, replay_built};
 use self::clif::{clif_section};
+use self::machine::{CODE_NOT_REACHED, machine_section};
+use self::metadata::{metadata_trace};
 use self::opcodes::{opcode};
+use self::ssa::{verify_function};
 
 const WORD_BYTES: u64 = 8;
 // A (shape, op) pair of `opcode_rows`' input is two words.
 const PAIR_WORDS: u64 = 2;
+const VERDICT_OK: u64 = 0;
+const VERDICT_INVALID: u64 = 1;
+const VERDICT_NOT_RUN: u64 = 2;
+const INVALID: Str = "invalid SH7 function tables";
+
+// The source rows and derived capability policies compared with the
+// reference backend's input (self_host_native_lib.rs).
+pub fn source_trace(in trace: Str) -> ChunkSeq[u64] {
+    metadata_trace(in trace.as_bytes())
+}
+
+// The tail of read_fn's input from F_VERIFY_ERR onward. Check layout
+// before walking it even for a policy without a DetFloat audit. The caller
+// must discard the input on a false return: no following CLIF section can
+// be safely produced for an ill-formed (possibly cyclic) layout.
+pub fn function_section(
+    in f: Func,
+    target: Target,
+    in decls: Decls,
+    audit: bool,
+    compile: bool,
+    inout names: Names,
+    inout r#out: ChunkSeq[u64]
+) -> bool {
+    if !verify_function(in f) {
+        r#out.push(VERDICT_INVALID);
+        r#out.push(w(names.intern(in INVALID.as_bytes())));
+        return false;
+    }
+    r#out.push(if audit { VERDICT_OK } else { VERDICT_NOT_RUN });
+    r#out.push(0);
+    if compile {
+        let _ = machine_section(in f, target, in decls, inout names, inout r#out);
+    } else {
+        r#out.push(CODE_NOT_REACHED);
+    }
+    clif_section(in f, inout names, inout r#out);
+    true
+}
+
+fn verdict(in f: Func) -> u64 {
+    if verify_function(in f) {
+        VERDICT_OK
+    } else {
+        VERDICT_INVALID
+    }
+}
+
+// Exercise both sides of the verdict on every replay. The second
+// function in the differential has its entry terminator removed.
+pub fn verify_trace(in trace: Str) -> ChunkSeq[u64] {
+    let bytes = trace.as_bytes();
+    let mut built = replay_built(in bytes, bytes.len() / WORD_BYTES);
+    let mut r#out = ChunkSeq::new[u64]();
+    r#out.push(built.status);
+    if built.status == REPLAYED {
+        r#out.push(verdict(in built.func));
+        let last = built.func.last_inst(built.func.first_block());
+        built.func.remove_inst(last);
+        r#out.push(verdict(in built.func));
+    }
+    r#out
+}
 
 // A shim trace (little-endian u64 words) in. The answer is `REPLAYED` and
 // the harness input's string table and the function's CLIF section as

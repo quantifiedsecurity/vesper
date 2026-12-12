@@ -3,6 +3,11 @@
 // and `emit_block`. Each lowering returns false (or ABSENT) where the Rust
 // lowering returns `None`, which declines the whole function.
 
+use @vesper/native-backend::scalar::{
+    CALL_FLOAT_PAIR, CALL_FLOAT32_PAIR, VECTOR_CONVERSION_SIGNED, VECTOR_WIDEN, VECTOR_WIDEN_HIGH,
+    X86_VECTOR_WIDEN_SSE41
+};
+use self::clif_codes::{UN_SCALAR_TO_VECTOR, UN_SWIDEN_LOW, UN_SWIDEN_HIGH};
 use self::func::{AbiParam, Cat, Func, InstData, LibCall, NONE, NameKind, ValKind, n32, w};
 use self::machine::{
     ABSENT, AARCH64_CALL_FLOAT_BITS, AARCH64_FP_ARGUMENTS, AARCH64_GP_ARGUMENTS, ARG_FLOAT, ARG_GP,
@@ -61,8 +66,8 @@ use self::machine::{
     XMM_REGISTER_ARGUMENTS, x86_argument_cells
 };
 use self::types::{
-    TY_F32, TY_F64, TY_I128, TY_I16, TY_I32, TY_I64, TY_I8, int_lane, lane, lane_bits, lanes_log2,
-    vector
+    TY_F32, TY_F64, TY_I128, TY_I16, TY_I32, TY_I64, TY_I8, double, int_lane, lane, lane_bits,
+    lanes_log2, vector
 };
 
 // The shim's opcode codes (crates/vesper-cranelift-sys/src/codes.rs).
@@ -559,10 +564,11 @@ fn x86_call_arguments(
     for k in 0..n {
         let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
         let ty = f.value_type(arg);
-        if ty != param_of(in f, sig, n32(k)).ty {
+        let param = param_of(in f, sig, n32(k));
+        if ty != param.ty {
             return (ABSENT, 0);
         }
-        let low = values.lo(arg);
+        let low = m.outgoing(values.lo(arg), param);
         if low == ABSENT {
             return (ABSENT, 0);
         }
@@ -617,6 +623,12 @@ fn x86_call_arguments(
     (wrapping_add(gp, floats), floats)
 }
 
+copy struct StackArgument {
+    value: u64,
+    offset: u64,
+    bits: u64,
+}
+
 // `aarch64_call_arguments`: (records, layout word), or (ABSENT, 0).
 fn aarch64_call_arguments(
     inout m: Machine,
@@ -635,15 +647,18 @@ fn aarch64_call_arguments(
     for k in 0..AARCH64_FP_ARGUMENTS {
         fp.push(NO_VALUE);
     }
-    let mut stack: u64 = 0;
+    // All argument records must stay adjacent to the call. Delay the stack
+    // records until the last register or stack extension has been lowered.
+    let mut stack = ChunkSeq::new[StackArgument]();
     let n = param_count(in f, sig);
     for k in 0..n {
         let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
         let ty = f.value_type(arg);
-        if ty != param_of(in f, sig, n32(k)).ty {
+        let param = param_of(in f, sig, n32(k));
+        if ty != param.ty {
             return (ABSENT, 0);
         }
-        let low = values.lo(arg);
+        let low = m.outgoing(values.lo(arg), param);
         if low == ABSENT {
             return (ABSENT, 0);
         }
@@ -669,17 +684,22 @@ fn aarch64_call_arguments(
             if width == 0 {
                 return (ABSENT, 0);
             }
-            m.append(OP_CALL_STACK_ARGUMENT, low, at, width);
-            stack = wrapping_add(stack, 1);
+            stack.push(StackArgument { value: low, offset: at, bits: width });
         } else {
-            m.append(OP_CALL_STACK_ARGUMENT, low, at, INTEGER_CELL_BITS);
+            stack.push(StackArgument { value: low, offset: at, bits: INTEGER_CELL_BITS });
             let high = values.hi(arg);
             if high == ABSENT {
                 return (ABSENT, 0);
             }
-            m.append(OP_CALL_STACK_ARGUMENT, high, wrapping_add(at, WORD_BYTES), INTEGER_CELL_BITS);
-            stack = wrapping_add(stack, WIDE_INTEGER_CELLS);
+            stack.push(StackArgument {
+                value: high,
+                offset: wrapping_add(at, WORD_BYTES),
+                bits: INTEGER_CELL_BITS
+            });
         }
+    }
+    for arg in stack.as_slice() {
+        m.append(OP_CALL_STACK_ARGUMENT, arg.value, arg.offset, arg.bits);
     }
     for k in 0..layout.gp {
         m.append(OP_CALL_ARGUMENT, gp.try_get(k).unwrap_or(NO_VALUE), 0, 0);
@@ -688,8 +708,8 @@ fn aarch64_call_arguments(
         m.append(OP_CALL_ARGUMENT, fp.try_get(k).unwrap_or(NO_VALUE), 0, 0);
     }
     (
-        wrapping_add(wrapping_add(stack, layout.gp), layout.fp),
-        wrapping_shl_u64(stack, AARCH64_CALL_FLOAT_BITS) | layout.fp
+        wrapping_add(wrapping_add(stack.len(), layout.gp), layout.fp),
+        wrapping_shl_u64(stack.len(), AARCH64_CALL_FLOAT_BITS) | layout.fp
     )
 }
 
@@ -716,7 +736,7 @@ fn call(
     }
     let float_return = returns_float(in f, sig);
     let return_cells = if float_return {
-        1
+        return_count(in f, sig)
     } else {
         integer_return_cells(in f, sig)
     };
@@ -744,7 +764,13 @@ fn call(
             op = OP_CALL;
         }
     } else if return_cells == GP_RESULTS {
-        op = OP_CALL_PAIR;
+        if m.t.aarch64 && float_return && return_of(in f, sig, 0).ty == TY_F32 {
+            op = CALL_FLOAT32_PAIR;
+        } else if float_return {
+            op = CALL_FLOAT_PAIR;
+        } else {
+            op = OP_CALL_PAIR;
+        }
     } else {
         return false;
     }
@@ -754,17 +780,22 @@ fn call(
         if !windows_signature(in f, sig) {
             return false;
         }
+        let mut args = ChunkSeq::with_capacity[u64](n_args);
         for k in 0..n_args {
             let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
             let p = param_of(in f, sig, n32(k));
             if f.value_type(arg) != p.ty {
                 return false;
             }
-            let low = values.lo(arg);
+            let low = m.outgoing(values.lo(arg), p);
             if low == ABSENT {
                 return false;
             }
-            m.append(OP_CALL_ARGUMENT, low, 0, float_width(p.ty));
+            args.push(low);
+        }
+        for k in 0..n_args {
+            let p = param_of(in f, sig, n32(k));
+            m.append(OP_CALL_ARGUMENT, args.try_get(k).unwrap_or(0), 0, float_width(p.ty));
         }
         records = n_args;
     } else if m.t.aarch64 {
@@ -961,10 +992,10 @@ fn symbol_address(inout m: Machine, in f: Func, gv: u32, width: u64) -> u64 {
     }
     let mut local = false;
     if m.decls.present {
-        if index >= m.decls.data_local.len() {
+        if index >= m.decls.data_count {
             return ABSENT;
         }
-        local = m.decls.data_local.try_get(index).unwrap_or(0) != 0;
+        local = m.decls.local.try_get(w(gv)).unwrap_or(0) != 0;
     }
     let op = if g.colocated && local {
         OP_SYMBOL_RELATIVE
@@ -1400,9 +1431,14 @@ pub fn wide_instruction(inout m: Machine, in f: Func, inst: u32, inout values: V
             return true;
         }
     }
-    if row.cat == Cat::Icmp && output == TY_I8 {
+    if (row.cat == Cat::Icmp || row.cat == Cat::IcmpImm) && output == TY_I8 {
         let (a0, a1) = pair(in f, in values, f.arg(inst, 0));
-        let (b0, b1) = pair(in f, in values, f.arg(inst, 1));
+        // The immediate is sign-extended even for an unsigned comparison.
+        let (b0, b1) = if row.cat == Cat::IcmpImm {
+            wide_immediate(inout m, row.imm, true)
+        } else {
+            pair(in f, in values, f.arg(inst, 1))
+        };
         if a0 == ABSENT || b0 == ABSENT {
             return false;
         }
@@ -1433,6 +1469,13 @@ pub fn wide_instruction(inout m: Machine, in f: Func, inst: u32, inout values: V
     values.set_lo(result, lo);
     values.set_hi(result, hi);
     true
+}
+
+fn wide_immediate(inout m: Machine, imm: u64, signed: bool) -> (u64, u64) {
+    let lo = m.append(OP_CONSTANT, imm, 0, 0);
+    let negative = signed && (imm & F64_SIGN) != 0;
+    let hi = m.append(OP_CONSTANT, if negative { U64_MAX } else { 0 }, 0, 0);
+    (lo, hi)
 }
 
 fn wide_memory_operands(inout m: Machine, base: u64, offset: u64) -> (u64, u64, u64) {
@@ -1587,16 +1630,30 @@ fn wide_value(
         let b = m.append(op, hi, shift, INTEGER_CELL_BITS);
         return (a, b);
     }
-    if is_imm(row, IMM_IRSUB) {
-        let signed = row.imm;
-        let low = m.append(OP_CONSTANT, signed, 0, 0);
-        let negative = (signed & F64_SIGN) != 0;
-        let high = m.append(OP_CONSTANT, if negative { U64_MAX } else { 0 }, 0, 0);
+    if row.cat == Cat::BinaryImm {
         let (p0, p1) = pair(in f, in values, f.arg(inst, 0));
         if p0 == ABSENT {
             return none;
         }
-        return wrapping_wide(inout m, true, low, high, p0, p1);
+        let op = binary_op(row);
+        let reverse = is_imm(row, IMM_IRSUB);
+        if op == ABSENT && !reverse {
+            return none;
+        }
+        // Arithmetic accepts a signed Imm64. Bitwise masks are zero-extended.
+        let (low, high) = wide_immediate(inout m, row.imm, reverse || op == OP_ADD || op == OP_MUL);
+        if reverse {
+            return wrapping_wide(inout m, true, low, high, p0, p1);
+        }
+        if op == OP_ADD {
+            return wrapping_wide(inout m, false, p0, p1, low, high);
+        }
+        if op == OP_MUL {
+            return multiply_wide(inout m, p0, p1, low, high);
+        }
+        let lo = m.append(op, p0, low, INTEGER_CELL_BITS);
+        let hi = m.append(op, p1, high, INTEGER_CELL_BITS);
+        return (lo, hi);
     }
     if is_binary(row) {
         return wide_binary(inout m, in f, inst, row, in values);
@@ -1629,6 +1686,15 @@ fn wide_value(
     none
 }
 
+fn multiply_wide(inout m: Machine, a0: u64, a1: u64, b0: u64, b1: u64) -> (u64, u64) {
+    let lo = m.append(OP_MUL, a0, b0, INTEGER_CELL_BITS);
+    let hi = m.append(OP_UNSIGNED_MUL_HIGH, a0, b0, INTEGER_CELL_BITS);
+    let first = m.append(OP_MUL, a0, b1, INTEGER_CELL_BITS);
+    let second = m.append(OP_MUL, a1, b0, INTEGER_CELL_BITS);
+    let cross = m.append(OP_ADD, first, second, INTEGER_CELL_BITS);
+    (lo, m.append(OP_ADD, hi, cross, INTEGER_CELL_BITS))
+}
+
 fn wide_binary(
     inout m: Machine,
     in f: Func,
@@ -1645,12 +1711,7 @@ fn wide_binary(
         return none;
     }
     if is_bin(row, BIN_IMUL) {
-        let lo = m.append(OP_MUL, a0, b0, INTEGER_CELL_BITS);
-        let hi = m.append(OP_UNSIGNED_MUL_HIGH, a0, b0, INTEGER_CELL_BITS);
-        let first = m.append(OP_MUL, a0, b1, INTEGER_CELL_BITS);
-        let second = m.append(OP_MUL, a1, b0, INTEGER_CELL_BITS);
-        let cross = m.append(OP_ADD, first, second, INTEGER_CELL_BITS);
-        return (lo, m.append(OP_ADD, hi, cross, INTEGER_CELL_BITS));
+        return multiply_wide(inout m, a0, a1, b0, b1);
     }
     if is_bin(row, BIN_IADD) || is_bin(row, BIN_ISUB) {
         return wrapping_wide(inout m, is_bin(row, BIN_ISUB), a0, a1, b0, b1);
@@ -1812,6 +1873,88 @@ fn canonicalized(op: u64) -> bool {
         || op == OP_FLOAT_FMA_64
 }
 
+// Baseline x86-64 lacks the SSE4.1 rounding instructions. For finite
+// magnitudes in [1, 2^fraction_bits), one integer unit is one bit at
+// (bias + fraction_bits - exponent). Clear all lower bits after adding
+// the rounding bias. The sub-unit and already integral ranges are selected
+// separately, so no float-to-integer conversion can overflow.
+fn baseline_round_bits(inout m: Machine, op: u32, bits: u64, ty: u32) -> u64 {
+    let single = ty == TY_F32;
+    let sign_bit = if single { F32_SIGN } else { F64_SIGN };
+    let bias = if single {
+        F32_EXPONENT_BIAS
+    } else {
+        F64_EXPONENT_BIAS
+    };
+    let fraction = if single {
+        F32_FRACTION_BITS
+    } else {
+        F64_FRACTION_BITS
+    };
+    let full = INTEGER_CELL_BITS;
+    let sign_mask = m.append(OP_CONSTANT, sign_bit, 0, 0);
+    let sign = m.append(OP_AND, bits, sign_mask, full);
+    let magnitude = m.append(OP_XOR, bits, sign, full);
+    let exponent = m.append(OP_SHIFT_RIGHT_LOGICAL, magnitude, fraction, full);
+    let integral = wrapping_add(bias, fraction);
+    let threshold = m.append(OP_CONSTANT, integral, 0, 0);
+    let distance = m.append(OP_SUB, threshold, exponent, full);
+    let shift = m.append(OP_AND_IMMEDIATE, distance, wrapping_sub(full, 1), full);
+    let one = m.append(OP_CONSTANT, 1, 0, 0);
+    let unit = m.append(OP_SHIFT_LEFT_REGISTER, one, shift, full);
+    let keep = m.append(OP_NEG, unit, 0, full);
+    let zero = m.append(OP_CONSTANT, 0, 0, 0);
+    let mut small = zero;
+    let mut biased = magnitude;
+    if op == UN_NEAREST {
+        // Bias by half a unit minus one, plus the retained low bit.
+        // Exactly halfway is then resolved toward the even integer.
+        let half = m.append(OP_SHIFT_RIGHT_LOGICAL, unit, 1, full);
+        let below = m.append(OP_SUB_IMMEDIATE, half, 1, full);
+        let head = m.append(OP_SHIFT_RIGHT_LOGICAL_REGISTER, magnitude, shift, full);
+        let odd = m.append(OP_AND_IMMEDIATE, head, 1, full);
+        let adjustment = m.append(OP_ADD, below, odd, full);
+        biased = m.append(OP_ADD, magnitude, adjustment, full);
+        let half_bits = wrapping_shl_u64(wrapping_sub(bias, 1), n32(fraction));
+        let half_value = m.append(OP_CONSTANT, half_bits, 0, 0);
+        let larger = m.append(OP_COMPARE, magnitude, half_value, CC_UGT);
+        let one_value = m.append(OP_CONSTANT, power_bits(0, false, single), 0, 0);
+        small = m.append(OP_SELECT, larger, one_value, zero);
+    } else if op == UN_CEIL || op == UN_FLOOR {
+        let direction = if op == UN_CEIL { CC_EQ } else { CC_NE };
+        let away = m.append(OP_COMPARE_IMMEDIATE, sign, 0, direction);
+        let below = m.append(OP_SUB_IMMEDIATE, unit, 1, full);
+        let up = m.append(OP_ADD, magnitude, below, full);
+        biased = m.append(OP_SELECT, away, up, magnitude);
+        let one_value = m.append(OP_CONSTANT, power_bits(0, false, single), 0, 0);
+        let nonzero = m.append(OP_SELECT, magnitude, one_value, zero);
+        small = m.append(OP_SELECT, away, nonzero, zero);
+    }
+    let rounded = m.append(OP_AND, biased, keep, full);
+    let tiny = m.append(OP_COMPARE_IMMEDIATE, exponent, bias, CC_ULT);
+    let finite = m.append(OP_SELECT, tiny, small, rounded);
+    let large = m.append(OP_COMPARE_IMMEDIATE, exponent, integral, CC_UGE);
+    let absolute = m.append(OP_SELECT, large, magnitude, finite);
+    let result = m.append(OP_OR, sign, absolute, full);
+    // Leave infinities intact and quiet signaling NaNs. Preserve the
+    // payload and sign unless the caller requested canonical NaNs.
+    let quiet_bit = wrapping_shl_u64(1, n32(wrapping_sub(fraction, 1)));
+    let canonical = if single {
+        F32_CANONICAL_NAN
+    } else {
+        F64_CANONICAL_NAN
+    };
+    let infinity = m.append(OP_CONSTANT, canonical ^ quiet_bit, 0, 0);
+    let nan = m.append(OP_COMPARE, magnitude, infinity, CC_UGT);
+    let quiet = if m.t.canonicalize_nans {
+        m.append(OP_CONSTANT, canonical, 0, 0)
+    } else {
+        let flag = m.append(OP_CONSTANT, quiet_bit, 0, 0);
+        m.append(OP_OR, bits, flag, full)
+    };
+    m.append(OP_SELECT, nan, quiet, result)
+}
+
 // The record of a float instruction: (op, a, b, c), op ABSENT to decline,
 // or op FINISHED when `a` is the finished value.
 fn float_record(
@@ -1881,19 +2024,24 @@ fn float_record(
             op = OP_FLOAT_NEG;
         } else if is_un(row, UN_FABS) {
             op = OP_FLOAT_ABS;
-        } else if is_un(row, UN_CEIL) && round {
+        } else if is_un(row, UN_CEIL) {
             op = OP_FLOAT_CEIL;
-        } else if is_un(row, UN_FLOOR) && round {
+        } else if is_un(row, UN_FLOOR) {
             op = OP_FLOAT_FLOOR;
-        } else if is_un(row, UN_TRUNC) && round {
+        } else if is_un(row, UN_TRUNC) {
             op = OP_FLOAT_TRUNC;
-        } else if is_un(row, UN_NEAREST) && round {
+        } else if is_un(row, UN_NEAREST) {
             op = OP_FLOAT_NEAREST;
         }
         let x = input(in f, in values, a0);
         let fw = float_width(output);
         if op == ABSENT || x == ABSENT || fw == 0 {
             return none;
+        }
+        if !round && m.t.x86 && op >= OP_FLOAT_CEIL && op <= OP_FLOAT_NEAREST {
+            let bits = m.append(OP_FLOAT_TO_BITS, x, 0, fw);
+            let result = baseline_round_bits(inout m, row.op, bits, output);
+            return (OP_BITS_TO_FLOAT, result, 0, fw);
         }
         return (op, x, 0, fw);
     }
@@ -2307,7 +2455,8 @@ fn vector_instruction(
         let bytes = bytes_of(in f, at);
         return vector_constant(inout m, in bytes);
     }
-    if is_cv(row, CV_SPLAT) && vty(in f, a0) == lane_ty {
+    let single = is_un(row, UN_SCALAR_TO_VECTOR);
+    if (single || is_cv(row, CV_SPLAT)) && vty(in f, a0) == lane_ty {
         let mut source = input(in f, in values, a0);
         if source == ABSENT {
             return ABSENT;
@@ -2320,6 +2469,12 @@ fn vector_instruction(
             if width == 0 {
                 return ABSENT;
             }
+        }
+        if single {
+            // Scalar-to-vector initializes lane zero only. Vectorized
+            // reductions depend on every other lane starting at zero.
+            let zero = m.append(OP_VECTOR_CONSTANT, 0, 0, 0);
+            return m.append(OP_VECTOR_INSERT, zero, source, width);
         }
         return m.append(OP_VECTOR_SPLAT, source, 0, width);
     }
@@ -2706,6 +2861,25 @@ fn vector_unary(
     if x == ABSENT {
         return ABSENT;
     }
+    let high = is_un(row, UN_SWIDEN_HIGH);
+    if high || is_un(row, UN_SWIDEN_LOW) {
+        let width = integer_width(lane(at));
+        if !vector_type(at)
+            || width == 0
+            || lanes_log2(at) <= LANE_PAIR_LOG2
+            || output != vector(double(at), wrapping_sub(lanes_log2(at), 1))
+        {
+            return ABSENT;
+        }
+        let mut mode = width | VECTOR_CONVERSION_SIGNED;
+        if high {
+            mode = mode | VECTOR_WIDEN_HIGH;
+        }
+        if m.has_x86_sse41() && (!high || lane(at) == TY_I32) {
+            mode = mode | X86_VECTOR_WIDEN_SSE41;
+        }
+        return m.append(VECTOR_WIDEN, x, 0, mode);
+    }
     if is_un(row, UN_BNOT) && at == output {
         return vector_not(inout m, x);
     }
@@ -2740,9 +2914,24 @@ fn vector_unary(
         || is_un(row, UN_FLOOR)
         || is_un(row, UN_TRUNC)
         || is_un(row, UN_NEAREST))
-        && m.has_round()
         && at == output
     {
+        if fw == 0 {
+            return ABSENT;
+        }
+        if !m.has_round() {
+            if !m.t.x86 {
+                return ABSENT;
+            }
+            let mut result = x;
+            for index in 0..lane_count(output) {
+                let bits = m.append(OP_VECTOR_EXTRACT, x, index, fw);
+                let rounded = baseline_round_bits(inout m, row.op, bits, lane(output));
+                let mode = wrapping_shl_u64(index, SIMD_LANE_INDEX_SHIFT) | fw;
+                result = m.append(OP_VECTOR_INSERT, result, rounded, mode);
+            }
+            return result;
+        }
         op = if is_un(row, UN_CEIL) {
             OP_VECTOR_FLOAT_CEIL
         } else if is_un(row, UN_FLOOR) {
@@ -2752,9 +2941,6 @@ fn vector_unary(
         } else {
             OP_VECTOR_FLOAT_NEAREST
         };
-        if fw == 0 {
-            return ABSENT;
-        }
     } else if is_un(row, UN_FVPROMOTE_LOW) && at == f32x4 && output == f64x2 {
         op = OP_VECTOR_PROMOTE_LOW;
         c = 0;
@@ -3194,11 +3380,7 @@ fn integer_binary(
         return (rotate_register_op(row), v, a, width);
     }
     let shift = is_bin(row, BIN_ISHL) || is_bin(row, BIN_USHR) || is_bin(row, BIN_SSHR);
-    if shift
-        && (m.t.aarch64 || output == TY_I32 || output == TY_I64)
-        && t0 == output
-        && integer_width(t1) != 0
-    {
+    if shift && t0 == output && integer_width(t1) != 0 {
         let op = if is_bin(row, BIN_ISHL) {
             OP_SHIFT_LEFT_REGISTER
         } else if is_bin(row, BIN_USHR) {
@@ -3210,6 +3392,20 @@ fn integer_binary(
         let y = input(in f, in values, a1);
         if x == ABSENT || y == ABSENT {
             return none;
+        }
+        // The x86 register shift masks a full register count. Narrow
+        // integer shifts wrap at the operand width instead. Extend before
+        // shifting so a signed right shift fills with the original sign.
+        if !m.t.aarch64 && (output == TY_I8 || output == TY_I16) {
+            let extend = if op == OP_SHIFT_RIGHT_ARITHMETIC_REGISTER {
+                OP_SIGN_EXTEND
+            } else {
+                OP_ZERO_EXTEND
+            };
+            let amount = m.append(OP_AND_IMMEDIATE, y, wrapping_sub(width, 1), INTEGER_CELL_BITS);
+            let extended = m.append(extend, x, width, INTEGER_CELL_BITS);
+            let shifted = m.append(op, extended, amount, INTEGER_CELL_BITS);
+            return (OP_TRUNCATE, shifted, INTEGER_CELL_BITS, width);
         }
         return (op, x, y, width);
     }

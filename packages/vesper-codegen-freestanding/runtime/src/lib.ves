@@ -53,6 +53,7 @@ const KIND_BOOL: u64 = 2;
 const UART_NS16550: u64 = 0;
 // Targets: 0 is riscv64imac, 1 is aarch64.
 const TARGET_RISCV: u64 = 0;
+const RUNTIME_FUNCTIONS: u64 = 6;
 const REQUEST_CLIF: u64 = 1;
 const TRAP_DEFINITION_READBACK: Str = ";vesper_definition_readback=traps";
 
@@ -334,7 +335,7 @@ fn ret(inout builder: Builder) eff [Ffi[Cranelift]] {
 
 // Seal, define, and record the function's trap records in `traps`:
 // `(offset, TrapCode::as_raw)` pairs after its object symbol. False if it failed.
-fn finish(
+fn finish_runtime_function(
     inout module: Module,
     sink builder: Builder,
     id: FuncId,
@@ -410,7 +411,13 @@ fn build_putc(
         ins_istore32(inout builder, 0, byte, dr, 0);
     }
     ret(inout builder);
-    finish(inout module, sink builder, ids.putc, in "vesper_rt_putc".as_bytes(), inout traps)
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.putc,
+        in "vesper_rt_putc".as_bytes(),
+        inout traps
+    )
 }
 
 // puts(ptr, len): putc each byte.
@@ -445,7 +452,13 @@ fn build_puts(
     ins_jump(inout builder, head, in next.as_slice());
     switch_to_block(inout builder, done);
     ret(inout builder);
-    finish(inout module, sink builder, ids.puts, in "vesper_rt_puts".as_bytes(), inout traps)
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.puts,
+        in "vesper_rt_puts".as_bytes(),
+        inout traps
+    )
 }
 
 // put_udec(value): decimal digits into a stack buffer, then puts.
@@ -493,7 +506,7 @@ fn build_put_udec(
     let args = vals2(start_at, len);
     call(inout builder, inout module, ids.puts, in args.as_slice());
     ret(inout builder);
-    finish(
+    finish_runtime_function(
         inout module,
         sink builder,
         ids.put_udec,
@@ -536,7 +549,13 @@ fn build_put_hex(
     ins_brif(inout builder, more, loop_block, in again.as_slice(), done, in none.as_slice());
     switch_to_block(inout builder, done);
     ret(inout builder);
-    finish(inout module, sink builder, ids.put_hex, in "vesper_rt_put_hex".as_bytes(), inout traps)
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.put_hex,
+        in "vesper_rt_put_hex".as_bytes(),
+        inout traps
+    )
 }
 
 // The strings `main` prints, by data id.
@@ -652,7 +671,7 @@ fn build_main(
     let args = vals1(exit_code);
     call(inout builder, inout module, ids.exit, in args.as_slice());
     ret(inout builder);
-    finish(
+    finish_runtime_function(
         inout module,
         sink builder,
         ids.main,
@@ -761,7 +780,7 @@ fn build_trap(
     let status_args = vals1(status);
     call(inout builder, inout module, ids.exit, in status_args.as_slice());
     ret(inout builder);
-    finish(
+    finish_runtime_function(
         inout module,
         sink builder,
         ids.trap,
@@ -1042,11 +1061,88 @@ pub fn freestanding_runtime(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelif
     push64(inout r#out, 0);
     put_str(inout r#out, in object.as_slice());
     put_str(inout r#out, in clif.as_slice());
-    push64(inout r#out, 6);
+    push64(inout r#out, RUNTIME_FUNCTIONS);
     r#out.extend(in traps.as_slice());
     // `rename`: runtime functions are u1:<FuncId>, the exit is u2:0.
     put_name(inout r#out, RUNTIME_NAMESPACE, 6);
     put_name(inout r#out, RUNTIME_NAMESPACE, 7);
     put_name(inout r#out, STUB_NAMESPACE, 0);
     r#out
+}
+
+test {
+    const TARGET_AARCH64: u64 = 1;
+    const UART_PL011: u64 = 1;
+    const EM_RISCV: u16 = 243;
+    const EM_AARCH64: u16 = 183;
+    const ELF_MACHINE: u64 = 18;
+    const FAIL_INSTANCES: u64 = 3;
+
+    // The runtime must preserve one abort site per failure instance plus
+    // the unknown-tag site. Machine offsets can differ between encoders.
+    fn runtime_elf(target: u64, uart: u64, machine: u16) -> bool eff [Ffi[Cranelift]] {
+        let mut req = ChunkSeq::new[u8]();
+        push64(inout req, target);
+        push64(inout req, uart);
+        push64(inout req, 0x10000000);
+        put_str(inout req, in "entry".as_bytes());
+        push64(inout req, 0);
+        push64(inout req, KIND_SIGNED);
+        push64(inout req, 32);
+        push64(inout req, 1);
+        push64(inout req, FAIL_INSTANCES);
+        push64(inout req, 32);
+        push64(inout req, 1);
+        put_str(inout req, in "an error".as_bytes());
+        push64(inout req, 1);
+        push64(inout req, 0);
+        let result = freestanding_runtime(in req.as_slice());
+        let bytes = result.as_slice();
+        let mut cursor = Reader { pos: 0, bad: false };
+        if cursor.word(in bytes) != 0 {
+            return false;
+        }
+        let object = cursor.span(in bytes);
+        if object.len <= ELF_MACHINE
+            || bytes.try_read_u16_le(wrapping_add(object.start, ELF_MACHINE))
+                != Option::Some(machine)
+            || cursor.span(in bytes).len != 0
+            || cursor.word(in bytes) != RUNTIME_FUNCTIONS
+        {
+            return false;
+        }
+        let mut seen: u64 = 0;
+        let sites = wrapping_add(FAIL_INSTANCES, 1);
+        for _ in 0..RUNTIME_FUNCTIONS {
+            let symbol = bytes_of(in bytes, cursor.span(in bytes));
+            let main = same(in symbol.as_slice(), in "vesper_freestanding_main".as_bytes());
+            let count = cursor.word(in bytes);
+            if cursor.bad || symbol.len() == 0 || (main && count != sites) {
+                return false;
+            }
+            for _ in 0..count {
+                let offset = cursor.word(in bytes);
+                let code = cursor.word(in bytes);
+                if cursor.bad || offset >= object.len {
+                    return false;
+                }
+                if main {
+                    let tag = wrapping_sub(code, widen_u64(ABORT_TRAP_BASE));
+                    if tag >= sites {
+                        return false;
+                    }
+                    seen = seen | wrapping_shl_u64(1, wrapping_u32(tag));
+                }
+            }
+        }
+        seen == wrapping_sub(wrapping_shl_u64(1, wrapping_u32(sites)), 1)
+    }
+
+    fn test_runtime_riscv64_abort_sites() -> bool eff [Ffi[Cranelift]] {
+        runtime_elf(TARGET_RISCV, UART_NS16550, EM_RISCV)
+    }
+
+    fn test_runtime_aarch64_abort_sites() -> bool eff [Ffi[Cranelift]] {
+        runtime_elf(TARGET_AARCH64, UART_PL011, EM_AARCH64)
+    }
 }

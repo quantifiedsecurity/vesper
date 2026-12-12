@@ -1,0 +1,107 @@
+test {
+    use @vesper/backend-checks::input::{
+        Cx, RW, R_INST, R_MSG_AT, R_MSG_LEN, R_RULE_AT, R_RULE_LEN, V_STACK
+    };
+    use @vesper/backend-checks::report::{raw_count};
+    use @vesper/backend-checks::util::{g};
+    use @vesper/cranelift-native::builder::{new_builder};
+    use @vesper/cranelift-native::func::{AbiParam, SigData, w};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, Decls};
+    use @vesper/cranelift-native::machine_cfg::{TARGET_X86, target_flags};
+    use self::atomic::{check_atomic};
+    use self::atomic_calls::{LockSpec, atomic_policy};
+    use self::build::{Emitted, begin, emit};
+
+    fn emit_calls(inout ctx: Cx, id: u32, in calls: Slice[u32]) -> bool {
+        let abi = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        b.set_func_name(0, id);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let args = ChunkSeq::new[u32]();
+        for target in calls {
+            let callee = b.import_function(
+                target,
+                CC_SYSTEM_V,
+                in abi.as_slice(),
+                in abi.as_slice(),
+                true
+            );
+            if b.call(callee, in args.as_slice()) != 0 {
+                return false;
+            }
+        }
+        b.return_(in args.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let meta = Emitted {
+            key: 0,
+            source: 0,
+            symbol: 0,
+            id: id,
+            optimized: false,
+            inlined: ChunkSeq::new[u64](),
+            callees: ChunkSeq::new[u64](),
+            bound: ChunkSeq::new[u64](),
+            instance_error: Option::None,
+            sret: 0,
+            sret_message: 0,
+            params: ChunkSeq::new[u64]()
+        };
+        let decls = Decls { present: true, functions: 7, data_local: ChunkSeq::new[u8]() };
+        emit(inout ctx, in meta, in f, target_flags(TARGET_X86), in decls)
+    }
+
+    fn spelling(inout ctx: Cx, row: u64, at: u64, count: u64, in expected: Str) -> bool {
+        let first = g(in ctx.raw_findings, wrapping_add(row, at));
+        let end = wrapping_add(first, g(in ctx.raw_findings, wrapping_add(row, count)));
+        let sym = ctx.names.intern(in ctx.report.text[first..end]);
+        ctx.names.spells(sym, in expected.as_bytes())
+    }
+
+    fn test_atomic_reports_transitive_sleep_and_guard_restore() -> bool {
+        let mut ctx = begin(target_flags(TARGET_X86), "atomic.ves", "", V_STACK, false);
+        let mut p = atomic_policy();
+        p.guard_acquire.push(w(ctx.names.intern(in "u0:4".as_bytes())));
+        p.guard_release.push(w(ctx.names.intern(in "u0:5".as_bytes())));
+        p.suspending.push(w(ctx.names.intern(in "u0:6".as_bytes())));
+        p.locks.push(LockSpec {
+            name: w(ctx.names.intern(in "device".as_bytes())),
+            acquire: w(ctx.names.intern(in "u0:2".as_bytes())),
+            release: w(ctx.names.intern(in "u0:3".as_bytes())),
+            isr_shared: true
+        });
+        let mut outer = ChunkSeq::new[u32]();
+        let sequence: [u32; 5] = [4, 2, 1, 5, 3];
+        for id in sequence {
+            outer.push(id);
+        }
+        let mut inner = ChunkSeq::new[u32]();
+        inner.push(6);
+        emit_calls(inout ctx, 0, in outer.as_slice())
+            && emit_calls(inout ctx, 1, in inner.as_slice())
+            && check_atomic(inout ctx, in p)
+            && raw_count(in ctx) == 2
+            && g(in ctx.raw_findings, R_INST) == 2
+            && spelling(inout ctx, 0, R_RULE_AT, R_RULE_LEN, "silicon.irq.sleep_in_atomic")
+            && spelling(
+                inout ctx,
+                0,
+                R_MSG_AT,
+                R_MSG_LEN,
+                "call in atomic context reaches a forbidden effect: u0:1 -> u0:6"
+            )
+            && g(in ctx.raw_findings, wrapping_add(RW, R_INST)) == 3
+            && spelling(
+                inout ctx,
+                RW,
+                R_RULE_AT,
+                R_RULE_LEN,
+                "silicon.irq.restore_with_isr_lock_held"
+            )
+    }
+}

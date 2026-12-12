@@ -1,0 +1,274 @@
+// Target selection for the native builder. The caller resolves host requests
+// to explicit triples since a Wasm builder cannot infer its host's CPU.
+use self::machine::{CC_APPLE_AARCH64, CC_SYSTEM_V, CC_WINDOWS};
+use self::bare::{BareTarget};
+use self::machine_cfg::{
+    TARGET_AARCH64, TARGET_CANONICALIZE_NANS, TARGET_FMA, TARGET_HARDWARE_FAULTS, TARGET_POPCNT,
+    TARGET_PSHUFB, TARGET_ROUND, TARGET_SSE41, TARGET_X86
+};
+use self::module::{FORMAT_COFF, FORMAT_ELF, FORMAT_MACHO};
+
+const X86_LINUX: Str = "x86_64-unknown-linux-gnu";
+const X86_MUSL: Str = "x86_64-unknown-linux-musl";
+const X86_DARWIN: Str = "x86_64-apple-darwin";
+const ARM_LINUX: Str = "aarch64-unknown-linux-gnu";
+const ARM_MUSL: Str = "aarch64-unknown-linux-musl";
+const ARM_DARWIN: Str = "aarch64-apple-darwin";
+const ARM_MACOS: Str = "arm64-apple-darwin";
+const X86_WINDOWS: Str = "x86_64-pc-windows-msvc";
+const X86_MINGW: Str = "x86_64-pc-windows-gnu";
+const BARE_ARM: Str = "aarch64";
+const BARE_RISCV: Str = "riscv64";
+const RV_LINUX: Str = "riscv64gc-unknown-linux-gnu";
+const RV_ELF: Str = "riscv64imac-unknown-none-elf";
+const ARM_ELF: Str = "aarch64-unknown-none-elf";
+const NO_BINARY_FORMAT: Str = "-unknown-none";
+
+const SEPARATOR: u8 = 59;
+const NEWLINE: u8 = 10;
+const EQUALS: u8 = 61;
+const ON: Str = "true";
+const OFF: Str = "false";
+const NAN_CANONICALIZATION: Str = "enable_nan_canonicalization";
+const SSSE3: Str = "has_ssse3";
+const SSE41: Str = "has_sse41";
+const POPCNT: Str = "has_popcnt";
+const AVX: Str = "has_avx";
+const AVX2: Str = "has_avx2";
+const AVX512F: Str = "has_avx512f";
+const AVX512VL: Str = "has_avx512vl";
+const FMA: Str = "has_fma";
+const SPEED: Str = "opt_level=speed";
+const NO_OPT: Str = "opt_level=none";
+const LLVM_ABI: Str = "enable_llvm_abi_extensions=true";
+const PIC: Str = "is_pic=true";
+const INLINE_PROBE: Str = "probestack_strategy=inline";
+const PROBE: Str = "enable_probestack=true";
+const NO_READBACK: Str = "vesper_definition_readback=false";
+const TRAP_READBACK: Str = "vesper_definition_readback=traps";
+const NO_PROBE: Str = "enable_probestack=false";
+const UNWIND: Str = "unwind_info=true";
+const PRESERVE_FRAMES: Str = "preserve_frame_pointers=true";
+const RV_ZCA: Str = "has_zca=true";
+const RV_NO_ZCD: Str = "has_zcd=false";
+const NO_UNWIND: Str = "unwind_info=false";
+const SPLIT_SECTIONS: Str = "vesper_function_sections=true";
+
+// Features that permit additional instructions but currently do not affect
+// selection. Reject unknown flags instead of silently compiling for another ISA.
+const X86_OPTIONAL: Str = "has_sse3 has_sse42 has_bmi1 has_bmi2 has_lzcnt has_cmpxchg16b has_avx512dq has_avx512bitalg has_avx512vbmi";
+const ARM_OPTIONAL: Str = "has_lse has_pauth has_fp16";
+const SPACE: u8 = 32;
+
+pub copy struct Config {
+    bits: u64,
+    bare: u32,
+    format: u64,
+    cc: u32,
+    avx: bool,
+    avx2: bool,
+    fma: bool,
+    avx512f: bool,
+    avx512vl: bool,
+    split: bool,
+    unwind: bool,
+}
+
+fn same(in bytes: Slice[u8], in name: Str) -> bool {
+    let expected = name.as_bytes();
+    if bytes.len() != expected.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if bytes.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn optional(in bytes: Slice[u8], in list: Str) -> bool {
+    let names = list.as_bytes();
+    let mut start = 0;
+    for end in 0..wrapping_add(names.len(), 1) {
+        if names.try_get(end).unwrap_or(SPACE) == SPACE {
+            if wrapping_sub(end, start) == bytes.len() {
+                let mut found = true;
+                for i in 0..bytes.len() {
+                    if names.try_get(wrapping_add(start, i)).unwrap_or(0)
+                        != bytes.try_get(i).unwrap_or(0)
+                    {
+                        found = false;
+                        break;
+                    }
+                }
+                if found {
+                    return true;
+                }
+            }
+            start = wrapping_add(end, 1);
+        }
+    }
+    false
+}
+
+fn feature(inout c: Config, in name: Slice[u8], enabled: bool) -> bool {
+    let x86 = (c.bits & TARGET_X86) != 0;
+    let mut mask = 0;
+    if same(in name, in NAN_CANONICALIZATION) {
+        mask = TARGET_CANONICALIZE_NANS;
+    } else if c.bare == BareTarget::Rv64Linux {
+        return false;
+    } else if !x86 {
+        return optional(in name, in ARM_OPTIONAL);
+    } else if same(in name, in SSSE3) {
+        mask = TARGET_PSHUFB;
+    } else if same(in name, in SSE41) {
+        mask = TARGET_SSE41 | TARGET_ROUND;
+    } else if same(in name, in POPCNT) {
+        mask = TARGET_POPCNT;
+    } else if same(in name, in AVX) {
+        c.avx = enabled;
+    } else if same(in name, in AVX2) {
+        c.avx2 = enabled;
+    } else if same(in name, in AVX512F) {
+        c.avx512f = enabled;
+    } else if same(in name, in AVX512VL) {
+        c.avx512vl = enabled;
+    } else if same(in name, in FMA) {
+        c.fma = enabled;
+    } else {
+        return optional(in name, in X86_OPTIONAL);
+    }
+    if enabled {
+        c.bits = c.bits | mask;
+    } else {
+        c.bits = c.bits ^ (c.bits & mask);
+    }
+    true
+}
+
+fn setting(inout c: Config, in part: Slice[u8]) -> bool {
+    if c.bare != BareTarget::Hosted && c.bare != BareTarget::Rv64Linux {
+        // The freestanding image linker consumes frame chains and trap
+        // tables, not .eh_frame sections. The RV64 encoder uses only
+        // uncompressed instructions, also valid on Zca processors.
+        return part.len() == 0
+            || same(in part, in SPEED)
+            || same(in part, in NO_OPT)
+            || same(in part, in TRAP_READBACK)
+            || same(in part, in NO_PROBE)
+            || same(in part, in UNWIND)
+            || same(in part, in PRESERVE_FRAMES)
+            || (c.bare == BareTarget::Rv64
+                && (same(in part, in RV_ZCA) || same(in part, in RV_NO_ZCD)));
+    }
+    if part.len() == 0
+        || same(in part, in LLVM_ABI)
+        || same(in part, in PIC)
+        || same(in part, in NO_READBACK)
+        || same(in part, in SPEED)
+        || same(in part, in NO_OPT)
+    {
+        return true;
+    }
+    if same(in part, in SPLIT_SECTIONS) {
+        c.split = c.format == FORMAT_ELF;
+        return true;
+    }
+    if same(in part, in NO_UNWIND) {
+        if c.format == FORMAT_COFF {
+            return false;
+        }
+        c.unwind = false;
+        return true;
+    }
+    if same(in part, in PROBE) || same(in part, in INLINE_PROBE) {
+        return c.format == FORMAT_COFF;
+    }
+    for i in 0..part.len() {
+        if part.try_get(i).unwrap_or(0) == EQUALS {
+            let start = wrapping_add(i, 1);
+            let end = part.len();
+            let enabled = same(in part[start..end], in ON);
+            if !enabled && !same(in part[start..end], in OFF) {
+                return false;
+            }
+            return feature(inout c, in part[0..i], enabled);
+        }
+    }
+    false
+}
+
+// Without an OS or an explicit format the object writer cannot pick a
+// container. Image builds instead select a bare ISA and specify ELF.
+pub fn missing_binary_format(in triple: Slice[u8]) -> bool {
+    if triple.len() <= NO_BINARY_FORMAT.len() {
+        return false;
+    }
+    let start = wrapping_sub(triple.len(), NO_BINARY_FORMAT.len());
+    same(in triple[start..triple.len()], in NO_BINARY_FORMAT)
+}
+
+pub fn config(in triple: Slice[u8], in flags: Slice[u8]) -> Option[Config] {
+    let mut c = Config {
+        bits: TARGET_HARDWARE_FAULTS,
+        bare: BareTarget::Hosted,
+        format: FORMAT_ELF,
+        cc: CC_SYSTEM_V,
+        avx: false,
+        avx2: false,
+        fma: false,
+        avx512f: false,
+        avx512vl: false,
+        split: false,
+        unwind: true
+    };
+    if same(in triple, in BARE_RISCV) {
+        c.bare = BareTarget::Rv64;
+        c.unwind = false;
+    } else if same(in triple, in RV_LINUX) || same(in triple, in RV_ELF) {
+        // Explicit --emit targets use the same PIC LP64D object convention
+        // even without an OS. Only the image builder uses the static ABI.
+        c.bare = BareTarget::Rv64Linux;
+        c.unwind = false;
+    } else if same(in triple, in BARE_ARM) {
+        c.bits = c.bits | TARGET_AARCH64;
+        c.bare = BareTarget::Arm64;
+        c.unwind = false;
+    } else if same(in triple, in X86_LINUX) || same(in triple, in X86_MUSL) {
+        c.bits = c.bits | TARGET_X86;
+    } else if same(in triple, in X86_WINDOWS) || same(in triple, in X86_MINGW) {
+        c.bits = c.bits | TARGET_X86;
+        c.cc = CC_WINDOWS;
+        c.format = FORMAT_COFF;
+    } else if same(in triple, in X86_DARWIN) {
+        c.bits = c.bits | TARGET_X86;
+        c.format = FORMAT_MACHO;
+    } else if same(in triple, in ARM_LINUX)
+        || same(in triple, in ARM_MUSL)
+        || same(in triple, in ARM_ELF)
+    {
+        c.bits = c.bits | TARGET_AARCH64;
+    } else if same(in triple, in ARM_DARWIN) || same(in triple, in ARM_MACOS) {
+        c.bits = c.bits | TARGET_AARCH64;
+        c.cc = CC_APPLE_AARCH64;
+        c.format = FORMAT_MACHO;
+    } else {
+        return Option::None;
+    }
+    let mut start = 0;
+    for i in 0..wrapping_add(flags.len(), 1) {
+        let byte = flags.try_get(i).unwrap_or(SEPARATOR);
+        if byte == SEPARATOR || byte == NEWLINE {
+            if !setting(inout c, in flags[start..i]) {
+                return Option::None;
+            }
+            start = wrapping_add(i, 1);
+        }
+    }
+    if c.fma && c.avx {
+        c.bits = c.bits | TARGET_FMA;
+    }
+    Option::Some(c)
+}

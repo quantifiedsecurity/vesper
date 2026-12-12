@@ -1,0 +1,69 @@
+test {
+    use @vesper/backend-checks::input::{CAP_CT, CAP_DF, CAP_RT, WORD_BYTES};
+    use @vesper/cranelift-native::func::{w};
+    use @vesper/cranelift-native::machine_cfg::{TARGET_CANONICALIZE_NANS, TARGET_X86, target_flags};
+    use self::build::{begin, constant_time, det_float, realtime, world_function};
+    use self::metadata::{source_words};
+    use self::source_wire::{restore, store};
+
+    fn test_verifier_source_metadata_survives_front_end_heap_reset() -> bool {
+        let target = target_flags(TARGET_X86 | TARGET_CANONICALIZE_NANS);
+        let mut src = begin(target, "source.ves", "source text", 0, true);
+        let root = w(src.names.intern(in "caller".as_bytes()));
+        let mut params = ChunkSeq::new[u64]();
+        params.push(w(src.names.intern(in "secret".as_bytes())));
+        let mut calls = ChunkSeq::new[u64]();
+        calls.push(w(src.names.intern(in "callee_with_a_long_name".as_bytes())));
+        let mut secret = ChunkSeq::new[u64]();
+        secret.push(0);
+        let gates = ChunkSeq::new[u64]();
+        world_function(
+            inout src,
+            root,
+            0,
+            3,
+            CAP_CT | CAP_RT | CAP_DF,
+            0,
+            true,
+            false,
+            in params.as_slice()
+        );
+        constant_time(
+            inout src,
+            root,
+            in secret.as_slice(),
+            in gates.as_slice(),
+            in calls.as_slice()
+        );
+        realtime(inout src, root, Option::Some(64));
+        det_float(inout src, root, in calls.as_slice(), false);
+        src.cap_reject_unbounded = true;
+        let bytes = store(in src);
+        let mut dst = begin(target, "", "", 0, true);
+        let _ = dst.names.intern(in "separate symbol table".as_bytes());
+        if !restore(inout dst, in bytes.as_slice())
+            || dst.failed
+            || !dst.names.spells(wrapping_u32(dst.file), in "source.ves".as_bytes())
+            || !dst.names.spells(wrapping_u32(dst.source), in "source text".as_bytes())
+        {
+            return false;
+        }
+        let before = source_words(in src);
+        let after = source_words(in dst);
+        if before.len() != after.len() {
+            return false;
+        }
+        for k in 0..before.len() {
+            if before.try_get(k) != after.try_get(k) {
+                return false;
+            }
+        }
+        let mut truncated = begin(target, "source.ves", "", 0, true);
+        let mut wrong_target = begin(target_flags(TARGET_X86), "source.ves", "", 0, true);
+        let end = wrapping_sub(bytes.len(), WORD_BYTES);
+        !restore(inout truncated, in bytes[0..end])
+            && truncated.failed
+            && !restore(inout wrong_target, in bytes.as_slice())
+            && wrong_target.failed
+    }
+}

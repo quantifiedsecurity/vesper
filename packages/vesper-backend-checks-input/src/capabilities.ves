@@ -1,0 +1,148 @@
+// World and capability policy facts from the same typed program that
+// @vesper/check-effects checks. Capture before dropping the front-end
+// heap. All names that survive the walk are copied into the build's
+// symbol table, not retained as source-context indices.
+use @vesper/backend-checks::input::{Cx, MODE_CAPABILITIES};
+use @vesper/backend-checks::util::{put};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/check-effects::check::{summarise};
+use @vesper/check-effects::keys::{pair};
+use @vesper/check-effects::policies::{sorted_callees};
+use @vesper/check-effects::prog::{Fun, NONE32, Prog};
+use @vesper/check-effects::walker::{
+    CT, DF, RT, Syms, Walk, caps_of, expr, is_declassify_gate, secret_type, start, syms_new,
+    walk_new
+};
+use self::build::{constant_time, det_float, realtime, world_function};
+
+const ISA_EFFECT: Str = "Isa";
+
+// A missing native definition may have been specialized into callers
+// for an open effect row, a handler, or a higher-order argument/result.
+fn specialized(in src: Ctx, in prog: Prog, syms: Syms, f: Fun) -> bool {
+    let row = src.types.row(src.types.node(f.row).r2);
+    if row.tail != 0 || src.types.kind(f.result) == TyKind::Fn {
+        return true;
+    }
+    for k in 0..w(row.n) {
+        let name = src.types.effect_at(add(w(row.a), k)).name;
+        if name != syms.const_time
+            && name != syms.realtime
+            && name != syms.det_float
+            && name != syms.const_denorm
+            && !src.names.spells(name, in ISA_EFFECT.as_bytes())
+        {
+            return true;
+        }
+    }
+    for k in 0..w(f.param_count) {
+        let param = prog.param(add(w(f.param_start), k));
+        if src.types.kind(param.ty) == TyKind::Fn {
+            return true;
+        }
+    }
+    false
+}
+
+fn policies(inout ctx: Cx, in src: Ctx, in prog: Prog, inout walk: Walk, f: Fun, name: u64) {
+    let caps = walk.caps;
+    if (caps & RT) != 0 {
+        // The effect itself declares no budget. An explicit verifier
+        // policy can still supply one for this root.
+        realtime(inout ctx, name, Option::None);
+    }
+    if (caps & (CT | DF)) == 0 {
+        return;
+    }
+    let callees = sorted_callees(in src, in walk);
+    let mut gates = ChunkSeq::new[u64]();
+    let mut trusted = ChunkSeq::new[u64]();
+    let mut allowed = ChunkSeq::new[u64]();
+    for callee in callees.as_slice() {
+        let key = w(ctx.names.intern_from(in src.names, callee));
+        if (caps & CT) != 0 {
+            if is_declassify_gate(in src, callee) {
+                gates.push(key);
+            } else {
+                trusted.push(key);
+            }
+        }
+        if (caps & DF) != 0 {
+            allowed.push(key);
+        }
+    }
+    if (caps & CT) != 0 {
+        let mut secret = ChunkSeq::new[u64]();
+        for k in 0..w(f.param_count) {
+            let param = prog.param(add(w(f.param_start), k));
+            if secret_type(in src, inout walk, param.ty)
+                || walk.summaries.inferred.has(pair(f.name, n32(k)))
+            {
+                secret.push(k);
+            }
+        }
+        constant_time(
+            inout ctx,
+            name,
+            in secret.as_slice(),
+            in gates.as_slice(),
+            in trusted.as_slice()
+        );
+    }
+    if (caps & DF) != 0 {
+        det_float(inout ctx, name, in allowed.as_slice(), false);
+    }
+}
+
+pub fn capture(inout ctx: Cx, inout src: Ctx, in prog: Prog) -> bool {
+    if ctx.failed || ctx.world_fns.len() != 0 || ctx.fn_count != 0 {
+        ctx.failed = true;
+        put(inout ctx.error_text, "capture verifier facts before native emission");
+        return false;
+    }
+    let syms = syms_new(inout src);
+    let mut walk = walk_new(syms);
+    let caps_mode = ctx.mode == MODE_CAPABILITIES;
+    ctx.cap_reject_unbounded = caps_mode;
+    let mut summarized = false;
+    for k in 0..prog.funs.len() {
+        let f = prog.fun(n32(k));
+        let caps = caps_of(in src, syms, f.row);
+        if caps_mode && caps != 0 && !summarized {
+            summarise(inout src, in prog, inout walk);
+            summarized = true;
+        }
+        // Visit ordinary functions too. A nested closure can be the
+        // only place where a required verifier or DetFloat is declared.
+        start(inout src, in prog, inout walk, n32(k), caps, true);
+        if f.body != NONE32 {
+            let _ = expr(inout src, in prog, inout walk, f.body);
+        }
+        let name = w(ctx.names.intern_from(in src.names, f.name));
+        let mut params = ChunkSeq::new[u64]();
+        for j in 0..w(f.param_count) {
+            let param = prog.param(add(w(f.param_start), j));
+            params.push(w(ctx.names.intern_from(in src.names, param.name)));
+        }
+        world_function(
+            inout ctx,
+            name,
+            f.start,
+            f.end,
+            widen_u64(caps),
+            widen_u64(walk.closure_caps),
+            specialized(in src, in prog, syms, f),
+            is_declassify_gate(in src, f.name),
+            in params.as_slice()
+        );
+        if ((caps | walk.closure_caps) & DF) != 0 {
+            ctx.canonical_nan = true;
+        }
+        if caps_mode && caps != 0 {
+            policies(inout ctx, in src, in prog, inout walk, f, name);
+        }
+    }
+    true
+}

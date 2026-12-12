@@ -5,20 +5,21 @@ use self::x86_64::{
     ALU_OR_EXTENSION, ALU_SUB_EXTENSION, ALU_XOR_EXTENSION, ALL_REGISTER_BITS, AND_RM_R64,
     ARGUMENTS, BYTE_BITS, DWORD_BITS, QWORD_BITS, WORD_BITS, CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_G,
     CC_GE, CC_L, CC_LE, CC_NE, CC_O, AtomicMemory, AtomicUpdate, FixedArithmetic, Instruction,
-    NEG_EXTENSION, NOT_EXTENSION, OR_RM_R64, R10, R11, RAX, RDX, RSP, SAR_EXTENSION, SHL_EXTENSION,
-    SHR_EXTENSION, SBB_RM_R64, SUB_RM_R64, UNASSIGNED, XOR_RM_R64, ALL_REGISTER_CODES,
-    REGISTER_CODES, arg_register, emit, emit_direct_call, emit_direct_jump, emit_indirect_call,
-    emit_reference_call, emit_jump_table, emit_jump_table_entry, emit_symbol_address,
-    callee_saved_registers, find_callee_saved_register, find_register, fits_signed_byte,
-    patch_forward_branch, patch_relative_branch, patch_relative_offset, register_bit, home_register,
-    xmm_home_register, HOME_REGISTERS, cheap_immediate, move_constant, store_immediate,
-    store_immediate_fits, VECTOR_BITS, PAND, POR, PXOR, PackedInteger, PackedRelation,
-    packed_integer_opcode, BitOperation, Rounding, PackedShift, ROL_EXTENSION, ROR_EXTENSION,
-    WIN64_ARGUMENTS, win64_arg_register, win64_reserved_registers, WIN64_XMM_LEFT_SCRATCH,
-    WIN64_XMM_RIGHT_SCRATCH, WIN64_NONVOLATILE_XMM_MASK
+    NEG_EXTENSION, NOT_EXTENSION, OR_RM_R64, R10, R11, RAX, RBP, RDX, RSP, SAR_EXTENSION,
+    SHL_EXTENSION, SHR_EXTENSION, SBB_RM_R64, SUB_RM_R64, UNASSIGNED, XOR_RM_R64,
+    ALL_REGISTER_CODES, REGISTER_CODES, arg_register, emit, emit_direct_call, emit_direct_jump,
+    emit_indirect_call, emit_reference_call, emit_jump_table, emit_jump_table_entry,
+    emit_symbol_address, callee_saved_registers, find_callee_saved_register, find_register,
+    fits_signed_byte, patch_forward_branch, patch_relative_branch, patch_relative_offset,
+    register_bit, home_register, xmm_home_register, HOME_REGISTERS, cheap_immediate, move_constant,
+    store_immediate, store_immediate_fits, VECTOR_BITS, PAND, POR, PXOR, PackedInteger,
+    PackedRelation, packed_integer_opcode, BitOperation, Rounding, PackedShift, ROL_EXTENSION,
+    ROR_EXTENSION, WIN64_ARGUMENTS, win64_arg_register, win64_reserved_registers,
+    WIN64_XMM_LEFT_SCRATCH, WIN64_XMM_RIGHT_SCRATCH, WIN64_NONVOLATILE_XMM_MASK, DISP32_MAX,
+    STACK_PROBE_INTERVAL
 };
 use @vesper/codegen-freestanding::util::{push16};
-use self::dwarf::{EVENT_ENTER, EVENT_LEAVE, EVENT_RESUME, EVENT_SAVE, system_v_program};
+use self::dwarf::{EVENT_ENTER, EVENT_LEAVE, EVENT_RESUME, EVENT_SAVE, cfi_event, system_v_program};
 
 // Integer block opcodes shared with src/native_machine.rs.
 pub const CONSTANT: u64 = 0;
@@ -231,6 +232,12 @@ pub const VECTOR_INTEGER_MIN_MAX: u64 = 206;
 pub const VECTOR_WIDEN: u64 = 207;
 pub const VECTOR_NARROW: u64 = 208;
 pub const VECTOR_SIGNED_DWORDS_TO_FLOAT: u64 = 209;
+// Read the physical register, including when the ABI leaves it unchanged.
+pub const READ_FRAME_POINTER: u64 = 210;
+// A checked floating call defines an FP value and a CALL_HIGH status.
+// AArch64 distinguishes the scalar width when moving the low result.
+pub const CALL_FLOAT_PAIR: u64 = 211;
+pub const CALL_FLOAT32_PAIR: u64 = 212;
 const POWER_SHIFT_MASK: u64 = QWORD_BITS - 1;
 const POWER_SIGNED: u64 = 0x40;
 const POWER_NEGATIVE: u64 = 0x80;
@@ -245,7 +252,7 @@ pub const VECTOR_MINMAX_SIGNED: u64 = 0x100;
 pub const VECTOR_MINMAX_MINIMUM: u64 = 0x200;
 pub const VECTOR_CONVERSION_SIGNED: u64 = 0x100;
 pub const VECTOR_WIDEN_HIGH: u64 = 0x200;
-const X86_VECTOR_WIDEN_SSE41: u64 = 0x400;
+pub const X86_VECTOR_WIDEN_SSE41: u64 = 0x400;
 pub const VECTOR_NARROW_UNSIGNED_INPUT: u64 = 0x200;
 const X86_SWIZZLE_ZERO_HIGH: u64 = 1;
 const X86_HARDWARE_POPCOUNT: u64 = 1;
@@ -286,6 +293,7 @@ pub const NO_VALUE: u64 = 0xffffffffffffffff;
 pub const TRAP_VALUE: u64 = NO_VALUE - 1;
 const PAIRED_RESULTS: u64 = 2;
 pub const FLOAT_RETURN_LAYOUT: u64 = PAIRED_RESULTS + 1;
+pub const FLOAT_PAIR_LAYOUT: u64 = FLOAT_RETURN_LAYOUT + 1;
 pub const DISP32_MASK: u64 = 0xffffffff;
 pub const LIBCALL_TARGET_BASE: u64 = DISP32_MASK + 1;
 pub const INDIRECT_CALL: u64 = 0x8000000000000000;
@@ -309,9 +317,12 @@ const VECTOR_SLOT_BYTES: u64 = VECTOR_BITS / BYTE_BITS;
 const LEFT_SCRATCH: u8 = RAX;
 const RIGHT_SCRATCH: u8 = R10;
 const THIRD_SCRATCH: u8 = R11;
-// One Linux x86-64 base page. Larger frames need stack probes.
-const STACK_PROBE_INTERVAL: u64 = 4096;
 pub const MAX_ARGUMENTS: u64 = ARGUMENTS + STACK_PROBE_INTERVAL / SPILL_SLOT_BYTES - 1;
+// Both SUB RSP, imm32 and memory operands use signed displacements.
+// Leave room for the incoming arguments above the entire local frame.
+pub const MAX_PROBED_FRAME: u64 = DISP32_MAX
+    - MAX_ARGUMENTS * SPILL_SLOT_BYTES
+    - RETURN_ADDRESS_BYTES;
 const MIN_FOLDED_ADDS: u64 = 4;
 const MAX_FOLDED_ADDS: u64 = 0x7fffffff;
 
@@ -362,6 +373,7 @@ pub copy struct TableFixup {
 
 struct FrameLayout {
     slots: ChunkSeq[FrameSlot],
+    limit: u64,
     size: u64,
     used: bool,
     outgoing: u64,
@@ -637,7 +649,7 @@ fn aligned_frame_size(used: u64) -> u64 {
     )
 }
 
-fn frame_layout(in words: Slice[u64], count: u64) -> Option[FrameLayout] {
+fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLayout] {
     let mut slots = ChunkSeq::new[FrameSlot]();
     let mut used: u64 = 0;
     for index in 0..count {
@@ -649,13 +661,13 @@ fn frame_layout(in words: Slice[u64], count: u64) -> Option[FrameLayout] {
         if alignment == 0
             || alignment > STACK_ALIGNMENT
             || (alignment & wrapping_sub(alignment, 1)) != 0
-            || record.left > STACK_PROBE_INTERVAL
+            || record.left > limit
         {
             return Option::None;
         }
         let offset = align_up(used, alignment);
         used = wrapping_add(offset, record.left);
-        if used > STACK_PROBE_INTERVAL {
+        if used > limit {
             return Option::None;
         }
         slots.push(FrameSlot { offset: offset, size: record.left });
@@ -665,11 +677,12 @@ fn frame_layout(in words: Slice[u64], count: u64) -> Option[FrameLayout] {
     } else {
         aligned_frame_size(used)
     };
-    if size > STACK_PROBE_INTERVAL {
+    if size > limit {
         return Option::None;
     }
     Option::Some(FrameLayout {
         slots: slots,
+        limit: limit,
         size: size,
         used: false,
         outgoing: 0,
@@ -800,7 +813,11 @@ pub fn is_conditional_trap(op: u64) -> bool {
 }
 
 pub fn is_call(op: u64) -> bool {
-    op == CALL || op == CALL_VOID || op == CALL_PAIR || op == CALL_FLOAT || op == CALL_FLOAT32
+    op == CALL || op == CALL_VOID || is_pair_call(op) || op == CALL_FLOAT || op == CALL_FLOAT32
+}
+
+pub fn is_pair_call(op: u64) -> bool {
+    op == CALL_PAIR || op == CALL_FLOAT_PAIR || op == CALL_FLOAT32_PAIR
 }
 
 fn has_call(in words: Slice[u64], count: u64) -> bool {
@@ -1010,6 +1027,7 @@ fn reads_left(in record: Record) -> bool {
         && op != VECTOR_CONSTANT
         && op != STACK_SLOT
         && op != STACK_POINTER
+        && op != READ_FRAME_POINTER
         && op != STACK_ADDRESS
         && op != STACK_LOAD
         && op != FLOAT_STACK_LOAD
@@ -1195,7 +1213,7 @@ fn vector_binary_opcode(op: u64, width: u64) -> u8 {
         VECTOR_AND => return PAND,
         VECTOR_OR => return POR,
         VECTOR_XOR => return PXOR,
-        VECTOR_ADD => PackedInteger::Add,
+        VECTOR_ADD => PackedInteger::PackedAdd,
         VECTOR_SUB => PackedInteger::Subtract,
         VECTOR_SIGNED_SAT_ADD => PackedInteger::SignedSaturatingAdd,
         VECTOR_UNSIGNED_SAT_ADD => PackedInteger::UnsignedSaturatingAdd,
@@ -1222,6 +1240,8 @@ fn is_float_result(op: u64) -> bool {
         || op == BITS_TO_FLOAT
         || op == FLOAT_SELECT
         || op == CALL_FLOAT
+        || op == CALL_FLOAT_PAIR
+        || op == CALL_FLOAT32_PAIR
         || op == FLOAT_STACK_LOAD
         || op == FLOAT_COPY_SIGN
         || (op >= CALL_FLOAT32 && op <= UNSIGNED_TO_FLOAT)
@@ -1582,7 +1602,7 @@ fn prepare_sysv_call(
     {
         return false;
     }
-    if record.op == CALL_PAIR
+    if is_pair_call(record.op)
         && (wrapping_add(index, 1) == count
             || read_record(in words, wrapping_add(index, 1)).op != CALL_HIGH)
     {
@@ -1662,8 +1682,10 @@ fn find_last_reads(
         let cas = is_atomic_cas(record.op);
         let atomic_retry = atomic_uses_retry(record.op);
         if (record.op > BYTE_SWAP
+            && record.op != CALL_FLOAT_PAIR
             && record.op != FUNCTION_GOT
             && record.op != STACK_POINTER
+            && record.op != READ_FRAME_POINTER
             && record.op != FLOAT_TO_INTEGER_TRUNC
             && !is_float_to_integer(record.op)
             && !is_conditional_trap(record.op)
@@ -1679,16 +1701,22 @@ fn find_last_reads(
             && !is_vector_operation(record.op))
             || (!labeled && is_cfg_record(record.op))
             || (record.op == STACK_SLOT && index >= frame.slots.len())
-            || (record.op == RETURN_PAIR && (reverse_index != 0 || record.left >= value))
+            || (record.op == RETURN_PAIR
+                && (reverse_index != 0
+                    || record.left >= value
+                    || record.right != 0
+                    || (record.extra != 0 && record.extra != FLOAT_PAIR_LAYOUT)))
             || (record.op == TRAP && (reverse_index != 0 || result != NO_VALUE))
             || (record.op == FLOAT_RETURN && (reverse_index != 0 || result == NO_VALUE))
-            || (windows_abi && (tail_call || record.op == CALL_PAIR || record.op == CALL_FLOAT32))
+            || (windows_abi && (tail_call || is_pair_call(record.op) || record.op == CALL_FLOAT32))
             || (tail_call
                 && (reverse_index != 0 || labeled || result != NO_VALUE || arguments > ARGUMENTS))
         {
             return Option::None;
         }
-        if record.op >= FLOAT_ARGUMENT && record.op <= FLOAT_COPY_SIGN {
+        if (record.op >= FLOAT_ARGUMENT && record.op <= FLOAT_COPY_SIGN)
+            || record.op == CALL_FLOAT_PAIR
+        {
             frame.floating = true;
             let entry_start = wrapping_add(frame.slots.len(), if labeled { 1 } else { 0 });
             if record.op == FLOAT_ARGUMENT {
@@ -1851,7 +1879,7 @@ fn find_last_reads(
         if is_conditional_trap(record.op) && (record.right != 0 || record.extra != 0) {
             return Option::None;
         }
-        if record.op == STACK_POINTER {
+        if record.op == STACK_POINTER || record.op == READ_FRAME_POINTER {
             if record.left != 0 || record.right != 0 || record.extra != 0 {
                 return Option::None;
             }
@@ -1985,7 +2013,7 @@ fn find_last_reads(
             return Option::None;
         }
         if record.op == CALL_HIGH
-            && (index == 0 || read_record(in words, wrapping_sub(index, 1)).op != CALL_PAIR)
+            && (index == 0 || !is_pair_call(read_record(in words, wrapping_sub(index, 1)).op))
         {
             return Option::None;
         }
@@ -2322,6 +2350,7 @@ fn allocate(
     let mut saved_masks = ChunkSeq::new[u32]();
     let mut save_slots: u64 = 0;
     let mut has_calls = false;
+    let mut next_call: u64 = 0;
     for argument in 0..arguments {
         if argument < register_arguments {
             let reg = if windows_abi {
@@ -2411,7 +2440,8 @@ fn allocate(
             }
             saved_masks.push(saved);
         }
-        let implicit_result = if record.op == CALL_FLOAT {
+        let fp_call = record.op == CALL_FLOAT || record.op == CALL_FLOAT_PAIR;
+        let implicit_result = if fp_call {
             XMM0
         } else {
             fixed_result(record.op)
@@ -2426,9 +2456,7 @@ fn allocate(
             RAX
         } else if atomic && right != UNASSIGNED && right != left {
             right
-        } else if (fixed || record.op == CALL_FLOAT)
-            && (survivors & register_bit(implicit_result)) == 0
-        {
+        } else if (fixed || fp_call) && (survivors & register_bit(implicit_result)) == 0 {
             implicit_result
         } else if (record.op == SELECT || record.op == FLOAT_SELECT || is_float_min_max(record.op))
             && right != UNASSIGNED
@@ -2462,8 +2490,25 @@ fn allocate(
                 continue;
             }
         }
+        // A load cannot be rematerialized after a call that might change
+        // its source. Keep it in a nonvolatile register when available.
+        // Advance this cursor only for loads; the tape is scanned once.
+        let mut preserved = UNASSIGNED;
+        if record.op == LOAD && result_live {
+            if next_call <= index {
+                next_call = wrapping_add(index, 1);
+                while next_call < count && !is_call(read_record(in words, next_call).op) {
+                    next_call = wrapping_add(next_call, 1);
+                }
+            }
+            if next_call < count && end > wrapping_add(arguments, next_call) {
+                preserved = find_callee_saved_register(used);
+            }
+        }
         // The retry can use unused nonvolatile registers before spilling.
-        let register = if register == UNASSIGNED && spills && !floating && result_live {
+        let register = if preserved != UNASSIGNED {
+            preserved
+        } else if register == UNASSIGNED && spills && !floating && result_live {
             find_callee_saved_register(used)
         } else {
             register
@@ -2500,7 +2545,7 @@ fn allocate(
             }
             let offset = wrapping_add(spill_base, wrapping_mul(slot, slot_bytes));
             if slot == spill_ends.len() {
-                if aligned_frame_size(wrapping_add(offset, slot_bytes)) > STACK_PROBE_INTERVAL {
+                if aligned_frame_size(wrapping_add(offset, slot_bytes)) > frame.limit {
                     return Option::None;
                 }
                 spill_ends.push(end);
@@ -2543,7 +2588,7 @@ fn allocate(
             callee_gp_bytes,
             callee_xmm_bytes
         ))
-            <= STACK_PROBE_INTERVAL
+            <= frame.limit
         {
             local_frame = shifted_local_frame;
             save_frame = frame.outgoing;
@@ -2571,7 +2616,7 @@ fn allocate(
     } else {
         aligned_frame_size(stack_end)
     };
-    if size > STACK_PROBE_INTERVAL {
+    if size > frame.limit {
         return Option::None;
     }
     for argument in register_arguments..arguments {
@@ -2726,6 +2771,7 @@ fn emit_return(
     // result first preserves RAX when it holds that result.
     if floating {
         move_return(inout output, in low, XMM0);
+        move_return(inout output, in high, RAX);
     } else if in_register(in high, RAX) {
         if in_register(in low, RDX) {
             emit(inout output, in Instruction::Exchange(RAX, RDX));
@@ -2740,13 +2786,6 @@ fn emit_return(
     emit_frame_leave(inout output, in allocation, inout cfi);
     emit(inout output, in Instruction::Return);
     cfi_resume(inout cfi, output.len());
-}
-
-fn cfi_event(inout cfi: ChunkSeq[u64], kind: u64, offset: u64, first: u64, second: u64) {
-    cfi.push(kind);
-    cfi.push(offset);
-    cfi.push(first);
-    cfi.push(second);
 }
 
 fn cfi_resume(inout cfi: ChunkSeq[u64], offset: u64) {
@@ -2981,11 +3020,11 @@ fn emit_atomic(
     let width = record.extra;
     if !live && record.op != ATOMIC_EXCHANGE {
         let op = if record.op == ATOMIC_ADD {
-            AtomicMemory::Add
+            AtomicMemory::AtomicAdd
         } else {
             AtomicMemory::Subtract
         };
-        emit(inout output, in Instruction::Atomic(op, input, base, width));
+        emit(inout output, in Instruction::X86Atomic(op, input, base, width));
         return;
     }
     let register = match result {
@@ -3005,7 +3044,7 @@ fn emit_atomic(
     } else {
         AtomicMemory::FetchAdd
     };
-    emit(inout output, in Instruction::Atomic(op, register, base, width));
+    emit(inout output, in Instruction::X86Atomic(op, register, base, width));
     if live {
         if width < DWORD_BITS {
             emit(inout output, in Instruction::Truncate(register, register, width));
@@ -3057,7 +3096,8 @@ fn preserve_registers(
 fn emit_win64_prologue(
     inout r#out: ChunkSeq[u8],
     in allocation: Allocation,
-    inout unwind: ChunkSeq[u8]
+    inout unwind: ChunkSeq[u8],
+    inout cfi: ChunkSeq[u64]
 ) -> bool {
     let size = widen_u64(allocation.frame_size);
     let saved = allocation.callee_save_mask;
@@ -3071,6 +3111,7 @@ fn emit_win64_prologue(
         return false;
     }
     emit(inout r#out, in Instruction::FrameEnter(allocation.frame_size));
+    cfi_event(inout cfi, EVENT_ENTER, r#out.len(), size, 0);
     let stack_end = wrapping_u8(r#out.len());
     let mut saves = ChunkSeq::new[Win64Save]();
     let mut gp_slot = allocation.callee_save_frame;
@@ -3094,6 +3135,7 @@ fn emit_win64_prologue(
                 (slot, slot / SPILL_SLOT_BYTES, QWORD_BITS, WIN64_UNWIND_SAVE_NONVOL, reg)
             };
             emit(inout r#out, in Instruction::Store(reg, RSP, wrapping_u32(slot), width));
+            cfi_event(inout cfi, EVENT_SAVE, r#out.len(), widen_u64(reg), slot);
             saves.push(Win64Save {
                 code_end: wrapping_u8(r#out.len()),
                 operation: wrapping_shl_u8(register, WIN64_UNWIND_INFO_SHIFT) | opcode,
@@ -3184,7 +3226,7 @@ fn emit_atomic_cas(
     let width = wrapping_shl_u64(BYTE_BITS, wrapping_u32(wrapping_sub(record.op, ATOMIC_CAS_BYTE)));
     emit(
         inout r#out,
-        in Instruction::Atomic(AtomicMemory::CompareExchange, replacement, base, width)
+        in Instruction::X86Atomic(AtomicMemory::CompareExchange, replacement, base, width)
     );
     if width < DWORD_BITS {
         emit(inout r#out, in Instruction::Truncate(RAX, RAX, width));
@@ -3286,8 +3328,9 @@ fn emit_call(
         Option::Some(emit_direct_call(inout r#out))
     };
     // Copy both return registers before restoring the live caller registers.
-    if record.op == CALL_FLOAT {
+    if record.op == CALL_FLOAT || record.op == CALL_FLOAT_PAIR {
         save_result(inout r#out, in low, XMM0);
+        save_result(inout r#out, in high, RAX);
     } else if in_register(in low, RDX) {
         if in_register(in high, RAX) {
             emit(inout r#out, in Instruction::Exchange(RAX, RDX));
@@ -3390,7 +3433,7 @@ fn emit_call_relocation(
         };
         return;
     }
-    let high = if record.op == CALL_PAIR {
+    let high = if is_pair_call(record.op) {
         assigned(in allocation.locations, wrapping_add(value, 1))
     } else {
         Location::Absent
@@ -3436,7 +3479,18 @@ pub fn encode_system_v_function(
     inout relocations: ChunkSeq[u64],
     inout program: ChunkSeq[u8]
 ) -> ChunkSeq[u8] {
-    if (word_at(in words, ARGUMENT_COUNT) & WINDOWS_ABI) != 0 {
+    encode_dwarf_function(in words, false, inout relocations, inout program)
+}
+
+// The fiber loader reads DWARF on every host. For Win64, collect the
+// register stores from the very prologue used to write UNWIND_INFO.
+pub fn encode_dwarf_function(
+    in words: Slice[u64],
+    windows: bool,
+    inout relocations: ChunkSeq[u64],
+    inout program: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    if ((word_at(in words, ARGUMENT_COUNT) & WINDOWS_ABI) != 0) != windows {
         return ChunkSeq::new[u8]();
     }
     let mut unwind = ChunkSeq::new[u8]();
@@ -3446,11 +3500,11 @@ pub fn encode_system_v_function(
         true,
         inout relocations,
         true,
-        false,
+        windows,
         inout unwind,
         inout cfi
     );
-    let frame_program = system_v_program(in cfi.as_slice(), code.len());
+    let frame_program = system_v_program(in cfi.as_slice(), code.len(), false);
     program.extend(in frame_program.as_slice());
     code
 }
@@ -3865,7 +3919,14 @@ fn encode_block_pass(
     {
         return ChunkSeq::new[u8]();
     }
-    let mut frame = match frame_layout(in words, count) {
+    // Keep the one-page contract of the standalone integer block API.
+    // Full function encoders generate stack probes, including for spills.
+    let limit = if allow_relocations {
+        MAX_PROBED_FRAME
+    } else {
+        STACK_PROBE_INTERVAL
+    };
+    let mut frame = match frame_layout(in words, count, limit) {
         Option::Some(layout) => layout,
         Option::None => return ChunkSeq::new[u8](),
     };
@@ -3897,13 +3958,20 @@ fn encode_block_pass(
     } else {
         NO_VALUE
     };
-    let float_return = if labeled {
-        first.extra == FLOAT_RETURN_LAYOUT
+    let mixed = if labeled {
+        first.extra == FLOAT_PAIR_LAYOUT
     } else {
-        tail.op == FLOAT_RETURN
+        tail.op == RETURN_PAIR && tail.extra == FLOAT_PAIR_LAYOUT
+    };
+    let float_return = if labeled {
+        first.extra == FLOAT_RETURN_LAYOUT || mixed
+    } else {
+        tail.op == FLOAT_RETURN || mixed
     };
     frame.floating = frame.floating || float_return;
-    let return_arity = if float_return {
+    let return_arity = if mixed {
+        PAIRED_RESULTS
+    } else if float_return {
         1
     } else if labeled {
         first.extra
@@ -4022,7 +4090,7 @@ fn encode_block_pass(
 
     let mut output = ChunkSeq::new[u8]();
     if windows_abi && windows_frames {
-        if !emit_win64_prologue(inout output, in allocation, inout unwind) {
+        if !emit_win64_prologue(inout output, in allocation, inout unwind, inout cfi) {
             return ChunkSeq::new[u8]();
         }
     } else {
@@ -4090,7 +4158,7 @@ fn encode_block_pass(
             if next.op == BLOCK_LABEL && next.left == record.left {
                 continue;
             }
-            emit(inout output, in Instruction::Jump);
+            emit(inout output, in Instruction::X86Jump);
             fixups.push(Fixup { target: record.left, end: output.len(), block: true });
             continue;
         }
@@ -4448,6 +4516,8 @@ fn encode_block_pass(
             );
         } else if record.op == STACK_POINTER {
             emit(inout output, in Instruction::Move(destination, RSP));
+        } else if record.op == READ_FRAME_POINTER {
+            emit(inout output, in Instruction::Move(destination, RBP));
         } else if is_symbol(record.op) {
             let kind = match record.op {
                 FUNCTION_GOT => if windows_abi {
@@ -4500,7 +4570,7 @@ fn encode_block_pass(
                     width
                 )
             } else {
-                Instruction::Compare(destination, left, right, cc, width)
+                Instruction::X86Compare(destination, left, right, cc, width)
             };
             emit(inout output, in instruction);
         } else if record.op == OVERFLOW_FLAG {

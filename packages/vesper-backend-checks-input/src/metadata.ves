@@ -1,0 +1,106 @@
+// Compare the source half of a native verifier context with Rust's
+// backend_checks_input::encode. Resolve every symbol and list before
+// comparison: neither the interning order nor pool offsets are semantic.
+use @vesper/backend-checks::input::{
+    CT_DECLASSIFY, CT_ROW_WORDS, CT_SECRET, CT_TRUSTED, Cx, DF_CAP_ALLOWED, DF_CAP_FMA,
+    DF_CAP_WORDS, MODE_CAPABILITIES, RT_ROOT_BUDGET, RT_ROOT_HAS_BUDGET, RT_ROOT_WORDS, WFW,
+    WF_PARAMS, WF_START, new_context, read_input
+};
+use @vesper/backend-checks::util::{g};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::names::{names_new};
+use @vesper/check-data::util::{add, n32};
+use @vesper/check-effects::prog::{read_prog};
+use self::source_wire::{from_typed, restore};
+
+const FROM_BACKEND: u64 = 0;
+const FROM_EFFECTS: u64 = 1;
+
+fn values(in ctx: Cx, in rows: ChunkSeq[u64], at: u64, symbols: bool, inout dst: ChunkSeq[u64]) {
+    let first = g(in rows, at);
+    let count = g(in rows, add(at, 1));
+    dst.push(count);
+    for j in 0..count {
+        let value = g(in ctx.pool, add(first, j));
+        if symbols {
+            ctx.names.put_words(n32(value), inout dst);
+        } else {
+            dst.push(value);
+        }
+    }
+}
+
+pub fn source_words(in ctx: Cx) -> ChunkSeq[u64] {
+    let mut dst = ChunkSeq::new[u64]();
+    dst.push(ctx.world_fns.len() / WFW);
+    dst.push(if ctx.canonical_nan { 1 } else { 0 });
+    for i in 0..ctx.world_fns.len() / WFW {
+        let base = wrapping_mul(i, WFW);
+        ctx.names.put_words(n32(g(in ctx.world_fns, base)), inout dst);
+        for k in WF_START..WF_PARAMS {
+            dst.push(g(in ctx.world_fns, add(base, k)));
+        }
+        values(in ctx, in ctx.world_fns, add(base, WF_PARAMS), true, inout dst);
+    }
+    dst.push(ctx.cap_const_time.len() / CT_ROW_WORDS);
+    for i in 0..ctx.cap_const_time.len() / CT_ROW_WORDS {
+        let base = wrapping_mul(i, CT_ROW_WORDS);
+        ctx.names.put_words(n32(g(in ctx.cap_const_time, base)), inout dst);
+        values(in ctx, in ctx.cap_const_time, add(base, CT_SECRET), false, inout dst);
+        values(in ctx, in ctx.cap_const_time, add(base, CT_DECLASSIFY), true, inout dst);
+        values(in ctx, in ctx.cap_const_time, add(base, CT_TRUSTED), true, inout dst);
+    }
+    dst.push(ctx.cap_realtime.len() / RT_ROOT_WORDS);
+    for i in 0..ctx.cap_realtime.len() / RT_ROOT_WORDS {
+        let base = wrapping_mul(i, RT_ROOT_WORDS);
+        ctx.names.put_words(n32(g(in ctx.cap_realtime, base)), inout dst);
+        dst.push(g(in ctx.cap_realtime, add(base, RT_ROOT_HAS_BUDGET)));
+        dst.push(g(in ctx.cap_realtime, add(base, RT_ROOT_BUDGET)));
+    }
+    dst.push(if ctx.cap_reject_unbounded { 1 } else { 0 });
+    dst.push(ctx.cap_det_float.len() / DF_CAP_WORDS);
+    for i in 0..ctx.cap_det_float.len() / DF_CAP_WORDS {
+        let base = wrapping_mul(i, DF_CAP_WORDS);
+        ctx.names.put_words(n32(g(in ctx.cap_det_float, base)), inout dst);
+        values(in ctx, in ctx.cap_det_float, add(base, DF_CAP_ALLOWED), true, inout dst);
+        dst.push(g(in ctx.cap_det_float, add(base, DF_CAP_FMA)));
+    }
+    dst
+}
+
+// Input is one format word and the trusted checker or backend task.
+pub fn metadata_trace(in bytes: Slice[u8]) -> ChunkSeq[u64] {
+    let mut reader = Reader { pos: 0 };
+    let kind = reader.word(in bytes);
+    if kind == FROM_BACKEND {
+        let end = bytes.len();
+        let start = reader.pos;
+        let ctx = read_input(in bytes[start..end]);
+        return source_words(in ctx);
+    }
+    if kind == FROM_EFFECTS {
+        let mut src = read_ctx(inout reader, in bytes);
+        let prog = read_prog(inout reader, in bytes, in src);
+        if reader.pos == bytes.len() {
+            let section = from_typed(inout src, in prog, true);
+            match section {
+                Option::Some(s) => {
+                    let names = names_new();
+                    let mut ctx = new_context(
+                        sink names,
+                        MODE_CAPABILITIES,
+                        0,
+                        0,
+                        0,
+                        s.canonical_nan
+                    );
+                    if restore(inout ctx, in s.bytes.as_slice()) {
+                        return source_words(in ctx);
+                    }
+                }
+                Option::None => {}
+            }
+        }
+    }
+    ChunkSeq::new[u64]()
+}

@@ -1,0 +1,229 @@
+// Guard depth and ordered lock stack at one point in a function. The
+// global lock order includes nested calls and is checked after every
+// function has contributed its edges.
+use @vesper-std/graph::{graph_builder};
+use @vesper-std/graph::reach::{reachable_from_all};
+use @vesper-std/graph::scc::{scc};
+use @vesper/backend-checks::input::{Cx};
+use @vesper/backend-checks::report::{raw_finding};
+use @vesper/backend-checks::util::{NONE, contains, dv, g, put, puts, st};
+use @vesper/cranelift-native::func::{n32, w};
+use self::atomic_calls::{AtomicPolicy, Calls, LockSpec, check_effect};
+
+const WITHOUT_GUARD: Str = "silicon.irq.lock_without_guard";
+const RESTORE: Str = "silicon.irq.restore_with_isr_lock_held";
+const RECURSIVE: Str = "silicon.irq.recursive_lock";
+const UNHELD: Str = "silicon.irq.release_not_held";
+const CYCLE: Str = "silicon.irq.lock_order_cycle";
+
+pub struct State {
+    guards: u64,
+    held: ChunkSeq[u64]
+}
+
+impl State {
+    pub fn atomic(in self) -> bool {
+        self.guards != 0 || self.held.len() != 0
+    }
+}
+
+fn lock(in p: AtomicPolicy, id: u64) -> LockSpec {
+    p.locks
+        .try_get(id)
+        .unwrap_or(LockSpec { name: NONE, acquire: NONE, release: NONE, isr_shared: false })
+}
+
+fn position(in p: AtomicPolicy, name: u64, take: bool) -> u64 {
+    for i in 0..p.locks.len() {
+        let spec = lock(in p, i);
+        if (if take { spec.acquire } else { spec.release }) == name {
+            return i;
+        }
+    }
+    NONE
+}
+
+fn release(inout held: ChunkSeq[u64], id: u64) -> bool {
+    for k in 0..held.len() {
+        let pos = wrapping_sub(held.len(), wrapping_add(k, 1));
+        if g(in held, pos) == id {
+            let end = wrapping_sub(held.len(), 1);
+            for i in pos..end {
+                let next = g(in held, wrapping_add(i, 1));
+                st(inout held, i, next);
+            }
+            held.truncate(end);
+            return true;
+        }
+    }
+    false
+}
+
+// A sorted set of (from,to) edges, encoded as a row-major index.
+fn edge(from: u64, to: u64, count: u64) -> u64 {
+    wrapping_add(wrapping_mul(from, count), to)
+}
+
+fn dependencies(in state: State, id: u64, count: u64, inout order: ChunkSeq[u64]) {
+    for h in state.held.as_slice() {
+        let pair = edge(h, id, count);
+        if !contains(in order, pair) {
+            let mut at = order.len();
+            order.push(pair);
+            loop {
+                if at == 0 {
+                    break;
+                }
+                let prev = wrapping_sub(at, 1);
+                let before = g(in order, prev);
+                if before < pair {
+                    break;
+                }
+                st(inout order, at, before);
+                at = prev;
+            }
+            st(inout order, at, pair);
+        }
+    }
+}
+
+pub fn callee(
+    inout ctx: Cx,
+    in c: Calls,
+    in p: AtomicPolicy,
+    in state: State,
+    caller: u64,
+    inst: u64,
+    name: u64,
+    inout order: ChunkSeq[u64]
+) {
+    if state.held.len() != 0 && g(in c.defined, name) != 0 {
+        // A lock is in the transitive set only for a path containing at
+        // least one call, even if the callee itself is an acquire symbol.
+        let mut roots = ChunkSeq::new[u32]();
+        let (lo, hi) = c.graph.succ_range(n32(name));
+        for e in lo..hi {
+            roots.push(c.graph.succ_edge(e));
+        }
+        let reached = reachable_from_all(in c.graph, in roots.as_slice());
+        for id in 0..p.locks.len() {
+            let acquire = lock(in p, id).acquire;
+            if reached.try_get(acquire).unwrap_or(false) {
+                dependencies(in state, id, p.locks.len(), inout order);
+            }
+        }
+    }
+    check_effect(inout ctx, in c, in p, caller, inst, name, false);
+}
+
+fn restore(inout ctx: Cx, in p: AtomicPolicy, in state: State, caller: u64, inst: u64) {
+    for h in state.held.as_slice() {
+        let spec = lock(in p, h);
+        if spec.isr_shared {
+            let at = ctx.report.text.len();
+            put(inout ctx.report.text, "interrupts restored while ISR-shared lock `");
+            puts(inout ctx.report.text, in ctx.names, spec.name);
+            put(inout ctx.report.text, "` is held");
+            raw_finding(inout ctx, caller, true, inst, RESTORE, at);
+        }
+    }
+}
+
+pub fn direct(
+    inout ctx: Cx,
+    in c: Calls,
+    in p: AtomicPolicy,
+    inout state: State,
+    caller: u64,
+    inst: u64,
+    name: u64,
+    inout order: ChunkSeq[u64]
+) {
+    let only = c.isr_only.try_get(caller).unwrap_or(false);
+    if contains(in p.guard_acquire, name) {
+        state.guards = wrapping_add(state.guards, 1);
+        return;
+    }
+    if contains(in p.guard_release, name) {
+        if state.guards == 0 {
+            let at = ctx.report.text.len();
+            put(inout ctx.report.text, "`");
+            puts(inout ctx.report.text, in ctx.names, name);
+            put(inout ctx.report.text, "` without a held interrupt guard");
+            raw_finding(inout ctx, caller, true, inst, UNHELD, at);
+        } else {
+            state.guards = wrapping_sub(state.guards, 1);
+            if state.guards == 0 && !only {
+                restore(inout ctx, in p, in state, caller, inst);
+            }
+        }
+        return;
+    }
+    let take = position(in p, name, true);
+    if take != NONE {
+        let spec = lock(in p, take);
+        if spec.isr_shared && state.guards == 0 && !only {
+            let at = ctx.report.text.len();
+            put(inout ctx.report.text, "ISR-shared lock `");
+            puts(inout ctx.report.text, in ctx.names, spec.name);
+            put(inout ctx.report.text, "` taken without an IrqGuard");
+            raw_finding(inout ctx, caller, true, inst, WITHOUT_GUARD, at);
+        }
+        if contains(in state.held, take) {
+            let at = ctx.report.text.len();
+            put(inout ctx.report.text, "lock `");
+            puts(inout ctx.report.text, in ctx.names, spec.name);
+            put(inout ctx.report.text, "` already held");
+            raw_finding(inout ctx, caller, true, inst, RECURSIVE, at);
+        }
+        dependencies(in state, take, p.locks.len(), inout order);
+        state.held.push(take);
+        return;
+    }
+    let give = position(in p, name, false);
+    if give != NONE {
+        if !release(inout state.held, give) {
+            let at = ctx.report.text.len();
+            put(inout ctx.report.text, "lock `");
+            puts(inout ctx.report.text, in ctx.names, lock(in p, give).name);
+            put(inout ctx.report.text, "` released but not held");
+            raw_finding(inout ctx, caller, true, inst, UNHELD, at);
+        }
+    } else if state.atomic() || c.in_isr.try_get(caller).unwrap_or(false) {
+        callee(inout ctx, in c, in p, in state, caller, inst, name, inout order);
+    }
+}
+
+pub fn check_order(inout ctx: Cx, in p: AtomicPolicy, in order: ChunkSeq[u64]) {
+    let count = p.locks.len();
+    if count == 0 || order.len() == 0 {
+        return;
+    }
+    let mut edges = graph_builder(n32(count));
+    for pair in order.as_slice() {
+        let from = dv(pair, count);
+        let to = wrapping_sub(pair, wrapping_mul(from, count));
+        edges.add_edge(n32(from), n32(to));
+    }
+    let graph = edges.build();
+    let components = scc(in graph);
+    for k in 0..components.count() {
+        let first = w(components.member(n32(k), 0));
+        if components.size(n32(k)) > 1 || contains(in order, edge(first, first, count)) {
+            let at = ctx.report.text.len();
+            put(inout ctx.report.text, "locks acquired in inconsistent order: {");
+            let mut comma = false;
+            for i in 0..count {
+                if components.component(n32(i)) == n32(k) {
+                    if comma {
+                        put(inout ctx.report.text, ", ");
+                    }
+                    puts(inout ctx.report.text, in ctx.names, lock(in p, i).name);
+                    comma = true;
+                }
+            }
+            put(inout ctx.report.text, "}");
+            raw_finding(inout ctx, 0, false, 0, CYCLE, at);
+        }
+    }
+}

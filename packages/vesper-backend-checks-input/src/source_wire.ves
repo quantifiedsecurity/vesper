@@ -1,0 +1,242 @@
+// Source verifier facts cross the Stage 2 front-end heap reset as a
+// separate section. Include spellings, not symbol indices into either
+// compiler phase's table. Lengths count bytes for a spelling and words
+// or rows for lists. Every word is little-endian.
+use @vesper/backend-checks::input::{
+    CAP_BITS, Cx, MODE_CAPABILITIES, MODE_EMITTED, WORD_BYTES, new_context
+};
+use @vesper/backend-checks::util::{put};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::util::{add, n32, packed_text_words, w};
+use @vesper/check-effects::prog::{Prog};
+use self::build::{constant_time, det_float, realtime, world_function};
+use self::capabilities::{capture};
+use self::metadata::{source_words};
+
+const FORMAT_VERSION: u64 = 2;
+const HEADER_WORDS: u64 = 2;
+
+pub struct SourceSection {
+    canonical_nan: bool,
+    bytes: ChunkSeq[u8]
+}
+
+// Before constructing an ISA, propagate canonical_nan into the target
+// even for a nested DetFloat closure. The restore step checks it again.
+pub fn from_typed(inout src: Ctx, in prog: Prog, capabilities: bool) -> Option[SourceSection] {
+    from_typed_at(inout src, in prog, capabilities, in "".as_bytes(), in "".as_bytes())
+}
+
+// Capture the exact package snapshot that produced the typed spans. Neither
+// the package graph nor its interner survives the executable builder reset.
+pub fn from_typed_at(
+    inout src: Ctx,
+    in prog: Prog,
+    capabilities: bool,
+    in file: Slice[u8],
+    in source: Slice[u8]
+) -> Option[SourceSection] {
+    let mut names = names_new();
+    let path = w(names.intern(in file));
+    let text = w(names.intern(in source));
+    let mode = if capabilities {
+        MODE_CAPABILITIES
+    } else {
+        MODE_EMITTED
+    };
+    let mut ctx = new_context(sink names, mode, 0, path, text, false);
+    if !capture(inout ctx, inout src, in prog) {
+        return Option::None;
+    }
+    Option::Some(SourceSection { canonical_nan: ctx.canonical_nan, bytes: store(in ctx) })
+}
+
+pub fn store(in ctx: Cx) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if ctx.failed {
+        return bytes;
+    }
+    let mut rows = source_words(in ctx);
+    ctx.names.put_words(n32(ctx.file), inout rows);
+    ctx.names.put_words(n32(ctx.source), inout rows);
+    bytes.resize(wrapping_mul(add(HEADER_WORDS, rows.len()), WORD_BYTES), 0);
+    let _ = bytes.try_write_u64_le(0, FORMAT_VERSION);
+    let _ = bytes.try_write_u64_le(WORD_BYTES, ctx.mode);
+    for i in 0..rows.len() {
+        let at = wrapping_mul(add(HEADER_WORDS, i), WORD_BYTES);
+        let _ = bytes.try_write_u64_le(at, rows.try_get(i).unwrap_or(0));
+    }
+    bytes
+}
+
+struct Cursor {
+    pos: u64,
+    ok: bool,
+}
+
+impl Cursor {
+    fn word(inout self, in bytes: Slice[u8]) -> u64 {
+        if self.ok {
+            match bytes.try_read_u64_le(self.pos) {
+                Option::Some(word) => {
+                    self.pos = add(self.pos, WORD_BYTES);
+                    return word;
+                }
+                Option::None => {}
+            }
+        }
+        self.ok = false;
+        0
+    }
+
+    fn count(inout self, in bytes: Slice[u8]) -> u64 {
+        let n = self.word(in bytes);
+        if n > wrapping_sub(bytes.len(), self.pos) / WORD_BYTES {
+            self.ok = false;
+            return 0;
+        }
+        n
+    }
+
+    fn flag(inout self, in bytes: Slice[u8]) -> bool {
+        let value = self.word(in bytes);
+        if value > 1 {
+            self.ok = false;
+        }
+        value == 1
+    }
+
+    fn symbol(inout self, in bytes: Slice[u8], inout names: Names) -> u64 {
+        let n = self.word(in bytes);
+        let start = self.pos;
+        let remaining = wrapping_sub(bytes.len(), start);
+        if !self.ok || n > remaining {
+            self.ok = false;
+            return 0;
+        }
+        // restore checks the section's overall word alignment.
+        let span = wrapping_mul(wrapping_sub(packed_text_words(n), 1), WORD_BYTES);
+        self.pos = add(start, span);
+        let end = add(start, n);
+        w(names.intern(in bytes[start..end]))
+    }
+
+    fn list(inout self, in bytes: Slice[u8], inout names: Names, symbols: bool) -> ChunkSeq[u64] {
+        let mut values = ChunkSeq::new[u64]();
+        let count = self.count(in bytes);
+        for i in 0..count {
+            if !self.ok {
+                break;
+            }
+            if symbols {
+                values.push(self.symbol(in bytes, inout names));
+            } else {
+                values.push(self.word(in bytes));
+            }
+        }
+        values
+    }
+}
+
+fn decode(inout ctx: Cx, in bytes: Slice[u8]) -> bool {
+    if ctx.failed
+        || ctx.world_fns.len() != 0
+        || ctx.fn_count != 0
+        || bytes.len() % WORD_BYTES != 0
+    {
+        return false;
+    }
+    let mut cursor = Cursor { pos: 0, ok: true };
+    if cursor.word(in bytes) != FORMAT_VERSION || cursor.word(in bytes) != ctx.mode {
+        return false;
+    }
+    let functions = cursor.count(in bytes);
+    if cursor.flag(in bytes) != ctx.canonical_nan {
+        return false;
+    }
+    for i in 0..functions {
+        let name = cursor.symbol(in bytes, inout ctx.names);
+        let start = cursor.word(in bytes);
+        let end = cursor.word(in bytes);
+        let own = cursor.word(in bytes);
+        let closures = cursor.word(in bytes);
+        let specialized = cursor.flag(in bytes);
+        let gate = cursor.flag(in bytes);
+        let params = cursor.list(in bytes, inout ctx.names, true);
+        if !cursor.ok || (own | closures) >= wrapping_shl_u64(1, CAP_BITS) {
+            return false;
+        }
+        world_function(
+            inout ctx,
+            name,
+            start,
+            end,
+            own,
+            closures,
+            specialized,
+            gate,
+            in params.as_slice()
+        );
+    }
+    let ct = cursor.count(in bytes);
+    for i in 0..ct {
+        let name = cursor.symbol(in bytes, inout ctx.names);
+        let secret = cursor.list(in bytes, inout ctx.names, false);
+        let gates = cursor.list(in bytes, inout ctx.names, true);
+        let trusted = cursor.list(in bytes, inout ctx.names, true);
+        if !cursor.ok {
+            return false;
+        }
+        constant_time(
+            inout ctx,
+            name,
+            in secret.as_slice(),
+            in gates.as_slice(),
+            in trusted.as_slice()
+        );
+    }
+    let rt = cursor.count(in bytes);
+    for i in 0..rt {
+        let name = cursor.symbol(in bytes, inout ctx.names);
+        let has_budget = cursor.flag(in bytes);
+        let budget = cursor.word(in bytes);
+        if !cursor.ok {
+            return false;
+        }
+        realtime(
+            inout ctx,
+            name,
+            if has_budget {
+                Option::Some(budget)
+            } else {
+                Option::None
+            }
+        );
+    }
+    ctx.cap_reject_unbounded = cursor.flag(in bytes);
+    let df = cursor.count(in bytes);
+    for i in 0..df {
+        let name = cursor.symbol(in bytes, inout ctx.names);
+        let allowed = cursor.list(in bytes, inout ctx.names, true);
+        let fma = cursor.flag(in bytes);
+        if !cursor.ok {
+            return false;
+        }
+        det_float(inout ctx, name, in allowed.as_slice(), fma);
+    }
+    ctx.file = cursor.symbol(in bytes, inout ctx.names);
+    ctx.source = cursor.symbol(in bytes, inout ctx.names);
+    cursor.ok && cursor.pos == bytes.len()
+}
+
+// Discard the context on failure. A truncated source section must
+// never turn a capability build into an unverified one.
+pub fn restore(inout ctx: Cx, in bytes: Slice[u8]) -> bool {
+    if !decode(inout ctx, in bytes) {
+        ctx.failed = true;
+        put(inout ctx.error_text, "invalid native verifier metadata");
+        return false;
+    }
+    true
+}

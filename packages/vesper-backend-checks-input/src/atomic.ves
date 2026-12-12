@@ -1,0 +1,217 @@
+// Silicon's atomic::check_atomic over the emitted SH7 tables. Findings
+// are appended to ctx.raw_findings using the shared report text pool.
+use @vesper/backend-checks::input::{
+    B_INSTS, B_NINSTS, BW, Cx, DEST_ARG_WORDS, DEST_HEADER_WORDS, F_BLOCKS, F_COMPILE, F_NAME,
+    F_NBLOCKS, I_CALL, I_DESTS, I_ENT, I_OP, I_OPNAME, block_row, fw, iw, pw
+};
+use @vesper/backend-checks::ops::{CALL_DIRECT, CALL_INDIRECT, OP_RETURN};
+use @vesper/backend-checks::report::{raw_finding};
+use @vesper/backend-checks::util::{NONE, contains, filled, g, put, putn, spells, st};
+use self::atomic_calls::{AtomicPolicy, Calls, UNRESOLVED, calls, check_effect};
+use self::atomic_locks::{State, callee, check_order, direct};
+use self::machine::{CODE_COMPILED};
+
+const ESCAPES: Str = "silicon.irq.guard_or_lock_escapes";
+const JOIN: Str = "silicon.irq.unbalanced_join";
+const RETURN_CALL: Str = "return_call";
+const INDIRECT_RETURN_CALL: Str = "return_call_indirect";
+
+fn indirect(
+    inout ctx: Cx,
+    in c: Calls,
+    in p: AtomicPolicy,
+    in state: State,
+    caller: u64,
+    inst: u64,
+    inout order: ChunkSeq[u64]
+) {
+    if state.atomic() && g(in c.unresolved, caller) == 1 {
+        let at = ctx.report.text.len();
+        put(inout ctx.report.text, "indirect call with unknown targets in atomic context");
+        raw_finding(inout ctx, caller, true, inst, UNRESOLVED, at);
+    }
+    for edge in p.indirect_targets.as_slice() {
+        if edge.caller == caller {
+            match edge.target {
+                Option::Some(t) =>
+                    callee(inout ctx, in c, in p, in state, caller, inst, t, inout order),
+                Option::None => {}
+            }
+        }
+    }
+}
+
+fn instruction(
+    inout ctx: Cx,
+    in c: Calls,
+    in p: AtomicPolicy,
+    inout state: State,
+    caller: u64,
+    row: u64,
+    inout order: ChunkSeq[u64]
+) {
+    let inst = iw(in ctx, row, I_ENT);
+    let op = iw(in ctx, row, I_OPNAME);
+    if state.atomic()
+        && (iw(in ctx, row, I_OP) == OP_RETURN
+            || spells(in ctx.names, op, RETURN_CALL)
+            || spells(in ctx.names, op, INDIRECT_RETURN_CALL))
+    {
+        let at = ctx.report.text.len();
+        put(inout ctx.report.text, "returns with ");
+        putn(inout ctx.report.text, state.guards);
+        put(inout ctx.report.text, " interrupt guard(s) and ");
+        putn(inout ctx.report.text, state.held.len());
+        put(inout ctx.report.text, " lock(s) still held");
+        raw_finding(inout ctx, caller, true, inst, ESCAPES, at);
+    }
+    let kind = iw(in ctx, row, I_CALL);
+    if kind == CALL_DIRECT {
+        direct(inout ctx, in c, in p, inout state, caller, inst, g(in c.direct, row), inout order);
+    } else if kind == CALL_INDIRECT {
+        indirect(inout ctx, in c, in p, in state, caller, inst, inout order);
+    }
+}
+
+// Preserve Cranelift's ascending block-id order even after layout edits.
+fn original(in ctx: Cx, func: u64, b: u64) -> u64 {
+    g(in ctx.original_blocks, wrapping_add(fw(in ctx, func, F_BLOCKS), b))
+}
+
+fn successors(in ctx: Cx, func: u64, row: u64) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    let mut at = iw(in ctx, row, I_DESTS);
+    for k in 0..iw(in ctx, row, wrapping_add(I_DESTS, 1)) {
+        let b = pw(in ctx, at);
+        let count = pw(in ctx, wrapping_add(at, 1));
+        at = wrapping_add(at, wrapping_add(DEST_HEADER_WORDS, wrapping_mul(count, DEST_ARG_WORDS)));
+        if !contains(in result, b) {
+            let mut pos = result.len();
+            result.push(b);
+            loop {
+                if pos == 0 {
+                    break;
+                }
+                let before = g(in result, wrapping_sub(pos, 1));
+                if original(in ctx, func, before) < original(in ctx, func, b) {
+                    break;
+                }
+                st(inout result, pos, before);
+                pos = wrapping_sub(pos, 1);
+            }
+            st(inout result, pos, b);
+        }
+    }
+    result
+}
+
+// The first incoming edge fixes the state and queues the block. Other
+// predecessors (including backedges) must agree. Report each join once.
+struct Entries {
+    guards: ChunkSeq[u64],
+    first: ChunkSeq[u64],
+    count: ChunkSeq[u64],
+    pool: ChunkSeq[u64],
+    reported: ChunkSeq[u64],
+    queue: ChunkSeq[u64]
+}
+
+fn entries(blocks: u64) -> Entries {
+    Entries {
+        guards: filled(blocks, NONE),
+        first: filled(blocks, 0),
+        count: filled(blocks, 0),
+        pool: ChunkSeq::new[u64](),
+        reported: filled(blocks, 0),
+        queue: ChunkSeq::new[u64]()
+    }
+}
+
+impl Entries {
+    fn save(inout self, b: u64, in state: State) {
+        st(inout self.guards, b, state.guards);
+        st(inout self.first, b, self.pool.len());
+        st(inout self.count, b, state.held.len());
+        self.pool.extend(in state.held.as_slice());
+        self.queue.push(b);
+    }
+
+    fn load(in self, b: u64) -> State {
+        let start = g(in self.first, b);
+        let end = wrapping_add(start, g(in self.count, b));
+        let mut held = ChunkSeq::new[u64]();
+        held.extend(in self.pool[start..end]);
+        State { guards: g(in self.guards, b), held: held }
+    }
+
+    fn agrees(in self, b: u64, in state: State) -> bool {
+        if g(in self.guards, b) != state.guards || g(in self.count, b) != state.held.len() {
+            return false;
+        }
+        let start = g(in self.first, b);
+        for i in 0.. state.held.len() {
+            if g(in self.pool, wrapping_add(start, i)) != g(in state.held, i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn function(inout ctx: Cx, in c: Calls, in p: AtomicPolicy, func: u64, inout order: ChunkSeq[u64]) {
+    let caller = fw(in ctx, func, F_NAME);
+    let mut data = entries(fw(in ctx, func, F_NBLOCKS));
+    let empty = State { guards: 0, held: ChunkSeq::new[u64]() };
+    data.save(0, in empty);
+    let mut head: u64 = 0;
+    loop {
+        if head >= data.queue.len() {
+            break;
+        }
+        let block = g(in data.queue, head);
+        head = wrapping_add(head, 1);
+        let mut state = data.load(block);
+        let first = block_row(in ctx, func, block, B_INSTS);
+        let end = wrapping_add(first, block_row(in ctx, func, block, B_NINSTS));
+        for row in first..end {
+            instruction(inout ctx, in c, in p, inout state, caller, row, inout order);
+        }
+        let next = successors(in ctx, func, wrapping_sub(end, 1));
+        for b in next.as_slice() {
+            if g(in data.guards, b) == NONE {
+                data.save(b, in state);
+            } else if g(in data.reported, b) == 0 && !data.agrees(b, in state) {
+                st(inout data.reported, b, 1);
+                let at = ctx.report.text.len();
+                let id = original(in ctx, func, b);
+                put(inout ctx.report.text, "predecessors of block");
+                putn(inout ctx.report.text, id);
+                put(inout ctx.report.text, " disagree on held guards/locks");
+                raw_finding(inout ctx, caller, false, 0, JOIN, at);
+            }
+        }
+    }
+}
+
+// Request machine facts when emitting: even a function with no explicit
+// calls can have a libcall relocation. A partial program is not a pass.
+pub fn check_atomic(inout ctx: Cx, in p: AtomicPolicy) -> bool {
+    if ctx.failed || ctx.fn_count == 0 || ctx.original_blocks.len() != ctx.blocks.len() / BW {
+        return false;
+    }
+    for i in 0..ctx.fn_count {
+        if fw(in ctx, i, F_NBLOCKS) == 0 || fw(in ctx, i, F_COMPILE) != CODE_COMPILED {
+            return false;
+        }
+    }
+    let c = calls(inout ctx, in p);
+    for root in p.isr_roots.as_slice() {
+        check_effect(inout ctx, in c, in p, root, 0, root, true);
+    }
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..ctx.fn_count {
+        function(inout ctx, in c, in p, i, inout order);
+    }
+    check_order(inout ctx, in p, in order);
+    true
+}

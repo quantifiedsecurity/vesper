@@ -1,10 +1,15 @@
 // @export abi 4
 
-use self::aarch64::{encode as encode_aarch64, encode_leaf};
+use self::aarch64::{
+    encode as encode_aarch64, encode_darwin_function, encode_leaf,
+    encode_system_v_function as encode_aarch64_system_v, encode_target as encode_aarch64_target
+};
 use self::coff::{write_coff};
-use self::dwarf::{write_eh_frame};
-use self::scalar::{encode_block, encode_system_v_function, encode_windows_function};
-use self::elf::{write_elf};
+use self::dwarf::{absolute_frame, write_eh_frame};
+use self::scalar::{
+    encode_block, encode_dwarf_function, encode_system_v_function, encode_windows_function
+};
+use self::elf::{write_elf, write_elf_unwind, write_riscv64_elf};
 use self::macho::{write_macho};
 use @vesper/codegen-freestanding::util::{push64};
 
@@ -31,15 +36,7 @@ pub fn x86_64_windows_function(in words: Slice[u64]) -> ChunkSeq[u8] {
     let mut unwind = ChunkSeq::new[u8]();
     let mut relocations = ChunkSeq::new[u64]();
     let code = encode_windows_function(in words, inout relocations, inout unwind);
-    let mut packet = ChunkSeq::new[u8]();
-    if code.len() != 0 {
-        push64(inout packet, code.len());
-        packet.extend(in code.as_slice());
-        push64(inout packet, unwind.len());
-        packet.extend(in unwind.as_slice());
-        append_relocations(inout packet, in relocations);
-    }
-    packet
+    unwind_packet(in code, in unwind, in relocations)
 }
 
 // Length-prefixed code and DWARF call-frame instructions, followed by
@@ -48,6 +45,35 @@ pub fn x86_64_system_v_function(in words: Slice[u64]) -> ChunkSeq[u8] {
     let mut program = ChunkSeq::new[u8]();
     let mut relocations = ChunkSeq::new[u64]();
     let code = encode_system_v_function(in words, inout relocations, inout program);
+    unwind_packet(in code, in program, in relocations)
+}
+
+pub fn aarch64_system_v_function(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let mut program = ChunkSeq::new[u8]();
+    let mut relocations = ChunkSeq::new[u64]();
+    let code = encode_aarch64_system_v(in words, inout relocations, inout program);
+    unwind_packet(in code, in program, in relocations)
+}
+
+pub fn aarch64_darwin_function(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let mut program = ChunkSeq::new[u8]();
+    let mut relocations = ChunkSeq::new[u64]();
+    let code = encode_darwin_function(in words, inout relocations, inout program);
+    unwind_packet(in code, in program, in relocations)
+}
+
+pub fn x86_64_windows_dwarf_function(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let mut program = ChunkSeq::new[u8]();
+    let mut relocations = ChunkSeq::new[u64]();
+    let code = encode_dwarf_function(in words, true, inout relocations, inout program);
+    unwind_packet(in code, in program, in relocations)
+}
+
+fn unwind_packet(
+    in code: ChunkSeq[u8],
+    in program: ChunkSeq[u8],
+    in relocations: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
     let mut packet = ChunkSeq::new[u8]();
     if code.len() != 0 {
         push64(inout packet, code.len());
@@ -66,9 +92,19 @@ pub fn x86_64_eh_frame(in functions: Slice[u64], in programs: Slice[u8]) -> Chun
     write_eh_frame(in functions, in programs)
 }
 
+pub fn aarch64_eh_frame(in functions: Slice[u64], in programs: Slice[u8]) -> ChunkSeq[u8] {
+    absolute_frame(in functions, in programs, true)
+}
+
 pub fn aarch64_relocatable_block(in words: Slice[u64]) -> ChunkSeq[u8] {
     let mut relocations = ChunkSeq::new[u64]();
     let code = encode_aarch64(in words, true, inout relocations);
+    relocation_packet(in code, in relocations)
+}
+
+pub fn aarch64_darwin_relocatable_block(in words: Slice[u64]) -> ChunkSeq[u8] {
+    let mut relocations = ChunkSeq::new[u64]();
+    let code = encode_aarch64_target(in words, true, true, inout relocations);
     relocation_packet(in code, in relocations)
 }
 
@@ -96,6 +132,21 @@ pub fn x86_64_elf_object(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[
 // AArch64 relocation kinds are the ELF relocation numbers.
 pub fn aarch64_elf_object(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
     write_elf(in words, in bytes, true)
+}
+
+pub fn riscv64_elf_object(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    write_riscv64_elf(in words, in bytes)
+}
+
+// Each quadruple is (offset in .text, code length, program offset, program length).
+pub fn elf_object_with_unwind(
+    in words: Slice[u64],
+    in bytes: Slice[u8],
+    aarch64: bool,
+    in functions: Slice[u64],
+    in programs: Slice[u8]
+) -> ChunkSeq[u8] {
+    write_elf_unwind(in words, in bytes, aarch64, in functions, in programs)
 }
 
 // An empty result declines the Mach-O object request.

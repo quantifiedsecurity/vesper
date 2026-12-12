@@ -1,0 +1,87 @@
+// Call arguments and results, return types and references to non-value
+// tables. The signature reference on an indirect call omits its address.
+use @vesper/cranelift-native::func::{Cat, Func, n32, w};
+use @vesper/cranelift-native::machine::{CC_TAIL};
+use self::operands::{valid_operands};
+
+fn call_signature(in f: Func, i: u32) -> bool {
+    let row = f.inst(i);
+    let indirect = row.cat == Cat::CallIndirect;
+    let tail = row.cat == Cat::ReturnCall;
+    let sig = if indirect {
+        row.ent
+    } else {
+        f.ext_func(row.ent).sig
+    };
+    if w(sig) >= f.sigs.len() {
+        return false;
+    }
+    let data = f.sig_data(sig);
+    let skip: u64 = if indirect { 1 } else { 0 };
+    if w(row.an) != wrapping_add(w(data.pn), skip) {
+        return false;
+    }
+    for k in 0..w(data.pn) {
+        let arg = f.arg(i, n32(wrapping_add(skip, k)));
+        if f.value_type(arg) != f.sig_param_abi(sig, n32(k)).ty {
+            return false;
+        }
+    }
+    if tail {
+        if row.rn != 0 || data.rn != f.sig.rn || data.cc != CC_TAIL || f.sig.cc != data.cc {
+            return false;
+        }
+    } else if row.rn != data.rn {
+        return false;
+    }
+    for k in 0..w(data.rn) {
+        let ty = if tail {
+            f.return_abi(n32(k)).ty
+        } else {
+            f.value_type(f.result(i, n32(k)))
+        };
+        if ty != f.sig_return_abi(sig, n32(k)).ty {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn check_signature(in f: Func, i: u32) -> bool {
+    let row = f.inst(i);
+    let cat = row.cat;
+    if cat == Cat::Call || cat == Cat::CallIndirect || cat == Cat::ReturnCall {
+        return call_signature(in f, i);
+    }
+    if cat == Cat::Return {
+        if row.rn != 0 || row.an != f.sig.rn {
+            return false;
+        }
+        for k in 0..w(row.an) {
+            if f.value_type(f.arg(i, n32(k))) != f.return_abi(n32(k)).ty {
+                return false;
+            }
+        }
+        return true;
+    }
+    if cat == Cat::StackAddr || cat == Cat::StackLoad || cat == Cat::StackStore {
+        if w(row.ent) >= f.slots.len() {
+            return false;
+        }
+    } else if cat == Cat::FuncAddr {
+        if w(row.ent) >= f.ext_funcs.len() {
+            return false;
+        }
+    } else if cat == Cat::GlobalValue || cat == Cat::SymbolValue {
+        if w(row.ent) >= f.globals.len() {
+            return false;
+        }
+    } else if cat == Cat::Vconst {
+        if w(row.ent) >= f.constants.len() {
+            return false;
+        }
+    } else if cat == Cat::Shuffle && w(row.ent) >= f.immediates.len() {
+        return false;
+    }
+    valid_operands(in f, i)
+}

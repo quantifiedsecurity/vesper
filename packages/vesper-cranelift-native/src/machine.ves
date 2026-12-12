@@ -6,6 +6,8 @@
 // This file holds the state, the record writer and the ABI helpers;
 // machine_ops.ves lowers instructions and machine_cfg.ves walks blocks.
 
+use @vesper/check-data::util::{copy_seq};
+use self::codes::{Ext};
 use self::func::{AbiParam, Cat, Func, NONE, ValKind, n32, w};
 use self::types::{TY_F32, TY_F64, TY_I128, TY_I16, TY_I32, TY_I64, TY_I8, is_vector, lane_bits};
 
@@ -325,6 +327,28 @@ pub struct Decls {
     data_local: ChunkSeq[u8],
 }
 
+// Lowering one function must not copy the module's full data table.
+// Index the locality bits by this function's global references.
+pub struct UsedDecls {
+    present: bool,
+    functions: u64,
+    data_count: u64,
+    local: ChunkSeq[u8],
+}
+
+pub fn used_decls(in f: Func, in decls: Decls) -> UsedDecls {
+    let mut local = ChunkSeq::with_capacity[u8](f.globals.len());
+    for g in f.globals.as_slice() {
+        local.push(decls.data_local.try_get(w(g.index)).unwrap_or(0));
+    }
+    UsedDecls {
+        present: decls.present,
+        functions: decls.functions,
+        data_count: decls.data_local.len(),
+        local: local
+    }
+}
+
 // An AArch64 argument layout (`Aarch64Arguments`).
 pub struct Layout {
     ok: bool,
@@ -338,6 +362,8 @@ pub struct Layout {
 pub struct Values {
     low: ChunkSeq[u64],
     high: ChunkSeq[u64],
+    // A group only assigns a subset of the function's values.
+    touched: ChunkSeq[u32],
 }
 
 pub struct Machine {
@@ -353,7 +379,7 @@ pub struct Machine {
     needs_cfg: bool,
     has_entry: bool,
     entry: Layout,
-    decls: Decls,
+    decls: UsedDecls,
     // The instruction the lowering declined at, or NONE.
     failed: u32,
 }
@@ -375,36 +401,45 @@ pub fn no_layout() -> Layout {
 }
 
 pub fn new_values(n: u64) -> Values {
-    let mut low = ChunkSeq::new[u64]();
-    let mut high = ChunkSeq::new[u64]();
-    for k in 0..n {
-        low.push(ABSENT);
-        high.push(ABSENT);
-    }
-    Values { low: low, high: high }
+    let mut low = ChunkSeq::with_capacity[u64](n);
+    let mut high = ChunkSeq::with_capacity[u64](n);
+    low.resize(n, ABSENT);
+    high.resize(n, ABSENT);
+    Values { low: low, high: high, touched: ChunkSeq::new[u32]() }
 }
 
 pub fn copy_u64s(in s: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let mut r#out = ChunkSeq::new[u64]();
-    for k in 0..s.len() {
-        r#out.push(s.try_get(k).unwrap_or(0));
-    }
-    r#out
+    copy_seq(in s)
 }
 
 pub fn copy_u8s(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::new[u8]();
-    for k in 0..s.len() {
-        r#out.push(s.try_get(k).unwrap_or(0));
-    }
-    r#out
+    copy_seq(in s)
 }
 
 pub fn copy_values(in v: Values) -> Values {
-    Values { low: copy_u64s(in v.low), high: copy_u64s(in v.high) }
+    let mut touched = ChunkSeq::with_capacity[u32](v.touched.len());
+    touched.extend(in v.touched.as_slice());
+    Values { low: copy_u64s(in v.low), high: copy_u64s(in v.high), touched: touched }
 }
 
 impl Values {
+    // Reuse the pair of function-sized tables without leaking block-local
+    // assignments into another group. Cross-group operands must be reloaded.
+    pub fn next_group(inout self) {
+        for i in 0..self.touched.len() {
+            let index = w(self.touched.try_get(i).unwrap_or(NONE));
+            let _ = self.low.try_set(index, ABSENT);
+            let _ = self.high.try_set(index, ABSENT);
+        }
+        self.touched.truncate(0);
+    }
+
+    fn touch(inout self, v: u32) {
+        if self.lo(v) == ABSENT && self.hi(v) == ABSENT && w(v) < self.low.len() {
+            self.touched.push(v);
+        }
+    }
+
     pub fn lo(in self, v: u32) -> u64 {
         self.low.try_get(w(v)).unwrap_or(ABSENT)
     }
@@ -414,10 +449,12 @@ impl Values {
     }
 
     pub fn set_lo(inout self, v: u32, id: u64) {
+        self.touch(v);
         let ok = self.low.try_set(w(v), id);
     }
 
     pub fn set_hi(inout self, v: u32, id: u64) {
+        self.touch(v);
         let ok = self.high.try_set(w(v), id);
     }
 }
@@ -456,7 +493,17 @@ pub fn lane_count(ty: u32) -> u64 {
 
 // `AbiParam::new(ty)`: no extension.
 pub fn plain(p: AbiParam) -> bool {
-    p.ext == 0
+    p.ext == Ext::Unextended
+}
+
+// An integer narrower than its argument register can require the caller
+// (or the returning callee) to supply the upper bits of the register.
+fn supported_extension(p: AbiParam) -> bool {
+    if plain(p) {
+        return true;
+    }
+    let bits = integer_width(p.ty);
+    bits > 0 && bits < INTEGER_CELL_BITS && (p.ext == Ext::Uext || p.ext == Ext::Sext)
 }
 
 // ----- bits -------------------------------------------------------------
@@ -567,6 +614,23 @@ impl Machine {
         cell
     }
 
+    // Incoming values are normalized to their SSA type above. Materialize
+    // the signature's extension only at an outgoing ABI boundary.
+    pub fn outgoing(inout self, cell: u64, param: AbiParam) -> u64 {
+        if cell == ABSENT || plain(param) {
+            return cell;
+        }
+        if !supported_extension(param) {
+            return ABSENT;
+        }
+        let op = if param.ext == Ext::Sext {
+            OP_SIGN_EXTEND
+        } else {
+            OP_ZERO_EXTEND
+        };
+        self.append(op, cell, integer_width(param.ty), INTEGER_CELL_BITS)
+    }
+
     pub fn supports_memory_access(in self, flags: u32) -> bool {
         (flags & MEM_NOTRAP) != 0 || self.t.hardware_faults
     }
@@ -621,7 +685,7 @@ pub fn aarch64_arguments(in f: Func, sig: u32, convention: u32) -> Layout {
         let ty = p.ty;
         let wide = ty == TY_I128;
         let float = float_width(ty) != 0;
-        if !plain(p) || (!wide && !float && integer_width(ty) == 0) {
+        if !supported_extension(p) || (!wide && !float && integer_width(ty) == 0) {
             return no_layout();
         }
         let mut register = ABSENT;
@@ -741,7 +805,7 @@ pub fn x86_argument_cells(in f: Func, sig: u32) -> (u64, u64) {
     let mut floats: u64 = 0;
     for k in 0..param_count(in f, sig) {
         let p = param_of(in f, sig, n32(k));
-        if !plain(p) {
+        if !supported_extension(p) {
             return (ABSENT, 0);
         }
         if float_width(p.ty) != 0 {
@@ -792,7 +856,7 @@ pub fn integer_return_cells(in f: Func, sig: u32) -> u64 {
     }
     for k in 0..n {
         let r = return_of(in f, sig, n32(k));
-        if integer_width(r.ty) == 0 || !plain(r) {
+        if integer_width(r.ty) == 0 || !supported_extension(r) {
             return ABSENT;
         }
     }
@@ -800,7 +864,15 @@ pub fn integer_return_cells(in f: Func, sig: u32) -> u64 {
 }
 
 pub fn returns_float(in f: Func, sig: u32) -> bool {
-    if return_count(in f, sig) != 1 {
+    // Checked floating operations return the value in the first FP
+    // register and their status in the first integer register.
+    let n = return_count(in f, sig);
+    if n == GP_RESULTS {
+        let second = return_of(in f, sig, 1);
+        if integer_width(second.ty) == 0 || !supported_extension(second) {
+            return false;
+        }
+    } else if n != 1 {
         return false;
     }
     let r = return_of(in f, sig, 0);
@@ -808,7 +880,7 @@ pub fn returns_float(in f: Func, sig: u32) -> bool {
 }
 
 pub fn windows_scalar(p: AbiParam) -> bool {
-    (integer_width(p.ty) != 0 || float_width(p.ty) != 0) && plain(p)
+    (integer_width(p.ty) != 0 || float_width(p.ty) != 0) && supported_extension(p)
 }
 
 pub fn windows_signature(in f: Func, sig: u32) -> bool {
@@ -1000,4 +1072,25 @@ pub fn stack_operand(in f: Func, base: u32, offset_bits: u64, access: u64) -> (u
         return (ABSENT, 0);
     }
     stack_location(in f, row.ent, sum, access)
+}
+
+test {
+    fn test_cfg_group_discards_both_halves_and_only_changes_its_own_copy() -> bool {
+        let mut table = new_values(8);
+        table.set_hi(3, 11);
+        table.set_lo(3, 9);
+        table.set_lo(5, 2);
+        table.set_lo(5, 7);
+        let mut other = copy_values(in table);
+        table.next_group();
+        if table.lo(3) != ABSENT || table.hi(3) != ABSENT || table.lo(5) != ABSENT {
+            return false;
+        }
+        table.set_lo(3, 14);
+        if other.lo(3) != 9 || other.hi(3) != 11 || other.lo(5) != 7 {
+            return false;
+        }
+        other.next_group();
+        other.lo(3) == ABSENT && other.hi(3) == ABSENT && table.lo(3) == 14
+    }
 }
