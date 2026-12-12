@@ -3,7 +3,7 @@ mod support;
 use serde_json::Value;
 use std::{
     fs,
-    io::Read,
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -86,6 +86,127 @@ fn report(output: &Output) -> Value {
 }
 fn path(path: &Path) -> &str {
     path.to_str().unwrap()
+}
+
+#[test]
+fn lens_measures_the_open_snapshot_and_refreshes_its_title() {
+    use serde_json::json;
+    const COMMAND: &str = "vesper.runBenchmark";
+    const DEADLINE: Duration = Duration::from_secs(30);
+    let mut server = support::vesper();
+    if std::env::var_os("TEST_SRCDIR").is_some() {
+        let compiler = support::repo_root()
+            .join("bin")
+            .join(format!("vesper{}", std::env::consts::EXE_SUFFIX));
+        server.env("VESPER_LENS_COMPILER", compiler);
+    }
+    let mut child = server
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        while let Some(bytes) = vesper_lsp::read_frame(&mut output, Default::default()).unwrap() {
+            tx.send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                .unwrap();
+        }
+    });
+    let mut send = |message: Value| {
+        let bytes = serde_json::to_vec(&message).unwrap();
+        write!(input, "Content-Length: {}\r\n\r\n", bytes.len()).unwrap();
+        input.write_all(&bytes).unwrap();
+    };
+    let next = || rx.recv_timeout(DEADLINE).unwrap();
+    let uri = "untitled:unsaved benchmark";
+    let text = "// 😀\r\nfn helper(x:u64)->u64{x}\r\nfn kernel()->u64{helper(42)}";
+    send(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "capabilities":{"workspace":{"codeLens":{"refreshSupport":true}}}}}),
+    );
+    assert!(
+        next()["result"]["capabilities"]["executeCommandProvider"]["commands"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(COMMAND))
+    );
+    send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+    send(
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+        "textDocument":{"uri":uri,"version":1,"languageId":"vesper","text":text}}}),
+    );
+    assert_eq!(next()["params"]["diagnostics"], json!([]));
+    let lenses = |id: i32| {
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/codeLens",
+        "params":{"textDocument":{"uri":uri}}})
+    };
+    let benchmark = |msg: Value| {
+        let matches: Vec<_> = msg["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|l| l["command"]["command"] == COMMAND)
+            .collect();
+        assert_eq!(matches.len(), 1, "{msg}");
+        assert_eq!(
+            matches[0]["range"]["start"],
+            json!({"line":2,"character":0})
+        );
+        matches[0]["command"].clone()
+    };
+    send(lenses(2));
+    let command = benchmark(next());
+    assert_eq!(command["title"], "Run benchmark");
+    assert_eq!(
+        command["arguments"],
+        json!([{"uri":uri,"version":1,"function":"kernel"}])
+    );
+    send(
+        json!({"jsonrpc":"2.0","id":3,"method":"workspace/executeCommand",
+        "params":{"command":COMMAND,"arguments":command["arguments"]}}),
+    );
+    let reply = next();
+    let data = &reply["result"];
+    assert_eq!(data["status"], "measured", "{reply}");
+    assert_eq!(data["candidate"]["entry"], "kernel");
+    assert_eq!(
+        data["candidate"]["source_blake3"],
+        blake3::hash(text.as_bytes()).to_hex().as_str()
+    );
+    assert_eq!(data["signed_rank"]["gate"], "none");
+    assert_eq!(data["analysis"]["gate_decision"], Value::Null);
+    assert_eq!(next()["method"], "workspace/codeLens/refresh");
+    send(lenses(4));
+    let (mut elapsed, mut calls) = (0u128, 0u128);
+    for pair in data["pairs"].as_array().unwrap() {
+        elapsed += pair["candidate_total_ns"]
+            .as_str()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap();
+        calls += u128::from(pair["operations_per_arm"].as_u64().unwrap());
+    }
+    assert_eq!(
+        benchmark(next())["title"],
+        format!("Benchmark: {} ns/op (rerun)", elapsed.div_ceil(calls))
+    );
+    send(
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+        "textDocument":{"uri":uri,"version":2},
+        "contentChanges":[{"text":text.replace("42", "43")}]}}),
+    );
+    assert_eq!(next()["params"]["diagnostics"], json!([]));
+    send(lenses(5));
+    assert_eq!(benchmark(next())["title"], "Run benchmark");
+    send(json!({"jsonrpc":"2.0","id":6,"method":"shutdown"}));
+    assert_eq!(next()["id"], 6);
+    send(json!({"jsonrpc":"2.0","method":"exit"}));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
 }
 
 #[test]
@@ -231,11 +352,12 @@ fn measurement_only_and_requested_insufficient_gate_have_different_exit_contract
     assert_eq!(report(&measured)["status"], "measured");
     assert!(report(&measured)["analysis"]["interval"].is_null());
     let mut gated_args = args.to_vec();
-    gated_args.extend(["--max-regression-bp", "1000000"]);
+    gated_args.extend(["--max-regression-bp", "1000000", "--signed-rank"]);
     let gated = run(&gated_args);
     assert!(!gated.status.success());
     let data = report(&gated); // Exactly one JSON document, including on gate failure.
     assert_eq!(data["status"], "inconclusive");
+    assert_eq!(data["signed_rank"]["gate"], "none");
     assert_eq!(data["analysis"]["gate_decision"], "Inconclusive");
     assert_eq!(
         data["analysis"]["inconclusive_reason"],
@@ -314,6 +436,7 @@ fn requested_hardware_metrics_are_real_or_structured_unavailable_without_fallbac
             "--metric",
             metric,
             "--pmu",
+            "--signed-rank",
             "--samples",
             "6",
             "--warmup",
@@ -327,6 +450,8 @@ fn requested_hardware_metrics_are_real_or_structured_unavailable_without_fallbac
         if output.status.success() {
             assert_eq!(data["status"], "measured");
             assert_eq!(data["pmu"]["status"], "measured");
+            assert_eq!(data["signed_rank"]["source"], "measured epochs");
+            assert_eq!(data["signed_rank"]["unit"], data["unit"]);
             assert_eq!(data["pmu"]["provider"], "linux.perf_event_open.group_read");
             assert_eq!(data["clock"]["provider"], "std::time::Instant");
             assert_eq!(data["clock"]["unit"], "nanoseconds");
@@ -373,6 +498,7 @@ fn requested_hardware_metrics_are_real_or_structured_unavailable_without_fallbac
         } else {
             assert_eq!(data["status"], "inconclusive", "{data}");
             assert_eq!(data["pmu"]["status"], "unavailable");
+            assert!(data.get("signed_rank").is_none());
             let unavailable = data["pmu"]
                 .get("unavailable")
                 .unwrap_or(&data["observer_error"]["unavailable"]);

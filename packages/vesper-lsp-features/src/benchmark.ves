@@ -1,0 +1,175 @@
+// CodeLens discovery and executeCommand use the same checked declarations.
+// The compiler still checks the finite call graph before running any code.
+use @vesper/ast::{Ast, EffectsNode, TYPE_NAMED, TYPE_TUPLE, list_at, list_len, none, type_at};
+use @vesper/span::{Range};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/intern::{symbol_from_id};
+use self::json::{put, put_i64, put_range, put_string};
+use self::nav::{ITEM_FUNCTION, fn_at, item_at, param_at, put_name};
+use self::proof_lenses::{lines_of, position_at};
+use super::{default_index_limits};
+
+const MAX_KERNEL_FUNCTIONS: u64 = 128;
+const MAX_FUNCTION_BYTES: u64 = 1024;
+const ARRAY_END: u8 = 93;
+const EMPTY_ARRAY_BYTES: u64 = 2;
+const COMMA: u8 = 44;
+const KEY_SEPARATOR: u8 = 0;
+const RUN_TITLE: Str = "Run benchmark";
+
+fn scalar(in ast: Ast, ty: u32) -> bool {
+    let t = type_at(in ast, ty);
+    if t.kind == TYPE_TUPLE {
+        return list_len(in ast, t.a) == 0;
+    }
+    if t.kind != TYPE_NAMED || list_len(in ast, t.b) != 0 {
+        return false;
+    }
+    let sym = symbol_from_id(t.a);
+    ast.names.symbol_eq(sym, in "i64")
+        || ast.names.symbol_eq(sym, in "u8")
+        || ast.names.symbol_eq(sym, in "u32")
+        || ast.names.symbol_eq(sym, in "u64")
+        || ast.names.symbol_eq(sym, in "f64")
+        || ast.names.symbol_eq(sym, in "bool")
+        || ast.names.symbol_eq(sym, in "Unit")
+}
+
+fn entries(in ast: Ast) -> ChunkSeq[u32] {
+    let mut ids = ChunkSeq::new[u32]();
+    if ast.m_items.len() > MAX_KERNEL_FUNCTIONS
+        || ast.m_model_uses.len() != 0
+        || ast.m_bounds.len() != 0
+    {
+        return ids;
+    }
+    for id in ast.m_items {
+        let it = item_at(in ast, id);
+        if it.kind != ITEM_FUNCTION {
+            return ChunkSeq::new[u32]();
+        }
+        let f = fn_at(in ast, it.node);
+        let effs = ast.effects.get_or(
+            idx_from_raw[EffectsNode](f.effects),
+            EffectsNode { instances: 0, tail: none() }
+        );
+        if f.body == none()
+            || list_len(in ast, f.generics) != 0
+            || list_len(in ast, effs.instances) != 0
+            || effs.tail != none()
+            || !scalar(in ast, f.result)
+        {
+            return ChunkSeq::new[u32]();
+        }
+        let count = list_len(in ast, f.params);
+        for i in 0..count {
+            if !scalar(in ast, param_at(in ast, list_at(in ast, f.params, i)).ty) {
+                return ChunkSeq::new[u32]();
+            }
+        }
+        if count == 0 {
+            ids.push(it.node);
+        }
+    }
+    ids
+}
+
+pub fn benchmark_entry(in ast: Ast, in name: Slice[u8]) -> bool {
+    let function = match String::from_utf8(in name) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let ids = entries(in ast);
+    for id in ids {
+        if ast.names.symbol_eq(symbol_from_id(fn_at(in ast, id).name), in function.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+// The loop keeps one title, prefixed by the source digest and the
+// zero-terminated entry name. A changed buffer can never reuse the title.
+pub fn benchmark_key(in text: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut key = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in text), inout key);
+    key.extend(in name);
+    key.push(KEY_SEPARATOR);
+    key
+}
+
+fn matches_key(in key: ChunkSeq[u8], in last: Slice[u8]) -> bool {
+    if last.len() <= key.len() {
+        return false;
+    }
+    for i in 0..key.len() {
+        if last.try_get(i) != key.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn append_benchmarks(
+    in ast: Ast,
+    in text: Str,
+    in uri: Slice[u8],
+    version: i64,
+    in command: Str,
+    in last: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let ids = entries(in ast);
+    if ids.len() == 0 {
+        return true;
+    }
+    let limits = default_index_limits();
+    let lines = match lines_of(in text, in limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let mut comma = result.len() > EMPTY_ARRAY_BYTES;
+    result.truncate(wrapping_sub(result.len(), 1));
+    for id in ids {
+        let f = fn_at(in ast, id);
+        let mut name = ChunkSeq::new[u8]();
+        put_name(inout name, in ast, f.name);
+        if name.len() > MAX_FUNCTION_BYTES {
+            continue;
+        }
+        let at = match position_at(
+            in text,
+            in lines.as_slice(),
+            limits.max_work,
+            widen_u64(f.start)
+        ) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        if comma {
+            result.push(COMMA);
+        }
+        comma = true;
+        put(inout result, in "{\"command\":{\"arguments\":[{\"function\":");
+        put_string(inout result, in name.as_slice());
+        put(inout result, in ",\"uri\":");
+        put_string(inout result, in uri);
+        put(inout result, in ",\"version\":");
+        put_i64(inout result, version);
+        put(inout result, in "}],\"command\":");
+        put_string(inout result, in command.as_bytes());
+        put(inout result, in ",\"title\":");
+        let key = benchmark_key(in text.as_bytes(), in name.as_slice());
+        if matches_key(in key, in last) {
+            put_string(inout result, in last[key.len()..last.len()]);
+        } else {
+            put_string(inout result, in RUN_TITLE.as_bytes());
+        }
+        put(inout result, in "},\"range\":");
+        put_range(inout result, Range { start: at, end: at });
+        put(inout result, in "}");
+    }
+    result.push(ARRAY_END);
+    true
+}

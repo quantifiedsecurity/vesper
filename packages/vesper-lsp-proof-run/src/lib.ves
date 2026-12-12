@@ -23,7 +23,7 @@ use @vesper-std/process::{
     wait_timeout, kill_tree, stdout, stderr, release, success, id, stdin_stream, stdout_stream,
     stderr_stream, capture, null, process_group, capture_limit
 };
-use @vesper-std/env::{var_bytes, os, os_windows};
+use @vesper-std/env::{current_exe_bytes, var_bytes, os, os_windows};
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use @vesper-std/bytes::ascii::{
     BACKSLASH, CARRIAGE_RETURN, COLON, DIGIT_NINE, DIGIT_ZERO, HASH, HYPHEN, LOWER_A, LOWER_F,
@@ -1597,6 +1597,166 @@ fn new_st(pid: u64) -> St {
         fail_stage: ChunkSeq::new[u8](),
         reason: ChunkSeq::new[u8]()
     }
+}
+
+// Benchmark jobs share the private stage and bounded child process with
+// proof jobs. The client can select only a checked function in a buffer.
+const BENCH_TIMEOUT_SECONDS: u64 = 20;
+const BENCH_EPOCHS: u64 = 6;
+const BENCH_COMPILER: Str = "VESPER_LENS_COMPILER";
+const BENCH_SCHEMA: Str = "vesper.bench/1";
+const BENCH_STATUS: Str = "measured";
+const BENCH_UNIT: Str = "nanoseconds";
+const DRIVE_SEPARATOR: u64 = 1;
+const DRIVE_ROOT: u64 = 2;
+
+fn bench_compiler() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match var_bytes(in BENCH_COMPILER) {
+        Option::Some(path) => path,
+        Option::None => handle Fail[IoError] in {
+            current_exe_bytes()
+        } with {
+            return path => path,
+            raise(_, _) => ChunkSeq::new[u8](),
+        },
+    }
+}
+
+fn bench_child(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    in stage: ChunkSeq[u8]
+) -> Ran eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let compiler = bench_compiler();
+    let absolute = if os() == os_windows() {
+        compiler.try_get(DRIVE_SEPARATOR) == Option::Some(COLON)
+            && compiler.try_get(DRIVE_ROOT) == Option::Some(BACKSLASH)
+    } else {
+        compiler.try_get(0) == Option::Some(SLASH)
+    };
+    if !absolute {
+        let mut reason = ChunkSeq::new[u8]();
+        put(inout reason, in "benchmark compiler path must be absolute");
+        return ran(END_ERROR, sink reason);
+    }
+    let path = join(in stage, in "kernel.ves");
+    match f_write(in path, in source) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            let mut reason = ChunkSeq::new[u8]();
+            put_io_error(inout reason, e);
+            return ran(END_ERROR, sink reason);
+        },
+    }
+    let mut epochs = ChunkSeq::new[u8]();
+    put_u64(inout epochs, BENCH_EPOCHS);
+    let mut cmd = command_path(in compiler.as_slice());
+    let dir = str_of(in stage.as_slice());
+    cwd(inout cmd, in dir);
+    arg(inout cmd, in "bench");
+    arg_bytes(inout cmd, in path.as_slice());
+    arg(inout cmd, in "--entry");
+    arg_bytes(inout cmd, in name);
+    arg(inout cmd, in "--samples");
+    arg_bytes(inout cmd, in epochs.as_slice());
+    arg(inout cmd, in "--signed-rank");
+    arg(inout cmd, in "--json");
+    child(sink cmd, BENCH_TIMEOUT_SECONDS)
+}
+
+fn bench_arm(in doc: Doc, arm: u64, in name: Slice[u8], in hash: Slice[u8]) -> bool {
+    str_is(in doc, field(in doc, arm, in "entry"), in name)
+        && str_is(in doc, field(in doc, arm, in "source_blake3"), in hash)
+}
+
+fn bench_title(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    in report: Slice[u8],
+    inout title: ChunkSeq[u8]
+) -> bool {
+    let doc = parse(in report);
+    if failed(in doc) {
+        return false;
+    }
+    let top = root(in doc);
+    let mut digest = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in source), inout digest);
+    let mut hash = ChunkSeq::new[u8]();
+    put_hex(inout hash, in digest.as_slice());
+    let pairs = field(in doc, top, in "pairs");
+    if !str_is(in doc, field(in doc, top, in "schema"), in BENCH_SCHEMA.as_bytes())
+        || !str_is(in doc, field(in doc, top, in "status"), in BENCH_STATUS.as_bytes())
+        || !str_is(in doc, field(in doc, top, in "unit"), in BENCH_UNIT.as_bytes())
+        || !bench_arm(in doc, field(in doc, top, in "candidate"), in name, in hash.as_slice())
+        || !bench_arm(in doc, field(in doc, top, in "baseline"), in name, in hash.as_slice())
+        || field(in doc, top, in "signed_rank") == NONE
+        || items(in doc, pairs) != BENCH_EPOCHS
+    {
+        return false;
+    }
+    let mut ns: u64 = 0;
+    let mut calls: u64 = 0;
+    for i in 0..BENCH_EPOCHS {
+        let pair = item(in doc, pairs, i);
+        let mut digits = ChunkSeq::new[u8]();
+        put_str_of(inout digits, in doc, field(in doc, pair, in "candidate_total_ns"));
+        let number = parse(in digits.as_slice());
+        let elapsed = u64_or_zero(in number, root(in number));
+        let count = u64_or_zero(in doc, field(in doc, pair, in "operations_per_arm"));
+        if failed(in number)
+            || elapsed == 0
+            || count == 0
+            || wrapping_add(ns, elapsed) < ns
+            || wrapping_add(calls, count) < calls
+        {
+            return false;
+        }
+        ns = wrapping_add(ns, elapsed);
+        calls = wrapping_add(calls, count);
+    }
+    let per_op = handle Fail[RuntimeError] in {
+        wrapping_add(wrapping_sub(ns, 1) / calls, 1)
+    } with {
+        return value => value,
+        raise(_, _) => 0,
+    };
+    if per_op == 0 {
+        return false;
+    }
+    put(inout title, in "Benchmark: ");
+    put_u64(inout title, per_op);
+    put(inout title, in " ns/op (rerun)");
+    true
+}
+
+pub fn run_benchmark(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    inout result: ChunkSeq[u8],
+    inout title: ChunkSeq[u8]
+) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut runner = new_st(id());
+    let mut reason = ChunkSeq::new[u8]();
+    if make_stage(inout runner) {
+        let output = bench_child(in source, in name, in runner.stage);
+        f_remove_all(in runner.stage);
+        if output.outcome == END_SUCCESS {
+            if bench_title(in source, in name, in output.text.as_slice(), inout title) {
+                result.extend(in output.text.as_slice());
+                return;
+            }
+            put(inout reason, in "benchmark report does not match the request");
+        } else {
+            reason = bounded(in output.text.as_slice());
+        }
+    } else {
+        reason = bounded(in runner.reason.as_slice());
+    }
+    put(inout result, in "{\"reason\":");
+    put_string(inout result, in reason.as_slice());
+    put(inout result, in ",\"status\":\"unavailable\"}");
+    put(inout title, in "Benchmark unavailable (retry)");
 }
 
 // `run`'s `fail_all`: every function and model failed at the stage.

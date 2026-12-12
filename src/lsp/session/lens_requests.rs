@@ -16,7 +16,7 @@ use vesper_lsp::lens::{
 
 pub(crate) const PROOF_COMMAND: &str = "vesper.proofAudit";
 /// The longest function name `vesper.proofAudit` takes, in bytes.
-const MAX_FUNCTION_NAME_BYTES: usize = 1024;
+pub(super) const MAX_FUNCTION_NAME_BYTES: usize = 1024;
 /// Most functions that get proof code lenses in one document.
 const MAX_LENS_FUNCTIONS: usize = 256;
 /// Most characters of an unavailable model's reason shown in a lens title.
@@ -153,6 +153,7 @@ pub(crate) enum TimerOutcome {
 pub(crate) enum CommandOutcome {
     Done(Value),
     Run(proof_lens::Job),
+    Benchmark(benchmark::Job),
 }
 
 fn lens_unavailable(uri: &str, reason: &str) -> ServerError {
@@ -438,7 +439,7 @@ impl Session {
         };
         let functions = lens_functions(&snapshot);
         let models = self.models(uri, &snapshot);
-        code_lenses_of(
+        let mut lenses = code_lenses_of(
             uri,
             document.version(),
             document.index(),
@@ -451,15 +452,24 @@ impl Session {
             },
             &self.proofs,
             &self.model_proofs,
-        )
+        )?;
+        self.add_benchmarks(uri, document, &snapshot, &mut lenses)?;
+        Ok(lenses)
     }
 
-    /// Validate `workspace/executeCommand` and prepare the proof job.
+    /// Validate `workspace/executeCommand` and prepare the requested job.
     pub(crate) fn execute_command(
         &mut self,
         params: Option<Value>,
     ) -> Result<CommandOutcome, ServerError> {
         self.running()?;
+        if let Some(params) = &params
+            && params.get("command").and_then(Value::as_str) == Some(benchmark::COMMAND)
+        {
+            return self
+                .prepare_benchmark(params)
+                .map(CommandOutcome::Benchmark);
+        }
         let documents = &self.documents;
         let (uri, function, semantic) = proof_command(params.as_ref(), |uri| {
             documents.get(uri).map(vesper_lsp::Document::version)
@@ -663,15 +673,19 @@ impl Session {
             proof_status_of(uri, document.version(), generation, job.source, &outcome),
         )];
         self.continue_background(uri, job);
-        if self.code_lens_refresh {
+        messages.extend(self.lens_refresh());
+        messages
+    }
+
+    pub(crate) fn lens_refresh(&mut self) -> Option<Envelope> {
+        self.code_lens_refresh.then(|| {
             self.refreshes += 1;
-            messages.push(Envelope::Request {
+            Envelope::Request {
                 id: vesper_lsp::Id::String(format!("vesper-lens-refresh-{}", self.refreshes)),
                 method: "workspace/codeLens/refresh".into(),
                 params: None,
-            });
-        }
-        messages
+            }
+        })
     }
 }
 

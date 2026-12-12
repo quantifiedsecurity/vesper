@@ -600,7 +600,7 @@ fn first_error(text: &str) -> String {
 
 /// Run a child to completion. `Ok(None)` means cancelled (the child is
 /// killed); a timeout or non-zero exit is an error with its first output line.
-fn child(
+pub(super) fn child(
     command: &mut Command,
     timeout: Duration,
     cancel: &CancelToken,
@@ -813,9 +813,9 @@ impl Cache {
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// A private staging directory removed on drop.
-struct Stage(PathBuf);
+pub(super) struct Stage(pub(super) PathBuf);
 impl Stage {
-    fn new() -> Result<Self, String> {
+    pub(super) fn new() -> Result<Self, String> {
         for _ in 0..64 {
             let path = env::temp_dir().join(format!(
                 "vesper-lens-proof-{}-{}",

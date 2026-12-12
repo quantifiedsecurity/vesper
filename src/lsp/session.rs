@@ -7,6 +7,7 @@ use super::{
     },
     search,
 };
+pub(super) mod benchmark;
 mod lens_requests;
 mod manifests;
 use crate::{
@@ -116,6 +117,8 @@ pub(crate) struct Session {
     model_proofs: vesper_lsp::lens::ProofLedger,
     lens_models: RefCell<LensModels>,
     lens_config: LensConfig,
+    benchmark: Option<benchmark::Measurement>,
+    active_benchmark: Option<std::sync::Weak<str>>,
     background: Option<vesper_lsp::lens::Debouncer>,
     timers: Vec<(String, std::time::Duration)>,
     code_lens_refresh: bool,
@@ -162,6 +165,8 @@ impl Session {
                 .map_err(|e| e.to_string())?,
             lens_models: RefCell::new(BTreeMap::new()),
             lens_config: LensConfig::default(),
+            benchmark: None,
+            active_benchmark: None,
             background: None,
             timers: Vec::new(),
             code_lens_refresh: false,
@@ -1037,7 +1042,7 @@ fn initialize_result(n: &Negotiated) -> Value {
         "completionProvider":{"triggerCharacters":["."],"resolveProvider":false},
         "inlayHintProvider":true,
         "codeLensProvider":{"resolveProvider":false},
-        "executeCommandProvider":{"commands":[lens_requests::PROOF_COMMAND]},
+        "executeCommandProvider":{"commands":[lens_requests::PROOF_COMMAND,benchmark::COMMAND]},
         "experimental":{
             "vesperLens":{"version":1,"poisonedRecovery":"VESPER_POISONED_RECOVERY",
                 "completion":"obligation_ranked_members",
@@ -1696,6 +1701,24 @@ mod tests {
                 .unwrap(),
         )
     }
+    #[test]
+    fn benchmarks_do_not_overlap_or_publish_after_an_edit() {
+        let mut session = running(false);
+        let uri = "untitled:bench";
+        open(&mut session, uri, "fn main() -> i64 { 42 }");
+        let params = json!({"command":benchmark::COMMAND,
+            "arguments":[{"uri":uri,"version":1,"function":"main"}]});
+        let cancelled = session.prepare_benchmark(&params).unwrap();
+        assert!(session.prepare_benchmark(&params).is_err());
+        drop(cancelled);
+        let job = session.prepare_benchmark(&params).unwrap();
+        change(&mut session, uri, 2, "fn main() -> i64 { 43 }");
+        let error = session
+            .finish_benchmark(job, Err("unavailable".into()))
+            .unwrap_err();
+        assert_eq!(error.code, CONTENT_MODIFIED);
+        assert!(session.benchmark.is_none());
+    }
     fn query() -> Value {
         json!({"parameters":[],"result":{"Named":["u64",[]]},"result_max_mode":"Copy",
             "effect_ceiling":{"instances":[],"tail":null}})
@@ -1809,7 +1832,7 @@ mod tests {
         // Lens providers are advertised; proof commands are server-named only.
         assert_eq!(
             result["capabilities"]["executeCommandProvider"]["commands"],
-            json!(["vesper.proofAudit"])
+            json!(["vesper.proofAudit", "vesper.runBenchmark"])
         );
         assert_eq!(
             result["capabilities"]["completionProvider"]["triggerCharacters"],

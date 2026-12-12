@@ -132,6 +132,8 @@ pub copy enum Refusal {
     RfUnknownCommand,
     RfOneArgument,
     RfUnknownArgument,
+    RfBenchmarkArgument,
+    RfBenchmarkArity,
     RfFunctionTooLong,
     RfObligation,
     RfNotOpen,
@@ -190,6 +192,8 @@ fn message_of(r: Refusal) -> Str {
         Refusal::RfUnknownCommand => "unknown command",
         Refusal::RfOneArgument => "vesper.proofAudit takes one argument object",
         Refusal::RfUnknownArgument => "unknown vesper.proofAudit argument",
+        Refusal::RfBenchmarkArgument => "unknown vesper.runBenchmark argument",
+        Refusal::RfBenchmarkArity => "vesper.runBenchmark takes one argument object",
         Refusal::RfFunctionTooLong => "function name is too long",
         Refusal::RfObligation => "obligation must be \"extraction\" or \"semantic\"",
         Refusal::RfNotOpen => "document URI is not open",
@@ -638,6 +642,12 @@ fn refuse(r: Refusal) -> Proof {
     Proof { refusal: r, uri: NO_TOKEN, function: NO_TOKEN, semantic: false }
 }
 
+pub const BENCH_COMMAND: Str = "vesper.runBenchmark";
+
+pub fn is_benchmark(in doc: Doc, in body: Slice[u8], params: u64) -> bool {
+    equals(in doc, in body, field(in doc, in body, params, "command"), BENCH_COMMAND)
+}
+
 fn proof_command_shape(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u64) -> Proof {
     let r = validate_params(in doc, in body, inout w, params);
     if refused(r) {
@@ -651,7 +661,8 @@ fn proof_command_shape(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u
     if refused(r) {
         return refuse(r);
     }
-    if !equals(in doc, in body, command, "vesper.proofAudit") {
+    let benchmark = is_benchmark(in doc, in body, params);
+    if !benchmark && !equals(in doc, in body, command, "vesper.proofAudit") {
         return refuse(Refusal::RfUnknownCommand);
     }
     let arguments = field(in doc, in body, params, "arguments");
@@ -659,6 +670,9 @@ fn proof_command_shape(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u
         return refuse(Refusal::RfMissingArguments);
     }
     if !kind_is(in doc, arguments, Kind::Array) || children(in doc, arguments, false) != 1 {
+        if benchmark {
+            return refuse(Refusal::RfBenchmarkArity);
+        }
         return refuse(Refusal::RfOneArgument);
     }
     let argument = wrapping_add(arguments, 1);
@@ -670,6 +684,11 @@ fn proof_command_shape(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u
     loop {
         if k >= end {
             break;
+        }
+        if benchmark
+            && (!is_argument(in doc, in body, k) || equals(in doc, in body, k, "obligation"))
+        {
+            return refuse(Refusal::RfBenchmarkArgument);
         }
         if !is_argument(in doc, in body, k) {
             return refuse(Refusal::RfUnknownArgument);
@@ -688,6 +707,9 @@ fn proof_command_shape(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u
     }
     if token(in doc, function).decoded_len > MAX_FUNCTION_NAME_BYTES {
         return refuse(Refusal::RfFunctionTooLong);
+    }
+    if benchmark && field(in doc, in body, argument, "version") == NO_TOKEN {
+        return refuse(Refusal::RfMissingVersion);
     }
     let mut semantic = false;
     let obligation = field(in doc, in body, argument, "obligation");
@@ -919,7 +941,7 @@ fn put_initialize_result(inout o: ChunkSeq[u8], n: Negotiated, in version: Slice
     }
     put(
         inout o,
-        in ",\"codeLensProvider\":{\"resolveProvider\":false},\"completionProvider\":{\"resolveProvider\":false,\"triggerCharacters\":[\".\"]},\"definitionProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"executeCommandProvider\":{\"commands\":[\"vesper.proofAudit\"]},\"experimental\":{\"vesperLens\":{\"asyncCancellation\":\"all_requests\",\"backgroundProofs\":"
+        in ",\"codeLensProvider\":{\"resolveProvider\":false},\"completionProvider\":{\"resolveProvider\":false,\"triggerCharacters\":[\".\"]},\"definitionProvider\":true,\"documentFormattingProvider\":true,\"documentSymbolProvider\":true,\"executeCommandProvider\":{\"commands\":[\"vesper.proofAudit\",\"vesper.runBenchmark\"]},\"experimental\":{\"vesperLens\":{\"asyncCancellation\":\"all_requests\",\"backgroundProofs\":"
     );
     if n.background {
         put(inout o, in "{\"debounceMs\":");

@@ -194,6 +194,54 @@ measured epochs, or up to 32 aggregate randomized-layout samples; it excludes
 deterministic mode. All-zero differences report unavailable. The report does
 not add a gate and explicitly states the conditional-sign assumption.
 
+With `--json`, `signed_rank.twice_w_positive` is twice the sum of positive
+midranks. The two-sided probability is an exact fraction. Its numerator
+and denominator are decimal strings, with one outcome per sign assignment
+in the denominator (2 raised to the number of nonzero pairs). For example,
+six positive differences give `2/64`. The report identifies the sample
+source and unit, counts ties and discarded zeros, and omits the probability
+when every difference is zero. `--max-regression-bp` still uses the paired
+median interval.
+
+## Running a benchmark in Lens
+
+Select **Run benchmark** above a checked, parameterless function in a
+pure scalar module. Lens passes the open text and entry name to
+`vesper bench` in a private directory. The document URI never becomes a
+filesystem path. The compiler checks the finite kernel restrictions before
+running it. Listing lenses does no measurement.
+
+`vesper.runBenchmark` takes one object containing `uri`, `version` and
+`function`. It runs six paired epochs with a separately compiled copy of
+the same source as the control and a 20-second process timeout. The result
+is the JSON report including signed-rank evidence, or an unavailable
+status and reason. The latest measured function shows candidate total
+nanoseconds divided by total operations, rounded up. Clients supporting
+`workspace/codeLens/refresh` receive a refresh request. Editing the source
+invalidates the timing.
+
+Lens uses its own executable by default. For the Stage 2 CLI, which still
+lacks `tool-facts bench` (#6650), set `VESPER_LENS_COMPILER` in the server
+environment to the absolute path of a trusted, bench-capable `vesper`
+installed with `vesper-bench`.
+
+## Verifying hardware measurements
+
+`aspect acceptance check-benchmarks --binary /absolute/path/to/vesper`
+checks the exact probabilities independently and exercises the time,
+cycles and instructions metrics with hardware observation enabled. Each
+successful run must have positive cycles and instructions, equal positive
+enabled and running times, and pairs that sum the actual ABBA windows.
+On restricted hosts the check accepts a structured reason for every
+unavailable request. Mixed success and unavailability fail the check.
+
+The Linux canonical protocol job also runs the provider probe. If it can
+read counters, all three CLI runs must provide measurements. Set the
+GitHub Actions variable or local environment variable `VESPER_REQUIRE_PMU=1`
+to require hardware coverage even when the probe cannot open counters.
+The canonical job uses the Rust compiler for the benchmark service while
+the Stage 2 implementation is pending.
+
 ## Tied paired signed-rank confidence sets
 
 `signed_rank_confidence_set` inverts the exact two-sided 5% Wilcoxon

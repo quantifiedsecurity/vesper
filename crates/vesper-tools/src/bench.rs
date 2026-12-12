@@ -11,9 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use vesper_bench::{
-    Analysis, Arm, BenchCase, BodyStatus, ClockStatus, Decision, Invocation, ObservedRunError,
-    ObservedWindow, PairedSample, RunConfig, RunError, RunReport, WindowCompletion, WindowObserver,
-    analyze_pairs, run_abba, run_abba_observed, signed_rank_exact_paired_samples,
+    Analysis, Arm, BenchCase, BodyStatus, ClockStatus, Decision, Invocation, MAX_SIGNED_RANK_PAIRS,
+    ObservedRunError, ObservedWindow, PairedSample, RunConfig, RunError, RunReport,
+    WindowCompletion, WindowObserver, analyze_pairs, run_abba, run_abba_observed,
+    signed_rank_exact_paired_samples,
 };
 
 use vesper_bench::layout::{
@@ -60,7 +61,8 @@ The default baseline is a separately compiled copy of FILE.
   --metric time|cycles|instructions
                            Selected metric (default: time); counters imply --pmu
   --max-regression-bp N     Gate the SELECTED metric with the paired-median 95% CI
-  --signed-rank            Report exact paired signed-rank evidence (no gate)
+  --signed-rank            Exact fractional paired differences, up to 32 pairs
+                           (measured epochs or layouts, no gate)
   --randomize-layout N     Stabilizer-style: run N (6..32) child processes, each
                            with its own heap offset, stack padding and
                            environment size, and report whether the A/B
@@ -358,8 +360,13 @@ fn options(args: Vec<String>) -> Result<Option<Options>, String> {
     {
         return Err("bench samples/warmup/iterations exceed the documented limits".into());
     }
-    if signed_rank && (layouts.is_none() || layout_run.is_some()) && config.epochs > 32 {
-        return Err("--signed-rank supports at most 32 measured epochs".into());
+    if signed_rank
+        && (layouts.is_none() || layout_run.is_some())
+        && config.epochs > MAX_SIGNED_RANK_PAIRS
+    {
+        return Err(format!(
+            "--signed-rank supports at most {MAX_SIGNED_RANK_PAIRS} measured epochs"
+        ));
     }
     let calls = config
         .epochs
@@ -1197,48 +1204,78 @@ struct Outcome {
     gate_failure: Option<String>,
 }
 
-fn signed_rank_report(samples: &[PairedSample], metric: Metric, source: &str) -> (Json, String) {
+enum RankSource {
+    Epochs,
+    Layouts,
+}
+
+fn signed_rank_report(
+    samples: &[PairedSample],
+    metric: Metric,
+    source: RankSource,
+) -> (Json, String) {
+    let source = match source {
+        RankSource::Epochs => "measured epochs",
+        RankSource::Layouts => "randomized layouts",
+    };
     let assumption = "independent, equiprobable signs conditional on nonzero magnitudes and zero pattern; ABBA does not establish this assumption";
-    match signed_rank_exact_paired_samples(samples) {
+    let unit = metric.unit();
+    let scope = format!("{source}, candidate minus baseline in {unit} per operation");
+    let (mut data, text) = match signed_rank_exact_paired_samples(samples) {
         Ok(rank) => {
             let data = json!({
                 "status": "available",
-                "method": "exact two-sided paired signed-rank sign randomization; doubled smaller inclusive tail",
-                "difference": "candidate minus baseline per operation, compared exactly as rational values",
-                "source": source,
-                "unit": metric.unit(),
                 "nonzero_pairs": rank.nonzero_pairs,
                 "discarded_zero_pairs": rank.discarded_zero_pairs,
                 "tied_magnitude_groups": rank.tied_magnitude_groups,
                 "twice_w_positive": rank.twice_w_positive,
                 "probability": {"numerator": rank.numerator.to_string(), "denominator": rank.denominator.to_string()},
-                "assumption": assumption,
-                "gate": "none",
             });
             let text = format!(
-                "paired signed-rank probability: {}/{} ({} nonzero pairs, {} zero pairs discarded, {} tied groups); no gate\nassumption: {assumption}\n",
+                "paired signed-rank probability: {}/{} ({scope}, {} nonzero pairs, {} zero pairs discarded, {} tied groups, 2W+ = {}); no gate\nassumption: {assumption}\n",
                 rank.numerator,
                 rank.denominator,
                 rank.nonzero_pairs,
                 rank.discarded_zero_pairs,
                 rank.tied_magnitude_groups,
+                rank.twice_w_positive,
             );
             (data, text)
         }
         Err(error) => {
+            let all_zero = error == vesper_bench::SignedRankError::NoNonzeroDifferences;
+            let counts = if all_zero {
+                format!(
+                    ", 0 nonzero pairs, {} zero {} discarded, 0 tied groups",
+                    samples.len(),
+                    if samples.len() == 1 { "pair" } else { "pairs" }
+                )
+            } else {
+                String::new()
+            };
             let data = json!({
                 "status": "unavailable", "reason": format!("{error:?}"),
-                "discarded_zero_pairs": (error == vesper_bench::SignedRankError::NoNonzeroDifferences).then_some(samples.len()),
-                "source": source, "unit": metric.unit(), "assumption": assumption, "gate": "none",
+                "discarded_zero_pairs": all_zero.then_some(samples.len()),
+                "nonzero_pairs": all_zero.then_some(0), "tied_magnitude_groups": all_zero.then_some(0),
             });
             (
                 data,
                 format!(
-                    "paired signed-rank evidence unavailable: {error}; no gate\nassumption: {assumption}\n"
+                    "paired signed-rank evidence unavailable: {error} ({scope}{counts}); no gate\nassumption: {assumption}\n"
                 ),
             )
         }
-    }
+    };
+    data["source"] = json!(source);
+    data["unit"] = json!(unit);
+    data["method"] = json!(
+        "exact two-sided paired signed-rank sign randomization; doubled smaller inclusive tail"
+    );
+    data["difference"] =
+        json!("candidate minus baseline per operation, compared exactly as rational values");
+    data["assumption"] = json!(assumption);
+    data["gate"] = json!("none");
+    (data, text)
 }
 /// The core cycles/instructions provider `--pmu-provider` selected.
 enum CoreCounters {
@@ -1651,7 +1688,7 @@ fn randomize_layouts(
         gate_failure,
     };
     if options.signed_rank {
-        let (data, text) = signed_rank_report(&samples, options.metric, "randomized layouts");
+        let (data, text) = signed_rank_report(&samples, options.metric, RankSource::Layouts);
         outcome.data["signed_rank"] = data;
         outcome.text.push_str(&text);
     }
@@ -1867,7 +1904,7 @@ fn measure(options: Options) -> Result<Option<Outcome>, String> {
     });
     let signed_rank = options
         .signed_rank
-        .then(|| signed_rank_report(selected, options.metric, "measured epochs"));
+        .then(|| signed_rank_report(selected, options.metric, RankSource::Epochs));
     let text = if let Some(pmu) = pmu {
         data["clock"] = json!({"provider":report.provider().as_str(),"unit":report.unit().as_str(),"elapsed_run_ns":report.elapsed_run_nanos().to_string(),
             "pairs":report.pairs().iter().copied().map(|p|pair_json(p,Metric::Time)).collect::<Vec<_>>()});
@@ -2197,7 +2234,7 @@ mod metronome_tests {
             PairedSample::new(100, 99, 3).unwrap(),
             PairedSample::new(100, 100, 7).unwrap(),
         ];
-        let (report, text) = signed_rank_report(&samples, Metric::Cycles, "measured epochs");
+        let (report, text) = signed_rank_report(&samples, Metric::Cycles, RankSource::Epochs);
         assert_eq!(report["status"], "available");
         assert_eq!(report["unit"], "cycles");
         assert_eq!(report["source"], "measured epochs");
@@ -2208,15 +2245,23 @@ mod metronome_tests {
         assert_eq!(report["twice_w_positive"], 5);
         assert_eq!(report["probability"]["numerator"], "8");
         assert_eq!(report["probability"]["denominator"], "8");
+        assert!(text.contains("measured epochs, candidate minus baseline in cycles per operation"));
+        assert!(text.contains("2W+ = 5"));
         assert!(text.contains("ABBA does not establish"));
         let (unavailable, text) = signed_rank_report(
             &[PairedSample::new(1, 1, 1).unwrap()],
             Metric::Time,
-            "measured epochs",
+            RankSource::Epochs,
         );
         assert_eq!(unavailable["status"], "unavailable");
         assert_eq!(unavailable["reason"], "NoNonzeroDifferences");
         assert_eq!(unavailable["discarded_zero_pairs"], 1);
+        assert_eq!(unavailable["nonzero_pairs"], 0);
+        assert_eq!(unavailable["tied_magnitude_groups"], 0);
+        assert!(unavailable.get("probability").is_none());
+        assert_eq!(unavailable["method"], report["method"]);
+        assert_eq!(unavailable["difference"], report["difference"]);
+        assert!(text.contains("1 zero pair discarded"));
         assert_eq!(unavailable["gate"], "none");
         assert!(text.contains("ABBA does not establish"));
     }

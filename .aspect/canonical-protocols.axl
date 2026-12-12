@@ -2,7 +2,7 @@
 
 load("@std//hash.axl", "sha256")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
-load("./lib/bazel_exec.axl", "executable", "run_target", "VESPER")
+load("./lib/bazel_exec.axl", "BENCH_COMPILER", "executable", "run_target", "VESPER")
 load("./lib/process.axl", "capture", "command", "exit_code", "root_path", "scratch_dir")
 load("./lib/source-macro-fixtures.axl", "digest", "equal", "require")
 load("./lib/strict-json.axl", "decode_list", "decode_object")
@@ -14,12 +14,20 @@ PROTO_INPUT_BLAKE3 = "d1a1ec12a16f4c9020a0e8e9500e8ed4aafce737dcb56baa3f805e0b96
 PROTO_SCHEMA_BLAKE3 = "187b1a3ce443d2d3fef0525c3708fcf54e16e9b63ba43a84ce6b5b7c9b7d3b7b"
 PMU_PROVIDER = "linux.perf_event_open.group_read"
 CLOCK_PROVIDER = "std::time::Instant"
-UNAVAILABLE_REASONS = [
-    "UnsupportedPlatform", "PermissionDenied", "OsError", "InvalidRead",
-    "InvalidMetadata", "WrongProcessOrThread", "InvalidState",
-    "ForeignOrStaleToken", "Exhausted", "CounterRegression",
-    "NotFullyScheduled", "NoEvents",
-]
+UNAVAILABLE_REASONS = ["UnsupportedPlatform", "PermissionDenied", "OsError", "NoHardwarePmu",
+                       "NotFullyScheduled", "NoEvents"]
+_PROBE_UNAVAILABLE = 2
+_REQUIRE_PMU = "VESPER_REQUIRE_PMU"
+_EPOCHS = 6
+_OPERATIONS = 8
+_ABBA = ["baseline", "candidate", "candidate", "baseline"]
+_WINDOWS = len(_ABBA)
+_ARM_OPERATIONS = _OPERATIONS * len([arm for arm in _ABBA if arm == "candidate"])
+_MAX_COUNTER = (1 << 64) - 1
+_COUNTER_FIELDS = ["cycles", "instructions", "enabled_ns", "running_ns"]
+_RANK_SOURCE = "measured epochs"
+_LAYOUT_SOURCE = "randomized layouts"
+_NO_DIFFERENCES = "NoNonzeroDifferences"
 _EXAMPLES = ["//crates/vesper-grammar:example/" + name for name in ["protobuf", "der", "ipc"]]
 _PROBE = "//crates/vesper-bench-pmu:example/probe"
 _USAGE = "Pass -- --binary <vesper> --root <repository> --work <empty directory outside the repository>."
@@ -243,7 +251,7 @@ def _check_policy(run, originals):
                 and run.read(invalid) == bytes(bad), "invalid policy changed owned source/config")
 
 
-def _check_pairs(pairs, unit, count = 6):
+def _check_pairs(pairs, unit, count = _EPOCHS):
     require(type(pairs) == "list" and len(pairs) == count, "wrong %s pair count" % unit)
     for pair in pairs:
         require(sorted(pair.keys()) == ["baseline_total_" + unit, "candidate_total_" + unit,
@@ -251,19 +259,103 @@ def _check_pairs(pairs, unit, count = 6):
                 "%s pair contains mislabeled or extra measurement fields" % unit)
         _decimal(pair["baseline_total_%s" % unit], "baseline %s" % unit, positive = True)
         _decimal(pair["candidate_total_%s" % unit], "candidate %s" % unit, positive = True)
-        require(pair["operations_per_arm"] == 16, "pair did not represent both ABBA windows")
+        require(pair["operations_per_arm"] == _ARM_OPERATIONS, "pair did not represent both ABBA windows")
         require(_digits(pair["regression_basis_points"]["floor"], signed = True)
                 and _digits(pair["regression_basis_points"]["ceil"], signed = True),
                 "ratio bounds lost their exact string representation")
 
 
-def _check_pmu(run, platform):
+def _expected_rank(differences):
+    # Independent of the library's subset-sum implementation. Six observations
+    # make exhaustive sign enumeration small, even for counter measurements.
+    require(len(differences) <= _EPOCHS, "Too many pairs for exhaustive enumeration")
+    kept = [(d, ops) for d, ops in differences if d != 0]
+    ranks = []
+    tied = {}
+    observed = 0
+    for d, ops in kept:
+        less, same = 0, 0
+        for other, divisor in kept:
+            lhs, rhs = max(other, -other) * ops, max(d, -d) * divisor
+            if lhs < rhs:
+                less += 1
+            if lhs == rhs:
+                same += 1
+        twice_rank = 2 * less + same + 1
+        ranks.append(twice_rank)
+        if same > 1:
+            tied[twice_rank] = True
+        if d > 0:
+            observed += twice_rank
+    counts = {
+        "nonzero_pairs": len(kept),
+        "discarded_zero_pairs": len(differences) - len(kept),
+        "tied_magnitude_groups": len(tied),
+    }
+    if not kept:
+        return dict(counts, status = "unavailable", reason = _NO_DIFFERENCES)
+    denominator = 1 << len(kept)
+    lower, upper = 0, 0
+    for signs in range(denominator):
+        positive = 0
+        for index, rank in enumerate(ranks):
+            if signs & (1 << index):
+                positive += rank
+        if positive <= observed:
+            lower += 1
+        if positive >= observed:
+            upper += 1
+    numerator = min(denominator, 2 * min(lower, upper))
+    return dict(counts, status = "available", twice_w_positive = observed,
+                probability = {"numerator": str(numerator), "denominator": str(denominator)})
+
+def _check_rank(data, pairs, unit, source):
+    differences = []
+    for pair in pairs:
+        a = _decimal(pair["baseline_total_" + unit], "baseline", positive = True)
+        b = _decimal(pair["candidate_total_" + unit], "candidate", positive = True)
+        ops = pair["operations_per_arm"]
+        require(type(ops) == "int" and ops > 0, "Invalid per-arm operation count")
+        differences.append((b - a, ops))
+    equal(len(pairs), _EPOCHS, "Signed-rank sample count")
+    rank = data["signed_rank"]
+    expected = _expected_rank(differences)
+    for key, value in expected.items():
+        equal(rank[key], value, "Signed-rank " + key)
+    if "probability" not in expected:
+        require("probability" not in rank, "All-zero differences supplied a probability")
+    require(rank["source"] == source and rank["unit"] == data["unit"] and rank["gate"] == "none"
+            and "conditional" in rank["assumption"] and data["analysis"]["gate_decision"] == None,
+            "Signed-rank provenance, assumptions or non-gating scope lost")
+
+def _readable_window(window):
+    for field in _COUNTER_FIELDS:
+        value = window.get(field)
+        if not _digits(value) or int(value) <= 0 or int(value) > _MAX_COUNTER:
+            return False
+    return int(window["enabled_ns"]) == int(window["running_ns"])
+
+def _coverage_ok(required, measured, unavailable):
+    # Availability must be consistent across all selected metrics. Once the
+    # provider probe succeeds the CLI must also produce actual measurements.
+    if measured:
+        return not unavailable
+    return not required and bool(unavailable)
+
+def _check_pmu(run, platform, required):
     source = run.file("finite-pmu.ves", "fn helper()->u64{42}\nfn main()->u64{helper()}\n")
     before = run.read(source)
+    # Exercise fractional evidence even on hosts that deny perf_event_open.
+    args = ["bench", source, "--samples", _EPOCHS, "--warmup", 0, "--iterations", _OPERATIONS, "--signed-rank"]
+    clock, _ = run.report(*args)
+    _check_rank(clock, clock["pairs"], "ns", _RANK_SOURCE)
+    layouts, _ = run.report(*(args + ["--randomize-layout", _EPOCHS]))
+    _check_rank(layouts, [row["sample"] for row in layouts["layout"]["runs"]], "ns", _LAYOUT_SOURCE)
+    measured = []
+    unavailable = []
     for flags, metric in ((["--pmu"], "time"), (["--metric", "cycles"], "cycles"),
                           (["--pmu", "--metric", "instructions"], "instructions")):
-        data, code = run.report(success = None, *(["bench", source, "--samples", 6, "--warmup", 0,
-                                   "--iterations", 8] + flags))
+        data, code = run.report(success = None, *(args + flags))
         require(run.read(source) == before, "PMU benchmark rewrote source")
         require(data["schema"] == "vesper.bench/1" and data["metric"] == metric,
                 "requested metric was not preserved")
@@ -285,12 +377,13 @@ def _check_pmu(run, platform):
                         "observer cleanup loss was mislabeled as mere unavailability")
             if platform != "linux":
                 require(failure["reason"] == "UnsupportedPlatform", "non-Linux PMU did not stay unavailable")
-            require(all([k not in data for k in ["pairs", "analysis", "clock", "body_calls"]])
+            require(all([k not in data for k in ["pairs", "analysis", "clock", "body_calls", "signed_rank"]])
                     and all([k not in pmu for k in ["windows", "cycles_pairs", "instructions_pairs"]]),
                     "unavailable PMU exposed samples/counters or a wall-clock fallback")
             require(data["unit"] == {"time": "nanoseconds", "cycles": "cycles",
                                      "instructions": "instructions"}[metric],
                     "unavailable report silently switched units")
+            unavailable.append("%s: %s at %s (errno %s)" % (metric, failure["reason"], failure["operation"], failure["errno"]))
             continue
         require(code == 0 and data["status"] == "measured" and pmu["status"] == "measured",
                 "unexpected PMU/run failure: %s" % data)
@@ -298,14 +391,17 @@ def _check_pmu(run, platform):
         require(data["provider"] == (CLOCK_PROVIDER if metric == "time" else PMU_PROVIDER)
                 and data["unit"] == ("nanoseconds" if metric == "time" else metric),
                 "selected metric provider/unit do not match measured evidence")
-        require(data["body_calls"] == 192 and data["config"] == {
-            "epochs": 6, "warmup_epochs": 0, "operations_per_window": 8}, "wrong actual callback count")
+        require(data["body_calls"] == _EPOCHS * _WINDOWS * _OPERATIONS and data["config"] == {
+            "epochs": _EPOCHS, "warmup_epochs": 0, "operations_per_window": _OPERATIONS}, "wrong actual callback count")
         for arm in ("candidate", "baseline"):
             jit = data[arm]["jit"]
             require(jit["modules"] == 1 and jit["compilations"] == 1
-                    and jit["entries"] == 1 and jit["defined_functions"] == 2 and jit["runs"] == 96,
-                    "PMU kernel was not prepared once and actually invoked 96 times per arm")
+                    and jit["entries"] == 1 and jit["defined_functions"] == 2 and jit["runs"] == _EPOCHS * _ARM_OPERATIONS,
+                    "PMU kernel was not prepared once and invoked for every operation")
         _check_pairs(data["pairs"], unit)
+        _check_rank(data, data["pairs"], unit, _RANK_SOURCE)
+        equal(data["evidence"]["hardware_pmu"], "available", "Measured PMU evidence")
+        measured.append(metric)
         analysis = data["analysis"]
         require(analysis["gate_decision"] == None and analysis["threshold_bp"] == None
                 and analysis["interval"] != None, "measurement-only run incorrectly applied a speed gate")
@@ -329,28 +425,25 @@ def _check_pmu(run, platform):
         require(data["pairs"] == (clock["pairs"] if metric == "time" else pmu["%s_pairs" % metric]),
                 "top-level pairs did not select the requested provider evidence")
         windows = pmu["windows"]
-        require(len(windows) == 24 and type(pmu["scope"]) == "string" and bool(pmu["scope"]),
+        require(len(windows) == _EPOCHS * _WINDOWS and type(pmu["scope"]) == "string" and bool(pmu["scope"]),
                 "observed windows/measurement boundary scope missing")
         for index, window in enumerate(windows):
             invocation, completion = window["invocation"], window["completion"]
-            require(invocation["arm"] == ("baseline" if index % 4 in (0, 3) else "candidate")
-                    and invocation["epoch"] == index // 4 and invocation["window"] == index % 4
+            require(invocation["arm"] == _ABBA[index % _WINDOWS]
+                    and invocation["epoch"] == index // _WINDOWS and invocation["window"] == index % _WINDOWS
                     and invocation["warmup"] == False and invocation["operation"] == 0,
                     "PMU windows were not actual A/B/B/A order")
             require(completion["invocation"] == invocation
-                    and completion["planned_operations"] == 8 and completion["attempted_operations"] == 8
-                    and completion["successful_operations"] == 8 and completion["body"] == "Completed"
+                    and completion["planned_operations"] == _OPERATIONS and completion["attempted_operations"] == _OPERATIONS
+                    and completion["successful_operations"] == _OPERATIONS and completion["body"] == "Completed"
                     and completion["clock"]["status"] == "measured", "observer callback invariants differ")
             _decimal(completion["clock"]["elapsed_ns"], "observed elapsed", positive = True)
-            _decimal(window["cycles"], "cycles", positive = True)
-            _decimal(window["instructions"], "instructions", positive = True)
-            require(_decimal(window["enabled_ns"], "enabled", positive = True)
-                    == _decimal(window["running_ns"], "running", positive = True),
-                    "multiplexed/unscheduled counters were accepted")
+            require(_readable_window(window),
+                    "%s window %d must have positive, fully scheduled hardware counters" % (metric, index))
         # Independently check each paired total against its actual two observed
         # windows; a relabeled or synthetic selected pair must not pass.
-        for epoch in range(6):
-            group = windows[epoch * 4:epoch * 4 + 4]
+        for epoch in range(_EPOCHS):
+            group = windows[epoch * _WINDOWS:(epoch + 1) * _WINDOWS]
             for counter in ("ns", "cycles", "instructions"):
                 totals = [int(w["completion"]["clock"]["elapsed_ns"] if counter == "ns"
                               else w[counter]) for w in group]
@@ -358,8 +451,11 @@ def _check_pmu(run, platform):
                 require(int(pair["baseline_total_%s" % counter]) == totals[0] + totals[3]
                         and int(pair["candidate_total_%s" % counter]) == totals[1] + totals[2],
                         "paired evidence does not aggregate actual ABBA windows")
+    require(_coverage_ok(required, measured, unavailable),
+            "Readable PMU counters required for every metric. " + ", ".join(unavailable))
+    return "unavailable: " + ", ".join(unavailable) if unavailable else "positive, fully scheduled cycles and instructions verified for " + ", ".join(measured)
 
-def _check_fixtures(ctx, root, work, binary):
+def _check_fixtures(ctx, root, work, binary, bench_compiler = None, required = False):
     require(ctx.std.fs.exists(binary) and ctx.std.fs.metadata(binary).is_file, "Missing executable: " + binary)
     require(work != root and not work.startswith(root.rstrip("/") + "/") and not ctx.std.fs.read_dir(work),
             "Work must be an empty disposable directory outside the repository")
@@ -383,9 +479,9 @@ def _check_fixtures(ctx, root, work, binary):
     ctx.defer(verify_tracked)
     _check_protocols(run, originals)
     _check_policy(run, originals)
-    _check_pmu(run, ctx.std.env.os())
+    receipt = _check_pmu(_runner(ctx, root, work, bench_compiler or binary), ctx.std.env.os(), required)
     verify_tracked()
-    ctx.std.io.stdout.write("PMU CLI acceptance: selected metric and provider verified; unavailable stays nonzero without samples, or actual positive counters retain separate clock evidence\n")
+    ctx.std.io.stdout.write("Exact paired signed-rank evidence verified. PMU " + receipt + "\n")
     ctx.std.io.stdout.write("Canonical protocol acceptance: protobuf 42/hash/roundtrip, strict DER/typed SET OF, real Arrow V4/V5, explicit lint deny/fix/run 42 and PMU evidence scope passed\n")
 
 def _check(ctx):
@@ -412,13 +508,13 @@ def _check(ctx):
     if pending or not all([options.get(flag) for flag in ["--binary", "--root", "--work"]]):
         ctx.std.process.exit(2, _USAGE)
     root, work, binary = [capture(ctx, "realpath", [root_path(cwd, options[flag])], cwd).rstrip("\r\n") for flag in ["--root", "--work", "--binary"]]
-    _check_fixtures(ctx, root, work, binary)
+    _check_fixtures(ctx, root, work, binary, required = _pmu_required(ctx))
     return 0
 
 def _probe_status(status):
     if status == 0:
         return "PMU probe completed with actual checked positive counters; no speed threshold applied."
-    if status == 2:
+    if status == _PROBE_UNAVAILABLE:
         return "PMU probe reported unavailable (exit 2); no hardware-success or zero-count claim."
     return None
 
@@ -427,16 +523,39 @@ def _suite(ctx):
     binary = executable(ctx, root, VESPER)
     if ctx.std.fs.exists(binary + ".exe") and ctx.std.fs.metadata(binary + ".exe").is_file:
         binary += ".exe"
-    _check_fixtures(ctx, root, scratch_dir(ctx, "vesper-canonical-protocols-"), binary)
-    for example in _EXAMPLES:
-        run_target(ctx, root, example)
     probe = executable(ctx, root, _PROBE)
     status = exit_code(command(ctx, probe, [], root).status())
     message = _probe_status(status)
     if message == None:
         ctx.std.process.exit(status, "PMU probe failed unexpectedly (exit %d)." % status)
     ctx.std.io.stdout.write(message + "\n")
+    required = _pmu_required(ctx)
+    require(not required or status == 0, "This CI host requires readable PMU counters, but the hardware probe failed")
+    _check_fixtures(ctx, root, scratch_dir(ctx, "vesper-canonical-protocols-"), binary,
+                    executable(ctx, root, BENCH_COMPILER), required or status == 0)
+    for example in _EXAMPLES:
+        run_target(ctx, root, example)
     return 0
+
+def _pmu_required(ctx):
+    value = ctx.std.env.var(_REQUIRE_PMU) or ""
+    require(value in ["", "0", "1"], _REQUIRE_PMU + " must be 0 or 1")
+    return value == "1"
+
+def _benchmarks(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    require(bool(ctx.args.binary), "Pass --binary with the path to a bench-capable vesper compiler")
+    work = scratch_dir(ctx, "vesper-bench-evidence-")
+    binary = root_path(root, ctx.args.binary)
+    receipt = _check_pmu(_runner(ctx, root, work, binary), ctx.std.env.os(), _pmu_required(ctx))
+    ctx.std.io.stdout.write("Exact paired signed-rank evidence verified. PMU " + receipt + "\n")
+    return 0
+
+check_benchmarks = task(
+    kind = "check-benchmarks", group = ["acceptance"],
+    summary = "Verify exact paired evidence and hardware counts with a bench-capable compiler",
+    implementation = _benchmarks, args = {"binary": args.string(description = "Path to vesper")},
+)
 
 check_canonical_protocols = task(
     kind = "check-canonical-protocols", group = ["acceptance"],
@@ -451,6 +570,24 @@ test_canonical_protocols = task(
 )
 
 def _test(ctx):
+    window = {"cycles": "12", "instructions": "25", "enabled_ns": "4", "running_ns": "4"}
+    require(_readable_window(window), "Positive counters were refused")
+    for field in _COUNTER_FIELDS:
+        for invalid in [None, 1, "", "-1", "0", "1.5", str(_MAX_COUNTER + 1)]:
+            bad = dict(window)
+            bad[field] = invalid
+            require(not _readable_window(bad), "Invalid %s accepted" % field)
+    require(not _readable_window(dict(window, running_ns = "3")), "Multiplexed counters were accepted")
+    require(_coverage_ok(True, ["cycles"], []), "Positive coverage missing")
+    require(_coverage_ok(False, [], ["denied"]), "Restricted host incorrectly rejected")
+    require(not _coverage_ok(True, [], ["denied"]), "Required counters were skipped")
+    require(not _coverage_ok(False, ["cycles"], ["denied"]), "Partial coverage accepted")
+    fractional = _expected_rank([(1, 2), (-2, 4), (-1, 3), (0, 7)])
+    equal(fractional["twice_w_positive"], 5, "Equivalent fractional magnitudes must tie")
+    equal(fractional["tied_magnitude_groups"], 1, "Fractional tie groups")
+    equal(fractional["probability"], {"numerator": "8", "denominator": "8"}, "Tied probability")
+    equal(_expected_rank([(1, 2)] * _EPOCHS)["probability"], {"numerator": "2", "denominator": "64"}, "One-sided signs")
+    equal(_expected_rank([(0, 3)])["reason"], _NO_DIFFERENCES, "All-zero evidence")
     equal(_hex("00a0ff"), bytes([0, 160, 255]), "Fixture bytes")
     equal(_sha256(bytes("abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "Fixture checksum")
     for invalid in [None, 0, "", "-", "+1", "1.0", "1\n", "١"]:

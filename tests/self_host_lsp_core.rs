@@ -4499,6 +4499,83 @@ fn srv_initialize(capabilities: Value) -> Vec<u8> {
     srv_request(json!(1), "initialize", json!({"capabilities":capabilities}))
 }
 
+/// Run with the compiler and its sibling vesper-bench installed together.
+/// The native loop must authorize the snapshot before the runner sees it.
+#[test]
+#[ignore = "requires VESPER_LENS_COMPILER pointing at a bench-capable vesper"]
+fn native_benchmark_lens_runs_checked_snapshot() {
+    // As in check_harness, allow for deep checks of the assembled package.
+    const CHECK_STACK_BYTES: usize = 256 << 20;
+    std::thread::Builder::new()
+        .stack_size(CHECK_STACK_BYTES)
+        .spawn(check_native_benchmark)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_native_benchmark() {
+    const COMMAND: &str = "vesper.runBenchmark";
+    let compiler = std::env::var_os("VESPER_LENS_COMPILER").unwrap();
+    assert!(std::path::Path::new(&compiler).is_absolute());
+    let uri = "untitled:kernel.ves";
+    let source = "fn kernel()->u64{42}";
+    let lenses = json!({"textDocument":{"uri":uri}});
+    let params =
+        json!({"command":COMMAND,"arguments":[{"uri":uri,"version":1,"function":"kernel"}]});
+    let mut stale = params.clone();
+    stale["arguments"][0]["version"] = json!(0);
+    let stream = [
+        srv_initialize(json!({"workspace":{"codeLens":{"refreshSupport":true}}})),
+        notify("initialized", json!({})),
+        did_open(uri, source),
+        srv_request(json!(2), "textDocument/codeLens", lenses.clone()),
+        srv_request(json!(3), "workspace/executeCommand", stale),
+        srv_request(json!(4), "workspace/executeCommand", params.clone()),
+        srv_request(json!(5), "textDocument/codeLens", lenses),
+        srv_request(json!(6), "shutdown", Value::Null),
+        notify("exit", Value::Null),
+    ]
+    .concat();
+    let (out, status) = vesper_client_with(vec![stream], LIVE_READ_MAX, false, true);
+    status.unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out)));
+    let mut cursor = std::io::Cursor::new(out);
+    let mut replies = Vec::new();
+    while let Some(body) = vesper_lsp::read_frame(&mut cursor, ProtocolLimits::default()).unwrap() {
+        replies.push(serde_json::from_slice::<Value>(&body).unwrap());
+    }
+    let response = |id: i64| replies.iter().find(|r| r["id"] == id).unwrap();
+    let lens = |id| {
+        &response(id)["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["command"]["command"] == COMMAND)
+            .unwrap()["command"]
+    };
+    assert_eq!(lens(2)["arguments"], params["arguments"]);
+    assert_eq!(lens(2)["title"], "Run benchmark");
+    assert_eq!(response(3)["error"]["code"], -32801);
+    let report = &response(4)["result"];
+    assert_eq!(report["status"], "measured", "{report}");
+    assert_eq!(
+        report["candidate"]["source_blake3"],
+        blake3::hash(source.as_bytes()).to_hex().as_str()
+    );
+    assert_eq!(report["signed_rank"]["gate"], "none");
+    assert!(
+        replies
+            .iter()
+            .any(|r| r["method"] == "workspace/codeLens/refresh")
+    );
+    assert!(
+        lens(5)["title"]
+            .as_str()
+            .unwrap()
+            .ends_with(" ns/op (rerun)")
+    );
+}
+
 /// Scripted client sessions: the lifecycle, gate refusals, refused bodies,
 /// framing errors, documents and the handlers the session answers. Ids are
 /// unique within a session: Rust refuses an id still pending, which only

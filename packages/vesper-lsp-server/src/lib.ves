@@ -21,8 +21,10 @@ use @vesper/lsp::{
 use @vesper/serde::{Doc, Kind};
 use @vesper/lsp::commands::{
     gate_execute_command, get, initialize_result, int32, is_hierarchical_symbols, kind_is,
-    session_flags, request_position, request_query
+    session_flags, request_position, request_query, SESSION_LENS_REFRESH
 };
+use @vesper/lsp-features::benchmark::{benchmark_key};
+use @vesper/lsp-proof-run::{run_benchmark};
 use @vesper/lsp-features::json::{put_string as put_json_string};
 use @vesper/lsp-features::{
     definition_json, document_symbols_json, workspace_symbol_docs_ok, workspace_symbol_query_ok,
@@ -51,6 +53,7 @@ const MAX_PROOF_RECORDS: u64 = 4096;
 // it with a result, or answers it with an error object.
 const SESSION_RESULT: u64 = 1;
 const SESSION_ERROR: u64 = 2;
+const SESSION_BENCHMARK: u64 = 3;
 const WORD_BYTES: u64 = 8;
 const BYTE_MASK: u64 = 255;
 
@@ -175,8 +178,21 @@ struct Server {
     // (the session's `record`s back to back), and how many there are.
     proof_ledger: ChunkSeq[u8],
     proof_records: u64,
+    last_benchmark: ChunkSeq[u8],
+    benchmark: BenchJob,
+    refreshes: u64,
     method: ChunkSeq[u8],
     client: Client
+}
+
+struct BenchJob {
+    env: Env,
+    source: ChunkSeq[u8],
+    name: ChunkSeq[u8]
+}
+
+fn no_benchmark() -> BenchJob {
+    BenchJob { env: no_env(), source: ChunkSeq::new[u8](), name: ChunkSeq::new[u8]() }
 }
 
 // One `read_frame` call: the step, the body's span, or the framing error.
@@ -554,9 +570,18 @@ fn session_answer(
             in docs.as_slice(),
             s.publication,
             in s.proof_ledger.as_slice(),
+            in s.last_benchmark.as_slice(),
             inout result,
             inout record
         );
+        if outcome == SESSION_BENCHMARK {
+            // The in-memory replay has no authority to start processes.
+            if s.client.chunk == 0 {
+                return fail(inout s, in DECLINED);
+            }
+            s.benchmark = BenchJob { env: env, source: result, name: record };
+            return Next::NextGo;
+        }
         if record.len() != 0 {
             if s.proof_records >= MAX_PROOF_RECORDS {
                 return fail(inout s, in DECLINED);
@@ -1098,6 +1123,9 @@ fn serve_stream(
         publication: 0,
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
+        last_benchmark: ChunkSeq::new[u8](),
+        benchmark: no_benchmark(),
+        refreshes: 0,
         method: ChunkSeq::new(),
         client: no_client(native)
     };
@@ -1216,7 +1244,7 @@ pub fn serve_live(
     client: Client,
     limits: Plimits,
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
+) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut s = Server {
         r#out: ChunkSeq::new(),
         error: ChunkSeq::new(),
@@ -1229,6 +1257,9 @@ pub fn serve_live(
         publication: 0,
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
+        last_benchmark: ChunkSeq::new[u8](),
+        benchmark: no_benchmark(),
+        refreshes: 0,
         method: ChunkSeq::new(),
         client: client
     };
@@ -1284,7 +1315,10 @@ pub fn serve_live(
         let from = wrapping_add(start, read.start);
         let end = wrapping_add(from, read.len);
         start = wrapping_add(start, cursor.pos);
-        let next = frame(inout s, inout doc, in pending[from..end], limits);
+        let mut next = frame(inout s, inout doc, in pending[from..end], limits);
+        if s.benchmark.source.len() != 0 {
+            next = finish_benchmark(inout s, limits);
+        }
         if !flush(inout s) {
             ok = false;
             break;
@@ -1307,6 +1341,37 @@ pub fn serve_live(
     let _flushed = flush(inout s);
     error.extend(in s.error[0..s.error.len()]);
     ok
+}
+
+fn finish_benchmark(
+    inout s: Server,
+    limits: Plimits
+) -> Next eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut result = ChunkSeq::new[u8]();
+    let env = s.benchmark.env;
+    let mut title = benchmark_key(in s.benchmark.source.as_slice(), in s.benchmark.name.as_slice());
+    run_benchmark(
+        in s.benchmark.source.as_slice(),
+        in s.benchmark.name.as_slice(),
+        inout result,
+        inout title
+    );
+    s.benchmark = no_benchmark();
+    s.last_benchmark = title;
+    let status = answer_json_result(inout s, env, limits, in result.as_slice());
+    if (s.publication & SESSION_LENS_REFRESH) == 0 {
+        return status;
+    }
+    match status {
+        Next::NextGo => {},
+        _ => return status,
+    }
+    s.refreshes = wrapping_add(s.refreshes, 1);
+    let mut refresh = ChunkSeq::new[u8]();
+    refresh.extend(in "{\"jsonrpc\":\"2.0\",\"id\":\"vesper-lens-refresh-".as_bytes());
+    push_u64(inout refresh, s.refreshes);
+    refresh.extend(in "\",\"method\":\"workspace/codeLens/refresh\"}".as_bytes());
+    write_body(inout s, limits, in refresh.as_slice())
 }
 
 fn put_bytes(inout r#out: ChunkSeq[u64], in bytes: Slice[u8]) {
@@ -1373,7 +1438,7 @@ pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]]
 // stdout. The error text when the server stops with an error.
 pub fn serve_stdio(
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
+) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     if lsp_engine_start() != ENGINE_STARTED {
         let text = lsp_engine_error_text();
         error.extend(in text[0..text.len()]);
@@ -1395,7 +1460,7 @@ pub fn serve_stdio(
 // (#6625).
 pub fn serve_stdio_native(
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
+) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let client = Client {
         input: stdin_handle(),
         output: stdout_handle(),
@@ -1418,7 +1483,7 @@ pub fn lsp_declined() -> Str {
 // `OUTCOME_ERR`, then the error text.
 pub fn lsp_server_live(
     in input: Str
-) -> ChunkSeq[u64] eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
+) -> ChunkSeq[u64] eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
     let client = Client {

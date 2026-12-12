@@ -11,8 +11,8 @@
 //! `$/cancelRequest` is handled as soon as it is read, for every request: a
 //! request still queued is answered with `RequestCancelled` and never runs, a
 //! running one is answered at once and its late result is dropped, and Lens
-//! traversals poll the request's token so they stop early. Proof audits run
-//! on worker threads.
+//! traversals poll the request's token so they stop early. Proof audits and
+//! benchmark commands run on worker threads.
 pub mod actions;
 pub mod anvil_actions;
 mod lens;
@@ -471,6 +471,14 @@ pub(crate) fn request_cancelled() -> bool {
     })
 }
 
+enum CommandResult {
+    Proof(Box<proof_lens::Job>, proof_lens::Outcome),
+    Benchmark(
+        session::benchmark::Job,
+        Result<(serde_json::Value, String), String>,
+    ),
+}
+
 enum Event {
     Frame(Vec<u8>),
     Fatal(String),
@@ -482,12 +490,11 @@ enum Event {
     },
     /// The session handled everything queued before end of input.
     Drained(Option<String>),
-    /// A requested proof job finished (`None`: it was cancelled).
-    Proof {
+    /// An explicit Lens job finished (`None`: it was cancelled).
+    Command {
         id: Id,
         token: CancelToken,
-        job: Box<proof_lens::Job>,
-        outcome: Option<proof_lens::Outcome>,
+        outcome: Option<CommandResult>,
     },
     /// A debounce timer fired.
     Timer {
@@ -514,11 +521,10 @@ enum Work {
         method: String,
         params: Option<serde_json::Value>,
     },
-    ProofDone {
+    CommandDone {
         id: Id,
         token: CancelToken,
-        job: Box<proof_lens::Job>,
-        outcome: proof_lens::Outcome,
+        outcome: CommandResult,
     },
     Timer {
         uri: String,
@@ -675,24 +681,11 @@ fn dispatch<W: Write>(
                     Err(EXIT_BEFORE_SHUTDOWN.into())
                 };
             }
-            Event::Proof {
-                id,
-                token,
-                job,
-                outcome,
-            } => {
+            Event::Command { id, token, outcome } => {
                 match outcome {
                     // The session records the outcome and renders the answer.
                     Some(outcome) if lock(&shared.pending).is_pending(&id, &token) => {
-                        let _ = work.send((
-                            Work::ProofDone {
-                                id,
-                                token,
-                                job,
-                                outcome,
-                            },
-                            false,
-                        ));
+                        let _ = work.send((Work::CommandDone { id, token, outcome }, false));
                     }
                     // Cancelled jobs were answered when they were cancelled.
                     _ => {}
@@ -897,18 +890,21 @@ fn handle_work<W: Write>(
             let result = if method == "workspace/executeCommand" {
                 match session.execute_command(params) {
                     Ok(session::CommandOutcome::Done(value)) => Ok(Some(value)),
-                    Ok(session::CommandOutcome::Run(job)) => {
+                    Ok(job) => {
                         let events = events.clone();
                         let token = token.clone();
                         let id = id.clone();
                         thread::spawn(move || {
-                            let outcome = proof_lens::run(&job, &token);
-                            let _ = events.send(Event::Proof {
-                                id,
-                                token,
-                                job: Box::new(job),
-                                outcome,
-                            });
+                            let outcome = match job {
+                                session::CommandOutcome::Run(job) => proof_lens::run(&job, &token)
+                                    .map(|result| CommandResult::Proof(Box::new(job), result)),
+                                session::CommandOutcome::Benchmark(job) => {
+                                    let result = job.run(&token);
+                                    Some(CommandResult::Benchmark(job, result))
+                                }
+                                session::CommandOutcome::Done(_) => unreachable!(),
+                            };
+                            let _ = events.send(Event::Command { id, token, outcome });
                         });
                         Ok(None)
                     }
@@ -949,14 +945,33 @@ fn handle_work<W: Write>(
                 })?;
             }
         },
-        Work::ProofDone {
-            id,
-            token,
-            job,
-            outcome,
-        } => {
-            let value = session.finish_proof(&job, outcome);
-            shared.answer(id, &token, ResponsePayload::Result(value))?;
+        Work::CommandDone { id, token, outcome } => {
+            if token.is_cancelled() {
+                return Ok(false);
+            }
+            let (payload, refresh) = match outcome {
+                CommandResult::Proof(job, outcome) => (
+                    ResponsePayload::Result(session.finish_proof(&job, outcome)),
+                    None,
+                ),
+                CommandResult::Benchmark(job, result) => {
+                    match session.finish_benchmark(job, result) {
+                        Ok(value) => (ResponsePayload::Result(value), session.lens_refresh()),
+                        Err(error) => (
+                            ResponsePayload::Error {
+                                code: error.code,
+                                message: error.message,
+                                data: error.data,
+                            },
+                            None,
+                        ),
+                    }
+                }
+            };
+            shared.answer(id, &token, payload)?;
+            if let Some(message) = refresh {
+                shared.write(message)?;
+            }
         }
         Work::Timer { uri } => match session.timer_fired(&uri) {
             session::TimerOutcome::Rearm(delay) => arm(events, uri, delay),
@@ -1232,22 +1247,16 @@ impl Engine {
                     token: token.clone(),
                 };
                 handle_work(&mut self.session, request, &self.events, &self.shared)?;
-                // A proof job answers from its own thread: wait for it.
+                // An explicit Lens job answers from its own thread.
                 if lock(&self.shared.pending).is_pending(&id, &token) {
                     while let Ok(event) = self.inbox.recv() {
                         match event {
-                            Event::Proof {
+                            Event::Command {
                                 id,
                                 token,
-                                job,
                                 outcome: Some(outcome),
                             } => {
-                                let done = Work::ProofDone {
-                                    id,
-                                    token,
-                                    job,
-                                    outcome,
-                                };
+                                let done = Work::CommandDone { id, token, outcome };
                                 handle_work(&mut self.session, done, &self.events, &self.shared)?;
                                 break;
                             }

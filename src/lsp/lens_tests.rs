@@ -804,6 +804,59 @@ fn audit_args(uri: &str, function: &str) -> Value {
     json!({"command":"vesper.proofAudit","arguments":[{"uri":uri,"version":1,"function":function}]})
 }
 
+#[test]
+fn benchmark_lens_rejects_stale_or_client_supplied_execution_details() {
+    use super::{
+        rpc_codes::{CONTENT_MODIFIED, INVALID_PARAMS},
+        session::benchmark::COMMAND,
+    };
+    let mut client = Client::start(LensConfig::default());
+    let uri = "untitled:benchmark";
+    client.open(
+        uri,
+        "fn helper(x:u64)->u64{x}\nfn kernel()->u64{helper(42)}",
+    );
+    let request = |client: &mut Client, args: Value| {
+        let id = client.request(
+            "workspace/executeCommand",
+            json!({"command":COMMAND,"arguments":args}),
+        );
+        client.response(id)
+    };
+    for args in [
+        json!([]),
+        json!([{"uri":uri,"function":"kernel"}]),
+        json!([{"uri":uri,"version":1,"function":"helper"}]),
+        json!([{"uri":uri,"version":1,"function":"unknown"}]),
+        json!([{"uri":"file:///not-open.ves","version":1,"function":"kernel"}]),
+        json!([{"uri":uri,"version":1,"function":"kernel","path":"another.ves"}]),
+        json!([{"uri":uri,"version":1,"function":"kernel","obligation":"semantic"}]),
+        json!([{"uri":uri,"version":1,"function":"kernel","args":["--pmu"]}]),
+    ] {
+        assert_eq!(request(&mut client, args)["error"]["code"], INVALID_PARAMS);
+    }
+    client.replace(uri, 2, "fn kernel(x:u64)->u64{x}");
+    let stale = request(
+        &mut client,
+        json!([{"uri":uri,"version":1,"function":"kernel"}]),
+    );
+    assert_eq!(stale["error"]["code"], CONTENT_MODIFIED);
+    let id = client.request("textDocument/codeLens", json!({"textDocument":{"uri":uri}}));
+    let reply = client.response(id);
+    let lenses = reply["result"].as_array().unwrap();
+    assert!(
+        lenses
+            .iter()
+            .all(|lens| lens["command"]["command"] != COMMAND)
+    );
+    assert!(
+        lenses
+            .iter()
+            .any(|lens| lens["command"]["command"] == "vesper.proofAudit")
+    );
+    client.close();
+}
+
 #[cfg(unix)]
 #[test]
 fn proof_lens_cancellation_answers_once_and_keeps_not_attempted() {
