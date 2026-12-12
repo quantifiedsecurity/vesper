@@ -12,6 +12,7 @@ use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
+use @vesper/front::util::{push_decimal};
 use @vesper/front::lex::{
     lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
 };
@@ -870,10 +871,10 @@ const BYTE_MASK: u64 = 255;
 const WORD_SHIFT: u32 = 3;
 const WORD_MASK: u64 = 7;
 
-// The parser's diagnostic codes, by their number in `parse_words`
-// (`E0001`..`E0003`), are `CODE_PREFIX` and the number's digit.
-const CODE_PREFIX: Str = "E000";
-const DIGIT_ZERO: u64 = 48;
+// parse_words includes generator and loan diagnostics alongside syntax errors.
+const CODE_PREFIX: Str = "E";
+const CODE_DIGITS: u64 = 4;
+const DIGIT_ZERO: u8 = 48;
 
 // A diagnostic's words in `parse_words` before its text: code, start, end,
 // length.
@@ -928,27 +929,74 @@ fn syntax_diag_words(d: SyntaxDiag) -> u64 {
     wrapping_add(DIAG_HEAD_WORDS, wrapping_shr_u64(wrapping_add(d.len, WORD_MASK), WORD_SHIFT))
 }
 
-// `push_diag_fields` of driver/front.rs over every parser diagnostic,
-// after their count: a parser diagnostic has no related labels and no
-// help.
+// parse_words appends labels after the diagnostic rows. They share the
+// row layout, with the diagnostic index in place of the code. diag_related
+// attaches to the most recent diagnostic, so owners are nondecreasing.
+fn put_related(
+    inout r#out: ChunkSeq[u8],
+    in w: ChunkSeq[u64],
+    owner: u64,
+    inout at: u64,
+    inout remaining: u64
+) {
+    let mut cursor = at;
+    let mut count: u64 = 0;
+    loop {
+        if remaining == 0 || word_at(in w, at) != owner {
+            break;
+        }
+        at = wrapping_add(at, syntax_diag_words(syntax_diag(in w, at)));
+        remaining = wrapping_sub(remaining, 1);
+        count = wrapping_add(count, 1);
+    }
+    put_u64_le(inout r#out, count);
+    for _ in 0..count {
+        let label = syntax_diag(in w, cursor);
+        put_u64_le(inout r#out, label.start);
+        put_u64_le(inout r#out, label.end);
+        put_u64_le(inout r#out, label.len);
+        for i in 0..label.len {
+            r#out.push(packed_byte(in w, label.text, i));
+        }
+        cursor = wrapping_add(cursor, syntax_diag_words(label));
+    }
+}
+
+// `push_diag_fields` of driver/front.rs over every parser diagnostic.
 pub fn syntax_fields(in w: ChunkSeq[u64]) -> ChunkSeq[u8] {
     let count = diagnostic_count(in w);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_u64_le(inout r#out, count);
     let mut at = first_diagnostic(in w);
+    let mut labels = at;
     for _ in 0..count {
+        labels = wrapping_add(labels, syntax_diag_words(syntax_diag(in w, labels)));
+    }
+    let mut remaining = word_at(in w, labels);
+    labels = wrapping_add(labels, 1);
+    for owner in 0..count {
         let d = syntax_diag(in w, at);
-        put_u64_le(inout r#out, wrapping_add(CODE_PREFIX.len(), 1));
+        let mut digits = ChunkSeq::new[u8]();
+        push_decimal(inout digits, d.code);
+        let width = if digits.len() < CODE_DIGITS {
+            CODE_DIGITS
+        } else {
+            digits.len()
+        };
+        put_u64_le(inout r#out, wrapping_add(CODE_PREFIX.len(), width));
         r#out.extend(in CODE_PREFIX.as_bytes());
-        r#out.push(wrapping_u8(wrapping_add(DIGIT_ZERO, d.code)));
+        for _ in digits.len()..width {
+            r#out.push(DIGIT_ZERO);
+        }
+        r#out.extend(in digits.as_slice());
         put_u64_le(inout r#out, d.len);
         for i in 0..d.len {
             r#out.push(packed_byte(in w, d.text, i));
         }
         put_u64_le(inout r#out, d.start);
         put_u64_le(inout r#out, d.end);
-        // No related labels, no help.
-        put_u64_le(inout r#out, 0);
+        put_related(inout r#out, in w, owner, inout labels, inout remaining);
+        // Parser diagnostics carry no help.
         put_u64_le(inout r#out, 0);
         at = wrapping_add(at, syntax_diag_words(d));
     }
