@@ -5641,6 +5641,16 @@ const GENERATOR_PROGRAMS: &[&str] = &[
 ];
 
 #[test]
+fn residual_generator_effects_match_rust() {
+    let source = include_str!(
+        "reject/for_sequences/generator_polls_the_residual_effect_via_callback_and_bounded_helper.ves"
+    );
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0403"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
+
+#[test]
 fn generator_try_and_labeled_row_certify() {
     for wanted in GENERATOR_PROGRAMS {
         let source = std::fs::read_to_string(repo().join(wanted))
@@ -5731,16 +5741,6 @@ fn suspended_integer_widths_match_rust() {
     let rows = rust(source).expect(source);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].code, "E0200");
-    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
-}
-
-#[test]
-fn residual_generator_effects_match_rust() {
-    let source = include_str!(
-        "reject/for_sequences/generator_polls_the_residual_effect_via_callback_and_bounded_helper.ves"
-    );
-    let rows = rust(source).expect(source);
-    assert!(rows.iter().any(|d| d.code == "E0403"));
     assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
 }
 
