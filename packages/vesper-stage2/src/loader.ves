@@ -18,7 +18,8 @@ use self::secret_prelude::{append_secret_operations};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
     SugarDeclarationSpan, SugarImportSpan, expand_bootstrap_module, expand_module,
-    inspect_module_sugars, may_declare_sugar, plan_bootstrap_definitions, plan_bootstrap_sugars
+    inspect_module_sugars, may_declare_sugar, plan_bootstrap_definitions, plan_bootstrap_sugars,
+    public_helper
 };
 
 use @vesper-std/fs::{IoError, kind_dir, kind_file, kind_symlink, read_path};
@@ -3474,6 +3475,18 @@ pub fn encode_discovered_graph_profile(
     traits: bool,
     workers: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut detail = ChunkSeq::new[u8]();
+    encode_checked_graph(in graph, in os, in root_extra, traits, workers, inout detail)
+}
+
+pub fn encode_checked_graph(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool,
+    workers: bool,
+    inout detail: ChunkSeq[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let mut indices = ChunkSeq::new[u64]();
     let mut share = false;
@@ -3486,7 +3499,8 @@ pub fn encode_discovered_graph_profile(
         inout indices,
         in "".as_bytes(),
         workers,
-        inout share
+        inout share,
+        inout detail
     )
 }
 
@@ -3501,6 +3515,7 @@ pub fn encode_discovered_graph_generated(
     inout indices: ChunkSeq[u64]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut share = false;
+    let mut detail = ChunkSeq::new[u8]();
     encode_graph(
         in graph,
         in os,
@@ -3510,7 +3525,8 @@ pub fn encode_discovered_graph_generated(
         inout indices,
         in "".as_bytes(),
         false,
-        inout share
+        inout share,
+        inout detail
     )
 }
 
@@ -3526,6 +3542,7 @@ pub fn encode_library_export_graph(
     let mut indices = ChunkSeq::new[u64]();
     // A library's front reads each package's sources for the target's OS, as
     // `vesper build --lib` does (`src-<os>` over `src`).
+    let mut detail = ChunkSeq::new[u8]();
     encode_graph(
         in graph,
         in native_os,
@@ -3535,9 +3552,12 @@ pub fn encode_library_export_graph(
         inout indices,
         in native_os,
         false,
-        inout share
+        inout share,
+        inout detail
     )
 }
+
+const CONTRACT_FAILURE: Str = "source verification failed in ";
 
 fn encode_graph(
     in graph: PackageGraph,
@@ -3548,7 +3568,8 @@ fn encode_graph(
     inout indices: ChunkSeq[u64],
     in native_os: Slice[u8],
     workers: bool,
-    inout share: bool
+    inout share: bool,
+    inout detail: ChunkSeq[u8]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
@@ -3592,6 +3613,8 @@ fn encode_graph(
                 if pi == 0 && root_extra.len() != 0 {
                     // Generated ABI wrappers are outside the user's proof module.
                     if !prepare_contracts(inout t) {
+                        detail.extend(in CONTRACT_FAILURE.as_bytes());
+                        detail.extend(in lib_p.as_slice());
                         return Option::None;
                     }
                     t.push(ROOT_EXTRA_BREAK);
@@ -3646,6 +3669,10 @@ fn encode_graph(
         }
         match mods.try_get_mut(scan_idx) {
             Option::Some(m) => if !prepare_contracts(inout m.text) {
+                detail.extend(in CONTRACT_FAILURE.as_bytes());
+                if let Option::Some(file) = files.try_get(m.file) {
+                    detail.extend(in file.display.as_slice());
+                }
                 return Option::None;
             },
             Option::None => return Option::None,
@@ -3899,24 +3926,130 @@ fn module_mentions(
     }
 }
 
+struct HelperImport {
+    owner: u64,
+    original: ChunkSeq[u8],
+    local: ChunkSeq[u8]
+}
+
+const HELPER_ALPHABET: u64 = 26;
+const HELPER_RADIX: u64 = 10;
+const HELPER_ZERO: u64 = 48;
+const HELPER_ATTEMPTS: u64 = 4096;
+
+// Keep the token width so that offsets in composed source maps, caller
+// holes and policy records stay exact. Only rewrite introduced references.
+fn helper_alias(
+    in word: Slice[u8],
+    in source: ChunkSeq[u8],
+    in extra: ChunkSeq[u8]
+) -> Option[ChunkSeq[u8]] {
+    let base = if byte_at(in word, 0) >= ASCII_LOWER_A {
+        ASCII_LOWER_A
+    } else {
+        ASCII_UPPER_A
+    };
+    let blank = ChunkSeq::new[BootstrapDeclarationRange]();
+    let mut candidate = ChunkSeq::new[u8]();
+    for i in 0..HELPER_ATTEMPTS {
+        candidate.clear();
+        candidate.push(wrapping_u8(wrapping_add(widen_u64(base), i % HELPER_ALPHABET)));
+        let mut rest = i / HELPER_ALPHABET;
+        for j in 1..word.len() {
+            candidate.push(wrapping_u8(wrapping_add(HELPER_ZERO, rest % HELPER_RADIX)));
+            rest = rest / HELPER_RADIX;
+        }
+        if rest != 0 {
+            break;
+        }
+        if !word_outside_sugar(in source.as_slice(), in candidate.as_slice(), 0, in blank)
+            && !word_outside_sugar(in extra.as_slice(), in candidate.as_slice(), 0, in blank)
+        {
+            return Option::Some(candidate);
+        }
+    }
+    Option::None
+}
+
+// Introduce a helper through an ordinary private import. Rendering
+// the import after the expanded source preserves every byte offset in the
+// policy and source maps. The ordinary resolver checks dependency edges,
+// visibility and ambiguous imports. Never change an existing caller name.
+const LOCAL_IMPORT_ROOT: Str = "self";
+
+fn import_helper(
+    in pkgs: ChunkSeq[PkgNode],
+    in mods: ChunkSeq[ModEntry],
+    caller: u64,
+    author: u64,
+    in word: Slice[u8],
+    in local: Slice[u8],
+    inout extra: ChunkSeq[u8]
+) -> bool {
+    if word.len() == 0 || local.len() != word.len() {
+        return false;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    if let Option::Some(entry) = mods.try_get(author) {
+        if let Option::Some(pkg) = pkgs.try_get(entry.pkg) {
+            path.extend(in "\nuse ".as_bytes());
+            // A package name denotes a dependency. A sibling module
+            // instead resolves from the caller's own package root.
+            if let Option::Some(source) = mods.try_get(caller) {
+                if source.pkg == entry.pkg {
+                    path.extend(in LOCAL_IMPORT_ROOT.as_bytes());
+                } else {
+                    path.extend(in pkg.name.as_slice());
+                }
+            } else {
+                return false;
+            }
+            for i in 0..entry.segs.len() {
+                if let Option::Some(part) = entry.segs.try_get(i) {
+                    path.extend(in "::".as_bytes());
+                    path.extend(in part.as_slice());
+                }
+            }
+            path.extend(in "::".as_bytes());
+            path.extend(in word);
+            if !eq_bytes(in word, in local) {
+                path.extend(in " as ".as_bytes());
+                path.extend(in local);
+            }
+            path.extend(in ";\n".as_bytes());
+        }
+    }
+    if path.len() == 0 {
+        return false;
+    }
+    for start in 0..extra.len() {
+        let end = wrapping_add(start, path.len());
+        if end <= extra.len() && extra[start..end].eq(in path.as_slice()) {
+            return true;
+        }
+    }
+    extra.extend(in path.as_slice());
+    true
+}
+
 // Module `module`'s text and mappings after sugar expansion with `plan`:
 // the bootstrap path, else the full expander (a call that is not a tagged
 // literal, or a rule with a repetition or a `block` or `pat` fragment), as
 // the Rust loader runs it. `Option::None` when neither expands it as the
-// Rust loader would: the full expander's text carries no definition-site
-// scope, so a free name of an imported template that the author or the
-// caller module may bind (the Rust loader resolves it at the author, or
-// reports it) declines the graph.
+// Rust loader would. An import is keyed by its defining module and name.
+// A caller binding or another definition cannot capture it.
 fn expand_graph_module(
     module: u64,
+    in pkgs: ChunkSeq[PkgNode],
     in plan: Imports,
     in mods: ChunkSeq[ModEntry],
     in bindings: ChunkSeq[PackageSugarBinding],
     in catalogue: ChunkSeq[PackageSugarDefinition],
     in spans: ChunkSeq[BootstrapDeclarationRange],
-    inout sugar_policy_words: ChunkSeq[u64]
+    inout sugar_policy_words: ChunkSeq[u64],
+    inout extra: ChunkSeq[u8]
 ) -> Option[BootstrapSugarOutput] {
-    let expanded = match mods.try_get(module) {
+    let mut expanded = match mods.try_get(module) {
         Option::Some(source) => {
             match expand_bootstrap_module(in source.text, in plan) {
                 Result::Ok(expanded) => return Option::Some(expanded),
@@ -3930,6 +4063,7 @@ fn expand_graph_module(
         Option::None => return Option::None,
     };
     let authors = plan_bootstrap_definitions(module, in bindings);
+    let mut helpers = ChunkSeq::new[HelperImport]();
     for row in 0..(expanded.free.len() / FREE_NAME_WORDS) {
         let at = wrapping_mul(row, FREE_NAME_WORDS);
         let import = expanded.free.try_get(at).unwrap_or(0);
@@ -3947,10 +4081,58 @@ fn expand_graph_module(
             },
             Option::None => return Option::None,
         };
-        if module_mentions(in mods, module, in word.as_slice(), in spans)
-            || module_mentions(in mods, author, in word.as_slice(), in spans)
-        {
-            return Option::None;
+        let mut index = helpers.len();
+        let mut collision = false;
+        for i in 0..helpers.len() {
+            if let Option::Some(h) = helpers.try_get(i) {
+                if h.original.as_slice().eq(in word.as_slice()) && h.owner == author {
+                    index = i;
+                    break;
+                }
+                if h.local.as_slice().eq(in word.as_slice()) {
+                    collision = true;
+                }
+            }
+        }
+        if index == helpers.len() {
+            collision = collision || module_mentions(in mods, module, in word.as_slice(), in spans);
+            if !module_mentions(in mods, author, in word.as_slice(), in spans) {
+                if collision {
+                    return Option::None;
+                }
+                continue;
+            }
+            let visible = match mods.try_get(author) {
+                Option::Some(owner) => public_helper(in owner.text, in word.as_slice()),
+                Option::None => false,
+            };
+            if !visible {
+                return Option::None;
+            }
+            let local = if collision {
+                helper_alias(in word.as_slice(), in expanded.source, in extra)?
+            } else {
+                copy_bytes_seq(in word)
+            };
+            if !import_helper(
+                in pkgs,
+                in mods,
+                module,
+                author,
+                in word.as_slice(),
+                in local.as_slice(),
+                inout extra
+            ) {
+                return Option::None;
+            }
+            helpers.push(sink HelperImport { owner: author, original: word, local: local });
+        }
+        if let Option::Some(h) = helpers.try_get(index) {
+            for pos in start..end {
+                expanded
+                    .source
+                    .try_set(pos, byte_at(in h.local.as_slice(), wrapping_sub(pos, start)));
+            }
         }
     }
     if expanded.policy_words.try_get(0).unwrap_or(0) != 0 {
@@ -4527,14 +4709,17 @@ fn prepare_sugar_graph_in_scratch(
                         Option::Some(plan) => plan,
                         Option::None => return Option::None,
                     };
+                    let mut extra = ChunkSeq::new[u8]();
                     let expanded = match expand_graph_module(
                         module,
+                        in pkgs,
                         in plan,
                         in mods,
                         in bindings,
                         in catalogue,
                         in declaration_spans,
-                        inout sugar_policy_words
+                        inout sugar_policy_words,
+                        inout extra
                     ) {
                         Option::Some(expanded) => expanded,
                         Option::None => return Option::None,
@@ -4553,6 +4738,7 @@ fn prepare_sugar_graph_in_scratch(
                             let tail = wrapping_sub(source.text.len(), source.rust_len);
                             source.text = expanded.source;
                             source.rust_len = wrapping_sub(source.text.len(), tail);
+                            source.text.extend(in extra.as_slice());
                         },
                         Option::None => return Option::None,
                     }
@@ -4878,6 +5064,16 @@ test {
         ) {
             Option::None => true,
             Option::Some(_) => false,
+        }
+    }
+
+    fn test_imported_helper_survives_caller_shadowing() -> bool {
+        match fixture_graph_calling(
+            in "use @fixture/dep::{twice, helper}; pub fn main() -> u64 { let helper: u64 = 21; twice helper {} }",
+            in "pub fn helper(n: u64) -> u64 { wrapping_add(n,n) } pub sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; helper($n) } } }"
+        ) {
+            Option::None => false,
+            Option::Some(_) => true,
         }
     }
 

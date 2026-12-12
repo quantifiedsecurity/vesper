@@ -1,27 +1,33 @@
-// The documents of a zero-macro run (#6623, slice 2): the success line of
-// `forge check` (the source map, the empty audits and the provenance table
-// with its digests), and the rejection line with the checker's diagnostics
-// and their origins.
+// Shared Forge evidence, diagnostics with source origins and the
+// success document for a module with no legacy macros.
 use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper/lean-extract::markers::{MacroMarkers, empty_markers};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 use self::expand::{NONE};
 use self::render::{Expanded, MAP_GENERATED, MAP_SOURCE};
 
-const SOURCE_SCHEMA: Str = "vesper.forge.source/1";
+pub const SOURCE_SCHEMA: Str = "vesper.forge.source/1";
 // `provenance::SCHEMA`, the domain of every digest.
-const PROVENANCE_SCHEMA: Str = "vesper.forge.provenance/1";
-// The one package a zero-macro run answers.
-pub const DEFAULT_PACKAGE: Str = "@local/source";
+pub const PROVENANCE_SCHEMA: Str = "vesper.forge.provenance/1";
+// One table feeds the check document, Lean markers and manifest.
+pub struct Evidence {
+    pub table: ChunkSeq[u8],
+    pub markers: MacroMarkers,
+}
+
+pub fn evidence_new() -> Evidence {
+    Evidence { table: ChunkSeq::new[u8](), markers: empty_markers() }
+}
 // The codes whose origin is `null`: sugar authority errors that point into
 // the original use and definition documents.
-const SUGAR_CODE_USE: Str = "E0143";
-const SUGAR_CODE_DEFINITION: Str = "E0144";
+pub const SUGAR_CODE_USE: Str = "E0143";
+pub const SUGAR_CODE_DEFINITION: Str = "E0144";
 
 // The words of `push_diag_fields`: a count first, then for each diagnostic
 // its code and message (a length word and the bytes), the span, the number
 // of related labels with, for each, a span and a text, and a help flag word
 // with the help text after it when set.
-const WORD_BYTES: u64 = 8;
+pub const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 
 fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
@@ -132,11 +138,15 @@ fn put_origin(inout out_: ChunkSeq[u8], start: u64, end: u64, in x: Expanded, in
     put(inout out_, in ",\"original\":");
     if field_at(x.m_kind, found) == MAP_GENERATED {
         put_span(inout out_, field_at(x.m_os, found), field_at(x.m_oe, found));
-        put(inout out_, in ",\"kind\":\"generated\",\"macro\":");
         let inv = field_at(x.m_inv, found);
-        let ns = field_at(x.inv_name_s, inv);
-        let ne = field_at(x.inv_name_e, inv);
-        put_string(inout out_, in src[ns..ne]);
+        put(inout out_, in ",\"kind\":\"generated\",\"macro\":");
+        if inv == NONE {
+            put(inout out_, in "null");
+        } else {
+            let ns = field_at(x.inv_name_s, inv);
+            let ne = field_at(x.inv_name_e, inv);
+            put_string(inout out_, in src[ns..ne]);
+        }
         put(inout out_, in "}");
     } else {
         let o_start = wrapping_add(
@@ -237,13 +247,12 @@ pub fn put_diagnostics(
     }
 }
 
-// The rejection line of a zero-macro run: no diagnostics when `fields` is
-// empty. `expanded` says whether the expanded source (the source itself) is
-// in it.
+// Only diagnostics need the intermediate text for macro names.
 pub fn put_rejection(
     inout out_: ChunkSeq[u8],
     in stage: Str,
     in message: Slice[u8],
+    in original: Slice[u8],
     in source: Slice[u8],
     expanded: bool,
     in expanded_text: Slice[u8],
@@ -258,7 +267,7 @@ pub fn put_rejection(
     put(inout out_, in ",\"message\":");
     put_string(inout out_, in message);
     put(inout out_, in ",\"source_blake3\":\"");
-    put_hash(inout out_, in source);
+    put_hash(inout out_, in original);
     put(inout out_, in "\",\"expanded_source\":");
     if expanded {
         put_string(inout out_, in expanded_text);
@@ -314,6 +323,7 @@ fn function_digest(
 // digest when set, else the empty string the digest is computed over.
 fn put_table(
     inout out_: ChunkSeq[u8],
+    in package: Slice[u8],
     in source_hash: Slice[u8],
     in expanded_hash: Slice[u8],
     in names: Slice[u8],
@@ -322,7 +332,7 @@ fn put_table(
     put(inout out_, in "{\"schema\":");
     put_string(inout out_, in PROVENANCE_SCHEMA.as_bytes());
     put(inout out_, in ",\"package\":");
-    put_string(inout out_, in DEFAULT_PACKAGE.as_bytes());
+    put_string(inout out_, in package);
     put(inout out_, in ",\"source_blake3\":\"");
     out_.extend(in source_hash);
     put(inout out_, in "\",\"expanded_blake3\":\"");
@@ -355,14 +365,24 @@ fn put_table(
 }
 
 // The success line of `forge check`.
-pub fn put_success(inout out_: ChunkSeq[u8], in source: Slice[u8], in names: Slice[u8]) {
+pub fn put_success(
+    inout out_: ChunkSeq[u8],
+    in package: Slice[u8],
+    in source: Slice[u8],
+    in expanded: Slice[u8],
+    in names: Slice[u8],
+    in x: Expanded,
+    inout evidence: Evidence
+) {
     let mut source_hash: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_hash(inout source_hash, in source);
-    // Nothing expands: the expanded source is the source.
-    let expanded_hash = source_hash.as_slice();
+    let mut expanded_digest = ChunkSeq::new[u8]();
+    put_hash(inout expanded_digest, in expanded);
+    let expanded_hash = expanded_digest.as_slice();
     let mut unsigned: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_table(
         inout unsigned,
+        in package,
         in source_hash.as_slice(),
         in expanded_hash,
         in names,
@@ -373,7 +393,7 @@ pub fn put_success(inout out_: ChunkSeq[u8], in source: Slice[u8], in names: Sli
     put(inout out_, in "{\"schema\":");
     put_string(inout out_, in SOURCE_SCHEMA.as_bytes());
     put(inout out_, in ",\"status\":\"expanded_checked\",\"scope\":\"tier1_source\",\"package\":");
-    put_string(inout out_, in DEFAULT_PACKAGE.as_bytes());
+    put_string(inout out_, in package);
     put(inout out_, in ",\"source_blake3\":\"");
     out_.extend(in source_hash.as_slice());
     put(inout out_, in "\",\"expanded_blake3\":\"");
@@ -381,11 +401,13 @@ pub fn put_success(inout out_: ChunkSeq[u8], in source: Slice[u8], in names: Sli
     put(inout out_, in "\",\"source_bytes\":");
     put_u64(inout out_, source.len());
     put(inout out_, in ",\"expanded_bytes\":");
-    put_u64(inout out_, source.len());
+    put_u64(inout out_, expanded.len());
     put(inout out_, in ",\"macro_definitions\":0,\"invocations\":0,\"expanded_source\":");
-    put_string(inout out_, in source);
+    put_string(inout out_, in expanded);
     put(inout out_, in ",\"source_map\":[");
-    if source.len() > 0 {
+    if x.m_kind.len() != 0 {
+        self::success::put_map(inout out_, in x, in source);
+    } else if expanded.len() > 0 {
         put(inout out_, in "{\"expanded\":");
         put_span(inout out_, 0, source.len());
         put(inout out_, in ",\"original\":");
@@ -393,12 +415,15 @@ pub fn put_success(inout out_: ChunkSeq[u8], in source: Slice[u8], in names: Sli
         put(inout out_, in ",\"kind\":\"source\",\"macro\":null}");
     }
     put(inout out_, in "],\"audits\":[],\"provenance\":");
+    evidence.markers.module_digest.extend(in digest.as_slice());
     put_table(
-        inout out_,
+        inout evidence.table,
+        in package,
         in source_hash.as_slice(),
         in expanded_hash,
         in names,
         in digest.as_slice()
     );
+    out_.extend(in evidence.table.as_slice());
     put(inout out_, in "}\n");
 }

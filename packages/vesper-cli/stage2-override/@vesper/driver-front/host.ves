@@ -15,6 +15,7 @@ use @vesper-std/env::{var_bytes};
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::callbacks::{callback_source};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
@@ -46,7 +47,10 @@ use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, packag
 use @vesper/ast::merge::{ast_merge};
 use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
 use self::check::{CH_LF, report_text};
-use self::front::{expanded_source, expansion_map, report_of_colored, report_of_mapped};
+use self::front::{
+    expanded_source, expansion_map, expansion_regions, report_of_colored, report_of_mapped
+};
+use @vesper/forge-engine::policy::{checked_regions};
 
 // A pass the Rust-free vesper does not run yet.
 const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
@@ -58,7 +62,7 @@ const DECLINE_NAME_SEPARATOR: Str = ", ";
 // Why a pass declined, for `VESPER_DECLINE_WHY=1` (see `declined`).
 const WHY_STEP_NOT_RUN: Str = "step not run in the Rust-free vesper: ";
 const WHY_CHECK_TESTS_INCLUDED: Str = "check: tests are included";
-const WHY_CHECK_EXPANSION_CLEAN: Str = "check: a sugar expansion with no diagnostics";
+
 const WHY_CHECK_SOURCE_NOT_UTF8: Str = "check: the source is not UTF-8";
 const WHY_CHECK_STANDALONE_DECLINED: Str = "check: the checker declined the source";
 const WHY_REPORT_SOURCE_NOT_UTF8: Str = "check report: the source is not UTF-8";
@@ -388,8 +392,8 @@ fn decline_why_requested() -> bool eff [Ffi[StdEnv]] {
 // The check's diagnostics of the session's standalone source, from the
 // Vesper checker (@vesper/check-diagnostics, then the post-checks of
 // @vesper/check-lower-input for a clean front end); `NOT_YET` when it declines
-// the source or test blocks. For a sugar expansion we can report checked
-// errors in the original text before the remaining build passes decline it.
+// the source or test blocks. Check policy before committing an expansion
+// as the source for subsequent passes.
 fn check_frontend(inout s: HostSession) -> i64 {
     if s.packaged {
         return check_package(inout s);
@@ -407,10 +411,20 @@ fn check_frontend(inout s: HostSession) -> i64 {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
     };
-    match checked_all(in text.as_str()) {
+    let mut original = false;
+    let result = if s.expansion.len() != 0 {
+        let ast = lower_source(in text.as_str()).ast;
+        let regions = expansion_regions(in s.expansion);
+        checked_regions(in text.as_str(), in ast, in regions, inout original)
+    } else {
+        checked_all(in text.as_str())
+    };
+    match result {
         CheckedFields::Fields(count, fields) => {
-            if s.expansion.len() != 0 && count == 0 {
-                return declined(inout s, WHY_CHECK_EXPANSION_CLEAN);
+            if original {
+                s.expansion.clear();
+            } else if count == 0 && s.expansion.len() != 0 {
+                s.source = expanded;
             }
             s.count = count;
             s.fields = fields;
@@ -662,7 +676,14 @@ fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
             Option::None => Option::None,
         };
     }
-    Option::Some(lower_source(in text).ast)
+    // The optimizer and interpreter must see the same write-only
+    // destination lowering that the checker accepted.
+    let ast = lower_source(in text).ast;
+    match destinations(in ast) {
+        Destinations::OutAbsent => Option::Some(ast),
+        Destinations::OutChecked(lowered) => Option::Some(lowered),
+        _ => Option::None,
+    }
 }
 
 // What `lowering_module` makes of the session.
@@ -715,7 +736,7 @@ fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(
 // `lowering_module`, answering a single-file module with generators when
 // `generators` (the Lean extraction's world holds their frames).
 fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
-    if s.expansion.len() != 0 || s.include_tests {
+    if s.include_tests {
         return Lowering::LowerDeclined;
     }
     let text = match session_text(in s) {

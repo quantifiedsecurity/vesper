@@ -15,7 +15,8 @@
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{
-    GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, PATTERN_REST, REGION_DEREF_WORD, STRUCT_BASE
+    OUT_INITIALIZE, OUT_STORAGE, GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, PATTERN_REST,
+    REGION_DEREF_WORD, STRUCT_BASE
 };
 use @vesper/check-data::types::{
     EffNode, Types, Vars, debug_type, default_type, substitute, vars_new, TyKind, TyMode
@@ -722,6 +723,9 @@ pub struct Ck {
     field_base_types: ChunkSeq[u32],
     // Mutable places and calls that do not borrow, tracked separately.
     frozen_facts: ChunkSeq[u8],
+    // The checker diagnoses an unknown selector without entering its
+    // body. Later ownership passes must honor that same lexical boundary.
+    rejected_clauses: ChunkSeq[u32],
     // expression id -> the binder start of the binding a name or place root
     // resolves to (`NONE64`: unresolved)
     ex_sites: ChunkSeq[u64],
@@ -951,6 +955,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_types: ChunkSeq::new[u32](),
         field_base_types: ChunkSeq::new[u32](),
         frozen_facts: ChunkSeq::new[u8](),
+        rejected_clauses: ChunkSeq::new[u32](),
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
@@ -1445,8 +1450,12 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         ex.x = read_expr(inout reader, in bytes, inout ck);
         ex.z = read_expr(inout reader, in bytes, inout ck);
     } else if kind == E_ASSIGN {
-        // Whether it is compound (`+=` and the rest), the place, the value.
+        // Preserve a proven initializer separately from the operator.
         ex.y = n32(reader.word(in bytes));
+        if ex.y == OUT_INITIALIZE {
+            ex.b = OUT_INITIALIZE;
+            ex.y = 0;
+        }
         ex.x = read_expr(inout reader, in bytes, inout ck);
         ex.z = read_expr(inout reader, in bytes, inout ck);
         let target = ck.ex(ex.x);
@@ -2904,6 +2913,9 @@ fn function_value(inout ck: Ck, sig: FnSig) -> u32 {
 }
 
 fn name_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
+    if ck.ctx.names.spells(ex.x, in OUT_STORAGE.as_bytes()) {
+        return expected;
+    }
     let hole = ck.ctx.types.infer;
     let bind_index = lookup(in ck, ex.x);
     if bind_index != NONE32 {
@@ -7043,7 +7055,7 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     let target_ex = ck.ex(ex.x);
-    if mode(inout ck, expected) == TyMode::Linear {
+    if ex.b != OUT_INITIALIZE && mode(inout ck, expected) == TyMode::Linear {
         error(
             inout ck,
             "E0302 assignment cannot discard an existing linear value",

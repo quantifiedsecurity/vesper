@@ -1,17 +1,19 @@
-// `vesper forge`: CLI action/option parsing, argument-budget checks, and
-// `Stage::Config` JSON rejection in Vesper, delegating bounded file I/O,
-// policy loading, checked macro expansion, and Lean provenance extraction
-// (`src/forge_commands.rs`) to `@vesper/driver-engines::forge_run`.
-use @vesper/driver-engines::{forge_run};
+// The same Forge engine serves the normal package and the Stage 2 CLI.
+// Publish the manifest exclusively before printing Lean that depends on it.
+use @vesper/forge-engine::{forge_source};
+use @vesper-std/fs::{IoError, create_new, error_text};
 use @vesper/driver::{Args, args_count, arg_start, arg_end, eq};
 use @vesper/cli-commands::{PrintFailed, arg, byte_at, print, fail, stdout_stream};
 
+const MAX_ARGUMENTS: u64 = 16;
+const MAX_ARGUMENT_BYTES: u64 = 16384;
+const ARGUMENT_LIMIT: Str = "source macro argument budget exceeded";
 const ACTION_CHECK: u32 = 0;
 const ACTION_EXPAND: u32 = 1;
 const ACTION_LEAN: u32 = 2;
 const ACTION_MIGRATE: u32 = 3;
 
-pub fn run_forge(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fail[PrintFailed]] {
+pub fn run_forge(in args: Args) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
     let n = args_count(in args);
     let mut i: u64 = 1;
     loop {
@@ -38,8 +40,8 @@ pub fn run_forge(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fai
         }
     }
     let arg_count = if n > 1 { wrapping_sub(n, 1) } else { 0 };
-    if arg_count > 16 {
-        return reject_config(check, in "source macro argument budget exceeded".as_bytes());
+    if arg_count > MAX_ARGUMENTS {
+        return reject_config(check, in ARGUMENT_LIMIT.as_bytes());
     }
     let mut total_bytes: u64 = 0;
     i = 1;
@@ -49,8 +51,8 @@ pub fn run_forge(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fai
         }
         let arg_buf = arg(in args, i);
         let len = arg_buf.len();
-        if total_bytes > wrapping_sub(16384, len) {
-            return reject_config(check, in "source macro argument budget exceeded".as_bytes());
+        if len > wrapping_sub(MAX_ARGUMENT_BYTES, total_bytes) {
+            return reject_config(check, in ARGUMENT_LIMIT.as_bytes());
         }
         total_bytes = wrapping_add(total_bytes, len);
         i = wrapping_add(i, 1);
@@ -148,19 +150,53 @@ pub fn run_forge(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fai
     if !has_package {
         package.extend(in "@local/source".as_bytes());
     }
-    let err = forge_run(
+    let result = forge_source(
         action,
         in input.as_slice(),
         in package.as_slice(),
         has_policy,
-        in policy.as_slice(),
-        has_provenance,
-        in provenance.as_slice()
+        in policy.as_slice()
     );
-    if err.len() == 0 {
-        return 0;
+    if result.declined {
+        return fail(in "Forge frontend could not establish a checked result".as_bytes());
     }
-    fail(in err.as_slice())
+    if has_provenance && result.error.len() == 0 {
+        let path = match String::from_utf8(in provenance.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return fail(in "invalid UTF-8 provenance path".as_bytes()),
+        };
+        if result.manifest.len() == 0 {
+            return fail(in "missing Forge provenance".as_bytes());
+        }
+        let error = handle Fail[IoError] in {
+            create_new(in path.as_str(), in result.manifest.as_slice());
+            ChunkSeq::new[u8]()
+        } with {
+            return v => v,
+            raise(e, _) => error_text(e),
+        };
+        if error.len() != 0 {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in provenance.as_slice());
+            message.extend(in ": ".as_bytes());
+            message.extend(in error.as_slice());
+            return fail(in message.as_slice());
+        }
+    }
+    let unwritten = handle Fail[PrintFailed] in {
+        print(stdout_stream(), in result.stdout.as_slice());
+        false
+    } with {
+        return v => v,
+        raise(_e, _) => true,
+    };
+    if unwritten {
+        return fail(in "failed printing to stdout".as_bytes());
+    }
+    if result.error.len() != 0 {
+        return fail(in result.error.as_slice());
+    }
+    0
 }
 
 fn reject_config(check: bool, in message: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {

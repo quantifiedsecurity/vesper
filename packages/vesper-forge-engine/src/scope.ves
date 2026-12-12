@@ -6,6 +6,8 @@ use self::expand::{
     F_IDENT, F_INT, F_STR, Frag, N_BLOCK, N_CALL, N_LET, N_LIT, N_SLOT, N_REF, N_STMT, N_TUPLE,
     NONE, SYNTHETIC, Tree, field
 };
+use @vesper/ast::text::{push_string_literal, try_decode_string};
+use @vesper/front::parse::{integer_word};
 use @vesper/front::kinds::{k_lower};
 
 // ------------------------------------------------------------ definitions
@@ -63,6 +65,10 @@ pub fn def_name(in d: Defs, i: u64) -> ChunkSeq[u8] {
     let all = d.buf.as_slice();
     out_.extend(in all[s..e]);
     out_
+}
+
+pub fn extend_range(inout dst: ChunkSeq[u8], in bytes: Slice[u8], lo: u64, hi: u64) {
+    dst.extend(in bytes[lo..hi]);
 }
 
 pub fn bytes_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
@@ -163,8 +169,6 @@ pub struct Walk {
     // The operations, `OP_WORDS` each: token, definition, the number of
     // origins, then three origin slots.
     pub ops: ChunkSeq[u64],
-    // The definitions called, in evaluation order.
-    pub calls: ChunkSeq[u64],
     pub failed: bool,
     // The first path that names nothing: its first token and token count
     // (`NONE` when there is none).
@@ -182,7 +186,6 @@ pub fn walk_new() -> Walk {
         sc_org: ChunkSeq::new[u64](),
         b_tok: ChunkSeq::new[u64](),
         ops: ChunkSeq::new[u64](),
-        calls: ChunkSeq::new[u64](),
         failed: false,
         unbound_first: NONE,
         unbound_count: 0
@@ -401,7 +404,6 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
                 field(t.kids, wrapping_add(first_arg, i))
             );
         }
-        w.calls.push(def);
         return;
     }
     if kind == N_BLOCK {
@@ -494,23 +496,34 @@ pub fn local_name(n: u64) -> ChunkSeq[u8] {
     name
 }
 
-// Whether `name` is spelled by a global or an identifier of the body.
-fn name_taken(in f: Frag, in src: Slice[u8], in d: Defs, in name: Slice[u8]) -> bool {
-    for i in 0..d.kind.len() {
-        let known = def_name(in d, i);
-        if bytes_equal(in known.as_slice(), in name) {
-            return true;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
+// Only canonical decimal suffixes can collide. Stop at the table bound
+// even on a very long suffix. The prefix alone and 00 do not reserve 0.
+fn reserve_local(inout taken: ChunkSeq[bool], in name: Slice[u8]) {
+    let prefix = LOCAL_PREFIX.as_bytes();
+    if name.len() <= prefix.len() || !bytes_equal(in prefix, in name[0..prefix.len()]) {
+        return;
+    }
+    if name.len() > wrapping_add(prefix.len(), 1)
+        && name.try_get(prefix.len()).unwrap_or(0) == DIGIT_ZERO
+    {
+        return;
+    }
+    let mut n: u64 = 0;
+    for i in prefix.len()..name.len() {
+        let c = name.try_get(i).unwrap_or(0);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return;
+        }
+        n = wrapping_add(wrapping_mul(n, DECIMAL_BASE), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        if n >= taken.len() {
+            return;
         }
     }
-    for i in 0..f.class.len() {
-        if field(f.class, i) == F_IDENT && field(f.s, i) != SYNTHETIC {
-            let text = token_text(in f, in src, i);
-            if bytes_equal(in text.as_slice(), in name) {
-                return true;
-            }
-        }
-    }
-    false
+    taken.try_set(n, true);
 }
 
 // The numbers of the `count` binders' fresh names, in binder order: the
@@ -518,14 +531,27 @@ fn name_taken(in f: Frag, in src: Slice[u8], in d: Defs, in name: Slice[u8]) -> 
 // already use, as `lower.rs` does.
 pub fn fresh_numbers(in f: Frag, in src: Slice[u8], in d: Defs, count: u64) -> ChunkSeq[u64] {
     let mut nums: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut counter: u64 = 0;
-    for _ in 0..count {
-        loop {
-            let candidate = counter;
-            counter = wrapping_add(counter, 1);
-            let name = local_name(candidate);
-            if !name_taken(in f, in src, in d, in name.as_slice()) {
-                nums.push(candidate);
+    if count == 0 {
+        return nums;
+    }
+    // Each global or fragment token can rule out at most one candidate.
+    let limit = wrapping_add(count, wrapping_add(d.kind.len(), f.class.len()));
+    let mut taken = ChunkSeq::new[bool]();
+    for _ in 0..limit {
+        taken.push(false);
+    }
+    for i in 0..d.kind.len() {
+        reserve_local(inout taken, in d.buf[field(d.s, i)..field(d.e, i)]);
+    }
+    for i in 0..f.class.len() {
+        if field(f.class, i) == F_IDENT && field(f.s, i) != SYNTHETIC {
+            reserve_local(inout taken, in src[field(f.s, i)..field(f.e, i)]);
+        }
+    }
+    for candidate in 0..limit {
+        if !taken.try_get(candidate).unwrap_or(true) {
+            nums.push(candidate);
+            if nums.len() == count {
                 break;
             }
         }
@@ -534,13 +560,11 @@ pub fn fresh_numbers(in f: Frag, in src: Slice[u8], in d: Defs, count: u64) -> C
 }
 
 pub fn put_decimal(inout out_: ChunkSeq[u8], n: u64) {
-    if n >= 10 {
-        put_decimal(inout out_, n / 10);
+    if n >= DECIMAL_BASE {
+        put_decimal(inout out_, n / DECIMAL_BASE);
     }
-    out_.push(wrapping_add(DIGIT_ZERO, narrow_u8(n % 10)));
+    out_.push(wrapping_add(DIGIT_ZERO, narrow_u8(n % DECIMAL_BASE)));
 }
-
-const DIGIT_ZERO: u8 = 48;
 
 fn narrow_u8(n: u64) -> u8 {
     let mut v: u8 = 0;
@@ -576,7 +600,35 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
             o.failed = true;
             return;
         }
-        let text = token_text(in f, in src, token);
+        let start = field(f.s, token);
+        let end = field(f.e, token);
+        let raw = src[start..end];
+        let mut text = ChunkSeq::new[u8]();
+        let class = field(f.class, token);
+        if class == F_INT {
+            let (valid, value) = integer_word(in raw, 0, raw.len());
+            if !valid {
+                o.failed = true;
+                return;
+            }
+            put_decimal(inout text, value);
+        } else if class == F_STR {
+            let spelling = match String::from_utf8(in raw) {
+                Option::Some(value) => value,
+                Option::None => {
+                    o.failed = true;
+                    return;
+                },
+            };
+            let mut value = String::new();
+            if !try_decode_string(in spelling, 0, spelling.len(), inout value) {
+                o.failed = true;
+                return;
+            }
+            push_string_literal(inout text, in value.as_bytes());
+        } else {
+            text.extend(in raw);
+        }
         emit(inout o, in text.as_slice(), token);
         return;
     }

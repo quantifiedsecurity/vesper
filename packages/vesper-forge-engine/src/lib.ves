@@ -1,43 +1,48 @@
-// `vesper forge` in the Rust-free vesper (#6623), slice 1: the stages of
-// src/forge_commands.rs `run` and of src/forge_frontend/mod.rs
-// `expand_source` that run before a macro is expanded.
-//
-//   1. the source file: a regular UTF-8 file within the byte limit, opened
-//      without following a final symbolic link (`read_regular`);
-//   2. the `--policy` file and its strict `PolicyConfig` shape;
-//   3. `validate_config`;
-//   4. the strict source macro parse (`macro_source::parse`) and the
-//      identifier length limit.
-//
-// A refusal at any of those is answered as the shipped compiler answers it:
-// for `check` the `rejected` JSON line on standard output, for every action
-// the message as the error. Whatever would go on (a source that parses, a
-// `sugar` module, a policy that does not match the strict shape) is
-// `declined`: the caller refuses it as an engine the Rust compiler still
-// owns.
+// Stage 2 Forge. Source and policy file reads stay outside the in-memory
+// frontend. All four commands share expansion, hygiene and checking.
+use @vesper/front::forge_tests::{forge_test_input};
+use @vesper/sugar::driver::{ForgeRegion, expand_for_forge, may_declare_sugar};
+use @vesper/lean-extract::{extract_marked_text};
+use @vesper/loom-calculus::{package_name_valid};
 use @vesper/front::kinds::{k_lower, k_upper};
 use @vesper/front::source_macro::{macro_error_text};
 use @vesper/front::{macro_source_compiler_rows};
+use @vesper/serde-typed::{
+    FLAG_DEFAULT, TY_STRING, parse_typed, schema_field, schema_new, schema_struct, ty_seq, ty_vec
+};
 use @vesper/json-doc::json::{
-    ARRAY, Doc, NONE, OBJECT, STRING, entries, entry_key, entry_value, failed, item, items, kind,
-    parse, put, put_error, put_str_of, put_string, put_u64, root, str_is
+    ARRAY, Doc, NONE, entries, entry_key, entry_value, item, items, kind, parse, put, put_str_of,
+    put_string, put_u64, root, str_is
 };
 use @vesper/proof-audit::text::{put_io, utf8_valid};
 use @vesper-std/fs::{IoError, kind_file, read_nofollow_limit, symlink_metadata_path};
-use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper/doc::json::{PRETTY_OK, pretty};
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-collect::{checked_collected};
-use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
-use @vesper/check-lower-input::{checked_complete, post_checks_from_source};
-use @vesper/editor-guard::{GUARD_UNKNOWN, ast_trip, editor_limits, lexical_trip, trip_message};
+use @vesper/ast::{Ast};
+use @vesper/check-collect::{builtin_needle, checked_collected_of, name_text};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{lean_lower_input_bytes, Typed};
+use @vesper/editor-guard::{GUARD_UNKNOWN, ast_trip_of, editor_limits, lexical_trip, trip_message};
+use self::scope::{extend_range, def_name};
 use self::classify::{
-    V_PASS, V_UNKNOWN, bind_verdict, derive_verdict, function_names, only_functions,
-    verdict_is_authority, verdict_message
+    Effects, empty_effects, V_ELABORATED, V_PASS, V_UNKNOWN, bind_verdict, derive_verdict,
+    function_names, support_types, verdict_is_authority, verdict_message, resource_verdict,
+    V_PRINTED_LIMIT
 };
-use self::render::{ERR_CATEGORY, ERR_NONE, Expanded, REQ_OVERFLOW, expand_macros, identity_map};
+use self::render::{
+    ERR_CATEGORY, ERR_METADATA, ERR_NONE, ERR_OUTPUT_LIMIT, Expanded, bind_effects, expand_macros,
+    identity_map, put_migration
+};
+use self::authority::{
+    BUILTIN_REQUIREMENTS, Grants, NAME_OVERFLOW, NAME_RUNTIME, REQ_OVERFLOW, REQ_RUNTIME,
+    effect_index, derive_graph, empty_sets, EffectSets, begin_set, include_effect, has_effect,
+    CEILING_ROW
+};
 use self::success::{put_macro_success};
-use self::report::{DEFAULT_PACKAGE, put_rejection, put_success};
-use self::expand::{field, parse_all};
+use self::report::{SOURCE_SCHEMA, evidence_new, put_hash, put_rejection, put_success};
+use self::expand::{field, rows_of};
+use self::surface::{compose_maps, project_regions, sugar_error};
+use self::policy::{checked_regions};
 
 // `CompileLimits::default()`.
 const MAX_SOURCE_BYTES: u64 = 131072;
@@ -46,6 +51,7 @@ const MAX_IDENTIFIER_BYTES: u64 = 256;
 // `MAX_POLICY` of src/forge_commands.rs, and the metadata cap `validate_config`
 // encodes the policy against.
 const MAX_POLICY_BYTES: u64 = 65536;
+const FILE_BYTE_LIMIT: Str = "source macro file byte limit exceeded";
 // `STAGE_WORK`: what each stage of `compile_macros` reserves.
 const STAGE_WORK: u64 = 16777216;
 // `macro_source::Limits::default()` below the three the compiler sets.
@@ -58,12 +64,12 @@ const MAX_DEPTH: u64 = 48;
 // `validate_config`: lengths of a package, a macro name and an effect grant,
 // and how many grants and macro policies a configuration holds.
 const MAX_PACKAGE_BYTES: u64 = 256;
+const RESERVED_PACKAGE: Str = "@vesper/builtin";
+const INVALID_PACKAGE: Str = "invalid_source_package";
 const MAX_GRANT_BYTES: u64 = 256;
 const MAX_GRANTS: u64 = 128;
 const MAX_MACRO_POLICIES: u64 = 128;
-// The rejection output and the error text keep at most this many characters.
 const POLICY_SCHEMA: Str = "vesper.forge.policy/1";
-const SOURCE_SCHEMA: Str = "vesper.forge.source/1";
 
 // The words of `macro_source_compiler_rows`: an error is three words (code,
 // start, end); a success starts with a header of eight, whose entries 1 to 6
@@ -86,10 +92,16 @@ pub struct ForgeRun {
     pub declined: bool,
     pub stdout: ChunkSeq[u8],
     pub error: ChunkSeq[u8],
+    pub manifest: ChunkSeq[u8],
 }
 
 fn declined_run() -> ForgeRun {
-    ForgeRun { declined: true, stdout: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() }
+    ForgeRun {
+        declined: true,
+        stdout: ChunkSeq::new[u8](),
+        error: ChunkSeq::new[u8](),
+        manifest: ChunkSeq::new[u8]()
+    }
 }
 
 // The `Stage`s of src/forge_frontend/mod.rs a rejection here names.
@@ -129,13 +141,6 @@ fn rejection(stage: Stage, in message: Slice[u8]) -> Rejection {
     Rejection { stage: stage, message: text, has_source: false, has_span: false, start: 0, end: 0 }
 }
 
-// The lowercase hex BLAKE3 digest of `bytes`, as `blake3::hash(..).to_hex()`.
-fn put_hash(inout out_: ChunkSeq[u8], in bytes: Slice[u8]) {
-    let mut hex = String::new();
-    digest_hex(blake3(in bytes), inout hex);
-    out_.extend(in hex.as_bytes());
-}
-
 // What `reject_with_origins` writes for `check`: one JSON line.
 fn put_rejected(inout out_: ChunkSeq[u8], in r: Rejection, in source: Slice[u8]) {
     put(inout out_, in "{\"schema\":");
@@ -173,7 +178,7 @@ fn rejected_run(check: bool, in r: Rejection, in source: Slice[u8]) -> ForgeRun 
     }
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     error.extend(in r.message.as_slice());
-    ForgeRun { declined: false, stdout: stdout, error: error }
+    ForgeRun { declined: false, stdout: stdout, error: error, manifest: ChunkSeq::new[u8]() }
 }
 
 // What `read_regular` finds: the bytes, or the rejection.
@@ -244,10 +249,7 @@ fn read_regular(in path: Slice[u8], max: u64) -> Read eff [Ffi[StdFs]] {
         return read_failed(Stage::StageIo, in body);
     }
     if tag == READ_TOO_BIG {
-        return read_failed(
-            Stage::StageResource,
-            in "source macro file byte limit exceeded".as_bytes()
-        );
+        return read_failed(Stage::StageResource, in FILE_BYTE_LIMIT.as_bytes());
     }
     if !utf8_valid(in body) {
         return read_failed(Stage::StageIo, in "source macro files must be UTF-8".as_bytes());
@@ -304,97 +306,45 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
     true
 }
 
-// How often the object `node` has the key `key`.
-fn key_count(in doc: Doc, node: u64, in key: Str) -> u64 {
-    let mut found: u64 = 0;
-    for i in 0..entries(in doc, node) {
-        if str_is(in doc, entry_key(in doc, node, i), in key.as_bytes()) {
-            found = wrapping_add(found, 1);
-        }
-    }
-    found
-}
+// Serde accepts both the named and positional forms of each struct.
+const FIELD_SCHEMA: u64 = 0;
+const FIELD_MACRO_EMITS: u64 = 1;
+const FIELD_CALLER_CEILING: u64 = 2;
+const FIELD_GRANT_NAME: u64 = 0;
+const FIELD_GRANT_EFFECTS: u64 = 1;
 
-// Whether every key of the object `node` is one of `first`, `second`, `third`
-// (the empty text names no key) and none occurs twice.
-fn keys_known(in doc: Doc, node: u64, in first: Str, in second: Str, in third: Str) -> bool {
-    for i in 0..entries(in doc, node) {
-        let key = entry_key(in doc, node, i);
-        let known = str_is(in doc, key, in first.as_bytes())
-            || str_is(in doc, key, in second.as_bytes())
-            || str_is(in doc, key, in third.as_bytes());
-        if !known {
-            return false;
-        }
-    }
-    key_count(in doc, node, in first) <= 1
-        && key_count(in doc, node, in second) <= 1
-        && key_count(in doc, node, in third) <= 1
-}
-
-// Whether `node` is an array of strings.
-fn all_strings(in doc: Doc, node: u64) -> bool {
-    if kind(in doc, node) != ARRAY {
-        return false;
-    }
-    for i in 0..items(in doc, node) {
-        if kind(in doc, item(in doc, node, i)) != STRING {
-            return false;
-        }
-    }
-    true
-}
-
-// Whether the document has exactly the shape serde derives for
-// `PolicyConfig` (`deny_unknown_fields`, `schema` required, the lists
-// defaulted): an object of those keys once each, whose `macro_emits` are
-// objects of a `name` string and an `effects` array of strings, and whose
-// `caller_ceiling` is an array of strings. A document of any other shape is
-// left to serde's own messages, which the engine does not reproduce.
-fn strict_shape(in doc: Doc, root_id: u64) -> bool {
-    if kind(in doc, root_id) != OBJECT {
-        return false;
-    }
-    if !keys_known(in doc, root_id, in KEY_SCHEMA, in KEY_MACRO_EMITS, in KEY_CALLER_CEILING) {
-        return false;
-    }
-    let schema = key_node(in doc, root_id, in KEY_SCHEMA);
-    if schema == NONE || kind(in doc, schema) != STRING {
-        return false;
-    }
-    let ceiling = key_node(in doc, root_id, in KEY_CALLER_CEILING);
-    if ceiling != NONE && !all_strings(in doc, ceiling) {
-        return false;
-    }
-    let emits = key_node(in doc, root_id, in KEY_MACRO_EMITS);
-    if emits == NONE {
-        return true;
-    }
-    if kind(in doc, emits) != ARRAY {
-        return false;
-    }
-    for i in 0..items(in doc, emits) {
-        let grant = item(in doc, emits, i);
-        if kind(in doc, grant) != OBJECT
-            || !keys_known(in doc, grant, in KEY_NAME, in KEY_EFFECTS, in "")
-        {
-            return false;
-        }
-        let name = key_node(in doc, grant, in KEY_NAME);
-        let effects = key_node(in doc, grant, in KEY_EFFECTS);
-        if name == NONE
-            || kind(in doc, name) != STRING
-            || effects == NONE
-            || !all_strings(in doc, effects)
-        {
-            return false;
-        }
-    }
-    true
+fn policy_error(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut schema = schema_new();
+    let grant = schema_struct(inout schema, in "MacroGrant");
+    schema_field(inout schema, in KEY_NAME, TY_STRING, 0);
+    schema_field(inout schema, in KEY_EFFECTS, ty_seq(TY_STRING), 0);
+    let config = schema_struct(inout schema, in "PolicyConfig");
+    schema_field(inout schema, in KEY_SCHEMA, TY_STRING, 0);
+    schema_field(inout schema, in KEY_MACRO_EMITS, ty_vec(grant), FLAG_DEFAULT);
+    schema_field(inout schema, in KEY_CALLER_CEILING, ty_seq(TY_STRING), FLAG_DEFAULT);
+    let decoded = parse_typed(in bytes, in schema, config);
+    decoded.error
 }
 
 // The value of the key `key` of the object `node`, or NONE.
 fn key_node(in doc: Doc, node: u64, in key: Str) -> u64 {
+    if kind(in doc, node) == ARRAY {
+        let index = if key == KEY_SCHEMA {
+            FIELD_SCHEMA
+        } else if key == KEY_MACRO_EMITS {
+            FIELD_MACRO_EMITS
+        } else if key == KEY_CALLER_CEILING {
+            FIELD_CALLER_CEILING
+        } else if key == KEY_NAME {
+            FIELD_GRANT_NAME
+        } else {
+            FIELD_GRANT_EFFECTS
+        };
+        if index >= items(in doc, node) {
+            return NONE;
+        }
+        return item(in doc, node, index);
+    }
     for i in 0..entries(in doc, node) {
         if str_is(in doc, entry_key(in doc, node, i), in key.as_bytes()) {
             return entry_value(in doc, node, i);
@@ -508,54 +458,24 @@ enum PolicyStage {
     StageStop(ForgeRun),
 }
 
-// Whether `bytes` holds nothing but JSON whitespace.
-fn blank(in bytes: Slice[u8]) -> bool {
-    for i in 0..bytes.len() {
-        let c = bytes.try_get(i).unwrap_or(0);
-        if c != SPACE && c != NEWLINE && c != CARRIAGE_RETURN && c != TAB {
-            return false;
-        }
-    }
-    true
-}
-
-const SPACE: u8 = 32;
 const NEWLINE: u8 = 10;
-const CARRIAGE_RETURN: u8 = 13;
-const TAB: u8 = 9;
 
 // `serde_json::from_str::<PolicyConfig>` and `validate_config` of the policy
-// file `path` for `package`; `source` is what a rejection hashes.
+// document for `package`. A rejection hashes the original source.
 fn policy_stage(
     check: bool,
-    in path: Slice[u8],
+    in doc: Doc,
+    in bytes: Slice[u8],
     in package: Slice[u8],
     in source: Slice[u8]
-) -> PolicyStage eff [Ffi[StdFs]] {
-    let read = read_regular(in path, MAX_POLICY_BYTES);
-    if !read.ok {
-        // `read_regular`'s failures are reported at the Config stage.
-        let mut r = rejection(Stage::StageConfig, in read.rejection.message.as_slice());
-        r.has_source = true;
-        return PolicyStage::StageStop(rejected_run(check, in r, in source));
-    }
-    let doc = parse(in read.bytes.as_slice());
-    if failed(in doc) {
-        // serde reports an empty document as the Value parser does; every
-        // other syntax error may be a shape error first.
-        if !blank(in read.bytes.as_slice()) {
-            return PolicyStage::StageStop(declined_run());
-        }
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_error(inout message, in doc, in read.bytes.as_slice());
+) -> PolicyStage {
+    let message = policy_error(in bytes);
+    if message.len() != 0 {
         let mut r = rejection(Stage::StageConfig, in message.as_slice());
         r.has_source = true;
         return PolicyStage::StageStop(rejected_run(check, in r, in source));
     }
     let root_id = root(in doc);
-    if !strict_shape(in doc, root_id) {
-        return PolicyStage::StageStop(declined_run());
-    }
     let problem = config_error(in doc, root_id, in package);
     if problem.len() != 0 {
         let mut r = rejection(Stage::StageConfig, in problem.as_bytes());
@@ -568,6 +488,110 @@ fn policy_stage(
         return PolicyStage::StageStop(rejected_run(check, in r, in source));
     }
     PolicyStage::StageGo
+}
+
+// The three built-in spellings agree with SourceBindings::effect_id.
+// Source effects resolve against the declarations in this package.
+const FAIL: Str = "Fail";
+const BUILTIN_FAIL: Str = "builtin::Fail";
+const QUALIFIED_FAIL: Str = "@vesper/builtin::Fail";
+const UNKNOWN_MACRO: Str = "policy names an unknown macro";
+const UNKNOWN_EFFECT: Str = "unknown_definition";
+
+fn policy_rejection(check: bool, in reason: Str, in original: Slice[u8]) -> ForgeRun {
+    let mut r = rejection(Stage::StageConfig, in reason.as_bytes());
+    r.has_source = true;
+    rejected_run(check, in r, in original)
+}
+
+fn grant_set(
+    in doc: Doc,
+    list: u64,
+    in names: Effects,
+    in package: Slice[u8],
+    inout sets: EffectSets
+) -> bool {
+    begin_set(inout sets);
+    for i in 0..items(in doc, list) {
+        let name = item(in doc, list, i);
+        if str_is(in doc, name, in FAIL.as_bytes())
+            || str_is(in doc, name, in BUILTIN_FAIL.as_bytes())
+            || str_is(in doc, name, in QUALIFIED_FAIL.as_bytes())
+        {
+            include_effect(inout sets, REQ_OVERFLOW);
+            include_effect(inout sets, REQ_RUNTIME);
+            continue;
+        }
+        let mut found = false;
+        for j in 0..names.names.len() {
+            let local = def_name(in names.paths, field(names.names, j));
+            let mut path = ChunkSeq::new[u8]();
+            path.extend(in package);
+            path.extend(in "::".as_bytes());
+            path.extend(in local.as_slice());
+            if str_is(in doc, name, in local.as_slice())
+                || str_is(in doc, name, in path.as_slice())
+            {
+                found = true;
+                include_effect(inout sets, effect_index(j));
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_grants(
+    check: bool,
+    in original: Slice[u8],
+    in source: Slice[u8],
+    in words: ChunkSeq[u64],
+    in doc: Doc,
+    in names: Effects,
+    in package: Slice[u8]
+) -> Result[Grants, ForgeRun] {
+    let ceiling = key_node(in doc, root(in doc), in KEY_CALLER_CEILING);
+    let mut allowed = empty_sets();
+    if !grant_set(in doc, ceiling, in names, in package, inout allowed) {
+        return Result::Err(policy_rejection(check, in UNKNOWN_EFFECT, in original));
+    }
+    let rows = rows_of(in words.as_slice());
+    let mut chosen = ChunkSeq::new[u64]();
+    for _ in 0..rows.defs {
+        chosen.push(NONE);
+    }
+    let policies = key_node(in doc, root(in doc), in KEY_MACRO_EMITS);
+    for i in 0..items(in doc, policies) {
+        let grant = item(in doc, policies, i);
+        let name = key_node(in doc, grant, in KEY_NAME);
+        let effects = key_node(in doc, grant, in KEY_EFFECTS);
+        let mut found = false;
+        for j in 0..rows.defs {
+            let pos = wrapping_add(rows.defs_at, wrapping_mul(j, DEFINITION_WORDS));
+            let start = field(words, pos);
+            let end = field(words, wrapping_add(pos, 1));
+            if str_is(in doc, name, in source[start..end]) {
+                chosen.try_set(j, effects);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Result::Err(policy_rejection(check, in UNKNOWN_MACRO, in original));
+        }
+    }
+    // The reference validates every macro name before resolving grants
+    // in declaration order.
+    let mut emits = empty_sets();
+    for effects in chosen {
+        if !grant_set(in doc, effects, in names, in package, inout emits) {
+            return Result::Err(policy_rejection(check, in UNKNOWN_EFFECT, in original));
+        }
+    }
+    Result::Ok(Grants { ceiling: allowed, names_macros: items(in doc, policies) > 0, emits: emits })
 }
 
 // --------------------------------------------------------------- the stages
@@ -589,8 +613,12 @@ fn macro_words(in source: Slice[u8]) -> ChunkSeq[u64] {
     macro_source_compiler_rows(in source, in limits.as_slice())
 }
 
-fn parse_stage(check: bool, in source: Slice[u8]) -> PolicyStage {
-    let words = macro_words(in source);
+fn parse_stage(
+    check: bool,
+    in source: Slice[u8],
+    parsed_len: u64,
+    in words: ChunkSeq[u64]
+) -> PolicyStage {
     if words.len() == ERROR_WORDS {
         let code = words.try_get(0).unwrap_or(0);
         let start = words.try_get(1).unwrap_or(NO_SPAN);
@@ -612,7 +640,7 @@ fn parse_stage(check: bool, in source: Slice[u8]) -> PolicyStage {
         }
         return PolicyStage::StageStop(rejected_run(check, in r, in source));
     }
-    if tokens_exceed_identifier_limit(in words.as_slice(), source.len()) {
+    if tokens_exceed_identifier_limit(in words.as_slice(), parsed_len) {
         let mut r = rejection(Stage::StageResource, in MSG_IDENTIFIER_LIMIT.as_bytes());
         r.has_source = true;
         return PolicyStage::StageStop(rejected_run(check, in r, in source));
@@ -667,8 +695,7 @@ fn tokens_exceed_identifier_limit(in words: Slice[u64], source_len: u64) -> bool
     false
 }
 
-// `vesper forge ACTION INPUT [--package P] [--policy F] [--provenance F]` as
-// far as this slice answers it.
+// The file boundary of `vesper forge`. An absent policy has no grants.
 pub fn forge_source(
     action: u32,
     in input: Slice[u8],
@@ -681,70 +708,221 @@ pub fn forge_source(
     if !read.ok {
         return rejected_run(check, in read.rejection, in "".as_bytes());
     }
-    let source = read.bytes.as_slice();
     if has_policy {
-        match policy_stage(check, in policy, in package, in source) {
-            PolicyStage::StageStop(run) => {
-                return run;
-            },
-            PolicyStage::StageGo => {},
+        let config = read_regular(in policy, MAX_POLICY_BYTES);
+        if !config.ok {
+            let mut r = rejection(Stage::StageConfig, in config.rejection.message.as_slice());
+            r.has_source = true;
+            return rejected_run(check, in r, in read.bytes.as_slice());
         }
+        return forge_frontend(action, in read.bytes, in package, true, in config.bytes.as_slice());
     }
-    // The configuration of a run with no policy file is the default policy,
-    // which `validate_config` rejects only for the package.
-    if !has_policy && (package.len() == 0 || package.len() > MAX_PACKAGE_BYTES) {
-        let mut r = rejection(Stage::StageConfig, in MSG_INVALID_CONFIGURATION.as_bytes());
-        r.has_source = true;
-        return rejected_run(check, in r, in source);
-    }
-    // A module that declares sugar goes through the sugar expansion first.
-    if contains_sugar(in source) {
-        return declined_run();
-    }
-    match parse_stage(check, in source) {
-        PolicyStage::StageStop(run) => run,
-        PolicyStage::StageGo => {
-            // A source with no macro: the rest of `compile_macros` has
-            // nothing to expand.
-            if has_policy || !same_bytes(in package, in DEFAULT_PACKAGE.as_bytes()) {
-                return declined_run();
-            }
-            let words = macro_words(in source);
-            let definitions = words.try_get(HEADER_DEFINITIONS).unwrap_or(1);
-            let invocations = words.try_get(HEADER_INVOCATIONS).unwrap_or(1);
-            if definitions != 0 || invocations != 0 {
-                let x = expand_macros(in source, in words.as_slice());
-                if !x.ok {
-                    return hygiene_run(check, in source, in x);
-                }
-                return checked_run(
-                    action,
-                    in source,
-                    in x.text.as_slice(),
-                    in x,
-                    in words.as_slice()
-                );
-            }
-            let x = identity_map();
-            let no_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            checked_run(action, in source, in source, in x, in no_words.as_slice())
-        },
-    }
+    forge_frontend(action, in read.bytes, in package, false, in "".as_bytes())
 }
 
-const MSG_MIGRATED: Str = "migrated source failed checking: semantic check failed (";
+// Ordinary compiler inputs still reject legacy declarations (E0145).
+// Only Forge explicitly enters the legacy quotation profile.
+pub fn forge_frontend(
+    action: u32,
+    in original: ChunkSeq[u8],
+    in package: Slice[u8],
+    has_policy: bool,
+    in policy_bytes: Slice[u8]
+) -> ForgeRun {
+    let check = action == ACTION_CHECK;
+    if original.len() > MAX_SOURCE_BYTES {
+        let r = rejection(Stage::StageResource, in FILE_BYTE_LIMIT.as_bytes());
+        return rejected_run(check, in r, in "".as_bytes());
+    }
+    if has_policy && policy_bytes.len() > MAX_POLICY_BYTES {
+        return policy_rejection(check, in FILE_BYTE_LIMIT, in original.as_slice());
+    }
+    let policy = if has_policy {
+        let doc = parse(in policy_bytes);
+        match policy_stage(check, in doc, in policy_bytes, in package, in original.as_slice()) {
+            PolicyStage::StageStop(run) => return run,
+            PolicyStage::StageGo => {},
+        }
+        Option::Some(doc)
+    } else {
+        if package.len() == 0 || package.len() > MAX_PACKAGE_BYTES {
+            let mut r = rejection(Stage::StageConfig, in MSG_INVALID_CONFIGURATION.as_bytes());
+            r.has_source = true;
+            return rejected_run(check, in r, in original.as_slice());
+        }
+        Option::None
+    };
+    if has_text(in original.as_slice(), in "sugar") && may_declare_sugar(in original) {
+        match expand_for_forge(in original) {
+            Result::Err(d) => {
+                let mut stdout = ChunkSeq::new[u8]();
+                if check {
+                    sugar_error(inout stdout, in original.as_slice(), in d);
+                }
+                return ForgeRun {
+                    declined: false,
+                    stdout: stdout,
+                    error: d.msg,
+                    manifest: ChunkSeq::new[u8]()
+                };
+            },
+            Result::Ok(Option::Some((bytes, maps, regions))) => {
+                let text = match String::from_utf8(in bytes.as_slice()) {
+                    Option::Some(t) => t,
+                    Option::None => return declined_run(),
+                };
+                let masked = forge_test_input(in text.as_str(), false);
+                return compile_macros(
+                    action,
+                    in package,
+                    in policy,
+                    in original.as_slice(),
+                    in masked.as_slice(),
+                    in maps,
+                    sink regions
+                );
+            },
+            Result::Ok(Option::None) => {},
+        }
+    }
+    let empty = ChunkSeq::new[u64]();
+    compile_macros(
+        action,
+        in package,
+        in policy,
+        in original.as_slice(),
+        in original.as_slice(),
+        in empty,
+        ChunkSeq::new[ForgeRegion]()
+    )
+}
+
+fn compile_macros(
+    action: u32,
+    in package: Slice[u8],
+    in policy: Option[Doc],
+    in original: Slice[u8],
+    in source: Slice[u8],
+    in maps: ChunkSeq[u64],
+    sink inputs: ChunkSeq[ForgeRegion]
+) -> ForgeRun {
+    let check = action == ACTION_CHECK;
+    let mut words = macro_words(in source);
+    match parse_stage(check, in original, source.len(), in words) {
+        PolicyStage::StageStop(run) => return run,
+        PolicyStage::StageGo => {},
+    }
+    // Binding validates the namespace after the strict source parse.
+    let namespace = match String::from_utf8(in package) {
+        Option::Some(value) => value,
+        Option::None => return declined_run(),
+    };
+    if !package_name_valid(in namespace.as_str()) || package.eq(in RESERVED_PACKAGE.as_bytes()) {
+        let mut r = rejection(Stage::StageConfig, in INVALID_PACKAGE.as_bytes());
+        r.has_source = true;
+        return rejected_run(check, in r, in original);
+    }
+    let has_macro = words.try_get(HEADER_DEFINITIONS).unwrap_or(1) != 0
+        || words.try_get(HEADER_INVOCATIONS).unwrap_or(1) != 0;
+    let bind_paths = has_macro || match policy {
+        Option::Some(doc) => entries(in doc, root(in doc)) != 0,
+        Option::None => false,
+    };
+    let effects = if bind_paths && has_text(in source, in "effect") {
+        match bind_effects(in source, in words.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return declined_run(),
+        }
+    } else {
+        empty_effects()
+    };
+    let grants = match policy {
+        Option::Some(doc) =>
+            match resolve_grants(
+                check,
+                in original,
+                in source,
+                in words,
+                in doc,
+                in effects,
+                in package
+            )
+        {
+            Result::Ok(g) => g,
+            Result::Err(run) => return run,
+        },
+        Option::None => {
+            // The default policy grants no effects. Preserve the row for
+            // each definition without parsing JSON or searching grant keys.
+            let mut ceiling = empty_sets();
+            begin_set(inout ceiling);
+            let mut emits = empty_sets();
+            emits.starts.resize(rows_of(in words.as_slice()).defs, 0);
+            Grants { ceiling, names_macros: false, emits }
+        },
+    };
+    let mut x = if has_macro {
+        expand_macros(
+            in source,
+            in words.as_slice(),
+            in effects,
+            MAX_MACRO_TOKENS,
+            MAX_METADATA_BYTES
+        )
+    } else {
+        identity_map()
+    };
+    x.effects = effects;
+    if has_macro && !x.ok {
+        return hygiene_run(check, in original, in x);
+    }
+    let mut regions = inputs;
+    if !project_regions(in x, inout regions, STAGE_WORK) {
+        let r = rejection(
+            Stage::StageResource,
+            in "source macro aggregate work exceeded".as_bytes()
+        );
+        return rejected_run(check, in r, in original);
+    }
+    if maps.len() != 0 && !compose_maps(inout x, inout words, in maps, source.len()) {
+        return declined_run();
+    }
+    checked_run(
+        action,
+        in grants,
+        in package,
+        in original,
+        in source,
+        inout x,
+        in words.as_slice(),
+        in maps,
+        in regions
+    )
+}
+
+const MSG_MIGRATED: Str = "migrated source failed checking: ";
 const MSG_DIAGNOSTICS: Str = " diagnostics)";
-const MSG_E0144: Str = "\nE0144 sugar rule introduces effect 'Fail' outside its declared emits row";
+const MSG_E0144: Str = "\nE0144 sugar rule introduces effect '";
+const MSG_OUTSIDE_ROW: Str = "' outside its declared emits row";
 
 // What the check of the migrated source says when `count` invocations
 // introduce an effect.
-fn migrated_failure(count: u64) -> ChunkSeq[u8] {
+fn migrated_failure(in diags: ChunkSeq[u32], names_macros: bool, in ast: Ast) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in MSG_MIGRATED.as_bytes());
-    put_u64(inout message, count);
-    message.extend(in MSG_DIAGNOSTICS.as_bytes());
-    for _ in 0..count {
+    // Rechecking the migrated source resolves the same policy before
+    // semantic checking. All macro definitions have become call sugars.
+    if names_macros {
+        message.extend(in UNKNOWN_MACRO.as_bytes());
+        message.extend(in "\n".as_bytes());
+        return message;
+    }
+    let detail = check_failed_message(diags.len());
+    message.extend(in detail.as_slice());
+    for effect in diags {
         message.extend(in MSG_E0144.as_bytes());
+        message.extend(in name_text(in ast, effect).as_bytes());
+        message.extend(in MSG_OUTSIDE_ROW.as_bytes());
     }
     message
 }
@@ -755,17 +933,30 @@ const MSG_A001_FROM: Str = " from expansion x";
 const MSG_A001_REQUIRES: Str = " requires pkg0::Fail[\"[\\\"vesper.forge.authority-type/1\\\",{\\\"kind\\\":\\\"named\\\",\\\"package\\\":0,\\\"name\\\":\\\"";
 const MSG_A001_REQUIRES_END: Str = "\\\",\\\"args\\\":[]}]\"] (via pkg1#";
 const MSG_A001_ARROW: Str = " -> pkg1#";
-const MSG_A001_DENIED: Str = "), denied by emits of macro pkg1#";
-const MSG_A001_CEILING: Str = " v1; ceiling of pkg1 v1;";
-const NAME_OVERFLOW: Str = "ArithOverflow";
-const NAME_RUNTIME: Str = "RuntimeError";
+const MSG_A001_SOURCE: Str = " requires pkg1::";
+const MSG_A001_VIA: Str = " (via pkg1#";
+const MSG_A001_DENIED: Str = "), denied by";
+const MSG_A001_EMITS: Str = " emits of macro pkg1#";
+const MSG_A001_VERSION: Str = " v1;";
+const MSG_A001_CEILING: Str = " ceiling of pkg1 v1;";
 
 // The violations of the generated calls, one line each (`Violation`'s
 // display in `authority.rs`).
-fn authority_message(in x: Expanded) -> ChunkSeq[u8] {
+fn authority_message(in x: Expanded, in grants: Grants) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..x.viol_token.len() {
-        if i > 0 {
+        let exp = field(x.viol_exp, i);
+        let definition = field(x.ex_def, exp);
+        let req = field(x.viol_req, i);
+        let builtin = req <= BUILTIN_REQUIREMENTS;
+        let required = if builtin {
+            wrapping_sub(req, 1)
+        } else {
+            let slot = wrapping_sub(wrapping_sub(req, BUILTIN_REQUIREMENTS), 1);
+            effect_index(field(x.effects.owners, slot))
+        };
+        let allowed = has_effect(in grants.emits, definition, required);
+        if message.len() > 0 {
             message.push(NEWLINE);
         }
         message.extend(in MSG_A001_TOKEN.as_bytes());
@@ -773,15 +964,28 @@ fn authority_message(in x: Expanded) -> ChunkSeq[u8] {
         message.extend(in MSG_A001_USE.as_bytes());
         put_u64(inout message, field(x.viol_item, i));
         message.extend(in MSG_A001_FROM.as_bytes());
-        let exp = field(x.viol_exp, i);
         put_u64(inout message, exp);
-        message.extend(in MSG_A001_REQUIRES.as_bytes());
-        if field(x.viol_req, i) == REQ_OVERFLOW {
-            message.extend(in NAME_OVERFLOW.as_bytes());
+        if builtin {
+            message.extend(in MSG_A001_REQUIRES.as_bytes());
+            if required == REQ_OVERFLOW {
+                message.extend(in NAME_OVERFLOW.as_bytes());
+            } else {
+                message.extend(in NAME_RUNTIME.as_bytes());
+            }
+            message.extend(in MSG_A001_REQUIRES_END.as_bytes());
         } else {
-            message.extend(in NAME_RUNTIME.as_bytes());
+            let index = wrapping_sub(wrapping_sub(req, BUILTIN_REQUIREMENTS), 1);
+            let name = def_name(
+                in x.effects.paths,
+                field(x.effects.names, field(x.effects.owners, index))
+            );
+            message.extend(in MSG_A001_SOURCE.as_bytes());
+            message.extend(in name.as_slice());
+            let lo = field(x.effects.display_ends, index);
+            let hi = field(x.effects.display_ends, wrapping_add(index, 1));
+            extend_range(inout message, in x.effects.display.as_slice(), lo, hi);
+            message.extend(in MSG_A001_VIA.as_bytes());
         }
-        message.extend(in MSG_A001_REQUIRES_END.as_bytes());
         let first = field(x.viol_path_first, i);
         for k in 0..field(x.viol_path_count, i) {
             if k > 0 {
@@ -790,8 +994,14 @@ fn authority_message(in x: Expanded) -> ChunkSeq[u8] {
             put_u64(inout message, field(x.viol_path, wrapping_add(first, k)));
         }
         message.extend(in MSG_A001_DENIED.as_bytes());
-        put_u64(inout message, field(x.mac_item, field(x.ex_def, exp)));
-        message.extend(in MSG_A001_CEILING.as_bytes());
+        if !allowed {
+            message.extend(in MSG_A001_EMITS.as_bytes());
+            put_u64(inout message, field(x.mac_item, definition));
+            message.extend(in MSG_A001_VERSION.as_bytes());
+        }
+        if !has_effect(in grants.ceiling, CEILING_ROW, required) {
+            message.extend(in MSG_A001_CEILING.as_bytes());
+        }
     }
     message
 }
@@ -803,11 +1013,25 @@ const MSG_UNBOUND_HEAD: Str = "typed Expr quotation: Forge(Unbound { token: ";
 const MSG_UNBOUND_NAME: Str = ", name: \"";
 const MSG_UNBOUND_TAIL: Str = "\" })";
 
-// The answer for a macro run the expansion could not finish: a plain decline,
-// or the hygiene error the macros earned. Rust binds the source's names before
-// it expands anything, so only a source that binds clean and holds nothing
-// but functions and macros is answered.
+// Binding precedes quotation expansion. Check the same module inventory
+// as the successful path before reporting an unbound name or category.
 fn hygiene_run(check: bool, in source: Slice[u8], in x: Expanded) -> ForgeRun {
+    if x.err == ERR_METADATA {
+        let mut r = rejection(
+            Stage::StageResource,
+            in "typed Expr quotation: Budget(\"metadata\")".as_bytes()
+        );
+        r.has_source = true;
+        return rejected_run(check, in r, in source);
+    }
+    if x.err == ERR_OUTPUT_LIMIT {
+        let mut r = rejection(
+            Stage::StageResource,
+            in "expanded source byte limit exceeded".as_bytes()
+        );
+        r.has_source = true;
+        return rejected_run(check, in r, in source);
+    }
     if x.err == ERR_NONE {
         return declined_run();
     }
@@ -819,10 +1043,22 @@ fn hygiene_run(check: bool, in source: Slice[u8], in x: Expanded) -> ForgeRun {
     if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
         return declined_run();
     }
-    if bind_verdict(in lowered.ast) != V_PASS || !only_functions(in lowered.ast) {
+    let bound = bind_verdict(in lowered.ast);
+    if bound == V_UNKNOWN {
         return declined_run();
     }
     let no_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if bound != V_PASS {
+        return reject_plain(
+            check,
+            in derive_stage(bound),
+            in verdict_message(bound).as_bytes(),
+            in source,
+            false,
+            in no_text.as_slice(),
+            in x
+        );
+    }
     if x.err == ERR_CATEGORY {
         return reject_plain(
             check,
@@ -854,13 +1090,6 @@ fn hygiene_run(check: bool, in source: Slice[u8], in x: Expanded) -> ForgeRun {
 // The entries of the parse header that count definitions and invocations.
 const HEADER_DEFINITIONS: u64 = 1;
 const HEADER_INVOCATIONS: u64 = 5;
-// The longest source a zero-macro run answers: the metadata and type budgets
-// of the editor check are not computed, and stay far below their limits
-// for a source this small.
-const ZERO_MACRO_MAX_BYTES: u64 = 8192;
-// The most check errors a zero-macro run writes (the budget of the
-// diagnostics is not computed, and stays far below its limit for these).
-const MAX_ANSWER_DIAGNOSTICS: u64 = 16;
 const STAGE_CHECK: Str = "check";
 const STAGE_RESOURCE: Str = "resource";
 const STAGE_UNSUPPORTED: Str = "unsupported";
@@ -877,7 +1106,7 @@ fn found_of(count: u64, sink fields: ChunkSeq[u8]) -> Found {
     if count == 0 {
         return Found::FoundClean;
     }
-    if count > MAX_ANSWER_DIAGNOSTICS {
+    if fields.len() > MAX_METADATA_BYTES {
         return Found::FoundUnknown;
     }
     Found::FoundErrors(count, fields)
@@ -885,16 +1114,9 @@ fn found_of(count: u64, sink fields: ChunkSeq[u8]) -> Found {
 
 // The check errors of `text` from the Vesper checker (the front end's, then
 // the post-checks when it is clean).
-fn checked_found(in text: Str) -> Found {
-    match checked_complete(in text) {
-        CheckedFields::Fields(count, fields) => return found_of(count, sink fields),
-        CheckedFields::Declined(reason) => {
-            if !is_clean_decline(in reason.as_slice()) {
-                return Found::FoundUnknown;
-            }
-        },
-    }
-    match post_checks_from_source(in text) {
+fn checked_found(in text: Str, in a: Ast, in regions: ChunkSeq[ForgeRegion]) -> Found {
+    let mut original = false;
+    match checked_regions(in text, in a, in regions, inout original) {
         CheckedFields::Fields(count, fields) => found_of(count, sink fields),
         CheckedFields::Declined(_) => Found::FoundUnknown,
     }
@@ -929,6 +1151,9 @@ fn guard_stage(in reason: Slice[u8]) -> Str {
 
 // The stage of a derive rejection: a mapping error is an `authority` one.
 fn derive_stage(code: u64) -> Str {
+    if resource_verdict(code) {
+        return STAGE_RESOURCE;
+    }
     if verdict_is_authority(code) {
         return STAGE_AUTHORITY;
     }
@@ -941,6 +1166,7 @@ fn reject_with(
     check: bool,
     in stage: Str,
     in message: Slice[u8],
+    in original: Slice[u8],
     in source: Slice[u8],
     expanded: bool,
     in expanded_text: Slice[u8],
@@ -954,6 +1180,7 @@ fn reject_with(
             inout stdout,
             in stage,
             in message,
+            in original,
             in source,
             expanded,
             in expanded_text,
@@ -964,7 +1191,7 @@ fn reject_with(
     }
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     error.extend(in message);
-    ForgeRun { declined: false, stdout: stdout, error: error }
+    ForgeRun { declined: false, stdout: stdout, error: error, manifest: ChunkSeq::new[u8]() }
 }
 
 fn reject_plain(
@@ -981,6 +1208,7 @@ fn reject_plain(
         in stage,
         in message,
         in source,
+        in source,
         expanded,
         in expanded_text,
         in "".as_bytes(),
@@ -994,32 +1222,35 @@ fn check_failed_message(count: u64) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in "semantic check failed (".as_bytes());
     put_u64(inout message, count);
-    message.extend(in " diagnostics)".as_bytes());
+    message.extend(in MSG_DIAGNOSTICS.as_bytes());
     message
 }
 
-// The rest of `compile_macros` for a source with no sugar, the default
-// policy and package: the binding of the source's names, the editor check of
-// the expanded text (guards, then the checker), the derivation of the
-// authority graph. `expanded` is the text the macros expanded to; `x` is the
-// map from it to `source` (`identity_map` when no macro was expanded, which
-// makes both texts the same).
+// Check the final text. The parser's name spans index `source`, while the
+// composed source map and document digest refer to `original`.
 fn checked_run(
     action: u32,
+    in grants: Grants,
+    in package: Slice[u8],
+    in original: Slice[u8],
     in source: Slice[u8],
-    in expanded: Slice[u8],
-    in x: Expanded,
-    in words: Slice[u64]
+    inout x: Expanded,
+    in words: Slice[u64],
+    in maps: ChunkSeq[u64],
+    in regions: ChunkSeq[ForgeRegion]
 ) -> ForgeRun {
     let check = action == ACTION_CHECK;
-    if expanded.len() > ZERO_MACRO_MAX_BYTES {
-        return declined_run();
-    }
-    let text = match String::from_utf8(in expanded) {
+    let utf8 = if x.ok {
+        String::from_utf8(in x.text.as_slice())
+    } else {
+        String::from_utf8(in source)
+    };
+    let text = match utf8 {
         Option::Some(t) => t,
         Option::None => return declined_run(),
     };
-    let lowered = lower_source(in text.as_str());
+    let expanded = text.as_bytes();
+    let mut lowered = lower_source(in text.as_str());
     // A source the front end finds syntax errors in is not decided here.
     if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
         return declined_run();
@@ -1031,9 +1262,9 @@ fn checked_run(
     if bound != V_PASS {
         return reject_plain(
             check,
-            in STAGE_UNSUPPORTED,
+            in derive_stage(bound),
             in verdict_message(bound).as_bytes(),
-            in source,
+            in original,
             false,
             in expanded,
             in x
@@ -1049,13 +1280,13 @@ fn checked_run(
             check,
             in guard_stage(in reason.as_bytes()),
             in reason.as_bytes(),
-            in source,
+            in original,
             true,
             in expanded,
             in x
         );
     }
-    let guarded = ast_trip(in text.as_str(), editor_limits());
+    let guarded = ast_trip_of(inout lowered.ast, editor_limits());
     if guarded == GUARD_UNKNOWN {
         return declined_run();
     }
@@ -1065,13 +1296,13 @@ fn checked_run(
             check,
             in guard_stage(in reason.as_bytes()),
             in reason.as_bytes(),
-            in source,
+            in original,
             true,
             in expanded,
             in x
         );
     }
-    match checked_found(in text.as_str()) {
+    match checked_found(in text.as_str(), in lowered.ast, in regions) {
         Found::FoundUnknown => return declined_run(),
         Found::FoundErrors(count, fields) => {
             let message = check_failed_message(count);
@@ -1079,6 +1310,7 @@ fn checked_run(
                 check,
                 in STAGE_CHECK,
                 in message.as_slice(),
+                in original,
                 in source,
                 true,
                 in expanded,
@@ -1089,8 +1321,23 @@ fn checked_run(
         },
         Found::FoundClean => {},
     }
-    let world = checked_collected(in text.as_str());
-    let derived = derive_verdict(in lowered.ast, in world);
+    let world = checked_collected_of(in lowered.ast);
+    let mut checked: Option[Typed] = Option::None;
+    let derived = if builtin_needle(in text.as_str(), in lowered.ast) {
+        V_ELABORATED
+    } else {
+        derive_verdict(
+            inout checked,
+            in text.as_str(),
+            in lowered.ast,
+            in world,
+            MAX_METADATA_BYTES,
+            in package,
+            in source,
+            in words,
+            in x
+        )
+    };
     if derived == V_UNKNOWN {
         return declined_run();
     }
@@ -1099,35 +1346,61 @@ fn checked_run(
             check,
             in derive_stage(derived),
             in verdict_message(derived).as_bytes(),
-            in source,
-            false,
+            in original,
+            derived == V_PRINTED_LIMIT,
             in expanded,
             in x
         );
     }
-    if x.ok && x.viol_token.len() != 0 {
-        let message = authority_message(in x);
+    if x.ok {
+        let mut typed = match checked {
+            Option::Some(t) => t,
+            Option::None => return declined_run(),
+        };
+        if !derive_graph(
+            inout x,
+            in source,
+            in text.as_str(),
+            in lowered.ast,
+            inout typed,
+            in grants,
+            action == ACTION_MIGRATE
+        ) {
+            return declined_run();
+        }
+    }
+    if x.viol_token.len() != 0 {
+        let message = authority_message(in x, in grants);
         return reject_plain(
             check,
             in STAGE_AUTHORITY,
             in message.as_slice(),
-            in source,
+            in original,
             false,
             in expanded,
             in x
         );
     }
     if x.ok && action == ACTION_MIGRATE {
+        put_migration(
+            inout x,
+            in words,
+            in source,
+            in original,
+            in maps,
+            grants.names_macros,
+            in lowered.ast
+        );
         if !x.mig_ok {
             return declined_run();
         }
-        if x.mig_diags != 0 {
-            let message = migrated_failure(x.mig_diags);
+        if grants.names_macros || x.mig_diags.len() != 0 {
+            let message = migrated_failure(in x.mig_diags, grants.names_macros, in lowered.ast);
             return reject_plain(
                 check,
                 in STAGE_CHECK,
                 in message.as_slice(),
-                in source,
+                in original,
                 false,
                 in expanded,
                 in x
@@ -1135,47 +1408,98 @@ fn checked_run(
         }
         let mut printed: ChunkSeq[u8] = ChunkSeq::new[u8]();
         printed.extend(in x.migrated.as_slice());
-        return ForgeRun { declined: false, stdout: printed, error: ChunkSeq::new[u8]() };
+        return ForgeRun {
+            declined: false,
+            stdout: printed,
+            error: ChunkSeq::new[u8](),
+            manifest: ChunkSeq::new[u8]()
+        };
     }
     let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if action == ACTION_CHECK {
+    if action == ACTION_CHECK || action == ACTION_LEAN {
+        let mut evidence = evidence_new();
         if x.ok {
             // The success document of a macro run: the authority graph, the
             // audits and the provenance of the expansions.
-            if !only_functions(in lowered.ast)
-                || !put_macro_success(inout stdout, in source, in words, in x)
-            {
+            let adts = match support_types(in lowered.ast) {
+                Option::Some(headers) => headers,
+                Option::None => return declined_run(),
+            };
+            if !put_macro_success(
+                in lowered.ast,
+                inout stdout,
+                in package,
+                in original,
+                in source,
+                in adts.as_slice(),
+                in words,
+                in x,
+                inout evidence
+            ) {
                 return declined_run();
             }
         } else {
             let names = function_names(in lowered.ast);
-            put_success(inout stdout, in source, in names.as_slice());
+            put_success(
+                inout stdout,
+                in package,
+                in original,
+                in expanded,
+                in names.as_slice(),
+                in x,
+                inout evidence
+            );
         }
-    } else if action == ACTION_EXPAND || (action == ACTION_MIGRATE && !x.ok) {
+        if action == ACTION_LEAN {
+            let input = match lean_lower_input_bytes(in text.as_str()) {
+                Option::Some(bytes) => bytes,
+                Option::None => return declined_run(),
+            };
+            let (ok, result) = extract_marked_text(in input.as_slice(), in evidence.markers);
+            if !ok {
+                return ForgeRun {
+                    declined: false,
+                    stdout: ChunkSeq::new[u8](),
+                    error: result,
+                    manifest: ChunkSeq::new[u8]()
+                };
+            }
+            let mut manifest = ChunkSeq::new[u8]();
+            if pretty(
+                in evidence.table.as_slice(),
+                0,
+                evidence.table.len(),
+                MAX_METADATA_BYTES,
+                inout manifest
+            )
+                != PRETTY_OK
+            {
+                return declined_run();
+            }
+            return ForgeRun {
+                declined: false,
+                stdout: result,
+                error: ChunkSeq::new[u8](),
+                manifest: manifest
+            };
+        }
+    } else if action == ACTION_EXPAND {
         stdout.extend(in expanded);
+    } else if action == ACTION_MIGRATE {
+        stdout.extend(in original);
     } else {
-        // `lean` extracts the program: a later slice.
         return declined_run();
     }
-    ForgeRun { declined: false, stdout: stdout, error: ChunkSeq::new[u8]() }
+    ForgeRun {
+        declined: false,
+        stdout: stdout,
+        error: ChunkSeq::new[u8](),
+        manifest: ChunkSeq::new[u8]()
+    }
 }
 
 const ACTION_EXPAND: u32 = 1;
+const ACTION_LEAN: u32 = 2;
 const ACTION_MIGRATE: u32 = 3;
 
 const ACTION_CHECK: u32 = 0;
-
-// `source.contains("sugar")`.
-fn contains_sugar(in source: Slice[u8]) -> bool {
-    let needle = "sugar".as_bytes();
-    if source.len() < needle.len() {
-        return false;
-    }
-    let last = wrapping_sub(source.len(), needle.len());
-    for at in 0..wrapping_add(last, 1) {
-        if same_bytes(in source[at..wrapping_add(at, needle.len())], in needle) {
-            return true;
-        }
-    }
-    false
-}

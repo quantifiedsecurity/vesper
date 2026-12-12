@@ -417,6 +417,7 @@ fn test_diagnostic(
 
 struct DiscoveredTest {
     name: String,
+    original_location: Option<(usize, usize)>,
     span: Span,
     plan: HarnessPlan,
     raw_cases: Vec<test_attrs::TestCaseAttr>,
@@ -548,6 +549,7 @@ fn discover_tests(
             };
             DiscoveredTest {
                 name: test.name,
+                original_location: None,
                 span: test.span,
                 plan: test.plan,
                 raw_cases: test.raw_cases,
@@ -1008,10 +1010,22 @@ fn bridge_diagnostics(mut error: FfiError) -> Vec<Diagnostic> {
 
 impl TestProgram {
     fn standalone(display: String, source: String) -> Result<Self, Box<FileUnitTests>> {
-        let prepared = vesper::forge_frontend::parse_compiler_source(&source, true)
+        let prepared = vesper::forge_frontend::parse_compiler_input(&source, true)
             .map_err(|d| format!("{}: {}", d.code, d.message))
-            .and_then(|(text, parsed)| {
-                TestSource::prepare_parsed(display.clone(), &mut text.into_owned(), parsed)
+            .and_then(|(text, parsed, map)| {
+                let (parsed, mut file) =
+                    TestSource::prepare_parsed(display.clone(), &mut text.into_owned(), parsed)?;
+                // Only project the declaration start. Generated expressions
+                // inside the body belong to separate source map segments.
+                if !map.is_empty() {
+                    for test in &mut file.tests {
+                        let start = test.span.start;
+                        test.original_location =
+                            vesper::forge_frontend::provenance::origin_of(&map, &(start..start))
+                                .map(|origin| location(&source, origin.original.start));
+                    }
+                }
+                Ok((parsed, file))
             });
         match prepared {
             Ok((parsed, file)) => Ok(Self {
@@ -1273,7 +1287,8 @@ fn run_unit_suite(opts: &Options) -> Result<(bool, Vec<FileUnitTests>, Option<Ev
             opts,
             world: checked.world(),
             foreign: checked.foreign(host.as_ref()),
-            bridge_module: program.imports.as_ref().map(|imports| (&*module, imports)),
+            module: &module,
+            imports: program.imports.as_ref(),
             sources: program.sources.as_ref(),
             combined: &combined,
             verdicts: verdicts.as_ref(),
@@ -1334,9 +1349,19 @@ impl VerdictInputs<'_> {
         };
         // Exact diagnostic text and dispatch outside the graph require source identity.
         let context = declarations.unwrap_or_else(|| {
-            *self
-                .source_hash
-                .get_or_init(|| blake3::hash(source().as_bytes()))
+            *self.source_hash.get_or_init(|| {
+                let mut hash = blake3::Hasher::new();
+                hash.update(source().as_bytes());
+                // Identical expanded code can carry different effect ceilings
+                // or capture permissions. Include those inputs once per module.
+                if !self.module.sugar_origins.is_empty() {
+                    const POLICY_DOMAIN: &[u8] = b"\0vesper-anvil-sugar-origins-v1\0";
+                    hash.update(POLICY_DOMAIN);
+                    serde_json::to_writer(&mut hash, &self.module.sugar_origins)
+                        .expect("sugar origins are serializable");
+                }
+                hash.finalize()
+            })
         });
         digest.push_str(&context.to_hex());
         Some(VerdictKey {
@@ -1352,7 +1377,8 @@ struct TestExecution<'a> {
     opts: &'a Options,
     world: &'a World,
     foreign: Option<(&'a ForeignChecked, &'a EvalHost)>,
-    bridge_module: Option<(&'a Module, &'a Imports)>,
+    module: &'a Module,
+    imports: Option<&'a Imports>,
     sources: Option<&'a SourceMap>,
     combined: &'a OnceCell<String>,
     verdicts: Option<&'a VerdictInputs<'a>>,
@@ -1364,7 +1390,8 @@ impl TestExecution<'_> {
             opts,
             world,
             foreign,
-            bridge_module,
+            module,
+            imports,
             sources,
             combined,
             verdicts,
@@ -1438,7 +1465,7 @@ impl TestExecution<'_> {
                 }
                 TestMode::ExpectError => {
                     let diagnostic_source = diagnostic_source();
-                    let diags = if let Some((module, imports)) = bridge_module {
+                    let diags = if let Some(imports) = imports {
                         let mut module = module.clone();
                         module
                             .items
@@ -1447,7 +1474,7 @@ impl TestExecution<'_> {
                             .err()
                             .map_or_else(Vec::new, bridge_diagnostics)
                     } else {
-                        world.check_isolated_item(&test.func)
+                        world.check_isolated_test(&test.func, module)
                     };
                     let observed: Vec<ObservedDiagnostic> = diags
                         .iter()
@@ -1741,7 +1768,11 @@ impl TestExecution<'_> {
         let mut ordered_cases = Vec::with_capacity(selected_tests.len());
         let mut file_passed = true;
         for test in &selected_tests {
-            if let Some(rep) = case_reports.remove(&test.name) {
+            if let Some(mut rep) = case_reports.remove(&test.name) {
+                if let Some((line, column)) = test.original_location {
+                    rep.line = line;
+                    rep.column = column;
+                }
                 if !rep.passed {
                     file_passed = false;
                 }

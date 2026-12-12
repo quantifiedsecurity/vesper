@@ -4,7 +4,7 @@
 use @vesper/ast::{ArgNode, Ast, ExprNode, FnNode, ItemNode, expr_at, list_at, list_len, none};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, PULSE_CANCEL};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, default_type};
 use self::codegen_policy::{CodegenBounds, permits_codegen_row};
 use @vesper/check-core-typing::ints::{Lit as IntLit, fits, int_bits, int_unsigned};
@@ -34,6 +34,7 @@ const IR_INDEX: u8 = 6;
 const IR_UNARY: u8 = 7;
 const IR_BINARY: u8 = 8;
 const IR_ASSIGN: u8 = 9;
+const IR_BLOCK: u8 = 10;
 const IR_RANGE: u8 = 17;
 const IR_CLOSURE: u8 = 21;
 const ALL_HIGH_BITS: u64 = 18446744073709551615;
@@ -68,6 +69,7 @@ pub enum PolicyFailureKind: _ {
     Access = 2,
     Effect = 3,
     CodegenEffect = 4,
+    Unhandled = 5,
 }
 
 pub copy struct PolicyFailure {
@@ -77,8 +79,8 @@ pub copy struct PolicyFailure {
 
 // Keep the success path allocation-free: zero is success, the low
 // bits are the kind, and the rest are the region index plus one.
-const POLICY_FAILURE_KIND_BITS: u32 = 2;
-const POLICY_FAILURE_KIND_MASK: u64 = 3;
+const POLICY_FAILURE_KIND_BITS: u32 = 3;
+const POLICY_FAILURE_KIND_MASK: u64 = 7;
 pub const POLICY_OK: u64 = 0;
 pub const POLICY_BAD_METADATA: u64 = 1;
 // No sugar fault uses a zero kind.
@@ -725,6 +727,19 @@ fn runtime_failure_row(inout ctx: Ctx) -> u32 {
     failure_row(inout ctx.names, inout ctx.types, error_ty)
 }
 
+// The operation is in the supplied block. Attribute a missing handler
+// to its enclosing call, without treating the block as template code.
+pub fn unhandled_child(in src: PolicyInputs, call: PolicySpan) -> u64 {
+    for i in 0..src.policies.regions.len() {
+        if let Option::Some(region) = src.policies.regions.try_get(i) {
+            if contains(region.span, call) && !caller_supplied(in src.policies, region, call) {
+                return policy_fault(PolicyFailureKind::Unhandled, i);
+            }
+        }
+    }
+    POLICY_BAD_METADATA
+}
+
 pub fn effect_failure(
     in names: Names,
     in types: Types,
@@ -732,13 +747,34 @@ pub fn effect_failure(
     site: PolicySpan,
     actual: u32
 ) -> u64 {
+    scoped_effect_failure(in names, in types, in src, site, actual, Option::None)
+}
+
+pub fn scoped_effect_failure(
+    in names: Names,
+    in types: Types,
+    in src: PolicyInputs,
+    site: PolicySpan,
+    actual: u32,
+    timer: Option[PolicySpan]
+) -> u64 {
     for i in 0..src.policies.regions.len() {
         match src.policies.regions.try_get(i) {
             Option::Some(region) => {
                 if contains(region.span, site) && !caller_supplied(in src.policies, region, site) {
                     match src.rows.try_get(i) {
                         Option::Some(declared) => {
-                            if !permits_effects(in names, in types, declared, actual) {
+                            let local = match timer {
+                                Option::Some(scope) => contains(region.span, scope),
+                                Option::None => false,
+                            };
+                            if !permits_scoped_effects(
+                                in names,
+                                in types,
+                                declared,
+                                actual,
+                                local
+                            ) {
                                 return policy_fault(PolicyFailureKind::Effect, i);
                             }
                         },
@@ -983,6 +1019,87 @@ fn unresolved_operation(in src: PolicyInputs, site: PolicySpan) -> u64 {
     POLICY_BAD_METADATA
 }
 
+// As in linear::walk_lent_closure, a literal passed directly to an
+// in parameter of non-copy function type is lent until the call returns.
+// Check the resolved signature and the actual argument index. A spelling
+// or a matching function type on its own cannot certify the loan.
+fn lent_argument(in ctx: Ctx, in a: IrAst, id: u64, in checked_calls: ChunkSeq[bool]) -> bool {
+    for i in 0..a.exs.len() {
+        let call = a.ex(i);
+        if call.kind != IR_CALL || !checked_calls.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let callee = a.ex(call.a);
+        if callee.kind != IR_NAME {
+            continue;
+        }
+        let index = a.fn_index(wrapping_u32(callee.a));
+        if index == ALL_HIGH_BITS {
+            continue;
+        }
+        let f = a.function(index);
+        if call.n != f.param_count {
+            continue;
+        }
+        for j in 0..call.n {
+            let arg = a.x(wrapping_add(call.b, wrapping_add(wrapping_mul(j, CALL_ARG_WORDS), 1)));
+            if arg == id {
+                let pm = a.param(wrapping_add(f.param_start, j));
+                return pm.proj_count == 0
+                    && pm.pass == TyPass::In
+                    && ctx.types.kind(pm.ty) == TyKind::Fn
+                    && ctx.types.node(pm.ty).mode != TyMode::Copy;
+            }
+        }
+    }
+    false
+}
+
+// A nullary wrapper around a caller block contributes no bindings or
+// authored body operations. Require a checked signature, an entire block
+// hole in every enclosing template, and captures either lent or copied.
+fn caller_block_closure(
+    inout ctx: Ctx,
+    in a: IrAst,
+    in src: PolicyInputs,
+    site: PolicySpan,
+    id: u64,
+    in checked_calls: ChunkSeq[bool]
+) -> bool {
+    let closure = a.ex(id);
+    if closure.n != 0 || closure.m != 0 || closure.c >= a.exs.len() {
+        return false;
+    }
+    let body = a.ex(closure.c);
+    let signature = ctx.world.expr_type(closure.s0, closure.s1);
+    if body.kind != IR_BLOCK
+        || widen_u64(signature) >= ctx.types.nodes.len()
+        || ctx.types.kind(signature) != TyKind::Fn
+    {
+        return false;
+    }
+    let block = match resolved_span(in src, body.s0, body.s1) {
+        Option::Some(span) => span,
+        Option::None => return false,
+    };
+    if !contains(site, block) || authored_operation(in src.policies, block) {
+        return false;
+    }
+    if lent_argument(in ctx, in a, id, in checked_calls) {
+        return true;
+    }
+    for i in 0..a.exs.len() {
+        let value = a.ex(i);
+        if value.kind != IR_NAME || value.s0 < body.s0 || value.s1 > body.s1 {
+            continue;
+        }
+        if primitive_operand_pass(inout ctx, in a, i, TyPass::Sink) != TyPass::In {
+            return false;
+        }
+    }
+    true
+}
+
 // Check after the checker has installed typed spans in the world. The
 // canonical sequence resolver determines passes for the actual receiver
 // type, not just a method-name spelling that may name a different function.
@@ -1020,8 +1137,14 @@ pub fn primitive_failure(
             continue;
         }
         if call.kind == IR_CLOSURE {
-            // The Stage 2 expression checker does not establish ownership
-            // facts for an authored closure body. Caller holes are exempt.
+            // The type checker also records timer callbacks with an
+            // explicit lexical handler. Their authored operations are
+            // checked individually, including the clock and recovery.
+            if checked_calls.try_get(eid).unwrap_or(false)
+                || caller_block_closure(inout ctx, in a, in src, site, eid, in checked_calls)
+            {
+                continue;
+            }
             return unresolved_operation(in src, site);
         }
         if call.kind != IR_CALL {
@@ -1105,7 +1228,9 @@ fn file_has_policy(in policies: SugarPolicies, file: u64) -> bool {
 }
 
 pub fn policy_pass(mode: u8) -> u64 {
-    if mode == ARG_INOUT {
+    if mode == TyPass::Out {
+        PASS_OUT
+    } else if mode == ARG_INOUT {
         PASS_INOUT
     } else if mode == ARG_SINK {
         PASS_SINK
@@ -1146,7 +1271,6 @@ fn module_access_fault(
     in bases: ChunkSeq[u64],
     in modules: ChunkSeq[AssembledModule]
 ) -> u64 {
-    let mut name = String::new();
     for i in 0..modules.len() {
         match modules.try_get(i) {
             Option::Some(m) => {
@@ -1161,6 +1285,9 @@ fn module_access_fault(
                 for j in 0..m.ast.exprs.len() {
                     let e = expr_at(in m.ast, wrapping_u32(j));
                     if e.kind == EXPR_ASSIGN {
+                        // resolve_into appends. The second field store must
+                        // see its own operator, not both assignments.
+                        let mut name = String::new();
                         if !m.ast.names.resolve_into(symbol_from_id(e.a), inout name) {
                             return POLICY_BAD_METADATA;
                         }
@@ -1333,6 +1460,16 @@ fn same_effect(in names: Names, in types: Types, allowed: EffNode, actual: EffNo
 // with the enclosing function's permissions. Caller holes are handled by
 // the region lookup before any call to this predicate.
 pub fn permits_effects(in names: Names, in types: Types, allowed: u32, actual: u32) -> bool {
+    permits_scoped_effects(in names, in types, allowed, actual, false)
+}
+
+fn permits_scoped_effects(
+    in names: Names,
+    in types: Types,
+    allowed: u32,
+    actual: u32,
+    timer: bool
+) -> bool {
     if widen_u64(allowed) >= types.rows.len() || widen_u64(actual) >= types.rows.len() {
         return false;
     }
@@ -1343,7 +1480,7 @@ pub fn permits_effects(in names: Names, in types: Types, allowed: u32, actual: u
     }
     for i in 0..widen_u64(b.n) {
         let got = types.effect_at(wrapping_add(widen_u64(b.a), i));
-        let mut found = false;
+        let mut found = timer && got.n == 0 && names.spells(got.name, in PULSE_CANCEL.as_bytes());
         for k in 0..widen_u64(a.n) {
             let cap = types.effect_at(wrapping_add(widen_u64(a.a), k));
             if same_effect(in names, in types, cap, got) {

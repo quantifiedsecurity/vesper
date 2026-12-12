@@ -1,0 +1,124 @@
+// Forge provenance for an already checked module. Only expanded functions
+// have records. The module digest covers both expanded and plain functions.
+use self::ast::{Ast};
+use self::build::{B, D_DEF, K_DEF, T_STRING};
+use self::module::{Defs, Ordered};
+use @vesper/check-data::util::{inc, u32_at};
+
+const SUFFIX: Str = "$macro_provenance";
+const MODULE_MARKER: Str = "vesper$macro_provenance";
+
+copy struct Owner {
+    name: u64,
+    digest: u64,
+    end: u64,
+}
+
+pub struct MacroMarkers {
+    pub module_digest: ChunkSeq[u8],
+    text: ChunkSeq[u8],
+    owners: ChunkSeq[Owner],
+}
+
+pub fn empty_markers() -> MacroMarkers {
+    MacroMarkers {
+        module_digest: ChunkSeq::new[u8](),
+        text: ChunkSeq::new[u8](),
+        owners: ChunkSeq::new[Owner]()
+    }
+}
+
+pub fn mark_function(inout m: MacroMarkers, in name: Slice[u8], in digest: Slice[u8]) {
+    let start = m.text.len();
+    m.text.extend(in name);
+    let at = m.text.len();
+    m.text.extend(in digest);
+    m.owners.push(Owner { name: start, digest: at, end: m.text.len() });
+}
+
+fn marker(inout b: B, name: u32, in digest: Slice[u8]) {
+    b.w(D_DEF);
+    b.w(K_DEF);
+    b.name(name);
+    b.w(0);
+    b.global(in "String");
+    b.w(T_STRING);
+    let value = b.names.intern(in digest);
+    b.sym(value);
+}
+
+fn emit_owned(
+    inout b: B,
+    in m: MacroMarkers,
+    in ast: Ast,
+    in defs: Defs,
+    in order: Ordered,
+    inout seen: ChunkSeq[bool]
+) -> u64 {
+    let mut count: u64 = 0;
+    for member in order.members {
+        let def = match defs.defs.try_get(member) {
+            Option::Some(d) => d,
+            Option::None => continue,
+        };
+        let owner = ast.function(def.owner).name;
+        for i in 0..m.owners.len() {
+            if let Option::Some(row) = m.owners.try_get(i) {
+                if b.names.spells(owner, in m.text[row.name..row.digest]) {
+                    let name = b.joined(in "", def.key, in SUFFIX);
+                    marker(inout b, name, in m.text[row.digest..row.end]);
+                    seen.try_set(i, true);
+                    count = inc(count);
+                }
+            }
+        }
+    }
+    count
+}
+
+pub fn emit_markers(
+    inout b: B,
+    in m: MacroMarkers,
+    in ast: Ast,
+    in defs: Defs,
+    in exec: Ordered,
+    in companions: Defs,
+    in fuel: Ordered,
+    in contracts: ChunkSeq[u32]
+) -> u64 {
+    if m.module_digest.len() == 0 {
+        return 0;
+    }
+    let mut seen = ChunkSeq::new[bool]();
+    for _ in 0..m.owners.len() {
+        seen.push(false);
+    }
+    let mut count = emit_owned(inout b, in m, in ast, in defs, in exec, inout seen);
+    count = wrapping_add(
+        count,
+        emit_owned(inout b, in m, in ast, in companions, in fuel, inout seen)
+    );
+    for i in 0..contracts.len() {
+        let owner = u32_at(in contracts, i);
+        for row in m.owners {
+            if b.names.spells(owner, in m.text[row.name..row.digest]) {
+                let contract = b.joined(in "", owner, in "$contract");
+                let admissible = b.joined(in "", owner, in "$admissible");
+                let first = b.joined(in "", contract, in SUFFIX);
+                let second = b.joined(in "", admissible, in SUFFIX);
+                marker(inout b, first, in m.text[row.digest..row.end]);
+                marker(inout b, second, in m.text[row.digest..row.end]);
+                count = inc(inc(count));
+            }
+        }
+    }
+    for marked in seen {
+        if !marked {
+            b.fail(in "macro provenance: expanded function has no Lean declaration");
+            return 0;
+        }
+    }
+    let name = b.intern(in MODULE_MARKER);
+    marker(inout b, name, in m.module_digest.as_slice());
+    inc(count)
+}

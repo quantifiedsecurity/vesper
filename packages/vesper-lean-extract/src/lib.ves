@@ -51,6 +51,7 @@ use self::ast::{Ast, read_ast};
 use self::ast_lower::{ast_from_lowering};
 use self::contract::{Contracts, contracts, contracts_from_lowering, read_contracts};
 use self::module::{defs_new, K_NONCOMPUTABLE, emit_ordered, order, references_symbol, take_module};
+use self::markers::{MacroMarkers, empty_markers, emit_markers};
 use self::input::{Effects};
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::world::{World};
@@ -515,7 +516,14 @@ pub fn extract_report_bytes_from_lowering(in input: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 pub fn extract_text_bytes_from_lowering(in input: Slice[u8]) -> (bool, ChunkSeq[u8]) {
-    let r#out = module_bytes_from_lowering(in input, false);
+    let markers = empty_markers();
+    extract_marked_text(in input, in markers)
+}
+
+// Forge supplies digests from the checked artifact. Add declarations
+// before printing, while the owner of each CFG block is still known.
+pub fn extract_marked_text(in input: Slice[u8], in markers: MacroMarkers) -> (bool, ChunkSeq[u8]) {
+    let r#out = marked_module(in input, false, in markers);
     let prefix = ERROR_PREFIX.as_bytes();
     let plen = prefix.len();
     if r#out.len() >= plen {
@@ -542,6 +550,11 @@ pub fn extract_text_bytes_from_lowering(in input: Slice[u8]) -> (bool, ChunkSeq[
 }
 
 fn module_bytes_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u8] {
+    let markers = empty_markers();
+    marked_module(in bytes, full, in markers)
+}
+
+fn marked_module(in bytes: Slice[u8], full: bool, in markers: MacroMarkers) -> ChunkSeq[u8] {
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes);
     let mut lower_ast = read_lower_ast(inout reader, in bytes, in ctx);
@@ -569,7 +582,8 @@ fn module_bytes_from_lowering(in bytes: Slice[u8], full: bool) -> ChunkSeq[u8] {
         sink effects,
         sink all_contracts,
         full,
-        true
+        true,
+        in markers
     )
 }
 
@@ -586,6 +600,7 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
     let ast = read_ast(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let effects = read_effects(inout reader, in bytes, in input_ctx.nmap, in input_ctx.tmap);
     let all_contracts = read_contracts(inout reader, in bytes, in input_ctx.nmap);
+    let markers = empty_markers();
     let r#out = module_bytes_core(
         sink input_ctx,
         sink program,
@@ -594,7 +609,8 @@ fn module_text(in bytes: Slice[u8], full: bool) -> ChunkSeq[u64] {
         sink effects,
         sink all_contracts,
         full,
-        false
+        false,
+        in markers
     );
     pack_text(in r#out)
 }
@@ -607,7 +623,8 @@ fn module_bytes_core(
     sink effects: Effects,
     sink all_contracts: Contracts,
     full: bool,
-    from_lowering: bool
+    from_lowering: bool,
+    in markers: MacroMarkers
 ) -> ChunkSeq[u8] {
     let mut lean_builder = builder(names_new());
     lean_builder.names = input_ctx.names;
@@ -659,6 +676,11 @@ fn module_bytes_core(
             continue;
         }
         let program_entry = u32_at(in ctx.env.fn_by_name, widen_u64(func.name));
+        // Abstract trait methods contribute signatures and totality entries.
+        // They have neither a lowered definition nor a structured body.
+        if program_entry == 0 && func.body == NONE {
+            continue;
+        }
         lean_builder.words.clear();
         lean_builder.failed = false;
         lean_builder.err.clear();
@@ -747,6 +769,10 @@ fn module_bytes_core(
                 let ok1 = reason_starts.try_set(i, reasons.len());
                 reasons.extend(in lean_builder.err.as_slice());
                 let ok2 = reason_ends.try_set(i, reasons.len());
+                // An unavailable fuel companion is recorded as partial.
+                // Its diagnostic must not fail the executable module.
+                lean_builder.failed = false;
+                lean_builder.err.clear();
             } else {
                 status.push(FUEL);
                 let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -861,8 +887,22 @@ fn module_bytes_core(
     for k in 0..contract_words.len() {
         lean_builder.w(u64_at(in contract_words, k));
     }
-    lean_builder
-        .fill(module_count_at, add(add(head_count, contract_count), add(exec_count, fuel_count)));
+    let marker_count = emit_markers(
+        inout lean_builder,
+        in markers,
+        in ctx.ast,
+        in defs,
+        in exec,
+        in kept,
+        in fuel_ordered,
+        in contract_names
+    );
+    if lean_builder.failed {
+        put_error(inout r#out, in lean_builder.err.as_slice());
+        return r#out;
+    }
+    let decl_count = add(add(head_count, contract_count), add(exec_count, fuel_count));
+    lean_builder.fill(module_count_at, add(decl_count, marker_count));
     let pool = match String::from_utf8(in lean_builder.names.text.as_slice()) {
         Option::Some(s) => s,
         Option::None => String::new(),

@@ -1,7 +1,6 @@
-// `vesper forge` of a source with no macro, no sugar and the default policy
-// (#6623, slice 2): the stages of `compile_macros` after the macro parse,
-// decided on the module's AST and the checker's collected world instead of
-// running Rust's frontend.
+// Forge binding and authority checks on the module's AST and the
+// checker's collected world. The same rules apply to plain functions
+// and the results of expanding quotations.
 //
 //   `bind_verdict`   `authority::bind_source`: reserved and duplicate names;
 //   `derive_verdict` `authority::derive_expanded` over the checked module:
@@ -13,13 +12,23 @@
 // `V_UNKNOWN`: the source needs a decision this port does not make, and the
 // caller declines it. A rejection is only ever answered when every earlier
 // check of Rust's order is known to pass.
+use self::scope::{D_EFFECT, D_OP, Defs, def_add, def_name, defs_new, PACKAGE_SOURCE};
+use self::expand::{field};
+use self::success::{put_byte_array, binding_metadata};
+use self::render::{Expanded};
 use @vesper/ast::{
-    AdtNode, Ast, EffectDeclNode, EffectNode, EffectsNode, ExprNode, FieldNode, FnNode, GenericNode,
-    ItemNode, ParamNode, PatNode, StmtNode, TypeNode, VariantNode, ClauseNode, ArgNode, expr_at,
-    list_at, list_len, none, pat_at, type_at
+    AdtNode, Ast, EffectDeclNode, EffectNode, EffectsNode, ExprNode, FnNode, GenericNode, ItemNode,
+    ParamNode, PatNode, StmtNode, TypeNode, ArgNode, expr_at, list_at, list_len, none, pat_at,
+    type_at
 };
+use @vesper/ast::hir_json::{function_map_bytes, data_header, function_header};
 use @vesper/check-collect::{Collected, Table, key_text, name_text, sorted_keys};
 use @vesper-std/arena::{idx_from_raw};
+use @vesper/json-doc::json::{put, put_string};
+use @vesper/check-lower-input::{typed_of, Typed};
+use @vesper/check-data::types::{display, Types, TyKind};
+use @vesper/place-ir::json::{json_type};
+use @vesper/editor-guard::{editor_limits};
 
 // ----------------------------------------------------------------- verdicts
 
@@ -46,6 +55,26 @@ pub const V_OPERATION_LOCAL_GENERIC: u64 = 16;
 pub const V_FUNCTION_MAPPING: u64 = 17;
 pub const V_TYPE_MAPPING: u64 = 18;
 pub const V_EFFECT_MAPPING: u64 = 19;
+pub const V_SOURCE_MODEL: u64 = 20;
+pub const V_ELABORATED: u64 = 21;
+pub const V_HEADER_MAPPING: u64 = 22;
+pub const V_IR_LIMIT: u64 = 23;
+pub const V_IR_TYPE_LIMIT: u64 = 24;
+pub const V_SCOPE_LIMIT: u64 = 25;
+pub const V_PRINTED_LIMIT: u64 = 26;
+pub const V_DEFINITION_LIMIT: u64 = 27;
+pub const V_NAME_LIMIT: u64 = 28;
+const V_DEPTH_LIMIT: u64 = 29;
+
+pub fn resource_verdict(code: u64) -> bool {
+    code == V_IR_LIMIT
+        || code == V_IR_TYPE_LIMIT
+        || code == V_SCOPE_LIMIT
+        || code == V_PRINTED_LIMIT
+        || code == V_DEFINITION_LIMIT
+        || code == V_NAME_LIMIT
+        || code == V_DEPTH_LIMIT
+}
 
 // The `AuthorityFailure` text of a rejection.
 pub fn verdict_message(code: u64) -> Str {
@@ -65,8 +94,18 @@ pub fn verdict_message(code: u64) -> Str {
         V_CLOSURE => "closure_authority_not_supported",
         V_HANDLER => "handler_authority_not_supported",
         V_OPERATION_LOCAL_GENERIC => "operation_local_generic_context",
+        V_SOURCE_MODEL => "source_model_context",
+        V_ELABORATED => "elaborated_or_model_context",
+        V_HEADER_MAPPING => "checked_function_header",
         V_FUNCTION_MAPPING => "checked_function_mapping",
         V_TYPE_MAPPING => "checked_type_mapping",
+        V_IR_LIMIT => "ir_preflight_limit",
+        V_IR_TYPE_LIMIT => "ir_type_preflight_limit",
+        V_SCOPE_LIMIT => "ir_scope_preflight_limit",
+        V_PRINTED_LIMIT => "analysis printed type budget exceeded",
+        V_DEFINITION_LIMIT => "definition_limit",
+        V_NAME_LIMIT => "definition_name_limit",
+        V_DEPTH_LIMIT => "authority_depth_limit",
         _ => "checked_effect_mapping",
     }
 }
@@ -74,24 +113,25 @@ pub fn verdict_message(code: u64) -> Str {
 // Whether the rejection is a `Mapping` error of the derive (stage
 // `authority`) rather than an `Unsupported` one (stage `unsupported`).
 pub fn verdict_is_authority(code: u64) -> bool {
-    code == V_FUNCTION_MAPPING || code == V_TYPE_MAPPING || code == V_EFFECT_MAPPING
+    code == V_FUNCTION_MAPPING
+        || code == V_TYPE_MAPPING
+        || code == V_EFFECT_MAPPING
+        || code == V_HEADER_MAPPING
 }
 
 // ------------------------------------------------------------------- limits
 
 // `AuthorityLimits::default()`.
 const MAX_DEFINITIONS: u64 = 512;
-const MAX_DEPTH: u64 = 48;
+pub const MAX_DEPTH: u64 = 48;
 // Definitions `bind_source` adds beyond the source's: the builtin five.
 const BUILTIN_DEFINITIONS: u64 = 5;
-// A source whose derive budgets this port bounds without Rust's types: the
-// AST nodes, bindings and branches the walk counts must stay below these, so
-// that the lowering, scope and type allowances of `derive_inner` (which scale
-// with them) fit the authority budgets whatever the types print as.
-const MAX_WALK_NODES: u64 = 120;
-const MAX_WALK_BINDINGS: u64 = 40;
-const MAX_WALK_ALLOWANCE: u64 = 2400;
-const MAX_WALK_NAME_BYTES: u64 = 64;
+const MAX_IR_NODES: u64 = 8192;
+const NAME_BYTES: u64 = 1024;
+const SCOPE_NAME_COPIES: u64 = 2;
+const SCOPE_ENTRY_BYTES: u64 = 32;
+const SPACE: u8 = 32;
+const LF: u8 = 10;
 const ALLOWANCE_NODE_FACTOR: u64 = 16;
 const ALLOWANCE_BRANCH_FACTOR: u64 = 8;
 const ALLOWANCE_FUNCTION_FACTOR: u64 = 8;
@@ -165,21 +205,7 @@ fn adt_node(in a: Ast, i: u32) -> AdtNode {
     )
 }
 
-fn variant_node(in a: Ast, i: u32) -> VariantNode {
-    a.variants.get_or(
-        idx_from_raw[VariantNode](i),
-        VariantNode { name: none(), fields: none(), named: false }
-    )
-}
-
-fn field_node(in a: Ast, i: u32) -> FieldNode {
-    a.fields.get_or(
-        idx_from_raw[FieldNode](i),
-        FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 }
-    )
-}
-
-fn fn_node(in a: Ast, i: u32) -> FnNode {
+pub fn fn_node(in a: Ast, i: u32) -> FnNode {
     a.fns.get_or(
         idx_from_raw[FnNode](i),
         FnNode {
@@ -250,13 +276,6 @@ fn arg_node(in a: Ast, i: u32) -> ArgNode {
     )
 }
 
-fn clause_node(in a: Ast, i: u32) -> ClauseNode {
-    a.clauses.get_or(
-        idx_from_raw[ClauseNode](i),
-        ClauseNode { name: none(), pats: none(), body: none() }
-    )
-}
-
 // The length of a list that may be absent.
 fn count_of(in a: Ast, list: u32) -> u64 {
     if list == none() {
@@ -316,6 +335,10 @@ fn has_sym(in set: ChunkSeq[u32], sym: u32) -> bool {
 fn reserved(in a: Ast, sym: u32) -> bool {
     let t = name_text(in a, sym);
     let b = t.as_bytes();
+    builtin_type(in b) || same_bytes(in b, in "Fail".as_bytes()) || is_wrapping(in b)
+}
+
+pub fn builtin_type(in b: Slice[u8]) -> bool {
     same_bytes(in b, in "u8".as_bytes())
         || same_bytes(in b, in "u32".as_bytes())
         || same_bytes(in b, in "u64".as_bytes())
@@ -325,9 +348,7 @@ fn reserved(in a: Ast, sym: u32) -> bool {
         || same_bytes(in b, in "Unit".as_bytes())
         || same_bytes(in b, in "Never".as_bytes())
         || same_bytes(in b, in "String".as_bytes())
-        || same_bytes(in b, in "Fail".as_bytes())
         || builtin_adt(in b)
-        || is_wrapping(in b)
 }
 
 // The `Option`, `Result`, `RuntimeError` and `ArithOverflow` types `derive`
@@ -365,15 +386,268 @@ fn declarations(in a: Ast) -> Decls {
     d
 }
 
-// Whether every item of the module is a function.
-pub fn only_functions(in a: Ast) -> bool {
+// Source effects come before the lower-case functions and macros in the
+// registry. Operation nodes follow the functions in the lookup table,
+// while the graph digest lists them before functions, in declaration
+// order within each effect. Keep those orders separate.
+pub struct Effects {
+    pub paths: Defs,
+    pub names: ChunkSeq[u64],
+    pub ops: ChunkSeq[u64],
+    pub by_rank: ChunkSeq[u64],
+    pub headers: ChunkSeq[u8],
+    // Generic names in declaration order. Symbols from the masked source
+    // are local to its AST, so retain their spellings for checked calls.
+    pub params: ChunkSeq[u64],
+    pub offsets: ChunkSeq[u64],
+    pub spellings: ChunkSeq[u8],
+    // Slots for concrete effect requirements. Grants apply to the owner.
+    pub owners: ChunkSeq[u64],
+    pub arguments: ChunkSeq[u8],
+    pub display: ChunkSeq[u8],
+    pub display_ends: ChunkSeq[u64],
+    pub boundaries: ChunkSeq[u64],
+    pub sorted: ChunkSeq[u64],
+}
+
+pub fn empty_effects() -> Effects {
+    Effects {
+        paths: defs_new(),
+        names: ChunkSeq::new[u64](),
+        ops: ChunkSeq::new[u64](),
+        by_rank: ChunkSeq::new[u64](),
+        headers: ChunkSeq::new[u8](),
+        params: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        spellings: ChunkSeq::new[u8](),
+        owners: ChunkSeq::new[u64](),
+        arguments: ChunkSeq::new[u8](),
+        display: ChunkSeq::new[u8](),
+        display_ends: ChunkSeq::new[u64](),
+        boundaries: ChunkSeq::new[u64](),
+        sorted: ChunkSeq::new[u64]()
+    }
+}
+
+fn operation_header(in a: Ast, op: FnNode, inout dst: ChunkSeq[u8]) -> bool {
+    let names = ChunkSeq::new[u64]();
+    match function_header(in a, op, in "".as_bytes(), in names.as_slice()) {
+        Option::Some(header) => {
+            put_byte_array(inout dst, in header.as_slice());
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn generic_node(in a: Ast, id: u32) -> GenericNode {
+    a.generics.get_or(
+        idx_from_raw[GenericNode](id),
+        GenericNode { name: none(), bound: MODE_COPY, row: false }
+    )
+}
+
+pub fn parameterized(in effects: Effects, owner: u64) -> bool {
+    field(effects.params, owner) != field(effects.params, wrapping_add(owner, 1))
+}
+
+pub fn source_effects(in a: Ast, functions: u64) -> Option[Effects] {
     let d = declarations(in a);
-    d.fns.len() == a.m_items.len()
+    let mut result = empty_effects();
+    let mut order = ChunkSeq::new[u32]();
+    for id in d.effects {
+        let e = effect_decl_node(in a, id);
+        let name = name_text(in a, e.name);
+        let mut at = order.len();
+        order.push(id);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let prior = order.try_get(wrapping_sub(at, 1)).unwrap_or(none());
+            let other = effect_decl_node(in a, prior);
+            if !bytes_less(in name.as_bytes(), in name_text(in a, other.name).as_bytes()) {
+                break;
+            }
+            order.try_set(at, prior);
+            at = wrapping_sub(at, 1);
+        }
+        order.try_set(at, id);
+    }
+    result.params.push(0);
+    result.boundaries.push(0);
+    result.display_ends.push(0);
+    result.offsets.push(0);
+    for id in order {
+        let e = effect_decl_node(in a, id);
+        let name = name_text(in a, e.name);
+        let index = result.names.len();
+        let row = def_add(
+            inout result.paths,
+            in name.as_bytes(),
+            D_EFFECT,
+            PACKAGE_SOURCE,
+            0,
+            index
+        );
+        result.names.push(row);
+        result.by_rank.push(row);
+        if index != 0 {
+            put(inout result.headers, in ",");
+        }
+        put_string(inout result.headers, in name.as_bytes());
+        put(inout result.headers, in ":");
+        let mut header = ChunkSeq::new[u8]();
+        put(inout header, in "{\"name\":");
+        put_string(inout header, in name.as_bytes());
+        result.owners.push(index);
+        result.boundaries.push(0);
+        result.display_ends.push(0);
+        result.sorted.push(index);
+        put(inout header, in ",\"generics\":[");
+        for i in 0..count_of(in a, e.generics) {
+            let g = generic_node(in a, list_at(in a, e.generics, i));
+            if i != 0 {
+                put(inout header, in ",");
+            }
+            let param = name_text(in a, g.name);
+            result.spellings.extend(in param.as_bytes());
+            result.offsets.push(result.spellings.len());
+            put(inout header, in "{\"name\":");
+            put_string(inout header, in param.as_bytes());
+            put(inout header, in ",\"bound\":");
+            put_mode(inout header, g.bound);
+            put(
+                inout header,
+                in if g.row {
+                    ",\"row\":true}"
+                } else {
+                    ",\"row\":false}"
+                }
+            );
+        }
+        result.params.push(wrapping_sub(result.offsets.len(), 1));
+        put(inout header, in "],\"linear\":");
+        put(inout header, in if e.linear { "true" } else { "false" });
+        put(inout header, in ",\"ops\":[");
+        for i in 0..count_of(in a, e.ops) {
+            let op = fn_node(in a, list_at(in a, e.ops, i));
+            if i != 0 {
+                put(inout header, in ",");
+            }
+            if !operation_header(in a, op, inout header) {
+                return Option::None;
+            }
+            let mut path = name_text(in a, e.name);
+            path.push_str(in "::");
+            path.push_str(in name_text(in a, op.name).as_str());
+            let node = wrapping_add(functions, result.ops.len());
+            let member = def_add(
+                inout result.paths,
+                in path.as_bytes(),
+                D_OP,
+                PACKAGE_SOURCE,
+                node,
+                index
+            );
+            result.ops.push(member);
+            let mut pos = result.by_rank.len();
+            result.by_rank.push(member);
+            loop {
+                let prior = field(result.by_rank, wrapping_sub(pos, 1));
+                let previous = def_name(in result.paths, prior);
+                if prior == row || !bytes_less(in path.as_bytes(), in previous.as_slice()) {
+                    break;
+                }
+                result.by_rank.try_set(pos, prior);
+                pos = wrapping_sub(pos, 1);
+            }
+            result.by_rank.try_set(pos, member);
+        }
+        put(inout header, in "]}");
+        put_byte_array(inout result.headers, in header.as_slice());
+    }
+    Option::Some(result)
+}
+
+pub const MODE_COPY: u8 = 0;
+const MODE_AFFINE: u8 = 1;
+
+fn put_mode(inout text: ChunkSeq[u8], mode: u8) {
+    if mode == MODE_COPY {
+        put(inout text, in "\"Copy\"");
+    } else if mode == MODE_AFFINE {
+        put(inout text, in "\"Affine\"");
+    } else {
+        put(inout text, in "\"Linear\"");
+    }
+}
+
+// The migrated sugar must declare what the generated call's signature
+// permits, even when its current body is pure. Report each effect once
+// per invocation, in call order and then declaration order.
+pub fn declared_effects(in a: Ast, in name: Slice[u8], inout marked: ChunkSeq[u32]) -> bool {
+    let d = declarations(in a);
+    for id in d.fns {
+        let f = fn_node(in a, id);
+        if same_bytes(in name, in name_text(in a, f.name).as_bytes()) {
+            let row = effects_node(in a, f.effects);
+            for i in 0..count_of(in a, row.instances) {
+                let label = effect_node(in a, list_at(in a, row.instances, i)).name;
+                if !has_sym(in marked, label) {
+                    marked.push(label);
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+// The sorted AdtHeader map in the bindings digest. Types are identified
+// by their headers, with no spans or bodies in the signed bytes.
+pub fn support_types(in a: Ast) -> Option[ChunkSeq[u8]] {
+    let d = declarations(in a);
+    let mut order = ChunkSeq::new[u32]();
+    for id in d.adts {
+        let name = name_text(in a, adt_node(in a, id).name);
+        let mut at = order.len();
+        order.push(id);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let prior = order.try_get(wrapping_sub(at, 1)).unwrap_or(none());
+            let other = name_text(in a, adt_node(in a, prior).name);
+            if !bytes_less(in name.as_bytes(), in other.as_bytes()) {
+                break;
+            }
+            order.try_set(at, prior);
+            at = wrapping_sub(at, 1);
+        }
+        order.try_set(at, id);
+    }
+    let mut headers = ChunkSeq::new[u8]();
+    for id in order {
+        let adt = adt_node(in a, id);
+        let name = name_text(in a, adt.name);
+        if headers.len() != 0 {
+            put(inout headers, in ",");
+        }
+        put_string(inout headers, in name.as_bytes());
+        put(inout headers, in ":");
+        let text = data_header(in a, adt)?;
+        put_byte_array(inout headers, in text.as_slice());
+    }
+    Option::Some(headers)
 }
 
 // `bind_source`: the first refusal of the registration, in Rust's order.
 pub fn bind_verdict(in a: Ast) -> u64 {
-    if a.m_model_uses.len() != 0 || a.m_bounds.len() != 0 || a.m_uses.len() != 0 {
+    if a.m_model_uses.len() != 0 || a.m_bounds.len() != 0 {
+        return V_SOURCE_MODEL;
+    }
+    if a.m_uses.len() != 0 {
         return V_UNKNOWN;
     }
     let d = declarations(in a);
@@ -384,7 +658,7 @@ pub fn bind_verdict(in a: Ast) -> u64 {
     let mut listed = wrapping_add(wrapping_mul(d.fns.len(), 2), d.adts.len());
     listed = wrapping_add(listed, d.effects.len());
     if listed > MAX_DEFINITIONS {
-        return V_UNKNOWN;
+        return V_DEFINITION_LIMIT;
     }
     // Functions first: reserved names and duplicates.
     let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -435,7 +709,7 @@ pub fn bind_verdict(in a: Ast) -> u64 {
         }
     }
     if wrapping_add(defs.len(), BUILTIN_DEFINITIONS) > MAX_DEFINITIONS {
-        return V_UNKNOWN;
+        return V_DEFINITION_LIMIT;
     }
     V_PASS
 }
@@ -448,11 +722,8 @@ struct Walk {
     bindings: u64,
     branches: u64,
     longest_name: u64,
-    // The source needs a decision the walk does not make (a name that may be
-    // a function value, a function-typed annotation, a callee it does not
-    // know): the derive passes only if none of it matters, so the caller
-    // declines.
-    unsure: bool,
+    too_deep: bool,
+    callees: ChunkSeq[u32],
 }
 
 fn note_name(in a: Ast, inout w: Walk, sym: u32) {
@@ -495,7 +766,7 @@ fn effects_closed(in a: Ast, row: u32, inout w: Walk, depth: u64) -> u64 {
 // `type_walk` with `closed` set: the refusal code or 0.
 fn type_closed(in a: Ast, t: u32, inout w: Walk, depth: u64) -> u64 {
     if depth > MAX_DEPTH {
-        w.unsure = true;
+        w.too_deep = true;
         return 0;
     }
     let n = type_at(in a, t);
@@ -524,36 +795,10 @@ fn type_closed(in a: Ast, t: u32, inout w: Walk, depth: u64) -> u64 {
     0
 }
 
-// Whether the type holds a function or row type (a value of it is not a
-// callee the derive exempts).
-fn type_has_function(in a: Ast, t: u32, depth: u64) -> bool {
-    if depth > MAX_DEPTH {
-        return true;
-    }
-    let n = type_at(in a, t);
-    if n.kind == T_FUNCTION || n.kind == T_ROW {
-        return true;
-    }
-    if n.kind == T_NAMED {
-        for i in 0..count_of(in a, n.b) {
-            if type_has_function(in a, list_at(in a, n.b, i), wrapping_add(depth, 1)) {
-                return true;
-            }
-        }
-    } else if n.kind == T_TUPLE {
-        for i in 0..count_of(in a, n.a) {
-            if type_has_function(in a, list_at(in a, n.a, i), wrapping_add(depth, 1)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 // `pattern_walk`: the nodes and bindings it counts.
 fn pattern_walk(in a: Ast, p: u32, inout w: Walk, depth: u64) {
     if depth > MAX_DEPTH {
-        w.unsure = true;
+        w.too_deep = true;
         return;
     }
     w.nodes = wrapping_add(w.nodes, 1);
@@ -584,300 +829,48 @@ fn pattern_walk(in a: Ast, p: u32, inout w: Walk, depth: u64) {
     }
 }
 
-// What the names of the module let an expression be.
-struct Names {
-    // Functions, types, variants and effect operations the source declares
-    // (as symbols), and the names every pattern and parameter binds.
-    fns: ChunkSeq[u32],
-    adts: ChunkSeq[u32],
-    variants: ChunkSeq[u32],
-    effects: ChunkSeq[u32],
-    ops: ChunkSeq[u32],
-    bound: ChunkSeq[u32],
-    // A closure appears somewhere.
-    closure: bool,
-}
-
-fn names_new() -> Names {
-    Names {
-        fns: ChunkSeq::new[u32](),
-        adts: ChunkSeq::new[u32](),
-        variants: ChunkSeq::new[u32](),
-        effects: ChunkSeq::new[u32](),
-        ops: ChunkSeq::new[u32](),
-        bound: ChunkSeq::new[u32](),
-        closure: false,
-    }
-}
-
-// The names a pattern binds.
-fn bind_pattern(in a: Ast, p: u32, inout names: Names, depth: u64) {
-    if depth > MAX_DEPTH || p == none() {
-        return;
-    }
-    let n = pat_at(in a, p);
-    if n.kind == P_BIND {
-        names.bound.push(n.a);
-    } else if n.kind == P_TUPLE {
-        for i in 0..count_of(in a, n.a) {
-            bind_pattern(in a, list_at(in a, n.a, i), inout names, wrapping_add(depth, 1));
-        }
-    } else if n.kind == P_CONSTRUCTOR {
-        let words = count_of(in a, n.b);
-        let mut k: u64 = 0;
-        loop {
-            if k >= words {
-                break;
-            }
-            bind_pattern(
-                in a,
-                list_at(in a, n.b, wrapping_add(k, PAIR_SECOND)),
-                inout names,
-                wrapping_add(depth, 1)
-            );
-            k = wrapping_add(k, PAIR_WORDS);
-        }
-    }
-}
-
-// Every expression of a body, in any order, to find the closures and the
-// names bound anywhere.
-fn scan_body(in a: Ast, body: u32, inout names: Names) {
-    let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    stack.push(body);
-    loop {
-        let top = match stack.pop() {
-            Option::Some(e) => e,
-            Option::None => break,
-        };
-        if top == none() {
-            continue;
-        }
-        let e = expr_at(in a, top);
-        if e.kind == X_TUPLE {
-            for i in 0..count_of(in a, e.a) {
-                stack.push(list_at(in a, e.a, i));
-            }
-        } else if e.kind == X_STRUCT {
-            let words = count_of(in a, e.b);
-            let mut k: u64 = 0;
-            loop {
-                if k >= words {
-                    break;
-                }
-                stack.push(list_at(in a, e.b, wrapping_add(k, PAIR_SECOND)));
-                k = wrapping_add(k, PAIR_WORDS);
-            }
-        } else if e.kind == X_BLOCK {
-            for i in 0..count_of(in a, e.a) {
-                let s = stmt_node(in a, list_at(in a, e.a, i));
-                if s.kind == S_LET {
-                    bind_pattern(in a, s.pat, inout names, 0);
-                }
-                stack.push(s.value);
-            }
-            stack.push(e.b);
-        } else if e.kind == X_CALL {
-            stack.push(e.a);
-            for i in 0..count_of(in a, e.c) {
-                stack.push(arg_node(in a, list_at(in a, e.c, i)).expr);
-            }
-        } else if e.kind == X_FIELD || e.kind == X_TRY {
-            stack.push(e.a);
-        } else if e.kind == X_UNARY {
-            stack.push(e.b);
-        } else if e.kind == X_INDEX {
-            stack.push(e.a);
-            stack.push(e.b);
-        } else if e.kind == X_BINARY || e.kind == X_ASSIGN {
-            stack.push(e.b);
-            stack.push(e.c);
-        } else if e.kind == X_IF {
-            stack.push(e.a);
-            stack.push(e.b);
-            stack.push(e.c);
-        } else if e.kind == X_MATCH {
-            stack.push(e.a);
-            let words = count_of(in a, e.b);
-            let mut k: u64 = 0;
-            loop {
-                if k >= words {
-                    break;
-                }
-                bind_pattern(in a, list_at(in a, e.b, k), inout names, 0);
-                stack.push(list_at(in a, e.b, wrapping_add(k, PAIR_SECOND)));
-                k = wrapping_add(k, PAIR_WORDS);
-            }
-        } else if e.kind == X_CLOSURE {
-            names.closure = true;
-        } else if e.kind == X_HANDLE {
-            bind_pattern(in a, e.b, inout names, 0);
-            stack.push(e.c);
-            stack.push(e.d);
-            for i in 0..count_of(in a, e.e) {
-                let c = clause_node(in a, list_at(in a, e.e, i));
-                for j in 0..count_of(in a, c.pats) {
-                    bind_pattern(in a, list_at(in a, c.pats, j), inout names, 0);
-                }
-                stack.push(c.body);
-            }
-        } else if e.kind == X_LOOP {
-            stack.push(e.a);
-        } else if e.kind == X_FOR {
-            bind_pattern(in a, e.a, inout names, 0);
-            stack.push(e.b);
-            stack.push(e.c);
-        } else if e.kind == X_RANGE {
-            stack.push(e.a);
-            stack.push(e.b);
-        } else if e.kind == X_BREAK || e.kind == X_RETURN {
-            stack.push(e.a);
-        }
-    }
-}
-
-// The declared names and the bound names of the module.
-fn module_names(in a: Ast, in d: Decls) -> Names {
-    let mut names = names_new();
-    for i in 0..d.fns.len() {
-        let f = fn_node(in a, d.fns.try_get(i).unwrap_or(none()));
-        names.fns.push(f.name);
-        for j in 0..count_of(in a, f.params) {
-            names.bound.push(param_node(in a, list_at(in a, f.params, j)).name);
-        }
-        scan_body(in a, f.body, inout names);
-    }
-    for i in 0..d.adts.len() {
-        let adt = adt_node(in a, d.adts.try_get(i).unwrap_or(none()));
-        names.adts.push(adt.name);
-        for v in 0..count_of(in a, adt.variants) {
-            names.variants.push(variant_node(in a, list_at(in a, adt.variants, v)).name);
-        }
-    }
-    for i in 0..d.effects.len() {
-        let e = effect_decl_node(in a, d.effects.try_get(i).unwrap_or(none()));
-        names.effects.push(e.name);
-    }
-    names
-}
-
-// Whether the text is `head::tail` with both halves among the declared
-// names `heads` and `tails`.
-fn qualified_in(
-    in text: Slice[u8],
-    in a: Ast,
-    in heads: ChunkSeq[u32],
-    in tails: ChunkSeq[u32]
-) -> bool {
-    let mut at: u64 = 0;
-    let mut found = false;
-    for i in 0..text.len() {
-        if text.try_get(i).unwrap_or(0) == COLON
-            && text.try_get(wrapping_add(i, 1)).unwrap_or(0) == COLON
-        {
-            at = i;
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        return false;
-    }
-    let head = text[0..at];
-    let tail = text[wrapping_add(at, 2)..text.len()];
-    let mut head_ok = false;
-    for i in 0..heads.len() {
-        let h = name_text(in a, heads.try_get(i).unwrap_or(none()));
-        if same_bytes(in h.as_bytes(), in head) {
-            head_ok = true;
-        }
-    }
-    if !head_ok {
-        return false;
-    }
-    for i in 0..tails.len() {
-        let t = name_text(in a, tails.try_get(i).unwrap_or(none()));
-        if same_bytes(in t.as_bytes(), in tail) {
-            return true;
-        }
-    }
-    false
-}
-
-const COLON: u8 = 58;
-
-fn text_in(in a: Ast, in set: ChunkSeq[u32], in text: Slice[u8]) -> bool {
-    for i in 0..set.len() {
-        let t = name_text(in a, set.try_get(i).unwrap_or(none()));
-        if same_bytes(in t.as_bytes(), in text) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_constructor_name(in text: Slice[u8]) -> bool {
-    same_bytes(in text, in "Some".as_bytes())
-        || same_bytes(in text, in "Ok".as_bytes())
-        || same_bytes(in text, in "Err".as_bytes())
-}
-
 fn is_wrapping(in text: Slice[u8]) -> bool {
     same_bytes(in text, in "wrapping_add".as_bytes())
         || same_bytes(in text, in "wrapping_sub".as_bytes())
         || same_bytes(in text, in "wrapping_mul".as_bytes())
 }
 
-// Whether the call of `callee` is one the IR phase of `derive` accepts
-// without a graph edge to look up: a declared function, a wrapping
-// intrinsic, a constructor, or an operation of a declared effect.
-fn known_callee(in a: Ast, in names: Names, in text: Slice[u8], in d: Decls) -> bool {
-    if text_in(in a, in names.fns, in text)
-        || text_in(in a, in names.adts, in text)
-        || text_in(in a, in names.variants, in text)
-        || is_wrapping(in text)
-        || is_constructor_name(in text)
-    {
-        return true;
+// A function type is allowed only at a direct callee span. Using the
+// checker's type rather than its spelling accounts for lexical shadowing
+// and qualified constructors without guessing what a name resolved to.
+fn value_verdict(in types: Types, ty: u32, depth: u64) -> u64 {
+    if depth > MAX_DEPTH {
+        return V_DEPTH_LIMIT;
     }
-    if qualified_in(in text, in a, in names.adts, in names.variants) {
-        return true;
+    let kind = types.kind(ty);
+    if kind == TyKind::Fn {
+        return V_HIGHER_ORDER_TYPE;
     }
-    // `Effect::op` of a declared effect.
-    for i in 0..d.effects.len() {
-        let e = effect_decl_node(in a, d.effects.try_get(i).unwrap_or(none()));
-        let head = name_text(in a, e.name);
-        let mut full = String::new();
-        full.push_str(in head.as_str());
-        full.push_str(in "::");
-        for x in 0..count_of(in a, e.ops) {
-            let op = fn_node(in a, list_at(in a, e.ops, x));
-            let mut candidate = String::new();
-            candidate.push_str(in full.as_str());
-            candidate.push_str(in name_text(in a, op.name).as_str());
-            if same_bytes(in candidate.as_bytes(), in text) {
-                return true;
-            }
+    if kind == TyKind::Row {
+        return V_ROW_TYPE;
+    }
+    for i in 0..types.arity(ty) {
+        let code = value_verdict(in types, types.arg(ty, i), wrapping_add(depth, 1));
+        if code != V_PASS {
+            return code;
+        }
+    }
+    V_PASS
+}
+
+fn static_callee(in a: Ast, in indices: ChunkSeq[u32], start: u64, stop: u64) -> bool {
+    for id in indices {
+        let callee = expr_at(in a, id);
+        if widen_u64(callee.start) == start && widen_u64(callee.end) == stop {
+            return true;
         }
     }
     false
 }
 
-// Whether a name used as a value is a variable, a unit variant or a
-// qualified one (so not a function value).
-fn known_value(in a: Ast, in names: Names, in text: Slice[u8]) -> bool {
-    if text_in(in a, in names.bound, in text)
-        || text_in(in a, in names.variants, in text)
-        || same_bytes(in text, in "None".as_bytes())
-    {
-        return true;
-    }
-    qualified_in(in text, in a, in names.adts, in names.variants)
-}
-
 // `ast_walk` of one function in the closed profile: the refusal code or 0;
-// the counts and `unsure` go to `w`.
-fn walk_function(in a: Ast, f: FnNode, in names: Names, in d: Decls, inout w: Walk) -> u64 {
+// record direct callees for the subsequent expression-type walk.
+fn walk_function(in a: Ast, f: FnNode, inout w: Walk) -> u64 {
     if count_of(in a, f.generics) != 0 || f.body == none() {
         return V_GENERIC_OR_MISSING_BODY;
     }
@@ -902,7 +895,6 @@ fn walk_function(in a: Ast, f: FnNode, in names: Names, in d: Decls, inout w: Wa
     let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
     stack.push(widen_u64(f.body));
     stack.push(0);
-    let mut callees: ChunkSeq[u32] = ChunkSeq::new[u32]();
     loop {
         let depth = match stack.pop() {
             Option::Some(v) => v,
@@ -916,20 +908,14 @@ fn walk_function(in a: Ast, f: FnNode, in names: Names, in d: Decls, inout w: Wa
             continue;
         }
         if depth > MAX_DEPTH {
-            w.unsure = true;
+            w.too_deep = true;
             return 0;
         }
         w.nodes = wrapping_add(w.nodes, 1);
         let next = wrapping_add(depth, 1);
         let e = expr_at(in a, index);
         if e.kind == X_NAME {
-            if !has_sym(in callees, index) {
-                note_name(in a, inout w, e.a);
-                let t = name_text(in a, e.a);
-                if !known_value(in a, in names, in t.as_bytes()) {
-                    w.unsure = true;
-                }
-            }
+            note_name(in a, inout w, e.a);
         } else if e.kind == X_TUPLE {
             for i in 0..count_of(in a, e.a) {
                 push_frame(inout stack, list_at(in a, e.a, i), next);
@@ -948,9 +934,6 @@ fn walk_function(in a: Ast, f: FnNode, in names: Names, in d: Decls, inout w: Wa
             for i in 0..count_of(in a, e.a) {
                 let s = stmt_node(in a, list_at(in a, e.a, i));
                 if s.kind == S_LET {
-                    if type_has_function(in a, s.ty, 0) {
-                        w.unsure = true;
-                    }
                     pattern_walk(in a, s.pat, inout w, next);
                 }
                 push_frame(inout stack, s.value, next);
@@ -961,12 +944,8 @@ fn walk_function(in a: Ast, f: FnNode, in names: Names, in d: Decls, inout w: Wa
             if callee.kind != X_NAME {
                 return V_NON_STATIC_CALL;
             }
-            callees.push(e.a);
-            let callee_text = name_text(in a, callee.a);
+            w.callees.push(e.a);
             note_name(in a, inout w, callee.a);
-            if !known_callee(in a, in names, in callee_text.as_bytes(), in d) {
-                w.unsure = true;
-            }
             push_frame(inout stack, e.a, next);
             for i in 0..count_of(in a, e.b) {
                 let code = type_closed(in a, list_at(in a, e.b, i), inout w, next);
@@ -1025,8 +1004,7 @@ fn walk_function(in a: Ast, f: FnNode, in names: Names, in d: Decls, inout w: Wa
         } else if e.kind == X_HANDLE {
             return V_HANDLER;
         } else if e.kind != X_LITERAL && e.kind != X_CONTINUE {
-            w.unsure = true;
-            return 0;
+            return V_UNKNOWN;
         }
     }
     0
@@ -1126,13 +1104,128 @@ fn header_unmapped(in a: Ast, f: FnNode) -> bool {
 
 // `derive_expanded` of a source that checked:`compare_mapping` against the
 // collected world `w`, then the walk of every function in name order.
-pub fn derive_verdict(in a: Ast, in w: Collected) -> u64 {
+// Account for the compact JSON carried by the two expression type maps.
+// Use the same type serializer as the IR emitter. Type symbols contain no
+// whitespace, so only layout added by the pretty printer is omitted.
+fn type_preflight(
+    inout checked: Option[Typed],
+    in text: Str,
+    in a: Ast,
+    in callees: ChunkSeq[u32],
+    allowance: u64,
+    scope: u64,
+    limit: u64,
+    in package: Slice[u8],
+    in source: Slice[u8],
+    in words: Slice[u64],
+    in x: Expanded
+) -> u64 {
+    let mut code = 0u64;
+    let facts = match typed_of(in text, in a, inout code) {
+        Option::Some(f) => f,
+        Option::None => return V_UNKNOWN,
+    };
+    let mut buffer = ChunkSeq::new[u8]();
+    let mut largest = 1u64;
+    let defs = declarations(in a);
+    let mut metadata = match function_map_bytes(in a, in defs.fns) {
+        Option::Some(bytes) => bytes,
+        Option::None => return V_UNKNOWN,
+    };
+    let limits = editor_limits();
+    for i in 0..facts.ck.ctx.world.expr_types.len() {
+        let row = facts.ck.ctx.world.expr_type_span(i);
+        let ty = row.ty;
+        let verdict = value_verdict(in facts.ck.ctx.types, ty, 0);
+        if verdict != V_PASS && !static_callee(in a, in callees, row.start, row.end) {
+            return verdict;
+        }
+        buffer.clear();
+        display(in facts.ck.ctx.types, in facts.ck.ctx.names, ty, inout buffer);
+        if buffer.len() > limits.printed_type_bytes {
+            return V_PRINTED_LIMIT;
+        }
+        buffer.clear();
+        json_type(inout buffer, in facts.ck.ctx.types, in facts.ck.ctx.names, ty, 0);
+        let mut bytes = 0u64;
+        for b in buffer {
+            if b != SPACE && b != LF {
+                bytes = wrapping_add(bytes, 1);
+            }
+        }
+        if bytes > largest {
+            largest = bytes;
+        }
+        metadata = wrapping_add(metadata, wrapping_mul(bytes, TYPE_TABLES));
+    }
+    if allowance > MAX_IR_NODES {
+        return V_IR_LIMIT;
+    }
+    let mut params = 0u64;
+    for id in defs.fns {
+        params = wrapping_add(params, count_of(in a, fn_node(in a, id).params));
+    }
+    let adts = match support_types(in a) {
+        Option::Some(value) => value,
+        Option::None => return V_UNKNOWN,
+    };
+    let used = match binding_metadata(
+        in a,
+        in defs.fns,
+        in package,
+        in source,
+        in words,
+        in x,
+        in adts.as_slice(),
+        params
+    ) {
+        Option::Some(bytes) => bytes,
+        Option::None => return V_UNKNOWN,
+    };
+    metadata = wrapping_add(metadata, used);
+    let typed = wrapping_add(metadata, wrapping_mul(allowance, largest));
+    if typed > limit {
+        return V_IR_TYPE_LIMIT;
+    }
+    if wrapping_add(typed, scope) > limit {
+        return V_SCOPE_LIMIT;
+    }
+    checked = Option::Some(facts);
+    V_PASS
+}
+
+const TYPE_TABLES: u64 = 2;
+
+pub fn derive_verdict(
+    inout checked: Option[Typed],
+    in text: Str,
+    in a: Ast,
+    in w: Collected,
+    limit: u64,
+    in package: Slice[u8],
+    in source: Slice[u8],
+    in words: Slice[u64],
+    in x: Expanded
+) -> u64 {
     let d = declarations(in a);
-    let names = module_names(in a, in d);
+    let mut has_closure = false;
+    for i in 0..a.exprs.len() {
+        if expr_at(in a, wrapping_u32(i)).kind == X_CLOSURE {
+            has_closure = true;
+            break;
+        }
+    }
     // A closure is lifted into a function of the checked world, which the
     // collected world does not hold yet.
-    if names.closure {
-        return V_UNKNOWN;
+    if has_closure {
+        // The declared return type is checked before the closure body.
+        for id in d.fns {
+            let f = fn_node(in a, id);
+            if type_at(in a, f.result).kind == T_FUNCTION {
+                return V_HIGHER_ORDER_TYPE;
+            }
+        }
+        return V_CLOSURE;
     }
     // The function mapping: the same names, in the same order.
     let world_fns = table_keys(in w.c.functions);
@@ -1151,12 +1244,11 @@ pub fn derive_verdict(in a: Ast, in w: Collected) -> u64 {
     if !mapped {
         return V_FUNCTION_MAPPING;
     }
-    // Rust compares each function's checked header next, which this port
-    // does not do: a header it refuses is declined rather than answered by a
-    // later check.
+    // The checked frontend rewrites RegionBox headers before comparing
+    // them to the declaration in the original macro module.
     for i in 0..d.fns.len() {
         if header_unmapped(in a, fn_node(in a, d.fns.try_get(i).unwrap_or(none()))) {
-            return V_UNKNOWN;
+            return V_HEADER_MAPPING;
         }
     }
     // The types: every collected type but the four builtins is the source's.
@@ -1191,79 +1283,76 @@ pub fn derive_verdict(in a: Ast, in w: Collected) -> u64 {
     if world_effects.len() != wrapping_add(d.effects.len(), 1) {
         return V_EFFECT_MAPPING;
     }
-    // Effects with generics, or operations with their own generics or a
-    // body, are refused in an order this port does not follow.
+    // Row arguments and operation-local binders are outside the authority profile.
     for i in 0..d.effects.len() {
         let e = effect_decl_node(in a, d.effects.try_get(i).unwrap_or(none()));
-        if count_of(in a, e.generics) != 0 {
-            return V_UNKNOWN;
+        for j in 0..count_of(in a, e.generics) {
+            if generic_node(in a, list_at(in a, e.generics, j)).row {
+                return V_OPERATION_LOCAL_GENERIC;
+            }
         }
         for x in 0..count_of(in a, e.ops) {
             let op = fn_node(in a, list_at(in a, e.ops, x));
             if count_of(in a, op.generics) != 0 || op.body != none() {
-                return V_UNKNOWN;
+                return V_OPERATION_LOCAL_GENERIC;
             }
         }
     }
-    let mut walk = Walk { nodes: 0, bindings: 0, branches: 0, longest_name: 0, unsure: false };
+    let mut walk = Walk {
+        nodes: 0,
+        bindings: 0,
+        branches: 0,
+        longest_name: 0,
+        too_deep: false,
+        callees: ChunkSeq::new[u32]()
+    };
     for i in 0..order.len() {
         let f = fn_node(in a, d.fns.try_get(order.try_get(i).unwrap_or(0)).unwrap_or(none()));
-        let code = walk_function(in a, f, in names, in d, inout walk);
+        let code = walk_function(in a, f, inout walk);
         if code != 0 {
             return code;
         }
-        if walk.unsure {
-            return V_UNKNOWN;
+        if walk.too_deep {
+            return V_DEPTH_LIMIT;
         }
     }
-    // A type that is a function or a row anywhere else makes a value the
-    // derive refuses unless it is a callee.
-    for i in 0..d.adts.len() {
-        let adt = adt_node(in a, d.adts.try_get(i).unwrap_or(none()));
-        for v in 0..count_of(in a, adt.variants) {
-            let variant = variant_node(in a, list_at(in a, adt.variants, v));
-            for k in 0..count_of(in a, variant.fields) {
-                let field = field_node(in a, list_at(in a, variant.fields, k));
-                if type_has_function(in a, field.ty, 0) {
-                    return V_UNKNOWN;
-                }
-            }
-        }
-    }
-    for i in 0..d.effects.len() {
-        let e = effect_decl_node(in a, d.effects.try_get(i).unwrap_or(none()));
-        for x in 0..count_of(in a, e.ops) {
-            let op = fn_node(in a, list_at(in a, e.ops, x));
-            if type_has_function(in a, op.result, 0) {
-                return V_UNKNOWN;
-            }
-            for k in 0..count_of(in a, op.params) {
-                if type_has_function(in a, param_node(in a, list_at(in a, op.params, k)).ty, 0) {
-                    return V_UNKNOWN;
-                }
-            }
-        }
-    }
-    // The budgets the allowances of `derive_inner` charge, bounded here by
-    // the counts of the walk.
+    // The closed profile checks types actually used by the program.
+    // A function type in an unused support declaration is not a value.
+    // compare_mapping walks each checked header (including the effect
+    // row) once before ast_walk visits the function and its body.
+    walk.nodes = wrapping_add(walk.nodes, world_fns.len());
     let mut allowance = wrapping_mul(walk.nodes, ALLOWANCE_NODE_FACTOR);
     allowance = wrapping_add(
         allowance,
         wrapping_mul(wrapping_mul(walk.bindings, walk.branches), ALLOWANCE_BRANCH_FACTOR)
     );
     allowance = wrapping_add(allowance, wrapping_mul(world_fns.len(), ALLOWANCE_FUNCTION_FACTOR));
-    if walk.nodes > MAX_WALK_NODES
-        || walk.bindings > MAX_WALK_BINDINGS
-        || allowance > MAX_WALK_ALLOWANCE
-        || walk.longest_name > MAX_WALK_NAME_BYTES
-    {
-        return V_UNKNOWN;
+    if walk.longest_name > NAME_BYTES {
+        return V_NAME_LIMIT;
     }
-    V_PASS
+    let entry = wrapping_add(wrapping_mul(walk.longest_name, SCOPE_NAME_COPIES), SCOPE_ENTRY_BYTES);
+    let scope = wrapping_mul(wrapping_mul(walk.bindings, walk.nodes), entry);
+    type_preflight(
+        inout checked,
+        in text,
+        in a,
+        in walk.callees,
+        allowance,
+        scope,
+        limit,
+        in package,
+        in source,
+        in words,
+        in x
+    )
 }
-
 // The user functions' names in byte order, each followed by a NUL byte: the
 // functions of the provenance table.
+pub fn function_ids(in a: Ast) -> ChunkSeq[u32] {
+    let d = declarations(in a);
+    d.fns
+}
+
 pub fn function_names(in a: Ast) -> ChunkSeq[u8] {
     let d = declarations(in a);
     let order = sorted_functions(in a, in d);

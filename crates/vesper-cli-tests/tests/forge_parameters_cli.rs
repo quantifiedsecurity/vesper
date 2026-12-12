@@ -264,8 +264,6 @@ const DUPLICATE: &str =
 const LEAK: &str = include_str!("../../../tests/fixtures/source_macro_parameters/linear_leak.ves");
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn actual_parameter_hygiene_and_supported_passes_expand_check_and_run_42() {
     for source in [
         GLOBAL,

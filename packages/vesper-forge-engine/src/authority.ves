@@ -1,0 +1,559 @@
+// The authority graph comes from checked PlaceIR, with the same implicit
+// failure facts as the compiler. Argument origins and operation tokens
+// come from the hygienic quotation walk, before local names are printed.
+use @vesper/ast::{Ast};
+use @vesper/check-data::world::{bounds_new, mode_of};
+use @vesper/check-data::types::{TyMode, TyKind, Types, Vars};
+use @vesper/check-lower-input::{lower_preflight, Typed};
+use @vesper/check-lower-input::ircheck::{call_vars};
+use @vesper/check-data::names::{Names};
+use @vesper/json-doc::json::{put, put_string};
+use self::classify::{Effects, builtin_type, parameterized, MAX_DEPTH};
+use self::scope::{bytes_less, bytes_equal};
+use @vesper/place-ir::{Op};
+use self::expand::{NONE, field};
+use self::render::{Expanded, MAP_SOURCE};
+use self::scope::{PACKAGE_SOURCE};
+use self::scope::{def_find, D_OP};
+
+fn symbol(in names: Names, in bytes: Slice[u8], lo: u64, hi: u64) -> u32 {
+    names.lookup(in bytes[lo..hi])
+}
+
+fn compare(in bytes: Slice[u8], lo: u64, hi: u64, in other: Slice[u8]) -> i64 {
+    if bytes_equal(in bytes[lo..hi], in other) {
+        0
+    } else if bytes_less(in bytes[lo..hi], in other) {
+        -1
+    } else {
+        1
+    }
+}
+
+pub const REQ_OVERFLOW: u64 = 0;
+pub const REQ_RUNTIME: u64 = 1;
+pub const BUILTIN_REQUIREMENTS: u64 = 2;
+const NO_TYPE: u32 = 4294967295;
+const WORD_BITS: u64 = 64;
+pub const NAME_OVERFLOW: Str = "ArithOverflow";
+pub const NAME_RUNTIME: Str = "RuntimeError";
+pub const READ_PASS: u64 = 2;
+pub const PASS_SINK: u64 = 2;
+
+// Rows are appended in node, operation or macro order. Only the current
+// row can grow. A later generic instantiation can introduce a new effect
+// slot without changing the offsets or membership of previous rows.
+pub struct EffectSets {
+    pub starts: ChunkSeq[u64],
+    words: ChunkSeq[u64]
+}
+
+pub fn empty_sets() -> EffectSets {
+    EffectSets { starts: ChunkSeq::new[u64](), words: ChunkSeq::new[u64]() }
+}
+
+pub fn begin_set(inout sets: EffectSets) {
+    sets.starts.push(sets.words.len());
+}
+
+fn bit_mask(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index % WORD_BITS))
+}
+
+pub fn include_effect(inout sets: EffectSets, index: u64) {
+    let start = field(sets.starts, wrapping_sub(sets.starts.len(), 1));
+    let word = wrapping_add(start, index / WORD_BITS);
+    if word >= sets.words.len() {
+        sets.words.resize(wrapping_add(word, 1), 0);
+    }
+    let before = field(sets.words, word);
+    sets.words.try_set(word, before | bit_mask(index));
+}
+
+pub fn has_effect(in sets: EffectSets, row: u64, index: u64) -> bool {
+    if row >= sets.starts.len() {
+        return false;
+    }
+    let start = field(sets.starts, row);
+    let end = sets.starts.try_get(wrapping_add(row, 1)).unwrap_or(sets.words.len());
+    let word = wrapping_add(start, index / WORD_BITS);
+    word < end && (field(sets.words, word) & bit_mask(index)) != 0
+}
+
+pub const CEILING_ROW: u64 = 0;
+
+pub struct Grants {
+    pub ceiling: EffectSets,
+    pub names_macros: bool,
+    pub emits: EffectSets,
+}
+
+// The compiler's qualified type key. Build it from the resolved call
+// substitution, including nested type arguments and package identities.
+fn qualified(
+    inout dst: ChunkSeq[u8],
+    in types: Types,
+    in names: Names,
+    ty: u32,
+    depth: u64
+) -> bool {
+    if depth > MAX_DEPTH || ty == NO_TYPE {
+        return false;
+    }
+    let tuple = types.kind(ty) == TyKind::Tuple;
+    if tuple {
+        put(inout dst, in "{\"kind\":\"tuple\",\"items\":[");
+    } else if types.kind(ty) == TyKind::Named {
+        let mut name = ChunkSeq::new[u8]();
+        names.write(types.name(ty), inout name);
+        put(inout dst, in "{\"kind\":\"named\",\"package\":");
+        put(
+            inout dst,
+            in if builtin_type(in name.as_slice()) {
+                "0"
+            } else {
+                "1"
+            }
+        );
+        put(inout dst, in ",\"name\":");
+        put_string(inout dst, in name.as_slice());
+        put(inout dst, in ",\"args\":[");
+    } else {
+        return false;
+    }
+    for j in 0..types.arity(ty) {
+        if j > 0 {
+            put(inout dst, in ",");
+        }
+        if !qualified(inout dst, in types, in names, types.arg(ty, j), wrapping_add(depth, 1)) {
+            return false;
+        }
+    }
+    put(inout dst, in "]}");
+    true
+}
+
+fn requirement(
+    inout effects: Effects,
+    owner: u64,
+    in types: Types,
+    in names: Names,
+    in vars: Vars
+) -> u64 {
+    let start = field(effects.params, owner);
+    let stop = field(effects.params, wrapping_add(owner, 1));
+    let mut args = ChunkSeq::new[u8]();
+    let mut display = ChunkSeq::new[u8]();
+    put(inout display, in "[");
+    for i in start..stop {
+        let lo = field(effects.offsets, i);
+        let hi = field(effects.offsets, wrapping_add(i, 1));
+        let sym = symbol(in names, in effects.spellings.as_slice(), lo, hi);
+        let mut key = ChunkSeq::new[u8]();
+        put(inout key, in "[\"vesper.forge.authority-type/1\",");
+        if !qualified(inout key, in types, in names, vars.get(sym), 0) {
+            return NONE;
+        }
+        put(inout key, in "]");
+        if i != start {
+            put(inout args, in ",");
+            put(inout display, in ", ");
+        }
+        put_string(inout display, in key.as_slice());
+        put(inout args, in "{\"Text\":");
+        put_string(inout args, in key.as_slice());
+        put(inout args, in "}");
+    }
+    // Graph nodes share a slot whenever the effect and its full argument
+    // list match. The digest uses BTreeSet order, independent of call order.
+    let slot = effects.owners.len();
+    let mut pos = slot;
+    for i in 0..slot {
+        let other = field(effects.sorted, i);
+        let parent = field(effects.owners, other);
+        if parent < owner {
+            continue;
+        }
+        if parent == owner {
+            let lo = field(effects.boundaries, other);
+            let hi = field(effects.boundaries, wrapping_add(other, 1));
+            let prior = compare(in effects.arguments.as_slice(), lo, hi, in args.as_slice());
+            if prior == 0 {
+                return other;
+            }
+            if prior < 0 {
+                continue;
+            }
+        }
+        pos = i;
+        break;
+    }
+    put(inout display, in "]");
+    effects.display.extend(in display.as_slice());
+    effects.display_ends.push(effects.display.len());
+    effects.owners.push(owner);
+    effects.arguments.extend(in args.as_slice());
+    effects.boundaries.push(effects.arguments.len());
+    effects.sorted.push(slot);
+    let mut at = slot;
+    loop {
+        if at == pos {
+            break;
+        }
+        let prior = field(effects.sorted, wrapping_sub(at, 1));
+        effects.sorted.try_set(at, prior);
+        at = wrapping_sub(at, 1);
+    }
+    effects.sorted.try_set(pos, slot);
+    slot
+}
+
+// Resolve functions by symbol. PlaceIR function order need not match
+// source order. Refuse any target without a checked, closed definition.
+pub fn derive_graph(
+    inout x: Expanded,
+    in source: Slice[u8],
+    in text: Str,
+    in ast: Ast,
+    inout checked: Typed,
+    in grants: Grants,
+    migrating: bool
+) -> bool {
+    let mut code: u64 = 0;
+    let mut calls = ChunkSeq::new[u64]();
+    let mut l = match lower_preflight(in text, in ast, inout checked, inout code, inout calls) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    // derive_verdict has already ruled out generic functions.
+    let bounds = bounds_new();
+    let count = x.fn_item.len();
+    let mut symbols = ChunkSeq::new[u32]();
+    for fi in 0..count {
+        symbols.push(l.ctx.names.lookup(in source[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)]));
+    }
+    for fi in 0..count {
+        let sym = symbols.try_get(fi).unwrap_or(0);
+        let mut row = NONE;
+        for i in 0..l.program.fn_count() {
+            if l.program.function(i).name == sym {
+                row = i;
+                break;
+            }
+        }
+        if row == NONE {
+            return false;
+        }
+        let f = l.program.function(row);
+        let first = x.calls.len();
+        x.fn_calls_first.push(first);
+        begin_set(inout x.direct);
+        for b in 0..f.bc {
+            let block = l.program.block(wrapping_add(f.b0, b));
+            for i in 0..block.ic {
+                let inst = l.program.inst(wrapping_add(block.i0, i));
+                let runtime = l.ctx.world.is_partial(inst.s0, inst.s1);
+                let overflow = l.ctx.world.may_overflow(inst.s0, inst.s1);
+                if runtime {
+                    include_effect(inout x.direct, REQ_RUNTIME);
+                }
+                if overflow {
+                    include_effect(inout x.direct, REQ_OVERFLOW);
+                }
+                if migrating
+                    && inst.op == Op::Read
+                    && l.program.op(wrapping_add(inst.a, READ_PASS)) == PASS_SINK
+                    && mode_of(
+                        inout l.ctx.types,
+                        in l.ctx.names,
+                        in l.ctx.world,
+                        inst.ty,
+                        in bounds
+                    )
+                        != TyMode::Copy
+                {
+                    // A generated read is never a caller place. A renamed
+                    // binder maps back to the shorter original identifier.
+                    for seg in 0..x.m_es.len() {
+                        let from = field(x.m_es, seg);
+                        let to = field(x.m_ee, seg);
+                        if from <= inst.s0 && inst.s0 < to {
+                            if field(x.m_kind, seg) == MAP_SOURCE {
+                                let start = wrapping_add(
+                                    field(x.m_os, seg),
+                                    wrapping_sub(inst.s0, from)
+                                );
+                                let end = wrapping_add(start, wrapping_sub(inst.s1, inst.s0));
+                                let limit = field(x.m_oe, seg);
+                                x.move_start.push(start);
+                                x.move_end.push(if end > limit { limit } else { end });
+                            }
+                            break;
+                        }
+                    }
+                }
+                if inst.op == Op::Call {
+                    let callee = wrapping_u32(l.program.op(inst.a));
+                    let mut found = false;
+                    for j in 0..count {
+                        if symbols.try_get(j).unwrap_or(0) == callee {
+                            x.calls.push(j);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found && x.effects.ops.len() != 0 {
+                        let mut path = ChunkSeq::new[u8]();
+                        l.ctx.names.write(callee, inout path);
+                        let target = def_find(in x.effects.paths, in path.as_slice());
+                        if target != NONE && field(x.effects.paths.kind, target) == D_OP {
+                            let owner = field(x.effects.paths.aux, target);
+                            let mut slot = owner;
+                            if parameterized(in x.effects, owner) {
+                                let vars = call_vars(in calls, inst.s0, inst.s1);
+                                slot = requirement(
+                                    inout x.effects,
+                                    owner,
+                                    in l.ctx.types,
+                                    in l.ctx.names,
+                                    in vars
+                                );
+                                if slot == NONE {
+                                    return false;
+                                }
+                            }
+                            include_effect(inout x.direct, effect_index(slot));
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        return false;
+                    }
+                } else if inst.op == Op::Indirect
+                    || inst.op == Op::Closure
+                    || inst.op == Op::Handle
+                    || inst.op == Op::Try
+                    || (inst.fallible != 0 && !runtime && !overflow)
+                {
+                    return false;
+                }
+            }
+        }
+        x.fn_calls_count.push(wrapping_sub(x.calls.len(), first));
+    }
+    for op in x.effects.ops {
+        let mut rank: u64 = 0;
+        for row in x.effects.by_rank {
+            if op == row {
+                break;
+            }
+            rank = wrapping_add(rank, 1);
+        }
+        x.fn_item.push(rank);
+        x.fn_calls_first.push(x.calls.len());
+        x.fn_calls_count.push(0);
+        begin_set(inout x.direct);
+        include_effect(inout x.direct, effect_index(field(x.effects.paths.aux, op)));
+    }
+    apply_grants(inout x, in grants)
+}
+
+pub fn effect_index(index: u64) -> u64 {
+    wrapping_add(BUILTIN_REQUIREMENTS, index)
+}
+
+// Breadth-first traversal gives a shortest witness to each required
+// effect. Save even granted requirements for successful audits.
+fn apply_grants(inout x: Expanded, in grants: Grants) -> bool {
+    let req_kinds = wrapping_add(BUILTIN_REQUIREMENTS, x.effects.owners.len());
+    let mut v_fn: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_token: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_exp: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_item: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_req: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_path_first: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_path_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut v_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let ops = x.op_fn.len();
+    for o in 0..ops {
+        begin_set(inout x.requirements);
+        if field(x.op_exp_count, o) == 0 || field(x.op_pkg, o) != PACKAGE_SOURCE {
+            continue;
+        }
+        let callee = field(x.op_item, o);
+        // `seen[f]`: `SEEN_NONE`, `SEEN_ROOT`, else the parent plus
+        // `SEEN_PARENT_OFFSET`.
+        let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..x.direct.starts.len() {
+            seen.push(SEEN_NONE);
+        }
+        let mut queue: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        queue.push(callee);
+        seen.try_set(callee, SEEN_ROOT);
+        let mut head: u64 = 0;
+        // The path (functions) of each requirement, in bit order.
+        let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut path_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut path_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut paths: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for _ in 0..req_kinds {
+            found.push(0);
+            path_at.push(0);
+            path_len.push(0);
+        }
+        loop {
+            if head >= queue.len() {
+                break;
+            }
+            let d = field(queue, head);
+            head = wrapping_add(head, 1);
+            if d >= x.direct.starts.len() {
+                return false;
+            }
+            for bit in 0..req_kinds {
+                if has_effect(in x.direct, d, bit) && field(found, bit) == 0 {
+                    found.try_set(bit, 1);
+                    path_at.try_set(bit, paths.len());
+                    // Root to `d`: collect backwards, then reverse.
+                    let mut chain: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    let mut cur = d;
+                    loop {
+                        chain.push(cur);
+                        let up = field(seen, cur);
+                        if up <= SEEN_ROOT {
+                            break;
+                        }
+                        cur = wrapping_sub(up, SEEN_PARENT_OFFSET);
+                    }
+                    let mut i = chain.len();
+                    loop {
+                        if i == 0 {
+                            break;
+                        }
+                        i = wrapping_sub(i, 1);
+                        paths.push(field(x.fn_item, field(chain, i)));
+                    }
+                    path_len.try_set(bit, chain.len());
+                }
+            }
+            let first = field(x.fn_calls_first, d);
+            for e in 0..field(x.fn_calls_count, d) {
+                let next = field(x.calls, wrapping_add(first, e));
+                if next < x.direct.starts.len() && field(seen, next) == SEEN_NONE {
+                    seen.try_set(next, wrapping_add(d, SEEN_PARENT_OFFSET));
+                    queue.push(next);
+                }
+            }
+        }
+        for bit in 0..req_kinds {
+            if field(found, bit) == 0 {
+                continue;
+            }
+            include_effect(inout x.requirements, bit);
+            for q in 0..field(x.op_exp_count, o) {
+                let exp = field(x.op_exps, wrapping_add(field(x.op_exp_first, o), q));
+                let definition = field(x.ex_def, exp);
+                let required = if bit < BUILTIN_REQUIREMENTS {
+                    bit
+                } else {
+                    effect_index(field(x.effects.owners, wrapping_sub(bit, BUILTIN_REQUIREMENTS)))
+                };
+                if has_effect(in grants.ceiling, CEILING_ROW, required)
+                    && has_effect(in grants.emits, definition, required)
+                {
+                    continue;
+                }
+                v_fn.push(field(x.op_fn, o));
+                v_token.push(field(x.op_token, o));
+                v_exp.push(exp);
+                v_item.push(field(x.fn_item, callee));
+                v_req.push(wrapping_add(bit, 1));
+                v_path_first.push(v_path.len());
+                v_path_count.push(field(path_len, bit));
+                for k in 0..field(path_len, bit) {
+                    v_path.push(field(paths, wrapping_add(field(path_at, bit), k)));
+                }
+            }
+        }
+    }
+    // Sort by (token, expansion, definition, requirement), dropping repeats.
+    let n = v_token.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        order.push(i);
+    }
+    for i in 1..n {
+        let mut j = i;
+        loop {
+            if j == 0 {
+                break;
+            }
+            let a = field(order, wrapping_sub(j, 1));
+            let b = field(order, j);
+            if !violation_before(in v_token, in v_exp, in v_item, in v_req, b, a) {
+                break;
+            }
+            order.try_set(wrapping_sub(j, 1), b);
+            order.try_set(j, a);
+            j = wrapping_sub(j, 1);
+        }
+    }
+    // Rust stops at the first function (in source order) with a violation.
+    let mut first_fn = NONE;
+    for i in 0..n {
+        if first_fn == NONE || field(v_fn, i) < first_fn {
+            first_fn = field(v_fn, i);
+        }
+    }
+    let mut last = NONE;
+    for i in 0..n {
+        let at = field(order, i);
+        if field(v_fn, at) != first_fn {
+            continue;
+        }
+        if last != NONE
+            && !violation_before(in v_token, in v_exp, in v_item, in v_req, last, at)
+            && !violation_before(in v_token, in v_exp, in v_item, in v_req, at, last)
+        {
+            continue;
+        }
+        last = at;
+        x.viol_token.push(field(v_token, at));
+        x.viol_exp.push(field(v_exp, at));
+        x.viol_item.push(field(v_item, at));
+        x.viol_req.push(field(v_req, at));
+        x.viol_path_first.push(x.viol_path.len());
+        x.viol_path_count.push(field(v_path_count, at));
+        for k in 0..field(v_path_count, at) {
+            x.viol_path.push(field(v_path, wrapping_add(field(v_path_first, at), k)));
+        }
+    }
+    true
+}
+
+// The encoding of the breadth-first parents: unvisited, the root, or the
+// parent's function number plus the offset (so both marks stay distinct).
+const SEEN_NONE: u64 = 0;
+const SEEN_ROOT: u64 = 1;
+const SEEN_PARENT_OFFSET: u64 = 2;
+
+// Whether violation `a` sorts before `b`.
+fn violation_before(
+    in token: ChunkSeq[u64],
+    in exp: ChunkSeq[u64],
+    in item: ChunkSeq[u64],
+    in req: ChunkSeq[u64],
+    a: u64,
+    b: u64
+) -> bool {
+    if field(token, a) != field(token, b) {
+        return field(token, a) < field(token, b);
+    }
+    if field(exp, a) != field(exp, b) {
+        return field(exp, a) < field(exp, b);
+    }
+    if field(item, a) != field(item, b) {
+        return field(item, a) < field(item, b);
+    }
+    field(req, a) < field(req, b)
+}

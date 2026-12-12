@@ -845,6 +845,26 @@ impl<'a> Flow<'a> {
         }
         for (id, v) in &s.values {
             if v.owned && !v.consumed && self.mode(&v.ty) == Mode::Linear {
+                // The first result's mode depends on the same scope
+                // instantiation as the second child's open effect row.
+                // check::apply verifies that pair at every direct call.
+                // Match the two exact occurrences, never other temporaries.
+                if let Some(f) = self.world.functions.get(&self.function.name)
+                    && f.effects.tail.is_some()
+                    && crate::atomics::pulse_pair(f)
+                    && let Some(ExprKind::Block {
+                        tail: Some(result), ..
+                    }) = f.body.as_ref().map(|e| &e.kind)
+                    && let ExprKind::Tuple(arms) = &result.kind
+                    && let [left, right] = arms.as_slice()
+                    && *span == right.span
+                    && self
+                        .origins()
+                        .value(*id)
+                        .is_some_and(|(site, _)| site == left.span)
+                {
+                    continue;
+                }
                 self.caused(
                     format!("abortable effect may abandon linear temporary %{id}"),
                     span.clone(),
@@ -993,7 +1013,15 @@ impl<'a> Flow<'a> {
                 self.access(s, &p, Pass::Inout, &i.span);
                 if let Some(slot) = s.slots.get(p.root.as_str()) {
                     let t = self.world.field(&slot.ty, &p.path).unwrap_or(Type::Infer);
-                    if self.mode(&t) == Mode::Linear
+                    // An initialization store was proved disjoint and
+                    // write-only by the checker. It has no old obligation.
+                    let initialization = op == "="
+                        && self
+                            .world
+                            .initializers
+                            .contains(&(i.span.start, i.span.end));
+                    if !initialization
+                        && self.mode(&t) == Mode::Linear
                         && !self.world.contracts.out_param(&self.function.name, &p.root)
                     {
                         self.caused(
@@ -1290,7 +1318,18 @@ impl<'a> Flow<'a> {
                 &p.name,
                 SlotState {
                     ty: Rc::new(p.ty.clone()),
-                    pass: if borrowed { Pass::In } else { p.pass },
+                    pass: if self
+                        .world
+                        .scoped_writes
+                        .get(&f.name)
+                        .is_some_and(|names| names.contains(&p.name))
+                    {
+                        Pass::Inout
+                    } else if borrowed {
+                        Pass::In
+                    } else {
+                        p.pass
+                    },
                     projection_modes: p
                         .projections
                         .iter()

@@ -1,0 +1,217 @@
+// Translate the polynomial links checked by ring_assertion::calc. The
+// frontend calls this only after all links have been verified. Build Lean
+// from the token kinds, fresh parameter numbers and decimal digits. No
+// source comments, names or unparsed proof text enter the Lean file.
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{
+    lex_spec_with_limits, max_source_bytes, max_tokens, max_diagnostics, token_end, token_sym,
+    trivia_kind
+};
+use @vesper/front::kinds::{
+    k_int, k_lower, k_l_brace, k_r_brace, k_l_paren, k_r_paren, k_semi, k_plus, k_minus, k_star,
+    k_eq_eq, k_lt, k_le, k_gt, k_ge, k_eof
+};
+use @vesper/front::util::{w32, byte};
+use @vesper/check-data::util::push_decimal;
+use self::boolean_contract::token_spells;
+use self::scoped_assertion::GHOST;
+
+const ZERO_DIGIT: u8 = 48;
+const NINE_DIGIT: u8 = 57;
+const CALC: Str = "calc";
+
+struct Chain {
+    symbols: ChunkSeq[u32],
+    text: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    links: ChunkSeq[u8]
+}
+
+fn next_token(in tokens: Tokens, i: u64) -> u64 {
+    let mut at = wrapping_add(i, 1);
+    while at < tokens.kind.len() && trivia_kind(tokens.kind.try_get(at).unwrap_or(k_eof())) {
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+fn parameter(inout text: ChunkSeq[u8], index: u64) {
+    text.extend(in "v".as_bytes());
+    push_decimal(inout text, index);
+}
+
+fn atom(inout c: Chain, in tokens: Tokens, in src: Slice[u8], at: u64, k: u8) -> bool {
+    if k == k_lower() {
+        let symbol = token_sym(in tokens, at);
+        for i in 0..c.symbols.len() {
+            if c.symbols.try_get(i) == Option::Some(symbol) {
+                parameter(inout c.text, i);
+                return true;
+            }
+        }
+        parameter(inout c.text, c.symbols.len());
+        c.symbols.push(symbol);
+    } else if k == k_int() {
+        for i in w32(in tokens.start, at)..token_end(in tokens, at) {
+            let digit = byte(in src, i);
+            if digit < ZERO_DIGIT || digit > NINE_DIGIT {
+                return false;
+            }
+            c.text.push(digit);
+        }
+    } else if k == k_plus() {
+        c.text.extend(in " + ".as_bytes());
+    } else if k == k_minus() {
+        c.text.extend(in " - ".as_bytes());
+    } else if k == k_star() {
+        c.text.extend(in " * ".as_bytes());
+    } else if k == k_l_paren() {
+        c.text.extend(in "(".as_bytes());
+    } else if k == k_r_paren() {
+        c.text.extend(in ")".as_bytes());
+    } else {
+        return false;
+    }
+    true
+}
+
+fn operator(k: u8) -> Str {
+    if k == k_eq_eq() {
+        " = "
+    } else if k == k_le() {
+        " ≤ "
+    } else if k == k_lt() {
+        " < "
+    } else if k == k_ge() {
+        " ≥ "
+    } else {
+        " > "
+    }
+}
+
+fn term(inout dst: ChunkSeq[u8], in c: Chain, index: u64) {
+    let text = c.text.as_slice();
+    let first = c.starts.try_get(index).unwrap_or(0);
+    let end = c.starts.try_get(wrapping_add(index, 1)).unwrap_or(text.len());
+    dst.extend(in "(".as_bytes());
+    dst.extend(in text[first..end]);
+    dst.extend(in " : Int)".as_bytes());
+}
+
+// A change of direction starts another calculation. There is no
+// transitivity rule for a ≤ b ≥ c, even if each link is true.
+fn emit(inout dst: ChunkSeq[u8], in c: Chain) {
+    let mut first = 0u64;
+    while first < c.links.len() {
+        let mut end = first;
+        let mut result = k_eq_eq();
+        while end < c.links.len() {
+            let k = c.links.try_get(end).unwrap_or(k_eq_eq());
+            if k != k_eq_eq() {
+                if result != k_eq_eq()
+                    && (result == k_ge() || result == k_gt()) != (k == k_ge() || k == k_gt())
+                {
+                    break;
+                }
+                if result != k_lt() && result != k_gt() {
+                    result = k;
+                }
+            }
+            end = wrapping_add(end, 1);
+        }
+        dst.extend(in "\nexample".as_bytes());
+        for i in 0..c.symbols.len() {
+            dst.extend(in " (".as_bytes());
+            parameter(inout dst, i);
+            dst.extend(in " : Int)".as_bytes());
+        }
+        dst.extend(in " : ".as_bytes());
+        term(inout dst, in c, first);
+        dst.extend(in operator(result).as_bytes());
+        term(inout dst, in c, end);
+        dst.extend(in " := by\n".as_bytes());
+        for i in 0..c.symbols.len() {
+            dst.extend(in "  have := Int.sq_nonneg ".as_bytes());
+            parameter(inout dst, i);
+            dst.extend(in "\n".as_bytes());
+        }
+        dst.extend(in "  calc\n    ".as_bytes());
+        term(inout dst, in c, first);
+        for i in first..end {
+            if i > first {
+                dst.extend(in "    _".as_bytes());
+            }
+            dst.extend(in operator(c.links.try_get(i).unwrap_or(k_eq_eq())).as_bytes());
+            term(inout dst, in c, wrapping_add(i, 1));
+            dst.extend(in " := by grind\n".as_bytes());
+        }
+        first = end;
+    }
+}
+
+fn calculation(
+    inout dst: ChunkSeq[u8],
+    in t: Tokens,
+    in src: Slice[u8],
+    opening: u64
+) -> Option[u64] {
+    let mut c = Chain {
+        symbols: ChunkSeq::new[u32](),
+        text: ChunkSeq::new[u8](),
+        starts: ChunkSeq::new[u64](),
+        links: ChunkSeq::new[u8]()
+    };
+    c.starts.push(0);
+    let mut at = next_token(in t, opening);
+    while at < t.kind.len() {
+        let k = t.kind.try_get(at)?;
+        if k == k_r_brace() {
+            if c.links.len() == 0 || c.starts.try_get(c.links.len()) == Option::Some(c.text.len()) {
+                return Option::None;
+            }
+            emit(inout dst, in c);
+            return Option::Some(at);
+        }
+        if k == k_eq_eq() || k == k_lt() || k == k_le() || k == k_gt() || k == k_ge() {
+            if c.starts.try_get(c.links.len()) == Option::Some(c.text.len()) {
+                return Option::None;
+            }
+            c.links.push(k);
+            c.starts.push(c.text.len());
+        } else if k != k_semi() && !atom(inout c, in t, in src, at, k) {
+            return Option::None;
+        }
+        at = next_token(in t, at);
+    }
+    Option::None
+}
+
+pub fn checked_calculations(in src: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut diags = diags_new();
+    let t = lex_spec_with_limits(
+        in src,
+        inout diags,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics()
+    );
+    if t.rejected || t.limited || diags.code.len() != 0 {
+        return Option::None;
+    }
+    let mut dst = ChunkSeq::new[u8]();
+    let mut i = 0u64;
+    while i < t.kind.len() {
+        if token_spells(in t, i, in src, in GHOST) {
+            let keyword = next_token(in t, i);
+            let opening = next_token(in t, keyword);
+            if t.kind.try_get(opening) == Option::Some(k_l_brace())
+                && token_spells(in t, keyword, in src, in CALC)
+            {
+                i = calculation(inout dst, in t, in src, opening)?;
+            }
+        }
+        i = next_token(in t, i);
+    }
+    Option::Some(dst)
+}

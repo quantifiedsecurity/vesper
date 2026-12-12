@@ -1,5 +1,5 @@
 // Linear ownership in Stage 2 (#2701): every owned binding of a linear type
-// that names a Cranelift handle, a region handle, or a generated linear
+// that names a source linear type, Cranelift handle, region handle, or generated linear
 // frame or yielded linear item (including through an aggregate), or lives in
 // a function with Option propagation, is
 // consumed exactly once on every returning path, as src/check.rs requires:
@@ -139,6 +139,8 @@ pub enum LinearCode: _ {
     ResumeClause = 14,
     PushGeneratorLoan = 15,
     OpaquePushGeneratorLoan = 16,
+    BorrowedBox = 17,
+    ScopeAbort = 18,
 }
 
 copy struct Lb {
@@ -237,7 +239,15 @@ struct StreamMoves {
     sites: ChunkSeq[StreamSite]
 }
 
+// A branch comparison between immutable slice cuts. Keep binding indices
+// so that a later binding with the same name cannot inherit its proof.
+copy struct CutOrder {
+    lower: u64,
+    upper: u64
+}
+
 struct Lc {
+    fip: bool,
     env: ChunkSeq[Lb],
     resume: u64,
     // After a `return`, `break`, `continue` or a call that never returns.
@@ -263,6 +273,7 @@ struct Lc {
     guard_limit: u64,
     loans: ChunkSeq[ArgumentLoan],
     loan_steps: ChunkSeq[LoanStep],
+    cut_order: ChunkSeq[CutOrder],
     free_names: FreeNames,
     locating_projection: u64,
     catches: ChunkSeq[CatchFrame],
@@ -559,8 +570,14 @@ fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1
         && ty != NONE32
         && c.types.kind(ty) == TyKind::Named
         && has_name(in lc.handles, c.types.name(ty));
+    let boxed = c.world.box_active
+        && ty != NONE32
+        && c.types.kind(ty) == TyKind::Named
+        && c.types.name(ty) == c.world.k.box_;
     let mode = if owned && strict_linear {
         TyMode::Linear
+    } else if boxed {
+        TyMode::Affine
     } else if owned && (region || named_record) {
         mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds)
     } else if owned && has_name(in lc.affine_spills, ty) {
@@ -734,6 +751,12 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
     let mut b = binding(in lc, i);
     if b.continuation {
         report(inout lc, LinearCode::ResumeEscape, b);
+        return;
+    }
+    if moving && b.tracked && !b.owned {
+        b.s0 = e.s0;
+        b.s1 = e.s1;
+        report(inout lc, LinearCode::BorrowedBox, b);
         return;
     }
     if moving && b.strict_linear && !b.owned {
@@ -990,9 +1013,94 @@ fn check_argument_write(in names: Names, inout lc: Lc, in a: Ast, id: u64, write
 
 // Whether `first` ends where `second` starts or before: a shared bound name
 // (`s[lo..mid]` and `s[mid..hi]`) or literal bounds that are in order.
-fn named_ends_before(first: LoanStep, second: LoanStep) -> bool {
-    (first.end_name != NONE64 && first.end_name == second.start_name)
-        || (first.end != NONE64 && second.start != NONE64 && first.end <= second.start)
+fn named_ends_before(in lc: Lc, first: LoanStep, second: LoanStep) -> bool {
+    if first.end != NONE64 && second.start != NONE64 {
+        return first.end <= second.start;
+    }
+    if first.end_name == NONE64 || second.start_name == NONE64 {
+        return false;
+    }
+    if first.end_name == second.start_name {
+        return true;
+    }
+    if lc.cut_order.len() != 0 {
+        let lower = find(in lc, n32(first.end_name));
+        let upper = find(in lc, n32(second.start_name));
+        for fact in lc.cut_order {
+            if lower == fact.lower && upper == fact.upper {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const CUT_EQ: Str = "==";
+const CUT_NE: Str = "!=";
+const CUT_LT: Str = "<";
+const CUT_LE: Str = "<=";
+const CUT_GT: Str = ">";
+const CUT_GE: Str = ">=";
+
+fn shared_cut(in a: Ast, in lc: Lc, f: FnR, name: u32) -> u64 {
+    let index = find(in lc, name);
+    if index == NONE64 || f.body == NONE64 {
+        return NONE64;
+    }
+    let b = binding(in lc, index);
+    let mut shared = false;
+    for i in 0..f.param_count {
+        let pm = a.param(add(f.param_start, i));
+        if pm.name == name && pm.pass == TyPass::In && pm.s0 == b.s0 && pm.s1 == b.s1 {
+            shared = true;
+            break;
+        }
+    }
+    if !shared {
+        return NONE64;
+    }
+    index
+}
+
+// Only strengthen the order inside the arm where the comparison holds.
+// This uses machine comparison directly, without subtracting unsigned cuts.
+fn refine_slice_order(in names: Names, inout lc: Lc, in a: Ast, test: Ex, truth: bool) {
+    if test.kind != X_BINARY {
+        return;
+    }
+    let x = a.ex(test.b);
+    let y = a.ex(test.c);
+    if x.kind != X_NAME || y.kind != X_NAME {
+        return;
+    }
+    let op = n32(test.a);
+    let equal = names.spells(op, in CUT_EQ.as_bytes());
+    let unequal = names.spells(op, in CUT_NE.as_bytes());
+    let less = names.spells(op, in CUT_LT.as_bytes()) || names.spells(op, in CUT_LE.as_bytes());
+    let greater = names.spells(op, in CUT_GT.as_bytes()) || names.spells(op, in CUT_GE.as_bytes());
+    let same = (equal && truth) || (unequal && !truth);
+    if !same && !less && !greater {
+        return;
+    }
+    let id = a.fn_index(lc.func);
+    if id == NONE64 {
+        return;
+    }
+    let f = a.function(id);
+    let left = shared_cut(in a, in lc, f, n32(x.a));
+    if left == NONE64 {
+        return;
+    }
+    let right = shared_cut(in a, in lc, f, n32(y.a));
+    if right == NONE64 {
+        return;
+    }
+    if same || (less && truth) || (greater && !truth) {
+        lc.cut_order.push(CutOrder { lower: left, upper: right });
+    }
+    if same || (greater && truth) || (less && !truth) {
+        lc.cut_order.push(CutOrder { lower: right, upper: left });
+    }
 }
 
 // The same range: each bound is known (a literal or a name) and equal.
@@ -1025,7 +1133,7 @@ fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]
             if is_range_step(left)
                 && is_range_step(right)
                 && left.kind != right.kind
-                && (named_ends_before(left, right) || named_ends_before(right, left))
+                && (named_ends_before(in lc, left, right) || named_ends_before(in lc, right, left))
             {
                 // A literal range beside a bound-named one (`s[lo..4]` and
                 // `s[4..8]`) is ordered by its literal bounds, as in Rust.
@@ -1039,7 +1147,7 @@ fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]
                     return false;
                 }
             } else if left.kind == LoanStepKind::NamedInterval {
-                if named_ends_before(left, right) || named_ends_before(right, left) {
+                if named_ends_before(in lc, left, right) || named_ends_before(in lc, right, left) {
                     return false;
                 }
                 if !same_named_interval(left, right) {
@@ -1496,6 +1604,250 @@ fn bind_continuation(inout lc: Lc, in a: Ast, value: Ex, pat: u64) -> bool {
 }
 
 // Walks expression `id`; `moving` when its value is consumed.
+// Scoped calls on a single-threaded target use a legal serial schedule.
+// Keep the pair marked for linear checking. Evaluating the two checked
+// blocks in the parent's frame preserves exclusive place identity. A
+// return or a ? must keep its own function boundary.
+use @vesper/check-data::names::{PULSE_SCOPE, PULSE_ARMS};
+const SCOPED_PAIR: u64 = 65536;
+
+pub fn scope_declaration(in a: Ast, f: FnR) -> bool {
+    if !f.has_body || f.param_count != PULSE_ARMS {
+        return false;
+    }
+    let body = a.ex(f.body);
+    if body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
+        return false;
+    }
+    let ret = a.ex(body.b);
+    if ret.kind != X_TUPLE || ret.n != PULSE_ARMS {
+        return false;
+    }
+    for j in 0..PULSE_ARMS {
+        let param = a.param(add(f.param_start, j));
+        let run = a.ex(a.x(add(ret.a, j)));
+        if param.pass != TyPass::In || run.kind != X_CALL || run.n != 0 {
+            return false;
+        }
+        let call = a.ex(run.a);
+        if call.kind != X_NAME || n32(call.a) != param.name {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn scope_blocks(inout a: Ast, in c: Ctx) {
+    let scope = c.names.lookup(in PULSE_SCOPE.as_bytes());
+    let decl = a.fn_index(scope);
+    if decl == NONE64 {
+        return;
+    }
+    let f = a.function(decl);
+    if !scope_declaration(in a, f) {
+        return;
+    }
+    for i in 0..a.exs.len() {
+        let mut e = a.ex(i);
+        if e.kind != X_CALL || e.n != PULSE_ARMS {
+            continue;
+        }
+        let callee = a.ex(e.a);
+        if callee.kind != X_NAME || n32(callee.a) != scope {
+            continue;
+        }
+        let mut blocks = ChunkSeq::new[u64]();
+        for j in 0..e.n {
+            let argument = a.x(inc(add(e.b, wrapping_mul(j, PAIR_WORDS))));
+            let literal = a.ex(argument);
+            if literal.kind != X_CLOSURE || literal.n != 0 || literal.m != 0 {
+                break;
+            }
+            let child = a.ex(literal.c);
+            let mut local_control = false;
+            for k in 0..a.exs.len() {
+                let access = a.ex(k);
+                if access.s0 >= child.s0
+                    && access.s1 <= child.s1
+                    && (access.kind == X_RETURN || access.kind == X_TRY)
+                {
+                    local_control = true;
+                    break;
+                }
+            }
+            if local_control {
+                break;
+            }
+            blocks.push(literal.c);
+        }
+        if blocks.len() == PULSE_ARMS {
+            e.kind = X_TUPLE;
+            e.a = a.xs.len();
+            e.b = SCOPED_PAIR;
+            a.xs.extend(in blocks.as_slice());
+            a.exs.try_set(i, e);
+        }
+    }
+}
+
+// Resolve shadowing at the child that uses the bound. Do this only for
+// actual scoped interval loans, never by scanning all patterns on each if.
+fn child_cuts(in a: Ast, child: Ex, inout path: ChunkSeq[LoanStep]) {
+    for i in 0..path.len() {
+        if let Option::Some(original) = path.try_get(i) {
+            if original.kind != LoanStepKind::NamedInterval {
+                continue;
+            }
+            let mut step = original;
+            for j in 0..a.pts.len() {
+                let p = a.pt(j);
+                if p.kind != Pat::Bind || p.s0 < child.s0 || p.s1 > child.s1 {
+                    continue;
+                }
+                if step.start_name == p.a {
+                    step.start_name = NONE64;
+                }
+                if step.end_name == p.a {
+                    step.end_name = NONE64;
+                }
+            }
+            let _ = path.try_set(i, step);
+        }
+    }
+}
+
+// Compare only maximal projections. Treating a field's base as a
+// second whole-record loan would reject disjoint siblings. Reuse the
+// argument loan calculus, including its interval and index proofs.
+const SLICE_LENGTH: Str = "len";
+
+fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex) {
+    // The first result remains live until the second child completes.
+    // The generic helper alone cannot establish this conditional
+    // obligation. Check the concrete first result and second body.
+    let first = a.ex(a.x(e.a));
+    let ty = c.world.expr_type(first.s0, first.s1);
+    if ty != NONE32
+        && mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Linear
+    {
+        let second = a.x(inc(e.a));
+        let mut checked = ChunkSeq::new[u32]();
+        if !resumptive_expression(inout c, in a, second, inout checked, 0, NONE32, NONE32) {
+            report_stream_control(inout lc, LinearCode::ScopeAbort, a.ex(second));
+            return;
+        }
+    }
+    let loan_mark = lc.loans.len();
+    let step_mark = lc.loan_steps.len();
+    for arm in 0..PULSE_ARMS {
+        let child = a.ex(a.x(add(e.a, arm)));
+        let mut bases = ChunkSeq::new[u64]();
+        let mut changed = ChunkSeq::new[u64]();
+        let mut places = ChunkSeq::new[u64]();
+        let mut methods = ChunkSeq::new[u64]();
+        for i in 0..a.exs.len() {
+            let n = a.ex(i);
+            if n.s0 < child.s0 || n.s1 > child.s1 {
+                continue;
+            }
+            if n.kind == X_FIELD || n.kind == X_INDEX {
+                bases.push(n.a);
+                places.push(i);
+            } else if n.kind == X_NAME {
+                places.push(i);
+            } else if n.kind == X_ASSIGN {
+                changed.push(n.b);
+            } else if n.kind == X_CALL {
+                let target = a.ex(n.a);
+                let direct = target.kind == X_NAME;
+                let func = if direct {
+                    a.fn_index(n32(target.a))
+                } else {
+                    NONE64
+                };
+                if target.kind == X_FIELD {
+                    // The method name is not a field projection. Operations
+                    // borrow the receiver, including through a field path.
+                    let base = a.ex(target.a);
+                    let ty = c.world.expr_type(base.s0, base.s1);
+                    let method = inherent_function_name(in c, in a, target);
+                    if method == NONE32
+                        && n.n == 0
+                        && ty != NONE32
+                        && c.types.name(ty) == c.world.k.slice
+                        && c.names.spells(n32(target.b), in SLICE_LENGTH.as_bytes())
+                    {
+                        // Slice length belongs to the immutable descriptor.
+                        bases.push(n.a);
+                        continue;
+                    }
+                    methods.push(n.a);
+                    let receiver = a.fn_index(method);
+                    if (receiver != NONE64
+                        && a.function(receiver).param_count > 0
+                        && a.param(a.function(receiver).param_start).pass != TyPass::In)
+                        || (receiver == NONE64
+                            && intrinsic_writes_receiver(inout c, in a, n, target))
+                    {
+                        changed.push(n.a);
+                    }
+                }
+                for k in 0..n.n {
+                    let at = add(n.b, wrapping_mul(k, PAIR_WORDS));
+                    let explicit = wrapping_u8(a.x(at));
+                    if explicit == TyPass::Inout
+                        || explicit == TyPass::Out
+                        || (func != NONE64
+                            && k < a.function(func).param_count
+                            && a.param(add(a.function(func).param_start, k)).pass == TyPass::Inout)
+                    {
+                        changed.push(a.x(inc(at)));
+                    }
+                }
+            }
+        }
+        for id in places {
+            let mut base = false;
+            for at in bases {
+                if at == id {
+                    base = true;
+                    break;
+                }
+            }
+            if base {
+                continue;
+            }
+            let mut path = ChunkSeq::new[LoanStep]();
+            let root = argument_place(in c.names, in a, id, inout path);
+            for method in methods {
+                if id == method && path.len() != 0 {
+                    path.truncate(wrapping_sub(path.len(), 1));
+                    break;
+                }
+            }
+            let index = find(in lc, root);
+            if index == NONE64 {
+                continue;
+            }
+            let mut write = false;
+            for at in changed {
+                if at == id {
+                    write = true;
+                    break;
+                }
+            }
+            child_cuts(in a, child, inout path);
+            if arm == 0 {
+                add_argument_loan(inout lc, index, in path, write);
+            } else {
+                check_argument_path(inout lc, index, in path, a.ex(id), write);
+            }
+        }
+    }
+    lc.loans.truncate(loan_mark);
+    lc.loan_steps.truncate(step_mark);
+}
+
 fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     if id == NONE64 || lc.dead {
         return;
@@ -1561,6 +1913,9 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
     if k == X_NAME {
         use_name(inout lc, n32(e.a), moving, e);
     } else if k == X_TUPLE {
+        if e.b == SCOPED_PAIR {
+            scope_loans(inout c, inout lc, in a, e);
+        }
         for i in 0..e.n {
             walk(inout c, inout lc, in a, a.x(add(e.a, i)), true);
         }
@@ -1701,12 +2056,17 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         walk(inout c, inout lc, in a, e.a, false);
         let n = lc.env.len();
         let before = snapshot(in lc, n);
+        let mark = lc.cut_order.len();
+        refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), true);
         walk(inout c, inout lc, in a, e.b, moving);
+        lc.cut_order.truncate(mark);
         let then_dead = lc.dead;
         let mut joined = snapshot(in lc, n);
         restore(inout lc, in before);
         lc.dead = false;
+        refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), false);
         walk(inout c, inout lc, in a, e.c, moving);
+        lc.cut_order.truncate(mark);
         merge(inout lc, inout joined, then_dead, n);
     } else if k == X_MATCH {
         let owned = owned_value(in lc, in a, e.a);
@@ -1733,12 +2093,19 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 }
             }
         }
+        // Only an owned scrutinee can contribute a Box slot. An
+        // irrefutable Box(_) still destructures the storage.
+        let unpack = lc.fip
+            && c.world.box_active
+            && value_ty != NONE32
+            && c.types.kind(value_ty) == TyKind::Named
+            && c.types.name(value_ty) == c.world.k.box_;
         walk(
             inout c,
             inout lc,
             in a,
             e.a,
-            (owned && binding_arms) || temporary_cursor || consumes_item
+            unpack || (owned && binding_arms) || temporary_cursor || consumes_item
         );
         if lc.dead {
             return;
@@ -3342,6 +3709,7 @@ fn ownership_context(
     let never_ty = c.types.named0(c.world.k.never);
     let affine_spills = affine_generator_spills(inout c, func.name, in bounds);
     let mut lc = Lc {
+        fip: func.fip,
         env: ChunkSeq::new[Lb](),
         resume: NONE64,
         dead: false,
@@ -3365,6 +3733,7 @@ fn ownership_context(
         guard_limit: NONE64,
         loans: ChunkSeq::new[ArgumentLoan](),
         loan_steps: ChunkSeq::new[LoanStep](),
+        cut_order: ChunkSeq::new[CutOrder](),
         free_names: free_names_new(),
         locating_projection: NONE64,
         catches: ChunkSeq::new[CatchFrame](),
@@ -3571,7 +3940,16 @@ fn check_linear_handlers(
 
 // The first linear-ownership fault of the program's function bodies.
 pub fn check_linear(in a: Ast, inout c: Ctx) -> LinearFault {
-    let handles = cranelift_handles(in c.names);
+    let mut handles = cranelift_handles(in c.names);
+    // Source-declared linear types have the same exactly-once obligation
+    // as imported handles, even in a function without an optional exit.
+    // Track each new binding independently after a protocol transition.
+    for i in 0..c.world.adts.len() {
+        let adt = c.world.adt(n32(i));
+        if adt.mode == TyMode::Linear && !has_name(in handles, adt.name) {
+            handles.push(adt.name);
+        }
+    }
     let region_active = builtin_region(in a, in c.names, c.world.k.region);
     check_functions(in a, inout c, in handles, region_active)
 }
@@ -3795,6 +4173,7 @@ fn check_functions(
         option_exits = option_exits || option_exit(in c, expr);
         argument_loans = argument_loans
             || has_push_loans(expr)
+            || (expr.kind == X_TUPLE && expr.b == SCOPED_PAIR)
             || (expr.kind == X_CALL
                 && (expr.n > 1 || (expr.n == 1 && a.ex(expr.a).kind == X_FIELD)));
         if option_exits && argument_loans {
@@ -3802,6 +4181,7 @@ fn check_functions(
         }
     }
     if handles.len() == 0
+        && !c.world.box_active
         && !region_active
         && moves.sites.len() == 0
         && moves.linear_frames.len() == 0
@@ -3847,7 +4227,11 @@ fn check_functions(
 
 // The fault as `E0302: ...` text.
 pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: ChunkSeq[u8]) {
-    if fault.code == LinearCode::MovedPlace {
+    if fault.code == LinearCode::BorrowedBox {
+        r#out.extend(in "E0305: cannot consume borrowed Box '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::MovedPlace {
         r#out.extend(in "E0303: use of moved place '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
@@ -3855,6 +4239,10 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "E0305: cannot move stream from an unverified owned binding '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::ScopeAbort {
+        r#out.extend(
+            in "E0402: an abortable child may abandon its sibling's linear result".as_bytes()
+        );
     } else if fault.code == LinearCode::StreamAbort {
         r#out.extend(
             in "E0402: cannot prove an owned stream's implicit calls preserve linear resources on unwind"

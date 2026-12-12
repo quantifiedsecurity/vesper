@@ -1,7 +1,97 @@
-use @vesper/verify-source::boolean_contract::{check_all, erase_checked};
-use @vesper/coma::contract::{VERIFIED, INVALID, REFUTED};
+use @vesper/verify-source::boolean_contract::{
+    Preparation, check_all, erase_checked, prepare_output
+};
+use @vesper/coma::contract::{VERIFIED, INVALID, REFUTED, DECREASES_REFUTED, INVARIANT_REFUTED};
+
+const PROOF_BUDGET: u64 = 4096;
 
 test {
+    fn erased(in bytes: Slice[u8], in name: Str) -> bool {
+        for start in 0..bytes.len() {
+            let end = wrapping_add(start, name.len());
+            if end <= bytes.len() && bytes[start..end].eq(in name.as_bytes()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_catalog_lean_obligations() -> bool {
+        let source = "use @vesper-std/verify::{Int,ghost_calc,while_verified}; @proof fn chain(x:Int){ghost calc {0 <= x*x; == x*x+0 }} fn down(n:u8)->u8 ensures result==0 {let mut i=n;while i>0 invariant i<=n decreases i {i=wrapping_sub(i,1);};i}";
+        let mut proofs = ChunkSeq::new[u8]();
+        match prepare_output(in source.as_bytes(), PROOF_BUDGET, true, inout proofs) {
+            Preparation::CheckedExecutable(v) => {
+                if !erased(in v.as_bytes(), in "ghost")
+                    || !erased(in v.as_bytes(), in "invariant")
+                {
+                    return false;
+                }
+            },
+            _ => return false,
+        }
+        ! erased(in proofs.as_slice(), in "calc")
+            && !erased(in proofs.as_slice(), in "-- invariant")
+            && !erased(in proofs.as_slice(), in "-- decreases")
+            && !erased(in proofs.as_slice(), in "bv_decide")
+    }
+
+    fn test_catalog_calc_is_checked_before_erasure() -> bool {
+        let valid = "use @vesper-std/verify::{Int,ghost_calc}; @proof fn chain(x:Int){ghost calc {x*x == x*x+0; <= x*x+1 }} fn keep(x:bool)->bool ensures result==x {x}";
+        let invalid = "use @vesper-std/verify::{Int,ghost_calc}; @proof fn chain(x:Int){ghost calc {x*x == x*x+0; <= 0 }}";
+        if check_all(in invalid, PROOF_BUDGET) != REFUTED {
+            return false;
+        }
+        if let Option::Some(_) = erase_checked(in invalid, PROOF_BUDGET) {
+            return false;
+        }
+        match erase_checked(in valid, PROOF_BUDGET) {
+            Option::Some(v) =>
+                v.as_bytes().len() == valid.as_bytes().len() && erased(in v.as_bytes(), in "ghost"),
+            Option::None => false,
+        }
+    }
+
+    fn test_loop_only_contract() -> bool {
+        let good = "use @vesper-std/verify::while_verified; fn down(n:u8)->u8 {let mut i=n;while i>0 invariant i<=n decreases i {i=wrapping_sub(i,1);};i}";
+        let stuck = "fn down(n:u8)->u8 {let mut i=n;while i>0 invariant i<=n decreases i {i=i;};i}";
+        let plain = "fn f(invariant:bool) {while invariant {break;};}";
+        let mut obligations = ChunkSeq::new[u8]();
+        if @vesper/verify-source::boolean_contract::has_contract(in plain.as_bytes()) {
+            return false;
+        }
+        match prepare_output(in stuck.as_bytes(), PROOF_BUDGET, true, inout obligations) {
+            Preparation::RejectedContract => {},
+            _ => return false,
+        }
+        if obligations.len() != 0 {
+            return false;
+        }
+        match prepare_output(in good.as_bytes(), PROOF_BUDGET, true, inout obligations) {
+            Preparation::CheckedExecutable(v) =>
+                erased(in v.as_bytes(), in "invariant")
+                    && !erased(in obligations.as_slice(), in "bv_decide"),
+            _ => false,
+        }
+    }
+
+    fn test_catalog_loop_requires_induction_and_progress() -> bool {
+        let good = "use @vesper-std/verify::while_verified; fn down(n:u8)->u8 ensures result==0 {let mut i=n;while i>0 invariant i==i decreases i {i=wrapping_sub(i,1);};i}";
+        let stuck = "use @vesper-std/verify::while_verified; fn down(n:u8)->u8 ensures result==0 {let mut i=n;while i>0 invariant i==i decreases i {i=i;};i}";
+        let wrong = "use @vesper-std/verify::while_verified; fn down(n:u8)->u8 ensures result==0 {let mut i=n;while i>0 invariant i==n decreases i {i=wrapping_sub(i,1);};i}";
+        if check_all(in stuck, PROOF_BUDGET) != DECREASES_REFUTED
+            || check_all(in wrong, PROOF_BUDGET) != INVARIANT_REFUTED
+        {
+            return false;
+        }
+        match erase_checked(in good, PROOF_BUDGET) {
+            Option::Some(v) =>
+                v.as_bytes().len() == good.as_bytes().len()
+                    && erased(in v.as_bytes(), in "decreases")
+                    && erased(in v.as_bytes(), in "invariant"),
+            Option::None => false,
+        }
+    }
+
     fn test_standard_imports_feed_source_verification() -> bool {
         let src = "use @vesper-std/verify::{Int, Seq, LogicalView, forall, old, assert_by, ghost_calc};\n@proof fn inc(x:Int) ensures x+1>x {}\nfn keep(x:bool)->bool ensures result==old(x) {x}";
         if check_all(in src, 4096) != VERIFIED {

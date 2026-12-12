@@ -2,20 +2,40 @@
 //! operations. Caller expressions keep their original lexical permissions.
 use super::*;
 
+const PULSE_TIMEOUT: &str = "vesper_2std__core__pulse__Pulse::timeout";
+const PULSE_TIMER: &str = "vesper_2std__core__pulse__Pulse::timed";
+const PULSE_CANCEL: &str = "vesper_2std__core__pulse__Cancel";
+pub(super) const RESUMPTION: &str = "<resumption>";
+
+// Both ends of the loan must install a handler. In particular a callback
+// accepting Cancel is insufficient if the callee just passes it through.
+fn checkpoint_handler(expr: &Expr) -> Option<&Expr> {
+    let ExprKind::Block {
+        tail: Some(tail), ..
+    } = &expr.kind
+    else {
+        return None;
+    };
+    match &tail.kind {
+        ExprKind::Handle { effect, body, .. } if effect.name == PULSE_CANCEL => Some(body),
+        _ => None,
+    }
+}
+
 struct Entry<'a> {
     region: &'a SugarEffectRegion,
     max_end: usize,
 }
 
 #[derive(Default)]
-pub(super) struct Ceilings<'a>(Vec<Entry<'a>>);
+pub(super) struct Ceilings<'a>(Vec<Entry<'a>>, SourceLayout);
 
 fn contains(outer: &Span, inner: &Span) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
 
 impl<'a> Ceilings<'a> {
-    pub(super) fn new(regions: &'a [SugarEffectRegion]) -> Self {
+    pub(super) fn new(regions: &'a [SugarEffectRegion], layout: &SourceLayout) -> Self {
         let mut entries: Vec<_> = regions
             .iter()
             .map(|region| Entry { region, max_end: 0 })
@@ -26,7 +46,7 @@ impl<'a> Ceilings<'a> {
             end = end.max(entry.region.expanded.end);
             entry.max_end = end;
         }
-        Self(entries)
+        Self(entries, layout.clone())
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -49,10 +69,10 @@ impl<'a> Ceilings<'a> {
         &self,
         site: &Span,
         name: &str,
-        permitted: impl Fn(&Effects) -> bool,
+        permitted: impl Fn(&SugarEffectRegion) -> bool,
     ) -> Option<Diagnostic> {
         let region = self.enclosing(site).find(|region| {
-            !region.holes.iter().any(|hole| contains(hole, site)) && !permitted(&region.emits)
+            !region.holes.iter().any(|hole| contains(hole, site)) && !permitted(region)
         })?;
         Some(
             Diagnostic::new(
@@ -64,8 +84,100 @@ impl<'a> Ceilings<'a> {
         )
     }
 
-    pub(super) fn effect(&self, site: &Span, effect: &Effect) -> Option<Diagnostic> {
-        self.check_effect(site, &effect.name, |row| {
+    fn supplied(&self, call: &Span, body: &Span) -> bool {
+        contains(call, body)
+            && self
+                .enclosing(call)
+                .all(|r| r.holes.iter().any(|h| contains(h, body)))
+    }
+
+    // The continuation's residual row was already charged to the
+    // operations in the handled body. Only its own rule may resume it
+    // without introducing the same effects a second time.
+    pub(super) fn continuation(&self, call: &Span, binding: &Span) -> bool {
+        self.enclosing(call).all(|r| {
+            r.holes.iter().any(|h| contains(h, call))
+                || (contains(&r.expanded, binding) && !r.holes.iter().any(|h| contains(h, binding)))
+        })
+    }
+
+    // A timer provides a private checkpoint to the lexical handler
+    // around the caller's block. Its other effects still reach the caller.
+    pub(super) fn timer(&self, f: &Function, task: &Expr, call: &Span) -> bool {
+        if f.name != PULSE_TIMER
+            || self.is_empty()
+            || f.params.len() != 1
+            || f.body.as_ref().and_then(checkpoint_handler).is_none()
+            || f.effects.instances.iter().any(|e| e.name == PULSE_CANCEL)
+        {
+            return false;
+        }
+        let ExprKind::Closure {
+            params,
+            body,
+            infer_effects: true,
+            ..
+        } = &task.kind
+        else {
+            return false;
+        };
+        let Some(handled) = checkpoint_handler(body) else {
+            return false;
+        };
+        params.is_empty()
+            && self.enclosing(call).any(|r| {
+                self.1.same_module(&r.rule, &f.span)
+                    && !r.holes.iter().any(|h| contains(h, call))
+                    && r.holes.iter().any(|h| contains(&handled.span, h))
+            })
+    }
+
+    /// Only the inferred row of a caller-supplied child is forwarded.
+    /// The timeout's fixed Clock requirement and any operations authored
+    /// around the child are checked independently at their own sites.
+    pub(super) fn child_row(&self, f: &Function, args: &[Arg], call: &Span) -> bool {
+        if self.is_empty() || args.len() != f.params.len() {
+            return false;
+        }
+        if let [task] = args
+            && self.timer(f, &task.expr, call)
+        {
+            return true;
+        }
+        let children = if crate::atomics::pulse_pair(f) {
+            args
+        } else if f.name == PULSE_TIMEOUT
+            && let [duration, task] = f.params.as_slice()
+            && duration.ty == Type::named("u64")
+            && matches!(&task.ty, Type::Function { params, effects, .. }
+                if params.is_empty() && effects.tail == f.effects.tail)
+        {
+            &args[1..]
+        } else {
+            return false;
+        };
+        children.iter().all(|a| {
+            matches!(&a.expr.kind, ExprKind::Closure { body, infer_effects: true, .. }
+                if self.supplied(call, &body.span))
+        })
+    }
+
+    pub(super) fn effect(
+        &self,
+        site: &Span,
+        effect: &Effect,
+        timer: Option<&Span>,
+    ) -> Option<Diagnostic> {
+        self.check_effect(site, &effect.name, |region| {
+            // Subtract only the checkpoint bound by this very expansion.
+            // Nested templates still have to prove their own effect rows.
+            if effect.name == PULSE_CANCEL
+                && effect.args.is_empty()
+                && timer.is_some_and(|call| contains(&region.expanded, call))
+            {
+                return true;
+            }
+            let row = &region.emits;
             row.instances.iter().any(|allowed| {
                 allowed.name == effect.name
                     && (allowed.args.is_empty() || allowed.args == effect.args)

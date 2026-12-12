@@ -1,0 +1,100 @@
+// Recheck loop verification conditions in Lean. The verifier represents
+// literals by twice their one-based node number, plus a negation bit.
+// Keep the shared AND graph as let bindings and existentially free bits
+// as universally quantified Boolean inputs. The checked query is exactly
+// precondition -> conjunction of the path-guarded goals.
+use @vesper/check-data::util::push_decimal;
+use @vesper/coma::contract::{INVARIANT_REFUTED, DECREASES_REFUTED};
+use @vesper/sundance::bitvec::Builder;
+use @vesper/sundance::dpll::LITERAL_RADIX;
+use self::word_contract::Goal;
+
+fn node(inout dst: ChunkSeq[u8], index: u64) {
+    dst.extend(in "v".as_bytes());
+    push_decimal(inout dst, index);
+}
+
+fn literal(inout dst: ChunkSeq[u8], wire: u64) {
+    if wire % LITERAL_RADIX != 0 {
+        dst.extend(in "!".as_bytes());
+    }
+    node(inout dst, wire / LITERAL_RADIX);
+}
+
+fn loop_goal(g: Goal) -> bool {
+    g.failure == INVARIANT_REFUTED || g.failure == DECREASES_REFUTED
+}
+
+pub fn emit(inout dst: ChunkSeq[u8], in graph: Builder, pre: u64, in goals: ChunkSeq[Goal]) {
+    let mut found = false;
+    for goal in goals {
+        if loop_goal(goal) {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return;
+    }
+    let first = wrapping_add(graph.inputs, 1);
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(wrapping_add(first, graph.left.len()), false);
+    used.try_set(pre / LITERAL_RADIX, true);
+    for goal in goals {
+        if loop_goal(goal) {
+            used.try_set(goal.wire / LITERAL_RADIX, true);
+            if goal.failure == INVARIANT_REFUTED {
+                dst.extend(in "\n-- invariant ".as_bytes());
+            } else {
+                dst.extend(in "\n-- decreases ".as_bytes());
+            }
+            push_decimal(inout dst, goal.start);
+            dst.extend(in "..".as_bytes());
+            push_decimal(inout dst, goal.end);
+            dst.extend(in "  ".as_bytes());
+            literal(inout dst, goal.wire);
+        }
+    }
+    let mut at = graph.left.len();
+    while at != 0 {
+        at = wrapping_sub(at, 1);
+        if used.try_get(wrapping_add(first, at)) == Option::Some(true) {
+            used.try_set(graph.left.try_get(at).unwrap_or(0) / LITERAL_RADIX, true);
+            used.try_set(graph.right.try_get(at).unwrap_or(0) / LITERAL_RADIX, true);
+        }
+    }
+    dst.extend(in "\nexample (".as_bytes());
+    for i in 1..first {
+        if used.try_get(i) == Option::Some(true) {
+            node(inout dst, i);
+            dst.extend(in " ".as_bytes());
+        }
+    }
+    dst.extend(in ": Bool) :\n  (".as_bytes());
+    for i in 0..graph.left.len() {
+        let id = wrapping_add(first, i);
+        if used.try_get(id) != Option::Some(true) {
+            continue;
+        }
+        dst.extend(in "let ".as_bytes());
+        node(inout dst, id);
+        dst.extend(in " := ".as_bytes());
+        literal(inout dst, graph.left.try_get(i).unwrap_or(0));
+        dst.extend(in " && ".as_bytes());
+        literal(inout dst, graph.right.try_get(i).unwrap_or(0));
+        dst.extend(in "\n   ".as_bytes());
+    }
+    literal(inout dst, @vesper/sundance::word_proof::opposite(pre));
+    dst.extend(in " || (".as_bytes());
+    let mut joined = false;
+    for goal in goals {
+        if loop_goal(goal) {
+            if joined {
+                dst.extend(in " && ".as_bytes());
+            }
+            literal(inout dst, goal.wire);
+            joined = true;
+        }
+    }
+    dst.extend(in ")) = true := by bv_decide\n".as_bytes());
+}

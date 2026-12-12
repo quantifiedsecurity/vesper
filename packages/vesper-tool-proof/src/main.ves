@@ -1,0 +1,75 @@
+// Checked erasure for the bootstrap compiler. The host submits the exact
+// module it will parse, including in-memory replacements. No path lookup
+// or second read of the user's file is needed.
+use @vesper/verify-source::{DEFAULT_SEARCH_BUDGET, max_contract_source_bytes};
+use @vesper/verify-source::boolean_contract::{Preparation, prepare, file_report};
+use @vesper/coma::contract::{INVARIANT_REFUTED, DECREASES_REFUTED, REFUTED};
+use @vesper/check-data::util::push_decimal;
+use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
+
+const READ_CHUNK: u64 = 65536;
+const WAIT_FOREVER: i64 = -1;
+const CHECKED: u64 = 0;
+const REJECTED: u64 = 1;
+const IO_ERROR: u64 = 2;
+
+fn reply(in bytes: Slice[u8], status: u64) -> u64 eff [Ffi[StdProcess]] {
+    match write_all(stdout_handle(), in bytes) {
+        Result::Ok(_) => status,
+        Result::Err(_) => IO_ERROR,
+    }
+}
+
+fn reason(status: u64) -> Str {
+    if status == INVARIANT_REFUTED {
+        "loop invariant refuted"
+    } else if status == DECREASES_REFUTED {
+        "decreasing measure refuted"
+    } else if status == REFUTED {
+        "proof obligation refuted"
+    } else {
+        "invalid or unsupported proof, or verification budget exhausted"
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdProcess]] {
+    let input = stdin_handle();
+    let mut source = ChunkSeq::new[u8]();
+    loop {
+        let at = source.len();
+        if at > max_contract_source_bytes() {
+            return IO_ERROR;
+        }
+        source.resize(wrapping_add(at, READ_CHUNK), 0);
+        match read_wait(input, inout source[at..source.len()], WAIT_FOREVER) {
+            Result::Ok(n) => {
+                if n < 0 {
+                    return IO_ERROR;
+                }
+                source.truncate(wrapping_add(at, wrapping_u64(n)));
+                if n == 0 {
+                    break;
+                }
+            },
+            Result::Err(_) => return IO_ERROR,
+        }
+    }
+    match prepare(in source.as_slice(), DEFAULT_SEARCH_BUDGET) {
+        Preparation::OrdinarySource => reply(in source.as_slice(), CHECKED),
+        Preparation::CheckedExecutable(v) => reply(in v.as_bytes(), CHECKED),
+        Preparation::RejectedContract => {
+            let text = match String::from_utf8(in source.as_slice()) {
+                Option::Some(v) => v,
+                Option::None => return IO_ERROR,
+            };
+            let report = file_report(in text.as_str(), DEFAULT_SEARCH_BUDGET);
+            let mut diagnostic = ChunkSeq::new[u8]();
+            push_decimal(inout diagnostic, report.start);
+            diagnostic.extend(in "..".as_bytes());
+            push_decimal(inout diagnostic, report.end);
+            diagnostic.extend(in " ".as_bytes());
+            diagnostic.extend(in reason(report.status).as_bytes());
+            reply(in diagnostic.as_slice(), REJECTED)
+        },
+    }
+}

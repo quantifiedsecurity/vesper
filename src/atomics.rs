@@ -69,6 +69,38 @@ pub mod workers;
 /// The builtin fork-join loop over the Pulse pool (scoped workers).
 pub const PARALLEL_FOR: &str = "parallel_for";
 
+pub(crate) const PULSE_CHILDREN: usize = 2;
+const PULSE_SCOPE: &str = "vesper_2std__core__pulse__Pulse::scope";
+
+// Only optimize the checked standard implementation. An unrelated
+// function or a scope with additional work must run its own graph.
+pub(crate) fn pulse_pair(f: &Function) -> bool {
+    if f.name != PULSE_SCOPE || f.params.len() != PULSE_CHILDREN
+        || !f.effects.instances.is_empty()
+        || f.params.iter().any(|p| {
+            p.pass != Pass::In || !matches!(&p.ty, Type::Function { params, effects, .. }
+                if params.is_empty() && effects.instances.is_empty() && effects.tail == f.effects.tail)
+        }) {
+        return false;
+    }
+    let Some(ExprKind::Block {
+        statements,
+        tail: Some(result),
+    }) = f.body.as_ref().map(|b| &b.kind)
+    else {
+        return false;
+    };
+    let ExprKind::Tuple(items) = &result.kind else {
+        return false;
+    };
+    statements.is_empty()
+        && items.len() == PULSE_CHILDREN
+        && items.iter().zip(&f.params).all(|(item, p)| {
+            matches!(&item.kind, ExprKind::Call {callee,args,..}
+            if args.is_empty() && matches!(&callee.kind, ExprKind::Name(name) if name == &p.name))
+        })
+}
+
 /// The builtin atomic cell type `Atomic[T]`.
 pub const ATOMIC_TYPE: &str = "Atomic";
 /// The builtin memory-order enum.

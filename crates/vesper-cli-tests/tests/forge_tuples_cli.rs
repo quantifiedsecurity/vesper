@@ -285,8 +285,6 @@ const DUPLICATE: &str =
 const LEAK: &str = include_str!("../../../tests/fixtures/source_macro_tuples/linear_leak.ves");
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn real_unit_group_singleton_multiple_nested_and_slot_values_run_42() {
     for source in POSITIVE {
         let fixture = Fixture::new(source);
@@ -298,8 +296,6 @@ fn real_unit_group_singleton_multiple_nested_and_slot_values_run_42() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn tuple_repetition_preserves_distinct_actual_argument_and_header_anchors() {
     let report = Fixture::new(REPEATED).check(&[]);
     let expanded = report["expanded_source"].as_str().unwrap();
@@ -381,8 +377,6 @@ fn malformed_and_bounded_tuple_refusals_never_emit_partial_source() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn nested_generated_calls_cannot_hide_authority_but_source_slots_keep_their_origin() {
     Fixture::new(PURE).check(&[]);
     for (old, new) in [

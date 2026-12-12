@@ -5,9 +5,8 @@ pub mod lower;
 pub mod provenance;
 mod sugar;
 pub use sugar::{
-    CompilerInput, MacroTestInput, check_compiler_source, install_macro_test_input,
-    original_diagnostic, parse_compiler_ast, parse_compiler_input, parse_compiler_source,
-    parse_expanded_sugar,
+    CompilerInput, check_compiler_source, original_diagnostic, parse_compiler_ast,
+    parse_compiler_input, parse_compiler_source, parse_expanded_sugar,
 };
 pub(crate) use sugar::{LEGACY_MACRO_DIAGNOSTIC, legacy_macro_diagnostic, parse_package_sugar};
 

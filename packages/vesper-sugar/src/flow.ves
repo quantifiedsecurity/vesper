@@ -16,7 +16,7 @@
 
 use @vesper/ast::{
     Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ParamNode, PatNode,
-    StmtNode, TraitNode, expr_at, list_at, list_len, none, pat_at
+    StmtNode, TraitNode, EX_FIELD, EX_NAME, expr_at, list_at, list_len, none, pat_at
 };
 use @vesper/ast::lower::{lower_source, lower_template_source};
 use @vesper-std/arena::{idx_from_raw};
@@ -29,7 +29,8 @@ use @vesper/front::kinds::{
 };
 use self::template::{
     Caps, Sk, add, b8, cap_at, inc, push_decimal, push_range, sort_in, sub, text_is, value_at, w32,
-    w64
+    w64, hole_count, hole_cap, hole_field, hole_value, HOLE_OPERAND_START, HOLE_OPERAND_END,
+    value_end_at, value_from_tail, value_text
 };
 use self::matcher::{TAG_ARRAY, TAG_EXPR, TAG_VALUE_SORT, captured_tag_group};
 
@@ -73,6 +74,9 @@ pub struct Fx {
     // Per slot: written (1), and its memo (0 none, else the number of its
     // `once` name) and laziness.
     writes: ChunkSeq[u8],
+    out_fields: ChunkSeq[u32],
+    field_keys: ChunkSeq[u32],
+    stable_out: ChunkSeq[bool],
     memo: ChunkSeq[u64],
     lazy: ChunkSeq[u8],
     // Renamings (`literals`): rows of start, end, text first, text length
@@ -185,6 +189,7 @@ pub fn name_is(in ast: Ast, sym: u32, in text: Slice[u8]) -> bool {
 }
 
 const RAW_IDENTIFIER_PREFIX: Str = "r#";
+const INDEX_OPEN: u8 = 91;
 
 pub fn source_spells_name(
     in src: ChunkSeq[u8],
@@ -321,12 +326,10 @@ fn slot_hole(in skeleton: Sk, slot: u64) -> u64 {
     w64(in skeleton.slots, wrapping_mul(slot, 3))
 }
 
-fn hole_cap(in skeleton: Sk, hole: u64) -> u64 {
-    w64(in skeleton.holes, hole << 2)
-}
+const CAPTURE_PASS: u64 = 2;
 
 fn cap_pass(in caps: Caps, cap: u64) -> u64 {
-    cap_at(in caps, cap, 2)
+    cap_at(in caps, cap, CAPTURE_PASS)
 }
 
 fn value_expr(in caps: Caps, cap: u64) -> bool {
@@ -985,8 +988,17 @@ fn walk(
         if name_is(in ast, expr_node.a, in "=".as_bytes()) {
             let slot = slot_at(in flow, in skeleton, es(in ast, base));
             if slot != NONE {
-                init_out = cap_pass(in caps, hole_cap(in skeleton, slot_hole(in skeleton, slot)))
-                    == S_OUT;
+                let hole = slot_hole(in skeleton, slot);
+                init_out = cap_pass(in caps, hole_cap(in skeleton, hole)) == S_OUT;
+                let lhs = expr_at(in ast, expr_node.b);
+                if init_out
+                    && lhs.kind == EX_FIELD
+                    && expr_at(in ast, lhs.a).kind == EX_NAME
+                    && flow.stable_out.try_get(hole) == Option::Some(true)
+                {
+                    let key = flow.field_keys.try_get(widen_u64(lhs.b)).unwrap_or(none());
+                    flow.out_fields.try_set(slot, key);
+                }
             }
         }
         place(
@@ -1275,7 +1287,7 @@ fn function(
     if flow.failed {
         return;
     }
-    let nholes = skeleton.holes.len() >> 2;
+    let nholes = hole_count(in skeleton);
     let mut uses = ChunkSeq::new[u64]();
     swap(inout uses, inout flow.usages);
     for id in 0..nholes {
@@ -1432,6 +1444,25 @@ fn plan(
         }
     }
     if sort_in(in caps, hole_cap(in skeleton, id), in "place".as_bytes()) {
+        // Different direct fields of a stable out slot are disjoint.
+        // No indexed base, read, loop or whole write can use the split.
+        if !repeatable && flow.stable_out.try_get(id) == Option::Some(true) {
+            let mut seen = ChunkSeq::new[bool]();
+            seen.resize(flow.field_keys.len(), false);
+            let mut disjoint = true;
+            for usage in from..add(from, count) {
+                let slot = w64(in rows, wrapping_mul(usage, 3));
+                let key = widen_u64(flow.out_fields.try_get(slot).unwrap_or(none()));
+                if seen.try_get(key) != Option::Some(false) {
+                    disjoint = false;
+                    break;
+                }
+                seen.try_set(key, true);
+            }
+            if disjoint {
+                return;
+            }
+        }
         fail(
             inout flow,
             in "a modifying sugar place is used more than once on a control-flow path".as_bytes()
@@ -1593,11 +1624,11 @@ fn rd_hole(
     max: u64
 ) -> bool {
     let cap = hole_cap(in skeleton, hole);
-    let value_index = w64(in skeleton.holes, inc(hole << 2));
+    let value_index = hole_value(in skeleton, hole);
     let at = value_at(in caps, cap, value_index);
     let value_start = w64(in caps.words, at);
-    let value_end = w64(in caps.words, inc(at));
-    let from_tail = w64(in caps.words, add(at, 2)) == 1;
+    let value_end = value_end_at(in caps, at);
+    let from_tail = value_from_tail(in caps, at);
     let expr = value_expr(in caps, cap) || sort_in(in caps, cap, in "expr_syntax".as_bytes());
     let scope = sort_in(in caps, cap, in "scope".as_bytes()) && from_tail;
     let outer_start = rendered.text.len();
@@ -1648,8 +1679,8 @@ fn rd_hole(
             rendered.places.push(place_start);
             rendered.places.push(rendered.text.len());
         } else {
-            rendered.places.push(add(start, w64(in skeleton.holes, add(hole << 2, 2))));
-            rendered.places.push(add(start, w64(in skeleton.holes, add(hole << 2, 3))));
+            rendered.places.push(add(start, hole_field(in skeleton, hole, HOLE_OPERAND_START)));
+            rendered.places.push(add(start, hole_field(in skeleton, hole, HOLE_OPERAND_END)));
         }
         rendered.places.push(pass);
     }
@@ -1715,10 +1746,10 @@ fn emit(
         if sort_in(in caps, cap, in "args".as_bytes())
             || sort_in(in caps, cap, in "pats".as_bytes())
         {
-            let at = value_at(in caps, cap, w64(in skeleton.holes, inc(hole << 2)));
+            let at = value_at(in caps, cap, hole_value(in skeleton, hole));
             let value_start = w64(in caps.words, at);
-            let value_end = w64(in caps.words, inc(at));
-            let from_tail = w64(in caps.words, add(at, 2)) == 1;
+            let value_end = value_end_at(in caps, at);
+            let from_tail = value_from_tail(in caps, at);
             let mut blank = true;
             for j in value_start..value_end {
                 let byte = if from_tail {
@@ -1982,6 +2013,70 @@ fn nested_spans(in events: ChunkSeq[u32], in toks: @vesper/front::Tokens) -> Chu
     r#out
 }
 
+// A repeated identifier hole has a distinct marker per iteration. Map
+// each to its captured spelling before testing fields for disjointness.
+fn out_keys(
+    inout flow: Fx,
+    inout ast: Ast,
+    in skeleton: Sk,
+    in caps: Caps,
+    in invocation: ChunkSeq[u8],
+    in tail: ChunkSeq[u8]
+) {
+    let holes = hole_count(in skeleton);
+    let mut has_out = false;
+    for i in 0..holes {
+        if cap_pass(in caps, hole_cap(in skeleton, i)) == S_OUT {
+            has_out = true;
+            break;
+        }
+    }
+    if !has_out {
+        return;
+    }
+    flow.out_fields.resize(flow.writes.len(), none());
+    flow.stable_out.resize(holes, false);
+    for i in 0..ast.names.len() {
+        flow.field_keys.push(wrapping_u32(i));
+    }
+    for i in 0..holes {
+        let cap = hole_cap(in skeleton, i);
+        let dest = cap_pass(in caps, cap) == S_OUT;
+        if !dest && !sort_in(in caps, cap, in "ident".as_bytes()) {
+            continue;
+        }
+        let at = value_at(in caps, cap, hole_value(in skeleton, i));
+        let value = value_text(in caps, at, in invocation, in tail);
+        if dest {
+            let mut stable = true;
+            for byte in value {
+                if byte == INDEX_OPEN {
+                    stable = false;
+                    break;
+                }
+            }
+            flow.stable_out.try_set(i, stable);
+            continue;
+        }
+        let mut marker = ChunkSeq::new[u8]();
+        marker.extend(in flow.mark.as_slice());
+        push_decimal(inout marker, i);
+        if let Option::Some(name) = String::from_utf8(in marker.as_slice()) {
+            if let Option::Some(sym) = ast.names.lookup(in name.as_str()) {
+                let prefix = RAW_IDENTIFIER_PREFIX.as_bytes();
+                let bytes = value.as_slice();
+                let raw = bytes.len() >= prefix.len() && bytes[0..prefix.len()].eq(in prefix);
+                let offset = if raw { prefix.len() } else { 0u64 };
+                if let Option::Some(text) = String::from_utf8(in bytes[offset..bytes.len()]) {
+                    let key = ast.names.intern(in text.as_str());
+                    flow.field_keys.try_set(widen_u64(sym.id()), key.id());
+                }
+            }
+        }
+    }
+    flow.field_keys.resize(ast.names.len(), none());
+}
+
 // `flow::render(sk)` then `emit`: the rendered template, or the refusal.
 pub fn render(
     in skeleton: Sk,
@@ -2000,6 +2095,9 @@ pub fn render(
         nodes: ChunkSeq::new[u64](),
         usages: ChunkSeq::new[u64](),
         writes: ChunkSeq::new[u8](),
+        out_fields: ChunkSeq::new[u32](),
+        field_keys: ChunkSeq::new[u32](),
+        stable_out: ChunkSeq::new[bool](),
         memo: ChunkSeq::new[u64](),
         lazy: ChunkSeq::new[u8](),
         literals: ChunkSeq::new[u64](),
@@ -2048,7 +2146,8 @@ pub fn render(
     flow.src.extend(in source.as_bytes());
     flow.nested = nested_spans(in lowered.p.ev, in lowered.p.t);
     flow.tokens = lex_rows(in flow.src);
-    let ast = lowered.ast;
+    let mut ast = lowered.ast;
+    out_keys(inout flow, inout ast, in skeleton, in caps, in invocation, in tail);
     if lowered.p.d.code.len() == 0 && ast.m_items.len() != 0 {
         for i in 0..ast.m_items.len() {
             let item = ast.items.get_or(

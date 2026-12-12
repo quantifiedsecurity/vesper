@@ -68,8 +68,6 @@ fn forge_lean(dir: &Path) -> (String, PathBuf) {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn forge_lean_writes_the_same_table_that_check_reports() {
     let dir = Dir::new("cli");
     let (lean, manifest) = forge_lean(&dir.0);

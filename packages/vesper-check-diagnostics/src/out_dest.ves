@@ -1,16 +1,27 @@
 use @vesper/ast::{
-    Ast, ArgNode, ParamNode, PARAM_INDEX_SELECTOR_NAME, OUT_RECEIVER_MARKER, OUT_STORAGE, EX_UNARY,
-    TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at, type_name
+    EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_NAME, Ast, ArgNode, ParamNode, ExprNode, FieldNode,
+    StmtNode, VariantNode, ast_clone_in_heap, PARAM_INDEX_SELECTOR_NAME, OUT_RECEIVER_MARKER,
+    EX_UNARY, TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at,
+    type_name, pat_at, GenericNode, EX_LITERAL, EX_BINARY, lit_at, LIT_INT, EffectsNode, EffectNode,
+    FnNode, ClauseNode, PAT_CONSTRUCTOR
 };
+use @vesper/check-collect::{name_text};
 use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{n32};
+use @vesper/check-data::names::{OUT_INITIALIZE, OUT_STORAGE, PULSE_SCOPE, PULSE_ARMS};
 use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
+use self::projections::{overlaps};
 
 pub fn check_out_dest(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
-    if let Option::Some(_) = a.names.lookup(in OUT_STORAGE) {
-        reject_out_dest(inout result, 0, 0);
-        return true;
+    if let Option::Some(marker) = a.names.lookup(in OUT_STORAGE) {
+        for i in 0..a.exprs.len() {
+            let e = expr_at(in a, n32(i));
+            if e.kind == EX_UNARY && e.a == marker.id() {
+                reject_out_dest(inout result, e.start, e.end);
+                return true;
+            }
+        }
     }
     let selector = match a.names.lookup(in PARAM_INDEX_SELECTOR_NAME) {
         Option::Some(symbol) => symbol.id(),
@@ -59,4 +70,1324 @@ pub fn check_out_dest(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
 
 fn reject_out_dest(inout result: Option[GateDiagnostic], start: u32, end: u32) {
     reject_gate(inout result, GateReason::OutDestUnavailable, widen_u64(start), widen_u64(end));
+}
+
+// The destination pass runs before ordinary typing. A validated out
+// parameter has the same exclusive address ABI as an inout parameter.
+// Retain the original AST for syntax, spans, and source-mode diagnostics.
+pub enum Destinations {
+    OutOccupied(u32),
+    OutAbsent,
+    OutUnsupported,
+    OutAccess(u32, bool),
+    OutIncomplete(ParamNode, u32, u32),
+    OutUnwind(u32, u32),
+    OutShadow(u32, u32, u32),
+    OutChecked(Ast)
+}
+
+const ASSIGN: u8 = 12;
+const CLOSURE: u8 = 15;
+const RETURN: u8 = 21;
+const BIND: u8 = 2;
+const TUPLE_PATTERN: u8 = 4;
+const FIELD_PATTERN_WORDS: u64 = 2;
+const FIELD_PATTERN_INDEX: u64 = 1;
+const ARM_BODY_INDEX: u64 = 1;
+const HANDLE: u8 = 16;
+const FOR_LOOP: u8 = 18;
+const DEPTH_LIMIT: u64 = 32;
+// The compiler's checked field-schema budget (out_tree::Limits).
+const MAX_LAYOUT_NODES: u64 = 4096;
+const MATCH: u8 = 14;
+const ARM_WORDS: u64 = 2;
+const IF_BRANCHES: u64 = 2;
+
+const SLICE_TYPE: Str = "Slice";
+const SLICE_FILL: Str = "fill";
+
+fn named(in a: Ast, id: u32, expected: Str) -> bool {
+    let name = name_text(in a, id);
+    let bytes = name.as_bytes();
+    bytes.eq(in expected.as_bytes())
+}
+
+fn slice_type(in a: Ast, ty: u32) -> bool {
+    let id = type_name(in a, ty);
+    if id == none() || !named(in a, id, SLICE_TYPE) {
+        return false;
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.name == id {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+struct Layout {
+    slice: bool,
+    local: bool,
+    params: u32,
+    start: u32,
+    end: u32,
+    names: ChunkSeq[u32],
+    parents: ChunkSeq[u32],
+    first: ChunkSeq[u64],
+    limit: ChunkSeq[u64],
+    linear: ChunkSeq[u64],
+    leaves: u64,
+}
+
+// Preorder gives each place a contiguous half-open range of leaves.
+// Checking every leaf of a write catches parent/child overlap without
+// imposing a machine-word limit on a destination.
+fn layout(
+    in a: Ast,
+    name: u32,
+    ty: u32,
+    parent: u32,
+    depth: u64,
+    inout tree: Layout
+) -> Option[u64] {
+    if depth > DEPTH_LIMIT || tree.names.len() >= MAX_LAYOUT_NODES {
+        return Option::None;
+    }
+    if depth == 0 {
+        tree.slice = slice_type(in a, ty);
+    }
+    let id = tree.names.len();
+    tree.names.push(name);
+    tree.parents.push(parent);
+    let start = tree.leaves;
+    tree.first.push(start);
+    tree.limit.push(start);
+    let type_id = type_name(in a, ty);
+    if type_id == none() {
+        return Option::None;
+    }
+    for i in 0..a.adts.len() {
+        let adt = a.adts.at(i)?;
+        if adt.name != type_id {
+            continue;
+        }
+        if adt.mode == LINEAR {
+            tree.linear.push(id);
+        }
+        let args = type_at(in a, ty).b;
+        if list_len(in a, adt.generics) != list_len(in a, args) {
+            return Option::None;
+        }
+        if !adt.is_enum {
+            let variant = a.variants
+                .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0)))?;
+            for k in 0..list_len(in a, variant.fields) {
+                let child = a.fields
+                    .get(idx_from_raw[FieldNode](list_at(in a, variant.fields, k)))?;
+                let mut child_ty = child.ty;
+                for gi in 0..list_len(in a, adt.generics) {
+                    let generic = a.generics
+                        .get(idx_from_raw[GenericNode](list_at(in a, adt.generics, gi)))?;
+                    if generic.name == type_name(in a, child.ty) {
+                        child_ty = list_at(in a, args, gi);
+                    }
+                }
+                let _ = layout(
+                    in a,
+                    child.name,
+                    child_ty,
+                    n32(id),
+                    wrapping_add(depth, 1),
+                    inout tree
+                )?;
+            }
+        }
+        break;
+    }
+    // Opaque types and type parameters can be written as a whole.
+    if tree.leaves == start {
+        tree.leaves = wrapping_add(tree.leaves, 1);
+    }
+    tree.limit.try_set(id, tree.leaves);
+    Option::Some(tree.leaves)
+}
+
+// Every mention of the root in the
+// function must be the base of an approved write. This also excludes
+// reads buried inside RHS expressions, closures or a loop back-edge.
+struct Writes {
+    equalities: ChunkSeq[u32],
+    initialized: ChunkSeq[u8],
+    approved: ChunkSeq[u32],
+    duplicate: u32,
+    incomplete: u32,
+    unwind: u32,
+}
+
+fn initialize(in a: Ast, in tree: Layout, expr: u32, inout writes: Writes) -> Option[u64] {
+    access_leaves(in a, in tree, expr, inout writes, true)
+}
+
+// Before a local is complete, only an explicitly shared argument can
+// borrow an already initialized sibling. An out parameter stays write-only.
+fn access_leaves(
+    in a: Ast,
+    in tree: Layout,
+    expr: u32,
+    inout writes: Writes,
+    write: bool
+) -> Option[u64] {
+    let mut root = expr;
+    let mut fields = ChunkSeq::new[u32]();
+    loop {
+        let e = expr_at(in a, root);
+        if e.kind != EX_FIELD {
+            if e.kind != EX_NAME || e.a != tree.names.try_get(0).unwrap_or(none()) {
+                return Option::Some(0);
+            }
+            break;
+        }
+        if fields.len() >= DEPTH_LIMIT {
+            return Option::Some(0);
+        }
+        fields.push(e.b);
+        root = e.a;
+    }
+    let mut node: u64 = 0;
+    let mut left = fields.len();
+    while left != 0 {
+        left = wrapping_sub(left, 1);
+        let field = fields.try_get(left).unwrap_or(none());
+        let mut next = node;
+        for i in wrapping_add(node, 1)..tree.names.len() {
+            if tree.parents.try_get(i) == Option::Some(n32(node))
+                && tree.names.try_get(i) == Option::Some(field)
+            {
+                next = i;
+                break;
+            }
+        }
+        if next == node {
+            return Option::Some(0);
+        }
+        node = next;
+    }
+    let start = tree.first.try_get(node)?;
+    let end = tree.limit.try_get(node)?;
+    if !write {
+        for i in start..end {
+            if writes.initialized.try_get(i)? != 1 {
+                return Option::Some(0);
+            }
+        }
+        writes.approved.push(root);
+        return Option::Some(0);
+    }
+    writes.approved.push(root);
+    for i in start..end {
+        if writes.initialized.try_get(i)? != 0 {
+            writes.duplicate = expr;
+            return Option::None;
+        }
+        writes.initialized.try_set(i, 1);
+    }
+    Option::Some(wrapping_sub(end, start))
+}
+
+fn same_leaves(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    left.eq(in right)
+}
+
+const INDEX: u8 = 8;
+const HALF_OPEN: Str = "..";
+const LENGTH: Str = "len";
+
+const CUT_EQUAL: Str = "==";
+const CUT_UNEQUAL: Str = "!=";
+
+// An inequality suffices for separated loans but cannot discharge an out
+// obligation. Require exact equality at the two ends of a partition.
+fn same_cut(
+    in a: Ast,
+    in tree: Layout,
+    in writes: Writes,
+    left: ExprNode,
+    right: ExprNode
+) -> bool {
+    if identical_cut(in a, in tree, left, right) {
+        return true;
+    }
+    for id in writes.equalities {
+        let test = expr_at(in a, id);
+        let x = expr_at(in a, test.b);
+        let y = expr_at(in a, test.c);
+        if (identical_cut(in a, in tree, left, x) && identical_cut(in a, in tree, right, y))
+            || (identical_cut(in a, in tree, left, y) && identical_cut(in a, in tree, right, x))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn identical_cut(in a: Ast, in tree: Layout, left: ExprNode, right: ExprNode) -> bool {
+    if left.kind != right.kind {
+        return false;
+    }
+    if left.kind == EX_LITERAL {
+        let x = lit_at(in a, left.a);
+        let y = lit_at(in a, right.a);
+        return x.kind == LIT_INT
+            && y.kind == LIT_INT
+            && x.bits == y.bits
+            && x.hi == 0
+            && y.hi == 0
+            && !x.neg
+            && !y.neg;
+    }
+    if left.kind != EX_NAME || left.a != right.a {
+        return false;
+    }
+    // The cut is a shared parameter or a single immutable local declared
+    // before both ranges. Reject shadowing, including inside either child.
+    let mut local = none();
+    for i in 0..a.pats.len() {
+        if let Option::Some(p) = a.pats.at(i) {
+            if p.kind == BIND && p.a == left.a && p.start >= tree.start && p.end <= tree.end {
+                if local != none() || p.end > left.start || p.end > right.start {
+                    return false;
+                }
+                local = n32(i);
+            }
+        }
+    }
+    if local != none() {
+        for i in 0..a.stmts.len() {
+            if let Option::Some(stmt) = a.stmts.at(i) {
+                if stmt.kind == LET && stmt.pat == local {
+                    return !stmt.mutable;
+                }
+            }
+        }
+        return false;
+    }
+    for k in 0..list_len(in a, tree.params) {
+        let id = idx_from_raw[ParamNode](list_at(in a, tree.params, k));
+        if let Option::Some(param) = a.params.get(id) {
+            if param.name == left.a && param.pass == TyPass::In {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn covers_slice(in a: Ast, in tree: Layout, lo: ExprNode, hi: ExprNode) -> bool {
+    if lo.kind != EX_LITERAL || hi.kind != EX_CALL || list_len(in a, hi.c) != 0 {
+        return false;
+    }
+    let zero = lit_at(in a, lo.a);
+    let method = expr_at(in a, hi.a);
+    if zero.kind != LIT_INT
+        || zero.bits != 0
+        || zero.hi != 0
+        || method.kind != EX_FIELD
+        || !named(in a, method.b, LENGTH)
+    {
+        return false;
+    }
+    let receiver = expr_at(in a, method.a);
+    receiver.kind == EX_NAME && receiver.a == tree.names.try_get(0).unwrap_or(none())
+}
+
+// An out Slice has a live descriptor and a write-only element range.
+// A forwarded interval contributes no leaves until its complement is
+// checked. Keep the pending interval in the branch-local flow.
+fn forward_slice(
+    in a: Ast,
+    in tree: Layout,
+    place: ExprNode,
+    state: Flow,
+    inout writes: Writes
+) -> Option[Flow] {
+    let range = expr_at(in a, place.b);
+    if state.written != 0 || range.kind != EX_BINARY || !named(in a, range.a, HALF_OPEN) {
+        return Option::None;
+    }
+    let lower = expr_at(in a, range.b);
+    let upper = expr_at(in a, range.c);
+    if lower.kind == EX_LITERAL
+        && upper.kind == EX_LITERAL
+        && lit_at(in a, lower.a).bits > lit_at(in a, upper.a).bits
+    {
+        return Option::None;
+    }
+    let mut result = state;
+    let mut lo = range.b;
+    let mut hi = range.c;
+    if state.pending != none() {
+        if same_cut(in a, in tree, in writes, expr_at(in a, state.upper), lower) {
+            lo = state.pending;
+        } else if same_cut(in a, in tree, in writes, upper, expr_at(in a, state.pending)) {
+            hi = state.upper;
+        } else {
+            return Option::None;
+        }
+    }
+    let end = expr_at(in a, hi);
+    if !covers_slice(in a, in tree, expr_at(in a, lo), end) {
+        writes.approved.push(place.a);
+        result.pending = lo;
+        result.upper = hi;
+        return Option::Some(result);
+    }
+    writes.approved.push(expr_at(in a, end.a).a);
+    result.written = initialize(in a, in tree, place.a, inout writes)?;
+    result.pending = none();
+    result.upper = none();
+    Option::Some(result)
+}
+
+copy struct Flow {
+    pending: u32,
+    upper: u32,
+    written: u64,
+    live: bool
+}
+
+// Branches must agree on the written fields at a join. A return exits
+// only its own branch and must already have covered the entire tree.
+const LINEAR: u8 = 2;
+const RAISE: Str = "Fail::raise";
+const NEVER_TYPE: Str = "Never";
+
+fn owns_linear(in tree: Layout, in writes: Writes) -> bool {
+    for node in tree.linear {
+        let first = tree.first.try_get(node).unwrap_or(0);
+        let last = tree.limit.try_get(node).unwrap_or(0);
+        let mut full = true;
+        for leaf in first..last {
+            if writes.initialized.try_get(leaf) != Option::Some(1) {
+                full = false;
+                break;
+            }
+        }
+        if full {
+            return true;
+        }
+    }
+    false
+}
+
+// An effect row is abortable if any installed capability can discard
+// its continuation. An open row has no guarantee of linear resumption.
+fn abortable(in a: Ast, effects: u32) -> bool {
+    if effects == none() {
+        return false;
+    }
+    let row = match a.effects.get(idx_from_raw[EffectsNode](effects)) {
+        Option::Some(value) => value,
+        Option::None => return true,
+    };
+    if row.tail != none() {
+        return true;
+    }
+    for i in 0..list_len(in a, row.instances) {
+        let key = list_at(in a, row.instances, i);
+        let e = match a.effect_nodes.get(idx_from_raw[EffectNode](key)) {
+            Option::Some(value) => value,
+            Option::None => return true,
+        };
+        let mut linear = false;
+        for k in 0..a.effect_decls.len() {
+            if let Option::Some(decl) = a.effect_decls.at(k) {
+                if decl.name == e.name {
+                    linear = decl.linear;
+                    break;
+                }
+            }
+        }
+        if !linear {
+            return true;
+        }
+    }
+    false
+}
+
+copy struct Exit {
+    abortable: bool,
+    never: bool,
+}
+
+fn call_exit(in a: Ast, callee: ExprNode) -> Exit {
+    if callee.kind == EX_NAME {
+        if named(in a, callee.a, RAISE) {
+            return Exit { abortable: true, never: true };
+        }
+        for k in 0..a.fns.len() {
+            if let Option::Some(f) = a.fns.at(k) {
+                if f.name == callee.a && f.body != none() {
+                    let ret = type_name(in a, f.result);
+                    return Exit {
+                        abortable: abortable(in a, f.effects),
+                        never: ret != none() && named(in a, ret, NEVER_TYPE)
+                    };
+                }
+            }
+        }
+        for k in 0..a.effect_decls.len() {
+            if let Option::Some(decl) = a.effect_decls.at(k) {
+                for j in 0..list_len(in a, decl.ops) {
+                    let id = list_at(in a, decl.ops, j);
+                    if let Option::Some(op) = a.fns.get(idx_from_raw[FnNode](id)) {
+                        let mut path = name_text(in a, decl.name);
+                        path.push_str(in "::");
+                        path.push_str(in name_text(in a, op.name).as_str());
+                        if named(in a, callee.a, path.as_str()) {
+                            let ret = type_name(in a, op.result);
+                            return Exit {
+                                abortable: !decl.linear,
+                                never: ret != none() && named(in a, ret, NEVER_TYPE)
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Exit { abortable: false, never: false }
+}
+
+fn walk(
+    in a: Ast,
+    in tree: Layout,
+    id: u32,
+    state: Flow,
+    inout writes: Writes,
+    depth: u64
+) -> Option[Flow] {
+    if id == none() || !state.live {
+        return Option::Some(state);
+    }
+    if depth > DEPTH_LIMIT {
+        return Option::None;
+    }
+    let e = expr_at(in a, id);
+    let next = wrapping_add(depth, 1);
+    let mut result = state;
+    if e.kind == EX_BLOCK {
+        for i in 0..list_len(in a, e.a) {
+            let stmt = a.stmts.get(idx_from_raw[StmtNode](list_at(in a, e.a, i)))?;
+            result = walk(in a, in tree, stmt.value, result, inout writes, next)?;
+        }
+        return walk(in a, in tree, e.b, result, inout writes, next);
+    }
+    if e.kind == EX_IF || e.kind == MATCH {
+        let incoming = walk(in a, in tree, e.a, state, inout writes, next)?;
+        if !incoming.live {
+            return Option::Some(incoming);
+        }
+        let count = if e.kind == EX_IF {
+            IF_BRANCHES
+        } else {
+            list_len(in a, e.b) / ARM_WORDS
+        };
+        let mut before = ChunkSeq::new[u8]();
+        before.extend(in writes.initialized.as_slice());
+        let mut joined = ChunkSeq::new[u8]();
+        result.live = false;
+        for k in 0..count {
+            let arm = if e.kind == MATCH {
+                list_at(in a, e.b, wrapping_add(wrapping_mul(k, ARM_WORDS), 1))
+            } else if k == 0 {
+                e.b
+            } else {
+                e.c
+            };
+            writes.initialized.clear();
+            writes.initialized.extend(in before.as_slice());
+            let mark = writes.equalities.len();
+            if e.kind == EX_IF {
+                let test = expr_at(in a, e.a);
+                if test.kind == EX_BINARY
+                    && named(in a, test.a, if k == 0 { CUT_EQUAL } else { CUT_UNEQUAL })
+                {
+                    writes.equalities.push(e.a);
+                }
+            }
+            let exit = walk(in a, in tree, arm, incoming, inout writes, next)?;
+            writes.equalities.truncate(mark);
+            if !exit.live {
+                continue;
+            }
+            if !result.live {
+                result = exit;
+                joined.extend(in writes.initialized.as_slice());
+            } else if result.pending != exit.pending
+                || result.upper != exit.upper
+                || !same_leaves(in joined.as_slice(), in writes.initialized.as_slice())
+            {
+                return Option::None;
+            }
+        }
+        writes.initialized = joined;
+        return Option::Some(result);
+    }
+    if e.kind == RETURN {
+        result = walk(in a, in tree, e.a, result, inout writes, next)?;
+        if result.live && result.written != tree.leaves {
+            writes.incomplete = id;
+            return Option::None;
+        }
+        writes.approved.push(id);
+        result.live = false;
+    } else if e.kind == ASSIGN {
+        result = walk(in a, in tree, e.c, result, inout writes, next)?;
+        if !result.live {
+            return Option::Some(result);
+        }
+        let op = name_text(in a, e.a);
+        let bytes = op.as_bytes();
+        if !bytes.eq(in "=".as_bytes()) {
+            return Option::Some(result);
+        }
+        let n = initialize(in a, in tree, e.b, inout writes)?;
+        if n != 0 && tree.slice {
+            return Option::None;
+        }
+        result.written = wrapping_add(result.written, n);
+    } else if e.kind == EX_CALL {
+        let callee = expr_at(in a, e.a);
+        // Check ordinary arguments before recording any write by the
+        // callee. A return or an abort can bypass that write entirely.
+        for i in 0..list_len(in a, e.c) {
+            let arg = a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i)))?;
+            if arg.pass != TyPass::Out {
+                if tree.local
+                    && arg.pass == TyPass::In
+                    && expr_at(in a, arg.expr).kind == EX_FIELD
+                {
+                    let _ = access_leaves(in a, in tree, arg.expr, inout writes, false)?;
+                }
+                result = walk(in a, in tree, arg.expr, result, inout writes, next)?;
+                if !result.live {
+                    return Option::Some(result);
+                }
+            }
+        }
+        let exit = call_exit(in a, callee);
+        if exit.abortable && owns_linear(in tree, in writes) {
+            writes.unwind = id;
+            return Option::None;
+        }
+        if exit.never {
+            result.live = false;
+            return Option::Some(result);
+        }
+        // A total fill writes every element, including the empty slice.
+        // Only the receiver occurrence is approved. The value operand
+        // cannot read any part of the destination.
+        if tree.slice
+            && callee.kind == EX_FIELD
+            && list_len(in a, e.c) == 1
+            && named(in a, callee.b, SLICE_FILL)
+        {
+            let n = initialize(in a, in tree, callee.a, inout writes)?;
+            if n != 0 && result.pending != none() {
+                return Option::None;
+            }
+            result.written = wrapping_add(result.written, n);
+        }
+        if callee.kind == EX_NAME
+            && list_len(in a, e.c) == PULSE_ARMS
+            && named(in a, callee.a, PULSE_SCOPE)
+        {
+            // Both children join. The per-leaf bitset records disjoint
+            // writes from either child, including forwarded out arguments.
+            for i in 0..PULSE_ARMS {
+                let arg = a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i)))?;
+                let child = expr_at(in a, arg.expr);
+                if child.kind != CLOSURE || list_len(in a, child.a) != 0 {
+                    return Option::None;
+                }
+                result = walk(in a, in tree, child.e, result, inout writes, next)?;
+                if !result.live {
+                    return Option::None;
+                }
+            }
+            return Option::Some(result);
+        }
+        for i in 0..list_len(in a, e.c) {
+            let arg = a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i)))?;
+            if arg.pass == TyPass::Out {
+                let place = expr_at(in a, arg.expr);
+                if tree.slice && place.kind == INDEX {
+                    let root = expr_at(in a, place.a);
+                    if root.kind == EX_NAME && root.a == tree.names.try_get(0).unwrap_or(none()) {
+                        result = forward_slice(in a, in tree, place, result, inout writes)?;
+                        continue;
+                    }
+                }
+                let n = initialize(in a, in tree, arg.expr, inout writes)?;
+                if n != 0 && result.pending != none() {
+                    return Option::None;
+                }
+                result.written = wrapping_add(result.written, n);
+            }
+        }
+    }
+    Option::Some(result)
+}
+
+fn unexpected(in a: Ast, param: u32, body: ExprNode, in writes: Writes) -> Option[Destinations] {
+    for i in 0..a.pats.len() {
+        if let Option::Some(p) = a.pats.at(i) {
+            if p.kind == BIND && p.a == param && p.start >= body.start && p.end <= body.end {
+                return Option::Some(Destinations::OutShadow(param, p.start, p.end));
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.start < body.start || e.end > body.end {
+            continue;
+        }
+        // A nested return in an expression must not bypass the
+        // explicit return check in the structured walk.
+        if e.kind != RETURN && !(e.kind == EX_NAME && e.a == param) {
+            continue;
+        }
+        let mut allowed = false;
+        for write in writes.approved {
+            if write == n32(i) {
+                allowed = true;
+                break;
+            }
+        }
+        if allowed {
+            continue;
+        }
+        if e.kind == RETURN {
+            return Option::Some(Destinations::OutUnsupported);
+        }
+        let mut place = n32(i);
+        for j in wrapping_add(i, 1)..a.exprs.len() {
+            let parent = expr_at(in a, n32(j));
+            if parent.kind == EX_FIELD && parent.a == place {
+                place = n32(j);
+            }
+        }
+        return Option::Some(Destinations::OutAccess(place, false));
+    }
+    Option::None
+}
+
+fn empty_layout() -> Layout {
+    Layout {
+        slice: false,
+        local: false,
+        params: none(),
+        start: 0,
+        end: 0,
+        names: ChunkSeq::new[u32](),
+        parents: ChunkSeq::new[u32](),
+        first: ChunkSeq::new[u64](),
+        limit: ChunkSeq::new[u64](),
+        linear: ChunkSeq::new[u64](),
+        leaves: 0
+    }
+}
+
+fn writes_new(full: u64) -> Writes {
+    let mut initialized = ChunkSeq::new[u8]();
+    initialized.resize(full, 0);
+    Writes {
+        equalities: ChunkSeq::new[u32](),
+        initialized,
+        approved: ChunkSeq::new[u32](),
+        duplicate: none(),
+        incomplete: none(),
+        unwind: none()
+    }
+}
+
+const UNINIT: Str = "uninit";
+const LET: u8 = 1;
+
+// An initialized local becomes an ordinary owned binding. Check only
+// the interval from its declaration through the completing statement,
+// including the arguments and RHS of that last write.
+fn local_destinations(
+    in a: Ast,
+    id: u32,
+    marker: u32,
+    inout storage: ChunkSeq[u32],
+    inout proven: ChunkSeq[u32]
+) -> Option[Destinations] {
+    for bi in 0..a.exprs.len() {
+        let block = expr_at(in a, n32(bi));
+        if block.kind != EX_BLOCK {
+            continue;
+        }
+        let n = list_len(in a, block.a);
+        for si in 0..n {
+            let key = idx_from_raw[StmtNode](list_at(in a, block.a, si));
+            let stmt = match a.stmts.get(key) {
+                Option::Some(row) => row,
+                Option::None => return Option::Some(Destinations::OutUnsupported),
+            };
+            if stmt.kind != LET {
+                continue;
+            }
+            let value = expr_at(in a, stmt.value);
+            if value.kind == EX_NAME && value.a == id {
+                // Resolve the initializer before introducing this let binding.
+                if bound_destination(in a, stmt.value) || named_function(in a, id) {
+                    continue;
+                }
+            } else if !(value.kind == EX_UNARY && value.a == marker) {
+                continue;
+            }
+            let pat = pat_at(in a, stmt.pat);
+            if !stmt.mutable || pat.kind != BIND || stmt.ty == none() || slice_type(in a, stmt.ty) {
+                return Option::Some(Destinations::OutAccess(stmt.value, false));
+            }
+            let mut tree = empty_layout();
+            tree.local = true;
+            let full = match layout(in a, pat.a, stmt.ty, none(), 0, inout tree) {
+                Option::Some(n) => n,
+                Option::None => return Option::Some(Destinations::OutUnsupported),
+            };
+            let mut writes = writes_new(full);
+            let mut state = Flow { pending: none(), upper: none(), written: 0, live: true };
+            let mut span = block;
+            span.start = value.end;
+            for j in wrapping_add(si, 1)..wrapping_add(n, 1) {
+                let step = if j == n {
+                    block.b
+                } else {
+                    let key = idx_from_raw[StmtNode](list_at(in a, block.a, j));
+                    match a.stmts.get(key) {
+                        Option::Some(row) => row.value,
+                        Option::None => return Option::Some(Destinations::OutUnsupported),
+                    }
+                };
+                if step == none() {
+                    continue;
+                }
+                span.end = expr_at(in a, step).end;
+                state = match walk(in a, in tree, step, state, inout writes, 0) {
+                    Option::Some(v) => v,
+                    Option::None => {
+                        if writes.unwind != none() {
+                            return Option::Some(Destinations::OutUnwind(pat.a, writes.unwind));
+                        }
+                        if writes.duplicate != none() {
+                            return Option::Some(Destinations::OutAccess(writes.duplicate, true));
+                        }
+                        return Option::Some(Destinations::OutUnsupported);
+                    },
+                };
+                if state.written == full || !state.live {
+                    break;
+                }
+            }
+            if let Option::Some(problem) = unexpected(in a, pat.a, span, in writes) {
+                return Option::Some(problem);
+            }
+            if state.live && state.written != full {
+                let p = ParamNode {
+                    name: pat.a,
+                    pass: TyPass::Out,
+                    ty: stmt.ty,
+                    start: pat.start,
+                    end: pat.end,
+                    projections: none(),
+                    projection_passes: none()
+                };
+                return Option::Some(Destinations::OutIncomplete(p, block.start, block.end));
+            }
+            proven.extend(in writes.approved.as_slice());
+            storage.push(stmt.value);
+        }
+    }
+    Option::None
+}
+
+fn proven_destination(in a: Ast, id: u32, in proven: ChunkSeq[u32]) -> bool {
+    let mut root = id;
+    while expr_at(in a, root).kind == EX_FIELD {
+        root = expr_at(in a, root).a;
+    }
+    for site in proven {
+        if site == root {
+            return true;
+        }
+    }
+    false
+}
+
+// Assembled modules have already resolved imports and aliases, but each
+// module still interns its own symbols. Preserve the resolved spellings
+// until both caller and callee have been checked against the same modes.
+pub struct DestinationFormals {
+    names: ChunkSeq[String],
+    slots: ChunkSeq[u64],
+    needs_storage: ChunkSeq[bool]
+}
+
+pub fn destination_formals() -> DestinationFormals {
+    DestinationFormals {
+        names: ChunkSeq::new[String](),
+        slots: ChunkSeq::new[u64](),
+        needs_storage: ChunkSeq::new[bool]()
+    }
+}
+
+pub fn collect_destinations(in a: Ast, inout formals: DestinationFormals) {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            for k in 0..list_len(in a, f.params) {
+                let id = idx_from_raw[ParamNode](list_at(in a, f.params, k));
+                if let Option::Some(p) = a.params.get(id) {
+                    if p.pass == TyPass::Out {
+                        formals.names.push(name_text(in a, f.name));
+                        formals.slots.push(k);
+                        formals.needs_storage.push(!slice_type(in a, p.ty));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn named_function(in a: Ast, name: u32) -> bool {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parameter_named(in a: Ast, params: u32, name: u32) -> bool {
+    for i in 0..list_len(in a, params) {
+        let key = idx_from_raw[ParamNode](list_at(in a, params, i));
+        if let Option::Some(p) = a.params.get(key) {
+            if p.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn binds_name(in a: Ast, id: u32, name: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let pat = pat_at(in a, id);
+    if pat.kind == BIND {
+        return pat.a == name;
+    }
+    if pat.kind == TUPLE_PATTERN {
+        for i in 0..list_len(in a, pat.a) {
+            if binds_name(in a, list_at(in a, pat.a, i), name) {
+                return true;
+            }
+        }
+    } else if pat.kind == PAT_CONSTRUCTOR {
+        for i in 0..(list_len(in a, pat.b) / FIELD_PATTERN_WORDS) {
+            let at = wrapping_add(wrapping_mul(i, FIELD_PATTERN_WORDS), FIELD_PATTERN_INDEX);
+            if binds_name(in a, list_at(in a, pat.b, at), name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn encloses(in a: Ast, body: u32, site: ExprNode) -> bool {
+    if body == none() {
+        return false;
+    }
+    let e = expr_at(in a, body);
+    e.start <= site.start && site.end <= e.end
+}
+
+// Package names have been resolved, but lexical names stay local. A
+// function parameter in another module cannot refer to an out callee
+// merely because it has the same spelling as its short name.
+fn local_callable(in a: Ast, name: ExprNode) -> bool {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if encloses(in a, f.body, name) && parameter_named(in a, f.params, name.a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub const STORAGE_REQUIRED: Str = "out requires fresh storage or an out parameter";
+
+// Unresolved roots and unsupported kinds of places still require the
+// ordinary name and place checks. Only diagnose a known binding here.
+fn bound_destination(in a: Ast, id: u32) -> bool {
+    let mut root = expr_at(in a, id);
+    while root.kind == EX_FIELD {
+        root = expr_at(in a, root.a);
+    }
+    if root.kind != EX_NAME {
+        return false;
+    }
+    if local_callable(in a, root) {
+        return true;
+    }
+    for bi in 0..a.exprs.len() {
+        let block = expr_at(in a, n32(bi));
+        if root.start < block.start || root.end > block.end {
+            continue;
+        }
+        if block.kind == CLOSURE
+            && encloses(in a, block.e, root)
+            && parameter_named(in a, block.a, root.a)
+        {
+            return true;
+        }
+        if block.kind == FOR_LOOP
+            && encloses(in a, block.c, root)
+            && binds_name(in a, block.a, root.a)
+        {
+            return true;
+        }
+        if block.kind == MATCH {
+            for i in 0..(list_len(in a, block.b) / ARM_WORDS) {
+                let at = wrapping_mul(i, ARM_WORDS);
+                let body = list_at(in a, block.b, wrapping_add(at, ARM_BODY_INDEX));
+                if encloses(in a, body, root)
+                    && binds_name(in a, list_at(in a, block.b, at), root.a)
+                {
+                    return true;
+                }
+            }
+        }
+        if block.kind == HANDLE {
+            for i in 0..list_len(in a, block.e) {
+                let key = idx_from_raw[ClauseNode](list_at(in a, block.e, i));
+                if let Option::Some(clause) = a.clauses.get(key) {
+                    if encloses(in a, clause.body, root) {
+                        for j in 0..list_len(in a, clause.pats) {
+                            if binds_name(in a, list_at(in a, clause.pats, j), root.a) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if block.kind != EX_BLOCK {
+            continue;
+        }
+        for si in 0..list_len(in a, block.a) {
+            let key = idx_from_raw[StmtNode](list_at(in a, block.a, si));
+            if let Option::Some(stmt) = a.stmts.get(key) {
+                if stmt.kind == LET
+                    && expr_at(in a, stmt.value).end <= root.start
+                    && binds_name(in a, stmt.pat, root.a)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn calls_match(
+    in a: Ast,
+    in formals: DestinationFormals,
+    actuals: u64,
+    in proven: ChunkSeq[u32],
+    inout occupied: u32
+) -> bool {
+    let mut names = ChunkSeq::new[u32]();
+    let mut referenced = false;
+    for name in formals.names {
+        if let Option::Some(symbol) = a.names.lookup(in name.as_str()) {
+            names.push(symbol.id());
+            referenced = true;
+        } else {
+            names.push(none());
+        }
+    }
+    if !referenced {
+        return actuals == 0;
+    }
+    let mut remaining = actuals;
+    let mut references: u64 = 0;
+    let mut calls: u64 = 0;
+    for i in 0..a.exprs.len() {
+        let call = expr_at(in a, n32(i));
+        if call.kind == EX_NAME {
+            for name in names {
+                if name == call.a && !local_callable(in a, call) {
+                    references = wrapping_add(references, 1);
+                    break;
+                }
+            }
+        }
+        if call.kind != EX_CALL {
+            continue;
+        }
+        let target = expr_at(in a, call.a);
+        if target.kind != EX_NAME {
+            continue;
+        }
+        let mut matched = false;
+        for k in 0..names.len() {
+            if names.try_get(k) != Option::Some(target.a) || local_callable(in a, target) {
+                continue;
+            }
+            let slot = formals.slots.try_get(k).unwrap_or(list_len(in a, call.c));
+            if remaining == 0 || slot >= list_len(in a, call.c) {
+                return false;
+            }
+            let id = idx_from_raw[ArgNode](list_at(in a, call.c, slot));
+            match a.args.get(id) {
+                Option::Some(arg) => {
+                    if arg.pass != TyPass::Out {
+                        return false;
+                    }
+                    if formals.needs_storage.try_get(k).unwrap_or(true)
+                        && !proven_destination(in a, arg.expr, in proven)
+                    {
+                        if bound_destination(in a, arg.expr) {
+                            occupied = n32(i);
+                        }
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+            remaining = wrapping_sub(remaining, 1);
+            matched = true;
+        }
+        if matched {
+            calls = wrapping_add(calls, 1);
+        }
+    }
+    // A first-class function value could lose the write-only contract
+    // after lowering to the exclusive-address ABI.
+    remaining == 0 && references == calls
+}
+
+fn destination_path(in a: Ast, id: u32) -> ChunkSeq[u32] {
+    let mut fields = ChunkSeq::new[u32]();
+    let mut path = ChunkSeq::new[u32]();
+    let mut e = expr_at(in a, id);
+    while e.kind == EX_FIELD {
+        fields.push(e.b);
+        e = expr_at(in a, e.a);
+    }
+    if e.kind == EX_NAME {
+        path.push(e.a);
+        for i in 0..fields.len() {
+            let at = wrapping_sub(wrapping_sub(fields.len(), 1), i);
+            path.push(fields.try_get(at).unwrap_or(none()));
+        }
+    }
+    path
+}
+
+// The package ABI copies scalar inputs. Check source-place disjointness
+// before that copy can hide a shared argument aliasing a destination.
+pub fn destination_conflict(in a: Ast) -> Option[u32] {
+    for i in 0..a.exprs.len() {
+        let call = expr_at(in a, n32(i));
+        if call.kind != EX_CALL || list_len(in a, call.c) < 2 {
+            continue;
+        }
+        for j in 0..list_len(in a, call.c) {
+            let arg = a.args.get(idx_from_raw[ArgNode](list_at(in a, call.c, j)))?;
+            if arg.pass != TyPass::Out {
+                continue;
+            }
+            let path = destination_path(in a, arg.expr);
+            if path.len() == 0 {
+                continue;
+            }
+            for k in 0..list_len(in a, call.c) {
+                if k == j {
+                    continue;
+                }
+                let other = a.args.get(idx_from_raw[ArgNode](list_at(in a, call.c, k)))?;
+                let sibling = destination_path(in a, other.expr);
+                if sibling.len() != 0 && overlaps(in path, in sibling) {
+                    return Option::Some(if j < k { other.expr } else { arg.expr });
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn destinations(in a: Ast) -> Destinations {
+    let mut formals = destination_formals();
+    collect_destinations(in a, inout formals);
+    destinations_with_formals(in a, in formals)
+}
+
+pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> Destinations {
+    let mut count: u64 = 0;
+    let selector = a.names.lookup(in PARAM_INDEX_SELECTOR_NAME);
+    for i in 0..a.params.len() {
+        if let Option::Some(p) = a.params.at(i) {
+            if p.pass == TyPass::Out {
+                if let Option::Some(marker) = selector {
+                    if type_name(in a, p.ty) == marker.id() {
+                        return Destinations::OutUnsupported;
+                    }
+                }
+                count = wrapping_add(count, 1);
+            }
+        }
+    }
+    let mut actuals: u64 = 0;
+    for i in 0..a.args.len() {
+        if let Option::Some(arg) = a.args.at(i) {
+            if arg.pass == TyPass::Out {
+                if list_len(in a, arg.projections) != 0 {
+                    return Destinations::OutUnsupported;
+                }
+                actuals = wrapping_add(actuals, 1);
+            }
+        }
+    }
+    let mut storage = ChunkSeq::new[u32]();
+    let mut proven = ChunkSeq::new[u32]();
+    let explicit = match a.names.lookup(in UNINIT) {
+        Option::Some(sym) => sym.id(),
+        Option::None => none(),
+    };
+    let implicit = match a.names.lookup(in OUT_STORAGE) {
+        Option::Some(sym) => sym.id(),
+        Option::None => none(),
+    };
+    if explicit != none() || implicit != none() {
+        if let Option::Some(problem) = local_destinations(
+            in a,
+            explicit,
+            implicit,
+            inout storage,
+            inout proven
+        ) {
+            return problem;
+        }
+    }
+    let mut occupied = none();
+    if count == 0 && actuals == 0 && storage.len() == 0 {
+        if !calls_match(in a, in formals, actuals, in proven, inout occupied) {
+            return Destinations::OutUnsupported;
+        }
+        return Destinations::OutAbsent;
+    }
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            for k in 0..list_len(in a, f.params) {
+                if let Option::Some(p) = a.params
+                    .get(idx_from_raw[ParamNode](list_at(in a, f.params, k)))
+                {
+                    if p.pass != TyPass::Out {
+                        continue;
+                    }
+                    if f.body == none() || list_len(in a, p.projections) != 0 {
+                        return Destinations::OutUnsupported;
+                    }
+                    let mut tree = empty_layout();
+                    let full = match layout(in a, p.name, p.ty, none(), 0, inout tree) {
+                        Option::Some(n) => n,
+                        Option::None => return Destinations::OutUnsupported,
+                    };
+                    let mut writes = writes_new(full);
+                    let entry = Flow { pending: none(), upper: none(), written: 0, live: true };
+                    let body = expr_at(in a, f.body);
+                    tree.params = f.params;
+                    tree.start = body.start;
+                    tree.end = body.end;
+                    let exit = match walk(in a, in tree, f.body, entry, inout writes, 0) {
+                        Option::Some(state) => state,
+                        Option::None => {
+                            if writes.unwind != none() {
+                                return Destinations::OutUnwind(p.name, writes.unwind);
+                            }
+                            if writes.duplicate != none() {
+                                return Destinations::OutAccess(writes.duplicate, true);
+                            }
+                            if writes.incomplete != none() {
+                                let exit = expr_at(in a, writes.incomplete);
+                                return Destinations::OutIncomplete(p, exit.start, exit.end);
+                            }
+                            return Destinations::OutUnsupported;
+                        },
+                    };
+                    if let Option::Some(reason) = unexpected(in a, p.name, body, in writes) {
+                        return reason;
+                    }
+                    if exit.live && exit.written != full {
+                        return Destinations::OutIncomplete(p, body.start, body.end);
+                    }
+                    proven.extend(in writes.approved.as_slice());
+                    count = wrapping_sub(count, 1);
+                }
+            }
+        }
+    }
+    if count != 0 || !calls_match(in a, in formals, actuals, in proven, inout occupied) {
+        if occupied != none() {
+            return Destinations::OutOccupied(occupied);
+        }
+        return Destinations::OutUnsupported;
+    }
+    let mut scratch = String::new();
+    let mut lowered = ast_clone_in_heap(in a, inout scratch);
+    // Preserve the first-write proof when out parameters become inout.
+    // Refer to the exact place occurrence, never just its spelling.
+    for i in 0..a.exprs.len() {
+        let mut e = expr_at(in a, n32(i));
+        if e.kind == ASSIGN && proven_destination(in a, e.b, in proven) {
+            e.d = OUT_INITIALIZE;
+            lowered.exprs.set(idx_from_raw[ExprNode](n32(i)), e);
+        }
+    }
+    for site in storage {
+        let mut value = expr_at(in a, site);
+        value.kind = EX_NAME;
+        value.b = none();
+        value.a = lowered.names.intern(in OUT_STORAGE).id();
+        lowered.exprs.set(idx_from_raw[ExprNode](site), value);
+    }
+    for i in 0..a.params.len() {
+        if let Option::Some(p) = a.params.at(i) {
+            if p.pass == TyPass::Out {
+                let mut param = p;
+                param.pass = TyPass::Inout;
+                lowered.params.set(idx_from_raw[ParamNode](n32(i)), param);
+            }
+        }
+    }
+    for i in 0..a.args.len() {
+        if let Option::Some(arg) = a.args.at(i) {
+            if arg.pass == TyPass::Out {
+                let mut actual = arg;
+                actual.pass = TyPass::Inout;
+                lowered.args.set(idx_from_raw[ArgNode](n32(i)), actual);
+            }
+        }
+    }
+    Destinations::OutChecked(lowered)
 }

@@ -636,7 +636,7 @@ pub fn is_segment(s: &str) -> bool {
     s.starts_with('[')
 }
 
-fn render_bound(e: &Expr) -> String {
+pub(crate) fn render_bound(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Literal(Literal::Int(n)) => n.to_string(),
         ExprKind::Name(n) => n.clone(),

@@ -1,26 +1,30 @@
 // Serialize the AST word schema as the pretty JSON emitted by Rust's HIR
 // command. The containers follow serde_json's two-space indentation.
-use @vesper/ast::{
+use self::{
     ArgNode, ClauseNode, ExprNode, ParamNode, StmtNode, expr_at, Ast, EffectNode, EffectsNode,
     list_at, list_len, lit_at, none, pat_at, type_at
 };
-use @vesper/ast::{
+use self::{
     GenericNode, FieldNode, VariantNode, AdtNode, FnNode, EffectDeclNode, ImplNode, TraitNode,
     AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode, ConfNode, TypeAliasNode, ModelUseNode,
     BoundNode, UseNode, UseNameNode, ItemNode
 };
-use @vesper/ast::words::{WordReader, read_ast_words, word_reader};
+use self::words::{WordReader, read_ast_words, word_reader};
 use @vesper/serde::json_float::{json_f64};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 
 struct Json {
+    compact: bool,
     r#out: ChunkSeq[u8],
     populated: ChunkSeq[u8],
     complete: bool
 }
 
 fn newline(inout j: Json) {
+    if j.compact {
+        return;
+    }
     j.r#out.push(10);
     let padding = "                                                                ".as_bytes();
     let mut spaces = wrapping_mul(2, j.populated.len());
@@ -60,7 +64,11 @@ fn next(inout j: Json) {
 fn key(inout j: Json, in name: Str) {
     next(inout j);
     tag(inout j, in name);
-    j.r#out.extend(in ": ".as_bytes());
+    if j.compact {
+        j.r#out.extend(in ":".as_bytes());
+    } else {
+        j.r#out.extend(in ": ".as_bytes());
+    }
 }
 
 fn tag(inout j: Json, in text: Str) {
@@ -840,15 +848,7 @@ fn variant(inout j: Json, in a: Ast, id: u32) {
     end(inout j, 125);
 }
 
-fn adt(inout j: Json, in a: Ast, id: u32) {
-    let n = match a.adts.get(idx_from_raw[AdtNode](id)) {
-        Option::Some(n) => n,
-        Option::None => {
-            j.complete = false;
-            return;
-        },
-    };
-    begin(inout j, 123);
+fn adt_fields(inout j: Json, in a: Ast, n: AdtNode) {
     key(inout j, in "name");
     name(inout j, in a, n.name);
     key(inout j, in "mode");
@@ -859,6 +859,18 @@ fn adt(inout j: Json, in a: Ast, id: u32) {
     variants(inout j, in a, n.variants);
     key(inout j, in "is_enum");
     boolean(inout j, n.is_enum);
+}
+
+fn adt(inout j: Json, in a: Ast, id: u32) {
+    let n = match a.adts.get(idx_from_raw[AdtNode](id)) {
+        Option::Some(n) => n,
+        Option::None => {
+            j.complete = false;
+            return;
+        },
+    };
+    begin(inout j, 123);
+    adt_fields(inout j, in a, n);
     if n.tiled {
         key(inout j, in "tile_width");
         decimal_u64(inout j, widen_u64(n.tile_width));
@@ -1415,10 +1427,141 @@ fn sugar_origins(inout j: Json, in a: Ast, inout r: WordReader, in bytes: Slice[
     end(inout j, 93);
 }
 
+const OBJECT_OPEN: u8 = 123;
+const OBJECT_CLOSE: u8 = 125;
+const ARRAY_OPEN: u8 = 91;
+const ARRAY_CLOSE: u8 = 93;
+const QUOTE_BYTE: u8 = 34;
+const SPAN_WORDS: u64 = 2;
+
+fn compact_writer() -> Json {
+    Json {
+        compact: true,
+        r#out: ChunkSeq::new[u8](),
+        populated: ChunkSeq::new[u8](),
+        complete: true
+    }
+}
+
+// Binding identity excludes bodies, spans and optimization attributes.
+// The declaration keeps its original parameter names even when expansion
+// has freshened every reference to the parameter in its body.
+pub fn function_header(
+    in a: Ast,
+    n: FnNode,
+    in source: Slice[u8],
+    in original_names: Slice[u64]
+) -> Option[ChunkSeq[u8]] {
+    let count = list_len(in a, n.params);
+    if original_names.len() != 0 && original_names.len() != wrapping_mul(count, SPAN_WORDS) {
+        return Option::None;
+    }
+    let mut j = compact_writer();
+    begin(inout j, OBJECT_OPEN);
+    key(inout j, in "name");
+    name(inout j, in a, n.name);
+    key(inout j, in "generics");
+    generics(inout j, in a, n.generics);
+    key(inout j, in "params");
+    begin(inout j, ARRAY_OPEN);
+    for i in 0..count {
+        let p = a.params.get(idx_from_raw[ParamNode](list_at(in a, n.params, i)))?;
+        next(inout j);
+        begin(inout j, OBJECT_OPEN);
+        key(inout j, in "name");
+        if original_names.len() == 0 {
+            name(inout j, in a, p.name);
+        } else {
+            let at = wrapping_mul(i, SPAN_WORDS);
+            let start = original_names.try_get(at)?;
+            let stop = original_names.try_get(wrapping_add(at, 1))?;
+            if start > stop || stop > source.len() {
+                return Option::None;
+            }
+            j.r#out.push(QUOTE_BYTE);
+            j.r#out.extend(in source[start..stop]);
+            j.r#out.push(QUOTE_BYTE);
+        }
+        key(inout j, in "pass");
+        pass(inout j, widen_u32(p.pass));
+        key(inout j, in "ty");
+        ty(inout j, in a, p.ty);
+        key(inout j, in "projections");
+        begin(inout j, ARRAY_OPEN);
+        for k in 0..list_len(in a, p.projections) {
+            next(inout j);
+            names(inout j, in a, list_at(in a, p.projections, k));
+        }
+        end(inout j, ARRAY_CLOSE);
+        end(inout j, OBJECT_CLOSE);
+    }
+    end(inout j, ARRAY_CLOSE);
+    key(inout j, in "result");
+    if n.result == none() {
+        j.r#out.extend(in "{\"Tuple\":[]}".as_bytes());
+    } else {
+        ty(inout j, in a, n.result);
+    }
+    key(inout j, in "effects");
+    effects(inout j, in a, n.effects);
+    end(inout j, OBJECT_CLOSE);
+    if !j.complete {
+        return Option::None;
+    }
+    Option::Some(j.r#out)
+}
+
+pub fn data_header(in a: Ast, n: AdtNode) -> Option[ChunkSeq[u8]] {
+    let mut j = compact_writer();
+    begin(inout j, OBJECT_OPEN);
+    adt_fields(inout j, in a, n);
+    end(inout j, OBJECT_CLOSE);
+    if !j.complete {
+        return Option::None;
+    }
+    Option::Some(j.r#out)
+}
+
+// Measure the owned function and result maps that authority checking
+// inspects before lowering. Use the HIR serializer so escaped literals,
+// source locations and nested declarations contribute their actual size.
+pub fn function_map_bytes(in a: Ast, in ids: ChunkSeq[u32]) -> Option[u64] {
+    let mut j = compact_writer();
+    let mut size = 0u64;
+    for bodies in [true, false] {
+        begin(inout j, 123);
+        for id in ids {
+            let n = a.fns.get(idx_from_raw[FnNode](id))?;
+            next(inout j);
+            name(inout j, in a, n.name);
+            j.r#out.extend(in ":".as_bytes());
+            if bodies {
+                function(inout j, in a, id);
+            } else {
+                ty(inout j, in a, n.result);
+            }
+            if !j.complete {
+                return Option::None;
+            }
+            size = wrapping_add(size, j.r#out.len());
+            j.r#out.clear();
+        }
+        end(inout j, 125);
+        size = wrapping_add(size, j.r#out.len());
+        j.r#out.clear();
+    }
+    Option::Some(size)
+}
+
 pub fn module_json_words(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let mut r = word_reader();
     let a = read_ast_words(inout r, in bytes);
-    let mut j = Json { r#out: ChunkSeq::new[u8](), populated: ChunkSeq::new[u8](), complete: true };
+    let mut j = Json {
+        compact: false,
+        r#out: ChunkSeq::new[u8](),
+        populated: ChunkSeq::new[u8](),
+        complete: true
+    };
     module(inout j, in a, inout r, in bytes);
     if j.complete {
         Option::Some(j.r#out)

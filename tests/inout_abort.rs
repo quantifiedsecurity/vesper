@@ -43,6 +43,148 @@ fn big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         .join()
         .unwrap()
 }
+#[test]
+fn out_initialization_writes_the_callers_fields_once() {
+    agree(
+        r#"
+copy struct Pair { a: u64, b: u64 }
+copy struct Packet { header: Pair, value: u64 }
+fn fill(out p: Pair, flag: bool) {
+    if flag { p.a = 17; } else { p.a = 20; }
+    p.b = 2;
+}
+fn build(out packet: Packet) {
+    fill(out packet.header, false);
+    packet.value = 20;
+}
+fn main() -> u64 {
+    let mut packet: Packet = uninit;
+    build(out packet);
+    wrapping_add(packet.header.a, wrapping_add(packet.header.b, packet.value))
+}
+"#,
+        "42",
+    );
+}
+
+#[test]
+fn out_writes_belong_only_to_the_normal_continuation() {
+    accepts(
+        "copy struct Pair{a:i64,b:i64} fn put(out x:Pair,c:bool) eff [Fail[i64]] {x.a=1;if c{Fail::raise(2)} x.b=4;}",
+    );
+    accepts(
+        "copy struct Pair{a:i64,b:i64} fn put(out x:Pair,c:bool) eff [Fail[i64]] {x.a=1;if c{Fail::raise(2)} else {x.b=4;}}",
+    );
+    accepts(
+        "linear struct Token{n:i64} fn put(out x:Token,c:bool) eff [Fail[i64]] {if c{Fail::raise(2)} x=Token{n:1};}",
+    );
+    accepts("fn put(out x:i64) eff [Fail[i64]] {Fail::raise(2)}");
+    accepts("fn put(out x:i64) {return {x=1;};}");
+    accepts("fn put(out x:i64) {if {x=1;true} {return;} }");
+    accepts(
+        "linear struct Token{n:i64} fn fill(out x:Token,c:bool) eff [Fail[i64]] {if c {Fail::raise(2)} x=Token{n:1};} fn wrap(out y:Token) eff [Fail[i64]] {fill(out y,false);}",
+    );
+    rejects(
+        "linear struct Token{n:i64} fn put(out x:Token,c:bool) eff [Fail[i64]] {x=Token{n:1};if c{Fail::raise(2)}}",
+        "E0402",
+        "linear field",
+    );
+    rejects(
+        "linear struct Ticket{n:i64} linear struct Pair{left:Ticket,right:i64} fn put(out x:Pair) eff [Fail[i64]] {x.left=Ticket{n:1}; Fail::raise(0)}",
+        "E0402",
+        "linear field",
+    );
+}
+
+#[test]
+fn uninitialized_storage_becomes_owned_only_after_exhaustive_writes() {
+    for source in [
+        "fn put(out x:u64){x=42;} fn main()->u64 {let mut x:u64=uninit;put(out x);x}",
+        "copy struct Pair {a:u64,b:u64} copy struct Packet{p:Pair} fn put(out x:Pair){x.a=19;x.b=23;} fn main()->u64 {let mut x:Packet=uninit;put(out x.p);wrapping_add(x.p.a,x.p.b)}",
+        "struct Packet {a:u64,b:u64} fn put(out x:Packet){x.a=19;x.b=23;} fn main()->u64 {let mut x:Packet=uninit;put(out x);wrapping_add(x.a,x.b)}",
+        "linear struct Packet {a:u64,b:u64} fn put(out x:Packet){x.a=19;x.b=23;} fn main()->u64 {let mut x:Packet=uninit;put(out x);let Packet{a,b}=x;wrapping_add(a,b)}",
+        "fn put[T](out x:T,sink value:T){x=value;} fn main()->u64 {let mut x:u64=uninit;put(out x,42u64);x}",
+        "fn build(b:bool)->u64 {let mut x:u64=uninit; if b {x=42;} else {x=0;} x} fn main()->u64 {build(true)}",
+    ] {
+        agree(source, "42");
+    }
+    for source in [
+        "fn main()->u64 {let mut x:u64=uninit;x}",
+        "fn main()->u64 {let mut x:u64=uninit; x=wrapping_add(x,1); x}",
+        "fn main()->u64 {let mut x:u64=uninit; if true {x=42;} x}",
+    ] {
+        assert!(
+            diagnostics(source).iter().any(|d| d.contains("E1595")),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn out_paths_require_unique_exhaustive_initialization() {
+    rejects(
+        "copy struct Pair { a:u64 } fn fill(out p:Pair) {p.a=1;} fn main() {let mut p=Pair{a:0}; fill(out p);}",
+        "E1595",
+        "fresh storage",
+    );
+    const PREFIX: &str = "copy struct Pair { a: u64, b: u64 } fn fill(out p: Pair, flag: bool) {";
+    for (body, message) in [
+        ("p.a = 1;", "not fully initialized"),
+        ("p.a = 1; p.b = p.a;", "write-only"),
+        ("p.a = 1; p.a = 2; p.b = 3;", "already initialized"),
+        ("p.a = 1; p = Pair { a: 1, b: 2 };", "already initialized"),
+        ("if flag { p.a = 1; } p.b = 2;", "not fully initialized"),
+        (
+            "if flag { return; } p.a = 1; p.b = 2;",
+            "not fully initialized",
+        ),
+        (
+            "if flag { p.a = 1; } p.a = 3; p.b = 2;",
+            "already initialized",
+        ),
+        ("p.a += 2; p.b = 1;", "write-only"),
+        (
+            "loop { p.a = 2; if flag { break; } } p.b = 1;",
+            "next iteration",
+        ),
+    ] {
+        rejects(&format!("{PREFIX} {body} }}"), "E1595", message);
+    }
+    accepts(
+        "fn fill(out p: u64, flag: bool) eff [Fail[u64]] { if flag { Fail::raise(1) } else { p = 2; } }",
+    );
+    rejects(
+        "fn fill(out p: u64) { p = 2; } fn run() { fill(out 1); }",
+        "E1595",
+        "place",
+    );
+    rejects(
+        "fn fill(out p: u64, n: u64) { p = n; } fn run(out x: u64, b: bool) { fill(out x, if b { return; } else { 1 }); }",
+        "E1595",
+        "not fully initialized",
+    );
+    rejects(
+        "fn fill(out p: u64, inout q: u64) { p = 2; } fn run() { let mut x: u64 = 0; fill(out x, inout x); }",
+        "E0301",
+        "overlapping",
+    );
+}
+
+#[test]
+fn out_and_shared_siblings_are_checked_before_scalar_copies() {
+    const PAIR: &str = "copy struct Pair { left:u64, right:u64 }";
+    for (params, args) in [
+        ("out dst:u64, in v:u64", "out p.left, in p.left"),
+        ("in v:u64, out dst:u64", "in p.left, out p.left"),
+    ] {
+        let source = format!(
+            "{PAIR} fn put({params}) {{ dst=v; }} fn main()->u64 {{let mut p:Pair=uninit;p.right=42;put({args}); p.left}}"
+        );
+        rejects(&source, "E0301", "overlapping");
+        accepts(&source.replace("in p.left", "in p.right"));
+    }
+}
+
 /// The evaluator and the JIT must both produce `expected`.
 fn agree(source: &'static str, expected: &'static str) {
     big_stack(move || {

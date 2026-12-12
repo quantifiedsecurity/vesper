@@ -4,6 +4,11 @@ test {
     use @vesper-std/core::focus::focus;
     use @vesper-std/core::iter::max as max_of;
     use @vesper-std/core::mem::swap as swap_places;
+    use @vesper-std/core::mem::emplace;
+    use @vesper-std/core::chorus::{send, recv, close};
+    use @vesper-std/core::fip::morph;
+    use @vesper-std/core::silicon::modify_reg;
+    use @vesper-std/core::pulse::{par, within, Clock, Cancel};
     use @vesper-std/core::option::{
         is_some, is_none, unwrap_or, unwrap_or_else, unwrap, map as option_map, map_or,
         and_then as option_and_then, or as option_or, filter, zip, ok_or
@@ -18,6 +23,108 @@ test {
     copy struct SwapFields {
         left: u64,
         right: u64
+    }
+
+    linear struct Request {}
+    linear struct Awaiting {
+        value: u64
+    }
+    linear struct Done {}
+
+    impl Request {
+        fn send(sink self, value: u64) -> Awaiting {
+            let Request {} = self;
+            Awaiting { value }
+        }
+    }
+
+    impl Awaiting {
+        fn recv(sink self) -> (u64, Done) {
+            let Awaiting { value } = self;
+            (value, Done {})
+        }
+    }
+
+    impl Done {
+        fn close(sink self) {
+            let Done {} = self;
+        }
+    }
+
+    enum Lamp {
+        Off(u64),
+        On(u64)
+    }
+
+    @fip
+    fn flip(sink lamp: Box[Lamp]) -> Box[Lamp] eff [] {
+        morph sink lamp {
+            Lamp::Off(v) => Lamp::On(v),
+            Lamp::On(v) => Lamp::Off(v)
+        }
+    }
+
+    struct Register {
+        word: SwapFields
+    }
+
+    impl Register {
+        fn read_for_update(inout self) -> SwapFields {
+            self.word
+        }
+
+        fn write(inout self, word: SwapFields) {
+            self.word = word;
+        }
+    }
+
+    impl SwapFields {
+        fn set_left(self, value: u64) -> SwapFields {
+            SwapFields { left: value, right: self.right }
+        }
+    }
+
+    fn fill(out pair: SwapFields) {
+        emplace out pair {
+            left: 0,
+            right: 2
+        };
+    }
+
+    fn test_imported_catalog() -> bool {
+        let mut reg: Register = uninit;
+        fill(out reg.word);
+        let ch = Request {};
+        send 40 on sink ch;
+        recv reply from sink ch;
+        close sink ch;
+        modify_reg inout reg {
+            .set_left = reply
+        };
+        let n = wrapping_add(reg.word.left, reg.word.right);
+        match flip(Box::new(Lamp::Off(n))) {
+            Box(Lamp::On(value)) => value == 42,
+            Box(Lamp::Off(_)) => false,
+        }
+    }
+
+    fn test_imported_catalog_pulse() -> bool {
+        let (left, right) = par {
+            19u64
+        } and {
+            23u64
+        };
+        handle Clock state tick = 0 in {
+            within 1 .ms() {
+                Cancel::check();
+                false
+            } on_timeout {
+                wrapping_add(left, right) == 42
+            }
+        } with {
+            return (value, tick) => value,
+            now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+        }
     }
 
     pub fn check_core_ordering() -> u64 {

@@ -1196,6 +1196,28 @@ pub sugar twice : call {
         .unwrap();
         let wasm = build_compiler_package_probe(&compiler, &dir).unwrap();
         assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        // An imported template must call its public definition-site
+        // helper through the package root, even with an existing import,
+        // alias or competing caller declaration.
+        for caller in [
+            r#"use self::helpers::{twice, helper};
+pub fn main() -> u64 { let helper: u64 = 21; twice helper {} }"#,
+            r#"use self::helpers::{twice, helper as bump};
+pub fn main() -> u64 { let helper: u64 = 21; twice helper {} }"#,
+            r#"use self::helpers::twice;
+fn helper(n:u64)->u64{n}
+pub fn main() -> u64 { let helper: u64 = 21; twice helper {} }"#,
+        ] {
+            write_probe(&package, &manifest("call-sugar"), caller);
+            std::fs::write(
+                package.join("src/helpers.ves"),
+                r#"pub fn helper(n: u64) -> u64 { wrapping_add(n,n) }
+pub sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; helper($n) } } }"#,
+            )
+            .unwrap();
+            let wasm = build_compiler_package_probe(&compiler, &dir).unwrap();
+            assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        }
         let source = r#"
 linear struct Ticket { id: u64 }
 sugar keep: call {
@@ -1210,6 +1232,764 @@ fn main() -> u64 {
 "#;
         let wasm = build(&compiler, &dir, "consuming-call-sugar", source).unwrap();
         assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+    });
+}
+
+#[test]
+fn stage2_runs_imported_catalog() {
+    with_large_stack(|| {
+        let dir = fresh("catalog");
+        let compiler = stage_a(&dir);
+        let compile = |package: &str, source: &str| {
+            let manifest = support::packages::source_probe_manifest(
+                "catalog",
+                &format!("@vesper-std/{package}"),
+                &format!("packages/vesper-std/{package}"),
+                source,
+            );
+            write_probe(&dir.join("wrap"), &manifest, source);
+            build_compiler_package_probe(&compiler, &dir)
+        };
+        const PLACEMENT: &str = r#"use @vesper-std/core::mem::emplace;
+copy struct Pair { a: u64, b: u64 }
+fn fill(out dst: Pair) { emplace out dst { a: 19, b: 23 }; }
+pub fn main() -> u64 {
+    let mut p: Pair = uninit;
+    fill(out p);
+    wrapping_add(p.a, p.b)
+}
+"#;
+        const PULSE: &str = r#"use @vesper-std/core::pulse::{par, within, Clock, Cancel};
+pub fn main() -> u64 {
+    let (left, right) = par { 19u64 } and { 23u64 };
+    handle Clock state tick = 0 in {
+        within 1.ms() { Cancel::check(); 0u64 } on_timeout { wrapping_add(left, right) }
+    } with {
+        return (v, tick) => v,
+        now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+    }
+}
+"#;
+        const REUSE: &str = r#"use @vesper-std/core::fip::morph;
+enum State { Old(u64), New(u64) }
+@fip fn flip(sink node: Box[State]) -> Box[State] eff [] {
+    morph sink node { State::Old(n) => State::New(n), State::New(n) => State::Old(n) }
+}
+// Wasm lowers this compiler intrinsic to a heap cursor read. The
+// positive control also catches accidental evaluation of its stub.
+fn stage2_heap_mark() -> u64 { 0 }
+pub fn main() -> u64 {
+    let initial = stage2_heap_mark();
+    let input = Box::new(State::Old(42));
+    let start = stage2_heap_mark();
+    let first = flip(sink input);
+    let second = flip(sink first);
+    let output = flip(sink second);
+    let end = stage2_heap_mark();
+    if start <= initial || end != start { return 0; }
+    match output {
+        Box(State::New(v)) => v, Box(State::Old(_)) => 0,
+    }
+}
+"#;
+        const CHANNEL: &str = r#"use @vesper-std/core::chorus::{send, recv, close};
+linear struct Request {}
+linear struct Awaiting { value: u64 }
+linear struct Done {}
+impl Request {
+    fn send(sink self, value: u64) -> Awaiting {
+        let Request {} = self;
+        Awaiting { value }
+    }
+}
+impl Awaiting {
+    fn recv(sink self) -> (u64, Done) {
+        let Awaiting { value } = self;
+        (value, Done {})
+    }
+}
+impl Done {
+    fn close(sink self) { let Done {} = self; }
+}
+pub fn main() -> u64 {
+    let ch = Request {};
+    send 42 on sink ch;
+    recv n from sink ch;
+    close sink ch;
+    n
+}
+"#;
+        const REGISTER: &str = r#"use @vesper-std/core::silicon::modify_reg;
+copy struct Word { value: u64 }
+struct Register { word: Word, reads:u64, writes:u64 }
+struct Device { r:Register }
+fn value(inout calls:u64) -> u64 {calls=wrapping_add(calls,1);42}
+impl Register {
+    fn read_for_update(inout self) -> Word { self.reads=wrapping_add(self.reads,1); self.word }
+    fn write(inout self, word: Word) { self.writes=wrapping_add(self.writes,1); self.word = word; }
+}
+impl Word {
+    fn set(self, value: u64) -> Word { Word { value } }
+}
+pub fn main() -> u64 {
+    let mut dev = Device { r:Register { word:Word { value:0 }, reads:0, writes:0 } };
+    let mut calls=0u64;
+    modify_reg inout dev.r { .set = value(inout calls) };
+    if calls==1 && dev.r.reads==1 && dev.r.writes==1 { dev.r.word.value } else { 0 }
+}
+"#;
+        const PROOFS: &str = r#"use @vesper-std/verify::{Int,ghost_calc,while_verified};
+@proof fn chain(x:Int) { ghost calc { x*x == x*x+0; <= x*x+1 } }
+fn down(n:u8)->u8 {
+    let mut i=n;
+    while i>0 invariant i<=n decreases i {i=wrapping_sub(i,1);};
+    i
+}
+pub fn main()->u64 { if down(8)==0 { 42 } else { 0 } }
+"#;
+        for (package, source) in [
+            ("core", PLACEMENT),
+            ("core", REUSE),
+            ("core", PULSE),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn bump(inout x:u64){x=wrapping_add(x,1);}
+pub fn main()->u64{let mut a=18u64;let mut b=22u64;
+let (_,_) = par {bump(inout a)} and {bump(inout b)};
+wrapping_add(a,b)}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn bump(out x:u64){x=21;}
+pub fn main()->u64{let mut a:u64=uninit;let mut b:u64=uninit;
+let (_,_) = par {bump(out a)} and {bump(out b)};
+wrapping_add(a,b)}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn bump(inout x:u64){x=wrapping_add(x,1);}
+pub fn main()->u64{let mut a=18u64;let mut b=22u64;
+if true { let (_,_) = par {bump(inout a)} and {bump(inout b)}; }
+wrapping_add(a,b)}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn bump(inout x:u64){x=wrapping_add(x,1);}
+pub fn main()->u64{let mut a=18u64;let mut b=22u64;
+let (_,_) = par {a=19;} and {b=23;};
+wrapping_add(a,b)}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{within, Clock, Cancel};
+linear effect Trace { fn trace() -> u64; }
+pub fn main() -> u64 {
+    handle Trace in {
+        handle Clock state tick = 0 in {
+            within 3.ms() { Cancel::check(); Trace::trace() } on_timeout { 0u64 }
+        } with {
+            return (v, tick) => v,
+            now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+        }
+    } with { return v => v, trace(resume) => resume(42), }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{within, Clock, Cancel};
+pub fn main() -> u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within 3.ms() { Cancel::check(); Fail::raise(42u64); 0u64 } on_timeout { 0u64 }
+        } with {
+            return (v, tick) => v,
+            now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+        }
+    } with { return v => v, raise(e, _) => e, }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par, within, Clock, Cancel};
+pub fn main() -> u64 {
+    let (left, right) = par { 19u64 } and { 23u64 };
+    handle Clock state tick = 0 in {
+        within 1.ms() { within 10.ms() {Cancel::check(); 0u64} on_timeout {7u64} } on_timeout { wrapping_add(left, right) }
+    } with {
+        return (v, tick) => v,
+        now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+    }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par, within, Clock, Cancel};
+pub fn main() -> u64 {
+    let (left, right) = par { 19u64 } and { 23u64 };
+    handle Clock state tick = 0 in {
+        within 1.ms() { let (a,b)=par { Cancel::check(); 0u64 } and { Cancel::check(); 0u64 }; wrapping_add(a,b) } on_timeout { wrapping_add(left, right) }
+    } with {
+        return (v, tick) => v,
+        now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+    }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par, within, Clock, Cancel};
+pub fn main() -> u64 {
+    let (left, right) = par { 19u64 } and { 23u64 };
+    handle Clock state tick = 0 in {
+        within 1.ms() { let (a,b)=par { Cancel::check(); 0u64 } and { 0u64 }; wrapping_add(a,b) } on_timeout { wrapping_add(left, right) }
+    } with {
+        return (v, tick) => v,
+        now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+    }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par, within, Clock, Cancel};
+pub fn main() -> u64 {
+    let (left, right) = par { 19u64 } and { 23u64 };
+    handle Clock state tick = 0 in {
+        within 1.ms() { let (a,b)=par { 0u64 } and { Cancel::check(); 0u64 }; wrapping_add(a,b) } on_timeout { wrapping_add(left, right) }
+    } with {
+        return (v, tick) => v,
+        now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+    }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par, within, Clock, Cancel};
+pub fn main() -> u64 {
+    let (left, right) = par { 19u64 } and { 23u64 };
+    handle Clock state tick = 0 in {
+        within 10.ms() { let (a,b)=par { Cancel::check(); 21u64 } and { Cancel::check(); 21u64 }; wrapping_add(a,b) } on_timeout { 0u64 }
+    } with {
+        return (v, tick) => v,
+        now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+    }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+pub fn main()->u64{let z:u64=21; let (x,y) = par {wrapping_add(z,1)} and {(true,z)}; let (yes,n)=y; if yes {wrapping_add(x,wrapping_sub(n,1))}else{0}}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+linear struct Packet{a:u64} pub fn main()->u64{let (x,y)=par {Packet{a:19}} and {23u64};let Packet{a}=x;wrapping_add(a,y)}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+struct Pair{a:u64,b:u64} fn read(in p:Pair)->u64{p.a} pub fn main()->u64{let p=Pair{a:19,b:23}; let (x,y) = par {read(in p)} and {p.b}; wrapping_add(x,y)}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+copy struct Pair{a:u64,b:u64} fn bump(inout p:u64){p=wrapping_add(p,1);}pub fn main()->u64{let mut p=Pair{a:18,b:22};let (_,_) = par {bump(inout p.a)} and {bump(inout p.b)}; wrapping_add(p.a,p.b)}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+copy struct Pair{a:u64,b:u64} fn put(out x:u64, n:u64){x=n;} pub fn main()->u64 {let mut p:Pair=uninit;let (_,_) = par {put(out p.a,19)} and {put(out p.b,23)}; wrapping_add(p.a,p.b)}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+let (_,_) = par {put(inout s[0..1],19)} and {put(inout s[1..2],23)};
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+let (_,_) = par {put(out s[0..1],19)} and {put(out s[1..2],23)};
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in x:u64, in y:u64) {
+    if x == y {
+        let (_,_) = par {put(out s[0..x],19)} and {put(out s[y..s.len()],23)};
+    } else {s.fill(0);}
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
+fn split(inout s:Slice[u64], in x:u64, in y:u64) {
+    if x <= y {
+        let (_,_) = par {put(inout s[0..x],19)} and {put(inout s[y..2],23)};
+    }
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(inout s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in mid:u64) {let (_,_) = par {put(out s[0..mid],19)} and {put(out s[mid..s.len()],23)};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{within, Clock, Cancel};
+fn after_checkpoint() -> u64 eff [Fail[u64]] {
+    Fail::raise(99u64);
+    0u64
+}
+fn nested(outer: u64, middle: u64, inner: u64) -> u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within outer.ms() {
+                within middle.ms() {
+                    within inner.ms() {
+                        Cancel::check();
+                        after_checkpoint()
+                    } on_timeout { 3u64 }
+                } on_timeout { 7u64 }
+            } on_timeout { 42u64 }
+        } with {
+            return (v, tick) => v,
+            now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+        }
+    } with { return v => v, raise(e, _) => e, }
+}
+fn two() -> u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within 20.ms() { within 1.ms() {Cancel::check();after_checkpoint()} on_timeout { 7u64 } } on_timeout { 42u64 }
+        } with {return (v, tick) => v, now(tick, resume) => resume(tick, wrapping_add(tick, 1)),}
+    } with { return v => v, raise(e, _) => e, }
+}
+pub fn main() -> u64 {
+    if two() == 7 && nested(20, 2, 20) == 7 && nested(3, 2, 1) == 42 && nested(20, 20, 1) == 3
+        && nested(20, 0, 20) == 7 && nested(0, 20, 20) == 42 && nested(20, 20, 20) == 99
+    { 42 } else { 0 }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in pivot:u64) {let mid=pivot;let (_,_) = par {put(out s[0..mid],19)} and {put(out s[mid..s.len()],23)};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{within,par,Clock,Cancel};
+fn forbidden(in n:u64)->u64 eff [Fail[u64]] {Fail::raise(n)}
+pub fn main()->u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within 1.ms() {
+                let (a,b) = par {Cancel::check(); forbidden(98u64)} and {forbidden(99u64)};
+                wrapping_add(a,b)
+            } on_timeout { wrapping_add(Clock::now(), 40) }
+        } with {
+            return (v,tick) => if tick == 3 {v} else {0},
+            now(tick,resume) => resume(tick, wrapping_add(tick,1)),
+        }
+    } with {return v => v, raise(e,_) => e,}
+}"#,
+            ),
+            (
+                "core",
+                r#"copy struct Pair { left: u64, right:u64 }
+fn put(out dst:u64, in v:u64) { dst=v; }
+pub fn main()->u64 {let mut p:Pair=uninit;p.right=42;put(out p.left, in p.right); p.left}"#,
+            ),
+            (
+                "core",
+                r#"fn f(out x:u64){x=42;} pub fn main()->u64{let mut s:u64;f(out s);s}"#,
+            ),
+            ("core", CHANNEL),
+            ("core", REGISTER),
+            ("verify", PROOFS),
+        ] {
+            let wasm = compile(package, source).unwrap_or_else(|e| panic!("{source}\n{e}"));
+            assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        }
+        // The same typed storage cases run through the evaluator and
+        // Cranelift in inout_abort.rs. The package path also exercises
+        // standard sugar imports with no initialized value to overwrite.
+        for source in [
+            "fn put(out x:u64){x=42;} pub fn main()->u64 {let mut x:u64=uninit;put(out x);x}",
+            "copy struct Pair {a:u64,b:u64} copy struct Packet{p:Pair} fn put(out x:Pair){x.a=19;x.b=23;} pub fn main()->u64 {let mut x:Packet=uninit;put(out x.p);wrapping_add(x.p.a,x.p.b)}",
+            "struct Packet {a:u64,b:u64} fn put(out x:Packet){x.a=19;x.b=23;} pub fn main()->u64 {let mut x:Packet=uninit;put(out x);wrapping_add(x.a,x.b)}",
+            "linear struct Packet {a:u64,b:u64} fn put(out x:Packet){x.a=19;x.b=23;} pub fn main()->u64 {let mut x:Packet=uninit;put(out x);let Packet{a,b}=x;wrapping_add(a,b)}",
+            "fn put[T](out x:T,sink value:T){x=value;} pub fn main()->u64 {let mut x:u64=uninit;put(out x,42u64);x}",
+            "fn build(b:bool)->u64 {let mut x:u64=uninit; if b {x=42;} else {x=0;} x} pub fn main()->u64 {build(true)}",
+            "use @vesper-std/core::mem::emplace; struct Pair{v:u64,w:u64} pub fn main()->u64 {let mut x:Pair=uninit;emplace out x {v:19,w:23};wrapping_add(x.v,x.w)}",
+            "copy struct Pair {a:u64,b:u64} fn fill(out r:Pair,flag:bool){ match flag {true=>{r.a=19; r.b=23;},false=>{r.b=22;r.a=20;},} } pub fn main()->u64 {let mut p:Pair=uninit;fill(out p,true);wrapping_add(p.a,p.b)}",
+        ] {
+            let wasm = compile("core", source).unwrap_or_else(|err| panic!("{source}\n{err}"));
+            assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        }
+        for source in [
+            r#"use @vesper-std/core::pulse::{par};
+copy struct Pair{a:u64,b:u64} fn bump(inout p:u64){p=wrapping_add(p,1);}pub fn main()->u64{let mut p=Pair{a:18,b:22};let (_,_) = par {bump(inout p.a)} and {bump(inout p.a)}; wrapping_add(p.a,p.b)}"#,
+            r#"use @vesper-std/core::pulse::{par};
+copy struct Pair{a:u64,b:u64} fn bump(inout p:u64){p=wrapping_add(p,1);}pub fn main()->u64{let mut p=Pair{a:18,b:22};let (_,_) = par {bump(inout p.a)} and {p.a}; wrapping_add(p.a,p.b)}"#,
+            r#"use @vesper-std/core::pulse::{par};
+fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
+fn split(inout s:Slice[u64], in x:u64, in y:u64) {
+    if x >= y {
+        let (_,_) = par {put(inout s[0..x],19)} and {put(inout s[y..2],23)};
+    }
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(inout s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            r#"use @vesper-std/core::pulse::{par};
+fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
+fn split(inout s:Slice[u64], in x:u64, in y:u64) {
+    if x == y {
+        let (_,_) = par {put(inout s[0..x],19)} and {let y=0u64;put(inout s[y..2],23)};
+    }
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(inout s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            r#"use @vesper-std/core::pulse::{par};
+fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+let (_,_) = par {put(inout s[0..2],19)} and {put(inout s[1..2],23)};
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+let (_,_) = par {put(out s[0..2],19)} and {put(out s[1..2],23)};
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+        ] {
+            let err = compile("core", source).unwrap_err();
+            assert!(err.contains("E0301"), "{err}");
+        }
+        for (program, code) in [
+            (
+                r#"use @vesper-std/core::pulse::{par};
+fn bump(inout x:u64){x=wrapping_add(x,1);}
+pub fn main()->u64{let mut a=18u64;let mut b=22u64;
+let (_,_) = par {bump(inout a)} and {bump(inout a)};
+wrapping_add(a,b)}"#,
+                "E0301",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{Clock,Cancel,Pulse};
+sugar hidden:expr emits eff [Clock] {
+    rule(hidden $body:block)=>{Pulse::timed(|| {
+        handle Cancel in { let v=$body; Cancel::check(); v }
+        with {return v=>v, check(resume)=>resume(()),}
+    })}
+}
+pub fn main()->u64{handle Clock state tick=0 in {
+hidden {42u64}
+} with {return (v,tick)=>v, now(tick,resume)=>resume(tick,wrapping_add(tick,1)),}}"#,
+                "E0144",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in pivot:u64) {let mut mid=pivot;let (_,_) = par {put(out s[0..mid],19)} and {put(out s[mid..s.len()],23)};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+                "E1595",
+            ),
+            (
+                r#"copy struct Pair { left: u64, right:u64 }
+fn put(out dst:u64, in v:u64) { dst=v; }
+pub fn main()->u64 {let mut p:Pair=uninit;put(out p.left, in p.right);p.right=42; p.left}"#,
+                "E1595",
+            ),
+            (
+                r#"fn f(out x:u64){x=42;} pub fn main()->u64{let mut s:u64=2;f(out s);s}"#,
+                "E1595",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{within,Clock,Cancel};
+linear effect Trace {fn trace()->u64;}
+pub fn main()->u64{handle Clock state tick=0 in {
+within 3.ms(){Cancel::check();Trace::trace()} on_timeout {0u64}
+} with {return (v,tick)=>v, now(tick,resume)=>resume(tick,wrapping_add(tick,1)),}}"#,
+                "E0401",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{Clock,Cancel,Pulse};
+sugar hidden:expr {rule(hidden $body:block)=>{match Pulse::timeout(3u64,|| $body){Result::Ok(v)=>v,Result::Err(_)=>0u64,}}}
+pub fn main()->u64{handle Clock state tick=0 in {
+hidden {Cancel::check();42u64}
+} with {return (v,tick)=>v, now(tick,resume)=>resume(tick,wrapping_add(tick,1)),}}"#,
+                "E0144",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{Clock,Cancel,Pulse};
+linear effect Trace {fn trace()->u64;}
+sugar hidden:expr emits eff [Clock] {rule(hidden $body:block)=>{match Pulse::timeout(3u64,|| {let _=$body; Trace::trace()}){Result::Ok(v)=>v,Result::Err(_)=>0u64,}}}
+pub fn main()->u64{handle Trace in {handle Clock state tick=0 in {
+hidden {Cancel::check();42u64}
+} with {return (v,tick)=>v, now(tick,resume)=>resume(tick,wrapping_add(tick,1)),}} with {return v=>v, trace(resume)=>resume(42),}}"#,
+                "E0144",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{within, Clock, Cancel};
+pub fn main()->u64 {within 3.ms(){Cancel::check();42u64} on_timeout {0u64}}"#,
+                "E0401",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{par, Cancel};
+pub fn main()->u64 {let (x,y)=par {Cancel::check();19u64} and {23u64};wrapping_add(x,y)}"#,
+                "E0401",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{par,Cancel};
+linear struct Token {v:u64}
+fn token()->Token { Token{v:19} }
+fn go()->u64 eff [Cancel] {
+    let (a,b)=par {token()} and {Cancel::check();23u64};
+    let Token{v}=a;
+    wrapping_add(v,b)
+}
+pub fn main()->u64 {handle Cancel in {go()} with {return x=>x,check(k)=>0u64,}}"#,
+                "E0402",
+            ),
+        ] {
+            let err = compile("core", program).unwrap_err();
+            assert!(err.contains(code), "{program}: {err}");
+        }
+        const FIELD_COUNT: usize = 70;
+        let fields = (0..FIELD_COUNT)
+            .map(|i| format!("f{i}:u64"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let stores = (0..FIELD_COUNT)
+            .map(|i| format!("dst.f{i}=42;"))
+            .collect::<String>();
+        let last = FIELD_COUNT - 1;
+        let wide = format!(
+            "copy struct Big {{{fields}}} fn fill(out dst:Big) {{{stores}}} pub fn main()->u64 {{let mut p:Big=uninit; fill(out p); p.f{last}}}"
+        );
+        let wasm = compile("core", &wide).unwrap();
+        assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        for source in [
+            "pub fn main()->u64 {let mut x:u64=uninit;x}".to_owned(),
+            "pub fn main()->u64 {let mut x:u64=uninit; x=wrapping_add(x,1); x}".to_owned(),
+            "pub fn main()->u64 {let mut x:u64=uninit; if true {x=42;} x}".to_owned(),
+            PLACEMENT.replace("p: Pair = uninit", "p = Pair { a: 0, b: 0 }"),
+            "struct P{v:u64} fn fill(out x:P){x.v=42;} pub fn main()->u64 {let mut x=P{v:0};fill(out x);x.v}".to_owned(),
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in x:u64, in y:u64) {
+    if x <= y {
+        let (_,_) = par {put(out s[0..x],19)} and {put(out s[y..s.len()],23)};
+    } else {s.fill(0);}
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in x:u64, in y:u64) {
+    if x != y {
+        let (_,_) = par {put(out s[0..x],19)} and {put(out s[y..s.len()],23)};
+    } else {s.fill(0);}
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in mid:u64) {let (_,_) = par {put(out s[0..mid],19)} and {put(out s[2..s.len()],23)};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in mid:u64) {let (_,_) = par {put(out s[0..mid],19)} and {()};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.try_set(0,n);}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+let (_,_) = par {put(out s[0..1],19)} and {put(out s[1..2],23)};
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);p.fill(n);}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+let (_,_) = par {put(out s[0..1],19)} and {put(out s[1..2],23)};
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),
+            wide.replace(&stores, &format!("{stores} dst.f{last}=8;")),
+            wide.replace(&format!("dst.f{last}=42;"), ""),
+            PLACEMENT.replace(", b: 23", ""),
+            PLACEMENT.replace("emplace out dst { a: 19, b: 23 };", "dst.a=1; dst.a=2;"),
+            PLACEMENT.replace("b: 23", "b: dst.a"),
+        ] {
+            let err = compile("core", &source).unwrap_err();
+            assert!(err.contains("E1595"), "{err}");
+        }
+        for source in [
+            PROOFS.replace("wrapping_sub(i,1)", "i"),
+            PROOFS.replace("x*x+1", "x*x-1"),
+        ] {
+            let err = compile("verify", &source).unwrap_err();
+            assert!(err.contains("source verification failed in "), "{err}");
+            assert!(err.contains("lib.ves"), "{err}");
+        }
+        let branch = CHANNEL.replace(
+            "close sink ch;",
+            "if n==42 {close sink ch;} else {close sink ch;};",
+        );
+        let wasm = compile("core", &branch).unwrap();
+        assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        let early = CHANNEL.replace("close sink ch;", "if n==42 {return n;} close sink ch;");
+        let err = compile("core", &early).unwrap_err();
+        assert!(err.contains("E0302"), "{err}");
+        let wrong = CHANNEL.replace(
+            "recv n from sink ch;",
+            "send 1 on sink ch; recv n from sink ch;",
+        );
+        let err = compile("core", &wrong).unwrap_err();
+        assert!(err.contains("cannot verify the policy"), "{err}");
+        let w1c = REGISTER
+            .replace("read_for_update", "read")
+            .replace("fn write(", "fn write_one_to_clear(");
+        let err = compile("core", &w1c).unwrap_err();
+        assert!(err.contains("cannot verify the policy"), "{err}");
+        for (close, code) in [("", "E0302"), ("close sink ch; close sink ch;", "E0303")] {
+            let err = compile("core", &CHANNEL.replace("close sink ch;", close)).unwrap_err();
+            assert!(err.contains(code), "{err}");
+        }
+        // Each predecessor contributes a different binding, and the
+        // joined slot must remain live through the next invocation.
+        const JOIN: &str = r#"@fip fn choose(sink p: Box[u64], flag: bool) -> Box[u64] {
+    let n = if flag { let Box(x) = p; x } else { let Box(y) = p; wrapping_add(y, 1) };
+    Box::new(n)
+}
+fn stage2_heap_mark() -> u64 { 0 }
+pub fn main() -> u64 {
+    let a = Box::new(41);
+    let start = stage2_heap_mark();
+    let b = choose(sink a, false);
+    let c = choose(sink b, true);
+    let end = stage2_heap_mark();
+    let Box(z) = c;
+    if start == end { z } else { 0 }
+}
+"#;
+        for source in [
+            JOIN,
+            // Both calls must use the slot released in rebuild. The
+            // forwarding case passes it through a second Wasm frame.
+            r#"@fip fn wrap(n:u64)->Box[u64]{Box::new_in_caller(n)}
+@fip fn rebuild(sink p:Box[u64])->Box[u64] {let Box(x)=p;let q=wrap(wrapping_add(x,1));q}
+fn stage2_heap_mark()->u64{0}
+pub fn main()->u64 {let p=Box::new(41u64);let mark=stage2_heap_mark();let q=rebuild(sink p);let Box(n)=q;if stage2_heap_mark()==mark{n}else{0}}"#,
+            r#"@fip fn wrap(n:u64)->Box[u64]{Box::new_in_caller(n)}
+@fip fn forward(n:u64)->Box[u64]{wrap(n)}
+@fip fn rebuild(sink p:Box[u64])->Box[u64] {let Box(x)=p;let q=forward(wrapping_add(x,1));q}
+fn stage2_heap_mark()->u64{0}
+pub fn main()->u64 {let p=Box::new(41u64);let mark=stage2_heap_mark();let q=rebuild(sink p);let Box(n)=q;if stage2_heap_mark()==mark{n}else{0}}"#,
+            "@fip fn keep[T](sink p:Box[T])->Box[T]{let Box(x)=p; Box::new(sink x)} pub fn main()->u64 {let Box(x)=keep(Box::new(42u64)); x}",
+            "@fip fn pick(sink p:Box[Box[u64]])->Box[u64]{let Box(Box(x))=p; Box::new(x)} pub fn main()->u64 {let Box(x)=pick(Box::new(Box::new(42))); x}",
+        ] {
+            let wasm = compile("core", source).unwrap();
+            assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        }
+        for (source, code) in [
+            (
+                r#"@fip fn wrap(n:u64)->Box[u64]{Box::new_in_caller(n)}
+@fip fn rebuild(sink p:Box[u64])->Box[u64] {let x=41u64;let q=wrap(wrapping_add(x,1));q}
+fn stage2_heap_mark()->u64{0}
+pub fn main()->u64 {let p=Box::new(41u64);let mark=stage2_heap_mark();let q=rebuild(sink p);let Box(n)=q;if stage2_heap_mark()==mark{n}else{0}}"#,
+                "stage=fip",
+            ),
+            (
+                "@fip fn bad(in x:u64)->Box[u64] { Box::new(x) } pub fn main()->u64 {let Box(v)=bad(42); v}",
+                "stage=fip",
+            ),
+            (
+                "@fip fn bad(in x:Box[u64])->Box[u64] {let Box(v)=x; Box::new(v)} pub fn main()->u64 {let x=Box::new(42); let Box(v)=bad(in x); v}",
+                "E0305",
+            ),
+            (
+                "@fip fn bad(in p:Box[u64])->Box[u64]{match p { Box(x)=>Box::new(x) }} pub fn main()->u64 {let a=Box::new(42); let Box(x)=bad(in a); x}",
+                "E0305",
+            ),
+            (
+                "@fip fn bad(sink p:Box[u64])->Box[u64]{let Box(x)=p; let Box(y)=p; Box::new(y)} pub fn main()->u64 {let Box(x)=bad(Box::new(42)); x}",
+                "E0303",
+            ),
+        ] {
+            let err = compile("core", source).unwrap_err();
+            assert!(err.contains(code), "{source}: {err}");
+        }
+        const SIBLINGS: &str = r#"copy struct Pair { left: u64, right: u64 }
+fn put(out dst:u64, in v:u64) { dst=v; }
+pub fn main()->u64 {
+    let mut p:Pair=uninit;
+    p.right=42;
+    put(out p.left, in p.right);
+    p.left
+}
+"#;
+        let wasm = compile("core", SIBLINGS).unwrap();
+        assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        let overlap = SIBLINGS.replace("in p.right", "in p.left");
+        let reversed = overlap
+            .replace("out dst:u64, in v:u64", "in v:u64, out dst:u64")
+            .replace("out p.left, in p.left", "in p.left, out p.left");
+        for source in [overlap, reversed] {
+            let err = compile("core", &source).unwrap_err();
+            assert!(err.contains("E0301"), "{err}");
+        }
+        // Resolve the alias before lowering either side to its address ABI.
+        let wrap = dir.join("wrap");
+        for marker in ["out ", "inout ", ""] {
+            let source = format!(
+                "use self::init::{{fill as make}};\npub fn main()->u64 {{ let mut x:u64=uninit; make({marker}x); x }}"
+            );
+            write_probe(&wrap, &manifest("catalog-import"), &source);
+            std::fs::write(
+                wrap.join("src/init.ves"),
+                "pub fn fill(out dst:u64) { dst=42; }",
+            )
+            .unwrap();
+            let result = build_compiler_package_probe(&compiler, &dir);
+            if marker == "out " {
+                assert_eq!(
+                    support::run(&result.unwrap(), &support::Ctx::default()).unwrap(),
+                    42
+                );
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.contains("E1595"), "{err}");
+            }
+        }
     });
 }
 

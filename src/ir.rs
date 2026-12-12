@@ -1228,6 +1228,14 @@ impl Lower<'_> {
         }
         match &e.kind {
             ExprKind::Literal(l) => self.emit(Op::Constant(l.clone()), e, false),
+            ExprKind::Name(_)
+                if self
+                    .world
+                    .uninitialized
+                    .contains(&(e.span.start, e.span.end)) =>
+            {
+                self.emit(Op::Data(crate::check::OUT_STORAGE.into(), vec![]), e, false)
+            }
             ExprKind::Name(n) => {
                 if !self.names.contains_key(n) && self.world.constructor(n).is_some() {
                     self.emit(Op::Data(n.clone(), vec![]), e, false)

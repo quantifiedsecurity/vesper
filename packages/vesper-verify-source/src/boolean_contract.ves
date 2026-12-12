@@ -1209,9 +1209,10 @@ copy struct ExecutableBody {
     start: u64,
     end: u64
 }
-// Let the ordinary parser distinguish executable helpers from annotated
-// declarations. Keep original tokens for ghost-name resolution after all
-// declarations are known, including forward references.
+// The ordinary parser also accepts contract syntax. Keep marked
+// declarations on the verifier path so their obligations are checked and
+// their clauses masked before executable typing. Retain the tokens for
+// ghost-name resolution, including forward references.
 fn plain_function(
     inout p: Parser,
     in source: Slice[u8],
@@ -1249,6 +1250,7 @@ fn plain_function(
     let valid = match String::from_utf8(in source[bytes..p.last_end]) {
         Option::Some(text) =>
             depth == 0
+                && !has_contract(in text.as_bytes())
                 && (!require_unannotated || unannotated(in p.tokens, in source, start, p.pos))
                 && ordinary_module(in text.as_str()),
         Option::None => false,
@@ -1275,8 +1277,8 @@ fn unannotated(in tokens: Tokens, in source: Slice[u8], start: u64, end: u64) ->
             || token_spells(in tokens, i, in source, in ENSURES)
             || token_spells(in tokens, i, in source, in "try_ensures")
             || token_spells(in tokens, i, in source, in self::scoped_assertion::GHOST)
-            || token_spells(in tokens, i, in source, in "invariant")
-            || token_spells(in tokens, i, in source, in "decreases")
+            || token_spells(in tokens, i, in source, in self::word_loop::INVARIANT)
+            || token_spells(in tokens, i, in source, in self::word_loop::DECREASES)
             || self::word_contract::at_region_grade(in tokens, in source, i)
         {
             return false;
@@ -2618,10 +2620,18 @@ pub fn file_premises(
 
 // Return only executable code after checking every definition and contract.
 pub fn erase_checked(in source: Str, budget: u64) -> Option[String] {
+    let mut evidence = self::premise_core::premises(false);
+    erase_with_evidence(in source, budget, inout evidence)
+}
+
+fn erase_with_evidence(
+    in source: Str,
+    budget: u64,
+    inout evidence: self::premise_core::Premises
+) -> Option[String] {
     let mut r#out = ChunkSeq::new[u8]();
     let mut receipts = disabled();
     let mut capture = Capture::Disabled;
-    let mut evidence = self::premise_core::premises(false);
     if check_file(
         in source,
         in "",
@@ -2691,6 +2701,7 @@ pub fn ordinary_module(in source: Str) -> bool {
 
 pub fn has_contract(in bytes: Slice[u8]) -> bool {
     if find(in bytes, in self::scoped_assertion::GHOST.as_bytes()) == Option::None
+        && find(in bytes, in self::word_loop::INVARIANT.as_bytes()) == Option::None
         && find(in bytes, in "quotient".as_bytes()) == Option::None
         && find(in bytes, in self::type_invariant::TRAIT.as_bytes()) == Option::None
         && find(in bytes, in "logic".as_bytes()) == Option::None
@@ -2719,6 +2730,7 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
     let mut previous = tokens.kind.len();
     let mut earlier = tokens.kind.len();
     let mut marked = false;
+    let mut loop_header = false;
     for i in 0..tokens.kind.len() {
         let k = tokens.kind.try_get(i).unwrap_or(k_eof());
         if trivia_kind(k) {
@@ -2732,6 +2744,23 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
             return true;
         }
         if previous < tokens.kind.len() && k == k_lower() {
+            // A loop can carry the only obligations in a function. A
+            // binding or call named invariant can begin a condition.
+            if loop_header && token_spells(in tokens, i, in bytes, in self::word_loop::INVARIANT) {
+                let prior = tokens.kind.try_get(previous).unwrap_or(k_eof());
+                if (prior == k_lower()
+                    || prior == k_true()
+                    || prior == k_false()
+                    || prior == k_r_paren()
+                    || prior == @vesper/front::kinds::k_int()
+                    || prior == @vesper/front::kinds::k_suffixed_int()
+                    || prior == @vesper/front::kinds::k_r_bracket())
+                    && tokens.kind.try_get(earlier) != Option::Some(k_colon())
+                    && !token_spells(in tokens, previous, in bytes, in self::word_loop::LOOP_WORD)
+                {
+                    return true;
+                }
+            }
             let item_start = earlier == tokens.kind.len()
                 || tokens.kind.try_get(earlier) == Option::Some(k_r_brace())
                 || tokens.kind.try_get(earlier) == Option::Some(k_semi());
@@ -2756,6 +2785,11 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
                 break;
             }
         }
+        if k == k_l_brace() || k == k_r_brace() || k == k_semi() {
+            loop_header = false;
+        } else if token_spells(in tokens, i, in bytes, in self::word_loop::LOOP_WORD) {
+            loop_header = true;
+        }
         earlier = previous;
         previous = i;
     }
@@ -2763,6 +2797,17 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
 }
 
 pub fn prepare(in bytes: Slice[u8], budget: u64) -> Preparation {
+    let mut ignored = ChunkSeq::new[u8]();
+    prepare_output(in bytes, budget, false, inout ignored)
+}
+
+// Publish obligations only when every declaration of this input passed.
+pub fn prepare_output(
+    in bytes: Slice[u8],
+    budget: u64,
+    lean: bool,
+    inout proofs: ChunkSeq[u8]
+) -> Preparation {
     if !has_contract(in bytes) {
         return Preparation::OrdinarySource;
     }
@@ -2770,8 +2815,19 @@ pub fn prepare(in bytes: Slice[u8], budget: u64) -> Preparation {
         Option::Some(v) => v,
         Option::None => return Preparation::RejectedContract,
     };
-    match erase_checked(in source.as_str(), budget) {
-        Option::Some(v) => Preparation::CheckedExecutable(v),
+    let mut evidence = self::premise_core::premises(false);
+    evidence.lean_requested = lean;
+    match erase_with_evidence(in source.as_str(), budget, inout evidence) {
+        Option::Some(v) => {
+            if lean {
+                match self::lean_calc::checked_calculations(in bytes) {
+                    Option::Some(items) => proofs = items,
+                    Option::None => return Preparation::RejectedContract,
+                }
+                proofs.extend(in evidence.loop_proofs.as_slice());
+            }
+            Preparation::CheckedExecutable(v)
+        },
         Option::None => Preparation::RejectedContract,
     }
 }

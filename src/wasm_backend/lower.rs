@@ -3568,6 +3568,26 @@ impl<'l, 'a> Emit<'l, 'a> {
         }
     }
 
+    // Wasm stores nested records indirectly. Allocate the record spine,
+    // leaving each leaf to its initializer. An uninitialized scalar is a
+    // Wasm local without a defining instruction.
+    fn destination_storage(&mut self, ty: &Type) -> Result<u32, WasmError> {
+        let layout::Shape::Struct { fields, .. } = layout::shape(self.l.world, ty)? else {
+            return Ok(self.local());
+        };
+        let block = self.alloc(layout::SLOT_BYTES * fields.len() as u64);
+        for (i, (_, child)) in fields.iter().enumerate() {
+            if matches!(
+                layout::shape(self.l.world, child)?,
+                layout::Shape::Struct { .. }
+            ) {
+                let next = self.destination_storage(child)?;
+                self.store(block, layout::SLOT_BYTES * i as u64, next);
+            }
+        }
+        Ok(block)
+    }
+
     fn instruction(&mut self, inst: &crate::ir::Instruction) -> Result<(), WasmError> {
         let ty = self.subst(&inst.ty);
         match &inst.op {
@@ -3772,6 +3792,10 @@ impl<'l, 'a> Emit<'l, 'a> {
                     let v = self.value(*id)?;
                     self.store(block, layout::SLOT_BYTES * i as u64, v);
                 }
+                self.values.insert(inst.dest, block);
+            }
+            Op::Data(name, _) if name == crate::check::OUT_STORAGE => {
+                let block = self.destination_storage(&ty)?;
                 self.values.insert(inst.dest, block);
             }
             Op::Data(name, fields) => {

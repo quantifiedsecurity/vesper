@@ -1,4 +1,4 @@
-use self::hir_json::{module_json_words};
+use @vesper/ast::hir_json::{module_json_words};
 // @vesper/driver-front: the front of the compile commands' pass sequence
 // (#2922, split from @vesper/driver-passes, #2919). It reads the
 // arguments, opens the host session, loads the input, parses and checks
@@ -7,7 +7,7 @@ use self::hir_json::{module_json_words};
 // yet run in Vesper is a host function (host.ves): the hybrid's Rust
 // session answers it. @vesper/cli's Stage 2 build replaces that module
 // (`stage2-override`), so the Rust-free vesper links no hybrid symbols.
-use @vesper/verify-source::boolean_contract::{prepare, Preparation};
+use @vesper/verify-source::boolean_contract::{prepare_output, Preparation};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
     HostSession, dh_close, host_session_new, dh_assembled, dh_front_begin, dh_has_vsys, dh_help,
@@ -41,7 +41,7 @@ use self::load::{GraphRead, read_graph, read_script_graph};
 // The checked world's declarations from the Vesper collector (#2024).
 use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
-use self::front::{FrontParse, cst_text, cst_token_count, parse_front};
+use self::front::{FrontParse, cst_text, cst_token_count, expanded_source, parse_front};
 use self::interface::{interface_json};
 // `vesper emit --emit ir` in Vesper (#1894).
 use self::ir::{IrStatus, emit_ir_json};
@@ -259,6 +259,17 @@ pub fn load_input(
     inout source: ChunkSeq[u8],
     inout package: bool
 ) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut proofs = ChunkSeq::new[u8]();
+    load_with_proofs(inout s, in o, inout source, inout package, inout proofs)
+}
+
+fn load_with_proofs(
+    inout s: HostSession,
+    in o: Options,
+    inout source: ChunkSeq[u8],
+    inout package: bool,
+    inout proofs: ChunkSeq[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let input = value(in o, slot_input());
     package = is_package(in input.as_slice());
     let r = if package {
@@ -297,7 +308,10 @@ pub fn load_input(
             message.extend(in detail.as_slice());
             return error(in message.as_slice());
         }
-        match prepare(in source.as_slice(), DEFAULT_SEARCH_BUDGET) {
+        // Retain obligations from this exact input before erasure. Do
+        // not reopen the path during Lean emission.
+        let lean = o.command == cmd_emit() && is(in o, slot_format(), in "lean");
+        match prepare_output(in source.as_slice(), DEFAULT_SEARCH_BUDGET, lean, inout proofs) {
             Preparation::CheckedExecutable(text) => {
                 source.truncate(0);
                 source.extend(in text.as_bytes());
@@ -663,7 +677,8 @@ pub fn drive_front_colored(
     drive_front_measured(inout s, in o, diagnostic_dawn, inout stats)
 }
 
-pub copy struct FrontStats {
+pub struct FrontStats {
+    pub proofs: ChunkSeq[u8],
     enabled: bool,
     pub tokens: Option[u64],
     pub expanded_parse: bool,
@@ -671,7 +686,13 @@ pub copy struct FrontStats {
 }
 
 pub fn front_stats(enabled: bool) -> FrontStats {
-    FrontStats { enabled: enabled, tokens: Option::None, expanded_parse: false, checked: false }
+    FrontStats {
+        enabled: enabled,
+        tokens: Option::None,
+        expanded_parse: false,
+        checked: false,
+        proofs: ChunkSeq::new[u8]()
+    }
 }
 
 pub fn drive_front_measured(
@@ -683,7 +704,7 @@ pub fn drive_front_measured(
     let c = o.command;
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
-    let loaded = load_input(inout s, in o, inout source, inout package);
+    let loaded = load_with_proofs(inout s, in o, inout source, inout package, inout stats.proofs);
     if loaded != 0 {
         return FrontEnd::FrontDone(loaded);
     }
@@ -706,7 +727,7 @@ pub fn drive_front_measured(
         return FrontEnd::FrontDone(write_output(inout s, in o, in cst.text.as_slice()));
     }
     let mut r: i64 = 0;
-    let mut sugared = false;
+
     if front {
         let input = value(in o, slot_input());
         match parse_front(in source, in input.as_slice(), o.json, o.include_tests) {
@@ -730,7 +751,7 @@ pub fn drive_front_measured(
                 if is_failure(r) {
                     return FrontEnd::FrontDone(pass_failed(in s, r));
                 }
-                sugared = true;
+                source = expanded_source(in expansion);
                 if stats.enabled {
                     stats.tokens = Option::Some(cst_token_count(in words));
                     stats.expanded_parse = true;
@@ -755,7 +776,7 @@ pub fn drive_front_measured(
     // The session's module is the parse of `source` itself (without its
     // test blocks), so the Vesper collector can give its checked world's
     // declarations.
-    let held = front && !sugared && !o.include_tests;
+    let held = front && !o.include_tests;
     if is_failure(r) {
         return FrontEnd::FrontDone(pass_failed(in s, r));
     }

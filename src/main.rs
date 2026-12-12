@@ -15,7 +15,7 @@ mod script_signals;
 #[cfg(windows)]
 mod script_windows;
 mod sim_host;
-mod tool_commands;
+use vesper::tool_commands;
 mod tool_facts;
 mod tool_facts_bench;
 mod tool_facts_fuzz;

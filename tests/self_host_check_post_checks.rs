@@ -310,6 +310,48 @@ impl Tally {
 }
 
 #[test]
+fn initialized_out_destinations_match_rust() {
+    for source in [
+        "fn init(out x:u64) {x=2;} fn main() -> u64 {let mut x:u64=1; init(out x); x}",
+        "copy struct T {x:u64} fn init(out x:u64) {x=2;} fn main() -> u64 {let mut t=T{x:1}; init(out t.x); t.x}",
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "E1595");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
+fn uninit_resolves_lexical_bindings_before_storage() {
+    for source in [
+        "fn main() -> u64 { let uninit = 42u64; let x = uninit; x }",
+        "fn get(uninit:u64)->u64 {let mut x:u64=uninit;x} fn main()->u64 {get(42)}",
+        "fn main()->u64 {let (uninit,b)=(40u64,2u64);{let x=uninit;wrapping_add(x,b)}}",
+        "fn main()->u64 {match 42u64 {uninit=>{let x=uninit;x}}}",
+        "fn uninit()->u64 {42} fn main()->u64 {let x=uninit; x()}",
+        "fn get(uninit:u64)->u64 {uninit} fn main()->u64 {let mut z:u64=uninit;z=get(42);z}",
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
+fn complete_out_destinations_match_rust() {
+    for source in [
+        "copy struct T {x:u64,y:u64} fn init(out r:T) {r.x=1;r.y=2;} fn main() -> u64 {let mut t:T=uninit; init(out t); t.x}",
+        "copy struct T {x:u64,y:u64} copy struct U {t:T} fn init(out u:U,b:bool) {if b {u.t.x=1;} else {u.t.x=2;} u.t.y=3;}",
+        "fn init(out x:u64) {x=2;} fn forward(out y:u64) {init(out y);}",
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
 fn static_string_results_reach_post_checks() {
     let source = r#"
         fn literal() -> Str { "static" }

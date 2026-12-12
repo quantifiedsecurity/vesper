@@ -1,0 +1,63 @@
+// Only read-modify-write registers expose read_for_update. A status
+// register can offer read and write-one-to-clear without opting in.
+// Keep the address a stable local or field path.
+pub sugar modify_reg: stmt {
+    rule (
+        modify_reg inout $reg:ident $(.$path:ident)* {
+            $(.$field:ident = $value:expr),+
+        };
+    ) => {
+        {
+            let mut word = (inout $reg $(.$path)*).read_for_update();
+            $(word = word.$field($value);)+ (inout $reg $(.$path)*).write(word);
+        }
+    }
+}
+
+test {
+    copy struct Word {
+        bits: u64
+    }
+    struct Control {
+        current: Word,
+        reads: u64,
+        writes: u64
+    }
+    struct Device {
+        ctrl: Control
+    }
+
+    impl Word {
+        fn enable(self, mask: u64) -> Word {
+            Word { bits: self.bits | mask }
+        }
+
+        fn retain(self, mask: u64) -> Word {
+            Word { bits: self.bits & mask }
+        }
+    }
+
+    impl Control {
+        fn read_for_update(inout self) -> Word {
+            self.reads = wrapping_add(self.reads, 1);
+            self.current
+        }
+
+        fn write(inout self, word: Word) {
+            self.current = word;
+            self.writes = wrapping_add(self.writes, 1);
+        }
+    }
+
+    fn test_writes_once_in_order() -> bool {
+        let mut device = Device {
+            ctrl: Control { current: Word { bits: 8 }, reads: 0, writes: 0 }
+        };
+        let word: u64 = 3;
+        modify_reg inout device.ctrl {
+            .enable = word,
+            .retain = 14
+        };
+        device.ctrl.current.bits == 10 && device.ctrl.reads == 1 && device.ctrl.writes == 1
+    }
+}

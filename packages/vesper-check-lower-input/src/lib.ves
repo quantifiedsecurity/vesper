@@ -84,6 +84,11 @@ use @vesper/check-diagnostics::trace::{
     TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, merge_diags, trace_rows
 };
 use @vesper/check-diagnostics::generators::{ShellLowering, lowered_standalone};
+use @vesper/check-diagnostics::out_dest::{
+    DestinationFormals, Destinations, collect_destinations, destination_conflict,
+    destination_formals, destinations, destinations_with_formals, STORAGE_REQUIRED
+};
+use @vesper/check-diagnostics::gate_diagnostic::{GateReason, gate_code};
 use @vesper/check-effects::{check_effects_bytes};
 use @vesper/check-fip::{check_fip_bytes};
 use @vesper/check-loops-atomics::{check_atomics_bytes, check_atomics_split_bytes};
@@ -428,7 +433,11 @@ fn emit_ir_words_of(sink input: LowerInput) -> ChunkSeq[u64] {
 }
 
 // `lower_input_words`' answer, and whether the section met an element view.
+use @vesper/check-data::names::{OUT_INITIALIZE};
+const CHECKED_ASSIGN: u8 = 16;
+
 struct LowerInput {
+    initializers: ChunkSeq[u64],
     words: ChunkSeq[u64],
     element_views: bool,
     extras: bool,
@@ -443,6 +452,7 @@ struct LowerInput {
 fn declined(code: u64) -> LowerInput {
     LowerInput {
         words: status(code),
+        initializers: ChunkSeq::new[u64](),
         element_views: false,
         extras: false,
         calls: ChunkSeq::new[u64](),
@@ -492,7 +502,7 @@ fn closure_facts(inout ck: Ck) -> Facts {
 // A source's world as core typing leaves it: the collected sources, core
 // typing's checker with the world's span tables set, and the count of
 // bodies core typing checked.
-struct Typed {
+pub struct Typed {
     w: Collected,
     ck: Ck,
     checked: u64
@@ -730,8 +740,92 @@ fn text_extends(in text: Str, in source: Str) -> bool {
 
 // `typed` over the module `a` the caller lowered (a package graph's merged
 // module), `source` being the text its spans index.
-fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
+pub fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
     typed_of_kind(in source, in a, false, inout code)
+}
+
+pub fn package_destinations() -> DestinationFormals {
+    destination_formals()
+}
+
+pub fn record_package_destinations(in a: Ast, inout formals: DestinationFormals) {
+    collect_destinations(in a, inout formals);
+}
+
+// A read of an uninitialized field can itself be the conflicting loan.
+// Diagnose that pair at the later argument in either source order.
+fn conflicting_destination(in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
+    if let Option::Some(at) = destination_conflict(in a) {
+        detail.extend(in "E0301: argument overlaps an out destination at byte ".as_bytes());
+        push_decimal(inout detail, widen_u64(expr_at(in a, at).start));
+        return true;
+    }
+    false
+}
+
+// Package compilation can reach the backend without taking the single-file
+// diagnostics path. Validate and rewrite both ends of the exclusive call
+// before the backend copies parameter modes into its function tables.
+pub fn lower_package_destinations(
+    inout a: Ast,
+    in formals: DestinationFormals,
+    inout detail: ChunkSeq[u8]
+) -> bool {
+    let code = gate_code(GateReason::OutDestUnavailable);
+    match destinations_with_formals(in a, in formals) {
+        Destinations::OutAbsent => return true,
+        Destinations::OutChecked(lowered) => {
+            if conflicting_destination(in a, inout detail) {
+                return false;
+            }
+            a = lowered;
+            return true;
+        },
+        Destinations::OutOccupied(site) => {
+            detail.extend(in code.as_bytes());
+            detail.extend(in ": ".as_bytes());
+            detail.extend(in STORAGE_REQUIRED.as_bytes());
+            detail.extend(in " at byte ".as_bytes());
+            push_decimal(inout detail, widen_u64(expr_at(in a, site).start));
+        },
+        Destinations::OutAccess(place, duplicate) => {
+            if !duplicate && conflicting_destination(in a, inout detail) {
+                return false;
+            }
+            let e = expr_at(in a, place);
+            detail.extend(in code.as_bytes());
+            if duplicate {
+                detail.extend(in ": out destination is already initialized at byte ".as_bytes());
+            } else {
+                detail.extend(in ": out destination is write-only at byte ".as_bytes());
+            }
+            push_decimal(inout detail, widen_u64(e.start));
+        },
+        Destinations::OutUnwind(_, site) => {
+            let e = expr_at(in a, site);
+            detail.extend(
+                in "E0402: unwinding would discard a linear out field at byte ".as_bytes()
+            );
+            push_decimal(inout detail, widen_u64(e.start));
+        },
+        Destinations::OutShadow(_, start, _) => {
+            detail.extend(in code.as_bytes());
+            detail.extend(in ": cannot shadow out destination at byte ".as_bytes());
+            push_decimal(inout detail, widen_u64(start));
+        },
+        Destinations::OutIncomplete(_, start, _) => {
+            detail.extend(in code.as_bytes());
+            detail.extend(
+                in ": out destination is not fully initialized at return at byte ".as_bytes()
+            );
+            push_decimal(inout detail, widen_u64(start));
+        },
+        Destinations::OutUnsupported => {
+            detail.extend(in code.as_bytes());
+            detail.extend(in ": unsupported out destination or call".as_bytes());
+        },
+    }
+    false
 }
 
 // `typed_of` for a module that is lowered: Rust lowers the module its
@@ -739,6 +833,15 @@ fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
 // typed world is that module's. Where the rewrite is not taken the world
 // keeps its updates and `lowered_world` declines it.
 fn typed_lowering_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
+    match destinations(in a) {
+        Destinations::OutChecked(lowered) =>
+            return typed_lowering_of(in source, in lowered, inout code),
+        Destinations::OutAbsent => {},
+        _ => {
+            code = DECLINED_WORLD;
+            return Option::None;
+        },
+    }
     let t = typed_of(in source, in a, inout code)?;
     if t.ck.struct_updates.len() == 0 {
         return Option::Some(t);
@@ -904,7 +1007,17 @@ fn lower_typed(inout t: Typed) -> LowerInput {
     put_types(inout r#out, in t.ck.ctx.types);
     put_world(in t.ck.ctx.world, inout r#out);
     r#out.extend(in section.words.as_slice());
+    // Like call substitutions, initializer proofs refer to the checked
+    // occurrence and survive symbol renumbering during lowering.
+    let mut initializers = ChunkSeq::new[u64]();
+    for ex in t.ck.exs {
+        if ex.kind == CHECKED_ASSIGN && ex.b == OUT_INITIALIZE {
+            initializers.push(ex.start);
+            initializers.push(ex.end);
+        }
+    }
     LowerInput {
+        initializers,
         words: r#out,
         element_views: section.element_views,
         extras: section.extras,
@@ -1348,7 +1461,8 @@ fn check_lowered(
         world_fns,
         check_local_returns,
         in lowering.calls,
-        in lowering.views
+        in lowering.views,
+        in lowering.initializers
     );
     if check_status != PRODUCED {
         if with_program {
@@ -2008,8 +2122,20 @@ pub fn checked_all(in source: Str) -> CheckedFields {
 // `checked_all` over the module `a` the caller lowered (a package graph's
 // merged module), `source` being the text its spans index.
 pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
+    let mut markers = ChunkSeq::new[u64]();
+    let fields = checked_before_markers(in source, in a, inout markers);
+    with_marker_rows(sink fields, in markers)
+}
+
+// A sugar may not strengthen a captured place's mode. Diagnose this
+// before suggesting that the caller annotate a generated argument.
+pub fn checked_before_markers(
+    in source: Str,
+    in a: Ast,
+    inout markers: ChunkSeq[u64]
+) -> CheckedFields {
     let (deferred, found) = checked_markers_deferred_of(in source, in a);
-    let markers = if found.len() != 0 && has_generator(in a) {
+    markers = if found.len() != 0 && has_generator(in a) {
         ChunkSeq::new[u64]()
     } else {
         found
@@ -2021,8 +2147,7 @@ pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
-    let more = with_member_rows(in a, sink fields);
-    with_marker_rows(sink more, in markers)
+    with_member_rows(in a, sink fields)
 }
 
 // The post-checks over the module a clean front end typed. A row of a module
@@ -2177,6 +2302,27 @@ pub fn lowered_with_calls(
     inout calls: ChunkSeq[u64]
 ) -> Option[L] {
     let mut t = typed_lowering_of(in source, in a, inout code)?;
+    finish_with_calls(inout t, inout code, inout calls)
+}
+
+// Authority preflight already checked the original AST. Reuse those
+// substitutions and source spans unless lowering rewrites the module.
+pub fn lower_preflight(
+    in source: Str,
+    in a: Ast,
+    inout t: Typed,
+    inout code: u64,
+    inout calls: ChunkSeq[u64]
+) -> Option[L] {
+    if t.ck.struct_updates.len() == 0 {
+        if let Destinations::OutAbsent = destinations(in a) {
+            return finish_with_calls(inout t, inout code, inout calls);
+        }
+    }
+    lowered_with_calls(in source, in a, inout code, inout calls)
+}
+
+fn finish_with_calls(inout t: Typed, inout code: u64, inout calls: ChunkSeq[u64]) -> Option[L] {
     let l = lowered_world(inout t, false, false, inout code)?;
     let section = calls_words(in t.ck.calls, in t.ck.call_vars);
     calls.extend(in section.as_slice());

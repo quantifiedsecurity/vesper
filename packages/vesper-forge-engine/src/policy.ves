@@ -1,0 +1,557 @@
+// Policy obligations of local sugars after quotation expansion. Sites
+// are checked in the expanded module. Report the two original locations
+// even when the violating operation came from another expansion.
+use @vesper/ast::{
+    Ast, EffectNode, EffectsNode, TYPE_NAMED, TYPE_TUPLE, list_at, list_len, none, type_at
+};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-collect::{name_text};
+use @vesper/check-diagnostics::{
+    MARKER_ARG_END, MARKER_ARG_START, MARKER_INOUT, MARKER_PASS, MARKER_WIDTH
+};
+use @vesper/check-data::types::{TyMode, TyPass, TyKind, Types, Vars};
+use @vesper/check-data::names::{Names};
+use @vesper/check-lower-input::ircheck::{call_vars};
+use @vesper/ast::{GenericNode};
+use @vesper/check-data::world::{bounds_new, mode_of};
+use @vesper/check-lower-input::{checked_before_markers, lowered_with_calls};
+use @vesper/check-lower-input::markers::{marker_fields};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/place-ir::{Op};
+use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
+use self::scope::{bytes_equal};
+use @vesper-std/arena::{idx_from_raw};
+use self::authority::{NAME_OVERFLOW, NAME_RUNTIME, READ_PASS};
+use self::classify::{MAX_DEPTH};
+use self::report::{SUGAR_CODE_USE, SUGAR_CODE_DEFINITION, WORD_BYTES};
+use self::expand::{NONE};
+
+const FLOOR_IN: u64 = 1;
+const FLOOR_INOUT: u64 = 2;
+const FLOOR_OUT: u64 = 3;
+const FLOOR_SINK: u64 = 4;
+const FAIL_NAME: Str = "Fail";
+const ROOT_LEVEL: u64 = 0;
+
+pub struct PolicyErrors {
+    pub count: u64,
+    pub fields: ChunkSeq[u8]
+}
+
+fn word(inout bytes: ChunkSeq[u8], v: u64) {
+    let at = bytes.len();
+    bytes.resize(wrapping_add(at, WORD_BYTES), 0);
+    bytes.try_write_u64_le(at, v);
+}
+
+fn write_text(inout bytes: ChunkSeq[u8], in value: Slice[u8]) {
+    word(inout bytes, value.len());
+    bytes.extend(in value);
+}
+
+fn error(
+    inout issues: PolicyErrors,
+    in region: ForgeRegion,
+    in code: Str,
+    in message: Slice[u8],
+    in related: Str
+) {
+    issues.count = wrapping_add(issues.count, 1);
+    write_text(inout issues.fields, in code.as_bytes());
+    write_text(inout issues.fields, in message);
+    word(inout issues.fields, region.call.start);
+    word(inout issues.fields, region.call.end);
+    word(inout issues.fields, 1);
+    word(inout issues.fields, region.rule.start);
+    word(inout issues.fields, region.rule.end);
+    write_text(inout issues.fields, in related.as_bytes());
+    word(inout issues.fields, 0);
+}
+
+fn emitted(in region: ForgeRegion) -> Ast {
+    let mut src = ChunkSeq::new[u8]();
+    src.extend(in "fn row() ".as_bytes());
+    src.extend(in region.emits.as_slice());
+    src.extend(in " {}".as_bytes());
+    let text = match String::from_utf8(in src.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new()
+    };
+    lower_source(in text.as_str()).ast
+}
+
+fn same_type(in a: Ast, i: u32, in b: Ast, j: u32, depth: u64) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let x = type_at(in a, i);
+    let y = type_at(in b, j);
+    if x.kind != y.kind {
+        return false;
+    }
+    if x.kind == TYPE_NAMED {
+        if !bytes_equal(in name_text(in a, x.a).as_bytes(), in name_text(in b, y.a).as_bytes()) {
+            return false;
+        }
+        return same_args(in a, x.b, in b, y.b, wrapping_add(depth, 1));
+    }
+    x.kind == TYPE_TUPLE && same_args(in a, x.a, in b, y.a, wrapping_add(depth, 1))
+}
+
+fn same_args(in a: Ast, xs: u32, in b: Ast, ys: u32, depth: u64) -> bool {
+    let n = list_len(in a, xs);
+    if n != list_len(in b, ys) {
+        return false;
+    }
+    for i in 0..n {
+        if !same_type(in a, list_at(in a, xs, i), in b, list_at(in b, ys, i), depth) {
+            return false;
+        }
+    }
+    true
+}
+
+fn permits(
+    in allowed: Ast,
+    in name: Slice[u8],
+    in actual: Ast,
+    label: u32,
+    args: u32,
+    in implicit: Str
+) -> bool {
+    for k in 0..allowed.effect_nodes.len() {
+        if let Option::Some(e) = allowed.effect_nodes.at(k) {
+            if !bytes_equal(in name_text(in allowed, e.name).as_bytes(), in name) {
+                continue;
+            }
+            if e.label != none()
+                && (label == none()
+                    || !bytes_equal(
+                        in name_text(in allowed, e.label).as_bytes(),
+                        in name_text(in actual, label).as_bytes()
+                    ))
+            {
+                continue;
+            }
+            let arity = list_len(in allowed, e.args);
+            if arity == 0 {
+                return true;
+            }
+            if implicit.len() != 0 {
+                if arity == 1 {
+                    let ty = type_at(in allowed, list_at(in allowed, e.args, 0));
+                    if ty.kind == TYPE_NAMED
+                        && bytes_equal(
+                            in name_text(in allowed, ty.a).as_bytes(),
+                            in implicit.as_bytes()
+                        )
+                    {
+                        return true;
+                    }
+                }
+            } else if args != none() && same_args(in allowed, e.args, in actual, args, ROOT_LEVEL) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn require_effect(
+    inout issues: PolicyErrors,
+    in region: ForgeRegion,
+    in allowed: Ast,
+    in name: Slice[u8],
+    in actual: Ast,
+    label: u32,
+    args: u32,
+    in implicit: Str
+) {
+    if permits(in allowed, in name, in actual, label, args, in implicit) {
+        return;
+    }
+    let mut msg = ChunkSeq::new[u8]();
+    msg.extend(in "sugar rule introduces effect '".as_bytes());
+    msg.extend(in name);
+    msg.extend(in "' outside its declared emits row".as_bytes());
+    error(
+        inout issues,
+        in region,
+        in SUGAR_CODE_DEFINITION,
+        in msg.as_slice(),
+        in "effect introduced by this rule"
+    );
+}
+
+// Effect arguments on an operation are usually inferred. Compare the
+// actual substitution from the checked call site to the emitted row,
+// including the full structure of tuple and nested named arguments.
+fn argument_matches(
+    in row: Ast,
+    node: u32,
+    in types: Types,
+    in names: Names,
+    ty: u32,
+    depth: u64
+) -> bool {
+    if ty == none() || depth > MAX_DEPTH {
+        return false;
+    }
+    let expected = type_at(in row, node);
+    let mut children = none();
+    if expected.kind == TYPE_NAMED && types.kind(ty) == TyKind::Named {
+        let name = name_text(in row, expected.a);
+        if names.lookup(in name.as_bytes()) != types.name(ty) {
+            return false;
+        }
+        children = expected.b;
+    } else if expected.kind == TYPE_TUPLE && types.kind(ty) == TyKind::Tuple {
+        children = expected.a;
+    } else {
+        return false;
+    }
+    if types.arity(ty) != list_len(in row, children) {
+        return false;
+    }
+    for i in 0..types.arity(ty) {
+        if !argument_matches(
+            in row,
+            list_at(in row, children, i),
+            in types,
+            in names,
+            types.arg(ty, i),
+            wrapping_add(depth, 1)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn permits_instance(
+    in row: Ast,
+    in owner: Slice[u8],
+    in a: Ast,
+    params: u32,
+    in types: Types,
+    in names: Names,
+    in vars: Vars
+) -> bool {
+    let arity = list_len(in a, params);
+    for i in 0..row.effect_nodes.len() {
+        if let Option::Some(e) = row.effect_nodes.at(i) {
+            if e.label != none()
+                || !bytes_equal(in name_text(in row, e.name).as_bytes(), in owner)
+                || list_len(in row, e.args) != arity
+            {
+                continue;
+            }
+            let mut valid = true;
+            for j in 0..arity {
+                let id = list_at(in a, params, j);
+                let param = match a.generics.get(idx_from_raw[GenericNode](id)) {
+                    Option::Some(g) => g,
+                    Option::None => return false,
+                };
+                let symbol = names.lookup(in name_text(in a, param.name).as_bytes());
+                if !argument_matches(
+                    in row,
+                    list_at(in row, e.args, j),
+                    in types,
+                    in names,
+                    vars.get(symbol),
+                    ROOT_LEVEL
+                ) {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn call_effects(
+    inout issues: PolicyErrors,
+    in region: ForgeRegion,
+    in allowed: Ast,
+    in a: Ast,
+    in callee: Slice[u8],
+    in types: Types,
+    in names: Names,
+    in vars: Vars
+) {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if !bytes_equal(in name_text(in a, f.name).as_bytes(), in callee) {
+                continue;
+            }
+            if let Option::Some(row) = a.effects.get(idx_from_raw[EffectsNode](f.effects)) {
+                for j in 0..list_len(in a, row.instances) {
+                    let id = list_at(in a, row.instances, j);
+                    if let Option::Some(e) = a.effect_nodes.get(idx_from_raw[EffectNode](id)) {
+                        let name = name_text(in a, e.name);
+                        require_effect(
+                            inout issues,
+                            in region,
+                            in allowed,
+                            in name.as_bytes(),
+                            in a,
+                            e.label,
+                            e.args,
+                            in ""
+                        );
+                    }
+                }
+            }
+            return;
+        }
+    }
+    // Only registered effect operations have a qualified effect owner.
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(decl) = a.effect_decls.at(i) {
+            let name = name_text(in a, decl.name);
+            let n = name.as_bytes().len();
+            let end = wrapping_add(n, "::".len());
+            if end < callee.len()
+                && bytes_equal(in callee[0..n], in name.as_bytes())
+                && bytes_equal(in callee[n..end], in "::".as_bytes())
+            {
+                if list_len(in a, decl.generics) != 0
+                    && permits_instance(
+                        in allowed,
+                        in name.as_bytes(),
+                        in a,
+                        decl.generics,
+                        in types,
+                        in names,
+                        in vars
+                    )
+                {
+                    return;
+                }
+                require_effect(
+                    inout issues,
+                    in region,
+                    in allowed,
+                    in name.as_bytes(),
+                    in a,
+                    none(),
+                    none(),
+                    in ""
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn contains(span: ForgeRange, start: u64, end: u64) -> bool {
+    span.start <= start && end <= span.end
+}
+
+fn introduced(in region: ForgeRegion, start: u64, end: u64) -> bool {
+    if !contains(region.span, start, end) {
+        return false;
+    }
+    for hole in region.holes {
+        if contains(hole, start, end) {
+            return false;
+        }
+    }
+    true
+}
+
+fn floor_name(pass: u64) -> Str {
+    if pass == FLOOR_IN {
+        "In"
+    } else if pass == FLOOR_INOUT {
+        "Inout"
+    } else if pass == FLOOR_OUT {
+        "Out"
+    } else {
+        "Sink"
+    }
+}
+
+fn check_read(inout issues: PolicyErrors, in region: ForgeRegion, start: u64, end: u64, pass: u64) {
+    for place in region.places {
+        if place.start != start || end < place.end {
+            continue;
+        }
+        let floor = place.pass;
+        if floor == pass
+            || floor == FLOOR_INOUT && pass == FLOOR_IN
+            || floor == FLOOR_SINK && (pass == FLOOR_IN || pass == FLOOR_INOUT)
+        {
+            return;
+        }
+        let mut msg = ChunkSeq::new[u8]();
+        msg.extend(in "sugar rule requests ".as_bytes());
+        msg.extend(in floor_name(pass).as_bytes());
+        msg.extend(in " access to a caller place passed as ".as_bytes());
+        msg.extend(in floor_name(floor).as_bytes());
+        error(
+            inout issues,
+            in region,
+            in SUGAR_CODE_USE,
+            in msg.as_slice(),
+            in "access introduced by this rule"
+        );
+        return;
+    }
+}
+
+// Policy errors name the original invocation and rule. Other errors
+// still need the expansion source map.
+pub fn checked_regions(
+    in text: Str,
+    in a: Ast,
+    in regions: ChunkSeq[ForgeRegion],
+    inout original: bool
+) -> CheckedFields {
+    let mut markers = ChunkSeq::new[u64]();
+    match checked_before_markers(in text, in a, inout markers) {
+        CheckedFields::Fields(count, fields) => {
+            if count == 0 && regions.len() != 0 {
+                match check_policy(in text, in a, in regions, in markers) {
+                    Option::Some(errors) => {
+                        if errors.count != 0 {
+                            original = true;
+                            return CheckedFields::Fields(errors.count, errors.fields);
+                        }
+                    },
+                    Option::None => {
+                        let mut why = ChunkSeq::new[u8]();
+                        why.extend(in "could not lower sugar policy obligations".as_bytes());
+                        return CheckedFields::Declined(why);
+                    },
+                }
+            }
+            if count == 0 && markers.len() != 0 {
+                let (missing, bytes) = marker_fields(in markers);
+                CheckedFields::Fields(missing, bytes)
+            } else {
+                CheckedFields::Fields(count, fields)
+            }
+        },
+        CheckedFields::Declined(why) => CheckedFields::Declined(why),
+    }
+}
+
+fn check_policy(
+    in text: Str,
+    in ast: Ast,
+    in regions: ChunkSeq[ForgeRegion],
+    in markers: ChunkSeq[u64]
+) -> Option[PolicyErrors] {
+    let mut issues = PolicyErrors { count: 0, fields: ChunkSeq::new[u8]() };
+    word(inout issues.fields, 0);
+    let mut code = 0u64;
+    let mut calls = ChunkSeq::new[u64]();
+    let mut l = lowered_with_calls(in text, in ast, inout code, inout calls)?;
+    let bounds = bounds_new();
+    for region in regions {
+        if region.span.start == NONE {
+            continue;
+        }
+        for j in 0..markers.len() / MARKER_WIDTH {
+            let at = wrapping_mul(j, MARKER_WIDTH);
+            let start = markers.try_get(wrapping_add(at, MARKER_ARG_START)).unwrap_or(NONE);
+            let end = markers.try_get(wrapping_add(at, MARKER_ARG_END)).unwrap_or(NONE);
+            if contains(region.span, start, end) {
+                let mode = markers.try_get(wrapping_add(at, MARKER_PASS)).unwrap_or(NONE);
+                let pass = if mode == MARKER_INOUT {
+                    FLOOR_INOUT
+                } else {
+                    FLOOR_SINK
+                };
+                check_read(inout issues, in region, start, end, pass);
+            }
+        }
+        let allowed = emitted(in region);
+        for i in 0..l.program.insts.len() {
+            let inst = l.program.inst(i);
+            if !contains(region.span, inst.s0, inst.s1) {
+                continue;
+            }
+            if inst.op == Op::Read {
+                let access = wrapping_u8(l.program.op(wrapping_add(inst.a, READ_PASS)));
+                let pass = if access == TyPass::Inout {
+                    FLOOR_INOUT
+                } else if access == TyPass::Sink
+                    && mode_of(
+                        inout l.ctx.types,
+                        in l.ctx.names,
+                        in l.ctx.world,
+                        inst.ty,
+                        in bounds
+                    )
+                        != TyMode::Copy
+                {
+                    FLOOR_SINK
+                } else {
+                    FLOOR_IN
+                };
+                let mut marked = false;
+                for j in 0..markers.len() / MARKER_WIDTH {
+                    let offset = wrapping_add(wrapping_mul(j, MARKER_WIDTH), MARKER_ARG_START);
+                    if markers.try_get(offset) == Option::Some(inst.s0) {
+                        marked = true;
+                        break;
+                    }
+                }
+                if !marked {
+                    check_read(inout issues, in region, inst.s0, inst.s1, pass);
+                }
+            }
+            if !introduced(in region, inst.s0, inst.s1) {
+                continue;
+            }
+            if inst.op == Op::Call {
+                let mut name = ChunkSeq::new[u8]();
+                l.ctx.names.write(wrapping_u32(l.program.op(inst.a)), inout name);
+                let vars = call_vars(in calls, inst.s0, inst.s1);
+                call_effects(
+                    inout issues,
+                    in region,
+                    in allowed,
+                    in ast,
+                    in name.as_slice(),
+                    in l.ctx.types,
+                    in l.ctx.names,
+                    in vars
+                );
+            }
+            if l.ctx.world.may_overflow(inst.s0, inst.s1) {
+                require_effect(
+                    inout issues,
+                    in region,
+                    in allowed,
+                    in FAIL_NAME.as_bytes(),
+                    in ast,
+                    none(),
+                    none(),
+                    in NAME_OVERFLOW
+                );
+            }
+            if l.ctx.world.is_partial(inst.s0, inst.s1) {
+                require_effect(
+                    inout issues,
+                    in region,
+                    in allowed,
+                    in FAIL_NAME.as_bytes(),
+                    in ast,
+                    none(),
+                    none(),
+                    in NAME_RUNTIME
+                );
+            }
+        }
+    }
+    issues.fields.try_write_u64_le(0, issues.count);
+    Option::Some(issues)
+}

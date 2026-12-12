@@ -44,6 +44,7 @@ struct Flow<'a, 'b> {
     nodes: Vec<Node>,
     usages: Vec<Vec<(usize, usize)>>,
     writes: BTreeSet<usize>,
+    out_fields: BTreeMap<usize, String>,
     literals: BTreeMap<(usize, usize), String>,
     declarations: Vec<(usize, Option<usize>, usize, String, bool)>,
     tokens: Vec<Token>,
@@ -350,6 +351,22 @@ impl Flow<'_, '_> {
                     && self.slot(base.span.start).is_some_and(|k| {
                         self.sk.holes[self.sk.slots[k].id].cap.pass.as_deref() == Some("out")
                     });
+                if init_out
+                    && let ExprKind::Field(root, field) = &a.kind
+                    && matches!(root.kind, ExprKind::Name(_))
+                    && let Some(slot) = self.slot(root.span.start)
+                {
+                    // A repeated identifier capture uses a different marker
+                    // for each iteration. Compare the actual field names.
+                    let key = field
+                        .strip_prefix(self.sk.mark)
+                        .and_then(|i| i.parse::<usize>().ok())
+                        .and_then(|i| self.sk.holes.get(i))
+                        .filter(|h| h.cap.sort == "ident")
+                        .map_or(field.as_str(), |h| h.value.text.as_str());
+                    let key = key.strip_prefix("r#").unwrap_or(key);
+                    self.out_fields.insert(slot, key.to_owned());
+                }
                 self.place(
                     a,
                     if init_out {
@@ -540,6 +557,20 @@ impl Flow<'_, '_> {
             return Ok(());
         }
         if self.sk.holes[id].cap.sort == "place" {
+            // Each direct field of an out slot is a separate destination.
+            // A caller index could replay an address computation. Whole
+            // writes, reads and loop back-edges cannot use this split.
+            let mut fields = BTreeSet::new();
+            if !repeatable
+                && !self.sk.holes[id].value.text.contains('[')
+                && uses.iter().all(|(slot, _)| {
+                    self.out_fields
+                        .get(slot)
+                        .is_some_and(|field| fields.insert(field))
+                })
+            {
+                return Ok(());
+            }
             return Err(
                 "a modifying sugar place is used more than once on a control-flow path".into(),
             );
@@ -607,6 +638,7 @@ pub(super) fn render(mut sk: Skeleton<'_>) -> Result<Rendered, String> {
         nodes: vec![],
         usages: vec![vec![]; sk.holes.len()],
         writes: BTreeSet::new(),
+        out_fields: BTreeMap::new(),
         literals: BTreeMap::new(),
         declarations: vec![],
         fresh: 0,

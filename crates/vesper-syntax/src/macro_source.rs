@@ -5,9 +5,7 @@ use crate::{
 };
 use std::{fmt, mem::size_of, sync::Arc};
 mod mixed;
-mod port;
 pub(crate) use mixed::validate_surface;
-pub use port::{MacroSourceRows, install_macro_source_rows};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_source_bytes: usize,
@@ -952,9 +950,6 @@ impl<'a> SourceParser<'a> {
 /// Parse actual original bytes. No macro expansion, checker, World, I/O or CST
 /// claim is made; complete support AST items retain their original absolute spans.
 pub fn parse(source: &str, limits: Limits) -> Result<MacroSource, Error> {
-    if let Some(result) = port::parse(source, limits) {
-        return result;
-    }
     limits.preflight(source)?;
     let mut budget = Budget {
         work: 0,

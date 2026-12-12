@@ -4,24 +4,23 @@
 // the body of its function, resolves the body with the hygiene rules,
 // renames the binders, renders the body as src/forge_frontend/lower.rs does
 // and lays the bodies back into the file as `render` does, with the source
-// map. Whatever the port does not model (a token outside the Forge
-// expression grammar, a name it cannot resolve, a call it cannot prove
-// authority-free) is reported as `ok: false` and the caller declines.
+// map. Unresolved names and unsupported syntax stop expansion. Authority
+// is checked separately, on the checked program's lowered calls.
+use @vesper/ast::{Ast, none};
+use self::classify::{declared_effects, Effects, empty_effects, source_effects};
+use @vesper/ast::lower::{lower_source};
+use @vesper/sugar::driver::{original_span_words};
 use self::expand::{
     F_CLOSE_PAREN, F_IDENT, F_NONE, F_OPEN_PAREN, F_SLOT, Frag, N_BLOCK, NONE, Rows, SYNTHETIC,
     Toks, class_of, field, frag_new, frag_push, is_dollar, parse_all, rows_of, sig_range, toks_of,
-    tree_new, SigRange
+    tree_new
 };
 use self::scope::{
-    D_FUNCTION, PACKAGE_BUILTIN, PACKAGE_SOURCE, Defs, OP_WORDS, Out, Walk, binder_ok, builtin_defs,
-    bytes_equal, bytes_less, def_add, def_find, def_name, defs_new, emit_node, fresh_numbers,
-    local_name, out_new, path_key, reserved_name, walk_new, walk_node
+    D_FUNCTION, PACKAGE_SOURCE, def_name, Defs, OP_WORDS, Out, Walk, binder_ok, builtin_defs,
+    bytes_equal, bytes_less, def_add, def_find, defs_new, emit_node, fresh_numbers, local_name,
+    out_new, path_key, reserved_name, walk_new, walk_node
 };
-use @vesper/front::kinds::{
-    k_colon_colon, k_comma, k_eq, k_l_brace, k_l_paren, k_let, k_lower, k_r_brace, k_r_paren, k_fn,
-    k_semi, k_int, k_string, k_upper, k_r_bracket, k_float, k_character, k_plus, k_minus, k_star,
-    k_slash, k_percent
-};
+use @vesper/front::kinds::{k_block_comment, k_comment, k_lower, k_fn, k_l_paren, k_r_paren};
 
 // The edits of `render`: what a span of the source is replaced with.
 const EDIT_DEFINITION: u64 = 0;
@@ -32,8 +31,8 @@ const EDIT_BODY: u64 = 2;
 pub const MAP_SOURCE: u64 = 0;
 pub const MAP_GENERATED: u64 = 1;
 
-// The largest expanded text the port answers for.
-const MAX_EXPANDED_BYTES: u64 = 65536;
+// SourceCompilerLimits::default().max_expanded_bytes
+const MAX_EXPANDED_BYTES: u64 = 262144;
 
 // Row layouts of the parse (`Mp` in source_macro.ves).
 const DEF_NAME: u64 = 0;
@@ -53,10 +52,10 @@ const FUN_WORDS: u64 = 8;
 const NAME_WORDS: u64 = 2;
 const INV_DEF: u64 = 0;
 const INV_NAME: u64 = 2;
-const INV_SPAN: u64 = 4;
+pub const INV_SPAN: u64 = 4;
 const INV_FIRST_ARG: u64 = 6;
 const INV_ARG_COUNT: u64 = 7;
-const INV_WORDS: u64 = 8;
+pub const INV_WORDS: u64 = 8;
 const ARG_WORDS: u64 = 2;
 
 // The expanded file: its text, the source map, and what each generated
@@ -77,10 +76,6 @@ pub struct Expanded {
     // macro each map segment names).
     pub inv_name_s: ChunkSeq[u64],
     pub inv_name_e: ChunkSeq[u64],
-    // What the authority graph and the audits need. `graph_ok` holds when
-    // every function body of the file is in the grammar and resolved; the
-    // rest is meaningful only then.
-    pub graph_ok: bool,
     // Each function's name range and its definition number among the
     // source's definitions (functions and macros in name order).
     pub fn_name_s: ChunkSeq[u64],
@@ -94,6 +89,10 @@ pub struct Expanded {
     pub fn_calls_first: ChunkSeq[u64],
     pub fn_calls_count: ChunkSeq[u64],
     pub calls: ChunkSeq[u64],
+    // Direct effect requirements per function and the transitive mask of each audited operation.
+    pub direct: self::authority::EffectSets,
+    pub effects: Effects,
+    pub requirements: self::authority::EffectSets,
     // The operations of the bodies with invocations, in order: the function,
     // the token, the definition (package and item) and the expansions that
     // wrote it (`op_exp_count` of them from `op_exp_first`).
@@ -124,20 +123,23 @@ pub struct Expanded {
     pub viol_path_count: ChunkSeq[u64],
     pub viol_path: ChunkSeq[u64],
     // `migrate`: the source with every macro as a call-sugar declaration
-    // (`mig_ok` only when the port reproduces it), and the number of
-    // invocations whose sugar would introduce an effect (each one is an
-    // E0144 of the check of the migrated source).
+    // (`mig_ok` only when the port reproduces it), and the effect name
+    // for each invocation that would introduce one (E0144).
+    pub move_start: ChunkSeq[u64],
+    pub move_end: ChunkSeq[u64],
     pub mig_ok: bool,
     pub migrated: ChunkSeq[u8],
-    pub mig_diags: u64
+    pub mig_diags: ChunkSeq[u32]
 }
-
-pub const REQ_OVERFLOW: u64 = 1;
-pub const REQ_RUNTIME: u64 = 2;
 
 pub const ERR_NONE: u64 = 0;
 pub const ERR_CATEGORY: u64 = 1;
 pub const ERR_UNBOUND: u64 = 2;
+pub const ERR_OUTPUT_LIMIT: u64 = 3;
+pub const ERR_METADATA: u64 = 4;
+const TOKEN_METADATA: u64 = 32;
+const QUOTE_ITEM_METADATA: u64 = 256;
+const QUOTE_TOKEN_VECTORS: u64 = 2;
 
 // The map of a run that expanded nothing: empty, which reads as identity.
 pub fn identity_map() -> Expanded {
@@ -156,7 +158,6 @@ fn failed() -> Expanded {
         m_inv: ChunkSeq::new[u64](),
         inv_name_s: ChunkSeq::new[u64](),
         inv_name_e: ChunkSeq::new[u64](),
-        graph_ok: false,
         fn_name_s: ChunkSeq::new[u64](),
         fn_name_e: ChunkSeq::new[u64](),
         fn_item: ChunkSeq::new[u64](),
@@ -166,6 +167,9 @@ fn failed() -> Expanded {
         fn_calls_first: ChunkSeq::new[u64](),
         fn_calls_count: ChunkSeq::new[u64](),
         calls: ChunkSeq::new[u64](),
+        direct: self::authority::empty_sets(),
+        effects: empty_effects(),
+        requirements: self::authority::empty_sets(),
         op_fn: ChunkSeq::new[u64](),
         op_token: ChunkSeq::new[u64](),
         op_pkg: ChunkSeq::new[u64](),
@@ -185,9 +189,11 @@ fn failed() -> Expanded {
         viol_path_first: ChunkSeq::new[u64](),
         viol_path_count: ChunkSeq::new[u64](),
         viol_path: ChunkSeq::new[u64](),
+        move_start: ChunkSeq::new[u64](),
+        move_end: ChunkSeq::new[u64](),
         mig_ok: false,
         migrated: ChunkSeq::new[u8](),
-        mig_diags: 0
+        mig_diags: ChunkSeq::new[u32]()
     }
 }
 
@@ -210,16 +216,16 @@ fn same_text(in src: Slice[u8], as_: u64, ae: u64, bs: u64, be: u64) -> bool {
 }
 
 // Appends the token `token` of the source to the fragment as written there.
-fn push_source_token(inout f: Frag, in t: Toks, in src: Slice[u8], token: u64) {
+fn push_source_token(inout f: Frag, in t: Toks, token: u64) {
     let kind = field(t.kind, token);
     let s = field(t.start, token);
     let e = field(t.end, token);
-    frag_push(inout f, class_of(kind, in src, s, e), s, e, 0, kind);
+    frag_push(inout f, class_of(kind), s, e, 0, kind);
 }
 
 // The name of the function whose span is `[from, to)`: the significant token
 // after its `fn`.
-fn function_name(in t: Toks, from: u64, to: u64, inout name_s: u64, inout name_e: u64) -> bool {
+pub fn function_name(in t: Toks, from: u64, to: u64, inout name_s: u64, inout name_e: u64) -> bool {
     let range = sig_range(in t, from, to);
     for k in 0..range.count {
         let token = field(t.sig, wrapping_add(range.first, k));
@@ -292,6 +298,8 @@ struct Templates {
 // when it names something that is neither a binder of its own nor a global.
 fn read_template(
     inout tpl: Templates,
+    inout metadata: u64,
+    max_metadata: u64,
     in w: Slice[u64],
     in src: Slice[u8],
     in t: Toks,
@@ -306,6 +314,14 @@ fn read_template(
     let first_param = word(in w, wrapping_add(row, DEF_FIRST_PARAM));
     let param_count = word(in w, wrapping_add(row, DEF_PARAM_COUNT));
     let range = sig_range(in t, quote_s, quote_e);
+    // expr_quotation reserves the parameter and quote token indices
+    // and the significant generated-token vector before parsing.
+    let index_bytes = wrapping_mul(t.kind.len(), TOKEN_METADATA);
+    metadata = wrapping_add(metadata, wrapping_mul(QUOTE_TOKEN_VECTORS, index_bytes));
+    metadata = wrapping_add(metadata, wrapping_mul(range.count, QUOTE_ITEM_METADATA));
+    if metadata > max_metadata {
+        return TPL_METADATA;
+    }
     let start = tpl.frag.class.len();
     tpl.first.push(start);
     let mut k: u64 = 0;
@@ -348,7 +364,7 @@ fn read_template(
             frag_push(inout tpl.frag, F_SLOT, found, found, 0, kind);
             k = wrapping_add(k, 2);
         } else {
-            push_source_token(inout tpl.frag, in t, in src, token);
+            push_source_token(inout tpl.frag, in t, token);
             k = wrapping_add(k, 1);
         }
     }
@@ -383,15 +399,48 @@ fn read_template(
 const TPL_OK: u64 = 0;
 const TPL_DECLINE: u64 = 1;
 const TPL_CATEGORY: u64 = 2;
+const TPL_METADATA: u64 = 3;
 
-// Expands the macros of the parsed source. The caller has checked that the
-// parse is clean and that `w` holds its rows.
-pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
+// Bind effect declarations before resolving paths in quoted bodies.
+// The stand-in replaces unexpanded bodies while preserving signatures.
+pub fn bind_effects(in src: Slice[u8], in w: Slice[u64]) -> Option[Effects] {
+    let r = rows_of(in w);
+    let masked = stand_in(in src, in w, in r);
+    let s = match String::from_utf8(in masked.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return Option::None,
+    };
+    let parsed = lower_source(in s.as_str());
+    if parsed.desync != 0 || parsed.p.d.code.len() != 0 {
+        return Option::None;
+    }
+    source_effects(in parsed.ast, r.funs)
+}
+
+// Expand quotations using the rows of the strict macro parse.
+pub fn expand_macros(
+    in src: Slice[u8],
+    in w: Slice[u64],
+    in effects: Effects,
+    max_tokens: u64,
+    max_metadata: u64
+) -> Expanded {
     let r = rows_of(in w);
     let t = toks_of(in w, r, src.len());
     // The names of the functions, then the macros against them.
     let mut defs = defs_new();
     builtin_defs(inout defs);
+    for i in 0..effects.paths.s.len() {
+        let name = def_name(in effects.paths, i);
+        def_add(
+            inout defs,
+            in name.as_slice(),
+            field(effects.paths.kind, i),
+            PACKAGE_SOURCE,
+            field(effects.paths.item, i),
+            field(effects.paths.aux, i)
+        );
+    }
     let mut fn_name_s: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut fn_name_e: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for fi in 0..r.funs {
@@ -442,10 +491,21 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
     };
     // The first template that names nothing: Rust checks every quotation
     // before any invocation.
+    let lexer_bound = wrapping_add(
+        if src.len() < max_tokens {
+            src.len()
+        } else {
+            max_tokens
+        },
+        1
+    );
+    let mut metadata = wrapping_add(src.len(), wrapping_mul(lexer_bound, TOKEN_METADATA));
     let mut category = false;
     for di in 0..r.defs {
         let status = read_template(
             inout tpl,
+            inout metadata,
+            max_metadata,
             in w,
             in src,
             in t,
@@ -454,6 +514,11 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
             r.defs_at,
             di
         );
+        if status == TPL_METADATA {
+            let mut x = failed();
+            x.err = ERR_METADATA;
+            return x;
+        }
         if status == TPL_DECLINE {
             return failed();
         }
@@ -463,17 +528,6 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         }
     }
     if category {
-        // The functions with no invocation have to be in the grammar for the
-        // import to get as far as the quotations.
-        let mut scratch: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for fi in 0..r.funs {
-            let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
-            if word(in w, wrapping_add(row, FUN_INV_COUNT)) == 0
-                && !plain_calls(in w, in src, in t, in r, in defs, fi, inout scratch)
-            {
-                return failed();
-            }
-        }
         let mut x = failed();
         x.err = ERR_CATEGORY;
         x.text = stand_in(in src, in w, in r);
@@ -509,10 +563,6 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         inv_name_e.push(word(in w, wrapping_add(row, wrapping_add(INV_NAME, 1))));
     }
     // The graph data (see `Expanded`).
-    let mut graph_ok = true;
-    let mut g_calls_first: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut g_calls_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut g_calls: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut g_op_fn: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut g_op_token: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut g_op_pkg: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -530,11 +580,6 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
         let inv_count = word(in w, wrapping_add(row, FUN_INV_COUNT));
         if inv_count == 0 {
-            g_calls_first.push(g_calls.len());
-            if !plain_calls(in w, in src, in t, in r, in defs, fi, inout g_calls) {
-                graph_ok = false;
-            }
-            g_calls_count.push(wrapping_sub(g_calls.len(), field(g_calls_first, fi)));
             continue;
         }
         let first_inv = word(in w, wrapping_add(row, FUN_FIRST_INV));
@@ -593,7 +638,6 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
                                 push_source_token(
                                     inout bf,
                                     in t,
-                                    in src,
                                     field(t.sig, wrapping_add(arg_range.first, a))
                                 );
                             }
@@ -626,7 +670,7 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
                     continue;
                 }
             }
-            push_source_token(inout bf, in t, in src, token);
+            push_source_token(inout bf, in t, token);
             k = wrapping_add(k, 1);
         }
         if next_inv != inv_count {
@@ -675,37 +719,7 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
             unbound_name = path_key(in bf, in src, wk.unbound_first, wk.unbound_count);
             continue;
         }
-        // A call the macro generated that is not a builtin arithmetic
-        // function needs the authority graph: not answered yet.
         let ops = wk.ops.len() / OP_WORDS;
-        for o in 0..ops {
-            let at = wrapping_mul(o, OP_WORDS);
-            let def = field(wk.ops, wrapping_add(at, 1));
-            let origins = field(wk.ops, wrapping_add(at, 2));
-            let mut generated = false;
-            for q in 0..origins {
-                if field(wk.ops, wrapping_add(wrapping_add(at, 3), q)) != 0 {
-                    generated = true;
-                }
-            }
-            if generated && field(defs.pkg, def) != PACKAGE_BUILTIN {
-                if field(defs.kind, def) != D_FUNCTION
-                    || !function_scan(in w, in src, in t, in r, in defs, field(defs.item, def), 0)
-                {
-                    return failed();
-                }
-            }
-        }
-        // The calls to source functions and every operation, for the graph
-        // and the audit.
-        g_calls_first.push(g_calls.len());
-        for q in 0..wk.calls.len() {
-            let callee = field(wk.calls, q);
-            if field(defs.pkg, callee) == PACKAGE_SOURCE {
-                g_calls.push(field(defs.item, callee));
-            }
-        }
-        g_calls_count.push(wrapping_sub(g_calls.len(), field(g_calls_first, fi)));
         for o in 0..ops {
             let at = wrapping_mul(o, OP_WORDS);
             let def = field(wk.ops, wrapping_add(at, 1));
@@ -770,9 +784,6 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         ed_arg.push(wrapping_sub(bodies.len(), 1));
     }
     if unbound_at != NONE {
-        if !graph_ok {
-            return failed();
-        }
         let mut x = failed();
         x.err = ERR_UNBOUND;
         x.err_token = unbound_at;
@@ -800,7 +811,6 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
     // Lay the file out.
     let mut x = failed();
     x.ok = true;
-    x.graph_ok = graph_ok;
     for i in 0..r.invs {
         x.inv_name_s.push(field(inv_name_s, i));
         x.inv_name_e.push(field(inv_name_e, i));
@@ -808,14 +818,14 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         x.ex_def.push(word(in w, irow));
         x.ex_fn.push(word(in w, wrapping_add(irow, 1)));
     }
-    // The definition numbers: the source's functions and macros in the byte
-    // order of their names.
+    // Assign the final registry IDs before preflight. Effects and their
+    // operations precede the byte-sorted function and macro names.
     for fi in 0..r.funs {
         x.fn_name_s.push(field(fn_name_s, fi));
         x.fn_name_e.push(field(fn_name_e, fi));
     }
     for fi in 0..r.funs {
-        let mut rank: u64 = 0;
+        let mut rank = effects.paths.s.len();
         for fj in 0..r.funs {
             if bytes_less(
                 in src[field(fn_name_s, fj)..field(fn_name_e, fj)],
@@ -838,7 +848,7 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         let drow = wrapping_add(r.defs_at, wrapping_mul(di, DEF_WORDS));
         let ds = word(in w, wrapping_add(drow, DEF_NAME));
         let de = word(in w, wrapping_add(drow, wrapping_add(DEF_NAME, 1)));
-        let mut rank: u64 = 0;
+        let mut rank = effects.paths.s.len();
         for fj in 0..r.funs {
             if bytes_less(in src[field(fn_name_s, fj)..field(fn_name_e, fj)], in src[ds..de]) {
                 rank = wrapping_add(rank, 1);
@@ -856,9 +866,6 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         x.mac_name_s.push(ds);
         x.mac_name_e.push(de);
     }
-    x.fn_calls_first.extend(in g_calls_first.as_slice());
-    x.fn_calls_count.extend(in g_calls_count.as_slice());
-    x.calls.extend(in g_calls.as_slice());
     x.op_fn.extend(in g_op_fn.as_slice());
     x.op_token.extend(in g_op_token.as_slice());
     x.op_pkg.extend(in g_op_pkg.as_slice());
@@ -866,10 +873,6 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
     x.op_exp_first.extend(in g_op_exp_first.as_slice());
     x.op_exp_count.extend(in g_op_exp_count.as_slice());
     x.op_exps.extend(in g_op_exps.as_slice());
-    if !put_violations(inout x, in w, in src, in t, in r, in defs) {
-        return failed();
-    }
-    put_migration(inout x, in w, in src, in t, in r);
     let mut cursor: u64 = 0;
     // Which body (by position) each body edit is, to find its pieces.
     let mut body_at: u64 = 0;
@@ -945,272 +948,133 @@ pub fn expand_macros(in src: Slice[u8], in w: Slice[u64]) -> Expanded {
         push_map(inout x, at, x.text.len(), cursor, src.len(), MAP_SOURCE, NONE);
     }
     if x.text.len() > MAX_EXPANDED_BYTES {
-        return failed();
+        x.ok = false;
+        x.err = ERR_OUTPUT_LIMIT;
     }
     x
 }
 
-// The authority violations of the generated calls (the macros emit nothing
-// and the caller's ceiling grants nothing): for each, the requirements of
-// the callee found as `authority.rs` finds them, by a breadth-first walk of
-// the call edges, the first function that needs one giving its path.
-fn put_violations(
-    inout x: Expanded,
-    in w: Slice[u64],
-    in src: Slice[u8],
-    in t: Toks,
-    in r: Rows,
-    in defs: Defs
-) -> bool {
-    let mut v_fn: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut v_token: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut v_exp: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut v_item: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut v_req: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut v_path_first: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut v_path_count: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut v_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let ops = x.op_fn.len();
-    for o in 0..ops {
-        if field(x.op_exp_count, o) == 0 || field(x.op_pkg, o) != PACKAGE_SOURCE {
-            continue;
-        }
-        let callee = field(x.op_item, o);
-        // `seen[f]`: `SEEN_NONE`, `SEEN_ROOT`, else the parent plus
-        // `SEEN_PARENT_OFFSET`.
-        let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for _ in 0..r.funs {
-            seen.push(SEEN_NONE);
-        }
-        let mut queue: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        queue.push(callee);
-        seen.try_set(callee, SEEN_ROOT);
-        let mut head: u64 = 0;
-        // The path (functions) of each requirement, in bit order.
-        let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut path_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut path_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut paths: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        for _ in 0..REQ_KINDS {
-            found.push(0);
-            path_at.push(0);
-            path_len.push(0);
-        }
-        loop {
-            if head >= queue.len() {
-                break;
-            }
-            let d = field(queue, head);
-            head = wrapping_add(head, 1);
-            let mask = direct_reqs(in w, in src, in t, in r, d);
-            if mask == NONE {
-                return false;
-            }
-            for bit in 0..REQ_KINDS {
-                if mask & (1 << bit) != 0 && field(found, bit) == 0 {
-                    found.try_set(bit, 1);
-                    path_at.try_set(bit, paths.len());
-                    // Root to `d`: collect backwards, then reverse.
-                    let mut chain: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                    let mut cur = d;
-                    loop {
-                        chain.push(cur);
-                        let up = field(seen, cur);
-                        if up <= SEEN_ROOT {
-                            break;
-                        }
-                        cur = wrapping_sub(up, SEEN_PARENT_OFFSET);
-                    }
-                    let mut i = chain.len();
-                    loop {
-                        if i == 0 {
-                            break;
-                        }
-                        i = wrapping_sub(i, 1);
-                        paths.push(field(x.fn_item, field(chain, i)));
-                    }
-                    path_len.try_set(bit, chain.len());
-                }
-            }
-            let edges = scan_edges(in w, in src, in t, in r, in defs, d);
-            for e in 0..edges.len() {
-                let next = field(edges, e);
-                if next < r.funs && field(seen, next) == SEEN_NONE {
-                    seen.try_set(next, wrapping_add(d, SEEN_PARENT_OFFSET));
-                    queue.push(next);
-                }
-            }
-        }
-        for bit in 0..REQ_KINDS {
-            if field(found, bit) == 0 {
-                continue;
-            }
-            for q in 0..field(x.op_exp_count, o) {
-                let exp = field(x.op_exps, wrapping_add(field(x.op_exp_first, o), q));
-                v_fn.push(field(x.op_fn, o));
-                v_token.push(field(x.op_token, o));
-                v_exp.push(exp);
-                v_item.push(field(x.fn_item, callee));
-                v_req.push(wrapping_add(bit, 1));
-                v_path_first.push(v_path.len());
-                v_path_count.push(field(path_len, bit));
-                for k in 0..field(path_len, bit) {
-                    v_path.push(field(paths, wrapping_add(field(path_at, bit), k)));
-                }
-            }
-        }
-    }
-    // Sort by (token, expansion, definition, requirement), dropping repeats.
-    let n = v_token.len();
-    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..n {
-        order.push(i);
-    }
-    for i in 1..n {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let a = field(order, wrapping_sub(j, 1));
-            let b = field(order, j);
-            if !violation_before(in v_token, in v_exp, in v_item, in v_req, b, a) {
-                break;
-            }
-            order.try_set(wrapping_sub(j, 1), b);
-            order.try_set(j, a);
-            j = wrapping_sub(j, 1);
-        }
-    }
-    // Rust stops at the first function (in source order) with a violation.
-    let mut first_fn = NONE;
-    for i in 0..n {
-        if first_fn == NONE || field(v_fn, i) < first_fn {
-            first_fn = field(v_fn, i);
-        }
-    }
-    let mut last = NONE;
-    for i in 0..n {
-        let at = field(order, i);
-        if field(v_fn, at) != first_fn {
-            continue;
-        }
-        if last != NONE
-            && !violation_before(in v_token, in v_exp, in v_item, in v_req, last, at)
-            && !violation_before(in v_token, in v_exp, in v_item, in v_req, at, last)
-        {
-            continue;
-        }
-        last = at;
-        x.viol_token.push(field(v_token, at));
-        x.viol_exp.push(field(v_exp, at));
-        x.viol_item.push(field(v_item, at));
-        x.viol_req.push(field(v_req, at));
-        x.viol_path_first.push(x.viol_path.len());
-        x.viol_path_count.push(field(v_path_count, at));
-        for k in 0..field(v_path_count, at) {
-            x.viol_path.push(field(v_path, wrapping_add(field(v_path_first, at), k)));
-        }
-    }
-    true
-}
-
-const REQ_KINDS: u64 = 2;
-// The encoding of the breadth-first parents: unvisited, the root, or the
-// parent's function number plus the offset (so both marks stay distinct).
-const SEEN_NONE: u64 = 0;
-const SEEN_ROOT: u64 = 1;
-const SEEN_PARENT_OFFSET: u64 = 2;
-
 const SUGAR_HEAD: Str = "sugar ";
-const SUGAR_CALL: Str = ": call {\n    rule (";
+const SUGAR_CALL: Str = ": call {";
+const SUGAR_RULE: Str = "\n    rule (";
+const SINK_MARK: Str = "sink ";
+const PLACE_TYPE: Str = ":place";
 const SUGAR_BANG: Str = "!(";
 const SUGAR_PARAM_TYPE: Str = ":expr_syntax";
 const SUGAR_ARROW: Str = ")) => ";
 const SUGAR_TAIL: Str = "\n}";
-const COMMENT_BLOCK: Str = "/*";
-const COMMENT_LINE: Str = "//";
-const EFFECT_KEYWORD: Str = "eff";
-const EFFECT_FAIL: Str = "Fail";
-const EFFECT_RUNTIME: Str = "RuntimeError";
-const EFFECT_OVERFLOW: Str = "ArithOverflow";
-const PUNCT_OPEN: Str = "[";
-const PUNCT_CLOSE: Str = "]";
-const PUNCT_COMMA: Str = ",";
-
-fn has_text(in src: Slice[u8], s: u64, e: u64, in needle: Slice[u8]) -> bool {
-    if e < s || wrapping_sub(e, s) < needle.len() {
-        return false;
-    }
-    let last = wrapping_sub(wrapping_sub(e, s), needle.len());
-    for at in 0..wrapping_add(last, 1) {
-        let from = wrapping_add(s, at);
-        if bytes_equal(in src[from..wrapping_add(from, needle.len())], in needle) {
-            return true;
+// Preserve comments outside the quotation on their original side of
+// the new declaration. Comments inside it are copied with each rule.
+fn move_comments(
+    inout text: ChunkSeq[u8],
+    in t: Toks,
+    in src: Slice[u8],
+    start: u64,
+    end: u64,
+    trailing: bool
+) {
+    for i in 0..t.kind.len() {
+        let from = field(t.start, i);
+        if from >= end {
+            break;
         }
-    }
-    false
-}
-
-// Whether function `fi` declares an effect row: 0 for none, 1 for a row of
-// `Fail` instances (what a source of functions can declare), `NONE` for
-// anything the port does not read.
-fn declared_row(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: u64) -> u64 {
-    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
-    let header = sig_range(
-        in t,
-        word(in w, wrapping_add(row, FUN_SPAN)),
-        word(in w, wrapping_add(row, FUN_BODY))
-    );
-    let mut seen_eff = false;
-    let mut fails: u64 = 0;
-    for k in 0..header.count {
-        let token = field(t.sig, wrapping_add(header.first, k));
-        let text = src[field(t.start, token)..field(t.end, token)];
-        if !seen_eff {
-            if bytes_equal(in text, in EFFECT_KEYWORD.as_bytes()) {
-                seen_eff = true;
-            }
-        } else if bytes_equal(in text, in EFFECT_FAIL.as_bytes()) {
-            fails = wrapping_add(fails, 1);
-        } else if !bytes_equal(in text, in EFFECT_RUNTIME.as_bytes())
-            && !bytes_equal(in text, in EFFECT_OVERFLOW.as_bytes())
-            && !bytes_equal(in text, in PUNCT_OPEN.as_bytes())
-            && !bytes_equal(in text, in PUNCT_CLOSE.as_bytes())
-            && !bytes_equal(in text, in PUNCT_COMMA.as_bytes())
-            && field(t.kind, token) != widen_u64(k_l_brace())
+        let to = field(t.end, i);
+        let kind = field(t.kind, i);
+        if from >= start
+            && to <= end
+            && (kind == widen_u64(k_comment()) || kind == widen_u64(k_block_comment()))
         {
-            return NONE;
+            if trailing {
+                text.extend(in "\n".as_bytes());
+            }
+            text.extend(in src[from..to]);
+            text.extend(in "\n".as_bytes());
         }
     }
-    if !seen_eff || fails == 0 {
-        return 0;
-    }
-    1
 }
 
-// The migrated source: each macro definition becomes a call sugar with one
-// rule that carries the quotation verbatim; and the invocations whose
-// expansion would introduce an effect.
-fn put_migration(inout x: Expanded, in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows) {
-    // An argument that is a place of a type that is not a plain scalar gets a
-    // second `place` rule and a rewritten call: not read, so no string
-    // literal and no type name besides the effects' anywhere.
-    for k in 0..t.sig.len() {
-        let token = field(t.sig, k);
-        let kind = field(t.kind, token);
-        if kind == widen_u64(k_string()) {
-            return;
+// A read span may omit the parentheses at an argument's edges.
+fn consumed(in x: Expanded, in t: Toks, start: u64, end: u64) -> bool {
+    let range = sig_range(in t, start, end);
+    let mut a = range.first;
+    let mut b = wrapping_add(a, range.count);
+    loop {
+        if a >= b {
+            return false;
         }
-        if kind == widen_u64(k_upper()) {
-            let text = src[field(t.start, token)..field(t.end, token)];
-            if !bytes_equal(in text, in EFFECT_FAIL.as_bytes())
-                && !bytes_equal(in text, in EFFECT_RUNTIME.as_bytes())
-                && !bytes_equal(in text, in EFFECT_OVERFLOW.as_bytes())
+        let first = field(t.sig, a);
+        let last = field(t.sig, wrapping_sub(b, 1));
+        for i in 0..x.move_start.len() {
+            if field(x.move_start, i) == field(t.start, first)
+                && field(x.move_end, i) == field(t.end, last)
             {
-                return;
+                return true;
             }
         }
+        if field(t.kind, first) != widen_u64(k_l_paren())
+            || field(t.kind, last) != widen_u64(k_r_paren())
+        {
+            return false;
+        }
+        a = wrapping_add(a, 1);
+        b = wrapping_sub(b, 1);
+    }
+}
+
+fn append_source(
+    inout text: ChunkSeq[u8],
+    in original: Slice[u8],
+    in inserts: ChunkSeq[u64],
+    from: u64,
+    to: u64
+) {
+    let mut cursor = from;
+    for at in inserts {
+        if cursor <= at && at < to {
+            text.extend(in original[cursor..at]);
+            text.extend(in SINK_MARK.as_bytes());
+            cursor = at;
+        }
+    }
+    text.extend(in original[cursor..to]);
+}
+
+// Bit vectors are ordered by parameter number with the first parameter
+// most significant. Iterate from the most specific rule down to zero.
+pub fn put_migration(
+    inout x: Expanded,
+    in w: Slice[u64],
+    in src: Slice[u8],
+    in original: Slice[u8],
+    in maps: ChunkSeq[u64],
+    names_macros: bool,
+    in ast: Ast
+) {
+    let r = rows_of(in w);
+    let t = toks_of(in w, in r, src.len());
+    let mut inserts = ChunkSeq::new[u64]();
+    let mut masks = ChunkSeq::new[u64]();
+    for i in 0..r.invs {
+        let row = wrapping_add(r.invs_at, wrapping_mul(i, INV_WORDS));
+        let first = word(in w, wrapping_add(row, INV_FIRST_ARG));
+        let mut mask: u64 = 0;
+        for p in 0..word(in w, wrapping_add(row, INV_ARG_COUNT)) {
+            mask = mask << 1;
+            let arg = wrapping_add(r.args_at, wrapping_mul(wrapping_add(first, p), ARG_WORDS));
+            let start = word(in w, arg);
+            let end = word(in w, wrapping_add(arg, 1));
+            if x.move_start.len() != 0 {
+                if maps.len() != 0 {
+                    // A sugar may have rearranged or generated this place.
+                    return;
+                }
+                if consumed(in x, in t, start, end) {
+                    mask = mask | 1;
+                    inserts.push(start);
+                }
+            }
+        }
+        masks.push(mask);
     }
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut cursor: u64 = 0;
@@ -1222,157 +1086,112 @@ fn put_migration(inout x: Expanded, in w: Slice[u64], in src: Slice[u8], in t: T
         let quote_e = word(in w, wrapping_add(row, wrapping_add(DEF_QUOTE, 1)));
         let name_s = word(in w, wrapping_add(row, DEF_NAME));
         let name_e = word(in w, wrapping_add(row, wrapping_add(DEF_NAME, 1)));
-        if span_s < cursor || quote_s == 0 || quote_e >= span_e || span_e > src.len() {
+        // Replace just the declaration in the unexpanded file, retaining
+        // surrounding sugar definitions, invocations and trivia verbatim.
+        let (start, end) = if maps.len() == 0 {
+            (span_s, span_e)
+        } else {
+            original_span_words(in maps, span_s, span_e)
+        };
+        if start < cursor
+            || end > original.len()
+            || quote_s == 0
+            || quote_e >= span_e
+            || span_e > src.len()
+            || !bytes_equal(in original[start..end], in src[span_s..span_e])
+        {
             return;
         }
-        // Comments around the quotation move in the Rust migration.
-        for q in 0..2 {
-            let (from, to) = if q == 0 {
-                (span_s, wrapping_sub(quote_s, 1))
-            } else {
-                (wrapping_add(quote_e, 1), span_e)
-            };
-            if has_text(in src, from, to, in COMMENT_BLOCK.as_bytes())
-                || has_text(in src, from, to, in COMMENT_LINE.as_bytes())
-            {
-                return;
-            }
-        }
-        text.extend(in src[cursor..span_s]);
+        append_source(inout text, in original, in inserts, cursor, start);
+        move_comments(inout text, in t, in src, span_s, quote_s, false);
         text.extend(in SUGAR_HEAD.as_bytes());
         text.extend(in src[name_s..name_e]);
         text.extend(in SUGAR_CALL.as_bytes());
-        text.extend(in src[name_s..name_e]);
-        text.extend(in SUGAR_BANG.as_bytes());
         let first_param = word(in w, wrapping_add(row, DEF_FIRST_PARAM));
-        for p in 0..word(in w, wrapping_add(row, DEF_PARAM_COUNT)) {
-            let prow = wrapping_add(
-                r.params_at,
-                wrapping_mul(wrapping_add(first_param, p), PARAM_WORDS)
-            );
-            if p > 0 {
-                text.extend(in ", ".as_bytes());
+        let count = word(in w, wrapping_add(row, DEF_PARAM_COUNT));
+        let mut limit = wrapping_shl_u64(1, wrapping_u32(count));
+        loop {
+            let mut mask: u64 = 0;
+            for i in 0..r.invs {
+                let candidate = field(masks, i);
+                if field(x.ex_def, i) == di && candidate < limit && candidate > mask {
+                    mask = candidate;
+                }
             }
-            text.push(DOLLAR_BYTE);
-            text.extend(in src[word(in w, prow)..word(in w, wrapping_add(prow, 1))]);
-            text.extend(in SUGAR_PARAM_TYPE.as_bytes());
+            text.extend(in SUGAR_RULE.as_bytes());
+            text.extend(in src[name_s..name_e]);
+            text.extend(in SUGAR_BANG.as_bytes());
+            for p in 0..count {
+                let prow = wrapping_add(
+                    r.params_at,
+                    wrapping_mul(wrapping_add(first_param, p), PARAM_WORDS)
+                );
+                if p > 0 {
+                    text.extend(in ", ".as_bytes());
+                }
+                let bit = wrapping_sub(wrapping_sub(count, p), 1);
+                let consume = (mask & wrapping_shl_u64(1, wrapping_u32(bit))) != 0;
+                if consume {
+                    text.extend(in SINK_MARK.as_bytes());
+                }
+                text.push(DOLLAR_BYTE);
+                text.extend(in src[word(in w, prow)..word(in w, wrapping_add(prow, 1))]);
+                if consume {
+                    text.extend(in PLACE_TYPE.as_bytes());
+                } else {
+                    text.extend(in SUGAR_PARAM_TYPE.as_bytes());
+                }
+            }
+            text.extend(in SUGAR_ARROW.as_bytes());
+            text.extend(in src[wrapping_sub(quote_s, 1)..wrapping_add(quote_e, 1)]);
+            if mask == 0 {
+                break;
+            }
+            limit = mask;
         }
-        text.extend(in SUGAR_ARROW.as_bytes());
-        text.extend(in src[wrapping_sub(quote_s, 1)..wrapping_add(quote_e, 1)]);
         text.extend(in SUGAR_TAIL.as_bytes());
-        cursor = span_e;
+        move_comments(inout text, in t, in src, quote_e, span_e, true);
+        cursor = end;
     }
-    text.extend(in src[cursor..src.len()]);
-    // The invocations whose generated calls carry a declared effect row.
-    let mut marked: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for _ in 0..r.invs {
-        marked.push(0);
+    append_source(inout text, in original, in inserts, cursor, original.len());
+    x.migrated = text;
+    if names_macros {
+        // The policy rejection precedes checking the generated rules.
+        x.mig_ok = true;
+        return;
     }
-    for o in 0..x.op_fn.len() {
-        if field(x.op_exp_count, o) == 0 || field(x.op_pkg, o) != PACKAGE_SOURCE {
-            continue;
-        }
-        let row_kind = declared_row(in w, in src, in t, in r, field(x.op_item, o));
-        if row_kind == NONE {
-            return;
-        }
-        if row_kind == 1 {
+    // One migrated rule can introduce several different effects.
+    // Repeated calls in the same expansion share one diagnostic per
+    // effect, but distinct call sites have distinct blame locations.
+    let mut marked = ChunkSeq::new[u32]();
+    for exp in 0..r.invs {
+        marked.clear();
+        for o in 0..x.op_fn.len() {
+            if field(x.op_pkg, o) != PACKAGE_SOURCE {
+                continue;
+            }
             for q in 0..field(x.op_exp_count, o) {
-                let exp = field(x.op_exps, wrapping_add(field(x.op_exp_first, o), q));
-                if exp < r.invs {
-                    marked.try_set(exp, 1);
+                if field(x.op_exps, wrapping_add(field(x.op_exp_first, o), q)) != exp {
+                    continue;
+                }
+                let fi = field(x.op_item, o);
+                if fi >= r.funs {
+                    return;
+                }
+                let name = src[field(x.fn_name_s, fi)..field(x.fn_name_e, fi)];
+                if !declared_effects(in ast, in name, inout marked) {
+                    return;
                 }
             }
         }
+        x.mig_diags.extend(in marked.as_slice());
     }
-    let mut diags: u64 = 0;
-    for i in 0..r.invs {
-        diags = wrapping_add(diags, field(marked, i));
-    }
-    x.migrated = text;
-    x.mig_diags = diags;
     x.mig_ok = true;
 }
 
 const DOLLAR_BYTE: u8 = 36;
 
-// The source functions function `fi`'s body calls, in the order the calls
-// complete (arguments before the call), one entry per call.
-fn scan_edges(
-    in w: Slice[u64],
-    in src: Slice[u8],
-    in t: Toks,
-    in r: Rows,
-    in defs: Defs,
-    fi: u64
-) -> ChunkSeq[u64] {
-    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
-    let range = sig_range(
-        in t,
-        word(in w, wrapping_add(row, FUN_BODY)),
-        word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)))
-    );
-    let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    // One entry per open parenthesis: the callee it belongs to, or `NONE`.
-    let mut open: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for k in 0..range.count {
-        let token = field(t.sig, wrapping_add(range.first, k));
-        let kind = field(t.kind, token);
-        if kind == widen_u64(k_l_paren()) {
-            let mut callee = NONE;
-            if k > 0 {
-                let before = field(t.sig, wrapping_sub(wrapping_add(range.first, k), 1));
-                let bk = field(t.kind, before);
-                if bk == widen_u64(k_lower()) || bk == widen_u64(k_upper()) {
-                    let def = def_find(
-                        in defs,
-                        in src[field(t.start, before)..field(t.end, before)]
-                    );
-                    if def != NONE
-                        && field(defs.pkg, def) == PACKAGE_SOURCE
-                        && field(defs.kind, def) == D_FUNCTION
-                    {
-                        callee = field(defs.item, def);
-                    }
-                }
-            }
-            open.push(callee);
-        } else if kind == widen_u64(k_r_paren()) {
-            let n = open.len();
-            if n > 0 {
-                let callee = field(open, wrapping_sub(n, 1));
-                open.truncate(wrapping_sub(n, 1));
-                if callee != NONE {
-                    edges.push(callee);
-                }
-            }
-        }
-    }
-    edges
-}
-
-// Whether violation `a` sorts before `b`.
-fn violation_before(
-    in token: ChunkSeq[u64],
-    in exp: ChunkSeq[u64],
-    in item: ChunkSeq[u64],
-    in req: ChunkSeq[u64],
-    a: u64,
-    b: u64
-) -> bool {
-    if field(token, a) != field(token, b) {
-        return field(token, a) < field(token, b);
-    }
-    if field(exp, a) != field(exp, b) {
-        return field(exp, a) < field(exp, b);
-    }
-    if field(item, a) != field(item, b) {
-        return field(item, a) < field(item, b);
-    }
-    field(req, a) < field(req, b)
-}
-
-fn push_map(inout x: Expanded, es: u64, ee: u64, os: u64, oe: u64, kind: u64, inv: u64) {
+pub fn push_map(inout x: Expanded, es: u64, ee: u64, os: u64, oe: u64, kind: u64, inv: u64) {
     x.m_es.push(es);
     x.m_ee.push(ee);
     x.m_os.push(os);
@@ -1405,483 +1224,4 @@ fn swap_edit(
     let ab = field(arg, b);
     arg.try_set(a, ab);
     arg.try_set(b, aa);
-}
-
-// The deepest chain of calls `function_scan` follows.
-const MAX_PURE_DEPTH: u64 = 16;
-
-// Whether the body of source function `fi` provably needs no effect: only
-// names, literals, `let`, braces, parentheses, commas and semicolons, and
-// every call goes to a builtin arithmetic function or another such function
-// (an operator, a path, a method or a type annotation may need `Fail` or an
-// effect, which the derived authority graph would report).
-fn function_scan(
-    in w: Slice[u64],
-    in src: Slice[u8],
-    in t: Toks,
-    in r: Rows,
-    in defs: Defs,
-    fi: u64,
-    depth: u64
-) -> bool {
-    if depth > MAX_PURE_DEPTH {
-        return false;
-    }
-    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
-    let range = sig_range(
-        in t,
-        word(in w, wrapping_add(row, FUN_BODY)),
-        word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)))
-    );
-    for k in 0..range.count {
-        let token = field(t.sig, wrapping_add(range.first, k));
-        let kind = field(t.kind, token);
-        let ts = field(t.start, token);
-        let te = field(t.end, token);
-        if kind == widen_u64(k_lower()) || kind == widen_u64(k_upper()) {
-            let mut next_kind = NONE;
-            if wrapping_add(k, 1) < range.count {
-                next_kind = field(
-                    t.kind,
-                    field(t.sig, wrapping_add(wrapping_add(range.first, k), 1))
-                );
-            }
-            if next_kind == widen_u64(k_l_paren()) {
-                // A call: a function the program defines, not a local.
-                let callee = def_find(in defs, in src[ts..te]);
-                if callee == NONE || shadowed(in w, in src, in t, in r, row, ts, te, in range) {
-                    return false;
-                }
-                if field(defs.pkg, callee) == PACKAGE_BUILTIN {
-                    if field(defs.kind, callee) != D_FUNCTION {
-                        return false;
-                    }
-                } else if field(defs.kind, callee) != D_FUNCTION
-                    || !function_scan(
-                        in w,
-                        in src,
-                        in t,
-                        in r,
-                        in defs,
-                        field(defs.item, callee),
-                        wrapping_add(depth, 1)
-                    )
-                {
-                    return false;
-                }
-            }
-        } else if kind != widen_u64(k_let())
-            && kind != widen_u64(k_int())
-            && kind != widen_u64(k_string())
-            && kind != widen_u64(k_l_paren())
-            && kind != widen_u64(k_r_paren())
-            && kind != widen_u64(k_l_brace())
-            && kind != widen_u64(k_r_brace())
-            && kind != widen_u64(k_comma())
-            && kind != widen_u64(k_semi())
-            && kind != widen_u64(k_eq())
-            && kind != widen_u64(k_plus())
-            && kind != widen_u64(k_minus())
-            && kind != widen_u64(k_star())
-            && kind != widen_u64(k_slash())
-            && kind != widen_u64(k_percent())
-        {
-            return false;
-        }
-    }
-    direct_reqs(in w, in src, in t, in r, fi) != NONE
-}
-
-const FLOAT_TYPE: Str = "f64";
-const FLOAT32_TYPE: Str = "f32";
-// Two literals in a body with a grouped operand can fold into a fact.
-const MIN_FOLDABLE_LITERALS: u64 = 2;
-const SIGNED_I8: Str = "i8";
-const SIGNED_I16: Str = "i16";
-const SIGNED_I32: Str = "i32";
-const SIGNED_I64: Str = "i64";
-const SIGNED_I128: Str = "i128";
-const SIGNED_ISIZE: Str = "isize";
-const DIGIT_ZERO_BYTE: u8 = 48;
-const DIGIT_NINE_BYTE: u8 = 57;
-const UNDERSCORE_BYTE: u8 = 95;
-
-// 1 for a decimal literal with a digit other than 0, 0 for one of zeros,
-// `NONE` for anything else (a prefix, a suffix).
-fn nonzero_decimal(in src: Slice[u8], s: u64, e: u64) -> u64 {
-    let mut nonzero: u64 = 0;
-    for i in s..e {
-        let c = src.try_get(i).unwrap_or(0);
-        if c >= DIGIT_ZERO_BYTE && c <= DIGIT_NINE_BYTE {
-            if c != DIGIT_ZERO_BYTE {
-                nonzero = 1;
-            }
-        } else if c != UNDERSCORE_BYTE {
-            return NONE;
-        }
-    }
-    nonzero
-}
-
-// Whether the operator at significant token `k` of `range` is a sum or a
-// product of two small decimal literals alone in their expression, which the
-// compiler folds and which needs nothing: 1; 0 for any other operator; `NONE`
-// for a difference of literals or a literal the port does not read.
-fn literal_operation(in src: Slice[u8], in t: Toks, in range: SigRange, k: u64) -> u64 {
-    if k == 0 || wrapping_add(k, 1) >= range.count {
-        return 0;
-    }
-    let prev = field(t.sig, wrapping_sub(wrapping_add(range.first, k), 1));
-    let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
-    if field(t.kind, prev) != widen_u64(k_int()) || field(t.kind, next) != widen_u64(k_int()) {
-        return 0;
-    }
-    let op = field(t.kind, field(t.sig, wrapping_add(range.first, k)));
-    if op == widen_u64(k_minus()) {
-        return NONE;
-    }
-    // The result must fit every integer type the program has (the
-    // narrowest is `u8`), since the literals' type is not read.
-    let left = decimal_value(in src, field(t.start, prev), field(t.end, prev));
-    let right = decimal_value(in src, field(t.start, next), field(t.end, next));
-    if left > NARROWEST_MAX || right > NARROWEST_MAX {
-        return NONE;
-    }
-    let result = if op == widen_u64(k_plus()) {
-        wrapping_add(left, right)
-    } else {
-        wrapping_mul(left, right)
-    };
-    if result > NARROWEST_MAX {
-        return NONE;
-    }
-    // The tokens around the pair must not extend the expression.
-    if k >= 2 {
-        let before = field(t.kind, field(t.sig, wrapping_sub(wrapping_add(range.first, k), 2)));
-        if before != widen_u64(k_l_paren())
-            && before != widen_u64(k_l_brace())
-            && before != widen_u64(k_comma())
-            && before != widen_u64(k_semi())
-            && before != widen_u64(k_eq())
-        {
-            return NONE;
-        }
-    }
-    if wrapping_add(k, 2) < range.count {
-        let after = field(t.kind, field(t.sig, wrapping_add(wrapping_add(range.first, k), 2)));
-        if after != widen_u64(k_r_paren())
-            && after != widen_u64(k_r_brace())
-            && after != widen_u64(k_comma())
-            && after != widen_u64(k_semi())
-        {
-            return NONE;
-        }
-    }
-    1
-}
-
-const NARROWEST_MAX: u64 = 255;
-const DECIMAL_BASE: u64 = 10;
-
-// The value of a decimal literal, or `NARROWEST_MAX + 1` for one that is
-// larger or not plain decimal.
-fn decimal_value(in src: Slice[u8], s: u64, e: u64) -> u64 {
-    let mut value: u64 = 0;
-    for i in s..e {
-        let c = src.try_get(i).unwrap_or(0);
-        if c >= DIGIT_ZERO_BYTE && c <= DIGIT_NINE_BYTE {
-            value = wrapping_add(
-                wrapping_mul(value, DECIMAL_BASE),
-                widen_u64(wrapping_sub(c, DIGIT_ZERO_BYTE))
-            );
-            if value > NARROWEST_MAX {
-                return wrapping_add(NARROWEST_MAX, 1);
-            }
-        } else if c != UNDERSCORE_BYTE {
-            return wrapping_add(NARROWEST_MAX, 1);
-        }
-    }
-    value
-}
-
-// Whether the `-` at significant token `k` negates a small literal: a unary
-// minus (nothing operand-like before it) directly before a decimal literal,
-// which the checker's integer facts know to be safe.
-fn negates_literal(in src: Slice[u8], in t: Toks, in range: SigRange, k: u64) -> bool {
-    if wrapping_add(k, 1) >= range.count {
-        return false;
-    }
-    if k > 0 {
-        let prev = field(t.kind, field(t.sig, wrapping_sub(wrapping_add(range.first, k), 1)));
-        if prev == widen_u64(k_int())
-            || prev == widen_u64(k_lower())
-            || prev == widen_u64(k_upper())
-            || prev == widen_u64(k_r_paren())
-            || prev == widen_u64(k_r_brace())
-            || prev == widen_u64(k_r_bracket())
-            || prev == widen_u64(k_float())
-            || prev == widen_u64(k_string())
-            || prev == widen_u64(k_character())
-        {
-            return false;
-        }
-    }
-    let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
-    field(t.kind, next) == widen_u64(k_int())
-        && decimal_value(in src, field(t.start, next), field(t.end, next)) <= NARROWEST_MAX
-}
-
-// Whether a parenthesis touches the operator at significant token `k`.
-fn next_to_group(in t: Toks, in range: SigRange, k: u64) -> bool {
-    if k > 0 {
-        let prev = field(t.sig, wrapping_sub(wrapping_add(range.first, k), 1));
-        if field(t.kind, prev) == widen_u64(k_r_paren()) {
-            return true;
-        }
-    }
-    if wrapping_add(k, 1) < range.count {
-        let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
-        if field(t.kind, next) == widen_u64(k_l_paren()) {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether the header of the function whose row is `row` (up to `body_s`)
-// spells `name` as a token.
-fn header_has(
-    in w: Slice[u64],
-    in src: Slice[u8],
-    in t: Toks,
-    row: u64,
-    body_s: u64,
-    in name: Slice[u8]
-) -> bool {
-    let header = sig_range(in t, word(in w, wrapping_add(row, FUN_SPAN)), body_s);
-    for k in 0..header.count {
-        let token = field(t.sig, wrapping_add(header.first, k));
-        if bytes_equal(in src[field(t.start, token)..field(t.end, token)], in name) {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether the header names a signed integer type.
-fn header_names_signed(
-    in w: Slice[u64],
-    in src: Slice[u8],
-    in t: Toks,
-    row: u64,
-    body_s: u64
-) -> bool {
-    header_has(in w, in src, in t, row, body_s, in SIGNED_I8.as_bytes())
-        || header_has(in w, in src, in t, row, body_s, in SIGNED_I16.as_bytes())
-        || header_has(in w, in src, in t, row, body_s, in SIGNED_I32.as_bytes())
-        || header_has(in w, in src, in t, row, body_s, in SIGNED_I64.as_bytes())
-        || header_has(in w, in src, in t, row, body_s, in SIGNED_I128.as_bytes())
-        || header_has(in w, in src, in t, row, body_s, in SIGNED_ISIZE.as_bytes())
-}
-
-// Whether the header names a float type.
-fn header_names_float(
-    in w: Slice[u64],
-    in src: Slice[u8],
-    in t: Toks,
-    row: u64,
-    body_s: u64
-) -> bool {
-    header_has(in w, in src, in t, row, body_s, in FLOAT_TYPE.as_bytes())
-        || header_has(in w, in src, in t, row, body_s, in FLOAT32_TYPE.as_bytes())
-}
-
-// The requirements the operators of function `fi`'s body carry: `+`, `-` and
-// `*` (and a unary `-`) can overflow; `/` and `%` fail unless the divisor is
-// a decimal literal other than zero. `NONE` for a body or header the port
-// does not read (a float type, a literal that is not plain decimal).
-fn direct_reqs(in w: Slice[u64], in src: Slice[u8], in t: Toks, in r: Rows, fi: u64) -> u64 {
-    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
-    let body_s = word(in w, wrapping_add(row, FUN_BODY));
-    let body_e = word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)));
-    let range = sig_range(in t, body_s, body_e);
-    let mut mask: u64 = 0;
-    let mut any_folded = false;
-    let mut grouped = false;
-    let mut has_let = false;
-    let mut literals: u64 = 0;
-    for k in 0..range.count {
-        let token = field(t.sig, wrapping_add(range.first, k));
-        let kind = field(t.kind, token);
-        if kind == widen_u64(k_int()) {
-            literals = wrapping_add(literals, 1);
-        }
-        if kind == widen_u64(k_let()) {
-            has_let = true;
-        }
-        if kind == widen_u64(k_plus())
-            || kind == widen_u64(k_minus())
-            || kind == widen_u64(k_star())
-        {
-            if kind == widen_u64(k_minus()) && negates_literal(in src, in t, in range, k) {
-                // Safe only for a signed result: an unsigned negation fails.
-                if !header_names_signed(in w, in src, in t, row, body_s) {
-                    return NONE;
-                }
-                continue;
-            }
-            let folded = literal_operation(in src, in t, in range, k);
-            if folded == NONE {
-                return NONE;
-            }
-            if folded == 0 {
-                mask = mask | REQ_OVERFLOW;
-            } else {
-                any_folded = true;
-            }
-            if next_to_group(in t, in range, k) {
-                grouped = true;
-            }
-        } else if kind == widen_u64(k_slash()) || kind == widen_u64(k_percent()) {
-            let mut literal = false;
-            if wrapping_add(k, 1) < range.count {
-                let next = field(t.sig, wrapping_add(wrapping_add(range.first, k), 1));
-                if field(t.kind, next) == widen_u64(k_int()) {
-                    let digits = nonzero_decimal(in src, field(t.start, next), field(t.end, next));
-                    if digits == NONE {
-                        return NONE;
-                    }
-                    literal = digits == 1;
-                } else if field(t.kind, next) != widen_u64(k_lower()) {
-                    // A parenthesized or signed divisor may carry facts.
-                    return NONE;
-                }
-            }
-            if !literal {
-                // Signed division can also overflow (`MIN / -1`).
-                if header_names_signed(in w, in src, in t, row, body_s) {
-                    return NONE;
-                }
-                mask = mask | REQ_RUNTIME;
-            }
-        }
-    }
-    // A folded pair beside a parenthesized operand may fold further, and a
-    // grouped literal carries a constant fact of its own.
-    if (any_folded && grouped) || (grouped && literals >= MIN_FOLDABLE_LITERALS) {
-        return NONE;
-    }
-    // The checker keeps constant facts on `let` bindings, so an operator in a
-    // body with locals may need nothing: decline instead of guessing.
-    if has_let && mask != 0 {
-        return NONE;
-    }
-    if mask != 0 {
-        // A float operator needs nothing: the port reads integers only.
-        if header_names_float(in w, in src, in t, row, body_s) {
-            return NONE;
-        }
-    }
-    mask
-}
-
-// Whether the name at `[ts, te)` is also a parameter of the function whose
-// row is `row`, or bound by a `let` in its body: a call of it may go to a
-// local value.
-fn shadowed(
-    in w: Slice[u64],
-    in src: Slice[u8],
-    in t: Toks,
-    in r: Rows,
-    row: u64,
-    ts: u64,
-    te: u64,
-    in range: SigRange
-) -> bool {
-    let first_name = word(in w, wrapping_add(row, FUN_FIRST_NAME));
-    for p in 0..word(in w, wrapping_add(row, FUN_NAME_COUNT)) {
-        let nrow = wrapping_add(r.names_at, wrapping_mul(wrapping_add(first_name, p), NAME_WORDS));
-        if same_text(in src, word(in w, nrow), word(in w, wrapping_add(nrow, 1)), ts, te) {
-            return true;
-        }
-    }
-    // Names between a `let` and its `=`.
-    let mut binding = false;
-    for k in 0..range.count {
-        let token = field(t.sig, wrapping_add(range.first, k));
-        let kind = field(t.kind, token);
-        if kind == widen_u64(k_let()) {
-            binding = true;
-        } else if kind == widen_u64(k_eq()) {
-            binding = false;
-        } else if binding
-            && kind == widen_u64(k_lower())
-            && same_text(in src, field(t.start, token), field(t.end, token), ts, te)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-// The calls to source functions a function without invocations makes, in
-// evaluation order (`calls` gets the callee's function number). False when its
-// body is outside the grammar or does not resolve.
-fn plain_calls(
-    in w: Slice[u64],
-    in src: Slice[u8],
-    in t: Toks,
-    in r: Rows,
-    in defs: Defs,
-    fi: u64,
-    inout calls: ChunkSeq[u64]
-) -> bool {
-    let row = wrapping_add(r.funs_at, wrapping_mul(fi, FUN_WORDS));
-    let range = sig_range(
-        in t,
-        word(in w, wrapping_add(row, FUN_BODY)),
-        word(in w, wrapping_add(row, wrapping_add(FUN_BODY, 1)))
-    );
-    let mut bf = frag_new();
-    for k in 0..range.count {
-        push_source_token(inout bf, in t, in src, field(t.sig, wrapping_add(range.first, k)));
-    }
-    let mut tree = tree_new();
-    let root = parse_all(in bf, in src, inout tree, false);
-    if root == NONE || field(tree.kind, root) != N_BLOCK {
-        return false;
-    }
-    let name_count = word(in w, wrapping_add(row, FUN_NAME_COUNT));
-    let first_name = word(in w, wrapping_add(row, FUN_FIRST_NAME));
-    let mut wk = walk_new();
-    for p in 0..name_count {
-        let nrow = wrapping_add(r.names_at, wrapping_mul(wrapping_add(first_name, p), NAME_WORDS));
-        let token = bf.class.len();
-        frag_push(
-            inout bf,
-            F_IDENT,
-            word(in w, nrow),
-            word(in w, wrapping_add(nrow, 1)),
-            0,
-            widen_u64(k_lower())
-        );
-        if !binder_ok(in bf, in src, token) {
-            return false;
-        }
-        wk.sc_tok.push(token);
-        wk.sc_bid.push(p);
-        wk.sc_org.push(0);
-        wk.b_tok.push(token);
-    }
-    walk_node(inout wk, in bf, in src, in defs, inout tree, root);
-    if wk.failed {
-        return false;
-    }
-    for q in 0..wk.calls.len() {
-        let callee = field(wk.calls, q);
-        if field(defs.pkg, callee) == PACKAGE_SOURCE {
-            calls.push(field(defs.item, callee));
-        }
-    }
-    true
 }

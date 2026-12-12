@@ -1,0 +1,198 @@
+// A scope lends both children their captures until both have joined.
+// The native JIT runs independent bodies on Pulse workers. Targets
+// without threads use the left-to-right schedule of the same scope.
+pub linear effect Clock {
+    // Monotonic time in milliseconds, modulo the word size.
+    fn now() -> u64;
+}
+pub effect Cancel {
+    fn check();
+}
+pub copy struct Timeout {}
+
+pub struct Pulse {}
+impl Pulse {
+    pub fn scope[A: mod linear, B: mod linear, e: eff](
+        in first: fn() -> A eff [e],
+        in second: fn() -> B eff [e]
+    ) -> (A, B) eff [e] {
+        (first(), second())
+    }
+
+    // Durations use the caller's monotone Clock ticks. A checkpoint
+    // aborts the continuation before recovery. The subtraction also
+    // handles a single wrap of the clock.
+    // Cancel is local. Clock and the task's other effects retain the
+    // caller's handlers, including the exceptional return path.
+    pub fn timeout[T: mod affine, e: eff](
+        duration: u64,
+        task: fn() -> T eff [Cancel, Clock, e]
+    ) -> Result[T, Timeout] eff [Clock, e] {
+        if duration == 0 {
+            return Result::Err(Timeout {});
+        }
+        let start = Clock::now();
+        handle Cancel in {
+            let value = task();
+            Cancel::check();
+            value
+        } with {
+            return value => Result::Ok(value),
+            check(resume) => {
+                if wrapping_sub(Clock::now(), start) >= duration {
+                    Result::Err(Timeout {})
+                } else {
+                    resume(())
+                }
+            },
+        }
+    }
+
+    pub fn expired() -> Timeout {
+        Timeout {}
+    }
+
+    // The root discharges a forwarded checkpoint. A nested callback
+    // captures its enclosing handler before this boundary is entered.
+    pub fn timed[T: mod affine, e: eff](
+        task: fn() -> T eff [Cancel, Clock, e]
+    ) -> T eff [Clock, e] {
+        handle Cancel in {
+            task()
+        } with {
+            return r => r,
+            check(k) => k(()),
+        }
+    }
+}
+
+pub sugar par: expr emits eff [Scope] {
+    rule (par $left:block and $right:block) => {
+        Pulse::scope(|| $left, || $right)
+    }
+}
+
+// Install the deadline in the lexical scope of the caller's block. A
+// checkpoint first consults its parent, then checks the local deadline.
+// Recovery runs outside the timed closure, only on timeout.
+pub sugar within: expr emits eff [Clock] {
+    rule (within $duration:expr.ms() $body:block on_timeout $recover:block) => {
+        {
+            let limit = $duration;
+            let outcome = if limit == 0 {
+                Result::Err(Pulse::expired())
+            } else {
+                Pulse::timed(
+                    || {
+                        let start = Clock::now();
+                        handle Cancel in {
+                            let value = $body;
+                            Cancel::check();
+                            value
+                        } with {
+                            return value => Result::Ok(value),
+                            check(resume) => {
+                                Cancel::check();
+                                if wrapping_sub(Clock::now(), start) >= limit {
+                                    Result::Err(Pulse::expired())
+                                } else {
+                                    resume(())
+                                }
+                            },
+                        }
+                    }
+                )
+            };
+            match outcome {
+                Result::Ok(value) => value,
+                Result::Err(_) => $recover,
+            }
+        }
+    }
+    rule (within $duration:expr $body:block on_timeout $recover:block) => {
+        {
+            let limit = $duration;
+            let outcome = if limit == 0 {
+                Result::Err(Pulse::expired())
+            } else {
+                Pulse::timed(
+                    || {
+                        let start = Clock::now();
+                        handle Cancel in {
+                            let value = $body;
+                            Cancel::check();
+                            value
+                        } with {
+                            return value => Result::Ok(value),
+                            check(resume) => {
+                                Cancel::check();
+                                if wrapping_sub(Clock::now(), start) >= limit {
+                                    Result::Err(Pulse::expired())
+                                } else {
+                                    resume(())
+                                }
+                            },
+                        }
+                    }
+                )
+            };
+            match outcome {
+                Result::Ok(value) => value,
+                Result::Err(_) => $recover,
+            }
+        }
+    }
+}
+
+test {
+    fn test_scoped_results_keep_arm_order() -> bool {
+        let x: u64 = 21;
+        let (a, b) = par {
+            wrapping_add(x, 1)
+        } and {
+            wrapping_sub(x, 1)
+        };
+        a == 22 && b == 20
+    }
+
+    fn timed(ticks: u64) -> (u64, u64) {
+        handle Clock state count = 0 in {
+            within ticks {
+                Cancel::check();
+                42u64
+            } on_timeout {
+                7u64
+            }
+        } with {
+            return (value, count) => (value, count),
+            now(count, resume) => resume(count, wrapping_add(count, 1)),
+        }
+    }
+
+    fn test_local_cancellation_and_recovery() -> bool {
+        let (immediate, none) = timed(0);
+        let (cancelled, two) = timed(1);
+        let (completed, three) = timed(3);
+        immediate == 7 && none == 0 && cancelled == 7 && two == 2 && completed == 42 && three == 3
+    }
+
+    fn delay() -> u64 eff [Clock] {
+        let _ = Clock::now();
+        2
+    }
+
+    fn test_duration_is_evaluated_once_across_clock_wrap() -> bool {
+        let (result, last) = handle Clock state tick = 18446744073709551613u64 in {
+            within delay().ms() {
+                Cancel::check();
+                0u64
+            } on_timeout {
+                42u64
+            }
+        } with {
+            return (result, tick) => (result, tick),
+            now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+        };
+        result == 42 && last == 1
+    }
+}

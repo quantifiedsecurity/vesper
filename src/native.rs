@@ -50,6 +50,8 @@ mod aggregates;
 /// Fixed-size array writes and constant tables (§5, #1091).
 #[path = "native_arrays.rs"]
 mod native_arrays;
+#[path = "native_pulse.rs"]
+mod native_pulse;
 #[path = "native_tmc.rs"]
 mod tmc;
 
@@ -2615,60 +2617,33 @@ fn define_instances_observed_with_trace<M: Module>(
                     pointers.insert(var.as_u32(), address);
                 }
             }
-            let mut c = Codegen {
+            let mut c = Codegen::new(
                 b,
                 m,
                 world,
                 ids,
                 program,
-                invariant_headers: BTreeSet::new(),
-                capabilities: BTreeMap::new(),
-                next_capability: 0,
-                closures: vec![],
-                infos: BTreeMap::new(),
-                variable_infos: BTreeMap::new(),
-                pointer_parents: BTreeMap::new(),
-                vars,
-                local_types,
-                generic_vars: generic_vars.clone(),
-                pointers,
-                narrow_homes: BTreeMap::new(),
-                handlers: vec![],
-                exits: vec![],
-                inline_depth: 0,
-                cycle_depth: 0,
-                tail_call: false,
-                sink_blocks: vec![],
-                fail_record: fail_record.map(|record| {
-                    (
-                        record,
-                        fail_instances(&f).map(|e| e.args[0].clone()).collect(),
-                    )
-                }),
-                caller_slot,
-                reuse_slots: BTreeMap::new(),
-                register_locals: BTreeSet::new(),
-                bound_params: BTreeSet::new(),
-                scalar_enums: Default::default(),
-                split: BTreeMap::new(),
-                current_call_slot: None,
-                in_fip_fn: f.fip,
-                borrowed_bind: false,
-                trace_fail,
-                trace_entry: trace_entry.map(|(e, id)| (e.to_owned(), id)),
-                session: None,
-                denorm: &denorm,
-                source_locations: options.source_locations,
-                srcloc: ir::SourceLoc::default(),
+                &denorm,
+                options.source_locations,
                 operands_only,
                 abi,
-                own_abi,
-                result_buffer: own_abi.result_words.and(sret),
-                forced_call_vars: None,
-                discard_slot: None,
-                element_writebacks: vec![],
-                wide_divisions: vec![],
-            };
+            );
+            c.vars = vars;
+            c.local_types = local_types;
+            c.generic_vars = generic_vars.clone();
+            c.pointers = pointers;
+            c.fail_record = fail_record.map(|record| {
+                (
+                    record,
+                    fail_instances(&f).map(|e| e.args[0].clone()).collect(),
+                )
+            });
+            c.caller_slot = caller_slot;
+            c.in_fip_fn = f.fip;
+            c.trace_fail = trace_fail;
+            c.trace_entry = trace_entry.map(|(e, id)| (e.to_owned(), id));
+            c.own_abi = own_abi;
+            c.result_buffer = own_abi.result_words.and(sret);
             c.set_location(f.span.start);
             // Function-value parameters bound to top-level functions by
             // this instance: bind each to that function's tag, as an
@@ -3914,6 +3889,8 @@ impl NativeInfo {
 /// Where a closure keeps one captured name from its creation to its calls.
 #[derive(Clone, Copy)]
 enum CaptureHome {
+    /// Address of a scalar lent exclusively until the scope joins.
+    Borrowed(Variable),
     /// A copy of an aggregate.
     Slot(ir::StackSlot),
     /// One word: a scalar, a handle, a function tag, or the address a lent
@@ -4020,6 +3997,7 @@ struct Codegen<'a, 'b, M: Module> {
     /// its width (the element's address variable and its type).
     narrow_homes: BTreeMap<u32, (Variable, Type)>,
     handlers: Vec<Handler>,
+    worker_operations: native_pulse::Operations,
     /// The graphs being emitted, innermost last: the targets of `return`
     /// ([`crate::ir::Op::Exit`]) by lowered function or closure name.
     exits: Vec<ExitTarget>,
@@ -4193,6 +4171,72 @@ impl Default for CodegenOptions {
         }
     }
 }
+impl<'a, 'b, M: Module> Codegen<'a, 'b, M> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        b: FunctionBuilder<'a>,
+        m: &'b mut M,
+        world: &'b World,
+        ids: &'b BTreeMap<String, FuncId>,
+        program: &'b crate::ir::Program,
+        denorm: &'b [crate::ast::Span],
+        source_locations: bool,
+        operands_only: bool,
+        abi: &'b NativeAbi,
+    ) -> Self {
+        Self {
+            b,
+            m,
+            world,
+            ids,
+            program,
+            invariant_headers: BTreeSet::new(),
+            capabilities: BTreeMap::new(),
+            next_capability: 0,
+            closures: vec![],
+            infos: BTreeMap::new(),
+            variable_infos: BTreeMap::new(),
+            pointer_parents: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            local_types: BTreeMap::new(),
+            generic_vars: BTreeMap::new(),
+            pointers: BTreeMap::new(),
+            narrow_homes: BTreeMap::new(),
+            handlers: vec![],
+            worker_operations: BTreeMap::new(),
+            exits: vec![],
+            inline_depth: 0,
+            cycle_depth: 0,
+            tail_call: false,
+            sink_blocks: vec![],
+            fail_record: None,
+            caller_slot: None,
+            reuse_slots: BTreeMap::new(),
+            register_locals: BTreeSet::new(),
+            bound_params: BTreeSet::new(),
+            scalar_enums: Default::default(),
+            split: BTreeMap::new(),
+            current_call_slot: None,
+            in_fip_fn: false,
+            borrowed_bind: false,
+            trace_fail: None,
+            trace_entry: None,
+            session: None,
+            denorm,
+            source_locations,
+            srcloc: ir::SourceLoc::default(),
+            operands_only,
+            abi,
+            own_abi: FnAbi::default(),
+            result_buffer: None,
+            forced_call_vars: None,
+            discard_slot: None,
+            element_writebacks: vec![],
+            wide_divisions: vec![],
+        }
+    }
+}
+
 impl<M: Module> Codegen<'_, '_, M> {
     /// Whether float operations at `span` run under `eff [ConstDenorm]`.
     fn flushes(&self, span: &crate::ast::Span) -> bool {
@@ -4507,6 +4551,22 @@ impl<M: Module> Codegen<'_, '_, M> {
             if let Some(var) = self.vars.get(&name).copied() {
                 let ty = self.local_types[&name].clone();
                 let layout = Layout::of(self.world, &ty)?;
+                if !layout.aggregate()
+                    && self
+                        .world
+                        .scoped_writes
+                        .get(&crate::ir::nested_name("closure", &body.span))
+                        .is_some_and(|writes| writes.contains(&name))
+                {
+                    let address = self
+                        .pointers
+                        .get(&var.as_u32())
+                        .copied()
+                        .ok_or("mutable Pulse capture has no address")?;
+                    let value = self.use_var(var);
+                    captures.push((name, ty, CaptureHome::Borrowed(address), self.info(value)));
+                    continue;
+                }
                 if !layout.aggregate() || lent.contains(&name) {
                     let value = self.use_var(var);
                     let word = self.b.declare_var(self.b.func.dfg.value_type(value));
@@ -4834,6 +4894,10 @@ impl<M: Module> Codegen<'_, '_, M> {
                     self.write_info(value, info.clone());
                     value
                 }
+                CaptureHome::Borrowed(address) => {
+                    let ptr = self.b.use_var(address);
+                    self.load(ptr, ty)?
+                }
                 CaptureHome::Slot(slot) => {
                     let ptr = self.control_stack_addr(slot, 0);
                     self.write_info(ptr, info.clone());
@@ -4846,6 +4910,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             };
             let variable = self.b.declare_var(self.b.func.dfg.value_type(value));
             self.def_var(variable, value);
+            if let CaptureHome::Borrowed(address) = *home {
+                self.pointers.insert(variable.as_u32(), address);
+            }
             self.bound_params.insert(variable.as_u32());
             self.vars.insert(name.clone(), variable);
             self.local_types.insert(name.clone(), ty.clone());
@@ -6227,7 +6294,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         // Locals this graph declares itself (a nested graph, such as a
         // handled body, shares the names its caller already has).
         let mut fresh_locals = BTreeSet::new();
-        let registers_ok = if self.operands_only {
+        let mut registers_ok = if self.operands_only {
             if let Some(hook) = crate::codegen_swap::installed().register_locals
                 && let Some(regs) = hook(self.world, f, &self.generic_vars, return_to.is_some())
             {
@@ -6246,6 +6313,25 @@ impl<M: Module> Codegen<'_, '_, M> {
         } else {
             BTreeMap::new()
         };
+        // A mutable capture needs one address on all control-flow
+        // paths, including paths that never enter the scope.
+        if !self.world.scoped_writes.is_empty() {
+            for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+                if let Op::Closure { expr, aliases, .. } = &i.op
+                    && let ExprKind::Closure { body, .. } = &expr.kind
+                    && let Some(writes) = self
+                        .world
+                        .scoped_writes
+                        .get(&crate::ir::nested_name("closure", &body.span))
+                {
+                    for name in writes {
+                        let slot = aliases.get(name).unwrap_or(name);
+                        registers_ok.remove(slot);
+                        split_ok.remove(slot);
+                    }
+                }
+            }
+        }
         for (n, t) in &f.locals {
             let ty = crate::numeric::default_type(&substitute(t, &self.generic_vars));
             let layout = Layout::of(self.world, &ty)?;
@@ -6954,6 +7040,11 @@ impl<M: Module> Codegen<'_, '_, M> {
                             into,
                             &built,
                         )?
+                    }
+                    Op::Data(name, _) if name == crate::check::OUT_STORAGE => {
+                        let home =
+                            self.home_pointer(inst.dest, &homes, &mut home_pointers, sret)?;
+                        self.destination_storage(&ty, home)?
                     }
                     Op::Data(name, fields) => {
                         let es = fields
@@ -7697,6 +7788,24 @@ impl<M: Module> Codegen<'_, '_, M> {
                 .unwrap_or(&Type::Infer),
             &self.generic_vars,
         ))
+    }
+    fn destination_storage(
+        &mut self,
+        ty: &Type,
+        home: Option<ir::Value>,
+    ) -> Result<ir::Value, String> {
+        let layout = Layout::of(self.world, ty)?;
+        if layout.aggregate() {
+            return Ok(home.unwrap_or_else(|| self.alloc_uninit(layout.size)));
+        }
+        // Scalar locals need an SSA definition before a branch. These
+        // bits are inaccessible until every live path has stored a value.
+        Ok(match ty.name() {
+            "f32" => self.b.ins().f32const(0.0),
+            "f64" => self.b.ins().f64const(0.0),
+            "u128" | "i128" => self.wide_const(0),
+            _ => self.zero(),
+        })
     }
     /// Stack storage that is written before it is read, so it is not zeroed.
     fn alloc_uninit(&mut self, size: u32) -> ir::Value {
@@ -9167,6 +9276,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                 Literal::String(s) => self.string(s)?,
                 Literal::ByteString(s) => self.byte_string_literal(s)?,
             },
+            ExprKind::Name(_)
+                if self
+                    .world
+                    .uninitialized
+                    .contains(&(e.span.start, e.span.end)) =>
+            {
+                self.destination_storage(&self.ty(e), None)?
+            }
             ExprKind::Name(n) if self.split_of(n).is_some() => self.split_read(n, &[], None)?,
             ExprKind::Name(n) => {
                 if self.world.functions.contains_key(n) && !self.vars.contains_key(n) {
@@ -11088,6 +11205,11 @@ impl<M: Module> Codegen<'_, '_, M> {
                 values.push(self.expr(&arg.expr)?);
             }
         }
+        if is_host_module::<M>()
+            && let Some(joined) = self.pulse_scope(&f, &values, &result_layout, into)?
+        {
+            return Ok(joined);
+        }
         let bound = self.bound_function_arguments(name, &f, &vars, &values);
         let (f, vars, mut values) = match bound {
             Some((vars, values)) => (concrete(self.world, name, &vars)?, vars, values),
@@ -11931,6 +12053,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             .get(&key)
             .ok_or("native effect lacks scoped evidence")?
             .clone();
+        if let Some(result) = self.worker_operation(&identity, op, &values)? {
+            return Ok(result);
+        }
         if let Some(result) = self.session_operation(&identity, effect, op, &values, &refs)? {
             return Ok(result);
         }

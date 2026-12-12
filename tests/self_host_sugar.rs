@@ -1950,6 +1950,237 @@ fn imported_programs(sources: &[String]) -> Vec<Program> {
     out
 }
 
+fn catalog_check(module: &str, program: &str) -> check::Checked {
+    let path = root().join(format!("packages/vesper-std/core/src/{module}.ves"));
+    let src = std::fs::read_to_string(path).unwrap();
+    let mut source = String::new();
+    for (start, end, _) in declarations(&src) {
+        source.push_str(&src[start..end]);
+        source.push('\n');
+    }
+    source.push_str(program);
+    let (_, parsed) = vesper::forge_frontend::parse_compiler_source(&source, false).unwrap();
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    check::check(&parsed.module)
+}
+
+#[test]
+fn catalog_morph_uses_the_consumed_allocation() {
+    use vesper::{fip::FipOp, ir, ir_opt};
+    let checked = catalog_check(
+        "fip",
+        r#"
+enum Color { Red(u64), Black(u64) }
+@fip fn flip(sink node: Box[Color]) -> Box[Color] eff [] {
+    morph sink node {
+        Color::Black(n) => Color::Red(n),
+        Color::Red(n) => Color::Black(n)
+    }
+}"#,
+    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mut program = ir::lower_world(&checked.world);
+    ir_opt::optimize(&checked.world, &mut program).unwrap();
+    let mut reuses = 0;
+    for block in &program.functions["flip"].blocks {
+        for instruction in &block.instructions {
+            if let ir::Op::Fip { op, .. } = &instruction.op {
+                match op {
+                    FipOp::BoxReuse { .. } => reuses += 1,
+                    FipOp::BoxNew | FipOp::BoxNewInCaller => panic!("morph allocated a box"),
+                }
+            }
+        }
+    }
+    assert_eq!(reuses, 1);
+}
+
+#[test]
+fn catalog_rejects_ownership_and_access_errors() {
+    let missing_close = catalog_check(
+        "chorus",
+        r#"
+linear struct Ready {}
+linear struct Pending {}
+impl Ready {
+    fn send(sink self, value: u64) -> Pending { let Ready {} = self; Pending {} }
+}
+fn run(sink ch: Ready) { send 1 on sink ch; () }
+"#,
+    );
+    assert!(
+        missing_close.diagnostics.iter().any(|d| d.code == "E0302"),
+        "{:?}",
+        missing_close.diagnostics
+    );
+    for body in [
+        "send 1 on sink ch;",
+        "recv value from sink ch;",
+        "close sink ch;",
+    ] {
+        let source = format!(
+            "copy struct Endpoint {{}}
+             impl Endpoint {{
+                fn send(in self, value:u64) -> Endpoint {{ Endpoint {{}} }}
+                fn recv(in self) -> (u64, Endpoint) {{ (1, Endpoint {{}}) }}
+                fn close(in self) {{}}
+             }}
+             fn run(ch:Endpoint) {{ {body} () }}"
+        );
+        let borrowed = catalog_check("chorus", &source);
+        assert!(
+            borrowed.diagnostics.iter().any(|d| d.code == "E0308"),
+            "{body}: {:?}",
+            borrowed.diagnostics
+        );
+    }
+    let w1c = catalog_check(
+        "silicon",
+        r#"
+copy struct Word { flag: u64 }
+impl Word { fn set(self, v: u64) -> Word { Word { flag: v } } }
+struct W1C { bits: Word }
+impl W1C {
+    fn read(in self) -> Word { self.bits }
+    fn write(inout self, word: Word) { self.bits = word; }
+}
+fn run(inout reg: W1C) { modify_reg inout reg { .set = 1 }; }
+"#,
+    );
+    assert!(
+        w1c.diagnostics
+            .iter()
+            .any(|d| d.message.contains("read_for_update")),
+        "{:?}",
+        w1c.diagnostics
+    );
+    for fields in ["a: 1", "a: 1, b: p.a"] {
+        let source = format!(
+            "copy struct Pair {{ a:u64, b:u64 }} fn run(out p:Pair) {{ emplace out p {{ {fields} }}; }}"
+        );
+        let invalid = catalog_check("mem", &source);
+        assert!(
+            invalid.diagnostics.iter().any(|d| d.code == "E1595"),
+            "{fields}: {:?}",
+            invalid.diagnostics
+        );
+    }
+}
+
+#[test]
+fn driver_matches_out_place_refusals() {
+    let src = std::fs::read_to_string(root().join("packages/vesper-std/core/src/mem.ves")).unwrap();
+    let (start, end, _) = declarations(&src)
+        .into_iter()
+        .find(|(_, _, name)| name == "emplace")
+        .unwrap();
+    for body in [
+        "emplace out p { a: 1, a: 2, b: 3 };",
+        "emplace out p[next()] { a: 1, b: 2 };",
+    ] {
+        let p = Program {
+            source: format!("{} fn run() {{ {body} }}", &src[start..end]),
+            ..Default::default()
+        };
+        let reference = rust_expand_program(&p, false);
+        assert!(
+            matches!(reference, Expansion::Diagnostic { .. }),
+            "{body}: {reference:?}"
+        );
+        assert_eq!(vesper_expand_program(&p, false), reference, "{body}");
+    }
+}
+
+#[test]
+fn driver_matches_on_manuscript_catalog() {
+    let mut issues = Vec::new();
+    for (module, body, expected) in [
+        (
+            "core/src/mem",
+            "emplace out pkt { magic: f(1, 2), crc: c };",
+            "pkt.magic",
+        ),
+        (
+            "core/src/mem",
+            "emplace out frame.pkt { a: 1, b: 2 };",
+            "frame.pkt.b",
+        ),
+        (
+            "core/src/chorus",
+            "send req on sink ch; recv ack from sink ch; close sink ch; ack",
+            "(sink ch).close",
+        ),
+        (
+            "core/src/silicon",
+            "modify_reg inout spi.ctrl { .baud = 4, .master = flag };",
+            ".master",
+        ),
+        (
+            "core/src/fip",
+            "morph sink node { Black(l, r) => Red(l, r), Red(x, y) => Black(y, x) }",
+            "Box::new",
+        ),
+        ("core/src/pulse", "par { a() } and { b() }", "Pulse::scope"),
+        (
+            "core/src/pulse",
+            "within 5.ms() { work() } on_timeout { recover() }",
+            "Pulse::timed",
+        ),
+        (
+            "verify/src/lib",
+            "ghost calc { a * (b + 1) == a * b + a; <= c; } done()",
+            "assert",
+        ),
+        ("verify/src/lib", "ghost calc { a == b; <= c }", "assert"),
+        (
+            "verify/src/lib",
+            "while lo < hi invariant lo <= hi decreases hi - lo { step(); }",
+            "loop",
+        ),
+        (
+            "verify/src/lib",
+            "while ok invariant valid() { step(); }",
+            "loop",
+        ),
+    ] {
+        let path = root().join(format!("packages/vesper-std/{module}.ves"));
+        let src = std::fs::read_to_string(path).unwrap();
+        let imports: Vec<_> = declarations(&src)
+            .into_iter()
+            .map(|(start, end, name)| (name, src[start..end].to_owned()))
+            .collect();
+        let p = Program {
+            source: format!("fn run() {{ {body} }}"),
+            visible: (0..imports.len()).collect(),
+            imports,
+            ..Default::default()
+        };
+        let reference = rust_expand_program(&p, false);
+        if let Expansion::Expanded { source, .. } = &reference {
+            let parsed = parser::rust_parse(source);
+            if expected == "Pulse::timed" {
+                // One poll on completion and one forwarded to the enclosing
+                // capability from the lexical check clause.
+                const COMPLETION_AND_FORWARD: usize = 2;
+                assert_eq!(
+                    source.matches("Cancel::check()").count(),
+                    COMPLETION_AND_FORWARD
+                );
+            }
+            if !parsed.diagnostics.is_empty() || !source.contains(expected) {
+                issues.push(format!("{body}: {source} {:?}", parsed.diagnostics));
+            }
+        } else {
+            issues.push(format!("{body}: {reference:?}"));
+        }
+        let actual = vesper_expand_program(&p, false);
+        if actual != reference {
+            issues.push(format!("{body}: {actual:?} vs {reference:?}"));
+        }
+    }
+    assert!(issues.is_empty(), "{}", issues.join("\n"));
+}
+
 #[test]
 fn driver_matches_on_the_import_examples() {
     let (programs, expanded) = check_programs(&import_examples());

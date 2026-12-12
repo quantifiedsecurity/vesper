@@ -17,8 +17,8 @@
 // value, so a return truncates all four.
 
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, TyPass, Types};
+use @vesper/check-data::names::{Names, OUT_STORAGE};
+use @vesper/check-data::types::{TyKind, TyPass, Types, substitute};
 use @vesper/check-data::world::{Adt, constructor};
 use @vesper/ffi-lowering::{S, s_new};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
@@ -5267,6 +5267,45 @@ fn call_value(inout machine: M, callee: Val) {
     fail(inout machine, "value is not callable");
 }
 
+// A checked out destination needs addressable nested records before
+// projected stores. Leaves have no user value until assigned. Build the
+// children first so the parent occupies one contiguous run of kid slots.
+fn destination_storage(inout machine: M, ty: u32, depth: u64) -> Val {
+    if depth > TYPE_DEPTH_LIMIT {
+        fail(inout machine, "out destination exceeds the type depth limit");
+        return undef();
+    }
+    let node = machine.ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.name == machine.ctx.world.k.box_ {
+        return unit();
+    }
+    let index = machine.ctx.world.lookup(node.name);
+    if index == NONE32 {
+        return unit();
+    }
+    let adt = machine.ctx.world.adt(index);
+    if adt.is_enum || adt.vn != 1 {
+        return unit();
+    }
+    let variant = machine.ctx.world.variant(w(adt.va));
+    let vars = machine.ctx.world.vars_of(in machine.ctx.types, adt, ty);
+    let mut children = ChunkSeq::new[Val]();
+    for i in 0..w(variant.fc) {
+        let field = machine.ctx.world.field(add(w(variant.fa), i));
+        let child = substitute(inout machine.ctx.types, field.ty, in vars);
+        children.push(destination_storage(inout machine, child, inc(depth)));
+        if machine.failed {
+            return undef();
+        }
+    }
+    let start = machine.kids.len();
+    for i in 0..w(variant.fc) {
+        let field = machine.ctx.world.field(add(w(variant.fa), i));
+        push_kid(inout machine, field.name, children.try_get(i).unwrap_or(undef()));
+    }
+    make(inout machine, T_DATA, variant.name, start)
+}
+
 // One `ir_step` of the current activation.
 fn step(inout machine: M) {
     let block = machine.program.block(machine.frame.block);
@@ -5478,6 +5517,10 @@ fn step(inout machine: M) {
             return;
         }
         result = make(inout machine, T_TUPLE, 0, kid_start);
+    } else if op == Op::Data
+        && spells(in machine, n32(machine.program.op(operand_at)), in OUT_STORAGE)
+    {
+        result = destination_storage(inout machine, inst.ty, 0);
     } else if op == Op::Data {
         let ctor_code = u64_at(in machine.aux, inst_id);
         if ctor_code == 0 {

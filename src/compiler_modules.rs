@@ -79,6 +79,7 @@ pub mod pact_frontend;
 /// `vesper-publish` tool (crates/vesper-tools).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod proof_commands;
+mod proof_input;
 pub mod regions;
 mod rest_patterns;
 pub mod runtime;
@@ -96,6 +97,7 @@ pub mod test_mutants;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod test_report;
 pub mod tiled;
+pub mod tool_commands;
 pub mod tooling;
 pub mod trace_effects;
 mod type_aliases;

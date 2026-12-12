@@ -15,7 +15,10 @@ use @vesper/check-data::util::{
     u64_at, w
 };
 use @vesper/check-data::world::{World, set_by_symbol};
-use @vesper/check-lower-input::{OptimizerTypes, TensorModule, optimizer_rows, tensor_module_of};
+use @vesper/check-lower-input::{
+    OptimizerTypes, TensorModule, optimizer_rows, tensor_module_of, lower_package_destinations,
+    package_destinations, record_package_destinations
+};
 use @vesper/optimize::{optimize_checked};
 use @vesper/place-ir::{Program};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl};
@@ -50,6 +53,7 @@ use self::traits::{
     mark_for_instantiation, mono_plan, mono_plan_new
 };
 use self::facts::{record_failure_ops};
+use self::fip::{verify_reuse};
 use self::handler_moves::{infer_handler_moves};
 use self::handler_rows::{infer_handler_rows};
 use self::tables::{lower_table_reads, restore_seq_eq};
@@ -64,7 +68,7 @@ use self::ffi::{
 };
 use self::loader::{
     PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph_generated,
-    encode_discovered_graph_profile, encode_library_export_graph, load_package_graph_bytes_profile
+    encode_checked_graph, encode_library_export_graph
 };
 pub use self::loader::{GeneratedModule};
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
@@ -74,7 +78,7 @@ use self::sugar_policy::{
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{
-    LinearCode, check_generator_sequence_loans, check_linear, check_region_linear,
+    LinearCode, check_generator_sequence_loans, check_linear, check_region_linear, scope_blocks,
     write_linear_fault
 };
 pub use self::memory_profile::{profile_heap, profile_peak_sites};
@@ -159,7 +163,14 @@ const ASCII_NINE: u8 = 57;
 /// Load, assemble, and collect declarations of a Loom package from `root_dir`
 /// via `@vesper-std/fs`, returning `(module_count, fn_count, adt_count, diagnostic_bytes)`.
 pub fn stage2_collect_dir(in root_dir: Str) -> (u64, u64, u64, u64) eff [Ffi[StdFs]] {
-    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), false, false) {
+    let mut detail = ChunkSeq::new[u8]();
+    let encoded = match load_graph_compact(
+        in root_dir.as_bytes(),
+        in "".as_bytes(),
+        false,
+        false,
+        inout detail
+    ) {
         Option::Some(b) => b,
         Option::None => {
             return (0, 0, 0, 0);
@@ -385,6 +396,8 @@ fn write_policy_diagnostic(problem: PolicyFailure, inout msg: ChunkSeq[u8]) {
         msg.extend(in CODEGEN_EFFECT_MESSAGE.as_bytes());
     } else if problem.kind == PolicyFailureKind::Effect {
         msg.extend(in "E0144: sugar rule introduces an effect outside its emits row".as_bytes());
+    } else if problem.kind == PolicyFailureKind::Unhandled {
+        msg.extend(in "E0401: unhandled effect in a scoped computation".as_bytes());
     } else {
         match problem.origin {
             Option::Some(_) =>
@@ -429,7 +442,8 @@ fn load_graph_compact(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     traits: bool,
-    workers: bool
+    workers: bool,
+    inout detail: ChunkSeq[u8]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let discovered: Option[PackageGraph] = Option::None;
     load_graph_compact_with(
@@ -438,7 +452,8 @@ fn load_graph_compact(
         in NO_ROOT_EXTRA.as_bytes(),
         traits,
         workers,
-        in discovered
+        in discovered,
+        inout detail
     )
 }
 
@@ -451,13 +466,16 @@ fn graph_bytes(
     in root_extra: Slice[u8],
     traits: bool,
     workers: bool,
-    in discovered: Option[PackageGraph]
+    in discovered: Option[PackageGraph],
+    inout detail: ChunkSeq[u8]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     match discovered {
         Option::Some(graph) =>
-            encode_discovered_graph_profile(in graph, in os, in root_extra, traits, workers),
-        Option::None =>
-            load_package_graph_bytes_profile(in root_dir, in os, in root_extra, traits, workers),
+            encode_checked_graph(in graph, in os, in root_extra, traits, workers, inout detail),
+        Option::None => {
+            let graph = discover_package_graph(in root_dir)?;
+            encode_checked_graph(in graph, in os, in root_extra, traits, workers, inout detail)
+        },
     }
 }
 
@@ -467,10 +485,19 @@ fn load_graph_compact_with(
     in root_extra: Slice[u8],
     traits: bool,
     workers: bool,
-    in discovered: Option[PackageGraph]
+    in discovered: Option[PackageGraph],
+    inout detail: ChunkSeq[u8]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if stage2_heap_mark() == 0 {
-        return graph_bytes(in root_dir, in os, in root_extra, traits, workers, in discovered);
+        return graph_bytes(
+            in root_dir,
+            in os,
+            in root_extra,
+            traits,
+            workers,
+            in discovered,
+            inout detail
+        );
     }
     let mut hole = ChunkSeq::new[u8]();
     hole.reserve(LOAD_KEEP_BYTES);
@@ -481,7 +508,8 @@ fn load_graph_compact_with(
         in root_extra,
         traits,
         workers,
-        in discovered
+        in discovered,
+        inout detail
     ) {
         Option::Some(b) => b,
         Option::None => {
@@ -572,21 +600,33 @@ fn move_front_to_perm(
     if m_front == 0 || front_perm >= m_front {
         return (ir_ast0, names0, types0, world0, sugar0, objects, 0, false);
     }
+    // Measure a self-contained copy before touching the reserved space.
+    // Large CLI graphs exceed the reservation. Once the copy exists, the
+    // assembly scratch below it is also available for the compacted tables.
+    // Never overwrite the source of a clone or reset into a live table.
+    let top = stage2_heap_mark();
+    let ir_t = ir_ast0.deep_clone_in_heap();
+    let names_t = names0.deep_clone_in_heap();
+    let types_t = types0.deep_clone_in_heap();
+    let world_t = world0.deep_clone_in_heap();
+    let sugar_t = copy_inputs(in sugar0);
+    let objects_t = copy_dyn_out(in objects);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < m_front || need >= wrapping_sub(top, front_perm) {
+        stage2_heap_reset(top);
+        return (ir_ast0, names0, types0, world0, sugar0, objects, need, false);
+    }
     let s_front = stage2_heap_swap(front_perm);
-    let ir_c = ir_ast0.deep_clone_in_heap();
-    let names_c = names0.deep_clone_in_heap();
-    let types_c = types0.deep_clone_in_heap();
-    let world_c = world0.deep_clone_in_heap();
-    let sugar_c = copy_inputs(in sugar0);
-    let objects_c = copy_dyn_out(in objects);
+    let ir_c = ir_t.deep_clone_in_heap();
+    let names_c = names_t.deep_clone_in_heap();
+    let types_c = types_t.deep_clone_in_heap();
+    let world_c = world_t.deep_clone_in_heap();
+    let sugar_c = copy_inputs(in sugar_t);
+    let objects_c = copy_dyn_out(in objects_t);
     let front_after = stage2_heap_mark();
     let _ = stage2_heap_swap(s_front);
     let used = wrapping_sub(front_after, front_perm);
-    if front_after < m_front {
-        (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
-    } else {
-        (ir_ast0, names0, types0, world0, sugar0, objects, used, false)
-    }
+    (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
 }
 
 // The front end's permanent region (`stage2_lower_entry`,
@@ -896,13 +936,24 @@ fn lower_dir_with_modules(
     let mut generated_indices = ChunkSeq::new[u64]();
     profile_heap(profile, in "encode_package_graph");
     let graph = if generated.len() == 0 {
-        load_graph_compact_with(in root_dir, in os, in root_extra, true, true, in discovered)
+        load_graph_compact_with(
+            in root_dir,
+            in os,
+            in root_extra,
+            true,
+            true,
+            in discovered,
+            inout err
+        )
     } else {
         load_codegen_graph(in root_dir, in os, in root_extra, in generated, inout generated_indices)
     };
     let encoded = match graph {
         Option::Some(b) => b,
         Option::None => {
+            if err.len() != 0 {
+                return Option::None;
+            }
             if generated.len() == 0 {
                 err.extend(in "load_package_graph".as_bytes());
             } else {
@@ -1331,7 +1382,7 @@ fn lower_assembled_dir(
             // A library with deferred generator shells is lowered type-aware
             // first. A front with precomputed declarations was collected
             // before the rewrite and keeps its shells as ordinary functions.
-            if !lower_deferred_shells(inout mods, Option::None, inout err) {
+            if !prepare_modules(inout mods, Option::None, inout err) {
                 return (Option::None, err);
             }
             front_with_traits(
@@ -1455,6 +1506,7 @@ fn lower_assembled_dir(
         nmap: ChunkSeq::new[u32]()
     };
     profile_heap(profile, in "check_linearity");
+    scope_blocks(inout ir_ast, in c);
     let linear_fault = check_region_linear(in ir_ast, inout c);
     if linear_fault.code != LinearCode::None {
         write_linear_fault(in c.names, linear_fault, inout err);
@@ -1523,11 +1575,24 @@ fn rows_of_nested(inout low: L, top_fns: u64) {
 // all of this. The probe's own diagnostics are not reported: the callers of a
 // shell see the wrong result type there, and the real pipeline checks the
 // rewritten modules.
-fn lower_deferred_shells(
+fn prepare_modules(
     inout mods: ChunkSeq[AssembledModule],
     prelude: Option[u32],
     inout err: ChunkSeq[u8]
 ) -> bool eff [Ffi[StdFs]] {
+    let mut formals = package_destinations();
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            record_package_destinations(in module.ast, inout formals);
+        }
+    }
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if !lower_package_destinations(inout module.ast, in formals, inout err) {
+                return false;
+            }
+        }
+    }
     if !modules_have_shells(in mods) {
         return true;
     }
@@ -1962,9 +2027,21 @@ fn stage2_lower_entry_impl(
 ) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
     let native = target == LowerTarget::Native;
-    let encoded = match load_graph_compact(in root_dir.as_bytes(), in "".as_bytes(), true, native) {
+    let mut detail = ChunkSeq::new[u8]();
+    let encoded = match load_graph_compact(
+        in root_dir.as_bytes(),
+        in "".as_bytes(),
+        true,
+        native,
+        inout detail
+    ) {
         Option::Some(b) => b,
         Option::None => {
+            if detail.len() != 0 {
+                write_err_header(in out_wasm, in "verification", in detail.as_slice());
+                fault = (FRONTEND_FAILED, detail.len());
+                return Option::None;
+            }
             let mut d = ChunkSeq::new[u8]();
             d.extend(in "load_package_graph_bytes returned None for root_dir=".as_bytes());
             d.extend(in root_dir.as_bytes());
@@ -2025,7 +2102,7 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     let mut detail = ChunkSeq::new[u8]();
-    if !lower_deferred_shells(inout mods, prelude, inout detail) {
+    if !prepare_modules(inout mods, prelude, inout detail) {
         write_err_header(in out_wasm, in "typecheck", in detail.as_slice());
         fault = (FRONTEND_FAILED, detail.len());
         return Option::None;
@@ -2104,7 +2181,14 @@ fn stage2_lower_entry_impl(
         stage_log.extend(in " MiB\n".as_bytes());
     }
     if front_ok {
-        stage2_heap_reset(m_front);
+        let live_end = wrapping_add(front_perm, front_used);
+        stage2_heap_reset(
+            if live_end > m_front {
+                live_end
+            } else {
+                m_front
+            }
+        );
         write_stage(want_syms, in out_wasm, in "typecheck_ast (front_reset=ok)", inout stage_log);
     } else if m_front != 0 {
         write_stage(
@@ -2161,6 +2245,7 @@ fn stage2_lower_entry_impl(
         nmap: ChunkSeq::new[u32]()
     };
     write_stage(want_syms, in out_wasm, in "linearity", inout stage_log);
+    scope_blocks(inout ir_ast, in c);
     let linear_fault = check_linear(in ir_ast, inout c);
     if linear_fault.code != LinearCode::None {
         let mut detail = ChunkSeq::new[u8]();
@@ -2193,6 +2278,12 @@ fn stage2_lower_entry_impl(
     }
     lower_all(inout low);
     rows_of_nested(inout low, top_fns);
+    if !verify_reuse(inout low) {
+        let message = "@fip allocation has no compatible consumed Box on every incoming path";
+        write_err_header(in out_wasm, in "fip", in message.as_bytes());
+        fault = (FRONTEND_FAILED, message.len());
+        return Option::None;
+    }
     Option::Some(low)
 }
 

@@ -1358,8 +1358,26 @@ impl Loader<'_> {
                 };
                 (text, parsed)
             };
-            let mut parsed = parsed;
-            let sugar = sugar::ModuleSugar::discover(&text, &mut parsed, include_tests);
+            let (mut text, mut parsed) = (text, parsed);
+            let mut rejected = false;
+            if !parsed.diagnostics.is_empty() {
+                match crate::proof_input::prepare(&text) {
+                    Ok(Some(executable)) => {
+                        text = executable;
+                        parsed = crate::parser::parse_for_package(&text, include_tests);
+                    }
+                    Ok(None) => {}
+                    Err(diagnostic) => {
+                        parsed.diagnostics = vec![diagnostic];
+                        rejected = true;
+                    }
+                }
+            }
+            let sugar = if rejected {
+                sugar::ModuleSugar::default()
+            } else {
+                sugar::ModuleSugar::discover(&text, &mut parsed, include_tests)
+            };
             let id = PackageFileId {
                 package: name.as_str().to_owned(),
                 relative: path

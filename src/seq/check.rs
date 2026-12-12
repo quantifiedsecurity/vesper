@@ -438,7 +438,28 @@ impl Checker<'_> {
         let loan_base = self.loans.len();
         let receiver_pass = element_view.unwrap_or(op.receiver_pass());
         self.check_receiver_mode(base, receiver_pass);
-        self.seq_receiver(base, env, receiver_pass);
+        let filling = Place::from_expr(base).filter(|p| {
+            op == SeqOp::Fill
+                && is_slice_type(&base_ty)
+                && env.bindings.get(&p.root).is_some_and(|b| b.slot.is_some())
+        });
+        if op == SeqOp::SliceLen
+            && let ExprKind::Name(name) = &base.kind
+            && env
+                .bindings
+                .get(name)
+                .is_some_and(|b| b.slot.is_some() && is_slice_type(&b.ty))
+        {
+            // Descriptor metadata is immutable across loans of the elements.
+            self.types
+                .insert((base.span.start, base.span.end), base_ty.clone());
+        } else if let Some(p) = &filling {
+            let t = self.check_place(p, env, Usage::Borrow(Pass::Inout), base.span.clone(), true);
+            self.types.insert((base.span.start, base.span.end), t);
+            self.loans.push((p.clone(), Pass::Out, base.span.clone()));
+        } else {
+            self.seq_receiver(base, env, receiver_pass);
+        }
         // The view's source stays borrowed `in` while the arguments are
         // evaluated, so they cannot move or update it.
         if view.is_some()
@@ -644,6 +665,9 @@ impl Checker<'_> {
             }
         }
         self.loans.truncate(loan_base);
+        if let Some(p) = &filling {
+            self.init_out(env, p, &base.span);
+        }
         if op.fallible() {
             self.primitive_failure(env, span);
         }
@@ -872,7 +896,7 @@ impl Checker<'_> {
                 span.clone(),
             ),
             // The view is borrowed as the parameter borrows it.
-            Some(Pass::Inout) => inout = true,
+            Some(Pass::Inout | Pass::Out) => inout = true,
             Some(_) => {}
         }
         if bounds.is_none() && !is_seq_type(&base_ty) && base_ty != Type::Infer {
@@ -908,7 +932,36 @@ impl Checker<'_> {
                     Some((lo, hi)) => interval_segment(lo, hi),
                     None => WHOLE_SEGMENT.into(),
                 });
-                self.place(&p, env, usage, base.span.clone());
+                let forwarding = is_slice_type(&base_ty)
+                    && self.slice_args.get(&(span.start, span.end)) == Some(&Pass::Out);
+                self.check_place(&p, env, usage, base.span.clone(), forwarding);
+                if let Some((lo, hi)) = bounds {
+                    for child in &mut self.child_loans {
+                        let Some((loan, _, site)) = child.accesses.last_mut() else {
+                            continue;
+                        };
+                        if *site != base.span || *loan != p {
+                            continue;
+                        }
+                        // Only an immutable capture denotes the same bound
+                        // across both arms. A local can shadow that name.
+                        let key = |e: &Expr| {
+                            if matches!(e.kind, ExprKind::Literal(Literal::Int(_)))
+                                || Place::from_expr(e).is_some_and(|q| {
+                                    env.bindings.get(&q.root).is_some_and(|b| {
+                                        (b.frozen || b.pass == Pass::In)
+                                            && child.bindings.get(&q.root) == Some(&b.span)
+                                    })
+                                })
+                            {
+                                render_bound(e)
+                            } else {
+                                format!("#{}", e.span.start)
+                            }
+                        };
+                        *loan.path.last_mut().unwrap() = format!("[{}..{}]", key(lo), key(hi));
+                    }
+                }
                 self.types
                     .insert((base.span.start, base.span.end), base_ty.clone());
             }

@@ -20,7 +20,7 @@ use @vesper/front::parse::{hard_depth, parse_surface_tokens};
 use @vesper/front::source_macro::{macro_limits_default, parse_macro_surface_tokens};
 use @vesper-std/fmt::{fmt, write_str, write_u64};
 use @vesper-std/toml::debug::{put_debug_str};
-use @vesper/sugar::driver::{expand_words, imports_none};
+use @vesper/sugar::driver::{ForgeRange, ForgeRegion, expand_words, imports_none};
 use @vesper/driver::{remap_diagnostics_stream};
 use @vesper/driver::diagnostics::{diagnostic_map_coverage};
 use @vesper/diagnostics::{prepare_check, terminal, Caps, Failure, Res, Sizes, Totals};
@@ -579,9 +579,57 @@ fn skip_word_text(in w: ChunkSeq[u64], inout at: u64) {
     at = wrapping_add(wrapping_add(at, 1), len);
 }
 
+fn policy_range(in w: ChunkSeq[u64], inout at: u64) -> ForgeRange {
+    let start = next_word(in w, inout at);
+    let end = next_word(in w, inout at);
+    ForgeRange { start, end, pass: 0 }
+}
+
+// Preserve the region records supplied by expand_words. The standalone
+// checker consumes these before lowering, just as the Forge command does.
+pub fn expansion_regions(in w: ChunkSeq[u64]) -> ChunkSeq[ForgeRegion] {
+    let mut regions = ChunkSeq::new[ForgeRegion]();
+    let mut at: u64 = 1;
+    skip_word_text(in w, inout at);
+    skip_word_text(in w, inout at);
+    let count = next_word(in w, inout at);
+    for _ in 0..count {
+        let span = policy_range(in w, inout at);
+        let mut holes = ChunkSeq::new[ForgeRange]();
+        let hole_count = next_word(in w, inout at);
+        for _ in 0..hole_count {
+            holes.push(policy_range(in w, inout at));
+        }
+        let mut places = ChunkSeq::new[ForgeRange]();
+        let place_count = next_word(in w, inout at);
+        for _ in 0..place_count {
+            let mut place = policy_range(in w, inout at);
+            place.pass = next_word(in w, inout at);
+            places.push(place);
+        }
+        let mut emits = ChunkSeq::new[u8]();
+        put_word_bytes(inout emits, in w, inout at);
+        let call = policy_range(in w, inout at);
+        let rule = policy_range(in w, inout at);
+        // The import index is absent for standalone sources.
+        at = wrapping_add(at, 1);
+        regions.push(ForgeRegion { span, holes, places, emits, call, rule });
+    }
+    regions
+}
+
 // The expansion's source map from `expand_words`: its mappings (expanded
 // span, original span, copied) as `SourceMapSegment`s.
 pub fn expansion_map(in w: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    mapping_rows(in w, false)
+}
+
+// original_span_words consumes the copied flag as stored by expand_words.
+pub fn expansion_origins(in w: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    mapping_rows(in w, true)
+}
+
+fn mapping_rows(in w: ChunkSeq[u64], raw: bool) -> ChunkSeq[u64] {
     let mut at: u64 = 1;
     skip_word_text(in w, inout at);
     skip_word_text(in w, inout at);
@@ -603,7 +651,9 @@ pub fn expansion_map(in w: ChunkSeq[u64]) -> ChunkSeq[u64] {
         }
         let copied = next_word(in w, inout at);
         map.push(
-            if copied != 0 {
+            if raw {
+                copied
+            } else if copied != 0 {
                 MAP_KIND_SOURCE
             } else {
                 MAP_KIND_GENERATED
@@ -854,7 +904,7 @@ const UTF8_CONT_TAG: u8 = 128;
 
 // `expand_words`' first word: no sugar, or the expansion's diagnostic.
 pub const SUGAR_NONE: u64 = 0;
-const SUGAR_EXPANDED: u64 = 1;
+pub const SUGAR_EXPANDED: u64 = 1;
 const SUGAR_ERROR: u64 = 2;
 
 // The report tags of driver/front.rs (`emit_report` in lib.ves reads them).

@@ -297,6 +297,15 @@ impl Checker<'_> {
             if after.span != before.span {
                 continue;
             }
+            if before.slot != after.slot {
+                self.error(
+                    super::OUT_ERROR,
+                    format!(
+                        "out destination '{name}' may be initialized again on the next iteration"
+                    ),
+                    span.clone(),
+                );
+            }
             if let Some(path) = after.moved.iter().find(|p| !before.moved.contains(p)) {
                 let place = std::iter::once(name.as_str())
                     .chain(path.iter().map(String::as_str))
@@ -656,6 +665,9 @@ impl Checker<'_> {
             }
         }
         let names = env.bindings.keys().cloned().collect();
+        if actual.name() != "Never" {
+            self.out_return(env, &span);
+        }
         self.exhaust(env, names, span.clone());
         if let Some(ControlFrame::Function { returned, .. }) = self
             .control

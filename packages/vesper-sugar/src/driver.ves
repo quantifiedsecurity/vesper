@@ -20,7 +20,7 @@
 use @vesper/ast::{Ast, ConfNode, ImplNode, ItemNode, expr_at, list_at, list_len, none, pat_at};
 use @vesper/ast::lower::{lower_source, lower_surface_parsed};
 use @vesper-std/arena::{idx_from_raw};
-use @vesper/front::{Diags, P};
+use @vesper/front::{Diags, P, Tokens};
 use @vesper/front::lex::{
     lex_sugar_raw_with_limits, lex_sugar_with_limits, max_diagnostics, max_source_bytes, max_tokens,
     token_end, trivia_kind
@@ -30,12 +30,12 @@ use @vesper/front::parse::{hard_depth, parse_surface_tokens};
 use @vesper/front::source_macro::{macro_limits_default, parse_macro_surface_tokens};
 use @vesper/front::tree::{NodeKind};
 use @vesper/front::kinds::{
-    k_amp, k_amp_eq, k_and, k_arrow, k_caret, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add,
-    k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_colon, k_dot,
-    k_eff, k_eq_eq, k_ge, k_gt, k_l_brace, k_l_paren, k_le, k_linear, k_lower, k_lt, k_minus,
-    k_minus_eq, k_ne, k_or, k_percent, k_percent_eq, k_pipe, k_pipe_eq, k_plus, k_plus_eq,
-    k_question, k_r_brace, k_shl, k_shr, k_slash, k_slash_eq, k_star, k_star_eq, k_state, k_upper,
-    k_with, k_colon_colon
+    k_fat_arrow, k_r_paren, k_comma, k_l_bracket, k_r_bracket, k_amp, k_amp_eq, k_and, k_arrow,
+    k_caret, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add,
+    k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_colon, k_dot, k_eff, k_eq_eq, k_ge, k_gt,
+    k_l_brace, k_l_paren, k_le, k_linear, k_lower, k_lt, k_minus, k_minus_eq, k_ne, k_or, k_percent,
+    k_percent_eq, k_pipe, k_pipe_eq, k_plus, k_plus_eq, k_question, k_r_brace, k_shl, k_shr,
+    k_slash, k_slash_eq, k_star, k_star_eq, k_state, k_upper, k_with, k_colon_colon
 };
 use self::flow::{
     Rd, arg_of, clause_of, fn_of, name_byte, name_len, param_of, parameter_name_token, render,
@@ -169,13 +169,13 @@ fn ends_with_semi(in bytes: ChunkSeq[u8], start: u64, end: u64) -> bool {
 // A `Diagnostic`: code, message, span and related labels.
 pub struct Dg {
     failed: bool,
-    code: ChunkSeq[u8],
-    msg: ChunkSeq[u8],
-    span_start: u64,
-    span_end: u64,
+    pub code: ChunkSeq[u8],
+    pub msg: ChunkSeq[u8],
+    pub span_start: u64,
+    pub span_end: u64,
     // Related labels as rows (start, end, message first, message length).
-    labels: ChunkSeq[u64],
-    label_text: ChunkSeq[u8]
+    pub labels: ChunkSeq[u64],
+    pub label_text: ChunkSeq[u8]
 }
 
 fn dg_ok() -> Dg {
@@ -409,8 +409,7 @@ pub fn call_node(kind: u8) -> bool {
         || kind == N_TAGGED_LITERAL
 }
 
-fn expandable_call(in state: St, in registry: Reg, in cst: Cst, node: u64) -> bool {
-    let kind = node_at(in cst, node).kind;
+fn expandable_call(in state: St, in registry: Reg, in cst: Cst, node: u64, kind: u8) -> bool {
     if call_node(kind) {
         return true;
     }
@@ -721,7 +720,7 @@ fn bootstrap_intrinsic_name(in source: ChunkSeq[u8], start: u64, end: u64) -> bo
 }
 
 fn bootstrap_reserved_name(in source: ChunkSeq[u8], start: u64, end: u64) -> bool {
-    bootstrap_word_in(in source, start, end, in "Option None Some")
+    bootstrap_word_in(in source, start, end, in "Option None Some Box")
         || bootstrap_intrinsic_name(in source, start, end)
 }
 
@@ -1566,6 +1565,20 @@ fn nmaps(in state: St) -> u64 {
     state.maps.len() / MAP_WORDS
 }
 
+pub fn mapping_count(in maps: ChunkSeq[u64]) -> u64 {
+    maps.len() / MAP_WORDS
+}
+
+pub fn mapping(in maps: ChunkSeq[u64], row: u64) -> (u64, u64, u64, u64, bool) {
+    (
+        map_word(in maps, row, MAP_EXPANDED_START),
+        map_word(in maps, row, MAP_EXPANDED_END),
+        map_word(in maps, row, MAP_ORIGINAL_START),
+        map_word(in maps, row, MAP_ORIGINAL_END),
+        map_word(in maps, row, MAP_COPIED) != 0
+    )
+}
+
 fn mp(in state: St, row: u64, field: u64) -> u64 {
     map_word(in state.maps, row, field)
 }
@@ -1641,28 +1654,43 @@ fn original_span(in state: St, start: u64, end: u64) -> (u64, u64) {
     original_span_words(in state.maps, start, end)
 }
 
+// Rows are sorted in expanded byte order, even when a template rearranges
+// the original source. Find both ends without rescanning preceding rows.
+fn partition_maps(in maps: ChunkSeq[u64], offset: u64, start_bound: bool) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = mapping_count(in maps);
+    loop {
+        if lo >= hi {
+            return lo;
+        }
+        let mid = add(lo, sub(hi, lo) / 2);
+        let before = if start_bound {
+            map_word(in maps, mid, MAP_EXPANDED_END) <= offset
+        } else {
+            map_word(in maps, mid, MAP_EXPANDED_START) < offset
+        };
+        if before {
+            lo = inc(mid);
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+pub fn first_mapping(in maps: ChunkSeq[u64], start: u64) -> u64 {
+    partition_maps(in maps, start, true)
+}
+
 // Project an expanded range through the mappings returned by expand_module.
 pub fn original_span_words(in maps: ChunkSeq[u64], start: u64, end: u64) -> (u64, u64) {
-    let n = maps.len() / MAP_WORDS;
-    let mut first_map: u64 = 0;
-    loop {
-        if first_map >= n || map_word(in maps, first_map, MAP_EXPANDED_END) > start {
-            break;
-        }
-        first_map = inc(first_map);
-    }
+    let n = mapping_count(in maps);
+    let first_map = first_mapping(in maps, start);
     if first_map < n {
         let (first_start, first_end) = project(in maps, first_map, start, start);
         if start == end {
             return (first_start, first_end);
         }
-        let mut end_map: u64 = 0;
-        loop {
-            if end_map >= n || map_word(in maps, end_map, MAP_EXPANDED_START) >= end {
-                break;
-            }
-            end_map = inc(end_map);
-        }
+        let end_map = partition_maps(in maps, end, false);
         let last = if end_map == 0 { 0 } else { sub(end_map, 1) };
         let (last_start, last_end) = project(in maps, last, end, end);
         let lo = if first_start < last_start {
@@ -2536,6 +2564,87 @@ pub struct Ex {
     registry: Reg
 }
 
+// These ranges are in the sugar output, before the quotation pass.
+// Call and rule sites already address the original source document.
+pub copy struct ForgeRange {
+    start: u64,
+    end: u64,
+    pass: u64
+}
+
+pub struct ForgeRegion {
+    span: ForgeRange,
+    holes: ChunkSeq[ForgeRange],
+    places: ChunkSeq[ForgeRange],
+    emits: ChunkSeq[u8],
+    call: ForgeRange,
+    rule: ForgeRange
+}
+
+const REGION_PLACE_START: u64 = 4;
+const REGION_PLACE_COUNT: u64 = 5;
+const REGION_DEFINITION: u64 = 6;
+const PLACE_STRIDE: u64 = 3;
+const PLACE_PASS: u64 = 2;
+const EMITS_START: u64 = 7;
+const EMITS_LENGTH: u64 = 8;
+
+fn forge_regions(in state: St, in registry: Reg) -> ChunkSeq[ForgeRegion] {
+    let mut regions = ChunkSeq::new[ForgeRegion]();
+    for i in 0..nregs(in state) {
+        let (start, end, first, count) = reverse_region_bounds(in state, i);
+        let (cs, ce, rs, re, _) = reverse_region(in state, i);
+        let mut holes = ChunkSeq::new[ForgeRange]();
+        for j in first..add(first, count) {
+            let (lo, hi) = reverse_hole(in state, j);
+            holes.push(ForgeRange { start: lo, end: hi, pass: NONE });
+        }
+        let mut places = ChunkSeq::new[ForgeRange]();
+        let base = rg(in state, i, REGION_PLACE_START);
+        for j in base..add(base, rg(in state, i, REGION_PLACE_COUNT)) {
+            let at = wrapping_mul(j, PLACE_STRIDE);
+            places.push(ForgeRange {
+                start: w64(in state.places, at),
+                end: w64(in state.places, inc(at)),
+                pass: w64(in state.places, add(at, PLACE_PASS))
+            });
+        }
+        let def = rg(in state, i, REGION_DEFINITION);
+        let offset = df(in registry, def, EMITS_START);
+        let emits = if offset == NONE {
+            ChunkSeq::new[u8]()
+        } else {
+            pool_text(in registry, offset, df(in registry, def, EMITS_LENGTH))
+        };
+        regions.push(ForgeRegion {
+            span: ForgeRange { start, end, pass: NONE },
+            holes,
+            places,
+            emits,
+            call: ForgeRange { start: cs, end: ce, pass: NONE },
+            rule: ForgeRange { start: rs, end: re, pass: NONE }
+        });
+    }
+    regions
+}
+
+// Standalone Forge input. Keep mappings through the second (Expr macro)
+// expansion. A module with no declarations keeps its original bytes.
+pub fn expand_for_forge(
+    in source: ChunkSeq[u8]
+) -> Result[Option[(ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[ForgeRegion])], Dg] {
+    let imports = imports_none();
+    let x = expand(in source, in imports, false);
+    if x.diag.failed {
+        return Result::Err(x.diag);
+    }
+    if !x.changed {
+        return Result::Ok(Option::None);
+    }
+    let regions = forge_regions(in x.state, in x.registry);
+    Result::Ok(Option::Some((x.state.src, x.state.maps, regions)))
+}
+
 fn ex_err(sink outcome: Dg, sink state: St, sink registry: Reg) -> Ex {
     Ex { diag: outcome, changed: false, state: state, registry: registry }
 }
@@ -2609,7 +2718,7 @@ pub fn expand_bounded(
             macro_syntax = macro_syntax
                 || kind == NodeKind::SurfaceMacroCall
                 || kind == NodeKind::SurfaceMacroDecl;
-            if expandable_call(in state, in registry, in parsed.cst, node_index) {
+            if expandable_call(in state, in registry, in parsed.cst, node_index, kind) {
                 calls.push(node_index);
                 starts.push(sig_start(in parsed.cst, node_index));
             }
@@ -2700,7 +2809,8 @@ pub fn expand_bounded(
             calls.clear();
             starts.clear();
             for node in 0..cst.nodes.len() {
-                if expandable_call(in state, in registry, in cst, node) {
+                let kind = node_at(in cst, node).kind;
+                if expandable_call(in state, in registry, in cst, node, kind) {
                     calls.push(node);
                     starts.push(sig_start(in cst, node));
                 }
@@ -2708,10 +2818,7 @@ pub fn expand_bounded(
         }
         let mut skip_to: u64 = 0;
         // Pending calls as forest nodes; nested reparses join the forest.
-        let mut pending = ChunkSeq::new[u64]();
-        for q in 0..calls.len() {
-            pending.push(w64(in calls, q));
-        }
+        let mut pending = calls;
         let mut forest = cst;
         let mut head: u64 = 0;
         loop {
@@ -2737,10 +2844,7 @@ pub fn expand_bounded(
             }
             if step.calls.len() != 0 {
                 // Splice the nested calls in front of the queue, in order.
-                let mut front = ChunkSeq::new[u64]();
-                for q in 0..step.calls.len() {
-                    front.push(w64(in step.calls, q));
-                }
+                let mut front = step.calls;
                 for q in head..pending.len() {
                     front.push(w64(in pending, q));
                 }
@@ -3075,7 +3179,8 @@ fn expand_call(
                 }
                 let mut found = ChunkSeq::new[u64]();
                 for nested_node in 0..inside.cst.nodes.len() {
-                    if expandable_call(in state, in registry, in inside.cst, nested_node) {
+                    let kind = node_at(in inside.cst, nested_node).kind;
+                    if expandable_call(in state, in registry, in inside.cst, nested_node, kind) {
                         found.push(nested_node);
                     }
                 }
@@ -4937,7 +5042,7 @@ pub fn expand_bootstrap_module(
 // Words an imported template may use outside its holes that never name a
 // module's own item: contextual keywords and the prelude every module sees
 // alike. Any other free name is reported to the caller of `expand_module`.
-const SHARED_FREE_NAMES: Str = "mut loop break continue for while as where test use model Option Some None Result Ok Err Never Str ChunkSeq Slice bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 _";
+const SHARED_FREE_NAMES: Str = "mut loop break continue for while as where test use model Box Option Some None Result Ok Err Never Str ChunkSeq Slice bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 _";
 // The prefix of the arithmetic intrinsics every module sees.
 const SHARED_INTRINSIC_PREFIX: Str = "wrapping_";
 // Words per `ModuleSugarOutput::free` row: import, start, end.
@@ -4962,6 +5067,82 @@ fn in_hole(in state: St, region: u64, start: u64, end: u64) -> bool {
         let row = wrapping_mul(place, 3);
         if w64(in state.places, row) <= start && end <= w64(in state.places, inc(row)) {
             return true;
+        }
+    }
+    false
+}
+
+// An operation selector belongs to the handled effect. It is not a
+// free reference to a function of the same name at the definition site.
+// Only consider a selector in the clause list, never a call in its body.
+fn operation_selector(in tokens: Tokens, first: u64) -> bool {
+    let mut depth: u64 = 0;
+    for i in inc(first)..tokens.kind.len() {
+        let k = b8(in tokens.kind, i);
+        if trivia_kind(k) {
+            continue;
+        }
+        if k == k_l_paren() {
+            depth = inc(depth);
+        } else if depth == 0 {
+            return false;
+        } else if k == k_r_paren() {
+            depth = sub(depth, 1);
+            if depth == 0 {
+                for j in inc(i)..tokens.kind.len() {
+                    let next = b8(in tokens.kind, j);
+                    if !trivia_kind(next) {
+                        return next == k_fat_arrow();
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+// Return whether the module declares a public function or type of
+// this name. Comments, strings, impl members and templates never count.
+pub fn public_helper(in text: ChunkSeq[u8], in word: Slice[u8]) -> bool {
+    let mut diags = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in text.as_slice(),
+        inout diags,
+        MAX_BYTES,
+        HARD_TOKENS,
+        max_diagnostics()
+    );
+    if tokens.rejected {
+        return false;
+    }
+    let mut depth: u64 = 0;
+    let mut public = false;
+    let mut binding = false;
+    for i in 0..tokens.kind.len() {
+        let kind = b8(in tokens.kind, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        if kind == k_l_brace() {
+            depth = inc(depth);
+            public = false;
+            binding = false;
+        } else if kind == k_r_brace() {
+            if depth == 0 {
+                return false;
+            }
+            depth = sub(depth, 1);
+        } else if depth == 0 {
+            let start = w32(in tokens.start, i);
+            let end = token_end(in tokens, i);
+            if binding && range_is(in text, start, end, in word) {
+                return true;
+            }
+            binding = public
+                && bootstrap_word_in(in text, start, end, in "struct enum trait effect fn");
+            public = range_is(in text, start, end, in "pub".as_bytes())
+                || (public && bootstrap_word_in(in text, start, end, in "linear affine copy"));
         }
     }
     false
@@ -5004,6 +5185,7 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
             }
         }
         let mut prior: u8 = 0;
+        let mut clauses = ChunkSeq::new[bool]();
         for i in 0..lexed.kind.len() {
             let kind = b8(in lexed.kind, i);
             if trivia_kind(kind) {
@@ -5013,11 +5195,23 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
             let token_stop = token_end(in lexed, i);
             let after = prior;
             prior = kind;
+            if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+                clauses.push(after == k_with() && kind == k_l_brace());
+            } else if (kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket())
+                && clauses.len() != 0
+            {
+                clauses.truncate(sub(clauses.len(), 1));
+            }
             if token_start < start
                 || token_stop > end
                 || (kind != k_lower() && kind != k_upper())
                 || after == k_dot()
                 || after == k_colon_colon()
+                || (kind == k_lower()
+                    && (after == k_l_brace() || after == k_comma())
+                    && clauses.len() != 0
+                    && clauses.try_get(sub(clauses.len(), 1)).unwrap_or(false)
+                    && operation_selector(in lexed, i))
                 || in_hole(in state, region, token_start, token_stop)
                 || range_starts_with(
                     in state.src,

@@ -77,7 +77,9 @@ fn signature(f: &mut Function) -> Result<Signature, Diagnostic> {
             if p.ty.name() == PARAM_INDEX_SELECTOR {
                 sig.selected.insert(p.name.clone(), out_dest::selector(p)?);
             }
-            out_dest::lower_slice(&mut p.ty, &p.span)?;
+            if !crate::seq::is_slice_type(&p.ty) {
+                out_dest::lower_slice(&mut p.ty, &p.span)?;
+            }
             sig.out.insert(p.name.clone());
             p.pass = Pass::Inout;
             if let Some(post) = erase(&mut p.ty, &p.span)? {
@@ -131,6 +133,17 @@ impl Contracts {
         functions: impl IntoIterator<Item = &'a mut Function>,
         errors: &mut Vec<Diagnostic>,
     ) {
+        // A dynamic slice carries a descriptor, whereas a length-indexed
+        // destination projects directly into the caller's fixed layout.
+        let functions: Vec<_> = functions.into_iter().collect();
+        let mut views = BTreeSet::new();
+        for f in &functions {
+            for (index, p) in f.params.iter().enumerate() {
+                if p.pass == Pass::Out && crate::seq::is_slice_type(&p.ty) {
+                    views.insert((f.name.clone(), index));
+                }
+            }
+        }
         for f in functions {
             match signature(f) {
                 Ok(sig) if sig.refined() || !sig.out.is_empty() => {
@@ -147,10 +160,11 @@ impl Contracts {
             }
             let Some(body) = &mut f.body else { continue };
             crate::parser::walk_exprs(body, &mut |e| match &mut e.kind {
-                ExprKind::Call { args, .. } => {
-                    for arg in args {
+                ExprKind::Call { callee, args, .. } => {
+                    for (index, arg) in args.iter_mut().enumerate() {
                         if arg.pass == Pass::Out && arg.projections.is_empty() {
-                            if let Err(error) = out_dest::project(&mut arg.expr) {
+                            let view = matches!(&callee.kind, ExprKind::Name(n) if views.contains(&(n.clone(), index)));
+                            if !view && let Err(error) = out_dest::project(&mut arg.expr) {
                                 errors.push(error);
                             }
                             self.out_args.insert(site(&arg.expr.span));

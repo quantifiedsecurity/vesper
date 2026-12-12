@@ -553,6 +553,18 @@ fn part_one_feature_rejection_matches_rust() {
         ("fn delayed(value: Later[k, u64]) {}", "E1598"),
         ("fn delayed[k: clock]() {}", "E1598"),
         ("quotient Key = repr u8 modulo same {}", "E1598"),
+        ("fn init(out result: u64) {}", "E1595"),
+        ("fn init(out result: u64) {result = result;}", "E1595"),
+        ("fn init(out result: u64) {result=1; result=2;}", "E1595"),
+        (
+            "fn init(out x:u64, b:bool) { if b {return;} x=1; }",
+            "E1595",
+        ),
+        ("copy struct T {x:u64} fn init(out r:T) {r.x=r.x;}", "E1595"),
+        (
+            "copy struct T {x:u64, y:u64} fn init(out r:T) {r.x=1;}",
+            "E1595",
+        ),
         ("fn init(out result[0..4]: [u8; 4]) {}", "E1595"),
         ("linear + portable struct Handle {}", "E1596"),
         ("fn isolate[T: portable](value: T) {}", "E1596"),

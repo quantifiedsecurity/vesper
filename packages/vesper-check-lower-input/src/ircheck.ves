@@ -16,7 +16,7 @@
 // which the Vesper world does not hold: such a call is counted, and the
 // caller declines the program.
 
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, OUT_INITIALIZE};
 use @vesper/check-data::types::{TyKind, Vars, substitute_row, vars_new};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::{effectful_row};
@@ -478,7 +478,7 @@ fn view_pass(in views: ChunkSeq[u64], s0: u64, s1: u64) -> u64 {
 }
 
 // The variables the call at span `s0..s1` instantiates (`world.calls`).
-fn call_vars(in calls: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
+pub fn call_vars(in calls: ChunkSeq[u64], s0: u64, s1: u64) -> Vars {
     let mut vars = vars_new();
     let n = calls_word(in calls, 0);
     let mut at = CALLS_HEADER_WORDS;
@@ -602,7 +602,29 @@ fn state_action(in l: L, in s: Syms, op: u8, a: u64, fallible: bool) -> bool {
 }
 
 // One instruction's code and operands (`ir_body`'s `match &i.op`).
-fn operands(inout l: L, world_fns: u64, op: u8, a: u64, inout ops: ChunkSeq[u64]) -> u64 {
+const SPAN_WORDS: u64 = 2;
+
+fn initializer(in spans: ChunkSeq[u64], i: InstRow) -> bool {
+    for k in 0..(spans.len() / SPAN_WORDS) {
+        let pos = wrapping_mul(k, SPAN_WORDS);
+        if spans.try_get(pos) == Option::Some(i.s0)
+            && spans.try_get(inc(pos)) == Option::Some(i.s1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn operands(
+    inout l: L,
+    world_fns: u64,
+    inst: InstRow,
+    in spans: ChunkSeq[u64],
+    inout ops: ChunkSeq[u64]
+) -> u64 {
+    let op = inst.op;
+    let a = inst.a;
     if op == Op::Read {
         let root = n32(l.program.op(a));
         let index = l.ast.fn_index(root);
@@ -634,7 +656,11 @@ fn operands(inout l: L, world_fns: u64, op: u8, a: u64, inout ops: ChunkSeq[u64]
         let assign = lookup(in l.ctx.names, ASSIGN_OP);
         ops.push(
             if n32(l.program.op(add(a, WRITE_OP))) == assign {
-                1
+                if initializer(in spans, inst) {
+                    w(OUT_INITIALIZE)
+                } else {
+                    1
+                }
             } else {
                 0
             }
@@ -770,6 +796,7 @@ fn function(
     check_local_returns: bool,
     in calls: ChunkSeq[u64],
     in views: ChunkSeq[u64],
+    in initializers: ChunkSeq[u64],
     inout body: IrBody
 ) {
     let f = l.program.function(fi);
@@ -897,7 +924,7 @@ fn function(
             body.words.push(if i.has_token != 0 { i.tin } else { 0 });
             body.words.push(if i.has_token != 0 { i.tout } else { 0 });
             let mut ops = ChunkSeq::new[u64]();
-            let code = operands(inout l, world_fns, i.op, i.a, inout ops);
+            let code = operands(inout l, world_fns, i, in initializers, inout ops);
             body.words.push(code);
             body.words.extend(in ops.as_slice());
         }
@@ -919,7 +946,8 @@ pub fn ir_body(
     world_fns: u64,
     check_local_returns: bool,
     in calls: ChunkSeq[u64],
-    in views: ChunkSeq[u64]
+    in views: ChunkSeq[u64],
+    in initializers: ChunkSeq[u64]
 ) -> IrBody {
     let mut body = IrBody { words: ChunkSeq::new[u64]() };
     let mut nonlinear = ChunkSeq::new[u64]();
@@ -949,6 +977,7 @@ pub fn ir_body(
                     check_local_returns,
                     in calls,
                     in views,
+                    in initializers,
                     inout body
                 );
                 break;

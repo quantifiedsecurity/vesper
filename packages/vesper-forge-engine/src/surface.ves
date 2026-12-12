@@ -1,0 +1,220 @@
+// Composition of the local sugar and whole-body quotation source maps.
+use @vesper/sugar::driver::{
+    Dg, ForgeRange, ForgeRegion, first_mapping, mapping, mapping_count, original_span_words
+};
+use @vesper/json-doc::json::{put, put_string};
+use self::expand::{NONE, field, rows_of};
+use self::render::{
+    Expanded, INV_SPAN, INV_WORDS, MAP_GENERATED, MAP_SOURCE, identity_map, push_map
+};
+use self::report::{SOURCE_SCHEMA, put_hash, put_span};
+
+const MAX_MAP_ENTRIES: u64 = 32768;
+const LABEL_WORDS: u64 = 4;
+const LABEL_TEXT: u64 = 2;
+const LABEL_LENGTH: u64 = 3;
+
+// The quotation pass rewrites the offsets of every caller capture. A
+// renamed name or generated invocation is indivisible. A copied span can
+// be intersected byte for byte. Merge only adjacent output intervals.
+fn project(in x: Expanded, range: ForgeRange, inout parts: ChunkSeq[ForgeRange]) {
+    if !x.ok {
+        parts.push(range);
+        return;
+    }
+    let base = parts.len();
+    for i in 0..x.m_es.len() {
+        let lo = field(x.m_os, i);
+        let hi = field(x.m_oe, i);
+        if hi <= range.start || range.end <= lo {
+            continue;
+        }
+        let mut start = field(x.m_es, i);
+        let mut end = field(x.m_ee, i);
+        if field(x.m_kind, i) == MAP_SOURCE && wrapping_sub(hi, lo) == wrapping_sub(end, start) {
+            if range.start > lo {
+                start = wrapping_add(start, wrapping_sub(range.start, lo));
+            }
+            if hi > range.end {
+                end = wrapping_sub(end, wrapping_sub(hi, range.end));
+            }
+        } else if lo < range.start || range.end < hi {
+            continue;
+        }
+        if parts.len() > base {
+            let last = wrapping_sub(parts.len(), 1);
+            if let Option::Some(previous) = parts.try_get(last) {
+                if previous.end == start {
+                    parts.try_set(
+                        last,
+                        ForgeRange { start: previous.start, end, pass: range.pass }
+                    );
+                    continue;
+                }
+            }
+        }
+        parts.push(ForgeRange { start, end, pass: range.pass });
+    }
+}
+
+pub fn project_regions(in x: Expanded, inout regions: ChunkSeq[ForgeRegion], work: u64) -> bool {
+    let mut remaining = work;
+    for i in 0..regions.len() {
+        if let Option::Some(region) = regions.try_get_mut(i) {
+            let count = wrapping_add(1, wrapping_add(region.holes.len(), region.places.len()));
+            let cost = wrapping_mul(count, x.m_es.len());
+            if cost > remaining {
+                return false;
+            }
+            remaining = wrapping_sub(remaining, cost);
+            let mut pieces = ChunkSeq::new[ForgeRange]();
+            project(in x, region.span, inout pieces);
+            let mut holes = ChunkSeq::new[ForgeRange]();
+            let mut places = ChunkSeq::new[ForgeRange]();
+            let mut span = ForgeRange { start: NONE, end: 0, pass: NONE };
+            for part in pieces {
+                if span.start == NONE {
+                    span.start = part.start;
+                } else {
+                    holes.push(ForgeRange { start: span.end, end: part.start, pass: NONE });
+                }
+                span.end = part.end;
+            }
+            for h in region.holes {
+                project(in x, h, inout holes);
+            }
+            for p in region.places {
+                project(in x, p, inout places);
+            }
+            region.span = span;
+            region.holes = holes;
+            region.places = places;
+        }
+    }
+    true
+}
+
+// Only copied intervals are linear. A fresh identifier or a macro's
+// generated text maps to its entire invocation even if its length changes.
+fn project_segment(
+    inout result: Expanded,
+    in maps: ChunkSeq[u64],
+    es: u64,
+    ee: u64,
+    start: u64,
+    end: u64,
+    kind: u64,
+    inv: u64
+) -> bool {
+    if kind == MAP_GENERATED || wrapping_sub(ee, es) != wrapping_sub(end, start) {
+        let (a, b) = original_span_words(in maps, start, end);
+        push_map(inout result, es, ee, a, b, kind, inv);
+        return result.m_es.len() <= MAX_MAP_ENTRIES;
+    }
+    for i in first_mapping(in maps, start)..mapping_count(in maps) {
+        let (a, b, s, e, copied) = mapping(in maps, i);
+        if a >= end {
+            break;
+        }
+        let left = if a > start { a } else { start };
+        let right = if b < end { b } else { end };
+        if left >= right {
+            continue;
+        }
+        let dst = wrapping_add(es, wrapping_sub(left, start));
+        let to = wrapping_add(dst, wrapping_sub(right, left));
+        if copied {
+            push_map(
+                inout result,
+                dst,
+                to,
+                wrapping_add(s, wrapping_sub(left, a)),
+                wrapping_add(s, wrapping_sub(right, a)),
+                MAP_SOURCE,
+                inv
+            );
+        } else {
+            push_map(inout result, dst, to, s, e, MAP_GENERATED, inv);
+        }
+        if result.m_es.len() > MAX_MAP_ENTRIES {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn compose_maps(
+    inout x: Expanded,
+    inout words: ChunkSeq[u64],
+    in maps: ChunkSeq[u64],
+    len: u64
+) -> bool {
+    if !x.ok {
+        return project_segment(inout x, in maps, 0, len, 0, len, MAP_SOURCE, NONE);
+    }
+    let rows = rows_of(in words.as_slice());
+    // The success document reads these sites for both the audits and
+    // provenance digests. Name and header offsets still index the parse.
+    for i in 0..rows.invs {
+        let at = wrapping_add(rows.invs_at, wrapping_add(wrapping_mul(i, INV_WORDS), INV_SPAN));
+        let next = wrapping_add(at, 1);
+        let (s, e) = original_span_words(in maps, field(words, at), field(words, next));
+        words.try_set(at, s);
+        words.try_set(next, e);
+    }
+    let mut result = identity_map();
+    for i in 0..x.m_es.len() {
+        if !project_segment(
+            inout result,
+            in maps,
+            field(x.m_es, i),
+            field(x.m_ee, i),
+            field(x.m_os, i),
+            field(x.m_oe, i),
+            field(x.m_kind, i),
+            field(x.m_inv, i)
+        ) {
+            return false;
+        }
+    }
+    x.m_es = result.m_es;
+    x.m_ee = result.m_ee;
+    x.m_os = result.m_os;
+    x.m_oe = result.m_oe;
+    x.m_kind = result.m_kind;
+    x.m_inv = result.m_inv;
+    true
+}
+
+pub fn sugar_error(inout dst: ChunkSeq[u8], in source: Slice[u8], in d: Dg) {
+    put(inout dst, in "{\"schema\":");
+    put_string(inout dst, in SOURCE_SCHEMA.as_bytes());
+    put(inout dst, in ",\"status\":\"rejected\",\"stage\":\"expand\",\"message\":");
+    put_string(inout dst, in d.msg.as_slice());
+    put(inout dst, in ",\"source_blake3\":\"");
+    put_hash(inout dst, in source);
+    put(inout dst, in "\",\"expanded_source\":null,\"diagnostics\":[{\"code\":");
+    put_string(inout dst, in d.code.as_slice());
+    put(inout dst, in ",\"message\":");
+    put_string(inout dst, in d.msg.as_slice());
+    put(inout dst, in ",\"span\":");
+    put_span(inout dst, d.span_start, d.span_end);
+    if d.labels.len() != 0 {
+        put(inout dst, in ",\"related\":[");
+        for i in 0..(d.labels.len() / LABEL_WORDS) {
+            let row = wrapping_mul(i, LABEL_WORDS);
+            if i != 0 {
+                put(inout dst, in ",");
+            }
+            put(inout dst, in "{\"span\":");
+            put_span(inout dst, field(d.labels, row), field(d.labels, wrapping_add(row, 1)));
+            put(inout dst, in ",\"message\":");
+            let start = field(d.labels, wrapping_add(row, LABEL_TEXT));
+            let end = wrapping_add(start, field(d.labels, wrapping_add(row, LABEL_LENGTH)));
+            put_string(inout dst, in d.label_text[start..end]);
+            put(inout dst, in "}");
+        }
+        put(inout dst, in "]");
+    }
+    put(inout dst, in "}],\"source_map\":[]}\n");
+}

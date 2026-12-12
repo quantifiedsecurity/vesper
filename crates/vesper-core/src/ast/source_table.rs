@@ -74,6 +74,15 @@ impl SourceLayout {
         (start <= end && end <= file.len).then_some((&file.id, (start, end)))
     }
 
+    /// A rule in the original source and its implementation in the
+    /// expanded module share an owner even though their byte ranges
+    /// belong to distinct source views. Synthetic ranges have no owner.
+    pub fn same_module(&self, first: &Span, second: &Span) -> bool {
+        let owner = |s: &Span| self.local((s.start, s.end)).map(|(id, _)| id);
+        matches!((owner(first), owner(second)), (Some(a), Some(b))
+            if a.package == b.package && a.relative == b.relative)
+    }
+
     fn base(&self, id: &PackageFileId) -> usize {
         let layout = self.0.as_ref().expect("package source table has a layout");
         layout.by_offset[layout.by_id[id]].base

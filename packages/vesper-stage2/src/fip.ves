@@ -1,0 +1,151 @@
+// Keep the same credit keys and control-flow joins as the optimizer.
+// The Stage 2 driver already owns the signatures. Reuse only needs
+// function names, result types and the generic binders in each scope.
+use @vesper/check-data::util::{add, inc, n32};
+use @vesper/check-data::world::{set_by_symbol};
+use @vesper/codegen-calls::data::{Calls, FnInfo, empty_calls};
+use @vesper/ir-opt::reuse::{flows_to_return};
+use @vesper/ir-opt::view::{type_classes};
+use @vesper/library-ir::reuse::{reuse_facts, fip_reuse};
+use @vesper/place-ir::codes::{Op};
+use @vesper/place-ir-lower::lower::{L};
+
+const ABSENT: u32 = 4294967295;
+
+const NEW: Str = "BoxNew";
+const IN_CALLER: Str = "BoxNewInCaller";
+const CALL_SLOT_WORDS: u64 = 5;
+
+// Only a returned value can consume the function's caller destination.
+// Propagate this requirement through tail calls before computing credits.
+// The fixed point adds each function at most once, including recursive
+// groups with more than one base case.
+fn caller_slots(in low: L, inout calls: Calls) -> bool {
+    loop {
+        let mut changed = false;
+        for fi in 0..low.program.fn_count() {
+            let f = low.program.function(fi);
+            let ci = calls.function(f.name);
+            if calls.uses_caller_slot_name(f.name) {
+                continue;
+            }
+            let mut needed = false;
+            for bi in 0..f.bc {
+                let b = low.program.block(add(f.b0, bi));
+                for ii in b.i0..add(b.i0, b.ic) {
+                    let i = low.program.inst(ii);
+                    let tail = inc(ii) == add(b.i0, b.ic)
+                        && flows_to_return(in low.program, f, bi, widen_u64(i.dest));
+                    if i.op == Op::Fip {
+                        let tag = low.program.pool_row(low.program.op(i.a)).label;
+                        if low.ctx.names.spells(tag, in IN_CALLER.as_bytes()) {
+                            if ci == ABSENT || !tail {
+                                return false;
+                            }
+                            needed = true;
+                        }
+                    } else if ci != ABSENT
+                        && i.op == Op::Call
+                        && tail
+                        && calls.uses_caller_slot_name(n32(low.program.op(i.a)))
+                    {
+                        needed = true;
+                    }
+                }
+            }
+            if needed {
+                set_by_symbol(inout calls.caller_slot_fns, f.name, 1);
+                changed = true;
+            }
+        }
+        if !changed {
+            return true;
+        }
+    }
+}
+
+pub fn verify_reuse(inout low: L) -> bool {
+    if !low.ctx.world.box_active {
+        return true;
+    }
+    let mut calls = empty_calls();
+    for fi in 0..low.ast.fns.len() {
+        let f = low.ast.function(fi);
+        if !f.fip || !f.has_body {
+            continue;
+        }
+        let first = calls.generics.len();
+        for gi in 0..f.generic_count {
+            if let Option::Some(g) = low.ast.gens.try_get(add(f.generic_start, gi)) {
+                calls.generics.push(g.name);
+            }
+        }
+        set_by_symbol(inout calls.fn_by_name, f.name, n32(inc(calls.fns.len())));
+        calls.fns.push(FnInfo {
+            name: f.name,
+            fip: true,
+            s0: 0,
+            s1: 0,
+            generic_start: n32(first),
+            generic_count: n32(f.generic_count),
+            param_start: 0,
+            param_count: 0,
+            result: f.result,
+            row: f.effects,
+            body: n32(f.body)
+        });
+    }
+    if !caller_slots(in low, inout calls) {
+        return false;
+    }
+    if calls.fns.len() == 0 {
+        return true;
+    }
+    let facts = reuse_facts(
+        in low.program,
+        inout low.ctx.names,
+        inout low.ctx.types,
+        in low.ctx.world,
+        in calls
+    );
+    let cls = type_classes(in low.ctx.types, in low.ctx.names);
+    let origins = ChunkSeq::new[u64]();
+    if fip_reuse(inout low.program, inout low.ctx.names, in cls, in facts, in origins) != 0 {
+        return false;
+    }
+    // Reuse is an optimization in ordinary code but a proof obligation
+    // in an annotated function. No fresh Box may remain.
+    for fi in 0..low.program.fn_count() {
+        let f = low.program.function(fi);
+        if calls.function(f.name) == ABSENT {
+            continue;
+        }
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = low.program.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let i = low.program.inst(ii);
+                if i.op == Op::Fip {
+                    let tag = low.program.pool_row(low.program.op(i.a)).label;
+                    if low.ctx.names.spells(tag, in NEW.as_bytes()) {
+                        return false;
+                    }
+                } else if i.op == Op::Call
+                    && calls.uses_caller_slot_name(n32(low.program.op(i.a)))
+                {
+                    let mut assigned = false;
+                    for k in 0..low.program.op(f.ta) {
+                        let slot = add(inc(f.ta), wrapping_mul(k, CALL_SLOT_WORDS));
+                        if low.program.op(slot) == widen_u64(i.dest) {
+                            assigned = true;
+                            break;
+                        }
+                    }
+                    if !assigned {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}

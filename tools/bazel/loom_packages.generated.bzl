@@ -203,6 +203,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tool-highlight",
     "packages/vesper-tool-json",
     "packages/vesper-tool-kit",
+    "packages/vesper-tool-proof",
     "packages/vesper-tool-publish",
     "packages/vesper-tool-refute",
     "packages/vesper-tool-replay",

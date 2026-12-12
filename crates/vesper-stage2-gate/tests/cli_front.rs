@@ -1241,7 +1241,7 @@ fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
     ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 682;
+const MIN_FORGE_INPUT_ANSWERS: usize = 1388;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
@@ -1762,7 +1762,7 @@ const FORGE_ACTIONS: [&str; 4] = ["check", "expand", "lean", "migrate"];
 /// The family of the macro programs of the root forge tests (#7079).
 const FAMILY_FORGE_PROGRAMS: &str = "helper-forge-programs";
 /// Program cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_PROGRAM_ANSWERS: usize = 73;
+const MIN_FORGE_PROGRAM_ANSWERS: usize = 284;
 
 /// The arguments of every `forge` case over the macro programs of the root
 /// forge tests ([`forge_programs`]), run in `dir`: each program under the
@@ -2504,14 +2504,16 @@ fn is_decline(answer: &Answer, args: &[String]) -> bool {
     else {
         return false;
     };
-    matches!(message, PASS_NOT_YET | BACKEND_NOT_YET)
-        || args.first().is_some_and(|command| {
-            message.strip_suffix(COMMAND_NOT_YET) == Some(command.as_str())
-                || message
-                    .strip_prefix("`vesper ")
-                    .and_then(|rest| rest.strip_suffix(ENGINE_REFUSED))
-                    == Some(command.as_str())
-        })
+    matches!(
+        message,
+        PASS_NOT_YET | BACKEND_NOT_YET | "Forge frontend could not establish a checked result"
+    ) || args.first().is_some_and(|command| {
+        message.strip_suffix(COMMAND_NOT_YET) == Some(command.as_str())
+            || message
+                .strip_prefix("`vesper ")
+                .and_then(|rest| rest.strip_suffix(ENGINE_REFUSED))
+                == Some(command.as_str())
+    })
 }
 
 /// `build --target wasm32-wasip2` of the wasm backend's fixtures and of every
@@ -3854,6 +3856,11 @@ impl<'a> Judge<'a> {
         if self.checking()
             && (is_decline(&answer, args) || settle.declined.is_some_and(|f| f(&answer)))
         {
+            assert_ne!(
+                args.first().map(String::as_str),
+                Some("forge"),
+                "declined {key}"
+            );
             self.families.of(family).declined(&key);
             *self.declined.entry(family.to_string()).or_default() += 1;
             return None;
@@ -4078,11 +4085,13 @@ fn cli_front_answers_as_recorded() {
             .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        check_forge_routes(&cli, &dir);
         let mut families = Families(BTreeMap::new());
-        {
+        let mut forge_answered = {
             let mut judge = Judge::new(Some(&cli), None, &repo, &dir, &mut families);
             run_helpers(&mut judge);
-        }
+            judge.answered(FAMILY_FORGE_INPUTS) + judge.answered(FAMILY_FORGE_PROGRAMS)
+        };
 
         let source_count = corpus(&repo).len() * 2;
         let (mut answered, mut declined, mut mismatches) = (0usize, 0usize, 0usize);
@@ -4101,6 +4110,11 @@ fn cli_front_answers_as_recorded() {
             let key = args.join(" ");
             let goldens = families.of(&family);
             if is_decline(&ours, &args) {
+                assert_ne!(
+                    args.first().map(String::as_str),
+                    Some("forge"),
+                    "declined {key}"
+                );
                 declined += 1;
                 row.1 += 1;
                 if let Some(source) = plain_check_source(&args)
@@ -4116,6 +4130,9 @@ fn cli_front_answers_as_recorded() {
                 continue;
             }
             answered += 1;
+            if args.first().is_some_and(|command| command == "forge") {
+                forge_answered += 1;
+            }
             row.0 += 1;
             let tie = args.iter().any(|a| a == "hir")
                 && !args.iter().any(|a| a == "--no-ast-opt")
@@ -4150,6 +4167,12 @@ fn cli_front_answers_as_recorded() {
         for goldens in families.0.values_mut() {
             goldens.finish();
         }
+        const MIN_RECORDED_FORGE: usize = 6_101;
+        assert!(
+            forge_answered >= MIN_RECORDED_FORGE,
+            "only {forge_answered} recorded Forge comparisons"
+        );
+        eprintln!("recorded Forge comparisons: {forge_answered} answered");
         assert!(
             vsys_declined.is_empty(),
             "the Rust-free check declined packages with .vsys libraries: {vsys_declined:?}"
@@ -4278,6 +4301,551 @@ const LEAN_CALLBACK_DECLINED_VARIANTS: &[(&str, &str, &str, &str)] = &[
 
 /// The first line of every Lean module the extraction writes.
 const LEAN_MODULE_HEAD: &str = "import «Std»";
+
+// Compare the two deployed CLI entry points. Rust pays process startup and
+// Stage 2 pays component instantiation. Neither timing includes compilation.
+fn measure_forge_cli(cli: &Compiler) {
+    const EPOCHS: usize = 12;
+    const INPUTS: [&str; 4] = [
+        "tests/fixtures/source_macros/keep.ves",
+        "tests/fixtures/source_macros/implicit_overflow.ves",
+        "tests/fixtures/source_macro_tuples/linear_consume.ves",
+        "tests/fixtures/source_macro_parameters/linear_consume.ves",
+    ];
+    let Some(exe) = std::env::var_os("VESPER_FORGE_BENCH_REFERENCE") else {
+        return;
+    };
+    let repo = repo();
+    let cases: Vec<_> = INPUTS
+        .into_iter()
+        .flat_map(|file| {
+            FORGE_ACTIONS.map(|action| ["vesper", "forge", action, file].map(String::from))
+        })
+        .collect();
+    let rust = |args: &[String]| reference(Path::new(&exe), &args[1..], &repo);
+    let vesper = |args: &[String]| cli.prepared.answer(args, &repo).unwrap();
+    for args in &cases {
+        assert_eq!(vesper(args), rust(args), "{args:?}");
+    }
+    let time = |run: &dyn Fn(&[String]) -> Answer| {
+        let start = std::time::Instant::now();
+        for args in &cases {
+            std::hint::black_box(run(args));
+        }
+        start.elapsed().as_nanos()
+    };
+    let mut pairs = String::new();
+    for _ in 0..EPOCHS {
+        let (a, b, c, d) = (time(&rust), time(&vesper), time(&vesper), time(&rust));
+        pairs += &format!(" {}:{}", a + d, b + c);
+    }
+    println!("flip-gate pairs forge-cli{pairs}");
+}
+
+// These execution and verification tests exercise the Stage 2 pipeline
+// directly. Only the Forge commands below have a Rust CLI oracle.
+fn check_catalog_routes(cli: &Compiler, dir: &Path) {
+    const INPUT: &str = "catalog.ves";
+    let run = |command: &str, source: &str, flags: &[&str]| {
+        std::fs::write(dir.join(INPUT), source).unwrap();
+        let mut argv = vec!["vesper".into(), command.into(), INPUT.into()];
+        argv.extend(flags.iter().map(|s| s.to_string()));
+        cli.prepared.answer(&argv, dir).unwrap()
+    };
+    const OUT: &str = "copy struct Pair { a: u64, b: u64 }
+        fn init(out dst: Pair) { dst.a = 20; dst.b = 22; }
+        fn main() -> u64 { let mut p: Pair = uninit; init(out p); wrapping_add(p.a, p.b) }";
+    let initialized = OUT.replace("p: Pair = uninit", "p = Pair { a: 0, b: 0 }");
+    let overwrite = run("check", &initialized, &["--json"]);
+    assert_ne!(overwrite.code, 0, "{}", show(&overwrite));
+    assert!(
+        String::from_utf8_lossy(&overwrite.stdout).contains("E1595"),
+        "{}",
+        show(&overwrite)
+    );
+    let filled = run("run", OUT, &[]);
+    assert_eq!(filled.code, 0);
+    assert_eq!(filled.stdout, b"42\n");
+    for source in [
+        "fn main() -> u64 { let uninit = 42u64; let x = uninit; x }",
+        "fn get(uninit:u64)->u64 {let mut x:u64=uninit;x} fn main()->u64 {get(42)}",
+        "fn main()->u64 {let (uninit,b)=(40u64,2u64);{let x=uninit;wrapping_add(x,b)}}",
+        "fn put(out x:u64){x=42;} fn main()->u64 {let mut x:u64=uninit;put(out x);x}",
+        "copy struct Pair {a:u64,b:u64} copy struct Packet{p:Pair} fn put(out x:Pair){x.a=19;x.b=23;} fn main()->u64 {let mut x:Packet=uninit;put(out x.p);wrapping_add(x.p.a,x.p.b)}",
+        "struct Packet {a:u64,b:u64} fn put(out x:Packet){x.a=19;x.b=23;} fn main()->u64 {let mut x:Packet=uninit;put(out x);wrapping_add(x.a,x.b)}",
+        "linear struct Packet {a:u64,b:u64} fn put(out x:Packet){x.a=19;x.b=23;} fn main()->u64 {let mut x:Packet=uninit;put(out x);let Packet{a,b}=x;wrapping_add(a,b)}",
+        "fn put[T](out x:T,sink value:T){x=value;} fn main()->u64 {let mut x:u64=uninit;put(out x,42u64);x}",
+        "fn build(b:bool)->u64 {let mut x:u64=uninit; if b {x=42;} else {x=0;} x} fn main()->u64 {build(true)}",
+    ] {
+        let checked = run("check", source, &["--json"]);
+        assert_eq!(checked.code, 0, "{source}: {}", show(&checked));
+        let output = run("run", source, &[]);
+        assert_eq!(output.code, 0, "{source}: {}", show(&output));
+        assert_eq!(output.stdout, b"42\n", "{source}");
+    }
+    // Normal returns own all leaves. Aborts cannot abandon a linear
+    // record, even one whose representation is entirely copyable.
+    for (source, diagnostic) in [
+        (
+            "copy struct Pair{a:i64,b:i64} fn put(out x:Pair,c:bool) eff [Fail[i64]] {x.a=1;if c{Fail::raise(2)} x.b=4;}",
+            "",
+        ),
+        (
+            "copy struct Pair{a:i64,b:i64} fn put(out x:Pair,c:bool) eff [Fail[i64]] {x.a=1;if c{Fail::raise(2)} else {x.b=4;}}",
+            "",
+        ),
+        (
+            "linear struct Token{n:i64} fn put(out x:Token,c:bool) eff [Fail[i64]] {x=Token{n:1};if c{Fail::raise(2)}}",
+            "E0402",
+        ),
+        (
+            "linear struct Token{n:i64} fn put(out x:Token,c:bool) eff [Fail[i64]] {if c{Fail::raise(2)} x=Token{n:1};}",
+            "",
+        ),
+        ("fn put(out x:i64) eff [Fail[i64]] {Fail::raise(2)}", ""),
+        ("fn put(out x:i64) {return {x=1;};}", ""),
+        ("fn put(out x:i64) {if {x=1;true} {return;} }", ""),
+        ("fn put(out x:i64){x=1;let x=2;}", "E1595"),
+        ("fn put(out x:i64){let x=2;}", "E1595"),
+        ("fn put(out x:i64){x=1;{let x=2; x;}}", "E1595"),
+        (
+            "linear struct Token{n:i64} fn fill(out x:Token,c:bool) eff [Fail[i64]] {if c {Fail::raise(2)} x=Token{n:1};} fn wrap(out y:Token) eff [Fail[i64]] {fill(out y,false);}",
+            "",
+        ),
+    ] {
+        let checked = run("check", source, &["--json"]);
+        assert_eq!(
+            checked.code,
+            u64::from(!diagnostic.is_empty()),
+            "{source}: {}",
+            show(&checked)
+        );
+        if diagnostic.is_empty() {
+            assert_eq!(checked.stdout, b"[]\n");
+        } else {
+            assert!(
+                String::from_utf8_lossy(&checked.stdout).contains(diagnostic),
+                "{source}: {}",
+                show(&checked)
+            );
+        }
+    }
+    let duplicate = run("check", "fn init(out x:u64) {x=1; x=2;}", &["--json"]);
+    assert_eq!(duplicate.code, 1);
+    assert!(String::from_utf8_lossy(&duplicate.stdout).contains("E1595"));
+
+    const LEAN: &[&str] = &["--emit", "lean"];
+    const PROOF: &str = "use @vesper-std/verify::{Int,ghost_calc};
+        @proof fn chain(x:Int) {ghost calc {x*x == x*x+0; <= x*x+1 }}
+        fn keep(x:bool)->bool ensures result==x {x}";
+    const LOOP: &str = "use @vesper-std/verify::while_verified;
+        fn down(n:u8)->u8 {let mut i=n;while i>0 invariant i<=n decreases i {i=wrapping_sub(i,1);};i}";
+    for (src, expected) in [
+        (PROOF, &["  calc\n", "by grind"][..]),
+        (LOOP, &["-- invariant", "-- decreases", "bv_decide"][..]),
+    ] {
+        let output = run("emit", src, LEAN);
+        assert_eq!(
+            output.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        for part in expected {
+            assert!(text.contains(part), "missing {part} in Lean for {src}");
+        }
+    }
+    for src in [
+        PROOF.replace("x*x+1", "0"),
+        LOOP.replace("wrapping_sub(i,1)", "i"),
+    ] {
+        let output = run("emit", &src, LEAN);
+        assert_eq!(output.code, 1);
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("verification failed"));
+    }
+}
+
+// Exercise the manifest file and mixed syntax in addition to the recorded
+// invocation corpus. Every Forge route must answer in both suites.
+fn check_forge_routes(cli: &Compiler, dir: &Path) {
+    check_catalog_routes(cli, dir);
+    measure_forge_cli(cli);
+    const SOURCE: &str = r#"sugar twice: call { rule (twice!($x:expr_syntax)) => { wrapping_add($x, $x) } }
+macro keep($x:expr) -> expr { quote { $x } }
+fn main() -> u64 { keep!(twice!(21)) }
+"#;
+    const INPUT: &str = "mixed.ves";
+    const MANIFEST: &str = "manifest.json";
+    // Recorded with the Rust frontend on SOURCE, including its final LF.
+    const MODULE_DIGEST: &str = "946994c510930b2bc0d216940fc21db1ed95222208f4b70a41a0f6373420fff1";
+    std::fs::write(dir.join(INPUT), SOURCE).unwrap();
+    let run = |action: &str, flags: &[&str]| {
+        let mut argv = vec!["vesper".into(), "forge".into(), action.into(), INPUT.into()];
+        argv.extend(flags.iter().map(|s| s.to_string()));
+        cli.prepared.answer(&argv, dir).unwrap()
+    };
+    let success = |answer: Answer| {
+        assert_eq!(answer.code, 0, "{}", show(&answer));
+        assert!(answer.stderr.is_empty(), "{}", show(&answer));
+        String::from_utf8(answer.stdout).unwrap()
+    };
+    // Subtracting an oversized argument from the limit must not wrap.
+    const OVER_ARGUMENT_LIMIT: usize = 16 * 1024 + 1;
+    let excessive = "x".repeat(OVER_ARGUMENT_LIMIT);
+    let rejected = run("check", &["--package", &excessive]);
+    assert_eq!(rejected.code, 1);
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("source macro argument budget exceeded")
+    );
+    assert!(String::from_utf8_lossy(&rejected.stdout).contains("\"stage\":\"config\""));
+    let check = success(run("check", &[]));
+    assert!(check.contains(MODULE_DIGEST), "{check}");
+    let expanded = success(run("expand", &[]));
+    assert_eq!(expanded.trim(), "fn main() -> u64 { wrapping_add(21, 21) }");
+    let migrated = success(run("migrate", &[]));
+    assert!(migrated.starts_with("sugar twice:"));
+    assert!(migrated.contains("sugar keep: call"));
+    assert!(migrated.contains("keep!(twice!(21))"));
+    let flags = ["--provenance", MANIFEST];
+    let lean = success(run("lean", &flags));
+    assert!(lean.contains("«main$macro_provenance»"));
+    assert!(lean.contains("«vesper$macro_provenance»"));
+    assert!(lean.contains(MODULE_DIGEST));
+    let manifest = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+    assert!(manifest.ends_with(&format!("  \"digest\": \"{MODULE_DIGEST}\"\n}}\n")));
+    std::fs::write(dir.join(MANIFEST), "existing").unwrap();
+    let refused = run("lean", &flags);
+    assert_ne!(refused.code, 0);
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(MANIFEST)).unwrap(),
+        "existing"
+    );
+
+    // Grouping an expression does not introduce its effects. Keep the
+    // caller attribution across a second, hygienic macro expansion.
+    const FORWARD: &str = r#"sugar wrap: call { rule (wrap!($x:expr_syntax)) => { $x } }
+fn bump(in x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro keep($x:expr) -> expr { quote { $x } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { keep!(wrap!(bump(41))) }
+"#;
+    std::fs::write(dir.join(INPUT), FORWARD).unwrap();
+    for action in FORGE_ACTIONS {
+        let output = success(run(action, &[]));
+        if action == "expand" {
+            assert!(output.contains("{ bump(41) }"));
+        }
+    }
+    const COPY: &str = "sugar wrap: call { rule (wrap!($x:expr_syntax)) => { $x } } copy struct P {a:u64} macro keep($x:expr) -> expr { quote { $x } } fn read(p:P)->P {keep!(wrap!(p))}";
+    std::fs::write(dir.join(INPUT), COPY).unwrap();
+    assert!(
+        success(run("check", &[])).contains("fn read(__forge_local_0:P)->P { __forge_local_0 }")
+    );
+
+    // A typed marker on a generated argument must not tell the caller
+    // to upgrade a borrowed capture. Exercise direct and nested effects,
+    // including a quotation whose own policy is stricter than the sugar.
+    const WRAPPED: &str = "effect Log { fn event(); } fn log() eff [Log] { Log::event(); } macro leaky() -> expr { quote { log() } } sugar wrapped: expr { rule (wrapped {}) => { leaky!() } } fn main() eff [Log] { wrapped {} }";
+    const TUPLE_ARITY: usize = 7_000;
+    let wide_quote = format!(
+        "macro make()->expr{{quote{{({})}}}} fn main(){{make!()}}",
+        vec!["0"; TUPLE_ARITY].join(",")
+    );
+    let extra = [
+        (
+            String::from(
+                "fn change(inout n:i64){n=1;} sugar alter:expr {rule(alter $p:place $b:block)=>{change($p)}} fn main(){let mut n=0;alter n {} }",
+            ),
+            "E0143",
+        ),
+        (
+            String::from(
+                "sugar clear_seq:expr {rule(clear_seq $p:place $b:block)=>{$p.clear()}} fn main(){let mut xs = ChunkSeq::new[i64](); clear_seq xs {}}",
+            ),
+            "E0143",
+        ),
+        (
+            String::from(
+                "struct P {value:u64} fn eat(sink p:P){} sugar consume:expr {rule(consume $p:place $b:block)=>{eat($p)}} fn main(){let a=P{value:0};consume a {} }",
+            ),
+            "E0143",
+        ),
+        (WRAPPED.to_owned(), "E0144"),
+        (WRAPPED.replace("leaky!()", "Log::event()"), "E0144"),
+        (
+            WRAPPED.replace("quote { log() }", "quote { Log::event() }"),
+            "E0144",
+        ),
+        (
+            String::from(
+                "fn bump(in x:u64)->u64 eff [Fail[ArithOverflow]] { x + 1 } sugar nxt:expr {rule(nxt {})=>{bump(41)}} fn main()->u64 eff [Fail[ArithOverflow]]{nxt {}}",
+            ),
+            "E0144",
+        ),
+        (
+            WRAPPED.replace("wrapped: expr", "wrapped: expr emits eff [Log]"),
+            r#""stage":"authority""#,
+        ),
+        (wide_quote, r#""stage":"resource""#),
+    ];
+    let reference_exe = std::env::var_os("VESPER_FORGE_BENCH_REFERENCE");
+    let mut compared = 0usize;
+    for (source, reason) in extra {
+        std::fs::write(dir.join(INPUT), format!("{source}\n")).unwrap();
+        for action in FORGE_ACTIONS {
+            let result = run(action, &[]);
+            if action == "check" {
+                assert_eq!(result.code, 1, "{}", show(&result));
+                assert!(
+                    String::from_utf8_lossy(&result.stdout).contains(reason),
+                    "{}",
+                    show(&result)
+                );
+            }
+            if let Some(exe) = &reference_exe {
+                let args = ["forge", action, INPUT].map(String::from);
+                let expected = reference(Path::new(exe), &args, dir);
+                assert_eq!(result, expected, "{action} {reason}");
+                compared += 1;
+            }
+        }
+    }
+
+    // Compare acceptance, diagnostic precedence and the exact stream on
+    // either side of the inferred-type and lexical-scope budgets.
+    let mut probes = vec![
+        String::from("fn f(){let a=||42; a();}"),
+        String::from("fn f()->i64{let a=||42; a()}"),
+        String::from("fn f()->i64{let a=|x:i64|x;a(42)}"),
+        String::from("use @a/b::f; fn g() {}"),
+        String::from("fn f()->i64 {let a=g; a()} fn g()->i64{42}"),
+        String::from("fn f()->i64 {let a=g; 42} fn g()->i64{42}"),
+        String::from("fn f()->i64 {let a=g; a(42)} fn g(x:i64)->i64{x}"),
+        String::from("struct S { x: fn()->u64 } fn f() {}"),
+        String::from("fn f()->i64{(1,2).0}"),
+        String::from("fn f()->i64{((((((((((((((((((((((((((((42))))))))))))))))))))))))))))}"),
+        String::from(
+            "fn f(){ let xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=1; }",
+        ),
+        String::from("struct X{f:fn()->i64} fn g(in x:X){}"),
+        String::from("fn f()->i64{let a:fn()->i64=||42; a()}"),
+        String::from("fn f(){let a=||();}"),
+        String::from("fn f()->i64{let a: copy fn()->i64=||42; a()}"),
+    ];
+    // Multiple effects at the same expansion site are deduplicated
+    // independently, in declaration order. Separate sites remain separate.
+    probes.extend([
+        String::from("effect A {fn a();} effect B {fn b();} fn g()->i64 eff [A,B]{42} macro m()->expr{quote{g()}} fn f()->i64 eff [A,B]{m!()}"),
+        String::from("effect A {fn a();} effect B {fn b();} fn g()->i64 eff [B,A]{42} macro m()->expr{quote{g()}} fn f()->i64 eff [B,A]{m!()}"),
+        String::from("effect A {fn a();} effect B {fn b();} fn g()->i64 eff [A]{42} fn h()->i64 eff [B]{42} macro m()->expr{quote{wrapping_add(g(),h())}} fn f()->i64 eff [A,B]{m!()}"),
+        String::from("effect A {fn a();} effect B {fn b();} fn g()->i64 eff [A]{42} macro m()->expr{quote{wrapping_add(g(),g())}} fn f()->i64 eff [A]{m!()}"),
+        String::from("effect A {fn a();} effect B {fn b();} fn g()->i64 eff [A,B]{42} macro m()->expr{quote{wrapping_add(g(),g())}} fn f()->i64 eff [A,B]{m!()}"),
+        String::from("effect A {fn a();} effect B {fn b();} fn g()->i64 eff [A]{42} macro m()->expr{quote{g()}} fn f()->i64 eff [A]{wrapping_add(m!(),m!())}"),
+    ]);
+    // Surface spelling must not change which resolved types are accepted
+    // or drop the original parameter names from the signed headers.
+    for declaration in [
+        "fn f(in p.{x}: P)->i64{p.x}\nstruct P{x:i64,y:i64}",
+        "fn f(inout p.{x}: P){p.x=42;}\nstruct P{x:i64,y:i64}",
+        "fn f(n:i64,)->i64{n}",
+        "fn f(n:i64)->i64 eff [] {n}",
+        "fn f(n:i64)->i64 eff [e:Log] {n} effect Log{fn note();}",
+        "fn f(n:i64)->i64 eff [Log,] {n} effect Log{fn note();}",
+        "fn f(n:i64)->i64 eff [Log[(i64,)]] {n} effect Log[T]{fn note(x:T);}",
+        "fn f()->Option[i64]{Option::Some(42)}",
+        "fn f()->Option[i64]{Option::None}",
+        "fn f()->Result[i64,i64]{Result::Ok(42)}",
+        "fn f()->Result[i64,i64]{Result::Err(10)}",
+        "fn f(x:i64)->i64{let a:fn(i64)->i64=g; a(x)} fn g(x:i64)->i64{x}",
+        "fn f(){let a=Some(1);}",
+        "fn f(x:i64)->i64{let a:i64=x; a}",
+        "struct Wrap{f:fn()->i64}",
+        "struct X{f:fn(i64)->i64 eff [Log]} effect Log {fn note();}",
+        "effect Use {fn receive(f: fn(i64)->i64);}",
+        "@fip fn f(x:i64)->i64{x}",
+        "fn f(x:i64)->i64{let g=x; g}",
+        "fn f(x:Option[Option[Option[Option[Option[Option[Option[Option[Option[Option[i64]]]]]]]]]]){}",
+        "fn f(x:i64)->i64{let a=wrapping_add(x,2); a}",
+        "fn f(){{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{0;}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}",
+    ] {
+        probes.push(format!(
+            "{declaration}\nmacro keep($x:expr)->expr{{quote{{$x}}}}\nfn main()->i64{{keep!(42)}}\n"
+        ));
+    }
+    // Binding takes precedence over expansion errors, including when
+    // the module contains non-function support declarations.
+    for header in [
+        "struct X{x:i64}",
+        "enum A{X,Y}",
+        "effect Log {fn tell(n:i64);}",
+        "use foo::bar;",
+        "use @foo/lib::sub::bar;",
+        "trait Echo {fn f(self)->i64;}",
+        "struct T{} impl T{fn get(self)->i64{42}}",
+        "const VAL:i64=42;",
+        "type Byte = u8;",
+        "extern fn helper(x:i64)->i64;",
+        "fn f(x:i64)->i64{x}",
+        "fn f(x:i64)->i64{x} fn f(x:i64)->i64{x}",
+        "pub fn helper(x:i64)->i64{x}",
+        "use @vesper-std/core::mem::emplace;",
+        "test {fn ok()->bool{true}}",
+    ] {
+        for body in ["$x", "missing($x)", "let"] {
+            probes.push(format!("{header}\nmacro m($x: expr) -> expr {{ quote {{ {body} }} }}\nfn main()->i64 {{m!(42)}}\n"));
+        }
+    }
+    for count in [50, 75, 120, 160, 170, 200, 250, 257, 320] {
+        probes.push(
+            (0..count)
+                .map(|i| format!("fn f{i}()->i64{{{i}}}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    for count in [100, 180, 330, 500, 516, 600] {
+        probes.push(format!("fn f(){{{}}}", "0;".repeat(count)));
+    }
+    for count in [40, 70, 120, 180, 220, 250] {
+        let body: String = (0..count).map(|i| format!("let var{i}={i};")).collect();
+        probes.push(format!("fn f(){{{body}}}"));
+    }
+    for count in [1, 5, 9, 18, 38, 64, 80] {
+        const LONG_PREFIX_BYTES: usize = 105;
+        let prefix = "z".repeat(LONG_PREFIX_BYTES);
+        let body: String = (0..count).map(|i| format!("let {prefix}{i}=1;")).collect();
+        probes.push(format!("fn f(){{{body}}}"));
+    }
+    for count in [12, 22, 36, 52, 70, 95, 110, 120, 150, 215, 240, 250] {
+        probes.push(format!("fn f(){{ ({});}}", vec!["0"; count].join(",")));
+    }
+    for (values, arities) in [("0", 80..=108), ("0u8", 63..=76)] {
+        for count in arities {
+            probes.push(format!("fn f(){{({});}}", vec![values; count].join(",")));
+        }
+    }
+    for permit in ["Use[A]", "Use[B]", "Use", ""] {
+        for call in ["Use::touch(in $v)", "touch(in $v)", "touch_a(in $v)"] {
+            let row = if permit.is_empty() {
+                String::new()
+            } else {
+                format!("emits eff [{permit}]")
+            };
+            let helper = if call.starts_with("touch(") {
+                "fn touch[T:mod copy](in x:T) eff[Use[T]]{Use::touch(in x);}"
+            } else {
+                ""
+            };
+            probes.push(format!("copy struct A{{}} copy struct B{{}} effect Use[T:mod copy]{{fn touch(in x:T);}} {helper} fn touch_a(in x:A) eff[Use[A]]{{Use::touch(in x);}} sugar apply:expr {row} {{rule(apply $v:expr_syntax $b:block)=>{{{call}}}}} fn f(in x:A) eff[Use[A]]{{apply x {{}}}}"));
+        }
+    }
+    // Exercise lexical resolution through handler clauses and a sugar
+    // expansion embedded in a legacy macro source. The reference decides
+    // the exact rejection stage, including for unsupported handlers.
+    for name in ["check", "answer", "helper", "resume"] {
+        for body in ["42", "local", "helper()", "Read::answer()"] {
+            probes.push(format!("linear effect Read {{fn answer()->i64;}} fn helper()->i64{{42}} fn f()->i64 {{let local=42;handle Read in {{{body}}} with {{return v=>v,{name}(k)=>k(local),}}}}"));
+            probes.push(format!("fn helper()->i64{{42}} macro get()->expr{{quote{{helper()}}}} sugar wrap:expr {{rule(wrap $b:block)=>{{{{let {name}=1; $b}}}}}} fn f()->i64{{let local=get!();wrap {{{body}}}}}"));
+        }
+    }
+    for source in probes {
+        std::fs::write(dir.join(INPUT), &source).unwrap();
+        for action in FORGE_ACTIONS {
+            let result = run(action, &[]);
+            assert!(
+                matches!(result.code, 0 | 1),
+                "{action} {source}: {}",
+                show(&result)
+            );
+            let args = ["forge", action, INPUT].map(String::from);
+            assert!(!is_decline(&result, &args), "{action} declined {source}");
+            if let Some(exe) = &reference_exe {
+                let expected = reference(Path::new(exe), &args, dir);
+                assert_eq!(result, expected, "{action} {source}");
+                compared += 1;
+            }
+        }
+    }
+
+    if reference_exe.is_some() {
+        eprintln!("additional Forge comparisons: {compared} answered");
+    }
+    // The last effect and the first must have independent grants even
+    // when the graph spans multiple machine words. This digest comes
+    // from the Rust frontend with the E66 grant.
+    const EFFECT_PREFIX: usize = 66;
+    const WIDE_DIGEST: &str = "b84568f6c2d5c4dfa2e3b37924c51bdbf337197b299d4e60cd574d7e2950b7c2";
+    const WIDE_POLICY: &str = "wide-policy.json";
+    let mut wide = (0..EFFECT_PREFIX)
+        .map(|i| format!("effect E{i} {{}}\n"))
+        .collect::<String>();
+    wide.push_str("effect E66 { fn go() -> u64; }\nmacro run()->expr {quote{E66::go()}}\nfn read()->u64 eff [E66]{run!()}\n");
+    std::fs::write(dir.join(INPUT), wide).unwrap();
+    let with_grant = |name: &str| {
+        let policy = format!(
+            r#"{{"schema":"vesper.forge.policy/1","macro_emits":[{{"name":"run","effects":["{name}"]}}],"caller_ceiling":["{name}"]}}"#
+        );
+        std::fs::write(dir.join(WIDE_POLICY), policy).unwrap();
+        run("check", &["--policy", WIDE_POLICY])
+    };
+    assert!(success(with_grant("E66")).contains(WIDE_DIGEST));
+    let denied = with_grant("E0");
+    assert_eq!(denied.code, 1);
+    assert!(String::from_utf8_lossy(&denied.stdout).contains("requires pkg1::E66"));
+    const COMMENT_BYTES: usize = 9 * 1024;
+    let padded = format!(
+        "//{}\nfn main() -> u64 {{ 42 }}\n",
+        "x".repeat(COMMENT_BYTES)
+    );
+    std::fs::write(dir.join(INPUT), &padded).unwrap();
+    assert_eq!(success(run("expand", &[])), padded);
+    const BAD_FUNCTIONS: usize = 20;
+    let errors: String = (0..BAD_FUNCTIONS)
+        .map(|i| format!("fn f{i}() -> bool {{ 0 }}\n"))
+        .collect();
+    std::fs::write(dir.join(INPUT), errors).unwrap();
+    let bad = run("check", &[]);
+    assert_ne!(bad.code, 0);
+    assert!(
+        String::from_utf8_lossy(&bad.stdout).contains("semantic check failed (40 diagnostics)"),
+        "{}",
+        show(&bad)
+    );
+
+    const POLICY: &str = "grant.json";
+    const CHECKED_CALL: &str = r#"fn bump(in x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro next() -> expr { quote { bump(41) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { next!() }
+"#;
+    std::fs::write(dir.join(INPUT), CHECKED_CALL).unwrap();
+    let flags = ["--policy", POLICY, "--package", "@example/check"];
+    for (emits, ceiling, denial) in [
+        ("[]", "[]", "denied by emits"),
+        (r#"["Fail"]"#, "[]", "denied by ceiling"),
+        ("[]", r#"["Fail"]"#, "denied by emits"),
+        (r#"["Fail"]"#, r#"["Fail"]"#, ""),
+    ] {
+        let policy = format!(
+            r#"{{"schema":"vesper.forge.policy/1","macro_emits":[{{"name":"next","effects":{emits}}}],"caller_ceiling":{ceiling}}}"#
+        );
+        std::fs::write(dir.join(POLICY), policy).unwrap();
+        let answer = run("check", &flags);
+        if denial.is_empty() {
+            let report = success(answer);
+            assert!(report.contains(r#""package":"@example/check""#));
+            assert!(report.contains(r#""requirements":[{"effect":{"package":0,"name":"Fail"}"#));
+        } else {
+            assert_ne!(answer.code, 0);
+            assert!(
+                String::from_utf8_lossy(&answer.stderr).contains(denial),
+                "{}",
+                show(&answer)
+            );
+        }
+    }
+}
 
 #[test]
 fn cli_emit_lean_answers_generator_fixtures() {

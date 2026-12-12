@@ -1330,6 +1330,21 @@ fn vesper_module_text(world: &World, optimize: bool) -> Option<String> {
 }
 
 #[test]
+fn abstract_trait_signatures_do_not_become_executable_definitions() {
+    let path = repo().join("tests/fixtures/packages/accept/trait_model_namespaces");
+    let package = vesper::packages::load(&path).unwrap();
+    assert!(package.ok());
+    let checked = vesper::check::check(&package.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    assert!(world.functions.values().any(|f| f.body.is_none()));
+    let reference = rust_module_text(world);
+    assert!(!reference.starts_with("error:"), "{reference}");
+    let extracted = vesper_module_text(world, true).expect("trait namespace fixture encodes");
+    assert_eq!(first_difference(&reference, &extracted), None);
+}
+
+#[test]
 fn modules_match_rust_on_the_corpus() {
     let (mut worlds, mut errors, mut contracts, mut unencodable) = (0, 0, 0, 0);
     let (mut fuel, mut partial, mut stated) = (0, 0, 0);

@@ -84,6 +84,33 @@ fn element_segment(i: usize) -> String {
 fn element_index(segment: &str) -> Option<usize> {
     segment.strip_prefix('#')?.parse().ok()
 }
+// Reserve the place tree for destination stores. The evaluator needs
+// field names for projections but must not invoke constructors or mint
+// resource identities for fields whose initializer has yet to run.
+fn destination_storage(world: &World, ty: &Type) -> Result<Value, String> {
+    if let Some(adt) = world.adts.get(ty.name())
+        && !adt.is_enum
+        && let Some(v) = adt.variants.first()
+    {
+        let mut fields = BTreeMap::new();
+        for f in &v.fields {
+            let child = world
+                .field(ty, std::slice::from_ref(&f.name))
+                .ok_or("invalid destination field")?;
+            fields.insert(f.name.clone(), destination_storage(world, &child)?);
+        }
+        Ok(Value::Data {
+            ty: adt.name.clone(),
+            constructor: v.name.clone(),
+            fields,
+            resource_identity: None,
+        })
+    } else {
+        // Only Slot::set can reach a vacant leaf. No user value exists yet.
+        Ok(Value::Tuple(Vec::new()))
+    }
+}
+
 fn slot_get(v: &Value, path: &[String]) -> Result<Value, String> {
     let Some((f, rest)) = path.split_first() else {
         return Ok(v.clone());
@@ -1604,6 +1631,9 @@ impl<'a> Runtime<'a> {
                     },
                 }
             }
+            Op::Data(name, _) if name == crate::check::OUT_STORAGE => {
+                destination_storage(self.world, &instruction.ty)?
+            }
             Op::Data(name, fields) => {
                 let (a, v) = self
                     .world
@@ -1862,6 +1892,15 @@ impl<'a> Runtime<'a> {
                             Literal::String(s) => Value::String(s),
                             Literal::ByteString(bytes) => seq::byte_string(&bytes),
                         }),
+                        ExprKind::Name(_)
+                            if self
+                                .world
+                                .uninitialized
+                                .contains(&(e.span.start, e.span.end)) =>
+                        {
+                            let ty = &self.world.types[&(e.span.start, e.span.end)];
+                            Control::Return(destination_storage(self.world, ty)?)
+                        }
                         ExprKind::Name(n) => {
                             let value = if let Some(slot) = env.get(&n) {
                                 slot.get()?
@@ -2033,6 +2072,8 @@ impl<'a> Runtime<'a> {
                                 }
                             }
                             let names = crate::check::free_names(&body);
+                            let key = crate::ir::nested_name("closure", &body.span);
+                            let shared = self.world.lent_closures.get(&key);
                             let mut captured = env
                                 .iter()
                                 .filter(|(n, _)| {
@@ -2042,7 +2083,16 @@ impl<'a> Runtime<'a> {
                                         || n.starts_with("$static:"))
                                         && !params.iter().any(|p| &p.name == *n)
                                 })
-                                .map(|(n, s)| Ok((n.clone(), Slot::new(s.get()?))))
+                                .map(|(n, s)| {
+                                    Ok((
+                                        n.clone(),
+                                        if shared.is_some_and(|names| names.contains(n)) {
+                                            s.clone()
+                                        } else {
+                                            Slot::new(s.get()?)
+                                        },
+                                    ))
+                                })
                                 .collect::<Result<Env, String>>()?;
                             if let Some(Type::Function { effects, .. }) =
                                 self.world.types.get(&(e.span.start, e.span.end))
@@ -2059,7 +2109,6 @@ impl<'a> Runtime<'a> {
                                     }
                                 }
                             }
-                            let key = crate::ir::nested_name("closure", &body.span);
                             let ir_body = self.program.functions.contains_key(&key).then_some(key);
                             Control::Return(Value::Closure(Rc::new(Closure {
                                 params,
@@ -2738,6 +2787,17 @@ impl<'a> Runtime<'a> {
                 }
                 let mut env = evidence_environment(caller);
                 env.extend(snapshot_environment(&c.env)?);
+                if let Some(names) = c
+                    .ir_body
+                    .as_ref()
+                    .and_then(|id| self.world.lent_closures.get(id))
+                {
+                    for name in names {
+                        if let Some(slot) = c.env.get(name) {
+                            env.insert(name.clone(), slot.clone());
+                        }
+                    }
+                }
                 for (i, (p, v)) in c.params.iter().zip(args).enumerate() {
                     let v = self.qualify_value(v, &p.ty, &env, true);
                     let slot = if p.pass == Pass::Inout {

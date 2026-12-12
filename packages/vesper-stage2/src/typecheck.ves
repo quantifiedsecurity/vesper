@@ -26,7 +26,8 @@ use @vesper/check-core-typing::relations::{
 };
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{
-    Names, STRUCT_BASE, function_region_name, names_new, region_identity, region_identity_lookup
+    OUT_STORAGE, Names, STRUCT_BASE, function_region_name, names_new, region_identity,
+    region_identity_lookup
 };
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
@@ -71,8 +72,8 @@ use self::traits::{
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
     caller_supplied, codegen_effect_denied, has_codegen_policy_at, captured_value_fault, contains,
-    diagnose_policy_fault, effect_failure, empty_inputs, failure_row, has_policy_at,
-    primitive_failure, resolved_place_failure, resolved_span
+    diagnose_policy_fault, scoped_effect_failure, empty_inputs, failure_row, has_policy_at,
+    primitive_failure, resolved_place_failure, resolved_span, unhandled_child
 };
 
 pub const NONE32: u32 = 4294967295;
@@ -224,6 +225,8 @@ pub struct Tc {
     sugar_checked_calls: ChunkSeq[bool],
     sugar_ambient_row: u32,
     sugar_handler_row: u32,
+    pulse_child: Option[PolicySpan],
+    timer_scope: Option[PolicySpan],
     region_active: bool,
     // Internal row mapping source labels to the symbols of their capability identities.
     region_aliases: u32,
@@ -314,6 +317,8 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         sugar_checked_calls: ChunkSeq::new[bool](),
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
+        pulse_child: Option::None,
+        timer_scope: Option::None,
         region_active: false,
         region_aliases: empty_row,
         region_closure: false,
@@ -1475,6 +1480,21 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         && !inherited_detfloat
         && (ordinary_signature || !inferred_copy_body(in tc, in a, e))
     {
+        // Preserve the checked result of a callback that supplies the
+        // callee's type argument. Returning the original hole here loses
+        // the substitution before infer sees the actual argument.
+        if ordinary_signature && tc.types.kind(signature.r) == TyKind::Infer {
+            return tc.types.mk_with(
+                TyKind::Fn,
+                signature.mode,
+                0,
+                in params,
+                in passes,
+                result,
+                signature.r2,
+                0
+            );
+        }
         return expected;
     }
     if !branded && !compatible(in tc.types, tc.world.k, result, body) {
@@ -1969,8 +1989,25 @@ fn check_sugar_call_row(inout tc: Tc, e: Ex, actual: u32) {
         Option::Some(site) => site,
         Option::None => return,
     };
-    let denied = effect_failure(in tc.names, in tc.types, in tc.sugar, site, actual);
+    let denied = scoped_effect_failure(
+        in tc.names,
+        in tc.types,
+        in tc.sugar,
+        site,
+        actual,
+        tc.timer_scope
+    );
     note_sugar_violation(inout tc, denied);
+    if let Option::Some(scope) = tc.pulse_child {
+        check_child_effects(inout tc, scope, actual);
+    }
+}
+
+fn check_child_effects(inout tc: Tc, scope: PolicySpan, actual: u32) {
+    if !stream_effects_available(in tc.types, actual, tc.sugar_ambient_row, tc.sugar_handler_row) {
+        let fault = unhandled_child(in tc.sugar, scope);
+        note_sugar_violation(inout tc, fault);
+    }
 }
 
 fn check_stream_row(inout tc: Tc, e: Ex, effects: u32) {
@@ -3092,6 +3129,136 @@ pub fn record_stream_argument(inout tc: Tc, formal: u32, actual: u32, at: Ex) {
         .push(BoxCo { caller: tc.cur_fn, self_ty: actual, object: formal, site: at.s0 });
 }
 
+use self::linear::{scope_declaration};
+use @vesper/check-data::names::{PULSE_SCOPE, PULSE_ARMS, PULSE_TIMEOUT, PULSE_TIMER, PULSE_CANCEL};
+
+const TIMEOUT_ARGS: u64 = 2;
+const TIMEOUT_TASK: u64 = 1;
+
+fn checkpoint_body(in tc: Tc, in a: Ast, id: u64) -> Option[Ex] {
+    let block = a.ex(id);
+    if block.kind != X_BLOCK || block.b == NONE64 {
+        return Option::None;
+    }
+    let handler = a.ex(block.b);
+    if handler.kind != X_HANDLE {
+        return Option::None;
+    }
+    let head = a.hds.try_get(handler.a)?;
+    if !tc.names.spells(head.eff_name, in PULSE_CANCEL.as_bytes()) {
+        return Option::None;
+    }
+    Option::Some(a.ex(head.body))
+}
+
+// The timer binds Cancel inside both the library boundary and the
+// lexical wrapper around the supplied body. Its fixed Clock and open
+// child row still require their ordinary checks.
+fn timer_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> Option[PolicySpan] {
+    if tc.sugar.policies.regions.len() == 0
+        || e.n != 1
+        || e.m != 0
+        || f.param_count != 1
+        || !f.has_body
+        || !tc.names.spells(f.name, in PULSE_TIMER.as_bytes())
+        || checkpoint_body(in tc, in a, f.body).is_none()
+    {
+        return Option::None;
+    }
+    let child = a.ex(call_arg_expr(in a, e, 0));
+    if child.kind != X_CLOSURE || child.n != 0 || child.m != 0 || child.c == NONE64 {
+        return Option::None;
+    }
+    let handled = checkpoint_body(in tc, in a, child.c)?;
+    let body = sugar_operation_span(inout tc, handled)?;
+    let call = sugar_operation_span(inout tc, e)?;
+    for r in tc.sugar.policies.regions {
+        if contains(r.span, call)
+            && !caller_supplied(in tc.sugar.policies, r, call)
+            && r.author_module == (a.ex(f.body).s0 >> 32)
+        {
+            for i in r.first_hole..wrapping_add(r.first_hole, r.hole_count) {
+                if let Option::Some(hole) = tc.sugar.policies.holes.try_get(i) {
+                    if contains(body, hole) {
+                        return Option::Some(call);
+                    }
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn append_fixed_effects(
+    in types: Types,
+    id: u32,
+    inout effects: ChunkSeq[EffNode],
+    inout params: ChunkSeq[u32]
+) {
+    let row = types.row(id);
+    for i in 0..w(row.n) {
+        let cap = types.effect_at(wrapping_add(w(row.a), i));
+        let start = n32(params.len());
+        push_effect_args(in types, cap, inout params);
+        effects.push(EffNode { label: cap.label, name: cap.name, a: start, n: cap.n });
+    }
+}
+
+// Only fixed operations in the callback signature are handled locally.
+// Its open tail must still resolve to an enclosing handler or ambient row.
+fn child_handlers(inout tc: Tc, task: u32) -> u32 {
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut params = ChunkSeq::new[u32]();
+    let task_row = tc.types.node(task).r2;
+    append_fixed_effects(in tc.types, tc.sugar_handler_row, inout effects, inout params);
+    append_fixed_effects(in tc.types, task_row, inout effects, inout params);
+    tc.types.mk_row(in effects, in params, 0)
+}
+
+// A supplied child contributes its own inferred row. Fixed effects of
+// the scope (Clock for timeout) still belong to the introducing rule.
+fn supplied_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> bool {
+    if e.m != 0 || e.n != f.param_count {
+        return false;
+    }
+    let declared = tc.types.row(f.effects);
+    let first = if e.n == PULSE_ARMS
+        && declared.n == 0
+        && tc.names.spells(f.name, in PULSE_SCOPE.as_bytes())
+        && scope_declaration(in a, f)
+    {
+        0
+    } else if e.n == TIMEOUT_ARGS
+        && declared.tail != 0
+        && tc.names.spells(f.name, in PULSE_TIMEOUT.as_bytes())
+        && a.param(f.param_start).ty == tc.u64_ty
+    {
+        let task = tc.types.node(a.param(wrapping_add(f.param_start, TIMEOUT_TASK)).ty);
+        if task.kind != TyKind::Fn || tc.types.row(task.r2).tail != declared.tail {
+            return false;
+        }
+        TIMEOUT_TASK
+    } else {
+        return false;
+    };
+    for j in first..e.n {
+        let child = a.ex(call_arg_expr(in a, e, j));
+        if child.kind != X_CLOSURE || child.n != 0 || child.m != 0 || child.c == NONE64 {
+            return false;
+        }
+        let block = a.ex(child.c);
+        if block.kind != X_BLOCK
+            || block.s0 < e.s0
+            || block.s1 > e.s1
+            || sugar_operation_span(inout tc, block).is_none()
+            || sugar_applies(inout tc, block)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_fn_call(
     inout tc: Tc,
     in a: Ast,
@@ -3176,6 +3343,9 @@ fn check_fn_call(
     if e.m == 0 && tc.types.kind(expected) != TyKind::Infer {
         infer(inout tc.types, tc.world.k, f.result, expected, in gnames, inout vars);
     }
+    let timer = timer_scope(inout tc, in a, f, e);
+    let supplied = timer.is_some()
+        || (tc.sugar.policies.regions.len() != 0 && supplied_scope(inout tc, in a, f, e));
     let has_recv = receiver_ty != NONE32;
     let mut p_off: u64 = 0;
     if has_recv && f.param_count > 0 {
@@ -3197,9 +3367,14 @@ fn check_fn_call(
             match a.pms.try_get(wrapping_add(f.param_start, pi)) {
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
-                    if e.m == 0 && a.ex(av).kind == X_STRUCT {
+                    let argument = a.ex(av);
+                    if e.m == 0
+                        && (argument.kind == X_STRUCT
+                            || (argument.kind == X_CLOSURE && argument.n == 0))
+                    {
                         // A callee's unbound parameters are holes in the
-                        // constructor hint. Its fields supply the call's types.
+                        // contextual type. Constructor fields or the return
+                        // of a nullary callback supply the missing types.
                         let mut hint = vars_new();
                         for gi in 0..gnames.len() {
                             let name = u32_at(in gnames, gi);
@@ -3209,7 +3384,21 @@ fn check_fn_call(
                         pt = substitute(inout tc.types, pm.ty, in hint);
                     }
                     check_argument_projection(inout tc, in a, e, ai, pm);
+                    let parent = tc.pulse_child;
+                    let previous_timer = tc.timer_scope;
+                    if timer.is_some() {
+                        tc.timer_scope = timer;
+                        certify_sugar_call(inout tc, av);
+                    }
+                    let handlers = tc.sugar_handler_row;
+                    if supplied && argument.kind == X_CLOSURE {
+                        tc.pulse_child = sugar_operation_span(inout tc, e);
+                        tc.sugar_handler_row = child_handlers(inout tc, pm.ty);
+                    }
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    tc.pulse_child = parent;
+                    tc.timer_scope = previous_timer;
+                    tc.sugar_handler_row = handlers;
                     check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                     if check_projections {
                         arg_types.push(at);
@@ -3282,7 +3471,32 @@ fn check_fn_call(
     if check_stream_effects || check_sugar_effects {
         let call_row = substitute_row(inout tc.types, f.effects, in vars);
         if check_sugar_effects {
-            check_sugar_call_row(inout tc, e, call_row);
+            if supplied {
+                let declared = tc.types.row(f.effects);
+                if declared.n != 0 {
+                    let mut fixed = ChunkSeq::new[EffNode]();
+                    let mut params = ChunkSeq::new[u32]();
+                    append_fixed_effects(in tc.types, f.effects, inout fixed, inout params);
+                    let row = tc.types.mk_row(in fixed, in params, 0);
+                    let actual = substitute_row(inout tc.types, row, in vars);
+                    check_sugar_call_row(inout tc, e, actual);
+                    if let Option::Some(scope) = sugar_operation_span(inout tc, e) {
+                        check_child_effects(inout tc, scope, actual);
+                    }
+                }
+                if codegen_effect_denied(
+                    in tc.sugar,
+                    in tc.names,
+                    in tc.types,
+                    e.s0,
+                    e.s1,
+                    call_row
+                ) {
+                    note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
+                }
+            } else {
+                check_sugar_call_row(inout tc, e, call_row);
+            }
         }
         if check_stream_effects {
             require_stream_call_effects(inout tc, e, call_row);
@@ -4745,7 +4959,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
     } else if e.kind == X_NAME {
         let nm = n32(e.a);
         let lv = lookup_var(in tc, nm);
-        if lv != NONE32 {
+        if tc.names.spells(nm, in OUT_STORAGE.as_bytes()) {
+            expected
+        } else if lv != NONE32 {
             let pid = open_pid(in tc, nm);
             let goal = is_int_ty(in tc, expected);
             if tc.lit_probe && pid != NONE64 && is_int_ty(in tc, lv) {
@@ -5737,6 +5953,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 if ce.kind == X_NAME {
                     let cname = n32(ce.a);
                     if let Option::Some(ty) = check_box_call(inout tc, in a, ce, e, expected) {
+                        // check_box_call resolves the builtin, excludes a
+                        // shadowing callable and checks its owned argument.
+                        certify_sugar_call(inout tc, eid);
                         return ty;
                     }
                     if tc.region_active && tc.names.has_prefix(cname, in "Region::".as_bytes()) {
@@ -5795,7 +6014,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                         }
                     }
                     let authored = sugar_applies(inout tc, e);
-                    let fn_opt = if authored && lookup_var(in tc, cname) != NONE32 {
+                    // A lexical callable shadows a package function in
+                    // caller code and in the output of a template alike.
+                    let fn_opt = if lookup_var(in tc, cname) != NONE32 {
                         Option::None
                     } else {
                         match find_fn(in a, cname) {
@@ -6908,6 +7129,8 @@ fn dummy_tc(k: Known) -> Tc {
         sugar_checked_calls: ChunkSeq::new[bool](),
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
+        pulse_child: Option::None,
+        timer_scope: Option::None,
         region_active: false,
         region_aliases: empty_row,
         region_closure: false,
@@ -7142,6 +7365,8 @@ fn copy_checked_rows(
         sugar_checked_calls: tc_sugar_checked_calls,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
+        pulse_child: tc_pulse_child,
+        timer_scope: tc_timer_scope,
         region_active: tc_region_active,
         region_aliases: tc_region_aliases,
         region_closure: tc_region_closure,
@@ -7262,6 +7487,8 @@ fn copy_checked_rows(
         sugar_checked_calls: tc_sugar_checked_calls,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
+        pulse_child: tc_pulse_child,
+        timer_scope: tc_timer_scope,
         region_active: tc_region_active,
         region_aliases: tc_region_aliases,
         region_closure: tc_region_closure,
