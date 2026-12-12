@@ -1,0 +1,347 @@
+// SourceCase execution for vesper-bench (#7074). Source kernels have no
+// input, no setup or teardown, and return one scalar. The host owns both
+// images and observer resources. It records observations by invocation,
+// including warmup windows. Only measured pairs enter the statistics.
+use @vesper/bench::{PortError, Sample, fold_epoch, layout_offset_bytes, validate_config};
+use @vesper/bench::stats::{Limit};
+
+const WINDOWS: u64 = 4;
+const LAST_WINDOW: u64 = 3;
+const FIRST_CANDIDATE: u64 = 1;
+const SECOND_CANDIDATE: u64 = 2;
+const MIN_STEP_REPETITIONS: u64 = 2;
+const MAX_STEP_REPETITIONS: u64 = 64;
+
+pub copy struct Config {
+    epochs: usize,
+    warmup_epochs: usize,
+    operations_per_window: usize,
+    max_total_calls: usize,
+    max_elapsed_nanos: u64,
+    layout_seed: u64
+}
+
+pub copy enum Arm {
+    Baseline,
+    Candidate
+}
+
+pub copy struct Invocation {
+    arm: Arm,
+    epoch: u64,
+    window: u64,
+    warmup: bool,
+    layout_offset_bytes: u32
+}
+
+pub copy struct Completion {
+    invocation: Invocation,
+    planned: u64,
+    attempted: u64,
+    successful: u64,
+    elapsed: Option[u64]
+}
+
+pub struct Report {
+    calls: usize,
+    elapsed: u64,
+    windows: ChunkSeq[Completion],
+    pairs: ChunkSeq[Sample]
+}
+
+// Callbacks use host error IDs, leaving error formatting and native
+// resources outside the timed interval. A failed call still closes the
+// observation and retains both errors, with callback failure primary.
+pub copy enum Failure {
+    Before(Invocation, u64),
+    Callback(Completion, u64, Option[u64]),
+    Clock(Completion, Option[u64]),
+    After(Completion, u64)
+}
+
+pub linear effect WindowHost {
+    fn now() -> Option[u64];
+    fn before_window(invocation: Invocation, count: u64) -> Option[u64];
+    fn invoke(arm: Arm) -> Option[u64];
+    fn after_window(completion: Completion) -> Option[u64];
+}
+
+pub fn step_repetitions(epochs: u64) -> u64 {
+    if epochs < MIN_STEP_REPETITIONS {
+        MIN_STEP_REPETITIONS
+    } else if epochs > MAX_STEP_REPETITIONS {
+        MAX_STEP_REPETITIONS
+    } else {
+        epochs
+    }
+}
+
+fn duration(start: Option[u64], stop: Option[u64]) -> Option[u64] {
+    if let Option::Some(lo) = start {
+        if let Option::Some(hi) = stop {
+            if hi >= lo {
+                return Option::Some(wrapping_sub(hi, lo));
+            }
+        }
+    }
+    Option::None
+}
+
+fn check_budget(start: Option[u64], limit: u64) -> u64 eff [WindowHost, Fail[PortError]] {
+    let elapsed = match duration(start, WindowHost::now()) {
+        Option::None => Fail::raise(PortError::ClockOverflow),
+        Option::Some(value) => value,
+    };
+    if elapsed > limit {
+        Fail::raise(PortError::Limit { code: Limit::Elapsed });
+    }
+    elapsed
+}
+
+fn window(inv: Invocation, count: u64) -> Result[Completion, Failure] eff [WindowHost] {
+    if let Option::Some(error) = WindowHost::before_window(inv, count) {
+        return Result::Err(Failure::Before(inv, error));
+    }
+    let mut attempted: u64 = 0;
+    let mut successful: u64 = 0;
+    let mut failure: Option[u64] = Option::None;
+    let mark = WindowHost::now();
+    for operation in 0..count {
+        attempted = wrapping_add(attempted, 1);
+        failure = WindowHost::invoke(inv.arm);
+        if let Option::Some(_) = failure {
+            break;
+        }
+        successful = wrapping_add(successful, 1);
+    }
+    let elapsed = duration(mark, WindowHost::now());
+    let completion = Completion { invocation: inv, planned: count, attempted, successful, elapsed };
+    let observer = WindowHost::after_window(completion);
+    if let Option::Some(error) = failure {
+        return Result::Err(Failure::Callback(completion, error, observer));
+    }
+    if let Option::None = elapsed {
+        return Result::Err(Failure::Clock(completion, observer));
+    }
+    if let Option::Some(error) = observer {
+        return Result::Err(Failure::After(completion, error));
+    }
+    Result::Ok(completion)
+}
+
+pub fn run_abba(config: Config) -> Result[Report, Failure] eff [WindowHost, Fail[PortError]] {
+    let calls = validate_config(
+        config.epochs,
+        config.warmup_epochs,
+        config.operations_per_window,
+        config.max_total_calls,
+        config.max_elapsed_nanos
+    );
+    let warmup = widen_u64(config.warmup_epochs);
+    let epochs = widen_u64(config.epochs);
+    let count = widen_u64(config.operations_per_window);
+    let total = wrapping_add(warmup, epochs);
+    let mut pairs = ChunkSeq::with_capacity[Sample](epochs);
+    let start = WindowHost::now();
+    let mut windows = ChunkSeq::with_capacity[Completion](wrapping_mul(total, WINDOWS));
+    for epoch in 0..total {
+        let offset = layout_offset_bytes(config.layout_seed, epoch);
+        let mut times: [u64; 4] = [0, 0, 0, 0];
+        for position in 0..WINDOWS {
+            check_budget(start, config.max_elapsed_nanos);
+            let arm = if position == 0 || position == LAST_WINDOW {
+                Arm::Baseline
+            } else {
+                Arm::Candidate
+            };
+            let inv = Invocation {
+                arm,
+                epoch,
+                window: position,
+                warmup: epoch < warmup,
+                layout_offset_bytes: offset
+            };
+            let completed = match window(inv, count) {
+                Result::Err(error) => return Result::Err(error),
+                Result::Ok(done) => done,
+            };
+            check_budget(start, config.max_elapsed_nanos);
+            let elapsed = completed.elapsed.unwrap_or(0);
+            if epoch >= warmup && elapsed == 0 {
+                Fail::raise(PortError::ZeroDuration);
+            }
+            windows.push(completed);
+            times.set(position, elapsed);
+        }
+        if epoch >= warmup {
+            pairs.push(fold_epoch(
+                times[0],
+                times[(FIRST_CANDIDATE)],
+                times[(SECOND_CANDIDATE)],
+                times[(LAST_WINDOW)],
+                count
+            ));
+        }
+    }
+    let elapsed = check_budget(start, config.max_elapsed_nanos);
+    Result::Ok(Report { calls, elapsed, windows, pairs })
+}
+
+test {
+    fn sample_config() -> Config {
+        Config {
+            epochs: 2,
+            warmup_epochs: 1,
+            operations_per_window: 2,
+            max_total_calls: 24,
+            max_elapsed_nanos: 2000,
+            layout_seed: 42
+        }
+    }
+
+    fn valid(in report: Report) -> bool {
+        if report.calls != 24 || report.pairs.len() != 2 || report.windows.len() != 12 {
+            return false;
+        }
+        for i in 0..report.windows.len() {
+            let done = match report.windows.try_get(i) {
+                Option::None => return false,
+                Option::Some(w) => w,
+            };
+            let inv = done.invocation;
+            let baseline = match inv.arm {
+                Arm::Baseline => true,
+                Arm::Candidate => false,
+            };
+            if inv.epoch != i / 4
+                || inv.window != i % 4
+                || inv.warmup != (i < 4)
+                || inv.layout_offset_bytes != layout_offset_bytes(42, inv.epoch)
+                || baseline != (inv.window == 0 || inv.window == 3)
+                || done.successful != 2
+                || done.attempted != 2
+                || done.planned != 2
+            {
+                return false;
+            }
+        }
+        for i in 0..report.pairs.len() {
+            if let Option::Some(pair) = report.pairs.try_get(i) {
+                if pair.baseline != 12 || pair.candidate != 20 || pair.operations != 4 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    @test
+    fn measures_both_arms_and_excludes_warmup() -> bool {
+        handle WindowHost state clock = 0 in {
+            handle Fail[PortError] in {
+                match run_abba(sample_config()) {
+                    Result::Ok(report) => valid(in report),
+                    Result::Err(_) => false,
+                }
+            } with {
+                return value => value,
+                raise(_, k) => false,
+            }
+        } with {
+            return (value, clock) => value && clock == 96,
+            now(clock, k) => k(Option::Some(clock), clock),
+            invoke(arm, clock, k) => {
+                let ticks = match arm {
+                    Arm::Baseline => 3,
+                    Arm::Candidate => 5,
+                };
+                k(Option::None, wrapping_add(clock, ticks))
+            },
+            before_window(inv, count, clock, k) => k(Option::None, clock),
+            after_window(done, clock, k) => k(Option::None, clock),
+        }
+    }
+
+    fn first_invocation() -> Invocation {
+        Invocation { arm: Arm::Baseline, epoch: 0, window: 0, warmup: true, layout_offset_bytes: 0 }
+    }
+
+    @test
+    fn callback_failure_still_finishes_observation_and_keeps_both_errors() -> bool {
+        handle WindowHost state calls = 0 in {
+            match window(first_invocation(), 3) {
+                Result::Err(Failure::Callback(done, primary, secondary)) => {
+                    primary == 17
+                        && secondary == Option::Some(19)
+                        && done.attempted == 2
+                        && done.successful == 1
+                        && done.planned == 3
+                        && done.elapsed == Option::None
+                },
+                _ => false,
+            }
+        } with {
+            return (value, calls) => value && calls == 2,
+            now(calls, k) => k(Option::None, calls),
+            invoke(arm, calls, k) => {
+                let error: Option[u64] = if calls == 1 {
+                    Option::Some(17)
+                } else {
+                    Option::None
+                };
+                k(error, wrapping_add(calls, 1))
+            },
+            before_window(inv, count, calls, k) => k(Option::None, calls),
+            after_window(done, calls, k) => k(Option::Some(19), calls),
+        }
+    }
+
+    @test
+    fn refused_observation_never_starts_a_clock_or_a_callback() -> bool {
+        handle WindowHost state touched = false in {
+            match window(first_invocation(), 3) {
+                Result::Err(Failure::Before(inv, error)) => error == 11 && inv.warmup,
+                _ => false,
+            }
+        } with {
+            return (value, touched) => value && !touched,
+            now(touched, k) => k(Option::None, true),
+            invoke(arm, touched, k) => k(Option::None, true),
+            before_window(inv, count, touched, k) => k(Option::Some(11), touched),
+            after_window(done, touched, k) => k(Option::None, true),
+        }
+    }
+
+    fn zero_duration(error: PortError) -> bool {
+        match error {
+            PortError::ZeroDuration => true,
+            _ => false,
+        }
+    }
+
+    @test
+    fn clock_stall_is_allowed_only_during_warmup() -> bool {
+        handle WindowHost state windows = 0 in {
+            handle Fail[PortError] in {
+                match run_abba(sample_config()) {
+                    Result::Ok(_) => false,
+                    Result::Err(_) => false,
+                }
+            } with {
+                return value => value,
+                raise(error, k) => zero_duration(error),
+            }
+        } with {
+            return (value, windows) => value && windows == 5,
+            now(windows, k) => k(Option::Some(0), windows),
+            invoke(arm, windows, k) => k(Option::None, windows),
+            before_window(inv, count, windows, k) => k(Option::None, windows),
+            after_window(done, windows, k) => k(Option::None, wrapping_add(windows, 1)),
+        }
+    }
+
+    @test
+    fn deterministic_repetition_bounds() -> bool {
+        step_repetitions(1) == 2 && step_repetitions(23) == 23 && step_repetitions(65) == 64
+    }
+}

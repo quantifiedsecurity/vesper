@@ -1,0 +1,113 @@
+// --deterministic measures evaluator steps, with one native cross-check
+// per arm. The compiler service checks the requested repetitions agree.
+// No wall clock, warmup, PMU or allocation observations enter this metric.
+use @vesper/bench::{BpBounds, PortError, paired_sample_new, regression_bp_bounds};
+use @vesper/bench::wide::{w_i64, w_slt};
+use @vesper/tool-kit::{same};
+use self::{Arm, step_repetitions};
+
+pub struct Reading {
+    steps: u64,
+    value: ChunkSeq[u8]
+}
+
+pub linear effect StepHost {
+    fn evaluator_steps(arm: Arm, repetitions: u64) -> Result[Reading, ChunkSeq[u8]];
+    fn native_result(arm: Arm) -> Result[ChunkSeq[u8], ChunkSeq[u8]];
+}
+
+pub copy enum StepGate {
+    StepsMeasured,
+    StepsPassed,
+    StepsRegression
+}
+
+pub struct StepReport {
+    baseline: Reading,
+    candidate: Reading,
+    repetitions: u64,
+    bounds: BpBounds,
+    threshold_bp: Option[i64],
+    gate: StepGate
+}
+
+fn verify(arm: Arm, repetitions: u64) -> Result[Reading, ChunkSeq[u8]] eff [StepHost] {
+    let answer = match StepHost::evaluator_steps(arm, repetitions) {
+        Result::Ok(steps) => steps,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let native = match StepHost::native_result(arm) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    if !same(in native.as_slice(), in answer.value.as_slice()) {
+        let mut error = ChunkSeq::new[u8]();
+        error.extend(in "native result ".as_bytes());
+        error.extend(in native.as_slice());
+        error.extend(in " differs from the evaluator's ".as_bytes());
+        error.extend(in answer.value.as_slice());
+        return Result::Err(error);
+    }
+    Result::Ok(answer)
+}
+
+pub fn run_steps(
+    epochs: u64,
+    threshold_bp: Option[i64]
+) -> Result[StepReport, ChunkSeq[u8]] eff [StepHost, Fail[PortError]] {
+    let repetitions = step_repetitions(epochs);
+    let baseline = match verify(Arm::Baseline, repetitions) {
+        Result::Ok(answer) => answer,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let candidate = match verify(Arm::Candidate, repetitions) {
+        Result::Ok(answer) => answer,
+        Result::Err(error) => return Result::Err(error),
+    };
+    // Validate only after both native cross-checks, as in deterministic_outcome.
+    let pair = paired_sample_new(baseline.steps, candidate.steps, 1);
+    let bounds = regression_bp_bounds(pair);
+    let gate = match threshold_bp {
+        Option::None => StepGate::StepsMeasured,
+        Option::Some(threshold) => {
+            if w_slt(w_i64(threshold), bounds.ceil) {
+                StepGate::StepsRegression
+            } else {
+                StepGate::StepsPassed
+            }
+        },
+    };
+    Result::Ok(StepReport { baseline, candidate, repetitions, bounds, threshold_bp, gate })
+}
+
+test {
+    fn bytes(in text: Str) -> ChunkSeq[u8] {
+        let mut data = ChunkSeq::new[u8]();
+        data.extend(in text.as_bytes());
+        data
+    }
+
+    @test
+    fn a_native_mismatch_stops_before_the_second_arm() -> bool {
+        handle StepHost state calls = 0 in {
+            handle Fail[PortError] in {
+                match run_steps(1, Option::None) {
+                    Result::Ok(_) => false,
+                    Result::Err(message) =>
+                        same(
+                            in message.as_slice(),
+                            in "native result 7 differs from the evaluator's 8".as_bytes()
+                        ),
+                }
+            } with {
+                return value => value,
+                raise(_, k) => false,
+            }
+        } with {
+            return (value, calls) => value && calls == 2,
+            evaluator_steps(arm, repetitions, calls, k) =>
+                k(Result::Ok(Reading { steps: 3, value: bytes(in "8") }), wrapping_add(calls, 1)),
+            native_result(arm, calls, k) => k(Result::Ok(bytes(in "7")), wrapping_add(calls, 1)),
+        }
+    }
+}

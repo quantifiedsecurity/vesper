@@ -1,0 +1,220 @@
+// The deterministic outcome of crates/vesper-tools/src/bench.rs. The
+// caller resolves baseline paths (including git:REV) and source hashes
+// before measurement. Only the gate decision controls the exit status.
+use @vesper/bench::{BpBounds, W};
+use @vesper/bench::wide::{w_i64, w_is_neg, w_uabs, w_u64, w_udivrem};
+use @vesper/tool-kit::{EXIT_FAILED, EXIT_OK, json_string, push_decimal, same};
+use self::deterministic::{Reading, StepGate, StepReport};
+
+const RADIX: u64 = 10;
+const ZERO: u8 = 48;
+const MINUS: u8 = 45;
+const END_OBJECT: u8 = 125;
+const FAILURE: Str = "deterministic step gate detected a regression";
+const SCOPE: Str = "exact step count of Vesper's reference evaluator on the unoptimized IR (one unit per evaluator step), cross-checked against the native result; a deterministic cost model, not cycles or retired instructions";
+
+pub struct SourceLabel {
+    path: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+    source_blake3: ChunkSeq[u8]
+}
+
+pub struct StepOutput {
+    stdout: ChunkSeq[u8],
+    error: ChunkSeq[u8],
+    status: u64
+}
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+// Ratios and thresholds can both exceed i64::MAX in magnitude. Divide
+// the unsigned absolute value, including for the most negative threshold.
+fn magnitude(inout o: ChunkSeq[u8], n: W) {
+    if n.hi == 0 {
+        push_decimal(inout o, n.lo);
+        return;
+    }
+    let (q, r) = w_udivrem(n, w_u64(RADIX));
+    magnitude(inout o, q);
+    o.push(wrapping_add(ZERO, wrapping_u8(r.lo)));
+}
+
+fn signed(inout o: ChunkSeq[u8], n: W) {
+    if w_is_neg(n) {
+        o.push(MINUS);
+    }
+    magnitude(inout o, w_uabs(n));
+}
+
+fn status_name(gate: StepGate) -> Str {
+    match gate {
+        StepGate::StepsMeasured => "measured",
+        StepGate::StepsPassed => "passed",
+        StepGate::StepsRegression => "regression",
+    }
+}
+
+fn arm_json(inout o: ChunkSeq[u8], in label: SourceLabel, in reading: Reading) {
+    put(inout o, in "{\"entry\":");
+    json_string(inout o, in label.entry.as_slice());
+    put(inout o, in ",\"path\":");
+    json_string(inout o, in label.path.as_slice());
+    put(inout o, in ",\"result\":");
+    json_string(inout o, in reading.value.as_slice());
+    put(inout o, in ",\"source_blake3\":");
+    json_string(inout o, in label.source_blake3.as_slice());
+    put(inout o, in ",\"steps_per_call\":\"");
+    push_decimal(inout o, reading.steps);
+    put(inout o, in "\"}");
+}
+
+// Object keys in serde_json map order. Keep the trailing newline outside
+// the JSON object so additional evidence can be attached before printing.
+pub fn step_json(
+    inout o: ChunkSeq[u8],
+    in report: StepReport,
+    in base: SourceLabel,
+    in cand: SourceLabel
+) {
+    put(inout o, in "{\"baseline\":");
+    arm_json(inout o, in base, in report.baseline);
+    put(inout o, in ",\"candidate\":");
+    arm_json(inout o, in cand, in report.candidate);
+    put(
+        inout o,
+        in ",\"evidence\":{\"hardware_pmu\":\"unavailable\",\"vectorization\":\"unavailable\",\"zero_allocation\":\"unavailable\"},\"gate_decision\":"
+    );
+    match report.gate {
+        StepGate::StepsMeasured => put(inout o, in "null"),
+        StepGate::StepsPassed => put(inout o, in "\"Pass\""),
+        StepGate::StepsRegression => put(inout o, in "\"Regression\""),
+    }
+    put(
+        inout o,
+        in ",\"metric\":\"steps\",\"mode\":\"deterministic\",\"provider\":\"vesper.runtime.evaluator_steps\",\"regression_basis_points\":{\"ceil\":\""
+    );
+    signed(inout o, report.bounds.ceil);
+    put(inout o, in "\",\"floor\":\"");
+    signed(inout o, report.bounds.floor);
+    put(inout o, in "\"},\"repetitions\":");
+    push_decimal(inout o, report.repetitions);
+    put(inout o, in ",\"schema\":\"vesper.bench/1\",\"scope\":");
+    json_string(inout o, in SCOPE.as_bytes());
+    put(inout o, in ",\"status\":");
+    json_string(inout o, in status_name(report.gate).as_bytes());
+    put(inout o, in ",\"threshold_bp\":");
+    match report.threshold_bp {
+        Option::Some(t) => signed(inout o, w_i64(t)),
+        Option::None => put(inout o, in "null"),
+    }
+    put(
+        inout o,
+        in ",\"unit\":\"evaluator steps per call\",\"variance\":\"0: every repetition gave the same count\""
+    );
+    o.push(END_OBJECT);
+}
+
+fn step_text(
+    inout o: ChunkSeq[u8],
+    in report: StepReport,
+    in base: SourceLabel,
+    in cand: SourceLabel
+) {
+    o.extend(in cand.path.as_slice());
+    put(inout o, in " vs ");
+    o.extend(in base.path.as_slice());
+    put(inout o, in ": deterministic evaluator steps per call: candidate ");
+    push_decimal(inout o, report.candidate.steps);
+    put(inout o, in ", baseline ");
+    push_decimal(inout o, report.baseline.steps);
+    put(inout o, in " (");
+    push_decimal(inout o, report.repetitions);
+    put(inout o, in " identical repetitions)\nratio: ");
+    signed(inout o, report.bounds.floor);
+    put(inout o, in "..");
+    signed(inout o, report.bounds.ceil);
+    put(inout o, in " basis points; ");
+    put(inout o, in status_name(report.gate));
+    put(inout o, in "\nsimulated clock (reference evaluator steps), not machine cycles\n");
+}
+
+pub fn render_steps(
+    in report: StepReport,
+    in base: SourceLabel,
+    in cand: SourceLabel,
+    json: bool
+) -> StepOutput {
+    let mut stdout = ChunkSeq::new[u8]();
+    if json {
+        step_json(inout stdout, in report, in base, in cand);
+        put(inout stdout, in "\n");
+    } else {
+        step_text(inout stdout, in report, in base, in cand);
+    }
+    let mut error = ChunkSeq::new[u8]();
+    let status = if report.gate == StepGate::StepsRegression {
+        put(inout error, in FAILURE);
+        EXIT_FAILED
+    } else {
+        EXIT_OK
+    };
+    StepOutput { stdout, error, status }
+}
+
+test {
+    fn data(in text: Str) -> ChunkSeq[u8] {
+        let mut result = ChunkSeq::new[u8]();
+        result.extend(in text.as_bytes());
+        result
+    }
+
+    fn label(in path: Str, in digest: Str) -> SourceLabel {
+        SourceLabel { path: data(in path), entry: data(in "main"), source_blake3: data(in digest) }
+    }
+
+    // Rust vesper-bench --samples 4 --deterministic --max-regression-bp 6666.
+    // The two programs return 12 directly and via wrapping_add(6, 6).
+    @test
+    fn regression_keeps_both_reports_and_returns_failure() -> bool {
+        let base = label(
+            in "measure-a.ves",
+            in "42ba7a9f4c2f8d72bac4706df4af37370d3a4d5cf449b09edc0b4e0698459747"
+        );
+        let cand = label(
+            in "measure-b.ves",
+            in "8ebae0acec38952415fabe9299e509cdc68d2831b9ebfebbed740b02b55f71db"
+        );
+        let report = StepReport {
+            baseline: Reading { steps: 3, value: data(in "12") },
+            candidate: Reading { steps: 5, value: data(in "12") },
+            repetitions: 4,
+            bounds: BpBounds { floor: w_u64(6666), ceil: w_u64(6667) },
+            threshold_bp: Option::Some(6666),
+            gate: StepGate::StepsRegression
+        };
+        let json = render_steps(in report, in base, in cand, true);
+        let text = render_steps(in report, in base, in cand, false);
+        let expected = "{\"baseline\":{\"entry\":\"main\",\"path\":\"measure-a.ves\",\"result\":\"12\",\"source_blake3\":\"42ba7a9f4c2f8d72bac4706df4af37370d3a4d5cf449b09edc0b4e0698459747\",\"steps_per_call\":\"3\"},\"candidate\":{\"entry\":\"main\",\"path\":\"measure-b.ves\",\"result\":\"12\",\"source_blake3\":\"8ebae0acec38952415fabe9299e509cdc68d2831b9ebfebbed740b02b55f71db\",\"steps_per_call\":\"5\"},\"evidence\":{\"hardware_pmu\":\"unavailable\",\"vectorization\":\"unavailable\",\"zero_allocation\":\"unavailable\"},\"gate_decision\":\"Regression\",\"metric\":\"steps\",\"mode\":\"deterministic\",\"provider\":\"vesper.runtime.evaluator_steps\",\"regression_basis_points\":{\"ceil\":\"6667\",\"floor\":\"6666\"},\"repetitions\":4,\"schema\":\"vesper.bench/1\",\"scope\":\"exact step count of Vesper's reference evaluator on the unoptimized IR (one unit per evaluator step), cross-checked against the native result; a deterministic cost model, not cycles or retired instructions\",\"status\":\"regression\",\"threshold_bp\":6666,\"unit\":\"evaluator steps per call\",\"variance\":\"0: every repetition gave the same count\"}\n";
+        let plain = "measure-b.ves vs measure-a.ves: deterministic evaluator steps per call: candidate 5, baseline 3 (4 identical repetitions)\nratio: 6666..6667 basis points; regression\nsimulated clock (reference evaluator steps), not machine cycles\n";
+        json.status == EXIT_FAILED
+            && text.status == EXIT_FAILED
+            && same(in json.stdout.as_slice(), in expected.as_bytes())
+            && same(in text.stdout.as_slice(), in plain.as_bytes())
+            && same(
+                in json.error.as_slice(),
+                in "deterministic step gate detected a regression".as_bytes()
+            )
+            && same(in text.error.as_slice(), in json.error.as_slice())
+    }
+
+    @test
+    fn ratio_and_threshold_keep_signed_wide_digits() -> bool {
+        let mut o = ChunkSeq::new[u8]();
+        signed(inout o, W { hi: 1, lo: 0 });
+        put(inout o, in " ");
+        signed(inout o, w_i64(-9223372036854775808i64));
+        same(in o.as_slice(), in "18446744073709551616 -9223372036854775808".as_bytes())
+    }
+}
