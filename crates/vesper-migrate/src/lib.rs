@@ -4,10 +4,10 @@
 //! Two front ends analyse legacy *signatures*:
 //!
 //! * [`c::analyze_header`] parses a preprocessor-free subset of a C header with
-//!   the `lang-c` parser (functions, structs, enums, typedefs, pointers with
+//!   the Vesper declaration parser (functions, structs, enums, typedefs, pointers with
 //!   const-ness, arrays and fixed-width integers);
 //! * [`rust::analyze_source`] / [`rust::analyze_crate_dir`] parse a Rust crate
-//!   with `syn` and lift borrow summaries to Vesper parameter modes (`in`,
+//!   with the Vesper reader and lift borrow summaries to parameter modes (`in`,
 //!   `inout`, `sink`) with FieldTree footprints where the function body shows
 //!   which fields a borrowed parameter projects.
 //!
@@ -26,7 +26,6 @@
 //! ownership in this crate is not evidence that those rules hold.
 #![deny(unsafe_code)]
 
-#[cfg(feature = "vesper-port")]
 #[allow(unsafe_code)]
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
@@ -34,7 +33,10 @@ pub(crate) mod binding;
 
 pub mod c;
 pub mod lift;
-pub mod rust;
+pub mod rust {
+    pub use crate::c::readers::{analyze_crate_dir, analyze_source};
+}
+pub use c::readers;
 pub mod shadow;
 pub mod synth;
 
@@ -523,4 +525,74 @@ pub(crate) fn check_nesting(source: &str, limit: usize) -> Result<(), MigrateErr
         i += 1;
     }
     Ok(())
+}
+
+struct PtrAnnotation {
+    access: PointerAccess,
+    len: Option<String>,
+    nullable: bool,
+}
+
+fn parse_annotations<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    item: &str,
+) -> Result<std::collections::BTreeMap<String, PtrAnnotation>, Refusal> {
+    const VALID: u64 = 2;
+    const READ: u64 = 1;
+    const WRITE: u64 = 2;
+    const READ_WRITE: u64 = 3;
+    const FIELDS: usize = 6;
+    let mut out = std::collections::BTreeMap::new();
+    for line in lines {
+        let mut spans = [0u64; FIELDS];
+        let status = crate::binding::migrate_parse_annotation_line(line.as_bytes(), &mut spans);
+        if status == 0 {
+            continue;
+        }
+        let bad = || {
+            Refusal::new(
+                item,
+                RefusalReason::BadAnnotation,
+                format!(
+                    "expected `vesper-migrate: <param> in|out|inout [len <param>] [nullable]`, got `{}`",
+                    line.trim()
+                ),
+            )
+        };
+        if status != VALID {
+            return Err(bad());
+        }
+        let [start, length, mode, optional, len_start, len_length] = spans;
+        let p_s = start as usize;
+        let p_l = length as usize;
+        let param = &line[p_s..p_s + p_l];
+        let access = match mode {
+            READ => PointerAccess::In,
+            WRITE => PointerAccess::Out,
+            READ_WRITE => PointerAccess::Inout,
+            _ => return Err(bad()),
+        };
+        let nullable = optional != 0;
+        let len = if len_length > 0 {
+            let l_s = len_start as usize;
+            let l_l = len_length as usize;
+            Some(line[l_s..l_s + l_l].to_string())
+        } else {
+            None
+        };
+        if out
+            .insert(
+                param.to_string(),
+                PtrAnnotation {
+                    access,
+                    len,
+                    nullable,
+                },
+            )
+            .is_some()
+        {
+            return Err(bad());
+        }
+    }
+    Ok(out)
 }

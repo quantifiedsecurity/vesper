@@ -4452,14 +4452,6 @@ pub fn migrate_shadow_shrink_byte_mid(lo: u64, hi: u64) -> u64 {
     wrapping_add(lo, wrapping_sub(hi, lo) >> 1)
 }
 
-// Adjust a 1-based `lang-c` parse error line past the 1-line built-in prelude.
-pub fn migrate_c_adjust_prelude_line(raw_line: u64) -> u64 {
-    if raw_line <= 2 {
-        return 1;
-    }
-    wrapping_sub(raw_line, 1)
-}
-
 // Shadow isolation unavailable reason id:
 // 0: UnsupportedTarget, 1: CpuLacksFeature, 2: KernelLacksSupport, 3: KeysExhausted, 4: Os
 pub fn migrate_shadow_unavailable_reason_id(reason_kind: u8) -> u8 {
@@ -4499,4 +4491,1658 @@ pub fn migrate_bump_exceeds_budget(inout count: Slice[u64], limit: u64) -> bool 
     };
     let _ = count.try_set(0, next);
     next > limit
+}
+
+// Bounded declaration readers. A parent precedes its parameters, fields,
+// variants and attributes. All offsets address the original UTF-8 bytes
+// (the filtered header for C). On error callers discard the entire tree.
+enum DeclKind: u64 {
+    Function,
+    Record,
+    Enumeration,
+    Alias,
+    Member,
+    Variant,
+    NonnullIndex,
+    Global,
+    Union,
+    Module,
+    Forward,
+    Doc,
+    Operand,
+    Plus,
+    Minus,
+    Multiply,
+    Shift,
+    BitOr,
+    Negate,
+    Paren,
+    Impl,
+    InlineModule,
+    ScopeEnd,
+    Constant,
+    Import,
+    RustAlias,
+    Trait,
+    Static
+}
+
+enum DeclShape: u64 {
+    Plain,
+    NestedPointer,
+    Bitfield,
+    Unsupported,
+    Atomic,
+    Projection,
+    ReprModifier,
+    Generic,
+    Lifetime,
+    Callback,
+    Borrowing,
+    LifetimeArgument,
+    Compound,
+    Whole
+}
+
+enum DeclError: u64 {
+    None,
+    Syntax,
+    Limit,
+    Unsupported
+}
+
+pub copy struct DeclarationNode {
+    kind: u64,
+    shape: u64,
+    conditional: bool,
+    body: u64,
+    end_body: u64,
+    lifetime: u64,
+    end_lifetime: u64,
+    bounded: bool,
+    receiver: bool,
+    name: u64,
+    end_name: u64,
+    ty: u64,
+    end_ty: u64,
+    pointer: bool,
+    shared: bool,
+    array: bool,
+    nonnull: bool,
+    nullable: bool,
+    nonnull_all: bool,
+    returns_nonnull: bool,
+    c_abi: bool,
+    no_mangle: bool,
+    variadic: bool,
+    private_symbol: bool,
+    no_prototype: bool,
+    size: u64,
+    end_size: u64,
+    children: u64
+}
+
+pub struct Declarations {
+    nodes: ChunkSeq[DeclarationNode],
+    collect_docs: bool,
+    pos: u64,
+    error: u64
+}
+
+const DECL_AMP: u8 = 38;
+const DECL_GT: u8 = 62;
+const DECL_EMPTY: u8 = 0;
+const COMMENT_OPEN_LEN: u64 = 2;
+
+fn blank_decl(kind: u64) -> DeclarationNode {
+    DeclarationNode {
+        kind: kind,
+        shape: DeclShape::Plain,
+        conditional: false,
+        body: 0,
+        end_body: 0,
+        lifetime: 0,
+        end_lifetime: 0,
+        bounded: false,
+        receiver: false,
+        name: 0,
+        end_name: 0,
+        ty: 0,
+        end_ty: 0,
+        pointer: false,
+        shared: false,
+        array: false,
+        nonnull: false,
+        nullable: false,
+        nonnull_all: false,
+        returns_nonnull: false,
+        c_abi: false,
+        no_mangle: false,
+        variadic: false,
+        private_symbol: false,
+        no_prototype: false,
+        size: 0,
+        end_size: 0,
+        children: 0
+    }
+}
+
+fn decl_byte(in src: Slice[u8], pos: u64) -> u8 {
+    match src.try_get(pos) {
+        Some(b) => b,
+        None => DECL_EMPTY
+    }
+}
+
+fn decl_skip(in src: Slice[u8], inout p: Declarations) {
+    loop {
+        let b = decl_byte(in src, p.pos);
+        if is_ws(b) || b == BYTE_LF {
+            p.pos = wrapping_add(p.pos, 1);
+        } else if b == BYTE_SLASH {
+            let next = decl_byte(in src, wrapping_add(p.pos, 1));
+            if next == BYTE_SLASH {
+                let third = wrapping_add(p.pos, COMMENT_OPEN_LEN);
+                let start = wrapping_add(third, 1);
+                loop {
+                    if p.pos >= src.len() || decl_byte(in src, p.pos) == BYTE_LF {
+                        break;
+                    }
+                    p.pos = wrapping_add(p.pos, 1);
+                }
+                if p.collect_docs
+                    && decl_byte(in src, third) == BYTE_SLASH
+                    && decl_byte(in src, start) != BYTE_SLASH
+                {
+                    let mut line = blank_decl(DeclKind::Doc);
+                    line.ty = start;
+                    line.end_ty = p.pos;
+                    p.nodes.push(line);
+                }
+            } else if next == BYTE_STAR {
+                p.pos = wrapping_add(p.pos, COMMENT_OPEN_LEN);
+                let mut depth: u64 = 1;
+                loop {
+                    if depth == 0 {
+                        break;
+                    }
+                    if p.pos >= src.len() {
+                        p.error = DeclError::Syntax;
+                        return;
+                    }
+                    let c = decl_byte(in src, p.pos);
+                    p.pos = wrapping_add(p.pos, 1);
+                    let d = decl_byte(in src, p.pos);
+                    if c == BYTE_STAR && d == BYTE_SLASH {
+                        depth = wrapping_sub(depth, 1);
+                        p.pos = wrapping_add(p.pos, 1);
+                    } else if c == BYTE_SLASH && d == BYTE_STAR {
+                        depth = wrapping_add(depth, 1);
+                        p.pos = wrapping_add(p.pos, 1);
+                    }
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn decl_take(in src: Slice[u8], inout p: Declarations, b: u8) -> bool {
+    decl_skip(in src, inout p);
+    if p.error != DeclError::None || decl_byte(in src, p.pos) != b {
+        return false;
+    }
+    p.pos = wrapping_add(p.pos, 1);
+    true
+}
+
+fn decl_expect(in src: Slice[u8], inout p: Declarations, b: u8) {
+    if !decl_take(in src, inout p, b) && p.error == DeclError::None {
+        p.error = DeclError::Syntax;
+    }
+}
+
+fn decl_word(in src: Slice[u8], inout p: Declarations, in word: Str) -> bool {
+    decl_skip(in src, inout p);
+    let end = wrapping_add(p.pos, word.len());
+    if p.error != DeclError::None
+        || end > src.len()
+        || !slice_eq_str(in src, p.pos, word.len(), in word)
+        || is_ident_cont(decl_byte(in src, end))
+    {
+        return false;
+    }
+    p.pos = end;
+    true
+}
+
+fn decl_ident(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode, is_type: bool) {
+    decl_skip(in src, inout p);
+    if p.error != DeclError::None {
+        return;
+    }
+    let start = p.pos;
+    if !is_ident_start(decl_byte(in src, start)) {
+        p.error = DeclError::Syntax;
+        return;
+    }
+    loop {
+        if !is_ident_cont(decl_byte(in src, p.pos)) {
+            break;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+    }
+    if is_type {
+        d.ty = start;
+        d.end_ty = p.pos;
+    } else {
+        d.name = start;
+        d.end_name = p.pos;
+    }
+}
+
+fn decl_integer(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    decl_skip(in src, inout p);
+    d.ty = p.pos;
+    let _ = decl_take(in src, inout p, BYTE_HYPHEN);
+    let b = decl_byte(in src, p.pos);
+    if b < BYTE_ZERO || b > BYTE_NINE {
+        p.error = DeclError::Syntax;
+        return;
+    }
+    loop {
+        if !is_ident_cont(decl_byte(in src, p.pos)) {
+            break;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+    }
+    d.end_ty = p.pos;
+}
+
+const RAW_STRING_PREFIX: u8 = 114;
+
+// At the byte after r (also the r of br and cr), recognize a quote
+// followed by exactly the required number of hashes as the terminator.
+// A raw identifier such as r#type does not start a string.
+fn decl_raw_string(in src: Slice[u8], inout p: Declarations) -> bool {
+    let mut at = p.pos;
+    loop {
+        if decl_byte(in src, at) != BYTE_HASH {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    if decl_byte(in src, at) != BYTE_QUOTE {
+        return false;
+    }
+    let hashes = wrapping_sub(at, p.pos);
+    p.pos = wrapping_add(at, 1);
+    loop {
+        if p.pos >= src.len() {
+            p.error = DeclError::Syntax;
+            return true;
+        }
+        let b = decl_byte(in src, p.pos);
+        p.pos = wrapping_add(p.pos, 1);
+        if b == BYTE_QUOTE {
+            let mut matched: u64 = 0;
+            loop {
+                if matched == hashes {
+                    return true;
+                }
+                if decl_byte(in src, p.pos) != BYTE_HASH {
+                    break;
+                }
+                matched = wrapping_add(matched, 1);
+                p.pos = wrapping_add(p.pos, 1);
+            }
+        }
+    }
+}
+
+// Both declaration skippers have consumed the opening quote.
+fn decl_quoted(in src: Slice[u8], inout p: Declarations, b: u8) {
+    // A lifetime or loop label has no closing apostrophe. A
+    // character literal starting with an identifier byte does.
+    if b == BYTE_APOS
+        && is_ident_start(decl_byte(in src, p.pos))
+        && decl_byte(in src, wrapping_add(p.pos, 1)) != BYTE_APOS
+    {
+        return;
+    }
+    loop {
+        if p.pos >= src.len() {
+            p.error = DeclError::Syntax;
+            return;
+        }
+        let c = decl_byte(in src, p.pos);
+        p.pos = wrapping_add(p.pos, 1);
+        if c == b {
+            break;
+        }
+        if c == BYTE_BACKSLASH {
+            p.pos = wrapping_add(p.pos, 1);
+        }
+    }
+}
+
+// Skip a body or callback signature while checking delimiter balance.
+// Quoted data and comments cannot introduce new declarations.
+fn decl_group(in src: Slice[u8], inout p: Declarations, close: u8) {
+    let mut stack: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    stack.push(close);
+    loop {
+        decl_skip(in src, inout p);
+        if p.error != DeclError::None {
+            return;
+        }
+        if p.pos >= src.len() {
+            p.error = DeclError::Syntax;
+            return;
+        }
+        let b = decl_byte(in src, p.pos);
+        p.pos = wrapping_add(p.pos, 1);
+        if b == RAW_STRING_PREFIX && decl_raw_string(in src, inout p) {
+            continue;
+        }
+        if b == BYTE_QUOTE || b == BYTE_APOS {
+            decl_quoted(in src, inout p, b);
+        } else if b == BYTE_LPAREN {
+            stack.push(BYTE_RPAREN);
+        } else if b == BYTE_LBRACE {
+            stack.push(BYTE_RBRACE);
+        } else if b == BYTE_LBRACKET {
+            stack.push(BYTE_RBRACKET);
+        } else if b == BYTE_RBRACE || b == BYTE_RPAREN || b == BYTE_RBRACKET {
+            match stack.pop() {
+                Some(expected) => {
+                    if expected != b {
+                        p.error = DeclError::Syntax;
+                        return;
+                    }
+                },
+                None => {
+                    p.error = DeclError::Syntax;
+                    return;
+                }
+            }
+            if stack.len() == 0 {
+                return;
+            }
+        }
+    }
+}
+
+fn c_type(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    d.shared = decl_word(in src, inout p, in "const");
+    decl_skip(in src, inout p);
+    let start = p.pos;
+    if decl_word(in src, inout p, in "_Atomic") {
+        d.shape = DeclShape::Atomic;
+        decl_expect(in src, inout p, BYTE_LPAREN);
+        decl_group(in src, inout p, BYTE_RPAREN);
+    } else if decl_word(in src, inout p, in "struct") || decl_word(in src, inout p, in "enum") {
+        if decl_take(in src, inout p, BYTE_LBRACE) {
+            d.shape = DeclShape::Unsupported;
+            decl_group(in src, inout p, BYTE_RBRACE);
+            return;
+        }
+        decl_ident(in src, inout p, inout d, true);
+        d.ty = start;
+    } else if decl_word(in src, inout p, in "unsigned")
+        || decl_word(in src, inout p, in "signed")
+        || decl_word(in src, inout p, in "long")
+        || decl_word(in src, inout p, in "short")
+    {
+        d.ty = start;
+        loop {
+            d.end_ty = p.pos;
+            if !decl_word(in src, inout p, in "int")
+                && !decl_word(in src, inout p, in "long")
+                && !decl_word(in src, inout p, in "short")
+                && !decl_word(in src, inout p, in "char")
+            {
+                break;
+            }
+        }
+    } else {
+        decl_ident(in src, inout p, inout d, true);
+    }
+    if decl_word(in src, inout p, in "const") {
+        d.shared = true;
+    }
+}
+
+// Pointer qualifiers belong to one declarator, never to a comma sibling.
+fn c_pointer(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    d.pointer = decl_take(in src, inout p, BYTE_STAR);
+    if d.pointer {
+        // Qualifying the pointer itself leaves its pointee's access unchanged.
+        let _ = decl_word(in src, inout p, in "const");
+        if decl_take(in src, inout p, BYTE_STAR) {
+            d.shape = DeclShape::NestedPointer;
+            let _ = decl_word(in src, inout p, in "const");
+        }
+    }
+    d.nonnull = decl_word(in src, inout p, in "_Nonnull");
+    d.nullable = decl_word(in src, inout p, in "_Nullable");
+}
+
+fn c_member(in src: Slice[u8], inout p: Declarations, field: bool) {
+    let mut base = blank_decl(DeclKind::Member);
+    c_type(in src, inout p, inout base);
+    loop {
+        c_member_declarator(in src, inout p, base, field);
+        if !field || p.error != DeclError::None || !decl_take(in src, inout p, BYTE_COMMA) {
+            break;
+        }
+    }
+}
+
+fn c_array(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    if decl_take(in src, inout p, BYTE_LBRACKET) {
+        d.array = true;
+        if !decl_take(in src, inout p, BYTE_RBRACKET) {
+            // Keep the expression separate from the list of fields. Its
+            // enumerators are resolved when the reader lifts this member.
+            d.size = p.pos;
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            d.end_size = wrapping_sub(p.pos, 1);
+        }
+    }
+    if decl_take(in src, inout p, BYTE_LBRACKET) {
+        decl_group(in src, inout p, BYTE_RBRACKET);
+        d.shape = DeclShape::Unsupported;
+    }
+}
+
+fn c_member_declarator(
+    in src: Slice[u8],
+    inout p: Declarations,
+    base: DeclarationNode,
+    field: bool
+) {
+    let mut d = base;
+    c_pointer(in src, inout p, inout d);
+    if d.shape == DeclShape::Unsupported {
+        p.nodes.push(d);
+        return;
+    }
+    if decl_take(in src, inout p, BYTE_LPAREN) {
+        decl_expect(in src, inout p, BYTE_STAR);
+        decl_ident(in src, inout p, inout d, false);
+        decl_expect(in src, inout p, BYTE_RPAREN);
+        decl_expect(in src, inout p, BYTE_LPAREN);
+        decl_group(in src, inout p, BYTE_RPAREN);
+        d.no_prototype = true;
+    } else if field || is_ident_start(decl_byte(in src, p.pos)) {
+        decl_ident(in src, inout p, inout d, false);
+    }
+    c_array(in src, inout p, inout d);
+    if field && decl_take(in src, inout p, BYTE_COLON) {
+        let mut width = blank_decl(DeclKind::Operand);
+        decl_integer(in src, inout p, inout width);
+        d.shape = DeclShape::Bitfield;
+    }
+    p.nodes.push(d);
+}
+
+fn c_attrs(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    loop {
+        if !decl_word(in src, inout p, in "__attribute__") {
+            return;
+        }
+        decl_expect(in src, inout p, BYTE_LPAREN);
+        decl_expect(in src, inout p, BYTE_LPAREN);
+        loop {
+            if decl_word(in src, inout p, in "nonnull") {
+                if decl_take(in src, inout p, BYTE_LPAREN) {
+                    loop {
+                        let mut index = blank_decl(DeclKind::NonnullIndex);
+                        decl_integer(in src, inout p, inout index);
+                        p.nodes.push(index);
+                        if !decl_take(in src, inout p, BYTE_COMMA) {
+                            break;
+                        }
+                    }
+                    decl_expect(in src, inout p, BYTE_RPAREN);
+                } else {
+                    d.nonnull_all = true;
+                }
+            } else if decl_word(in src, inout p, in "returns_nonnull") {
+                d.returns_nonnull = true;
+            } else {
+                p.error = DeclError::Unsupported;
+                return;
+            }
+            if !decl_take(in src, inout p, BYTE_COMMA) {
+                break;
+            }
+        }
+        decl_expect(in src, inout p, BYTE_RPAREN);
+        decl_expect(in src, inout p, BYTE_RPAREN);
+    }
+}
+
+fn rust_skip_item(in src: Slice[u8], inout p: Declarations) {
+    loop {
+        if p.error != DeclError::None || decl_take(in src, inout p, BYTE_SEMI) {
+            return;
+        }
+        let b = decl_byte(in src, p.pos);
+        if b == DECL_EMPTY || b == BYTE_RBRACE {
+            p.error = DeclError::Unsupported;
+            return;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+        if b == RAW_STRING_PREFIX && decl_raw_string(in src, inout p) {
+            continue;
+        }
+        if b == BYTE_QUOTE || b == BYTE_APOS {
+            decl_quoted(in src, inout p, b);
+        }
+        if b == BYTE_LBRACE {
+            decl_group(in src, inout p, BYTE_RBRACE);
+        }
+        if b == BYTE_LPAREN {
+            decl_group(in src, inout p, BYTE_RPAREN);
+        }
+        if b == BYTE_LBRACKET {
+            decl_group(in src, inout p, BYTE_RBRACKET);
+        }
+    }
+}
+
+// Generic parameters are never erased into a C signature. Keep explicit
+// lifetimes separate from type variables and preserve bounds for nocapture.
+fn rust_generics(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode, params: bool) {
+    if !decl_take(in src, inout p, DECL_LT) {
+        return;
+    }
+    decl_skip(in src, inout p);
+    let lifetime = decl_byte(in src, p.pos) == BYTE_APOS;
+    if params {
+        if !lifetime {
+            d.shape = DeclShape::Generic;
+        } else if d.kind != DeclKind::Function {
+            d.shape = DeclShape::Lifetime;
+        }
+    } else {
+        d.shape = if lifetime {
+            DeclShape::LifetimeArgument
+        } else {
+            DeclShape::Compound
+        };
+    }
+    let mut depth: u64 = 1;
+    loop {
+        decl_skip(in src, inout p);
+        if p.error != DeclError::None {
+            return;
+        }
+        let b = decl_byte(in src, p.pos);
+        if b == DECL_EMPTY
+            || b == BYTE_LBRACE
+            || b == BYTE_RBRACE
+            || b == BYTE_SEMI
+            || b == BYTE_QUOTE
+        {
+            p.error = DeclError::Unsupported;
+            return;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+        if b == BYTE_LBRACKET && !params {
+            decl_group(in src, inout p, BYTE_RBRACKET);
+        } else if b == DECL_LT {
+            depth = wrapping_add(depth, 1);
+        } else if b == DECL_GT {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                break;
+            }
+        } else if b == BYTE_COLON && params {
+            d.bounded = true;
+        } else if b == BYTE_COMMA && params && depth == 1 {
+            decl_skip(in src, inout p);
+            if decl_byte(in src, p.pos) != BYTE_APOS {
+                d.shape = DeclShape::Generic;
+            }
+        } else if b == DECL_AMP && !params {
+            d.shape = DeclShape::Borrowing;
+        }
+    }
+    if !params {
+        d.end_ty = p.pos;
+    }
+}
+
+fn rust_reference(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    d.pointer = true;
+    if decl_take(in src, inout p, BYTE_APOS) {
+        let mut lifetime = blank_decl(DeclKind::Member);
+        decl_ident(in src, inout p, inout lifetime, false);
+        d.lifetime = lifetime.name;
+        d.end_lifetime = lifetime.end_name;
+    }
+    d.shared = !decl_word(in src, inout p, in "mut");
+    d.nonnull = true;
+}
+
+fn rust_type(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    if decl_take(in src, inout p, DECL_AMP) {
+        rust_reference(in src, inout p, inout d);
+        if decl_take(in src, inout p, DECL_AMP) {
+            d.shape = DeclShape::Borrowing;
+        }
+    } else if decl_take(in src, inout p, BYTE_STAR) {
+        d.pointer = true;
+        d.shared = decl_word(in src, inout p, in "const");
+        if !d.shared && !decl_word(in src, inout p, in "mut") {
+            p.error = DeclError::Syntax;
+            return;
+        }
+    }
+    d.array = decl_take(in src, inout p, BYTE_LBRACKET);
+    // Keep the complete element span for the recursive type renderer.
+    // Only the outer bound belongs to this declaration.
+    let nested = d.array && decl_take(in src, inout p, BYTE_LBRACKET);
+    if nested || decl_take(in src, inout p, BYTE_LPAREN) {
+        d.ty = wrapping_sub(p.pos, 1);
+        decl_group(in src, inout p, if nested { BYTE_RBRACKET } else { BYTE_RPAREN });
+        d.end_ty = p.pos;
+        d.shape = DeclShape::Compound;
+        rust_array_suffix(in src, inout p, inout d);
+        return;
+    }
+    if decl_word(in src, inout p, in "fn") {
+        d.shape = DeclShape::Callback;
+        decl_expect(in src, inout p, BYTE_LPAREN);
+        decl_group(in src, inout p, BYTE_RPAREN);
+        rust_array_suffix(in src, inout p, inout d);
+        return;
+    }
+    let generic = decl_word(in src, inout p, in "impl") || decl_word(in src, inout p, in "dyn");
+    decl_ident(in src, inout p, inout d, true);
+    loop {
+        if !decl_take(in src, inout p, BYTE_COLON) {
+            break;
+        }
+        decl_expect(in src, inout p, BYTE_COLON);
+        let start = d.ty;
+        decl_ident(in src, inout p, inout d, true);
+        d.ty = start;
+    }
+    rust_generics(in src, inout p, inout d, false);
+    if generic {
+        if decl_take(in src, inout p, BYTE_LPAREN) {
+            decl_group(in src, inout p, BYTE_RPAREN);
+        }
+        d.shape = DeclShape::Generic;
+    }
+    rust_array_suffix(in src, inout p, inout d);
+}
+
+fn rust_array_suffix(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    if d.array {
+        if decl_take(in src, inout p, BYTE_SEMI) {
+            let mut n = blank_decl(DeclKind::Variant);
+            decl_integer(in src, inout p, inout n);
+            d.size = n.ty;
+            d.end_size = n.end_ty;
+        }
+        decl_expect(in src, inout p, BYTE_RBRACKET);
+    }
+}
+
+fn rust_public(in src: Slice[u8], inout p: Declarations) -> bool {
+    if !decl_word(in src, inout p, in "pub") {
+        return false;
+    }
+    if decl_take(in src, inout p, BYTE_LPAREN) {
+        decl_group(in src, inout p, BYTE_RPAREN);
+        return false;
+    }
+    true
+}
+
+fn rust_member(in src: Slice[u8], inout p: Declarations, field: bool) {
+    let mut d = blank_decl(DeclKind::Member);
+    rust_attributes(in src, inout p, inout d);
+    if field {
+        let _ = rust_public(in src, inout p);
+    } else {
+        if decl_take(in src, inout p, BYTE_LPAREN) {
+            decl_group(in src, inout p, BYTE_RPAREN);
+            decl_expect(in src, inout p, BYTE_COLON);
+            rust_type(in src, inout p, inout d);
+            d.shape = DeclShape::Unsupported;
+            p.nodes.push(d);
+            return;
+        }
+        if decl_take(in src, inout p, DECL_AMP) {
+            rust_reference(in src, inout p, inout d);
+        } else {
+            let _ = decl_word(in src, inout p, in "mut");
+        }
+        decl_skip(in src, inout p);
+        let start = p.pos;
+        if decl_word(in src, inout p, in "self") {
+            d.receiver = true;
+            d.name = start;
+            d.end_name = p.pos;
+            p.nodes.push(d);
+            return;
+        }
+        if d.pointer {
+            p.error = DeclError::Unsupported;
+            return;
+        }
+    }
+    decl_ident(in src, inout p, inout d, false);
+    decl_expect(in src, inout p, BYTE_COLON);
+    rust_type(in src, inout p, inout d);
+    p.nodes.push(d);
+}
+
+const DECL_PLUS: u8 = 43;
+const DECL_OR: u8 = 124;
+const DECL_LT: u8 = 60;
+
+enum Precedence: u64 {
+    Group,
+    BitOr,
+    Shift,
+    Sum,
+    Product,
+    Unary
+}
+
+fn c_precedence(op: u64) -> u64 {
+    if op == DeclKind::Paren {
+        return Precedence::Group;
+    }
+    if op == DeclKind::BitOr {
+        return Precedence::BitOr;
+    }
+    if op == DeclKind::Shift {
+        return Precedence::Shift;
+    }
+    if op == DeclKind::Multiply {
+        return Precedence::Product;
+    }
+    if op == DeclKind::Negate {
+        return Precedence::Unary;
+    }
+    Precedence::Sum
+}
+
+// Postfix terms precede the variant they define. The adapter resolves
+// references to earlier enumerators and calls the checked C int evaluator.
+fn c_expression(in src: Slice[u8], inout p: Declarations, inout v: DeclarationNode) {
+    let mut ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut operand = true;
+    loop {
+        decl_skip(in src, inout p);
+        if p.error != DeclError::None {
+            return;
+        }
+        let b = decl_byte(in src, p.pos);
+        if operand {
+            if decl_take(in src, inout p, BYTE_LPAREN) {
+                ops.push(DeclKind::Paren);
+                continue;
+            }
+            if decl_take(in src, inout p, BYTE_HYPHEN) {
+                ops.push(DeclKind::Negate);
+                continue;
+            }
+            if decl_take(in src, inout p, DECL_PLUS) {
+                continue;
+            }
+            let mut term = blank_decl(DeclKind::Operand);
+            if is_ident_start(b) {
+                decl_ident(in src, inout p, inout term, true);
+                if decl_take(in src, inout p, BYTE_LPAREN) {
+                    decl_group(in src, inout p, BYTE_RPAREN);
+                    v.shape = DeclShape::Unsupported;
+                }
+            } else {
+                decl_integer(in src, inout p, inout term);
+            }
+            p.nodes.push(term);
+            operand = false;
+            continue;
+        }
+        let mut op = DeclKind::Paren;
+        if decl_take(in src, inout p, DECL_PLUS) {
+            op = DeclKind::Plus;
+        } else if decl_take(in src, inout p, BYTE_HYPHEN) {
+            op = DeclKind::Minus;
+        } else if decl_take(in src, inout p, BYTE_STAR) {
+            op = DeclKind::Multiply;
+        } else if decl_take(in src, inout p, DECL_OR) {
+            op = DeclKind::BitOr;
+        } else if decl_take(in src, inout p, DECL_LT) {
+            decl_expect(in src, inout p, DECL_LT);
+            op = DeclKind::Shift;
+        } else if b != BYTE_RPAREN && b != BYTE_COMMA && b != BYTE_RBRACE && b != BYTE_RBRACKET {
+            p.error = DeclError::Unsupported;
+            return;
+        }
+        let mut paired = false;
+        loop {
+            match ops.pop() {
+                None => {
+                    break;
+                },
+                Some(top) => {
+                    if c_precedence(top) < c_precedence(op) {
+                        ops.push(top);
+                        break;
+                    }
+                    if top == DeclKind::Paren {
+                        paired = true;
+                        break;
+                    }
+                    p.nodes.push(blank_decl(top));
+                }
+            }
+        }
+        if op != DeclKind::Paren {
+            ops.push(op);
+            operand = true;
+        } else if b == BYTE_RPAREN && paired {
+            p.pos = wrapping_add(p.pos, 1);
+        } else {
+            if paired || b == BYTE_RPAREN {
+                p.error = DeclError::Syntax;
+            }
+            return;
+        }
+    }
+}
+
+pub fn migrate_c_array_bound(in src: Slice[u8], start: u64) -> Declarations {
+    let mut p = Declarations {
+        nodes: ChunkSeq::new[DeclarationNode](),
+        collect_docs: false,
+        pos: start,
+        error: DeclError::None
+    };
+    let mut bound = blank_decl(DeclKind::Variant);
+    c_expression(in src, inout p, inout bound);
+    if bound.shape == DeclShape::Unsupported || decl_byte(in src, p.pos) != BYTE_RBRACKET {
+        p.error = DeclError::Unsupported;
+    }
+    p
+}
+
+fn decl_record(in src: Slice[u8], inout p: Declarations, kind: u64, rust: bool) {
+    loop {
+        if p.error != DeclError::None || decl_take(in src, inout p, BYTE_RBRACE) {
+            break;
+        }
+        if kind == DeclKind::Enumeration {
+            let mut v = blank_decl(DeclKind::Variant);
+            if rust {
+                rust_attributes(in src, inout p, inout v);
+            }
+            decl_ident(in src, inout p, inout v, false);
+            if rust && decl_take(in src, inout p, BYTE_LPAREN) {
+                v.shape = DeclShape::Unsupported;
+                decl_group(in src, inout p, BYTE_RPAREN);
+            } else if rust && decl_take(in src, inout p, BYTE_LBRACE) {
+                v.shape = DeclShape::Unsupported;
+                decl_group(in src, inout p, BYTE_RBRACE);
+            }
+            if decl_take(in src, inout p, BYTE_EQUALS) {
+                if rust {
+                    decl_integer(in src, inout p, inout v);
+                } else {
+                    c_expression(in src, inout p, inout v);
+                }
+            }
+            p.nodes.push(v);
+        } else if rust {
+            rust_member(in src, inout p, true);
+        } else {
+            c_member(in src, inout p, true);
+            decl_expect(in src, inout p, BYTE_SEMI);
+            continue;
+        }
+        if !decl_take(in src, inout p, BYTE_COMMA) {
+            decl_expect(in src, inout p, BYTE_RBRACE);
+            break;
+        }
+    }
+}
+
+fn decl_args(
+    in src: Slice[u8],
+    inout p: Declarations,
+    inout d: DeclarationNode,
+    rust: bool,
+    limit: u64
+) {
+    if decl_take(in src, inout p, BYTE_RPAREN) {
+        d.no_prototype = !rust;
+        return;
+    }
+    if !rust {
+        let start = p.pos;
+        if decl_word(in src, inout p, in "void") && decl_take(in src, inout p, BYTE_RPAREN) {
+            return;
+        }
+        p.pos = start;
+    }
+    let mut count: u64 = 0;
+    loop {
+        if p.error != DeclError::None {
+            break;
+        }
+        if decl_take(in src, inout p, BYTE_DOT) {
+            decl_expect(in src, inout p, BYTE_DOT);
+            decl_expect(in src, inout p, BYTE_DOT);
+            d.variadic = true;
+            break;
+        }
+        if count >= limit {
+            p.error = DeclError::Limit;
+            return;
+        }
+        count = wrapping_add(count, 1);
+        if rust {
+            rust_member(in src, inout p, false);
+        } else {
+            c_member(in src, inout p, false);
+        }
+        if !decl_take(in src, inout p, BYTE_COMMA) {
+            break;
+        }
+        if rust && decl_take(in src, inout p, BYTE_RPAREN) {
+            return;
+        }
+    }
+    decl_expect(in src, inout p, BYTE_RPAREN);
+}
+
+// A refused global or bounded function still has to leave the reader
+// positioned at the next declaration. Stop only at a top-level delimiter.
+fn skip_bound_or_initializer(in src: Slice[u8], inout p: Declarations, initializer: bool) {
+    decl_skip(in src, inout p);
+    let start = p.pos;
+    loop {
+        decl_skip(in src, inout p);
+        if p.error != DeclError::None {
+            return;
+        }
+        let b = decl_byte(in src, p.pos);
+        if initializer && (b == BYTE_COMMA || b == BYTE_SEMI) || !initializer && b == BYTE_LBRACE {
+            if p.pos == start {
+                p.error = DeclError::Syntax;
+            }
+            return;
+        }
+        if b == DECL_EMPTY
+            || b == BYTE_RPAREN
+            || b == BYTE_RBRACKET
+            || b == BYTE_RBRACE
+            || b == BYTE_SEMI
+        {
+            p.error = DeclError::Syntax;
+            return;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+        if b == BYTE_LPAREN {
+            decl_group(in src, inout p, BYTE_RPAREN);
+        } else if b == BYTE_LBRACKET {
+            decl_group(in src, inout p, BYTE_RBRACKET);
+        } else if b == BYTE_LBRACE {
+            decl_group(in src, inout p, BYTE_RBRACE);
+        } else if b == BYTE_QUOTE || b == BYTE_APOS {
+            decl_quoted(in src, inout p, b);
+        }
+    }
+}
+
+fn c_declaration(
+    in src: Slice[u8],
+    inout p: Declarations,
+    first: u64,
+    params: u64,
+    budget: u64
+) -> u64 {
+    let mut d = blank_decl(DeclKind::Function);
+    let mut offset = first;
+    let mut count: u64 = 1;
+    let alias = decl_word(in src, inout p, in "typedef");
+    let _ = decl_word(in src, inout p, in "extern");
+    d.private_symbol = decl_word(in src, inout p, in "static");
+    let _ = decl_word(in src, inout p, in "inline");
+    c_attrs(in src, inout p, inout d);
+    let start = p.pos;
+    if decl_word(in src, inout p, in "struct") {
+        d.kind = DeclKind::Record;
+    } else if decl_word(in src, inout p, in "enum") {
+        d.kind = DeclKind::Enumeration;
+    } else if decl_word(in src, inout p, in "union") {
+        d.kind = DeclKind::Union;
+    }
+    if d.kind != DeclKind::Function {
+        decl_skip(in src, inout p);
+        if !alias || decl_byte(in src, p.pos) != BYTE_LBRACE {
+            decl_ident(in src, inout p, inout d, false);
+        }
+        if !alias && decl_take(in src, inout p, BYTE_SEMI) {
+            d.kind = DeclKind::Forward;
+            p.nodes.try_set(first, d);
+            return count;
+        }
+        if decl_take(in src, inout p, BYTE_LBRACE) {
+            if d.kind == DeclKind::Union {
+                decl_group(in src, inout p, BYTE_RBRACE);
+            } else {
+                decl_record(in src, inout p, d.kind, false);
+            }
+            if alias {
+                decl_ident(in src, inout p, inout d, true);
+                if d.name == d.end_name {
+                    d.name = d.ty;
+                    d.end_name = d.end_ty;
+                }
+            }
+            d.children = wrapping_sub(wrapping_sub(p.nodes.len(), first), 1);
+            p.nodes.try_set(first, d);
+            if !alias || !decl_take(in src, inout p, BYTE_COMMA) {
+                decl_expect(in src, inout p, BYTE_SEMI);
+                return count;
+            }
+            // The first alias is now a valid name for the complete record.
+            let mut named = blank_decl(DeclKind::Alias);
+            named.ty = d.ty;
+            named.end_ty = d.end_ty;
+            d = named;
+            offset = p.nodes.len();
+            p.nodes.push(d);
+            count = wrapping_add(count, 1);
+        } else {
+            d.kind = DeclKind::Function;
+            p.pos = start;
+        }
+    }
+    if offset == first {
+        c_type(in src, inout p, inout d);
+    }
+    let base = d;
+    loop {
+        if count > budget {
+            p.error = DeclError::Limit;
+            return count;
+        }
+        let mut item = base;
+        c_pointer(in src, inout p, inout item);
+        decl_ident(in src, inout p, inout item, false);
+        if alias {
+            item.kind = DeclKind::Alias;
+            c_array(in src, inout p, inout item);
+        } else if decl_take(in src, inout p, BYTE_LPAREN) {
+            decl_args(in src, inout p, inout item, false, params);
+            c_attrs(in src, inout p, inout item);
+        } else {
+            item.kind = DeclKind::Global;
+            c_array(in src, inout p, inout item);
+            if decl_take(in src, inout p, BYTE_EQUALS) {
+                skip_bound_or_initializer(in src, inout p, true);
+            }
+        }
+        item.children = wrapping_sub(wrapping_sub(p.nodes.len(), offset), 1);
+        p.nodes.try_set(offset, item);
+        if p.error != DeclError::None {
+            return count;
+        }
+        if count == 1
+            && item.kind == DeclKind::Function
+            && decl_take(in src, inout p, BYTE_LBRACE)
+        {
+            decl_group(in src, inout p, BYTE_RBRACE);
+            return count;
+        }
+        if !decl_take(in src, inout p, BYTE_COMMA) {
+            decl_expect(in src, inout p, BYTE_SEMI);
+            return count;
+        }
+        offset = p.nodes.len();
+        p.nodes.push(base);
+        count = wrapping_add(count, 1);
+    }
+}
+
+// Keep literal doc attributes in the same stream as triple-slash comments.
+// An attr such as doc(hidden) carries no text for the annotation parser.
+fn rust_doc(in src: Slice[u8], inout p: Declarations) {
+    if !decl_take(in src, inout p, BYTE_EQUALS) {
+        decl_group(in src, inout p, BYTE_RBRACKET);
+        return;
+    }
+    let mut line = blank_decl(DeclKind::Doc);
+    if decl_take(in src, inout p, BYTE_QUOTE) {
+        line.ty = p.pos;
+        decl_quoted(in src, inout p, BYTE_QUOTE);
+        line.end_ty = wrapping_sub(p.pos, 1);
+    } else {
+        let raw = p.pos;
+        if !decl_take(in src, inout p, RAW_STRING_PREFIX) || !decl_raw_string(in src, inout p) {
+            p.pos = raw;
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            return;
+        }
+        let hashes = wrapping_add(raw, 1);
+        let mut quote = hashes;
+        loop {
+            if decl_byte(in src, quote) != BYTE_HASH {
+                break;
+            }
+            quote = wrapping_add(quote, 1);
+        }
+        line.ty = wrapping_add(quote, 1);
+        line.end_ty = wrapping_sub(p.pos, wrapping_sub(quote, raw));
+    }
+    if p.error == DeclError::None {
+        p.nodes.push(line);
+    }
+    decl_expect(in src, inout p, BYTE_RBRACKET);
+}
+
+fn rust_attributes(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    loop {
+        if !decl_take(in src, inout p, BYTE_HASH) {
+            break;
+        }
+        // Inner attributes describe the module, not its next declaration.
+        if decl_take(in src, inout p, DECL_BANG) {
+            decl_expect(in src, inout p, BYTE_LBRACKET);
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            continue;
+        }
+        decl_expect(in src, inout p, BYTE_LBRACKET);
+        let wrapped = decl_word(in src, inout p, in "unsafe");
+        if wrapped {
+            decl_expect(in src, inout p, BYTE_LPAREN);
+        }
+        if decl_word(in src, inout p, in "no_mangle") {
+            d.no_mangle = true;
+        } else if decl_word(in src, inout p, in "repr") {
+            decl_expect(in src, inout p, BYTE_LPAREN);
+            if decl_word(in src, inout p, in "C") {
+                d.c_abi = true;
+            } else if decl_word(in src, inout p, in "packed")
+                || decl_word(in src, inout p, in "align")
+            {
+                d.shape = DeclShape::ReprModifier;
+            } else {
+                decl_ident(in src, inout p, inout d, true);
+            }
+            if !decl_take(in src, inout p, BYTE_RPAREN) {
+                d.shape = DeclShape::ReprModifier;
+                decl_group(in src, inout p, BYTE_RPAREN);
+            }
+        } else if decl_word(in src, inout p, in "cfg")
+            || decl_word(in src, inout p, in "cfg_attr")
+        {
+            d.conditional = true;
+            decl_expect(in src, inout p, BYTE_LPAREN);
+            decl_group(in src, inout p, BYTE_RPAREN);
+        } else if !wrapped && decl_word(in src, inout p, in "doc") {
+            rust_doc(in src, inout p);
+            continue;
+        } else if !wrapped
+            && (decl_word(in src, inout p, in "inline")
+                || decl_word(in src, inout p, in "allow")
+                || decl_word(in src, inout p, in "warn")
+                || decl_word(in src, inout p, in "deny")
+                || decl_word(in src, inout p, in "forbid")
+                || decl_word(in src, inout p, in "must_use")
+                || decl_word(in src, inout p, in "deprecated")
+                || decl_word(in src, inout p, in "cold")
+                || decl_word(in src, inout p, in "test"))
+        {
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            continue;
+        } else if decl_word(in src, inout p, in "derive") {
+            decl_expect(in src, inout p, BYTE_LPAREN);
+            decl_group(in src, inout p, BYTE_RPAREN);
+        } else {
+            p.error = DeclError::Unsupported;
+            return;
+        }
+        if wrapped {
+            decl_expect(in src, inout p, BYTE_RPAREN);
+        }
+        decl_expect(in src, inout p, BYTE_RBRACKET);
+    }
+}
+
+fn rust_declaration(
+    in src: Slice[u8],
+    inout p: Declarations,
+    inout d: DeclarationNode,
+    params: u64
+) {
+    if decl_take(in src, inout p, BYTE_RBRACE) {
+        d.kind = DeclKind::ScopeEnd;
+        return;
+    }
+    if decl_word(in src, inout p, in "impl") {
+        d.kind = DeclKind::Impl;
+        decl_ident(in src, inout p, inout d, false);
+        if decl_word(in src, inout p, in "for") {
+            // Trait methods are not inherent public API. Consume the
+            // target and body without opening a method scope.
+            d.kind = DeclKind::Import;
+            let mut owner = blank_decl(DeclKind::Member);
+            rust_type(in src, inout p, inout owner);
+            decl_expect(in src, inout p, BYTE_LBRACE);
+            decl_group(in src, inout p, BYTE_RBRACE);
+            return;
+        }
+        decl_expect(in src, inout p, BYTE_LBRACE);
+        return;
+    }
+    d.private_symbol = !rust_public(in src, inout p);
+    if decl_word(in src, inout p, in "use") {
+        d.kind = DeclKind::Import;
+        rust_skip_item(in src, inout p);
+        return;
+    }
+    if decl_word(in src, inout p, in "type") {
+        d.kind = DeclKind::RustAlias;
+        decl_ident(in src, inout p, inout d, false);
+        decl_expect(in src, inout p, BYTE_EQUALS);
+        rust_type(in src, inout p, inout d);
+        decl_expect(in src, inout p, BYTE_SEMI);
+        return;
+    }
+    if decl_word(in src, inout p, in "trait") {
+        d.kind = DeclKind::Trait;
+        decl_ident(in src, inout p, inout d, false);
+        decl_expect(in src, inout p, BYTE_LBRACE);
+        decl_group(in src, inout p, BYTE_RBRACE);
+        return;
+    }
+    if decl_word(in src, inout p, in "static") {
+        d.kind = DeclKind::Static;
+    } else if decl_word(in src, inout p, in "const") {
+        let start = p.pos;
+        let qualifier = decl_word(in src, inout p, in "fn")
+            || decl_word(in src, inout p, in "unsafe")
+            || decl_word(in src, inout p, in "extern");
+        p.pos = start;
+        if !qualifier {
+            d.kind = DeclKind::Constant;
+        }
+    }
+    if d.kind == DeclKind::Static || d.kind == DeclKind::Constant {
+        decl_ident(in src, inout p, inout d, false);
+        rust_skip_item(in src, inout p);
+        return;
+    }
+    if decl_word(in src, inout p, in "struct") {
+        d.kind = DeclKind::Record;
+    } else if decl_word(in src, inout p, in "enum") {
+        d.kind = DeclKind::Enumeration;
+    } else if decl_word(in src, inout p, in "mod") {
+        d.kind = DeclKind::Module;
+        decl_ident(in src, inout p, inout d, false);
+        if decl_take(in src, inout p, BYTE_LBRACE) {
+            if d.private_symbol || d.conditional {
+                decl_group(in src, inout p, BYTE_RBRACE);
+            } else {
+                d.kind = DeclKind::InlineModule;
+            }
+            return;
+        }
+        decl_expect(in src, inout p, BYTE_SEMI);
+        return;
+    } else {
+        if decl_word(in src, inout p, in "async") {
+            d.shape = DeclShape::Unsupported;
+        }
+        let _ = decl_word(in src, inout p, in "unsafe");
+        d.c_abi = decl_word(in src, inout p, in "extern");
+        if d.c_abi && decl_take(in src, inout p, BYTE_QUOTE) {
+            if !decl_word(in src, inout p, in "C") {
+                d.c_abi = false;
+                let mut abi = blank_decl(DeclKind::Member);
+                decl_ident(in src, inout p, inout abi, false);
+            }
+            decl_expect(in src, inout p, BYTE_QUOTE);
+        }
+        if !decl_word(in src, inout p, in "fn") {
+            p.error = DeclError::Unsupported;
+            return;
+        }
+        decl_ident(in src, inout p, inout d, false);
+        rust_generics(in src, inout p, inout d, true);
+        decl_expect(in src, inout p, BYTE_LPAREN);
+        decl_args(in src, inout p, inout d, true, params);
+        let signature = d.shape;
+        if decl_take(in src, inout p, BYTE_HYPHEN) {
+            decl_expect(in src, inout p, DECL_GT);
+            rust_type(in src, inout p, inout d);
+        }
+        if decl_word(in src, inout p, in "where") {
+            d.shape = DeclShape::Generic;
+            skip_bound_or_initializer(in src, inout p, false);
+        }
+        if signature == DeclShape::Generic || signature == DeclShape::Unsupported {
+            d.shape = signature;
+        }
+        decl_expect(in src, inout p, BYTE_LBRACE);
+        d.body = p.pos;
+        decl_group(in src, inout p, BYTE_RBRACE);
+        d.end_body = p.pos;
+        return;
+    }
+    decl_ident(in src, inout p, inout d, false);
+    rust_generics(in src, inout p, inout d, true);
+    if d.kind == DeclKind::Record && decl_take(in src, inout p, BYTE_SEMI) {
+        return;
+    }
+    if d.kind == DeclKind::Record && decl_take(in src, inout p, BYTE_LPAREN) {
+        d.shape = DeclShape::Unsupported;
+        decl_group(in src, inout p, BYTE_RPAREN);
+        decl_expect(in src, inout p, BYTE_SEMI);
+        return;
+    }
+    decl_expect(in src, inout p, BYTE_LBRACE);
+    decl_record(in src, inout p, d.kind, true);
+}
+
+pub fn migrate_declarations(
+    in src: Slice[u8],
+    rust: bool,
+    items: u64,
+    params: u64
+) -> Declarations {
+    let mut p = Declarations {
+        nodes: ChunkSeq::new[DeclarationNode](),
+        collect_docs: false,
+        pos: 0,
+        error: DeclError::None
+    };
+    let mut count: u64 = 0;
+    let mut scopes: u64 = 0;
+    loop {
+        p.collect_docs = rust;
+        decl_skip(in src, inout p);
+        p.collect_docs = false;
+        if p.error != DeclError::None || p.pos >= src.len() {
+            break;
+        }
+        if count >= items {
+            p.error = DeclError::Limit;
+            break;
+        }
+        count = wrapping_add(count, 1);
+        let mut d = blank_decl(DeclKind::Function);
+        if rust {
+            p.collect_docs = true;
+            rust_attributes(in src, inout p, inout d);
+            p.collect_docs = false;
+            if p.error != DeclError::None {
+                break;
+            }
+        }
+        let offset = p.nodes.len();
+        p.nodes.push(d);
+        if rust {
+            rust_declaration(in src, inout p, inout d, params);
+            if d.kind == DeclKind::ScopeEnd {
+                if scopes == 0 {
+                    p.error = DeclError::Syntax;
+                }
+                scopes = wrapping_sub(scopes, 1);
+                count = wrapping_sub(count, 1);
+            } else if d.kind == DeclKind::Impl || d.kind == DeclKind::InlineModule {
+                scopes = wrapping_add(scopes, 1);
+            }
+        } else {
+            let budget = wrapping_add(wrapping_sub(items, count), 1);
+            let used = c_declaration(in src, inout p, offset, params, budget);
+            count = wrapping_add(count, wrapping_sub(used, 1));
+            continue;
+        }
+        d.children = wrapping_sub(wrapping_sub(p.nodes.len(), offset), 1);
+        let _ = p.nodes.try_set(offset, d);
+    }
+    if scopes != 0 && p.error == DeclError::None {
+        p.error = DeclError::Syntax;
+    }
+    p
+}
+
+const DECL_BANG: u8 = 33;
+
+// Scan each identifier, including those inside index expressions. On an
+// escape, macro, or ambiguous projection use the whole argument. A field
+// of a unique borrow stays inout unless it is a simple read.
+pub fn migrate_field_accesses(in src: Slice[u8], in param: Slice[u8]) -> Declarations {
+    let mut p = Declarations {
+        nodes: ChunkSeq::new[DeclarationNode](),
+        collect_docs: false,
+        pos: 0,
+        error: DeclError::None
+    };
+    let mut previous = DECL_EMPTY;
+    let mut before = DECL_EMPTY;
+    let mut unique = false;
+    loop {
+        decl_skip(in src, inout p);
+        if p.error != DeclError::None || p.pos >= src.len() {
+            break;
+        }
+        let b = decl_byte(in src, p.pos);
+        if b == BYTE_QUOTE
+            || b == BYTE_APOS
+            || (b == DECL_BANG && decl_byte(in src, wrapping_add(p.pos, 1)) != BYTE_EQUALS)
+        {
+            let mut whole = blank_decl(DeclKind::Member);
+            whole.shape = DeclShape::Whole;
+            p.nodes.push(whole);
+            break;
+        }
+        if !is_ident_start(b) {
+            before = previous;
+            previous = b;
+            unique = unique && (b == BYTE_LPAREN || b == BYTE_STAR);
+            p.pos = wrapping_add(p.pos, 1);
+            continue;
+        }
+        let mut id = blank_decl(DeclKind::Member);
+        decl_ident(in src, inout p, inout id, false);
+        let len = wrapping_sub(id.end_name, id.name);
+        if previous != BYTE_DOT && slice_eq_slice(in src, id.name, len, in param) {
+            id.shape = DeclShape::Whole;
+            let save = p.pos;
+            if previous == BYTE_STAR && before == BYTE_LPAREN {
+                let _ = decl_take(in src, inout p, BYTE_RPAREN);
+            }
+            let offset = p.nodes.len();
+            let mut method = false;
+            loop {
+                if p.error != DeclError::None || !decl_take(in src, inout p, BYTE_DOT) {
+                    break;
+                }
+                decl_skip(in src, inout p);
+                if decl_byte(in src, p.pos) == BYTE_DOT {
+                    break;
+                }
+                let mut part = blank_decl(DeclKind::Member);
+                let ch = decl_byte(in src, p.pos);
+                if ch >= BYTE_ZERO && ch <= BYTE_NINE {
+                    decl_integer(in src, inout p, inout part);
+                    part.name = part.ty;
+                    part.end_name = part.end_ty;
+                } else {
+                    decl_ident(in src, inout p, inout part, false);
+                }
+                decl_skip(in src, inout p);
+                if decl_take(in src, inout p, BYTE_COLON) {
+                    decl_expect(in src, inout p, BYTE_COLON);
+                    rust_generics(in src, inout p, inout part, false);
+                    decl_skip(in src, inout p);
+                }
+                if decl_byte(in src, p.pos) == BYTE_LPAREN {
+                    method = true;
+                    break;
+                }
+                if p.nodes.len() == offset {
+                    id = part;
+                }
+                p.nodes.push(part);
+                // Skip the index here, then revisit its identifiers in the
+                // outer scan. Both s.items[s.cursor].x and s.cursor count.
+                loop {
+                    // Grouping can wrap either the assignment target or
+                    // an intermediate projection, as in (s.items)[i].x.
+                    if p.error == DeclError::None && decl_take(in src, inout p, BYTE_RPAREN) {
+                        continue;
+                    }
+                    if p.error != DeclError::None || !decl_take(in src, inout p, BYTE_LBRACKET) {
+                        break;
+                    }
+                    decl_group(in src, inout p, BYTE_RBRACKET);
+                }
+            }
+            if p.error != DeclError::None || p.nodes.len() == offset {
+                id.shape = DeclShape::Whole;
+                p.nodes.push(id);
+                break;
+            }
+            let next = decl_byte(in src, p.pos);
+            let second = decl_byte(in src, wrapping_add(p.pos, 1));
+            let third = decl_byte(in src, wrapping_add(p.pos, 2));
+            let assign = next == BYTE_EQUALS && second != BYTE_EQUALS;
+            let compound = second == BYTE_EQUALS
+                && next != BYTE_EQUALS
+                && next != DECL_LT
+                && next != DECL_GT
+                && next != DECL_BANG;
+            let shift = (next == DECL_LT || next == DECL_GT)
+                && second == next
+                && third == BYTE_EQUALS;
+            id.shape = DeclShape::Projection;
+            id.children = wrapping_sub(wrapping_sub(p.nodes.len(), offset), 1);
+            id.shared = !unique && !method && !assign && !compound && !shift;
+            p.nodes.try_set(offset, id);
+            p.pos = save;
+        }
+        unique = previous == DECL_AMP && slice_eq_str(in src, id.name, len, in "mut");
+        before = previous;
+        previous = BYTE_UNDERSCORE;
+    }
+    p
+}
+
+// Return one type head and the complete spans of its direct arguments.
+// The lifter can then resolve each child under the same name environment.
+pub fn migrate_type_parts(in src: Slice[u8]) -> Declarations {
+    let mut p = Declarations {
+        nodes: ChunkSeq::new[DeclarationNode](),
+        collect_docs: false,
+        pos: 0,
+        error: DeclError::None
+    };
+    let mut head = blank_decl(DeclKind::Member);
+    let mut close = DECL_EMPTY;
+    // A trait object inside a container has no concrete layout either.
+    // Preserve the reason when decomposing e.g. Box<dyn Fn(u32)>.
+    if decl_word(in src, inout p, in "dyn") || decl_word(in src, inout p, in "impl") {
+        head.shape = DeclShape::Generic;
+        p.nodes.push(head);
+        return p;
+    }
+    if decl_take(in src, inout p, BYTE_LPAREN) {
+        head.kind = DeclKind::Paren;
+        close = BYTE_RPAREN;
+    } else if decl_take(in src, inout p, BYTE_LBRACKET) {
+        head.array = true;
+        close = BYTE_RBRACKET;
+    } else {
+        decl_ident(in src, inout p, inout head, false);
+        loop {
+            if p.error != DeclError::None || !decl_take(in src, inout p, BYTE_COLON) {
+                break;
+            }
+            decl_expect(in src, inout p, BYTE_COLON);
+            decl_ident(in src, inout p, inout head, false);
+        }
+        if decl_take(in src, inout p, DECL_LT) {
+            close = DECL_GT;
+        }
+    }
+    p.nodes.push(head);
+    if close != DECL_EMPTY {
+        loop {
+            if p.error != DeclError::None || decl_take(in src, inout p, close) {
+                break;
+            }
+            let mut arg = blank_decl(DeclKind::Member);
+            let mut angles: u64 = 0;
+            arg.ty = p.pos;
+            loop {
+                decl_skip(in src, inout p);
+                let b = decl_byte(in src, p.pos);
+                if p.error != DeclError::None || b == DECL_EMPTY {
+                    p.error = DeclError::Syntax;
+                    break;
+                }
+                if angles == 0 && (b == BYTE_COMMA || b == close || b == BYTE_SEMI) {
+                    break;
+                }
+                p.pos = wrapping_add(p.pos, 1);
+                if b == BYTE_LPAREN {
+                    decl_group(in src, inout p, BYTE_RPAREN);
+                } else if b == BYTE_LBRACKET {
+                    decl_group(in src, inout p, BYTE_RBRACKET);
+                } else if b == DECL_LT {
+                    angles = wrapping_add(angles, 1);
+                } else if b == DECL_GT {
+                    if angles == 0 {
+                        p.error = DeclError::Syntax;
+                        break;
+                    }
+                    angles = wrapping_sub(angles, 1);
+                }
+                arg.end_ty = p.pos;
+            }
+            if arg.end_ty <= arg.ty || p.error != DeclError::None {
+                p.error = DeclError::Syntax;
+                break;
+            }
+            p.nodes.push(arg);
+            if head.array && decl_take(in src, inout p, BYTE_SEMI) {
+                let mut len = blank_decl(DeclKind::Operand);
+                decl_integer(in src, inout p, inout len);
+                p.nodes.push(len);
+            } else if !head.array && decl_take(in src, inout p, BYTE_COMMA) {
+                // A trailing comma makes (T,) a tuple. Only (T) groups a type.
+                if head.kind == DeclKind::Paren {
+                    head.shape = DeclShape::Compound;
+                    p.nodes.try_set(0, head);
+                }
+                continue;
+            }
+            decl_expect(in src, inout p, close);
+            break;
+        }
+    }
+    decl_skip(in src, inout p);
+    if p.pos != src.len() {
+        p.error = DeclError::Syntax;
+    }
+    p
 }

@@ -5,6 +5,112 @@
 
 use vesper_port_abi::Abi;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeclarationNode { pub kind: u64, pub shape: u64, pub conditional: bool, pub body: u64, pub end_body: u64, pub lifetime: u64, pub end_lifetime: u64, pub bounded: bool, pub receiver: bool, pub name: u64, pub end_name: u64, pub ty: u64, pub end_ty: u64, pub pointer: bool, pub shared: bool, pub array: bool, pub nonnull: bool, pub nullable: bool, pub nonnull_all: bool, pub returns_nonnull: bool, pub c_abi: bool, pub no_mangle: bool, pub variadic: bool, pub private_symbol: bool, pub no_prototype: bool, pub size: u64, pub end_size: u64, pub children: u64 }
+
+impl Abi for DeclarationNode {
+    const WORDS: usize = 28;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.kind, &mut out[0..]);
+        Abi::put(&self.shape, &mut out[1..]);
+        Abi::put(&self.conditional, &mut out[2..]);
+        Abi::put(&self.body, &mut out[3..]);
+        Abi::put(&self.end_body, &mut out[4..]);
+        Abi::put(&self.lifetime, &mut out[5..]);
+        Abi::put(&self.end_lifetime, &mut out[6..]);
+        Abi::put(&self.bounded, &mut out[7..]);
+        Abi::put(&self.receiver, &mut out[8..]);
+        Abi::put(&self.name, &mut out[9..]);
+        Abi::put(&self.end_name, &mut out[10..]);
+        Abi::put(&self.ty, &mut out[11..]);
+        Abi::put(&self.end_ty, &mut out[12..]);
+        Abi::put(&self.pointer, &mut out[13..]);
+        Abi::put(&self.shared, &mut out[14..]);
+        Abi::put(&self.array, &mut out[15..]);
+        Abi::put(&self.nonnull, &mut out[16..]);
+        Abi::put(&self.nullable, &mut out[17..]);
+        Abi::put(&self.nonnull_all, &mut out[18..]);
+        Abi::put(&self.returns_nonnull, &mut out[19..]);
+        Abi::put(&self.c_abi, &mut out[20..]);
+        Abi::put(&self.no_mangle, &mut out[21..]);
+        Abi::put(&self.variadic, &mut out[22..]);
+        Abi::put(&self.private_symbol, &mut out[23..]);
+        Abi::put(&self.no_prototype, &mut out[24..]);
+        Abi::put(&self.size, &mut out[25..]);
+        Abi::put(&self.end_size, &mut out[26..]);
+        Abi::put(&self.children, &mut out[27..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        DeclarationNode { kind: Abi::get(&words[0..]), shape: Abi::get(&words[1..]), conditional: Abi::get(&words[2..]), body: Abi::get(&words[3..]), end_body: Abi::get(&words[4..]), lifetime: Abi::get(&words[5..]), end_lifetime: Abi::get(&words[6..]), bounded: Abi::get(&words[7..]), receiver: Abi::get(&words[8..]), name: Abi::get(&words[9..]), end_name: Abi::get(&words[10..]), ty: Abi::get(&words[11..]), end_ty: Abi::get(&words[12..]), pointer: Abi::get(&words[13..]), shared: Abi::get(&words[14..]), array: Abi::get(&words[15..]), nonnull: Abi::get(&words[16..]), nullable: Abi::get(&words[17..]), nonnull_all: Abi::get(&words[18..]), returns_nonnull: Abi::get(&words[19..]), c_abi: Abi::get(&words[20..]), no_mangle: Abi::get(&words[21..]), variadic: Abi::get(&words[22..]), private_symbol: Abi::get(&words[23..]), no_prototype: Abi::get(&words[24..]), size: Abi::get(&words[25..]), end_size: Abi::get(&words[26..]), children: Abi::get(&words[27..]) }
+    }
+}
+
+/// Owned handle of a Vesper `Declarations` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_migrate_Declarations_drop`.
+pub struct Declarations {
+    words: [u64; 4],
+}
+
+impl Declarations {
+    /// # Safety
+    /// `words` must hold a `Declarations` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 4];
+        owned.copy_from_slice(&words[..4]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> DeclarationsRef<'_> {
+        DeclarationsRef { words: &self.words }
+    }
+}
+
+impl Drop for Declarations {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_migrate_Declarations_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for Declarations {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Declarations { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for Declarations {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for Declarations {}
+
+/// A borrowed view of a Vesper `Declarations` value, read in place.
+#[derive(Clone, Copy)]
+pub struct DeclarationsRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> DeclarationsRef<'a> {
+    pub fn nodes(&self) -> vesper_port_abi::SeqRef<'a, DeclarationNode> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn collect_docs(&self) -> bool {
+        let w: &'a [u64] = self.words;
+        <bool as Abi>::get(&w[1..])
+    }
+    pub fn pos(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
+    }
+    pub fn error(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[3..])
+    }
+}
+
+const _: () = assert!(<DeclarationNode as Abi>::WORDS == 28);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<i64 as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
@@ -14,11 +120,12 @@ unsafe extern "C" {
     fn vesper_migrate_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_migrate_seq_free(seq: i64) -> i64;
     fn vesper_migrate_live_allocations() -> i64;
+    fn vesper_migrate_Declarations_drop(value: *mut u64) -> i64;
     fn vesper_migrate_migrate_aliasing_pair(classes: *mut u64, flags: *mut u64) -> i64;
     fn vesper_migrate_migrate_borrow_mode_id(is_mutable: i64) -> i64;
     fn vesper_migrate_migrate_bump_exceeds_budget(count: *mut u64, limit: i64) -> i64;
-    fn vesper_migrate_migrate_c_adjust_prelude_line(raw_line: i64) -> i64;
     fn vesper_migrate_migrate_c_apply_spec_null(is_ptr: i64, spec_null: i64, ptr_null: i64) -> i64;
+    fn vesper_migrate_migrate_c_array_bound(result: *mut u64, src: *mut u64, start: i64) -> i64;
     fn vesper_migrate_migrate_c_array_size_kind(size_variant: i64, eval_ok: i64) -> i64;
     fn vesper_migrate_migrate_c_attr_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_builtin_tag(name: *mut u64) -> i64;
@@ -62,7 +169,9 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_c_typedef_source(is_builtin: i64, is_typedef: i64) -> i64;
     fn vesper_migrate_migrate_check_nesting(source: *mut u64, limit: i64) -> i64;
     fn vesper_migrate_migrate_clamp_line_1based(line: i64) -> i64;
+    fn vesper_migrate_migrate_declarations(result: *mut u64, src: *mut u64, rust: i64, items: i64, params: i64) -> i64;
     fn vesper_migrate_migrate_exceeds_budget(count: i64, limit: i64) -> i64;
+    fn vesper_migrate_migrate_field_accesses(result: *mut u64, src: *mut u64, param: *mut u64) -> i64;
     fn vesper_migrate_migrate_filter_directives(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_hex_encode(src: *mut u64, out: *mut u64) -> i64;
     fn vesper_migrate_migrate_lift_mode(is_owned_move: i64, is_unique_borrow: i64, whole_value_access: i64, has_reads: i64, has_muts: i64) -> i64;
@@ -154,6 +263,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_synth_value_matches(rendered_kind: i64, parsed_kind: i64, names_eq: i64, nullable_eq: i64) -> i64;
     fn vesper_migrate_migrate_sys_param_slice_kind(param_kind: i64) -> i64;
     fn vesper_migrate_migrate_sys_param_use_scalar_slice(is_scalar: i64, nullable: i64) -> i64;
+    fn vesper_migrate_migrate_type_parts(result: *mut u64, src: *mut u64) -> i64;
     fn vesper_migrate_migrate_wire_layout_ok(has_err: i64) -> i64;
 }
 
@@ -196,15 +306,6 @@ pub fn migrate_bump_exceeds_budget(count: &mut [u64], limit: u64) -> bool {
     raw != 0
 }
 
-/// Calls `migrate_c_adjust_prelude_line` of the Vesper library `migrate` (`vesper_migrate_migrate_c_adjust_prelude_line`).
-pub fn migrate_c_adjust_prelude_line(raw_line: u64) -> u64 {
-    // SAFETY: `vesper_migrate_migrate_c_adjust_prelude_line` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires, and
-    // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_migrate_migrate_c_adjust_prelude_line(raw_line as i64) };
-    raw as u64
-}
-
 /// Calls `migrate_c_apply_spec_null` of the Vesper library `migrate` (`vesper_migrate_migrate_c_apply_spec_null`).
 pub fn migrate_c_apply_spec_null(is_ptr: bool, spec_null: u8, ptr_null: u8) -> u8 {
     // SAFETY: `vesper_migrate_migrate_c_apply_spec_null` has exactly this signature in the export ABI; every
@@ -212,6 +313,16 @@ pub fn migrate_c_apply_spec_null(is_ptr: bool, spec_null: u8, ptr_null: u8) -> u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_apply_spec_null(is_ptr as i64, spec_null as i64, ptr_null as i64) };
     raw as u8
+}
+
+/// Calls `migrate_c_array_bound` of the Vesper library `migrate` (`vesper_migrate_migrate_c_array_bound`).
+pub fn migrate_c_array_bound(src: &[u8], start: u64) -> Declarations {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_migrate_migrate_c_array_bound` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_migrate_migrate_c_array_bound(result.as_mut_ptr(), view_src, start as i64) });
+    unsafe { Declarations::from_words(&result[0..]) }
 }
 
 /// Calls `migrate_c_array_size_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_c_array_size_kind`).
@@ -601,6 +712,16 @@ pub fn migrate_clamp_line_1based(line: u64) -> u64 {
     raw as u64
 }
 
+/// Calls `migrate_declarations` of the Vesper library `migrate` (`vesper_migrate_migrate_declarations`).
+pub fn migrate_declarations(src: &[u8], rust: bool, items: u64, params: u64) -> Declarations {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_migrate_migrate_declarations` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_migrate_migrate_declarations(result.as_mut_ptr(), view_src, rust as i64, items as i64, params as i64) });
+    unsafe { Declarations::from_words(&result[0..]) }
+}
+
 /// Calls `migrate_exceeds_budget` of the Vesper library `migrate` (`vesper_migrate_migrate_exceeds_budget`).
 pub fn migrate_exceeds_budget(count: u64, limit: u64) -> bool {
     // SAFETY: `vesper_migrate_migrate_exceeds_budget` has exactly this signature in the export ABI; every
@@ -608,6 +729,16 @@ pub fn migrate_exceeds_budget(count: u64, limit: u64) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_exceeds_budget(count as i64, limit as i64) };
     raw != 0
+}
+
+/// Calls `migrate_field_accesses` of the Vesper library `migrate` (`vesper_migrate_migrate_field_accesses`).
+pub fn migrate_field_accesses(src: &[u8], param: &[u8]) -> Declarations {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_migrate_migrate_field_accesses` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice(param, |view_param| unsafe { vesper_migrate_migrate_field_accesses(result.as_mut_ptr(), view_src, view_param) }));
+    unsafe { Declarations::from_words(&result[0..]) }
 }
 
 /// Calls `migrate_filter_directives` of the Vesper library `migrate` (`vesper_migrate_migrate_filter_directives`).
@@ -1427,6 +1558,16 @@ pub fn migrate_sys_param_use_scalar_slice(is_scalar: bool, nullable: bool) -> bo
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_sys_param_use_scalar_slice(is_scalar as i64, nullable as i64) };
     raw != 0
+}
+
+/// Calls `migrate_type_parts` of the Vesper library `migrate` (`vesper_migrate_migrate_type_parts`).
+pub fn migrate_type_parts(src: &[u8]) -> Declarations {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_migrate_migrate_type_parts` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_migrate_migrate_type_parts(result.as_mut_ptr(), view_src) });
+    unsafe { Declarations::from_words(&result[0..]) }
 }
 
 /// Calls `migrate_wire_layout_ok` of the Vesper library `migrate` (`vesper_migrate_migrate_wire_layout_ok`).
