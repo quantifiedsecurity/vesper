@@ -3,7 +3,12 @@
 //! returning `Option[k]`, `None` exactly where `+`, `-` or `*` raises
 //! `Fail[ArithOverflow]`. A function without `Fail` in its row may call them.
 mod ergonomics_support;
-use ergonomics_support::{agree, rejects};
+use ergonomics_support::agree;
+
+// Delete at the Rust retirement tag. This differential generates the
+// Cartesian product of width-specific edges and uses Rust i128 arithmetic
+// as an independent oracle. The loop case lives in tests/vesper and the
+// reserved-name and operand diagnostics in conformance_numbers.rs.
 
 const FNV: u64 = 0x100000001b3;
 
@@ -106,44 +111,4 @@ fn every_kind_matches_exact_arithmetic_on_every_backend() {
         );
         assert_eq!(agree(&format!("checked_{k}"), &source), expected, "{k}");
     }
-}
-
-#[test]
-fn run_time_operands_take_the_same_paths() {
-    // Operands from a loop, so neither the optimizer nor the inliner can
-    // fold the checks away; the counts are Rust's.
-    let source = "
-fn main() -> u64 {
-    let mut ok: u64 = 0;
-    let mut a: u8 = 0;
-    for i in 0..256 {
-        a = wrapping_u8(i);
-        match checked_add_u8(a, 200) { Option::Some(_) => { ok = wrapping_add(ok, 1); }, Option::None => {} }
-        match checked_mul_u8(a, a) { Option::Some(_) => { ok = wrapping_add(ok, 1000); }, Option::None => {} }
-        match checked_sub_i8(wrapping_i8(i), 100) { Option::Some(_) => { ok = wrapping_add(ok, 1000000); }, Option::None => {} }
-    }
-    ok
-}";
-    let add = (0..=255u8).filter(|a| a.checked_add(200).is_some()).count() as u64;
-    let mul = (0..=255u8).filter(|a| a.checked_mul(*a).is_some()).count() as u64;
-    let sub = (0..=255u8)
-        .filter(|a| (*a as i8).checked_sub(100).is_some())
-        .count() as u64;
-    assert_eq!(
-        agree("checked_loop", source),
-        add + mul * 1000 + sub * 1_000_000
-    );
-}
-
-#[test]
-fn the_names_are_reserved() {
-    rejects(
-        "fn checked_add_u8(a: u8, b: u8) -> Option[u8] { Option::None } fn main() -> u64 { 0 }",
-        "E0100",
-    );
-    // Operands take the kind of the name.
-    rejects(
-        "fn main() -> u64 { let a: u64 = 1; match checked_add_u8(a, 1) { Option::Some(_) => 1, Option::None => 0 } }",
-        "E0200",
-    );
 }

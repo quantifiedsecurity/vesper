@@ -1,6 +1,6 @@
 //! Numeric conformance cases that moved off the Rust library
 //! (tests/numeric.rs, integer_totality.rs, floats.rs, integer_widths.rs,
-//! checked_arithmetic.rs, bit_builtins.rs, bit_builtin_mut.rs and
+//! checked_arithmetic.rs, checked_arith_builtins.rs, bit_builtins.rs, bit_builtin_mut.rs and
 //! wide_integers.rs, S6 of #6801) and that `vesper test` (tests/vesper/<same
 //! names>) cannot carry: errors the test runner cannot check on one function,
 //! diagnostic spans, library builds, executables and the Lean and Wasm
@@ -12,6 +12,18 @@ mod support;
 use conformance::*;
 
 const REJECTED: &[Rejected] = &[
+    Rejected {
+        name: "reserved_checked_name",
+        code: "E0100",
+        needle: "",
+        source: "fn checked_add_u8(a: u8, b: u8) -> Option[u8] { Option::None } fn main() -> u64 { 0 }",
+    },
+    Rejected {
+        name: "checked_operand_kind",
+        code: "E0200",
+        needle: "",
+        source: "fn main() -> u64 { let a: u64 = 1; match checked_add_u8(a, 1) { Option::Some(_) => 1, Option::None => 0 } }",
+    },
     Rejected {
         name: r#"capability_effects_cover_f32_1"#,
         code: r#"E0730"#,

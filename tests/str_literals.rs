@@ -6,74 +6,10 @@
 mod ergonomics_support;
 use ergonomics_support::{agree, rejects};
 
-const NAMES: [&str; 5] = ["Whitespace", "Ident", "Ident", "Number", "Other"];
-
-#[test]
-fn raw_string_literals_keep_verbatim_static_bytes() {
-    let source = r###"
-fn raw() -> Str { r##"a\n"#λ
-b"## }
-fn main() -> u64 {
-    if raw() == "a\\n\"#λ\nb" && r"\t" == "\\t" { 1 } else { 0 }
-}
-"###;
-    assert_eq!(agree("raw_str", source), 1);
-}
-
-#[test]
-fn multiline_string_literals_strip_layout_before_execution() {
-    let source = r#"
-fn multiline() -> Str {
-    """
-    first
-
-     "second"\n
-    """
-}
-fn main() -> u64 {
-    if multiline() == "first\n\n \"second\"\n" { 1 } else { 0 }
-}
-"#;
-    assert_eq!(agree("multiline_str", source), 1);
-}
-
-#[test]
-fn str_results_and_bound_literal_views_agree_on_every_backend() {
-    let source = r#"
-fn name(k: u8) -> Str {
-    match k {
-        0 => "Whitespace",
-        1 | 2 => "Ident",
-        3 => { "Number" },
-        _ => other(),
-    }
-}
-fn other() -> Str { if false { return "never"; } "Other" }
-fn count(in s: Str) -> u64 { s.len() }
-fn main() -> u64 {
-    let w = ".ves".as_bytes();
-    let n = name(3);
-    let t = "héllo".as_str();
-    let mut r#out = String::new();
-    for k in 0..5 {
-        r#out.push_str(name(wrapping_u8(k)));
-    }
-    let mut h: u64 = r#out.len();
-    h = wrapping_add(wrapping_mul(h, 1000), w.len());
-    h = wrapping_add(wrapping_mul(h, 1000), wrapping_add(n.len(), count(name(4))));
-    h = wrapping_add(wrapping_mul(h, 1000), t.len());
-    h = wrapping_add(wrapping_mul(h, 1000), match n.try_byte_at(0) { Option::Some(b) => widen_u64(b), Option::None => 0 });
-    if n == "Number" && name(1) == name(2) && name(1) < name(0) { wrapping_add(h, 7) } else { h }
-}
-"#;
-    let total: u64 = NAMES.iter().map(|n| n.len() as u64).sum();
-    let mut h = total;
-    h = h * 1000 + 4;
-    h = h * 1000 + 6 + 5;
-    h = h * 1000 + "héllo".len() as u64;
-    h = h * 1000 + u64::from(b'N');
-    assert_eq!(agree("str_results", source), h + 7);
-}
+// The standalone literal cases now run in tests/vesper/str_literals.
+// Keep the negative checks until Stage 2 also reports the borrowed local
+// move and rejects cmp on non-byte sequences. The generated comparison
+// matrix uses Rust slice ordering as its oracle until the retirement tag.
 
 #[test]
 fn only_static_text_may_be_returned_as_str() {
