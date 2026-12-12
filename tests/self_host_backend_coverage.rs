@@ -170,6 +170,11 @@ fn entry(optimize: bool) -> &'static Entry {
     cell.get_or_init(|| package().entry("backend_coverage_feed", optimize))
 }
 
+fn replies() -> &'static Entry {
+    static REPLIES: OnceLock<Entry> = OnceLock::new();
+    REPLIES.get_or_init(|| package().entry("backend_coverage_replies", JIT_OPT))
+}
+
 fn checked(source: &str) -> Option<World> {
     let parsed = vesper::parser::parse(source);
     if !parsed.diagnostics.is_empty() {
@@ -294,7 +299,51 @@ impl Target {
             }
             _ => 0,
         };
-        (self.rust_dump(run), self.input(args, status))
+        let input = self.input(args, status);
+        let expected = [false, true].map(|shadow| self.wire_answer(&run, shadow));
+        assert_eq!(
+            replies().text(&input),
+            expected.join("\n"),
+            "coverage_run for {} args={args:?}",
+            self.label
+        );
+        (self.rust_dump(run), input)
+    }
+
+    // Use the same ordered JSON objects and raw feed events as the Rust
+    // compiler service. Compare bytes including the shadow label space.
+    fn wire_answer(&self, run: &Result<NativeOutcome, String>, shadow: bool) -> String {
+        use serde_json::json;
+        let mut answer = match run {
+            Err(error) => return json!({"run_error": error}).to_string(),
+            Ok(NativeOutcome::Returned) => {
+                let mut returned = json!({"outcome": "returned"});
+                if let Some(result) = self.coverage.last_result() {
+                    returned["result"] = json!(result);
+                }
+                returned
+            }
+            Ok(NativeOutcome::Failed { effect }) => json!({"outcome": "failed", "effect": effect}),
+            Ok(NativeOutcome::Exhausted { stack }) => {
+                json!({"outcome": "exhausted", "stack": stack})
+            }
+        };
+        let feed = self
+            .coverage
+            .feed_events(shadow)
+            .into_iter()
+            .map(|event| match event {
+                FeedEvent::Edge { slot, hits } => json!([slot, hits]),
+                FeedEvent::Cmp {
+                    site,
+                    kind,
+                    lhs,
+                    rhs,
+                } => json!([site, format!("{kind:?}"), lhs, rhs]),
+            })
+            .collect::<Vec<_>>();
+        answer["feed"] = json!(feed);
+        answer.to_string()
     }
 
     fn rust_dump(&self, run: Result<NativeOutcome, String>) -> String {
@@ -551,7 +600,11 @@ fn unknown_wrapper_status_is_an_error() {
     assert!(rust.starts_with("returned\n"), "{rust}");
     let past_last = target.fails.len() as u64 + 1;
     for (status, text) in [(past_last, "3"), (u64::MAX, "-1")] {
-        let ves = entry(JIT_OPT).text(&target.input(&[9, 3], status));
+        let input = target.input(&[9, 3], status);
+        let error = format!("native wrapper returned unknown status {text}");
+        let line = serde_json::json!({"run_error": error}).to_string();
+        assert_eq!(replies().text(&input), format!("{line}\n{line}"));
+        let ves = entry(JIT_OPT).text(&input);
         assert_eq!(
             ves,
             format!("error native wrapper returned unknown status {text}\n")

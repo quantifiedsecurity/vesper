@@ -1,0 +1,177 @@
+// Staged as the executable builder's entry for the coverage check only.
+// The independent Rust fuzz-serve answer for clamp has two functions,
+// five edges and one comparison. The unrelated main must stay unreachable.
+use @vesper-std/fs::{IoError, read_path, write_path};
+use @vesper/ast::{none};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-collect::{Collected, collected};
+use self::coverage_input::{wrap};
+use self::coverage::{compile_coverage};
+use @vesper/native-lib::coverage::{Instrumenter};
+
+const NO_HEAP_MARK: u64 = 0;
+const TARGET: Str = "x86_64-unknown-linux-gnu";
+const PACKAGE: Str = "case";
+const INPUT: Str = "case/src/lib.ves";
+const OUTPUT: Str = "coverage.o";
+const MIDPOINT_OBJECT: Str = "midpoint.o";
+const ASSOCIATED_OBJECT: Str = "positive.o";
+const CHOOSE_OBJECT: Str = "choose.o";
+const WRAPPER_ERROR: u64 = 5;
+const CASE_LABEL: u64 = 8090;
+const CLAMP_LABEL: u64 = 3950;
+const WRONG_ARITY: u64 = 2;
+const COMPILE_ERROR: u64 = 1;
+const WRONG_LAYOUT: u64 = 2;
+const MISSING_STUB_ACCEPTED: u64 = 3;
+const WRITE_ERROR: u64 = 4;
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    let raw = handle Fail[IoError] in {
+        read_path(in INPUT.as_bytes())
+    } with {
+        return bytes => bytes,
+        raise(_e, _k) => ChunkSeq::new[u8](),
+    };
+    let source = match String::from_utf8(in raw.as_slice()) {
+        Option::Some(source) => source,
+        Option::None => return WRAPPER_ERROR,
+    };
+    let world = collected(in source.as_str());
+    match wrap(in world, in source.as_str(), in "missing") {
+        Result::Err(message) => {
+            if message.len() == 0 {
+                return WRAPPER_ERROR;
+            }
+        },
+        Result::Ok(_wrapper) => return WRAPPER_ERROR,
+    }
+    let mark = stage2_heap_mark();
+    let associated = check(
+        in world,
+        in source.as_str(),
+        in "Math::positive",
+        in ASSOCIATED_OBJECT,
+        0,
+        2,
+        1,
+        false
+    );
+    if associated != 0 {
+        return associated;
+    }
+    if mark != NO_HEAP_MARK {
+        stage2_heap_reset(mark);
+    }
+    let midpoint = check(
+        in world,
+        in source.as_str(),
+        in "midpoint",
+        in MIDPOINT_OBJECT,
+        1,
+        17,
+        3,
+        false
+    );
+    if midpoint != 0 {
+        return midpoint;
+    }
+    if mark != NO_HEAP_MARK {
+        stage2_heap_reset(mark);
+    }
+    let choice = check(in world, in source.as_str(), in "choose", in CHOOSE_OBJECT, 0, 5, 1, false);
+    if choice != 0 {
+        return choice;
+    }
+    if mark != NO_HEAP_MARK {
+        stage2_heap_reset(mark);
+    }
+    let clamp = check(in world, in source.as_str(), in "clamp", in OUTPUT, 0, 5, 1, true);
+    if clamp != 0 {
+        return clamp;
+    }
+    if mark != NO_HEAP_MARK {
+        stage2_heap_reset(mark);
+    }
+    let (error, missing) = compile_coverage(
+        in PACKAGE.as_bytes(),
+        in TARGET.as_bytes(),
+        WRONG_ARITY,
+        true
+    );
+    match missing {
+        Option::Some(_unexpected) => MISSING_STUB_ACCEPTED,
+        Option::None => if error.len() == 0 {
+            MISSING_STUB_ACCEPTED
+        } else {
+            0
+        },
+    }
+}
+
+fn save(in path: Str, in bytes: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path.as_bytes(), in bytes);
+        true
+    } with {
+        return ok => ok,
+        raise(_e, _k) => false,
+    }
+}
+
+fn check(
+    in world: Collected,
+    in source: Str,
+    in name: Str,
+    in output: Str,
+    failures: u64,
+    edges: u64,
+    comparisons: u64,
+    check_labels: bool
+) -> u64 eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    let w = match wrap(in world, in source, in name) {
+        Result::Ok(w) => w,
+        Result::Err(_why) => return WRAPPER_ERROR,
+    };
+    if w.result == none() || w.fail_at.len() != wrapping_add(failures, 1) {
+        return WRAPPER_ERROR;
+    }
+    if !save(in INPUT, in w.source.as_slice()) {
+        return WRITE_ERROR;
+    }
+    let (bytes, result) = compile_coverage(
+        in PACKAGE.as_bytes(),
+        in TARGET.as_bytes(),
+        w.params.len(),
+        w.result != none()
+    );
+    let probe = match result {
+        Option::Some(probe) => probe,
+        Option::None => return COMPILE_ERROR,
+    };
+    if bytes.len() == 0
+        || probe.functions != 2
+        || probe.edges.len() != edges
+        || probe.locations.len() != comparisons
+        || probe.stubs != w.params.len()
+        || probe.sinks != 1
+        || probe.fuel_checks != edges
+        || check_labels && !clamp_layout(in probe)
+    {
+        return WRONG_LAYOUT;
+    }
+    if !save(in output, in bytes.as_slice()) {
+        return WRITE_ERROR;
+    }
+    0
+}
+
+fn clamp_layout(in probe: Instrumenter) -> bool {
+    let mut found_case = false;
+    let mut found_clamp = false;
+    for edge in probe.edges.as_slice() {
+        found_case = found_case || edge.label == CASE_LABEL;
+        found_clamp = found_clamp || edge.label == CLAMP_LABEL;
+    }
+    found_case && found_clamp
+}

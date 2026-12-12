@@ -1,0 +1,152 @@
+// SH7 coverage uses the ordinary executable pipeline up to the point
+// where each finalized function is handed to the machine backend. The
+// host links the hidden buffer in the same image as the entry adapter.
+use @vesper/backend-checks::coverage::{MAX_ARGS};
+pub use @vesper/backend-checks-input::instrument::{Instrumenter};
+use @vesper/backend-checks-input::instrument::{define_buffer};
+use @vesper/check-data::util::{add, push_decimal, w};
+use @vesper/cranelift-native::api::{Builder, FuncId, Module, builder_finalize, builder_free};
+use @vesper/cranelift-native::func::{Func};
+use self::{build_stats, object_bytes_with_stats};
+use self::declare::{Declared};
+use self::verification::{Audit, checked_definition};
+
+pub const BUFFER_SYMBOL: Str = "__vesper_fuzz_buffer";
+pub const ARG_PREFIX: Str = "__vesper_fuzz_arg_";
+pub const RESULT_SINK: Str = "__vesper_fuzz_result";
+pub const CASE_ENTRY: Str = "__vesper_fuzz_case";
+const MISSING_STUB: Str = "--native-coverage: an argument stub was not emitted";
+const UNAVAILABLE: Str = "cannot instrument this native definition";
+
+pub struct Plan {
+    arity: u64,
+    instrument: bool,
+    probe: Instrumenter
+}
+
+pub fn start_coverage(
+    inout m: Module,
+    inout probes: ChunkSeq[Plan],
+    arity: u64,
+    instrument: bool
+) -> bool {
+    if probes.len() != 0 || arity > MAX_ARGS {
+        return false;
+    }
+    match define_buffer(inout m.raw, BUFFER_SYMBOL) {
+        Option::Some(probe) => {
+            probes.push(Plan { arity: arity, instrument: instrument, probe: probe });
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn starts(in bytes: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if bytes.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Match the complete instance key. In particular, arg_10 is not arg_1
+// and a malformed reserved stub must never become a constant argument.
+fn rewrite(inout plan: Plan, inout f: Func, index: u64, in key: Slice[u8]) -> bool {
+    if starts(in key, in ARG_PREFIX.as_bytes()) {
+        let start = ARG_PREFIX.len();
+        let suffix = key[start..key.len()];
+        let mut number = ChunkSeq::new[u8]();
+        for i in 0..plan.arity {
+            number.clear();
+            push_decimal(inout number, i);
+            if suffix.len() == number.len() && starts(in suffix, in number.as_slice()) {
+                return plan.probe.replace(inout f, Option::Some(i));
+            }
+        }
+        return false;
+    }
+    if key.len() == RESULT_SINK.len() && starts(in key, in RESULT_SINK.as_bytes()) {
+        return plan.probe.replace(inout f, Option::None);
+    }
+    // Batch execution uses the same scalar ABI, with no edge or fuel probes.
+    if !plan.instrument {
+        return true;
+    }
+    match String::from_utf8(in key) {
+        Option::Some(name) => plan.probe.rewrite(inout f, index, in name.as_str()),
+        Option::None => false,
+    }
+}
+
+fn apply_probe(inout plan: Plan, inout b: Builder, in d: Declared, index: u64, id: u32) -> bool {
+    let start = d.key_at.try_get(index).unwrap_or(d.keys.len());
+    let end = d.key_at.try_get(add(index, 1)).unwrap_or(d.keys.len());
+    // Outlined helper graphs need their own stable keys. Reject the
+    // build if a caller supplies such a plan rather than skip any edges.
+    start < end
+        && end <= d.keys.len()
+        && d.ids.try_get(index) == Option::Some(w(id))
+        && b.helpers.len() == 0
+        && builder_finalize(inout b)
+        && rewrite(inout plan, inout b.raw.f, index, in d.keys[start..end])
+}
+
+pub fn emit_definition(
+    inout m: Module,
+    func: FuncId,
+    sink b: Builder,
+    inout audits: ChunkSeq[Audit],
+    inout probes: ChunkSeq[Plan],
+    in d: Declared,
+    index: u64
+) -> bool {
+    let mut owned = b;
+    match probes.pop() {
+        Option::Some(row) => {
+            let mut plan = row;
+            let ok = apply_probe(inout plan, inout owned, in d, index, func.id);
+            probes.push(sink plan);
+            if !ok {
+                m.raw.fail(UNAVAILABLE);
+                builder_free(sink owned);
+                return false;
+            }
+        },
+        Option::None => (),
+    }
+    checked_definition(inout m, func, sink owned, inout audits)
+}
+
+// One request owns one module. Return the site metadata only together
+// with the object that generated it, never a partial set after a refusal.
+pub fn coverage_object(
+    in request: Slice[u8],
+    arity: u64,
+    scalar_result: bool,
+    instrument: bool
+) -> (ChunkSeq[u8], Option[Instrumenter]) eff [Ffi[CodegenProgress]] {
+    let mut stats = build_stats();
+    stats.instrument = instrument;
+    stats.coverage_arity = Option::Some(arity);
+    let (ok, bytes) = object_bytes_with_stats(in request, true, inout stats);
+    if !ok {
+        return (bytes, Option::None);
+    }
+    match stats.probes.pop() {
+        Option::Some(plan) => {
+            let probe = plan.probe;
+            if probe.stubs == arity && probe.sinks == (if scalar_result { 1 } else { 0 }) {
+                return (bytes, Option::Some(probe));
+            }
+        },
+        Option::None => (),
+    }
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in MISSING_STUB.as_bytes());
+    (error, Option::None)
+}

@@ -22,7 +22,7 @@
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::util::{n32, push_signed};
 use self::input::{Reader, WORD_BITS, open_input};
-use self::util::{NEWLINE, SPACE, U32_MAX, contains, g, put, putn};
+use self::util::{NEWLINE, U32_MAX, contains, g, put, putn};
 
 // `CoverageBuffer`'s layout: fixed words, the arguments, the comparison log
 // (with one scratch record past its end) and the edge map.
@@ -46,13 +46,13 @@ pub const EDGES: u64 = CMP_LOG + RECORD * (MAX_CMP_LOG + 1);
 pub const BUFFER_WORDS: u64 = EDGES + EDGE_SLOTS;
 
 // `NativeParam`, the carrier of a parameter or result.
-const PARAM_I64: u64 = 0;
-const PARAM_U64: u64 = 1;
-const PARAM_U32: u64 = 2;
-const PARAM_U8: u64 = 3;
-const PARAM_BOOL: u64 = 4;
+pub const PARAM_I64: u64 = 0;
+pub const PARAM_U64: u64 = 1;
+pub const PARAM_U32: u64 = 2;
+pub const PARAM_U8: u64 = 3;
+pub const PARAM_BOOL: u64 = 4;
 // The result word: no scalar result, else its PARAM_* + 1.
-const NO_RESULT: u64 = 0;
+pub const NO_RESULT: u64 = 0;
 const U8_MAX: u64 = 255;
 
 // `CmpKind`.
@@ -187,28 +187,54 @@ fn fits(kind: u64, value: u64) -> bool {
     }
 }
 
+// All run errors are fixed phrases, decimal numbers and carrier names.
+fn error_start(inout r#out: ChunkSeq[u8], json: bool) {
+    if json {
+        put(inout r#out, "{\"run_error\":\"");
+    } else {
+        put(inout r#out, "error ");
+    }
+}
+
+fn error_end(inout r#out: ChunkSeq[u8], json: bool) {
+    if json {
+        put(inout r#out, "\"}");
+    } else {
+        r#out.push(NEWLINE);
+    }
+}
+
+fn unknown_status(inout r#out: ChunkSeq[u8], status: i64, json: bool) {
+    error_start(inout r#out, json);
+    put(inout r#out, "native wrapper returned unknown status ");
+    push_signed(inout r#out, status);
+    error_end(inout r#out, json);
+}
+
 // `NativeCoverage::run`'s argument check: true, or false after writing its
 // error line.
-fn check_args(in run: CoverageRun, inout r#out: ChunkSeq[u8]) -> bool {
+pub fn check_args(in run: CoverageRun, inout r#out: ChunkSeq[u8], json: bool) -> bool {
     if run.args.len() != run.params.len() {
-        put(inout r#out, "error expected ");
+        error_start(inout r#out, json);
+        put(inout r#out, "expected ");
         putn(inout r#out, run.params.len());
         put(inout r#out, " argument(s), got ");
         putn(inout r#out, run.args.len());
-        r#out.push(NEWLINE);
+        error_end(inout r#out, json);
         return false;
     }
     for i in 0..run.params.len() {
         let kind = g(in run.params, i);
         let value = g(in run.args, i);
         if !fits(kind, value) {
-            put(inout r#out, "error argument ");
+            error_start(inout r#out, json);
+            put(inout r#out, "argument ");
             putn(inout r#out, i);
             put(inout r#out, " (");
             putn(inout r#out, value);
             put(inout r#out, ") is out of range for ");
             param_name(inout r#out, kind);
-            r#out.push(NEWLINE);
+            error_end(inout r#out, json);
             return false;
         }
     }
@@ -230,9 +256,7 @@ fn outcome(in run: CoverageRun, inout r#out: ChunkSeq[u8]) -> bool {
             put(inout r#out, "failed ");
             run.names.write(n32(g(in run.fails, wrapping_sub(run.status, 1))), inout r#out);
         } else {
-            put(inout r#out, "error native wrapper returned unknown status ");
-            push_signed(inout r#out, status);
-            r#out.push(NEWLINE);
+            unknown_status(inout r#out, status, false);
             return false;
         }
     }
@@ -242,7 +266,7 @@ fn outcome(in run: CoverageRun, inout r#out: ChunkSeq[u8]) -> bool {
 
 // `NativeCoverage::last_result`: the result word narrowed to the result's
 // carrier.
-fn last_result(in run: CoverageRun) -> u64 {
+pub fn last_result(in run: CoverageRun) -> u64 {
     let kind = wrapping_sub(run.result, 1);
     let value = g(in run.buffer, RESULT);
     if kind == PARAM_BOOL {
@@ -295,24 +319,49 @@ fn zigzag(n: i64) -> u64 {
     wrapping_shl_u64(wrapping_u64(n), 1) ^ wrapping_u64(wrapping_shr_i64(n, SIGN_SHIFT))
 }
 
-fn edge_line(inout r#out: ChunkSeq[u8], slot: u64, hits: u64) {
-    put(inout r#out, "edge ");
-    putn(inout r#out, slot);
-    r#out.push(SPACE);
-    putn(inout r#out, hits);
-    r#out.push(NEWLINE);
+// In wire mode the caller opens the feed array and records its position.
+// Plain text and JSON share the edge walk and comparison transformations.
+copy struct FeedFormat {
+    json: bool,
+    start: u64,
 }
 
-fn cmp_line(inout r#out: ChunkSeq[u8], site: u64, kind: u64, lhs: u64, rhs: u64) {
-    put(inout r#out, "cmp ");
+fn begin_event(inout r#out: ChunkSeq[u8], format: FeedFormat, in label: Str) {
+    if format.json {
+        if r#out.len() > format.start {
+            put(inout r#out, ",");
+        }
+        put(inout r#out, "[");
+    } else {
+        put(inout r#out, in label);
+    }
+}
+
+fn edge_line(inout r#out: ChunkSeq[u8], format: FeedFormat, slot: u64, hits: u64) {
+    begin_event(inout r#out, format, "edge ");
+    putn(inout r#out, slot);
+    put(inout r#out, if format.json { "," } else { " " });
+    putn(inout r#out, hits);
+    put(inout r#out, if format.json { "]" } else { "\n" });
+}
+
+fn cmp_line(
+    inout r#out: ChunkSeq[u8],
+    format: FeedFormat,
+    site: u64,
+    kind: u64,
+    lhs: u64,
+    rhs: u64
+) {
+    begin_event(inout r#out, format, "cmp ");
     putn(inout r#out, site);
-    r#out.push(SPACE);
+    put(inout r#out, if format.json { ",\"" } else { " " });
     kind_name(inout r#out, kind);
-    r#out.push(SPACE);
+    put(inout r#out, if format.json { "\"," } else { " " });
     putn(inout r#out, lhs);
-    r#out.push(SPACE);
+    put(inout r#out, if format.json { "," } else { " " });
     putn(inout r#out, rhs);
-    r#out.push(NEWLINE);
+    put(inout r#out, if format.json { "]" } else { "\n" });
 }
 
 // One logged comparison record: the record itself, a `br_table`'s per-case
@@ -320,6 +369,7 @@ fn cmp_line(inout r#out: ChunkSeq[u8], site: u64, kind: u64, lhs: u64, rhs: u64)
 fn feed_record(
     in run: CoverageRun,
     inout r#out: ChunkSeq[u8],
+    format: FeedFormat,
     site: u64,
     lhs: u64,
     rhs: u64,
@@ -331,14 +381,14 @@ fn feed_record(
     let signed = g(in run.sites, wrapping_add(row, SITE_SIGNED)) != 0;
     let bits = g(in run.sites, wrapping_add(row, SITE_BITS));
     let label = site | site_bit;
-    cmp_line(inout r#out, label, unsigned_view(kind, signed, bits, lhs, rhs), lhs, rhs);
+    cmp_line(inout r#out, format, label, unsigned_view(kind, signed, bits, lhs, rhs), lhs, rhs);
     if g(in run.sites, wrapping_add(row, SITE_OP)) == OP_TABLE {
         let cases = smaller(g(in run.sites, wrapping_add(row, SITE_CASES)), MAX_TABLE_CASES);
         let case_label = CASE_SITE
             | site_bit
             | wrapping_shl_u64(site & CASE_SITE_MASK, CASE_INDEX_BITS);
         for k in 0..cases {
-            cmp_line(inout r#out, case_label | k, KIND_EQ, lhs, k);
+            cmp_line(inout r#out, format, case_label | k, KIND_EQ, lhs, k);
         }
     }
     if zigzag_too {
@@ -348,6 +398,7 @@ fn feed_record(
         }
         cmp_line(
             inout r#out,
+            format,
             label | ZIGZAG_SITE,
             zigzag_kind,
             zigzag(extend(lhs, signed, bits)),
@@ -358,11 +409,23 @@ fn feed_record(
 
 // `feed_labelled`: every hit edge slot (offset by `edge_offset`, hits capped
 // at the top bucket), then every logged comparison whose site exists.
-fn feed(in run: CoverageRun, inout r#out: ChunkSeq[u8], edge_offset: u64, site_bit: u64) {
+fn feed(
+    in run: CoverageRun,
+    inout r#out: ChunkSeq[u8],
+    edge_offset: u64,
+    site_bit: u64,
+    json: bool
+) {
+    let format = FeedFormat { json: json, start: r#out.len() };
     for slot in 0..EDGE_SLOTS {
         let hits = g(in run.buffer, wrapping_add(EDGES, slot));
         if hits != 0 {
-            edge_line(inout r#out, wrapping_add(slot, edge_offset), smaller(hits, MAX_EDGE_HITS));
+            edge_line(
+                inout r#out,
+                format,
+                wrapping_add(slot, edge_offset),
+                smaller(hits, MAX_EDGE_HITS)
+            );
         }
     }
     let zigzag_too = contains(in run.params, PARAM_I64);
@@ -377,6 +440,7 @@ fn feed(in run: CoverageRun, inout r#out: ChunkSeq[u8], edge_offset: u64, site_b
         feed_record(
             in run,
             inout r#out,
+            format,
             site,
             g(in run.buffer, wrapping_add(at, RECORD_LHS)),
             g(in run.buffer, wrapping_add(at, RECORD_RHS)),
@@ -392,7 +456,7 @@ fn feed(in run: CoverageRun, inout r#out: ChunkSeq[u8], edge_offset: u64, site_b
 pub fn coverage_dump(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     let run = read_run(in bytes);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !check_args(in run, inout r#out) {
+    if !check_args(in run, inout r#out, false) {
         return r#out;
     }
     if !outcome(in run, inout r#out) {
@@ -408,8 +472,52 @@ pub fn coverage_dump(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     put(inout r#out, "\ncompares ");
     putn(inout r#out, g(in run.buffer, CMP_COUNT));
     put(inout r#out, "\nfeed\n");
-    feed(in run, inout r#out, 0, 0);
+    feed(in run, inout r#out, 0, 0, false);
     put(inout r#out, "shadow\n");
-    feed(in run, inout r#out, EDGE_SLOTS, SHADOW_SITE);
+    feed(in run, inout r#out, EDGE_SLOTS, SHADOW_SITE, false);
     r#out
+}
+
+// One fuzz-serve coverage_run answer. Keep serde_json's sorted object
+// fields and leave the response framing to the session. Failure names
+// are type spellings from the checked effect row, never user messages.
+pub fn coverage_reply(in run: CoverageRun, shadow: bool) -> ChunkSeq[u8] {
+    let mut reply = ChunkSeq::new[u8]();
+    if !check_args(in run, inout reply, true) {
+        return reply;
+    }
+    let exhausted = g(in run.buffer, EXHAUSTED) != 0;
+    let failed = !exhausted && run.status != 0;
+    if failed {
+        if run.status > run.fails.len() {
+            unknown_status(inout reply, wrapping_i64(run.status), true);
+            return reply;
+        }
+        put(inout reply, "{\"effect\":\"");
+        run.names.write(n32(g(in run.fails, wrapping_sub(run.status, 1))), inout reply);
+        put(inout reply, "\",");
+    } else {
+        put(inout reply, "{");
+    }
+    put(inout reply, "\"feed\":[");
+    if shadow {
+        feed(in run, inout reply, EDGE_SLOTS, SHADOW_SITE, true);
+    } else {
+        feed(in run, inout reply, 0, 0, true);
+    }
+    put(inout reply, "],\"outcome\":");
+    if exhausted {
+        put(inout reply, "\"exhausted\",\"stack\":");
+        flag(inout reply, g(in run.buffer, STACK_HIT) != 0);
+    } else if failed {
+        put(inout reply, "\"failed\"");
+    } else {
+        put(inout reply, "\"returned\"");
+        if run.result != NO_RESULT {
+            put(inout reply, ",\"result\":");
+            putn(inout reply, last_result(in run));
+        }
+    }
+    put(inout reply, "}");
+    reply
 }

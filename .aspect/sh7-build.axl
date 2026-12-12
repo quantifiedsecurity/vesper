@@ -7,9 +7,15 @@ _OUT = "target/sh7"
 _API = "@vesper/cranelift-native::api"
 _OLD = "@vesper/cranelift"
 _NATIVE = "packages/vesper-native-lib/src/lib.ves"
-_VERIFIER_SOURCES = [
+_STAGED_MODULES = [
+    "packages/vesper-cli/sh7/fuzz_batch.ves",
+    "packages/vesper-cli/sh7/fuzz_emit.ves",
+    "packages/vesper-cli/sh7/fuzz_native.ves",
     "packages/vesper-export-build/sh7/verifier_source.ves",
     "packages/vesper-native-lib/sh7/verification.ves",
+    "packages/vesper-native-lib/sh7/coverage.ves",
+    "packages/vesper-exe-builder/sh7/coverage.ves",
+    "packages/vesper-exe-builder/sh7/coverage_input.ves",
     "packages/vesper-exe-builder/sh7/jit_check.ves",
 ]
 _CLI = "packages/vesper-cli/src/"
@@ -184,9 +190,11 @@ def _verified_log(source):
     return _required(source, "let ClifLog { keep: _keep, text }", "let ClifLog { audits: _audits, keep: _keep, text }")
 
 def _verified_native(source):
-    source = "use self::verification::{VERIFY_SOURCE, checked_definition, finish_audit, prepare_audit};\n" + source
-    source = _required(source, "pub copy struct BuildStats {", "pub struct BuildStats {\n    pub verdict: ChunkSeq[u8],")
-    source = _required(source, "reporting: false,", "verdict: ChunkSeq::new[u8](),\n        reporting: false,")
+    source = """use self::coverage::{Plan, emit_definition, start_coverage};
+use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
+""" + source
+    source = _required(source, "pub copy struct BuildStats {", "pub struct BuildStats {\n    pub coverage_arity: Option[u64],\n    pub instrument: bool,\n    pub probes: ChunkSeq[Plan],\n    pub verdict: ChunkSeq[u8],")
+    source = _required(source, "reporting: false,", "coverage_arity: Option::None,\n        instrument: false,\n        probes: ChunkSeq::new[Plan](),\n        verdict: ChunkSeq::new[u8](),\n        reporting: false,")
     source = _between(source, "pub fn executable_clif_text_or_error(", "    if ok { (true, clif) } else { (false, reply) }", """pub fn executable_clif_text_or_error(
     in req: Slice[u8], split_sections: bool, inout stats: BuildStats
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
@@ -207,9 +215,17 @@ def _verified_native(source):
         module_free(sink m);
         return malformed();
     }""")
-    source = _required(source, "d.keep_keys = keep;", "d.keep_keys = keep || verified;")
+    source = _required(source, "d.keep_keys = keep;", "d.keep_keys = keep || verified || stats.coverage_arity != Option::None;")
     source = _required(source, "let mut log = clif_log_new(keep);", """let mut log = clif_log_new(keep);
     let checking = executable && r.pos < req.len();
+    match stats.coverage_arity {
+        Option::Some(n) => {
+            if !executable || checking || !start_coverage(inout m, inout stats.probes, n, stats.instrument) {
+                return malformed();
+            }
+        },
+        Option::None => (),
+    }
     if checking {
         let (first, last) = r.span(in req);
         if r.bad || last != req.len() {
@@ -220,7 +236,7 @@ def _verified_native(source):
             Option::None => return malformed(),
         }
     }""")
-    source = _required(source, "define_with_cold_helpers(inout m, func, sink b)", "checked_definition(inout m, func, sink b, inout log.audits)", 2)
+    source = _required(source, "define_with_cold_helpers(inout m, func, sink b)", "emit_definition(inout m, func, sink b, inout log.audits, inout stats.probes, in d, index)", 2)
     return _required(source, "(true, ChunkSeq::new[u8](), clif_log_text(sink log))", """if checking {
         let problem = finish_audit(inout log.audits, count, inout stats.verdict);
         if problem.len() != 0 {
@@ -268,8 +284,7 @@ def _native_lib(source, owned_batch):
     source = source.replace("                inout pending,\n                inout pending_at,\n", "")
     source = _required(source, "            refused = wrapping_add(refused, failures);\n        }", """            refused = wrapping_add(refused, failures);
         }
-        if !keep && !checking && checkpoint != NO_HEAP_MARK && close_group {
-            drained(sink batch);
+        if !keep && !checking && stats.coverage_arity == Option::None && checkpoint != NO_HEAP_MARK && close_group {
             let (module_copy, messages, locations_copy, counters) = keep_group(
                 in m, in errors, in origin, in stats, checkpoint
             );
@@ -345,10 +360,19 @@ def _imports(source):
 
 def _candidate(path, source, owned_batch):
     if path.endswith("Loom.toml"):
-        if path == "packages/vesper-native-lib/Loom.toml":
+        if path == "packages/vesper-cli/Loom.toml":
+            source += '\n"@vesper/place-ir" = { version = "^0.1", path = "../vesper-place-ir" }\n'
+            source += '\n"@vesper/backend-checks" = { version = "^0.1", path = "../vesper-backend-checks" }\n'
+        elif path == "packages/vesper-native-lib/Loom.toml":
             source += '\n"@vesper/cli-progress" = { version = "^0.1", path = "../vesper-cli-progress" }\n'
             source += '"@vesper/backend-checks" = { version = "^0.1", path = "../vesper-backend-checks" }\n'
             source += '"@vesper/backend-checks-input" = { version = "^0.1", path = "../vesper-backend-checks-input" }\n'
+        elif path == "packages/vesper-exe-builder/Loom.toml":
+            source += '\n"@vesper/ast" = { version = "^0.1", path = "../vesper-ast" }\n'
+            source += '"@vesper/backend-checks" = { version = "^0.1", path = "../vesper-backend-checks" }\n'
+            source += '"@vesper/check-collect" = { version = "^0.1", path = "../vesper-check-collect" }\n'
+            source += '"@vesper-std/intern" = { version = "^0.1", path = "../vesper-std/intern" }\n'
+            source += '"@vesper-std/arena" = { version = "^0.1", path = "../vesper-std/arena" }\n'
         elif path == "packages/vesper-export-build/Loom.toml":
             source += '\n"@vesper/check-effects" = { version = "^0.1", path = "../vesper-check-effects" }\n'
             source += '"@vesper/backend-checks-input" = { version = "^0.1", path = "../vesper-backend-checks-input" }\n'
@@ -456,6 +480,8 @@ def _stage(ctx, root, out):
     sources = []
     paths = capture(ctx, "git", ["ls-files", "--cached", "--others", "--exclude-standard", "--", "packages/", "crates/"], root).splitlines()
     for path in paths:
+        if path == _CLI + "fuzz_native.ves":
+            continue
         if any([path.startswith(prefix) for prefix in _C_ABI_ROOTS]) or path in _REFERENCE_BINDINGS or path in [
             "packages/vesper-native-lib/src/jit.ves",
             # The reference-only numeric_request hook passes loaned words.
@@ -470,7 +496,7 @@ def _stage(ctx, root, out):
             continue
         # The shipping harness reconstructs its input tree from column two.
         # Preserve the candidate module path through that second copy.
-        staged = path.replace("/sh7/", "/src/") if path in _VERIFIER_SOURCES else path
+        staged = path.replace("/sh7/", "/src/") if path in _STAGED_MODULES else path
         dest = out + "/" + staged
         sources.append(dest + "\t" + staged)
         ctx.std.fs.create_dir_all(dest.rpartition("/")[0])
@@ -543,9 +569,9 @@ def _self_host(ctx, root, out, runtime):
 def _build(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     mode = ctx.args.tool_args
-    out = root + "/" + (_OUT + "-check" if mode == ["stage-check"] else _OUT)
-    if mode not in [[], ["stage"], ["stage-check"], ["self"], ["port"], ["exe"], ["cli"], ["native"]]:
-        ctx.std.process.exit(2, "usage: aspect bootstrap sh7 -- [stage|stage-check|self|port|exe|cli|native]")
+    out = root + "/" + (_OUT + "-check" if mode in [["stage-check"], ["coverage"]] else _OUT)
+    if mode not in [[], ["stage"], ["stage-check"], ["coverage"], ["self"], ["port"], ["exe"], ["cli"], ["native"]]:
+        ctx.std.process.exit(2, "usage: aspect bootstrap sh7 -- [stage|stage-check|coverage|self|port|exe|cli|native]")
     for required in ["packages/vesper-cranelift-native/src/api.ves", _CLI + "jit.ves", ".aspect/wasm-wide-views.axl"]:
         if not ctx.std.fs.exists(root + "/" + required):
             ctx.std.process.exit(1, "SH7 needs the provider, checked evaluator and memory64 views. Missing " + required)
@@ -568,6 +594,15 @@ def _build(ctx: TaskContext) -> int:
             return 0
     else:
         compiler = _compile(ctx, root, out, runtime, SEED, "vesper-stage2", "stage2-a.wasm", _WIDE_HEAP)
+    if mode == ["coverage"]:
+        fixture = root + "/tests/sh7-coverage/"
+        ctx.std.fs.create_dir_all(out + "/case/src")
+        for path in ["case/Loom.toml", "case/src/lib.ves"]:
+            ctx.std.fs.copy(fixture + path, out + "/" + path)
+        ctx.std.fs.copy(fixture + "probe.ves", out + "/packages/vesper-exe-builder/src/lib.ves")
+        probe = _compile(ctx, root, out, runtime, compiler, "vesper-exe-builder", "coverage.wasm", _WIDE_HEAP)
+        check(ctx, runtime, ["run", "--dir", out + "::.", probe], root)
+        return 0
     for name, heap in [("port", _PORT_HEAP), ("exe", _WIDE_HEAP), ("cli", _WIDE_HEAP)]:
         if mode and mode != [name]:
             continue

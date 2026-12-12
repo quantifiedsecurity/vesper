@@ -1,0 +1,384 @@
+// Build the same entry graph as NativeCoverage::compile. Only names
+// resolved against the checked module enter the generated source.
+use @vesper/ast::{
+    Ast, EffectNode, EffectsNode, FnNode, ParamNode, TYPE_NAMED, TYPE_TUPLE, list_at, list_len,
+    none, type_at, type_name
+};
+use @vesper/backend-checks::coverage::{MAX_ARGS};
+use @vesper/check-collect::{Collected, SRC_MODULE, entry_at, name_text};
+use @vesper-std/intern::{symbol_from_id};
+use @vesper/check-data::util::{push_decimal};
+use @vesper/native-lib::coverage::{ARG_PREFIX, CASE_ENTRY, RESULT_SINK};
+use @vesper-std/arena::{idx_from_raw};
+
+const PASS_IN: u8 = 0;
+const RESERVED: Str = "__vesper_fuzz_";
+const FAIL: Str = "Fail";
+const BOOL: Str = "bool";
+const SIGNED: Str = "i64";
+const CARRIER_U64: Str = "u64";
+const CARRIER_U32: Str = "u32";
+const BYTE: Str = "u8";
+const NATIVE: Str = "--native-coverage: ";
+const INVALID: Str = "incomplete coverage target";
+
+// Batch has more result types than coverage. Normalize those to a word
+// at the sink while keeping their original display and protocol semantics.
+pub enum BatchFormat: _ {
+    Direct = 0,
+    NarrowSigned = 1,
+    NarrowUnsigned = 2,
+    Float32 = 3,
+    Float64 = 4,
+}
+
+const I8_NAME: Str = "i8";
+const I16_NAME: Str = "i16";
+const I32_NAME: Str = "i32";
+const U16_NAME: Str = "u16";
+const F32_NAME: Str = "f32";
+const F64_NAME: Str = "f64";
+const UNIT_NAME: Str = "Unit";
+
+pub struct Wrapper {
+    format: u8,
+    source: ChunkSeq[u8],
+    params: ChunkSeq[u32],
+    result: u32,
+    // Failure status k selects fail_at[k-1]..fail_at[k].
+    failures: ChunkSeq[u8],
+    fail_at: ChunkSeq[u64]
+}
+
+fn append(inout bytes: ChunkSeq[u8], in text: Str) {
+    bytes.extend(in text.as_bytes());
+}
+
+fn spells(in a: Ast, sym: u32, in text: Str) -> bool {
+    match a.names.lookup(in text) {
+        Option::Some(name) => name.id() == sym,
+        Option::None => false,
+    }
+}
+
+fn scalar(in a: Ast, sym: u32) -> bool {
+    spells(in a, sym, in SIGNED)
+        || spells(in a, sym, in CARRIER_U64)
+        || spells(in a, sym, in CARRIER_U32)
+        || spells(in a, sym, in BYTE)
+        || spells(in a, sym, in BOOL)
+}
+
+fn reserved(in name: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if name.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if name.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn message(in text: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    append(inout bytes, in text);
+    bytes
+}
+
+fn problem(in name: Str, in suffix: Str, native: bool) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if native {
+        append(inout bytes, in NATIVE);
+    }
+    append(inout bytes, in "'");
+    append(inout bytes, in name);
+    append(inout bytes, in "'");
+    append(inout bytes, in suffix);
+    bytes
+}
+
+fn symbol(inout bytes: ChunkSeq[u8], in a: Ast, id: u32) {
+    let text = name_text(in a, id);
+    append(inout bytes, in text.as_str());
+}
+
+fn effect_type(inout bytes: ChunkSeq[u8], in a: Ast, id: u32) -> bool {
+    let ty = type_at(in a, id);
+    let tuple = ty.kind == TYPE_TUPLE;
+    let args = if tuple { ty.a } else { ty.b };
+    if !tuple {
+        if ty.kind != TYPE_NAMED {
+            return false;
+        }
+        symbol(inout bytes, in a, ty.a);
+        if list_len(in a, args) == 0 {
+            return true;
+        }
+    }
+    append(inout bytes, if tuple { "(" } else { "[" });
+    for i in 0..list_len(in a, args) {
+        if i != 0 {
+            append(inout bytes, in ", ");
+        }
+        if !effect_type(inout bytes, in a, list_at(in a, args, i)) {
+            return false;
+        }
+    }
+    append(inout bytes, if tuple { ")" } else { "]" });
+    true
+}
+
+fn argument(inout bytes: ChunkSeq[u8], index: u64) {
+    append(inout bytes, in ARG_PREFIX);
+    push_decimal(inout bytes, index);
+    append(inout bytes, in "()");
+}
+
+fn generate(inout w: Wrapper, in a: Ast, in name: Str) {
+    append(inout w.source, in "\n");
+    for i in 0..w.params.len() {
+        let ty = w.params.try_get(i).unwrap_or(none());
+        append(inout w.source, in "\nfn ");
+        argument(inout w.source, i);
+        append(inout w.source, in " -> ");
+        symbol(inout w.source, in a, ty);
+        append(inout w.source, in " {\n    ");
+        if spells(in a, ty, in BOOL) {
+            append(inout w.source, in "false");
+        } else {
+            append(inout w.source, in "0");
+        }
+        append(inout w.source, in "\n}\n");
+    }
+    if w.result != none() {
+        append(inout w.source, in "\nfn ");
+        append(inout w.source, in RESULT_SINK);
+        append(inout w.source, in "(value: ");
+        if w.format == BatchFormat::Direct {
+            symbol(inout w.source, in a, w.result);
+        } else {
+            append(inout w.source, in CARRIER_U64);
+        }
+        append(inout w.source, in ") -> i64 {\n    0\n}\n");
+    }
+    append(inout w.source, in "\nfn ");
+    append(inout w.source, in CASE_ENTRY);
+    append(inout w.source, in "() -> i64 ");
+    // The first effect in declaration order is handled nearest the call.
+    let count = wrapping_sub(w.fail_at.len(), 1);
+    for i in 0..count {
+        let end = wrapping_sub(count, i);
+        let lo = w.fail_at.try_get(wrapping_sub(end, 1)).unwrap_or(0);
+        let hi = w.fail_at.try_get(end).unwrap_or(0);
+        append(inout w.source, in "{\n    handle ");
+        w.source.extend(in w.failures[lo..hi]);
+        append(inout w.source, in " in ");
+    }
+    append(inout w.source, in "{\n    let _result = ");
+    if w.result != none() {
+        append(inout w.source, in RESULT_SINK);
+        append(inout w.source, in "(");
+    }
+    if w.format == BatchFormat::Float32 {
+        append(inout w.source, in "widen_u64(to_bits_f32(");
+    } else if w.format == BatchFormat::Float64 {
+        append(inout w.source, in "to_bits_f64(");
+    } else if w.format == BatchFormat::NarrowSigned {
+        append(inout w.source, in "wrapping_u64(widen_i64(");
+    } else if w.format == BatchFormat::NarrowUnsigned {
+        append(inout w.source, in "widen_u64(");
+    }
+    append(inout w.source, in name);
+    append(inout w.source, in "(");
+    for i in 0..w.params.len() {
+        if i != 0 {
+            append(inout w.source, in ", ");
+        }
+        argument(inout w.source, i);
+    }
+    if w.format == BatchFormat::Float32 || w.format == BatchFormat::NarrowSigned {
+        append(inout w.source, in "))");
+    } else if w.format != BatchFormat::Direct {
+        append(inout w.source, in ")");
+    }
+    if w.result != none() {
+        append(inout w.source, in ")");
+    }
+    append(inout w.source, in ");\n    0\n}");
+    for i in 0..count {
+        append(
+            inout w.source,
+            in " with {\n        return value => value,\n        raise(error, resume) => "
+        );
+        push_decimal(inout w.source, wrapping_add(i, 1));
+        append(inout w.source, in ",\n    }\n}");
+    }
+    append(inout w.source, in "\n");
+}
+
+pub fn wrap(in world: Collected, in source: Str, in name: Str) -> Result[Wrapper, ChunkSeq[u8]] {
+    wrap_target(in world, in source, in name, false)
+}
+
+pub fn wrap_target(
+    in world: Collected,
+    in source: Str,
+    in name: Str,
+    batch: bool
+) -> Result[Wrapper, ChunkSeq[u8]] {
+    let key = match world.c.functions.keys.lookup(in name) {
+        Option::Some(key) => key,
+        Option::None =>
+            return Result::Err(problem(in name, in " is not a function of the module", false)),
+    };
+    let entry = entry_at(in world.c.functions, key.id());
+    if entry.src != SRC_MODULE {
+        return Result::Err(problem(in name, in " is not a function of the module", false));
+    }
+    let f = match world.s.module.fns.get(idx_from_raw[FnNode](entry.node)) {
+        Option::Some(f) => f,
+        Option::None => return Result::Err(message(in INVALID)),
+    };
+    for i in 0..world.c.functions.keys.len() {
+        let mut key_name = String::new();
+        let _ = world
+            .c
+            .functions
+            .keys
+            .resolve_into(symbol_from_id(wrapping_u32(i)), inout key_name);
+        if !reserved(in key_name.as_bytes(), in RESERVED.as_bytes()) {
+            continue;
+        }
+        let mut err = message(in "names starting with '");
+        append(inout err, in RESERVED);
+        append(inout err, in "' are reserved for native coverage");
+        return Result::Err(err);
+    }
+    generate_wrapper(in world.s.module, in source, in name, f, batch)
+}
+
+fn generate_wrapper(
+    in a: Ast,
+    in source: Str,
+    in name: Str,
+    f: FnNode,
+    batch: bool
+) -> Result[Wrapper, ChunkSeq[u8]] {
+    if list_len(in a, f.generics) != 0 {
+        return Result::Err(problem(in name, in " is generic", false));
+    }
+    if f.body == none() {
+        return Result::Err(problem(in name, in " has no body", false));
+    }
+    if list_len(in a, f.params) > MAX_ARGS {
+        let mut err = problem(in name, in " has more than ", false);
+        push_decimal(inout err, MAX_ARGS);
+        append(inout err, in " parameters");
+        return Result::Err(err);
+    }
+    let mut params = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, f.params) {
+        let param = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
+            Option::Some(param) => param,
+            Option::None => return Result::Err(message(in INVALID)),
+        };
+        let ty = type_name(in a, param.ty);
+        if param.pass != PASS_IN || !scalar(in a, ty) {
+            let mut err = problem(in name, in " parameter '", false);
+            symbol(inout err, in a, param.name);
+            if param.pass != PASS_IN {
+                append(inout err, in "' is not passed by value");
+            } else {
+                append(inout err, in "' has type ");
+                if ty != none() {
+                    symbol(inout err, in a, ty);
+                }
+                append(inout err, in "; supported: i64, u64, u32, u8, bool");
+            }
+            return Result::Err(err);
+        }
+        params.push(ty);
+    }
+    let row = match a.effects.get(idx_from_raw[EffectsNode](f.effects)) {
+        Option::Some(row) => row,
+        Option::None => return Result::Err(message(in INVALID)),
+    };
+    if row.tail != none() {
+        return Result::Err(problem(
+            in name,
+            in " has an open effect row; only Fail[..] effects are handled natively",
+            true
+        ));
+    }
+    let mut failures = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(0);
+    for i in 0..list_len(in a, row.instances) {
+        let id = list_at(in a, row.instances, i);
+        let effect = match a.effect_nodes.get(idx_from_raw[EffectNode](id)) {
+            Option::Some(effect) => effect,
+            Option::None => return Result::Err(message(in INVALID)),
+        };
+        let start = failures.len();
+        symbol(inout failures, in a, effect.name);
+        let n = list_len(in a, effect.args);
+        if n != 0 {
+            append(inout failures, in "[");
+            for j in 0..n {
+                if j != 0 {
+                    append(inout failures, in ", ");
+                }
+                if !effect_type(inout failures, in a, list_at(in a, effect.args, j)) {
+                    return Result::Err(message(in INVALID));
+                }
+            }
+            append(inout failures, in "]");
+        }
+        if !spells(in a, effect.name, in FAIL) || effect.label != none() || n != 1 {
+            let mut err = problem(in name, in " declares ", true);
+            err.extend(in failures[start..failures.len()]);
+            append(inout err, in "; only unlabeled Fail[..] effects are handled natively");
+            return Result::Err(err);
+        }
+        offsets.push(failures.len());
+    }
+    let result = type_name(in a, f.result);
+    let mut format = BatchFormat::Direct;
+    if batch && !scalar(in a, result) && f.result != none() {
+        let t = type_at(in a, f.result);
+        let unit = spells(in a, result, in UNIT_NAME)
+            || (t.kind == TYPE_TUPLE && list_len(in a, t.a) == 0);
+        if spells(in a, result, in I8_NAME)
+            || spells(in a, result, in I16_NAME)
+            || spells(in a, result, in I32_NAME)
+        {
+            format = BatchFormat::NarrowSigned;
+        } else if spells(in a, result, in U16_NAME) {
+            format = BatchFormat::NarrowUnsigned;
+        } else if spells(in a, result, in F32_NAME) {
+            format = BatchFormat::Float32;
+        } else if spells(in a, result, in F64_NAME) {
+            format = BatchFormat::Float64;
+        } else if !unit {
+            let mut err = message(in "native batch unsupported scalar type ");
+            let _ = effect_type(inout err, in a, f.result);
+            return Result::Err(err);
+        }
+    }
+    let mut w = Wrapper {
+        format: format,
+        source: message(in source),
+        params: params,
+        result: if format != BatchFormat::Direct || scalar(in a, result) {
+            result
+        } else {
+            none()
+        },
+        failures: failures,
+        fail_at: offsets
+    };
+    generate(inout w, in a, in name);
+    Result::Ok(w)
+}

@@ -1,0 +1,204 @@
+// Batch images deliberately have no fuel probes. Qualify only the
+// reachable Place IR before handing it to SH7. Coverage may include
+// loops and recursion because it charges for every block entry.
+use @vesper/check-lower-input::{lowered_run_source};
+use @vesper/place-ir::{Program, FnRow};
+use @vesper/place-ir::codes::{Op, Tag};
+
+// BatchLimits::default, including the synthesized zero-argument entry.
+const MAX_FUNCTIONS: u64 = 256;
+const MAX_INSTRUCTIONS: u64 = 50000;
+const MAX_BLOCKS: u64 = 4096;
+const MAX_DEPTH: u64 = 32;
+const MAX_WORK: u64 = 100000;
+const LOWER_ERROR: Str = "cannot lower native batch target";
+const VOLUME_ERROR: Str = "native batch IR volume limit";
+const COST_ERROR: Str = "native batch expanded-work/call-depth limit";
+const AGGREGATE_ERROR: Str = "native batch unsupported aggregate/indirect/handler operation";
+
+// Block operands are local to the function. Retire leaves in rounds
+// using the tags on terminator operands, including every match arm.
+fn acyclic(in p: Program, f: FnRow) -> bool {
+    let mut done = ChunkSeq::new[bool]();
+    done.resize(f.bc, false);
+    let mut remaining = f.bc;
+    loop {
+        if remaining == 0 {
+            return true;
+        }
+        let before = remaining;
+        for step in 0..f.bc {
+            let k = wrapping_sub(wrapping_sub(f.bc, step), 1);
+            if done.try_get(k).unwrap_or(false) {
+                continue;
+            }
+            let block = p.block(wrapping_add(f.b0, k));
+            let mut ready = true;
+            for i in block.ta..wrapping_add(block.ta, block.tn) {
+                if p.tag(i) == Tag::Block && !done.try_get(p.op(i)).unwrap_or(false) {
+                    ready = false;
+                    break;
+                }
+            }
+            if ready {
+                let _ = done.try_set(k, true);
+                remaining = wrapping_sub(remaining, 1);
+            }
+        }
+        if remaining == before {
+            return false;
+        }
+    }
+}
+
+fn function_index(in p: Program, name: u32) -> u64 {
+    for i in 0..p.fn_count() {
+        if p.function(i).name == name {
+            return i;
+        }
+    }
+    p.fn_count()
+}
+
+copy struct Cost {
+    work: u64,
+    depth: u64
+}
+
+fn budget(in calls: Slice[u64], in starts: Slice[u64], in own: Slice[u64]) -> Str {
+    let mut costs = ChunkSeq::new[Cost]();
+    costs.resize(own.len(), Cost { work: 0, depth: 0 });
+    let mut remaining = own.len();
+    loop {
+        if remaining == 0 {
+            break;
+        }
+        let before = remaining;
+        for step in 0..own.len() {
+            let i = wrapping_sub(wrapping_sub(own.len(), step), 1);
+            let empty = Cost { work: 0, depth: 0 };
+            if costs.try_get(i).unwrap_or(empty).depth != 0 {
+                continue;
+            }
+            let mut work = own.try_get(i).unwrap_or(0);
+            let mut depth = 1u64;
+            let start = starts.try_get(i).unwrap_or(0);
+            let end = starts.try_get(wrapping_add(i, 1)).unwrap_or(0);
+            for j in start..end {
+                let child = costs.try_get(calls.try_get(j).unwrap_or(own.len())).unwrap_or(empty);
+                if child.depth == 0 {
+                    depth = 0;
+                    break;
+                }
+                work = wrapping_add(work, child.work);
+                if depth <= child.depth {
+                    depth = wrapping_add(child.depth, 1);
+                }
+            }
+            if depth == 0 {
+                continue;
+            }
+            // Leave one level for __vesper_fuzz_case.
+            if depth >= MAX_DEPTH || work > MAX_WORK {
+                return COST_ERROR;
+            }
+            let _ = costs.try_set(i, Cost { work: work, depth: depth });
+            remaining = wrapping_sub(remaining, 1);
+        }
+        if remaining == before {
+            return "native batch recursion/cyclic call graph unsupported";
+        }
+    }
+    ""
+}
+
+fn validate(in p: Program, entry: u32) -> Str {
+    let root = function_index(in p, entry);
+    if root == p.fn_count() {
+        return LOWER_ERROR;
+    }
+    let mut queue = ChunkSeq::new[u64]();
+    queue.push(root);
+    let mut calls = ChunkSeq::new[u64]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut own = ChunkSeq::new[u64]();
+    let mut blocks = 0u64;
+    let mut insts = 0u64;
+    let mut at = 0u64;
+    starts.push(0);
+    loop {
+        if at == queue.len() {
+            break;
+        }
+        let f = p.function(queue.try_get(at).unwrap_or(root));
+        blocks = wrapping_add(blocks, f.bc);
+        let mut work = f.bc;
+        for j in f.b0..wrapping_add(f.b0, f.bc) {
+            let block = p.block(j);
+            work = wrapping_add(work, block.ic);
+            insts = wrapping_add(insts, block.ic);
+            if blocks > MAX_BLOCKS || insts > MAX_INSTRUCTIONS {
+                return VOLUME_ERROR;
+            }
+            for k in block.i0..wrapping_add(block.i0, block.ic) {
+                let inst = p.inst(k);
+                if inst.op == Op::Call {
+                    let callee = function_index(in p, wrapping_u32(p.op(inst.a)));
+                    if callee == p.fn_count() {
+                        return LOWER_ERROR;
+                    }
+                    let mut slot = 0u64;
+                    loop {
+                        if slot == queue.len() {
+                            if wrapping_add(queue.len(), 1) >= MAX_FUNCTIONS {
+                                return "native batch reachable function limit";
+                            }
+                            queue.push(callee);
+                            break;
+                        }
+                        if queue.try_get(slot) == Option::Some(callee) {
+                            break;
+                        }
+                        slot = wrapping_add(slot, 1);
+                    }
+                    calls.push(slot);
+                } else if inst.fallible != 0 {
+                    return "native batch fallible primitive unsupported";
+                } else if inst.op == Op::Loop {
+                    return "native batch cyclic CFG unsupported";
+                } else if inst.op == Op::Indirect
+                    || inst.op == Op::Closure
+                    || inst.op == Op::Handle
+                    || inst.op == Op::Data
+                    || inst.op == Op::Project
+                    || inst.op == Op::Index
+                    || inst.op == Op::Try
+                    || inst.op == Op::Vector
+                    || inst.op == Op::Tiled
+                    || inst.op == Op::Seq
+                    || inst.op == Op::Fip
+                {
+                    return AGGREGATE_ERROR;
+                }
+            }
+        }
+        if !acyclic(in p, f) {
+            return "native batch cyclic CFG unsupported";
+        }
+        own.push(work);
+        starts.push(calls.len());
+        at = wrapping_add(at, 1);
+    }
+    budget(in calls.as_slice(), in starts.as_slice(), in own.as_slice())
+}
+
+pub fn batch_error(in source: Str, in name: Str) -> Str {
+    let mut code = 0u64;
+    let mut atomic = false;
+    let lowered = match lowered_run_source(in source, inout atomic, inout code) {
+        Option::Some(l) => l,
+        Option::None => return LOWER_ERROR,
+    };
+    let entry = lowered.ctx.names.lookup(in name.as_bytes());
+    validate(in lowered.program, entry)
+}
