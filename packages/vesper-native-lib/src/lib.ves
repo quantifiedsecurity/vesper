@@ -50,9 +50,9 @@ use @vesper/cranelift::{
     builder_into_address, arch_aarch64, arch_x86_64, block_param, builder_finalize, builder_free,
     builder_new, create_block, declare_var, def_var, define_with_cold_helpers, function_words,
     invalid, isa_triple_arch, module_error_text, module_finish, module_free, module_keep_clif,
-    module_new, new_error_text, object_bytes, object_publish, outline_cold, seal_all_blocks,
-    switch_to_block, ty_i64, value_type, words_shapes, words_simd, create_stack_slot,
-    ins_stack_addr, module_pointer_type, ins_load
+    module_new, module_new_error, new_error_text, object_bytes, object_publish, outline_cold,
+    seal_all_blocks, set_srcloc, switch_to_block, ty_i64, value_type, words_shapes, words_simd,
+    create_stack_slot, ins_stack_addr, module_pointer_type, ins_load
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
 use @vesper/codegen-seq-emit::{runtime_args};
@@ -61,6 +61,7 @@ use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, ru
 use @vesper/native-vectorize::{vectorize_script};
 use @vesper/native-cold-outline::{outline_script};
 use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY};
+use @vesper/codegen-scalar::box_drops::{has_box_schedule};
 use @vesper/codegen-scalar::{codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-calls::data::{calls_input_round_trip};
@@ -412,6 +413,12 @@ fn define_one(
             args.push(widen_u64(var.id));
             pointers.push(NO_VALUE);
         }
+    }
+    // The reference sets the declaration location after binding the
+    // parameters, before allocating homes or zeroing body locals.
+    let entry_location = at64(in d.entry_locations, index);
+    if locations != 0 && entry_location != NO_VALUE {
+        set_srcloc(inout b, wrapping_u32(entry_location));
     }
     args.push(nc);
     for j in 0..call_count(nc) {
@@ -1207,7 +1214,11 @@ fn plans_of(
                 Option::Some(v) => v,
                 Option::None => NO_PLAN,
             };
-            plain = if graph_plain(in p, j) { SET } else { 0 };
+            plain = if graph_plain(in p, j) || (plan != NO_PLAN && has_box_schedule(in p, j)) {
+                SET
+            } else {
+                0
+            };
             home = at64(in homes_by_row, j);
             // The slice parameters the optimize path reads once at
             // entry (`entry_views`); any other header hoist leaves the
@@ -2176,7 +2187,7 @@ fn object_of_measured(
     let mut m = match module_new(in triple.as_slice(), in flags.as_slice(), in name.as_slice()) {
         Option::Some(m) => m,
         Option::None => {
-            let message = new_error_text();
+            let message = module_new_error(in triple.as_slice());
             return failure(sink message);
         }
     };

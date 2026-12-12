@@ -630,14 +630,10 @@ fn move_front_to_perm(
     (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
 }
 
-// The front end's permanent region (`stage2_lower_entry`,
-// `stage2_lower_dir_with`).
-const FRONT_PERM_BYTES: u64 = 268435456;
+// The SH7 CLI retained 266 MiB in Stage 2. Reserve 320 MiB for the
+// permanent front tables in both the Wasm and native lowering paths.
+const FRONT_PERM_BYTES: u64 = 335544320;
 
-// `move_front_to_perm` for `stage2_lower_dir_with`, with the `dyn` tables
-// too: the tables are copied into the region `front_perm..m_front`, and
-// the heap after `m_front` is freed. When they do not fit, or without
-// Stage 2's heap, nothing moves.
 fn move_lowered_front(
     sink ir_ast0: IrAst,
     sink names0: Names,
@@ -648,32 +644,29 @@ fn move_lowered_front(
     front_perm: u64,
     m_front: u64
 ) -> (IrAst, Names, Types, World, PolicyInputs, DynOut) {
-    if m_front == 0 {
-        return (ir_ast0, names0, types0, world0, sugar0, dyn0);
+    let (ir, names, types, world, sugar, objects, used, moved) = move_front_to_perm(
+        sink ir_ast0,
+        sink names0,
+        sink types0,
+        sink world0,
+        sink sugar0,
+        sink dyn0,
+        front_perm,
+        m_front
+    );
+    // The compacted tables may extend into the assembly scratch above
+    // `m_front`. Free only the heap past their end.
+    if moved {
+        let live_end = wrapping_add(front_perm, used);
+        stage2_heap_reset(
+            if live_end > m_front {
+                live_end
+            } else {
+                m_front
+            }
+        );
     }
-    // Copied to the top of the heap first, which measures them, so that
-    // a copy that would not fit the region never writes past it.
-    let top = stage2_heap_mark();
-    let ir_t = ir_ast0.deep_clone_in_heap();
-    let names_t = names0.deep_clone_in_heap();
-    let types_t = types0.deep_clone_in_heap();
-    let world_t = world0.deep_clone_in_heap();
-    let sugar_t = copy_inputs(in sugar0);
-    let dyn_t = copy_dyn_out(in dyn0);
-    let need = wrapping_sub(stage2_heap_mark(), top);
-    if need >= FRONT_PERM_BYTES {
-        return (ir_t, names_t, types_t, world_t, sugar_t, dyn_t);
-    }
-    let s_front = stage2_heap_swap(front_perm);
-    let ir_c = ir_t.deep_clone_in_heap();
-    let names_c = names_t.deep_clone_in_heap();
-    let types_c = types_t.deep_clone_in_heap();
-    let world_c = world_t.deep_clone_in_heap();
-    let sugar_c = copy_inputs(in sugar_t);
-    let dyn_c = copy_dyn_out(in dyn_t);
-    let _ = stage2_heap_swap(s_front);
-    stage2_heap_reset(m_front);
-    (ir_c, names_c, types_c, world_c, sugar_c, dyn_c)
+    (ir, names, types, world, sugar, objects)
 }
 
 // A package lowered to @vesper/place-ir by Stage 2's front end, for the

@@ -12,16 +12,17 @@
 // (@vesper/codegen-calls `put_calls`'s layout).
 //
 // Stage 2's checker records no `dyn` tables, trace effects or fip caller
-// slots, and its function rows carry no spans or fip flags, so those
+// slots, and its function rows carry no fip flags, so those
 // sections are empty; a package that needs them is declined
 // (`DECLINE_FEATURES`).
 use @vesper/check-data::input::{put_world};
 use @vesper/check-data::types::{TyMode};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, u32_at, u64_at};
-use @vesper/check-data::world::{Bounds, SpanRow, mode_of, set_by_symbol};
+use @vesper/check-data::world::{Bounds, SpanRow, find_span, mode_of, set_by_symbol, span_row};
 use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types};
 use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
+use @vesper/stage2::typecheck::{sort_spans};
 use @vesper/stage2::{
     Lowered, called_libraries, foreign_gate_plan, foreign_target_refusal, profile_heap,
     put_foreign_facts, put_handler_facts, stage2_lower_dir_for_evaluation, stage2_lower_dir_tensor
@@ -40,10 +41,11 @@ const WORLD_ELEMENT_VIEWS: u64 = 4;
 // With `WORLD_ELEMENT_VIEWS`, the views' spans follow the flags word
 // (@vesper/codegen-calls data.ves `WORLD_VIEW_SPANS`).
 const WORLD_VIEW_SPANS: u64 = 8;
-// One element view span record (@vesper/codegen-calls `VIEW_SPAN_WORDS`):
-// its start, then its end at `VIEW_SPAN_END`.
+// The calls wire stores start and end for each element view.
 const VIEW_SPAN_WORDS: u64 = 2;
-const VIEW_SPAN_END: u64 = 1;
+// While indexing candidate spans, the row payload records the access mode.
+const SHARED_VIEW: u32 = 0;
+const MUTABLE_VIEW: u32 = 1;
 
 // The IR AST's expression kinds (@vesper/place-ir-lower ast.ves `X_*`).
 const X_FOREIGN: u8 = 0;
@@ -918,10 +920,21 @@ fn put_section(
             Option::None => return false,
         };
         o.push(widen_u64(f.name));
-        // not fip; no span
+        // No fip flag. Preserve executable entry locations in the existing
+        // span fields. Library instance discovery also uses these fields
+        // for nested destructor selection, so retain its wire contract.
         o.push(0);
-        o.push(0);
-        o.push(0);
+        if !library && fi < lw.low.ast.fn_spans.len() {
+            let span = match lw.low.ast.fn_spans.try_get(fi) {
+                Option::Some(span) => span,
+                Option::None => return false,
+            };
+            o.push(span.start);
+            o.push(span.end);
+        } else {
+            o.push(0);
+            o.push(0);
+        }
         o.push(f.generic_count);
         for gi in 0..f.generic_count {
             match lw.low.ast.gens.try_get(wrapping_add(f.generic_start, gi)) {
@@ -1129,10 +1142,10 @@ const BOUND_WORDS: u64 = 2;
 // graph it is read in (`T: mod copy` is a copy element, not a view).
 pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    // the scrutinee spans, and whether each is `try_get_mut`
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut muts: ChunkSeq[bool] = ChunkSeq::new[bool]();
+    // Index scrutinees once. Scanning them for each instruction and copying
+    // the sorted output after each insertion exhausted the Stage 2 heap
+    // while parking the CLI graph.
+    let mut candidates = ChunkSeq::new[SpanRow]();
     let ex_len = lw.low.ast.exs.len();
     for ii in 0..ex_len {
         let e = lw.low.ast.ex(ii);
@@ -1142,9 +1155,7 @@ pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
             // binding of any other iterable (Rust's `Plan::Seq`). Its
             // mode is checked below, and only a try_get has the span.
             let iter = lw.low.ast.ex(e.b);
-            starts.push(iter.s0);
-            ends.push(iter.s0);
-            muts.push(false);
+            candidates.push(SpanRow { start: iter.s0, end: iter.s0, ty: SHARED_VIEW });
         }
         if e.kind != X_MATCH || e.a >= ex_len {
             continue;
@@ -1159,14 +1170,19 @@ pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
         }
         let is_mut = lw.low.ctx.names.spells(n32(ce.b), in "try_get_mut".as_bytes());
         if is_mut || lw.low.ctx.names.spells(n32(ce.b), in "try_get".as_bytes()) {
-            starts.push(sc.s0);
-            ends.push(sc.s1);
-            muts.push(is_mut);
+            candidates.push(SpanRow {
+                start: sc.s0,
+                end: sc.s1,
+                ty: if is_mut { MUTABLE_VIEW } else { SHARED_VIEW }
+            });
         }
     }
-    if starts.len() == 0 {
+    if candidates.len() == 0 {
         return r#out;
     }
+    sort_spans(inout candidates);
+    let mut selected = ChunkSeq::new[bool]();
+    selected.resize(candidates.len(), false);
     for fi in 0..lw.low.program.fn_count() {
         let f = lw.low.program.function(fi);
         let bounds = function_bounds(in lw.low.program, f.ha);
@@ -1183,11 +1199,16 @@ pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
                 {
                     continue;
                 }
-                for vi in 0..starts.len() {
-                    if u64_at(in starts, vi) != inst.s0 || u64_at(in ends, vi) != inst.s1 {
-                        continue;
+                // find_span returns the first equal row. Repeated lowered
+                // calls can share a span. Retain the union of their modes
+                // and emit that key only once.
+                let first = find_span(in candidates, inst.s0, inst.s1);
+                for vi in first..candidates.len() {
+                    let candidate = span_row(in candidates, vi);
+                    if candidate.start != inst.s0 || candidate.end != inst.s1 {
+                        break;
                     }
-                    let mut view = muts.try_get(vi).unwrap_or(true);
+                    let mut view = candidate.ty == MUTABLE_VIEW;
                     if !view {
                         let result = lw.low.ctx.types.node(inst.ty);
                         let option = lw.low.ctx.names.spells(result.name, in "Option".as_bytes());
@@ -1206,10 +1227,17 @@ pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
                         }
                     }
                     if view {
-                        insert_span(inout r#out, inst.s0, inst.s1);
+                        let _ = selected.try_set(first, true);
                     }
                 }
             }
+        }
+    }
+    for i in 0..candidates.len() {
+        if selected.try_get(i).unwrap_or(false) {
+            let row = span_row(in candidates, i);
+            r#out.push(row.start);
+            r#out.push(row.end);
         }
     }
     r#out
@@ -1230,33 +1258,6 @@ fn function_bounds(in program: Program, ha: u64) -> Bounds {
         r#out.set(n32(program.op(pair)), wrapping_u8(program.op(inc(pair))));
     }
     r#out
-}
-
-// Inserts span (`start`, `end`) into the sorted pairs `spans` unless it is
-// there.
-fn insert_span(inout spans: ChunkSeq[u64], start: u64, end: u64) {
-    let n = spans.len() / VIEW_SPAN_WORDS;
-    let mut at: u64 = 0;
-    loop {
-        if at >= n {
-            break;
-        }
-        let s = u64_at(in spans, wrapping_mul(at, VIEW_SPAN_WORDS));
-        let e = u64_at(in spans, wrapping_add(wrapping_mul(at, VIEW_SPAN_WORDS), VIEW_SPAN_END));
-        if s == start && e == end {
-            return;
-        }
-        if s > start || (s == start && e > end) {
-            break;
-        }
-        at = wrapping_add(at, 1);
-    }
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    r#out.extend(in spans[0..wrapping_mul(at, VIEW_SPAN_WORDS)]);
-    r#out.push(start);
-    r#out.push(end);
-    r#out.extend(in spans[wrapping_mul(at, VIEW_SPAN_WORDS)..spans.len()]);
-    spans = r#out;
 }
 
 fn drop_callee_types(inout lw: Lowered) {

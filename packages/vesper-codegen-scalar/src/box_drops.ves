@@ -1,0 +1,311 @@
+// The non-FIP Box release schedule in the place-IR trailer. A whole
+// Box[T] whose payload contains no boxes uses the same single free as
+// emit_drop_box_inline. Field projections, recursively owning types,
+// dynamic objects and FIP recycling all need different glue.
+use @vesper/check-data::util::{add, inc, n32, u64_at};
+use @vesper/check-data::types::{default_type};
+use @vesper/codegen-aggregates::{contains_box};
+use @vesper/library-ir::drops::{AbortDrop, fail_exit_drops};
+use @vesper/place-ir::{FnRow, Program};
+use super::{Gen};
+use super::body::{Header};
+
+const SLOT_TABLES: u64 = 2;
+const TRAILER_TABLES: u64 = 5;
+const BLOCK_ENTRY: u64 = 2;
+const TEMP_WORDS: u64 = 3;
+const PLACE_WORDS: u64 = 4;
+const PLACE_PATH: u64 = 2;
+const ABSENT: u64 = 18446744073709551615;
+
+pub const INST_FREE_BOX_LOCAL: u64 = 150;
+pub const INST_FREE_BOX_VALUE: u64 = 151;
+const INST_ARM_BOX_LOCAL: u64 = 152;
+const INST_ARM_BOX_VALUE: u64 = 153;
+const INST_DISARM_BOXES: u64 = 154;
+
+pub enum Point: _ {
+    Before = 0,
+    After = 1,
+    Term = 2,
+    Abort = 3,
+}
+
+enum Source: _ {
+    Value = 0,
+    Place = 1,
+}
+
+pub copy struct Release {
+    block: u64,
+    point: u64,
+    instruction: u64,
+    kind: u64,
+    id: u64,
+    ty: u64,
+}
+
+// The graph gate checks the same structural subset the planner decodes.
+// Only a complete plan proves the named local or SSA value is a leaf box.
+pub fn has_box_schedule(in p: Program, fi: u64) -> bool {
+    let mut schedule = ChunkSeq::new[Release]();
+    releases(in p, p.function(fi), inout schedule) && schedule.len() != 0
+}
+
+fn releases(in p: Program, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool {
+    if f.tn < TRAILER_TABLES || p.op(f.ta) != 0 || p.op(inc(f.ta)) != 0 {
+        return false;
+    }
+    let end = add(f.ta, f.tn);
+    if end < f.ta || end > p.ops.len() {
+        return false;
+    }
+    let mut at = add(f.ta, SLOT_TABLES);
+    for phase in Point::Before..=Point::Term {
+        if at >= end {
+            return false;
+        }
+        let blocks = p.op(at);
+        at = inc(at);
+        for b in 0..blocks {
+            if add(at, BLOCK_ENTRY) > end {
+                return false;
+            }
+            let block = p.op(at);
+            let count = p.op(inc(at));
+            at = add(at, BLOCK_ENTRY);
+            if block >= f.bc {
+                return false;
+            }
+            let limit = p.block(add(f.b0, block)).ic;
+            for k in 0..count {
+                let mut instruction: u64 = 0;
+                if phase != Point::Term {
+                    if at >= end {
+                        return false;
+                    }
+                    instruction = p.op(at);
+                    at = inc(at);
+                    if instruction >= limit {
+                        return false;
+                    }
+                }
+                if add(at, TEMP_WORDS) > end {
+                    return false;
+                }
+                let kind = p.op(at);
+                let id = p.op(inc(at));
+                if kind == Source::Place {
+                    let path = p.op(add(at, PLACE_PATH));
+                    if path >= p.path_count() || p.path(path).n != 0 {
+                        return false;
+                    }
+                    at = add(at, PLACE_WORDS);
+                } else if kind == Source::Value {
+                    at = add(at, TEMP_WORDS);
+                } else {
+                    return false;
+                }
+                if at > end {
+                    return false;
+                }
+                schedule.push(Release {
+                    block: block,
+                    point: phase,
+                    instruction: instruction,
+                    kind: kind,
+                    id: id,
+                    ty: p.op(wrapping_sub(at, 1))
+                });
+            }
+        }
+    }
+    at == end
+}
+
+impl Gen {
+    fn has_leaf_box(inout self, in types: ChunkSeq[u64]) -> bool {
+        for ty in types.as_slice() {
+            let t = n32(ty);
+            if self.is_box(t) && !self.body_is_object(self.ctx.types.arg(t, 0)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool {
+        if f.tn != 0
+            && !self.program.trailer_plain(f)
+            && !releases(in self.program, f, inout schedule)
+        {
+            return false;
+        }
+        if self.ctx.world.box_active
+            && (h.fails.len() != 0 || self.nested_depth != 0)
+            && (schedule.len() != 0
+                || self.has_leaf_box(in h.vty)
+                || self.has_leaf_box(in h.lty)
+                || self.has_leaf_box(in h.pty))
+        {
+            let mut drops = ChunkSeq::new[AbortDrop]();
+            if !fail_exit_drops(
+                in self.program,
+                self.fi,
+                inout self.ctx.names,
+                inout self.ctx.types,
+                in self.ctx.world,
+                inout drops
+            ) {
+                return false;
+            }
+            for d in drops.as_slice() {
+                schedule.push(Release {
+                    block: d.block,
+                    point: Point::Abort,
+                    instruction: d.instruction,
+                    kind: if d.place {
+                        Source::Place
+                    } else {
+                        Source::Value
+                    },
+                    id: d.id,
+                    ty: widen_u64(d.ty),
+                });
+            }
+        }
+        for i in 0..schedule.len() {
+            let mut release = match schedule.try_get(i) {
+                Option::Some(x) => x,
+                Option::None => return false,
+            };
+            let place = release.kind == Source::Place;
+            let id = if place {
+                self.body_local(in h, release.id)
+            } else {
+                self.body_value(in h, release.id)
+            };
+            if id == ABSENT {
+                return false;
+            }
+            let ty = if place {
+                widen_u64(self.body_local_type(in h, id))
+            } else {
+                u64_at(in h.vty, id)
+            };
+            let actual = default_type(inout self.ctx.types, n32(ty));
+            let declared = default_type(inout self.ctx.types, n32(release.ty));
+            if actual != declared || !self.is_box(actual) {
+                return false;
+            }
+            let inner = default_type(inout self.ctx.types, self.ctx.types.arg(actual, 0));
+            if self.body_is_object(inner) || contains_box(inout self.ctx, inner) {
+                return false;
+            }
+            release.id = id;
+            release.kind = if release.point == Point::Abort {
+                if place {
+                    INST_ARM_BOX_LOCAL
+                } else {
+                    INST_ARM_BOX_VALUE
+                }
+            } else if place {
+                INST_FREE_BOX_LOCAL
+            } else {
+                INST_FREE_BOX_VALUE
+            };
+            schedule[? i] = release;
+        }
+        true
+    }
+}
+
+// Pop after the complete instruction, including any receiver replay or
+// nested handler body. Failure branches use the captured values instead.
+pub fn disarm_boxes(count: u64, inout words: ChunkSeq[u64]) {
+    words.push(INST_DISARM_BOXES);
+    words.push(count);
+    words.push(0);
+    words.push(ABSENT);
+    words.push(0);
+}
+
+pub fn append_releases(
+    in schedule: ChunkSeq[Release],
+    block: u64,
+    point: u64,
+    instruction: u64,
+    inout words: ChunkSeq[u64]
+) -> u64 {
+    let mut count = 0;
+    for r in schedule.as_slice() {
+        if r.block == block && r.point == point && r.instruction == instruction {
+            words.push(r.kind);
+            words.push(r.id);
+            words.push(0);
+            words.push(ABSENT);
+            words.push(0);
+            count = inc(count);
+        }
+    }
+    count
+}
+
+test {
+    use @vesper/place-ir::{BlockRow, PathRow, Term, program_new};
+
+    // A temporary dies after instruction 1 and a boxed local immediately
+    // before the terminator. The trailer never names a slot for recycling.
+    fn drop_program(path_len: u64) -> Program {
+        let mut p = program_new();
+        p.paths.push(PathRow { a: 0, n: path_len });
+        p.blocks.push(BlockRow { ha: 0, hn: 0, i0: 0, ic: 2, term: Term::Return, ta: 0, tn: 0 });
+        p.ops.resize(SLOT_TABLES, 0);
+        p.ops.push(0);
+        p.ops.push(1);
+        p.ops.push(0);
+        p.ops.push(1);
+        p.ops.push(1);
+        p.ops.push(Source::Value);
+        p.ops.push(42);
+        p.ops.push(99);
+        p.ops.push(1);
+        p.ops.push(0);
+        p.ops.push(1);
+        p.ops.push(Source::Place);
+        p.ops.push(43);
+        p.ops.push(0);
+        p.ops.push(99);
+        p.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: 1, ta: 0, tn: p.ops.len() });
+        p
+    }
+
+    fn test_box_release_points_and_ids() -> bool {
+        let p = drop_program(0);
+        let mut schedule = ChunkSeq::new[Release]();
+        if !releases(in p, p.function(0), inout schedule) || schedule.len() != 2 {
+            return false;
+        }
+        let mut words = ChunkSeq::new[u64]();
+        if append_releases(in schedule, 0, Point::Before, 1, inout words) != 0
+            || append_releases(in schedule, 0, Point::After, 1, inout words) != 1
+            || words.try_get(1) != Option::Some(42)
+        {
+            return false;
+        }
+        words.clear();
+        append_releases(in schedule, 0, Point::Term, 0, inout words) == 1
+            && words.try_get(1) == Option::Some(43)
+    }
+
+    fn test_box_schedule_rejects_projections_slots_and_truncation() -> bool {
+        let projected = drop_program(1);
+        let mut slotted = drop_program(0);
+        slotted.ops[? 0] = 1;
+        let mut truncated = drop_program(0);
+        let _ = truncated.ops.pop();
+        !has_box_schedule(in projected, 0)
+            && !has_box_schedule(in slotted, 0)
+            && !has_box_schedule(in truncated, 0)
+    }
+}

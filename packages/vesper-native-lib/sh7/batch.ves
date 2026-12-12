@@ -1,0 +1,172 @@
+// SH7 owns each builder's function tables in the guest heap. Move the
+// builders in definition order without passing host addresses to workers.
+// Bound the number of simultaneously live SSA function tables before
+// moving the module out of this batch's Stage 2 scratch space.
+const OWNED_GROUP: u64 = 16;
+
+// Only flat edit words escape a pass. The finalized builder and the input
+// snapshot precede the checkpoint, and neither is mutated by the analysis.
+// Keep both copies disjoint even if the answer is larger than the scratch.
+fn keep_pass_edits(sink edits: ChunkSeq[u64], from: u64) -> ChunkSeq[u64] {
+    if from == NO_HEAP_MARK {
+        return edits;
+    }
+    let top = stage2_heap_mark();
+    let high = dup_words(in edits);
+    let size = wrapping_sub(stage2_heap_mark(), top);
+    if top < from || size > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    dup_words(in high)
+}
+
+// The declaration pass reads the entire program. Its replayable rows
+// and the module's own symbol/signature tables must move together before
+// releasing that read. NO_HEAP_MARK requests a deep copy without a reset.
+fn keep_declarations(in m: Module, in d: Declared, from: u64) -> (Module, Declared) {
+    let top = stage2_heap_mark();
+    let high = compact_module(in m, NO_HEAP_MARK);
+    let rows = copy_declared(in d);
+    let size = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || size > wrapping_sub(top, from) {
+        return (high, rows);
+    }
+    stage2_heap_reset(from);
+    (compact_module(in high, NO_HEAP_MARK), copy_declared(in rows))
+}
+
+fn kept_bytes(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut retained = ChunkSeq::with_capacity[u8](bytes.len());
+    retained.extend(in bytes.as_slice());
+    retained
+}
+
+fn kept_stats(in stats: BuildStats) -> BuildStats {
+    BuildStats {
+        verdict: kept_bytes(in stats.verdict),
+        reporting: stats.reporting,
+        emitted_functions: stats.emitted_functions,
+        optimized_functions: stats.optimized_functions,
+        vectorized_loops: stats.vectorized_loops,
+        outlined_helpers: stats.outlined_helpers
+    }
+}
+
+// A refusal changes how subsequent builders are emitted. It does not
+// make their temporary graphs permanent. Retain every diagnostic and
+// the first refusal's origin. Stage 2 also reallocates the counters'
+// record when a field changes, so it cannot straddle a reset either.
+fn keep_group(
+    in m: Module,
+    in errors: ChunkSeq[u8],
+    in origin: ChunkSeq[u8],
+    in stats: BuildStats,
+    from: u64
+) -> (Module, ChunkSeq[u8], ChunkSeq[u8], BuildStats) {
+    let top = stage2_heap_mark();
+    let high = compact_module(in m, NO_HEAP_MARK);
+    let messages = kept_bytes(in errors);
+    let first = kept_bytes(in origin);
+    let counters = kept_stats(in stats);
+    let size = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || size > wrapping_sub(top, from) {
+        return (high, messages, first, counters);
+    }
+    stage2_heap_reset(from);
+    (
+        compact_module(in high, NO_HEAP_MARK),
+        kept_bytes(in messages),
+        kept_bytes(in first),
+        kept_stats(in counters)
+    )
+}
+
+// Count each successful parent definition once, after its cold helpers.
+// Batch assembly, non-interactive builds and Wasm never call into the UI.
+fn record_definition(inout stats: BuildStats) eff [Ffi[CodegenProgress]] {
+    stats.emitted_functions = wrapping_add(stats.emitted_functions, 1);
+    if stats.reporting {
+        report_codegen(stats.emitted_functions);
+    }
+}
+
+fn flush_batch(
+    inout m: Module,
+    inout log: ClifLog,
+    inout batch: ChunkSeq[Builder],
+    inout batch_at: ChunkSeq[u64],
+    inout batch_big: u64,
+    arch: u32,
+    in d: Declared,
+    inout errors: ChunkSeq[u8],
+    inout origin: ChunkSeq[u8],
+    inout stats: BuildStats
+) -> u64 eff [Ffi[CodegenProgress]] {
+    let mut pending = ChunkSeq::new[Builder]();
+    let mut pending_at = ChunkSeq::new[u64]();
+    batch_big = 0;
+    let mut order = ChunkSeq::new[Builder]();
+    loop {
+        match batch.pop() {
+            Option::Some(b) => order.push(sink b),
+            Option::None => break,
+        }
+    }
+    let loops = Atomic::new(0);
+    let mut refused: u64 = 0;
+    let mut pos: u64 = 0;
+    loop {
+        match order.pop() {
+            Option::Some(builder) => {
+                let mut b = builder;
+                let index = at64(in batch_at, pos);
+                pos = wrapping_add(pos, 1);
+                let code = optimize_function(inout b, arch, in loops);
+                if code == OPTIMIZED {
+                    pending.push(sink b);
+                    pending_at.push(index);
+                    stats.optimized_functions = wrapping_add(stats.optimized_functions, 1);
+                } else {
+                    builder_free(sink b);
+                    if refused == 0 {
+                        append_origin(inout origin, in d, index);
+                    } else {
+                        errors.push(NEWLINE);
+                    }
+                    if code == OPTIMIZE_STEP_NOT_PORTED {
+                        errors.extend(in STEP_NOT_PORTED.as_bytes());
+                    } else {
+                        errors.extend(in PASS_FAILED.as_bytes());
+                    }
+                    push_dec(inout errors, index);
+                    push_instance_name(inout errors, in d, index);
+                    refused = wrapping_add(refused, 1);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    drained(sink order);
+    batch_at.resize(0, 0);
+    stats.vectorized_loops = wrapping_add(stats.vectorized_loops, loops.load(MemoryOrder::SeqCst));
+    if refused != 0 {
+        free_pending(inout pending);
+        drained(sink pending);
+        return refused;
+    }
+    let (message, location) = define_pending(
+        inout m,
+        sink pending,
+        in pending_at,
+        in d,
+        inout log,
+        inout stats
+    );
+    if message.len() == 0 {
+        return 0;
+    }
+    errors.extend(in message.as_slice());
+    origin.extend(in location.as_slice());
+    1
+}

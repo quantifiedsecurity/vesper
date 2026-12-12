@@ -56,6 +56,7 @@ use super::{
 };
 use @vesper/check-data::input::{Ctx};
 use super::blocks::{Layout, layout};
+use super::box_drops::{Point, Release, append_releases, disarm_boxes, has_box_schedule};
 use super::fields::{NODE_STR};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
@@ -962,6 +963,8 @@ pub const PNODE_BOX: u64 = 6;
 // bytes, then the struct's `PNODE_FIELDS`. `bind_ir` unregisters the
 // buffer's range from the foreign range registry first.
 pub const PNODE_PINNED: u64 = 7;
+// Same payload as PNODE_BOX. The scrutinee's owner retains the allocation.
+pub const PNODE_BORROWED_BOX: u64 = 8;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 const WUN_BNOT: u64 = 1;
@@ -1051,6 +1054,8 @@ const KEPT_RESULT: u64 = 18446744073709551614;
 // The terminator codes (`Term`) the plan writes.
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
+// Jump operands start with the target and the argument count.
+const JUMP_ARGUMENTS: u64 = 2;
 const TERM_BRANCH: u64 = 2;
 const TERM_MATCH: u64 = 3;
 const TERM_UNREACHABLE: u64 = 4;
@@ -1108,6 +1113,19 @@ const BIT_OP_WRAPPING_SHL: u32 = 4;
 const BIT_OP_WRAPPING_SHR: u32 = 5;
 const BIT_OP_WRAPPING_NEG: u32 = 6;
 const MAX_SRCLOC: u64 = 4294967294;
+
+// Reserve the all-ones u32 for the builder's unset location. An absent
+// span has end zero, while a declaration may legitimately start at zero.
+pub fn source_location(start: u64, end: u64) -> u64 {
+    if end == 0 {
+        NONE64
+    } else if start > MAX_SRCLOC {
+        MAX_SRCLOC
+    } else {
+        start
+    }
+}
+
 const PLAN_RECORD_WORDS: u64 = 6;
 const PLAN_REQUEST_START: u64 = 3;
 const PLAN_REQUEST_END: u64 = 6;
@@ -1442,10 +1460,8 @@ impl Gen {
         let node = self.layouts.node(l);
         for k in 0..widen_u64(node.n) {
             let field = self.layouts.lfield(add(widen_u64(node.a), k));
-            if self.layouts.aggregate(field.layout) {
-                if !self.body_product_layout_ok(field.layout) {
-                    return false;
-                }
+            if self.layouts.aggregate(field.layout) && !self.body_product_layout_ok(field.layout) {
+                return false;
             }
         }
         true
@@ -3706,34 +3722,6 @@ impl Gen {
         self.is_box(d)
     }
 
-    // Whether no `match` scrutinee of the graph can be a borrow
-    // (`fip::borrowed_scrutinees`, #3987): every parameter is `sink`, and
-    // there is no `in` read and no sequence operation to start one. A
-    // `Box` pattern then frees its box (`bind_ir`, the graph is not `@fip`:
-    // an `@fip` function that unpacks a box reuses or drops it, so it has
-    // side tables, which the plan refuses).
-    fn body_unborrowed(inout self, in h: Header) -> bool {
-        for k in 0..h.ppass.len() {
-            if u64_at(in h.ppass, k) != PASS_SINK {
-                return false;
-            }
-        }
-        let f = self.program.function(self.fi);
-        for bi in 0..f.bc {
-            let row = self.program.block(add(f.b0, bi));
-            for ii in 0..row.ic {
-                let i = self.program.inst(add(row.i0, ii));
-                if i.op == Op::Seq {
-                    return false;
-                }
-                if i.op == Op::Read && self.program.op(add(i.a, READ_PASS)) == PASS_IN {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
     // A `Box(x)` pattern over a box of type `t` (`bind_ir`,
     // `pattern_condition`): PNODE_BOX, the bytes a bound aggregate is
     // copied to fresh storage (0 for a word), the inner lane, then the
@@ -3744,14 +3732,14 @@ impl Gen {
         in h: Header,
         p: u64,
         t: u32,
-        bind: bool,
+        binding: u64,
         inout o: ChunkSeq[u64]
     ) -> u64 {
         let name = n32(self.program.op(add(p, PAT_CTOR_NAME_OFFSET)));
         let n = self.program.op(add(p, PAT_CTOR_COUNT_OFFSET));
         let spelled = self.ctx.names.spells(name, in "Box".as_bytes())
             || self.ctx.names.spells(name, in "Box::Box".as_bytes());
-        if n != 1 || !spelled || !self.body_unborrowed(in h) {
+        if n != 1 || !spelled {
             return NONE64;
         }
         let q = add(p, PAT_CTOR_WORDS);
@@ -3774,31 +3762,48 @@ impl Gen {
             // A split local loads its words from the box itself, so the
             // binding is not copied (`bind_ir`'s `split_of` arm comes
             // before the copy into fresh storage).
-            if bind {
+            if binding != NONE64 {
                 let k = self.body_local(in h, self.program.op(add(sub, PAT_BIND_NAME_OFFSET)));
                 if k != NONE64 && self.split_of(k) != NONE64 {
                     copy = 0;
                 }
             }
         }
-        o.push(PNODE_BOX);
+        // All subpatterns inherit the ownership of the original scrutinee.
+        // A separate loan in this function has no effect on this binding.
+        // FIP reuse tables are rejected by the trailer check.
+        let mut node = PNODE_BOX;
+        if binding != NONE64 {
+            let f = self.program.function(self.fi);
+            if self.body_scrutinee(f, binding) {
+                let borrowed = match self.body_borrowed_scrutinee(in h, f, binding) {
+                    Option::Some(value) => value,
+                    Option::None => return NONE64,
+                };
+                if borrowed {
+                    node = PNODE_BORROWED_BOX;
+                }
+            }
+        }
+        o.push(node);
         o.push(copy);
         o.push(lane);
-        self.body_pattern(in h, sub, inner, bind, inout o)
+        self.body_pattern(in h, sub, inner, binding, inout o)
     }
 
     // The nodes of pattern `p` (place-ir words, prefix order) over a value
     // of type `t` (#2654), appended to `o`: the walk's `bind_ir` when
-    // `bind`, else its `pattern_condition`. Answers the word after the
+    // `binding` names a value, else its `pattern_condition`. Answers the word after the
     // pattern, or NONE64 to leave the function to the walk.
     fn body_pattern(
         inout self,
         in h: Header,
         p: u64,
         t: u32,
-        bind: bool,
+        binding: u64,
         inout o: ChunkSeq[u64]
     ) -> u64 {
+        let bind = binding != NONE64;
         let pkind = self.program.op(p);
         if pkind == Pat::Wild {
             o.push(PNODE_NONE);
@@ -3843,7 +3848,7 @@ impl Gen {
         }
         let boxed = self.body_is_box(t);
         if pkind == Pat::Constructor && boxed {
-            return self.body_box_pattern(in h, p, t, bind, inout o);
+            return self.body_box_pattern(in h, p, t, binding, inout o);
         }
         let tuple = pkind == Pat::Tuple;
         // An empty tuple binds no fields. Its condition on Unit is always true.
@@ -3944,7 +3949,7 @@ impl Gen {
             let lf = self.layouts.lfield(add(field_base, index));
             o.push(wrapping_u64(widen_i64(lf.offset)));
             o.push(self.body_lane(lf.ty));
-            q = self.body_pattern(in h, q, lf.ty, bind, inout o);
+            q = self.body_pattern(in h, q, lf.ty, binding, inout o);
             if q == NONE64 {
                 break;
             }
@@ -5435,7 +5440,8 @@ impl Gen {
                 {
                     return false;
                 }
-                if self.body_pattern(in h, inc(i.a), vt, true, inout extra) == NONE64 {
+                let binding = self.program.op(i.a);
+                if self.body_pattern(in h, inc(i.a), vt, binding, inout extra) == NONE64 {
                     return false;
                 }
             } else {
@@ -5899,6 +5905,7 @@ impl Gen {
             // also yields a word zero (Codegen::exit_to).
             if self.body_lane(i.ty) == LANE_PRODUCT
                 && !(zero_value && (kind == INST_ICONST || kind == INST_PLANNED))
+                && !(kind == INST_ICONST && kept == 0 && self.body_bool_join(in h, i))
                 && kind != INST_READ
                 && kind != INST_READ_COPY
                 && kind != INST_READ_COPY_MOVED
@@ -5964,13 +5971,7 @@ impl Gen {
         if i.op == Op::Call && self.body_never(i.ty) {
             kind_word = kind | NEVER_CALL;
         }
-        let location = if i.s1 == 0 {
-            NONE64
-        } else if i.s0 > MAX_SRCLOC {
-            MAX_SRCLOC
-        } else {
-            i.s0
-        };
+        let location = source_location(i.s0, i.s1);
         // An indirect call's dispatch reads the operands, then the call
         // (flagged to read none) is made in the block it jumps to.
         if indirect {
@@ -7338,6 +7339,51 @@ impl Gen {
         true
     }
 
+    // A checked indexed write desugars to a match. A synthetic boolean arm
+    // can share its empty span with the stored record and inherit its type.
+    // Keep the literal's actual bits only when every use passes the value
+    // to a boolean block parameter. Never pass those bits as a record.
+    fn body_bool_join(in self, in h: Header, i: InstRow) -> bool {
+        if i.op != Op::Const
+            || i.s0 != i.s1
+            || self.program.op(i.a) != Lit::Bool
+            || self.program.op(inc(i.a)) > 1
+        {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        let v = widen_u64(i.dest);
+        let mut joined = false;
+        for bi in 0..f.bc {
+            let b = add(f.b0, bi);
+            let row = self.program.block(b);
+            for ii in 0..row.ic {
+                if self.array_uses(add(row.i0, ii), v) {
+                    return false;
+                }
+            }
+            if !self.array_term_uses(b, v) {
+                continue;
+            }
+            if row.term != Term::Jump {
+                return false;
+            }
+            let target = self.program.block(add(f.b0, self.program.op(row.ta)));
+            for k in 0..self.program.op(inc(row.ta)) {
+                if self.program.op(add(add(row.ta, JUMP_ARGUMENTS), k)) == v {
+                    let param = self.body_block_param(in h, target.ha, k);
+                    if param == NONE64
+                        || self.ctx.types.name(n32(u64_at(in h.vty, param))) != self.ops.bool_
+                    {
+                        return false;
+                    }
+                    joined = true;
+                }
+            }
+        }
+        joined
+    }
+
     // Whether value `v` is an operand of a sequence or string operation:
     // the receiver it borrows `inout` (a string's `reserve`, #2653; a
     // slice's element stores, #2829) or a slice a hoisted bounds guard
@@ -7760,7 +7806,7 @@ impl Gen {
             o.push(target);
             o.push(n);
             for k in 0..n {
-                let v = self.body_value(in h, self.program.op(add(add(ta, 2), k)));
+                let v = self.body_value(in h, self.program.op(add(add(ta, JUMP_ARGUMENTS), k)));
                 let param = self.body_block_param(in h, trow.ha, k);
                 if v == NONE64
                     || param == NONE64
@@ -7844,7 +7890,7 @@ impl Gen {
                     // A struct or tuple pattern (#2654): its target, then
                     // its nodes.
                     let mut nodes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                    let after = self.body_pattern(in h, p, vty, false, inout nodes);
+                    let after = self.body_pattern(in h, p, vty, NONE64, inout nodes);
                     if after == NONE64 {
                         return false;
                     }
@@ -7947,10 +7993,9 @@ impl Gen {
                 if !self.body_seq_type(t)
                     && !self.body_string_type(t)
                     && type_needs_drop(inout self.ctx, t)
+                    && (!self.body_adt_type(t) || self.body_register(t))
                 {
-                    if !self.body_adt_type(t) || self.body_register(t) {
-                        return self.drop_refused(DROP_SINK_PARAM);
-                    }
+                    return self.drop_refused(DROP_SINK_PARAM);
                 }
             }
         }
@@ -8173,7 +8218,9 @@ impl Gen {
                             }
                             // A name a borrowed `match` or `if let` binds owns
                             // nothing: it is no slot (`seq_drop_plan`'s `refused`).
-                            if shape != Pat::Bind && self.body_borrowed_scrutinee(in h, f, value) {
+                            if shape != Pat::Bind
+                                && self.body_borrowed_scrutinee(in h, f, value).unwrap_or(true)
+                            {
                                 refused.push(name);
                             }
                         }
@@ -8310,7 +8357,7 @@ impl Gen {
     // `try_get` counts, the other sequence operations are left to the walk),
     // and what those matches bind, transitively. The walk's drop plan binds
     // no drop slot from one.
-    fn body_borrowed_scrutinee(inout self, in h: Header, f: FnRow, v: u64) -> bool {
+    fn body_borrowed_scrutinee(inout self, in h: Header, f: FnRow, v: u64) -> Option[bool] {
         let mut names: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for j in 0..h.params.len() {
             if u64_at(in h.ppass, j) != PASS_SINK {
@@ -8348,8 +8395,8 @@ impl Gen {
                     } else if i.op == Op::Bind && word_in(in marked, self.program.op(i.a)) {
                         let mut bound: ChunkSeq[u64] = ChunkSeq::new[u64]();
                         if !self.body_pattern_locals(in h, inc(i.a), 0, inout bound) {
-                            // A name that is no local: borrowed to be safe.
-                            return true;
+                            // No matching local. Do not infer ownership.
+                            return Option::None;
                         }
                         for k in 0..bound.len() {
                             let name = u64_at(in h.lname, u64_at(in bound, k));
@@ -8364,7 +8411,7 @@ impl Gen {
                 break;
             }
         }
-        word_in(in marked, v)
+        Option::Some(word_in(in marked, v))
     }
 
     // Whether value `v` is some block's `match` scrutinee.
@@ -9405,10 +9452,15 @@ impl Gen {
         self.body_value(in h, self.program.op(add(inc(pa), k)))
     }
 
-    // Whether `f`'s fip side tables (its trailer) list no slot and no drop
-    // (`Program::trailer_plain`; a drop entry may be empty).
+    // Nested handlers still need an empty trailer.
     fn body_no_trailer(in self, f: FnRow) -> bool {
         f.tn == 0 || self.program.trailer_plain(f)
+    }
+
+    // FIP slot recycling stays outside the scalar plan. Whole-box drops
+    // are type checked and scheduled when the blocks are planned.
+    fn body_trailer_supported(in self, f: FnRow) -> bool {
+        self.body_no_trailer(f) || has_box_schedule(in self.program, self.fi)
     }
 
     // Each block's parameters, then the lowering order and the blocks
@@ -9605,6 +9657,11 @@ impl Gen {
         inout block_words: ChunkSeq[u64]
     ) -> bool {
         let fi = self.fi;
+        let mut releases = ChunkSeq::new[Release]();
+        if !self.box_schedule(in h, f, inout releases) {
+            self.why = why_of(WHY_TRAILER, 0);
+            return false;
+        }
         self.body_fused_reads(in h, fi);
         self.wide_divisions = 0;
         let first = self.program.block(f.b0).i0;
@@ -9640,6 +9697,15 @@ impl Gen {
             block_words.push(add(add(row.ic, self.body_temps_in(bi, NONE64)), released));
             let mut replayed: u64 = 0;
             for ii in 0..row.ic {
+                let mut armed: u64 = 0;
+                if releases.len() != 0 {
+                    replayed = add(
+                        replayed,
+                        append_releases(in releases, bi, Point::Before, ii, inout block_words)
+                    );
+                    armed = append_releases(in releases, bi, Point::Abort, ii, inout block_words);
+                    replayed = add(replayed, armed);
+                }
                 let x = add(row.i0, ii);
                 let inst_op = self.program.inst(x).op;
                 if inst_op == Op::Call {
@@ -9732,6 +9798,10 @@ impl Gen {
                         return false;
                     }
                 }
+                if armed != 0 {
+                    disarm_boxes(armed, inout block_words);
+                    replayed = inc(replayed);
+                }
                 if inst_op == Op::Project {
                     // A vtable call on a sequence element reads the element
                     // again where it is called (`element_view_arg`).
@@ -9753,6 +9823,12 @@ impl Gen {
                         block_words.extend(in released_tree.as_slice());
                     }
                 }
+                if releases.len() != 0 {
+                    replayed = add(
+                        replayed,
+                        append_releases(in releases, bi, Point::After, ii, inout block_words)
+                    );
+                }
                 // The temporaries the walk drops after it.
                 for k in 0..self.temps.len() / TEMP_WORDS {
                     let at = wrapping_mul(k, TEMP_WORDS);
@@ -9772,6 +9848,12 @@ impl Gen {
                         block_words.extend(in tree.as_slice());
                     }
                 }
+            }
+            if releases.len() != 0 {
+                replayed = add(
+                    replayed,
+                    append_releases(in releases, bi, Point::Term, 0, inout block_words)
+                );
             }
             if replayed != 0 {
                 let counted = at(in block_words, count_at);
@@ -9944,7 +10026,7 @@ impl Gen {
         self.exit_owner = f.name;
         self.exit_result = h.result;
         self.exit_returned = self.enums.returns(fi);
-        if !h.plain || h.captures != 0 || f.bc == 0 || !self.body_no_trailer(f) {
+        if !h.plain || h.captures != 0 || f.bc == 0 || !self.body_trailer_supported(f) {
             let stage = if !h.plain {
                 WHY_NOT_PLAIN
             } else if h.captures != 0 {

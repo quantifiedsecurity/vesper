@@ -37,7 +37,7 @@
 // `FULL_REFRESH_VALUES` values reads every value from its register before
 // each instruction and each terminator, not just the operands.
 
-use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
+use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, TyCode, Un};
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_FINISH_EMPTY, SEQ_LAST_MEMORY,
     SEQ_REPLACE_PRODUCT, SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
@@ -47,7 +47,7 @@ use @vesper/cranelift::{
     cc_sgt, cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block,
     declare_var, def_var, import_function, ins_band, ins_band_imm, ins_binary, ins_bitcast,
     ins_bnot, ins_bor, ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz,
-    ins_f32const, ins_f64const, ins_fadd, ins_fcmp, ins_fdiv, ins_fmul, ins_fneg, ins_fsub,
+    ins_f32const, ins_f64const, ins_fadd, ins_fcmp, ins_fdiv, ins_fma, ins_fmul, ins_fneg, ins_fsub,
     ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ireduce,
     ins_ishl, ins_isub, ins_jump, ins_jump0, ins_overflow, ins_popcnt, ins_return, ins_sdiv,
     ins_select, ins_sextend, ins_srem, ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary,
@@ -642,6 +642,12 @@ const OP_ENTRY_WORDS: u64 = 4;
 // `mul_wide` (@vesper/codegen-scalar's `INST_MUL_WIDE`): the product's low
 // word, then its high word, stored as the pair result.
 const INST_MUL_WIDE: u64 = 149;
+// Whole, non-recursive Box releases (@vesper/codegen-scalar::box_drops).
+const INST_FREE_BOX_LOCAL: u64 = 150;
+const INST_FREE_BOX_VALUE: u64 = 151;
+const INST_ARM_BOX_LOCAL: u64 = 152;
+const INST_ARM_BOX_VALUE: u64 = 153;
+const INST_DISARM_BOXES: u64 = 154;
 const MUL_WIDE_BYTES: u64 = 16;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
@@ -825,6 +831,7 @@ const PNODE_BOX: u64 = 6;
 // The generated `Pinned[T]` destructured (#5959): the buffer's element
 // bytes, then the struct's fields.
 const PNODE_PINNED: u64 = 7;
+const PNODE_BORROWED_BOX: u64 = 8;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 pub const WUN_BNOT: u64 = 1;
@@ -1924,6 +1931,10 @@ pub struct Body {
     // The `Box[dyn]` a failure exit inside the current instruction drops
     // (`ABORT_DROP`), an invalid value otherwise.
     abort_drop: Value,
+    // Live whole boxes at the enclosing instructions, from outermost
+    // graph to innermost. Each failure edge emits its own cleanup.
+    abort_boxes: ChunkSeq[u32],
+    abort_failed: bool,
     // The result pointer (invalid when the result is a scalar), the values
     // built in it, and the words returned from it when it is a register
     // result's buffer (0 for a caller's result pointer).
@@ -2640,10 +2651,10 @@ impl Body {
             self.def_local(inout b, local, v);
             return true;
         }
-        if node == PNODE_BOX {
+        if node == PNODE_BOX || node == PNODE_BORROWED_BOX {
             // `bind_ir` of `Box(x)`: the inner value loaded (an aggregate
             // is the box's own address), bound (an aggregate copied to
-            // fresh storage first), then the box freed.
+            // fresh storage first), then an owned box freed.
             let copy = w.next();
             let lane = w.next();
             let inner = if lane == LANE_PRODUCT {
@@ -2669,7 +2680,7 @@ impl Body {
             if !self.bind_node(inout b, inout m, inout w, bound) {
                 return false;
             }
-            return self.box_free(inout b, inout m, v);
+            return node == PNODE_BORROWED_BOX || self.box_free(inout b, inout m, v);
         }
         if node == PNODE_SPLIT {
             self.load_leaves(inout b, inout w, v);
@@ -4440,6 +4451,13 @@ impl Body {
     // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
     // reads, dropped through its vtable and freed (`emit_drop_boxed`).
     fn abort_drops(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
+        for k in 0..self.abort_boxes.len() {
+            let ptr = Value { id: at32(in self.abort_boxes, k) };
+            if !self.box_free(inout b, inout m, ptr) {
+                self.abort_failed = true;
+                return;
+            }
+        }
         if is_invalid(self.abort_drop) {
             return;
         }
@@ -7012,6 +7030,32 @@ impl Body {
         for k in 0..n {
             ops.push(w.next());
         }
+        if kind == INST_DISARM_BOXES {
+            if dest == 0 || dest > self.abort_boxes.len() {
+                return false;
+            }
+            for _ in 0..dest {
+                let _ = self.abort_boxes.pop();
+            }
+            return true;
+        }
+        let arm = kind == INST_ARM_BOX_LOCAL || kind == INST_ARM_BOX_VALUE;
+        if arm || kind == INST_FREE_BOX_LOCAL || kind == INST_FREE_BOX_VALUE {
+            let ptr = if kind == INST_FREE_BOX_LOCAL || kind == INST_ARM_BOX_LOCAL {
+                self.use_local(inout b, dest)
+            } else {
+                self.read(inout b, dest);
+                self.value(dest)
+            };
+            if is_invalid(ptr) {
+                return false;
+            }
+            if arm {
+                self.abort_boxes.push(ptr.id);
+                return true;
+            }
+            return self.box_free(inout b, inout m, ptr);
+        }
         // `drop_temporaries`: the temporary as the walk holds it, no read.
         if kind == INST_DROP_TEMP {
             self.ensure_runtime(inout b, inout m);
@@ -8510,7 +8554,7 @@ impl Body {
             } else if cb == CB_WRAPPING_BIN {
                 emit_wide_binary(inout b, sub, a0, a1)
             } else if cb == CB_FMA {
-                Value { id: Cranelift::vcl_ternary(inout b, Ternary::Fma, a0.id, a1.id, a2.id) }
+                ins_fma(inout b, a0, a1, a2)
             } else if cb == CB_FMIN {
                 ins_binary(inout b, Bin::Fmin, a0, a1)
             } else if cb == CB_FMAX {
@@ -9341,11 +9385,15 @@ impl Body {
                 }
             }
             let ic = w.next();
+            let abort_depth = self.abort_boxes.len();
             for j in 0..ic {
                 if !self.inst(inout b, inout m, inout w) {
                     return false;
                 }
                 self.abort_drop = Value { id: invalid() };
+            }
+            if self.abort_failed || self.abort_boxes.len() != abort_depth {
+                return false;
             }
             if !self.preheader_views(inout b, bi) {
                 return false;
@@ -11263,6 +11311,8 @@ fn emit_body_words_why_divs(
         record: record,
         fail_lane: fail_lane,
         abort_drop: Value { id: invalid() },
+        abort_boxes: ChunkSeq::new[u32](),
+        abort_failed: false,
         sret: sret,
         homes: homes,
         result_words: result_words,

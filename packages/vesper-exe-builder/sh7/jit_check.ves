@@ -1,0 +1,76 @@
+// Verify a package before running its checked IR. Build from the exact
+// lowered value the evaluator serialized. Reopening the package here could
+// verify different source, targets or optimization options.
+use @vesper/export-build::calls_input::{
+    CALLS_OK, calls_wire_len, jit_needs_verification, mark_emit_entry,
+    stage2_entry_calls_input_lowered
+};
+use @vesper/native-lib::{build_stats, object_bytes_with_stats};
+use @vesper/stage2::{Lowered, foreign_gate_plan};
+use self::object::{request_of};
+
+const NO_INPUT: Str = "jit: missing or incomplete native verification inputs";
+const NO_VERDICT: Str = "jit: native verification did not complete";
+const NEEDS_ARCHIVE: Str = "jit: isolated(mpk) requires an executable build with a pinned archive";
+const NEWLINE: u8 = 10;
+
+fn refused(in reason: Str) -> (bool, ChunkSeq[u8]) {
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in reason.as_bytes());
+    (false, error)
+}
+
+// The normal CLI error path already appends a line ending.
+fn diagnostic(sink text: ChunkSeq[u8]) -> (bool, ChunkSeq[u8]) {
+    let mut message = text;
+    if message.len() != 0
+        && message.try_get(wrapping_sub(message.len(), 1)) == Option::Some(NEWLINE)
+    {
+        let _ = message.pop();
+    }
+    if message.len() == 0 {
+        return refused(in NO_VERDICT);
+    }
+    (false, message)
+}
+
+pub fn verify_jit_entry(
+    inout lw: Lowered,
+    in os: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    optimize: bool
+) -> (bool, ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
+    if !jit_needs_verification(in lw) {
+        return (true, ChunkSeq::new[u8]());
+    }
+    let mut calls = stage2_entry_calls_input_lowered(inout lw, in os, in entry, optimize);
+    if calls.declined != CALLS_OK || calls_wire_len(in calls) == 0 {
+        if calls.err.len() != 0 {
+            return diagnostic(sink calls.err);
+        }
+        return refused(in NO_INPUT);
+    }
+    if !calls.verified || calls.verifier_source.len() == 0 {
+        return refused(in NO_INPUT);
+    }
+    if !foreign_gate_plan(inout lw.foreign, inout calls.links) || calls.links.len() != 0 {
+        return refused(in NEEDS_ARCHIVE);
+    }
+    // The JIT has already checked the selected entry's signature and
+    // effects. As for emit, a bool result is valid even though a linked
+    // executable's main would reject it.
+    mark_emit_entry(inout calls);
+    let request = request_of(in triple, in calls, in entry, false, optimize);
+    let mut stats = build_stats();
+    let (ok, bytes) = object_bytes_with_stats(in request.as_slice(), true, inout stats);
+    if !ok {
+        return diagnostic(sink bytes);
+    }
+    // finish_audit checks the complete instance set and records its
+    // verdict only on success. A JIT prints the result, never this report.
+    if stats.emitted_functions == 0 || stats.verdict.len() == 0 || bytes.len() == 0 {
+        return refused(in NO_VERDICT);
+    }
+    (true, ChunkSeq::new[u8]())
+}

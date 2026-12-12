@@ -111,6 +111,7 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
 /// CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 const BATCH_FIXTURE: &str = "vsys_blake3";
+const BOX_EXIT_FIXTURE: &str = "box_fail_exit";
 // Stage 2 specializes this scalar handler before native emission. Qualify
 // its linked result against the Rust compiler's general handler lowering.
 const STATEFUL_FIXTURE: &str = "stateful_handlers";
@@ -388,6 +389,29 @@ fn compare(
         }
     }
     let (ours, theirs) = (outcome(&stage2_exe)?, outcome(&rust_exe)?);
+    if name == BOX_EXIT_FIXTURE {
+        // A missing exceptional drop does not affect the ordinary return
+        // code. Count and check the actual allocation lifetimes as well.
+        let counted = dir.join("counted");
+        checked(
+            Command::new(LINKER)
+                .arg(&object)
+                .arg(package.join("count.c"))
+                .arg("-Wl,--wrap=main,--wrap=calloc,--wrap=free")
+                .arg("-o")
+                .arg(&counted),
+        )?;
+        let run = run(&mut Command::new(&counted))?;
+        if run.status.code().is_none() || (run.status.code(), &run.stdout) != (theirs.0, &theirs.1)
+        {
+            return Err(format!(
+                "exceptional box cleanup failed ({}): {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
+            ));
+        }
+        eprint!("{}", String::from_utf8_lossy(&run.stderr));
+    }
     if ours.0.is_none()
         || theirs.0.is_none()
         || (defined_status && ours.0 != theirs.0)
@@ -412,6 +436,7 @@ fn stage2_executables_match_rust() {
     let wasmtime = stage2::wasmtime();
     let scratch = std::env::temp_dir().join(format!("vesper-stage2-exe-{}", std::process::id()));
     let mut failures = Vec::new();
+    let check_boxes = Backend::from_environment().unwrap() == Backend::Sh7;
     let fixtures = FIXTURES
         .iter()
         .map(|&(name, status)| (name, (status, true)))
@@ -420,7 +445,8 @@ fn stage2_executables_match_rust() {
                 .iter()
                 .map(|&(name, status)| (name, (status, false))),
         )
-        .chain(std::iter::once((STATEFUL_FIXTURE, (true, false))));
+        .chain(std::iter::once((STATEFUL_FIXTURE, (true, false))))
+        .chain(check_boxes.then_some((BOX_EXIT_FIXTURE, (true, false))));
     let mut compared = 0;
     for (name, checks) in fixtures {
         match compare(&builder, &wasmtime, &compiler, name, checks, &scratch) {
@@ -436,7 +462,7 @@ fn stage2_executables_match_rust() {
         failures.is_empty(),
         "{} of {} fixtures differ:\n{}",
         failures.len(),
-        FIXTURES.len() + FOREIGN_FIXTURES.len() + 1,
+        FIXTURES.len() + FOREIGN_FIXTURES.len() + 1 + usize::from(check_boxes),
         failures.join("\n")
     );
     assert!(compared > 0);

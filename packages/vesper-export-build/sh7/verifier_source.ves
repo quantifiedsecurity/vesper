@@ -1,0 +1,372 @@
+// Retain source-level capability policy before the native request drops
+// the typed AST. Names and types in Prog are indices in the live Ctx.
+use @vesper/backend-checks-input::source_wire::{from_typed_at};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/check-data::world::{set_by_symbol};
+use @vesper/check-effects::check::{check_world, cmp_names};
+use @vesper/check-effects::kinds::{
+    EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_BREAK, EXPR_CALL, EXPR_CLOSURE, EXPR_CONTINUE,
+    EXPR_FIELD, EXPR_FOR, EXPR_IF, EXPR_INDEX, EXPR_LITERAL, EXPR_LOOP, EXPR_MATCH, EXPR_NAME,
+    EXPR_RANGE, EXPR_RETURN, EXPR_STRUCT, EXPR_TRY, EXPR_TUPLE, EXPR_UNARY, PAIR_WORDS, PAT_BIND,
+    PAT_CONSTRUCTOR, PAT_LITERAL, PAT_TUPLE, PAT_WILD, STMT_LET
+};
+use @vesper/check-effects::prog::{CallRow, EffDecl, ExprNode, Fun, NONE32, ParamRow, PatNode, Prog};
+use @vesper/check-effects::walker::{syms_new, walk_new};
+use @vesper/check-names-packages::load::{decode_bytes};
+use @vesper/check-names-packages::state::{put_sym, st_new};
+use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/place-ir-lower::ast::{
+    Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS,
+    CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Ex, LET_STATEMENT, X_ASSIGN, X_BINARY, X_BLOCK, X_BREAK,
+    X_CALL, X_CLOSURE, X_CONTINUE, X_FIELD, X_FOR, X_IF, X_INDEX, X_LITERAL, X_LOOP, X_MATCH,
+    X_NAME, X_RANGE, X_RETURN, X_STRUCT, X_TRY, X_TUPLE, X_UNARY, call_arg_mode_pass
+};
+use @vesper/stage2::{Lowered};
+use self::calls_input::{sort_calls};
+
+const EXPR_STATEMENT: u32 = 2;
+const LITERAL_INT: u32 = 1;
+const LITERAL_FLOAT: u32 = 2;
+const LITERAL_BOOL: u32 = 3;
+const LITERAL_STRING: u32 = 4;
+const LITERAL_BYTES: u32 = 5;
+const SOURCE_SEPARATOR: u8 = 10;
+
+fn literal(kind: u64) -> u32 {
+    if kind == Lit::Float {
+        LITERAL_FLOAT
+    } else if kind == Lit::Bool {
+        LITERAL_BOOL
+    } else if kind == Lit::String {
+        LITERAL_STRING
+    } else if kind == Lit::ByteString {
+        LITERAL_BYTES
+    } else {
+        LITERAL_INT
+    }
+}
+
+fn patterns(in a: Ast, inout p: Prog) -> bool {
+    for i in 0..a.pts.len() {
+        let pat = a.pt(i);
+        let mut row = PatNode { kind: PAT_WILD, start: pat.s0, end: pat.s1, a: 0, b: 0, c: 0 };
+        if pat.kind == Pat::Bind {
+            row.kind = PAT_BIND;
+            row.a = n32(pat.a);
+        } else if pat.kind == Pat::Literal || pat.kind == Pat::Range {
+            row.kind = PAT_LITERAL;
+        } else if pat.kind == Pat::Tuple || pat.kind == Pat::Constructor {
+            let mut words = pat.n;
+            if pat.kind == Pat::Tuple {
+                row.kind = PAT_TUPLE;
+                row.a = n32(p.pool.len());
+                row.b = n32(pat.n);
+            } else {
+                row.kind = PAT_CONSTRUCTOR;
+                row.a = n32(pat.a);
+                row.b = n32(p.pool.len());
+                row.c = n32(pat.n);
+                words = wrapping_mul(pat.n, PAIR_WORDS);
+            }
+            for j in 0..words {
+                p.pool.push(n32(a.px(add(pat.b, j))));
+            }
+        } else if pat.kind != Pat::Wild {
+            return false;
+        }
+        p.pats.push(row);
+    }
+    true
+}
+
+fn project(in a: Ast, inout c: Ctx, inout p: Prog, e: Ex) -> bool {
+    let kind = e.kind;
+    let mut row = ExprNode {
+        kind: 0,
+        start: e.s0,
+        end: e.s1,
+        a: n32(e.a),
+        b: n32(e.b),
+        c: n32(e.c),
+        d: 0,
+        e: 0
+    };
+    if kind == X_LITERAL {
+        row.kind = EXPR_LITERAL;
+        row.a = literal(e.a);
+    } else if kind == X_NAME {
+        row.kind = EXPR_NAME;
+    } else if kind == X_TUPLE {
+        row.kind = EXPR_TUPLE;
+        row.a = n32(p.pool.len());
+        row.b = n32(e.n);
+        for j in 0..e.n {
+            p.pool.push(n32(a.x(add(e.a, j))));
+        }
+    } else if kind == X_STRUCT || kind == X_MATCH || kind == X_CALL {
+        row.kind = if kind == X_STRUCT {
+            EXPR_STRUCT
+        } else if kind == X_MATCH {
+            EXPR_MATCH
+        } else {
+            EXPR_CALL
+        };
+        row.b = n32(p.pool.len());
+        row.c = n32(e.n);
+        for j in 0..e.n {
+            if kind == X_CALL {
+                let at = add(e.b, wrapping_mul(j, CALL_ARG_WORDS));
+                p.pool.push(widen_u32(call_arg_mode_pass(a.x(at))));
+                p.pool.push(n32(a.x(add(at, CALL_ARG_VALUE_OFFSET))));
+            } else {
+                let at = add(e.b, wrapping_mul(j, PAIR_WORDS));
+                p.pool.push(n32(a.x(at)));
+                p.pool.push(n32(a.x(add(at, 1))));
+            }
+        }
+    } else if kind == X_BLOCK {
+        row.kind = EXPR_BLOCK;
+        row.a = n32(p.pool.len());
+        row.b = n32(e.n);
+        row.c = n32(e.b);
+        for j in 0..e.n {
+            let at = add(e.a, wrapping_mul(j, BLOCK_STATEMENT_WORDS));
+            let is_let = a.x(at) == LET_STATEMENT;
+            let value = a.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
+            let init = a.ex(value);
+            let ty = c.world.expr_type(init.s0, init.s1);
+            p.pool.push(if is_let { STMT_LET } else { EXPR_STATEMENT });
+            p.pool.push(n32(a.x(add(at, BLOCK_STATEMENT_PATTERN_OFFSET))));
+            p.pool.push(if is_let { ty } else { NONE32 });
+            p.pool.push(n32(value));
+        }
+    } else if kind == X_CLOSURE {
+        let ty = c.world.expr_type(e.s0, e.s1);
+        if c.types.kind(ty) != TyKind::Fn {
+            return false;
+        }
+        let signature = c.types.node(ty);
+        row.kind = EXPR_CLOSURE;
+        row.a = n32(p.pool.len());
+        row.b = n32(e.n);
+        row.c = signature.r;
+        row.d = c.types.row_type(signature.r2);
+        row.e = n32(e.c);
+        for j in 0..e.n {
+            let param = a.param(add(e.b, j));
+            p.pool.push(param.name);
+            p.pool.push(widen_u32(param.pass));
+            p.pool.push(c.types.arg(ty, j));
+        }
+    } else if kind == X_FIELD {
+        row.kind = EXPR_FIELD;
+    } else if kind == X_INDEX {
+        row.kind = EXPR_INDEX;
+    } else if kind == X_UNARY {
+        row.kind = EXPR_UNARY;
+    } else if kind == X_BINARY {
+        row.kind = EXPR_BINARY;
+    } else if kind == X_ASSIGN {
+        row.kind = EXPR_ASSIGN;
+    } else if kind == X_TRY {
+        row.kind = EXPR_TRY;
+    } else if kind == X_IF {
+        row.kind = EXPR_IF;
+    } else if kind == X_LOOP {
+        row.kind = EXPR_LOOP;
+    } else if kind == X_FOR {
+        row.kind = EXPR_FOR;
+    } else if kind == X_RANGE {
+        row.kind = EXPR_RANGE;
+    } else if kind == X_BREAK {
+        row.kind = EXPR_BREAK;
+    } else if kind == X_RETURN {
+        row.kind = EXPR_RETURN;
+    } else if kind == X_CONTINUE {
+        row.kind = EXPR_CONTINUE;
+    } else {
+        // Never drop an effect handler or an unknown expression from a proof.
+        return false;
+    }
+    p.exprs.push(row);
+    true
+}
+
+fn functions(in a: Ast, inout c: Ctx, inout p: Prog, count: u64) -> bool {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let mut j = i;
+        order.push(i);
+        loop {
+            if j == 0 {
+                break;
+            }
+            let prev = wrapping_sub(j, 1);
+            let other = order.try_get(prev).unwrap_or(0);
+            if cmp_names(in c, a.function(other).key, a.function(i).key) <= 0 {
+                break;
+            }
+            let _ = order.try_set(j, other);
+            j = prev;
+        }
+        let _ = order.try_set(j, i);
+    }
+    for i in order.as_slice() {
+        let f = a.function(i);
+        let span = match a.fn_spans.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        let at = p.params.len();
+        for j in 0..f.param_count {
+            let param = a.param(add(f.param_start, j));
+            p.params.push(ParamRow { name: param.name, pass: param.pass, ty: param.ty });
+        }
+        let row = c.types.row_type(f.effects);
+        set_by_symbol(inout p.fun_by_key, f.key, n32(add(p.funs.len(), 1)));
+        p.funs.push(Fun {
+            key: f.key,
+            name: f.name,
+            start: span.start,
+            end: span.end,
+            result: f.result,
+            row: row,
+            carried: row,
+            body: if f.has_body { n32(f.body) } else { NONE32 },
+            param_start: n32(at),
+            param_count: n32(f.param_count)
+        });
+    }
+    true
+}
+
+// Match packages::Sources::combined. Module order need not be file order:
+// the loader assigns every file a base in the combined source and leaves a
+// newline after its text. A generated module may have no caller path.
+fn source_snapshot(
+    in graph: Slice[u8],
+    in path: Slice[u8],
+    inout file: ChunkSeq[u8],
+    inout text: ChunkSeq[u8]
+) -> bool {
+    if graph.len() == 0 {
+        return false;
+    }
+    let mut loader = st_new();
+    decode_bytes(inout loader, in graph);
+    file.extend(in path);
+    for i in 0..loader.mod_file.len() {
+        let index = match loader.mod_file.try_get(i) {
+            Option::Some(value) => w(value),
+            Option::None => return false,
+        };
+        let base = match loader.file_base.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let first = loader.mod_text_start.try_get(i).unwrap_or(graph.len());
+        let last = loader.mod_text_end.try_get(i).unwrap_or(0);
+        if first > last || last > graph.len() {
+            return false;
+        }
+        let limit = add(base, add(wrapping_sub(last, first), 1));
+        if limit <= base || limit > graph.len() {
+            return false;
+        }
+        if text.len() < limit {
+            text.resize(limit, SOURCE_SEPARATOR);
+        }
+        if !text.try_copy_from(base, in graph[first..last]) {
+            return false;
+        }
+        if file.len() == 0 && i == w(loader.root_mod) {
+            let display = match loader.file_display.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            put_sym(inout file, in loader.interner, display);
+        }
+    }
+    file.len() != 0 && text.len() != 0
+}
+
+pub fn verifier_source(inout lw: Lowered, det_float: bool, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut p = Prog {
+        exprs: ChunkSeq::new[ExprNode](),
+        pats: ChunkSeq::new[PatNode](),
+        pool: ChunkSeq::new[u32](),
+        funs: ChunkSeq::new[Fun](),
+        params: ChunkSeq::new[ParamRow](),
+        fun_by_key: ChunkSeq::new[u32](),
+        effs: ChunkSeq::new[EffDecl](),
+        gens: ChunkSeq::new[u32](),
+        ops: ChunkSeq::new[Fun](),
+        eff_by_name: ChunkSeq::new[u32](),
+        calls: ChunkSeq::new[CallRow](),
+        call_vars: ChunkSeq::new[u32]()
+    };
+    let top = lw.low.native_effect_row_limit;
+    if top == 0 || top > lw.low.ast.fns.len() || !patterns(in lw.low.ast, inout p) {
+        return ChunkSeq::new[u8]();
+    }
+    for i in 0..lw.low.ast.exs.len() {
+        let e = lw.low.ast.ex(i);
+        if !project(in lw.low.ast, inout lw.low.ctx, inout p, e) {
+            return ChunkSeq::new[u8]();
+        }
+    }
+    if !functions(in lw.low.ast, inout lw.low.ctx, inout p, top) {
+        return ChunkSeq::new[u8]();
+    }
+    // The capability walker binary searches world.calls by source span.
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..lw.call_rows.len() {
+        order.push(i);
+    }
+    sort_calls(in lw, inout order);
+    for i in order.as_slice() {
+        let row = match lw.call_rows.try_get(i) {
+            Option::Some(row) => row,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let at = p.call_vars.len();
+        for k in 0..row.vn {
+            match lw.call_pairs.try_get(add(row.v0, k)) {
+                Option::Some(pair) => {
+                    p.call_vars.push(pair.name);
+                    p.call_vars.push(pair.ty);
+                },
+                Option::None => return ChunkSeq::new[u8](),
+            }
+        }
+        p.calls.push(CallRow {
+            start: row.s0,
+            end: row.s1,
+            var_start: n32(at),
+            var_count: n32(row.vn)
+        });
+    }
+    let syms = syms_new(inout lw.low.ctx);
+    let mut walk = walk_new(syms);
+    let diagnostics = check_world(inout lw.low.ctx, in p, inout walk);
+    if diagnostics.len() != 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let mut file = ChunkSeq::new[u8]();
+    let mut text = ChunkSeq::new[u8]();
+    if !source_snapshot(in lw.verifier_graph.as_slice(), in path, inout file, inout text) {
+        return ChunkSeq::new[u8]();
+    }
+    match from_typed_at(inout lw.low.ctx, in p, true, in file.as_slice(), in text.as_slice()) {
+        Option::Some(section) => {
+            if section.canonical_nan == det_float {
+                section.bytes
+            } else {
+                ChunkSeq::new[u8]()
+            }
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}

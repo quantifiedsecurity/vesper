@@ -32,7 +32,7 @@ use @vesper/check-data::world::{World, constructor, field_step};
 use @vesper/codegen-calls::data::{Calls, E_CALL, E_NAME, ExprKind};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
-use self::facts::{FactNames, pattern_end, scrutinees, type_contains_box};
+use self::facts::{FactNames, fact_names, pattern_end, scrutinees, type_contains_box};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -268,6 +268,7 @@ pub struct Dx {
     boxed: ChunkSeq[u8],
     fx: FactNames,
     never: u32,
+    collect_abort: bool,
 }
 
 const ASKED_NO: u8 = 1;
@@ -633,6 +634,7 @@ pub enum Table: _ {
     AfterInst = 1,
     BeforeTerm = 2,
     Edge = 3,
+    Abort = 4,
 }
 
 // Drop records, in push order: the table, its key (block, or for an
@@ -1483,6 +1485,30 @@ fn place_parts(inout names: Names, inout ar: ChunkSeq[u32], place: u32) -> (u32,
     (root, PRef { a: a, n: wrapping_sub(cuts.len(), 1) })
 }
 
+// A raising instruction transfers its sink arguments even on failure.
+// Its result is not owned until the instruction returns successfully.
+fn abort_taken(in p: Program, inst: InstRow) -> ChunkSeq[u64] {
+    let op = inst.op;
+    if op == Op::Call || op == Op::Indirect || op == Op::Tiled || op == Op::Seq || op == Op::Fip {
+        return sink_args(in p, inst);
+    }
+    let mut taken = ChunkSeq::new[u64]();
+    if op == Op::Try {
+        taken.push(p.op(inst.a));
+    }
+    taken
+}
+
+fn may_abort(inst: InstRow) -> bool {
+    inst.fallible != 0
+        || inst.op == Op::Call
+        || inst.op == Op::Indirect
+        || inst.op == Op::Try
+        || inst.op == Op::Handle
+        || inst.op == Op::Seq
+        || inst.op == Op::Tiled
+}
+
 // `block_drops`: block `b` from entry state `s`; whether it diverges.
 fn block_drops(
     inout t: Types,
@@ -1539,6 +1565,27 @@ fn block_drops(
             );
             div = true;
             break;
+        }
+        if dx.collect_abort && may_abort(inst) {
+            let taken = abort_taken(in p, inst);
+            for i in 0..s.vi.len() {
+                let id = u32_at(in s.vi, i);
+                if !has64(in taken, w(id)) {
+                    drop_value(inout plan, Table::Abort, b, idx, id, u32_at(in s.vt, i));
+                }
+            }
+            owned_slot_drops(
+                inout t,
+                inout names,
+                in wd,
+                inout dx,
+                inout cx,
+                in s,
+                inout plan,
+                Table::Abort,
+                b,
+                idx
+            );
         }
         if is_never(in t, in dx, inst.ty) {
             div = true;
@@ -2486,6 +2533,62 @@ fn lend_captures(inout cx: Cx, u: ClosureUse) {
     }
 }
 
+// Keep exceptional exits out of the serialized normal drop tables. Native
+// planning asks for the exact live set on its final graph, after edge splits.
+pub copy struct AbortDrop {
+    block: u64,
+    instruction: u64,
+    place: bool,
+    id: u64,
+    ty: u32,
+}
+
+pub fn fail_exit_drops(
+    in p: Program,
+    fi: u64,
+    inout names: Names,
+    inout t: Types,
+    in wd: World,
+    inout result: ChunkSeq[AbortDrop]
+) -> bool {
+    let fx = fact_names(inout names);
+    let mut dx = Dx {
+        boxed: ChunkSeq::new[u8](),
+        fx: fx,
+        never: wd.k.never,
+        collect_abort: true,
+    };
+    let f = p.function(fi);
+    let mut cx = cx_new(fi, f);
+    header_words(in p, f, inout cx);
+    // The native graph has no call-site lending information. Never free
+    // a closure capture for which ownership cannot be established.
+    if lent_risk(inout t, in names, in wd, inout dx, in cx) {
+        return false;
+    }
+    cx.borrowed = scrutinees(in p, fx, f, true);
+    let mut plan = plan_new();
+    if !elaborate_owned(inout t, inout names, in wd, inout dx, inout cx, in p, inout plan) {
+        return false;
+    }
+    for i in 0..plan.table.len() {
+        if u8_at(in plan.table, i) == Table::Abort {
+            let kind = u8_at(in plan.kind, i);
+            if kind == DropKind::OtherFields || pref_at(in plan.path, i).n != 0 {
+                return false;
+            }
+            result.push(AbortDrop {
+                block: u64_at(in plan.blk, i),
+                instruction: u64_at(in plan.at, i),
+                place: kind == DropKind::Place,
+                id: u64_at(in plan.val, i),
+                ty: u32_at(in plan.ty, i),
+            });
+        }
+    }
+    true
+}
+
 // `fip::elaborate_non_fip_drops` over `p` (a world with the `Box`
 // prelude): the status.
 pub fn elaborate_drops(
@@ -2503,6 +2606,7 @@ pub fn elaborate_drops(
         boxed: ChunkSeq::new[u8](),
         fx: fx,
         never: wd.k.never,
+        collect_abort: false,
     };
     let nf = p.fn_count();
     // check every function first: a refusal leaves `p` unchanged

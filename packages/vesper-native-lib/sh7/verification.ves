@@ -1,0 +1,260 @@
+// The parked request survives the frontend heap reset. Restore its source
+// facts by spelling, then match the concrete instances of this compilation
+// with the actual declarations, never with a frontend table index.
+use @vesper/backend-checks::{render_report, render_verified};
+use @vesper/backend-checks::input::{Cx, LAYOUT_AGGREGATE};
+use @vesper/backend-checks::verify::{run};
+use @vesper/backend-checks-input::build::{Emitted, begin, emit};
+use @vesper/backend-checks-input::source_wire::{restore};
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{add, n32, w};
+use @vesper/check-layout::{layouts_new};
+use @vesper/codegen-calls::abi::{Errs, layout_facts};
+use @vesper/codegen-calls::data::{read_calls};
+use @vesper/codegen-calls::instances::{concrete, discover_roots, program_facts, syms_new};
+use @vesper/cranelift-native::api::{
+    Builder, FuncId, Module, builder_finalize, builder_free, define_with_cold_helpers
+};
+use @vesper/cranelift-native::func::{Func, NameKind};
+use @vesper/cranelift-native::machine::{FUNCTION_NAMESPACE};
+use @vesper/place-ir::{read_program_sized};
+use self::{at64};
+use self::declare::{Declared};
+
+// The bit after the existing source-locations bit. A set bit requires
+// exactly one length-prefixed metadata section following the calls wire.
+pub const VERIFY_SOURCE: u64 = 2;
+const FN_BINDING: Str = "$fn:";
+const INCOMPLETE: Str = "missing or incomplete native verification inputs";
+const UNAVAILABLE: Str = "cannot verify this native definition";
+
+pub struct Audit {
+    ctx: Cx,
+    rows: ChunkSeq[Emitted],
+}
+
+// Executable entry tasks use one root. The calls wire carries the
+// substitutions, including specialized function arguments and the target
+// world for ABI layouts, but no verifier-specific indices.
+pub fn prepare_audit(
+    in m: Module,
+    in d: Declared,
+    in input: Slice[u8],
+    in section: Slice[u8]
+) -> Option[Audit] {
+    let mut ctx = begin(m.raw.target, "", "", 0, true);
+    if !restore(inout ctx, in section) || ctx.isa_err || d.key_at.len() != d.ids.len() {
+        return Option::None;
+    }
+    let mut r = Reader { pos: 0 };
+    let mut c = read_ctx(inout r, in input);
+    let p = read_program_sized(inout r, in input, in c);
+    let calls = read_calls(inout r, in input, in c);
+    let k = syms_new(inout c.names);
+    let facts = program_facts(in c.names, in calls, in p);
+    let mut roots = ChunkSeq::new[u32]();
+    for i in 0..calls.tasks.len() {
+        let task = calls.task(i);
+        if !task.library && !task.more_roots {
+            if task.optimize != d.optimize {
+                return Option::None;
+            }
+            roots.push(task.entry);
+            break;
+        }
+    }
+    if roots.len() == 0 {
+        return Option::None;
+    }
+    let found = discover_roots(
+        inout c.types,
+        inout c.names,
+        in c.world,
+        in calls,
+        in facts,
+        k,
+        in roots,
+        false
+    );
+    if found.err.len() != 0 || found.insts.len() != d.ids.len() || d.ids.len() == 0 {
+        return Option::None;
+    }
+    let mut rows = ChunkSeq::new[Emitted]();
+    let mut layouts = layouts_new();
+    let mut errors = Errs { text: ChunkSeq::new[u8]() };
+    // Native definitions arrive in declaration order, including optimized
+    // batches. Pop one owned row per definition and check the module id.
+    let mut i = found.insts.len();
+    loop {
+        if i == 0 {
+            break;
+        }
+        i = wrapping_sub(i, 1);
+        let inst = found.inst(i);
+        let start = at64(in d.key_at, i);
+        let end = d.key_at.try_get(add(i, 1)).unwrap_or(d.keys.len());
+        if start >= end || end > d.keys.len() || !c.names.spells(inst.key, in d.keys[start..end]) {
+            return Option::None;
+        }
+        let vars = found.vars_of(inst);
+        let f = concrete(inout c.types, inout c.names, in calls, inst.name, in vars);
+        let id = n32(at64(in d.ids, i));
+        let symbol = m.raw.symbol_name(id, true);
+        if symbol.len() == 0 {
+            return Option::None;
+        }
+        let mut bound = ChunkSeq::new[u64]();
+        for j in 0..vars.len() {
+            if c.names.has_prefix(vars.key(j), in FN_BINDING.as_bytes()) {
+                let name = c.types.name(vars.ty(j));
+                bound.push(w(ctx.names.intern_from(in c.names, name)));
+            }
+        }
+        let result = layout_facts(
+            inout layouts,
+            inout c.types,
+            inout c.names,
+            in c.world,
+            f.result,
+            inout errors
+        );
+        if !result.ok {
+            return Option::None;
+        }
+        let mut params = ChunkSeq::new[u64]();
+        for j in 0..f.params.len() {
+            let param = f.param(j);
+            let layout = layout_facts(
+                inout layouts,
+                inout c.types,
+                inout c.names,
+                in c.world,
+                param.ty,
+                inout errors
+            );
+            if !layout.ok {
+                return Option::None;
+            }
+            params.push(w(ctx.names.intern_from(in c.names, param.name)));
+            params.push(
+                if layout.aggregate || param.pass == TyPass::Inout {
+                    LAYOUT_AGGREGATE
+                } else {
+                    0
+                }
+            );
+            params.push(0);
+        }
+        let key = w(ctx.names.intern_from(in c.names, inst.key));
+        let source = w(ctx.names.intern_from(in c.names, inst.name));
+        // The capability-only policy adds Realtime to its roots. External
+        // policies with effects on inlined calls require inline provenance
+        // and are not accepted by this entry point.
+        rows.push(Emitted {
+            key: key,
+            source: source,
+            symbol: w(ctx.names.intern(in symbol.as_slice())),
+            id: id,
+            optimized: d.optimize,
+            inlined: ChunkSeq::new[u64](),
+            callees: ChunkSeq::new[u64](),
+            bound: bound,
+            instance_error: Option::None,
+            sret: if result.aggregate {
+                LAYOUT_AGGREGATE
+            } else {
+                0
+            },
+            sret_message: 0,
+            params: params
+        });
+    }
+    Option::Some(Audit { ctx: ctx, rows: rows })
+}
+
+fn record(inout audit: Audit, in m: Module, id: u32, in f: Func) -> bool {
+    let mut row = match audit.rows.pop() {
+        Option::Some(row) => row,
+        Option::None => return false,
+    };
+    if row.id != id {
+        return false;
+    }
+    for ext in f.ext_funcs.as_slice() {
+        if ext.kind == NameKind::User && ext.ns == FUNCTION_NAMESPACE {
+            let name = m.raw.symbol_name(ext.index, true);
+            if name.len() == 0 {
+                return false;
+            }
+            row.callees.push(w(ext.index));
+            row.callees.push(w(audit.ctx.names.intern(in name.as_slice())));
+        }
+    }
+    emit(inout audit.ctx, in row, in f, m.raw.target, in m.raw.decls)
+}
+
+pub fn checked_definition(
+    inout m: Module,
+    func: FuncId,
+    sink b: Builder,
+    inout audits: ChunkSeq[Audit]
+) -> bool {
+    let mut b = b;
+    match audits.pop() {
+        Option::Some(row) => {
+            let mut audit = row;
+            let ok = b.helpers.len() == 0
+                && builder_finalize(inout b)
+                && record(inout audit, in m, func.id, in b.raw.f);
+            audits.push(sink audit);
+            if !ok {
+                m.raw.fail(UNAVAILABLE);
+                builder_free(sink b);
+                return false;
+            }
+        }
+        Option::None => (),
+    }
+    define_with_cold_helpers(inout m, func, sink b)
+}
+
+// Verify the whole build before the module is consumed or published.
+pub fn finish_audit(
+    inout audits: ChunkSeq[Audit],
+    count: u64,
+    inout verdict: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    let mut problem = ChunkSeq::new[u8]();
+    match audits.pop() {
+        Option::Some(row) => {
+            let mut audit = row;
+            if count == 0
+                || audit.rows.len() != 0
+                || audit.ctx.fn_count != count
+                || audits.len() != 0
+            {
+                problem.extend(in INCOMPLETE.as_bytes());
+                return problem;
+            }
+            run(inout audit.ctx);
+            if audit.ctx.failed {
+                problem.extend(in audit.ctx.error_text.as_slice());
+                if problem.len() == 0 {
+                    problem.extend(in INCOMPLETE.as_bytes());
+                }
+            } else if audit.ctx.report.verifiers == 0 || audit.ctx.report.functions != count {
+                problem.extend(in INCOMPLETE.as_bytes());
+            } else if audit.ctx.report.findings.len() != 0 {
+                render_report(in audit.ctx, inout problem);
+                if problem.len() == 0 {
+                    problem.extend(in INCOMPLETE.as_bytes());
+                }
+            } else {
+                render_verified(in audit.ctx, inout verdict);
+            }
+        }
+        Option::None => problem.extend(in INCOMPLETE.as_bytes()),
+    }
+    problem
+}
