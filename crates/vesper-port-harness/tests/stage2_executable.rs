@@ -77,6 +77,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("packed_enum_result", true),
     ("owned_string_result", true),
     ("constructor_join", true),
+    ("loop_break_join", true),
     ("handlers", true),
     ("handler_owned_parameter", true),
     ("handler_field_views", true),
