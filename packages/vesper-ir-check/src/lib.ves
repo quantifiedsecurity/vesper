@@ -208,6 +208,24 @@ fn place_path(place: u64) -> u32 {
 
 const OP_NONE: u8 = 0;
 const OP_READ: u8 = 1;
+// The top bit of a read's projection count adds a permission word before
+// each path. Older producers supply one permission for the entire read.
+pub const MIXED_PROJECTIONS: u64 = 9223372036854775808;
+const PATH_RADIX: u64 = 4294967296;
+// A permission and a path length precede each projected path.
+const IR_WORD_BYTES: u64 = 8;
+const PROJECTED_HEADER_BYTES: u64 = 2 * IR_WORD_BYTES;
+
+// Keep the path ID in the low word. The high word is zero for a uniform
+// read and mode + 1 for an explicitly projected one.
+fn read_mode(operand: u64, uniform: u8) -> u8 {
+    let mode = operand / PATH_RADIX;
+    if mode == 0 {
+        uniform
+    } else {
+        wrapping_u8(wrapping_sub(mode, 1))
+    }
+}
 const OP_BIND: u8 = 2;
 const OP_WRITE: u8 = 3;
 const WRITE_MODE_OFFSET: u64 = 3;
@@ -290,6 +308,7 @@ pub copy struct FnRow {
 }
 
 pub struct Program {
+    invalid_projection: bool,
     fns: ChunkSeq[FnRow],
     params: ChunkSeq[ParamRow],
     blocks: ChunkSeq[Blk],
@@ -479,7 +498,22 @@ fn read_op(
         let pass = reader.word(in bytes);
         let is_fn = reader.word(in bytes);
         let base = read_path(inout reader, in bytes, in name_map, inout program.paths, 0);
-        let path_count = reader.word(in bytes);
+        let count = reader.word(in bytes);
+        let projected = (count & MIXED_PROJECTIONS) != 0;
+        let path_count = if projected {
+            wrapping_sub(count, MIXED_PROJECTIONS)
+        } else {
+            count
+        };
+        if projected
+            && (pass != widen_u64(TyPass::Inout)
+                || path_count == 0
+                || reader.pos > bytes.len()
+                || path_count > wrapping_sub(bytes.len(), reader.pos) / PROJECTED_HEADER_BYTES)
+        {
+            program.invalid_projection = true;
+            return;
+        }
         program.operands.push(w(root));
         program.operands.push(pass);
         program.operands.push(is_fn);
@@ -488,7 +522,18 @@ fn read_op(
             program.operands.push(w(base));
         } else {
             program.operands.push(path_count);
+            let mut exclusive = false;
             for i in 0..path_count {
+                let mut permission: u64 = 0;
+                if projected {
+                    let mode = reader.word(in bytes);
+                    if mode == widen_u64(TyPass::Inout) {
+                        exclusive = true;
+                    } else if mode != widen_u64(TyPass::In) {
+                        program.invalid_projection = true;
+                    }
+                    permission = wrapping_mul(inc(mode), PATH_RADIX);
+                }
                 let path = read_path(
                     inout reader,
                     in bytes,
@@ -496,7 +541,13 @@ fn read_op(
                     inout program.paths,
                     base
                 );
-                program.operands.push(w(path));
+                if projected && (path == base || reader.pos > bytes.len()) {
+                    program.invalid_projection = true;
+                }
+                program.operands.push(permission | w(path));
+            }
+            if projected && !exclusive {
+                program.invalid_projection = true;
             }
         }
     } else if op == OP_BIND {
@@ -550,6 +601,7 @@ pub fn read_program(
     in type_map: ChunkSeq[u32]
 ) -> Program {
     let mut program = Program {
+        invalid_projection: false,
         fns: ChunkSeq::new[FnRow](),
         params: ChunkSeq::new[ParamRow](),
         blocks: ChunkSeq::new[Blk](),
@@ -838,6 +890,9 @@ fn define_token(inout sparse: ChunkSeq[u32], inout prefix: u64, token: u32) -> b
 }
 
 pub fn evidence(in program: Program, inout diags: Diags) {
+    if program.invalid_projection {
+        e0411(inout diags, "invalid projected loan permissions", 0, 0);
+    }
     let mut successors: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut matched: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1004,12 +1059,18 @@ pub copy struct SlotS {
     pass: u8,
 }
 
+pub copy struct Loan {
+    location: u64,
+    pass: u8,
+}
+
 pub copy struct ValS {
     id: u32,
     ty: u32,
     owned: bool,
     consumed: bool,
-    // loan pass, or 255 for no loan; places loans[loan_start..+loan_count]
+    // Strongest permission, or 255 for no loan. Each path carries its
+    // actual permission through merges and two-phase activation.
     loan_pass: u8,
     loan_start: u32,
     loan_count: u32,
@@ -1021,7 +1082,7 @@ pub struct State {
     slots: ChunkSeq[SlotS],
     moved: ChunkSeq[u64],
     values: ChunkSeq[ValS],
-    loans: ChunkSeq[u64],
+    loans: ChunkSeq[Loan],
 }
 
 pub fn state_new() -> State {
@@ -1029,7 +1090,7 @@ pub fn state_new() -> State {
         slots: ChunkSeq::new[SlotS](),
         moved: ChunkSeq::new[u64](),
         values: ChunkSeq::new[ValS](),
-        loans: ChunkSeq::new[u64]()
+        loans: ChunkSeq::new[Loan]()
     }
 }
 
@@ -1233,8 +1294,8 @@ impl State {
         false
     }
 
-    pub fn loan(in self, i: u64) -> u64 {
-        u64_at(in self.loans, i)
+    pub fn loan(in self, i: u64) -> Loan {
+        self.loans.try_get(i).unwrap_or(Loan { location: 0, pass: TyPass::Inout })
     }
 
     pub fn copy_from(inout self, in other: State) {
@@ -1284,9 +1345,9 @@ impl State {
                     return false;
                 }
                 for j in 0..w(val.loan_count) {
-                    if self.loan(add(w(val.loan_start), j))
-                        != other.loan(add(w(other_val.loan_start), j))
-                    {
+                    let left = self.loan(add(w(val.loan_start), j));
+                    let right = other.loan(add(w(other_val.loan_start), j));
+                    if left.location != right.location || left.pass != right.pass {
                         return false;
                     }
                 }
@@ -1312,7 +1373,7 @@ pub struct Pool {
     slots: ChunkSeq[SlotS],
     moved: ChunkSeq[u64],
     values: ChunkSeq[ValS],
-    loans: ChunkSeq[u64],
+    loans: ChunkSeq[Loan],
     // per block: 0 = no state yet, else index + 1 into `stored`
     stored_index: ChunkSeq[u32],
     stored: ChunkSeq[Stored],
@@ -1323,7 +1384,7 @@ pub fn pool_new() -> Pool {
         slots: ChunkSeq::new[SlotS](),
         moved: ChunkSeq::new[u64](),
         values: ChunkSeq::new[ValS](),
-        loans: ChunkSeq::new[u64](),
+        loans: ChunkSeq::new[Loan](),
         stored_index: ChunkSeq::new[u32](),
         stored: ChunkSeq::new[Stored]()
     }
@@ -1943,7 +2004,10 @@ impl Flow {
                 let mut hit = false;
                 for j in 0..w(val.loan_count) {
                     let loan = state.loan(add(w(val.loan_start), j));
-                    if place_root(loan) == root && program.paths.overlaps(path, place_path(loan)) {
+                    if (exclusive || loan.pass == TyPass::Inout)
+                        && place_root(loan.location) == root
+                        && program.paths.overlaps(path, place_path(loan.location))
+                    {
                         hit = true;
                     }
                 }
@@ -1957,7 +2021,7 @@ impl Flow {
                         if j > 0 {
                             self.message.extend(in ", ".as_bytes());
                         }
-                        let loan = state.loan(add(w(val.loan_start), j));
+                        let loan = state.loan(add(w(val.loan_start), j)).location;
                         names.write(place_root(loan), inout self.message);
                         program.paths.write(in names, place_path(loan), inout self.message);
                     }
@@ -2038,7 +2102,7 @@ impl Flow {
                     continue;
                 }
                 let arg_val = state.val_at(arg_index);
-                if arg_val.loan_pass != TyPass::In || arg_val.consumed {
+                if arg_id == inout_id || arg_val.loan_count == 0 || arg_val.consumed {
                     continue;
                 }
                 if arg_pass != TyPass::Inout && is_scalar_type(in types, known, arg_val.ty) {
@@ -2047,26 +2111,40 @@ impl Flow {
                 let mut found: u64 = 18446744073709551615;
                 for qi in 0..w(arg_val.loan_count) {
                     let arg_loan = state.loan(add(w(arg_val.loan_start), qi));
+                    if arg_loan.pass != TyPass::In {
+                        continue;
+                    }
                     for pi in 0..w(inout_val.loan_count) {
                         let inout_loan = state.loan(add(w(inout_val.loan_start), pi));
                         if found == 18446744073709551615
-                            && place_root(inout_loan) == place_root(arg_loan)
-                            && program.paths.overlaps(place_path(inout_loan), place_path(arg_loan))
+                            && inout_loan.pass == TyPass::Inout
+                            && place_root(inout_loan.location) == place_root(arg_loan.location)
+                            && program.paths.overlaps(
+                                place_path(inout_loan.location),
+                                place_path(arg_loan.location)
+                            )
                         {
-                            found = arg_loan;
+                            found = arg_loan.location;
                         }
                     }
                 }
                 if found != 18446744073709551615 {
                     self.message.clear();
                     self.message.extend(in "IR call activates inout loan '".as_bytes());
+                    let mut written = false;
                     for pi in 0..w(inout_val.loan_count) {
-                        if pi > 0 {
+                        let inout_loan = state.loan(add(w(inout_val.loan_start), pi));
+                        if inout_loan.pass != TyPass::Inout {
+                            continue;
+                        }
+                        if written {
                             self.message.extend(in ", ".as_bytes());
                         }
-                        let inout_loan = state.loan(add(w(inout_val.loan_start), pi));
-                        names.write(place_root(inout_loan), inout self.message);
-                        program.paths.write(in names, place_path(inout_loan), inout self.message);
+                        written = true;
+                        names.write(place_root(inout_loan.location), inout self.message);
+                        program
+                            .paths
+                            .write(in names, place_path(inout_loan.location), inout self.message);
                     }
                     self.message.extend(in "' while its argument loan '".as_bytes());
                     names.write(place_root(found), inout self.message);
@@ -2384,7 +2462,8 @@ impl Flow {
             }
             if state.find_slot(program.rank_of(root)) < 9223372036854775808 || !is_fn {
                 for j in 0..path_count {
-                    let path = n32(program.op(add(add(operand_start, 4), j)));
+                    let operand = program.op(add(add(operand_start, 4), j));
+                    let path = n32(operand);
                     self.access(
                         inout state,
                         inout types,
@@ -2392,7 +2471,7 @@ impl Flow {
                         in world,
                         in program,
                         place(root, path),
-                        pass,
+                        read_mode(operand, pass),
                         s0,
                         s1
                     );
@@ -2731,10 +2810,11 @@ impl Flow {
         let loan_start = n32(state.loans.len());
         if loan_pass != 255 {
             for j in 0..loan_count {
-                state.loans.push(place(
-                    n32(program.op(operand_start)),
-                    n32(program.op(add(loan_from, j)))
-                ));
+                let operand = program.op(add(loan_from, j));
+                state.loans.push(Loan {
+                    location: place(n32(program.op(operand_start)), n32(operand)),
+                    pass: read_mode(operand, loan_pass)
+                });
             }
         }
         state.put_val(ValS {

@@ -24,7 +24,7 @@ use @vesper/check-data::util::{u32_at, u8_at};
 use @vesper/check-data::world::{Variant, constructor};
 use self::pact_ast::{VTABLE_STUB_PREFIX};
 use self::projections::{
-    Projections, argument_projection, declared_path, field_chain, overlaps, path_count,
+    Projections, argument_projection, declared_path, field_chain, overlaps, path_count, path_pass,
     projections_sound
 };
 use self::linear::{
@@ -1031,10 +1031,12 @@ fn bound_view_loop(in ck: Ck, start: u64) -> bool {
     false
 }
 
-// Whether the places arguments `i` and `j` of `call` lend may overlap: a
+// Whether the places arguments `i` and `j` of `call` lend may conflict: a
 // place that is not a field chain of a local, bindings that may differ, or a
 // path of one that is a prefix of a path of the other. A parameter with
-// projections lends only its declared paths of the argument's place.
+// projections lends only its declared paths of the argument's place, each
+// with its own mode. Even if the parameter as a whole is inout, a shared
+// path can overlap another shared loan.
 fn loans_overlap(inout ck: Ck, in proj: Projections, call_id: u32, i: u64, j: u64) -> bool {
     let call = ck.ex(call_id);
     let first = arg_at(in ck, wrapping_add(widen_u64(call.a), i));
@@ -1080,7 +1082,19 @@ fn loans_overlap(inout ck: Ck, in proj: Projections, call_id: u32, i: u64, j: u6
             let full_a = place_path(in base_a, in proj, pa, u);
             let full_b = place_path(in base_b, in proj, pb, v);
             if overlaps(in full_a, in full_b) {
-                return true;
+                let a = if pa == NONE64 {
+                    arg_pass(inout ck, call, i, first)
+                } else {
+                    path_pass(in proj, pa, u)
+                };
+                let b = if pb == NONE64 {
+                    arg_pass(inout ck, call, j, second)
+                } else {
+                    path_pass(in proj, pb, v)
+                };
+                if a != P_IN || b != P_IN {
+                    return true;
+                }
             }
         }
     }
@@ -1088,8 +1102,7 @@ fn loans_overlap(inout ck: Ck, in proj: Projections, call_id: u32, i: u64, j: u6
 }
 
 // Whether the arguments `i` and `j` of the call may be lent together: interval
-// views `seq_call_slices` proves disjoint, or places whose paths do not
-// overlap.
+// views `seq_call_slices` proves disjoint, or compatible field loans.
 fn disjoint_args(
     inout ck: Ck,
     in proj: Projections,
@@ -1660,6 +1673,7 @@ fn shared_write(
     in spans: ChunkSeq[u64],
     e: u32,
     ex: Ex,
+    shared_projection: bool,
     inout found: ChunkSeq[FailUnwind]
 ) -> bool {
     let mut root = ex.x;
@@ -1688,7 +1702,7 @@ fn shared_write(
         let p = ck.param(i);
         if p.start == site
             && p.name == target.x
-            && p.pass == P_IN
+            && (p.pass == P_IN || shared_projection)
             && marked(in user, wrapping_u32(i))
         {
             shared = true;
@@ -2016,7 +2030,7 @@ fn slice_store_shared(
     }
     let mut target = ex;
     target.x = first.expr;
-    shared_write(inout ck, in user, in spans, e, target, inout found)
+    shared_write(inout ck, in user, in spans, e, target, false, inout found)
 }
 
 // Whether the access `idx` (a name) writes or moves its binding: an argument
@@ -3621,11 +3635,17 @@ pub fn maybe_ownership_error(
         borrowed.push(0);
         callees.push(0);
     }
+    // Reject unmatched argument projections even when no parameter in
+    // the program declares a projection (E0308).
+    if !proj.valid {
+        return OWNERSHIP_PARAMETER;
+    }
+    let mut shared_assignments = ChunkSeq::new[u32]();
     // Projections of parameters (E0300, E0304).
     for i in 0..ck.params.len() {
         if marked(in user, wrapping_u32(i))
             && ck.param(i).projections != 0
-            && !projections_sound(inout ck, in proj, wrapping_u32(i))
+            && !projections_sound(inout ck, in proj, wrapping_u32(i), inout shared_assignments)
         {
             return OWNERSHIP_PARAMETER;
         }
@@ -3705,9 +3725,27 @@ pub fn maybe_ownership_error(
             }
         } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             mark(inout borrowed, ex.x);
+            let mut shared_projection = false;
+            for k in 0..shared_assignments.len() {
+                if u32_at(in shared_assignments, k) == wrapping_u32(i) {
+                    shared_projection = true;
+                    break;
+                }
+            }
             if ex.kind != E_ASSIGN
-                || !shared_write(inout ck, in user, in spans, wrapping_u32(i), ex, inout found)
+                || !shared_write(
+                    inout ck,
+                    in user,
+                    in spans,
+                    wrapping_u32(i),
+                    ex,
+                    shared_projection,
+                    inout found
+                )
             {
+                if shared_projection {
+                    return OWNERSHIP_PARAMETER;
+                }
                 // The write is of the target place; a read on the right-hand
                 // side is no write of it.
                 let target = ck.ex(ex.x);

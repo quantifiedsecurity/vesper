@@ -16,10 +16,16 @@
 // which the Vesper world does not hold: such a call is counted, and the
 // caller declines the program.
 
+use @vesper/ast::{Ast};
+use @vesper/check-core-typing::exprs::{Ck, actual_arg};
 use @vesper/check-data::names::{Names, OUT_INITIALIZE};
-use @vesper/check-data::types::{TyKind, Vars, substitute_row, vars_new};
+use @vesper/check-data::types::{TyKind, TyPass, Vars, substitute_row, vars_new};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::{effectful_row};
+use @vesper/check-diagnostics::projections::{
+    Projections, argument_projection, declared_path, path_count, path_pass, projections_of
+};
+use @vesper/ir-check::{MIXED_PROJECTIONS};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, Program, Term};
 use @vesper/place-ir-lower::lower::{L};
 
@@ -97,6 +103,8 @@ const READ_PATH: u64 = 1;
 const READ_PASS: u64 = 2;
 const READ_COUNT: u64 = 3;
 const READ_PROJECTIONS: u64 = 4;
+// Expression tag in core typing's stream.
+const E_CALL: u8 = 9;
 // `write`: place, operator, value.
 const WRITE_OP: u64 = 1;
 const WRITE_VALUE: u64 = 2;
@@ -168,6 +176,142 @@ const DOT: u8 = 46;
 
 pub struct IrBody {
     words: ChunkSeq[u64],
+}
+
+// Place IR's operand offsets are global, whereas SSA value ids are local
+// to a function. Store only the reads needing a per-path override.
+copy struct MixedRead {
+    operands: u64,
+    first: u64
+}
+
+pub struct ReadModes {
+    reads: ChunkSeq[MixedRead],
+    passes: ChunkSeq[u8]
+}
+
+fn first_mode(in modes: ReadModes, operands: u64) -> u64 {
+    for i in 0..modes.reads.len() {
+        if let Option::Some(row) = modes.reads.try_get(i) {
+            if row.operands == operands {
+                return row.first;
+            }
+        }
+    }
+    NONE64
+}
+
+fn multiple_projections(in ck: Ck) -> bool {
+    for i in 0..ck.params.len() {
+        if ck.param(i).projections > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+// argument_with lowers a place argument to one Read at the argument's
+// expression span, with the callee's paths in declaration order. Never
+// transfer a permission through an ambiguous span or a different path.
+fn projected_read(
+    in p: Program,
+    in nmap: ChunkSeq[u32],
+    start: u64,
+    end: u64,
+    in proj: Projections,
+    parameter: u64
+) -> u64 {
+    let mut found = NONE64;
+    for i in 0..p.insts.len() {
+        let inst = p.inst(i);
+        if inst.op != Op::Read || inst.s0 != start || inst.s1 != end {
+            continue;
+        }
+        let count = path_count(in proj, parameter);
+        if found != NONE64
+            || p.op(add(inst.a, READ_PASS)) != widen_u64(TyPass::Inout)
+            || p.op(add(inst.a, READ_COUNT)) != count
+        {
+            return NONE64;
+        }
+        for j in 0..count {
+            let path = p.op(add(add(inst.a, READ_PROJECTIONS), j));
+            let names = declared_path(in proj, parameter, j);
+            if names.len() == 0 || p.path(path).n != names.len() {
+                return NONE64;
+            }
+            for k in 0..names.len() {
+                let symbol = w(u32_at(in names, k));
+                if nmap.try_get(symbol) != Option::Some(p.path_name(path, k)) {
+                    return NONE64;
+                }
+            }
+        }
+        found = inst.a;
+    }
+    found
+}
+
+// The source projection_passes belong to the typed parameter, even for a
+// whole-place argument or a written set with its branches reordered.
+// projections_of also validates the written set against that parameter.
+pub fn read_modes(inout ck: Ck, in a: Ast, in l: L) -> Option[ReadModes] {
+    if l.skipped != 0 {
+        return Option::None;
+    }
+    let mut modes = ReadModes { reads: ChunkSeq::new[MixedRead](), passes: ChunkSeq::new[u8]() };
+    if !multiple_projections(in ck) {
+        return Option::Some(modes);
+    }
+    let proj = projections_of(inout ck, in a);
+    if !proj.valid {
+        return Option::None;
+    }
+    for id in 0..ck.exs.len() {
+        let call = ck.ex(n32(id));
+        if call.kind != E_CALL {
+            continue;
+        }
+        for i in 0..w(call.n) {
+            let parameter = argument_projection(in ck, in proj, n32(id), i);
+            if parameter == NONE64 {
+                continue;
+            }
+            let count = path_count(in proj, parameter);
+            let mut shared = false;
+            let mut exclusive = false;
+            for j in 0..count {
+                let pass = path_pass(in proj, parameter, j);
+                if pass == TyPass::In {
+                    shared = true;
+                } else if pass == TyPass::Inout {
+                    exclusive = true;
+                } else {
+                    return Option::None;
+                }
+            }
+            if !shared || !exclusive {
+                continue;
+            }
+            let arg = ck.ex(actual_arg(in ck, call, i).expr);
+            let at = projected_read(
+                in l.program,
+                in l.ctx.nmap,
+                arg.start,
+                arg.end,
+                in proj,
+                parameter
+            );
+            if at == NONE64 || first_mode(in modes, at) != NONE64 {
+                return Option::None;
+            }
+            modes.reads.push(MixedRead { operands: at, first: modes.passes.len() });
+            for j in 0..count {
+                modes.passes.push(path_pass(in proj, parameter, j));
+            }
+        }
+    }
+    Option::Some(modes)
 }
 
 // The symbols the flags compare against, looked up once.
@@ -621,6 +765,7 @@ fn operands(
     world_fns: u64,
     inst: InstRow,
     in spans: ChunkSeq[u64],
+    in modes: ReadModes,
     inout ops: ChunkSeq[u64]
 ) -> u64 {
     let op = inst.op;
@@ -639,8 +784,22 @@ fn operands(
         );
         path_words(in l.program, l.program.op(add(a, READ_PATH)), inout ops);
         let n = l.program.op(add(a, READ_COUNT));
-        ops.push(n);
+        let first = if n > 1 {
+            first_mode(in modes, a)
+        } else {
+            NONE64
+        };
+        ops.push(
+            if first == NONE64 {
+                n
+            } else {
+                n | MIXED_PROJECTIONS
+            }
+        );
         for i in 0..n {
+            if first != NONE64 {
+                ops.push(widen_u64(u8_at(in modes.passes, add(first, i))));
+            }
             path_words(in l.program, l.program.op(add(add(a, READ_PROJECTIONS), i)), inout ops);
         }
         return IC_READ;
@@ -797,6 +956,7 @@ fn function(
     in calls: ChunkSeq[u64],
     in views: ChunkSeq[u64],
     in initializers: ChunkSeq[u64],
+    in modes: ReadModes,
     inout body: IrBody
 ) {
     let f = l.program.function(fi);
@@ -924,7 +1084,7 @@ fn function(
             body.words.push(if i.has_token != 0 { i.tin } else { 0 });
             body.words.push(if i.has_token != 0 { i.tout } else { 0 });
             let mut ops = ChunkSeq::new[u64]();
-            let code = operands(inout l, world_fns, i, in initializers, inout ops);
+            let code = operands(inout l, world_fns, i, in initializers, in modes, inout ops);
             body.words.push(code);
             body.words.extend(in ops.as_slice());
         }
@@ -947,7 +1107,8 @@ pub fn ir_body(
     check_local_returns: bool,
     in calls: ChunkSeq[u64],
     in views: ChunkSeq[u64],
-    in initializers: ChunkSeq[u64]
+    in initializers: ChunkSeq[u64],
+    in modes: ReadModes
 ) -> IrBody {
     let mut body = IrBody { words: ChunkSeq::new[u64]() };
     let mut nonlinear = ChunkSeq::new[u64]();
@@ -978,6 +1139,7 @@ pub fn ir_body(
                     in calls,
                     in views,
                     in initializers,
+                    in modes,
                     inout body
                 );
                 break;

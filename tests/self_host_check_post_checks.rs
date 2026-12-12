@@ -518,6 +518,108 @@ fn yield_from_generators_answer_rust_rows() {
     }
 }
 
+/// Exercise the complete checker. Neither a decline nor an empty report
+/// in place of a write error is an answer to the differential.
+#[test]
+fn checked_guard_reads_and_shared_writes_match_rust() {
+    const ELEMENT_READS: &str = "fn inspect(in bytes: Slice[u8]) -> bool { let Option::Some(first) = bytes[? 0] else { return false; }; first == bytes.last().unwrap_or(0u8) }";
+    const FIELD_READ: &str = "struct Header { values: ChunkSeq[u8] } fn size(in header: Header) -> u64 { header.values.as_slice().len() }";
+    const OWNED_GUARD: &str = "fn width() -> u64 { let data = ChunkSeq::new[u64](); let value: Result[ChunkSeq[u64], bool] = Result::Ok(data); match value { Result::Ok(items) if items.len() > 2 => 2, Result::Ok(items) => items.len(), _ => 0, } }";
+    const VIEW_GUARD: &str = "struct Line { tag: u64, text: ChunkSeq[u8] } fn matches(in lines: ChunkSeq[Line]) -> u64 { match lines.try_get(0) { Option::Some(line) if line.tag == 3 && line.text.len() > 0 => 1, _ => 0, } }";
+    const WRITE_AFTER_READ: &str = "fn bad(in data: ChunkSeq[u64]) { let previous = data.last(); data = ChunkSeq::new[u64](); }";
+    const SHARED_WRITE: &str = "E0307";
+    for source in [ELEMENT_READS, FIELD_READ, OWNED_GUARD, VIEW_GUARD] {
+        let expected = rust(source).expect("parses");
+        assert!(expected.is_empty(), "{source}");
+        assert_eq!(all(source), Ok(hybrid_fields(&expected)), "{source}");
+    }
+    let expected = rust(WRITE_AFTER_READ).expect("parses");
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].code, SHARED_WRITE);
+    assert_eq!(all(WRITE_AFTER_READ), Ok(hybrid_fields(&expected)));
+}
+
+/// A projected loan may share one field with a second argument while
+/// reserving a sibling. The projection order in the call is irrelevant.
+#[test]
+fn mixed_projection_loans_match_rust() {
+    for (source, code) in [
+        (
+            "copy struct Bounds { n: u64 } copy struct Pair { used: u64, max: Bounds } fn bump(p.{inout used, max}: Pair, m: Bounds) -> u64 { p.used = p.used +% 1; p.used +% p.max.n +% m.n } fn run(inout p: Pair) -> u64 { bump(p.{max, inout used}, p.max) }",
+            None,
+        ),
+        (
+            "copy struct Bounds { n: u64 } copy struct Pair { used: u64, max: Bounds } fn bump(p.{inout used, max}: Pair, m: Bounds) -> u64 { p.used = p.used +% 1; p.used +% p.max.n +% m.n } fn run(inout p: Pair) -> u64 { bump(inout p, p.max) }",
+            None,
+        ),
+        (
+            "copy struct Pair[T: copy] { a: u64, b: T } fn bump[T: copy](p.{inout a, b}: Pair[T]) { p.a = p.a +% 1; } fn run(inout p: Pair[u64]) { bump[u64](p.{b, inout a}); }",
+            None,
+        ),
+        (
+            "copy struct Bounds { n: u64 } copy struct Pair { used: u64, max: Bounds } fn bad(p.{inout used, max}: Pair) { p.max.n = 2; }",
+            Some("E0307"),
+        ),
+    ] {
+        let rows = rust(source).expect("parses");
+        assert_eq!(rows.first().map(|row| row.code.as_str()), code, "{source}");
+        assert_eq!(all(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+/// The checker must decline if it cannot reproduce the complete error.
+/// The aggregate argument may be lent by address and is not a scalar read.
+#[test]
+fn mixed_projection_conflicts_fail_closed() {
+    const PARAMETER: &str = "ownership-parameter";
+    const CALL: &str = "ownership-call";
+    for (source, code, refusal) in [
+        (
+            "copy struct Pair { a: u64, b: u64 } fn f(p.{inout a, b}: Pair) {} fn bad(inout p: Pair) { f(p.{a, inout b}); }",
+            "E0308",
+            PARAMETER,
+        ),
+        (
+            "copy struct Pair { a: u64, b: u64 } fn f(p.{inout a, b}: Pair) {} fn bad(inout p: Pair) { f(p.{inout a, inout a}); }",
+            "E0308",
+            PARAMETER,
+        ),
+        (
+            "copy struct Pair { a: u64, b: u64 } fn f(inout p: Pair) {} fn bad(inout p: Pair) { f(p.{inout a, b}); }",
+            "E0308",
+            PARAMETER,
+        ),
+        (
+            "copy struct Bounds { n: u64 } copy struct Pair { used: u64, max: Bounds } fn bump(p.{inout max, used}: Pair, m: Bounds) -> u64 { p.used +% m.n } fn run(inout p: Pair) -> u64 { bump(p.{inout max, used}, p.max) }",
+            "E0301",
+            CALL,
+        ),
+        (
+            "copy struct Pair { a: u64, b: u64 } fn change(inout n: u64) { n = 4; } fn bad(p.{inout a, b}: Pair) { change(inout p.b); }",
+            "E0307",
+            PARAMETER,
+        ),
+        (
+            "copy struct Triple { a: u64, b: u64, c: u64 } fn bad(p.{inout a, b}: Triple) -> u64 { p.c }",
+            "E0304",
+            PARAMETER,
+        ),
+    ] {
+        let rows = rust(source).expect("parses");
+        assert_eq!(rows[0].code, code, "{source}");
+        match all(source) {
+            Ok(fields) => assert_eq!(fields, hybrid_fields(&rows), "{source}"),
+            // The refusal names its kind first, then where it fired.
+            Err(reason) => {
+                let kind = reason
+                    .split_once(' ')
+                    .map_or(reason.as_str(), |(kind, _)| kind);
+                assert_eq!(kind, refusal, "{source}: {reason}");
+            }
+        }
+    }
+}
+
 /// `use` imports outside a package: `check::check` reports each as E0110
 /// after the post-checks' own rows, so the chain answers them once the front
 /// end is clean.

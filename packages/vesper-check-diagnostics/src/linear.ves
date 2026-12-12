@@ -18,8 +18,8 @@
 use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD};
 use @vesper/check-core-typing::exprs::{
     Ck, Ex, FROZEN_UNTYPED_CALLEE, answered_diagnostic, answered_function, checked_mode_at,
-    effect_decl, ex_site, fn_index, frozen_fact, is_box_new, is_capability_effect, place_of,
-    region_call_at
+    effect_decl, ex_site, fn_index, frozen_fact, is_box_new, is_capability_effect, match_guard,
+    place_of, region_call_at
 };
 use @vesper/check-core-typing::methods::{
     conversion_of,
@@ -2338,6 +2338,57 @@ fn if_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     join(inout ck, inout st, in left, in right, true, ex.start, ex.end);
 }
 
+// In a guard, every arm binding is borrowed and no existing binding can
+// move or be modified (E0215). Prove this for scalar predicates on places,
+// including reads of lengths. A user method called len, an indexed place
+// with an effectful index, and any operation outside this proof decline.
+fn guard_read(in ck: Ck, e: u32) -> bool {
+    let x = ck.ex(e);
+    if x.kind == E_INT || x.kind == E_FLOAT || x.kind == E_BOOL {
+        return true;
+    }
+    if x.kind == E_BINARY {
+        return x.y >= BINARY_EQ
+            && x.y <= BINARY_OR
+            && guard_read(in ck, x.x)
+            && guard_read(in ck, x.z);
+    }
+    let mut path = ChunkSeq::new[u32]();
+    if x.kind == E_NAME || x.kind == E_FIELD {
+        return known_scalar(in ck, ex_type(in ck, e)) && place_of(in ck, e, inout path) != NONE32;
+    }
+    if x.kind != E_CALL || x.n != 0 || x.m != 0 {
+        return false;
+    }
+    let callee = ck.ex(x.x);
+    if callee.kind != E_FIELD || !is_method(in ck, callee.y, SEQ_LEN) {
+        return false;
+    }
+    let ty = ex_type(in ck, callee.x);
+    ty != NONE32
+        && (is_seq_or_slice(in ck, ty) || is_text(in ck, ty))
+        && place_of(in ck, callee.x, inout path) != NONE32
+}
+
+// The span and loan pass recorded by element_view_scrutinee for a call
+// such as xs.try_get(i). The match borrows its payloads through the arms.
+const ELEMENT_VIEW_WORDS: u64 = 3;
+
+fn views_element(in ck: Ck, scrutinee: Ex) -> bool {
+    if scrutinee.kind != E_CALL {
+        return false;
+    }
+    for i in 0..ck.views.len() / ELEMENT_VIEW_WORDS {
+        let base = wrapping_mul(i, ELEMENT_VIEW_WORDS);
+        if u64_at(in ck.views, base) == scrutinee.start
+            && u64_at(in ck.views, wrapping_add(base, 1)) == scrutinee.end
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     let scrutinee = ck.ex(ex.x);
     if scrutinee.kind == E_INDEX {
@@ -2357,6 +2408,7 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         && !bound_at(in st, at).owned
         && mode_at(inout ck, scrutinee_ty, st.scope) != TyMode::Copy;
     walk(inout ck, inout st, ex.x, !borrowed);
+    let view = views_element(in ck, scrutinee);
     let original = copy_binds(in st.binds);
     let floor = original.len();
     let saved_branch_floor = st.branch_floor;
@@ -2372,22 +2424,46 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         };
         st.binds = copy_binds(in original);
         st.branch_floor = floor;
-        bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed);
+        bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed && !view);
         st.branches = wrapping_add(st.branches, 1);
-        walk(inout ck, inout st, arm.body, true);
+        // The synthetic if and its empty else have no type. Check the
+        // actual condition and only join the returning arm's bindings.
+        let guarded = match_guard(in ck, arm.body);
+        let body = if guarded == NONE32 {
+            arm.body
+        } else {
+            let condition = ck.ex(arm.body).x;
+            let ty = ex_type(in ck, condition);
+            if ty == NONE32
+                || ck.ctx.types.name(ty) != ck.ctx.world.k.bool_
+                || !guard_read(in ck, condition)
+                || (view && !guard_read(in ck, guarded))
+            {
+                st.ok = false;
+                return;
+            }
+            let before = consumed_count(in st);
+            walk(inout ck, inout st, condition, true);
+            if !st.ok || consumed_count(in st) != before {
+                st.ok = false;
+                return;
+            }
+            guarded
+        };
+        walk(inout ck, inout st, body, true);
         st.branches = wrapping_sub(st.branches, 1);
         st.branch_floor = saved_branch_floor;
         let arm_body = ck.ex(arm.body);
         exhaust_report(inout ck, inout st, floor, arm_body.start, arm_body.end);
         st.binds.truncate(floor);
-        let body_ty = ex_type(in ck, arm.body);
+        let body_ty = ex_type(in ck, body);
         if body_ty == NONE32 {
             st.ok = false;
         }
         if !st.ok {
             return;
         }
-        if never_of(in ck, arm.body) {
+        if never_of(in ck, body) {
             continue;
         }
         if have {

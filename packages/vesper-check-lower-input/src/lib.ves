@@ -118,7 +118,7 @@ pub use self::editor_proof::{EditorProof, FOREIGN_START};
 pub use self::editor_lens::{EditorLens, HoverRows, editor_lens_empty};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
-use self::ircheck::{ir_body, name_ranks, sorted_syms};
+use self::ircheck::{ir_body, name_ranks, read_modes, sorted_syms};
 use self::isa::{isa_input};
 pub use self::lint_input::{
     LINT_DECLINED_BODY, LINT_DECLINED_CALLEE, LINT_DECLINED_FUNCTIONS, LINT_DECLINED_SURFACE,
@@ -1418,16 +1418,20 @@ fn identity(n: u64) -> ChunkSeq[u32] {
 // (then functions lowered and skipped), then the IR check's status, and
 // after `PRODUCED` its diagnostics (`ir_check_words`' format). Without
 // `with_program` a decline of the IR check is the answer's first word.
-fn lower_and_check(in source: Str, with_program: bool) -> ChunkSeq[u64] {
-    check_lowered(in lower_input(in source), with_program, false)
+fn lower_and_check(in source: Str, with_program: bool, check_local_returns: bool) -> ChunkSeq[u64] {
+    let a = lower_source(in source).ast;
+    let mut code = PRODUCED;
+    let mut t = match typed_lowering_of(in source, in a, inout code) {
+        Option::Some(t) => t,
+        Option::None => return status(code),
+    };
+    check_lowered(inout t, with_program, check_local_returns)
 }
 
-// `lower_and_check` of a lowering input already built.
-fn check_lowered(
-    in lowering: LowerInput,
-    with_program: bool,
-    check_local_returns: bool
-) -> ChunkSeq[u64] {
+// Keep the typed module until the IR check has recovered the per-path
+// passes omitted by Place IR's uniform pass word.
+fn check_lowered(inout t: Typed, with_program: bool, check_local_returns: bool) -> ChunkSeq[u64] {
+    let lowering = lower_typed(inout t);
     let first = word_at(in lowering.words, 0);
     if first != PRODUCED {
         return status(first);
@@ -1452,25 +1456,25 @@ fn check_lowered(
         r#out.push(program.len());
         r#out.extend(in program.as_slice());
     }
-    let mut check_status = PRODUCED;
-    if l.skipped != 0 {
-        check_status = DECLINED_LOWERING;
-    }
+    let modes = match read_modes(inout t.ck, in t.w.s.module, in l) {
+        Option::Some(modes) => modes,
+        Option::None => {
+            if with_program {
+                r#out.push(DECLINED_LOWERING);
+                return r#out;
+            }
+            return status(DECLINED_LOWERING);
+        },
+    };
     let body = ir_body(
         inout l,
         world_fns,
         check_local_returns,
         in lowering.calls,
         in lowering.views,
-        in lowering.initializers
+        in lowering.initializers,
+        in modes
     );
-    if check_status != PRODUCED {
-        if with_program {
-            r#out.push(check_status);
-            return r#out;
-        }
-        return status(check_status);
-    }
     // Names and types are the context's own: identity maps.
     let mut tail = name_ranks(in l.ctx.names);
     tail.extend(in body.words.as_slice());
@@ -1491,19 +1495,19 @@ fn check_lowered(
 // (`lower_input_words`' codes, `DECLINED_LOWERING`,
 // `DECLINED_OPEN_ROW_CALL` or `DECLINED_ELEMENT_VIEW`).
 pub fn ir_check_from_source(in source: Str) -> ChunkSeq[u64] {
-    lower_and_check(in source, false)
+    lower_and_check(in source, false, false)
 }
 
 // Ghost computations must discharge their linear frame on explicit returns
 // as well as on the final expression.
 pub fn ir_check_ghost_from_source(in source: Str) -> ChunkSeq[u64] {
-    check_lowered(in lower_input(in source), false, true)
+    lower_and_check(in source, false, true)
 }
 
 // `ir_check_from_source` with the lowered program ahead of the IR check's
 // answer (the differential's entry, tests/self_host_check_lower_input.rs).
 pub fn lower_check_words(in source: Str) -> ChunkSeq[u64] {
-    lower_and_check(in source, true)
+    lower_and_check(in source, true, false)
 }
 
 // @vesper/check-effects' input from a typed world (`encode_world` of
@@ -1839,7 +1843,7 @@ fn post_checks_typed(
     }
     const_diagnostics(inout t.ck.ctx, in t.w, inout post);
     if post.len() == 0 {
-        let checked = check_lowered(in lower_typed(inout t), false, false);
+        let checked = check_lowered(inout t, false, false);
         let ir_first = word_at(in checked, 0);
         if ir_first != PRODUCED {
             return post_declined_code(ir_first);
