@@ -18,9 +18,7 @@
 // and scanned for their name and linked symbols, and `// @export vsys
 // <Library>` links name their handlers and Rust paths.
 //
-// Not yet covered, and declined (the caller builds with the Rust CLI):
-// inline `// @export vsys direct` bodies, generic instances (`// @export
-// instance`), `Box` types and `fip` functions (the caller slot).
+// Functions that might use a caller-provided Box slot still decline.
 
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types, display, substitute, substitute_row, vars_new};
@@ -67,8 +65,9 @@ pub const DECLINE_VSYS: u8 = 2;
 pub const DECLINE_DIRECTIVES: u8 = 3;
 // The program names a `Box` type that Stage 2 does not declare.
 pub const DECLINE_BOX: u8 = 4;
-// A public function is `fip`.
+// A public `@fip` function may need a caller slot.
 pub const DECLINE_FIP: u8 = 5;
+const BOX_NEW_IN_CALLER: Str = "Box::new_in_caller";
 // The planner refused the library (`ExportFiles` only).
 pub const DECLINE_REFUSED: u8 = 6;
 // The package has syntax or assembly errors.
@@ -194,6 +193,7 @@ const ARCH_TOKEN: Str = "@ARCH@";
 const LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
 const LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
 const MACOS_AARCH64: Str = "aarch64-apple-darwin";
+const MACOS_X86_64: Str = "x86_64-apple-darwin";
 const WINDOWS_X86_64: Str = "x86_64-pc-windows-msvc";
 const LINUX_RISCV64: Str = "riscv64gc-unknown-linux-gnu";
 const OS_LINUX: Str = "linux";
@@ -1206,12 +1206,42 @@ fn text_of(in s: Str) -> ChunkSeq[u8] {
     o
 }
 
-// The target OS (`linux`, `macos`, `windows`) of `triple`, as Stage 2's
-// loader takes it, or empty for a target without `.vsys` support.
+// The target OS as Stage 2's loader takes it. An object target need not
+// have a corresponding entry in Rust's VSYS_TARGETS.
 pub fn target_os(in triple: Slice[u8]) -> ChunkSeq[u8] {
-    match target_of(in triple) {
+    match object_target(in triple) {
         Option::Some(t) => t.os,
         Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// Intel Mach-O is an object format supported by both writers. There is
+// no corresponding descriptor ABI. Keep it out of the foreign link plan.
+fn object_target(in triple: Slice[u8]) -> Option[Target] {
+    let mut t = ChunkSeq::new[u8]();
+    t.extend(in triple);
+    if same_bytes(in t, MACOS_X86_64) {
+        return Option::Some(Target {
+            triple: t,
+            abi: ChunkSeq::new[u8](),
+            os: text_of(OS_MACOS),
+            arch: text_of(ARCH_X86_64)
+        });
+    }
+    target_of(in triple)
+}
+
+test {
+    fn test_intel_macos_has_objects_without_foreign_descriptors() -> bool {
+        let triple = MACOS_X86_64.as_bytes();
+        let os = target_os(in triple);
+        if !same_bytes(in os, in OS_MACOS) || link_target_known(in triple) {
+            return false;
+        }
+        match target_for(in os.as_slice(), in triple) {
+            Option::Some(_) => false,
+            Option::None => link_target_known(in MACOS_AARCH64.as_bytes()),
+        }
     }
 }
 
@@ -1739,14 +1769,17 @@ fn host_target_of(in os: Slice[u8]) -> Option[Target] {
     Option::None
 }
 
-// The target a build lowers `.vsys` imports for: `triple` when it names a
-// target `.vsys` libraries support (Rust `VSYS_TARGETS`), else the host
-// triple of `os` (`host_target_of`). An empty `triple` is a build with no
-// `--target` handed an OS only.
+// An explicit Intel Mach-O target must never pick up the arm64 host's
+// descriptors. OS-only requests still use the host triple.
 fn target_for(in os: Slice[u8], in triple: Slice[u8]) -> Option[Target] {
     if triple.len() != 0 {
-        match target_of(in triple) {
-            Option::Some(t) => return Option::Some(t),
+        match object_target(in triple) {
+            Option::Some(t) => {
+                if t.abi.len() == 0 {
+                    return Option::None;
+                }
+                return Option::Some(t);
+            },
             Option::None => {},
         }
     }
@@ -2223,7 +2256,7 @@ fn export_plan_input_discovered(
     in discovery: Option[PackageGraph],
     inout reuse: ExportReuse
 ) -> PlanInput eff [Ffi[StdFs]] {
-    let target = match target_of(in triple) {
+    let target = match object_target(in triple) {
         Option::Some(t) => t,
         Option::None => {
             return declined(DECLINE_TARGET);
@@ -2273,6 +2306,9 @@ fn export_plan_input_discovered(
         Option::Some(graph) => discovered_vsys_paths(in graph),
         Option::None => return declined(DECLINE_LOAD),
     };
+    if target.abi.len() == 0 && (plain.inline.len() != 0 || vsys_paths.len() != 0) {
+        return declined(DECLINE_TARGET);
+    }
     for vi in 0..vsys_paths.len() {
         let path = expand_path(in token(in vsys_paths, vi), in target);
         let text = match read_file(in path.as_slice()) {
@@ -2427,7 +2463,27 @@ fn export_plan_input_discovered(
             continue;
         }
         if f.fip {
-            return declined(DECLINE_FIP);
+            // Rust's fip::caller_slot_functions seeds the set with direct
+            // uses of Box::new_in_caller and propagates it only through
+            // Box-returning tail calls. Prove both impossible. Check the
+            // assembled name table so nested uses cannot escape the test.
+            let result = cp.types.node(f.result);
+            if f.body == NONE32
+                || result.kind != TyKind::Named
+                || result.name == cp.world.k.box_
+                || result.n != 0
+                || f.gn != 0
+            {
+                return declined(DECLINE_FIP);
+            }
+            match front.modules.try_get(w(f.mod_idx)) {
+                Option::Some(m) => {
+                    if let Option::Some(_) = m.ast.names.lookup(in BOX_NEW_IN_CALLER) {
+                        return declined(DECLINE_FIP);
+                    }
+                },
+                Option::None => return declined(DECLINE_FIP),
+            }
         }
         insert_by_name(inout exported, in cp.fns, in cp.names, fi);
     }
@@ -2533,7 +2589,7 @@ fn export_plan_input_discovered(
                 funcs.push(id);
             }
         }
-        // No caller slot: `fip` functions are declined.
+        // No caller slot: potential slot users were declined above.
         funcs.push(0);
         funcs.push(w(f.pn));
         for pi in 0..w(f.pn) {

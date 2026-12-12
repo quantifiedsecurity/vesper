@@ -156,6 +156,7 @@ fn build(
             binding: String::from_utf8(read(&binding)).expect("UTF-8 binding"),
         })
     } else {
+        assert_eq!(out.status.code(), Some(1), "compiler failed: {out:?}");
         Err(format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -376,4 +377,31 @@ fn visibility_is_read_from_tokens() {
         .unwrap_or_else(|e| panic!("exports: {e}"))
         .interface;
     assert_eq!(names(&i), ["one", "two"]);
+}
+
+#[test]
+fn fip_exports_distinguish_plain_results_from_caller_slots() {
+    let Some(compiler) = compiler() else { return };
+    let plain = "@fip\npub fn square(x: u64) -> u64 { wrapping_mul(x, x) }";
+    let slot = "@fip\npub fn allocate(x: i64) -> Box[i64] eff [] { Box::new_in_caller(x) }";
+    let forwarded = "@fip\nfn allocate(x: i64) -> Box[i64] eff [] { Box::new_in_caller(x) }
+        @fip\npub fn forward(x: i64) -> Box[i64] eff [] { allocate(x) }";
+    let library = build(&compiler, PILOT, plain, None, None)
+        .unwrap_or_else(|e| panic!("slot-free export: {e}"));
+    assert_eq!(names(&library.interface), ["square"]);
+    for source in [slot, forwarded] {
+        let reason = refusal(&compiler, source);
+        assert!(reason.contains("vesper:"), "{reason}");
+    }
+    if Backend::from_environment().unwrap() == Backend::Sh7 {
+        let reference = &qualified_compilers().1;
+        let expected = build(reference, PILOT, plain, None, None)
+            .unwrap_or_else(|e| panic!("slot-free reference: {e}"));
+        assert_eq!(library.interface, expected.interface);
+        assert_eq!(library.binding, expected.binding);
+        for source in [slot, forwarded] {
+            let reason = refusal(reference, source);
+            assert!(reason.contains("caller Box slot"), "{reason}");
+        }
+    }
 }
