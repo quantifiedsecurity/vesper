@@ -63,6 +63,7 @@ struct PlanState {
     // The vtables built so far (`Elaborator::dyn_vtables`): the object's
     // trait, the implementing type and the conformance selected.
     vt_trait: ChunkSeq[u32],
+    vt_application: ChunkSeq[u32],
     vt_ty: ChunkSeq[u32],
     vt_conf: ChunkSeq[u64],
     // Each vtable's slot targets, in the trait's method order: the
@@ -124,6 +125,7 @@ fn plan_state_new() -> PlanState {
         rw_span_end: ChunkSeq::new[u64](),
         rw_target: ChunkSeq::new[u32](),
         vt_trait: ChunkSeq::new[u32](),
+        vt_application: ChunkSeq::new[u32](),
         vt_ty: ChunkSeq::new[u32](),
         vt_conf: ChunkSeq::new[u64](),
         vt_slot_start: ChunkSeq::new[u32](),
@@ -151,8 +153,22 @@ fn plan_state_new() -> PlanState {
 }
 
 // The index of the vtable of `ty` as `dyn tr` in `plan`, or `NONE32`.
-fn find_vtable(in sess: PactSession, in plan: PlanState, tr: u32, ty: u32) -> u32 {
+fn find_vtable(
+    in sess: PactSession,
+    in plan: PlanState,
+    tr: u32,
+    ty: u32,
+    application: u32
+) -> u32 {
     for i in 0..plan.vt_trait.len() {
+        let other = u32_at(in plan.vt_application, i);
+        if other != application
+            && (other == NONE32
+                || application == NONE32
+                || !same_type(in sess.ctx.types, sess.syms, other, application))
+        {
+            continue;
+        }
         if u32_at(in plan.vt_trait, i) == tr
             && same_type(in sess.ctx.types, sess.syms, u32_at(in plan.vt_ty, i), ty)
         {
@@ -818,13 +834,14 @@ fn plan_dyn_coercions(
             in context,
             ty,
             tr,
+            NONE32,
             depth,
             span_start,
             span_end,
             inout plan,
             inout errors
         );
-        let vtable = find_vtable(in sess, in plan, tr, ty);
+        let vtable = find_vtable(in sess, in plan, tr, ty, NONE32);
         record_dyn_param(
             inout plan,
             caller_sym,
@@ -911,8 +928,20 @@ fn carries_function(in types: Types, in decls: Decls, ty: u32, depth: u64) -> bo
 
 // Whether a vtable slot of `trait_row`'s method `sig` for `ty` passes a
 // function value: its receiver or another parameter, or its result.
-fn slot_carries_function(inout sess: PactSession, in sig: Sig, ty: u32) -> bool {
+fn slot_carries_function(
+    inout sess: PactSession,
+    in sig: Sig,
+    ty: u32,
+    row: TraitRow,
+    in args: ChunkSeq[u32]
+) -> bool {
     let mut vars = vars_new();
+    for i in 0..w(row.gen_count) {
+        if i < args.len() {
+            let generic = gen_at(in sess.decls.gens, add(w(row.gen_start), i));
+            vars.set(generic.name, u32_at(in args, i));
+        }
+    }
     vars.set(sess.ctx.names.intern(in "Self".as_bytes()), ty);
     vars.set(sess.ctx.names.intern(in "$Self".as_bytes()), ty);
     // The receiver is the object itself, whether or not the signature lists it.
@@ -946,6 +975,7 @@ fn plan_dyn_vtable(
     in context: CxHeader,
     ty: u32,
     tr: u32,
+    application: u32,
     depth: u64,
     span_start: u64,
     span_end: u64,
@@ -978,7 +1008,12 @@ fn plan_dyn_vtable(
     if tr_idx == NONE64 {
         return;
     }
-    let no_args = ChunkSeq::new[u32]();
+    let mut args = ChunkSeq::new[u32]();
+    if application != NONE32 {
+        for i in 0..w(sess.ctx.types.node(application).n) {
+            args.push(sess.ctx.types.arg(application, i));
+        }
+    }
     let (ok, conf_idx) = select_evidence(
         inout sess,
         in mono,
@@ -988,7 +1023,7 @@ fn plan_dyn_vtable(
         in origin_ev,
         tr,
         ty,
-        in no_args.as_slice(),
+        in args.as_slice(),
         span_start,
         span_end,
         inout errors
@@ -996,31 +1031,29 @@ fn plan_dyn_vtable(
     if !ok {
         return;
     }
-    for i in 0..plan.vt_trait.len() {
-        if u32_at(in plan.vt_trait, i) == tr
-            && same_type(in sess.ctx.types, sess.syms, u32_at(in plan.vt_ty, i), ty)
-        {
-            if u64_at(in plan.vt_conf, i) != conf_idx {
-                let mut msg = ChunkSeq::new[u8]();
-                put_str(inout msg, "cannot build a second vtable of ");
-                display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
-                put_str(inout msg, " as `dyn ");
-                put_sym_bytes(in sess.ctx.names, tr, inout msg);
-                put_str(
-                    inout msg,
-                    "` under another model: a program has one vtable per object type and type"
-                );
-                push_diag(inout errors, CODE_E0633, span_start, span_end, in msg);
-            }
-            return;
+    let existing = find_vtable(in sess, in plan, tr, ty, application);
+    if existing != NONE32 {
+        let i = w(existing);
+        if u64_at(in plan.vt_conf, i) != conf_idx {
+            let mut msg = ChunkSeq::new[u8]();
+            put_str(inout msg, "cannot build a second vtable of ");
+            display(in sess.ctx.types, in sess.ctx.names, ty, inout msg);
+            put_str(inout msg, " as `dyn ");
+            put_sym_bytes(in sess.ctx.names, tr, inout msg);
+            put_str(
+                inout msg,
+                "` under another model: a program has one vtable per object type and type"
+            );
+            push_diag(inout errors, CODE_E0633, span_start, span_end, in msg);
         }
+        return;
     }
     let trait_row = trait_at(in sess.decls, tr_idx);
     let slot_start = n32(plan.vt_slots.len());
     let mut carries = false;
     for mi in 0..w(trait_row.method_count) {
         let sig = sig_at(in sess.decls, add(w(trait_row.method_start), mi));
-        if slot_carries_function(inout sess, in sig, ty) {
+        if slot_carries_function(inout sess, in sig, ty, trait_row, in args) {
             carries = true;
         }
         let target = conformance_target(
@@ -1036,7 +1069,7 @@ fn plan_dyn_vtable(
             conf_idx,
             sig.name,
             ty,
-            in no_args,
+            in args,
             depth,
             span_start,
             span_end,
@@ -1060,6 +1093,7 @@ fn plan_dyn_vtable(
         push_diag(inout plan.late, CODE_E0630, span_start, span_end, in msg);
     }
     plan.vt_trait.push(tr);
+    plan.vt_application.push(application);
     plan.vt_ty.push(ty);
     plan.vt_conf.push(conf_idx);
 }
@@ -1271,7 +1305,12 @@ fn plan_body(
             let raw_ty = u32_at(in mono.box_ty, at);
             let subst_ty = substitute(inout sess.ctx.types, raw_ty, in origin_vars);
             let box_ty = default_type(inout sess.ctx.types, subst_ty);
-            let box_trait = u32_at(in mono.box_trait, at);
+            let mut box_trait = u32_at(in mono.box_trait, at);
+            let mut application = u32_at(in mono.box_application, at);
+            if application != NONE32 {
+                application = substitute(inout sess.ctx.types, application, in origin_vars);
+                box_trait = sess.ctx.types.node(application).name;
+            }
             plan_dyn_vtable(
                 inout sess,
                 in mono,
@@ -1283,7 +1322,8 @@ fn plan_body(
                 in origin_ev,
                 in box_context,
                 box_ty,
-                u32_at(in mono.box_trait, at),
+                box_trait,
+                application,
                 depth,
                 u64_at(in mono.box_span_start, at),
                 u64_at(in mono.box_span_end, at),
@@ -1293,7 +1333,7 @@ fn plan_body(
             plan.bx_caller.push(caller_sym);
             plan.bx_span_start.push(u64_at(in mono.box_span_start, at));
             plan.bx_span_end.push(u64_at(in mono.box_span_end, at));
-            plan.bx_vtable.push(find_vtable(in sess, in plan, box_trait, box_ty));
+            plan.bx_vtable.push(find_vtable(in sess, in plan, box_trait, box_ty, application));
         }
     }
     for i in 0..local_span_start.len() {
