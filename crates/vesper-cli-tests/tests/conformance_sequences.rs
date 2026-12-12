@@ -1,7 +1,7 @@
 //! Sequence and slice conformance cases that moved off the Rust library
 //! in S6 of #6801 (tests/seq.rs, tests/seq_bulk.rs, tests/for_sequences.rs
-//! and tests/slice_values.rs). They cover whole-module checks, runtime
-//! faults and exit statuses, executables and backend refusals.
+//! tests/str_literals.rs and tests/slice_values.rs). They cover whole-module
+//! checks, runtime faults and exit statuses, executables and backend refusals.
 #[path = "support/conformance.rs"]
 mod conformance;
 mod support;
@@ -116,6 +116,27 @@ fn main() -> u64 { 0 }"#,
 #[test]
 fn sequence_and_slice_misuse_is_rejected() {
     assert_all_rejected(REJECTED);
+}
+
+#[test]
+fn only_static_text_may_be_returned_as_str() {
+    // A parameter view, a bound view and run-time text are not static.
+    for (index, source) in [
+        "fn f(in s: Str) -> Str { s } fn main() -> u64 { 0 }",
+        "fn f(in s: String) -> Str { let v = s.as_str(); v } fn main() -> u64 { 0 }",
+        "fn f(k: u8) -> Str { if k == 0 { \"a\" } else { let s = \"b\"; s } } fn main() -> u64 { 0 }",
+        "fn f(in s: Str) -> Str { return s; } fn main() -> u64 { 0 }",
+        "fn f() -> Option[Str] { Option::None } fn main() -> u64 { 0 }",
+    ].into_iter().enumerate() {
+        assert_rejected(&format!("non_static_text_{index}"), source, "E1530", "");
+    }
+    // A view of a mutable local freezes it while the view is in scope.
+    assert_rejected(
+        "borrowed_text_freezes_source",
+        "fn main() -> u64 { let mut s = String::new(); let v = s.as_bytes(); s.push_str(\"x\"); v.len() }",
+        "E1531",
+        "",
+    );
 }
 
 #[test]

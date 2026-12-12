@@ -4,31 +4,11 @@
 //! (`let w = ".ves".as_bytes();`), and `a.cmp(in b)` orders byte views
 //! three-way like `memcmp`.
 mod ergonomics_support;
-use ergonomics_support::{agree, rejects};
+use ergonomics_support::agree;
 
-// The standalone literal cases now run in tests/vesper/str_literals.
-// Keep the static text checks until Stage 2 also reports the borrowed
-// local move. The generated comparison matrix uses Rust slice ordering
-// as its oracle until the retirement tag.
-
-#[test]
-fn only_static_text_may_be_returned_as_str() {
-    // A parameter view, a bound view and run-time text are not static.
-    for source in [
-        "fn f(in s: Str) -> Str { s } fn main() -> u64 { 0 }",
-        "fn f(in s: String) -> Str { let v = s.as_str(); v } fn main() -> u64 { 0 }",
-        "fn f(k: u8) -> Str { if k == 0 { \"a\" } else { let s = \"b\"; s } } fn main() -> u64 { 0 }",
-        "fn f(in s: Str) -> Str { return s; } fn main() -> u64 { 0 }",
-        "fn f() -> Option[Str] { Option::None } fn main() -> u64 { 0 }",
-    ] {
-        rejects(source, "E1530");
-    }
-    // A view of a mutable local freezes it while the view is in scope.
-    rejects(
-        "fn main() -> u64 { let mut s = String::new(); let v = s.as_bytes(); s.push_str(\"x\"); v.len() }",
-        "E1531",
-    );
-}
+// The literal programs live in tests/vesper/str_literals. The CLI suite
+// checks view lifetimes. Keep this generated matrix until the retirement
+// tag because it uses Rust slice ordering as the comparison oracle.
 
 /// A deterministic byte generator (SplitMix64).
 fn next(state: &mut u64) -> u64 {
