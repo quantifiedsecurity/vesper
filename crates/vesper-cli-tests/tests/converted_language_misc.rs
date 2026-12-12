@@ -1,4 +1,4 @@
-//! Cases converted from tests/{or_patterns,value_enums,loops,tuple_analysis}.rs that the Vesper
+//! Cases converted from the contextual name, effect, pattern, enum, loop and tuple tests that the Vesper
 //! test suite (tests/vesper) cannot hold: syntax errors, item-level diagnostics and multi-file
 //! packages. Programs and expectations are the Rust tests'; they run through the `vesper` binary.
 //! The JIT and AOT agreement checks of those tests are dropped (the engine is the evaluator).
@@ -128,6 +128,34 @@ fn run(path: &Path) -> String {
 /// The codes for a package directory, as `vesper check` reports them.
 fn package_codes(dir: &Path) -> Vec<String> {
     codes(&check(dir))
+}
+
+// ---- contextual_eff and contextual_names ----------------------------------------------------
+
+#[test]
+fn eff_without_a_row_after_a_signature_is_still_an_error() {
+    is_syntax_error("fn f() -> u64 eff { 1 }");
+}
+
+#[test]
+fn keywords_still_work_and_reserved_words_stay_errors() {
+    accepted("effect E { fn e() -> u64; }");
+    accepted("linear effect E { fn e() -> u64; }");
+    for word in ["in", "match", "struct"] {
+        let scratch = single(&format!("fn {word}() -> u64 {{ 1 }}"));
+        let output = check(&scratch.path().join("main.ves"));
+        assert!(!output.status.success(), "{word}");
+        let diagnostics: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let expected = format!(
+            "expected a lower-case identifier, found the keyword `{word}`, which cannot be a name"
+        );
+        assert!(
+            diagnostics.iter().any(
+                |diagnostic| diagnostic["code"] == "E0002" && diagnostic["message"] == expected
+            ),
+            "{word}: {diagnostics:?}"
+        );
+    }
 }
 
 // ---- or_patterns ---------------------------------------------------------------------------

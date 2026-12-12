@@ -94,12 +94,6 @@ fn a_closure_body_may_start_with_a_name_eff() {
     );
 }
 
-#[test]
-fn eff_without_a_row_after_a_signature_is_still_an_error() {
-    let p = parser::parse("fn f() -> u64 eff { 1 }");
-    assert!(!p.diagnostics.is_empty());
-}
-
 /// The fixture the front end v2 differential parses also checks and runs.
 #[test]
 fn the_differential_fixture_runs() {

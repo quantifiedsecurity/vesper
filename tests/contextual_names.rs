@@ -246,34 +246,6 @@ fn main() -> u64 {
     );
 }
 
-/// `effect` still declares effects, and keywords that stay reserved keep
-/// their message.
-#[test]
-fn keywords_still_work_and_reserved_words_stay_errors() {
-    assert!(
-        parser::parse("effect E { fn e() -> u64; }")
-            .diagnostics
-            .is_empty()
-    );
-    assert!(
-        parser::parse("linear effect E { fn e() -> u64; }")
-            .diagnostics
-            .is_empty()
-    );
-    // `copy` and `affine` are contextual names since SH5 lane 4 (#1327,
-    // tests/sh5_parser_gaps.rs).
-    for word in ["in", "match", "struct"] {
-        let p = parser::parse(&format!("fn {word}() -> u64 {{ 1 }}"));
-        assert!(
-            p.diagnostics
-                .iter()
-                .any(|d| d.message.contains("which cannot be a name")),
-            "{word}: {:?}",
-            p.diagnostics
-        );
-    }
-}
-
 /// The fixture the front end v2 and AST differentials parse also checks and
 /// runs.
 #[test]
