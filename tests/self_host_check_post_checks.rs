@@ -1236,6 +1236,23 @@ const WHOLE_PROGRAM_SOURCES: &[&str] = &[
     "struct C { n: i64 }\ntrait Next { fn next(inout self) -> i64; }\nimpl Next for C { fn next(in self) -> i64 { self.n } }\nstruct Shared { x: u64 }\nconst Shared: u64 = 1;\nfn main() -> i64 { 0 }\n",
 ];
 
+/// Use the full CLI chain here. The front-end-only differential hands
+/// Str placement to the world checks before it can report the loop error.
+#[test]
+fn invalid_iterables_match_rust() {
+    let dir = check_harness::repo().join("tests/reject/for_sequences");
+    for fixture in [
+        "rejected_loops_7.ves",
+        "rejected_loops_8.ves",
+        "rejected_loops_9.ves",
+    ] {
+        let source = std::fs::read_to_string(dir.join(fixture)).unwrap();
+        let expected = rust(&source).expect(fixture);
+        assert!(expected.iter().any(|d| d.code == "E0213"), "{fixture}");
+        assert_eq!(all(&source), Ok(hybrid_fields(&expected)), "{fixture}");
+    }
+}
+
 #[test]
 fn whole_program_rejections_match_rust() {
     let mut sources: Vec<(String, String)> = REJECT_FIXTURES
