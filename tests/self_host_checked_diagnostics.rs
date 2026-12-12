@@ -5157,6 +5157,20 @@ const ABORT_FINDING_SOURCES: &[(&str, bool)] = &[
 ];
 
 #[test]
+fn generator_abort_matches_rust() {
+    let source = "linear struct Ticket {}
+        fn finish(sink ticket: Ticket) { let Ticket {} = ticket; }
+        linear gen fn items(sink ticket: Ticket, abort: bool) -> u64 eff [Fail[RuntimeError]] {
+            yield 1;
+            if abort { Fail::raise(RuntimeError::DivisionByZero); }
+            finish(sink ticket);
+        }";
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0402"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
+
+#[test]
 fn abort_findings_match_rust_or_decline() {
     let mut tally = Tally {
         clean_means_clean: true,
