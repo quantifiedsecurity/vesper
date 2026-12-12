@@ -1,0 +1,115 @@
+// Wall-clock execution of a compiler-validated pair of linked images.
+// Both images stay live across the warmups and all measured epochs.
+use @vesper/bench::{PortError};
+use @vesper/bench-kernel::{Kernel, KernelError, Scalar, invoke, unload, run_count};
+use @vesper/tool-bench::{Arm, Config, Failure, Report, WindowHost, run_abba};
+use @vesper-std/process::monotonic_nanos;
+
+// One error slot per experiment: the first failing call stops its window.
+const CALLBACK_ERROR: u64 = 1;
+
+pub enum Measurement {
+    Timed(Report),
+    WindowFailure(Failure),
+    MeasurementFailure(PortError)
+}
+
+pub copy struct ArmEvidence {
+    // Native calls during this measurement, excluding any preflight probes.
+    pub calls: u64,
+    pub last: Option[Scalar],
+    pub close: Result[Unit, KernelError]
+}
+
+pub struct Evidence {
+    pub measurement: Measurement,
+    pub baseline: ArmEvidence,
+    pub candidate: ArmEvidence,
+    pub error: Option[KernelError]
+}
+
+linear struct Images {
+    left: Kernel,
+    right: Kernel,
+    baseline: Option[Scalar],
+    candidate: Option[Scalar],
+    error: Option[KernelError]
+}
+
+fn call(inout images: Images, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
+    let value = match arm {
+        Arm::Baseline => invoke(inout images.left),
+        Arm::Candidate => invoke(inout images.right),
+    };
+    match value {
+        Result::Ok(scalar) => {
+            match arm {
+                Arm::Baseline => {
+                    images.baseline = Option::Some(scalar);
+                },
+                Arm::Candidate => {
+                    images.candidate = Option::Some(scalar);
+                },
+            };
+            Option::None
+        },
+        Result::Err(e) => {
+            images.error = Option::Some(e);
+            Option::Some(CALLBACK_ERROR)
+        },
+    }
+}
+
+fn finish(
+    sink kernel: Kernel,
+    last: Option[Scalar],
+    prior: u64
+) -> ArmEvidence eff [Ffi[BenchImage]] {
+    let calls = wrapping_sub(run_count(in kernel), prior);
+    let close = unload(sink kernel);
+    ArmEvidence { calls: calls, last: last, close: close }
+}
+
+// Time only. The caller must also check both close results before publishing
+// a successful report. No PMU or allocation evidence is inferred here.
+pub fn measure(
+    sink left: Kernel,
+    sink right: Kernel,
+    config: Config
+) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess]] {
+    let left_prior = run_count(in left);
+    let right_prior = run_count(in right);
+    let pair = Images {
+        left: left,
+        right: right,
+        baseline: Option::None,
+        candidate: Option::None,
+        error: Option::None
+    };
+    handle WindowHost state images = pair in {
+        handle Fail[PortError] in {
+            match run_abba(config) {
+                Result::Ok(report) => Measurement::Timed(report),
+                Result::Err(e) => Measurement::WindowFailure(e),
+            }
+        } with {
+            return value => value,
+            raise(e, _k) => Measurement::MeasurementFailure(e),
+        }
+    } with {
+        return (measurement, images) => {
+            let Images { left, right, baseline, candidate, error } = images;
+            let a = finish(sink left, baseline, left_prior);
+            let b = finish(sink right, candidate, right_prior);
+            Evidence { measurement: measurement, baseline: a, candidate: b, error: error }
+        },
+        now(images, k) => k(monotonic_nanos(), sink images),
+        before_window(_inv, _count, images, k) => k(Option::None, sink images),
+        invoke(arm, images, k) => {
+            let mut pair = images;
+            let failed = call(inout pair, arm);
+            k(failed, sink pair)
+        },
+        after_window(_done, images, k) => k(Option::None, sink images),
+    }
+}

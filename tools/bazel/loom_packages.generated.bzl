@@ -27,6 +27,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-backend-checks",
     "packages/vesper-backend-checks-input",
     "packages/vesper-bench-kernel",
+    "packages/vesper-bench-kernel/timing",
     "packages/vesper-bounds-hoist",
     "packages/vesper-build-viz",
     "packages/vesper-cas-fs",
