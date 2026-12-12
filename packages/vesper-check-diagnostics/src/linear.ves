@@ -231,6 +231,8 @@ copy struct Kept {
 
 struct Proof {
     scope: u64,
+    // The end of the function being walked.
+    scope_end: u64,
     binds: ChunkSeq[Bound],
     unwinds: ChunkSeq[FailUnwind],
     // The handled bodies the walk is inside, outermost first (`handler_frames`
@@ -244,6 +246,10 @@ struct Proof {
     // The bindings a handler of a body keeps across an abort (its `kept`).
     kept: ChunkSeq[Kept],
     ok: bool,
+    // The handled bodies the walk is inside whose handler state is linear, as
+    // their depth in `frame_start` (`Checker::state_guards`): an abortable
+    // checkpoint beyond the catching handler may discard that state (E0402).
+    guards: ChunkSeq[u64],
     // The bindings below this index were bound outside the innermost loop
     // being walked (NONE64 outside loops).
     loop_floor: u64,
@@ -840,6 +846,40 @@ fn copy_binds(in binds: ChunkSeq[Bound]) -> ChunkSeq[Bound] {
     r#out
 }
 
+// Whether a value-producing expression of the function being walked is
+// linear (a call, constructor, tuple, block, `if` or `match`): a pending
+// argument may hold a linear temporary no binding names.
+fn function_has_linear(inout ck: Ck, in st: Proof) -> bool {
+    for i in 0..ck.exs.len() {
+        let at = ck.ex_start(wrapping_u32(i));
+        if at < st.scope || ck.ex_end(wrapping_u32(i)) > st.scope_end {
+            continue;
+        }
+        let ty = ex_type(in ck, wrapping_u32(i));
+        let kind = ck.ex_kind(wrapping_u32(i));
+        let produces = kind == E_CALL
+            || kind == E_STRUCT
+            || kind == E_TUPLE
+            || kind == E_BLOCK
+            || kind == E_IF
+            || kind == E_MATCH;
+        if produces && !is_never(in ck, ty) && lin_of(inout ck, st.scope, ty) == LIN_YES {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether any binding in scope is linear or of unknown mode.
+fn holds_linear(in st: Proof) -> bool {
+    for i in 0..st.binds.len() {
+        if bound_at(in st, i).lin != LIN_NO {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the binding still owes its consumption.
 fn owes(b: Bound) -> bool {
     b.owned && b.lin != LIN_NO && !b.consumed
@@ -940,6 +980,10 @@ fn exhaust_rows(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64, 
 
 // An abortable checkpoint (E0402): no owned linear binding may be live.
 fn checkpoint(inout st: Proof) {
+    if st.guards.len() != 0 {
+        st.ok = false;
+        return;
+    }
     exhaust_from(inout st, 0);
 }
 
@@ -1040,6 +1084,10 @@ fn innermost_floor(in st: Proof) -> u64 {
 // innermost handled body is not followed.
 fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32) {
     let frame = catching_frame(inout ck, in st, start, end, effect);
+    if guarded_beyond(in st, frame) {
+        st.ok = false;
+        return;
+    }
     let mut previous = NONE32;
     loop {
         let mut found = NONE64;
@@ -1089,6 +1137,19 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             binding_end: b.end
         });
     }
+}
+
+// Whether a handled body with linear state lies inside the handler that
+// catches the abort (`frame`: an index of `frame_start`, or NO_FRAME and
+// UNSURE_FRAME when none is known): those guards report the abort.
+fn guarded_beyond(in st: Proof, frame: u64) -> bool {
+    for i in 0..st.guards.len() {
+        let depth = u64_at(in st.guards, i);
+        if frame == NO_FRAME || frame == UNSURE_FRAME || depth > frame {
+            return true;
+        }
+    }
+    false
 }
 
 // The handler `frame` keeps binding `index` across the abort at `start..end`
@@ -1543,6 +1604,18 @@ fn borrowed_parameter(in ck: Ck, b: Bound) -> bool {
 // A move out of part of the place `e`: never of a linear binding (E0306,
 // or a linear value left partly consumed).
 fn part_move(inout ck: Ck, inout st: Proof, e: u32) {
+    part_place(inout ck, inout st, e, true);
+}
+
+// A write into part of the place `e` (`x.f = v`) is a borrow of the place
+// (`Usage::Borrow(Pass::Inout)`), not a move out of it: a linear binding may
+// be written through, and only the part's own mode matters (E0302 at the
+// assignment). The handlers' exact moves stay unknown, as for a move.
+fn part_write(inout ck: Ck, inout st: Proof, e: u32) {
+    part_place(inout ck, inout st, e, false);
+}
+
+fn part_place(inout ck: Ck, inout st: Proof, e: u32, moved: bool) {
     let root = place_root(in ck, e);
     if root == NONE32 {
         note_part_move(inout st, NONE64);
@@ -1552,7 +1625,7 @@ fn part_move(inout ck: Ck, inout st: Proof, e: u32) {
     if i != NONE64 {
         note_part_move(inout st, i);
     }
-    if i != NONE64 && bound_at(in st, i).lin != LIN_NO {
+    if moved && i != NONE64 && bound_at(in st, i).lin != LIN_NO {
         st.ok = false;
     }
 }
@@ -2492,7 +2565,7 @@ fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
             continue;
         }
         if i == widen_u64(sig.param_count) && ex.z != NONE32 {
-            return (P_SINK, ex_type(in ck, ex.z), false);
+            return (P_SINK, ex_type(in ck, ex.z), true);
         }
         if i >= widen_u64(sig.param_count) {
             return (P_SINK, NONE32, !abortable_effect(in ck, ex.y));
@@ -2678,7 +2751,8 @@ fn leave_handler(inout st: Proof, frame: u64) {
 }
 
 // A `handle` evaluates its state before installation. Scalar state is copy
-// and needs no linear state guard. Other state still requires its own proof.
+// and needs no linear state guard; linear state guards its handled body
+// (`guards`), and a state of no known mode is not followed.
 fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     let frame = st.frame_counter;
     st.frame_counter = wrapping_add(st.frame_counter, 1);
@@ -2687,10 +2761,16 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.frame_ends.push(ex.end);
     st.frame_floors.push(st.binds.len());
     st.frame_exact.push(true);
+    let mut guarded = false;
     if ex.z != NONE32 {
-        if !known_scalar(in ck, ex_type(in ck, ex.z)) {
-            st.ok = false;
-            return;
+        let state_ty = ex_type(in ck, ex.z);
+        if !known_scalar(in ck, state_ty) {
+            let state_lin = lin_of(inout ck, st.scope, state_ty);
+            if state_lin == LIN_UNKNOWN {
+                st.ok = false;
+                return;
+            }
+            guarded = state_lin == LIN_YES;
         }
         walk(inout ck, inout st, ex.z, true);
     }
@@ -2703,10 +2783,16 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
     let id = st.next_frame;
     st.next_frame = wrapping_add(id, 1);
+    if guarded {
+        st.guards.push(st.frame_start.len());
+    }
     st.frame_start.push(ex.start);
     st.frame_floor.push(st.binds.len());
     st.frame_id.push(id);
     walk(inout ck, inout st, ex.x, true);
+    if guarded {
+        let _depth = st.guards.pop();
+    }
     leave_handler(inout st, frame);
     let depth = wrapping_sub(st.frame_start.len(), 1);
     st.frame_start.truncate(depth);
@@ -2825,6 +2911,15 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
                 }
                 return;
             }
+            // With no linear binding in scope and no linear value in the
+            // function (an argument already evaluated may be a temporary) the
+            // jump drops nothing: only its operand is read.
+            if !holds_linear(in st) && !function_has_linear(inout ck, in st) {
+                if ex.y != 0 {
+                    walk(inout ck, inout st, ex.x, true);
+                }
+                return;
+            }
             st.ok = false;
             return;
         }
@@ -2881,7 +2976,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
                 st.ok = false;
             }
-            part_move(inout ck, inout st, ex.x);
+            part_write(inout ck, inout st, ex.x);
             walk(inout ck, inout st, ex.x, false);
         }
     } else if k == E_RANGE {
@@ -3189,6 +3284,7 @@ fn proof_run(
     }
     let mut st = Proof {
         scope: lo,
+        scope_end: hi,
         binds: ChunkSeq::new[Bound](),
         unwinds: ChunkSeq::new[FailUnwind](),
         frame_start: ChunkSeq::new[u64](),
@@ -3197,6 +3293,7 @@ fn proof_run(
         next_frame: 0,
         kept: ChunkSeq::new[Kept](),
         ok: true,
+        guards: ChunkSeq::new[u64](),
         loop_floor: NONE64,
         loop_entry: ChunkSeq::new[Bound](),
         loop_exit: ChunkSeq::new[Bound](),
