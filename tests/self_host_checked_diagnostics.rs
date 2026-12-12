@@ -8904,6 +8904,28 @@ fn lent_loops_beside_later_rewrites_match_rust() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+#[test]
+fn noncopy_sequence_reads_match_rust() {
+    for binding in ["", "let xs = values();"] {
+        let iterable = if binding.is_empty() { "values()" } else { "xs" };
+        let source = format!(
+            "affine struct Item {{ value: u64 }}
+            fn values() -> ChunkSeq[Item] {{
+                let mut items = ChunkSeq::new[Item]();
+                items.push(sink Item {{ value: 42 }});
+                items
+            }}
+            gen fn items() -> u64 {{
+                {binding}
+                for item in {iterable} {{ yield item.value; }}
+            }}"
+        );
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper(&source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
+
 /// Wrong answers of the Rust-free `check` on tests/reject fixtures (#7212):
 /// the text of E0210 for a `for` over a sequence, an array or a slice (the
 /// rewritten `let`'s, but the range form keeps the `for`'s), and a generator

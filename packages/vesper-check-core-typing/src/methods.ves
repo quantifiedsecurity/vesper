@@ -1270,8 +1270,11 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         || c == SEQ_EXTEND_FROM_WITHIN
         || c == SEQ_EXTEND_REVERSED;
     let drops_elements = c == SEQ_SET || c == SEQ_TRY_SET || c == SEQ_CLEAR || c == SEQ_TRUNCATE;
+    if elem_known && reads_element && !viewed && elem_mode != TyMode::Copy {
+        noncopy_read(inout ck, elem_ty, ex);
+    }
     let mut misuse = elem_known
-        && ((((reads_element && !viewed) || copies) && elem_mode != TyMode::Copy)
+        && ((copies && elem_mode != TyMode::Copy)
             || (drops_elements && elem_mode == TyMode::Linear));
     if elem_known && (c == SEQ_WIDE || byte_scan(op)) {
         let defaulted = default_type(inout ck.ctx.types, elem_ty);
@@ -1539,9 +1542,20 @@ fn tuple_index(inout ck: Ck, ex: Ex) -> u32 {
     ty
 }
 
+fn noncopy_read(inout ck: Ck, elem_ty: u32, ex: Ex) {
+    fail(
+        inout ck,
+        "E1522 cannot copy '$t' out of a sequence because it is not copy; use pop, or borrow it in place: `f(in s[i])`, `f(inout s[i])`, `match s.try_get(i) { Some(x) => .. }`",
+        w(elem_ty),
+        0,
+        0,
+        ex.start,
+        ex.end
+    );
+}
+
 // `base[index]` and `base[lo..hi]`: `Checker::string_interval`,
-// `Checker::seq_index` and `slice_view`. Indexing tuples and arrays is not
-// ported and skips the function.
+// `Checker::seq_index` and `slice_view`.
 pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -1583,16 +1597,14 @@ pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
     // lent to an `in` parameter (an element view, §13); `Box` elements
     // are foreign.
     let lent = ck.lent_element == ex.start;
-    if elem_ty != hole && mode(inout ck, elem_ty) != TyMode::Copy && !lent {
-        // E1522: not ported.
-        ck.skip = true;
-        return hole;
-    }
     expr(inout ck, base);
     if ck.skip {
         return hole;
     }
     arg_of_type(inout ck, ex.z, u64_ty);
+    if elem_ty != hole && mode(inout ck, elem_ty) != TyMode::Copy && !lent {
+        noncopy_read(inout ck, elem_ty, ex);
+    }
     mark_partial(inout ck.facts, ex.start, ex.end);
     elem_ty
 }
