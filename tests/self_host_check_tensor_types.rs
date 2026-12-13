@@ -203,6 +203,9 @@ const CHECKER_SOURCES: &[&str] = &[
     "fn f(g: fn(Tensor[F32, [2]]) -> Tensor[F32, [2]], x: Tensor[F32, [2]]) -> Tensor[F32, [2]] { g(x) }",
     "fn f(x: Tensor[F32, [2]]) -> Tensor[F32, [2]] { let c = |y: Tensor[F32, [2]]| -> Tensor[F32, [2]] { y }; c(x) }",
     "fn f(x: Tensor[F32, [2]]) -> u64 { for i in 0..3 { let y = x; } match x { t => 1 } }",
+    "wire struct W { x: (u8, u16) } fn f() -> u64 { 0 }",
+    "wire struct W { x: () } fn f() -> u64 { 0 }",
+    "wire struct W { x: Tensor[F32, [2, 3 * 4]] } fn f() -> u64 { 0 }",
 ];
 
 /// The tensor fixtures (accepted and rejected).

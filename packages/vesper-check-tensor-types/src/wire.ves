@@ -5,7 +5,7 @@
 // implicit-padding, recursion, duplicate and width rows. A field type its message
 // would print through `Type::to_string` (a tuple, a function) is declined.
 
-use @vesper/ast::{Ast, list_len, list_at, type_at};
+use @vesper/ast::{Ast, TYPE_TUPLE, list_len, list_at, type_at};
 use @vesper/check-data::util::{add, inc, u32_at, u64_at, u8_at};
 use self::state::{St, put, is_digits, cmp_names};
 use self::kinds::{
@@ -81,9 +81,12 @@ const DOT: u8 = 46;
 const COLON_CHAR: u8 = 58;
 const SPACE: u8 = 32;
 const COMMA: u8 = 44;
+const OPEN_PAREN_CHAR: u8 = 40;
 const CLOSE_PAREN_CHAR: u8 = 41;
 const OPEN_BRACKET_CHAR: u8 = 91;
 const CLOSE_BRACKET_CHAR: u8 = 93;
+const PRODUCT_ARGS: u64 = 2;
+const PRODUCT_SEP: Str = " * ";
 
 const BOOL_TYPE: Str = "bool";
 
@@ -227,35 +230,91 @@ fn length_arg(in state: St, in ast: Ast, ty: u32) -> u64 {
     value
 }
 
-// The display of the type `ty` in `'{}' is not a wire field type`
-// (`types::display_type`), for the named types this port prints; false for any
-// other.
-fn put_display(in state: St, in ast: Ast, ty: u32, inout r#out: ChunkSeq[u8]) -> bool {
-    let node = type_at(in ast, ty);
-    if node.kind != TYPE_NAMED {
-        return false;
-    }
-    let name = nm(in state, node.a);
-    if name == state.shape_name || name == state.product_name {
-        return false;
-    }
-    state.names.write(name, inout r#out);
-    let count = list_len(in ast, node.b);
-    if count == 0 {
-        return true;
-    }
-    r#out.push(OPEN_BRACKET_CHAR);
+fn put_display_list(
+    in state: St,
+    in ast: Ast,
+    list: u32,
+    count: u64,
+    open: u8,
+    close: u8,
+    inout r#out: ChunkSeq[u8]
+) -> bool {
+    r#out.push(open);
     for i in 0..count {
         if i != 0 {
             r#out.push(COMMA);
             r#out.push(SPACE);
         }
-        if !put_display(in state, in ast, list_at(in ast, node.b, i), inout r#out) {
+        if !put_display(in state, in ast, list_at(in ast, list, i), inout r#out) {
             return false;
         }
     }
-    r#out.push(CLOSE_BRACKET_CHAR);
+    r#out.push(close);
     true
+}
+
+// The display of the type `ty` in `'{}' is not a wire field type`
+// (`types::display_type`), for the named, tuple, shape and product types
+// this port prints; false for any other.
+fn put_display(in state: St, in ast: Ast, ty: u32, inout r#out: ChunkSeq[u8]) -> bool {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_TUPLE {
+        return put_display_list(
+            in state,
+            in ast,
+            node.a,
+            list_len(in ast, node.a),
+            OPEN_PAREN_CHAR,
+            CLOSE_PAREN_CHAR,
+            inout r#out
+        );
+    }
+    if node.kind != TYPE_NAMED {
+        return false;
+    }
+    let name = nm(in state, node.a);
+    let count = list_len(in ast, node.b);
+    if name == state.shape_name {
+        return put_display_list(
+            in state,
+            in ast,
+            node.b,
+            count,
+            OPEN_BRACKET_CHAR,
+            CLOSE_BRACKET_CHAR,
+            inout r#out
+        );
+    }
+    if name == state.product_name && count == PRODUCT_ARGS {
+        if !put_display(in state, in ast, list_at(in ast, node.b, 0), inout r#out) {
+            return false;
+        }
+        put(inout r#out, in PRODUCT_SEP);
+        return put_display(in state, in ast, list_at(in ast, node.b, 1), inout r#out);
+    }
+    state.names.write(name, inout r#out);
+    if count == 0 {
+        return true;
+    }
+    put_display_list(
+        in state,
+        in ast,
+        node.b,
+        count,
+        OPEN_BRACKET_CHAR,
+        CLOSE_BRACKET_CHAR,
+        inout r#out
+    )
+}
+
+fn not_wire_field(in state: St, in ast: Ast, ty: u32, inout message: ChunkSeq[u8]) -> WireField {
+    message.push(APOSTROPHE);
+    if !put_display(in state, in ast, ty, inout message) {
+        return field_declined();
+    }
+    message.push(APOSTROPHE);
+    put(inout message, in MSG_NOT_WIRE_FIELD);
+    field_error()
 }
 
 // `wire::field_type`: the field's layout, or its error message in `message`.
@@ -268,7 +327,7 @@ fn field_layout(
 ) -> WireField {
     let node = type_at(in ast, ty);
     if node.kind != TYPE_NAMED {
-        return field_declined();
+        return not_wire_field(in state, in ast, ty, inout message);
     }
     let name = nm(in state, node.a);
     let args = list_len(in ast, node.b);
@@ -319,13 +378,7 @@ fn field_layout(
         };
         return field_ok(kind, size, 1);
     }
-    message.push(APOSTROPHE);
-    if !put_display(in state, in ast, ty, inout message) {
-        return field_declined();
-    }
-    message.push(APOSTROPHE);
-    put(inout message, in MSG_NOT_WIRE_FIELD);
-    field_error()
+    not_wire_field(in state, in ast, ty, inout message)
 }
 
 // The declarations the layout check reads, in declaration order, with the
