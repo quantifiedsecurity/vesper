@@ -52,7 +52,8 @@ fn pack(status: u64, payload: u64) -> u64 {
 }
 
 fn is_ws(b: u8) -> bool {
-    b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_CR || b == BYTE_VT || b == BYTE_FF
+    b <= BYTE_SPACE
+        && (b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_CR || b == BYTE_VT || b == BYTE_FF)
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -133,6 +134,12 @@ pub fn migrate_strip_comments(in src: Slice[u8], inout r#out: Slice[u8]) -> u64 
             Some(v) => v,
             None => break
         };
+        if b > BYTE_SLASH {
+            let _ = r#out.try_set(w, b);
+            w = wrapping_add(w, 1);
+            i = wrapping_add(i, 1);
+            continue;
+        }
         if b == BYTE_SLASH && wrapping_add(i, 1) < n {
             let next = match src.try_get(wrapping_add(i, 1)) {
                 Some(v) => v,
@@ -166,15 +173,17 @@ pub fn migrate_strip_comments(in src: Slice[u8], inout r#out: Slice[u8]) -> u64 
                         Some(v) => v,
                         None => 0
                     };
-                    let c1 = match src.try_get(wrapping_add(i, 1)) {
-                        Some(v) => v,
-                        None => 0
-                    };
-                    if c0 == BYTE_STAR && c1 == BYTE_SLASH {
-                        i = wrapping_add(i, 2);
-                        let _ = r#out.try_set(w, BYTE_SPACE);
-                        w = wrapping_add(w, 1);
-                        break;
+                    if c0 == BYTE_STAR {
+                        let c1 = match src.try_get(wrapping_add(i, 1)) {
+                            Some(v) => v,
+                            None => 0
+                        };
+                        if c1 == BYTE_SLASH {
+                            i = wrapping_add(i, 2);
+                            let _ = r#out.try_set(w, BYTE_SPACE);
+                            w = wrapping_add(w, 1);
+                            break;
+                        }
                     }
                     if c0 == BYTE_LF {
                         line = wrapping_add(line, 1);
@@ -274,6 +283,7 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
 
         // Trim ASCII whitespace at both ends of [line_start, line_end).
         let mut t_start = line_start;
+        let mut first_non_ws: u8 = 0;
         loop {
             if t_start >= line_end {
                 break;
@@ -283,11 +293,13 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
                 None => break
             };
             if !is_ws(c) {
+                first_non_ws = c;
                 break;
             }
             t_start = wrapping_add(t_start, 1);
         }
         let mut t_end = line_end;
+        let mut last_non_ws: u8 = 0;
         loop {
             if t_end <= t_start {
                 break;
@@ -297,30 +309,20 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
                 None => break
             };
             if !is_ws(c) {
+                last_non_ws = c;
                 break;
             }
             t_end = wrapping_sub(t_end, 1);
         }
 
         if t_end > t_start {
-            let last = match src.try_get(wrapping_sub(t_end, 1)) {
-                Some(v) => v,
-                None => 0
-            };
+            let last = last_non_ws;
             if last == BYTE_BACKSLASH {
                 return pack(FILTER_LINE_CONTINUATION, line_no);
             }
         }
 
-        let is_directive = if t_start < t_end {
-            let first = match src.try_get(t_start) {
-                Some(v) => v,
-                None => 0
-            };
-            first == BYTE_HASH
-        } else {
-            false
-        };
+        let is_directive = t_start < t_end && first_non_ws == BYTE_HASH;
 
         if !is_directive {
             if skip_depth == 0 {
@@ -422,18 +424,18 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
             };
 
             if skip_depth > 0 {
-                if slice_eq_str(in src, name_start, name_len, in "if")
-                    || slice_eq_str(in src, name_start, name_len, in "ifdef")
-                    || slice_eq_str(in src, name_start, name_len, in "ifndef")
-                {
+                let is_open = (name_len == 2 && slice_eq_str(in src, name_start, name_len, in "if"))
+                    || (name_len == 5 && slice_eq_str(in src, name_start, name_len, in "ifdef"))
+                    || (name_len == 6 && slice_eq_str(in src, name_start, name_len, in "ifndef"));
+                if is_open {
                     skip_depth = wrapping_add(skip_depth, 1);
-                } else if slice_eq_str(in src, name_start, name_len, in "endif") {
+                } else if name_len == 5 && slice_eq_str(in src, name_start, name_len, in "endif") {
                     skip_depth = wrapping_sub(skip_depth, 1);
                     if skip_depth == 0 {
                         let _ = stack.pop();
                     }
                 }
-            } else if slice_eq_str(in src, name_start, name_len, in "include") {
+            } else if name_len == 7 && slice_eq_str(in src, name_start, name_len, in "include") {
                 if argc == 1
                     && (slice_eq_str(in src, arg1_start, arg1_len, in "<stdint.h>")
                         || slice_eq_str(in src, arg1_start, arg1_len, in "<stddef.h>")
@@ -443,17 +445,19 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
                 } else {
                     return pack(FILTER_BAD_INCLUDE, line_no);
                 }
-            } else if slice_eq_str(in src, name_start, name_len, in "pragma")
+            } else if name_len == 6
+                && slice_eq_str(in src, name_start, name_len, in "pragma")
                 && argc == 1
                 && slice_eq_str(in src, arg1_start, arg1_len, in "once")
             {
                 // Accepted `#pragma once`.
-            } else if slice_eq_str(in src, name_start, name_len, in "ifndef")
+            } else if name_len == 6
+                && slice_eq_str(in src, name_start, name_len, in "ifndef")
                 && argc == 1
                 && slice_is_ident(in src, arg1_start, arg1_len)
             {
                 stack.push(COND_GUARD);
-            } else if slice_eq_str(in src, name_start, name_len, in "define") {
+            } else if name_len == 6 && slice_eq_str(in src, name_start, name_len, in "define") {
                 let top_is_guard = if stack.len() > 0 {
                     match stack.try_get(wrapping_sub(stack.len(), 1)) {
                         Some(v) => v == COND_GUARD,
@@ -467,13 +471,17 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
                 } else {
                     return pack(FILTER_BAD_DEFINE, line_no);
                 }
-            } else if slice_eq_str(in src, name_start, name_len, in "ifdef")
+            } else if name_len == 5
+                && slice_eq_str(in src, name_start, name_len, in "ifdef")
                 && argc == 1
                 && slice_eq_str(in src, arg1_start, arg1_len, in "__cplusplus")
             {
                 stack.push(COND_CPLUSPLUS);
                 skip_depth = 1;
-            } else if slice_eq_str(in src, name_start, name_len, in "endif") && argc == 0 {
+            } else if name_len == 5
+                && slice_eq_str(in src, name_start, name_len, in "endif")
+                && argc == 0
+            {
                 if stack.len() == 0 {
                     return pack(FILTER_UNMATCHED_ENDIF, line_no);
                 }
