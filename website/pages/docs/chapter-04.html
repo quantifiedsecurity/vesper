@@ -1,0 +1,133 @@
+<h1>4. Sharing parts of a value</h1>
+<p class="lead">A function that changes the start of a range may still need to read the end. Vesper lets you <a href="../borrowing.html#fields">lend those fields separately</a> and specify what the function can do with each one during the call.</p>
+
+<h2 id="ch-4-1">Who can use each part?</h2>
+<p>A <a href="../glossary.html#place">place</a> is a location in a program. A variable is a place, and so is one field of that variable. The checker tracks which places you own and whether a borrow lets you read a place or change it.</p>
+<p>Two helpers can read a seat number at the same time. Each gets a <a href="../glossary.html#borrow">shared borrow</a> under <a href="#rule-Split-Copy"><code>[Split-Copy]</code></a>. If one helper needs to redeem the boarding pass, only that helper gets ownership of it under <a href="#rule-Split-Sub"><code>[Split-Sub]</code></a>. Give the other helper a copy of the seat number before you hand over the pass.</p>
+<p>In the <a href="../glossary.html#notation">math</a>, the <a href="#spec-ch-4-1">context</a> is the information available at each step. It includes the <a href="../glossary.html#type">types</a> and <a href="../glossary.html#handler">handlers</a> in scope, the facts established by earlier checks, and the values you can still use. A separate stack tracks resources you must <a href="chapter-03.html#ch-3-3">release in order</a>. That stack must be empty when you return normally.</p>
+<p class="exercise">Two readers can borrow the same seat number. Change the second argument to a different seat and check which number the function returns when the readers disagree.</p>
+<pre data-file="check-seats.ves" data-editable data-output="14"><code>fn confirm(in first: i64, in second: i64) -&gt; i64 {
+    if first == second { first } else { -1 }
+}
+
+fn main() -&gt; i64 {
+    let seat = 14;
+    let other = 15;
+    confirm(in seat, in seat)
+}
+</code></pre>
+
+<h2 id="ch-4-2">Ownership in branches and callbacks</h2>
+<p>Why can the same transaction appear in two calls that consume it? In the <a href="chapter-01.html#ch-1-4">batch example</a>, one branch commits and the other aborts. Only one runs, so the transaction gets used exactly once. Running the same calls in <a href="#ch-4-1">two parallel tasks</a> would require two owners.</p>
+<p>If only one <a href="../control-flow.html#branches">branch</a> closes the transaction, the code that follows can’t safely use it on both paths. Under <a href="#rule-T-Match"><code>[T-Match]</code></a>, branches must agree about what they consume and return the same type of result with the same <a href="chapter-03.html#ch-3-1">mode</a>.</p>
+<p>Taking apart an owned <a href="../ownership.html#consume">boarding pass</a> consumes the pass and leaves you with a seat number you can copy. If a field holds another <a href="../glossary.html#linear">linear value</a>, you still have to use it exactly once. When you <a href="#spec-ch-4-3">match a borrowed pass</a>, you can inspect the fields while the owner keeps the pass.</p>
+<h3>Early exits</h3>
+<p>When a function opens a transaction and then checks the data, using <a href="chapter-05.html#ch-5-2"><code>?</code></a> to report an error could leave the transaction open. The compiler rejects the line if the error can escape before the function closes the transaction. The rule <a href="#rule-T-Let"><code>[T-Let]</code></a> checks which obligations would go unfinished if execution stopped there.</p>
+<p>A helper that only <a href="#ch-4-3">borrows the transaction for editing</a> can report the error as long as it leaves the transaction intact and valid. The caller still owns the transaction and must handle the error before leaving the function.</p>
+<h3>Who owns what a callback uses?</h3>
+<p>A <a href="../glossary.html#closure">closure</a> is a function that can use values from the surrounding code. If it takes ownership of a transaction and commits it when called, the closure itself must run exactly once. Passing it to a helper that sometimes skips its <a href="../glossary.html#callback">callback</a> could leave the transaction open. Under <a href="#rule-T-Abs"><code>[T-Abs]</code></a>, that closure is linear, so you can’t pass it to such a helper.</p>
+<p>In the search <a href="#spec-ch-4-2"><code>t.with_ref(k, |in v| v.n == key.n)</code></a>, the callback compares a number in an item with a number in the caller’s search key. The caller lends the key for the duration of the call. The helper can run a <a href="../glossary.html#closure">lent closure</a> repeatedly, or skip it if there’s no item to inspect, but it can’t store or return it.</p>
+<p>The key stays read-only throughout the call, even when the search finds nothing. Another argument to the same call can’t ask to change that key. If the comparison only needs the old number, copy it into a separate variable first and let the closure read that.</p>
+<p class="exercise">The callback checks each seat against the number you want. Change the search key to 11 so that neither seat matches.</p>
+<pre data-file="find-seat.ves" data-editable data-output="9"><code>fn find(fits: fn(in i64) -&gt; bool) -&gt; i64 {
+    if fits(6) {
+        return 6;
+    }
+    if fits(9) { 9 } else { -1 }
+}
+
+fn main() -&gt; i64 {
+    let wanted = 9;
+    find(|in seat| seat == wanted)
+}
+</code></pre>
+
+<h2 id="ch-4-3">When do two arguments overlap?</h2>
+<p>In <a href="../borrowing.html#advance-example"><code>advance(inout range, in range.end)</code></a>, the same range appears twice. The function declares a <a href="../glossary.html#projection">projection</a>, <a href="../borrowing.html#fields"><code>inout range.{start}</code></a>, that limits changes to the start. The second argument lends the end for reading. For a range from zero to twenty, the function reads twenty from the end and writes it to the start.</p>
+<p>Changing the second argument to <a href="../borrowing.html#conflicts"><code>in range.start</code></a> means both arguments need the same field throughout the call. The first needs exclusive access while the second needs to keep reading the field. To avoid that <a href="../borrowing.html#conflicts">conflict</a>, <a href="#rule-T-CallProj"><code>[T-CallProj]</code></a> lets two arguments share a field during a call only when both use it for reading.</p>
+<p>A <a href="#spec-ch-4-3">slice</a> selects a run of elements. If you split a ten-element buffer at position four, <a href="#spec-ch-4-3"><code>buf[0..mid]</code></a> covers positions zero through three and <a href="#spec-ch-4-3"><code>buf[mid..len]</code></a> covers four through nine. Two workers can change those slices independently. The rule <a href="#rule-T-CallSliceProj"><code>[T-CallSliceProj]</code></a> checks that both slices stay inside the buffer and have no positions in common.</p>
+<h3>When does a read finish?</h3>
+<p>In <a href="#spec-ch-4-3"><code>s.push(s.len())</code></a>, the compiler reserves the sequence for a change while it evaluates the argument. If the sequence has three items, the length calculation gives three and releases its borrow. The method then gets exclusive access and appends the number three, leaving four items.</p>
+<p>The call <a href="#spec-ch-4-3"><code>s.extend(in s[..])</code></a> fails the check because the method needs to keep reading the original items as it adds new ones. That read is still active when the method needs exclusive access. Even during the reservation, you can’t move the sequence away or start another write to it.</p>
+<h3>What survives a failed call?</h3>
+<p>If a helper changes a borrowed count from eight to five and then fails, the caller sees five. The <a href="../borrowing.html#access"><code>inout</code></a> parameter gives the helper access to the original storage. If the value is copyable and you need to keep eight on failure, give the helper a temporary copy. Replace the original only after success.</p>
+<p>A helper can let an error escape across that borrow when the required type is the same before and after the call. At every point where an error could escape, the value must be complete and satisfy that type’s conditions. The caller loses earlier assumptions about the changed part, such as “the count is eight.” If the call changes the required type, the helper must keep errors from escaping, for example by <a href="chapter-05.html#ch-5-1">handling it locally</a>.</p>
+<p>On failure, a value handed over with <a href="../ownership.html#consume"><code>sink</code></a> stays consumed. An <a href="#ch-4-4"><code>out</code></a> destination still counts as empty.</p>
+<p class="exercise">Change the second argument to read the start of the range. Which field would the function then need to read and change through separate borrows?</p>
+<pre data-file="move-start.ves" data-editable data-output="20"><code>copy struct Range {
+    start: i64,
+    end: i64
+}
+
+fn advance(inout range.{start}: Range, in next: i64) {
+    range.start = next;
+}
+
+fn main() -&gt; i64 {
+    let mut range = Range { start: 0, end: 20 };
+    advance(inout range, in range.end);
+    range.start
+}
+</code></pre>
+
+<h2 id="ch-4-4">Fill an empty destination</h2>
+<p>With <a href="../borrowing.html#access"><code>inout</code></a>, a function can read the old value before writing a new one. An <a href="reference.html#ch-4-4"><code>out</code></a> parameter starts with empty storage. The function must fill it before it can return successfully.</p>
+<p>When two workers fill a packet, one can write the header while the other writes the contents. Under <a href="#rule-T-OutSplitSlice"><code>[T-OutSplitSlice]</code></a>, each worker is responsible for its entire piece. Even if both workers stay within their pieces, one might stop a byte early. The function can’t return successfully while that byte is missing.</p>
+<p>You can report damaged input before you start writing. If you’ve already filled some fields, an error discards the <a href="../ownership.html#modes">copyable or affine</a> parts and leaves the caller with an empty destination. A <a href="../glossary.html#linear">linear</a> field can’t be discarded that way. Finish any checks that can abort the operation before you put a linear value in the destination.</p>
+<p>Writing directly into the caller’s space can avoid copying a large result. The <a href="reference.html#ch-4-4">list construction optimization</a> fills one piece of a list at a time in a loop, so the program can build a longer list without keeping a separate call open for each piece.</p>
+<p class="exercise">Building a record lets you try the same completeness check on two fields. Omit the header from the packet constructor and see whether you can still return the contents.</p>
+<pre data-file="complete-packet.ves" data-editable data-output="27"><code>copy struct Packet {
+    header: i64,
+    contents: i64
+}
+
+fn assemble(header: i64, contents: i64) -&gt; Packet {
+    Packet { header: header, contents: contents }
+}
+
+fn main() -&gt; i64 {
+    let packet = assemble(1, 27);
+    packet.contents
+}
+</code></pre>
+
+<h2 id="ch-4-5">Which facts still hold after a change?</h2>
+<p>A <a href="../glossary.html#refinement">refinement</a> adds a condition to a type. Read <a href="#spec-ch-4-5"><code>{ v: u64 | v != 0 }</code></a> as “an unsigned number that can’t be zero.” A function that divides by this number can rely on that fact.</p>
+<p>Any count between 1 and 4,096 inclusive meets a requirement for a nonzero number. Going the other way takes an extra check. A nonzero count might be 5,000, so you still have to check the upper limit. The rule <a href="#rule-Sub-Refine"><code>[Sub-Refine]</code></a> asks whether every value that meets the condition you know also meets the condition you need.</p>
+<h3>The count before and after a booking</h3>
+<p>The screen shows one seat left, and you’ve checked that the count is correct. A booking takes the last seat. The available count drops to zero, but the screen still shows one until it refreshes. A second booking can’t rely on the earlier check.</p>
+<p>With a <a href="#rule-T-StrongUpdate">strong update</a>, the checker keeps a snapshot of the old count for reasoning. The arrow <a href="#spec-ch-4-3"><code>~&gt;</code></a> in a parameter declaration separates what must hold before the call from what the function promises on success. Earlier comparisons still refer to the old count. The screen matches the snapshot, but the seat it shows is already sold.</p>
+<h3>Changes another worker can make</h3>
+<p>A booking system checks that “the venue offers standing room or a seat is available.” Only the venue decides its standing room policy, but another worker can sell seats. Can you promise a customer entry on the strength of that check?</p>
+<p>In a seated-only venue with one seat left, the check passes. If another worker sells that seat, neither part holds anymore, even though the venue’s policy never changed. At a venue where you’ve separately established that standing room is available, you can still rely on that policy.</p>
+<p>Under <a href="#rule-M-ContendStrip"><code>[M-ContendStrip]</code></a>, the checker keeps only conclusions that hold after every change the other worker is allowed to make. One possible change can rule out a claim. Check the count again while you have <a href="#ch-4-3">exclusive access</a> to make the booking.</p>
+<p>The <a href="#spec-ch-4-5">automatic checks</a> account for each number type’s limits, including <a href="../effects.html#declare">overflow</a>. If a check runs out of time, the claim remains unproved. The <a href="chapter-09.html#ch-8-1">model</a> for the update proof covers numbers and integer fields, including cases where several names refer to the same object.</p>
+<p class="exercise">The screen keeps a copy of the count before the last sale. Return the current count instead and see why the earlier comparison has gone stale.</p>
+<pre data-file="last-sale.ves" data-editable data-output="1"><code>fn sell_last(inout available: i64) {
+    if available == 1 {
+        available = 0;
+    }
+}
+
+fn main() -&gt; i64 {
+    let mut available = 1;
+    let displayed = available;
+    sell_last(inout available);
+    displayed
+}
+</code></pre>
+
+<h2 id="ch-4-6">Prepare a packet with two workers</h2>
+<p>In the <a href="reference.html#ch-4-6">packet example</a>, two workers prepare data for direct memory access, where a device reads or writes memory itself.</p>
+<p>Each input frame can use up to 64 bytes of temporary memory. At the limit of 32 frames, the total fits the <a href="chapter-05.html#ch-5-3">budget</a> of 2,048 bytes. With 33 frames the same calculation gives 2,112 bytes, so the function could no longer guarantee it has enough temporary memory.</p>
+<p>The function splits the <a href="#ch-4-4">empty destination</a> between two workers. One fills the first 64 bytes of the 4,096-byte packet and the other fills the rest. After both workers finish, the function uses the <a href="chapter-03.html#ch-3-4">ghost permission</a> for this device slot exactly once. It records that the packet count <a href="#ch-4-5">increased by one</a> and returns a receipt for the same slot.</p>
+<p>If the second worker starts one byte earlier, both workers can write the last byte of the header. Starting one byte later leaves a gap. The checker verifies both that <a href="#ch-4-3">the writes stay separate</a> and that <a href="#ch-4-4">they fill the entire destination</a>.</p>
+<p class="exercise">This calculation returns the temporary bytes needed or minus one if they exceed the budget. Try 31 frames, then 33.</p>
+<pre data-file="frame-budget.ves" data-editable data-output="2048"><code>fn main() -&gt; i64 {
+    let frames = 32;
+    let bytes_per_frame = 64;
+    let budget = 2048;
+    let needed = frames * bytes_per_frame;
+    if needed &lt;= budget { needed } else { -1 }
+}
+</code></pre>

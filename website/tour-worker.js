@@ -1,22 +1,26 @@
-import { evaluate } from './tour-wasm.js';
+import { createInterpreter } from './tour-wasm.js';
 
-// The module is compiled once. The Stage 2 module's heap only grows, so each
-// request runs in a fresh instance of it.
-let compiled;
-async function loadModule() {
+const interpret = createInterpreter(async () => {
   const response = await fetch(new URL('vesper-tour.wasm', import.meta.url));
   if (!response.ok) throw new Error('Could not load the Vesper compiler.');
   return WebAssembly.compile(await response.arrayBuffer());
+});
+
+function connect(port) {
+  port.onmessage = async ({ data: { id, source, mode } }) => {
+    try {
+      const result = await interpret({ source, mode });
+      port.postMessage({ ...result, id });
+    } catch (error) {
+      const output = error instanceof WebAssembly.RuntimeError
+        ? 'The example stopped while checking or running. Try a smaller input.'
+        : 'Could not start the Vesper compiler. Try again.';
+      port.postMessage({ ok: false, output, id });
+    }
+  };
 }
 
-self.addEventListener('message', async ({ data }) => {
-  try {
-    const { exports } = await WebAssembly.instantiate(await (compiled ??= loadModule()));
-    self.postMessage({ ...evaluate(exports, data), mode: data.mode, id: data.id, live: data.live });
-  } catch (error) {
-    const message = error instanceof WebAssembly.RuntimeError
-      ? 'The example stopped while checking or running. Try a smaller input.'
-      : 'Could not start the Vesper compiler. Try again.';
-    self.postMessage({ ok: false, output: message, restart: true, mode: data.mode, id: data.id, live: data.live });
-  }
-});
+// A SharedWorker has one private port per document. Never broadcast edits or
+// output to the other tabs. A dedicated worker is itself the sole endpoint.
+if ('onconnect' in self) self.onconnect = event => connect(event.ports[0]);
+else connect(self);

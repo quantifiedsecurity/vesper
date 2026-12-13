@@ -1,0 +1,172 @@
+<h1>5. Effects, early exits, and unfinished work</h1>
+<p class="lead">A function opens a <a href="../glossary.html#transaction">transaction</a> and checks the data before saving it. If the check fails, the <a href="#ch-5-2">error path</a> must still lead to someone who can close the transaction.</p>
+
+<h2 id="ch-5-1">Who decides what happens next?</h2>
+<p>A function uses an <a href="../effects.html#declare">effect</a> to ask for help. Its effect list tells the caller which requests to expect. A <a href="../effects.html#handle">handler</a> answers those requests for a particular block of code.</p>
+<p>A printer has two tickets to print. Before each one, it asks for a serial number. At the first request, it still has both tickets to print and one more number to ask for. That unfinished work is the <a href="../glossary.html#continuation">continuation</a>. The handler resumes it by giving the printer an answer.</p>
+<p>With 41 as the next available number, the handler answers 41 and saves 42. Once ticket 41 is on paper, the printer asks again. This time the continuation has just one ticket left to print. The handler answers 42 and saves 43.</p>
+<p>When printing finishes, the handler’s return clause gets the result and the final state. It can tell the caller that the next available number is 43.</p>
+<p>Each request has its own continuation. Resuming the first one twice risks printing a duplicate. Skipping it means neither ticket gets printed. For a <a href="#ch-5-generators">linear effect</a>, the handler must resume the continuation exactly once, however long the answer takes.</p>
+<p>An <a href="../glossary.html#affine">affine</a> effect such as <a href="../effects.html#declare"><code>Fail</code></a> lets the handler stop the calculation. In the <a href="../effects.html#declare">addition example</a>, the handler returns a fallback for the entire block. The failed addition never receives that number as its answer.</p>
+<p>The <a href="#rule-T-Perform">request rule</a> checks that the printer has permission to ask this handler for a number. The <a href="#rule-T-Handle">handler rule</a> keeps that permission inside the block. You can’t return a <a href="../glossary.html#closure">closure</a> that still needs it, since the closure could run after the handler is gone.</p>
+<p>The <a href="reference.html#ch-5-1">formal rule</a> uses <a href="#rule-T-Handle"><code>k</code></a> for the continuation and <a href="#rule-T-Handle"><code>s</code></a> for the state. Here the state is the next available number. A handler can run many times, so it must be safe to copy anything it takes directly from the surrounding code. If it owns a resource it can’t copy, it passes that resource along as state each time it resumes.</p>
+
+<p class="exercise">The handler returns the next unused serial number. Remove the first request and check how far the counter advances.</p>
+<pre data-file="ticket-serials.ves" data-editable data-output="43"><code>linear effect Serial {
+    fn issue() -&gt; i64;
+}
+
+fn main() -&gt; i64 {
+    handle Serial state next = 41 in {
+        let first = Serial::issue();
+        Serial::issue()
+    } with {
+        return (last, next) =&gt; next,
+        issue(next, resume) =&gt; resume(next, wrapping_add(next, 1)),
+    }
+}
+</code></pre>
+
+<h2 id="ch-5-2">Close a transaction on both paths</h2>
+<p>In the <a href="chapter-01.html#ch-1-4">transaction example</a>, the owner checks the data before writing it. The owner tries to commit if the check passes and aborts if it fails. Either action consumes the <a href="../ownership.html#modes">linear transaction</a>. Even a failed commit uses it up.</p>
+<p>A shorter version puts <a href="reference.html#ch-5-2"><code>validate_crc(in batch)?</code></a> just before <a href="reference.html#ch-5-2"><code>tx.commit()</code></a>. If the data arrived intact, the check passes and the owner tries to commit.</p>
+<p>If the check fails, <a href="reference.html#ch-5-2"><code>?</code></a> passes the error on. A handler outside the owner’s function can report that error without ever resuming the function. The skipped continuation contains the only call that closes the transaction.</p>
+<p>At each step the <a href="chapter-04.html#rule-T-Let">sequencing rule</a> compares what the remaining work must use with what the current step may skip. The error <a href="reference.html#ch-5-2"><code>E0301</code></a> points to both the line that opened the transaction and the point where the failure can escape.</p>
+<p>Keep the <a href="../effects.html#handle">failure handler</a> with the owner. A helper can <a href="../borrowing.html#access">borrow the transaction for writing</a> and still report a failure. Its loan ends when it fails, and the caller keeps the transaction with any changes the helper made. The caller can then <a href="../control-flow.html#matching">match the result</a> and commit or abort. The <a href="chapter-04.html#rule-T-Match">branch rule</a> checks that both paths settle the same obligation.</p>
+
+<p class="exercise">A rejected batch saves zero rows. Make the check pass, then see what the checker says if you remove the abort call.</p>
+<pre data-file="batch-decision.ves" data-editable data-output="0"><code>linear struct Batch {
+    rows: i64
+}
+
+fn commit(sink batch: Batch) -&gt; i64 {
+    let Batch { rows } = batch;
+    rows
+}
+
+fn abort(sink batch: Batch) {
+    let Batch { rows } = batch;
+}
+
+fn main() -&gt; i64 {
+    let batch = Batch { rows: 12 };
+    let valid = false;
+    if valid {
+        commit(sink batch)
+    } else {
+        abort(sink batch);
+        0
+    }
+}
+</code></pre>
+
+<h2 id="ch-5-3">Count work and memory separately</h2>
+<p>A <a href="../glossary.html#grade">resource grade</a> puts a number on a cost. The same loop can add to its total work on each pass without needing any more stack space.</p>
+<p>A loop runs three times and calls two helpers in sequence on each pass. Each helper does five units of work and uses 100 bytes of temporary space. Counting just the helpers, that’s ten units per pass and 30 units in all.</p>
+<p>The memory budget depends on when each call gives its space back. If the helpers take fresh space from a <a href="reference.html#ch-12-2">region</a> that releases everything at the end of the loop, all six allocations stay in use. That takes 600 bytes.</p>
+<p>Each helper releases its <a href="chapter-08.html#ch-7-4">call stack space</a> on return. All six calls can reuse the same 100 bytes. If the first helper calls the second while keeping its own space, the peak rises to 200 bytes. The next pass through the loop can reuse those 200 bytes too.</p>
+<p>If a branch selects just one helper per pass, budget for the more expensive choice. Here both cost five units, so the total drops to 15. Even if one branch gets cheaper and costs only four units, five units per pass still covers either choice.</p>
+<p>If a secret determines which branch runs, anyone who can observe the difference between four and five units can learn which branch it chose. An <a href="chapter-12.html#ch-11-2">exact cost</a> requires equal totals on both paths. Equality in the model alone can’t establish how many nanoseconds a real processor takes.</p>
+<h3>Count a handler’s work once</h3>
+<p>For the <a href="#ch-5-1">ticket printer</a>, allow ten units to print both tickets, two extra units per request for the handler, and one to report the final number. The budget is <strong>10 + 2 × 2 + 1 = 15 units</strong>.</p>
+<p>Printing both tickets is part of the work that resumes after the first request. Charging that work to the handler as well counts the same ten units twice. The <a href="reference.html#ch-5-3">budget proofs</a> charge the handler only for its extra work before and after each resumption. To set an upper bound, you need to know how many requests the handler can receive and how much each one can cost.</p>
+<p>The checker rejects a budget if it can’t establish the bound or the arithmetic overflows. Before relying on a memory budget, check that it covers every path and that the allocator charges for the same bytes.</p>
+
+<p class="exercise">This budget keeps printing costs separate from the cost of answering requests. Raise the cost per request from two to three. How much does the total change?</p>
+<pre data-file="handler-budget.ves" data-editable data-output="15"><code>fn main() -&gt; i64 {
+    let printing = 10;
+    let requests = 2;
+    let per_request = 2;
+    let report = 1;
+    let handling = requests * per_request;
+    printing + handling + report
+}
+</code></pre>
+
+<h2 id="ch-5-4">Reason about delays and equivalent values</h2>
+<h3>When can you use the next answer?</h3>
+<p>A <a href="#ch-5-generators">stream</a> that counts from one can give you one immediately and leave the rest of the count for later. The remaining stream starts at two and follows the same rule. You can read the first number without producing an infinite list.</p>
+<p>Defining each number as one less than the next number also gets the arithmetic right. The trouble is that to produce one, the stream needs two. To produce two, it needs three. It can never give you that first answer.</p>
+<p>The checker uses a <a href="../glossary.html#clock">logical clock</a> to distinguish these cases. The type <a href="reference.html#ch-5-4"><code>Later</code></a> puts a step between a request and its delayed answer. If you follow a chain of dependencies back to where you started, you must cross at least one such step. That rules out a calculation that needs its own answer immediately. A tick sets no deadline for a running program.</p>
+<p>A reader may never ask for the delayed value, so it must be safe to discard. That rules out storing a <a href="../ownership.html#modes">linear value</a> there. The step that repeats must request no effects and may capture only values it can copy.</p>
+<p>In a <a href="chapter-03.html#ch-3-4">proof that disappears before execution</a>, a promise about a later tick can hold at the first tick even if the promised claim is false. Using it as evidence immediately could prove that false claim. To use the delayed evidence, the proof must hold at every index of a fresh clock, independent of assumptions about the current tick.</p>
+<h3>Which differences can a caller see?</h3>
+<p>A <a href="../glossary.html#quotient">quotient type</a> lets different <a href="../glossary.html#representation">representations</a> stand for the same value. Two lists both hold 3 followed by 8. One has room for two numbers, the other for eight. If the interface says only the entries and their order matter, these lists are equal.</p>
+<p>Either list reports a length of 2. A method that reports capacity gives away the difference between them, since it returns 2 for one and 8 for the other.</p>
+<p>Appending 5 can work even if the first list needs more storage. Both calls must give the same answer and leave both lists holding 3, 8, 5 in that order.</p>
+<p>If the operation silently skips the append when a list is full, both calls can still give the same empty reply. The next length check returns 2 for the first list and 3 for the second.</p>
+<p>The <a href="reference.html#ch-5-4">proof for an update</a> therefore checks both the answer and the values left behind, for every pair the type treats as equal. The public type also has to respect the ownership restrictions of the data inside it.</p>
+
+<p class="exercise">This model returns 1 when both lists give the same answer. Change the observation from length to capacity to expose the hidden difference.</p>
+<pre data-file="list-observation.ves" data-editable data-output="1"><code>copy struct List {
+    length: i64,
+    capacity: i64
+}
+
+fn observe(in list: List) -&gt; i64 {
+    list.length
+}
+
+fn main() -&gt; i64 {
+    let full = List { length: 2, capacity: 2 };
+    let spare = List { length: 2, capacity: 8 };
+    if observe(in full) == observe(in spare) {
+        1
+    } else {
+        0
+    }
+}
+</code></pre>
+
+<h2 id="ch-5-5">Understand what the proofs cover</h2>
+<p>A <a href="../glossary.html#proof">proof</a> covers the programs and rules in its <a href="chapter-09.html#ch-8-1">mathematical model</a>. One model shows that a handler can’t escape its block. A separate model checks that two <a href="../borrowing.html#conflicts">borrows</a> never conflict. The <a href="reference.html#appendix-a">proof inventory</a> lists the rules each model covers.</p>
+<p>For a program that pauses, proving that each path uses every <a href="../ownership.html#consume">linear value</a> exactly once still leaves a question about memory. Do the saved values stay at the same addresses while other code can still refer to them? That takes a separate proof, as does showing that the program behaves the same way after <a href="chapter-03.html#ch-3-4">proof data is erased</a>. To apply any of these proofs to an executable, you also need evidence that it follows the model’s rules.</p>
+
+<p class="exercise">Test one claim about borrowing. Swap two fields, then pass the first field twice. Why does the checker reject the second version?</p>
+<pre data-file="distinct-loans.ves" data-editable data-output="8"><code>copy struct Pair {
+    first: i64,
+    second: i64
+}
+
+fn swap(inout a: i64, inout b: i64) {
+    let saved = a;
+    a = b;
+    b = saved;
+}
+
+fn main() -&gt; i64 {
+    let mut pair = Pair { first: 3, second: 8 };
+    swap(inout pair.first, inout pair.second);
+    pair.first
+}
+</code></pre>
+
+<h2 id="ch-5-generators">Pause a stream without losing work</h2>
+<p>A <a href="chapter-08.html#ch-8-generator-lowering">generator</a> produces one item at a time. <a href="#rule-T-Gen">Creating it</a> saves the values it needs to start. If the first instruction reads a file, the read waits until you call <a href="chapter-07.html#ch-6-3"><code>next</code></a>. The step that asks for an item must account for the read and any failure it can cause.</p>
+<p>At <a href="#rule-T-Yield"><code>yield</code></a> the generator hands back one item and pauses. It must own the values it will need again. If a <a href="../borrowing.html#access">write loan</a> into the caller’s buffer survives the pause, the caller and the generator could both expect exclusive access. The checker rejects that loan with <a href="reference.html#ch-5-generators"><code>E0320</code></a>. Finish using the loan before pausing or save an owned copy of the data you need.</p>
+<p>With <a href="#rule-T-YieldFrom"><code>yield from</code></a>, a second stream supplies the items. The generator keeps that stream between steps until it runs out. If a pause leaves a linear resource inside the generator, the generator must itself be linear. Otherwise a reader could discard the generator and lose the resource.</p>
+<h3>Can you stop after one item?</h3>
+<p>A linear stream holds two tickets, each of which you must redeem exactly once. The <a href="#rule-T-ForStream">loop rule</a> tracks the ticket in your hand separately from the stream you’re reading.</p>
+<ul>
+  <li>A <a href="reference.html#ch-5-generators">borrowed loop</a> can redeem the first ticket and stop. The owner keeps the stream and can start another loop to redeem the second ticket.</li>
+  <li>A loop that owns the stream must keep going. Even after redeeming the second ticket, it must ask once more. The answer <a href="../glossary.html#option"><code>None</code></a> confirms that the stream is empty. Leaving sooner risks losing a ticket and triggers <a href="reference.html#ch-5-generators"><code>E0302</code></a>.</li>
+</ul>
+<p>A producer can also push items to a <a href="#ch-5-1">handler</a> through the linear effect <a href="reference.html#ch-5-generators"><code>Emit</code></a>. A handler that keeps only the first ten numbers can ignore the rest. It still has to resume the producer once per request so the producer can finish its cleanup.</p>
+<p class="exercise">This model saves the next ticket number between calls and returns zero when the tickets run out. Return the result of a third call to see the end of the stream.</p>
+<pre data-file="remaining-tickets.ves" data-editable data-output="42"><code>fn next_ticket(inout cursor: i64) -&gt; i64 {
+    if cursor &gt; 42 {
+        0
+    } else {
+        let ticket = cursor;
+        cursor = wrapping_add(cursor, 1);
+        ticket
+    }
+}
+
+fn main() -&gt; i64 {
+    let mut cursor = 41;
+    let first = next_ticket(inout cursor);
+    let second = next_ticket(inout cursor);
+    second
+}
+</code></pre>

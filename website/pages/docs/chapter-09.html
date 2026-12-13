@@ -1,0 +1,131 @@
+<h1>9. What a proof tells you</h1>
+<p class="lead">A <a href="../testing.html#unit">test</a> can show that a failed write released a resource in one run. A <a href="../glossary.html#proof">proof</a> can cover every case that meets its assumptions. Before relying on it, check whether those assumptions hold for your program.</p>
+
+<h2 id="ch-8-1">From a function to a mathematical model</h2>
+<p>When a function changes a record’s counter, do the other fields stay the same for every starting value? To answer that question in <a href="../glossary.html#lean">Lean 4</a>, you need a mathematical model of the function. Vesper builds one from the checked code through a process called <a href="reference.html#ch-8-1">extraction</a>.</p>
+<p>In the model, you can state a property such as “the configuration after the call equals the configuration before it.” Lean checks the reasoning behind that conclusion. You still need separate evidence that the <a href="chapter-08.html#ch-7-1">compiled program</a> follows the same rules as the model.</p>
+<p class="exercise">This tests one starting record. Reset the configuration as well as the counter and see whether the check still returns 1.</p>
+<pre data-file="unchanged-config.ves" data-editable data-output="1"><code>copy struct Meter {
+    count: i64,
+    config: i64
+}
+
+fn reset(inout meter: Meter) {
+    meter.count = 0;
+}
+
+fn main() -&gt; i64 {
+    let mut meter = Meter { count: 12, config: 7 };
+    let before = meter.config;
+    reset(inout meter);
+    if meter.config == before { 1 } else { 0 }
+}
+</code></pre>
+
+<h2 id="ch-8-2">Compare values before and after a call</h2>
+<p>The <a href="../borrowing.html#fields">range example</a> changes the start of a range through an <a href="../borrowing.html#access"><code>inout</code></a> argument. The model takes the old range as input and returns the new range alongside the function’s usual result. Comparing the two ranges shows that the start changed from 0 to 20 while the end stayed at 20.</p>
+<p>What if the function then tries to write a log entry, finds the log full, and <a href="../effects.html#handle">reports an error</a>? The caller still sees 20. Reporting the error leaves the earlier write in place.</p>
+<p>A model that returned only the error would lose track of the change. Before each step that can stop the call, the extracted function uses <a href="reference.html#ch-8-2"><code>$sync</code></a> to pass the latest values back to the caller’s model. That way the error handler sees the updated range too.</p>
+<p>These rules cover one sequence of operations at a time. When several workers change shared data, you also need to account for how their operations can overlap.</p>
+<p class="exercise">The log is full. Move the assignment below the error check and compare the start value the caller sees.</p>
+<pre data-file="write-before-error.ves" data-editable data-output="20"><code>copy enum LogError {
+    Full
+}
+
+fn update(inout start: i64, full: bool) -&gt; i64 eff [Fail[LogError]] {
+    start = 20;
+    if full {
+        Fail::raise(LogError::Full);
+    }
+    start
+}
+
+fn main() -&gt; i64 {
+    let mut start = 0;
+    let result = handle Fail[LogError] in {
+        update(inout start, true)
+    } with {
+        return value =&gt; value,
+        raise(error, _) =&gt; -1,
+    };
+    start
+}
+</code></pre>
+
+<h2 id="ch-8-3">Check what happens when a write fails</h2>
+<p>In the <a href="chapter-01.html#ch-1-4">transaction example</a>, <a href="reference.html#ch-8-3"><code>append_batch</code></a> reserves space in a log and keeps part of a buffer in use. It checks for damaged data by comparing a number called a checksum with the expected value. If the numbers differ, the function recycles its batch and aborts the transaction before passing the error on.</p>
+<p>How much space should that cleanup release? Losing a little space on each failed attempt could eventually exhaust the available memory. Releasing everything could free resources an earlier caller still needs.</p>
+<p>If two log slots and four buffer slices were in use before the call, the counts after a checksum failure must be two and four again. The <a href="reference.html#ch-8-3">checked theorem</a> proves that the reference storage model restores both counts for any starting values and returns the original error to the caller.</p>
+<p>To apply that result to the extracted function, you need evidence that it follows the reference model. Failures other than a checksum mismatch need their own checks.</p>
+<p class="exercise">This models the counts after a failed write. Remove one release and the check returns 0 because some space is still reserved.</p>
+<pre data-file="restore-reservations.ves" data-editable data-output="1"><code>fn main() -&gt; i64 {
+    let old_slots = 2;
+    let old_slices = 4;
+    let mut slots = old_slots + 1;
+    let mut slices = old_slices + 1;
+    slices = slices - 1;
+    slots = slots - 1;
+    if slots == old_slots &amp;&amp; slices == old_slices {
+        1
+    } else {
+        0
+    }
+}
+</code></pre>
+
+<h2 id="ch-8-4">Read the assumptions behind a proof</h2>
+<p>A <a href="../glossary.html#contract">contract</a> tells callers which inputs a function accepts and what it promises in return. For example, a function that lists rows one page at a time promises to return at most as many rows as you request. By mistake, its contract requires a page size of at least ten <em>and</em> at most five.</p>
+<p>To break the promise, the function would have to return too many rows for a valid request. No page size meets both conditions, so you can prove the promise without reading a line of the function. This is a <a href="reference.html#ch-8-4">vacuous proof</a>.</p>
+<h3>Is there a valid input?</h3>
+<p>With the allowed range corrected to 1 through 100, a request for five rows qualifies. That example is an <a href="../glossary.html#witness">input witness</a>. If a function takes several arguments, the witness has to show that one set of values meets all the conditions together. A valid input alone tells you nothing about whether the call finishes or succeeds.</p>
+<h3>Does the proof cover every valid input?</h3>
+<p>A proof for five rows alone leaves out 99 other page sizes. The theorem must match the generated contract exactly. The checker rejects extra assumptions, even implicit ones that narrow the range of inputs.</p>
+<p>When you request contract checks with <a href="#ch-8-5"><code>vesper verify --extract</code></a>, supply both proofs for every generated contract. The report lists the results separately.</p>
+<ul>
+  <li><a href="reference.html#ch-8-4"><code>--contract-witness</code></a> names the proof that a valid input exists. Its result appears under <a href="reference.html#ch-8-4"><code>checked_preconditions</code></a>.</li>
+  <li><a href="reference.html#ch-8-4"><code>--contract-proof</code></a> names the proof of the promise. Check <a href="reference.html#ch-8-4"><code>checked_contracts</code></a> to see which contracts passed. The list of generated contracts includes promises whether or not anyone has proved them.</li>
+</ul>
+<h3>Assumptions inherited from other theorems</h3>
+<p>The auditor rechecks the reasoning in a fresh Lean session and follows any other theorems the proof uses. It checks each <a href="reference.html#ch-8-4">axiom</a>, a statement accepted without proof, against the list of allowed assumptions. Even a <a href="reference.html#ch-8-4">cached result</a> must match a fresh compilation byte for byte.</p>
+<p class="exercise">Count how many page sizes satisfy the contradictory requirements. Then change the bounds to 1 and 100 and run the count again.</p>
+<pre data-file="admissible-pages.ves" data-editable data-output="0"><code>fn accepts(rows: u64) -&gt; bool {
+    rows &gt;= 10 &amp;&amp; rows &lt;= 5
+}
+
+fn main() -&gt; u64 {
+    let mut count: u64 = 0;
+    for size in 1u64..=100 {
+        if accepts(size) {
+            count = wrapping_add(count, 1);
+        }
+    }
+    count
+}
+</code></pre>
+
+<h2 id="ch-8-5">Audit a theorem or extract a model</h2>
+<p>The <a href="reference.html#ch-8-5">command examples</a> use Lean 4.35.0.</p>
+<ul>
+  <li>If you have a compiled Lean module, use <a href="reference.html#ch-8-5"><code>vesper proof-audit</code></a> to check a named theorem. Read the theorem’s statement and the assumptions it uses.</li>
+  <li>If you have Vesper source, <a href="reference.html#ch-8-5"><code>vesper verify --extract</code></a> builds a model and checks that it compiles. To check the contracts too, supply a <a href="#ch-8-4">proof and input witness</a> for each one.</li>
+</ul>
+<p>One <a href="reference.html#ch-8-5">worked example</a> checks a decision with three yes-or-no inputs. The result covers all eight combinations for that decision alone. The rest of the program needs its own checks.</p>
+<p class="exercise">This counts how many of eight input combinations allow a booking. Drop the payment requirement and predict the new count.</p>
+<pre data-file="booking-decisions.ves" data-editable data-output="1"><code>fn book(accepting: bool, available: bool, paid: bool) -&gt; bool {
+    accepting &amp;&amp; available &amp;&amp; paid
+}
+
+fn main() -&gt; u64 {
+    let mut allowed: u64 = 0;
+    for a in 0..2 {
+        for b in 0..2 {
+            for c in 0..2 {
+                if book(a == 1, b == 1, c == 1) {
+                    allowed = wrapping_add(allowed, 1);
+                }
+            }
+        }
+    }
+    allowed
+}
+</code></pre>

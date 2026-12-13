@@ -1,0 +1,212 @@
+<h1>7. Share behavior and define shortcuts</h1>
+<p class="lead">Pact, Vesper’s system for <a href="#ch-6-2">sharing behavior</a>, lets one loop read items from memory or a network connection. Forge provides tools for <a href="#ch-6-4">generating code</a> so you can shorten common tasks while keeping their effects visible.</p>
+
+<h2 id="ch-6-1">Choose what you want to share</h2>
+<p>Use a <a href="../glossary.html#trait">trait</a> to describe a job that several types can do. A loop needs a way to ask for the next item. Each source supplies its own answer, so the loop can work with any of them.</p>
+<p>When the code itself repeats, a <a href="../glossary.html#macro">macro</a> can write the repeated parts for you. A <a href="#ch-6-sugar">syntax shortcut</a> can turn a short expression into ordinary function calls. In either case, readers still need to know which values the generated code can change and which <a href="../glossary.html#effect">effects</a> it can request.</p>
+
+<p class="exercise">This model spells out how one request works for two sources. Switch the last call from the batch to the queue and compare their counts.</p>
+<pre data-file="source-counts.ves" data-editable data-output="12"><code>enum Source {
+    Batch(i64),
+    Queue(i64)
+}
+
+fn count(source: Source) -&gt; i64 {
+    match source {
+        Source::Batch(rows) =&gt; rows,
+        Source::Queue(pending) =&gt; pending,
+    }
+}
+
+fn main() -&gt; i64 {
+    let batch = Source::Batch(12);
+    let queue = Source::Queue(3);
+    count(batch)
+}
+</code></pre>
+
+<h2 id="ch-6-2">Use one loop for different sources</h2>
+<p>The <a href="reference.html#ch-6-2"><code>Source</code></a> trait says what kind of item you get and what can happen when you ask for one. A batch already in memory may need no outside help. Reading the same batch over a connection can involve waiting for the network or handling a cancellation.</p>
+<p>With <a href="reference.html#ch-6-2"><code>fold_source</code></a>, you give the loop a starting value and a function for updating it. For prices of 4, 6, and 3 dollars, start at zero and add each price. The running total goes from 4 to 10 to 13. To count the same items, change just the update function. Adding one each time gives you 3.</p>
+<p>The notation <a href="reference.html#ch-6-2"><code>eff [r1 | r2]</code></a> combines two <a href="chapter-05.html#ch-5-1">effect lists</a>. One covers getting the next item, the other updating the total. If the source reads from a connection and the update writes to a database, the caller needs to account for both network and storage operations.</p>
+<p>If the connection closes while the loop waits, you can discard a partial count. An open transaction still needs someone to close it. The <a href="chapter-04.html#rule-T-Let">sequencing rule</a> checks <a href="chapter-05.html#ch-5-2">who owns the unfinished work</a> wherever the loop can stop early. The update function takes ownership of each item, so even a function that just counts linear tickets must account for every ticket it receives.</p>
+
+<p class="exercise">The loop adds up prices. Change the update function to add one for each item and check the new total.</p>
+<pre data-file="price-fold.ves" data-editable data-output="13"><code>fn update(total: i64, price: i64) -&gt; i64 {
+    wrapping_add(total, price)
+}
+
+fn main() -&gt; i64 {
+    let mut total = 0;
+    for price in [4, 6, 3] {
+        total = update(total, price);
+    }
+    total
+}
+</code></pre>
+
+<h2 id="ch-6-3">Choose which behavior a type uses</h2>
+<p>A library can publish a default implementation with <a href="reference.html#ch-6-3"><code>impl</code></a>. For a simple trait and type, the <a href="../glossary.html#package">package</a> that defines either one can supply the default. Importing a third package can’t introduce a competing default. For common operations such as comparing records, <a href="reference.html#ch-6-3"><code>@derive</code></a> asks the compiler to build the implementation from the fields.</p>
+<p>One library defines an identifier, another defines how to write values as bytes, and your file format requires the most significant byte first. You can specify that encoding in a <a href="../glossary.html#model">named model</a> even if you own neither library.</p>
+<p>In the example, <a href="reference.html#ch-6-3"><code>use model BigEndianUuidCodec</code></a> selects the encoding inside one function. When the function asks a helper to write a whole list, the helper uses that choice for each identifier. Code outside this scope keeps its usual encoding.</p>
+<h3>Why the table remembers its ordering</h3>
+<p>In an <a href="../library.html#collections">ordered collection</a> with key 5 in the middle, ascending order puts 2 on the left and 8 on the right. Reverse the order and 8 sits on the left.</p>
+<p>A search that assumes ascending order turns right at 5 to find 8. On the reversed table, it can report that 8 is missing.</p>
+<p>The <a href="#rule-T-ModelBrand">model brand rule</a> catches the mistake at the function call. The table’s type records which model compares the keys. A function expecting the default order rejects a table built with <a href="reference.html#ch-6-3"><code>ReverseUuidOrd</code></a>. Both tables use the same memory layout, with no extra field on each key.</p>
+<h3>Do you need to keep the stream?</h3>
+<p>For a <a href="reference.html#ch-6-3">generic function</a>, the compiler makes a version for the chosen type and implementation. A program that chooses between streams at run time can use a <a href="../glossary.html#trait-object">trait object</a> to give the reader access to the operations those streams share.</p>
+<p>For one call, a <a href="reference.html#ch-6-3"><code>dyn Trait</code></a> parameter lets the reader call methods on the value or pass the parameter to a matching helper. The reader can’t keep that parameter for the next call.</p>
+<p>To keep a stream in a queue or return it, use an owned <a href="reference.html#ch-6-3"><code>Box[dyn Trait]</code></a>. Since the owner can discard the box without reading any items, you can’t box a <a href="chapter-05.html#ch-5-generators">linear stream</a> that must run to completion.</p>
+<p>A <a href="chapter-05.html#ch-5-generators">stream</a> returns an item or signals the end through <a href="reference.html#ch-6-3"><code>next</code></a>. The <a href="reference.html#ch-6-3"><code>TryStream</code></a> interface reports errors separately, so the reader can distinguish a broken connection from a completed download.</p>
+
+<p class="exercise">This example spells out the comparison behind a named model. Turn off reverse order to see which key comes first.</p>
+<pre data-file="reverse-keys.ves" data-editable data-output="8"><code>fn before(a: i64, b: i64, reverse: bool) -&gt; bool {
+    if reverse { a &gt; b } else { a &lt; b }
+}
+
+fn main() -&gt; i64 {
+    let left = 2;
+    let right = 8;
+    let reverse = true;
+    if before(left, right, reverse) {
+        left
+    } else {
+        right
+    }
+}
+</code></pre>
+
+<h2 id="ch-6-4">Keep generated code in its own scope</h2>
+<p>A <a href="../glossary.html#macro">macro</a> can give a variable the same name as one in your code. Forge tracks where each name came from so the two pieces of code can’t accidentally change each other’s meaning. This protection is called <a href="../glossary.html#hygiene">hygiene</a>.</p>
+<p>The <a href="reference.html#ch-6-read-sugar">shortcut for adding up a list</a> generates a loop with a variable called <a href="reference.html#ch-6-read-sugar"><code>__acc</code></a> for its running total. What if you already use that name for a price of five dollars?</p>
+<p>To total an order for quantities of 2 and 3, the loop multiplies each quantity by the price and adds the results. If the running total took over the price’s name, the first multiplication would use the initial total of zero as the price. Every term would be zero.</p>
+<p>Forge puts a fresh mark on the variable it generates and on each use of that variable in the loop. Your price has no such mark. It stays at five, so the result is 10 + 15 = 25.</p>
+<p>The <a href="reference.html#ch-6-4"><code>WireHash</code></a> macro builds a fingerprint of a record by calling <a href="reference.html#ch-6-4"><code>hash_into</code></a> for every field. Forge records the function’s identity when it compiles the macro package. Importing another function with the same name where you use the macro leaves those calls intact.</p>
+<h3>Who can authorize a network call?</h3>
+<p>Even in a server that uses the network, the <a href="chapter-11.html#ch-10-5">sandbox</a> gives the fingerprint macro no automatic access to the network or your files while it generates code.</p>
+<p>Inserting a network call into the generated server code requires separate permission. The <a href="#rule-T-MacroConfinement">confinement rule</a> requires both the macro’s declaration and the server package to allow that <a href="../glossary.html#capability">capability</a>. The fingerprint macro declares no such effects, so the compiler rejects the added call.</p>
+
+<p class="exercise">The shortcut and its caller both name a price. Change the zero inside the rule, then the five in the caller. Which one reaches the result?</p>
+<pre data-file="separate-names.ves" data-editable data-output="5"><code>sugar keep: call {
+    rule (keep!($value:expr_syntax)) =&gt; {
+        {
+            let price = 0;
+            $value
+        }
+    }
+}
+
+fn main() -&gt; i64 {
+    let price = 5;
+    keep!(price)
+}
+</code></pre>
+
+<h2 id="ch-6-sugar">Read a shortcut by expanding it</h2>
+<p>Why does <a href="reference.html#ch-6-sugar"><code>10 .+ 42</code></a> give 42 in this example? The <a href="chapter-02.html#ch-2-1">parser</a> recognizes an operator with a value on each side. That’s enough to group the expression and let a formatter arrange the text. The <a href="../glossary.html#sugar">syntax shortcut</a> in scope determines what the operator does.</p>
+<p>The first rule keeps the expression on the right and writes <a href="reference.html#ch-6-sugar"><code>keep!(42)</code></a>. The second returns its argument unchanged, leaving 42. The <a href="#rule-E-Enforest-Clause">expansion rule</a> gives each shortcut a rank. Each new shortcut it produces must rank lower, so two shortcuts can’t keep rewriting each other forever.</p>
+<h3>How often does an argument run?</h3>
+<p>Doubling the next number from a stream of 3, 8, and 5 should give you 6 and leave 8 for the next read. Adding two separate reads gives you 11 and leaves 5. If the template uses your expression twice on the same path, Forge evaluates it once and gives the result a <a href="#ch-6-4">private name</a>. Both uses see 3.</p>
+<p>Arguments run only on the paths that use them. In <a href="reference.html#ch-6-sugar"><code>ensure ok else make_error()</code></a>, the function that builds an error runs only if the check fails.</p>
+<p>The <a href="../functions.html#access">argument markers</a> tell you which values a shortcut can change. The transaction example writes <a href="reference.html#ch-6-sugar"><code>inout shard.db</code></a> because it updates the database. The <a href="#rule-WF-SugarPass">access rule</a> rejects the same call without the marker. Taking ownership requires <a href="../ownership.html#consume"><code>sink</code></a>. The <a href="#rule-T-SugarEffectHonesty">effect rule</a> also requires the shortcut to declare the storage operations it adds.</p>
+<h3>Cleanup on an early return</h3>
+<p>A function opens a file and reads a header. If an invalid header makes the function return early, it skips any code at the bottom that closes the file. Put a <a href="reference.html#ch-6-sugar"><code>defer</code></a> immediately after opening the file. The <a href="#rule-E-Enforest-Tail">block rule</a> lets it wrap everything that follows in the same block, including the header check.</p>
+<p>When the check fails, the wrapped code hands back the reason for leaving along with the return value. The cleanup closes the file, then carries out the saved return. Nested cleanups run in reverse order.</p>
+<p>The <a href="reference.html#ch-6-sugar">exit rules</a> cover normal completion, early returns, loop exits, and <a href="../effects.html#declare"><code>Fail</code></a> effects without a label. The checker rejects a block with an open <a href="chapter-05.html#ch-5-1">effect list</a>, a labeled failure, or another user-defined effect that can end the block early.</p>
+
+<p class="exercise">This operator selects the right operand. Change the rule to keep the left one without changing the expression that calls it.</p>
+<pre data-file="select-operand.ves" data-editable data-output="42"><code>sugar second: infix(`.+`, additive, left) {
+    rule ($left:expr .+ $right:expr) =&gt; {
+        $right
+    }
+}
+
+fn main() -&gt; i64 {
+    10 .+ 42
+}
+</code></pre>
+
+<h2 id="ch-6-std-sugar">Put routine cleanup and setup in a library</h2>
+<p>In the <a href="chapter-05.html#ch-5-2">transaction example</a>, a failed check could leave a transaction open. Two <a href="../library.html">standard library</a> shortcuts let you keep each decision close to the work it protects.</p>
+<p>Before opening a transaction, <a href="reference.html#ch-6-std-sugar"><code>ensure</code></a> checks the batch size. A batch of 4,097 items exceeds the limit of 4,096. The function stops with nothing to undo.</p>
+<p>For a batch within the limit, open the <a href="../glossary.html#transaction">transaction</a> and immediately register a rollback with <a href="reference.html#ch-6-std-sugar"><code>errdefer</code></a>. If validation fails, a local handler catches the failure, runs the rollback, then passes the error on. On success, the commit consumes the transaction and the rollback never runs. A log message in place of the rollback fails the <a href="chapter-04.html#rule-T-Match">branch check</a> because logging the error leaves the transaction open.</p>
+<p>Other shortcuts make the limits of a task visible where you call them.</p>
+<ul>
+  <li><a href="reference.html#ch-6-std-sugar"><code>emplace</code></a> fills an <a href="chapter-04.html#ch-4-4">empty destination</a> one field at a time. A <a href="reference.html#ch-6-std-sugar"><code>scratch</code></a> block reserves temporary memory for a single task.</li>
+  <li><a href="reference.html#ch-6-std-sugar"><code>par</code></a> lets workers fill <a href="chapter-04.html#ch-4-6">separate parts of a buffer</a> at the same time. The <a href="chapter-04.html#rule-T-OutSplitSlice">split rule</a> checks that each worker has its own space.</li>
+  <li>A <a href="reference.html#ch-6-std-sugar"><code>within</code></a> block sets the deadline and specifies what to do if time runs out. A <a href="chapter-06.html#ch-fission-1">device may still need its buffer</a> after that deadline.</li>
+</ul>
+<p>The library also has shortcuts for packing small fields into a fixed number of bits, doing arithmetic on several values at once, and spelling out the steps in a <a href="chapter-03.html#ch-3-4">proof that disappears before execution</a>.</p>
+
+<p class="exercise">This shortcut checks the size before accepting a batch. Lower the size by one to see whether the limit itself passes.</p>
+<pre data-file="batch-limit.ves" data-editable data-output="0"><code>sugar accepted: call {
+    rule (accepted!($size:expr)) =&gt; {
+        if $size &lt;= 4096 {
+            $size
+        } else {
+            0
+        }
+    }
+}
+
+fn main() -&gt; i64 {
+    accepted!(4097)
+}
+</code></pre>
+
+<h2 id="ch-6-domain-sugar">Keep the rules of a particular task visible</h2>
+<p>A client sends a request to a server, receives an answer, then closes the connection. If sending takes ownership of the connection, how can the client use the same name again to receive the answer?</p>
+<p>The <a href="reference.html#ch-6-domain-sugar"><code>send</code></a> shortcut consumes the connection that’s ready to send and gives the same name to the connection waiting for a reply. Sending a second request fails because the next step must be <a href="reference.html#ch-6-domain-sugar"><code>recv</code></a>. Receiving gives you the reply and a connection ready to close. Skipping <a href="reference.html#ch-6-domain-sugar"><code>ch.close()</code></a> leaves a <a href="../glossary.html#linear">linear obligation</a>.</p>
+<p>Changes to settings through a <a href="chapter-04.html#ch-4-3">write loan</a> normally survive a failure. The <a href="reference.html#ch-6-domain-sugar"><code>transact</code></a> shortcut saves a copy before the update and restores the old settings on failure. The settings must be safe to copy, and you need enough memory for the extra copy.</p>
+<p>The shortcut <a href="reference.html#ch-6-domain-sugar"><code>ct_if</code></a> computes both answers before selecting one. Keep effects out of the two calculations unless you intend both sets of effects to happen regardless of the choice. The <a href="chapter-05.html#ch-5-3">cost of the calculation</a> includes both sides.</p>
+<p>The <a href="reference.html#ch-6-domain-sugar">specialized catalog</a> also covers reusing memory when reshaping a tree, combining several changes into one device update, and recording what stays true each time a loop runs.</p>
+
+<p class="exercise">This is the copy and restore step behind a rollback. Let the update succeed and check which setting the caller keeps.</p>
+<pre data-file="restore-setting.ves" data-editable data-output="80"><code>fn update(inout port: i64, valid: bool) {
+    let saved = port;
+    port = 443;
+    if !valid {
+        port = saved;
+    }
+}
+
+fn main() -&gt; i64 {
+    let mut port = 80;
+    update(inout port, false);
+    port
+}
+</code></pre>
+
+<h2 id="ch-6-read-sugar">Make a long procedure easier to follow</h2>
+<p>The <a href="reference.html#ch-6-read-sugar">log reader</a> checks the header before it reads any pages. The <a href="reference.html#ch-6-read-sugar"><code>holding</code></a> block closes the file on every exit. Since the header check comes before the <a href="reference.html#ch-6-read-sugar"><code>retry</code></a> clause, a bad header ends the read immediately.</p>
+<p>Only the page read gets up to three attempts. The tag <a href="reference.html#ch-6-read-sugar"><code>dur"10ms"</code></a> sets the wait between attempts to ten milliseconds. On success the reader logs how many pages it read, then returns the sum of their checksums.</p>
+<p>You can also use shortcuts to format messages, combine a series of numbers, check a proof step, or name a <a href="../testing.html#unit">test</a>. In a tag, the name touches the opening quote or brace. That spacing helps the <a href="chapter-02.html#ch-2-2">grammar</a> distinguish a tag from a block.</p>
+
+<p class="exercise">This tag converts seconds to milliseconds. Change the duration inside the braces and check the result.</p>
+<pre data-file="seconds-tag.ves" data-editable data-output="2000"><code>sugar seconds: tag {
+    rule (seconds{ $n:expr }) =&gt; {
+        wrapping_mul($n, 1000)
+    }
+}
+
+fn main() -&gt; i64 {
+    seconds{ 2 }
+}
+</code></pre>
+
+<h2 id="ch-6-5">Trace an unexpected result</h2>
+<p>If the compiler can’t choose a method, check the type, the <a href="#ch-6-2">trait</a>, and the <a href="#ch-6-3">selected model</a>. The <a href="reference.html#ch-6-5">trait solver</a> records each question and its answer for reuse. A missing implementation means nothing matched. If several implementations matched, choosing a named model can resolve the ambiguity.</p>
+<p>When a shortcut fails, compare the call with its <a href="#ch-6-sugar">expanded form</a>. A name may refer to the wrong definition, or the rule may try to change a value you lent only for reading. The <a href="reference.html#ch-6-5">Forge examples</a> show how the compiler checks these cases and catches effects the caller can’t use.</p>
+<p class="exercise">The comparison returns 1 when the shortcut doubles the input. Replace the second operand in the rule with 1. Which input still passes the check?</p>
+<pre data-file="check-expansion.ves" data-editable data-output="1"><code>sugar twice: call {
+    rule (twice!($x:expr)) =&gt; {
+        wrapping_add($x, $x)
+    }
+}
+
+fn main() -&gt; i64 {
+    let input = 7;
+    let expected = wrapping_mul(input, 2);
+    if twice!(input) == expected { 1 } else { 0 }
+}
+</code></pre>

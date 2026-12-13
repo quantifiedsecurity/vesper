@@ -1,0 +1,149 @@
+<h1>8. How the compiler reads your program</h1>
+<p class="lead">In the <a href="../borrowing.html#fields">range example</a>, a function reads one field of a record while it writes to another. Both arguments name the same record. How does the <a href="#ch-7-1">compiler</a> know the two uses won’t interfere?</p>
+
+<h2 id="ch-7-1">From source code to a running program</h2>
+<p>A compiler translates source code into instructions a computer can run. Vesper divides the work into <a href="reference.html#ch-7-1">five stages</a>.</p>
+<ol>
+  <li>The <a href="chapter-02.html#ch-2-1">parser</a> groups words and symbols into expressions and declarations.</li>
+  <li>The compiler expands <a href="chapter-07.html#ch-6-sugar">shorthand</a>, works out <a href="../types.html">types</a>, and records what each function can do.</li>
+  <li>To enforce the <a href="#ch-7-5">rules for using values</a>, the checker follows each branch of the program and tracks who owns each value.</li>
+  <li>As the compiler simplifies the program, it records <a href="chapter-10.html#ch-9-5">how to check each change</a>.</li>
+  <li>For a program you want to run, the compiler generates instructions for a processor. For verification, it builds a <a href="chapter-09.html#ch-8-1">model for checking proofs</a>.</li>
+</ol>
+<p>The parser can recognize a call that passes the same field twice. To decide whether the two uses conflict, the compiler needs the information it gathers in the next two stages.</p>
+<p class="exercise">Both arguments read the same number. Change the second argument to read a different variable and see which value the function returns.</p>
+<pre data-file="shared-arguments.ves" data-editable data-output="6"><code>fn larger(in left: i64, in right: i64) -&gt; i64 {
+    if left &gt; right { left } else { right }
+}
+
+fn main() -&gt; i64 {
+    let value = 6;
+    larger(in value, in value)
+}
+</code></pre>
+
+<h2 id="ch-7-2">Trace a build error</h2>
+<p>Run <a href="../cli.html#check"><code>vesper check</code></a> on the smallest file that reproduces the error. A missing closing parenthesis breaks a rule of the <a href="chapter-02.html#ch-2-2">grammar</a>. If two arguments both need exclusive access to the same value, check the <a href="../borrowing.html#conflicts">borrowing rules</a>.</p>
+<p>The compiler shares a <a href="reference.html#ch-7-2">workspace</a> with other tools. If you’re <a href="../contributing.html#source">working on the compiler</a>, the root <a href="https://github.com/robot-head/vesper/blob/main/Cargo.toml"><code>Cargo.toml</code></a> lists the Rust packages in that workspace.</p>
+<p class="exercise">Remove the closing parenthesis from the call. Compare that error with the one you get after restoring the parenthesis and passing the same variable twice.</p>
+<pre data-file="trace-call-errors.ves" data-editable data-output="4"><code>fn reset(inout left: i64, inout right: i64) {
+    left = 0;
+    right = 4;
+}
+
+fn main() -&gt; i64 {
+    let mut first = 1;
+    let mut second = 2;
+    reset(inout first, inout second);
+    second
+}
+</code></pre>
+
+<h2 id="ch-7-3">Track which fields a call needs</h2>
+<p>In <a href="../borrowing.html#advance-example"><code>advance(inout range, in range.end)</code></a>, the first argument names the whole range. The function’s declaration says which part it can change. The <a href="chapter-04.html#ch-4-3">projection</a> <a href="../borrowing.html#fields"><code>range.{start}</code></a> limits writes to the start of the range.</p>
+<p>The compiler’s <a href="reference.html#ch-7-3">high-level representation</a> stores the fields as a tree with the range at its root. The write to <a href="../borrowing.html#advance-example"><code>range.start</code></a> and the read from <a href="../borrowing.html#advance-example"><code>range.end</code></a> fall on separate branches, so the <a href="../rules.html#rule-T-CallProj">compiler allows the call</a>. The start changes from 0 to 20. The end stays at 20.</p>
+<p>If you pass <a href="../borrowing.html#conflicts"><code>in range.start</code></a> as the second argument, both paths lead to the same field. The compiler reports <a href="../borrowing.html#conflicts"><code>E0301</code></a>. If you need the old start, copy it to a local variable before the call and pass that variable instead.</p>
+<p>Alongside the field tree, the compiler records the <a href="../ownership.html#modes">ownership mode</a> of each value and the function’s <a href="../effects.html">effect list</a>, including whether a handler can stop the call early.</p>
+<p class="exercise">Change the end of the range to 35. Then try reading the start as the second argument and check where the compiler reports the conflict.</p>
+<pre data-file="advance-range.ves" data-editable data-output="20"><code>copy struct Range {
+    start: i64,
+    end: i64
+}
+
+fn advance(inout range.{start}: Range, in next: i64) {
+    range.start = next;
+}
+
+fn main() -&gt; i64 {
+    let mut range = Range { start: 0, end: 20 };
+    advance(inout range, in range.end);
+    range.start
+}
+</code></pre>
+
+<h2 id="ch-7-4">How much stack space does a call need?</h2>
+<p>A function keeps its local values on the <a href="reference.html#ch-7-4">call stack</a> while it waits for a helper to return. For a caller that needs 64 bytes and two helpers that need 24 and 40 bytes, the peak depends on when each helper runs.</p>
+<ul>
+  <li>If the first helper returns before the second starts, the two can reuse the same space. The peak comes when the larger helper runs, at 64 + 40 = 104 bytes.</li>
+  <li>If the first helper calls the second, both the caller and the first helper have to wait. All three calls need space at once, for a peak of 64 + 24 + 40 = 128 bytes.</li>
+</ul>
+<p>Only the first arrangement fits a <a href="chapter-05.html#ch-5-3">limit</a> of 112 bytes. Before removing a check at run time, the compiler needs evidence that the calls in the program follow that arrangement.</p>
+<p>A function can stay within its budget and still release two resources in the wrong order. Vesper runs separate checks for <a href="chapter-03.html#ch-3-1">how values may be used</a> and <a href="chapter-03.html#ch-3-3">which resource to release first</a>.</p>
+<p class="exercise">This estimates peak stack use from the three frame sizes. Turn on nesting and compare the result with the 112-byte limit.</p>
+<pre data-file="peak-stack.ves" data-editable data-output="104"><code>fn main() -&gt; i64 {
+    let nested = false;
+    let caller = 64;
+    let first = 24;
+    let second = 40;
+    let larger = if first &gt; second { first } else { second };
+    let helpers = if nested { first + second } else { larger };
+    wrapping_add(caller, helpers)
+}
+</code></pre>
+
+<h2 id="ch-7-5">Check every way a function can finish</h2>
+<p>A <a href="chapter-04.html#ch-4-1">place</a> is a location such as a variable, field, or part of an array. The <a href="reference.html#ch-7-5">place capability graph</a> tracks what the program may do with each place along each path through a function.</p>
+<p>For example, a function starts a <a href="chapter-01.html#ch-1-4">transaction</a> and runs a check. If the check passes, the function commits the transaction. If it fails, the function records a message. When the <a href="../rules.html#rule-T-Match">two branches meet</a>, the transaction is still open on the failure path.</p>
+<p>Putting a cleanup call after the branches meet would use the transaction twice on success. The commit already consumed it. Abort the transaction inside the failure branch, where it’s still open. Both paths then reach the next statement with the transaction closed.</p>
+<p>The checker also follows <a href="../rules.html#rule-T-Let">early exits</a> that skip the next statement. On each normal return, it checks that the function filled every <a href="chapter-04.html#ch-4-4">output destination</a> it promised to fill.</p>
+<p class="exercise">Both branches close the transaction. Replace the abort call with zero and see which path leaves a transaction open.</p>
+<pre data-file="transaction-branches.ves" data-editable data-output="8"><code>linear struct Transaction {
+    rows: i64
+}
+
+fn commit(sink tx: Transaction) -&gt; i64 {
+    let Transaction { rows } = tx;
+    rows
+}
+
+fn abort(sink tx: Transaction) -&gt; i64 {
+    let Transaction { rows } = tx;
+    0
+}
+
+fn finish(valid: bool) -&gt; i64 {
+    let tx = Transaction { rows: 8 };
+    if valid {
+        commit(sink tx)
+    } else {
+        abort(sink tx)
+    }
+}
+
+fn main() -&gt; i64 {
+    finish(true)
+}
+</code></pre>
+
+<h2 id="ch-8-generator-lowering">How a loop remembers where it paused</h2>
+<p>A <a href="chapter-05.html#ch-5-generators">generator</a> produces one value at a time. In the <a href="reference.html#ch-8-generator-lowering">counting loop</a>, the counter increases <em>after</em> <a href="../rules.html#rule-T-Yield"><code>yield</code></a>. When you receive zero, the counter is still zero. What stops the next call from giving you zero again?</p>
+<p>The compiler saves the values the loop still needs in a small record called a frame. A marker in the frame tells <a href="../glossary.html#stream"><code>next</code></a> where to resume.</p>
+<ol>
+  <li>With a limit of three, the loop starts at zero. It gives the caller zero and saves the position just after the yield.</li>
+  <li>The next call resumes at the instruction that increases the counter. The new value, one, is below the limit, so the caller gets one. The following call returns two.</li>
+  <li>When the counter reaches three, the loop condition fails. This request and all later requests return <a href="../glossary.html#option"><code>None</code></a>.</li>
+</ol>
+<h3>What if a step fails?</h3>
+<p>Each call reads the saved position and immediately marks the frame as done. Only a successful yield saves a new position. If the step stops with an error, another request can’t repeat the work the step already did.</p>
+<p>The frame owns the values it saves, so it can move between calls. Every path through the loop must account for each saved <a href="../ownership.html#modes">linear value</a> by using it, passing it on, or keeping it for a later step. In the <a href="reference.html#ch-8-generator-lowering">ticket example</a>, Lean checks which tickets the caller receives and which remain in the frame.</p>
+<p class="exercise">This model saves the next number between requests. Lower the limit from three to one and the second request returns the fallback value instead.</p>
+<pre data-file="resume-counter.ves" data-editable data-output="1"><code>copy struct Counter {
+    position: u64,
+    limit: u64
+}
+
+fn take(inout counter: Counter) -&gt; u64 {
+    let current = counter.position;
+    if current &gt;= counter.limit {
+        return 99;
+    }
+    counter.position = wrapping_add(current, 1);
+    current
+}
+
+fn main() -&gt; u64 {
+    let mut counter = Counter { position: 0, limit: 3 };
+    let first = take(inout counter);
+    take(inout counter)
+}
+</code></pre>

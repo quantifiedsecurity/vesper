@@ -1,3 +1,6 @@
+import { createRunner } from './tour-client.js';
+import { bindFormatting } from './editor-format.js';
+
 const paths = {
   menu: 'M3 6h18M3 12h18M3 18h18',
   close: 'm5 5 14 14M19 5 5 19',
@@ -24,6 +27,7 @@ const paths = {
   users: 'M14 21v-2q0-4-5-4H7q-5 0-5 4v2M12 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm4-4a4 4 0 0 1 0 8m1 4q5 0 5 4v2',
   list: 'M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5',
   edit: 'm15 5 4 4M4 16 17 3q1-1 2 0l2 2q1 1 0 2L8 20l-5 1Z',
+  format: 'M4 5h16M9 10h11M9 15h8M4 20h16M3 10l2.5 2.5L3 15',
   issue: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 12h.01',
   left: 'M20 12H4m7 7-7-7 7-7',
   right: 'M4 12h16m-7-7 7 7-7 7',
@@ -51,7 +55,7 @@ function icon(name) {
 }
 
 const one = selector => document.querySelector(selector);
-const siteRoot = new URL('.', document.currentScript.src);
+const siteRoot = new URL('.', import.meta.url);
 const all = selector => [...document.querySelectorAll(selector)];
 const element = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -80,23 +84,37 @@ theme.onclick = () => {
 const menu = one('.menu');
 const topics = one('#topics');
 const mobile = matchMedia('(max-width: 880px)');
+function revealCurrent(container) {
+  const active = container.querySelector('[aria-current]');
+  if (!active || !active.offsetHeight) return;
+  const top = active.offsetTop - container.scrollTop;
+  if (top < 0 || top + active.offsetHeight > container.clientHeight) {
+    container.scrollTop = active.offsetTop - container.clientHeight / 2;
+  }
+}
 function toggleMenu(open) {
   topics.classList.toggle('open', open);
+  if (open) revealCurrent(topics);
   menu.setAttribute('aria-expanded', open);
   menu.setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
   menu.replaceChildren(icon(open ? 'close' : 'menu'));
   one('main').inert = one('.rail').inert = open;
 }
 menu.onclick = () => toggleMenu(!topics.classList.contains('open'));
-mobile.onchange = () => toggleMenu(false);
+mobile.onchange = () => {
+  toggleMenu(false);
+  revealCurrent(topics);
+};
+revealCurrent(topics);
 document.addEventListener('click', event => {
   const path = event.composedPath();
   if (topics.classList.contains('open') && !path.includes(topics) && !path.includes(menu)) toggleMenu(false);
 });
 
+const rail = one('.rail');
 const headings = [one('#main'), ...all('article h2[id]:not(#overview)')];
 const outline = headings.map((heading, index) => {
-  const label = index ? heading.textContent.split('. ')[0] : 'Overview';
+  const label = index ? heading.textContent.replace(/^(Part [IVX]+)\. .*/, '$1') : 'Overview';
   const link = element('a', '', label);
   link.href = '#' + heading.id;
   one('.outline').append(link);
@@ -109,19 +127,27 @@ function updateOutline() {
   const anchor = headings.findIndex(h => '#' + h.id === location.hash && h.getBoundingClientRect().top >= header);
   const lastVisible = anchor >= 0 ? anchor : headings.length - 1;
   const position = bottom && window.scrollY ? lastVisible : Math.max(0, current);
-  for (const [i, link] of outline.entries()) {
-    if (i === position) link.setAttribute('aria-current', 'location');
-    else link.removeAttribute('aria-current');
-  }
+  if (outline[position].hasAttribute('aria-current')) return;
+  rail.querySelector('[aria-current]')?.removeAttribute('aria-current');
+  outline[position].setAttribute('aria-current', 'location');
+  revealCurrent(rail);
 }
 window.addEventListener('scroll', updateOutline, { passive: true });
-window.addEventListener('hashchange', updateOutline);
-window.addEventListener('resize', updateOutline);
-updateOutline();
-const active = topics.querySelector('[aria-current]');
-if (active && active.offsetTop + active.offsetHeight > topics.clientHeight) {
-  topics.scrollTop = active.offsetTop - topics.clientHeight / 2;
+function revealTarget() {
+  const target = document.getElementById(location.hash.slice(1));
+  const panel = target?.closest('details.source-note');
+  if (panel && !panel.open) {
+    panel.open = true;
+    target.scrollIntoView({ block: 'start' });
+  }
+  updateOutline();
 }
+window.addEventListener('hashchange', revealTarget);
+window.addEventListener('resize', () => {
+  updateOutline();
+  revealCurrent(rail);
+});
+revealTarget();
 
 const search = one('#search');
 const input = search.querySelector('input');
@@ -130,14 +156,24 @@ let index;
 const resultLimit = 12;
 const titleMatchWeight = 4;
 const prefixMatchWeight = 8;
+const definitionWeight = prefixMatchWeight + titleMatchWeight;
+const sourceOnlyWeight = 0.5;
 function showMatches() {
   const query = input.value.trim().toLowerCase();
   const words = query.split(/\s+/);
   const found = index.map(item => {
     const title = item.title.toLowerCase();
-    const text = (item.section + ' ' + item.text).toLowerCase();
+    const aliases = item.aliases?.map(name => name.toLowerCase()) || [];
+    const text = [item.section, item.text, ...aliases].join(' ').toLowerCase();
+    if (aliases.includes(query)) return { ...item, score: definitionWeight + words.length };
     const score = words.reduce((sum, word) => sum + (title.includes(word) ? titleMatchWeight :
       text.includes(word) ? 1 : -Infinity), title.startsWith(query) ? prefixMatchWeight : 0);
+    if (score < 0 && item.source) {
+      const source = item.source.toLowerCase();
+      if (words.every(word => title.includes(word) || text.includes(word) || source.includes(word))) {
+        return { ...item, section: 'Specification · ' + item.section, score: sourceOnlyWeight, url: item.sourceUrl };
+      }
+    }
     return { ...item, score };
   }).filter(item => item.score > 0 && (query || !item.url.includes('#')))
     .sort((a, b) => b.score - a.score).slice(0, resultLimit);
@@ -209,28 +245,166 @@ function button(name, label, text) {
   return btn;
 }
 
-const tokenPattern = /(?<comment>\/\/.*)|(?<string>"[^"]*")|(?<keyword>\b(?:pub|fn|let|mut|if|else|match|for|while|in|inout|out|sink|return|impl|struct|enum|use|eff|effect|handle|with|linear|affine|copy|true|false|test)\b)|(?<type>\b(?:[ui]\d+|bool|[A-Z]\w*)\b)|(?<function>\b\w+(?=\())|(?<number>\b\d+\b)/g;
-function highlight(code, source) {
-  code.replaceChildren();
-  source.split('\n').forEach((text, index) => {
-    const line = element('span', 'line');
-    line.dataset.number = index + 1;
-    let cursor = 0;
-    for (const token of text.matchAll(tokenPattern)) {
-      const kind = Object.keys(token.groups).find(key => token.groups[key]);
-      line.append(text.slice(cursor, token.index), element('span', kind, token[0]));
-      cursor = token.index + token[0].length;
+const tokenPattern = /(?<comment>\/\/.*)|(?<string>"(?:\\.|[^"\\])*")|(?<keyword>\b(?:pub|fn|let|mut|if|else|match|for|while|in|inout|out|sink|return|impl|struct|enum|use|eff|effect|handle|with|linear|affine|copy|true|false|test)\b)|(?<type>\b(?:[ui]\d+|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b\d+\b)|(?<name>\b[a-z_]\w*\b)/g;
+const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['effect', 'effect'], ['trait', 'trait']]);
+function appendTokens(parent, text, link) {
+  let cursor = 0;
+  for (const token of text.matchAll(tokenPattern)) {
+    const kind = Object.keys(token.groups).find(key => token.groups[key]);
+    const span = element('span', kind, token[0]);
+    link?.(span, token, kind);
+    parent.append(text.slice(cursor, token.index), span);
+    cursor = token.index + token[0].length;
+  }
+  parent.append(text.slice(cursor));
+}
+
+function highlight(code, definitions, symbols, listing) {
+  const source = code.textContent;
+  const locals = new Map();
+  const panel = code.closest('.source-note');
+  const glossary = new URL('glossary.html', siteRoot);
+  // Track names in the small teaching examples. Copied and executed code
+  // always comes from the original source, independent of these links.
+  function linkToken(span, token, kind, lineNumber) {
+    const name = token[0];
+    if (!definitions || ['number', 'string', 'comment'].includes(kind)) return;
+    const before = token.input.slice(0, token.index);
+    const after = token.input.slice(token.index + name.length);
+    const previous = before.match(/(\w+)\s+$/)?.[1];
+    const declaration = declarations.get(previous);
+    const parameter = /\bfn\s+\w+\([^)]*$/.test(before) && /^(?:\.\{[^}]+\})?\s*:(?!:)/.test(after);
+    const binding = /\b(?:let(?:\s+mut)?|for)\s+$/.test(before) && kind === 'name' && name !== 'mut';
+    const local = parameter || binding;
+    const field = !panel && !before.trim() && kind === 'name' && /^\s*:(?!:)/.test(after);
+    if (declaration) locals.clear();
+    const reference = locals.get(name) || symbols.get(name);
+    const meaning = parameter ? 'parameter' : binding ? 'binding' : field ? 'struct' : definitions.get(name) || declaration;
+    const link = element('a', 'symbol', name);
+    if (declaration || local || field || (!panel && !reference && !meaning)) {
+      // A field, enum case or pattern binding can also introduce a name.
+      const role = kind === 'type' ? 'enum' : kind === 'function' ? 'function' : 'binding';
+      link.id = 'listing-' + listing + '-' + lineNumber + '-' + token.index;
+      const scope = local || (!field && !declaration && kind === 'name') ? locals : symbols;
+      scope.set(name, '#' + link.id);
+      link.href = glossary + '#' + (meaning || role);
+    } else if (reference) {
+      link.href = reference;
+    } else if (meaning) {
+      link.href = glossary + '#' + meaning;
+    } else {
+      link.href = '#' + panel.id.replace(/^spec-/, '');
     }
-    line.append(text.slice(cursor));
+    span.replaceChildren(link);
+  }
+  code.replaceChildren();
+  // Keep the formatter's final newline for Edit and Copy without numbering
+  // an extra empty row in the read-only listing.
+  const display = panel ? source : source.replace(/\n$/, '');
+  display.split('\n').forEach((text, index) => {
+    const line = element('span', panel ? '' : 'line');
+    if (panel && index) code.append('\n');
+    line.dataset.number = index + 1;
+    appendTokens(line, text, (span, token, kind) => linkToken(span, token, kind, index));
     code.append(line);
   });
 }
 
-const workerTimeout = 30000;
+// Keep the native textarea in charge of typing, selection, undo and clipboard
+// operations. Only the layer underneath it needs to change for syntax colors.
+function createEditorView(editor) {
+  const view = element('div', 'editor-view');
+  const colors = element('div', 'editor-colors');
+  colors.setAttribute('aria-hidden', 'true');
+  colors.inert = true;
+  view.append(colors, editor);
+
+  function syncScroll() {
+    colors.scrollTop = editor.scrollTop;
+    colors.scrollLeft = editor.scrollLeft;
+  }
+  editor.addEventListener('scroll', syncScroll);
+  // The text area can gain or lose a scrollbar as the reader types or resizes it.
+  new ResizeObserver(() => {
+    colors.style.width = editor.clientWidth + 'px';
+    colors.style.height = editor.clientHeight + 'px';
+    syncScroll();
+  }).observe(editor);
+
+  function paint() {
+    const source = editor.value;
+    const fragment = document.createDocumentFragment();
+    source.split('\n').forEach((text, index) => {
+      if (index) fragment.append('\n');
+      appendTokens(fragment, text);
+    });
+    // Give the last empty row the same height as the textarea's caret row.
+    if (source.endsWith('\n')) fragment.append('\u200b');
+    colors.replaceChildren(fragment);
+    syncScroll();
+  }
+  return { view, paint, clear: () => colors.replaceChildren() };
+}
+
+const redraw = new WeakMap();
+async function linkListings() {
+  const listings = all('pre[data-file$=".ves"] code, .source-note pre code:is([data-lang="rust"], [data-lang="vesper"])');
+  if (!listings.length) return;
+  let definitions;
+  try {
+    const response = await fetch(new URL('definitions.json', siteRoot));
+    if (response.ok) definitions = new Map(Object.entries(await response.json()));
+  } catch {
+    // Offline copies can still highlight and run the examples.
+  }
+  const files = new Map();
+  listings.forEach((code, index) => {
+    const practice = code.closest('.practice');
+    const file = code.parentElement.dataset.file || code;
+    function prepare() {
+      if (practice) wireExample(code.parentElement);
+      if (!files.has(file)) files.set(file, new Map());
+      // A user can rename or remove a binding between edits.
+      const editable = code.parentElement.hasAttribute('data-editable');
+      const render = () => highlight(code, definitions, editable ? new Map() : files.get(file), index);
+      if (editable) redraw.set(code, render);
+      render();
+    }
+    // The full reference contains every exercise. Build only the editors
+    // readers actually open, leaving plain source available without JS.
+    if (practice && !practice.open) practice.addEventListener('toggle', prepare, { once: true });
+    else prepare();
+  });
+  revealTarget();
+}
+
+const request = createRunner();
 const feedbackDuration = 1800;
+const minEditorRows = 4;
+const maxEditorRows = 24;
+
+function addFormatting(view, editor, file, changed) {
+  const bar = element('div', 'format-bar');
+  const label = element('label');
+  const automatic = element('input');
+  automatic.type = 'checkbox';
+  automatic.setAttribute('aria-label', 'Format on type for ' + file);
+  label.append(automatic, 'Format on type');
+  const format = button('format', 'Format ' + file, 'Format');
+  format.title += ' (Shift+Alt+F)';
+  format.setAttribute('aria-keyshortcuts', 'Shift+Alt+F');
+  const status = element('span', 'format-status');
+  status.setAttribute('role', 'status');
+  bar.append(label, status, format);
+  view.append(bar);
+  return bindFormatting({ editor, file, automatic, format, status, request, changed });
+}
+
 function wireExample(pre) {
   const { file, output: expected } = pre.dataset;
   const original = pre.textContent;
+  const editable = pre.hasAttribute('data-editable');
+  const interactive = editable && Boolean(pre.closest('.spec'));
   const block = element('div', file ? 'example' : 'example terminal');
   pre.replaceWith(block);
   const controls = file ? element('div', 'example-bar') : block;
@@ -239,46 +413,94 @@ function wireExample(pre) {
     label.prepend(icon('code'));
     controls.append(label);
     block.append(controls);
-    if (file.endsWith('.ves')) highlight(pre.querySelector('code'), original);
   }
-  const editable = pre.hasAttribute('data-editable');
   const editor = element('textarea', 'editor');
   const source = () => editable ? editor.value : original;
   const result = element('output');
+  let revision = 0;
+  let cancelFormat;
   result.hidden = true;
+  block.append(pre);
   if (editable) {
     editor.spellcheck = false;
-    editor.setAttribute('aria-label', 'Vesper source code');
+    editor.autocapitalize = 'off';
+    editor.setAttribute('autocorrect', 'off');
+    editor.setAttribute('aria-label', interactive ? 'Edit ' + file : 'Vesper source code');
     editor.value = original;
-    editor.oninput = () => { result.hidden = true; };
+    const { view, paint, clear } = createEditorView(editor);
+    view.hidden = interactive;
+    pre.hidden = !interactive;
+    block.append(view);
+    if (!view.hidden) paint();
     const reset = button('reset', 'Reset example');
-    reset.onclick = () => { editor.value = original; result.hidden = true; editor.focus(); };
+    const refresh = () => {
+      const code = pre.querySelector('code');
+      code.textContent = source();
+      redraw.get(code)?.();
+    };
+    const changed = () => {
+      revision++;
+      result.hidden = true;
+      reset.hidden = interactive && source() === original;
+      if (!view.hidden) paint();
+    };
+    cancelFormat = addFormatting(view, editor, file, changed);
+    reset.onclick = () => {
+      cancelFormat();
+      editor.value = original;
+      changed();
+      if (view.hidden) refresh();
+      else editor.focus();
+    };
+    if (interactive) {
+      block.classList.add('interactive');
+      editor.wrap = 'off';
+      reset.hidden = true;
+      const edit = button('edit', 'Edit ' + file, 'Edit');
+      edit.onclick = () => {
+        const editing = view.hidden;
+        view.hidden = !editing;
+        pre.hidden = editing;
+        edit.replaceChildren(icon(editing ? 'check' : 'edit'), editing ? 'Done' : 'Edit');
+        edit.title = editing ? 'Done editing ' + file : 'Edit ' + file;
+        edit.setAttribute('aria-label', edit.title);
+        if (editing) {
+          editor.rows = Math.max(minEditorRows, Math.min(maxEditorRows, source().split('\n').length));
+          paint();
+          editor.focus({ preventScroll: true });
+        } else {
+          cancelFormat();
+          clear();
+          refresh();
+        }
+      };
+      controls.append(edit);
+    }
     controls.append(reset);
   }
-  block.append(editable ? editor : pre, result);
+  block.append(result);
   if (expected !== undefined) {
     const run = button('play', 'Run ' + file, 'Run');
     run.className = 'run';
     controls.append(run);
-    run.onclick = () => {
-      const worker = new Worker(new URL('tour-worker.js', siteRoot), { type: 'module' });
-      const code = source();
+    editor.onkeydown = event => {
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        run.click();
+      }
+    };
+    run.onclick = async () => {
+      cancelFormat?.();
+      const submitted = revision;
       result.hidden = false;
       result.classList.remove('error');
       result.textContent = 'Running…';
       run.disabled = true;
-      const finish = (ok, message) => {
-        clearTimeout(timer);
-        worker.terminate();
-        result.hidden = source() !== code;
-        result.classList.toggle('error', !ok);
-        result.textContent = message;
-        run.disabled = false;
-      };
-      const timer = setTimeout(() => finish(false, 'Execution timed out. Try a smaller program.'), workerTimeout);
-      worker.onerror = () => finish(false, 'Could not load the compiler. Try running the file locally.');
-      worker.onmessage = ({ data }) => finish(data.ok, data.output);
-      worker.postMessage({ source: code, mode: 'run' });
+      const { ok, output } = await request(source());
+      run.disabled = false;
+      if (submitted !== revision) return;
+      result.classList.toggle('error', !ok);
+      result.textContent = output;
     };
   }
   const copy = button('copy', 'Copy code');
@@ -291,7 +513,7 @@ function wireExample(pre) {
       copy.classList.add('copied');
       status.textContent = 'Code copied';
     } catch {
-      if (editable) editor.select();
+      if (editable && pre.hidden) editor.select();
       else window.getSelection().selectAllChildren(pre);
       status.textContent = 'Code selected. Use your keyboard to copy.';
     }
@@ -302,4 +524,5 @@ function wireExample(pre) {
     }, feedbackDuration);
   };
 }
-for (const pre of all('article:not(.spec) > pre')) wireExample(pre);
+for (const pre of all('article:not(.spec) > pre, article.spec > pre[data-editable]')) wireExample(pre);
+linkListings();

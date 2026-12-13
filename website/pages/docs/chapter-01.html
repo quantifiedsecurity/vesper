@@ -1,0 +1,103 @@
+<h1>1. Why ownership matters</h1>
+<p class="lead">If you hand someone your boarding pass to check the seat number, you still expect to use it yourself. In Vesper, a <a href="../functions.html#access">function’s inputs</a> tell you whether it can read the pass or take it and redeem it.</p>
+
+<h2 id="ch-1-1">Why track who owns a value?</h2>
+<p>In the <a href="../ownership.html#consume">boarding pass example</a>, several people can read the seat number while the owner keeps the pass. Only one person can redeem it, and doing so uses up the right to board.</p>
+<p>Vesper draws on research into <a href="../borrowing.html">borrowing</a> and <a href="chapter-03.html#ch-3-1">ownership modes</a> to express this distinction in code. A function can borrow a value for the duration of a call. If it takes ownership, it becomes responsible for what happens to the value.</p>
+<p>If a function pauses while it owns the pass, each attempt to resume it could redeem the same pass. Vesper lets a <a href="chapter-05.html#ch-5-1">handler resume the work at most once</a>.</p>
+<p>When you know which values a function can change, you can <a href="chapter-09.html#ch-8-2">describe the changes mathematically</a> and check whether a <a href="chapter-10.html#ch-9-5">compiler optimization</a> preserves them.</p>
+<p class="exercise">The first call reads the pass and the second takes it. Move the first call below the second to see when the owner loses access.</p>
+<pre data-file="inspect-pass.ves" data-editable data-output="14"><code>linear struct Pass {
+    seat: i64
+}
+
+fn inspect(in pass: Pass) -&gt; i64 {
+    pass.seat
+}
+
+fn redeem(sink pass: Pass) -&gt; i64 {
+    let Pass { seat } = pass;
+    seat
+}
+
+fn main() -&gt; i64 {
+    let ticket = Pass { seat: 14 };
+    let shown = inspect(in ticket);
+    let used = redeem(sink ticket);
+    if shown == used { used } else { -1 }
+}
+</code></pre>
+
+<h2 id="ch-1-2">When you must use a value exactly once</h2>
+<p>A passenger can use a pass once or stay home and leave it unused. An <a href="../ownership.html#modes">affine value</a> gives you the same choice.</p>
+<p>A database <a href="#ch-1-4">transaction</a> groups changes that you must save or abandon together. If you lose the transaction, nobody makes that decision. With a <a href="../ownership.html#modes">linear value</a>, every path through the code must account for exactly one decision, even when the function reports an error.</p>
+<p>Cleanup itself can take time or fail. A request to <a href="chapter-06.html#ch-fission-1">cancel a read</a> may arrive while a device is still writing to memory. The program has to keep that memory available until the device finishes.</p>
+<p class="exercise">Replace the last call with zero. Compare the checker’s response before and after changing the declaration from <a href="../glossary.html#linear"><code>linear</code></a> to <a href="../glossary.html#affine"><code>affine</code></a>.</p>
+<pre data-file="close-request.ves" data-editable data-output="8"><code>linear struct Request {
+    number: i64
+}
+
+fn finish(sink request: Request) -&gt; i64 {
+    let Request { number } = request;
+    number
+}
+
+fn main() -&gt; i64 {
+    let pending = Request { number: 8 };
+    finish(sink pending)
+}
+</code></pre>
+
+<h2 id="ch-1-3">What a function declaration tells you</h2>
+<p>A <a href="../functions.html#parameters">function declaration</a> tells you how the function can use each input. The word <a href="../borrowing.html#access"><code>in</code></a> lets it read a value, while <a href="../borrowing.html#access"><code>inout</code></a> also lets it change that value. A <a href="chapter-04.html#ch-4-3">projection</a> can limit that access to selected fields.</p>
+<p>With <a href="../ownership.html#consume"><code>sink</code></a>, ownership passes to the function. The function body shows how it uses the value or who gets it next.</p>
+<p>An <a href="../effects.html#declare">effect list</a> names operations the caller may need to handle, such as a failed write. A <a href="chapter-04.html#ch-4-5">refinement</a> adds a condition, such as requiring a count to be positive.</p>
+<p>Vesper also limits what <a href="chapter-07.html#ch-6-4">macros</a> and <a href="chapter-11.html#ch-10-2">packages</a> can access when you build a program. When reading a <a href="chapter-09.html#ch-8-1">proof about a program model</a>, check which parts of the program it covers and what it assumes about the compiler and runtime.</p>
+<p class="exercise">Which input can the function change? Raise the limit from three seats to six and predict the new count.</p>
+<pre data-file="cap-booking.ves" data-editable data-output="3"><code>fn cap_booking(inout count: i64, in limit: i64) {
+    if count &gt; limit {
+        count = limit;
+    }
+}
+
+fn main() -&gt; i64 {
+    let mut requested = 5;
+    let available = 3;
+    cap_booking(inout requested, in available);
+    requested
+}
+</code></pre>
+
+<h2 id="ch-1-4">Follow a transaction through success and failure</h2>
+<p>The function <a href="#spec-ch-1-4"><code>append_batch</code></a> takes ownership of a batch of records and opens a <a href="#spec-ch-1-4"><code>WriteTxn</code></a> to store them. The caller lends it the configuration for reading and lets it change the index and counters. These <a href="../borrowing.html#fields">fields</a> occupy separate parts of the same record.</p>
+<p>The call to <a href="#spec-ch-1-4"><code>validate_crc(in batch)</code></a> borrows the batch to check for damaged data. When the check finishes, the function still owns both the batch and the open transaction. A <a href="../control-flow.html#matching"><code>match</code></a> handles the two outcomes.</p>
+<ul>
+  <li>If the data is damaged, the function returns the batch to the storage system for reuse and calls <a href="#spec-ch-1-4"><code>tx.abort()</code></a> to discard the pending work before reporting the error. You can <a href="chapter-09.html#ch-8-3">check what gets released</a> in the storage model.</li>
+  <li>If the check passes, the function gives the batch to the index and increases the batch count. The call to <a href="#spec-ch-1-4"><code>tx.commit()</code></a> transfers ownership of the transaction to the method.</li>
+</ul>
+<p>Writing <a href="#spec-ch-1-4"><code>validate_crc(in batch)?</code></a> would let a failed check skip the call that closes the transaction. The compiler rejects that shortcut under <a href="chapter-04.html#rule-T-Let"><code>[T-Let]</code></a>.</p>
+<p>The <a href="#spec-ch-1-4"><code>commit</code></a> method takes the transaction apart before it tries to write the log. At that point <a href="chapter-05.html#ch-5-2"><code>?</code></a> can report a write failure. The caller has already handed over the transaction, so it can’t abort it too. <a href="../glossary.html#linear">Linearity</a> guarantees one decision about the transaction. The caller still needs to check whether the write succeeded.</p>
+<p class="exercise">This transaction tracks a record count in memory. Change the validation result to <a href="../glossary.html#boolean"><code>false</code></a> to discard the pending count and keep the original.</p>
+<pre data-file="batch-counts.ves" data-editable data-output="12"><code>linear struct Batch {
+    original: i64,
+    pending: i64
+}
+
+impl Batch {
+    fn commit(sink self) -&gt; i64 {
+        let Batch { original, pending } = self;
+        pending
+    }
+
+    fn abort(sink self) -&gt; i64 {
+        let Batch { original, pending } = self;
+        original
+    }
+}
+
+fn main() -&gt; i64 {
+    let batch = Batch { original: 9, pending: 12 };
+    let valid = true;
+    if valid { batch.commit() } else { batch.abort() }
+}
+</code></pre>

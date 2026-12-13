@@ -1,0 +1,112 @@
+<h1>3. What can you do with a value?</h1>
+<p class="lead">You can copy a seat number as often as you like, but you can redeem the <a href="../ownership.html#consume">boarding pass</a> that holds it only once. Vesper calls the restrictions on a value its <a href="#ch-3-1">mode</a>.</p>
+
+<h2 id="ch-3-1">How the four parts of a mode work together</h2>
+<p>Suppose you must close a window exactly once on the thread that opened it. If you send the window to a second worker to close, you satisfy the usage rule but break the portability rule. Usage and portability are two of the four independent properties, or axes, that Vesper checks.</p>
+<ul>
+  <li>Usage limits how often you can consume a value. You can duplicate a <a href="../ownership.html#modes"><code>copy</code></a> value or leave it unused. An <a href="../glossary.html#affine"><code>affine</code></a> value allows at most one consumer and a <a href="../glossary.html#linear"><code>linear</code></a> value requires exactly one.</li>
+  <li>Portability determines whether another worker can take over. A <a href="reference.html#ch-3-1"><code>portable</code></a> value can move between workers. A <a href="reference.html#ch-3-1"><code>pinned</code></a> value stays with its original worker.</li>
+  <li>Contention affects what you know about shared data. Another worker may change a <a href="reference.html#ch-3-1"><code>contended</code></a> value while you’re reading it, so you can rely only on <a href="chapter-04.html#ch-4-5">facts that survive those changes</a>.</li>
+  <li>Order governs which resource you release first. With <a href="#ch-3-3"><code>lifo</code></a>, you start with the last one you acquired.</li>
+</ul>
+<p>The <a href="chapter-04.html#rule-T-SubMode">mode check</a> considers everything a function can do with its input. A function that promises to use the input exactly once can take a number. If the function is free to discard the input, you can’t give it a <a href="chapter-01.html#ch-1-4">transaction</a> that still needs a decision.</p>
+<p class="exercise">The compiler checks that the window is consumed once. This example models the thread restriction with a number. Change the closing thread to two and see which check fails.</p>
+<pre data-file="window-thread.ves" data-editable data-output="1"><code>linear struct Window {
+    opened_on: i64
+}
+
+fn close(sink window: Window, worker: i64) -&gt; i64 {
+    let Window { opened_on } = window;
+    if opened_on == worker { 1 } else { 0 }
+}
+
+fn main() -&gt; i64 {
+    let window = Window { opened_on: 1 };
+    let closing_thread = 1;
+    close(sink window, closing_thread)
+}
+</code></pre>
+
+<h2 id="ch-3-2">When can you copy a container?</h2>
+<p>An <a href="../library.html#core"><code>Option</code></a> can be empty (<a href="../glossary.html#option"><code>None</code></a>) or hold one value (<a href="../glossary.html#option"><code>Some</code></a>). Permission to copy the container depends on what it could hold. Copying has to be safe for every <a href="../data.html#enums">variant</a>.</p>
+<ul>
+  <li>Copying <a href="reference.html#ch-3-2"><code>Option[u64]</code></a> is safe because the number inside is copyable.</li>
+  <li>You can leave <a href="reference.html#ch-3-2"><code>Option[BufferPoolSlice]</code></a> unused, but you can’t copy it. That could give its <a href="../glossary.html#affine">affine</a> buffer a second owner.</li>
+  <li>With <a href="reference.html#ch-3-2"><code>Option[WriteTxn]</code></a>, you’re responsible for any <a href="../glossary.html#linear">linear</a> transaction inside. Use a <a href="../control-flow.html#matching"><code>match</code></a> to separate the empty case from the one where you must commit, abort, or pass on the transaction.</li>
+</ul>
+<p>A <a href="../data.html#structs">struct</a> can inherit restrictions from different fields. For example, one field might hold a portable transaction you must close. Another might hold a window handle you can discard but must keep on this thread. The transaction makes the whole record linear and the handle makes it pinned. For each axis, <a href="#rule-K-Adt"><code>[K-Adt]</code></a> takes the strictest restriction from the declaration and all its fields.</p>
+<p>A declaration can require exactly one use of a boarding pass even if all it contains is a number. It can’t weaken a restriction that a field needs. Marking a field that holds a linear ticket as <a href="#spec-ch-3-2"><code>@@ copy</code></a> gives <a href="#spec-ch-3-2"><code>E0105</code></a> because copying the record would duplicate the ticket.</p>
+<p>A <a href="../glossary.html#generic">generic</a> function that takes a value and returns it may have to treat the value as linear because that’s all it knows about the <a href="#rule-K-Var">type parameter</a>. If you pass in a seat number and get it back, the result has a known <a href="#rule-K-Prim">number type</a>. That lets you copy it again. Vesper calls this <a href="chapter-04.html#rule-T-Cross">mode crossing</a>.</p>
+<p class="exercise">The pass must be used once, but its seat number can go on two copies of a receipt. Return the passenger’s copy instead of the agent’s and compare the numbers.</p>
+<pre data-file="seat-receipts.ves" data-editable data-output="17"><code>linear struct Pass {
+    seat: i64
+}
+
+copy struct Receipts {
+    agent: i64,
+    passenger: i64
+}
+
+fn main() -&gt; i64 {
+    let pass = Pass { seat: 17 };
+    let Pass { seat } = pass;
+    let slips = Receipts { agent: seat, passenger: seat };
+    slips.agent
+}
+</code></pre>
+
+<h2 id="ch-3-3">Which resources can move between workers?</h2>
+<p>When you send a collection of linked records to another worker, that worker may be unable to follow a link back into your private memory. Links between records in the collection are fine, even if they form a circle.</p>
+<p>A <a href="../glossary.html#capsule"><code>Capsule[T]</code></a> seals the collection for transfer. Follow every link from the first record to check that the collection is self-contained. It must have one owner, with no outside references into it and no dependence on the original worker’s private <a href="../glossary.html#capability">permissions</a>. Every value inside must be safe to transfer. Even after you remove the last outside reference, a window handle that only works on the original thread prevents the transfer.</p>
+<p>The second worker can take over the records without copying them. Circular links still point to the right records. The first worker gives up access, so it can’t change a record while the second worker reads it.</p>
+<p>The <a href="#spec-ch-3-3">transfer model</a> checks the evidence for each condition. Its conclusions depend on that evidence describing all the links in memory.</p>
+<h3>Resources you must release in order</h3>
+<p>Some resources must stay on the <a href="chapter-04.html#ch-4-1">stack</a> where you acquired them. For example, you can mark your position in a block of temporary memory, do some work, then add another mark. Rewinding to the first mark invalidates the second, even if you meant to release each mark exactly once.</p>
+<p>The <a href="#spec-ch-3-3"><code>lifo</code></a> rule means “last in, first out.” Rewind to the newer mark first. You can’t store either mark in a record or send it to another worker in a capsule. If one <a href="chapter-04.html#ch-4-2">branch</a> releases the newer mark, every route that rejoins it must leave the same stack of marks.</p>
+<p>The <a href="chapter-08.html#ch-7-4">release order check</a> compares each release with the most recent mark still on the stack. The proof covers the recorded events. To apply it to a whole program, check that the record includes every acquisition and release.</p>
+<p class="exercise">This model returns the mark left on the stack after a release. Ask to release the older mark at position 12 first. A result of minus one flags the wrong order.</p>
+<pre data-file="rewind-marks.ves" data-editable data-output="12"><code>copy struct Marks {
+    older: i64,
+    newer: i64
+}
+
+fn release(in marks: Marks, position: i64) -&gt; i64 {
+    if position == marks.newer {
+        marks.older
+    } else {
+        -1
+    }
+}
+
+fn main() -&gt; i64 {
+    let marks = Marks { older: 12, newer: 28 };
+    release(in marks, 28)
+}
+</code></pre>
+
+<h2 id="ch-3-4">Permissions the compiler checks and erases</h2>
+<p>A program that prepares packets may need permission to use a particular device slot. The device itself only needs the packet, so the program can use a <a href="../glossary.html#ghost"><code>ghost</code></a> value for the permission. The annotation <a href="#spec-ch-3-4"><code>@0</code></a> means the permission takes up zero bytes when the program runs. Its <a href="../glossary.html#linear"><code>linear</code></a> mode requires the code to use it exactly once.</p>
+<p>The <a href="chapter-04.html#ch-4-6">packet example</a> uses the same slot number for the input permission <a href="chapter-04.html#spec-ch-4-6"><code>DmaSlotPerm[@slot]</code></a> and output receipt <a href="chapter-04.html#spec-ch-4-6"><code>DmaStagedReceipt[@slot]</code></a>. Preparing a packet for slot seven uses up the permission for seven. The compiler rejects a second attempt with that same permission. It also rejects a receipt for seven where the caller needs one for eight.</p>
+<h3>What runs on the machine?</h3>
+<p>At the end of <a href="chapter-04.html#spec-ch-4-6"><code>stage_parallel_dma_batch</code></a>, both workers have finished writing the packet. Taking <a href="chapter-04.html#spec-ch-4-6"><code>perm</code></a> apart uses up the permission for slot seven. The function calls <a href="chapter-04.html#spec-ch-4-6"><code>stats.record_staged_packet()</code></a> to add one to the count of prepared packets, then returns a receipt identifying the slot.</p>
+<p>Of those last three steps, only the counter update runs on the machine. If the count was twelve, it becomes thirteen. The permission and receipt take up no space. The <a href="chapter-09.html#ch-8-1">proof model</a> keeps both so you can still check the reasoning.</p>
+<h3>When is it safe to erase a step?</h3>
+<p>The compiler checks every path before it removes the permission. A path that skips packet preparation still has to account for the permission, for example by passing it to another function.</p>
+<p>If the program sent a packet only when its receipt said seven, it would have nothing to test after erasure. Vesper rejects that <a href="chapter-04.html#rule-T-Var">read of a ghost value</a>. A proof can read facts about a real packet without taking ownership of it, but a runtime decision needs data that survives erasure.</p>
+<p>The proof work must also <a href="chapter-04.html#rule-T-Let">finish without effects</a>. Otherwise removing it could make a stalled program finish or make a write disappear. The <a href="#spec-ch-3-4">erasure proof</a> covers the ghost operations in the model.</p>
+<p class="exercise">This model keeps the slot number visible so you can inspect the receipt. Replace the last line with a second call using the same permission. The checker catches the second use before the program runs.</p>
+<pre data-file="slot-receipt.ves" data-editable data-output="7"><code>linear struct Permission {
+    slot: i64
+}
+
+fn prepare(sink permit: Permission) -&gt; i64 {
+    let Permission { slot } = permit;
+    slot
+}
+
+fn main() -&gt; i64 {
+    let permit = Permission { slot: 7 };
+    let receipt = prepare(sink permit);
+    receipt
+}
+</code></pre>

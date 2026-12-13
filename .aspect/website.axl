@@ -1,12 +1,23 @@
 """Publish the documentation, browser compiler and Typst reference as static files."""
 
 load("./lib/process.axl", "capture", "check", "root_path")
+load("./lib/website-links.axl", "GLOSSARY", "RULE", "link_terms", "rule_id", "vocabulary")
 
 _DOMAIN = "https://vesper-lang.org/"
 _HOME = "index.html"
-_REFERENCE = "docs/reference.html"
+_DOCS = "docs/"
+_REFERENCE_FILE = "reference.html"
+_REFERENCE = _DOCS + _REFERENCE_FILE
+_RULES_GUIDE = "rules.html"
+_CHAPTER_PREFIX = _DOCS + "chapter-"
+_PART_HEADING = '<h2 id="'
+_CHAPTER_HEADING = '<h3 id="'
+_SECTION_HEADING = '<h4 id="'
+_LOCAL_LINK = '<a href="#'
+_SOURCE = '<details class="source-note" id="spec-'
+_EXERCISE = '<p class="exercise">'
 _STAGE2 = "target/vesper-tour-stage2.wasm"
-_ASSETS = ["site.css", "site.js", "theme.js", "tour-worker.js", "tour-wasm.js", "vesper.webp", "favicon.svg", "vesper-specification.pdf", "robots.txt", "CNAME"]
+_ASSETS = ["site.css", "site.js", "theme.js", "editor-format.js", "tour-client.js", "tour-worker.js", "tour-wasm.js", "vesper.webp", "favicon.svg", "vesper-specification.pdf", "robots.txt", "CNAME"]
 _EXAMPLES = ["transaction.ves", "checked_math.ves", "projections.ves"]
 _CURRENT = ' aria-current="page"'
 _TOP_LEVEL = ["examples.html", "playground.html"]
@@ -35,7 +46,8 @@ def _pager(nav, page):
         if current + offset >= 0 and current + offset < len(order):
             url = order[current + offset]
             title = nav.get(url) or url.removesuffix(".html").capitalize()
-            links.append('<a rel="%s" data-icon="%s" href="%s">%s</a>' % (rel, icon, url, title))
+            target = "../" + url if page.startswith(_DOCS) else url
+            links.append('<a rel="%s" data-icon="%s" href="%s">%s</a>' % (rel, icon, target, title))
     return "".join(links)
 
 def _page(template, nav, page, article, extra_style = ""):
@@ -48,36 +60,185 @@ def _page(template, nav, page, article, extra_style = ""):
         old_description = _between(before, 'name="description" content="', '"')
         before = before.replace(old_description, description).replace(_DOMAIN, _DOMAIN + page)
         before = before.replace(_CURRENT, "")
-        active = page if page in _TOP_LEVEL else _HOME
-        before = before.replace('<a href="%s">' % active, '<a href="%s"%s>' % (active, _CURRENT), 1)
+        if page not in _TOP_LEVEL:
+            before = before.replace('<a href="%s">' % _HOME, '<a href="%s"%s>' % (_HOME, _CURRENT), 1)
         topic = "specification.html" if page == _REFERENCE else page
-        link = '<a href="%s" data-icon=' % topic
-        before = before.replace(link, '<a href="%s"%s data-icon=' % (topic, _CURRENT))
+        link = '<a href="%s"' % topic
+        before = before.replace(link, link + _CURRENT)
         after = after.replace("website/index.html", "website/pages/" + page)
 
-    if page == _REFERENCE:
+    if page.startswith(_DOCS):
         # Only the template's local resources need a parent-directory prefix.
         for attr in ['href="', 'src="']:
             before = before.replace(attr, attr + "../").replace(attr + "../https:", attr + "https:").replace(attr + "../#", attr + "#")
         before = before.replace("</head>", extra_style + "</head>")
-        after = after.replace("edit/main/website/pages/" + page, "blob/main/docs/manuscript/content.typ").replace("Edit this page", "View source")
-        return before + '<article class="spec">' + article + "</article>" + after
+        if page == _REFERENCE:
+            after = after.replace("edit/main/website/pages/" + page, "blob/main/docs/manuscript/content.typ").replace("Edit this page", "View source")
+        else:
+            after = after.replace("Edit this page", "Edit this guide")
 
     pager = '<nav class="pager" aria-label="Page navigation">'
     after = after.replace(pager, pager + _pager(nav, page))
-    return before + "<article>" + article + "</article>" + after
+    opening = '<article class="spec">' if page.startswith(_DOCS) else "<article>"
+    return before + opening + article + "</article>" + after
 
-def _topics(page, article):
+def _topics(page, article, vocab):
     sections = article.split('<h2 id="')
     title = _between(article, "<h1>", "</h1>")
-    entries = [{"title": title, "section": "Vesper documentation", "text": _plain(sections[0]), "url": page}]
+    category = "Vesper documentation"
+    if page.startswith(_CHAPTER_PREFIX):
+        # A search for "Chapter 4" should rank the chapter above section 3.4.
+        title = "Chapter " + title
+        category = "Reading guide"
+    entries = [_topic(page, title, category, sections[0])]
+    if page == GLOSSARY:
+        for entry in article.split('<dt id="')[1:]:
+            anchor = entry.partition('"')[0]
+            term = _between(entry, ">", "</dt>")
+            topic = _topic(page + "#" + anchor, term, title, _between(entry, "<dd>", "</dd>"))
+            topic["aliases"] = vocab.aliases[anchor]
+            entries.append(topic)
+    if page == _RULES_GUIDE:
+        for entry in article.split('<li id="')[1:]:
+            anchor, _, content = entry.partition('">')
+            label = _between(content, "<code>", "</code>")
+            if label not in vocab.rules or anchor != rule_id(label):
+                fail("Unknown rule or mismatched ID for " + label)
+            topic = _topic(page + "#" + anchor, label, "Rule explained", content.partition("</li>")[0])
+            topic["aliases"] = [label.strip("[]"), label]
+            entries.append(topic)
     for section in sections[1:]:
         anchor, _, content = section.partition('">')
         heading, _, body = content.partition("</h2>")
-        entries.append({"title": _plain(heading), "section": title, "text": _plain(body), "url": page + "#" + anchor})
+        entries.append(_topic(page + "#" + anchor, _plain(heading), title, body.partition("<dl>")[0] if page == GLOSSARY else body))
     return entries
 
-def _reference(ctx, root, topics):
+def _topic(url, title, category, body):
+    guide, marker, source = body.partition(_SOURCE)
+    result = {"title": title, "section": category, "text": _plain(guide), "url": url}
+    if marker:
+        anchor, _, text = source.partition('">')
+        result["source"] = _plain(text.partition("</summary>")[2])
+        result["sourceUrl"] = url.partition("#")[0] + "#spec-" + anchor
+    return result
+
+def _source_note(anchor, heading, body, vocab):
+    # The guide owns the section ID. The original text has its own deep link.
+    text = "<h3>" + heading + "</h3>" + body
+    for old, new in [("h5", "h4"), ("h6", "h5")]:
+        text = text.replace("<" + old, "<" + new).replace("</" + old + ">", "</" + new + ">")
+    label = "Read the specification"
+    if "<math" in body:
+        label = "Explore the math and rules"
+    text = link_terms(text, vocab, "../", "#" + anchor)
+    rules = text.split(RULE)
+    for i in range(1, len(rules)):
+        name, _, remaining = rules[i].partition("</figcaption>")
+        target = rule_id(name)
+        rules[i] = '<figure class="infer-rule" id="%s"><figcaption><a class="term" href="../%s#%s">%s</a></figcaption>%s' % (target, _RULES_GUIDE, target, name, remaining)
+    return _SOURCE + anchor + '"><summary>' + label + '</summary><div class="source-text">' + "".join(rules) + "</div></details>"
+
+def _reference_examples(reference, exercises):
+    """Reuse each guide's exercise without changing the manuscript excerpts."""
+    sections = reference.split(_SECTION_HEADING)
+    for i in range(1, len(sections)):
+        anchor = sections[i].partition('">')[0]
+        if anchor in exercises:
+            heading, end, body = sections[i].partition("</h4>")
+            example = '<details class="practice"><summary>Try the example</summary>' + exercises[anchor] + '</details>'
+            sections[i] = heading + end + example + body
+    return _SECTION_HEADING.join(sections)
+
+def _chapter_article(chapter, guide, destinations, vocab, exercises):
+    anchor, title, body = chapter
+    # Keep local jumps on this page and leave SVG glyph references alone.
+    links = body.split(_LOCAL_LINK)
+    for i in range(1, len(links)):
+        target = links[i].partition('"')[0]
+        destination = destinations.get(target)
+        page = destination.file if destination else _REFERENCE_FILE
+        prefix = "" if page == destinations[anchor].file else page
+        links[i] = '<a href="' + prefix + "#" + links[i]
+    source = "".join(links).split(_SECTION_HEADING)
+    # A guide may cite a specific formal rule in any of the twelve chapters.
+    # Open it in context so the plain explanation stays one scroll away.
+    quote = '<a href="' + _REFERENCE_FILE + '#'
+    citations = guide.split(quote)
+    for i in range(1, len(citations)):
+        target = citations[i].partition('"')[0]
+        destination = destinations.get(target)
+        if destination:
+            prefix = "" if destination.file == destinations[anchor].file else destination.file
+            fragment = "#spec-" if destination.note else "#"
+            citations[i] = '<a href="' + prefix + fragment + citations[i]
+        else:
+            citations[i] = quote + citations[i]
+    lessons = "".join(citations).split(_PART_HEADING)
+    if len(source) != len(lessons):
+        fail("Expected a guide for each specification section in " + title)
+    parts = ['<div class="chapter-source" id="%s"><a href="../specification.html">Chapter guide</a> · <a href="../glossary.html#notation">How to read the math</a> · <a href="%s#%s">Full specification</a></div>' % (anchor, _REFERENCE_FILE, anchor)]
+    parts.append(lessons[0])
+    parts.append(_source_note(anchor, title, source[0], vocab))
+    for original, lesson in zip(source[1:], lessons[1:]):
+        section, _, content = original.partition('">')
+        heading, _, text = content.partition("</h4>")
+        target, _, explanation = lesson.partition('">')
+        if section != target:
+            fail("Expected section %s in %s, found %s" % (section, title, target))
+        exercise = _between(explanation, _EXERCISE, "</pre>")
+        exercises[section] = _EXERCISE + exercise + "</pre>"
+        number = heading.partition(" ")[0]
+        parts.append(_PART_HEADING + target + '">' + number + " " + explanation)
+        parts.append(_source_note(section, heading, text, vocab))
+    return "\n".join(parts)
+
+def _chapters(body, nav, topics):
+    # The printed numbers and label suffixes diverge after Chapter 5.
+    pages = {int(page.removeprefix(_CHAPTER_PREFIX).removesuffix(".html")): page for page in nav if page.startswith(_CHAPTER_PREFIX)}
+    chapters = {}
+    destinations = {}
+    for chapter in body.split(_CHAPTER_HEADING)[1:]:
+        anchor, _, content = chapter.partition('">')
+        heading, _, text = content.partition("</h3>")
+        title = _plain(heading)
+        number = title.partition(". ")[0]
+        if number.isdigit() and int(number) in pages:
+            page = pages[int(number)]
+            # A part introduction falls between the last chapter and the next h3.
+            text = text.partition(_PART_HEADING)[0]
+            chapters[page] = (anchor, heading, text)
+            filename = page.removeprefix(_DOCS)
+            destinations[anchor] = struct(file = filename, note = True)
+            for label in text.split(' id="')[1:]:
+                target = label.partition('"')[0]
+                destinations[target] = struct(file = filename, note = _SECTION_HEADING + target + '"' in text)
+            continue
+        # Standalone chapters use the normal full-text guide index instead.
+        topics.append({"title": title, "section": "Specification", "url": _REFERENCE + "#" + anchor, "text": ""})
+        for section in content.split(_SECTION_HEADING)[1:]:
+            section_id, _, heading = section.partition('">')
+            topics.append({"title": _plain(heading.partition("</h4>")[0]), "section": title, "url": _REFERENCE + "#" + section_id, "text": ""})
+    for page in pages.values():
+        if page not in chapters:
+            fail("No matching manuscript chapter for %s" % page)
+    return chapters, destinations
+
+def _web_edition(body, wording):
+    """Apply exact editorial changes to prose and explicitly named comments."""
+    comments = {old: new for old, new in wording.items() if old.startswith("// ")}
+    prose_edits = {old: new for old, new in wording.items() if old not in comments}
+    parts = body.split("<pre ")
+    for i in range(len(parts)):
+        listing, end, prose = parts[i].partition("</pre>") if i else ("", "", parts[i])
+        for original, revised in comments.items():
+            listing = listing.replace(original, revised)
+        for original, revised in prose_edits.items():
+            if original in prose:
+                prose = prose.replace(original, revised)
+        parts[i] = listing + end + prose
+    return "<pre ".join(parts)
+
+def _reference(ctx, root):
     typst = ctx.std.env.var("TYPST_BIN") or "typst"
     html = capture(ctx, typst, ["compile", "--format", "html", "--features", "html", "--ignore-system-fonts", "--root", ".", "docs/manuscript/web.typ", "-"], root)
     body = _between(html, "<body>", "</body>")
@@ -88,17 +249,10 @@ def _reference(ctx, root, topics):
         for marker in ['id="', 'href="#', 'url(#']:
             frame = frame.replace(marker, marker + "frame-%d-" % i)
         frames[i] = frame + "</svg>" + tail
-    body = "<svg".join(frames)
-    chapters = body.split('<h3 id="')[1:]
-    for chapter in chapters:
-        anchor, _, content = chapter.partition('">')
-        title = _plain(content.partition("</h3>")[0])
-        topics.append({"title": title, "section": "Specification", "url": _REFERENCE + "#" + anchor, "text": ""})
-        for section in content.split('<h4 id="')[1:]:
-            section_id, _, heading = section.partition('">')
-            topics.append({"title": _plain(heading.partition("</h4>")[0]), "section": title, "url": _REFERENCE + "#" + section_id, "text": ""})
+    wording = json.decode(ctx.std.fs.read_to_string(root + "/website/reference-wording.json"))
+    body = _web_edition("<svg".join(frames), wording)
     intro = """<h1>Vesper language and platform specification</h1>
-<p class="lead">This draft covers the language and libraries, including proposed features. See the <a href="../specification.html">reading guide</a> or <a href="../vesper-specification.pdf">download the PDF</a>.</p>"""
+<p class="lead">For worked examples of the language rules and tools, start with the <a href="../specification.html">reading guide</a>. You can also <a href="../vesper-specification.pdf">download the original manuscript</a> with the full language and library specification.</p>"""
     return intro + body, "<style>" + _between(html, "<style>", "</style>") + "</style>"
 
 def _redirects(fs, site, out):
@@ -121,7 +275,11 @@ def _build(ctx: TaskContext) -> int:
     template = fs.read_to_string(site + "/" + _HOME)
     nav = _navigation(template)
     topics = []
-    reference, style = _reference(ctx, root, topics)
+    reference, style = _reference(ctx, root)
+    chapters, destinations = _chapters(reference, nav, topics)
+    vocab = vocabulary(fs.read_to_string(site + "/pages/" + GLOSSARY), chapters)
+    for label, url in vocab.rules.items():
+        topics.append({"title": label, "section": "Formal rule", "url": url, "text": "", "aliases": [label.strip("[]"), label]})
 
     out = site + "/dist"
     if fs.exists(out):
@@ -139,12 +297,17 @@ def _build(ctx: TaskContext) -> int:
     fs.write(out + "/.nojekyll", "")
     pages = nav.keys() + _TOP_LEVEL
     guides = []
+    exercises = {}
     for page in pages:
         article = _between(template, "<article>", "</article>") if page == _HOME else fs.read_to_string(site + "/pages/" + page)
-        fs.write(out + "/" + page, _page(template, nav, page, article))
-        guides.extend(_topics(page, article))
-    fs.write(out + "/" + _REFERENCE, _page(template, nav, _REFERENCE, reference, style))
+        article = link_terms(article, vocab, "../" if page in chapters else "")
+        if page in chapters:
+            article = _chapter_article(chapters[page], article, destinations, vocab, exercises)
+        fs.write(out + "/" + page, _page(template, nav, page, article, style if page in chapters else ""))
+        guides.extend(_topics(page, article, vocab))
+    fs.write(out + "/" + _REFERENCE, _page(template, nav, _REFERENCE, _reference_examples(reference, exercises), style))
     fs.write(out + "/search.json", json.encode(guides + topics))
+    fs.write(out + "/definitions.json", json.encode(vocab.names))
     _redirects(fs, site, out)
     urls = ["  <url><loc>%s%s</loc></url>" % (_DOMAIN, page.removesuffix(_HOME)) for page in pages + [_REFERENCE, "vesper-specification.pdf"]]
     fs.write(out + "/sitemap.xml", '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' + "\n".join(urls) + "\n</urlset>\n")

@@ -8,6 +8,20 @@ const STAGE2_ENTRY = 'vesper:program/entry@0.1.0#main';
 const BYTE_ALIGN = 1;
 const WORD_BYTES = 4;
 
+// All clients share one compilation, even if several connect while it loads.
+// Stage 2 has a grow-only heap with no reset export. Keep just the compiled
+// module between runs and release the per-program memory after decoding.
+export function createInterpreter(loadModule) {
+  let compiled;
+  return async request => {
+    const module = await (compiled ??= loadModule().catch(error => {
+      compiled = undefined;
+      throw error;
+    }));
+    return evaluate(new WebAssembly.Instance(module).exports, request);
+  };
+}
+
 function readText(wasm, offset, length) {
   return JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, offset, length)));
 }

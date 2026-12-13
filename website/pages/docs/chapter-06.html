@@ -1,0 +1,162 @@
+<h1>6. What happens after a timeout?</h1>
+<p class="lead">Your program stops waiting for a disk read after five milliseconds. The disk may still be writing to the buffer. Wait for the device’s final report before reusing that memory.</p>
+<p>With <a href="#ch-fission-1">continuation fission</a>, the program can finish the read normally or hand it to a cleanup task. The caller can get on with other work while that task waits for the disk.</p>
+
+<h2 id="ch-fission-1">Separate the deadline from the cleanup</h2>
+<p>Reusing a buffer too soon can give you the wrong data even when both reads succeed. If a slow read times out and you start another read into the same buffer, the second read may finish first. While you’re using its data, the first read can overwrite it.</p>
+<p>Waiting for the first read to finish before reporting the timeout protects the data, but a slow disk can keep the caller waiting long past its deadline.</p>
+<p>In Vesper, the <a href="../glossary.html#handler">handler</a> can return an error to the caller while a <a href="../glossary.html#reaper">reaper</a> holds the buffer until the device finishes. The caller can start another read immediately with a different buffer.</p>
+
+<p class="exercise">How many milliseconds does the buffer stay busy after the caller stops waiting? Move the disk’s final report from 7 ms to 4 ms in this timing model.</p>
+<pre data-file="buffer-wait.ves" data-editable data-output="2"><code>fn main() -&gt; i64 {
+    let deadline = 5;
+    let final_report = 7;
+    if final_report &gt; deadline {
+        final_report - deadline
+    } else {
+        0
+    }
+}
+</code></pre>
+
+<h2 id="ch-fission-2">Mark the memory a device may still use</h2>
+<p>The argument <a href="reference.html#ch-fission-1"><code>escrow buf[0..4096]</code></a> lends the first 4,096 bytes to the device. You can still use the rest of the buffer if the <a href="chapter-04.html#ch-4-3">slices do not overlap</a>.</p>
+<p>The call returns a <a href="../glossary.html#ticket">ticket</a> for the loan. The ticket’s type can declare a <a href="reference.html#ch-fission-2"><code>reap</code></a> action that specifies how to end the loan if the caller stops waiting.</p>
+
+<p class="exercise">This check returns 1 for a byte inside the buffer and outside the device’s slice. Compare offsets 4095 and 4096.</p>
+<pre data-file="escrow-boundary.ves" data-editable data-output="1"><code>fn main() -&gt; i64 {
+    let buffer_bytes = 8192;
+    let lent_bytes = 4096;
+    let offset = 4096;
+    if offset &gt;= lent_bytes &amp;&amp; offset &lt; buffer_bytes {
+        1
+    } else {
+        0
+    }
+}
+</code></pre>
+
+<h2 id="ch-fission-3">Keep track of the ticket</h2>
+<p>Two reads use separate 4 KiB buffers of the same type. When the first read finishes, how does Vesper know which buffer you can safely use?</p>
+<p>Vesper pairs each <a href="../glossary.html#ticket">ticket</a> with the exact slice you lend when you submit a read. While the slice is in <a href="../glossary.html#escrow">escrow</a>, your program can’t read or change it, transfer it to another owner, or free it. Whoever holds the ticket is responsible for ending the loan.</p>
+<h3>When the read finishes normally</h3>
+<p>In the <a href="#ch-fission-5">page copy</a>, the <a href="../glossary.html#ticket">ticket</a> is <a href="reference.html#ch-fission-5"><code>disk_sqe</code></a> and the slice is <a href="reference.html#ch-fission-5"><code>disk_page[0..4096]</code></a>. The wait operation <a href="reference.html#ch-fission-5"><code>IoUring::await_pread</code></a> consumes the ticket and returns control of the slice to your program once the device finishes.</p>
+<p>The checker rejects a wait that pairs the first <a href="../glossary.html#ticket">ticket</a> with the second buffer. It also rejects a second wait on the first ticket, since the first wait used it up. The <a href="#rule-T-EscrowLoan">loan rule</a> creates the pair and the <a href="#rule-T-EscrowClaim">claim rule</a> checks it.</p>
+<h3>When something else fails first</h3>
+<p>A header check can fail after you start the read but before you wait for it. If <a href="chapter-05.html#ch-5-2"><code>?</code></a> skips the wait, someone still has to use the <a href="../glossary.html#ticket">ticket</a>.</p>
+<p>With <a href="../glossary.html#fission">continuation fission</a>, the compiler checks both ways to finish the work after the header check. The handler chooses exactly one.</p>
+<ul>
+  <li><a href="#rule-T-With-Resume"><code>resume</code></a> continues the calculation with an answer. The code that waits for the read still has to use the <a href="../glossary.html#ticket">ticket</a>.</li>
+  <li><a href="#rule-T-With-Reap"><code>reap</code></a> runs the cleanup actions. The disk reaper takes the <a href="../glossary.html#ticket">ticket</a>, asks the system to cancel the read, and waits for final confirmation. The original calculation can’t resume and claim the same slice.</li>
+</ul>
+<p>If the header is valid and the function continues normally, it must still use the ticket to wait for the read. The <a href="reference.html#ch-fission-2">cleanup action</a> runs only on an early exit that the handler sends to cleanup.</p>
+<p>A disk reaper can’t decide whether to commit or abort a transaction. If the function also owns a transaction with no cleanup action, it has to make that decision explicitly. An early exit that leaves the transaction open triggers <a href="chapter-05.html#ch-5-2"><code>E0301</code></a>. One way to avoid the problem is to check the header before opening the transaction.</p>
+<p>The two checks above the line in the <a href="#rule-T-Let-Fission">sequencing rule</a> cover the code that runs next and the <a href="#rule-T-ReapSlice">cleanup actions</a> for every outstanding obligation.</p>
+
+<p class="exercise">The caller gets the buffer number on success or zero on cancellation. Switch the decision to cancellation, then try handing the same linear ticket to both functions.</p>
+<pre data-file="ticket-handoff.ves" data-editable data-output="7"><code>linear struct Ticket {
+    buffer: i64
+}
+
+fn complete(sink ticket: Ticket) -&gt; i64 {
+    let Ticket { buffer } = ticket;
+    buffer
+}
+
+fn cancel(sink ticket: Ticket) -&gt; i64 {
+    let Ticket { buffer } = ticket;
+    0
+}
+
+fn main() -&gt; i64 {
+    let ticket = Ticket { buffer: 7 };
+    let timed_out = false;
+    if timed_out {
+        cancel(sink ticket)
+    } else {
+        complete(sink ticket)
+    }
+}
+</code></pre>
+
+<h2 id="ch-fission-4">Budget for several timeouts at once</h2>
+<p>After a timeout, the system holds the device’s buffer in <a href="../glossary.html#quarantine">quarantine</a>. The budget tracks the bytes it holds with <a href="reference.html#ch-fission-4"><code>EscrowMem</code></a> and the extra disk cleanup operations with <a href="reference.html#ch-fission-5"><code>IoReap</code></a>.</p>
+<p>Your code starts a 4 KiB read, waits for an answer, then starts another 4 KiB read. Is 4 KiB enough?</p>
+<p>The two reads can share 4 KiB if you always get the first buffer back before starting the second read. If the first answer is a timeout, the reaper may still hold that buffer. The second read needs another 4 KiB, bringing the peak to 8 KiB.</p>
+<p>To budget for <a href="chapter-05.html#ch-5-3">overlapping loans</a>, account for devices that can work at the same time even when the calls appear one after the other in the source.</p>
+<p>For 100 tasks that can each hold 8 KiB at once, reserve 800 KiB. A worker with a 512 KiB pool can fit at most 64 such tasks. The <a href="reference.html#ch-fission-4">compiler’s budget check</a> uses the maximum number of simultaneous tasks, even if a test run uses far fewer.</p>
+
+<p class="exercise">Calculate the peak memory in KiB for 100 tasks. Reduce the count until all the buffers fit in 512 KiB.</p>
+<pre data-file="quarantine-budget.ves" data-editable data-output="800"><code>fn main() -&gt; i64 {
+    let tasks = 100;
+    let disk_kib = 4;
+    let reply_kib = 4;
+    tasks * (disk_kib + reply_kib)
+}
+</code></pre>
+
+<h2 id="ch-fission-5">Follow a failed page copy</h2>
+<p>In <a href="reference.html#ch-fission-5"><code>replicate_verified_page</code></a>, a server needs a page from disk and a reply from another machine. The server starts both operations before it checks the incoming header. If the header is invalid, they may still be using memory the server no longer needs.</p>
+<p>On success, the server waits for the read and the reply, records the verified data in a <a href="../glossary.html#write-ahead-log">log</a>, and commits the transaction. In this run, the five-millisecond deadline expires during the header check. The device times illustrate one possible order of events.</p>
+<dl class="timeline">
+  <dt>Start</dt>
+  <dd>The server lends 4 KiB to the disk, sets aside 4 KiB for the reply, then opens the log transaction.</dd>
+  <dt>5 ms</dt>
+  <dd>The handler chooses cleanup. The server rolls back the transaction immediately, starts cleanup for the network and then the disk, and returns an error. Both buffers stay in quarantine.</dd>
+  <dt>7 ms</dt>
+  <dd>The disk reports that the read has ended. Its reaper can finish, though the other machine may still write to the reply buffer.</dd>
+  <dt>12 ms</dt>
+  <dd>The network confirms that remote access has ended. The second reaper finishes. Neither device can touch the memory now.</dd>
+</dl>
+<h3>Why can the disk finish cleanup first?</h3>
+<p>Cleanup starts in <a href="chapter-03.html#ch-3-3">reverse order</a>. The server opened the transaction last, so it rolls that back first. The network and disk reapers then wait independently. Each has its own <a href="../glossary.html#ticket">ticket</a> and a different buffer, so either device can finish first.</p>
+<p>If both reapers need to write to the same scratch space, the <a href="#rule-T-ReapSlice">cleanup check</a> fails. The second reaper could start writing before the first finishes.</p>
+
+<p class="exercise">Replay the timeout at 5, 7, and 12 ms. The result is the number of KiB still in quarantine at that instant.</p>
+<pre data-file="reaper-timeline.ves" data-editable data-output="4"><code>fn held(at_ms: i64, released_ms: i64) -&gt; i64 {
+    if at_ms &lt; released_ms { 4 } else { 0 }
+}
+
+fn main() -&gt; i64 {
+    let at_ms = 7;
+    let disk = held(at_ms, 7);
+    let network = held(at_ms, 12);
+    wrapping_add(disk, network)
+}
+</code></pre>
+
+<h2 id="ch-fission-6">What the model proves about buffer safety</h2>
+<p>At 7 ms in the <a href="#ch-fission-5">page copy</a>, the disk has finished and the network hasn’t. The <a href="../glossary.html#lean">Lean</a> model shows why the disk’s report can’t release the reply buffer.</p>
+<p>The model starts once the program has lent the buffers. A <a href="../glossary.html#ticket">ticket</a> identifies the memory a device may still touch, and the record for that memory points back to the same ticket. When a reaper takes over, <a href="reference.html#ch-fission-6"><code>detachToReaper</code></a> updates both records together.</p>
+<p>If a report gives the disk ticket number but names the network buffer, <a href="reference.html#ch-fission-6"><code>completeReapCqe</code></a> compares the reported location with the one on the ticket and rejects the mismatch. A matching report releases the disk buffer. A duplicate fails because the first report used up that <a href="../glossary.html#ticket">ticket</a>.</p>
+<p>The agreement between the records is an <a href="../glossary.html#invariant">invariant</a>. The proof checks that every allowed step preserves it. If the device takes a minute to finish, the buffer stays protected for that whole minute.</p>
+<p>The model <a href="chapter-09.html#ch-8-4">assumes a trustworthy final report</a> and sets no deadline for its arrival. A device that never reports back can leave memory in quarantine indefinitely without violating the safety rule.</p>
+
+<p class="exercise">Test the matching condition from the proof. The disk ticket is 17 and its buffer is 3. Correct the buffer number in the report to turn a rejection into a match.</p>
+<pre data-file="completion-match.ves" data-editable data-output="0"><code>copy struct Report {
+    ticket: i64,
+    buffer: i64
+}
+
+fn matches(in report: Report, ticket: i64, buffer: i64) -&gt; bool {
+    report.ticket == ticket &amp;&amp; report.buffer == buffer
+}
+
+fn main() -&gt; i64 {
+    let report = Report { ticket: 17, buffer: 4 };
+    if matches(in report, 17, 3) { 1 } else { 0 }
+}
+</code></pre>
+
+<h2 id="ch-fission-7">How the server reuses the task’s stack</h2>
+<p>The server can reuse the task’s stack while the disk is still writing because the compiler sets aside space for the buffers before the read starts.</p>
+<p>The <a href="chapter-08.html#ch-7-5">compiler’s record of memory access</a> shows which values the reapers need. The compiler places both 4 KiB buffers in a separate 8 KiB area called an <a href="reference.html#ch-fission-7"><code>EscrowCell</code></a>. Ordinary local values stay on the task’s 64 KiB stack.</p>
+<p>On cancellation, the server gives the cleanup queue a reference to that cell. The buffers stay at the addresses the devices already know. Only the cell needs to stay in memory for cleanup, so the stack is available immediately. The <a href="reference.html#ch-fission-7">instruction counts</a> estimate the cost of this handoff. They don’t tell you when the disk will finish.</p>
+<p>If a library update doubles the memory needed per task, the <a href="#ch-fission-4">512 KiB pool</a> that held 64 tasks can hold only 32. Even when a function still takes the same inputs, <a href="chapter-12.html#ch-11-2">raising a resource limit can break callers</a>.</p>
+<p class="exercise">Double the memory reserved for each cleanup task from 8 KiB to 16 KiB. How many tasks can the same pool hold?</p>
+<pre data-file="cleanup-capacity.ves" data-editable data-output="64"><code>fn main() -&gt; i64 {
+    let pool_kib = 512;
+    let cell_kib = 8;
+    pool_kib / cell_kib
+}
+</code></pre>

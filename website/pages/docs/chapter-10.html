@@ -1,0 +1,105 @@
+<h1>10. How to check a compiler that builds itself</h1>
+<p class="lead">Once a <a href="../glossary.html#compiler">compiler</a> can build its own source code, each version depends on the one that built it. A mistake in an older compiler can pass from one generation to the next, even when the source looks right.</p>
+
+<h2 id="ch-9-1">What do you need to trust?</h2>
+<p>When a compiler replaces a calculation with a faster one, the new calculation must give the same answer. If the original would <a href="../effects.html#declare">report overflow</a>, the replacement must report it too. The processor instructions the compiler produces must then carry out that calculation.</p>
+<p>Vesper’s <a href="reference.html#ch-9-1">verification checks</a> compare results with a reference program, replay <a href="#ch-9-5">individual changes</a>, and check the instructions the compiler emits. To check the build itself, <a href="#ch-9-3">restrict the inputs</a> and <a href="#ch-9-2">build the compiler a second way</a>. The <a href="reference.html#app-a-1">list of checked proofs</a> gives the scope and assumptions of each result.</p>
+<p class="exercise">Adding and then subtracting one looks harmless. Replace 7 with 9223372036854775807 and see why returning the input directly would hide an overflow.</p>
+<pre data-file="preserve-overflow.ves" data-editable data-output="7"><code>fn round_trip(value: i64) -&gt; i64 eff [Fail[ArithOverflow]] {
+    (value + 1) - 1
+}
+
+fn main() -&gt; i64 {
+    handle Fail[ArithOverflow] in {
+        round_trip(7)
+    } with {
+        return value =&gt; value,
+        raise(error, _) =&gt; -1,
+    }
+}
+</code></pre>
+
+<h2 id="ch-9-2">Check a build from two starting points</h2>
+<p><a href="../glossary.html#bootstrap">Bootstrapping</a> starts with a compiler you already have. Use it to build a new compiler from source. Run the new compiler on that same source to get a second generation, then repeat the process to get a third. If the last two files match byte for byte, the build has reached a <a href="reference.html#ch-9-2">fixed point</a>.</p>
+<p>The files can match even if the starting compiler leaves out a check that’s in the source. A compiler that inherits this mistake can leave out the same check when it builds its successor.</p>
+<h3>Which files should you compare?</h3>
+<p><a href="../glossary.html#ddc">Diverse double-compiling</a> repeats the build with an independent reference compiler. Keep the source, target system, settings, and other inputs the same for both builds.</p>
+<ol>
+  <li>Build the compiler once with your usual compiler and once with the reference compiler. This gives you two first-generation compilers.</li>
+  <li>Run each first-generation compiler on the original source and keep the outputs separate.</li>
+  <li>Compare the two second-generation files byte for byte. The <a href="reference.html#ch-9-1">comparison procedure</a> calls the file from the usual build <a href="reference.html#ch-9-1"><code>stage2_A</code></a> and the one from the independent build <a href="reference.html#ch-9-1"><code>stage2_B</code></a>.</li>
+</ol>
+<p>The two starting compilers can choose different machine instructions for the same operation. Their first outputs may differ even when they behave alike. By the second round, both builds use the instruction choices specified in the same compiler source.</p>
+<h3>How to interpret the result</h3>
+<p>If the files differ, first check that each build is <a href="../glossary.html#reproducible-build">reproducible</a> and that the inputs match. Enter the fingerprints from your own builds in the fields shown in the <a href="reference.html#ch-9-2">sample build record</a>.</p>
+<p>If the builds are repeatable and the independent compiler translates the source faithfully, a match helps rule out errors introduced solely by your usual compiler. A mistake in the source itself can survive both builds.</p>
+<p class="exercise">Small numbers stand in for file fingerprints. The usual build repeats, but the independent build differs. Change 43 to 42 to make both checks pass.</p>
+<pre data-file="compare-builds.ves" data-editable data-output="1"><code>fn main() -&gt; i64 {
+    let usual_second = 42;
+    let usual_third = 42;
+    let independent_second = 43;
+    let mut matches = 0;
+    if usual_second == usual_third {
+        matches = 1;
+    }
+    if usual_second == independent_second {
+        matches = wrapping_add(matches, 1);
+    }
+    matches
+}
+</code></pre>
+
+<h2 id="ch-9-3">Keep the build inputs under control</h2>
+<p>The <a href="reference.html#ch-9-3">compiler driver</a> runs the steps of a build in order. You give it the source, a set of <a href="chapter-11.html#ch-10-2">allowed operations</a>, and space for the output. The driver restricts what the build can read and how much memory it can use for temporary work.</p>
+<p>After <a href="chapter-08.html#ch-7-5">checking the program</a>, the driver asks the optimizer to simplify it. The optimizer returns the new version along with a record of where it applied each rule and why the conditions held. The driver checks that record before asking for machine instructions.</p>
+<p class="exercise">This model returns the output size only if the driver has enough temporary space and accepts the rewrite. Lower the budget below 48 to stop the build.</p>
+<pre data-file="build-budget.ves" data-editable data-output="16"><code>fn emit(budget: i64, rewrite_ok: bool) -&gt; i64 {
+    let scratch_bytes = 48;
+    let output_bytes = 16;
+    if scratch_bytes &gt; budget {
+        return 0;
+    }
+    if rewrite_ok { output_bytes } else { 0 }
+}
+
+fn main() -&gt; i64 {
+    emit(64, true)
+}
+</code></pre>
+
+<h2 id="ch-9-4">Find the assumptions in a correctness claim</h2>
+<p>The optimizer and the code generator each have a promise to keep. A <a href="#ch-9-5">checked simplification</a> must preserve the original program’s result. The machine instructions must then produce the same result as the simplified program.</p>
+<p>The <a href="reference.html#ch-9-4">Lean theorem</a> proves that if both promises hold, the machine instructions give the same result as the original program. It takes the two promises as assumptions. For a particular build, you still need <a href="chapter-09.html#ch-8-4">evidence for each assumption</a>.</p>
+<p class="exercise">These three numbers model the results at each stage for one input. Change only the middle number. The endpoints still agree, but neither step preserves the result.</p>
+<pre data-file="check-each-stage.ves" data-editable data-output="1"><code>fn agrees(original: i64, simplified: i64, machine: i64) -&gt; bool {
+    let rewrite_ok = original == simplified;
+    let codegen_ok = simplified == machine;
+    rewrite_ok &amp;&amp; codegen_ok
+}
+
+fn main() -&gt; i64 {
+    if agrees(7, 7, 7) { 1 } else { 0 }
+}
+</code></pre>
+
+<h2 id="ch-9-5">Replay a change and compare the builds</h2>
+<p>When the optimizer replaces <a href="reference.html#ch-9-5"><code>(7 + 0) + 0</code></a> with 7, it supplies a <a href="reference.html#ch-9-3">rewrite witness</a>, a record of the changes it made. In this case the record calls for two applications of <a href="reference.html#ch-9-5"><code>AddZeroRight</code></a>. The rule removes an addition only when its right side is exactly zero.</p>
+<p>The <a href="reference.html#ch-9-5">validator</a> starts at the outer addition. Zero is on the right, so it keeps the left side, <a href="reference.html#ch-9-5"><code>7 + 0</code></a>. The remaining addition also has zero on the right. Removing it leaves 7, which matches the optimizer’s output.</p>
+<p>What if the record lists the wrong number of steps? A third step fails because there’s no addition left to remove. With just one step, the rule applies correctly, but an addition remains and the final comparison fails.</p>
+<p>For a whole build, compare the <a href="chapter-11.html#ch-10-5">file fingerprints</a>. Check how many independent builders signed the same result and <a href="#ch-9-2">which compiler each builder started with</a>.</p>
+<p class="exercise">This replay counts the two additions of zero. Try one step to leave an addition behind, then three to see the error for an extra step.</p>
+<pre data-file="replay-additions.ves" data-editable data-output="7"><code>fn replay(steps: u64) -&gt; i64 {
+    let mut additions: u64 = 2;
+    for step in 0..steps {
+        if additions == 0 {
+            return -1;
+        }
+        additions = wrapping_sub(additions, 1);
+    }
+    if additions == 0 { 7 } else { 0 }
+}
+
+fn main() -&gt; i64 {
+    replay(2)
+}
+</code></pre>

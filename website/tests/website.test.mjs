@@ -5,11 +5,21 @@ import { posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkTourWasm } from './check-tour-wasm.mjs';
 import { compareTour } from './compare-tour.mjs';
-import { evaluate } from '../tour-wasm.js';
+import { createInterpreter, evaluate } from '../tour-wasm.js';
+import { createRunner, formatMode } from '../tour-client.js';
+import { bindFormatting, formattedOffset } from '../editor-format.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
 const wasm = resolve(dist, 'vesper-tour.wasm');
+const referenceFile = 'docs/reference.html';
+const glossaryFile = 'glossary.html';
+const chapterPageCount = 12;
+const chapterSectionCount = 68;
+const chapterNumberWidth = 2;
+const chapterFile = number => `docs/chapter-${String(number).padStart(chapterNumberWidth, '0')}.html`;
+const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
+const topicByUrl = new Map(topics.map(topic => [topic.url, topic]));
 const pages = new Map();
 for (const file of await readdir(dist, { recursive: true })) {
   if (!file.endsWith('.html')) continue;
@@ -18,30 +28,202 @@ for (const file of await readdir(dist, { recursive: true })) {
   pages.set(file.replaceAll('\\', '/'), { source, ids: new Set(ids), idCount: ids.length });
 }
 
-function listings(file) {
-  const { source } = pages.get(file);
+function listings(file, source = pages.get(file).source) {
   const blocks = source.matchAll(/<pre ([^>]*data-file="[^"]+\.ves"[^>]*)><code>([\s\S]*?)<\/code><\/pre>/g);
   return [...blocks].map(([, attrs, code]) => ({
+    name: attrs.match(/data-file="([^"]+)"/)[1],
     expected: attrs.match(/data-output="([^"]+)"/)?.[1],
-    program: code.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&'),
+    program: code.replaceAll('\r\n', '\n').replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&'),
   }));
 }
 
-test('all runnable listings give their documented answer', async () => {
-  const compiler = await WebAssembly.compile(await readFile(wasm));
+test('all runnable listings give their documented answer with one compilation', async () => {
+  let compilations = 0;
+  const run = createInterpreter(async () => {
+    compilations++;
+    return WebAssembly.compile(await readFile(wasm));
+  });
   let examples = 0;
   const failed = [];
   for (const file of pages.keys()) {
-    for (const { expected, program } of listings(file)) {
+    // The full reference embeds exact copies, compared by section below.
+    if (file === referenceFile) continue;
+    for (const { name, expected, program } of listings(file)) {
       if (expected === undefined) continue;
-      const actual = evaluate(new WebAssembly.Instance(compiler).exports, { source: program, mode: 'run' });
-      if (!actual.ok || actual.output !== expected) failed.push({ file, expected, actual });
+      const actual = await run({ source: program, mode: 'run' });
+      if (!actual.ok || actual.output !== expected) failed.push({ file, name, expected, actual: actual.output });
       examples++;
     }
   }
   assert.deepEqual(failed, []);
   assert(examples > 0);
+  assert.equal(compilations, 1);
   assert.deepEqual(listings('index.html'), listings('playground.html'));
+});
+
+test('all published Vesper examples already match the editor formatter', async () => {
+  const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
+  for (const file of pages.keys()) {
+    // The reference copies are compared to the chapter examples below.
+    if (file === referenceFile) continue;
+    for (const { name, program } of listings(file)) {
+      const formatted = await interpret({ source: program, mode: formatMode });
+      assert(formatted.ok, file + ' ' + name + ' ' + formatted.output);
+      assert.equal(program, formatted.output, file + ' ' + name);
+    }
+  }
+});
+
+test('formatting keeps the caret after a typed token and a selection around its original text', () => {
+  const source = '// 🌊\nfn main()->i64{42}';
+  const formatted = '// 🌊\nfn main() -> i64 {\n    42\n}\n';
+  const start = source.indexOf('42');
+  const end = source.indexOf('}');
+  assert.equal(formattedOffset(source, formatted, end), formatted.indexOf('42') + '42'.length);
+  assert.equal(formatted.slice(formattedOffset(source, formatted, start, true),
+    formattedOffset(source, formatted, end)), '42');
+  assert.equal(formattedOffset(source, formatted, source.length), formatted.trimEnd().length);
+});
+
+test('typing coalesces requests and stale formatting never replaces newer code', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const editor = { addEventListener() {}, focus() {} };
+  const automatic = {};
+  const format = {};
+  const status = {};
+  const jobs = [];
+  const request = (source, mode, stale) => new Promise(resolve => jobs.push({ source, mode, stale, resolve }));
+  const cancel = bindFormatting({ editor, automatic, format, status, request, changed() {}, file: 'demo.ves' });
+  const type = (value, inputType = 'insertText') => {
+    editor.value = value;
+    editor.oninput({ inputType });
+  };
+  assert(automatic.checked);
+  type('fn main(');
+  type('fn main(){}');
+  t.mock.timers.runAll();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].source, editor.value);
+  assert.equal(jobs[0].mode, formatMode);
+  type('fn main(){42}');
+  assert(jobs[0].stale());
+  jobs[0].resolve({ ok: true, output: 'fn main() {}\n' });
+  await Promise.resolve();
+  assert.equal(editor.value, 'fn main(){42}');
+  automatic.checked = false;
+  automatic.onchange();
+  type('fn main(');
+  t.mock.timers.runAll();
+  assert.equal(jobs.length, 1);
+  const manual = format.onclick();
+  jobs[1].resolve({ ok: false, output: 'Syntax { offset: 8 }' });
+  await manual;
+  assert.match(status.textContent, /syntax/i);
+  assert.equal(editor.value, 'fn main(');
+  automatic.checked = true;
+  automatic.onchange();
+  cancel();
+  const prefix = 'fn main() {\n    ';
+  type(prefix + '\n}', 'insertLineBreak');
+  editor.selectionStart = editor.selectionEnd = prefix.length;
+  t.mock.timers.runAll();
+  editor.oncompositionstart();
+  type('fn');
+  t.mock.timers.runAll();
+  editor.oncompositionend();
+  type('fn main(', 'historyUndo');
+  t.mock.timers.runAll();
+  assert.equal(jobs.length, 2);
+});
+
+test('examples queue on one lazy connection and ignore stale replies', async () => {
+  const requests = [];
+  const connections = [];
+  class SharedWorker {
+    constructor(url) {
+      connections.push(url.pathname);
+      this.port = {
+        postMessage: request => {
+          requests.push(request);
+          queueMicrotask(() => {
+            const { id, source } = request;
+            this.port.onmessage({ data: { id: id - 1, output: 'stale' } });
+            this.port.onmessage({ data: { id, output: source } });
+          });
+        },
+      };
+    }
+  }
+  const run = createRunner({ SharedWorker });
+  assert.equal(connections.length, 0);
+  const answers = await Promise.all([run('first'), run('second')]);
+  assert.equal(connections.length, 1);
+  assert.match(connections[0], /\/tour-worker\.js$/);
+  assert.deepEqual(answers.map(r => r.output), ['first', 'second']);
+  assert.deepEqual(requests.map(r => r.mode), ['run', 'run']);
+  assert.notEqual(requests[0].id, requests[1].id);
+});
+
+test('format and run share a lazy queue that skips obsolete edits before dispatch', async () => {
+  const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
+  const requests = [];
+  let connections = 0;
+  let edited = false;
+  class SharedWorker {
+    constructor() {
+      connections++;
+      this.port = {
+        postMessage: async ({ id, source, mode }) => {
+          requests.push({ source, mode });
+          const reply = await interpret({ source, mode });
+          edited = true;
+          this.port.onmessage({ data: { id, ...reply } });
+        },
+      };
+    }
+  }
+  const run = createRunner({ SharedWorker });
+  const original = 'fn main()->i64{7}';
+  const updated = 'fn main()->i64{42}';
+  assert.equal(await run(original, formatMode, () => true), undefined);
+  assert.equal(connections, 0);
+
+  const [first, skipped, formatted] = await Promise.all([
+    run(original),
+    run(original, formatMode, () => edited),
+    run(updated, formatMode, () => false),
+  ]);
+  assert.equal(first.output, '7');
+  assert.equal(skipped, undefined);
+  assert.equal(formatted.ok, true, formatted.output);
+  assert.equal(formatted.output, 'fn main() -> i64 {\n    42\n}\n');
+  const final = await run(formatted.output);
+  assert.equal(final.output, '42');
+  assert.equal(connections, 1);
+  assert.deepEqual(requests, [
+    { source: original, mode: 'run' },
+    { source: updated, mode: 'format' },
+    { source: formatted.output, mode: 'run' },
+  ]);
+});
+
+test('a timed-out worker is replaced and queued examples reuse the replacement', async () => {
+  let started = 0;
+  let stopped = 0;
+  class Worker {
+    constructor() { started++; }
+    terminate() { stopped++; }
+    postMessage({ id, source }) {
+      if (source !== 'timeout') this.onmessage({ data: { id, ok: true, output: source } });
+    }
+  }
+  const shortTimeoutMs = 10;
+  const run = createRunner({ Worker }, shortTimeoutMs);
+  const [failed, second, third] = await Promise.all([run('timeout'), run('second'), run('third')]);
+  assert.match(failed.output, /timed out/);
+  assert.deepEqual([second.output, third.output], ['second', 'third']);
+  assert.equal(started, 2);
+  assert.equal(stopped, 1);
 });
 
 test('the quickstart and testing guide have working unit tests', async () => {
@@ -58,9 +240,14 @@ test('the quickstart and testing guide have working unit tests', async () => {
 });
 
 test('downloadable examples match the repository', async () => {
+  const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
   for (const name of ['transaction.ves', 'projections.ves', 'checked_math.ves']) {
     const original = await readFile(resolve(root, '../examples', name));
     assert.deepEqual(await readFile(resolve(dist, 'examples', name)), original);
+    const source = original.toString('utf8').replaceAll('\r\n', '\n');
+    const formatted = await interpret({ source, mode: formatMode });
+    assert(formatted.ok, name + ' ' + formatted.output);
+    assert.equal(source, formatted.output, name);
   }
 });
 
@@ -77,8 +264,10 @@ test('all links, assets and section targets resolve', async () => {
     for (const [, url] of source.matchAll(/(?:href|src)="([^"]+)"/g)) await validate(file, url);
     for (const [, target] of source.matchAll(/aria-controls="([^"]+)"/g)) assert(ids.has(target));
   }
-  const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
-  for (const { url } of topics) await validate('index.html', url);
+  for (const { url, sourceUrl } of topics) {
+    await validate('index.html', url);
+    if (sourceUrl) await validate('index.html', sourceUrl);
+  }
   const sitemap = await readFile(resolve(dist, 'sitemap.xml'), 'utf8');
   for (const [file, { source }] of pages) {
     if (source.includes('http-equiv="refresh"')) continue;
@@ -92,19 +281,225 @@ test('all links, assets and section targets resolve', async () => {
 
 test('the HTML and PDF specifications are available', async () => {
   const manuscript = await readFile(resolve(root, '../docs/manuscript/content.typ'), 'utf8');
-  const reference = pages.get('docs/reference.html');
+  const reference = pages.get(referenceFile);
   const listings = manuscript.match(/^```[^\r\n]*\r?$/gm).length / 2;
-  assert.equal(reference.source.match(/<pre\b/g).length, listings);
+  assert.equal(manuscriptOnly(reference.source).match(/<pre\b/g).length, listings);
   assert.equal(reference.source.match(/class="infer-rule"/g).length, manuscript.match(/^#_infer\(/gm).length);
   assert(reference.source.includes('<table>') && reference.source.includes('<math>'));
-  const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
-  const sections = [...manuscript.matchAll(/^=== .+\r?\n<([\w-]+)>/gm)].map(m => m[1]);
-  for (const id of sections) {
+  let guideSections = 0;
+  for (const [, heading, id] of manuscript.matchAll(/^=== (.+)\r?\n<([\w:-]+)>/gm)) {
     assert(reference.ids.has(id), id);
-    assert(topics.some(t => t.url === 'docs/reference.html#' + id), id);
+    const chapter = heading.split('.')[0];
+    const dedicated = Number(chapter) <= chapterPageCount;
+    const file = dedicated ? chapterFile(chapter) : referenceFile;
+    const results = topics.filter(t => t.url.endsWith('#' + id));
+    assert.deepEqual(results.map(t => t.url), [file + '#' + id], id);
+    if (dedicated) guideSections++;
   }
+  assert.equal(guideSections, chapterSectionCount);
+  const example = topicByUrl.get('docs/chapter-06.html#ch-fission-5');
+  const sourceIdentifier = 'RdmaWindowTicket';
+  assert(example?.source?.includes(sourceIdentifier), 'Search must include identifiers from the specification');
+  assert(!example.text.includes(sourceIdentifier), 'Keep the guide and the specification separate in search');
   const pdf = await readFile(resolve(dist, 'vesper-specification.pdf'));
   assert(pdf.subarray(0, 5).equals(Buffer.from('%PDF-')));
+});
+
+const practicePanel = /<details class="practice"><summary>Try the example<\/summary>(.*?)<\/details>/gs;
+const manuscriptOnly = html => html.replace(practicePanel, '');
+
+test('each numbered subsection has the same editable example in its guide and the reference', () => {
+  const reference = pages.get(referenceFile).source;
+  const exercises = new Map();
+  for (const [, id, body] of reference.matchAll(/<h4 id="([^"]+)">.*?<\/h4>(.*?)(?=<h[234] |$)/gs)) {
+    const panels = [...body.matchAll(practicePanel)];
+    if (panels.length) {
+      assert.equal(panels.length, 1, id);
+      exercises.set(id, panels[0][1]);
+    }
+  }
+  const names = new Set();
+  for (let n = 1; n <= chapterPageCount; n++) {
+    const file = chapterFile(n);
+    for (const [, id, body] of pages.get(file).source.matchAll(/<h2 id="([^"]+)">.*?<\/h2>(.*?)<details class="source-note"/gs)) {
+      const example = exercises.get(id);
+      assert(example && body.includes(example), file + '#' + id);
+      const programs = listings(file, body);
+      assert.equal(programs.length, 1, id);
+      const [{ name, expected }] = programs;
+      assert(expected && example.includes(' data-editable '), id);
+      assert(!names.has(name), name);
+      names.add(name);
+    }
+  }
+  assert.equal(names.size, chapterSectionCount);
+  assert.equal(exercises.size, chapterSectionCount);
+});
+
+// Compare the rendered markup exactly, except for the guide's added links and
+// heading levels. Keep the original links, listings, MathML and SVG intact.
+function originalMarkup(html) {
+  const headingLevels = { h4: 'h5', h5: 'h6' };
+  return html.replace(/<a class="term" href="[^"]+">(.*?)<\/a>/gs, '$1')
+    .replace(/<figure class="infer-rule" id="rule-[\w-]+">/g, '<figure class="infer-rule">')
+    .replace(/<a href="(?:chapter-\d+|reference)\.html#/g, '<a href="#')
+    .replace(/(<\/?)(h[45])\b/g, (_, tag, level) => tag + headingLevels[level]);
+}
+
+function searchText(html) {
+  return html.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim()
+    .replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&#124;', '|');
+}
+
+// A failed equality assertion on a chapter can otherwise print thousands of lines.
+function compareContent(actual, expected, location) {
+  assert(actual, `Missing content at ${location}`);
+  if (actual === expected) return;
+  let offset = 0;
+  while (actual[offset] === expected[offset]) offset++;
+  const excerptLength = 60;
+  const excerpt = text => JSON.stringify(text.slice(offset, offset + excerptLength));
+  assert.fail(`${location} differs at offset ${offset}. Expected ${excerpt(expected)}, got ${excerpt(actual)}`);
+}
+
+test('the web edition describes language features directly and preserves code in editorial changes', async () => {
+  const wording = JSON.parse(await readFile(resolve(root, 'reference-wording.json'), 'utf8'));
+  const markup = text => text.match(/<code>.*?<\/code>|<[^>]*>/gs) || [];
+  for (const [before, after] of Object.entries(wording)) {
+    assert.deepEqual(markup(after), markup(before), before);
+    assert(!before.includes('<math') && !before.includes('<pre'), before);
+    if (before.startsWith('// ')) assert(after.startsWith('// ') && !/[\r\n]/.test(after), before);
+  }
+  const status = /\b(?:proposed|proposes|proposals?|unimplemented|future work|not yet implemented|design draft)\b/i;
+  for (const [file, { source }] of pages) {
+    const prose = source.replace(/<[^>]*>/g, ' ');
+    const match = status.exec(prose);
+    assert(!match, 'Unexpected status language in ' + file + ' near ' + match?.[0]);
+  }
+  for (const topic of topics) {
+    const match = status.exec([topic.section, topic.title, topic.text, topic.source].join(' '));
+    assert(!match, 'Unexpected status language in search entry ' + topic.url);
+  }
+});
+
+test('each chapter and section pairs an indexed guide with its complete specification', () => {
+  const reference = manuscriptOnly(pages.get(referenceFile).source);
+  const guide = pages.get('specification.html').source.match(/<article>([\s\S]*?)<\/article>/)[1];
+  const chapters = reference.matchAll(/<h3 id="[^"]+">.*?(?=<h[23]\b)/gs);
+  for (let number = 1; number <= chapterPageCount; number++) {
+    const file = chapterFile(number);
+    const chapter = chapters.next().value?.[0];
+    assert(chapter && pages.has(file), `Missing chapter ${number}`);
+    const { source, ids } = pages.get(file);
+    assert(source.includes(`href="../${file}" aria-current="page"`), file);
+    assert(guide.includes(`href="${file}"`), file);
+    const article = source.match(/<article class="spec">(.*?)<\/article>/s)?.[1];
+    assert(article, file);
+    const lessons = article.split(/(?=<h2 id=")/);
+    const sections = [...chapter.matchAll(/<h[34] id="([^"]+)">(.*?)<\/h[34]>(.*?)(?=<h4 id="|$)/gs)];
+    assert.equal(lessons.length, sections.length, `Section count in ${file}`);
+    for (const [index, [, id, title, body]] of sections.entries()) {
+      const url = index ? `${file}#${id}` : file;
+      const lesson = lessons[index];
+      const note = lesson.match(/<details class="source-note" id="([^"]+)"><summary>[^<]+<\/summary><div class="source-text">(.*)<\/div><\/details>\s*$/s);
+      assert(note, `Missing expandable specification at ${url}`);
+      assert.equal(note[1], 'spec-' + id, url);
+      compareContent(originalMarkup(note[2]), `<h3>${title}</h3>${body}`, url);
+
+      const explanation = lesson.slice(0, note.index);
+      const heading = explanation.match(/<h[12](?: id="([^"]+)")?>([^<]+)<\/h[12]>/);
+      assert(heading && ids.has(id), `Missing guide heading at ${url}`);
+      if (index) assert.equal(heading[1], id, url);
+      assert(heading[2].startsWith(title.split(' ')[0] + ' '), `Wrong section number at ${url}`);
+      assert.notEqual(heading[2], searchText(title), `Use a reader-facing heading at ${url}`);
+      const prose = explanation.slice(heading.index + heading[0].length);
+      const paragraphs = [...prose.matchAll(/<(p|li)\b[^>]*>(.*?)<\/\1>/gs)].filter(([, , text]) => searchText(text));
+      assert(paragraphs.length, `Missing explanation at ${url}`);
+      if (index) assert(paragraphs.length > 1 && prose.includes('<a '), `Missing supporting text or links at ${url}`);
+
+      const topic = topicByUrl.get(url);
+      assert.equal(topic?.title, (index ? '' : 'Chapter ') + heading[2], url);
+      compareContent(topic.text, searchText(index ? prose : explanation), `Guide index for ${url}`);
+      assert.equal(topic.sourceUrl, file + '#' + note[1], url);
+      compareContent(topic.source, searchText(note[2]), `Specification index for ${url}`);
+    }
+  }
+  const fission = pages.get(chapterFile(6)).source;
+  assert(fission.includes('href="chapter-08.html#ch-7-5"'));
+  assert(fission.includes('href="reference.html#ch-34-2"'));
+});
+
+test('every named rule links its explanation and formula in both directions', () => {
+  const guide = 'rules.html';
+  const { source } = pages.get(guide);
+  const ruleNames = new Set();
+  for (let number = 1; number <= chapterPageCount; number++) {
+    const file = chapterFile(number);
+    const formulas = pages.get(file).source.matchAll(/<figure class="infer-rule" id="([^"]+)"><figcaption><a class="term" href="([^"]+)">(\[[\w-]+\])<\/a><\/figcaption>/g);
+    for (const [, id, back, name] of formulas) {
+      assert(!ruleNames.has(name), name);
+      ruleNames.add(name);
+      const formula = file + '#' + id;
+      const explanation = guide + '#' + id;
+      assert.equal(back, '../' + explanation);
+      assert.equal(topicByUrl.get(formula)?.title, name);
+      const topic = topicByUrl.get(explanation);
+      assert.equal(topic?.title, name);
+      assert(topic.text.replace(name, '').trim(), 'Missing explanation of ' + name);
+      assert(source.includes('<li id="' + id + '"><a class="term" href="' + formula + '"><code>' + name + '</code></a>'), formula);
+    }
+  }
+  assert.equal(ruleNames.size, source.match(/<li id="rule-/g).length);
+});
+
+test('glossary definitions are searchable and linked from prose without nesting links', async () => {
+  const glossary = pages.get(glossaryFile)?.source;
+  assert(glossary, 'Missing glossary');
+  const codeLinks = JSON.parse(await readFile(resolve(dist, 'definitions.json'), 'utf8'));
+  const terms = new Map();
+  const definitions = glossary.matchAll(/<dt id="([^"]+)"([^>]*)>([^<]+)<\/dt>\s*<dd>(.*?)<\/dd>/gs);
+  for (const [, id, attributes, title, definition] of definitions) {
+    const url = glossaryFile + '#' + id;
+    const topic = topicByUrl.get(url);
+    assert.equal(topic?.title, title, url);
+    compareContent(topic.text, searchText(definition), url);
+    for (const [, names] of attributes.matchAll(/data-(?:also|code)="([^"]+)"/g)) {
+      for (const name of names.split('|')) {
+        assert(topic.aliases?.includes(searchText(name)), `Missing search alias ${name} at ${url}`);
+      }
+    }
+    for (const name of attributes.match(/data-code="([^"]+)"/)?.[1].split('|') || []) {
+      assert.equal(codeLinks[searchText(name)], id, name);
+    }
+    terms.set(id, new Set(topic.aliases.map(alias => alias.toLowerCase())));
+  }
+  assert(terms.size > 0, 'Missing glossary definitions');
+  assert.equal(terms.size, glossary.match(/<dt\b/g).length, 'Every glossary entry needs a definition');
+  const missing = new Set();
+  for (const [file, { source }] of pages) {
+    if (file === referenceFile) continue;
+    const prose = source.replace(/<pre\b[^>]*>.*?<\/pre>/gs, '');
+    for (const [, id, label] of prose.matchAll(/<a class="term" href="(?:\.\.\/)?glossary\.html#([^"]+)">(.*?)<\/a>/gs)) {
+      const term = searchText(label);
+      assert(terms.get(id)?.has(term.toLowerCase()), `Wrong definition #${id} for ${term} in ${file}`);
+    }
+    let link;
+    for (const [tag, code] of prose.matchAll(/<\/?a\b[^>]*>|<code\b[^>]*>(.*?)<\/code>/gs)) {
+      if (tag === '</a>') {
+        assert(link, `Unexpected closing link in ${file}`);
+        link = undefined;
+      } else if (code !== undefined) {
+        if (!link && !/^-?\d+$/.test(code)) missing.add(`${file} — ${code}`);
+      } else {
+        assert(!link, `Nested links in ${file}: ${link} and ${tag}`);
+        link = tag.match(/href="([^"]+)"/)?.[1];
+        assert(link, `Missing link target in ${file}`);
+      }
+    }
+    assert(!link, `Unclosed link in ${file}: ${link}`);
+  }
+  const exampleLimit = 10;
+  assert(!missing.size, `${missing.size} unlinked identifiers\n${[...missing].slice(0, exampleLimit).join('\n')}`);
 });
 
 test('browser compiler diagnostics and formatting', () => checkTourWasm(dist));

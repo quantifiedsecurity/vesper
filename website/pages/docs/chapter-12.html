@@ -1,0 +1,84 @@
+<h1>12. Can callers use the new version?</h1>
+<p class="lead">Before releasing a <a href="../packages.html">package</a>, check whether existing callers still compile and can run with the same permissions and resources. With <a href="#ch-11-3">semantic versioning</a>, the version number tells callers how the change affects them.</p>
+
+<h2 id="ch-11-1">What changes for the caller?</h2>
+<p>The public <a href="reference.html#ch-11-1">interface</a> describes what other programs can use and what they must supply. When a function writes only to <a href="reference.html#ch-11-3"><code>self.index</code></a>, its caller can lend <a href="reference.html#ch-11-3"><code>self.config</code></a> to the same call for reading. If an update gives the function write access to both fields, those <a href="../borrowing.html#conflicts">borrows conflict</a>.</p>
+<p>Changing a parameter from <a href="../ownership.html#consume"><code>sink</code></a> to <a href="../borrowing.html#access"><code>in</code></a> leaves the value with the caller. If the value is <a href="../glossary.html#linear">linear</a>, the caller now has to consume it. Adding a <a href="../effects.html#declare"><code>Fail</code></a> effect can also break a caller by allowing an <a href="chapter-05.html#ch-5-2">early exit</a> before the caller has finished cleaning up.</p>
+<p>Giving callers more choices usually works. A caller that had to use a result exactly once can still do so if the new version also lets it discard the result.</p>
+<p class="exercise">Give the function write access to both fields by removing the field selection from its first parameter. Which argument in the old call now conflicts?</p>
+<pre data-file="wider-borrow.ves" data-editable data-output="12"><code>copy struct State {
+    index: i64,
+    config: i64
+}
+
+fn update(inout state.{index}: State, in next: i64) {
+    state.index = next;
+}
+
+fn main() -&gt; i64 {
+    let mut state = State { index: 0, config: 12 };
+    update(inout state, in state.config);
+    state.index
+}
+</code></pre>
+
+<h2 id="ch-11-2">Check what the function requires and promises</h2>
+<p>In the <a href="chapter-09.html#ch-8-4">page size example</a>, the function accepts requests for 1 through 100 rows and returns at most the requested number. One caller asks for five rows and reserves space for exactly five. A change to either limit could break that caller.</p>
+<table>
+  <thead>
+    <tr><th scope="col">Change</th><th scope="col">Can every old caller still use the function?</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Accept requests for zero rows too.</td><td>Yes. Five still qualifies, as does every other old request.</td></tr>
+    <tr><td>Require at least ten rows.</td><td>No. The function rejects the request for five.</td></tr>
+    <tr><td>Keep the old limit and cap every result at 80 rows.</td><td>Yes. The caller still gets at most five. A caller asking for 100 gets at most 80, which also fits.</td></tr>
+    <tr><td>Allow one extra row to signal that another page exists.</td><td>No. The function can return six rows to a caller with room for five.</td></tr>
+  </tbody>
+</table>
+<p>The <a href="../rules.html#rule-SV-Fn">function rule</a> checks inputs and results in opposite directions. Every <em>old input</em> must meet the new requirements. Every <em>new result</em> must meet the old promise. One counterexample shows that a change breaks compatibility. To establish compatibility, both checks have to hold across the full range.</p>
+<p>For an <a href="../borrowing.html#access"><code>inout</code></a> argument, both checks apply to the same place. Check the value the caller supplies before the call and the <a href="../rules.html#rule-T-StrongUpdate">value the function leaves there</a> when it returns successfully.</p>
+<h3>Is the cost a limit or an exact amount?</h3>
+<p>A caller that sets aside 384 bytes of stack still has enough if a function lowers its <a href="chapter-05.html#ch-5-3">upper bound</a> to 256 bytes. A contract that specifies an <a href="../rules.html#rule-SV-EffRow">exact cost</a> of 100 units must keep that guarantee. Spending 99, switching to “at most 100” or dropping the cost from the contract all break it.</p>
+<h3>What can other packages do with the value?</h3>
+<p>An <a href="../rules.html#rule-SV-Enum-Open"><code>open enum</code></a> allows new <a href="../data.html#enums">variants</a> in later releases. If callers may discard the original values, a <a href="../control-flow.html#matching">catch-all branch</a> can ignore an unfamiliar variant. Adding a variant that carries a <a href="../glossary.html#linear">linear value</a> breaks that branch because it discards something it must use.</p>
+<p>Other packages can write <a href="../effects.html#handle">handlers</a> for an <a href="../rules.html#rule-SV-Effect-Decl">open effect</a>. If those handlers can stop early, requiring them to <a href="chapter-05.html#ch-5-1">resume exactly once</a> breaks existing code.</p>
+<p class="exercise">This caller reserves five places. Raise the minimum to ten to see a rejected request, or return six rows to see the result exceed the available space.</p>
+<pre data-file="page-contract.ves" data-editable data-output="5"><code>fn read_page(requested: i64, minimum: i64, returned: i64) -&gt; i64 {
+    if requested &lt; minimum {
+        return -1;
+    }
+    if returned &gt; requested {
+        return -2;
+    }
+    returned
+}
+
+fn main() -&gt; i64 {
+    let requested = 5;
+    let minimum = 1;
+    let returned = 5;
+    read_page(requested, minimum, returned)
+}
+</code></pre>
+
+<h2 id="ch-11-3">Choose a patch, minor, or major release</h2>
+<p>The <a href="reference.html#ch-11-3">classification table</a> lists the version changes for each kind of edit.</p>
+<ul>
+  <li>A fix to a private calculation is a patch if the public declarations stay the same.</li>
+  <li>In a minor release, a function can accept a wider range of inputs or <a href="#ch-11-1">borrow fewer fields</a>.</li>
+  <li>You need a major release to require an extra permission, raise the resource limit a caller must provide, or stop accepting a previously valid input.</li>
+</ul>
+<p>The <a href="reference.html#ch-11"><code>vesper semver</code></a> command compares the old and new source interfaces. If it finds a breaking change without a major version increase, it shows a small caller that used to work. For the new minimum page size of ten, a caller requesting five rows is a <a href="reference.html#ch-11-3">witness</a> to the break.</p>
+<p>An already compiled program may depend on the size of a record, the position of a field, or how a function receives its arguments. Check <a href="reference.html#ch-11-2">binary compatibility</a> separately. If two programs exchange messages, check the <a href="chapter-11.html#ch-10-10">message format</a> too.</p>
+<p class="exercise">Only the minimum page size changes here. Lower the new minimum from ten to zero and check whether the major version still needs to increase.</p>
+<pre data-file="major-version.ves" data-editable data-output="4"><code>fn main() -&gt; u64 {
+    let current_major: u64 = 3;
+    let old_minimum = 1;
+    let new_minimum = 10;
+    if new_minimum &gt; old_minimum {
+        wrapping_add(current_major, 1)
+    } else {
+        current_major
+    }
+}
+</code></pre>

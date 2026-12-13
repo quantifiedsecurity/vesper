@@ -1,0 +1,117 @@
+"""Resolve glossary vocabulary while building the static reading guides."""
+
+GLOSSARY = "glossary.html"
+RULE = '<figure class="infer-rule"><figcaption>'
+_PUNCTUATION = " \t\n\r.,:;!?()[]{}“”‘’\""
+_SKIP = ["a", "pre", "math", "svg", "h1", "h2", "dt"]
+
+def _attribute(tag, name):
+    return tag.partition(' ' + name + '="')[2].partition('"')[0]
+
+def _register(index, term, anchor):
+    if term in index and index[term] != anchor:
+        fail("Two glossary definitions for %r: %s and %s" % (term, index[term], anchor))
+    index[term] = anchor
+
+def vocabulary(glossary, chapters):
+    """Use the displayed definition, any alternative spellings and exact code names."""
+    terms = {}
+    names = {}
+    aliases = {}
+    width = 1
+    for entry in glossary.split("<dt ")[1:]:
+        tag, _, rest = entry.partition(">")
+        anchor = _attribute(" " + tag, "id")
+        title = rest.partition("</dt>")[0]
+        if not anchor or not title or "<" in title:
+            fail("Expected a glossary term with a stable ID and a plain title: %s" % title)
+        aliases[anchor] = []
+        for term in [title] + _attribute(tag, "data-also").split("|"):
+            if term:
+                _register(terms, term.lower(), anchor)
+                aliases[anchor].append(term)
+                width = max(width, len(term.split()))
+        for name in _attribute(tag, "data-code").split("|"):
+            if name:
+                value = _decode(name)
+                _register(names, value, anchor)
+                aliases[anchor].append(value)
+    rules = {}
+    for page, chapter in chapters.items():
+        for rule in chapter[2].split(RULE)[1:]:
+            label = rule.partition("</figcaption>")[0]
+            _register(rules, label, page + "#" + rule_id(label))
+    return struct(terms = terms, names = names, width = width, aliases = aliases, rules = rules)
+
+def rule_id(label):
+    return "rule-" + label.strip("[]")
+
+def _decode(text):
+    return text.replace("&gt;", ">").replace("&lt;", "<").replace("&quot;", '"').replace("&#124;", "|").replace("&amp;", "&")
+
+def _prose(text, vocab, glossary, current):
+    # Prefer a phrase like "type parameter" over either individual word.
+    words = text.split(" ")
+    parts = []
+    end = 0
+    for start in range(len(words)):
+        if start < end:
+            continue
+        for stop in range(min(len(words), start + vocab.width), start, -1):
+            phrase = " ".join(words[start:stop])
+            label = phrase.strip(_PUNCTUATION).removesuffix("’s")
+            anchor = vocab.terms.get(label.lower())
+            if anchor:
+                if anchor != current:
+                    link = '<a class="term" href="%s#%s">%s</a>' % (glossary, anchor, label)
+                    phrase = phrase.replace(label, link, 1)
+                parts.append(phrase)
+                end = stop
+                break
+        if end <= start:
+            parts.append(words[start])
+    return " ".join(parts)
+
+def link_terms(html, vocab, prefix = "", explanation = ""):
+    """Keep hand-picked links, code listings and equations intact.
+
+    Within quoted specification text, a local name without a glossary entry
+    points back to the plain-language explanation of its section.
+    """
+    glossary = prefix + GLOSSARY
+    start, _, rest = html.partition("<")
+    parts = [start]
+    skip = ""
+    current = ""
+    linked_code = False
+    for fragment in rest.split("<"):
+        if not fragment:
+            continue
+        tag, _, text = fragment.partition(">")
+        name = tag.partition(" ")[0]
+        if name == "dt":
+            current = _attribute(tag, "id")
+        if not skip and name in _SKIP:
+            skip = "/" + name
+        if skip and name != skip:
+            parts.append("<" + fragment)
+            continue
+        skip = ""
+        if tag == "code":
+            value = _decode(text)
+            anchor = vocab.names.get(value)
+            url = glossary + "#" + anchor if anchor else explanation
+            if value in vocab.rules:
+                url = prefix + vocab.rules[value]
+            if url and not value.removeprefix("-").isdigit():
+                parts.append('<a class="term" href="%s">' % url)
+                linked_code = True
+            parts.append("<" + fragment)
+            continue
+        parts.append("<" + tag + ">")
+        if name == "/code" and linked_code:
+            parts.append("</a>")
+            linked_code = False
+        if text:
+            parts.append(_prose(text, vocab, glossary, current))
+    return "".join(parts)
