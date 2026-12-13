@@ -193,10 +193,10 @@ jobs:
   # The macOS and Windows jobs run the Stage 2 vesper, not a Rust build of the
   # compiler (#7075). An object for another target needs no machine of that
   # kind, so the arm64 Mach-O and x64 COFF objects of packages/vesper-cli are
-  # built here, on Linux, with the Stage 2 exe builder
+  # built here, on Linux, with the SH7 exe builder
   # (.github/actions/stage2-cli-object, the same steps as macos-vesper-cli.yml
-  # and windows-vesper-cli.yml); each native job links its object into vesper
-  # with the host's linker, which takes minutes and stays on the scarce runner.
+  # and windows-vesper-cli.yml). Each native job links its object into vesper
+  # with the host's linker and the staged files named by the emitted plan.
   stage2-objects:
     needs: plan
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.native != 'none' }}
@@ -216,7 +216,6 @@ jobs:
             object: vesper.obj
             artifact: platform-vesper-object-windows
     runs-on: ubuntu-latest
-    # About 25 minutes on four cores; the object phases are the long part.
     timeout-minutes: 120
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
@@ -228,7 +227,9 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           # The Stage 2 seed is in Git LFS (#2671).
           lfs: true
-      - uses: ./.github/actions/aspect
+      - uses: ./.github/actions/bazel
+        with:
+          cache-name: platforms-stage2-${{ matrix.name }}
       - name: Verify exact checkout
         env:
           EXPECTED_SHA: ${{ needs.plan.outputs.sha }}
@@ -259,8 +260,6 @@ jobs:
       run:
         shell: bash
     env:
-      # `vesper-port-build --stage2-link` looks for static libraries here.
-      LIBRARY_PATH: ${{ github.workspace }}/target/release
       # Port-backed crates compile their Vesper with it instead of building
       # a compiler of their own; the native checks run it as `vesper`.
       VESPER_PORT_COMPILER: ${{ github.workspace }}/target/stage2/vesper
@@ -308,12 +307,12 @@ jobs:
         with:
           name: platform-vesper-object-macos
           path: target/stage2/in
-      - name: Build the Cranelift C-ABI static library
-        run: cargo rustc --locked --release -p vesper-cranelift-sys --lib --crate-type staticlib
       - name: Build the link driver
         run: cargo build --locked --release -p vesper-port-harness --bin vesper-port-build
       - name: Link vesper from the Stage 2 object
-        run: target/release/vesper-port-build --stage2-link . target/stage2/in/vesper.o target/stage2/in/vesper.plan target/stage2/vesper
+        env:
+          VESPER_STAGE2_BACKEND: sh7
+        run: target/release/vesper-port-build --stage2-link target/stage2/in/inputs target/stage2/in/vesper.o target/stage2/in/vesper.plan target/stage2/vesper
       - name: Run vesper
         run: target/stage2/vesper --version
       - name: Test macOS fiber and kqueue implementations
@@ -435,14 +434,8 @@ jobs:
         with:
           name: platform-vesper-object-windows
           path: target/stage2/in
-      - name: Build the Cranelift C-ABI static library
-        # The static CRT the Vesper link uses (libcmt), not the dynamic one.
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-          CARGO_TARGET_DIR: target/crt-static
-        run: cargo rustc --locked --release -p vesper-cranelift-sys --lib --crate-type staticlib
       - name: Link vesper.exe from the Stage 2 object
-        run: ./scripts/windows/link-vesper-exe.ps1 -Object target/stage2/in/vesper.obj -Plan target/stage2/in/vesper.plan -Out target/stage2/vesper.exe -LibraryDir target/crt-static/release
+        run: ./scripts/windows/link-vesper-exe.ps1 -Object target/stage2/in/vesper.obj -Plan target/stage2/in/vesper.plan -Workspace target/stage2/in/inputs -Out target/stage2/vesper.exe
       - name: Run vesper.exe
         run: target/stage2/vesper.exe --version
       - name: Test Windows fiber and IOCP implementations

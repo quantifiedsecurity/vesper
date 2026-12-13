@@ -269,6 +269,57 @@ def _bootstrap_workflows_invoke_native_tasks(h):
     verified = _first([step for step in stage2["steps"] if step.get("run") == "aspect bootstrap stage2 -- which"])
     _equal(verified["env"]["WASMTIME_BIN"], "${{ runner.temp }}/wasmtime/wasmtime")
 
+def _native_cli_links_staged_sh7_inputs(h):
+    action = h.yaml(".github/actions/stage2-cli-object/action.yml")["runs"]["steps"]
+    commands = _command_steps(action)
+    _contains("--config=sh7-compiler //:vesper-exe-builder.wasm", commands)
+    _contains("aspect bootstrap sh7-bazel", commands)
+    _absent("cranelift", commands.lower())
+    _absent("wac plug", commands)
+    emit = _unique([step for step in action if "--stage2-object " in step.get("run", "")])
+    _equal(emit["env"]["VESPER_STAGE2_BACKEND"], "sh7")
+    _contains("bazel-bin/vesper-exe-builder.wasm", emit["run"])
+    _contains("/staged/packages/vesper-cli", emit["run"])
+    _contains("aspect ci bundle-stage2-cli", commands)
+    upload = _unique([step for step in action if step.get("uses", "").startswith("actions/upload-artifact@")])
+    _contains("/out/inputs", upload["with"]["path"])
+    for host, platform in [("macos", "platform"), ("windows", "windows")]:
+        standalone = h.workflow(host + "-vesper-cli.yml")["jobs"]
+        for jobs, producer, consumer in [(standalone, "object", host), (h.platforms["jobs"], "stage2-objects", platform)]:
+            setup = [step.get("uses") for step in jobs[producer]["steps"]]
+            _lower(setup.index("./.github/actions/bazel"), setup.index("./.github/actions/stage2-cli-object"))
+            steps = jobs[consumer]["steps"]
+            _absent("--crate-type staticlib", _command_steps(steps))
+            link = _unique([step for step in steps if "/in/inputs" in step.get("run", "")])
+            if host == "macos":
+                _contains("--stage2-link ", link["run"])
+                _equal(link["env"]["VESPER_STAGE2_BACKEND"], "sh7")
+            else:
+                _contains("link-vesper-exe.ps1", link["run"])
+                _contains("-Workspace ", link["run"])
+                _absent("-LibraryDir", link["run"])
+
+    # Bundle an actual plan with a header and included C source. A stale
+    # plan, a missing object or a shim must fail before artifact upload.
+    root = scratch_dir(h.ctx, "vesper-stage2-object-")
+    fs = h.ctx.std.fs
+    fs.create_dir_all(root + "/out")
+    fs.create_dir_all(root + "/staged/pkg")
+    files = ["pkg/host.c", "pkg/header.h", "pkg/include.c", "pkg/lib.ves"]
+    for path in files:
+        fs.write(root + "/staged/" + path, "staged " + path)
+    fs.write(root + "/staged/inputs.json", json.encode({"packages/vesper-cli": files}))
+    task_args = ["aspect", "ci", "bundle-stage2-cli", "--", root]
+    plan = root + "/out/vesper.plan"
+    for invalid in ["lib c d\n", "obj pkg/missing.c\n", "obj pkg/host.c\nlib vesper_cranelift_sys s\n"]:
+        fs.write(plan, invalid)
+        _require(h.run(task_args, {}) != 0, "Accepted invalid link plan: " + invalid)
+    fs.write(plan, "lib c d\nobj pkg/host.c\n")
+    _equal(h.run(task_args, {}), 0)
+    for path in files[:-1]:
+        _equal(fs.read_to_string(root + "/out/inputs/" + path), "staged " + path)
+    _require(not fs.exists(root + "/out/inputs/pkg/lib.ves"))
+
 def _port_harness_runs_once_on_linux(h):
     # macOS and Windows run only the export ABI tier; the ported crates
     # are platform-neutral and run once in the Linux job (#1010).
@@ -795,6 +846,7 @@ def _run(ctx):
         _linux_checks_run_bazel_via_aspect,
         _bazel_setup_selects_native_configuration_by_host,
         _bootstrap_workflows_invoke_native_tasks,
+        _native_cli_links_staged_sh7_inputs,
         _port_harness_runs_once_on_linux,
         _plan_failure_fails_required_jobs,
         _completion_rules,

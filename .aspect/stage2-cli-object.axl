@@ -1,0 +1,57 @@
+"""Carry the SH7 CLI's package objects across hosts with its link plan."""
+
+load("./lib/process.axl", "root_path")
+
+_CLI = "packages/vesper-cli"
+_OBJECT = "obj "
+_LIBRARY = "lib "
+_LIBRARY_MODES = ["s", "d"]
+_FORBIDDEN_BACKEND = "cranelift"
+_OBJECT_SUFFIXES = [".c", ".s", ".S", ".asm", ".obj", ".o"]
+# BLAKE3's C wrappers include other .c files as well as headers.
+_INCLUDE_SUFFIXES = [".c", ".h"]
+
+def _bundle(ctx: TaskContext) -> int:
+    if len(ctx.args.tool_args) != 1:
+        ctx.std.process.exit(2, "usage: aspect ci bundle-stage2-cli -- DIRECTORY")
+    root = root_path(ctx.std.env.aspect_root_dir(), ctx.args.tool_args[0])
+    staged = root + "/staged/"
+    dest = root + "/out/inputs"
+    if ctx.std.fs.exists(dest):
+        fail("SH7 link inputs need a fresh destination: " + dest)
+    files = json.decode(ctx.std.fs.read_to_string(staged + "inputs.json"))[_CLI]
+    objects = {}
+    for line in ctx.std.fs.read_to_string(root + "/out/vesper.plan").splitlines():
+        if _FORBIDDEN_BACKEND in line.lower():
+            fail("SH7 link plan depends on Cranelift: " + line)
+        if line.startswith(_LIBRARY):
+            name, _, mode = line[len(_LIBRARY):].rpartition(" ")
+            if name and mode in _LIBRARY_MODES:
+                continue
+        if not line.startswith(_OBJECT):
+            fail("Malformed CLI link plan line: " + line)
+        path = line[len(_OBJECT):]
+        if path not in files or not any([path.endswith(ext) for ext in _OBJECT_SUFFIXES]):
+            fail("CLI link input outside the staged native sources: " + path)
+        objects[path] = True
+    if not objects:
+        fail("The CLI link plan has no package objects")
+    # The plan is relative to the staged workspace. Keep that layout so
+    # relative includes resolve against the exact same source tree.
+    for path in files:
+        if path not in objects and not any([path.endswith(ext) for ext in _INCLUDE_SUFFIXES]):
+            continue
+        if path.startswith("/") or "\\" in path or ":" in path or ".." in path.split("/"):
+            fail("Invalid staged CLI path: " + path)
+        target = dest + "/" + path
+        ctx.std.fs.create_dir_all(target.rpartition("/")[0])
+        ctx.std.fs.copy(staged + path, target)
+    return 0
+
+bundle_stage2_cli = task(
+    kind = "bundle-stage2-cli",
+    group = ["ci"],
+    summary = "Bundle the staged package sources needed by a cross-built Stage 2 CLI",
+    implementation = _bundle,
+    args = {"tool_args": args.trailing_var_args(description = "The stage2-cli-object build directory.")},
+)

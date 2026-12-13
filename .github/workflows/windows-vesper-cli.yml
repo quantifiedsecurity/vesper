@@ -4,8 +4,8 @@ name: Windows Vesper CLI
 # Platforms' hosted Windows runner (16 GB) cannot build @vesper/cli with Stage 2,
 # but an object for another target needs no machine of that kind: the Linux
 # job builds the COFF object of packages/vesper-cli for x86_64-pc-windows-msvc
-# with the Stage 2 exe builder, and the Windows job links it into vesper.exe
-# and runs the native example cases (scripts/windows) on that executable.
+# with the SH7 exe builder. The Windows job links it with staged sources
+# into vesper.exe and runs the native example cases on that executable.
 # Pull requests run it only when they touch the files that decide its result;
 # Platforms is untouched.
 on:
@@ -18,7 +18,15 @@ on:
       - scripts/windows/test-vesperw.ps1
       - packages/vesper-vesperw/**
       - crates/vesper-port-harness/src/bin/vesper-port-build.rs
+      - crates/vesper-port-harness/src/stage2.rs
+      - crates/vesper-port-harness/src/stage2/backend.rs
+      - crates/vesper-port-harness/src/stage2/backend/**
       - .aspect/bootstrap-stage2.axl
+      - .aspect/sh7-build.axl
+      - .aspect/stage2-cli-object.axl
+      - .bazelrc
+      - tools/bazel/stage2_sources.bzl
+      - tools/bazel/stage2_port_builder.bzl
   workflow_dispatch:
   schedule:
     - cron: '41 7 * * *'
@@ -41,7 +49,6 @@ jobs:
   object:
     name: Windows CLI object (Stage 2 on Linux)
     runs-on: ubuntu-latest
-    # About 25 minutes on four cores; the object phases are the long part.
     timeout-minutes: 120
     steps:
       - name: Check out the pull request head for the merge gate
@@ -73,7 +80,9 @@ jobs:
         with:
           # The Stage 2 seed is in Git LFS (#2671).
           lfs: true
-      - uses: ./.github/actions/aspect
+      - uses: ./.github/actions/bazel
+        with:
+          cache-name: windows-vesper-cli
       - uses: ./.github/actions/stage2-cli-object
         with:
           target: x86_64-pc-windows-msvc
@@ -93,24 +102,15 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    env:
-      # The static CRT the Vesper link uses (libcmt), not the dynamic one.
-      RUSTFLAGS: -C target-feature=+crt-static
-      CARGO_TARGET_DIR: target/crt-static
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-vesper-cli
       - uses: actions/download-artifact@v4
         with:
           name: windows-vesper-cli-object
           path: target/windows-cli/in
-      - name: Build the Cranelift C-ABI static library
-        run: cargo rustc --locked --release -p vesper-cranelift-sys --lib --crate-type staticlib
       - name: Link vesper.exe
-        run: ./scripts/windows/link-vesper-exe.ps1 -Object target/windows-cli/in/vesper.obj -Plan target/windows-cli/in/vesper.plan -Out target/windows-cli/vesper.exe -LibraryDir target/crt-static/release
+        run: ./scripts/windows/link-vesper-exe.ps1 -Object target/windows-cli/in/vesper.obj -Plan target/windows-cli/in/vesper.plan -Workspace target/windows-cli/in/inputs -Out target/windows-cli/vesper.exe
       - name: Run vesper.exe
         run: target/windows-cli/vesper.exe --version
       - uses: actions/upload-artifact@v4

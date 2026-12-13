@@ -1,26 +1,28 @@
 param(
     [Parameter(Mandatory)][string]$Object,
     [Parameter(Mandatory)][string]$Plan,
-    [Parameter(Mandatory)][string]$Out,
-    [Parameter(Mandatory)][string]$LibraryDir
+    [Parameter(Mandatory)][string]$Workspace,
+    [Parameter(Mandatory)][string]$Out
 )
 
 # Link the Windows x64 COFF object that the Stage 2 exe builder wrote for
 # packages/vesper-cli (vesper-port-build --stage2-object) into vesper.exe, the
 # way the Vesper CLI links a program: the object, the package objects named
-# by its link plan, the plan's libraries and the static CRT. The Cranelift
-# C-ABI static library comes from -LibraryDir (a crt-static build of
-# vesper-cranelift-sys).
+# by its link plan, the plan's libraries and the static CRT. Use the SH7
+# inputs bundled with the object. The checkout has different host sources.
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
-$workspace = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$inputRoot = (Resolve-Path -LiteralPath $Workspace).Path
 $staticCrt = @('libcmt.lib', 'libucrt.lib', 'libvcruntime.lib', 'kernel32.lib')
-# Named by `rustc --print native-static-libs` for vesper-cranelift-sys beyond
-# the CRT and kernel32; the static library does not embed them.
-$rustRuntime = @('ntdll.lib', 'userenv.lib', 'ws2_32.lib', 'dbghelp.lib', 'synchronization.lib', 'legacy_stdio_definitions.lib')
 $crtNames = @('c', 'm')
+$libraryEntry = 'lib'
+$objectEntry = 'obj'
+$libraryPattern = '^([A-Za-z0-9_][A-Za-z0-9_.+-]*) [sd]$'
+$forbiddenBackend = 'cranelift'
+$objectExtensions = @('.obj', '.o')
+$targetTriple = 'x86_64-pc-windows-msvc'
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 
 function Enter-MsvcEnvironment {
@@ -49,34 +51,41 @@ $ml64 = Find-MsvcTool 'ml64.exe'
 $link = Find-MsvcTool 'link.exe'
 
 $objectPath = (Resolve-Path -LiteralPath $Object).Path
-$libraryPath = (Resolve-Path -LiteralPath $LibraryDir).Path
 $outPath = [IO.Path]::GetFullPath($Out, $PWD.ProviderPath)
 $work = [IO.Directory]::CreateTempSubdirectory('vesper-link-')
 try {
     $inputs = @()
-    $libraries = @()
     $index = 0
     foreach ($line in Get-Content -LiteralPath $Plan) {
-        if (!$line) { continue }
+        if ($line -match $forbiddenBackend) { throw "SH7 link plan depends on Cranelift: $line" }
         $kind, $rest = $line -split ' ', 2
-        if ($kind -ceq 'lib') {
-            $name = ($rest -split ' ')[0]
-            if ($name -cnotin $crtNames) { $libraries += "$name.lib" }
-        } elseif ($kind -ceq 'obj') {
-            $source = Join-Path $workspace $rest
+        if ($kind -ceq $libraryEntry -and $rest -cmatch $libraryPattern) {
+            $name = $Matches[1]
+            if ($name -cnotin $crtNames) { $inputs += "$name.lib" }
+        } elseif ($kind -ceq $objectEntry -and $rest) {
+            if ([IO.Path]::IsPathRooted($rest) -or $rest.Contains('\') -or ($rest -split '/') -contains '..') {
+                throw "invalid package object path: $rest"
+            }
+            $source = (Resolve-Path -LiteralPath (Join-Path $inputRoot $rest)).Path
+            if ([IO.Path]::GetExtension($source) -in $objectExtensions) {
+                $inputs += $source
+                continue
+            }
             $compiled = Join-Path $work.FullName "package-object-$index.obj"
             $index++
             switch ([IO.Path]::GetExtension($source)) {
                 '.c' { Invoke-Tool $cl @('/nologo', '/c', '/O2', '/MT', "/Fo$compiled", $source) }
                 '.asm' { Invoke-Tool $ml64 @('/nologo', '/c', "/Fo$compiled", $source) }
-                default { Copy-Item -LiteralPath $source -Destination $compiled }
+                '.s' { Invoke-Tool 'clang.exe' @("--target=$targetTriple", '-c', '-o', $compiled, $source) }
+                default { throw "unsupported package object: $rest" }
             }
             $inputs += $compiled
         } else {
             throw "malformed link plan line: $line"
         }
     }
-    $arguments = @('/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/DEBUG:NONE', '/OPT:REF,ICF', "/OUT:$outPath", "/LIBPATH:$libraryPath", $objectPath) + $inputs + $libraries + $rustRuntime + $staticCrt
+    if (!$inputs.Count) { throw 'The CLI link plan has no package inputs.' }
+    $arguments = @('/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/DEBUG:NONE', '/OPT:REF,ICF', "/OUT:$outPath", $objectPath) + $inputs + $staticCrt
     Invoke-Tool $link $arguments
 } finally {
     $work.Delete($true)

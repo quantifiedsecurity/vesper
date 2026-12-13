@@ -4,10 +4,9 @@ name: macOS Vesper CLI
 # The hosted macOS runner cannot build @vesper/cli with Stage 2 (about 15 GiB
 # at its peak), but an object for another target needs no machine of that
 # kind: the Linux job builds the arm64 Mach-O object of packages/vesper-cli
-# for aarch64-apple-darwin with the Stage 2 exe builder, and the macOS job
-# links it into vesper with cc (the link `vesper build` makes: the plan's
-# package objects, `-lc`, the Cranelift static library, `-lm`, an ad-hoc
-# signature) and runs the native example cases on that executable. Same shape
+# for aarch64-apple-darwin with the SH7 exe builder, and the macOS job
+# links it into vesper with cc using the staged package sources and link
+# plan, signs it and runs the native example cases on that executable. Same shape
 # as windows-vesper-cli.yml. Pull requests run it only when they touch the
 # files that decide its result, and the nightly run covers the packages;
 # Platforms is untouched and the account's 5 macOS runners see one job.
@@ -18,7 +17,14 @@ on:
       - .github/actions/stage2-cli-object/action.yml
       - crates/vesper-port-harness/src/bin/vesper-port-build.rs
       - crates/vesper-port-harness/src/stage2.rs
+      - crates/vesper-port-harness/src/stage2/backend.rs
+      - crates/vesper-port-harness/src/stage2/backend/**
       - .aspect/bootstrap-stage2.axl
+      - .aspect/sh7-build.axl
+      - .aspect/stage2-cli-object.axl
+      - .bazelrc
+      - tools/bazel/stage2_sources.bzl
+      - tools/bazel/stage2_port_builder.bzl
   workflow_dispatch:
   schedule:
     - cron: '17 8 * * *'
@@ -41,7 +47,6 @@ jobs:
   object:
     name: macOS CLI object (Stage 2 on Linux)
     runs-on: ubuntu-latest
-    # About 25 minutes on four cores; the object phases are the long part.
     timeout-minutes: 120
     steps:
       - name: Check out the pull request head for the merge gate
@@ -73,7 +78,9 @@ jobs:
         with:
           # The Stage 2 seed is in Git LFS (#2671).
           lfs: true
-      - uses: ./.github/actions/aspect
+      - uses: ./.github/actions/bazel
+        with:
+          cache-name: macos-vesper-cli
       - uses: ./.github/actions/stage2-cli-object
         with:
           target: aarch64-apple-darwin
@@ -93,9 +100,6 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      # `vesper-port-build --stage2-link` looks for static libraries here.
-      LIBRARY_PATH: ${{ github.workspace }}/target/release
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
@@ -109,12 +113,12 @@ jobs:
         with:
           name: macos-vesper-cli-object
           path: target/macos-cli/in
-      - name: Build the Cranelift C-ABI static library
-        run: cargo rustc --locked --release -p vesper-cranelift-sys --lib --crate-type staticlib
       - name: Build the link driver
         run: cargo build --locked --release -p vesper-port-harness --bin vesper-port-build
       - name: Link vesper
-        run: target/release/vesper-port-build --stage2-link . target/macos-cli/in/vesper.o target/macos-cli/in/vesper.plan target/macos-cli/vesper
+        env:
+          VESPER_STAGE2_BACKEND: sh7
+        run: target/release/vesper-port-build --stage2-link target/macos-cli/in/inputs target/macos-cli/in/vesper.o target/macos-cli/in/vesper.plan target/macos-cli/vesper
       - name: Run vesper
         run: target/macos-cli/vesper --version
       - uses: actions/upload-artifact@v4
