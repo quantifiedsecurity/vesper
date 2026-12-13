@@ -1,0 +1,750 @@
+// @vesper/loom-quorum: pure-Vesper, zero-dependency builder-quorum state
+// machine covering operator registration/revocation (with operator-group
+// independence), receipt collection, equivocation detection, and k-of-n
+// threshold evaluation.
+
+pub const MAX_OPERATORS: u64 = 64;
+pub const MAX_RECEIPTS: u64 = 512;
+pub const MAX_EQUIVOCATIONS: u64 = 128;
+pub const MAX_LABEL_LEN: u64 = 256;
+pub const MIN_THRESHOLD: u64 = 1;
+
+pub struct Operator {
+    pub operator_id: String,
+    pub key_id: String,
+    pub operator_group: String,
+    pub revoked: bool
+}
+
+pub struct Receipt {
+    pub derivation_id: String,
+    pub operator_id: String,
+    pub key_id: String,
+    pub artifact_digest: String,
+    pub timestamp: u64
+}
+
+pub struct EquivocationProof {
+    pub derivation_id: String,
+    pub operator_group: String,
+    pub first_operator_id: String,
+    pub first_key_id: String,
+    pub first_digest: String,
+    pub second_operator_id: String,
+    pub second_key_id: String,
+    pub second_digest: String
+}
+
+pub struct QuorumRegistry {
+    pub operators: ChunkSeq[Operator],
+    pub receipts: ChunkSeq[Receipt],
+    pub equivocations: ChunkSeq[EquivocationProof],
+    pub equivocation_overflow: bool
+}
+
+pub enum RegisterError {
+    EmptyField,
+    LabelTooLong,
+    DuplicateOperatorId,
+    DuplicateKeyId,
+    CapacityExceeded
+}
+
+pub enum RegisterResult {
+    Ok,
+    Err(RegisterError)
+}
+
+pub enum ReceiptOutcome {
+    Accepted,
+    DuplicateIgnored,
+    UnknownOperator,
+    RevokedOperator,
+    KeyMismatch,
+    InvalidReceipt,
+    CapacityExceeded,
+    EquivocationDetected
+}
+
+pub enum QuorumDecision {
+    Reached {
+        artifact_digest: String,
+        agreeing_groups: u64,
+        threshold: u64,
+        active_groups: u64
+    },
+    Pending {
+        best_digest: String,
+        agreeing_groups: u64,
+        threshold: u64,
+        active_groups: u64
+    },
+    Equivocated {
+        equivocation_count: u64,
+        threshold: u64,
+        active_groups: u64
+    },
+    SplitQuorum {
+        conflicting_digests: u64,
+        threshold: u64,
+        active_groups: u64
+    },
+    InvalidThreshold {
+        threshold: u64,
+        active_groups: u64
+    }
+}
+
+fn owned(in s: Str) -> String {
+    let mut r#out = String::new();
+    r#out.push_str(s);
+    r#out
+}
+
+fn dup_str(in s: String) -> String {
+    owned(in s.as_str())
+}
+
+fn eq_slice(in a: Str, in b: Str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    for i in 0..ab.len() {
+        if ab.try_get(i).unwrap_or(0) != bb.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn eq_s(in a: String, in b: Str) -> bool {
+    eq_slice(in a.as_str(), in b)
+}
+
+fn eq_ss(in a: String, in b: String) -> bool {
+    eq_slice(in a.as_str(), in b.as_str())
+}
+
+fn valid_label(in s: Str) -> bool {
+    let n = s.as_bytes().len();
+    n > 0 && n <= MAX_LABEL_LEN
+}
+
+fn has_str(in items: ChunkSeq[String], in target: String) -> bool {
+    for i in 0..items.len() {
+        if let Option::Some(item) = items.try_get(i) {
+            if eq_ss(in item, in target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn op_group_of(in reg: QuorumRegistry, in operator_id: String) -> Option[String] {
+    for i in 0..reg.operators.len() {
+        if let Option::Some(op) = reg.operators.try_get(i) {
+            if eq_ss(in op.operator_id, in operator_id) {
+                return Option::Some(dup_str(in op.operator_group));
+            }
+        }
+    }
+    Option::None
+}
+
+fn op_active(in reg: QuorumRegistry, in operator_id: String) -> bool {
+    for i in 0..reg.operators.len() {
+        if let Option::Some(op) = reg.operators.try_get(i) {
+            if eq_ss(in op.operator_id, in operator_id) {
+                return !op.revoked;
+            }
+        }
+    }
+    false
+}
+
+fn group_equivocated_recorded(
+    in reg: QuorumRegistry,
+    in derivation_id: Str,
+    in group: String
+) -> bool {
+    for i in 0..reg.equivocations.len() {
+        if let Option::Some(eq) = reg.equivocations.try_get(i) {
+            if eq_s(in eq.derivation_id, in derivation_id)
+                && eq_ss(in eq.operator_group, in group)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn group_equivocated(in reg: QuorumRegistry, in derivation_id: Str, in group: String) -> bool {
+    if reg.equivocation_overflow {
+        return true;
+    }
+    group_equivocated_recorded(in reg, in derivation_id, in group)
+}
+
+pub fn new_registry() -> QuorumRegistry {
+    QuorumRegistry {
+        operators: ChunkSeq::new[Operator](),
+        receipts: ChunkSeq::new[Receipt](),
+        equivocations: ChunkSeq::new[EquivocationProof](),
+        equivocation_overflow: false
+    }
+}
+
+pub fn register_operator(
+    inout reg: QuorumRegistry,
+    in operator_id: Str,
+    in key_id: Str,
+    in operator_group: Str
+) -> RegisterResult {
+    let ol = operator_id.as_bytes().len();
+    let kl = key_id.as_bytes().len();
+    let gl = operator_group.as_bytes().len();
+    if ol == 0 || kl == 0 || gl == 0 {
+        return RegisterResult::Err(RegisterError::EmptyField);
+    }
+    if ol > MAX_LABEL_LEN || kl > MAX_LABEL_LEN || gl > MAX_LABEL_LEN {
+        return RegisterResult::Err(RegisterError::LabelTooLong);
+    }
+    if reg.operators.len() >= MAX_OPERATORS {
+        return RegisterResult::Err(RegisterError::CapacityExceeded);
+    }
+    for i in 0..reg.operators.len() {
+        if let Option::Some(op) = reg.operators.try_get(i) {
+            if eq_s(in op.operator_id, in operator_id) {
+                return RegisterResult::Err(RegisterError::DuplicateOperatorId);
+            }
+            if eq_s(in op.key_id, in key_id) {
+                return RegisterResult::Err(RegisterError::DuplicateKeyId);
+            }
+        }
+    }
+    reg.operators.push(Operator {
+        operator_id: owned(in operator_id),
+        key_id: owned(in key_id),
+        operator_group: owned(in operator_group),
+        revoked: false
+    });
+    RegisterResult::Ok
+}
+
+pub fn revoke_operator(inout reg: QuorumRegistry, in operator_id: Str) -> bool {
+    let mut updated = ChunkSeq::new[Operator]();
+    let mut found = false;
+    for i in 0..reg.operators.len() {
+        if let Option::Some(op) = reg.operators.try_get(i) {
+            let hit = eq_s(in op.operator_id, in operator_id);
+            if hit {
+                found = true;
+            }
+            updated.push(Operator {
+                operator_id: dup_str(in op.operator_id),
+                key_id: dup_str(in op.key_id),
+                operator_group: dup_str(in op.operator_group),
+                revoked: hit || op.revoked
+            });
+        }
+    }
+    reg.operators = updated;
+    found
+}
+
+pub fn active_operator_count(in reg: QuorumRegistry) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..reg.operators.len() {
+        if let Option::Some(op) = reg.operators.try_get(i) {
+            if !op.revoked {
+                count = wrapping_add(count, 1);
+            }
+        }
+    }
+    count
+}
+
+pub fn active_group_count(in reg: QuorumRegistry) -> u64 {
+    let mut groups = ChunkSeq::new[String]();
+    for i in 0..reg.operators.len() {
+        if let Option::Some(op) = reg.operators.try_get(i) {
+            if !op.revoked && !has_str(in groups, in op.operator_group) {
+                groups.push(dup_str(in op.operator_group));
+            }
+        }
+    }
+    groups.len()
+}
+
+enum ReceiptCheck {
+    Continue,
+    Duplicate,
+    Equivocation(EquivocationProof)
+}
+
+fn check_existing(
+    in reg: QuorumRegistry,
+    in existing: Receipt,
+    in op_group: String,
+    in derivation_id: Str,
+    in operator_id: Str,
+    in key_id: Str,
+    in artifact_digest: Str
+) -> ReceiptCheck {
+    if !eq_s(in existing.derivation_id, in derivation_id) {
+        return ReceiptCheck::Continue;
+    }
+    let same_dig = eq_s(in existing.artifact_digest, in artifact_digest);
+    if eq_s(in existing.operator_id, in operator_id)
+        && eq_s(in existing.key_id, in key_id)
+        && same_dig
+    {
+        return ReceiptCheck::Duplicate;
+    }
+    if let Option::Some(eg) = op_group_of(in reg, in existing.operator_id) {
+        if eq_ss(in eg, in op_group) && !same_dig {
+            return ReceiptCheck::Equivocation(EquivocationProof {
+                derivation_id: owned(in derivation_id),
+                operator_group: dup_str(in op_group),
+                first_operator_id: dup_str(in existing.operator_id),
+                first_key_id: dup_str(in existing.key_id),
+                first_digest: dup_str(in existing.artifact_digest),
+                second_operator_id: owned(in operator_id),
+                second_key_id: owned(in key_id),
+                second_digest: owned(in artifact_digest)
+            });
+        }
+    }
+    ReceiptCheck::Continue
+}
+
+pub fn submit_receipt(
+    inout reg: QuorumRegistry,
+    in derivation_id: Str,
+    in operator_id: Str,
+    in key_id: Str,
+    in artifact_digest: Str,
+    timestamp: u64
+) -> ReceiptOutcome {
+    if !valid_label(in derivation_id)
+        || !valid_label(in operator_id)
+        || !valid_label(in key_id)
+        || !valid_label(in artifact_digest)
+    {
+        return ReceiptOutcome::InvalidReceipt;
+    }
+    let mut op_found = false;
+    let mut op_revoked = false;
+    let mut op_key_ok = false;
+    let mut op_group = String::new();
+    for i in 0..reg.operators.len() {
+        if let Option::Some(op) = reg.operators.try_get(i) {
+            if eq_s(in op.operator_id, in operator_id) {
+                op_found = true;
+                op_revoked = op.revoked;
+                op_key_ok = eq_s(in op.key_id, in key_id);
+                op_group = dup_str(in op.operator_group);
+            }
+        }
+    }
+    if !op_found {
+        return ReceiptOutcome::UnknownOperator;
+    }
+    if op_revoked {
+        return ReceiptOutcome::RevokedOperator;
+    }
+    if !op_key_ok {
+        return ReceiptOutcome::KeyMismatch;
+    }
+    for i in 0..reg.receipts.len() {
+        let check = match reg.receipts.try_get(i) {
+            Option::Some(ex) => check_existing(
+                in reg,
+                in ex,
+                in op_group,
+                in derivation_id,
+                in operator_id,
+                in key_id,
+                in artifact_digest
+            ),
+            Option::None => ReceiptCheck::Continue,
+        };
+        match check {
+            ReceiptCheck::Continue => {},
+            ReceiptCheck::Duplicate => {
+                return ReceiptOutcome::DuplicateIgnored;
+            },
+            ReceiptCheck::Equivocation(proof) => {
+                if group_equivocated_recorded(in reg, in derivation_id, in op_group) {
+                    return ReceiptOutcome::EquivocationDetected;
+                }
+                if reg.equivocations.len() >= MAX_EQUIVOCATIONS {
+                    reg.equivocation_overflow = true;
+                    return ReceiptOutcome::CapacityExceeded;
+                }
+                reg.equivocations.push(sink proof);
+                return ReceiptOutcome::EquivocationDetected;
+            },
+        }
+    }
+    if reg.receipts.len() >= MAX_RECEIPTS {
+        return ReceiptOutcome::CapacityExceeded;
+    }
+    reg.receipts.push(Receipt {
+        derivation_id: owned(in derivation_id),
+        operator_id: owned(in operator_id),
+        key_id: owned(in key_id),
+        artifact_digest: owned(in artifact_digest),
+        timestamp: timestamp
+    });
+    ReceiptOutcome::Accepted
+}
+
+pub fn has_equivocation(in reg: QuorumRegistry, in derivation_id: Str) -> bool {
+    if reg.equivocation_overflow {
+        return true;
+    }
+    for i in 0..reg.equivocations.len() {
+        if let Option::Some(eq) = reg.equivocations.try_get(i) {
+            if eq_s(in eq.derivation_id, in derivation_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn equivocations_for(
+    in reg: QuorumRegistry,
+    in derivation_id: Str
+) -> ChunkSeq[EquivocationProof] {
+    let mut result = ChunkSeq::new[EquivocationProof]();
+    for i in 0..reg.equivocations.len() {
+        if let Option::Some(eq) = reg.equivocations.try_get(i) {
+            if eq_s(in eq.derivation_id, in derivation_id) {
+                result.push(EquivocationProof {
+                    derivation_id: dup_str(in eq.derivation_id),
+                    operator_group: dup_str(in eq.operator_group),
+                    first_operator_id: dup_str(in eq.first_operator_id),
+                    first_key_id: dup_str(in eq.first_key_id),
+                    first_digest: dup_str(in eq.first_digest),
+                    second_operator_id: dup_str(in eq.second_operator_id),
+                    second_key_id: dup_str(in eq.second_key_id),
+                    second_digest: dup_str(in eq.second_digest)
+                });
+            }
+        }
+    }
+    result
+}
+
+pub fn evaluate_quorum(
+    in reg: QuorumRegistry,
+    in derivation_id: Str,
+    threshold: u64
+) -> QuorumDecision {
+    let active_groups = active_group_count(in reg);
+    if threshold < MIN_THRESHOLD || threshold > active_groups {
+        return QuorumDecision::InvalidThreshold {
+            threshold: threshold,
+            active_groups: active_groups
+        };
+    }
+    let mut digests = ChunkSeq::new[String]();
+    for i in 0..reg.receipts.len() {
+        if let Option::Some(r) = reg.receipts.try_get(i) {
+            if eq_s(in r.derivation_id, in derivation_id) && op_active(in reg, in r.operator_id) {
+                if let Option::Some(grp) = op_group_of(in reg, in r.operator_id) {
+                    if !group_equivocated(in reg, in derivation_id, in grp)
+                        && !has_str(in digests, in r.artifact_digest)
+                    {
+                        digests.push(dup_str(in r.artifact_digest));
+                    }
+                }
+            }
+        }
+    }
+    let mut best_digest = String::new();
+    let mut best_count: u64 = 0;
+    let mut reached_digests: u64 = 0;
+    for di in 0..digests.len() {
+        if let Option::Some(cand) = digests.try_get(di) {
+            let mut agreeing = ChunkSeq::new[String]();
+            for ri in 0..reg.receipts.len() {
+                if let Option::Some(r) = reg.receipts.try_get(ri) {
+                    if eq_s(in r.derivation_id, in derivation_id)
+                        && eq_ss(in r.artifact_digest, in cand)
+                        && op_active(in reg, in r.operator_id)
+                    {
+                        if let Option::Some(grp) = op_group_of(in reg, in r.operator_id) {
+                            if !group_equivocated(in reg, in derivation_id, in grp)
+                                && !has_str(in agreeing, in grp)
+                            {
+                                agreeing.push(sink grp);
+                            }
+                        }
+                    }
+                }
+            }
+            let count = agreeing.len();
+            if count >= threshold {
+                reached_digests = wrapping_add(reached_digests, 1);
+            }
+            if count > best_count {
+                best_count = count;
+                best_digest = dup_str(in cand);
+            }
+        }
+    }
+    if reached_digests > 1 {
+        return QuorumDecision::SplitQuorum {
+            conflicting_digests: reached_digests,
+            threshold: threshold,
+            active_groups: active_groups
+        };
+    }
+    if best_count >= threshold {
+        return QuorumDecision::Reached {
+            artifact_digest: best_digest,
+            agreeing_groups: best_count,
+            threshold: threshold,
+            active_groups: active_groups
+        };
+    }
+    let eqs = equivocations_for(in reg, in derivation_id);
+    if eqs.len() > 0 || reg.equivocation_overflow {
+        return QuorumDecision::Equivocated {
+            equivocation_count: eqs.len(),
+            threshold: threshold,
+            active_groups: active_groups
+        };
+    }
+    QuorumDecision::Pending {
+        best_digest: best_digest,
+        agreeing_groups: best_count,
+        threshold: threshold,
+        active_groups: active_groups
+    }
+}
+
+const TEST_THRESHOLD_TWO: u64 = 2;
+const TEST_THRESHOLD_THREE: u64 = 3;
+const TEST_ACTIVE_THREE: u64 = 3;
+const TEST_ACTIVE_FOUR: u64 = 4;
+const TEST_CONFLICTING_TWO: u64 = 2;
+const TEST_FLOOD_COUNT: u64 = 140;
+const TEST_TIMESTAMP_1: u64 = 1700000001;
+const TEST_TIMESTAMP_2: u64 = 1700000002;
+const TEST_TIMESTAMP_3: u64 = 1700000003;
+const TEST_TIMESTAMP_4: u64 = 1700000004;
+
+test {
+    fn test_register_and_revoke_operators() -> bool {
+        let mut reg = new_registry();
+        let ok1 = match register_operator(inout reg, in "op-a", in "key-a", in "group-a") {
+            RegisterResult::Ok => true,
+            _ => false,
+        };
+        let ok2 = match register_operator(inout reg, in "op-a", in "key-x", in "group-a") {
+            RegisterResult::Err(RegisterError::DuplicateOperatorId) => true,
+            _ => false,
+        };
+        let ok3 = match register_operator(inout reg, in "op-b", in "key-a", in "group-b") {
+            RegisterResult::Err(RegisterError::DuplicateKeyId) => true,
+            _ => false,
+        };
+        let ok4 = match register_operator(inout reg, in "", in "key-c", in "group-c") {
+            RegisterResult::Err(RegisterError::EmptyField) => true,
+            _ => false,
+        };
+        let _r2 = register_operator(inout reg, in "op-b", in "key-b", in "group-b");
+        ok1
+            && ok2
+            && ok3
+            && ok4
+            && active_operator_count(in reg) == 2
+            && revoke_operator(inout reg, in "op-a")
+            && !revoke_operator(inout reg, in "op-missing")
+            && active_operator_count(in reg) == 1
+    }
+
+    fn test_receipt_validation_and_idempotency() -> bool {
+        let mut reg = new_registry();
+        let _r1 = register_operator(inout reg, in "op-a", in "key-a", in "group-a");
+        let _r2 = register_operator(inout reg, in "op-b", in "key-b", in "group-b");
+        let _rev = revoke_operator(inout reg, in "op-b");
+        let ok1 = match submit_receipt(
+            inout reg,
+            in "drv-1",
+            in "op-unknown",
+            in "key-x",
+            in "sha256:aaa",
+            TEST_TIMESTAMP_1
+        ) {
+            ReceiptOutcome::UnknownOperator => true,
+            _ => false,
+        };
+        let ok2 = match submit_receipt(
+            inout reg,
+            in "drv-1",
+            in "op-b",
+            in "key-b",
+            in "sha256:aaa",
+            TEST_TIMESTAMP_1
+        ) {
+            ReceiptOutcome::RevokedOperator => true,
+            _ => false,
+        };
+        let ok3 = match submit_receipt(
+            inout reg,
+            in "drv-1",
+            in "op-a",
+            in "wrong-key",
+            in "sha256:aaa",
+            TEST_TIMESTAMP_1
+        ) {
+            ReceiptOutcome::KeyMismatch => true,
+            _ => false,
+        };
+        let ok4 = match submit_receipt(
+            inout reg,
+            in "drv-1",
+            in "op-a",
+            in "key-a",
+            in "sha256:aaa",
+            TEST_TIMESTAMP_1
+        ) {
+            ReceiptOutcome::Accepted => true,
+            _ => false,
+        };
+        let ok5 = match submit_receipt(
+            inout reg,
+            in "drv-1",
+            in "op-a",
+            in "key-a",
+            in "sha256:aaa",
+            TEST_TIMESTAMP_2
+        ) {
+            ReceiptOutcome::DuplicateIgnored => true,
+            _ => false,
+        };
+        ok1 && ok2 && ok3 && ok4 && ok5
+    }
+
+    fn test_group_independence_and_quorum_reached() -> bool {
+        let mut reg = new_registry();
+        let _r1 = register_operator(inout reg, in "op-a1", in "key-a1", in "group-a");
+        let _r2 = register_operator(inout reg, in "op-a2", in "key-a2", in "group-a");
+        let _r3 = register_operator(inout reg, in "op-b1", in "key-b1", in "group-b");
+        let _s1 = submit_receipt(
+            inout reg,
+            in "drv-2",
+            in "op-a1",
+            in "key-a1",
+            in "sha256:good",
+            TEST_TIMESTAMP_1
+        );
+        let _s2 = submit_receipt(
+            inout reg,
+            in "drv-2",
+            in "op-a2",
+            in "key-a2",
+            in "sha256:good",
+            TEST_TIMESTAMP_2
+        );
+        let ok_p = match evaluate_quorum(in reg, in "drv-2", TEST_THRESHOLD_TWO) {
+            QuorumDecision::Pending { agreeing_groups, threshold, active_groups, .. } => {
+                agreeing_groups == 1 && threshold == TEST_THRESHOLD_TWO && active_groups == 2
+            },
+            _ => false,
+        };
+        let _s3 = submit_receipt(
+            inout reg,
+            in "drv-2",
+            in "op-b1",
+            in "key-b1",
+            in "sha256:good",
+            TEST_TIMESTAMP_3
+        );
+        let ok_r = match evaluate_quorum(in reg, in "drv-2", TEST_THRESHOLD_TWO) {
+            QuorumDecision::Reached {
+                artifact_digest,
+                agreeing_groups,
+                threshold,
+                active_groups
+            } => {
+                eq_s(in artifact_digest, in "sha256:good")
+                    && agreeing_groups == TEST_THRESHOLD_TWO
+                    && threshold == TEST_THRESHOLD_TWO
+                    && active_groups == 2
+            },
+            _ => false,
+        };
+        ok_p && ok_r
+    }
+
+    fn test_equivocation_disqualifies_group() -> bool {
+        let mut reg = new_registry();
+        let _r1 = register_operator(inout reg, in "op-a1", in "key-a1", in "group-a");
+        let _r2 = register_operator(inout reg, in "op-a2", in "key-a2", in "group-a");
+        let _r3 = register_operator(inout reg, in "op-b1", in "key-b1", in "group-b");
+        let _s1 = submit_receipt(
+            inout reg,
+            in "drv-3",
+            in "op-a1",
+            in "key-a1",
+            in "sha256:digest-1",
+            TEST_TIMESTAMP_1
+        );
+        let ok_eq = match submit_receipt(
+            inout reg,
+            in "drv-3",
+            in "op-a2",
+            in "key-a2",
+            in "sha256:digest-2",
+            TEST_TIMESTAMP_2
+        ) {
+            ReceiptOutcome::EquivocationDetected => true,
+            _ => false,
+        };
+        let _s3 = submit_receipt(
+            inout reg,
+            in "drv-3",
+            in "op-b1",
+            in "key-b1",
+            in "sha256:digest-1",
+            TEST_TIMESTAMP_3
+        );
+        let ok_d = match evaluate_quorum(in reg, in "drv-3", TEST_THRESHOLD_TWO) {
+            QuorumDecision::Equivocated { equivocation_count, threshold, active_groups } => {
+                equivocation_count == 1 && threshold == TEST_THRESHOLD_TWO && active_groups == 2
+            },
+            _ => false,
+        };
+        let eq_list = equivocations_for(in reg, in "drv-3");
+        ok_eq && has_equivocation(in reg, in "drv-3") && eq_list.len() == 1 && ok_d
+    }
+
+    fn test_invalid_thresholds() -> bool {
+        let mut reg = new_registry();
+        let _r1 = register_operator(inout reg, in "op-a", in "key-a", in "group-a");
+        let _r2 = register_operator(inout reg, in "op-b", in "key-b", in "group-b");
+        let ok_z = match evaluate_quorum(in reg, in "drv-4", 0) {
+            QuorumDecision::InvalidThreshold { threshold, active_groups } => {
+                threshold == 0 && active_groups == 2
+            },
+            _ => false,
+        };
+        let ok_h = match evaluate_quorum(in reg, in "drv-4", TEST_THRESHOLD_THREE) {
+            QuorumDecision::InvalidThreshold { threshold, active_groups } => {
+                threshold == TEST_THRESHOLD_THREE && active_groups == 2
+            },
+            _ => false,
+        };
+        ok_z && ok_h
+    }
+}
