@@ -1,0 +1,112 @@
+"""Run the vector fixtures through a Stage 2 compiler's Wasm SIMD128 lowering on Wasmtime (#7628)."""
+
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+
+# The fixtures, with the value each prints on the native backends: a
+# `// output:` first line in tests/run/vector, and the `main() == N` of the
+# test block in tests/vesper/vector_slice_io.
+_RUN_DIR = "tests/run/vector"
+_SLICE_DIR = "tests/vesper/vector_slice_io"
+_OUTPUT_PREFIX = "// output: "
+_SLICE_EXPECTED = "main() == "
+_TEST_BLOCK = "\ntest {"
+_MANIFEST = """[package]
+name = "@vesper-test/wasm-simd"
+version = "0.1.0"
+edition = "2026"
+"""
+
+# Wasm is not x86: `Isa::supported` answers true for `Baseline128` alone,
+# as on AArch64. The fixtures gated on `Avx2` or `Avx512` therefore run
+# under `Baseline128`, which Wasm executes as 128-bit chunks.
+_PROFILE_REWRITES = [("Avx512", "Baseline128"), ("Avx2", "Baseline128")]
+_DISPATCH = {"dispatch_follows_the_code_generator": "(true, false, false, false, false)"}
+
+# Wasm has no fused multiply-add for f64 lanes: Stage 2 refuses these at
+# the backend's site for it (`E_VECTOR_FUSED_MUL_ADD`, src/simd.ves).
+_F64_MUL_ADD_SITE = "site=272"
+_REFUSED = [
+    "differential_128_bit_every_operation_6",
+    "differential_256_bit_every_operation_6",
+    "differential_512_bit_every_operation_6",
+]
+
+# How `wasmtime run --invoke` prints what the fixtures' `// output:` spell
+# as Vesper prints it.
+_PRINT_REWRITES = [("%", ""), ("nan", "NaN"), ("some(", "Some("), ("none", "None")]
+
+def _fixtures(ctx: TaskContext, root: str) -> list:
+    found = []
+    for directory in [_RUN_DIR, _SLICE_DIR]:
+        names = sorted([entry.path for entry in ctx.std.fs.read_dir(root + "/" + directory) if entry.path.endswith(".ves")])
+        for name in names:
+            found.append((directory, name.removesuffix(".ves")))
+    return found
+
+def _expected(source: str, stem: str) -> str:
+    if stem in _DISPATCH:
+        return _DISPATCH[stem]
+    if source.startswith(_OUTPUT_PREFIX):
+        return source.partition("\n")[0].removeprefix(_OUTPUT_PREFIX).strip()
+    return source.partition(_SLICE_EXPECTED)[2].partition("\n")[0].strip()
+
+def _package_source(source: str, stem: str) -> str:
+    body = source.partition(_TEST_BLOCK)[0]
+    if stem not in _DISPATCH:
+        for old, new in _PROFILE_REWRITES:
+            body = body.replace(old, new)
+    body = "\n" + body
+    return body.replace("\nfn main(", "\npub fn main(").removeprefix("\n")
+
+def _printed(text: str) -> str:
+    for old, new in _PRINT_REWRITES:
+        text = text.replace(old, new)
+    return text.strip()
+
+def _wasm_simd(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if len(ctx.args.tool_args) != 1:
+        fail("usage: aspect ci check-wasm-simd -- STAGE2.wasm")
+    compiler = root_path(root, ctx.args.tool_args[0])
+    work = scratch_dir(ctx, "vesper-wasm-simd-")
+    runtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    failures = []
+    fixtures = _fixtures(ctx, root)
+    for directory, stem in fixtures:
+        source = ctx.std.fs.read_to_string(root + "/" + directory + "/" + stem + ".ves")
+        package = work + "/" + stem
+        ctx.std.fs.create_dir_all(package + "/src")
+        ctx.std.fs.write(package + "/Loom.toml", _MANIFEST)
+        ctx.std.fs.write(package + "/src/lib.ves", _package_source(source, stem))
+        artifact = stem + ".wasm"
+        check(ctx, runtime, ["run", "--dir", work + "::.", "--argv0", "stage2", compiler, stem, artifact, "main"], root)
+        error = ctx.std.fs.try_read_to_string(work + "/" + artifact + ".err.txt") or ""
+        if stem in _REFUSED:
+            if _F64_MUL_ADD_SITE not in error:
+                failures.append("%s: expected the f64 fused multiply-add refusal, got: %s" % (stem, error or "a component"))
+            continue
+        if error:
+            failures.append("%s: Stage 2 refused it: %s" % (stem, error))
+            continue
+        result = command(ctx, runtime, ["run", "--invoke", "main()", work + "/" + artifact], root).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if not result.status.success:
+            failures.append("%s: exited %d: %s" % (stem, exit_code(result.status), result.stderr))
+            continue
+        printed = _printed(result.stdout)
+        expected = _expected(source, stem)
+        if printed != expected:
+            failures.append("%s: printed %s, expected %s" % (stem, printed, expected))
+    for line in failures:
+        ctx.std.io.stderr.write(line + "\n")
+    if failures:
+        fail("%d of %d vector fixtures differ on Wasm SIMD128" % (len(failures), len(fixtures)))
+    ctx.std.io.stdout.write("%d vector fixtures match on Wasm SIMD128\n" % len(fixtures))
+    return 0
+
+check_wasm_simd = task(
+    kind = "check-wasm-simd",
+    group = ["ci"],
+    summary = "Run the vector fixtures on Wasmtime through a Stage 2 compiler's SIMD128 lowering",
+    implementation = _wasm_simd,
+    args = {"tool_args": args.trailing_var_args(description = "Stage 2 compiler component")},
+)
