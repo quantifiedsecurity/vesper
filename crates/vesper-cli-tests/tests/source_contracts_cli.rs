@@ -119,3 +119,52 @@ fn predicates_over_words_and_conditionals() {
     accept("fn total(x: u8) -> { n: u8 | x == 0 || n == x / x } { 1 }");
     reject("fn partial(x: u8) -> { n: u8 | n == x / x } { 1 }");
 }
+
+const STATE: &str = "struct Cell { n: u8, tag: u16 }
+    struct State { cell: Cell, sibling: u8 }
+    fn advance(inout x: u8 ~> { n: u8 | n == x +% 1 }) { x = wrapping_add(x, 1); }
+    fn update(inout s: State ~> { t: State |
+        t.cell.n == s.cell.n +% 1 && t.sibling == s.sibling && t.cell.tag == s.cell.tag }) {
+        advance(inout s.cell.n);
+    }
+    fn main() -> { n: u8 | n == 9 } {
+        let mut s = State { cell: Cell { n: 4, tag: 7 }, sibling: 4 };
+        let saved = s.cell.n;
+        update(inout s);
+        wrapping_add(s.cell.n, saved)
+    }";
+
+#[test]
+fn strong_updates_replace_only_the_borrowed_subtree() {
+    accept(STATE);
+    // A write to a sibling field breaks the postcondition.
+    reject(&STATE.replace(
+        "advance(inout s.cell.n);",
+        "advance(inout s.cell.n); s.cell.tag = 0;",
+    ));
+    reject(&STATE.replace(
+        "advance(inout s.cell.n);",
+        "advance(inout s.cell.n); s.sibling = s.cell.n;",
+    ));
+    // Replacing the whole cell after the call changes the result.
+    reject(&STATE.replace(
+        "update(inout s);",
+        "update(inout s); s.cell = Cell { n: 4, tag: 7 };",
+    ));
+}
+
+const ARRAY: &str = "fn set(inout xs: [u8; 2] ~> { v: [u8; 2] | v[0] == xs[0] && v[1] == 7 }) {
+        xs[1] = 7;
+    }
+    fn main() -> { n: u8 | n == 11 } {
+        let mut xs: [u8; 2] = [4, 5];
+        set(inout xs);
+        wrapping_add(xs[0], xs[1])
+    }";
+
+#[test]
+fn array_strong_updates_preserve_siblings_and_snapshots() {
+    accept(ARRAY);
+    reject(&ARRAY.replace("xs[1] = 7;", "xs[0] = 7;"));
+    reject(&ARRAY.replace("== 7", "== 8"));
+}

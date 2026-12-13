@@ -9,11 +9,15 @@
 // guarded by the arm's reach literal. Anything the pass cannot model sets
 // `declined`, and the caller falls back to the enumerating verifier.
 use @vesper/ast::{
-    Ast, ExprNode, FnNode, ParamNode, StmtNode, ArgNode, EffectsNode, EX_BLOCK, EX_CALL, EX_IF,
-    EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY, LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE,
-    TYPE_NAMED, expr_at, list_at, list_len, lit_at, none, pat_at, type_at, type_name
+    Ast, ExprNode, FnNode, ParamNode, StmtNode, ArgNode, EffectsNode, AdtNode, VariantNode,
+    FieldNode, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY, EX_FIELD,
+    LIT_BOOL, LIT_INT, TYPE_PART_I_EXPR, TYPE_TUPLE, TYPE_NAMED, expr_at, list_at, list_len, lit_at,
+    none, pat_at, type_at, type_name
 };
-use @vesper/ast::generators::{EX_ASSIGN, EX_RETURN, INFERRED_TYPE, PAT_BIND, STMT_LET};
+use @vesper/ast::generators::{
+    EX_ASSIGN, EX_RETURN, EX_INDEX, EX_STRUCT, INFERRED_TYPE, PAT_BIND, STMT_LET
+};
+use @vesper/ast::{EX_TUPLE};
 use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
@@ -92,6 +96,12 @@ const V_LITERAL: u64 = 3;
 const V_UNIT: u64 = 4;
 const V_UNKNOWN: u64 = 5;
 const V_NEVER: u64 = 6;
+// A struct, tuple or array: `width` children from `at` in the prover's `kids`.
+const V_PRODUCT: u64 = 7;
+const PRODUCT_DEPTH: u64 = 6;
+const MAX_KIDS: u64 = 256;
+const FIELD_WORDS: u64 = 2;
+const MAX_STORE: u64 = 65536;
 const NEGATIVE: u64 = 1;
 
 copy struct Shape {
@@ -116,7 +126,8 @@ copy struct Pred {
     state: u64,
     binder: u32,
     expr: u32,
-    shape: Shape
+    shape: Shape,
+    ty: u32
 }
 
 const PRED_NONE: u64 = 0;
@@ -134,6 +145,8 @@ copy struct Post {
 struct Prover {
     ctx: Context,
     wires: ChunkSeq[u64],
+    kids: ChunkSeq[Val],
+    labels: ChunkSeq[u32],
     fuel: u64,
     proofs: u64,
     declined: bool,
@@ -142,6 +155,7 @@ struct Prover {
     dirty: bool,
     failure: Option[Decision],
     result: Shape,
+    result_ty: u32,
     result_pred: Pred,
     posts: ChunkSeq[Post],
     start: u32,
@@ -244,10 +258,190 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
 // The machine type of a source type after its refinement wrapper.
 fn type_shape(in a: Ast, ty: u32) -> Shape {
     let plain = base(in a, resolve(in a, ty));
-    if type_at(in a, plain).kind == TYPE_TUPLE {
+    if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
+        let mut budget = MAX_STORE;
+        if product_type(in a, plain, 0, inout budget) {
+            return shape(V_PRODUCT, 0);
+        }
         return unknown_shape();
     }
     spelled_shape(in a, type_name(in a, plain))
+}
+
+fn supported(s: Shape) -> bool {
+    typed(s) || s.kind == V_PRODUCT
+}
+
+// A single-variant struct without generics: the only user type with a
+// product model.
+fn product_struct(in a: Ast, ty: u32) -> bool {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return false;
+    }
+    match find_struct(in a, node.a) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn find_struct(in a: Ast, name: u32) -> Option[AdtNode] {
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.name == name {
+                if adt.is_enum
+                    || list_len(in a, adt.generics) != 0
+                    || list_len(in a, adt.variants) != 1
+                {
+                    return Option::None;
+                }
+                return Option::Some(adt);
+            }
+        }
+    }
+    Option::None
+}
+
+fn struct_variant(in a: Ast, adt: AdtNode) -> Option[VariantNode] {
+    a.variants.get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0)))
+}
+
+// The element types of a product type: tuple items or struct fields.
+fn element_count(in a: Ast, ty: u32) -> u64 {
+    let node = type_at(in a, ty);
+    if node.kind == TYPE_TUPLE {
+        return list_len(in a, node.a);
+    }
+    match find_struct(in a, node.a) {
+        Option::Some(adt) => match struct_variant(in a, adt) {
+            Option::Some(v) => list_len(in a, v.fields),
+            Option::None => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+fn element_type(in a: Ast, ty: u32, index: u64) -> u32 {
+    let node = type_at(in a, ty);
+    if node.kind == TYPE_TUPLE {
+        return list_at(in a, node.a, index);
+    }
+    match find_struct(in a, node.a) {
+        Option::Some(adt) => match struct_variant(in a, adt) {
+            Option::Some(v) =>
+                match a.fields.get(idx_from_raw[FieldNode](list_at(in a, v.fields, index)))
+            {
+                Option::Some(f) => f.ty,
+                Option::None => none(),
+            },
+            Option::None => none(),
+        },
+        Option::None => none(),
+    }
+}
+
+// The label of an element: a struct field's name, none for a tuple item.
+fn element_label(in a: Ast, ty: u32, index: u64) -> u32 {
+    let node = type_at(in a, ty);
+    if node.kind == TYPE_TUPLE {
+        return none();
+    }
+    match find_struct(in a, node.a) {
+        Option::Some(adt) => match struct_variant(in a, adt) {
+            Option::Some(v) =>
+                match a.fields.get(idx_from_raw[FieldNode](list_at(in a, v.fields, index)))
+            {
+                Option::Some(f) => f.name,
+                Option::None => none(),
+            },
+            Option::None => none(),
+        },
+        Option::None => none(),
+    }
+}
+
+// Every element visited spends `budget`, so a type that reuses the same
+// child type across many fields cannot expand into an exponential tree.
+fn product_type(in a: Ast, ty: u32, depth: u64, inout budget: u64) -> bool {
+    if depth >= PRODUCT_DEPTH {
+        return false;
+    }
+    let count = element_count(in a, ty);
+    if count == 0 || count > MAX_KIDS {
+        return false;
+    }
+    for i in 0..count {
+        if budget == 0 {
+            return false;
+        }
+        budget = wrapping_sub(budget, 1);
+        let s = element_type(in a, ty, i);
+        if s == none() {
+            return false;
+        }
+        // A refined element has a predicate this model would drop.
+        if refined_type(in a, s) {
+            return false;
+        }
+        let plain = base(in a, resolve(in a, s));
+        if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
+            if !product_type(in a, plain, wrapping_add(depth, 1), inout budget) {
+                return false;
+            }
+        } else if !typed(spelled_shape(in a, type_name(in a, plain))) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_product_type(in a: Ast, plain: u32) -> bool {
+    type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain)
+}
+
+// Whether two unrefined types store the same value: scalars by their
+// spelled name, aggregates element by element (an array is a tuple of
+// its length, so a different length is a different type).
+pub fn same_storage(in a: Ast, x: u32, y: u32) -> bool {
+    same_storage_at(in a, x, y, 0)
+}
+
+fn same_storage_at(in a: Ast, x: u32, y: u32, depth: u64) -> bool {
+    let px = base(in a, resolve(in a, x));
+    let py = base(in a, resolve(in a, y));
+    if !is_product_type(in a, px) && !is_product_type(in a, py) {
+        return type_name(in a, px) == type_name(in a, py);
+    }
+    if !is_product_type(in a, px) || !is_product_type(in a, py) {
+        return false;
+    }
+    let nx = type_at(in a, px);
+    let ny = type_at(in a, py);
+    // Structs are nominal: equal names are the same type, anything else
+    // with a name is not.
+    if nx.kind == TYPE_NAMED || ny.kind == TYPE_NAMED {
+        return nx.kind == ny.kind && nx.a == ny.a;
+    }
+    if depth >= PRODUCT_DEPTH {
+        return false;
+    }
+    let count = element_count(in a, px);
+    if count != element_count(in a, py) {
+        return false;
+    }
+    for i in 0..count {
+        if element_label(in a, px, i) != element_label(in a, py, i)
+            || !same_storage_at(
+                in a,
+                element_type(in a, px, i),
+                element_type(in a, py, i),
+                wrapping_add(depth, 1)
+            )
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn unit_type(in a: Ast, ty: u32) -> bool {
@@ -256,7 +450,13 @@ fn unit_type(in a: Ast, ty: u32) -> bool {
 }
 
 fn pred_of(in a: Ast, written: u32) -> Pred {
-    let none_pred = Pred { state: PRED_NONE, binder: none(), expr: none(), shape: unknown_shape() };
+    let none_pred = Pred {
+        state: PRED_NONE,
+        binder: none(),
+        expr: none(),
+        shape: unknown_shape(),
+        ty: none()
+    };
     let ty = resolve(in a, written);
     if base(in a, ty) == ty {
         return none_pred;
@@ -264,14 +464,15 @@ fn pred_of(in a: Ast, written: u32) -> Pred {
     let args = type_at(in a, ty).b;
     let node = type_at(in a, list_at(in a, args, PREDICATE_ARG));
     let s = type_shape(in a, ty);
-    if list_len(in a, args) != SUBSET_ARGS || node.kind != TYPE_PART_I_EXPR || !typed(s) {
-        return Pred { state: PRED_BAD, binder: none(), expr: none(), shape: s };
+    if list_len(in a, args) != SUBSET_ARGS || node.kind != TYPE_PART_I_EXPR || !supported(s) {
+        return Pred { state: PRED_BAD, binder: none(), expr: none(), shape: s, ty: none() };
     }
     Pred {
         state: PRED_OK,
         binder: type_name(in a, list_at(in a, args, BINDER_ARG)),
         expr: node.a,
-        shape: s
+        shape: s,
+        ty: list_at(in a, args, 0)
     }
 }
 
@@ -601,6 +802,10 @@ fn step(
             };
         }
         let v = literal_value(in a, e);
+        if want.kind == V_LITERAL {
+            // A tuple element waits for the type that the context gives it.
+            return v;
+        }
         return fit(inout p, v, want);
     }
     if e.kind == EX_NAME {
@@ -631,7 +836,213 @@ fn step(
     if e.kind == EX_BLOCK {
         return block_value(in a, inout p, inout fr, in entry, e, want, next);
     }
+    if e.kind == EX_FIELD || e.kind == EX_INDEX {
+        return read_place(in a, in p, in fr, id);
+    }
+    if e.kind == EX_STRUCT {
+        return struct_value(in a, inout p, inout fr, in entry, e, next);
+    }
+    if e.kind == EX_TUPLE {
+        return tuple_value(in a, inout p, inout fr, in entry, e, next);
+    }
     unknown()
+}
+
+// A field or literal-index read of a local.
+fn read_place(in a: Ast, in p: Prover, in fr: Frame, id: u32) -> Val {
+    let mut steps = ChunkSeq::new[Step]();
+    let root = place_root(in a, id, inout steps);
+    if root == none() {
+        return unknown();
+    }
+    match fr.locals.try_get(lookup(in fr.locals, root)) {
+        Option::Some(l) => project(in p, l.val, in steps),
+        Option::None => unknown(),
+    }
+}
+
+fn field_at(in a: Ast, v: VariantNode, i: u64) -> FieldNode {
+    a.fields
+        .get(idx_from_raw[FieldNode](list_at(in a, v.fields, i)))
+        .unwrap_or(FieldNode { name: none(), ty: none(), modality: 0, temperature: 0 })
+}
+
+// `Name { field: value, .. }` for a plain struct, evaluated in source order.
+fn struct_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    if e.c != none() {
+        return unknown();
+    }
+    let adt = match find_struct(in a, e.a) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let variant = match struct_variant(in a, adt) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    let count = list_len(in a, variant.fields);
+    if count == 0 || count > MAX_KIDS || list_len(in a, e.b) != wrapping_mul(count, FIELD_WORDS) {
+        return unknown();
+    }
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..count {
+        kids.push(unknown());
+        labels.push(field_at(in a, variant, i).name);
+    }
+    for j in 0..count {
+        let name = list_at(in a, e.b, wrapping_mul(j, FIELD_WORDS));
+        let init = list_at(in a, e.b, wrapping_add(wrapping_mul(j, FIELD_WORDS), 1));
+        let mut slot = count;
+        for i in 0..count {
+            if labels.try_get(i) == Option::Some(name) {
+                slot = i;
+            }
+        }
+        if slot == count || kids.try_get(slot).unwrap_or(unit()).kind != V_UNKNOWN {
+            return unknown();
+        }
+        let f = field_at(in a, variant, slot);
+        if refined_type(in a, f.ty) {
+            return unknown();
+        }
+        let raw = evaluate(in a, inout p, inout fr, in entry, init, type_shape(in a, f.ty), depth);
+        if p.declined {
+            return unknown();
+        }
+        let settled = settle(in a, inout p, raw, f.ty, 0);
+        if settled.kind == V_UNKNOWN {
+            return unknown();
+        }
+        let _ = kids.try_set(slot, settled);
+    }
+    make_product(inout p, in kids, in labels)
+}
+
+// A tuple or array literal. Its bare literals wait for the type that the
+// context gives them (`settle`).
+fn tuple_value(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    e: ExprNode,
+    depth: u64
+) -> Val {
+    let count = list_len(in a, e.a);
+    if count == 0 {
+        return unit();
+    }
+    if count > MAX_KIDS {
+        return unknown();
+    }
+    let pending = shape(V_LITERAL, 0);
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..count {
+        let v = evaluate(in a, inout p, inout fr, in entry, list_at(in a, e.a, i), pending, depth);
+        if p.declined {
+            return unknown();
+        }
+        kids.push(v);
+        labels.push(none());
+    }
+    make_product(inout p, in kids, in labels)
+}
+
+// The value `v` as the written type `written`: literals take their widths,
+// and a product must have the type's elements.
+fn settle(in a: Ast, inout p: Prover, v: Val, written: u32, depth: u64) -> Val {
+    let ty = base(in a, resolve(in a, written));
+    let s = type_shape(in a, ty);
+    if typed(s) {
+        let fitted = fit(inout p, v, s);
+        if same_shape(shape_of(fitted), s) {
+            return fitted;
+        }
+        return unknown();
+    }
+    if s.kind != V_PRODUCT
+        || v.kind != V_PRODUCT
+        || depth >= PRODUCT_DEPTH
+        || v.width != element_count(in a, ty)
+    {
+        return unknown();
+    }
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..v.width {
+        let item = settle(
+            in a,
+            inout p,
+            kid(in p, v, i),
+            element_type(in a, ty, i),
+            wrapping_add(depth, 1)
+        );
+        if item.kind == V_UNKNOWN {
+            return unknown();
+        }
+        kids.push(item);
+        labels.push(element_label(in a, ty, i));
+    }
+    make_product(inout p, in kids, in labels)
+}
+
+// The value `v` with the shape of `model`, which a place already holds.
+fn settle_like(inout p: Prover, v: Val, model: Val) -> Val {
+    if model.kind != V_PRODUCT {
+        let fitted = fit(inout p, v, shape_of(model));
+        if same_shape(shape_of(fitted), shape_of(model)) {
+            return fitted;
+        }
+        return unknown();
+    }
+    if v.kind != V_PRODUCT || v.width != model.width {
+        return unknown();
+    }
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..v.width {
+        let item = settle_like(inout p, kid(in p, v, i), kid(in p, model, i));
+        if item.kind == V_UNKNOWN {
+            return unknown();
+        }
+        kids.push(item);
+        labels.push(p.labels.try_get(wrapping_add(model.at, i)).unwrap_or(none()));
+    }
+    make_product(inout p, in kids, in labels)
+}
+
+// Every leaf has a machine type.
+// Whether every leaf of `v` is a typed value. A product built from shared
+// children can be a DAG whose tree is exponentially large, so each visit
+// spends `budget` and an exhausted budget counts as not concrete.
+fn concrete(in p: Prover, v: Val) -> bool {
+    let mut budget = MAX_STORE;
+    concrete_at(in p, v, inout budget)
+}
+
+fn concrete_at(in p: Prover, v: Val, inout budget: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    budget = wrapping_sub(budget, 1);
+    if v.kind == V_PRODUCT {
+        for i in 0..v.width {
+            if !concrete_at(in p, kid(in p, v, i), inout budget) {
+                return false;
+            }
+        }
+        return true;
+    }
+    typed(shape_of(v))
 }
 
 fn term_of_bool(inout p: Prover, value: bool) -> Option[Val] {
@@ -783,9 +1194,12 @@ fn short_circuit(
     for i in 0..before_locals.len() {
         let kept = before_locals.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
         let changed = fr.locals.try_get(i).unwrap_or(kept);
-        if kept.val.at != changed.val.at || kept.val.kind != changed.val.kind {
-            let merged = choose(inout p, guard, changed.val, kept.val);
-            if !typed(shape_of(merged)) {
+        if kept.val.at != changed.val.at
+            || kept.val.kind != changed.val.kind
+            || kept.val.width != changed.val.width
+        {
+            let merged = merge_val(inout p, guard, changed.val, kept.val);
+            if merged.kind == V_UNKNOWN {
                 return unknown();
             }
             let _ = fr.locals.try_set(i, Local { name: kept.name, val: merged });
@@ -812,45 +1226,55 @@ fn assign_value(
     e: ExprNode,
     depth: u64
 ) -> Val {
-    let target = expr_at(in a, e.b);
-    if target.kind != EX_NAME {
+    let mut steps = ChunkSeq::new[Step]();
+    let root = place_root(in a, e.b, inout steps);
+    if root == none() {
         return unknown();
     }
-    let index = lookup(in fr.locals, target.a);
-    let current = match fr.locals.try_get(index) {
-        Option::Some(l) => l,
+    let first = match fr.locals.try_get(lookup(in fr.locals, root)) {
+        Option::Some(l) => project(in p, l.val, in steps),
         Option::None => return unknown(),
     };
-    let s = shape_of(current.val);
-    if !typed(s) {
+    let s = shape_of(first);
+    if !supported(s) {
         return unknown();
     }
     let mut value = evaluate(in a, inout p, inout fr, in entry, e.c, s, depth);
     if p.declined {
         return unknown();
     }
-    value = fit(inout p, value, s);
-    // The right side runs first, so the target is read after it.
-    let target_now = match fr.locals.try_get(index) {
+    // The right side runs first, so the place is read after it.
+    let index = lookup(in fr.locals, root);
+    let local = match fr.locals.try_get(index) {
         Option::Some(l) => l,
         Option::None => return unknown(),
     };
+    let current = project(in p, local.val, in steps);
     if named(in a, e.a, in SET) {
-        if !same_shape(shape_of(value), s) {
+        value = settle_like(inout p, value, current);
+        if value.kind == V_UNKNOWN {
             return unknown();
         }
     } else {
+        if !typed(s) {
+            return unknown();
+        }
+        value = fit(inout p, value, s);
         let op = match compound_of(in a, e.a) {
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
-        value = apply(inout p, op, target_now.val, value, fr.reach);
+        value = apply(inout p, op, current, value, fr.reach);
         if !same_shape(shape_of(value), s) {
             return unknown();
         }
     }
-    let updated = Local { name: current.name, val: value };
-    if !fr.locals.try_set(index, updated) {
+    let renewed = update(inout p, local.val, in steps, 0, value);
+    if renewed.kind == V_UNKNOWN {
+        return unknown();
+    }
+    let stored = Local { name: local.name, val: renewed };
+    if !fr.locals.try_set(index, stored) {
         return unknown();
     }
     if post_slot(in p, index) {
@@ -909,9 +1333,12 @@ fn if_value(
     for i in 0..locals_yes.len() {
         let left = locals_yes.try_get(i).unwrap_or(Local { name: none(), val: unknown() });
         let right = fr.locals.try_get(i).unwrap_or(left);
-        if left.val.at != right.val.at || left.val.kind != right.val.kind {
-            let merged = choose(inout p, wire, left.val, right.val);
-            if !typed(shape_of(merged)) {
+        if left.val.at != right.val.at
+            || left.val.kind != right.val.kind
+            || left.val.width != right.val.width
+        {
+            let merged = merge_val(inout p, wire, left.val, right.val);
+            if merged.kind == V_UNKNOWN {
                 return unknown();
             }
             let _ = fr.locals.try_set(i, Local { name: left.name, val: merged });
@@ -933,7 +1360,7 @@ fn if_value(
     };
     let a_val = fit(inout p, yes, s);
     let b_val = fit(inout p, no, s);
-    choose(inout p, wire, a_val, b_val)
+    merge_val(inout p, wire, a_val, b_val)
 }
 
 fn choose(inout p: Prover, guard: u64, yes: Val, no: Val) -> Val {
@@ -954,6 +1381,167 @@ fn choose(inout p: Prover, guard: u64, yes: Val, no: Val) -> Val {
     }
 }
 
+copy struct Step {
+    label: u32,
+    index: u64
+}
+
+fn make_product(inout p: Prover, in kids: ChunkSeq[Val], in labels: ChunkSeq[u32]) -> Val {
+    if kids.len() == 0 || kids.len() > MAX_KIDS || p.kids.len() > MAX_STORE {
+        return unknown();
+    }
+    let at = p.kids.len();
+    for i in 0..kids.len() {
+        p.kids.push(kids.try_get(i).unwrap_or(unknown()));
+        p.labels.push(labels.try_get(i).unwrap_or(none()));
+    }
+    Val { kind: V_PRODUCT, width: kids.len(), at: at }
+}
+
+fn kid(in p: Prover, v: Val, index: u64) -> Val {
+    if v.kind != V_PRODUCT || index >= v.width {
+        return unknown();
+    }
+    p.kids.try_get(wrapping_add(v.at, index)).unwrap_or(unknown())
+}
+
+fn kid_index(in p: Prover, v: Val, step: Step) -> u64 {
+    if v.kind != V_PRODUCT {
+        return MAX_STORE;
+    }
+    if step.label == none() {
+        // A position names an element of a tuple or array, never a field.
+        if v.width != 0 && p.labels.try_get(v.at) != Option::Some(none()) {
+            return MAX_STORE;
+        }
+        return step.index;
+    }
+    for i in 0..v.width {
+        if p.labels.try_get(wrapping_add(v.at, i)) == Option::Some(step.label) {
+            return i;
+        }
+    }
+    MAX_STORE
+}
+
+fn project(in p: Prover, v: Val, in steps: ChunkSeq[Step]) -> Val {
+    let mut current = v;
+    for i in 0..steps.len() {
+        let step = steps.try_get(i).unwrap_or(Step { label: none(), index: 0 });
+        current = kid(in p, current, kid_index(in p, current, step));
+    }
+    current
+}
+
+// The product `v` with the element at `steps[at..]` replaced. Every earlier
+// snapshot of the product keeps its old elements.
+fn update(inout p: Prover, v: Val, in steps: ChunkSeq[Step], at: u64, new: Val) -> Val {
+    if at == steps.len() {
+        return new;
+    }
+    let step = steps.try_get(at).unwrap_or(Step { label: none(), index: 0 });
+    let index = kid_index(in p, v, step);
+    let old = kid(in p, v, index);
+    if old.kind == V_UNKNOWN {
+        return unknown();
+    }
+    let renewed = update(inout p, old, in steps, wrapping_add(at, 1), new);
+    if renewed.kind == V_UNKNOWN {
+        return unknown();
+    }
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..v.width {
+        kids.push(if i == index { renewed } else { kid(in p, v, i) });
+        labels.push(p.labels.try_get(wrapping_add(v.at, i)).unwrap_or(none()));
+    }
+    make_product(inout p, in kids, in labels)
+}
+
+fn fresh_typed(in a: Ast, inout p: Prover, written: u32, depth: u64) -> Val {
+    let ty = base(in a, resolve(in a, written));
+    let s = type_shape(in a, ty);
+    if typed(s) {
+        return fresh_val(inout p, s);
+    }
+    if s.kind != V_PRODUCT || depth >= PRODUCT_DEPTH {
+        return unknown();
+    }
+    let count = element_count(in a, ty);
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..count {
+        let item = fresh_typed(in a, inout p, element_type(in a, ty, i), wrapping_add(depth, 1));
+        if item.kind == V_UNKNOWN {
+            return unknown();
+        }
+        kids.push(item);
+        labels.push(element_label(in a, ty, i));
+    }
+    make_product(inout p, in kids, in labels)
+}
+
+fn compatible(v: Val, s: Shape) -> bool {
+    if s.kind == V_PRODUCT {
+        return v.kind == V_PRODUCT;
+    }
+    same_shape(shape_of(v), s)
+}
+
+// A place made of a name, fields and literal indices: its root name and the
+// steps from there.
+fn place_root(in a: Ast, id: u32, inout steps: ChunkSeq[Step]) -> u32 {
+    let e = expr_at(in a, id);
+    if e.kind == EX_NAME {
+        return e.a;
+    }
+    if e.kind == EX_FIELD {
+        let root = place_root(in a, e.a, inout steps);
+        steps.push(Step { label: e.b, index: 0 });
+        return root;
+    }
+    if e.kind == EX_INDEX {
+        let position = expr_at(in a, e.b);
+        if position.kind != EX_LITERAL {
+            return none();
+        }
+        let lit = lit_at(in a, position.a);
+        if lit.kind != LIT_INT || lit.neg || lit.hi != 0 || lit.bits >= MAX_KIDS {
+            return none();
+        }
+        let root = place_root(in a, e.a, inout steps);
+        steps.push(Step { label: none(), index: lit.bits });
+        return root;
+    }
+    none()
+}
+
+// A product or one of its leaves picks the arm of a branch value by value.
+fn merge_val(inout p: Prover, guard: u64, yes: Val, no: Val) -> Val {
+    if yes.kind == no.kind && yes.width == no.width && yes.at == no.at {
+        return yes;
+    }
+    if yes.kind != V_PRODUCT || no.kind != V_PRODUCT {
+        return choose(inout p, guard, yes, no);
+    }
+    if yes.width != no.width {
+        return unknown();
+    }
+    let mut kids = ChunkSeq::new[Val]();
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..yes.width {
+        let left = kid(in p, yes, i);
+        let right = kid(in p, no, i);
+        let merged = merge_val(inout p, guard, left, right);
+        if merged.kind == V_UNKNOWN {
+            return unknown();
+        }
+        kids.push(merged);
+        labels.push(p.labels.try_get(wrapping_add(yes.at, i)).unwrap_or(none()));
+    }
+    make_product(inout p, in kids, in labels)
+}
+
 fn env_value(in pred: Pred, value: Val, in old: ChunkSeq[Local], sym: u32) -> Val {
     if sym == pred.binder {
         return value;
@@ -964,12 +1552,37 @@ fn env_value(in pred: Pred, value: Val, in old: ChunkSeq[Local], sym: u32) -> Va
     }
 }
 
-fn place_shape(in a: Ast, in pred: Pred, value: Val, in old: ChunkSeq[Local], id: u32) -> Shape {
+// The value a predicate's place names: a binder or entry name, then fields
+// and literal indices.
+fn place_value(
+    in a: Ast,
+    in p: Prover,
+    in pred: Pred,
+    value: Val,
+    in old: ChunkSeq[Local],
+    id: u32
+) -> Val {
+    let mut steps = ChunkSeq::new[Step]();
+    let root = place_root(in a, id, inout steps);
+    if root == none() {
+        return unknown();
+    }
+    project(in p, env_value(in pred, value, in old, root), in steps)
+}
+
+fn place_shape(
+    in a: Ast,
+    in p: Prover,
+    in pred: Pred,
+    value: Val,
+    in old: ChunkSeq[Local],
+    id: u32
+) -> Shape {
     let e = expr_at(in a, id);
-    if e.kind != EX_NAME {
+    if e.kind != EX_NAME && e.kind != EX_FIELD && e.kind != EX_INDEX {
         return unknown_shape();
     }
-    let v = env_value(in pred, value, in old, e.a);
+    let v = place_value(in a, in p, in pred, value, in old, id);
     if v.kind == KIND_UNSIGNED || v.kind == KIND_SIGNED {
         return shape_of(v);
     }
@@ -1013,8 +1626,8 @@ fn encode(
         let v = fit(inout p, literal_value(in a, e), want);
         return term_of(in p, v);
     }
-    if e.kind == EX_NAME {
-        return term_of(in p, env_value(in pred, value, in old, e.a));
+    if e.kind == EX_NAME || e.kind == EX_FIELD || e.kind == EX_INDEX {
+        return term_of(in p, place_value(in a, in p, in pred, value, in old, id));
     }
     if e.kind == EX_UNARY {
         let x = encode(in a, inout p, in pred, value, in old, e.b, want, inout nodes)?;
@@ -1031,9 +1644,9 @@ fn encode(
     }
     if e.kind == EX_BINARY {
         let op = op_of(in a, e.a)?;
-        let mut width = place_shape(in a, in pred, value, in old, e.b);
+        let mut width = place_shape(in a, in p, in pred, value, in old, e.b);
         if !typed(width) {
-            width = place_shape(in a, in pred, value, in old, e.c);
+            width = place_shape(in a, in p, in pred, value, in old, e.c);
         }
         if !typed(width) {
             width = want;
@@ -1057,7 +1670,7 @@ fn encode_pred(
     value: Val,
     in old: ChunkSeq[Local]
 ) -> Option[Term] {
-    if !same_shape(shape_of(value), pred.shape) {
+    if !compatible(value, pred.shape) {
         return Option::None;
     }
     let mut nodes = MAX_PREDICATE_NODES;
@@ -1184,8 +1797,13 @@ fn return_value(
     if p.declined {
         return unknown();
     }
-    value = fit(inout p, value, want);
-    if value.kind != V_UNIT && !same_shape(shape_of(value), want) {
+    if want.kind == V_PRODUCT {
+        let ty = p.result_ty;
+        value = settle(in a, inout p, value, ty, 0);
+    } else {
+        value = fit(inout p, value, want);
+    }
+    if value.kind != V_UNIT && !compatible(value, want) {
         return unknown();
     }
     if !exit_check(in a, inout p, in fr, in entry, value, e.start, e.end) {
@@ -1228,19 +1846,29 @@ fn block_value(
         } else {
             type_shape(in a, stmt.ty)
         };
-        if !inferred && !typed(declared) {
+        if !inferred && !supported(declared) {
             return unknown();
         }
         let mut value = evaluate(in a, inout p, inout fr, in entry, stmt.value, declared, depth);
         if p.declined {
             return unknown();
         }
-        value = fit(inout p, value, declared);
-        if !typed(shape_of(value)) || (!inferred && !same_shape(shape_of(value), declared)) {
+        if declared.kind == V_PRODUCT {
+            value = settle(in a, inout p, value, stmt.ty, 0);
+        } else {
+            value = fit(inout p, value, declared);
+        }
+        if !concrete(in p, value) || (!inferred && !compatible(value, declared)) {
             return unknown();
         }
         let pred = if inferred {
-            Pred { state: PRED_NONE, binder: none(), expr: none(), shape: unknown_shape() }
+            Pred {
+                state: PRED_NONE,
+                binder: none(),
+                expr: none(),
+                shape: unknown_shape(),
+                ty: none()
+            }
         } else {
             pred_of(in a, stmt.ty)
         };
@@ -1317,27 +1945,23 @@ fn call_value(
             Option::None => return unknown(),
         };
         let s = type_shape(in a, before(in a, pm.ty));
-        if !typed(s) || pm.pass != arg.pass || (pm.pass != TyPass::In && pm.pass != TyPass::Inout) {
+        if !supported(s)
+            || pm.pass != arg.pass
+            || (pm.pass != TyPass::In && pm.pass != TyPass::Inout)
+        {
             return unknown();
         }
         let mut value = unknown();
         if pm.pass == TyPass::Inout {
-            let place = expr_at(in a, arg.expr);
-            if place.kind != EX_NAME {
-                return unknown();
-            }
-            value = match fr.locals.try_get(lookup(in fr.locals, place.a)) {
-                Option::Some(l) => l.val,
-                Option::None => return unknown(),
-            };
+            value = read_place(in a, in p, in fr, arg.expr);
         } else {
             value = evaluate(in a, inout p, inout fr, in entry, arg.expr, s, depth);
             if p.declined {
                 return unknown();
             }
-            value = fit(inout p, value, s);
+            value = settle(in a, inout p, value, before(in a, pm.ty), 0);
         }
-        if !same_shape(shape_of(value), s) {
+        if !compatible(value, s) || !concrete(in p, value) {
             return unknown();
         }
         old.push(Local { name: pm.name, val: value });
@@ -1372,10 +1996,10 @@ fn call_value(
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
-        let place = expr_at(in a, arg.expr);
-        let index = lookup(in fr.locals, place.a);
-        let s = type_shape(in a, before(in a, pm.ty));
-        let renewed = fresh_val(inout p, s);
+        let mut steps = ChunkSeq::new[Step]();
+        let root = place_root(in a, arg.expr, inout steps);
+        let index = lookup(in fr.locals, root);
+        let renewed = fresh_typed(in a, inout p, before(in a, pm.ty), 0);
         if renewed.kind == V_UNKNOWN {
             return unknown();
         }
@@ -1388,8 +2012,13 @@ fn call_value(
         {
             return unknown();
         }
-        let updated = Local { name: place.a, val: renewed };
-        if !fr.locals.try_set(index, updated) {
+        let holder = match fr.locals.try_get(index) {
+            Option::Some(l) => l,
+            Option::None => return unknown(),
+        };
+        let whole = update(inout p, holder.val, in steps, 0, renewed);
+        let stored = Local { name: holder.name, val: whole };
+        if whole.kind == V_UNKNOWN || !fr.locals.try_set(index, stored) {
             return unknown();
         }
         if post_slot(in p, index) {
@@ -1399,8 +2028,7 @@ fn call_value(
     if unit_type(in a, f.result) {
         return unit();
     }
-    let result_shape = type_shape(in a, f.result);
-    let result = fresh_val(inout p, result_shape);
+    let result = fresh_typed(in a, inout p, f.result, 0);
     if result.kind == V_UNKNOWN {
         return unknown();
     }
@@ -1540,24 +2168,33 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         Option::Some(v) => v,
         Option::None => return unsupported,
     };
-    let no_pred = Pred { state: PRED_NONE, binder: none(), expr: none(), shape: unknown_shape() };
+    let no_pred = Pred {
+        state: PRED_NONE,
+        binder: none(),
+        expr: none(),
+        shape: unknown_shape(),
+        ty: none()
+    };
     let result_shape = if unit_type(in a, f.result) {
         shape(V_UNIT, 0)
     } else {
         type_shape(in a, f.result)
     };
-    if !typed(result_shape) && result_shape.kind != V_UNIT {
+    if !supported(result_shape) && result_shape.kind != V_UNIT {
         return unsupported;
     }
     let mut p = Prover {
         ctx: ctx,
         wires: ChunkSeq::new[u64](),
+        kids: ChunkSeq::new[Val](),
+        labels: ChunkSeq::new[u32](),
         fuel: WORK_LIMIT,
         proofs: 0,
         declined: false,
         dirty: false,
         failure: Option::None,
         result: result_shape,
+        result_ty: f.result,
         result_pred: no_pred,
         posts: ChunkSeq::new[Post](),
         start: f.start,
@@ -1571,10 +2208,10 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
             Option::None => return unsupported,
         };
         let s = type_shape(in a, before(in a, pm.ty));
-        if !typed(s) || (pm.pass != TyPass::In && pm.pass != TyPass::Inout) {
+        if !supported(s) || (pm.pass != TyPass::In && pm.pass != TyPass::Inout) {
             return unsupported;
         }
-        let v = fresh_val(inout p, s);
+        let v = fresh_typed(in a, inout p, before(in a, pm.ty), 0);
         if v.kind == V_UNKNOWN {
             return unsupported;
         }
@@ -1597,7 +2234,7 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         }
         if post.state == PRED_OK && pm.pass == TyPass::Inout {
             // Each exit must prove it, and the predicate must be well formed.
-            let placeholder = fresh_val(inout p, post.shape);
+            let placeholder = fresh_typed(in a, inout p, post.ty, 0);
             if placeholder.kind == V_UNKNOWN
                 || !encode_ok(in a, inout p, in post, placeholder, in entry)
             {
@@ -1611,7 +2248,7 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         return unsupported;
     }
     if result_pred.state == PRED_OK {
-        let placeholder = fresh_val(inout p, result_pred.shape);
+        let placeholder = fresh_typed(in a, inout p, result_pred.ty, 0);
         if placeholder.kind == V_UNKNOWN
             || !encode_ok(in a, inout p, in result_pred, placeholder, in entry)
         {
@@ -1627,7 +2264,11 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         return unsupported;
     }
     if value.kind != V_NEVER {
-        let fitted = fit(inout p, value, result_shape);
+        let fitted = if result_shape.kind == V_PRODUCT {
+            settle(in a, inout p, value, f.result, 0)
+        } else {
+            fit(inout p, value, result_shape)
+        };
         if !exit_check(in a, inout p, in fr, in entry, fitted, f.start, f.end) {
             if let Option::Some(failure) = p.failure {
                 return failure;
