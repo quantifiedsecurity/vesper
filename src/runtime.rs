@@ -1,7 +1,14 @@
 //! Explicit, stack-safe CEK evaluator. Effect continuations own their suspended
 //! frame segment and can be resumed once. No polling or Rust stack capture.
 use crate::{ast::*, check::World};
-use std::{cell::RefCell, collections::BTreeMap, fmt, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, VecDeque},
+    fmt,
+    rc::Rc,
+    task::Poll,
+};
+use vesper_fiber_abi::escrow::{EscrowCell, EscrowPool};
 
 #[path = "regions/eval.rs"]
 mod regions;
@@ -264,6 +271,8 @@ pub struct BoundCallable {
 pub struct Continuation {
     frames: Vec<Frame>,
     handler: Handler,
+    inline: Vec<ReapJob>,
+    detached: Vec<(usize, ReapJob)>,
 }
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -354,6 +363,10 @@ struct Handler {
 }
 #[derive(Clone)]
 enum Frame {
+    Reap {
+        remaining: std::vec::IntoIter<ReapJob>,
+        result: Value,
+    },
     IrResume {
         state: Box<IrState>,
         dest: crate::ir::ValueId,
@@ -446,11 +459,148 @@ enum Frame {
 }
 #[derive(Clone)]
 struct IrState {
+    escrow: Option<usize>,
     function: String,
     block: usize,
     ip: usize,
     values: BTreeMap<crate::ir::ValueId, Value>,
     env: Env,
+}
+
+// Each live evaluator activation is a single fiber. The interpreter keeps
+// typed Vesper slots as the cell's state instead of serializing host values
+// (which can include a shared sequence) into native memory.
+type ReapBatch = VecDeque<ReapJob>;
+struct WorkerSlot {
+    bytes: u64,
+    pool: EscrowPool<ReapBatch>,
+    active: Option<Box<EscrowCell<ReapBatch>>>,
+}
+
+#[derive(Default)]
+struct ReapWorker {
+    slots: Vec<WorkerSlot>,
+    pending: VecDeque<usize>,
+}
+
+impl ReapWorker {
+    fn enter(&mut self, frame: &crate::ir::FissionFrame) -> Result<usize, String> {
+        let count = frame
+            .pads
+            .values()
+            .map(|p| p.steps.len())
+            .max()
+            .unwrap_or_default();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.bytes == frame.bytes
+                && let Some(mut cell) = slot.pool.acquire()
+            {
+                cell.state.reserve(count);
+                slot.active = Some(cell);
+                return Ok(index);
+            }
+        }
+        let index = self.slots.len();
+        let limit = usize::try_from(frame.bytes)
+            .map_err(|_| "escrow footprint exceeds host address space")?;
+        let mut pool = frame
+            .admit(1, limit, || VecDeque::with_capacity(count))
+            .ok_or("invalid escrow subframe size")?;
+        let active = pool.acquire();
+        self.slots.push(WorkerSlot {
+            bytes: frame.bytes,
+            pool,
+            active,
+        });
+        self.pending.reserve(self.slots.len() - self.pending.len());
+        Ok(index)
+    }
+
+    fn leave(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        let cell = slot
+            .active
+            .take()
+            .expect("one live escrow lease per activation");
+        if cell.state.is_empty() {
+            slot.pool.claim(cell);
+        } else {
+            slot.pool.detach(cell, |cell| {
+                if cell.state.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            self.pending.push_back(index);
+        }
+    }
+
+    // Called only when the CEK stack is empty. If an external operation
+    // suspends, its cell stays queued until that operation has returned.
+    fn next(&mut self) -> Option<ReapJob> {
+        while let Some(&index) = self.pending.front() {
+            let pool = &mut self.slots[index].pool;
+            if let Some(job) = pool.pending_state()?.pop_front() {
+                return Some(job);
+            }
+            assert_eq!(pool.poll_one(), Some(Poll::Ready(())));
+            self.pending.pop_front();
+        }
+        None
+    }
+}
+/// The evaluator retains only the ticket, the declared places and the
+/// capability evidence needed to run its body. No suspended CPU frames.
+#[derive(Clone)]
+struct ReapJob {
+    function: String,
+    args: Vec<Value>,
+    refs: Vec<Option<Slot>>,
+    evidence: Env,
+}
+
+impl ReapJob {
+    fn capture(step: &crate::check::fission::ReapStep, env: &Env) -> Result<Self, String> {
+        let ticket = env
+            .get(&step.ticket)
+            .ok_or("missing live reap ticket")?
+            .get()?;
+        let mut args = vec![ticket];
+        let mut refs = vec![None];
+        for p in &step.arguments {
+            let mut slot = env.get(&p.root).ok_or("missing reaper place")?.clone();
+            slot.path.extend(p.path.iter().cloned());
+            if let Some((lo, hi)) = slot
+                .path
+                .last()
+                .and_then(|s| crate::check::fission::interval(s))
+            {
+                slot.path.pop();
+                let Value::Seq(seq) = slot.get()? else {
+                    return Err("expected sequence in escrow".into());
+                };
+                let start = usize::try_from(lo).map_err(|_| "escrow offset overflow")?;
+                let end = usize::try_from(hi).map_err(|_| "escrow end overflow")?;
+                if start > end || end > seq.borrow().len() {
+                    return Err("invalid escrow interval".into());
+                }
+                slot = Slot::new(Value::Slice {
+                    seq,
+                    start,
+                    len: end - start,
+                });
+            }
+            args.push(slot.get()?);
+            refs.push(Some(slot));
+        }
+        Ok(Self {
+            function: step.function.clone(),
+            args,
+            refs,
+            evidence: evidence_environment(env),
+        })
+    }
 }
 enum Control {
     Ir(Box<IrState>),
@@ -521,6 +671,7 @@ impl<'a> Suspension<'a> {
     }
 }
 pub struct Runtime<'a> {
+    reaper: Option<Box<ReapWorker>>,
     world: &'a World,
     stack: Vec<Frame>,
     program: crate::ir::Program,
@@ -556,6 +707,7 @@ impl<'a> Runtime<'a> {
     }
     pub fn new(world: &'a World) -> Self {
         Self {
+            reaper: None,
             world,
             stack: vec![],
             #[cfg(not(target_arch = "wasm32"))]
@@ -1212,7 +1364,7 @@ impl<'a> Runtime<'a> {
         }
         let mut caller = Env::new();
         for effect in &function.effects.instances {
-            if !handles(&effect.name) {
+            if crate::check::fission::is_grade(effect) || !handles(&effect.name) {
                 continue;
             }
             if !self.world.effects[&effect.name].linear {
@@ -1248,6 +1400,7 @@ impl<'a> Runtime<'a> {
         let function = crate::ir::nested_name(kind, &body.span);
         if self.program.functions.contains_key(&function) {
             Control::Ir(Box::new(IrState {
+                escrow: None,
                 function,
                 block: 0,
                 ip: 0,
@@ -1265,7 +1418,12 @@ impl<'a> Runtime<'a> {
         if current != owner {
             loop {
                 match self.stack.pop() {
-                    Some(Frame::IrResume { state, .. }) if state.function == owner => break,
+                    Some(Frame::IrResume { state, .. }) => {
+                        self.release_frame(&state);
+                        if state.function == owner {
+                            break;
+                        }
+                    }
                     Some(_) => {}
                     None => return Err(format!("'return' target '{owner}' is not active")),
                 }
@@ -1273,8 +1431,23 @@ impl<'a> Runtime<'a> {
         }
         Ok(Control::Return(value))
     }
+    fn release_frame(&mut self, state: &IrState) {
+        if let Some(index) = state.escrow {
+            self.reaper.as_mut().unwrap().leave(index);
+        }
+    }
     fn ir_step(&mut self, mut state: IrState) -> Result<Control, String> {
         use crate::ir::{Op, Terminator};
+        if state.block == 0 && state.ip == 0 && state.escrow.is_none() {
+            let frame = &self.program.functions[&state.function].fission;
+            if frame.bytes != 0 {
+                state.escrow = Some(
+                    self.reaper
+                        .get_or_insert_with(Default::default)
+                        .enter(frame)?,
+                );
+            }
+        }
         let block = self
             .program
             .functions
@@ -1285,6 +1458,7 @@ impl<'a> Runtime<'a> {
             let term = block.terminator.clone();
             match term {
                 Terminator::Return(v) => {
+                    self.release_frame(&state);
                     return Ok(Control::Return(
                         state
                             .values
@@ -1351,6 +1525,7 @@ impl<'a> Runtime<'a> {
             Op::Loop => Value::Tuple(vec![]),
             Op::Exit { value, owner } => {
                 let value = get(value)?;
+                self.release_frame(&state);
                 return self.exit_to(&state.function, &owner, value);
             }
             Op::Constant(l) => literal_value(l, &instruction.ty),
@@ -2209,9 +2384,26 @@ impl<'a> Runtime<'a> {
                 }
                 Control::Return(value) => {
                     let Some(frame) = self.stack.pop() else {
+                        // At worker quiescence the evaluator drains detached
+                        // jobs. A suspended external operation retains its
+                        // escrow values until the host resumes it.
+                        if let Some(job) = self.reaper.as_deref_mut().and_then(ReapWorker::next) {
+                            self.stack.push(Frame::Reap {
+                                remaining: Vec::new().into_iter(),
+                                result: value,
+                            });
+                            control = self.invoke_scoped(
+                                Value::Function(job.function),
+                                job.args,
+                                job.refs,
+                                &job.evidence,
+                            )?;
+                            continue;
+                        }
                         return Ok(Outcome::Complete(value));
                     };
                     match frame {
+                        Frame::Reap { remaining, result } => self.run_reapers(remaining, result)?,
                         Frame::IrResume {
                             mut state,
                             dest,
@@ -2551,6 +2743,73 @@ impl<'a> Runtime<'a> {
         });
         Ok(Control::Eval(arg.expr, env))
     }
+    fn run_reapers(
+        &mut self,
+        mut remaining: std::vec::IntoIter<ReapJob>,
+        result: Value,
+    ) -> Result<Control, String> {
+        let Some(job) = remaining.next() else {
+            return Ok(Control::Return(result));
+        };
+        self.stack.push(Frame::Reap { remaining, result });
+        self.invoke_scoped(
+            Value::Function(job.function),
+            job.args,
+            job.refs,
+            &job.evidence,
+        )
+    }
+
+    // Snapshot exactly the proven slice while installing the suspension.
+    // Selecting the abort edge only transfers already prepared jobs.
+    fn suspend_continuation(
+        &self,
+        frames: Vec<Frame>,
+        handler: Handler,
+    ) -> Result<Continuation, String> {
+        let mut inline = Vec::new();
+        let mut detached = Vec::new();
+        for frame in frames.iter().rev() {
+            let Frame::IrResume { state, dest, .. } = frame else {
+                continue;
+            };
+            if let Some(pad) = self.program.functions[&state.function]
+                .fission
+                .pads
+                .get(dest)
+            {
+                for step in &pad.steps {
+                    let job = ReapJob::capture(step, &state.env)?;
+                    if step.escrow.is_empty() {
+                        inline.push(job);
+                    } else {
+                        let index = state.escrow.ok_or("missing escrow subframe")?;
+                        detached.push((index, job));
+                    }
+                }
+            }
+        }
+        Ok(Continuation {
+            frames,
+            handler,
+            inline,
+            detached,
+        })
+    }
+
+    fn reap_continuation(&mut self, continuation: Continuation) -> Result<Control, String> {
+        for (index, job) in continuation.detached {
+            let slot = &mut self.reaper.as_mut().unwrap().slots[index];
+            slot.active.as_mut().unwrap().state.push_back(job);
+        }
+        for frame in continuation.frames.into_iter().rev() {
+            if let Frame::IrResume { state, .. } = frame {
+                self.release_frame(&state);
+            }
+        }
+        self.run_reapers(continuation.inline.into_iter(), Value::Tuple(vec![]))
+    }
+
     fn invoke(
         &mut self,
         callee: Value,
@@ -2758,6 +3017,7 @@ impl<'a> Runtime<'a> {
                     return Err("function has no lowered body".into());
                 }
                 Ok(Control::Ir(Box::new(IrState {
+                    escrow: None,
                     function: name,
                     block: 0,
                     ip: 0,
@@ -2817,6 +3077,7 @@ impl<'a> Runtime<'a> {
                 }
                 Ok(if let Some(function) = &c.ir_body {
                     Control::Ir(Box::new(IrState {
+                        escrow: None,
                         function: function.clone(),
                         block: 0,
                         ip: 0,
@@ -2844,6 +3105,9 @@ impl<'a> Runtime<'a> {
                     .map_err(|_| "continuation is already borrowed")?
                     .take()
                     .ok_or("one-shot continuation was resumed twice")?;
+                if args.is_empty() {
+                    return self.reap_continuation(k);
+                }
                 let expected = if k.handler.state.is_some() { 2 } else { 1 };
                 if args.len() != expected {
                     return Err(format!("continuation expects {expected} arguments"));
@@ -3076,7 +3340,7 @@ impl<'a> Runtime<'a> {
             values.push(state.clone());
         }
         values.push(Value::Continuation(Rc::new(RefCell::new(Some(
-            Continuation { frames, handler: h },
+            self.suspend_continuation(frames, h)?,
         )))));
         if values.len() != clause.pats.len() {
             return Err("operation handler pattern arity mismatch".into());

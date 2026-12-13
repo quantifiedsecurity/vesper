@@ -453,6 +453,7 @@ fn wrapper(
         Pass::In => "in ",
         Pass::Sink => "",
         Pass::Inout => unreachable!(),
+        Pass::Escrow => unreachable!("escrow script entries are rejected by checking"),
         Pass::Out => unreachable!("out script entries are rejected by checking"),
     };
     write!(out, "}};\n{prefix}{ENTRY}({pass}config)").unwrap();
@@ -547,7 +548,7 @@ pub(super) fn lower(source: &str, include_tests: bool) -> Result<Option<Lowered>
     if entry.params.len() != 1
         || entry.params[0].ty != Type::named(config)
         || !entry.params[0].projections.is_empty()
-        || entry.params[0].pass == Pass::Inout
+        || matches!(entry.params[0].pass, Pass::Inout | Pass::Escrow)
         || !entry.generics.is_empty()
         || entry.effects.tail.is_some()
         || !(IntegerKind::from_name(entry.result.name()).is_some()

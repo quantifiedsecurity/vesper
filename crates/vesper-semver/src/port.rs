@@ -488,6 +488,7 @@ impl<'a> Encoder<'a> {
             Pass::In => 0,
             Pass::Inout => 1,
             Pass::Sink => 2,
+            Pass::Escrow => Pass::Escrow as u64,
         });
         let ty = self.ty(&p.ty);
         self.w(ty);

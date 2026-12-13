@@ -925,7 +925,15 @@ impl Checker<'_> {
                 self.expect_type(&u64_ty, &t, b.span.clone());
             }
         }
-        let usage = Usage::Borrow(if inout { Pass::Inout } else { Pass::In });
+        let usage = Usage::Borrow(
+            if self.slice_args.get(&(span.start, span.end)) == Some(&Pass::Escrow) {
+                Pass::Escrow
+            } else if inout {
+                Pass::Inout
+            } else {
+                Pass::In
+            },
+        );
         match Place::from_expr(base) {
             Some(mut p) => {
                 p.path.push(match bounds {

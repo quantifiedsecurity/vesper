@@ -7,7 +7,9 @@
 use std::fs::File;
 use std::io::{self, Write};
 use vesper_fiber_abi::abi::exit;
+use vesper_fiber_abi::escrow::PulseWorkerShard;
 use vesper_fiber_abi::evidence::EvidenceRegistry;
+use vesper_fiber_abi::pulse::NativeRuntime;
 use vesper_fiber_abi::pulse::{Completed, NativeTask};
 use vesper_fiber_codegen::prototype::{self, JitPrototype, OptLevel};
 use vesper_pulse::driver::DriverKind;
@@ -83,6 +85,50 @@ impl Driver<NativeTask> for FixtureDriver {
 
 fn dev_null() -> File {
     vesper_fiber_abi::pulse::null_file().unwrap()
+}
+
+#[test]
+fn cancelled_worker_keeps_the_ring_through_retried_shutdown() {
+    use std::task::Poll;
+    const FIBERS: usize = 32;
+    let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+    let mut registry = EvidenceRegistry::new();
+    let (evidence, _) = prototype::pulse_read_evidence(&mut registry).unwrap();
+    let shard = PulseWorkerShard::admit(1, FIBERS, FIBERS).unwrap();
+    let mut runtime = NativeRuntime::with_escrow(FixtureDriver::new(&[]), shard);
+    let mut tokens = Vec::new();
+    for index in 0..FIBERS {
+        let fiber = jit
+            .spawn_pulse_read(index as u64, evidence.clone())
+            .unwrap();
+        let (_, token) = runtime
+            .spawn_with_escrow(
+                &mut Some((fiber, Some(dev_null()))),
+                |payload, cqe| {
+                    assert_eq!(u64::from(payload[0]), cqe);
+                    Poll::Ready(())
+                },
+                |_, bytes| bytes[0] = index as u8,
+            )
+            .unwrap();
+        tokens.push(token);
+    }
+    for _ in 0..FIBERS {
+        runtime.tick(false).unwrap();
+    }
+    let retry = runtime.shutdown(FIBERS * 2, false).unwrap_err();
+    assert!(retry.runtime.live().is_empty());
+    assert_eq!(retry.runtime.pending_reapers(), FIBERS);
+    for (index, token) in tokens.iter().enumerate().rev().skip(1) {
+        assert!(token.complete(index as u64));
+        assert!(!token.complete(index as u64));
+    }
+    let retry = retry.runtime.shutdown(FIBERS, false).unwrap_err();
+    assert_eq!(retry.runtime.pending_reapers(), 1);
+    assert!(tokens.last().unwrap().complete((FIBERS - 1) as u64));
+    let drained = retry.runtime.shutdown(1, true).unwrap();
+    assert_eq!(drained.records.len(), FIBERS);
+    assert!(drained.records.iter().all(|r| r.cancelled.is_some()));
 }
 
 fn drain<D: Driver<NativeTask>>(s: &mut Scheduler<NativeTask, D>) -> (Vec<Completed>, Vec<String>) {

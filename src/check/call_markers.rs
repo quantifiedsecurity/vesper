@@ -70,6 +70,10 @@ pub(crate) fn require(check: impl FnOnce() -> Checked) -> Checked {
                         "initializing argument needs `out`",
                         "write `out` before the place",
                     ),
+                    Pass::Escrow => (
+                        "escrow argument needs `escrow`",
+                        "write `escrow` before the place",
+                    ),
                 };
                 Diagnostic::new(MISSING_ARGUMENT_MODE, message, marker.argument).with_help(help)
             }));

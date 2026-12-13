@@ -1347,6 +1347,7 @@ fn pass_name(pass: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Escrow => "escrow",
         Pass::Out => "out",
     }
 }
@@ -1445,6 +1446,7 @@ fn compile_exports<M: Module>(
     // the v2 glue use; internal calls use the register conventions of [`NativeAbi`] (#935).
     let abi = match &plans {
         Some(p) if p.frames.keys().eq(all.keys()) => NativeAbi {
+            worker: None,
             functions: p
                 .abi
                 .iter()
@@ -1868,6 +1870,7 @@ fn instance_wrappers(
                 Pass::In => ("in ", "in "),
                 Pass::Inout => ("inout ", "inout "),
                 Pass::Sink => ("sink ", "sink "),
+                Pass::Escrow => return Err(refuse("escrow needs a ticket-aware caller".into())),
                 Pass::Out => unreachable!("out destinations cannot reach native export"),
             };
             params.push(format!("{declared}{}: {ty}", p.name));

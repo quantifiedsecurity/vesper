@@ -2090,6 +2090,311 @@ fn compare_emitted_main(candidate: &Path, reference: &Path) -> Result<(), String
     Ok(())
 }
 
+/// The fission pass has two independent lowering implementations. Compare
+/// the diagnostics, evaluator result and linked behavior of both exits.
+#[test]
+fn continuation_fission_matches_reference() {
+    let Some((cli, compiler)) =
+        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
+    else {
+        assert!(!bazel(), "missing Stage 2 CLI or reference compiler");
+        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+        return;
+    };
+    let wasmtime = stage2::wasmtime();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join(GUEST_TEMP)).unwrap();
+    let input = root.join("fission.ves");
+    let guest = format!("{GUEST_ROOT}/fission.ves");
+    let source =
+        std::fs::read_to_string(fixtures().join("../../../../examples/continuation_fission.ves"))
+            .unwrap();
+    let batch = std::fs::read_to_string(
+        fixtures().join("../../../../examples/continuation_fission_batch.ves"),
+    )
+    .unwrap();
+    let stateful = batch
+        .replace(
+            "handle Checkpoint in {",
+            "handle Checkpoint state counter = 0u64 in {",
+        )
+        .replace(
+            "return value => value",
+            "return (value, counter) => value +% counter",
+        )
+        .replace("poll(abort, k)", "poll(abort, counter, k)")
+        .replace("k.resume(35u64)", "k.resume(33u64, counter +% 1u64)");
+    let forwarded = r#"
+        effect Stop { fn stop() -> u64; }
+        linear struct Tx {
+            id: u64,
+            reap(sink self) { let Tx { id } = self; }
+        }
+        fn work() -> u64 eff [Stop] {
+            let tx = Tx { id: 8 };
+            let answer = Stop::stop();
+            let Tx { id } = tx;
+            answer
+        }
+        fn relay() -> u64 eff [Stop] { work() }
+        fn main() -> u64 {
+            handle Stop in { relay() } with {
+                return x => x,
+                stop(k) => { k.reap(); 42u64 },
+            }
+        }
+    "#;
+    for (label, fixture) in [
+        (
+            "frozen",
+            source.replace("let value =", "let read = page; let value ="),
+        ),
+        (
+            "shadow",
+            source.replace("let value =", "let page = 9u64; let value ="),
+        ),
+        (
+            "grade",
+            source.replace("EscrowMem @<= 8", "EscrowMem @<= 7"),
+        ),
+        (
+            "parameter",
+            source.replace(" = self;", " = self; let read = page;"),
+        ),
+        (
+            "repeated projection",
+            source.replace("k.reap();", "k.reap(); k.reap();"),
+        ),
+        ("partial projection", source.replace("k.reap();", "")),
+        (
+            "claim",
+            source.replace(
+                "claim(sink ticket, escrow page)",
+                "claim(sink ticket, escrow value)",
+            ),
+        ),
+        (
+            "unmarked",
+            source.replace("submit(escrow page)", "submit(page)"),
+        ),
+        ("forwarded linearity", forwarded.replace("k.reap();", "")),
+        ("sink without its loan", source.replace("fn example(",
+            "fn end(sink t: Ticket) -> u64 { let Ticket { id } = t; id } fn example(")
+            .replace("claim(sink ticket, escrow page) +%", "end(sink ticket) +%")),
+        ("ordinary sinks", String::from(r#"
+            linear struct Tx { id: u64, reap(sink self) { let Tx { id } = self; } }
+            fn end(sink a: Tx, sink b: Tx) -> u64 {
+                let Tx { id } = a;
+                let Tx { id: j } = b;
+                id +% j
+            }
+            fn main() -> u64 {
+                let a = Tx { id: 12 };
+                let b = Tx { id: 30 };
+                end(sink a, sink b)
+            }
+        "#)),
+        (
+            "unconsumed in suffix",
+            forwarded.replace("let Tx { id } = tx;", ""),
+        ),
+        (
+            "ill-typed suffix",
+            forwarded.replace(
+                "let Tx { id } = tx;",
+                "let Tx { id } = tx; let n: u64 = false;",
+            ),
+        ),
+        (
+            "continuation escape",
+            forwarded.replace("k.reap();", "let f = k; k.reap();"),
+        ),
+        (
+            "shadowed continuation",
+            forwarded.replace("k.reap();", "let k = 0u64; k.reap();"),
+        ),
+        (
+            "empty slice",
+            String::from(
+                r#"
+            effect Stop { fn stop() -> u64; }
+            fn main() -> u64 {
+                handle Stop in {
+                    let value = Stop::stop();
+                    value
+                } with {
+                    return x => x,
+                    stop(k) => { k.reap(); 42u64 },
+                }
+            }
+        "#,
+            ),
+        ),
+        (
+            "projection match",
+            forwarded.replace(
+                "{ k.reap(); 42u64 }",
+                "match true { true => { k.reap(); 42u64 }, false => k.resume(0u64), }",
+            ),
+        ),
+        (
+            "moved ticket",
+            source.replace("let value =", "let Ticket { id } = ticket; let value ="),
+        ),
+        (
+            "reaper type",
+            source.replace("self, escrow page: u64", "self, escrow page: bool"),
+        ),
+        (
+            "no applicable reaper",
+            String::from(
+                r#"
+            effect Stop { fn stop() -> u64; }
+            linear struct Tx { id: u64 }
+            fn main() -> u64 {
+                handle Stop in {
+                    let tx = Tx { id: 1 };
+                    let answer = Stop::stop();
+                    let Tx { id } = tx;
+                    answer
+                } with {
+                    return x => x,
+                    stop(k) => { k.reap(); 0u64 },
+                }
+            }
+        "#,
+            ),
+        ),
+        (
+            "escape",
+            source
+                .replace("let page = 0u64;", "")
+                .replace("handle Checkpoint", "let page = 0u64; handle Checkpoint"),
+        ),
+        ("forwarded reap", forwarded.to_owned()),
+        (
+            "forwarded resume",
+            forwarded.replace("{ k.reap(); 42u64 }", "k.resume(42u64)"),
+        ),
+        (
+            "two tickets",
+            source
+                .replace(
+                    "let value =",
+                    "let second = 1u64; let z = submit(escrow second); let value =",
+                )
+                .replace(
+                    "claim(sink ticket, escrow page)",
+                    "claim(sink z, escrow second); claim(sink ticket, escrow page)",
+                )
+                .replace(
+                    "IoReap @<= 1, EscrowMem @<= 8",
+                    "IoReap @<= 2, EscrowMem @<= 16",
+                ),
+        ),
+        (
+            "sequential tickets",
+            source.replace(
+                "let ticket =",
+                "let first = submit(escrow page); Checkpoint::poll(); claim(sink first, escrow page); let ticket =",
+            ),
+        ),
+        (
+            "unused operation result",
+            source.replace("let value = Checkpoint::poll();", "Checkpoint::poll(); let value = 35u64;"),
+        ),
+        ("stateful", stateful),
+        ("batch", batch),
+        ("valid", source),
+    ] {
+        std::fs::write(&input, &fixture).unwrap();
+        let ours = stage2_cli(&wasmtime, &cli, root, &["check", &guest, "--json"]).unwrap();
+        let reference = run(Command::new(&compiler)
+            .arg("check")
+            .arg(&input)
+            .arg("--json"))
+        .unwrap();
+        let valid = matches!(
+            label,
+            "valid"
+                | "forwarded reap"
+                | "forwarded resume"
+                | "two tickets"
+                | "empty slice"
+                | "projection match"
+                | "ordinary sinks"
+                | "sequential tickets"
+                | "batch"
+                | "stateful"
+                | "unused operation result"
+        );
+        assert_eq!(reference.status.success(), valid, "{label}");
+        assert_eq!(ours.status.code(), reference.status.code(), "{label}");
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&reference.stdout),
+            "{label}"
+        );
+        if valid {
+            let ours = stage2_cli(&wasmtime, &cli, root, &["run", &guest]).unwrap();
+            let reference = run(Command::new(&compiler).arg("run").arg(&input)).unwrap();
+            assert!(
+                ours.status.success() && reference.status.success(),
+                "{label}"
+            );
+            assert_eq!(ours.stdout, reference.stdout, "{label}");
+        }
+        if matches!(label, "valid" | "batch" | "stateful") {
+            compare_fission_image(&wasmtime, &cli, &compiler, root, &input, &guest, label);
+        }
+    }
+}
+
+fn compare_fission_image(
+    wasmtime: &Path,
+    cli: &Path,
+    compiler: &Path,
+    root: &Path,
+    input: &Path,
+    guest: &str,
+    label: &str,
+) {
+    let output = format!("{GUEST_ROOT}/{label}");
+    let built = stage2_cli(
+        wasmtime,
+        cli,
+        root,
+        &["build", guest, "-o", &output, "--target", TRIPLE],
+    )
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&built.stderr).starts_with(NO_LINKER),
+        "{built:?}"
+    );
+    let exe = root.join(label);
+    checked(
+        Command::new(LINKER)
+            .arg(exe.with_extension(OBJECT_EXTENSION))
+            .arg("-o")
+            .arg(&exe)
+            .arg(LINK_MATH),
+    )
+    .unwrap();
+    let reference = root.join(format!("reference-{label}"));
+    checked(
+        Command::new(compiler)
+            .arg("build")
+            .arg(input)
+            .arg("-o")
+            .arg(&reference),
+    )
+    .unwrap();
+    let expected = outcome(&reference).unwrap();
+    assert_eq!(expected.0, Some(42));
+    assert_eq!(outcome(&exe).unwrap(), expected);
+}
+
 #[test]
 fn rust_free_run_matches_reference() {
     let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {

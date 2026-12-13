@@ -1,0 +1,2180 @@
+// Ticket-indexed custody before collection erases Part I grade terms.
+// Elaborate lexical suspension cuts into ordinary typed control flow. Both
+// exits then go through the same linear checker as handwritten code.
+use @vesper/ast::{
+    Ast, ArgNode, ClauseNode, EffectsNode, ExprNode, FnNode, ListRef, ParamNode, PatNode, StmtNode,
+    TypeNode, PAT_CONSTRUCTOR, BOUNDED_EFFECT_GRADE_NAME, EX_NAME, EX_CALL, EX_FIELD, EX_BLOCK,
+    EX_TUPLE, EX_IF, EX_UNARY, EX_BINARY, TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, expr_at,
+    list_at, list_len, none, pat_at, type_name
+};
+use @vesper/check-collect::{name_is, name_text};
+use @vesper/ast::{EX_LITERAL, LIT_INT, LIT_BOOL, Lit, lit_at, type_at};
+use @vesper/check-data::names::{HANDLER_SELECTION, PULSE_WORKER, PULSE_POST, PULSE_RESUME};
+use @vesper/ast::{ItemNode};
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{n32, u32_at};
+use @vesper-std/arena::{idx_from_raw};
+use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_message, reject_gate};
+use self::pact_ast::{clone_expr, cloner_new};
+use @vesper/ast::lower::{push_decimal};
+use self::resource_grades::{ESCROW_MEM, IO_REAP, ceiling, quarantine_rows, symbol};
+
+const REAPER: Str = "$reap$";
+const RESUME: Str = "resume";
+const REAP: Str = "reap";
+const SELF_NAME: Str = "self";
+const QUALIFY: Str = "::";
+const FAIL_EFFECT: Str = "Fail";
+const RAISE_OP: Str = "raise";
+const PAYLOAD_FIELD: Str = "0";
+const INTERVAL: Str = "..";
+const SLICE: Str = "Slice";
+const RESULT_OK: Str = "Result::Ok";
+const RESULT_ERR: Str = "Result::Err";
+const EX_STRUCT: u8 = 4;
+const EX_INDEX: u8 = 8;
+const EX_TRY: u8 = 9;
+const EX_ASSIGN: u8 = 12;
+const EX_MATCH: u8 = 14;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
+const EX_LOOP: u8 = 17;
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
+const EX_BREAK: u8 = 20;
+const EX_RETURN: u8 = 21;
+const MODE_LINEAR: u8 = 2;
+const BIND: u8 = 2;
+const WILDCARD: u8 = 1;
+const LET: u8 = 1;
+const STMT_EXPR: u8 = 2;
+const PAIR: u64 = 2;
+const FRESH_STRIDE: u32 = 2;
+const FUNCTION_ITEM: u8 = 2;
+const CELL_NAME: Str = "$pulse_cell";
+const CAPTURE_NAME: Str = "$pulse_capture";
+const RESUME_STATE: Str = "$resume_state";
+const WORD_TYPE: Str = "u64";
+const HALF_BYTES: u64 = 2;
+const WORD_BYTES: u64 = 4;
+const DOUBLE_BYTES: u64 = 8;
+const WIDE_BYTES: u64 = 16;
+
+copy struct Ticket {
+    name: u32,
+    owner: u32,
+    call: u32,
+    bytes: u64,
+    active: bool,
+    moved: u32
+}
+
+struct Proof {
+    ast: Ast,
+    live: ChunkSeq[Ticket],
+    invalid: Option[GateDiagnostic],
+    more: ChunkSeq[GateDiagnostic],
+    projection: u32,
+    check_only: bool,
+    worker: Option[FnNode],
+    resumed: bool,
+    next: u32
+}
+
+fn finding(inout p: Proof, at: ExprNode, why: GateReason) {
+    if let Option::None = p.invalid {
+        fail(inout p, at, why);
+    } else {
+        p.more.push(GateDiagnostic {
+            reason: why,
+            start: widen_u64(at.start),
+            end: widen_u64(at.end)
+        });
+    }
+}
+
+fn fail(inout p: Proof, at: ExprNode, why: GateReason) {
+    if let Option::None = p.invalid {
+        reject_gate(inout p.invalid, why, widen_u64(at.start), widen_u64(at.end));
+    }
+}
+
+fn function(in a: Ast, name: u32) -> Option[FnNode] {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.name == name {
+                return Option::Some(f);
+            }
+        }
+    }
+    Option::None
+}
+
+fn reaper(in a: Ast, owner: u32) -> u32 {
+    if owner == none() {
+        return none();
+    }
+    let mut s = String::new();
+    s.push_str(in REAPER);
+    s.push_str(in name_text(in a, owner).as_str());
+    symbol(in a, in s.as_str())
+}
+
+fn linear_struct(in a: Ast, owner: u32) -> bool {
+    for i in 0..a.adts.len() {
+        if let Option::Some(t) = a.adts.at(i) {
+            if t.name == owner {
+                return t.mode == MODE_LINEAR && !t.is_enum;
+            }
+        }
+    }
+    false
+}
+
+fn param(in a: Ast, ps: u32, i: u64) -> ParamNode {
+    a.params.get_or(
+        idx_from_raw[ParamNode](list_at(in a, ps, i)),
+        ParamNode {
+            name: none(),
+            pass: TyPass::In,
+            projections: 0,
+            projection_passes: 0,
+            ty: none(),
+            start: 0,
+            end: 0
+        }
+    )
+}
+
+fn arg(in a: Ast, args: u32, i: u64) -> ArgNode {
+    a.args.get_or(
+        idx_from_raw[ArgNode](list_at(in a, args, i)),
+        ArgNode { pass: TyPass::In, explicit: false, expr: none(), projections: 0 }
+    )
+}
+
+fn statement(in a: Ast, block: ExprNode, i: u64) -> StmtNode {
+    a.stmts.get_or(
+        idx_from_raw[StmtNode](list_at(in a, block.a, i)),
+        StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn linear_effect(in a: Ast, name: u32) -> bool {
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(e) = a.effect_decls.at(i) {
+            if e.name == name {
+                return e.linear;
+            }
+        }
+    }
+    false
+}
+
+fn declaration(in a: Ast, f: FnNode, inout p: Proof) {
+    for i in 0..a.adts.len() {
+        if let Option::Some(t) = a.adts.at(i) {
+            if f.name != reaper(in a, t.name) {
+                continue;
+            }
+            let mut at = expr_at(in a, f.body);
+            at.start = f.start;
+            at.end = f.end;
+            let receiver = param(in a, f.params, 0);
+            if !linear_struct(in a, t.name)
+                || receiver.pass != TyPass::Sink
+                || !name_is(in a, receiver.name, in SELF_NAME)
+            {
+                fail(inout p, at, GateReason::InvalidReap);
+            }
+            for j in 1..list_len(in a, f.params) {
+                let q = param(in a, f.params, j);
+                if q.pass == TyPass::Escrow && ceiling(in a, f.effects, in IO_REAP) == 0 {
+                    fail(inout p, at, GateReason::MissingIoReap);
+                }
+                if q.pass == TyPass::Out
+                    || q.pass == TyPass::Sink
+                    || list_len(in a, q.projections) != 0
+                {
+                    fail(inout p, at, GateReason::InvalidReap);
+                }
+            }
+            if let Option::Some(row) = a.effects.at(widen_u64(f.effects)) {
+                if row.tail != none() {
+                    fail(inout p, at, GateReason::AbortableReap);
+                }
+                for j in 0..list_len(in a, row.instances) {
+                    if let Option::Some(e) = a.effect_nodes
+                        .at(widen_u64(list_at(in a, row.instances, j)))
+                    {
+                        if !name_is(in a, e.name, in ESCROW_MEM)
+                            && !name_is(in a, e.name, in IO_REAP)
+                            && !linear_effect(in a, e.name)
+                        {
+                            fail(inout p, at, GateReason::AbortableReap);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extent(in a: Ast, ty: u32) -> u64 {
+    let n = type_name(in a, ty);
+    if name_is(in a, n, in "u8") || name_is(in a, n, in "i8") || name_is(in a, n, in "bool") {
+        return 1;
+    }
+    if name_is(in a, n, in "u16") || name_is(in a, n, in "i16") {
+        return HALF_BYTES;
+    }
+    if name_is(in a, n, in "u32") || name_is(in a, n, in "i32") || name_is(in a, n, in "f32") {
+        return WORD_BYTES;
+    }
+    if name_is(in a, n, in "u64") || name_is(in a, n, in "i64") || name_is(in a, n, in "f64") {
+        return DOUBLE_BYTES;
+    }
+    if name_is(in a, n, in "u128") || name_is(in a, n, in "i128") {
+        return WIDE_BYTES;
+    }
+    record_bytes(in a, n)
+}
+
+fn root(in a: Ast, id: u32) -> u32 {
+    let x = expr_at(in a, id);
+    if x.kind == EX_FIELD || x.kind == EX_INDEX {
+        return root(in a, x.a);
+    }
+    if x.kind == EX_NAME { x.a } else { none() }
+}
+
+fn number(in a: Ast, id: u32) -> Option[u64] {
+    let x = expr_at(in a, id);
+    if x.kind == EX_LITERAL {
+        let n = lit_at(in a, x.a);
+        if n.kind == LIT_INT && !n.neg && n.hi == 0 {
+            return Option::Some(n.bits);
+        }
+    }
+    Option::None
+}
+
+copy struct Interval {
+    lo: u64,
+    hi: u64
+}
+
+fn interval(in a: Ast, x: ExprNode) -> Option[Interval] {
+    if x.kind != EX_INDEX {
+        return Option::None;
+    }
+    let range = expr_at(in a, x.b);
+    if range.kind != EX_BINARY || !name_is(in a, range.a, in INTERVAL) {
+        return Option::None;
+    }
+    let lo = number(in a, range.b)?;
+    let hi = number(in a, range.c)?;
+    if hi > lo {
+        Option::Some(Interval { lo, hi })
+    } else {
+        Option::None
+    }
+}
+
+fn loan_bytes(in a: Ast, x: ExprNode, ty: u32) -> u64 {
+    if x.kind != EX_INDEX {
+        return extent(in a, ty);
+    }
+    if name_is(in a, type_name(in a, ty), in SLICE) {
+        if let Option::Some(r) = interval(in a, x) {
+            let element = list_at(in a, type_at(in a, ty).b, 0);
+            let width = extent(in a, element);
+            let count = wrapping_sub(r.hi, r.lo);
+            // Primitive elements have a bounded, small width. Check the
+            // product without introducing a potentially failing division.
+            let mut size: u64 = 0;
+            for _ in 0..width {
+                let next = wrapping_add(size, count);
+                if next < size {
+                    return 0;
+                }
+                size = next;
+            }
+            return size;
+        }
+    }
+    0
+}
+
+fn append_place(in a: Ast, id: u32, inout text: String) {
+    let x = expr_at(in a, id);
+    if x.kind == EX_FIELD {
+        append_place(in a, x.a, inout text);
+        text.push_str(in ".");
+        text.push_str(in name_text(in a, x.b).as_str());
+    } else {
+        text.push_str(in name_text(in a, x.a).as_str());
+    }
+}
+
+pub fn fission_message(in a: Ast, reason: GateReason) -> String {
+    let mut text = String::new();
+    match reason {
+        GateReason::NoReaper(effect, name, _) => {
+            text.push_str(in "cannot form the reaper slice for '");
+            text.push_str(in name_text(in a, effect).as_str());
+            text.push_str(in "': '");
+            text.push_str(in name_text(in a, name).as_str());
+            text.push_str(in "' has no applicable reap clause");
+        },
+        GateReason::FrozenEscrow(id, ticket) => {
+            text.push_str(in "'");
+            append_place(in a, id, inout text);
+            text.push_str(in "' is frozen by escrow ticket '");
+            text.push_str(in name_text(in a, ticket).as_str());
+            text.push_str(in "'");
+        },
+        GateReason::QuarantinePeak(mem, used, declared) => {
+            if mem {
+                text.push_str(in ESCROW_MEM);
+            } else {
+                text.push_str(in IO_REAP);
+            }
+            text.push_str(in " requires ");
+            push_decimal(inout text, used);
+            text.push_str(in ", exceeding the declared bound ");
+            push_decimal(inout text, declared);
+        },
+        GateReason::MovedChoice(k, _, _) => {
+            text.push_str(in "use of moved place '");
+            text.push_str(in name_text(in a, k).as_str());
+            text.push_str(in "'");
+        },
+        GateReason::ShadowChoice(k, _) => {
+            text.push_str(in "shadowing would discard linear value '");
+            text.push_str(in name_text(in a, k).as_str());
+            text.push_str(in "'");
+        },
+        GateReason::UnknownProjection(k, field) => {
+            text.push_str(in "unknown field in '");
+            text.push_str(in name_text(in a, k).as_str());
+            text.push_str(in ".");
+            text.push_str(in name_text(in a, field).as_str());
+            text.push_str(in "'");
+        },
+        GateReason::PartialChoice(k, _, _, _) => {
+            text.push_str(in "linear value '");
+            text.push_str(in name_text(in a, k).as_str());
+            text.push_str(in "' is consumed on only some control-flow paths");
+        },
+        GateReason::DroppedChoice(k, _) => {
+            text.push_str(in "linear value '");
+            text.push_str(in name_text(in a, k).as_str());
+            text.push_str(
+                in "' must be consumed exactly once; destructure it or pass it to a sink parameter"
+            );
+        },
+        _ => text.push_str(in gate_message(reason)),
+    }
+    text
+}
+
+fn same(in a: Ast, left: u32, right: u32) -> bool {
+    let x = expr_at(in a, left);
+    let y = expr_at(in a, right);
+    if let Option::Some(l) = interval(in a, x) {
+        if let Option::Some(r) = interval(in a, y) {
+            return l.lo == r.lo && l.hi == r.hi && same(in a, x.a, y.a);
+        }
+    }
+    x.kind == y.kind
+        && ((x.kind == EX_NAME && x.a == y.a)
+            || (x.kind == EX_FIELD && x.b == y.b && same(in a, x.a, y.a)))
+}
+
+fn prefix(in a: Ast, left: u32, right: u32) -> bool {
+    let y = expr_at(in a, right);
+    let x = expr_at(in a, left);
+    if let Option::Some(l) = interval(in a, x) {
+        if let Option::Some(r) = interval(in a, y) {
+            return l.lo < r.hi && r.lo < l.hi && same(in a, x.a, y.a);
+        }
+    }
+    same(in a, left, right)
+        || ((y.kind == EX_FIELD || y.kind == EX_INDEX) && prefix(in a, left, y.a))
+}
+
+fn frozen(in a: Ast, in p: Proof, id: u32) -> u32 {
+    for i in 0..p.live.len() {
+        if let Option::Some(t) = p.live.try_get(i) {
+            if !t.active {
+                continue;
+            }
+            let node = expr_at(in a, t.call);
+            if node.kind != EX_CALL {
+                continue;
+            }
+            for j in 0..list_len(in a, node.c) {
+                let b = arg(in a, node.c, j);
+                if b.pass == TyPass::Escrow
+                    && (prefix(in a, b.expr, id) || prefix(in a, id, b.expr))
+                {
+                    return t.name;
+                }
+            }
+        }
+    }
+    none()
+}
+
+fn escrow_index(in a: Ast, call: u32, index: u64) -> u64 {
+    let x = expr_at(in a, call);
+    let mut n: u64 = 0;
+    if x.kind == EX_CALL {
+        for i in 0..list_len(in a, x.c) {
+            let b = arg(in a, x.c, i);
+            if b.pass == TyPass::Escrow {
+                if n == index {
+                    return i;
+                }
+                n = wrapping_add(n, 1);
+            }
+        }
+    }
+    list_len(in a, x.c)
+}
+
+fn escrow_at(in a: Ast, call: u32, index: u64) -> u32 {
+    let x = expr_at(in a, call);
+    if x.kind != EX_CALL {
+        return none();
+    }
+    let i = escrow_index(in a, call, index);
+    if i < list_len(in a, x.c) {
+        arg(in a, x.c, i).expr
+    } else {
+        none()
+    }
+}
+
+// Compare the submission's declared loan type, including the element of
+// a slice. Equal byte counts alone cannot establish type equality.
+fn same_loan_type(in a: Ast, left: u32, right: u32) -> bool {
+    let l = type_at(in a, left);
+    let r = type_at(in a, right);
+    if l.kind != TYPE_NAMED
+        || r.kind != TYPE_NAMED
+        || l.a != r.a
+        || list_len(in a, l.b) != list_len(in a, r.b)
+    {
+        return false;
+    }
+    for i in 0..list_len(in a, l.b) {
+        if !same_loan_type(in a, list_at(in a, l.b, i), list_at(in a, r.b, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn loan_matches(in a: Ast, call: u32, index: u64, ty: u32) -> bool {
+    let x = expr_at(in a, call);
+    if x.kind == EX_CALL {
+        let callee = expr_at(in a, x.a);
+        if let Option::Some(f) = function(in a, callee.a) {
+            let i = escrow_index(in a, call, index);
+            if i < list_len(in a, f.params) {
+                return same_loan_type(in a, param(in a, f.params, i).ty, ty);
+            }
+        }
+    }
+    false
+}
+
+fn add_grade(inout p: Proof, at: ExprNode, left: u64, right: u64) -> u64 {
+    let sum = wrapping_add(left, right);
+    if sum < left {
+        fail(inout p, at, GateReason::GradeExceeded);
+    }
+    sum
+}
+
+// Only obligations simultaneously live at this cut add. Checking each
+// peak independently implements join (max) at control-flow merges.
+fn charge(in a: Ast, inout p: Proof, at: ExprNode, f: FnNode, floor: u64, bytes: u64, io: u64) {
+    let mut mem = bytes;
+    let mut ops = io;
+    for i in floor..p.live.len() {
+        if let Option::Some(t) = p.live.try_get(i) {
+            if t.active {
+                mem = add_grade(inout p, at, mem, t.bytes);
+                if let Option::Some(r) = function(in a, reaper(in a, t.owner)) {
+                    mem = add_grade(inout p, at, mem, ceiling(in a, r.effects, in ESCROW_MEM));
+                    ops = add_grade(inout p, at, ops, ceiling(in a, r.effects, in IO_REAP));
+                }
+            }
+        }
+    }
+    let memory = ceiling(in a, f.effects, in ESCROW_MEM);
+    let operations = ceiling(in a, f.effects, in IO_REAP);
+    if mem > memory {
+        fail(inout p, at, GateReason::QuarantinePeak(true, mem, memory));
+    } else if ops > operations {
+        fail(inout p, at, GateReason::QuarantinePeak(false, ops, operations));
+    }
+}
+
+fn bind_ticket(in a: Ast, inout p: Proof, id: u32, binding: u32, owner: u32, bytes: u64) {
+    if binding == none() || !linear_struct(in a, owner) {
+        if bytes != 0 {
+            fail(inout p, expr_at(in a, id), GateReason::EscrowCustody);
+        }
+        return;
+    }
+    for i in 0..p.live.len() {
+        if let Option::Some(t) = p.live.try_get(i) {
+            if t.active && t.name == binding {
+                fail(inout p, expr_at(in a, id), GateReason::EscrowCustody);
+            }
+        }
+    }
+    p.live.push(Ticket { name: binding, owner, call: id, bytes, active: true, moved: none() });
+}
+
+fn parameter_pass(in a: Ast, f: FnNode, name: u32) -> u8 {
+    for i in 0..list_len(in a, f.params) {
+        let q = param(in a, f.params, i);
+        if q.name == name {
+            return q.pass;
+        }
+    }
+    TyPass::Sink
+}
+
+fn call(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
+    let x = expr_at(in a, id);
+    let callee = expr_at(in a, x.a);
+    let name = if callee.kind == EX_NAME {
+        callee.a
+    } else {
+        none()
+    };
+    let mut params = 0;
+    let mut owner = none();
+    if let Option::Some(g) = function(in a, name) {
+        params = g.params;
+        owner = type_name(in a, g.result);
+        let mem = ceiling(in a, g.effects, in ESCROW_MEM);
+        let io = ceiling(in a, g.effects, in IO_REAP);
+        if mem != 0 || io != 0 {
+            charge(in a, inout p, x, f, 0, mem, io);
+        }
+    } else {
+        walk(in a, inout p, f, x.a, none());
+    }
+    let mut claim = p.live.len();
+    let mut claim_expr = none();
+    let mut bytes: u64 = 0;
+    let mut count: u64 = 0;
+    let mut forwarded = false;
+    for i in 0..list_len(in a, x.c) {
+        let b = arg(in a, x.c, i);
+        let value = expr_at(in a, b.expr);
+        let mut expected = TyPass::In;
+        let mut ty = none();
+        if i < list_len(in a, params) {
+            let q = param(in a, params, i);
+            expected = q.pass;
+            ty = q.ty;
+        }
+        if expected == TyPass::Escrow && !b.explicit {
+            fail(inout p, value, GateReason::EscrowMarker);
+        } else if (expected == TyPass::Escrow) != (b.pass == TyPass::Escrow) {
+            fail(inout p, x, GateReason::EscrowCustody);
+        }
+        if b.pass == TyPass::Escrow {
+            let base = root(in a, b.expr);
+            let pass = parameter_pass(in a, f, base);
+            if pass == TyPass::Escrow {
+                forwarded = true;
+                continue;
+            }
+            if base == none()
+                || (pass != TyPass::Sink && pass != TyPass::Out)
+                || loan_bytes(in a, value, ty) == 0
+            {
+                fail(inout p, value, GateReason::EscrowCustody);
+            }
+            for j in 0..i {
+                let prev = arg(in a, x.c, j);
+                if prev.pass == TyPass::Escrow
+                    && (prefix(in a, prev.expr, b.expr) || prefix(in a, b.expr, prev.expr))
+                {
+                    fail(inout p, value, GateReason::EscrowCustody);
+                }
+            }
+            bytes = add_grade(inout p, x, bytes, loan_bytes(in a, value, ty));
+            count = wrapping_add(count, 1);
+        } else {
+            if b.pass == TyPass::Sink && value.kind == EX_NAME {
+                for j in 0..p.live.len() {
+                    if let Option::Some(t) = p.live.try_get(j) {
+                        if t.active && t.name == value.a {
+                            // A synchronous linear value can be consumed
+                            // alongside an arbitrary number of other sinks.
+                            // Only the ticket with a loan identifies a claim.
+                            if t.bytes == 0 {
+                                let mut consumed = t;
+                                consumed.active = false;
+                                let _ = p.live.try_set(j, consumed);
+                                continue;
+                            }
+                            if t.moved != none() {
+                                for k in 0..a.stmts.len() {
+                                    if let Option::Some(s) = a.stmts.at(k) {
+                                        if s.kind == LET && s.value == t.call {
+                                            finding(
+                                                inout p,
+                                                value,
+                                                GateReason::MovedChoice(t.name, s.pat, t.moved)
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if claim != p.live.len() {
+                                fail(inout p, x, GateReason::InvalidClaim);
+                            }
+                            claim = j;
+                            claim_expr = b.expr;
+                        }
+                    }
+                }
+            }
+            if value.kind != EX_NAME || (b.pass != TyPass::In && b.pass != TyPass::Sink) {
+                walk(in a, inout p, f, b.expr, none());
+            } else if parameter_pass(in a, f, value.a) == TyPass::Escrow {
+                fail(inout p, value, GateReason::FrozenParameter);
+            } else {
+                let ticket = frozen(in a, in p, b.expr);
+                if ticket != none() {
+                    fail(inout p, value, GateReason::FrozenEscrow(b.expr, ticket));
+                }
+            }
+        }
+    }
+    if let Option::Some(t) = p.live.try_get(claim) {
+        let mut matched = t.bytes == bytes && escrow_at(in a, t.call, count) == none();
+        for i in 0..count {
+            if !same(in a, escrow_at(in a, id, i), escrow_at(in a, t.call, i)) {
+                matched = false;
+            }
+        }
+        if count == 0 {
+            fail(inout p, expr_at(in a, claim_expr), GateReason::TicketConsumed);
+        } else if !matched {
+            fail(inout p, x, GateReason::InvalidClaim);
+            finding(inout p, expr_at(in a, claim_expr), GateReason::TicketConsumed);
+        }
+        let mut consumed = t;
+        consumed.active = false;
+        let _ = p.live.try_set(claim, consumed);
+    } else {
+        if count != 0 && binding == none() {
+            finding(inout p, x, GateReason::UnboundLoan);
+        }
+        for i in 0..count {
+            if forwarded || frozen(in a, in p, escrow_at(in a, id, i)) != none() {
+                fail(inout p, x, GateReason::EscrowCustody);
+            }
+        }
+        bind_ticket(in a, inout p, id, binding, owner, bytes);
+    }
+}
+
+fn words(inout p: Proof, in values: ChunkSeq[u32]) -> u32 {
+    if values.len() == 0 {
+        return 0;
+    }
+    let first = n32(p.ast.pool.len());
+    for i in 0..values.len() {
+        p.ast.pool.push(u32_at(in values, i));
+    }
+    p.ast.lists.alloc(ListRef { first, len: n32(values.len()) }).raw()
+}
+
+fn fresh(inout p: Proof, kind: u8, a: u32, b: u32, c: u32) -> u32 {
+    let start = p.next;
+    p.next = start +% FRESH_STRIDE;
+    p.ast
+        .exprs
+        .alloc(ExprNode { kind, start, end: start +% 1, a, b, c, d: none(), e: none() })
+        .raw()
+}
+
+fn argument(inout p: Proof, pass: u8, expr: u32) -> u32 {
+    p.ast.args.alloc(ArgNode { pass, expr, explicit: true, projections: 0 }).raw()
+}
+
+// A flat product of words has neither padding nor borrowed pointers.
+// Use the same extent for quarantine accounting and packet admission.
+fn record_bytes(in a: Ast, owner: u32) -> u64 {
+    for i in 0..a.adts.len() {
+        if let Option::Some(t) = a.adts.at(i) {
+            if t.name != owner || t.is_enum || list_len(in a, t.generics) != 0 {
+                continue;
+            }
+            if let Option::Some(v) = a.variants.at(widen_u64(list_at(in a, t.variants, 0))) {
+                let count = list_len(in a, v.fields);
+                for j in 0..count {
+                    match a.fields.at(widen_u64(list_at(in a, v.fields, j))) {
+                        Option::Some(field) => {
+                            if !name_is(in a, type_name(in a, field.ty), in WORD_TYPE) {
+                                return 0;
+                            }
+                        },
+                        Option::None => return 0,
+                    }
+                }
+                return wrapping_mul(count, DOUBLE_BYTES);
+            }
+        }
+    }
+    0
+}
+
+fn packet_fits(in a: Ast, owner: u32, r: FnNode) -> bool {
+    let ticket = record_bytes(in a, owner);
+    let mut payload: u64 = 0;
+    for i in 1..list_len(in a, r.params) {
+        let q = param(in a, r.params, i);
+        let n = type_name(in a, q.ty);
+        let width = if name_is(in a, n, in WORD_TYPE) {
+            DOUBLE_BYTES
+        } else {
+            record_bytes(in a, n)
+        };
+        if q.pass != TyPass::Escrow || width == 0 {
+            return false;
+        }
+        payload = wrapping_add(payload, width);
+    }
+    // bind_stage2 reserves a second payload-sized region for tickets.
+    ticket != 0 && ticket <= payload
+}
+
+// One outer handler owns the lease. Closed functions also keep
+// their source calling convention through the zero-cell adapter below.
+fn word_worker(in a: Ast, f: FnNode) -> bool {
+    if ceiling(in a, f.effects, in ESCROW_MEM) == 0
+        || !name_is(in a, type_name(in a, f.result), in WORD_TYPE)
+        || list_len(in a, f.generics) != 0
+    {
+        return false;
+    }
+    let block = expr_at(in a, f.body);
+    let h = expr_at(in a, block.b);
+    if block.kind != EX_BLOCK
+        || list_len(in a, block.a) != 0
+        || h.kind != EX_HANDLE
+        || list_len(in a, h.e) != PAIR
+        || !projects(in a, clause(in a, h.e, 1))
+    {
+        return false;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let q = param(in a, f.params, i);
+        let ty = type_name(in a, q.ty);
+        if q.pass != TyPass::In
+            || (!name_is(in a, ty, in WORD_TYPE)
+                && !name_is(in a, ty, in "bool")
+                && record_bytes(in a, ty) == 0)
+        {
+            return false;
+        }
+    }
+    let mut submitted = false;
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.start < f.start || x.end > f.end {
+            continue;
+        }
+        if (x.kind == EX_HANDLE && n32(i) != block.b) || x.kind == EX_TRY || x.kind == EX_CLOSURE {
+            return false;
+        }
+        if x.kind != EX_CALL || x.start < h.start {
+            continue;
+        }
+        let callee = expr_at(in a, x.a);
+        if callee.kind != EX_NAME || escrow_at(in a, n32(i), 0) == none() {
+            continue;
+        }
+        if let Option::Some(g) = function(in a, callee.a) {
+            let owner = type_name(in a, g.result);
+            if !linear_struct(in a, owner) {
+                continue;
+            }
+            if let Option::Some(r) = function(in a, reaper(in a, owner)) {
+                if !packet_fits(in a, owner, r) {
+                    return false;
+                }
+                submitted = true;
+            }
+        }
+    }
+    submitted
+}
+
+fn add_function(inout p: Proof, f: FnNode) {
+    let node = p.ast.fns.alloc(f).raw();
+    let item = p.ast.items.alloc(ItemNode { kind: FUNCTION_ITEM, node }).raw();
+    p.ast.m_items.push(item);
+}
+
+fn fresh_name(inout p: Proof, in prefix: Str, index: u64) -> u32 {
+    let mut s = String::new();
+    s.push_str(in prefix);
+    push_decimal(inout s, index);
+    p.ast.names.intern(in s.as_str()).id()
+}
+
+fn cell_param(inout p: Proof, f: FnNode) -> u32 {
+    let name = p.ast.names.intern(in CELL_NAME).id();
+    p.ast
+        .params
+        .alloc(ParamNode {
+            name,
+            pass: TyPass::In,
+            projections: 0,
+            projection_passes: 0,
+            ty: f.result,
+            start: f.start,
+            end: f.start +% 1
+        })
+        .raw()
+}
+
+fn helper_call(inout p: Proof, f: FnNode, in args: ChunkSeq[u32]) -> u32 {
+    add_function(inout p, f);
+    let callee = fresh(inout p, EX_NAME, f.name, none(), none());
+    let list = words(inout p, in args);
+    fresh(inout p, EX_CALL, callee, 0, list)
+}
+
+fn wrap_worker(in a: Ast, inout p: Proof, index: u32, f: FnNode) {
+    let mut name = String::new();
+    name.push_str(in PULSE_WORKER);
+    name.push_str(in name_text(in a, f.name).as_str());
+    let mut worker = f;
+    worker.name = p.ast.names.intern(in name.as_str()).id();
+    let mut ps = ChunkSeq::new[u32]();
+    let mut args = ChunkSeq::new[u32]();
+    p.next = f.start +% 1;
+    for i in 0..list_len(in a, f.params) {
+        ps.push(list_at(in a, f.params, i));
+        let q = param(in a, f.params, i);
+        let value = fresh(inout p, EX_NAME, q.name, none(), none());
+        args.push(argument(inout p, q.pass, value));
+    }
+    ps.push(cell_param(inout p, f));
+    worker.params = words(inout p, in ps);
+    let zero = p.ast.lits.alloc(Lit { kind: LIT_INT, bits: 0, hi: 0, neg: false }).raw();
+    let null = fresh(inout p, EX_LITERAL, zero, none(), none());
+    args.push(argument(inout p, TyPass::In, null));
+    let call = helper_call(inout p, worker, in args);
+    let mut adapter = f;
+    adapter.body = fresh(inout p, EX_BLOCK, 0, call, none());
+    p.ast.fns.set(idx_from_raw[FnNode](index), adapter);
+}
+
+fn resume_value(inout p: Proof, f: FnNode, value: u32) -> u32 {
+    let mut resume = f;
+    let serial = p.ast.fns.len();
+    resume.name = fresh_name(inout p, in PULSE_RESUME, serial);
+    let mut ps = ChunkSeq::new[u32]();
+    ps.push(cell_param(inout p, f));
+    resume.params = words(inout p, in ps);
+    let name = p.ast.names.intern(in CELL_NAME).id();
+    let result = fresh(inout p, EX_NAME, name, none(), none());
+    resume.body = fresh(inout p, EX_BLOCK, 0, result, none());
+    let mut args = ChunkSeq::new[u32]();
+    args.push(argument(inout p, TyPass::In, value));
+    helper_call(inout p, resume, in args)
+}
+
+// Outline each LIFO batch once. In scalar evaluation this function
+// performs the cleanups normally. In a Pulse image the same body is
+// callable later by the generated step, with all arguments in the cell.
+fn post_batch(in a: Ast, inout p: Proof, f: FnNode, in jobs: ChunkSeq[u32]) -> u32 {
+    let mut post = f;
+    let serial = p.ast.fns.len();
+    post.name = fresh_name(inout p, in PULSE_POST, serial);
+    let mut ps = ChunkSeq::new[u32]();
+    let mut args = ChunkSeq::new[u32]();
+    let mut body = ChunkSeq::new[u32]();
+    ps.push(cell_param(inout p, f));
+    let cell = p.ast.names.intern(in CELL_NAME).id();
+    let ptr = fresh(inout p, EX_NAME, cell, none(), none());
+    args.push(argument(inout p, TyPass::In, ptr));
+    for i in 0..jobs.len() {
+        let call = expr_at(in p.ast, u32_at(in jobs, i));
+        let name = expr_at(in p.ast, call.a);
+        if let Option::Some(r) = function(in a, name.a) {
+            let mut inside = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, r.params) {
+                let mut q = param(in a, r.params, j);
+                let src = arg(in p.ast, call.c, j);
+                args.push(argument(inout p, src.pass, src.expr));
+                q.name = fresh_name(inout p, in CAPTURE_NAME, ps.len());
+                q.pass = src.pass;
+                ps.push(p.ast.params.alloc(q).raw());
+                let v = fresh(inout p, EX_NAME, q.name, none(), none());
+                inside.push(argument(inout p, q.pass, v));
+            }
+            let list = words(inout p, in inside);
+            let value = fresh(inout p, EX_CALL, call.a, 0, list);
+            body.push(
+                p.ast
+                    .stmts
+                    .alloc(StmtNode {
+                        kind: STMT_EXPR,
+                        pat: none(),
+                        ty: none(),
+                        value,
+                        mutable: false
+                    })
+                    .raw()
+            );
+        }
+    }
+    let zero = p.ast.lits.alloc(Lit { kind: LIT_INT, bits: 0, hi: 0, neg: false }).raw();
+    let result = fresh(inout p, EX_LITERAL, zero, none(), none());
+    post.params = words(inout p, in ps);
+    let stmts = words(inout p, in body);
+    post.body = fresh(inout p, EX_BLOCK, stmts, result, none());
+    let value = helper_call(inout p, post, in args);
+    p.ast
+        .stmts
+        .alloc(StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value, mutable: false })
+        .raw()
+}
+
+fn let_stmt(inout p: Proof, pat: u32, ty: u32, value: u32) -> u32 {
+    p.ast.stmts.alloc(StmtNode { kind: LET, pat, ty, value, mutable: false }).raw()
+}
+
+fn block(inout p: Proof, id: u32, in statements: ChunkSeq[u32], tail: u32) {
+    let x = expr_at(in p.ast, id);
+    let list = words(inout p, in statements);
+    p.ast.exprs.set(
+        idx_from_raw[ExprNode](id),
+        ExprNode {
+            kind: EX_BLOCK,
+            start: x.start,
+            end: x.end,
+            a: list,
+            b: tail,
+            c: none(),
+            d: none(),
+            e: none()
+        }
+    );
+}
+
+fn rollback(in a: Ast, inout p: Proof, x: ExprNode, t: Ticket) -> u32 {
+    // Keep synthetic ticket moves inside the function that owns them.
+    // The linear checker indexes bindings by enclosing source range.
+    p.next = expr_at(in a, t.call).start +% 1;
+    let callee = reaper(in a, t.owner);
+    let mut args = ChunkSeq::new[u32]();
+    let self_id = fresh(inout p, EX_NAME, t.name, none(), none());
+    args.push(argument(inout p, TyPass::Sink, self_id));
+    let mut loan: u64 = 0;
+    if let Option::Some(r) = function(in a, callee) {
+        for j in 1..list_len(in a, r.params) {
+            let q = param(in a, r.params, j);
+            let place = if q.pass == TyPass::Escrow {
+                let original = escrow_at(in a, t.call, loan);
+                if original == none() {
+                    fail(inout p, x, GateReason::InvalidClaim);
+                }
+                loan = wrapping_add(loan, 1);
+                let source = expr_at(in a, original);
+                fresh(inout p, source.kind, source.a, source.b, source.c)
+            } else {
+                fresh(inout p, EX_NAME, q.name, none(), none())
+            };
+            args.push(argument(
+                inout p,
+                if q.pass == TyPass::Escrow {
+                    TyPass::In
+                } else {
+                    q.pass
+                },
+                place
+            ));
+        }
+        if escrow_at(in a, t.call, loan) != none() {
+            fail(inout p, x, GateReason::InvalidClaim);
+        }
+    } else {
+        fail(inout p, x, GateReason::InvalidReap);
+    }
+    let name = fresh(inout p, EX_NAME, callee, none(), none());
+    let list = words(inout p, in args);
+    let value = fresh(inout p, EX_CALL, name, 0, list);
+    p.ast
+        .stmts
+        .alloc(StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value, mutable: false })
+        .raw()
+}
+
+copy struct Cut {
+    floor: u64,
+    index: u64,
+    suffix: u32,
+    body: ExprNode,
+    result: u32,
+    ret: ClauseNode,
+    stateful: bool,
+    suffix_state: u32,
+    pattern: u32,
+    k: u32
+}
+
+fn bind_result(in a: Ast, inout p: Proof, cut: Cut, value: u32) -> u32 {
+    let stmt = statement(in a, cut.body, cut.index);
+    let mut pat = stmt.pat;
+    if stmt.kind == STMT_EXPR {
+        let x = expr_at(in a, stmt.value);
+        pat = p.ast
+            .pats
+            .alloc(PatNode {
+                kind: WILDCARD,
+                start: x.start,
+                end: x.end,
+                a: none(),
+                b: none(),
+                c: none()
+            })
+            .raw();
+    }
+    let_stmt(inout p, pat, cut.result, value)
+}
+
+// Count eliminations per execution path, not per syntax tree. A clause
+// cannot transfer the continuation to a regular function or closure.
+fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
+    if id == none() {
+        return 0;
+    }
+    let x = expr_at(in a, id);
+    if x.kind == EX_MATCH {
+        let previous = p.projection;
+        let mut first = none();
+        let mut count: u64 = 0;
+        let mut i: u64 = 1;
+        while i < list_len(in a, x.b) {
+            p.projection = previous;
+            let arm = list_at(in a, x.b, i);
+            let uses = choices(in a, inout p, cut, arm);
+            if i == 1 {
+                count = uses;
+                first = p.projection;
+            } else if uses != count {
+                finding(
+                    inout p,
+                    x,
+                    GateReason::PartialChoice(cut.k, cut.pattern, first, p.projection)
+                );
+            }
+            i = wrapping_add(i, PAIR);
+        }
+        p.projection = first;
+        return count;
+    }
+    if x.kind == EX_IF {
+        let previous = p.projection;
+        let left = choices(in a, inout p, cut, x.b);
+        let first = p.projection;
+        p.projection = previous;
+        let right = choices(in a, inout p, cut, x.c);
+        let second = p.projection;
+        if left != right {
+            finding(inout p, x, GateReason::PartialChoice(cut.k, cut.pattern, first, second));
+        }
+        if first != none() {
+            p.projection = first;
+        }
+        return left;
+    }
+    if x.kind == EX_BLOCK {
+        let mut n: u64 = 0;
+        let mut shadow = false;
+        let mut escape = none();
+        for i in 0..list_len(in a, x.a) {
+            let s = statement(in a, x, i);
+            let rhs = expr_at(in a, s.value);
+            if shadow {
+                shadowed_call(in a, inout p, cut, rhs);
+                continue;
+            }
+            if s.kind == LET {
+                let pat = pat_at(in a, s.pat);
+                if pat.kind == BIND && pat.a == cut.k {
+                    if p.projection == none() {
+                        let mut at = rhs;
+                        at.start = pat.start;
+                        at.end = pat.end;
+                        finding(inout p, at, GateReason::ShadowChoice(cut.k, cut.pattern));
+                    }
+                    shadow = true;
+                    continue;
+                }
+                if pat.kind == BIND && rhs.kind == EX_NAME && rhs.a == cut.k {
+                    escape = s.pat;
+                    p.projection = s.value;
+                    finding(inout p, rhs, GateReason::FissionChoice);
+                    n = wrapping_add(n, 1);
+                    continue;
+                }
+            }
+            if escape != none() && rhs.kind == EX_CALL {
+                let field = expr_at(in a, rhs.a);
+                if field.kind == EX_FIELD && name_is(in a, field.b, in REAP) {
+                    finding(inout p, rhs, GateReason::ReapDiscard);
+                }
+            }
+            n = wrapping_add(n, choices(in a, inout p, cut, s.value));
+        }
+        if shadow {
+            shadowed_call(in a, inout p, cut, expr_at(in a, x.b));
+            if p.projection == none() {
+                finding(inout p, x, GateReason::DroppedChoice(cut.k, cut.pattern));
+            }
+            return n;
+        }
+        if escape != none() {
+            finding(inout p, x, GateReason::DroppedChoice(pat_at(in a, escape).a, escape));
+        }
+        return wrapping_add(n, choices(in a, inout p, cut, x.b));
+    }
+    if x.kind == EX_NAME && x.a == cut.k {
+        fail(inout p, x, GateReason::FissionChoice);
+    }
+    if x.kind != EX_CALL {
+        return 0;
+    }
+    let field = expr_at(in a, x.a);
+    if field.kind == EX_NAME && field.a == cut.k {
+        fail(inout p, field, GateReason::FissionChoice);
+    }
+    let base = expr_at(in a, field.a);
+    if field.kind != EX_FIELD || base.kind != EX_NAME || base.a != cut.k {
+        return 0;
+    }
+    let previous = p.projection;
+    if previous != none() {
+        finding(inout p, base, GateReason::MovedChoice(cut.k, cut.pattern, previous));
+    } else {
+        p.projection = field.a;
+    }
+    let mut statements = ChunkSeq::new[u32]();
+    let arity = if cut.stateful { PAIR } else { 1 };
+    if name_is(in a, field.b, in REAP) && list_len(in a, x.c) == 0 {
+        let mut jobs = ChunkSeq::new[u32]();
+        let mut i = p.live.len();
+        while i > cut.floor {
+            i = wrapping_sub(i, 1);
+            if let Option::Some(t) = p.live.try_get(i) {
+                if t.active {
+                    let stmt = rollback(in a, inout p, x, t);
+                    if let Option::Some(worker) = p.worker {
+                        if t.bytes != 0 {
+                            if let Option::Some(job) = p.ast.stmts.at(widen_u64(stmt)) {
+                                jobs.push(job.value);
+                            }
+                            continue;
+                        }
+                    }
+                    statements.push(stmt);
+                }
+            }
+        }
+        if let Option::Some(worker) = p.worker {
+            if jobs.len() != 0 {
+                statements.push(post_batch(in a, inout p, worker, in jobs));
+            }
+        }
+        block(inout p, id, in statements, none());
+    } else if cut.result != none()
+        && name_is(in a, field.b, in RESUME)
+        && list_len(in a, x.c) == arity
+    {
+        p.resumed = true;
+        let value = arg(in a, x.c, 0);
+        if value.pass != TyPass::In {
+            fail(inout p, x, GateReason::FissionChoice);
+        }
+        let mut resumed = value.expr;
+        if let Option::Some(worker) = p.worker {
+            if name_is(in a, type_name(in a, cut.result), in WORD_TYPE) {
+                resumed = resume_value(inout p, worker, resumed);
+            }
+        }
+        statements.push(bind_result(in a, inout p, cut, resumed));
+        if cut.suffix != none() {
+            if cut.suffix_state != none() {
+                let replacement = arg(in a, x.c, 1);
+                statements.push(let_stmt(inout p, cut.suffix_state, none(), replacement.expr));
+            }
+            block(inout p, id, in statements, cut.suffix);
+            return 1;
+        }
+        let mut state = none();
+        if cut.stateful {
+            // Evaluate the replacement state before the suspended suffix,
+            // keeping the handler's state parameter out of the resumed body.
+            let argument = arg(in a, x.c, 1);
+            let name = fresh_name(inout p, in RESUME_STATE, widen_u64(id));
+            let mut binder = pat_at(in a, cut.pattern);
+            binder.a = name;
+            binder.start = x.start;
+            binder.end = x.start +% 1;
+            let temp = p.ast.pats.alloc(binder).raw();
+            statements.push(let_stmt(inout p, temp, none(), argument.expr));
+            p.next = x.start +% 1;
+            state = fresh(inout p, EX_NAME, name, none(), none());
+        }
+        for j in wrapping_add(cut.index, 1)..list_len(in a, cut.body.a) {
+            statements.push(list_at(in a, cut.body.a, j));
+        }
+        let result = if cut.body.b == none() {
+            fresh(inout p, EX_TUPLE, 0, none(), none())
+        } else {
+            cut.body.b
+        };
+        let returned = if cut.stateful {
+            let mut pair = ChunkSeq::new[u32]();
+            pair.push(result);
+            pair.push(state);
+            let fields = words(inout p, in pair);
+            fresh(inout p, EX_TUPLE, fields, none(), none())
+        } else {
+            result
+        };
+        statements.push(let_stmt(inout p, list_at(in a, cut.ret.pats, 0), none(), returned));
+        block(inout p, id, in statements, cut.ret.body);
+    } else {
+        fail(inout p, x, GateReason::FissionChoice);
+    }
+    1
+}
+
+fn shadowed_call(in a: Ast, inout p: Proof, cut: Cut, x: ExprNode) {
+    if x.kind == EX_CALL {
+        let field = expr_at(in a, x.a);
+        let base = expr_at(in a, field.a);
+        if field.kind == EX_FIELD && base.kind == EX_NAME && base.a == cut.k {
+            finding(inout p, field, GateReason::UnknownProjection(cut.k, field.b));
+            finding(inout p, x, GateReason::NotCallable);
+        }
+    }
+}
+
+fn visit_stmt(in a: Ast, inout p: Proof, f: FnNode, stmt: StmtNode) {
+    let pat = pat_at(in a, stmt.pat);
+    let name = if stmt.kind == LET && pat.kind == BIND {
+        pat.a
+    } else {
+        none()
+    };
+    if name != none() {
+        for i in 0..p.live.len() {
+            if let Option::Some(t) = p.live.try_get(i) {
+                if !t.active || t.bytes == 0 {
+                    continue;
+                }
+                let call = expr_at(in a, t.call);
+                for j in 0..list_len(in a, call.c) {
+                    let b = arg(in a, call.c, j);
+                    if b.pass == TyPass::Escrow && root(in a, b.expr) == name {
+                        let mut at = expr_at(in a, stmt.value);
+                        at.start = pat.start;
+                        at.end = pat.end;
+                        fail(inout p, at, GateReason::EscrowShadow);
+                    }
+                }
+            }
+        }
+    }
+    walk(in a, inout p, f, stmt.value, name);
+    if stmt.kind == LET && pat.kind == PAT_CONSTRUCTOR {
+        let value = expr_at(in a, stmt.value);
+        for i in 0..p.live.len() {
+            if let Option::Some(t) = p.live.try_get(i) {
+                if t.active && value.kind == EX_NAME && t.name == value.a {
+                    let mut moved = t;
+                    moved.active = t.bytes != 0;
+                    moved.moved = stmt.value;
+                    let _ = p.live.try_set(i, moved);
+                }
+            }
+        }
+    }
+}
+
+fn clause(in a: Ast, list: u32, i: u64) -> ClauseNode {
+    a.clauses.get_or(
+        idx_from_raw[ClauseNode](list_at(in a, list, i)),
+        ClauseNode { name: none(), pats: 0, body: none() }
+    )
+}
+
+fn operation(in a: Ast, effect: u32, op: u32, callee: u32) -> Option[FnNode] {
+    let instance = a.effect_nodes.at(widen_u64(effect))?;
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(e) = a.effect_decls.at(i) {
+            if e.name != instance.name || e.linear || list_len(in a, e.ops) != 1 {
+                continue;
+            }
+            let g = a.fns.at(widen_u64(list_at(in a, e.ops, 0)))?;
+            let method = name_text(in a, g.name);
+            let mut selected = String::new();
+            selected.push_str(in HANDLER_SELECTION);
+            selected.push_str(in "0::");
+            selected.push_str(in method.as_str());
+            if op != g.name && op != symbol(in a, in selected.as_str()) {
+                continue;
+            }
+            let mut path = name_text(in a, e.name);
+            path.push_str(in QUALIFY);
+            path.push_str(in method.as_str());
+            if callee == symbol(in a, in path.as_str()) {
+                return Option::Some(g);
+            }
+        }
+    }
+    Option::None
+}
+
+fn try_pattern(inout p: Proof, x: ExprNode, in constructor: Str, pat: u32) -> u32 {
+    let name = p.ast.names.intern(in constructor).id();
+    let field = p.ast.names.intern(in PAYLOAD_FIELD).id();
+    let mut fields = ChunkSeq::new[u32]();
+    fields.push(field);
+    fields.push(pat);
+    let list = words(inout p, in fields);
+    p.ast
+        .pats
+        .alloc(PatNode {
+            kind: PAT_CONSTRUCTOR,
+            start: x.start,
+            end: x.end,
+            a: name,
+            b: list,
+            c: 0
+        })
+        .raw()
+}
+
+fn catches_raise(in a: Ast, h: ExprNode, op: ClauseNode) -> bool {
+    if let Option::Some(e) = a.effect_nodes.at(widen_u64(h.a)) {
+        let mut selected = String::new();
+        selected.push_str(in HANDLER_SELECTION);
+        selected.push_str(in "0::");
+        selected.push_str(in RAISE_OP);
+        return name_is(in a, e.name, in FAIL_EFFECT)
+            && list_len(in a, op.pats) == PAIR
+            && (name_is(in a, op.name, in RAISE_OP)
+                || name_is(in a, op.name, in selected.as_str()));
+    }
+    false
+}
+
+// A handled Result question mark has a normal arm and a non-resumable
+// Fail::raise arm. Bind the payload by pattern, evaluating the operand once.
+fn try_match(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, stmt: StmtNode) -> u32 {
+    let x = expr_at(in a, stmt.value);
+    let mut success = ChunkSeq::new[u32]();
+    for j in wrapping_add(cut.index, 1)..list_len(in a, cut.body.a) {
+        success.push(list_at(in a, cut.body.a, j));
+    }
+    p.next = x.start +% 1;
+    let value = if cut.body.b == none() {
+        fresh(inout p, EX_TUPLE, 0, none(), none())
+    } else {
+        cut.body.b
+    };
+    success.push(let_stmt(inout p, list_at(in a, cut.ret.pats, 0), none(), value));
+    let stmts = words(inout p, in success);
+    let normal = fresh(inout p, EX_BLOCK, stmts, cut.ret.body, none());
+    let mut arms = ChunkSeq::new[u32]();
+    arms.push(try_pattern(inout p, x, in RESULT_OK, stmt.pat));
+    arms.push(normal);
+    arms.push(try_pattern(inout p, x, in RESULT_ERR, list_at(in a, op.pats, 0)));
+    arms.push(op.body);
+    let cases = words(inout p, in arms);
+    fresh(inout p, EX_MATCH, x.a, cases, none())
+}
+
+fn binder_before(in a: Ast, body: ExprNode, end: u64, name: u32) -> u32 {
+    let mut i = end;
+    while i != 0 {
+        i = wrapping_sub(i, 1);
+        let s = statement(in a, body, i);
+        let pat = pat_at(in a, s.pat);
+        if s.kind == LET && pat.kind == BIND && pat.a == name {
+            return s.pat;
+        }
+    }
+    none()
+}
+
+// Validate both exits, even if a particular handler always resumes. A
+// loan may not expose a still-quarantined outer binding on the abort exit.
+fn check_slice(in a: Ast, inout p: Proof, h: ExprNode, cut: Cut, at: ExprNode) {
+    let mut borrowed = ChunkSeq::new[u32]();
+    let mut mutable = ChunkSeq::new[bool]();
+    let mut escrowed = ChunkSeq::new[bool]();
+    for i in cut.floor..p.live.len() {
+        if let Option::Some(t) = p.live.try_get(i) {
+            if !t.active {
+                continue;
+            }
+            let mut valid = false;
+            if let Option::Some(r) = function(in a, reaper(in a, t.owner)) {
+                let mut loan: u64 = 0;
+                valid = true;
+                for j in 1..list_len(in a, r.params) {
+                    let q = param(in a, r.params, j);
+                    let name = if q.pass == TyPass::Escrow {
+                        let place = escrow_at(in a, t.call, loan);
+                        if !loan_matches(in a, t.call, loan, q.ty) {
+                            valid = false;
+                        }
+                        loan = wrapping_add(loan, 1);
+                        if place == none() {
+                            valid = false;
+                            continue;
+                        }
+                        let base = root(in a, place);
+                        if binder_before(in a, cut.body, cut.index, base) == none() {
+                            fail(inout p, at, GateReason::EscrowEscape);
+                        }
+                        // The submission already checked place disjointness.
+                        // Only loans against ordinary named captures remain.
+                        base
+                    } else {
+                        q.name
+                    };
+                    for k in 0..borrowed.len() {
+                        if u32_at(in borrowed, k) == name
+                            && !(q.pass == TyPass::Escrow && escrowed.try_get(k).unwrap_or(false))
+                            && (q.pass != TyPass::In || mutable.try_get(k).unwrap_or(false))
+                        {
+                            fail(inout p, at, GateReason::ReapOverlap);
+                        }
+                    }
+                    borrowed.push(name);
+                    mutable.push(q.pass != TyPass::In);
+                    escrowed.push(q.pass == TyPass::Escrow);
+                }
+                valid = valid && escrow_at(in a, t.call, loan) == none();
+            }
+            if !valid {
+                if let Option::Some(e) = a.effect_nodes.at(widen_u64(h.a)) {
+                    let pat = binder_before(in a, cut.body, cut.index, t.name);
+                    finding(inout p, at, GateReason::NoReaper(e.name, t.name, pat));
+                }
+            }
+        }
+    }
+}
+
+// A private, single-use chain of tail calls has exactly the same dynamic
+// continuation at every hop. Move a closed handler down to the owning
+// frame so its rollback still sees that frame's bindings. Never change
+// a public signature or specialize a function shared by two callers.
+fn sole_callee(in a: Ast, tail: u32, effect: u32) -> Option[u32] {
+    let x = expr_at(in a, tail);
+    if x.kind != EX_CALL {
+        return Option::None;
+    }
+    let callee = expr_at(in a, x.a);
+    if callee.kind != EX_NAME {
+        return Option::None;
+    }
+    for i in 0..a.m_public.len() {
+        if u32_at(in a.m_public, i) == callee.a {
+            return Option::None;
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let y = expr_at(in a, n32(i));
+        if y.kind == EX_NAME && y.a == callee.a && n32(i) != x.a {
+            return Option::None;
+        }
+    }
+    for i in 0..a.fns.len() {
+        let f = a.fns.at(i)?;
+        if f.name != callee.a || f.body == none() || list_len(in a, f.generics) != 0 {
+            continue;
+        }
+        let row = a.effects.at(widen_u64(f.effects))?;
+        if row.tail != none() {
+            return Option::None;
+        }
+        let mut forwards = false;
+        for j in 0..list_len(in a, row.instances) {
+            let e = a.effect_nodes.at(widen_u64(list_at(in a, row.instances, j)))?;
+            if e.name == effect && list_len(in a, e.args) == 0 {
+                forwards = true;
+            } else if !name_is(in a, e.name, in ESCROW_MEM) && !name_is(in a, e.name, in IO_REAP) {
+                return Option::None;
+            }
+        }
+        if forwards {
+            return Option::Some(n32(i));
+        }
+    }
+    Option::None
+}
+
+fn forwarding(in a: Ast, inout p: Proof, h: ExprNode, id: u32) -> bool {
+    let outer = expr_at(in a, h.d);
+    if h.b != none()
+        || outer.kind != EX_BLOCK
+        || list_len(in a, outer.a) != 0
+        || list_len(in a, h.e) != PAIR
+    {
+        return false;
+    }
+    let ret = clause(in a, h.e, 0);
+    let binder = pat_at(in a, list_at(in a, ret.pats, 0));
+    let result = expr_at(in a, ret.body);
+    if binder.kind != BIND || result.kind != EX_NAME || binder.a != result.a {
+        return false;
+    }
+    let op = clause(in a, h.e, 1);
+    let clause_body = expr_at(in a, op.body);
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.kind == EX_NAME && x.start >= clause_body.start && x.end <= clause_body.end {
+            let mut bound = false;
+            for j in 0..list_len(in a, op.pats) {
+                let pat = pat_at(in a, list_at(in a, op.pats, j));
+                if pat.kind == BIND && pat.a == x.a {
+                    bound = true;
+                }
+            }
+            if !bound {
+                return false;
+            }
+        }
+    }
+    if let Option::Some(effect) = a.effect_nodes.at(widen_u64(h.a)) {
+        let mut chain = ChunkSeq::new[u32]();
+        let mut body = outer;
+        while chain.len() < a.fns.len() {
+            if let Option::Some(index) = sole_callee(in a, body.b, effect.name) {
+                chain.push(index);
+                if let Option::Some(worker) = a.fns.at(widen_u64(index)) {
+                    body = expr_at(in a, worker.body);
+                    if body.kind != EX_BLOCK {
+                        return false;
+                    }
+                    if list_len(in a, body.a) == 0 {
+                        continue;
+                    }
+                    let mut inner = h;
+                    inner.d = worker.body;
+                    inner.start = body.start;
+                    inner.end = body.end;
+                    let target = p.ast.exprs.alloc(inner).raw();
+                    lower_cut(in a, inout p, worker, target, inner, body);
+                    if expr_at(in p.ast, target).kind != EX_BLOCK {
+                        return false;
+                    }
+                    for j in 0..chain.len() {
+                        let key = u32_at(in chain, j);
+                        if let Option::Some(g) = a.fns.at(widen_u64(key)) {
+                            let mut specialized = g;
+                            if key == index {
+                                specialized.body = target;
+                            }
+                            // The only dynamic instance was handled. Grade
+                            // checking uses the unchanged original rows.
+                            specialized
+                                .effects = p.ast
+                                .effects
+                                .alloc(EffectsNode { instances: 0, tail: none() })
+                                .raw();
+                            p.ast.fns.set(idx_from_raw[FnNode](key), specialized);
+                        }
+                    }
+                    p.ast.exprs.set(idx_from_raw[ExprNode](id), outer);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
+fn handler(in a: Ast, inout p: Proof, f: FnNode, id: u32) {
+    let h = expr_at(in a, id);
+    if forwarding(in a, inout p, h, id) {
+        walk(in a, inout p, f, h.d, none());
+        return;
+    }
+    lower_cut(in a, inout p, f, id, h, expr_at(in a, h.d));
+}
+
+// Even an unconditional reap must typecheck the suffix and return arm.
+// In the diagnostic AST, bottom can inhabit the operation's result type
+// without manufacturing a value of an arbitrary linear type. No synthetic
+// loop or unreachable branch is included in the executable AST.
+fn check_normal_exit(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, h: ExprNode) -> u32 {
+    let suspended = statement(in a, cut.body, cut.index);
+    p.next = expr_at(in a, suspended.value).start;
+    let empty = fresh(inout p, EX_BLOCK, 0, none(), none());
+    let never = fresh(inout p, EX_LOOP, empty, none(), none());
+    let mut statements = ChunkSeq::new[u32]();
+    statements.push(bind_result(in a, inout p, cut, never));
+    for i in wrapping_add(cut.index, 1)..list_len(in a, cut.body.a) {
+        statements.push(list_at(in a, cut.body.a, i));
+    }
+    let mut result = cut.body.b;
+    if result == none() {
+        result = fresh(inout p, EX_TUPLE, 0, none(), none());
+    }
+    if cut.stateful {
+        let state = fresh(inout p, EX_NAME, pat_at(in a, h.b).a, none(), none());
+        let mut pair = ChunkSeq::new[u32]();
+        pair.push(result);
+        pair.push(state);
+        let fields = words(inout p, in pair);
+        result = fresh(inout p, EX_TUPLE, fields, none(), none());
+    }
+    statements.push(let_stmt(inout p, list_at(in a, cut.ret.pats, 0), none(), result));
+    let normal = p.ast.exprs.alloc(cut.body).raw();
+    if cut.suffix == none() {
+        block(inout p, normal, in statements, cut.ret.body);
+    } else {
+        statements.truncate(1);
+        if cut.suffix_state != none() {
+            let state = fresh(inout p, EX_NAME, pat_at(in a, h.b).a, none(), none());
+            statements.push(let_stmt(inout p, cut.suffix_state, none(), state));
+        }
+        block(inout p, normal, in statements, cut.suffix);
+    }
+    let literal = p.ast.lits.alloc(Lit { kind: LIT_BOOL, bits: 0, hi: 0, neg: false }).raw();
+    let guard = fresh(inout p, EX_LITERAL, literal, none(), none());
+    fresh(inout p, EX_IF, guard, normal, op.body)
+}
+
+fn projects(in a: Ast, op: ClauseNode) -> bool {
+    let n = list_len(in a, op.pats);
+    if n == 0 {
+        return false;
+    }
+    let k = pat_at(in a, list_at(in a, op.pats, wrapping_sub(n, 1)));
+    let body = expr_at(in a, op.body);
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, n32(i));
+        if x.kind == EX_FIELD && x.start >= body.start && x.end <= body.end {
+            let base = expr_at(in a, x.a);
+            if k.kind == BIND
+                && base.kind == EX_NAME
+                && k.a == base.a
+                && (name_is(in a, x.b, in RESUME) || name_is(in a, x.b, in REAP))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The normal suffix must discharge its original obligations even when
+// the only projection in the clause is reap. Attribute a missing use to
+// the original binding and block, before the synthetic branch join.
+fn check_exhaustion(in a: Ast, inout p: Proof, cut: Cut) {
+    let tail = expr_at(in a, cut.body.b);
+    for i in cut.floor..p.live.len() {
+        if let Option::Some(t) = p.live.try_get(i) {
+            if !t.active || (tail.kind == EX_NAME && tail.a == t.name) {
+                continue;
+            }
+            let pat = binder_before(in a, cut.body, cut.index, t.name);
+            if pat != none() {
+                fail(inout p, cut.body, GateReason::DroppedChoice(t.name, pat));
+            }
+        }
+    }
+}
+
+fn lower_cut(in a: Ast, inout p: Proof, f: FnNode, id: u32, h: ExprNode, body: ExprNode) {
+    let floor = p.live.len();
+    lower_segment(in a, inout p, f, id, h, body, floor, 0, h.b);
+}
+
+fn later_operation(in a: Ast, h: ExprNode, op: ClauseNode, body: ExprNode, start: u64) -> bool {
+    for i in start..list_len(in a, body.a) {
+        let stmt = statement(in a, body, i);
+        let x = expr_at(in a, stmt.value);
+        let callee = expr_at(in a, x.a);
+        if x.kind == EX_CALL && callee.kind == EX_NAME {
+            if let Option::Some(g) = operation(in a, h.a, op.name, callee.a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn lower_segment(
+    in a: Ast,
+    inout p: Proof,
+    f: FnNode,
+    id: u32,
+    h: ExprNode,
+    body: ExprNode,
+    floor: u64,
+    start: u64,
+    state_pattern: u32
+) {
+    if body.kind != EX_BLOCK || list_len(in a, h.e) != PAIR {
+        walk(in a, inout p, f, h.d, none());
+        return;
+    }
+    let ret = clause(in a, h.e, 0);
+    let op = clause(in a, h.e, 1);
+    let projected = projects(in a, op);
+    let mut before = ChunkSeq::new[u32]();
+    let stateful = h.b != none();
+    if stateful && start == 0 {
+        walk(in a, inout p, f, h.c, none());
+        before.push(let_stmt(inout p, h.b, none(), h.c));
+    }
+    for index in start..list_len(in a, body.a) {
+        let stmt = statement(in a, body, index);
+        let x = expr_at(in a, stmt.value);
+        let callee = expr_at(in a, x.a);
+        if x.kind == EX_TRY
+            && !stateful
+            && stmt.kind == LET
+            && (p.live.len() > floor || projected)
+            && catches_raise(in a, h, op)
+        {
+            let pattern = list_at(in a, op.pats, 1);
+            let k = pat_at(in a, pattern);
+            if k.kind != BIND {
+                fail(inout p, x, GateReason::FissionChoice);
+                return;
+            }
+            walk(in a, inout p, f, x.a, none());
+            charge(in a, inout p, x, f, floor, 0, 0);
+            walk(in a, inout p, f, op.body, none());
+            let cut = Cut {
+                floor,
+                index,
+                suffix: none(),
+                body,
+                result: none(),
+                ret,
+                stateful,
+                suffix_state: none(),
+                pattern,
+                k: k.a
+            };
+            check_slice(in a, inout p, h, cut, x);
+            p.projection = none();
+            if choices(in a, inout p, cut, op.body) == 0 {
+                fail(inout p, expr_at(in a, op.body), GateReason::DroppedChoice(k.a, pattern));
+            }
+            let tail = try_match(in a, inout p, cut, op, stmt);
+            block(inout p, id, in before, tail);
+            for j in wrapping_add(index, 1)..list_len(in a, body.a) {
+                visit_stmt(in a, inout p, f, statement(in a, body, j));
+            }
+            walk(in a, inout p, f, body.b, none());
+            p.live.truncate(floor);
+            return;
+        }
+        if x.kind == EX_CALL
+            && callee.kind == EX_NAME
+            && (stmt.kind == LET || stmt.kind == STMT_EXPR)
+            && (p.live.len() > floor || projected)
+        {
+            if let Option::Some(g) = operation(in a, h.a, op.name, callee.a) {
+                let n = list_len(in a, g.params);
+                let last = if stateful { wrapping_add(n, 1) } else { n };
+                let pattern = list_at(in a, op.pats, last);
+                let k = pat_at(in a, pattern);
+                if list_len(in a, op.pats) != wrapping_add(last, 1)
+                    || k.kind != BIND
+                    || list_len(in a, x.c) != n
+                {
+                    fail(inout p, x, GateReason::FissionChoice);
+                    return;
+                }
+                for j in 0..n {
+                    let value = arg(in a, x.c, j);
+                    let q = param(in a, g.params, j);
+                    walk(in a, inout p, f, value.expr, none());
+                    before.push(let_stmt(inout p, list_at(in a, op.pats, j), q.ty, value.expr));
+                }
+                if stateful {
+                    let initial = pat_at(in p.ast, state_pattern);
+                    if initial.kind != BIND {
+                        fail(inout p, x, GateReason::FissionChoice);
+                        return;
+                    }
+                    p.next = x.start +% 1;
+                    let state = fresh(inout p, EX_NAME, initial.a, none(), none());
+                    before.push(let_stmt(inout p, list_at(in a, op.pats, n), none(), state));
+                }
+                charge(in a, inout p, x, f, floor, 0, 0);
+                walk(in a, inout p, f, op.body, none());
+                let mut cut = Cut {
+                    floor,
+                    index,
+                    suffix: none(),
+                    body,
+                    result: g.result,
+                    ret,
+                    stateful,
+                    suffix_state: none(),
+                    pattern,
+                    k: k.a
+                };
+                check_slice(in a, inout p, h, cut, x);
+                // Specialize each subsequent suspension with its own live
+                // tickets. The next segment is entered only via resume.
+                // Copy its rewritten clause before reusing the clause's
+                // original node IDs for the current suspension.
+                let next = wrapping_add(index, 1);
+                let mut exits = ChunkSeq::new[Ticket]();
+                if later_operation(in a, h, op, body, next) {
+                    let saved = snapshot(in p);
+                    let segment = p.ast.exprs.alloc(body).raw();
+                    // A resumed segment receives the replacement state
+                    // once. Never re-evaluate the handler initializer.
+                    if stateful {
+                        let mut binder = pat_at(in a, h.b);
+                        binder.a = fresh_name(inout p, in RESUME_STATE, widen_u64(segment));
+                        binder.start = x.start;
+                        binder.end = x.start +% 1;
+                        cut.suffix_state = p.ast.pats.alloc(binder).raw();
+                    }
+                    lower_segment(
+                        in a,
+                        inout p,
+                        f,
+                        segment,
+                        h,
+                        body,
+                        floor,
+                        next,
+                        cut.suffix_state
+                    );
+                    exits = replace(inout p.live, sink saved);
+                    let mut cloner = cloner_new();
+                    cut.suffix = clone_expr(inout p.ast, inout cloner, segment);
+                    if cloner.refused() {
+                        fail(inout p, x, GateReason::FissionChoice);
+                    }
+                }
+                p.projection = none();
+                p.resumed = false;
+                let count = choices(in a, inout p, cut, op.body);
+                if count == 0 {
+                    fail(inout p, expr_at(in a, op.body), GateReason::DroppedChoice(k.a, pattern));
+                }
+                let tail = if p.check_only && !p.resumed {
+                    check_normal_exit(in a, inout p, cut, op, h)
+                } else {
+                    op.body
+                };
+                block(inout p, id, in before, tail);
+                if cut.suffix != none() {
+                    p.live = exits;
+                    return;
+                }
+                for j in wrapping_add(index, 1)..list_len(in a, body.a) {
+                    visit_stmt(in a, inout p, f, statement(in a, body, j));
+                }
+                walk(in a, inout p, f, body.b, none());
+                if !p.resumed {
+                    check_exhaustion(in a, inout p, cut);
+                }
+                p.live.truncate(floor);
+                return;
+            }
+        }
+        visit_stmt(in a, inout p, f, stmt);
+        before.push(list_at(in a, body.a, index));
+    }
+    walk(in a, inout p, f, body.b, none());
+    p.live.truncate(floor);
+}
+
+fn snapshot(in p: Proof) -> ChunkSeq[Ticket] {
+    let mut tickets = ChunkSeq::new[Ticket]();
+    for i in 0..p.live.len() {
+        if let Option::Some(t) = p.live.try_get(i) {
+            tickets.push(t);
+        }
+    }
+    tickets
+}
+
+fn agree(inout p: Proof, in branch: ChunkSeq[Ticket], at: ExprNode) {
+    for i in 0..branch.len() {
+        if let Option::Some(t) = branch.try_get(i) {
+            if let Option::Some(u) = p.live.try_get(i) {
+                if t.active != u.active {
+                    fail(inout p, at, GateReason::PartialChoice(t.name, none(), none(), none()));
+                }
+            }
+        }
+    }
+}
+
+fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
+    if id == none() {
+        return;
+    }
+    let x = expr_at(in a, id);
+    match x.kind {
+        EX_NAME | EX_FIELD => {
+            let name = root(in a, id);
+            if name == none() {
+                walk(in a, inout p, f, x.a, none());
+            } else if parameter_pass(in a, f, name) == TyPass::Escrow {
+                fail(inout p, x, GateReason::FrozenParameter);
+            } else {
+                let ticket = frozen(in a, in p, id);
+                if ticket != none() {
+                    fail(inout p, x, GateReason::FrozenEscrow(id, ticket));
+                }
+                for i in 0..p.live.len() {
+                    if let Option::Some(t) = p.live.try_get(i) {
+                        if t.active && t.bytes != 0 && t.name == name && x.kind == EX_NAME {
+                            fail(inout p, x, GateReason::TicketConsumed);
+                        }
+                    }
+                }
+            }
+        },
+        EX_BLOCK => {
+            let floor = p.live.len();
+            for i in 0..list_len(in a, x.a) {
+                visit_stmt(in a, inout p, f, statement(in a, x, i));
+            }
+            walk(in a, inout p, f, x.b, none());
+            p.live.truncate(floor);
+        },
+        EX_CALL => call(in a, inout p, f, id, binding),
+        EX_HANDLE => handler(in a, inout p, f, id),
+        EX_TUPLE => {
+            for i in 0..list_len(in a, x.a) {
+                walk(in a, inout p, f, list_at(in a, x.a, i), none());
+            }
+        },
+        EX_STRUCT => {
+            let mut i: u64 = 1;
+            while i < list_len(in a, x.b) {
+                walk(in a, inout p, f, list_at(in a, x.b, i), none());
+                i = wrapping_add(i, PAIR);
+            }
+            bind_ticket(in a, inout p, id, binding, x.a, 0);
+        },
+        EX_MATCH => {
+            walk(in a, inout p, f, x.a, none());
+            let mut i: u64 = 1;
+            let mut exits = ChunkSeq::new[Ticket]();
+            while i < list_len(in a, x.b) {
+                let incoming = snapshot(in p);
+                walk(in a, inout p, f, list_at(in a, x.b, i), none());
+                if i != 1 {
+                    agree(inout p, in exits, x);
+                }
+                exits = replace(inout p.live, sink incoming);
+                i = wrapping_add(i, PAIR);
+            }
+            if i != 1 {
+                p.live = exits;
+            }
+        },
+        EX_IF => {
+            walk(in a, inout p, f, x.a, none());
+            let incoming = snapshot(in p);
+            walk(in a, inout p, f, x.b, none());
+            let first = replace(inout p.live, sink incoming);
+            walk(in a, inout p, f, x.c, none());
+            agree(inout p, in first, x);
+        },
+        EX_BINARY | EX_ASSIGN | EX_FOR => {
+            walk(in a, inout p, f, x.b, none());
+            walk(in a, inout p, f, x.c, none());
+        },
+        EX_INDEX | EX_RANGE => {
+            walk(in a, inout p, f, x.a, none());
+            walk(in a, inout p, f, x.b, none());
+        },
+        EX_UNARY => walk(in a, inout p, f, x.b, none()),
+        EX_TRY | EX_LOOP | EX_RETURN | EX_BREAK => walk(in a, inout p, f, x.a, none()),
+        EX_CLOSURE => walk(in a, inout p, f, x.e, none()),
+        _ => {},
+    }
+}
+
+// Remove only the proven grade nodes. Other bounded effects still reach
+// the resource-grade gate, even in a module that also uses escrow.
+fn discharge(in a: Ast, inout p: Proof) {
+    for i in 0..a.effects.len() {
+        if let Option::Some(row) = a.effects.at(i) {
+            let mut kept = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, row.instances) {
+                let id = list_at(in a, row.instances, j);
+                if let Option::Some(e) = a.effect_nodes.at(widen_u64(id)) {
+                    if name_is(in a, e.name, in ESCROW_MEM) || name_is(in a, e.name, in IO_REAP) {
+                        let grade = list_at(in a, e.args, 0);
+                        if type_name(in a, grade) == symbol(in a, in BOUNDED_EFFECT_GRADE_NAME) {
+                            p.ast.types.set(
+                                idx_from_raw[TypeNode](grade),
+                                TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 }
+                            );
+                        }
+                        continue;
+                    }
+                }
+                kept.push(id);
+            }
+            if kept.len() != list_len(in a, row.instances) {
+                let instances = words(inout p, in kept);
+                p.ast.effects.set(
+                    idx_from_raw[EffectsNode](n32(i)),
+                    EffectsNode { instances, tail: row.tail }
+                );
+            }
+        }
+    }
+    for i in 0..a.params.len() {
+        if let Option::Some(q) = a.params.at(i) {
+            if q.pass == TyPass::Escrow {
+                let mut updated = q;
+                updated.pass = TyPass::In;
+                p.ast.params.set(idx_from_raw[ParamNode](n32(i)), updated);
+            }
+        }
+    }
+    for i in 0..p.ast.args.len() {
+        if let Option::Some(b) = p.ast.args.at(i) {
+            if b.pass == TyPass::Escrow {
+                let mut updated = b;
+                updated.pass = TyPass::In;
+                p.ast.args.set(idx_from_raw[ArgNode](n32(i)), updated);
+            }
+        }
+    }
+}
+
+pub enum Fission {
+    FissionOrdinary,
+    FissionRejected(GateDiagnostic, ChunkSeq[GateDiagnostic]),
+    FissionChecked(Ast)
+}
+
+fn relevant(in a: Ast) -> bool {
+    // A handler may demand a reaper even when the linear type omitted
+    // its declaration and there are no asynchronous loans in the unit.
+    if a.clauses.len() != 0
+        && (symbol(in a, in REAP) != none() || symbol(in a, in RESUME) != none())
+    {
+        for i in 0..a.clauses.len() {
+            if let Option::Some(op) = a.clauses.at(i) {
+                if projects(in a, op) {
+                    return true;
+                }
+            }
+        }
+    }
+    for i in 0..a.params.len() {
+        if let Option::Some(q) = a.params.at(i) {
+            if q.pass == TyPass::Escrow {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.args.len() {
+        if let Option::Some(b) = a.args.at(i) {
+            if b.pass == TyPass::Escrow {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(t) = a.adts.at(i) {
+            if reaper(in a, t.name) != none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn elaborate(in a: Ast, after: u64, check_only: bool) -> Fission {
+    elaborate_mode(in a, after, check_only, false)
+}
+
+pub fn elaborate_native(in a: Ast) -> Fission {
+    elaborate_mode(in a, 0, false, true)
+}
+
+fn elaborate_mode(in a: Ast, after: u64, check_only: bool, native: bool) -> Fission {
+    let mut invalid: Option[GateDiagnostic] = Option::None;
+    let grades = quarantine_rows(in a, inout invalid);
+    if let Option::Some(d) = invalid {
+        return Fission::FissionRejected(d, ChunkSeq::new[GateDiagnostic]());
+    }
+    if !grades && !relevant(in a) {
+        return Fission::FissionOrdinary;
+    }
+    let mut scratch = String::new();
+    let mut p = Proof {
+        ast: ast_clone_in_heap(in a, inout scratch),
+        live: ChunkSeq::new[Ticket](),
+        invalid: Option::None,
+        more: ChunkSeq::new[GateDiagnostic](),
+        projection: none(),
+        check_only,
+        worker: Option::None,
+        resumed: false,
+        next: n32(after) +% FRESH_STRIDE
+    };
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            declaration(in a, f, inout p);
+            if native && word_worker(in a, f) {
+                p.worker = Option::Some(f);
+            }
+            walk(in a, inout p, f, f.body, none());
+            if let Option::Some(worker) = p.worker {
+                wrap_worker(in a, inout p, n32(i), worker);
+                p.worker = Option::None;
+            }
+            if let Option::Some(d) = p.invalid {
+                return Fission::FissionRejected(d, p.more);
+            }
+            p.live.truncate(0);
+        }
+    }
+    discharge(in a, inout p);
+    Fission::FissionChecked(p.ast)
+}

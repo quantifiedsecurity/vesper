@@ -74,9 +74,15 @@ pub enum Pass {
     Inout,
     Sink,
     Out,
+    Escrow,
 }
+/// Private function associated with a linear struct by its terminal clause.
+pub const REAP_PREFIX: &str = "$reap$";
+pub const RESUME_PROJECTION: &str = "resume";
+pub const REAP_PROJECTION: &str = "reap";
 impl Pass {
     pub const OUT_WIRE_TAG: u64 = 3;
+    pub const ESCROW_WIRE_TAG: u64 = 4;
 
     pub fn receiver_marker(self) -> &'static str {
         match self {
@@ -84,10 +90,11 @@ impl Pass {
             Self::Inout => "$receiver_inout",
             Self::Sink => "$receiver_sink",
             Self::Out => "$receiver_out",
+            Self::Escrow => "$receiver_escrow",
         }
     }
     pub fn from_receiver_marker(marker: &str) -> Option<Self> {
-        [Self::In, Self::Inout, Self::Sink, Self::Out]
+        [Self::In, Self::Inout, Self::Sink, Self::Out, Self::Escrow]
             .into_iter()
             .find(|pass| pass.receiver_marker() == marker)
     }

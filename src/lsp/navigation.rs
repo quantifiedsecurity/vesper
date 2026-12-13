@@ -539,6 +539,7 @@ fn pass_name(p: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Escrow => "escrow",
         Pass::Out => "out",
     }
 }

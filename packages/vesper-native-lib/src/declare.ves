@@ -10,6 +10,8 @@ use @vesper/cranelift::{
     sig_return, ty_f32, ty_f64, ty_i128, ty_i64
 };
 use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::names::{PULSE_WORKER, PULSE_POST, PULSE_RESUME};
+use self::fission::{projection};
 use @vesper/check-layout::{layouts_new};
 use @vesper/place-ir::{read_program_sized};
 use @vesper/codegen-calls::data::{read_calls};
@@ -19,10 +21,10 @@ use @vesper/codegen-calls::instances::{
 };
 use @vesper/codegen-calls::abi::{
     Errs, Sig, V_F32, V_F64, V_I128, V_I64, check_entry, default_abi, internal, push_symbol_key,
-    signature
+    signature, layout_facts, LayoutFacts
 };
 use @vesper/native-walk::frame::{frame_plan};
-use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::types::{TyKind, TyPass, Types};
 use self::entry::{entry_graphs};
 
 const NO_LIBRARY: Str = "the calls input has no library task";
@@ -36,6 +38,8 @@ const DECLARE_FAILED: Str = "declaring a function failed: ";
 // `local_symbol`'s prefix (src/native.rs, #1451): the instance index and
 // key follow.
 const LOCAL_PREFIX: Str = "vesper_function_";
+const WORKER_SYMBOL: Str = "vesper_pulse_";
+const PROJECTION_FAILED: Str = "cannot define Pulse projection adapter";
 // `FramePlan::result` (src/native.rs `FrameResult`): a scalar result, an
 // aggregate written through the leading pointer parameter, a register
 // result built in a local buffer, or one kept as words.
@@ -158,6 +162,9 @@ impl Exports {
 // (`params_n[k]` of them), its returns `types[returns_at[k]..]`.
 pub struct Declared {
     pub ids: ChunkSeq[u64],
+    // Only populated for a module with Pulse projections. Definitions
+    // keep their original ids while calls go through the ABI adapters.
+    pub projections: ChunkSeq[u64],
     pub sigs: ChunkSeq[u64],
     pub types: ChunkSeq[u64],
     pub params_at: ChunkSeq[u64],
@@ -208,6 +215,7 @@ pub struct Declared {
 pub fn copy_declared(in d: Declared) -> Declared {
     Declared {
         ids: copy_words(in d.ids),
+        projections: copy_words(in d.projections),
         sigs: copy_words(in d.sigs),
         types: copy_words(in d.types),
         params_at: copy_words(in d.params_at),
@@ -249,6 +257,7 @@ fn copy_bytes(in s: ChunkSeq[u8]) -> ChunkSeq[u8] {
 pub fn declared_new() -> Declared {
     Declared {
         ids: ChunkSeq::new[u64](),
+        projections: ChunkSeq::new[u64](),
         sigs: ChunkSeq::new[u64](),
         types: ChunkSeq::new[u64](),
         params_at: ChunkSeq::new[u64](),
@@ -589,6 +598,11 @@ fn declare_task(
         let linkage = if e < exports.count() && (executable || !has_wide(in sig)) {
             exports.push_symbol(e, inout symbol);
             linkage_export()
+        } else if c.names.has_prefix(inst.name, in PULSE_WORKER.as_bytes()) {
+            symbol.extend(in WORKER_SYMBOL.as_bytes());
+            let start = PULSE_WORKER.len();
+            symbol.extend(in key[start..key.len()]);
+            linkage_export()
         } else {
             symbol.extend(in LOCAL_PREFIX.as_bytes());
             push_dec(inout symbol, i);
@@ -612,6 +626,63 @@ fn declare_task(
             sig_return(inout m, s, t);
         }
         let id = declare_function(inout m, in symbol.as_slice(), linkage, s);
+        let post = c.names.has_prefix(inst.name, in PULSE_POST.as_bytes());
+        if post || c.names.has_prefix(inst.name, in PULSE_RESUME.as_bytes()) {
+            let mut valid = sig.returns.len() == 1
+                && sig.returns.try_get(0).unwrap_or(V_I128) == V_I64;
+            for j in 0..sig.params.len() {
+                valid = valid && sig.params.try_get(j).unwrap_or(V_I128) == V_I64;
+            }
+            if !valid {
+                err.extend(in PROJECTION_FAILED.as_bytes());
+                return err;
+            }
+            let mut captures = ChunkSeq::new[LayoutFacts]();
+            let mut tickets: u64 = 0;
+            if post {
+                for j in 1..f.params.len() {
+                    let param = f.param(j);
+                    let facts = layout_facts(
+                        inout ls,
+                        inout c.types,
+                        inout c.names,
+                        in c.world,
+                        param.ty,
+                        inout errs
+                    );
+                    if !facts.ok {
+                        err.extend(in errs.text.as_slice());
+                        return err;
+                    }
+                    if param.pass == TyPass::Sink {
+                        tickets = wrapping_add(tickets, 1);
+                    }
+                    captures.push(facts);
+                }
+            }
+            match projection(
+                inout m,
+                in symbol.as_slice(),
+                post,
+                id,
+                s,
+                sig.params.len(),
+                in captures,
+                tickets
+            ) {
+                Option::Some(adapter) => {
+                    while d.projections.len() < i {
+                        let original = d.ids.try_get(d.projections.len()).unwrap_or(0);
+                        d.projections.push(original);
+                    }
+                    d.projections.push(widen_u64(adapter.id));
+                },
+                Option::None => {
+                    err.extend(in PROJECTION_FAILED.as_bytes());
+                    return err;
+                },
+            }
+        }
         d.ids.push(widen_u64(id.id));
         d.sigs.push(widen_u64(s.id));
         d.status.push(if abi.status { 1 } else { 0 });

@@ -18,6 +18,62 @@ use cranelift_module::{FuncId, Linkage, Module};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{cell::RefCell, rc::Rc};
 
+#[path = "native_fission.rs"]
+mod fission;
+pub use fission::{PulseEntry, PulseObject};
+#[cfg(target_os = "linux")]
+#[path = "native_pulse_reads.rs"]
+pub mod pulse_reads;
+
+/// Stage 5A for the direct-fiber backend. Each suspended instruction has
+/// two separately addressable entry points, including lexical handlers.
+/// Let the object writer relocate code addresses, including for cross builds.
+pub fn define_fission_pads<M: Module>(
+    module: &mut M,
+    symbol: &str,
+    frame: &crate::ir::FissionFrame,
+    targets: &BTreeMap<crate::ir::ValueId, (FuncId, FuncId)>,
+) -> Result<BTreeMap<crate::ir::ValueId, cranelift_module::DataId>, String> {
+    if !frame.pads.keys().eq(targets.keys()) {
+        return Err("each fission site requires its own resume and reap targets".into());
+    }
+    if !targets.is_empty() && module.isa().pointer_type() != types::I64 {
+        return Err("the direct fiber ABI requires 64-bit addresses".into());
+    }
+    let mut descriptors = BTreeMap::new();
+    for (&dest, &(resume, reap)) in targets {
+        let name = format!("{symbol}.fission.{dest}");
+        descriptors.insert(dest, define_fission_pair(module, &name, resume, reap)?);
+    }
+    Ok(descriptors)
+}
+
+fn define_fission_pair<M: Module>(
+    module: &mut M,
+    name: &str,
+    resume: FuncId,
+    reap: FuncId,
+) -> Result<cranelift_module::DataId, String> {
+    use vesper_fiber_abi::escrow::{LANDING_PAD_BYTES, LandingPads};
+    let mut data = cranelift_module::DataDescription::new();
+    data.define(vec![0; LANDING_PAD_BYTES].into_boxed_slice());
+    data.set_align(align_of::<LandingPads>() as u64);
+    for (offset, target) in [
+        (std::mem::offset_of!(LandingPads, resume_ip), resume),
+        (std::mem::offset_of!(LandingPads, reap_ip), reap),
+    ] {
+        let reference = module.declare_func_in_data(target, &mut data);
+        data.write_function_addr(offset as u32, reference);
+    }
+    let id = module
+        .declare_data(name, Linkage::Local, false, false)
+        .map_err(|err| err.to_string())?;
+    module
+        .define_data(id, &data)
+        .map_err(|err| err.to_string())?;
+    Ok(id)
+}
+
 /// `x * y` as unsigned 64-bit words, with the flag that it overflowed.
 /// Cranelift's RISC-V backend has no lowering for `umul_overflow`, so there
 /// the product and its high word are taken apart; every other target keeps
@@ -373,7 +429,8 @@ pub fn specialized_function(world: &World, f: &Function) -> bool {
 /// lower to direct native calls and need no handler evidence.
 fn capability_only(f: &Function) -> bool {
     f.effects.instances.iter().all(|e| {
-        crate::capability_effects::is_capability_effect(&e.name)
+        crate::check::fission::is_grade(e)
+            || crate::capability_effects::is_capability_effect(&e.name)
             || crate::ffi_lowering::is_foreign_effect(&e.name)
     })
 }
@@ -1476,10 +1533,21 @@ pub struct FnAbi {
 #[derive(Default)]
 struct NativeAbi {
     functions: BTreeMap<String, FnAbi>,
+    worker: Option<fission::WorkerPlan>,
     /// Whether the internal conventions apply (optimized builds).
     optimize: bool,
 }
 impl NativeAbi {
+    /// The final argument of a Pulse root is its exclusive shard cell.
+    /// Internal calls retain their normal calling conventions.
+    fn add_worker_cell(&self, key: &str, sig: &mut ir::Signature) -> bool {
+        if self.worker.as_ref().is_some_and(|plan| plan.entry == key) {
+            sig.params.push(AbiParam::new(types::I64));
+            true
+        } else {
+            false
+        }
+    }
     fn plan(
         world: &World,
         instances: &InstanceMap,
@@ -1490,6 +1558,7 @@ impl NativeAbi {
         if !optimize {
             return Ok(Self {
                 functions,
+                worker: None,
                 optimize,
             });
         }
@@ -1505,6 +1574,7 @@ impl NativeAbi {
         }
         Ok(Self {
             functions,
+            worker: None,
             optimize,
         })
     }
@@ -1764,6 +1834,19 @@ pub(crate) fn instances_for_roots(
         }
         if let Some(body) = &f.body {
             visit(body, &mut |e| {
+                if let Some(steps) = world
+                    .fission
+                    .slices
+                    .get(&crate::check::fission::site(&e.span))
+                {
+                    for step in steps {
+                        if !step.escrow.is_empty()
+                            && world.functions[&step.function].generics.is_empty()
+                        {
+                            todo(step.function.clone(), BTreeMap::new());
+                        }
+                    }
+                }
                 if let ExprKind::Name(n) = &e.kind
                     && references.contains(&(e.span.start, e.span.end, n.clone()))
                     && world.functions[n].generics.is_empty()
@@ -1858,7 +1941,8 @@ pub(crate) fn instances_for_roots(
     Ok(result)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EntryEffects {
+enum EntryEffects<'a> {
+    Pulse(&'a fission::WorkerPlan),
     Handled,
     HostIsa(crate::vector::Profile),
     FailOnly,
@@ -1978,12 +2062,9 @@ fn compile_entry_with_templates<M: Module>(
             crate::ffi_lowering::is_foreign_effect(&e.name)
                 || (e.name == crate::trace_effects::TRACE && e.label.is_none() && e.args.is_empty())
         });
-    if (entry_fn
-        .effects
-        .instances
-        .iter()
-        .any(|e| !crate::ffi_lowering::is_foreign_effect(&e.name))
-        || entry_fn.effects.tail.is_some())
+    if (entry_fn.effects.instances.iter().any(|e| {
+        !crate::ffi_lowering::is_foreign_effect(&e.name) && !crate::check::fission::is_grade(e)
+    }) || entry_fn.effects.tail.is_some())
         && !((entry_effects == EntryEffects::FailOnly
             || entry_effects == EntryEffects::CapabilityOrFail)
             && fail_only(world, entry_fn))
@@ -2009,7 +2090,7 @@ fn compile_entry_with_templates<M: Module>(
     // discovery comes first as before.
     let hook = crate::codegen_swap::installed()
         .entry_plans
-        .filter(|_| imports.is_empty() && templates.is_none());
+        .filter(|_| imports.is_empty() && templates.is_none() && world.fission.slices.is_empty());
     let (mut instances, mut program, mut certified, plans) = match hook {
         Some(hook) => {
             let (program, certified) = crate::ir_swap::lower_input(input);
@@ -2034,8 +2115,9 @@ fn compile_entry_with_templates<M: Module>(
         prepare_walk_program(world, entry, &instances, optimize, &mut program, certified)?;
     // The hook's conventions stand in for `NativeAbi::plan` when it planned
     // exactly the instances Rust discovered.
-    let abi = match &plans {
+    let mut abi = match &plans {
         Some(p) if p.frames.keys().eq(instances.keys()) => NativeAbi {
+            worker: None,
             functions: p
                 .abi
                 .iter()
@@ -2048,6 +2130,9 @@ fn compile_entry_with_templates<M: Module>(
             key == entry || imports.contains_key(key)
         })?,
     };
+    if let EntryEffects::Pulse(plan) = entry_effects {
+        abi.worker = Some(plan.clone());
+    }
     let (ids, trace_entry_id) = declare_instances_with_trace(
         m, world, entry, &instances, linkage, trace_ok, &abi, imports,
     )?;
@@ -2471,12 +2556,10 @@ fn declare_instances_with_trace<M: Module>(
             } else {
                 (local_symbol(i, key), linkage.function(false))
             };
+            let mut sig = signature_with_abi(m, world, &f, pass_trace, abi.of(key))?;
+            abi.add_worker_cell(key, &mut sig);
             let id = m
-                .declare_function(
-                    &symbol,
-                    declaration,
-                    &signature_with_abi(m, world, &f, pass_trace, abi.of(key))?,
-                )
+                .declare_function(&symbol, declaration, &sig)
                 .map_err(|e| e.to_string())?;
             ids.insert(key.clone(), id);
         }
@@ -2549,6 +2632,7 @@ fn define_instances_observed_with_trace<M: Module>(
         };
         let own_abi = abi.of(key);
         ctx.func.signature = signature_with_abi(m, world, &f, pass_trace, own_abi)?;
+        let worker_entry = abi.add_worker_cell(key, &mut ctx.func.signature);
         // A plan from the `entry_plans` hook stands in for the Rust one
         // when it covers every parameter.
         let frame = match frames
@@ -2573,6 +2657,11 @@ fn define_instances_observed_with_trace<M: Module>(
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
             let mut values = b.block_params(entry).to_vec();
+            let worker_cell = if worker_entry {
+                values.pop().map(fission::WorkerCell::new)
+            } else {
+                None
+            };
             let trace_fail = if frame.trace_fail { values.pop() } else { None };
             let fail_record = if frame.fail_record {
                 values.pop()
@@ -2636,6 +2725,7 @@ fn define_instances_observed_with_trace<M: Module>(
                 operands_only,
                 abi,
             );
+            c.worker_cell = worker_cell;
             c.vars = vars;
             c.local_types = local_types;
             c.generic_vars = generic_vars.clone();
@@ -2681,6 +2771,9 @@ fn define_instances_observed_with_trace<M: Module>(
             let body_gate = c.body_gate(&frame, body, sret);
             if !(body_gate.plain() && c.body_hook(key, name, &f, &frame, body, sret)?) {
                 c.ir_function(body, sret)?;
+            }
+            if let Some(cell) = c.worker_cell {
+                cell.publish(abi.worker.as_ref().expect("Pulse entry"))?;
             }
             c.b.seal_all_blocks();
             c.b.finalize();
@@ -2979,7 +3072,7 @@ pub const MAX_WORD_FUNCTION_ARGS: usize = 8;
 /// [`crate::atomics`]). The module owns the code; the function pointer is
 /// valid while this value lives.
 pub struct WordFunction {
-    _module: vesper_native_link::Executable,
+    _module: Option<vesper_native_link::Executable>,
     code: usize,
     arity: usize,
 }
@@ -3015,11 +3108,14 @@ impl WordFunction {
     ) -> Result<Self, String> {
         Self::compile_with(world, entry, optimize, None)
     }
+    /// `effects` is `None` for a foreign-only row and
+    /// `Some(EntryEffects::Pulse(plan))` for a fission worker, which takes
+    /// its worker cell as a trailing word.
     fn compile_with(
         world: &World,
         entry: &str,
         optimize: bool,
-        effects: Option<EntryEffects>,
+        effects: Option<EntryEffects<'_>>,
     ) -> Result<Self, String> {
         let f = world.functions.get(entry).ok_or("unknown entry")?;
         let effects_ok = match effects {
@@ -3028,12 +3124,18 @@ impl WordFunction {
                 .instances
                 .iter()
                 .all(|e| crate::ffi_lowering::is_foreign_effect(&e.name)),
+            Some(EntryEffects::Pulse(_)) => f
+                .effects
+                .instances
+                .iter()
+                .all(crate::check::fission::is_grade),
             Some(EntryEffects::HostIsa(p)) => matches!(f.effects.instances.as_slice(),
                 [effect] if crate::vector::profile_of(effect) == Some(p)),
             _ => f.effects.instances.is_empty(),
         };
         let aggregate = Layout::of(world, &f.result)?.aggregate();
-        let arity = f.params.len() + usize::from(aggregate);
+        let worker = matches!(effects, Some(EntryEffects::Pulse(_)));
+        let arity = f.params.len() + usize::from(aggregate) + usize::from(worker);
         if !effects_ok || f.effects.tail.is_some() || arity > MAX_WORD_FUNCTION_ARGS {
             return Err(format!(
                 "a word function takes at most {MAX_WORD_FUNCTION_ARGS} words and has no effects"
@@ -3073,7 +3175,16 @@ impl WordFunction {
             DefinitionLinkage::Jit,
             &BTreeMap::new(),
         )?;
-        let sig = signature(&m, world, f)?;
+        // A worker's signature carries the trailing cell word, which the
+        // source signature does not.
+        let sig = if worker {
+            m.declarations()
+                .get_function_decl(ids[entry])
+                .signature
+                .clone()
+        } else {
+            signature(&m, world, f)?
+        };
         if sig.params.len() != arity
             || sig.returns.len() != 1
             || sig
@@ -3088,7 +3199,7 @@ impl WordFunction {
         let m = m.link(&jit_runtime_symbols(false))?;
         let code = m.function(ids[entry].as_u32() as usize)? as usize;
         Ok(Self {
-            _module: m,
+            _module: Some(m),
             code,
             arity,
         })
@@ -4001,7 +4112,10 @@ enum ClosureTarget {
     },
     Continuation {
         entry: ir::Block,
+        landing: Option<fission::Landing>,
         control: HandlerControl,
+        reap: Vec<(Rc<GraphScope>, crate::ir::LandingPad)>,
+        exits_end: usize,
     },
 }
 /// A boxed object lent `sink` to a callee inlined for its handler effects
@@ -4027,6 +4141,7 @@ type GraphScope = (
 /// (an inlined graph) or the Cranelift return, through `sret` when present.
 #[derive(Clone)]
 struct ExitTarget {
+    pad: Option<crate::ir::LandingPad>,
     owner: String,
     join: Option<ir::Block>,
     sret: Option<ir::Value>,
@@ -4057,6 +4172,7 @@ struct ExitTarget {
     scalar: Option<aggregates::EnumShape>,
 }
 struct Codegen<'a, 'b, M: Module> {
+    worker_cell: Option<fission::WorkerCell>,
     b: FunctionBuilder<'a>,
     m: &'b mut M,
     world: &'b World,
@@ -4268,6 +4384,7 @@ impl<'a, 'b, M: Module> Codegen<'a, 'b, M> {
         abi: &'b NativeAbi,
     ) -> Self {
         Self {
+            worker_cell: None,
             b,
             m,
             world,
@@ -4748,6 +4865,11 @@ impl<M: Module> Codegen<'_, '_, M> {
         let Type::Function { result, params, .. } = ty else {
             return Err("native indirect call lacks an arrow type".into());
         };
+        // A checked zero-argument projection on a continuation (which
+        // always has a nonempty resume signature) returns Unit.
+        let reap = args.is_empty() && !params.is_empty();
+        let unit = Type::unit();
+        let result = if reap { &unit } else { result.as_ref() };
         let mut prepared = vec![];
         for (index, (arg, (pass, t))) in args.iter().zip(params).enumerate() {
             if *pass == Pass::Inout {
@@ -4826,9 +4948,32 @@ impl<M: Module> Codegen<'_, '_, M> {
                 ClosureTarget::Body { name, params, .. } => {
                     self.invoke_closure_body(&closure, name, params, &prepared)
                 }
-                ClosureTarget::Continuation { entry, control } => {
-                    self.invoke_continuation(*entry, control, result, &prepared, tail)
+                ClosureTarget::Continuation {
+                    reap: pads,
+                    landing,
+                    control,
+                    exits_end,
+                    ..
+                } if reap => {
+                    let value = self.invoke_reap(pads, landing.is_some_and(|l| l.detaches()))?;
+                    if let Some(landing) = landing {
+                        self.detach_fission(*landing);
+                    }
+                    // The cleanup bodies can still borrow these slots. Drop
+                    // the abandoned segment only after its last access,
+                    // leaving the clause's own locals intact.
+                    let clause_exits = self.exits.split_off(*exits_end);
+                    self.box_drop_abort(control.exits_depth)?;
+                    self.seq_drop_exit(control.exits_depth)?;
+                    self.exits.extend(clause_exits);
+                    Ok(value)
                 }
+                ClosureTarget::Continuation {
+                    entry,
+                    control,
+                    landing,
+                    ..
+                } => self.invoke_continuation(*entry, control, result, &prepared, tail, *landing),
             };
             self.inline_depth -= 1;
             let value = value?;
@@ -4846,6 +4991,91 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         Ok(self.control_switch_param(join, 0))
     }
+    fn invoke_reap(
+        &mut self,
+        pads: &[(Rc<GraphScope>, crate::ir::LandingPad)],
+        detached: bool,
+    ) -> Result<ir::Value, String> {
+        for (scope, pad) in pads {
+            for step in &pad.steps {
+                if detached && !step.escrow.is_empty() {
+                    continue;
+                }
+                let f = &self.world.functions[&step.function];
+                self.vars.clone_from(&scope.0);
+                self.local_types.clone_from(&scope.1);
+                self.generic_vars.clone_from(&scope.2);
+                let ticket = crate::check::Place {
+                    root: step.ticket.clone(),
+                    path: vec![],
+                };
+                if let Some(Type::Named(_, types)) = self.local_types.get(&ticket.root) {
+                    self.generic_vars.extend(
+                        f.generics
+                            .iter()
+                            .zip(types)
+                            .map(|(g, t)| (g.name.clone(), t.clone())),
+                    );
+                }
+                let mut params = f.params.clone();
+                let mut args = Vec::new();
+                for (place, param) in std::iter::once(&ticket)
+                    .chain(&step.arguments)
+                    .zip(&mut params)
+                {
+                    param.ty = substitute(&param.ty, &self.generic_vars);
+                    let mut base = place.clone();
+                    let expr = if let Some((lo, hi)) = base
+                        .path
+                        .last()
+                        .and_then(|s| crate::check::fission::interval(s))
+                    {
+                        base.path.pop();
+                        let source = ir_place_expr(&base, Span::default());
+                        let value = self.expr(&source)?;
+                        let lo = self.b.ins().iconst(types::I64, lo as i64);
+                        let hi = self.b.ins().iconst(types::I64, hi as i64);
+                        let view = self.seq_op(
+                            crate::seq::SeqOp::SubSlice,
+                            &[value, lo, hi],
+                            &[self.ty(&source), Type::named("u64"), Type::named("u64")],
+                            &param.ty,
+                            None,
+                        )?;
+                        let name = format!("$reap_view_{}", view.as_u32());
+                        let variable = self.bind_local(view);
+                        self.vars.insert(name.clone(), variable);
+                        self.local_types.insert(name.clone(), param.ty.clone());
+                        Expr {
+                            kind: ExprKind::Name(name),
+                            span: Span::default(),
+                        }
+                    } else {
+                        ir_place_expr(place, Span::default())
+                    };
+                    args.push(Arg {
+                        pass: param.pass,
+                        explicit: true,
+                        projections: vec![],
+                        expr,
+                    });
+                }
+                let closure = NativeClosure {
+                    ty: Type::unit(),
+                    target: ClosureTarget::Body {
+                        name: f.name.clone(),
+                        params: params.clone(),
+                        result: Type::unit(),
+                    },
+                    captures: vec![],
+                    generics: self.generic_vars.clone(),
+                    capabilities: self.capabilities.clone(),
+                };
+                self.invoke_closure_body(&closure, &f.name, &params, &args)?;
+            }
+        }
+        self.default_value(&Type::unit())
+    }
     fn invoke_continuation(
         &mut self,
         entry: ir::Block,
@@ -4853,11 +5083,15 @@ impl<M: Module> Codegen<'_, '_, M> {
         result: &Type,
         args: &[Arg],
         tail: bool,
+        landing: Option<fission::Landing>,
     ) -> Result<ir::Value, String> {
-        let values = args
+        let mut values = args
             .iter()
             .map(|a| self.expr(&a.expr))
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(landing) = landing {
+            values[0] = self.resume_fission(landing, values[0]);
+        }
         let layout = Layout::of(self.world, result)?;
         let result_type = if layout.aggregate() {
             self.m.target_config().pointer_type()
@@ -6677,6 +6911,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             Default::default()
         };
         self.exits.push(ExitTarget {
+            pad: None,
             owner: f.name.clone(),
             join: return_to,
             sret,
@@ -6813,6 +7048,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
                 if let Some(exit) = self.exits.last_mut() {
                     exit.at = Some((i, inst_idx));
+                    exit.pad = f.fission.pads.get(&inst.dest).cloned();
                 }
                 let ty = crate::numeric::default_type(&substitute(&inst.ty, &self.generic_vars));
                 let make = |kind| Expr {
@@ -8469,6 +8705,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     Pass::In => 0,
                     Pass::Inout => 1,
                     Pass::Sink => 2,
+                    Pass::Escrow => Pass::ESCROW_WIRE_TAG,
                     Pass::Out => unreachable!("out destinations cannot reach native lowering"),
                 };
                 facts.flags = type_flags(ty, flags::RESULT_AGGREGATE, flags::RESULT_FUNCTION)?
@@ -12161,7 +12398,13 @@ impl<M: Module> Codegen<'_, '_, M> {
             .find(|c| c.name == op)
             .ok_or("missing native handler clause")?;
         let continuation_pattern = clause.pats.last().ok_or("missing continuation")?;
-        if effect == "Fail" {
+        let drop_on_raise = effect == "Fail"
+            && !self
+                .world
+                .fission
+                .continuations
+                .contains(&crate::check::fission::site(&continuation_pattern.span));
+        if drop_on_raise {
             // `raise` never resumes: the handled body ends here, so what it
             // owns at the failing instruction is dropped.
             self.box_drop_abort(h.control.exits_depth)?;
@@ -12177,7 +12420,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             // point (never reached once `raise` aborts) keeps them.
             self.seq_drop_exit(h.control.exits_depth)?;
         }
-        let unwound: Vec<Vec<SeqDropSlot>> = if effect == "Fail" {
+        let unwound: Vec<Vec<SeqDropSlot>> = if drop_on_raise {
             self.exits
                 .iter_mut()
                 .skip(h.control.exits_depth)
@@ -12254,6 +12497,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
             entry
         };
+        let mut landing = None;
         if let PatternKind::Bind(k) = &continuation_pattern.kind {
             let graph = &self.program.functions
                 [&crate::ir::nested_name("handler_clause", &clause.body.span)];
@@ -12267,11 +12511,24 @@ impl<M: Module> Codegen<'_, '_, M> {
                 &self.generic_vars,
             ));
             let id = self.closures.len() + 1;
+            let pads: Vec<_> = self
+                .exits
+                .iter()
+                .skip(h.control.exits_depth)
+                .rev()
+                .filter_map(|exit| Some((exit.scope.clone(), exit.pad.clone()?)))
+                .collect();
+            if !pads.is_empty() {
+                landing = Some(self.prepare_fission(entry, &h.control, &pads)?);
+            }
             self.closures.push(NativeClosure {
                 ty: ty.clone(),
                 target: ClosureTarget::Continuation {
                     entry,
+                    landing,
                     control: h.control.clone(),
+                    exits_end: self.exits.len(),
+                    reap: pads,
                 },
                 captures: vec![],
                 generics: self.generic_vars.clone(),
@@ -12289,6 +12546,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         let saved = self.handlers.split_off(index);
         let output = self.shared_control("handler_clause", &clause.body)?;
+        if let Some(landing) = landing {
+            self.poll_fission(landing);
+        }
         let output = self.coerce(output, Some(&h.output_type));
         // Leaving the handled body frees the blocks lent inside it (a
         // resumed body has freed them already).

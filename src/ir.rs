@@ -170,6 +170,8 @@ pub struct Block {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct FunctionIr {
+    #[serde(skip_serializing_if = "FissionFrame::is_empty")]
+    pub fission: FissionFrame,
     pub name: String,
     pub params: Vec<Param>,
     pub result: Type,
@@ -190,6 +192,133 @@ pub struct FunctionIr {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub box_drops_before_term: BTreeMap<usize, Vec<crate::fip::FipDrop>>,
 }
+/// Stage 4. The same bytes can serve disjoint suspension points. Each
+/// pad's offsets refer to the aligned subframe, never to CPU stack slots.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FissionFrame {
+    pub bytes: u64,
+    pub pads: BTreeMap<ValueId, LandingPad>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LandingPad {
+    pub steps: Vec<crate::check::fission::ReapStep>,
+    pub storage: Vec<EscrowSubFrame>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EscrowSubFrame {
+    pub place: Place,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+impl EscrowSubFrame {
+    /// The native place's storage for the lifetime of this lease. A
+    /// detached cell has no CPU lease until the terminal completion.
+    pub fn project<'a, T>(
+        &self,
+        cell: &'a mut vesper_fiber_abi::escrow::EscrowCell<T>,
+    ) -> Option<&'a mut [u8]> {
+        let start = usize::try_from(self.offset).ok()?;
+        let end = usize::try_from(self.offset.checked_add(self.bytes)?).ok()?;
+        cell.payload().get_mut(start..end)
+    }
+}
+
+impl LandingPad {
+    pub(crate) fn valid_layout(&self, capacity: u64) -> bool {
+        let mut end = 0;
+        for slot in &self.storage {
+            if slot.offset != end || slot.bytes == 0 {
+                return false;
+            }
+            let Some(next) = end.checked_add(slot.bytes) else {
+                return false;
+            };
+            end = next;
+        }
+        let mut loans = self.steps.iter().flat_map(|s| &s.escrow);
+        end <= capacity
+            && loans.clone().count() == self.storage.len()
+            && loans.all(|loan| {
+                self.storage
+                    .iter()
+                    .any(|s| s.place == loan.place && s.bytes == loan.bytes)
+            })
+            && self
+                .steps
+                .windows(2)
+                .all(|pair| pair[0].acquired >= pair[1].acquired)
+    }
+}
+
+impl FissionFrame {
+    /// Prologue storage for a worker running this function. Frames with
+    /// only synchronous compensation need no cell or ring.
+    pub fn admit<T>(
+        &self,
+        fibers: usize,
+        limit: usize,
+        init: impl FnMut() -> T,
+    ) -> Option<vesper_fiber_abi::escrow::EscrowPool<T>> {
+        if !self.pads.values().all(|p| p.valid_layout(self.bytes)) {
+            return None;
+        }
+        vesper_fiber_abi::escrow::EscrowPool::admit(
+            self.bytes.try_into().ok()?,
+            fibers,
+            limit,
+            init,
+        )
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pads.is_empty()
+    }
+
+    fn lower(
+        &mut self,
+        dest: ValueId,
+        slice: &[crate::check::fission::ReapStep],
+        names: &BTreeMap<String, String>,
+    ) {
+        let rename = |n: &mut String| {
+            if let Some(slot) = names.get(n) {
+                n.clone_from(slot);
+            }
+        };
+        let mut steps = slice.to_vec();
+        let mut storage = Vec::new();
+        for step in &mut steps {
+            rename(&mut step.ticket);
+            for arg in &mut step.arguments {
+                rename(&mut arg.root);
+            }
+            for loan in &mut step.escrow {
+                rename(&mut loan.place.root);
+                storage.push(EscrowSubFrame {
+                    place: loan.place.clone(),
+                    offset: 0,
+                    bytes: loan.bytes,
+                });
+            }
+        }
+        // Pack the most aligned ranges first. The size of each inline
+        // value is a multiple of its alignment. This keeps the subframe
+        // naturally aligned with no padding charged to the byte grade.
+        // Compensation order remains independent of storage order.
+        storage.sort_by_key(|s| std::cmp::Reverse(s.bytes.trailing_zeros()));
+        let mut offset = 0;
+        for slot in &mut storage {
+            slot.offset = offset;
+            offset += slot.bytes;
+        }
+        self.bytes = self.bytes.max(offset);
+        self.pads.insert(dest, LandingPad { steps, storage });
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Program {
     pub functions: BTreeMap<String, FunctionIr>,
@@ -326,6 +455,7 @@ fn lower_bodies<'a>(world: &World, functions: impl IntoIterator<Item = &'a Funct
         }
         if let Some(body) = &f.body {
             let mut l = Lower {
+                fission: FissionFrame::default(),
                 blocks: vec![block()],
                 current: 0,
                 next: 0,
@@ -365,6 +495,7 @@ fn lower_bodies<'a>(world: &World, functions: impl IntoIterator<Item = &'a Funct
             program.functions.insert(
                 f.name.clone(),
                 FunctionIr {
+                    fission: l.fission,
                     name: f.name.clone(),
                     params: f.params.clone(),
                     result: f.result.clone(),
@@ -474,6 +605,7 @@ pub(crate) fn thread_tokens_canonical(program: &mut Program) -> bool {
     canonical
 }
 struct Lower<'a> {
+    fission: FissionFrame,
     blocks: Vec<Block>,
     current: usize,
     next: u32,
@@ -730,7 +862,13 @@ impl Lower<'_> {
                             params: kparams,
                             result: Box::new(output.clone()),
                             effects: outgoing.clone(),
-                            mode: if decl.linear {
+                            mode: if decl.linear
+                                || clause.pats.get(index).is_some_and(|p| {
+                                    self.world
+                                        .fission
+                                        .continuations
+                                        .contains(&crate::check::fission::site(&p.span))
+                                }) {
                                 Mode::Linear
                             } else {
                                 Mode::Affine
@@ -801,6 +939,12 @@ impl Lower<'_> {
             ty = Type::unit();
         }
         let key = (e.span.start, e.span.end);
+        if effect
+            && !matches!(op, Op::Bind { .. } | Op::Read { .. })
+            && let Some(slice) = self.world.fission.slices.get(&key)
+        {
+            self.fission.lower(dest, slice, &self.names);
+        }
         let fallible = matches!(
             op,
             Op::Binary(..) | Op::Unary(..) | Op::Write { .. } | Op::Index(..) | Op::Seq { .. }
@@ -1409,6 +1553,20 @@ impl Lower<'_> {
             } => {
                 let mut receiver = None;
                 let mut capability = None;
+                // Both projections consume the same one-shot value. A resume
+                // always has a result argument, a reap has none.
+                let callee = match &callee.kind {
+                    ExprKind::Field(base, _)
+                        if self
+                            .world
+                            .fission
+                            .projections
+                            .contains(&(e.span.start, e.span.end)) =>
+                    {
+                        base
+                    }
+                    _ => callee,
+                };
                 let name = match &callee.kind {
                     ExprKind::Name(n) if !self.names.contains_key(n) => Some(n.clone()),
                     ExprKind::Field(base, method) => {

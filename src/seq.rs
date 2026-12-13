@@ -832,7 +832,8 @@ pub fn check_world(world: &World) -> Vec<Diagnostic> {
     };
     for f in world.functions.values() {
         for p in &f.params {
-            let top = is_slice_type(&p.ty) && matches!(p.pass, Pass::In | Pass::Inout);
+            let top =
+                is_slice_type(&p.ty) && matches!(p.pass, Pass::In | Pass::Inout | Pass::Escrow);
             let nested = if top {
                 elem(&p.ty).is_some_and(mentions_slice)
             } else {

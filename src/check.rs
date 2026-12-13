@@ -5,6 +5,7 @@ mod clock_ops;
 mod clock_quotient;
 mod contracts;
 pub use contracts::Contracts;
+pub mod fission;
 mod ghost;
 pub(crate) mod modes_4axis;
 mod out_dest;
@@ -98,6 +99,7 @@ pub struct World {
     pub moves: BTreeMap<(usize, usize), Vec<Place>>,
     pub function_results: BTreeMap<String, Type>,
     pub handler_effects: BTreeMap<(usize, usize), Effects>,
+    pub fission: fission::Facts,
     /// Primitive operations which can raise Fail[RuntimeError].
     pub partial_ops: BTreeSet<(usize, usize)>,
     /// Checked integer operations which can raise Fail[ArithOverflow]. Spans
@@ -578,6 +580,7 @@ impl World {
                 moves: BTreeMap::new(),
                 results: world.function_results.clone(),
                 handler_effects: world.handler_effects.clone(),
+                fission: Default::default(),
                 observations: vec![],
                 state_guards: vec![],
                 partial_ops: BTreeSet::new(),
@@ -932,6 +935,7 @@ fn remember_move(causes: &mut Vec<MoveCause>, path: &[String], span: Span) {
 }
 #[derive(Debug, Clone)]
 struct HandlerFrame {
+    fission: bool,
     cap: usize,
     outer: BTreeMap<String, Span>,
     kept: BTreeMap<String, Span>,
@@ -1315,6 +1319,7 @@ fn check_core_round(
             moves: BTreeMap::new(),
             results: BTreeMap::new(),
             handler_effects: BTreeMap::new(),
+            fission: Default::default(),
             observations: vec![],
             state_guards: vec![],
             partial_ops: BTreeSet::new(),
@@ -1373,6 +1378,7 @@ fn check_core_round(
             moves,
             results,
             handler_effects,
+            fission,
             partial_ops,
             overflow_ops,
             uninitialized,
@@ -1396,12 +1402,15 @@ fn check_core_round(
         early_tries = tries;
         for_plans = plans;
         resolved = trait_calls;
-        let changed = world.function_results != results || world.handler_effects != handler_effects;
+        let changed = world.function_results != results
+            || world.handler_effects != handler_effects
+            || world.fission.outward != fission.facts.outward;
         world.types = types.into_map();
         world.calls = calls.into_map();
         world.moves = moves;
         world.function_results = results;
         world.handler_effects = handler_effects;
+        world.fission = fission.facts;
         world.partial_ops = partial_ops;
         world.overflow_ops = overflow_ops;
         world.uninitialized = uninitialized;
@@ -1564,6 +1573,7 @@ struct Checker<'a> {
     moves: BTreeMap<(usize, usize), Vec<Place>>,
     results: BTreeMap<String, Type>,
     handler_effects: BTreeMap<(usize, usize), Effects>,
+    fission: fission::Analysis,
     observations: Vec<(usize, Effects)>,
     state_guards: Vec<(usize, usize, Type, Span)>,
     partial_ops: BTreeSet<(usize, usize)>,
@@ -1986,10 +1996,11 @@ impl Checker<'_> {
     }
     fn valid_effects(&mut self, effects: &Effects, gs: &[Generic], span: Span) {
         if effects.instances.iter().any(|effect| {
-            effect
-                .args
-                .last()
-                .is_some_and(|grade| is_effect_grade(grade.name()))
+            !fission::is_grade(effect)
+                && effect
+                    .args
+                    .last()
+                    .is_some_and(|grade| is_effect_grade(grade.name()))
         }) {
             self.error("E1594", "resource grade requires a function body", span);
             return;
@@ -2001,6 +2012,10 @@ impl Checker<'_> {
         }
         let mut labels = BTreeSet::new();
         for e in &effects.instances {
+            if fission::is_grade(e) {
+                self.grade_declaration(e, effects, span.clone());
+                continue;
+            }
             if let Some(label) = &e.label
                 && !labels.insert(label)
             {
@@ -2071,6 +2086,7 @@ impl Checker<'_> {
         self.generics = f.generics.clone();
         self.valid_generics(&f.generics, f.span.clone());
         self.allowed = f.effects.clone();
+        self.check_reap_declaration(f);
         self.caps = f
             .effects
             .instances
@@ -2290,6 +2306,7 @@ impl Checker<'_> {
         span: Span,
         initialize: bool,
     ) -> Type {
+        self.check_custody(p, env, usage, &span);
         let Some(b) = env.bindings.get(&p.root) else {
             self.error("E0201", format!("unknown binding '{}'", p.root), span);
             return Type::Infer;
@@ -2378,7 +2395,7 @@ impl Checker<'_> {
                 self.diagnostics.push(d);
             }
         }
-        let writes = matches!(usage, Usage::Borrow(Pass::Inout))
+        let writes = matches!(usage, Usage::Borrow(Pass::Inout | Pass::Escrow))
             || (matches!(usage, Usage::Own) && self.mode(&ty) != Mode::Copy);
         // Check the places the child actually uses. The declaration span
         // distinguishes shadowing bindings, even across nested scopes.
@@ -2764,6 +2781,7 @@ impl Checker<'_> {
                             let bound_view = !*mutable
                                 && matches!(pat.kind, PatternKind::Bind(_))
                                 && self.bind_view(value, env, true);
+                            let submission = self.begin_submission(pat, value, env);
                             let storage = matches!(&value.kind, ExprKind::Name(n)
                                 if n == UNINIT && !env.bindings.contains_key(n) && !self.world.functions.contains_key(n));
                             let mut destination = None;
@@ -2868,6 +2886,9 @@ impl Checker<'_> {
                                 }
                             }
                             self.bind(pat, &t, env);
+                            if let Some(loans) = submission {
+                                self.bind_ticket(pat, &t, loans);
+                            }
                             if let PatternKind::Bind(n) = &pat.kind {
                                 let binding = env.binding_mut(n).unwrap();
                                 binding.slot = destination;
@@ -3868,7 +3889,14 @@ impl Checker<'_> {
         {
             return self.check_out_dest(receiver.span.clone());
         }
+        if let Some(ty) = self.project_continuation(callee, types, args, env, &span, expected) {
+            return ty;
+        }
+        let claim = self.check_escrow_call(callee, args, env, &span);
         let result = self.dispatch_call(callee, types, args, env, span, expected);
+        if let Some(key) = claim {
+            self.fission.claiming.remove(&key);
+        }
         for arg in args.iter().filter(|arg| !arg.projections.is_empty()) {
             let site = &arg.expr.span;
             if !self
@@ -4559,6 +4587,19 @@ impl Checker<'_> {
             e.args = e.args.iter().map(|t| substitute(t, &vars)).collect();
             let bound = self.resolve_effect(&e);
             self.require_call_effect(&e, env, span.clone(), f.name == sugar::RESUMPTION);
+            if self.dead == 0
+                && self
+                    .world
+                    .fission
+                    .outward
+                    .get(&f.name)
+                    .is_some_and(|row| row.contains(&e.name))
+            {
+                let target = self.caps.iter().rposition(|c| Some(c) == bound.as_ref());
+                let catcher =
+                    target.and_then(|t| self.handler_frames.iter().rposition(|h| h.cap == t));
+                self.mark_fission(&e.name, catcher);
+            }
             let target = bound.and_then(|e| e.label);
             labels.insert(function_capability(&f.name, i), target.clone());
             if let Some(label) = e.label
@@ -4753,11 +4794,19 @@ impl Checker<'_> {
                     expr.span.clone(),
                 );
             }
+            if param.pass == Pass::Escrow && explicit.is_none() {
+                self.error(
+                    "E0314",
+                    "escrow argument needs an explicit 'escrow' marker",
+                    expr.span.clone(),
+                );
+            }
             let pass = match param.pass {
                 Pass::In => SugarPass::In,
                 Pass::Inout if out => SugarPass::Out,
                 Pass::Inout => SugarPass::Inout,
                 Pass::Sink => SugarPass::Sink,
+                Pass::Escrow => SugarPass::Inout,
                 Pass::Out => SugarPass::Out,
             };
             if let Some(d) = self.sugar.access(&span, expr, pass) {
@@ -5392,6 +5441,10 @@ impl Checker<'_> {
         self.require_call_effect(effect, env, span, false);
     }
     fn require_call_effect(&mut self, effect: &Effect, env: &Env, span: Span, delegated: bool) {
+        if fission::is_grade(effect) {
+            self.require_grade(effect, env, span);
+            return;
+        }
         if self.dead == 0
             && !delegated
             && let Some(d) = self.sugar.effect(&span, effect, self.timer_scope.as_ref())
@@ -5535,6 +5588,7 @@ impl Checker<'_> {
                 span.clone(),
             );
         }
+        let mut slice = Vec::new();
         for (n, b) in env.bindings.iter() {
             if b.slot.is_some() {
                 continue;
@@ -5561,7 +5615,25 @@ impl Checker<'_> {
                 && self.mode(&b.ty) == Mode::Linear
                 && !b.moved.iter().any(Vec::is_empty)
             {
-                self.error("E0402",format!("potentially abortable effect '{effect}' may discard live linear value '{n}'"),span.clone());
+                if let Some(step) = self.reap_step(n, b, env, &span) {
+                    if let Some(frame) = catcher
+                        && step.escrow.iter().any(|loan| {
+                            let root = &loan.place.root;
+                            env.bindings.get(root).is_some_and(|binding| {
+                                self.handler_frames[frame].outer.get(root) == Some(&binding.span)
+                            })
+                        })
+                    {
+                        self.error("E0301", "detaching this loan would expose a quarantined place outside the handler", span.clone());
+                    }
+                    slice.push(step);
+                    continue;
+                }
+                if catcher.is_some_and(|index| self.handler_frames[index].fission) {
+                    self.error("E0301", format!("cannot form the reaper slice for '{effect}': '{n}' has no applicable reap clause"), span.clone());
+                } else {
+                    self.error("E0402",format!("potentially abortable effect '{effect}' may discard live linear value '{n}'"),span.clone());
+                }
                 self.related(b.span.clone(), "live linear binding introduced here");
                 self.help("An abortable checkpoint may discard a continuation that still owns this linear binding.");
             }
@@ -5577,6 +5649,10 @@ impl Checker<'_> {
                     "An abort keeps the caller's place (keep-writes), so every inout parameter must be whole at an abortable checkpoint.",
                 );
             }
+        }
+        if !slice.is_empty() {
+            self.mark_fission(effect, catcher);
+            self.finish_reap_slice(slice, span);
         }
     }
     fn merge(&mut self, env: &mut Env, branches: BranchJoin<'_>, span: Span) {
@@ -6194,6 +6270,7 @@ impl Checker<'_> {
                         p.span.clone(),
                     );
                 }
+                self.check_shadow(n, env, &p.span);
                 if let Some(old) = env.bindings.get(n)
                     && old.pass == Pass::Sink
                     && self.mode(&old.ty) == Mode::Linear
@@ -6700,6 +6777,7 @@ impl Checker<'_> {
         }
         self.caps.push(cap.clone());
         self.handler_frames.push(HandlerFrame {
+            fission: ops.iter().any(fission::uses_projection),
             cap: self.caps.len() - 1,
             outer: env
                 .bindings
@@ -6734,6 +6812,14 @@ impl Checker<'_> {
         // checkpoint; the normal edge sees what the body did with it. They
         // agree only if the body left it as it found it.
         let frame = self.handler_frames.pop().expect("handler frame");
+        let fission = frame.fission;
+        if fission && decl.linear {
+            self.error(
+                "E0405",
+                "continuation fission requires an abortable handler",
+                span.clone(),
+            );
+        }
         for (n, checkpoint) in frame.kept {
             if let (Some(before), Some(after)) = (outer.bindings.get(&n), env.bindings.get(&n))
                 && before.moved != after.moved
@@ -6880,7 +6966,7 @@ impl Checker<'_> {
                 params: resume_params,
                 result: Box::new(out.clone()),
                 effects: resume_effects.clone(),
-                mode: if decl.linear {
+                mode: if decl.linear || fission {
                     Mode::Linear
                 } else {
                     Mode::Affine
@@ -6890,6 +6976,12 @@ impl Checker<'_> {
                 self.error("E0405",format!("operation '{}' clause expects {} patterns (arguments, optional state, continuation)",op.name,ts.len()),op.body.span.clone());
             }
             for (i, (p, t)) in op.pats.iter().zip(ts).enumerate() {
+                if fission && i + 1 == op.pats.len() {
+                    self.fission
+                        .facts
+                        .continuations
+                        .insert(fission::site(&p.span));
+                }
                 let pass = sig.params.get(i).map_or(Pass::Sink, |p| p.pass);
                 if !self.irrefutable(p, &t) {
                     self.error(

@@ -2347,6 +2347,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
                     self.operation_borrow(&arg.expr, param.pass, &param.ty)?
                 }
                 Pass::Out => return unsupported("out operation parameter"),
+                Pass::Escrow => return unsupported("escrow operation parameter"),
             });
         }
         let buffer = self.alloc(values.len());

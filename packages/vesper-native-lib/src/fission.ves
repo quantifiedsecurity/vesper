@@ -1,0 +1,279 @@
+// Native projection adapters for checked workers. The final worker
+// argument points into the calling shard's admitted slab. A null argument
+// selects the lexical cleanup for an ordinary, non-Pulse call.
+use @vesper/codegen-calls::abi::{LayoutFacts};
+use @vesper/cranelift::{
+    DataId, FuncId, SigId, Value, append_block_params_for_function_params, block_param, builder_new,
+    call_conv_default, create_block, data_align, data_func_addr, data_new, data_define,
+    declare_data, declare_function, define_data, define_function, import_data, import_function,
+    import_signature, ins_brif0, ins_call, ins_call_indirect, ins_func_addr, ins_global_value,
+    ins_iadd_imm, ins_iconst, ins_load, ins_return, ins_return1, ins_store, inst_result,
+    linkage_local, mem_trusted, module_get_data, seal_all_blocks, sig_new, sig_param, sig_return,
+    switch_to_block, ty_i64, vals1, vals3
+};
+
+const PADS: Str = "vesper.fission.pads";
+const RESUME: Str = "vesper.fission.resume";
+const REAP: Str = "vesper.fission.reap";
+const STEP: Str = ".step";
+const PROJECT: Str = ".project";
+const WORD: u64 = 8;
+const DESCRIPTOR: u64 = 16;
+const RESUME_IP: i32 = 0;
+const REAP_IP: i32 = 8;
+const CELL: i32 = 0;
+const STEP_IP: i32 = 8;
+const MAILBOX: i64 = 16;
+const COUNT: i32 = 0;
+const POST_ARITY: u64 = 3;
+const POST_PACKET: u32 = 1;
+const POST_STEP: u32 = 2;
+
+fn signature(inout m: Module, args: u64, result: bool) -> SigId eff [Ffi[Cranelift]] {
+    let sig = sig_new(inout m, call_conv_default());
+    for _ in 0..args {
+        sig_param(inout m, sig, ty_i64());
+    }
+    if result {
+        sig_return(inout m, sig, ty_i64());
+    }
+    sig
+}
+
+fn target(inout m: Module, post: bool, sig: SigId) -> Option[FuncId] eff [Ffi[Cranelift]] {
+    let name = if post { REAP } else { RESUME };
+    let id = declare_function(inout m, in name.as_bytes(), linkage_local(), sig);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let entry = create_block(inout b);
+    append_block_params_for_function_params(inout b, entry);
+    switch_to_block(inout b, entry);
+    let first = block_param(inout b, entry, 0);
+    if post {
+        let packet = block_param(inout b, entry, POST_PACKET);
+        let step = block_param(inout b, entry, POST_STEP);
+        ins_store(inout b, mem_trusted(), step, first, STEP_IP);
+        ins_store(inout b, mem_trusted(), packet, first, CELL);
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        ins_return1(inout b, zero);
+    } else {
+        ins_return1(inout b, first);
+    }
+    seal_all_blocks(inout b);
+    if define_function(inout m, id, sink b) {
+        Option::Some(id)
+    } else {
+        Option::None
+    }
+}
+
+// All scalar suspensions have identical targets. The per-cut step in
+// the packet supplies the type-specific capture layout and LIFO code.
+fn descriptor(
+    inout m: Module,
+    resume_sig: SigId,
+    post_sig: SigId
+) -> Option[DataId] eff [Ffi[Cranelift]] {
+    if let Option::Some(id) = module_get_data(inout m, in PADS.as_bytes()) {
+        return Option::Some(id);
+    }
+    let resume = match target(inout m, false, resume_sig) {
+        Option::Some(id) => id,
+        Option::None => return Option::None,
+    };
+    let reap = match target(inout m, true, post_sig) {
+        Option::Some(id) => id,
+        Option::None => return Option::None,
+    };
+    let mut data = match data_new() {
+        Option::Some(d) => d,
+        Option::None => return Option::None,
+    };
+    // Materialize file-backed bytes. A zero-init declaration puts the
+    // pair in BSS, whose contents a static linker is free to discard.
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(DESCRIPTOR, 0);
+    data_define(inout data, in bytes.as_slice());
+    data_align(inout data, WORD);
+    data_func_addr(inout data, in m, wrapping_u32(RESUME_IP), resume);
+    data_func_addr(inout data, in m, wrapping_u32(REAP_IP), reap);
+    let id = declare_data(inout m, in PADS.as_bytes(), linkage_local(), false);
+    if define_data(inout m, id, sink data) {
+        Option::Some(id)
+    } else {
+        Option::None
+    }
+}
+
+fn local(
+    inout m: Module,
+    in symbol: Slice[u8],
+    in suffix: Str,
+    sig: SigId
+) -> FuncId eff [Ffi[Cranelift]] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in symbol);
+    name.extend(in suffix.as_bytes());
+    declare_function(inout m, in name.as_slice(), linkage_local(), sig)
+}
+
+// Packet word zero is the number of distinct terminal CQEs required.
+// The remaining words are inline captures. Aggregate arguments point
+// into the packet, never into the unwound activation.
+fn step(
+    inout m: Module,
+    in symbol: Slice[u8],
+    body: FuncId,
+    in captures: ChunkSeq[LayoutFacts]
+) -> Option[FuncId] eff [Ffi[Cranelift]] {
+    let sig = signature(inout m, 1, false);
+    let id = local(inout m, in symbol, in STEP, sig);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let entry = create_block(inout b);
+    append_block_params_for_function_params(inout b, entry);
+    switch_to_block(inout b, entry);
+    let packet = block_param(inout b, entry, 0);
+    let zero = ins_iconst(inout b, ty_i64(), 0);
+    let mut args = vals1(zero);
+    let mut offset = WORD;
+    for i in 0..captures.len() {
+        if let Option::Some(capture) = captures.try_get(i) {
+            let v = if capture.aggregate {
+                ins_iadd_imm(inout b, packet, wrapping_i64(offset))
+            } else {
+                ins_load(inout b, ty_i64(), mem_trusted(), packet, wrapping_i32(offset))
+            };
+            args.push(v.id);
+            offset = wrapping_add(offset, widen_u64(capture.size));
+        }
+    }
+    let callee = import_function(inout b, inout m, body);
+    ins_call(inout b, callee, in args.as_slice());
+    args.clear();
+    ins_return(inout b, in args.as_slice());
+    seal_all_blocks(inout b);
+    if define_function(inout m, id, sink b) {
+        Option::Some(id)
+    } else {
+        Option::None
+    }
+}
+
+fn indirect(
+    in m: Module,
+    inout b: Builder,
+    pair: DataId,
+    offset: i32,
+    sig: SigId,
+    in args: Slice[u32]
+) eff [Ffi[Cranelift]] {
+    let gv = import_data(inout b, in m, pair);
+    let base = ins_global_value(inout b, ty_i64(), gv);
+    let ip = ins_load(inout b, ty_i64(), mem_trusted(), base, offset);
+    let signature = import_signature(inout b, in m, sig);
+    ins_call_indirect(inout b, signature, ip, in args);
+    let value = inst_result(inout b, 0);
+    ins_return1(inout b, value);
+}
+
+pub fn projection(
+    inout m: Module,
+    in symbol: Slice[u8],
+    post: bool,
+    body: FuncId,
+    sig: SigId,
+    arity: u64,
+    in captures: ChunkSeq[LayoutFacts],
+    tickets: u64
+) -> Option[FuncId] eff [Ffi[Cranelift]] {
+    if arity != wrapping_add(captures.len(), 1) || (post && tickets == 0) {
+        return Option::None;
+    }
+    for i in 0..captures.len() {
+        if let Option::Some(c) = captures.try_get(i) {
+            let bytes = widen_u64(c.size);
+            if bytes == 0 || bytes % WORD != 0 || (!c.aggregate && bytes != WORD) {
+                return Option::None;
+            }
+        }
+    }
+    let resume_sig = signature(inout m, 1, true);
+    let post_sig = signature(inout m, POST_ARITY, true);
+    let pair = match descriptor(inout m, resume_sig, post_sig) {
+        Option::Some(id) => id,
+        Option::None => return Option::None,
+    };
+    let mut worker = body;
+    if post {
+        worker = match step(inout m, in symbol, body, in captures) {
+            Option::Some(id) => id,
+            Option::None => return Option::None,
+        };
+    }
+    let id = local(inout m, in symbol, in PROJECT, sig);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let entry = create_block(inout b);
+    append_block_params_for_function_params(inout b, entry);
+    switch_to_block(inout b, entry);
+    let first = block_param(inout b, entry, 0);
+    let mut args = vals1(first);
+    if post {
+        let detached = create_block(inout b);
+        let lexical = create_block(inout b);
+        ins_brif0(inout b, first, detached, lexical);
+        switch_to_block(inout b, lexical);
+        for i in 1..arity {
+            let v = block_param(inout b, entry, wrapping_u32(i));
+            args.push(v.id);
+        }
+        let callee = import_function(inout b, inout m, body);
+        ins_call(inout b, callee, in args.as_slice());
+        let result = inst_result(inout b, 0);
+        ins_return1(inout b, result);
+        switch_to_block(inout b, detached);
+        let packet = ins_iadd_imm(inout b, first, MAILBOX);
+        let count = ins_iconst(inout b, ty_i64(), wrapping_i64(tickets));
+        ins_store(inout b, mem_trusted(), count, packet, COUNT);
+        let mut offset = WORD;
+        for i in 0..captures.len() {
+            let base = Value { id: args.try_get(wrapping_add(i, 1)).unwrap_or(0) };
+            if let Option::Some(c) = captures.try_get(i) {
+                for j in 0..(widen_u64(c.size) / WORD) {
+                    let v = if c.aggregate {
+                        ins_load(
+                            inout b,
+                            ty_i64(),
+                            mem_trusted(),
+                            base,
+                            wrapping_i32(wrapping_mul(j, WORD))
+                        )
+                    } else {
+                        base
+                    };
+                    ins_store(inout b, mem_trusted(), v, packet, wrapping_i32(offset));
+                    offset = wrapping_add(offset, WORD);
+                }
+            }
+        }
+        let callee = import_function(inout b, inout m, worker);
+        let pointer = ins_func_addr(inout b, ty_i64(), callee);
+        let job = vals3(first, packet, pointer);
+        indirect(in m, inout b, pair, REAP_IP, post_sig, in job.as_slice());
+    } else {
+        indirect(in m, inout b, pair, RESUME_IP, resume_sig, in args.as_slice());
+    }
+    seal_all_blocks(inout b);
+    if define_function(inout m, id, sink b) {
+        Option::Some(id)
+    } else {
+        Option::None
+    }
+}

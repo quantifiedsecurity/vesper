@@ -30,6 +30,7 @@ use std::{
     path::PathBuf,
     process::{self, Command},
 };
+use vesper::check::fission::admission::{Admission, POOL_OPTION};
 use vesper::{
     ast::Diagnostic, check, lean, lsp, native, optimize, parser, proof_commands, runtime::Runtime,
 };
@@ -233,6 +234,7 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
     let mut entry = "main".to_string();
     let mut include_tests = false;
     let mut fuel = DEFAULT_FUEL;
+    let mut escrow_pool = None;
     let mut json = false;
     let mut build_ui = None;
     let mut simple_build_ui = false;
@@ -267,6 +269,14 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
             continue;
         }
         match a.as_str() {
+            POOL_OPTION if command == "check" => {
+                let mut number = || {
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("--escrow-pool requires <max-concurrent-fibers> <capacity-bytes>")
+                };
+                escrow_pool = Some((number()?, number()?));
+            }
             "-o" => output = Some(PathBuf::from(args.next().ok_or("-o requires a path")?)),
             "--emit" => format = args.next().ok_or("--emit requires a format")?,
             "--entry" => entry = args.next().ok_or("--entry requires a name")?,
@@ -616,7 +626,11 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
         }
         Ok(())
     };
-    let check_cache = if command == "check" && loaded.is_some() && !lib.enabled && !lib.any_option()
+    let check_cache = if command == "check"
+        && escrow_pool.is_none()
+        && loaded.is_some()
+        && !lib.enabled
+        && !lib.any_option()
     {
         script_commands::PackageCheck::open(&module, target.as_deref(), target_features.as_deref())
     } else {
@@ -730,6 +744,9 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
         "checked functions",
     );
     if command == "check" {
+        if let Some((fibers, capacity)) = escrow_pool {
+            Admission::for_worker(&checked.world, &entry, fibers, capacity)?;
+        }
         if let Some(cache) = check_cache {
             cache.record();
         }
@@ -788,7 +805,12 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
             if !f.params.is_empty() {
                 return Err("entry function must take no arguments".into());
             }
-            if !f.effects.instances.is_empty() || f.effects.tail.is_some() {
+            if f.effects
+                .instances
+                .iter()
+                .any(|e| !check::fission::is_grade(e))
+                || f.effects.tail.is_some()
+            {
                 return Err("entry must handle all effects".into());
             }
             let mut runtime = Runtime::new(&checked.world);

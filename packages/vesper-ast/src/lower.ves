@@ -71,16 +71,16 @@ use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::tree::{NodeKind};
 use @vesper/front::kinds::{
     k_upper, k_lower, k_float, k_int, k_string, k_struct, k_enum, k_effect, k_impl, k_fn, k_let,
-    k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_self_kw, k_handle, k_state, k_with,
-    k_return, k_match, k_if, k_else, k_true, k_false, k_l_paren, k_r_paren, k_l_brace, k_r_brace,
-    k_l_bracket, k_r_bracket, k_comma, k_semi, k_colon, k_colon_colon, k_dot, k_question, k_at,
-    k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq, k_star_eq, k_slash_eq, k_percent_eq, k_minus_eq,
-    k_plus, k_minus, k_star, k_slash, k_percent, k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or,
-    k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr,
-    k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul,
-    k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap,
-    k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int, k_suffixed_float,
-    k_byte_string, k_coalesce, k_require_some, k_out, k_strong_update
+    k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_escrow, k_reap, k_self_kw, k_handle,
+    k_state, k_with, k_return, k_match, k_if, k_else, k_true, k_false, k_l_paren, k_r_paren,
+    k_l_brace, k_r_brace, k_l_bracket, k_r_bracket, k_comma, k_semi, k_colon, k_colon_colon, k_dot,
+    k_question, k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq, k_star_eq, k_slash_eq,
+    k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent, k_eq_eq, k_ne, k_lt,
+    k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp,
+    k_caret, k_shl, k_shr, k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add,
+    k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen,
+    k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int,
+    k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out, k_strong_update
 };
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
@@ -1004,6 +1004,8 @@ fn ident(inout l: L) -> u32 {
 // `contextual_kind`: keywords that are names wherever a name is expected.
 fn contextual_name(k: u8) -> bool {
     k == k_state()
+        || k == k_reap()
+        || k == k_escrow()
         || k == k_linear()
         || k == k_copy()
         || k == k_affine()
@@ -1157,6 +1159,8 @@ pub fn receiver_marker(pass: u8) -> Str {
         "$receiver_inout"
     } else if pass == EXPLICIT_PASS_BASE +% TyPass::Out {
         OUT_RECEIVER_MARKER
+    } else if pass == EXPLICIT_PASS_BASE +% TyPass::Escrow {
+        "$receiver_escrow"
     } else {
         "$receiver_sink"
     }
@@ -1177,6 +1181,9 @@ fn pass(inout l: L) -> u8 {
     } else if k == k_out() {
         bump(inout l);
         EXPLICIT_PASS_BASE +% TyPass::Out
+    } else if k == k_escrow() {
+        bump(inout l);
+        EXPLICIT_PASS_BASE +% TyPass::Escrow
     } else {
         0
     }
@@ -1321,11 +1328,15 @@ fn generic_params(inout l: L, regions: bool) -> u32 {
     list_from(inout l, m)
 }
 
-fn fields(inout l: L, cli: bool) -> u32 {
+fn fields(inout l: L, cli: bool, owner: u32, generics: u32) -> u32 {
     let m = mark(in l);
     expect(inout l, k_l_brace());
     loop {
         if at(in l, k_r_brace()) || at(in l, k_eof()) {
+            break;
+        }
+        if owner != none() && at(in l, k_reap()) && nth(in l, 1) == k_l_paren() {
+            reap_decl(inout l, owner, generics);
             break;
         }
         if at_word(in l, 0, w_pub())
@@ -1833,7 +1844,7 @@ fn declaration(inout l: L) -> u32 {
         record_decl_modes(inout l, name, modes, mode_start, mode_end);
         let gs = generics(inout l);
         own_type_bounds(inout l, name);
-        let fs = fields(inout l, cli);
+        let fs = fields(inout l, cli, name, gs);
         let v = l.ast.variants.alloc(VariantNode { name: name, fields: fs, named: true });
         let m = mark(in l);
         push(inout l, v.raw());
@@ -1874,7 +1885,7 @@ fn declaration(inout l: L) -> u32 {
             let vname = upper(inout l);
             let named = at(in l, k_l_brace());
             let fs = if named {
-                fields(inout l, false)
+                fields(inout l, false, none(), 0)
             } else if eat(inout l, k_l_paren()) {
                 let fm = mark(in l);
                 let mut n: u64 = 0;
@@ -2190,7 +2201,7 @@ fn trait_ref_node(inout l: L, package: u32, name: u32, args: u32, start: u64, en
     i.raw()
 }
 
-fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkSeq[u32]) {
+fn owner_type(inout l: L, name: u32, generics: u32) -> u32 {
     let mark = mark(in l);
     for i in 0..list_len(in l.ast, generics) {
         let id = list_at(in l.ast, generics, i);
@@ -2201,7 +2212,56 @@ fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkS
         push(inout l, arg);
     }
     let args = list_from(inout l, mark);
-    let self_ty = named(inout l, name, args);
+    named(inout l, name, args)
+}
+
+const REAP_PREFIX: Str = "$reap$";
+const FUNCTION_ITEM: u8 = 2;
+
+fn reap_decl(inout l: L, owner: u32, generics: u32) {
+    let start = cur_start(in l);
+    let before = vals_mark(in l);
+    expect(inout l, k_reap());
+    expect(inout l, k_l_paren());
+    let ps = params(inout l, k_r_paren());
+    expect(inout l, k_r_paren());
+    let self_ty = owner_type(inout l, owner, generics);
+    for i in 0..list_len(in l.ast, ps) {
+        let id = idx_from_raw[ParamNode](list_at(in l.ast, ps, i));
+        if let Option::Some(p) = l.ast.params.get(id) {
+            let mut p = p;
+            if i == 0 {
+                p.ty = self_ty;
+                l.ast.params.set(id, p);
+            }
+            val_declare(inout l, p.name, p.ty, false, none(), p.pass == TyPass::In);
+        }
+    }
+    let effs = effects(inout l);
+    let body = block(inout l);
+    vals_restore(inout l, before);
+    l.buf.clear();
+    l.buf.push_str(in REAP_PREFIX);
+    push_name(inout l, owner);
+    let name = intern_buf(inout l);
+    let result = unit(inout l);
+    let f = l.ast.fns.alloc(FnNode {
+        name,
+        fip: false,
+        generics,
+        params: ps,
+        result,
+        effects: effs,
+        body,
+        start: n32(start),
+        end: n32(l.last)
+    });
+    let item = item_node(inout l, FUNCTION_ITEM, f.raw());
+    l.extra.push(item);
+}
+
+fn request_derivations(inout l: L, name: u32, generics: u32, in requests: ChunkSeq[u32]) {
+    let self_ty = owner_type(inout l, name, generics);
     for i in 0..requests.len() {
         let id = u32_at(in requests, i);
         let trait_ref = l.ast.trait_refs.get_or(
@@ -3562,7 +3622,14 @@ fn value_enum(inout l: L, name: u32) -> u32 {
     first
 }
 
-const PASS_MODE_MASK: u8 = 3;
+// The written-pass encoding is biased, not a two-bit field.
+fn pass_mode(written: u8) -> u8 {
+    if written >= EXPLICIT_PASS_BASE {
+        written -% EXPLICIT_PASS_BASE
+    } else {
+        written
+    }
+}
 
 fn params(inout l: L, end: u8) -> u32 {
     let m = mark(in l);
@@ -3572,7 +3639,7 @@ fn params(inout l: L, end: u8) -> u32 {
         }
         let start = cur_start(in l);
         let ghost = ghost_type_modifier(inout l);
-        let mut ps = pass(inout l) & PASS_MODE_MASK;
+        let mut ps = pass_mode(pass(inout l));
         let name = lower(inout l);
         let selector = if node_ahead(in l, NodeKind::ParamIndex) {
             param_index(inout l)
@@ -3596,7 +3663,7 @@ fn params(inout l: L, end: u8) -> u32 {
             for i in 0..count {
                 let branch = list_at(in l.ast, branches, wrapping_mul(i, PROJECTION_BRANCH_WORDS));
                 marked = marked || branch != 0;
-                let mode = wrapping_u8(branch) & PASS_MODE_MASK;
+                let mode = pass_mode(wrapping_u8(branch));
                 if mode == TyPass::Out || (mode == TyPass::Inout && ps != TyPass::Out) {
                     ps = mode;
                 }
@@ -4013,7 +4080,7 @@ fn function_signature(inout l: L, md: u8) -> u32 {
             break;
         }
         let ghost = ghost_type_modifier(inout l);
-        let ps = pass(inout l) & PASS_MODE_MASK;
+        let ps = pass_mode(pass(inout l));
         let t = parameter_type(inout l);
         let t = wrap_ghost_type(inout l, t, ghost);
         push(inout l, widen_u32(ps));
@@ -6225,14 +6292,14 @@ fn args(inout l: L) -> u32 {
         } else {
             value
         };
-        let mut mode = ps & PASS_MODE_MASK;
+        let mut mode = pass_mode(ps);
         let projections = if at(in l, k_dot()) && nth(in l, 1) == k_l_brace() {
             bump(inout l);
             let written = place_tree(inout l, ps);
             let rows = mark(in l);
             for i in 0..(list_len(in l.ast, written) / PROJECTION_BRANCH_WORDS) {
                 let at = wrapping_mul(i, PROJECTION_BRANCH_WORDS);
-                let branch = list_at(in l.ast, written, at) & widen_u32(PASS_MODE_MASK);
+                let branch = widen_u32(pass_mode(wrapping_u8(list_at(in l.ast, written, at))));
                 if branch == widen_u32(TyPass::Out)
                     || (branch == widen_u32(TyPass::Inout) && mode != TyPass::Out)
                 {
@@ -7227,6 +7294,21 @@ pub fn lower_source(in source: Str) -> L {
 }
 
 test {
+    fn test_reap_and_escrow_lower_without_losing_the_pass() -> bool {
+        let source = "linear struct Ticket { reap: u64, reap(sink self, escrow page: u64) eff [IoReap @ <= 1] { let Ticket { reap } = self; } }";
+        let lowered = lower_source(in source);
+        if lowered.p.d.code.len() != 0 || lowered.desync != 0 || lowered.ast.fns.len() != 1 {
+            return false;
+        }
+        let f = fn_at(in lowered, 0);
+        let id = list_at(in lowered.ast, f.params, 1);
+        if let Option::Some(p) = lowered.ast.params.get(idx_from_raw[ParamNode](id)) {
+            return p.pass == TyPass::Escrow
+                && lowered.ast.names.symbol_eq(symbol_from_id(f.name), in "$reap$Ticket");
+        }
+        false
+    }
+
     fn test_standalone_generator_lowers_suffixed_range_before_checking() -> bool {
         let source = "gen fn items() -> u8 { for item in 254..=255u8 { yield item; } }";
         let lowered = lower_source(in source);

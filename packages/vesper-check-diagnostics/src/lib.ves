@@ -98,6 +98,7 @@ use self::modes_4axis::{has_modal, has_ghost, needs_capsule};
 use self::modal_check::{check_modal};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refinements::{check_refinements};
+use self::fission::{Fission, elaborate, fission_message};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::builtin_prelude::{
     Builtins, DeriveErrors, Injection, ModuleBuiltins, ModuleInjection, builtins_in_module,
@@ -3745,6 +3746,115 @@ fn append_binding_name(inout bytes: ChunkSeq[u8], in name: Str) {
 // module's `dyn` parameters are lowered first (`dyn_trait::lower`,
 // `dyn_lower.ves`); the lowering's own diagnostics are the answer when it
 // rejects the module.
+fn choice_label(inout d: Diags, inout row: Diag, start: u32, end: u32, in label: Str) {
+    let (a, b) = add_text(inout d, in label.as_bytes());
+    d.rels.push(Rel { start: widen_u64(start), end: widen_u64(end), a, b });
+    row.rel_n = wrapping_add(row.rel_n, 1);
+}
+
+fn choice_evidence(
+    in a: Ast,
+    inout d: Diags,
+    inout row: Diag,
+    pattern: u32,
+    first: u32,
+    second: u32,
+    in binding: Str,
+    in cause: Str,
+    in help: Str
+) {
+    if let Option::Some(k) = a.pats.at(widen_u64(pattern)) {
+        choice_label(inout d, inout row, k.start, k.end, in binding);
+    }
+    if first != none() {
+        let x = expr_at(in a, first);
+        choice_label(inout d, inout row, x.start, x.end, in cause);
+    }
+    if second != none() {
+        let x = expr_at(in a, second);
+        choice_label(inout d, inout row, x.start, x.end, in cause);
+    }
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+}
+
+fn report_fission(in a: Ast, inout d: Diags, rejection: GateDiagnostic) {
+    let message = fission_message(in a, rejection.reason);
+    let mut row = new_diag(
+        inout d,
+        in gate_code(rejection.reason).as_bytes(),
+        in message.as_bytes(),
+        rejection.start,
+        rejection.end
+    );
+    match rejection.reason {
+        GateReason::NoReaper(_, _, pat) =>
+            choice_evidence(
+                in a,
+                inout d,
+                inout row,
+                pat,
+                none(),
+                none(),
+                in LIVE_BINDING,
+                in "",
+                in ABORT_HELP
+            ),
+        GateReason::DroppedChoice(_, pat) =>
+            choice_evidence(
+                in a,
+                inout d,
+                inout row,
+                pat,
+                none(),
+                none(),
+                in UNCONSUMED_BINDING,
+                in "",
+                in UNCONSUMED_HELP
+            ),
+        GateReason::ShadowChoice(_, pat) =>
+            choice_evidence(
+                in a,
+                inout d,
+                inout row,
+                pat,
+                none(),
+                none(),
+                in SHADOW_BINDING,
+                in "",
+                in SHADOW_HELP
+            ),
+        GateReason::MovedChoice(_, pat, previous) =>
+            choice_evidence(
+                in a,
+                inout d,
+                inout row,
+                pat,
+                previous,
+                none(),
+                in MOVED_BINDING,
+                in MOVED_CAUSE,
+                in MOVED_HELP
+            ),
+        GateReason::PartialChoice(_, pat, left, right) =>
+            choice_evidence(
+                in a,
+                inout d,
+                inout row,
+                pat,
+                left,
+                right,
+                in UNCONSUMED_BINDING,
+                in BRANCH_CAUSE,
+                in BRANCH_HELP
+            ),
+        _ => {},
+    }
+    d.rows.push(row);
+}
+
 fn checked_core(
     in source: Str,
     in a: Ast,
@@ -3780,6 +3890,31 @@ fn checked_core(
 }
 
 fn checked_prepared(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    match elaborate(in a, source.len(), true) {
+        Fission::FissionRejected(rejection, more) => {
+            report_fission(in a, inout d, rejection);
+            for i in 0..more.len() {
+                if let Option::Some(other) = more.try_get(i) {
+                    report_fission(in a, inout d, other);
+                }
+            }
+            ChunkSeq::new[u8]()
+        },
+        Fission::FissionChecked(module) =>
+            checked_expanded(in source, in module, standalone, builtin_from, scan_len, inout d),
+        Fission::FissionOrdinary =>
+            checked_expanded(in source, in a, standalone, builtin_from, scan_len, inout d),
+    }
+}
+
+fn checked_expanded(
     in source: Str,
     in a: Ast,
     standalone: bool,

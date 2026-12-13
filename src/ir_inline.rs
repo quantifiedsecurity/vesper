@@ -561,6 +561,9 @@ fn inlinable(world: &World, f: &FunctionIr) -> Result<(), &'static str> {
     };
     let refuse = |c: bool, why| if c { Err(why) } else { Ok(()) };
     refuse(source.fip, "fip")?;
+    // Suspension descriptors refer to the callee's value and slot ids.
+    // Splicing its blocks without remapping the pads loses cleanup edges.
+    refuse(!f.fission.is_empty(), "fission landing pads")?;
     // A `dyn` function has one body shared by every vtable (§7.1).
     refuse(
         world.dyn_objects.params.contains_key(&f.name),
@@ -715,6 +718,7 @@ fn instance(world: &World, callee: &FunctionIr, span: &Span) -> Option<FunctionI
 /// values, keep their calls.
 fn caller_eligible(world: &World, f: &FunctionIr) -> bool {
     world.functions.get(&f.name).is_none_or(|s| !s.fip)
+        && f.fission.is_empty()
         && f.fip_call_slots.is_empty()
         && f.fip_join_slots.is_empty()
         && f.box_drops_before_inst.is_empty()
@@ -843,6 +847,7 @@ fn site_bindings(
                 None => return Err("borrowed sequence argument is not a local place"),
             },
             Pass::In | Pass::Sink => Binding::Bind(a.value),
+            Pass::Escrow => return Err("escrow loan requires a stable frame"),
             Pass::Out => unreachable!("out destinations cannot reach inlining"),
         });
     }

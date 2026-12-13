@@ -205,6 +205,7 @@ fn rewrite(
         let text = match marker.pass {
             Pass::Inout => "inout ",
             Pass::Sink => "sink ",
+            Pass::Escrow => "escrow ",
             Pass::Out => "out ",
             Pass::In => continue,
         };

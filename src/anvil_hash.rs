@@ -512,6 +512,7 @@ fn hash_pass(h: &mut blake3::Hasher, pass: Pass) {
             Pass::In => 0,
             Pass::Inout => 1,
             Pass::Sink => 2,
+            Pass::Escrow => Pass::ESCROW_WIRE_TAG as u8,
             Pass::Out => Pass::OUT_WIRE_TAG as u8,
         },
     );

@@ -9,17 +9,17 @@
 use self::{Tokens, Diags, P, Ex};
 use self::kinds::{
     TokenSentinel, k_upper, k_lower, k_float, k_int, k_string, k_struct, k_enum, k_effect, k_impl,
-    k_fn, k_let, k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_self_kw, k_handle,
-    k_state, k_with, k_return, k_match, k_if, k_else, k_true, k_false, k_l_paren, k_r_paren,
-    k_l_brace, k_r_brace, k_l_bracket, k_r_bracket, k_comma, k_semi, k_colon, k_colon_colon, k_dot,
-    k_question, k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq, k_star_eq, k_slash_eq,
-    k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent, k_eq_eq, k_ne, k_lt,
-    k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot, k_dot_dot_eq, k_amp,
-    k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq, kind_name, k_caret_eq,
-    k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul,
-    k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating, k_character,
-    k_byte, k_suffixed_int, k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out,
-    k_strong_update
+    k_fn, k_let, k_copy, k_affine, k_linear, k_eff, k_in, k_inout, k_sink, k_escrow, k_reap,
+    k_self_kw, k_handle, k_state, k_with, k_return, k_match, k_if, k_else, k_true, k_false,
+    k_l_paren, k_r_paren, k_l_brace, k_r_brace, k_l_bracket, k_r_bracket, k_comma, k_semi, k_colon,
+    k_colon_colon, k_dot, k_question, k_at, k_at_at, k_arrow, k_fat_arrow, k_eq, k_plus_eq,
+    k_star_eq, k_slash_eq, k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent,
+    k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot,
+    k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq,
+    kind_name, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add,
+    k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap, k_cast_check,
+    k_cast_saturating, k_character, k_byte, k_suffixed_int, k_suffixed_float, k_byte_string,
+    k_coalesce, k_require_some, k_out, k_strong_update
 };
 use self::util::{integer_suffix_start};
 use self::words::{
@@ -810,6 +810,8 @@ fn reserved_word(k: u8) -> bool {
 // and `handle` starts a handler before its effect or label.
 fn contextual_name(k: u8) -> bool {
     k == k_state()
+        || k == k_reap()
+        || k == k_escrow()
         || k == k_linear()
         || k == k_copy()
         || k == k_affine()
@@ -904,7 +906,7 @@ fn mode(inout p: P) -> bool {
 // `Parser::pass`: consume an optional pass marker.
 fn pass(inout p: P) -> bool {
     let k = kind(in p);
-    if k == k_in() || k == k_inout() || k == k_sink() || k == k_out() {
+    if k == k_in() || k == k_inout() || k == k_sink() || k == k_out() || k == k_escrow() {
         bump(inout p);
         true
     } else {
@@ -1030,10 +1032,29 @@ fn generic_params(inout p: P, regions: bool) -> bool {
     any
 }
 
-fn fields(inout p: P, cli: bool) {
+fn fields(inout p: P, cli: bool, allow_reap: bool) {
     expect(inout p, k_l_brace());
     loop {
         if at(in p, k_r_brace()) || at(in p, k_eof()) {
+            break;
+        }
+        if allow_reap && at(in p, k_reap()) && nth(in p, 1) == k_l_paren() {
+            let vals = p.vals_trail.len();
+            let mark = p.binds.len();
+            expect(inout p, k_reap());
+            expect(inout p, k_l_paren());
+            if !at(in p, k_sink()) || nth(in p, 1) != k_self_kw() {
+                err(inout p, in "a reap declaration must begin with 'sink self'");
+            }
+            if nth(in p, 2) == k_colon() || nth(in p, 2) == k_dot() {
+                err(inout p, in "expected unannotated 'sink self' in reap");
+            }
+            params(inout p, k_r_paren());
+            bind_values(inout p, mark);
+            expect(inout p, k_r_paren());
+            effects(inout p);
+            block(inout p);
+            vals_restore(inout p, vals);
             break;
         }
         if at_word(in p, 0, w_pub())
@@ -1480,7 +1501,7 @@ fn declaration(inout p: P) -> bool {
         }
         p.binds.truncate(mark);
         p.pending.clear();
-        fields(inout p, cli);
+        fields(inout p, cli, true);
         true
     } else if k == k_enum() {
         bump(inout p);
@@ -1524,7 +1545,7 @@ fn declaration(inout p: P) -> bool {
             }
             upper(inout p);
             if at(in p, k_l_brace()) {
-                fields(inout p, false);
+                fields(inout p, false, false);
             } else if eat(inout p, k_l_paren()) {
                 loop {
                     if at(in p, k_r_paren()) || at(in p, k_eof()) {
@@ -2001,6 +2022,7 @@ fn params(inout p: P, end: u8) {
             || next == k_in()
             || next == k_inout()
             || next == k_out()
+            || next == k_escrow()
             || next == k_sink())
             && ghost_type_modifier(inout p);
         let inout_mode = at(in p, k_inout());

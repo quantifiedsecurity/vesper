@@ -7670,6 +7670,7 @@ fn rust_markers(source: &str) -> Option<String> {
         let pass = match m.pass {
             Pass::Inout => PASS_INOUT,
             Pass::Sink => PASS_SINK,
+            Pass::Escrow => Pass::ESCROW_WIRE_TAG as _,
             Pass::Out => Pass::OUT_WIRE_TAG as _,
             Pass::In => unreachable!(),
         };

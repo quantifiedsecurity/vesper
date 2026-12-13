@@ -278,6 +278,7 @@ fn dispatch(
     program.functions.insert(
         stream.next.clone(),
         FunctionIr {
+            fission: Default::default(),
             name: stream.next.clone(),
             params,
             result,

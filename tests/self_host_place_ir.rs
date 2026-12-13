@@ -628,6 +628,7 @@ fn vesper_json_covers_edge_cases() {
     ];
 
     let func = FunctionIr {
+        fission: Default::default(),
         name: "f".into(),
         params: vec![Param {
             name: "p".into(),

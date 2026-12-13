@@ -239,13 +239,14 @@ impl<'a> Walk<'a> {
             let access = match ctx {
                 Ctx::Value if pass == Pass::Sink && whole => Access::Consume,
                 Ctx::Value | Ctx::Arg(Pass::In) => Access::Read,
-                Ctx::Write | Ctx::Arg(Pass::Inout | Pass::Out) => Access::Write,
+                Ctx::Write | Ctx::Arg(Pass::Inout | Pass::Out | Pass::Escrow) => Access::Write,
                 Ctx::Arg(Pass::Sink) if pass == Pass::Sink => Access::Consume,
                 Ctx::Arg(Pass::Sink) => Access::Read,
                 Ctx::Receiver => match pass {
                     Pass::In => Access::Read,
                     Pass::Inout => Access::Write,
                     Pass::Sink => Access::Consume,
+                    Pass::Escrow => Access::Write,
                     Pass::Out => Access::Write,
                 },
             };

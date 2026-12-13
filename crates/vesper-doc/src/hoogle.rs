@@ -229,6 +229,7 @@ pub(crate) fn pass_text(p: Pass) -> &'static str {
         Pass::In => IN_KEYWORD,
         Pass::Inout => INOUT_KEYWORD,
         Pass::Sink => SINK_KEYWORD,
+        Pass::Escrow => "escrow",
         Pass::Out => "out",
     }
 }

@@ -306,6 +306,9 @@ impl Flow<'_, '_> {
                                 Pass::Inout => SugarPass::Inout,
                                 Pass::Sink => SugarPass::Sink,
                                 Pass::Out => SugarPass::Out,
+                                Pass::Escrow => {
+                                    return Err("sugar cannot introduce an escrow loan".into());
+                                }
                             },
                         )?;
                     }

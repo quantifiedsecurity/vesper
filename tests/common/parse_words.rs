@@ -287,6 +287,7 @@ fn pass(p: u64) -> Pass {
         0 => Pass::In,
         1 => Pass::Inout,
         2 => Pass::Sink,
+        Pass::ESCROW_WIRE_TAG => Pass::Escrow,
         Pass::OUT_WIRE_TAG => Pass::Out,
         other => panic!("vesper-hybrid: pass {other}"),
     }

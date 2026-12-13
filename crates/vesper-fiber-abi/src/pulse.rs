@@ -40,6 +40,7 @@
 //! be recovered with [`NativeRuntime::take_retained`].
 use crate::abi::exit;
 use crate::abi::{OP_READ, OP_YIELD, WORD_BYTES};
+use crate::escrow::{NativeLease, PulseWorkerShard, ReapStep, ReapToken};
 use crate::fiber::{Exit, Fiber, Outcome, Parked, Resumption};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -121,6 +122,7 @@ pub struct RetainedTask {
 
 #[derive(Default)]
 struct ScopeState {
+    shard: Option<PulseWorkerShard>,
     cancelled: bool,
     live: BTreeSet<u64>,
     records: Vec<TaskRecord>,
@@ -134,6 +136,7 @@ type Scope = Rc<RefCell<ScopeState>>;
 
 /// A scheduled native fiber plus the resources its operations use.
 pub struct NativeTask {
+    escrow: Option<NativeLease>,
     /// `None` only transiently inside `resume`, or after `into_owner`.
     state: Option<State>,
     file: Option<File>,
@@ -163,6 +166,9 @@ impl Drop for NativeTask {
             let id = self.fiber_id();
             scope.live.remove(&id);
             scope.dropped.push(id);
+            if let Some(lease) = self.escrow.take() {
+                scope.shard.as_mut().expect("admitted worker").detach(lease);
+            }
         }
         // The fiber's own Drop then runs its best-effort fallback.
     }
@@ -176,6 +182,7 @@ impl NativeTask {
             .as_ref()
             .is_some_and(|f| !f.metadata().is_ok_and(|m| m.is_file()));
         Self {
+            escrow: None,
             state: Some(State::Fresh(fiber)),
             file,
             read_offset: 0,
@@ -212,6 +219,10 @@ impl NativeTask {
     /// Take the live owner and the task's file out of the task. `None` only
     /// for a task that no longer owns a fiber.
     pub fn into_owner(mut self) -> Option<(TaskOwner, Option<File>)> {
+        // A fiber bound to a shard cannot leave it with a live loan.
+        if self.escrow.is_some() {
+            return None;
+        }
         let owner = match self.state.take()? {
             State::Fresh(f) => TaskOwner::Created(f),
             State::Parked(k) => TaskOwner::Parked(k),
@@ -221,9 +232,18 @@ impl NativeTask {
     fn scope_cancelled(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.borrow().cancelled)
     }
-    fn record_exit(&self, e: &Exit) {
+    fn record_exit(&mut self, e: &Exit) {
         if let Some(scope) = &self.scope {
             let mut scope = scope.borrow_mut();
+            if let Some(lease) = self.escrow.take() {
+                let shard = scope.shard.as_mut().expect("admitted worker");
+                if self.cancel.is_some() || e.status != exit::COMPLETE {
+                    shard.detach(lease);
+                } else if let Err(lease) = shard.claim(lease) {
+                    // A return with outstanding I/O still owes compensation.
+                    shard.detach(lease);
+                }
+            }
             scope.live.remove(&e.fiber_id);
             scope.records.push(TaskRecord {
                 fiber_id: e.fiber_id,
@@ -628,6 +648,43 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
         self.scheduler.spawn(task);
         id
     }
+    /// Install a pre-admitted worker before scheduling any fissioned task.
+    pub fn with_escrow(driver: D, shard: PulseWorkerShard) -> Self {
+        let runtime = Self::new(driver);
+        runtime.scope.borrow_mut().shard = Some(shard);
+        runtime
+    }
+
+    /// Reserve before submission. When saturated the caller retains both
+    /// owners and can exert backpressure without a heap fallback.
+    pub fn spawn_with_escrow(
+        &mut self,
+        owner: &mut Option<(Fiber, Option<File>)>,
+        step: ReapStep,
+        prepare: impl FnOnce(&mut Fiber, &mut [u8]),
+    ) -> Option<(u64, ReapToken)> {
+        let (fiber, _) = owner.as_mut()?;
+        let (lease, token) = self
+            .scope
+            .borrow_mut()
+            .shard
+            .as_mut()?
+            .acquire(step, |payload| prepare(fiber, payload))?;
+        let (fiber, file) = owner.take()?;
+        let mut task = NativeTask::scoped(fiber, file, &self.scope);
+        task.escrow = Some(lease);
+        let id = task.fiber_id();
+        self.scheduler.spawn(task);
+        Some((id, token))
+    }
+
+    pub fn pending_reapers(&self) -> usize {
+        self.scope
+            .borrow()
+            .shard
+            .as_ref()
+            .map_or(0, PulseWorkerShard::pending)
+    }
     pub fn scheduler(&mut self) -> &mut Scheduler<NativeTask, D> {
         &mut self.scheduler
     }
@@ -636,9 +693,16 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
     }
     /// Run one scheduler tick and collect its results.
     pub fn tick(&mut self, wait: bool) -> io::Result<bool> {
-        let ran = self.scheduler.tick(wait);
+        let ran = self.scheduler.tick(wait && self.pending_reapers() == 0);
         self.collect();
-        ran
+        let reaped = self
+            .scope
+            .borrow_mut()
+            .shard
+            .as_mut()
+            .and_then(PulseWorkerShard::poll_one)
+            .is_some_and(|poll| poll.is_ready());
+        ran.map(|ran| ran || reaped)
     }
     fn collect(&mut self) {
         while let Some(bytes) = self.scheduler.take_completed() {
@@ -687,7 +751,7 @@ impl<D: Driver<NativeTask>> NativeRuntime<D> {
         wait: bool,
     ) -> Result<Drained<D>, Box<IncompleteShutdown<D>>> {
         let mut ticks = 0;
-        while !self.scheduler.is_idle() {
+        while !self.scheduler.is_idle() || self.pending_reapers() != 0 {
             if ticks == budget {
                 let pending = self.live();
                 return Err(self.incomplete(Incomplete::BudgetExhausted { pending }));

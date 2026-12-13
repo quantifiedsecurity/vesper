@@ -73,6 +73,7 @@ pub fn pass_word(p: Pass) -> u64 {
         Pass::In => 0,
         Pass::Inout => 1,
         Pass::Sink => 2,
+        Pass::Escrow => Pass::ESCROW_WIRE_TAG as _,
         Pass::Out => Pass::OUT_WIRE_TAG as _,
     }
 }

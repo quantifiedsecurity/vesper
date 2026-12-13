@@ -289,6 +289,7 @@ impl Template {
             return None;
         }
         Some(FunctionIr {
+            fission: Default::default(),
             name: function.name.clone(),
             params: function.params.clone(),
             result: self.result.clone(),

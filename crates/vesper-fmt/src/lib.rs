@@ -895,6 +895,7 @@ fn ends_operand(kind: K) -> bool {
     matches!(
         kind,
         K::Lower
+            | K::Reap
             | K::Upper
             | K::Int
             | K::Float

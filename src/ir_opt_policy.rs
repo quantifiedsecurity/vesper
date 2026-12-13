@@ -484,6 +484,7 @@ fn surrogate<'a>(
     blocks: impl IntoIterator<Item = &'a ir::Block>,
 ) -> (FunctionIr, Vec<Vec<ir::ValueId>>) {
     let mut s = FunctionIr {
+        fission: Default::default(),
         name: surrogate_name(&f.name),
         params: f.params.clone(),
         result: f.result.clone(),

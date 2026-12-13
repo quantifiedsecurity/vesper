@@ -535,6 +535,7 @@ pub fn linear_edges(
             (Pass::Sink, TERMINAL_SYM) => PASS_TERMINAL_SINK,
             (Pass::Sink, _) => PASS_SINK_STEP,
             (Pass::In, _) => return Err("borrowed typestate edge in a validated graph".into()),
+            (Pass::Escrow, _) => PASS_INOUT_STEP,
             (Pass::Out, _) => return Err("out typestate edge in a validated graph".into()),
         };
         edges.push(LinearEdge {

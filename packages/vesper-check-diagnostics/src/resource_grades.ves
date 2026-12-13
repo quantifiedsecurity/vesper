@@ -1,0 +1,124 @@
+use @vesper/ast::{
+    Ast, EffectNode, BOUNDED_EFFECT_GRADE_NAME, EX_LITERAL, LIT_INT, TYPE_PART_I_EXPR, expr_at,
+    list_at, list_len, lit_at, none, type_at, type_name
+};
+use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
+use @vesper/ast::lower::{lower_source};
+
+pub const ESCROW_MEM: Str = "EscrowMem";
+pub const IO_REAP: Str = "IoReap";
+
+pub fn symbol(in a: Ast, in name: Str) -> u32 {
+    match a.names.lookup(in name) {
+        Option::Some(s) => s.id(),
+        Option::None => none(),
+    }
+}
+
+// Read the bound from the AST before collection. The regular checker
+// type stream encodes Part I expressions as inference holes.
+fn bound(in a: Ast, effect: EffectNode, marker: u32) -> Option[u64] {
+    if marker == none() || effect.label != none() || list_len(in a, effect.args) != 1 {
+        return Option::None;
+    }
+    let grade = list_at(in a, effect.args, 0);
+    if type_name(in a, grade) != marker {
+        return Option::None;
+    }
+    let operands = type_at(in a, grade).b;
+    if list_len(in a, operands) != 1 {
+        return Option::None;
+    }
+    let operand = type_at(in a, list_at(in a, operands, 0));
+    if operand.kind != TYPE_PART_I_EXPR {
+        return Option::None;
+    }
+    let expression = expr_at(in a, operand.a);
+    if expression.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let number = lit_at(in a, expression.a);
+    if number.kind != LIT_INT || number.neg || number.hi != 0 {
+        return Option::None;
+    }
+    Option::Some(number.bits)
+}
+
+pub fn ceiling(in a: Ast, row: u32, in name: Str) -> u64 {
+    let wanted = symbol(in a, in name);
+    if wanted != none() {
+        if let Option::Some(r) = a.effects.at(widen_u64(row)) {
+            for i in 0..list_len(in a, r.instances) {
+                let id = list_at(in a, r.instances, i);
+                if let Option::Some(e) = a.effect_nodes.at(widen_u64(id)) {
+                    if e.name == wanted {
+                        return bound(in a, e, symbol(in a, in BOUNDED_EFFECT_GRADE_NAME))
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn quarantine_rows(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
+    let memory = symbol(in a, in ESCROW_MEM);
+    let io = symbol(in a, in IO_REAP);
+    if memory == none() && io == none() {
+        return false;
+    }
+    let marker = symbol(in a, in BOUNDED_EFFECT_GRADE_NAME);
+    let mut found = false;
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if let Option::Some(row) = a.effects.at(widen_u64(f.effects)) {
+                let mut seen_mem = false;
+                let mut seen_io = false;
+                for j in 0..list_len(in a, row.instances) {
+                    let index = list_at(in a, row.instances, j);
+                    if let Option::Some(effect) = a.effect_nodes.at(widen_u64(index)) {
+                        if effect.name != memory && effect.name != io {
+                            continue;
+                        }
+                        found = true;
+                        let mem = effect.name == memory;
+                        let duplicate = if mem { seen_mem } else { seen_io };
+                        seen_mem = seen_mem || mem;
+                        seen_io = seen_io || !mem;
+                        if !duplicate {
+                            if let Option::Some(_) = bound(in a, effect, marker) {
+                                continue;
+                            }
+                        }
+                        let reason = if mem {
+                            GateReason::InvalidEscrowMem
+                        } else {
+                            GateReason::InvalidIoReap
+                        };
+                        reject_gate(inout result, reason, widen_u64(f.start), widen_u64(f.end));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+test {
+    // @case valid(in "fn worker() eff [EscrowMem @ <= 4096, IoReap @ <= 1] {}", true, false)
+    // @case duplicate(in "fn worker() eff [IoReap @ <= 1, IoReap @ <= 2] {}", true, true)
+    // @case negative(in "fn worker() eff [EscrowMem @ <= -1] {}", true, true)
+    // @case other(in "fn worker() eff [Stack @ <= 8] {}", false, false)
+    fn test_quarantine_bounds(in source: Str, expected: bool, rejected: bool) -> bool {
+        let lowered = lower_source(in source);
+        let mut result: Option[GateDiagnostic] = Option::None;
+        let found = quarantine_rows(in lowered.ast, inout result);
+        let invalid = match result {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        found == expected && invalid == rejected
+    }
+}

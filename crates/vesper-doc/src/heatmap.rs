@@ -240,6 +240,7 @@ pub fn heatmaps(
                 Pass::In => Access::Read,
                 Pass::Inout => Access::Write,
                 Pass::Sink => Access::Consume,
+                Pass::Escrow => Access::Write,
                 Pass::Out => Access::Write,
             };
             // A selector path either prefixes leaves, or reaches below an

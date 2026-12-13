@@ -232,6 +232,32 @@ pub const HANDLER_ROW_CARRIER: u32 = 4294967293;
 // The `name` of a handler clause's continuation type (`resume`): a type only
 // the clause body can reach. Tagged for the same reason as the row carrier.
 pub const HANDLER_CONTINUATION: u32 = 4294967292;
+pub const RESUME_PROJECTION: Str = "resume";
+pub const REAP_PROJECTION: Str = "reap";
+
+// The projection syntax opts an otherwise affine continuation into
+// linear exhaustion. Keep bare k(value) handlers source-compatible.
+pub fn projects_continuation(in ck: Ck, name: u32, body: Ex) -> bool {
+    let resume = ck.ctx.names.lookup(in RESUME_PROJECTION.as_bytes());
+    let reap = ck.ctx.names.lookup(in REAP_PROJECTION.as_bytes());
+    if resume == NONE32 && reap == NONE32 {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let field = ck.ex(n32(i));
+        if field.kind == E_FIELD
+            && field.start >= body.start
+            && field.end <= body.end
+            && (field.y == resume || field.y == reap)
+        {
+            let base = ck.ex(field.x);
+            if base.kind == E_NAME && base.x == name {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 // `arrays::TABLE_PREFIX`: a lowered constant table read's callee prefix.
 const TABLE_PREFIX: Str = "$table$";
@@ -8338,6 +8364,29 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         // An unknown capability label, or a qualified name.
         ck.skip = true;
         return hole;
+    }
+    if bind != NONE32 && path.len() == 0 {
+        let ty = binding(in ck, bind).ty;
+        let node = ck.ctx.types.node(ty);
+        if node.kind == TyKind::Fn && node.name == HANDLER_CONTINUATION {
+            if callee.y == ck.ctx.names.lookup(in RESUME_PROJECTION.as_bytes()) {
+                let mut resume = ex;
+                resume.x = callee.x;
+                return value_call(inout ck, resume, expected);
+            }
+            if callee.y == ck.ctx.names.lookup(in REAP_PROJECTION.as_bytes()) {
+                let receiver = expr(inout ck, callee.x);
+                if ex.n != 0 || ex.m != 0 {
+                    error(
+                        inout ck,
+                        "E0405 continuation.reap() takes no arguments",
+                        ex.start,
+                        ex.end
+                    );
+                }
+                return ck.ctx.types.unit;
+            }
+        }
     }
     mark_mutable_place(inout ck, callee.x, bind);
     // The receiver of a method is borrowed, not read out.

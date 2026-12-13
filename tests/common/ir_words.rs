@@ -2196,6 +2196,7 @@ impl Dec<'_> {
             })
             .collect();
         FunctionIr {
+            fission: Default::default(),
             name,
             params,
             result,

@@ -824,7 +824,21 @@ impl<'a> Flow<'a> {
             _ => {}
         }
     }
-    fn frame(&mut self, s: &State<'_>, span: &Span) {
+    fn frame(&mut self, s: &State<'_>, instruction: &Instruction) {
+        let span = &instruction.span;
+        let pad = self.function.fission.pads.get(&instruction.dest);
+        if let Some(pad) = pad
+            && (!pad.valid_layout(self.function.fission.bytes)
+                || pad.steps.iter().any(|step| {
+                    !s.slots.get(step.ticket.as_str()).is_some_and(|slot| {
+                        slot.moved.is_empty()
+                            && slot.pass == Pass::Sink
+                            && step.function.strip_prefix(REAP_PREFIX) == Some(slot.ty.name())
+                    })
+                }))
+        {
+            self.error("invalid reaper slice or escrow subframe", span.clone());
+        }
         for (n, v) in &s.slots {
             // A handler body's external captures live in the enclosing
             // frame. An abort that escapes the handler is checked there at
@@ -834,6 +848,17 @@ impl<'a> Flow<'a> {
                 && self.mode(&v.ty) == Mode::Linear
                 && !v.moved.contains(&MovedPath::Root)
                 && !self.external_captures.contains(*n)
+                && !pad.is_some_and(|p| {
+                    p.steps.iter().any(|step| {
+                        step.ticket == *n
+                            && self
+                                .world
+                                .functions
+                                .get(&step.function)
+                                .and_then(|f| f.params.first())
+                                .is_some_and(|p| p.ty.name() == v.ty.name())
+                    })
+                })
             {
                 self.caused(
                     format!("abortable effect may abandon linear place '{n}'"),
@@ -1131,7 +1156,7 @@ impl<'a> Flow<'a> {
                         .is_some_and(|e| !e.linear)
                 };
                 if effectful {
-                    self.frame(s, &i.span);
+                    self.frame(s, i);
                 }
             }
             Op::Indirect { callee, args } => {
@@ -1165,12 +1190,12 @@ impl<'a> Flow<'a> {
                             .iter()
                             .any(|e| self.world.effects.get(&e.name).is_some_and(|d| !d.linear))
                 }) {
-                    self.frame(s, &i.span);
+                    self.frame(s, i);
                 }
             }
             Op::Try(v) => {
                 self.consume(s, *v, &i.span);
-                self.frame(s, &i.span);
+                self.frame(s, i);
             }
             Op::Closure { moves, .. } | Op::Handle { moves, .. } => {
                 for p in moves {
@@ -1187,7 +1212,7 @@ impl<'a> Flow<'a> {
                 .overflow_ops
                 .contains(&(i.span.start, i.span.end))
         {
-            self.frame(s, &i.span);
+            self.frame(s, i);
         }
         if let Op::Handle {
             state_value: Some(value),
@@ -1209,7 +1234,7 @@ impl<'a> Flow<'a> {
                             .any(|e| self.world.effects.get(&e.name).is_some_and(|e| !e.linear))
                 })
         {
-            self.frame(s, &i.span);
+            self.frame(s, i);
         }
         // Bind/Write have Unit results regardless of the expression used for their ranges.
         let ty = if matches!(i.op, Op::Bind { .. } | Op::Write { .. }) {

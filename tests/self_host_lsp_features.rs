@@ -2502,6 +2502,7 @@ fn vesper_lens_facts(s: &CheckedSource, cursors: &[usize], reps: u64) -> String 
         vesper::ast::Pass::In => 0u64,
         vesper::ast::Pass::Inout => 1,
         vesper::ast::Pass::Sink => 2,
+        vesper::ast::Pass::Escrow => vesper::ast::Pass::ESCROW_WIRE_TAG as _,
         vesper::ast::Pass::Out => vesper::ast::Pass::OUT_WIRE_TAG as _,
     };
     let mut names = String::new();
@@ -2841,6 +2842,7 @@ fn lens_view_input_basis(
         vesper::ast::Pass::In => 0u64,
         vesper::ast::Pass::Inout => 1,
         vesper::ast::Pass::Sink => 2,
+        vesper::ast::Pass::Escrow => vesper::ast::Pass::ESCROW_WIRE_TAG as _,
         vesper::ast::Pass::Out => vesper::ast::Pass::OUT_WIRE_TAG as _,
     };
     let mut names = String::new();

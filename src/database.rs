@@ -593,6 +593,7 @@ impl SignatureWords {
             ast::Pass::In => PASS_IN,
             ast::Pass::Inout => PASS_INOUT,
             ast::Pass::Sink => PASS_SINK,
+            ast::Pass::Escrow => ast::Pass::ESCROW_WIRE_TAG as _,
             ast::Pass::Out => ast::Pass::OUT_WIRE_TAG as _,
         });
     }
