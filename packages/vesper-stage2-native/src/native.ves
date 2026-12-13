@@ -62,6 +62,7 @@ use self::failure::{
 use self::memory::{
     enum_data_variant, load_product, product_cells, store_fields, struct_member, supported_struct
 };
+use self::tmc::{TmcPlan, lower_tmc_step, plan_tmc, tmc_replaces, tmc_step_index};
 use self::lexical_exit::{
     LexicalExit, exit_owner, lexical_exit, lexical_owners, receive_exit, send_exit
 };
@@ -294,6 +295,7 @@ pub struct Function {
     addressed_locals: ChunkSeq[u32],
     mutable_bytes: u64,
     home_bytes: u64,
+    tmc_active: bool,
 }
 
 pub fn value_new(owner: u64) -> Value {
@@ -422,9 +424,21 @@ impl Function {
         add(self.abort_flag_home(), HOME_BYTES)
     }
 
+    pub fn tmc_active(in self) -> bool {
+        self.tmc_active
+    }
+
+    fn clear_parameter_locals(inout self) {
+        for arg in 0..self.arguments {
+            let mut value = self.values.try_get(arg).unwrap_or(value_new(NO_VALUE));
+            value.block = NO_VALUE;
+            let _ = self.values.try_set(arg, value);
+        }
+    }
+
     fn saves_result_pointer(in self) -> bool {
         has_result_buffer(self.machine_result())
-            && (self.blocks.len() > 1 || self.handler.is_some())
+            && (self.blocks.len() > 1 || self.handler.is_some() || self.tmc_active)
     }
 
     // Every checked call in an aggregate handler forwards the final destination.
@@ -4172,7 +4186,7 @@ fn lower_enum_data(in low: L, inst: InstRow, block: u64, inout m: Function) -> b
     true
 }
 
-fn enum_payload_word(value: u64, block: u64, inout m: Function) -> u64 {
+pub fn enum_payload_word(value: u64, block: u64, inout m: Function) -> u64 {
     let kind = m.value_kind(value);
     if value == NO_VALUE || kind == ScalarKind::Unit {
         return m.record(CONSTANT, 0, 0, 0);
@@ -5258,6 +5272,7 @@ fn lower_block(
     b: BlockRow,
     block: u64,
     guarded: u64,
+    in tmc: Option[TmcPlan],
     inout m: Function,
     inout closures: ClosureState,
     inout graph: CallGraph
@@ -5269,8 +5284,37 @@ fn lower_block(
     if guarded != NO_VALUE {
         nonzero.resize(m.kinds.len(), false);
     }
+    let tmc_step = match tmc {
+        Option::Some(plan) => tmc_step_index(in plan, block),
+        Option::None => NO_VALUE,
+    };
     for index in b.i0..add(b.i0, b.ic) {
         let inst = low.program.inst(index);
+        if tmc_step != NO_VALUE {
+            if let Option::Some(plan) = tmc {
+                if let Option::Some(step) = plan.steps.try_get(tmc_step) {
+                    let dest = w(inst.dest);
+                    if tmc_replaces(in step, dest) {
+                        if dest != step.finish {
+                            continue;
+                        }
+                        if !lower_tmc_step(
+                            in low,
+                            f,
+                            in step,
+                            block,
+                            plan.header,
+                            inout m,
+                            inout graph
+                        ) {
+                            return false;
+                        }
+                        m.exited = true;
+                        return true;
+                    }
+                }
+            }
+        }
         let at = inst.a;
         if !usable_here(in low, inst, in m) {
             return false;
@@ -6773,7 +6817,8 @@ fn lower_function(
         addressed_locals: ChunkSeq::new[u32](),
         vectors: vector_frame(),
         mutable_bytes: 0,
-        home_bytes: 0
+        home_bytes: 0,
+        tmc_active: false
     };
     if has_result_buffer(m.machine_result()) {
         m.gp_arguments = inc(m.gp_arguments);
@@ -6853,6 +6898,24 @@ fn lower_function(
     if !plan_blocks(in low, row, inout m) || !plan_homes(in low, f, row, inout m) {
         return ChunkSeq::new[u8]();
     }
+    let tmc = match plan_tmc(in low, f, row, in m) {
+        Option::Some(plan) => {
+            let mut plan = plan;
+            plan.header = m.next_label;
+            m.next_label = inc(m.next_label);
+            m.tmc_active = true;
+            for arg in 0..m.arguments {
+                if m.value_kind(arg) != ScalarKind::Unit {
+                    let mut value = m.values.try_get(arg).unwrap_or(value_new(NO_VALUE));
+                    value.home = m.home_bytes;
+                    m.home_bytes = add(m.home_bytes, HOME_BYTES);
+                    let _ = m.values.try_set(arg, value);
+                }
+            }
+            Option::Some(plan)
+        },
+        Option::None => Option::None,
+    };
     m.pure_functions.resize(m.values.len(), false);
     m.scoped_functions.resize(m.values.len(), false);
     for arg in 0..f.param_count {
@@ -6932,13 +6995,30 @@ fn lower_function(
             m.init_region();
             m.initialize_borrowed_bytes();
             m.initialize_strings(inout graph);
+            if let Option::Some(plan) = tmc {
+                let returns = m.return_layout();
+                let _ = m.record(JUMP_LABEL, plan.header, 0, 0);
+                let _ = m.record(BLOCK_LABEL, plan.header, 0, returns);
+                m.clear_parameter_locals();
+            }
         }
         let guarded = nonzero_argument(in low, f, row, b, block, in m);
         m.exited = false;
         if !enter_owner_block(block, inout m, inout graph) {
             return ChunkSeq::new[u8]();
         }
-        if !lower_block(in low, f, row, b, block, guarded, inout m, inout closures, inout graph) {
+        if !lower_block(
+            in low,
+            f,
+            row,
+            b,
+            block,
+            guarded,
+            in tmc,
+            inout m,
+            inout closures,
+            inout graph
+        ) {
             return ChunkSeq::new[u8]();
         }
         if !exit_owner_block(block, inout m, inout graph) {

@@ -69,7 +69,7 @@ pub(super) fn check_native_boxes(native: &Compiler, dir: &Path) {
         "[package]\nname = \"@vesper-test/native-box\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
     )
     .unwrap();
-    let compile = |entry| {
+    let compile = |entry: &'static str| {
         remove_stage2_sidecars(&object);
         native
             .prepared
@@ -172,5 +172,114 @@ pub(super) fn check_native_boxes(native: &Compiler, dir: &Path) {
         std::fs::write(&source, source_code).unwrap();
         assert_ne!(compile("entry"), 0, "accepted {label}");
         assert!(!object.exists(), "{label} left an object");
+    }
+
+    check_native_tmc(&compile, &source, &object, dir);
+}
+
+const TMC_HARNESS: &str = r#"
+#include <stdint.h>
+#include <stdlib.h>
+
+uint64_t tmc_entry(void);
+
+int main(void) {
+    return tmc_entry() == EXPECTED ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+"#;
+
+fn check_native_tmc(
+    compile: &dyn Fn(&'static str) -> u64,
+    source: &Path,
+    object: &Path,
+    dir: &Path,
+) {
+    for (name, vesper_source, expected) in [
+        (
+            "tmc-spine",
+            "enum List { Nil, Cons(u64, Box[List]) }\n\
+             fn build(n: u64) -> List {\n\
+                 if n == 0 { List::Nil } else {\n\
+                     List::Cons(n, Box::new(build(wrapping_sub(n, 1))))\n\
+                 }\n\
+             }\n\
+             fn sum_list(sink xs: List, acc: u64) -> u64 {\n\
+                 match xs {\n\
+                     List::Nil => acc,\n\
+                     List::Cons(n, tail) => match tail {\n\
+                         Box(rest) => sum_list(sink rest, wrapping_add(acc, n)),\n\
+                     },\n\
+                 }\n\
+             }\n\
+             pub fn tmc_entry() -> u64 { sum_list(sink build(12), 0) }\n",
+            78u64,
+        ),
+        (
+            "tmc-direct-tail",
+            "enum Chain { End, More(Box[Chain]) }\n\
+             fn prior(n: u64) -> u64 { wrapping_sub(n, 1) }\n\
+             fn build(n: u64) -> Chain {\n\
+                 if n == 0 { return Chain::End; };\n\
+                 if n == 1 { return build(0); };\n\
+                 return Chain::More(Box::new(build(prior(n))));\n\
+             }\n\
+             fn count_chain(sink xs: Chain, acc: u64) -> u64 {\n\
+                 match xs {\n\
+                     Chain::End => acc,\n\
+                     Chain::More(tail) => match tail {\n\
+                         Box(rest) => count_chain(sink rest, wrapping_add(acc, 1)),\n\
+                     },\n\
+                 }\n\
+             }\n\
+             pub fn tmc_entry() -> u64 { count_chain(sink build(3), 0) }\n",
+            2u64,
+        ),
+        (
+            "tmc-nested-trailing",
+            "enum List { Nil, Cons(Box[List], u64) }\n\
+             fn build(n: u64) -> List {\n\
+                 if n == 0 { List::Nil } else {\n\
+                     List::Cons(Box::new(List::Cons(Box::new(build(wrapping_sub(n, 1))), 7)), n)\n\
+                 }\n\
+             }\n\
+             fn sum_list(sink xs: List, acc: u64) -> u64 {\n\
+                 match xs {\n\
+                     List::Nil => acc,\n\
+                     List::Cons(tail, x) => match tail {\n\
+                         Box(rest) => sum_list(sink rest, wrapping_add(acc, x)),\n\
+                     },\n\
+                 }\n\
+             }\n\
+             pub fn tmc_entry() -> u64 { sum_list(sink build(3), 0) }\n",
+            27u64,
+        ),
+    ] {
+        std::fs::write(source, vesper_source).unwrap();
+        assert_eq!(
+            compile("tmc_entry"),
+            0,
+            "{name}: {}",
+            read_stage2_sidecar_notes(object)
+        );
+        let harness = dir.join(format!("{name}.c"));
+        let executable = dir.join(name);
+        std::fs::write(&harness, TMC_HARNESS).unwrap();
+        let link = Command::new("cc")
+            .arg(format!("-DEXPECTED={expected}ULL"))
+            .arg(&harness)
+            .arg(object)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        assert!(
+            Command::new(&executable).status().unwrap().success(),
+            "{name} returned wrong value"
+        );
     }
 }
