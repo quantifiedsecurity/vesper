@@ -634,3 +634,81 @@ fn cli_script_cli_lowering_matches_rust() {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     });
 }
+
+#[test]
+fn cli_build_tee_package_checks_vsys_before_park() {
+    with_large_stack(|| {
+        let dir = fresh("cli-build-tee-vsys");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+
+        // 1. Failing package WITHOUT .vsys imports + --tee reports its check error,
+        //    not `NOT_YET_TEE_PACKAGE`.
+        let plain_dir = dir.join("plain_pkg");
+        std::fs::create_dir_all(plain_dir.join("src")).unwrap();
+        std::fs::write(
+            plain_dir.join("Loom.toml"),
+            "[package]\nname = \"@test/plain_tee\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plain_dir.join("src/main.ves"),
+            "fn main() -> i64 { missing_symbol }\n",
+        )
+        .unwrap();
+        let argv_plain = vec![
+            "vesper".to_string(),
+            "build".to_string(),
+            "plain_pkg".to_string(),
+            "--tee".to_string(),
+            "--target".to_string(),
+            "x86_64-unknown-linux-gnu".to_string(),
+            "-o".to_string(),
+            "plain.out".to_string(),
+        ];
+        let ans_plain = cli
+            .prepared
+            .answer(&argv_plain, &dir)
+            .unwrap_or_else(|e| panic!("vesper {argv_plain:?} trapped: {e}"));
+        let err_plain = String::from_utf8_lossy(&ans_plain.stderr);
+        assert_ne!(ans_plain.code, 0);
+        assert!(
+            !err_plain.contains("not yet in the Rust-free vesper"),
+            "plain_pkg should not decline: {err_plain}"
+        );
+        assert!(
+            err_plain.contains("missing_symbol"),
+            "plain_pkg should report check error: {err_plain}"
+        );
+
+        // 2. Package WITH .vsys imports + --tee reports VSYS_EXCLUSIVE,
+        //    not `NOT_YET_TEE_PACKAGE`.
+        let repo = repo();
+        let argv_vsys = vec![
+            "vesper".to_string(),
+            "build".to_string(),
+            "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout".to_string(),
+            "--tee".to_string(),
+            "--target".to_string(),
+            "x86_64-unknown-linux-gnu".to_string(),
+            "-o".to_string(),
+            "crates/vesper-port-harness/tests/stage2_executable/vsys_stdout/vsys.out".to_string(),
+        ];
+        let ans_vsys = cli
+            .prepared
+            .answer(&argv_vsys, &repo)
+            .unwrap_or_else(|e| panic!("vesper {argv_vsys:?} trapped: {e}"));
+        let err_vsys = String::from_utf8_lossy(&ans_vsys.stderr);
+        assert_ne!(ans_vsys.code, 0);
+        assert!(
+            err_vsys.contains("do not apply to packages with .vsys imports yet"),
+            "vsys_stdout should report VSYS_EXCLUSIVE: {err_vsys}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
