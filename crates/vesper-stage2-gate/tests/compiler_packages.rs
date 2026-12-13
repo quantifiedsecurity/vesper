@@ -538,3 +538,99 @@ fn doc_formats_multi_digit_parser_diagnostic_code() {
         std::fs::remove_dir_all(dir).unwrap();
     });
 }
+
+#[test]
+fn cli_script_cli_lowering_matches_rust() {
+    with_large_stack(|| {
+        let dir = fresh("cli-script-cli");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "duplicate_attr",
+                "@cli\nstruct A { x: i64 }\n@cli\nstruct B { y: i64 }\nfn main(in a: A) -> i64 { 0 }\n",
+            ),
+            ("not_before_struct", "@cli\nfn main() -> i64 { 0 }\n"),
+            (
+                "repeated_field",
+                "@cli\nstruct Args { port: u16, port: u16 }\nfn main(in a: Args) -> i64 { 0 }\n",
+            ),
+            (
+                "bad_range",
+                "@cli\nstruct Args { port: u16 is 10..=2 }\nfn main(in a: Args) -> i64 { 0 }\n",
+            ),
+            (
+                "bad_field_name",
+                "@cli\nstruct Args { help: bool }\nfn main(in a: Args) -> i64 { 0 }\n",
+            ),
+            (
+                "bad_main_sig",
+                "@cli\nstruct Args { verbose: bool }\nfn main() -> i64 { 0 }\n",
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (name, source) in cases {
+            let rel = format!("{name}.ves");
+            let path = dir.join(&rel);
+            std::fs::write(&path, source).unwrap();
+            let argv = vec!["vesper".to_string(), rel];
+            let answer = cli
+                .prepared
+                .answer(&argv, &dir)
+                .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
+            let stderr = String::from_utf8_lossy(&answer.stderr);
+            if answer.code == 0
+                || !stderr.contains("E0117")
+                || stderr.contains("not yet in the Rust-free vesper")
+            {
+                wrong.push(format!(
+                    "{name} unexpected answer: code={} stderr={stderr}",
+                    answer.code
+                ));
+            }
+        }
+
+        // Valid @cli scripts lower before command-literal lowering (`E0116`),
+        // proving `lower_cli` succeeds on valid `@cli` structs (range, doc,
+        // switch, Option, OsStr, Unit return) and hands off to `lower_commands`.
+        let valid_cases: &[(&str, &str)] = &[
+            (
+                "valid_cli_cmd",
+                "@cli\nstruct Args {\n    /// Port\n    port: u16 is 1..=65535,\n    verbose: bool,\n}\nfn main(in args: Args) -> i64 {\n    let _ = cmd\"tool *{args.port}suffix\";\n    0\n}\n",
+            ),
+            (
+                "valid_cli_os_opt",
+                "@cli\nstruct Config {\n    label: Option[String],\n    target: OsStr,\n}\nfn main(config: Config) {\n    let _ = cmd\"tool *{config.target}suffix\";\n}\n",
+            ),
+        ];
+        for (name, source) in valid_cases {
+            let valid_rel = format!("{name}.ves");
+            let valid_path = dir.join(&valid_rel);
+            std::fs::write(&valid_path, source).unwrap();
+            let argv_cmd = vec!["vesper".to_string(), valid_rel];
+            let answer_cmd = cli
+                .prepared
+                .answer(&argv_cmd, &dir)
+                .unwrap_or_else(|e| panic!("vesper {argv_cmd:?} trapped: {e}"));
+            let stderr_cmd = String::from_utf8_lossy(&answer_cmd.stderr);
+            if answer_cmd.code == 0
+                || !stderr_cmd.contains("E0116")
+                || stderr_cmd.contains("not yet in the Rust-free vesper")
+            {
+                wrong.push(format!(
+                    "{name} unexpected: code={} stderr={stderr_cmd}",
+                    answer_cmd.code
+                ));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
