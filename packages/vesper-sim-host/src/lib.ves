@@ -18,8 +18,9 @@ use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper/check-collect::{facts_bytes};
 use @vesper/check-data::{pack_text};
 use @vesper/check-diagnostics::{CheckedFields};
-use @vesper/check-lower-input::{checked_all};
+use @vesper/check-lower-input::{checked_all, lowered_run_source};
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/driver-front::ir::{IrStatus, optimize_for_evaluation};
 use @vesper/json-doc::json::{
     ARRAY, BOOL, Doc, NONE, NULL, NUMBER, OBJECT, STRING, entries, entry_key, entry_value, failed,
     field, is_true, item, items, kind, parse, put, put_error, put_str_of, put_string, put_u64, root,
@@ -31,7 +32,7 @@ use @vesper/run::{
     int_val, make_data, make_tuple, name_of, push_argument, put_request, put_result,
     resume_operation, task_begin, task_continue, task_start, text_value, write_argument
 };
-use @vesper/run-input::{run_input_bytes};
+use @vesper/run-input::{lowered_source_bytes};
 
 // How `sim_host_serve` ended.
 pub const SERVE_OK: u64 = 0;
@@ -852,11 +853,9 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
             other => return wire_step(in doc, other),
         }
     }
-    // The evaluator's unoptimized program is not this input.
-    let optimize = field(in doc, body, MEMBER_OPTIMIZE);
-    if kind(in doc, optimize) == BOOL && !is_true(in doc, optimize) {
-        return SimStep::SimDeclined;
-    }
+    // Runtime::new enables optimization. Only an explicit false disables it.
+    let mode = field(in doc, body, MEMBER_OPTIMIZE);
+    let optimize = kind(in doc, mode) != BOOL || is_true(in doc, mode);
     let fuel = match u64_value(in doc, field(in doc, body, MEMBER_FUEL)) {
         Option::Some(fuel) => fuel,
         Option::None => DEFAULT_FUEL,
@@ -877,7 +876,16 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
         Option::Some(name) => name,
         Option::None => return SimStep::SimDeclined,
     };
-    let input = match run_input_bytes(in host.source.as_str(), in name.as_str(), fuel) {
+    let mut atomic = false;
+    let mut code: u64 = 0;
+    let mut lowered = match lowered_run_source(in host.source.as_str(), inout atomic, inout code) {
+        Option::Some(lowered) => lowered,
+        Option::None => return SimStep::SimDeclined,
+    };
+    if optimize && optimize_for_evaluation(inout lowered) != IrStatus::Ok {
+        return SimStep::SimDeclined;
+    }
+    let input = match lowered_source_bytes(inout lowered, in name.as_str(), fuel, atomic) {
         Option::Some(input) => input,
         Option::None => return SimStep::SimDeclined,
     };

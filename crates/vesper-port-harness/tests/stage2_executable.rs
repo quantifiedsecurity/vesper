@@ -493,6 +493,7 @@ fn sh7_native_programs_match_rust() {
         .chain([(STATEFUL_FIXTURE, true)]);
     let mut compared = 0;
     let mut failures = Vec::new();
+    check_sim_host(candidate.as_path(), reference.as_path());
     for (name, defined) in fixtures {
         let dir = scratch.path().join(name);
         std::fs::create_dir(&dir).unwrap();
@@ -1780,12 +1781,29 @@ fn check_sandbox_script(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 
+const SIM_HOST_LOAD: &str = r#"{"load":{"source":"linear effect Net { fn fill(inout slot: u64) -> bool; }\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }"}}
+"#;
+
+/// A complete external operation, including a write to an inout argument
+/// and a resume after drop. Sim sessions request both optimization modes.
+fn sim_host_session(optimize: bool) -> String {
+    let mut stream = String::from(SIM_HOST_LOAD);
+    writeln!(stream, r#"{{"begin":{{"machine":3,"entry":"main","arguments":[],"fuel":100000,"optimize":{optimize}}}}}"#).unwrap();
+    stream.push_str(
+        r#"{"write":{"machine":3,"index":0,"value":{"u":[41,64]}}}
+{"resume":{"machine":3,"value":{"b":true}}}
+{"drop":{"machine":3}}
+{"resume":{"machine":3,"value":{"b":true}}}
+"#,
+    );
+    stream
+}
+
 /// The request streams `vesper sim-host` serves in `check_sim_host`: a
 /// program, the protocol's errors, malformed lines and framing.
 const SIM_HOST_STREAMS: &[&str] = &[
-    "{\"load\":{\"source\":\"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }\"}}\n",
+    SIM_HOST_LOAD,
     "{\"load\":{\"source\":\"fn main() -> u64 { nope }\"}}\n{\"load\":{\"source\":\"fn main() -> u64 { 7 }\"}}\n",
-    "{\"load\":{\"source\":\"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }\"}}\n{\"begin\":{\"machine\":3,\"entry\":\"main\",\"arguments\":[],\"fuel\":100000,\"optimize\":true}}\n{\"write\":{\"machine\":3,\"index\":0,\"value\":{\"u\":[41,64]}}}\n{\"resume\":{\"machine\":3,\"value\":{\"b\":true}}}\n{\"drop\":{\"machine\":3}}\n{\"resume\":{\"machine\":3,\"value\":{\"b\":true}}}\n",
     "{\"load\":{\"source\":\"fn main( {\"}}\n",
     "{\"begin\":{\"machine\":1,\"entry\":\"main\",\"arguments\":[]}}\n{\"zz\":1}\n[]\n{}\n",
     "\n  \n{\"drop\":{\"machine\":1}}\r\n{\"write\":{\"machine\":1,\"index\":0,\"value\":{\"u\":[1,64]}}}\r\n",
@@ -1793,8 +1811,6 @@ const SIM_HOST_STREAMS: &[&str] = &[
     "{\"zz\":1}\nnot json\n{\"zz\":2}\n",
     "",
 ];
-/// The fewest streams the Rust-free `vesper sim-host` must answer.
-const SIM_HOST_MIN_COMPARED: usize = 7;
 
 /// Runs `command` with `stream` on its standard input.
 fn run_with_input(command: &mut Command, stream: &str) -> Result<std::process::Output, String> {
@@ -1817,16 +1833,25 @@ fn run_with_input(command: &mut Command, stream: &str) -> Result<std::process::O
 }
 
 /// `vesper sim-host` (#6622): the native Rust-free `vesper` reads its
-/// requests from standard input and answers each as the Rust compiler's host
-/// does; a stream it declines (a request that needs a machine) is skipped.
+/// requests from standard input and must answer every stream like Rust.
 fn check_sim_host(exe: &Path, compiler: &Path) {
     let mut compared = 0;
-    for stream in SIM_HOST_STREAMS {
+    let sessions = [sim_host_session(true), sim_host_session(false)];
+    for stream in SIM_HOST_STREAMS
+        .iter()
+        .copied()
+        .chain(sessions.iter().map(String::as_str))
+    {
         let ours = run_with_input(Command::new(exe).arg("sim-host"), stream).unwrap();
-        if declined(&ours, NOT_YET_TEXT) {
-            continue;
-        }
+        assert!(
+            !declined(&ours, NOT_YET_TEXT),
+            "sim-host declined {stream:?}"
+        );
         let theirs = run_with_input(Command::new(compiler).arg("sim-host"), stream).unwrap();
+        assert!(
+            theirs.status.code().is_some(),
+            "Rust sim-host failed for {stream:?}: {theirs:?}"
+        );
         assert_eq!(
             (ours.status.code(), &ours.stdout, &ours.stderr),
             (theirs.status.code(), &theirs.stdout, &theirs.stderr),
@@ -1834,11 +1859,8 @@ fn check_sim_host(exe: &Path, compiler: &Path) {
         );
         compared += 1;
     }
-    assert!(
-        compared >= SIM_HOST_MIN_COMPARED,
-        "only {compared} of {} sim-host streams ran in the Rust-free vesper",
-        SIM_HOST_STREAMS.len()
-    );
+    assert_eq!(compared, SIM_HOST_STREAMS.len() + sessions.len());
+    eprintln!("sim-host matched {compared} request streams");
 }
 
 #[test]
