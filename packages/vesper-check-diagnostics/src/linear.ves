@@ -101,6 +101,12 @@ const P_SINK: u8 = 2;
 const LIN_NO: u8 = 0;
 const LIN_YES: u8 = 1;
 const LIN_UNKNOWN: u8 = 2;
+// Whether a binding holds a non-linear affine `.vsys` handle whose type
+// declares a drop import (`$drop$T`).
+const DROP_NO: u8 = 0;
+const DROP_YES: u8 = 1;
+const DROP_UNKNOWN: u8 = 2;
+const FOREIGN_DROP_PREFIX: Str = "$drop$";
 const RESULT_TYPE: Str = "Result";
 
 const METHOD_SEPARATOR: Str = "::";
@@ -155,6 +161,7 @@ copy struct Bound {
     name: u32,
     ty: u32,
     lin: u8,
+    drop: u8,
     // A known scalar local or a scalar parameter passed by value or shared borrow.
     capture_copy: bool,
     owned: bool,
@@ -211,6 +218,8 @@ pub const FINDING_LIVE_REGION: u8 = 19;
 pub const FINDING_STATE_ABORT: u8 = 20;
 // A guard writes or moves an arm or outer binding.
 pub const FINDING_GUARD: u8 = 21;
+pub const FINDING_ABORT_HANDLE: u8 = 22;
+pub const FINDING_KEPT_HANDLE: u8 = 23;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
 // place, or moves it.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
@@ -768,6 +777,89 @@ fn lin_of(inout ck: Ck, scope: u64, ty: u32) -> u8 {
     }
 }
 
+fn contains_sym(in list: ChunkSeq[u32], sym: u32) -> bool {
+    for i in 0..list.len() {
+        if u32_at(in list, i) == sym {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_drop_import(inout ck: Ck, name: u32) -> bool {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.extend(in FOREIGN_DROP_PREFIX.as_bytes());
+    ck.ctx.names.write(name, inout buf);
+    let drop_sym = ck.ctx.names.intern(in buf.as_slice());
+    fn_index(in ck, drop_sym) != NONE32
+}
+
+// `Checker::droppable_handle`: whether `ty` holds an affine `.vsys` handle
+// whose type declares a `$drop$` import.
+fn droppable_visit(inout ck: Ck, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Tuple {
+        for i in 0..widen_u64(node.n) {
+            if droppable_visit(inout ck, ck.ctx.types.arg(ty, i), inout seen) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    for i in 0..widen_u64(node.n) {
+        if droppable_visit(inout ck, ck.ctx.types.arg(ty, i), inout seen) {
+            return true;
+        }
+    }
+    let known = ck.ctx.world.k;
+    if known.is_scalar(node.name)
+        || node.name == known.string
+        || node.name == known.str_
+        || node.name == known.dyn_
+    {
+        return false;
+    }
+    if contains_sym(in seen, node.name) {
+        return false;
+    }
+    seen.push(node.name);
+    if has_drop_import(inout ck, node.name) {
+        return true;
+    }
+    let adt_index = ck.ctx.world.lookup(node.name);
+    if adt_index != NONE32 {
+        let adt = ck.ctx.world.adt(adt_index);
+        for vi in 0..widen_u64(adt.vn) {
+            let variant = ck.ctx.world.variant(wrapping_add(widen_u64(adt.va), vi));
+            for fi in 0..widen_u64(variant.fc) {
+                let field = ck.ctx.world.field(wrapping_add(widen_u64(variant.fa), fi));
+                if droppable_visit(inout ck, field.ty, inout seen) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn drop_of(inout ck: Ck, ty: u32) -> u8 {
+    if ty == NONE32 {
+        return DROP_UNKNOWN;
+    }
+    let mut seen: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    if droppable_visit(inout ck, ty, inout seen) {
+        DROP_YES
+    } else {
+        DROP_NO
+    }
+}
+
 fn is_never(in ck: Ck, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
@@ -823,6 +915,7 @@ fn bound_at(in st: Proof, i: u64) -> Bound {
                 name: NONE32,
                 ty: NONE32,
                 lin: LIN_UNKNOWN,
+                drop: DROP_UNKNOWN,
                 capture_copy: false,
                 owned: true,
                 consumed: false,
@@ -1134,7 +1227,7 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
         let mut found = NONE64;
         for i in 0..st.binds.len() {
             let b = bound_at(in st, i);
-            if !owes(b) {
+            if !b.owned || b.consumed || (b.lin == LIN_NO && b.drop == DROP_NO) {
                 continue;
             }
             // A binding a later one of the same name shadows is out of
@@ -1142,7 +1235,7 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             if find(in st, b.name) != i {
                 continue;
             }
-            if b.lin == LIN_UNKNOWN {
+            if b.lin == LIN_UNKNOWN || (b.lin == LIN_NO && b.drop == DROP_UNKNOWN) {
                 st.ok = false;
                 return;
             }
@@ -1167,7 +1260,11 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             continue;
         }
         st.unwinds.push(FailUnwind {
-            kind: FINDING_ABORT,
+            kind: if b.lin == LIN_NO {
+                FINDING_ABORT_HANDLE
+            } else {
+                FINDING_ABORT
+            },
             effect: effect,
             use_start: 0,
             use_end: 0,
@@ -1231,7 +1328,11 @@ fn kept_report(inout ck: Ck, inout st: Proof, id: u64) {
         let kept = kept_at(in st, found);
         let b = bound_at(in st, kept.index);
         st.unwinds.push(FailUnwind {
-            kind: FINDING_KEPT,
+            kind: if b.lin == LIN_NO {
+                FINDING_KEPT_HANDLE
+            } else {
+                FINDING_KEPT
+            },
             effect: NONE32,
             use_start: 0,
             use_end: 0,
@@ -1300,6 +1401,11 @@ fn join(
             },
         };
         let lin = if a.lin != LIN_UNKNOWN { a.lin } else { b.lin };
+        let drop = if a.drop != DROP_UNKNOWN {
+            a.drop
+        } else {
+            b.drop
+        };
         if lin != LIN_NO && a.consumed != b.consumed {
             if !report
                 || !a.owned
@@ -1316,6 +1422,7 @@ fn join(
             name: a.name,
             ty: a.ty,
             lin: lin,
+            drop: drop,
             capture_copy: a.capture_copy && b.capture_copy,
             owned: a.owned,
             consumed: a.consumed || b.consumed,
@@ -1558,9 +1665,15 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         return;
     }
     let mut b = bound_at(in st, i);
-    if b.lin == LIN_UNKNOWN {
-        b.lin = lin_of(inout ck, st.scope, ex_type(in ck, e));
+    if b.lin == LIN_UNKNOWN || (b.lin == LIN_NO && b.drop == DROP_UNKNOWN) {
+        let ety = ex_type(in ck, e);
         if b.lin == LIN_UNKNOWN {
+            b.lin = lin_of(inout ck, st.scope, ety);
+        }
+        if b.drop == DROP_UNKNOWN {
+            b.drop = drop_of(inout ck, ety);
+        }
+        if b.lin == LIN_UNKNOWN || (b.lin == LIN_NO && b.drop == DROP_UNKNOWN) {
             st.ok = false;
             return;
         }
@@ -1570,6 +1683,16 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         note_move(inout ck, inout st, i, e);
     }
     if b.lin == LIN_NO {
+        if b.drop == DROP_YES && own && b.owned && !b.consumed {
+            if earlier_in_call(in ck, e, ex.x, st.scope) {
+                st.ok = false;
+                return;
+            }
+            b.consumed = true;
+            b.moved_start = ex.start;
+            b.moved_end = ex.end;
+            set_bound(inout st, i, b);
+        }
         return;
     }
     if b.consumed {
@@ -1666,7 +1789,10 @@ fn part_place(inout ck: Ck, inout st: Proof, e: u32, moved: bool) {
     if i != NONE64 {
         note_part_move(inout st, i);
     }
-    if moved && i != NONE64 && bound_at(in st, i).lin != LIN_NO {
+    if moved
+        && i != NONE64
+        && (bound_at(in st, i).lin != LIN_NO || bound_at(in st, i).drop != DROP_NO)
+    {
         st.ok = false;
     }
 }
@@ -2286,8 +2412,13 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
         // The type the checker bound the pattern at.
         let recorded = u32_at(in ck.facts.pat_types, widen_u64(pat));
         let mut bound_lin = lin;
-        if may_lin && recorded != 0 {
-            bound_lin = lin_of(inout ck, st.scope, wrapping_sub(recorded, 1));
+        let mut bound_drop = drop_of(inout ck, ty);
+        if recorded != 0 {
+            let rec_ty = wrapping_sub(recorded, 1);
+            if may_lin {
+                bound_lin = lin_of(inout ck, st.scope, rec_ty);
+            }
+            bound_drop = drop_of(inout ck, rec_ty);
         }
         let old = find(in st, x.name);
         // Shadowing would discard an unconsumed linear value (E0302).
@@ -2315,6 +2446,7 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
             name: x.name,
             ty: ty,
             lin: bound_lin,
+            drop: bound_drop,
             capture_copy: false,
             owned: owned,
             consumed: false,
@@ -3564,7 +3696,9 @@ pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) ->
             return true;
         }
         let ty = ex_type(in ck, wrapping_u32(i));
-        if ty != NONE32 && lin_of(inout ck, lo, ty) == LIN_YES {
+        if ty != NONE32
+            && (lin_of(inout ck, lo, ty) == LIN_YES || drop_of(inout ck, ty) == DROP_YES)
+        {
             return true;
         }
         // A `match` of a value with no type binds its payloads at generic
@@ -3583,9 +3717,10 @@ pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) ->
         } else {
             (0, 0)
         };
+        let let_ty = u32_at(in facts.let_types, j);
         if start >= lo
             && end <= hi
-            && lin_of(inout ck, lo, u32_at(in facts.let_types, j)) == LIN_YES
+            && (lin_of(inout ck, lo, let_ty) == LIN_YES || drop_of(inout ck, let_ty) == DROP_YES)
         {
             return true;
         }
@@ -3594,14 +3729,10 @@ pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) ->
     // not an index into `ck.params`.
     for i in 0..facts.params.len() / PARAM_FACT_WIDTH {
         let base = wrapping_mul(i, PARAM_FACT_WIDTH);
+        let p_ty = wrapping_u32(u64_at(in facts.params, wrapping_add(base, PARAM_FACT_TYPE)));
         if u64_at(in facts.params, base) >= lo
             && u64_at(in facts.params, wrapping_add(base, PARAM_FACT_END)) <= hi
-            && lin_of(
-                inout ck,
-                lo,
-                wrapping_u32(u64_at(in facts.params, wrapping_add(base, PARAM_FACT_TYPE)))
-            )
-                != LIN_NO
+            && (lin_of(inout ck, lo, p_ty) != LIN_NO || drop_of(inout ck, p_ty) != DROP_NO)
         {
             return true;
         }
@@ -3792,10 +3923,12 @@ fn proof_run(
         }
         let p = ck.param(i);
         let lin = lin_of(inout ck, lo, p.ty);
+        let drop = drop_of(inout ck, p.ty);
         st.binds.push(Bound {
             name: p.name,
             ty: p.ty,
             lin: lin,
+            drop: drop,
             capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
                 && known_scalar(in ck, p.ty),
             owned: p.pass == P_SINK,

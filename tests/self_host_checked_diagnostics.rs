@@ -9887,3 +9887,98 @@ fn loop_rejections_match_rust_or_decline() {
         }
     }
 }
+
+#[test]
+fn droppable_handle_abort_matches_rust() {
+    let drop_entry = package().entry("checked_fields_with_drop", true);
+    let prelude = "
+        affine struct Probe { id: u64 }
+        fn drop_probe(sink p: Probe) {}
+        fn close_probe(sink p: Probe) -> u64 { p.id }
+        fn read_probe(in p: Probe) -> u64 { p.id }
+        copy struct Bad { n: u64 }
+        fn risky(n: u64) -> u64 eff [Fail[Bad]] {
+            if n > 3 { Fail::raise(Bad { n: n }) } else { n }
+        }
+    ";
+    let error_cases = [
+        // Live droppable handle across an abortable effect -> E0402.
+        format!(
+            "{prelude}
+             fn bad(sink p: Probe) -> u64 eff [Fail[Bad]] {{
+                 let n = risky(4);
+                 wrapping_add(read_probe(in p), n)
+             }}"
+        ),
+        // Live droppable handle inside an Option across an abortable effect -> E0402.
+        format!(
+            "{prelude}
+             fn bad(sink p: Option[Probe]) -> u64 eff [Fail[Bad]] {{
+                 let n = risky(4);
+                 match p {{ Option::Some(x) => wrapping_add(x.id, n), Option::None => n }}
+             }}"
+        ),
+        // Droppable handle consumed inside a handled body that may abort -> E0402 (kept).
+        format!(
+            "{prelude}
+             fn bad(sink p: Probe) -> u64 {{
+                 handle Fail[Bad] in {{
+                     let n = risky(4);
+                     wrapping_add(close_probe(sink p), n)
+                 }} with {{
+                     return v => v,
+                     raise(e, k) => 0,
+                 }}
+             }}"
+        ),
+    ];
+    let check_drop = |source: &str| {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let mut module = parsed.module;
+        for item in &mut module.items {
+            if let vesper::ast::Item::Function(f) = item
+                && f.name == "drop_probe"
+            {
+                f.name = "$drop$Probe".to_string();
+            }
+        }
+        let diags = vesper::check::check(&module).diagnostics;
+        let words = drop_entry.words(source.as_bytes());
+        let len = words[0] as usize;
+        let mut bytes: Vec<u8> = words[1..].iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.truncate(len);
+        let got = match bytes.split_first() {
+            Some((&FIELDS_TAG, rest)) => Ok(rest.to_vec()),
+            Some((&DECLINED_TAG, rest)) => Err(String::from_utf8_lossy(rest).into_owned()),
+            _ => panic!("no tag: {bytes:?}"),
+        };
+        (diags, got)
+    };
+    for source in &error_cases {
+        let (diags, got) = check_drop(source);
+        assert!(!diags.is_empty(), "{source}");
+        assert_eq!(got, Ok(hybrid_fields(&diags)), "{source}");
+    }
+    // Consumed or borrowed before the checkpoint -> clean (declines at post-checks).
+    for clean in [
+        format!(
+            "{prelude}
+             fn ok(sink p: Probe) -> u64 eff [Fail[Bad]] {{
+                 let m = close_probe(sink p);
+                 wrapping_add(risky(4), m)
+             }}"
+        ),
+        format!(
+            "{prelude}
+             fn ok(in p: Probe) -> u64 eff [Fail[Bad]] {{
+                 let n = risky(4);
+                 wrapping_add(read_probe(in p), n)
+             }}"
+        ),
+    ] {
+        let (diags, got) = check_drop(&clean);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(got, Err(CERTIFIED.into()), "{clean}");
+    }
+}

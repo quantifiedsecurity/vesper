@@ -141,13 +141,13 @@ use @vesper/check-core-typing::methods::{
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use @vesper/check-core-typing::floats::{is_float_intrinsic};
 use self::linear::{
-    FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
-    FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
-    FINDING_GUARD, FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE,
-    FINDING_UNCONSUMED, FINDING_PROJECTION_MISMATCH, FINDING_PROJECTION_OUTSIDE,
-    FINDING_VIEW_SOURCE, FINDING_LIVE_REGION, FINDING_STATE_ABORT, FAIL_EFFECT, FailUnwind,
-    VIEW_SOURCE_MOVED, ex_type, method_fn, op_index, param_pass_of, push_span, span_count, span_end,
-    span_start, wrapping_intrinsic, names_method, SPAN_WIDTH
+    FINDING_ABORT, FINDING_ABORT_HANDLE, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN,
+    FINDING_KEPT, FINDING_KEPT_HANDLE, FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE,
+    FINDING_MATCH_BORROW, FINDING_MOVED, FINDING_GUARD, FINDING_NESTED_LOAN, FINDING_OVERLAP,
+    FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FINDING_PROJECTION_MISMATCH,
+    FINDING_PROJECTION_OUTSIDE, FINDING_VIEW_SOURCE, FINDING_LIVE_REGION, FINDING_STATE_ABORT,
+    FAIL_EFFECT, FailUnwind, VIEW_SOURCE_MOVED, ex_type, method_fn, op_index, param_pass_of,
+    push_span, span_count, span_end, span_start, wrapping_intrinsic, names_method, SPAN_WIDTH
 };
 use self::ownership::{
     MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
@@ -231,20 +231,25 @@ pub const USE_HELP: Str = "a package is a directory with a Loom.toml and src/**/
 
 const ABORT_CODE: Str = "E0402";
 const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discard live linear value '";
+const FAIL_HANDLE_MESSAGE: Str = "potentially abortable effect 'Fail' may skip the drop import of live handle '";
 const ABORT_EFFECT_START: Str = "potentially abortable effect '";
 const ABORT_EFFECT_END: Str = "' may discard live linear value '";
 const STATE_ABORT_START: Str = "abortable effect '";
 const STATE_ABORT_END: Str = "' may discard linear handler state ";
 const STATE_ORIGIN: Str = "linear handler state initializer";
 const STATE_ABORT_HELP: Str = "An abortable checkpoint may discard the suspended continuation and its owned linear state.";
+const ABORT_HANDLE_END: Str = "' may skip the drop import of live handle '";
 const NAME_QUOTE: Str = "'";
 // Separates the fields of a place's name.
 const PATH_SEPARATOR: u8 = 46;
 const LIVE_BINDING: Str = "live linear binding introduced here";
+const LIVE_HANDLE_BINDING: Str = "live handle binding introduced here";
 const KEPT_MESSAGE_START: Str = "linear value '";
+const KEPT_HANDLE_MESSAGE_START: Str = "handle '";
 const KEPT_MESSAGE_END: Str = "' is consumed inside a handled body that may abort before consuming it";
 const KEPT_HELP: Str = "Consume the linear value after the handle expression, where the normal and the abort paths join.";
 const ABORT_HELP: Str = "An abortable checkpoint may discard a continuation that still owns this linear binding.";
+const ABORT_HANDLE_HELP: Str = "A handle whose type declares a drop import is released when it is dropped; an abort would skip that call. Finalize or move the handle before the checkpoint, or catch the abort in this function.";
 const MOVED_CODE: Str = "E0303";
 const MOVED_MESSAGE: Str = "use of moved place '";
 const MOVED_BINDING: Str = "binding introduced here";
@@ -3220,7 +3225,12 @@ fn no_mark() -> FnMark {
 // A binding a handler kept across an abort that its handled body consumed.
 fn report_kept(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut message = ChunkSeq::new[u8]();
-    message.extend(in KEPT_MESSAGE_START.as_bytes());
+    let start = if unwind.kind == FINDING_KEPT_HANDLE {
+        KEPT_HANDLE_MESSAGE_START
+    } else {
+        KEPT_MESSAGE_START
+    };
+    message.extend(in start.as_bytes());
     ck.ctx.names.write(unwind.name, inout message);
     message.extend(in KEPT_MESSAGE_END.as_bytes());
     let mut row = new_diag(
@@ -3288,7 +3298,7 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         report_overlap(inout d, in ck, unwind);
         return;
     }
-    if unwind.kind == FINDING_KEPT {
+    if unwind.kind == FINDING_KEPT || unwind.kind == FINDING_KEPT_HANDLE {
         report_kept(inout d, in ck, unwind);
         return;
     }
@@ -3355,6 +3365,8 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         MOVED_MESSAGE
     } else if kind == FINDING_UNCONSUMED || kind == FINDING_BRANCH {
         UNCONSUMED_MESSAGE_START
+    } else if kind == FINDING_ABORT_HANDLE {
+        FAIL_HANDLE_MESSAGE
     } else {
         FAIL_UNWIND_MESSAGE
     };
@@ -3378,10 +3390,16 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         message.extend(in STATE_ABORT_END.as_bytes());
         display(in ck.ctx.types, in ck.ctx.names, unwind.name, inout message);
     } else {
-        if kind == FINDING_ABORT && unwind.effect != NONE32 {
+        if (kind == FINDING_ABORT || kind == FINDING_ABORT_HANDLE) && unwind.effect != NONE32 {
+            // An abortable effect other than the `Fail` of `?` and failing operations.
             message.extend(in ABORT_EFFECT_START.as_bytes());
             ck.ctx.names.write(unwind.effect, inout message);
-            message.extend(in ABORT_EFFECT_END.as_bytes());
+            let tail = if kind == FINDING_ABORT_HANDLE {
+                ABORT_HANDLE_END
+            } else {
+                ABORT_EFFECT_END
+            };
+            message.extend(in tail.as_bytes());
         } else {
             message.extend(in text.as_bytes());
         }
@@ -3403,6 +3421,8 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         MOVED_BINDING
     } else if kind == FINDING_UNCONSUMED || kind == FINDING_BRANCH {
         UNCONSUMED_BINDING
+    } else if kind == FINDING_ABORT_HANDLE {
+        LIVE_HANDLE_BINDING
     } else {
         LIVE_BINDING
     };
@@ -3448,6 +3468,8 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         UNCONSUMED_HELP
     } else if kind == FINDING_BRANCH {
         BRANCH_HELP
+    } else if kind == FINDING_ABORT_HANDLE {
+        ABORT_HANDLE_HELP
     } else {
         ABORT_HELP
     };
@@ -6955,9 +6977,12 @@ pub fn pact_mono_computed_dump(in source: Str) -> ChunkSeq[u64] {
 
 // `checked_fields` for the differential: `pack_text` of a tag byte
 // (`FIELDS_TAG` or `DECLINED_TAG`), then the fields' bytes or the reason.
-pub fn checked_fields_packed(in source: Str) -> ChunkSeq[u64] {
+const DROP_TEST_SOURCE: Str = "drop_probe";
+const DROP_TEST_RENAMED: Str = "$drop$Probe";
+
+fn pack_checked_fields(checked: CheckedFields) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u8]();
-    match checked_fields(in source) {
+    match checked {
         CheckedFields::Fields(count, bytes) => {
             r#out.push(FIELDS_TAG);
             r#out.extend(in bytes.as_slice());
@@ -6968,6 +6993,38 @@ pub fn checked_fields_packed(in source: Str) -> ChunkSeq[u64] {
         },
     }
     pack_text(in r#out)
+}
+
+pub fn checked_fields_packed(in source: Str) -> ChunkSeq[u64] {
+    pack_checked_fields(checked_fields(in source))
+}
+
+// Like `checked_fields_packed`, but renames `drop_probe` to `$drop$Probe`
+// in the lowered AST to test `.vsys` drop-import handles (#6627).
+pub fn checked_fields_with_drop(in source: Str) -> ChunkSeq[u64] {
+    let mut a = match lowered_standalone(in source) {
+        ShellLowering::Lowered(ast) => ast,
+        ShellLowering::Refused(refusal) => {
+            return pack_checked_fields(CheckedFields::Declined(reason_text(in refusal.reason())));
+        },
+    };
+    let old_sym = match a.names.lookup(in DROP_TEST_SOURCE) {
+        Option::Some(sym) => sym.id(),
+        Option::None => NONE32,
+    };
+    if old_sym != NONE32 {
+        let new_sym = a.names.intern(in DROP_TEST_RENAMED).id();
+        for i in 0..a.fns.len() {
+            let id = idx_from_raw[FnNode](wrapping_u32(i));
+            if let Option::Some(mut f) = a.fns.get(id) {
+                if f.name == old_sym {
+                    f.name = new_sym;
+                    a.fns.set(id, f);
+                }
+            }
+        }
+    }
+    pack_checked_fields(checked_fields_of(in source, in a))
 }
 
 test {
