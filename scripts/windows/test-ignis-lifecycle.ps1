@@ -56,7 +56,7 @@ function Build-AcceptanceShaderDatabase {
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 if (!$Compiler) {
-    $Compiler = Join-Path $root 'target/debug/vesper.exe'
+    $Compiler = Join-Path $root 'target/stage2/vesper.exe'
 }
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $sdk = (Resolve-Path -LiteralPath $AgilityDirectory).Path
