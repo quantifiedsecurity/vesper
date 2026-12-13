@@ -3,41 +3,42 @@
 load("./lib/process.axl", "check", "root_path")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
-_ARTIFACTS = [
-    "debug/libvesper.rlib", "debug/libvesper_codegen_verified.rlib", "debug/deps/foo.rmeta",
-    "debug/deps/lib.so", "debug/build/pkg/out/libbar.rlib", "debug/apple/lib.dylib",
-    "debug/windows/lib.dll", "debug/unrelated/not-an-artifact.txt",
-]
-
 def _copy_executable(ctx, output, source = None):
     ctx.std.fs.create_dir_all(output.rpartition("/")[0])
     ctx.std.fs.copy(source or ctx.std.env.var("VESPER_FIXTURE_LAUNCHER"), output)
     ctx.std.fs.set_permissions(output, 0o755)
 
 def _mock_stage1(ctx, root, cwd, tool, argv):
-    log = json.encode([tool, argv, ctx.std.env.var("CARGO_ENCODED_RUSTFLAGS"), ctx.std.env.var("SOURCE_DATE_EPOCH")])
+    log = json.encode([tool, argv])
     equal(ctx.std.fs.try_append(root + "/stage1.log", log + "\n"), True)
-    if tool == "cargo":
-        equal(argv[:4], ["build", "--locked", "--profile", "dev"])
-        equal(argv[6:], ["--lib", "-p", "vesper", "-p", "vesper-codegen-verified"])
-        target = argv[5]
-        equal(ctx.std.fs.exists(target + "/stale"), False)
-        for path in _ARTIFACTS:
-            write_fixture(ctx, target + "/" + path, "")
-    elif tool == "rustc":
-        if argv == ["-vV"]:
-            ctx.std.io.stdout.write("rustc fixture\nhost: fixture-host\n")
-        else:
-            equal(argv[:4], ["--edition=2024", "-O", root + "/bootstrap/stage1.rs", "-o"])
-            _copy_executable(ctx, root_path(cwd, argv[4]))
+    if tool == "uname":
+        equal(argv, ["-sm"])
+        ctx.std.io.stdout.write((ctx.std.env.var("FIXTURE_HOST") or "Linux x86_64") + "\n")
+    elif tool == "cargo":
+        equal(argv, ["build", "--locked", "-p", "vesper-codegen-verified", "--bin", "vesper-bootstrap"])
+        _copy_executable(ctx, root + "/other target/debug/vesper-bootstrap")
+    elif tool == "vesper":
+        equal(argv[:3], ["build", "packages/vesper-stage1-runner", "-o"])
+        _copy_executable(ctx, root_path(cwd, argv[3]))
+    elif tool == "stage1-runner":
+        # The runner is given the repository, scratch and evidence directories and the vesper.
+        equal(len(argv), 4)
+        equal(argv[0], root)
+        equal(ctx.std.fs.exists(argv[2]), False)
+        write_fixture(ctx, argv[2] + "/fib.result", "1\n")
     else:
-        equal(tool, "stage1-runner")
-        equal(argv[2], "fixture-host")
-        if argv[4:] == ["--record"]:
-            mismatch = ctx.std.env.var("REPRO_MISMATCH") and "repro-b" in argv[3]
-            ctx.std.fs.write(root_path(cwd, argv[3]), "changed" if mismatch else "same lock")
+        equal(tool, "vesper-bootstrap")
+        if argv[0] == "record-stage1":
+            equal(len(argv), 7)
+            equal(ctx.std.fs.exists(argv[2] + "/fib.result"), True)
+            mismatch = ctx.std.env.var("REPRO_MISMATCH") and "repro-b" in argv[6]
+            ctx.std.fs.write(root_path(cwd, argv[6]), "changed" if mismatch else (ctx.std.env.var("FIXTURE_LOCK") or "same lock"))
+        elif argv[0] == "compare-stage1-outcome":
+            equal(len(argv), 4)
+            return int(ctx.std.env.var("OUTCOME_STATUS") or "0")
         else:
-            return int(ctx.std.env.var("FINAL_RUNNER_STATUS") or "0")
+            equal(argv[0], "check-stage1-lock")
+            return int(ctx.std.env.var("STRICT_STATUS") or "0")
     return 0
 
 def _mock_stage0(ctx, root, cwd, tool, argv):
@@ -116,11 +117,12 @@ def mock_bootstrap(ctx, cwd, tool, argv):
 def _stage1(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
     env = dict(launcher, FIXTURE_ROOT = root, VESPER_FIXTURE_CASE = "bootstrap-stage1", WORK = "work scratch",
-               OUT = "my lock", PROFILE = "dev", CARGO_HOME = "cargo home", CARGO_TARGET_DIR = "other target",
-               SOURCE_DATE_EPOCH = "", CARGO_ENCODED_RUSTFLAGS = "", REPRO_MISMATCH = "", FINAL_RUNNER_STATUS = "")
+               OUT = "my lock", VESPER = "vesper dir/vesper", CARGO_TARGET_DIR = "other target",
+               FIXTURE_HOST = "", REPRO_MISMATCH = "", FIXTURE_LOCK = "", OUTCOME_STATUS = "", STRICT_STATUS = "")
     work = root + "/work scratch"
-    write_fixture(ctx, root + "/bootstrap/stage1.rs", "fixture")
-    write_fixture(ctx, work + "/repro-a/target/stale", "")
+    vesper = root + "/vesper dir/vesper"
+    _copy_executable(ctx, vesper, launcher["VESPER_FIXTURE_LAUNCHER"])
+    write_fixture(ctx, work + "/repro-a/evidence/stale", "")
     log = root + "/stage1.log"
     ctx.std.fs.write(log, "")
     command = ["bootstrap", "run", "--", "stage1"]
@@ -128,45 +130,45 @@ def _stage1(ctx, workspace, launcher):
     def run(options, status = 0, variables = env):
         return invoke_fixture(ctx, command + options, cwd, status, variables)
 
-    result = run(["--reproduce", "--outcome", "--require-cross-backend"], 36, dict(env, FINAL_RUNNER_STATUS = "36"))
-    contains("two clean builds recorded identical locks", result.stdout)
-    rows = [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()]
-    equal([row[0] for row in rows], ["rustc", "cargo", "rustc", "stage1-runner", "cargo", "rustc", "stage1-runner", "stage1-runner"])
-    for side, offset in [("a", 1), ("b", 4)]:
-        cargo, rustc, runner = rows[offset:offset + 3]
+    def rows():
+        return [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()]
+
+    result = run(["--reproduce", "--outcome", "--require-cross-backend"])
+    contains("two measurements recorded identical locks", result.stdout)
+    logged = rows()
+    equal([row[0] for row in logged], [
+        "uname", "cargo", "vesper", "stage1-runner", "vesper-bootstrap", "stage1-runner", "vesper-bootstrap",
+        "vesper-bootstrap", "vesper-bootstrap",
+    ])
+    equal(logged[2][1], ["build", "packages/vesper-stage1-runner", "-o", work + "/stage1-runner"])
+    for side, offset in [("a", 3), ("b", 5)]:
         directory = work + "/repro-" + side
-        target = directory + "/target"
-        equal(ctx.std.fs.exists(target), False)
-        equal(cargo[1][5], target)
-        equal(cargo[2].split("\x1f"), [
-            "--remap-path-prefix=" + root + "=/vesper",
-            "--remap-path-prefix=" + root + "/cargo home=/cargo",
-            "--remap-path-prefix=" + target + "=/target",
-        ])
-        equal(cargo[3], "1794650795")
-        profile = target + "/debug"
-        expected = [
-            "--remap-path-prefix=" + root + "=/vesper", "--remap-path-prefix=" + target + "=/target",
-            "--extern", "vesper=" + profile + "/libvesper.rlib",
-            "--extern", "vesper_codegen_verified=" + profile + "/libvesper_codegen_verified.rlib",
-        ]
-        for suffix in ["", "/apple", "/build/pkg/out", "/deps", "/windows"]:
-            expected.extend(["-L", "dependency=" + profile + suffix])
-        equal(rustc[1][5:], expected)
-        equal(runner[1], [root, directory + "/work", "fixture-host", directory + "/stage1.lock", "--record"])
-    equal(rows[-1][1], [root, work, "fixture-host", "my lock", "--outcome", "--require-cross-backend"])
+        runner, record = logged[offset:offset + 2]
+        equal(runner[1], [root, work + "/scratch", directory + "/evidence", vesper])
+        equal(record[1], ["record-stage1", root, directory + "/evidence", "x86_64-unknown-linux-gnu", vesper,
+                          "packages/vesper-stage1-runner/src/main.ves", directory + "/stage1.lock"])
+    equal(logged[7][1], ["compare-stage1-outcome", root + "/my lock", work + "/stage1.fresh.lock", "--results-fixed"])
+    equal(logged[8][1], ["check-stage1-lock", work + "/stage1.fresh.lock"])
     contains("ReproducibilityMismatch", run(["--reproduce", "--outcome"], 1, dict(env, REPRO_MISMATCH = "1")).stderr)
+    # Recording writes the committed lock; exact mode then accepts the same measurement and refuses another.
     ctx.std.fs.write(log, "")
     run(["--record"])
-    rows = [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()]
-    equal(rows[1][1][5], root + "/other target")
-    equal(rows[-1][1][-1], "--record")
-    compile_argv = ["bootstrap", "compile-stage1", "--"]
-    invoke_fixture(ctx, compile_argv + [root + "/other target/debug", root + "/bootstrap/stage1.rs", "adapter", "--test"], cwd, env = env)
-    contains("--test", json.decode(ctx.std.fs.read_to_string(log).splitlines()[-1])[1])
+    logged = rows()
+    equal([row[0] for row in logged], ["uname", "cargo", "vesper", "stage1-runner", "vesper-bootstrap"])
+    equal(logged[-1][1][-1], work + "/stage1.fresh.lock")
+    equal(ctx.std.fs.read_to_string(root + "/my lock"), "same lock")
+    # A failed strict gate leaves the committed lock alone.
+    run(["--record", "--require-cross-backend"], 9, dict(env, FIXTURE_LOCK = "unpublished lock", STRICT_STATUS = "9"))
+    equal(ctx.std.fs.read_to_string(root + "/my lock"), "same lock")
+    run([])
+    contains("DigestMismatch", run([], 1, dict(env, FIXTURE_LOCK = "another lock")).stderr)
+    # The ratchet and the strict gate decide the status.
+    run(["--outcome"], 7, dict(env, OUTCOME_STATUS = "7"))
+    run(["--require-cross-backend"], 9, dict(env, FIXTURE_LOCK = "same lock", STRICT_STATUS = "9", OUT = "my lock"))
     run(["--unknown"], 2)
-    run([], 2, dict(env, PROFILE = "invalid"))
-    invoke_fixture(ctx, compile_argv + ["p", "s", "o", "--invalid"], cwd, 2, env)
+    run(["--record", "--outcome"], 2)
+    run([], 2, dict(env, VESPER = ""))
+    run([], 2, dict(env, FIXTURE_HOST = "Darwin arm64"))
 
 def _stage0(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
@@ -212,7 +214,7 @@ def _ratchet(ctx, workspace, launcher):
 
 def _test(ctx):
     workspace = fixture_workspace(ctx, "vesper-bootstrap-seed-test-")
-    launcher = fixture_launcher(ctx, workspace, "", ["cargo", "rustc", "lean", "gcc"])
+    launcher = fixture_launcher(ctx, workspace, "", ["cargo", "rustc", "lean", "gcc", "uname"])
     _stage1(ctx, workspace, launcher)
     _stage0(ctx, workspace, launcher)
     _ratchet(ctx, workspace, launcher)

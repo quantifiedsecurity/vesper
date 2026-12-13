@@ -73,7 +73,7 @@ fn units() -> Vec<Unit> {
     };
     let input = source_module(b"fn f() -> i64 { 1 }");
     let mut out = vec![];
-    // Stage 1 (bootstrap/stage1.rs): the five Loom.toml files.
+    // Stage 1 (packages/vesper-stage1-runner): the five Loom.toml files.
     let stage1 = FRONT_END
         .iter()
         .map(|p| std::fs::read_to_string(root().join(p)).unwrap())

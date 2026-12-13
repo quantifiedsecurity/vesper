@@ -327,5 +327,30 @@ fn cli_outcome_ratchet_fails_closed_on_regression() {
     let regressed = run(&built, &refused);
     assert!(!regressed.status.success());
     assert!(String::from_utf8_lossy(&regressed.stderr).contains("Regression"));
+    // A changed program result is stale, and a failure under `--results-fixed`.
+    let drifted = dir.join("drifted.lock");
+    let mut changed = [program(Ok(b"verified"))];
+    changed[0].seed_result = 7;
+    changed[0].cranelift.result = 7;
+    changed[0].verified.as_mut().unwrap().result = 7;
+    std::fs::write(&drifted, record(&changed).to_toml().unwrap()).unwrap();
+    assert!(run(&built, &drifted).status.success());
+    let fixed = Command::new(env!("CARGO_BIN_EXE_vesper-bootstrap"))
+        .arg("compare-stage1-outcome")
+        .arg(&built)
+        .arg(&drifted)
+        .arg("--results-fixed")
+        .output()
+        .unwrap();
+    assert!(!fixed.status.success());
+    assert!(String::from_utf8_lossy(&fixed.stderr).contains("result drift: fib.result"));
+    let same = Command::new(env!("CARGO_BIN_EXE_vesper-bootstrap"))
+        .arg("compare-stage1-outcome")
+        .arg(&built)
+        .arg(&built)
+        .arg("--results-fixed")
+        .output()
+        .unwrap();
+    assert!(same.status.success());
     std::fs::remove_dir_all(dir).unwrap();
 }

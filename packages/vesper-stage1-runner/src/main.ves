@@ -1,0 +1,784 @@
+// The Stage 1 evidence runner (#6898, slice 5 of #6643).
+//
+//     vesper-stage1-runner ROOT WORK EVIDENCE VESPER
+//
+// For every bootstrap corpus program and the lexer byte-class probe it builds
+// the self-hosted frontend (packages/vesper-compiler) over that input with the
+// Stage 2 `vesper` at VESPER, once with each backend, and writes into the
+// EVIDENCE directory what `vesper-bootstrap record-stage1` needs:
+//
+// - NAME.evaluated: the i64 the evaluator (`vesper run`) prints for the
+//   program as one file whose `main` returns the entry's word;
+// - NAME.object, NAME.result: the Cranelift object `vesper emit` writes for the
+//   program as a one-file package whose `main` writes the entry's eight result
+//   bytes to standard output, and the i64 those bytes are when the executable
+//   `vesper build` links runs;
+// - NAME.verified, NAME.verified.result: the verified executable
+//   (`vesper build --codegen verified` of the one-file program, result protocol
+//   `words`) and the i64 it prints; or NAME.unavailable with the refusal text.
+//
+// Each program is the frontend with its input appended as functions
+// (`source_module`). No Rust compiler is linked: the `vesper` it drives is the
+// one being measured. The lock hashes this file, so a change to it is a
+// re-record of bootstrap/stage1.lock.
+
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, argument, argument_count, arguments, io_message, push_decimal,
+    read_bounded, report_error
+};
+use @vesper-std/fs::{IoError, create_dir_all_path, error_text, write_path};
+use @vesper-std/process::{Output, ProcCommand, arg, arg_bytes, command_path, env, output, success};
+
+const ARGUMENT_COUNT: u64 = 4;
+const USAGE: Str = "usage: vesper-stage1-runner ROOT WORK EVIDENCE VESPER";
+// The largest file the runner reads: a frontend file or corpus program.
+const READ_LIMIT: u64 = 8388608;
+// The bytes of a result word on standard output.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+const SIGN_SHIFT: u32 = 63;
+const LINE_FEED: u8 = 10;
+const SLASH: u8 = 47;
+const MINUS: u8 = 45;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const SPACE: u8 = 32;
+const COMMA: u8 = 44;
+const UNDERSCORE: u8 = 95;
+
+// The corpus lists its programs, one `NAME STATUS` per line.
+const CORPUS_LIST: Str = "bootstrap/corpus/expected-status.txt";
+const CORPUS_DIRECTORY: Str = "bootstrap/corpus";
+const CORPUS_EXTENSION: Str = ".ves";
+const PROBE_SOURCE: Str = "bootstrap/byte-class-probe.ves";
+const PROBE_NAME: Str = "lexer-byte-classes";
+// `stage1_entry` is what every program measures. For the corpus it is `parse_main`
+// without its `region` (the phase allocates nothing, so the region only caps
+// itself): the Stage 2 body hook has no plan for a handler over a region, which
+// is the one construct of the frontend it refuses. The probe is called as is.
+const PARSE_ENTRY: Str = "\nfn stage1_entry() -> i64 {\n    handle Fail[ArithOverflow] in {\n        handle Fail[Diag] in {\n            parse_digest()\n        } with {\n            return value => value,\n            raise(d, resume) => diag_code(d),\n        }\n    } with {\n        return value => value,\n        raise(overflow, resume) => overflow_result(),\n    }\n}\n";
+const PROBE_ENTRY: Str = "\nfn stage1_entry() -> i64 { byte_class_probe() }\n";
+// The lock is for the Linux x86-64 host, the only host Stage 1 records.
+const HOST_TARGET: Str = "x86_64-unknown-linux-gnu";
+
+// The files of a measured program, and the commands that make them.
+const PACKAGE_MANIFEST: Str = "Loom.toml";
+const PACKAGE_SOURCE_DIRECTORY: Str = "src";
+const PACKAGE_SOURCE: Str = "src/main.ves";
+const PURE_SUFFIX: Str = ".pure.ves";
+const NATIVE_SUFFIX: Str = ".native";
+const VERIFIED_BUILD_SUFFIX: Str = ".verified-build";
+const EVALUATED_SUFFIX: Str = ".evaluated";
+const OBJECT_SUFFIX: Str = ".object";
+const RESULT_SUFFIX: Str = ".result";
+const VERIFIED_SUFFIX: Str = ".verified";
+const VERIFIED_RESULT_SUFFIX: Str = ".verified.result";
+const UNAVAILABLE_SUFFIX: Str = ".unavailable";
+const FS_PACKAGE: Str = "packages/vesper-std/fs";
+const PROTOCOL_VARIABLE: Str = "VESPER_VERIFIED_PROTOCOL";
+const PROTOCOL_WORDS: Str = "words";
+
+const MANIFEST_HEAD: Str = "[package]\nname = \"@stage1/program\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Alloc\", \"Ffi[StdFs]\"]\n\n[dependencies]\n\"@vesper-std/fs\" = { version = \"^0.1\", path = \"";
+const MANIFEST_TAIL: Str = "\" }\n";
+const PACKAGE_IMPORTS: Str = "use @vesper-std/fs::{IoError, write_stdout};\n";
+// The printing main is spliced from these around the runner's own protocol constants.
+const PRINTING_MAIN_HEAD: Str = "\npub fn main() -> u64 eff [Ffi[StdFs]] {\n    let stage1_word = wrapping_u64(stage1_entry());\n    let mut stage1_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();\n    for stage1_i in 0..";
+const PRINTING_MAIN_SHIFT: Str = " {\n        stage1_bytes.push(wrapping_u8(wrapping_shr_u64(stage1_word, wrapping_u32(wrapping_mul(stage1_i, ";
+const PRINTING_MAIN_MASK: Str = "))) & ";
+const PRINTING_MAIN_TAIL: Str = "));\n    }\n    handle Fail[IoError] in {\n        write_stdout(in stage1_bytes.as_slice());\n        0\n    } with {\n        return v => v,\n        raise(e, r) => 1,\n    }\n}\n";
+const PURE_MAIN: Str = "\npub fn main() -> i64 { stage1_entry() }\n";
+
+fn copy_of(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+// `base/rest` as bytes.
+fn join(in base: Slice[u8], in rest: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in base);
+    r#out.push(SLASH);
+    r#out.extend(in rest.as_bytes());
+    r#out
+}
+
+fn named(in directory: Slice[u8], in name: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in directory);
+    r#out.push(SLASH);
+    r#out.extend(in name);
+    r#out.extend(in suffix.as_bytes());
+    r#out
+}
+
+fn fail(in message: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    report_error(in message);
+    false
+}
+
+fn fail_with(in what: Str, in detail: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in what.as_bytes());
+    message.extend(in detail);
+    fail(in message.as_slice())
+}
+
+fn read_file(in path: Slice[u8], inout data: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if read_bounded(in path, READ_LIMIT, inout data, inout message) {
+        return true;
+    }
+    fail(in message.as_slice())
+}
+
+fn write_file(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path, in data);
+        true
+    } with {
+        return v => v,
+        raise(e, _) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            io_message(in path, e, inout message);
+            fail(in message.as_slice())
+        },
+    }
+}
+
+fn make_directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_dir_all_path(in path);
+        true
+    } with {
+        return v => v,
+        raise(e, _) => {
+            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            io_message(in path, e, inout message);
+            fail(in message.as_slice())
+        },
+    }
+}
+
+// What a child printed and how it ended.
+struct Ran {
+    ok: bool,
+    stdout: ChunkSeq[u8],
+    stderr: ChunkSeq[u8],
+}
+
+fn empty_ran() -> Ran {
+    Ran { ok: false, stdout: ChunkSeq::new[u8](), stderr: ChunkSeq::new[u8]() }
+}
+
+// Run `command` to completion into `ran`.
+fn run_to_end(sink command: ProcCommand, inout ran: Ran) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let done = output(sink command);
+        let Output { status, stdout, stderr } = done;
+        ran.ok = success(status);
+        ran.stdout = stdout;
+        ran.stderr = stderr;
+        true
+    } with {
+        return v => v,
+        raise(e, _) => {
+            ran.ok = false;
+            ran.stderr.extend(in error_text(e).as_slice());
+            false
+        },
+    }
+}
+
+fn finish(sink command: ProcCommand) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let mut ran = empty_ran();
+    run_to_end(sink command, inout ran);
+    ran
+}
+
+fn fail_run(in what: Str, in subject: Slice[u8], in ran: Ran) -> bool eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in what.as_bytes());
+    message.push(SPACE);
+    message.extend(in subject);
+    message.push(LINE_FEED);
+    message.extend(in ran.stderr.as_slice());
+    fail(in message.as_slice())
+}
+
+// The word the eight bytes `bytes` are, little-endian.
+fn word_of(in bytes: Slice[u8], inout word: u64) -> bool {
+    if bytes.len() != WORD_BYTES {
+        return false;
+    }
+    let mut acc: u64 = 0;
+    for i in 0..WORD_BYTES {
+        let shift = wrapping_u32(wrapping_mul(i, BYTE_BITS));
+        let byte = widen_u64(bytes.try_get(i).unwrap_or(0)) & BYTE_MASK;
+        acc = acc | wrapping_shl_u64(byte, shift);
+    }
+    word = acc;
+    true
+}
+
+// The signed decimal of `word` read as an i64, and a line feed.
+fn push_signed(inout r#out: ChunkSeq[u8], word: u64) {
+    if wrapping_shr_u64(word, SIGN_SHIFT) != 0 {
+        r#out.push(MINUS);
+        push_decimal(inout r#out, wrapping_sub(0, word));
+    } else {
+        push_decimal(inout r#out, word);
+    }
+    r#out.push(LINE_FEED);
+}
+
+// The result word of `ran`'s standard output, as the line the evidence file
+// holds.
+fn result_line(in ran: Ran, in what: Slice[u8], inout line: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut word: u64 = 0;
+    if !word_of(in ran.stdout.as_slice(), inout word) {
+        return fail_with("not an eight-byte result: ", in what);
+    }
+    push_signed(inout line, word);
+    true
+}
+
+// The i64 `vesper run` printed: its decimal digits (after a sign) and a line feed.
+fn decimal_line(
+    in ran: Ran,
+    in what: Slice[u8],
+    inout line: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let text = ran.stdout.as_slice();
+    let mut end = text.len();
+    while end > 0 && text.try_get(wrapping_sub(end, 1)).unwrap_or(0) == LINE_FEED {
+        end = wrapping_sub(end, 1);
+    }
+    if end == 0 {
+        return fail_with("no result printed: ", in what);
+    }
+    for i in 0..end {
+        let byte = text.try_get(i).unwrap_or(0);
+        let digit = byte >= DIGIT_ZERO && byte <= DIGIT_NINE;
+        if !digit && !(i == 0 && byte == MINUS) {
+            return fail_with("not an i64: ", in what);
+        }
+    }
+    line.extend(in text[0..end]);
+    line.push(LINE_FEED);
+    true
+}
+
+// The frontend files, joined as the lock hashes them.
+fn frontend_text(in root: Slice[u8], inout text: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    for i in 0..FRONTEND_FILE_COUNT {
+        if i != 0 {
+            text.push(LINE_FEED);
+        }
+        let path = join(in root, frontend_file(i));
+        if !read_file(in path.as_slice(), inout text) {
+            return false;
+        }
+    }
+    true
+}
+
+// The arguments, and the frontend every program starts with.
+struct Setup {
+    root: ChunkSeq[u8],
+    work: ChunkSeq[u8],
+    evidence: ChunkSeq[u8],
+    vesper: ChunkSeq[u8],
+    target: ChunkSeq[u8],
+    frontend: ChunkSeq[u8],
+}
+
+// What a program's text is made of besides the frontend: its input and entry.
+struct Program {
+    name: ChunkSeq[u8],
+    entry: Str,
+    input: ChunkSeq[u8],
+    probe: ChunkSeq[u8],
+}
+
+// The main of the printing package: it writes the entry's result as WORD_BYTES
+// little-endian bytes of BYTE_BITS bits, the protocol the runner reads back.
+fn printing_main() -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in PRINTING_MAIN_HEAD.as_bytes());
+    push_decimal(inout r#out, WORD_BYTES);
+    r#out.extend(in PRINTING_MAIN_SHIFT.as_bytes());
+    push_decimal(inout r#out, BYTE_BITS);
+    r#out.extend(in PRINTING_MAIN_MASK.as_bytes());
+    push_decimal(inout r#out, BYTE_MASK);
+    r#out.extend(in PRINTING_MAIN_TAIL.as_bytes());
+    r#out
+}
+
+// The program's text with `before` ahead of it and `main_text` after it.
+fn program_text(
+    in setup: Setup,
+    in program: Program,
+    in before: Str,
+    in main_text: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in before.as_bytes());
+    r#out.extend(in setup.frontend.as_slice());
+    r#out.extend(in source_module(in program.input.as_slice()).as_slice());
+    r#out.extend(in program.probe.as_slice());
+    r#out.extend(in program.entry.as_bytes());
+    r#out.extend(in main_text);
+    r#out
+}
+
+// The one-file package that prints the entry's result.
+fn write_package(
+    in setup: Setup,
+    in directory: Slice[u8],
+    in program: Program
+) -> bool eff [Ffi[StdFs]] {
+    let source_directory = join(in directory, PACKAGE_SOURCE_DIRECTORY);
+    if !make_directory(in source_directory.as_slice()) {
+        return false;
+    }
+    let mut manifest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    manifest.extend(in MANIFEST_HEAD.as_bytes());
+    manifest.extend(in join(in setup.root.as_slice(), FS_PACKAGE).as_slice());
+    manifest.extend(in MANIFEST_TAIL.as_bytes());
+    let manifest_path = join(in directory, PACKAGE_MANIFEST);
+    if !write_file(in manifest_path.as_slice(), in manifest.as_slice()) {
+        return false;
+    }
+    let printing = printing_main();
+    let text = program_text(in setup, in program, PACKAGE_IMPORTS, in printing.as_slice());
+    let source_path = join(in directory, PACKAGE_SOURCE);
+    write_file(in source_path.as_slice(), in text.as_slice())
+}
+
+// Run `program` (an executable) and read its eight result bytes.
+fn run_executable(in path: Slice[u8]) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
+    finish(command_path(in path))
+}
+
+fn evaluate(in vesper: Slice[u8], in package: Slice[u8]) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let mut c = command_path(in vesper);
+    arg(inout c, in "run");
+    arg_bytes(inout c, in package);
+    finish(sink c)
+}
+
+fn emit_object(
+    in vesper: Slice[u8],
+    in package: Slice[u8],
+    in target: Slice[u8],
+    in object: Slice[u8]
+) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let mut c = command_path(in vesper);
+    arg(inout c, in "emit");
+    arg_bytes(inout c, in package);
+    arg(inout c, in "--emit");
+    arg(inout c, in "object");
+    arg(inout c, in "--target");
+    arg_bytes(inout c, in target);
+    arg(inout c, in "-o");
+    arg_bytes(inout c, in object);
+    finish(sink c)
+}
+
+fn build_executable(
+    in vesper: Slice[u8],
+    in source: Slice[u8],
+    in output_path: Slice[u8],
+    verified: bool
+) -> Ran eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let mut c = command_path(in vesper);
+    arg(inout c, in "build");
+    arg_bytes(inout c, in source);
+    if verified {
+        arg(inout c, in "--codegen");
+        arg(inout c, in "verified");
+        env(inout c, in PROTOCOL_VARIABLE, in PROTOCOL_WORDS);
+    }
+    arg(inout c, in "-o");
+    arg_bytes(inout c, in output_path);
+    finish(sink c)
+}
+
+// Measure one program into `evidence`.
+fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let vesper = setup.vesper.as_slice();
+    let work = setup.work.as_slice();
+    let evidence = setup.evidence.as_slice();
+    let target = setup.target.as_slice();
+    let name = program.name.as_slice();
+    let package = named(in work, in name, "");
+    if !write_package(in setup, in package.as_slice(), in program) {
+        return false;
+    }
+    // The evaluator runs the single file whose `main` returns the entry's word; it prints it.
+    let pure = named(in work, in name, PURE_SUFFIX);
+    let pure_text = program_text(in setup, in program, "", PURE_MAIN.as_bytes());
+    if !write_file(in pure.as_slice(), in pure_text.as_slice()) {
+        return false;
+    }
+    let evaluated = evaluate(in vesper, in pure.as_slice());
+    if !evaluated.ok {
+        return fail_run("the evaluator failed on", in name, in evaluated);
+    }
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !decimal_line(in evaluated, in name, inout line) {
+        return false;
+    }
+    if !write_file(
+        in named(in evidence, in name, EVALUATED_SUFFIX).as_slice(),
+        in line.as_slice()
+    ) {
+        return false;
+    }
+    // Cranelift: the object, then the executable's result.
+    let object = named(in evidence, in name, OBJECT_SUFFIX);
+    let emitted = emit_object(in vesper, in package.as_slice(), in target, in object.as_slice());
+    if !emitted.ok {
+        return fail_run("emit failed on", in name, in emitted);
+    }
+    let native = named(in work, in name, NATIVE_SUFFIX);
+    let built = build_executable(in vesper, in package.as_slice(), in native.as_slice(), false);
+    if !built.ok {
+        return fail_run("build failed on", in name, built);
+    }
+    let ran = run_executable(in native.as_slice());
+    if !ran.ok {
+        return fail_run("the executable failed on", in name, ran);
+    }
+    let mut native_line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !result_line(in ran, in name, inout native_line) {
+        return false;
+    }
+    if !write_file(
+        in named(in evidence, in name, RESULT_SUFFIX).as_slice(),
+        in native_line.as_slice()
+    ) {
+        return false;
+    }
+    // The verified backend: a refusal is recorded, not fatal.
+    let verified_build = named(in work, in name, VERIFIED_BUILD_SUFFIX);
+    let verified = build_executable(
+        in vesper,
+        in pure.as_slice(),
+        in verified_build.as_slice(),
+        true
+    );
+    if !verified.ok {
+        return write_file(
+            in named(in evidence, in name, UNAVAILABLE_SUFFIX).as_slice(),
+            in verified.stderr.as_slice()
+        );
+    }
+    let verified_run = run_executable(in verified_build.as_slice());
+    if !verified_run.ok {
+        return fail_run("the verified executable failed on", in name, verified_run);
+    }
+    let mut verified_line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !result_line(in verified_run, in name, inout verified_line) {
+        return false;
+    }
+    let mut executable: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_file(in verified_build.as_slice(), inout executable) {
+        return false;
+    }
+    if !write_file(
+        in named(in evidence, in name, VERIFIED_SUFFIX).as_slice(),
+        in executable.as_slice()
+    ) {
+        return false;
+    }
+    write_file(
+        in named(in evidence, in name, VERIFIED_RESULT_SUFFIX).as_slice(),
+        in verified_line.as_slice()
+    )
+}
+
+// The names in `NAME STATUS` lines.
+fn corpus_names(in listing: Slice[u8], inout names: ChunkSeq[u8], inout ends: ChunkSeq[u64]) {
+    let mut start: u64 = 0;
+    let mut stop: u64 = 0;
+    let mut in_name = true;
+    for at in 0..listing.len() {
+        let byte = listing.try_get(at).unwrap_or(0);
+        if byte == LINE_FEED {
+            if stop > start {
+                names.extend(in listing[start..stop]);
+                ends.push(names.len());
+            }
+            start = wrapping_add(at, 1);
+            stop = start;
+            in_name = true;
+        } else if in_name && byte == SPACE {
+            in_name = false;
+        } else if in_name {
+            stop = wrapping_add(at, 1);
+        }
+    }
+}
+
+// The corpus program `name`: its source is the input of the frontend's `parse_main`.
+fn corpus_program(in setup: Setup, in name: Slice[u8]) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let mut path = join(in setup.root.as_slice(), CORPUS_DIRECTORY);
+    path.push(SLASH);
+    path.extend(in name);
+    path.extend(in CORPUS_EXTENSION.as_bytes());
+    let mut input: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_file(in path.as_slice(), inout input) {
+        return false;
+    }
+    let mut owned: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    owned.extend(in name);
+    measure(
+        in setup,
+        in Program { name: owned, entry: PARSE_ENTRY, input, probe: ChunkSeq::new[u8]() }
+    )
+}
+
+// The byte-class probe: the frontend with the probe's source after it.
+fn probe_program(in setup: Setup) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let mut probe: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_file(in join(in setup.root.as_slice(), PROBE_SOURCE).as_slice(), inout probe) {
+        return false;
+    }
+    measure(
+        in setup,
+        in Program {
+            name: copy_of(PROBE_NAME),
+            entry: PROBE_ENTRY,
+            input: ChunkSeq::new[u8](),
+            probe,
+        }
+    )
+}
+
+fn measure_all(in setup: Setup) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let mut listing: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_file(in join(in setup.root.as_slice(), CORPUS_LIST).as_slice(), inout listing) {
+        return false;
+    }
+    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    corpus_names(in listing.as_slice(), inout names, inout ends);
+    let mut from: u64 = 0;
+    for i in 0..ends.len() {
+        let to = ends.try_get(i).unwrap_or(from);
+        if !corpus_program(in setup, in names[from..to]) {
+            return false;
+        }
+        from = to;
+    }
+    probe_program(in setup)
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if argument_count(in args) != ARGUMENT_COUNT {
+        report_error(in USAGE.as_bytes());
+        return EXIT_FAILED;
+    }
+    let mut setup = Setup {
+        root: argument(in args, 0),
+        work: argument(in args, 1),
+        evidence: argument(in args, 2),
+        vesper: argument(in args, 3),
+        target: copy_of(HOST_TARGET),
+        frontend: ChunkSeq::new[u8](),
+    };
+    if !make_directory(in setup.work.as_slice()) || !make_directory(in setup.evidence.as_slice()) {
+        return EXIT_FAILED;
+    }
+    let mut frontend: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !frontend_text(in setup.root.as_slice(), inout frontend) {
+        return EXIT_FAILED;
+    }
+    setup.frontend = frontend;
+    if measure_all(in setup) {
+        EXIT_OK
+    } else {
+        EXIT_FAILED
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let args = arguments();
+    run(in args)
+}
+
+// ---- The program's input as functions ------------------------------------
+
+const FRONTEND_FILE_COUNT: u64 = 5;
+const LEAF_BYTES: u64 = 64;
+const FAN_OUT: u64 = 8;
+
+const EFFECTS: Str = "eff [Fail[RuntimeError], Fail[ArithOverflow]]";
+
+// The frontend source file `i`, relative to the repository root.
+fn frontend_file(i: u64) -> Str {
+    match i {
+        0 => "packages/vesper-compiler/src/lexer.ves",
+        1 => "packages/vesper-compiler/src/cursor.ves",
+        2 => "packages/vesper-compiler/src/types_items.ves",
+        3 => "packages/vesper-compiler/src/expressions.ves",
+        _ => "packages/vesper-compiler/src/driver.ves",
+    }
+}
+
+// One level of nodes: the names back to back, where each ends, and the first
+// byte offset each covers.
+struct Level {
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+}
+
+fn empty_level() -> Level {
+    Level {
+        names: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+    }
+}
+
+fn push_node(inout level: Level, in name: Slice[u8], start: u64) {
+    level.names.extend(in name);
+    level.ends.push(level.names.len());
+    level.starts.push(start);
+}
+
+fn node_name(in level: Level, i: u64) -> Slice[u8] {
+    let from = if i == 0 {
+        0
+    } else {
+        level.ends.try_get(wrapping_sub(i, 1)).unwrap_or(0)
+    };
+    let to = level.ends.try_get(i).unwrap_or(from);
+    level.names[from..to]
+}
+
+// `{name}(i)` of node `i`.
+fn push_call(inout buf: ChunkSeq[u8], in level: Level, i: u64) {
+    buf.extend(in node_name(in level, i));
+    buf.extend(in "(i)".as_bytes());
+}
+
+// The dispatch over nodes `lo..hi` of `level` on the index `i`.
+fn push_tree(inout buf: ChunkSeq[u8], in level: Level, lo: u64, hi: u64) {
+    if wrapping_sub(hi, lo) == 1 {
+        push_call(inout buf, in level, lo);
+        return;
+    }
+    let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+    buf.extend(in "if i < ".as_bytes());
+    push_decimal(inout buf, level.starts.try_get(mid).unwrap_or(0));
+    buf.extend(in " { ".as_bytes());
+    push_tree(inout buf, in level, lo, mid);
+    buf.extend(in " } else { ".as_bytes());
+    push_tree(inout buf, in level, mid, hi);
+    buf.extend(in " }".as_bytes());
+}
+
+fn push_name(inout name: ChunkSeq[u8], in prefix: Str, a: u64) {
+    name.extend(in prefix.as_bytes());
+    push_decimal(inout name, a);
+}
+
+// The functions that serve `bytes` as the frontend's input, and `source_len`
+// and `source_byte` over them.
+fn source_module(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.push(LINE_FEED);
+    let mut level = empty_level();
+    let total = bytes.len();
+    let mut start: u64 = 0;
+    let mut leaf: u64 = 0;
+    while start < total {
+        let end = if wrapping_add(start, LEAF_BYTES) < total {
+            wrapping_add(start, LEAF_BYTES)
+        } else {
+            total
+        };
+        let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_name(inout name, in "source_leaf_", leaf);
+        buf.extend(in "fn ".as_bytes());
+        buf.extend(in name.as_slice());
+        buf.extend(in "(i: i64) -> i64 ".as_bytes());
+        buf.extend(in EFFECTS.as_bytes());
+        buf.extend(in " { (".as_bytes());
+        for k in 0..LEAF_BYTES {
+            if k != 0 {
+                buf.push(COMMA);
+            }
+            let at = wrapping_add(start, k);
+            let value = if at < end {
+                match bytes.try_get(at) {
+                    Option::Some(b) => widen_u64(b),
+                    Option::None => 0,
+                }
+            } else {
+                0
+            };
+            push_decimal(inout buf, value);
+        }
+        buf.extend(in ")[i - ".as_bytes());
+        push_decimal(inout buf, start);
+        buf.extend(in "] }\n".as_bytes());
+        push_node(inout level, in name.as_slice(), start);
+        start = wrapping_add(start, LEAF_BYTES);
+        leaf = wrapping_add(leaf, 1);
+    }
+    let mut depth: u64 = 0;
+    while level.ends.len() > 1 {
+        let mut next = empty_level();
+        let count = level.ends.len();
+        let mut lo: u64 = 0;
+        let mut group: u64 = 0;
+        while lo < count {
+            let hi = if wrapping_add(lo, FAN_OUT) < count {
+                wrapping_add(lo, FAN_OUT)
+            } else {
+                count
+            };
+            let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            name.extend(in "source_node_".as_bytes());
+            push_decimal(inout name, depth);
+            name.push(UNDERSCORE);
+            push_decimal(inout name, group);
+            buf.extend(in "fn ".as_bytes());
+            buf.extend(in name.as_slice());
+            buf.extend(in "(i: i64) -> i64 ".as_bytes());
+            buf.extend(in EFFECTS.as_bytes());
+            buf.extend(in " { ".as_bytes());
+            push_tree(inout buf, in level, lo, hi);
+            buf.extend(in " }\n".as_bytes());
+            push_node(inout next, in name.as_slice(), level.starts.try_get(lo).unwrap_or(0));
+            lo = hi;
+            group = wrapping_add(group, 1);
+        }
+        level = next;
+        depth = wrapping_add(depth, 1);
+    }
+    buf.extend(in "fn source_len() -> i64 { ".as_bytes());
+    push_decimal(inout buf, total);
+    buf.extend(in " }\nfn source_byte(i: i64) -> i64 { if i < 0 || i >= ".as_bytes());
+    push_decimal(inout buf, total);
+    buf.extend(
+        in " { -1 } else { handle Fail[ArithOverflow] in { handle Fail[RuntimeError] in { "
+            .as_bytes()
+    );
+    if level.ends.len() == 0 {
+        buf.extend(in "-1".as_bytes());
+    } else {
+        push_call(inout buf, in level, 0);
+    }
+    buf.extend(
+        in " } with { return v => v, raise(e, r) => -1, } } with { return v => v, raise(e, r) => -1, } } }\n"
+            .as_bytes()
+    );
+    buf
+}

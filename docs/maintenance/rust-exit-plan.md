@@ -206,8 +206,11 @@ to.
 4. **The seed rebuilds the compiler with no Rust.** `bootstrap/seed/vesper.wasm`
    is committed with the script that regenerates it, and a CI job with no
    Rust toolchain builds the compiler from the seed and gets the bytes of
-   `bootstrap/stage2.lock`. `bootstrap/stage1.lock` still reproduces, from
-   the seed instead of Rust.
+   `bootstrap/stage2.lock`. `bootstrap/stage1.lock` is measured by the
+   Stage 2-built `vesper` instead of Rust (#6898): the Vesper package
+   `packages/vesper-stage1-runner` builds the frontend over each corpus program
+   with the evaluator, Cranelift and the verified backend, and
+   `vesper-bootstrap record-stage1` records the lock from its evidence.
 5. **The kept Rust stands alone.** The Rust that stays builds without the
    Rust compiler:
    - `crates/vesper-oracles` no longer depends on the root `vesper` crate
@@ -221,8 +224,9 @@ to.
      call the Vesper libraries instead, which the compiler it audits builds.
    - `src/verified_codegen` (the Stage 1 guard) is in `src/`. Owner
      decision (2026-11-25): it is ported to Vesper (#1886,
-     `@vesper/verified-codegen`), and `bootstrap/stage1.rs` uses the port
-     with `bootstrap/stage1.lock` reproduced.
+     `@vesper/verified-codegen`); Stage 1 reaches it through the Stage 2-built
+     `vesper` (`bootstrap/stage1.rs` and its Rust port adapter are deleted,
+     #6898).
    - `vesper-cranelift-sys` and `vesper-crypto-sys` link with no Rust
      compiler crate.
 6. **No test is lost.** Every test under `tests/` and `crates/*/tests` that

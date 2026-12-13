@@ -8,6 +8,8 @@
 //! - `check-seed-lock FILE` validates a seed lock.
 //! - `record-stage1 ROOT EVIDENCE_DIR TARGET SEED_BINARY RUNNER_PATH OUT` records the Stage 1
 //!   lock from the Rust-free runner's evidence directory (see `stage1_record`).
+//! - `compare-stage1-outcome REFERENCE FRESH [--results-fixed]` ratchets a fresh lock against the
+//!   accepted one; with the flag a changed program result fails instead of being stale.
 //! - `check-lock FILE` validates a §42.2 `stage3_ddc.lock`.
 #![forbid(unsafe_code)]
 
@@ -19,6 +21,11 @@ use vesper_codegen_verified::seed::{
     DdcSemantic, ObjectManifest, Reproducibility, ResultTranscript, SEED_SCHEMA, SeedBuild,
     SeedLock,
 };
+
+/// Makes `compare-stage1-outcome` fail when a recorded program result differs.
+const RESULTS_FIXED: &str = "--results-fixed";
+/// How the outcome report names a program whose recorded result differs.
+const RESULT_FIELD: &str = ".result";
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
@@ -161,11 +168,21 @@ fn run(args: &[String]) -> Result<bool, String> {
             }
             Ok(true)
         }
-        Some("compare-stage1-outcome") if args.len() == 3 => {
+        Some("compare-stage1-outcome")
+            if args.len() == 3 || (args.len() == 4 && args[3] == RESULTS_FIXED) =>
+        {
             use vesper_codegen_verified::stage1::Stage1Lock;
             let reference = Stage1Lock::parse(&read(Path::new(&args[1]))?).map_err(|e| e.to_string())?;
             let fresh = Stage1Lock::parse(&read(Path::new(&args[2]))?).map_err(|e| e.to_string())?;
             let report = reference.compare_outcome(&fresh).map_err(|e| e.to_string())?;
+            // Without the Rust parser the accepted lock is the only independent oracle for the
+            // corpus results: a frontend that now computes other digests needs a deliberate
+            // re-record, whichever backend agrees with it.
+            if args.len() == 4
+                && let Some(drift) = report.stale.iter().find(|field| field.ends_with(RESULT_FIELD))
+            {
+                return Err(format!("stage1 result drift: {drift} differs from the accepted lock; re-record it if the frontend changed on purpose"));
+            }
             for program in &report.improved {
                 println!("improved: {program} now builds with the verified backend; re-record the lock");
             }
@@ -186,7 +203,7 @@ fn run(args: &[String]) -> Result<bool, String> {
             Ok(true)
         }
         _ => Err(
-            "usage: vesper-bootstrap seed-lock ... | check-seed-lock FILE | check-stage1-lock FILE | record-stage1 ROOT EVIDENCE TARGET SEED RUNNER OUT | compare-stage1-outcome REFERENCE FRESH | check-lock FILE".into(),
+            "usage: vesper-bootstrap seed-lock ... | check-seed-lock FILE | check-stage1-lock FILE | record-stage1 ROOT EVIDENCE TARGET SEED RUNNER OUT | compare-stage1-outcome REFERENCE FRESH [--results-fixed] | check-lock FILE".into(),
         ),
     }
 }
