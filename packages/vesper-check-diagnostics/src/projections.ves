@@ -54,7 +54,10 @@ pub struct Projections {
     syms: ChunkSeq[u32],
     // The AST's projection rows are well-formed and every explicit
     // argument has a unique, matching direct parameter (E0308).
-    valid: bool
+    valid: bool,
+    // When every invalid argument is a known E0308, its typed expression.
+    // An unprovable argument invalidates the entire list.
+    mismatches: ChunkSeq[u32]
 }
 
 // The projections the source declares on its parameters.
@@ -82,7 +85,13 @@ pub fn projections_of(inout ck: Ck, in a: Ast) -> Projections {
         let modes = list_len(in a, p.projection_passes);
         // No per-branch modes: every projection takes the parameter's.
         if modes != 0 && modes != count {
-            return Projections { params: params, paths: paths, syms: syms, valid: false };
+            return Projections {
+                params: params,
+                paths: paths,
+                syms: syms,
+                valid: false,
+                mismatches: ChunkSeq::new[u32]()
+            };
         }
         params.push(ProjParam {
             start: widen_u64(p.start),
@@ -105,15 +114,36 @@ pub fn projections_of(inout ck: Ck, in a: Ast) -> Projections {
             }
         }
     }
-    let mut proj = Projections { params: params, paths: paths, syms: syms, valid: true };
+    let mut proj = Projections {
+        params: params,
+        paths: paths,
+        syms: syms,
+        valid: true,
+        mismatches: ChunkSeq::new[u32]()
+    };
     for i in 0..a.args.len() {
         let arg = a.args.get_or(
             idx_from_raw[ArgNode](wrapping_u32(i)),
             ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
         );
-        if list_len(in a, arg.projections) != 0 && !argument_matches(inout ck, in a, in proj, arg) {
-            proj.valid = false;
-            break;
+        if list_len(in a, arg.projections) != 0 {
+            let v = expr_at(in a, arg.expr);
+            let (place, call, position) = direct_argument(
+                in ck,
+                widen_u64(v.start),
+                widen_u64(v.end),
+                arg.pass
+            );
+            if !arg.explicit || place == NONE32 {
+                proj.valid = false;
+                proj.mismatches.clear();
+                break;
+            }
+            let pi = argument_projection(in ck, in proj, call, position);
+            if !argument_matches(inout ck, in a, in proj, arg, pi) {
+                proj.valid = false;
+                proj.mismatches.push(place);
+            }
         }
     }
     proj
@@ -240,57 +270,59 @@ pub fn argument_projection(in ck: Ck, in proj: Projections, call: u32, i: u64) -
     pi
 }
 
-// The typing stream re-numbers expressions and keeps argument passes but
-// not the written projection branches. Join the AST back to a unique place
-// argument by its span. A method, shadowed function or unresolved argument
-// has no proof of the parameter whose paths it borrows.
-fn written_parameter(in ck: Ck, in proj: Projections, start: u64, end: u64, pass: u8) -> u64 {
-    let mut found = NONE64;
+// Only a unique direct argument with the right overall mode can be
+// diagnosed as a projection mismatch or a reborrow of a shared field.
+fn direct_argument(in ck: Ck, start: u64, end: u64, pass: u8) -> (u32, u32, u64) {
+    let mut found = NONE32;
+    let mut call = NONE32;
+    let mut position: u64 = 0;
     for id in 0..ck.exs.len() {
-        let e = wrapping_u32(id);
-        if ck.ex_kind(e) != E_CALL {
+        let ex = ck.ex(wrapping_u32(id));
+        if ex.kind != E_CALL || start < ex.start || end > ex.end {
             continue;
         }
-        let call = ck.ex(e);
-        if start < call.start || end > call.end {
-            continue;
-        }
-        for i in 0..widen_u64(call.n) {
-            let arg = actual_arg(in ck, call, i);
-            let value = ck.ex(arg.expr);
-            if value.start != start || value.end != end {
+        for i in 0..widen_u64(ex.n) {
+            let arg = actual_arg(in ck, ex, i);
+            let place = ck.ex(arg.expr);
+            if place.start != start || place.end != end {
                 continue;
             }
+            let callee = ck.ex(ex.x);
             let mut path = ChunkSeq::new[u32]();
-            if found != NONE64
+            if found != NONE32
                 || !arg.explicit
                 || arg.pass != pass
                 || field_chain(in ck, arg.expr, inout path) == NONE32
+                || callee.kind != E_NAME
+                || callee.y != 0
+                || ex_site(in ck, ex.x) != NONE64
             {
-                return NONE64;
+                return (NONE32, NONE32, 0);
             }
-            found = argument_projection(in ck, in proj, e, i);
-            if found == NONE64 {
-                return NONE64;
+            let f = fn_index(in ck, callee.x);
+            if f == NONE32 {
+                return (NONE32, NONE32, 0);
             }
+            let sig = ck.fsig(f);
+            if sig.effect != NONE32
+                || sig.param_count != ex.n
+                || ck.param(wrapping_add(widen_u64(sig.param_start), i)).pass != pass
+            {
+                return (NONE32, NONE32, 0);
+            }
+            found = arg.expr;
+            call = wrapping_u32(id);
+            position = i;
         }
     }
-    found
+    (found, call, position)
 }
 
 // E0308 compares sets, not source order. Each disjoint declared path must
 // occur exactly once with its declared permission. Comparing lengths first
 // also rejects extra branches and prefix matches.
-fn argument_matches(inout ck: Ck, in a: Ast, in proj: Projections, arg: ArgNode) -> bool {
-    let value = expr_at(in a, arg.expr);
-    let pi = written_parameter(
-        in ck,
-        in proj,
-        widen_u64(value.start),
-        widen_u64(value.end),
-        arg.pass
-    );
-    if pi == NONE64 || !arg.explicit {
+fn argument_matches(inout ck: Ck, in a: Ast, in proj: Projections, arg: ArgNode, pi: u64) -> bool {
+    if pi == NONE64 {
         return false;
     }
     let count = path_count(in proj, pi);
@@ -359,9 +391,14 @@ fn field_parents(in ck: Ck) -> ChunkSeq[u32] {
 
 // A shared branch of an otherwise mutable, copy parameter is usable as a
 // value. An assignment to it needs the same E0307 as an assignment to an
-// entirely shared parameter. Decline other contexts, including reborrows,
-// method receivers and indexed writes, until their passes are known.
-fn shared_use(in ck: Ck, tip: u32, inout shared_assignments: ChunkSeq[u32]) -> bool {
+// entirely shared parameter. An explicit direct inout argument mutates
+// the same place. Method receivers and indexed writes still need proof.
+fn shared_use(
+    in ck: Ck,
+    tip: u32,
+    inout shared_assignments: ChunkSeq[u32],
+    inout reborrows: ChunkSeq[u32]
+) -> bool {
     for i in wrapping_add(widen_u64(tip), 1)..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind == E_ASSIGN && ex.x == tip {
@@ -376,6 +413,12 @@ fn shared_use(in ck: Ck, tip: u32, inout shared_assignments: ChunkSeq[u32]) -> b
             return true;
         }
     }
+    let place = ck.ex(tip);
+    let (argument, _, _) = direct_argument(in ck, place.start, place.end, TyPass::Inout);
+    if argument == tip {
+        reborrows.push(tip);
+        return true;
+    }
     false
 }
 
@@ -386,7 +429,9 @@ pub fn projections_sound(
     inout ck: Ck,
     in proj: Projections,
     p: u32,
-    inout shared_assignments: ChunkSeq[u32]
+    inout shared_assignments: ChunkSeq[u32],
+    inout reborrows: ChunkSeq[u32],
+    inout outside: ChunkSeq[u32]
 ) -> bool {
     let param = ck.param(widen_u64(p));
     let pi = projected_at(in proj, param.start, param.end);
@@ -452,7 +497,8 @@ pub fn projections_sound(
             if path.len() <= chain.len() && overlaps(in path, in chain) {
                 if mixed
                     && path_pass(in proj, pi, k) == TyPass::In
-                    && (site == NONE64 || !shared_use(in ck, at, inout shared_assignments))
+                    && (site == NONE64
+                        || !shared_use(in ck, at, inout shared_assignments, inout reborrows))
                 {
                     return false;
                 }
@@ -460,7 +506,15 @@ pub fn projections_sound(
             }
         }
         if !within {
-            return false;
+            // Only a resolved, valid field path has exactly the E0304
+            // finding here. Unknown fields can add a separate type error.
+            if site != param.start
+                || chain.len() == 0
+                || field_path(inout ck, param.ty, in chain) == NONE32
+            {
+                return false;
+            }
+            outside.push(at);
         }
     }
     true

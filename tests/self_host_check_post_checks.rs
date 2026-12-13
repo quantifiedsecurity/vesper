@@ -567,57 +567,46 @@ fn mixed_projection_loans_match_rust() {
     }
 }
 
-/// The checker must decline if it cannot reproduce the complete error.
-/// The aggregate argument may be lent by address and is not a scalar read.
+/// Compare complete diagnostics, including field names, related source
+/// locations and help for loans of aggregate fields.
 #[test]
-fn mixed_projection_conflicts_fail_closed() {
-    const PARAMETER: &str = "ownership-parameter";
-    const CALL: &str = "ownership-call";
-    for (source, code, refusal) in [
+fn mixed_projection_conflicts_match_rust() {
+    let mut differences = Vec::new();
+    for (source, code) in [
         (
             "copy struct Pair { a: u64, b: u64 } fn f(p.{inout a, b}: Pair) {} fn bad(inout p: Pair) { f(p.{a, inout b}); }",
             "E0308",
-            PARAMETER,
         ),
         (
             "copy struct Pair { a: u64, b: u64 } fn f(p.{inout a, b}: Pair) {} fn bad(inout p: Pair) { f(p.{inout a, inout a}); }",
             "E0308",
-            PARAMETER,
         ),
         (
             "copy struct Pair { a: u64, b: u64 } fn f(inout p: Pair) {} fn bad(inout p: Pair) { f(p.{inout a, b}); }",
             "E0308",
-            PARAMETER,
         ),
         (
             "copy struct Bounds { n: u64 } copy struct Pair { used: u64, max: Bounds } fn bump(p.{inout max, used}: Pair, m: Bounds) -> u64 { p.used +% m.n } fn run(inout p: Pair) -> u64 { bump(p.{inout max, used}, p.max) }",
             "E0301",
-            CALL,
         ),
         (
             "copy struct Pair { a: u64, b: u64 } fn change(inout n: u64) { n = 4; } fn bad(p.{inout a, b}: Pair) { change(inout p.b); }",
             "E0307",
-            PARAMETER,
         ),
         (
             "copy struct Triple { a: u64, b: u64, c: u64 } fn bad(p.{inout a, b}: Triple) -> u64 { p.c }",
             "E0304",
-            PARAMETER,
         ),
     ] {
         let rows = rust(source).expect("parses");
         assert_eq!(rows[0].code, code, "{source}");
-        match all(source) {
-            Ok(fields) => assert_eq!(fields, hybrid_fields(&rows), "{source}"),
-            // The refusal names its kind first, then where it fired.
-            Err(reason) => {
-                let kind = reason
-                    .split_once(' ')
-                    .map_or(reason.as_str(), |(kind, _)| kind);
-                assert_eq!(kind, refusal, "{source}: {reason}");
-            }
+        let actual = all(source);
+        let expected = hybrid_fields(&rows);
+        if actual.as_ref().ok() != Some(&expected) {
+            differences.push((source, actual, expected));
         }
     }
+    assert!(differences.is_empty(), "{differences:?}");
 }
 
 /// `use` imports outside a package: `check::check` reports each as E0110
