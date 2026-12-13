@@ -249,8 +249,8 @@ fn inline_checkpoint_preserves_words_across_chunk_boundaries() {
     let apply = |input: &[u8], status: &str| {
         std::fs::write(&path, input).unwrap();
         checked(
-            Command::new(stage2::wasmtime())
-                .arg("run")
+            stage2::builder_command(&stage2::builder_host().unwrap(), backend)
+                .unwrap()
                 .arg("--dir")
                 .arg(format!("{}::.", scratch.path().display()))
                 .args(["--argv0", "exe-builder"])
@@ -433,7 +433,7 @@ fn stage2_executables_match_rust() {
     let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     let scratch = std::env::temp_dir().join(format!("vesper-stage2-exe-{}", std::process::id()));
     let mut failures = Vec::new();
     let check_boxes = Backend::from_environment().unwrap() == Backend::Sh7;
@@ -926,7 +926,7 @@ fn stage2_cross_target_vsys_builds_match_rust() {
     let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     let runners = cross_runner::configured().expect("cross-target execution tools");
     let scratch =
         std::env::temp_dir().join(format!("vesper-stage2-cross-vsys-{}", std::process::id()));
@@ -1834,7 +1834,7 @@ fn stage2_builds_the_rust_free_vesper() {
     let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     // The fixtures sit two levels below the crate.
     let sh7 = Backend::from_environment().unwrap() == Backend::Sh7;
     let root = fixtures().join("../..");

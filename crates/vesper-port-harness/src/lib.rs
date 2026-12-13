@@ -241,6 +241,7 @@ impl Port {
             stage2::BUILDER_ENV,
             stage2::WASMTIME_ENV,
             stage2::WASMTIME_FALLBACK_ENV,
+            stage2::SERIAL_ENV,
             stage2::VERBOSE_ENV,
             BACKEND_ENV,
             &object_env,
@@ -323,9 +324,13 @@ impl Port {
                 let interface = out.join(format!("vesper_{}.json", self.library));
                 if let Some(builder) = builder {
                     println!("cargo:rerun-if-changed={}", builder.display());
+                    let host = stage2::builder_host()?;
+                    if backend == Backend::Sh7 && std::env::var_os(stage2::SERIAL_ENV).is_some() {
+                        println!("cargo:rerun-if-changed={}", host.display());
+                    }
                     let request = stage2::Request {
                         builder: &builder,
-                        wasmtime: &stage2::wasmtime(),
+                        wasmtime: &host,
                         package: &input,
                         library: &self.library,
                         target: &target,

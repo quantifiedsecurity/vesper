@@ -400,7 +400,7 @@ fn stage2_port_builder_is_reproducible() {
             "Bazel must pass {PRECOMPILED_BUILDER_ENV}"
         );
     }
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     let wasmtime = std::fs::canonicalize(&wasmtime).unwrap_or(wasmtime);
     let repo = repo();
     let scratch =
@@ -730,7 +730,7 @@ fn precompiled_builder_builds_a_listed_port() {
         .find(|p| p.1 == PRECOMPILED_PROBE)
         .unwrap_or_else(|| panic!("no port links {PRECOMPILED_PROBE}"));
     let (_, library, _, _, _) = *port;
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     let wasmtime = std::fs::canonicalize(&wasmtime).unwrap_or(wasmtime);
     let dir =
         std::env::temp_dir().join(format!("vesper-stage2-precompiled-{}", std::process::id()));

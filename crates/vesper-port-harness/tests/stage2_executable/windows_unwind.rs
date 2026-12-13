@@ -449,7 +449,7 @@ fn sh7_windows_unwind_matches_rust() {
         return;
     }
     let (builder, compiler) = qualification_inputs().expect("SH7 Windows inputs");
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
     let mut compared = 0;

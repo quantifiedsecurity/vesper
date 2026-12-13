@@ -35,6 +35,14 @@ The interpreter rejects shared memory, thread imports and
 runner and composed Wasmtime components remain available separately while
 those paths are being qualified.
 
+For SH7 qualification set `VESPER_STAGE2_BACKEND=sh7` and point
+`VESPER_STAGE2_SERIAL` to the absolute path of the interpreter. The port
+and executable builders, including the individual object phases, and
+`aspect ci sh7-qualification -- verifiers` then use the interpreter.
+The harness checks the host path and version before each builder run.
+An invalid host or a failed run stops qualification. Leave the separate
+Wasmtime settings in place for the composed CLI and reference commands.
+
 On Linux, `aspect ci qualify-stage2-serial` compares compiled bytes and
 missing-package diagnostics against the pinned Wasmtime component. The
 reference CLI is invoked only by the differential. The interpreter and
