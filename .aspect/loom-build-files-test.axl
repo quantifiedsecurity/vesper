@@ -1,5 +1,6 @@
 """Exercise regeneration and drift detection in a small Loom workspace."""
 
+load("./lib/loom-build-files.axl", "staged_loom_inputs")
 load("./lib/process.axl", "check")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_workspace", "invoke_fixture", "write_fixture")
 
@@ -27,7 +28,7 @@ def _test_loom_build_files(ctx: TaskContext) -> int:
     root = workspace.root
     check(ctx, "git", ["init", "--quiet"], root)
     ctx.std.fs.create_dir_all(root + "/tools/bazel")
-    for path, contents in [
+    fixtures = [
         (_TEST_FILE, _APP_MANIFEST),
         (_APP + "/os-linux.vsys", ""),
         (_APP + "/os-windows.vsys", ""),
@@ -37,8 +38,22 @@ def _test_loom_build_files(ctx: TaskContext) -> int:
         (_APP + "/native/support.h", ""),
         (_PORT + "/Loom.toml", 'package = { name = """@fixture/port""", license = "Démo" }\n'),
         ("crates/port/BUILD.bazel", "# handwritten Cargo rules\n"),
-    ]:
+    ]
+    for path, contents in fixtures:
         write_fixture(ctx, root + "/" + path, contents)
+
+    # A staged package also consumes the dependencies of Stage 2 overrides.
+    # A sibling compiler entry must not inherit those inputs.
+    override = _APP + "/stage2-override/Loom.toml"
+    helper = "packages/helper/Loom.toml"
+    write_fixture(ctx, root + "/" + override, '[dependencies]\n"@fixture/helper" = { path = "../../helper" }\n')
+    write_fixture(ctx, root + "/" + helper, '[package]\nname = "@fixture/helper"\n')
+    paths = [path for path, _ in fixtures if not path.endswith("BUILD.bazel")] + [override, helper]
+    staged = staged_loom_inputs(ctx, root, paths, [_APP, _PORT])
+    equal(staged[_APP], sorted(paths))
+    equal(staged[_PORT], [_PORT + "/Loom.toml"])
+    ctx.std.fs.remove_file(root + "/" + override)
+    ctx.std.fs.remove_file(root + "/" + helper)
 
     bazel = root + "/" + _APP + "/BUILD.bazel"
     buck = root + "/" + _APP + "/BUCK"

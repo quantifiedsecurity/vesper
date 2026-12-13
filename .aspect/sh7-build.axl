@@ -1,9 +1,16 @@
 """Stage the SH7 candidate separately while the reference still uses the C ABI."""
 
+load("./lib/loom-build-files.axl", "staged_loom_inputs")
 load("./lib/process.axl", "capture", "check")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
 
 _OUT = "target/sh7"
+_BAZEL_PACKAGES = [
+    "packages/vesper-stage2",
+    "packages/vesper-port-builder",
+    "packages/vesper-exe-builder",
+    "packages/vesper-cli",
+]
 _API = "@vesper/cranelift-native::api"
 _OLD = "@vesper/cranelift"
 _NATIVE = "packages/vesper-native-lib/src/lib.ves"
@@ -516,6 +523,7 @@ def _stage(ctx, root, out):
         else:
             ctx.std.fs.copy(root + "/" + path, dest)
     ctx.std.fs.write(out + "/sources.tsv", "\n".join(sources) + "\n")
+    return [line.rpartition("\t")[-1] for line in sources]
 
 def _native(ctx, root, out):
     # Run the production phased shipping path. Its scratch directory is
@@ -565,6 +573,29 @@ def _self_host(ctx, root, out, runtime):
     check(ctx, "cmp", [stage2, compiler], root)
     check(ctx, ctx.std.env.current_exe(), ["ci", "check-wide-views", "--", stage2], root)
     return stage2
+
+def _stage_bazel(ctx: TaskContext) -> int:
+    # Bazel supplies a fresh directory inside its external repository.
+    # Never clean or replace an existing user-supplied path here.
+    if len(ctx.args.tool_args) != 1:
+        ctx.std.process.exit(2, "usage: aspect bootstrap sh7-bazel -- NEW_DIRECTORY")
+    dest = ctx.args.tool_args[0]
+    if not dest or ctx.std.fs.exists(dest):
+        ctx.std.process.exit(2, "sh7-bazel needs a new destination directory")
+    root = ctx.std.env.aspect_root_dir()
+    if not ctx.std.fs.exists(root + "/" + _CLI + "jit.ves"):
+        ctx.std.process.exit(1, "The SH7 compiler requires the checked package evaluator (#7390)")
+    paths = _stage(ctx, root, dest)
+    inputs = staged_loom_inputs(ctx, dest, paths, _BAZEL_PACKAGES)
+    ctx.std.fs.write(dest + "/inputs.json", json.encode(inputs))
+    return 0
+
+stage_bazel = task(
+    kind = "sh7-bazel", group = ["bootstrap"],
+    summary = "Stage SH7 and resolve the transformed Loom inputs for Bazel",
+    implementation = _stage_bazel,
+    args = {"tool_args": args.trailing_var_args(description = "A new directory in the Bazel repository.")},
+)
 
 def _build(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()

@@ -1,8 +1,8 @@
 """`stage2_port_builder`: the Stage 2-built port builder (#2666).
 
 Builds the port builder, executable builder or CLI with a shared Stage 2
-compiler, then composes it with the Cranelift component so the pinned
-Wasmtime CLI can run it:
+compiler. The SH7 configuration builds the Vesper provider into each
+component. Only the reference build needs the Cranelift component.
 
 1. The committed seed (bootstrap/stage2-seed, #2671) builds today's
    @vesper/stage2 (stage A).
@@ -11,9 +11,9 @@ Wasmtime CLI can run it:
    heap when a function returns a scalar, so stage B builds the port
    builder in about 2.2 GiB where stage A needs about 3.6 GiB.
 3. Wasmtime precompiles Stage B once. The resulting compiler builds
-   @vesper/port-builder into a component that imports `vesper:cranelift/vcl`.
-4. `wac plug` links //crates/vesper-cranelift-component:component into it.
-   Wasmtime precompiles the composed port builder for the per-port actions.
+   @vesper/port-builder into a component.
+4. In the reference build, `wac plug` satisfies `vesper:cranelift/vcl`.
+   Wasmtime precompiles the port builder for the per-port actions.
 
 The native port tool copies the declared package inputs inside each action's
 sandbox for the WASI preopen. Wasmtime cannot follow Bazel's per-file sandbox
@@ -22,10 +22,11 @@ symlinks out of that preopen. The harness and vesper_port.bzl run the result
 
 With `threads` set the rule builds a threaded core module instead (#6984): Stage 2
 writes the module with a shared memory import and the worker pool
-(`VESPER_STAGE2_THREADS`), and crates/vesper-stage2-runner runs it, serving the
-Cranelift imports natively, so step 4 (the composition) is skipped.
+(`VESPER_STAGE2_THREADS`), and crates/vesper-stage2-runner runs it. Only
+reference modules need the runner's native Cranelift imports.
 """
 
+load("//tools/bazel:stage2_sources.bzl", "SH7_ENV", "Sh7Sources", "stage2_source_path")
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
 # These are the only file kinds Stage 2 reads while building a component.
@@ -70,7 +71,10 @@ def _narrow_program_resources(_os_name, _input_count):
 def _wide_program_resources(_os_name, _input_count):
     return {"memory": STAGE2_WIDE_PROGRAM_MEMORY_MB, "cpu": STAGE2_RUN_CPUS}
 
-Stage2CompilerInfo = provider(fields = {"precompiled": "The Stage 2 compiler precompiled for the execution platform."})
+Stage2CompilerInfo = provider(fields = {
+    "precompiled": "The Stage 2 compiler precompiled for the execution platform.",
+    "sh7": "Whether Stage 2 was built with the Vesper provider.",
+})
 
 def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False, heap_pages = 0, resource_set = None, threads = 0):
     files = [
@@ -81,7 +85,7 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
     manifest = ctx.actions.declare_file(output.basename + ".sources")
     ctx.actions.write(
         manifest,
-        "".join(["%s\t%s\n" % (f.path, f.short_path) for f in files]),
+        "".join(["%s\t%s\n" % (f.path, stage2_source_path(f)) for f in files]),
     )
     args = ctx.actions.args()
     args.add("--stage2-build-precompiled" if precompiled else "--stage2-build")
@@ -102,6 +106,7 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
         arguments = [args],
         inputs = files + [compiler, manifest],
         outputs = [output],
+        env = SH7_ENV if Sh7Sources in ctx.attr.package else {},
         mnemonic = mnemonic,
         progress_message = message,
         resource_set = resource_set,
@@ -110,7 +115,7 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
 # The port tool's precompile modes (crates/vesper-port-harness/src/bin/vesper-port-build.rs).
 _PRECOMPILE = "--stage2-precompile"
 
-# For the composed port builder, which crates/vesper-port-harness runs with a
+# For the port builder and SH7 compiler, which the harness runs with a
 # memory reservation (stage2.rs `memory_reservation_args`, #6459) that a
 # precompiled component has to be compiled with too.
 _PRECOMPILE_BUILDER = "--stage2-precompile-builder"
@@ -129,7 +134,7 @@ def _stage2_precompile(ctx, component, output, mode = _PRECOMPILE):
     )
 
 def _package_path(package):
-    return package.manifest.short_path.rsplit("/", 1)[0]
+    return stage2_source_path(package.manifest).rsplit("/", 1)[0]
 
 def _stage2_bootstrap_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
@@ -139,8 +144,12 @@ def _stage2_bootstrap_impl(ctx):
     heap_pages = ctx.attr.heap_pages
     _stage2_run(ctx, ctx.file.seed, package, stage_a, "Stage2Self", "Building Stage 2 with the seed", heap_pages = heap_pages, resource_set = _stage_a_resources)
     _stage2_run(ctx, stage_a, package, stage_b, "Stage2SelfB", "Building Stage 2 with itself", heap_pages = heap_pages, resource_set = _stage_b_resources)
-    _stage2_precompile(ctx, stage_b, precompiled)
-    return [DefaultInfo(files = depset([stage_b])), Stage2CompilerInfo(precompiled = precompiled)]
+    sh7 = Sh7Sources in ctx.attr.package
+    _stage2_precompile(ctx, stage_b, precompiled, mode = _PRECOMPILE_BUILDER if sh7 else _PRECOMPILE)
+    return [
+        DefaultInfo(files = depset([stage_b])),
+        Stage2CompilerInfo(precompiled = precompiled, sh7 = sh7),
+    ]
 
 stage2_bootstrap = rule(
     implementation = _stage2_bootstrap_impl,
@@ -166,9 +175,8 @@ stage2_bootstrap = rule(
 )
 
 def _stage2_threaded_builder(ctx):
-    # A threaded builder is the core module Stage 2 writes: it imports its
-    # shared memory and `vesper:cranelift/vcl`, which crates/vesper-stage2-runner
-    # runs and serves natively, so nothing plugs the Cranelift component in.
+    # A threaded builder imports its shared memory from the native runner.
+    # It needs no component composition.
     package = ctx.attr.package[VesperPackageInfo]
     path = _package_path(package)
     _stage2_run(
@@ -187,9 +195,17 @@ def _stage2_threaded_builder(ctx):
 
 def _stage2_port_builder_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
+    sh7 = Sh7Sources in ctx.attr.package
+    if sh7 != ctx.attr.compiler[Stage2CompilerInfo].sh7:
+        fail("Stage 2 and its builder must use the same provider")
+    if sh7 and ctx.attr.cranelift:
+        fail("An SH7 builder cannot consume the Cranelift component")
     if ctx.attr.threads:
         return _stage2_threaded_builder(ctx)
-    core = ctx.actions.declare_file(ctx.label.name + "_core.wasm")
+    # The SH7 builders are already complete raw components. The CLI
+    # still needs the receipt checker on both paths.
+    raw = sh7 and not ctx.file.receipt_checker
+    core = ctx.outputs.out if raw else ctx.actions.declare_file(ctx.label.name + "_core.wasm")
     path = _package_path(package)
     compiler = ctx.attr.compiler[Stage2CompilerInfo].precompiled
     _stage2_run(
@@ -204,13 +220,22 @@ def _stage2_port_builder_impl(ctx):
         resource_set = _wide_program_resources if ctx.attr.heap_pages > STAGE2_DEFAULT_HEAP_PAGES else _narrow_program_resources,
     )
     out = ctx.outputs.out
+    if not raw:
+        _compose(ctx, core, path, out, sh7)
+    if ctx.outputs.precompiled:
+        _stage2_precompile(ctx, out, ctx.outputs.precompiled, mode = _PRECOMPILE_BUILDER)
+    return [DefaultInfo(files = depset([out]))]
+
+def _compose(ctx, core, path, out, sh7):
     plug = ctx.actions.args()
     plug.add("plug", core)
-    cranelift = [f for f in ctx.files.cranelift if f.extension == "wasm"]
-    if len(cranelift) != 1:
-        fail("cranelift must provide one .wasm component")
-    plug.add("--plug", cranelift[0])
-    plugins = [cranelift[0]]
+    plugins = []
+    if not sh7:
+        cranelift = [f for f in ctx.files.cranelift if f.extension == "wasm"]
+        if len(cranelift) != 1:
+            fail("cranelift must provide one .wasm component")
+        plug.add("--plug", cranelift[0])
+        plugins.append(cranelift[0])
     if ctx.file.receipt_checker:
         plug.add("--plug", ctx.file.receipt_checker)
         plugins.append(ctx.file.receipt_checker)
@@ -221,22 +246,19 @@ def _stage2_port_builder_impl(ctx):
         inputs = [core] + plugins,
         outputs = [out],
         mnemonic = "WacPlug",
-        progress_message = "Composing %s with the Cranelift component" % path,
+        progress_message = "Composing %s with its host components" % path,
     )
-    if ctx.outputs.precompiled:
-        _stage2_precompile(ctx, out, ctx.outputs.precompiled, mode = _PRECOMPILE_BUILDER)
-    return [DefaultInfo(files = depset([out]))]
 
 stage2_port_builder = rule(
     implementation = _stage2_port_builder_impl,
-    doc = "packages/vesper-port-builder built by Stage 2 and composed with the Cranelift component.",
+    doc = "Build the selected builder or CLI with Stage 2 and compose its required imports.",
     attrs = {
         "compiler": attr.label(providers = [Stage2CompilerInfo], mandatory = True),
         "receipt_checker": attr.label(allow_single_file = [".wasm"], doc = "Checked receipt kernel for the standalone CLI."),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
         "cranelift": attr.label(
             allow_files = True,
-            doc = "//crates/vesper-cranelift-component:component; required unless `threads` is set.",
+            doc = "Required only for non-threaded reference builds.",
         ),
         "heap_pages": attr.int(
             default = 0,
@@ -251,8 +273,8 @@ stage2_port_builder = rule(
                   "module and `precompiled` is unused. A heap above 65536 pages is a shared 64-bit one, with a " +
                   "32-bit window per thread for the canonical ABI (#6991). 0 builds the component.",
         ),
-        "out": attr.output(mandatory = True, doc = "The composed component (`//:vesper-port-builder.wasm`)."),
-        "precompiled": attr.output(doc = "The composed component precompiled for the execution platform."),
+        "out": attr.output(mandatory = True, doc = "The runnable builder or CLI."),
+        "precompiled": attr.output(doc = "The component precompiled for the execution platform."),
         "_wac": attr.label(
             default = "@wac//:wac",
             executable = True,

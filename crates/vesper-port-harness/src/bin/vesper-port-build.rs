@@ -245,6 +245,11 @@ fn stage2_build(args: &[std::ffi::OsString], precompiled: bool) -> Result<(), St
         let mut command = Command::new(wasmtime);
         // Bazel's sandbox cannot write to Wasmtime's per-user cache.
         command.args(["run", "-C", "cache=n"]);
+        // Match the SH7 bootstrap and precompile settings. Reallocating
+        // the wide CLI heap can briefly make two copies resident.
+        if Backend::from_environment()? == Backend::Sh7 {
+            command.args(stage2::memory_reservation_args());
+        }
         if precompiled {
             command.arg("--allow-precompiled");
         }

@@ -18,6 +18,7 @@ The action reports failed phases and refused definitions. The executable
 integration test uses the same shipping driver.
 """
 
+load("//tools/bazel:stage2_sources.bzl", "SH7_ENV", "Sh7Sources", "stage2_source_path")
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
 # The compiler-sized shipping runs in #2931 hit the local guard at up to
@@ -38,26 +39,28 @@ def _stage2_shipped_impl(ctx):
     manifest = ctx.actions.declare_file(ctx.label.name + ".sources")
     ctx.actions.write(
         manifest,
-        "".join(["%s\t%s\n" % (f.path, f.short_path) for f in files]),
+        "".join(["%s\t%s\n" % (f.path, stage2_source_path(f)) for f in files]),
     )
     builder = ctx.file.exe_builder
     archive = ctx.file.cranelift_archive
+    sh7 = Sh7Sources in ctx.attr.package
+    if sh7 == bool(archive):
+        fail("Only the reference CLI must link the Cranelift archive")
     args = ctx.actions.args()
     args.add("--stage2-exe")
     args.add(ctx.executable._wasmtime)
     args.add(builder)
-    args.add(package.manifest.short_path.rsplit("/", 1)[0])
+    args.add(stage2_source_path(package.manifest).rsplit("/", 1)[0])
     args.add(ctx.outputs.out)
     args.add(manifest)
     ctx.actions.run(
         executable = ctx.executable._port_tool,
         tools = [ctx.executable._wasmtime],
         arguments = [args],
-        inputs = files + [archive, builder, manifest],
+        inputs = files + [builder, manifest] + ctx.files.cranelift_archive,
         outputs = [ctx.outputs.out],
-        # The host linker resolves the static name from the guest's link plan
-        # in this declared archive directory.
-        env = {"LIBRARY_PATH": archive.dirname},
+        # Only the reference linker needs the static archive directory.
+        env = SH7_ENV if sh7 else {"LIBRARY_PATH": archive.dirname},
         mnemonic = "Stage2Shipped",
         progress_message = "Building %s with the Stage 2 exe builder" % ctx.attr.package.label,
         resource_set = _stage2_shipped_resources,
@@ -79,13 +82,12 @@ stage2_shipped = rule(
         "cranelift_archive": attr.label(
             allow_single_file = [".a", ".lib"],
             cfg = "exec",
-            mandatory = True,
-            doc = "Native Cranelift C-ABI static library for the host linker.",
+            doc = "Native Cranelift C-ABI static library, required only by the reference.",
         ),
         "exe_builder": attr.label(
             allow_single_file = [".wasm"],
             mandatory = True,
-            doc = "//:exe_builder, the composed exe builder component.",
+            doc = "//:exe_builder, the executable builder component.",
         ),
         "_port_tool": attr.label(
             default = "//crates/vesper-port-harness:bin/vesper-port-build",

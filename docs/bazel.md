@@ -24,13 +24,24 @@ bazel run @rules_rust//:rustfmt                   # reformat every Rust target
 ```
 
 `//:vesper_shipped` is the Rust-free `@vesper/cli` that Stage 2 builds
-(`//:vesper_shipped_stage2`, about 48 minutes and 15 GiB). `--config=shipped_hybrid`
-makes it the hybrid, the reference until E6, for every target that depends on it:
+(`//:vesper_shipped_stage2`, about an hour and 15 GiB). The default build
+uses the Cranelift component and static library until SH7 passes qualification.
+With Aspect on PATH, use the same targets to build and test the Vesper backend.
 
 ```sh
-bazel build --config=shipped_hybrid //:vesper_shipped
-bazel test --config=shipped_hybrid //crates/vesper-cli-tests/...
+bazel build --config=sh7-compiler //:vesper_shipped_compiler
+bazel build --config=sh7-compiler //:port_builder //:exe_builder //:cli_wasm
+bazel test --config=sh7-compiler //crates/vesper-cli-tests/...
+aspect ci check-sh7-compiler
 ```
+
+The configuration stages the compiler sources from the working tree in
+`@vesper_sh7` and resolves the transformed Loom manifests and Stage 2 overrides.
+Each action receives its package inputs. The raw builders run under the pinned
+Wasmtime CLI. Only the WASI command needs the receipt checker composed into it.
+The native executable has no Cranelift archive on its link line. Port actions
+fail if the raw builder declines. The graph check verifies this selection
+separately from the workspace dependency audit and the behavioral flip gate.
 
 The checklist of what the default switch changes is
 [e5-flip-checklist.md](maintenance/e5-flip-checklist.md).

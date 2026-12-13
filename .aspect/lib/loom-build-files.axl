@@ -142,7 +142,7 @@ def _object_inputs(ctx, root, directory, patterns, files):
     return sorted(seen)
 
 
-def _read_graph(ctx, root, files):
+def _read_graph(ctx, root, files, staged = False):
     graph = {}
     builds = {path.rpartition("/")[0]: True for path in files if path.endswith("/BUILD.bazel") and _exists(ctx, root, path)}
     for path in files:
@@ -159,7 +159,7 @@ def _read_graph(ctx, root, files):
                 dependencies[dependency] = name
             graph[directory] = struct(
                 name = manifest.name,
-                bazel_owner = _bazel_owner(directory, builds),
+                bazel_owner = None if staged else _bazel_owner(directory, builds),
                 dependencies = dependencies,
                 vsys = _inputs(ctx, root, directory, manifest.vsys, "vsys"),
                 objects = _object_inputs(ctx, root, directory, manifest.objects, files),
@@ -180,6 +180,32 @@ def _read_graph(ctx, root, files):
                 graph[owner].dependencies[dependency] = name
     _validate_graph(graph)
     return graph
+
+
+def staged_loom_inputs(ctx, root, files, packages):
+    """Return the precise package closures of a materialized compiler tree."""
+    graph = _read_graph(ctx, root, files, staged = True)
+    own = {directory: [] for directory in graph}
+    for path in files:
+        parts = path.split("/")
+        for end in range(len(parts) - 1, 0, -1):
+            directory = "/".join(parts[:end])
+            if directory in graph:
+                own[directory].append(path)
+                break
+    inputs = {}
+    for package in packages:
+        seen = {package: True}
+        pending = [package]
+        for _ in graph:
+            if not pending:
+                break
+            for dep in graph[pending.pop()].dependencies:
+                if dep not in seen:
+                    seen[dep] = True
+                    pending.append(dep)
+        inputs[package] = sorted([file for directory in seen for file in own[directory]])
+    return inputs
 
 
 def _validate_graph(graph):
