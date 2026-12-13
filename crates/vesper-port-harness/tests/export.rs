@@ -13,10 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use vesper_port_harness::stage2::backend::Backend;
 
+#[path = "stage2_executable/compilers.rs"]
+mod compilers;
 #[path = "stage2_executable/foreign_object.rs"]
 mod foreign_object;
 
-const SH7_COMPILER_ENV: &str = "VESPER_SH7_COMPILER";
+use compilers::qualified_compilers;
+
 /// The export ABI the interface file names.
 const EXPORT_ABI: &str = "vesper.native.export-abi/1";
 /// The pilot's library name (and symbol prefix).
@@ -63,33 +66,6 @@ fn compiler() -> Option<PathBuf> {
         vesper_port_harness::COMPILER_ENV
     );
     None
-}
-
-fn qualified_compilers() -> &'static (PathBuf, PathBuf) {
-    static PAIR: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
-    PAIR.get_or_init(|| {
-        let required = |name: &str| {
-            let path = std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| panic!("SH7 qualification requires {name}"));
-            std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{name}: {e}"))
-        };
-        let candidate = required(SH7_COMPILER_ENV);
-        let reference = required(vesper_port_harness::COMPILER_ENV);
-        let digest = |path: &Path| {
-            let mut hasher = blake3::Hasher::new();
-            hasher
-                .update_reader(std::fs::File::open(path).unwrap())
-                .unwrap();
-            hasher.finalize()
-        };
-        assert_ne!(
-            digest(&candidate),
-            digest(&reference),
-            "SH7 needs an independent reference compiler"
-        );
-        (candidate, reference)
-    })
 }
 
 /// What one `vesper build --lib` produced.
@@ -249,13 +225,7 @@ fn pilot_interface_lists_every_pub_fn() {
 #[test]
 fn objects_build_for_every_hosted_target() {
     let Some(compiler) = compiler() else { return };
-    for (target, symbol) in [
-        ("x86_64-unknown-linux-gnu", "vesper_pilot_gcd"),
-        ("aarch64-unknown-linux-gnu", "vesper_pilot_gcd"),
-        ("aarch64-apple-darwin", "_vesper_pilot_gcd"),
-        ("x86_64-apple-darwin", "_vesper_pilot_gcd"),
-        ("x86_64-pc-windows-msvc", "vesper_pilot_gcd"),
-    ] {
+    for target in foreign_object::HOSTED_TARGETS {
         let a = pilot_library(&compiler, Some(target));
         let b = pilot_library(&compiler, Some(target));
         assert_eq!(a.object, b.object, "{target}: objects are deterministic");
@@ -273,11 +243,7 @@ fn objects_build_for_every_hosted_target() {
             "{target}: Rust binding differs"
         );
         foreign_object::compare(target, &a.object, &reference.object).unwrap();
-        let found = a
-            .object
-            .windows(symbol.len())
-            .any(|w| w == symbol.as_bytes());
-        assert!(found, "{target}: {symbol} missing from the object");
+        foreign_object::require_function(target, &a.object, "vesper_pilot_gcd").unwrap();
     }
 }
 

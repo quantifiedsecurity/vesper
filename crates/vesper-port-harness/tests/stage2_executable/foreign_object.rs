@@ -16,6 +16,25 @@ const ARM_MAC: &str = "aarch64-apple-darwin";
 const X86_MAC: &str = "x86_64-apple-darwin";
 const X86_WINDOWS: &str = "x86_64-pc-windows-msvc";
 
+/// Hosted targets qualified by both the Stage 2 native corpus and the
+/// exported library ABI. Keep the output checks in `inspect` common to both.
+pub(super) const HOSTED_TARGETS: [&str; 5] = [X86_LINUX, ARM_LINUX, X86_MAC, ARM_MAC, X86_WINDOWS];
+
+pub(super) fn require_function(target: &str, bytes: &[u8], name: &str) -> Result<(), String> {
+    let interface = inspect(bytes, target).map_err(|e| format!("{target}: {e}"))?;
+    let symbol = match target {
+        X86_MAC | ARM_MAC => format!("_{name}"),
+        _ => name.to_owned(),
+    };
+    if !interface.functions.contains(symbol.as_str()) {
+        return Err(format!(
+            "{target}: missing exported function {symbol}, found {:?}",
+            interface.functions
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Interface<'a> {
     riscv_abi: u32,
@@ -172,4 +191,18 @@ fn sh7_compares_relocations_and_external_symbols_across_code_layouts() {
         assert!(compare(X86_LINUX, &candidate, &reference).is_err());
     }
     assert!(compare(ARM_LINUX, &reference, &reference).is_err());
+}
+
+#[test]
+fn sh7_requires_a_target_specific_main_definition() {
+    let object = fixture("main", 8, None);
+    for target in HOSTED_TARGETS {
+        assert_eq!(
+            require_function(target, &object, "main").is_ok(),
+            target == X86_LINUX,
+            "{target}"
+        );
+    }
+    let import = fixture("other", 8, Some("main"));
+    assert!(require_function(X86_LINUX, &import, "main").is_err());
 }

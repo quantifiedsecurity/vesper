@@ -28,10 +28,16 @@ use vesper_port_harness::stage2::link_record::{
 };
 use vesper_port_harness::stage2::{self, ExeLinkInput, elf_compare};
 
+#[path = "stage2_executable/compilers.rs"]
+mod compilers;
 #[path = "stage2_executable/cross_runner.rs"]
 mod cross_runner;
 #[path = "stage2_executable/foreign_object.rs"]
 mod foreign_object;
+#[path = "stage2_executable/native_corpus.rs"]
+mod native_corpus;
+#[path = "stage2_executable/option_required.rs"]
+mod option_required;
 #[path = "stage2_executable/package_jit.rs"]
 mod package_jit;
 #[path = "stage2_executable/windows_unwind.rs"]
@@ -478,12 +484,7 @@ fn sh7_native_programs_match_rust() {
     if Backend::from_environment().unwrap() != Backend::Sh7 {
         return;
     }
-    const CANDIDATE: &str = "VESPER_SH7_COMPILER";
-    let candidate = env_path(CANDIDATE).expect("SH7 requires the freshly built native CLI");
-    let reference =
-        env_path(vesper_port_harness::COMPILER_ENV).expect("SH7 needs a Rust reference");
-    assert!(candidate.is_file() && reference.is_file());
-    assert_ne!(candidate, reference, "the reference must be independent");
+    let (candidate, reference) = compilers::qualified_compilers();
     let scratch = tempfile::tempdir().unwrap();
     let fixtures = FIXTURES
         .iter()
@@ -506,10 +507,7 @@ fn sh7_native_programs_match_rust() {
             )?;
             run(&mut Command::new(exe))
         };
-        match (
-            compile(&reference, "rust"),
-            compile(&candidate, "candidate"),
-        ) {
+        match (compile(reference, "rust"), compile(candidate, "candidate")) {
             (Ok(expected), Ok(actual))
                 if expected.status.code().is_some()
                     && actual.status.code().is_some()
@@ -527,7 +525,20 @@ fn sh7_native_programs_match_rust() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(compared, FIXTURES.len() + FOREIGN_FIXTURES.len() + 1);
+    compared += option_required::compare_objects(candidate, reference);
     println!("flip-gate differential differences=0 cases={compared}");
+}
+
+/// Qualify object emission by the freshly linked CLI itself on every
+/// required standalone Stage 2 source, including non-host targets.
+#[test]
+fn sh7_cli_emits_required_native_corpus() {
+    if Backend::from_environment().unwrap() != Backend::Sh7 {
+        return;
+    }
+    let (candidate, reference) = compilers::qualified_compilers();
+    let cases = native_corpus::check(candidate, reference);
+    println!("flip-gate differential differences=0 cases={cases}");
 }
 
 /// Programs of `vesper ebpf check --load`: raw instruction slots as

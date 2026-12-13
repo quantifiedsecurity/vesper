@@ -74,6 +74,13 @@ def _compare(candidate, published, rust, invalid):
         return candidate == rust
     return rust[0] == _ERROR and candidate == published
 
+def _receipt(matched, diagnostics, differences, total):
+    # The gate sums these counts across suites, including a failing run.
+    # Never publish a zero-difference receipt for an incomplete comparison.
+    if not total or (not differences and not (matched and diagnostics)):
+        return ""
+    return "flip-gate differential differences=%d cases=%d\n" % (differences, total)
+
 def _jit(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     binaries = [root_path(root, name) for name in ctx.args.tool_args]
@@ -116,9 +123,10 @@ def _jit(ctx: TaskContext) -> int:
         else:
             added += 1
     ctx.std.io.stdout.write("package JIT: %d preserved values, %d additional Rust matches, %d matched diagnostics, %d differences\n" % (matched, added, diagnostics, failed))
-    if not matched or not diagnostics or failed or problems:
+    differences = failed + len(problems)
+    ctx.std.io.stdout.write(_receipt(matched, diagnostics, differences, len(cases) + checks))
+    if not matched or not diagnostics or differences:
         ctx.std.process.exit(1, "package JIT comparison failed")
-    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%s\n" % (len(cases) + checks))
     return 0
 
 sh7_jit = task(
@@ -131,6 +139,12 @@ sh7_jit = task(
 
 def _test(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
+    if _receipt(1, 1, 0, 2) != "flip-gate differential differences=0 cases=2\n":
+        fail("lost matching JIT cases")
+    if _receipt(0, 0, 2, 2) != "flip-gate differential differences=2 cases=2\n":
+        fail("lost failing JIT cases")
+    if _receipt(0, 1, 0, 1) or _receipt(1, 0, 0, 1) or _receipt(0, 0, 0, 0):
+        fail("reported success on incomplete JIT evidence")
     for directory, name in [
         (_EXECUTABLES, "fib"),
         (_EXECUTABLES, "vsys_stdout"),

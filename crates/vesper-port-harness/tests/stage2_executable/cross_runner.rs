@@ -55,9 +55,19 @@ fn parse(config: &str) -> Result<BTreeMap<String, Tools>, String> {
 }
 
 impl Tools {
-    fn execute(&self, object: &Path, plan: &[ExeLinkInput], exe: &Path) -> Result<Output, String> {
+    pub(super) fn linker(&self) -> Command {
         let mut command = Command::new(&self.link[0]);
-        command.args(&self.link[1..]).arg("-O2").arg(object);
+        command.args(&self.link[1..]);
+        command
+    }
+
+    pub(super) fn run_program(&self, exe: &Path) -> Result<Output, String> {
+        run(Command::new(&self.run[0]).args(&self.run[1..]).arg(exe))
+    }
+
+    fn execute(&self, object: &Path, plan: &[ExeLinkInput], exe: &Path) -> Result<Output, String> {
+        let mut command = self.linker();
+        command.arg("-O2").arg(object);
         for input in plan {
             if let ExeLinkInput::Object(path) = input {
                 command.arg(path);
@@ -69,7 +79,7 @@ impl Tools {
         if !exe.is_file() {
             return Err(format!("cross linker did not write {}", exe.display()));
         }
-        run(Command::new(&self.run[0]).args(&self.run[1..]).arg(exe))
+        self.run_program(exe)
     }
 
     pub(super) fn compare(
