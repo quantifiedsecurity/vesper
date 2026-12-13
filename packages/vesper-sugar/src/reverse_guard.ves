@@ -1,0 +1,370 @@
+// Reverse the shipped tail-capturing `guard let` rule.
+use @vesper/front::kinds::{
+    k_block_comment, k_colon_colon, k_comma, k_comment, k_eq, k_fat_arrow, k_l_brace, k_l_paren,
+    k_let, k_lower, k_match, k_r_brace, k_r_paren, k_return, k_semi
+};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{lex_raw};
+use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
+use self::reverse_tail::{TailFold};
+use self::template::{add, inc, sub};
+
+const GUARD_PATTERN: Str = "guard let $pat:pat = $rhs:expr else $diverge:block; $..rest:stmts";
+const GUARD_TEMPLATE: Str = "match $rhs { $pat => { $..rest }, _ => { let rejected: Never = $diverge; rejected }, }";
+const OPTION_PATTERN: Str = "guard let Option::Some($name:ident) = $rhs:expr else { return $error:expr; }; $..rest:stmts";
+const OPTION_TEMPLATE: Str = "let $name = match $rhs { Option::Some(payload) => payload, Option::None => { return $error; }, }; $..rest";
+const BINDER: Str = "__vesper_reverse_binder";
+const OPTION_SOME: Str = "Some";
+const OPTION_NONE: Str = "None";
+const OPTION_TYPE: Str = "Option";
+const WILDCARD: Str = "_";
+
+fn bytes(in value: Str) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in value.as_bytes());
+    result
+}
+
+fn token_equal(in actual: ChunkSeq[u8], in expected: Str) -> bool {
+    let want = bytes(in expected);
+    let Option::Some(at) = reverse_tokens(in actual) else {
+        return false;
+    };
+    let Option::Some(wt) = reverse_tokens(in want) else {
+        return false;
+    };
+    if len(in at) != len(in wt) {
+        return false;
+    }
+    for i in 0..len(in at) {
+        if kind(in at, i) != kind(in wt, i) || !same_text(in actual, in at, i, in want, in wt, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn guard_template(in pattern: ChunkSeq[u8], in template: ChunkSeq[u8]) -> bool {
+    token_equal(in pattern, in GUARD_PATTERN) && token_equal(in template, in GUARD_TEMPLATE)
+}
+
+pub fn guard_option_template(in pattern: ChunkSeq[u8], in template: ChunkSeq[u8]) -> bool {
+    token_equal(in pattern, in OPTION_PATTERN) && token_equal(in template, in OPTION_TEMPLATE)
+}
+
+// Find a top-level token, ignoring complete nested groups.
+fn find(in tokens: Toks, from: u64, end: u64, needle: u8) -> u64 {
+    let mut i = from;
+    while i < end && kind(in tokens, i) != needle {
+        i = tree_end(in tokens, i);
+    }
+    i
+}
+
+fn after_comma(in tokens: Toks, at: u64) -> u64 {
+    if kind(in tokens, at) == k_comma() {
+        inc(at)
+    } else {
+        at
+    }
+}
+
+fn has_comment(in fragment: Slice[u8]) -> bool {
+    let mut diags = diags_new();
+    let tokens = lex_raw(in fragment, inout diags);
+    for k in tokens.kind.as_slice() {
+        if k == k_comment() || k == k_block_comment() {
+            return true;
+        }
+    }
+    false
+}
+
+fn option_variant(in source: ChunkSeq[u8], in tokens: Toks, at: u64, in case_name: Str) -> bool {
+    text_is(in source, in tokens, at, in OPTION_TYPE.as_bytes())
+        && kind(in tokens, inc(at)) == k_colon_colon()
+        && text_is(in source, in tokens, add(at, 2), in case_name.as_bytes())
+}
+
+fn returns(in tokens: Toks, block: u64) -> bool {
+    if kind(in tokens, block) != k_l_brace() || kind(in tokens, inc(block)) != k_return() {
+        return false;
+    }
+    let close = sub(tree_end(in tokens, block), 1);
+    let semi = find(in tokens, add(block, 2), close, k_semi());
+    semi == close || inc(semi) == close
+}
+
+fn build(
+    in name: ChunkSeq[u8],
+    in pat: Slice[u8],
+    in rhs: Slice[u8],
+    in reject: Slice[u8],
+    in rest: Slice[u8],
+    end: u64
+) -> TailFold {
+    let mut replacement = ChunkSeq::new[u8]();
+    replacement.extend(in name.as_slice());
+    replacement.extend(in " let ".as_bytes());
+    replacement.extend(in pat);
+    replacement.extend(in " = ".as_bytes());
+    replacement.extend(in rhs);
+    replacement.extend(in " else ".as_bytes());
+    replacement.extend(in reject);
+    replacement.extend(in ";".as_bytes());
+    let call_len = replacement.len();
+    replacement.extend(in rest);
+
+    let mut canonical = bytes(in "match (");
+    canonical.extend(in rhs);
+    canonical.extend(in ") { ".as_bytes());
+    canonical.extend(in pat);
+    canonical.extend(in " => { ".as_bytes());
+    canonical.extend(in rest);
+    canonical.extend(in " }, _ => { let ".as_bytes());
+    canonical.extend(in BINDER.as_bytes());
+    canonical.extend(in ": Never = ".as_bytes());
+    canonical.extend(in reject);
+    canonical.extend(in "; ".as_bytes());
+    canonical.extend(in BINDER.as_bytes());
+    canonical.extend(in " }, }".as_bytes());
+    TailFold {
+        replacement: replacement,
+        canonical: canonical,
+        binder: bytes(in BINDER),
+        call_len: call_len,
+        end: end
+    }
+}
+
+// A tail match can use the success block as the captured rest unchanged.
+fn tail_match(
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    first: u64,
+    end: u64,
+    in name: ChunkSeq[u8]
+) -> Option[TailFold] {
+    let rhs = inc(first);
+    let arms = find(in tokens, rhs, end, k_l_brace());
+    if arms <= rhs || arms >= end || tree_end(in tokens, arms) != end {
+        return Option::None;
+    }
+    let close = sub(end, 1);
+    let pat = inc(arms);
+    let arrow = find(in tokens, pat, close, k_fat_arrow());
+    let success = inc(arrow);
+    let success_end = tree_end(in tokens, success);
+    let failure_pat = after_comma(in tokens, success_end);
+    let failure_arrow = inc(failure_pat);
+    let reject = inc(failure_arrow);
+    if pat >= arrow
+        || reject >= close
+        || kind(in tokens, success) != k_l_brace()
+        || !text_is(in source, in tokens, failure_pat, in WILDCARD.as_bytes())
+        || kind(in tokens, failure_arrow) != k_fat_arrow()
+        || !returns(in tokens, reject)
+        || after_comma(in tokens, tree_end(in tokens, reject)) != close
+    {
+        return Option::None;
+    }
+    let s = source.as_slice();
+    let rest_start = tok_e(in tokens, success);
+    let rest_end = tok_s(in tokens, sub(success_end, 1));
+    let tail_end = tok_s(in tokens, end);
+    if has_comment(in s[tok_s(in tokens, first)..rest_start])
+        || has_comment(in s[rest_end..tail_end])
+    {
+        return Option::None;
+    }
+    Option::Some(build(
+        in name,
+        in s[tok_s(in tokens, pat)..tok_e(in tokens, sub(arrow, 1))],
+        in s[tok_s(in tokens, rhs)..tok_e(in tokens, sub(arms, 1))],
+        in s[tok_s(in tokens, reject)..tok_e(in tokens, sub(tree_end(in tokens, reject), 1))],
+        in s[rest_start..rest_end],
+        tail_end
+    ))
+}
+
+// A let-match whose Some arm returns just its bound payload can bind the
+// original `let` name in the Some pattern and keep its entire authored tail.
+pub fn guard_fold(
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    first: u64,
+    end: u64,
+    in name: ChunkSeq[u8],
+    option_rule: bool
+) -> Option[TailFold] {
+    if end >= len(in tokens) || kind(in tokens, end) != k_r_brace() {
+        return Option::None;
+    }
+    if kind(in tokens, first) == k_match() {
+        if option_rule {
+            return Option::None;
+        }
+        return tail_match(in source, in tokens, first, end, in name);
+    }
+    if add(first, 4) >= end
+        || kind(in tokens, first) != k_let()
+        || kind(in tokens, inc(first)) != k_lower()
+        || text_is(in source, in tokens, inc(first), in WILDCARD.as_bytes())
+        || kind(in tokens, add(first, 2)) != k_eq()
+        || kind(in tokens, add(first, 3)) != k_match()
+    {
+        return Option::None;
+    }
+    let rhs = add(first, 4);
+    let arms = find(in tokens, rhs, end, k_l_brace());
+    if arms <= rhs || arms >= end {
+        return Option::None;
+    }
+    let arm_end = tree_end(in tokens, arms);
+    let close = sub(arm_end, 1);
+    let some = inc(arms);
+    let pat_paren = add(some, 3);
+    let inner_name = inc(pat_paren);
+    let success_arrow = add(pat_paren, 3);
+    let success = inc(success_arrow);
+    let none = add(success, 2);
+    let reject = add(none, 4);
+    if reject >= close
+        || !option_variant(in source, in tokens, some, in OPTION_SOME)
+        || kind(in tokens, pat_paren) != k_l_paren()
+        || kind(in tokens, inner_name) != k_lower()
+        || kind(in tokens, inc(inner_name)) != k_r_paren()
+        || kind(in tokens, success_arrow) != k_fat_arrow()
+        || !same_text(in source, in tokens, inner_name, in source, in tokens, success)
+        || kind(in tokens, inc(success)) != k_comma()
+        || !option_variant(in source, in tokens, none, in OPTION_NONE)
+        || kind(in tokens, add(none, 3)) != k_fat_arrow()
+        || !returns(in tokens, reject)
+        || after_comma(in tokens, tree_end(in tokens, reject)) != close
+        || kind(in tokens, arm_end) != k_semi()
+    {
+        return Option::None;
+    }
+    let tail = inc(arm_end);
+    if end <= tail || find(in tokens, tail, end, k_r_brace()) != end {
+        return Option::None;
+    }
+    let s = source.as_slice();
+    let statement_end = tok_e(in tokens, arm_end);
+    if has_comment(in s[tok_s(in tokens, first)..statement_end]) {
+        return Option::None;
+    }
+    let outer_name = inc(first);
+    let mut pat = bytes(in "Option::Some(");
+    pat.extend(in s[tok_s(in tokens, outer_name)..tok_e(in tokens, outer_name)]);
+    pat.extend(in ")".as_bytes());
+    let tail_end = tok_s(in tokens, end);
+    let rhs_text = s[tok_s(in tokens, rhs)..tok_e(in tokens, sub(arms, 1))];
+    let rest = s[statement_end..tail_end];
+    let reject_close = sub(tree_end(in tokens, reject), 1);
+    let mut fold = build(
+        in name,
+        in pat.as_slice(),
+        in rhs_text,
+        in s[tok_s(in tokens, reject)..tok_e(in tokens, reject_close)],
+        in rest,
+        tail_end
+    );
+    if option_rule {
+        let error = add(reject, 2);
+        let semi = sub(reject_close, 1);
+        if error >= semi || kind(in tokens, semi) != k_semi() {
+            return Option::None;
+        }
+        let mut canonical = bytes(in "let ");
+        canonical.extend(in s[tok_s(in tokens, outer_name)..tok_e(in tokens, outer_name)]);
+        canonical.extend(in " = match (".as_bytes());
+        canonical.extend(in rhs_text);
+        canonical.extend(in ") { Option::Some(".as_bytes());
+        canonical.extend(in BINDER.as_bytes());
+        canonical.extend(in ") => ".as_bytes());
+        canonical.extend(in BINDER.as_bytes());
+        canonical.extend(in ", Option::None => { return (".as_bytes());
+        canonical.extend(in s[tok_s(in tokens, error)..tok_e(in tokens, sub(semi, 1))]);
+        canonical.extend(in "); }, };".as_bytes());
+        canonical.extend(in rest);
+        fold.canonical = canonical;
+    }
+    Option::Some(fold)
+}
+
+test {
+    fn test_option_guard_replays_the_original_binding_and_return() -> bool {
+        let source = bytes(
+            in "{ let value = match items.try_get(0) { Option::Some(p) => p, Option::None => { return missing(); }, }; use_value(value) }"
+        );
+        let Option::Some(tokens) = reverse_tokens(in source) else {
+            return false;
+        };
+        let fold = guard_fold(
+            in source,
+            in tokens,
+            1,
+            sub(len(in tokens), 1),
+            in bytes(in "guard"),
+            true
+        );
+        match fold {
+            Option::Some(result) =>
+                result
+                    .canonical
+                    .as_slice()
+                    .eq(
+                        in "let value = match (items.try_get(0)) { Option::Some(__vesper_reverse_binder) => __vesper_reverse_binder, Option::None => { return (missing()); }, }; use_value(value) "
+                            .as_bytes()
+                    ),
+            Option::None => false,
+        }
+    }
+
+    fn fold_body(in example: Str) -> Option[TailFold] {
+        let source = bytes(in example);
+        let tokens = reverse_tokens(in source)?;
+        guard_fold(in source, in tokens, 1, sub(len(in tokens), 1), in bytes(in "guard"), false)
+    }
+
+    fn test_reverse_guard_preserves_payload_name_and_authored_tail() -> bool {
+        let fold = fold_body(
+            in "{ let first = match frames.try_get(0) { Option::Some(f) => f, Option::None => { return 0; }, };\n// retain this\nfirst }"
+        );
+        match fold {
+            Option::Some(found) =>
+                found
+                    .replacement
+                    .as_slice()
+                    .eq(
+                        in "guard let Option::Some(first) = frames.try_get(0) else { return 0; };\n// retain this\nfirst "
+                            .as_bytes()
+                    ),
+            Option::None => false,
+        }
+    }
+
+    fn test_reverse_guard_matches_tail_match_and_rejects_falling_through() -> bool {
+        let direct = fold_body(
+            in "{ match x { Option::Some(value) => { value }, _ => { return 0; }, } }"
+        );
+        let bad = fold_body(
+            in "{ let value = match x { Option::Some(payload) => payload, Option::None => { 0 }, }; value }"
+        );
+        let no_fallthrough_fold = match bad {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        no_fallthrough_fold && match direct {
+            Option::Some(found) =>
+                found
+                    .replacement
+                    .as_slice()
+                    .eq(
+                        in "guard let Option::Some(value) = x else { return 0; }; value ".as_bytes()
+                    ),
+            Option::None => false,
+        }
+    }
+}

@@ -1,0 +1,260 @@
+// Prepare every replacement and rollback copy before publishing any file.
+use @vesper/cli-commands::{join, parent, push_decimal, same};
+use @vesper-std/fs::{
+    FileId, IoError, Opened, create_staged, file_readonly, process_id, read_nofollow_limit,
+    remove_staged, rename_path, same_file
+};
+
+pub struct PackageEdit {
+    pub path: ChunkSeq[u8],
+    pub identity: ChunkSeq[u8],
+    pub original: Opened,
+    pub candidate: ChunkSeq[u8],
+    pub expansion: ChunkSeq[u8],
+    pub fold_base: ChunkSeq[u8],
+}
+
+struct PreparedEdit {
+    staged_path: ChunkSeq[u8],
+    backup: ChunkSeq[u8],
+    staged_id: FileId,
+    backup_id: FileId,
+}
+
+fn sibling(
+    in path: Slice[u8],
+    windows: bool,
+    i: u64,
+    backup: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut no_parent = false;
+    let dir = parent(in path, windows, inout no_parent);
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in ".vesper-lint-".as_bytes());
+    push_decimal(inout name, widen_u64(process_id()));
+    name.extend(in "-".as_bytes());
+    push_decimal(inout name, i);
+    if backup {
+        name.extend(in ".backup".as_bytes());
+    }
+    join(in dir.as_slice(), in name.as_slice(), windows)
+}
+
+fn stage_file(in path: Slice[u8], in bytes: Slice[u8], perm: u32) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_staged(in path, in bytes, perm);
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+fn snapshot(in path: Slice[u8], bytes: u64) -> Option[Opened] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_nofollow_limit(in path, wrapping_add(bytes, 1)))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+pub fn lint_snapshot_matches(
+    in path: Slice[u8],
+    id: FileId,
+    in bytes: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    match snapshot(in path, bytes.len()) {
+        Option::Some(current) =>
+            current.id.regular
+                && same_file(current.id, id)
+                && current.id.perm == id.perm
+                && same(in current.bytes.as_slice(), in bytes),
+        Option::None => false,
+    }
+}
+
+fn staged_identity(
+    in path: Slice[u8],
+    in bytes: Slice[u8],
+    perm: u32
+) -> Option[FileId] eff [Ffi[StdFs]] {
+    match snapshot(in path, bytes.len()) {
+        Option::Some(file) => {
+            if file.id.regular && file.id.perm == perm && same(in file.bytes.as_slice(), in bytes) {
+                Option::Some(file.id)
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn stage_edit(
+    in edit: PackageEdit,
+    windows: bool,
+    i: u64
+) -> Option[PreparedEdit] eff [Ffi[StdFs]] {
+    if file_readonly(edit.original.id) != Option::Some(false) {
+        return Option::None;
+    }
+    let staged_path = sibling(in edit.path.as_slice(), windows, i, false);
+    let backup = sibling(in edit.path.as_slice(), windows, i, true);
+    if !stage_file(in staged_path.as_slice(), in edit.candidate.as_slice(), edit.original.id.perm) {
+        return Option::None;
+    }
+    let staged_id = match staged_identity(
+        in staged_path.as_slice(),
+        in edit.candidate.as_slice(),
+        edit.original.id.perm
+    ) {
+        Option::Some(id) => id,
+        Option::None => {
+            remove_staged(in staged_path.as_slice());
+            return Option::None;
+        },
+    };
+    if !stage_file(in backup.as_slice(), in edit.original.bytes.as_slice(), edit.original.id.perm) {
+        remove_staged(in staged_path.as_slice());
+        return Option::None;
+    }
+    let backup_id = match staged_identity(
+        in backup.as_slice(),
+        in edit.original.bytes.as_slice(),
+        edit.original.id.perm
+    ) {
+        Option::Some(id) => id,
+        Option::None => {
+            remove_staged(in staged_path.as_slice());
+            remove_staged(in backup.as_slice());
+            return Option::None;
+        },
+    };
+    Option::Some(PreparedEdit { staged_path, backup, staged_id, backup_id })
+}
+
+fn rename_lint_path(in from: Slice[u8], in to: Slice[u8]) -> IoError eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        rename_path(in from, in to);
+        IoError { kind: 0, os: 0 }
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    }
+}
+
+fn cleanup(in prepared: ChunkSeq[PreparedEdit], keep_backups: bool) eff [Ffi[StdFs]] {
+    for i in 0..prepared.len() {
+        if let Option::Some(item) = prepared.try_get(i) {
+            remove_staged(in item.staged_path.as_slice());
+            if !keep_backups {
+                remove_staged(in item.backup.as_slice());
+            }
+        }
+    }
+}
+
+fn still_original(in edit: PackageEdit) -> bool eff [Ffi[StdFs]] {
+    lint_snapshot_matches(
+        in edit.path.as_slice(),
+        edit.original.id,
+        in edit.original.bytes.as_slice()
+    )
+}
+
+fn commit(
+    in edits: ChunkSeq[PackageEdit],
+    in prepared: ChunkSeq[PreparedEdit]
+) -> u64 eff [Ffi[StdFs]] {
+    for i in 0..edits.len() {
+        if let Option::Some(edit) = edits.try_get(i) {
+            if let Option::Some(item) = prepared.try_get(i) {
+                if still_original(in edit)
+                    && lint_snapshot_matches(
+                        in item.staged_path.as_slice(),
+                        item.staged_id,
+                        in edit.candidate.as_slice()
+                    )
+                    && rename_lint_path(in item.staged_path.as_slice(), in edit.path.as_slice())
+                        .kind
+                        == 0
+                {
+                    continue;
+                }
+            }
+        }
+        return i;
+    }
+    edits.len()
+}
+
+fn rollback(
+    in edits: ChunkSeq[PackageEdit],
+    in prepared: ChunkSeq[PreparedEdit],
+    count: u64
+) -> bool eff [Ffi[StdFs]] {
+    let mut restored = true;
+    for offset in 0..count {
+        let i = wrapping_sub(wrapping_sub(count, 1), offset);
+        if let Option::Some(edit) = edits.try_get(i) {
+            if let Option::Some(item) = prepared.try_get(i) {
+                if lint_snapshot_matches(
+                    in edit.path.as_slice(),
+                    item.staged_id,
+                    in edit.candidate.as_slice()
+                )
+                    && lint_snapshot_matches(
+                        in item.backup.as_slice(),
+                        item.backup_id,
+                        in edit.original.bytes.as_slice()
+                    )
+                    && rename_lint_path(in item.backup.as_slice(), in edit.path.as_slice()).kind
+                        == 0
+                {
+                    continue;
+                }
+            }
+        }
+        restored = false;
+    }
+    restored
+}
+
+pub fn publish_lint_batch(in edits: ChunkSeq[PackageEdit], windows: bool) -> Str eff [Ffi[StdFs]] {
+    let mut prepared = ChunkSeq::new[PreparedEdit]();
+    for i in 0..edits.len() {
+        if let Option::Some(edit) = edits.try_get(i) {
+            match stage_edit(in edit, windows, i) {
+                Option::Some(item) => {
+                    prepared.push(sink item);
+                    continue;
+                },
+                Option::None => {},
+            }
+        }
+        cleanup(in prepared, false);
+        return "cannot stage package autofix with source permissions; sources left untouched";
+    }
+    for i in 0..edits.len() {
+        if let Option::Some(edit) = edits.try_get(i) {
+            if still_original(in edit) {
+                continue;
+            }
+        }
+        cleanup(in prepared, false);
+        return "source changed while lint was validating; sources left untouched";
+    }
+    let published = commit(in edits, in prepared);
+    if published == edits.len() {
+        cleanup(in prepared, false);
+        return "";
+    }
+    let restored = rollback(in edits, in prepared, published);
+    cleanup(in prepared, !restored);
+    if restored {
+        "package autofix publication failed; published edits were rolled back"
+    } else {
+        "package autofix publication failed and rollback was incomplete; .vesper-lint backups were retained"
+    }
+}

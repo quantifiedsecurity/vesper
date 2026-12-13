@@ -4,7 +4,9 @@
 // `@vesper/driver-engines::lint_run`.
 use @vesper/driver-engines::{lint_run};
 use @vesper/driver::{Args, args_count, eq};
+use @vesper/driver::triple::{is_freestanding, is_wasi_target, vsys_target_index};
 use @vesper/cli-commands::{PrintFailed, arg, byte_at, print, fail, stdout_stream};
+use @vesper-std/fs::{IoError};
 
 pub fn run_lint(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fail[PrintFailed]] {
     let n = args_count(in args);
@@ -25,6 +27,7 @@ pub fn run_lint(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fail
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_config = false;
     let mut config: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut target = ChunkSeq::new[u8]();
     let mut fix = false;
     let mut semver_safe = false;
     i = 1;
@@ -37,7 +40,7 @@ pub fn run_lint(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fail
         if eq(in arg_text, in "--help") || eq(in arg_text, in "-h") {
             print(
                 stdout_stream(),
-                in "Usage: vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH]\n\nCheck actual resolved effects and supported inout field accesses.\nUnused effects (L0102) may be removed only after complete candidate reparse/recheck.\nProjection narrowing (L0101) is diagnostic-only: caller/signature changes need review.\nWith no path (or a directory), lint every .ves source of the package: the nearest\nLoom.toml at or above the directory (else the directory itself); hidden, target/, bazel-*\nand nested-package directories are skipped, symlinks are not followed and any failed file fails.\n--semver-safe requires --fix and validates exported supported interface compatibility.\nHandlers, closures, indirect/open-row/recursive calls remain conservative.\nInputs: regular UTF-8 files <=256 KiB; token/nesting/work budgets also apply.\nThe nearest package Loom.toml supplies policy; --config overrides discovery.\nAllow suppresses diagnostics and fixes; warn succeeds; remaining deny exits nonzero.\nFuture warn/allow lints are reported unavailable; future deny/plugins fail closed.\nNo arena escape, mode-relaxation, FIP, secret/Cancel or plugin-pack analysis.\n"
+                in "Usage: vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH] [--target TRIPLE]\n\nCheck actual resolved effects and supported inout field accesses.\nUnused effects (L0102) may be removed only after complete candidate reparse/recheck.\nProjection narrowing (L0101) offers edits for supported signatures after checked replay.\nWith no path (or a directory), lint every .ves source of the package: the nearest\nLoom.toml at or above the directory (else the directory itself); hidden, target/, bazel-*\nand nested-package directories are skipped, symlinks are not followed and any failed file fails.\n--semver-safe requires --fix and validates exported supported interface compatibility.\nL0102 follows recursive calls and checked handler and callback effects, preserving open row tails.\nInputs: regular UTF-8 files <=256 KiB; token/nesting/work budgets also apply.\nThe nearest package Loom.toml supplies policy; --config overrides discovery.\nAllow suppresses diagnostics and fixes; warn succeeds; remaining deny exits nonzero.\nFuture warn/allow lints are reported unavailable; future deny/plugins fail closed.\n--target selects the package source profile for analysis and autofix replay.\n"
                     .as_bytes()
             );
             return 0;
@@ -45,6 +48,30 @@ pub fn run_lint(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fail
             fix = true;
         } else if eq(in arg_text, in "--semver-safe") {
             semver_safe = true;
+        } else if eq(in arg_text, in "--target") {
+            if target.len() != 0 {
+                return emit_invalid(
+                    json,
+                    in "--target may be specified only once".as_bytes(),
+                    has_config,
+                    in config.as_slice()
+                );
+            }
+            i = wrapping_add(i, 1);
+            if i < n {
+                let value = arg(in args, i);
+                if value.len() != 0 && byte_at(in value.as_slice(), 0) != 45 {
+                    target.extend(in value.as_slice());
+                }
+            }
+            if target.len() == 0 {
+                return emit_invalid(
+                    json,
+                    in "--target requires a target triple".as_bytes(),
+                    has_config,
+                    in config.as_slice()
+                );
+            }
         } else if eq(in arg_text, in "--config") {
             if has_config {
                 return emit_invalid(
@@ -103,15 +130,34 @@ pub fn run_lint(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[HybridCommands], Fail
         }
         i = wrapping_add(i, 1);
     }
-    let err = lint_run(
-        has_path,
-        in path.as_slice(),
-        fix,
-        semver_safe,
-        json,
-        has_config,
-        in config.as_slice()
-    );
+    let target_text = target.as_slice();
+    if target_text.len() != 0
+        && !is_wasi_target(true, in target_text)
+        && !is_freestanding(in target_text)
+        && vsys_target_index(in target_text).is_none()
+    {
+        return emit_invalid(
+            json,
+            in "unsupported lint target triple".as_bytes(),
+            has_config,
+            in config.as_slice()
+        );
+    }
+    let err = handle Fail[IoError] in {
+        lint_run(
+            has_path,
+            in path.as_slice(),
+            in target_text,
+            fix,
+            semver_safe,
+            json,
+            has_config,
+            in config.as_slice()
+        )
+    } with {
+        return v => v,
+        raise(error, _) => Fail::raise(PrintFailed { stream: stdout_stream(), error }),
+    };
     if err.len() == 0 {
         return 0;
     }

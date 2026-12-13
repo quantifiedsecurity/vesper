@@ -19,7 +19,7 @@ use @vesper/check-data::util::{
     add, inc, n32, push_decimal, stage2_heap_limit, stage2_heap_mark, stage2_heap_reset,
     stage2_heap_swap, u32_at, u64_at, u8_at, w
 };
-use @vesper/check-data::names::{Names, REGION_DEFAULT_CAPACITY, OUT_STORAGE};
+use @vesper/check-data::names::{Names, REGION_DEFAULT_CAPACITY, OUT_STORAGE, SEQUENCE_IS_EMPTY};
 use @vesper/check-regions-seqs::regions::{box_label};
 use @vesper/check-core-typing::relations::unresolved;
 use @vesper/check-data::types::{
@@ -269,6 +269,7 @@ const NATIVE_STATE_PREFIX: Str = "$handler_state";
 const VERIFICATION_STATE_PREFIX: Str = "$proof_handler_state";
 const REGION_RETURN: Str = "$region";
 const REGION_CAPACITY_PREFIX: Str = "$region:";
+const SCALAR_REGION_WORD_BYTES: u64 = 8;
 const ASCII_PLUS: u8 = 43;
 const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
@@ -330,6 +331,7 @@ pub struct L {
     verification_matches: bool,
     verification_regions: bool,
     native_scalar_handlers: bool,
+    native_scalar_regions: bool,
     // Stage 2 stores row IDs in the original functions. Lifted functions
     // and functions from the checked wire store Row type IDs.
     native_effect_row_limit: u64,
@@ -450,6 +452,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         verification_matches: false,
         verification_regions: false,
         native_scalar_handlers: false,
+        native_scalar_regions: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
@@ -1134,7 +1137,10 @@ fn place(inout l: L, id: u64, inout path: ChunkSeq[u32], allow_index: bool) -> u
             push_decimal(inout digits, index.b);
             fields.push(intern_bytes(inout l, in digits));
             cur_id = ex.a;
-        } else if ex.kind == X_NAME {
+        } else {
+            if ex.kind != X_NAME {
+                return NONE32;
+            }
             let root = alias_of(in l, n32(ex.a));
             if root == NONE32 {
                 return NONE32;
@@ -1144,8 +1150,6 @@ fn place(inout l: L, id: u64, inout path: ChunkSeq[u32], allow_index: bool) -> u
                 path.push(u32_at(in fields, wrapping_sub(wrapping_sub(n, 1), i)));
             }
             return root;
-        } else {
-            return NONE32;
         }
     }
 }
@@ -1267,7 +1271,16 @@ pub fn expr(inout l: L, id: u64) -> u32 {
                 return lower_scalar_handler(inout l, ex, sink plan, in empty, NONE64);
             }
         }
+        if l.native_scalar_regions && !nested_scalar {
+            if let Option::Some(value) = scalar_region_roundtrip(in l, ex) {
+                return expr(inout l, value);
+            }
+        }
         if l.native_scalar_handlers {
+            if !nested_scalar && empty_identity_handler(in l, ex) {
+                let body = l.ast.handler(ex.a).body;
+                return expr(inout l, body);
+            }
             if let Option::Some(plan) = scalar_resume(in l, ex, true) {
                 let h = l.ast.handler(ex.a);
                 let decl = l.ast.effect_decl(l.ast.effect_index(h.eff_name));
@@ -1724,11 +1737,9 @@ fn element_root_name(inout l: L, e: u64) -> u32 {
         let ex = l.ast.ex(cur);
         if ex.kind == X_FIELD || ex.kind == X_INDEX {
             cur = ex.a;
-        } else if ex.kind == X_NAME {
-            return n32(ex.a);
-        } else {
-            return NONE32;
+            continue;
         }
+        return if ex.kind == X_NAME { n32(ex.a) } else { NONE32 };
     }
 }
 
@@ -2997,15 +3008,26 @@ fn open_op(inout l: L, in op: ChunkSeq[u8]) -> u32 {
     l.ctx.names.lookup(in head.as_slice())
 }
 
-fn lower_seq_call(inout l: L, ex: Ex, recv_id: u64, seq_res: SeqRes) -> u32 {
+fn lower_seq_call(inout l: L, ex: Ex, callee: Ex, seq_res: SeqRes) -> u32 {
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
     if seq_res.has_receiver {
-        args.push(argument(inout l, recv_id, seq_res.receiver_pass, 0, 0));
+        args.push(argument(inout l, callee.a, seq_res.receiver_pass, 0, 0));
     }
     for i in 0..ex.n {
         let arg_id = l.ast.x(add(ex.b, inc(wrapping_mul(i, 2))));
         let pass = seq_arg_pass(seq_res.arg_mode, i);
         args.push(argument(inout l, arg_id, pass, 0, 0));
+    }
+    if callee.kind == X_FIELD
+        && ex.n == 0
+        && l.ctx.names.spells(n32(callee.b), in SEQUENCE_IS_EMPTY.as_bytes())
+    {
+        let length_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+        let len = seq_at(inout l, seq_res.label, in args, ex.s0, length_ty);
+        let zero = emit_scalar(inout l, ex, 0, length_ty);
+        let eq = intern(inout l.ctx, "==");
+        let ty = bool_type(inout l);
+        return binary_at(inout l, eq, len, zero, ex.s0, ty);
     }
     emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, seq_res.label, in args, ex.s0, ex.s1)
 }
@@ -3099,7 +3121,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
     }
     let seq_res = resolve_seq_call(inout l.ctx, in l.ast, ex, callee, local_alias);
     if seq_res.matched {
-        return lower_seq_call(inout l, ex, callee.a, seq_res);
+        return lower_seq_call(inout l, ex, callee, seq_res);
     }
     // The declared type of a local remains available when the receiver's
     // span does not identify a sequence primitive.
@@ -3118,7 +3140,7 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
                     ty
                 );
                 if declared.matched {
-                    return lower_seq_call(inout l, ex, callee.a, declared);
+                    return lower_seq_call(inout l, ex, callee, declared);
                 }
             }
         }
@@ -5779,6 +5801,92 @@ fn scalar_return_state(
     })
 }
 
+// This builtin borrows an existing sequence. It does not produce an owner
+// that needs cleanup when an enclosing failure handler takes its error edge.
+fn identity_slice_argument(in l: L, arg: Ex) -> bool {
+    if arg.kind != X_CALL || arg.n != 0 {
+        return false;
+    }
+    let method = l.ast.ex(arg.a);
+    if method.kind != X_FIELD || !l.ctx.names.spells(n32(method.b), in AS_SLICE_METHOD.as_bytes()) {
+        return false;
+    }
+    let base = l.ast.ex(method.a);
+    if base.kind != X_NAME {
+        return false;
+    }
+    let seq = span_type(in l, base.s0, base.s1);
+    let view = span_type(in l, arg.s0, arg.s1);
+    is_seq_type(in l.ctx, seq)
+        && is_slice_type(in l.ctx, view)
+        && l.ctx.types.arg(seq, 0) == l.ctx.types.arg(view, 0)
+        && !unresolved(in l.ctx.types, view)
+}
+
+// After checking, an operation-free effect has no runtime dispatch. With
+// an identity return clause and no state or moves the body can run in the
+// existing graph, including under any enclosing failure handler. Restrict
+// this to a direct call with simple arguments so no local cleanup, capture
+// or nonlocal control edge crosses the removed boundary.
+fn empty_identity_handler(in l: L, ex: Ex) -> bool {
+    let h = l.ast.handler(ex.a);
+    if h.label != 0 || h.has_state || h.arg_ty_count != 0 || h.op_count != 0 || h.move_count != 0 {
+        return false;
+    }
+    let index = l.ast.effect_index(h.eff_name);
+    if index == NONE64 {
+        return false;
+    }
+    let decl = l.ast.effect_decl(index);
+    if decl.linear || decl.generic_count != 0 || decl.op_count != 0 {
+        return false;
+    }
+    let ret = l.ast.clause(h.return_clause);
+    if ret.pattern_count != 1 {
+        return false;
+    }
+    let binder = l.ast.pt(l.ast.x(ret.pattern_start));
+    let returned = l.ast.ex(ret.body);
+    if binder.kind != Pat::Bind || returned.kind != X_NAME || binder.a != returned.a {
+        return false;
+    }
+    let body = l.ast.ex(h.body);
+    if body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
+        return false;
+    }
+    let call = l.ast.ex(body.b);
+    if call.kind != X_CALL {
+        return false;
+    }
+    let callee = l.ast.ex(call.a);
+    if callee.kind != X_NAME || !is_fn(in l, n32(callee.a)) {
+        return false;
+    }
+    for i in 0..call.n {
+        let at = add(call.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let mode = l.ast.x(at);
+        if mode != call_arg_mode_word(TyPass::In, true)
+            && mode != call_arg_mode_word(TyPass::In, false)
+            && mode != call_arg_mode_word(TyPass::Inout, true)
+        {
+            return false;
+        }
+        let arg = l.ast.ex(l.ast.x(add(at, CALL_ARG_VALUE_OFFSET)));
+        if arg.kind != X_NAME
+            && arg.kind != X_LITERAL
+            && (mode == call_arg_mode_word(TyPass::Inout, true)
+                || !identity_slice_argument(in l, arg))
+        {
+            return false;
+        }
+    }
+    let ty = span_type(in l, ex.s0, ex.s1);
+    !is_never(in l, ty)
+        && !unresolved(in l.ctx.types, ty)
+        && span_type(in l, call.s0, call.s1) == ty
+        && span_type(in l, body.s0, body.s1) == ty
+}
+
 fn scalar_resume(in l: L, ex: Ex, native: bool) -> Option[ScalarHandler] {
     let h = l.ast.handler(ex.a);
     let effect_index = l.ast.effect_index(h.eff_name);
@@ -7152,6 +7260,69 @@ fn region_begin(in l: L, ex: Ex) -> Option[u32] {
     }
 }
 
+fn region_word_argument(in l: L, call: Ex, label: u64, in method: Str) -> Option[u64] {
+    if call.kind != X_CALL || call.n != 1 {
+        return Option::None;
+    }
+    let callee = l.ast.ex(call.a);
+    let receiver = l.ast.ex(callee.a);
+    if callee.kind != X_FIELD
+        || receiver.kind != X_NAME
+        || inc(receiver.a) != label
+        || !l.ctx.names.spells(n32(callee.b), in method.as_bytes())
+    {
+        return Option::None;
+    }
+    Option::Some(l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET)))
+}
+
+// A fresh word box read immediately through the same capability is a copy
+// of its input. The fixed capacity covers the one allocation. No Region
+// value, allocation identity, or operation can escape this lexical block.
+fn scalar_region_roundtrip(in l: L, ex: Ex) -> Option[u64] {
+    let marker = region_begin(in l, ex)?;
+    let capacity = verification_region_capacity(in l.ctx.names, marker)?;
+    if capacity < SCALAR_REGION_WORD_BYTES {
+        return Option::None;
+    }
+    let h = l.ast.handler(ex.a);
+    let body = l.ast.ex(h.body);
+    if body.kind != X_BLOCK || body.n != 1 || body.b == NONE64 || l.ast.x(body.a) != BLOCK_LET {
+        return Option::None;
+    }
+    let binding = l.ast.pt(l.ast.x(add(body.a, BLOCK_STATEMENT_PATTERN_OFFSET)));
+    let boxed = l.ast.ex(l.ast.x(add(body.a, BLOCK_STATEMENT_VALUE_OFFSET)));
+    let read = l.ast.ex(body.b);
+    let cell = l.ast.ex(region_word_argument(in l, read, w(h.label), in "get")?);
+    let value = region_word_argument(in l, boxed, w(h.label), in "box")?;
+    let source = l.ast.ex(value);
+    let boxed_ty = span_type(in l, boxed.s0, boxed.s1);
+    let known = l.ctx.world.k;
+    let ty = span_type(in l, source.s0, source.s1);
+    let payload = l.ctx.types.node(ty);
+    // One word holds every narrow scalar bit-for-bit. No integer
+    // extension, float conversion or destructor runs on this path.
+    if payload.kind != TyKind::Named
+        || payload.n != 0
+        || !known.is_scalar(payload.name)
+        || known.is_wide(payload.name)
+        || payload.name == known.never
+        || payload.name == known.unit
+        || binding.kind != Pat::Bind
+        || cell.kind != X_NAME
+        || cell.a != binding.a
+        || source.kind != X_NAME
+        || inc(source.a) == w(h.label)
+        || !is_named(in l, boxed_ty, l.ctx.world.k.region_box)
+        || l.ctx.types.arity(boxed_ty) != 2
+        || l.ctx.types.arg(boxed_ty, 1) != ty
+        || span_type(in l, read.s0, read.s1) != ty
+    {
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
 // These verification-only calls carry the lexical boundary and capability
 // through Place IR. Calls to Region operations keep their ordinary operands.
 fn region_boundary(inout l: L, marker: u32, label: u32, start: u64, end: u64) {
@@ -7352,6 +7523,7 @@ fn dummy_low() -> L {
         verification_matches: false,
         verification_regions: false,
         native_scalar_handlers: false,
+        native_scalar_regions: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
@@ -7434,6 +7606,7 @@ fn rebuild_low(
         verification_matches,
         verification_regions,
         native_scalar_handlers,
+        native_scalar_regions,
         native_effect_row_limit,
         verification_region_labels: _verification_region_labels,
         expand_effect_tries,
@@ -7519,6 +7692,7 @@ fn rebuild_low(
         verification_matches: verification_matches,
         verification_regions: verification_regions,
         native_scalar_handlers: native_scalar_handlers,
+        native_scalar_regions: native_scalar_regions,
         native_effect_row_limit: native_effect_row_limit,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: expand_effect_tries,
@@ -7638,9 +7812,34 @@ fn rebuild_fits(
     need < wrapping_sub(low_perm_end, low_perm)
 }
 
+fn initialize_expr_payloads(inout l: L) {
+    // Closure and handler operands keep the AST's pool indices.
+    for i in 0..l.ast.pool_count {
+        l.program.pool.push(PoolRow { kind: PoolKind::Expr, label: 0 });
+    }
+}
+
 // Every world function, then the closures and handlers they nest (each
 // appended to the function table as it is prepared).
+fn lower_defined_fn(inout l: L, index: u64) {
+    let func = l.ast.function(index);
+    if func.has_body && scalar_constant(in l, func).is_none() {
+        lower_fn(inout l, index);
+    }
+}
+
 pub fn lower_all(inout l: L) {
+    // Small graphs do not need a batch arena. Lint may compare two such
+    // graphs in the same heap before publishing an edit.
+    if l.ast.fns.len() < LOWER_BATCH_SIZE {
+        initialize_expr_payloads(inout l);
+        let mut index: u64 = 0;
+        while index < l.ast.fns.len() {
+            lower_defined_fn(inout l, index);
+            index = inc(index);
+        }
+        return;
+    }
     let mut low_perm_buf = ChunkSeq::new[u8]();
     low_perm_buf.reserve(LOW_PERM_BYTES);
     let mut low_perm_end = stage2_heap_mark();
@@ -7686,9 +7885,7 @@ pub fn lower_all(inout l: L) {
     // rebuilt, and everything the batch allocated stays on the heap.
     l.ctx.names.reserve_slots(names_cap);
     l.ctx.types.reserve_slots(nodes_cap, rows_cap);
-    for i in 0..l.ast.pool_count {
-        l.program.pool.push(PoolRow { kind: PoolKind::Expr, label: 0 });
-    }
+    initialize_expr_payloads(inout l);
     let mut n_fns = l.program.fns.len();
     let mut n_blocks = l.program.blocks.len();
     let mut n_insts = l.program.insts.len();
@@ -7708,10 +7905,7 @@ pub fn lower_all(inout l: L) {
         if func_index >= l.ast.fns.len() {
             break;
         }
-        let func = l.ast.function(func_index);
-        if func.has_body && scalar_constant(in l, func).is_none() {
-            lower_fn(inout l, func_index);
-        }
+        lower_defined_fn(inout l, func_index);
         if func_index % LOWER_BATCH_SIZE == LOWER_BATCH_SIZE - 1 {
             if l.program.fns.len() < max_fns
                 && l.program.blocks.len() < max_blocks

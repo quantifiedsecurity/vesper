@@ -16,13 +16,15 @@ use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait
 use self::codegen_policy::{codegen_source_problem};
 use self::secret_prelude::{append_secret_operations};
 use @vesper/sugar::driver::{
-    BootstrapSugarOutput, FREE_NAME_WORDS, Imports, PackageSugarBinding, PackageSugarDefinition,
-    SugarDeclarationSpan, SugarImportSpan, expand_bootstrap_module, expand_module,
-    inspect_module_sugars, may_declare_sugar, plan_bootstrap_definitions, plan_bootstrap_sugars,
-    public_helper
+    BootstrapSugarOutput, FREE_NAME_WORDS, Imports, ModuleSugarOutput, PackageSugarBinding,
+    PackageSugarDefinition, SugarDeclarationSpan, SugarImportSpan, expand_bootstrap_module,
+    expand_module, inspect_module_sugars, may_declare_sugar, plan_bootstrap_definitions,
+    plan_bootstrap_sugars, public_helper
 };
 
-use @vesper-std/fs::{IoError, kind_dir, kind_file, kind_symlink, read_path};
+use @vesper-std/fs::{
+    IoError, canonicalize_path, is_dir_path, kind_dir, kind_file, kind_symlink, read_path
+};
 use @vesper-std/fs::walk::{Entries, entry_count, entry_join, entry_kind, entry_path, list_dir_path};
 
 fn put_u64(inout o: ChunkSeq[u8], v: u64) {
@@ -308,6 +310,7 @@ const LITERAL_QUOTE_BYTE: u8 = 39;
 struct Manifest {
     name: ChunkSeq[u8],
     deps: ChunkSeq[DepSpec],
+    dependency_names: ChunkSeq[ChunkSeq[u8]],
     // `[package] vsys`: the `.vsys` files the package names (§16.3).
     vsys: ChunkSeq[ChunkSeq[u8]],
     // `[package] objects`: the C and assembly sources and objects that
@@ -401,6 +404,7 @@ fn read_object_list(in text: Slice[u8], from: u64, inout objects: ChunkSeq[Chunk
 fn parse_manifest(in text: Slice[u8]) -> Manifest {
     let mut pkg_name = ChunkSeq::new[u8]();
     let mut deps = ChunkSeq::new[DepSpec]();
+    let mut dependency_names = ChunkSeq::new[ChunkSeq[u8]]();
     let mut vsys = ChunkSeq::new[ChunkSeq[u8]]();
     let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
     let mut sec: u8 = 0;
@@ -461,6 +465,9 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
                 let (rka, rkz) = trim_range(in text, la, eq);
                 let (ka, kz, kok) = parse_quoted(in text, rka, rkz);
                 let (da, dz) = if kok { (ka, kz) } else { (rka, rkz) };
+                if starts_with(in text[da..dz], in STANDARD_PACKAGE_PREFIX.as_bytes()) {
+                    push_unique_name(inout dependency_names, in text[da..dz]);
+                }
                 let mut p_idx = wrapping_add(eq, 1);
                 let mut found_path = false;
                 let mut pa: u64 = 0;
@@ -495,7 +502,13 @@ fn parse_manifest(in text: Slice[u8]) -> Manifest {
             }
         }
     }
-    Manifest { name: pkg_name, deps: deps, vsys: vsys, objects: objects }
+    Manifest {
+        name: pkg_name,
+        deps: deps,
+        dependency_names: dependency_names,
+        vsys: vsys,
+        objects: objects
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -1556,6 +1569,232 @@ fn find_pkg_by_name(in pkgs: ChunkSeq[PkgNode], in nm: Slice[u8]) -> u64 {
         }
     }
     pkgs.len()
+}
+
+const STANDARD_PACKAGE_PREFIX: Str = "@vesper-std/";
+
+fn standard_root_above(in anchor: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut end = anchor.len();
+    loop {
+        let dir = anchor[0..end];
+        let checkout = join_path(in dir, in "packages/vesper-std".as_bytes());
+        if is_dir_path(in checkout.as_slice()) {
+            return checkout;
+        }
+        let installed = join_path(in dir, in "share/vesper/std".as_bytes());
+        if is_dir_path(in installed.as_slice()) {
+            return installed;
+        }
+        if end <= 1 {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+        while end != 0 && byte_at(in anchor, end) != 47 && byte_at(in anchor, end) != 92 {
+            end = wrapping_sub(end, 1);
+        }
+        if end == 0 && (byte_at(in anchor, 0) == 47 || byte_at(in anchor, 0) == 92) {
+            end = 1;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn standard_root(in anchor: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let nearby = standard_root_above(in anchor);
+    if nearby.len() != 0 {
+        return nearby;
+    }
+    let cwd = standard_root_above(in ".".as_bytes());
+    if cwd.len() != 0 {
+        return cwd;
+    }
+    let absolute = handle Fail[IoError] in {
+        canonicalize_path(in anchor)
+    } with {
+        return path => path,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if absolute.len() == 0 || eq_bytes(in absolute.as_slice(), in anchor) {
+        return ChunkSeq::new[u8]();
+    }
+    standard_root_above(in absolute.as_slice())
+}
+
+fn standard_import_end(in source: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+    let folder = wrapping_add(start, prefix.len());
+    if folder >= end || !eq_bytes(in source[start..folder], in prefix) {
+        return Option::None;
+    }
+    for i in folder..end {
+        let b = byte_at(in source, i);
+        if b == 58
+            && i > folder
+            && wrapping_add(i, 1) < end
+            && byte_at(in source, wrapping_add(i, 1)) == 58
+        {
+            return Option::Some(i);
+        }
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45) {
+            break;
+        }
+    }
+    Option::None
+}
+
+fn dependency_named(in pkg: PkgNode, in name: Slice[u8]) -> bool {
+    if eq_bytes(in pkg.name.as_slice(), in name) {
+        return true;
+    }
+    for i in 0..pkg.dep_names.len() {
+        if let Option::Some(alias) = pkg.dep_names.try_get(i) {
+            if eq_bytes(in alias.as_slice(), in name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn missing_standard_import(in pkg: PkgNode, in source: Slice[u8]) -> bool {
+    for i in 0..source.len() {
+        if byte_at(in source, i) == 64 {
+            if let Option::Some(end) = standard_import_end(in source, i, source.len()) {
+                if !dependency_named(in pkg, in source[i..end]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn declares_standard_dependency(in names: ChunkSeq[ChunkSeq[u8]], in name: Slice[u8]) -> bool {
+    for i in 0..names.len() {
+        if let Option::Some(declared) = names.try_get(i) {
+            if eq_bytes(in declared.as_slice(), in name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn standard_dependency(
+    in root: Slice[u8],
+    in os: Slice[u8],
+    in name: Slice[u8],
+    inout pkgs: ChunkSeq[PkgNode]
+) -> Option[u64] eff [Ffi[StdFs]] {
+    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+    let dir = join_path(in root, in name[prefix.len()..name.len()]);
+    let norm = normalize_dir(in ".".as_bytes(), in dir.as_slice());
+    let mpath = join_path(in norm.as_slice(), in "Loom.toml".as_bytes());
+    let bytes = try_read_file(in mpath.as_slice())?;
+    let manifest = parse_manifest(in bytes.as_slice());
+    if !eq_bytes(in manifest.name.as_slice(), in name)
+        || manifest.vsys.len() != 0
+        || manifest.objects.len() != 0
+    {
+        return Option::None;
+    }
+    let src = pkg_src_dir(in norm.as_slice(), in os);
+    if !is_dir_path(in src.as_slice()) {
+        return Option::None;
+    }
+    let same_name = find_pkg_by_name(in pkgs, in name);
+    if same_name < pkgs.len() {
+        return find_pkg_by_dir(in pkgs, in norm.as_slice());
+    }
+    load_pkg_graph(in norm.as_slice(), inout pkgs)
+}
+
+struct StandardRoot {
+    searched: bool,
+    path: ChunkSeq[u8]
+}
+
+// Only imports in the selected source tree admit a catalog package. The
+// surface scanner excludes comments, strings and template-generated text.
+fn attach_standard_imports(
+    in root: Slice[u8],
+    in os: Slice[u8],
+    owner: u64,
+    in source: ChunkSeq[u8],
+    inout catalog: StandardRoot,
+    inout pkgs: ChunkSeq[PkgNode]
+) -> bool eff [Ffi[StdFs]] {
+    let missing = match pkgs.try_get(owner) {
+        Option::Some(pkg) => missing_standard_import(in pkg, in source.as_slice()),
+        Option::None => false,
+    };
+    if !missing || (catalog.searched && catalog.path.len() == 0) {
+        return true;
+    }
+    let surface = match inspect_module_sugars(in source, false) {
+        Option::Some(surface) => surface,
+        Option::None => return true,
+    };
+    if surface.imports.len() == 0 {
+        return true;
+    }
+    let manifest = if let Option::Some(pkg) = pkgs.try_get(owner) {
+        let path = join_path(in pkg.dir.as_slice(), in "Loom.toml".as_bytes());
+        match try_read_file(in path.as_slice()) {
+            Option::Some(bytes) => parse_manifest(in bytes.as_slice()),
+            Option::None => return true,
+        }
+    } else {
+        return true;
+    };
+    for span in surface.imports {
+        let end = match standard_import_end(in source.as_slice(), span.target_start, span.end) {
+            Option::Some(value) => value,
+            Option::None => continue,
+        };
+        let start = span.target_start;
+        if declares_standard_dependency(in manifest.dependency_names, in source[start..end]) {
+            continue;
+        }
+        if let Option::Some(pkg) = pkgs.try_get(owner) {
+            if dependency_named(in pkg, in source[start..end]) {
+                continue;
+            }
+        }
+        if !catalog.searched {
+            catalog.path = standard_root(in root);
+            catalog.searched = true;
+        }
+        if catalog.path.len() == 0 {
+            return true;
+        }
+        let first = pkgs.len();
+        let dependency = match standard_dependency(
+            in catalog.path.as_slice(),
+            in os,
+            in source[start..end],
+            inout pkgs
+        ) {
+            Option::Some(dep) => dep,
+            Option::None => continue,
+        };
+        // Native library inputs were resolved before encoding. Require any
+        // newly discovered dependency and its closure to be source-only.
+        for pkg in first..pkgs.len() {
+            if let Option::Some(added) = pkgs.try_get(pkg) {
+                if added.vsys_paths.len() != 0 || added.object_paths.len() != 0 {
+                    return false;
+                }
+            }
+        }
+        if let Option::Some(pkg) = pkgs.try_get_mut(owner) {
+            let mut alias = ChunkSeq::new[u8]();
+            alias.extend(in source[start..end]);
+            pkg.dep_names.push(sink alias);
+            pkg.dep_indices.push(dependency);
+        }
+    }
+    true
 }
 
 struct ImportedSubmodule {
@@ -3571,12 +3810,16 @@ fn encode_graph(
     inout share: bool,
     inout detail: ChunkSeq[u8]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut pkgs = copy_package_graph(in graph).packages;
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
     let mut source_dirs = ChunkSeq::new[ChunkSeq[u8]]();
     let mut base_off: u64 = 0;
-    for pi in 0..graph.packages.len() {
-        let dir = match graph.packages.try_get(pi) {
+    let mut catalog = StandardRoot { searched: false, path: ChunkSeq::new[u8]() };
+    let mut pi: u64 = 0;
+    while pi < pkgs.len() {
+        let first_module = mods.len();
+        let dir = match pkgs.try_get(pi) {
             Option::Some(p) => {
                 let mut d = ChunkSeq::new[u8]();
                 d.extend(in p.dir.as_slice());
@@ -3585,7 +3828,7 @@ fn encode_graph(
             Option::None => ChunkSeq::new[u8](),
         };
         if pi != 0 {
-            match graph.packages.try_get(pi) {
+            match pkgs.try_get(pi) {
                 Option::Some(p) => {
                     collect_overrides(
                         pi,
@@ -3661,6 +3904,21 @@ fn encode_graph(
             inout mods
         );
         source_dirs.push(sink src_dir);
+        for m in first_module..mods.len() {
+            if let Option::Some(module) = mods.try_get(m) {
+                if !attach_standard_imports(
+                    in graph.root.as_slice(),
+                    in os,
+                    pi,
+                    in module.text,
+                    inout catalog,
+                    inout pkgs
+                ) {
+                    return Option::None;
+                }
+            }
+        }
+        pi = wrapping_add(pi, 1);
     }
     let mut scan_idx: u64 = 0;
     loop {
@@ -3679,7 +3937,7 @@ fn encode_graph(
         }
         let imports = match mods.try_get(scan_idx) {
             Option::Some(m) =>
-                scan_pkg_submods(in m.text.as_slice(), in graph.packages, in source_dirs, in files),
+                scan_pkg_submods(in m.text.as_slice(), in pkgs, in source_dirs, in files),
             Option::None => ChunkSeq::new[ImportedSubmodule](),
         };
         for i in 0..imports.len() {
@@ -3687,7 +3945,7 @@ fn encode_graph(
                 Option::Some(sub) =>
                     load_imported_submodule(
                         in sub,
-                        in graph.packages,
+                        in pkgs,
                         in source_dirs,
                         inout base_off,
                         inout files,
@@ -3748,7 +4006,7 @@ fn encode_graph(
         inout files,
         inout mods
     );
-    prepare_sugar_graph(in graph.packages, inout files, inout mods)
+    prepare_sugar_graph(in pkgs, inout files, inout mods)
 }
 
 fn secret_operations_of(in text: Slice[u8]) -> ChunkSeq[u8] {
@@ -3871,6 +4129,59 @@ fn copy_bootstrap_mappings(
             copied: mappings.try_get(wrapping_add(row, 4)).unwrap_or(0)
         });
     }
+}
+
+// Append the module's scope rows using author module indices, as expected
+// by package assembly. The expander identifies authors by import index.
+fn write_sugar_scopes(
+    inout scopes: ChunkSeq[u8],
+    module: u64,
+    in expanded: ModuleSugarOutput,
+    in authors: ChunkSeq[u64],
+    in catalogue: ChunkSeq[PackageSugarDefinition]
+) -> bool {
+    let count = expanded.scope_regions.try_get(0).unwrap_or(0);
+    if count == 0 {
+        return true;
+    }
+    let modules = scopes.try_read_u64_le(0).unwrap_or(0);
+    if modules == 0 {
+        put_u64(inout scopes, 0);
+    }
+    let _ = scopes.try_write_u64_le(0, wrapping_add(modules, 1));
+    put_u64(inout scopes, module);
+    put_str(inout scopes, in expanded.fresh_prefix.as_slice());
+    put_u64(inout scopes, count);
+    let own_rule: u64 = 18446744073709551615;
+    let mut at: u64 = 1;
+    for _ in 0..count {
+        let start = expanded.scope_regions.try_get(at).unwrap_or(0);
+        let end = expanded.scope_regions.try_get(wrapping_add(at, 1)).unwrap_or(0);
+        let import = expanded.scope_regions.try_get(wrapping_add(at, 2)).unwrap_or(own_rule);
+        let holes = expanded.scope_regions.try_get(wrapping_add(at, 3)).unwrap_or(0);
+        let author = if import == own_rule {
+            module
+        } else {
+            match authors.try_get(import) {
+                Option::Some(definition) => match catalogue.try_get(definition) {
+                    Option::Some(entry) => entry.module_index,
+                    Option::None => return false,
+                },
+                Option::None => return false,
+            }
+        };
+        put_u64(inout scopes, start);
+        put_u64(inout scopes, end);
+        put_u64(inout scopes, author);
+        put_u64(inout scopes, holes);
+        at = wrapping_add(at, 4);
+        for _hole in 0..holes {
+            put_u64(inout scopes, expanded.scope_regions.try_get(at).unwrap_or(0));
+            put_u64(inout scopes, expanded.scope_regions.try_get(wrapping_add(at, 1)).unwrap_or(0));
+            at = wrapping_add(at, 2);
+        }
+    }
+    true
 }
 
 // Whether `word` occurs as a whole identifier in `text` outside the sugar
@@ -4545,6 +4856,7 @@ fn prepare_sugar_graph_in_scratch(
     let mut declaration_spans = ChunkSeq::new[BootstrapDeclarationRange]();
     let mut source_segments = ChunkSeq::new[BootstrapSourceSegment]();
     let mut sugar_policy_words = ChunkSeq::new[u64]();
+    let mut sugar_scopes = ChunkSeq::new[u8]();
     if possible_sugar {
         let near_sugar = packages_near_sugar(in pkgs, in mods);
         // Rows are disjoint spans of a module, so no module has more rows
@@ -4644,7 +4956,8 @@ fn prepare_sugar_graph_in_scratch(
                 in catalogue,
                 in public,
                 in source_segments,
-                in sugar_policy_words
+                in sugar_policy_words,
+                in sugar_scopes
             );
             let resolved = resolve_sugar_imports_bytes(in index.as_slice());
             let mut bindings = ChunkSeq::new[PackageSugarBinding]();
@@ -4801,7 +5114,8 @@ fn prepare_sugar_graph_in_scratch(
         in catalogue,
         in public,
         in source_segments,
-        in sugar_policy_words
+        in sugar_policy_words,
+        in sugar_scopes
     ))
 }
 
@@ -4814,7 +5128,8 @@ fn encode_package_graph(
     in catalogue: ChunkSeq[PackageSugarDefinition],
     in public: ChunkSeq[bool],
     in source_segments: ChunkSeq[BootstrapSourceSegment],
-    in sugar_policy_words: ChunkSeq[u64]
+    in sugar_policy_words: ChunkSeq[u64],
+    in sugar_scopes: ChunkSeq[u8]
 ) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     put_u64(inout r#out, pkgs.len());
@@ -4920,7 +5235,7 @@ fn encode_package_graph(
             }
         }
     }
-    if source_segments.len() != 0 || sugar_policy_words.len() != 0 {
+    if source_segments.len() != 0 || sugar_policy_words.len() != 0 || sugar_scopes.len() != 0 {
         put_u64(inout r#out, source_segments.len());
         for i in 0..source_segments.len() {
             match source_segments.try_get(i) {
@@ -4936,12 +5251,13 @@ fn encode_package_graph(
             }
         }
     }
-    if sugar_policy_words.len() != 0 {
+    if sugar_policy_words.len() != 0 || sugar_scopes.len() != 0 {
         put_u64(inout r#out, sugar_policy_words.len());
         for i in 0..sugar_policy_words.len() {
             put_u64(inout r#out, sugar_policy_words.try_get(i).unwrap_or(0));
         }
     }
+    r#out.extend(in sugar_scopes.as_slice());
     r#out
 }
 
@@ -5268,16 +5584,6 @@ test {
             }
         }
         false
-    }
-
-    fn test_bootstrap_rejects_a_definition_site_free_helper() -> bool {
-        match fixture_graph(
-            in "fn hidden(n: u64) -> u64 { n } pub sugar word: tag { rule (word{ from $n:expr; width $w:expr }) => { { let r#out: u64 = $n; let width: u64 = $w; hidden(r#out) } } }",
-            false
-        ) {
-            Option::None => true,
-            Option::Some(_) => false,
-        }
     }
 
     fn test_bootstrap_rejects_intrinsics_shadowed_by_caller() -> bool {

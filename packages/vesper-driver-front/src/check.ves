@@ -1,13 +1,12 @@
 // The semantic check of the compile commands, sequenced in Vesper, and the
 // diagnostics it prints; split out of lib.ves so each file stays inside the
 // self-host checker corpus's token limit (#2919).
-use self::host::{HostSession, dh_step};
 use @vesper/chroma-kit::ansi::{color_diagnostic};
 use @vesper/driver::{
     diagnostics_json, format_manifest_error, format_raw_diagnostics, format_unlocated_error,
     localize_diagnostics_stream, package_diagnostics_json, remap_diagnostics_stream
 };
-use super::{print, stderr_stream, stdout_stream, text};
+pub use self::host_io::{check, emit_diagnostics, emit_report, emit_report_colored};
 
 // ---- The semantic check ----
 //
@@ -45,12 +44,41 @@ fn part_report() -> u32 {
     33
 }
 
-fn failed(r: i64) -> bool {
-    r < 0
+// The host executes one pass at a time. Failure codes and the final
+// report result go straight to the caller.
+pub fn first_check() -> u32 {
+    part_untyped()
 }
 
-fn part(inout s: HostSession, which: u32) -> i64 eff [Ffi[HybridDriver]] {
-    dh_step(inout s, which, in "".as_bytes())
+pub fn next_check(which: u32, result: i64) -> Option[u32] {
+    if result < 0 || which == part_report() {
+        return Option::None;
+    }
+    if which == part_untyped() {
+        return Option::Some(
+            if result == 0 {
+                part_tensor()
+            } else {
+                part_untyped()
+            }
+        );
+    }
+    if which == part_tensor() {
+        return Option::Some(
+            if result == 0 {
+                part_frontend()
+            } else {
+                part_finish()
+            }
+        );
+    }
+    if which == part_frontend() {
+        return Option::Some(part_uses());
+    }
+    if which == part_uses() {
+        return Option::Some(part_finish());
+    }
+    Option::Some(part_report())
 }
 
 // The semantic check of the session's parse: the number of diagnostics it
@@ -177,14 +205,6 @@ pub fn first_report_diagnostic(in report: Slice[u8], count: u64) -> Option[Diagn
     diagnostic_row(in report, inout at)
 }
 
-// Emit diagnostics encoded in `s`'s text buffer by
-// `CheckReport` (tag 0 = single-file JSON, tag 1 = package JSON,
-// tag 2 = stderr text chunks).
-pub fn emit_diagnostics(in s: HostSession) eff [Ffi[HybridDriver]] {
-    let raw = text(in s);
-    emit_report(in raw.as_slice());
-}
-
 // The stderr text of a `DIAG_TEXT_STREAM` report (the chunks `emit_report`
 // prints, in order).
 pub fn report_text(in slice: Slice[u8]) -> ChunkSeq[u8] {
@@ -247,27 +267,21 @@ pub fn report_text(in slice: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
-// Emit a report in the layout of `emit_diagnostics`.
-pub fn emit_report(in slice: Slice[u8]) eff [Ffi[HybridDriver]] {
-    emit_report_colored(in slice, Option::None);
+pub fn report_text_colored(in slice: Slice[u8], dawn: Option[bool]) -> ChunkSeq[u8] {
+    let chunks = report_text(in slice);
+    match dawn {
+        Option::Some(light) => color_diagnostic(in chunks.as_slice(), light),
+        Option::None => chunks,
+    }
 }
 
-pub fn emit_report_colored(in slice: Slice[u8], dawn: Option[bool]) eff [Ffi[HybridDriver]] {
-    if slice.len() == 0 {
-        return ();
-    }
+pub fn report_is_text(in slice: Slice[u8]) -> bool {
+    diag_byte(in slice, 0) == DIAG_TEXT_STREAM
+}
+
+// Format a complete non-text report for stdout.
+pub fn report_json(in slice: Slice[u8]) -> ChunkSeq[u8] {
     let tag = diag_byte(in slice, 0);
-    if tag == DIAG_TEXT_STREAM {
-        let chunks = report_text(in slice);
-        match dawn {
-            Option::Some(light) => {
-                let colored = color_diagnostic(in chunks.as_slice(), light);
-                print(stderr_stream(), in colored.as_slice());
-            },
-            Option::None => print(stderr_stream(), in chunks.as_slice()),
-        };
-        return ();
-    }
     let mut json = if tag == DIAG_JSON_PACKAGE {
         let mut at: u64 = 1;
         let m_len = diag_read_u64(in slice, inout at);
@@ -325,36 +339,29 @@ pub fn emit_report_colored(in slice: Slice[u8], dawn: Option[bool]) eff [Ffi[Hyb
         }
     };
     json.push(CH_LF);
-    print(stdout_stream(), in json.as_slice());
+    json
 }
 
-pub fn check(inout s: HostSession) -> i64 eff [Ffi[HybridDriver]] {
-    loop {
-        let r = part(inout s, part_untyped());
-        if failed(r) {
-            return r;
-        }
-        if r == 0 {
-            break;
-        }
+test {
+    fn test_check_pass_routing() -> bool {
+        first_check() == part_untyped()
+            && next_check(part_untyped(), 1) == Option::Some(part_untyped())
+            && next_check(part_untyped(), 0) == Option::Some(part_tensor())
+            && next_check(part_tensor(), 0) == Option::Some(part_frontend())
+            && next_check(part_tensor(), 1) == Option::Some(part_finish())
+            && next_check(part_frontend(), 1) == Option::Some(part_uses())
+            && next_check(part_uses(), 1) == Option::Some(part_finish())
+            && next_check(part_finish(), 1) == Option::Some(part_report())
+            && next_check(part_report(), 0) == Option::None
+            && next_check(part_report(), 1) == Option::None
     }
-    let tensor = part(inout s, part_tensor());
-    if failed(tensor) {
-        return tensor;
+
+    fn test_check_stops_on_failed_pass() -> bool {
+        next_check(part_untyped(), -1) == Option::None
+            && next_check(part_tensor(), -1) == Option::None
+            && next_check(part_frontend(), -1) == Option::None
+            && next_check(part_uses(), -1) == Option::None
+            && next_check(part_finish(), -1) == Option::None
+            && next_check(part_report(), -1) == Option::None
     }
-    if tensor == 0 {
-        let r = part(inout s, part_frontend());
-        if failed(r) {
-            return r;
-        }
-        let r = part(inout s, part_uses());
-        if failed(r) {
-            return r;
-        }
-    }
-    let r = part(inout s, part_finish());
-    if failed(r) {
-        return r;
-    }
-    part(inout s, part_report())
 }

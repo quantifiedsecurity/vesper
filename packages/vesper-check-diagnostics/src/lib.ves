@@ -71,7 +71,8 @@ use @vesper/check-core-typing::exprs::{
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{
-    Names, STRUCT_BASE, NODE_ID_NAME, HELP_NODE_ID, HELP_REGION_STORAGE, HELP_WATERMARK
+    Names, SEQUENCE_IS_EMPTY, STRUCT_BASE, NODE_ID_NAME, HELP_NODE_ID, HELP_REGION_STORAGE,
+    HELP_WATERMARK
 };
 use @vesper/check-data::types::{TyKind, TyMode, display};
 use @vesper/check-data::world::{profile_vector, vector_words};
@@ -133,7 +134,8 @@ use self::unknown_types::{
 };
 use self::effects::{isa_profile_nodes, maybe_invalid_rows, unknown_signature_effects};
 use @vesper/check-core-typing::methods::{
-    NO_RECEIVER_PASS, builtin_receiver_pass, is_method, is_seq_or_slice, is_string, seq_elem
+    NO_RECEIVER_PASS, builtin_receiver_pass, inherent_index, is_method, is_seq_or_slice, is_string,
+    seq_elem
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use @vesper/check-core-typing::floats::{is_float_intrinsic};
@@ -2224,6 +2226,8 @@ fn seq_method_may_lend(inout ck: Ck, ex: Ex, callee: Ex) -> bool {
     }
     !(
         is_method(in ck, callee.y, "len")
+            || (is_method(in ck, callee.y, SEQUENCE_IS_EMPTY)
+                && inherent_index(inout ck, receiver, callee.y) == NONE32)
             || is_method(in ck, callee.y, "try_get")
             || is_method(in ck, callee.y, "get")
             || is_method(in ck, callee.y, "as_slice")
@@ -4402,6 +4406,7 @@ fn checked_lowered(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    let telemetry_injected = scan_len < source.len() && telemetrable_injected(in source, in a);
     // Pact reports declaration failures first, whether or not the rest of the
     // module is one core typing can take (unused trait declarations are).
     let builtins = builtin_from != NO_BUILTINS;
@@ -4427,6 +4432,7 @@ fn checked_lowered(
                     in a,
                     false,
                     scan_len,
+                    telemetry_injected,
                     false,
                     NONE64,
                     inout d
@@ -4446,6 +4452,7 @@ fn checked_lowered(
                     in a,
                     true,
                     scan_len,
+                    telemetry_injected,
                     false,
                     NONE64,
                     inout d
@@ -4453,7 +4460,18 @@ fn checked_lowered(
             Option::None => (),
         }
     }
-    checked_typed(in source, in a, false, in a, false, scan_len, false, NONE64, inout d)
+    checked_typed(
+        in source,
+        in a,
+        false,
+        in a,
+        false,
+        scan_len,
+        telemetry_injected,
+        false,
+        NONE64,
+        inout d
+    )
 }
 
 // The text the second pass's spans index: the source, then each instance's
@@ -4520,6 +4538,9 @@ fn checked_pass2(
         in original,
         true,
         text.len(),
+        // Pass 2 appends the instances past the `Telemetrable` prelude: its
+        // module is not an injected one, so a trace row declines it.
+        false,
         true,
         NONE64,
         inout d
@@ -5358,6 +5379,7 @@ fn checked_typed(
     in original: Ast,
     resolving: bool,
     scan_len: u64,
+    telemetry_injected: bool,
     // The module is pass 2's: instances in place of bounded functions.
     second: bool,
     // The first span past the module before this chain rewrote it (`?`,
@@ -5396,6 +5418,7 @@ fn checked_typed(
                     in rewritten,
                     false,
                     scan_len,
+                    telemetry_injected,
                     false,
                     loops,
                     inout d
@@ -5408,6 +5431,7 @@ fn checked_typed(
                 in original,
                 resolving,
                 scan_len,
+                telemetry_injected,
                 false,
                 loops,
                 inout d
@@ -5438,6 +5462,7 @@ fn checked_typed(
                         in rewritten,
                         false,
                         scan_len,
+                        telemetry_injected,
                         false,
                         loops,
                         inout d
@@ -5450,6 +5475,7 @@ fn checked_typed(
                     in original,
                     resolving,
                     scan_len,
+                    telemetry_injected,
                     false,
                     loops,
                     inout d
@@ -5485,6 +5511,7 @@ fn checked_typed(
                         in rewritten,
                         false,
                         scan_len,
+                        telemetry_injected,
                         false,
                         loops,
                         inout d
@@ -5497,6 +5524,7 @@ fn checked_typed(
                     in original,
                     resolving,
                     scan_len,
+                    telemetry_injected,
                     false,
                     loops,
                     inout d
@@ -5628,6 +5656,7 @@ fn checked_typed(
                         in rewritten,
                         false,
                         scan_len,
+                        telemetry_injected,
                         false,
                         loops,
                         inout next
@@ -5640,6 +5669,7 @@ fn checked_typed(
                         in original,
                         resolving,
                         scan_len,
+                        telemetry_injected,
                         false,
                         loops,
                         inout next
@@ -5908,10 +5938,7 @@ fn checked_typed(
             // A module the builtin or `Telemetrable` items were appended to
             // does not reach the post-checks that add the rules' rows, so a
             // row of theirs declines it.
-            let injected = scan_len < source.len();
-            let telemetrable = injected
-                && beacon == TRACE_BEACON_TELEMETRABLE
-                && telemetrable_injected(in source, in a);
+            let telemetrable = telemetry_injected && beacon == TRACE_BEACON_TELEMETRABLE;
             if beacon != TRACE_BEACON_ONLY && !telemetrable {
                 return reason_text(in REASON_TRACE);
             }

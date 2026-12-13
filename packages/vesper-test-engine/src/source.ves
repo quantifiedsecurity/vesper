@@ -43,20 +43,6 @@ pub enum Source {
     SourceNotUtf8
 }
 
-// What an I/O step left: whether it failed, and the failure's message.
-struct IoStep {
-    failed: bool,
-    message: ChunkSeq[u8]
-}
-
-fn io_ok() -> IoStep {
-    IoStep { failed: false, message: ChunkSeq::new[u8]() }
-}
-
-fn io_failed(in prefix: Slice[u8], e: IoError) -> IoStep eff [Ffi[StdFs]] {
-    IoStep { failed: true, message: io_message(in prefix, e) }
-}
-
 fn io_message(in prefix: Slice[u8], e: IoError) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in prefix);
@@ -217,15 +203,14 @@ pub fn probe_dir(in target: Slice[u8]) -> Probe eff [Ffi[StdFs]] {
 // when `start` is its root or under its `src`.
 fn probe_from(in start: Slice[u8], directory: bool) -> Probe eff [Ffi[StdFs]] {
     // Rust canonicalizes the directory first: an unreadable one is the error.
-    let step = handle Fail[IoError] in {
+    let failure: Option[IoError] = handle Fail[IoError] in {
         let _ = canonicalize_path(in start);
-        io_ok()
     } with {
-        return v => v,
-        raise(e, _) => io_failed(in start, e),
+        return _unit => Option::None,
+        raise(e, _) => Option::Some(e),
     };
-    if step.failed {
-        return Probe::ProbeFailed(step.message);
+    if let Option::Some(error) = failure {
+        return Probe::ProbeFailed(io_message(in start, error));
     }
     let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
     dir.extend(in start);
@@ -272,20 +257,21 @@ fn same_path(in a: Slice[u8], in b: Slice[u8]) -> bool {
 pub fn manifest_name(in root: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let path = join(in root, in MANIFEST);
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let read = handle Fail[IoError] in {
+    let failure: Option[IoError] = handle Fail[IoError] in {
         bytes = read_path_limit(in path.as_slice(), MAX_SOURCE_BYTES);
-        io_ok()
     } with {
-        return v => v,
-        raise(e, _) => io_failed(in path.as_slice(), e),
+        return _unit => Option::None,
+        raise(e, _) => Option::Some(e),
     };
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if read.failed {
+    if let Option::Some(error) = failure {
+        let _ = io_message(in path.as_slice(), error);
         return name;
     }
     let manifest = parse_manifest(in bytes.as_slice());
     if manifest.ok {
-        name.extend(in manifest.pool.as_slice()[manifest.name_start..manifest.name_end]);
+        let pool = manifest.pool.as_slice();
+        name.extend(in pool[manifest.name_start..manifest.name_end]);
     }
     name
 }
@@ -293,15 +279,14 @@ pub fn manifest_name(in root: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 // `read_source`.
 pub fn read_source(in path: Slice[u8]) -> Source eff [Ffi[StdFs]] {
     let mut is_file = false;
-    let step = handle Fail[IoError] in {
+    let failure: Option[IoError] = handle Fail[IoError] in {
         is_file = metadata_path(in path).kind == kind_file();
-        io_ok()
     } with {
-        return v => v,
-        raise(e, _) => io_failed(in path, e),
+        return _unit => Option::None,
+        raise(e, _) => Option::Some(e),
     };
-    if step.failed {
-        return Source::SourceFailed(step.message);
+    if let Option::Some(error) = failure {
+        return Source::SourceFailed(io_message(in path, error));
     }
     if !is_file {
         let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -310,15 +295,14 @@ pub fn read_source(in path: Slice[u8]) -> Source eff [Ffi[StdFs]] {
         return Source::SourceFailed(message);
     }
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let read = handle Fail[IoError] in {
+    let failure: Option[IoError] = handle Fail[IoError] in {
         bytes = read_path_limit(in path, wrapping_add(MAX_SOURCE_BYTES, 1));
-        io_ok()
     } with {
-        return v => v,
-        raise(e, _) => io_failed(in path, e),
+        return _unit => Option::None,
+        raise(e, _) => Option::Some(e),
     };
-    if read.failed {
-        return Source::SourceFailed(read.message);
+    if let Option::Some(error) = failure {
+        return Source::SourceFailed(io_message(in path, error));
     }
     if bytes.len() > MAX_SOURCE_BYTES {
         let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();

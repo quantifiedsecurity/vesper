@@ -686,8 +686,8 @@ fn bound_args(in d: Calls, in p: Program, in t: Types, f: FnRow, in locals: Loca
 
 // `Codegen::inline_call_word`: the word of a call to a callee with an
 // `inline_fail_row`. Only a callee (a generic one at its instance, `f`) of a
-// scalar result whose parameters are scalars taken `in` or slices taken `in`
-// or lent `inout` (from a whole local, or a view with no place) has one.
+// supported result can lend whole primitive scalar locals to the nested
+// graph. A slice can also be a view with no place.
 fn inline_call_word(
     inout ls: Layouts,
     inout t: Types,
@@ -710,6 +710,7 @@ fn inline_call_word(
     // A function that returns a closure has its tag for a result (#6716).
     if t.node(f.result).kind != TyKind::Fn
         && !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result)
+        && !plain_aggregate(inout ls, inout t, inout names, in wd, f.result)
     {
         return NO_CALLEE;
     }
@@ -719,13 +720,23 @@ fn inline_call_word(
         let pass = p.op(at);
         let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
             && widen_u64(param.pass) == pass
-            && scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty);
+            && (scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
+                || (t.node(param.ty).kind != TyKind::Fn
+                    && plain_aggregate(inout ls, inout t, inout names, in wd, param.ty)));
         // The data a worker loop hands on stays in the caller's storage and
         // is passed by address (#7144).
         let worker_data = worker_loop
             && pass == PASS_IN
             && in_aggregate(inout ls, inout t, inout names, in wd, k, b, param);
         let root = p.op(add(at, ARG_ROOT));
+        let node = t.node(param.ty);
+        let lent_scalar = pass == PASS_INOUT
+            && widen_u64(param.pass) == PASS_INOUT
+            && node.kind == TyKind::Named
+            && node.n == 0
+            && (k.is_integer(node.name) || k.is_float(node.name) || node.name == k.bool_)
+            && p.path(p.op(add(at, ARG_PATH))).n == 0
+            && is_local(in locals, root);
         let lent_slice = pass == PASS_INOUT
             && widen_u64(param.pass) == PASS_INOUT
             && slice_type(in t, b, param.ty)
@@ -739,7 +750,13 @@ fn inline_call_word(
             && widen_u64(param.pass) == pass
             && t.node(param.ty).kind == TyKind::Fn
             && is_bound(bound, j);
-        if !scalar_in && !worker_data && !lent_slice && !viewed_slice && !function_in {
+        if !scalar_in
+            && !worker_data
+            && !lent_scalar
+            && !lent_slice
+            && !viewed_slice
+            && !function_in
+        {
             return NO_CALLEE;
         }
     }
@@ -867,6 +884,7 @@ fn closure_call_word(
         let tag_capture = j < captured && t.node(ty).kind == TyKind::Fn;
         if !tag_capture
             && !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, ty)
+            && (j < captured || !plain_aggregate(inout ls, inout t, inout names, in wd, ty))
         {
             return NO_CALLEE;
         }
@@ -878,7 +896,9 @@ fn closure_call_word(
         }
     }
     let result = substitute(inout t, n32(p.op(i)), in subst);
-    if !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, result) {
+    if !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, result)
+        && !plain_aggregate(inout ls, inout t, inout names, in wd, result)
+    {
         return NO_CALLEE;
     }
     INLINE_CALL

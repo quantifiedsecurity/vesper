@@ -1,0 +1,141 @@
+use @vesper/front::kinds::{k_lower};
+use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s};
+use self::template::{add, inc, w64};
+
+// The semantic replay target for a tail-sugar fold. The canonical source
+// spells the core form with one unambiguous placeholder for a hygienic binder.
+pub struct TailFold {
+    pub replacement: ChunkSeq[u8],
+    pub canonical: ChunkSeq[u8],
+    pub binder: ChunkSeq[u8],
+    pub call_len: u64,
+    pub end: u64,
+}
+
+pub fn tail_tokens_match(
+    in reference: ChunkSeq[u8],
+    in output: ChunkSeq[u8],
+    in binder: Slice[u8],
+    in reference_mark: Slice[u8],
+    in actual_mark: Slice[u8],
+    expected_occurrences: u64
+) -> bool {
+    let expected = match reverse_tokens(in reference) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let actual = match reverse_tokens(in output) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if len(in expected) != len(in actual) {
+        return false;
+    }
+    let mut names = ChunkSeq::new[u64]();
+    let mut occurrences: u64 = 0;
+    for i in 0..len(in expected) {
+        if kind(in expected, i) != kind(in actual, i) {
+            return false;
+        }
+        let placeholder = binder.len() != 0 && text_is(in reference, in expected, i, in binder);
+        if placeholder || is_fresh_name(in reference, in expected, i, in reference_mark) {
+            if !is_fresh_name(in output, in actual, i, in actual_mark) {
+                return false;
+            }
+            if placeholder {
+                occurrences = inc(occurrences);
+            }
+            let mut existing = false;
+            for pair in 0..names.len() {
+                let prior = w64(in names, pair);
+                let from = same_text(
+                    in reference,
+                    in expected,
+                    i,
+                    in reference,
+                    in expected,
+                    prior
+                );
+                let to = same_text(in output, in actual, i, in output, in actual, prior);
+                if from != to {
+                    return false;
+                }
+                existing = existing || from;
+            }
+            if !existing {
+                if names.len() >= 64 {
+                    return false;
+                }
+                names.push(i);
+            }
+        } else if !same_text(in reference, in expected, i, in output, in actual, i) {
+            return false;
+        }
+    }
+    occurrences == expected_occurrences
+}
+
+// Forward replay can expand a nested sugar before or after the new
+// enclosing call. Only hygienic compiler-reserved identifiers may change.
+fn is_fresh_name(in source: ChunkSeq[u8], in tokens: Toks, i: u64, in mark: Slice[u8]) -> bool {
+    let start = tok_s(in tokens, i);
+    let end = add(start, mark.len());
+    mark.len() != 0
+        && kind(in tokens, i) == k_lower()
+        && tok_e(in tokens, i) > end
+        && source[start..end].eq(in mark)
+}
+
+/// Compare checked graph expansion tokens. The marks come from the
+/// respective forward expanders; an empty mark permits only trivia changes.
+pub fn graph_expansions_equivalent(
+    in expected: Slice[u8],
+    in actual: Slice[u8],
+    in expected_mark: Slice[u8],
+    in actual_mark: Slice[u8]
+) -> bool {
+    if expected.eq(in actual) {
+        return true;
+    }
+    let mut reference = ChunkSeq::new[u8]();
+    reference.extend(in expected);
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in actual);
+    if expected_mark.len() == 0 || actual_mark.len() == 0 {
+        return tail_tokens_match(
+            in reference,
+            in output,
+            in "".as_bytes(),
+            in "".as_bytes(),
+            in "".as_bytes(),
+            0
+        );
+    }
+    tail_tokens_match(
+        in reference,
+        in output,
+        in "".as_bytes(),
+        in expected_mark,
+        in actual_mark,
+        0
+    )
+}
+
+test {
+    fn test_graph_expansion_hygiene_requires_bijection() -> bool {
+        let expected = "let __vesper_sugar_0_a = 1; __vesper_sugar_0_a".as_bytes();
+        let equivalent = "let __vesper_sugar_1_x=1;\n__vesper_sugar_1_x".as_bytes();
+        let different = "let __vesper_sugar_1_x=1; __vesper_sugar_1_y".as_bytes();
+        let left = "__vesper_sugar_0_".as_bytes();
+        let right = "__vesper_sugar_1_".as_bytes();
+        graph_expansions_equivalent(in expected, in equivalent, in left, in right)
+            && !graph_expansions_equivalent(in expected, in different, in left, in right)
+            && !graph_expansions_equivalent(in expected, in equivalent, in left, in "".as_bytes())
+            && graph_expansions_equivalent(
+                in "let a=7; a".as_bytes(),
+                in "let a = 7;\na".as_bytes(),
+                in "".as_bytes(),
+                in "".as_bytes()
+            )
+    }
+}

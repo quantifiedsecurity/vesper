@@ -27,12 +27,14 @@ use @vesper/check-core-typing::regions::{watermark_label, region_declared};
 use @vesper/check-data::names::{REGION_DEREF_WORD, REGION_REWIND};
 use @vesper/check-core-typing::methods::{
     conversion_of,
+    inherent_index,
     is_conversion,
     is_method,
     is_seq_or_slice,
     is_text,
     shared_view_base,
 };
+use @vesper/check-data::names::{SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-core-typing::vectors::{is_isa_profile_handler};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
@@ -1920,6 +1922,8 @@ fn lent_seq_method(inout ck: Ck, receiver: u32, method: u32) -> bool {
         && (name_is(inout ck, method, SEQ_PUSH)
             || name_is(inout ck, method, SEQ_POP)
             || name_is(inout ck, method, SEQ_TRY_GET)
+            || (name_is(inout ck, method, SEQUENCE_IS_EMPTY)
+                && inherent_index(inout ck, receiver, method) == NONE32)
             || name_is(inout ck, method, SEQ_LEN))
 }
 
@@ -2837,18 +2841,22 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     }
     // A borrowed parameter owes no consumption (`Checker::closure` binds it
     // `in`), and a body that names it types an expression at its linear type
-    // (above).
+    // (above). Follow this closure and nested closures by signature: injected
+    // prelude parameters can share their byte ranges with source text.
     // The walk binds no closure parameter, so a followed body cannot be held to
     // the mode of a linear one (E0305 for moving a borrowed parameter).
-    for i in 0..ck.params.len() {
-        let p = ck.param(i);
-        if p.start >= ex.start
-            && p.end <= ex.end
-            && (p.pass != P_IN || linear)
-            && lin_of(inout ck, st.scope, p.ty) != LIN_NO
-        {
-            st.ok = false;
-            return;
+    for i in 0..ck.exs.len() {
+        let inner = ck.ex(wrapping_u32(i));
+        if inner.start < ex.start || inner.end > ex.end || inner.kind != E_CLOSURE {
+            continue;
+        }
+        let sig = ck.fsig(inner.a);
+        for j in 0..widen_u64(sig.param_count) {
+            let p = ck.param(wrapping_add(widen_u64(sig.param_start), j));
+            if (p.pass != P_IN || linear) && lin_of(inout ck, st.scope, p.ty) != LIN_NO {
+                st.ok = false;
+                return;
+            }
         }
     }
     if linear {
@@ -3524,7 +3532,13 @@ pub fn linear_facts(in ck: Ck) -> LinearFacts {
 
 // Whether the checked function spanning `lo..hi` has an expression or a
 // parameter (its own or a closure's) that is linear, or a handler.
-pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) -> bool {
+pub fn linear_function(
+    inout ck: Ck,
+    in facts: LinearFacts,
+    in user: ChunkSeq[u8],
+    lo: u64,
+    hi: u64
+) -> bool {
     let mut next = ck.next_inside(0, lo, hi);
     loop {
         if next >= ck.exs.len() {
@@ -3579,7 +3593,8 @@ pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) ->
     }
     for i in 0..facts.params.len() / PARAM_FACT_WIDTH {
         let base = wrapping_mul(i, PARAM_FACT_WIDTH);
-        if u64_at(in facts.params, base) >= lo
+        if marked(in user, wrapping_u32(i))
+            && u64_at(in facts.params, base) >= lo
             && u64_at(in facts.params, wrapping_add(base, PARAM_FACT_END)) <= hi
             && lin_of(
                 inout ck,

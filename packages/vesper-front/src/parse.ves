@@ -765,9 +765,8 @@ fn lower(inout p: P) -> u64 {
             keyword_err(inout p, in "expected a lower-case identifier, found the keyword `");
             // One diagnostic: the keyword stands in for the name.
             return bump(inout p);
-        } else {
-            err(inout p, in "expected a lower-case identifier");
         }
+        err(inout p, in "expected a lower-case identifier");
     }
     ident(inout p)
 }
@@ -1148,9 +1147,14 @@ fn attr_paren_args(inout p: P) {
     }
 }
 
+pub const MUST_INSPECT: Str = "must_inspect";
 pub const LINT_ALLOW: Str = "allow";
 pub const LINT_WARN: Str = "warn";
 pub const LINT_DENY: Str = "deny";
+
+fn at_inspect(in p: P, offset: u64) -> bool {
+    nth(in p, offset) == k_at() && at_lower(in p, inc(offset), in "must_inspect")
+}
 
 fn at_lint_attr(in p: P, offset: u64) -> bool {
     let name = inc(offset);
@@ -1266,6 +1270,7 @@ fn pub_item_follows(in p: P) -> bool {
         || is_type_decl_kind(nth(in p, 1))
         || (is_mode_kind(nth(in p, 1)) && is_type_decl_kind(nth(in p, 2)))
         || at_lint_attr(in p, 1)
+        || at_inspect(in p, 1)
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
                 || at_word(in p, 2, w_test())
@@ -1368,11 +1373,21 @@ fn declaration(inout p: P) -> bool {
     }
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut inspect = false;
     let mut derive_requests: u8 = 0;
     let mut public = false;
     loop {
         if fip_attr(inout p) {
             fip = true;
+            continue;
+        }
+        if at_inspect(in p, 0) {
+            if inspect {
+                err(inout p, in "duplicate @must_inspect attribute");
+            }
+            inspect = true;
+            bump(inout p);
+            bump(inout p);
             continue;
         }
         if lint_attr(inout p) {
@@ -1395,6 +1410,14 @@ fn declaration(inout p: P) -> bool {
     }
     if fip && !at(in p, k_fn()) {
         err(inout p, in "@fip may only annotate a fn declaration");
+    }
+    if inspect
+        && !at(in p, k_fn())
+        && !at(in p, k_struct())
+        && !at(in p, k_enum())
+        && !(is_mode_kind(kind(in p)) && (nth(in p, 1) == k_struct() || nth(in p, 1) == k_enum()))
+    {
+        err(inout p, in "@must_inspect requires a function or result type");
     }
     if has_test_attr && !at(in p, k_fn()) {
         err(inout p, in "@test, @test_case and @case may only annotate a fn declaration");
@@ -1911,21 +1934,31 @@ fn function_header(inout p: P) -> bool {
 
 fn at_method(in p: P) -> bool {
     at(in p, k_fn())
+        || at_inspect(in p, 0)
         || (at_word(in p, 0, w_pub())
-            && (nth(in p, 1) == k_fn() || (nth(in p, 1) == k_at() && at_word(in p, 2, w_fip()))))
+            && (nth(in p, 1) == k_fn()
+                || at_inspect(in p, 1)
+                || (nth(in p, 1) == k_at() && at_word(in p, 2, w_fip()))))
         || (at(in p, k_at()) && at_word(in p, 1, w_fip()))
 }
 
 fn method(inout p: P) {
-    let mut fip = fip_attr(inout p);
-    let public = at_word(in p, 0, w_pub())
-        && (nth(in p, 1) == k_fn()
-            || (!fip && nth(in p, 1) == k_at() && at_word(in p, 2, w_fip())));
-    if public {
-        bump(inout p);
-    }
-    if !fip {
-        fip = fip_attr(inout p);
+    let mut fip = false;
+    let mut public = false;
+    let mut inspect = false;
+    loop {
+        if !inspect && at_inspect(in p, 0) {
+            inspect = true;
+            bump(inout p);
+            bump(inout p);
+        } else if !fip && fip_attr(inout p) {
+            fip = true;
+        } else if !public && at_word(in p, 0, w_pub()) {
+            public = true;
+            bump(inout p);
+        } else {
+            break;
+        }
     }
     if fip && !at(in p, k_fn()) {
         err(inout p, in "@fip may only annotate a fn declaration");
@@ -3500,27 +3533,51 @@ fn condition_block(inout p: P, mark: u64) -> Ex {
     body
 }
 
+copy struct IfFrame {
+    start: u64,
+    kind: u8,
+    height: u32,
+}
+
+// Make the right spine explicit. Charge each pending branch to the
+// parser's depth limit and record expression heights in postorder.
 fn if_expr(inout p: P) -> Ex {
-    let previous = p.depth;
-    if !enter(inout p) {
-        return placeholder(in p);
+    let mut pending = ChunkSeq::new[IfFrame]();
+    let mut result = placeholder(in p);
+    loop {
+        if !enter(inout p) {
+            result = placeholder(in p);
+            break;
+        }
+        let start = cur_start(in p);
+        expect(inout p, k_if());
+        let (mark, has_pat, condition) = condition_head(inout p);
+        let then = condition_block(inout p, mark);
+        let mut height = hmax(condition.h, then.h);
+        let kind = if has_pat { x_match() } else { x_if() };
+        if eat(inout p, k_else()) {
+            if at(in p, k_if()) {
+                pending.push(IfFrame { start, kind, height });
+                continue;
+            }
+            let otherwise = block(inout p);
+            height = hmax(height, otherwise.h);
+        }
+        let node = ex(kind, start, last_end(in p), height);
+        p.depth = wrapping_sub(p.depth, 1);
+        result = record(inout p, node);
+        break;
     }
-    let start = cur_start(in p);
-    expect(inout p, k_if());
-    let (mark, has_pat, condition) = condition_head(inout p);
-    let then = condition_block(inout p, mark);
-    let mut h = hmax(condition.h, then.h);
-    if eat(inout p, k_else()) {
-        let otherwise = if at(in p, k_if()) {
-            if_expr(inout p)
-        } else {
-            block(inout p)
+    loop {
+        let frame = match pending.pop() {
+            Option::Some(value) => value,
+            Option::None => break,
         };
-        h = hmax(h, otherwise.h);
+        let node = ex(frame.kind, frame.start, last_end(in p), hmax(frame.height, result.h));
+        p.depth = wrapping_sub(p.depth, 1);
+        result = record(inout p, node);
     }
-    let e = ex(if has_pat { x_match() } else { x_if() }, start, last_end(in p), h);
-    p.depth = previous;
-    record(inout p, e)
+    result
 }
 
 fn match_expr(inout p: P) -> Ex {
@@ -5560,11 +5617,12 @@ fn sugar_group(inout p: P) {
         let k = kind(in p);
         if closing(k) != 0 {
             sugar_group(inout p);
-        } else if is_closer(k) {
-            break;
-        } else {
-            bump(inout p);
+            continue;
         }
+        if is_closer(k) {
+            break;
+        }
+        bump(inout p);
     }
     expect(inout p, end);
     finish_node(inout p);

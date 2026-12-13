@@ -86,10 +86,11 @@ fn text_of(in s: Str) -> ChunkSeq[u8] {
 
 // The run that fails with `message`, printing the JSON error under `--json`.
 fn failed_run(in o: Options, in message: Slice[u8]) -> Run {
-    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if o.json {
-        stdout.extend(in error_json(in message).as_slice());
-    }
+    let stdout = if o.json {
+        error_json(in message)
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     error.extend(in message);
     Run { declined: false, stdout: stdout, error: error }
@@ -147,12 +148,11 @@ fn file_error(in display: Slice[u8], sink message: ChunkSeq[u8]) -> FileReport {
 // The finished command over the files' reports.
 fn finish(in o: Options, in files: ChunkSeq[FileReport]) -> Run {
     let passed = all_passed(in files);
-    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if o.json {
-        stdout.extend(in report_json(in files, passed).as_slice());
+    let stdout = if o.json {
+        report_json(in files, passed)
     } else {
-        stdout.extend(in report_text(in files).as_slice());
-    }
+        report_text(in files)
+    };
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !passed {
         push_decimal(inout error, total_failed(in files));
@@ -305,7 +305,7 @@ fn file_step(
         if status != SUGAR_EXPANDED {
             let fields = syntax_fields(in words);
             return FileStep::StepReported(
-                file_error(in display, syntax_error(in original_text, count, in fields)),
+                file_error(in display, sink syntax_error(in original_text, count, in fields)),
                 0
             );
         }
@@ -319,7 +319,7 @@ fn file_step(
             return FileStep::StepReported(
                 file_error(
                     in display,
-                    syntax_error(
+                    sink syntax_error(
                         in rewritten.as_str(),
                         diagnostic_count(in parsed),
                         in syntax_fields(in parsed)
@@ -382,6 +382,7 @@ fn file_step(
         },
         Discovery::FoundOtherMode => return FileStep::StepDeclined,
     };
+    let name_bytes = names.as_slice();
     let total = rows.len() / ROW_WORDS;
     let mut selected: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for t in 0..total {
@@ -389,7 +390,7 @@ fn file_step(
         let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
         let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
         if !o.has_filter
-            || contains(in names.as_slice()[name_start..entry_start], in o.filter.as_slice())
+            || contains(in name_bytes[name_start..entry_start], in o.filter.as_slice())
         {
             selected.push(t);
         }
@@ -517,11 +518,7 @@ fn file_step(
             },
         }
     };
-    let run_text = if packaged || joined.len() != 0 {
-        joined.as_str()
-    } else {
-        text
-    };
+    let use_joined = packaged || joined.len() != 0;
     let mut cases: ChunkSeq[Case] = ChunkSeq::new[Case]();
     for k in 0..selected.len() {
         let t = selected.try_get(k).unwrap_or(0);
@@ -549,12 +546,12 @@ fn file_step(
         let span_start = rows.try_get(wrapping_add(at, ROW_SPAN_START)).unwrap_or(0);
         let entry_name = if entry_prefix.len() == 0 {
             let mut plain: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            plain.extend(in names.as_slice()[entry_start..entry_end]);
+            plain.extend(in name_bytes[entry_start..entry_end]);
             plain
         } else {
             let mut qualified: ChunkSeq[u8] = ChunkSeq::new[u8]();
             qualified.extend(in entry_prefix);
-            push_escaped(inout qualified, in names.as_slice()[entry_start..entry_end]);
+            push_escaped(inout qualified, in name_bytes[entry_start..entry_end]);
             qualified
         };
         let entry = match String::from_utf8(in entry_name.as_slice()) {
@@ -563,8 +560,13 @@ fn file_step(
         };
         let (line, column) = case_location(in original, in map, span_start);
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        name.extend(in names.as_slice()[name_start..entry_start]);
-        match run_test(in run_text, inout program, in entry.as_str(), o.fuel) {
+        name.extend(in name_bytes[name_start..entry_start]);
+        let outcome = if use_joined {
+            run_test(in joined.as_str(), inout program, in entry.as_str(), o.fuel)
+        } else {
+            run_test(in text, inout program, in entry.as_str(), o.fuel)
+        };
+        match outcome {
             Outcome::TestDeclined => return FileStep::StepDeclined,
             Outcome::TestEnded(passed, result, message) => {
                 let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -624,10 +626,11 @@ fn run_package(
         at = wrapping_add(at, WORD_BYTES);
         let full = listed[at..wrapping_add(at, len)];
         at = wrapping_add(at, len);
-        let display = match below_root(in shown.as_slice(), in full) {
-            Option::Some(d) => d,
+        let offset = match below_root(in shown.as_slice(), in full) {
+            Option::Some(offset) => offset,
             Option::None => return declined_run(),
         };
+        let display = full[offset..full.len()];
         if !whole && !same_bytes(in display, in wanted.as_slice()) {
             continue;
         }
@@ -684,11 +687,10 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
     true
 }
 
-// `full`, a file of the package as the loader shows it, relative to the
-// package `root` (none when it is not under it).
-fn below_root(in root: Slice[u8], in full: Slice[u8]) -> Option[Slice[u8]] {
+// The start of the relative path in `full`, when the file is under `root`.
+fn below_root(in root: Slice[u8], in full: Slice[u8]) -> Option[u64] {
     if root.len() == 0 {
-        return Option::Some(full);
+        return Option::Some(0);
     }
     let cut = wrapping_add(root.len(), 1);
     if full.len() < cut || !same_bytes(in full[0..root.len()], in root) {
@@ -697,7 +699,7 @@ fn below_root(in root: Slice[u8], in full: Slice[u8]) -> Option[Slice[u8]] {
     if full.try_get(root.len()).unwrap_or(0) != SLASH_BYTE {
         return Option::None;
     }
-    Option::Some(full[cut..full.len()])
+    Option::Some(cut)
 }
 
 const UNDERSCORE: u8 = 95;
@@ -756,11 +758,12 @@ fn entry_prefix(in name: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
     if is_bytes(in module, in ROOT_LIB) || is_bytes(in module, in ROOT_MAIN) {
         return prefix;
     }
-    let trimmed = if name.try_get(0).unwrap_or(0) == AT_BYTE {
-        name[1..name.len()]
+    let name_start = if name.try_get(0).unwrap_or(0) == AT_BYTE {
+        1
     } else {
-        name
+        0
     };
+    let trimmed = name[name_start..name.len()];
     let mut slash = trimmed.len();
     for i in 0..trimmed.len() {
         if trimmed.try_get(i).unwrap_or(0) == SLASH_BYTE {
@@ -804,9 +807,9 @@ fn load_quietly(inout session: HostSession, in root: Slice[u8]) -> bool eff [Ffi
             dh_set_quiet(inout session);
             dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
         },
-        GraphRead::GraphManifestErrors(_, _, _) => false,
-        GraphRead::GraphLoadFailed(_) => false,
-        GraphRead::GraphHandedBack => false,
+        GraphRead::GraphManifestErrors(_, _, _) | GraphRead::GraphLoadFailed(_)
+        | GraphRead::GraphSourceLimit | GraphRead::GraphHandedBack =>
+            false,
     }
 }
 

@@ -11,9 +11,11 @@ use @vesper/check-lower-input::{
     post_checks_from_source
 };
 use @vesper/front::{Diags};
+use @vesper/sugar::driver::{expand_module, imports_none};
 use self::preflight::{
-    VERDICT_ADMITTED, VERDICT_BYTES, VERDICT_CONDITIONALS, VERDICT_IDENTIFIER, VERDICT_LEXICAL,
-    VERDICT_NESTING, VERDICT_RECURSIVE, VERDICT_TOKENS, VERDICT_TOKEN_RUN, preflight_verdict
+    SOURCE_LIMIT, TYPE_NESTING_LIMIT, VERDICT_ADMITTED, VERDICT_BYTES, VERDICT_CONDITIONALS,
+    VERDICT_IDENTIFIER, VERDICT_LEXICAL, VERDICT_NESTING, VERDICT_RECURSIVE, VERDICT_TOKENS,
+    VERDICT_TOKEN_RUN, VERDICT_TYPE_DEPTH, package_verdict, preflight_verdict
 };
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{lex_raw};
@@ -245,9 +247,7 @@ fn checked_diagnostics_of(in text: Str) -> CheckedFields {
     post_checks_from_source(in text)
 }
 
-// The preflight's refusal as `preflight` of src/tooling/lint.rs words it. A
-// source over the byte limit is refused by the reader before this, so it is
-// not found.
+// Render the preflight's refusal before checking or editing the source.
 fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if verdict == VERDICT_LEXICAL {
@@ -258,7 +258,12 @@ fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
         return refused_with(sink error);
     }
     if verdict == VERDICT_BYTES {
-        return none_found();
+        put(inout error, in SOURCE_LIMIT);
+        return refused_with(sink error);
+    }
+    if verdict == VERDICT_TYPE_DEPTH {
+        put(inout error, in TYPE_NESTING_LIMIT);
+        return refused_with(sink error);
     }
     let message = if verdict == VERDICT_TOKENS {
         "lint token limit (8192)"
@@ -277,6 +282,10 @@ fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
     };
     put(inout error, in message);
     refused_with(sink error)
+}
+
+pub fn lint_preflight_refusal(in bytes: Slice[u8]) -> Refusal {
+    preflight_error(package_verdict(in bytes), in bytes)
 }
 
 const GENERATOR_FN: Str = "gen fn";
@@ -307,6 +316,10 @@ fn has_text(in text: Slice[u8], in needle: Str) -> bool {
 // source none of them refuses, or that the engine cannot decide, is not
 // found.
 pub fn lint_refusal(in bytes: Slice[u8]) -> Refusal {
+    source_refusal(in bytes, true)
+}
+
+fn source_refusal(in bytes: Slice[u8], allow_expansion: bool) -> Refusal {
     let text = match String::from_utf8(in bytes) {
         Option::Some(t) => t,
         Option::None => return none_found(),
@@ -317,6 +330,17 @@ pub fn lint_refusal(in bytes: Slice[u8]) -> Refusal {
     }
     let lowered = lower_source(in text.as_str());
     if lowered.p.d.code.len() != 0 {
+        // Local declarations use surface syntax. Check the same expansion
+        // as analyze_pass, once, before rejecting it as malformed core.
+        if allow_expansion && has_text(in bytes, in "sugar") {
+            let mut source = ChunkSeq::new[u8]();
+            source.extend(in bytes);
+            if let Result::Ok(expanded) = expand_module(in source, in imports_none()) {
+                if !expanded.source.as_slice().eq(in bytes) {
+                    return source_refusal(in expanded.source.as_slice(), false);
+                }
+            }
+        }
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout error, in PREFIX_SYNTAX);
         put_diags(inout error, in lowered.p.d);

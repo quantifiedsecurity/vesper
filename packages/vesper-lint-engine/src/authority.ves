@@ -1,11 +1,26 @@
-// L0401 for a closed, checked package with only literal and block expressions.
-// This very small subset admits no calls, effect operations, dynamic dispatch,
-// foreign operations, or generated computation. Do not infer a transitive
-// effect closure merely from missing names in a general checked AST.
-use @vesper/ast::{Ast, ExprNode, expr_at, EX_BLOCK, EX_LITERAL};
+// L0401 consumes the checker's merged module, including dependency bodies.
+use @vesper/ast::{
+    Ast, FnNode, GenericNode, EX_CALL, EX_NAME, TYPE_NAMED, expr_at, list_at, list_len, type_at,
+    none
+};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper/check-lower-input::{lint_name_bytes};
+use @vesper/check-lower-input::lint_surface::{
+    ITEM_FUNCTION, item_node, lint_effect_node, lint_effects_node, lint_fn_node
+};
 use @vesper-std/toml::{Doc, parse};
 
 pub const UNUSED_AUTHORITY: u64 = 401;
+
+const NO_CAPABILITY: u8 = 0;
+const FS_CAPABILITY: u8 = 1;
+const NET_CAPABILITY: u8 = 2;
+const ENV_CAPABILITY: u8 = 3;
+const STD_FS: u8 = 4;
+const STD_NET: u8 = 5;
+const STD_ENV: u8 = 6;
+const MAX_CAPABILITY: u8 = STD_ENV;
+const MAX_BRIDGE_WORK: u64 = 1000000;
 
 pub struct AuthorityAudit {
     pub complete: bool,
@@ -16,9 +31,10 @@ fn unavailable() -> AuthorityAudit {
     AuthorityAudit { complete: false, unused: ChunkSeq::new[ChunkSeq[u8]]() }
 }
 
-// Refuse any manifest with edges, target selection, generated/test sources
-// or foreign inputs. Do not infer that an absent effect in one build is
-// absent from a configured package's whole dependency closure.
+// Package assembly has already selected the production graph for this
+// invocation. Neither optional edges left dormant by the resolver nor dev
+// dependencies contribute rows merely by appearing in a manifest. Keep
+// refusing alternate entry points absent from that graph.
 fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
     let fields = match doc.table_fields(id) {
         Option::Some(fields) => fields,
@@ -29,7 +45,18 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
             Option::Some(field) => {
                 let name = field.name.as_slice();
                 if top {
-                    if !name.eq(in "package".as_bytes()) && !name.eq(in "lints".as_bytes()) {
+                    if !name.eq(in "package".as_bytes())
+                        && !name.eq(in "lints".as_bytes())
+                        && !name.eq(in "dependencies".as_bytes())
+                        && !name.eq(in "features".as_bytes())
+                        && !name.eq(in "dev-dependencies".as_bytes())
+                        && !name.eq(in "test-sandbox".as_bytes())
+                        && !name.eq(in "test-containers".as_bytes())
+                        && !name.eq(in "test-artifacts".as_bytes())
+                        && !name.eq(in "build-sandbox".as_bytes())
+                        && !name.eq(in "resolver".as_bytes())
+                        && !name.eq(in "verification".as_bytes())
+                    {
                         return false;
                     }
                 } else if !name.eq(in "name".as_bytes())
@@ -37,6 +64,10 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
                     && !name.eq(in "edition".as_bytes())
                     && !name.eq(in "license".as_bytes())
                     && !name.eq(in "capability_ceiling".as_bytes())
+                    && !name.eq(in "forbid_unsafe_ffi".as_bytes())
+                    && !name.eq(in "vsys".as_bytes())
+                    && !name.eq(in "objects".as_bytes())
+                    && !name.eq(in "windows_subsystem".as_bytes())
                 {
                     return false;
                 }
@@ -47,22 +78,294 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
     true
 }
 
-fn host_capability(in name: Slice[u8]) -> bool {
-    name.eq(in "Fs".as_bytes()) || name.eq(in "Net".as_bytes()) || name.eq(in "Env".as_bytes())
+pub fn capability_name(code: u8) -> Str {
+    match code {
+        FS_CAPABILITY => "Fs",
+        NET_CAPABILITY => "Net",
+        ENV_CAPABILITY => "Env",
+        STD_FS => "Ffi[StdFs]",
+        STD_NET => "Ffi[StdNet]",
+        STD_ENV => "Ffi[StdEnv]",
+        _ => "",
+    }
+}
+
+// Package assembly escapes underscores within components and separates
+// scope, package, optional modules and item with two literal underscores.
+fn effect_item(in name: Slice[u8], in item: Str) -> bool {
+    let suffix = item.as_bytes();
+    if name.len() <= suffix.len() {
+        return name.eq(in suffix);
+    }
+    let at = wrapping_sub(name.len(), suffix.len());
+    if at < 5
+        || !name[at..name.len()].eq(in suffix)
+        || !name[wrapping_sub(at, 2)..at].eq(in "__".as_bytes())
+    {
+        return false;
+    }
+    for i in 1..wrapping_sub(at, 3) {
+        if name.try_get(i) == Option::Some(95)
+            && name.try_get(wrapping_sub(i, 1)) == Option::Some(95)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn effect_capability(in name: Slice[u8]) -> u8 {
+    if effect_item(in name, in "Fs") {
+        FS_CAPABILITY
+    } else if effect_item(in name, in "Net") {
+        NET_CAPABILITY
+    } else if effect_item(in name, in "Env") {
+        ENV_CAPABILITY
+    } else {
+        NO_CAPABILITY
+    }
+}
+
+fn host_capability(in name: Slice[u8]) -> u8 {
+    if name.eq(in capability_name(FS_CAPABILITY).as_bytes()) {
+        FS_CAPABILITY
+    } else if name.eq(in capability_name(NET_CAPABILITY).as_bytes()) {
+        NET_CAPABILITY
+    } else if name.eq(in capability_name(ENV_CAPABILITY).as_bytes()) {
+        ENV_CAPABILITY
+    } else if name.eq(in capability_name(STD_FS).as_bytes()) {
+        STD_FS
+    } else if name.eq(in capability_name(STD_NET).as_bytes()) {
+        STD_NET
+    } else if name.eq(in capability_name(STD_ENV).as_bytes()) {
+        STD_ENV
+    } else {
+        NO_CAPABILITY
+    }
+}
+
+// An unused entry contributes one byte to caller-owned storage. Its
+// capacity may be based on the manifest length, since every entry must be
+// spelled in the manifest.
+pub fn collect_authority(
+    in manifest: Slice[u8],
+    in checked: Ast,
+    inout unused: ChunkSeq[u8]
+) -> bool {
+    let audit = audit_authority(in manifest, in checked);
+    if audit.complete {
+        for i in 0..audit.unused.len() {
+            if let Option::Some(name) = audit.unused.try_get(i) {
+                unused.push(host_capability(in name.as_slice()));
+            }
+        }
+    }
+    audit.complete
+}
+
+// Bridge capabilities are nominal. A concrete opaque library has its own
+// Ffi tag, even if its implementation uses the OS.
+fn record_bridge(in checked: Ast, name: u32, inout used: ChunkSeq[bool]) {
+    let host = lint_name_bytes(in checked, name);
+    if effect_item(in host.as_slice(), in "StdFs") {
+        let _ = used.try_set(widen_u64(FS_CAPABILITY), true);
+        let _ = used.try_set(widen_u64(STD_FS), true);
+    } else if effect_item(in host.as_slice(), in "StdNet") {
+        let _ = used.try_set(widen_u64(NET_CAPABILITY), true);
+        let _ = used.try_set(widen_u64(STD_NET), true);
+    } else if effect_item(in host.as_slice(), in "StdEnv") {
+        let _ = used.try_set(widen_u64(ENV_CAPABILITY), true);
+        let _ = used.try_set(widen_u64(STD_ENV), true);
+    }
+}
+
+copy struct BridgeParameter {
+    name: u32,
+    index: u64,
+    count: u64
+}
+
+fn bridge_parameter(in checked: Ast, f: FnNode, name: u32) -> Option[BridgeParameter] {
+    let count = list_len(in checked, f.generics);
+    for i in 0..count {
+        let slot = list_at(in checked, f.generics, i);
+        let formal = checked.generics.get(idx_from_raw[GenericNode](slot))?;
+        if !formal.row && formal.name == name {
+            return Option::Some(BridgeParameter { name: f.name, index: i, count });
+        }
+    }
+    Option::None
+}
+
+// Resolve the formal in its lexical function, never by spelling across
+// unrelated generic declarations. Only a normal top-level function has a
+// closed, enumerable set of direct call sites in the merged program.
+fn bridge_owner(in checked: Ast, effect: u32, variable: u32) -> Option[BridgeParameter] {
+    for id in checked.m_items.as_slice() {
+        let item = item_node(in checked, id);
+        if item.kind == ITEM_FUNCTION {
+            let f = lint_fn_node(in checked, item.node);
+            let effects = lint_effects_node(in checked, f.effects);
+            for i in 0..list_len(in checked, effects.instances) {
+                if list_at(in checked, effects.instances, i) == effect {
+                    return bridge_parameter(in checked, f, variable);
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn bridge_caller(in checked: Ast, start: u32, end: u32, variable: u32) -> Option[BridgeParameter] {
+    for id in checked.m_items.as_slice() {
+        let item = item_node(in checked, id);
+        if item.kind == ITEM_FUNCTION {
+            let f = lint_fn_node(in checked, item.node);
+            if f.start <= start && f.end >= end {
+                return bridge_parameter(in checked, f, variable);
+            }
+        }
+    }
+    Option::None
+}
+
+// Solve the reverse substitution graph. Each (function, formal) pair is
+// visited once per root, so recursive forwarding does not force a cutoff.
+// Keep open, exported, inferred or address-taken cases unavailable.
+fn resolve_bridge(
+    in checked: Ast,
+    root: BridgeParameter,
+    in variables: ChunkSeq[bool],
+    inout used: ChunkSeq[bool],
+    inout work: u64
+) -> bool {
+    let mut pending = ChunkSeq::new[BridgeParameter]();
+    pending.push(root);
+    let mut at: u64 = 0;
+    let mut concrete = false;
+    while at < pending.len() {
+        let slot = pending.try_get(at).unwrap_or(root);
+        at = wrapping_add(at, 1);
+        work = wrapping_add(work, wrapping_add(checked.exprs.len(), checked.m_public.len()));
+        if work > MAX_BRIDGE_WORK {
+            return false;
+        }
+        for public_name in checked.m_public.as_slice() {
+            if public_name == slot.name {
+                return false;
+            }
+        }
+        let mut calls: u64 = 0;
+        let mut references: u64 = 0;
+        for i in 0..checked.exprs.len() {
+            let expr = expr_at(in checked, wrapping_u32(i));
+            if expr.kind == EX_NAME && expr.a == slot.name {
+                references = wrapping_add(references, 1);
+            }
+            if expr.kind != EX_CALL {
+                continue;
+            }
+            let callee = expr_at(in checked, expr.a);
+            if callee.kind != EX_NAME || callee.a != slot.name {
+                continue;
+            }
+            if list_len(in checked, expr.b) != slot.count {
+                return false;
+            }
+            calls = wrapping_add(calls, 1);
+            let arg = type_at(in checked, list_at(in checked, expr.b, slot.index));
+            if arg.kind != TYPE_NAMED || arg.a == none() || list_len(in checked, arg.b) != 0 {
+                return false;
+            }
+            if !variables.try_get(widen_u64(arg.a)).unwrap_or(false) {
+                record_bridge(in checked, arg.a, inout used);
+                concrete = true;
+                continue;
+            }
+            work = wrapping_add(work, wrapping_add(checked.m_items.len(), pending.len()));
+            if work > MAX_BRIDGE_WORK {
+                return false;
+            }
+            let caller = match bridge_caller(in checked, expr.start, expr.end, arg.a) {
+                Option::Some(caller) => caller,
+                Option::None => return false,
+            };
+            let mut seen = false;
+            for previous in pending.as_slice() {
+                if previous.name == caller.name && previous.index == caller.index {
+                    seen = true;
+                }
+            }
+            if !seen {
+                pending.push(caller);
+            }
+        }
+        if calls == 0 || calls != references {
+            return false;
+        }
+    }
+    concrete
+}
+
+// Every function is a root for package authority, including private callbacks.
+// The union over all roots of their transitive rows equals the union of the
+// local rows over this closed graph, including recursive components. Effect
+// nodes also cover handlers, function types, and concrete row substitutions.
+// A plain type, variable or import named Fs is not a capability reference.
+fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(wrapping_add(widen_u64(MAX_CAPABILITY), 1), false);
+    let mut variables = ChunkSeq::new[bool]();
+    for i in 0..checked.generics.len() {
+        let generic = checked.generics.get(idx_from_raw[GenericNode](wrapping_u32(i)))?;
+        let sym = widen_u64(generic.name);
+        if generic.name == none() {
+            return Option::None;
+        }
+        if sym >= variables.len() {
+            variables.resize(wrapping_add(sym, 1), false);
+        }
+        let _ = variables.try_set(sym, true);
+    }
+    let mut work: u64 = 0;
+    for i in 0..checked.effect_nodes.len() {
+        let effect = lint_effect_node(in checked, wrapping_u32(i));
+        if effect.name == none() {
+            return Option::None;
+        }
+        let name = lint_name_bytes(in checked, effect.name);
+        let code = effect_capability(in name.as_slice());
+        if name.as_slice().eq(in "Ffi".as_bytes()) {
+            if list_len(in checked, effect.args) != 1 {
+                return Option::None;
+            }
+            let arg = type_at(in checked, list_at(in checked, effect.args, 0));
+            if arg.kind != TYPE_NAMED || arg.a == none() || list_len(in checked, arg.b) != 0 {
+                return Option::None;
+            }
+            if variables.try_get(widen_u64(arg.a)).unwrap_or(false) {
+                work = wrapping_add(work, checked.m_items.len());
+                if work > MAX_BRIDGE_WORK {
+                    return Option::None;
+                }
+                let slot = bridge_owner(in checked, wrapping_u32(i), arg.a)?;
+                if !resolve_bridge(in checked, slot, in variables, inout used, inout work) {
+                    return Option::None;
+                }
+            } else {
+                record_bridge(in checked, arg.a, inout used);
+            }
+        }
+        if code != NO_CAPABILITY {
+            let _ = used.try_set(widen_u64(code), true);
+        }
+    }
+    Option::Some(used)
 }
 
 pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudit {
     if manifest.len() == 0 {
         return unavailable();
-    }
-    // Exhaustively admit only a self-contained constant-expression package.
-    // AST arenas include nested expressions: encountering any unmodelled
-    // node must decline the audit, not assume it has no host effects.
-    for i in 0..checked.exprs.len() {
-        let e: ExprNode = expr_at(in checked, wrapping_u32(i));
-        if e.kind != EX_LITERAL && e.kind != EX_BLOCK {
-            return unavailable();
-        }
     }
     let doc = parse(in manifest);
     let root = match doc.root_id() {
@@ -84,6 +387,10 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
         },
         Option::None => return AuthorityAudit { complete: true, unused },
     };
+    let used = match authority_closure(in checked) {
+        Option::Some(used) => used,
+        Option::None => return unavailable(),
+    };
     for i in 0..values.len() {
         let id = match values.try_get(i) {
             Option::Some(id) => id,
@@ -93,9 +400,8 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
             Option::Some(value) => value,
             Option::None => return unavailable(),
         };
-        if host_capability(in value.as_slice())
-            && checked.names.lookup_view(in value.as_slice()) == Option::None
-        {
+        let code = host_capability(in value.as_slice());
+        if code != NO_CAPABILITY && !used.try_get(widen_u64(code)).unwrap_or(true) {
             unused.push(sink value);
         }
     }
@@ -105,28 +411,86 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
 test {
     use @vesper/ast::{ast_new};
 
+    fn test_audit_qualified_authority() -> bool {
+        effect_capability(in "test__storage__Fs".as_bytes()) == FS_CAPABILITY
+            && effect_capability(in "test__storage__NotFs".as_bytes()) == NO_CAPABILITY
+            && effect_capability(in "local__Fs".as_bytes()) == NO_CAPABILITY
+            && host_capability(in "test__storage__Fs".as_bytes()) == NO_CAPABILITY
+    }
+
     fn test_audit_keeps_referenced_capabilities() -> bool {
-        let mut ast = ast_new();
-        let _ = ast.names.intern(in "Fs");
+        let lowered = @vesper/ast::lower::lower_source(
+            in "effect Fs { fn read() -> u64; } fn leaf() -> u64 eff [Fs] { Fs::read() } fn caller() -> u64 eff [Fs] { leaf() }"
+        );
         let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs', 'Net']\n";
-        let audit = audit_authority(in manifest.as_bytes(), in ast);
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
         audit.complete && audit.unused.len() == 1 && match audit.unused.try_get(0) {
             Option::Some(name) => name.as_slice().eq(in "Net".as_bytes()),
             Option::None => false,
         }
     }
 
-    fn test_audit_refuses_unmodelled_calls() -> bool {
-        let lowered = @vesper/ast::lower::lower_source(in "fn f() { foo(); }");
+    fn test_audit_recursive_dependency_and_name_collision() -> bool {
+        let lowered = @vesper/ast::lower::lower_source(
+            in "copy struct Fs {} fn f(x: bool) -> bool { if x { f(false) } else { x } }"
+        );
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n[dependencies]\nhelper = '1'\n";
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
+        audit.complete && audit.unused.len() == 1
+    }
+
+    fn test_audit_call_free_package() -> bool {
+        let lowered = @vesper/ast::lower::lower_source(
+            in "fn choose(flag: bool, a: u64, b: u64) -> (u64, u64) { if flag { (a, b) } else { (b, a) } }"
+        );
         let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n";
         let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
-        !audit.complete && audit.unused.len() == 0
+        audit.complete && audit.unused.len() == 1
     }
 
     fn test_audit_refuses_target_specific_manifests() -> bool {
         let ast = ast_new();
         let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n[targets.demo]\nentry = 'demo.ves'\n";
         let audit = audit_authority(in manifest.as_bytes(), in ast);
+        !audit.complete && audit.unused.len() == 0
+    }
+
+    fn test_authority_uses_only_selected_dependency_rows() -> bool {
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs','Net','Ffi[StdFs]','Ffi[StdEnv]']\n[features.online]\nenables_effects = ['Net']\n[dependencies]\nremote = {version='1',optional=true,effects=['Net']}\n[dev-dependencies]\ntest = '1'\n";
+        let lowered = @vesper/ast::lower::lower_source(
+            in "fn active() eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Opaque]] {}"
+        );
+        let mut unused = ChunkSeq::new[u8]();
+        collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
+            && unused.len() == 2
+            && unused.try_get(0) == Option::Some(NET_CAPABILITY)
+            && unused.try_get(1) == Option::Some(STD_ENV)
+    }
+
+    fn test_closed_generic_bridge_tracks_every_substitution() -> bool {
+        let manifest = "[package]\ncapability_ceiling = ['Fs','Net','Env','Ffi[StdFs]']\n";
+        let lowered = @vesper/ast::lower::lower_source(
+            in "effect Ffi[L] {} copy struct StdFs {} copy struct StdNet {}\nfn leaf[L]() eff [Ffi[L]] {}\nfn forward[T]() eff [Ffi[T]] { leaf[T]() }\nfn first() eff [Ffi[StdFs]] { forward[StdFs]() }\nfn second() eff [Ffi[StdNet]] { forward[StdNet]() }"
+        );
+        let mut unused = ChunkSeq::new[u8]();
+        collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
+            && unused.len() == 1
+            && unused.try_get(0) == Option::Some(ENV_CAPABILITY)
+    }
+
+    fn test_exported_bridge_is_open_even_with_known_callers() -> bool {
+        let lowered = @vesper/ast::lower::lower_source(
+            in "pub fn open[L]() eff [Ffi[L]] {} fn caller() eff [Ffi[StdFs]] { open[StdFs]() }"
+        );
+        let manifest = "[package]\ncapability_ceiling = ['Net']\n";
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
+        !audit.complete && audit.unused.len() == 0
+    }
+
+    fn test_open_bridge_is_not_a_proof_of_absence() -> bool {
+        let manifest = "[package]\ncapability_ceiling = ['Env']\n";
+        let lowered = @vesper/ast::lower::lower_source(in "fn open[T]() eff [Ffi[T]] {}");
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
         !audit.complete && audit.unused.len() == 0
     }
 }

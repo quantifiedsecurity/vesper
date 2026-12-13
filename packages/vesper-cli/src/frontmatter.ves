@@ -195,7 +195,8 @@ pub fn has_bom(in source: Slice[u8]) -> bool {
 }
 
 pub fn bom_len() -> u64 {
-    UTF8_BOM.as_bytes().len()
+    let bom = UTF8_BOM.as_bytes();
+    bom.len()
 }
 
 pub fn starts_with(in s: Slice[u8], in prefix: Str) -> bool {
@@ -228,7 +229,7 @@ fn white(c: u8) -> bool {
     c == SPACE || (c >= 9 && c <= CR)
 }
 
-pub fn trim(in s: Slice[u8]) -> Slice[u8] {
+pub fn trim_bounds(in s: Slice[u8]) -> (u64, u64) {
     let mut a: u64 = 0;
     let mut b = s.len();
     loop {
@@ -243,7 +244,7 @@ pub fn trim(in s: Slice[u8]) -> Slice[u8] {
         }
         b = wrapping_sub(b, 1);
     }
-    s[a..b]
+    (a, b)
 }
 
 fn has_high_byte(in s: Slice[u8]) -> bool {
@@ -416,7 +417,8 @@ pub fn read_front(in source: Slice[u8]) -> Front {
                 break;
             }
         }
-        let mut doc_start = wrapping_add(pos, INNER_DOC_PREFIX.as_bytes().len());
+        let prefix = INNER_DOC_PREFIX.as_bytes();
+        let mut doc_start = wrapping_add(pos, prefix.len());
         if doc_start < text_end && source.try_get(doc_start).unwrap_or(0) == SPACE {
             doc_start = wrapping_add(doc_start, 1);
         }
@@ -426,7 +428,8 @@ pub fn read_front(in source: Slice[u8]) -> Front {
         if contains(in doc, in FENCE_MARKER) && has_high_byte(in doc) {
             return declined();
         }
-        let line = trim(in doc);
+        let (from, to) = trim_bounds(in doc);
+        let line = doc[from..to];
         if eq(in line, in MANIFEST_FENCE) {
             if has_body {
                 return fault(in DUPLICATE_FENCE.as_bytes());
@@ -572,7 +575,10 @@ fn manifest(in text: Slice[u8]) -> Front {
                 Option::None => return declined(),
             };
             for j in 0..names.len() {
-                match d.string_bytes(names.get(j)) {
+                let Option::Some(entry) = names.try_get(j) else {
+                    return declined();
+                };
+                match d.string_bytes(entry) {
                     Option::Some(name) => {
                         f.ceiling.extend(in name.as_slice());
                         f.ceiling.push(FIELD_END);
@@ -827,7 +833,10 @@ fn std_dependency(in d: Doc, value: u32, in name: Slice[u8], inout f: Front) -> 
                 Option::None => return false,
             };
             for j in 0..names.len() {
-                match d.string_bytes(names.get(j)) {
+                let Option::Some(entry) = names.try_get(j) else {
+                    return false;
+                };
+                match d.string_bytes(entry) {
                     Option::Some(effect) => {
                         record.extend(in effect.as_slice());
                         record.push(FIELD_END);
@@ -942,11 +951,7 @@ pub fn lock_entries(in d: Doc, id: u32, inout f: Front) -> bool {
             Option::None => return false,
         };
         let mif = string_field(in d, value, in KEY_INTERFACE_MIF);
-        let expected = match mif {
-            Option::Some(_) => 2,
-            Option::None => 1,
-        };
-        if total != expected || !plain_digest_text(in source.as_slice()) {
+        if !plain_digest_text(in source.as_slice()) {
             return false;
         }
         f.locks.extend(in name.as_slice());
@@ -955,13 +960,18 @@ pub fn lock_entries(in d: Doc, id: u32, inout f: Front) -> bool {
         f.locks.push(FIELD_END);
         match mif {
             Option::Some(text) => {
-                if !plain_digest_text(in text.as_slice()) {
+                if total != 2 || !plain_digest_text(in text.as_slice()) {
                     return false;
                 }
                 f.locks.push(FLAG_SET);
                 f.locks.extend(in text.as_slice());
             },
-            Option::None => f.locks.push(FLAG_CLEAR),
+            Option::None => {
+                if total != 1 {
+                    return false;
+                }
+                f.locks.push(FLAG_CLEAR);
+            },
         }
         f.locks.push(FIELD_END);
     }

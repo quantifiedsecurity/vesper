@@ -8,12 +8,12 @@
 // capabilities to `session_request`, which answers with a result, an error
 // object or a decline (the whole-session decline of the loop).
 use @vesper/lsp::{Env, Envelope, Perr, decoded, default_limits, new_doc, parse_envelope};
-use @vesper/lsp::commands::{method_is};
+use @vesper/lsp::commands::{get, int32, method_is};
 use @vesper/serde::{Doc};
-use self::answer::{Answer};
+use self::answer::{Answer, document_uri, find_document};
 use self::search::{search_answer};
 use self::formatting::{formatting_result};
-use self::actions::{code_action_result};
+use self::actions::{PackageSelection, code_action_result};
 use self::command::{command_result};
 use self::hover::{hover_result};
 use self::lens::{completion_result, inlay_result};
@@ -22,9 +22,13 @@ use self::navigation::{document_error, signature_answer, workspace_error};
 
 // The envelope of `body` with its tape in `doc`, when it is a request.
 fn parse_request(inout doc: Doc, in body: Slice[u8]) -> Option[Env] {
+    parse_kind(inout doc, in body, Envelope::Request)
+}
+
+fn parse_kind(inout doc: Doc, in body: Slice[u8], kind: u64) -> Option[Env] {
     handle Fail[Perr] in {
         let env = parse_envelope(inout doc, in body, default_limits());
-        if env.kind == Envelope::Request {
+        if env.kind == kind {
             Option::Some(env)
         } else {
             Option::None
@@ -33,6 +37,63 @@ fn parse_request(inout doc: Doc, in body: Slice[u8]) -> Option[Env] {
         return v => v,
         raise(e, resume) => Option::None,
     }
+}
+
+// The server has already applied the incremental changes. Read the actual
+// snapshot, never a change fragment or a stale copy from the filesystem.
+pub fn package_notification(in body: Slice[u8], in docs: Slice[u8]) -> Option[PackageSelection] {
+    if docs.try_read_u64_le(0) != Option::Some(1) {
+        return Option::None;
+    }
+    let mut doc = new_doc();
+    let env = parse_kind(inout doc, in body, Envelope::Notification)?;
+    let mut method = ChunkSeq::new[u8]();
+    decoded(in doc, in body, env.method, inout method);
+    if !method_is(in method.as_slice(), in "textDocument/didOpen")
+        && !method_is(in method.as_slice(), in "textDocument/didChange")
+    {
+        return Option::None;
+    }
+    let mut uri = ChunkSeq::new[u8]();
+    let mut error = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, env.params, inout uri, inout error) {
+        return Option::None;
+    }
+    let td = get(in doc, in body, env.params, in "textDocument");
+    let version = int32(in doc, in body, get(in doc, in body, td, in "version"))?;
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok || found.version != version {
+        return Option::None;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in docs[found.text_at..wrapping_add(found.text_at, found.text_len)]);
+    Option::Some(PackageSelection { uri, text, version, first: 0, last: found.text_len })
+}
+
+pub fn package_action_request(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    flags: u64
+) -> Option[PackageSelection] {
+    let mut doc = new_doc();
+    let env = parse_request(inout doc, in body)?;
+    let mut method = ChunkSeq::new[u8]();
+    decoded(in doc, in body, env.method, inout method);
+    let mut selected: Option[PackageSelection] = Option::None;
+    if method_is(in method.as_slice(), in "textDocument/codeAction") {
+        let mut scratch = ChunkSeq::new[u8]();
+        let _ = code_action_result(
+            in doc,
+            in body,
+            env.params,
+            in docs,
+            flags,
+            true,
+            inout selected,
+            inout scratch
+        );
+    }
+    selected
 }
 
 // The answer to the request `body` over the open documents `docs`, written
@@ -84,7 +145,17 @@ pub fn session_request(
         return inlay_result(in doc, in body, env.params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/codeAction") {
-        return code_action_result(in doc, in body, env.params, in docs, flags, inout result);
+        let mut selected: Option[PackageSelection] = Option::None;
+        return code_action_result(
+            in doc,
+            in body,
+            env.params,
+            in docs,
+            flags,
+            false,
+            inout selected,
+            inout result
+        );
     }
     if method_is(in method.as_slice(), in "textDocument/hover") {
         return hover_result(in doc, in body, env.params, in docs, inout result);

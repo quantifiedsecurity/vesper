@@ -7,13 +7,15 @@
 // loader never reads it.
 use @vesper/driver::{Args, cmd_check, exclusive, parse, parsed_ok, slot_entry, slot_input};
 use @vesper/driver::triple::{vsys_target_abi};
+use self::load::{max_lint_package_text_bytes};
+use @vesper/sugar::reverse_tail::{graph_expansions_equivalent};
 use @vesper/ffi-rewrite::{
     BridgeLowered, bridge_declined, bridge_lower, decline_detail, decline_name
 };
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/env::{var_bytes};
 use @vesper-std/fmt::{fmt, write_u64};
-use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::callbacks::{callback_source};
@@ -30,7 +32,7 @@ use @vesper/check-collect::{
     TYPING_TRAIT, decls_bytes_of, has_generator, name_text, typing_declined_with_lowered_generators
 };
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
@@ -62,7 +64,6 @@ const DECLINE_NAME_SEPARATOR: Str = ", ";
 // Why a pass declined, for `VESPER_DECLINE_WHY=1` (see `declined`).
 const WHY_STEP_NOT_RUN: Str = "step not run in the Rust-free vesper: ";
 const WHY_CHECK_TESTS_INCLUDED: Str = "check: tests are included";
-
 const WHY_CHECK_SOURCE_NOT_UTF8: Str = "check: the source is not UTF-8";
 const WHY_CHECK_STANDALONE_DECLINED: Str = "check: the checker declined the source";
 const WHY_REPORT_SOURCE_NOT_UTF8: Str = "check report: the source is not UTF-8";
@@ -312,18 +313,23 @@ pub fn dh_open_args(inout s: HostSession, in args: Args) -> bool {
 pub fn dh_close(inout s: HostSession) {}
 
 // `NOT_YET` as the failed pass's message.
-fn not_yet(inout s: HostSession) -> i64 {
-    s.text.clear();
-    s.text.extend(in NOT_YET.as_bytes());
+fn not_yet_text(inout text: ChunkSeq[u8]) -> i64 {
+    text.clear();
+    text.extend(in NOT_YET.as_bytes());
     PASS_FAILED
 }
 
 // `not_yet` that says why when the session asked for it (`s.explain`).
 fn declined(inout s: HostSession, in why: Str) -> i64 {
-    let answer = not_yet(inout s);
-    if s.explain {
-        s.text.extend(in DECLINE_WHY_SEPARATOR.as_bytes());
-        s.text.extend(in why.as_bytes());
+    declined_text(inout s.text, s.explain, in why)
+}
+
+// Keep the report disjoint from a live loan of the merged module.
+fn declined_text(inout text: ChunkSeq[u8], explain: bool, in why: Str) -> i64 {
+    let answer = not_yet_text(inout text);
+    if explain {
+        text.extend(in DECLINE_WHY_SEPARATOR.as_bytes());
+        text.extend(in why.as_bytes());
     }
     answer
 }
@@ -393,7 +399,8 @@ fn decline_why_requested() -> bool eff [Ffi[StdEnv]] {
 // Vesper checker (@vesper/check-diagnostics, then the post-checks of
 // @vesper/check-lower-input for a clean front end); `NOT_YET` when it declines
 // the source or test blocks. Check policy before committing an expansion
-// as the source for subsequent passes.
+// as the source for subsequent passes. An expanded source with diagnostics
+// retains its original bytes for rendering mapped semantic diagnostics.
 fn check_frontend(inout s: HostSession) -> i64 {
     if s.packaged {
         return check_package(inout s);
@@ -401,13 +408,7 @@ fn check_frontend(inout s: HostSession) -> i64 {
     if s.include_tests {
         return declined(inout s, WHY_CHECK_TESTS_INCLUDED);
     }
-    let expanded = expanded_source(in s.expansion);
-    let source = if s.expansion.len() != 0 {
-        expanded.as_slice()
-    } else {
-        s.source.as_slice()
-    };
-    let text = match String::from_utf8(in source) {
+    let text = match session_text(in s) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
     };
@@ -421,10 +422,12 @@ fn check_frontend(inout s: HostSession) -> i64 {
     };
     match result {
         CheckedFields::Fields(count, fields) => {
+            // Keep spans in checked coordinates until report_of_mapped
+            // computes coverage and remaps them exactly once.
             if original {
                 s.expansion.clear();
             } else if count == 0 && s.expansion.len() != 0 {
-                s.source = expanded;
+                s.source = expanded_source(in s.expansion);
             }
             s.count = count;
             s.fields = fields;
@@ -476,6 +479,25 @@ fn check_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
 // session's text; `NOT_YET` when the collector declined the module (the
 // Rust session would encode its checked world).
 fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
+    // The driver only holds the parse for plain files. For a sugar file
+    // collect main and the interface from the same expanded AST we checked.
+    if arg.len() == 0 && !s.packaged && s.expansion.len() != 0 && !s.include_tests {
+        let text = match session_text(in s) {
+            Option::Some(t) => t,
+            Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
+        };
+        let parsed = lower_source(in text.as_str()).ast;
+        if has_generator(in parsed) {
+            return declined(inout s, WHY_WORLD_GENERATORS);
+        }
+        return match decls_bytes_of(in text.as_str(), sink parsed) {
+            Option::Some(bytes) => {
+                s.text = bytes;
+                PASS_DONE
+            },
+            Option::None => declined(inout s, WHY_WORLD_NO_DECLARATIONS),
+        };
+    }
     if arg.len() == 0 {
         return declined(inout s, WHY_WORLD_NO_DECLARATIONS);
     }
@@ -650,6 +672,10 @@ fn session_text(in s: HostSession) -> Option[String] {
     if s.packaged {
         let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
         return String::from_utf8(in joined.as_slice());
+    }
+    if s.expansion.len() != 0 {
+        let source = expanded_source(in s.expansion);
+        return String::from_utf8(in source.as_slice());
     }
     String::from_utf8(in s.source.as_slice())
 }
@@ -961,9 +987,7 @@ const LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
 fn has_linear_capture(in a: Ast) -> bool {
     for i in 0..a.names.len() {
         let text = name_text(in a, wrapping_u32(i));
-        if text.as_bytes().len() >= LINEAR_CAPTURE_PREFIX.as_bytes().len()
-            && starts_with_prefix(in text.as_bytes(), in LINEAR_CAPTURE_PREFIX.as_bytes())
-        {
+        if starts_with_prefix(in text.as_bytes(), in LINEAR_CAPTURE_PREFIX.as_bytes()) {
             return true;
         }
     }
@@ -1649,9 +1673,7 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
     let mut width: u64 = 1;
     while width < n {
         merge_pair_runs(in pairs, in order.as_slice(), inout scratch.as_slice_mut(), width);
-        let previous = order;
-        order = scratch;
-        scratch = previous;
+        swap(inout order, inout scratch);
         width = pair_run_end(width, width, n);
     }
     let mut sorted: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1673,7 +1695,8 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
 copy enum GraphText {
     DiagnosticFiles,
     JoinedSource,
-    ExpandedFiles
+    ExpandedFiles,
+    RootModules
 }
 
 // The text of every file of the graph the session kept, from the input's
@@ -1712,13 +1735,17 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
         table.push(0);
     }
     let modules = read_word(in input, inout at);
+    let mut root_files = ChunkSeq::new[u64]();
     for _ in 0..modules {
-        let _ = read_word(in input, inout at);
+        let package = read_word(in input, inout at);
         let segments = read_word(in input, inout at);
         for _ in 0..segments {
             let _ = read_range(in input, inout at);
         }
         let module_file = read_word(in input, inout at);
+        if kind == GraphText::RootModules && package == 0 && module_file < files {
+            root_files.push(module_file);
+        }
         let (start, end) = read_range(in input, inout at);
         let row = wrapping_mul(module_file, GRAPH_FILE_ROW);
         if module_file < files
@@ -1729,6 +1756,17 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
             let _ = table
                 .try_set(wrapping_add(row, GRAPH_TEXT_END), wrapping_add(input_start, end));
         }
+    }
+    if kind == GraphText::RootModules {
+        let mut paths = ChunkSeq::new[u8]();
+        put_u64(inout paths, root_files.len());
+        for i in 0..root_files.len() {
+            let row = wrapping_mul(root_files.try_get(i).unwrap_or(0), GRAPH_FILE_ROW);
+            let start = table.try_get(row).unwrap_or(0);
+            let end = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
+            put_len_bytes(inout paths, in graph[start..end]);
+        }
+        return paths;
     }
     // After the input: the `.vsys` libraries, the objects, then the original
     // texts of the modules whose sugar was expanded, which are files of
@@ -1814,13 +1852,17 @@ fn check_package(inout s: HostSession) -> i64 {
         return declined(inout s, WHY_PACKAGE_TESTS_INCLUDED);
     }
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
-    let text = match String::from_utf8(in joined.as_slice()) {
+    check_joined_package(inout s, in joined.as_slice())
+}
+
+fn check_joined_package(inout s: HostSession, in joined: Slice[u8]) -> i64 {
+    let text = match String::from_utf8(in joined) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_PACKAGE_TEXT_NOT_UTF8),
     };
     let fields = match s.merged.try_get(0) {
         Option::Some(merged) => checked_all_of(in text.as_str(), in merged),
-        Option::None => return declined(inout s, WHY_PACKAGE_NOT_MERGED),
+        Option::None => return declined_text(inout s.text, s.explain, in WHY_PACKAGE_NOT_MERGED),
     };
     match fields {
         CheckedFields::Fields(count, fields) => {
@@ -1848,22 +1890,132 @@ pub fn dh_heap_reset(mark: u64) {
 
 // The package lint only consumes a clean check, without printing check's
 // diagnostics or confusing an unsupported checker path with a clean graph.
-pub fn dh_lint_package_clean(in s: HostSession, in joined: Str) -> bool {
+pub fn dh_lint_package_clean(in s: HostSession) -> bool {
     if !s.packaged || s.vsys || s.include_tests {
         return false;
     }
-    // read_lint_graph bounded the source. Keep the verdict alone, so
-    // resetting checker scratch cannot invalidate any session fields.
-    let mark = dh_heap_mark();
-    let clean = match s.merged.try_get(0) {
-        Option::Some(merged) => match checked_all_of(in joined, in merged) {
-            CheckedFields::Fields(count, _) => count == 0,
-            CheckedFields::Declined(_) => false,
+    // Keep the verdict alone, so resetting checker scratch cannot invalidate
+    // any session fields.
+    let scratch = dh_heap_mark();
+    let clean = lint_checked_fields(in s);
+    dh_heap_reset(scratch);
+    clean
+}
+
+fn lint_checked_fields(in s: HostSession) -> bool {
+    let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
+    if joined.len() > max_lint_package_text_bytes() {
+        return false;
+    }
+    let text = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return false,
+    };
+    match s.merged.try_get(0) {
+        Option::Some(merged) => match checked_all_of(in text.as_str(), in merged) {
+            CheckedFields::Fields(count, _fields) => count == 0,
+            CheckedFields::Declined(_reason) => false,
         },
         Option::None => false,
-    };
-    dh_heap_reset(mark);
-    clean
+    }
+}
+
+pub fn dh_lint_root_paths(in graph: Slice[u8]) -> ChunkSeq[u8] {
+    graph_text(in graph, GraphText::RootModules)
+}
+
+pub fn dh_lint_has_sugar(in s: HostSession) -> bool {
+    let files = graph_text(in s.graph.as_slice(), GraphText::ExpandedFiles);
+    files.as_slice().try_read_u64_le(0).unwrap_or(0) != 0
+}
+
+// An unexpanded authored file is a contiguous range of the package text.
+// Expanded files have two entries for the same display path and require
+// a finer source map before typed edits can be offered.
+pub fn dh_lint_module_base(
+    in s: HostSession,
+    in file: Slice[u8],
+    in source: Slice[u8]
+) -> Option[u64] eff [Ffi[StdFs]] {
+    let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
+    let mut at: u64 = 0;
+    let count = read_word(in files.as_slice(), inout at);
+    let mut base: Option[u64] = Option::None;
+    for _ in 0..count {
+        let start = read_word(in files.as_slice(), inout at);
+        let display_len = read_word(in files.as_slice(), inout at);
+        let ds = at;
+        let de = wrapping_add(ds, display_len);
+        at = de;
+        let text_len = read_word(in files.as_slice(), inout at);
+        let ts = at;
+        let te = wrapping_add(ts, text_len);
+        at = te;
+        let same = handle Fail[IoError] in {
+            let path = canonicalize_path(in files[ds..de]);
+            path.as_slice().eq(in file)
+        } with {
+            raise(_e, _) => false,
+        };
+        if same {
+            if base.is_some() || !files[ts..te].eq(in source) {
+                return Option::None;
+            }
+            base = Option::Some(start);
+        }
+    }
+    base
+}
+
+// Expanded files precede their authored counterparts at the same display
+// path. Verify the bytes the actual package checker received for the overlay.
+pub fn dh_lint_expansion_matches(
+    in s: HostSession,
+    in file: Slice[u8],
+    in candidate: Slice[u8],
+    in expected: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
+    let mut at: u64 = 0;
+    let count = read_word(in files.as_slice(), inout at);
+    for _ in 0..count {
+        let _ = read_word(in files.as_slice(), inout at);
+        let display_len = read_word(in files.as_slice(), inout at);
+        let ds = at;
+        let de = wrapping_add(ds, display_len);
+        at = de;
+        let text_len = read_word(in files.as_slice(), inout at);
+        let ts = at;
+        let te = wrapping_add(ts, text_len);
+        at = te;
+        if !files[ts..te].eq(in candidate) {
+            continue;
+        }
+        let display = files[ds..de];
+        let is_file = handle Fail[IoError] in {
+            let canonical = canonicalize_path(in display);
+            canonical.as_slice().eq(in file)
+        } with {
+            return v => v,
+            raise(_e, _) => false,
+        };
+        if is_file {
+            if expected.len() == 0 {
+                return true;
+            }
+            return match graph_text_of(in files.as_slice(), in display) {
+                Option::Some(expanded) =>
+                    graph_expansions_equivalent(
+                        in expected,
+                        in expanded.as_bytes(),
+                        in "".as_bytes(),
+                        in "".as_bytes()
+                    ),
+                Option::None => false,
+            };
+        }
+    }
+    false
 }
 
 // The `.vsys` target a check reads the libraries for: the reference platform
@@ -2046,7 +2198,7 @@ fn vsys_run(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     let mut scratch = String::new();
     let copy = match s.merged.try_get(0) {
         Option::Some(merged) => ast_clone_in_heap(in merged, inout scratch),
-        Option::None => return declined(inout s, WHY_VSYS_NOT_MERGED),
+        Option::None => return declined_text(inout s.text, s.explain, in WHY_VSYS_NOT_MERGED),
     };
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     let source = match String::from_utf8(in joined.as_slice()) {
@@ -2160,7 +2312,8 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
             false,
             s.diagnostic_dawn
         );
-        terminal.extend(in report_text(in report.as_slice()).as_slice());
+        let rendered = report_text(in report.as_slice());
+        terminal.extend(in rendered.as_slice());
     }
     dh_print(STREAM_STDERR, in terminal.as_slice());
     wrapping_i64(s.count)
@@ -2359,7 +2512,8 @@ pub fn dh_assembled(
                 false,
                 s.diagnostic_dawn
             );
-            terminal.extend(in report_text(in report.as_slice()).as_slice());
+            let rendered = report_text(in report.as_slice());
+            terminal.extend(in rendered.as_slice());
         }
     }
     if s.quiet {

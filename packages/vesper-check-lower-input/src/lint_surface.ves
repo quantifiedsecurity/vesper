@@ -501,6 +501,105 @@ fn is_result_ctor(in a: Ast, callee: ExprNode) -> bool {
         || is_name(in a, callee.a, in "Result::Err")
 }
 
+// A free function returning Result[A, B] cannot duplicate an inferred
+// nominal tree when A and B are distinct variables and *every* reference
+// is a direct call with explicit scalar type arguments. A missing argument,
+// recursive call or a first-class use invalidates the proof. Spend from
+// the module's existing expansion budget, including unused declarations.
+fn closed_result_sites(
+    in a: Ast,
+    inout x: Expansion,
+    f: FnNode,
+    in variables: ChunkSeq[u32]
+) -> bool {
+    let result = type_at(in a, f.result);
+    if result.kind != TYPE_NAMED
+        || !is_name(in a, result.a, in "Result")
+        || adt_index(in x, result.a) < x.adt_names.len()
+        || list_len(in a, result.b) != RESULT_TYPE_ARGS
+        || f.body == none()
+        || variables.len() != list_len(in a, f.generics)
+        || a.exprs.len() > x.remaining
+    {
+        return false;
+    }
+    let left = type_at(in a, list_at(in a, result.b, 0));
+    let right = type_at(in a, list_at(in a, result.b, 1));
+    if left.kind != TYPE_NAMED
+        || right.kind != TYPE_NAMED
+        || left.a == right.a
+        || list_len(in a, left.b) != 0
+        || list_len(in a, right.b) != 0
+        || !is_variable(in a, in variables, left.a)
+        || !is_variable(in a, in variables, right.a)
+    {
+        return false;
+    }
+    x.remaining = wrapping_sub(x.remaining, a.exprs.len());
+    let mut references: u64 = 0;
+    let mut calls: u64 = 0;
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == X_NAME && e.a == f.name {
+            references = wrapping_add(references, 1);
+        }
+        if e.kind != X_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, e.a);
+        if callee.kind != X_NAME || callee.a != f.name {
+            continue;
+        }
+        if (f.start <= e.start && e.end <= f.end) || list_len(in a, e.b) != variables.len() {
+            return false;
+        }
+        for j in 0..list_len(in a, e.b) {
+            let id = list_at(in a, e.b, j);
+            let ty = type_at(in a, id);
+            if ty.kind != TYPE_NAMED
+                || !interface_type_ok(in a, id, 0)
+                || adt_index(in x, ty.a) < x.adt_names.len()
+            {
+                return false;
+            }
+        }
+        calls = wrapping_add(calls, 1);
+    }
+    calls == references
+}
+
+// Only constructors in return position inherit this closed expected
+// type. A nested argument or a local initializer must still name its
+// own concrete type arguments.
+fn result_position(in a: Ast, root: u32, target: u32, depth: u64, inout x: Expansion) -> bool {
+    if root == none() || depth > MAX_NOMINAL_DEPTH || x.remaining == 0 {
+        return false;
+    }
+    x.remaining = wrapping_sub(x.remaining, 1);
+    if root == target {
+        return true;
+    }
+    let e = expr_at(in a, root);
+    let next = wrapping_add(depth, 1);
+    if e.kind == X_BLOCK {
+        return result_position(in a, e.b, target, next, inout x);
+    }
+    if e.kind == X_IF {
+        return result_position(in a, e.b, target, next, inout x)
+            || result_position(in a, e.c, target, next, inout x);
+    }
+    if e.kind == X_MATCH {
+        let mut i = PAIR_SECOND;
+        while i < list_len(in a, e.b) {
+            if result_position(in a, list_at(in a, e.b, i), target, next, inout x) {
+                return true;
+            }
+            i = wrapping_add(i, PAIR_WORDS);
+        }
+    }
+    false
+}
+
 // `Expansion::function` for the function `f` with the generics of its
 // enclosing declaration `outer`: its signature types and its body's
 // expression walk.
@@ -509,7 +608,10 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode, outer: u32) -> u64 {
     push_generic_names(in a, outer, inout variables);
     push_generic_names(in a, f.generics, inout variables);
     let own = occurrences(in a, f.result, in variables, true);
-    if own.refusal != SURFACE_ADMITTED {
+    let bounded = own.refusal == SURFACE_DUPLICATING
+        && list_len(in a, outer) == 0
+        && closed_result_sites(in a, inout x, f, in variables);
+    if own.refusal != SURFACE_ADMITTED && !bounded {
         return own.refusal;
     }
     let first = visit_type(in a, inout x, f.result, 0);
@@ -539,7 +641,7 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode, outer: u32) -> u64 {
     } else {
         none()
     };
-    visit_body(in a, inout x, f.body, in variables, result)
+    visit_body(in a, inout x, f.body, in variables, result, bounded)
 }
 
 const PAT_BIND: u8 = 2;
@@ -588,7 +690,8 @@ fn visit_body(
     inout x: Expansion,
     body: u32,
     in variables: ChunkSeq[u32],
-    result: u32
+    result: u32,
+    bounded: bool
 ) -> u64 {
     let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
     stack.push(body);
@@ -640,7 +743,11 @@ fn visit_body(
             stack.push(e.b);
         } else if e.kind == X_CALL {
             let callee = expr_at(in a, e.a);
-            if is_result_ctor(in a, callee) {
+            if is_result_ctor(in a, callee)
+                && !(bounded
+                    && list_len(in a, e.b) == 0
+                    && result_position(in a, body, top, 0, inout x))
+            {
                 if list_len(in a, e.b) != RESULT_TYPE_ARGS {
                     return SURFACE_RESULT;
                 }

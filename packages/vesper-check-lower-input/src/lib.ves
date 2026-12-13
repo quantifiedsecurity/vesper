@@ -50,12 +50,12 @@
 use @vesper/ast::lower::{lower_source};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{
-    AdtNode, Ast, EffectNode, EffectsNode, ListRef, ParamNode, TypeNode, ast_clone_in_heap, expr_at,
-    none, pat_at, type_at
+    AdtNode, Ast, EffectDeclNode, EffectNode, EffectsNode, ItemNode, ListRef, ParamNode, TypeNode,
+    ast_clone_in_heap, expr_at, none, pat_at, type_at
 };
 use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, has_generator, lexical_regions_only,
-    region_active, typing_declined_why
+    name_text, region_active, typing_declined_why
 };
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
 use @vesper/check-core-typing::str_results::{StrResults, str_results};
@@ -131,8 +131,8 @@ pub use self::lint_input::{
     LINT_DECLINED_BODY, LINT_DECLINED_CALLEE, LINT_DECLINED_FUNCTIONS, LINT_DECLINED_SURFACE,
     LINT_DECLINED_TYPE, LintFacts, LintWorld, lint_body_start, lint_effect_count, lint_effect_json,
     lint_entry_id, lint_entry_name, lint_entry_self_type, lint_expr_is_tuple, lint_facts,
-    lint_facts_unbudgeted, lint_file_index, lint_name_bytes, lint_opaque_text, lint_param_name,
-    lint_shorthand_candidates, lint_sorted_entries, lint_sorted_functions
+    lint_facts_in_graph, lint_facts_unbudgeted, lint_file_index, lint_name_bytes, lint_opaque_text,
+    lint_param_name, lint_shorthand_candidates, lint_sorted_entries, lint_sorted_functions
 };
 pub use self::lint_surface::{
     SURFACE_ADMITTED, SURFACE_UNKNOWN, declares_no_functions, interface_scalar_only, lint_fn_node,
@@ -221,6 +221,7 @@ const DECLINED_OPTION_TRY: u64 = 19;
 // `$struct_base` marker as a field, so the value would lack the fields the
 // base supplies.
 const DECLINED_STRUCT_UPDATE: u64 = 20;
+pub const DECLINED_LINT_TYPE_COMPLEXITY: u64 = 21;
 // The extras table of a program with no closure, handler or float literal:
 // no expression JSON, no float JSON.
 const NO_JSON_EXTRAS: u64 = 0;
@@ -599,7 +600,7 @@ fn typed_for_lowering(
 // call instantiations core typing recorded: `vesper lint`'s facts start
 // (lint_input.ves), or None with the decline code in `code`.
 pub fn lint_world_of(in source: Str, in a: Ast, inout code: u64) -> Option[LintWorld] {
-    let (world, _option) = lint_world_kind(in source, in a, false, inout code)?;
+    let (world, _option) = lint_world_kind(in source, in a, false, false, false, inout code)?;
     Option::Some(world)
 }
 
@@ -608,6 +609,28 @@ pub fn lint_world_of(in source: Str, in a: Ast, inout code: u64) -> Option[LintW
 pub fn lint_module(
     in source: Str,
     sink parsed: Ast,
+    inout code: u64
+) -> Option[(Ast, LintWorld, LintFacts)] {
+    lint_module_in(in source, sink parsed, false, false, inout code)
+}
+
+// `lint_module` lowered for the target (`native_regions`), with the order-only
+// base for hidden bindings: lint and its proof replay compare the same loops
+// after changing source lengths.
+pub fn lint_module_with_target(
+    in source: Str,
+    sink parsed: Ast,
+    native_regions: bool,
+    inout code: u64
+) -> Option[(Ast, LintWorld, LintFacts)] {
+    lint_module_in(in source, sink parsed, native_regions, true, inout code)
+}
+
+fn lint_module_in(
+    in source: Str,
+    sink parsed: Ast,
+    native_regions: bool,
+    order_only: bool,
     inout code: u64
 ) -> Option[(Ast, LintWorld, LintFacts)] {
     let generators = has_generator(in parsed);
@@ -622,29 +645,127 @@ pub fn lint_module(
     } else {
         parsed
     };
-    let (checked, option) = lint_world_kind(in source, in a, generators, inout code)?;
+    let (checked, option) = lint_world_kind(
+        in source,
+        in a,
+        generators,
+        native_regions,
+        order_only,
+        inout code
+    )?;
     let mut world = checked;
     let (module, facts) = facts_with_prelude(sink a, sink option, inout world);
     Option::Some((module, world, facts))
 }
 
+// The checked world of `a` with its Option prelude. Rust numbers the hidden
+// bindings of rewritten `for` loops from past the module's last function span
+// (`after` in src/check.rs), which tool facts expose; an `order_only` world
+// numbers them from the order-only base instead.
 fn lint_world_kind(
     in source: Str,
     in a: Ast,
     generators: bool,
+    native_regions: bool,
+    order_only: bool,
     inout code: u64
 ) -> Option[(LintWorld, Ast)] {
     let mut t = typed_of_kind(in source, in a, generators, inout code)?;
-    // Rust numbers the hidden bindings of rewritten `for` loops from past the
-    // module's last function span (`after` in src/check.rs).
-    let after = wrapping_add(lint_last_function_end(in a), 1);
-    let l = lowered_world_from(inout t, false, false, after, inout code)?;
-    let world = LintWorld {
+    let after = if order_only {
+        0
+    } else {
+        wrapping_add(lint_last_function_end(in a), 1)
+    };
+    let world = lint_world_from_typed(inout t, native_regions, after, inout code)?;
+    Option::Some((world, t.w.s.option))
+}
+
+// Lint and its proof replay compare the same loops after changing source
+// lengths. Preserve the order-only base for hidden bindings in both worlds.
+pub fn lint_world_with_target(
+    in source: Str,
+    in a: Ast,
+    native_regions: bool,
+    inout code: u64
+) -> Option[LintWorld] {
+    let mut typed = typed_of(in source, in a, inout code)?;
+    lint_world_from_typed(inout typed, native_regions, 0, inout code)
+}
+
+// Graph replay can introduce a dependency whose declarations need Pact.
+// Lower the checked frontend's elaborated module so resolved calls are the
+// ones the compiler executes.
+pub fn lint_replay_world_with_target(
+    in source: Str,
+    in a: Ast,
+    native_regions: bool,
+    inout code: u64
+) -> Option[LintWorld] {
+    let mut typed = match typed_of(in source, in a, inout code) {
+        Option::Some(typed) => typed,
+        Option::None => {
+            if code != DECLINED_WORLD {
+                return Option::None;
+            }
+            let resolved = pact_lowering_module(in source, in a)?;
+            typed_pact_lowering(in resolved, inout code)?
+        },
+    };
+    let mut replay = lint_world_from_typed(inout typed, native_regions, 0, inout code)?;
+    replay.private_effects = private_replay_effects(in a, in replay);
+    Option::Some(replay)
+}
+
+const EFFECT_DECLARATION_ITEM: u8 = 3;
+
+fn replay_effect_is_public(in a: Ast, name: u32) -> bool {
+    for exposed in a.m_public.as_slice() {
+        if exposed == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn private_replay_effects(in a: Ast, in replay: LintWorld) -> ChunkSeq[u32] {
+    let mut private_effects = ChunkSeq::new[u32]();
+    for id in a.m_items.as_slice() {
+        if let Option::Some(item) = a.items.get(idx_from_raw[ItemNode](id)) {
+            if item.kind == EFFECT_DECLARATION_ITEM {
+                if let Option::Some(effect) = a.effect_decls
+                    .get(idx_from_raw[EffectDeclNode](item.node))
+                {
+                    if !replay_effect_is_public(in a, effect.name) {
+                        let name = name_text(in a, effect.name);
+                        let sym = replay.l.ctx.names.lookup(in name.as_bytes());
+                        if replay.l.ast.effect_index(sym) != NONE64 {
+                            private_effects.push(sym);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    private_effects
+}
+
+fn lint_world_from_typed(
+    inout t: Typed,
+    native_regions: bool,
+    after: u64,
+    inout code: u64
+) -> Option[LintWorld] {
+    if !self::lint_input::lint_types_within_depth(in t.ck.ctx.types) {
+        code = DECLINED_LINT_TYPE_COMPLEXITY;
+        return Option::None;
+    }
+    let l = lowered_world_from(inout t, false, false, after, native_regions, inout code)?;
+    Option::Some(LintWorld {
         l: l,
+        private_effects: ChunkSeq::new[u32](),
         calls: copy_seq(in t.ck.calls),
         call_vars: copy_seq(in t.ck.call_vars)
-    };
-    Option::Some((world, t.w.s.option))
+    })
 }
 
 // What the editor tools read of a module the Vesper checker accepts
@@ -1404,7 +1525,7 @@ fn lowered_world(
     verification_regions: bool,
     inout code: u64
 ) -> Option[L] {
-    lowered_world_from(inout t, verification_matches, verification_regions, 0, inout code)
+    lowered_world_from(inout t, verification_matches, verification_regions, 0, false, inout code)
 }
 
 // `lowered_world` whose first hidden `$for{k}` loop binding is `hidden_for`
@@ -1414,6 +1535,7 @@ fn lowered_world_from(
     verification_matches: bool,
     verification_regions: bool,
     hidden_for: u64,
+    native_regions: bool,
     inout code: u64
 ) -> Option[L] {
     if t.ck.struct_updates.len() != 0 {
@@ -1426,6 +1548,7 @@ fn lowered_world_from(
         verification_matches,
         verification_regions && lexical_regions_only(in t.w),
         hidden_for,
+        native_regions,
         inout code
     )
 }
@@ -1435,6 +1558,7 @@ fn lower_input_world(
     verification_matches: bool,
     verification_regions: bool,
     hidden_for: u64,
+    native_regions: bool,
     inout code: u64
 ) -> Option[L] {
     let first = word_at(in lowering.words, 0);
@@ -1454,6 +1578,7 @@ fn lower_input_world(
     let mut l = l_new(sink ctx, sink ast);
     l.verification_matches = verification_matches;
     l.verification_regions = verification_regions;
+    l.native_scalar_regions = native_regions;
     if hidden_for != 0 {
         l.hidden_for = hidden_for;
     }
@@ -1953,7 +2078,7 @@ fn post_checks_injected(in m: InjectedModule) -> CheckedFields {
 fn post_atomics(in lowering: LowerInput, in w: Collected, checked: u64) -> ChunkSeq[u64] {
     let base = stage2_heap_mark();
     let mut code = PRODUCED;
-    let mut l = match lower_input_world(in lowering, false, false, 0, inout code) {
+    let mut l = match lower_input_world(in lowering, false, false, 0, false, inout code) {
         Option::Some(l) => l,
         Option::None => return status(code),
     };

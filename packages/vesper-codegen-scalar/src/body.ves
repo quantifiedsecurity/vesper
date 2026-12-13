@@ -42,7 +42,9 @@ use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_FINISH_EMPTY, SEQ_LAST_MEMORY,
     SEQ_REPLACE_PRODUCT, SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
 };
-use @vesper/check-data::types::{TyKind, debug_type, default_type, display};
+use @vesper/check-data::types::{
+    TyKind, Vars, bind_type_parameters, debug_type, default_type, display, substitute, vars_new
+};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
 use @vesper/codegen-calls::instances::{contains_function};
@@ -743,6 +745,9 @@ pub const INST_RESUME: u64 = 148;
 // words' `imul` and `umulhi`, stored as the `(low, high)` pair result. Extra
 // words: the two arguments' read kinds.
 pub const INST_MUL_WIDE: u64 = 149;
+// An explicit return to the current nested graph's own continuation.
+// INST_EXIT still exits the enclosing function across a handler.
+pub const INST_EXIT_JOIN: u64 = 155;
 // `mul_wide`'s two word arguments, and its `(low, high)` result in bytes.
 const MUL_WIDE_ARGS: u64 = 2;
 const MUL_WIDE_RESULT_BYTES: u64 = 16;
@@ -964,6 +969,8 @@ pub const PNODE_BOX: u64 = 6;
 pub const PNODE_PINNED: u64 = 7;
 // Same payload as PNODE_BOX. The scrutinee's owner retains the allocation.
 pub const PNODE_BORROWED_BOX: u64 = 8;
+// A discarded fresh owning tuple, followed by its full drop tree.
+pub const PNODE_DROP: u64 = 9;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 const WUN_BNOT: u64 = 1;
@@ -2003,11 +2010,196 @@ impl Gen {
         lane == LANE_I64 || lane == LANE_F32 || lane == LANE_F64 || lane == LANE_I128
     }
 
+    // A nested graph runs in this same native frame. A copy aggregate is
+    // represented by a pointer to its frame storage, just like a handler
+    // result. Keep owning data, captured function values and borrows out
+    // of this path: they need an independent lifetime or a specialized tag.
+    fn body_inline_type(inout self, t: u32) -> bool {
+        if self.body_scalar_type(t) {
+            return true;
+        }
+        let ty = default_type(inout self.ctx.types, t);
+        self.body_lane(ty) == LANE_PRODUCT
+            && !self.body_is_slice(ty)
+            && !type_needs_drop(inout self.ctx, ty)
+            && !contains_function(inout self.ctx.types, in self.ctx.world, ty)
+    }
+
+    // The native-lib program includes direct callee graphs in declaration
+    // form. Derive an inline instance from checked argument and result
+    // types. Header bounds are sorted by name, not declaration order.
+    fn body_inline_instance(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        fi: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let f = self.program.function(fi);
+        let n = self.program.op(f.ha);
+        let mut at = inc(f.ha);
+        for k in 0..n {
+            at = add(add(at, 6), self.program.op(add(at, 2)));
+        }
+        let bounds = add(at, 2);
+        let count = self.program.op(bounds);
+        if count == 0 || !inline_function_param(in self.program, inout self.ctx, f) {
+            return self.body_inline_call(
+                in h,
+                i,
+                call,
+                fi,
+                inout builtin_calls,
+                inout ops,
+                inout extra
+            );
+        }
+        if n != self.program.op(inc(i.a))
+            || fi == self.fi
+            || self.nested_depth >= INLINE_CALL_DEPTH
+        {
+            return false;
+        }
+        let mut vars = vars_new();
+        let mut names = ChunkSeq::new[u32]();
+        for k in 0..count {
+            names.push(n32(self.program.op(add(inc(bounds), wrapping_mul(k, 2)))));
+        }
+        let ch = self.body_header(f);
+        if !bind_type_parameters(
+            inout self.ctx.types,
+            ch.result,
+            i.ty,
+            in names,
+            0,
+            count,
+            inout vars
+        ) {
+            return false;
+        }
+        for k in 0..n {
+            let arg = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            let v = self.body_value(in h, self.program.op(inc(arg)));
+            if v == NONE64 {
+                return false;
+            }
+            let actual = default_type(inout self.ctx.types, n32(u64_at(in h.vty, v)));
+            let param = n32(u64_at(in ch.pty, k));
+            // Closure modes can differ from the receiving function's
+            // mode. The checker already verified this coercion. Match
+            // the non-function arguments and the result first.
+            if self.ctx.types.kind(param) != TyKind::Fn
+                && !bind_type_parameters(
+                    inout self.ctx.types,
+                    param,
+                    actual,
+                    in names,
+                    0,
+                    count,
+                    inout vars
+                )
+            {
+                return false;
+            }
+        }
+        for name in names.as_slice() {
+            if vars.get(name) == NONE32 {
+                return false;
+            }
+        }
+        // Preserve the graph and its instruction numbers, which index
+        // call slots, aliases and closure targets. Restore each changed
+        // word on either success or refusal before planning another site.
+        let mut saved = ChunkSeq::new[u64]();
+        let mut types = ChunkSeq::new[u32]();
+        self.body_substitute_words(f.ha, f.hn, in vars, inout saved);
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            for j in 0..block.ic {
+                let pos = add(block.i0, j);
+                let mut inst = self.program.inst(pos);
+                types.push(inst.ty);
+                inst.ty = substitute(inout self.ctx.types, inst.ty, in vars);
+                let _ = self.program.insts.try_set(pos, inst);
+                self.body_substitute_words(inst.a, inst.n, in vars, inout saved);
+            }
+        }
+        let enclosing = self.instantiated_header;
+        self.instantiated_header = inc(f.ha);
+        let ok = self.body_inline_call(
+            in h,
+            i,
+            call,
+            fi,
+            inout builtin_calls,
+            inout ops,
+            inout extra
+        );
+        self.instantiated_header = enclosing;
+        for k in 0..saved.len() / 2 {
+            let off = wrapping_mul(k, 2);
+            let _ = self.program.ops.try_set(u64_at(in saved, off), u64_at(in saved, inc(off)));
+        }
+        let mut index: u64 = 0;
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            for j in 0..block.ic {
+                let pos = add(block.i0, j);
+                let mut inst = self.program.inst(pos);
+                inst.ty = u32_at(in types, index);
+                let _ = self.program.insts.try_set(pos, inst);
+                index = inc(index);
+            }
+        }
+        ok
+    }
+
+    fn body_substitute_words(
+        inout self,
+        start: u64,
+        count: u64,
+        in vars: Vars,
+        inout saved: ChunkSeq[u64]
+    ) {
+        for at in start..add(start, count) {
+            if self.program.tag(at) == Tag::Type {
+                let original = self.program.op(at);
+                let ty = substitute(inout self.ctx.types, n32(original), in vars);
+                if widen_u64(ty) != original {
+                    saved.push(at);
+                    saved.push(original);
+                    let _ = self.program.ops.try_set(at, widen_u64(ty));
+                }
+            }
+        }
+    }
+
+    // Inline scalar loans share the caller's variable and optional home.
+    // A field, an owning handle or a projected borrow needs different
+    // storage and cannot use that representation.
+    fn inline_scalar_loan(inout self, in h: Header, at: u64, ty: u32) -> bool {
+        let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+        if root == 0 || self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET))).n != 0 {
+            return false;
+        }
+        let local = self.body_local(in h, wrapping_sub(root, 1));
+        let node = self.ctx.types.node(ty);
+        if local == NONE64 || node.kind != TyKind::Named || node.n != 0 || !self.body_register(ty) {
+            return false;
+        }
+        let actual = self.body_local_type(in h, local);
+        let concrete = default_type(inout self.ctx.types, actual);
+        let source = self.ctx.types.node(concrete);
+        source.kind == TyKind::Named && source.n == 0 && source.name == node.name
+    }
+
     // The words of `INST_INLINE_CALL` after its header (#5717): the call's
     // slot, the arguments as `INST_INOUT_CALL` lends them, each parameter's
     // name, then the callee `fi`'s graph with its calls the request's from
-    // this call's base (`handle_base`). False (the walk's) for any other shape:
-    // each parameter is a scalar taken `in` or a slice lent `inout`.
+    // this call's base (`handle_base`). False for shapes outside the walk.
     fn body_inline_call(
         inout self,
         in h: Header,
@@ -2029,13 +2221,12 @@ impl Gen {
         // (#6716): its graph's function values are tags.
         let result_def = default_type(inout self.ctx.types, ch.result);
         let returns_function = self.ctx.types.node(result_def).kind == TyKind::Fn;
-        if !returns_function && !self.body_scalar_type(ch.result) {
+        if !returns_function && !self.body_inline_type(ch.result) {
             return false;
         }
         let mut has_function = returns_function;
         let worker = worker_loop_name(in self.ctx.names, f.name);
-        // Each parameter is a scalar taken `in`, a slice lent `inout` or a
-        // function value, and its argument is passed alike.
+        // The checked argument must have the same pass mode as the formal.
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
             let pass = self.program.op(at);
@@ -2046,8 +2237,11 @@ impl Gen {
             // and is passed by address (#7144).
             let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
                 && param_pass == pass
-                && (self.body_scalar_type(param_ty)
+                && (self.body_inline_type(param_ty)
                     || (worker && pass == PASS_IN && self.body_lane(param_ty) == LANE_PRODUCT));
+            let scalar_inout = pass == PASS_INOUT
+                && param_pass == PASS_INOUT
+                && self.inline_scalar_loan(in h, at, param_def);
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
@@ -2070,9 +2264,20 @@ impl Gen {
             if function_in {
                 has_function = true;
             }
-            if !scalar_in && !slice_inout && !slice_in && !function_in {
+            if !scalar_in && !scalar_inout && !slice_inout && !slice_in && !function_in {
                 return false;
             }
+        }
+        // A nested aggregate joins as a pointer, but the caller may
+        // reserve storage for it (including a register result buffer).
+        // Prefix the call index with a size only for this new shape.
+        if self.body_lane(ch.result) == LANE_PRODUCT {
+            let size = self.body_product_size(ch.result);
+            if size == 0 || size % WORD_BYTES != 0 {
+                return false;
+            }
+            extra.push(NONE64);
+            extra.push(size);
         }
         extra.push(call);
         builtin_calls.push(call | INLINE_CALL_SLOT);
@@ -2177,7 +2382,7 @@ impl Gen {
         let f = self.program.function(fi);
         let ch = self.body_header(f);
         let n = self.program.op(inc(i.a));
-        if !ch.plain || n > ch.params.len() || !self.body_scalar_type(ch.result) {
+        if !ch.plain || n > ch.params.len() || !self.body_inline_type(ch.result) {
             return false;
         }
         let captured = wrapping_sub(ch.params.len(), n);
@@ -2185,7 +2390,16 @@ impl Gen {
             // A capture may be a function value, its tag (#6716).
             let param_def = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
             let tag = k < captured && self.ctx.types.node(param_def).kind == TyKind::Fn;
-            if !tag && !self.body_scalar_type(n32(u64_at(in ch.pty, k))) {
+            let ty = n32(u64_at(in ch.pty, k));
+            if !tag
+                && !(
+                    if k < captured {
+                        self.body_scalar_type(ty)
+                    } else {
+                        self.body_inline_type(ty)
+                    }
+                )
+            {
                 return false;
             }
         }
@@ -2411,7 +2625,7 @@ impl Gen {
         // A handler's nested graph reads the names it captures from the
         // scope it is emitted in (#2657); `body` refuses them.
         h.captures = add(h.captures, nc);
-        if nb != 0 {
+        if nb != 0 && self.instantiated_header != inc(f.ha) {
             h.plain = false;
         }
         let nv = self.program.op(i);
@@ -3817,7 +4031,7 @@ impl Gen {
         o.push(node);
         o.push(copy);
         o.push(lane);
-        self.body_pattern(in h, sub, inner, binding, inout o)
+        self.body_pattern(in h, sub, inner, binding, false, inout o)
     }
 
     // The nodes of pattern `p` (place-ir words, prefix order) over a value
@@ -3830,18 +4044,27 @@ impl Gen {
         p: u64,
         t: u32,
         binding: u64,
+        owning_tuple: bool,
         inout o: ChunkSeq[u64]
     ) -> u64 {
         let bind = binding != NONE64;
         let pkind = self.program.op(p);
         if pkind == Pat::Wild {
+            if owning_tuple && type_needs_drop(inout self.ctx, t) {
+                return NONE64;
+            }
             o.push(PNODE_NONE);
             return add(p, PAT_WILD_WORDS);
         }
         if pkind == Pat::Bind {
             if bind {
-                let k = self.body_local(in h, self.program.op(add(p, PAT_BIND_NAME_OFFSET)));
-                if k == NONE64 {
+                let name = self.program.op(add(p, PAT_BIND_NAME_OFFSET));
+                let k = self.body_local(in h, name);
+                if k == NONE64
+                    || (owning_tuple
+                        && type_needs_drop(inout self.ctx, t)
+                        && self.body_drop_bit(name) == 0)
+                {
                     return NONE64;
                 }
                 let split = self.split_of(k);
@@ -3863,6 +4086,9 @@ impl Gen {
             return add(p, PAT_BIND_WORDS);
         }
         if pkind == Pat::Literal {
+            if owning_tuple && type_needs_drop(inout self.ctx, t) {
+                return NONE64;
+            }
             if bind {
                 o.push(PNODE_NONE);
                 return add(p, PAT_LIT_WORDS);
@@ -3935,7 +4161,7 @@ impl Gen {
             // A destructuring bind loads each field as `bind_ir` does (an
             // aggregate field is its address), so the fields' own shapes
             // matter only to a condition, which compares them.
-            let shaped = if bind {
+            let shaped = if bind || owning_tuple {
                 self.layouts.node(l).kind == L_PRODUCT
             } else {
                 self.body_plain_product(t)
@@ -3956,6 +4182,10 @@ impl Gen {
                 o.push(stride);
             }
             o.push(PNODE_FIELDS);
+        }
+        if owning_tuple && n != field_count {
+            self.layouts.reset(mark);
+            return NONE64;
         }
         o.push(n);
         for k in 0..n {
@@ -3978,7 +4208,7 @@ impl Gen {
             let lf = self.layouts.lfield(add(field_base, index));
             o.push(wrapping_u64(widen_i64(lf.offset)));
             o.push(self.body_lane(lf.ty));
-            q = self.body_pattern(in h, q, lf.ty, binding, inout o);
+            q = self.body_pattern(in h, q, lf.ty, binding, owning_tuple, inout o);
             if q == NONE64 {
                 break;
             }
@@ -5000,9 +5230,10 @@ impl Gen {
                 if zero_value || i.op == Op::Loop {
                     kind = INST_ICONST;
                     extra.push(0);
-                } else if i.op != Op::Const {
-                    return false;
                 } else {
+                    if i.op != Op::Const {
+                        return false;
+                    }
                     let lit = self.program.op(i.a);
                     let expr_ty = self.ctx.world.expr_type(i.s0, i.s1);
                     let is_wide_int = if lit == Lit::WideInt {
@@ -5110,7 +5341,19 @@ impl Gen {
             // register.
             let returned = self.enums.returns(self.fi);
             let kept = self.body_words(in h, v);
-            if returned != 0 && kept == 0 {
+            if self.nested_depth != 0 {
+                // The nonlocal case above has a different owner. A return
+                // to this graph works like its normal tail (TERM_RETURN),
+                // with one joined register or product pointer.
+                if returned != 0 || kept != 0 || self.body_fused_at(v) != NONE64 {
+                    return false;
+                }
+                if d == 0 && self.body_lane(vty) != self.body_lane(h.result) {
+                    return false;
+                }
+                kind = INST_EXIT_JOIN;
+                extra.push(d);
+            } else if returned != 0 && kept == 0 {
                 let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 if d != 0
                     || self.body_lane(vty) != LANE_PRODUCT
@@ -5429,7 +5672,21 @@ impl Gen {
                     );
                 }
             } else if pat == Pat::Wild {
-                extra.push(NO_LOCAL);
+                let vt = n32(u64_at(in h.vty, u64_at(in ops, 0)));
+                if self.body_matches_owned_tuple(
+                    self.program.function(self.fi),
+                    self.program.op(i.a),
+                    vt
+                ) {
+                    kind = INST_BIND_FIELDS;
+                    extra.push(0);
+                    extra.push(PNODE_DROP);
+                    if !self.body_drop_tree(vt, inout extra) {
+                        return false;
+                    }
+                } else {
+                    extra.push(NO_LOCAL);
+                }
             } else if pat == Pat::Literal {
                 // A match arm's literal over a scalar binds nothing, as in
                 // Rust `bind_ir` (#2830).
@@ -5473,7 +5730,11 @@ impl Gen {
                     return false;
                 }
                 let binding = self.program.op(i.a);
-                if self.body_pattern(in h, inc(i.a), vt, binding, inout extra) == NONE64 {
+                let owning_tuple = pat == Pat::Tuple
+                    && self.body_matches_owned_tuple(self.program.function(self.fi), binding, vt);
+                if self.body_pattern(in h, inc(i.a), vt, binding, owning_tuple, inout extra)
+                    == NONE64
+                {
                     return false;
                 }
             } else {
@@ -5657,7 +5918,7 @@ impl Gen {
         } else if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_INLINE_CALL;
             let callee = self.inline_callee(n32(self.program.op(i.a)));
-            if !self.body_inline_call(
+            if !self.body_inline_instance(
                 in h,
                 i,
                 call,
@@ -5678,7 +5939,7 @@ impl Gen {
                 return false;
             }
             reread_from = 1;
-            if kept != 0 || self.body_lane(i.ty) == LANE_PRODUCT {
+            if kept != 0 {
                 return false;
             }
             if !self.body_closure_call(in h, i, call, inout builtin_calls, inout ops, inout extra) {
@@ -5733,15 +5994,16 @@ impl Gen {
                 if !self.body_foreign(in h, i, call, inout builtin_calls, inout ops, inout extra) {
                     return false;
                 }
-            } else if self.ctx
-                .names
-                .has_prefix(n32(self.program.op(i.a)), in FOREIGN_EFFECT_PREFIX.as_bytes())
-            {
-                // A foreign operation the plan does not cover (no facts row)
-                // stays on the walk, even where its callee word names a
-                // trampoline target (#7069).
-                return false;
             } else {
+                if self.ctx
+                    .names
+                    .has_prefix(n32(self.program.op(i.a)), in FOREIGN_EFFECT_PREFIX.as_bytes())
+                {
+                    // A foreign operation the plan does not cover (no facts row)
+                    // stays on the walk, even where its callee word names a
+                    // trampoline target (#7069).
+                    return false;
+                }
                 let mut bops: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 if self.body_call_builtin(
                     in h,
@@ -5926,6 +6188,7 @@ impl Gen {
             && kind != INST_PROJECT_COPY
             && kind != INST_WORDS_CALL
             && kind != INST_SEQ
+            && kind != INST_EXIT_JOIN
             && kind != INST_EXIT_SRET
             && kind != INST_EXIT_WORDS
             && kind != INST_EXIT_MEMORY
@@ -5946,6 +6209,8 @@ impl Gen {
                 && kind != INST_READ_FIELD_COPY
                 && kind != INST_READ_FIELD_COPY_MOVED
                 && kind != INST_CALL
+                && kind != INST_INLINE_CALL
+                && kind != INST_CLOSURE_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_FAIL_CALL
                 && kind != INST_ATOMIC
@@ -5978,6 +6243,7 @@ impl Gen {
                 && kind != INST_INLINE_CALL
                 && kind != INST_PERFORM
                 && kind != INST_RESUME
+                && kind != INST_CLOSURE_CALL
                 && kind != INST_ATOMIC
                 && kind != INST_PINNED_ADDRESS
                 && kind != INST_FOREIGN
@@ -7902,6 +8168,7 @@ impl Gen {
             }
             let vdefault = default_type(inout self.ctx.types, vty);
             let vtext = self.is_text(vdefault);
+            let owning_tuple = self.body_matches_owned_tuple(f, self.program.op(ta), vty);
             let narms = self.program.op(inc(ta));
             let mut arms_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut p = add(ta, 2);
@@ -7909,40 +8176,7 @@ impl Gen {
                 let pkind = self.program.op(p);
                 let mut akind: u64 = 0;
                 let mut payload: u64 = 0;
-                if pkind == Pat::Wild {
-                    akind = MATCH_TRUE;
-                    p = add(p, PAT_WILD_WORDS);
-                } else if pkind == Pat::Bind {
-                    akind = MATCH_TRUE;
-                    p = add(p, PAT_BIND_WORDS);
-                } else if pkind == Pat::Tuple
-                    && self.program.op(add(p, PAT_TUPLE_COUNT_OFFSET)) == 0
-                    && self.body_unit(vty)
-                {
-                    akind = MATCH_TRUE;
-                    p = add(p, PAT_TUPLE_WORDS);
-                } else if (pkind == Pat::Tuple || pkind == Pat::Constructor)
-                    && (vlane == LANE_PRODUCT || (pkind == Pat::Constructor && vbox))
-                {
-                    // A struct or tuple pattern (#2654): its target, then
-                    // its nodes.
-                    let mut nodes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                    let after = self.body_pattern(in h, p, vty, NONE64, inout nodes);
-                    if after == NONE64 {
-                        return false;
-                    }
-                    let target = self.program.op(after);
-                    p = inc(after);
-                    let trow = self.program.block(add(f.b0, target));
-                    if self.program.op(self.body_params_at(trow.ha)) != 0 {
-                        return false;
-                    }
-                    arms_words.push(MATCH_FIELDS);
-                    arms_words.push(0);
-                    arms_words.push(target);
-                    arms_words.extend(in nodes.as_slice());
-                    continue;
-                } else if pkind == Pat::Literal {
+                if pkind == Pat::Literal {
                     let lkind = self.program.op(add(p, PAT_LIT_KIND_OFFSET));
                     let lo = self.program.op(add(p, PAT_LIT_LO_OFFSET));
                     let hi = self.program.op(add(p, PAT_LIT_HI_OFFSET));
@@ -7989,8 +8223,43 @@ impl Gen {
                         }
                     }
                     continue;
+                }
+                if pkind == Pat::Wild {
+                    akind = MATCH_TRUE;
+                    p = add(p, PAT_WILD_WORDS);
+                } else if pkind == Pat::Bind {
+                    akind = MATCH_TRUE;
+                    p = add(p, PAT_BIND_WORDS);
+                } else if pkind == Pat::Tuple
+                    && self.program.op(add(p, PAT_TUPLE_COUNT_OFFSET)) == 0
+                    && self.body_unit(vty)
+                {
+                    akind = MATCH_TRUE;
+                    p = add(p, PAT_TUPLE_WORDS);
                 } else {
-                    return false;
+                    if !((pkind == Pat::Tuple || pkind == Pat::Constructor)
+                        && (vlane == LANE_PRODUCT || (pkind == Pat::Constructor && vbox)))
+                    {
+                        return false;
+                    }
+                    // A struct or tuple pattern (#2654): its target, then
+                    // its nodes.
+                    let mut nodes: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    let after = self.body_pattern(in h, p, vty, NONE64, owning_tuple, inout nodes);
+                    if after == NONE64 {
+                        return false;
+                    }
+                    let target = self.program.op(after);
+                    p = inc(after);
+                    let trow = self.program.block(add(f.b0, target));
+                    if self.program.op(self.body_params_at(trow.ha)) != 0 {
+                        return false;
+                    }
+                    arms_words.push(MATCH_FIELDS);
+                    arms_words.push(0);
+                    arms_words.push(target);
+                    arms_words.extend(in nodes.as_slice());
+                    continue;
                 }
                 let target = self.program.op(p);
                 p = inc(p);
@@ -8460,6 +8729,151 @@ impl Gen {
             }
         }
         false
+    }
+
+    // A tuple temporary may be consumed by its selected arm only when the
+    // match and the initial binds of its uniquely reached arms are all its
+    // uses. This excludes shared scrutinees, guarded retries and aliases.
+    fn body_fresh_tuple_match(in self, f: FnRow, value: u64) -> bool {
+        let mut owner = NONE64;
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            if block.term == Term::Match && self.program.op(block.ta) == value {
+                if owner != NONE64 || block.ic == 0 {
+                    return false;
+                }
+                let last = self.program.inst(wrapping_sub(add(block.i0, block.ic), 1));
+                if last.op != Op::Tuple || widen_u64(last.dest) != value {
+                    return false;
+                }
+                owner = bi;
+            }
+        }
+        if owner == NONE64 {
+            return false;
+        }
+        let block = self.program.block(add(f.b0, owner));
+        let arms = self.program.op(inc(block.ta));
+        let mut targets = ChunkSeq::new[u64]();
+        let mut p = add(block.ta, 2);
+        for k in 0..arms {
+            let shape = self.program.op(p);
+            if shape != Pat::Tuple && !(shape == Pat::Wild && inc(k) == arms) {
+                return false;
+            }
+            p = self.body_pattern_end(p, NONE64, 0);
+            if p == NONE64 {
+                return false;
+            }
+            let target = self.program.op(p);
+            if target == 0 || target >= f.bc || target == owner || word_in(in targets, target) {
+                return false;
+            }
+            let arm = self.program.block(add(f.b0, target));
+            if arm.ic == 0 {
+                return false;
+            }
+            let bind = self.program.inst(arm.i0);
+            if bind.op != Op::Bind
+                || self.program.op(bind.a) != value
+                || self.program.op(inc(bind.a)) != shape
+            {
+                return false;
+            }
+            targets.push(target);
+            p = inc(p);
+        }
+        if targets.len() == 0 {
+            return false;
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for j in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, j));
+                if widen_u64(inst.dest) == value && !(bi == owner && inc(j) == row.ic) {
+                    return false;
+                }
+                let first_bind = j == 0 && word_in(in targets, bi);
+                for k in 0..inst.n {
+                    let at = add(inst.a, k);
+                    if self.program.tag(at) == Tag::Value
+                        && self.program.op(at) == value
+                        && !(first_bind && k == 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                let tag = self.program.tag(at);
+                let operand = self.program.op(at);
+                if (tag == Tag::Value && operand == value && !(bi == owner && k == 0))
+                    || (tag == Tag::Block && bi != owner && word_in(in targets, operand))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn body_matches_owned_tuple(inout self, f: FnRow, value: u64, ty: u32) -> bool {
+        if self.ctx.types.node(ty).kind != TyKind::Tuple
+            || !type_needs_drop(inout self.ctx, ty)
+            || contains_box(inout self.ctx, ty)
+            || !self.body_fresh_tuple_match(f, value)
+        {
+            return false;
+        }
+        let mark = self.layouts.mark();
+        let layout = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            ty
+        );
+        let supported = layout != NONE32 && self.body_tuple_drop_supported(ty, layout);
+        self.layouts.reset(mark);
+        supported
+    }
+
+    // The existing drop tree releases ordinary buffers and strings. Pinned
+    // ranges and owning sequence elements can require additional cleanup.
+    fn body_tuple_drop_supported(inout self, ty: u32, layout: u32) -> bool {
+        if self.body_is_pinned(ty) {
+            return false;
+        }
+        if self.body_seq_type(ty) {
+            return !self.body_seq_owns_elements(ty);
+        }
+        if self.body_string_type(ty) {
+            return true;
+        }
+        let node = self.layouts.node(layout);
+        if node.kind == L_PRODUCT {
+            for i in 0..widen_u64(node.n) {
+                let field = self.layouts.lfield(add(widen_u64(node.a), i));
+                if !self.body_tuple_drop_supported(field.ty, field.layout) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if node.kind == L_ENUM {
+            for i in 0..widen_u64(node.n) {
+                let v = self.layouts.lvariant(add(widen_u64(node.a), i));
+                for j in 0..widen_u64(v.fc) {
+                    let field = self.layouts.lfield(add(widen_u64(v.fa), j));
+                    if !self.body_tuple_drop_supported(field.ty, field.layout) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        ! type_needs_drop(inout self.ctx, ty)
     }
 
     fn body_unique_definition(in self, f: FnRow, value: u64) -> bool {
@@ -10604,4 +11018,68 @@ pub fn inline_site_in(in program: Program, in rows: ChunkSeq[u64], x: u64) -> u6
         return NONE64;
     }
     inline_callee_in(in rows, n32(program.op(i.a)))
+}
+
+test {
+    fn positive_value(in x: u64) -> bool {
+        x != 0
+    }
+
+    fn update_scalar(inout n: u64, predicate: fn(in u64) -> bool, delta: u64) -> bool {
+        n = wrapping_add(n, delta);
+        if predicate(in n) {
+            return true;
+        }
+        n = 99;
+        false
+    }
+
+    fn relay_scalar(inout n: u64, predicate: fn(in u64) -> bool) -> bool {
+        update_scalar(inout n, predicate, 1)
+    }
+
+    fn observe_scalar_return() -> u64 {
+        let mut n: u64 = 4;
+        if update_scalar(inout n, positive_value, 5) {
+            return n;
+        }
+        0
+    }
+
+    fn test_inline_return_resumes_caller() -> bool {
+        observe_scalar_return() == 9
+    }
+
+    fn test_inline_scalar_loan_survives_both_continuations() -> bool {
+        let mut n: u64 = 4;
+        if !relay_scalar(inout n, positive_value) || n != 5 {
+            return false;
+        }
+        n = 0;
+        !update_scalar(inout n, positive_value, 0) && n == 99
+    }
+
+    fn optional_buffer(present: bool) -> Option[ChunkSeq[u64]] {
+        if present {
+            let mut values = ChunkSeq::with_capacity[u64](2);
+            values.push(1);
+            Option::Some(values)
+        } else {
+            Option::None
+        }
+    }
+
+    fn owning_tuple_arm(left: bool, right: bool) -> u64 {
+        match (optional_buffer(left), optional_buffer(right)) {
+            (Option::Some(a), Option::Some(b)) => wrapping_add(a.len(), b.len()),
+            _ => 0,
+        }
+    }
+
+    fn test_owning_tuple_match_consumes_selected_arm_or_drops_fallback() -> bool {
+        owning_tuple_arm(true, true) == 2
+            && owning_tuple_arm(true, false) == 0
+            && owning_tuple_arm(false, true) == 0
+            && owning_tuple_arm(false, false) == 0
+    }
 }

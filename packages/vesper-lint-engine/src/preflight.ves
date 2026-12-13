@@ -4,18 +4,21 @@
 // declined by the engine, so the refusal texts are not needed here (the
 // full port with texts is @vesper/lsp-features `lint_preflight`).
 use @vesper/front::{Tokens};
-use @vesper/front::lex::{lex_raw, token_end};
+use @vesper/front::lex::{lex_raw, max_source_bytes, token_end};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
     k_whitespace, k_comment, k_block_comment, k_upper, k_lower, k_if, k_l_paren, k_r_paren,
     k_l_brace, k_r_brace, k_l_bracket, k_r_bracket, k_semi, k_dot, k_question, k_arrow, k_eq,
     k_plus_eq, k_minus_eq, k_star_eq, k_slash_eq, k_percent_eq, k_plus, k_minus, k_star, k_slash,
     k_percent, k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_amp, k_caret,
-    k_shl, k_shr
+    k_shl, k_shr, k_comma, k_else, k_fn
 };
 
 // The lint budgets of `preflight`, as src/tooling/lint.rs names them.
-const MAX_BYTES: u64 = 262144;
+pub const MAX_SOURCE_BYTES: u64 = 262144;
+pub const SOURCE_LIMIT: Str = "lint source byte limit (256 KiB)";
+pub const CANDIDATE_LIMIT: Str = "autofix candidate byte limit (256 KiB)";
+pub const TYPE_NESTING_LIMIT: Str = "type complexity limit (32)";
 const MAX_TOKENS: u64 = 8192;
 const MAX_RECURSIVE_TOKENS: u64 = 256;
 const MAX_IDENTIFIER_BYTES: u64 = 128;
@@ -33,6 +36,7 @@ pub const VERDICT_IDENTIFIER: u64 = 5;
 pub const VERDICT_CONDITIONALS: u64 = 6;
 pub const VERDICT_NESTING: u64 = 7;
 pub const VERDICT_TOKEN_RUN: u64 = 8;
+pub const VERDICT_TYPE_DEPTH: u64 = 9;
 
 fn trivia(k: u8) -> bool {
     k == k_whitespace() || k == k_comment() || k == k_block_comment()
@@ -71,9 +75,24 @@ fn recursive(k: u8) -> bool {
         || k == k_shr()
 }
 
-// The first budget the token table breaks (a `VERDICT_` code), or `VERDICT_ADMITTED`.
-fn budgets(in t: Tokens) -> u64 {
+// An enclosing expression stays live while a nested block is parsed. A
+// semicolon in that block cannot discharge work in the parent expression.
+copy struct BlockBudget {
+    tokens: u64,
+    recursive_tokens: u64,
+    branches: u64,
+    run: u64,
+    close: u8,
+}
+
+// The standalone seed counts the complete file. Package modules share the
+// source byte limit but charge each block for its immediate children, so
+// unrelated functions and completed statements don't exhaust stack budgets.
+fn budgets(in t: Tokens, scoped: bool) -> u64 {
     let mut depth = 0;
+    let mut frames = ChunkSeq::new[BlockBudget]();
+    let mut tokens = 0;
+    let mut previous: u8 = 0;
     let mut run = 0;
     let mut branches = 0;
     let mut recursive_tokens = 0;
@@ -82,6 +101,28 @@ fn budgets(in t: Tokens) -> u64 {
         let k = t.kind.try_get(i).unwrap_or(0);
         if trivia(k) {
             continue;
+        }
+        // The predicate is complete before either arm. The parser and
+        // lowerer handle the else-if spine iteratively, bounded by the
+        // frontend expression depth limit. Keep the outer block's cost.
+        if scoped
+            && previous == k_r_brace()
+            && frames.len() != 0
+            && (k == k_else() || k == k_if() || k == k_fn())
+        {
+            if let Option::Some(parent) = frames.try_get(wrapping_sub(frames.len(), 1)) {
+                recursive_tokens = parent.recursive_tokens;
+                if k == k_if() || k == k_fn() {
+                    branches = parent.branches;
+                }
+                if k == k_fn() {
+                    tokens = 0;
+                }
+            }
+        }
+        tokens = wrapping_add(tokens, 1);
+        if scoped && tokens > MAX_TOKENS {
+            return VERDICT_TOKENS;
         }
         run = wrapping_add(run, 1);
         if recursive(k) {
@@ -96,7 +137,7 @@ fn budgets(in t: Tokens) -> u64 {
                 return VERDICT_IDENTIFIER;
             }
         }
-        if k == k_if() {
+        if k == k_if() && (!scoped || previous != k_else()) {
             branches = wrapping_add(branches, 1);
             if branches > MAX_CONDITIONALS {
                 return VERDICT_CONDITIONALS;
@@ -105,11 +146,52 @@ fn budgets(in t: Tokens) -> u64 {
         if k == k_l_paren() || k == k_l_bracket() || k == k_l_brace() {
             depth = wrapping_add(depth, 1);
             if depth > MAX_NESTING {
+                if k == k_l_bracket() && previous == k_upper() {
+                    return VERDICT_TYPE_DEPTH;
+                }
                 return VERDICT_NESTING;
             }
         } else if (k == k_r_paren() || k == k_r_bracket() || k == k_r_brace()) && depth > 0 {
             depth = wrapping_sub(depth, 1);
         }
+        if scoped {
+            if k == k_l_brace() || k == k_l_paren() || k == k_l_bracket() {
+                let close = if k == k_l_brace() {
+                    k_r_brace()
+                } else if k == k_l_paren() {
+                    k_r_paren()
+                } else {
+                    k_r_bracket()
+                };
+                frames.push(BlockBudget { tokens, recursive_tokens, branches, run, close });
+                tokens = 0;
+                run = 0;
+            } else if k == k_r_brace() || k == k_r_paren() || k == k_r_bracket() {
+                let parent = match frames.pop() {
+                    Option::Some(frame) => frame,
+                    Option::None => return VERDICT_NESTING,
+                };
+                if k != parent.close {
+                    return VERDICT_NESTING;
+                }
+                tokens = parent.tokens;
+                recursive_tokens = parent.recursive_tokens;
+                branches = parent.branches;
+                run = parent.run;
+            }
+            if depth == 0 && (k == k_r_brace() || k == k_semi()) {
+                tokens = 0;
+                recursive_tokens = 0;
+                branches = 0;
+            } else if (k == k_semi() || k == k_comma()) && frames.len() > 0 {
+                if let Option::Some(parent) = frames.try_get(wrapping_sub(frames.len(), 1)) {
+                    recursive_tokens = parent.recursive_tokens;
+                    branches = parent.branches;
+                    run = 0;
+                }
+            }
+        }
+        previous = k;
         if k == k_semi() || k == k_l_brace() || k == k_r_brace() {
             run = 0;
         }
@@ -122,8 +204,13 @@ fn budgets(in t: Tokens) -> u64 {
 
 // What `preflight` makes of the source: `VERDICT_ADMITTED`, or the first
 // limit it breaks.
-pub fn preflight_verdict(in bytes: Slice[u8]) -> u64 {
-    if widen_u64(bytes.len()) > MAX_BYTES {
+fn verdict(in bytes: Slice[u8], scoped: bool) -> u64 {
+    let bound = if scoped {
+        max_source_bytes()
+    } else {
+        MAX_SOURCE_BYTES
+    };
+    if widen_u64(bytes.len()) > bound {
         return VERDICT_BYTES;
     }
     let mut d = diags_new();
@@ -131,13 +218,66 @@ pub fn preflight_verdict(in bytes: Slice[u8]) -> u64 {
     if d.code.len() > 0 {
         return VERDICT_LEXICAL;
     }
-    if t.kind.len() > MAX_TOKENS {
+    if !scoped && t.kind.len() > MAX_TOKENS {
         return VERDICT_TOKENS;
     }
-    budgets(in t)
+    budgets(in t, scoped)
+}
+
+pub fn preflight_verdict(in bytes: Slice[u8]) -> u64 {
+    verdict(in bytes, false)
+}
+
+pub fn package_verdict(in bytes: Slice[u8]) -> u64 {
+    verdict(in bytes, true)
 }
 
 // Whether `preflight` admits the source.
 pub fn preflight_admits(in bytes: Slice[u8]) -> bool {
-    preflight_verdict(in bytes) == VERDICT_ADMITTED
+    bytes.len() <= MAX_SOURCE_BYTES && package_verdict(in bytes) == VERDICT_ADMITTED
+}
+
+test {
+    fn test_sibling_conditions_do_not_consume_recursive_stack() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in "fn choose(x: bool) -> bool { ".as_bytes());
+        for _ in 0..70 {
+            source.extend(in "if x { true } else ".as_bytes());
+        }
+        source.extend(in "{ false } }".as_bytes());
+        preflight_verdict(in source.as_slice()) == VERDICT_CONDITIONALS
+            && preflight_admits(in source.as_slice())
+    }
+
+    fn test_package_preflight_independent_declarations_and_statements() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        for _ in 0..400 {
+            source
+                .extend(in "fn f(x: bool) -> bool { if !x { false } else { true } }\n".as_bytes());
+        }
+        source.extend(in "fn g() {".as_bytes());
+        for _ in 0..300 {
+            source.extend(in "let y = f(true);".as_bytes());
+        }
+        source.extend(in "}".as_bytes());
+        preflight_verdict(in source.as_slice()) == VERDICT_TOKENS
+            && preflight_admits(in source.as_slice())
+    }
+
+    fn test_package_preflight_preserves_parent_and_size_limits() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in "fn f() {".as_bytes());
+        for _ in 0..300 {
+            source.extend(in "{ let x = 0; x } + ".as_bytes());
+        }
+        source.extend(in "1 }".as_bytes());
+        let mut block = ChunkSeq::new[u8]();
+        block.extend(in "fn g() {".as_bytes());
+        for _ in 0..5000 {
+            block.extend(in "0;".as_bytes());
+        }
+        block.extend(in "}".as_bytes());
+        package_verdict(in source.as_slice()) == VERDICT_RECURSIVE
+            && package_verdict(in block.as_slice()) == VERDICT_TOKENS
+    }
 }

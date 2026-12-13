@@ -1,0 +1,177 @@
+// The compile-command I/O boundary. Stage 2 substitutes the module of
+// the same name alongside host.ves, keeping the public hybrid row intact.
+use self::host::{HostSession, host_session_new, dh_help, dh_open, dh_print, dh_step, dh_text};
+use self::check::{first_check, next_check, report_is_text, report_json, report_text_colored};
+use super::{
+    Opened, delegate, is_failure, panic_code, panicked, read_args, stderr_stream, stdout_stream,
+    step_world_decls, value
+};
+use @vesper/driver::{
+    parse, parsed_ok, parsed_help, parsed_script_help, command_code, cmd_none, cmd_build,
+    slot_target, record
+};
+use @vesper/driver::triple::{is_freestanding};
+use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
+use @vesper/check-collect::{decls_bytes};
+
+pub fn print(stream: u32, in text: Slice[u8]) eff [Ffi[HybridDriver]] {
+    dh_print(stream, in text);
+}
+
+// `vesper: <message>` on stderr; exit code 1.
+pub fn error(in message: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+    let line = fmt{
+        new;
+        write_str(in "vesper: "),
+        write_bytes(in message),
+        write_str(in "\n")
+    };
+    print(stderr_stream(), in line.as_slice());
+    1
+}
+
+pub fn step(inout s: HostSession, which: u32) -> i64 eff [Ffi[HybridDriver]] {
+    dh_step(inout s, which, in "".as_bytes())
+}
+
+pub fn step_with(inout s: HostSession, which: u32, in a: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+    dh_step(inout s, which, in a)
+}
+
+// A pass's failure as the exit code: the message for `fail_code()`, the
+// panic for `panic_code()`.
+pub fn pass_failed(in s: HostSession, r: i64) -> i64 eff [Ffi[HybridDriver]] {
+    if r == panic_code() {
+        return panicked();
+    }
+    let m = dh_text(in s);
+    error(in m.as_slice())
+}
+
+// `<n> <what>` as an error.
+pub fn count_error(n: i64, in what: Str) -> i64 eff [Ffi[HybridDriver]] {
+    let m = fmt{
+        new;
+        write_u64(wrapping_u64(n)),
+        write_str(in " "),
+        write_str(in what)
+    };
+    error(in m.as_slice())
+}
+
+// `WorldDecls`: for a standalone source the driver parsed itself (`held`),
+// the Vesper collector's declarations of its checked world
+// (@vesper/check-collect, which declines a module the checker elaborates
+// first); else the session's encoding. The AST optimizer keeps the
+// declarations, so its re-check changes none.
+pub fn world_decls(
+    inout s: HostSession,
+    in source: Slice[u8],
+    held: bool
+) -> i64 eff [Ffi[HybridDriver]] {
+    if held {
+        match String::from_utf8(in source) {
+            Option::Some(t) => match decls_bytes(in t.as_str()) {
+                Option::Some(d) => return step_with(inout s, step_world_decls(), in d.as_slice()),
+                Option::None => (),
+            },
+            Option::None => (),
+        }
+    }
+    step(inout s, step_world_decls())
+}
+
+// Run a pass that ends the command: its exit code.
+pub fn pass(inout s: HostSession, which: u32) -> i64 eff [Ffi[HybridDriver]] {
+    let r = step(inout s, which);
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    0
+}
+
+pub fn pass_with(inout s: HostSession, which: u32, in a: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+    let r = step_with(inout s, which, in a);
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    0
+}
+
+// `main` for the compile commands up to the session: the arguments read
+// and parsed, and the host session opened over the options record.
+pub fn open_compile() -> Opened eff [Ffi[StdEnv], Ffi[HybridDriver]] {
+    let args = match read_args() {
+        Option::Some(a) => a,
+        Option::None => return Opened::OpenedDone(delegate()),
+    };
+    if args.ends.len() == 0 {
+        return Opened::OpenedCommand(args);
+    }
+    let first = match args.ends.try_get(0) {
+        Option::Some(e) => e,
+        Option::None => 0,
+    };
+    // Every other command goes to the caller's command layers.
+    if command_code(in args.bytes[0..first]) == cmd_none() {
+        return Opened::OpenedCommand(args);
+    }
+    let p = parse(in args);
+    // The host prints the whole help, which ends with the script help.
+    if p.status == parsed_help() || p.status == parsed_script_help() {
+        dh_help();
+        return Opened::OpenedDone(0);
+    }
+    if p.status != parsed_ok() {
+        return Opened::OpenedDone(error(in p.message.as_slice()));
+    }
+    let o = p.options;
+    // #592: the Rust CLI builds a freestanding image whole
+    // (`native::freestanding::command`), so the driver hands it back.
+    let target = value(in o, slot_target());
+    if o.command == cmd_build() && is_freestanding(in target.as_slice()) {
+        return Opened::OpenedDone(delegate());
+    }
+    let rec = record(in o);
+    let mut s = host_session_new();
+    if !dh_open(inout s, in rec.as_slice()) {
+        return Opened::OpenedDone(panicked());
+    }
+    Opened::OpenedSession(s, o)
+}
+
+// Emit diagnostics encoded in `s`'s text buffer by
+// `CheckReport` (tag 0 = single-file JSON, tag 1 = package JSON,
+// tag 2 = stderr text chunks).
+pub fn emit_diagnostics(in s: HostSession) eff [Ffi[HybridDriver]] {
+    let raw = dh_text(in s);
+    emit_report(in raw.as_slice());
+}
+
+pub fn emit_report(in slice: Slice[u8]) eff [Ffi[HybridDriver]] {
+    emit_report_colored(in slice, Option::None);
+}
+
+pub fn emit_report_colored(in slice: Slice[u8], dawn: Option[bool]) eff [Ffi[HybridDriver]] {
+    if slice.len() == 0 {
+        return ();
+    }
+    if report_is_text(in slice) {
+        let chunks = report_text_colored(in slice, dawn);
+        print(stderr_stream(), in chunks.as_slice());
+    } else {
+        let json = report_json(in slice);
+        print(stdout_stream(), in json.as_slice());
+    }
+}
+
+pub fn check(inout s: HostSession) -> i64 eff [Ffi[HybridDriver]] {
+    let mut which = first_check();
+    loop {
+        let result = step(inout s, which);
+        match next_check(which, result) {
+            Option::Some(next) => which = next,
+            Option::None => return result,
+        }
+    }
+}

@@ -29,8 +29,8 @@ use @vesper/check-core-typing::relations::{
 };
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{
-    OUT_STORAGE, Names, STRUCT_BASE, function_region_name, names_new, region_identity,
-    region_identity_lookup
+    OUT_STORAGE, Names, SEQUENCE_IS_EMPTY, STRUCT_BASE, function_region_name, names_new,
+    region_identity, region_identity_lookup
 };
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
@@ -919,6 +919,9 @@ fn seq_method_result(inout tc: Tc, bt: u32, mname: u32) -> u32 {
         || is_op(in tc, mname, in "try_copy_within")
         || is_op(in tc, mname, in "try_extend_from_within")
         || is_op(in tc, mname, in "try_make_ascii_lowercase")
+        // The native plain-method path keeps this as a call. Give an
+    // unconstrained binding the same type as the binary comparison.
+    || is_op(in tc, mname, in "eq")
         || is_op(in tc, mname, in "eq_ignore_ascii_case")
         || total_wide_write
     {
@@ -2671,10 +2674,12 @@ fn sequence_place(in a: Ast, id: u64, indexed: bool, inout fields: ChunkSeq[u32]
             // The implicit view covers the full sequence, including any
             // explicit element or sub-slice of the same place.
             current = expr.a;
-        } else if expr.kind == X_NAME {
-            return n32(expr.a);
         } else {
-            return NONE32;
+            return if expr.kind == X_NAME {
+                n32(expr.a)
+            } else {
+                NONE32
+            };
         }
     }
 }
@@ -6117,19 +6122,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
                 let literal_handler = is_int_lit_expr(in tc, in a, eid);
                 let effect = a.effect_decl(a.effect_index(h.eff_name));
-                if tc.tr.capability_sources.len() != 0 && tc.region_fault.is_none() {
-                    let cap = region_identity_lookup(in tc.names, e.s0);
-                    if cap != NONE32
-                        && type_contains_capability(in tc.types, rt, wrapping_add(cap, 1))
-                    {
-                        note_region_form(
-                            inout tc,
-                            RegionProblem::EffectEscapesHandler,
-                            h.eff_name,
-                            e
-                        );
-                    }
-                }
+                // An already bound continuation carries the original output
+                // type. Infer a new output only for non-resuming handlers.
+                let mut infer_output = !tc.rust_literals && unresolved(in tc.types, rt);
+                let mut joined = rt;
                 for oi in 0..h.op_count {
                     match a.cls.try_get(wrapping_add(h.return_clause, wrapping_add(oi, 1))) {
                         Option::Some(oc) => {
@@ -6150,6 +6146,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     break;
                                 }
                             }
+                            if infer_output {
+                                if oc.pattern_count == 0 || oc.pattern_count != params.len() {
+                                    infer_output = false;
+                                } else {
+                                    let last = wrapping_sub(oc.pattern_count, 1);
+                                    let id = u64_at(in a.xs, wrapping_add(oc.pattern_start, last));
+                                    infer_output = a.pt(id).kind == Pat::Wild;
+                                }
+                            }
                             for pi in 0..oc.pattern_count {
                                 let pty = params.try_get(pi).unwrap_or(tc.infer_ty);
                                 bind_irrefutable_pat(
@@ -6167,10 +6172,41 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             } else {
                                 rt
                             };
-                            let _ot = check_owned_expr(inout tc, in a, oc.body, clause_expected);
+                            let ot = check_owned_expr(inout tc, in a, oc.body, clause_expected);
                             pop_scope(inout tc);
+                            if infer_output {
+                                joined = join_named_arms(inout tc, joined, ot);
+                            }
                         },
-                        Option::None => {},
+                        Option::None => {
+                            infer_output = false;
+                        },
+                    }
+                }
+                // A handler may construct complementary variants in its
+                // return and operation clauses. Propagate the join before
+                // checking the final type for escaping capabilities.
+                if infer_output && joined != rt && !unresolved(in tc.types, joined) {
+                    rt = joined;
+                    for index in 0..wrapping_add(h.op_count, 1) {
+                        if let Option::Some(clause) = a.cls
+                            .try_get(wrapping_add(h.return_clause, index))
+                        {
+                            constrain_literals(inout tc, in a, clause.body, rt);
+                        }
+                    }
+                }
+                if tc.tr.capability_sources.len() != 0 && tc.region_fault.is_none() {
+                    let cap = region_identity_lookup(in tc.names, e.s0);
+                    if cap != NONE32
+                        && type_contains_capability(in tc.types, rt, wrapping_add(cap, 1))
+                    {
+                        note_region_form(
+                            inout tc,
+                            RegionProblem::EffectEscapesHandler,
+                            h.eff_name,
+                            e
+                        );
                     }
                 }
                 rt
@@ -6662,7 +6698,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 seq_result
                             } else if is_op(in tc, mname, in "len") {
                                 tc.u64_ty
-                            } else if is_op(in tc, mname, in "is_empty")
+                            } else if is_op(in tc, mname, in SEQUENCE_IS_EMPTY)
                                 || is_op(in tc, mname, in "try_set")
                                 || is_op(in tc, mname, in "set")
                                 || is_op(in tc, mname, in "try_fill")
@@ -6912,9 +6948,7 @@ pub fn sort_spans(inout spans: ChunkSeq[SpanRow]) {
         sort_spans_slice(inout spans.as_slice_mut());
     } with {
         return _v => {},
-        raise(e, _k) => match e {
-            _ => {},
-        },
+        raise(_e, _k) => {},
     };
 }
 
@@ -6978,9 +7012,7 @@ fn sort_calls(inout calls: ChunkSeq[CallRow]) {
         sort_calls_slice(inout calls.as_slice_mut());
     } with {
         return _v => {},
-        raise(e, _k) => match e {
-            _ => {},
-        },
+        raise(_e, _k) => {},
     };
 }
 
@@ -8347,4 +8379,57 @@ fn trait_call(
         method: method
     });
     Option::Some(check_fn_call(inout tc, in a, f, recv, e, ce, expected))
+}
+
+test {
+    fn same_bytes_bound(in left: Slice[u8], in right: Slice[u8]) -> bool {
+        let equal = left.eq(in right);
+        equal
+    }
+
+    fn test_bound_sequence_equality_keeps_boolean_result() -> bool {
+        let a = "one";
+        let b = "two";
+        same_bytes_bound(in a.as_bytes(), in a.as_bytes())
+            && !same_bytes_bound(in a.as_bytes(), in b.as_bytes())
+    }
+
+    fn test_handler_result_joins_return_and_operation_payloads() -> bool {
+        let mut total = 0u64;
+        for n in 0..2 {
+            let saved = handle Fail[u32] in {
+                if n == 0 {
+                    Fail::raise(7u32);
+                }
+                8u64
+            } with {
+                return v => Result::Ok(v),
+                raise(e, _) => Result::Err(e),
+            };
+            let value = match saved {
+                Result::Ok(v) => v,
+                Result::Err(e) => widen_u64(e),
+            };
+            total = wrapping_add(total, value);
+        }
+        total == 15
+    }
+
+    fn test_loop_exit_joins_complementary_variant_payloads() -> bool {
+        let mut total = 0u64;
+        for n in 0..2 {
+            let saved = loop {
+                if n == 0 {
+                    break Result::Err(7u32);
+                }
+                break Result::Ok(8u64);
+            };
+            let value = match saved {
+                Result::Ok(v) => v,
+                Result::Err(e) => widen_u64(e),
+            };
+            total = wrapping_add(total, value);
+        }
+        total == 15
+    }
 }

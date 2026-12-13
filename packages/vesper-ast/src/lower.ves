@@ -63,7 +63,7 @@ use @vesper/front::lex::{
 use @vesper/front::diag::{diags_new, diag_push_limit, oversize_diag};
 use @vesper/front::util::{character_scalar, byte_string_byte, integer_suffix_start};
 use @vesper/front::parse::{
-    BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, bracket_member_at, bracket_type_at,
+    BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, MUST_INSPECT, bracket_member_at, bracket_type_at,
     dyn_trait_start, value_type_arg, hard_depth, head_word, parse_surface_tokens,
     parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at, integer_word,
     integer_wide, operand_end, mode_axis_bit_at
@@ -1420,6 +1420,10 @@ fn attr_paren_args(inout l: L) {
     }
 }
 
+fn at_inspect(in l: L, offset: u64) -> bool {
+    nth(in l, offset) == k_at() && at_text(in l, inc(offset), in MUST_INSPECT)
+}
+
 fn at_lint_attr(in l: L, offset: u64) -> bool {
     let name = inc(offset);
     nth(in l, offset) == k_at()
@@ -1525,6 +1529,7 @@ fn pub_item_follows(in l: L) -> bool {
         || is_type_decl_kind(nth(in l, 1))
         || (is_mode_kind(nth(in l, 1)) && is_type_decl_kind(nth(in l, 2)))
         || at_lint_attr(in l, 1)
+        || at_inspect(in l, 1)
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
                 || at_word(in l, 2, w_test())
@@ -1725,12 +1730,19 @@ fn declaration(inout l: L) -> u32 {
     }
     let mut fip = false;
     let mut has_test_attr = false;
+    let mut inspect = false;
     let mut derive_requests = ChunkSeq::new[u32]();
     let mut seen: u8 = 0;
     let mut public = false;
     loop {
         if fip_attr(inout l) {
             fip = true;
+            continue;
+        }
+        if at_inspect(in l, 0) {
+            inspect = true;
+            bump(inout l);
+            bump(inout l);
             continue;
         }
         if lint_attr(inout l) {
@@ -1962,7 +1974,7 @@ fn declaration(inout l: L) -> u32 {
         item_node(inout l, 3, e.raw())
     } else if k == k_fn() {
         let f = function(inout l, false, fip);
-        if public || fip || has_test_attr {
+        if public || fip || has_test_attr || inspect {
             set_fn_start(inout l, f, start);
         }
         item_node(inout l, 2, f)
@@ -2495,28 +2507,38 @@ fn region_row_with(inout l: L, m: u64, row: EffectsNode) -> u32 {
 
 fn at_method(in l: L) -> bool {
     at(in l, k_fn())
+        || at_inspect(in l, 0)
         || (at_word(in l, 0, w_pub())
-            && (nth(in l, 1) == k_fn() || (nth(in l, 1) == k_at() && at_word(in l, 2, w_fip()))))
+            && (nth(in l, 1) == k_fn()
+                || at_inspect(in l, 1)
+                || (nth(in l, 1) == k_at() && at_word(in l, 2, w_fip()))))
         || (at(in l, k_at()) && at_word(in l, 1, w_fip()))
 }
 
 fn method(inout l: L, impl_generics: u32) -> u32 {
     let start = cur_start(in l);
-    let mut fip = fip_attr(inout l);
-    let public = at_word(in l, 0, w_pub())
-        && (nth(in l, 1) == k_fn()
-            || (!fip && nth(in l, 1) == k_at() && at_word(in l, 2, w_fip())));
-    if public {
-        bump(inout l);
-    }
-    if !fip {
-        fip = fip_attr(inout l);
+    let mut fip = false;
+    let mut public = false;
+    let mut inspect = false;
+    loop {
+        if !inspect && at_inspect(in l, 0) {
+            inspect = true;
+            bump(inout l);
+            bump(inout l);
+        } else if !fip && fip_attr(inout l) {
+            fip = true;
+        } else if !public && at_word(in l, 0, w_pub()) {
+            public = true;
+            bump(inout l);
+        } else {
+            break;
+        }
     }
     let previous = l.inline_generics;
     l.inline_generics = impl_generics;
     let f = function(inout l, false, fip);
     l.inline_generics = previous;
-    if public || fip {
+    if public || fip || inspect {
         set_fn_start(inout l, f, start);
     }
     f
@@ -3422,13 +3444,7 @@ pub fn fold_integer_unary(op: u64, value: u64, bounds: IntegerFoldBounds) -> (bo
 fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) -> (bool, u64) {
     let max = wrapping_i64(bounds.maximum);
     let min = ~max;
-    let r = if op == FOLD_ADD {
-        checked_add_i64(a, b)
-    } else if op == FOLD_SUB {
-        checked_sub_i64(a, b)
-    } else if op == FOLD_MUL {
-        checked_mul_i64(a, b)
-    } else if op == FOLD_DIV || op == FOLD_REM {
+    if op == FOLD_DIV || op == FOLD_REM {
         let left = wrapping_u64(if a < 0 { wrapping_sub(0, a) } else { a });
         let divisor = wrapping_u64(if b < 0 { wrapping_sub(0, b) } else { b });
         if divisor == 0 {
@@ -3439,15 +3455,8 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
         } else {
             fold_integer_operand(a < 0, left % divisor, bounds)
         };
-    } else if op == FOLD_AND {
-        Some(a & b)
-    } else if op == FOLD_OR {
-        Some(a | b)
-    } else if op == FOLD_XOR {
-        Some(a ^ b)
-    } else if op == FOLD_SHR && b >= 0 && wrapping_u64(b) < bounds.width {
-        Some(wrapping_shr_i64(a, wrapping_u32(b)))
-    } else if op == FOLD_SAT_ADD || op == FOLD_SAT_SUB || op == FOLD_SAT_MUL {
+    }
+    if op == FOLD_SAT_ADD || op == FOLD_SAT_SUB || op == FOLD_SAT_MUL {
         let value = if op == FOLD_SAT_ADD {
             a +| b
         } else if op == FOLD_SAT_SUB {
@@ -3467,6 +3476,21 @@ fn fold_signed_integer_op(op: u64, a: i64, b: i64, bounds: IntegerFoldBounds) ->
                 }
             )
         );
+    }
+    let r = if op == FOLD_ADD {
+        checked_add_i64(a, b)
+    } else if op == FOLD_SUB {
+        checked_sub_i64(a, b)
+    } else if op == FOLD_MUL {
+        checked_mul_i64(a, b)
+    } else if op == FOLD_AND {
+        Some(a & b)
+    } else if op == FOLD_OR {
+        Some(a | b)
+    } else if op == FOLD_XOR {
+        Some(a ^ b)
+    } else if op == FOLD_SHR && b >= 0 && wrapping_u64(b) < bounds.width {
+        Some(wrapping_shr_i64(a, wrapping_u32(b)))
     } else {
         let shift = wrapping_u32(wrapping_sub(64, bounds.width));
         let amount = wrapping_u32(wrapping_u64(b) & (bounds.width -% 1));
@@ -5351,24 +5375,63 @@ fn restricted(inout l: L) -> u32 {
     e
 }
 
+copy struct PendingConditional {
+    start: u64,
+    keyword_end: u64,
+    pat: u32,
+    condition: u32,
+    then: u32,
+}
+
 fn if_expr(inout l: L) -> u32 {
-    let start = cur_start(in l);
-    expect(inout l, k_if());
-    let keyword_end = l.last;
-    let (pat, binding_start) = condition_pattern(inout l);
-    let condition = restricted(inout l);
-    let then = condition_block(inout l, pat, binding_start);
-    let otherwise = if eat(inout l, k_else()) {
-        if at(in l, k_if()) {
-            if_expr(inout l)
-        } else {
-            block(inout l)
+    let mut pending = ChunkSeq::new[PendingConditional]();
+    let mut result = none();
+    loop {
+        let start = cur_start(in l);
+        expect(inout l, k_if());
+        let keyword_end = l.last;
+        let (pat, binding_start) = condition_pattern(inout l);
+        let condition = restricted(inout l);
+        let then = condition_block(inout l, pat, binding_start);
+        let mut otherwise = none();
+        if eat(inout l, k_else()) {
+            if at(in l, k_if()) {
+                pending.push(PendingConditional { start, keyword_end, pat, condition, then });
+                continue;
+            }
+            otherwise = block(inout l);
         }
-    } else {
-        none()
-    };
+        let end = l.last;
+        result = conditional(
+            inout l,
+            pat,
+            condition,
+            then,
+            otherwise,
+            (start, keyword_end),
+            start,
+            end
+        );
+        break;
+    }
     let end = l.last;
-    conditional(inout l, pat, condition, then, otherwise, (start, keyword_end), start, end)
+    loop {
+        let frame = match pending.pop() {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        result = conditional(
+            inout l,
+            frame.pat,
+            frame.condition,
+            frame.then,
+            result,
+            (frame.start, frame.keyword_end),
+            frame.start,
+            end
+        );
+    }
+    result
 }
 
 fn condition_pattern(inout l: L) -> (u32, u64) {

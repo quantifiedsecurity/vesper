@@ -171,3 +171,33 @@ fn main() -> u64 {
         );
     }
 }
+
+/// A match arm that leaves by `return` (the `guard let` sugar's expansion)
+/// joins a float payload: the arm's unreachable placeholder is a float zero
+/// (a word zero failed Cranelift's variable type check).
+#[test]
+fn a_returning_arm_joins_a_float_payload() {
+    let world = check_world(
+        "fn bump(o: Option[f64]) -> f64 {
+             let x = match o {
+                 Option::Some(v) => v,
+                 Option::None => {
+                     return 0.5;
+                 },
+             };
+             x + 1.0
+         }
+         fn main() -> (f64, f64) {
+             (bump(Option::Some(2.0)), bump(Option::None))
+         }",
+    );
+    let expected = runtime::Runtime::new(&world)
+        .run("main", vec![])
+        .unwrap()
+        .to_string();
+    assert_eq!(expected, "(3, 0.5)");
+    for optimize in [true, false] {
+        let value = native::jit_with_options(&world, "main", optimize).unwrap();
+        assert_eq!(value.to_string(), expected);
+    }
+}

@@ -15,6 +15,12 @@ const ALLOW: u64 = 1;
 const WARN: u64 = 2;
 const DENY: u64 = 3;
 const REASON: Str = "reason";
+const ESCAPE_BYTE: u8 = 92;
+const ESCAPED_NEWLINE: u8 = 110;
+const ESCAPED_RETURN: u8 = 114;
+const ESCAPED_TAB: u8 = 116;
+const ESCAPED_NULL: u8 = 48;
+const REASON_TOKEN: u64 = 7;
 const BARE_ATTRIBUTE_TOKENS: u64 = 5;
 const REASON_ATTRIBUTE_TOKENS: u64 = 9;
 const MAX_DIAGNOSTICS: u64 = 16;
@@ -25,6 +31,8 @@ pub copy struct Scope {
     end: u64,
     lint: u64,
     level: u64,
+    reason_start: u64,
+    reason_end: u64,
 }
 
 pub struct Scopes {
@@ -73,8 +81,21 @@ fn rationale(in bytes: Slice[u8], in t: Tokens, i: u64) -> bool {
     }
     let lo = wrapping_add(start(in t, i), 1);
     let hi = wrapping_sub(token_end(in t, i), 1);
-    for at in lo..hi {
+    let mut at = lo;
+    while at < hi {
         let b = bytes.try_get(at).unwrap_or(0);
+        at = wrapping_add(at, 1);
+        if b == ESCAPE_BYTE && at < hi {
+            let escaped = bytes.try_get(at).unwrap_or(0);
+            if escaped == ESCAPED_NEWLINE
+                || escaped == ESCAPED_RETURN
+                || escaped == ESCAPED_TAB
+                || escaped == ESCAPED_NULL
+            {
+                at = wrapping_add(at, 1);
+                continue;
+            }
+        }
         if b > 32 {
             return true;
         }
@@ -171,23 +192,40 @@ pub fn read_scopes(in bytes: Slice[u8], in policy: Slice[u64]) -> Scopes {
             && (kind(in p.t, parts.try_get(4).unwrap_or(0)) != k_comma()
                 || !matches(in bytes, in p.t, parts.try_get(5).unwrap_or(0), in REASON)
                 || kind(in p.t, parts.try_get(6).unwrap_or(0)) != k_eq()
-                || !rationale(in bytes, in p.t, parts.try_get(7).unwrap_or(0)))
+                || !rationale(in bytes, in p.t, parts.try_get(REASON_TOKEN).unwrap_or(0)))
         {
             return Scopes { entries, error: "invalid lint reason: expected a nonempty string" };
-        }
-        if level == ALLOW && lint_severity(in policy, lint) == DENY && n == BARE_ATTRIBUTE_TOKENS {
-            return Scopes { entries, error: "@allow for a denied lint requires reason = \"...\"" };
         }
         let parent = widen_u64(tree.node_parent.try_get(node).unwrap_or(0));
         let parent_kind = tree.node_kind.try_get(parent).unwrap_or(0);
         if parent_kind != NodeKind::Item && parent_kind != NodeKind::LintBlock {
             return Scopes { entries, error: "lint attribute requires an item or block scope" };
         }
+        let first = widen_u64(tree.node_start.try_get(parent).unwrap_or(0));
+        let last = widen_u64(tree.node_end.try_get(parent).unwrap_or(0));
+        if level == ALLOW
+            && n == BARE_ATTRIBUTE_TOKENS
+            && (lint_severity(in policy, lint) == DENY
+                || scoped_level(in entries, in policy, lint, first, last) == DENY)
+        {
+            return Scopes { entries, error: "@allow for a denied lint requires reason = \"...\"" };
+        }
+        let reason = parts.try_get(REASON_TOKEN).unwrap_or(0);
         entries.push(Scope {
-            start: widen_u64(tree.node_start.try_get(parent).unwrap_or(0)),
-            end: widen_u64(tree.node_end.try_get(parent).unwrap_or(0)),
+            start: first,
+            end: last,
             lint,
-            level
+            level,
+            reason_start: if n == REASON_ATTRIBUTE_TOKENS {
+                wrapping_add(start(in p.t, reason), 1)
+            } else {
+                0
+            },
+            reason_end: if n == REASON_ATTRIBUTE_TOKENS {
+                wrapping_sub(token_end(in p.t, reason), 1)
+            } else {
+                0
+            }
         });
     }
     Scopes { entries, error: String::new() }
@@ -200,10 +238,20 @@ pub fn effective_level(
     start: u64,
     end: u64
 ) -> u64 {
+    scoped_level(in scopes.entries, in policy, lint, start, end)
+}
+
+fn scoped_level(
+    in entries: ChunkSeq[Scope],
+    in policy: Slice[u64],
+    lint: u64,
+    start: u64,
+    end: u64
+) -> u64 {
     let mut level = lint_severity(in policy, lint);
     let mut width = MAX_WIDTH;
-    for i in 0..scopes.entries.len() {
-        match scopes.entries.try_get(i) {
+    for i in 0..entries.len() {
+        match entries.try_get(i) {
             Option::Some(scope) => {
                 let size = wrapping_sub(scope.end, scope.start);
                 if scope.lint == lint && scope.start <= start && end <= scope.end && size <= width {

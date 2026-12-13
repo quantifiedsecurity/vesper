@@ -82,6 +82,7 @@ const ARG_FIRST_OPTION: u64 = 2;
 // reads up to 4 MiB).
 const MAX_SOURCE_BYTES: u64 = 4194304;
 // `str::parse::<u64>` messages (`ParseIntError`).
+const PARSE_OK: Str = "";
 const PARSE_EMPTY: Str = "cannot parse integer from empty string";
 const PARSE_INVALID_DIGIT: Str = "invalid digit found in string";
 const PARSE_OVERFLOW: Str = "number too large to fit in target type";
@@ -95,22 +96,30 @@ const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const DOT: u8 = 46;
 
+// Parse and analysis results own their diagnostics. Str views can only
+// be borrowed during the call that materializes the message.
+fn diagnostic_bytes(in message: Str) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::with_capacity[u8](message.len());
+    bytes.extend(in message.as_bytes());
+    bytes
+}
+
 // The outcome of an integer parse: the message of `ParseIntError`, or empty
 // when the text is a number.
 struct Parsed {
-    message: Str,
+    message: ChunkSeq[u8],
     value: u64,
 }
 
 // Whether `source` is a number `str::parse::<u64>` accepts; else its error.
 fn parse_u64(in source: Slice[u8]) -> Parsed {
     if source.len() == 0 {
-        return Parsed { message: PARSE_EMPTY, value: 0 };
+        return Parsed { message: diagnostic_bytes(in PARSE_EMPTY), value: 0 };
     }
     let mut start: u64 = 0;
     if byte_at(in source, 0) == SIGN_PLUS {
         if source.len() == 1 {
-            return Parsed { message: PARSE_INVALID_DIGIT, value: 0 };
+            return Parsed { message: diagnostic_bytes(in PARSE_INVALID_DIGIT), value: 0 };
         }
         start = 1;
     }
@@ -118,15 +127,15 @@ fn parse_u64(in source: Slice[u8]) -> Parsed {
     for i in start..source.len() {
         let byte = byte_at(in source, i);
         if byte < DIGIT_ZERO || byte > DIGIT_NINE {
-            return Parsed { message: PARSE_INVALID_DIGIT, value: 0 };
+            return Parsed { message: diagnostic_bytes(in PARSE_INVALID_DIGIT), value: 0 };
         }
         let digit = widen_u64(wrapping_sub(byte, DIGIT_ZERO));
         if value > U64_MAX_TENTH || (value == U64_MAX_TENTH && digit > U64_MAX_LAST_DIGIT) {
-            return Parsed { message: PARSE_OVERFLOW, value: 0 };
+            return Parsed { message: diagnostic_bytes(in PARSE_OVERFLOW), value: 0 };
         }
         value = wrapping_add(wrapping_mul(value, DECIMAL_BASE), digit);
     }
-    Parsed { message: "", value: value }
+    Parsed { message: diagnostic_bytes(in PARSE_OK), value }
 }
 
 // `head`, `middle` and `tail`, as one message.
@@ -205,7 +214,11 @@ fn read_source(in path: Slice[u8], inout source: ChunkSeq[u8]) -> ChunkSeq[u8] e
     } else {
         bytes.len()
     };
-    if !utf8(in bytes.as_slice()[0..len]) {
+    let valid = {
+        let data = bytes.as_slice();
+        utf8(in data[0..len])
+    };
+    if !valid {
         return message_of("", in path, ": stream did not contain valid UTF-8");
     }
     if bytes.len() > MAX_SOURCE_BYTES {
@@ -251,7 +264,7 @@ enum Facts {
 fn publish(
     in source: ChunkSeq[u8],
     in package: Slice[u8]
-) -> Facts eff [Ffi[StdEnv], Ffi[HybridDriver]] {
+) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let source_text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return Facts::FactsDeclined,
@@ -495,10 +508,12 @@ pub fn run_tool_facts(
             continue;
         }
         if !takes_value {
-            return fail(in message_of("unknown tool-facts option '", in name, "'").as_slice());
+            let message = message_of("unknown tool-facts option '", in name, "'");
+            return fail(in message.as_slice());
         }
         if i >= n {
-            return fail(in message_of("", in name, " requires a value").as_slice());
+            let message = message_of("", in name, " requires a value");
+            return fail(in message.as_slice());
         }
         let value = arg(in args, i);
         i = wrapping_add(i, 1);
@@ -518,7 +533,7 @@ pub fn run_tool_facts(
             let parsed = parse_u64(in value.as_slice());
             if parsed.message.len() != 0 {
                 let mut line = message_of("", in name, ": ");
-                line.extend(in parsed.message.as_bytes());
+                line.extend(in parsed.message.as_slice());
                 return fail(in line.as_slice());
             }
             if eq(in name, in OPTION_FUEL) {
@@ -530,10 +545,12 @@ pub fn run_tool_facts(
         } else if eq(in name, in OPTION_SPAN) {
             let span = parse_span(in value.as_slice());
             if !span.valid {
-                return fail(
-                    in message_of("--span takes <start>..<end>, not '", in value.as_slice(), "'")
-                        .as_slice()
+                let message = message_of(
+                    "--span takes <start>..<end>, not '",
+                    in value.as_slice(),
+                    "'"
                 );
+                return fail(in message.as_slice());
             }
             span_starts.push(span.start);
             span_ends.push(span.end);
@@ -585,11 +602,13 @@ pub fn run_tool_facts(
             return delegate();
         }
         shot(in source, in span_starts, in span_ends)
-    } else if known_kind(in kind.as_slice()) {
-        // A kind whose engine is not in Vesper yet.
-        return delegate();
     } else {
-        return fail(in message_of("unknown tool-facts kind '", in kind.as_slice(), "'").as_slice());
+        if known_kind(in kind.as_slice()) {
+            // A kind whose engine is not in Vesper yet.
+            return delegate();
+        }
+        let message = message_of("unknown tool-facts kind '", in kind.as_slice(), "'");
+        return fail(in message.as_slice());
     };
     match facts {
         Facts::FactsDeclined => delegate(),
@@ -602,7 +621,8 @@ pub fn run_tool_facts(
                 raise(e, _) => error_word(e),
             };
             if failed != 0 {
-                return fail(in path_error(in out_path.as_slice(), failed).as_slice());
+                let message = path_error(in out_path.as_slice(), failed);
+                return fail(in message.as_slice());
             }
             0
         },
@@ -657,7 +677,7 @@ enum Analysis {
     // Check errors: the same.
     AnalysisSemantic(ChunkSeq[u8]),
     // A guard of the front end refused the source: its reason.
-    AnalysisBudget(Str),
+    AnalysisBudget(ChunkSeq[u8]),
     // The snippet parses and checks clean.
     AnalysisChecked,
     // This build does not tell.
@@ -777,7 +797,7 @@ fn checked_facts(in source: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
 // guards, the parse, the AST guards and then the check.
 fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits) -> Analysis {
     if source.len() > CHROMA_MAX_SOURCE_BYTES {
-        return Analysis::AnalysisBudget(BUDGET_SOURCE_MESSAGE);
+        return Analysis::AnalysisBudget(diagnostic_bytes(in BUDGET_SOURCE_MESSAGE));
     }
     if source.len() > CHROMA_SMALL_BYTES {
         return Analysis::AnalysisUnanswered;
@@ -791,7 +811,7 @@ fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits) -> Analysis {
         return Analysis::AnalysisUnanswered;
     }
     if lexical != 0 {
-        return Analysis::AnalysisBudget(trip_message(lexical));
+        return Analysis::AnalysisBudget(diagnostic_bytes(in trip_message(lexical)));
     }
     let words = parse_for(in text.as_str(), false);
     let syntax = diagnostic_count(in words);
@@ -806,7 +826,7 @@ fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits) -> Analysis {
         return Analysis::AnalysisUnanswered;
     }
     if guarded != 0 {
-        return Analysis::AnalysisBudget(trip_message(guarded));
+        return Analysis::AnalysisBudget(diagnostic_bytes(in trip_message(guarded)));
     }
     semantic(in text.as_str())
 }
@@ -828,11 +848,11 @@ fn put_fallback(inout r#out: ChunkSeq[u8], in kind: Str, in fields: Slice[u8], d
 }
 
 // The `budget` fallback: the reason, no code, no span.
-fn put_budget_fallback(inout r#out: ChunkSeq[u8], in message: Str) {
+fn put_budget_fallback(inout r#out: ChunkSeq[u8], in message: ChunkSeq[u8]) {
     r#out.extend(in "{\"fallback\":{\"code\":\"\",\"kind\":".as_bytes());
     json_string(inout r#out, in FALLBACK_BUDGET.as_bytes());
     r#out.extend(in ",\"message\":".as_bytes());
-    json_string(inout r#out, in message.as_bytes());
+    json_string(inout r#out, in message.as_slice());
     r#out.extend(in ",\"span\":null}}".as_bytes());
 }
 

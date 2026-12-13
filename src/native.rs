@@ -7117,7 +7117,13 @@ impl<M: Module> Codegen<'_, '_, M> {
                         self.zero()
                     }
                     Op::Constant(l) => self.expr(&make(ExprKind::Literal(l.clone())))?,
-                    Op::Unit => self.zero(),
+                    // The placeholder a diverging block leaves (`{ return e; }`
+                    // as a match arm) carries the join's type: a float join
+                    // needs a float zero, though the edge is never taken.
+                    Op::Unit => match scalar(&ty, &[]) {
+                        Ok(native) if is_float_type(native) => self.scalar_zero(native),
+                        _ => self.zero(),
+                    },
                     // Only the place is consumed by the call. Never load an
                     // uninitialized field to manufacture the unused SSA value.
                     Op::Read {

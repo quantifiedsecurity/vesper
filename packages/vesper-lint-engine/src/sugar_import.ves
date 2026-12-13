@@ -1,0 +1,3833 @@
+// A checked package supplies the visible imports and reachable declarations.
+// Prove a proposed binding leaves the old expansion intact before trying a fold.
+use @vesper/front::{Tokens};
+use @vesper/ast::{Ast};
+use @vesper/check-data::names::{Names, region_identity_lookup};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, literal_hi};
+use @vesper/check-data::world::{bounds_new, read_mode};
+use @vesper/check-lower-input::{LintWorld, lint_replay_world_with_target};
+use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{
+    k_block_comment, k_comma, k_comment, k_eof, k_fn, k_l_brace, k_l_bracket, k_l_paren, k_lower,
+    k_r_brace, k_r_bracket, k_r_paren, k_semi, k_upper
+};
+use @vesper/front::lex::{
+    lex_sugar_raw_with_limits, max_diagnostics, max_tokens, token_end, trivia_kind
+};
+use @vesper/front::util::{push_decimal};
+use @vesper/sugar::driver::{
+    HelperAlias, Imports, PackageSugarCandidate, PackageSugarTier, expand_bounded, imports_none,
+    inspect_module_sugars
+};
+use @vesper/sugar::reverse::{
+    DEFAULT_REVERSE_WORK, ReverseSugarMatch, reverse_declaration_import_work,
+    reverse_candidates_bounded, reverse_matches_with_imports
+};
+use self::scoped::{Scopes, effective_level, read_scopes};
+use self::generated::{GeneratedRange, overlaps_generated};
+use self::preflight::{MAX_SOURCE_BYTES};
+use self::comprehension::{range_sugar_matches};
+
+// Charge every catalog scan for the source and template it processes, so
+// small modules can consider the entire horizon irrespective of directory order.
+const IMPORT_SCAN_BYTES: u64 = 8388608;
+const MIN_SCAN_BYTES: u64 = 32768;
+const STRUCTURAL_IMPORT_WORK: u64 = 262144;
+const NO_OFFSET: u64 = 18446744073709551615;
+const ALLOW: u64 = 1;
+const LF: u8 = 10;
+const MAX_VISIBLE_HELPER_ALIASES: u64 = 128;
+
+pub fn lexical_sugar_matches_bounded(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    inout over_limit: bool
+) -> ChunkSeq[ReverseSugarMatch] {
+    let mut aliases = ChunkSeq::new[HelperAlias]();
+    let mut has_range_sugar = false;
+    for candidate in candidates {
+        if candidate.tier != PackageSugarTier::Lex {
+            continue;
+        }
+        has_range_sugar = has_range_sugar || standard_range_sugar(in candidate);
+        for pair in candidate.helper_aliases {
+            if aliases.len() == MAX_VISIBLE_HELPER_ALIASES {
+                over_limit = true;
+                return ChunkSeq::new[ReverseSugarMatch]();
+            }
+            let mut template = ChunkSeq::new[u8]();
+            let mut caller = ChunkSeq::new[u8]();
+            let mut visible_name = ChunkSeq::new[u8]();
+            template.extend(in pair.template.as_slice());
+            caller.extend(in pair.caller.as_slice());
+            visible_name.extend(in pair.visible_name.as_slice());
+            aliases.push(HelperAlias { visible_name, template, caller });
+        }
+    }
+    let mut matches = reverse_candidates_bounded(
+        in source,
+        in imports,
+        in aliases,
+        in "".as_bytes(),
+        DEFAULT_REVERSE_WORK,
+        inout over_limit
+    );
+    if over_limit {
+        return ChunkSeq::new[ReverseSugarMatch]();
+    }
+    if has_range_sugar {
+        let mut range = range_sugar_matches(in source);
+        while let Option::Some(found) = range.pop() {
+            for candidate in candidates {
+                if candidate.tier == PackageSugarTier::Lex
+                    && standard_range_sugar(in candidate)
+                    && candidate.name.as_slice().eq(in found.name.as_slice())
+                {
+                    matches.push(sink found);
+                    break;
+                }
+            }
+        }
+    }
+    matches
+}
+
+// The ordinary checker erases inactive tests. Report their matches
+// separately. Publication additionally requires replay with tests enabled.
+pub fn inactive_sugar_matches(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate]
+) -> ChunkSeq[ReverseSugarMatch] {
+    let mut result = ChunkSeq::new[ReverseSugarMatch]();
+    let mut enabled = false;
+    for candidate in candidates {
+        if candidate.tier == PackageSugarTier::DevDep {
+            enabled = true;
+            break;
+        }
+    }
+    if !enabled {
+        return result;
+    }
+    let bytes = source.as_slice();
+    let mut diagnostics = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in bytes,
+        inout diagnostics,
+        MAX_SOURCE_BYTES,
+        max_tokens(),
+        max_diagnostics()
+    );
+    let mut depth: u64 = 0;
+    let mut body_start = NO_OFFSET;
+    let mut remaining = IMPORT_SCAN_BYTES;
+    for i in 0..tokens.kind.len() {
+        let k = kind(in tokens, i);
+        if depth == 0
+            && k == k_lower()
+            && bytes[start(in tokens, i)..token_end(in tokens, i)].eq(in "test".as_bytes())
+        {
+            let open = significant(in tokens, wrapping_add(i, 1));
+            if kind(in tokens, open) == k_l_brace() {
+                body_start = token_end(in tokens, open);
+            }
+        }
+        if k == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_brace() && depth != 0 {
+            depth = wrapping_sub(depth, 1);
+            if depth != 0 || body_start == NO_OFFSET {
+                continue;
+            }
+            let mut body = ChunkSeq::new[u8]();
+            body.extend(in bytes[body_start..start(in tokens, i)]);
+            for candidate in candidates {
+                if candidate.tier != PackageSugarTier::DevDep {
+                    continue;
+                }
+                if !charge_import(inout remaining, body.len(), candidate.declaration.len()) {
+                    return result;
+                }
+                let next = match prospective_import(
+                    in imports,
+                    in candidate.name,
+                    in candidate.declaration
+                ) {
+                    Option::Some(value) => value,
+                    Option::None => continue,
+                };
+                let mut found = reverse_matches_with_imports(
+                    in body,
+                    in next,
+                    DEFAULT_REVERSE_WORK
+                );
+                while let Option::Some(item) = found.pop() {
+                    if !item.name.as_slice().eq(in candidate.name.as_slice()) {
+                        continue;
+                    }
+                    let mut hit = item;
+                    hit.start = wrapping_add(body_start, hit.start);
+                    hit.end = wrapping_add(body_start, hit.end);
+                    if import_collision(
+                        in bytes,
+                        in tokens,
+                        in candidate.name.as_slice(),
+                        hit.start
+                    ) {
+                        continue;
+                    }
+                    hit.name.truncate(0);
+                    hit.name.extend(in candidate.import_path.as_slice());
+                    result.push(sink hit);
+                }
+            }
+            body_start = NO_OFFSET;
+        }
+    }
+    result
+}
+
+fn standard_range_sugar(in candidate: PackageSugarCandidate) -> bool {
+    if !candidate.standard {
+        return false;
+    }
+    let name = candidate.name.as_slice();
+    let path = candidate.import_path.as_slice();
+    if path.len() == 0 {
+        return name.eq(in "sum".as_bytes())
+            || name.eq(in "count".as_bytes())
+            || name.eq(in "collect".as_bytes());
+    }
+    path.eq(in "@vesper-std/core::iter::sum".as_bytes())
+        || path.eq(in "@vesper-std/core::iter::count".as_bytes())
+        || path.eq(in "@vesper-std/core::iter::collect".as_bytes())
+}
+
+fn candidate_reverse_work(
+    in candidate: PackageSugarCandidate,
+    source_bytes: u64,
+    in range_matches: Slice[ReverseSugarMatch]
+) -> Option[u64] {
+    if candidate.import_path.len() <= candidate.name.len() || candidate.name.len() == 0 {
+        return Option::None;
+    }
+    if standard_range_sugar(in candidate) {
+        for range in range_matches {
+            if range.name.as_slice().eq(in candidate.name.as_slice()) {
+                return Option::Some(0);
+            }
+        }
+        return Option::None;
+    }
+    let budget = reverse_declaration_import_work(
+        in candidate.declaration,
+        source_bytes,
+        STRUCTURAL_IMPORT_WORK
+    );
+    if budget == 0 {
+        Option::None
+    } else {
+        Option::Some(budget)
+    }
+}
+
+fn charge_import(inout remaining: u64, bytes: u64, declaration: u64) -> bool {
+    let cost = wrapping_add(bytes, declaration);
+    let charge = if cost < MIN_SCAN_BYTES {
+        MIN_SCAN_BYTES
+    } else {
+        cost
+    };
+    if cost < bytes || charge > remaining {
+        return false;
+    }
+    remaining = wrapping_sub(remaining, charge);
+    true
+}
+
+// A proposal is not a proof. Replaying the package with BOTH edits is
+// required before permitting publication, including for each tied action.
+pub struct SugarAction {
+    pub name: ChunkSeq[u8],
+    pub path: ChunkSeq[u8],
+    pub replacement: ChunkSeq[u8],
+    pub import_text: ChunkSeq[u8],
+    pub import_start: u64,
+    pub import_end: u64,
+}
+
+fn action_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::with_capacity[u8](bytes.len());
+    result.extend(in bytes);
+    result
+}
+
+fn add_action(
+    inout actions: ChunkSeq[SugarAction],
+    in keyword: Slice[u8],
+    in replacement: Slice[u8],
+    in path: Slice[u8],
+    in header: HeaderEdit,
+    inout over_limit: bool
+) -> bool {
+    let mut size = wrapping_add(keyword.len(), path.len());
+    size = wrapping_add(size, wrapping_add(replacement.len(), header.text.len()));
+    let _ = {
+        let existing = actions.as_slice();
+        for previous in existing {
+            if previous.path.as_slice().eq(in path)
+                && previous.name.as_slice().eq(in keyword)
+                && previous.replacement.as_slice().eq(in replacement)
+            {
+                return false;
+            }
+            size = wrapping_add(size, wrapping_add(previous.name.len(), previous.path.len()));
+            size = wrapping_add(
+                size,
+                wrapping_add(previous.replacement.len(), previous.import_text.len())
+            );
+        }
+    };
+    if size > MAX_SOURCE_BYTES || actions.len() >= MAX_IMPORT_ROWS {
+        over_limit = true;
+        return false;
+    }
+    actions.push(SugarAction {
+        name: action_bytes(in keyword),
+        path: action_bytes(in path),
+        replacement: action_bytes(in replacement),
+        import_text: action_bytes(in header.text.as_slice()),
+        import_start: header.offset,
+        import_end: header.end
+    });
+    true
+}
+
+pub struct SugarImportFix {
+    pub test_only: bool,
+    pub start: u64,
+    pub end: u64,
+    pub rule: u64,
+    pub ambiguous: bool,
+    pub name: ChunkSeq[u8],
+    pub path: ChunkSeq[u8],
+    pub alternatives: ChunkSeq[u8],
+    pub actions: ChunkSeq[SugarAction],
+    pub source: ChunkSeq[u8],
+    pub expansion: ChunkSeq[u8],
+}
+
+struct HeaderEdit {
+    offset: u64,
+    end: u64,
+    text: ChunkSeq[u8],
+}
+
+fn insert_header(offset: u64, sink text: ChunkSeq[u8]) -> HeaderEdit {
+    HeaderEdit { offset, end: offset, text }
+}
+
+fn start(in tokens: Tokens, i: u64) -> u64 {
+    widen_u64(tokens.start.try_get(i).unwrap_or(0))
+}
+
+fn kind(in tokens: Tokens, i: u64) -> u8 {
+    tokens.kind.try_get(i).unwrap_or(k_eof())
+}
+
+fn significant(in tokens: Tokens, i: u64) -> u64 {
+    let mut next = i;
+    while trivia_kind(kind(in tokens, next)) {
+        next = wrapping_add(next, 1);
+    }
+    next
+}
+
+fn less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    for i in 0..a.len() {
+        let right = match b.try_get(i) {
+            Option::Some(byte) => byte,
+            Option::None => return false,
+        };
+        let left = a.try_get(i).unwrap_or(0);
+        if left != right {
+            return left < right;
+        }
+    }
+    a.len() < b.len()
+}
+
+copy struct ImportPart {
+    first: u64,
+    end: u64,
+}
+
+const IMPORT_GROUP_LIMIT: u64 = 256;
+
+// Keep sorted imports byte-for-byte. Reorder an unsorted flat group as
+// whole items (including any alias), never across a comment or nested use.
+fn group_edit(
+    in source: Slice[u8],
+    in tokens: Tokens,
+    open: u64,
+    in name: Slice[u8]
+) -> Option[HeaderEdit] {
+    let mut scan = wrapping_add(open, 1);
+    while kind(in tokens, scan) != k_r_brace() {
+        let k = kind(in tokens, scan);
+        if k == k_comment() || k == k_block_comment() || k == k_eof() {
+            return Option::None;
+        }
+        scan = wrapping_add(scan, 1);
+    }
+    let mut i = significant(in tokens, wrapping_add(open, 1));
+    let mut parts = ChunkSeq::new[ImportPart]();
+    let mut ordered = true;
+    let mut before = NO_OFFSET;
+    let mut trailing_comma = false;
+    while kind(in tokens, i) != k_r_brace() {
+        let k = kind(in tokens, i);
+        if (k != k_lower() && k != k_upper()) || parts.len() >= IMPORT_GROUP_LIMIT {
+            return Option::None;
+        }
+        let item = source[start(in tokens, i)..token_end(in tokens, i)];
+        if name.eq(in item) {
+            return Option::None;
+        }
+        if before == NO_OFFSET && less(in name, in item) {
+            before = i;
+        }
+        let first = i;
+        i = significant(in tokens, wrapping_add(i, 1));
+        if source[start(in tokens, i)..token_end(in tokens, i)].eq(in "as".as_bytes()) {
+            let alias = significant(in tokens, wrapping_add(i, 1));
+            if kind(in tokens, alias) != k_lower() && kind(in tokens, alias) != k_upper() {
+                return Option::None;
+            }
+            i = significant(in tokens, wrapping_add(alias, 1));
+        }
+        let mut at = parts.len();
+        parts.push(ImportPart { first, end: i });
+        while at != 0 {
+            let prev = parts.try_get(wrapping_sub(at, 1))?;
+            let key = source[start(in tokens, prev.first)..token_end(in tokens, prev.first)];
+            if !less(in item, in key) {
+                break;
+            }
+            ordered = false;
+            let _ = parts.try_set(at, prev);
+            at = wrapping_sub(at, 1);
+        }
+        let _ = parts.try_set(at, ImportPart { first, end: i });
+        trailing_comma = kind(in tokens, i) == k_comma();
+        if trailing_comma {
+            i = significant(in tokens, wrapping_add(i, 1));
+        } else if kind(in tokens, i) != k_r_brace() {
+            return Option::None;
+        }
+    }
+    let mut text = ChunkSeq::new[u8]();
+    if !ordered {
+        let mut inserted = false;
+        for part in parts.as_slice() {
+            let a = start(in tokens, part.first);
+            if !inserted && less(in name, in source[a..token_end(in tokens, part.first)]) {
+                text.extend(in name);
+                text.extend(in ", ".as_bytes());
+                inserted = true;
+            }
+            let mut last = wrapping_sub(part.end, 1);
+            while last > part.first && trivia_kind(kind(in tokens, last)) {
+                last = wrapping_sub(last, 1);
+            }
+            text.extend(in source[a..token_end(in tokens, last)]);
+            text.extend(in ", ".as_bytes());
+        }
+        if inserted {
+            let separator = ", ".as_bytes();
+            text.truncate(wrapping_sub(text.len(), separator.len()));
+        } else {
+            text.extend(in name);
+        }
+        if trailing_comma {
+            text.extend(in ",".as_bytes());
+        }
+        return Option::Some(HeaderEdit {
+            offset: token_end(in tokens, open),
+            end: start(in tokens, i),
+            text
+        });
+    }
+    if before != NO_OFFSET {
+        text.extend(in name);
+        text.extend(in ", ".as_bytes());
+        return Option::Some(insert_header(start(in tokens, before), sink text));
+    }
+    if parts.len() != 0 && !trailing_comma {
+        let mut prior = wrapping_sub(i, 1);
+        while prior > open && trivia_kind(kind(in tokens, prior)) {
+            prior = wrapping_sub(prior, 1);
+        }
+        text.extend(in ", ".as_bytes());
+        text.extend(in name);
+        return Option::Some(insert_header(token_end(in tokens, prior), sink text));
+    }
+    text.extend(in name);
+    if trailing_comma {
+        text.extend(in ",".as_bytes());
+    }
+    Option::Some(insert_header(start(in tokens, i), sink text))
+}
+
+fn import_edit(
+    in source: Slice[u8],
+    in tokens: Tokens,
+    in path: Slice[u8],
+    in name: Slice[u8]
+) -> HeaderEdit {
+    let prefix = path[0..wrapping_sub(path.len(), name.len())];
+    let mut i = significant(in tokens, 0);
+    let mut offset: u64 = 0;
+    while kind(in tokens, i) != k_eof()
+        && source[start(in tokens, i)..token_end(in tokens, i)].eq(in "use".as_bytes())
+    {
+        let from = significant(in tokens, wrapping_add(i, 1));
+        let mut next = from;
+        while kind(in tokens, next) != k_eof() && kind(in tokens, next) != k_semi() {
+            if kind(in tokens, next) == k_l_brace()
+                && source[start(in tokens, from)..start(in tokens, next)].eq(in prefix)
+            {
+                if let Option::Some(edit) = group_edit(in source, in tokens, next, in name) {
+                    return edit;
+                }
+            }
+            next = wrapping_add(next, 1);
+        }
+        if kind(in tokens, next) != k_semi() {
+            break;
+        }
+        offset = token_end(in tokens, next);
+        // Keep an inline comment attached to the import it describes.
+        let mut trailing = wrapping_add(next, 1);
+        while trivia_kind(kind(in tokens, trailing)) {
+            let a = start(in tokens, trailing);
+            let b = token_end(in tokens, trailing);
+            let mut newline = false;
+            for p in a..b {
+                if source.try_get(p) == Option::Some(LF) {
+                    newline = true;
+                    break;
+                }
+            }
+            if newline {
+                break;
+            }
+            offset = b;
+            trailing = wrapping_add(trailing, 1);
+        }
+        i = significant(in tokens, wrapping_add(next, 1));
+    }
+    let mut text = ChunkSeq::new[u8]();
+    if offset != 0 {
+        text.extend(in "\n".as_bytes());
+    }
+    text.extend(in "use ".as_bytes());
+    text.extend(in path);
+    text.extend(in ";".as_bytes());
+    if offset == 0 {
+        text.extend(in "\n\n".as_bytes());
+    }
+    insert_header(offset, sink text)
+}
+
+// Keep module-level items and imports visible throughout the file. A
+// parameter or local of an unrelated function cannot shadow the new use
+// at this site. Confirm the prospective expansion independently so an
+// import that changes parsing elsewhere is never synthesized.
+fn import_collision(in bytes: Slice[u8], in tokens: Tokens, in name: Slice[u8], site: u64) -> bool {
+    let mut depth: u64 = 0;
+    let mut header: u64 = 0;
+    let mut function = NO_OFFSET;
+    let mut local_depth = NO_OFFSET;
+    let raw = "r#".as_bytes();
+    for i in 0..tokens.kind.len() {
+        let k = kind(in tokens, i);
+        if trivia_kind(k) {
+            continue;
+        }
+        let at = start(in tokens, i);
+        let end = token_end(in tokens, i);
+        if function == NO_OFFSET && depth == 0 && k == k_fn() {
+            let id = significant(in tokens, wrapping_add(i, 1));
+            if kind(in tokens, id) == k_lower() || kind(in tokens, id) == k_upper() {
+                function = token_end(in tokens, id);
+            }
+        }
+        let after = wrapping_add(at, raw.len());
+        if bytes[at..end].eq(in name)
+            || (after < end && bytes[at..after].eq(in raw) && bytes[after..end].eq(in name))
+        {
+            if at < function {
+                return true;
+            }
+            if at <= site && depth < local_depth {
+                local_depth = depth;
+            }
+        }
+        if depth == 0 && (k == k_l_paren() || k == k_l_bracket()) {
+            header = wrapping_add(header, 1);
+        } else if depth == 0 && (k == k_r_paren() || k == k_r_bracket()) && header != 0 {
+            header = wrapping_sub(header, 1);
+        } else if header == 0 && k == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if header == 0 && k == k_r_brace() && depth != 0 {
+            // The scope has ended before the fold. A homonym in that
+            // block cannot shadow a new import at the proposed use site.
+            if end <= site && local_depth == depth {
+                local_depth = NO_OFFSET;
+            }
+            depth = wrapping_sub(depth, 1);
+        }
+        if depth == 0 && header == 0 && (k == k_r_brace() || k == k_semi()) {
+            if local_depth != NO_OFFSET && function <= site && site < end {
+                return true;
+            }
+            local_depth = NO_OFFSET;
+            function = NO_OFFSET;
+        }
+    }
+    local_depth != NO_OFFSET
+}
+
+fn rank(tier: PackageSugarTier) -> u64 {
+    // Eligible dev imports are direct dependencies in the test graph.
+    if tier == PackageSugarTier::Lex {
+        0
+    } else if tier == PackageSugarTier::DirectDep || tier == PackageSugarTier::DevDep {
+        1
+    } else if tier == PackageSugarTier::CurrentPkg {
+        2
+    } else {
+        3
+    }
+}
+
+pub fn lexical_standard(
+    in name: Slice[u8],
+    in candidates: ChunkSeq[PackageSugarCandidate]
+) -> bool {
+    for candidate in candidates {
+        if candidate.import_path.len() == 0 && candidate.name.as_slice().eq(in name) {
+            return candidate.standard;
+        }
+    }
+    false
+}
+
+pub fn plan_sugar_import(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    in lexical: ChunkSeq[ReverseSugarMatch],
+    in scopes: Scopes,
+    in levels: Slice[u64],
+    in excluded: Slice[GeneratedRange],
+    standard_rule: u64,
+    graph_rule: u64,
+    literal_rule: u64,
+    inout over_limit: bool
+) -> Option[SugarImportFix] {
+    plan_import_at(
+        in source,
+        in imports,
+        in candidates,
+        in lexical,
+        in scopes,
+        in levels,
+        in excluded,
+        standard_rule,
+        graph_rule,
+        literal_rule,
+        0,
+        source.len(),
+        inout over_limit
+    )
+}
+
+fn touches_selection(start: u64, end: u64, first: u64, last: u64) -> bool {
+    end > first && (start < last || (first == last && start == first))
+}
+
+// Select before ranking, so an unrelated earlier match cannot hide a
+// quick fix at the requested cursor. The CLI requests the whole module.
+pub fn plan_import_at(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    in lexical: ChunkSeq[ReverseSugarMatch],
+    in scopes: Scopes,
+    in levels: Slice[u64],
+    in excluded: Slice[GeneratedRange],
+    standard_rule: u64,
+    graph_rule: u64,
+    literal_rule: u64,
+    first: u64,
+    last: u64,
+    inout over_limit: bool
+) -> Option[SugarImportFix] {
+    // A truncated lexical set cannot be ranked against a weaker import.
+    if over_limit {
+        return Option::None;
+    }
+    let mut remaining = IMPORT_SCAN_BYTES;
+    let ordinary = plan_module_import(
+        in source,
+        in imports,
+        in candidates,
+        in lexical,
+        in scopes,
+        in levels,
+        in excluded,
+        standard_rule,
+        graph_rule,
+        literal_rule,
+        first,
+        last,
+        false,
+        inout remaining,
+        inout over_limit
+    );
+    if let Option::Some(plan) = ordinary {
+        return Option::Some(plan);
+    }
+    if over_limit
+        || candidates.len() == 0
+        || source.len() > MAX_SOURCE_BYTES
+        || imports.scopes.len() != 0
+        || imports.scope_of.len() != 0
+    {
+        return Option::None;
+    }
+    let bytes = source.as_slice();
+    let blocks = test_blocks(in bytes);
+    if blocks.len() == 0 {
+        return Option::None;
+    }
+    // The active parser splices all top-level test blocks into one
+    // module. Account for imports in any of them only during test
+    // planning, including imports introduced by a previous round.
+    let active = inspect_module_sugars(in source, true)?;
+    let mut local = imports_none();
+    local.text.extend(in imports.text.as_slice());
+    local.rows.extend(in imports.rows.as_slice());
+    local.visible.extend(in imports.visible.as_slice());
+    let mut current: u64 = 0;
+    for span in active.imports.as_slice() {
+        while current < blocks.len() {
+            let block = blocks.try_get(current)?;
+            if block.last > span.start {
+                break;
+            }
+            current = wrapping_add(current, 1);
+        }
+        if current == blocks.len() {
+            break;
+        }
+        let scope = blocks.try_get(current)?;
+        if span.start < scope.first || span.end > scope.last {
+            continue;
+        }
+        if !charge_import(inout remaining, wrapping_sub(span.end, span.start), 0) {
+            over_limit = true;
+            return Option::None;
+        }
+        for c in candidates {
+            let path = c.import_path.as_slice();
+            let end = wrapping_add(span.target_start, path.len());
+            if path.len() != 0
+                && wrapping_add(end, 1) == span.end
+                && bytes[span.target_start..end].eq(in path)
+            {
+                local = prospective_import(in local, in c.name, in c.declaration)?;
+                break;
+            }
+        }
+    }
+    for block in blocks.as_slice() {
+        let base = block.first;
+        if base >= block.last
+            || !touches_selection(base, block.last, first, last)
+            || overlaps_generated(in excluded, base, block.last)
+        {
+            continue;
+        }
+        let body = action_bytes(in bytes[base..block.last]);
+        let local_scopes = read_scopes(in body.as_slice(), in levels);
+        if local_scopes.error.as_bytes().len() != 0 {
+            continue;
+        }
+        let hits = lexical_sugar_matches_bounded(
+            in body,
+            in local,
+            in candidates,
+            inout over_limit
+        );
+        if over_limit {
+            return Option::None;
+        }
+        let empty = ChunkSeq::new[GeneratedRange]();
+        let from = if first <= base {
+            0
+        } else {
+            wrapping_sub(first, base)
+        };
+        let local_plan = plan_module_import(
+            in body,
+            in local,
+            in candidates,
+            in hits,
+            in local_scopes,
+            in levels,
+            in empty.as_slice(),
+            standard_rule,
+            graph_rule,
+            literal_rule,
+            from,
+            wrapping_sub(last, base),
+            true,
+            inout remaining,
+            inout over_limit
+        );
+        if over_limit {
+            return Option::None;
+        }
+        if let Option::Some(value) = local_plan {
+            let mut plan = value;
+            plan.start = wrapping_add(plan.start, base);
+            plan.end = wrapping_add(plan.end, base);
+            if effective_level(in scopes, in levels, plan.rule, plan.start, plan.end) <= ALLOW {
+                continue;
+            }
+            let mut actions = ChunkSeq::new[SugarAction]();
+            while let Option::Some(item) = plan.actions.pop() {
+                let mut action = item;
+                action.import_start = wrapping_add(action.import_start, base);
+                action.import_end = wrapping_add(action.import_end, base);
+                actions.push(sink action);
+            }
+            while let Option::Some(item) = actions.pop() {
+                plan.actions.push(sink item);
+            }
+            let mut updated = action_bytes(in bytes[0..base]);
+            updated.extend(in plan.source.as_slice());
+            updated.extend(in bytes[block.last..bytes.len()]);
+            if updated.len() > MAX_SOURCE_BYTES {
+                over_limit = true;
+                return Option::None;
+            }
+            let Option::Some(expansion) = reverse_expansion(in updated, in imports) else {
+                continue;
+            };
+            plan.source = updated;
+            plan.expansion = expansion;
+            return Option::Some(plan);
+        }
+    }
+    Option::None
+}
+
+copy struct TestBlock {
+    first: u64,
+    last: u64,
+}
+
+fn test_blocks(in bytes: Slice[u8]) -> ChunkSeq[TestBlock] {
+    let mut blocks = ChunkSeq::new[TestBlock]();
+    let mut diagnostics = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in bytes,
+        inout diagnostics,
+        MAX_SOURCE_BYTES,
+        max_tokens(),
+        max_diagnostics()
+    );
+    let mut depth: u64 = 0;
+    let mut first = NO_OFFSET;
+    for i in 0..tokens.kind.len() {
+        let k = kind(in tokens, i);
+        if depth == 0
+            && k == k_lower()
+            && bytes[start(in tokens, i)..token_end(in tokens, i)].eq(in "test".as_bytes())
+        {
+            let open = significant(in tokens, wrapping_add(i, 1));
+            if kind(in tokens, open) == k_l_brace() {
+                first = token_end(in tokens, open);
+            }
+        }
+        if k == k_l_brace() {
+            depth = wrapping_add(depth, 1);
+        } else if k == k_r_brace() && depth != 0 {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 && first != NO_OFFSET {
+                blocks.push(TestBlock { first, last: start(in tokens, i) });
+                first = NO_OFFSET;
+            }
+        }
+    }
+    blocks
+}
+
+// A module-level import can change resolution in a byte-identical test.
+// Replay with tests enabled whenever the surrounding module changed too.
+pub fn changed_test_items(in before: Slice[u8], in after: Slice[u8]) -> bool {
+    if before.eq(in after) {
+        return false;
+    }
+    let left = test_blocks(in before);
+    if left.len() != 0 {
+        return true;
+    }
+    let right = test_blocks(in after);
+    right.len() != 0
+}
+
+fn plan_module_import(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    in lexical: ChunkSeq[ReverseSugarMatch],
+    in scopes: Scopes,
+    in levels: Slice[u64],
+    in excluded: Slice[GeneratedRange],
+    standard_rule: u64,
+    graph_rule: u64,
+    literal_rule: u64,
+    first: u64,
+    last: u64,
+    test_only: bool,
+    inout remaining: u64,
+    inout over_limit: bool
+) -> Option[SugarImportFix] {
+    if source.len() > MAX_SOURCE_BYTES || (candidates.len() == 0 && lexical.len() == 0) {
+        return Option::None;
+    }
+    let mut d = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in source.as_slice(),
+        inout d,
+        MAX_SOURCE_BYTES,
+        max_tokens(),
+        max_diagnostics()
+    );
+    if tokens.rejected || tokens.limited || d.code.len() != 0 {
+        return Option::None;
+    }
+    let mut best: Option[SugarImportFix] = Option::None;
+    let mut best_start: u64 = 0;
+    let mut best_end = NO_OFFSET;
+    let mut best_rank = NO_OFFSET;
+    let mut best_savings: u64 = 0;
+    let mut alternatives = ChunkSeq::new[u8]();
+    let mut actions = ChunkSeq::new[SugarAction]();
+    let empty_header = insert_header(0, ChunkSeq::new[u8]());
+    for m in lexical {
+        if m.start >= m.end
+            || !touches_selection(m.start, m.end, first, last)
+            || m.end > source.len()
+            || m.original_cost <= m.replacement_cost
+            || overlaps_generated(in excluded, m.start, m.end)
+        {
+            continue;
+        }
+        let standard = lexical_standard(in m.name.as_slice(), in candidates);
+        let rule = if m.comprehension_or_tag {
+            literal_rule
+        } else if standard {
+            standard_rule
+        } else {
+            graph_rule
+        };
+        if effective_level(in scopes, in levels, rule, m.start, m.end) <= ALLOW {
+            continue;
+        }
+        let savings = wrapping_sub(m.original_cost, m.replacement_cost);
+        let same_span = m.end == best_end && m.start == best_start;
+        if m.end > best_end
+            || (m.end == best_end && m.start < best_start)
+            || (same_span && savings < best_savings)
+        {
+            continue;
+        }
+        let size = wrapping_add(
+            wrapping_sub(source.len(), wrapping_sub(m.end, m.start)),
+            m.replacement.len()
+        );
+        if size > MAX_SOURCE_BYTES {
+            over_limit = true;
+            continue;
+        }
+        let mut updated = ChunkSeq::with_capacity[u8](size);
+        updated.extend(in source[0..m.start]);
+        updated.extend(in m.replacement.as_slice());
+        updated.extend(in source[m.end..source.len()]);
+        let expansion = match reverse_expansion(in updated, in imports) {
+            Option::Some(value) => value,
+            Option::None => continue,
+        };
+        if same_span && savings == best_savings {
+            if add_action(
+                inout actions,
+                in m.name.as_slice(),
+                in m.replacement.as_slice(),
+                in "".as_bytes(),
+                in empty_header,
+                inout over_limit
+            ) {
+                if alternatives.len() != 0 {
+                    alternatives.extend(in ", ".as_bytes());
+                }
+                alternatives.extend(in m.name.as_slice());
+            } else if over_limit {
+                return Option::None;
+            }
+            continue;
+        }
+        best_start = m.start;
+        best_end = m.end;
+        best_rank = rank(PackageSugarTier::Lex);
+        best_savings = savings;
+        alternatives.clear();
+        actions.clear();
+        if !add_action(
+            inout actions,
+            in m.name.as_slice(),
+            in m.replacement.as_slice(),
+            in "".as_bytes(),
+            in empty_header,
+            inout over_limit
+        ) {
+            return Option::None;
+        }
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in m.name.as_slice());
+        best = Option::Some(SugarImportFix {
+            test_only,
+            start: m.start,
+            end: m.end,
+            rule,
+            ambiguous: false,
+            name,
+            path: ChunkSeq::new[u8](),
+            alternatives: ChunkSeq::new[u8](),
+            actions: ChunkSeq::new[SugarAction](),
+            source: updated,
+            expansion
+        });
+    }
+    let original = match reverse_expansion(in source, in imports) {
+        Option::Some(value) => value,
+        Option::None => return finish_plan(sink best, sink alternatives, sink actions),
+    };
+    let range_matches = range_sugar_matches(in source);
+    // Each prospective binding gets an independent expansion, token arena
+    // and replay. On the Stage 2 bump heap, discard failed probes before
+    // considering the next binding. Only a retained plan or Lens actions
+    // may outlive a probe, and those are committed below.
+    let mut retained = stage2_heap_mark();
+    for i in 0..candidates.len() {
+        stage2_heap_reset(retained);
+        if let Option::Some(c) = candidates.try_get(i) {
+            if !test_only && c.tier == PackageSugarTier::DevDep {
+                continue;
+            }
+            let Option::Some(reverse_work) = candidate_reverse_work(
+                in c,
+                source.len(),
+                in range_matches.as_slice()
+            ) else {
+                continue;
+            };
+            if import_collision(in source.as_slice(), in tokens, in c.name.as_slice(), 0) {
+                continue;
+            }
+            if !charge_import(inout remaining, source.len(), c.declaration.len()) {
+                // An unexamined candidate may be nested inside the best
+                // span. Never publish a partial traversal as a winner.
+                over_limit = true;
+                return Option::None;
+            }
+            let prospective = match prospective_import(in imports, in c.name, in c.declaration) {
+                Option::Some(value) => value,
+                Option::None => continue,
+            };
+            match reverse_expansion(in source, in prospective) {
+                Option::Some(value) => {
+                    if !value.as_slice().eq(in original.as_slice()) {
+                        continue;
+                    }
+                },
+                Option::None => continue,
+            }
+            let matches = if reverse_work == 0 {
+                // The cache owns its payloads across import probes. Only
+                // materialize matches for the candidate under consideration.
+                let mut selected = ChunkSeq::new[ReverseSugarMatch]();
+                for hit in range_matches.as_slice() {
+                    if hit.name.as_slice().eq(in c.name.as_slice()) {
+                        let mut name = ChunkSeq::new[u8]();
+                        name.extend(in hit.name.as_slice());
+                        let mut replacement = ChunkSeq::new[u8]();
+                        replacement.extend(in hit.replacement.as_slice());
+                        selected.push(ReverseSugarMatch {
+                            start: hit.start,
+                            end: hit.end,
+                            name,
+                            replacement,
+                            original_cost: hit.original_cost,
+                            replacement_cost: hit.replacement_cost,
+                            comprehension_or_tag: hit.comprehension_or_tag
+                        });
+                    }
+                }
+                selected
+            } else {
+                reverse_candidates_bounded(
+                    in source,
+                    in prospective,
+                    in c.helper_aliases,
+                    in c.name.as_slice(),
+                    reverse_work,
+                    inout over_limit
+                )
+            };
+            if over_limit {
+                return Option::None;
+            }
+            for j in 0..matches.len() {
+                if let Option::Some(m) = matches.try_get(j) {
+                    if !m.name.as_slice().eq(in c.name.as_slice())
+                        || m.start >= m.end
+                        || !touches_selection(m.start, m.end, first, last)
+                        || m.end > source.len()
+                        || m.original_cost <= m.replacement_cost
+                        || overlaps_generated(in excluded, m.start, m.end)
+                        || import_collision(
+                            in source.as_slice(),
+                            in tokens,
+                            in c.name.as_slice(),
+                            m.start
+                        )
+                    {
+                        continue;
+                    }
+                    let rule = if m.comprehension_or_tag {
+                        literal_rule
+                    } else if c.standard {
+                        standard_rule
+                    } else {
+                        graph_rule
+                    };
+                    if effective_level(in scopes, in levels, rule, m.start, m.end) <= ALLOW {
+                        continue;
+                    }
+                    let tier = rank(c.tier);
+                    let savings = wrapping_sub(m.original_cost, m.replacement_cost);
+                    // An inner fold finishes before its enclosing fold, or
+                    // starts later when both end at the same block boundary.
+                    let same_span = m.start == best_start && m.end == best_end;
+                    if m.end > best_end
+                        || (m.end == best_end && m.start < best_start)
+                        || (same_span
+                            && (tier > best_rank || (tier == best_rank && savings < best_savings)))
+                    {
+                        continue;
+                    }
+                    let header = import_edit(
+                        in source.as_slice(),
+                        in tokens,
+                        in c.import_path.as_slice(),
+                        in c.name.as_slice()
+                    );
+                    if header.offset > header.end
+                        || header.end > m.start
+                        || overlaps_generated(in excluded, header.offset, header.end)
+                    {
+                        continue;
+                    }
+                    let removed = wrapping_add(
+                        wrapping_sub(m.end, m.start),
+                        wrapping_sub(header.end, header.offset)
+                    );
+                    let size = wrapping_add(
+                        wrapping_sub(source.len(), removed),
+                        wrapping_add(header.text.len(), m.replacement.len())
+                    );
+                    if size > MAX_SOURCE_BYTES {
+                        over_limit = true;
+                        continue;
+                    }
+                    let mut updated = ChunkSeq::with_capacity[u8](size);
+                    updated.extend(in source[0..header.offset]);
+                    updated.extend(in header.text.as_slice());
+                    updated.extend(in source[header.end..m.start]);
+                    updated.extend(in m.replacement.as_slice());
+                    updated.extend(in source[m.end..source.len()]);
+                    let expansion = match reverse_expansion(in updated, in prospective) {
+                        Option::Some(value) => value,
+                        Option::None => continue,
+                    };
+                    if same_span && tier == best_rank && savings == best_savings {
+                        if !add_action(
+                            inout actions,
+                            in m.name.as_slice(),
+                            in m.replacement.as_slice(),
+                            in c.import_path.as_slice(),
+                            in header,
+                            inout over_limit
+                        ) {
+                            if over_limit {
+                                return Option::None;
+                            }
+                            continue;
+                        }
+                        if alternatives.len() != 0 {
+                            alternatives.extend(in ", ".as_bytes());
+                        }
+                        alternatives.extend(in c.import_path.as_slice());
+                        continue;
+                    }
+                    best_start = m.start;
+                    best_end = m.end;
+                    best_rank = tier;
+                    best_savings = savings;
+                    alternatives.clear();
+                    actions.clear();
+                    if !add_action(
+                        inout actions,
+                        in m.name.as_slice(),
+                        in m.replacement.as_slice(),
+                        in c.import_path.as_slice(),
+                        in header,
+                        inout over_limit
+                    ) {
+                        return Option::None;
+                    }
+                    let mut path = ChunkSeq::new[u8]();
+                    path.extend(in c.import_path.as_slice());
+                    let mut name = ChunkSeq::new[u8]();
+                    name.extend(in m.name.as_slice());
+                    best = Option::Some(SugarImportFix {
+                        test_only,
+                        start: m.start,
+                        end: m.end,
+                        rule,
+                        ambiguous: false,
+                        name,
+                        path: path,
+                        alternatives: ChunkSeq::new[u8](),
+                        actions: ChunkSeq::new[SugarAction](),
+                        source: updated,
+                        expansion
+                    });
+                }
+            }
+            if matches.len() != 0 {
+                retained = stage2_heap_mark();
+            }
+        }
+    }
+    stage2_heap_reset(retained);
+    finish_plan(sink best, sink alternatives, sink actions)
+}
+
+fn finish_plan(
+    sink best: Option[SugarImportFix],
+    sink alternatives: ChunkSeq[u8],
+    sink actions: ChunkSeq[SugarAction]
+) -> Option[SugarImportFix] {
+    match best {
+        Option::Some(value) => {
+            let mut plan = value;
+            plan.ambiguous = alternatives.len() != 0;
+            plan.alternatives = alternatives;
+            plan.actions = actions;
+            Option::Some(plan)
+        },
+        Option::None => Option::None,
+    }
+}
+fn prospective_import(
+    in original: Imports,
+    in name: ChunkSeq[u8],
+    in declaration: ChunkSeq[u8]
+) -> Option[Imports] {
+    let offset = original.text.len();
+    let row = original.rows.len() / IMPORT_ROW_WORDS;
+    if original.scopes.len() != 0
+        || original.scope_of.len() != 0
+        || row >= MAX_IMPORT_ROWS
+        || offset > MAX_SOURCE_BYTES
+        || name.len() > wrapping_sub(MAX_SOURCE_BYTES, offset)
+        || declaration.len() > wrapping_sub(wrapping_sub(MAX_SOURCE_BYTES, offset), name.len())
+    {
+        return Option::None;
+    }
+    let mut next = imports_none();
+    next.text.extend(in original.text.as_slice());
+    next.rows.extend(in original.rows.as_slice());
+    next.visible.extend(in original.visible.as_slice());
+    next.text.extend(in name.as_slice());
+    next.text.extend(in declaration.as_slice());
+    next.rows.push(offset);
+    next.rows.push(name.len());
+    next.rows.push(wrapping_add(offset, name.len()));
+    next.rows.push(declaration.len());
+    next.visible.push(row);
+    Option::Some(next)
+}
+
+const IMPORT_ROW_WORDS: u64 = 4;
+const MAX_IMPORT_ROWS: u64 = 128;
+const EXPANSION_WORK: u64 = 524288;
+
+fn reverse_expansion(in source: ChunkSeq[u8], in imports: Imports) -> Option[ChunkSeq[u8]] {
+    let expanded = expand_bounded(in source, in imports, false, EXPANSION_WORK);
+    if expanded.diag.failed {
+        return Option::None;
+    }
+    Option::Some(expanded.state.src)
+}
+
+test {
+    fn test_dev_rule_is_advisory_in_test_module_only() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(
+            in "fn prod(ok: bool) { if !ok { action(); } } test { fn t(ok: bool) { ".as_bytes()
+        );
+        let expected = source.len();
+        source.extend(in "if !ok { action(); } } }".as_bytes());
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in "unless".as_bytes());
+        let mut declaration = ChunkSeq::new[u8]();
+        declaration.extend(
+            in "pub sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } }"
+                .as_bytes()
+        );
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in "@example/helpers::unless".as_bytes());
+        let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        candidates.push(PackageSugarCandidate {
+            name,
+            declaration,
+            import_path: path,
+            tier: PackageSugarTier::DevDep,
+            standard: false,
+            helper_aliases: ChunkSeq::new[HelperAlias](),
+        });
+        let hits = inactive_sugar_matches(in source, in imports_none(), in candidates);
+        hits.len() == 1 && match hits.try_get(0) {
+            Option::Some(hit) =>
+                hit.start == expected
+                    && hit.name.as_slice().eq(in "@example/helpers::unless".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn collides(in source: Str, in prefix: Str) -> bool {
+        let mut diagnostics = diags_new();
+        let bytes = source.as_bytes();
+        let tokens = lex_sugar_raw_with_limits(
+            in bytes,
+            inout diagnostics,
+            MAX_SOURCE_BYTES,
+            max_tokens(),
+            max_diagnostics()
+        );
+        import_collision(in bytes, in tokens, in "unless".as_bytes(), prefix.as_bytes().len())
+    }
+
+    fn test_import_synthesis_respects_caller_scope() -> bool {
+        !collides(
+            in "fn prior(unless: bool) {} fn f() { if (ok) { ping(); } }",
+            in "fn prior(unless: bool) {} fn f() { "
+        )
+            && collides(in "fn f(unless: bool) { if (ok) { ping(); } }", in "fn f(unless: bool) { ")
+            && collides(
+                in "fn f() { let unless = 0; if (ok) { ping(); } }",
+                in "fn f() { let unless = 0; "
+            )
+            && collides(in "fn f() { if (ok) { ping(); } } fn unless() {}", in "fn f() { ")
+            && collides(in "use @d/x::{unless}; fn f() {}", in "use @d/x::{unless}; fn f() {")
+    }
+
+    fn edited_header(in source: Str) -> ChunkSeq[u8] {
+        let mut diagnostics = diags_new();
+        let bytes = source.as_bytes();
+        let tokens = lex_sugar_raw_with_limits(
+            in bytes,
+            inout diagnostics,
+            MAX_SOURCE_BYTES,
+            max_tokens(),
+            max_diagnostics()
+        );
+        let edit = import_edit(
+            in bytes,
+            in tokens,
+            in "@demo/sugar::unless".as_bytes(),
+            in "unless".as_bytes()
+        );
+        let mut updated = ChunkSeq::new[u8]();
+        updated.extend(in bytes[0..edit.offset]);
+        updated.extend(in edit.text.as_slice());
+        updated.extend(in bytes[edit.end..bytes.len()]);
+        updated
+    }
+
+    fn test_import_synthesis_merges_sorted_group() -> bool {
+        let updated = edited_header(in "use @demo/sugar::{poke, zebra};\nfn f() {}");
+        updated.as_slice().eq(in "use @demo/sugar::{poke, unless, zebra};\nfn f() {}".as_bytes())
+    }
+
+    fn test_import_ends_block_scope_at_closing_brace() -> bool {
+        !collides(
+            in "fn f() { if ok { let unless = 0; } if !ok { ping(); } }",
+            in "fn f() { if ok { let unless = 0; } "
+        )
+            && collides(
+                in "fn f() { let unless = 0; if ok { } if !ok { ping(); } }",
+                in "fn f() { let unless = 0; if ok { } "
+            )
+    }
+
+    fn test_import_keeps_aliases_and_trailing_comma() -> bool {
+        let sorted = edited_header(in "use @demo/sugar::{poke as call, zebra};");
+        let unordered = edited_header(in "use @demo/sugar::{zebra, poke as call,};");
+        let commented = edited_header(in "use @demo/sugar::{zebra, /* note */ poke};");
+        sorted.as_slice().eq(in "use @demo/sugar::{poke as call, unless, zebra};".as_bytes())
+            && unordered
+                .as_slice()
+                .eq(in "use @demo/sugar::{poke as call, unless, zebra,};".as_bytes())
+            && commented
+                .as_slice()
+                .eq(
+                    in "use @demo/sugar::{zebra, /* note */ poke};\nuse @demo/sugar::unless;"
+                        .as_bytes()
+                )
+    }
+
+    fn unless_candidate(in path: Str, tier: PackageSugarTier) -> PackageSugarCandidate {
+        PackageSugarCandidate {
+            name: action_bytes(in "unless".as_bytes()),
+            declaration: action_bytes(
+                in "pub sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } }"
+                    .as_bytes()
+            ),
+            import_path: action_bytes(in path.as_bytes()),
+            tier,
+            standard: false,
+            helper_aliases: ChunkSeq::new[HelperAlias]()
+        }
+    }
+
+    fn dev_plan(in source: ChunkSeq[u8], first: u64, last: u64) -> Option[SugarImportFix] {
+        let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        candidates.push(unless_candidate(in "@demo/dev::unless", PackageSugarTier::DevDep));
+        let mut policy = ChunkSeq::new[u64]();
+        policy.push(2);
+        let scopes = read_scopes(in source.as_slice(), in policy.as_slice());
+        let lexical = ChunkSeq::new[ReverseSugarMatch]();
+        let excluded = ChunkSeq::new[GeneratedRange]();
+        let mut limited = false;
+        plan_import_at(
+            in source,
+            in imports_none(),
+            in candidates,
+            in lexical,
+            in scopes,
+            in policy.as_slice(),
+            in excluded.as_slice(),
+            0,
+            0,
+            0,
+            first,
+            last,
+            inout limited
+        )
+    }
+
+    fn test_import_change_requires_unchanged_test_replay() -> bool {
+        let before = "test { fn t() -> bool { done() } }";
+        let after = "use self::other::done; test { fn t() -> bool { done() } }";
+        changed_test_items(in before.as_bytes(), in after.as_bytes())
+            && changed_test_items(in after.as_bytes(), in before.as_bytes())
+            && !changed_test_items(in before.as_bytes(), in before.as_bytes())
+            && !changed_test_items(in "fn f() {}".as_bytes(), in "fn g() {}".as_bytes())
+    }
+
+    fn test_dev_import_and_fold_stay_in_test_item() -> bool {
+        let prefix = "fn f(ok: bool) { if !ok { action(); } } test {";
+        let mut source = action_bytes(in prefix.as_bytes());
+        let base = source.len();
+        source.extend(in " fn t(ok: bool) { if !ok { action(); } } }".as_bytes());
+        if let Option::Some(_production) = dev_plan(in source, 0, base) {
+            return false;
+        }
+        let Option::Some(plan) = dev_plan(in source, 0, source.len()) else {
+            return false;
+        };
+        let bytes = plan.source.as_slice();
+        let header_in_test = match plan.actions.try_get(0) {
+            Option::Some(action) => action.import_start == base && action.import_end == base,
+            Option::None => false,
+        };
+        plan.test_only
+            && plan.start > base
+            && header_in_test
+            && bytes[0..base].eq(in prefix.as_bytes())
+            && changed_test_items(in source.as_slice(), in bytes)
+            && !changed_test_items(in bytes, in bytes)
+            && match dev_plan(in plan.source, 0, bytes.len())
+        {
+            Option::None => true,
+            Option::Some(_extra) => false,
+        }
+    }
+
+    fn test_active_test_blocks_share_but_do_not_export_imports() -> bool {
+        let production = action_bytes(in "fn prod(ok: bool) { if !ok { action(); } }".as_bytes());
+        let source = action_bytes(
+            in "fn prod(ok: bool) { if !ok { action(); } } test { use @demo/dev::unless; } test { fn other(ok: bool) { if !ok { action(); } } }"
+                .as_bytes()
+        );
+        let Option::Some(plan) = dev_plan(in source, 0, source.len()) else {
+            return false;
+        };
+        plan.test_only
+            && plan.path.len() == 0
+            && plan.actions.len() == 1
+            && plan.start >= production.len()
+    }
+
+    fn test_incomplete_lexical_scan_cannot_promote_an_import() -> bool {
+        let mut source = action_bytes(
+            in "sugar local: stmt { rule (local $c:expr $b:block) => { if !$c $b } } fn f(ok: bool) { "
+                .as_bytes()
+        );
+        for _ in 0..33 {
+            source.extend(in "if !ok { action(); } ".as_bytes());
+        }
+        source.extend(in "}".as_bytes());
+        let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        candidates.push(unless_candidate(in "@demo/a::unless", PackageSugarTier::DirectDep));
+        let imports = imports_none();
+        let mut limited = false;
+        let lexical = lexical_sugar_matches_bounded(
+            in source,
+            in imports,
+            in candidates,
+            inout limited
+        );
+        if !limited || lexical.len() != 0 {
+            return false;
+        }
+        let mut policy = ChunkSeq::new[u64]();
+        policy.push(2);
+        let scopes = read_scopes(in source.as_slice(), in policy.as_slice());
+        let excluded = ChunkSeq::new[GeneratedRange]();
+        match plan_sugar_import(
+            in source,
+            in imports,
+            in candidates,
+            in lexical,
+            in scopes,
+            in policy.as_slice(),
+            in excluded.as_slice(),
+            0,
+            0,
+            0,
+            inout limited
+        ) {
+            Option::Some(_plan) => false,
+            Option::None => limited,
+        }
+    }
+
+    fn test_import_compares_entire_horizon_and_deduplicates_actions() -> bool {
+        let source = action_bytes(in "fn f(ok: bool) { if !ok { action(); } }".as_bytes());
+        let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        for i in 0..33 {
+            candidates
+                .push(unless_candidate(in "self::local::unless", PackageSugarTier::CurrentPkg));
+        }
+        candidates.push(unless_candidate(in "@demo/a::unless", PackageSugarTier::DirectDep));
+        candidates.push(unless_candidate(in "@demo/a::unless", PackageSugarTier::DirectDep));
+        candidates.push(unless_candidate(in "@demo/b::unless", PackageSugarTier::DirectDep));
+        let mut policy = ChunkSeq::new[u64]();
+        policy.push(2);
+        let scopes = read_scopes(in source.as_slice(), in policy.as_slice());
+        let lexical = ChunkSeq::new[ReverseSugarMatch]();
+        let excluded = ChunkSeq::new[GeneratedRange]();
+        let mut limited = false;
+        let plan = match plan_sugar_import(
+            in source,
+            in imports_none(),
+            in candidates,
+            in lexical,
+            in scopes,
+            in policy.as_slice(),
+            in excluded.as_slice(),
+            0,
+            0,
+            0,
+            inout limited
+        ) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        if limited || !plan.ambiguous || plan.actions.len() != 2 {
+            return false;
+        }
+        let actions = plan.actions.as_slice();
+        for action in actions {
+            if action.replacement.len() == 0
+                || action.import_start != 0
+                || action.import_end != 0
+                || action.import_text.len() == 0
+            {
+                return false;
+            }
+        }
+        plan.path.as_slice().eq(in "@demo/a::unless".as_bytes())
+            && plan.alternatives.as_slice().eq(in "@demo/b::unless".as_bytes())
+    }
+
+    fn test_import_synthesis_keeps_inline_comment() -> bool {
+        let updated = edited_header(in "use @demo/sugar::poke; // bring in this helper\nfn f() {}");
+        updated
+            .as_slice()
+            .eq(
+                in "use @demo/sugar::poke; // bring in this helper\nuse @demo/sugar::unless;\nfn f() {}"
+                    .as_bytes()
+            )
+    }
+}
+
+// Checked replay is a sufficient proof for reverse folding. It compares the
+// whole assembled program so a synthesized import cannot silently retarget
+// another call. Spans and the spelling of bound locals are not semantic.
+const SUGAR_PROOF_WORDS: u64 = 1000000;
+const SUGAR_PROOF_DEPTH: u64 = 32;
+const SUGAR_PROJECTION_BITS: u32 = 32;
+const SUGAR_PROJECTION_MASK: u64 = 4294967295;
+const SUGAR_NO_INDEX: u64 = 18446744073709551615;
+const SUGAR_EXPR_NAME: u8 = 2;
+const SUGAR_EXPR_CALL: u8 = 11;
+const SUGAR_EXPR_CLOSURE: u8 = 21;
+const SUGAR_AST_ARGUMENT_WORDS: u64 = 2;
+const SUGAR_AST_ARGUMENT_EXPR: u64 = 1;
+const SUGAR_NO_TYPE: u32 = 4294967295;
+const SUGAR_FIELD_SEPARATOR: u8 = 46;
+const SUGAR_NESTED_SEPARATOR: u8 = 95;
+const SUGAR_CLOSURE_PREFIX: Str = "$closure_";
+const SUGAR_HANDLER_BODY_PREFIX: Str = "$handler_body_";
+const SUGAR_HANDLER_CLAUSE_PREFIX: Str = "$handler_clause_";
+const SUGAR_HANDLER_CAP_PREFIX: Str = "$cap";
+const SUGAR_RELAY_EFFECT_PREFIX: Str = "VesperScope";
+const SUGAR_RELAY_MARK_PREFIX: Str = "__vesper_sugar_";
+const SUGAR_RELAY_OPERATION: Str = "leave";
+const SUGAR_RELAY_SUFFIX: Str = "::leave";
+const SUGAR_MANGLED_SEPARATOR: Str = "__";
+const SUGAR_MANGLED_UNDERSCORE: Str = "_1";
+const SUGAR_ASCII_ZERO: u8 = 48;
+const SUGAR_ASCII_NINE: u8 = 57;
+const SUGAR_PARAMETER_SPANS: u64 = 2;
+const SUGAR_PATTERN_SPANS: u64 = 2;
+const SUGAR_HANDLER_POOL: u64 = 2;
+const SUGAR_CLOSURE_POOL: u64 = 0;
+const SUGAR_EXIT_OWNER_WORD: u64 = 1;
+const SUGAR_CALL_HEADER: u64 = 2;
+const SUGAR_ARGUMENT_WORDS: u64 = 4;
+
+copy struct SugarSymbolPair {
+    before: u32,
+    after: u32,
+}
+
+struct SugarProof {
+    budget: u64,
+    capabilities: ChunkSeq[SugarSymbolPair],
+    relays: ChunkSeq[SugarRelay],
+}
+
+copy struct SugarRelayEndpoint {
+    effect: u32,
+    operation: u32,
+    label: u32,
+    implicit: u32,
+    payload: u32,
+    arity: u64,
+}
+
+copy struct SugarRelay {
+    before: SugarRelayEndpoint,
+    after: SugarRelayEndpoint,
+}
+
+copy struct SugarClosureUse {
+    argument: u64,
+    callee: u32,
+}
+
+pub fn lint_sugar_world(in text: Str, in ast: Ast, native_regions: bool) -> Option[LintWorld] {
+    let mut code: u64 = 1;
+    lint_replay_world_with_target(in text, in ast, native_regions, inout code)
+}
+
+fn sugar_spelling(in a: Names, x: u32, in b: Names, y: u32) -> bool {
+    if widen_u64(x) >= a.len() || widen_u64(y) >= b.len() {
+        return x == SUGAR_NO_TYPE && y == SUGAR_NO_TYPE;
+    }
+    let count = a.size(x);
+    if count != b.size(y) {
+        return false;
+    }
+    for i in 0..count {
+        if a.byte(x, i) != b.byte(y, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_static_name(in a: LintWorld, x: u32, in b: LintWorld, y: u32) -> bool {
+    sugar_spelling(in a.l.ctx.names, x, in b.l.ctx.names, y)
+}
+
+fn sugar_optional_name(in a: LintWorld, x: u64, in b: LintWorld, y: u64) -> bool {
+    if x == 0 || y == 0 {
+        return x == y;
+    }
+    sugar_static_name(
+        in a,
+        wrapping_u32(wrapping_sub(x, 1)),
+        in b,
+        wrapping_u32(wrapping_sub(y, 1))
+    )
+}
+
+fn sugar_capability(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    in proof: SugarProof
+) -> bool {
+    if x == 0 || y == 0 {
+        return x == y;
+    }
+    let left = wrapping_u32(wrapping_sub(x, 1));
+    let right = wrapping_u32(wrapping_sub(y, 1));
+    for pair in proof.capabilities.as_slice() {
+        if pair.before == left || pair.after == right {
+            return pair.before == left && pair.after == right;
+        }
+    }
+    // An implicit capability must name the same enclosing handler on both
+    // sides. Its source offset alone carries no binding identity.
+    ! sugar_nested_prefix(in a.l.ctx.names, left, SUGAR_HANDLER_CAP_PREFIX)
+        && !sugar_nested_prefix(in b.l.ctx.names, right, SUGAR_HANDLER_CAP_PREFIX)
+        && sugar_static_name(in a, left, in b, right)
+}
+
+fn sugar_debit(inout proof: SugarProof) -> bool {
+    if proof.budget == 0 {
+        return false;
+    }
+    proof.budget = wrapping_sub(proof.budget, 1);
+    true
+}
+
+fn sugar_relay_label(endpoint: SugarRelayEndpoint, label: u64) -> bool {
+    label != 0
+        && (label == wrapping_add(widen_u64(endpoint.label), 1)
+            || (endpoint.implicit != SUGAR_NO_TYPE
+                && label == wrapping_add(widen_u64(endpoint.implicit), 1)))
+}
+
+fn sugar_relay_row(
+    in a: LintWorld,
+    effect: u32,
+    label: u64,
+    start: u32,
+    count: u32,
+    endpoint: SugarRelayEndpoint
+) -> bool {
+    if effect != endpoint.effect
+        || !sugar_relay_label(endpoint, label)
+        || widen_u64(count) != endpoint.arity
+    {
+        return false;
+    }
+    count == 0 || a.l.ctx.types.items.try_get(widen_u64(start)) == Option::Some(endpoint.payload)
+}
+
+fn sugar_rows(
+    in a: LintWorld,
+    x: u32,
+    in b: LintWorld,
+    y: u32,
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    let left = a.l.ctx.types.row(x);
+    let right = b.l.ctx.types.row(y);
+    if left.n != right.n
+        || !sugar_optional_name(in a, widen_u64(left.tail), in b, widen_u64(right.tail))
+    {
+        return false;
+    }
+    // The interner may order otherwise identical rows by different symbol ids.
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(widen_u64(right.n), false);
+    for i in 0..widen_u64(left.n) {
+        let eff = a.l.ctx.types.effect_at(wrapping_add(widen_u64(left.a), i));
+        let mut found = false;
+        for j in 0..widen_u64(right.n) {
+            if !sugar_debit(inout proof) {
+                return false;
+            }
+            let trial = b.l.ctx.types.effect_at(wrapping_add(widen_u64(right.a), j));
+            if used.try_get(j).unwrap_or(true)
+                || !sugar_capability(
+                    in a,
+                    widen_u64(eff.label),
+                    in b,
+                    widen_u64(trial.label),
+                    in proof
+                )
+            {
+                continue;
+            }
+            let mut relayed = false;
+            for pair in proof.relays.as_slice() {
+                if sugar_relay_row(in a, eff.name, widen_u64(eff.label), eff.a, eff.n, pair.before)
+                    && sugar_relay_row(
+                        in b,
+                        trial.name,
+                        widen_u64(trial.label),
+                        trial.a,
+                        trial.n,
+                        pair.after
+                    )
+                {
+                    relayed = true;
+                    break;
+                }
+            }
+            if relayed {
+                let _ = used.try_set(j, true);
+                found = true;
+                break;
+            }
+            if eff.n != trial.n || !sugar_static_name(in a, eff.name, in b, trial.name) {
+                continue;
+            }
+            let mut matches = true;
+            for k in 0..widen_u64(eff.n) {
+                let x = a.l.ctx
+                    .types
+                    .items
+                    .try_get(wrapping_add(widen_u64(eff.a), k))
+                    .unwrap_or(SUGAR_NO_TYPE);
+                let y = b.l.ctx
+                    .types
+                    .items
+                    .try_get(wrapping_add(widen_u64(trial.a), k))
+                    .unwrap_or(SUGAR_NO_TYPE);
+                if !sugar_type(in a, x, in b, y, depth, inout proof) {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches {
+                let _ = used.try_set(j, true);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_type(
+    in a: LintWorld,
+    x: u32,
+    in b: LintWorld,
+    y: u32,
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    if x == SUGAR_NO_TYPE || y == SUGAR_NO_TYPE {
+        return x == y;
+    }
+    if depth >= SUGAR_PROOF_DEPTH || !sugar_debit(inout proof) {
+        return false;
+    }
+    let left = a.l.ctx.types.node(x);
+    let right = b.l.ctx.types.node(y);
+    if left.kind != right.kind || left.mode != right.mode || left.n != right.n {
+        return false;
+    }
+    if left.kind == TyKind::Lit {
+        return left.lit == right.lit && literal_hi(left) == literal_hi(right);
+    }
+    if left.kind == TyKind::Infer {
+        return x == a.l.ctx.types.infer && y == b.l.ctx.types.infer;
+    }
+    let next = wrapping_add(depth, 1);
+    if left.kind == TyKind::Row {
+        return sugar_rows(in a, left.r2, in b, right.r2, next, inout proof);
+    }
+    if left.kind == TyKind::Named {
+        if !sugar_static_name(in a, left.name, in b, right.name)
+            || a.l.ctx.world.is_atomic_type(left.name) != b.l.ctx.world.is_atomic_type(right.name)
+        {
+            return false;
+        }
+    } else if left.kind == TyKind::Fn {
+        if !sugar_type(in a, left.r, in b, right.r, next, inout proof)
+            || !sugar_rows(in a, left.r2, in b, right.r2, next, inout proof)
+        {
+            return false;
+        }
+    } else if left.kind != TyKind::Tuple {
+        return false;
+    }
+    for i in 0..widen_u64(left.n) {
+        if left.kind == TyKind::Fn
+            && a.l.ctx.types.param_pass(x, i) != b.l.ctx.types.param_pass(y, i)
+        {
+            return false;
+        }
+        if !sugar_type(
+            in a,
+            a.l.ctx.types.arg(x, i),
+            in b,
+            b.l.ctx.types.arg(y, i),
+            next,
+            inout proof
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_path(in a: LintWorld, x: u64, in b: LintWorld, y: u64) -> bool {
+    let count = a.l.program.path(x & SUGAR_PROJECTION_MASK).n;
+    if (x >> SUGAR_PROJECTION_BITS) != (y >> SUGAR_PROJECTION_BITS)
+        || count != b.l.program.path(y & SUGAR_PROJECTION_MASK).n
+    {
+        return false;
+    }
+    for i in 0..count {
+        if !sugar_static_name(
+            in a,
+            a.l.program.path_name(x & SUGAR_PROJECTION_MASK, i),
+            in b,
+            b.l.program.path_name(y & SUGAR_PROJECTION_MASK, i)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_bind(inout bindings: ChunkSeq[SugarSymbolPair], x: u32, y: u32) -> bool {
+    for pair in bindings.as_slice() {
+        if pair.before == x || pair.after == y {
+            return pair.before == x && pair.after == y;
+        }
+    }
+    bindings.push(SugarSymbolPair { before: x, after: y });
+    true
+}
+
+fn sugar_local_name(
+    in a: LintWorld,
+    x: u32,
+    in b: LintWorld,
+    y: u32,
+    in bindings: ChunkSeq[SugarSymbolPair]
+) -> bool {
+    for pair in bindings.as_slice() {
+        if pair.before == x || pair.after == y {
+            return pair.before == x && pair.after == y;
+        }
+    }
+    sugar_static_name(in a, x, in b, y)
+}
+
+fn sugar_static_word(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    inout proof: SugarProof
+) -> bool {
+    if !sugar_debit(inout proof) {
+        return false;
+    }
+    let tag = a.l.program.tag(x);
+    if tag != b.l.program.tag(y) {
+        return false;
+    }
+    let left = a.l.program.op(x);
+    let right = b.l.program.op(y);
+    if tag == Tag::Name {
+        return sugar_static_name(in a, wrapping_u32(left), in b, wrapping_u32(right));
+    }
+    if tag == Tag::OptName {
+        return sugar_optional_name(in a, left, in b, right);
+    }
+    if tag == Tag::Type {
+        return sugar_type(in a, wrapping_u32(left), in b, wrapping_u32(right), 0, inout proof);
+    }
+    if tag == Tag::Path {
+        return sugar_path(in a, left, in b, right);
+    }
+    if tag == Tag::Pool {
+        let lrow = a.l.program.pool_row(left);
+        let rrow = b.l.program.pool_row(right);
+        if lrow.kind != rrow.kind || lrow.kind == PoolKind::Expr {
+            return false;
+        }
+        if lrow.kind == PoolKind::Hoisted || lrow.kind == PoolKind::Guard {
+            return lrow.label == rrow.label;
+        }
+        return sugar_static_name(in a, lrow.label, in b, rrow.label);
+    }
+    left == right
+}
+
+fn sugar_words(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    n: u64,
+    inout proof: SugarProof
+) -> bool {
+    for i in 0..n {
+        if !sugar_static_word(in a, wrapping_add(x, i), in b, wrapping_add(y, i), inout proof) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_root_word(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    in bindings: ChunkSeq[SugarSymbolPair]
+) -> bool {
+    let tag = a.l.program.tag(x);
+    if tag != b.l.program.tag(y) {
+        return false;
+    }
+    let left = a.l.program.op(x);
+    let right = b.l.program.op(y);
+    if tag == Tag::OptName {
+        if left == 0 || right == 0 {
+            return left == right;
+        }
+        return sugar_local_name(
+            in a,
+            wrapping_u32(wrapping_sub(left, 1)),
+            in b,
+            wrapping_u32(wrapping_sub(right, 1)),
+            in bindings
+        );
+    }
+    tag == Tag::Name
+        && sugar_local_name(in a, wrapping_u32(left), in b, wrapping_u32(right), in bindings)
+}
+
+fn sugar_pattern(
+    in a: LintWorld,
+    inout x: u64,
+    in b: LintWorld,
+    inout y: u64,
+    inout bindings: ChunkSeq[SugarSymbolPair],
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    if depth > SUGAR_PROOF_DEPTH || !sugar_static_word(in a, x, in b, y, inout proof) {
+        return false;
+    }
+    let kind = a.l.program.op(x);
+    // Pattern opcode followed by the source span.
+    x = wrapping_add(x, wrapping_add(1, SUGAR_PATTERN_SPANS));
+    y = wrapping_add(y, wrapping_add(1, SUGAR_PATTERN_SPANS));
+    if kind == Pat::Bind {
+        let paired = sugar_bind(
+            inout bindings,
+            wrapping_u32(a.l.program.op(x)),
+            wrapping_u32(b.l.program.op(y))
+        );
+        x = wrapping_add(x, 1);
+        y = wrapping_add(y, 1);
+        return paired;
+    }
+    if kind == Pat::Literal {
+        let paired = sugar_words(in a, x, in b, y, 3, inout proof);
+        x = wrapping_add(x, 3);
+        y = wrapping_add(y, 3);
+        return paired;
+    }
+    if kind == Pat::Range {
+        return sugar_pattern(
+            in a,
+            inout x,
+            in b,
+            inout y,
+            inout bindings,
+            wrapping_add(depth, 1),
+            inout proof
+        )
+            && sugar_pattern(
+                in a,
+                inout x,
+                in b,
+                inout y,
+                inout bindings,
+                wrapping_add(depth, 1),
+                inout proof
+            );
+    }
+    if kind == Pat::Tuple || kind == Pat::Constructor {
+        if kind == Pat::Constructor {
+            if !sugar_words(in a, x, in b, y, 2, inout proof) {
+                return false;
+            }
+            x = wrapping_add(x, 2);
+            y = wrapping_add(y, 2);
+        }
+        if !sugar_static_word(in a, x, in b, y, inout proof) {
+            return false;
+        }
+        let count = a.l.program.op(x);
+        x = wrapping_add(x, 1);
+        y = wrapping_add(y, 1);
+        for i in 0..count {
+            if kind == Pat::Constructor {
+                if !sugar_static_word(in a, x, in b, y, inout proof) {
+                    return false;
+                }
+                x = wrapping_add(x, 1);
+                y = wrapping_add(y, 1);
+            }
+            if !sugar_pattern(
+                in a,
+                inout x,
+                in b,
+                inout y,
+                inout bindings,
+                wrapping_add(depth, 1),
+                inout proof
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn sugar_nested_prefix(in names: Names, symbol: u32, prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    if names.size(symbol) <= bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if names.byte(symbol, i) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_nested_index(in world: LintWorld, body: u64, prefix: Str, inout proof: SugarProof) -> u64 {
+    let expr = world.l.ast.ex(body);
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in prefix.as_bytes());
+    push_decimal(inout name, expr.s0);
+    name.push(SUGAR_NESTED_SEPARATOR);
+    push_decimal(inout name, expr.s1);
+    let symbol = world.l.ctx.names.lookup(in name.as_slice());
+    if symbol == SUGAR_NO_TYPE {
+        return SUGAR_NO_INDEX;
+    }
+    for i in 0..world.l.program.fn_count() {
+        if !sugar_debit(inout proof) {
+            return SUGAR_NO_INDEX;
+        }
+        if world.l.program.function(i).name == symbol {
+            return i;
+        }
+    }
+    SUGAR_NO_INDEX
+}
+
+fn sugar_nested_body(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    prefix: Str,
+    owner: SugarSymbolPair,
+    in aliases: ChunkSeq[SugarSymbolPair],
+    in patterns: ChunkSeq[SugarSymbolPair],
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    let li = sugar_nested_index(in a, x, prefix, inout proof);
+    let ri = sugar_nested_index(in b, y, prefix, inout proof);
+    if li == SUGAR_NO_INDEX || ri == SUGAR_NO_INDEX {
+        return false;
+    }
+    let left = a.l.program.function(li);
+    let right = b.l.program.function(ri);
+    // An explicit return in a handled body leaves its enclosing function.
+    // A closure or handler clause instead has its own lifted owner.
+    let exit_owner = if prefix.as_bytes().eq(in SUGAR_HANDLER_BODY_PREFIX.as_bytes()) {
+        owner
+    } else {
+        SugarSymbolPair { before: left.name, after: right.name }
+    };
+    sugar_function(
+        in a,
+        left,
+        in b,
+        right,
+        exit_owner,
+        in aliases,
+        in patterns,
+        wrapping_add(depth, 1),
+        inout proof
+    )
+}
+
+fn sugar_closure_index(in world: LintWorld, pool: u64, inout proof: SugarProof) -> u64 {
+    for i in 0..world.l.ast.exs.len() {
+        if !sugar_debit(inout proof) {
+            return SUGAR_NO_INDEX;
+        }
+        let expr = world.l.ast.ex(i);
+        if expr.kind == SUGAR_EXPR_CLOSURE && expr.a == pool {
+            return i;
+        }
+    }
+    SUGAR_NO_INDEX
+}
+
+// Box drop elaboration consults whether the closure literal was a direct
+// call argument before deciding whether its captured places are lent.
+fn sugar_closure_use(
+    in world: LintWorld,
+    closure: u64,
+    inout proof: SugarProof
+) -> Option[SugarClosureUse] {
+    let mut use_site = SugarClosureUse { argument: SUGAR_NO_INDEX, callee: SUGAR_NO_TYPE };
+    for i in 0..world.l.ast.exs.len() {
+        if !sugar_debit(inout proof) {
+            return Option::None;
+        }
+        let call = world.l.ast.ex(i);
+        if call.kind != SUGAR_EXPR_CALL {
+            continue;
+        }
+        for j in 0..call.n {
+            if !sugar_debit(inout proof) {
+                return Option::None;
+            }
+            let at = wrapping_add(
+                call.b,
+                wrapping_add(wrapping_mul(j, SUGAR_AST_ARGUMENT_WORDS), SUGAR_AST_ARGUMENT_EXPR)
+            );
+            if world.l.ast.x(at) == closure {
+                let callee = world.l.ast.ex(call.a);
+                if use_site.argument != SUGAR_NO_INDEX || callee.kind != SUGAR_EXPR_NAME {
+                    return Option::None;
+                }
+                use_site = SugarClosureUse { argument: j, callee: wrapping_u32(callee.a) };
+            }
+        }
+    }
+    Option::Some(use_site)
+}
+
+fn sugar_closure_lending(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    inout proof: SugarProof
+) -> Option[bool] {
+    let left = sugar_closure_use(in a, x, inout proof)?;
+    let right = sugar_closure_use(in b, y, inout proof)?;
+    Option::Some(
+        left.argument == right.argument && sugar_static_name(in a, left.callee, in b, right.callee)
+    )
+}
+
+fn sugar_handler_index(in world: LintWorld, pool: u64, inout proof: SugarProof) -> u64 {
+    for i in 0..world.l.ast.hds.len() {
+        if !sugar_debit(inout proof) {
+            return SUGAR_NO_INDEX;
+        }
+        if world.l.ast.handler(i).pool == pool {
+            return i;
+        }
+    }
+    SUGAR_NO_INDEX
+}
+
+// Lifted signatures list only bindings, so compare the removed pattern
+// skeleton that the handler dispatcher still uses.
+fn sugar_handler_pattern(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    rename: bool,
+    inout bindings: ChunkSeq[SugarSymbolPair],
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    if depth >= SUGAR_PROOF_DEPTH || !sugar_debit(inout proof) {
+        return false;
+    }
+    if x == SUGAR_NO_INDEX || y == SUGAR_NO_INDEX {
+        return x == y;
+    }
+    let left = a.l.ast.pt(x);
+    let right = b.l.ast.pt(y);
+    if left.kind != right.kind {
+        return false;
+    }
+    if left.kind == Pat::Wild {
+        return true;
+    }
+    if left.kind == Pat::Bind {
+        let lx = wrapping_u32(left.a);
+        let rx = wrapping_u32(right.a);
+        return left.b == right.b && if rename {
+            sugar_bind(inout bindings, lx, rx)
+        } else {
+            sugar_static_name(in a, lx, in b, rx)
+        };
+    }
+    if left.kind == Pat::Literal {
+        if left.a != right.a || left.c != right.c {
+            return false;
+        }
+        if left.a == Lit::String || left.a == Lit::ByteString {
+            return sugar_static_name(in a, wrapping_u32(left.b), in b, wrapping_u32(right.b));
+        }
+        return left.b == right.b;
+    }
+    let next = wrapping_add(depth, 1);
+    if left.kind == Pat::Range {
+        return sugar_handler_pattern(
+            in a,
+            left.a,
+            in b,
+            right.a,
+            rename,
+            inout bindings,
+            next,
+            inout proof
+        )
+            && sugar_handler_pattern(
+                in a,
+                left.b,
+                in b,
+                right.b,
+                rename,
+                inout bindings,
+                next,
+                inout proof
+            );
+    }
+    if left.n != right.n || (left.kind != Pat::Constructor && left.kind != Pat::Tuple) {
+        return false;
+    }
+    let named = left.kind == Pat::Constructor;
+    if named
+        && (left.c != right.c
+            || !sugar_static_name(in a, wrapping_u32(left.a), in b, wrapping_u32(right.a)))
+    {
+        return false;
+    }
+    let mut at = left.b;
+    let mut bt = right.b;
+    for i in 0..left.n {
+        if named {
+            let lx = wrapping_u32(a.l.ast.px(at));
+            let rx = wrapping_u32(b.l.ast.px(bt));
+            if (lx != SUGAR_NO_TYPE || rx != SUGAR_NO_TYPE)
+                && !sugar_static_name(in a, lx, in b, rx)
+            {
+                return false;
+            }
+            at = wrapping_add(at, 1);
+            bt = wrapping_add(bt, 1);
+        }
+        if !sugar_handler_pattern(
+            in a,
+            a.l.ast.px(at),
+            in b,
+            b.l.ast.px(bt),
+            rename,
+            inout bindings,
+            next,
+            inout proof
+        ) {
+            return false;
+        }
+        at = wrapping_add(at, 1);
+        bt = wrapping_add(bt, 1);
+    }
+    true
+}
+
+fn sugar_generated_relay(in names: Names, effect: u32, label: u32) -> bool {
+    if !sugar_nested_prefix(in names, label, SUGAR_RELAY_MARK_PREFIX) {
+        return false;
+    }
+    let prefix = SUGAR_RELAY_MARK_PREFIX.as_bytes();
+    let mut at = prefix.len();
+    let label_size = names.size(label);
+    // The fresh namespace and the invocation number are decimal, each
+    // followed by an underscore.
+    for component in 0..2 {
+        let first = at;
+        while at < label_size
+            && names.byte(label, at) >= SUGAR_ASCII_ZERO
+            && names.byte(label, at) <= SUGAR_ASCII_NINE
+        {
+            at = wrapping_add(at, 1);
+        }
+        if at == first || at >= label_size || names.byte(label, at) != SUGAR_NESTED_SEPARATOR {
+            return false;
+        }
+        at = wrapping_add(at, 1);
+    }
+    let operation = SUGAR_RELAY_OPERATION.as_bytes();
+    if wrapping_add(at, operation.len()) != label_size {
+        return false;
+    }
+    for i in 0..operation.len() {
+        if names.byte(label, wrapping_add(at, i)) != operation.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    let mut leaf = ChunkSeq::new[u8]();
+    leaf.extend(in SUGAR_RELAY_EFFECT_PREFIX.as_bytes());
+    for i in 0..at {
+        leaf.push(names.byte(label, i));
+    }
+    if names.spells(effect, in leaf.as_slice()) {
+        return true;
+    }
+    // Package assembly escapes underscores within a component and joins
+    // components with a double underscore. Match the whole final component.
+    let mut suffix = ChunkSeq::new[u8]();
+    suffix.extend(in SUGAR_MANGLED_SEPARATOR.as_bytes());
+    for byte in leaf.as_slice() {
+        if byte == SUGAR_NESTED_SEPARATOR {
+            suffix.extend(in SUGAR_MANGLED_UNDERSCORE.as_bytes());
+        } else {
+            suffix.push(byte);
+        }
+    }
+    let effect_size = names.size(effect);
+    if effect_size <= suffix.len() {
+        return false;
+    }
+    let start = wrapping_sub(effect_size, suffix.len());
+    for i in 0..suffix.len() {
+        if names.byte(effect, wrapping_add(start, i)) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_private_effect(in a: LintWorld, effect: u32) -> bool {
+    for private in a.private_effects.as_slice() {
+        if private == effect {
+            return true;
+        }
+    }
+    false
+}
+
+fn sugar_relay_endpoint(
+    in a: LintWorld,
+    effect: u32,
+    label: u32,
+    start: u64,
+    count: u64,
+    implicit: u32
+) -> Option[SugarRelayEndpoint] {
+    let index = a.l.ast.effect_index(effect);
+    if label == 0 || index == SUGAR_NO_INDEX || !sugar_private_effect(in a, effect) {
+        return Option::None;
+    }
+    let decl = a.l.ast.effect_decl(index);
+    if decl.linear || decl.op_count != 1 || decl.generic_count != count || count > 1 {
+        return Option::None;
+    }
+    let op = a.l.ast.eop(decl.op_start);
+    if !a.l.ctx.names.spells(op.name, in SUGAR_RELAY_OPERATION.as_bytes())
+        || op.param_count != 1
+        || a.l.ctx.types.name(op.result) != a.l.ctx.world.k.never
+        || a.l.ctx.types.arity(op.result) != 0
+    {
+        return Option::None;
+    }
+    let param = a.l.ast.param(op.param_start);
+    if param.pass != TyPass::Sink || param.proj_count != 0 {
+        return Option::None;
+    }
+    let mut payload = param.ty;
+    if count == 1 {
+        if a.l.ctx.types.name(param.ty) != a.l.ast.egen(decl.generic_start)
+            || a.l.ctx.types.arity(param.ty) != 0
+        {
+            return Option::None;
+        }
+        payload = wrapping_u32(a.l.ast.x(start));
+    }
+    if payload == SUGAR_NO_TYPE || a.l.ctx.types.node(payload).kind == TyKind::Infer {
+        return Option::None;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    a.l.ctx.names.write(effect, inout path);
+    path.extend(in SUGAR_RELAY_SUFFIX.as_bytes());
+    let operation = a.l.ctx.names.lookup(in path.as_slice());
+    if operation == SUGAR_NO_TYPE || a.l.ast.fn_index(operation) != SUGAR_NO_INDEX {
+        return Option::None;
+    }
+    Option::Some(SugarRelayEndpoint {
+        effect,
+        operation,
+        label: wrapping_sub(label, 1),
+        implicit,
+        payload,
+        arity: count
+    })
+}
+
+fn sugar_handler(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    left_start: u64,
+    right_start: u64,
+    owner: SugarSymbolPair,
+    in aliases: ChunkSeq[SugarSymbolPair],
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    let li = sugar_handler_index(in a, x, inout proof);
+    let ri = sugar_handler_index(in b, y, inout proof);
+    if li == SUGAR_NO_INDEX || ri == SUGAR_NO_INDEX {
+        return false;
+    }
+    let l = a.l.ast.handler(li);
+    let r = b.l.ast.handler(ri);
+    let mut patterns = ChunkSeq::new[SugarSymbolPair]();
+    if l.has_state != r.has_state
+        || l.op_count != r.op_count
+        || !sugar_type(in a, l.outgoing, in b, r.outgoing, 0, inout proof)
+    {
+        return false;
+    }
+    if l.has_state
+        && !sugar_handler_pattern(
+            in a,
+            l.state_pattern,
+            in b,
+            r.state_pattern,
+            false,
+            inout patterns,
+            0,
+            inout proof
+        )
+    {
+        return false;
+    }
+    let scope = proof.capabilities.len();
+    let relay_scope = proof.relays.len();
+    let left_cap = region_identity_lookup(in a.l.ctx.names, left_start);
+    let right_cap = region_identity_lookup(in b.l.ctx.names, right_start);
+    let same_effect = sugar_static_name(in a, l.eff_name, in b, r.eff_name)
+        && sugar_optional_name(in a, widen_u64(l.label), in b, widen_u64(r.label));
+    if same_effect {
+        if l.arg_ty_count != r.arg_ty_count {
+            return false;
+        }
+        for i in 0..l.arg_ty_count {
+            let lt = wrapping_u32(a.l.ast.x(wrapping_add(l.arg_ty_start, i)));
+            let rt = wrapping_u32(b.l.ast.x(wrapping_add(r.arg_ty_start, i)));
+            if !sugar_type(in a, lt, in b, rt, 0, inout proof) {
+                return false;
+            }
+        }
+    } else {
+        if l.has_state || l.op_count != 1 {
+            return false;
+        }
+        let left = sugar_relay_endpoint(
+            in a,
+            l.eff_name,
+            l.label,
+            l.arg_ty_start,
+            l.arg_ty_count,
+            left_cap
+        );
+        let right = sugar_relay_endpoint(
+            in b,
+            r.eff_name,
+            r.label,
+            r.arg_ty_start,
+            r.arg_ty_count,
+            right_cap
+        );
+        let before = match left {
+            Option::Some(endpoint) => endpoint,
+            Option::None => return false,
+        };
+        let after = match right {
+            Option::Some(endpoint) => endpoint,
+            Option::None => return false,
+        };
+        let generated = (before.arity == 1
+            && sugar_generated_relay(in a.l.ctx.names, before.effect, before.label))
+            || (after.arity == 1
+                && sugar_generated_relay(in b.l.ctx.names, after.effect, after.label));
+        if !generated
+            || !sugar_type(in a, before.payload, in b, after.payload, 0, inout proof)
+            || !sugar_bind(inout proof.capabilities, before.label, after.label)
+        {
+            return false;
+        }
+        proof.relays.push(SugarRelay { before, after });
+    }
+    if left_cap != SUGAR_NO_TYPE
+        && right_cap != SUGAR_NO_TYPE
+        && !sugar_bind(inout proof.capabilities, left_cap, right_cap)
+    {
+        return false;
+    }
+    if !sugar_nested_body(
+        in a,
+        l.body,
+        in b,
+        r.body,
+        SUGAR_HANDLER_BODY_PREFIX,
+        owner,
+        in aliases,
+        in patterns,
+        depth,
+        inout proof
+    ) {
+        return false;
+    }
+    proof.capabilities.truncate(scope);
+    proof.relays.truncate(relay_scope);
+    for i in 0..wrapping_add(l.op_count, 1) {
+        let lc = a.l.ast.clause(wrapping_add(l.return_clause, i));
+        let rc = b.l.ast.clause(wrapping_add(r.return_clause, i));
+        if lc.pattern_count != rc.pattern_count
+            || !sugar_static_name(in a, lc.name, in b, rc.name)
+        {
+            return false;
+        }
+        patterns.clear();
+        for j in 0..lc.pattern_count {
+            let lp = a.l.ast.x(wrapping_add(lc.pattern_start, j));
+            let rp = b.l.ast.x(wrapping_add(rc.pattern_start, j));
+            if !sugar_handler_pattern(
+                in a,
+                lp,
+                in b,
+                rp,
+                !l.has_state,
+                inout patterns,
+                0,
+                inout proof
+            ) {
+                return false;
+            }
+        }
+        if !sugar_nested_body(
+            in a,
+            lc.body,
+            in b,
+            rc.body,
+            SUGAR_HANDLER_CLAUSE_PREFIX,
+            owner,
+            in aliases,
+            in patterns,
+            depth,
+            inout proof
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+// put_aliases writes (source name, checked slot) pairs sorted by source
+// spelling. Alpha conversion may permute these pairs, but a capture must
+// still refer to the very same slot in the enclosing checked environment.
+const SUGAR_ALIAS_WORDS: u64 = 2;
+
+fn sugar_aliases(
+    in a: LintWorld,
+    l: InstRow,
+    in b: LintWorld,
+    r: InstRow,
+    pool: u64,
+    in bindings: ChunkSeq[SugarSymbolPair],
+    inout aliases: ChunkSeq[SugarSymbolPair],
+    inout proof: SugarProof
+) -> bool {
+    let count_at = wrapping_add(pool, 1);
+    if count_at >= l.n {
+        return false;
+    }
+    let la = wrapping_add(l.a, count_at);
+    let ra = wrapping_add(r.a, count_at);
+    let count = a.l.program.op(la);
+    if count != b.l.program.op(ra) || count > l.n / SUGAR_ALIAS_WORDS {
+        return false;
+    }
+    let first = wrapping_add(count_at, 1);
+    let moves = wrapping_add(first, wrapping_mul(count, SUGAR_ALIAS_WORDS));
+    if moves >= l.n {
+        return false;
+    }
+    for i in 0..count {
+        let key = wrapping_add(first, wrapping_mul(i, SUGAR_ALIAS_WORDS));
+        let x = wrapping_add(l.a, key);
+        let mut found = false;
+        for j in 0..count {
+            if !sugar_debit(inout proof) {
+                return false;
+            }
+            let y = wrapping_add(wrapping_add(r.a, first), wrapping_mul(j, SUGAR_ALIAS_WORDS));
+            if !sugar_root_word(in a, wrapping_add(x, 1), in b, wrapping_add(y, 1), in bindings) {
+                continue;
+            }
+            if found
+                || a.l.program.tag(x) != Tag::Name
+                || b.l.program.tag(y) != Tag::Name
+                || !sugar_bind(
+                    inout aliases,
+                    wrapping_u32(a.l.program.op(x)),
+                    wrapping_u32(b.l.program.op(y))
+                )
+            {
+                return false;
+            }
+            found = true;
+        }
+        if !found {
+            return false;
+        }
+    }
+    // Move order and projected paths are observable. Do not sort these.
+    if aliases.len() != count
+        || !sugar_static_word(
+            in a,
+            wrapping_add(l.a, moves),
+            in b,
+            wrapping_add(r.a, moves),
+            inout proof
+        )
+    {
+        return false;
+    }
+    let mut index = wrapping_add(moves, 1);
+    while index < l.n {
+        let x = wrapping_add(l.a, index);
+        let y = wrapping_add(r.a, index);
+        if wrapping_add(index, 1) >= l.n
+            || !sugar_root_word(in a, x, in b, y, in bindings)
+            || !sugar_static_word(in a, wrapping_add(x, 1), in b, wrapping_add(y, 1), inout proof)
+        {
+            return false;
+        }
+        index = wrapping_add(index, SUGAR_ALIAS_WORDS);
+    }
+    true
+}
+
+fn sugar_link(
+    in a: LintWorld,
+    in b: LintWorld,
+    l: InstRow,
+    r: InstRow,
+    in bindings: ChunkSeq[SugarSymbolPair],
+    owner: SugarSymbolPair,
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    let slot = if l.op == Op::Handle {
+        SUGAR_HANDLER_POOL
+    } else {
+        SUGAR_CLOSURE_POOL
+    };
+    let x = wrapping_add(l.a, slot);
+    let y = wrapping_add(r.a, slot);
+    let li = a.l.program.op(x);
+    let ri = b.l.program.op(y);
+    if !sugar_debit(inout proof)
+        || a.l.program.tag(x) != Tag::Pool
+        || b.l.program.tag(y) != Tag::Pool
+        || li >= a.l.program.pool_count()
+        || ri >= b.l.program.pool_count()
+        || a.l.program.pool_row(li).kind != PoolKind::Expr
+        || b.l.program.pool_row(ri).kind != PoolKind::Expr
+    {
+        return false;
+    }
+    let mut aliases = ChunkSeq::new[SugarSymbolPair]();
+    if !sugar_aliases(in a, l, in b, r, slot, in bindings, inout aliases, inout proof) {
+        return false;
+    }
+    if l.op == Op::Handle {
+        return sugar_handler(in a, li, in b, ri, l.s0, r.s0, owner, in aliases, depth, inout proof);
+    }
+    let lc = sugar_closure_index(in a, li, inout proof);
+    let rc = sugar_closure_index(in b, ri, inout proof);
+    if lc == SUGAR_NO_INDEX || rc == SUGAR_NO_INDEX {
+        return false;
+    }
+    if a.l.ctx.world.box_active
+        && !sugar_closure_lending(in a, lc, in b, rc, inout proof).unwrap_or(false)
+    {
+        return false;
+    }
+    let left = a.l.ast.ex(lc);
+    let right = b.l.ast.ex(rc);
+    if left.n != right.n {
+        return false;
+    }
+    let mut patterns = ChunkSeq::new[SugarSymbolPair]();
+    for i in 0..left.n {
+        let lp = a.l.ast.param(wrapping_add(left.b, i));
+        let rp = b.l.ast.param(wrapping_add(right.b, i));
+        if !sugar_debit(inout proof) || !sugar_bind(inout patterns, lp.name, rp.name) {
+            return false;
+        }
+    }
+    sugar_nested_body(
+        in a,
+        a.l.ast.ex(lc).c,
+        in b,
+        b.l.ast.ex(rc).c,
+        SUGAR_CLOSURE_PREFIX,
+        owner,
+        in aliases,
+        in patterns,
+        depth,
+        inout proof
+    )
+}
+
+fn sugar_write_root(in names: Names, place: u32, root: u32) -> bool {
+    let count = names.size(root);
+    let size = names.size(place);
+    if count == 0
+        || count > size
+        || (count < size && names.byte(place, count) != SUGAR_FIELD_SEPARATOR)
+    {
+        return false;
+    }
+    for i in 0..count {
+        if names.byte(place, i) != names.byte(root, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_write_place(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    in bindings: ChunkSeq[SugarSymbolPair]
+) -> bool {
+    if a.l.program.tag(x) != Tag::Name || b.l.program.tag(y) != Tag::Name {
+        return false;
+    }
+    let left = wrapping_u32(a.l.program.op(x));
+    let right = wrapping_u32(b.l.program.op(y));
+    for pair in bindings.as_slice() {
+        let lm = sugar_write_root(in a.l.ctx.names, left, pair.before);
+        let rm = sugar_write_root(in b.l.ctx.names, right, pair.after);
+        if lm || rm {
+            if !lm || !rm {
+                return false;
+            }
+            let la = a.l.ctx.names.size(pair.before);
+            let ra = b.l.ctx.names.size(pair.after);
+            let count = wrapping_sub(a.l.ctx.names.size(left), la);
+            if count != wrapping_sub(b.l.ctx.names.size(right), ra) {
+                return false;
+            }
+            for i in 0..count {
+                if a.l.ctx.names.byte(left, wrapping_add(la, i))
+                    != b.l.ctx.names.byte(right, wrapping_add(ra, i))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    sugar_static_name(in a, left, in b, right)
+}
+
+fn sugar_callable(
+    in a: LintWorld,
+    x: u32,
+    in b: LintWorld,
+    y: u32,
+    inout proof: SugarProof
+) -> bool {
+    if !sugar_static_name(in a, x, in b, y)
+        || a.l.ctx.world.is_worker_function(x) != b.l.ctx.world.is_worker_function(y)
+    {
+        return false;
+    }
+    let left_index = a.l.ast.fn_index(x);
+    let right_index = b.l.ast.fn_index(y);
+    if left_index == SUGAR_NO_INDEX || right_index == SUGAR_NO_INDEX {
+        return left_index == right_index;
+    }
+    let left = a.l.ast.function(left_index);
+    let right = b.l.ast.function(right_index);
+    // The identity of a checked helper includes its formal borrow
+    // contract. Argument words alone omit unselected sibling fields and
+    // cannot distinguish two mixed projections on the same root.
+    if left.param_count != right.param_count || left.generic_count != right.generic_count {
+        return false;
+    }
+    for i in 0..left.generic_count {
+        let lp = a.l.ast.generic(wrapping_add(left.generic_start, i));
+        let rp = b.l.ast.generic(wrapping_add(right.generic_start, i));
+        if !sugar_debit(inout proof) || lp.is_row != rp.is_row || lp.bound != rp.bound {
+            return false;
+        }
+    }
+    for i in 0..left.param_count {
+        let lp = a.l.ast.param(wrapping_add(left.param_start, i));
+        let rp = b.l.ast.param(wrapping_add(right.param_start, i));
+        if lp.pass != rp.pass
+            || lp.proj_count != rp.proj_count
+            || !sugar_type(in a, lp.ty, in b, rp.ty, 0, inout proof)
+        {
+            return false;
+        }
+        for j in 0..lp.proj_count {
+            let lx = wrapping_add(lp.proj_start, j);
+            let ry = wrapping_add(rp.proj_start, j);
+            let path = a.l.ast.path(a.l.ast.proj(lx));
+            let other = b.l.ast.path(b.l.ast.proj(ry));
+            if !sugar_debit(inout proof)
+                || path.n != other.n
+                || a.l.ast.projection_pass(lx, lp.pass) != b.l.ast.projection_pass(ry, rp.pass)
+            {
+                return false;
+            }
+            for k in 0..path.n {
+                if !sugar_debit(inout proof)
+                    || !sugar_static_name(
+                        in a,
+                        a.l.ast.psym(wrapping_add(path.a, k)),
+                        in b,
+                        b.l.ast.psym(wrapping_add(other.a, k))
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    sugar_static_name(in a, left.name, in b, right.name)
+        && left.has_body == right.has_body
+        && left.constant == right.constant
+        && left.cap_count == right.cap_count
+        && sugar_type(in a, left.result, in b, right.result, 0, inout proof)
+        && sugar_type(in a, left.effects, in b, right.effects, 0, inout proof)
+}
+
+fn sugar_read_reference(
+    in a: LintWorld,
+    x: u32,
+    in b: LintWorld,
+    y: u32,
+    in bindings: ChunkSeq[SugarSymbolPair],
+    inout proof: SugarProof
+) -> bool {
+    for pair in bindings.as_slice() {
+        if pair.before == x || pair.after == y {
+            return pair.before == x && pair.after == y;
+        }
+    }
+    sugar_callable(in a, x, in b, y, inout proof)
+}
+
+fn sugar_relay_call(
+    in a: LintWorld,
+    l: InstRow,
+    in b: LintWorld,
+    r: InstRow,
+    in proof: SugarProof
+) -> bool {
+    if proof.relays.len() == 0 || l.n <= SUGAR_CALL_HEADER || r.n <= SUGAR_CALL_HEADER {
+        return false;
+    }
+    let lx = wrapping_add(l.a, wrapping_sub(l.n, 1));
+    let rx = wrapping_add(r.a, wrapping_sub(r.n, 1));
+    if a.l.program.tag(lx) != Tag::OptName
+        || b.l.program.tag(rx) != Tag::OptName
+        || a.l.program.op(wrapping_add(l.a, 1)) != 1
+        || b.l.program.op(wrapping_add(r.a, 1)) != 1
+        || a.l.program.op(wrapping_add(l.a, SUGAR_CALL_HEADER)) != TyPass::Sink
+        || b.l.program.op(wrapping_add(r.a, SUGAR_CALL_HEADER)) != TyPass::Sink
+    {
+        return false;
+    }
+    for relay in proof.relays.as_slice() {
+        if a.l.program.op(l.a) == widen_u64(relay.before.operation)
+            && b.l.program.op(r.a) == widen_u64(relay.after.operation)
+            && sugar_relay_label(relay.before, a.l.program.op(lx))
+            && sugar_relay_label(relay.after, b.l.program.op(rx))
+        {
+            return sugar_capability(in a, a.l.program.op(lx), in b, b.l.program.op(rx), in proof);
+        }
+    }
+    false
+}
+
+fn sugar_instruction(
+    in a: LintWorld,
+    l: InstRow,
+    in b: LintWorld,
+    r: InstRow,
+    inout bindings: ChunkSeq[SugarSymbolPair],
+    owner: SugarSymbolPair,
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    if !sugar_debit(inout proof)
+        || l.op != r.op
+        || l.dest != r.dest
+        || l.n != r.n
+        || l.has_token != r.has_token
+        || l.tin != r.tin
+        || l.tout != r.tout
+        || l.fallible != r.fallible
+        || !sugar_type(in a, l.ty, in b, r.ty, 0, inout proof)
+    {
+        return false;
+    }
+    let relay = l.op == Op::Call && sugar_relay_call(in a, l, in b, r, in proof);
+    if l.op == Op::Call && !relay {
+        let raw_left = wrapping_u32(a.l.program.op(l.a));
+        let raw_right = wrapping_u32(b.l.program.op(r.a));
+        let name_left = a.l.ctx.world.borrowed_text_target(raw_left);
+        let name_right = b.l.ctx.world.borrowed_text_target(raw_right);
+        let utf8 = raw_left == a.l.ctx.world.native_utf8_constructor;
+        if !sugar_callable(in a, name_left, in b, name_right, inout proof)
+            || a.l.ctx.world.atomic_builtin(raw_left) != b.l.ctx.world.atomic_builtin(raw_right)
+            || a.l.ctx.world.is_worker_function(raw_left)
+                != b.l.ctx.world.is_worker_function(raw_right)
+            || utf8 != (raw_right == b.l.ctx.world.native_utf8_constructor)
+            || (utf8
+                && !sugar_callable(
+                    in a,
+                    a.l.ctx.world.native_utf8_validator,
+                    in b,
+                    b.l.ctx.world.native_utf8_validator,
+                    inout proof
+                ))
+        {
+            return false;
+        }
+    } else if l.op == Op::Read
+        && l.ty != SUGAR_NO_TYPE
+        && a.l.ctx.types.node(l.ty).kind == TyKind::Fn
+        && !sugar_read_reference(
+            in a,
+            wrapping_u32(a.l.program.op(l.a)),
+            in b,
+            wrapping_u32(b.l.program.op(r.a)),
+            in bindings,
+            inout proof
+        )
+    {
+        return false;
+    }
+    if l.op == Op::Bind {
+        if !sugar_static_word(in a, l.a, in b, r.a, inout proof) {
+            return false;
+        }
+        let mut x = wrapping_add(l.a, 1);
+        let mut y = wrapping_add(r.a, 1);
+        return sugar_pattern(in a, inout x, in b, inout y, inout bindings, 0, inout proof)
+            && x == wrapping_add(l.a, l.n)
+            && y == wrapping_add(r.a, r.n);
+    }
+    let mut args_end: u64 = 0;
+    if l.op == Op::Call
+        || l.op == Op::Indirect
+        || l.op == Op::Tiled
+        || l.op == Op::Fip
+        || l.op == Op::Seq
+    {
+        args_end = wrapping_add(
+            SUGAR_CALL_HEADER,
+            wrapping_mul(SUGAR_ARGUMENT_WORDS, a.l.program.op(wrapping_add(l.a, 1)))
+        );
+    }
+    for i in 0..l.n {
+        let x = wrapping_add(l.a, i);
+        let y = wrapping_add(r.a, i);
+        let root = (i == 0 && l.op == Op::Read)
+            || (i < args_end && a.l.program.tag(x) == Tag::OptName);
+        let nested_pool = (l.op == Op::Closure && i == SUGAR_CLOSURE_POOL)
+            || (l.op == Op::Handle && i == SUGAR_HANDLER_POOL);
+        if relay && i == 0 {
+            if a.l.program.tag(x) != Tag::Name || b.l.program.tag(y) != Tag::Name {
+                return false;
+            }
+        } else if nested_pool {
+            // The remaining operands are the alias table and ordered moves.
+            return sugar_link(in a, in b, l, r, in bindings, owner, depth, inout proof);
+        } else if l.op == Op::Exit && i == SUGAR_EXIT_OWNER_WORD {
+            if a.l.program.tag(x) != Tag::Name
+                || b.l.program.tag(y) != Tag::Name
+                || a.l.program.op(x) != widen_u64(owner.before)
+                || b.l.program.op(y) != widen_u64(owner.after)
+            {
+                return false;
+            }
+        } else if i == 0 && l.op == Op::Write {
+            if !sugar_debit(inout proof) || !sugar_write_place(in a, x, in b, y, in bindings) {
+                return false;
+            }
+        } else if root {
+            if !sugar_debit(inout proof) || !sugar_root_word(in a, x, in b, y, in bindings) {
+                return false;
+            }
+        } else if (l.op == Op::Call || l.op == Op::Tiled) && wrapping_add(i, 1) == l.n {
+            if !sugar_debit(inout proof)
+                || a.l.program.tag(x) != Tag::OptName
+                || b.l.program.tag(y) != Tag::OptName
+                || !sugar_capability(in a, a.l.program.op(x), in b, b.l.program.op(y), in proof)
+            {
+                return false;
+            }
+        } else if !sugar_static_word(in a, x, in b, y, inout proof) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_term(
+    in a: LintWorld,
+    x0: u64,
+    in b: LintWorld,
+    y0: u64,
+    kind: u8,
+    n: u64,
+    inout proof: SugarProof
+) -> bool {
+    if kind != Term::Match {
+        return sugar_words(in a, x0, in b, y0, n, inout proof);
+    }
+    if !sugar_words(in a, x0, in b, y0, 2, inout proof) {
+        return false;
+    }
+    let mut x = wrapping_add(x0, 2);
+    let mut y = wrapping_add(y0, 2);
+    for i in 0..a.l.program.op(wrapping_add(x0, 1)) {
+        // Dispatch uses only the pattern shape. The arm's Op::Bind pairs its actual slots.
+        let mut arm_bindings = ChunkSeq::new[SugarSymbolPair]();
+        if !sugar_pattern(in a, inout x, in b, inout y, inout arm_bindings, 0, inout proof)
+            || !sugar_static_word(in a, x, in b, y, inout proof)
+        {
+            return false;
+        }
+        x = wrapping_add(x, 1);
+        y = wrapping_add(y, 1);
+    }
+    x == wrapping_add(x0, n) && y == wrapping_add(y0, n)
+}
+
+// Header words before the type are name, pass mode, projection count and
+// the listed paths. Only copied captures may be permuted by lexical sorting.
+const SUGAR_PARAM_TYPE: u64 = 3;
+const SUGAR_PARAM_PROJECTIONS: u64 = 2;
+
+fn sugar_parameter_type(in world: LintWorld, at: u64) -> u64 {
+    let count = world.l.program.op(wrapping_add(at, SUGAR_PARAM_PROJECTIONS));
+    wrapping_add(at, wrapping_add(SUGAR_PARAM_TYPE, count))
+}
+
+fn sugar_next_parameter(in world: LintWorld, at: u64) -> u64 {
+    wrapping_add(sugar_parameter_type(in world, at), wrapping_add(1, SUGAR_PARAMETER_SPANS))
+}
+
+fn sugar_copy_capture(in world: LintWorld, at: u64) -> bool {
+    if world.l.program.op(wrapping_add(at, 1)) != TyPass::Sink
+        || world.l.program.op(wrapping_add(at, SUGAR_PARAM_PROJECTIONS)) != 0
+    {
+        return false;
+    }
+    let ty = wrapping_u32(world.l.program.op(sugar_parameter_type(in world, at)));
+    let bounds = bounds_new();
+    ty != SUGAR_NO_TYPE
+        && read_mode(
+            in world.l.ctx.types,
+            in world.l.ctx.names,
+            in world.l.ctx.world,
+            ty,
+            in bounds
+        )
+            == TyMode::Copy
+}
+
+fn sugar_header(
+    in a: LintWorld,
+    inout x: u64,
+    in b: LintWorld,
+    inout y: u64,
+    in aliases: ChunkSeq[SugarSymbolPair],
+    in patterns: ChunkSeq[SugarSymbolPair],
+    inout bindings: ChunkSeq[SugarSymbolPair],
+    inout proof: SugarProof
+) -> bool {
+    if !sugar_static_word(in a, x, in b, y, inout proof) {
+        return false;
+    }
+    let params = a.l.program.op(x);
+    // Lifted clause headers list free captures before their pattern parameters.
+    // Compare free captures through the enclosing slot bijection. A renamed
+    // parameter must instead be paired by the clause or closure itself.
+    if patterns.len() > params {
+        return false;
+    }
+    let captures = wrapping_sub(params, patterns.len());
+    x = wrapping_add(x, 1);
+    y = wrapping_add(y, 1);
+    let first_capture = y;
+    for i in 0..params {
+        let mut paired = y;
+        if i < captures && aliases.len() != 0 && !sugar_root_word(in a, x, in b, y, in aliases) {
+            if !sugar_copy_capture(in a, x) {
+                return false;
+            }
+            let mut probe = first_capture;
+            for j in 0..captures {
+                if !sugar_debit(inout proof) {
+                    return false;
+                }
+                if sugar_root_word(in a, x, in b, probe, in aliases) {
+                    paired = probe;
+                    break;
+                }
+                probe = sugar_next_parameter(in b, probe);
+            }
+            if !sugar_copy_capture(in b, paired) {
+                return false;
+            }
+        }
+        let left = wrapping_u32(a.l.program.op(x));
+        let right = wrapping_u32(b.l.program.op(paired));
+        if i < captures {
+            if !sugar_debit(inout proof) || !sugar_root_word(in a, x, in b, paired, in aliases) {
+                return false;
+            }
+        } else {
+            match patterns.try_get(wrapping_sub(i, captures)) {
+                Option::Some(pattern) => {
+                    if a.l.program.tag(x) != Tag::Name
+                        || b.l.program.tag(y) != Tag::Name
+                        || left != pattern.before
+                        || right != pattern.after
+                    {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+        }
+        if !sugar_words(in a, wrapping_add(x, 1), in b, wrapping_add(paired, 1), 2, inout proof)
+            || !sugar_bind(inout bindings, left, right)
+        {
+            return false;
+        }
+        let type_at = sugar_parameter_type(in a, x);
+        let fields = wrapping_add(x, SUGAR_PARAM_TYPE);
+        if !sugar_words(
+            in a,
+            fields,
+            in b,
+            wrapping_add(paired, SUGAR_PARAM_TYPE),
+            wrapping_add(wrapping_sub(type_at, fields), 1),
+            inout proof
+        ) {
+            return false;
+        }
+        // The last two parameter words record its source span.
+        x = sugar_next_parameter(in a, x);
+        y = sugar_next_parameter(in b, y);
+    }
+    // Return type, effect row, and region bounds.
+    if !sugar_words(in a, x, in b, y, 3, inout proof) {
+        return false;
+    }
+    let bounds = wrapping_mul(2, a.l.program.op(wrapping_add(x, 2)));
+    x = wrapping_add(x, 3);
+    y = wrapping_add(y, 3);
+    if !sugar_words(in a, x, in b, y, wrapping_add(bounds, 1), inout proof) {
+        return false;
+    }
+    x = wrapping_add(x, bounds);
+    y = wrapping_add(y, bounds);
+    let external = a.l.program.op(x);
+    x = wrapping_add(x, 1);
+    y = wrapping_add(y, 1);
+    for i in 0..external {
+        if !sugar_debit(inout proof) || !sugar_root_word(in a, x, in b, y, in bindings) {
+            return false;
+        }
+        x = wrapping_add(x, 1);
+        y = wrapping_add(y, 1);
+    }
+    if !sugar_static_word(in a, x, in b, y, inout proof) {
+        return false;
+    }
+    let values = wrapping_add(1, wrapping_mul(2, a.l.program.op(x)));
+    if !sugar_words(in a, x, in b, y, values, inout proof) {
+        return false;
+    }
+    x = wrapping_add(x, values);
+    y = wrapping_add(y, values);
+    true
+}
+
+fn sugar_locals(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    in bindings: ChunkSeq[SugarSymbolPair],
+    inout proof: SugarProof
+) -> bool {
+    if !sugar_static_word(in a, x, in b, y, inout proof) {
+        return false;
+    }
+    let count = a.l.program.op(x);
+    for i in 0..count {
+        let left = wrapping_add(x, wrapping_add(1, wrapping_mul(i, 2)));
+        let mut found = false;
+        for j in 0..count {
+            let right = wrapping_add(y, wrapping_add(1, wrapping_mul(j, 2)));
+            if !sugar_debit(inout proof) {
+                return false;
+            }
+            if sugar_root_word(in a, left, in b, right, in bindings) {
+                if found
+                    || !sugar_static_word(
+                        in a,
+                        wrapping_add(left, 1),
+                        in b,
+                        wrapping_add(right, 1),
+                        inout proof
+                    )
+                {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_function_name(in a: LintWorld, x: u32, in b: LintWorld, y: u32) -> bool {
+    if sugar_static_name(in a, x, in b, y) {
+        return true;
+    }
+    (sugar_nested_prefix(in a.l.ctx.names, x, SUGAR_CLOSURE_PREFIX)
+        && sugar_nested_prefix(in b.l.ctx.names, y, SUGAR_CLOSURE_PREFIX))
+        || (sugar_nested_prefix(in a.l.ctx.names, x, SUGAR_HANDLER_BODY_PREFIX)
+            && sugar_nested_prefix(in b.l.ctx.names, y, SUGAR_HANDLER_BODY_PREFIX))
+        || (sugar_nested_prefix(in a.l.ctx.names, x, SUGAR_HANDLER_CLAUSE_PREFIX)
+            && sugar_nested_prefix(in b.l.ctx.names, y, SUGAR_HANDLER_CLAUSE_PREFIX))
+}
+
+fn sugar_function(
+    in a: LintWorld,
+    l: FnRow,
+    in b: LintWorld,
+    r: FnRow,
+    owner: SugarSymbolPair,
+    in aliases: ChunkSeq[SugarSymbolPair],
+    in patterns: ChunkSeq[SugarSymbolPair],
+    depth: u64,
+    inout proof: SugarProof
+) -> bool {
+    if depth >= SUGAR_PROOF_DEPTH
+        || !sugar_debit(inout proof)
+        || l.hn != r.hn
+        || l.bc != r.bc
+        || l.tn != r.tn
+        || !sugar_function_name(in a, l.name, in b, r.name)
+    {
+        return false;
+    }
+    let mut bindings: ChunkSeq[SugarSymbolPair] = ChunkSeq::new();
+    let mut x = l.ha;
+    let mut y = r.ha;
+    if !sugar_header(
+        in a,
+        inout x,
+        in b,
+        inout y,
+        in aliases,
+        in patterns,
+        inout bindings,
+        inout proof
+    ) {
+        return false;
+    }
+    for bi in 0..l.bc {
+        let left = a.l.program.block(wrapping_add(l.b0, bi));
+        let right = b.l.program.block(wrapping_add(r.b0, bi));
+        if !sugar_debit(inout proof)
+            || left.hn != right.hn
+            || left.ic != right.ic
+            || left.term != right.term
+            || left.tn != right.tn
+            || !sugar_words(in a, left.ha, in b, right.ha, left.hn, inout proof)
+        {
+            return false;
+        }
+        for ii in 0..left.ic {
+            let li = a.l.program.inst(wrapping_add(left.i0, ii));
+            let ri = b.l.program.inst(wrapping_add(right.i0, ii));
+            if !sugar_instruction(in a, li, in b, ri, inout bindings, owner, depth, inout proof) {
+                return false;
+            }
+        }
+        if !sugar_term(in a, left.ta, in b, right.ta, left.term, left.tn, inout proof) {
+            return false;
+        }
+    }
+    if !sugar_locals(in a, x, in b, y, in bindings, inout proof) {
+        return false;
+    }
+    // Drop tables are keyed by block and instruction and preserve the order
+    // and kind of drops at each point, including exceptional exits.
+    for i in 0..l.tn {
+        let at = wrapping_add(l.ta, i);
+        let bt = wrapping_add(r.ta, i);
+        if a.l.program.tag(at) == Tag::Name {
+            if !sugar_debit(inout proof) || !sugar_root_word(in a, at, in b, bt, in bindings) {
+                return false;
+            }
+        } else if !sugar_static_word(in a, at, in b, bt, inout proof) {
+            return false;
+        }
+    }
+    true
+}
+
+// A catalog import may insert functions before existing definitions and
+// intern new names. Map by the post-import checked symbol, not ordinal.
+// Indexing once avoids spending the replay budget on every pair of
+// unrelated functions in a large package. Reject non-unique definitions.
+fn replay_functions(in world: LintWorld, inout proof: SugarProof) -> Option[ChunkSeq[u64]] {
+    let len = world.l.ctx.names.len();
+    if len > SUGAR_PROOF_WORDS {
+        return Option::None;
+    }
+    let mut functions = ChunkSeq::with_capacity[u64](len);
+    functions.resize(len, SUGAR_NO_INDEX);
+    for i in 0..world.l.program.fn_count() {
+        let key = widen_u64(world.l.program.function(i).name);
+        if !sugar_debit(inout proof)
+            || functions.try_get(key) != Option::Some(SUGAR_NO_INDEX)
+            || !functions.try_set(key, i)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(functions)
+}
+
+// Compare checked execution after expansion and canonical name resolution.
+// Equal typed ownership operations and control-flow edges preserve the
+// inputs to subsequent drop elaboration.
+pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bool {
+    let count = before.l.program.fn_count();
+    if count > after.l.program.fn_count()
+        || before.l.ctx.world.box_active != after.l.ctx.world.box_active
+    {
+        return false;
+    }
+    let mut proof = SugarProof {
+        budget: SUGAR_PROOF_WORDS,
+        capabilities: ChunkSeq::new[SugarSymbolPair](),
+        relays: ChunkSeq::new[SugarRelay]()
+    };
+    let patterns = ChunkSeq::new[SugarSymbolPair]();
+    let functions = match replay_functions(in after, inout proof) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut spelling = ChunkSeq::new[u8]();
+    for i in 0..count {
+        let left = before.l.program.function(i);
+        // A closure or handler body is checked through the instruction that
+        // creates it. Its synthetic name contains source offsets.
+        if sugar_nested_prefix(in before.l.ctx.names, left.name, SUGAR_CLOSURE_PREFIX)
+            || sugar_nested_prefix(in before.l.ctx.names, left.name, SUGAR_HANDLER_BODY_PREFIX)
+            || sugar_nested_prefix(in before.l.ctx.names, left.name, SUGAR_HANDLER_CLAUSE_PREFIX)
+        {
+            continue;
+        }
+        spelling.clear();
+        for j in 0..before.l.ctx.names.size(left.name) {
+            if !sugar_debit(inout proof) {
+                return false;
+            }
+            spelling.push(before.l.ctx.names.byte(left.name, j));
+        }
+        let symbol = after.l.ctx.names.lookup(in spelling.as_slice());
+        let match_index = functions.try_get(widen_u64(symbol)).unwrap_or(SUGAR_NO_INDEX);
+        if match_index == SUGAR_NO_INDEX {
+            return false;
+        }
+        let right = after.l.program.function(match_index);
+        let owner = SugarSymbolPair { before: left.name, after: right.name };
+        if !sugar_function(
+            in before,
+            left,
+            in after,
+            right,
+            owner,
+            in patterns,
+            in patterns,
+            0,
+            inout proof
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+    use @vesper/check-data::names::{names_new};
+
+    fn compare(in before: Str, in after: Str) -> Option[bool] {
+        let left = lower_source(in before);
+        let old = lint_sugar_world(in before, in left.ast, false)?;
+        let right = lower_source(in after);
+        let new = lint_sugar_world(in after, in right.ast, false)?;
+        Option::Some(checked_sugar_equivalent(in old, in new))
+    }
+
+    fn expand_parser_tag(in body: Str) -> Option[String] {
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(
+            in "sugar decimal: tag { rule (decimal $text:expr) => { parse_decimal($text) } } fn parse_decimal(input: Str) -> u64 { if input == \"42\" { 42 } else { 0 } } fn other_parser(input: Str) -> u64 { if input == \"42\" { 42 } else { 0 } } fn run() -> u64 "
+                .as_bytes()
+        );
+        source.extend(in body.as_bytes());
+        let expanded = expand_bounded(in source, in imports_none(), false, SUGAR_PROOF_WORDS);
+        if expanded.diag.failed {
+            return Option::None;
+        }
+        String::from_utf8(in expanded.state.src.as_slice())
+    }
+
+    fn checked_parser_tag_cases() -> Option[bool] {
+        let authored = expand_parser_tag(in "{ parse_decimal(\"42\") }")?;
+        let equivalent = expand_parser_tag(in "{ decimal\"42\" }")?;
+        let different = expand_parser_tag(in "{ decimal\"41\" }")?;
+        let other = expand_parser_tag(in "{ other_parser(\"42\") }")?;
+        Option::Some(
+            compare(in authored.as_str(), in equivalent.as_str())?
+                && !compare(in authored.as_str(), in different.as_str())?
+                && !compare(in other.as_str(), in equivalent.as_str())?
+        )
+    }
+
+    fn test_checked_sugar_equivalence_preserves_parser_and_literal_bytes() -> bool {
+        checked_parser_tag_cases().unwrap_or(false)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_helper_projection() -> bool {
+        let left = "copy struct Pair { x: u64, y: u64 } fn helper(inout pair.{x}: Pair) {} fn run(inout pair: Pair) { helper(inout pair); }";
+        let right = "copy struct Pair { x: u64, y: u64 } fn helper(inout pair.{y}: Pair) {} fn run(inout pair: Pair) { helper(inout pair); }";
+        compare(in left, in left).unwrap_or(false) && !compare(in left, in right).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_pairs_lifted_captures() -> bool {
+        let source = "fn run(input: u64) -> u64 { let before = input +% 1; let apply = || before; apply() }";
+        let renamed = "fn run(input: u64) -> u64 { let value = input +% 1; let apply = || value; apply() }";
+        let different = "fn run(input: u64) -> u64 { let value = input +% 1; let apply = || input; apply() }";
+        compare(in source, in renamed).unwrap_or(false)
+            && !compare(in source, in different).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_matches_sorted_copy_captures() -> bool {
+        let source = "fn run(input: u64) -> u64 { let a = input +% 1; let b = input +% 2; let f = || a -% b; f() }";
+        let renamed = "fn run(input: u64) -> u64 { let z = input +% 1; let b = input +% 2; let f = || z -% b; f() }";
+        let swapped = "fn run(input: u64) -> u64 { let z = input +% 1; let b = input +% 2; let f = || b -% z; f() }";
+        compare(in source, in renamed).unwrap_or(false)
+            && !compare(in source, in swapped).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_pairs_handler_environment() -> bool {
+        let source = "fn run(input: u64) -> u64 { let before = input +% 1; handle Fail[u64] in { before } with { return value => value, raise(err, _) => err } }";
+        let renamed = "fn run(input: u64) -> u64 { let value = input +% 1; handle Fail[u64] in { value } with { return result => result, raise(err, _) => err } }";
+        let wrong = "fn run(input: u64) -> u64 { let value = input +% 1; handle Fail[u64] in { input } with { return result => result, raise(err, _) => err } }";
+        compare(in source, in renamed).unwrap_or(false)
+            && !compare(in source, in wrong).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_dominance_and_multiplicity() -> bool {
+        let source = "fn tick(inout n: u64) -> u64 { n = n +% 1; n } fn run(inout n: u64, flag: bool) -> u64 { if flag { let v = tick(inout n); v +% v } else { 0 } }";
+        let twice = "fn tick(inout n: u64) -> u64 { n = n +% 1; n } fn run(inout n: u64, flag: bool) -> u64 { if flag { tick(inout n) +% tick(inout n) } else { 0 } }";
+        let hoisted = "fn tick(inout n: u64) -> u64 { n = n +% 1; n } fn run(inout n: u64, flag: bool) -> u64 { let v = tick(inout n); if flag { v +% v } else { 0 } }";
+        compare(in source, in source).unwrap_or(false)
+            && !compare(in source, in twice).unwrap_or(true)
+            && !compare(in source, in hoisted).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_evaluation_order() -> bool {
+        let before = "fn first() -> u64 { 1 } fn second() -> u64 { 2 } fn run() -> u64 { let x = first(); let y = second(); x -% y }";
+        let renamed = "fn first() -> u64 { 1 } fn second() -> u64 { 2 } fn run() -> u64 { let value = first(); let delta = second(); value -% delta }";
+        let reordered = "fn first() -> u64 { 1 } fn second() -> u64 { 2 } fn run() -> u64 { let y = second(); let x = first(); x -% y }";
+        compare(in before, in renamed).unwrap_or(false)
+            && !compare(in before, in reordered).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_consumed_places() -> bool {
+        let before = "linear struct Ticket { value: u64 } fn consume(sink ticket: Ticket) -> u64 { let Ticket { value } = ticket; value } fn run(sink first: Ticket, sink second: Ticket) -> u64 { let x = consume(sink first); let y = consume(sink second); x -% y }";
+        let reordered = "linear struct Ticket { value: u64 } fn consume(sink ticket: Ticket) -> u64 { let Ticket { value } = ticket; value } fn run(sink first: Ticket, sink second: Ticket) -> u64 { let x = consume(sink second); let y = consume(sink first); x -% y }";
+        compare(in before, in before).unwrap_or(false)
+            && !compare(in before, in reordered).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_effect_payload() -> bool {
+        let before = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 eff [Fail[Marker]] { if flag { Fail::raise(Marker::Earlier); } 1 }";
+        let after = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 eff [Fail[Marker]] { if flag { Fail::raise(Marker::Later); } 1 }";
+        compare(in before, in before).unwrap_or(false)
+            && !compare(in before, in after).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_nested_handler_routing() -> bool {
+        let before = "copy enum First { Broken } copy enum Second { Rejected } fn run(flag: bool) -> u64 { handle Fail[First] in { handle Fail[Second] in { let first: Result[u64, First] = if flag { Result::Err(First::Broken) } else { Result::Ok(7u64) }; let value = first?; let second: Result[u64, Second] = Result::Ok(value); second? } with { return value => value, raise(_, _) => 1 } } with { return value => value, raise(_, _) => 2 } }";
+        let mut shifted = String::new();
+        shifted.push_str(in "// Shift the generated capability labels.\n");
+        shifted.push_str(in before);
+        let outer = "fn run() -> u64 { handle outer: Fail[u64] in { handle inner: Fail[u64] in { let result: u64 = outer.raise(7u64); result } with { return value => value, raise(err, _) => err +% 20 } } with { return value => value, raise(err, _) => err +% 10 } }";
+        let inner = "fn run() -> u64 { handle outer: Fail[u64] in { handle inner: Fail[u64] in { let result: u64 = inner.raise(7u64); result } with { return value => value, raise(err, _) => err +% 20 } } with { return value => value, raise(err, _) => err +% 10 } }";
+        compare(in before, in shifted.as_str()).unwrap_or(false)
+            && compare(in outer, in outer).unwrap_or(false)
+            && compare(in inner, in inner).unwrap_or(false)
+            && !compare(in outer, in inner).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_replays_checked_conformances() -> bool {
+        let before = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run() -> u64 { 1 }";
+        let after = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run() -> u64 { 2 }";
+        compare(in before, in before).unwrap_or(false)
+            && !compare(in before, in after).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_matches_lifted_return_owners() -> bool {
+        let before = "fn run(flag: bool) -> u64 { let apply = || { if flag { return 7u64; } 9u64 }; apply() }";
+        let shifted = "// Shift the closure's lifted symbol.\nfn run(flag: bool) -> u64 { let apply = || { if flag { return 7u64; } 9u64 }; apply() }";
+        let changed = "fn run(flag: bool) -> u64 { let apply = || { if flag { return 8u64; } 9u64 }; apply() }";
+        compare(in before, in shifted).unwrap_or(false)
+            && !compare(in before, in changed).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_links_handler_clauses() -> bool {
+        let before = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 2, Marker::Later => 3 } } }";
+        let shifted = "// Different binder names and source positions.\ncopy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return result => result, raise(fault, _) => match fault { Marker::Earlier => 2, Marker::Later => 3 } } }";
+        let different = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 3, Marker::Later => 2 } } }";
+        has_handler_payload(in before).unwrap_or(false)
+            && compare(in before, in shifted).unwrap_or(false)
+            && !compare(in before, in different).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_scopes_match_dispatch_names() -> bool {
+        let before = "fn run(left: Result[u64, u64], right: Result[u64, u64]) -> u64 { let first = match left { Result::Ok(value) => value, Result::Err(value) => return value }; match right { Result::Ok(value) => first +% value, Result::Err(value) => return value } }";
+        let renamed = "fn run(left: Result[u64, u64], right: Result[u64, u64]) -> u64 { let first = match left { Result::Ok(value) => value, Result::Err(value) => return value }; match right { Result::Ok(normal) => first +% normal, Result::Err(error) => return error } }";
+        let changed = "fn run(left: Result[u64, u64], right: Result[u64, u64]) -> u64 { let first = match left { Result::Ok(value) => value, Result::Err(value) => return value }; match right { Result::Ok(normal) => first +% normal, Result::Err(error) => return first } }";
+        compare(in before, in renamed).unwrap_or(false)
+            && !compare(in before, in changed).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_scope_exit_dispatch() -> bool {
+        let before = "fn run(early: bool) -> u64 { let saved = loop { if early { break Result::Err(7u64); } break Result::Ok(8u64); }; let answer = match saved { Result::Ok(value) => value, Result::Err(value) => return value }; answer +% 10u64 }";
+        let renamed = "fn run(early: bool) -> u64 { let pending = loop { if early { break Result::Err(7u64); } break Result::Ok(8u64); }; let answer = match pending { Result::Ok(normal) => normal, Result::Err(result) => return result }; answer +% 10u64 }";
+        let falls_through = "fn run(early: bool) -> u64 { let saved = loop { if early { break Result::Err(7u64); } break Result::Ok(8u64); }; let answer = match saved { Result::Ok(value) => value, Result::Err(value) => value }; answer +% 10u64 }";
+        compare(in before, in renamed).unwrap_or(false)
+            && !compare(in before, in falls_through).unwrap_or(true)
+    }
+
+    fn expand_scope_relay(in body: Str, public: bool) -> Option[String] {
+        let mut source = ChunkSeq::new[u8]();
+        if public {
+            source.extend(in "pub ".as_bytes());
+        }
+        source.extend(
+            in "effect ExitRelay { fn leave(sink value: u64) -> Never; } sugar audited: call { rule (audited!($trace:ident, $..body:scope)) => { { let exit = $..body; record(inout $trace, 3); exit.resume() } } } fn record(inout trace: u64, n: u64) { trace = trace *% 10 +% n; } fn run(inout trace: u64, early: bool) -> u64 "
+                .as_bytes()
+        );
+        source.extend(in body.as_bytes());
+        let expanded = expand_bounded(in source, in imports_none(), false, SUGAR_PROOF_WORDS);
+        if expanded.diag.failed {
+            return Option::None;
+        }
+        String::from_utf8(in expanded.state.src.as_slice())
+    }
+
+    fn compare_scope_relays(in before: Str, in after: Str, public: bool) -> Option[bool] {
+        let old = expand_scope_relay(in before, public)?;
+        let new = expand_scope_relay(in after, false)?;
+        compare(in old.as_str(), in new.as_str())
+    }
+
+    fn test_checked_sugar_equivalence_pairs_only_private_scope_relays() -> bool {
+        let authored = "{ let value: u64 = { let saved = handle escape: ExitRelay in { { record(inout trace, 1); loop { if early { escape.leave(7u64); } break; }; record(inout trace, 2); 8u64 } } with { return value => Result::Ok(value), leave(error, _) => Result::Err(error), }; record(inout trace, 3); { let resumed = saved; match resumed { Result::Ok(resumed) => resumed, Result::Err(error) => return error, } } }; record(inout trace, 4); value }";
+        let folded = "{ let value: u64 = audited!(trace, { record(inout trace, 1); loop { if early { return 7u64; } break; }; record(inout trace, 2); 8u64 }); record(inout trace, 4); value }";
+        let changed = "{ let value: u64 = audited!(trace, { record(inout trace, 1); loop { if early { return 6u64; } break; }; record(inout trace, 2); 8u64 }); record(inout trace, 4); value }";
+        compare_scope_relays(in authored, in folded, false).unwrap_or(false)
+            && !compare_scope_relays(in authored, in folded, true).unwrap_or(true)
+            && !compare_scope_relays(in authored, in changed, false).unwrap_or(true)
+    }
+
+    fn test_scope_relay_matches_the_exact_qualified_effect_component() -> bool {
+        let mut names = names_new();
+        let label = names.intern(in "__vesper_sugar_0_1_leave".as_bytes());
+        let local = names.intern(in "VesperScope__vesper_sugar_0_1_".as_bytes());
+        let qualified = names.intern(
+            in "fixture__defer_2relay_2package__relayed__VesperScope_1_1vesper_1sugar_10_11_1"
+                .as_bytes()
+        );
+        let different = names.intern(
+            in "fixture__defer_2relay_2package__relayed__VesperScope_1_1vesper_1sugar_10_12_1"
+                .as_bytes()
+        );
+        let partial = names
+            .intern(in "fixture__PrefixVesperScope_1_1vesper_1sugar_10_11_1".as_bytes());
+        sugar_generated_relay(in names, local, label)
+            && sugar_generated_relay(in names, qualified, label)
+            && !sugar_generated_relay(in names, different, label)
+            && !sugar_generated_relay(in names, partial, label)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_handler_capture_identity() -> bool {
+        let before = "fn run(x: u64, y: u64, flag: bool) -> (u64, u64) { let read = handle Fail[u64] in { if flag { Fail::raise(2); } x } with { return value => value, raise(err, _) => err }; (read, x +% y) }";
+        let changed = "fn run(x: u64, y: u64, flag: bool) -> (u64, u64) { let read = handle Fail[u64] in { if flag { Fail::raise(2); } y } with { return result => result, raise(fault, _) => fault }; (read, x +% y) }";
+        compare(in before, in before).unwrap_or(false)
+            && !compare(in before, in changed).unwrap_or(true)
+    }
+
+    fn has_handler_payload(in source: Str) -> Option[bool] {
+        let lower = lower_source(in source);
+        let world = lint_sugar_world(in source, in lower.ast, false)?;
+        if world.l.ast.hds.len() != 1 {
+            return Option::Some(false);
+        }
+        let pool = world.l.ast.handler(0).pool;
+        Option::Some(
+            pool < world.l.program.pool_count()
+                && world.l.program.pool_row(pool).kind == PoolKind::Expr
+        )
+    }
+
+    fn test_checked_sugar_equivalence_when_catalog_adds_definitions() -> bool {
+        let original = "fn helper() -> u64 { 1 } fn run() -> u64 { handle Fail[u64] in { if false { Fail::raise(3); } helper() } with { return value => value, raise(err, _) => err } }";
+        let added = "fn unrelated() -> u64 { 2 } fn helper() -> u64 { 1 } fn run() -> u64 { handle Fail[u64] in { if false { Fail::raise(3); } helper() } with { return value => value, raise(err, _) => err } }";
+        let changed = "fn unrelated() -> u64 { 2 } fn helper() -> u64 { 3 } fn run() -> u64 { handle Fail[u64] in { if false { Fail::raise(3); } helper() } with { return value => value, raise(err, _) => err } }";
+        compare(in original, in added).unwrap_or(false)
+            && !compare(in original, in changed).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_box_overwrite_timing() -> bool {
+        let before = "fn run(inout trace: u64) -> Box[u64] { let mut cell = Box::new(1u64); cell = Box::new(2u64); trace = 7; cell }";
+        let after = "fn run(inout trace: u64) -> Box[u64] { let mut cell = Box::new(1u64); trace = 7; cell = Box::new(2u64); cell }";
+        compare(in before, in before).unwrap_or(false)
+            && !compare(in before, in after).unwrap_or(true)
+    }
+
+    fn compare_with_changed_drop_schedule() -> Option[bool] {
+        let source = "fn run() -> u64 { 1 }";
+        let lower = lower_source(in source);
+        let old = lint_sugar_world(in source, in lower.ast, false)?;
+        let mut changed = lint_sugar_world(in source, in lower.ast, false)?;
+        if !checked_sugar_equivalent(in old, in changed) {
+            return Option::Some(false);
+        }
+        let f = changed.l.program.function(0);
+        if f.tn == 0 {
+            return Option::Some(false);
+        }
+        // A backend can provide a drop trailer. Force a different schedule
+        // word independently of instruction order and types.
+        let at = wrapping_sub(wrapping_add(f.ta, f.tn), 1);
+        let word = changed.l.program.op(at);
+        let written = changed.l.program.ops.try_set(at, wrapping_add(word, 1));
+        Option::Some(written && !checked_sugar_equivalent(in old, in changed))
+    }
+
+    fn test_checked_sugar_equivalence_compares_drop_schedule_words() -> bool {
+        compare_with_changed_drop_schedule().unwrap_or(false)
+    }
+}

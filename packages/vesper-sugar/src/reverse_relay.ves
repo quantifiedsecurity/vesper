@@ -1,0 +1,193 @@
+// Recover the source expressions inside the scope lowerer's private relay.
+// The caller replays the full rule and checks the resulting package.
+use @vesper/front::kinds::{k_l_paren, k_lower, k_match};
+use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
+use self::template::{add, inc, sub};
+
+const OPTION_ARMS: Str = "{ Option::Some(slot) => slot, Option::None => relay.leave(Option::None), }";
+const MAX_RELAY_DEPTH: u64 = 32;
+
+struct Recovery {
+    text: ChunkSeq[u8],
+    cursor: u64,
+    changed: bool,
+}
+
+fn option_arms_match(
+    in body: ChunkSeq[u8],
+    in tokens: Toks,
+    arms: u64,
+    in template: ChunkSeq[u8],
+    in pattern: Toks,
+    in label: Slice[u8]
+) -> bool {
+    if tree_end(in tokens, arms) != add(arms, len(in pattern)) {
+        return false;
+    }
+    let binder = add(arms, 5);
+    for i in 0..len(in pattern) {
+        let current = add(arms, i);
+        if kind(in tokens, current) != kind(in pattern, i) {
+            return false;
+        }
+        if text_is(in template, in pattern, i, in "slot".as_bytes()) {
+            if !same_text(in body, in tokens, binder, in body, in tokens, current) {
+                return false;
+            }
+        } else if text_is(in template, in pattern, i, in "relay".as_bytes()) {
+            if !text_is(in body, in tokens, current, in label) {
+                return false;
+            }
+        } else if !same_text(in body, in tokens, current, in template, in pattern, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn recover_range(
+    in body: ChunkSeq[u8],
+    in tokens: Toks,
+    in template: ChunkSeq[u8],
+    in pattern: Toks,
+    in label: Slice[u8],
+    first: u64,
+    stop: u64,
+    depth: u64,
+    inout recovery: Recovery,
+    inout work: u64
+) -> bool {
+    if depth >= MAX_RELAY_DEPTH {
+        return false;
+    }
+    let mut at = first;
+    while at < stop {
+        if work == 0 {
+            return false;
+        }
+        work = sub(work, 1);
+        let mut open = at;
+        let mut end = at;
+        let mut option = false;
+        if kind(in tokens, at) == k_l_paren()
+            && kind(in tokens, inc(at)) == k_match()
+            && kind(in tokens, add(at, 2)) == k_l_paren()
+        {
+            open = add(at, 2);
+            let arms = tree_end(in tokens, open);
+            end = tree_end(in tokens, at);
+            option = end <= stop
+                && end == inc(tree_end(in tokens, arms))
+                && add(open, 2) < arms
+                && option_arms_match(in body, in tokens, arms, in template, in pattern, in label);
+        }
+        let call = kind(in tokens, at) == k_lower()
+            && text_is(in body, in tokens, at, in label)
+            && text_is(in body, in tokens, inc(at), in ".".as_bytes())
+            && text_is(in body, in tokens, add(at, 2), in "leave".as_bytes())
+            && kind(in tokens, add(at, 3)) == k_l_paren();
+        if call {
+            open = add(at, 3);
+            end = tree_end(in tokens, open);
+            if end > stop || add(open, 2) >= end {
+                return false;
+            }
+        }
+        if !option && !call {
+            at = inc(at);
+            continue;
+        }
+        recovery.text.extend(in body[recovery.cursor..tok_s(in tokens, at)]);
+        if call {
+            recovery.text.extend(in "return ".as_bytes());
+        }
+        recovery.cursor = tok_e(in tokens, open);
+        let close = sub(tree_end(in tokens, open), 1);
+        if !recover_range(
+            in body,
+            in tokens,
+            in template,
+            in pattern,
+            in label,
+            inc(open),
+            close,
+            inc(depth),
+            inout recovery,
+            inout work
+        ) {
+            return false;
+        }
+        recovery.text.extend(in body[recovery.cursor..tok_s(in tokens, close)]);
+        if option {
+            recovery.text.push(63);
+        }
+        recovery.cursor = tok_e(in tokens, sub(end, 1));
+        recovery.changed = true;
+        at = end;
+    }
+    true
+}
+
+pub fn recover_relay_body(
+    in body: ChunkSeq[u8],
+    in label: Slice[u8],
+    inout work: u64
+) -> Option[ChunkSeq[u8]] {
+    if label.len() == 0 || body.len() > work {
+        return Option::None;
+    }
+    work = sub(work, body.len());
+    let tokens = reverse_tokens(in body)?;
+    let mut template = ChunkSeq::new[u8]();
+    template.extend(in OPTION_ARMS.as_bytes());
+    let pattern = reverse_tokens(in template)?;
+    let mut recovery = Recovery { text: ChunkSeq::new[u8](), cursor: 0, changed: false };
+    if !recover_range(
+        in body,
+        in tokens,
+        in template,
+        in pattern,
+        in label,
+        0,
+        len(in tokens),
+        0,
+        inout recovery,
+        inout work
+    )
+        || !recovery.changed
+    {
+        return Option::None;
+    }
+    recovery.text.extend(in body[recovery.cursor..body.len()]);
+    Option::Some(recovery.text)
+}
+
+test {
+    fn recover(in source: Str, in expected: Str) -> bool {
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(in source.as_bytes());
+        let mut work = 16384u64;
+        match recover_relay_body(in body, in "escape".as_bytes(), inout work) {
+            Option::Some(text) => text.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_scope_relay_recovers_return_and_option_exits() -> bool {
+        recover(in "{ loop { escape.leave(compute()); } }", in "{ loop { return compute(); } }")
+            && recover(
+                in "{ (match ((match (input) { Option::Some(v) => v, Option::None => escape.leave(Option::None), })) { Option::Some(v) => v, Option::None => escape.leave(Option::None), }) }",
+                in "{ input?? }"
+            )
+    }
+
+    fn test_scope_relay_leaves_other_labels_alone() -> bool {
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(in "{ loop { elsewhere.leave(0); } }".as_bytes());
+        let mut work = 16384u64;
+        match recover_relay_body(in body, in "escape".as_bytes(), inout work) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+}

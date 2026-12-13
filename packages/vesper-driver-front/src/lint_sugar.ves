@@ -1,7 +1,19 @@
 // The lint view of the package loader's target-selected sugar graph. None
 // is distinct from a complete graph with no candidates: the former cannot
 // satisfy a denied package lint.
-use @vesper/sugar::driver::{Imports, PackageSugarCandidate, imports_none};
+use @vesper/check-names-packages::{Assembly, assembly_sugar_helper_identity};
+use @vesper/front::kinds::{
+    k_affine, k_at, k_colon_colon, k_copy, k_dollar, k_dot, k_eff, k_effect, k_fn, k_handle, k_int,
+    k_l_bracket, k_l_paren, k_linear, k_lower, k_minus, k_self_kw, k_slash, k_state, k_upper, k_with
+};
+use @vesper/sugar::driver::{HelperAlias, Imports, PackageSugarCandidate, imports_none};
+use @vesper/sugar::matcher::{Toks, kind, len, reverse_tokens, tok_e, tok_s, tree_end};
+
+// A lint graph includes both authored and expanded copies of sugar modules.
+pub const MAX_LINT_GRAPH_BYTES: u64 = 262144;
+const MAX_HELPER_PATHS: u64 = 256;
+const MAX_HELPER_PROBES: u64 = 4096;
+const MAX_HELPER_ALIASES: u64 = 1024;
 
 pub struct LintSugarGraph {
     // Base in the merged source after expansion and rebasing. Only map
@@ -26,4 +38,159 @@ pub fn empty_lint_sugar_graph() -> LintSugarGraph {
 pub fn standard_sugar_package(in name: Slice[u8]) -> bool {
     let prefix = "@vesper-std/".as_bytes();
     name.len() > prefix.len() && name[0..prefix.len()].eq(in prefix)
+}
+
+pub struct SugarHelperPath {
+    identity: String,
+    spelling: ChunkSeq[u8],
+}
+
+fn name_token(k: u8) -> bool {
+    k == k_lower()
+        || k == k_upper()
+        || k == k_self_kw()
+        || k == k_state()
+        || k == k_linear()
+        || k == k_copy()
+        || k == k_affine()
+        || k == k_with()
+        || k == k_eff()
+        || k == k_effect()
+        || k == k_handle()
+}
+
+fn package_token(k: u8) -> bool {
+    k == k_lower() || k == k_int() || k == k_slash() || k == k_minus()
+}
+
+fn helper_path_end(in toks: Toks, first: u64) -> u64 {
+    let head = kind(in toks, first);
+    let mut next = wrapping_add(first, 1);
+    if head == k_at() {
+        while package_token(kind(in toks, next))
+            && tok_s(in toks, next) == tok_e(in toks, wrapping_sub(next, 1))
+        {
+            next = wrapping_add(next, 1);
+        }
+        if kind(in toks, next) != k_colon_colon() {
+            return first;
+        }
+    } else if !name_token(head) {
+        return first;
+    }
+    while kind(in toks, next) == k_colon_colon()
+        && name_token(kind(in toks, wrapping_add(next, 1)))
+    {
+        next = wrapping_add(next, 2);
+    }
+    if kind(in toks, next) == k_colon_colon() {
+        return first;
+    }
+    let args = if kind(in toks, next) == k_l_bracket() {
+        tree_end(in toks, next)
+    } else {
+        next
+    };
+    if kind(in toks, args) == k_l_paren() {
+        next
+    } else {
+        first
+    }
+}
+
+fn right_of_path(k: u8) -> bool {
+    k == k_at() || k == k_colon_colon() || k == k_dot() || k == k_dollar() || k == k_fn()
+}
+
+fn known_path(in paths: ChunkSeq[SugarHelperPath], in spelling: Slice[u8]) -> bool {
+    for path in paths {
+        if path.spelling.as_slice().eq(in spelling) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn sugar_helper_paths(
+    inout assembly: Assembly,
+    module: u32,
+    in source: ChunkSeq[u8]
+) -> ChunkSeq[SugarHelperPath] {
+    let mut paths = ChunkSeq::new[SugarHelperPath]();
+    let toks = match reverse_tokens(in source) {
+        Option::Some(toks) => toks,
+        Option::None => return paths,
+    };
+    let bytes = source.as_slice();
+    let mut first: u64 = 0;
+    let mut probes: u64 = 0;
+    while first < len(in toks) && paths.len() < MAX_HELPER_PATHS && probes < MAX_HELPER_PROBES {
+        if first != 0 && right_of_path(kind(in toks, wrapping_sub(first, 1))) {
+            first = wrapping_add(first, 1);
+            continue;
+        }
+        let end = helper_path_end(in toks, first);
+        if end == first {
+            first = wrapping_add(first, 1);
+            continue;
+        }
+        let mut spelling = ChunkSeq::new[u8]();
+        for i in first..end {
+            let token = bytes[tok_s(in toks, i)..tok_e(in toks, i)];
+            spelling.extend(in token);
+        }
+        first = end;
+        if known_path(in paths, in spelling.as_slice()) {
+            continue;
+        }
+        probes = wrapping_add(probes, 1);
+        match String::from_utf8(in spelling.as_slice()) {
+            Option::Some(path) => {
+                match assembly_sugar_helper_identity(inout assembly, module, in path) {
+                    Option::Some(identity) => paths.push(SugarHelperPath { identity, spelling }),
+                    Option::None => {},
+                }
+            },
+            Option::None => {},
+        }
+    }
+    paths
+}
+
+pub fn sugar_helper_aliases(
+    inout assembly: Assembly,
+    author: u32,
+    in visible_name: Slice[u8],
+    in declaration: ChunkSeq[u8],
+    in caller: ChunkSeq[SugarHelperPath]
+) -> ChunkSeq[HelperAlias] {
+    let mut aliases = ChunkSeq::new[HelperAlias]();
+    if caller.len() == 0 {
+        return aliases;
+    }
+    let authored = sugar_helper_paths(inout assembly, author, in declaration);
+    for template in authored {
+        for actual in caller {
+            let spelling = actual.spelling.as_slice();
+            if template.identity.as_bytes().eq(in actual.identity.as_bytes())
+                && !template.spelling.as_slice().eq(in spelling)
+            {
+                if aliases.len() >= MAX_HELPER_ALIASES {
+                    return aliases;
+                }
+                let mut template_path = ChunkSeq::new[u8]();
+                template_path.extend(in template.spelling.as_slice());
+                let mut caller_path = ChunkSeq::new[u8]();
+                caller_path.extend(in spelling);
+                let mut rule = ChunkSeq::new[u8]();
+                rule.extend(in visible_name);
+                aliases.push(HelperAlias {
+                    visible_name: rule,
+                    template: template_path,
+                    caller: caller_path
+                });
+            }
+        }
+    }
+    aliases
 }

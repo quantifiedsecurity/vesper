@@ -37,6 +37,15 @@ const X_NORMAL: u64 = 0;
 const X_RETURN: u64 = 1;
 const X_BREAK: u64 = 2;
 const X_CONTINUE: u64 = 3;
+const MAX_REVERSE_SCOPE_EXITS: u64 = 128;
+const MAX_REVERSE_SCOPE_JUMP_KINDS: u64 = 3;
+
+pub enum ScopeJump: _ {
+    None = 0,
+    Return = 1,
+    Break = 2,
+    Continue = 3,
+}
 
 // The outcome of `lower`: a refusal, or the items the expansion adds.
 pub struct Sc {
@@ -535,6 +544,244 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
     sc_ok()
 }
 
+fn supported_scope_jump(kind: u8) -> bool {
+    kind == ScopeJump::Return || kind == ScopeJump::Break || kind == ScopeJump::Continue
+}
+
+const SCOPE_RESULT_HEADER_WORDS: u64 = 4;
+
+fn scope_result_wrapper(
+    in body: ChunkSeq[u8],
+    in tokens: ChunkSeq[u64],
+    at: u64,
+    close: u64,
+    variant: Str
+) -> bool {
+    close > add(at, SCOPE_RESULT_HEADER_WORDS)
+        && word_is(in body, in tokens, at, in "Result".as_bytes())
+        && word_is(in body, in tokens, inc(at), in "::".as_bytes())
+        && word_is(in body, in tokens, add(at, 2), in variant.as_bytes())
+        && word_is(in body, in tokens, add(at, 3), in "(".as_bytes())
+        && word_is(in body, in tokens, close, in ")".as_bytes())
+}
+
+// Reverse the ordinary jump channels after the caller has recognized
+// the surrounding loop and its Result dispatch. The forward expansion still
+// needs to replay the discovered body before a candidate can be accepted.
+pub fn recover_scope_jumps(
+    in body: ChunkSeq[u8],
+    in kinds: Slice[u8],
+    valued_break: bool
+) -> Option[ChunkSeq[u8]] {
+    if kinds.len() == 0 || kinds.len() > MAX_REVERSE_SCOPE_JUMP_KINDS {
+        return Option::None;
+    }
+    for i in 0..kinds.len() {
+        let kind = kinds.try_get(i)?;
+        if !supported_scope_jump(kind) {
+            return Option::None;
+        }
+        for earlier in 0..i {
+            if kinds.try_get(earlier) == Option::Some(kind) {
+                return Option::None;
+            }
+        }
+    }
+    let mut control = Ctl {
+        jumps: ChunkSeq::new[u64](),
+        questions: ChunkSeq::new[u64](),
+        crosses_loop: false,
+        question_in_handler: false
+    };
+    if jumps(in body, inout control).failed
+        || j_n(in control) == 0
+        || j_n(in control) > MAX_REVERSE_SCOPE_EXITS
+    {
+        return Option::None;
+    }
+    let mut tokens = ChunkSeq::new[u64]();
+    if significant(in body, inout tokens).failed {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[u8]();
+    let mut cursor: u64 = 0;
+    let mut at: u64 = 0;
+    let mut seen_channels: u64 = 0;
+    for jump in 0..j_n(in control) {
+        let start = j_at(in control, jump, 1);
+        let end = j_at(in control, jump, 2);
+        let value = j_at(in control, jump, 3);
+        let value_end = j_at(in control, jump, 4);
+        if j_at(in control, jump, 0) != X_BREAK
+            || start < cursor
+            || start >= value
+            || value >= value_end
+            || value_end != end
+            || end > body.len()
+        {
+            return Option::None;
+        }
+        while at < sp_n(in tokens) && sp_s(in tokens, at) < value {
+            at = inc(at);
+        }
+        if at >= sp_n(in tokens) || sp_s(in tokens, at) != value {
+            return Option::None;
+        }
+        let mut payload = add(at, SCOPE_RESULT_HEADER_WORDS);
+        let mut close = payload;
+        while close < sp_n(in tokens) && sp_e(in tokens, close) < end {
+            close = inc(close);
+        }
+        if close >= sp_n(in tokens)
+            || sp_e(in tokens, close) != end
+            || !scope_result_wrapper(in body, in tokens, at, close, "Err")
+        {
+            return Option::None;
+        }
+        let after = inc(close);
+        // The outer Err skips normal completion. Each following Err skips
+        // another jump channel, and Ok selects a nonfinal channel.
+        let mut channel: u64 = 0;
+        while inc(channel) < kinds.len() {
+            close = sub(close, 1);
+            if scope_result_wrapper(in body, in tokens, payload, close, "Err") {
+                channel = inc(channel);
+                payload = add(payload, SCOPE_RESULT_HEADER_WORDS);
+                continue;
+            }
+            if !scope_result_wrapper(in body, in tokens, payload, close, "Ok") {
+                return Option::None;
+            }
+            payload = add(payload, SCOPE_RESULT_HEADER_WORDS);
+            break;
+        }
+        if channel > seen_channels {
+            return Option::None;
+        }
+        if channel == seen_channels {
+            seen_channels = inc(seen_channels);
+        }
+        let kind = kinds.try_get(channel)?;
+        let kept = kind == ScopeJump::Return || (kind == ScopeJump::Break && valued_break);
+        if !kept
+            && (close != add(payload, 2)
+                || !word_is(in body, in tokens, payload, in "(".as_bytes())
+                || !word_is(in body, in tokens, inc(payload), in ")".as_bytes()))
+        {
+            return Option::None;
+        }
+        result.extend(in body[cursor..start]);
+        if kind == ScopeJump::Return {
+            result.extend(in "return".as_bytes());
+        } else if kind == ScopeJump::Break {
+            result.extend(in "break".as_bytes());
+        } else {
+            result.extend(in "continue".as_bytes());
+        }
+        if kept {
+            result.extend(in " ".as_bytes());
+            let payload_start = sp_e(in tokens, sub(payload, 1));
+            result.extend(in body[payload_start..sp_s(in tokens, close)]);
+        }
+        cursor = end;
+        at = after;
+    }
+    if seen_channels != kinds.len() {
+        return Option::None;
+    }
+    result.extend(in body[cursor..body.len()]);
+    Option::Some(result)
+}
+
+test {
+    fn recover(in text: Str, kind: u8, valued_break: bool) -> Option[ChunkSeq[u8]] {
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(in text.as_bytes());
+        let mut kinds = ChunkSeq::new[u8]();
+        kinds.push(kind);
+        recover_scope_jumps(in body, in kinds.as_slice(), valued_break)
+    }
+
+    fn test_recovers_outer_return_and_preserves_nested_loop() -> bool {
+        let recovered = recover(
+            in "{ loop { break 8; }; if flag { break Result::Err(value); } 4 }",
+            ScopeJump::Return,
+            false
+        );
+        match recovered {
+            Option::Some(recovered) =>
+                recovered
+                    .as_slice()
+                    .eq(in "{ loop { break 8; }; if flag { return value; } 4 }".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn no_jumps(sink result: Option[ChunkSeq[u8]]) -> bool {
+        match result {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_recovers_only_unit_payloads_for_continue() -> bool {
+        let unit = recover(in "{ if flag { break Result::Err(()); } }", ScopeJump::Continue, false);
+        let value = recover(in "{ if flag { break Result::Err(1); } }", ScopeJump::Continue, false);
+        let raw = recover(in "{ if flag { break 1; } }", ScopeJump::Return, false);
+        match unit {
+            Option::Some(result) =>
+                result.as_slice().eq(in "{ if flag { continue; } }".as_bytes())
+                    && no_jumps(sink value)
+                    && no_jumps(sink raw),
+            Option::None => false,
+        }
+    }
+
+    fn test_recovers_mixed_continue_and_valued_break() -> bool {
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(
+            in "{ if next { break Result::Err(Result::Ok(())); } break Result::Err(Result::Err(value)); }"
+                .as_bytes()
+        );
+        let mut kinds = ChunkSeq::new[u8]();
+        kinds.push(ScopeJump::Continue);
+        kinds.push(ScopeJump::Break);
+        match recover_scope_jumps(in body, in kinds.as_slice(), true) {
+            Option::Some(result) =>
+                result.as_slice().eq(in "{ if next { continue; } break value; }".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_recovers_all_three_scope_exit_kinds_in_dispatch_order() -> bool {
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(
+            in "{ if first { break Result::Err(Result::Ok(answer)); } if next { break Result::Err(Result::Err(Result::Ok(()))); } break Result::Err(Result::Err(Result::Err(value))); }"
+                .as_bytes()
+        );
+        let mut kinds = ChunkSeq::new[u8]();
+        kinds.push(ScopeJump::Return);
+        kinds.push(ScopeJump::Continue);
+        kinds.push(ScopeJump::Break);
+        let correct = recover_scope_jumps(in body, in kinds.as_slice(), true);
+        let missing = recover_scope_jumps(in body, in kinds[0..2], true);
+        let duplicate = kinds.try_set(2, ScopeJump::Continue);
+        match correct {
+            Option::Some(result) =>
+                result
+                    .as_slice()
+                    .eq(
+                        in "{ if first { return answer; } if next { continue; } break value; }"
+                            .as_bytes()
+                    )
+                    && no_jumps(sink missing)
+                    && duplicate
+                    && no_jumps(sink recover_scope_jumps(in body, in kinds.as_slice(), true)),
+            Option::None => false,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- types
 
 // `source_type(t)`: whether `ty` is built of named and tuple types only.
@@ -604,7 +851,7 @@ fn type_text(inout r#out: ChunkSeq[u8], in ast: Ast, ty: u32) {
 
 // ---------------------------------------------------------------- ambient
 
-// `ambient(source, call)`: the caller's Fail rows (texts, each closed by
+// `ambient(source, call)`: the caller's Fail payload types (texts, each closed by
 // a 0 byte in `rows`) and its result type (text, whether it is a source
 // type, whether it is named Option).
 struct Amb {
@@ -848,12 +1095,10 @@ fn ambient(in source: ChunkSeq[u8], call_start: u64, call_end: u64, inout amb: A
                     in "scope exit requires an explicit named or tuple payload type".as_bytes()
                 );
             }
-            let mut row = ChunkSeq::new[u8]();
-            row.extend(in "Fail[".as_bytes());
-            type_text(inout row, in ast, arg);
-            row.push(93);
-            if !has_row(in amb.rows, in row) {
-                amb.rows.extend(in row.as_slice());
+            let mut payload = ChunkSeq::new[u8]();
+            type_text(inout payload, in ast, arg);
+            if !has_row(in amb.rows, in payload) {
+                amb.rows.extend(in payload.as_slice());
                 amb.rows.push(0);
                 amb.row_count = inc(amb.row_count);
             }
@@ -1282,10 +1527,12 @@ pub fn lower(
         cat_seq(inout head, in amb.result);
         cat(inout head, in "] in { ");
     }
-    // The Fail rows, each closed by a 0 byte.
+    // Keep the payload starts for the matching dispatch arms below.
+    let mut fail_payload_starts = ChunkSeq::new[u64]();
     let mut at: u64 = 0;
     for fail_row in 0..amb.row_count {
-        cat(inout head, in "handle ");
+        fail_payload_starts.push(at);
+        cat(inout head, in "handle Fail[");
         loop {
             let byte = b8(in amb.rows, at);
             at = inc(at);
@@ -1294,7 +1541,7 @@ pub fn lower(
             }
             head.push(byte);
         }
-        cat(inout head, in " in { ");
+        cat(inout head, in "] in { ");
     }
     if kind_count > 1 {
         cat(inout head, in "loop { let ");
@@ -1432,6 +1679,7 @@ pub fn lower(
         cat(inout text, in ", }");
         result = text;
     }
+    let mut payload_end = amb.rows.len();
     for fail_wrap in 0..amb.row_count {
         let mut text = ChunkSeq::new[u8]();
         cat(inout text, in "match ");
@@ -1442,9 +1690,29 @@ pub fn lower(
         cat_seq(inout text, in result);
         cat(inout text, in ", Result::Err(");
         cat_seq(inout text, in err);
-        cat(inout text, in ") => Fail::raise(");
-        cat_seq(inout text, in err);
-        cat(inout text, in "), }");
+        cat(inout text, in ") => ");
+        if amb.row_count == 1 {
+            cat(inout text, in "Fail::raise(");
+            cat_seq(inout text, in err);
+            cat(inout text, in ")");
+        } else {
+            // Build matches from the innermost handler out. The typed `?`
+            // selects this row even if another Fail capability is nearer.
+            let row = sub(sub(amb.row_count, 1), fail_wrap);
+            let payload_start = w64(in fail_payload_starts, row);
+            cat(inout text, in "{ let ");
+            cat_seq(inout text, in mark);
+            cat(inout text, in "raised: Result[Never, ");
+            let payloads = amb.rows.as_slice();
+            text.extend(in payloads[payload_start..sub(payload_end, 1)]);
+            cat(inout text, in "] = Result::Err(");
+            cat_seq(inout text, in err);
+            cat(inout text, in "); ");
+            cat_seq(inout text, in mark);
+            cat(inout text, in "raised? }");
+            payload_end = payload_start;
+        }
+        cat(inout text, in ", }");
         result = text;
     }
     if relay_return {

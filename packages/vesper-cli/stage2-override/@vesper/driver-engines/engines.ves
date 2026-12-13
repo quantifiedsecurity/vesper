@@ -10,11 +10,25 @@
 use @vesper/cli-commands::{
     PrintFailed, join, json_string, lossy, parent, print, push_decimal, same, stdout_stream, utf8
 };
-use @vesper/lint-engine::{lint_prepare, lint_refusal};
+use @vesper/cli-commands::fmt::{lint_candidate_formats};
+use @vesper/driver-front::{lint_verified_source};
+use @vesper/driver-front::host::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/lint-engine::{
+    MAX_SOURCE_BYTES, SOURCE_LIMIT, lint_preflight_refusal, lint_prepare_with_provenance,
+    lint_prepare_with_target, lint_report_limit, lint_verified_contracts, lint_refusal,
+    read_generated_ranges
+};
 use @vesper/lint-engine::sources::{lint_path};
-use @vesper/lsp-session::{publish_diagnostics, session_request};
+use @vesper/lsp-session::{
+    Answer, checked_package_params, package_action_request, package_notification,
+    publish_diagnostics, session_request
+};
 use @vesper/test-engine::{run_unit_tests};
-use self::lint_package::{lint_checked_package};
+use self::lint_package::{
+    LINT_WORD_BYTES, batch_buffers, lint_buffered_plan, lint_checked_package, lint_package_paths,
+    lint_recheck_batch, native_regions_for_target, package_lens, PackagePaths, clean_open_suite
+};
+use self::lint_transaction::{PackageEdit, publish_lint_batch};
 use @vesper-std/fs::{
     IoError, Opened, canonicalize_path, create_staged, error_text, file_readonly, is_dir_path,
     kind_file, process_id, read_nofollow_limit, remove_staged, rename_path, same_file,
@@ -50,37 +64,25 @@ fn failed_print() -> ChunkSeq[u8] {
 }
 
 // A read-only package walk checks each source. Single-file runs can also
-// use the checked package graph. Package edits still need a proof of
-// equivalence and never enter the standalone replacement path.
+// use the checked package graph. Package autofix goes through the checked
+// package transaction, which rechecks each edited file in the graph and
+// never enters the standalone replacement path.
 pub fn lint_run(
     has_path: bool,
     in path: Slice[u8],
+    in target: Slice[u8],
     fix: bool,
     semver_safe: bool,
     json: bool,
     has_config: bool,
     in config: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[HybridCommands], Ffi[StdFs]] {
-    if semver_safe {
-        if !fix {
-            return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
-        }
-        return lint_invalid(
-            json,
-            in "lint --semver-safe is unavailable in Stage 2: exported interface compatibility cannot yet be checked",
-            has_config,
-            in config
-        );
+) -> ChunkSeq[u8] eff [Ffi[HybridCommands], Ffi[StdFs], Fail[IoError]] {
+    if semver_safe && !fix {
+        return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
     }
-    if !has_path || is_dir_path(in path) {
-        if fix {
-            return lint_invalid(
-                json,
-                in "package autofix is unavailable in Stage 2: package equivalence cannot yet be checked",
-                has_config,
-                in config
-            );
-        }
+    // The read-only package walk reports every source. Package autofix
+    // continues below to the checked package transaction (`lint_batch`).
+    if !fix && (!has_path || is_dir_path(in path)) {
         let package = lint_path(has_path, in path, json, has_config, in config);
         let unwritten = handle Fail[PrintFailed] in {
             print(stdout_stream(), in package.stdout.as_slice());
@@ -94,7 +96,6 @@ pub fn lint_run(
         }
         return package.error;
     }
-
     // The canonical working directory identifies Windows path syntax without
     // adding StdEnv to this engine's effect row. WASI paths use `/`.
     let cwd = handle Fail[IoError] in {
@@ -109,12 +110,35 @@ pub fn lint_run(
     };
     let windows = cwd.as_slice().try_get(0) == Option::Some(BACKSLASH)
         || cwd.as_slice().try_get(1) == Option::Some(COLON);
-    let manifest_path = match find_lint_manifest(in path, windows) {
+    let batch = !has_path || is_dir_path(in path);
+    let lookup = if batch {
+        if has_path {
+            join(in path, in MANIFEST_NAME.as_bytes(), windows)
+        } else {
+            join(in ".".as_bytes(), in MANIFEST_NAME.as_bytes(), windows)
+        }
+    } else {
+        let mut source_path = ChunkSeq::new[u8]();
+        source_path.extend(in path);
+        source_path
+    };
+    let manifest_path = match find_lint_manifest(in lookup.as_slice(), windows) {
         Result::Ok(candidate) => candidate,
         Result::Err(message) =>
             return lint_invalid_bytes(json, in message.as_slice(), has_config, in config),
     };
     let in_package = manifest_path.len() != 0;
+    if !in_package && target.len() != 0 {
+        return lint_invalid(
+            json,
+            in "--target requires a package with Loom.toml",
+            has_config,
+            in config
+        );
+    }
+    if batch && !in_package {
+        return lint_invalid(json, in "package lint requires a Loom.toml", has_config, in config);
+    }
     let config_path = if has_config {
         let mut explicit = ChunkSeq::new[u8]();
         explicit.extend(in config);
@@ -149,7 +173,20 @@ pub fn lint_run(
                 ),
         };
     }
-    let source = match read_lint_file(in path, false) {
+    if batch {
+        return lint_batch(
+            in manifest_path.as_slice(),
+            in target,
+            windows,
+            in config_text.as_str(),
+            in config_path.as_slice(),
+            json,
+            fix,
+            semver_safe
+        );
+    }
+    let report_only = in_package && !fix;
+    let source = match read_lint_bounded(in path, false, report_only) {
         Result::Ok(v) => v,
         Result::Err(message) =>
             return lint_invalid_bytes(
@@ -169,8 +206,8 @@ pub fn lint_run(
     }
     // A standalone source the preflight, the parser or the checker refuses ends
     // with Rust's error (#7003), as the shipped compiler reports it.
-    if !in_package {
-        let refusal = lint_refusal(in source.bytes.as_slice());
+    if in_package {
+        let refusal = lint_preflight_refusal(in source.bytes.as_slice());
         if refusal.found {
             return lint_invalid_bytes(
                 json,
@@ -179,16 +216,44 @@ pub fn lint_run(
                 in config_path.as_slice()
             );
         }
-    }
-    let run = if in_package {
-        if fix {
-            return lint_invalid(
+    } else {
+        let refusal = lint_refusal(in source.bytes.as_slice());
+        if refusal.found {
+            if !fix && !lint_preflight_refusal(in source.bytes.as_slice()).found {
+                if let Option::Some(erased) = lint_verified_source(in source.bytes.as_slice()) {
+                    let generated = read_generated_ranges(in path, source.bytes.len());
+                    let proof = lint_verified_contracts(
+                        in source.bytes.as_slice(),
+                        in erased.as_bytes(),
+                        json,
+                        in config_text.as_str(),
+                        in generated.as_slice()
+                    );
+                    if !proof.declined && proof.error.as_bytes().len() == 0 {
+                        return lint_output(in proof.stdout.as_slice(), proof.denied);
+                    }
+                }
+            }
+            return lint_invalid_bytes(
                 json,
-                in "package autofix is unavailable in Stage 2: package equivalence cannot yet be checked",
+                in refusal.error.as_slice(),
                 found_config,
                 in config_path.as_slice()
             );
         }
+    }
+    let mut expected_expansion = ChunkSeq::new[u8]();
+    let run = if report_only && source.bytes.len() > MAX_SOURCE_BYTES {
+        let generated = read_generated_ranges(in path, source.bytes.len());
+        lint_prepare_with_provenance(
+            in source.bytes.as_slice(),
+            json,
+            in config_text.as_str(),
+            false,
+            false,
+            in generated.as_slice()
+        )
+    } else if in_package {
         let mut no_parent = false;
         let directory = parent(in manifest_path.as_slice(), windows, inout no_parent);
         let root = if directory.len() == 0 {
@@ -198,18 +263,49 @@ pub fn lint_run(
         };
         match lint_checked_package(
             in root.as_slice(),
+            in target,
             windows,
             in path,
             in source.bytes.as_slice(),
             json,
-            in config_text.as_str()
+            in config_text.as_str(),
+            fix,
+            semver_safe,
+            true,
+            file_readonly(source.id) != Option::None,
+            inout expected_expansion
         ) {
             Option::Some(report) => report,
-            Option::None =>
-                lint_prepare(in source.bytes.as_slice(), json, in config_text.as_str(), false),
+            Option::None if fix =>
+                return lint_invalid(
+                    json,
+                    in "package autofix requires a checked package graph",
+                    found_config,
+                    in config_path.as_slice()
+                ),
+            Option::None => {
+                let generated = read_generated_ranges(in path, source.bytes.len());
+                lint_prepare_with_provenance(
+                    in source.bytes.as_slice(),
+                    json,
+                    in config_text.as_str(),
+                    false,
+                    false,
+                    in generated.as_slice()
+                )
+            },
         }
     } else {
-        lint_prepare(in source.bytes.as_slice(), json, in config_text.as_str(), fix)
+        let generated = read_generated_ranges(in path, source.bytes.len());
+        lint_prepare_with_target(
+            in source.bytes.as_slice(),
+            json,
+            in config_text.as_str(),
+            fix,
+            semver_safe,
+            in generated.as_slice(),
+            native_regions_for_target(in target)
+        )
     };
     let run = if json && found_config && !run.declined && run.error.len() == 0 {
         let name = config_path.as_slice();
@@ -238,9 +334,20 @@ pub fn lint_run(
         && run.candidate.len() != 0
         && !same(in source.bytes.as_slice(), in run.candidate.as_slice())
     {
+        if !lint_candidate_formats(in run.candidate.as_slice(), MAX_SOURCE_BYTES)
+            && (expected_expansion.len() == 0
+                || !lint_candidate_formats(in expected_expansion.as_slice(), MAX_SOURCE_BYTES))
+        {
+            return lint_invalid(
+                json,
+                in "autofix candidate failed formatter verification",
+                found_config,
+                in config_path.as_slice()
+            );
+        }
         match replace_lint_file(in path, in source, in run.candidate.as_slice(), windows) {
-            Result::Ok(_) => {},
-            Result::Err(message) =>
+            Option::None => {},
+            Option::Some(message) =>
                 return lint_invalid_bytes(
                     json,
                     in message.as_slice(),
@@ -249,21 +356,215 @@ pub fn lint_run(
                 ),
         }
     }
-    let unwritten = handle Fail[PrintFailed] in {
-        print(stdout_stream(), in run.stdout.as_slice());
-        false
+    lint_output(in run.stdout.as_slice(), run.denied)
+}
+
+fn write_lint_report(in output: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    handle Fail[PrintFailed] in {
+        print(stdout_stream(), in output);
     } with {
         return v => v,
-        raise(_e, _) => true,
+        raise(failure, _) => Fail::raise(failure.error),
     };
-    if unwritten {
-        return failed_print();
-    }
+}
+
+fn lint_output(in output: Slice[u8], denied: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    write_lint_report(in output);
     let mut error = ChunkSeq::new[u8]();
-    if run.denied {
+    if denied {
         error.extend(in "lint policy denied remaining findings or unavailable analysis".as_bytes());
     }
     error
+}
+
+fn lint_batch(
+    in manifest: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in config_text: Str,
+    in config_path: Slice[u8],
+    json: bool,
+    fix: bool,
+    semver_safe: bool
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut no_parent = false;
+    let mut directory = parent(in manifest, windows, inout no_parent);
+    if directory.len() == 0 {
+        directory.push(DOT);
+    }
+    let root = directory.as_slice();
+    let mut paths = ChunkSeq::with_capacity[u8](MAX_LINT_PATH_BYTES);
+    let mut buffers = batch_buffers();
+    let manifest_file = match read_lint_file(in manifest, true) {
+        Result::Ok(value) => value,
+        Result::Err(message) =>
+            return lint_invalid_bytes(json, in message.as_slice(), true, in config_path),
+    };
+    let has_sugar = match lint_package_paths(
+        in root,
+        in target,
+        windows,
+        inout paths,
+        MAX_LINT_PATH_BYTES,
+        in manifest_file.bytes.as_slice(),
+        inout buffers
+    ) {
+        PackagePaths::LintPathsOrdinary => false,
+        PackagePaths::LintPathsSugar => true,
+        PackagePaths::LintPathsInvalidGraph =>
+            return lint_invalid(
+                json,
+                in "package lint requires a checked package graph",
+                true,
+                in config_path
+            ),
+        PackagePaths::LintPathsSourceLimit =>
+            return lint_invalid(json, in SOURCE_LIMIT, true, in config_path),
+    };
+    let mut at = LINT_WORD_BYTES;
+    let count = paths.as_slice().try_read_u64_le(0).unwrap_or(0);
+    let mut edits = ChunkSeq::new[PackageEdit]();
+    let mut details = ChunkSeq::new[u8]();
+    let mut denied = false;
+    for i in 0..count {
+        // One manifest diagnostic per capability, even in multi-file packages.
+        if i != 0 {
+            buffers.unused.clear();
+        }
+        let size = paths.as_slice().try_read_u64_le(at).unwrap_or(0);
+        let start = wrapping_add(at, LINT_WORD_BYTES);
+        at = wrapping_add(start, size);
+        let path = paths[start..at];
+        let original = match read_lint_file(in path, false) {
+            Result::Ok(value) => value,
+            Result::Err(message) =>
+                return lint_invalid_bytes(json, in message.as_slice(), true, in config_path),
+        };
+        let refusal = lint_preflight_refusal(in original.bytes.as_slice());
+        if refusal.found {
+            return lint_invalid_bytes(json, in refusal.error.as_slice(), true, in config_path);
+        }
+        if !lint_buffered_plan(
+            has_sugar,
+            in root,
+            in target,
+            windows,
+            in path,
+            in original.bytes.as_slice(),
+            json,
+            in config_text,
+            fix,
+            semver_safe,
+            file_readonly(original.id) != Option::None,
+            inout buffers
+        ) {
+            if buffers.error.len() != 0 {
+                return lint_invalid_bytes(json, in buffers.error.as_slice(), true, in config_path);
+            }
+            return lint_invalid(
+                json,
+                in "could not plan package lint for a source file",
+                true,
+                in config_path
+            );
+        }
+        denied = denied || buffers.denied;
+        if json {
+            if i != 0 {
+                details.extend(in ",".as_bytes());
+            }
+            details.extend(in "{\"path\":".as_bytes());
+            let label = lossy(in path);
+            json_string(inout details, in label.as_slice());
+            details.extend(in ",\"report\":".as_bytes());
+        } else {
+            details.extend(in path);
+            details.extend(in ":\n".as_bytes());
+        }
+        details.extend(in buffers.report.as_slice());
+        if json {
+            details.extend(in "}".as_bytes());
+        }
+        if fix
+            && buffers.candidate.len() != 0
+            && !same(in original.bytes.as_slice(), in buffers.candidate.as_slice())
+        {
+            let scratch = stage2_heap_mark();
+            let formats = lint_candidate_formats(in buffers.candidate.as_slice(), MAX_SOURCE_BYTES)
+                || (buffers.expansion.len() != 0
+                    && lint_candidate_formats(in buffers.expansion.as_slice(), MAX_SOURCE_BYTES));
+            stage2_heap_reset(scratch);
+            if !formats {
+                return lint_invalid(
+                    json,
+                    in "autofix candidate failed formatter verification",
+                    true,
+                    in config_path
+                );
+            }
+            let identity = handle Fail[IoError] in {
+                canonicalize_path(in path)
+            } with {
+                return v => v,
+                raise(_e, _) => ChunkSeq::new[u8](),
+            };
+            if identity.len() == 0 {
+                return lint_invalid(json, in "cannot resolve package source", true, in config_path);
+            }
+            let mut copy_path = ChunkSeq::new[u8]();
+            copy_path.extend(in path);
+            let mut candidate = ChunkSeq::new[u8]();
+            candidate.extend(in buffers.candidate.as_slice());
+            let mut expansion = ChunkSeq::new[u8]();
+            expansion.extend(in buffers.expansion.as_slice());
+            let mut fold_base = ChunkSeq::new[u8]();
+            fold_base.extend(in buffers.fold_base.as_slice());
+            edits.push(PackageEdit {
+                path: copy_path,
+                identity,
+                original,
+                candidate,
+                expansion,
+                fold_base
+            });
+        }
+    }
+    if edits.len() != 0 {
+        if !lint_recheck_batch(in root, in target, windows, in edits) {
+            return lint_invalid(
+                json,
+                in "package autofix candidates failed joint recheck",
+                true,
+                in config_path
+            );
+        }
+        let error = publish_lint_batch(in edits, windows);
+        if error.as_bytes().len() != 0 {
+            return lint_invalid(json, in error, true, in config_path);
+        }
+    }
+    if !json {
+        details.extend(in "lint: ".as_bytes());
+        push_decimal(inout details, count);
+        details.extend(in " package file(s), ".as_bytes());
+        push_decimal(inout details, edits.len());
+        details.extend(in " changed\n".as_bytes());
+        return lint_output(in details.as_slice(), denied);
+    }
+    let mut output = lint_message(in "{\"schema_version\":1,\"status\":");
+    json_string(inout output, in (if denied { "denied" } else { "passed" }).as_bytes());
+    output.extend(in ",\"root\":".as_bytes());
+    let label = lossy(in root);
+    json_string(inout output, in label.as_slice());
+    output.extend(in ",\"manifest\":".as_bytes());
+    let manifest_label = lossy(in manifest);
+    json_string(inout output, in manifest_label.as_slice());
+    output.extend(in ",\"changed_files\":".as_bytes());
+    push_decimal(inout output, edits.len());
+    output.extend(in ",\"files\":[".as_bytes());
+    output.extend(in details.as_slice());
+    output.extend(in "]}\n".as_bytes());
+    lint_output(in output.as_slice(), denied)
 }
 
 const SLASH: u8 = 47;
@@ -273,7 +574,7 @@ const DASH: u8 = 45;
 const DOT: u8 = 46;
 const MANIFEST_NAME: Str = "Loom.toml";
 const LINT_STAGE_PREFIX: Str = ".vesper-lint-";
-const MAX_LINT_SOURCE_BYTES: u64 = 1048576;
+const MAX_LINT_PATH_BYTES: u64 = 1048576;
 const MAX_LINT_CONFIG_BYTES: u64 = 65536;
 const MAX_LINT_CONFIG_PATH_BYTES: u64 = 4096;
 // `SourceLimits::default().max_ancestors`.
@@ -291,7 +592,7 @@ fn lint_invalid(
     in message: Str,
     has_config: bool,
     in config: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     lint_invalid_bytes(json, in message.as_bytes(), has_config, in config)
 }
 
@@ -300,7 +601,7 @@ fn lint_invalid_bytes(
     in message: Slice[u8],
     has_config: bool,
     in config: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     if json {
         let mut output = ChunkSeq::new[u8]();
         output.extend(in "{\"config\":".as_bytes());
@@ -313,16 +614,7 @@ fn lint_invalid_bytes(
         output.extend(in ",\"error\":".as_bytes());
         json_string(inout output, in message);
         output.extend(in ",\"schema_version\":1,\"status\":\"invalid\"}\n".as_bytes());
-        let unwritten = handle Fail[PrintFailed] in {
-            print(stdout_stream(), in output.as_slice());
-            false
-        } with {
-            return v => v,
-            raise(_e, _) => true,
-        };
-        if unwritten {
-            return failed_print();
-        }
+        write_lint_report(in output.as_slice());
     }
     let mut result = ChunkSeq::new[u8]();
     result.extend(in message);
@@ -344,6 +636,14 @@ enum LintOpen {
 fn read_lint_file(
     in path: Slice[u8],
     config: bool
+) -> Result[Opened, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    read_lint_bounded(in path, config, false)
+}
+
+fn read_lint_bounded(
+    in path: Slice[u8],
+    config: bool,
+    report_only: bool
 ) -> Result[Opened, ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if config && path.len() > MAX_LINT_CONFIG_PATH_BYTES {
         return Result::Err(lint_message(in "lint config path exceeds 4096 bytes"));
@@ -381,8 +681,10 @@ fn read_lint_file(
     }
     let limit = if config {
         MAX_LINT_CONFIG_BYTES
+    } else if report_only {
+        lint_report_limit()
     } else {
-        MAX_LINT_SOURCE_BYTES
+        MAX_SOURCE_BYTES
     };
     let opened = handle Fail[IoError] in {
         LintOpen::LintOpened(read_nofollow_limit(in path, wrapping_add(limit, 1)))
@@ -400,13 +702,16 @@ fn read_lint_file(
                 in "lint config must be a bounded regular file (64 KiB)"
             ));
         }
-        return Result::Err(lint_message(in "lint input is not a bounded regular file (1 MiB)"));
+        if report_only {
+            return Result::Err(lint_message(in "lint input exceeds frontend source byte limit"));
+        }
+        return Result::Err(lint_message(in SOURCE_LIMIT));
     }
     if input.bytes.len() > limit {
         if config {
             return Result::Err(lint_message(in "lint config exceeds 64 KiB"));
         }
-        return Result::Err(lint_message(in "lint source exceeds 1 MiB"));
+        return Result::Err(lint_message(in SOURCE_LIMIT));
     }
     Result::Ok(input)
 }
@@ -500,13 +805,13 @@ fn replace_lint_file(
     in original: Opened,
     in candidate: Slice[u8],
     windows: bool
-) -> Result[Unit, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     match file_readonly(original.id) {
         Option::Some(false) => {},
         Option::Some(true) =>
-            return Result::Err(lint_message(in "lint refuses to replace a readonly source")),
+            return Option::Some(lint_message(in "lint refuses to replace a readonly source")),
         Option::None =>
-            return Result::Err(lint_message(in "cannot preserve source permissions on this host")),
+            return Option::Some(lint_message(in "cannot preserve source permissions on this host")),
     }
     let mut no_parent = false;
     let mut dir = parent(in path, windows, inout no_parent);
@@ -518,17 +823,15 @@ fn replace_lint_file(
     name.push(DASH);
     push_decimal(inout name, 0);
     let staged = join(in dir.as_slice(), in name.as_slice(), windows);
-    // The planner gives no lane to a handler's `Result[Unit, ChunkSeq]` value:
-    // the handlers below return the error text, empty when nothing failed.
     let staging = stage_lint_file(in staged.as_slice(), in candidate, original.id.perm);
     if staging.len() != 0 {
-        return Result::Err(staging);
+        return Option::Some(staging);
     }
     match publish_lint_file(in path, in staged.as_slice(), in original) {
-        Result::Ok(_) => Result::Ok(()),
+        Result::Ok(_) => Option::None,
         Result::Err(message) => {
             remove_staged(in staged.as_slice());
-            Result::Err(message)
+            Option::Some(message)
         },
     }
 }
@@ -633,6 +936,151 @@ pub fn lsp_publish_diagnostics(
     inout params: ChunkSeq[u8]
 ) -> bool {
     publish_diagnostics(in uri, version, in text, flags, inout params)
+}
+
+const LOCAL_URI: Str = "file:///";
+const PERCENT: u8 = 37;
+const QUERY: u8 = 63;
+const FRAGMENT: u8 = 35;
+const HEX_RADIX: u8 = 16;
+
+fn uri_hex(c: u8) -> Option[u8] {
+    let digits = "0123456789abcdef".as_bytes();
+    let upper = "0123456789ABCDEF".as_bytes();
+    for i in 0..digits.len() {
+        if digits.try_get(i) == Option::Some(c) || upper.try_get(i) == Option::Some(c) {
+            return Option::Some(wrapping_u8(i));
+        }
+    }
+    Option::None
+}
+
+fn local_uri_path(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let prefix = LOCAL_URI.as_bytes();
+    if uri.len() <= prefix.len()
+        || uri.len() > MAX_LINT_PATH_BYTES
+        || !uri[0..prefix.len()].eq(in prefix)
+    {
+        return Option::None;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    let mut i = wrapping_sub(prefix.len(), 1);
+    if uri.try_get(wrapping_add(prefix.len(), 1)) == Option::Some(COLON) {
+        i = prefix.len();
+    }
+    while i < uri.len() {
+        let mut c = uri.try_get(i)?;
+        i = wrapping_add(i, 1);
+        if c == QUERY || c == FRAGMENT || c == BACKSLASH {
+            return Option::None;
+        }
+        if c == PERCENT {
+            let hi = uri_hex(uri.try_get(i)?)?;
+            i = wrapping_add(i, 1);
+            let lo = uri_hex(uri.try_get(i)?)?;
+            i = wrapping_add(i, 1);
+            c = wrapping_add(wrapping_mul(hi, HEX_RADIX), lo);
+            if c == SLASH || c == BACKSLASH {
+                return Option::None;
+            }
+        }
+        if c == 0 || (c == SLASH && path.len() == 1 && path.try_get(0) == Option::Some(SLASH)) {
+            return Option::None;
+        }
+        path.push(c);
+    }
+    Option::Some(path)
+}
+
+fn clean_suite_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(path) = local_uri_path(in uri) else {
+        return false;
+    };
+    let windows = path.try_get(1) == Option::Some(COLON);
+    let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) else {
+        return false;
+    };
+    if manifest.len() == 0 {
+        return false;
+    }
+    let mut missing = false;
+    let root = parent(in manifest.as_slice(), windows, inout missing);
+    !missing && clean_open_suite(in root.as_slice(), in path.as_slice(), windows, in source)
+}
+
+// Keep filesystem access out of the pure session replay. A package lookup
+// that fails verification must never fall back to an isolated lexical fix.
+pub fn lsp_live_request(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    flags: u64,
+    inout result: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    if let Option::Some(snapshot) = package_notification(in body, in docs) {
+        let mark = stage2_heap_mark();
+        let clean = clean_suite_snapshot(in snapshot.uri.as_slice(), in snapshot.text.as_slice());
+        stage2_heap_reset(mark);
+        if !clean {
+            return Answer::AnsDeclined;
+        }
+        checked_package_params(
+            in snapshot.uri.as_slice(),
+            snapshot.version,
+            in snapshot.text.as_slice(),
+            inout result
+        );
+        return Answer::AnsResult;
+    }
+    if let Option::Some(selection) = package_action_request(in body, in docs, flags) {
+        let prefix = LOCAL_URI.as_bytes();
+        if let Option::Some(path) = local_uri_path(in selection.uri.as_slice()) {
+            let windows = path.try_get(1) == Option::Some(COLON);
+            if let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) {
+                if manifest.len() != 0 {
+                    let mut no_parent = false;
+                    let root = parent(in manifest.as_slice(), windows, inout no_parent);
+                    result.clear();
+                    let Result::Ok(config) = read_lint_file(in manifest.as_slice(), true) else {
+                        result.extend(in "[]".as_bytes());
+                        return Answer::AnsResult;
+                    };
+                    if !package_lens(
+                        in root.as_slice(),
+                        in path.as_slice(),
+                        windows,
+                        in selection,
+                        in config.bytes.as_slice(),
+                        inout result
+                    ) {
+                        result.extend(in "[]".as_bytes());
+                    }
+                    return Answer::AnsResult;
+                }
+            } else {
+                result.clear();
+                result.extend(in "[]".as_bytes());
+                return Answer::AnsResult;
+            }
+        } else if selection.uri.len() >= prefix.len()
+            && selection.uri[0..prefix.len()].eq(in prefix)
+        {
+            result.clear();
+            result.extend(in "[]".as_bytes());
+            return Answer::AnsResult;
+        }
+    }
+    // The live seam handles only document notifications and code actions.
+    // Proof requests use lsp_session_request with the session's ledger.
+    let mut record = ChunkSeq::new[u8]();
+    session_request(
+        in body,
+        in docs,
+        flags,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        inout result,
+        inout record
+    )
 }
 
 // The Vesper session's request seam (#6625, slices 4 to 8): the answer to the

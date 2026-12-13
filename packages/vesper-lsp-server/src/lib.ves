@@ -37,7 +37,7 @@ use @vesper/lsp-proof-run::source_documents::{
 };
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
-    lsp_engine_take, lsp_engine_tick, lsp_publish_diagnostics, lsp_session_request
+    lsp_engine_take, lsp_engine_tick, lsp_live_request, lsp_publish_diagnostics, lsp_session_request
 };
 use @vesper-std/fs::{IoError, error_text, unsupported};
 use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
@@ -174,6 +174,11 @@ struct Server {
     hierarchical: bool,
     // The client's negotiated capabilities (`session_flags`).
     publication: u64,
+    // Only the live transport can resolve filesystem-backed package actions.
+    pending_action: Option[Env],
+    // Standalone diagnostics stay authoritative unless the live provider
+    // proves the exact open integration suite clean in its package.
+    pending_publish: ChunkSeq[u8],
     // The proof ledger's records, which `vesper.proofAudit` commands added
     // (the session's `record`s back to back), and how many there are.
     proof_ledger: ChunkSeq[u8],
@@ -562,6 +567,10 @@ fn session_answer(
         }
     }
     if env.kind == Envelope::Request && env.id_tag == Id::Int && env.id_int >= 0 {
+        if s.client.chunk != 0 && method_is(in s.method.as_slice(), in "textDocument/codeAction") {
+            s.pending_action = Option::Some(env);
+            return Next::NextGo;
+        }
         let docs = pack_documents(in s.snapshots);
         let mut result = ChunkSeq::new[u8]();
         let mut record = ChunkSeq::new[u8]();
@@ -850,6 +859,13 @@ fn native_document(
         observe(inout s.checked_docs, in s.method.as_slice(), in doc, in body, env.params);
     } else {
         forget(inout s.checked_docs, in doc, in body, env.params);
+        // The package loader can overlay one snapshot here. A second
+        // unsaved buffer could invalidate a result checked against disk.
+        // Never put a package-only success into the standalone symbol cache.
+        if s.client.chunk != 0 && !s.mirrors_lost && doc_count(in s.snapshots) == 1 {
+            s.pending_publish = params;
+            return Next::NextGo;
+        }
     }
     publish(inout s, limits, in params.as_slice())
 }
@@ -1121,6 +1137,8 @@ fn serve_stream(
         mirrors_lost: false,
         hierarchical: false,
         publication: 0,
+        pending_action: Option::None,
+        pending_publish: ChunkSeq::new[u8](),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
         last_benchmark: ChunkSeq::new[u8](),
@@ -1255,6 +1273,8 @@ pub fn serve_live(
         mirrors_lost: false,
         hierarchical: false,
         publication: 0,
+        pending_action: Option::None,
+        pending_publish: ChunkSeq::new[u8](),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
         last_benchmark: ChunkSeq::new[u8](),
@@ -1318,6 +1338,43 @@ pub fn serve_live(
         let mut next = frame(inout s, inout doc, in pending[from..end], limits);
         if s.benchmark.source.len() != 0 {
             next = finish_benchmark(inout s, limits);
+        }
+        if s.pending_publish.len() != 0 {
+            let mut original = ChunkSeq::new[u8]();
+            swap(inout original, inout s.pending_publish);
+            let docs = pack_documents(in s.snapshots);
+            let mut params = ChunkSeq::new[u8]();
+            let outcome = lsp_live_request(
+                in pending[from..end],
+                in docs.as_slice(),
+                s.publication,
+                inout params
+            );
+            next = if outcome == SESSION_RESULT
+                && ends_with(in params.as_slice(), in CHECKED_PARAMS_END)
+            {
+                publish(inout s, limits, in params.as_slice())
+            } else {
+                publish(inout s, limits, in original.as_slice())
+            };
+        }
+        if let Option::Some(env) = s.pending_action {
+            s.pending_action = Option::None;
+            let docs = pack_documents(in s.snapshots);
+            let mut result = ChunkSeq::new[u8]();
+            let outcome = lsp_live_request(
+                in pending[from..end],
+                in docs.as_slice(),
+                s.publication,
+                inout result
+            );
+            next = if outcome == SESSION_RESULT {
+                answer_json_result(inout s, env, limits, in result.as_slice())
+            } else if outcome == SESSION_ERROR {
+                answer_json_error(inout s, env, limits, in result.as_slice())
+            } else {
+                fail(inout s, in DECLINED)
+            };
         }
         if !flush(inout s) {
             ok = false;

@@ -16,7 +16,7 @@
 // sections are empty; a package that needs them is declined
 // (`DECLINE_FEATURES`).
 use @vesper/check-data::input::{put_world};
-use @vesper/check-data::types::{TyMode};
+use @vesper/check-data::types::{EffNode, FAIL_NAME, TyMode};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, u32_at, u64_at};
 use @vesper/check-data::world::{Bounds, SpanRow, find_span, mode_of, set_by_symbol, span_row};
 use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types};
@@ -823,7 +823,8 @@ fn calls_input_from_lowered(
     let verified = needs_verifiers(in lw, det_float);
     let foreign = lw.foreign.order.len() != 0;
     let libraries = called_libraries(in lw.low.program, in lw.low.ctx.names);
-    let effect_types = effect_types(inout lw);
+    let native_entry = !library && !object_walk && !verified && lw.low.native_scalar_handlers;
+    let effect_types = effect_types(inout lw, native_entry);
     drop_callee_types(inout lw);
     put_names(inout o, in lw.low.ctx.names);
     put_types(inout o, in lw.low.ctx.types);
@@ -1079,11 +1080,66 @@ const REALTIME: Str = "Realtime";
 // `Names::lookup` of a name never interned.
 const NO_NAME: u32 = 4294967295;
 
+// An explicitly declared, closed marker has no operation to dispatch.
+// Keep the source, checked rows, capability policy and exported signatures
+// intact. For the native entry walk only, encode the ordinary direct ABI
+// (or the existing Fail ABI) for functions carrying just such markers.
+// Never infer this from the absence of calls in a particular body.
+const FOREIGN_EFFECT: Str = "Ffi$";
+const TRACE_EFFECT: Str = "Trace";
+
+fn native_call_row(inout lw: Lowered, id: u32) -> u32 {
+    let row = lw.low.ctx.types.row(id);
+    if row.tail != 0 || row.n == 0 {
+        return id;
+    }
+    let mut failure = NO_NAME;
+    let mut marker = false;
+    for i in 0..widen_u64(row.n) {
+        let e = lw.low.ctx.types.effect_at(add(widen_u64(row.a), i));
+        if e.label != 0 {
+            return id;
+        }
+        if lw.low.ctx.names.spells(e.name, in FAIL_NAME.as_bytes()) {
+            if e.n != 1 || failure != NO_NAME {
+                return id;
+            }
+            failure = e.a;
+            continue;
+        }
+        let index = lw.low.ast.effect_index(e.name);
+        if e.n != 0
+            || index == NONE64
+            || lw.low.ctx.names.has_prefix(e.name, in FOREIGN_EFFECT.as_bytes())
+            || lw.low.ctx.names.spells(e.name, in TRACE_EFFECT.as_bytes())
+        {
+            return id;
+        }
+        let decl = lw.low.ast.effect_decl(index);
+        if decl.name != e.name || decl.linear || decl.generic_count != 0 || decl.op_count != 0 {
+            return id;
+        }
+        marker = true;
+    }
+    if !marker {
+        return id;
+    }
+    if failure == NO_NAME {
+        return lw.low.ctx.types.empty_row;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    args.push(u32_at(in lw.low.ctx.types.items, widen_u64(failure)));
+    let mut kept = ChunkSeq::new[EffNode]();
+    let name = lw.low.ctx.names.lookup(in FAIL_NAME.as_bytes());
+    kept.push(EffNode { name, label: 0, a: 0, n: 1 });
+    lw.low.ctx.types.mk_row(in kept, in args, 0)
+}
+
 // Stage 2's function rows hold their effects as a row of the type table,
 // where the encoder writes a Row type: the Row type of each function's
 // row (by IR AST function), also put in the program header of the
 // function lowered from it.
-fn effect_types(inout lw: Lowered) -> ChunkSeq[u32] {
+fn effect_types(inout lw: Lowered, native_entry: bool) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut by_name: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for fi in 0..lw.low.ast.fns.len() {
@@ -1091,7 +1147,12 @@ fn effect_types(inout lw: Lowered) -> ChunkSeq[u32] {
             Option::Some(f) => (f.name, f.effects),
             Option::None => (0, 0),
         };
-        let ty = lw.low.ctx.types.row_type(row);
+        let abi = if native_entry {
+            native_call_row(inout lw, row)
+        } else {
+            row
+        };
+        let ty = lw.low.ctx.types.row_type(abi);
         r#out.push(ty);
         set_by_symbol(inout by_name, name, wrapping_add(ty, 1));
     }

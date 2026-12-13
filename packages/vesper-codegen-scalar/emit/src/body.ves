@@ -648,6 +648,7 @@ const INST_FREE_BOX_VALUE: u64 = 151;
 const INST_ARM_BOX_LOCAL: u64 = 152;
 const INST_ARM_BOX_VALUE: u64 = 153;
 const INST_DISARM_BOXES: u64 = 154;
+const INST_EXIT_JOIN: u64 = 155;
 const MUL_WIDE_BYTES: u64 = 16;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
@@ -832,6 +833,8 @@ const PNODE_BOX: u64 = 6;
 // bytes, then the struct's fields.
 const PNODE_PINNED: u64 = 7;
 const PNODE_BORROWED_BOX: u64 = 8;
+// A discarded fresh owning tuple, followed by its full drop tree.
+const PNODE_DROP: u64 = 9;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 pub const WUN_BNOT: u64 = 1;
@@ -1743,14 +1746,13 @@ fn emit_float_unary(
             let hi = ins_iconst(inout b, ty_i64(), kind_max_imm(meta));
             let clamped = ins_binary(inout b, Bin::Smax, n, lo);
             return ins_binary(inout b, Bin::Smin, clamped, hi);
-        } else {
-            let n = ins_convert(inout b, Cv::FcvtToUintSat, ty_i64(), src);
-            if bits == WORD_BITS {
-                return n;
-            }
-            let hi = ins_iconst(inout b, ty_i64(), kind_max_imm(meta));
-            return ins_binary(inout b, Bin::Umin, n, hi);
         }
+        let n = ins_convert(inout b, Cv::FcvtToUintSat, ty_i64(), src);
+        if bits == WORD_BITS {
+            return n;
+        }
+        let hi = ins_iconst(inout b, ty_i64(), kind_max_imm(meta));
+        return ins_binary(inout b, Bin::Umin, n, hi);
     }
     Value { id: invalid() }
 }
@@ -2649,6 +2651,11 @@ impl Body {
         if node == PNODE_LOCAL {
             let local = w.next();
             self.def_local(inout b, local, v);
+            return true;
+        }
+        if node == PNODE_DROP {
+            self.ensure_runtime(inout b, inout m);
+            emit_drop_tree_words(in w.args.as_slice(), inout w.at, inout b, inout m, v);
             return true;
         }
         if node == PNODE_BOX || node == PNODE_BORROWED_BOX {
@@ -7629,7 +7636,9 @@ impl Body {
             // the arguments as for a call, bound to the callee's parameters
             // in a scope of those alone, then the callee's graph with a join
             // block of its result (`nested`).
-            let call_idx = w.next();
+            let first = w.next();
+            let stored = if first == NONE64 { w.next() } else { 0 };
+            let call_idx = if first == NONE64 { w.next() } else { first };
             if call_idx >= self.callees.len() {
                 return false;
             }
@@ -7644,9 +7653,29 @@ impl Body {
             let home = self.home_pointer(inout b, in m, dest);
             let nargs = w.next();
             let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+            let mut loans = ChunkSeq::new[u64]();
             let mut ti: u64 = 0;
             for k in 0..nargs {
                 let tag = w.next();
+                if tag == ARG_INOUT {
+                    // A scalar loan carries a local and lane, no value
+                    // operand. A narrow element view has separate address
+                    // and stride metadata which cannot cross this boundary.
+                    let local = w.next();
+                    let lane = w.next();
+                    if local >= self.locals.len() || lane < LANE_I64 || lane > LANE_I128 {
+                        return false;
+                    }
+                    for j in 0..self.narrow.len() / NARROW_WORDS {
+                        if at64(in self.narrow, wrapping_mul(j, NARROW_WORDS)) == local {
+                            return false;
+                        }
+                    }
+                    loans.push(local);
+                    args.push(invalid());
+                    continue;
+                }
+                loans.push(NONE64);
                 if !self
                     .lend_arg(inout b, inout m, inout w, tag, in temps, n, inout ti, inout args)
                 {
@@ -7665,7 +7694,21 @@ impl Body {
             swap(inout outer_names, inout self.snames);
             swap(inout outer_slots, inout self.sslots);
             for k in 0..nargs {
-                self.bind_param(inout b, at64(in names, k), Value { id: at32(in args, k) });
+                let local = at64(in loans, k);
+                let name = at64(in names, k);
+                if local == NONE64 {
+                    self.bind_param(inout b, name, Value { id: at32(in args, k) });
+                } else {
+                    // Bind the callee name only for this nested graph.
+                    // Reuse both the variable and any existing home so
+                    // writes survive forwarding and nonlocal exits. A
+                    // register-only loan must not spill into a private home.
+                    let var = at32(in self.locals, local);
+                    let address = at32(in self.addresses, local);
+                    let slot = self.new_slot(var, 0, address, true);
+                    self.snames.push(name);
+                    self.sslots.push(slot);
+                }
             }
             let result = self.nested(inout b, inout m, inout w);
             swap(inout outer_names, inout self.snames);
@@ -7673,7 +7716,15 @@ impl Body {
             if is_invalid(result) {
                 return false;
             }
-            result
+            // Unlike an ordinary sret call the nested graph does not
+            // receive the destination pointer. Publish its joined value
+            // before the caller treats its home as initialized.
+            if stored != 0 && !is_invalid(home) {
+                copy_words(inout b, result, home, stored);
+                home
+            } else {
+                result
+            }
         } else if kind == INST_FN_TAG {
             self.tags = wrapping_add(self.tags, 1);
             ins_iconst(inout b, ty_i64(), wrapping_i64(self.tags))
@@ -8430,26 +8481,23 @@ impl Body {
             self.store_local(inout b, local, updated);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
-        } else if kind == INST_EXIT {
-            // `exit_to`: the drop slots freed, then the value returned, or
-            // jumped to the join of the nested graph it leaves.
-            let own = w.next() == EXIT_OWN;
+        } else if kind == INST_EXIT || kind == INST_EXIT_JOIN {
+            // An inlined callee can finish without consuming the caller's
+            // drop slots. A nonlocal handler exit still leaves the function.
+            // INST_EXIT_JOIN encodes its destination in the opcode itself.
+            let own = kind == INST_EXIT_JOIN || w.next() == EXIT_OWN;
             let default_lane = w.next();
             let out_val = if default_lane != 0 {
                 zero_of(inout b, default_lane)
             } else {
                 x
             };
+            if kind == INST_EXIT_JOIN && self.join == invalid() {
+                return false;
+            }
             if own && self.join != invalid() {
                 self.drop_exit(inout b, inout m);
-                let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                args.push(out_val.id);
-                // A closure returned through the join is still that closure.
-                let returned = self.tag_record(out_val.id);
-                if returned != 0 && self.join_tag == 0 {
-                    self.join_tag = returned;
-                }
-                ins_jump(inout b, Block { id: self.join }, in args.as_slice());
+                self.return_to_join(inout b, out_val);
             } else {
                 self.drop_all(inout b, inout m);
                 self.emit_return_value(inout b, out_val);
@@ -9775,6 +9823,17 @@ impl Body {
         self.sslots.push(slot);
     }
 
+    // Both a nested graph's tail and a local early return reach this join.
+    fn return_to_join(inout self, inout b: Builder, v: Value) eff [Ffi[Cranelift]] {
+        let mut args = ChunkSeq::new[u32]();
+        args.push(v.id);
+        let returned = self.tag_record(v.id);
+        if returned != 0 && self.join_tag == 0 {
+            self.join_tag = returned;
+        }
+        ins_jump(inout b, Block { id: self.join }, in args.as_slice());
+    }
+
     // A nested graph (`shared_control`, #2657) whose words start at `w`:
     // its join block of the result's lane, the graph (`ir_graph_at` with a
     // join), then the join's parameter.
@@ -10776,15 +10835,7 @@ impl Body {
                 self.value(i)
             };
             if self.join != invalid() {
-                // A nested graph's `return` (#2657): to its join.
-                let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                args.push(v.id);
-                // A closure returned through the join is still that closure.
-                let returned = self.tag_record(v.id);
-                if returned != 0 && self.join_tag == 0 {
-                    self.join_tag = returned;
-                }
-                ins_jump(inout b, Block { id: self.join }, in args.as_slice());
+                self.return_to_join(inout b, v);
                 return true;
             }
             self.emit_return_value(inout b, v);

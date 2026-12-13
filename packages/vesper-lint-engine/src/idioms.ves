@@ -2,16 +2,18 @@
 use @vesper/ast::{
     Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, list_at,
     list_len, lit_at, none, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME,
-    EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT, LIT_WIDE_INT
+    EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT, LIT_WIDE_INT, PAT_CONSTRUCTOR
 };
-use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::names::{STRUCT_BASE, sequence_empty_name};
+use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::world::{bounds_new, read_mode};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
 use @vesper/front::{Tokens};
 use @vesper/front::lex::{token_end};
 
 use @vesper/front::kinds::{
-    k_bang, k_block_comment, k_comment, k_dot_dot, k_dot_dot_eq, k_else, k_eq, k_false, k_if,
-    k_l_brace, k_l_paren, k_lower, k_minus, k_r_brace, k_r_paren, k_true, k_upper, k_whitespace
+    k_amp, k_bang, k_block_comment, k_comment, k_dot, k_dot_dot, k_dot_dot_eq, k_eq, k_eq_eq, k_if,
+    k_int, k_l_paren, k_lower, k_minus, k_r_paren, k_match, k_suffixed_int, k_whitespace
 };
 use @vesper/place-ir::{InstRow, Lit, Op};
 use @vesper-std/arena::{idx_from_raw};
@@ -21,6 +23,12 @@ pub const FLOAT_EQUALITY: u64 = 602;
 pub const EMPTY_BOUNDS: u64 = 603;
 pub const PRECEDENCE: u64 = 605;
 pub const LENGTH_ZERO: u64 = 615;
+pub const ABS_DIFF: u8 = 1;
+pub const POWER_OF_TWO: u8 = 2;
+pub const DIV_CEIL: u8 = 3;
+pub const VECTOR_REDUCE: u8 = 4;
+pub const INVARIANT_SCAN: u8 = 5;
+pub const FIND_ANY: u8 = 6;
 pub const BOOLEAN_IF: u64 = 621;
 pub const RESTRICTED: u64 = 633;
 const EX_STRUCT: u8 = 4;
@@ -35,9 +43,11 @@ const EX_FOR: u8 = 18;
 const EX_RANGE: u8 = 19;
 const EX_BREAK: u8 = 20;
 const EX_RETURN: u8 = 21;
+const EX_CONTINUE: u8 = 22;
 const PAT_BIND: u8 = 2;
 const PAIR_WORDS: u64 = 2;
 const PAIR_VALUE: u64 = 1;
+const MAX_DUPLICATE_ARM_CHECKS: u64 = 4096;
 const SPAN_PAIR_WORDS: u64 = 2;
 const ASSIGN_AFTER_TYPO: u64 = 2;
 const BINARY_LEFT: u64 = 1;
@@ -57,16 +67,12 @@ const VARIANT_ALLOC: u8 = 2;
 const VARIANT_ASSIGN_TYPO: u8 = 1;
 const VARIANT_IDENTICAL_BRANCH: u8 = 1;
 const VARIANT_OFF_BY_ONE: u8 = 1;
+const VARIANT_INVERTED_CLAMP: u8 = 2;
 const VARIANT_COLLAPSIBLE_IF: u8 = 1;
 const VARIANT_REDUNDANT_ELSE: u8 = 2;
-const BOOL_IF_THEN_BRACE: u64 = 2;
-const BOOL_IF_THEN_END: u64 = 4;
-const BOOL_IF_ELSE_BRACE: u64 = 6;
-// `if condition { yes } else { no }` has nine significant tokens.
-const TOKEN_COUNT: u64 = 9;
-const YES_TOKEN: u64 = 3;
-const ELSE_TOKEN: u64 = 5;
-const NO_TOKEN: u64 = 7;
+const VARIANT_SINGLE_MATCH: u8 = 3;
+const VARIANT_COPY_TAIL: u8 = 4;
+const MAX_EQUALITY_DEPTH: u64 = 32;
 
 pub copy struct IdiomFinding {
     code: u64,
@@ -85,12 +91,14 @@ pub fn idiom_message(finding: IdiomFinding) -> Str {
         }
     } else if finding.code == FLOAT_EQUALITY {
         if finding.variant == VARIANT_NAN {
-            "comparison against NaN is unordered; use a NaN test instead"
+            "comparison against NaN is unordered; use .is_nan() instead"
         } else {
-            "exact floating-point equality; consider an explicit tolerance or total comparison"
+            "exact floating-point equality; consider abs_diff(a, b) <= eps or total_cmp"
         }
     } else if finding.code == EMPTY_BOUNDS {
-        if finding.variant == VARIANT_OFF_BY_ONE {
+        if finding.variant == VARIANT_INVERTED_CLAMP {
+            "the lower clamp bound exceeds the upper bound"
+        } else if finding.variant == VARIANT_OFF_BY_ONE {
             "inclusive range up to .len() is out of bounds when indexing at the upper bound"
         } else {
             "statically empty range"
@@ -102,12 +110,30 @@ pub fn idiom_message(finding: IdiomFinding) -> Str {
             "parenthesize the operands to make operator precedence explicit"
         }
     } else if finding.code == LENGTH_ZERO {
-        "length comparison tests emptiness; prefer an emptiness predicate where available"
+        if finding.variant == ABS_DIFF {
+            "manual absolute difference; consider abs_diff when it preserves the result width and overflow behavior"
+        } else if finding.variant == POWER_OF_TWO {
+            "manual power-of-two test; consider a total is_power_of_two intrinsic"
+        } else if finding.variant == DIV_CEIL {
+            "rounding up before division may overflow; consider div_ceil with the same divisor checks"
+        } else if finding.variant == VECTOR_REDUCE {
+            "all lanes of one vector are combined exactly once; use the corresponding vector reduction"
+        } else if finding.variant == INVARIANT_SCAN {
+            "this linear scan has invariant inputs; compute it once before entering the loop"
+        } else if finding.variant == FIND_ANY {
+            "this search only tests for a hit; use the equivalent boolean search"
+        } else {
+            "length comparison tests emptiness; prefer an emptiness predicate where available"
+        }
     } else if finding.code == BOOLEAN_IF {
         if finding.variant == VARIANT_COLLAPSIBLE_IF {
             "nested conditional without else can be combined with '&&'"
         } else if finding.variant == VARIANT_REDUNDANT_ELSE {
             "else branch follows an unconditional return; consider a guard clause"
+        } else if finding.variant == VARIANT_SINGLE_MATCH {
+            "this single-arm match can use a destructuring let"
+        } else if finding.variant == VARIANT_COPY_TAIL {
+            "all fields are copied from the same value; use the base directly"
         } else {
             "this conditional can be written as its condition or its negation"
         }
@@ -287,6 +313,49 @@ fn scan_unary(in world: LintWorld, inst: InstRow, fi: u64, inout r#out: ChunkSeq
     }
 }
 
+// Recognize both argument orders of min(max(x, lo), hi) and the
+// corresponding max(min(...), lo). Only primitive binary operations
+// qualify. A user function named min or max remains an ordinary call.
+fn inverted_clamp(
+    in world: LintWorld,
+    in defs: ChunkSeq[u64],
+    outer_min: bool,
+    nested: InstRow,
+    bound: InstRow
+) -> bool {
+    let inner_name = if outer_min { "max" } else { "min" };
+    if nested.op != Op::Binary
+        || bound.op != Op::Const
+        || operand(in world, bound, 0) != Lit::Float
+        || !symbol_is(in world, operand(in world, nested, 0), in inner_name)
+    {
+        return false;
+    }
+    let outer = from_bits_f64(operand(in world, bound, LITERAL_LOW));
+    for side in BINARY_LEFT..wrapping_add(BINARY_RIGHT, 1) {
+        if let Option::Some(other) = instruction(
+            in world,
+            in defs,
+            operand(in world, nested, side)
+        ) {
+            if other.op != Op::Const || operand(in world, other, 0) != Lit::Float {
+                continue;
+            }
+            let inner = from_bits_f64(operand(in world, other, LITERAL_LOW));
+            let low = if outer_min { inner } else { outer };
+            let high = if outer_min { outer } else { inner };
+            if world.l.ctx.types.node(bound.ty).name == world.l.ctx.world.k.f32_ {
+                if nearest_f32(low) > nearest_f32(high) {
+                    return true;
+                }
+            } else if low > high {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn scan_binary(
     in world: LintWorld,
     in defs: ChunkSeq[u64],
@@ -304,6 +373,14 @@ fn scan_binary(
         Option::None => return,
     };
     let op = operand(in world, inst, 0);
+    let is_min = symbol_is(in world, op, in "min");
+    if (is_min || symbol_is(in world, op, in "max"))
+        && float_type(in world, inst.ty)
+        && (inverted_clamp(in world, in defs, is_min, left, right)
+            || inverted_clamp(in world, in defs, is_min, right, left))
+    {
+        add_finding(inout r#out, EMPTY_BOUNDS, fi, inst.s0, inst.s1, VARIANT_INVERTED_CLAMP);
+    }
     let equality = symbol_is(in world, op, in "==") || symbol_is(in world, op, in "!=");
     let comparison = equality
         || symbol_is(in world, op, in "<")
@@ -322,19 +399,21 @@ fn scan_binary(
         }
     }
     if same_scalar(in world, left, right)
-        && (comparison || symbol_is(in world, op, in "-") || symbol_is(in world, op, in "^"))
+        && (comparison
+            || symbol_is(in world, op, in "-")
+            || symbol_is(in world, op, in "wrapping_sub")
+            || symbol_is(in world, op, in "^"))
     {
         add_finding(inout r#out, IDENTICAL, fi, inst.s0, inst.s1, 0);
     }
-    if equality
+    if inst.s0 < inst.s1
+        && equality
         && ((zero(in world, left) && standard_length(in world, right))
             || (zero(in world, right) && standard_length(in world, left)))
     {
         add_finding(inout r#out, LENGTH_ZERO, fi, inst.s0, inst.s1, 0);
     }
-    if symbol_is(in world, op, in "wrapping_add")
-        || symbol_is(in world, op, in "wrapping_sub")
-        || symbol_is(in world, op, in "wrapping_mul")
+    if symbol_starts_with(in world, op, in WRAPPING_PREFIX)
         || symbol_is(in world, op, in "<<%")
         || symbol_is(in world, op, in ">>%")
     {
@@ -368,6 +447,128 @@ fn trivia(k: u8) -> bool {
 
 fn token_kind(in tokens: Tokens, at: u64) -> u8 {
     tokens.kind.try_get(at).unwrap_or(0)
+}
+
+// The caller has proved the integer operation is an identity. Require the
+// entire source occurrence to be a local, an operator and a literal so the
+// rewrite cannot remove comments, grouping or an operand with its own type inference.
+pub fn binary_local_replacement(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    finding: IdiomFinding,
+    keep_right: bool
+) -> Option[ChunkSeq[u8]] {
+    if finding.end > bytes.len() {
+        return Option::None;
+    }
+    let first = token_at(in tokens, finding.start);
+    let mut at = first;
+    let mut significant = ChunkSeq::new[u64]();
+    let binary_tokens: u64 = 3;
+    while at < tokens.start.len() && tokens_start(in tokens, at) < finding.end {
+        let k = token_kind(in tokens, at);
+        if k == k_comment() || k == k_block_comment() {
+            return Option::None;
+        }
+        if k != k_whitespace() {
+            significant.push(at);
+            if significant.len() > binary_tokens {
+                return Option::None;
+            }
+        }
+        at = wrapping_add(at, 1);
+    }
+    let last = significant.try_get(wrapping_sub(binary_tokens, 1))?;
+    if tokens_start(in tokens, first) != finding.start
+        || token_end(in tokens, last) != finding.end
+    {
+        return Option::None;
+    }
+    let (local, literal) = if keep_right {
+        (last, first)
+    } else {
+        (first, last)
+    };
+    let literal_kind = token_kind(in tokens, literal);
+    if token_kind(in tokens, local) != k_lower()
+        || (literal_kind != k_int() && literal_kind != k_suffixed_int())
+    {
+        return Option::None;
+    }
+    let mut replacement = ChunkSeq::new[u8]();
+    let start = tokens_start(in tokens, local);
+    let end = token_end(in tokens, local);
+    replacement.extend(in bytes[start..end]);
+    Option::Some(sink replacement)
+}
+
+// The checked nested intersection equals one of its literal masks. Accept
+// only the explicit local and mask tokens, retaining any closing grouping
+// delimiter whose opening delimiter lies outside the checked expression span.
+pub fn nested_mask_replacement(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    finding: IdiomFinding,
+    keep_outer: bool
+) -> Option[ChunkSeq[u8]] {
+    if finding.end > bytes.len() {
+        return Option::None;
+    }
+    let mut at = token_at(in tokens, finding.start);
+    if tokens_start(in tokens, at) != finding.start {
+        return Option::None;
+    }
+    let mut significant = ChunkSeq::new[u64]();
+    let ungrouped_tokens: u64 = 5;
+    let grouped_tokens = wrapping_add(ungrouped_tokens, 1);
+    while at < tokens.start.len() && tokens_start(in tokens, at) < finding.end {
+        let k = token_kind(in tokens, at);
+        if k == k_comment() || k == k_block_comment() {
+            return Option::None;
+        }
+        if k != k_whitespace() {
+            significant.push(at);
+            if significant.len() > grouped_tokens {
+                return Option::None;
+            }
+        }
+        at = wrapping_add(at, 1);
+    }
+    let grouped = significant.len() == grouped_tokens;
+    if !grouped && significant.len() != ungrouped_tokens {
+        return Option::None;
+    }
+    let inner_mask_token: u64 = 2;
+    let inner_amp_token: u64 = 1;
+    let close_token: u64 = 3;
+    let outer_mask_token = wrapping_sub(significant.len(), 1);
+    let outer_amp_token = wrapping_sub(outer_mask_token, 1);
+    let first = significant.try_get(0)?;
+    let inner = significant.try_get(inner_mask_token)?;
+    let outer = significant.try_get(outer_mask_token)?;
+    if token_kind(in tokens, first) != k_lower()
+        || token_kind(in tokens, significant.try_get(inner_amp_token)?) != k_amp()
+        || token_kind(in tokens, significant.try_get(outer_amp_token)?) != k_amp()
+        || (grouped && token_kind(in tokens, significant.try_get(close_token)?) != k_r_paren())
+        || token_end(in tokens, outer) != finding.end
+    {
+        return Option::None;
+    }
+    let inner_kind = token_kind(in tokens, inner);
+    let outer_kind = token_kind(in tokens, outer);
+    if (inner_kind != k_int() && inner_kind != k_suffixed_int())
+        || (outer_kind != k_int() && outer_kind != k_suffixed_int())
+    {
+        return Option::None;
+    }
+    let mut replacement = ChunkSeq::new[u8]();
+    replacement.extend(in bytes[finding.start..tokens_start(in tokens, inner)]);
+    let keep = if keep_outer { outer } else { inner };
+    replacement.extend(in bytes[tokens_start(in tokens, keep)..token_end(in tokens, keep)]);
+    if grouped {
+        replacement.extend(in ")".as_bytes());
+    }
+    Option::Some(sink replacement)
 }
 
 // Grouping parentheses are omitted from the child AST span. Require the
@@ -421,6 +622,33 @@ fn same_pure_literal(in ast: Ast, a_id: u32, b_id: u32) -> bool {
     }
     if la.kind == LIT_INT || la.kind == LIT_WIDE_INT {
         return la.neg == lb.neg && la.bits == lb.bits && la.hi == lb.hi;
+    }
+    false
+}
+
+fn has_duplicate_literal_arms(in ast: Ast, arm_list: u32) -> bool {
+    let arms = list_len(in ast, arm_list) / PAIR_WORDS;
+    let mut checks: u64 = 0;
+    for i in 1..arms {
+        let current = list_at(
+            in ast,
+            arm_list,
+            wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE)
+        );
+        for j in 0..i {
+            if checks == MAX_DUPLICATE_ARM_CHECKS {
+                return false;
+            }
+            checks = wrapping_add(checks, 1);
+            let prior = list_at(
+                in ast,
+                arm_list,
+                wrapping_add(wrapping_mul(j, PAIR_WORDS), PAIR_VALUE)
+            );
+            if same_pure_literal(in ast, current, prior) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -572,6 +800,90 @@ fn has_isa_supported(in ast: Ast, root: u32) -> bool {
     false
 }
 
+// A semicolon after a diverging statement or unit-valued nested if
+// does not affect whether it is the sole statement in a block.
+fn only_expression(in ast: Ast, id: u32) -> u32 {
+    let b = expr_at(in ast, id);
+    if b.kind == EX_BLOCK && b.b == none() && list_len(in ast, b.a) == 1 {
+        if let Option::Some(s) = ast.stmts.get(idx_from_raw[StmtNode](list_at(in ast, b.a, 0))) {
+            if s.kind == EXPRESSION_STATEMENT {
+                return s.value;
+            }
+        }
+    }
+    unwrap_trivial_block(in ast, id)
+}
+
+const EXPRESSION_STATEMENT: u8 = 2;
+
+// A composite untyped expression must be valid even in the narrowest
+// signed context. Do not assume overflow wraps or evaluate user calls.
+const SMALLEST_SIGNED_MAX: u64 = 127;
+
+pub fn natural_bound(in ast: Ast, id: u32, depth: u64) -> Option[u64] {
+    if depth >= MAX_EQUALITY_DEPTH || id == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_LITERAL {
+        let n = lit_at(in ast, e.a);
+        if n.kind == LIT_INT && !n.neg && n.hi == 0 {
+            return Option::Some(n.bits);
+        }
+        return Option::None;
+    }
+    if e.kind != EX_BINARY {
+        return Option::None;
+    }
+    let child = wrapping_add(depth, 1);
+    let a = natural_bound(in ast, e.b, child)?;
+    let b = natural_bound(in ast, e.c, child)?;
+    if a > SMALLEST_SIGNED_MAX || b > SMALLEST_SIGNED_MAX {
+        return Option::None;
+    }
+    let total = if ast_symbol_is(in ast, e.a, in "+") || ast_symbol_is(in ast, e.a, in "+%") {
+        wrapping_add(a, b)
+    } else if a >= b
+        && (ast_symbol_is(in ast, e.a, in "-") || ast_symbol_is(in ast, e.a, in "-%"))
+    {
+        wrapping_sub(a, b)
+    } else if ast_symbol_is(in ast, e.a, in "*") || ast_symbol_is(in ast, e.a, in "*%") {
+        wrapping_mul(a, b)
+    } else {
+        return Option::None;
+    };
+    if total <= SMALLEST_SIGNED_MAX {
+        Option::Some(total)
+    } else {
+        Option::None
+    }
+}
+
+fn diverges(in ast: Ast, id: u32, depth: u64) -> bool {
+    if id == none() || depth >= MAX_EQUALITY_DEPTH {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    let child = wrapping_add(depth, 1);
+    if e.kind == EX_BLOCK {
+        if e.b != none() {
+            return diverges(in ast, e.b, child);
+        }
+        let n = list_len(in ast, e.a);
+        if n != 0 {
+            let last = list_at(in ast, e.a, wrapping_sub(n, 1));
+            if let Option::Some(stmt) = ast.stmts.get(idx_from_raw[StmtNode](last)) {
+                return stmt.kind == EXPRESSION_STATEMENT && diverges(in ast, stmt.value, child);
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_IF {
+        return diverges(in ast, e.b, child) && diverges(in ast, e.c, child);
+    }
+    e.kind == EX_BREAK || e.kind == EX_RETURN || e.kind == EX_CONTINUE
+}
+
 fn scan_surface(
     in ast: Ast,
     same_scalar_place: bool,
@@ -607,16 +919,14 @@ fn scan_surface(
             _ => {
                 if e.c == none() {
                     let then_block = expr_at(in ast, e.b);
-                    if then_block.kind == EX_BLOCK
-                        && list_len(in ast, then_block.a) == 0
-                        && then_block.b != none()
-                    {
-                        let inner = expr_at(in ast, then_block.b);
+                    if then_block.kind == EX_BLOCK {
+                        let inner = expr_at(in ast, only_expression(in ast, e.b));
                         if inner.kind == EX_IF
                             && inner.c == none()
                             && token_kind(in tokens, token_at(in tokens, widen_u64(inner.start)))
                                 == k_if()
                             && !has_isa_supported(in ast, inner.a)
+                            && !has_isa_supported(in ast, e.a)
                         {
                             add_finding(
                                 inout r#out,
@@ -630,9 +940,7 @@ fn scan_surface(
                     }
                 } else {
                     let t1 = unwrap_trivial_block(in ast, e.b);
-                    if expr_at(in ast, t1).kind == EX_RETURN
-                        && expr_at(in ast, e.c).kind == EX_BLOCK
-                    {
+                    if diverges(in ast, e.b, 0) && expr_at(in ast, e.c).kind == EX_BLOCK {
                         add_finding(
                             inout r#out,
                             BOOLEAN_IF,
@@ -657,31 +965,27 @@ fn scan_surface(
             },
         }
     } else if e.kind == EX_MATCH {
-        let arms = list_len(in ast, e.b) / PAIR_WORDS;
-        if arms > 1 {
-            let first = list_at(in ast, e.b, PAIR_VALUE);
-            let mut all_same = true;
-            for i in 1..arms {
-                let arm = list_at(
-                    in ast,
-                    e.b,
-                    wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE)
-                );
-                if !same_pure_literal(in ast, first, arm) {
-                    all_same = false;
-                    break;
-                }
-            }
-            if all_same {
-                add_finding(
-                    inout r#out,
-                    IDENTICAL,
-                    fi,
-                    widen_u64(e.start),
-                    widen_u64(e.end),
-                    VARIANT_IDENTICAL_BRANCH
-                );
-            }
+        if list_len(in ast, e.b) == PAIR_WORDS
+            && token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_match()
+        {
+            add_finding(
+                inout r#out,
+                BOOLEAN_IF,
+                fi,
+                widen_u64(e.start),
+                widen_u64(e.end),
+                VARIANT_SINGLE_MATCH
+            );
+        }
+        if same_scalar_place || has_duplicate_literal_arms(in ast, e.b) {
+            add_finding(
+                inout r#out,
+                IDENTICAL,
+                fi,
+                widen_u64(e.start),
+                widen_u64(e.end),
+                VARIANT_IDENTICAL_BRANCH
+            );
         }
     } else if e.kind == EX_FOR {
         let pat = @vesper/ast::pat_at(in ast, e.a);
@@ -713,6 +1017,15 @@ fn scan_surface(
         let lo = expr_at(in ast, e.a);
         let hi = expr_at(in ast, e.b);
         if lo.kind != EX_LITERAL || hi.kind != EX_LITERAL {
+            let mut empty = same_scalar_place && e.c == 0;
+            if let Option::Some(a) = natural_bound(in ast, e.a, 0) {
+                if let Option::Some(b) = natural_bound(in ast, e.b, 0) {
+                    empty = a > b || (a == b && e.c == 0);
+                }
+            }
+            if empty {
+                add_finding(inout r#out, EMPTY_BOUNDS, fi, widen_u64(e.start), widen_u64(e.end), 0);
+            }
             return;
         }
         let a = lit_at(in ast, lo.a);
@@ -780,6 +1093,9 @@ fn scan_surface(
         }
         let a = expr_at(in ast, e.b);
         let b = expr_at(in ast, e.c);
+        if same_scalar_place {
+            add_finding(inout r#out, IDENTICAL, fi, widen_u64(e.start), widen_u64(e.end), 0);
+        }
         if !bare_boundary(in tokens, a, b) {
             return;
         }
@@ -905,13 +1221,180 @@ pub fn push_children(in ast: Ast, e: ExprNode, inout stack: ChunkSeq[u32]) {
     }
 }
 
+// Branch payloads are compared structurally. Reject calls, bindings and
+// overloaded operators, and never compare names across arm-local binders.
+fn same_scalar_tree(in ast: Ast, in world: LintWorld, x: u32, y: u32, depth: u64) -> bool {
+    if depth >= MAX_EQUALITY_DEPTH || x == none() || y == none() {
+        return false;
+    }
+    let a = expr_at(in ast, x);
+    let b = expr_at(in ast, y);
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == EX_LITERAL {
+        return same_pure_literal(in ast, x, y);
+    }
+    if a.kind == EX_NAME || a.kind == EX_FIELD {
+        return same_place_ast(in ast, x, y) && scalar_place_ast(in ast, in world, x);
+    }
+    if a.a != b.a || (a.kind != EX_BINARY && a.kind != EX_UNARY) {
+        return false;
+    }
+    let ty = world.l.ctx.world.expr_type(widen_u64(a.start), widen_u64(a.end));
+    let node = world.l.ctx.types.node(ty);
+    let child = wrapping_add(depth, 1);
+    ty != none()
+        && (exact_integer(in world, ty)
+            || (node.kind == TyKind::Named && node.name == world.l.ctx.world.k.bool_))
+        && same_scalar_tree(in ast, in world, a.b, b.b, child)
+        && (a.kind == EX_UNARY || same_scalar_tree(in ast, in world, a.c, b.c, child))
+}
+
+fn unbound_arm(in ast: Ast, arms: u32, i: u64) -> u32 {
+    let at = wrapping_mul(i, PAIR_WORDS);
+    let p = @vesper/ast::pat_at(in ast, list_at(in ast, arms, at));
+    if p.kind == PAT_BIND
+        || p.kind == PAT_TUPLE
+        || (p.kind == PAT_CONSTRUCTOR && list_len(in ast, p.b) != 0)
+    {
+        return none();
+    }
+    unwrap_trivial_block(in ast, list_at(in ast, arms, wrapping_add(at, PAIR_VALUE)))
+}
+
+const PAT_TUPLE: u8 = 4;
+
+fn unsigned_place(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_NAME && e.kind != EX_FIELD {
+        return false;
+    }
+    let ty = world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end));
+    if ty == none() || !exact_integer(in world, ty) {
+        return false;
+    }
+    let name = world.l.ctx.types.node(ty).name;
+    name == world.l.ctx.world.k.u8_
+        || name == world.l.ctx.world.k.u16_
+        || name == world.l.ctx.world.k.u32_
+        || name == world.l.ctx.world.k.u64_
+}
+
+fn binary_op(in ast: Ast, e: ExprNode, in op: Str) -> bool {
+    e.kind == EX_BINARY && ast_symbol_is(in ast, e.a, in op)
+}
+
+fn minus_one(in ast: Ast, e: ExprNode, guarded: bool) -> bool {
+    if !binary_op(in ast, e, in "-") && !(guarded && binary_op(in ast, e, in "-%")) {
+        return false;
+    }
+    let rhs = expr_at(in ast, e.c);
+    if rhs.kind != EX_LITERAL {
+        return false;
+    }
+    let value = lit_at(in ast, rhs.a);
+    value.kind == LIT_INT && !value.neg && value.bits == 1 && value.hi == 0
+}
+
+// Identify the arithmetic first. A fix additionally requires a checked
+// implementation with the same failure behavior, see perf_lints.
+pub fn math_idiom(in ast: Ast, in world: LintWorld, e: ExprNode) -> u8 {
+    if e.kind == EX_IF && e.c != none() {
+        let cmp = expr_at(in ast, e.a);
+        let gt = binary_op(in ast, cmp, in ">") || binary_op(in ast, cmp, in ">=");
+        if !gt && !binary_op(in ast, cmp, in "<") && !binary_op(in ast, cmp, in "<=") {
+            return 0;
+        }
+        let a = expr_at(in ast, unwrap_trivial_block(in ast, if gt { e.b } else { e.c }));
+        let b = expr_at(in ast, unwrap_trivial_block(in ast, if gt { e.c } else { e.b }));
+        // The unsigned ordering guards both branches against underflow.
+        // Thus a total modular helper and a checked subtraction agree.
+        if (binary_op(in ast, a, in "-") || binary_op(in ast, a, in "-%"))
+            && (binary_op(in ast, b, in "-") || binary_op(in ast, b, in "-%"))
+            && same_place_ast(in ast, a.b, cmp.b)
+            && same_place_ast(in ast, a.c, cmp.c)
+            && same_place_ast(in ast, b.b, cmp.c)
+            && same_place_ast(in ast, b.c, cmp.b)
+            && unsigned_place(in ast, in world, cmp.b)
+            && unsigned_place(in ast, in world, cmp.c)
+        {
+            return ABS_DIFF;
+        }
+    } else if binary_op(in ast, e, in "&&") {
+        let guard = expr_at(in ast, e.b);
+        let test = expr_at(in ast, e.c);
+        if binary_op(in ast, guard, in "!=")
+            && is_zero_literal(in ast, guard.c)
+            && binary_op(in ast, test, in "==")
+            && is_zero_literal(in ast, test.c)
+        {
+            let mask = expr_at(in ast, test.b);
+            if binary_op(in ast, mask, in "&") && same_place_ast(in ast, mask.b, guard.b) {
+                let pred = expr_at(in ast, mask.c);
+                if minus_one(in ast, pred, true)
+                    && same_place_ast(in ast, pred.b, guard.b)
+                    && unsigned_place(in ast, in world, guard.b)
+                {
+                    return POWER_OF_TWO;
+                }
+            }
+        }
+    } else if binary_op(in ast, e, in "/") {
+        let numerator = expr_at(in ast, e.b);
+        if minus_one(in ast, numerator, false) && unsigned_place(in ast, in world, e.c) {
+            let sum = expr_at(in ast, numerator.b);
+            if binary_op(in ast, sum, in "+")
+                && same_place_ast(in ast, sum.c, e.c)
+                && unsigned_place(in ast, in world, sum.b)
+            {
+                return DIV_CEIL;
+            }
+        }
+    }
+    0
+}
+
 fn checked_same_place(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
     if e.kind == EX_BINARY {
-        same_place_ast(in ast, e.b, e.c) && scalar_place_ast(in ast, in world, e.b)
+        let x = expr_at(in ast, e.b);
+        let composite = x.kind == EX_BINARY || x.kind == EX_UNARY;
+        let logical = ast_symbol_is(in ast, e.a, in "&&") || ast_symbol_is(in ast, e.a, in "||");
+        let reflexive = composite
+            && (ast_symbol_is(in ast, e.a, in "==")
+                || ast_symbol_is(in ast, e.a, in "!=")
+                || ast_symbol_is(in ast, e.a, in "<")
+                || ast_symbol_is(in ast, e.a, in "<=")
+                || ast_symbol_is(in ast, e.a, in ">")
+                || ast_symbol_is(in ast, e.a, in ">=")
+                || ast_symbol_is(in ast, e.a, in "-")
+                || ast_symbol_is(in ast, e.a, in "-%")
+                || ast_symbol_is(in ast, e.a, in "^"));
+        (logical || reflexive) && same_scalar_tree(in ast, in world, e.b, e.c, 0)
+    } else if e.kind == EX_RANGE {
+        same_scalar_tree(in ast, in world, e.a, e.b, 0)
     } else if e.kind == EX_IF && e.c != none() {
         let yes = unwrap_trivial_block(in ast, e.b);
         let no = unwrap_trivial_block(in ast, e.c);
-        same_place_ast(in ast, yes, no) && scalar_place_ast(in ast, in world, yes)
+        same_scalar_tree(in ast, in world, yes, no, 0)
+    } else if e.kind == EX_MATCH {
+        let mut checks: u64 = 0;
+        for i in 1..list_len(in ast, e.b) / PAIR_WORDS {
+            let x = unbound_arm(in ast, e.b, i);
+            if x == none() {
+                continue;
+            }
+            for j in 0..i {
+                if checks >= MAX_DUPLICATE_ARM_CHECKS {
+                    return false;
+                }
+                checks = wrapping_add(checks, 1);
+                if same_scalar_tree(in ast, in world, x, unbound_arm(in ast, e.b, j), 0) {
+                    return true;
+                }
+            }
+        }
+        false
     } else {
         false
     }
@@ -953,6 +1436,77 @@ pub fn syntax_idiom_findings(
     found
 }
 
+// The full reconstruction of a copy struct can read the base once.
+// Reject methods, indexed bases, and any mismatch in source field names.
+fn copied_base(in ast: Ast, e: ExprNode) -> u32 {
+    let n = list_len(in ast, e.b) / PAIR_WORDS;
+    if n == 1 && ast_symbol_is(in ast, list_at(in ast, e.b, 0), in STRUCT_BASE) {
+        return list_at(in ast, e.b, PAIR_VALUE);
+    }
+    let mut base = none();
+    for i in 0..n {
+        let at = wrapping_mul(i, PAIR_WORDS);
+        let field = expr_at(in ast, list_at(in ast, e.b, wrapping_add(at, PAIR_VALUE)));
+        if field.kind != EX_FIELD {
+            return none();
+        }
+        let label = lint_name_bytes(in ast, list_at(in ast, e.b, at));
+        let selected = lint_name_bytes(in ast, field.b);
+        if !selected.as_slice().eq(in label.as_slice())
+            || expr_at(in ast, field.a).kind != EX_NAME
+            || (base != none() && !same_place_ast(in ast, base, field.a))
+        {
+            return none();
+        }
+        base = field.a;
+    }
+    base
+}
+
+fn full_copy(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
+    let id = copied_base(in ast, e);
+    if id == none() {
+        return false;
+    }
+    let base = expr_at(in ast, id);
+    let ty = world.l.ctx.world.expr_type(widen_u64(base.start), widen_u64(base.end));
+    // A checked ..base has exactly the target type, even when update
+    // lowering moved the output expression to a synthesized span.
+    let update = ast_symbol_is(in ast, list_at(in ast, e.b, 0), in STRUCT_BASE);
+    if base.kind != EX_NAME
+        || ty == none()
+        || (!update && ty != world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end)))
+    {
+        return false;
+    }
+    let bounds = bounds_new();
+    read_mode(in world.l.ctx.types, in world.l.ctx.names, in world.l.ctx.world, ty, in bounds)
+        == TyMode::Copy
+}
+
+// A lifted closure or handler has a fresh symbol, but its body retains
+// its authored source span. Index once per source body rather than
+// rescanning every lifted instruction in each enclosing function.
+pub fn lifted_bodies(in world: LintWorld, body: ExprNode) -> ChunkSeq[bool] {
+    let mut lifted = ChunkSeq::new[bool]();
+    for i in 0..world.l.ast.fns.len() {
+        let f = world.l.ast.function(i);
+        if f.has_body && world.l.ctx.names.has_prefix(f.name, in "$".as_bytes()) {
+            let source = world.l.ast.ex(f.body);
+            if source.s0 >= widen_u64(body.start)
+                && source.s1 <= widen_u64(body.end)
+                && source.s0 < source.s1
+            {
+                if lifted.len() == 0 {
+                    lifted.resize(world.l.ctx.names.len(), false);
+                }
+                let _ = lifted.try_set(widen_u64(f.name), true);
+            }
+        }
+    }
+    lifted
+}
+
 pub fn idiom_findings(
     in ast: Ast,
     in world: LintWorld,
@@ -983,9 +1537,10 @@ pub fn idiom_findings(
             );
         }
         let mut len_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let lifted = lifted_bodies(in world, body);
         for iri in 0..world.l.program.fn_count() {
             let row = world.l.program.function(iri);
-            if row.name != sym {
+            if row.name != sym && !lifted.try_get(widen_u64(row.name)).unwrap_or(false) {
                 continue;
             }
             let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1025,7 +1580,9 @@ pub fn idiom_findings(
                     }
                 }
             }
-            break;
+            if lifted.len() == 0 {
+                break;
+            }
         }
         let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
         stack.push(f.body);
@@ -1040,6 +1597,27 @@ pub fn idiom_findings(
             let e = expr_at(in ast, id);
             if e.start < e.end && widen_u64(e.end) <= bytes.len() {
                 let same = checked_same_place(in ast, in world, e);
+                let math = math_idiom(in ast, in world, e);
+                if math != 0 {
+                    add_finding(
+                        inout r#out,
+                        LENGTH_ZERO,
+                        fi,
+                        widen_u64(e.start),
+                        widen_u64(e.end),
+                        math
+                    );
+                }
+                if e.kind == EX_STRUCT && full_copy(in ast, in world, e) {
+                    add_finding(
+                        inout r#out,
+                        BOOLEAN_IF,
+                        fi,
+                        widen_u64(e.start),
+                        widen_u64(e.end),
+                        VARIANT_COPY_TAIL
+                    );
+                }
                 scan_surface(in ast, same, in tokens, in len_spans, e, fi, inout r#out);
             }
             push_children(in ast, e, inout stack);
@@ -1051,66 +1629,207 @@ pub fn idiom_findings(
 // Only rewrite the exact single-token condition form, with no comments or
 // synthetic tokens. In this form no surrounding parse can change which
 // subexpressions the replacement evaluates or how often it evaluates them.
-pub fn idiom_boolean_replacement(
-    in _ast: Ast,
+const LENGTH_TEST_TOKENS: u64 = 7;
+const LENGTH_CALL_TOKENS: u64 = 5;
+const LENGTH_METHOD_OFFSET: u64 = 2;
+const LENGTH_OPEN_OFFSET: u64 = 3;
+const LENGTH_CLOSE_OFFSET: u64 = 4;
+const ZERO_FIRST_RECEIVER: u64 = 2;
+
+pub fn length_zero_replacement(
+    in world: LintWorld,
     in tokens: Tokens,
     in bytes: Slice[u8],
     finding: IdiomFinding
 ) -> Option[ChunkSeq[u8]] {
-    if finding.code != BOOLEAN_IF || finding.variant != 0 || finding.end > bytes.len() {
+    if finding.end > bytes.len() {
         return Option::None;
     }
-    let mut significant: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut at = token_at(in tokens, finding.start);
-    while tokens_start(in tokens, at) < finding.end {
-        let k = token_kind(in tokens, at);
-        if k == k_comment() || k == k_block_comment() {
+    let k = world.l.ctx.world.k;
+    for ty in [k.chunk_seq, k.slice, k.string, k.str_] {
+        let method = sequence_empty_name(in world.l.ctx.names, ty);
+        if method != none() && world.l.ast.fn_index(method) != NO_INDEX {
             return Option::None;
         }
-        if k != k_whitespace() {
+    }
+    let mut significant = ChunkSeq::new[u64]();
+    let mut at = token_at(in tokens, finding.start);
+    while tokens_start(in tokens, at) < finding.end {
+        let kind = token_kind(in tokens, at);
+        if kind == k_comment()
+            || kind == k_block_comment()
+            || significant.len() > LENGTH_TEST_TOKENS
+        {
+            return Option::None;
+        }
+        if kind != k_whitespace() {
             significant.push(at);
         }
         at = wrapping_add(at, 1);
     }
-    if significant.len() != TOKEN_COUNT {
+    if significant.len() != LENGTH_TEST_TOKENS {
         return Option::None;
     }
-    let first = significant.try_get(0).unwrap_or(NO_INDEX);
-    let middle = significant.try_get(1).unwrap_or(NO_INDEX);
-    let yes = token_kind(in tokens, significant.try_get(YES_TOKEN).unwrap_or(NO_INDEX));
-    let no = token_kind(in tokens, significant.try_get(NO_TOKEN).unwrap_or(NO_INDEX));
-    let last = significant.try_get(wrapping_sub(TOKEN_COUNT, 1)).unwrap_or(NO_INDEX);
+    let first = significant.try_get(0)?;
+    let last = significant.try_get(wrapping_sub(LENGTH_TEST_TOKENS, 1))?;
     if tokens_start(in tokens, first) != finding.start
         || token_end(in tokens, last) != finding.end
-        || token_kind(in tokens, first) != k_if()
-        || token_kind(in tokens, significant.try_get(BOOL_IF_THEN_BRACE).unwrap_or(NO_INDEX))
-            != k_l_brace()
-        || token_kind(in tokens, significant.try_get(BOOL_IF_THEN_END).unwrap_or(NO_INDEX))
-            != k_r_brace()
-        || token_kind(in tokens, significant.try_get(ELSE_TOKEN).unwrap_or(NO_INDEX)) != k_else()
-        || token_kind(in tokens, significant.try_get(BOOL_IF_ELSE_BRACE).unwrap_or(NO_INDEX))
-            != k_l_brace()
-        || token_kind(in tokens, last) != k_r_brace()
     {
         return Option::None;
     }
-    let cond = token_kind(in tokens, middle);
-    if cond != k_lower() && cond != k_upper() && cond != k_true() && cond != k_false() {
-        return Option::None;
-    }
-    let mut replacement: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if yes == k_false() && no == k_true() {
-        replacement.extend(in "(!".as_bytes());
-    } else if yes == k_true() && no == k_false() {
-        replacement.extend(in "(".as_bytes());
+    let (base, compare, zero) = if token_kind(in tokens, first) == k_lower() {
+        (0, significant.try_get(LENGTH_CALL_TOKENS)?, last)
     } else {
+        (ZERO_FIRST_RECEIVER, significant.try_get(1)?, first)
+    };
+    let receiver = significant.try_get(base)?;
+    let dot = significant.try_get(wrapping_add(base, 1))?;
+    let method = significant.try_get(wrapping_add(base, LENGTH_METHOD_OFFSET))?;
+    let open = significant.try_get(wrapping_add(base, LENGTH_OPEN_OFFSET))?;
+    let close = significant.try_get(wrapping_add(base, LENGTH_CLOSE_OFFSET))?;
+    let method_start = tokens_start(in tokens, method);
+    let method_end = token_end(in tokens, method);
+    let zero_kind = token_kind(in tokens, zero);
+    if token_kind(in tokens, receiver) != k_lower()
+        || token_kind(in tokens, dot) != k_dot()
+        || !bytes[method_start..method_end].eq(in "len".as_bytes())
+        || token_kind(in tokens, open) != k_l_paren()
+        || token_kind(in tokens, close) != k_r_paren()
+        || token_kind(in tokens, compare) != k_eq_eq()
+        || (zero_kind != k_int() && zero_kind != k_suffixed_int())
+    {
         return Option::None;
     }
-    let start = tokens_start(in tokens, middle);
-    let end = token_end(in tokens, middle);
+    let mut replacement = ChunkSeq::new[u8]();
+    let start = tokens_start(in tokens, receiver);
+    let end = token_end(in tokens, receiver);
     replacement.extend(in bytes[start..end]);
-    replacement.extend(in ")".as_bytes());
+    replacement.extend(in ".is_empty()".as_bytes());
     Option::Some(sink replacement)
+}
+
+fn append_part(
+    inout result: ChunkSeq[u8],
+    in bytes: Slice[u8],
+    item: IdiomFinding,
+    e: ExprNode
+) -> bool {
+    if widen_u64(e.start) < item.start || e.start >= e.end || widen_u64(e.end) > item.end {
+        return false;
+    }
+    result.extend(in bytes[widen_u64(e.start)..widen_u64(e.end)]);
+    true
+}
+
+pub fn idiom_boolean_replacement(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    finding: IdiomFinding
+) -> Option[ChunkSeq[u8]] {
+    if finding.code != BOOLEAN_IF || finding.end > bytes.len() {
+        return Option::None;
+    }
+    let mut at = token_at(in tokens, finding.start);
+    while at < tokens.kind.len() && tokens_start(in tokens, at) < finding.end {
+        let k = token_kind(in tokens, at);
+        if k == k_comment() || k == k_block_comment() {
+            return Option::None;
+        }
+        at = wrapping_add(at, 1);
+    }
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        if widen_u64(e.start) != finding.start || widen_u64(e.end) != finding.end {
+            continue;
+        }
+        let mut result = ChunkSeq::new[u8]();
+        if finding.variant == VARIANT_COPY_TAIL && e.kind == EX_STRUCT {
+            let base = copied_base(in ast, e);
+            if base == none()
+                || !append_part(inout result, in bytes, finding, expr_at(in ast, base))
+            {
+                return Option::None;
+            }
+        } else if finding.variant == VARIANT_SINGLE_MATCH && e.kind == EX_MATCH {
+            let pat = @vesper/ast::pat_at(in ast, list_at(in ast, e.b, 0));
+            if (pat.kind != PAT_BIND && pat.kind != PAT_CONSTRUCTOR && pat.kind != PAT_TUPLE)
+                || pat.start >= pat.end
+                || pat.start <= e.start
+                || pat.end >= e.end
+            {
+                return Option::None;
+            }
+            result.extend(in "{ let ".as_bytes());
+            result.extend(in bytes[widen_u64(pat.start)..widen_u64(pat.end)]);
+            result.extend(in " = ".as_bytes());
+            if !append_part(inout result, in bytes, finding, expr_at(in ast, e.a)) {
+                return Option::None;
+            }
+            result.extend(in "; ".as_bytes());
+            let payload = expr_at(in ast, list_at(in ast, e.b, PAIR_VALUE));
+            if !append_part(inout result, in bytes, finding, payload) {
+                return Option::None;
+            }
+            result.extend(in " }".as_bytes());
+        } else if e.kind != EX_IF {
+            continue;
+        } else if finding.variant == VARIANT_COLLAPSIBLE_IF {
+            let inner = expr_at(in ast, only_expression(in ast, e.b));
+            result.extend(in "if (".as_bytes());
+            if !append_part(inout result, in bytes, finding, expr_at(in ast, e.a)) {
+                return Option::None;
+            }
+            result.extend(in ") && (".as_bytes());
+            if !append_part(inout result, in bytes, finding, expr_at(in ast, inner.a)) {
+                return Option::None;
+            }
+            result.extend(in ") ".as_bytes());
+            if !append_part(inout result, in bytes, finding, expr_at(in ast, inner.b)) {
+                return Option::None;
+            }
+        } else if finding.variant == VARIANT_REDUNDANT_ELSE {
+            let yes = expr_at(in ast, e.b);
+            if yes.end <= e.start || yes.end >= e.end {
+                return Option::None;
+            }
+            // A block keeps the else payload scoped and the rewritten
+            // conditional usable wherever a value expression was required.
+            result.extend(in "{ ".as_bytes());
+            result.extend(in bytes[finding.start..widen_u64(yes.end)]);
+            result.extend(in " ".as_bytes());
+            if !append_part(inout result, in bytes, finding, expr_at(in ast, e.c)) {
+                return Option::None;
+            }
+            result.extend(in " }".as_bytes());
+        } else if finding.variant == 0 {
+            let yes = bool_tail(in ast, e.b)?;
+            let no = bool_tail(in ast, e.c)?;
+            if yes == no || has_isa_supported(in ast, e.a) {
+                return Option::None;
+            }
+            let condition = expr_at(in ast, e.a);
+            let group = condition.kind != EX_NAME && condition.kind != EX_LITERAL;
+            result.extend(in "(".as_bytes());
+            if !yes {
+                result.extend(in "!".as_bytes());
+            }
+            if !yes && group {
+                result.extend(in "(".as_bytes());
+            }
+            if !append_part(inout result, in bytes, finding, condition) {
+                return Option::None;
+            }
+            if !yes && group {
+                result.extend(in ")".as_bytes());
+            }
+            result.extend(in ")".as_bytes());
+        } else {
+            return Option::None;
+        }
+        return Option::Some(sink result);
+    }
+    Option::None
 }
 
 test {
@@ -1265,9 +1984,23 @@ test {
         false
     }
 
+    fn test_composite_identity_and_bounds() -> bool {
+        let bad = run_idioms(
+            in "fn same(x:u64)->bool { (x & 7) == (x & 7) }\nfn empty(n:u64){for _i in n..n {}}\nfn computed(){for _i in (3 *% 4)..11 {}}\nfn exit(b:bool)->u64 {if b {let x=2;return x;} else {3}}"
+        );
+        let good = run_idioms(
+            in "fn diff(x:u64)->bool { (x & 7) == (x & 6) }\nfn once(n:u64){for _i in n..=n {}}\nfn some(){for _i in (3 *% 4)..13 {}}"
+        );
+        count_code(in bad, IDENTICAL) == 1
+            && count_code(in bad, EMPTY_BOUNDS) == 2
+            && has_variant(in bad, BOOLEAN_IF, VARIANT_REDUNDANT_ELSE)
+            && count_code(in good, IDENTICAL) == 0
+            && count_code(in good, EMPTY_BOUNDS) == 0
+    }
+
     fn test_l0601_identical_ops_and_branches() -> bool {
         let bad = run_idioms(
-            in "copy enum Flag { A, B }\nfn cmp_eq(x: i64) -> bool { x == x }\nfn sub_self(x: i64) -> i64 { x - x }\nfn xor_self(x: u64) -> u64 { x ^ x }\nfn and_self(a: bool) -> bool { a && a }\nfn or_self(a: bool) -> bool { a || a }\nfn branch_same(c: bool) -> i64 { if c { 7 } else { 7 } }\nfn match_same(k: Flag) -> i64 { match k { Flag::A => 9, Flag::B => 9 } }"
+            in "copy enum Flag { A, B }\nfn cmp_eq(x: i64) -> bool { x == x }\nfn sub_self(x: i64) -> i64 eff [Fail[ArithOverflow]] { x - x }\nfn xor_self(x: u64) -> u64 { x ^ x }\nfn and_self(a: bool) -> bool { a && a }\nfn or_self(a: bool) -> bool { a || a }\nfn branch_same(c: bool) -> i64 { if c { 7 } else { 7 } }\nfn match_same(k: Flag) -> i64 { match k { Flag::A => 9, Flag::B => 9 } }"
         );
         let good = run_idioms(
             in "copy enum Flag { A, B }\nfn side() -> bool { true }\nfn cmp_diff(x: i64, y: i64) -> bool { x == y }\nfn logic_call() -> bool { side() && side() }\nfn branch_diff(c: bool) -> i64 { if c { 7 } else { 8 } }\nfn match_diff(k: Flag) -> i64 { match k { Flag::A => 7, Flag::B => 8 } }"
@@ -1275,6 +2008,14 @@ test {
         count_code(in bad, IDENTICAL) == 7
             && has_variant(in bad, IDENTICAL, VARIANT_IDENTICAL_BRANCH)
             && count_code(in good, IDENTICAL) == 0
+    }
+
+    fn test_l0601_duplicate_payloads_among_distinct_match_arms() -> bool {
+        let found = run_idioms(
+            in "copy enum Flag { A, B, C }\nfn f(k: Flag) -> i64 { match k { Flag::A => 9, Flag::B => 7, Flag::C => 9 } }"
+        );
+        count_code(in found, IDENTICAL) == 1
+            && has_variant(in found, IDENTICAL, VARIANT_IDENTICAL_BRANCH)
     }
 
     fn test_l0602_float_equality_and_nan() -> bool {
@@ -1301,6 +2042,14 @@ test {
             && count_code(in good, EMPTY_BOUNDS) == 0
     }
 
+    fn test_l0603_inverted_float_clamp() -> bool {
+        let findings = run_idioms(
+            in "fn bad(x: f64) -> f64 { min(max(x, 8.0), 3.0) } fn ok(x: f64) -> f64 { min(max(x, 3.0), 8.0) }"
+        );
+        count_code(in findings, EMPTY_BOUNDS) == 1
+            && has_variant(in findings, EMPTY_BOUNDS, VARIANT_INVERTED_CLAMP)
+    }
+
     fn test_l0605_precedence_and_assignment_typo() -> bool {
         let bad = run_idioms(
             in "fn sh(a: u64, b: u64, c: u32) -> u64 eff [Fail[ArithOverflow]] { a + b << c }\nfn cmp(a: u64, b: u64, c: u64) -> bool { a & b == c }\nfn typo(a: i64) -> i64 eff [Fail[ArithOverflow]] { let mut x = a; x =- 1; x }"
@@ -1311,6 +2060,16 @@ test {
         count_code(in bad, PRECEDENCE) == 3
             && has_variant(in bad, PRECEDENCE, VARIANT_ASSIGN_TYPO)
             && count_code(in good, PRECEDENCE) == 0
+    }
+
+    fn test_l0615_unsigned_math() -> bool {
+        let bad = run_idioms(
+            in "fn distance(x:u64,y:u64)->u64 eff [Fail[ArithOverflow]] {if x>y {x-y} else {y-x}}\nfn power(x:u64)->bool eff [Fail[ArithOverflow]] {x != 0 && (x & (x - 1)) == 0}\nfn ceil(x:u64,y:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(x+y-1)/y}"
+        );
+        let good = run_idioms(
+            in "fn mixed(x:u64,y:u64)->bool eff [Fail[ArithOverflow]] {x != 0 && (y & (x - 1)) == 0}"
+        );
+        count_code(in bad, LENGTH_ZERO) == 3 && count_code(in good, LENGTH_ZERO) == 0
     }
 
     fn test_l0615_standard_len_zero() -> bool {
@@ -1338,19 +2097,39 @@ test {
             && boolean_fix_none(
                 in "fn f(c: bool) -> bool { if c /* keep */ { true } else { false } }"
             )
-            && boolean_fix_none(
-                in "fn f(a: bool, b: bool) -> bool { if a && b { true } else { false } }"
+            && boolean_fix_matches(
+                in "fn f(a: bool, b: bool) -> bool { if a && b { true } else { false } }",
+                in "(a && b)"
             )
             && has_variant(in collapsible, BOOLEAN_IF, VARIANT_COLLAPSIBLE_IF)
-            && boolean_fix_none(
-                in "fn nested(a: bool, b: bool) -> i64 { if a { if b { return 1; } } 0 }"
+            && boolean_fix_matches(
+                in "fn nested(a: bool, b: bool) -> i64 { if a { if b { return 1; } } 0 }",
+                in "if (a) && (b) { return 1; }"
             )
             && count_code(in non_bool, BOOLEAN_IF) == 0
     }
 
+    fn test_l0621_single_arm_and_guard() -> bool {
+        boolean_fix_matches(
+            in "copy enum P { A(u64) } fn f(o: P) -> u64 { match o { P::A(x) => x } }",
+            in "{ let P::A(x) = o; x }"
+        )
+            && boolean_fix_matches(
+                in "fn f(c: bool) -> u64 { if c { return 1; } else { 2 } }",
+                in "{ if c { return 1; } { 2 } }"
+            )
+    }
+
+    fn test_l0633_lifted_body_and_unrelated_function() -> bool {
+        let found = run_idioms(
+            in "fn wrap(n:u64)->u64 { let f = || wrapping_add(n, 1); f() }\nfn other(n:u64)->u64 {n}"
+        );
+        count_code(in found, RESTRICTED) == 1 && has_variant(in found, RESTRICTED, VARIANT_WRAP)
+    }
+
     fn test_l0633_restricted_arithmetic_float_alloc() -> bool {
         let restricted = run_idioms(
-            in "fn wrap_ops(a: u64, b: u64) -> u8 { let _ = wrapping_add(a, b); wrapping_u8(a +% b) }\nfn flt(x: f64) -> f64 { -x + 1.0 }\nfn alloc_fn() eff [Alloc] {}"
+            in "fn wrap_ops(a: u64, b: u64) -> u8 { let _ = wrapping_add(a, b); wrapping_u8(a +% b) }\nfn flt(x: f64) -> f64 { -x + 1.0 }\neffect Alloc {} fn alloc_fn() eff [Alloc] {}"
         );
         let clean = run_idioms(
             in "fn pure_add(a: i64, b: i64) -> i64 eff [Fail[ArithOverflow]] { a + b }"

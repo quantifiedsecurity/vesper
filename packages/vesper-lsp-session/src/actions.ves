@@ -7,19 +7,23 @@
 // rejected buffer, and the empty answer of a document the Vesper checker and
 // the Vesper lint engine both accept with no finding and nothing skipped
 // (Rust's `prepare` then has no edit: no candidate, no action). A document
-// with a finding, a skipped function or a lint refusal is declined: its
-// candidate and SemVer comparison belong to the lint autofix port.
+// with checked lexical sugar matches can offer independent quick fixes.
+// Never send mutually exclusive choices as source.fixAll.
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{interface_scalar_only};
-use @vesper/lint-engine::{lint_source};
+use @vesper/lint-engine::{SugarImportFix, lexical_sugar_choices, lint_source};
+use @vesper/lsp-features::json::{put, put_i64, put_string};
+use @vesper/lsp-features::nav::{cursor, index_new, put_source_range};
 use @vesper/lsp::{NO_TOKEN, decoded};
 use @vesper/lsp::commands::{SESSION_CODE_ACTIONS, get, kind_is, token};
-use @vesper/lsp-features::{SELECTION_ACCEPTED, SELECTION_REFUSED, lsp_selection_refusal};
+use @vesper/lsp-features::{
+    SELECTION_ACCEPTED, SELECTION_REFUSED, default_index_limits, lsp_selection_refusal
+};
 use @vesper/serde::{Doc, Kind};
 use self::answer::{Answer, analysis_unavailable, document_uri, find_document, invalid_params};
 use self::lens::{read_range};
 use self::navigation::{snapshot_error};
-use self::publish::{Standing, analyze};
+use self::publish::{DOCUMENT_BOUND_BYTES, Standing, analyze};
 
 // `Session::code_actions` refusing a client without literal actions and
 // versioned documentChanges: `data` has its keys sorted.
@@ -135,12 +139,152 @@ fn word_u32(in words: ChunkSeq[u64], at: u64) -> u32 {
 }
 
 // `textDocument/codeAction`.
+fn sugar_actions(
+    in text: Slice[u8],
+    in uri: Slice[u8],
+    version: i64,
+    in positions: ChunkSeq[u64],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    if text.len() > DOCUMENT_BOUND_BYTES {
+        return false;
+    }
+    let source = match String::from_utf8(in text) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let limits = default_index_limits();
+    let mut index = index_new(sink source, in limits);
+    let mut first: u64 = 0;
+    let mut last: u64 = 0;
+    if !cursor(inout index, word_u32(in positions, 0), word_u32(in positions, 1), inout first)
+        || !cursor(inout index, word_u32(in positions, 2), word_u32(in positions, 3), inout last)
+    {
+        return false;
+    }
+    let mut text_pool = ChunkSeq::new[u8]();
+    let choices = lexical_sugar_choices(in text, first, last, inout text_pool);
+    if choices.len() == 0 {
+        return false;
+    }
+    let pool = text_pool.as_slice();
+    let mut actions = ChunkSeq::new[u8]();
+    put(inout actions, in "[");
+    for choice in choices.as_slice() {
+        if actions.len() > 1 {
+            put(inout actions, in ",");
+        }
+        let replacement = pool[choice.text_start..choice.text_end];
+        put(inout actions, in "{\"edit\":{\"documentChanges\":[{\"edits\":[{\"newText\":");
+        put_string(inout actions, in replacement);
+        put(inout actions, in ",\"range\":");
+        if !put_source_range(inout actions, inout index, choice.start, choice.end) {
+            return false;
+        }
+        put(inout actions, in "}],\"textDocument\":{\"uri\":");
+        put_string(inout actions, in uri);
+        put(inout actions, in ",\"version\":");
+        put_i64(inout actions, version);
+        put(inout actions, in "}}]},\"kind\":\"quickfix\",\"title\":");
+        let mut title = ChunkSeq::new[u8]();
+        put(inout title, in "Fold into ");
+        title.extend(in replacement);
+        put_string(inout actions, in title.as_slice());
+        put(inout actions, in "}");
+        if actions.len() >= widen_u64(limits.max_output_bytes) {
+            return false;
+        }
+    }
+    put(inout actions, in "]");
+    result.truncate(0);
+    result.extend(in actions.as_slice());
+    true
+}
+
+pub struct PackageSelection {
+    pub uri: ChunkSeq[u8],
+    pub text: ChunkSeq[u8],
+    pub version: i64,
+    pub first: u64,
+    pub last: u64,
+}
+
+pub fn package_actions(
+    in selection: PackageSelection,
+    in plan: SugarImportFix,
+    in accepted: Slice[bool],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let source = match String::from_utf8(in selection.text.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let limits = default_index_limits();
+    let mut index = index_new(sink source, in limits);
+    let mut actions = ChunkSeq::new[u8]();
+    put(inout actions, in "[");
+    for i in 0..plan.actions.len() {
+        if !accepted.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        if let Option::Some(choice) = plan.actions.try_get(i) {
+            if actions.len() > 1 {
+                put(inout actions, in ",");
+            }
+            put(inout actions, in "{\"edit\":{\"documentChanges\":[{\"edits\":[");
+            if choice.path.len() > 0 {
+                put(inout actions, in "{\"newText\":");
+                put_string(inout actions, in choice.import_text.as_slice());
+                put(inout actions, in ",\"range\":");
+                if !put_source_range(
+                    inout actions,
+                    inout index,
+                    choice.import_start,
+                    choice.import_end
+                ) {
+                    return false;
+                }
+                put(inout actions, in "},");
+            }
+            put(inout actions, in "{\"newText\":");
+            put_string(inout actions, in choice.replacement.as_slice());
+            put(inout actions, in ",\"range\":");
+            if !put_source_range(inout actions, inout index, plan.start, plan.end) {
+                return false;
+            }
+            put(inout actions, in "}],\"textDocument\":{\"uri\":");
+            put_string(inout actions, in selection.uri.as_slice());
+            put(inout actions, in ",\"version\":");
+            put_i64(inout actions, selection.version);
+            put(inout actions, in "}}]},\"kind\":\"quickfix\",\"title\":");
+            let mut title = ChunkSeq::new[u8]();
+            put(inout title, in "Fold into ");
+            if choice.path.len() > 0 {
+                title.extend(in choice.path.as_slice());
+            } else {
+                title.extend(in choice.replacement.as_slice());
+            }
+            put_string(inout actions, in title.as_slice());
+            put(inout actions, in "}");
+            if actions.len() >= widen_u64(limits.max_output_bytes) {
+                return false;
+            }
+        }
+    }
+    put(inout actions, in "]");
+    result.clear();
+    result.extend(in actions.as_slice());
+    true
+}
+
 pub fn code_action_result(
     in doc: Doc,
     in body: Slice[u8],
     params: u64,
     in docs: Slice[u8],
     flags: u64,
+    package_lookup: bool,
+    inout selected: Option[PackageSelection],
     inout result: ChunkSeq[u8]
 ) -> u64 {
     if (flags & SESSION_CODE_ACTIONS) == 0 {
@@ -200,6 +344,32 @@ pub fn code_action_result(
         result.extend(in NO_ACTIONS.as_bytes());
         return Answer::AnsResult;
     }
+    // A package buffer can use imports the isolated checker cannot see.
+    // Validate the request here, then let the live driver check the actual
+    // graph with the versioned, possibly unsaved buffer as its overlay.
+    if package_lookup && quickfix && text.len() <= DOCUMENT_BOUND_BYTES {
+        let source = match String::from_utf8(in text) {
+            Option::Some(v) => v,
+            Option::None => return Answer::AnsDeclined,
+        };
+        let mut index = index_new(sink source, in default_index_limits());
+        let mut first: u64 = 0;
+        let mut last: u64 = 0;
+        if cursor(inout index, word_u32(in positions, 0), word_u32(in positions, 1), inout first)
+            && cursor(inout index, word_u32(in positions, 2), word_u32(in positions, 3), inout last)
+        {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.extend(in text);
+            selected = Option::Some(PackageSelection {
+                uri,
+                text: bytes,
+                version: found.version,
+                first,
+                last
+            });
+        }
+        return Answer::AnsDeclined;
+    }
     let rejected = snapshot_error(in uri.as_slice(), in docs, found, inout result);
     if rejected != Answer::AnsDeclined {
         return rejected;
@@ -210,6 +380,11 @@ pub fn code_action_result(
     };
     let mut count: u64 = 0;
     let mut fields = ChunkSeq::new[u8]();
+    if quickfix
+        && sugar_actions(in text, in uri.as_slice(), found.version, in positions, inout result)
+    {
+        return Answer::AnsResult;
+    }
     if analyze(in source.as_str(), inout count, inout fields) != Standing::StChecked {
         return Answer::AnsDeclined;
     }
@@ -225,4 +400,27 @@ pub fn code_action_result(
     result.truncate(0);
     result.extend(in NO_ACTIONS.as_bytes());
     Answer::AnsResult
+}
+
+test {
+    fn test_tied_sugar_actions_keep_version_and_utf16_range() -> bool {
+        let source = "sugar a: stmt { rule (a $c:expr $b:block) => { if $c $b } }\nsugar b: stmt { rule (b $c:expr $b:block) => { if $c $b } }\nfn ping() {}\n/*😀*/ fn f(ok: bool) { if (ok) { ping(); } }";
+        let mut positions = ChunkSeq::new[u64]();
+        positions.push(3);
+        positions.push(25);
+        positions.push(3);
+        positions.push(25);
+        let mut result = ChunkSeq::new[u8]();
+        if !sugar_actions(
+            in source.as_bytes(),
+            in "file:///t.ves".as_bytes(),
+            17,
+            in positions,
+            inout result
+        ) {
+            return false;
+        }
+        let expected = "[{\"edit\":{\"documentChanges\":[{\"edits\":[{\"newText\":\"a ok { ping(); }\",\"range\":{\"end\":{\"character\":43,\"line\":3},\"start\":{\"character\":24,\"line\":3}}}],\"textDocument\":{\"uri\":\"file:///t.ves\",\"version\":17}}]},\"kind\":\"quickfix\",\"title\":\"Fold into a ok { ping(); }\"},{\"edit\":{\"documentChanges\":[{\"edits\":[{\"newText\":\"b ok { ping(); }\",\"range\":{\"end\":{\"character\":43,\"line\":3},\"start\":{\"character\":24,\"line\":3}}}],\"textDocument\":{\"uri\":\"file:///t.ves\",\"version\":17}}]},\"kind\":\"quickfix\",\"title\":\"Fold into b ok { ping(); }\"}]";
+        result.as_slice().eq(in expected.as_bytes())
+    }
 }
