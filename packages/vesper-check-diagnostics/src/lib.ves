@@ -40,8 +40,8 @@
 
 use @vesper/ast::{
     FnNode, Ast, ArgNode, ExprNode, ItemNode, ParamNode, PatNode, StmtNode, TraitNode, UseNode,
-    EX_BINARY, EX_FIELD, EX_LITERAL, EX_UNARY, ast_clone_in_heap, ast_new, expr_at, list_at,
-    list_len, none
+    EX_BINARY, EX_BLOCK, EX_FIELD, EX_LITERAL, EX_UNARY, PAT_RANGE, ast_clone_in_heap, ast_new,
+    expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
@@ -1699,10 +1699,120 @@ fn world_check_reason(in source: Str, in a: Ast, in ck: Ck) -> Str {
     {
         return REASON_STR_SLICE;
     }
-    if has_word(in b, "const") {
+    if has_word(in b, "const") && !constants_sound(in a) {
         return REASON_CONSTANTS;
     }
     ""
+}
+
+const CONST_FN_PREFIX: Str = "const$";
+const CONST_FN_INFIX: Str = "__const$";
+const CONST_GROUP_SEPARATOR: Str = "::";
+
+fn contains_text(in b: Slice[u8], in needle: Str) -> bool {
+    let t = needle.as_bytes();
+    if b.len() < t.len() {
+        return false;
+    }
+    for i in 0..wrapping_add(wrapping_sub(b.len(), t.len()), 1) {
+        if starts_with_at(in b, i, needle) {
+            return true;
+        }
+    }
+    false
+}
+
+// Where the source name of the constant function `b` starts: after its last
+// `const$`.
+fn const_source_start(in b: Slice[u8]) -> u64 {
+    let t = CONST_FN_PREFIX.as_bytes();
+    let mut start: u64 = 0;
+    if b.len() < t.len() {
+        return start;
+    }
+    for i in 0..wrapping_add(wrapping_sub(b.len(), t.len()), 1) {
+        if starts_with_at(in b, i, CONST_FN_PREFIX) {
+            start = wrapping_add(i, t.len());
+        }
+    }
+    start
+}
+
+// Whether a type, constructor or effect of `a` is spelled `name`.
+fn declares_name(in a: Ast, in name: Slice[u8]) -> bool {
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if same_bytes(in name_text(in a, adt.name).as_bytes(), in name) {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.variants.len() {
+        if let Option::Some(v) = a.variants.at(i) {
+            if same_bytes(in name_text(in a, v.name).as_bytes(), in name) {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(e) = a.effect_decls.at(i) {
+            if same_bytes(in name_text(in a, e.name).as_bytes(), in name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `arrays::check_world` finds nothing in `a`: every constant is a
+// plain literal (no `E1541`, no cycle) named like no type, constructor or
+// effect and no value enum (no `E1542`).
+fn constants_sound(in a: Ast) -> bool {
+    let mut has_constant = false;
+    for i in 0..a.fns.len() {
+        let f = match a.fns.at(i) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        let text = name_text(in a, f.name);
+        let b = text.as_bytes();
+        if !contains_text(in b, CONST_FN_PREFIX) && !contains_text(in b, CONST_FN_INFIX) {
+            continue;
+        }
+        has_constant = true;
+        if contains_text(in b, CONST_GROUP_SEPARATOR) || f.body == none() {
+            return false;
+        }
+        let body = expr_at(in a, f.body);
+        let mut value = body;
+        if body.kind == EX_BLOCK {
+            if list_len(in a, body.a) != 0 || body.b == none() {
+                return false;
+            }
+            value = expr_at(in a, body.b);
+        }
+        if value.kind != EX_LITERAL {
+            return false;
+        }
+        if declares_name(in a, b[const_source_start(in b)..b.len()]) {
+            return false;
+        }
+    }
+    ! has_constant || !has_range_pattern(in a)
+}
+
+// Whether `a` matches on a range pattern. Its bounds may name constants,
+// which the pattern checker does not resolve yet (`LOW..=HIGH` reads as an
+// unknown constructor), so such a world still declines on constants.
+fn has_range_pattern(in a: Ast) -> bool {
+    for i in 0..a.pats.len() {
+        if let Option::Some(p) = a.pats.at(i) {
+            if p.kind == PAT_RANGE {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ----- E0101: the declared types `Checker::valid_type` checks ---------------

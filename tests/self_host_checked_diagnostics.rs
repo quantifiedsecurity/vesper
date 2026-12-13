@@ -9943,6 +9943,38 @@ const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
 ];
 
 #[test]
+fn literal_constants_match_rust_and_others_decline() {
+    let bad = "fn bad() -> u64 { true }";
+    // Literal constants alone raise nothing of `arrays::check_world`: the
+    // rows of the erroneous function are Rust's.
+    for constants in [
+        "const LIMIT: u64 = 8;",
+        "const LIMIT: u64 = 8; const NAME: Str = \"x\";",
+    ] {
+        let source = format!("{constants} {bad}");
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper(&source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+    // A computed initializer, a constant named like a type and a cycle are
+    // `arrays::check_world`'s: Vesper matches Rust or declines.
+    for constants in [
+        "const A: u64 = B; const B: u64 = A;",
+        "struct Limit { n: u64 } const Limit: u64 = 1;",
+        "const SUM: u64 = 1 + 2;",
+    ] {
+        let source = format!("{constants} {bad}");
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{source}");
+        let answer = vesper(&source);
+        assert!(
+            matches!(&answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+            "{answer:?} for {source}"
+        );
+    }
+}
+
+#[test]
 fn invalid_widening_matches_rust() {
     for source in [
         "gen fn items(value: u64) -> u64 { let _bad = { yield 0; value } :> u8; }",
