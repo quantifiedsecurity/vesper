@@ -1183,12 +1183,20 @@ pub fn link_executable(
             objects.push(file.clone());
             continue;
         }
-        let compiled = dir.join(format!("package-object-{index}.o"));
+        let compiled = absolute(&dir.join(format!("package-object-{index}.o")))?;
         let mut command = Command::new(LINKER);
-        if extension(file).as_deref() == Some(C_SOURCE) {
+        let source = if extension(file).as_deref() == Some(C_SOURCE) {
             command.arg("-O2");
-        }
-        linked(command.arg("-c").arg(file).arg("-o").arg(&compiled))?;
+            // Included C files (notably BLAKE3) use __FILE__ in assertions.
+            // Resolve includes from the staged source's directory without
+            // embedding a fresh temporary path in each native executable.
+            let source = absolute(file)?;
+            command.current_dir(source.parent().ok_or("C source has no directory")?);
+            Path::new(".").join(source.file_name().ok_or("C source has no name")?)
+        } else {
+            file.clone()
+        };
+        linked(command.arg("-c").arg(source).arg("-o").arg(&compiled))?;
         objects.push(compiled);
     }
     let mut command = Command::new(LINKER);
@@ -1431,6 +1439,33 @@ mod link_tests {
 
     const MAIN_C: &str = "int answer(void);\nint main(void) { return answer() == 42 ? 0 : 1; }\n";
     const ANSWER_C: &str = "int answer(void) { return 42; }\n";
+
+    #[cfg(not(windows))]
+    #[test]
+    fn package_c_includes_do_not_embed_the_staging_directory() {
+        const CALLER: &str = "void report(void);\nint main(void) { report(); return 0; }\n";
+        const WRAPPER: &str = "#include \"implementation.c\"\n";
+        const IMPLEMENTATION: &str = "#include <stdio.h>\nvoid report(void) { puts(__FILE__); }\n";
+        let build = || {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let source = dir.join("source");
+            std::fs::create_dir(&source).unwrap();
+            let main = dir.join("main.c");
+            let wrapper = source.join("wrapper.c");
+            std::fs::write(&main, CALLER).unwrap();
+            std::fs::write(&wrapper, WRAPPER).unwrap();
+            std::fs::write(source.join("implementation.c"), IMPLEMENTATION).unwrap();
+            let exe = dir.join("program");
+            link_executable(&main, &[ExeLinkInput::Object(wrapper)], dir, &exe).unwrap();
+            let output = Command::new(exe).output().unwrap();
+            assert!(output.status.success());
+            let path = String::from_utf8(output.stdout).unwrap();
+            assert!(path.trim().ends_with("implementation.c"));
+            path
+        };
+        assert_eq!(build(), build());
+    }
 
     #[test]
     fn links_an_object_with_a_c_package_object() {
