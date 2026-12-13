@@ -1328,3 +1328,10 @@ fn linear_generator_with_test_block_uses_generator_syntax() {
         output
     );
 }
+#[test]
+fn wrapping_updates_space_like_compound_assignments() {
+    assert_eq!(
+        verify("fn f(){x+%=1;self.n-%=y;x *%=   2;x+=1;}"),
+        "fn f() {\n    x +%= 1;\n    self.n -%= y;\n    x *%= 2;\n    x += 1;\n}\n"
+    );
+}

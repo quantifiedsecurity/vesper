@@ -649,6 +649,11 @@ fn edge_cases_and_limits_match_the_rust_parser() {
         "fn f() { let A { item: B { n, .. }, .. } = source; match source { A { .. } => x } }",
         "fn f() { if let Some(mut x) = option { x = 42; x } else { 0 }; while let A { field: Some(mut x), .. } = value { x = 42; } }",
         "fn f() { if let Some(mut _) = option {} }",
+        // Wrapping updates (`+%=`, `-%=`, `*%=`) and their refused places.
+        "fn f() { x +%= 1; self.a.b -%= y +% 2; z *%= w *%= 3; x +%= }",
+        "fn f() { (x) +%= 1; a[i] -%= 1; g().n *%= 2; x.self +%= 1; 0 +%= 1; +%= 1; }",
+        "fn f() { x+%=1; x +% = 1; x + %= 1; x . +%= 1; s.a /* c */ . b +%= 1; }",
+        "fn f() { state +%= 1; row.eff -%= 2; with.state *%= 3; handle +%= 1; effect.copy -%= 1; }",
         // Qualified paths, `pub use`, `super` and open intervals (#1106).
         "use super::super::m::{a, B as C, state as linear};",
         "pub use self::m::f; pub use @a/b-c::m::T; pub use super::x; pub use x::y; pub use;",
@@ -1802,6 +1807,7 @@ fn compare_template(source: &str) -> Option<String> {
 /// placeholders, dotted operators, tagged literals, expression macros and
 /// script CLI declarations, with their error paths.
 const SURFACE_CASES: &[&str] = &[
+    "fn f() { x .+%= y; x .+% = y; a +%= b .*%= c; s.n |> g -%= 1; a .-%=~> b; }",
     "sugar unless: stmt { rule (unless $c:expr $body:block) => { if !$c $body } }\nfn f(x: bool) { unless x { g(); } }",
     "pub sugar twice: expr { rule (twice $e:expr) => { $e + $e } } fn f() -> i64 { twice 3 }",
     "@lean_notation sugar n: expr { rule (n $x:ident) => { $x } }",

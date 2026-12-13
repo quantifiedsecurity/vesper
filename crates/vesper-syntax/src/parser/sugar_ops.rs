@@ -20,7 +20,10 @@ pub(super) fn core_operator(k: K) -> Option<(u8, bool)> {
         | K::AmpEq
         | K::CaretEq
         | K::ShlEq
-        | K::ShrEq => 2,
+        | K::ShrEq
+        | K::WrapAddEq
+        | K::WrapSubEq
+        | K::WrapMulEq => 2,
         K::Coalesce | K::RequireSome => 3,
         K::Or => 4,
         K::And => 6,
@@ -84,6 +87,8 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
         | K::Arrow
         | K::WrapAdd
         | K::WrapSub
+        | K::WrapAddEq
+        | K::WrapSubEq
         | K::SatAdd
         | K::SatSub => K::Plus,
         K::Star
@@ -93,6 +98,7 @@ pub fn sugar_operator(tokens: &[Token], start: usize) -> Option<(u8, usize)> {
         | K::SlashEq
         | K::PercentEq
         | K::WrapMul
+        | K::WrapMulEq
         | K::SatMul => K::Star,
         _ => return None,
     };

@@ -50,7 +50,8 @@ use self::effect_aliases::{expand_effect_aliases};
 use self::generators::{
     generator_call_result, generator_inferred_call_result, generator_function, generator_method,
     generator_yield, inline_generator, single_payload_pattern, GeneratorSource,
-    GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE, EX_STRUCT, capture_constructor_type
+    GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE, EX_STRUCT, capture_constructor_type,
+    EX_ASSIGN
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
@@ -66,7 +67,7 @@ use @vesper/front::parse::{
     BracketType, LINT_ALLOW, LINT_DENY, LINT_WARN, MUST_INSPECT, bracket_member_at, bracket_type_at,
     dyn_trait_start, value_type_arg, hard_depth, head_word, parse_surface_tokens,
     parse_template_tokens, parse_test_tokens, parse_tokens, sugar_operator_at, integer_word,
-    integer_wide, operand_end, mode_axis_bit_at
+    integer_wide, operand_end, mode_axis_bit_at, wrapping_place_at, wrapping_update_kind
 };
 use @vesper/front::lex::{lex_sugar_with_limits};
 use @vesper/front::tree::{NodeKind};
@@ -81,7 +82,8 @@ use @vesper/front::kinds::{
     k_caret, k_shl, k_shr, k_pipe_eq, k_amp_eq, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add,
     k_wrap_sub, k_wrap_mul, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen,
     k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int,
-    k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out, k_strong_update
+    k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out, k_strong_update,
+    k_wrap_add_eq, k_wrap_sub_eq
 };
 use @vesper/front::words::{
     w_use, w_model, w_pub, w_fip, w_test, w_test_case, w_case, w_trait, w_tiled, w_wire, w_for,
@@ -5971,6 +5973,7 @@ fn precedence(k: u8) -> (u8, bool) {
         || k == k_caret_eq()
         || k == k_shl_eq()
         || k == k_shr_eq()
+        || wrapping_update_kind(k)
     {
         (1, true)
     } else if k == k_or() {
@@ -6109,6 +6112,9 @@ fn binary(inout l: L, min: u8) -> u32 {
         }
         let operator_start = cur_start(in l);
         let operator_end = tend(in l, idx(in l, 0));
+        let wrapping = custom == 0
+            && wrapping_update_kind(k)
+            && wrapping_place_at(in l.p, idx(in l, 0), espan_start(in l, lhs));
         let op = if custom != 0 {
             // `consume_sugar_operator`: the operator's text.
             let a = cur_start(in l);
@@ -6135,6 +6141,8 @@ fn binary(inout l: L, min: u8) -> u32 {
         let e = espan_end(in l, rhs);
         lhs = if option_operator {
             option_fallback(inout l, lhs, rhs, operator_start, operator_end, k == k_require_some())
+        } else if wrapping {
+            wrapping_update(inout l, lhs, rhs, k)
         } else if k == k_eq() && custom == 0 {
             assignment(inout l, lhs, rhs, op, operator_start, operator_end)
         } else {
@@ -6206,6 +6214,36 @@ fn option_fallback(
     } else {
         selected
     }
+}
+
+// `p +%= e` is `p = p +% e`, and likewise `-%=` and `*%=`
+// (`Parser::wrapping_update`). The place reads as a fresh copy of `p`.
+fn wrapping_update(inout l: L, lhs: u32, rhs: u32, k: u8) -> u32 {
+    let start = espan_start(in l, lhs);
+    let end = espan_end(in l, rhs);
+    let read = clone_place(inout l, lhs);
+    let operator = if k == k_wrap_add_eq() {
+        l.ast.names.intern(in "+%").id()
+    } else if k == k_wrap_sub_eq() {
+        l.ast.names.intern(in "-%").id()
+    } else {
+        l.ast.names.intern(in "*%").id()
+    };
+    let value = mk(inout l, EX_BINARY, start, end, operator, read, rhs);
+    let assign = l.ast.names.intern(in "=").id();
+    mk(inout l, EX_ASSIGN, start, end, assign, lhs, value)
+}
+
+// A copy of a name or field path, so the read and the write of a
+// wrapping update are separate nodes.
+fn clone_place(inout l: L, e: u32) -> u32 {
+    let node = ex(in l, e);
+    let base = if node.kind == EX_FIELD {
+        clone_place(inout l, node.a)
+    } else {
+        node.a
+    };
+    mk(inout l, node.kind, w(node.start), w(node.end), base, node.b, node.c)
 }
 
 // A checked write borrows and updates the actual element only in Some.

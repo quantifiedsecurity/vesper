@@ -235,6 +235,12 @@ pub enum TokenKind {
     Escrow,
     #[token("reap")]
     Reap,
+    #[token("+%=")]
+    WrapAddEq,
+    #[token("-%=")]
+    WrapSubEq,
+    #[token("*%=")]
+    WrapMulEq,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {

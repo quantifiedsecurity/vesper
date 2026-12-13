@@ -16,10 +16,10 @@ use self::kinds::{
     k_star_eq, k_slash_eq, k_percent_eq, k_minus_eq, k_plus, k_minus, k_star, k_slash, k_percent,
     k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_eof, k_tilde, k_dot_dot,
     k_dot_dot_eq, k_amp, k_caret, k_shl, k_shr, k_amp_eq, k_backtick, k_dollar, k_pipe_eq,
-    kind_name, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_sat_add,
-    k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr, k_cast_widen, k_cast_wrap, k_cast_check,
-    k_cast_saturating, k_character, k_byte, k_suffixed_int, k_suffixed_float, k_byte_string,
-    k_coalesce, k_require_some, k_out, k_strong_update
+    kind_name, k_caret_eq, k_shl_eq, k_shr_eq, k_wrap_add, k_wrap_sub, k_wrap_mul, k_wrap_add_eq,
+    k_wrap_sub_eq, k_wrap_mul_eq, k_sat_add, k_sat_sub, k_sat_mul, k_wrap_shl, k_wrap_shr,
+    k_cast_widen, k_cast_wrap, k_cast_check, k_cast_saturating, k_character, k_byte, k_suffixed_int,
+    k_suffixed_float, k_byte_string, k_coalesce, k_require_some, k_out, k_strong_update
 };
 use self::util::{integer_suffix_start};
 use self::words::{
@@ -3879,12 +3879,49 @@ const PRECEDENCE: [u64; 128] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 10, 10, 11, 11, 11, 4, 4, 5,
     5, 5, 5, 3, 2, 0, 6, 0, 0, 0, 0, 1, 1, 0, 0, 8, 7, 9, 9, 0, 1, 1, 1, 0, 0, 10, 10, 11, 9, 9, 0,
-    0, 0, 10, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 10, 10, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0,
 ];
 
 pub fn precedence(k: u8) -> u64 {
     PRECEDENCE[k & 127]
+}
+
+// `+%=`, `-%=` and `*%=`, which lower to a plain assignment.
+pub fn wrapping_update_kind(k: u8) -> bool {
+    k == k_wrap_add_eq() || k == k_wrap_sub_eq() || k == k_wrap_mul_eq()
+}
+
+// `Parser::wrapping_place`: whether the tokens before the operator at token
+// `op`, from byte `start`, spell `self` or a lower-case name, then `.name`
+// members.
+pub fn wrapping_place_at(in p: P, op: u64, start: u64) -> bool {
+    let mut member = true;
+    let mut last = k_eof();
+    let mut i = op;
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        let k = tk(in p, i);
+        if trivia_kind(k) {
+            continue;
+        }
+        if tstart(in p, i) < start {
+            break;
+        }
+        if member {
+            if k != k_lower() && k != k_self_kw() && !contextual_name(k) {
+                return false;
+            }
+            last = k;
+        } else if k != k_dot() || last == k_self_kw() {
+            return false;
+        }
+        member = !member;
+    }
+    if member {
+        return false;
+    }
+    last == k_lower() || last == k_self_kw() || contextual_name(last)
 }
 
 const CAST_PRECEDENCE: u64 = 23;
@@ -3951,6 +3988,14 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
             lhs = record(inout p, e);
             continue;
         }
+        let wrapping = custom == 0 && wrapping_update_kind(k);
+        let simple_place = wrapping && wrapping_place_at(in p, idx(in p, 0), widen_u64(lhs.start));
+        if wrapping && !simple_place {
+            err(
+                inout p,
+                in "a wrapping update needs a name or field path on the left, such as `x` or `self.count`"
+            );
+        }
         if custom != 0 {
             consume_sugar_operator(inout p, custom_end);
         } else {
@@ -3972,8 +4017,11 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
         } else {
             x_binary()
         };
+        // `p +%= e` lowers to `p = p +% e`, one level deeper than `e`.
         let rhs_height = if checked_write {
             wrapping_add(rhs.h, 2)
+        } else if simple_place {
+            wrapping_add(hmax(lhs.h, rhs.h), 1)
         } else {
             rhs.h
         };
@@ -5230,6 +5278,8 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
         || next == k_minus_eq()
         || next == k_wrap_add()
         || next == k_wrap_sub()
+        || next == k_wrap_add_eq()
+        || next == k_wrap_sub_eq()
         || next == k_sat_add()
         || next == k_sat_sub()
         || next == k_arrow()
@@ -5240,6 +5290,7 @@ pub fn sugar_operator_at(in p: P, start: u64) -> (u64, u64) {
         || next == k_percent()
         || next == k_star_eq()
         || next == k_wrap_mul()
+        || next == k_wrap_mul_eq()
         || next == k_sat_mul()
         || next == k_slash_eq()
         || next == k_percent_eq()

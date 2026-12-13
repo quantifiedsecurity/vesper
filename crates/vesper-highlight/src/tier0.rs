@@ -127,6 +127,11 @@ const TOKEN_KINDS: &[K] = &[
     K::Out,
     K::SpecHash,
     K::StrongUpdate,
+    K::Escrow,
+    K::Reap,
+    K::WrapAddEq,
+    K::WrapSubEq,
+    K::WrapMulEq,
 ];
 
 fn token_kind(raw: SyntaxKind) -> K {

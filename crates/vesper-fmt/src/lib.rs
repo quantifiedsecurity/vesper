@@ -390,6 +390,9 @@ fn chain_step(kind: K, text: &str) -> ChainStep {
                 | K::CaretEq
                 | K::ShlEq
                 | K::ShrEq
+                | K::WrapAddEq
+                | K::WrapSubEq
+                | K::WrapMulEq
                 | K::Arrow
                 | K::FatArrow
         )
@@ -426,6 +429,9 @@ fn continues_chain(kind: K, text: &str) -> bool {
                 | K::StarEq
                 | K::SlashEq
                 | K::PercentEq
+                | K::WrapAddEq
+                | K::WrapSubEq
+                | K::WrapMulEq
                 | K::Arrow
                 | K::FatArrow
                 | K::Colon

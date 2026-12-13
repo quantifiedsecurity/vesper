@@ -4972,6 +4972,11 @@ impl<'a> Parser<'a> {
             }
             let option_operator = matches!(self.kind(), K::Coalesce | K::RequireSome);
             let operator_span = self.span();
+            let wrapping_update = custom.is_none() && wrapping_update_operator(self.kind());
+            let simple_place = wrapping_update && self.wrapping_place(lhs.span.start);
+            if wrapping_update && !simple_place {
+                self.error(WRAPPING_UPDATE_PLACE);
+            }
             let op = if let Some((_, end)) = custom {
                 self.consume_sugar_operator(end)
             } else {
@@ -4985,7 +4990,9 @@ impl<'a> Parser<'a> {
                 self.binary_operand(prec + 1, custom.is_some() && prec == 3)
             };
             let span = lhs.span.start..rhs.span.end;
-            let kind = if right {
+            let kind = if simple_place {
+                self.wrapping_update(op, lhs, rhs)
+            } else if right {
                 self.assignment(op.into(), lhs, rhs, operator_span)
             } else if option_operator {
                 option_fallback(lhs, rhs, operator_span, op == "!?")
@@ -5000,6 +5007,41 @@ impl<'a> Parser<'a> {
             lhs = self.record_expr(Expr { kind, span });
         }
         lhs
+    }
+    /// Whether the tokens of `lhs`, from `start` to the operator, spell a
+    /// place that `p op= e` may read and write: `self` or a lower-case name,
+    /// then `.name` members. Parentheses, calls and indexing are
+    /// refused, so `p` is evaluated exactly as written on both sides.
+    fn wrapping_place(&self, start: usize) -> bool {
+        let mut member = true;
+        let mut last = K::Eof;
+        for token in self.tokens[..self.index(0)].iter().rev() {
+            if token.kind.trivia() {
+                continue;
+            }
+            if token.span.start < start {
+                break;
+            }
+            if member {
+                if !matches!(token.kind, K::Lower | K::SelfKw) && !contextual_kind(token.kind) {
+                    return false;
+                }
+                last = token.kind;
+            } else if token.kind != K::Dot || last == K::SelfKw {
+                return false;
+            }
+            member = !member;
+        }
+        !member && (matches!(last, K::Lower | K::SelfKw) || contextual_kind(last))
+    }
+    /// `p +%= e` is `p = p +% e`; likewise `-%=` and `*%=`.
+    fn wrapping_update(&mut self, op: &str, lhs: Expr, rhs: Expr) -> ExprKind {
+        let operator = op.strip_suffix('=').unwrap_or(op);
+        let value = self.record_expr(Expr {
+            span: lhs.span.start..rhs.span.end,
+            kind: ExprKind::Binary(operator.into(), Box::new(lhs.clone()), Box::new(rhs)),
+        });
+        ExprKind::Assign("=".into(), Box::new(lhs), Box::new(value))
     }
     fn assignment(
         &mut self,
@@ -5957,6 +5999,15 @@ fn option_pattern_pair(payload: Pattern, placeholder: &Span) -> (Pattern, Patter
         named: false,
     });
     (some, none)
+}
+
+/// Refusal for `p +%= e` whose `p` is not a name or field path.
+const WRAPPING_UPDATE_PLACE: &str =
+    "a wrapping update needs a name or field path on the left, such as `x` or `self.count`";
+
+/// `+%=`, `-%=` and `*%=`, which rewrite to a plain assignment.
+fn wrapping_update_operator(kind: K) -> bool {
+    matches!(kind, K::WrapAddEq | K::WrapSubEq | K::WrapMulEq)
 }
 
 fn option_fallback(value: Expr, fallback: Expr, operator: Span, require: bool) -> ExprKind {

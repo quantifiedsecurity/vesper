@@ -485,7 +485,8 @@ GhostExpr      ::= 'ghost' PrimaryExpr ;
 RegionExpr     ::= 'region' LowerIdent ( '(' ( 'cap' '=' )? IntLit ')' )? Block ;
 
 AssignExpr     ::= FallbackExpr ( AssignOp Expr )? ;
-AssignOp       ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '|=' | '&=' | '^=' | '<<=' | '>>=' ;
+AssignOp       ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '|=' | '&=' | '^=' | '<<=' | '>>='
+                 | '+%=' | '-%=' | '*%=' ;
 FallbackExpr   ::= PipeExpr ( ( '??' | '!?' ) FallbackExpr )? ;
 PipeExpr       ::= BinaryExpr ( ( '|>' | '|?>' ) BinaryExpr )* ;
 BinaryExpr     ::= CastExpr ( ( BinOp | DottedBinOp ) CastExpr )* ;
@@ -573,7 +574,7 @@ Cooked source strings and test attribute strings accept `\n`, `\r`, `\t`, `\\`, 
 
 `|=`, `&=` and `^=` have the same precedence as other assignments. The target must be a mutable integer place and the right operand must have the same integer kind. The operation reads and writes the selected place once.
 
-`+%`, `-%` and `*%` compute addition, subtraction and multiplication modulo $2^w$ for integers of one kind with width $w$. A signed result interprets those bits as two’s complement. These operations are total and share the corresponding checked operator’s precedence and left associativity. The operands evaluate left to right. For example, `250 +% 3 *% 4 -% 1` gives `5` when the result is `u8`. The named wrapping intrinsics continue to use the same arithmetic.
+`+%`, `-%` and `*%` compute addition, subtraction and multiplication modulo $2^w$ for integers of one kind with width $w$. A signed result interprets those bits as two’s complement. These operations are total and share the corresponding checked operator’s precedence and left associativity. The operands evaluate left to right. For example, `250 +% 3 *% 4 -% 1` gives `5` when the result is `u8`. The named wrapping intrinsics continue to use the same arithmetic. `p +%= e`, `p -%= e` and `p *%= e` mean `p = p +% e`, `p = p -% e` and `p = p *% e`. The place `p` is `self` or a local name followed by any number of field names, such as `count` or `self.len`, so it reads the same both times. Any other left side is a syntax error.
 
 `+|`, `-|` and `*|` clamp the exact sum, difference or product to the bounds of the operands' common integer kind. They are total and have the precedence and associativity of their checked counterparts. For example, adding `10` to a `u8` with value `250` using `+|` gives `255`.
 
