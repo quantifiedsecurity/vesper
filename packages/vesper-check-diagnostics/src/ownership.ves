@@ -67,6 +67,7 @@ const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_IF: u8 = 13;
 const E_MATCH: u8 = 14;
+const LET_ELSE_ARMS: u32 = 2;
 const E_RETURN: u8 = 15;
 const E_FOR: u8 = 17;
 const E_RANGE: u8 = 18;
@@ -3119,7 +3120,15 @@ fn within(inner: Ex, outer: Ex) -> bool {
 // starts at `site`: a name core typing resolved to another binding of the
 // same name (a sibling handler clause's `resume`) does not. Unresolved names
 // and sites count.
-fn names_binding(in ck: Ck, root: u32, site: u64, start: u64, end: u64, moved: Ex) -> bool {
+fn names_binding(
+    in ck: Ck,
+    root: u32,
+    site: u64,
+    start: u64,
+    end: u64,
+    moved: Ex,
+    moved_id: u32
+) -> bool {
     let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
     loop {
         if next == NONE32 {
@@ -3127,6 +3136,11 @@ fn names_binding(in ck: Ck, root: u32, site: u64, start: u64, end: u64, moved: E
         }
         let i = widen_u64(next);
         next = u32_at(in ck.name_previous, i);
+        // A zero-width generated use (the Never tail of let-else)
+        // lies inside its own suffix. Other uses at the same span count.
+        if i == widen_u64(moved_id) {
+            continue;
+        }
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
             continue;
@@ -3189,7 +3203,7 @@ fn names_binding_overlapping(
 ) -> bool {
     let held = first_field(in ck, moved_id);
     if held == NONE32 {
-        return names_binding(in ck, root, site, start, end, moved);
+        return names_binding(in ck, root, site, start, end, moved, moved_id);
     }
     let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
     loop {
@@ -3334,6 +3348,9 @@ fn move_conflicts(
     {
         return true;
     }
+    if moved.kind == E_NAME && moved.start == site && let_else_transfer(in ck, e, moved) {
+        return false;
+    }
     let end = function_end(in spans, moved.start);
     let terminal = returned && returns_from_function(in ck, moved, end);
     let reach = reach_end(inout ck, e, end);
@@ -3342,6 +3359,40 @@ fn move_conflicts(
     }
     let (scope, _) = function_at(in spans, moved.start);
     move_blocked(inout ck, e, root, terminal, scope, loops)
+}
+
+// lower_let_else uses the same binder span for the match arm and the
+// outer let. A singleton success tuple moves the arm binding just once.
+// Later reads refer to the new binding. Restrict this to owned results of
+// direct calls, after the borrowed-parameter and view checks above.
+fn let_else_transfer(in ck: Ck, e: u32, moved: Ex) -> bool {
+    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    while next < ck.exs.len() {
+        let m = ck.ex(wrapping_u32(next));
+        next = ck.next_enclosing(next +% 1, moved.start, moved.end);
+        if m.kind != E_MATCH || m.n != LET_ELSE_ARMS || m.start >= moved.start {
+            continue;
+        }
+        let call = ck.ex(m.x);
+        if call.kind != E_CALL || ck.ex(call.x).kind != E_NAME || call.start <= moved.end {
+            continue;
+        }
+        let arm = match ck.arms.try_get(widen_u64(m.a)) {
+            Option::Some(a) => a,
+            Option::None => continue,
+        };
+        let body = ck.ex(arm.body);
+        if body.kind == E_TUPLE
+            && body.n == 1
+            && body.start == m.start
+            && body.end <= moved.start
+            && ck.kid(widen_u64(body.a)) == e
+            && pattern_binds(in ck, arm.pat, moved.x)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // The end of the code a move `e` can still reach before its function returns,
@@ -4016,7 +4067,11 @@ fn affine_findings(
     let mut uses: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
     while next != NONE32 {
-        if ck.ex(next).y == 0 && ex_site(in ck, next) == site {
+        let use_name = ck.ex(next);
+        if use_name.y == 0
+            && ex_site(in ck, next) == site
+            && !(use_name.start == site && let_else_transfer(in ck, next, use_name))
+        {
             uses.push(next);
         }
         next = u32_at(in ck.name_previous, widen_u64(next));

@@ -96,6 +96,7 @@ use @vesper/check-diagnostics::out_dest::{
 };
 use @vesper/check-diagnostics::gate_diagnostic::{GateReason, gate_code};
 use @vesper/check-diagnostics::fission::{Fission, elaborate, elaborate_native, fission_message};
+use @vesper/check-diagnostics::pact_ast::{NO_BUILTINS, pact_pass1_ast};
 use @vesper/check-effects::{check_effects_bytes};
 use @vesper/check-fip::{check_fip_bytes};
 use @vesper/check-loops-atomics::{AtomicsSplit, check_atomics_bytes, check_atomics_split_bytes};
@@ -3430,41 +3431,22 @@ pub fn expression_type_rows_why(
     in spans: ChunkSeq[u64],
     inout why: u64
 ) -> Option[TypeRows] {
-    let mut code = PRODUCED;
-    // The first Bridge pass leaves a call's slice arguments open, so the
-    // checker reports them and skips the functions that call them; it still
-    // types the arguments it reaches (`check::check`'s `expression_types`
-    // do too). A lowered generator is typed as the diagnostics type it.
-    let typing = checked_typing_input_words_of(in source, in a);
-    if word_at(in typing, 0) != PRODUCED {
+    let base = stage2_heap_mark();
+    // Resolve bounded declarations with Pact's source-position-preserving
+    // first pass. Only query argument types here. The rewritten module
+    // still goes through the full frontend, including instance checking.
+    let mut t = if a.m_bounds.len() > 0 {
         why = typing_declined_why(in source, in a);
-        return Option::None;
-    }
-    let w = checked_collected_of(in a);
-    let answers = ChunkSeq::new[u64]();
-    let answer_texts = ChunkSeq::new[u8]();
-    let mut t = match typed_from_in(
-        sink w,
-        in typing,
-        false,
-        false,
-        true,
-        true,
-        in answers,
-        in answer_texts,
-        inout code
-    ) {
-        Option::Some(t) => t,
-        Option::None => {
-            why = wrapping_add(TYPING_DETAIL_BASE, code);
-            return Option::None;
-        },
+        let first = pact_pass1_ast(in source, in a, NO_BUILTINS)?;
+        bridge_typing(in source, in first, true, inout why)?
+    } else {
+        bridge_typing(in source, in a, false, inout why)?
     };
     let mut rows = TypeRows { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
     let queries = spans.len() / 2;
     for q in 0..queries {
-        let start = spans.try_get(wrapping_mul(q, 2)).unwrap_or(0);
-        let end = spans.try_get(wrapping_add(wrapping_mul(q, 2), 1)).unwrap_or(0);
+        let start = spans.try_get(q *% 2).unwrap_or(0);
+        let end = spans.try_get(q *% 2 +% 1).unwrap_or(0);
         let row = t.ck.ctx.world.expr_type_index(start, end);
         if row >= t.ck.ctx.world.expr_types.len() {
             rows.words.push(TYPE_ROW_UNKNOWN);
@@ -3474,7 +3456,86 @@ pub fn expression_type_rows_why(
         let defaulted = default_type(inout t.ck.ctx.types, found);
         put_type_tree(inout t.ck.ctx, defaulted, inout rows);
     }
-    Option::Some(rows)
+    if base == 0 {
+        return Option::Some(rows);
+    }
+    // The Bridge probe only returns these two flat buffers. Its typed
+    // world must not live alongside the real check of the rewritten AST.
+    let top = stage2_heap_mark();
+    let high = copy_type_rows(in rows);
+    if top < base || (stage2_heap_mark() -% top) > (top -% base) {
+        return Option::Some(high);
+    }
+    stage2_heap_reset(base);
+    Option::Some(copy_type_rows(in high))
+}
+
+fn bridge_typing(in source: Str, in a: Ast, first: bool, inout why: u64) -> Option[Typed] {
+    let mut code = PRODUCED;
+    // The first Bridge pass leaves a call's slice arguments open, so the
+    // checker reports them and skips the functions that call them; it still
+    // types the arguments it reaches (`check::check`'s `expression_types`
+    // do too). A lowered generator is typed as the diagnostics type it.
+    let typing = if first {
+        plain_conformance_input_words_of(in source, in a)
+    } else {
+        checked_typing_input_words_of(in source, in a)
+    };
+    if word_at(in typing, 0) != PRODUCED {
+        why = typing_declined_why(in source, in a);
+        return Option::None;
+    }
+    let w = checked_collected_of(in a);
+    let answers = ChunkSeq::new[u64]();
+    let answer_texts = ChunkSeq::new[u8]();
+    let result = typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        true,
+        true,
+        in answers,
+        in answer_texts,
+        inout code
+    );
+    why = if code == PRODUCED {
+        0
+    } else {
+        TYPING_DETAIL_BASE +% code
+    };
+    result
+}
+
+test {
+    // Called by the compiled lower-input differential harness.
+    fn bridge_pair_probe(in source: Str) -> u64 {
+        if bridge_pair_at(
+            in source,
+            in "fn probe(in pair: (u64, u64)) -> (u64, u64) { ",
+            in "pair"
+        ) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn bridge_pair_at(in source: Str, in prefix: Str, in name: Str) -> bool {
+        let module = lower_source(in source).ast;
+        let mut spans = ChunkSeq::new[u64]();
+        spans.push(prefix.len());
+        spans.push(prefix.len() +% name.len());
+        let Option::Some(rows) = expression_type_rows(in source, in module, in spans) else {
+            return false;
+        };
+        rows.words.try_get(0) == Option::Some(TYPE_ROW_TUPLE)
+            && rows.words.try_get(1) == Option::Some(2)
+    }
+}
+
+fn copy_type_rows(in rows: TypeRows) -> TypeRows {
+    TypeRows { words: copy_seq(in rows.words), text: copy_seq(in rows.text) }
 }
 
 // No upper span: every checked expression belongs to the module.

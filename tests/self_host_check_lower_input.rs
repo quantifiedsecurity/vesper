@@ -73,6 +73,24 @@ fn input_package() -> &'static Package {
     P.get_or_init(|| Package::load("packages/vesper-check-lower-input"))
 }
 
+#[test]
+fn bridge_keeps_slice_span_beside_bounded_generic() {
+    let assembled =
+        vesper::packages::load_for_tests(&repo().join("packages/vesper-check-lower-input"))
+            .unwrap();
+    assert!(assembled.ok(), "{:?}", assembled.diagnostics);
+    let checked = vesper::check::check(&assembled.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let package = Package {
+        world: checked.world,
+    };
+    let entry = package.entry("bridge_pair_probe", true);
+    let probe = "fn probe(in pair: (u64, u64)) -> (u64, u64) { pair }";
+    let bounded = "trait Score { fn score(in self) -> u64; } fn show[T: Score](in item: T) -> u64 { item.score() }";
+    assert_eq!(entry.word(probe.as_bytes()), 1);
+    assert_eq!(entry.word(format!("{probe} {bounded}").as_bytes()), 1);
+}
+
 /// The Vesper lowering input of `source`, or its decline code.
 fn vesper_input(entry: &Entry, source: &str) -> Result<Vec<u8>, u64> {
     let words = entry.words(source.as_bytes());

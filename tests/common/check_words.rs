@@ -787,16 +787,33 @@ const FLAG_VIEW_IN: u64 = 32;
 /// Instruction flag: an element view `try_get_mut` whose match binds `inout`
 /// (`F_VIEW_INOUT`).
 const FLAG_VIEW_INOUT: u64 = 64;
+const FLAG_PULSE_LEFT: u64 = 128;
+const FLAG_PULSE_RIGHT: u64 = 256;
+// Same high bit as @vesper/ir-check, on a parameter pass or read path count.
+const MIXED_PROJECTIONS: u64 = 1 << 63;
+
+fn supported_parameter(p: &vesper::ast::Param) -> bool {
+    p.projection_passes.is_empty()
+        || (p.pass == Pass::Inout
+            && p.projection_passes.contains(&Pass::Inout)
+            && p.projection_passes.len() == p.projections.len()
+            && p.projection_passes
+                .iter()
+                .all(|m| matches!(m, Pass::In | Pass::Inout))
+            && p.projections.iter().all(|path| !path.is_empty()))
+}
 
 fn program_encodable(w: &World, p: &vesper::ir::Program) -> bool {
+    // Ownership only needs the Copy mode of named wide scalars. Keep
+    // refusing literal magnitudes that do not fit the wire format.
+    let encodable = |t: &Type| encodable_with(t, true);
     // Element view matches (#1173) travel as instruction flags
     // ([`FLAG_VIEW_IN`], [`FLAG_VIEW_INOUT`]).
-    // Projected loans with per-leaf modes need a mode for each encoded path.
-    // The installed swap falls back to Rust while this transport has one.
     w.functions
         .values()
+        .chain(w.effects.values().flat_map(|e| &e.ops))
         .flat_map(|f| &f.params)
-        .all(|p| p.projection_passes.is_empty())
+        .all(supported_parameter)
         && w.adts.values().all(|a| {
             a.variants
                 .iter()
@@ -805,7 +822,7 @@ fn program_encodable(w: &World, p: &vesper::ir::Program) -> bool {
         && p.functions.values().all(|f| {
             f.params
                 .iter()
-                .all(|p| p.projection_passes.is_empty() && encodable(&p.ty))
+                .all(|p| supported_parameter(p) && encodable(&p.ty))
                 && f.values.values().all(encodable)
                 && f.blocks
                     .iter()
@@ -840,7 +857,7 @@ pub fn ir_input(w: &World, program: &vesper::ir::Program) -> Option<Vec<u8>> {
 /// measurement (tests/self_host_swap_inputs.rs); the IR check's answer is
 /// the same.
 pub fn ir_input_full(w: &World, program: &vesper::ir::Program) -> Option<Vec<u8>> {
-    if !program_encodable(w, program) || !w.types.values().all(encodable) {
+    if !program_encodable(w, program) || !w.types.values().all(|t| encodable_with(t, true)) {
         return None;
     }
     let mut e = Enc::default();
@@ -885,7 +902,37 @@ fn ir_body(e: &mut Enc, w: &World, program: &vesper::ir::Program) -> Vec<u64> {
     body.push(nonlinear.len() as u64);
     body.extend(nonlinear);
     body.push(program.functions.len() as u64);
+    let mixed = w
+        .functions
+        .values()
+        .chain(w.effects.values().flat_map(|e| &e.ops))
+        .any(|f| f.params.iter().any(|p| !p.projection_passes.is_empty()));
     for f in program.functions.values() {
+        // Match the reference validator's value-indexed call signatures,
+        // including effect operations and reordered argument projections.
+        let mut projected = BTreeMap::new();
+        if mixed {
+            for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+                let Op::Call { callee, args, .. } = &i.op else {
+                    continue;
+                };
+                let sig = w.functions.get(callee).or_else(|| {
+                    let (effect, op) = callee.rsplit_once("::")?;
+                    w.effects.get(effect)?.ops.iter().find(|f| f.name == op)
+                });
+                if let Some(sig) = sig {
+                    for (arg, p) in args.iter().zip(&sig.params) {
+                        if !p.projection_passes.is_empty() {
+                            projected.insert(arg.value, &p.projection_passes);
+                        }
+                    }
+                }
+            }
+        }
+        let pulse = w
+            .functions
+            .get(&f.name)
+            .and_then(vesper::ir_check::checked_pulse_sites);
         body.push(f.params.len() as u64);
         // A lent closure's body (§4.2, #1242) borrows its captures `in`.
         let lent = w.lent_closures.get(&f.name);
@@ -893,7 +940,17 @@ fn ir_body(e: &mut Enc, w: &World, program: &vesper::ir::Program) -> Vec<u64> {
             body.push(e.name(&p.name));
             let borrowed =
                 p.pass == Pass::Sink && lent.is_some_and(|names| names.contains(&p.name));
-            body.push(pass_word(if borrowed { Pass::In } else { p.pass }));
+            let pass = pass_word(if borrowed { Pass::In } else { p.pass });
+            if p.projection_passes.is_empty() {
+                body.push(pass);
+            } else {
+                body.push(pass | MIXED_PROJECTIONS);
+                body.push(p.projections.len() as u64);
+                for (path, mode) in p.projections.iter().zip(&p.projection_passes) {
+                    body.push(pass_word(*mode));
+                    path_words(e, path, &mut body);
+                }
+            }
             body.push(e.ty(&p.ty));
             body.push(p.span.start as u64);
             body.push(p.span.end as u64);
@@ -935,6 +992,14 @@ fn ir_body(e: &mut Enc, w: &World, program: &vesper::ir::Program) -> Vec<u64> {
             for i in &b.instructions {
                 let span = (i.span.start, i.span.end);
                 let mut flags = 0u64;
+                if let Some((left, right)) = pulse {
+                    if &i.span == left {
+                        flags |= FLAG_PULSE_LEFT;
+                    }
+                    if &i.span == right {
+                        flags |= FLAG_PULSE_RIGHT;
+                    }
+                }
                 if i.fallible || w.partial_ops.contains(&span) || w.overflow_ops.contains(&span) {
                     flags |= 1;
                 }
@@ -1002,8 +1067,17 @@ fn ir_body(e: &mut Enc, w: &World, program: &vesper::ir::Program) -> Vec<u64> {
                         ops.push(pass_word(*pass));
                         ops.push(w.functions.contains_key(root) as u64);
                         path_words(e, path, &mut ops);
-                        ops.push(projections.len() as u64);
-                        for p in projections {
+                        let modes = projected.get(&i.dest).filter(|_| !projections.is_empty());
+                        let count = projections.len() as u64;
+                        ops.push(if modes.is_some() {
+                            count | MIXED_PROJECTIONS
+                        } else {
+                            count
+                        });
+                        for (index, p) in projections.iter().enumerate() {
+                            if let Some(modes) = modes {
+                                ops.push(pass_word(modes.get(index).copied().unwrap_or(*pass)));
+                            }
                             path_words(e, p, &mut ops);
                         }
                         1
@@ -1224,7 +1298,7 @@ impl WorldLog {
 
     /// Whether every field type of ADT `name` can be encoded, `i128` and
     /// `u128` included (memoized with its record). An IR part also passes
-    /// `program_encodable`, which refuses wide fields.
+    /// `program_encodable`, which also checks the parameters and instructions.
     fn adt_record(&mut self, w: &World, name: &str) -> bool {
         if let Some(r) = self.adts.get(name) {
             return r.is_some();
@@ -1355,8 +1429,7 @@ impl WorldLog {
             // swap interned since go first.
             return self.part(w, cur, Adts::Only(&BTreeSet::new()), false, |_| vec![i]);
         }
-        // Layout answers for `i128`/`u128` too (#1329); the IR check's
-        // parts stay narrow through `program_encodable`.
+        // Layout answers for `i128`/`u128` too (#1329).
         if !encodable_with(ty, true) {
             return None;
         }

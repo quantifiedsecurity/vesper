@@ -29,6 +29,58 @@ const FLOOR_SMALL_SLICE: usize = 5;
 const FLOOR_SAMPLED: usize = 7;
 const FLOOR_FULL: usize = 10;
 
+#[test]
+fn pulse_joint_row_requires_exact_child_origins() {
+    let loaded = vesper::packages::load(&repo().join("crates/vesper-semver/vesper")).unwrap();
+    let checked = vesper::check::check(&loaded.module);
+    let world = &checked.world;
+    let (name, (left, right)) = world
+        .functions
+        .iter()
+        .find_map(|(name, f)| vesper::ir_check::checked_pulse_sites(f).map(|sites| (name, sites)))
+        .unwrap();
+    let mut program = vesper::ir::lower_world(world);
+    program.functions.retain(|n, _| n == name);
+    let words = package().entry("check_ir_words", true);
+    let compare = |p: &vesper::ir::Program| {
+        let expected = vesper::ir_check::validate(world, p);
+        let encoded = check_words::ir_input(world, p).unwrap();
+        assert_eq!(
+            check_words::decode_diagnostics(&words.words(&encoded)),
+            expected
+        );
+        expected
+    };
+    assert!(compare(&program).is_empty());
+    let mut ambiguous = program.clone();
+    let block = &mut ambiguous.functions.get_mut(name).unwrap().blocks[0];
+    let first = block
+        .instructions
+        .iter()
+        .find(|i| &i.span == left)
+        .unwrap()
+        .clone();
+    block.instructions.push(first);
+    assert!(compare(&ambiguous).iter().any(|d| {
+        d.message
+            .contains("abortable effect may abandon linear temporary")
+    }));
+    let second = program
+        .functions
+        .get_mut(name)
+        .unwrap()
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.instructions)
+        .find(|i| &i.span == right)
+        .unwrap();
+    second.span.end += 1;
+    assert!(compare(&program).iter().any(|d| {
+        d.message
+            .contains("abortable effect may abandon linear temporary")
+    }));
+}
+
 fn package() -> &'static Package {
     static P: OnceLock<Package> = OnceLock::new();
     P.get_or_init(|| Package::load("packages/vesper-ir-check"))
@@ -55,80 +107,131 @@ fn diagnostics_text(ds: &[Diagnostic]) -> String {
     o
 }
 
-/// The hybrid build's input for `c`, or `None` when Rust answers for it
-/// (a world with `i128` or `u128`, which `program_encodable` refuses).
 fn input(c: &IrCase) -> Option<Vec<u8>> {
     check_words::ir_input(c.world, &c.program)
 }
 
-/// Every case of every `step`-th world (its IR and `mutants` mutants of
-/// it; lowering only those worlds keeps the test's memory down, as
-/// `ir_cases_where`): Rust's diagnostics against the Vesper text entry and, when
-/// `words` is given, against the hybrid build's decoded word stream.
-/// Returns (differing cases, Rust diagnostics, cases).
-fn differential_cases(
-    text: &Entry,
-    words: Option<&Entry>,
-    mutants: usize,
+// Stream checked worlds once. A rendezvous channel bounds resident programs
+// by worker count and each worker materializes only one mutant at a time.
+fn stream_ir<T: Send>(
     step: usize,
-) -> (usize, usize, usize) {
-    let (mut bad, mut diags, mut cases, mut rust_only) = (0, 0, 0, 0);
-    let start = std::time::Instant::now();
-    // The sampled worlds in `HYBRID_IR_CHECK_CHUNKS` groups, lowered one
-    // group at a time: the whole corpus with its mutants held at once does
-    // not fit a 16 GB host, so the flip gate runs every world in chunks.
-    let chunks = std::env::var("HYBRID_IR_CHECK_CHUNKS")
+    mutants: usize,
+    worker: impl Fn(&dyn Fn() -> Option<Case>, usize) -> T + Sync,
+) -> Vec<T> {
+    const MAX_WORKERS: usize = 8;
+    let workers = std::env::var("HYBRID_IR_CHECK_WORKERS")
         .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|n: &usize| *n > 0)
-        .unwrap_or(1);
-    for chunk in 0..chunks {
-        for c in &ir_cases_where(mutants, |i| i % step == 0 && (i / step) % chunks == chunk) {
-            let Some(input) = input(c) else {
-                rust_only += 1;
-                continue;
-            };
-            let rust = vesper::ir_check::validate(c.world, &c.program);
-            diags += rust.len();
-            cases += 1;
-            let r = diagnostics_text(&rust);
-            let mut differs = false;
-            if let Some(d) = first_difference(&r, &text.text(&input)) {
-                differs = true;
-                if bad < 5 {
-                    eprintln!("ir check text: {} differs at {d}", c.name);
-                }
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, MAX_WORKERS);
+    let mutants = std::env::var("CHECK_HARNESS_MUTANTS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(mutants)
+        .min(IR_MUTANTS);
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let rx = rx.clone();
+                let worker = &worker;
+                std::thread::Builder::new()
+                    .stack_size(LOAD_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        worker(&|| rx.lock().unwrap().recv().ok(), mutants)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        // A panic in the last worker must disconnect the sender.
+        drop(rx);
+        for_each_corpus_case_where(|i| i % step == 0, |_, c| tx.send(c).unwrap());
+        drop(tx);
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn variants(c: &Case, mutants: usize) -> impl Iterator<Item = IrCase<'_>> {
+    let program = vesper::ir::lower_world(&c.world);
+    let mut original = Some(program);
+    (1..=mutants + 1).map(move |m| {
+        if m > mutants {
+            IrCase {
+                name: c.name.clone(),
+                world: &c.world,
+                program: original.take().unwrap(),
             }
-            if let Some(words) = words {
-                let decoded = check_words::decode_diagnostics(&words.words(&input));
-                if decoded != rust {
+        } else {
+            IrCase {
+                name: format!("{}#m{m}", c.name),
+                world: &c.world,
+                program: ir_mutant(original.as_ref().unwrap(), m),
+            }
+        }
+    })
+}
+
+/// Compare every selected world and its mutants against Rust.
+fn differential_cases(optimized: bool, step: usize) -> (usize, usize, usize) {
+    let start = std::time::Instant::now();
+    let results = stream_ir(step, IR_MUTANTS, |next, mutants| {
+        let text = package().entry("check_ir_text", optimized);
+        let words = optimized.then(|| package().entry("check_ir_words", true));
+        let (mut bad, mut diags, mut cases, mut rust_only) = (0, 0, 0, 0);
+        while let Some(world) = next() {
+            for c in variants(&world, mutants) {
+                let Some(input) = input(&c) else {
+                    if c.name == world.name {
+                        eprintln!("unencoded: {}", c.name);
+                    }
+                    rust_only += 1;
+                    continue;
+                };
+                let rust = vesper::ir_check::validate(c.world, &c.program);
+                diags += rust.len();
+                cases += 1;
+                let r = diagnostics_text(&rust);
+                let mut differs = false;
+                if let Some(d) = first_difference(&r, &text.text(&input)) {
                     differs = true;
                     if bad < 5 {
-                        eprintln!(
-                            "ir check words: {}:\n  rust:   {r}\n  vesper: {}",
-                            c.name,
-                            diagnostics_text(&decoded)
-                        );
+                        eprintln!("ir check text: {} differs at {d}", c.name);
                     }
                 }
+                if let Some(words) = &words {
+                    let decoded = check_words::decode_diagnostics(&words.words(&input));
+                    if decoded != rust {
+                        differs = true;
+                        if bad < 5 {
+                            let difference = first_difference(&r, &diagnostics_text(&decoded));
+                            eprintln!("ir check words: {}: {difference:?}", c.name);
+                        }
+                    }
+                }
+                bad += differs as usize;
             }
-            bad += differs as usize;
         }
-    }
+        (bad, diags, cases, rust_only)
+    });
+    let (bad, diags, cases, rust_only) = results
+        .into_iter()
+        .fold((0, 0, 0, 0), |(a, b, c, d), (e, f, g, h)| {
+            (a + e, b + f, c + g, d + h)
+        });
     eprintln!(
         "ir check: {bad} of {cases} cases differ ({diags} Rust diagnostics, \
          {rust_only} left to Rust, {:.1} s)",
         start.elapsed().as_secs_f64()
     );
+    if step == 1 {
+        assert_eq!(rust_only, 0, "full IR comparison requires every program");
+    }
     // The share of cases left to Rust must stay under 1 in `floor`. Under
     // Bazel's sampling (CHECK_HARNESS_STRIDE, #1381) the unoptimized slice
     // compares only a dozen cases, so one more world left to Rust moves the
-    // share by 8 points: allow a fifth there. The sampled mutants run
-    // compares about 90 cases, and a sample that holds both worlds that
-    // use `i128`/`u128` (`packages/vesper-check-tensor-types` and
-    // `crates/vesper-kinetic/vesper`, 6 cases each, which
-    // `program_encodable` refuses) leaves 13% to Rust: allow one in
-    // `FLOOR_SAMPLED`. Any new Loom package shifts that sample (#6701).
+    // share by 8 points. The wire format can now carry named wide
+    // scalars but still refuses unrepresentable literals.
     let floor = if cases < SMALL_SLICE_CASES {
         FLOOR_SMALL_SLICE
     } else if cases < SAMPLED_CASES {
@@ -159,9 +262,7 @@ fn step(default: usize) -> usize {
 /// mutants of it (every fifth world by default).
 #[test]
 fn ir_check_matches_rust_with_mutants() {
-    let text = package().entry("check_ir_text", true);
-    let words = package().entry("check_ir_words", true);
-    let (bad, diags, _) = differential_cases(&text, Some(&words), IR_MUTANTS, step(5));
+    let (bad, diags, _) = differential_cases(true, step(5));
     assert!(
         diags > 1000,
         "the mutants produced only {diags} diagnostics"
@@ -172,9 +273,52 @@ fn ir_check_matches_rust_with_mutants() {
 /// The optimizer off agrees with it on (every 29th world by default).
 #[test]
 fn ir_check_unoptimized_matches_rust() {
-    let text = package().entry("check_ir_text", false);
-    let (bad, _, _) = differential_cases(&text, None, IR_MUTANTS, step(29));
+    let (bad, _, _) = differential_cases(false, step(29));
     assert_eq!(bad, 0);
+}
+
+#[test]
+fn loop_backedge_and_consumed_branch_match_rust() {
+    let parsed = vesper::parser::parse(
+        "linear struct Ticket { id: u64 }
+         fn see(in t: Ticket) -> u64 { t.id }
+         fn run(sink t: Ticket, n: u64) -> u64 {
+             let mut sum: u64 = 0;
+             for i in 0..n {
+                 if i == 0 { sum = wrapping_add(sum, see(in t)); }
+                 else { sum = wrapping_add(sum, i); }
+             }
+             let Ticket { id } = t;
+             wrapping_add(sum, id)
+         }
+         fn main() -> u64 { run(sink Ticket { id: 1 }, 2) }",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    let clean = vesper::ir::lower_world(world);
+    let words = package().entry("check_ir_words", true);
+    let compare = |program: &vesper::ir::Program| {
+        let expected = vesper::ir_check::validate(world, program);
+        let input = check_words::ir_input(world, program).expect("loop IR encodes");
+        assert_eq!(
+            check_words::decode_diagnostics(&words.words(&input)),
+            expected
+        );
+        expected
+    };
+    assert!(compare(&clean).is_empty());
+    // Only one arm moves the ticket. Reaching an already moved header
+    // must still report inconsistent ownership without requeuing forever.
+    const SINK_SHARED_READS: usize = 1;
+    let errors = compare(&ir_mutant(&clean, SINK_SHARED_READS));
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("inconsistent ownership at a CFG join")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -264,60 +408,76 @@ fn state_token_phis_match_rust() {
 /// Origin labels past Rust's indexing limits (`Origins::try_build`): every
 /// parameter renamed to a name over 1,024 bytes, so Rust keeps no origins
 /// for the function and reports its diagnostics without related labels or
-/// help. Over the first two mutants of every tenth world.
+/// help. Over the first two mutants of every tenth world by default.
 #[test]
 fn ir_check_origin_limits_match_rust() {
     use vesper::ir::Op;
-    let words = package().entry("check_ir_words", true);
-    let long = |n: &str| format!("{n}_{}", "x".repeat(1100));
-    let (mut bad, mut diags, mut unlabeled) = (0, 0, 0);
-    for c in &ir_cases_where(2, |i| i % 10 == 0) {
-        let mut program = c.program.clone();
-        for f in program.functions.values_mut() {
-            let names: std::collections::BTreeSet<String> =
-                f.params.iter().map(|p| p.name.clone()).collect();
-            for p in &mut f.params {
-                p.name = long(&p.name);
-            }
-            for b in &mut f.blocks {
-                for i in &mut b.instructions {
-                    match &mut i.op {
-                        Op::Read { root, .. } if names.contains(root.as_str()) => {
-                            *root = long(root)
-                        }
-                        Op::Write { place, .. } => {
-                            let (root, rest) = place
-                                .split_once('.')
-                                .map_or((place.as_str(), ""), |(a, b)| (a, b));
-                            if names.contains(root) {
-                                let renamed = long(root);
-                                *place = if rest.is_empty() {
-                                    renamed
-                                } else {
-                                    format!("{renamed}.{rest}")
-                                };
+    const ORIGIN_MUTANTS: usize = 2;
+    const DEFAULT_ORIGIN_STEP: usize = 10;
+    let step = step(DEFAULT_ORIGIN_STEP);
+    let results = stream_ir(step, ORIGIN_MUTANTS, |next, mutants| {
+        let words = package().entry("check_ir_words", true);
+        let long = |n: &str| format!("{n}_{}", "x".repeat(1100));
+        let (mut bad, mut diags, mut unlabeled, mut compared) = (0, 0, 0, 0);
+
+        while let Some(world) = next() {
+            for c in variants(&world, mutants) {
+                let mut program = c.program;
+                for f in program.functions.values_mut() {
+                    let names: std::collections::BTreeSet<String> =
+                        f.params.iter().map(|p| p.name.clone()).collect();
+                    for p in &mut f.params {
+                        p.name = long(&p.name);
+                    }
+                    for b in &mut f.blocks {
+                        for i in &mut b.instructions {
+                            match &mut i.op {
+                                Op::Read { root, .. } if names.contains(root.as_str()) => {
+                                    *root = long(root)
+                                }
+                                Op::Write { place, .. } => {
+                                    let (root, rest) = place
+                                        .split_once('.')
+                                        .map_or((place.as_str(), ""), |(a, b)| (a, b));
+                                    if names.contains(root) {
+                                        let renamed = long(root);
+                                        *place = if rest.is_empty() {
+                                            renamed
+                                        } else {
+                                            format!("{renamed}.{rest}")
+                                        };
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        _ => {}
+                    }
+                }
+                let Some(input) = check_words::ir_input(c.world, &program) else {
+                    assert_ne!(step, 1, "unencoded origin case: {}", c.name);
+                    continue;
+                };
+                compared += 1;
+                let rust = vesper::ir_check::validate(c.world, &program);
+                diags += rust.len();
+                unlabeled += rust.iter().filter(|d| d.related.is_empty()).count();
+                if check_words::decode_diagnostics(&words.words(&input)) != rust {
+                    bad += 1;
+                    if bad <= 3 {
+                        eprintln!("origin limits: {} differs", c.name);
                     }
                 }
             }
         }
-        let Some(input) = check_words::ir_input(c.world, &program) else {
-            continue;
-        };
-        let rust = vesper::ir_check::validate(c.world, &program);
-        diags += rust.len();
-        unlabeled += rust.iter().filter(|d| d.related.is_empty()).count();
-        if check_words::decode_diagnostics(&words.words(&input)) != rust {
-            bad += 1;
-            if bad <= 3 {
-                eprintln!("origin limits: {} differs", c.name);
-            }
-        }
-    }
+        (bad, diags, unlabeled, compared)
+    });
+    let (bad, diags, unlabeled, compared) = results
+        .into_iter()
+        .fold((0, 0, 0, 0), |(a, b, c, d), (e, f, g, h)| {
+            (a + e, b + f, c + g, d + h)
+        });
     eprintln!(
-        "origin limits: {bad} cases differ ({diags} diagnostics, {unlabeled} without labels)"
+        "origin limits: {bad} of {compared} cases differ ({diags} diagnostics, {unlabeled} without labels)"
     );
     assert!(unlabeled > 0, "no diagnostic lost its labels");
     assert_eq!(bad, 0);

@@ -74,7 +74,7 @@ fn step(default: usize) -> usize {
 // ------------------------------------------------------------------ scopes
 
 #[test]
-fn hybrid_ir_transport_defers_per_leaf_loans_to_rust() {
+fn hybrid_ir_transport_checks_per_leaf_loans() {
     let source = "copy struct Budget { work: u64, cap: u64 }
 fn step(p.{inout work, cap}: Budget) -> u64 { p.work = p.work +% 1; p.cap }
 fn main() -> u64 { let mut p = Budget { work: 0, cap: 42 }; step(inout p) }";
@@ -85,12 +85,54 @@ fn main() -> u64 { let mut p = Budget { work: 0, cap: 42 }; step(inout p) }";
     let world = &checked.world;
     let program = vesper::ir::lower_world(world);
     assert!(vesper::ir_check::rust_validate(world, &program).is_empty());
-    assert!(check_words::ir_input(world, &program).is_none());
+    let words = ir_package().entry("check_ir_words", true);
+    let parts = ir_package().entry("check_ir_parts", true);
     let mut log = WorldLog::new(world);
-    assert!(
-        log.ir_part(world, &mut Cursor::default(), &program)
-            .is_none()
-    );
+    let mut cursor = Cursor::default();
+    let mut inputs = Vec::new();
+    let mut expected = Vec::new();
+    let mut compare = |p: &vesper::ir::Program| {
+        let rust = vesper::ir_check::rust_validate(world, p);
+        let input = check_words::ir_input(world, p).unwrap();
+        assert_eq!(check_words::decode_diagnostics(&words.words(&input)), rust);
+        inputs.push(log.ir_part(world, &mut cursor, p).unwrap());
+        expected.push(rust.clone());
+        rust
+    };
+    assert!(compare(&program).is_empty());
+    for m in 1..=IR_MUTANTS {
+        compare(&ir_mutant(&program, m));
+    }
+    for (field, message) in [
+        ("cap", "IR mutates a shared parameter"),
+        ("other", "exceeds the declared projections"),
+    ] {
+        let mut changed = program.clone();
+        let written = changed
+            .functions
+            .get_mut("step")
+            .unwrap()
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.instructions)
+            .find_map(|i| match &mut i.op {
+                vesper::ir::Op::Write { place, .. } => Some(place),
+                _ => None,
+            })
+            .unwrap();
+        *written = format!("p.{field}");
+        assert!(
+            compare(&changed)
+                .iter()
+                .any(|d| d.message.contains(message))
+        );
+    }
+    let answers = parts.words(&pack(&inputs));
+    let decoded: Vec<_> = unpack(&answers)
+        .into_iter()
+        .map(check_words::decode_diagnostics)
+        .collect();
+    assert_eq!(decoded, expected);
 }
 
 #[test]
@@ -216,28 +258,32 @@ fn layout_parts_match_rust() {
     let f = layout_package().entry("check_layout_parts", true);
     let (mut bad, mut checked, mut errors) = (0, 0, 0);
     let shard = corpus_shard::Shard::from_environment();
-    for c in shard.keep(corpus().iter().step_by(step(1))) {
-        let types = world_types(&c.world);
-        let (parts, repeat_bytes) = layout_parts(&c.world, &types);
-        // A repeated type sends its name-free part: 9 words of empty
-        // sections and its index.
-        assert_eq!(repeat_bytes, types.len() * 72, "{}", c.name);
-        let words = f.words(&pack(&parts));
-        let answers = unpack(&words);
-        assert_eq!(answers.len(), parts.len(), "{}", c.name);
-        for (t, words) in types.iter().chain(&types).zip(answers) {
-            let vesper = check_words::decode_layout(words);
-            let rust = vesper::layout::rust_layout_of(&c.world, t);
-            checked += 1;
-            errors += rust.is_err() as usize;
-            if format!("{vesper:?}") != format!("{rust:?}") {
-                bad += 1;
-                if bad <= 3 {
-                    eprintln!("{} {t}:\n  rust:   {rust:?}\n  vesper: {vesper:?}", c.name);
+    let every = step(1);
+    for_each_corpus_case_where(
+        |i| i % every == 0 && shard.contains(i / every),
+        |_, c| {
+            let types = world_types(&c.world);
+            let (parts, repeat_bytes) = layout_parts(&c.world, &types);
+            // A repeated type sends its name-free part: 9 words of empty
+            // sections and its index.
+            assert_eq!(repeat_bytes, types.len() * 72, "{}", c.name);
+            let words = f.words(&pack(&parts));
+            let answers = unpack(&words);
+            assert_eq!(answers.len(), parts.len(), "{}", c.name);
+            for (t, words) in types.iter().chain(&types).zip(answers) {
+                let vesper = check_words::decode_layout(words);
+                let rust = vesper::layout::rust_layout_of(&c.world, t);
+                checked += 1;
+                errors += rust.is_err() as usize;
+                if format!("{vesper:?}") != format!("{rust:?}") {
+                    bad += 1;
+                    if bad <= 3 {
+                        eprintln!("{} {t}:\n  rust:   {rust:?}\n  vesper: {vesper:?}", c.name);
+                    }
                 }
             }
-        }
-    }
+        },
+    );
     eprintln!("layout parts: {bad} of {checked} layouts differ ({errors} errors)");
     assert!(checked > shard.share(1000), "only {checked} layouts");
     assert_eq!(bad, 0);
@@ -251,47 +297,40 @@ fn layout_parts_match_rust() {
 fn ir_check_parts_match_rust() {
     let f = ir_package().entry("check_ir_parts", true);
     let shard = corpus_shard::Shard::from_environment();
-    // Lower only the worlds this shard checks (every `step(5)`-th, then
-    // this shard's share): all of them and their mutants take over 14 GiB.
+    // Retain one world's incremental context through its mutants and original.
     let every = step(5);
-    let cases = ir_cases_where(IR_MUTANTS, |i| i % every == 0 && shard.contains(i / every));
     let (mut bad, mut checked, mut diags) = (0, 0, 0);
-    let mut i = 0;
-    while i < cases.len() {
-        let w = cases[i].world;
-        let mut j = i;
-        while j < cases.len() && std::ptr::eq(cases[j].world, w) {
-            j += 1;
-        }
-        let group = &cases[i..j];
-        i = j;
-        let mut log = WorldLog::new(w);
-        let mut cur = Cursor::default();
-        // Programs the encoder refuses (element-view worlds, as on #1232's
-        // head) fall back to Rust in the hybrid; skip them here.
-        let (group, parts): (Vec<_>, Vec<Vec<u8>>) = group
-            .iter()
-            .filter_map(|c| log.ir_part(w, &mut cur, &c.program).map(|p| (c, p)))
-            .unzip();
-        if group.is_empty() {
-            continue;
-        }
-        let words = f.words(&pack(&parts));
-        let answers = unpack(&words);
-        assert_eq!(answers.len(), group.len());
-        for (c, words) in group.iter().zip(answers) {
-            let vesper = check_words::decode_diagnostics(words);
-            let rust = vesper::ir_check::rust_validate(w, &c.program);
-            checked += 1;
-            diags += rust.len();
-            if vesper != rust {
-                bad += 1;
-                if bad <= 3 {
-                    eprintln!("{}:\n  rust:   {rust:?}\n  vesper: {vesper:?}", c.name);
+    for_each_corpus_case_where(
+        |i| i % every == 0 && shard.contains(i / every),
+        |_, c| {
+            let w = &c.world;
+            let group = ir_cases_of(&[&c], IR_MUTANTS);
+            let mut log = WorldLog::new(w);
+            let mut cur = Cursor::default();
+            let parts: Vec<_> = group
+                .iter()
+                .map(|case| {
+                    log.ir_part(w, &mut cur, &case.program)
+                        .unwrap_or_else(|| panic!("cannot encode {}", case.name))
+                })
+                .collect();
+            let words = f.words(&pack(&parts));
+            let answers = unpack(&words);
+            assert_eq!(answers.len(), group.len());
+            for (c, words) in group.iter().zip(answers) {
+                let vesper = check_words::decode_diagnostics(words);
+                let rust = vesper::ir_check::rust_validate(w, &c.program);
+                checked += 1;
+                diags += rust.len();
+                if vesper != rust {
+                    bad += 1;
+                    if bad <= 3 {
+                        eprintln!("{}:\n  rust:   {rust:?}\n  vesper: {vesper:?}", c.name);
+                    }
                 }
             }
-        }
-    }
+        },
+    );
     eprintln!("ir check parts: {bad} of {checked} programs differ ({diags} Rust diagnostics)");
     assert!(
         diags > shard.share(100),

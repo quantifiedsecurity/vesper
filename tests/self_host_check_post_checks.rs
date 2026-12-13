@@ -978,6 +978,15 @@ const TENSOR_FIXTURES: &str = "tests/fixtures/tensor_types";
 const MIN_TENSOR_MATCHED: usize = 8;
 
 #[test]
+fn tensor_module_keeps_constant_adapters() {
+    let fixture = include_str!("fixtures/tensor_types/generic.ves");
+    let source = format!("{fixture}\nconst COUNT: u64 = 7;\nfn count() -> u64 {{ COUNT }}");
+    let rows = rust(&source).expect("tensor program with a constant");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(all(&source), Ok(hybrid_fields(&rows)));
+}
+
+#[test]
 fn tensor_programs_reach_clean_post_checks() {
     let _quiet = quiet_panics();
     let mut paths: Vec<PathBuf> = std::fs::read_dir(repo().join(TENSOR_FIXTURES))
@@ -2413,6 +2422,23 @@ fn run() -> u64 {
 fn main() -> u64 { run() }
 "#,
 ];
+
+#[test]
+fn let_else_transfers_owned_payload_once() {
+    let good = "fn fetch() -> Result[ChunkSeq[u64], u64] { Result::Ok(ChunkSeq::new[u64]()) }
+        fn main() -> u64 {
+            let Result::Ok(items) = fetch() else { return 0; };
+            items.len()
+        }";
+    let rows = rust(good).expect("owned payload");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(all(good), Ok(hybrid_fields(&rows)));
+
+    let bad = good.replace("items.len()", "let taken = items; items.len()");
+    let rows = rust(&bad).expect("later use of a moved payload");
+    assert!(rows.iter().any(|row| row.code == "E0303"));
+    assert_eq!(all(&bad), Ok(hybrid_fields(&rows)));
+}
 
 #[test]
 fn tuple_returns_exit_the_loop_but_repeated_moves_still_conflict() {

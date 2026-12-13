@@ -11,6 +11,23 @@ use std::{
     rc::Rc,
 };
 
+/// Exact child calls whose joint ownership is checked at each direct application.
+/// The Place IR encoder needs the same witness as the reference validator.
+pub fn checked_pulse_sites(f: &Function) -> Option<(&Span, &Span)> {
+    if f.effects.tail.is_some()
+        && crate::atomics::pulse_pair(f)
+        && let Some(ExprKind::Block {
+            tail: Some(result), ..
+        }) = f.body.as_ref().map(|e| &e.kind)
+        && let ExprKind::Tuple(arms) = &result.kind
+        && let [left, right] = arms.as_slice()
+    {
+        Some((&left.span, &right.span))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SlotState {
     // Shared, because the dataflow copies whole states at every edge and
@@ -875,18 +892,12 @@ impl<'a> Flow<'a> {
                 // check::apply verifies that pair at every direct call.
                 // Match the two exact occurrences, never other temporaries.
                 if let Some(f) = self.world.functions.get(&self.function.name)
-                    && f.effects.tail.is_some()
-                    && crate::atomics::pulse_pair(f)
-                    && let Some(ExprKind::Block {
-                        tail: Some(result), ..
-                    }) = f.body.as_ref().map(|e| &e.kind)
-                    && let ExprKind::Tuple(arms) = &result.kind
-                    && let [left, right] = arms.as_slice()
-                    && *span == right.span
+                    && let Some((left, right)) = checked_pulse_sites(f)
+                    && span == right
                     && self
                         .origins()
                         .value(*id)
-                        .is_some_and(|(site, _)| site == left.span)
+                        .is_some_and(|(site, _)| site == *left)
                 {
                     continue;
                 }
