@@ -114,6 +114,11 @@ const CMP_GE: u64 = 6;
 // The report's leading counts: sites, added, folded, constants.
 const REPORT_SITES: u64 = 0;
 const REPORT_CONSTANTS: u64 = 3;
+// Report prefix after its length: four counters, then the callee table
+// (input name, site count) and the inlined_into map.
+const REPORT_COUNTERS: u64 = 4;
+const REPORT_CALLEE_WORDS: u64 = 2;
+const REPORT_CALLER_WORDS: u64 = 2;
 
 // Words of a pattern before its kind's own words: kind, span start, end.
 const PAT_HEAD: u64 = 3;
@@ -1831,6 +1836,76 @@ fn read_function(
         .try_set(fi, FnRow { name: f.name, ha: ha, hn: hn, b0: b0, bc: nb, ta: f.ta, tn: f.tn });
 }
 
+// Report names index the original encoder's input table, not the fresh
+// table preceding the rewritten functions. Only spellings survive the
+// optimizer's heap resets and the verifier's independent interner.
+fn report_name(in e: Enc, in names: Names, index: u64, inout rows: ChunkSeq[u8]) -> bool {
+    let sym = match e.name_syms.try_get(index) {
+        Option::Some(sym) => sym,
+        Option::None => return false,
+    };
+    let size = names.size(sym);
+    if size == 0 {
+        return false;
+    }
+    push_word(inout rows, size);
+    names.write(sym, inout rows);
+    true
+}
+
+// The inliner's put_report already includes transitive, partial and folded
+// copies. Keep that map alone: a count, then (caller, count, members...).
+// Even an empty map has a count; a missing report cannot mean no copies.
+fn record_copies(
+    in e: Enc,
+    in names: Names,
+    in words: ChunkSeq[u64],
+    inout rows: ChunkSeq[u8]
+) -> bool {
+    let len = u64_at(in words, 0);
+    if len <= REPORT_COUNTERS || len >= words.len() || rows.len() != 0 {
+        return false;
+    }
+    let end = inc(len);
+    let sites = u64_at(in words, inc(REPORT_SITES));
+    let mut pos = inc(REPORT_COUNTERS);
+    let callees = u64_at(in words, pos);
+    pos = inc(pos);
+    if callees > wrapping_sub(end, pos) / REPORT_CALLEE_WORDS {
+        return false;
+    }
+    pos = add(pos, wrapping_mul(callees, REPORT_CALLEE_WORDS));
+    if pos >= end {
+        return false;
+    }
+    let count = u64_at(in words, pos);
+    pos = inc(pos);
+    if (count == 0) != (sites == 0) || count > sites {
+        return false;
+    }
+    push_word(inout rows, count);
+    for i in 0..count {
+        if wrapping_sub(end, pos) < REPORT_CALLER_WORDS
+            || !report_name(in e, in names, u64_at(in words, pos), inout rows)
+        {
+            return false;
+        }
+        let members = u64_at(in words, inc(pos));
+        pos = add(pos, REPORT_CALLER_WORDS);
+        if members == 0 || members > wrapping_sub(end, pos) {
+            return false;
+        }
+        push_word(inout rows, members);
+        for j in 0..members {
+            if !report_name(in e, in names, u64_at(in words, pos), inout rows) {
+                return false;
+            }
+            pos = inc(pos);
+        }
+    }
+    true
+}
+
 // `ir_swap::inline(world, program, Budget::for_program(world, program))`
 // on the tables. False when the inliner's output does not list the
 // program's functions in order.
@@ -1841,9 +1916,25 @@ pub fn inline_program(
     in wd: World,
     in calls: Calls
 ) -> bool {
+    let mut unused = ChunkSeq::new[u8]();
+    inline_program_observed(inout p, inout names, inout t, in wd, in calls, false, inout unused)
+}
+
+pub fn inline_program_observed(
+    inout p: Program,
+    inout names: Names,
+    inout t: Types,
+    in wd: World,
+    in calls: Calls,
+    observe: bool,
+    inout copies: ChunkSeq[u8]
+) -> bool {
     let mut e = enc_new(true);
     let bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
     let words = inline_for_program_words(in bytes.as_slice());
+    if observe && !record_copies(in e, in names, in words, inout copies) {
+        return false;
+    }
     let word_bytes = words_as_bytes(in words);
     inline_apply(inout p, inout names, in e, in word_bytes.as_slice())
 }

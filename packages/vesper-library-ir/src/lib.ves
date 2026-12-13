@@ -43,7 +43,7 @@ use self::tokens::{thread_tokens, thread_tokens_until};
 use self::inline::{
     ApplyAt, ApplyState, ApplyTables, apply_at_kept, apply_some, apply_start, apply_tables,
     apply_tables_kept, inline_input_bytes, templates_into, templates_of, inline_input_words,
-    inline_program, inline_program_from_words
+    inline_program_observed, inline_program_from_words
 };
 use @vesper/ir-inline::{inline_for_program_words};
 use self::drops::{DropStatus, elaborate_drops};
@@ -92,7 +92,8 @@ pub fn library_ir_words(in b: Slice[u8]) -> ChunkSeq[u64] {
     let mut c = read_ctx(inout r, in b);
     let mut p = read_program(inout r, in b, in c);
     let calls = read_calls(inout r, in b, in c);
-    let status = run(inout c, inout p, in calls, stage, optimize);
+    let mut unused = ChunkSeq::new[u8]();
+    let status = run(inout c, inout p, in calls, stage, optimize, false, inout unused);
     if status != Status::Ok {
         return refused(status);
     }
@@ -197,12 +198,15 @@ fn library_walk_staged(in input: Slice[u8]) -> (u64, ChunkSeq[u8], u64) {
     let mut hole_a: ChunkSeq[u8] = ChunkSeq::new[u8]();
     hole_a.reserve(size);
     let work_a = stage2_heap_mark();
+    let mut unused = ChunkSeq::new[u8]();
     let (status, optimized, rest) = library_walk_segment_holed(
         in input,
         true,
         Walk::Optimize,
         OPTIMIZE_STAGE_HOLE_FACTOR,
-        in input[0..0]
+        in input[0..0],
+        false,
+        inout unused
     );
     if status != Status::Ok {
         return (status, ChunkSeq::new[u8](), rest);
@@ -262,6 +266,23 @@ pub fn library_walk_selected(
     segment: u64,
     in selected: Slice[u8]
 ) -> (u64, ChunkSeq[u8], u64) {
+    let mut unused = ChunkSeq::new[u8]();
+    library_walk_selected_observed(in input, optimize, segment, in selected, false, inout unused)
+}
+
+// The executable verifier observes the same walk that supplies the object.
+// A split walk has no in-memory observer spanning its separate invocations.
+pub fn library_walk_selected_observed(
+    in input: Slice[u8],
+    optimize: bool,
+    segment: u64,
+    in selected: Slice[u8],
+    observe: bool,
+    inout copies: ChunkSeq[u8]
+) -> (u64, ChunkSeq[u8], u64) {
+    if observe && (segment != Walk::All || copies.len() != 0) {
+        return (Status::InlineMismatch, ChunkSeq::new[u8](), 0);
+    }
     // Stage 2's self-built heap frees nothing by itself, and each pass
     // leaves its temporaries behind: a big library's pipeline outgrew the
     // 4 GiB memory (#2735). Between passes the state is written into a
@@ -272,7 +293,15 @@ pub fn library_walk_selected(
     } else {
         HOLE_INPUT_FACTOR
     };
-    library_walk_segment_holed(in input, optimize, segment, factor, in selected)
+    library_walk_segment_holed(
+        in input,
+        optimize,
+        segment,
+        factor,
+        in selected,
+        observe,
+        inout copies
+    )
 }
 
 // `Walk::Optimize` of a library's calls input for a phase of its own (a
@@ -285,12 +314,15 @@ pub fn library_walk_optimized(
     optimize: bool,
     in selected: Slice[u8]
 ) -> (u64, ChunkSeq[u8], u64) {
+    let mut unused = ChunkSeq::new[u8]();
     library_walk_segment_holed(
         in input,
         optimize,
         Walk::Optimize,
         OPTIMIZE_STAGE_HOLE_FACTOR,
-        in selected
+        in selected,
+        false,
+        inout unused
     )
 }
 
@@ -315,7 +347,9 @@ fn library_walk_segment_holed(
     optimize: bool,
     segment: u64,
     factor: u64,
-    in selected: Slice[u8]
+    in selected: Slice[u8],
+    observe: bool,
+    inout copies: ChunkSeq[u8]
 ) -> (u64, ChunkSeq[u8], u64) {
     // The hoisting segment of a compiler-sized program has no room for a
     // hole: its state is kept by copies instead (`library_hoist_kept`).
@@ -325,13 +359,13 @@ fn library_walk_segment_holed(
     let size = wrapping_add(wrapping_mul(input.len(), factor), HOLE_SLACK_BYTES);
     let mut reserved: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // The inliner's segment compacts nothing.
-    let hole_end = if stage2_heap_mark() != 0 && segment != Walk::Inline {
+    let mut hole_end = if stage2_heap_mark() != 0 && segment != Walk::Inline {
         reserved.reserve(size);
         stage2_heap_mark()
     } else {
         0
     };
-    let hole_start = if hole_end != 0 {
+    let mut hole_start = if hole_end != 0 {
         wrapping_sub(hole_end, size)
     } else {
         0
@@ -364,7 +398,7 @@ fn library_walk_segment_holed(
             same.extend(in input);
             return (Status::Ok, same, rest);
         }
-        let status = run(inout c, inout p, in calls, Stage::Hoist, optimize);
+        let status = run(inout c, inout p, in calls, Stage::Hoist, optimize, observe, inout copies);
         if status != Status::Ok {
             return (status, ChunkSeq::new[u8](), rest);
         }
@@ -397,12 +431,32 @@ fn library_walk_segment_holed(
         }
     }
     if segment == Walk::All || segment == Walk::Inline {
-        let status = run_inline(inout c, inout p, in calls, Stage::Hoist, optimize);
+        let status = run_inline(
+            inout c,
+            inout p,
+            in calls,
+            Stage::Hoist,
+            optimize,
+            observe,
+            inout copies
+        );
         if status != Status::Ok {
             return (status, ChunkSeq::new[u8](), rest);
         }
         if segment == Walk::Inline {
             return (Status::Ok, calls_input_bytes(in c, in p, in calls), rest);
+        }
+        // The inliner's report must survive every subsequent compaction.
+        // Protect its bytes at the bottom of the hole. If they do not fit,
+        // retain the live allocation and stop resetting the heap, as for
+        // an oversized calls input.
+        if observe && hole_end != NO_HEAP_MARK && copies.len() != 0 {
+            let after = keep_copies(inout copies, hole_start, hole_end);
+            if after == NO_HEAP_MARK {
+                hole_end = NO_HEAP_MARK;
+            } else {
+                hole_start = after;
+            }
         }
         let _ = compact(inout c, inout p, inout calls, hole_start, hole_end, state_words);
     }
@@ -458,6 +512,22 @@ fn library_walk_segment_holed(
         }
     }
     (Status::Ok, calls_input_bytes(in c, in p, in calls), rest)
+}
+
+fn keep_copies(inout copies: ChunkSeq[u8], start: u64, end: u64) -> u64 {
+    if wrapping_add(copies.len(), HOLE_SLACK_BYTES) > wrapping_sub(end, start) {
+        return NO_HEAP_MARK;
+    }
+    let outside = stage2_heap_swap(start);
+    let mut kept = ChunkSeq::with_capacity[u8](copies.len());
+    kept.extend(in copies.as_slice());
+    let after = stage2_heap_mark();
+    let _ = stage2_heap_swap(outside);
+    if after > end {
+        return NO_HEAP_MARK;
+    }
+    copies = kept;
+    after
 }
 
 // Token threading function by function, with the state compacted
@@ -1097,7 +1167,15 @@ fn compact(
 }
 
 // The pipeline through `stage` over the first lowering `p`: the status.
-fn run(inout c: Ctx, inout p: Program, in calls: Calls, stage: u64, optimize: bool) -> u64 {
+fn run(
+    inout c: Ctx,
+    inout p: Program,
+    in calls: Calls,
+    stage: u64,
+    optimize: bool,
+    observe: bool,
+    inout copies: ChunkSeq[u8]
+) -> u64 {
     lower_bit_builtin_calls(inout p, in c.names, c.world.k, in calls);
     refine_wide_tuples(inout p, inout c.types, c.world.k);
     if stage >= Stage::Optimize {
@@ -1106,8 +1184,17 @@ fn run(inout c: Ctx, inout p: Program, in calls: Calls, stage: u64, optimize: bo
             return st;
         }
         if optimize && stage >= Stage::Inline {
-            if !inline_program(inout p, inout c.names, inout c.types, in c.world, in calls) {
-                return Status::InlineMismatch;
+            let status = run_inline(
+                inout c,
+                inout p,
+                in calls,
+                stage,
+                optimize,
+                observe,
+                inout copies
+            );
+            if status != Status::Ok {
+                return status;
             }
             thread_tokens(inout p, in c.names);
         }
@@ -1144,10 +1231,26 @@ fn run_optimize(
 }
 
 // `run`'s inliner; token threading runs again after it.
-fn run_inline(inout c: Ctx, inout p: Program, in calls: Calls, stage: u64, optimize: bool) -> u64 {
+fn run_inline(
+    inout c: Ctx,
+    inout p: Program,
+    in calls: Calls,
+    stage: u64,
+    optimize: bool,
+    observe: bool,
+    inout copies: ChunkSeq[u8]
+) -> u64 {
     if stage >= Stage::Inline
         && optimize
-        && !inline_program(inout p, inout c.names, inout c.types, in c.world, in calls)
+        && !inline_program_observed(
+            inout p,
+            inout c.names,
+            inout c.types,
+            in c.world,
+            in calls,
+            observe,
+            inout copies
+        )
     {
         return Status::InlineMismatch;
     }

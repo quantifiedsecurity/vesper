@@ -17,6 +17,16 @@ _STATUS = "object 0"
 _REFUSED = "object 2"
 _PARKED = "object 7"
 _MALFORMED = "malformed native-lib request"
+_ENTRY_PACKAGE = "tests/fixtures/packages/jit_scalars"
+_ENTRY_NAME = "maximum"
+_INLINE_SOURCE = "tests/fixtures/integration_b/verifiers.ves"
+_INLINE_ENTRY = "clean_main"
+_INLINE_HELPER = "forward"
+_INLINE_TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+_FORBIDDEN = "error[realtime/rt-forbidden-effect]"
+_POLICY_SCHEMA = "vesper.native-verifiers/1"
+_POLICY_ERROR = "verifier policy"
+_REJECTION = 1
 _VERIFIED = "verified "
 _FINDING = "error["
 _CLI_PREFIX = "vesper: "
@@ -168,7 +178,69 @@ def _check_case(ctx, root, scratch, runtime, builder, reference, target, path):
             _missing_section(ctx, directory, runtime, builder, target)
     return ""
 
-def qualify_verifiers(ctx, root, builder, reference):
+def _verified_entry(ctx, root, scratch, target, reference, candidate):
+    # Exercise explicit verification of a non-main entry with no capability
+    # annotations. The normal builder fixtures request checks implicitly.
+    policy = scratch + "/policy.json"
+    invalid = scratch + "/invalid.json"
+    section = {"roots": {_ENTRY_NAME: None}}
+    ctx.std.fs.write(policy, json.encode({"schema": _POLICY_SCHEMA, "realtime": section}))
+    section["unexpected"] = True
+    ctx.std.fs.write(invalid, json.encode({"schema": _POLICY_SCHEMA, "realtime": section}))
+    reports = []
+    for name, binary in [("reference", reference), ("candidate", candidate)]:
+        path = scratch + "/" + name + ".o"
+        bad = scratch + "/" + name + "-invalid.o"
+        args = ["emit", _ENTRY_PACKAGE, "--emit", "object", "--entry", _ENTRY_NAME, "--target", target, "--verify-realtime", "--verify-policy"]
+        code, out, report = _run(ctx, root, binary, args + [policy, "-o", path])
+        if code != 0 or out or not report.startswith(_VERIFIED) or not ctx.std.fs.exists(path) or not ctx.std.fs.metadata(path).size:
+            fail(name + " failed to verify and emit the named entry: " + out + report)
+        symbols = capture(ctx, "nm", ["-g", path], root).splitlines()
+        if not any([line.endswith(" T " + _ENTRY_NAME) or line.endswith(" T _" + _ENTRY_NAME) for line in symbols]):
+            fail(name + " emitted an object without the selected entry")
+        reports.append(report)
+        code, out, err = _run(ctx, root, binary, args + [invalid, "-o", bad])
+        if code != _REJECTION or out or _POLICY_ERROR not in err or ctx.std.fs.exists(bad):
+            fail(name + " failed the invalid-policy control: " + out + err)
+    if reports[0] != reports[1]:
+        fail("named-entry verifier reports differ: " + str(reports))
+    ctx.std.io.stdout.write("Named entry verified and exported. Unknown policy field rejected before emission.\n")
+
+def _inline_effects(ctx, root, scratch, reference, candidate):
+    # #959: forward is copied into clean_main only in the optimized object.
+    # Compare the entire diagnostic, including file, location and call path.
+    denied = scratch + "/rt-alloc.json"
+    allowed = scratch + "/rt-allowed.json"
+    for policy, effect in [(denied, "Alloc"), (allowed, "Realtime")]:
+        section = {"roots": {_INLINE_ENTRY: None}, "effects": {_INLINE_HELPER: [effect]}}
+        ctx.std.fs.write(policy, json.encode({"schema": _POLICY_SCHEMA, "realtime": section}))
+    cases = 0
+    for target in _INLINE_TARGETS:
+        for mode, flags in [("inline", []), ("calls", ["--no-opt"])]:
+            args = ["emit", _INLINE_SOURCE, "--emit", "object", "--entry", _INLINE_ENTRY, "--target", target] + flags
+            verify = args + ["--verify-realtime", "--verify-policy"]
+            path = _INLINE_ENTRY + (" -> " + _INLINE_HELPER if flags else "")
+            reports = []
+            for name, binary in [("reference", reference), ("candidate", candidate)]:
+                prefix = scratch + "/" + target + "-" + mode + "-" + name
+                bad = prefix + "-denied.o"
+                code, out, error = _run(ctx, root, binary, verify + [denied, "-o", bad])
+                if code != _REJECTION or out or ctx.std.fs.exists(bad) or _FORBIDDEN not in error or " via " + path + "\n" not in error:
+                    fail(prefix + " failed to reject the declared effect at its actual use: " + out + error)
+                good = prefix + "-allowed.o"
+                code, out, report = _run(ctx, root, binary, verify + [allowed, "-o", good])
+                if code != 0 or out or not report.startswith(_VERIFIED) or not ctx.std.fs.exists(good) or not ctx.std.fs.metadata(good).size:
+                    fail(prefix + " failed the permitted-effect control: " + out + report)
+                plain = prefix + "-plain.o"
+                check(ctx, binary, args + ["-o", plain], root)
+                check(ctx, "cmp", [plain, good], root)
+                reports.append((error, report))
+            if reports[0] != reports[1]:
+                fail(target + " " + mode + " inline-effect reports differ: " + str(reports))
+            cases += len([denied, allowed])
+    return cases
+
+def qualify_verifiers(ctx, root, builder, reference, candidate):
     runtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which-host"], root).strip()
     target = capture(ctx, "rustc", ["--print", "host-tuple"], root).strip()
     scratch = scratch_dir(ctx, "vesper-sh7-verifiers-")
@@ -182,5 +254,7 @@ def qualify_verifiers(ctx, root, builder, reference):
             ctx.std.io.stdout.write(path + " passed\n")
     if failures:
         ctx.std.process.exit(1, "\n".join(failures))
-    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % len(cases))
+    _verified_entry(ctx, root, scratch, target, root_path(root, reference), candidate)
+    effects = _inline_effects(ctx, root, scratch, root_path(root, reference), candidate)
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % (len(cases) + 1 + effects))
     return 0

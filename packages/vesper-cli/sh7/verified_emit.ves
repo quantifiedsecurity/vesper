@@ -1,0 +1,89 @@
+//! A native emit request names the selected function. The verifier must
+//! inspect the exact program and ISA that supply the requested artifact.
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/driver::{Options, has, slot_entry, slot_input, slot_policy};
+use @vesper/driver-front::{value};
+use @vesper/exe-builder::object::{park_calls};
+use @vesper/export-build::{target_os};
+use @vesper/export-build::verifier_source::{policy_error};
+use @vesper/export-build::calls_input::{
+    CALLS_OK, mark_emit_entry, stage2_verified_entry_calls_input
+};
+use @vesper-std/fs::{IoError, error_text, read_path};
+
+const NO_HEAP_MARK: u64 = 0;
+
+// Only an absent option selects the default policy. Empty or unreadable
+// files must never turn a requested policy into that default.
+fn policy_bytes(in o: Options) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !has(in o, slot_policy()) {
+        return Result::Ok(ChunkSeq::new[u8]());
+    }
+    let path = value(in o, slot_policy());
+    handle Fail[IoError] in {
+        let bytes = read_path(in path.as_slice());
+        let problem = policy_error(in bytes.as_slice());
+        if problem.len() != 0 {
+            Result::Err(sink problem)
+        } else {
+            Result::Ok(sink bytes)
+        }
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in path.as_slice());
+            message.extend(in ": ".as_bytes());
+            let reason = error_text(e);
+            message.extend(in reason.as_slice());
+            Result::Err(sink message)
+        },
+    }
+}
+
+fn park_entry(
+    in o: Options,
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in output: Slice[u8],
+    clif: bool
+) -> Result[u64, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let policy = policy_bytes(in o)?;
+    let os = target_os(in triple);
+    let entry = value(in o, slot_entry());
+    let path = value(in o, slot_input());
+    let mut calls = stage2_verified_entry_calls_input(
+        in root,
+        in os.as_slice(),
+        in triple,
+        in entry.as_slice(),
+        o.optimize,
+        false,
+        in path.as_slice(),
+        o.verifiers,
+        in policy.as_slice()
+    );
+    if calls.declined == CALLS_OK {
+        mark_emit_entry(inout calls);
+    }
+    Result::Ok(park_calls(in calls, in triple, in entry.as_slice(), in output, clif, o.optimize))
+}
+
+// As in the executable builder, the serialized request owns all information
+// needed by the back end before the front end's heap is released.
+pub fn park_emit_request(
+    in o: Options,
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in output: Slice[u8],
+    clif: bool
+) -> Result[u64, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let scratch = stage2_heap_mark();
+    // On failure the diagnostic belongs to this heap. Return it to the
+    // caller before any reset. Only a successful request has been parked.
+    let reason = park_entry(in o, in root, in triple, in output, clif)?;
+    if scratch != NO_HEAP_MARK {
+        stage2_heap_reset(scratch);
+    }
+    Result::Ok(reason)
+}

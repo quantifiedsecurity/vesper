@@ -1,0 +1,426 @@
+// Read NativeVerifierPolicy (src/native_verifiers.rs) directly into the
+// tables consumed by @vesper/backend-checks. The JSON reader retains all
+// object members, including duplicate and escaped field names.
+use @vesper/backend-checks::input::{Cx, Policy, policy_new};
+use @vesper/backend-checks::util::{U32_MAX, find_row, g, insert_row, sorted_slot, st};
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/json-doc::json::{
+    ARRAY, BOOL, Doc, NONE, NULL, OBJECT, STRING, entries, entry_key, entry_value, failed, is_true,
+    item, items, kind, parse, put, put_error, put_str_of, root, str_is, u64_value
+};
+use self::policy_error::{Issue, bad_number, closed, fields_new, issue_new, member, render, wrong};
+
+const SCHEMA: Str = "vesper.native-verifiers/1";
+const ROOTS: Str = "roots";
+const EFFECTS: Str = "effects";
+const PAIRWISE: Str = "pairwise";
+const SEQUENTIAL: Str = "sequential";
+
+const STRING_EXPECTED: Str = "a string";
+const BOOLEAN_EXPECTED: Str = "a boolean";
+const U64_EXPECTED: Str = "u64";
+
+fn symbol(in doc: Doc, node: u64, inout names: Names) -> u64 {
+    let mut text = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, node);
+    widen_u64(names.intern(in text.as_slice()))
+}
+
+// Missing Vec fields default to an empty list. Null is only permitted
+// for Option fields, handled by their callers.
+fn strings(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout dst: ChunkSeq[u64],
+    inout issue: Issue
+) -> bool {
+    if node == NONE {
+        return true;
+    }
+    if kind(in doc, node) != ARRAY {
+        return wrong(inout issue, node, "a sequence");
+    }
+    for i in 0..items(in doc, node) {
+        let value = item(in doc, node, i);
+        if kind(in doc, value) != STRING {
+            return wrong(inout issue, value, in STRING_EXPECTED);
+        }
+        dst.push(symbol(in doc, value, inout names));
+    }
+    true
+}
+
+fn list(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout pool: ChunkSeq[u64],
+    inout row: ChunkSeq[u64],
+    inout issue: Issue
+) -> bool {
+    row.push(pool.len());
+    row.push(items(in doc, node));
+    strings(in doc, node, inout names, inout pool, inout issue)
+}
+
+fn constant_time(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout pool: ChunkSeq[u64],
+    inout row: ChunkSeq[u64],
+    inout issue: Issue
+) -> bool {
+    let mut seen = fields_new();
+    let secret = member(in doc, node, "secret", inout seen);
+    let declassify = member(in doc, node, "declassify", inout seen);
+    let trusted = member(in doc, node, "constant_time_callees", inout seen);
+    closed(in doc, node, in seen, "struct ConstTimeEntry", inout issue)
+        && list(in doc, secret, inout names, inout pool, inout row, inout issue)
+        && list(in doc, declassify, inout names, inout pool, inout row, inout issue)
+        && list(in doc, trusted, inout names, inout pool, inout row, inout issue)
+}
+
+fn realtime_symbol(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout pool: ChunkSeq[u64],
+    inout row: ChunkSeq[u64],
+    inout issue: Issue
+) -> bool {
+    let mut seen = fields_new();
+    let effects = member(in doc, node, in EFFECTS, inout seen);
+    let frame = member(in doc, node, "frame_bytes", inout seen);
+    if !closed(in doc, node, in seen, "struct RealtimeSymbol", inout issue)
+        || !list(in doc, effects, inout names, inout pool, inout row, inout issue)
+    {
+        return false;
+    }
+    if frame == NONE {
+        row.push(0);
+    } else {
+        match u64_value(in doc, frame) {
+            Option::Some(bytes) => row.push(bytes),
+            Option::None => return bad_number(inout issue, frame, in U64_EXPECTED),
+        }
+    }
+    true
+}
+
+enum Table: _ {
+    StackBytes,
+    LoopBounds,
+    RealtimeRoots,
+    Symbols,
+    Effects,
+    ConstTime
+}
+
+// Like serde's BTreeMap, validate every value, store rows in key order
+// and keep the last value if a map key repeats. Structs use closed().
+fn store(in names: Names, inout rows: ChunkSeq[u64], in row: ChunkSeq[u64]) {
+    let width = row.len();
+    let key = g(in row, 0);
+    let old = find_row(in rows, width, key);
+    if old == NONE {
+        let at = sorted_slot(in names, in rows, width, key);
+        insert_row(inout rows, width, at, in row);
+    } else {
+        let base = wrapping_mul(old, width);
+        for i in 0..width {
+            st(inout rows, wrapping_add(base, i), g(in row, i));
+        }
+    }
+}
+
+fn table(
+    in doc: Doc,
+    node: u64,
+    shape: u64,
+    inout names: Names,
+    inout pool: ChunkSeq[u64],
+    inout rows: ChunkSeq[u64],
+    inout issue: Issue
+) -> bool {
+    if node == NONE {
+        return true;
+    }
+    if kind(in doc, node) != OBJECT {
+        return wrong(inout issue, node, "a map");
+    }
+    for i in 0..entries(in doc, node) {
+        let mut row = ChunkSeq::new[u64]();
+        row.push(symbol(in doc, entry_key(in doc, node, i), inout names));
+        let value = entry_value(in doc, node, i);
+        if shape == Table::StackBytes || shape == Table::LoopBounds {
+            let count = u64_value(in doc, value);
+            if shape == Table::StackBytes
+                && (count == Option::None || count.unwrap_or(0) > U32_MAX)
+            {
+                return bad_number(inout issue, value, "u32");
+            }
+            let n = match count {
+                Option::Some(n) => n,
+                Option::None => return bad_number(inout issue, value, in U64_EXPECTED),
+            };
+            row.push(n);
+        } else if shape == Table::RealtimeRoots {
+            let has_budget = kind(in doc, value) != NULL;
+            let budget = u64_value(in doc, value);
+            if has_budget && budget == Option::None {
+                return bad_number(inout issue, value, in U64_EXPECTED);
+            }
+            row.push(if has_budget { 1 } else { 0 });
+            row.push(budget.unwrap_or(0));
+        } else if shape == Table::Symbols {
+            if !realtime_symbol(in doc, value, inout names, inout pool, inout row, inout issue) {
+                return false;
+            }
+        } else if shape == Table::Effects {
+            if !list(in doc, value, inout names, inout pool, inout row, inout issue) {
+                return false;
+            }
+        } else if shape == Table::ConstTime {
+            if !constant_time(in doc, value, inout names, inout pool, inout row, inout issue) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        store(in names, inout rows, in row);
+    }
+    true
+}
+
+fn stack(in doc: Doc, node: u64, inout names: Names, inout p: Policy, inout issue: Issue) -> bool {
+    if node == NONE {
+        return true;
+    }
+    let mut seen = fields_new();
+    let roots = member(in doc, node, in ROOTS, inout seen);
+    let bounds = member(in doc, node, "external_bounds", inout seen);
+    closed(in doc, node, in seen, "struct StackSection", inout issue)
+        && table(
+            in doc,
+            roots,
+            Table::StackBytes,
+            inout names,
+            inout p.list_pool,
+            inout p.stack_roots,
+            inout issue
+        )
+        && table(
+            in doc,
+            bounds,
+            Table::StackBytes,
+            inout names,
+            inout p.list_pool,
+            inout p.stack_ext_bounds,
+            inout issue
+        )
+}
+
+fn realtime(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout p: Policy,
+    inout issue: Issue
+) -> bool {
+    if node == NONE {
+        return true;
+    }
+    let mut seen = fields_new();
+    let roots = member(in doc, node, in ROOTS, inout seen);
+    let allowed = member(in doc, node, "allowed_effects", inout seen);
+    let symbols = member(in doc, node, "symbols", inout seen);
+    let effects = member(in doc, node, in EFFECTS, inout seen);
+    let loops = member(in doc, node, "loop_bounds", inout seen);
+    let reject = member(in doc, node, "reject_unbounded_loops", inout seen);
+    let limit = member(in doc, node, "max_loop_iterations", inout seen);
+    if !closed(in doc, node, in seen, "struct RealtimeSection", inout issue) {
+        return false;
+    }
+    if reject != NONE {
+        if kind(in doc, reject) != BOOL {
+            return wrong(inout issue, reject, in BOOLEAN_EXPECTED);
+        }
+        p.rt_reject_unbounded = is_true(in doc, reject);
+    }
+    if kind(in doc, limit) != NULL {
+        p.rt_max_iters = match u64_value(in doc, limit) {
+            Option::Some(n) => n,
+            Option::None => return bad_number(inout issue, limit, in U64_EXPECTED),
+        };
+        p.rt_has_max_iters = true;
+    }
+    p.rt_has_allowed = kind(in doc, allowed) != NULL;
+    (!p.rt_has_allowed || strings(in doc, allowed, inout names, inout p.rt_allowed, inout issue))
+        && table(
+            in doc,
+            roots,
+            Table::RealtimeRoots,
+            inout names,
+            inout p.list_pool,
+            inout p.rt_roots,
+            inout issue
+        )
+        && table(
+            in doc,
+            symbols,
+            Table::Symbols,
+            inout names,
+            inout p.list_pool,
+            inout p.rt_symbols,
+            inout issue
+        )
+        && table(
+            in doc,
+            effects,
+            Table::Effects,
+            inout names,
+            inout p.list_pool,
+            inout p.rt_effects,
+            inout issue
+        )
+        && table(
+            in doc,
+            loops,
+            Table::LoopBounds,
+            inout names,
+            inout p.list_pool,
+            inout p.rt_loop_bounds,
+            inout issue
+        )
+}
+
+fn det_float(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout p: Policy,
+    inout issue: Issue
+) -> bool {
+    if node == NONE {
+        return true;
+    }
+    let mut seen = fields_new();
+    let functions = member(in doc, node, "functions", inout seen);
+    let fma = member(in doc, node, "allow_fma", inout seen);
+    let calls = member(in doc, node, "allowed_float_calls", inout seen);
+    let order = member(in doc, node, "reduction_order", inout seen);
+    if !closed(in doc, node, in seen, "struct DetFloatSection", inout issue) {
+        return false;
+    }
+    if fma != NONE && kind(in doc, fma) != BOOL {
+        return wrong(inout issue, fma, in BOOLEAN_EXPECTED);
+    }
+    p.df_allow_fma = is_true(in doc, fma);
+    if kind(in doc, order) != NULL {
+        if kind(in doc, order) != STRING {
+            return wrong(inout issue, order, in STRING_EXPECTED);
+        }
+        if !str_is(in doc, order, in PAIRWISE.as_bytes())
+            && !str_is(in doc, order, in SEQUENTIAL.as_bytes())
+        {
+            put(
+                inout issue.detail,
+                "det_float.reduction_order must be pairwise or sequential, not '"
+            );
+            put_str_of(inout issue.detail, in doc, order);
+            put(inout issue.detail, "'");
+            return false;
+        }
+        p.df_reduction_order = symbol(in doc, order, inout names);
+        p.df_has_reduction = true;
+    }
+    p.df_has_functions = kind(in doc, functions) != NULL;
+    (!p.df_has_functions
+        || strings(in doc, functions, inout names, inout p.df_functions, inout issue))
+        && strings(in doc, calls, inout names, inout p.df_allowed_calls, inout issue)
+}
+
+fn decode(in doc: Doc, inout names: Names, inout p: Policy, inout issue: Issue) -> bool {
+    let node = root(in doc);
+    let mut seen = fields_new();
+    let schema = member(in doc, node, "schema", inout seen);
+    let ct = member(in doc, node, "const_time", inout seen);
+    let stack_id = member(in doc, node, "stack", inout seen);
+    let rt = member(in doc, node, "realtime", inout seen);
+    let df = member(in doc, node, "det_float", inout seen);
+    if !closed(in doc, node, in seen, "struct NativeVerifierPolicy", inout issue) {
+        return false;
+    }
+    if schema == NONE {
+        issue.node = node;
+        put(inout issue.detail, "missing field `schema`");
+        return false;
+    }
+    if kind(in doc, schema) != STRING {
+        return wrong(inout issue, schema, in STRING_EXPECTED);
+    }
+    if !str_is(in doc, schema, in SCHEMA.as_bytes()) {
+        put(inout issue.detail, "schema must be \"");
+        put(inout issue.detail, in SCHEMA);
+        put(inout issue.detail, "\", found \"");
+        put_str_of(inout issue.detail, in doc, schema);
+        put(inout issue.detail, "\"");
+        return false;
+    }
+    table(
+        in doc,
+        ct,
+        Table::ConstTime,
+        inout names,
+        inout p.list_pool,
+        inout p.const_time,
+        inout issue
+    )
+        && stack(in doc, stack_id, inout names, inout p, inout issue)
+        && realtime(in doc, rt, inout names, inout p, inout issue)
+        && det_float(in doc, df, inout names, inout p, inout issue)
+}
+
+// Report malformed policy files at the command boundary, before building
+// a native request. Emission checks the transmitted bytes independently.
+pub fn policy_error(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut issue = issue_new();
+    if String::from_utf8(in text) == Option::None {
+        put(inout issue.detail, "stream did not contain valid UTF-8");
+        return issue.detail;
+    }
+    let doc = parse(in text);
+    if failed(in doc) {
+        put_error(inout issue.detail, in doc, in text);
+        return render(in doc, in text, in issue);
+    }
+    let mut names = names_new();
+    let mut p = policy_new();
+    if !decode(in doc, inout names, inout p, inout issue) {
+        return render(in doc, in text, in issue);
+    }
+    ChunkSeq::new[u8]()
+}
+
+pub fn valid_policy(in text: Slice[u8]) -> bool {
+    let error = policy_error(in text);
+    error.len() == 0
+}
+
+// Install only a fully validated policy. Run before deriving capability
+// policies so explicit entries take precedence over the source defaults.
+pub fn apply_policy(inout ctx: Cx, in text: Slice[u8]) -> bool {
+    if String::from_utf8(in text) == Option::None {
+        return false;
+    }
+    let doc = parse(in text);
+    let mut issue = issue_new();
+    let mut p = policy_new();
+    if failed(in doc) || !decode(in doc, inout ctx.names, inout p, inout issue) {
+        return false;
+    }
+    ctx.policy = p;
+    true
+}

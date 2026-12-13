@@ -1,10 +1,188 @@
 test {
-    use @vesper/backend-checks::input::{CAP_CT, CAP_DF, CAP_RT, WORD_BYTES};
-    use @vesper/cranelift-native::func::{w};
+    use @vesper/backend-checks::input::{
+        CAP_CT, CAP_DF, CAP_RT, FDW, FD_FUNCTION, FD_HAS_INST, FD_HAS_LOC, FD_INST, FD_LOC,
+        FD_RULE_AT, FD_RULE_LEN, V_CT, V_RT, WORD_BYTES
+    };
+    use @vesper/backend-checks::util::{g};
+    use @vesper/backend-checks::verify::{run};
+    use @vesper/cranelift-native::builder::{new_builder};
+    use @vesper/cranelift-native::func::{AbiParam, SigData, w};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, Decls};
     use @vesper/cranelift-native::machine_cfg::{TARGET_CANONICALIZE_NANS, TARGET_X86, target_flags};
-    use self::build::{begin, constant_time, det_float, realtime, world_function};
+    use @vesper/cranelift-native::types::{TY_I8};
+    use self::build::{Emitted, begin, constant_time, det_float, emit, realtime, world_function};
     use self::metadata::{source_words};
-    use self::source_wire::{restore, store};
+    use self::policy::{apply_policy};
+    use self::source_wire::{restore, store, store_with_policy};
+
+    // No source capability on this function. The explicit request must
+    // still inspect its real call and honor only the attested symbol.
+    fn audit_call(in callee: Str, accepted: bool) -> bool {
+        let policy = "{\"schema\":\"vesper.native-verifiers/1\",\"realtime\":{\"roots\":{\"entry\":null},\"symbols\":{\"allowed\":{}}}}";
+        let target = target_flags(TARGET_X86);
+        let mut src = begin(target, "port", "", V_RT, true);
+        let root = w(src.names.intern(in "entry".as_bytes()));
+        let params = ChunkSeq::new[u64]();
+        world_function(inout src, root, 0, 0, 0, 0, false, false, in params.as_slice());
+        let bytes = store_with_policy(in src, in policy.as_bytes());
+        let mut ctx = begin(target, "", "", 0, true);
+        let external = w(ctx.names.intern(in callee.as_bytes()));
+        if !restore(inout ctx, in bytes.as_slice()) || ctx.requested != V_RT {
+            return false;
+        }
+        let entry = w(ctx.names.intern(in "entry".as_bytes()));
+        let mut callees = ChunkSeq::new[u64]();
+        callees.push(1);
+        callees.push(external);
+        let meta = Emitted {
+            key: entry,
+            source: entry,
+            symbol: entry,
+            id: 0,
+            optimized: false,
+            inlined: ChunkSeq::new[u64](),
+            callees: callees,
+            bound: ChunkSeq::new[u64](),
+            instance_error: Option::None,
+            sret: 0,
+            sret_message: 0,
+            params: params
+        };
+        let abi = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        b.set_func_name(0, meta.id);
+        let block = b.create_block();
+        b.switch_to_block(block);
+        let imported = b.import_function(
+            1,
+            CC_SYSTEM_V,
+            in abi.as_slice(),
+            in abi.as_slice(),
+            true
+        );
+        let args = ChunkSeq::new[u32]();
+        if b.call(imported, in args.as_slice()) != 0 {
+            return false;
+        }
+        b.return_(in args.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let decls = Decls { present: true, functions: 2, data_local: ChunkSeq::new[u8]() };
+        if !emit(inout ctx, in meta, in f, target, in decls) {
+            return false;
+        }
+        run(inout ctx);
+        if ctx.failed || ctx.report.verifiers != V_RT || ctx.report.functions != 1 {
+            return false;
+        }
+        if accepted {
+            return ctx.report.findings.len() == 0;
+        }
+        let start = g(in ctx.report.findings, FD_RULE_AT);
+        let end = wrapping_add(start, g(in ctx.report.findings, FD_RULE_LEN));
+        let rule = ctx.names.intern(in ctx.report.text[start..end]);
+        ctx.report.findings.len() == FDW
+            && ctx.names.spells(rule, in "rt-unknown-callee".as_bytes())
+    }
+
+    fn test_explicit_verifier_policy_accepts_declared_call() -> bool {
+        audit_call(in "allowed", true)
+    }
+
+    fn test_explicit_verifier_policy_rejects_unknown_call() -> bool {
+        audit_call(in "unlisted", false)
+    }
+
+    // Native builders are created from the signature before the module
+    // binds their declaration. An unnamed body with a nonzero id must
+    // resolve its own instruction and location in the verifier report.
+    fn test_unnamed_body_uses_its_declaration_for_source_locations() -> bool {
+        let target = target_flags(TARGET_X86);
+        let mut ctx = begin(
+            target,
+            "choose.ves",
+            "fn choose(flag: bool) { if flag {} }",
+            V_CT,
+            false
+        );
+        let policy = "{\"schema\":\"vesper.native-verifiers/1\",\"const_time\":{\"choose\":{\"secret\":[\"flag\"]}}}";
+        if !apply_policy(inout ctx, in policy.as_bytes()) {
+            return false;
+        }
+        let name = w(ctx.names.intern(in "choose".as_bytes()));
+        let mut params = ChunkSeq::new[u64]();
+        params.push(w(ctx.names.intern(in "flag".as_bytes())));
+        params.push(0);
+        params.push(0);
+        let meta = Emitted {
+            key: name,
+            source: name,
+            symbol: name,
+            id: 1,
+            optimized: false,
+            inlined: ChunkSeq::new[u64](),
+            callees: ChunkSeq::new[u64](),
+            bound: ChunkSeq::new[u64](),
+            instance_error: Option::None,
+            sret: 0,
+            sret_message: 0,
+            params: params
+        };
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I8, ext: 0 });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 0 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        let entry = b.create_block();
+        let yes = b.create_block();
+        let no = b.create_block();
+        let condition = b.append_block_param(entry, TY_I8);
+        let empty = ChunkSeq::new[u32]();
+        let at = "fn choose(flag: bool) { if ".len();
+        b.switch_to_block(entry);
+        b.set_srcloc(wrapping_u32(at));
+        b.brif(condition, yes, in empty.as_slice(), no, in empty.as_slice());
+        b.switch_to_block(yes);
+        b.return_(in empty.as_slice());
+        b.switch_to_block(no);
+        b.return_(in empty.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let decls = Decls { present: true, functions: 2, data_local: ChunkSeq::new[u8]() };
+        if !emit(inout ctx, in meta, in f, target, in decls) {
+            return false;
+        }
+        run(inout ctx);
+        !ctx.failed
+            && ctx.report.findings.len() == FDW
+            && g(in ctx.report.findings, FD_FUNCTION) == name
+            && g(in ctx.report.findings, FD_HAS_INST) == 1
+            && g(in ctx.report.findings, FD_INST) == w(f.first_inst(entry))
+            && g(in ctx.report.findings, FD_HAS_LOC) == 1
+            && g(in ctx.report.findings, FD_LOC) == at
+    }
+
+    fn test_verifier_policy_section_fails_closed() -> bool {
+        let target = target_flags(TARGET_X86);
+        let src = begin(target, "port", "", V_RT, true);
+        let bytes = store_with_policy(in src, in "{}".as_bytes());
+        let mut invalid = begin(target, "", "", 0, true);
+        let mut truncated = begin(target, "", "", 0, true);
+        let end = wrapping_sub(bytes.len(), 1);
+        let no_request = begin(target, "port", "", 0, true);
+        let unrequested = store_with_policy(in no_request, in "{}".as_bytes());
+        !restore(inout invalid, in bytes.as_slice())
+            && invalid.failed
+            && !restore(inout truncated, in bytes[0..end])
+            && truncated.failed
+            && unrequested.len() == 0
+    }
 
     fn test_verifier_source_metadata_survives_front_end_heap_reset() -> bool {
         let target = target_flags(TARGET_X86 | TARGET_CANONICALIZE_NANS);

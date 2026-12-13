@@ -1,6 +1,7 @@
 // Retain source-level capability policy before the native request drops
 // the typed AST. Names and types in Prog are indices in the live Ctx.
-use @vesper/backend-checks-input::source_wire::{from_typed_at};
+pub use @vesper/backend-checks-input::policy::{policy_error};
+use @vesper/backend-checks-input::source_wire::{from_typed_with_policy};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::util::{add, n32, w};
@@ -8,9 +9,9 @@ use @vesper/check-data::world::{set_by_symbol};
 use @vesper/check-effects::check::{check_world, cmp_names};
 use @vesper/check-effects::kinds::{
     EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_BREAK, EXPR_CALL, EXPR_CLOSURE, EXPR_CONTINUE,
-    EXPR_FIELD, EXPR_FOR, EXPR_IF, EXPR_INDEX, EXPR_LITERAL, EXPR_LOOP, EXPR_MATCH, EXPR_NAME,
-    EXPR_RANGE, EXPR_RETURN, EXPR_STRUCT, EXPR_TRY, EXPR_TUPLE, EXPR_UNARY, PAIR_WORDS, PAT_BIND,
-    PAT_CONSTRUCTOR, PAT_LITERAL, PAT_TUPLE, PAT_WILD, STMT_LET
+    EXPR_FIELD, EXPR_FOR, EXPR_HANDLE, EXPR_IF, EXPR_INDEX, EXPR_LITERAL, EXPR_LOOP, EXPR_MATCH,
+    EXPR_NAME, EXPR_RANGE, EXPR_RETURN, EXPR_STRUCT, EXPR_TRY, EXPR_TUPLE, EXPR_UNARY, PAIR_WORDS,
+    PAT_BIND, PAT_CONSTRUCTOR, PAT_LITERAL, PAT_TUPLE, PAT_WILD, STMT_LET
 };
 use @vesper/check-effects::prog::{CallRow, EffDecl, ExprNode, Fun, NONE32, ParamRow, PatNode, Prog};
 use @vesper/check-effects::walker::{syms_new, walk_new};
@@ -20,8 +21,8 @@ use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
     Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS,
     CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Ex, LET_STATEMENT, X_ASSIGN, X_BINARY, X_BLOCK, X_BREAK,
-    X_CALL, X_CLOSURE, X_CONTINUE, X_FIELD, X_FOR, X_IF, X_INDEX, X_LITERAL, X_LOOP, X_MATCH,
-    X_NAME, X_RANGE, X_RETURN, X_STRUCT, X_TRY, X_TUPLE, X_UNARY, call_arg_mode_pass
+    X_CALL, X_CLOSURE, X_CONTINUE, X_FIELD, X_FOR, X_HANDLE, X_IF, X_INDEX, X_LITERAL, X_LOOP,
+    X_MATCH, X_NAME, X_RANGE, X_RETURN, X_STRUCT, X_TRY, X_TUPLE, X_UNARY, call_arg_mode_pass
 };
 use @vesper/stage2::{Lowered};
 use self::calls_input::{sort_calls};
@@ -79,6 +80,106 @@ fn patterns(in a: Ast, inout p: Prog) -> bool {
         p.pats.push(row);
     }
     true
+}
+
+// The checker visits the initial state, handled expression, return clause
+// and every operation clause. Keep patterns in their own pool ranges so
+// the fixed-width clause rows remain adjacent.
+fn handler(in a: Ast, inout p: Prog, index: u64, inout row: ExprNode) -> bool {
+    let h = match a.hds.try_get(index) {
+        Option::Some(h) => h,
+        Option::None => return false,
+    };
+    let count = add(h.op_count, 1);
+    let mut clauses = ChunkSeq::new[u32]();
+    clauses.push(n32(count));
+    for i in 0..count {
+        let clause = match a.cls.try_get(add(h.return_clause, i)) {
+            Option::Some(clause) => clause,
+            Option::None => return false,
+        };
+        if clause.body >= a.exs.len() {
+            return false;
+        }
+        clauses.push(clause.name);
+        clauses.push(n32(p.pool.len()));
+        clauses.push(n32(clause.pattern_count));
+        clauses.push(n32(clause.body));
+        for j in 0..clause.pattern_count {
+            let pat = a.x(add(clause.pattern_start, j));
+            if pat >= p.pats.len() {
+                return false;
+            }
+            p.pool.push(n32(pat));
+        }
+    }
+    if h.body >= a.exs.len()
+        || (h.has_state && (h.state_pattern >= p.pats.len() || h.state_expr >= a.exs.len()))
+    {
+        return false;
+    }
+    row.kind = EXPR_HANDLE;
+    row.a = h.eff_name;
+    row.b = if h.has_state {
+        n32(h.state_pattern)
+    } else {
+        NONE32
+    };
+    row.c = if h.has_state {
+        n32(h.state_expr)
+    } else {
+        NONE32
+    };
+    row.d = n32(h.body);
+    row.e = n32(p.pool.len());
+    p.pool.extend(in clauses.as_slice());
+    true
+}
+
+// Resumability and the types of operation arguments are semantic input to
+// the handler walk. Native declarations keep signatures, without bodies or
+// source spans. The operation itself has no further declared effects.
+fn effect_declarations(in a: Ast, inout c: Ctx, inout p: Prog) {
+    let empty = c.types.row_type(c.types.empty_row);
+    for i in 0..a.effs.len() {
+        let decl = a.effect_decl(i);
+        let gens = p.gens.len();
+        for j in 0..decl.generic_count {
+            p.gens.push(a.egen(add(decl.generic_start, j)));
+        }
+        let ops = p.ops.len();
+        for j in 0..decl.op_count {
+            let op = a.eop(add(decl.op_start, j));
+            let params = p.params.len();
+            for k in 0..op.param_count {
+                let param = a.param(add(op.param_start, k));
+                p.params.push(ParamRow { name: param.name, pass: param.pass, ty: param.ty });
+            }
+            p.ops.push(Fun {
+                key: op.name,
+                name: op.name,
+                start: 0,
+                end: 0,
+                result: op.result,
+                row: empty,
+                carried: empty,
+                body: NONE32,
+                param_start: n32(params),
+                param_count: n32(op.param_count)
+            });
+        }
+        set_by_symbol(inout p.eff_by_name, decl.name, n32(add(p.effs.len(), 1)));
+        p.effs.push(EffDecl {
+            name: decl.name,
+            linear: decl.linear,
+            start: 0,
+            end: 0,
+            gen_start: n32(gens),
+            gen_count: n32(decl.generic_count),
+            op_start: n32(ops),
+            op_count: n32(decl.op_count)
+        });
+    }
 }
 
 fn project(in a: Ast, inout c: Ctx, inout p: Prog, e: Ex) -> bool {
@@ -160,6 +261,10 @@ fn project(in a: Ast, inout c: Ctx, inout p: Prog, e: Ex) -> bool {
             p.pool.push(widen_u32(param.pass));
             p.pool.push(c.types.arg(ty, j));
         }
+    } else if kind == X_HANDLE {
+        if !handler(in a, inout p, e.a, inout row) {
+            return false;
+        }
     } else if kind == X_FIELD {
         row.kind = EXPR_FIELD;
     } else if kind == X_INDEX {
@@ -187,7 +292,7 @@ fn project(in a: Ast, inout c: Ctx, inout p: Prog, e: Ex) -> bool {
     } else if kind == X_CONTINUE {
         row.kind = EXPR_CONTINUE;
     } else {
-        // Never drop an effect handler or an unknown expression from a proof.
+        // Never drop an unknown expression from a proof.
         return false;
     }
     p.exprs.push(row);
@@ -292,7 +397,13 @@ fn source_snapshot(
     file.len() != 0 && text.len() != 0
 }
 
-pub fn verifier_source(inout lw: Lowered, det_float: bool, in path: Slice[u8]) -> ChunkSeq[u8] {
+pub fn verifier_source(
+    inout lw: Lowered,
+    det_float: bool,
+    in path: Slice[u8],
+    requested: u64,
+    in policy: Slice[u8]
+) -> ChunkSeq[u8] {
     let mut p = Prog {
         exprs: ChunkSeq::new[ExprNode](),
         pats: ChunkSeq::new[PatNode](),
@@ -320,6 +431,7 @@ pub fn verifier_source(inout lw: Lowered, det_float: bool, in path: Slice[u8]) -
     if !functions(in lw.low.ast, inout lw.low.ctx, inout p, top) {
         return ChunkSeq::new[u8]();
     }
+    effect_declarations(in lw.low.ast, inout lw.low.ctx, inout p);
     // The capability walker binary searches world.calls by source span.
     let mut order = ChunkSeq::new[u64]();
     for i in 0..lw.call_rows.len() {
@@ -359,7 +471,15 @@ pub fn verifier_source(inout lw: Lowered, det_float: bool, in path: Slice[u8]) -
     if !source_snapshot(in lw.verifier_graph.as_slice(), in path, inout file, inout text) {
         return ChunkSeq::new[u8]();
     }
-    match from_typed_at(inout lw.low.ctx, in p, true, in file.as_slice(), in text.as_slice()) {
+    match from_typed_with_policy(
+        inout lw.low.ctx,
+        in p,
+        true,
+        in file.as_slice(),
+        in text.as_slice(),
+        requested,
+        in policy
+    ) {
         Option::Some(section) => {
             if section.canonical_nan == det_float {
                 section.bytes

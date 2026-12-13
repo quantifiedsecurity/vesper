@@ -1,0 +1,276 @@
+// Keep policy diagnostics on the same path as validation. Only locate
+// source positions after a failure, so valid files need no spans table.
+use @vesper/backend-checks::util::{NEWLINE, SPACE, contains};
+use @vesper/json-doc::json::{
+    ARRAY, BOOL, Doc, NONE, NULL, NUMBER, OBJECT, STRING, entries, entry_key, entry_value, is_true,
+    kind, put, put_str_of, put_u64, str_is, u64_value
+};
+
+pub struct Issue {
+    node: u64,
+    detail: ChunkSeq[u8],
+    expected: ChunkSeq[u8],
+    unsigned: bool
+}
+
+pub fn issue_new() -> Issue {
+    Issue {
+        node: NONE,
+        detail: ChunkSeq::new[u8](),
+        expected: ChunkSeq::new[u8](),
+        unsigned: false
+    }
+}
+
+pub fn wrong(inout issue: Issue, node: u64, in expected: Str) -> bool {
+    issue.node = node;
+    issue.expected.extend(in expected.as_bytes());
+    false
+}
+
+pub fn bad_number(inout issue: Issue, node: u64, in expected: Str) -> bool {
+    issue.unsigned = true;
+    wrong(inout issue, node, in expected)
+}
+
+// Collect each accepted key and the expected spellings as the decoder
+// asks for fields. This keeps the diagnostic and the schema in sync.
+pub struct Fields {
+    keys: ChunkSeq[u64],
+    duplicate: u64,
+    count: u64,
+    first_len: u64,
+    labels: ChunkSeq[u8]
+}
+
+pub fn fields_new() -> Fields {
+    Fields {
+        keys: ChunkSeq::new[u64](),
+        duplicate: NONE,
+        count: 0,
+        first_len: 0,
+        labels: ChunkSeq::new[u8]()
+    }
+}
+
+pub fn member(in doc: Doc, node: u64, in key: Str, inout fields: Fields) -> u64 {
+    if fields.count != 0 {
+        put(inout fields.labels, ", ");
+    }
+    put(inout fields.labels, "`");
+    put(inout fields.labels, in key);
+    put(inout fields.labels, "`");
+    if fields.count == 0 {
+        fields.first_len = fields.labels.len();
+    }
+    fields.count = wrapping_add(fields.count, 1);
+    let mut id = NONE;
+    for i in 0..entries(in doc, node) {
+        let label = entry_key(in doc, node, i);
+        if str_is(in doc, label, in key.as_bytes()) {
+            if id != NONE && label < fields.duplicate {
+                fields.duplicate = label;
+            }
+            fields.keys.push(label);
+            id = entry_value(in doc, node, i);
+        }
+    }
+    id
+}
+
+const TWO_CHOICES: u64 = 2;
+const LABEL_SEPARATOR_BYTES: u64 = 2;
+
+pub fn closed(
+    in doc: Doc,
+    node: u64,
+    in fields: Fields,
+    in expected: Str,
+    inout issue: Issue
+) -> bool {
+    if kind(in doc, node) != OBJECT {
+        return wrong(inout issue, node, in expected);
+    }
+    if fields.duplicate == NONE && entries(in doc, node) == fields.keys.len() {
+        return true;
+    }
+    for i in 0..entries(in doc, node) {
+        let key = entry_key(in doc, node, i);
+        if key == fields.duplicate {
+            issue.node = key;
+            put(inout issue.detail, "duplicate field `");
+            put_str_of(inout issue.detail, in doc, key);
+            put(inout issue.detail, "`");
+            return false;
+        }
+        if !contains(in fields.keys, key) {
+            issue.node = key;
+            put(inout issue.detail, "unknown field `");
+            put_str_of(inout issue.detail, in doc, key);
+            put(inout issue.detail, "`, expected ");
+            let labels = fields.labels.as_slice();
+            if fields.count == TWO_CHOICES {
+                issue.detail.extend(in labels[0..fields.first_len]);
+                put(inout issue.detail, " or ");
+                let second = wrapping_add(fields.first_len, LABEL_SEPARATOR_BYTES);
+                issue.detail.extend(in labels[second..labels.len()]);
+            } else {
+                put(inout issue.detail, "one of ");
+                issue.detail.extend(in labels);
+            }
+            return false;
+        }
+    }
+    false
+}
+
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const OPEN_BRACE: u8 = 123;
+const CLOSE_BRACE: u8 = 125;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const HYPHEN: u8 = 45;
+const DOT: u8 = 46;
+const UPPER_E: u8 = 69;
+const LOWER_E: u8 = 101;
+
+// json-doc numbers scalar nodes (including keys) at the end of their
+// token and containers at the closing delimiter. Walk those same ends in
+// the already parsed text. Escape pairs never terminate a string.
+fn span(in text: Slice[u8], wanted: u64) -> (u64, u64) {
+    let mut nested = ChunkSeq::new[u64]();
+    let mut pos: u64 = 0;
+    let mut id: u64 = 0;
+    loop {
+        if pos >= text.len() {
+            return (text.len(), text.len());
+        }
+        let mut start = pos;
+        let c = text.try_get(pos).unwrap_or(0);
+        pos = wrapping_add(pos, 1);
+        if c <= SPACE || c == COLON || c == COMMA {
+            continue;
+        }
+        if c == OPEN_BRACKET || c == OPEN_BRACE {
+            nested.push(start);
+            continue;
+        }
+        if c == CLOSE_BRACKET || c == CLOSE_BRACE {
+            start = nested.pop().unwrap_or(start);
+        } else if c == QUOTE {
+            loop {
+                if pos >= text.len() {
+                    break;
+                }
+                let ch = text.try_get(pos).unwrap_or(0);
+                pos = wrapping_add(pos, 1);
+                if ch == QUOTE {
+                    break;
+                }
+                if ch == BACKSLASH && pos < text.len() {
+                    pos = wrapping_add(pos, 1);
+                }
+            }
+        } else {
+            loop {
+                let ch = text.try_get(pos).unwrap_or(0);
+                if ch <= SPACE || ch == COMMA || ch == CLOSE_BRACKET || ch == CLOSE_BRACE {
+                    break;
+                }
+                pos = wrapping_add(pos, 1);
+            }
+        }
+        if id == wanted {
+            return (start, pos);
+        }
+        id = wrapping_add(id, 1);
+    }
+}
+
+fn integer(in doc: Doc, node: u64, in token: Slice[u8]) -> bool {
+    if u64_value(in doc, node) != Option::None {
+        return true;
+    }
+    if token.try_get(0) != Option::Some(HYPHEN) {
+        return false;
+    }
+    for c in token {
+        if c == DOT || c == UPPER_E || c == LOWER_E {
+            return false;
+        }
+    }
+    true
+}
+
+fn describe(in doc: Doc, in issue: Issue, in token: Slice[u8], inout dst: ChunkSeq[u8]) {
+    let ty = kind(in doc, issue.node);
+    let whole = ty == NUMBER && integer(in doc, issue.node, in token);
+    if whole && issue.unsigned {
+        put(inout dst, "invalid value: ");
+    } else {
+        put(inout dst, "invalid type: ");
+    }
+    if ty == OBJECT {
+        put(inout dst, "map");
+    } else if ty == ARRAY {
+        put(inout dst, "sequence");
+    } else if ty == NULL {
+        put(inout dst, "null");
+    } else if ty == BOOL {
+        if is_true(in doc, issue.node) {
+            put(inout dst, "boolean `true`");
+        } else {
+            put(inout dst, "boolean `false`");
+        }
+    } else if ty == STRING {
+        put(inout dst, "string \"");
+        put_str_of(inout dst, in doc, issue.node);
+        put(inout dst, "\"");
+    } else if ty == NUMBER {
+        if whole {
+            put(inout dst, "integer `");
+        } else {
+            put(inout dst, "floating point `");
+        }
+        dst.extend(in token);
+        put(inout dst, "`");
+    }
+    put(inout dst, ", expected ");
+    dst.extend(in issue.expected.as_slice());
+}
+
+pub fn render(in doc: Doc, in text: Slice[u8], in issue: Issue) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    put(inout dst, "verifier policy: ");
+    if issue.node == NONE {
+        dst.extend(in issue.detail.as_slice());
+        return dst;
+    }
+    let (start, end) = span(in text, issue.node);
+    let mut pos = end;
+    if issue.expected.len() != 0 {
+        describe(in doc, in issue, in text[start..end], inout dst);
+        let ty = kind(in doc, issue.node);
+        if ty == OBJECT || ty == ARRAY {
+            pos = start;
+        }
+    } else {
+        dst.extend(in issue.detail.as_slice());
+    }
+    let mut line: u64 = 1;
+    let mut base: u64 = 0;
+    for i in 0..pos {
+        if text.try_get(i) == Option::Some(NEWLINE) {
+            line = wrapping_add(line, 1);
+            base = wrapping_add(i, 1);
+        }
+    }
+    put(inout dst, " at line ");
+    put_u64(inout dst, line);
+    put(inout dst, " column ");
+    put_u64(inout dst, wrapping_sub(pos, base));
+    dst
+}

@@ -1,9 +1,11 @@
 // Source verifier facts cross the Stage 2 front-end heap reset as a
 // separate section. Include spellings, not symbol indices into either
 // compiler phase's table. Lengths count bytes for a spelling and words
-// or rows for lists. Every word is little-endian.
+// or rows for lists. Every word is little-endian. An explicit verification
+// request carries the exact policy bytes, never a path to reopen later.
 use @vesper/backend-checks::input::{
-    CAP_BITS, Cx, MODE_CAPABILITIES, MODE_EMITTED, WORD_BYTES, new_context
+    CAP_BITS, Cx, MODE_CAPABILITIES, MODE_EMITTED, V_CT, V_DF, V_RT, V_STACK, WORD_BYTES,
+    new_context
 };
 use @vesper/backend-checks::util::{put};
 use @vesper/check-data::input::{Ctx};
@@ -13,9 +15,13 @@ use @vesper/check-effects::prog::{Prog};
 use self::build::{constant_time, det_float, realtime, world_function};
 use self::capabilities::{capture};
 use self::metadata::{source_words};
+use self::policy::{apply_policy};
 
-const FORMAT_VERSION: u64 = 2;
-const HEADER_WORDS: u64 = 2;
+const FORMAT_VERSION: u64 = 3;
+const HEADER_WORDS: u64 = 4;
+const REQUESTED_AT: u64 = 2 * WORD_BYTES;
+const POLICY_SIZE_AT: u64 = 3 * WORD_BYTES;
+const VERIFIERS: u64 = V_CT | V_STACK | V_RT | V_DF;
 
 pub struct SourceSection {
     canonical_nan: bool,
@@ -37,6 +43,26 @@ pub fn from_typed_at(
     in file: Slice[u8],
     in source: Slice[u8]
 ) -> Option[SourceSection] {
+    from_typed_with_policy(
+        inout src,
+        in prog,
+        capabilities,
+        in file,
+        in source,
+        0,
+        in "".as_bytes()
+    )
+}
+
+pub fn from_typed_with_policy(
+    inout src: Ctx,
+    in prog: Prog,
+    capabilities: bool,
+    in file: Slice[u8],
+    in source: Slice[u8],
+    requested: u64,
+    in policy: Slice[u8]
+) -> Option[SourceSection] {
     let mut names = names_new();
     let path = w(names.intern(in file));
     let text = w(names.intern(in source));
@@ -45,16 +71,26 @@ pub fn from_typed_at(
     } else {
         MODE_EMITTED
     };
-    let mut ctx = new_context(sink names, mode, 0, path, text, false);
+    let mut ctx = new_context(sink names, mode, requested, path, text, false);
     if !capture(inout ctx, inout src, in prog) {
         return Option::None;
     }
-    Option::Some(SourceSection { canonical_nan: ctx.canonical_nan, bytes: store(in ctx) })
+    Option::Some(SourceSection {
+        canonical_nan: ctx.canonical_nan,
+        bytes: store_with_policy(in ctx, in policy)
+    })
 }
 
 pub fn store(in ctx: Cx) -> ChunkSeq[u8] {
+    store_with_policy(in ctx, in "".as_bytes())
+}
+
+pub fn store_with_policy(in ctx: Cx, in policy: Slice[u8]) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::new[u8]();
-    if ctx.failed {
+    if ctx.failed
+        || (ctx.requested & ~VERIFIERS) != 0
+        || (policy.len() != 0 && ctx.requested == 0)
+    {
         return bytes;
     }
     let mut rows = source_words(in ctx);
@@ -63,10 +99,13 @@ pub fn store(in ctx: Cx) -> ChunkSeq[u8] {
     bytes.resize(wrapping_mul(add(HEADER_WORDS, rows.len()), WORD_BYTES), 0);
     let _ = bytes.try_write_u64_le(0, FORMAT_VERSION);
     let _ = bytes.try_write_u64_le(WORD_BYTES, ctx.mode);
+    let _ = bytes.try_write_u64_le(REQUESTED_AT, ctx.requested);
+    let _ = bytes.try_write_u64_le(POLICY_SIZE_AT, policy.len());
     for i in 0..rows.len() {
         let at = wrapping_mul(add(HEADER_WORDS, i), WORD_BYTES);
         let _ = bytes.try_write_u64_le(at, rows.try_get(i).unwrap_or(0));
     }
+    bytes.extend(in policy);
     bytes
 }
 
@@ -139,18 +178,33 @@ impl Cursor {
     }
 }
 
-fn decode(inout ctx: Cx, in bytes: Slice[u8]) -> bool {
+fn decode(inout ctx: Cx, in section: Slice[u8]) -> bool {
     if ctx.failed
         || ctx.world_fns.len() != 0
         || ctx.fn_count != 0
-        || bytes.len() % WORD_BYTES != 0
+        || section.len() < wrapping_mul(HEADER_WORDS, WORD_BYTES)
     {
         return false;
     }
     let mut cursor = Cursor { pos: 0, ok: true };
-    if cursor.word(in bytes) != FORMAT_VERSION || cursor.word(in bytes) != ctx.mode {
+    if cursor.word(in section) != FORMAT_VERSION || cursor.word(in section) != ctx.mode {
         return false;
     }
+    let requested = cursor.word(in section);
+    let policy_size = cursor.word(in section);
+    if (requested & ~VERIFIERS) != 0
+        || (ctx.requested != 0 && ctx.requested != requested)
+        || (policy_size != 0 && requested == 0)
+        || policy_size > wrapping_sub(section.len(), cursor.pos)
+    {
+        return false;
+    }
+    let end = wrapping_sub(section.len(), policy_size);
+    if end % WORD_BYTES != 0 {
+        return false;
+    }
+    ctx.requested = requested;
+    let bytes = section[0..end];
     let functions = cursor.count(in bytes);
     if cursor.flag(in bytes) != ctx.canonical_nan {
         return false;
@@ -227,7 +281,9 @@ fn decode(inout ctx: Cx, in bytes: Slice[u8]) -> bool {
     }
     ctx.file = cursor.symbol(in bytes, inout ctx.names);
     ctx.source = cursor.symbol(in bytes, inout ctx.names);
-    cursor.ok && cursor.pos == bytes.len()
+    cursor.ok
+        && cursor.pos == bytes.len()
+        && (policy_size == 0 || apply_policy(inout ctx, in section[end..section.len()]))
 }
 
 // Discard the context on failure. A truncated source section must

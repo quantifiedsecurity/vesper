@@ -1,0 +1,197 @@
+test {
+    use @vesper/backend-checks::input::{
+        CT_DECLASSIFY, CT_ROW_WORDS, CT_SECRET, CT_TRUSTED, Cx, KV_ROW_WORDS, KV_VALUE,
+        MODE_EMITTED, ROW_KEY, RT_EFFECT_LIST, RT_ROOT_BUDGET, RT_ROOT_HAS_BUDGET, RT_ROOT_WORDS,
+        RT_SYMBOL_EFFECTS, RT_SYMBOL_FRAME, new_context
+    };
+    use @vesper/backend-checks::util::{U32_MAX, g, spells};
+    use @vesper/check-data::names::{names_new};
+    use self::policy::{apply_policy, policy_error, valid_policy};
+
+    fn context() -> Cx {
+        let names = names_new();
+        new_context(sink names, MODE_EMITTED, 0, 0, 0, false)
+    }
+
+    fn decodes(inout ctx: Cx, in fields: Str) -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "{\"schema\":\"vesper.native-verifiers/1\",".as_bytes());
+        text.extend(in fields.as_bytes());
+        text.extend(in "}".as_bytes());
+        apply_policy(inout ctx, in text.as_slice())
+    }
+
+    fn points_to(in ctx: Cx, in rows: ChunkSeq[u64], field: u64, in expected: Str) -> bool {
+        let offset = g(in rows, field);
+        g(in rows, wrapping_add(field, 1)) == 1
+            && spells(in ctx.names, g(in ctx.policy.list_pool, offset), in expected)
+    }
+
+    fn test_realtime_policy_typed_tables() -> bool {
+        let mut ctx = context();
+        let data = "\"realtime\":{\"roots\":{\"z\":0,\"a\":null},\"symbols\":{\"ffi\":{\"effects\":[\"Read\"],\"frame_bytes\":40}},\"effects\":{\"a\":[\"Realtime\"]},\"loop_bounds\":{\"z\":34},\"reject_unbounded_loops\":false,\"max_loop_iterations\":35,\"allowed_effects\":[]}";
+        decodes(inout ctx, in data)
+            && ctx.policy.rt_roots.len() == wrapping_mul(2, RT_ROOT_WORDS)
+            && spells(in ctx.names, g(in ctx.policy.rt_roots, ROW_KEY), "a")
+            && g(in ctx.policy.rt_roots, RT_ROOT_HAS_BUDGET) == 0
+            && g(in ctx.policy.rt_roots, wrapping_add(RT_ROOT_WORDS, RT_ROOT_HAS_BUDGET)) == 1
+            && g(in ctx.policy.rt_roots, wrapping_add(RT_ROOT_WORDS, RT_ROOT_BUDGET)) == 0
+            && ctx.policy.rt_has_allowed
+            && ctx.policy.rt_allowed.len() == 0
+            && !ctx.policy.rt_reject_unbounded
+            && ctx.policy.rt_has_max_iters
+            && ctx.policy.rt_max_iters == 35
+            && g(in ctx.policy.rt_loop_bounds, KV_VALUE) == 34
+            && g(in ctx.policy.rt_symbols, RT_SYMBOL_FRAME) == 40
+            && points_to(in ctx, in ctx.policy.rt_symbols, RT_SYMBOL_EFFECTS, "Read")
+            && points_to(in ctx, in ctx.policy.rt_effects, RT_EFFECT_LIST, "Realtime")
+    }
+
+    fn test_policy_optional_fields_and_defaults() -> bool {
+        let mut ctx = context();
+        let data = "\"realtime\":{\"roots\":{\"f\":18446744073709551615},\"symbols\":{\"ffi\":{}},\"allowed_effects\":null,\"max_loop_iterations\":null},\"det_float\":{\"functions\":null,\"reduction_order\":null}";
+        decodes(inout ctx, in data)
+            && ctx.policy.rt_reject_unbounded
+            && !ctx.policy.rt_has_allowed
+            && !ctx.policy.rt_has_max_iters
+            && !ctx.policy.df_has_functions
+            && !ctx.policy.df_has_reduction
+            && g(in ctx.policy.rt_symbols, RT_SYMBOL_FRAME) == 0
+            && g(in ctx.policy.rt_roots, RT_ROOT_HAS_BUDGET) == 1
+            && g(in ctx.policy.rt_roots, RT_ROOT_BUDGET) == 18446744073709551615
+            && apply_policy(inout ctx, in "{\"schema\":\"vesper.native-verifiers/1\"}".as_bytes())
+            && ctx.policy.rt_reject_unbounded
+            && ctx.policy.rt_roots.len() == 0
+    }
+
+    fn test_stack_const_time_and_det_float_policy() -> bool {
+        let mut ctx = context();
+        let data = "\"stack\":{\"roots\":{\"f\":10,\"\\u0066\":4294967295},\"external_bounds\":{\"libcall:memcpy\":12}},\"const_time\":{\"f\":{\"secret\":[\"s\"],\"declassify\":[\"out\"],\"constant_time_callees\":[\"ct\"]}},\"det_float\":{\"functions\":[],\"allow_fma\":true,\"allowed_float_calls\":[\"cos\"],\"reduction_order\":\"sequential\"}";
+        decodes(inout ctx, in data)
+            && ctx.policy.stack_roots.len() == KV_ROW_WORDS
+            && g(in ctx.policy.stack_roots, KV_VALUE) == U32_MAX
+            && g(in ctx.policy.stack_ext_bounds, KV_VALUE) == 12
+            && ctx.policy.const_time.len() == CT_ROW_WORDS
+            && points_to(in ctx, in ctx.policy.const_time, CT_SECRET, "s")
+            && points_to(in ctx, in ctx.policy.const_time, CT_DECLASSIFY, "out")
+            && points_to(in ctx, in ctx.policy.const_time, CT_TRUSTED, "ct")
+            && ctx.policy.df_has_functions
+            && ctx.policy.df_functions.len() == 0
+            && ctx.policy.df_allow_fma
+            && ctx.policy.df_has_reduction
+            && spells(in ctx.names, ctx.policy.df_reduction_order, "sequential")
+            && spells(in ctx.names, g(in ctx.policy.df_allowed_calls, 0), "cos")
+    }
+
+    fn test_policy_rejects_malformed_and_unknown_fields() -> bool {
+        let mut ctx = context();
+        let mut invalid_utf8 = ChunkSeq::new[u8]();
+        invalid_utf8.extend(
+            in "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":{\"".as_bytes()
+        );
+        invalid_utf8.push(255);
+        invalid_utf8.extend(in "\":2}}}".as_bytes());
+        !apply_policy(inout ctx, in invalid_utf8.as_slice())
+            && !apply_policy(inout ctx, in "{}".as_bytes())
+            && !apply_policy(inout ctx, in "{\"schema\":\"other\"}".as_bytes())
+            && !decodes(inout ctx, "\"schema\":\"vesper.native-verifiers/1\"")
+            && !decodes(inout ctx, "\"realtime\":{} garbage")
+            && !decodes(inout ctx, "\"realtime\":{},\"stack\":{},\"unknown\":0")
+            && !decodes(inout ctx, "\"realtime\":{\"roots\":{},\"\\u0072oots\":{}}")
+            && !decodes(inout ctx, "\"realtime\":{\"symbols\":{\"ffi\":{\"effect\":[]}}}")
+            && !decodes(inout ctx, "\"const_time\":{\"f\":{\"secrets\":[]}}")
+            && !decodes(inout ctx, "\"stack\":{\"bound\":12}")
+            && !decodes(inout ctx, "\"det_float\":{\"allow_fma\":false,\"allow_fma\":true}")
+    }
+
+    fn test_policy_validation_at_command_boundary() -> bool {
+        valid_policy(
+            in "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":{\"entry\":32}}}"
+                .as_bytes()
+        )
+            && !valid_policy(in "".as_bytes())
+            && !valid_policy(
+                in "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":{\"entry\":32},\"other\":{}}}"
+                    .as_bytes()
+            )
+    }
+
+    fn diagnosed(in text: Str, in expected: Str) -> bool {
+        let message = policy_error(in text.as_bytes());
+        let bytes = expected.as_bytes();
+        if message.len() != bytes.len() {
+            return false;
+        }
+        for i in 0..bytes.len() {
+            if message.try_get(i) != bytes.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_schema_and_syntax_diagnostics() -> bool {
+        diagnosed(
+            "{\"schema\":\"other/1\"}",
+            "verifier policy: schema must be \"vesper.native-verifiers/1\", found \"other/1\""
+        )
+            && diagnosed("{}", "verifier policy: missing field `schema` at line 1 column 2")
+            && diagnosed(
+                "{\"schema\":45}",
+                "verifier policy: invalid type: integer `45`, expected a string at line 1 column 12"
+            )
+            && diagnosed("", "verifier policy: EOF while parsing a value at line 1 column 0")
+    }
+
+    fn test_unknown_and_duplicate_policy_fields() -> bool {
+        diagnosed(
+            "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"not\":{}}}",
+            "verifier policy: unknown field `not`, expected `roots` or `external_bounds` at line 1 column 52"
+        )
+            && diagnosed(
+                "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":{},\"roots\":{}}}",
+                "verifier policy: duplicate field `roots` at line 1 column 65"
+            )
+            && diagnosed(
+                "{\"schema\":\"vesper.native-verifiers/1\",\"realtime\":{\"roots\":{},\"alien\":1}}",
+                "verifier policy: unknown field `alien`, expected one of `roots`, `allowed_effects`, `symbols`, `effects`, `loop_bounds`, `reject_unbounded_loops`, `max_loop_iterations` at line 1 column 68"
+            )
+    }
+
+    fn test_wrong_policy_value_shapes() -> bool {
+        diagnosed(
+            "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":{\"f\":4294967296}}}",
+            "verifier policy: invalid value: integer `4294967296`, expected u32 at line 1 column 70"
+        )
+            && diagnosed(
+                "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":[]}}",
+                "verifier policy: invalid type: sequence, expected a map at line 1 column 55"
+            )
+            && diagnosed(
+                "{\"schema\":\"vesper.native-verifiers/1\",\"det_float\":{\"functions\":\"all\"}}",
+                "verifier policy: invalid type: string \"all\", expected a sequence at line 1 column 68"
+            )
+            && diagnosed(
+                "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":{\"ct_main\":1.5}}}",
+                "verifier policy: invalid type: floating point `1.5`, expected u32 at line 1 column 69"
+            )
+    }
+
+    fn test_policy_rejects_type_and_range_errors_without_replacing_policy() -> bool {
+        let mut ctx = context();
+        decodes(inout ctx, "\"stack\":{\"roots\":{\"root\":17}}")
+            && !decodes(inout ctx, "\"stack\":null")
+            && !decodes(inout ctx, "\"stack\":{\"roots\":{\"f\":4294967296}}")
+            && !decodes(inout ctx, "\"stack\":{\"external_bounds\":{\"f\":null}}")
+            && !decodes(inout ctx, "\"realtime\":{\"roots\":{\"f\":1.0}}")
+            && !decodes(inout ctx, "\"realtime\":{\"roots\":{\"f\":18446744073709551616}}")
+            && !decodes(inout ctx, "\"realtime\":{\"symbols\":{\"ffi\":{\"frame_bytes\":-1}}}")
+            && !decodes(inout ctx, "\"realtime\":{\"reject_unbounded_loops\":0}")
+            && !decodes(inout ctx, "\"realtime\":{\"effects\":{\"f\":null}}")
+            && !decodes(inout ctx, "\"realtime\":{\"loop_bounds\":{\"f\":1e2}}")
+            && !decodes(inout ctx, "\"const_time\":{\"f\":{\"secret\":[1]}}")
+            && !decodes(inout ctx, "\"det_float\":{\"functions\":\"all\"}")
+            && !decodes(inout ctx, "\"det_float\":{\"reduction_order\":\"parallel\"}")
+            && g(in ctx.policy.stack_roots, KV_VALUE) == 17
+    }
+}
