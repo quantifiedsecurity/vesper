@@ -17,18 +17,22 @@ Documentation modules ([manuscript §§19.2–19.3](../../docs/manuscript/README
 
 `examples/package` is a Loom package for running `vesper lint` and
 `vesper test --doc` with a package directory argument.
-The facade's `src/doc_commands.rs` invokes the actual parser/checker, reads the
-checked World, resolves result annotations using `world.function_results`, and
-passes complete types, modes, effects, selectors and documentation to this leaf.
-The leaf does not depend on the `vesper` facade or assert that arbitrary caller
-DTOs came from a checker.
+The shipped `vesper doc` runs the checked engine in
+[`@vesper/doc-engine`](../../packages/vesper-doc-engine) and the renderers in
+[`@vesper/doc`](../../packages/vesper-doc). The Rust library supplies APIs
+for other Rust callers and an independent renderer reference. Its data
+types alone cannot establish that a caller has checked the source.
+
+See the [Stage 2 guide](../../docs/parallel-results/codex-docs-alias-links.md)
+for package baselines, cross-file links, offline search and proof bundles.
 
 Run from the repository root:
 
 ```sh
-cargo run --locked -p vesper-hybrid --features gated-default -- doc crates/vesper-doc/examples/api.ves --json
-cargo run --locked -p vesper-hybrid --features gated-default -- doc crates/vesper-doc/examples/api.ves -o /tmp/api.html
-cargo run --locked -p vesper-hybrid --features gated-default -- doc crates/vesper-doc/examples/api.ves --json --query crates/vesper-doc/examples/query.json
+bazel build //:vesper_shipped
+bazel-bin/shipped/vesper doc crates/vesper-doc/examples/api.ves --json
+bazel-bin/shipped/vesper doc crates/vesper-doc/examples/api.ves -o /tmp/api.html
+bazel-bin/shipped/vesper doc crates/vesper-doc/examples/api.ves --json --query crates/vesper-doc/examples/query.json
 ```
 
 HTML is the default output. `--json` selects complete typed JSON metadata.

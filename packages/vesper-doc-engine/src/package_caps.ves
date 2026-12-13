@@ -1,0 +1,130 @@
+// Fold the per-file capability reports. Only badges held by every closed
+// row survive. An open row precludes any package-wide guarantee.
+use @vesper/loom-calculus::loader::LoadedManifest;
+use @vesper/proof-audit::strs::{Strs, count, get, push, contains, strs_new, set_of};
+use @vesper/cli-commands::doc_json::{parse, field, elements, value, text, MISSING};
+use self::emit::{put, put_json_string, JSON_COMMA};
+use self::sets::{set_add, set_has, put_set_strings};
+use @vesper/doc::codex::MAX_OUTPUT_BYTES;
+
+const RANGE_WORDS: u64 = 2;
+
+pub struct Summary {
+    manifest: bool,
+    ceiling: ChunkSeq[u8],
+    union: ChunkSeq[u8],
+    outside: Strs,
+    open_rows: Strs,
+    common: Strs,
+    any: bool
+}
+
+pub fn empty() -> Summary {
+    Summary {
+        manifest: false,
+        ceiling: ChunkSeq::new[u8](),
+        union: ChunkSeq::new[u8](),
+        outside: strs_new(),
+        open_rows: strs_new(),
+        common: strs_new(),
+        any: false
+    }
+}
+
+pub fn load(inout s: Summary, in m: LoadedManifest) {
+    s.manifest = true;
+    for i in 0..(m.ceiling.len() / RANGE_WORDS) {
+        let index = wrapping_mul(i, RANGE_WORDS);
+        let from = m.ceiling.try_get(index).unwrap_or(0);
+        let to = m.ceiling.try_get(wrapping_add(index, 1)).unwrap_or(0);
+        set_add(inout s.ceiling, in m.pool[from..to]);
+    }
+}
+
+pub fn record(inout s: Summary, in file: Slice[u8], in b: Slice[u8]) -> Option[bool] {
+    let d = parse(in b, MAX_OUTPUT_BYTES)?;
+    let items = elements(in d, field(in d, in b, 0, in "items"))?;
+    for i in 0..items.len() {
+        let item = items.try_get(i)?;
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in file);
+        put(inout name, in "::");
+        let path = value(in d, in b, item, in "item");
+        name.extend(in path.as_slice());
+        if field(in d, in b, item, in "undetermined") != MISSING {
+            push(inout s.open_rows, in name.as_slice());
+            continue;
+        }
+        let badges = elements(in d, field(in d, in b, item, in "badges"))?;
+        let mut held = strs_new();
+        for j in 0..badges.len() {
+            let cap = value(in d, in b, badges.try_get(j)?, in "capability");
+            if !s.any || contains(in s.common, in cap.as_slice()) {
+                push(inout held, in cap.as_slice());
+            }
+        }
+        s.common = held;
+        s.any = true;
+        let effects = elements(in d, field(in d, in b, item, in "effects"))?;
+        for j in 0..effects.len() {
+            let effect = text(in d, in b, effects.try_get(j)?);
+            set_add(inout s.union, in effect.as_slice());
+            if s.manifest && !set_has(in s.ceiling.as_slice(), in effect.as_slice()) {
+                let mut pair = ChunkSeq::new[u8]();
+                put(inout pair, in "[");
+                put_json_string(inout pair, in name.as_slice());
+                pair.push(JSON_COMMA);
+                put_json_string(inout pair, in effect.as_slice());
+                put(inout pair, in "]");
+                push(inout s.outside, in pair.as_slice());
+            }
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn ceiling(inout o: ChunkSeq[u8], in s: Summary) {
+    if !s.manifest {
+        put(inout o, in "null");
+        return;
+    }
+    put(inout o, in "[");
+    put_set_strings(inout o, in s.ceiling.as_slice());
+    put(inout o, in "]");
+}
+
+pub fn summary(inout o: ChunkSeq[u8], in s: Summary) {
+    put(inout o, in "{\"ceiling\":");
+    ceiling(inout o, in s);
+    put(inout o, in ",\"effects\":[");
+    put_set_strings(inout o, in s.union.as_slice());
+    put(inout o, in "],\"badges\":[");
+    if count(in s.open_rows) == 0 {
+        for i in 0..count(in s.common) {
+            if i != 0 {
+                o.push(JSON_COMMA);
+            }
+            let badge = get(in s.common, i);
+            put_json_string(inout o, in badge.as_slice());
+        }
+    }
+    put(inout o, in "],\"outside_ceiling\":[");
+    let outside = set_of(in s.outside);
+    for i in 0..count(in outside) {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let pair = get(in outside, i);
+        o.extend(in pair.as_slice());
+    }
+    put(inout o, in "],\"undetermined\":[");
+    let unknown = set_of(in s.open_rows);
+    for i in 0..count(in unknown) {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let item = get(in unknown, i);
+        put_json_string(inout o, in item.as_slice());
+    }
+    put(inout o, in "]}");
+}

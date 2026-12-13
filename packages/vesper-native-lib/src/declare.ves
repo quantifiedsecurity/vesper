@@ -17,11 +17,12 @@ use @vesper/place-ir::{read_program_sized};
 use @vesper/codegen-calls::data::{read_calls};
 use @vesper/codegen-scalar::body::{source_location};
 use @vesper/codegen-calls::instances::{
-    Conc, Syms, concrete, discover_roots, is_root, program_facts, syms_new
+    Conc, Syms, capability_only, concrete, discover_roots, fail_only, is_root, ivars_new,
+    program_facts, syms_new
 };
 use @vesper/codegen-calls::abi::{
-    Errs, Sig, V_F32, V_F64, V_I128, V_I64, check_entry, default_abi, internal, push_symbol_key,
-    signature, layout_facts, LayoutFacts
+    Errs, Sig, V_F32, V_F64, V_I128, V_I64, check_entry_with_effects, default_abi, internal,
+    push_symbol_key, signature, layout_facts, LayoutFacts
 };
 use @vesper/native-walk::frame::{frame_plan};
 use @vesper/check-data::types::{TyKind, TyPass, Types};
@@ -340,7 +341,7 @@ pub fn declare_library(
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut result = JitValue::Object;
-    declare_task(inout m, in input, in exports, false, inout d, inout result)
+    declare_task(inout m, in input, in exports, TaskKind::Library, inout d, inout result)
 }
 
 // Declares the instances of the first executable entry task of `input`
@@ -355,7 +356,7 @@ pub fn declare_executable(
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut result = JitValue::Object;
-    declare_task(inout m, in input, in exports, true, inout d, inout result)
+    declare_task(inout m, in input, in exports, TaskKind::Executable, inout d, inout result)
 }
 
 pub enum JitValue: _ {
@@ -374,14 +375,32 @@ pub fn declare_jit(
     inout result: u8
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     result = JitValue::Requested;
-    declare_task(inout m, in input, in exports, true, inout d, inout result)
+    declare_task(inout m, in input, in exports, TaskKind::Executable, inout d, inout result)
+}
+
+enum TaskKind: _ {
+    Library = 0,
+    Executable = 1,
+    Capability = 2,
+}
+
+// The verifier only observes compiled code. Never allow unhandled
+// capabilities through normal executable or JIT entry checks.
+pub fn declare_capability(
+    inout m: Module,
+    in input: Slice[u8],
+    in exports: Exports,
+    inout d: Declared
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let mut result = JitValue::Object;
+    declare_task(inout m, in input, in exports, TaskKind::Capability, inout d, inout result)
 }
 
 fn declare_task(
     inout m: Module,
     in input: Slice[u8],
     in exports: Exports,
-    executable: bool,
+    kind: u8,
     inout d: Declared,
     inout jit: u8
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
@@ -393,6 +412,7 @@ fn declare_task(
     let k = syms_new(inout c.names);
     let facts = program_facts(in c.names, in calls, in p);
     let mut ls = layouts_new();
+    let executable = kind != TaskKind::Library;
     let mut first = calls.tasks.len();
     for ti in 0..calls.tasks.len() {
         let t = calls.task(ti);
@@ -455,12 +475,21 @@ fn declare_task(
             return err;
         }
         let mut entry_errs = Errs { text: ChunkSeq::new[u8]() };
-        if !check_entry(
+        let mut allowed = false;
+        if kind == TaskKind::Capability {
+            let vars = ivars_new();
+            let func = concrete(inout c.types, inout c.names, in calls, task.entry, in vars);
+            allowed = c.types.row(func.row).tail == 0
+                && (capability_only(in c.types, in c.names, k, func.row)
+                    || fail_only(inout c.types, in c.names, in c.world, k, in func));
+        }
+        if !check_entry_with_effects(
             inout c.types,
             in c.names,
             in c.world,
             in calls,
             task.entry,
+            allowed,
             inout entry_errs
         ) {
             err.extend(in entry_errs.text.as_slice());

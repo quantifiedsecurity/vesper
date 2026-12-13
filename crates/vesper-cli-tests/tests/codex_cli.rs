@@ -236,8 +236,6 @@ fn codex_sections(html: &str) -> &str {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn rendered_doc_snapshot_has_badges_wire_rulers_and_typestate_graph() {
     let package = Scratch::new(&[
         ("src/ledger.ves", LEDGER),

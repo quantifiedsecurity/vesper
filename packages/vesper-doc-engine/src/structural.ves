@@ -1,0 +1,308 @@
+// The --query JSON schema has no wildcards. Decode it directly onto the
+// same type tape as --search, preserving selector and effect identity.
+use @vesper/ast::{Ast, none};
+use @vesper/check-collect::{Collected, name_text};
+use @vesper/cli-commands::doc_json::{parse, field, fields, elements, text, value, MISSING};
+use @vesper/cli-commands::doc_store::bounded;
+use @vesper/serde::{Doc, Kind};
+use @vesper/serde::index::tok;
+use @vesper/proof-audit::strs::{count, push, same_str};
+use @vesper-std/bytes::ascii::{
+    DOT, LOWER_A, LOWER_Z, UPPER_A, UPPER_Z, DIGIT_ZERO, DIGIT_NINE, UNDERSCORE
+};
+use self::query::{
+    Parameter, Query, MAX_ARGUMENTS, MAX_PATHS, UNIT, TUPLE, begin, finish, render, fail_query
+};
+use self::report::{mode_text, pass_text, MODE_LINEAR, PASS_SINK, unsupported_contract};
+use self::search::EXACT_SCORE;
+use self::walk::fn_node;
+use self::sets::set_add;
+use self::emit::{JSON_COMMA, put, put_number, put_json_string};
+use self::matcher::candidate;
+
+const MAX_BYTES: u64 = 32768;
+const MAX_NAME: u64 = 128;
+const MAX_SEGMENTS: u64 = 32;
+const MAX_TYPE_DEPTH: u64 = 48;
+const MAX_EFFECTS: u64 = 64;
+const MAX_EFFECT_ARGS: u64 = 64;
+const QUERY_FIELDS: u64 = 4;
+const PARAM_FIELDS: u64 = 4;
+const TYPE_FIELDS: u64 = 1;
+const NAMED_PARTS: u64 = 2;
+const NAMED: Str = "Named";
+const TUPLE_TAG: Str = "Tuple";
+const ALL: Str = "All";
+const PATHS: Str = "Paths";
+const PATH_FIELDS: u64 = 2;
+const ROW_FIELDS: u64 = 2;
+const INSTANCE_FIELDS: u64 = 3;
+
+fn valid(in s: Slice[u8]) -> bool {
+    if s.len() == 0 || s.len() > MAX_NAME {
+        return false;
+    }
+    for i in 0..s.len() {
+        let c = s.try_get(i).unwrap_or(0);
+        if !(c >= LOWER_A && c <= LOWER_Z)
+            && !(c >= UPPER_A && c <= UPPER_Z)
+            && !(i > 0 && c >= DIGIT_ZERO && c <= DIGIT_NINE)
+            && c != UNDERSCORE
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn mode(in s: Slice[u8]) -> Option[u8] {
+    for i in 0..wrapping_add(widen_u64(MODE_LINEAR), 1) {
+        if same_str(in s, in mode_text(wrapping_u8(i))) {
+            return Option::Some(wrapping_u8(i));
+        }
+    }
+    Option::None
+}
+
+fn pass(in s: Slice[u8]) -> Option[u8] {
+    for i in 0..wrapping_add(widen_u64(PASS_SINK), 1) {
+        if same_str(in s, in pass_text(wrapping_u8(i))) {
+            return Option::Some(wrapping_u8(i));
+        }
+    }
+    Option::None
+}
+
+fn ty(inout q: Query, in d: Doc, in b: Slice[u8], i: u64, depth: u64) -> Option[u64] {
+    if depth > MAX_TYPE_DEPTH || fields(in d, i) != TYPE_FIELDS {
+        return Option::None;
+    }
+    let named = field(in d, in b, i, in NAMED);
+    let mut name = ChunkSeq::new[u8]();
+    let mut children = field(in d, in b, i, in TUPLE_TAG);
+    if named != MISSING {
+        let pair = elements(in d, named)?;
+        if pair.len() != NAMED_PARTS {
+            return Option::None;
+        }
+        name = text(in d, in b, pair.try_get(0)?);
+        if !valid(in name.as_slice()) || same_str(in name.as_slice(), in self::query::ANY) {
+            return Option::None;
+        }
+        children = pair.try_get(1)?;
+    }
+    let args = elements(in d, children)?;
+    let unit = args.len() == 0 && same_str(in name.as_slice(), in UNIT);
+    let id = if unit || named == MISSING {
+        begin(inout q, in TUPLE.as_bytes())
+    } else {
+        begin(inout q, in name.as_slice())
+    };
+    for j in 0..args.len() {
+        let child = args.try_get(j)?;
+        let _ = ty(inout q, in d, in b, child, wrapping_add(depth, 1))?;
+    }
+    finish(inout q, id);
+    Option::Some(id)
+}
+
+fn paths(inout q: Query, in d: Doc, in b: Slice[u8], i: u64) -> Option[bool] {
+    let tag = value(in d, in b, i, in "kind");
+    if same_str(in tag.as_slice(), in ALL) && fields(in d, i) == 1 {
+        return Option::Some(true);
+    }
+    if !same_str(in tag.as_slice(), in PATHS) || fields(in d, i) != PATH_FIELDS {
+        return Option::None;
+    }
+    let ids = elements(in d, field(in d, in b, i, in "paths"))?;
+    if ids.len() == 0 || ids.len() > MAX_PATHS {
+        return Option::None;
+    }
+    for j in 0..ids.len() {
+        let parts = elements(in d, ids.try_get(j)?)?;
+        if parts.len() == 0 || parts.len() > MAX_SEGMENTS {
+            return Option::None;
+        }
+        let mut path = ChunkSeq::new[u8]();
+        for k in 0..parts.len() {
+            let name = text(in d, in b, parts.try_get(k)?);
+            if !valid(in name.as_slice()) {
+                return Option::None;
+            }
+            if k != 0 {
+                path.push(DOT);
+            }
+            path.extend(in name.as_slice());
+        }
+        push(inout q.paths, in path.as_slice());
+    }
+    Option::Some(true)
+}
+
+fn decode(inout q: Query, in b: Slice[u8]) -> Option[bool] {
+    let d = parse(in b, MAX_BYTES)?;
+    if fields(in d, 0) != QUERY_FIELDS {
+        return Option::None;
+    }
+    let params = elements(in d, field(in d, in b, 0, in "parameters"))?;
+    if params.len() > MAX_ARGUMENTS {
+        return Option::None;
+    }
+    for j in 0..params.len() {
+        let i = params.try_get(j)?;
+        if fields(in d, i) != PARAM_FIELDS {
+            return Option::None;
+        }
+        let pass_text = value(in d, in b, i, in "pass");
+        let mode_text = value(in d, in b, i, in "mode");
+        let passing = pass(in pass_text.as_slice())?;
+        let m = mode(in mode_text.as_slice())?;
+        let id = ty(inout q, in d, in b, field(in d, in b, i, in "ty"), 0)?;
+        let from = count(in q.paths);
+        let _ = paths(inout q, in d, in b, field(in d, in b, i, in "selector"))?;
+        q.params
+            .push(Parameter { pass: passing, mode: m, ty: id, from: from, to: count(in q.paths) });
+    }
+    let result = ty(inout q, in d, in b, field(in d, in b, 0, in "result"), 0)?;
+    q.result = result;
+    let result_mode = value(in d, in b, 0, in "result_max_mode");
+    q.mode = mode(in result_mode.as_slice())?;
+    let row = field(in d, in b, 0, in "effect_ceiling");
+    let tail = field(in d, in b, row, in "tail");
+    if fields(in d, row)
+        != (
+            if tail == MISSING {
+                wrapping_sub(ROW_FIELDS, 1)
+            } else {
+                ROW_FIELDS
+            }
+        )
+    {
+        return Option::None;
+    }
+    if tail != MISSING && tok(in d.tokens, tail).kind != Kind::Null {
+        fail_query(inout q, in "open query effect ceilings are unsupported");
+        return Option::None;
+    }
+    let instances = elements(in d, field(in d, in b, row, in "instances"))?;
+    if instances.len() > MAX_EFFECTS {
+        return Option::None;
+    }
+    let filled = ChunkSeq::new[u64]();
+    for j in 0..instances.len() {
+        let i = instances.try_get(j)?;
+        let label = field(in d, in b, i, in "label");
+        if fields(in d, i)
+            != (
+                if label == MISSING {
+                    wrapping_sub(INSTANCE_FIELDS, 1)
+                } else {
+                    INSTANCE_FIELDS
+                }
+            )
+        {
+            return Option::None;
+        }
+        let name = value(in d, in b, i, in "name");
+        if !valid(in name.as_slice()) {
+            return Option::None;
+        }
+        let mut instance = ChunkSeq::new[u8]();
+        if label != MISSING && tok(in d.tokens, label).kind != Kind::Null {
+            let key = text(in d, in b, label);
+            if !valid(in key.as_slice()) {
+                return Option::None;
+            }
+            instance.extend(in key.as_slice());
+            put(inout instance, in ":");
+        }
+        instance.extend(in name.as_slice());
+        let args = elements(in d, field(in d, in b, i, in "args"))?;
+        if args.len() > MAX_EFFECT_ARGS {
+            return Option::None;
+        }
+        for k in 0..args.len() {
+            put(inout instance, in if k == 0 { "[" } else { ", " });
+            let child = args.try_get(k)?;
+            let arg = ty(inout q, in d, in b, child, 0)?;
+            render(inout instance, in q, in filled, arg);
+        }
+        if args.len() != 0 {
+            put(inout instance, in "]");
+        }
+        set_add(inout q.effects, in instance.as_slice());
+    }
+    q.closed = true;
+    Option::Some(true)
+}
+
+pub fn read(inout q: Query, in path: Slice[u8]) eff [Ffi[StdFs]] {
+    match bounded(in path, MAX_BYTES) {
+        Option::Some(b) => {
+            if !decode(inout q, in b.as_slice()).unwrap_or(false) {
+                fail_query(
+                    inout q,
+                    in "invalid structural query: malformed or unsupported contract"
+                );
+            }
+        },
+        Option::None => fail_query(inout q, in "documentation input byte/file limit exceeded"),
+    }
+}
+
+pub fn results(
+    inout o: ChunkSeq[u8],
+    in q: Query,
+    in world: Collected,
+    in a: Ast,
+    in order: ChunkSeq[u32]
+) {
+    if !q.closed {
+        put(inout o, in "null");
+        return;
+    }
+    let mut exact = ChunkSeq::new[u8]();
+    let mut other = ChunkSeq::new[u8]();
+    let mut unsupported = ChunkSeq::new[u8]();
+    for k in 0..order.len() {
+        let id = order.try_get(k).unwrap_or(none());
+        let name = name_text(in a, fn_node(in a, id).name);
+        if unsupported_contract(in a, id) {
+            if unsupported.len() != 0 {
+                unsupported.push(JSON_COMMA);
+            }
+            put_json_string(inout unsupported, in name.as_bytes());
+            continue;
+        }
+        let hit = candidate(in q, in world, in a, id, none(), true);
+        if !hit.matched {
+            continue;
+        }
+        let mut item = ChunkSeq::new[u8]();
+        put(inout item, in "{\"function\":");
+        put_json_string(inout item, in name.as_bytes());
+        put(inout item, in ",\"score\":");
+        put_number(inout item, if hit.exact { EXACT_SCORE } else { 0 });
+        put(inout item, in "}");
+        if hit.exact {
+            if exact.len() != 0 {
+                exact.push(JSON_COMMA);
+            }
+            exact.extend(in item.as_slice());
+        } else {
+            if other.len() != 0 {
+                other.push(JSON_COMMA);
+            }
+            other.extend(in item.as_slice());
+        }
+    }
+    put(inout o, in "{\"matches\":[");
+    o.extend(in exact.as_slice());
+    if exact.len() != 0 && other.len() != 0 {
+        o.push(JSON_COMMA);
+    }
+    o.extend(in other.as_slice());
+    put(inout o, in "],\"unsupported_functions\":[");
+    o.extend(in unsupported.as_slice());
+    put(inout o, in "]}");
+}

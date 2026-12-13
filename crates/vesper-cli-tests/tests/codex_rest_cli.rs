@@ -1,7 +1,10 @@
 //! Wave-seven lane 14 (§40): FieldTree heatmaps, the static signature-search
 //! index and page, `.olean` certificate links from a Loom store, and doctests
 //! split between one shared JIT module and the reference evaluator.
+#[path = "support/doc.rs"]
+mod doc;
 mod support;
+use doc::audit_for;
 use serde_json::Value;
 use std::{
     fs,
@@ -91,8 +94,6 @@ fn pretty(v: &Value) -> String {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn heatmaps_and_search_index_match_their_goldens() {
     let dir = Scratch::new(&[("broker.ves", BROKER.as_bytes())]);
     let out = vesper(&dir.0, &["doc", "broker.ves", "--json"]);
@@ -160,8 +161,6 @@ const QUERIES: &[(&str, &[&str])] = &[
 ];
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn text_search_is_variance_aware_and_ranks_exact_and_proved_first() {
     let dir = Scratch::new(&[("broker.ves", BROKER.as_bytes())]);
     for (query, expected) in QUERIES {
@@ -215,8 +214,6 @@ fn text_search_is_variance_aware_and_ranks_exact_and_proved_first() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn bundle_ships_a_self_contained_search_page_with_the_same_matcher() {
     let dir = Scratch::new(&[("broker.ves", BROKER.as_bytes())]);
     ok(&vesper(&dir.0, &["doc", "broker.ves", "--bundle", "site"]));
@@ -291,17 +288,7 @@ fn bundle_ships_a_self_contained_search_page_with_the_same_matcher() {
     }
 }
 
-fn audit_for(module: &str, olean: &[u8]) -> String {
-    format!(
-        r#"{{"schema_version":1,"status":"audited","accepted":true,"kernel_replayed":true,"cache_eligible":false,"module":"{module}","lean_version":"Lean (version 4.35.0)","lean_binary_blake3":"00","auditor_blake3":"01","artifact_inventory_blake3":"02","checked_constants":3,"allowed_axioms":[],"forbidden_axioms":[],"theorems":[{{"name":"Codex.Broker.commit_slot","axioms":[],"type_repr":"True"}}],"artifact_files":[{{"path":"{module}.olean","bytes":{},"blake3":"{}"}}],"imports":[]}}"#,
-        olean.len(),
-        blake3::hash(olean).to_hex()
-    )
-}
-
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn olean_certificates_link_from_a_loom_store_into_badges_and_bundles() {
     let olean = b"\x00olean certificate bytes";
     let audit = audit_for("CodexBroker", olean);
@@ -455,8 +442,6 @@ fn olean_certificates_link_from_a_loom_store_into_badges_and_bundles() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn heatmaps_explain_enums_unused_types_and_opaque_leaves() {
     let source = "copy enum Mode {\n    Fast,\n    Slow\n}\ncopy struct Cfg {\n    mode: Mode,\n    pair: (u64, u64),\n    n: u64\n}\nfn bump(inout c.{pair}: Cfg) {\n    let p = c.pair;\n}\nfn pick(in m: Mode) -> u64 {\n    0\n}\ncopy struct Unused {\n    a: u64\n}\n";
     let dir = Scratch::new(&[("cfg.ves", source.as_bytes())]);

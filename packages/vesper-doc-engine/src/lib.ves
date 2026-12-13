@@ -1,15 +1,12 @@
-// `vesper doc` in the Rust-free vesper (#6617). Slice 1: the front of
-// `generate` (src/doc_commands.rs) for one source file. The file is read
-// under the limits of `read_file`, bounded and parsed, audited, and checked,
-// all in Vesper, and every error on that path is answered in the shipped
-// compiler's words, as text or as the `--json` envelope. A source that
-// passes is documented by the next slices; until then the engine declines
-// it, as it declines every option the slice does not cover (packages,
-// `--wire`, `--proof-audit`, `--olean-store`, `--wcsd-stack`, `store-olean`).
+// Stage 2 documentation. Validation and rendering complete before publishing
+// a new output file or bundle. All drivers use this engine.
+use self::context::{Job, job_new};
+use self::bundle::{package_run, write_output};
+use @vesper/proof-audit::strs::{Strs, strs_new, push};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::{none};
-use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
-use @vesper/check-lower-input::{post_checks_from_source};
+use @vesper/check-diagnostics::CheckedFields;
+use @vesper/check-lower-input::checked_all;
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{lex_raw};
 use @vesper-std/fs::{
@@ -21,9 +18,9 @@ use self::surface::{SURFACE_OK, surface_expansion};
 use self::walk::{WALK_OK, WALK_REFUSED, ast_walk};
 
 // `Limits::default()` of crates/vesper-doc/src/lib.rs.
-const MAX_SOURCE_BYTES: u64 = 131072;
-const MAX_ITEMS: u64 = 256;
-const MAX_TYPE_NODES: u64 = 8192;
+pub const MAX_SOURCE_BYTES: u64 = 131072;
+pub const MAX_ITEMS: u64 = 256;
+pub const MAX_TYPE_NODES: u64 = 8192;
 
 // `MAX_ERROR_MESSAGE_BYTES` of src/doc_commands.rs: how much of an error
 // message is kept before it is cut.
@@ -37,6 +34,7 @@ const UTF8_CONT_TAG: u8 = 128;
 // The command words of the options that take a value or decline a run.
 const FLAG_JSON: Str = "--json";
 const FLAG_WCSD_STACK: Str = "--wcsd-stack";
+const FLAG_BASELINE: Str = "--baseline";
 const FLAG_WIRE: Str = "--wire";
 const FLAG_PROOF_AUDIT: Str = "--proof-audit";
 const FLAG_OLEAN_STORE: Str = "--olean-store";
@@ -46,6 +44,8 @@ const FLAG_OUTPUT: Str = "-o";
 const FLAG_BUNDLE: Str = "--bundle";
 const FLAG_QUERY: Str = "--query";
 const FLAG_SEARCH: Str = "--search";
+const FLAG_STORE: Str = "--store";
+const FLAG_ROOT: Str = "--root";
 const STORE_OLEAN: Str = "store-olean";
 
 // The texts of `read_file` and `check_source`.
@@ -78,11 +78,11 @@ pub struct DocRun {
     stdout: ChunkSeq[u8],
 }
 
-fn declined_run(json: bool) -> DocRun {
+pub fn declined_run(json: bool) -> DocRun {
     DocRun { declined: true, error: ChunkSeq::new[u8](), json: json, stdout: ChunkSeq::new[u8]() }
 }
 
-fn failed_run(in message: Slice[u8], json: bool) -> DocRun {
+pub fn failed_run(in message: Slice[u8], json: bool) -> DocRun {
     DocRun {
         declined: false,
         error: cut_message(in message),
@@ -91,7 +91,7 @@ fn failed_run(in message: Slice[u8], json: bool) -> DocRun {
     }
 }
 
-fn failed_text(in message: Str, json: bool) -> DocRun {
+pub fn failed_text(in message: Str, json: bool) -> DocRun {
     failed_run(in message.as_bytes(), json)
 }
 
@@ -118,14 +118,24 @@ fn cut_message(in message: Slice[u8]) -> ChunkSeq[u8] {
 
 // The options of `doc FILE ...` the engine looks at: the packed arguments
 // are NUL-terminated.
-struct Request {
+pub struct Request {
+    output: ChunkSeq[u8],
+    bundle: ChunkSeq[u8],
+    audits: Strs,
+    store: ChunkSeq[u8],
+    root: ChunkSeq[u8],
+    search: ChunkSeq[u8],
+    has_search: bool,
+    query: ChunkSeq[u8],
+    baseline: ChunkSeq[u8],
+    wire: ChunkSeq[u8],
     // The input path's range in the packed arguments.
     input_start: u64,
     input_end: u64,
     has_input: bool,
     json: bool,
-    // An option the slice leaves to the next ones.
-    unsupported: bool,
+    wcsd: bool,
+    target: ChunkSeq[u8],
 }
 
 fn arg_is(in packed: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
@@ -147,46 +157,80 @@ fn takes_value(in packed: Slice[u8], start: u64, end: u64) -> bool {
         || arg_is(in packed, start, end, in FLAG_BUNDLE)
         || arg_is(in packed, start, end, in FLAG_QUERY)
         || arg_is(in packed, start, end, in FLAG_SEARCH)
+        || arg_is(in packed, start, end, in FLAG_BASELINE)
         || arg_is(in packed, start, end, in FLAG_WIRE)
         || arg_is(in packed, start, end, in FLAG_OLEAN_STORE)
         || arg_is(in packed, start, end, in FLAG_OLEAN_ROOT)
+        || arg_is(in packed, start, end, in FLAG_STORE)
+        || arg_is(in packed, start, end, in FLAG_ROOT)
         || arg_is(in packed, start, end, in FLAG_PROOF_AUDIT)
-}
-
-fn declines_flag(in packed: Slice[u8], start: u64, end: u64) -> bool {
-    arg_is(in packed, start, end, in FLAG_WIRE)
-        || arg_is(in packed, start, end, in FLAG_PROOF_AUDIT)
-        || arg_is(in packed, start, end, in FLAG_OLEAN_STORE)
-        || arg_is(in packed, start, end, in FLAG_OLEAN_ROOT)
-        || arg_is(in packed, start, end, in FLAG_WCSD_STACK)
 }
 
 fn request_of(in packed: Slice[u8]) -> Request {
     let mut r = Request {
+        output: ChunkSeq::new[u8](),
+        bundle: ChunkSeq::new[u8](),
+        audits: strs_new(),
+        store: ChunkSeq::new[u8](),
+        root: ChunkSeq::new[u8](),
+        search: ChunkSeq::new[u8](),
+        has_search: false,
+        query: ChunkSeq::new[u8](),
+        baseline: ChunkSeq::new[u8](),
+        wire: ChunkSeq::new[u8](),
         input_start: 0,
         input_end: 0,
         has_input: false,
         json: false,
-        unsupported: false,
+        wcsd: false,
+        target: ChunkSeq::new[u8](),
     };
     let n = packed.len();
     let mut start: u64 = 0;
-    let mut skip_value = false;
+    let mut flag = 0u64;
+    let mut flag_end = 0u64;
     for i in 0..n {
         if packed.try_get(i).unwrap_or(1) != 0 {
             continue;
         }
         let end = i;
-        if skip_value {
-            skip_value = false;
+        if flag_end != 0 {
+            let value = packed[start..end];
+            if arg_is(in packed, flag, flag_end, in FLAG_OUTPUT) {
+                r.output.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_BUNDLE) {
+                r.bundle.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_PROOF_AUDIT) {
+                push(inout r.audits, in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_OLEAN_STORE)
+                || arg_is(in packed, flag, flag_end, in FLAG_STORE)
+            {
+                r.store.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_OLEAN_ROOT)
+                || arg_is(in packed, flag, flag_end, in FLAG_ROOT)
+            {
+                r.root.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_SEARCH) {
+                r.search.extend(in value);
+                r.has_search = true;
+            } else if arg_is(in packed, flag, flag_end, in FLAG_QUERY) {
+                r.query.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_WIRE) {
+                r.wire.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_BASELINE) {
+                r.baseline.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_TARGET) {
+                r.target.extend(in value);
+            }
+            flag_end = 0;
         } else if arg_is(in packed, start, end, in FLAG_JSON) {
             r.json = true;
-        } else if declines_flag(in packed, start, end) {
-            r.unsupported = true;
-            skip_value = takes_value(in packed, start, end);
         } else if takes_value(in packed, start, end) {
-            skip_value = true;
-        } else if end > start && packed.try_get(start).unwrap_or(0) != 45 {
+            flag = start;
+            flag_end = end;
+        } else if arg_is(in packed, start, end, in FLAG_WCSD_STACK) {
+            r.wcsd = true;
+        } else if end > start {
             r.has_input = true;
             r.input_start = start;
             r.input_end = end;
@@ -197,7 +241,7 @@ fn request_of(in packed: Slice[u8]) -> Request {
 }
 
 // What `read_file` gives: the bytes, or the error it reports.
-struct Source {
+pub struct Source {
     bytes: ChunkSeq[u8],
     error: ChunkSeq[u8],
     failed: bool,
@@ -210,7 +254,7 @@ fn source_failed(in message: Slice[u8]) -> Source {
 }
 
 // `read_file(path, limit)` of src/doc_commands.rs.
-fn read_source(in path: Slice[u8]) -> Source eff [Ffi[StdFs]] {
+pub fn read_source(in path: Slice[u8]) -> Source eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let meta = symlink_metadata_path(in path);
         if meta.kind != kind_file() {
@@ -242,7 +286,7 @@ fn word_at(in b: Slice[u8], at: u64) -> u64 {
 }
 
 // The first diagnostic of `push_diag_fields`' bytes as `<code>: <message>`.
-fn first_diagnostic(in fields: Slice[u8]) -> ChunkSeq[u8] {
+pub fn first_diagnostic(in fields: Slice[u8]) -> ChunkSeq[u8] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let code_len = word_at(in fields, WORD_BYTES);
     let code_at = wrapping_add(WORD_BYTES, WORD_BYTES);
@@ -263,27 +307,16 @@ enum Checked {
 }
 
 fn checked_diagnostics_of(in text: Str) -> Checked {
-    match checked_fields(in text) {
+    match checked_all(in text) {
         CheckedFields::Fields(count, bytes) => Checked::DocDiagnostics(count, bytes),
-        CheckedFields::Declined(reason) => {
-            if !is_clean_decline(in reason.as_slice()) {
-                return Checked::DocUndecided;
-            }
-            match post_checks_from_source(in text) {
-                CheckedFields::Fields(count, bytes) => Checked::DocDiagnostics(count, bytes),
-                CheckedFields::Declined(_) => Checked::DocUndecided,
-            }
-        },
+        CheckedFields::Declined(_) => Checked::DocUndecided,
     }
 }
 
 // `vesper doc FILE` for the packed arguments after `doc`.
-pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs]] {
+pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[Cranelift]] {
     let request = request_of(in packed);
-    if !request.has_input || arg_is(in packed, 0, request.input_end, in STORE_OLEAN) {
-        return declined_run(request.json);
-    }
-    if request.unsupported {
+    if !request.has_input {
         return declined_run(request.json);
     }
     let path = packed[request.input_start..request.input_end];
@@ -294,34 +327,123 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs]] {
         return v => v,
         raise(_e, _) => false,
     };
-    if dir {
+    let mut job = job_new();
+    if request.wcsd {
+        if request.target.len() == 0 {
+            return failed_text(
+                in "WCSD needs --target or a configured Cranelift host target",
+                request.json
+            );
+        }
+        if !self::wcsd::supported(in request.target.as_slice()) {
+            return failed_text(
+                in "native targets must be x86_64, AArch64 or RISC-V 64",
+                request.json
+            );
+        }
+        job.target.extend(in request.target.as_slice());
+    }
+    if !dir && request.baseline.len() != 0 {
+        return failed_text(in "--baseline requires a package directory", request.json);
+    }
+    if dir && (request.wire.len() != 0 || request.query.len() != 0 || request.output.len() != 0) {
+        return failed_text(
+            in "a package directory takes --json or --bundle (not -o, --query or --wire)",
+            request.json
+        );
+    }
+    if request.wire.len() != 0 {
+        self::wire::read(inout job.wire, in request.wire.as_slice());
+        if job.wire.error.len() != 0 {
+            let mut msg = ChunkSeq::new[u8]();
+            msg.extend(in request.wire.as_slice());
+            msg.extend(in ": ".as_bytes());
+            msg.extend(in job.wire.error.as_slice());
+            return failed_run(in msg.as_slice(), request.json);
+        }
+    }
+    if request.query.len() != 0 {
+        self::structural::read(inout job.search.structural, in request.query.as_slice());
+        if job.search.structural.error.len() != 0 {
+            return failed_run(in job.search.structural.error.as_slice(), request.json);
+        }
+    }
+    if request.has_search {
+        self::query::parse(inout job.search.pattern, in request.search.as_slice());
+        if job.search.pattern.error.len() != 0 {
+            let mut msg = ChunkSeq::new[u8]();
+            msg.extend(in "invalid search query: ".as_bytes());
+            msg.extend(in job.search.pattern.error.as_slice());
+            return failed_run(in msg.as_slice(), request.json);
+        }
+        job.search.query.extend(in request.search.as_slice());
+    }
+    if arg_is(in request.store.as_slice(), 0, request.store.len(), in "default") {
         return declined_run(request.json);
+    }
+    let error = self::proofs::load(in request, inout job.proofs);
+    if error.len() != 0 {
+        return failed_text(in error, request.json);
+    }
+    if arg_is(in packed, 0, request.input_end, in STORE_OLEAN) {
+        if job.proofs.certificates.len() == 0 || request.root.len() == 0 {
+            return failed_text(in "no accepted .olean certificates to store", request.json);
+        }
+        let mut result = ChunkSeq::new[u8]();
+        if request.json {
+            result.extend(in "{\"certificates\":[".as_bytes());
+            result.extend(in job.proofs.certificates.as_slice());
+            result.extend(in "],\"schema_version\":1,\"status\":\"stored\"}\n".as_bytes());
+        } else {
+            result.extend(in "stored audited .olean certificates\n".as_bytes());
+        }
+        return DocRun {
+            declined: false,
+            error: ChunkSeq::new[u8](),
+            json: request.json,
+            stdout: result
+        };
+    }
+    if dir {
+        return package_run(in path, in request, inout job);
     }
     let source = read_source(in path);
     if source.failed {
         return failed_run(in source.error.as_slice(), request.json);
     }
-    let text = match String::from_utf8(in source.bytes.as_slice()) {
+    let run = checked_source(in source.bytes.as_slice(), request.json, inout job);
+    if run.declined || run.error.len() != 0 {
+        return run;
+    }
+    write_output(in request, in job, sink run)
+}
+
+pub fn checked_source(
+    in bytes: Slice[u8],
+    json: bool,
+    inout job: Job
+) -> DocRun eff [Ffi[Cranelift]] {
+    let text = match String::from_utf8(in bytes) {
         Option::Some(t) => t,
-        Option::None => return failed_text(in TEXT_NOT_UTF8, request.json),
+        Option::None => return failed_text(in TEXT_NOT_UTF8, json),
     };
     // `source_preflight`.
     let mut lex_diags = diags_new();
-    let tokens = lex_raw(in source.bytes.as_slice(), inout lex_diags);
+    let tokens = lex_raw(in bytes, inout lex_diags);
     if lex_diags.code.len() != 0 {
         let err = lexing_error(in lex_diags);
-        return failed_run(in err.as_slice(), request.json);
+        return failed_run(in err.as_slice(), json);
     }
     let over = budget_error(in tokens);
     if over.len() != 0 {
-        return failed_run(in over.as_slice(), request.json);
+        return failed_run(in over.as_slice(), json);
     }
     // `parser::parse`: the first diagnostic fails the run.
     let lowered = lower_source(in text.as_str());
     if lowered.p.d.code.len() != 0 {
         let code = lowered.p.d.code.try_get(0).unwrap_or(0);
         if code > MAX_CODE_DIGIT {
-            return declined_run(request.json);
+            return declined_run(json);
         }
         let from = widen_u64(lowered.p.d.at.try_get(0).unwrap_or(0));
         let to = if lowered.p.d.at.len() > 1 {
@@ -336,52 +458,47 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs]] {
         err.push(58);
         err.push(32);
         extend_range(inout err, in lowered.p.d.text.as_slice(), from, to);
-        return failed_run(in err.as_slice(), request.json);
+        return failed_run(in err.as_slice(), json);
     }
     if lowered.desync != 0 {
-        return declined_run(request.json);
+        return declined_run(json);
     }
     if lowered.ast.m_items.len() > MAX_ITEMS {
-        return failed_text(in TEXT_ITEM_BUDGET, request.json);
+        return failed_text(in TEXT_ITEM_BUDGET, json);
     }
-    let walked = ast_walk(in lowered.ast);
+    let walked = ast_walk(in lowered.ast, job.package_checked);
     if walked.status == WALK_REFUSED {
-        return failed_run(in walked.error.as_slice(), request.json);
+        return failed_run(in walked.error.as_slice(), json);
     }
     if walked.status != WALK_OK {
-        return declined_run(request.json);
+        return declined_run(json);
     }
     let surface = surface_expansion(in lowered.ast, MAX_TYPE_NODES);
     if surface.status != SURFACE_OK {
-        return failed_run(in surface.error.as_slice(), request.json);
+        return failed_run(in surface.error.as_slice(), json);
     }
-    match checked_diagnostics_of(in text.as_str()) {
-        Checked::DocDiagnostics(count, fields) => {
-            if count == 0 {
-                let report = report_json(
-                    in lowered.ast,
-                    in source.bytes.as_slice(),
-                    in tokens,
-                    request.json
-                );
-                if report.declined {
-                    return declined_run(request.json);
+    if !job.package_checked {
+        match checked_diagnostics_of(in text.as_str()) {
+            Checked::DocDiagnostics(count, fields) => {
+                if count != 0 {
+                    let first = first_diagnostic(in fields.as_slice());
+                    let mut err = ChunkSeq::new[u8]();
+                    err.extend(in TEXT_CHECK_FAILED.as_bytes());
+                    err.extend(in first.as_slice());
+                    return failed_run(in err.as_slice(), json);
                 }
-                return DocRun {
-                    declined: false,
-                    error: ChunkSeq::new[u8](),
-                    json: request.json,
-                    stdout: report.bytes
-                };
-            }
-            let first = first_diagnostic(in fields.as_slice());
-            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            err.extend(in TEXT_CHECK_FAILED.as_bytes());
-            err.extend(in first.as_slice());
-            failed_run(in err.as_slice(), request.json)
-        },
-        Checked::DocUndecided => declined_run(request.json),
+            },
+            Checked::DocUndecided => return declined_run(json),
+        }
     }
+    let report = report_json(in lowered.ast, in bytes, in tokens, json, inout job);
+    if job.error.len() != 0 {
+        return failed_run(in job.error.as_slice(), json);
+    }
+    if report.declined {
+        return declined_run(json);
+    }
+    DocRun { declined: false, error: ChunkSeq::new[u8](), json: json, stdout: report.bytes }
 }
 
 // The JSON envelope `run` prints for an error under `--json`:

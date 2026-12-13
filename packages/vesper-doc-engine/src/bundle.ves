@@ -1,0 +1,539 @@
+// Bounded package discovery, snapshot, render and exclusive publication.
+use @vesper/ast::lower::lower_source;
+use @vesper/cli-commands::{join, parent, utf8};
+use @vesper/doc::pretty_json;
+use @vesper/doc::package::render_package;
+use @vesper/doc::codex::{FUNS, SPECS, signature_page};
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::lex_raw;
+use @vesper/loom-calculus::loader::parse_manifest;
+use @vesper/proof-audit::strs::{Strs, byte, count, get, push, same, same_str, strs_new};
+use @vesper-std/bytes::ascii::{
+    BACKSLASH, COLON, DOT, SLASH, SPACE, HASH, PERCENT, HYPHEN, UNDERSCORE, LOWER_A, LOWER_Z,
+    UPPER_A, UPPER_Z, DIGIT_ZERO, DIGIT_NINE
+};
+use @vesper-std/fs::{
+    IoError, create_dir, create_dir_all_path, create_new, error_text, kind_dir, kind_file,
+    symlink_metadata_path
+};
+use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use self::{DocRun, Request, checked_source, declined_run, failed_run, failed_text, read_source};
+use self::context::Job;
+use self::emit::{JSON_COMMA, push_word, put, put_json_string};
+use self::links::add_page;
+use self::preflight::budget_error;
+use self::report::{INDEX_HEAD, INDEX_TAIL, inventory};
+
+const MAX_DEPTH: u64 = 64;
+const MAX_ENTRIES: u64 = 65536;
+pub const MAX_FILES: u64 = 1024;
+pub const MAX_PACKAGE_SOURCE: u64 = 2097152;
+const MAX_PACKAGE_OUTPUT: u64 = 8388608;
+const MAX_MANIFEST: u64 = 65536;
+pub const MANIFEST: Str = "Loom.toml";
+pub const SUFFIX: Str = ".ves";
+const BAZEL: Str = "bazel-";
+const TARGET: Str = "target";
+const INDEX: Str = "index.html";
+pub const SEARCH: Str = "search.html";
+const SEARCH_INDEX: Str = "search-index.json";
+const OVER_BUDGET: Str = "package documentation budget exceeded";
+const RESULT_OK: u8 = 0;
+
+fn regular(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        symlink_metadata_path(in path).kind == kind_file()
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn skipped(in name: Slice[u8]) -> bool {
+    byte(in name, 0) == DOT
+        || same_str(in name, in TARGET)
+        || (name.len() >= BAZEL.len() && same_str(in name[0..BAZEL.len()], in BAZEL))
+}
+
+// A component stays literal on disk. Its URL is encoded once, before
+// catalog insertion, so percent signs cannot change path boundaries.
+fn portable(in name: Slice[u8]) -> bool {
+    for i in 0..name.len() {
+        let b = byte(in name, i);
+        if !(b >= LOWER_A && b <= LOWER_Z)
+            && !(b >= UPPER_A && b <= UPPER_Z)
+            && !(b >= DIGIT_ZERO && b <= DIGIT_NINE)
+            && b != DOT
+            && b != HYPHEN
+            && b != UNDERSCORE
+            && b != SPACE
+            && b != PERCENT
+            && b != HASH
+        {
+            return false;
+        }
+    }
+    name.len() != 0
+}
+
+const FILE_PREFIX: Str = "files/";
+const PAGE_SUFFIX: Str = ".html";
+
+fn page_path(in file: Slice[u8], url: bool) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    put(inout path, in FILE_PREFIX);
+    for i in 0..file.len() {
+        let b = byte(in file, i);
+        if url && (b == SPACE || b == PERCENT || b == HASH) {
+            path.push(PERCENT);
+            self::emit::push_hex_byte(inout path, b);
+        } else {
+            path.push(b);
+        }
+    }
+    put(inout path, in PAGE_SUFFIX);
+    path
+}
+
+pub fn discover(
+    in root: Slice[u8],
+    in rel: Slice[u8],
+    depth: u64,
+    inout seen: u64,
+    inout files: Strs
+) -> bool eff [Ffi[StdFs]] {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let dir = join(in root, in rel, false);
+    let entries = handle Fail[IoError] in {
+        Option::Some(list_dir_path(in dir.as_slice()))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let level = match entries {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    seen = wrapping_add(seen, entry_count(in level));
+    if seen > MAX_ENTRIES {
+        return false;
+    }
+    for i in 0..entry_count(in level) {
+        let name = level.bytes[entry_start(in level, i)..entry_end(in level, i)];
+        if skipped(in name) {
+            continue;
+        }
+        let child = join(in rel, in name, false);
+        if entry_kind(in level, i) == kind_dir() {
+            let path = join(in root, in child.as_slice(), false);
+            let manifest = join(in path.as_slice(), in MANIFEST.as_bytes(), false);
+            if regular(in manifest.as_slice()) {
+                continue;
+            }
+            if !portable(in name)
+                || !discover(
+                    in root,
+                    in child.as_slice(),
+                    wrapping_add(depth, 1),
+                    inout seen,
+                    inout files
+                )
+            {
+                return false;
+            }
+        } else if entry_kind(in level, i) == kind_file()
+            && name.len() > SUFFIX.len()
+            && same_str(in name[wrapping_sub(name.len(), SUFFIX.len())..name.len()], in SUFFIX)
+        {
+            if !portable(in name) || count(in files) >= MAX_FILES {
+                return false;
+            }
+            push(inout files, in child.as_slice());
+        }
+    }
+    true
+}
+
+fn lean(in root: Slice[u8], in name: Str, inout data: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let path = join(in root, in name.as_bytes(), false);
+    if !regular(in path.as_slice()) {
+        return true;
+    }
+    let file = read_source(in path.as_slice());
+    if file.failed || !utf8(in file.bytes.as_slice()) {
+        return false;
+    }
+    data = file.bytes;
+    true
+}
+
+fn success(json: bool, sink bytes: ChunkSeq[u8]) -> DocRun {
+    DocRun { declined: false, error: ChunkSeq::new[u8](), json: json, stdout: bytes }
+}
+
+fn pretty(in compact: Slice[u8]) -> DocRun {
+    let mut request = ChunkSeq::new[u8]();
+    push_word(inout request, MAX_PACKAGE_OUTPUT);
+    request.extend(in compact);
+    let result = pretty_json(in request.as_slice());
+    if result.try_get(0).unwrap_or(1) != RESULT_OK {
+        return failed_text(in OVER_BUDGET, true);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in result[1..result.len()]);
+    success(true, sink bytes)
+}
+
+fn index_json(in job: Job) -> ChunkSeq[u8] {
+    let mut index = ChunkSeq::new[u8]();
+    put(inout index, in INDEX_HEAD);
+    index.extend(in job.entries.as_slice());
+    put(inout index, in INDEX_TAIL);
+    index
+}
+
+pub fn package_run(
+    in root: Slice[u8],
+    in req: Request,
+    inout job: Job
+) -> DocRun eff [Ffi[StdFs], Ffi[Cranelift]] {
+    if req.output.len() != 0 {
+        return failed_text(
+            in "a package directory takes --json or --bundle (not -o, --query or --wire)",
+            req.json
+        );
+    }
+    if !req.json && req.bundle.len() == 0 {
+        return failed_text(in "a package directory needs --json or --bundle DIR", false);
+    }
+    let mut name = ChunkSeq::new[u8]();
+    let mut sources = strs_new();
+    let mut api = ChunkSeq::new[u8]();
+    let ready = prepare(in root, in req, inout job, inout name, inout sources, inout api);
+    if ready.declined || ready.error.len() != 0 {
+        return ready;
+    }
+    let mut release = ChunkSeq::new[u8]();
+    if req.baseline.len() != 0 {
+        let mut previous = self::context::job_new();
+        let mut old_name = ChunkSeq::new[u8]();
+        let mut old_sources = strs_new();
+        let mut old = ChunkSeq::new[u8]();
+        let prior = prepare(
+            in req.baseline.as_slice(),
+            in req,
+            inout previous,
+            inout old_name,
+            inout old_sources,
+            inout old
+        );
+        if prior.declined || prior.error.len() != 0 {
+            return prior;
+        }
+        if !same(in name.as_slice(), in old_name.as_slice()) {
+            return failed_text(in "--baseline package name does not match", req.json);
+        }
+        let errors = self::versions::diff(
+            inout release,
+            in old.as_slice(),
+            in api.as_slice(),
+            in previous.version.as_slice(),
+            in job.version.as_slice()
+        );
+        if errors.len() != 0 {
+            return failed_run(in errors.as_slice(), req.json);
+        }
+    }
+    render(in req, inout job, in name, in sources, in release)
+}
+
+fn file_error(in file: Slice[u8], in message: Slice[u8], json: bool) -> DocRun {
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in file);
+    error.push(COLON);
+    error.push(SPACE);
+    error.extend(in message);
+    failed_run(in error.as_slice(), json)
+}
+
+fn checked_file(
+    in file: Slice[u8],
+    in source: Slice[u8],
+    json: bool,
+    inout job: Job
+) -> DocRun eff [Ffi[Cranelift]] {
+    let result = checked_source(in source, json, inout job);
+    if result.error.len() != 0 {
+        return file_error(in file, in result.error.as_slice(), json);
+    }
+    result
+}
+
+fn prepare(
+    in root: Slice[u8],
+    in req: Request,
+    inout job: Job,
+    inout name: ChunkSeq[u8],
+    inout sources: Strs,
+    inout api: ChunkSeq[u8]
+) -> DocRun eff [Ffi[StdFs], Ffi[Cranelift]] {
+    job.package = true;
+    let manifest = join(in root, in MANIFEST.as_bytes(), false);
+    let has_manifest = regular(in manifest.as_slice());
+    let mut manifest_bytes = ChunkSeq::new[u8]();
+    let mut imports = false;
+    if has_manifest {
+        let data = read_source(in manifest.as_slice());
+        if data.failed || data.bytes.len() > MAX_MANIFEST {
+            return failed_text(in "cannot read bounded Loom.toml", req.json);
+        }
+        let parsed = parse_manifest(in data.bytes.as_slice());
+        if !parsed.ok || parsed.errors.len() != 0 {
+            return failed_text(in "Loom.toml: invalid manifest", req.json);
+        }
+        name.extend(in parsed.pool[parsed.name_start..parsed.name_end]);
+        job.version.extend(in parsed.pool[parsed.version_start..parsed.version_end]);
+        self::package_caps::load(inout job.caps, in parsed);
+        manifest_bytes = data.bytes;
+    } else {
+        if req.baseline.len() != 0 {
+            return failed_text(in "--baseline needs two packages with Loom.toml", req.json);
+        }
+        put(inout name, in "(no Loom.toml)");
+    }
+    let mut seen = 0u64;
+    if !discover(in root, in "".as_bytes(), 0, inout seen, inout job.files) {
+        return failed_text(
+            in "cannot enumerate bounded package sources with portable paths",
+            req.json
+        );
+    }
+    if count(in job.files) == 0 {
+        return failed_text(in "package has no .ves sources", req.json);
+    }
+    if !lean(in root, in FUNS, inout job.funs) || !lean(in root, in SPECS, inout job.specs) {
+        return failed_text(in "invalid or oversized extracted Lean source", req.json);
+    }
+    for i in 0..count(in job.files) {
+        let file = get(in job.files, i);
+        let path = join(in root, in file.as_slice(), false);
+        let src = read_source(in path.as_slice());
+        if src.failed {
+            return file_error(in file.as_slice(), in src.error.as_slice(), req.json);
+        }
+        if wrapping_add(sources.bytes.len(), src.bytes.len()) > MAX_PACKAGE_SOURCE {
+            return failed_text(in "package source byte budget exceeded", req.json);
+        }
+        let href = page_path(in file.as_slice(), true);
+        add_page(inout job.symbols, in file.as_slice(), in href.as_slice());
+        let text = match String::from_utf8(in src.bytes.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return failed_text(in "documentation input is not UTF-8", req.json),
+        };
+        let mut diags = diags_new();
+        let tokens = lex_raw(in src.bytes.as_slice(), inout diags);
+        let budget = budget_error(in tokens);
+        if diags.code.len() != 0 || budget.len() != 0 {
+            return checked_file(in file.as_slice(), in src.bytes.as_slice(), req.json, inout job);
+        }
+        let lowered = lower_source(in text.as_str());
+        if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
+            return checked_file(in file.as_slice(), in src.bytes.as_slice(), req.json, inout job);
+        }
+        if lowered.ast.m_uses.len() != 0 || lowered.ast.m_model_uses.len() != 0 {
+            imports = true;
+        }
+        if !inventory(inout job.symbols, in lowered.ast, true) {
+            return failed_text(in "intra-doc link budget exceeded", req.json);
+        }
+        push(inout sources, in src.bytes.as_slice());
+    }
+    if imports || req.baseline.len() != 0 {
+        let errors = self::assembly::check(
+            inout job.symbols,
+            in root,
+            in manifest_bytes.as_slice(),
+            in job.files,
+            in sources,
+            req.baseline.len() != 0,
+            inout api
+        );
+        if errors.len() != 0 {
+            return failed_run(in errors.as_slice(), req.json);
+        }
+        job.package_checked = true;
+    }
+    success(req.json, ChunkSeq::new[u8]())
+}
+
+fn render(
+    in req: Request,
+    inout job: Job,
+    in name: ChunkSeq[u8],
+    in sources: Strs,
+    in release: ChunkSeq[u8]
+) -> DocRun eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let has_manifest = job.version.len() != 0;
+    let mut data = ChunkSeq::new[u8]();
+    let mut pages = strs_new();
+    for i in 0..count(in sources) {
+        job.file = i;
+        let src = get(in sources, i);
+        let file = get(in job.files, i);
+        let result = checked_file(in file.as_slice(), in src.as_slice(), req.json, inout job);
+        if result.declined || result.error.len() != 0 {
+            return result;
+        }
+        if req.json {
+            if i != 0 {
+                data.push(JSON_COMMA);
+            }
+            data.extend(in result.stdout.as_slice());
+        } else {
+            push(inout pages, in result.stdout.as_slice());
+        }
+        if wrapping_add(pages.bytes.len(), data.len()) > MAX_PACKAGE_OUTPUT {
+            return failed_text(in OVER_BUDGET, req.json);
+        }
+    }
+    let mut buf = ChunkSeq::new[u8]();
+    if req.json {
+        put(inout buf, in "{\"schema_version\":1,\"status\":\"valid\",\"package\":{\"name\":");
+        put_json_string(inout buf, in name.as_slice());
+        put(inout buf, in ",\"manifest\":");
+        if has_manifest {
+            put(inout buf, in "true");
+        } else {
+            put(inout buf, in "false");
+        }
+        put(inout buf, in ",\"capability_ceiling\":");
+        self::package_caps::ceiling(inout buf, in job.caps);
+        if has_manifest {
+            put(inout buf, in ",\"version\":");
+            put_json_string(inout buf, in job.version.as_slice());
+        }
+        put(inout buf, in "}");
+        if release.len() != 0 {
+            put(inout buf, in ",\"semver\":");
+            buf.extend(in release.as_slice());
+        }
+        put(inout buf, in ",\"files\":[");
+        buf.extend(in data.as_slice());
+        put(inout buf, in "],\"capabilities\":");
+        self::package_caps::summary(inout buf, in job.caps);
+        put(inout buf, in ",\"search_index\":");
+        let index = index_json(in job);
+        buf.extend(in index.as_slice());
+        self::search::put_results(inout buf, in job.search);
+        put(inout buf, in ",\"proof_audits\":[");
+        buf.extend(in job.proofs.modules.as_slice());
+        put(inout buf, in "],\"certificates\":[");
+        buf.extend(in job.proofs.certificates.as_slice());
+        put(inout buf, in "],\"lean_sources\":{\"Funs.lean\":");
+        put_json_string(inout buf, in job.funs.as_slice());
+        put(inout buf, in ",\"Specs.lean\":");
+        put_json_string(inout buf, in job.specs.as_slice());
+        put(inout buf, in "}}");
+        return pretty(in buf.as_slice());
+    }
+    put(inout buf, in "{\"name\":");
+    put_json_string(inout buf, in name.as_slice());
+    put(inout buf, in ",\"files\":[");
+    buf.extend(in job.summaries.as_slice());
+    put(inout buf, in "],\"caps\":");
+    self::package_caps::summary(inout buf, in job.caps);
+    put(inout buf, in ",\"search_href\":\"search.html\"}");
+    let mut page = ChunkSeq::new[u8]();
+    if !render_package(
+        inout page,
+        in buf.as_slice(),
+        in job.funs.as_slice(),
+        in job.specs.as_slice(),
+        in release.as_slice()
+    ) {
+        return declined_run(false);
+    }
+    publish(in req.bundle.as_slice(), in job, in page.as_slice(), in pages)
+}
+
+fn create(in path: Slice[u8], in bytes: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let name = match String::from_utf8(in path) {
+        Option::Some(v) => v,
+        Option::None => @vesper-std/fs::raise_kind[String](@vesper-std/fs::invalid_input()),
+    };
+    create_new(in name.as_str(), in bytes);
+}
+
+fn publish(
+    in dir: Slice[u8],
+    in job: Job,
+    in page: Slice[u8],
+    in pages: Strs
+) -> DocRun eff [Ffi[StdFs]] {
+    let target = match String::from_utf8(in dir) {
+        Option::Some(v) => v,
+        Option::None => return failed_text(in "invalid bundle path", false),
+    };
+    let index = index_json(in job);
+    let search = signature_page(in job.search.html.as_slice(), in index.as_slice());
+    handle Fail[IoError] in {
+        create_dir(in target.as_str());
+        if count(in job.proofs.files.names) != 0 {
+            let cert_dir = @vesper/cli-commands::doc_store::CERT_DIR;
+            let folder = join(in dir, in cert_dir.as_bytes(), false);
+            create_dir_all_path(in folder.as_slice());
+            for i in 0..count(in job.proofs.files.names) {
+                let href = get(in job.proofs.files.names, i);
+                let path = join(in dir, in href.as_slice(), false);
+                let contents = get(in job.proofs.files.data, i);
+                create(in path.as_slice(), in contents.as_slice());
+            }
+        }
+        for i in 0..count(in pages) {
+            let file = get(in job.files, i);
+            let literal = page_path(in file.as_slice(), false);
+            let path = join(in dir, in literal.as_slice(), false);
+            let mut missing = false;
+            let parent_dir = parent(in path.as_slice(), false, inout missing);
+            create_dir_all_path(in parent_dir.as_slice());
+            let contents = get(in pages, i);
+            create(in path.as_slice(), in contents.as_slice());
+        }
+        let search_index_path = join(in dir, in SEARCH_INDEX.as_bytes(), false);
+        create(in search_index_path.as_slice(), in index.as_slice());
+        let search_path = join(in dir, in SEARCH.as_bytes(), false);
+        create(in search_path.as_slice(), in search.as_slice());
+        let index_path = join(in dir, in INDEX.as_bytes(), false);
+        create(in index_path.as_slice(), in page);
+        success(false, sink ChunkSeq::new[u8]())
+    } with {
+        return v => v,
+        raise(e, _) => {
+            let message = error_text(e);
+            failed_run(in message.as_slice(), false)
+        },
+    }
+}
+
+pub fn write_output(in req: Request, in job: Job, sink run: DocRun) -> DocRun eff [Ffi[StdFs]] {
+    if req.bundle.len() != 0 {
+        let pages = strs_new();
+        return publish(in req.bundle.as_slice(), in job, in run.stdout.as_slice(), in pages);
+    }
+    if req.output.len() == 0 {
+        return run;
+    }
+    let json = req.json;
+    handle Fail[IoError] in {
+        create(in req.output.as_slice(), in run.stdout.as_slice());
+        success(req.json, sink ChunkSeq::new[u8]())
+    } with {
+        return v => v,
+        raise(e, _) => {
+            let message = error_text(e);
+            failed_run(in message.as_slice(), json)
+        },
+    }
+}

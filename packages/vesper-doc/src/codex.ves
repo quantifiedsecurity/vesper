@@ -1,0 +1,224 @@
+// Stage 2's full Codex page. The report and all sections come from the
+// same checked module. Keep the hybrid's section-level ABI intact.
+use self::{
+    typestate_svg, capabilities, codex_badges, footprints, heatmaps, mode_crossings, package_impls
+};
+use self::page::{linked_body, escape_range, put};
+use self::json::{PRETTY_OK};
+
+// `Limits::default().max_output_bytes`.
+pub const MAX_OUTPUT_BYTES: u64 = 2097152;
+// The status byte that leads an OK result of a renderer.
+const RESULT_OK: u8 = 0;
+
+// The base page's closing tag, and the note the page swaps for its own.
+const PAGE_END: Str = "</html>\n";
+const BASE_NOTE: Str = "No audited artifact-bound proof evidence supplied: unverified. Layouts describe the native eight-byte-aligned ABI, not wire formats.";
+const PAGE_NOTE: Str = "No proof-audit report supplied: every item is unverified. Native layouts describe the eight-byte-aligned ABI; wire layouts come only from compiled Bridge declarations.";
+const TYPESTATES: Str = "</section><section id=\"codex-typestates\"><h2>Linear obligation state machine</h2>";
+const CAPS_OPEN: Str = "{\"caps\":";
+const CAPS_CLOSE: Str = ",\"package\":null}";
+const AUDIT_NOTE: Str = " supplied kernel-replayed proof-audit report(s): a badge describes Lean theorems about a model, not the Rust or Vesper implementation. Native layouts describe the eight-byte-aligned ABI; wire layouts come only from compiled Bridge declarations.";
+
+pub struct Page {
+    declined: bool,
+    bytes: ChunkSeq[u8]
+}
+
+fn declined_page() -> Page {
+    Page { declined: true, bytes: ChunkSeq::new[u8]() }
+}
+
+// The offset of `needle` in `hay`, or `hay.len()`.
+fn find(in hay: Slice[u8], in needle: Slice[u8]) -> u64 {
+    if needle.len() > hay.len() {
+        return hay.len();
+    }
+    let last = wrapping_sub(hay.len(), needle.len());
+    for at in 0..wrapping_add(last, 1) {
+        let mut same = true;
+        for i in 0..needle.len() {
+            if hay.try_get(wrapping_add(at, i)).unwrap_or(0) != needle.try_get(i).unwrap_or(1) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return at;
+        }
+    }
+    hay.len()
+}
+
+// Appends the OK output of a renderer result, `false` for any other status.
+fn append_result(inout o: ChunkSeq[u8], in result: ChunkSeq[u8]) -> bool {
+    if result.try_get(0).unwrap_or(1) != RESULT_OK {
+        return false;
+    }
+    o.extend(in result[1..result.len()]);
+    true
+}
+
+// Keep every destination and label in escaped HTML. The index remains
+// readable offline, with native find even in script-disabled viewers.
+pub fn signature_link(
+    inout html: ChunkSeq[u8],
+    in href: Slice[u8],
+    in path: Slice[u8],
+    in signature: Slice[u8],
+    in badge: Slice[u8]
+) {
+    put(inout html, in "<li><a href=\"");
+    escape_range(inout html, in href, 0, href.len());
+    put(inout html, in "\">");
+    escape_range(inout html, in path, 0, path.len());
+    put(inout html, in "</a> <small>");
+    escape_range(inout html, in badge, 0, badge.len());
+    put(inout html, in "</small><br><code>");
+    escape_range(inout html, in signature, 0, signature.len());
+    put(inout html, in "</code></li>");
+}
+
+// The CSP permits exactly the bundled matcher. Keep the digest in sync
+// with SEARCH_PREFIX and data/search.js, including both final newlines.
+const SEARCH_PREFIX: Str = "const CODEX_HREF=\"index.html\";\n";
+const SEARCH_SCRIPT_SHA256: Str = "WT936G2G5KUqGrAo5WURfwU8QTuxMzo7+Niol11tQMo=";
+const LESS_THAN: u8 = 60;
+
+pub fn signature_page(in entries: Slice[u8], in index: Slice[u8]) -> ChunkSeq[u8] {
+    let mut html = ChunkSeq::new[u8]();
+    put(
+        inout html,
+        in "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-"
+    );
+    put(inout html, in SEARCH_SCRIPT_SHA256);
+    put(
+        inout html,
+        in "'\"><title>Vesper signatures</title><style>body{max-width:62rem;margin:2rem auto;padding:1rem;font:16px system-ui;color:#152333}li{margin:1rem 0;overflow-wrap:anywhere}small{color:#48525c}input{box-sizing:border-box;width:100%;font:1rem monospace;padding:.75rem}a{color:#14518f}summary{cursor:pointer}#err{color:#952b13}</style><a href=\"index.html\">Back to the API</a><h1>Signature index</h1><label for=\"q\">Find a name or signature</label><p><input id=\"q\" type=\"search\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"in Point.{x} -&gt; u64 eff []\"></p><p>Use <code>_</code> for any type. Omit passes, modes or effects to leave them unrestricted. <code>eff []</code> requires a pure function.</p><p id=\"err\" role=\"status\"></p><ol id=\"hits\" aria-live=\"polite\"></ol><details><summary>All signatures</summary><ul>"
+    );
+    html.extend(in entries);
+    put(inout html, in "</ul></details><script id=\"codex-index\" type=\"application/json\">");
+    // JSON script elements are raw text. Never let a name terminate one.
+    for i in 0..index.len() {
+        let c = index.try_get(i).unwrap_or(0);
+        if c == LESS_THAN {
+            put(inout html, in "\\u003c");
+        } else {
+            html.push(c);
+        }
+    }
+    put(inout html, in "</script><script>");
+    put(inout html, in SEARCH_PREFIX);
+    put(inout html, in include_str("data/search.js"));
+    put(inout html, in "</script></html>\n");
+    html
+}
+
+fn lean_source(inout o: ChunkSeq[u8], in name: Str, in source: Slice[u8]) {
+    if source.len() != 0 {
+        put(inout o, in "<details><summary>");
+        put(inout o, in name);
+        put(
+            inout o,
+            in "</summary><p>Extracted package source. This text carries no proof verdict.</p><pre>"
+        );
+        escape_range(inout o, in source, 0, source.len());
+        put(inout o, in "</pre></details>");
+    }
+}
+
+pub const FUNS: Str = "Funs.lean";
+pub const SPECS: Str = "Specs.lean";
+
+pub fn package_sources(inout o: ChunkSeq[u8], in funs: Slice[u8], in specs: Slice[u8]) {
+    lean_source(inout o, in FUNS, in funs);
+    lean_source(inout o, in SPECS, in specs);
+}
+
+pub fn render_codex_page(
+    in request: Slice[u8],
+    in badges: Slice[u8],
+    in heatmap: Slice[u8],
+    in may_use: Slice[u8],
+    in modes: Slice[u8],
+    in caps: Slice[u8],
+    in methods: Slice[u8],
+    in layouts: Slice[u8],
+    in visuals: Slice[u8],
+    has_states: bool,
+    in audit_count: Slice[u8],
+    in search_href: Slice[u8],
+    in funs: Slice[u8],
+    in specs: Slice[u8]
+) -> Page {
+    let mut base = ChunkSeq::new[u8]();
+    if linked_body(in request, inout base, true) != PRETTY_OK {
+        return declined_page();
+    }
+    let end = PAGE_END.as_bytes();
+    let note = BASE_NOTE.as_bytes();
+    if base.len() < end.len() {
+        return declined_page();
+    }
+    let body_len = wrapping_sub(base.len(), end.len());
+    let at = find(in base.as_slice(), in note);
+    if at >= body_len {
+        return declined_page();
+    }
+    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    o.extend(in base[0..at]);
+    if audit_count.len() == 0 {
+        put(inout o, in PAGE_NOTE);
+    } else {
+        put(inout o, in "Badges come only from ");
+        escape_range(inout o, in audit_count, 0, audit_count.len());
+        put(inout o, in AUDIT_NOTE);
+    }
+    o.extend(in base[wrapping_add(at, note.len())..body_len]);
+    if search_href.len() != 0 {
+        put(inout o, in "<p id=\"codex-search-link\"><a href=\"");
+        escape_range(inout o, in search_href, 0, search_href.len());
+        put(inout o, in "\">Search signatures</a></p>");
+    }
+    if !append_result(inout o, in codex_badges(in badges)) {
+        return declined_page();
+    }
+    if !append_result(inout o, in heatmaps(in heatmap)) {
+        return declined_page();
+    }
+    if !append_result(inout o, in footprints(in may_use)) {
+        return declined_page();
+    }
+    if !append_result(inout o, in mode_crossings(in modes)) {
+        return declined_page();
+    }
+    let mut caps_request: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    caps_request.extend(in CAPS_OPEN.as_bytes());
+    caps_request.extend(in caps);
+    caps_request.extend(in CAPS_CLOSE.as_bytes());
+    if !append_result(inout o, in capabilities(in caps_request.as_slice())) {
+        return declined_page();
+    }
+    if !append_result(inout o, in package_impls(in methods)) {
+        return declined_page();
+    }
+    package_sources(inout o, in funs, in specs);
+    o.extend(in layouts);
+    o.extend(in TYPESTATES.as_bytes());
+    if has_states {
+        if !append_result(inout o, in typestate_svg(in visuals)) {
+            return declined_page();
+        }
+        put(
+            inout o,
+            in "<p>Edges show checked transitions; a terminal path is not an all-path discharge proof.</p>"
+        );
+    } else {
+        put(inout o, in "<p>No concrete linear typestates.</p>");
+    }
+    put(inout o, in "</section></html>\n");
+    if o.len() > MAX_OUTPUT_BYTES {
+        return declined_page();
+    }
+    Page { declined: false, bytes: o }
+}

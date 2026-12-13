@@ -1,27 +1,28 @@
-// The types of a `doc --json` report (#6617 slice 4): the `TypeDoc` of every
-// struct and enum, its native layout, the layout diagram and the badges and
-// heatmap notes that follow from them. What is covered: non-generic structs
-// and enums whose fields are scalars or `()`, with no `wire`, `tiled` or
-// linear declaration. The layout is the word layout of `src/layout.rs`:
-// every field is one word (two for the 128-bit integers) and an enum has a
-// tag word in front.
-use @vesper/ast::{Ast, TYPE_NAMED, TYPE_TUPLE, list_at, list_len, none, type_at};
-use @vesper/check-collect::{name_text};
+// Type documentation, layout and diagrams for bounded, non-generic
+// aggregates. Products inline their nested fields in declaration order.
+use @vesper/ast::{Ast, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, list_at, list_len, none, type_at};
+use @vesper/check-collect::{name_text, Collected, nominal_mode};
+use self::report::{put_type_json, put_generics_json, mode_text};
 use self::docs::{docs_before};
 use self::preflight::{extend_range};
-use self::emit::{
-    JSON_CLOSE_BRACKET, JSON_COMMA, bytes_equal, bytes_less, is_scalar, push_hex_byte, put,
-    put_json_string, put_number
-};
-use @vesper/doc::{layout_svg};
+use self::emit::{JSON_COMMA, bytes_equal, bytes_less, is_scalar, put, put_json_string, put_number};
+use @vesper/doc::visual::CACHE_LINE_BYTES;
 use self::walk::{adt_node, field_node, item_node, variant_node};
 use @vesper/front::{Tokens};
 
 // `ItemNode` kind of a struct or enum.
 const ITEM_ADT: u8 = 1;
 // `Mode` numbers (`AdtNode.mode`).
-const MODE_COPY: u8 = 0;
-const MODE_AFFINE: u8 = 1;
+const MODE_LINEAR: u8 = 2;
+const TYPE_STRING: Str = "String";
+const TYPE_STR: Str = "Str";
+const TYPE_SEQ: Str = "ChunkSeq";
+const TYPE_SLICE: Str = "Slice";
+const TYPE_ATOMIC: Str = "Atomic";
+const TYPE_TILED: Str = "TiledSeq";
+const VIEW_BYTES: u64 = 24;
+const GENERIC_LAYOUT: Str = "generic layout needs concrete type/row arguments";
+const ENUM_LAYOUT: Str = "enum variants overlap; no single byte ruler";
 
 // `FieldNode.modality` of a field with no mode written.
 const MODALITY_UNWRITTEN: u8 = 3;
@@ -37,16 +38,8 @@ const MAX_NAME_BYTES: u64 = 32;
 const WORD_BYTES: u64 = 8;
 const WIDE_BYTES: u64 = 16;
 const MIN_LAYOUT_BYTES: u64 = 8;
-// Bytes of a cache line (`CACHE_LINE_BYTES`).
-const CACHE_LINE_BYTES: u64 = 64;
-
-// The status byte that leads an OK result of a renderer.
-const RESULT_OK: u8 = 0;
 // Ends each interned name.
 const NAME_END: u8 = 0;
-
-const NOTE_NO_USER: Str = "no documented function borrows or consumes it";
-const NOTE_ENUM: Str = "enum variants overlap: no FieldTree heatmap";
 
 pub fn adt_id(in a: Ast, i: u64) -> u32 {
     item_node(in a, a.m_items.try_get(i).unwrap_or(none())).node
@@ -61,20 +54,59 @@ pub fn adt_name(in a: Ast, id: u32) -> String {
     name_text(in a, n.name)
 }
 
-// The size in bytes of a scalar field type, 0 for any other type.
+pub fn named_adt(in a: Ast, sym: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        if is_adt_item(in a, i) {
+            let id = adt_id(in a, i);
+            if adt_node(in a, id).name == sym {
+                return id;
+            }
+        }
+    }
+    none()
+}
+
+// Surface expansion has already bounded nested products and rejected cycles.
 fn field_bytes(in a: Ast, t: u32) -> u64 {
     let n = type_at(in a, t);
-    if n.kind == TYPE_TUPLE {
-        if list_len(in a, n.a) == 0 {
-            return WORD_BYTES;
-        }
-        return 0;
+    if n.kind == TYPE_FUNCTION {
+        return WORD_BYTES;
     }
-    if n.kind != TYPE_NAMED || list_len(in a, n.b) != 0 {
+    if n.kind == TYPE_TUPLE {
+        let mut bytes: u64 = 0;
+        for j in 0..list_len(in a, n.a) {
+            let part = field_bytes(in a, list_at(in a, n.a, j));
+            if part == 0 {
+                return 0;
+            }
+            bytes = wrapping_add(bytes, part);
+        }
+        return if bytes == 0 { WORD_BYTES } else { bytes };
+    }
+    if n.kind != TYPE_NAMED {
         return 0;
     }
     let name = name_text(in a, n.a);
+    if self::emit::bytes_equal(in name.as_bytes(), in TYPE_STRING.as_bytes())
+        || self::emit::bytes_equal(in name.as_bytes(), in TYPE_STR.as_bytes())
+        || self::emit::bytes_equal(in name.as_bytes(), in TYPE_SLICE.as_bytes())
+    {
+        return VIEW_BYTES;
+    }
+    if self::emit::bytes_equal(in name.as_bytes(), in TYPE_SEQ.as_bytes())
+        || self::emit::bytes_equal(in name.as_bytes(), in TYPE_TILED.as_bytes())
+        || self::emit::bytes_equal(in name.as_bytes(), in TYPE_ATOMIC.as_bytes())
+    {
+        return WORD_BYTES;
+    }
+    if list_len(in a, n.b) != 0 {
+        return 0;
+    }
     if !is_scalar(in name.as_bytes()) {
+        let nested = named_adt(in a, n.a);
+        if nested != none() && list_len(in a, adt_node(in a, nested).generics) == 0 {
+            return layout_bytes(in a, nested);
+        }
         return 0;
     }
     if bytes_equal(in name.as_bytes(), in "u128".as_bytes())
@@ -85,7 +117,7 @@ fn field_bytes(in a: Ast, t: u32) -> u64 {
     WORD_BYTES
 }
 
-fn plain_variant(in a: Ast, v: u32) -> bool {
+fn plain_variant(in a: Ast, v: u32, generic: bool) -> bool {
     let variant = variant_node(in a, v);
     let vname = name_text(in a, variant.name);
     if vname.len() > MAX_NAME_BYTES || list_len(in a, variant.fields) > MAX_FIELDS {
@@ -97,7 +129,7 @@ fn plain_variant(in a: Ast, v: u32) -> bool {
         if fname.len() > MAX_NAME_BYTES || f.modality != MODALITY_UNWRITTEN || f.temperature != 0 {
             return false;
         }
-        if field_bytes(in a, f.ty) == 0 {
+        if !generic && field_bytes(in a, f.ty) == 0 {
             return false;
         }
     }
@@ -107,10 +139,10 @@ fn plain_variant(in a: Ast, v: u32) -> bool {
 // Whether the type declaration `id` is one this slice writes.
 pub fn plain_adt(in a: Ast, id: u32) -> bool {
     let n = adt_node(in a, id);
-    if n.wire || n.tiled || list_len(in a, n.generics) != 0 {
+    if n.tiled {
         return false;
     }
-    if n.mode != MODE_COPY && n.mode != MODE_AFFINE {
+    if n.mode > MODE_LINEAR {
         return false;
     }
     let count = list_len(in a, n.variants);
@@ -121,7 +153,7 @@ pub fn plain_adt(in a: Ast, id: u32) -> bool {
         return false;
     }
     for i in 0..count {
-        if !plain_variant(in a, list_at(in a, n.variants, i)) {
+        if !plain_variant(in a, list_at(in a, n.variants, i), list_len(in a, n.generics) != 0) {
             return false;
         }
     }
@@ -165,26 +197,6 @@ pub fn sorted_adts(in a: Ast) -> ChunkSeq[u32] {
         let _ = order.try_set(at, id);
     }
     order
-}
-
-fn mode_text(mode: u8) -> Str {
-    if mode == MODE_COPY {
-        return "Copy";
-    }
-    "Affine"
-}
-
-// `Type`'s serde form of a scalar or `()`.
-fn put_field_type(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
-    let n = type_at(in a, t);
-    if n.kind == TYPE_TUPLE {
-        put(inout o, in "{\"Tuple\":[]}");
-        return;
-    }
-    put(inout o, in "{\"Named\":[");
-    let name = name_text(in a, n.a);
-    put_json_string(inout o, in name.as_bytes());
-    put(inout o, in ",[]]}");
 }
 
 fn put_span(inout o: ChunkSeq[u8], start: u32, end: u32) {
@@ -231,7 +243,7 @@ fn put_fields(inout o: ChunkSeq[u8], in a: Ast, variant: u32, base: u64, layout:
         let fname = name_text(in a, f.name);
         put_json_string(inout o, in fname.as_bytes());
         put(inout o, in ",\"ty\":");
-        put_field_type(inout o, in a, f.ty);
+        put_type_json(inout o, in a, f.ty);
         if layout {
             let bytes = field_bytes(in a, f.ty);
             put(inout o, in ",\"offset\":");
@@ -244,14 +256,23 @@ fn put_fields(inout o: ChunkSeq[u8], in a: Ast, variant: u32, base: u64, layout:
     }
 }
 
-fn put_type(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: Tokens, id: u32) {
+fn put_type(
+    in world: Collected,
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in source: Slice[u8],
+    in t: Tokens,
+    id: u32
+) {
     let n = adt_node(in a, id);
     let name = name_text(in a, n.name);
     put(inout o, in "{\"declaration\":{\"name\":");
     put_json_string(inout o, in name.as_bytes());
     put(inout o, in ",\"mode\":\"");
     put(inout o, in mode_text(n.mode));
-    put(inout o, in "\",\"generics\":[],\"variants\":[");
+    put(inout o, in "\",\"generics\":[");
+    put_generics_json(inout o, in a, n.generics);
+    put(inout o, in "],\"variants\":[");
     for v in 0..list_len(in a, n.variants) {
         if v != 0 {
             o.push(JSON_COMMA);
@@ -276,13 +297,30 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: Tokens
     } else {
         put(inout o, in "false");
     }
+    if n.wire {
+        put(inout o, in ",\"wire\":true");
+    }
     put(inout o, in ",\"span\":");
     put_span(inout o, n.start, n.end);
-    put(inout o, in "},\"concrete_mode\":\"");
-    put(inout o, in mode_text(n.mode));
-    put(inout o, in "\",\"docs\":");
+    put(inout o, in "},\"concrete_mode\":");
+    let generic = list_len(in a, n.generics) != 0;
+    if generic {
+        put(inout o, in "null");
+    } else {
+        put_json_string(
+            inout o,
+            in mode_text(nominal_mode(in world, in a, id, in name.as_str())).as_bytes()
+        );
+    }
+    put(inout o, in ",\"docs\":");
     let docs = docs_before(in source, in t, widen_u64(n.start));
     put_json_string(inout o, in docs.as_slice());
+    if generic {
+        put(inout o, in ",\"layout\":{\"status\":\"Unsupported\",\"reason\":");
+        put_json_string(inout o, in GENERIC_LAYOUT.as_bytes());
+        put(inout o, in "}}");
+        return;
+    }
     put(inout o, in ",\"layout\":{\"status\":\"Available\",\"alignment\":8,\"bytes\":");
     put_number(inout o, layout_bytes(in a, id));
     if n.is_enum {
@@ -307,6 +345,7 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: Tokens
 }
 
 pub fn put_types(
+    in world: Collected,
     inout o: ChunkSeq[u8],
     in a: Ast,
     in source: Slice[u8],
@@ -317,13 +356,13 @@ pub fn put_types(
         if i != 0 {
             o.push(JSON_COMMA);
         }
-        put_type(inout o, in a, in source, in t, adts.try_get(i).unwrap_or(none()));
+        put_type(in world, inout o, in a, in source, in t, adts.try_get(i).unwrap_or(none()));
     }
 }
 
 // The 1-based index of `name` among the interned symbol names (a text of
 // names, each ended by a NUL byte), interning it first when it is new.
-fn intern(inout names: ChunkSeq[u8], in name: Slice[u8]) -> u64 {
+pub fn intern(inout names: ChunkSeq[u8], in name: Slice[u8]) -> u64 {
     let mut index: u64 = 0;
     let mut start: u64 = 0;
     for i in 0..names.len() {
@@ -354,11 +393,12 @@ fn same_range(in text: Slice[u8], from: u64, to: u64, in name: Slice[u8]) -> boo
 
 // The symbol table of the layouts: every field name of every struct, in the
 // order the layouts intern them (NUL-ended).
-fn symbol_table(in a: Ast, in adts: ChunkSeq[u32]) -> ChunkSeq[u8] {
-    let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+pub fn symbol_table(in a: Ast, in adts: ChunkSeq[u32], in initial: Slice[u8]) -> ChunkSeq[u8] {
+    let mut names = ChunkSeq::new[u8]();
+    names.extend(in initial);
     for k in 0..adts.len() {
         let n = adt_node(in a, adts.try_get(k).unwrap_or(none()));
-        if n.is_enum {
+        if n.is_enum || list_len(in a, n.generics) != 0 {
             continue;
         }
         let variant = variant_node(in a, list_at(in a, n.variants, 0));
@@ -388,7 +428,21 @@ fn put_names_json(inout o: ChunkSeq[u8], in names: ChunkSeq[u8]) {
     put(inout o, in "]}");
 }
 
-// One `LayoutDiagram` of a struct.
+pub fn span(inout o: ChunkSeq[u8], offset: u64, width: u64, endian: u64, symbol: u64) {
+    put(inout o, in "{\"byte_offset\":");
+    put_number(inout o, offset);
+    put(inout o, in ",\"byte_width\":");
+    put_number(inout o, width);
+    put(inout o, in ",\"cache_line_idx\":");
+    put_number(inout o, offset / CACHE_LINE_BYTES);
+    put(inout o, in ",\"endian_tag\":");
+    put_number(inout o, endian);
+    put(inout o, in ",\"is_hot_tile_col\":0,\"field_sym_id\":");
+    put_number(inout o, symbol);
+    put(inout o, in "}");
+}
+
+// One native layout diagram.
 fn put_layout_object(inout o: ChunkSeq[u8], in a: Ast, id: u32, in names: ChunkSeq[u8]) {
     let n = adt_node(in a, id);
     let name = name_text(in a, n.name);
@@ -407,15 +461,7 @@ fn put_layout_object(inout o: ChunkSeq[u8], in a: Ast, id: u32, in names: ChunkS
         let fname = name_text(in a, f.name);
         let sym = lookup(in names, in fname.as_bytes());
         let bytes = field_bytes(in a, f.ty);
-        put(inout o, in "{\"byte_offset\":");
-        put_number(inout o, offset);
-        put(inout o, in ",\"byte_width\":");
-        put_number(inout o, bytes);
-        put(inout o, in ",\"cache_line_idx\":");
-        put_number(inout o, offset / CACHE_LINE_BYTES);
-        put(inout o, in ",\"endian_tag\":0,\"is_hot_tile_col\":0,\"field_sym_id\":");
-        put_number(inout o, sym);
-        o.push(125);
+        span(inout o, offset, bytes, @vesper/doc::visual::ENDIAN_NATIVE, sym);
         offset = wrapping_add(offset, bytes);
     }
     put(inout o, in "]}");
@@ -424,15 +470,40 @@ fn put_layout_object(inout o: ChunkSeq[u8], in a: Ast, id: u32, in names: ChunkS
 // `visuals.symbols` and `visuals.layouts`: the layout diagram of every struct
 // (an enum has no single byte ruler and is left out) and the symbols its
 // field names intern, written as the members up to and including `layouts`.
-pub fn put_visuals(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
-    let names = symbol_table(in a, in adts);
+fn omissions(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
+    let start = o.len();
+    for i in 0..adts.len() {
+        let n = adt_node(in a, adts.try_get(i).unwrap_or(none()));
+        let generic = list_len(in a, n.generics) != 0;
+        if (n.is_enum && n.mode != MODE_LINEAR) || (!n.is_enum && !generic) {
+            continue;
+        }
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in name_text(in a, n.name).as_bytes());
+        put(inout message, in ": ");
+        put(inout message, in if generic { GENERIC_LAYOUT } else { ENUM_LAYOUT });
+        if start != o.len() {
+            o.push(JSON_COMMA);
+        }
+        put_json_string(inout o, in message.as_slice());
+    }
+}
+
+pub fn put_visuals(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in adts: ChunkSeq[u32],
+    in names: ChunkSeq[u8],
+    in wire: Slice[u8]
+) {
     put(inout o, in "{\"symbols\":");
     put_names_json(inout o, in names);
     put(inout o, in ",\"layouts\":[");
-    let mut first = true;
+    o.extend(in wire);
+    let mut first = wire.len() == 0;
     for k in 0..adts.len() {
         let id = adts.try_get(k).unwrap_or(none());
-        if adt_node(in a, id).is_enum {
+        if adt_node(in a, id).is_enum || list_len(in a, adt_node(in a, id).generics) != 0 {
             continue;
         }
         if !first {
@@ -441,88 +512,11 @@ pub fn put_visuals(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
         first = false;
         put_layout_object(inout o, in a, id, in names);
     }
+    put(inout o, in "],\"unsupported_layouts\":[");
+    omissions(inout o, in a, in adts);
     put(inout o, in "],");
 }
 
-// `<section id="codex-layouts">` of the page: a heading, the ruler and the
-// record table of every struct layout. `false` when a ruler cannot be drawn
-// (the page then says why; this slice leaves such a page to Rust).
-pub fn put_layout_section(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) -> bool {
-    let names = symbol_table(in a, in adts);
-    put(inout o, in "<section id=\"codex-layouts\"><h2>Byte layouts</h2>");
-    for k in 0..adts.len() {
-        let id = adts.try_get(k).unwrap_or(none());
-        let n = adt_node(in a, id);
-        if n.is_enum {
-            continue;
-        }
-        let name = name_text(in a, n.name);
-        let bytes = layout_bytes(in a, id);
-        put(inout o, in "<article><h3>");
-        o.extend(in name.as_bytes());
-        put(inout o, in " (native ABI layout, ");
-        put_number(inout o, bytes);
-        put(inout o, in " bytes, align 8)</h3>");
-        let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put(inout request, in "{\"diagram\":");
-        put_layout_object(inout request, in a, id, in names);
-        put(inout request, in ",\"symbols\":");
-        put_names_json(inout request, in names);
-        request.push(125);
-        let svg = layout_svg(in request.as_slice());
-        if svg.try_get(0).unwrap_or(1) != RESULT_OK {
-            return false;
-        }
-        extend_range(inout o, in svg.as_slice(), 1, svg.len());
-        put(
-            inout o,
-            in "<table><tr><th>Field</th><th>Offset</th><th>Width</th><th>Line</th><th>Endian</th><th>Record</th></tr>"
-        );
-        let variant = variant_node(in a, list_at(in a, n.variants, 0));
-        let mut offset: u64 = 0;
-        for i in 0..list_len(in a, variant.fields) {
-            let f = field_node(in a, list_at(in a, variant.fields, i));
-            let fname = name_text(in a, f.name);
-            let width = field_bytes(in a, f.ty);
-            let sym = lookup(in names, in fname.as_bytes());
-            put(inout o, in "<tr><td>");
-            o.extend(in fname.as_bytes());
-            put(inout o, in "</td><td>");
-            put_number(inout o, offset);
-            put(inout o, in "</td><td>");
-            put_number(inout o, width);
-            put(inout o, in "</td><td>");
-            put_number(inout o, offset / CACHE_LINE_BYTES);
-            put(inout o, in "</td><td>native</td><td><code>");
-            put_record_hex(inout o, offset, width, sym);
-            put(inout o, in "</code></td></tr>");
-            offset = wrapping_add(offset, width);
-        }
-        put(inout o, in "</table></article>");
-    }
-    true
-}
-
-// The 16-byte span record of the page, as lowercase hex: offset, width
-// (little-endian words), the cache line (two bytes), the endian and hot
-// tile bytes (both 0) and the symbol (a word).
-fn put_record_hex(inout o: ChunkSeq[u8], offset: u64, width: u64, sym: u64) {
-    put_le_hex(inout o, offset, 4);
-    put_le_hex(inout o, width, 4);
-    put_le_hex(inout o, offset / CACHE_LINE_BYTES, 2);
-    put_le_hex(inout o, 0, 2);
-    put_le_hex(inout o, sym, 4);
-}
-
-fn put_le_hex(inout o: ChunkSeq[u8], value: u64, bytes: u64) {
-    let mut rest = value;
-    for _i in 0..bytes {
-        push_hex_byte(inout o, wrapping_u8(rest & 255));
-        rest = rest >> 8;
-    }
-}
-
-// The 1-based index of `name` among the interned names, 0 when absent.
 fn lookup(in names: ChunkSeq[u8], in name: Slice[u8]) -> u64 {
     let mut index: u64 = 0;
     let mut start: u64 = 0;
@@ -536,40 +530,4 @@ fn lookup(in names: ChunkSeq[u8], in name: Slice[u8]) -> u64 {
         }
     }
     0
-}
-
-// The badge of every type, as `put_badges` writes a function's.
-pub fn put_type_badges(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32], leading: bool) {
-    for i in 0..adts.len() {
-        if i != 0 || !leading {
-            o.push(JSON_COMMA);
-        }
-        let name = adt_name(in a, adts.try_get(i).unwrap_or(none()));
-        put(inout o, in "{\"item\":");
-        put_json_string(inout o, in name.as_bytes());
-        put(inout o, in ",\"kind\":\"type\",\"anchors\":[],\"level\":\"unverified\",");
-        put(inout o, in "\"reason\":\"no @proof anchor\",\"evidence\":[],\"certificates\":[]}");
-    }
-}
-
-// `heatmaps.unsupported`: the types no function uses (every type, while no
-// function of this slice names one) and the enums.
-pub fn put_type_heatmaps(inout o: ChunkSeq[u8], in a: Ast, in adts: ChunkSeq[u32]) {
-    for i in 0..adts.len() {
-        if i != 0 {
-            o.push(JSON_COMMA);
-        }
-        let id = adts.try_get(i).unwrap_or(none());
-        let n = adt_node(in a, id);
-        let name = adt_name(in a, id);
-        put(inout o, in "[");
-        put_json_string(inout o, in name.as_bytes());
-        o.push(JSON_COMMA);
-        if n.is_enum {
-            put_json_string(inout o, in NOTE_ENUM.as_bytes());
-        } else {
-            put_json_string(inout o, in NOTE_NO_USER.as_bytes());
-        }
-        o.push(JSON_CLOSE_BRACKET);
-    }
 }

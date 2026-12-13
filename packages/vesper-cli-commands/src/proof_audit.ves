@@ -4,12 +4,17 @@
 use @vesper/driver::{Args, args_count, eq};
 use @vesper/proof-audit::{run as audit_run};
 use @vesper/proof-audit::strs::{Strs, strs_new, push as strs_push};
+use self::doc_store::{certificates, downloads, store_path};
+use self::doc_audit::{parse_audit};
 use super::{PrintFailed, arg, byte_at, print, fail, stdout_stream};
+
+const STORE: Str = "--store";
+const JSON: Str = "--json";
 
 fn print_proof_audit_help() eff [Ffi[StdFs], Fail[PrintFailed]] {
     print(
         stdout_stream(),
-        in "Usage: vesper proof-audit <Module> --root <artifact-directory> --theorem <Qualified.name> [--theorem ...] [--allow-axiom <Name>] [--lean <path>] [--timeout <seconds>] [--macro-provenance <manifest.json>] [--json]\n\nReplay existing local Lean 4.35.0 artifacts through the kernel and audit named theorems.\nArtifact imports disable package environment extensions and plugins.\nThe selected Lean toolchain and artifact parser remain trusted; this is not an OS sandbox, provenance certificate or reusable proof-cache approval.\nThe default axiom policy is empty; sorryAx, compiler-trust axioms, and generated _native axioms are always forbidden.\nA theorem that depends on macro-expanded definitions (those with `$macro_provenance` markers, see `vesper forge lean`) is rejected unless --macro-provenance names the matching provenance manifest.\n"
+        in "Usage: vesper proof-audit <Module> --root <artifact-directory> --theorem <Qualified.name> [--theorem ...] [--allow-axiom <Name>] [--lean <path>] [--timeout <seconds>] [--macro-provenance <manifest.json>] [--json] [--store DIR|default]\n\nWith --store, print JSON and publish the accepted audit and matching .olean files to Loom CAS.\nReplay existing local Lean 4.35.0 artifacts through the kernel and audit named theorems.\nArtifact imports disable package environment extensions and plugins.\nThe selected Lean toolchain and artifact parser remain trusted; this is not an OS sandbox, provenance certificate or reusable proof-cache approval.\nThe default axiom policy is empty; sorryAx, compiler-trust axioms, and generated _native axioms are always forbidden.\nA theorem that depends on macro-expanded definitions (those with `$macro_provenance` markers, see `vesper forge lean`) is rejected unless --macro-provenance names the matching provenance manifest.\n"
             .as_bytes()
     );
 }
@@ -141,9 +146,49 @@ pub fn audit_args(in args: Args, n: u64) -> Strs {
 // Run the audit and print its report, or fail with its error.
 fn run_audit(
     in args: Args,
-    n: u64
+    n: u64,
+    store_at: u64,
+    root_at: u64
 ) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Fail[PrintFailed]] {
-    let outcome = audit_run(in audit_args(in args, n));
+    let mut input = strs_new();
+    for i in 1..n {
+        if store_at != 0 && (i == store_at || i == wrapping_add(store_at, 1)) {
+            continue;
+        }
+        let value = arg(in args, i);
+        strs_push(inout input, in value.as_slice());
+    }
+    if store_at != 0 {
+        strs_push(inout input, in JSON.as_bytes());
+    }
+    let outcome = audit_run(in input);
+    if store_at != 0 && !outcome.failed {
+        let store = arg(in args, wrapping_add(store_at, 1));
+        let dir = match store_path(sink store) {
+            Option::Some(v) => v,
+            Option::None => return fail(in "cannot determine default store".as_bytes()),
+        };
+        let root = arg(in args, root_at);
+        let audit = match parse_audit(in outcome.r#out.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return fail(in "invalid proof audit report".as_bytes()),
+        };
+        let mut links = ChunkSeq::new[u8]();
+        let mut files = downloads(false);
+        if !certificates(
+            in audit,
+            in outcome.r#out.as_slice(),
+            in dir.as_slice(),
+            in root.as_slice(),
+            inout files,
+            inout links
+        ) {
+            return fail(
+                in "cannot store audit or .olean bytes differ from the audited size/BLAKE3"
+                    .as_bytes()
+            );
+        }
+    }
     print(stdout_stream(), in outcome.r#out.as_slice());
     if outcome.failed {
         return fail(in outcome.err.as_slice());
@@ -158,6 +203,8 @@ pub fn run_proof_audit(
     let mut has_module = false;
     let mut module: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_root = false;
+    let mut root_at = 0u64;
+    let mut store_at = 0u64;
     let mut has_theorem = false;
     let mut has_lean = false;
     let mut has_timeout = false;
@@ -181,6 +228,20 @@ pub fn run_proof_audit(
                 return fail(in "--root requires a directory".as_bytes());
             }
             has_root = true;
+            root_at = i;
+        } else if eq(in arg_text, in STORE) {
+            if store_at != 0 {
+                return fail(in "--store may only be specified once".as_bytes());
+            }
+            store_at = i;
+            i = wrapping_add(i, 1);
+            if i >= n {
+                return fail(in "--store requires a directory or 'default'".as_bytes());
+            }
+            let dir = arg(in args, i);
+            if dir.len() == 0 {
+                return fail(in "--store requires a directory or 'default'".as_bytes());
+            }
         } else if eq(in arg_text, in "--theorem") || eq(in arg_text, in "--allow-axiom") {
             let is_theorem = eq(in arg_text, in "--theorem");
             i = wrapping_add(i, 1);
@@ -233,7 +294,7 @@ pub fn run_proof_audit(
                 return fail(in "--timeout must be between 1 and 300 seconds".as_bytes());
             }
             has_timeout = true;
-        } else if eq(in arg_text, in "--json") {
+        } else if eq(in arg_text, in JSON) {
             // Read by @vesper/proof-audit.
         } else if eq(in arg_text, in "--macro-provenance") {
             if has_macro_prov {
@@ -275,5 +336,5 @@ pub fn run_proof_audit(
     if !has_root {
         return fail(in "proof-audit requires --root".as_bytes());
     }
-    run_audit(in args, n)
+    run_audit(in args, n, store_at, root_at)
 }

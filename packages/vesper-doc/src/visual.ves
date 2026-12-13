@@ -7,13 +7,14 @@ use self::page::{
     NO_LIMIT,
     SERDE_JSON_NESTING,
     escape_char,
+    escape_range,
     escape_string_token,
     field,
     put,
     string_field,
 };
 
-const CACHE_LINE_BYTES: u64 = 64;
+pub const CACHE_LINE_BYTES: u64 = 64;
 const MAX_LAYOUT_LINES: u64 = 64;
 const MAX_DIAGRAM_BYTES: u64 = 65536;
 const U32_MAX: u64 = 4294967295;
@@ -31,10 +32,10 @@ const FIELD_LABEL_BASELINE_PX: u64 = 12;
 const GLYPH_PX: u64 = 5;
 const MIN_TRUNCATED_LABEL_CHARS: u64 = 2;
 
-const ENDIAN_ZERO_PAD: u64 = 3;
-const ENDIAN_NATIVE: u64 = 0;
-const ENDIAN_LITTLE: u64 = 1;
-const ENDIAN_BIG: u64 = 2;
+pub const ENDIAN_ZERO_PAD: u64 = 3;
+pub const ENDIAN_NATIVE: u64 = 0;
+pub const ENDIAN_LITTLE: u64 = 1;
+pub const ENDIAN_BIG: u64 = 2;
 
 const FILL_NATIVE: Str = "#d9e2f1";
 const FILL_LITTLE: Str = "#cfe8d4";
@@ -361,6 +362,16 @@ pub fn render_layout_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) -> 
             return false;
         },
     };
+    render_diagram(inout r#out, in doc, in json, diagram_idx, symbols_idx)
+}
+
+fn render_diagram(
+    inout r#out: ChunkSeq[u8],
+    in doc: Doc,
+    in json: Slice[u8],
+    diagram_idx: u64,
+    symbols_idx: u64
+) -> bool {
     let name_tok = match string_field(in doc, in json, diagram_idx, "name") {
         Some(t) => t,
         None => {
@@ -565,6 +576,123 @@ pub fn render_layout_svg_json(inout r#out: ChunkSeq[u8], in json: Slice[u8]) -> 
 
     put(inout r#out, "</svg>");
     true
+}
+
+// The span table and SVG are views of the same serialized diagram. The
+// record is little endian, independent of the host and the field's endian.
+const WORD_BYTES: u64 = 4;
+const LINE_BYTES: u64 = 2;
+const BYTE_BASE: u64 = 256;
+const HEX_BASE: u64 = 16;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const WIRE_SOURCE: Str = "wire";
+
+fn hex_digit(in digits: Slice[u8], index: u64) -> u8 {
+    digits.try_get(index).unwrap_or(0)
+}
+
+fn record_bytes(inout o: ChunkSeq[u8], value: u64, n: u64) {
+    let mut v = value;
+    for _i in 0..n {
+        let b = v % BYTE_BASE;
+        o.push(hex_digit(in HEX_DIGITS.as_bytes(), b / HEX_BASE));
+        o.push(hex_digit(in HEX_DIGITS.as_bytes(), b % HEX_BASE));
+        v = v / BYTE_BASE;
+    }
+}
+
+fn number(in d: Doc, in b: Slice[u8], i: u64, in key: Str) -> Option[u64] {
+    let t = tok(in d.tokens, field(in d, in b, i, in key)?);
+    if t.kind != Kind::Number {
+        return None;
+    }
+    Some(parse_u64(in b, t))
+}
+
+pub fn layout_section(inout o: ChunkSeq[u8], in b: Slice[u8]) -> Option[bool] {
+    let mut d = doc_new();
+    if !parse_doc(inout d, in b) {
+        return None;
+    }
+    let syms = field(in d, in b, 0, in "symbols")?;
+    let names = collect_symbol_tokens(in d, in b, syms);
+    let layouts = field(in d, in b, 0, in "layouts")?;
+    let mut i = wrapping_add(layouts, 1);
+    put(inout o, in "<section id=\"codex-layouts\"><h2>Byte layouts</h2>");
+    while i < tok(in d.tokens, layouts).next {
+        put(inout o, in "<article><h3>");
+        let name = string_field(in d, in b, i, in "name")?;
+        escape_string_token(inout o, in b, name);
+        let source = string_field(in d, in b, i, in "source")?;
+        if @vesper/serde::string_equals(
+            in b[wrapping_add(source.start, 1)..wrapping_sub(source.end, 1)],
+            in WIRE_SOURCE.as_bytes()
+        ) {
+            put(inout o, in " (wire layout, ");
+        } else {
+            put(inout o, in " (native ABI layout, ");
+        }
+        let bytes = number(in d, in b, i, in "bytes")?;
+        put_u64(inout o, bytes);
+        put(inout o, in " bytes, align ");
+        let alignment = number(in d, in b, i, in "alignment")?;
+        put_u64(inout o, alignment);
+        put(inout o, in ")</h3>");
+        let mut svg = ChunkSeq::new[u8]();
+        if render_diagram(inout svg, in d, in b, i, syms) {
+            o.extend(in svg.as_slice());
+        } else {
+            put(inout o, in "<p>Diagram omitted: ");
+            escape_range(inout o, in svg.as_slice(), 0, svg.len());
+            put(inout o, in "</p>");
+        }
+        put(
+            inout o,
+            in "<table><tr><th>Field</th><th>Offset</th><th>Width</th><th>Line</th><th>Endian</th><th>Record</th></tr>"
+        );
+        let spans = field(in d, in b, i, in "spans")?;
+        let mut j = wrapping_add(spans, 1);
+        while j < tok(in d.tokens, spans).next {
+            let offset = number(in d, in b, j, in "byte_offset")?;
+            let width = number(in d, in b, j, in "byte_width")?;
+            let line = number(in d, in b, j, in "cache_line_idx")?;
+            let endian = number(in d, in b, j, in "endian_tag")?;
+            let hot = number(in d, in b, j, in "is_hot_tile_col")?;
+            let symbol = number(in d, in b, j, in "field_sym_id")?;
+            put(inout o, in "<tr><td>");
+            let name_token = lookup_symbol_token(in names, symbol)?;
+            escape_string_token(inout o, in b, tok(in d.tokens, name_token));
+            put(inout o, in "</td><td>");
+            put_u64(inout o, offset);
+            put(inout o, in "</td><td>");
+            put_u64(inout o, width);
+            put(inout o, in "</td><td>");
+            put_u64(inout o, line);
+            put(inout o, in "</td><td>");
+            put(inout o, in endian_label(endian));
+            put(inout o, in "</td><td><code>");
+            record_bytes(inout o, offset, WORD_BYTES);
+            record_bytes(inout o, width, WORD_BYTES);
+            record_bytes(inout o, line, LINE_BYTES);
+            record_bytes(inout o, endian, 1);
+            record_bytes(inout o, hot, 1);
+            record_bytes(inout o, symbol, WORD_BYTES);
+            put(inout o, in "</code></td></tr>");
+            j = tok(in d.tokens, j).next;
+        }
+        put(inout o, in "</table></article>");
+        i = tok(in d.tokens, i).next;
+    }
+    let omitted = field(in d, in b, 0, in "unsupported_layouts")?;
+    let mut j = wrapping_add(omitted, 1);
+    while j < tok(in d.tokens, omitted).next {
+        let reason = tok(in d.tokens, j);
+        put(inout o, in "<p>Layout unavailable: ");
+        escape_string_token(inout o, in b, reason);
+        put(inout o, in "</p>");
+        j = reason.next;
+    }
+    Some(true)
 }
 
 fn seq_contains(in seq: ChunkSeq[u64], val: u64) -> bool {

@@ -1,0 +1,413 @@
+// Portable subset of Loom CAS v1 for the CLI, including the WASI driver
+// which has StdFs but no native CasSys. Use the canonical codec for the
+// derivation key and object domains. No repair, replacement or cache grant.
+use @vesper/loom-cas-codec::DrvErr;
+use @vesper/loom-cas-codec::drv::drv_encode_into;
+use @vesper/loom-cas-codec::id::{context, DERIVATION_CONTEXT};
+use @vesper-std/hash::blake3::{Digest, blake3, blake3_derive_key, digest_bytes, digest_hex};
+use @vesper-std/bytes::ascii::{BACKSLASH, COLON, COMMA, DOT, NUL, SLASH};
+use @vesper-std/fs::{
+    IoError, already_exists, create_dir, create_dir_all_path, create_new, kind_dir, not_found,
+    read_nofollow_limit, symlink_metadata_path
+};
+use @vesper/proof-audit::strs::{Strs, byte, contains, count, get, push, put_str, strs_new};
+use self::{join, json_string, push_decimal, same};
+use self::doc_audit::Audit;
+use self::verification_store::default_store;
+use @vesper-std/env::{os, os_windows};
+
+const DEFAULT_STORE: Str = "default";
+
+pub fn store_path(sink path: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+    if same(in path.as_slice(), in DEFAULT_STORE.as_bytes()) {
+        return default_store(os() == os_windows());
+    }
+    Option::Some(path)
+}
+
+const ARTIFACT: u8 = 3;
+const BLOB: u8 = 1;
+const ID_PREFIX: Str = "b3v1:artifact:blob:";
+const OBJECTS: Str = "objects/v1/artifact/blob";
+const DERIVATIONS: Str = "derivations/v1";
+const SHARD_LEN: u64 = 2;
+const RECORD_MAGIC: Str = "VLDR";
+const RECORD_SCHEMA: u8 = 1;
+const HEADER: u64 = 8;
+const ID_LEN: u64 = 34;
+const TAGS: u64 = 2;
+const BODY: u64 = HEADER + ID_LEN;
+const BUILDER: Str = "vesper-codex-olean";
+const VERSION: Str = "1";
+const OPTIONS: u64 = 5;
+const INPUTS: u64 = 1;
+const MAX_OLEAN: u64 = 268435456;
+const MAX_PATH: u64 = 1024;
+
+pub fn bounded(in path: Slice[u8], limit: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let f = read_nofollow_limit(in path, wrapping_add(limit, 1));
+        if f.id.regular && f.id.size <= limit && f.id.size == f.bytes.len() {
+            Option::Some(f.bytes)
+        } else {
+            Option::None
+        }
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn directory(in path: Slice[u8], create: bool) -> bool eff [Ffi[StdFs]] {
+    if create {
+        let dir = match String::from_utf8(in path) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let ok = handle Fail[IoError] in {
+            create_dir(in dir.as_str());
+            true
+        } with {
+            return v => v,
+            raise(e, _) => e.kind == already_exists(),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    handle Fail[IoError] in {
+        symlink_metadata_path(in path).kind == kind_dir()
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn absent(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let _ = symlink_metadata_path(in path);
+        false
+    } with {
+        return v => v,
+        raise(e, _) => e.kind == not_found(),
+    }
+}
+
+// Reject traversal and symlinks, including intermediate components.
+fn safe(in root: Slice[u8], in path: Slice[u8], create: bool) -> bool eff [Ffi[StdFs]] {
+    if path.len() == 0 || path.len() > MAX_PATH {
+        return false;
+    }
+    let mut from = 0u64;
+    for i in 0..wrapping_add(path.len(), 1) {
+        let b = byte(in path, i);
+        if i == path.len() || b == SLASH {
+            if i == from || byte(in path, from) == DOT {
+                return false;
+            }
+            if i < path.len() {
+                let dir = join(in root, in path[0..i], false);
+                if !directory(in dir.as_slice(), create) {
+                    return false;
+                }
+            }
+            from = wrapping_add(i, 1);
+        } else if b == NUL || b == BACKSLASH || b == COLON {
+            return false;
+        }
+    }
+    true
+}
+
+fn hex(hash: Digest) -> String {
+    let mut result = String::new();
+    digest_hex(hash, inout result);
+    result
+}
+
+fn shard(in base: Str, hash: Digest) -> ChunkSeq[u8] {
+    let name = hex(hash);
+    let bytes = name.as_bytes();
+    let dir = join(in base.as_bytes(), in bytes[0..SHARD_LEN], false);
+    join(in dir.as_slice(), in name.as_bytes(), false)
+}
+
+fn blob(in data: Slice[u8]) -> Digest {
+    blake3_derive_key(in context(ARTIFACT, BLOB), in data)
+}
+
+fn id(hash: Digest) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    result.push(ARTIFACT);
+    result.push(BLOB);
+    digest_bytes(hash, inout result);
+    result
+}
+
+// Create exclusively. A concurrent or repeated write is accepted only
+// after reading back the identical bytes.
+fn save(in store: Slice[u8], in rel: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if !safe(in store, in rel, true) {
+        return false;
+    }
+    let path = join(in store, in rel, false);
+    let name = match String::from_utf8(in path.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let ok = handle Fail[IoError] in {
+        create_new(in name.as_str(), in data);
+        true
+    } with {
+        return v => v,
+        raise(e, _) => e.kind == already_exists(),
+    };
+    if !ok {
+        return false;
+    }
+    match bounded(in path.as_slice(), data.len()) {
+        Option::Some(actual) => same(in data, in actual.as_slice()),
+        Option::None => false,
+    }
+}
+
+fn encoding(
+    in a: Audit,
+    report: Digest,
+    in path: Slice[u8],
+    size: u64,
+    in hash: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut fields = strs_new();
+    let mut bytes = ChunkSeq::new[u8]();
+    push_decimal(inout bytes, size);
+    push(inout fields, in BUILDER.as_bytes());
+    push(inout fields, in VERSION.as_bytes());
+    push(inout fields, in "artifact_inventory_blake3".as_bytes());
+    push(inout fields, in a.inventory.as_slice());
+    push(inout fields, in "blake3".as_bytes());
+    push(inout fields, in hash);
+    push(inout fields, in "bytes".as_bytes());
+    push(inout fields, in bytes.as_slice());
+    push(inout fields, in "module".as_bytes());
+    push(inout fields, in a.module.as_slice());
+    push(inout fields, in "path".as_bytes());
+    push(inout fields, in path);
+    push(inout fields, in "proof_audit".as_bytes());
+    let input = id(report);
+    let mut info = 0u64;
+    handle Fail[DrvErr] in {
+        drv_encode_into(
+            ARTIFACT,
+            false,
+            OPTIONS,
+            INPUTS,
+            in fields.bytes.as_slice(),
+            in fields.ends.as_slice(),
+            in input.as_slice(),
+            inout info
+        )
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+fn record(hash: Digest, in enc: Slice[u8]) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    put_str(inout data, in RECORD_MAGIC);
+    data.push(RECORD_SCHEMA);
+    data.resize(HEADER, 0);
+    let object = id(hash);
+    data.extend(in object.as_slice());
+    data.extend(in enc);
+    data
+}
+
+fn fetch(
+    in store: Slice[u8],
+    in rel: Slice[u8],
+    in enc: Slice[u8],
+    size: u64
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !safe(in store, in rel, false) {
+        return Option::None;
+    }
+    let path = join(in store, in rel, false);
+    let n = wrapping_add(BODY, enc.len());
+    let data = match bounded(in path.as_slice(), n) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    if data.len() != n {
+        return Option::None;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    @vesper/loom-cas-codec::id::hex_into(in data[wrapping_add(HEADER, TAGS)..BODY], inout name);
+    let dir = join(in OBJECTS.as_bytes(), in name[0..SHARD_LEN], false);
+    let obj = join(in dir.as_slice(), in name.as_slice(), false);
+    if !safe(in store, in obj.as_slice(), false) {
+        return Option::None;
+    }
+    let file = join(in store, in obj.as_slice(), false);
+    let bytes = match bounded(in file.as_slice(), size) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let expected = record(blob(in bytes.as_slice()), in enc);
+    if !same(in data.as_slice(), in expected.as_slice()) {
+        return Option::None;
+    }
+    Option::Some(bytes)
+}
+
+// Only bundle builds keep a snapshot of the checked bytes. Never reopen a
+// CAS object between verifying a certificate and writing its download.
+pub struct Downloads {
+    enabled: bool,
+    names: Strs,
+    data: Strs
+}
+
+pub fn downloads(enabled: bool) -> Downloads {
+    Downloads { enabled: enabled, names: strs_new(), data: strs_new() }
+}
+
+pub const CERT_DIR: Str = "certs";
+
+pub fn certificates(
+    in a: Audit,
+    in report: Slice[u8],
+    in store: Slice[u8],
+    in root: Slice[u8],
+    inout files: Downloads,
+    inout links: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let publish = root.len() != 0;
+    if !a.eligible || count(in a.paths) == 0 {
+        return !publish;
+    }
+    let report_hash = blob(in report);
+    let input = shard(in OBJECTS, report_hash);
+    if publish {
+        let ready = handle Fail[IoError] in {
+            create_dir_all_path(in store);
+            true
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        };
+        if !ready
+            || !directory(in root, false)
+            || !directory(in store, false)
+            || !save(in store, in input.as_slice(), in report)
+        {
+            return false;
+        }
+    } else if !directory(in store, false) {
+        return false;
+    }
+    let mut total = 0u64;
+    for i in 0..count(in a.paths) {
+        let path = get(in a.paths, i);
+        let size = a.sizes.try_get(i).unwrap_or(0);
+        let hash = get(in a.digests, i);
+        if size > MAX_OLEAN || wrapping_add(total, size) > MAX_OLEAN {
+            return false;
+        }
+        total = wrapping_add(total, size);
+        let enc = encoding(in a, report_hash, in path.as_slice(), size, in hash.as_slice());
+        if enc.len() == 0 {
+            return false;
+        }
+        let key = blake3_derive_key(in DERIVATION_CONTEXT, in enc.as_slice());
+        let rel = shard(in DERIVATIONS, key);
+        let dest = join(in store, in rel.as_slice(), false);
+        let missing = absent(in dest.as_slice());
+        let mut href = ChunkSeq::new[u8]();
+        let mut object_id = ChunkSeq::new[u8]();
+        if publish || !missing {
+            let found = if publish {
+                if !safe(in root, in path.as_slice(), false) {
+                    return false;
+                }
+                let source = join(in root, in path.as_slice(), false);
+                bounded(in source.as_slice(), size)
+            } else {
+                let input_path = join(in store, in input.as_slice(), false);
+                if !safe(in store, in input.as_slice(), false) {
+                    return false;
+                }
+                let exact = match bounded(in input_path.as_slice(), report.len()) {
+                    Option::Some(v) => same(in v.as_slice(), in report),
+                    Option::None => false,
+                };
+                if !exact {
+                    return false;
+                }
+                fetch(in store, in rel.as_slice(), in enc.as_slice(), size)
+            };
+            let data = match found {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if data.len() != size
+                || !same(in hex(blake3(in data.as_slice())).as_bytes(), in hash.as_slice())
+            {
+                return false;
+            }
+            let object = blob(in data.as_slice());
+            if publish {
+                let bytes = record(object, in enc.as_slice());
+                let file = shard(in OBJECTS, object);
+                if !save(in store, in file.as_slice(), in data.as_slice())
+                    || !save(in store, in rel.as_slice(), in bytes.as_slice())
+                {
+                    return false;
+                }
+            }
+            if files.enabled {
+                put_str(inout href, in CERT_DIR);
+                href.push(SLASH);
+                href.extend(in hash.as_slice());
+                put_str(inout href, in ".olean");
+                if !contains(in files.names, in href.as_slice()) {
+                    if wrapping_add(files.data.bytes.len(), data.len()) > MAX_OLEAN {
+                        return false;
+                    }
+                    push(inout files.names, in href.as_slice());
+                    push(inout files.data, in data.as_slice());
+                }
+            }
+            put_str(inout object_id, in ID_PREFIX);
+            object_id.extend(in hex(object).as_bytes());
+        }
+        if links.len() != 0 {
+            links.push(COMMA);
+        }
+        put_str(inout links, in "{\"module\":");
+        json_string(inout links, in a.module.as_slice());
+        put_str(inout links, in ",\"artifact_inventory_blake3\":");
+        json_string(inout links, in a.inventory.as_slice());
+        put_str(inout links, in ",\"path\":");
+        json_string(inout links, in path.as_slice());
+        put_str(inout links, in ",\"bytes\":");
+        push_decimal(inout links, size);
+        put_str(inout links, in ",\"blake3\":");
+        json_string(inout links, in hash.as_slice());
+        if object_id.len() != 0 {
+            put_str(inout links, in ",\"status\":\"linked\",\"object_id\":");
+            json_string(inout links, in object_id.as_slice());
+        } else {
+            put_str(inout links, in ",\"status\":\"missing\",\"object_id\":null");
+        }
+        if href.len() == 0 {
+            put_str(inout links, in ",\"href\":null}");
+        } else {
+            put_str(inout links, in ",\"href\":");
+            json_string(inout links, in href.as_slice());
+            put_str(inout links, in "}");
+        }
+    }
+    true
+}

@@ -1,0 +1,319 @@
+// Linear obligation graph. A state key is the compact, fully instantiated
+// Type JSON, never a pretty-printed name. Number states from one, reserving
+// zero for discharge. A path to discharge is an existential result.
+use @vesper/ast::{Ast, TYPE_NAMED, list_at, list_len, none, type_at};
+use @vesper/check-collect::{Collected, name_text, nominal_mode, signature_mode};
+use @vesper/proof-audit::strs::{Strs, count, get, index_of, order, push, strs_new};
+use self::emit::{JSON_COMMA, put, put_json_string, put_number};
+use self::sets::{set_add, put_set_strings};
+use self::types::intern;
+use self::walk::{adt_node, fn_node, param_node};
+use self::report::{
+    put_type_text, put_type_json, pass_text, unsupported_contract, row_resumption, row_len,
+    MODE_LINEAR, LINEAR_TEXT, PASS_IN, PASS_INOUT, PASS_SINK
+};
+
+const TERMINAL: u64 = 0;
+const STEP_INOUT: u64 = 1;
+const STEP_DISCHARGE: u64 = 2;
+const STEP_SINK: u64 = 3;
+
+copy struct Edge {
+    source: u64,
+    dest: u64,
+    function: u32,
+    parameter: u64,
+    pass: u8
+}
+
+pub struct Graph {
+    keys: Strs,
+    labels: Strs,
+    edges: ChunkSeq[Edge],
+    omitted: ChunkSeq[u8]
+}
+
+fn state (inout g: Graph, in key: Slice[u8], in label: Slice[u8]) -> u64 {
+    match index_of(in g.keys, in key) {
+        Option::Some(i) => wrapping_add(i, 1),
+        Option::None => {
+            push(inout g.keys, in key);
+            push(inout g.labels, in label);
+            count(in g.keys)
+        },
+    }
+}
+
+fn named(inout g: Graph, in a: Ast, ty: u32) -> u64 {
+    if type_at(in a, ty).kind != TYPE_NAMED {
+        return TERMINAL;
+    }
+    let mut key = ChunkSeq::new[u8]();
+    let mut label = ChunkSeq::new[u8]();
+    put_type_json(inout key, in a, ty);
+    put_type_text(inout label, in a, ty);
+    state (inout g, in key.as_slice(), in label.as_slice())
+}
+
+fn omit(inout g: Graph, in name: Slice[u8], in suffix: Str) {
+    let mut note = ChunkSeq::new[u8]();
+    note.extend(in name);
+    put(inout note, in suffix);
+    set_add(inout g.omitted, in note.as_slice());
+}
+
+pub fn graph(
+    in world: Collected,
+    in a: Ast,
+    in adts: ChunkSeq[u32],
+    in functions: ChunkSeq[u32]
+) -> Graph {
+    let mut g = Graph {
+        keys: strs_new(),
+        labels: strs_new(),
+        edges: ChunkSeq::new[Edge](),
+        omitted: ChunkSeq::new[u8]()
+    };
+    // A declared but unused state is visible even when it has no transitions.
+    for k in 0..adts.len() {
+        let id = adts.try_get(k).unwrap_or(none());
+        let d = adt_node(in a, id);
+        let name = name_text(in a, d.name);
+        if list_len(in a, d.generics) == 0
+            && nominal_mode(in world, in a, id, in name.as_str()) == MODE_LINEAR
+        {
+            let mut key = ChunkSeq::new[u8]();
+            put(inout key, in "{\"Named\":[");
+            put_json_string(inout key, in name.as_bytes());
+            put(inout key, in ",[]]}");
+            let _ = state (inout g, in key.as_slice(), in name.as_bytes());
+        }
+    }
+    for k in 0..functions.len() {
+        let id = functions.try_get(k).unwrap_or(none());
+        let f = fn_node(in a, id);
+        let name = name_text(in a, f.name);
+        if unsupported_contract(in a, id) {
+            omit(inout g, in name.as_bytes(), in ": unsupported contract");
+            continue;
+        }
+        let mut owned: u64 = 0;
+        let mut sources = ChunkSeq::new[u64]();
+        for j in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, j));
+            let mut src = TERMINAL;
+            if signature_mode(in world, in a, none(), f.generics, p.ty) == MODE_LINEAR {
+                src = named(inout g, in a, p.ty);
+                if p.pass == PASS_SINK {
+                    owned = wrapping_add(owned, 1);
+                }
+                if p.pass != PASS_IN && src == TERMINAL {
+                    let mut note = ChunkSeq::new[u8]();
+                    note.extend(in name.as_bytes());
+                    put(inout note, in " parameter ");
+                    put_number(inout note, j);
+                    omit(inout g, in note.as_slice(), in ": non-nominal linear state");
+                }
+            }
+            sources.push(src);
+        }
+        let linear = signature_mode(in world, in a, none(), f.generics, f.result) == MODE_LINEAR;
+        let dest = if linear {
+            named(inout g, in a, f.result)
+        } else {
+            TERMINAL
+        };
+        for j in 0..sources.len() {
+            let src = sources.try_get(j).unwrap_or(TERMINAL);
+            let p = param_node(in a, list_at(in a, f.params, j));
+            if src == TERMINAL || p.pass == PASS_IN {
+                continue;
+            }
+            if p.pass == PASS_SINK {
+                if owned != 1 {
+                    omit(
+                        inout g,
+                        in name.as_bytes(),
+                        in ": multiple owned linear inputs make attribution ambiguous"
+                    );
+                    continue;
+                }
+                if linear && dest == TERMINAL {
+                    omit(inout g, in name.as_bytes(), in ": non-nominal linear result");
+                    continue;
+                }
+            }
+            let to = if p.pass == PASS_INOUT { src } else { dest };
+            g.edges.push(Edge { source: src, dest: to, function: id, parameter: j, pass: p.pass });
+        }
+    }
+    g
+}
+
+fn edge_at(in g: Graph, i: u64) -> Edge {
+    g.edges
+        .try_get(i)
+        .unwrap_or(Edge {
+            source: TERMINAL,
+            dest: TERMINAL,
+            function: none(),
+            parameter: 0,
+            pass: PASS_IN
+        })
+}
+
+fn key_json(inout o: ChunkSeq[u8], in g: Graph, id: u64) {
+    if id == TERMINAL {
+        put(inout o, in "null");
+    } else {
+        let item = get(in g.keys, wrapping_sub(id, 1));
+        put_json_string(inout o, in item.as_slice());
+    }
+}
+
+// Reverse traversal from the terminal vertex. Each vertex enters the
+// worklist once, including cycles containing inout self-edges.
+fn reachable(in g: Graph) -> ChunkSeq[bool] {
+    let mut seen = ChunkSeq::new[bool]();
+    seen.push(true);
+    for _ in 0..count(in g.keys) {
+        seen.push(false);
+    }
+    let mut pending = ChunkSeq::new[u64]();
+    pending.push(TERMINAL);
+    while pending.len() != 0 {
+        let id = pending.pop().unwrap_or(TERMINAL);
+        for i in 0..g.edges.len() {
+            let e = edge_at(in g, i);
+            if id == e.dest && !seen.try_get(e.source).unwrap_or(true) {
+                let _ = seen.try_set(e.source, true);
+                pending.push(e.source);
+            }
+        }
+    }
+    seen
+}
+
+pub fn document(inout o: ChunkSeq[u8], in a: Ast, in g: Graph) {
+    let sorted = order(in g.keys);
+    put(inout o, in "\"graph\":{\"states\":[");
+    for i in 0..sorted.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let key = get(in g.keys, sorted.try_get(i).unwrap_or(0));
+        put(inout o, in "{\"identity\":");
+        put_json_string(inout o, in key.as_slice());
+        put(inout o, in ",\"ty\":");
+        o.extend(in key.as_slice());
+        put(inout o, in "}");
+    }
+    put(inout o, in "],\"edges\":[");
+    for i in 0..g.edges.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let e = edge_at(in g, i);
+        put(inout o, in "{\"from\":");
+        key_json(inout o, in g, e.source);
+        put(inout o, in ",\"function\":");
+        put_json_string(inout o, in name_text(in a, fn_node(in a, e.function).name).as_bytes());
+        put(inout o, in ",\"parameter\":");
+        put_number(inout o, e.parameter);
+        put(inout o, in ",\"pass\":");
+        put_json_string(inout o, in pass_text(e.pass).as_bytes());
+        put(inout o, in ",\"to\":");
+        key_json(inout o, in g, e.dest);
+        put(inout o, in "}");
+    }
+    put(inout o, in "],\"omitted\":[");
+    put_set_strings(inout o, in g.omitted.as_slice());
+    put(inout o, in "]},\"reachability\":[");
+    let seen = reachable(in g);
+    for i in 0..sorted.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let id = wrapping_add(sorted.try_get(i).unwrap_or(0), 1);
+        put(inout o, in "{\"identity\":");
+        key_json(inout o, in g, id);
+        put(inout o, in ",\"terminal_path_exists\":");
+        put(
+            inout o,
+            in if seen.try_get(id).unwrap_or(false) {
+                "true}"
+            } else {
+                "false}"
+            }
+        );
+    }
+    put(inout o, in "],");
+}
+
+pub fn visuals(inout names: ChunkSeq[u8], in a: Ast, in g: Graph) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let sorted = order(in g.keys);
+    let mut ids = ChunkSeq::new[u64]();
+    ids.push(TERMINAL);
+    for _ in 0..sorted.len() {
+        ids.push(TERMINAL);
+    }
+    for i in 0..sorted.len() {
+        let pos = sorted.try_get(i).unwrap_or(0);
+        let key = get(in g.keys, pos);
+        let sym = intern(inout names, in key.as_slice());
+        let _ = ids.try_set(wrapping_add(pos, 1), sym);
+    }
+    put(inout o, in "\"typestate_edges\":[");
+    for i in 0..g.edges.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let e = edge_at(in g, i);
+        let name = name_text(in a, fn_node(in a, e.function).name);
+        let method = intern(inout names, in name.as_bytes());
+        let mut linear = false;
+        for j in 0..row_len(in a, e.function) {
+            if row_resumption(in a, e.function, j) == LINEAR_TEXT {
+                linear = true;
+            }
+        }
+        let tag = if e.pass == PASS_INOUT {
+            STEP_INOUT
+        } else if e.dest == TERMINAL {
+            STEP_DISCHARGE
+        } else {
+            STEP_SINK
+        };
+        put(inout o, in "{\"from_typestate_sym\":");
+        put_number(inout o, ids.try_get(e.source).unwrap_or(TERMINAL));
+        put(inout o, in ",\"method_sym\":");
+        put_number(inout o, method);
+        put(inout o, in ",\"pass_mode_tag\":");
+        put_number(inout o, tag);
+        put(inout o, in ",\"to_typestate_opt\":");
+        put_number(inout o, ids.try_get(e.dest).unwrap_or(TERMINAL));
+        put(inout o, in ",\"resumption_is_linear\":");
+        put(inout o, in if linear { "true}" } else { "false}" });
+    }
+    put(inout o, in "],\"typestates\":[");
+    for i in 0..sorted.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        put_number(
+            inout o,
+            ids.try_get(wrapping_add(sorted.try_get(i).unwrap_or(0), 1)).unwrap_or(TERMINAL)
+        );
+    }
+    put(inout o, in "],\"typestate_labels\":[");
+    for i in 0..sorted.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let item = get(in g.labels, sorted.try_get(i).unwrap_or(0));
+        put_json_string(inout o, in item.as_slice());
+    }
+    put(inout o, in "]}");
+    o
+}

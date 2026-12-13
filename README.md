@@ -25,18 +25,15 @@ bazel-bin/shipped/vesper run examples/fibonacci.ves
 
 This `vesper` is `@vesper/cli` (packages/vesper-cli), written in Vesper and
 built by Stage 2 with no Rust compiler in the loop (about 48 minutes and
-15 GiB). The compiler hybrid it replaced is the reference until it is
-deleted; build it with Bazel (`bazel build --config=shipped_hybrid
-//:vesper_shipped`) or Cargo, which also needs a compatible Rust toolchain
-and a system C linker:
+15 GiB). It includes `vesper doc` for files and packages. See the
+[documentation guide](crates/vesper-doc/README.md) for examples.
 
-```sh
-cargo build --locked -p vesper-hybrid --features gated-default
-cargo run --locked -p vesper-hybrid --features gated-default -- check examples/transaction.ves
-```
-
-The Rust compiler on its own is `//:bin/vesper` (`cargo build --locked -p vesper`),
-which also builds the ported parts ([swap sets](crates/vesper-hybrid/src/swaps.rs)).
+The Rust compiler (`cargo build --locked -p vesper`) also delegates
+`doc` and `proof-audit --store` to Stage 2. It checks `VESPER_SHIPPED`
+first, then `vesper-stage2` beside the compiler, then the workspace's
+`bazel-bin/shipped/vesper` for a standard Cargo build. Set `VESPER_SHIPPED`
+to the path of a native Stage 2 executable when using a custom build
+directory.
 
 See [building with Bazel](docs/bazel.md) for toolchain setup, Windows support,
 and individual test targets. Lean checks use the version in

@@ -1,0 +1,108 @@
+// Bounded JSON tape for the documentation inputs. The serde reader
+// rejects duplicate decoded object keys before a field can be read.
+use @vesper/serde::{
+    Doc, Kind, Limits, Error, doc_new, doc_parse, doc_field, doc_u64, string_decode
+};
+use @vesper/serde::index::tok;
+
+const MAX_DEPTH: u64 = 64;
+const MAX_TOKENS: u64 = 262144;
+const MAX_WORK: u64 = 134217728;
+const MAX_INDEX: u64 = 33554432;
+pub const MISSING: u64 = 18446744073709551615;
+
+pub fn parse(in b: Slice[u8], limit: u64) -> Option[Doc] {
+    let mut d = doc_new();
+    let limits = Limits {
+        max_input_bytes: limit,
+        max_depth: MAX_DEPTH,
+        max_tokens: MAX_TOKENS,
+        max_string_bytes: limit,
+        max_total_string_bytes: limit,
+        max_work: MAX_WORK,
+        max_index_bytes: MAX_INDEX
+    };
+    let ok = handle Fail[Error] in {
+        doc_parse(inout d, in b, limits);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if ok { Option::Some(d) } else { Option::None }
+}
+
+pub fn elements(in d: Doc, i: u64) -> Option[ChunkSeq[u64]] {
+    let array = tok(in d.tokens, i);
+    if array.kind != Kind::Array {
+        return Option::None;
+    }
+    let mut ids = ChunkSeq::new[u64]();
+    let mut at = wrapping_add(i, 1);
+    while at < array.next {
+        ids.push(at);
+        at = tok(in d.tokens, at).next;
+    }
+    Option::Some(ids)
+}
+
+pub fn field(in d: Doc, in b: Slice[u8], i: u64, in key: Str) -> u64 {
+    if tok(in d.tokens, i).kind != Kind::Object {
+        return MISSING;
+    }
+    handle Fail[Error] in {
+        doc_field(in d, in b, i, in key.as_bytes(), MAX_WORK).unwrap_or(MISSING)
+    } with {
+        return v => v,
+        raise(_, _) => MISSING,
+    }
+}
+
+pub fn fields(in d: Doc, i: u64) -> u64 {
+    let t = tok(in d.tokens, i);
+    if t.kind != Kind::Object {
+        return 0;
+    }
+    let mut at = wrapping_add(i, 1);
+    let mut n = 0u64;
+    while at < t.next {
+        at = tok(in d.tokens, wrapping_add(at, 1)).next;
+        n = wrapping_add(n, 1);
+    }
+    n
+}
+
+pub fn text(in d: Doc, in b: Slice[u8], i: u64) -> ChunkSeq[u8] {
+    let t = tok(in d.tokens, i);
+    let mut s = ChunkSeq::new[u8]();
+    if t.kind != Kind::String {
+        return s;
+    }
+    let raw = b[wrapping_add(t.start, 1)..wrapping_sub(t.end, 1)];
+    if t.escaped {
+        for _i in 0..t.decoded_len {
+            s.push(0);
+        }
+        let _ = string_decode(in raw, inout s[0..t.decoded_len]);
+    } else {
+        s.extend(in raw);
+    }
+    s
+}
+
+pub fn value(in d: Doc, in b: Slice[u8], i: u64, in key: Str) -> ChunkSeq[u8] {
+    text(in d, in b, field(in d, in b, i, in key))
+}
+
+pub fn number(in d: Doc, in b: Slice[u8], i: u64, in key: Str) -> u64 {
+    let at = field(in d, in b, i, in key);
+    if tok(in d.tokens, at).kind != Kind::Number {
+        return MISSING;
+    }
+    handle Fail[Error] in {
+        doc_u64(in d, in b, at)
+    } with {
+        return n => n,
+        raise(_, _) => MISSING,
+    }
+}

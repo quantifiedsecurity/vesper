@@ -1,0 +1,220 @@
+// Build the function view of the checked world. Keep the declaration AST
+// intact for intra-doc links. Inherent methods are ordinary qualified
+// functions here, including the methods introduced by a checked prelude.
+use @vesper/ast::{
+    Ast, FnNode, ItemNode, ListRef, ParamNode, TypeNode, EffectNode, EffectsNode, TYPE_ROW,
+    TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, list_len, list_at, none, type_at
+};
+use @vesper/ast::merge::copy_function_into;
+use @vesper-std/arena::idx_from_raw;
+use @vesper/check-collect::{Collected, Norm, source_name, label_index, norm_of, name_text};
+use self::emit::{bytes_equal, put, put_number};
+use self::walk::{
+    ITEM_IMPL, ITEM_CONFORMANCE, conf_node, fn_node, item_node, impl_node, param_node, named_text
+};
+
+const ITEM_FUNCTION: u8 = 2;
+const SELF_NAME: Str = "self";
+const SEPARATOR: Str = "::";
+const REGION: Str = "Region";
+const REGION_BOX: Str = "RegionBox";
+const WATERMARK: Str = "Watermark";
+const FUNCTION_CAPABILITY: Str = "$fncap:";
+
+fn finish_list(inout a: Ast, pos: u64) -> u32 {
+    a.lists
+        .alloc(ListRef {
+            first: wrapping_u32(pos),
+            len: wrapping_u32(wrapping_sub(a.pool.len(), pos))
+        })
+        .raw()
+}
+
+fn append_list(inout a: Ast, src: u32) {
+    for i in 0..list_len(in a, src) {
+        let item = list_at(in a, src, i);
+        a.pool.push(item);
+    }
+}
+
+fn instantiate_receiver(inout a: Ast, owner: u32, id: u32) {
+    let im = impl_node(in a, owner);
+    let mut f = fn_node(in a, id);
+    let mut path = named_text(in a, im.ty);
+    path.push_str(in SEPARATOR);
+    path.push_str(in name_text(in a, f.name).as_str());
+    f.name = a.names.intern(in path.as_str()).id();
+    if list_len(in a, im.generics) != 0 {
+        let pos = a.pool.len();
+        append_list(inout a, im.generics);
+        append_list(inout a, f.generics);
+        f.generics = finish_list(inout a, pos);
+    }
+    for j in 0..list_len(in a, f.params) {
+        let pid = list_at(in a, f.params, j);
+        let mut p = param_node(in a, pid);
+        let param = name_text(in a, p.name);
+        if bytes_equal(in param.as_bytes(), in SELF_NAME.as_bytes()) {
+            p.ty = im.ty;
+            let _ = a.params.set(idx_from_raw[ParamNode](pid), p);
+        }
+    }
+    let _ = a.fns.set(idx_from_raw[FnNode](id), f);
+}
+
+fn flatten(inout a: Ast) {
+    let mut items = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let index = a.m_items.try_get(i).unwrap_or(none());
+        let item = item_node(in a, index);
+        if item.kind == ITEM_CONFORMANCE {
+            let c = conf_node(in a, item.node);
+            if list_len(in a, c.generics) != 0 {
+                for j in 0..list_len(in a, c.methods) {
+                    let id = list_at(in a, c.methods, j);
+                    let mut method = fn_node(in a, id);
+                    let pos = a.pool.len();
+                    append_list(inout a, c.generics);
+                    append_list(inout a, method.generics);
+                    method.generics = finish_list(inout a, pos);
+                    let _ = a.fns.set(idx_from_raw[FnNode](id), method);
+                }
+            }
+        }
+        if item.kind != ITEM_IMPL {
+            items.push(index);
+            continue;
+        }
+        let im = impl_node(in a, item.node);
+        for j in 0..list_len(in a, im.methods) {
+            let id = list_at(in a, im.methods, j);
+            instantiate_receiver(inout a, item.node, id);
+            let index = a.items.alloc(ItemNode { kind: ITEM_FUNCTION, node: id }).raw();
+            items.push(index);
+        }
+    }
+    a.m_items = items;
+}
+
+fn add_prelude(inout a: Ast, in w: Collected, in src: Ast, shift: u32) {
+    if src.m_items.len() == 0 {
+        return;
+    }
+    let mut scratch = String::new();
+    let mut source = ast_clone_in_heap(in src, inout scratch);
+    flatten(inout source);
+    for i in 0..source.m_items.len() {
+        let item = item_node(in source, source.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != ITEM_FUNCTION {
+            continue;
+        }
+        let nm = name_text(in source, fn_node(in source, item.node).name);
+        if w.c.functions.keys.lookup(in nm.as_str()).is_none() {
+            continue;
+        }
+        let mut present = false;
+        for j in 0..a.m_items.len() {
+            let p = item_node(in a, a.m_items.try_get(j).unwrap_or(none()));
+            if p.kind != ITEM_FUNCTION {
+                continue;
+            }
+            let candidate = name_text(in a, fn_node(in a, p.node).name);
+            if bytes_equal(in candidate.as_bytes(), in nm.as_bytes()) {
+                present = true;
+                break;
+            }
+        }
+        if present {
+            continue;
+        }
+        let id = copy_function_into(inout a, in source, item.node);
+        let mut f = fn_node(in a, id);
+        f.start = wrapping_add(f.start, shift);
+        f.end = wrapping_add(f.end, shift);
+        let _ = a.fns.set(idx_from_raw[FnNode](id), f);
+        let index = a.items.alloc(ItemNode { kind: ITEM_FUNCTION, node: id }).raw();
+        a.m_items.push(index);
+    }
+}
+
+// Resolve a region capability's formal label to its stable checked identity
+// without changing the user-facing label on the function's own effect row.
+fn normalize_region(inout a: Ast, in nm: Norm, ty: u32) {
+    let n = type_at(in a, ty);
+    if n.kind == TYPE_TUPLE {
+        for j in 0..list_len(in a, n.a) {
+            let child = list_at(in a, n.a, j);
+            normalize_region(inout a, in nm, child);
+        }
+        return;
+    }
+    if n.kind != TYPE_NAMED {
+        return;
+    }
+    let name = name_text(in a, n.a);
+    for j in 0..list_len(in a, n.b) {
+        let child = list_at(in a, n.b, j);
+        if j == 0
+            && (bytes_equal(in name.as_bytes(), in REGION_BOX.as_bytes())
+                || bytes_equal(in name.as_bytes(), in WATERMARK.as_bytes()))
+        {
+            let idx = label_index(in a, in nm, source_name(in a, child));
+            if idx == none() {
+                continue;
+            }
+            let mut key = ChunkSeq::new[u8]();
+            put(inout key, in FUNCTION_CAPABILITY);
+            key.extend(in nm.key.as_bytes());
+            put(inout key, in ":");
+            put_number(inout key, widen_u64(idx));
+            let label_text = match String::from_utf8(in key.as_slice()) {
+                Option::Some(v) => v,
+                Option::None => return,
+            };
+            let label = a.names.intern(in label_text.as_str()).id();
+            let region = a.names.intern(in REGION).id();
+            let instance = a.effect_nodes
+                .alloc(EffectNode { name: region, label: label, args: none() })
+                .raw();
+            let pos = a.pool.len();
+            a.pool.push(instance);
+            let list = finish_list(inout a, pos);
+            let row = a.effects.alloc(EffectsNode { instances: list, tail: none() }).raw();
+            let _ = a.types.set(
+                idx_from_raw[TypeNode](child),
+                TypeNode { kind: TYPE_ROW, a: row, b: none(), c: none(), d: none() }
+            );
+        } else {
+            normalize_region(inout a, in nm, child);
+        }
+    }
+}
+
+pub fn contracts(in original: Ast, in w: Collected) -> Ast {
+    let mut scratch = String::new();
+    let mut a = ast_clone_in_heap(in original, inout scratch);
+    flatten(inout a);
+    if w.c.region_prelude {
+        for i in 0..a.m_items.len() {
+            let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+            if item.kind != ITEM_FUNCTION {
+                continue;
+            }
+            let f = fn_node(in a, item.node);
+            let key = name_text(in a, f.name);
+            let nm = norm_of(in a, item.node, in key, true);
+            normalize_region(inout a, in nm, f.result);
+            for j in 0..list_len(in a, f.params) {
+                let p = param_node(in a, list_at(in a, f.params, j));
+                normalize_region(inout a, in nm, p.ty);
+            }
+        }
+    }
+    add_prelude(inout a, in w, in w.s.strings, w.s.s_shift);
+    add_prelude(inout a, in w, in w.s.option, w.s.o_shift);
+    add_prelude(inout a, in w, in w.s.atomics, w.s.a_shift);
+    add_prelude(inout a, in w, in w.s.floats, w.s.f_shift);
+    add_prelude(inout a, in w, in w.s.width, w.s.w_shift);
+    add_prelude(inout a, in w, in w.s.secret, w.s.x_shift);
+    a
+}

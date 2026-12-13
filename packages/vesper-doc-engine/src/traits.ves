@@ -1,0 +1,260 @@
+// The source trait and conformance remain separate from the callable
+// contracts. A source receiver with no type is still Infer at this layer.
+use @vesper/ast::{Ast, AssocDeclNode, none, list_len, list_at, type_at};
+use @vesper/check-collect::name_text;
+use @vesper/front::Tokens;
+use @vesper-std/arena::idx_from_raw;
+use @vesper/proof-audit::strs::{strs_new, push, order};
+use self::walk::{
+    ITEM_TRAIT, ITEM_CONFORMANCE, item_node, trait_node, conf_node, assoc_bind_node, where_node,
+    trait_ref_node, fn_node, param_node
+};
+use self::report::{
+    put_bool, put_symbol, put_type_json, put_type_text, mode_text, pass_text, put_row_json,
+    put_generics_json
+};
+use self::emit::{JSON_COMMA, put, put_number, put_json_string};
+use self::paths::put_selector;
+use self::docs::docs_before;
+
+const TYPE_INFER: u8 = 5;
+const DISPATCH_LIMIT: Str = "Source conformance head retained; dictionary instantiation is outside signature search";
+const TRAIT_LIMIT: Str = "Trait/model dictionary contracts are outside signature-search support";
+
+fn span(inout o: ChunkSeq[u8], from: u32, to: u32) {
+    put(inout o, in ",\"span\":{\"start\":");
+    put_number(inout o, widen_u64(from));
+    put(inout o, in ",\"end\":");
+    put_number(inout o, widen_u64(to));
+    put(inout o, in "}}");
+}
+
+fn reference(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
+    let tr = trait_ref_node(in a, id);
+    put(inout o, in "{\"package\":");
+    put_symbol(inout o, in a, tr.package);
+    put(inout o, in ",\"name\":");
+    put_symbol(inout o, in a, tr.name);
+    put(inout o, in ",\"args\":[");
+    for j in 0..list_len(in a, tr.args) {
+        if j != 0 {
+            o.push(JSON_COMMA);
+        }
+        put_type_json(inout o, in a, list_at(in a, tr.args, j));
+    }
+    put(inout o, in "]");
+    span(inout o, tr.start, tr.end);
+}
+
+fn method(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
+    let f = fn_node(in a, id);
+    put(inout o, in "{\"name\":");
+    put_symbol(inout o, in a, f.name);
+    put(inout o, in ",\"generics\":[");
+    put_generics_json(inout o, in a, f.generics);
+    put(inout o, in "],\"params\":[");
+    for j in 0..list_len(in a, f.params) {
+        if j != 0 {
+            o.push(JSON_COMMA);
+        }
+        let p = param_node(in a, list_at(in a, f.params, j));
+        put(inout o, in "{\"name\":");
+        put_symbol(inout o, in a, p.name);
+        put(inout o, in ",\"pass\":");
+        put_json_string(inout o, in pass_text(p.pass).as_bytes());
+        put(inout o, in ",\"projections\":[");
+        put_selector(inout o, in a, p.projections, true);
+        put(inout o, in "],\"ty\":");
+        if p.ty == none() || type_at(in a, p.ty).kind == TYPE_INFER {
+            put(inout o, in "\"Infer\"");
+        } else {
+            put_type_json(inout o, in a, p.ty);
+        }
+        span(inout o, p.start, p.end);
+    }
+    put(inout o, in "],\"result\":");
+    put_type_json(inout o, in a, f.result);
+    put(inout o, in ",\"effects\":");
+    put_row_json(inout o, in a, f.effects);
+    put(inout o, in ",\"body\":null");
+    span(inout o, f.start, f.end);
+}
+
+fn declaration(inout o: ChunkSeq[u8], in a: Ast, id: u32, in source: Slice[u8], in tokens: Tokens) {
+    let t = trait_node(in a, id);
+    put(inout o, in "{\"declaration\":{\"name\":");
+    put_symbol(inout o, in a, t.name);
+    put(inout o, in ",\"public\":");
+    put_bool(inout o, t.public);
+    put(inout o, in ",\"generics\":[");
+    put_generics_json(inout o, in a, t.generics);
+    put(inout o, in "],\"assoc\":[");
+    for j in 0..list_len(in a, t.assoc) {
+        let b = a.assoc_decls.get_or(
+            idx_from_raw[AssocDeclNode](list_at(in a, t.assoc, j)),
+            AssocDeclNode { name: none(), bound: 0, start: 0, end: 0 }
+        );
+        if j != 0 {
+            o.push(JSON_COMMA);
+        }
+        put(inout o, in "{\"name\":");
+        put_symbol(inout o, in a, b.name);
+        put(inout o, in ",\"bound\":");
+        put_json_string(inout o, in mode_text(b.bound).as_bytes());
+        span(inout o, b.start, b.end);
+    }
+    put(inout o, in "],\"methods\":[");
+    for j in 0..list_len(in a, t.methods) {
+        if j != 0 {
+            o.push(JSON_COMMA);
+        }
+        method(inout o, in a, list_at(in a, t.methods, j));
+    }
+    put(inout o, in "]");
+    span(inout o, t.start, t.end);
+    put(inout o, in ",\"docs\":");
+    let docs = docs_before(in source, in tokens, widen_u64(t.start));
+    put_json_string(inout o, in docs.as_slice());
+    put(inout o, in ",\"limitation\":");
+    put_json_string(inout o, in TRAIT_LIMIT.as_bytes());
+    put(inout o, in "}");
+}
+
+pub fn trait_text(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
+    let tr = trait_ref_node(in a, id);
+    if tr.package != none() {
+        o.extend(in name_text(in a, tr.package).as_bytes());
+        put(inout o, in "::");
+    }
+    o.extend(in name_text(in a, tr.name).as_bytes());
+    if list_len(in a, tr.args) == 0 {
+        return;
+    }
+    put(inout o, in "[");
+    for j in 0..list_len(in a, tr.args) {
+        if j != 0 {
+            put(inout o, in ", ");
+        }
+        put_type_text(inout o, in a, list_at(in a, tr.args, j));
+    }
+    put(inout o, in "]");
+}
+
+fn source_head(inout o: ChunkSeq[u8], in a: Ast, id: u32, in source: Slice[u8], in tokens: Tokens) {
+    let c = conf_node(in a, id);
+    put(inout o, in "{\"kind\":");
+    if c.model == none() {
+        put(inout o, in "\"Canonical\"");
+    } else {
+        put(inout o, in "{\"Model\":{\"name\":");
+        put_symbol(inout o, in a, c.model);
+        put(inout o, in ",\"public\":");
+        put_bool(inout o, c.public);
+        put(inout o, in "}}");
+    }
+    put(inout o, in ",\"generics\":[");
+    put_generics_json(inout o, in a, c.generics);
+    put(inout o, in "],\"self_type\":");
+    put_type_json(inout o, in a, c.self_ty);
+    put(inout o, in ",\"trait_reference\":");
+    reference(inout o, in a, c.trait_ref);
+    put(inout o, in ",\"associated\":[");
+    for j in 0..list_len(in a, c.assoc) {
+        if j != 0 {
+            o.push(JSON_COMMA);
+        }
+        let b = assoc_bind_node(in a, list_at(in a, c.assoc, j));
+        put(inout o, in "{\"name\":");
+        put_symbol(inout o, in a, b.name);
+        put(inout o, in ",\"ty\":");
+        put_type_json(inout o, in a, b.ty);
+        span(inout o, b.start, b.end);
+    }
+    put(inout o, in "],\"where_clauses\":[");
+    for j in 0..list_len(in a, c.wheres) {
+        if j != 0 {
+            o.push(JSON_COMMA);
+        }
+        let w = where_node(in a, list_at(in a, c.wheres, j));
+        put(inout o, in "{\"ty\":");
+        put_type_json(inout o, in a, w.ty);
+        put(inout o, in ",\"trait_ref\":");
+        reference(inout o, in a, w.trait_ref);
+        span(inout o, w.start, w.end);
+    }
+    put(inout o, in "],\"docs\":");
+    let docs = docs_before(in source, in tokens, widen_u64(c.start));
+    put_json_string(inout o, in docs.as_slice());
+    put(inout o, in ",\"unsupported\":");
+    put_json_string(inout o, in DISPATCH_LIMIT.as_bytes());
+    span(inout o, c.start, c.end);
+}
+
+pub fn declarations(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in tokens: Tokens) {
+    let mut ids = ChunkSeq::new[u32]();
+    let mut names = strs_new();
+    let mut impls = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if it.kind == ITEM_TRAIT {
+            ids.push(it.node);
+            push(inout names, in name_text(in a, trait_node(in a, it.node).name).as_bytes());
+        }
+        if it.kind == ITEM_CONFORMANCE {
+            impls.push(it.node);
+        }
+    }
+    let sorted = order(in names);
+    put(inout o, in "],\"traits\":[");
+    for i in 0..sorted.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        declaration(
+            inout o,
+            in a,
+            ids.try_get(sorted.try_get(i).unwrap_or(0)).unwrap_or(none()),
+            in source,
+            in tokens
+        );
+    }
+    put(inout o, in "],\"conformances\":[");
+    for i in 0..impls.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let c = conf_node(in a, impls.try_get(i).unwrap_or(none()));
+        let tr = trait_ref_node(in a, c.trait_ref);
+        let mut ty = ChunkSeq::new[u8]();
+        put_type_text(inout ty, in a, c.self_ty);
+        let mut path = ChunkSeq::new[u8]();
+        if c.model == none() {
+            put(inout path, in "impl @local/main@0.0.0::");
+            trait_text(inout path, in a, c.trait_ref);
+            put(inout path, in ".");
+            path.extend(in ty.as_slice());
+        } else {
+            put(inout path, in "model @local/main@0.0.0::");
+            path.extend(in name_text(in a, c.model).as_bytes());
+        }
+        put(inout o, in "{\"path\":");
+        put_json_string(inout o, in path.as_slice());
+        put(inout o, in ",\"trait_name\":");
+        put_symbol(inout o, in a, tr.name);
+        put(inout o, in ",\"self_ty\":");
+        put_json_string(inout o, in ty.as_slice());
+        put(inout o, in ",\"model\":");
+        put_symbol(inout o, in a, c.model);
+        put(inout o, in ",\"public\":");
+        put_bool(inout o, c.model == none() || c.public);
+        put(inout o, in "}");
+    }
+    put(inout o, in "],\"source_conformances\":[");
+    for i in 0..impls.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        source_head(inout o, in a, impls.try_get(i).unwrap_or(none()), in source, in tokens);
+    }
+    put(inout o, in "],");
+}

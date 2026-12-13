@@ -1,0 +1,343 @@
+// Compile the Bridge wire declaration grammar before rendering anything.
+// A native integer needs its width's alignment, while an explicitly ordered
+// integer is a byte sequence. Gaps and tail padding must be declared.
+use @vesper/cli-commands::doc_json::{MISSING, parse, field, elements, fields, text, value, number};
+use @vesper/cli-commands::doc_store::bounded;
+use @vesper/doc::codex::MAX_OUTPUT_BYTES;
+use @vesper/doc::visual::{
+    CACHE_LINE_BYTES, ENDIAN_NATIVE, ENDIAN_LITTLE, ENDIAN_BIG, ENDIAN_ZERO_PAD
+};
+use @vesper/proof-audit::strs::{
+    Strs, strs_new, index_of, count, contains, push, get, same_str, byte
+};
+use @vesper-std/bytes::ascii::{DIGIT_ZERO, DIGIT_NINE, LOWER_U, CLOSE_BRACKET, DOT, NUL};
+use self::emit::{put, put_number, put_json_string, JSON_COMMA};
+use self::types::intern;
+
+const LOWER_I: u8 = 105;
+const FORMAT: Str = "vesper-wire-layouts";
+const VERSION: u64 = 1;
+const MAX_BYTES: u64 = 65536;
+const MAX_RECORDS: u64 = 128;
+const MAX_FIELDS: u64 = 1024;
+const MAX_STEPS: u64 = 65536;
+const MAX_DEPTH: u64 = 128;
+const MAX_LINE: u64 = 65535;
+const MAX_WIDTH: u64 = 4294967295;
+const MAX_PATH: u64 = 4096;
+const HEADER_KEYS: u64 = 4;
+const DECL_KEYS: u64 = 2;
+const FIELD_KEYS: u64 = 2;
+const BITS_PER_BYTE: u64 = 8;
+const WORD_BITS: u64 = 16;
+const DOUBLE_BITS: u64 = 32;
+const QUAD_BITS: u64 = 64;
+const DECIMAL: u64 = 10;
+const BYTES: Str = "bytes[";
+const PAD: Str = "pad[";
+const LE: Str = "le";
+const BE: Str = "be";
+
+pub struct Layouts {
+    symbols: ChunkSeq[u8],
+    diagrams: ChunkSeq[u8],
+    error: ChunkSeq[u8]
+}
+
+pub fn empty() -> Layouts {
+    Layouts {
+        symbols: ChunkSeq::new[u8](),
+        diagrams: ChunkSeq::new[u8](),
+        error: ChunkSeq::new[u8]()
+    }
+}
+
+copy struct Field {
+    width: u64,
+    alignment: u64,
+    endian: u64,
+    nested: u64
+}
+struct Registry {
+    records: Strs,
+    offsets: ChunkSeq[u64],
+    names: Strs,
+    types: ChunkSeq[Field]
+}
+
+fn name_ok(in b: Slice[u8]) -> bool {
+    if b.len() == 0 || b.len() > MAX_PATH {
+        return false;
+    }
+    for i in 0..b.len() {
+        if byte(in b, i) == NUL {
+            return false;
+        }
+    }
+    true
+}
+
+fn width(in b: Slice[u8]) -> Option[u64] {
+    if b.len() == 0 {
+        return Option::None;
+    }
+    let mut n = 0u64;
+    for i in 0..b.len() {
+        let c = byte(in b, i);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return Option::None;
+        }
+        n = wrapping_add(wrapping_mul(n, DECIMAL), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        if n > MAX_WIDTH {
+            return Option::None;
+        }
+    }
+    Option::Some(n)
+}
+
+fn array(in b: Slice[u8], in prefix: Str) -> bool {
+    b.len() > prefix.len()
+        && same_str(in b[0..prefix.len()], in prefix)
+        && byte(in b, wrapping_sub(b.len(), 1)) == CLOSE_BRACKET
+}
+
+fn field_type(in records: Strs, in b: Slice[u8]) -> Option[Field] {
+    let end = b.len();
+    let mut f = Field { width: 0, alignment: 1, endian: ENDIAN_NATIVE, nested: MISSING };
+    let pad = array(in b, in PAD);
+    if pad || array(in b, in BYTES) {
+        let from = if pad { PAD.len() } else { BYTES.len() };
+        f.width = width(in b[from..wrapping_sub(end, 1)])?;
+        if pad {
+            f.endian = ENDIAN_ZERO_PAD;
+        }
+        return Option::Some(f);
+    }
+    if end > 1 && (byte(in b, 0) == LOWER_U || byte(in b, 0) == LOWER_I) {
+        let mut to = end;
+        if end > LE.len() {
+            let suffix = b[wrapping_sub(end, LE.len())..end];
+            if same_str(in suffix, in LE) {
+                f.endian = ENDIAN_LITTLE;
+            }
+            if same_str(in suffix, in BE) {
+                f.endian = ENDIAN_BIG;
+            }
+            if f.endian != ENDIAN_NATIVE {
+                to = wrapping_sub(end, LE.len());
+            }
+        }
+        let bits = width(in b[1..to]).unwrap_or(0);
+        if (bits == BITS_PER_BYTE && f.endian == ENDIAN_NATIVE)
+            || bits == WORD_BITS
+            || bits == DOUBLE_BITS
+            || bits == QUAD_BITS
+        {
+            f.width = bits / BITS_PER_BYTE;
+            if f.endian == ENDIAN_NATIVE {
+                f.alignment = f.width;
+            }
+            return Option::Some(f);
+        }
+    }
+    f.nested = index_of(in records, in b)?;
+    Option::Some(f)
+}
+
+struct Walk {
+    path: ChunkSeq[u64],
+    steps: u64,
+    spans: ChunkSeq[u8],
+    leaves: u64
+}
+
+fn padding(inout layouts: Layouts, in label: Slice[u8], bytes: u64, align: u64) -> bool {
+    // Every Bridge scalar has power-of-two alignment. Nested records
+    // inherit the maximum of those alignments.
+    let mask = wrapping_sub(align, 1);
+    if align == 0 || (align & mask) != 0 {
+        put(inout layouts.error, in "invalid wire alignment");
+        return true;
+    }
+    let remainder = bytes & mask;
+    if remainder == 0 {
+        return false;
+    }
+    put(inout layouts.error, in "wire layout ");
+    layouts.error.extend(in label);
+    put(inout layouts.error, in ": offset ");
+    put_number(inout layouts.error, bytes);
+    put(inout layouts.error, in " requires alignment ");
+    put_number(inout layouts.error, align);
+    put(inout layouts.error, in "; add explicit ZeroPad[");
+    put_number(inout layouts.error, wrapping_sub(align, remainder));
+    put(inout layouts.error, in "]");
+    true
+}
+
+fn visit(
+    in r: Registry,
+    id: u64,
+    base: u64,
+    in prefix: Slice[u8],
+    inout w: Walk,
+    inout l: Layouts
+) -> Option[Field] {
+    if w.path.len() >= MAX_DEPTH {
+        return Option::None;
+    }
+    for j in 0..w.path.len() {
+        if w.path.try_get(j)? == id {
+            put(inout l.error, in "recursive wire layout");
+            return Option::None;
+        }
+    }
+    w.path.push(id);
+    let mut layout = Field { width: 0, alignment: 1, endian: ENDIAN_NATIVE, nested: id };
+    let from = r.offsets.try_get(id)?;
+    let end = r.offsets.try_get(wrapping_add(id, 1))?;
+    for j in from..end {
+        if w.steps == 0 {
+            return Option::None;
+        }
+        w.steps = wrapping_sub(w.steps, 1);
+        let mut path = ChunkSeq::new[u8]();
+        if prefix.len() != 0 {
+            path.extend(in prefix);
+            path.push(DOT);
+        }
+        let field_name = get(in r.names, j);
+        path.extend(in field_name.as_slice());
+        if path.len() > MAX_PATH {
+            return Option::None;
+        }
+        let offset = wrapping_add(base, layout.width);
+        let mut f = r.types.try_get(j)?;
+        if f.nested != MISSING {
+            f = visit(in r, f.nested, offset, in path.as_slice(), inout w, inout l)?;
+        } else {
+            if offset / CACHE_LINE_BYTES > MAX_LINE || w.leaves >= MAX_FIELDS {
+                return Option::None;
+            }
+            if w.leaves != 0 {
+                w.spans.push(JSON_COMMA);
+            }
+            w.leaves = wrapping_add(w.leaves, 1);
+            let symbol = intern(inout l.symbols, in path.as_slice());
+            self::types::span(inout w.spans, offset, f.width, f.endian, symbol);
+            if l.symbols.len() > MAX_OUTPUT_BYTES {
+                return Option::None;
+            }
+        }
+        if padding(inout l, in path.as_slice(), layout.width, f.alignment) {
+            return Option::None;
+        }
+        layout.width = wrapping_add(layout.width, f.width);
+        if layout.width > MAX_WIDTH {
+            return Option::None;
+        }
+        if f.alignment > layout.alignment {
+            layout.alignment = f.alignment;
+        }
+    }
+    let _ = w.path.pop();
+    let record = get(in r.records, id);
+    if padding(inout l, in record.as_slice(), layout.width, layout.alignment) {
+        return Option::None;
+    }
+    Option::Some(layout)
+}
+
+fn compile(inout l: Layouts, in b: Slice[u8]) -> Option[bool] {
+    let d = parse(in b, MAX_BYTES)?;
+    let format = value(in d, in b, 0, in "format");
+    if fields(in d, 0) != HEADER_KEYS
+        || !same_str(in format.as_slice(), in FORMAT)
+        || number(in d, in b, 0, in "version") != VERSION
+    {
+        return Option::None;
+    }
+    let decls = elements(in d, field(in d, in b, 0, in "declarations"))?;
+    let roots = elements(in d, field(in d, in b, 0, in "roots"))?;
+    if decls.len() > MAX_RECORDS || roots.len() == 0 || roots.len() > MAX_RECORDS {
+        return Option::None;
+    }
+    let mut r = Registry {
+        records: strs_new(),
+        offsets: ChunkSeq::new[u64](),
+        names: strs_new(),
+        types: ChunkSeq::new[Field]()
+    };
+    for i in 0..decls.len() {
+        let id = decls.try_get(i)?;
+        let name = value(in d, in b, id, in "name");
+        if fields(in d, id) != DECL_KEYS
+            || !name_ok(in name.as_slice())
+            || contains(in r.records, in name.as_slice())
+        {
+            return Option::None;
+        }
+        push(inout r.records, in name.as_slice());
+    }
+    for i in 0..decls.len() {
+        r.offsets.push(count(in r.names));
+        let items = elements(in d, field(in d, in b, decls.try_get(i)?, in "fields"))?;
+        if wrapping_add(items.len(), count(in r.names)) > MAX_FIELDS {
+            return Option::None;
+        }
+        let mut seen = strs_new();
+        for j in 0..items.len() {
+            let id = items.try_get(j)?;
+            let name = value(in d, in b, id, in "name");
+            if fields(in d, id) != FIELD_KEYS
+                || !name_ok(in name.as_slice())
+                || contains(in seen, in name.as_slice())
+            {
+                return Option::None;
+            }
+            push(inout seen, in name.as_slice());
+            push(inout r.names, in name.as_slice());
+            let ty = value(in d, in b, id, in "type");
+            r.types.push(field_type(in r.records, in ty.as_slice())?);
+        }
+    }
+    r.offsets.push(count(in r.names));
+    for i in 0..roots.len() {
+        let name = text(in d, in b, roots.try_get(i)?);
+        let id = index_of(in r.records, in name.as_slice())?;
+        let mut w = Walk {
+            path: ChunkSeq::new[u64](),
+            steps: MAX_STEPS,
+            spans: ChunkSeq::new[u8](),
+            leaves: 0
+        };
+        let layout = visit(in r, id, 0, in "".as_bytes(), inout w, inout l)?;
+        if i != 0 {
+            l.diagrams.push(JSON_COMMA);
+        }
+        put(inout l.diagrams, in "{\"name\":");
+        put_json_string(inout l.diagrams, in name.as_slice());
+        put(inout l.diagrams, in ",\"source\":\"wire\",\"bytes\":");
+        put_number(inout l.diagrams, layout.width);
+        put(inout l.diagrams, in ",\"alignment\":");
+        put_number(inout l.diagrams, layout.alignment);
+        put(inout l.diagrams, in ",\"spans\":[");
+        l.diagrams.extend(in w.spans.as_slice());
+        put(inout l.diagrams, in "]}");
+        if l.diagrams.len() > MAX_OUTPUT_BYTES {
+            return Option::None;
+        }
+    }
+    Option::Some(true)
+}
+
+pub fn read(inout l: Layouts, in path: Slice[u8]) eff [Ffi[StdFs]] {
+    match bounded(in path, MAX_BYTES) {
+        Option::Some(b) => {
+            if !compile(inout l, in b.as_slice()).unwrap_or(false) && l.error.len() == 0 {
+                put(inout l.error, in "invalid or over-budget wire layout declaration");
+            }
+        },
+        Option::None => put(inout l.error, in "wire layout input unreadable or exceeds 64 KiB"),
+    }
+}

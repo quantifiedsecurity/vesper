@@ -24,9 +24,9 @@ const MAX_AST_DEPTH: u64 = 128;
 const ITEM_ADT: u8 = 1;
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_EFFECT: u8 = 3;
-const ITEM_IMPL: u8 = 4;
-const ITEM_TRAIT: u8 = 5;
-const ITEM_CONFORMANCE: u8 = 6;
+pub const ITEM_IMPL: u8 = 4;
+pub const ITEM_TRAIT: u8 = 5;
+pub const ITEM_CONFORMANCE: u8 = 6;
 
 // The kinds of node on the stack (`Node` of `ast_preflight`).
 const NODE_ITEM: u8 = 1;
@@ -92,8 +92,8 @@ pub const WALK_REFUSED: u8 = 1;
 pub const WALK_DECLINED: u8 = 2;
 
 // The refusal texts of `ast_preflight`.
-const TEXT_GENERIC_CONFORMANCE: Str = "generic conformance inference is unsupported before checking";
 const TEXT_BUDGET: Str = "parsed AST node/depth budget exceeded";
+const TEXT_GENERIC_CONFORMANCE: Str = "generic conformance inference is unsupported before checking";
 const TEXT_GENERIC_VALUE: Str = "generic value/constructor inference is unsupported before checking";
 const TEXT_INFERRED_TUPLE: Str = "inferred tuple aggregate construction is unsupported before checking";
 const TEXT_GENERIC_AGGREGATE: Str = "generic aggregate construction is unsupported before checking";
@@ -249,11 +249,11 @@ pub fn effect_decl_node(in a: Ast, i: u32) -> EffectDeclNode {
     )
 }
 
-fn impl_node(in a: Ast, i: u32) -> ImplNode {
+pub fn impl_node(in a: Ast, i: u32) -> ImplNode {
     a.impls.get_or(idx_from_raw[ImplNode](i), ImplNode { ty: none(), generics: 0, methods: 0 })
 }
 
-fn trait_node(in a: Ast, i: u32) -> TraitNode {
+pub fn trait_node(in a: Ast, i: u32) -> TraitNode {
     a.traits.get_or(
         idx_from_raw[TraitNode](i),
         TraitNode {
@@ -268,7 +268,7 @@ fn trait_node(in a: Ast, i: u32) -> TraitNode {
     )
 }
 
-fn conf_node(in a: Ast, i: u32) -> ConfNode {
+pub fn conf_node(in a: Ast, i: u32) -> ConfNode {
     a.confs.get_or(
         idx_from_raw[ConfNode](i),
         ConfNode {
@@ -286,28 +286,28 @@ fn conf_node(in a: Ast, i: u32) -> ConfNode {
     )
 }
 
-fn trait_ref_node(in a: Ast, i: u32) -> TraitRefNode {
+pub fn trait_ref_node(in a: Ast, i: u32) -> TraitRefNode {
     a.trait_refs.get_or(
         idx_from_raw[TraitRefNode](i),
         TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 }
     )
 }
 
-fn where_node(in a: Ast, i: u32) -> WhereNode {
+pub fn where_node(in a: Ast, i: u32) -> WhereNode {
     a.wheres.get_or(
         idx_from_raw[WhereNode](i),
         WhereNode { ty: none(), trait_ref: none(), start: 0, end: 0 }
     )
 }
 
-fn assoc_bind_node(in a: Ast, i: u32) -> AssocBindNode {
+pub fn assoc_bind_node(in a: Ast, i: u32) -> AssocBindNode {
     a.assoc_binds.get_or(
         idx_from_raw[AssocBindNode](i),
         AssocBindNode { name: none(), ty: none(), start: 0, end: 0 }
     )
 }
 
-fn bound_node(in a: Ast, i: u32) -> BoundNode {
+pub fn bound_node(in a: Ast, i: u32) -> BoundNode {
     a.bounds.get_or(
         idx_from_raw[BoundNode](i),
         BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
@@ -347,7 +347,7 @@ fn push_frame(inout stack: ChunkSeq[Frame], kind: u8, id: u32, depth: u32) {
 }
 
 // The text of a type's name; empty for a type that is not `Named`.
-fn named_text(in a: Ast, t: u32) -> String {
+pub fn named_text(in a: Ast, t: u32) -> String {
     let n = type_at(in a, t);
     if n.kind == TYPE_NAMED && n.a != none() {
         return name_text(in a, n.a);
@@ -376,7 +376,7 @@ fn allowed_has(in allowed: ChunkSeq[u64], word: u64) -> bool {
 }
 
 // `ast_preflight(module)`: the walk's verdict.
-pub fn ast_walk(in a: Ast) -> Walk {
+pub fn ast_walk(in a: Ast, assembled: bool) -> Walk {
     let mut generic_values = names_new();
     let mut generic_constructors = names_new();
     names_insert(inout generic_constructors, in CTOR_SOME.as_bytes());
@@ -387,6 +387,7 @@ pub fn ast_walk(in a: Ast) -> Walk {
     names_insert(inout generic_constructors, in CTOR_OPTION_NONE.as_bytes());
     names_insert(inout generic_constructors, in CTOR_RESULT_OK.as_bytes());
     names_insert(inout generic_constructors, in CTOR_RESULT_ERR.as_bytes());
+    let mut generic_impl = false;
     let items = a.m_items.len();
     for i in 0..items {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
@@ -424,10 +425,11 @@ pub fn ast_walk(in a: Ast) -> Walk {
         } else if item.kind == ITEM_CONFORMANCE {
             let c = conf_node(in a, item.node);
             if list_len(in a, c.generics) != 0 {
-                return walk_refused(in TEXT_GENERIC_CONFORMANCE);
+                generic_impl = true;
             }
         }
     }
+    let mut annotated = ChunkSeq::new[u64]();
     let mut allowed: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut stack: ChunkSeq[Frame] = ChunkSeq::new[Frame]();
     for i in 0..items {
@@ -586,9 +588,16 @@ pub fn ast_walk(in a: Ast) -> Walk {
             if e.kind == X_LITERAL || e.kind == X_CONTINUE {} else if e.kind == X_NAME {
                 let name = name_text(in a, e.a);
                 if names_has(in generic_values, in name.as_bytes())
-                    || names_has(in generic_constructors, in name.as_bytes())
+                    || (names_has(in generic_constructors, in name.as_bytes())
+                        && !allowed_has(in annotated, span_word(e.start, e.end)))
                 {
-                    return walk_refused(in TEXT_GENERIC_VALUE);
+                    return walk_refused(
+                        in if generic_impl {
+                            TEXT_GENERIC_CONFORMANCE
+                        } else {
+                            TEXT_GENERIC_VALUE
+                        }
+                    );
                 }
             } else if e.kind == X_TUPLE {
                 if list_len(in a, e.a) != 0 {
@@ -597,7 +606,13 @@ pub fn ast_walk(in a: Ast) -> Walk {
             } else if e.kind == X_STRUCT {
                 let name = name_text(in a, e.a);
                 if names_has(in generic_constructors, in name.as_bytes()) {
-                    return walk_refused(in TEXT_GENERIC_AGGREGATE);
+                    return walk_refused(
+                        in if generic_impl {
+                            TEXT_GENERIC_CONFORMANCE
+                        } else {
+                            TEXT_GENERIC_AGGREGATE
+                        }
+                    );
                 }
                 let words = list_len(in a, e.b);
                 let mut k: u64 = 0;
@@ -617,6 +632,20 @@ pub fn ast_walk(in a: Ast) -> Walk {
                 for k in 0..list_len(in a, e.a) {
                     let s = stmt_node(in a, list_at(in a, e.a, k));
                     if s.kind == STMT_LET {
+                        // In an assembled module the checker resolves a
+                        // constructor against its explicitly typed binding.
+                        let declared = type_at(in a, s.ty);
+                        let call = expr_at(in a, s.value);
+                        if assembled
+                            && declared.kind == TYPE_NAMED
+                            && list_len(in a, declared.b) != 0
+                            && call.kind == X_CALL
+                        {
+                            let callee = expr_at(in a, call.a);
+                            if callee.kind == X_NAME {
+                                annotated.push(span_word(callee.start, callee.end));
+                            }
+                        }
                         if type_at(in a, s.ty).kind == TYPE_FUNCTION
                             && expr_at(in a, s.value).kind == X_CLOSURE
                         {
@@ -643,7 +672,13 @@ pub fn ast_walk(in a: Ast) -> Walk {
             } else if e.kind == X_FIELD {
                 let name = name_text(in a, e.b);
                 if names_has(in generic_values, in name.as_bytes()) {
-                    return walk_refused(in TEXT_GENERIC_METHOD);
+                    return walk_refused(
+                        in if generic_impl {
+                            TEXT_GENERIC_CONFORMANCE
+                        } else {
+                            TEXT_GENERIC_METHOD
+                        }
+                    );
                 }
                 push_frame(inout stack, NODE_EXPR, e.a, next);
             } else if e.kind == X_TRY || e.kind == X_LOOP {

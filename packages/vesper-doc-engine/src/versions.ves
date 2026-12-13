@@ -1,0 +1,65 @@
+// Compare checked package interfaces using the same compatibility and
+// release policy as vesper semver. Never infer compatibility from prose,
+// body text, the list of searchable functions or a partial declaration set.
+use @vesper/ast::{Ast, none};
+use @vesper/check-collect::{decls_bytes_of, name_text};
+use @vesper/driver-front::world::{world_of, interface_stream};
+use @vesper/driver-front::interface::public_interface;
+use @vesper/semver::{compare, release};
+use @vesper/semver-core::{finish, json_release, new_enc, read_interface, version_error};
+use self::emit::put;
+
+pub fn export_api(
+    inout api: ChunkSeq[u8],
+    in source: Str,
+    sink a: Ast,
+    count: u64,
+    in package: Slice[u8]
+) -> bool {
+    // Root modules precede path dependencies in the assembly. Referenced
+    // dependency types remain in scope but are not exports of this package.
+    let mut names = ChunkSeq::new[u8]();
+    for i in 0..count {
+        names.extend(in name_text(in a, a.m_public.try_get(i).unwrap_or(none())).as_bytes());
+        names.push(0);
+    }
+    let bytes = match decls_bytes_of(in source, sink a) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    let w = world_of(sink bytes);
+    let input = interface_stream(in w, in package);
+    api = public_interface(in input.as_slice(), in names.as_slice());
+    true
+}
+
+pub fn diff(
+    inout report: ChunkSeq[u8],
+    in old: Slice[u8],
+    in new: Slice[u8],
+    in before: Slice[u8],
+    in after: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut error = ChunkSeq::new[u8]();
+    let mut enc = new_enc();
+    if !read_interface(in old, inout enc, inout error) {
+        return error;
+    }
+    let left = enc.result;
+    if !read_interface(in new, inout enc, inout error) {
+        return error;
+    }
+    let right = enc.result;
+    let mut pool = ChunkSeq::new[u8]();
+    let words = finish(inout enc, left, right, inout pool);
+    let q = compare(in words.as_slice(), in pool.as_slice());
+    let r = release(in before, in after, q.class);
+    if r.err != 0 {
+        put(inout error, in "invalid release version: ");
+        let message = version_error(in r, in before, in after);
+        error.extend(in message.as_slice());
+    } else {
+        json_release(inout report, in q, in r);
+    }
+    error
+}

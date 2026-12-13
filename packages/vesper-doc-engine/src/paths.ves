@@ -1,0 +1,267 @@
+// One flow graph per checked module. Parameter arena ids are unique across
+// functions. A call maps a formal parameter to an actual parameter + prefix.
+// Propagate only new facts (including stronger accesses) around recursive
+// calls. The work limit refuses a report rather than claiming a leaf unused.
+use @vesper/proof-audit::strs::{Strs, strs_new};
+use @vesper/ast::{Ast, list_at, list_len, none};
+use @vesper/check-collect::{name_text};
+use @vesper-std/bytes::ascii::{DOT};
+use self::emit::{JSON_COMMA, bytes_equal, bytes_less, put, put_json_string};
+
+const MAX_FACTS: u64 = 4096;
+const MAX_PATH_BYTES: u64 = 1024;
+const MAX_FLOW_WORK: u64 = 4194304;
+
+pub const ACCESS_NONE: u8 = 0;
+pub const ACCESS_READ: u8 = 1;
+pub const ACCESS_WRITE: u8 = 2;
+pub const ACCESS_CONSUME: u8 = 3;
+
+pub fn access_text(access: u8) -> Str {
+    if access == ACCESS_READ {
+        return "read";
+    }
+    if access == ACCESS_WRITE {
+        return "write";
+    }
+    if access == ACCESS_CONSUME {
+        return "consume";
+    }
+    "free"
+}
+
+pub copy struct Place {
+    param: u32,
+    copied: bool,
+    start: u64,
+    end: u64
+}
+
+pub fn root_place(param: u32) -> Place {
+    Place { param: param, copied: false, start: 0, end: 0 }
+}
+
+pub fn no_place() -> Place {
+    root_place(none())
+}
+
+copy struct Fact {
+    place: Place,
+    access: u8
+}
+
+copy struct Edge {
+    formal: u32,
+    actual: Place
+}
+
+pub struct Flow {
+    projected_copy: bool,
+    performed: Strs,
+    complete: ChunkSeq[u8],
+    paths: ChunkSeq[u8],
+    facts: ChunkSeq[Fact],
+    pending: ChunkSeq[Fact],
+    edges: ChunkSeq[Edge],
+    work: u64,
+    failed: bool
+}
+
+pub fn empty_flow() -> Flow {
+    Flow {
+        projected_copy: false,
+        performed: strs_new(),
+        complete: ChunkSeq::new[u8](),
+        paths: ChunkSeq::new[u8](),
+        facts: ChunkSeq::new[Fact](),
+        pending: ChunkSeq::new[Fact](),
+        edges: ChunkSeq::new[Edge](),
+        work: 0,
+        failed: false
+    }
+}
+
+pub fn project(inout g: Flow, p: Place, in suffix: Slice[u8]) -> Place {
+    if p.param == none() || suffix.len() == 0 {
+        return p;
+    }
+    if p.copied {
+        g.projected_copy = true;
+    }
+    let start = g.paths.len();
+    let mut joined = ChunkSeq::new[u8]();
+    if p.start != p.end {
+        joined.extend(in g.paths[p.start..p.end]);
+        joined.push(DOT);
+    }
+    joined.extend(in suffix);
+    if joined.len() > MAX_PATH_BYTES || start > MAX_FLOW_WORK {
+        g.failed = true;
+        return no_place();
+    }
+    g.paths.extend(in joined.as_slice());
+    Place { param: p.param, copied: p.copied, start: start, end: g.paths.len() }
+}
+
+pub fn edge(inout g: Flow, formal: u32, actual: Place) {
+    g.edges.push(Edge { formal: formal, actual: actual });
+}
+
+pub fn record(inout g: Flow, p: Place, access: u8) {
+    if p.param == none() || g.failed {
+        return;
+    }
+    // Mutating the local copy does not write the original parameter.
+    let use_kind = if p.copied { ACCESS_READ } else { access };
+    let f = Fact { place: p, access: use_kind };
+    g.work = wrapping_add(g.work, g.facts.len());
+    if g.work > MAX_FLOW_WORK || g.facts.len() >= MAX_FACTS {
+        g.failed = true;
+        return;
+    }
+    for i in 0..g.facts.len() {
+        let old = g.facts.try_get(i).unwrap_or(f);
+        if old.place.param == p.param
+            && bytes_equal(in g.paths[old.place.start..old.place.end], in g.paths[p.start..p.end])
+        {
+            if old.access < use_kind {
+                let _ = g.facts.try_set(i, f);
+                g.pending.push(f);
+            }
+            return;
+        }
+    }
+    g.facts.push(f);
+    g.pending.push(f);
+}
+
+pub fn solve(inout g: Flow) -> bool {
+    while g.pending.len() != 0 && !g.failed {
+        let fact = g.pending.pop().unwrap_or(Fact { place: no_place(), access: ACCESS_NONE });
+        g.work = wrapping_add(g.work, g.edges.len());
+        if g.work > MAX_FLOW_WORK {
+            return false;
+        }
+        for i in 0..g.edges.len() {
+            let e = g.edges.try_get(i).unwrap_or(Edge { formal: none(), actual: no_place() });
+            if e.formal == fact.place.param {
+                let mut suffix = ChunkSeq::new[u8]();
+                suffix.extend(in g.paths[fact.place.start..fact.place.end]);
+                let p = project(inout g, e.actual, in suffix.as_slice());
+                record(inout g, p, fact.access);
+            }
+        }
+    }
+    ! g.failed
+}
+
+fn prefix(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    x.len() == 0
+        || (x.len() <= y.len()
+            && (x.len() == y.len() || y.try_get(x.len()).unwrap_or(0) == DOT)
+            && bytes_equal(in x, in y[0..x.len()]))
+}
+
+pub fn overlaps(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    prefix(in x, in y) || prefix(in y, in x)
+}
+
+pub fn access_at(in g: Flow, param: u32, in leaf: Slice[u8]) -> u8 {
+    let mut access = ACCESS_NONE;
+    for i in 0..g.facts.len() {
+        let f = g.facts.try_get(i).unwrap_or(Fact { place: no_place(), access: ACCESS_NONE });
+        if f.place.param == param
+            && f.access > access
+            && overlaps(in g.paths[f.place.start..f.place.end], in leaf)
+        {
+            access = f.access;
+        }
+    }
+    access
+}
+
+pub fn dotted(in a: Ast, projection: u32) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    for k in 0..list_len(in a, projection) {
+        if k != 0 {
+            result.push(DOT);
+        }
+        let field = name_text(in a, list_at(in a, projection, k));
+        result.extend(in field.as_bytes());
+    }
+    result
+}
+
+pub fn put_selector(inout o: ChunkSeq[u8], in a: Ast, projections: u32, nested: bool) {
+    for k in 0..list_len(in a, projections) {
+        if k != 0 {
+            o.push(JSON_COMMA);
+        }
+        let projection = list_at(in a, projections, k);
+        if nested {
+            put(inout o, in "[");
+            for j in 0..list_len(in a, projection) {
+                if j != 0 {
+                    o.push(JSON_COMMA);
+                }
+                let name = name_text(in a, list_at(in a, projection, j));
+                put_json_string(inout o, in name.as_bytes());
+            }
+            put(inout o, in "]");
+        } else {
+            let name = dotted(in a, projection);
+            put_json_string(inout o, in name.as_slice());
+        }
+    }
+}
+
+pub fn put_uses(inout o: ChunkSeq[u8], in g: Flow, in a: Ast, param: u32, projections: u32) {
+    put_selector(inout o, in a, projections, false);
+    put(inout o, in "],\"uses\":[");
+    let mut ordered = ChunkSeq::new[Fact]();
+    let empty = Fact { place: no_place(), access: ACCESS_NONE };
+    for i in 0..g.facts.len() {
+        let f = g.facts.try_get(i).unwrap_or(empty);
+        if f.place.param != param {
+            continue;
+        }
+        let mut at = ordered.len();
+        ordered.push(f);
+        while at > 0 {
+            let prev = ordered.try_get(wrapping_sub(at, 1)).unwrap_or(empty);
+            if !bytes_less(
+                in g.paths[f.place.start..f.place.end],
+                in g.paths[prev.place.start..prev.place.end]
+            ) {
+                break;
+            }
+            let _ = ordered.try_set(at, prev);
+            at = wrapping_sub(at, 1);
+        }
+        let _ = ordered.try_set(at, f);
+    }
+    for i in 0..ordered.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let f = ordered.try_get(i).unwrap_or(empty);
+        put(inout o, in "{\"path\":");
+        put_json_string(inout o, in g.paths[f.place.start..f.place.end]);
+        put(inout o, in ",\"access\":\"");
+        put(inout o, in access_text(f.access));
+        put(inout o, in "\"}");
+    }
+    put(inout o, in "],\"unused_declared\":[");
+    let mut first = true;
+    for k in 0..list_len(in a, projections) {
+        let name = dotted(in a, list_at(in a, projections, k));
+        if access_at(in g, param, in name.as_slice()) == ACCESS_NONE {
+            if !first {
+                o.push(JSON_COMMA);
+            }
+            first = false;
+            put_json_string(inout o, in name.as_slice());
+        }
+    }
+    put(inout o, in "]}");
+}

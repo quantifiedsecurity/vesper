@@ -1,0 +1,465 @@
+"""Exercise the checked Stage 2 doc engine and its offline bundles."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
+
+_FIXTURES = "tests/fixtures/doc_stage2/"
+_PACKAGE = _FIXTURES + "linked"
+_AUDIT = _FIXTURES + "audit.json"
+_ARTIFACT = "abc"  # Synthetic CAS fixture, independent of --replay.
+_OBJECT = "7a85f269d1b65b8db51fd07602b7a78aed0ab5087f3d426bbaefeed2a69d3774"
+_WASI_WORK = "/out"
+_CLI_OPTIONS = "options"
+_CLI_HELPERS = "helper-doc-json"
+_SYNTAX_ERROR = "\nfn broken( {\n"
+# The current Cargo driver delegates doc to Stage 2. Its recursion guard
+# rejects accidental comparisons with that wrapper as the Rust reference.
+_REFERENCE_ENV = {"VESPER_DOC_DELEGATED": "1"}
+
+def _require(condition, message):
+    if not condition:
+        fail(message)
+
+def _doc(ctx, h, args, invalid = False):
+    child = command(ctx, h.binary, h.prefix + ["doc"] + args, h.root)
+    result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+    if invalid:
+        _require(result.status.code == 1 and result.stderr and decode_object(result.stdout)["status"] == "invalid", "Expected invalid documentation for %r" % args)
+    else:
+        _require(result.status.success and not result.stderr, "doc %r failed %s" % (args, result.stderr))
+    return result.stdout
+
+def _replay(ctx, h, work, directory, lean, proof, reference):
+    """Exercise real kernel replay separately from the synthetic rejection cases."""
+    _require(reference not in [h.binary, proof], "Use an independent pre-switch CLI for the audit reference")
+    fs = ctx.std.fs
+    build = work + "/lean"
+    fs.create_dir_all(build)
+    for module in ["Funs", "Specs"]:
+        source = build + "/" + module + ".lean"
+        fs.write(source, fs.read_to_string(h.root + "/" + _PACKAGE + "/" + module + ".lean"))
+        check(ctx, lean, ["--root=" + build, "-o", build + "/" + module + ".olean", source], h.root, {"LEAN_PATH": build})
+    args = ["proof-audit", "Specs", "--root", build, "--theorem", "Ledger.charge_eq", "--lean", lean, "--json"]
+    report = capture(ctx, proof, args + ["--store", work + "/verified"], h.root)
+    result = decode_object(report)
+    _require(result["accepted"] and result["kernel_replayed"] and result["checked_constants"] > 0, "Lean replay did not complete")
+    _require(report == capture(ctx, reference, args, h.root), "Audit output differs between implementations")
+    fs.write(work + "/verified.json", report)
+    store = ["doc", "store-olean", "--proof-audit", work + "/verified.json", "--root", build, "--store", work + "/peer", "--json"]
+    peer = decode_object(capture(ctx, reference, store, h.root, _REFERENCE_ENV))
+    # The reference's single-file reader cannot resolve the package's
+    # cross-file comment. Keep the same proof anchor and declaration.
+    fs.write(work + "/charge.ves", "/// @proof(Ledger.charge_eq)\nfn charge(in value: u64) -> u64 { value }\n")
+    reverse = decode_object(capture(ctx, reference, [
+        "doc", work + "/charge.ves", "--json", "--proof-audit", work + "/verified.json", "--olean-store", work + "/verified",
+    ], h.root, _REFERENCE_ENV))
+    _require(reverse["badges"][0]["level"] == "proved" and len(reverse["certificates"]) == 2 and all([c["status"] == "linked" for c in reverse["certificates"]]), "Native reader failed to verify Stage 2 objects")
+    audit = ["--proof-audit", directory + "/verified.json"]
+    for name in ["verified", "peer"]:
+        lookup = audit + ["--olean-store", directory + "/" + name]
+        linked = decode_object(_doc(ctx, h, [_PACKAGE, "--json"] + lookup))
+        _require(linked["files"][1]["badges"][0]["level"] == "proved", "Replay-backed proof missing")
+        _require([c["object_id"] for c in linked["certificates"]] == [c["object_id"] for c in peer["certificates"]] and len(linked["certificates"]) == 2, "Loom object identities differ")
+        _require(all([c["status"] == "linked" for c in linked["certificates"]]), "Missing certificate")
+    _doc(ctx, h, [_PACKAGE, "--bundle", directory + "/real"] + lookup)
+    for artifact in result["artifact_files"]:
+        check(ctx, "cmp", [build + "/" + artifact["path"], work + "/real/certs/" + artifact["blake3"] + ".olean"], h.root)
+    digest = linked["certificates"][0]["object_id"].split(":")[-1]
+    # The reference store protects its published objects as read-only.
+    # Tamper with the temporary Vesper store, preserving the exact length.
+    fs.write(work + "/verified/objects/v1/artifact/blob/" + digest[:2] + "/" + digest, "!" * linked["certificates"][0]["bytes"])
+    _doc(ctx, h, [_PACKAGE, "--json"] + audit + ["--olean-store", directory + "/verified"], invalid = True)
+
+def _helper_sources(text):
+    """Read cli_front's small table of (name, source) string literals."""
+    body = text.split("const DOC_JSON_SOURCES:")[1].split("= &[")[1].split("\n];")[0]
+    sources = {}
+    record = ""
+    for line in body.splitlines():
+        record += line.strip()
+        if not record.endswith("),"):
+            continue
+        _require(record.startswith("("), "Unrecognized DOC_JSON_SOURCES row")
+        # The fixture uses one Rust Unicode escape. Reject unknown syntax
+        # through the JSON decoder instead of silently dropping test cases.
+        fields = record[1:-2].removesuffix(",").replace("\\u{e9}", "\\u00e9")
+        name, source = json.decode("[" + fields + "]")
+        _require(name not in sources, "Duplicate doc helper " + name)
+        sources[name] = source
+        record = ""
+    _require(not record and sources, "Incomplete DOC_JSON_SOURCES")
+    return sources
+
+def _compare(ctx, h, work, directory, reference):
+    """Use recorded arguments and exits with an independent pre-switch CLI."""
+    _require(reference != h.binary, "The documentation reference must be a distinct executable")
+    fs = ctx.std.fs
+    base = h.root + "/crates/vesper-stage2-gate/"
+    sources = _helper_sources(fs.read_to_string(base + "tests/cli_front.rs"))
+    for name, source in sources.items():
+        fs.write(work + "/" + name + ".ves", source)
+    total = 0
+    for family in [_CLI_HELPERS, "doc-json", "doc", _CLI_OPTIONS]:
+        cases = fs.read_to_string(base + "goldens/cli_front/" + family + ".answers")
+        checked = 0
+        for row in cases.splitlines():
+            if not row or row.startswith("#"):
+                continue
+            if family == _CLI_OPTIONS and not row.startswith("doc "):
+                continue
+            case, code, _, _ = row.split("\t")
+            argv = case.split(" ")
+            _require(argv[0] == "doc" and (family == _CLI_OPTIONS or argv[1:-1] in [[], ["--json"]]), "Unexpected case " + case)
+            path = argv[-1]
+            if path.startswith("$DIR/doc-json/"):
+                path = path.removeprefix("$DIR/doc-json/")
+            elif path.startswith("broken/"):
+                source = fs.read_to_string(h.root + "/" + path.removeprefix("broken/"))
+                path = "broken.ves"
+                fs.write(work + "/" + path, source + _SYNTAX_ERROR)
+            else:
+                path = None
+            host = argv if path == None else argv[:-1] + [work + "/" + path]
+            guest = argv if path == None else argv[:-1] + [directory + "/" + path]
+            expected = command(ctx, reference, host, h.root, _REFERENCE_ENV).stdout("piped").stderr("piped").spawn().wait_with_output()
+            actual = command(ctx, h.binary, h.prefix + guest, h.root).stdout("piped").stderr("piped").spawn().wait_with_output()
+            _require("vesper: declined" not in actual.stderr and "not available in the Rust-free vesper" not in actual.stderr, "Decline for " + case)
+            _require(str(expected.status.code) == code and expected.status.code == actual.status.code, "Exit mismatch for " + case)
+            _require(actual.stdout == expected.stdout and actual.stderr == expected.stderr, "Output mismatch for " + case)
+            checked += 1
+        _require(checked > 0, "Empty doc corpus " + family)
+        _require(family != _CLI_HELPERS or checked == 2 * len(sources), "Incomplete doc helpers")
+        ctx.std.io.stdout.write("%s matched %d cases\n" % (family, checked))
+        total += checked
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % total)
+
+def _check(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "doc-stage2")
+    options = ctx.args.tool_args
+    peer = None
+    if len(options) >= 4 and options[-2] == "--compare":
+        peer = root_path(root, options[-1])
+        options = options[:-2]
+    real = []
+    if len(options) == 6 and options[2] == "--replay":
+        real = [root_path(root, p) for p in options[3:]]
+        options = options[:2]
+    if len(options) == 2 and options[0] == "--binary":
+        binary = root_path(root, options[1])
+        prefix = []
+        directory = work
+    elif len(options) == 2 and options[0] in ["--wasm", "--trusted-precompiled"]:
+        binary = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+        prefix = ["run"]
+        if options[0] == "--trusted-precompiled":
+            prefix.append("--allow-precompiled")
+        prefix += ["--dir", ".", "--dir", work + "::" + _WASI_WORK, "--argv0", "vesper", root_path(root, options[1])]
+        directory = _WASI_WORK
+    else:
+        fail("Pass -- --binary <Stage 2 vesper> or -- --wasm <WASI doc entry point>")
+
+    h = struct(binary = binary, prefix = prefix, root = root)
+    fs = ctx.std.fs
+    if peer:
+        _compare(ctx, h, work, directory, peer)
+    if real:
+        _replay(ctx, h, work, directory, real[0], real[1], real[2])
+    _require("Usage: vesper doc" in _doc(ctx, h, ["--help"]), "No doc help")
+    for invalid in [[], ["--bad"], [_PACKAGE, "extra"], [_PACKAGE, "-o"], [_PACKAGE, "--target", "x86_64-unknown-linux-gnu"], [_PACKAGE, "--baseline"], [_PACKAGE, "--baseline", _PACKAGE, "--baseline", _PACKAGE]]:
+        _doc(ctx, h, invalid + ["--json"], invalid = True)
+    plain = [_PACKAGE, "--json"]
+    raw = _doc(ctx, h, plain)
+    _require(raw == _doc(ctx, h, plain), "Package output changed between invocations")
+    report = decode_object(raw)
+    ledger, fees = report["files"]
+    _require([ledger["file"], fees["file"]] == ["src/ledger.ves", "src/sub/fees.ves"], "Source order")
+    uses = {f["function"]: f["parameters"][0]["uses"] for f in ledger["may_use"]["functions"]}
+    _require(uses["inspect"] == [{"path": "totals", "access": "read"}, {"path": "totals.balance", "access": "read"}], "Lost alias or callee prefix")
+    _require(uses["forward"] == [{"path": "balance", "access": "read"}], "Interprocedural projection")
+    row = ledger["heatmaps"]["heatmaps"][0]["rows"][0]
+    _require(row["may_use"] == ["read", "read", "free"] and row["cells"] == ["read"] * 3, "Declared and inferred reads")
+    _require(fees["badges"][0]["level"] == "unverified", "Lean source must never grant a proof badge")
+    _require(report["lean_sources"]["Specs.lean"] == fs.read_to_string(root + "/" + _PACKAGE + "/Specs.lean"), "Lean expansion")
+
+    _require(report["capabilities"]["ceiling"] == [], "Empty package ceiling lost")
+    _require(report["capabilities"]["badges"] == ["pure", "zero_alloc"], "Package capability intersection")
+    signatures = [_FIXTURES + "signatures.ves", "--json"]
+    contract = decode_object(_doc(ctx, h, signatures + ["--query", _FIXTURES + "query.json"]))
+    _require(contract["search"] == {"matches": [{"function": "read_x", "score": 10}], "unsupported_functions": ["first", "identity", "idle"]}, "Structural query")
+    fs.write(work + "/duplicate.json", fs.read_to_string(root + "/" + _FIXTURES + "query.json").replace('"result":', '"result": null, "result":'))
+    _doc(ctx, h, signatures + ["--query", directory + "/duplicate.json"], invalid = True)
+    for invalid in ["", "u64 u64", "u64 ->", "u64 -> u64 eff [Fail[_]]", "A" * 129]:
+        _doc(ctx, h, signatures + ["--search", invalid], invalid = True)
+    for query, names, bindings in [
+        ("Option[_], Option[u64] -> Option[u64]", ["first"], [["T", "Option[u64]"]]),
+        ("u64, bool -> u64", [], []),
+        ("in Point.{x} -> u64", ["read_x"], []),
+        ("in Point.{y} -> u64", [], []),
+        ("in linear u64 -> u64", [], []),
+        ("() -> () eff [Write, Read]", ["idle"], [["r", "[Read, Write]"]]),
+    ]:
+        hits = decode_object(_doc(ctx, h, signatures + ["--search", query]))["text_search"]["hits"]
+        _require([hit["name"] for hit in hits] == names and (not hits or hits[0]["instantiation"] == bindings), "Signature search " + query)
+    for ty, names in [("Box[Box[Id]]", ["inspect"]), ("Box[u64]", []), ("u64", ["ordered"])]:
+        hits = decode_object(_doc(ctx, h, [_FIXTURES + "bounds.ves", "--json", "--search", ty + " -> " + ty]))["text_search"]["hits"]
+        _require([hit["name"] for hit in hits] == names, "Conformance search " + ty)
+
+    bounds = [_FIXTURES + "bounds.ves"]
+    table = decode_object(_doc(ctx, h, bounds + ["--json"]))["mode_crossings"]["tables"][0]
+    _require(table["ty"] == "Box" and table["complete"] and [(r["args"], r["mode"]) for r in table["rows"]] == [
+        (["Copy"], "Copy"),
+        (["Affine"], None),
+        (["Linear"], None),
+    ], "Missing or invalid mode combinations")
+    _require("rejected: T is bounded by mod copy" in _doc(ctx, h, bounds), "Missing mode rejection in HTML")
+
+    # Copy fields of a borrowed linear value can be updated in place.
+    # Neither consuming the same value twice nor leaking it is legal.
+    example = "crates/vesper-doc/examples/package/"
+    transaction = [example + "src/ledger.ves", "--wire", example + "wire.json", "--proof-audit", "crates/vesper-doc/tests/fixtures/proof-audit-ledger.json"]
+    state = decode_object(_doc(ctx, h, transaction + ["--json"]))["document"]
+    edges = state["graph"]["edges"]
+    tx = state["graph"]["states"][0]["identity"]
+    _require([(e["from"], e["function"], e["pass"], e["to"]) for e in edges] == [
+        (tx, "commit", "Sink", None),
+        (tx, "deposit", "Inout", tx),
+    ] and state["reachability"] == [{"identity": tx, "terminal_path_exists": True}], "Incorrect linear state graph")
+    diagram = _doc(ctx, h, transaction)
+    _require("<svg" in diagram and "deposit (inout step)" in diagram and "Linear obligation state machine" in diagram, "Missing typestate diagram")
+    for code, body in [("E0302", "7"), ("E0303", "let a = commit(sink tx); commit(sink tx)")]:
+        fs.write(work + "/linear.ves", fs.read_to_string(root + "/" + transaction[0]) + "\nfn bad() -> u64 { let tx = open(7); " + body + " }\n")
+        _require(code in _doc(ctx, h, [directory + "/linear.ves", "--json"], invalid = True), "Lost " + code + " after updating a Copy field")
+
+    invalid_write = fs.read_to_string(root + "/" + transaction[0]).replace("tx.total = ", "tx.id = ")
+    fs.write(work + "/projection.ves", invalid_write)
+    invalid = decode_object(_doc(ctx, h, [directory + "/projection.ves", "--json"], invalid = True))
+    _require(invalid["error"] == "source check failed: E0304: 'tx.id' is outside the parameter's declared projections", "Incorrect projection diagnostic")
+
+    imports = decode_object(_doc(ctx, h, [_FIXTURES + "imports", "--json"]))
+    names = imports["files"][1]["document"]["intra_doc_links"]["references"]
+    _require([n["display"] for n in names] == ["add_one", "rates::increment", "accounts::math::increment"], "Import references")
+    _require(names[0]["href"] == names[2]["href"] and "accounts/math.ves.html#" in names[0]["href"] and "pricing/math.ves.html#" in names[1]["href"], "Import alias or qualifier resolved to the wrong module")
+
+    wire = [_FIXTURES + "paths.ves", "--wire", _FIXTURES + "wire.json"]
+    layout = decode_object(_doc(ctx, h, wire + ["--json"]))["visuals"]["layouts"][0]
+    _require(layout["source"] == "wire" and layout["bytes"] == 72, "Incorrect wire size")
+    _require([(f["byte_offset"], f["byte_width"], f["endian_tag"]) for f in layout["spans"]] == [(0, 1, 0), (1, 2, 2), (3, 1, 3), (4, 64, 0), (68, 4, 1)], "Nested wire fields")
+    page = _doc(ctx, h, wire)
+    _require("wire layout" in page, "Wire layout missing from HTML")
+    dest = directory + "/output.html"
+    _require(not _doc(ctx, h, wire + ["-o", dest]), "Unexpected stdout after -o")
+    _doc(ctx, h, wire + ["-o", dest, "--json"], invalid = True)
+    _require(fs.read_to_string(work + "/output.html") == page, "Existing file was replaced")
+    fs.write(work + "/bad.ves", "fn broken() -> bool { 1 }\n")
+    _doc(ctx, h, [directory + "/bad.ves", "-o", directory + "/invalid.html", "--json"], invalid = True)
+    _require(not fs.exists(work + "/invalid.html"), "Invalid source published an output")
+    fs.write(work + "/cycle.json", fs.read_to_string(root + "/" + wire[2]).replace('"type": "Header"', '"type": "Frame"'))
+    _doc(ctx, h, wire[:2] + [directory + "/cycle.json", "--json"], invalid = True)
+
+    manifest = '[package]\nname = "@test/version"\nversion = "%s"\nedition = "2026"\ncapability_ceiling = []\n'
+    stable = "pub fn read(in n: u64) -> u64 { n }\n"
+    extra = "pub fn next(in n: u64) -> u64 { n }\n"
+    for pkg, version in [("old", "1.0.0"), ("new", "1.1.0")]:
+        fs.create_dir_all(work + "/" + pkg + "/src")
+        fs.write(work + "/" + pkg + "/Loom.toml", manifest % version)
+    fs.write(work + "/old/src/lib.ves", stable)
+    compare = [directory + "/new", "--baseline", directory + "/old"]
+    for source, bump, ok in [(stable + "fn internal() -> u64 { 1 }\n", "patch", True), (stable + extra, "minor", True), (extra, "major", False)]:
+        fs.write(work + "/new/src/lib.ves", source)
+        release = decode_object(_doc(ctx, h, compare + ["--json"]))["semver"]
+        _require(release["required_bump"] == bump and release["accepted"] == ok, "Incorrect release policy " + bump)
+    _require(release["comparison"]["issues"][0]["path"].endswith("::read"), "Removed declaration missing")
+    _doc(ctx, h, compare + ["--bundle", directory + "/versions"])
+    _require("Release rejected" in fs.read_to_string(work + "/versions/index.html"), "Release report missing from HTML")
+    _doc(ctx, h, plain + compare[1:], invalid = True)
+
+    # These explicitly over-declared rows distinguish capability contracts
+    # from inferred effects. Check the same file standalone and in a package.
+    fs.create_dir_all(work + "/rt/src")
+    fs.write(work + "/rt/Loom.toml", (manifest % "1.0.0").replace("= []", '= ["Realtime"]'))
+    fs.write(work + "/rt/src/dsp.ves", """fn pure_fn(in x: u64) -> u64 { wrapping_add(x, 1) }
+fn leaf(in x: u64) -> u64 eff [Realtime] { wrapping_add(x, 1) }
+fn step(in x: u64) -> u64 eff [Realtime] { wrapping_add(leaf(x), 2) }
+fn top(in x: u64) -> u64 eff [Realtime] { wrapping_add(step(x), 3) }
+fn generic_rt[T](sink x: T) -> T eff [Realtime] { x }
+fn choose(in yes: bool, in x: u64) -> u64 eff [Realtime] { if yes { step(x) } else { x } }
+fn neg(in x: i32) -> i32 eff [Realtime] { wrapping_sub(0, x) }
+copy struct Pair { left: u64, right: u64 }
+fn sum(in pair: Pair) -> u64 eff [Realtime] { wrapping_add(pair.left, pair.right) }
+""")
+    realtime = [directory + "/rt/src/dsp.ves", "--wcsd-stack", "--target"]
+    for arch, expected in [("x86_64", 48), ("aarch64", 32)]:
+        target = arch + "-unknown-linux-gnu"
+        report = _doc(ctx, h, realtime + [target, "--json"])
+        if peer:
+            reference = capture(ctx, peer, ["doc", work + "/rt/src/dsp.ves"] + realtime[1:] + [target, "--json"], root, _REFERENCE_ENV)
+            _require(report == reference, "Standalone WCSD report differs on " + arch)
+        measured = decode_object(report)
+        caps = {item["item"]: item for item in measured["capabilities"]["items"]}
+        stack = caps["top"]["wcsd_stack"]
+        _require(stack["worst_case_bytes"] == expected and stack["worst_path"] == ["top", "step", "leaf"] and stack["target"] == target, "Wrong compiled stack bound")
+        branch = caps["choose"]["wcsd_stack"]
+        _require(branch["worst_case_bytes"] == expected and branch["worst_path"] == ["choose", "step", "leaf"], "Conditional WCSD")
+        for name in ["neg", "sum"]:
+            leaf = caps[name]["wcsd_stack"]
+            _require(leaf["worst_path"] == [name] and leaf["worst_case_bytes"] == caps["leaf"]["wcsd_stack"]["worst_case_bytes"], "Scalar or aggregate leaf bound")
+        _require("generic" in caps["generic_rt"]["wcsd_stack"]["unavailable_reason"] and "wcsd_stack" not in caps["pure_fn"], "Unjustified stack claim")
+        _require("via top -> step -> leaf" in caps["top"]["badges"][-1]["evidence"], "Stack evidence")
+        _require('class="wcsd-bound"' in _doc(ctx, h, realtime + [target]), "Stack pill missing from HTML")
+    _doc(ctx, h, realtime + ["powerpc64le-unknown-linux-gnu", "--json"], invalid = True)
+    rt = [directory + "/rt"] + realtime[1:] + [target]
+    _doc(ctx, h, rt + ["--bundle", directory + "/rt-doc"])
+    _require('class="wcsd-bound"' in fs.read_to_string(work + "/rt-doc/files/src/dsp.ves.html"), "WCSD missing on package page")
+    _require(decode_object(_doc(ctx, h, rt + ["--json"]))["package"]["capability_ceiling"] == ["Realtime"], "Realtime ceiling missing")
+
+    # Check source-level method names and the stricter entry policy separately
+    # from the package fixture, whose ceiling allows only Realtime.
+    fs.write(work + "/entry.ves", """copy struct Entry { total: u64, count: u64 }
+trait Score { fn score(in self) -> u64 eff [Realtime]; }
+impl Score for Entry { fn score(in self) -> u64 eff [Realtime] { self.total } }
+model ByCount: Score for Entry { fn score(in self) -> u64 eff [Realtime] { self.count } }
+""")
+    methods = [directory + "/entry.ves", "--json", "--wcsd-stack", "--target", "aarch64-unknown-linux-gnu"]
+    defns = decode_object(_doc(ctx, h, methods))["capabilities"]["items"]
+    rows = {f["item"]: f["wcsd_stack"] for f in defns}
+    for display, key in [("Entry as Score::score", "impl$Score.Entry$score"), ("model ByCount::score", "model$ByCount$score")]:
+        _require(rows[display]["worst_path"] == [key] and rows[display]["worst_case_bytes"] == 0, "Missing AArch64 method bound for " + display)
+    fs.write(work + "/entry.ves", """effect More { fn go() -> u64; }
+fn more(in n: u64) -> u64 eff [Realtime, More] { n }
+fn add(in x: u64) -> u64 eff [Realtime, Fail[ArithOverflow]] { x + 1 }
+""")
+    defns = decode_object(_doc(ctx, h, methods))["capabilities"]["items"]
+    rows = {f["item"]: f["wcsd_stack"] for f in defns}
+    _require(rows["more"]["unavailable_reason"] == "native entry must handle all effects", "Standalone emitter accepted an unhandled effect")
+    _require(rows["add"]["worst_path"] == ["add"], "Closed Realtime and Fail row lost its bound")
+
+    paths = decode_object(_doc(ctx, h, [_FIXTURES + "paths.ves", "--json"]))
+    accesses = {
+        item["function"]: {param["parameter"]: {use["path"]: use["access"] for use in param["uses"]} for param in item["parameters"]}
+        for item in paths["may_use"]["functions"]
+    }
+    _require(accesses["forward_debit"]["book"] == {"totals.balance": "write"}, "Forwarded write")
+    _require(accesses["change_copy"]["book"] == {"totals": "read", "totals.balance": "read"}, "Local copy mutated its source")
+    _require(accesses["recursive"]["t"] == {"count": "read"}, "Recursive call fixed point")
+    _require(accesses["shadow"]["book"] == {"totals": "read", "totals.balance": "read"}, "Outer alias")
+    _require(accesses["shadow"]["other"] == {"totals": "read", "totals.count": "read"}, "Shadow binding")
+
+    for fixture in ["unknown", "ambiguous", "unsupported_package", "unsupported_generic", "unsupported_self"]:
+        error = decode_object(_doc(ctx, h, ["tests/fixtures/doc_links/" + fixture + ".ves", "--json"], invalid = True))
+        _require(fixture.split("_")[0] in error["error"] and "at bytes" in error["error"], "Bad link diagnostic " + fixture)
+    exclusions = decode_object(_doc(ctx, h, ["tests/fixtures/doc_links/exclusions.ves", "--json"]))
+    refs = exclusions["document"]["intra_doc_links"]["references"]
+    _require([ref["display"] for ref in refs] == ["present"], "Markdown exclusions")
+    fs.create_dir_all(work + "/ambiguous")
+    fs.write(work + "/ambiguous/one.ves", "fn shared() -> u64 { 1 }\n")
+    fs.write(work + "/ambiguous/two.ves", "fn shared() -> u64 { 2 }\n")
+    fs.write(work + "/ambiguous/use.ves", "/// [shared]\nfn third() -> u64 { 3 }\n")
+    ambiguous = decode_object(_doc(ctx, h, [directory + "/ambiguous", "--json"], invalid = True))
+    _require("ambiguous" in ambiguous["error"], "Ambiguous package destination")
+    fs.write(work + "/ambiguous/use.ves", "/// [two::shared]\nfn third() -> u64 { 3 }\n")
+    unique = decode_object(_doc(ctx, h, [directory + "/ambiguous", "--json"]))
+    _require("two.ves.html#" in unique["files"][2]["document"]["intra_doc_links"]["references"][0]["href"], "Module qualification")
+
+    audit = ["--proof-audit", _AUDIT]
+    methods = decode_object(_doc(ctx, h, [_FIXTURES + "methods.ves", "--json", "--search", "score"] + audit))
+    _require([(hit["path"], hit["badge"]) for hit in methods["text_search"]["hits"]] == [
+        ("Entry as Score::score", "proved"),
+        ("model ByCount::score", "unverified"),
+    ], "Proof evidence must stay with its own method")
+    _require([item["item"] for item in methods["capabilities"]["items"]] == ["Entry as Score::score", "model ByCount::score"], "Lost method capability rows")
+    search = decode_object(_doc(ctx, h, plain + ["--search", "CHARGE"]))
+    _require(search["text_search"]["hits"][0]["path"] == "src/sub/fees.ves::charge", "Package search path")
+    store = directory + "/store"
+    fs.write(work + "/Specs.olean", _ARTIFACT)
+    stored = decode_object(_doc(ctx, h, ["store-olean"] + audit + ["--root", directory, "--store", store, "--json"]))
+    _require(stored["certificates"][0]["object_id"] == "b3v1:artifact:blob:" + _OBJECT, "Unexpected Loom object id")
+    lookup = ["--olean-store", store]
+    checked = decode_object(_doc(ctx, h, plain + audit + lookup))
+    _require(checked["files"][1]["badges"][0]["level"] == "proved", "Accepted proof evidence")
+    _require(checked["certificates"][0]["status"] == "linked", "CAS lookup")
+    fs.write(work + "/different.json", fs.read_to_string(root + "/" + _AUDIT) + " ")
+    changed = decode_object(_doc(ctx, h, plain + ["--proof-audit", directory + "/different.json"] + lookup))
+    _require(changed["certificates"][0]["status"] == "missing", "CAS must bind exact audit bytes")
+    fs.write(work + "/invalid.json", "{}")
+    _doc(ctx, h, plain + ["--proof-audit", directory + "/invalid.json"], invalid = True)
+
+    report_text = fs.read_to_string(root + "/" + _AUDIT)
+    digest = decode_object(report_text)["lean_binary_blake3"]
+    fs.write(work + "/truncated.json", report_text.replace(digest, digest[:2]))
+    _doc(ctx, h, plain + ["--proof-audit", directory + "/truncated.json"], invalid = True)
+    fs.write(work + "/unreplayed.json", report_text.replace('"kernel_replayed": true', '"kernel_replayed": false'))
+    unreplayed = decode_object(_doc(ctx, h, plain + ["--proof-audit", directory + "/unreplayed.json"]))
+    _require(unreplayed["files"][1]["badges"][0]["level"] == "unverified", "Unreplayed evidence granted a badge")
+    fs.write(work + "/forged.json", report_text.replace('"axioms": []', '"axioms": ["sorryAx"]'))
+    _doc(ctx, h, plain + ["--proof-audit", directory + "/forged.json"], invalid = True)
+    fs.write(work + "/Specs.olean", "bad")
+    _doc(ctx, h, ["store-olean"] + audit + ["--root", directory, "--store", store, "--json"], invalid = True)
+
+    for target in ["first", "second"]:
+        _doc(ctx, h, [_PACKAGE, "--bundle", directory + "/" + target] + audit + lookup)
+    for rel in ["index.html", "search.html", "search-index.json", ledger["href"], fees["href"]]:
+        _require(fs.read_to_string(work + "/first/" + rel) == fs.read_to_string(work + "/second/" + rel), "Nondeterministic bundle " + rel)
+    offline = fs.read_to_string(work + "/first/search.html")
+    _require('id="codex-index"' in offline and 'id="q"' in offline and 'addEventListener("input"' in offline, "Missing offline search")
+    _require("fetch(" not in offline and "<script src=" not in offline, "Network-dependent bundle")
+    _require(fs.read_to_string(root + "/packages/vesper-doc/data/search.js") in offline, "Embedded matcher changed")
+    overview = fs.read_to_string(work + "/first/index.html")
+    _require("def charge" in overview and "&lt;tags&gt; &amp;" in overview, "Lean sources missing from package overview")
+    for src, dest in [(ledger, fees), (fees, ledger)]:
+        html = fs.read_to_string(work + "/first/" + src["href"])
+        refs = src["document"]["intra_doc_links"]["references"]
+        ref = refs[0]
+        _require('href="' + ref["href"] + '"' in html, "Missing cross-file link")
+        _require('id="' + ref["anchor"] + '"' in fs.read_to_string(work + "/first/" + dest["href"]), "Missing target")
+        _require("&lt;tags&gt; &amp;" in html and "<tags>" not in html and "def charge" in html, "Unescaped Lean source")
+    certificate = "certs/" + checked["certificates"][0]["blake3"] + ".olean"
+    _require(fs.read_to_string(work + "/first/" + certificate) == _ARTIFACT, "Downloaded bytes")
+    _require('../../../' + certificate in html, "Relative certificate link")
+    fs.write(work + "/store/objects/v1/artifact/blob/" + _OBJECT[:2] + "/" + _OBJECT, "bad")
+    _doc(ctx, h, plain + audit + lookup, invalid = True)
+    ctx.std.io.stdout.write("Stage 2 documentation checks passed\n")
+    return 0
+
+check_doc_stage2 = task(
+    kind = "check-doc-stage2",
+    group = ["acceptance"],
+    summary = "Check Stage 2 alias footprints, linked packages, audit evidence and offline HTML",
+    implementation = _check,
+    args = {"tool_args": args.trailing_var_args(description = "Pass -- --binary <vesper> or -- --wasm <WASI entry point>. Use --trusted-precompiled only with locally compiled Wasmtime artifacts. Append --replay LEAN NATIVE_STAGE2_PROOF_CLI NATIVE_REFERENCE for kernel and CAS checks. Append --compare NATIVE_REFERENCE last to compare all cli_front doc cases.")},
+)
+
+def _command_gate(ctx: TaskContext) -> int:
+    """Run the native command gate against a separately built Rust reference."""
+    _require(len(ctx.args.tool_args) == 2, "Supply the pre-switch Rust and Stage 2 executable paths")
+    root = ctx.std.env.aspect_root_dir()
+    reference, candidate = [root_path(ctx.std.env.current_dir(), path) for path in ctx.args.tool_args]
+    examples = "crates/vesper-doc/examples/"
+    source = examples + "api.ves"
+    workloads = [
+        ("file-html", [source]),
+        ("file-json", [source, "--json"]),
+        ("package-json", [examples + "package", "--json"]),
+    ]
+    config = scratch_dir(ctx, "doc-command") + "/gate.json"
+    ctx.std.fs.write(config, json.encode({
+        "lane": "SH5-15",
+        "native": False,  # Both executables are already built.
+        "tests": [{"run": ["aspect", "acceptance", "check-doc-links", "--", "--binary", candidate]}],
+        "differential": {"run": ["aspect", "acceptance", "check-doc-stage2", "--", "--binary", candidate, "--compare", reference]},
+        "abba": [{
+            "workload": name,
+            "rust": {"argv": [reference, "doc"] + argv, "env": _REFERENCE_ENV},
+            "vesper": [candidate, "doc"] + argv,
+        } for name, argv in workloads],
+    }))
+    check(ctx, ctx.std.env.current_exe(), ["ci", "flip-gate", "--", "doc-command", "--config", config, "--quiet"], root)
+    return 0
+
+doc_command_gate = task(
+    kind = "doc-command-gate",
+    group = ["ci"],
+    summary = "Check the native documentation command and time file and package rendering",
+    implementation = _command_gate,
+    args = {"tool_args": args.trailing_var_args(description = "Paths to a pre-switch Rust CLI and the native Stage 2 CLI.")},
+)

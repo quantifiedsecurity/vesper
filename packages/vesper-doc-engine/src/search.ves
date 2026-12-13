@@ -1,0 +1,173 @@
+// Rank name and structural queries over the same checked entries.
+use @vesper/ast::Ast;
+use @vesper/check-collect::Collected;
+use self::matcher::{candidate, miss};
+use self::query::{Query, empty};
+use @vesper-std/bytes::ascii::{LOWER_A, UPPER_A, UPPER_Z};
+use @vesper/proof-audit::strs::{Strs, byte, count, get, push, same, same_str, strs_new};
+use self::emit::{JSON_COMMA, bytes_less, put, put_json_string, put_number};
+use self::proofs::{PROVED, AUDITED};
+use @vesper/doc::codex::signature_link;
+
+pub const EXACT_SCORE: u64 = 10;
+const PROVED_SCORE: u64 = 5;
+const AUDITED_SCORE: u64 = 2;
+
+pub struct Search {
+    query: ChunkSeq[u8],
+    pattern: Query,
+    structural: Query,
+    hits: Strs,
+    paths: Strs,
+    scores: ChunkSeq[u64],
+    html: ChunkSeq[u8]
+}
+
+pub fn empty_search() -> Search {
+    Search {
+        query: ChunkSeq::new[u8](),
+        pattern: empty(),
+        structural: empty(),
+        hits: strs_new(),
+        paths: strs_new(),
+        scores: ChunkSeq::new[u64](),
+        html: ChunkSeq::new[u8]()
+    }
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= UPPER_A && b <= UPPER_Z {
+        return wrapping_u8(wrapping_add(
+            widen_u64(b),
+            wrapping_sub(widen_u64(LOWER_A), widen_u64(UPPER_A))
+        ));
+    }
+    b
+}
+
+fn matches(in path: Slice[u8], in q: Slice[u8]) -> bool {
+    if q.len() == 0 || q.len() > path.len() {
+        return false;
+    }
+    for i in 0..wrapping_add(wrapping_sub(path.len(), q.len()), 1) {
+        let mut hit = true;
+        for k in 0..q.len() {
+            if lower(byte(in path, wrapping_add(i, k))) != lower(byte(in q, k)) {
+                hit = false;
+                break;
+            }
+        }
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn add_entry(
+    inout search: Search,
+    in world: Collected,
+    in a: Ast,
+    id: u32,
+    receiver: u32,
+    package: bool,
+    in path: Slice[u8],
+    in name: Slice[u8],
+    in kind: Str,
+    in href: Slice[u8],
+    in signature: Slice[u8],
+    in badge: Slice[u8]
+) {
+    signature_link(inout search.html, in href, in path, in signature, in badge);
+    if search.query.len() == 0 {
+        return;
+    }
+    let mut result = miss();
+    if search.pattern.name.len() != 0 {
+        if !matches(in path, in search.pattern.name.as_slice()) {
+            return;
+        }
+        result.exact = same(in name, in search.pattern.name.as_slice());
+    } else {
+        result = candidate(in search.pattern, in world, in a, id, receiver, false);
+        if !result.matched {
+            return;
+        }
+    }
+    let exact = result.exact;
+    let mut score = if exact { EXACT_SCORE } else { 0 };
+    if same_str(in badge, in PROVED) {
+        score = wrapping_add(score, PROVED_SCORE);
+    }
+    if same_str(in badge, in AUDITED) {
+        score = wrapping_add(score, AUDITED_SCORE);
+    }
+    let mut hit = ChunkSeq::new[u8]();
+    put(inout hit, in "{\"name\":");
+    put_json_string(inout hit, in name);
+    put(inout hit, in ",\"path\":");
+    put_json_string(inout hit, in path);
+    put(inout hit, in ",\"kind\":");
+    put_json_string(inout hit, in kind.as_bytes());
+    put(inout hit, in ",\"href\":");
+    if package {
+        put_json_string(inout hit, in href);
+    } else {
+        put(inout hit, in "null");
+    }
+    put(inout hit, in ",\"signature\":");
+    put_json_string(inout hit, in signature);
+    put(inout hit, in ",\"score\":");
+    put_number(inout hit, score);
+    put(inout hit, in ",\"exact\":");
+    put(inout hit, in if exact { "true" } else { "false" });
+    put(inout hit, in ",\"badge\":");
+    put_json_string(inout hit, in badge);
+    put(inout hit, in ",\"instantiation\":[");
+    hit.extend(in result.bindings.as_slice());
+    put(inout hit, in "]}");
+    push(inout search.hits, in hit.as_slice());
+    push(inout search.paths, in path);
+    search.scores.push(score);
+}
+
+// Rank by proof evidence and exactness, then by file-qualified name.
+pub fn put_results(inout o: ChunkSeq[u8], in s: Search) {
+    if s.query.len() == 0 {
+        return;
+    }
+    put(inout o, in ",\"text_search\":{\"query\":");
+    put_json_string(inout o, in s.query.as_slice());
+    put(inout o, in ",\"hits\":[");
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..count(in s.hits) {
+        let score = s.scores.try_get(i).unwrap_or(0);
+        let path = get(in s.paths, i);
+        let mut j = order.len();
+        order.push(i);
+        while j > 0 {
+            let prev = order.try_get(wrapping_sub(j, 1)).unwrap_or(0);
+            let rank = s.scores.try_get(prev).unwrap_or(0);
+            if rank > score {
+                break;
+            }
+            if rank == score {
+                let other = get(in s.paths, prev);
+                if !bytes_less(in path.as_slice(), in other.as_slice()) {
+                    break;
+                }
+            }
+            let _ = order.try_set(j, prev);
+            j = wrapping_sub(j, 1);
+        }
+        let _ = order.try_set(j, i);
+    }
+    for i in 0..order.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let hit = get(in s.hits, order.try_get(i).unwrap_or(0));
+        o.extend(in hit.as_slice());
+    }
+    put(inout o, in "]}");
+}

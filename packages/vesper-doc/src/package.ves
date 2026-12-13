@@ -212,9 +212,52 @@ fn put_file_summary(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], f: u
     put(inout o, "</li>");
 }
 
+// The release report is the same object as vesper semver --json. Display
+// both the release policy failures and the specific API witnesses.
+fn release_issues(inout o: ChunkSeq[u8], in d: Doc, in b: Slice[u8], obj: u64) {
+    let i = match field(in d, in b, obj, in "issues") {
+        Option::Some(index) => index,
+        Option::None => return,
+    };
+    let items = tok(in d.tokens, i);
+    let mut cur = wrapping_add(i, 1);
+    if items.kind != Kind::Array || cur >= items.next {
+        return;
+    }
+    put(inout o, "<ul>");
+    while cur < items.next {
+        put(inout o, "<li>");
+        match string_field(in d, in b, cur, in "path") {
+            Option::Some(t) => {
+                put(inout o, "<code>");
+                escape_string_token(inout o, in b, t);
+                put(inout o, "</code> — ");
+            },
+            Option::None => {},
+        }
+        match string_field(in d, in b, cur, in "message") {
+            Option::Some(t) => escape_string_token(inout o, in b, t),
+            Option::None => {},
+        }
+        put(inout o, "</li>");
+        cur = tok(in d.tokens, cur).next;
+    }
+    put(inout o, "</ul>");
+}
+
 // Render `{ "name": Str, "files": Vec<FileSummary>, "caps": PackageCapabilities, "search_href": Str }`
 // into HTML in `o`.
 pub fn render_overview_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
+    render_package(inout o, in json, in "".as_bytes(), in "".as_bytes(), in "".as_bytes())
+}
+
+pub fn render_package(
+    inout o: ChunkSeq[u8],
+    in json: Slice[u8],
+    in funs: Slice[u8],
+    in specs: Slice[u8],
+    in release: Slice[u8]
+) -> bool {
     let mut doc = doc_new();
     if !parse_doc(inout doc, in json) {
         return false;
@@ -267,18 +310,61 @@ pub fn render_overview_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
         Option::None => {},
     }
 
-    put(
-        inout o,
-        "</ul></section><section id=\"codex-package-capabilities\"><h2>Package capabilities</h2>"
-    );
+    put(inout o, "</ul></section>");
     match field(in doc, in json, 0, in "caps") {
         Option::Some(caps_idx) => {
+            put(
+                inout o,
+                "<section id=\"codex-package-capabilities\"><h2>Package capabilities</h2>"
+            );
             if tok(in doc.tokens, caps_idx).kind == Kind::Object {
                 render_package_caps(inout o, in doc, in json, caps_idx);
             }
+            put(inout o, "</section>");
         },
         Option::None => {},
     }
-    put(inout o, "</section></html>\n");
+    if release.len() != 0 {
+        let mut report = doc_new();
+        if !parse_doc(inout report, in release) {
+            return false;
+        }
+        put(inout o, "<section id=\"codex-semver\"><h2>API compatibility</h2><p>");
+        let before = match string_field(in report, in release, 0, in "old_version") {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        let after = match string_field(in report, in release, 0, in "new_version") {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        let required = match string_field(in report, in release, 0, in "required_bump") {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        escape_string_token(inout o, in release, before);
+        put(inout o, " → ");
+        escape_string_token(inout o, in release, after);
+        put(inout o, " · Required bump <strong>");
+        escape_string_token(inout o, in release, required);
+        put(inout o, "</strong> · ");
+        let accepted = bool_field(in report, in release, 0, in "accepted");
+        if accepted {
+            put(inout o, "Release accepted");
+        } else {
+            put(inout o, "Release rejected");
+        }
+        put(inout o, "</p>");
+        release_issues(inout o, in report, in release, 0);
+        match field(in report, in release, 0, in "comparison") {
+            Option::Some(index) => release_issues(inout o, in report, in release, index),
+            Option::None => return false,
+        }
+        put(inout o, "<details><summary>Compatibility report</summary><pre>");
+        self::page::escape_range(inout o, in release, 0, release.len());
+        put(inout o, "</pre></details></section>");
+    }
+    self::codex::package_sources(inout o, in funs, in specs);
+    put(inout o, "</html>\n");
     true
 }

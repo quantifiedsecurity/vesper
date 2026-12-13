@@ -1,0 +1,331 @@
+// Search only canonical conformances. A named model requires an explicit
+// choice at a call site and cannot witness an implicit trait bound.
+use @vesper/ast::{Ast, list_len, list_at, type_at, none, TYPE_NAMED, TYPE_TUPLE};
+use @vesper/check-collect::name_text;
+use @vesper/proof-audit::strs::{get, same_str};
+use self::query::{Query, ANY, TUPLE, after, begin, finish, empty};
+use self::matcher::{Substitution, blank, match_type};
+use self::report::{generic_node, put_index_type, put_symbol, unit_type};
+use self::walk::{
+    fn_node, item_node, bound_node, where_node, conf_node, trait_ref_node, ITEM_CONFORMANCE
+};
+use self::emit::{put, JSON_COMMA};
+
+const MAX_STEPS: u64 = 256;
+const MAX_DEPTH: u64 = 16;
+const MAX_NODES: u64 = 512;
+// Canonical instances in @vesper/preludes/preludes/builtin_traits.ves.
+const EQ: Str = "Eq";
+const ORD: Str = "Ord";
+const HASH: Str = "Hash";
+const U8: Str = "u8";
+const U32: Str = "u32";
+const U64: Str = "u64";
+const I64: Str = "i64";
+const BOOLEAN: Str = "bool";
+
+fn primitive(in goal: Query, in name: Str) -> bool {
+    if goal.next.len() != 1 || (name != EQ && name != ORD && name != HASH) {
+        return false;
+    }
+    let ty = get(in goal.types, 0);
+    same_str(in ty.as_slice(), in U8)
+        || same_str(in ty.as_slice(), in U32)
+        || same_str(in ty.as_slice(), in U64)
+        || same_str(in ty.as_slice(), in I64)
+        || same_str(in ty.as_slice(), in BOOLEAN)
+        || same_str(in ty.as_slice(), in TUPLE)
+}
+
+pub copy struct Requirement {
+    param: u32,
+    reference: u32
+}
+
+fn requires(in a: Ast, id: u32, receiver: u32) -> ChunkSeq[Requirement] {
+    let mut result = ChunkSeq::new[Requirement]();
+    let f = fn_node(in a, id);
+    if receiver == none() {
+        for k in 0..a.m_bounds.len() {
+            let b = bound_node(in a, a.m_bounds.try_get(k).unwrap_or(none()));
+            if b.owner == f.name {
+                result.push(Requirement { param: b.param, reference: b.trait_ref });
+            }
+        }
+    } else {
+        for k in 0..a.m_items.len() {
+            let it = item_node(in a, a.m_items.try_get(k).unwrap_or(none()));
+            if it.kind != ITEM_CONFORMANCE {
+                continue;
+            }
+            let c = conf_node(in a, it.node);
+            if c.self_ty != receiver {
+                continue;
+            }
+            for j in 0..list_len(in a, c.methods) {
+                if list_at(in a, c.methods, j) == id {
+                    return conditions(in a, c.wheres);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn conditions(in a: Ast, wheres: u32) -> ChunkSeq[Requirement] {
+    let mut result = ChunkSeq::new[Requirement]();
+    for k in 0..list_len(in a, wheres) {
+        let w = where_node(in a, list_at(in a, wheres, k));
+        result.push(Requirement { param: type_at(in a, w.ty).a, reference: w.trait_ref });
+    }
+    result
+}
+
+fn at(in items: ChunkSeq[Requirement], i: u64) -> Requirement {
+    items.try_get(i).unwrap_or(Requirement { param: none(), reference: none() })
+}
+
+fn parameter(in a: Ast, gens: u32, name: u32) -> u64 {
+    for i in 0..list_len(in a, gens) {
+        if generic_node(in a, list_at(in a, gens, i)).name == name {
+            return i;
+        }
+    }
+    list_len(in a, gens)
+}
+
+// Resolve nested wildcards first. An unconstrained variable supplies no
+// concrete evidence, so an unresolved obligation never gives a hit.
+fn concrete(inout goal: Query, in q: Query, in s: Substitution, node: u64, depth: u64) -> bool {
+    if depth > MAX_DEPTH || goal.next.len() >= MAX_NODES {
+        return false;
+    }
+    let id = s.filled.try_get(node).unwrap_or(node);
+    let name = get(in q.types, id);
+    if same_str(in name.as_slice(), in ANY) {
+        return false;
+    }
+    let root = begin(inout goal, in name.as_slice());
+    let mut j = wrapping_add(id, 1);
+    while j < after(in q, id) {
+        if !concrete(inout goal, in q, in s, j, wrapping_add(depth, 1)) {
+            return false;
+        }
+        j = after(in q, j);
+    }
+    finish(inout goal, root);
+    true
+}
+
+fn instantiate(
+    inout goal: Query,
+    in q: Query,
+    in s: Substitution,
+    in a: Ast,
+    gens: u32,
+    ty: u32,
+    depth: u64
+) -> bool {
+    if depth > MAX_DEPTH || goal.next.len() >= MAX_NODES {
+        return false;
+    }
+    let n = type_at(in a, ty);
+    if unit_type(in a, ty) {
+        let _ = begin(inout goal, in TUPLE.as_bytes());
+        return true;
+    }
+    if n.kind != TYPE_NAMED && n.kind != TYPE_TUPLE {
+        return false;
+    }
+    if n.kind == TYPE_NAMED && list_len(in a, n.b) == 0 {
+        let i = parameter(in a, gens, n.a);
+        if i < s.ids.len() {
+            let binding = s.ids.try_get(i).unwrap_or(0);
+            return binding != 0
+                && concrete(inout goal, in q, in s, wrapping_sub(binding, 1), depth);
+        }
+    }
+    let root = if n.kind == TYPE_TUPLE {
+        begin(inout goal, in TUPLE.as_bytes())
+    } else {
+        begin(inout goal, in name_text(in a, n.a).as_bytes())
+    };
+    let args = if n.kind == TYPE_TUPLE { n.a } else { n.b };
+    for i in 0..list_len(in a, args) {
+        if !instantiate(
+            inout goal,
+            in q,
+            in s,
+            in a,
+            gens,
+            list_at(in a, args, i),
+            wrapping_add(depth, 1)
+        ) {
+            return false;
+        }
+    }
+    finish(inout goal, root);
+    true
+}
+
+struct Budget {
+    remaining: u64
+}
+
+fn satisfied(
+    in a: Ast,
+    gens: u32,
+    in reqs: ChunkSeq[Requirement],
+    in q: Query,
+    in s: Substitution,
+    depth: u64,
+    inout budget: Budget
+) -> bool {
+    for i in 0..reqs.len() {
+        if depth > MAX_DEPTH || budget.remaining == 0 {
+            return false;
+        }
+        budget.remaining = wrapping_sub(budget.remaining, 1);
+        let req = at(in reqs, i);
+        let binding = s.ids.try_get(parameter(in a, gens, req.param)).unwrap_or(0);
+        if binding == 0 {
+            return false;
+        }
+        let mut goal = empty();
+        if !concrete(inout goal, in q, in s, wrapping_sub(binding, 1), 0) {
+            return false;
+        }
+        let tr = trait_ref_node(in a, req.reference);
+        for j in 0..list_len(in a, tr.args) {
+            if !instantiate(inout goal, in q, in s, in a, gens, list_at(in a, tr.args, j), 0) {
+                return false;
+            }
+        }
+        if tr.package == none() && primitive(in goal, in name_text(in a, tr.name).as_str()) {
+            continue;
+        }
+        let mut found = false;
+        for k in 0..a.m_items.len() {
+            let it = item_node(in a, a.m_items.try_get(k).unwrap_or(none()));
+            if it.kind != ITEM_CONFORMANCE {
+                continue;
+            }
+            let c = conf_node(in a, it.node);
+            let t = trait_ref_node(in a, c.trait_ref);
+            if c.model != none()
+                || t.name != tr.name
+                || t.package != tr.package
+                || list_len(in a, t.args) != list_len(in a, tr.args)
+            {
+                continue;
+            }
+            let mut local = blank(in goal, list_len(in a, c.generics));
+            if !match_type(in goal, in a, c.generics, c.self_ty, 0, inout local) {
+                continue;
+            }
+            let mut arg = after(in goal, 0);
+            for j in 0..list_len(in a, t.args) {
+                if !match_type(
+                    in goal,
+                    in a,
+                    c.generics,
+                    list_at(in a, t.args, j),
+                    arg,
+                    inout local
+                ) {
+                    break;
+                }
+                arg = after(in goal, arg);
+            }
+            if arg != goal.next.len() {
+                continue;
+            }
+            let nested = conditions(in a, c.wheres);
+            if satisfied(
+                in a,
+                c.generics,
+                in nested,
+                in goal,
+                in local,
+                wrapping_add(depth, 1),
+                inout budget
+            ) {
+                if found {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn admits(in a: Ast, id: u32, receiver: u32, in q: Query, in s: Substitution) -> bool {
+    let reqs = requires(in a, id, receiver);
+    let mut budget = Budget { remaining: MAX_STEPS };
+    satisfied(in a, fn_node(in a, id).generics, in reqs, in q, in s, 0, inout budget)
+}
+
+fn reference(inout o: ChunkSeq[u8], in a: Ast, gens: u32, id: u32) {
+    let tr = trait_ref_node(in a, id);
+    put(inout o, in ",\"trait\":");
+    put_symbol(inout o, in a, tr.name);
+    put(inout o, in ",\"package\":");
+    put_symbol(inout o, in a, tr.package);
+    put(inout o, in ",\"args\":[");
+    for j in 0..list_len(in a, tr.args) {
+        if j != 0 {
+            o.push(JSON_COMMA);
+        }
+        put_index_type(inout o, in a, gens, list_at(in a, tr.args, j));
+    }
+    put(inout o, in "]");
+}
+
+fn requirements(inout o: ChunkSeq[u8], in a: Ast, gens: u32, in reqs: ChunkSeq[Requirement]) {
+    put(inout o, in ",\"bounds\":[");
+    for i in 0..reqs.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let req = at(in reqs, i);
+        put(inout o, in "{\"param\":");
+        put_symbol(inout o, in a, req.param);
+        reference(inout o, in a, gens, req.reference);
+        put(inout o, in "}");
+    }
+    put(inout o, in "]");
+}
+
+pub fn metadata(inout o: ChunkSeq[u8], in a: Ast, id: u32, receiver: u32) {
+    let reqs = requires(in a, id, receiver);
+    if reqs.len() == 0 {
+        return;
+    }
+    requirements(inout o, in a, fn_node(in a, id).generics, in reqs);
+    put(inout o, in ",\"instances\":[");
+    let start = o.len();
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if it.kind != ITEM_CONFORMANCE {
+            continue;
+        }
+        let c = conf_node(in a, it.node);
+        if c.model != none() {
+            continue;
+        }
+        if o.len() != start {
+            o.push(JSON_COMMA);
+        }
+        put(inout o, in "{\"self\":");
+        put_index_type(inout o, in a, c.generics, c.self_ty);
+        reference(inout o, in a, c.generics, c.trait_ref);
+        let nested = conditions(in a, c.wheres);
+        requirements(inout o, in a, c.generics, in nested);
+        put(inout o, in "}");
+    }
+    put(inout o, in "]");
+}

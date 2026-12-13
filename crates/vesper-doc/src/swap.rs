@@ -1,14 +1,11 @@
-//! The renderers' swap point for the hybrid Stage 2 build (self-hosting SH5
-//! lane 15, #1338).
+//! Renderer differential tests for Stage 2 (self-hosting SH5 lane 15, #1338).
 //!
-//! By default every renderer is the Rust code of this crate. The hybrid
-//! build (`crates/vesper-hybrid`, module `doc`) installs a [`RenderTable`]
-//! whose functions are the Vesper renderers of `packages/vesper-doc`
-//! before `main` runs. Each one takes one request (little-endian `u64`
-//! words and length-prefixed byte strings) and returns its result: a status
-//! byte, then the output bytes or the error text. This module writes the
-//! requests and reads the results, for the hybrid glue and the
-//! differential tests (`tests/self_host_doc.rs`) alike.
+//! This crate renders in Rust by default. The tests in `tests/self_host_doc.rs`
+//! install a [`RenderTable`] with functions from `packages/vesper-doc` to
+//! compare both implementations through the same API. This module encodes
+//! requests as little-endian `u64` words and length-prefixed byte strings.
+//! It reads a status byte followed by the output bytes or error text.
+//! The shipped CLI calls the Vesper package directly.
 //!
 //! What crosses is JSON: the compact serialization of the value
 //! (`serde_json::to_writer`), which the Vesper writer re-indents into the

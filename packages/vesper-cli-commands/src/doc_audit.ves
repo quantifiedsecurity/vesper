@@ -1,0 +1,245 @@
+// Read the same bounded schema-1 report for proof-audit publication and doc
+// consumption. Recompute the policy verdict from every theorem. An audit
+// reports on Lean declarations and supplies no provenance for source code.
+use @vesper/serde::{Doc, Kind};
+use self::doc_json::{MISSING, parse, field, fields, value, text, number};
+use @vesper/serde::index::tok;
+use @vesper/proof-audit::strs::{Strs, byte, contains, count, push, same_str, strs_new, put_str};
+use @vesper/proof-audit::audit::forbidden_axiom;
+use @vesper/proof-audit::name_valid;
+use @vesper-std/bytes::ascii::{DIGIT_ZERO, DIGIT_NINE, LOWER_A, LOWER_F};
+use self::json_string;
+
+pub const MAX_AUDIT: u64 = 8388608;
+const MAX_THEOREMS: u64 = 128;
+const MAX_AXIOMS: u64 = 1024;
+const MAX_FILES: u64 = 4096;
+const DIGEST_HEX: u64 = 64;
+const SCHEMA: u64 = 1;
+const AUDITED: Str = "audited";
+const OLEAN: Str = ".olean";
+const REPORT_FIELDS: u64 = 16;
+const THEOREM_FIELDS: u64 = 3;
+const FILE_FIELDS: u64 = 3;
+
+pub struct Audit {
+    pub module: ChunkSeq[u8],
+    pub inventory: ChunkSeq[u8],
+    pub eligible: bool,
+    pub names: Strs,
+    pub assumptions: ChunkSeq[u8],
+    pub evidence: Strs,
+    pub paths: Strs,
+    pub sizes: ChunkSeq[u64],
+    pub digests: Strs
+}
+
+fn flag(in d: Doc, in b: Slice[u8], in key: Str, expected: bool) -> bool {
+    let t = tok(in d.tokens, field(in d, in b, 0, in key));
+    t.kind == Kind::Bool
+        && same_str(in b[t.start..t.end], in if expected { "true" } else { "false" })
+}
+
+fn digest(in b: Slice[u8]) -> bool {
+    if b.len() != DIGEST_HEX {
+        return false;
+    }
+    for i in 0..b.len() {
+        let c = byte(in b, i);
+        if !(c >= DIGIT_ZERO && c <= DIGIT_NINE) && !(c >= LOWER_A && c <= LOWER_F) {
+            return false;
+        }
+    }
+    true
+}
+
+fn axioms(in d: Doc, in b: Slice[u8], i: u64, inout values: Strs, policy: bool) -> bool {
+    let arr = tok(in d.tokens, i);
+    if arr.kind != Kind::Array {
+        return false;
+    }
+    let mut at = wrapping_add(i, 1);
+    while at < arr.next {
+        let name = text(in d, in b, at);
+        if !name_valid(in name.as_slice())
+            || count(in values) >= MAX_AXIOMS
+            || (policy && forbidden_axiom(in name.as_slice()))
+            || contains(in values, in name.as_slice())
+        {
+            return false;
+        }
+        push(inout values, in name.as_slice());
+        at = tok(in d.tokens, at).next;
+    }
+    true
+}
+
+fn files(in d: Doc, in b: Slice[u8], i: u64, inout a: Audit, keep: bool) -> bool {
+    let arr = tok(in d.tokens, i);
+    if arr.kind != Kind::Array {
+        return false;
+    }
+    let mut at = wrapping_add(i, 1);
+    let mut seen = 0u64;
+    while at < arr.next {
+        let path = value(in d, in b, at, in "path");
+        let hash = value(in d, in b, at, in "blake3");
+        let size = number(in d, in b, at, in "bytes");
+        if fields(in d, at) != FILE_FIELDS
+            || path.len() == 0
+            || size == MISSING
+            || !digest(in hash.as_slice())
+            || seen >= MAX_FILES
+        {
+            return false;
+        }
+        if keep
+            && path.len() > OLEAN.len()
+            && same_str(in path[wrapping_sub(path.len(), OLEAN.len())..path.len()], in OLEAN)
+        {
+            if contains(in a.paths, in path.as_slice()) {
+                return false;
+            }
+            push(inout a.paths, in path.as_slice());
+            push(inout a.digests, in hash.as_slice());
+            a.sizes.push(size);
+        }
+        seen = wrapping_add(seen, 1);
+        at = tok(in d.tokens, at).next;
+    }
+    true
+}
+
+pub fn parse_audit(in b: Slice[u8]) -> Option[Audit] {
+    let d = parse(in b, MAX_AUDIT)?;
+    let status = value(in d, in b, 0, in "status");
+    if number(in d, in b, 0, in "schema_version") != SCHEMA
+        || !same_str(in status.as_slice(), in AUDITED)
+        || !flag(in d, in b, in "cache_eligible", false)
+        || number(in d, in b, 0, in "checked_constants") == MISSING
+    {
+        return Option::None;
+    }
+    let extra = field(in d, in b, 0, in "macro_provenance") != MISSING;
+    let expected = if extra {
+        wrapping_add(REPORT_FIELDS, 1)
+    } else {
+        REPORT_FIELDS
+    };
+    let module = value(in d, in b, 0, in "module");
+    let version = value(in d, in b, 0, in "lean_version");
+    let binary = value(in d, in b, 0, in "lean_binary_blake3");
+    let auditor = value(in d, in b, 0, in "auditor_blake3");
+    let inventory = value(in d, in b, 0, in "artifact_inventory_blake3");
+    if fields(in d, 0) != expected
+        || !name_valid(in module.as_slice())
+        || version.len() == 0
+        || !digest(in auditor.as_slice())
+        || !digest(in inventory.as_slice())
+        || !digest(in binary.as_slice())
+    {
+        return Option::None;
+    }
+    let mut allowed = strs_new();
+    let mut forbidden = strs_new();
+    if !axioms(in d, in b, field(in d, in b, 0, in "allowed_axioms"), inout allowed, true)
+        || !axioms(in d, in b, field(in d, in b, 0, in "forbidden_axioms"), inout forbidden, false)
+    {
+        return Option::None;
+    }
+    let accepted = count(in forbidden) == 0;
+    let replayed = flag(in d, in b, in "kernel_replayed", true);
+    if !flag(in d, in b, in "accepted", accepted)
+        || (!replayed && !flag(in d, in b, in "kernel_replayed", false))
+    {
+        return Option::None;
+    }
+    let mut a = Audit {
+        module: module,
+        inventory: inventory,
+        eligible: accepted && replayed,
+        names: strs_new(),
+        assumptions: ChunkSeq::new[u8](),
+        evidence: strs_new(),
+        paths: strs_new(),
+        sizes: ChunkSeq::new[u64](),
+        digests: strs_new()
+    };
+    let imports = field(in d, in b, 0, in "imports");
+    let entries = tok(in d.tokens, imports);
+    if entries.kind != Kind::Array
+        || !files(in d, in b, field(in d, in b, 0, in "artifact_files"), inout a, true)
+    {
+        return Option::None;
+    }
+    let mut pos = wrapping_add(imports, 1);
+    while pos < entries.next {
+        let name = value(in d, in b, pos, in "name");
+        let scope = value(in d, in b, pos, in "scope");
+        if name.len() == 0
+            || scope.len() == 0
+            || !files(in d, in b, field(in d, in b, pos, in "files"), inout a, false)
+        {
+            return Option::None;
+        }
+        pos = tok(in d.tokens, pos).next;
+    }
+    let th = field(in d, in b, 0, in "theorems");
+    let arr = tok(in d.tokens, th);
+    if arr.kind != Kind::Array {
+        return Option::None;
+    }
+    let mut rejected = strs_new();
+    let mut at = wrapping_add(th, 1);
+    while at < arr.next {
+        let name = value(in d, in b, at, in "name");
+        let ax = field(in d, in b, at, in "axioms");
+        let mut deps = strs_new();
+        if fields(in d, at) != THEOREM_FIELDS
+            || !name_valid(in name.as_slice())
+            || count(in a.names) >= MAX_THEOREMS
+            || contains(in a.names, in name.as_slice())
+            || !axioms(in d, in b, ax, inout deps, false)
+            || tok(in d.tokens, field(in d, in b, at, in "type_repr")).kind != Kind::String
+        {
+            return Option::None;
+        }
+        for i in 0..count(in deps) {
+            let dep = @vesper/proof-audit::strs::get(in deps, i);
+            if !contains(in allowed, in dep.as_slice()) {
+                if !contains(in forbidden, in dep.as_slice()) {
+                    return Option::None;
+                }
+                if !contains(in rejected, in dep.as_slice()) {
+                    push(inout rejected, in dep.as_slice());
+                }
+            }
+        }
+        let mut evidence = ChunkSeq::new[u8]();
+        put_str(inout evidence, in "{\"theorem\":");
+        json_string(inout evidence, in name.as_slice());
+        put_str(inout evidence, in ",\"axioms\":");
+        let list = tok(in d.tokens, ax);
+        evidence.extend(in b[list.start..list.end]);
+        put_str(inout evidence, in ",\"module\":");
+        json_string(inout evidence, in a.module.as_slice());
+        put_str(inout evidence, in ",\"lean_version\":");
+        json_string(inout evidence, in version.as_slice());
+        put_str(inout evidence, in ",\"artifact_inventory_blake3\":");
+        json_string(inout evidence, in a.inventory.as_slice());
+        put_str(inout evidence, in ",\"auditor_blake3\":");
+        json_string(inout evidence, in auditor.as_slice());
+        put_str(inout evidence, in "}");
+        if wrapping_add(a.evidence.bytes.len(), evidence.len()) > MAX_AUDIT {
+            return Option::None;
+        }
+        push(inout a.names, in name.as_slice());
+        a.assumptions.push(if count(in deps) == 0 { 0 } else { 1 });
+        push(inout a.evidence, in evidence.as_slice());
+        at = tok(in d.tokens, at).next;
+    }
+    if count(in rejected) != count(in forbidden) || count(in a.names) == 0 {
+        return Option::None;
+    }
+    Option::Some(a)
+}

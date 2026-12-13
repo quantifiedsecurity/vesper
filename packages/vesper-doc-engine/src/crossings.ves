@@ -1,0 +1,237 @@
+// Enumerate the same finite product of parameter modes as §40's tables.
+// The mode of each accepted assignment comes from the checker, so phantom
+// parameters, nested products and explicit field modalities are respected.
+use @vesper/ast::{
+    Ast, list_at, list_len, none, type_at, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
+    FUNCTION_PARAM_TYPE, FUNCTION_PARAM_WORDS
+};
+use @vesper/proof-audit::strs::{Strs, strs_new, order, get, push, contains};
+use self::walk::{fn_node, param_node, field_node, variant_node};
+use self::types::sorted_adts;
+use self::sets::{set_add, set_has};
+use @vesper/check-collect::{Collected, instantiated_mode, name_text};
+use self::walk::adt_node;
+use self::report::{mode_text, generic_node};
+use self::emit::{JSON_COMMA, put, put_json_string};
+
+const MODE_COUNT: u64 = 3;
+const MAX_FULL_PARAMS: u64 = 4;
+const COPY: u8 = 0;
+const AFFINE: u8 = 1;
+
+fn keyword(mode: u8) -> Str {
+    if mode == COPY {
+        return "copy";
+    }
+    if mode == AFFINE {
+        return "affine";
+    }
+    "linear"
+}
+
+fn rows(inout o: ChunkSeq[u8], in world: Collected, in a: Ast, in name: Str, gens: u32) {
+    let n = list_len(in a, gens);
+    let complete = n <= MAX_FULL_PARAMS;
+    let mut size: u64 = 1;
+    if complete {
+        for _ in 0..n {
+            size = wrapping_mul(size, MODE_COUNT);
+        }
+    } else {
+        size = MODE_COUNT;
+    }
+    // A base-three counter, with the last parameter varying fastest.
+    let mut digits = ChunkSeq::new[u8]();
+    for _ in 0..n {
+        digits.push(COPY);
+    }
+    for row in 0..size {
+        if row != 0 {
+            o.push(JSON_COMMA);
+        }
+        put(inout o, in "{\"args\":[");
+        let mut args = ChunkSeq::new[u8]();
+        let mut why = ChunkSeq::new[u8]();
+        for j in 0..n {
+            if j != 0 {
+                o.push(JSON_COMMA);
+            }
+            let mode = if complete {
+                digits.try_get(j).unwrap_or(COPY)
+            } else {
+                wrapping_u8(row)
+            };
+            args.push(mode);
+            put_json_string(inout o, in mode_text(mode).as_bytes());
+            let g = generic_node(in a, list_at(in a, gens, j));
+            if mode > g.bound {
+                if why.len() != 0 {
+                    put(inout why, in "; ");
+                }
+                why.extend(in name_text(in a, g.name).as_bytes());
+                put(inout why, in " is bounded by mod ");
+                put(inout why, in keyword(g.bound));
+            }
+        }
+        put(inout o, in "],\"mode\":");
+        if why.len() != 0 {
+            put(inout o, in "null,\"rejected\":");
+            put_json_string(inout o, in why.as_slice());
+        } else {
+            let mode = instantiated_mode(in world, in name, in args);
+            put_json_string(inout o, in mode_text(mode).as_bytes());
+        }
+        put(inout o, in "}");
+        let mut pos = n;
+        while pos != 0 {
+            pos = wrapping_sub(pos, 1);
+            let next = wrapping_add(digits.try_get(pos).unwrap_or(COPY), 1);
+            if widen_u64(next) < MODE_COUNT {
+                let _ = digits.try_set(pos, next);
+                break;
+            }
+            let _ = digits.try_set(pos, COPY);
+        }
+    }
+    put(inout o, in "],\"complete\":");
+    put(inout o, in if complete { "true}" } else { "false}" });
+}
+
+fn mention(inout used: ChunkSeq[u8], in a: Ast, ty: u32) {
+    let t = type_at(in a, ty);
+    if t.kind == TYPE_FUNCTION {
+        let mut j = FUNCTION_PARAM_TYPE;
+        while j < list_len(in a, t.a) {
+            mention(inout used, in a, list_at(in a, t.a, j));
+            j = wrapping_add(j, FUNCTION_PARAM_WORDS);
+        }
+        mention(inout used, in a, t.b);
+    } else if t.kind == TYPE_NAMED || t.kind == TYPE_TUPLE {
+        if t.kind == TYPE_NAMED {
+            set_add(inout used, in name_text(in a, t.a).as_bytes());
+        }
+        let children = if t.kind == TYPE_TUPLE { t.a } else { t.b };
+        for j in 0..list_len(in a, children) {
+            mention(inout used, in a, list_at(in a, children, j));
+        }
+    }
+}
+
+struct Tables {
+    names: Strs,
+    data: Strs,
+    unsupported: ChunkSeq[u8],
+    used: ChunkSeq[u8]
+}
+
+fn collect(inout t: Tables, in world: Collected, in a: Ast, in adts: ChunkSeq[u32], local: bool) {
+    for i in 0..adts.len() {
+        let d = adt_node(in a, adts.try_get(i).unwrap_or(none()));
+        if local {
+            for v in 0..list_len(in a, d.variants) {
+                let variant = variant_node(in a, list_at(in a, d.variants, v));
+                for k in 0..list_len(in a, variant.fields) {
+                    mention(
+                        inout t.used,
+                        in a,
+                        field_node(in a, list_at(in a, variant.fields, k)).ty
+                    );
+                }
+            }
+        }
+        let n = list_len(in a, d.generics);
+        if n == 0 {
+            continue;
+        }
+        let name = name_text(in a, d.name);
+        if !local
+            && (!set_has(in t.used.as_slice(), in name.as_bytes())
+                || contains(in t.names, in name.as_bytes()))
+        {
+            continue;
+        }
+        let mut row = false;
+        for j in 0..n {
+            if generic_node(in a, list_at(in a, d.generics, j)).row {
+                row = true;
+            }
+        }
+        if row {
+            if t.unsupported.len() != 0 {
+                t.unsupported.push(JSON_COMMA);
+            }
+            put(inout t.unsupported, in "[");
+            put_json_string(inout t.unsupported, in name.as_bytes());
+            put(inout t.unsupported, in ",\"row parameters have no mode\"]");
+            continue;
+        }
+        let mut o = ChunkSeq::new[u8]();
+        put(inout o, in "{\"ty\":");
+        put_json_string(inout o, in name.as_bytes());
+        put(
+            inout o,
+            in if local {
+                ",\"origin\":\"documented\""
+            } else {
+                ",\"origin\":\"builtin\""
+            }
+        );
+        put(inout o, in ",\"declared_mode\":");
+        put_json_string(inout o, in mode_text(d.mode).as_bytes());
+        put(inout o, in ",\"params\":[");
+        for j in 0..n {
+            if j != 0 {
+                o.push(JSON_COMMA);
+            }
+            let g = generic_node(in a, list_at(in a, d.generics, j));
+            put(inout o, in "{\"name\":");
+            put_json_string(inout o, in name_text(in a, g.name).as_bytes());
+            put(inout o, in ",\"bound\":");
+            put_json_string(inout o, in mode_text(g.bound).as_bytes());
+            put(inout o, in "}");
+        }
+        put(inout o, in "],\"rows\":[");
+        rows(inout o, in world, in a, in name.as_str(), d.generics);
+        push(inout t.names, in name.as_bytes());
+        push(inout t.data, in o.as_slice());
+    }
+}
+
+pub fn tables(
+    in world: Collected,
+    in a: Ast,
+    in adts: ChunkSeq[u32],
+    in functions: ChunkSeq[u32]
+) -> ChunkSeq[u8] {
+    let mut t = Tables {
+        names: strs_new(),
+        data: strs_new(),
+        unsupported: ChunkSeq::new[u8](),
+        used: ChunkSeq::new[u8]()
+    };
+    for i in 0..functions.len() {
+        let f = fn_node(in a, functions.try_get(i).unwrap_or(none()));
+        for j in 0..list_len(in a, f.params) {
+            mention(inout t.used, in a, param_node(in a, list_at(in a, f.params, j)).ty);
+        }
+        mention(inout t.used, in a, f.result);
+    }
+    collect(inout t, in world, in a, in adts, true);
+    collect(inout t, in world, in world.s.base, in sorted_adts(in world.s.base), false);
+    collect(inout t, in world, in world.s.atomics, in sorted_adts(in world.s.atomics), false);
+    collect(inout t, in world, in world.s.region, in sorted_adts(in world.s.region), false);
+    let sorted = order(in t.names);
+    let mut o = ChunkSeq::new[u8]();
+    put(inout o, in "{\"tables\":[");
+    for i in 0..sorted.len() {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let table = get(in t.data, sorted.try_get(i).unwrap_or(0));
+        o.extend(in table.as_slice());
+    }
+    put(inout o, in "],\"unsupported\":[");
+    o.extend(in t.unsupported.as_slice());
+    put(inout o, in "]}");
+    o
+}

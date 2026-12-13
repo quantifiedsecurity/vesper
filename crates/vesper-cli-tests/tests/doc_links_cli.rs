@@ -228,8 +228,6 @@ fn validate_html(bytes: &[u8], links: &Value) {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn actual_local_inventory_links_forward_repeated_and_utf8_occurrences() {
     for source in [LOCAL.to_owned(), LOCAL.replace('\n', "\r\n")] {
         let fixture = Fixture::new(&source);
@@ -271,8 +269,6 @@ fn actual_local_inventory_links_forward_repeated_and_utf8_occurrences() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn actual_lexical_exclusions_cannot_smuggle_references_or_html() {
     let fixture = Fixture::new(EXCLUSIONS);
     let value = fixture.accepted();

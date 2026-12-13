@@ -1,0 +1,257 @@
+// The evidence index is built only from validated local audit reports.
+// Certificate links never participate in determining the verdict.
+use @vesper/cli-commands::doc_audit::{MAX_AUDIT, parse_audit};
+use @vesper/cli-commands::doc_store::{bounded, certificates, Downloads, downloads};
+use @vesper/proof-audit::name_valid;
+use @vesper/proof-audit::strs::{
+    Strs, byte, contains, count, get, index_of, push, same_str, strs_new
+};
+use @vesper-std/bytes::ascii::{CLOSE_PAREN, NEWLINE, SPACE};
+use self::emit::{JSON_COMMA, put, put_json_string};
+use self::Request;
+
+const MAX_REPORTS: u64 = 16;
+const MAX_ANCHORS: u64 = 64;
+const PREFIX: Str = "@proof(";
+pub const UNVERIFIED: Str = "unverified";
+pub const AUDITED: Str = "audited";
+pub const PROVED: Str = "proved";
+
+pub struct Proofs {
+    files: Downloads,
+    modules: ChunkSeq[u8],
+    certificates: ChunkSeq[u8],
+    names: Strs,
+    evidence: Strs,
+    assumptions: ChunkSeq[u8],
+    owners: ChunkSeq[u64],
+    links: Strs
+}
+
+pub fn empty_proofs() -> Proofs {
+    Proofs {
+        files: downloads(false),
+        modules: ChunkSeq::new[u8](),
+        certificates: ChunkSeq::new[u8](),
+        names: strs_new(),
+        evidence: strs_new(),
+        assumptions: ChunkSeq::new[u8](),
+        owners: ChunkSeq::new[u64](),
+        links: strs_new()
+    }
+}
+
+pub fn load(in req: Request, inout proofs: Proofs) -> Str eff [Ffi[StdFs]] {
+    proofs.files.enabled = req.bundle.len() != 0;
+    if count(in req.audits) > MAX_REPORTS {
+        return "at most 16 --proof-audit reports";
+    }
+    for i in 0..count(in req.audits) {
+        let path = get(in req.audits, i);
+        let bytes = match bounded(in path.as_slice(), MAX_AUDIT) {
+            Option::Some(v) => v,
+            Option::None => return "cannot read bounded proof-audit report",
+        };
+        let a = match parse_audit(in bytes.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return "invalid or inconsistent proof audit report",
+        };
+        if i != 0 {
+            proofs.modules.push(JSON_COMMA);
+        }
+        put_json_string(inout proofs.modules, in a.module.as_slice());
+        let mut links = ChunkSeq::new[u8]();
+        if req.store.len() != 0 {
+            if !certificates(
+                in a,
+                in bytes.as_slice(),
+                in req.store.as_slice(),
+                in req.root.as_slice(),
+                inout proofs.files,
+                inout links
+            ) {
+                return "cannot link certificate: audit was not accepted and replayed, store invalid, or .olean bytes differ from the audited size/BLAKE3";
+            }
+            if links.len() != 0 && proofs.certificates.len() != 0 {
+                proofs.certificates.push(JSON_COMMA);
+            }
+            proofs.certificates.extend(in links.as_slice());
+        }
+        push(inout proofs.links, in links.as_slice());
+        if a.eligible {
+            for k in 0..count(in a.names) {
+                let name = get(in a.names, k);
+                if contains(in proofs.names, in name.as_slice()) {
+                    return "ambiguous audited theorem";
+                }
+                let e = get(in a.evidence, k);
+                push(inout proofs.names, in name.as_slice());
+                push(inout proofs.evidence, in e.as_slice());
+                proofs.assumptions.push(a.assumptions.try_get(k).unwrap_or(1));
+                proofs.owners.push(i);
+            }
+        }
+    }
+    ""
+}
+
+fn anchors(in docs: Slice[u8], inout names: Strs) -> bool {
+    let mut start = 0u64;
+    for i in 0..wrapping_add(docs.len(), 1) {
+        if i < docs.len() && byte(in docs, i) != NEWLINE {
+            continue;
+        }
+        let mut from = start;
+        start = wrapping_add(i, 1);
+        let mut to = i;
+        while from < to && byte(in docs, from) <= SPACE {
+            from = wrapping_add(from, 1);
+        }
+        while from < to && byte(in docs, wrapping_sub(to, 1)) <= SPACE {
+            to = wrapping_sub(to, 1);
+        }
+        for at in from..to {
+            let after = wrapping_add(at, PREFIX.len());
+            if after > to || !same_str(in docs[at..after], in PREFIX) {
+                continue;
+            }
+            let close = wrapping_sub(to, 1);
+            if at != from || after >= close || byte(in docs, close) != CLOSE_PAREN {
+                return false;
+            }
+            let name = docs[after..close];
+            if !name_valid(in name) {
+                return false;
+            }
+            if !contains(in names, in name) {
+                push(inout names, in name);
+                if count(in names) > MAX_ANCHORS {
+                    return false;
+                }
+            }
+            break;
+        }
+    }
+    true
+}
+
+// These fields come only from doc_store's JSON writer. A quoted user
+// string cannot contain this literal field separator without escaping it.
+const HREF: Str = ",\"href\":\"";
+
+fn relative_links(inout o: ChunkSeq[u8], in links: Slice[u8], in prefix: Slice[u8]) {
+    let mut start = 0u64;
+    for i in 0..links.len() {
+        let end = wrapping_add(i, HREF.len());
+        if end <= links.len() && same_str(in links[i..end], in HREF) {
+            o.extend(in links[start..end]);
+            o.extend(in prefix);
+            start = end;
+        }
+    }
+    o.extend(in links[start..links.len()]);
+}
+
+pub fn badge(
+    inout o: ChunkSeq[u8],
+    in proofs: Proofs,
+    in prefix: Slice[u8],
+    in item: Slice[u8],
+    in kind: Str,
+    in docs: Slice[u8],
+    inout levels: Strs
+) -> bool {
+    let mut names = strs_new();
+    if !anchors(in docs, inout names) {
+        return false;
+    }
+    if count(in levels) != 0 {
+        o.push(JSON_COMMA);
+    }
+    put(inout o, in "{\"item\":");
+    put_json_string(inout o, in item);
+    put(inout o, in ",\"kind\":");
+    put_json_string(inout o, in kind.as_bytes());
+    put(inout o, in ",\"anchors\":[");
+    let mut evidence = ChunkSeq::new[u8]();
+    let mut used = ChunkSeq::new[u8]();
+    used.resize(count(in proofs.links), 0);
+    let mut reason = ChunkSeq::new[u8]();
+    let mut assumed = false;
+    if count(in names) == 0 {
+        put(inout reason, in "no @proof anchor");
+    }
+    for i in 0..count(in names) {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let name = get(in names, i);
+        put_json_string(inout o, in name.as_slice());
+        if reason.len() != 0 {
+            continue;
+        }
+        let k = match index_of(in proofs.names, in name.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => {
+                put(inout reason, in "theorem ");
+                reason.extend(in name.as_slice());
+                put(inout reason, in " is not in any supplied proof audit");
+                continue;
+            },
+        };
+        let _ = used.try_set(proofs.owners.try_get(k).unwrap_or(0), 1);
+        if proofs.assumptions.try_get(k).unwrap_or(1) != 0 {
+            assumed = true;
+        }
+        if i != 0 {
+            evidence.push(JSON_COMMA);
+        }
+        let e = get(in proofs.evidence, k);
+        evidence.extend(in e.as_slice());
+        if evidence.len() > MAX_AUDIT {
+            return false;
+        }
+    }
+    let verified = reason.len() == 0;
+    let mut level = UNVERIFIED;
+    if verified {
+        if assumed {
+            level = AUDITED;
+            put(
+                inout reason,
+                in "kernel-replayed; depends on axioms the audit policy explicitly allowed"
+            );
+        } else {
+            level = PROVED;
+            put(inout reason, in "kernel-replayed with no axioms");
+        }
+    }
+    push(inout levels, in level.as_bytes());
+    put(inout o, in "],\"level\":");
+    put_json_string(inout o, in level.as_bytes());
+    put(inout o, in ",\"reason\":");
+    put_json_string(inout o, in reason.as_slice());
+    put(inout o, in ",\"evidence\":[");
+    if verified {
+        o.extend(in evidence.as_slice());
+    }
+    put(inout o, in "],\"certificates\":[");
+    if verified {
+        let mut first = true;
+        for i in 0..used.len() {
+            if used.try_get(i).unwrap_or(0) == 0 {
+                continue;
+            }
+            let links = get(in proofs.links, i);
+            if links.len() != 0 {
+                if !first {
+                    o.push(JSON_COMMA);
+                }
+                relative_links(inout o, in links.as_slice(), in prefix);
+                first = false;
+            }
+        }
+    }
+    put(inout o, in "]}");
+    o.len() <= MAX_AUDIT
+}

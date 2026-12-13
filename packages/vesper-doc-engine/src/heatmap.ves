@@ -1,0 +1,309 @@
+// Checked selectors determine which fields are borrowed. Inferred uses
+// annotate the same leaves, without weakening the declared borrow.
+use @vesper/ast::{Ast, TYPE_NAMED, list_at, list_len, none, type_at};
+use @vesper/check-collect::{name_text};
+use @vesper/proof-audit::strs::{Strs, count, get, push, strs_new};
+use @vesper-std/bytes::ascii::{DOT};
+use self::walk::{adt_node, field_node, fn_node, param_node, variant_node};
+use self::types::{adt_name, named_adt};
+use self::emit::{JSON_COMMA, bytes_less, put, put_json_string, put_number};
+use self::paths::{
+    Flow, ACCESS_NONE, ACCESS_READ, ACCESS_WRITE, ACCESS_CONSUME, access_at, access_text, dotted,
+    overlaps, put_selector
+};
+use self::report::{CTX_RECEIVER, access_of, pass_text};
+
+const MAX_DEPTH: u64 = 8;
+const MAX_LEAVES: u64 = 256;
+const MAX_ROWS: u64 = 512;
+const MAX_CELLS: u64 = 65536;
+
+fn product(in a: Ast, ty: u32) -> u32 {
+    let n = type_at(in a, ty);
+    if n.kind == TYPE_NAMED {
+        return named_adt(in a, n.a);
+    }
+    none()
+}
+
+fn leaves(
+    inout values: Strs,
+    inout opaque: ChunkSeq[u8],
+    in a: Ast,
+    id: u32,
+    in prefix: Slice[u8],
+    depth: u64
+) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let adt = adt_node(in a, id);
+    let variant = variant_node(in a, list_at(in a, adt.variants, 0));
+    for i in 0..list_len(in a, variant.fields) {
+        let field = field_node(in a, list_at(in a, variant.fields, i));
+        let name = name_text(in a, field.name);
+        let mut path = ChunkSeq::new[u8]();
+        if prefix.len() != 0 {
+            path.extend(in prefix);
+            path.push(DOT);
+        }
+        path.extend(in name.as_bytes());
+        let inner = product(in a, field.ty);
+        let ty = type_at(in a, field.ty);
+        let structural = ty.kind != TYPE_NAMED || list_len(in a, ty.b) != 0;
+        let opaque_product = inner != none()
+            && (adt_node(in a, inner).is_enum
+                || list_len(in a, adt_node(in a, inner).generics) != 0);
+        if structural || opaque_product || inner == none() {
+            if structural || opaque_product {
+                if opaque.len() != 0 {
+                    opaque.push(JSON_COMMA);
+                }
+                put(inout opaque, in "[");
+                put_json_string(inout opaque, in path.as_slice());
+                if structural {
+                    put(inout opaque, in ",\"generic, tuple or function type is a single leaf\"]");
+                } else {
+                    put(inout opaque, in ",\"enum or generic type is a single leaf\"]");
+                }
+            }
+            if count(in values) >= MAX_LEAVES {
+                return false;
+            }
+            push(inout values, in path.as_slice());
+        } else {
+            if !leaves(
+                inout values,
+                inout opaque,
+                in a,
+                inner,
+                in path.as_slice(),
+                wrapping_add(depth, 1)
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn has_borrow(in a: Ast, in order: ChunkSeq[u32], id: u32) -> bool {
+    for i in 0..order.len() {
+        let f = fn_node(in a, order.try_get(i).unwrap_or(none()));
+        for k in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, k));
+            if product(in a, p.ty) == id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn selected(in a: Ast, projections: u32, in leaf: Slice[u8]) -> bool {
+    for k in 0..list_len(in a, projections) {
+        let path = dotted(in a, list_at(in a, projections, k));
+        if overlaps(in path.as_slice(), in leaf) {
+            return true;
+        }
+    }
+    list_len(in a, projections) == 0
+}
+
+fn strings(inout o: ChunkSeq[u8], in values: Strs) {
+    for k in 0..count(in values) {
+        if k != 0 {
+            o.push(JSON_COMMA);
+        }
+        let v = get(in values, k);
+        put_json_string(inout o, in v.as_slice());
+    }
+}
+
+fn totals(inout o: ChunkSeq[u8], in cells: ChunkSeq[u8], width: u64, kind: u8) {
+    for i in 0..width {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        let mut at = i;
+        let mut n = 0u64;
+        while at < cells.len() {
+            if cells.try_get(at).unwrap_or(ACCESS_NONE) == kind {
+                n = wrapping_add(n, 1);
+            }
+            at = wrapping_add(at, width);
+        }
+        put_number(inout o, n);
+    }
+}
+
+fn row(
+    inout o: ChunkSeq[u8],
+    inout cells: ChunkSeq[u8],
+    in a: Ast,
+    in flow: Flow,
+    in paths: Strs,
+    function: u32,
+    param: u32
+) -> bool {
+    let p = param_node(in a, param);
+    let fname = name_text(in a, fn_node(in a, function).name);
+    let pname = name_text(in a, p.name);
+    put(inout o, in "{\"function\":");
+    put_json_string(inout o, in fname.as_bytes());
+    put(inout o, in ",\"parameter\":");
+    put_json_string(inout o, in pname.as_bytes());
+    put(inout o, in ",\"pass\":");
+    put_json_string(inout o, in pass_text(p.pass).as_bytes());
+    put(inout o, in ",\"selector\":[");
+    put_selector(inout o, in a, p.projections, false);
+    put(inout o, in "],\"cells\":[");
+    let access = access_of(p.pass, CTX_RECEIVER);
+    let mut free = strs_new();
+    let mut inferred = ChunkSeq::new[u8]();
+    for i in 0..count(in paths) {
+        let path = get(in paths, i);
+        let mut cell = access;
+        if !selected(in a, p.projections, in path.as_slice()) {
+            cell = ACCESS_NONE;
+            push(inout free, in path.as_slice());
+        }
+        cells.push(cell);
+        if i != 0 {
+            o.push(JSON_COMMA);
+            inferred.push(JSON_COMMA);
+        }
+        put_json_string(inout o, in access_text(cell).as_bytes());
+        let actual = access_at(in flow, param, in path.as_slice());
+        put_json_string(inout inferred, in access_text(actual).as_bytes());
+    }
+    put(inout o, in "],\"free\":[");
+    strings(inout o, in free);
+    put(inout o, in "],\"may_use\":[");
+    o.extend(in inferred.as_slice());
+    put(inout o, in "]}");
+    count(in free) < count(in paths) && (access != ACCESS_CONSUME || count(in free) == 0)
+}
+
+// Heatmap rows use (function, parameter) order. The signature and body
+// analyses keep parameter declaration order for positional calls.
+fn ordered_params(in a: Ast, params: u32, id: u32) -> ChunkSeq[u32] {
+    let mut result = ChunkSeq::new[u32]();
+    for k in 0..list_len(in a, params) {
+        let param = list_at(in a, params, k);
+        let p = param_node(in a, param);
+        if product(in a, p.ty) != id {
+            continue;
+        }
+        let name = name_text(in a, p.name);
+        let mut pos = result.len();
+        result.push(param);
+        while pos != 0 {
+            let prev = result.try_get(wrapping_sub(pos, 1)).unwrap_or(none());
+            let other = name_text(in a, param_node(in a, prev).name);
+            if !bytes_less(in name.as_bytes(), in other.as_bytes()) {
+                break;
+            }
+            let _ = result.try_set(pos, prev);
+            pos = wrapping_sub(pos, 1);
+        }
+        let _ = result.try_set(pos, param);
+    }
+    result
+}
+
+pub fn put_type_heatmaps(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    in adts: ChunkSeq[u32],
+    in order: ChunkSeq[u32],
+    in flow: Flow
+) -> bool {
+    put(inout o, in "{\"heatmaps\":[");
+    let mut notes = ChunkSeq::new[u8]();
+    let mut n = 0u64;
+    let mut total = 0u64;
+    let mut rows_seen = 0u64;
+    for i in 0..adts.len() {
+        let id = adts.try_get(i).unwrap_or(none());
+        let name = adt_name(in a, id);
+        let is_enum = adt_node(in a, id).is_enum;
+        let mut paths = strs_new();
+        let used = has_borrow(in a, in order, id);
+        let generic = list_len(in a, adt_node(in a, id).generics) != 0;
+        let mut opaque = ChunkSeq::new[u8]();
+        if !is_enum
+            && !generic
+            && used
+            && !leaves(inout paths, inout opaque, in a, id, in "".as_bytes(), 0)
+        {
+            return false;
+        }
+        let width = count(in paths);
+        let mut rows = ChunkSeq::new[u8]();
+        let mut cells = ChunkSeq::new[u8]();
+        if width != 0 {
+            for j in 0..order.len() {
+                let fid = order.try_get(j).unwrap_or(none());
+                let f = fn_node(in a, fid);
+                let params = ordered_params(in a, f.params, id);
+                for k in 0..params.len() {
+                    let param = params.try_get(k).unwrap_or(none());
+                    total = wrapping_add(total, width);
+                    rows_seen = wrapping_add(rows_seen, 1);
+                    if total > MAX_CELLS || rows_seen > MAX_ROWS {
+                        return false;
+                    }
+                    if rows.len() != 0 {
+                        rows.push(JSON_COMMA);
+                    }
+                    if !row(inout rows, inout cells, in a, in flow, in paths, fid, param) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if rows.len() == 0 {
+            if notes.len() != 0 {
+                notes.push(JSON_COMMA);
+            }
+            put(inout notes, in "[");
+            put_json_string(inout notes, in name.as_bytes());
+            if generic && !is_enum {
+                put(inout notes, in ",\"generic struct needs concrete arguments\"]");
+            } else if is_enum {
+                put(inout notes, in ",\"enum variants overlap: no FieldTree heatmap\"]");
+            } else {
+                if used && width == 0 {
+                    put(inout notes, in ",\"struct has no fields\"]");
+                } else {
+                    put(inout notes, in ",\"no documented function borrows or consumes it\"]");
+                }
+            }
+            continue;
+        }
+        if n != 0 {
+            o.push(JSON_COMMA);
+        }
+        n = wrapping_add(n, 1);
+        put(inout o, in "{\"ty\":");
+        put_json_string(inout o, in name.as_bytes());
+        put(inout o, in ",\"leaves\":[");
+        strings(inout o, in paths);
+        put(inout o, in "],\"rows\":[");
+        o.extend(in rows.as_slice());
+        put(inout o, in "],\"writers\":[");
+        totals(inout o, in cells, width, ACCESS_WRITE);
+        put(inout o, in "],\"readers\":[");
+        totals(inout o, in cells, width, ACCESS_READ);
+        put(inout o, in "],\"consumers\":[");
+        totals(inout o, in cells, width, ACCESS_CONSUME);
+        put(inout o, in "],\"opaque\":[");
+        o.extend(in opaque.as_slice());
+        put(inout o, in "]}");
+    }
+    put(inout o, in "],\"unsupported\":[");
+    o.extend(in notes.as_slice());
+    put(inout o, in "]}");
+    true
+}

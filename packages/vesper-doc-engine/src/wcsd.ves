@@ -1,0 +1,401 @@
+// Compile a standalone entry with the native backend. Only its emitted
+// code, frames and call graph contribute to the reported WCSD.
+use @vesper/ast::Ast;
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/export-build::native_request::object_flags;
+use @vesper/check-lower-input::lowered_entry_with_calls;
+use @vesper/cranelift::{
+    module_new, module_free, isa_triple_arch, arch_x86_64, arch_aarch64, arch_riscv64
+};
+use @vesper/export-build::target_os;
+use @vesper/export-build::calls_input::{
+    CALLS_OK, calls_wire_bytes, mark_emit_entry, stage2_entry_calls_input_lowered
+};
+use @vesper/native-lib::{compile_entry, EmittedEntry};
+use @vesper/stage2::{Lowered, normalize_effect_rows};
+use @vesper/stage2::ffi::foreign_none;
+use @vesper/stage2::traits::dyn_out_new;
+use @vesper/wasm-backend::ir::{CallRow, Pair};
+use @vesper/prologue::{measure_x86_64, measure_aarch64, pack};
+use @vesper-std/bytes::ascii::HYPHEN;
+use self::emit::{JSON_COMMA, bytes_equal, put, put_json_string, put_number};
+
+const MODULE: Str = "vesper-doc";
+const OPTIMIZE: bool = true;
+const MAX_FRAME: u64 = 4294967295;
+// Cranelift's vcl_module_last_relocs and vcl_module_last_call_sites.
+const RELOCATION_WORDS: u64 = 5;
+const TARGET_KIND: u64 = 2;
+const TARGET_ID: u64 = 3;
+const FUNCTION: u64 = 0;
+const CALL_WORDS: u64 = 2;
+const PREFIX: Str = "the checker's Realtime discipline holds for the body; ";
+const GENERIC: Str = "generic function requires concrete type arguments";
+const CODEGEN: Str = "cannot compile standalone function for stack measurement";
+const UNBOUNDED: Str = "worst-case stack depth is unbounded";
+
+pub fn supported(in target: Slice[u8]) -> bool eff [Ffi[Cranelift]] {
+    let flags = object_flags(in target, OPTIMIZE, false);
+    let m = match module_new(in target, in flags.as_slice(), in MODULE.as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let arch = isa_triple_arch(in m);
+    module_free(sink m);
+    arch == arch_x86_64() || arch == arch_aarch64() || arch == arch_riscv64()
+}
+
+copy struct Edge {
+    caller: u64,
+    callee: u64
+}
+struct StackGraph {
+    frames: ChunkSeq[u64],
+    calls: ChunkSeq[Edge]
+}
+const END: u64 = 18446744073709551615;
+copy struct Path {
+    complete: bool,
+    bytes: u64,
+    next: u64
+}
+fn pending() -> Path {
+    Path { complete: false, bytes: 0, next: END }
+}
+
+// Bottom up over the reachable call graph. An unresolved root after
+// |functions| rounds implies a reachable cycle. Keep a successor even
+// when its frame takes zero bytes (e.g. a leaf on AArch64).
+fn longest(in g: StackGraph, root: u64) -> ChunkSeq[Path] {
+    let mut paths = ChunkSeq::new[Path]();
+    for _ in 0..g.frames.len() {
+        paths.push(pending());
+    }
+    for _ in 0..g.frames.len() {
+        for i in 0..g.frames.len() {
+            if paths.try_get(i).unwrap_or(pending()).complete {
+                continue;
+            }
+            let mut path = Path { complete: true, bytes: 0, next: END };
+            for j in 0..g.calls.len() {
+                let edge = g.calls.try_get(j).unwrap_or(Edge { caller: END, callee: END });
+                if edge.caller != i {
+                    continue;
+                }
+                let child = paths.try_get(edge.callee).unwrap_or(pending());
+                if !child.complete {
+                    path.complete = false;
+                    break;
+                }
+                if path.next == END || child.bytes > path.bytes {
+                    path.bytes = child.bytes;
+                    path.next = edge.callee;
+                }
+            }
+            if path.complete {
+                let frame = g.frames.try_get(i).unwrap_or(0);
+                path.bytes = wrapping_add(frame, path.bytes);
+                let _ = paths.try_set(i, path);
+            }
+        }
+        if paths.try_get(root).unwrap_or(pending()).complete {
+            break;
+        }
+    }
+    paths
+}
+
+// Decode the checker's sorted (start, end, binding count, bindings...) rows
+// into the exact input used by the executable backend.
+fn take(in words: ChunkSeq[u64], inout pos: u64) -> Option[u64] {
+    let v = words.try_get(pos)?;
+    pos = wrapping_add(pos, 1);
+    Option::Some(v)
+}
+
+fn entry_wire(
+    in source: Slice[u8],
+    in a: Ast,
+    in entry: Slice[u8],
+    in target: Slice[u8],
+    inout det_float: bool
+) -> Option[ChunkSeq[u8]] {
+    let text = String::from_utf8(in source)?;
+    let mut code = 0u64;
+    let mut words = ChunkSeq::new[u64]();
+    let mut low = lowered_entry_with_calls(in text.as_str(), in a, inout code, inout words)?;
+    // Preserve capability rows so the optimizer keeps the verifier's
+    // function boundaries when deciding which calls can be inlined.
+    normalize_effect_rows(inout low, 0);
+    let mut program = Lowered {
+        low: low,
+        call_rows: ChunkSeq::new[CallRow](),
+        call_pairs: ChunkSeq::new[Pair](),
+        foreign: foreign_none(),
+        dyn_out: dyn_out_new()
+    };
+    let mut pos = 0u64;
+    let count = take(in words, inout pos)?;
+    for _ in 0..count {
+        let s0 = take(in words, inout pos)?;
+        let s1 = take(in words, inout pos)?;
+        let vn = take(in words, inout pos)?;
+        program.call_rows.push(CallRow { s0: s0, s1: s1, v0: program.call_pairs.len(), vn: vn });
+        for _ in 0..vn {
+            let name = take(in words, inout pos)?;
+            let ty = take(in words, inout pos)?;
+            program.call_pairs.push(Pair { name: wrapping_u32(name), ty: wrapping_u32(ty) });
+        }
+    }
+    if pos != words.len() {
+        return Option::None;
+    }
+    let os = target_os(in target);
+    let mut calls = stage2_entry_calls_input_lowered(
+        inout program,
+        in os.as_slice(),
+        in entry,
+        OPTIMIZE
+    );
+    if calls.declined != CALLS_OK || calls.foreign {
+        return Option::None;
+    }
+    det_float = calls.det_float;
+    mark_emit_entry(inout calls);
+    Option::Some(calls_wire_bytes(in calls))
+}
+
+fn callee_index(in emitted: EmittedEntry, id: u64) -> Option[u64] {
+    for i in 0..emitted.bodies.len() {
+        if emitted.bodies.try_get(i)?.function == id {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// Account for every emitted call site. An unresolved relocation, indirect
+// call or prologue smaller than the compiler's frame invalidates the bound.
+fn build_graph(
+    in emitted: EmittedEntry,
+    in entry: Slice[u8],
+    x86: bool,
+    inout g: StackGraph
+) -> Option[u64] {
+    let mut root = END;
+    for i in 0..emitted.bodies.len() {
+        let body = emitted.bodies.try_get(i)?;
+        let name = emitted.names[body.name_start..body.name_end];
+        if bytes_equal(in name, in entry) {
+            root = i;
+        }
+        let code = emitted.code[body.start..body.end];
+        let words = pack(in code);
+        let prologue = if x86 {
+            measure_x86_64(in words.as_slice(), 0, code.len())
+        } else {
+            measure_aarch64(in words.as_slice(), 0, code.len())
+        };
+        let bytes = wrapping_add(prologue.clobber, prologue.sp_sub);
+        let total = wrapping_add(bytes, wrapping_add(prologue.call_push, prologue.frame_record));
+        if code.len() == 0 || total > MAX_FRAME || bytes < body.frame {
+            return Option::None;
+        }
+        g.frames.push(total);
+        let mut site_words = 0u64;
+        let mut r = body.first;
+        while r < body.last {
+            if emitted.relocations.try_get(wrapping_add(r, TARGET_KIND))? != FUNCTION {
+                return Option::None;
+            }
+            let id = emitted.relocations.try_get(wrapping_add(r, TARGET_ID))?;
+            let callee = callee_index(in emitted, id)?;
+            g.calls.push(Edge { caller: i, callee: callee });
+            r = wrapping_add(r, RELOCATION_WORDS);
+            site_words = wrapping_add(site_words, CALL_WORDS);
+        }
+        if r != body.last || body.call_words != site_words {
+            return Option::None;
+        }
+    }
+    if root == END {
+        return Option::None;
+    }
+    Option::Some(root)
+}
+
+fn unavailable(
+    inout evidence: ChunkSeq[u8],
+    inout stack: ChunkSeq[u8],
+    in target: Slice[u8],
+    in why: Slice[u8]
+) {
+    put(inout evidence, in "WCSD stack bound unavailable on ");
+    evidence.extend(in target);
+    put(inout evidence, in ": ");
+    evidence.extend(in why);
+    put(inout stack, in ",\"unavailable_reason\":");
+    put_json_string(inout stack, in why);
+}
+
+fn bound(
+    inout evidence: ChunkSeq[u8],
+    inout stack: ChunkSeq[u8],
+    in a: Ast,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    generic: bool,
+    in target: Slice[u8]
+) eff [Ffi[Cranelift]] {
+    if generic {
+        unavailable(inout evidence, inout stack, in target, in GENERIC.as_bytes());
+        return;
+    }
+    let mut det_float = false;
+    let wire = match entry_wire(in source, in a, in entry, in target, inout det_float) {
+        Option::Some(w) => w,
+        Option::None => {
+            unavailable(inout evidence, inout stack, in target, in CODEGEN.as_bytes());
+            return;
+        },
+    };
+    let flags = object_flags(in target, OPTIMIZE, det_float);
+    let mut m = match module_new(in target, in flags.as_slice(), in MODULE.as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => {
+            unavailable(inout evidence, inout stack, in target, in CODEGEN.as_bytes());
+            return;
+        },
+    };
+    if isa_triple_arch(in m) == arch_riscv64() {
+        module_free(sink m);
+        let mut why = ChunkSeq::new[u8]();
+        put(inout why, in "stack verifier supports x86_64 and aarch64, not ");
+        for i in 0..target.len() {
+            let c = target.try_get(i).unwrap_or(HYPHEN);
+            if c == HYPHEN {
+                break;
+            }
+            why.push(c);
+        }
+        unavailable(inout evidence, inout stack, in target, in why.as_slice());
+        return;
+    }
+    let x86 = isa_triple_arch(in m) == arch_x86_64();
+    let mut failure = ChunkSeq::new[u8]();
+    let result = compile_entry(inout m, in wire.as_slice(), in target, in entry, inout failure);
+    module_free(sink m);
+    let emitted = match result {
+        Option::Some(v) => v,
+        Option::None => {
+            if failure.len() == 0 {
+                put(inout failure, in CODEGEN);
+            }
+            unavailable(inout evidence, inout stack, in target, in failure.as_slice());
+            return;
+        },
+    };
+    let mut g = StackGraph { frames: ChunkSeq::new[u64](), calls: ChunkSeq::new[Edge]() };
+    let root = match build_graph(in emitted, in entry, x86, inout g) {
+        Option::Some(id) => id,
+        Option::None => {
+            unavailable(
+                inout evidence,
+                inout stack,
+                in target,
+                in "cannot verify emitted call graph".as_bytes()
+            );
+            return;
+        },
+    };
+    let paths = longest(in g, root);
+    let worst = paths.try_get(root).unwrap_or(pending());
+    if !worst.complete {
+        unavailable(inout evidence, inout stack, in target, in UNBOUNDED.as_bytes());
+        return;
+    }
+    let bytes = worst.bytes;
+    put(inout evidence, in "worst-case stack depth ");
+    put_number(inout evidence, bytes);
+    put(inout evidence, in " bytes on ");
+    evidence.extend(in target);
+    put(inout stack, in ",\"worst_case_bytes\":");
+    put_number(inout stack, bytes);
+    put(inout stack, in ",\"worst_path\":[");
+    let mut i = root;
+    while i != END {
+        let body = match emitted.bodies.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => break,
+        };
+        let name = emitted.names[body.name_start..body.name_end];
+        if i != root {
+            stack.push(JSON_COMMA);
+            put(inout evidence, in " -> ");
+        } else {
+            put(inout evidence, in " via ");
+        }
+        evidence.extend(in name);
+        put_json_string(inout stack, in name);
+        i = paths.try_get(i).unwrap_or(pending()).next;
+    }
+    put(inout stack, in "]");
+}
+
+// A standalone compilation leaves the checker and all body plans in
+// the Stage 2 arena. Retain only the two strings between entries, using
+// the same disjoint copy and rewind as native-lib's keep_declared.
+fn bound_text(
+    in a: Ast,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    generic: bool,
+    in target: Slice[u8]
+) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let start = stage2_heap_mark();
+    let mut text = ChunkSeq::new[u8]();
+    let mut stack = ChunkSeq::new[u8]();
+    bound(inout text, inout stack, in a, in source, in entry, generic, in target);
+    if start == 0 {
+        return (text, stack);
+    }
+    let top = stage2_heap_mark();
+    let mut saved_text = ChunkSeq::new[u8]();
+    let mut saved_stack = ChunkSeq::new[u8]();
+    saved_text.extend(in text.as_slice());
+    saved_stack.extend(in stack.as_slice());
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < start || need > wrapping_sub(top, start) {
+        return (saved_text, saved_stack);
+    }
+    stage2_heap_reset(start);
+    let mut kept_text = ChunkSeq::new[u8]();
+    let mut kept_stack = ChunkSeq::new[u8]();
+    kept_text.extend(in saved_text.as_slice());
+    kept_stack.extend(in saved_stack.as_slice());
+    (kept_text, kept_stack)
+}
+
+pub fn measure(
+    inout o: ChunkSeq[u8],
+    inout stack: ChunkSeq[u8],
+    in a: Ast,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    generic: bool,
+    in target: Slice[u8]
+) eff [Ffi[Cranelift]] {
+    let mut evidence = ChunkSeq::new[u8]();
+    put(inout evidence, in PREFIX);
+    if target.len() == 0 {
+        put(inout evidence, in "no WCSD stack byte bound is computed");
+    } else {
+        put(inout stack, in ",\"wcsd_stack\":{\"target\":");
+        put_json_string(inout stack, in target);
+        let (text, fields) = bound_text(in a, in source, in entry, generic, in target);
+        evidence.extend(in text.as_slice());
+        stack.extend(in fields.as_slice());
+        put(inout stack, in "}");
+    }
+    put_json_string(inout o, in evidence.as_slice());
+}

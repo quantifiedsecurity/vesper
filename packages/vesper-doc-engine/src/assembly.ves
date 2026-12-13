@@ -1,0 +1,366 @@
+// Assemble the same snapshots that supply documentation spans. The
+// compiler resolves imports and re-exports, diagnoses conflicts, and checks
+// the merged module. Display names and comments stay in file coordinates.
+use @vesper/ast::{Ast, none};
+use @vesper/ast::merge::{ast_merge, ast_merge_public};
+use @vesper/ast::lower::lower_source;
+use @vesper/check-names-packages::{
+    Assembly, assembly_begin_bytes, assemble_next_bytes, assembly_metadata,
+    assembly_has_diagnostics, assembly_diagnostics_text, assembly_parse_errors
+};
+use @vesper/check-names-packages::state::{hi, lo, pair, push_sym, at32};
+use @vesper/check-names-packages::resolve::local_of;
+use @vesper/check-lower-input::checked_all_of;
+use @vesper/check-diagnostics::CheckedFields;
+use @vesper/cli-commands::join;
+use @vesper/loom-calculus::loader::{
+    LoadedManifest, parse_manifest, version_matches, DEP_WORDS, DEP_NAME_START, DEP_NAME_END,
+    DEP_HAS_PATH, DEP_PATH_START, DEP_PATH_END, DEP_REQ_START, DEP_REQ_END, DEP_OPTIONAL
+};
+use @vesper/proof-audit::strs::{Strs, get, byte, count, push, index_of, same, same_str, strs_new};
+use @vesper-std/bytes::ascii::{SLASH, NEWLINE};
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::lex_raw;
+use self::bundle::{discover, MAX_FILES, MAX_PACKAGE_SOURCE, MANIFEST, SUFFIX};
+use self::links::{Catalog, bind_alias};
+use self::emit::{WORD_BYTES, push_bytes, push_word, put};
+use self::preflight::budget_error;
+use self::surface::{surface_expansion, SURFACE_OK};
+use self::walk::{ast_walk, WALK_OK};
+use self::{first_diagnostic, MAX_ITEMS, MAX_TYPE_NODES, read_source};
+
+const MAX_PACKAGES: u64 = 64;
+const MAX_DEPTH: u64 = 16;
+const ROOT: u64 = 0;
+const SOURCE_DIR: Str = "src";
+const PREFIX: Str = "src/";
+const MAIN: Str = "main";
+const LIB: Str = "lib";
+const MOD: Str = "mod";
+
+struct Graph {
+    packages: Strs,
+    versions: Strs,
+    dependencies: Strs,
+    record_order: ChunkSeq[u64],
+    files: ChunkSeq[u8],
+    modules: ChunkSeq[u8],
+    source: ChunkSeq[u8],
+    n: u64
+}
+
+fn string(inout o: ChunkSeq[u8], in b: Slice[u8]) {
+    push_bytes(inout o, in b);
+    while o.len() % WORD_BYTES != 0 {
+        o.push(0);
+    }
+}
+
+fn module_path(inout o: ChunkSeq[u8], in file: Slice[u8]) {
+    let mut from = 0u64;
+    if file.len() >= PREFIX.len() && same_str(in file[0..PREFIX.len()], in PREFIX) {
+        from = PREFIX.len();
+    }
+    let end = wrapping_sub(file.len(), SUFFIX.len());
+    let mut segments = strs_new();
+    for k in from..end {
+        if byte(in file, k) == SLASH {
+            push(inout segments, in file[from..k]);
+            from = wrapping_add(k, 1);
+        }
+    }
+    let stem = file[from..end];
+    if !same_str(in stem, in MOD)
+        && (count(in segments) != 0 || (!same_str(in stem, in MAIN) && !same_str(in stem, in LIB)))
+    {
+        push(inout segments, in stem);
+    }
+    push_word(inout o, count(in segments));
+    for k in 0..count(in segments) {
+        let part = get(in segments, k);
+        string(inout o, in part.as_slice());
+    }
+}
+
+fn add(inout g: Graph, pkg: u64, in file: Slice[u8], in b: Slice[u8]) -> bool {
+    if g.n >= MAX_FILES || wrapping_add(g.source.len(), b.len()) > MAX_PACKAGE_SOURCE {
+        return false;
+    }
+    let text = match String::from_utf8(in b) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in b, inout diagnostics);
+    let budget = budget_error(in tokens);
+    if diagnostics.code.len() != 0 || budget.len() != 0 {
+        return false;
+    }
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0
+        || lowered.desync != 0
+        || lowered.ast.m_items.len() > MAX_ITEMS
+        || ast_walk(in lowered.ast, true).status != WALK_OK
+        || surface_expansion(in lowered.ast, MAX_TYPE_NODES).status != SURFACE_OK
+    {
+        return false;
+    }
+    string(inout g.files, in file);
+    push_word(inout g.files, g.source.len());
+    g.source.extend(in b);
+    g.source.push(NEWLINE);
+    push_word(inout g.modules, pkg);
+    module_path(inout g.modules, in file);
+    push_word(inout g.modules, g.n);
+    string(inout g.modules, in b);
+    g.n = wrapping_add(g.n, 1);
+    true
+}
+
+fn dep(in m: LoadedManifest, i: u64, field: u64) -> u64 {
+    m.deps.try_get(wrapping_add(wrapping_mul(i, DEP_WORDS), field)).unwrap_or(0)
+}
+
+fn dependencies(
+    inout g: Graph,
+    in root: Slice[u8],
+    in m: LoadedManifest,
+    depth: u64
+) -> bool eff [Ffi[StdFs]] {
+    if depth > MAX_DEPTH || count(in g.packages) >= MAX_PACKAGES {
+        return false;
+    }
+    let pkg = count(in g.packages);
+    push(inout g.packages, in m.pool[m.name_start..m.name_end]);
+    push(inout g.versions, in m.pool[m.version_start..m.version_end]);
+    let mut added = strs_new();
+    let mut optional = strs_new();
+    let mut targets = ChunkSeq::new[u64]();
+    for i in 0..(m.deps.len() / DEP_WORDS) {
+        let name = m.pool[dep(in m, i, DEP_NAME_START)..dep(in m, i, DEP_NAME_END)];
+        if dep(in m, i, DEP_OPTIONAL) != 0 {
+            push(inout optional, in name);
+            continue;
+        }
+        if dep(in m, i, DEP_HAS_PATH) == 0 {
+            continue;
+        }
+        let rel = m.pool[dep(in m, i, DEP_PATH_START)..dep(in m, i, DEP_PATH_END)];
+        let path = join(in root, in rel, false);
+        let manifest = join(in path.as_slice(), in MANIFEST.as_bytes(), false);
+        let data = read_source(in manifest.as_slice());
+        if data.failed {
+            return false;
+        }
+        let child = parse_manifest(in data.bytes.as_slice());
+        let req = m.pool[dep(in m, i, DEP_REQ_START)..dep(in m, i, DEP_REQ_END)];
+        let version = child.pool[child.version_start..child.version_end];
+        if !child.ok
+            || child.errors.len() != 0
+            || !same(in name, in child.pool[child.name_start..child.name_end])
+            || !version_matches(in req, in version)
+        {
+            return false;
+        }
+        let target = index_of(in g.packages, in name).unwrap_or(count(in g.packages));
+        if target == count(in g.packages) {
+            let mut files = strs_new();
+            let mut seen = 0u64;
+            if !discover(in path.as_slice(), in SOURCE_DIR.as_bytes(), 0, inout seen, inout files) {
+                return false;
+            }
+            for j in 0..count(in files) {
+                let file = get(in files, j);
+                let p = join(in path.as_slice(), in file.as_slice(), false);
+                let src = read_source(in p.as_slice());
+                if src.failed
+                    || !add(inout g, target, in file.as_slice(), in src.bytes.as_slice())
+                {
+                    return false;
+                }
+            }
+            if !dependencies(inout g, in path.as_slice(), in child, wrapping_add(depth, 1)) {
+                return false;
+            }
+        } else {
+            let selected = get(in g.versions, target);
+            if !same(in version, in selected.as_slice()) {
+                return false;
+            }
+        }
+        push(inout added, in name);
+        targets.push(target);
+    }
+    let mut record = ChunkSeq::new[u8]();
+    let part = get(in g.packages, pkg);
+    string(inout record, in part.as_slice());
+    push_word(inout record, count(in added));
+    for i in 0..count(in added) {
+        let part = get(in added, i);
+        string(inout record, in part.as_slice());
+        push_word(inout record, targets.try_get(i).unwrap_or(ROOT));
+    }
+    push_word(inout record, count(in optional));
+    for i in 0..count(in optional) {
+        let part = get(in optional, i);
+        string(inout record, in part.as_slice());
+    }
+    // Children finish before their parent. Store records by package index.
+    push(inout g.dependencies, in record.as_slice());
+    g.record_order.push(pkg);
+    true
+}
+
+// Immediately after assemble_next_bytes, names holds the resolver's
+// bindings for exactly that module, including re-exported definitions.
+fn aliases(inout catalog: Catalog, in a: Assembly, file: u64) -> bool {
+    let start = widen_u64(at32(in a.loader.mod_use_first, file));
+    let n = widen_u64(at32(in a.loader.mod_use_len, file));
+    for j in start..wrapping_add(start, n) {
+        let first = widen_u64(at32(in a.loader.use_names_first, j));
+        let names = widen_u64(at32(in a.loader.use_names_len, j));
+        for k in first..wrapping_add(first, names) {
+            let sym = local_of(in a.loader, k);
+            let mut local = String::new();
+            push_sym(in a.loader, sym, inout local);
+            let mut target = String::new();
+            let mut owner = none();
+            match a.loader.names.get(sym) {
+                Option::Some(binding) => {
+                    owner = hi(binding.definition);
+                    push_sym(in a.loader, lo(binding.definition), inout target);
+                },
+                Option::None => {
+                    owner = a.loader
+                        .module_aliases
+                        .get(pair(wrapping_u32(file), sym))
+                        .unwrap_or(none());
+                },
+            }
+            if owner != none()
+                && !bind_alias(
+                    inout catalog,
+                    file,
+                    in local.as_bytes(),
+                    widen_u64(owner),
+                    in target.as_bytes()
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn check(
+    inout catalog: Catalog,
+    in root: Slice[u8],
+    in manifest: Slice[u8],
+    in files: Strs,
+    in sources: Strs,
+    compare: bool,
+    inout api: ChunkSeq[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut error = ChunkSeq::new[u8]();
+    let mut g = Graph {
+        packages: strs_new(),
+        versions: strs_new(),
+        dependencies: strs_new(),
+        record_order: ChunkSeq::new[u64](),
+        files: ChunkSeq::new[u8](),
+        modules: ChunkSeq::new[u8](),
+        source: ChunkSeq::new[u8](),
+        n: 0
+    };
+    for i in 0..count(in files) {
+        let file = get(in files, i);
+        let contents = get(in sources, i);
+        if !add(inout g, ROOT, in file.as_slice(), in contents.as_slice()) {
+            put(inout error, in "package module failed documentation preflight");
+            return error;
+        }
+    }
+    let m = parse_manifest(in manifest);
+    if !m.ok || m.errors.len() != 0 || !dependencies(inout g, in root, in m, 0) {
+        put(inout error, in "package dependency or manifest validation failed");
+        return error;
+    }
+    let mut input = ChunkSeq::new[u8]();
+    push_word(inout input, count(in g.packages));
+    for pkg in 0..count(in g.packages) {
+        for k in 0..g.record_order.len() {
+            if g.record_order.try_get(k).unwrap_or(ROOT) == pkg {
+                let row = get(in g.dependencies, k);
+                input.extend(in row.as_slice());
+            }
+        }
+    }
+    push_word(inout input, g.n);
+    input.extend(in g.files.as_slice());
+    push_word(inout input, g.n);
+    input.extend(in g.modules.as_slice());
+    let mut assembly = assembly_begin_bytes(in input.as_slice());
+    if assembly_parse_errors(in assembly) != 0 {
+        put(inout error, in "package source parse failed");
+        return error;
+    }
+    let mut modules = ChunkSeq::new[Ast]();
+    let mut public_count = 0u64;
+    for i in 0..g.n {
+        let m = match assemble_next_bytes(inout assembly, in input.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => {
+                put(inout error, in "incomplete package assembly");
+                return error;
+            },
+        };
+        if i < count(in files) && !aliases(inout catalog, in assembly, i) {
+            put(inout error, in "intra-doc link budget exceeded");
+            return error;
+        }
+        if wrapping_add(i, 1) == count(in files) {
+            public_count = assembly.loader.public_out.len();
+        }
+        modules.push(sink m.ast);
+    }
+    if assembly_has_diagnostics(in assembly) {
+        return assembly_diagnostics_text(in assembly);
+    }
+    let mut ast = ast_merge(in modules);
+    let meta = assembly_metadata(sink assembly);
+    ast_merge_public(inout ast, in meta.names, in meta.public_items);
+    let text = match String::from_utf8(in g.source.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => {
+            put(inout error, in "package source is not UTF-8");
+            return error;
+        },
+    };
+    match checked_all_of(in text.as_str(), in ast) {
+        CheckedFields::Fields(count, fields) => {
+            if count != 0 {
+                put(inout error, in "source check failed: ");
+                let diagnostic = first_diagnostic(in fields.as_slice());
+                error.extend(in diagnostic.as_slice());
+            }
+        },
+        CheckedFields::Declined(reason) => {
+            put(inout error, in "package check unavailable: ");
+            error.extend(in reason.as_slice());
+        },
+    }
+    if !compare || error.len() != 0 {
+        return error;
+    }
+    if !self::versions::export_api(
+        inout api,
+        in text.as_str(),
+        sink ast,
+        public_count,
+        in m.pool[m.name_start..m.name_end]
+    ) {
+        put(inout error, in "cannot export the checked public interface");
+    }
+    error
+}

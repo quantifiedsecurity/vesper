@@ -405,7 +405,7 @@ pub fn run_stage2_wasmtime_cli_with_heap(
 
 /// Precompiled Wasmtime component + WASI linker reused across repeated calls.
 /// Imports of components the gate does not compose in: the Cranelift
-/// component (`vesper:cranelift/vcl`, which only `build` reaches) and the
+/// component (`vesper:cranelift/vcl`, including `doc --wcsd-stack`) and the
 /// receipt checker (`vesper:certificate/kernel`, which only `verify`
 /// reaches). Each function of them is defined as a trap.
 const UNCOMPOSED_IMPORTS: &[&str] = &["vesper:cranelift/", "vesper:certificate/"];

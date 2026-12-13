@@ -1,11 +1,10 @@
 //! Self-hosting SH5 lane 15 (#1338), part 1: `@vesper/doc`
 //! (packages/vesper-doc) against the Rust renderers of `crates/vesper-doc`.
 //!
-//! The Vesper renderers are JIT-compiled from the package and installed as
-//! `vesper_doc::swap`'s render table, the same way the hybrid build installs
-//! its objects. Each test first renders with Rust (no table installed in
-//! that phase), then with the table, through the same public functions, and
-//! requires the same bytes, or the same error text:
+//! The tests JIT-compile the Vesper renderers from the package and install
+//! them in the render table of `vesper_doc::swap`. Each test first renders
+//! with Rust, then with the table, through the same public functions.
+//! Both phases must return the same bytes or the same error text.
 //!
 //! - `repository_documents_render_identically`: every repository `.ves` file
 //!   and doc fixture that `vesper::tooling::doc::document_source` accepts:
@@ -28,7 +27,6 @@ use check_harness::flip_gate;
 use check_harness::{Package, repo};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Instant;
 use vesper::native::WordFunction;
@@ -381,18 +379,73 @@ impl Case {
     }
 }
 
-fn vesper_bin() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_vesper"))
-}
+/// Frozen, single-file renderer input. Keep the Rust side independent of
+/// the shipped CLI so the differential cannot compare a port with itself.
+fn reference_report(path: &Path) -> Option<Vec<u8>> {
+    use vesper_doc::{
+        badges::{self, Badge, CertificateLink},
+        capabilities::{self, Capabilities},
+        footprints::{self, MayUseReport},
+        heatmap::{self, Heatmaps},
+        hoogle::{self, ImplMethod, SearchIndex},
+        modes::ModeCrossings,
+        visual::{self, Visuals},
+    };
 
-/// The `vesper doc --json` report of `path`, if the CLI documents it.
-fn cli_report(path: &Path) -> Option<Vec<u8>> {
-    let out = Command::new(vesper_bin())
-        .args(["doc", "--json"])
-        .arg(path)
-        .output()
-        .ok()?;
-    out.status.success().then_some(out.stdout)
+    #[derive(Serialize)]
+    struct Report {
+        schema_version: u32,
+        status: &'static str,
+        document: Document,
+        search: Option<vesper_doc::SearchResults>,
+        visuals: Visuals,
+        badges: Vec<Badge>,
+        proof_audits: Vec<String>,
+        heatmaps: Heatmaps,
+        may_use: MayUseReport,
+        mode_crossings: ModeCrossings,
+        capabilities: Capabilities,
+        impl_methods: Vec<ImplMethod>,
+        search_index: SearchIndex,
+        certificates: Vec<CertificateLink>,
+    }
+
+    let source = std::fs::read_to_string(path).ok()?;
+    let limits = Limits::default();
+    let (document, analysis, _) =
+        vesper::tooling::doc::document_with_analysis_and_wcsd(&source, limits, None).ok()?;
+    let visuals =
+        visual::visuals(&document.types, &document.graph, &document.functions, &[]).ok()?;
+    let badges = badges::badges(&document, &[]).ok()?;
+    let mut heatmaps = heatmap::heatmaps(&document.types, &document.functions, limits).ok()?;
+    footprints::attach(&mut heatmaps, &analysis.may_use);
+    let mut capabilities = capabilities::capabilities(&document.functions, Some(&analysis.may_use));
+    for method in &analysis.impl_methods {
+        let mut item = capabilities::item(&method.function, None);
+        item.item = method.path();
+        capabilities.items.push(item);
+    }
+    capabilities.items.sort_by(|a, b| a.item.cmp(&b.item));
+    let search_index = hoogle::build_index(&document.functions, &badges, limits).ok()?;
+    let report = Report {
+        schema_version: 1,
+        status: "valid",
+        document,
+        search: None,
+        visuals,
+        badges,
+        proof_audits: Vec::new(),
+        heatmaps,
+        may_use: analysis.may_use,
+        mode_crossings: analysis.mode_crossings,
+        capabilities,
+        impl_methods: analysis.impl_methods,
+        search_index,
+        certificates: Vec::new(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&report).unwrap();
+    bytes.push(b'\n');
+    (bytes.len() <= limits.max_output_bytes).then_some(bytes)
 }
 
 // ------------------------------------------------------------- the fuzzer
@@ -638,10 +691,10 @@ fn renderers_match_rust() {
                 rust: None,
             });
         }
-        if let Some(report) = cli_report(&path) {
+        if let Some(report) = reference_report(&path) {
             reports += 1;
             let value = read_j(&report);
-            // The replayed value serializes to the CLI's exact bytes.
+            // The replayed value serializes to the reference's exact bytes.
             assert_eq!(
                 vesper_doc::to_json(&value, 4 * limits.max_output_bytes).unwrap(),
                 report,
@@ -758,7 +811,7 @@ fn speed() {
     let limits = Limits::default();
     let mut values = vec![];
     for path in sources().into_iter().step_by(4) {
-        if let Some(report) = cli_report(&path) {
+        if let Some(report) = reference_report(&path) {
             values.push(read_j(&report));
         }
     }
@@ -923,7 +976,7 @@ fn capabilities_match_rust() {
     ];
 
     for path in sources() {
-        let Some(report) = cli_report(&path) else {
+        let Some(report) = reference_report(&path) else {
             continue;
         };
         let value: serde_json::Value = serde_json::from_slice(&report).unwrap();
@@ -1082,7 +1135,7 @@ fn heatmaps_match_rust() {
     ];
 
     for path in sources() {
-        let Some(report) = cli_report(&path) else {
+        let Some(report) = reference_report(&path) else {
             continue;
         };
         let value: serde_json::Value = serde_json::from_slice(&report).unwrap();

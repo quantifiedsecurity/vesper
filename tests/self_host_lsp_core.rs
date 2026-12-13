@@ -4241,6 +4241,21 @@ fn server_function_in(package: &std::path::Path, name: &str) -> Entry {
             .iter()
             .map(|name| (name.as_str(), not_the_loop as *const u8)),
     );
+    // Engine-command dependencies (the driver, and Cranelift for WCSD)
+    // import more libraries; the loop calls none of them either.
+    let mut unbound: Vec<String> = checked
+        .calls()
+        .iter()
+        .map(|call| call.symbol.clone())
+        .filter(|name| !symbols.iter().any(|(bound, _)| bound == name))
+        .collect();
+    unbound.sort();
+    unbound.dedup();
+    symbols.extend(
+        unbound
+            .iter()
+            .map(|name| (name.as_str(), not_the_loop as *const u8)),
+    );
     Entry(
         checked
             .word_function(name, &symbols, optimize())

@@ -1,0 +1,282 @@
+// Instantiate variables consistently over the entire contract. A binding
+// points into the immutable query. Only wildcard nodes can be refined, and
+// the overlay belongs to one candidate.
+use @vesper/ast::{Ast, list_at, list_len, none, type_at, TYPE_TUPLE, TYPE_NAMED};
+use @vesper/check-collect::{Collected, name_text, signature_mode};
+use @vesper-std/bytes::ascii::DOT;
+use @vesper/proof-audit::strs::{get, same, same_str};
+use self::query::{Query, Parameter, NO_PASS, ANY, TUPLE, after, render};
+use self::walk::{fn_node, param_node, effects_node};
+use self::report::{generic_node, unit_type, param_type, effect_texts, put_joined_set, NO_MODE};
+use self::sets::set_difference;
+use self::paths::dotted;
+use self::emit::{put, put_json_string, JSON_COMMA};
+
+pub struct Hit {
+    matched: bool,
+    exact: bool,
+    bindings: ChunkSeq[u8]
+}
+
+pub fn miss() -> Hit {
+    Hit { matched: false, exact: false, bindings: ChunkSeq::new[u8]() }
+}
+
+pub struct Substitution {
+    ids: ChunkSeq[u64],
+    filled: ChunkSeq[u64],
+    exact: bool
+}
+
+pub fn blank(in q: Query, n: u64) -> Substitution {
+    let mut s = Substitution {
+        ids: ChunkSeq::new[u64](),
+        filled: ChunkSeq::new[u64](),
+        exact: true
+    };
+    for _i in 0..n {
+        s.ids.push(0);
+    }
+    for i in 0..q.next.len() {
+        s.filled.push(i);
+    }
+    s
+}
+
+fn unify(in q: Query, inout s: Substitution, x: u64, y: u64) -> bool {
+    let i = s.filled.try_get(x).unwrap_or(x);
+    let a = get(in q.types, i);
+    let b = get(in q.types, y);
+    if same_str(in b.as_slice(), in ANY) {
+        return true;
+    }
+    if same_str(in a.as_slice(), in ANY) {
+        return s.filled.try_set(x, y);
+    }
+    if !same(in a.as_slice(), in b.as_slice()) {
+        return false;
+    }
+    let mut left = wrapping_add(i, 1);
+    let mut right = wrapping_add(y, 1);
+    while left < after(in q, i) && right < after(in q, y) {
+        if !unify(in q, inout s, left, right) {
+            return false;
+        }
+        left = after(in q, left);
+        right = after(in q, right);
+    }
+    left == after(in q, i) && right == after(in q, y)
+}
+
+pub fn match_type(
+    in q: Query,
+    in a: Ast,
+    gens: u32,
+    ty: u32,
+    id: u64,
+    inout s: Substitution
+) -> bool {
+    let name = get(in q.types, id);
+    if same_str(in name.as_slice(), in ANY) {
+        s.exact = false;
+        return true;
+    }
+    let n = type_at(in a, ty);
+    let mut child = wrapping_add(id, 1);
+    let mut args = n.b;
+    if unit_type(in a, ty) {
+        return same_str(in name.as_slice(), in TUPLE) && child == after(in q, id);
+    }
+    if n.kind == TYPE_TUPLE {
+        if !same_str(in name.as_slice(), in TUPLE) {
+            return false;
+        }
+        args = n.a;
+    } else if n.kind == TYPE_NAMED {
+        let symbol = name_text(in a, n.a);
+        if list_len(in a, args) == 0 {
+            for k in 0..list_len(in a, gens) {
+                let g = generic_node(in a, list_at(in a, gens, k));
+                if !g.row && same(in name_text(in a, g.name).as_bytes(), in symbol.as_bytes()) {
+                    s.exact = false;
+                    let prev = s.ids.try_get(k).unwrap_or(0);
+                    if prev == 0 {
+                        return s.ids.try_set(k, wrapping_add(id, 1));
+                    }
+                    return unify(in q, inout s, wrapping_sub(prev, 1), id);
+                }
+            }
+        }
+        if !same(in symbol.as_bytes(), in name.as_slice()) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    for j in 0..list_len(in a, args) {
+        if child >= after(in q, id)
+            || !match_type(in q, in a, gens, list_at(in a, args, j), child, inout s)
+        {
+            return false;
+        }
+        child = after(in q, child);
+    }
+    child == after(in q, id)
+}
+
+fn prefix(in path: Slice[u8], in outer: Slice[u8]) -> bool {
+    if path.len() < outer.len() {
+        return false;
+    }
+    if path.len() > outer.len() && path.try_get(outer.len()).unwrap_or(0) != DOT {
+        return false;
+    }
+    same(in path[0..outer.len()], in outer)
+}
+
+fn projection(
+    in q: Query,
+    p: Parameter,
+    in a: Ast,
+    paths: u32,
+    structural: bool,
+    inout s: Substitution
+) -> bool {
+    let n = list_len(in a, paths);
+    if p.from == p.to {
+        if n != 0 {
+            s.exact = false;
+        }
+        return true;
+    }
+    if n == 0 {
+        return false;
+    }
+    if !structural && n != wrapping_sub(p.to, p.from) {
+        s.exact = false;
+    }
+    for j in 0..n {
+        let path = dotted(in a, list_at(in a, paths, j));
+        let mut found = false;
+        for k in p.from..p.to {
+            let outer = get(in q.paths, k);
+            if prefix(in path.as_slice(), in outer.as_slice()) {
+                found = true;
+            }
+            if !structural
+                && k == wrapping_add(p.from, j)
+                && !same(in path.as_slice(), in outer.as_slice())
+            {
+                s.exact = false;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    if structural {
+        for k in p.from..p.to {
+            let outer = get(in q.paths, k);
+            let mut found = false;
+            for j in 0..n {
+                let path = dotted(in a, list_at(in a, paths, j));
+                if prefix(in outer.as_slice(), in path.as_slice()) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                s.exact = false;
+            }
+        }
+    }
+    true
+}
+
+pub fn candidate(
+    in q: Query,
+    in world: Collected,
+    in a: Ast,
+    id: u32,
+    receiver: u32,
+    structural: bool
+) -> Hit {
+    let f = fn_node(in a, id);
+    if q.params.len() != list_len(in a, f.params) || q.next.len() == 0 {
+        return miss();
+    }
+    let mut s = blank(in q, list_len(in a, f.generics));
+    let empty = Parameter { pass: NO_PASS, mode: NO_MODE, ty: 0, from: 0, to: 0 };
+    for i in 0..q.params.len() {
+        let p = q.params.try_get(i).unwrap_or(empty);
+        let node = list_at(in a, f.params, i);
+        let param = param_node(in a, node);
+        let ty = param_type(in a, node, receiver);
+        let mode = signature_mode(in world, in a, none(), f.generics, ty);
+        if (p.pass != NO_PASS && p.pass != param.pass) || (p.mode != NO_MODE && p.mode > mode) {
+            return miss();
+        }
+        if p.pass == NO_PASS || p.mode != mode {
+            s.exact = false;
+        }
+        if !match_type(in q, in a, f.generics, ty, p.ty, inout s)
+            || !projection(in q, p, in a, param.projections, structural, inout s)
+        {
+            return miss();
+        }
+    }
+    let mode = signature_mode(in world, in a, none(), f.generics, f.result);
+    if mode > q.mode || !match_type(in q, in a, f.generics, f.result, q.result, inout s) {
+        return miss();
+    }
+    if !self::bounds::admits(in a, id, receiver, in q, in s) {
+        return miss();
+    }
+    let effects = effect_texts(in a, id, structural);
+    if q.closed {
+        let excess = set_difference(in effects.as_slice(), in q.effects.as_slice());
+        if excess.len() != 0 {
+            return miss();
+        }
+    }
+    let tail = effects_node(in a, f.effects).tail;
+    let mut hit = Hit {
+        matched: true,
+        exact: s.exact
+            && mode == q.mode
+            && q.closed
+            && same(in effects.as_slice(), in q.effects.as_slice())
+            && list_len(in a, f.generics) == 0
+            && tail == none(),
+        bindings: ChunkSeq::new[u8]()
+    };
+    for i in 0..list_len(in a, f.generics) {
+        let g = generic_node(in a, list_at(in a, f.generics, i));
+        let name = name_text(in a, g.name);
+        let mut text = ChunkSeq::new[u8]();
+        let binding = s.ids.try_get(i).unwrap_or(0);
+        if g.row
+            && tail != none()
+            && q.closed
+            && same(in name.as_bytes(), in name_text(in a, tail).as_bytes())
+        {
+            let residual = set_difference(in q.effects.as_slice(), in effects.as_slice());
+            put(inout text, in "[");
+            put_joined_set(inout text, in residual.as_slice());
+            put(inout text, in "]");
+        } else if binding != 0 {
+            render(inout text, in q, in s.filled, wrapping_sub(binding, 1));
+        } else {
+            continue;
+        }
+        if hit.bindings.len() != 0 {
+            hit.bindings.push(JSON_COMMA);
+        }
+        put(inout hit.bindings, in "[");
+        put_json_string(inout hit.bindings, in name.as_bytes());
+        hit.bindings.push(JSON_COMMA);
+        put_json_string(inout hit.bindings, in text.as_slice());
+        put(inout hit.bindings, in "]");
+    }
+    hit
+}

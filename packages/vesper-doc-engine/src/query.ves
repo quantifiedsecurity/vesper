@@ -1,0 +1,425 @@
+// A bounded signature pattern. Nodes are in preorder, with an exclusive
+// subtree end so matching and substitutions never reparse a type name.
+use @vesper-std/bytes::ascii::{
+    DIGIT_ZERO, DIGIT_NINE, LOWER_A, LOWER_Z, UPPER_A, UPPER_Z, UNDERSCORE, OPEN_PAREN, CLOSE_PAREN,
+    OPEN_BRACKET, CLOSE_BRACKET, OPEN_BRACE, CLOSE_BRACE, HYPHEN, GREATER_THAN, COMMA, DOT, SPACE,
+    TAB, CARRIAGE_RETURN
+};
+use @vesper/proof-audit::strs::{Strs, byte, count, get, push, same_str, strs_new, contains};
+use self::report::{MODE_COPY, MODE_AFFINE, MODE_LINEAR, PASS_IN, PASS_INOUT, PASS_SINK, NO_MODE};
+use self::sets::set_add;
+use self::emit::put;
+
+const MAX_QUERY_BYTES: u64 = 4096;
+const MAX_TOKENS: u64 = 512;
+const MAX_WORD: u64 = 128;
+const EMPTY_PARAMS: u64 = 2;
+pub const MAX_DEPTH: u64 = 16;
+pub const MAX_ARGUMENTS: u64 = 64;
+pub const MAX_PATHS: u64 = 64;
+const ARROW: Str = "->";
+const PASS_READ: Str = "in";
+const PASS_WRITE: Str = "inout";
+const PASS_MOVE: Str = "sink";
+const COPY_WORD: Str = "copy";
+const AFFINE_WORD: Str = "affine";
+const LINEAR_WORD: Str = "linear";
+const EFFECTS: Str = "eff";
+pub const ANY: Str = "_";
+pub const UNIT: Str = "Unit";
+pub const TUPLE: Str = "()";
+pub const NO_PASS: u8 = 255;
+
+pub copy struct Parameter {
+    pass: u8,
+    mode: u8,
+    ty: u64,
+    from: u64,
+    to: u64
+}
+
+pub struct Query {
+    name: ChunkSeq[u8],
+    types: Strs,
+    next: ChunkSeq[u64],
+    params: ChunkSeq[Parameter],
+    paths: Strs,
+    result: u64,
+    mode: u8,
+    closed: bool,
+    effects: ChunkSeq[u8],
+    error: ChunkSeq[u8]
+}
+
+pub fn empty() -> Query {
+    Query {
+        name: ChunkSeq::new[u8](),
+        types: strs_new(),
+        next: ChunkSeq::new[u64](),
+        params: ChunkSeq::new[Parameter](),
+        paths: strs_new(),
+        result: 0,
+        mode: NO_MODE,
+        closed: false,
+        effects: ChunkSeq::new[u8](),
+        error: ChunkSeq::new[u8]()
+    }
+}
+
+pub fn begin(inout q: Query, in name: Slice[u8]) -> u64 {
+    let id = q.next.len();
+    push(inout q.types, in name);
+    q.next.push(wrapping_add(id, 1));
+    id
+}
+
+pub fn finish(inout q: Query, id: u64) {
+    let end = q.next.len();
+    let _ = q.next.try_set(id, end);
+}
+
+pub fn after(in q: Query, id: u64) -> u64 {
+    q.next.try_get(id).unwrap_or(wrapping_add(id, 1))
+}
+
+pub fn fail_query(inout q: Query, in reason: Str) {
+    if q.error.len() == 0 {
+        put(inout q.error, in reason);
+    }
+}
+
+fn alpha(c: u8) -> bool {
+    (c >= LOWER_A && c <= LOWER_Z) || (c >= UPPER_A && c <= UPPER_Z)
+}
+
+fn word(c: u8) -> bool {
+    alpha(c) || (c >= DIGIT_ZERO && c <= DIGIT_NINE) || c == UNDERSCORE
+}
+
+fn lex(inout q: Query, in b: Slice[u8]) -> Strs {
+    let mut tokens = strs_new();
+    let mut pos = 0u64;
+    while pos < b.len() {
+        let start = pos;
+        let c = byte(in b, pos);
+        pos = wrapping_add(pos, 1);
+        if c == SPACE || (c >= TAB && c <= CARRIAGE_RETURN) {
+            continue;
+        }
+        if word(c) {
+            while word(byte(in b, pos)) {
+                pos = wrapping_add(pos, 1);
+            }
+            if wrapping_sub(pos, start) > MAX_WORD {
+                fail_query(inout q, in "query identifier exceeds 128 bytes");
+                break;
+            }
+        } else if c == HYPHEN && byte(in b, pos) == GREATER_THAN {
+            pos = wrapping_add(pos, 1);
+        } else if c != OPEN_BRACKET
+            && c != CLOSE_BRACKET
+            && c != OPEN_PAREN
+            && c != CLOSE_PAREN
+            && c != OPEN_BRACE
+            && c != CLOSE_BRACE
+            && c != DOT
+            && c != COMMA
+        {
+            put(inout q.error, in "unexpected character '");
+            while pos < b.len() && (byte(in b, pos) & UTF8_MASK) == UTF8_CONT {
+                pos = wrapping_add(pos, 1);
+            }
+            q.error.extend(in b[start..pos]);
+            put(inout q.error, in "' in query");
+            break;
+        }
+        push(inout tokens, in b[start..pos]);
+        if count(in tokens) > MAX_TOKENS {
+            fail_query(inout q, in "query token limit exceeded");
+            break;
+        }
+    }
+    tokens
+}
+
+const UTF8_MASK: u8 = 192;
+const UTF8_CONT: u8 = 128;
+struct Cursor {
+    tokens: Strs,
+    pos: u64
+}
+
+fn first(in p: Cursor, offset: u64) -> u8 {
+    let i = wrapping_add(p.pos, offset);
+    if i >= count(in p.tokens) {
+        return 0;
+    }
+    let token = get(in p.tokens, i);
+    byte(in token.as_slice(), 0)
+}
+
+fn eat(inout p: Cursor, c: u8) -> bool {
+    if first(in p, 0) != c {
+        return false;
+    }
+    p.pos = wrapping_add(p.pos, 1);
+    true
+}
+
+fn keyword(inout p: Cursor, in name: Str) -> bool {
+    if p.pos >= count(in p.tokens) {
+        return false;
+    }
+    let token = get(in p.tokens, p.pos);
+    if !same_str(in token.as_slice(), in name) {
+        return false;
+    }
+    p.pos = wrapping_add(p.pos, 1);
+    true
+}
+
+fn mode(inout p: Cursor) -> u8 {
+    let c = first(in p, 1);
+    if !word(c) && c != OPEN_PAREN {
+        return NO_MODE;
+    }
+    if keyword(inout p, in COPY_WORD) {
+        return MODE_COPY;
+    }
+    if keyword(inout p, in AFFINE_WORD) {
+        return MODE_AFFINE;
+    }
+    if keyword(inout p, in LINEAR_WORD) {
+        return MODE_LINEAR;
+    }
+    NO_MODE
+}
+
+fn comma(inout p: Cursor, inout q: Query) -> bool {
+    if eat(inout p, COMMA) {
+        return true;
+    }
+    fail_query(inout q, in "expected ',' in query");
+    false
+}
+
+fn parse_type(inout p: Cursor, inout q: Query, depth: u64) -> u64 {
+    if depth > MAX_DEPTH {
+        fail_query(inout q, in "query type nesting limit");
+        return 0;
+    }
+    let mut id = q.next.len();
+    let mut close = CLOSE_BRACKET;
+    if eat(inout p, OPEN_PAREN) {
+        id = begin(inout q, in TUPLE.as_bytes());
+        if eat(inout p, CLOSE_PAREN) {
+            return id;
+        }
+        close = CLOSE_PAREN;
+    } else {
+        if !word(first(in p, 0)) {
+            fail_query(inout q, in "expected a type in query");
+            return 0;
+        }
+        let name = get(in p.tokens, p.pos);
+        p.pos = wrapping_add(p.pos, 1);
+        if same_str(in name.as_slice(), in UNIT) {
+            return begin(inout q, in TUPLE.as_bytes());
+        }
+        if same_str(in name.as_slice(), in ANY) {
+            return begin(inout q, in name.as_slice());
+        }
+        if !alpha(byte(in name.as_slice(), 0)) {
+            put(inout q.error, in "invalid type name '");
+            q.error.extend(in name.as_slice());
+            put(inout q.error, in "' in query");
+            return 0;
+        }
+        id = begin(inout q, in name.as_slice());
+        if !eat(inout p, OPEN_BRACKET) {
+            return id;
+        }
+    }
+    loop {
+        let _ = parse_type(inout p, inout q, wrapping_add(depth, 1));
+        if q.error.len() != 0 || eat(inout p, close) || !comma(inout p, inout q) {
+            break;
+        }
+    }
+    finish(inout q, id);
+    id
+}
+
+fn selector(inout p: Cursor, inout q: Query) {
+    if first(in p, 1) != OPEN_BRACE || !eat(inout p, DOT) {
+        return;
+    }
+    let _ = eat(inout p, OPEN_BRACE);
+    let start = count(in q.paths);
+    loop {
+        let mut path = ChunkSeq::new[u8]();
+        loop {
+            if !word(first(in p, 0)) {
+                fail_query(
+                    inout q,
+                    in if path.len() == 0 {
+                        "expected a field name in projection"
+                    } else {
+                        "expected a field name after '.'"
+                    }
+                );
+                return;
+            }
+            let part = get(in p.tokens, p.pos);
+            path.extend(in part.as_slice());
+            p.pos = wrapping_add(p.pos, 1);
+            if !eat(inout p, DOT) {
+                break;
+            }
+            path.push(DOT);
+        }
+        push(inout q.paths, in path.as_slice());
+        if wrapping_sub(count(in q.paths), start) > MAX_PATHS {
+            fail_query(inout q, in "query projection limit");
+            return;
+        }
+        if eat(inout p, CLOSE_BRACE) || !comma(inout p, inout q) {
+            return;
+        }
+    }
+}
+
+pub fn render(inout o: ChunkSeq[u8], in q: Query, in filled: ChunkSeq[u64], root: u64) {
+    let id = filled.try_get(root).unwrap_or(root);
+    let name = get(in q.types, id);
+    let tuple = same_str(in name.as_slice(), in TUPLE);
+    let mut child = wrapping_add(id, 1);
+    if !tuple {
+        o.extend(in name.as_slice());
+        if child == after(in q, id) {
+            return;
+        }
+    }
+    o.push(if tuple { OPEN_PAREN } else { OPEN_BRACKET });
+    while child < after(in q, id) {
+        if child != wrapping_add(id, 1) {
+            put(inout o, in ", ");
+        }
+        render(inout o, in q, in filled, child);
+        child = after(in q, child);
+    }
+    o.push(if tuple { CLOSE_PAREN } else { CLOSE_BRACKET });
+}
+
+fn ceiling(inout p: Cursor, inout q: Query) {
+    q.closed = true;
+    if !eat(inout p, OPEN_BRACKET) {
+        fail_query(inout q, in "expected '[' in query");
+        return;
+    }
+    if eat(inout p, CLOSE_BRACKET) {
+        return;
+    }
+    let blank = ChunkSeq::new[u64]();
+    loop {
+        let id = parse_type(inout p, inout q, 0);
+        if q.error.len() != 0 {
+            return;
+        }
+        let name = get(in q.types, id);
+        if same_str(in name.as_slice(), in TUPLE) || same_str(in name.as_slice(), in ANY) {
+            fail_query(inout q, in "an effect must be named");
+            return;
+        }
+        for i in id..after(in q, id) {
+            let ty = get(in q.types, i);
+            if same_str(in ty.as_slice(), in ANY) {
+                fail_query(inout q, in "effect arguments cannot be wildcards");
+                return;
+            }
+        }
+        let mut text = ChunkSeq::new[u8]();
+        render(inout text, in q, in blank, id);
+        set_add(inout q.effects, in text.as_slice());
+        if eat(inout p, CLOSE_BRACKET) || !comma(inout p, inout q) {
+            return;
+        }
+    }
+}
+
+pub fn parse(inout q: Query, in b: Slice[u8]) {
+    if b.len() > MAX_QUERY_BYTES {
+        fail_query(inout q, in "query exceeds 4 KiB");
+        return;
+    }
+    let mut p = Cursor { tokens: lex(inout q, in b), pos: 0 };
+    if q.error.len() != 0 {
+        return;
+    }
+    if count(in p.tokens) == 0 {
+        fail_query(inout q, in "empty query");
+        return;
+    }
+    if !contains(in p.tokens, in ARROW.as_bytes()) {
+        if count(in p.tokens) == 1 && word(first(in p, 0)) {
+            q.name.extend(in p.tokens.bytes.as_slice());
+        } else {
+            fail_query(inout q, in "a signature query needs '->'; a name query is one word");
+        }
+        return;
+    }
+    if first(in p, 0) == OPEN_PAREN
+        && first(in p, 1) == CLOSE_PAREN
+        && first(in p, EMPTY_PARAMS) == HYPHEN
+    {
+        p.pos = EMPTY_PARAMS;
+    } else if first(in p, 0) != HYPHEN {
+        loop {
+            let mut pass = NO_PASS;
+            if keyword(inout p, in PASS_READ) {
+                pass = PASS_IN;
+            } else if keyword(inout p, in PASS_WRITE) {
+                pass = PASS_INOUT;
+            } else if keyword(inout p, in PASS_MOVE) {
+                pass = PASS_SINK;
+            }
+            let qualifier = mode(inout p);
+            let ty = parse_type(inout p, inout q, 0);
+            if q.error.len() != 0 {
+                return;
+            }
+            let from = count(in q.paths);
+            selector(inout p, inout q);
+            if q.error.len() != 0 {
+                return;
+            }
+            q.params.push(Parameter {
+                pass: pass,
+                mode: qualifier,
+                ty: ty,
+                from: from,
+                to: count(in q.paths)
+            });
+            if q.params.len() > MAX_ARGUMENTS {
+                fail_query(inout q, in "query parameter limit");
+                return;
+            }
+            if !eat(inout p, COMMA) {
+                break;
+            }
+        }
+    }
+    if !keyword(inout p, in ARROW) {
+        fail_query(inout q, in "expected '->' after the query parameters");
+        return;
+    }
+    q.mode = mode(inout p);
+    let result = parse_type(inout p, inout q, 0);
+    q.result = result;
+    if q.error.len() == 0 && keyword(inout p, in EFFECTS) {
+        ceiling(inout p, inout q);
+    }
+    if p.pos != count(in p.tokens) {
+        fail_query(inout q, in "unexpected trailing query text");
+    }
+}

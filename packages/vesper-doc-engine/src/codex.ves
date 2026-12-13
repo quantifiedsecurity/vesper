@@ -1,77 +1,20 @@
-// The page `vesper doc FILE` prints (#6617 slice 5): `render_codex_page` of
-// crates/vesper-doc/src/visual.rs for a report whose proof audits, bundle and
-// search link are absent. The pieces are the compact JSON of each part of the
-// report; the sections come from the renderers of @vesper/doc.
-use @vesper/ast::{Ast};
-use @vesper/doc::{
-    capabilities, codex_badges, footprints, heatmaps, linked_page, mode_crossings, package_impls
-};
+// Encode the checked document, comments and resolved destinations for @vesper/doc.
+use @vesper/doc::codex::{Page, MAX_OUTPUT_BYTES, render_codex_page};
+use self::links::{Links};
+use self::context::{Job};
 use self::docs::{DocScan, text_start};
-use self::emit::{push_bytes, push_word};
+use self::emit::{push_bytes, push_word, put, put_number};
+use @vesper/proof-audit::strs::{count, get};
 use self::preflight::{extend_range};
-use self::types::{put_layout_section};
+use @vesper/doc::visual::layout_section;
 
-// `Limits::default().max_output_bytes`.
-const MAX_OUTPUT_BYTES: u64 = 2097152;
-// The status byte that leads an OK result of a renderer.
-const RESULT_OK: u8 = 0;
-
-// The base page's closing tag, and the note the page swaps for its own.
-const PAGE_END: Str = "</html>\n";
-const BASE_NOTE: Str = "No audited artifact-bound proof evidence supplied: unverified. Layouts describe the native eight-byte-aligned ABI, not wire formats.";
-const PAGE_NOTE: Str = "No proof-audit report supplied: every item is unverified. Native layouts describe the eight-byte-aligned ABI; wire layouts come only from compiled Bridge declarations.";
-const TYPESTATES: Str = "</section><section id=\"codex-typestates\"><h2>Linear obligation state machine</h2><p>No concrete linear typestates.</p></section></html>\n";
-const CAPS_OPEN: Str = "{\"caps\":";
-const CAPS_CLOSE: Str = ",\"package\":null}";
-const NO_IMPLS: Str = "[]";
-
-pub struct Page {
-    declined: bool,
-    bytes: ChunkSeq[u8]
-}
-
-fn declined_page() -> Page {
-    Page { declined: true, bytes: ChunkSeq::new[u8]() }
-}
-
-// The offset of `needle` in `hay`, or `hay.len()`.
-fn find(in hay: Slice[u8], in needle: Slice[u8]) -> u64 {
-    if needle.len() > hay.len() {
-        return hay.len();
-    }
-    let last = wrapping_sub(hay.len(), needle.len());
-    for at in 0..wrapping_add(last, 1) {
-        let mut same = true;
-        for i in 0..needle.len() {
-            if hay.try_get(wrapping_add(at, i)).unwrap_or(0) != needle.try_get(i).unwrap_or(1) {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            return at;
-        }
-    }
-    hay.len()
-}
-
-// Appends the OK output of a renderer result, `false` for any other status.
-fn append_result(inout o: ChunkSeq[u8], in result: ChunkSeq[u8]) -> bool {
-    if result.try_get(0).unwrap_or(1) != RESULT_OK {
-        return false;
-    }
-    extend_range(inout o, in result.as_slice(), 1, result.len());
-    true
-}
-
-// The request of `linked_page`: the budget, the report's compact JSON, the
-// encoded targets, the retained comments and no references.
 fn linked_request(
     in compact: Slice[u8],
     target_count: u64,
     in targets: Slice[u8],
     in source: Slice[u8],
-    in scan: DocScan
+    in scan: DocScan,
+    in links: Links
 ) -> ChunkSeq[u8] {
     let mut r: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_word(inout r, MAX_OUTPUT_BYTES);
@@ -89,72 +32,64 @@ fn linked_request(
         push_word(inout r, start);
         push_word(inout r, to);
     }
-    push_word(inout r, 0);
+    push_word(inout r, links.refs);
+    r.extend(in links.encoded.as_slice());
     r
 }
 
 pub fn codex_page(
-    in a: Ast,
-    in adts: ChunkSeq[u32],
+    in visuals: Slice[u8],
+    has_states: bool,
     in source: Slice[u8],
     in scan: DocScan,
     in compact: Slice[u8],
     target_count: u64,
     in targets: Slice[u8],
+    in links: Links,
+    in job: Job,
     in badges: Slice[u8],
     in heatmap: Slice[u8],
     in may_use: Slice[u8],
     in modes: Slice[u8],
-    in caps: Slice[u8]
+    in caps: Slice[u8],
+    in methods: Slice[u8]
 ) -> Page {
-    let request = linked_request(in compact, target_count, in targets, in source, in scan);
-    let linked = linked_page(in request.as_slice());
-    let mut base: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !append_result(inout base, in linked) {
-        return declined_page();
+    let request = linked_request(
+        in compact,
+        target_count,
+        in targets,
+        in source,
+        in scan,
+        in links
+    );
+    let mut layouts = ChunkSeq::new[u8]();
+    if !layout_section(inout layouts, in visuals).unwrap_or(false) {
+        return Page { declined: true, bytes: ChunkSeq::new[u8]() };
     }
-    let end = PAGE_END.as_bytes();
-    let note = BASE_NOTE.as_bytes();
-    if base.len() < end.len() {
-        return declined_page();
+    let mut audits = ChunkSeq::new[u8]();
+    if count(in job.proofs.links) != 0 {
+        put_number(inout audits, count(in job.proofs.links));
     }
-    let body_len = wrapping_sub(base.len(), end.len());
-    let at = find(in base.as_slice(), in note);
-    if at >= body_len {
-        return declined_page();
+    let mut search = ChunkSeq::new[u8]();
+    if job.proofs.files.enabled {
+        let page = get(in job.symbols.pages, job.file);
+        search = self::links::to_root(in page.as_slice());
+        put(inout search, in self::bundle::SEARCH);
     }
-    let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    extend_range(inout o, in base.as_slice(), 0, at);
-    o.extend(in PAGE_NOTE.as_bytes());
-    extend_range(inout o, in base.as_slice(), wrapping_add(at, note.len()), body_len);
-    if !append_result(inout o, in codex_badges(in badges)) {
-        return declined_page();
-    }
-    if !append_result(inout o, in heatmaps(in heatmap)) {
-        return declined_page();
-    }
-    if !append_result(inout o, in footprints(in may_use)) {
-        return declined_page();
-    }
-    if !append_result(inout o, in mode_crossings(in modes)) {
-        return declined_page();
-    }
-    let mut caps_request: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    caps_request.extend(in CAPS_OPEN.as_bytes());
-    caps_request.extend(in caps);
-    caps_request.extend(in CAPS_CLOSE.as_bytes());
-    if !append_result(inout o, in capabilities(in caps_request.as_slice())) {
-        return declined_page();
-    }
-    if !append_result(inout o, in package_impls(in NO_IMPLS.as_bytes())) {
-        return declined_page();
-    }
-    if !put_layout_section(inout o, in a, in adts) {
-        return declined_page();
-    }
-    o.extend(in TYPESTATES.as_bytes());
-    if o.len() > MAX_OUTPUT_BYTES {
-        return declined_page();
-    }
-    Page { declined: false, bytes: o }
+    render_codex_page(
+        in request.as_slice(),
+        in badges,
+        in heatmap,
+        in may_use,
+        in modes,
+        in caps,
+        in methods,
+        in layouts.as_slice(),
+        in visuals,
+        has_states,
+        in audits.as_slice(),
+        in search.as_slice(),
+        in job.funs.as_slice(),
+        in job.specs.as_slice()
+    )
 }

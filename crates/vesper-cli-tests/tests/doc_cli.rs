@@ -40,8 +40,6 @@ fn report(output: &Output) -> Value {
 }
 const SOURCE: &str = include_str!("../../../crates/vesper-doc/examples/api.ves");
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn cli_json_html_and_local_output_are_bounded_escaped_and_deterministic() {
     let fixture = Fixture::new();
     let source = fixture.write("api.ves", SOURCE);
@@ -125,8 +123,6 @@ fn invalid_source_arguments_utf8_and_source_budgets_create_no_output() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn wcsd_stack_measures_standalone_and_nested_realtime_calls_across_targets() {
     let fixture = Fixture::new();
     let source = fixture.write(
@@ -227,8 +223,6 @@ fn wcsd_stack_measures_standalone_and_nested_realtime_calls_across_targets() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn wcsd_stack_rejects_target_without_flag_and_unsupported_targets() {
     let fixture = Fixture::new();
     let source = fixture.write(
@@ -271,8 +265,6 @@ fn wcsd_stack_rejects_target_without_flag_and_unsupported_targets() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper doc` is not available in the Rust-free vesper yet")]
 fn wcsd_stack_works_for_packages_and_bundles() {
     let fixture = Fixture::new();
     let pkg = fixture.0.join("rtpkg");

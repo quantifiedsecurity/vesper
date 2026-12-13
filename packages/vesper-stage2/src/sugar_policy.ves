@@ -19,6 +19,7 @@ use @vesper/check-names-packages::{
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::collect::{lower_effects};
+use self::facts::{children};
 
 const EXPR_NAME: u8 = 2;
 const EXPR_CALL: u8 = 6;
@@ -1100,6 +1101,40 @@ fn caller_block_closure(
     true
 }
 
+// The expressions of the bodies that entry reachability pruned. The IR
+// builder clears `has_body` on a function the entry never reaches but
+// keeps its expressions, and the checker skips such a body, so it
+// certifies none of its calls. Nothing lowers or emits that body, so the
+// audit below has nothing to verify there. A walk that misses a child
+// leaves it audited, which can only refuse more.
+fn pruned_expressions(in a: IrAst) -> ChunkSeq[bool] {
+    let mut pruned = ChunkSeq::new[bool]();
+    pruned.resize(a.exs.len(), false);
+    let mut work = ChunkSeq::new[u64]();
+    for fi in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.try_get(fi) {
+            if !f.has_body && f.body < a.exs.len() {
+                work.push(f.body);
+            }
+        }
+    }
+    let mut kids = ChunkSeq::new[u64]();
+    loop {
+        let id = match work.pop() {
+            Option::Some(id) => id,
+            Option::None => break,
+        };
+        if id >= a.exs.len() || pruned.try_get(id).unwrap_or(true) {
+            continue;
+        }
+        let _ = pruned.try_set(id, true);
+        kids.clear();
+        children(in a, a.ex(id), inout kids);
+        work.extend(in kids.as_slice());
+    }
+    pruned
+}
+
 // Check after the checker has installed typed spans in the world. The
 // canonical sequence resolver determines passes for the actual receiver
 // type, not just a method-name spelling that may name a different function.
@@ -1113,7 +1148,11 @@ pub fn primitive_failure(
     if src.policies.regions.len() == 0 {
         return POLICY_OK;
     }
+    let pruned = pruned_expressions(in a);
     for eid in 0..a.exs.len() {
+        if pruned.try_get(eid).unwrap_or(false) {
+            continue;
+        }
         let call = a.ex(eid);
         if call.kind != IR_CALL
             && call.kind != IR_INDEX

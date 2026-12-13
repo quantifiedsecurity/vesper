@@ -1,5 +1,8 @@
 "use strict";
-// Port of vesper_doc::hoogle::{parse_text_query, search}. Keep in step with hoogle.rs.
+// Offline counterpart of @vesper/doc-engine's query and matcher.
+const MAX_QUERY_BYTES = 4096, MAX_WORD = 128, MAX_TOKENS = 512, MAX_DEPTH = 16;
+const MAX_PARAMS = 64, MAX_PATHS = 64;
+const EXACT_SCORE = 10, PROVED_SCORE = 5, AUDITED_SCORE = 2;
 const MODES = { copy: "Copy", affine: "Affine", linear: "Linear" };
 const RANK = { Copy: 0, Affine: 1, Linear: 2 };
 const PASSES = { in: "In", inout: "Inout", sink: "Sink" };
@@ -14,16 +17,16 @@ function tokens(text) {
     else if (/[A-Za-z0-9_]/.test(c)) {
       let j = i;
       while (j < text.length && /[A-Za-z0-9_]/.test(text[j])) j++;
-      if (j - i > 128) throw new Error("query identifier exceeds 128 bytes");
+      if (j - i > MAX_WORD) throw new Error("query identifier exceeds 128 bytes");
       out.push({ word: text.slice(i, j) });
       i = j;
     } else throw new Error("unexpected character '" + c + "' in query");
-    if (out.length > 512) throw new Error("query token limit exceeded");
+    if (out.length > MAX_TOKENS) throw new Error("query token limit exceeded");
   }
   return out;
 }
 function parseQuery(text) {
-  if (new TextEncoder().encode(text).length > 4096) throw new Error("query exceeds 4 KiB");
+  if (new TextEncoder().encode(text).length > MAX_QUERY_BYTES) throw new Error("query exceeds 4 KiB");
   const toks = tokens(text);
   if (toks.length === 0) throw new Error("empty query");
   if (!toks.some((t) => t.arrow)) {
@@ -45,7 +48,7 @@ function parseQuery(text) {
     return null;
   };
   const ty = (depth) => {
-    if (depth > 16) throw new Error("query type nesting limit");
+    if (depth > MAX_DEPTH) throw new Error("query type nesting limit");
     if (eatSym("(")) {
       const items = [];
       if (!eatSym(")")) {
@@ -78,7 +81,7 @@ function parseQuery(text) {
         path.push(w);
       }
       paths.push(path);
-      if (paths.length > 64) throw new Error("query projection limit");
+      if (paths.length > MAX_PATHS) throw new Error("query projection limit");
       if (eatSym("}")) break;
       expectSym(",");
     }
@@ -97,7 +100,7 @@ function parseQuery(text) {
   else if (!(peek() && peek().arrow)) {
     for (;;) {
       params.push(param());
-      if (params.length > 64) throw new Error("query parameter limit");
+      if (params.length > MAX_PARAMS) throw new Error("query parameter limit");
       if (!eatSym(",")) break;
     }
   }
@@ -201,6 +204,42 @@ function within(inner, outer) {
   return inner.length > 0 && inner.every((p) => outer.some((q) => startsWith(p, q)));
 }
 function sameSelector(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+// The evidence is the checked file's canonical conformance heads. Models
+// only apply at explicit call sites. Unsolved bounds never produce a hit.
+const BUILTIN_TRAITS = new Set(["Eq", "Ord", "Hash"]);
+const BUILTIN_TYPES = new Set(["u8", "u32", "u64", "i64", "bool", "()"]);
+const MAX_OBLIGATIONS = 256;
+function satisfies(entry, bindings) {
+  if (!entry.bounds) return true;
+  let steps = MAX_OBLIGATIONS;
+  function resolve(t, env) {
+    if (t.var) return env.get(t.var.name) || "any";
+    if (t.named) return {named: {name: t.named.name, args: t.named.args.map(x => resolve(x, env))}};
+    return {tuple: {items: t.tuple.items.map(x => resolve(x, env))}};
+  }
+  function check(bounds, env, depth) {
+    return bounds.every(b => {
+      if (depth > MAX_DEPTH || --steps < 0) return false;
+      const ty = env.get(b.param);
+      const args = b.args.map(x => resolve(x, env));
+      if (!ty || patternText(ty) === null || args.some(x => patternText(x) === null)) return false;
+      if (b.package === null && !args.length && BUILTIN_TRAITS.has(b.trait) && BUILTIN_TYPES.has(patternText(ty))) return true;
+      let found = false;
+      for (const c of entry.instances) {
+        if (c.trait !== b.trait || c.package !== b.package || c.args.length !== args.length) continue;
+        const vars = [];
+        if (typeMatch(ty, c.self, vars) === null ||
+            args.some((x, i) => typeMatch(x, c.args[i], vars) === null)) continue;
+        if (check(c.bounds, new Map(vars), depth + 1)) {
+          if (found) return false;
+          found = true;
+        }
+      }
+      return found;
+    });
+  }
+  return check(entry.bounds, new Map(bindings), 0);
+}
 function search(query, index) {
   const hits = [];
   for (const e of index.entries) {
@@ -235,12 +274,17 @@ function search(query, index) {
         if (!e.effects.every((x) => q.ceiling.includes(x))) continue;
         exact = exact && sameSelector(e.effects, q.ceiling);
       } else exact = false;
-      exact = exact && e.generics.length === 0;
+      if (!satisfies(e, binds)) continue;
+      exact = exact && e.generics.length === 0 && !e.row;
     }
-    const score = (exact ? 10 : 0) + (e.badge === "proved" ? 5 : e.badge === "audited" ? 2 : 0);
+    const score = (exact ? EXACT_SCORE : 0) + (e.badge === "proved" ? PROVED_SCORE : e.badge === "audited" ? AUDITED_SCORE : 0);
     const instantiation = [];
     for (const g of e.generics) {
       const b = binds.find((x) => x[0] === g.name);
+      if (g.name === e.row && query.signature && query.signature.ceiling !== null) {
+        const residual = query.signature.ceiling.filter((x) => !e.effects.includes(x));
+        instantiation.push([g.name, "[" + residual.join(", ") + "]"]);
+      }
       if (b !== undefined) instantiation.push([b[0], patternDisplay(b[1])]);
     }
     hits.push({ name: e.name, path: e.path, kind: e.kind, href: e.href, signature: e.signature,
@@ -265,9 +309,9 @@ if (typeof document !== "undefined") {
     for (const h of hits) {
       const li = document.createElement("li");
       const a = document.createElement("a");
-      a.href = h.href !== null ? h.href : CODEX_HREF + "#item-" + encodeURIComponent(h.name);
+      a.href = h.href !== null ? h.href : CODEX_HREF + (h.kind === "function" ? "#item-" + encodeURIComponent(h.name) : "#codex-impls");
       const code = document.createElement("code");
-      code.textContent = h.signature;
+      code.textContent = h.path === h.name ? h.signature : h.path + " · " + h.signature;
       a.append(code);
       li.append(a);
       if (h.badge !== "unverified") {

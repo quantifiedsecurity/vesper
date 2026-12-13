@@ -1,0 +1,477 @@
+// Inventory declarations before resolving any comment. A local declaration
+// wins. Else a package reference needs a unique owner, or an explicit module
+// prefix such as [billing::Ledger]. Only inventoried pages supply URLs.
+use @vesper/proof-audit::strs::{Strs, byte, count, end, get, push, start, strs_new};
+use @vesper-std/bytes::ascii::{
+    AT_SIGN, BACKSLASH, BACKTICK, CLOSE_BRACKET, CLOSE_PAREN, COLON, DIGIT_NINE, DIGIT_ZERO, DOT,
+    EXCLAMATION, HASH, NEWLINE, LOWER_A, LOWER_Z, OPEN_BRACKET, OPEN_PAREN, SLASH, SPACE, TILDE,
+    UNDERSCORE, UPPER_A, UPPER_Z
+};
+use self::docs::{DocScan, text_start};
+use self::emit::{JSON_COMMA, bytes_equal, push_bytes, push_word, put, put_json_string, put_number};
+
+const MAX_LINKS: u64 = 1024;
+const MAX_TARGETS: u64 = 1024;
+const MAX_PATH: u64 = 1024;
+const MAX_WORK: u64 = 16777216;
+const MIN_FENCE: u64 = 3;
+const PATH_SEP: Str = "::";
+const UNKNOWN: Str = "unknown";
+const AMBIGUOUS: Str = "ambiguous";
+const UNSUPPORTED: Str = "unsupported";
+const SELF_PATH: Str = "Self::";
+const EXHAUSTED: Str = "intra-doc link resource budget exceeded";
+
+pub copy struct Alias {
+    file: u64,
+    owner: u64
+}
+
+pub struct Catalog {
+    aliases: ChunkSeq[Alias],
+    local: Strs,
+    target: Strs,
+    paths: Strs,
+    pages: Strs,
+    modules: Strs,
+    names: Strs,
+    kinds: Strs,
+    anchors: Strs,
+    owners: ChunkSeq[u64]
+}
+
+pub fn catalog() -> Catalog {
+    Catalog {
+        aliases: ChunkSeq::new[Alias](),
+        local: strs_new(),
+        target: strs_new(),
+        paths: strs_new(),
+        pages: strs_new(),
+        modules: strs_new(),
+        names: strs_new(),
+        kinds: strs_new(),
+        anchors: strs_new(),
+        owners: ChunkSeq::new[u64]()
+    }
+}
+
+pub fn add_page(inout c: Catalog, in file: Slice[u8], in href: Slice[u8]) {
+    let mut from = 0u64;
+    let mut to = file.len();
+    for i in 0..file.len() {
+        if byte(in file, i) == SLASH {
+            from = wrapping_add(i, 1);
+        } else if byte(in file, i) == DOT {
+            to = i;
+        }
+    }
+    push(inout c.modules, in file[from..to]);
+    let mut path = ChunkSeq::new[u8]();
+    let mut first = 0u64;
+    if file.len() >= SOURCE_PREFIX.len()
+        && bytes_equal(in file[0..SOURCE_PREFIX.len()], in SOURCE_PREFIX.as_bytes())
+    {
+        first = SOURCE_PREFIX.len();
+    }
+    for i in first..to {
+        let b = byte(in file, i);
+        if b == SLASH {
+            put(inout path, in PATH_SEP);
+        } else {
+            path.push(b);
+        }
+    }
+    push(inout c.paths, in path.as_slice());
+    push(inout c.pages, in href);
+}
+
+const SOURCE_PREFIX: Str = "src/";
+
+pub fn bind_alias(
+    inout c: Catalog,
+    file: u64,
+    in local: Slice[u8],
+    owner: u64,
+    in target: Slice[u8]
+) -> bool {
+    if c.aliases.len() >= MAX_TARGETS {
+        return false;
+    }
+    c.aliases.push(Alias { file: file, owner: owner });
+    push(inout c.local, in local);
+    push(inout c.target, in target);
+    true
+}
+
+pub fn add_symbol(
+    inout c: Catalog,
+    in name: Slice[u8],
+    in kind: Str,
+    in anchor: Slice[u8]
+) -> bool {
+    if count(in c.names) >= MAX_TARGETS {
+        return false;
+    }
+    push(inout c.names, in name);
+    push(inout c.kinds, in kind.as_bytes());
+    push(inout c.anchors, in anchor);
+    c.owners.push(wrapping_sub(count(in c.pages), 1));
+    true
+}
+
+pub struct Links {
+    json: ChunkSeq[u8],
+    encoded: ChunkSeq[u8],
+    refs: u64,
+    work: u64,
+    error: ChunkSeq[u8]
+}
+
+pub fn word(in name: Slice[u8]) -> bool {
+    let mut first = true;
+    let mut i = 0u64;
+    while i < name.len() {
+        let b = byte(in name, i);
+        i = wrapping_add(i, 1);
+        if !first && b == COLON && byte(in name, i) == COLON {
+            i = wrapping_add(i, 1);
+            first = true;
+            continue;
+        }
+        if b != UNDERSCORE
+            && !(b >= LOWER_A && b <= LOWER_Z)
+            && !(b >= UPPER_A && b <= UPPER_Z)
+            && (first || b < DIGIT_ZERO || b > DIGIT_NINE)
+        {
+            return false;
+        }
+        first = false;
+    }
+    ! first
+}
+
+fn qualified(in name: Slice[u8], in module: Slice[u8], in symbol: Slice[u8]) -> bool {
+    let offset = wrapping_add(module.len(), PATH_SEP.len());
+    name.len() == wrapping_add(offset, symbol.len())
+        && bytes_equal(in name[0..module.len()], in module)
+        && bytes_equal(in name[module.len()..offset], in PATH_SEP.as_bytes())
+        && bytes_equal(in name[offset..name.len()], in symbol)
+}
+
+fn bad_link(inout links: Links, in code: Str, from: u64, to: u64) {
+    put(inout links.error, in "intra-doc link ");
+    put(inout links.error, in code);
+    put(inout links.error, in " at bytes ");
+    put_number(inout links.error, from);
+    put(inout links.error, in "..");
+    put_number(inout links.error, to);
+    put(inout links.error, in ": ");
+    put(inout links.error, in code);
+    put(inout links.error, in " local intra-doc reference");
+}
+
+fn resolve(
+    inout links: Links,
+    in c: Catalog,
+    file: u64,
+    in name: Slice[u8],
+    from: u64,
+    to: u64
+) -> u64 {
+    let n = count(in c.names);
+    // Resolve the first path component using the compiler's own local
+    // bindings. Imported aliases also qualify associated methods.
+    let mut owner_hint = count(in c.pages);
+    let mut resolved = ChunkSeq::new[u8]();
+    let mut split = 0u64;
+    while split < name.len() && byte(in name, split) != COLON {
+        split = wrapping_add(split, 1);
+    }
+    for j in 0..c.aliases.len() {
+        let alias = c.aliases.try_get(j).unwrap_or(Alias { file: file, owner: owner_hint });
+        if alias.file != file
+            || !bytes_equal(
+                in name[0..split],
+                in c.local.bytes[start(in c.local, j)..end(in c.local, j)]
+            )
+        {
+            continue;
+        }
+        owner_hint = alias.owner;
+        let target = c.target.bytes[start(in c.target, j)..end(in c.target, j)];
+        if target.len() == 0 {
+            if split < name.len() {
+                resolved.extend(in name[wrapping_add(split, PATH_SEP.len())..name.len()]);
+            }
+        } else {
+            resolved.extend(in target);
+            resolved.extend(in name[split..name.len()]);
+        }
+        if owner_hint >= count(in c.pages) {
+            bad_link(inout links, in UNSUPPORTED, from, to);
+            return n;
+        }
+        break;
+    }
+    let mut best = n;
+    let mut rank = 0u64;
+    let mut ambiguous = false;
+    for i in 0..n {
+        let owner = c.owners.try_get(i).unwrap_or(0);
+        let symbol = c.names.bytes[start(in c.names, i)..end(in c.names, i)];
+        links.work = wrapping_add(links.work, wrapping_add(name.len(), symbol.len()));
+        if links.work > MAX_WORK {
+            put(inout links.error, in EXHAUSTED);
+            return n;
+        }
+        let mut score = 0u64;
+        if owner_hint < count(in c.pages) {
+            if owner == owner_hint && bytes_equal(in resolved.as_slice(), in symbol) {
+                score = LOCAL;
+            }
+        } else if bytes_equal(in name, in symbol) {
+            score = if owner == file { LOCAL } else { UNIQUE };
+        } else if qualified(
+            in name,
+            in c.modules.bytes[start(in c.modules, owner)..end(in c.modules, owner)],
+            in symbol
+        )
+            || qualified(
+                in name,
+                in c.paths.bytes[start(in c.paths, owner)..end(in c.paths, owner)],
+                in symbol
+            )
+        {
+            score = QUALIFIED;
+        }
+        if score > rank {
+            best = i;
+            rank = score;
+            ambiguous = false;
+        } else if score == rank && score != 0 {
+            ambiguous = true;
+        }
+    }
+    if ambiguous || best == n {
+        bad_link(inout links, in if ambiguous { AMBIGUOUS } else { UNKNOWN }, from, to);
+        return n;
+    }
+    best
+}
+
+const UNIQUE: u64 = 1;
+const QUALIFIED: u64 = 2;
+const LOCAL: u64 = 3;
+
+pub fn to_root(in page: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    for i in 0..page.len() {
+        if byte(in page, i) == SLASH {
+            put(inout path, in "../");
+        }
+    }
+    path
+}
+
+fn reference(inout links: Links, in c: Catalog, file: u64, in src: Slice[u8], from: u64, to: u64) {
+    let display = src[wrapping_add(from, 1)..wrapping_sub(to, 1)];
+    let last = wrapping_sub(display.len(), 1);
+    let quoted = last > 0 && byte(in display, 0) == BACKTICK && byte(in display, last) == BACKTICK;
+    let trim = if quoted { 1u64 } else { 0u64 };
+    let name = display[trim..wrapping_sub(display.len(), trim)];
+    if byte(in name, 0) == AT_SIGN
+        || (name.len() >= SELF_PATH.len()
+            && bytes_equal(in name[0..SELF_PATH.len()], in SELF_PATH.as_bytes()))
+    {
+        bad_link(inout links, in UNSUPPORTED, from, to);
+        return;
+    }
+    if name.len() == 0 {
+        return;
+    }
+    for i in 1..name.len() {
+        if byte(in name, i) == OPEN_BRACKET && word(in name[0..i]) {
+            bad_link(inout links, in UNSUPPORTED, from, to);
+            return;
+        }
+    }
+    if !word(in name) {
+        return;
+    }
+    if links.refs >= MAX_LINKS || name.len() > MAX_PATH {
+        put(inout links.error, in EXHAUSTED);
+        return;
+    }
+    let id = resolve(inout links, in c, file, in name, from, to);
+    if links.error.len() != 0 {
+        return;
+    }
+    let owner = c.owners.try_get(id).unwrap_or(0);
+    let mut href = ChunkSeq::new[u8]();
+    if owner != file {
+        let page = c.pages.bytes[start(in c.pages, file)..end(in c.pages, file)];
+        href = to_root(in page);
+        href.extend(in c.pages.bytes[start(in c.pages, owner)..end(in c.pages, owner)]);
+    }
+    href.push(HASH);
+    href.extend(in c.anchors.bytes[start(in c.anchors, id)..end(in c.anchors, id)]);
+    push_word(inout links.encoded, from);
+    push_word(inout links.encoded, to);
+    push_bytes(inout links.encoded, in href.as_slice());
+    if links.refs != 0 {
+        links.json.push(JSON_COMMA);
+    }
+    links.refs = wrapping_add(links.refs, 1);
+    put(inout links.json, in "{\"span\":{\"start\":");
+    put_number(inout links.json, from);
+    put(inout links.json, in ",\"end\":");
+    put_number(inout links.json, to);
+    put(inout links.json, in "},\"display\":");
+    put_json_string(inout links.json, in display);
+    put(inout links.json, in ",\"target\":{\"path\":");
+    put_json_string(inout links.json, in c.names.bytes[start(in c.names, id)..end(in c.names, id)]);
+    put(inout links.json, in ",\"kind\":");
+    put_json_string(inout links.json, in c.kinds.bytes[start(in c.kinds, id)..end(in c.kinds, id)]);
+    put(inout links.json, in "},\"anchor\":");
+    put_json_string(
+        inout links.json,
+        in c.anchors.bytes[start(in c.anchors, id)..end(in c.anchors, id)]
+    );
+    if owner != file {
+        put(inout links.json, in ",\"href\":");
+        put_json_string(inout links.json, in href.as_slice());
+    }
+    put(inout links.json, in "}");
+}
+
+fn run_end(in src: Slice[u8], from: u64, to: u64, b: u8) -> u64 {
+    let mut at = from;
+    while at < to && byte(in src, at) == b {
+        at = wrapping_add(at, 1);
+    }
+    at
+}
+
+fn balanced(in src: Slice[u8], from: u64, to: u64, open: u8, close: u8) -> u64 {
+    let mut depth = 0u64;
+    let mut at = from;
+    while at < to {
+        let b = byte(in src, at);
+        at = wrapping_add(at, 1);
+        if b == BACKSLASH && at < to {
+            at = wrapping_add(at, 1);
+        } else if b == open {
+            depth = wrapping_add(depth, 1);
+        } else if b == close {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return at;
+            }
+        }
+    }
+    to
+}
+
+// Fences and inline spans cannot cross a change of doc kind, a blank
+// line, ordinary comments or a declaration between documentation blocks.
+fn adjacent(in src: Slice[u8], in scan: DocScan, i: u64, from: u64) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let prev = wrapping_sub(i, 1);
+    if scan.kind.try_get(prev).unwrap_or(0) != scan.kind.try_get(i).unwrap_or(0) {
+        return false;
+    }
+    let to = widen_u64(scan.to.try_get(prev).unwrap_or(0));
+    let mut lines = 0u64;
+    for j in to..from {
+        let b = byte(in src, j);
+        if b == NEWLINE {
+            lines = wrapping_add(lines, 1);
+        } else if b > SPACE {
+            return false;
+        }
+    }
+    lines <= 1
+}
+
+pub fn resolve_docs(in c: Catalog, file: u64, in src: Slice[u8], in scan: DocScan) -> Links {
+    let mut links = Links {
+        json: ChunkSeq::new[u8](),
+        encoded: ChunkSeq::new[u8](),
+        refs: 0,
+        work: 0,
+        error: ChunkSeq::new[u8]()
+    };
+    let mut fence = 0u8;
+    let mut width = 0u64;
+    let mut ticks = 0u64;
+    for i in 0..scan.kind.len() {
+        let from = widen_u64(scan.from.try_get(i).unwrap_or(0));
+        let to = widen_u64(scan.to.try_get(i).unwrap_or(0));
+        if !adjacent(in src, in scan, i, from) {
+            fence = 0;
+            ticks = 0;
+        }
+        let mut at = run_end(in src, text_start(in src, from, to), to, SPACE);
+        let first = byte(in src, at);
+        if first == BACKTICK || first == TILDE {
+            let n = wrapping_sub(run_end(in src, at, to, first), at);
+            if n >= MIN_FENCE {
+                if fence == 0 {
+                    fence = first;
+                    width = n;
+                } else if first == fence && n >= width {
+                    fence = 0;
+                }
+                continue;
+            }
+        }
+        if fence != 0 {
+            continue;
+        }
+        while at < to {
+            let b = byte(in src, at);
+            if b == BACKSLASH {
+                at = wrapping_add(at, 1);
+            } else if b == BACKTICK {
+                let next = run_end(in src, at, to, b);
+                let n = wrapping_sub(next, at);
+                if ticks == 0 {
+                    ticks = n;
+                } else if ticks == n {
+                    ticks = 0;
+                }
+                at = next;
+                continue;
+            } else if b == OPEN_BRACKET && ticks == 0 {
+                let finish = balanced(in src, at, to, b, CLOSE_BRACKET);
+                let rest = run_end(in src, finish, to, SPACE);
+                let next = byte(in src, rest);
+                if rest < to && next == OPEN_PAREN {
+                    at = balanced(in src, rest, to, next, CLOSE_PAREN);
+                    continue;
+                }
+                if rest < to && next == OPEN_BRACKET && finish == rest {
+                    at = balanced(in src, rest, to, next, CLOSE_BRACKET);
+                    continue;
+                }
+                if next == COLON {
+                    break;
+                }
+                if byte(in src, wrapping_sub(finish, 1)) == CLOSE_BRACKET
+                    && byte(in src, wrapping_sub(at, 1)) != EXCLAMATION
+                {
+                    reference(inout links, in c, file, in src, at, finish);
+                    if links.error.len() != 0 {
+                        return links;
+                    }
+                }
+                at = finish;
+                continue;
+            }
+            at = wrapping_add(at, 1);
+        }
+    }
+    links
+}

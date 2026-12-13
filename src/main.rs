@@ -206,8 +206,9 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
         }
         return doctest_commands::run(args);
     }
-    if command == "doc" {
-        return doc_commands::run(args.collect());
+    if command == "doc" || command == "proof-audit" && doc_commands::publishes_evidence(&raw_args) {
+        let status = doc_commands::run(&raw_args)?;
+        process::exit(tool_commands::exit_code(status));
     }
     if command == "proof-audit" {
         return proof_commands::run(args.collect());

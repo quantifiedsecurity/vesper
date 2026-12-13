@@ -48,11 +48,12 @@
 use @vesper/cranelift::{
     FuncId, SigId, append_block_params_for_function_params, apply_edits, builder_from_address,
     builder_into_address, arch_aarch64, arch_x86_64, block_param, builder_finalize, builder_free,
-    builder_new, create_block, declare_var, def_var, define_with_cold_helpers, function_words,
-    invalid, isa_triple_arch, module_error_text, module_finish, module_free, module_keep_clif,
-    module_new, module_new_error, new_error_text, object_bytes, object_publish, outline_cold,
-    seal_all_blocks, set_srcloc, switch_to_block, ty_i64, value_type, words_shapes, words_simd,
-    create_stack_slot, ins_stack_addr, module_pointer_type, ins_load
+    builder_new, compile, create_block, declare_var, def_var, define_with_cold_helpers,
+    function_words, invalid, isa_triple_arch, module_error_text, module_finish, module_free,
+    module_keep_clif, module_last_call_sites, module_last_code, module_last_frame_size,
+    module_last_relocs, module_new, module_new_error, new_error_text, object_bytes, object_publish,
+    outline_cold, seal_all_blocks, set_srcloc, switch_to_block, ty_i64, value_type, words_shapes,
+    words_simd, create_stack_slot, ins_stack_addr, module_pointer_type, ins_load
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
 use @vesper/codegen-seq-emit::{runtime_args};
@@ -77,7 +78,8 @@ use @vesper/library-ir::{
 };
 use self::declare::{
     Declared, Exports, NEWLINE, PARAM_VALUE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS,
-    copy_declared, declare_executable, declare_library, declared_new, exports_new, param_load_ty
+    copy_declared, declare_capability, declare_executable, declare_library, declared_new,
+    exports_new, param_load_ty
 };
 use @vesper/check-data::util::{
     heap_profile_text, le_word_at, stage2_heap_mark, stage2_heap_reset, u64_at
@@ -280,6 +282,7 @@ fn define_one(
     in calls: CallWords,
     in runtime: Slice[u64],
     defer_definitions: bool,
+    observe: bool,
     inout batch: ChunkSeq[Builder],
     inout batch_at: ChunkSeq[u64],
     inout batch_big: u64,
@@ -495,6 +498,28 @@ fn define_one(
     // `define_instances_observed_with_trace` seals what the walk left
     // open before it finalizes.
     seal_all_blocks(inout b);
+    if observe {
+        // Verification needs the bytes and relocations of this exact
+        // builder before another definition replaces the module's view.
+        let loops: Atomic[u64] = Atomic::new(0);
+        if !builder_finalize(inout b)
+            || optimize_function(inout b, isa_triple_arch(in m), in loops) != OPTIMIZED
+        {
+            builder_free(sink b);
+            err.extend(in PASS_FAILED.as_bytes());
+            return err;
+        }
+        match compile(inout m, sink b) {
+            Option::Some(size) => {
+                let code = module_last_code(in m);
+                if size == 0 || size != code.len() {
+                    err.extend(in DEFINE_FAILED.as_bytes());
+                }
+            },
+            Option::None => err.extend(in DEFINE_FAILED.as_bytes()),
+        }
+        return err;
+    }
     // `native.rs` defers an optimized definition until every function is
     // lowered (`deferred_defs`): what a lowering defines into the module,
     // such as the sequence runtime at a body's first growth (#2653), comes
@@ -2501,6 +2526,125 @@ fn plans_probe(
     heap_profile_text()
 }
 
+// Observed standalone entry compilation. Each row owns a slice of the
+// emitted module's name, code and relocation buffers. Preserve the actual
+// Cranelift function IDs so users can resolve the graph after layout.
+pub copy struct EmittedBody {
+    function: u64,
+    name_start: u64,
+    name_end: u64,
+    start: u64,
+    end: u64,
+    frame: u64,
+    first: u64,
+    last: u64,
+    call_words: u64
+}
+
+pub struct EmittedEntry {
+    bodies: ChunkSeq[EmittedBody],
+    names: ChunkSeq[u8],
+    code: ChunkSeq[u8],
+    relocations: ChunkSeq[u64]
+}
+
+// Use the executable's instance discovery, ABI, body plans and emission
+// with the object optimization passes. No code is linked or invoked.
+pub fn compile_entry(
+    inout m: Module,
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    inout failure: ChunkSeq[u8]
+) -> Option[EmittedEntry] eff [Ffi[Cranelift]] {
+    let mut exports = exports_new();
+    exports.push(in entry, in entry);
+    let mut d = declared_new();
+    d.select_entry = true;
+    let error = declare_capability(inout m, in calls, in exports, inout d);
+    if error.len() != 0 || !d.optimize {
+        failure.extend(in error.as_slice());
+        return Option::None;
+    }
+    let (status, walk, rest) = library_walk_selected(
+        in calls,
+        d.optimize,
+        Walk::All,
+        in d.walk_graphs.as_slice()
+    );
+    if status != IrStatus::Ok || rest > calls.len() {
+        return Option::None;
+    }
+    let empty = "".as_bytes();
+    let plans = plans_of(
+        in walk.as_slice(),
+        in calls[rest..calls.len()],
+        in d,
+        true,
+        in empty,
+        in empty
+    )?;
+    let callees = call_words_of(in walk.as_slice(), in plans.nested.as_slice(), d.ids.len());
+    let runtime = runtime_words(in triple);
+    let mut batch = ChunkSeq::new[Builder]();
+    let mut positions = ChunkSeq::new[u64]();
+    let mut big = 0u64;
+    let mut log = clif_log_new(false);
+    let mut stats = build_stats();
+    let mut observed = EmittedEntry {
+        bodies: ChunkSeq::new[EmittedBody](),
+        names: ChunkSeq::new[u8](),
+        code: ChunkSeq::new[u8](),
+        relocations: ChunkSeq::new[u64]()
+    };
+    for i in 0..d.ids.len() {
+        let err = define_one(
+            inout m,
+            i,
+            0,
+            in d,
+            in plans,
+            in empty,
+            in callees,
+            in runtime.as_slice(),
+            false,
+            true,
+            inout batch,
+            inout positions,
+            inout big,
+            inout log,
+            inout stats
+        );
+        if err.len() != 0 {
+            failure.extend(in err.as_slice());
+            drained(sink batch);
+            return Option::None;
+        }
+        let code = module_last_code(in m);
+        let relocs = module_last_relocs(in m);
+        let sites = module_last_call_sites(in m);
+        let start = observed.code.len();
+        let name = observed.names.len();
+        let first = observed.relocations.len();
+        append_origin(inout observed.names, in d, i);
+        observed.code.extend(in code.as_slice());
+        observed.relocations.extend(in relocs.as_slice());
+        observed.bodies.push(EmittedBody {
+            function: at64(in d.ids, i),
+            name_start: name,
+            name_end: observed.names.len(),
+            start: start,
+            end: observed.code.len(),
+            first: first,
+            last: observed.relocations.len(),
+            call_words: sites.len(),
+            frame: module_last_frame_size(in m)
+        });
+    }
+    drained(sink batch);
+    Option::Some(observed)
+}
+
 pub fn define_into(
     inout m: Module,
     in req: Slice[u8],
@@ -2579,6 +2723,7 @@ pub fn define_into(
                 in callees,
                 in runtime.as_slice(),
                 refused == 0,
+                false,
                 inout batch,
                 inout batch_at,
                 inout batch_big,
