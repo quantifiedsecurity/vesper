@@ -1211,6 +1211,20 @@ fn same_bound(in ck: Ck, a: Ex, b: Ex) -> bool {
     a.kind == E_INT && b.kind == E_INT && a.neg == b.neg && a.mag == b.mag && a.hi == b.hi
 }
 
+// Half-open intervals need not touch. As in `seq_call_slices`, an equal
+// stable bound or two ordered integer facts prove one ends before the other.
+// Only compare magnitudes of nonnegative literals that fit a slice index.
+fn bound_le(in ck: Ck, upper: Ex, lower: Ex) -> bool {
+    same_bound(in ck, upper, lower)
+        || (upper.kind == E_INT
+            && lower.kind == E_INT
+            && !upper.neg
+            && !lower.neg
+            && upper.hi == 0
+            && lower.hi == 0
+            && upper.mag < lower.mag)
+}
+
 // Whether a view bound is a plain local name or a literal no argument of the
 // call can change (`seq_call_slices` `stable`): a name that is not the root
 // of an `inout` or `sink` argument.
@@ -1235,7 +1249,7 @@ fn stable_bound(inout ck: Ck, call: Ex, bound: Ex) -> bool {
 
 // Whether the arguments `i` and `j` of `call` are interval views of one
 // sequence local that `seq_call_slices` proves disjoint: the upper bound of
-// one is the lower bound of the other, every bound is stable, and no
+// one is at most the lower bound of the other, every bound is stable, and no
 // argument holds a call that could change a bound.
 fn disjoint_views(inout ck: Ck, call: Ex, i: u64, j: u64) -> bool {
     let first = arg_at(in ck, wrapping_add(widen_u64(call.a), i));
@@ -1260,8 +1274,8 @@ fn disjoint_views(inout ck: Ck, call: Ex, i: u64, j: u64) -> bool {
     let a_hi = ck.ex(a.b);
     let b_lo = ck.ex(b.z);
     let b_hi = ck.ex(b.b);
-    let touching = same_bound(in ck, a_hi, b_lo) || same_bound(in ck, b_hi, a_lo);
-    if !touching || same_bound(in ck, a_lo, b_lo) && same_bound(in ck, a_hi, b_hi) {
+    let separated = bound_le(in ck, a_hi, b_lo) || bound_le(in ck, b_hi, a_lo);
+    if !separated || same_bound(in ck, a_lo, b_lo) && same_bound(in ck, a_hi, b_hi) {
         return false;
     }
     if !stable_bound(inout ck, call, a_lo) || !stable_bound(inout ck, call, a_hi) {
@@ -1450,6 +1464,18 @@ fn scalar_value(inout ck: Ck, ty: u32) -> bool {
     node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name)
 }
 
+// A scalar sequence element is read out before a reserved loan activates.
+// An interval or a borrowed element may instead keep its base lent. Require
+// a plain place as the base; evaluation of the index is checked separately.
+fn scalar_index_read(in ck: Ck, e: u32, ex: Ex) -> bool {
+    if ex.y != 0 || !known_scalar(in ck, ex_type(in ck, e)) {
+        return false;
+    }
+    let base = ex_type(in ck, ex.x);
+    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    base != NONE32 && is_seq_or_slice(in ck, base) && field_chain(in ck, ex.x, inout path) != NONE32
+}
+
 fn reads_only_in(inout ck: Ck, in uses: NameUses, root: u32, e: u32, temporary: bool) -> bool {
     let ex = ck.ex(e);
     if !indexed_name_inside(in ck, in uses, root, ex.start, ex.end) {
@@ -1458,6 +1484,10 @@ fn reads_only_in(inout ck: Ck, in uses: NameUses, root: u32, e: u32, temporary: 
     if ex.kind == E_BINARY {
         return reads_only_in(inout ck, in uses, root, ex.x, temporary)
             && reads_only_in(inout ck, in uses, root, ex.z, temporary);
+    }
+    if ex.kind == E_INDEX {
+        return scalar_index_read(in ck, e, ex)
+            && reads_only_in(inout ck, in uses, root, ex.z, true);
     }
     if ex.kind == E_STRUCT {
         for k in 0..widen_u64(ex.n) {
@@ -1690,8 +1720,8 @@ fn borrows_view(in ck: Ck, e: u32) -> bool {
 // writes). Every mention is a field path read, an `in` method receiver or an
 // `in` argument, or reads a copy value; nothing assigns, lends `inout`, moves
 // or captures it, and the argument holds nothing but calls, names, fields,
-// integers, struct literals, tuples, conditionals, blocks and unary and binary
-// operators.
+// scalar element reads, integers, struct literals, tuples, conditionals,
+// blocks and unary and binary operators.
 fn span_reads_only(inout ck: Ck, root: u32, lo: u64, hi: u64) -> bool {
     let count = ck.exs.len();
     let mut ok: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1705,6 +1735,10 @@ fn span_reads_only(inout ck: Ck, root: u32, lo: u64, hi: u64) -> bool {
             continue;
         }
         if x.kind == E_FIELD {
+            mark(inout ok, x.x);
+        } else if x.kind == E_INDEX && scalar_index_read(in ck, e, x) {
+            // The index expression itself stays in this walk, including
+            // any nested loans or writes it performs.
             mark(inout ok, x.x);
         } else if x.kind == E_CALL {
             let callee = ck.ex(x.x);

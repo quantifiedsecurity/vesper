@@ -4195,6 +4195,47 @@ const OWNERSHIP_RULE_SOURCES: &[(&str, bool)] = &[
          }",
         false,
     ),
+    // A reserved receiver may read its own scalar element, including
+    // through the conversions and arithmetic used in the audio mixer.
+    (
+        "fn run(inout s: Slice[u32], in x: Slice[u32], k: u64, gain: f32)
+             eff [Fail[RuntimeError]] {
+             s.set(k, s[k]);
+             s.set(k, to_bits_f32((from_bits_f32(s[k]) + from_bits_f32(x[k])) * gain));
+         }",
+        true,
+    ),
+    // A conditional expression also reads through the receiver.
+    (
+        "fn run(inout s: ChunkSeq[u32], k: u64) eff [Fail[RuntimeError]] {
+             s.set(k, if k == 0 { s[k] } else { 0 });
+         }",
+        true,
+    ),
+    // The same read is permitted after reserving an ordinary argument.
+    (
+        "fn put(inout s: Slice[u32], value: u32) {}
+         fn run(inout s: Slice[u32]) eff [Fail[RuntimeError]] {
+             put(inout s, s[0]);
+         }",
+        true,
+    ),
+    // An element read does not excuse a nested loan in its index.
+    (
+        "fn index(inout s: Slice[u32]) -> u64 { 0 }
+         fn run(inout s: Slice[u32]) eff [Fail[RuntimeError]] {
+             s.set(0, s[index(inout s)]);
+         }",
+        false,
+    ),
+    // Nor can another operand upgrade the reserved receiver to a write.
+    (
+        "fn value(inout s: Slice[u32]) -> u32 { 0 }
+         fn run(inout s: Slice[u32]) eff [Fail[RuntimeError]] {
+             s.set(0, wrapping_add(s[0], value(inout s)));
+         }",
+        false,
+    ),
     // Disjoint views of one sequence split at a shared bound.
     (
         "fn split(inout low: Slice[u64], inout high: Slice[u64]) {}
@@ -4205,6 +4246,55 @@ const OWNERSHIP_RULE_SOURCES: &[(&str, bool)] = &[
              split(inout s[0..mid], inout s[mid..n]);
          }",
         true,
+    ),
+    // Every pair involving an exclusive loan must be disjoint, including
+    // non-neighbors. The two shared intervals may overlap.
+    (
+        "fn partition(inout left: Slice[u32], in a: Slice[u32], in b: Slice[u32], inout right: Slice[u32]) {}
+         fn run(inout s: Slice[u32]) {
+             partition(inout s[0..4], in s[4..9], in s[8..12], inout s[12..16]);
+         }",
+        true,
+    ),
+    // A gap in reverse argument order.
+    (
+        "fn split(inout a: Slice[u64], inout b: Slice[u64]) {}
+         fn run(inout s: Slice[u64]) {
+             split(inout s[8..10], inout s[0..2]);
+         }",
+        true,
+    ),
+    // A shared view that reaches into an exclusive one.
+    (
+        "fn split(inout a: Slice[u64], in b: Slice[u64]) {}
+         fn run(inout s: Slice[u64]) {
+             split(inout s[0..9], in s[8..10]);
+         }",
+        false,
+    ),
+    // Unrelated dynamic bounds do not prove an ordering.
+    (
+        "fn split(inout a: Slice[u64], inout b: Slice[u64]) {}
+         fn run(inout s: Slice[u64], a: u64, b: u64) {
+             split(inout s[0..a], inout s[b..10]);
+         }",
+        false,
+    ),
+    // Equal segments still name the same place, even when empty.
+    (
+        "fn split(inout a: Slice[u64], inout b: Slice[u64]) {}
+         fn run(inout s: Slice[u64]) {
+             split(inout s[4..4], inout s[4..4]);
+         }",
+        false,
+    ),
+    // Disjointness cannot authorize writes through a shared parameter.
+    (
+        "fn split(inout a: Slice[u64], inout b: Slice[u64]) {}
+         fn run(in s: Slice[u64]) {
+             split(inout s[0..8], inout s[9..10]);
+         }",
+        false,
     ),
     // Overlapping intervals.
     (
