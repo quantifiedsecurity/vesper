@@ -1,0 +1,737 @@
+// Source-contract terms over the certified word builders. A term is a Boolean
+// or a fixed-width integer (at most 64 bits) whose wires live in one shared
+// AIG, together with a literal that says when its checked arithmetic is
+// defined. `prove` asks the certified solver whether the assumptions force a
+// goal, so a PROVED answer rests on a replayed refutation. This is the term
+// layer of the Vesper replacement for the Bitwuzla bridge (src/check/bitwuzla.rs):
+// Rust renders SMT-LIB text, here the same operators build circuits.
+use self::bitvec::{Builder, new, select_word};
+use self::word_proof::{
+    Operator, combine, unsigned_division_on_nonzero, predicate, word_predicate, conjunction,
+    input_bit, opposite, satisfiable_seeded
+};
+use self::cdcl::{SAT, UNSAT};
+
+pub const KIND_BOOL: u64 = 0;
+pub const KIND_UNSIGNED: u64 = 1;
+pub const KIND_SIGNED: u64 = 2;
+pub const MAX_TERM_WIDTH: u64 = 64;
+// Fresh variables are drawn from a fixed input budget, because a builder
+// fixes its input count when it is created.
+pub const DEFAULT_INPUT_BITS: u64 = 512;
+// Gate limit for one query, standing in for the 256 KiB script limit.
+pub const MAX_QUERY_GATES: u64 = 65536;
+pub const PROOF_BUDGET: u64 = 16384;
+// A product of two words at most this wide is computed exactly in a word of
+// twice the width, which makes its overflow test a single comparison.
+const MAX_WIDENED_FACTOR: u64 = 32;
+
+pub const PROVED: u64 = 0;
+// A counterexample exists: "refinement does not hold for all inputs".
+pub const REFUTED: u64 = 1;
+pub const UNPROVED: u64 = 2;
+// "refinement query size limit exceeded".
+pub const TOO_LARGE: u64 = 3;
+
+pub copy enum Op {
+    TermAnd,
+    TermOr,
+    TermEq,
+    TermNe,
+    TermLt,
+    TermLe,
+    TermGt,
+    TermGe,
+    TermAdd,
+    TermSub,
+    TermMul,
+    TermDiv,
+    TermRem,
+    TermBitAnd,
+    TermBitOr,
+    TermBitXor,
+    TermWrapAdd,
+    TermWrapSub,
+    TermWrapMul
+}
+
+pub struct Context {
+    pub g: Builder,
+    pub next: u64,
+    pub falsity: u64,
+    pub assumed: u64,
+}
+
+pub struct Term {
+    pub kind: u64,
+    // Least significant bit first; a Boolean has exactly one wire.
+    pub bits: ChunkSeq[u64],
+    // True exactly when every checked operation inside the term is defined.
+    pub defined: u64,
+}
+
+pub fn context(inputs: u64) -> Option[Context] {
+    if inputs == 0 {
+        return Option::None;
+    }
+    let mut g = new(inputs)?;
+    let first = input_bit(0);
+    let falsity = conjunction(inout g, first, opposite(first))?;
+    Option::Some(Context { g: g, next: 0, falsity: falsity, assumed: opposite(falsity) })
+}
+
+pub fn truth(in ctx: Context) -> u64 {
+    opposite(ctx.falsity)
+}
+
+fn make(kind: u64, sink bits: ChunkSeq[u64], defined: u64) -> Term {
+    Term { kind: kind, bits: bits, defined: defined }
+}
+
+fn lit(in ctx: Context, value: bool) -> u64 {
+    if value {
+        opposite(ctx.falsity)
+    } else {
+        ctx.falsity
+    }
+}
+
+fn both(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+    conjunction(inout ctx.g, a, b)
+}
+
+fn either(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+    Option::Some(opposite(conjunction(inout ctx.g, opposite(a), opposite(b))?))
+}
+
+fn same(inout ctx: Context, a: u64, b: u64) -> Option[u64] {
+    let yes = both(inout ctx, a, b)?;
+    let no = both(inout ctx, opposite(a), opposite(b))?;
+    either(inout ctx, yes, no)
+}
+
+pub fn boolean(in ctx: Context, value: bool) -> Term {
+    let mut bits = ChunkSeq::new[u64]();
+    bits.push(lit(in ctx, value));
+    make(KIND_BOOL, sink bits, truth(in ctx))
+}
+
+pub fn from_literal(in ctx: Context, wire: u64, defined: u64) -> Term {
+    let mut bits = ChunkSeq::new[u64]();
+    bits.push(wire);
+    make(KIND_BOOL, sink bits, defined)
+}
+
+// `value` holds the low bits of the two's-complement pattern.
+pub fn constant(in ctx: Context, kind: u64, width: u64, value: u64) -> Option[Term] {
+    if width == 0 || width > MAX_TERM_WIDTH || kind == KIND_BOOL {
+        return Option::None;
+    }
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..width {
+        bits.push(lit(in ctx, wrapping_shr_u64(value, wrapping_u32(i)) & 1 == 1));
+    }
+    Option::Some(make(kind, sink bits, truth(in ctx)))
+}
+
+pub fn fresh(inout ctx: Context, kind: u64, width: u64) -> Option[Term] {
+    let wires = if kind == KIND_BOOL { 1 } else { width };
+    if wires == 0
+        || wires > MAX_TERM_WIDTH
+        || (kind == KIND_BOOL && width != 1)
+        || wrapping_add(ctx.next, wires) > ctx.g.inputs
+        || wrapping_add(ctx.next, wires) < ctx.next
+    {
+        return Option::None;
+    }
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..wires {
+        bits.push(input_bit(wrapping_add(ctx.next, i)));
+    }
+    ctx.next = wrapping_add(ctx.next, wires);
+    Option::Some(make(kind, sink bits, truth(in ctx)))
+}
+
+fn zeros(in ctx: Context, width: u64) -> ChunkSeq[u64] {
+    let mut bits = ChunkSeq::new[u64]();
+    bits.resize(width, ctx.falsity);
+    bits
+}
+
+fn top(in a: Term) -> u64 {
+    a.bits.try_get(wrapping_sub(a.bits.len(), 1)).unwrap_or(0)
+}
+
+fn complement(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut flipped = ChunkSeq::new[u64]();
+    for wire in bits {
+        flipped.push(opposite(wire));
+    }
+    flipped
+}
+
+fn extend(in ctx: Context, in a: Term, width: u64) -> ChunkSeq[u64] {
+    let fill = if a.kind == KIND_SIGNED {
+        top(in a)
+    } else {
+        ctx.falsity
+    };
+    let mut bits = ChunkSeq::new[u64]();
+    bits.extend(in a.bits.as_slice());
+    for i in a.bits.len()..width {
+        bits.push(fill);
+    }
+    bits
+}
+
+fn is_zero(inout ctx: Context, in bits: ChunkSeq[u64]) -> Option[u64] {
+    let zero = zeros(in ctx, bits.len());
+    predicate(inout ctx.g, in bits, in zero, false)
+}
+
+pub fn logical_not(in a: Term) -> Option[Term] {
+    if a.kind != KIND_BOOL {
+        return Option::None;
+    }
+    let mut bits = ChunkSeq::new[u64]();
+    bits.push(opposite(a.bits.try_get(0)?));
+    Option::Some(make(KIND_BOOL, sink bits, a.defined))
+}
+
+pub fn bit_not(in a: Term) -> Option[Term] {
+    if a.kind == KIND_BOOL {
+        return Option::None;
+    }
+    let flipped = complement(in a.bits);
+    Option::Some(make(a.kind, sink flipped, a.defined))
+}
+
+// -x is 0 - x with checked subtraction, as in the Rust encoding.
+pub fn negate(inout ctx: Context, in a: Term) -> Option[Term] {
+    let zero = constant(in ctx, a.kind, a.bits.len(), 0)?;
+    binary(inout ctx, Op::TermSub, in zero, in a)
+}
+
+fn word_op(inout ctx: Context, in a: Term, in b: Term, op: Operator, defined: u64) -> Option[Term] {
+    let bits = combine(inout ctx.g, in a.bits, in b.bits, op)?;
+    Option::Some(make(a.kind, sink bits, defined))
+}
+
+fn magnitude(inout ctx: Context, in a: Term) -> Option[ChunkSeq[u64]] {
+    let zero = zeros(in ctx, a.bits.len());
+    let negated = combine(inout ctx.g, in zero, in a.bits, Operator::WordSub)?;
+    select_word(inout ctx.g, top(in a), in negated, in a.bits)
+}
+
+fn signed_negate(inout ctx: Context, in bits: ChunkSeq[u64]) -> Option[ChunkSeq[u64]] {
+    let zero = zeros(in ctx, bits.len());
+    combine(inout ctx.g, in zero, in bits, Operator::WordSub)
+}
+
+// Truncating signed division and a remainder that takes the dividend's sign.
+fn signed_division(
+    inout ctx: Context,
+    in a: Term,
+    in b: Term,
+    remainder: bool
+) -> Option[ChunkSeq[u64]] {
+    let abs_a = magnitude(inout ctx, in a)?;
+    let abs_b = magnitude(inout ctx, in b)?;
+    let unsigned = unsigned_division_on_nonzero(inout ctx.g, in abs_a, in abs_b, remainder)?;
+    let negated = signed_negate(inout ctx, in unsigned)?;
+    let choice = if remainder {
+        top(in a)
+    } else {
+        let differ = same(inout ctx, top(in a), top(in b))?;
+        opposite(differ)
+    };
+    select_word(inout ctx.g, choice, in negated, in unsigned)
+}
+
+fn division(inout ctx: Context, in a: Term, in b: Term, remainder: bool) -> Option[Term] {
+    let nonzero = opposite(is_zero(inout ctx, in b.bits)?);
+    let mut defined = both(inout ctx, a.defined, b.defined)?;
+    defined = both(inout ctx, defined, nonzero)?;
+    if a.kind == KIND_UNSIGNED {
+        // The circuit is only valid where the divisor is nonzero, which is
+        // exactly where the term is defined.
+        let bits = unsigned_division_on_nonzero(inout ctx.g, in a.bits, in b.bits, remainder)?;
+        return Option::Some(make(a.kind, sink bits, defined));
+    }
+    if !remainder {
+        // MIN / -1 does not fit.
+        let width = a.bits.len();
+        let mut minimum = zeros(in ctx, width);
+        let marked = minimum.try_set(wrapping_sub(width, 1), opposite(ctx.falsity));
+        let mut all_ones = ChunkSeq::new[u64]();
+        all_ones.resize(width, opposite(ctx.falsity));
+        let is_min = predicate(inout ctx.g, in a.bits, in minimum, false)?;
+        let is_minus_one = predicate(inout ctx.g, in b.bits, in all_ones, false)?;
+        if !marked {
+            return Option::None;
+        }
+        let overflow = both(inout ctx, is_min, is_minus_one)?;
+        defined = both(inout ctx, defined, opposite(overflow))?;
+    }
+    let bits = signed_division(inout ctx, in a, in b, remainder)?;
+    Option::Some(make(a.kind, sink bits, defined))
+}
+
+// The literal that holds when `a op b` does not overflow. The words are at
+// most 64 bits wide, so the usual wider-sum trick is only used for products.
+fn no_overflow(
+    inout ctx: Context,
+    op: Op,
+    in a: Term,
+    in b: Term,
+    in result: ChunkSeq[u64]
+) -> Option[u64] {
+    let signed = a.kind == KIND_SIGNED;
+    if op == Op::TermMul {
+        return no_product_overflow(inout ctx, in a, in b, in result);
+    }
+    if !signed {
+        let wrapped = if op == Op::TermAdd {
+            word_predicate(inout ctx.g, in result, in a.bits, true, false)?
+        } else {
+            word_predicate(inout ctx.g, in a.bits, in b.bits, true, false)?
+        };
+        return Option::Some(opposite(wrapped));
+    }
+    let sign_a = top(in a);
+    let sign_b = top(in b);
+    let sign_r = result.try_get(wrapping_sub(result.len(), 1)).unwrap_or(0);
+    let operands = same(inout ctx, sign_a, sign_b)?;
+    let flipped = opposite(same(inout ctx, sign_r, sign_a)?);
+    let risky = if op == Op::TermAdd {
+        operands
+    } else {
+        opposite(operands)
+    };
+    Option::Some(opposite(both(inout ctx, risky, flipped)?))
+}
+
+fn no_product_overflow(
+    inout ctx: Context,
+    in a: Term,
+    in b: Term,
+    in result: ChunkSeq[u64]
+) -> Option[u64] {
+    let width = a.bits.len();
+    if width <= MAX_WIDENED_FACTOR {
+        let wide = wrapping_mul(width, 2);
+        let x = extend(in ctx, in a, wide);
+        let y = extend(in ctx, in b, wide);
+        let exact = combine(inout ctx.g, in x, in y, Operator::WordMultiply)?;
+        let kept = result_copy(in result);
+        let truncated = make(a.kind, sink kept, a.defined);
+        let fitted = extend(in ctx, in truncated, wide);
+        return predicate(inout ctx.g, in exact, in fitted, false);
+    }
+    if a.kind == KIND_SIGNED {
+        return Option::None;
+    }
+    // Unsigned: a * b wraps exactly when a != 0 and (a * b) / a != b.
+    let nonzero = opposite(is_zero(inout ctx, in a.bits)?);
+    let quotient = unsigned_division_on_nonzero(inout ctx.g, in result, in a.bits, false)?;
+    let recovers = predicate(inout ctx.g, in quotient, in b.bits, false)?;
+    let wrapped = both(inout ctx, nonzero, opposite(recovers))?;
+    Option::Some(opposite(wrapped))
+}
+
+fn result_copy(in bits: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut copy = ChunkSeq::new[u64]();
+    copy.extend(in bits.as_slice());
+    copy
+}
+
+fn boolean_binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term] {
+    let x = a.bits.try_get(0)?;
+    let y = b.bits.try_get(0)?;
+    let both_defined = both(inout ctx, a.defined, b.defined)?;
+    // && and || guard the right operand's definedness by the left operand.
+    if op == Op::TermAnd || op == Op::TermOr {
+        let guard = if op == Op::TermAnd { x } else { opposite(x) };
+        let guarded = either(inout ctx, opposite(guard), b.defined)?;
+        let defined = both(inout ctx, a.defined, guarded)?;
+        let value = if op == Op::TermAnd {
+            both(inout ctx, x, y)?
+        } else {
+            either(inout ctx, x, y)?
+        };
+        return Option::Some(from_literal(in ctx, value, defined));
+    }
+    let equal = same(inout ctx, x, y)?;
+    if op == Op::TermEq {
+        return Option::Some(from_literal(in ctx, equal, both_defined));
+    }
+    if op == Op::TermNe {
+        return Option::Some(from_literal(in ctx, opposite(equal), both_defined));
+    }
+    Option::None
+}
+
+pub fn binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term] {
+    if a.kind != b.kind || a.bits.len() != b.bits.len() || a.bits.len() == 0 {
+        return Option::None;
+    }
+    if a.kind == KIND_BOOL {
+        return boolean_binary(inout ctx, op, in a, in b);
+    }
+    let signed = a.kind == KIND_SIGNED;
+    let defined = both(inout ctx, a.defined, b.defined)?;
+    let compared = match op {
+        Op::TermEq => Option::Some(predicate(inout ctx.g, in a.bits, in b.bits, false)?),
+        Op::TermNe => Option::Some(opposite(predicate(inout ctx.g, in a.bits, in b.bits, false)?)),
+        Op::TermLt =>
+            Option::Some(word_predicate(inout ctx.g, in a.bits, in b.bits, true, signed)?),
+        Op::TermGt =>
+            Option::Some(word_predicate(inout ctx.g, in b.bits, in a.bits, true, signed)?),
+        Op::TermLe => Option::Some(opposite(
+            word_predicate(inout ctx.g, in b.bits, in a.bits, true, signed)?
+        )),
+        Op::TermGe => Option::Some(opposite(
+            word_predicate(inout ctx.g, in a.bits, in b.bits, true, signed)?
+        )),
+        _ => Option::None,
+    };
+    if let Option::Some(wire) = compared {
+        return Option::Some(from_literal(in ctx, wire, defined));
+    }
+    match op {
+        Op::TermBitAnd => return word_op(inout ctx, in a, in b, Operator::WordAnd, defined),
+        Op::TermBitOr => return word_op(inout ctx, in a, in b, Operator::WordOr, defined),
+        Op::TermBitXor => return word_op(inout ctx, in a, in b, Operator::WordXor, defined),
+        Op::TermWrapAdd => return word_op(inout ctx, in a, in b, Operator::WordAdd, defined),
+        Op::TermWrapSub => return word_op(inout ctx, in a, in b, Operator::WordSub, defined),
+        Op::TermWrapMul => return word_op(inout ctx, in a, in b, Operator::WordMultiply, defined),
+        Op::TermDiv => return division(inout ctx, in a, in b, false),
+        Op::TermRem => return division(inout ctx, in a, in b, true),
+        _ => {},
+    }
+    let operator = match op {
+        Op::TermAdd => Operator::WordAdd,
+        Op::TermSub => Operator::WordSub,
+        Op::TermMul => Operator::WordMultiply,
+        _ => return Option::None,
+    };
+    let bits = combine(inout ctx.g, in a.bits, in b.bits, operator)?;
+    let fits = no_overflow(inout ctx, op, in a, in b, in bits)?;
+    Option::Some(make(a.kind, sink bits, both(inout ctx, defined, fits)?))
+}
+
+// Choose between two terms of one sort under a guard literal.
+pub fn ite(inout ctx: Context, guard: u64, in yes: Term, in no: Term) -> Option[Term] {
+    if yes.kind != no.kind || yes.bits.len() != no.bits.len() {
+        return Option::None;
+    }
+    let bits = select_word(inout ctx.g, guard, in yes.bits, in no.bits)?;
+    let from_yes = both(inout ctx, guard, yes.defined)?;
+    let from_no = both(inout ctx, opposite(guard), no.defined)?;
+    let chosen = either(inout ctx, from_yes, from_no)?;
+    Option::Some(make(yes.kind, sink bits, chosen))
+}
+
+// A Boolean term holds only where it is defined.
+pub fn holds(inout ctx: Context, in t: Term) -> Option[u64] {
+    if t.kind != KIND_BOOL {
+        return Option::None;
+    }
+    let value = t.bits.try_get(0)?;
+    both(inout ctx, t.defined, value)
+}
+
+pub fn assume(inout ctx: Context, in t: Term) -> bool {
+    match holds(inout ctx, in t) {
+        Option::Some(wire) => match both(inout ctx, ctx.assumed, wire) {
+            Option::Some(joined) => {
+                ctx.assumed = joined;
+                true
+            },
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+// The assumptions can be extended with a literal that is not a term, such as
+// a branch guard or a case selector.
+pub fn assume_literal(inout ctx: Context, wire: u64) -> bool {
+    match both(inout ctx, ctx.assumed, wire) {
+        Option::Some(joined) => {
+            ctx.assumed = joined;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+pub fn prove(inout ctx: Context, in goal: Term) -> u64 {
+    if ctx.g.left.len() > MAX_QUERY_GATES {
+        return TOO_LARGE;
+    }
+    let claim = match holds(inout ctx, in goal) {
+        Option::Some(v) => v,
+        Option::None => return UNPROVED,
+    };
+    let counter = match both(inout ctx, ctx.assumed, opposite(claim)) {
+        Option::Some(v) => v,
+        Option::None => return UNPROVED,
+    };
+    if ctx.g.left.len() > MAX_QUERY_GATES {
+        return TOO_LARGE;
+    }
+    let status = satisfiable_seeded(in ctx.g, counter, PROOF_BUDGET, 0);
+    if status == UNSAT {
+        PROVED
+    } else if status == SAT {
+        REFUTED
+    } else {
+        UNPROVED
+    }
+}
+
+test {
+    const WIDTH: u64 = 8;
+
+    fn start() -> Option[Context] {
+        context(DEFAULT_INPUT_BITS)
+    }
+
+    // A literal that cannot be built becomes a Boolean, so the sort checks
+    // in `binary` fail the test.
+    fn num(in ctx: Context, kind: u64, value: u64) -> Term {
+        match constant(in ctx, kind, WIDTH, value) {
+            Option::Some(v) => v,
+            Option::None => boolean(in ctx, false),
+        }
+    }
+
+    fn test_checked_increment_needs_a_bound() -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let x = match fresh(inout ctx, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let one = num(in ctx, KIND_UNSIGNED, 1);
+        let ten = num(in ctx, KIND_UNSIGNED, 10);
+        let eleven = num(in ctx, KIND_UNSIGNED, 11);
+        let next = match binary(inout ctx, Op::TermAdd, in x, in one) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let bigger = match binary(inout ctx, Op::TermGt, in next, in x) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        // x = 255 overflows, so the claim fails without a bound.
+        if prove(inout ctx, in bigger) != REFUTED {
+            return false;
+        }
+        let bound = match binary(inout ctx, Op::TermLt, in x, in ten) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !assume(inout ctx, in bound) {
+            return false;
+        }
+        let limit = match binary(inout ctx, Op::TermLt, in next, in eleven) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        prove(inout ctx, in limit) == PROVED && prove(inout ctx, in bigger) == PROVED
+    }
+
+    fn test_signed_arithmetic_is_checked() -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let x = match fresh(inout ctx, KIND_SIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let one = num(in ctx, KIND_SIGNED, 1);
+        let hundred = num(in ctx, KIND_SIGNED, 100);
+        let minimum = num(in ctx, KIND_SIGNED, 128);
+        let next = match binary(inout ctx, Op::TermAdd, in x, in one) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let bigger = match binary(inout ctx, Op::TermGt, in next, in x) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        // x = 127 overflows.
+        if prove(inout ctx, in bigger) != REFUTED {
+            return false;
+        }
+        let flipped = match negate(inout ctx, in x) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let same = match binary(inout ctx, Op::TermEq, in flipped, in flipped) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        // -(-128) overflows too.
+        if prove(inout ctx, in same) != REFUTED {
+            return false;
+        }
+        let small = match binary(inout ctx, Op::TermLt, in x, in hundred) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let real = match binary(inout ctx, Op::TermNe, in x, in minimum) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        assume(inout ctx, in small)
+            && assume(inout ctx, in real)
+            && prove(inout ctx, in bigger) == PROVED
+            && prove(inout ctx, in same) == PROVED
+    }
+
+    fn test_division_defined_only_for_nonzero_divisors() -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let x = match fresh(inout ctx, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let one = num(in ctx, KIND_UNSIGNED, 1);
+        let quotient = match binary(inout ctx, Op::TermDiv, in x, in x) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let is_one = match binary(inout ctx, Op::TermEq, in quotient, in one) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if prove(inout ctx, in is_one) != REFUTED {
+            return false;
+        }
+        let zero = num(in ctx, KIND_UNSIGNED, 0);
+        let nonzero = match binary(inout ctx, Op::TermNe, in x, in zero) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        assume(inout ctx, in nonzero) && prove(inout ctx, in is_one) == PROVED
+    }
+
+    fn test_signed_division_truncates_toward_zero() -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        // -7 / 2 = -3 and -7 % 2 = -1.
+        let seven = num(in ctx, KIND_SIGNED, 249);
+        let two = num(in ctx, KIND_SIGNED, 2);
+        let three = num(in ctx, KIND_SIGNED, 253);
+        let one = num(in ctx, KIND_SIGNED, 255);
+        let quotient = match binary(inout ctx, Op::TermDiv, in seven, in two) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let remainder = match binary(inout ctx, Op::TermRem, in seven, in two) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let q_ok = match binary(inout ctx, Op::TermEq, in quotient, in three) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let r_ok = match binary(inout ctx, Op::TermEq, in remainder, in one) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        prove(inout ctx, in q_ok) == PROVED && prove(inout ctx, in r_ok) == PROVED
+    }
+
+    fn test_product_of_small_factors_fits() -> bool {
+        let width = 4;
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let x = match fresh(inout ctx, KIND_UNSIGNED, width) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let y = match fresh(inout ctx, KIND_UNSIGNED, width) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let four = match constant(in ctx, KIND_UNSIGNED, width, 4) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let nine = match constant(in ctx, KIND_UNSIGNED, width, 9) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let product = match binary(inout ctx, Op::TermMul, in x, in y) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let bounded = match binary(inout ctx, Op::TermLe, in product, in nine) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let x_low = match binary(inout ctx, Op::TermLt, in x, in four) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let y_low = match binary(inout ctx, Op::TermLt, in y, in four) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        // 15 * 15 wraps without the bounds.
+        if prove(inout ctx, in bounded) != REFUTED {
+            return false;
+        }
+        assume(inout ctx, in x_low)
+            && assume(inout ctx, in y_low)
+            && prove(inout ctx, in bounded) == PROVED
+    }
+
+    fn test_short_circuit_guards_division() -> bool {
+        let mut ctx = match start() {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let x = match fresh(inout ctx, KIND_UNSIGNED, WIDTH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let zero = num(in ctx, KIND_UNSIGNED, 0);
+        let two = num(in ctx, KIND_UNSIGNED, 2);
+        let is_zero = match binary(inout ctx, Op::TermEq, in x, in zero) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let half = match binary(inout ctx, Op::TermDiv, in two, in x) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let small_half = match binary(inout ctx, Op::TermLe, in half, in two) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        // `x == 0 || 2 / x <= 2` never divides by zero; swapped it can.
+        let guarded = match binary(inout ctx, Op::TermOr, in is_zero, in small_half) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let unguarded = match binary(inout ctx, Op::TermOr, in small_half, in is_zero) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        prove(inout ctx, in guarded) == PROVED && prove(inout ctx, in unguarded) == REFUTED
+    }
+}
