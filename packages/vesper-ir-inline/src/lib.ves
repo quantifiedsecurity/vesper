@@ -397,6 +397,9 @@ pub struct Prog {
     short_names: MapU,
     // symbol -> input name index
     input_index: ChunkSeq[u32],
+    // callee symbol -> linked list of instances (NONE32-terminated)
+    instance_head: ChunkSeq[u32],
+    instance_next: ChunkSeq[u32],
 }
 
 fn no_fun() -> Fun {
@@ -1033,6 +1036,8 @@ pub fn read_input(in bytes: Slice[u8]) -> Prog {
         capability_names: capability_names,
         short_names: map_new(1024),
         input_index: ChunkSeq::new[u32](),
+        instance_head: ChunkSeq::new[u32](),
+        instance_next: ChunkSeq::new[u32]()
     };
     prog.input_index.resize(prog.names.len(), NONE32);
     for i in 0..symbols.len() {
@@ -1103,7 +1108,27 @@ pub fn read_input(in bytes: Slice[u8]) -> Prog {
             row: row
         });
     }
+    index_instances(inout prog);
     prog
+}
+
+fn index_instances(inout prog: Prog) {
+    let count = prog.instances.len();
+    for _ in 0..count {
+        prog.instance_next.push(NONE32);
+    }
+    for rev in 0..count {
+        let k = sub(sub(count, 1), rev);
+        if let Option::Some(inst) = prog.instances.try_get(k) {
+            let key = w(inst.callee);
+            while prog.instance_head.len() <= key {
+                prog.instance_head.push(NONE32);
+            }
+            let head = u32_at(in prog.instance_head, key);
+            set_u32(inout prog.instance_next, k, head);
+            set_u32(inout prog.instance_head, key, n32(k));
+        }
+    }
 }
 
 // ----- operands -----------------------------------------------------------------
@@ -3775,21 +3800,21 @@ impl Report {
 // ----- the pass -------------------------------------------------------------------------
 
 fn find_instance(in prog: Prog, callee: u32, span_start: u64, span_end: u64) -> u32 {
-    for k in 0..prog.instances.len() {
-        match prog.instances.try_get(k) {
-            Option::Some(instance) => {
-                if instance.callee == callee
-                    && instance.span_start == span_start
-                    && instance.span_end == span_end
-                {
-                    if instance.has_types {
-                        return n32(k);
-                    }
-                    return NONE32;
+    let key = w(callee);
+    if key >= prog.instance_head.len() {
+        return NONE32;
+    }
+    let mut k = u32_at(in prog.instance_head, key);
+    while k != NONE32 {
+        if let Option::Some(instance) = prog.instances.try_get(w(k)) {
+            if instance.span_start == span_start && instance.span_end == span_end {
+                if instance.has_types {
+                    return k;
                 }
-            },
-            Option::None => {},
+                return NONE32;
+            }
         }
+        k = u32_at(in prog.instance_next, w(k));
     }
     NONE32
 }
@@ -4391,7 +4416,7 @@ impl Prog {
                 Option::None => {},
             }
         }
-        Prog {
+        let mut kept_prog = Prog {
             names: self.names.deep_clone_in_heap(),
             type_facts: dup[u64](in self.type_facts),
             type_kinds: dup[u8](in self.type_kinds),
@@ -4428,7 +4453,11 @@ impl Prog {
             capability_names: dup[u32](in self.capability_names),
             short_names: self.short_names.kept(),
             input_index: dup[u32](in self.input_index),
-        }
+            instance_head: ChunkSeq::new[u32](),
+            instance_next: ChunkSeq::new[u32]()
+        };
+        index_instances(inout kept_prog);
+        kept_prog
     }
 }
 
