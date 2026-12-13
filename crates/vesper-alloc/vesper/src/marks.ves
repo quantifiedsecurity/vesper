@@ -1,0 +1,146 @@
+use self::{Mark, Action, Fault, Book};
+use self::records::{MAX_U64, State, dec, inc, add_overflows, SlotWord, Flag, sget, flag, state_of};
+use self::backing::{chunk_at, set_cursor, truncate_slots, release_chunks};
+use self::reclaim::{reclaim_tail};
+
+// ----- checkpoints, rewind, reset ------------------------------------------------
+
+pub fn book_checkpoint(inout b: Book) -> Result[u64, Fault] {
+    if b.marks.len() >= b.cfg.max_checkpoints {
+        return Result::Err(Fault::TooManyCheckpoints(b.cfg.max_checkpoints));
+    }
+    if b.next_serial == MAX_U64 {
+        return Result::Err(Fault::ExhaustedSerials);
+    }
+    let serial = b.next_serial;
+    b.next_serial = inc(serial);
+    let cursor = if b.current < b.nchunks {
+        chunk_at(in b, b.current).cursor
+    } else {
+        0
+    };
+    b.marks.push(Mark { serial: serial, slot_len: b.nslots, chunk: b.current, cursor: cursor });
+    Result::Ok(serial)
+}
+
+pub fn find_mark(in b: Book, serial: u64) -> u64 {
+    let mut found = MAX_U64;
+    for i in 0..b.marks.len() {
+        match b.marks.try_get(i) {
+            Option::Some(m) => {
+                if m.serial == serial {
+                    found = i;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    found
+}
+
+// Pops slots down to `floor` in LIFO order and queues their finalizers.
+pub fn finalize_from(inout b: Book, floor: u64) {
+    let n = b.nslots;
+    if n <= floor {
+        return;
+    }
+    // A rewind with no linear obligations only needs to visit slots that
+    // could hold finalizers. A forced close must still count every owner.
+    let mut i = if b.live_linear == 0 {
+        b.finalize_end
+    } else {
+        n
+    };
+    loop {
+        if i <= floor {
+            break;
+        }
+        i = dec(i);
+        let flags = sget(in b, i, SlotWord::Flags);
+        if state_of(flags) == State::Live {
+            if flag(flags, Flag::Lin) {
+                b.live_linear = dec(b.live_linear);
+            }
+            let addr = sget(in b, i, SlotWord::Addr);
+            let fin = sget(in b, i, SlotWord::Fin);
+            if fin != 0 {
+                b.pending.push(Action::Finalize { fin: fin, addr: addr });
+            }
+            if flag(flags, Flag::Elems) {
+                let edrop = sget(in b, i, SlotWord::Edrop);
+                let elen = sget(in b, i, SlotWord::Elen);
+                if edrop != 0 && elen > 0 {
+                    b.pending.push(Action::DropElems { fin: edrop, addr: addr, len: elen });
+                }
+            }
+        }
+    }
+    truncate_slots(inout b, floor);
+}
+
+// Discards a watermark without rewinding.
+pub fn book_commit(inout b: Book, serial: u64) -> Result[u64, Fault] {
+    let pos = find_mark(in b, serial);
+    if pos == MAX_U64 {
+        return Result::Err(Fault::Stale);
+    }
+    let n = b.marks.len();
+    for i in inc(pos)..n {
+        match b.marks.try_get(i) {
+            Option::Some(m) => {
+                b.marks.try_set(dec(i), m);
+            },
+            Option::None => (),
+        }
+    }
+    b.marks.truncate(dec(n));
+    reclaim_tail(inout b);
+    Result::Ok(0)
+}
+
+// Finalizes every allocation and returns chunk capacity beyond the retained
+// bytes. Fails without changes while linear payloads are live.
+pub fn book_reset(inout b: Book) -> Result[u64, Fault] {
+    if b.live_linear > 0 {
+        return Result::Err(Fault::Linear(b.live_linear));
+    }
+    b.marks.clear();
+    finalize_from(inout b, 0);
+    let n = b.nchunks;
+    let mut kept: u64 = 0;
+    let mut retained: u64 = 0;
+    let mut stop = false;
+    for i in 0..n {
+        if !stop {
+            let c = chunk_at(in b, i);
+            let total = if add_overflows(retained, c.cap) {
+                MAX_U64
+            } else {
+                wrapping_add(retained, c.cap)
+            };
+            if total > b.cfg.retained {
+                stop = true;
+            } else {
+                retained = total;
+                set_cursor(inout b, i, 0);
+                kept = inc(kept);
+            }
+        }
+    }
+    release_chunks(inout b, kept, n);
+    b.current = 0;
+    b.epoch = inc(b.epoch);
+    Result::Ok(b.pending.len())
+}
+
+// Region drop and close: finalizes every allocation, then releases every
+// chunk. Returns the number of live linear obligations that were abandoned.
+pub fn book_finish(inout b: Book) -> u64 {
+    let abandoned = b.live_linear;
+    b.marks.clear();
+    finalize_from(inout b, 0);
+    let n = b.nchunks;
+    release_chunks(inout b, 0, n);
+    b.current = 0;
+    abandoned
+}

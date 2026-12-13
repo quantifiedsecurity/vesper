@@ -1,13 +1,12 @@
 //! ABBA benchmark of the region hot paths, comparing the Rust seed build
-//! (`vesper-alloc-seed`) with the Vesper port (`vesper-alloc` with the
-//! `vesper-port` feature), port wave P1 lane 6 (#903).
+//! (`vesper-alloc-seed`) with the default Vesper port (`vesper-alloc`).
 //!
 //! One binary holds one build, so the arms are two binaries:
 //!
 //! ```sh
 //! cargo build --release -p vesper-alloc-seed --example region_abba
 //! cp target/release/examples/region_abba /tmp/rust_arm
-//! cargo build --release -p vesper-alloc --features vesper-port --example region_abba
+//! cargo build --release -p vesper-alloc --example region_abba
 //! cp target/release/examples/region_abba /tmp/port_arm
 //! /tmp/rust_arm driver /tmp/rust_arm /tmp/port_arm
 //! ```
@@ -31,6 +30,15 @@ use std::time::Instant;
 use vesper_alloc::{CacheBTree, Region, RegionConfig};
 
 const EPOCHS: usize = 9;
+const CORPUS: &str = "corpus";
+const DIFFERENTIAL: &str = "differential";
+const SEED: &str = "rust";
+const PORT: &str = "vesper";
+const CORPUS_CAPACITIES: [usize; 4] = [128, 4096, 8192, 65536];
+const CORPUS_VECTOR_CAPACITY: usize = 65536;
+const CORPUS_MAX_LENGTH: usize = 64;
+const CORPUS_PUSHES: u64 = 1024;
+const INTERLEAVE_INTERVAL: u64 = 64;
 const WORKLOADS: &[(&str, usize, u64)] = &[
     // (name, passes per window, operations per pass)
     ("vec_push", 400, 4096),
@@ -118,14 +126,87 @@ fn run(bin: &str, workload: &str, passes: usize) -> u64 {
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
 }
 
+// Both binaries execute exactly the same corpus. Keep only observable
+// results, excluding addresses, region identities and timing.
+fn corpus() -> String {
+    use std::fmt::Write;
+    use vesper_alloc::RewindError;
+    let mut trace = String::new();
+    for capacity in CORPUS_CAPACITIES {
+        let mut r = Region::new(RegionConfig::bounded(capacity)).unwrap();
+        for len in 0..=CORPUS_MAX_LENGTH {
+            let outer = r.checkpoint().unwrap();
+            let mut bytes = r.alloc_linear_bytes(len, 1).unwrap();
+            let initial = bytes;
+            let inner = r.checkpoint().unwrap();
+            let protected = r.extend_bytes(&mut bytes, &[1]);
+            r.commit(inner).unwrap();
+            let item = r.alloc_value(len).unwrap();
+            let growth = r.extend_bytes(&mut bytes, &[2, 3]);
+            let before = r.stats();
+            let stale = r.len(&initial);
+            let Err(RewindError::LinearObligationsLive { mark, count }) = r.rewind(outer) else {
+                panic!("expected the covering rewind to be blocked");
+            };
+            let value = r.take(item).unwrap();
+            r.release_bytes(bytes).unwrap();
+            r.rewind(mark).unwrap();
+            writeln!(trace, "{capacity} {len} {protected:?} {growth:?} {stale:?} {value} {count} {before:?} {:?}", r.stats()).unwrap();
+        }
+    }
+    for limit in [1, 2, 8, 64, 1024] {
+        let mut cfg = RegionConfig::bounded(CORPUS_VECTOR_CAPACITY);
+        cfg.max_allocations = limit;
+        let mut r = Region::new(cfg).unwrap();
+        let mut v = r.vec_new::<u64>().unwrap();
+        for n in 0..CORPUS_PUSHES {
+            let pushed = r.vec_push(&mut v, n).is_ok();
+            let last = r.vec_as_slice(&v).unwrap().last();
+            writeln!(trace, "{limit} {n} {pushed} {last:?} {:?}", r.stats()).unwrap();
+            if n.is_multiple_of(INTERLEAVE_INTERVAL) {
+                let _ = r.alloc_bytes(1, 1);
+            }
+        }
+    }
+    trace
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some(CORPUS) => {
+            assert_eq!(vesper_alloc::IMPLEMENTATION, SEED);
+            print!("{}", corpus());
+        }
+        Some(DIFFERENTIAL) => {
+            assert_eq!(vesper_alloc::IMPLEMENTATION, PORT);
+            let seed = Command::new(&args[2]).arg(CORPUS).output().unwrap();
+            assert!(
+                seed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&seed.stderr)
+            );
+            let seed = String::from_utf8(seed.stdout).unwrap();
+            let port = corpus();
+            let cases = seed.lines().count();
+            assert_eq!(cases, port.lines().count());
+            let differences = seed
+                .lines()
+                .zip(port.lines())
+                .filter(|(a, b)| a != b)
+                .count();
+            println!("flip-gate differential differences={differences} cases={cases}");
+            assert_eq!(differences, 0);
+        }
         Some("window") => println!("{}", window(&args[2], args[3].parse().unwrap())),
         Some("driver") => {
             let (a, b) = (&args[2], &args[3]);
             for &(workload, passes, ops) in WORKLOADS {
+                if args.get(4).is_some_and(|only| only != workload) {
+                    continue;
+                }
                 let mut pairs = Vec::new();
+                let mut times = Vec::new();
                 let (mut ta, mut tb) = (0u64, 0u64);
                 for _ in 0..EPOCHS {
                     let a1 = run(a, workload, passes);
@@ -134,6 +215,7 @@ fn main() {
                     let a2 = run(a, workload, passes);
                     ta += a1 + a2;
                     tb += b1 + b2;
+                    times.push(format!("{}:{}", a1 + a2, b1 + b2));
                     pairs.push(
                         vesper_bench::PairedSample::new(a1 + a2, b1 + b2, 2 * passes as u64)
                             .unwrap(),
@@ -141,6 +223,7 @@ fn main() {
                 }
                 let per_op = |t: u64| t as f64 / (2 * EPOCHS as u64 * passes as u64 * ops) as f64;
                 let analysis = vesper_bench::analyze_pairs(&pairs, 10_000).unwrap();
+                println!("flip-gate pairs {workload} {}", times.join(" "));
                 println!(
                     "{workload}: A {:.2} ns/op, B {:.2} ns/op, B/A {:.2}; 2x gate {:?}, median regression bp {:?}",
                     per_op(ta),

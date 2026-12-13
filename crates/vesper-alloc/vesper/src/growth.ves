@@ -1,0 +1,194 @@
+use self::{Fault, Grown, Book, Place};
+use self::placement::{place, sync_linear};
+use self::records::{
+    MAX_U64, ISIZE_MAX, GROWTH_FACTOR, MIN_CAP_BYTES, SMALL_ELEMENT_MAX, MIN_CAP_SMALL,
+    MIN_CAP_LARGE, Kind, State, max, add_overflows, mul_bytes, SlotWord, Flag, sget, sset, flag
+};
+use self::backing::{chunk_at, set_cursor, slot_at, set_slot, addr_of};
+use self::reclaim::{mark_floor, is_tip, resolve};
+use self::allocation::{reserve_slot, push_slot};
+
+// ----- element buffers -------------------------------------------------------------
+
+fn min_growth_cap(esize: u64) -> u64 {
+    if esize == 1 {
+        MIN_CAP_BYTES
+    } else if esize <= SMALL_ELEMENT_MAX {
+        MIN_CAP_SMALL
+    } else {
+        MIN_CAP_LARGE
+    }
+}
+
+// Gives buffer `index` room for `new_cap` elements, in place at the tip or by
+// relocation.
+fn resize(inout b: Book, index: u64, new_cap: u64, fresh_base: u64, fresh_cap: u64) -> Grown {
+    let s = slot_at(in b, index);
+    let new_bytes = match mul_bytes(new_cap, s.esize) {
+        Option::Some(n) => n,
+        Option::None => {
+            return Grown::Fail(Fault::SizeOverflow);
+        },
+    };
+    let base = addr_of(in b, s);
+    if is_tip(in b, index)
+        && !add_overflows(s.start, new_bytes)
+        && wrapping_add(s.start, new_bytes) <= chunk_at(in b, s.chunk).cap
+    {
+        set_cursor(inout b, s.chunk, wrapping_add(s.start, new_bytes));
+        let mut t = s;
+        t.len = new_bytes;
+        t.ecap = new_cap;
+        set_slot(inout b, index, t);
+        return Grown::Ready { slot: index, serial: s.serial, base: base, len: s.elen };
+    }
+    match reserve_slot(in b) {
+        Option::Some(f) => {
+            return Grown::Fail(f);
+        },
+        Option::None => (),
+    }
+    match place(inout b, new_bytes, s.align, fresh_base, fresh_cap) {
+        Place::At { chunk, prior, start } => {
+            let (i, serial, dst) = push_slot(
+                inout b,
+                chunk,
+                prior,
+                start,
+                new_bytes,
+                s.align,
+                Kind::Elements,
+                0
+            );
+            let mut old = s;
+            old.elems = false;
+            old.lin = false;
+            old.st = State::Released;
+            set_slot(inout b, index, old);
+            let mut fresh = slot_at(in b, i);
+            fresh.elems = true;
+            fresh.elen = s.elen;
+            fresh.ecap = new_cap;
+            fresh.esize = s.esize;
+            fresh.edrop = s.edrop;
+            fresh.elin = s.elin;
+            fresh.lin = s.lin;
+            set_slot(inout b, i, fresh);
+            Grown::Relocated {
+                slot: i,
+                serial: serial,
+                src: base,
+                base: dst,
+                len: s.elen,
+                bytes: wrapping_mul(s.elen, s.esize),
+                pending: b.pending.len()
+            }
+        },
+        Place::Need { cap, align } =>
+            Grown::Need { cap: cap, align: align, retry: false, fallback: false },
+        Place::Fail(f) => Grown::Fail(f),
+    }
+}
+
+fn falls_back(g: Grown) -> bool {
+    match g {
+        Grown::Fail(f) => match f {
+            Fault::SizeOverflow => true,
+            Fault::CapacityExceeded { requested, reserved, limit } => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Adds `claim` to the element count of the (possibly relocated) buffer.
+fn claim_elems(inout b: Book, g: Grown, claim: u64) -> Grown {
+    if claim == 0 {
+        return g;
+    }
+    let index = match g {
+        Grown::Ready { slot, serial, base, len } => slot,
+        Grown::Relocated { slot, serial, src, base, len, bytes, pending } => slot,
+        _ => {
+            return g;
+        },
+    };
+    let elen = wrapping_add(sget(in b, index, SlotWord::Elen), claim);
+    sset(inout b, index, SlotWord::Elen, elen);
+    sync_linear(inout b, index);
+    g
+}
+
+// Ensures room for `additional` more elements, amortized (doubling) unless
+// `exact`, falling back to the exact requirement when the amortized request
+// does not fit the region's bounds (`skip_target` makes that fallback
+// directly, after the backing refused the amortized chunk). Then counts
+// `claim` new elements as initialized; the Rust side writes them at once.
+pub fn book_grow(
+    inout b: Book,
+    slot: u64,
+    serial: u64,
+    additional: u64,
+    exact: bool,
+    claim: u64,
+    skip_target: bool,
+    fresh_base: u64,
+    fresh_cap: u64
+) -> Grown {
+    let index = match resolve(in b, slot, serial, Kind::Elements) {
+        Result::Ok(i) => i,
+        Result::Err(f) => {
+            return Grown::Fail(f);
+        },
+    };
+    let elen = sget(in b, index, SlotWord::Elen);
+    if add_overflows(elen, additional) {
+        return Grown::Fail(Fault::SizeOverflow);
+    }
+    let required = wrapping_add(elen, additional);
+    if required <= sget(in b, index, SlotWord::Ecap) {
+        // The fast path: room already reserved.
+        if claim != 0 {
+            sset(inout b, index, SlotWord::Elen, wrapping_add(elen, claim));
+            if flag(sget(in b, index, SlotWord::Flags), Flag::Elin) {
+                sync_linear(inout b, index);
+            }
+        }
+        return Grown::Ready {
+            slot: index,
+            serial: serial,
+            base: sget(in b, index, SlotWord::Addr),
+            len: elen
+        };
+    }
+    let s = slot_at(in b, index);
+    if index < mark_floor(in b) {
+        return Grown::Fail(Fault::Protected);
+    }
+    if exact || skip_target {
+        let g = resize(inout b, index, required, fresh_base, fresh_cap);
+        return claim_elems(inout b, g, claim);
+    }
+    let doubled = if s.ecap > ISIZE_MAX {
+        MAX_U64
+    } else {
+        wrapping_mul(s.ecap, GROWTH_FACTOR)
+    };
+    let target = max(max(required, doubled), min_growth_cap(s.esize));
+    let g = resize(inout b, index, target, fresh_base, fresh_cap);
+    let g = match g {
+        Grown::Need { cap, align, retry, fallback } =>
+            Grown::Need { cap: cap, align: align, retry: target > required, fallback: false },
+        _ => g,
+    };
+    if target > required && falls_back(g) {
+        let r = resize(inout b, index, required, fresh_base, fresh_cap);
+        let r = match r {
+            Grown::Need { cap, align, retry, fallback } =>
+                Grown::Need { cap: cap, align: align, retry: false, fallback: true },
+            _ => r,
+        };
+        return claim_elems(inout b, r, claim);
+    }
+    claim_elems(inout b, g, claim)
+}

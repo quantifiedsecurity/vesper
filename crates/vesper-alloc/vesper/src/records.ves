@@ -1,0 +1,204 @@
+// Word layout, checked arithmetic and lifetime of the region's backing records.
+use self::{Chunk, Slot, Book};
+
+// The backing supplies non-null addresses. Zero requests the slow path.
+pub const NO_ADDRESS: u64 = 0;
+pub const MAX_U64: u64 = 18446744073709551615;
+pub const ISIZE_MAX: u64 = 9223372036854775807;
+// The alignment of every chunk layout, at least `max_align`.
+pub const CHUNK_ALIGN: u64 = 16;
+// RegionConfig's allocation limit: slot indices fit in u32.
+pub const MAX_ALLOCATIONS: u64 = 4294967295;
+// Chunks and element buffers grow by doubling.
+pub const GROWTH_FACTOR: u64 = 2;
+// The smallest nonzero element capacity (Rust's `RawVec` minimum): 8 for
+// one-byte elements, 4 up to SMALL_ELEMENT_MAX bytes, then 1.
+pub const MIN_CAP_BYTES: u64 = 8;
+pub const SMALL_ELEMENT_MAX: u64 = 1024;
+pub const MIN_CAP_SMALL: u64 = 4;
+pub const MIN_CAP_LARGE: u64 = 1;
+
+// Slot kinds.
+pub enum Kind: _ {
+    Bytes,
+    Value,
+    Elements,
+    Frozen
+}
+
+// Slot states.
+pub enum State: _ {
+    Live,
+    Moved,
+    Released
+}
+
+// `Fault::Config` indices of the crate's ConfigError variants.
+pub enum ConfigError: _ {
+    ZeroInitialChunk,
+    InitialExceedsMaxChunk,
+    InitialExceedsReservation,
+    MaxAlignNotPowerOfTwo,
+    ChunkLayout,
+    AllocationLimitTooLarge
+}
+
+pub fn max(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+pub fn min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn dec(n: u64) -> u64 {
+    wrapping_sub(n, 1)
+}
+
+pub fn inc(n: u64) -> u64 {
+    wrapping_add(n, 1)
+}
+
+pub fn is_pow2(x: u64) -> bool {
+    x != 0 && (x & wrapping_sub(x, 1)) == 0
+}
+
+// Whether `a + b` overflows u64.
+pub fn add_overflows(a: u64, b: u64) -> bool {
+    wrapping_add(a, b) < a
+}
+
+// `a * b` if it fits in isize::MAX.
+pub fn mul_bytes(a: u64, b: u64) -> Option[u64] {
+    if a == 0 || b == 0 {
+        return Option::Some(0);
+    }
+    let (low, high) = mul_wide(a, b);
+    if high != 0 || low > ISIZE_MAX {
+        Option::None
+    } else {
+        Option::Some(low)
+    }
+}
+
+// Layout::from_size_align(size, align) for a power-of-two align.
+pub fn layout_ok(size: u64, align: u64) -> bool {
+    size <= wrapping_sub(ISIZE_MAX, dec(align))
+}
+
+fn empty_chunk() -> Chunk {
+    Chunk { base: 0, cap: 0, align: 0, cursor: 0 }
+}
+
+fn empty_slot() -> Slot {
+    Slot {
+        serial: 0,
+        addr: 0,
+        chunk: 0,
+        prior: 0,
+        start: 0,
+        len: 0,
+        align: 0,
+        kind: 0,
+        st: 0,
+        fin: 0,
+        lin: false,
+        elems: false,
+        elen: 0,
+        ecap: 0,
+        esize: 0,
+        edrop: 0,
+        elin: false
+    }
+}
+
+// ----- storage ------------------------------------------------------------------
+
+// Chunk words.
+pub enum ChunkWord: _ {
+    Base,
+    Cap,
+    Align,
+    Cursor
+}
+
+pub const CHUNK_WORDS: u64 = 4;
+
+// Slot words.
+pub enum SlotWord: _ {
+    Serial,
+    Chunk,
+    Prior,
+    Start,
+    Len,
+    Align,
+    Flags,
+    Fin,
+    Addr,
+    Elen,
+    Ecap,
+    Esize,
+    Edrop
+}
+
+pub const SLOT_WORDS: u64 = 13;
+
+// The flags word holds the kind (bits 0-1), the state (bits 2-3) and these
+// flag bits.
+const KIND_MASK: u64 = 3;
+const STATE_SHIFT: u64 = 2;
+const STATE_MASK: u64 = 3;
+
+pub enum Flag: _ {
+    Lin = 16,
+    Elems = 32,
+    Elin = 64
+}
+
+pub fn cget(in b: Book, i: u64, f: u64) -> u64 {
+    match b.chunks.try_get(wrapping_add(wrapping_mul(i, CHUNK_WORDS), f)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn cset(inout b: Book, i: u64, f: u64, v: u64) {
+    b.chunks.try_set(wrapping_add(wrapping_mul(i, CHUNK_WORDS), f), v);
+}
+
+pub fn sget(in b: Book, i: u64, f: u64) -> u64 {
+    match b.slots.try_get(wrapping_add(wrapping_mul(i, SLOT_WORDS), f)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+pub fn sset(inout b: Book, i: u64, f: u64, v: u64) {
+    b.slots.try_set(wrapping_add(wrapping_mul(i, SLOT_WORDS), f), v);
+}
+
+pub fn flag(flags: u64, bit: u64) -> bool {
+    (flags & bit) != 0
+}
+
+pub fn kind_of(flags: u64) -> u64 {
+    flags & KIND_MASK
+}
+
+pub fn state_of(flags: u64) -> u64 {
+    (flags >> STATE_SHIFT) & STATE_MASK
+}
+
+pub fn pack(kind: u64, st: u64, lin: bool, elems: bool, elin: bool) -> u64 {
+    let mut f = kind | (st << STATE_SHIFT);
+    if lin {
+        f = f | Flag::Lin;
+    }
+    if elems {
+        f = f | Flag::Elems;
+    }
+    if elin {
+        f = f | Flag::Elin;
+    }
+    f
+}

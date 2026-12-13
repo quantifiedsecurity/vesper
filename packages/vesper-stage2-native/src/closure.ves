@@ -1,7 +1,7 @@
 //! Scalar replacement of local, copy-only closure environments.
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::util::{add, inc, n32, u32_at, w};
-use @vesper/native-backend::scalar::{ADD, CONSTANT, FUNCTION_GOT, MUL, NO_VALUE, SUB};
+use @vesper/native-backend::scalar::{ADD, CONSTANT, FUNCTION_GOT, LOAD, MUL, NO_VALUE, SUB};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag, Term};
 use @vesper/place-ir-lower::ast::{FnR, X_CLOSURE};
 use @vesper/place-ir-lower::lower::{L};
@@ -15,9 +15,12 @@ use self::consttime::{closure_consttime, declares_consttime};
 use self::integer_bounds::{lower_operator};
 use self::patterns::{LITERAL_WORDS};
 use self::scoped_callable::{scoped_closure, unlabelled_effect};
+use self::ambient_region::{region_only};
+use self::region::{region_call, region_receiver, RegionOp};
 use self::native::{
     Function, sysv_signature, remember_pure, lower_checked_integer, lower_literal, place_value,
-    read_source, BINARY_WORDS, BINARY_LHS, BINARY_RHS, READ_PASS, BIND_NAME, BIND_PATTERN
+    declared_value_type, read_source, BINARY_WORDS, BINARY_LHS, BINARY_RHS, READ_PASS, BIND_NAME,
+    BIND_PATTERN
 };
 
 pub const CLOSURE_PREFIX: Str = "$closure_";
@@ -189,7 +192,7 @@ impl ClosureState {
         row: FnRow,
         inst: InstRow,
         block: u64,
-        in graph: CallGraph,
+        inout graph: CallGraph,
         inout m: Function
     ) -> Option[bool] {
         let at = inst.a;
@@ -221,7 +224,7 @@ impl ClosureState {
                         && self.empty_row_recipe(in low, recipe)
                         && pure_forwarder(in low, factory, in graph)
                     {
-                        let value = self.call(in low, inst, recipe, 1, block, in graph, inout m);
+                        let value = self.call(in low, inst, recipe, 1, block, inout graph, inout m);
                         return Option::Some(value != NO_VALUE && m.define(dest, block, value));
                     }
                 }
@@ -249,7 +252,7 @@ impl ClosureState {
         if inst.op == Op::Indirect {
             let recipe = self.at(add(m.arguments, low.program.op(at)));
             if recipe != NO_VALUE {
-                let value = self.call(in low, inst, recipe, 0, block, in graph, inout m);
+                let value = self.call(in low, inst, recipe, 0, block, inout graph, inout m);
                 if value == NO_VALUE || !m.define(dest, block, value) {
                     return Option::Some(false);
                 }
@@ -439,7 +442,7 @@ impl ClosureState {
         recipe: u64,
         first: u64,
         block: u64,
-        in graph: CallGraph,
+        inout graph: CallGraph,
         inout m: Function
     ) -> u64 {
         let count = call_arity(in low, inst);
@@ -456,7 +459,7 @@ impl ClosureState {
             args.push(self.operand(source, block, inout m));
         }
         let mut budget = MAX_INLINE_CALLS;
-        let value = self.expand(in low, recipe, in args, block, in graph, inout budget, inout m);
+        let value = self.expand(in low, recipe, in args, block, inout graph, inout budget, inout m);
         if value.kind == scalar_kind(in low, inst.ty) && value.recipe == NO_VALUE {
             value.machine
         } else {
@@ -470,7 +473,7 @@ impl ClosureState {
         recipe_id: u64,
         in args: ChunkSeq[Value],
         block: u64,
-        in graph: CallGraph,
+        inout graph: CallGraph,
         inout budget: u64,
         inout m: Function
     ) -> Value {
@@ -531,6 +534,34 @@ impl ClosureState {
                 } else {
                     args.try_get(wrapping_sub(index, recipe.captures)).unwrap_or(missing())
                 }
+            } else if region_call(in low, inst, in m.region.scope) == RegionOp::Get
+                && is_integer(kind)
+            {
+                // Only a read is safe to inline without reserving any
+                // additional frame space. Resolve the generation now, at
+                // invocation, since a captured slot may have been retired.
+                let source = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
+                let handle = values.try_get(source).unwrap_or(missing());
+                if handle.machine == NO_VALUE || handle.kind != ScalarKind::U64 {
+                    return missing();
+                }
+                let ty = match declared_value_type(in low, row, function.param_count, source) {
+                    Option::Some(ty) => ty,
+                    Option::None => return missing(),
+                };
+                let receiver = region_receiver(in low, inst, in m.region.scope);
+                let address = m.region_payload_address(
+                    in low,
+                    receiver,
+                    low.ctx.types.name(ty),
+                    handle.machine,
+                    inout graph
+                );
+                if address == NO_VALUE {
+                    return missing();
+                }
+                let result = m.record(LOAD, address, 0, abi_width(kind));
+                Value { machine: result, recipe: NO_VALUE, kind: kind }
             } else if inst.op == Op::Binary && inst.n == BINARY_WORDS && is_integer(kind) {
                 let lhs = values
                     .try_get(low.program.op(add(inst.a, BINARY_LHS)))
@@ -583,7 +614,7 @@ impl ClosureState {
                     callback.recipe,
                     in nested_args,
                     block,
-                    in graph,
+                    inout graph,
                     inout budget,
                     inout m
                 )
@@ -621,7 +652,7 @@ fn local_closure(in low: L, inst: InstRow) -> Option[Factory] {
     let arrow = low.ctx.types.node(inst.ty);
     if inst.fallible != 0
         || !copy_arrow(in low, inst.ty)
-        || arrow.r2 != low.ctx.types.empty_row
+        || (arrow.r2 != low.ctx.types.empty_row && !region_only(in low, arrow.r2))
         || !is_integer(scalar_kind(in low, arrow.r))
     {
         return Option::None;
@@ -642,9 +673,12 @@ fn local_closure(in low: L, inst: InstRow) -> Option[Factory] {
             return Option::None;
         }
         let f = low.ast.function(index);
-        if f.param_count <= expr.n
+        // A closure reading a region argument can capture a capability
+        // without capturing any value parameters.
+        if f.param_count < expr.n
+            || (f.param_count == expr.n && arrow.r2 == low.ctx.types.empty_row)
             || f.ext_count != 0
-            || f.effects != low.ctx.types.empty_row
+            || (f.effects != low.ctx.types.empty_row && !region_only(in low, f.effects))
             || f.result != arrow.r
             || expr.n != w(arrow.n)
         {

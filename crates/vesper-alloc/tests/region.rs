@@ -10,6 +10,32 @@ use vesper_alloc::{
 
 // ----- fixtures ---------------------------------------------------------------
 
+#[test]
+fn linear_bytes_follow_relocation_and_block_only_covering_rewinds() {
+    let mut r = Region::new(RegionConfig::bounded(4096)).unwrap();
+    let mark = r.checkpoint().unwrap();
+    let mut h = r.alloc_linear_bytes(8, 8).unwrap();
+    let old = h;
+    r.alloc_bytes(8, 8).unwrap();
+    r.extend_bytes(&mut h, &[1]).unwrap();
+    assert_eq!(r.release_bytes(old), Err(HandleError::Stale));
+    let nested = r.checkpoint().unwrap();
+    r.rewind(nested).unwrap();
+    assert_eq!(r.stats().live_linear, 1);
+    let Err(RewindError::LinearObligationsLive { mark, count: 1 }) = r.rewind(mark) else {
+        panic!("a live linear byte allocation must protect the watermark");
+    };
+    assert_eq!(r.bytes(&h).unwrap()[8], 1);
+    r.release_bytes(h).unwrap();
+    assert_eq!(r.stats().live_linear, 0);
+    r.rewind(mark).unwrap();
+    r.alloc_linear_bytes(8, 8).unwrap();
+    assert!(matches!(
+        r.close(),
+        Err(RegionError::LinearObligationsLive { count: 1 })
+    ));
+}
+
 #[derive(Default)]
 struct Ledger {
     allocations: Cell<usize>,
@@ -292,6 +318,43 @@ fn backing_failure_is_reported_and_value_ownership_returned() {
     drop(r);
     assert_eq!(*log.borrow(), [2, 1]);
     assert_eq!(ledger.live.get(), 0);
+}
+
+#[test]
+fn rejected_allocations_in_a_warm_chunk_leave_the_watermark_intact() {
+    let (mut r, _) = counting(RegionConfig {
+        max_align: 64,
+        max_allocations: 2,
+        ..small(1024)
+    });
+    let kept = r.alloc_bytes_copy(b"kept", 1).unwrap();
+    let mark = r.checkpoint().unwrap();
+    let before = r.stats();
+    assert_eq!(
+        r.alloc_bytes_copy(b"x", 3),
+        Err(AllocError::InvalidAlignment { align: 3 })
+    );
+    assert_eq!(
+        r.alloc_bytes(1, 128),
+        Err(AllocError::AlignmentTooLarge {
+            align: 128,
+            max: 64
+        })
+    );
+    assert_eq!(r.alloc_bytes(usize::MAX, 1), Err(AllocError::SizeOverflow));
+    assert_eq!(r.stats(), before);
+
+    let value = r.alloc_value(42u64).unwrap();
+    assert_eq!(
+        r.alloc_bytes_copy(b"x", 1),
+        Err(AllocError::TooManyAllocations { limit: 2 })
+    );
+    assert_eq!(*r.get(&value).unwrap(), 42);
+    r.rewind(mark).unwrap();
+    let replacement = r.alloc_bytes_copy(b"new", 1).unwrap();
+    assert_eq!(r.get(&value), Err(HandleError::Stale));
+    assert_eq!(r.bytes(&kept).unwrap(), b"kept");
+    assert_eq!(r.bytes(&replacement).unwrap(), b"new");
 }
 
 #[test]
@@ -733,6 +796,33 @@ fn finalizers_run_lifo_and_taken_values_are_not_finalized() {
     let _f = r.alloc_value(tracked(6, &log)).unwrap();
     drop(r);
     assert_eq!(*log.borrow(), [4, 2, 3, 5, 1, 6]);
+}
+
+#[test]
+fn relocated_and_frozen_slots_do_not_carry_finalizers_into_reuse() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut region = Region::new(RegionConfig::bounded(4096)).unwrap();
+    let first = region.checkpoint().unwrap();
+    let mut values = region.vec_with_capacity::<Tracked>(1).unwrap();
+    region.vec_push(&mut values, tracked(1, &log)).unwrap();
+    // A live intervening allocation forces the vector off its original slot.
+    region.alloc_bytes(8, 1).unwrap();
+    region.vec_push(&mut values, tracked(2, &log)).unwrap();
+    let frozen = region.vec_freeze(values).unwrap();
+    region.rewind(first).unwrap();
+    assert_eq!(*log.borrow(), [2, 1]);
+
+    let next = region.checkpoint().unwrap();
+    let bytes = region.alloc_bytes_copy(b"second", 1).unwrap();
+    let value = region.alloc_value(tracked(3, &log)).unwrap();
+    let linear = region.alloc_linear_bytes(8, 8).unwrap();
+    assert_eq!(region.slice_len(&frozen), Err(HandleError::Stale));
+    assert_eq!(region.bytes(&bytes).unwrap(), b"second");
+    assert_eq!(region.get(&value).unwrap().id, 3);
+    assert_eq!(region.stats().live_linear, 1);
+    region.release_bytes(linear).unwrap();
+    region.rewind(next).unwrap();
+    assert_eq!(*log.borrow(), [2, 1, 3]);
 }
 
 #[test]

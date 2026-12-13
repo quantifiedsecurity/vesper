@@ -1,20 +1,27 @@
-// `regions::check_world`'s rewind rule (E0796, src/regions.rs `rewind_flow`)
-// over the lowered tree: a rewind discards the boxes bound after its
-// watermark, aliases of those boxes included, and a later use of one is
-// reported. The walk is the stage 2 compiler's (`region_flow.ves` of
-// @vesper/stage2) writing diagnostic rows instead of text.
+// Shared post-check for @vesper/stage2 and the standalone checker. Each
+// direct checkpoint starts a lexical cut. Visit every possible publication
+// before rewind, then check the free names of the rest of the block.
+use @vesper/ast::{Ast as SourceAst};
+use @vesper/ast::region_calls::{region_instance_shift};
 use @vesper/check-data::diag::{DiagRow, Diags, RelRow, diags_new};
-use @vesper/check-data::names::{Names, REGION_OPERATIONS, region_operation};
-use @vesper/check-data::types::{TyKind};
-use @vesper/check-data::util::{add, inc, n32, u32_at, w};
+use @vesper/check-data::names::{
+    Names, REGION_OPERATIONS, region_operation, REGION_REWIND, REGION_CHECKPOINT, REGION_COMMIT
+};
+use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-core-typing::regions::{type_contains_capability};
+use @vesper/check-regions-seqs::regions::{watermark_label};
+use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/place-ir::codes::{Pat};
-use @vesper/place-ir-lower::ast::{Ast, Ex};
-use @vesper/place-ir-lower::lower::{L, free_names_of};
+use @vesper/place-ir-lower::ast::{Ast, Ex, RegionSpan, call_arg_mode_pass};
+use @vesper/place-ir-lower::lower::{
+    L, closure_free_names, free_names_new, free_names_of, expression_nodes
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 // `Ex.kind` of a name, a field access, a block and a call.
 const X_NAME: u8 = 2;
+const X_TUPLE: u8 = 3;
 const X_FIELD: u8 = 5;
 const X_BLOCK: u8 = 10;
 const X_CALL: u8 = 11;
@@ -23,9 +30,17 @@ const STATEMENT_WORDS: u64 = 3;
 const STATEMENT_VALUE: u64 = 2;
 // A constructor pattern's field: its name, then its pattern.
 const FIELD_PATTERN_WORDS: u64 = 2;
-// `Watermark[r]` and `RegionBox[r, T]` type arguments.
-const WATERMARK_ARGS: u32 = 1;
-const BOX_ARGS: u32 = 2;
+const X_ASSIGN: u8 = 9;
+const X_CLOSURE: u8 = 21;
+const X_HANDLE: u8 = 22;
+const LET: u64 = 1;
+const ARG_WORDS: u64 = 2;
+const PAYLOAD: u64 = 1;
+const SET: Str = "set";
+const INSERT: Str = "insert";
+const LOCAL_MARK: Str = "rewind requires a checkpoint acquired and consumed directly in the same block";
+const RETAINED: Str = "a write may retain a post-checkpoint region handle";
+const DISCARDED: Str = "rewind discards this storage";
 const REWIND_CODE: Str = "E0796";
 const REWIND_MESSAGE_HEAD: Str = "region box '";
 const REWIND_MESSAGE_TAIL: Str = "' is used after a rewind discarded its allocation";
@@ -59,6 +74,7 @@ pub fn builtin_region(in ast: Ast, in names: Names, region: u32) -> bool {
 copy struct Mark {
     name: u32,
     region: u32,
+    after: u64,
     live: bool,
 }
 
@@ -138,88 +154,190 @@ fn shadow(inout flow: BlockFlow, name: u32) {
     }
 }
 
-fn track_box(inout flow: BlockFlow, mark: u64, alias: Option[u32], name: u32, same_region: bool) {
-    let fresh = match alias {
-        Option::None => same_region,
-        Option::Some(source) => {
-            let mut found = false;
-            for i in 0..flow.boxes.len() {
-                let tracked = match flow.boxes.try_get(i) {
-                    Option::Some(row) => row,
-                    Option::None => continue,
-                };
-                if tracked.live && tracked.mark == mark && tracked.name == source {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        },
-    };
-    if fresh {
-        flow.boxes.push(Allocated { name: name, mark: mark, live: true });
-    }
+fn expression_type(in low: L, value: Ex) -> u32 {
+    low.ctx.world.expr_type(value.s0, value.s1)
 }
 
-fn bind(in low: L, inout flow: BlockFlow, pattern: u64, value: Ex) {
+fn branded(in low: L, value: Ex, cap: u32) -> bool {
+    type_contains_capability(in low.ctx.types, expression_type(in low, value), cap)
+}
+
+fn contains_storage(in low: L, ty: u32, cap: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    if node.kind == TyKind::Named && low.ctx.world.k.region_storage(node.name) {
+        return type_contains_capability(in low.ctx.types, low.ctx.types.arg(ty, PAYLOAD), cap);
+    }
+    if node.kind == TyKind::Fn {
+        return type_contains_capability(in low.ctx.types, ty, cap);
+    }
+    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
+        for i in 0..w(node.n) {
+            if contains_storage(in low, low.ctx.types.arg(ty, i), cap) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn publishes(in low: L, e: Ex, cap: u32) -> bool {
+    // A closure can retain a handle even if its signature and effect
+    // row omit the brand. Treat this as a write to hidden closure state.
+    if e.kind == X_CLOSURE && !branded(in low, e, cap) {
+        let mut state = free_names_new();
+        let (free, known) = closure_free_names(in low.ast, in low.ctx.names, inout state, e);
+        if !known {
+            return true;
+        }
+        let nodes = match expression_nodes(in low.ast, e.c) {
+            Option::Some(nodes) => nodes,
+            Option::None => return true,
+        };
+        for i in 0..nodes.len() {
+            let site = low.ast.ex(u64_at(in nodes, i));
+            if site.kind == X_NAME && branded(in low, site, cap) {
+                for j in 0..free.len() {
+                    if n32(site.a) == u32_at(in free, j) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if e.kind == X_ASSIGN {
+        return branded(in low, low.ast.ex(e.c), cap);
+    }
+    if e.kind == X_HANDLE {
+        let h = low.ast.handler(e.a);
+        return h.has_state && branded(in low, low.ast.ex(h.state_expr), cap);
+    }
+    if e.kind != X_CALL {
+        return false;
+    }
+    let callee = low.ast.ex(e.a);
+    if callee.kind != X_FIELD
+        && branded(in low, callee, cap)
+        && !(callee.kind == X_NAME && low.ast.fn_index(n32(callee.a)) < low.ast.fns.len())
+    {
+        return true;
+    }
+    let stores = callee.kind == X_FIELD
+        && (low.ctx.names.spells(n32(callee.b), in SET.as_bytes())
+            || low.ctx.names.spells(n32(callee.b), in INSERT.as_bytes()));
+    let receiver = callee.kind == X_FIELD && branded(in low, low.ast.ex(callee.a), cap);
+    for i in 0..e.n {
+        let at = add(e.b, wrapping_mul(i, ARG_WORDS));
+        let value = low.ast.ex(low.ast.x(inc(at)));
+        if branded(in low, value, cap)
+            && (call_arg_mode_pass(low.ast.x(at)) == TyPass::Inout
+                || receiver
+                || (stores && inc(i) == e.n)
+                || (callee.kind == X_NAME
+                    && contains_storage(in low, expression_type(in low, value), cap)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_young(in low: L, in flow: BlockFlow, index: u64, cap: u32, value: Ex) -> bool {
+    if value.kind != X_NAME {
+        return branded(in low, value, cap);
+    }
+    for i in 0..flow.boxes.len() {
+        if let Option::Some(row) = flow.boxes.try_get(i) {
+            if row.live && row.mark == index && row.name == n32(value.a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Read all sources under the old scope, even in (x, y) = (keep, x).
+fn bindings(
+    in low: L,
+    in flow: BlockFlow,
+    pattern: u64,
+    value: Ex,
+    inout pending: ChunkSeq[Allocated]
+) {
+    let pat = low.ast.pt(pattern);
+    if pat.kind == Pat::Tuple && value.kind == X_TUPLE && pat.n == value.n {
+        for i in 0..pat.n {
+            let child = low.ast.px(add(pat.b, i));
+            bindings(in low, in flow, child, low.ast.ex(low.ast.x(add(value.a, i))), inout pending);
+        }
+        return;
+    }
     let mut names = ChunkSeq::new[u32]();
     pattern_names(in low.ast, pattern, inout names);
-    for i in 0..names.len() {
-        shadow(inout flow, u32_at(in names, i));
-    }
-    if names.len() != 1 {
-        return;
-    }
-    let ty = low.ctx.world.expr_type(value.s0, value.s1);
-    let node = low.ctx.types.node(ty);
-    let known = low.ctx.world.k;
-    let watermark = node.name == known.watermark && node.n == WATERMARK_ARGS;
-    let boxed = node.name == known.region_box && node.n == BOX_ARGS;
-    if node.kind != TyKind::Named || (!watermark && !boxed) {
-        return;
-    }
-    let region = low.ctx.types.arg(ty, 0);
-    let name = u32_at(in names, 0);
-    if watermark {
-        flow.marks.push(Mark { name: name, region: region, live: true });
-    } else {
-        let alias = if value.kind == X_NAME {
-            Option::Some(n32(value.a))
-        } else {
-            Option::None
-        };
-        for i in 0..flow.marks.len() {
-            let mark = match flow.marks.try_get(i) {
-                Option::Some(row) => row,
-                Option::None => continue,
-            };
-            if mark.live {
-                track_box(inout flow, i, alias, name, mark.region == region);
+    for i in 0..flow.marks.len() {
+        if let Option::Some(mark) = flow.marks.try_get(i) {
+            if mark.live && is_young(in low, in flow, i, mark.region, value) {
+                for j in 0..names.len() {
+                    pending.push(Allocated { name: u32_at(in names, j), mark: i, live: true });
+                }
             }
         }
     }
 }
 
-// The watermark name `value` is `mark.rewind(name)`'s argument, or NONE32.
-fn rewind_mark(in ast: Ast, value: Ex, rewind: u32) -> u32 {
+fn bind(in low: L, inout flow: BlockFlow, pattern: u64, value: Ex, after: u64) {
+    let mut pending = ChunkSeq::new[Allocated]();
+    bindings(in low, in flow, pattern, value, inout pending);
+    let mut names = ChunkSeq::new[u32]();
+    pattern_names(in low.ast, pattern, inout names);
+    for i in 0..names.len() {
+        shadow(inout flow, u32_at(in names, i));
+    }
+    flow.boxes.extend(in pending.as_slice());
+    if low.ast.pt(pattern).kind == Pat::Bind && value.kind == X_CALL {
+        let callee = low.ast.ex(value.a);
+        if callee.kind == X_FIELD
+            && low.ctx.names.spells(n32(callee.b), in REGION_CHECKPOINT.as_bytes())
+        {
+            let cap = watermark_label(
+                in low.ctx.types,
+                low.ctx.world.k,
+                expression_type(in low, value)
+            );
+            if cap != 0 {
+                flow.marks.push(Mark {
+                    name: u32_at(in names, 0),
+                    region: cap,
+                    after: after,
+                    live: true
+                });
+            }
+        }
+    }
+}
+
+// A direct commit and a direct rewind both consume their argument.
+fn mark_argument(in low: L, value: Ex, operation: u32) -> u32 {
     if value.kind != X_CALL || value.n != 1 {
         return NONE32;
     }
-    let callee = ast.ex(value.a);
-    if callee.kind != X_FIELD || n32(callee.b) != rewind {
+    let callee = low.ast.ex(value.a);
+    if callee.kind != X_FIELD || n32(callee.b) != operation {
         return NONE32;
     }
-    let arg = ast.ex(ast.x(inc(value.b)));
-    if arg.kind == X_NAME {
+    let arg = low.ast.ex(low.ast.x(inc(value.b)));
+    if arg.kind == X_NAME
+        && watermark_label(in low.ctx.types, low.ctx.world.k, expression_type(in low, arg)) != 0
+    {
         n32(arg.a)
     } else {
         NONE32
     }
 }
 
-fn rewind(inout flow: BlockFlow, value: Ex, name: u32) {
+fn close_mark(inout flow: BlockFlow, value: Ex, name: u32, discard: bool) -> Option[Mark] {
     if name == NONE32 {
-        return;
+        return Option::None;
     }
     for i in 0..flow.marks.len() {
         let mut mark = match flow.marks.try_get(i) {
@@ -229,6 +347,10 @@ fn rewind(inout flow: BlockFlow, value: Ex, name: u32) {
         if mark.live && mark.name == name {
             mark.live = false;
             let _ = flow.marks.try_set(i, mark);
+            // Committing retires the column without invalidating any handle.
+            if !discard {
+                return Option::None;
+            }
             for j in 0..flow.boxes.len() {
                 let tracked = match flow.boxes.try_get(j) {
                     Option::Some(row) => row,
@@ -240,9 +362,10 @@ fn rewind(inout flow: BlockFlow, value: Ex, name: u32) {
                     flow.live_dead = inc(flow.live_dead);
                 }
             }
-            return;
+            return Option::Some(mark);
         }
     }
+    Option::None
 }
 
 // Whether the spelling of `a` sorts before `b`'s (Rust walks its dead boxes
@@ -274,12 +397,24 @@ fn row(inout rows: Diags, in names: Names, name: u32, span: Ex, at: Ex) {
     rows.text.extend(in REWIND_MESSAGE_HEAD.as_bytes());
     names.write(name, inout rows.text);
     rows.text.extend(in REWIND_MESSAGE_TAIL.as_bytes());
+    related(inout rows, code_start, msg_start, span, at, REWIND_RELATED, REWIND_HELP);
+}
+
+fn related(
+    inout rows: Diags,
+    code_start: u64,
+    msg_start: u64,
+    span: Ex,
+    at: Ex,
+    in note: Str,
+    in help: Str
+) {
     let msg_end = rows.text.len();
     let rel_start = n32(rows.rel.len());
     let label_start = rows.text.len();
-    rows.text.extend(in REWIND_RELATED.as_bytes());
+    rows.text.extend(in note.as_bytes());
     rows.rel.push(RelRow { a: label_start, b: rows.text.len(), start: at.s0, stop: at.s1 });
-    rows.close(code_start, msg_start, REWIND_HELP, span.s0, span.s1);
+    rows.close(code_start, msg_start, help, span.s0, span.s1);
     let last = wrapping_sub(rows.rows.len(), 1);
     let closed = rows.row(last);
     let _ = rows.rows.try_set(
@@ -354,29 +489,148 @@ fn report(inout low: L, in flow: BlockFlow, id: u64, inout rows: Diags) -> bool 
     true
 }
 
-fn block_rewinds(in ast: Ast, block: Ex, rewind: u32) -> bool {
-    for i in 0..block.n {
-        let statement = add(block.a, wrapping_mul(i, STATEMENT_WORDS));
-        if ast.x(statement) != 1
-            && rewind_mark(in ast, ast.ex(ast.x(add(statement, STATEMENT_VALUE))), rewind) != NONE32
-        {
+fn statement_value(in ast: Ast, block: Ex, index: u64) -> u64 {
+    if index == block.n {
+        return block.b;
+    }
+    ast.x(add(add(block.a, wrapping_mul(index, STATEMENT_WORDS)), STATEMENT_VALUE))
+}
+
+fn block_rewinds(in low: L, block: Ex, rewind: u32) -> bool {
+    for i in 0..inc(block.n) {
+        let id = statement_value(in low.ast, block, i);
+        if id != NONE64 && mark_argument(in low, low.ast.ex(id), rewind) != NONE32 {
             return true;
         }
     }
     false
 }
 
-// The rule's rows for every block of the lowered tree, or None when a
-// foreign row hides free names the walk needs.
+fn check_writes(in low: L, block: Ex, mark: Mark, stop: u64, at: Ex, inout rows: Diags) -> bool {
+    for i in mark.after..stop {
+        let id = statement_value(in low.ast, block, i);
+        let nodes = match expression_nodes(in low.ast, id) {
+            Option::Some(nodes) => nodes,
+            Option::None => return false,
+        };
+        for j in 0..nodes.len() {
+            let node = low.ast.ex(u64_at(in nodes, j));
+            if publishes(in low, node, mark.region) {
+                let code = rows.open(REWIND_CODE);
+                let msg = rows.text.len();
+                rows.text.extend(in RETAINED.as_bytes());
+                related(inout rows, code, msg, node, at, DISCARDED, "");
+            }
+        }
+    }
+    true
+}
+
+// Collect the source offsets before the Stage 2 frontend discards unused
+// generic bodies. Ordinary modules need no entries.
+pub fn record_region_spans(in a: SourceAst, base: u64, inout spans: ChunkSeq[RegionSpan]) {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            let shift = region_instance_shift(in a, f);
+            if shift != 0 {
+                spans.push(RegionSpan {
+                    start: add(base, w(f.start)),
+                    stop: add(base, w(f.end)),
+                    shift: shift
+                });
+            }
+        }
+    }
+}
+
+fn instance_shift(in low: L, pos: u64) -> u64 {
+    for i in 0..low.ast.region_spans.len() {
+        if let Option::Some(span) = low.ast.region_spans.try_get(i) {
+            if pos >= span.start && pos < span.stop {
+                return span.shift;
+            }
+        }
+    }
+    0
+}
+
+fn same_rewind(in rows: Diags, a: DiagRow, b: DiagRow) -> bool {
+    if a.start != b.start
+        || a.stop != b.stop
+        || a.rn != b.rn
+        || wrapping_sub(a.end, a.code_a) != wrapping_sub(b.end, b.code_a)
+    {
+        return false;
+    }
+    for i in 0..w(a.rn) {
+        let left = match rows.rel.try_get(add(w(a.ra), i)) {
+            Option::Some(label) => label,
+            Option::None => return false,
+        };
+        let right = match rows.rel.try_get(add(w(b.ra), i)) {
+            Option::Some(label) => label,
+            Option::None => return false,
+        };
+        if left.start != right.start || left.stop != right.stop {
+            return false;
+        }
+    }
+    for i in 0..wrapping_sub(a.end, a.code_a) {
+        if rows.text.try_get(add(a.code_a, i)) != rows.text.try_get(add(b.code_a, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Every related label refers to a rewind in the same lexical block.
+// Collapse only repeated reports from generated bodies.
+fn source_rows(in low: L, inout rows: Diags) {
+    let mut kept = ChunkSeq::new[DiagRow]();
+    for i in 0..rows.len() {
+        let mut d = rows.row(i);
+        let shift = instance_shift(in low, d.start);
+        let mut duplicate = false;
+        if shift != 0 {
+            d.start = wrapping_sub(d.start, shift);
+            d.stop = wrapping_sub(d.stop, shift);
+            for j in 0..w(d.rn) {
+                let index = add(w(d.ra), j);
+                if let Option::Some(rel) = rows.rel.try_get(index) {
+                    let mut label = rel;
+                    label.start = wrapping_sub(label.start, shift);
+                    label.stop = wrapping_sub(label.stop, shift);
+                    rows.rel.try_set(index, label);
+                }
+            }
+            for j in 0..kept.len() {
+                if let Option::Some(prev) = kept.try_get(j) {
+                    duplicate = duplicate || same_rewind(in rows, d, prev);
+                }
+            }
+        }
+        if !duplicate {
+            kept.push(d);
+        }
+    }
+    rows.rows = kept;
+}
+
 pub fn rewind_rows(inout low: L) -> Option[Diags] {
     let mut rows = diags_new();
     if !builtin_region(in low.ast, in low.ctx.names, low.ctx.world.k.region) {
         return Option::Some(rows);
     }
-    let rewind_name = low.ctx.names.lookup(in "rewind".as_bytes());
+    let rewind_name = low.ctx.names.lookup(in REGION_REWIND.as_bytes());
+    let commit_name = low.ctx.names.lookup(in REGION_COMMIT.as_bytes());
+    if rewind_name == NONE32 {
+        return Option::Some(rows);
+    }
+    let mut proven = ChunkSeq::new[bool]();
+    proven.resize(low.ast.exs.len(), false);
     for i in 0..low.ast.exs.len() {
         let block = low.ast.ex(i);
-        if block.kind != X_BLOCK || !block_rewinds(in low.ast, block, rewind_name) {
+        if block.kind != X_BLOCK || !block_rewinds(in low, block, rewind_name) {
             continue;
         }
         let mut flow = BlockFlow {
@@ -385,22 +639,55 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
             dead: ChunkSeq::new[Discarded](),
             live_dead: 0,
         };
-        for j in 0..block.n {
-            let statement = add(block.a, wrapping_mul(j, STATEMENT_WORDS));
-            let id = low.ast.x(add(statement, STATEMENT_VALUE));
+        for j in 0..inc(block.n) {
+            let id = statement_value(in low.ast, block, j);
+            if id == NONE64 {
+                continue;
+            }
             if !report(inout low, in flow, id, inout rows) {
                 return Option::None;
             }
             let value = low.ast.ex(id);
-            if low.ast.x(statement) == 1 {
-                bind(in low, inout flow, low.ast.x(inc(statement)), value);
+            let mark_name = mark_argument(in low, value, rewind_name);
+            let discard = mark_name != NONE32;
+            let name = if discard || commit_name == NONE32 {
+                mark_name
             } else {
-                rewind(inout flow, value, rewind_mark(in low.ast, value, rewind_name));
+                mark_argument(in low, value, commit_name)
+            };
+            if let Option::Some(mark) = close_mark(inout flow, value, name, discard) {
+                if !check_writes(in low, block, mark, j, value, inout rows) {
+                    return Option::None;
+                }
+                proven.try_set(id, true);
+            }
+            let statement = add(block.a, wrapping_mul(j, STATEMENT_WORDS));
+            if j != block.n && low.ast.x(statement) == LET {
+                bind(in low, inout flow, low.ast.x(inc(statement)), value, inc(j));
             }
         }
-        if !report(inout low, in flow, block.b, inout rows) {
-            return Option::None;
+    }
+    // Every actual rewind must have been certified by its own enclosing
+    // block. A moved mark or a rewind hidden in another expression fails.
+    for i in 0..low.ast.exs.len() {
+        let e = low.ast.ex(i);
+        if e.kind != X_CALL || e.n != 1 || proven.try_get(i).unwrap_or(false) {
+            continue;
         }
+        let callee = low.ast.ex(e.a);
+        if callee.kind != X_FIELD || n32(callee.b) != rewind_name {
+            continue;
+        }
+        let arg = low.ast.ex(low.ast.x(inc(e.b)));
+        if watermark_label(in low.ctx.types, low.ctx.world.k, expression_type(in low, arg)) != 0 {
+            let code = rows.open(REWIND_CODE);
+            let msg = rows.text.len();
+            rows.text.extend(in LOCAL_MARK.as_bytes());
+            rows.close(code, msg, "", e.s0, e.s1);
+        }
+    }
+    if rows.len() != 0 && low.ast.region_spans.len() != 0 {
+        source_rows(in low, inout rows);
     }
     Option::Some(rows)
 }

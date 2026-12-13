@@ -1,0 +1,102 @@
+use self::{Cfg, Mark, Action, Fault, View, Stats, Book, ByteRange};
+use self::records::{
+    NO_ADDRESS, CHUNK_ALIGN, MAX_ALLOCATIONS, ConfigError, max, is_pow2, layout_ok, SlotWord, Flag,
+    sget, flag
+};
+use self::backing::{chunk_at};
+use self::reclaim::{resolve};
+
+// ----- configuration ---------------------------------------------------------
+
+pub fn config_check(c: Cfg) -> Option[Fault] {
+    if c.initial == 0 {
+        return Option::Some(Fault::Config(ConfigError::ZeroInitialChunk));
+    }
+    if c.initial > c.max_chunk {
+        return Option::Some(Fault::Config(ConfigError::InitialExceedsMaxChunk));
+    }
+    if c.initial > c.max_reserved {
+        return Option::Some(Fault::Config(ConfigError::InitialExceedsReservation));
+    }
+    if !is_pow2(c.max_align) {
+        return Option::Some(Fault::Config(ConfigError::MaxAlignNotPowerOfTwo));
+    }
+    if !layout_ok(c.max_chunk, max(CHUNK_ALIGN, c.max_align)) {
+        return Option::Some(Fault::Config(ConfigError::ChunkLayout));
+    }
+    if c.max_allocations > MAX_ALLOCATIONS {
+        return Option::Some(Fault::Config(ConfigError::AllocationLimitTooLarge));
+    }
+    Option::None
+}
+
+pub fn book_new(c: Cfg) -> Book {
+    Book {
+        cfg: c,
+        chunks: ChunkSeq::new[u64](),
+        nchunks: 0,
+        current: 0,
+        reserved: 0,
+        slots: ChunkSeq::new[u64](),
+        nslots: 0,
+        finalize_end: 0,
+        next_serial: 0,
+        marks: ChunkSeq::new[Mark](),
+        live_linear: 0,
+        epoch: 0,
+        pending: ChunkSeq::new[Action]()
+    }
+}
+
+pub fn book_stats(in b: Book) -> Stats {
+    let mut used: u64 = 0;
+    for i in 0..b.nchunks {
+        used = wrapping_add(used, chunk_at(in b, i).cursor);
+    }
+    Stats {
+        reserved: b.reserved,
+        used: used,
+        chunks: b.nchunks,
+        tracked: b.nslots,
+        live_linear: b.live_linear,
+        checkpoints: b.marks.len(),
+        epoch: b.epoch
+    }
+}
+
+// Moves the queued actions out, in order.
+pub fn book_take_pending(inout b: Book) -> ChunkSeq[Action] {
+    let mut r#out: ChunkSeq[Action] = ChunkSeq::new[Action]();
+    for i in 0..b.pending.len() {
+        match b.pending.try_get(i) {
+            Option::Some(a) => r#out.push(a),
+            Option::None => (),
+        }
+    }
+    b.pending.clear();
+    r#out
+}
+
+// Byte and value reads need neither the element counts nor the linear
+// flags. A null address asks the caller to fetch the full diagnostic.
+pub fn book_try_range(in b: Book, slot: u64, serial: u64, kind: u64) -> ByteRange {
+    match resolve(in b, slot, serial, kind) {
+        Result::Ok(i) =>
+            ByteRange { addr: sget(in b, i, SlotWord::Addr), len: sget(in b, i, SlotWord::Len) },
+        Result::Err(_) => ByteRange { addr: NO_ADDRESS, len: 0 },
+    }
+}
+
+pub fn book_view(in b: Book, slot: u64, serial: u64, kind: u64) -> Result[View, Fault] {
+    match resolve(in b, slot, serial, kind) {
+        Result::Ok(i) =>
+            Result::Ok(View {
+                addr: sget(in b, i, SlotWord::Addr),
+                len: sget(in b, i, SlotWord::Len),
+                elen: sget(in b, i, SlotWord::Elen),
+                ecap: sget(in b, i, SlotWord::Ecap),
+                lin: flag(sget(in b, i, SlotWord::Flags), Flag::Lin)
+            }),
+        Result::Err(f) => Result::Err(f),
+    }
+}

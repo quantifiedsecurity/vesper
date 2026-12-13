@@ -13,8 +13,8 @@ const COMMAND_FUEL: u64 = 40_000_000_000;
 /// The build UI variable and the mode that prints plain diagnostics: the
 /// recorded answers are plain stderr, as a run with redirected stderr gives
 /// when it asks for no visualizer.
-const BUILD_UI_VARIABLE: &str = "VESPER_BUILD_UI";
-const PLAIN_BUILD_UI: &str = "simple";
+pub const BUILD_UI_VARIABLE: &str = "VESPER_BUILD_UI";
+pub const PLAIN_BUILD_UI: &str = "simple";
 
 /// What one run of the program answered.
 #[derive(Debug, PartialEq, Eq)]

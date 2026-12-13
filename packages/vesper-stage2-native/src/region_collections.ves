@@ -1,0 +1,310 @@
+//! A collection occupies its length, one generation word per allocation,
+//! then the contiguous payload cells. A unique product has one allocation
+//! and can only be moved out whole. All offsets are relative to the owning
+//! region, including when a helper borrows its caller's frame.
+use @vesper/check-data::util::{add, inc};
+use @vesper/native-backend::scalar::{
+    ADD, AND, BRANCH_ZERO, COMPARE, CONSTANT, EARLY_RETURN, EQUAL, FLOAT_LOAD, LOAD, MUL, NO_VALUE,
+    NOT_EQUAL, OR, SELECT, SHL, SHR, SUB, TRAP_VALUE, UNSIGNED_GREATER, UNSIGNED_GREATER_EQUAL
+};
+use @vesper/native-backend::x86_64::{QWORD_BITS};
+use @vesper/place-ir::{InstRow};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind, abi_width, enum_field_cells, is_aggregate, is_float, scalar_kind};
+use self::call_abi::{CallArguments};
+use self::call_graph::{ARGUMENT_VALUE, CALL_COUNT, call_argument, CallGraph, NativeImport};
+use self::region_fault::{REGION_FAULT_STATUS};
+use self::memory::{load_product, product_cells, store_fields};
+use self::native::{Function};
+use self::region::{
+    MAX_REGION_CHARGE, REGION_WORD_BYTES, REGION_WORD_SHIFT, REGION_OFFSET_BITS, REGION_USED_OFFSET,
+    RegionOp, box_payload
+};
+use self::region_timeline::{discardable_payload};
+
+// Payload and generation addresses are word aligned. The payload uses
+// a tagged byte offset. Pack the generation word index directly above it
+// by overlapping the alignment zeros, which the decoder masks back out.
+const GENERATION_SHIFT: u64 = REGION_OFFSET_BITS - REGION_WORD_SHIFT;
+const ALIGNED_OFFSET_MASK: u64 = MAX_REGION_CHARGE;
+const INDEXED: u64 = 1;
+const EPOCH_STEP: u64 = 1 << (REGION_OFFSET_BITS + GENERATION_SHIFT);
+const VACANT: u64 = 1 << (QWORD_BITS - 1);
+const LENGTH: u64 = 0;
+const FIRST_ENTRY: u64 = REGION_WORD_BYTES;
+const PRODUCT_START: u64 = FIRST_ENTRY + REGION_WORD_BYTES;
+const INSERT_VALUE: u64 = 2;
+
+pub fn indexed_operation(op: u8) -> bool {
+    op == RegionOp::Len
+        || op == RegionOp::At
+        || op == RegionOp::Key
+        || op == RegionOp::Lookup
+        || op == RegionOp::Remove
+        || op == RegionOp::Insert
+}
+
+fn records(in low: L, inst: InstRow) -> u64 {
+    if discardable_payload(in low, box_payload(in low, inst.ty)) {
+        low.program.op(add(inst.a, CALL_COUNT))
+    } else {
+        1
+    }
+}
+
+pub fn collection_bytes(in low: L, inst: InstRow) -> u64 {
+    let count = records(in low, inst);
+    let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
+    if cells == 0
+        || count == 0
+        || cells > MAX_REGION_CHARGE / REGION_WORD_BYTES
+        || count > MAX_REGION_CHARGE / REGION_WORD_BYTES
+    {
+        return 0;
+    }
+    let bytes = wrapping_mul(inc(wrapping_mul(count, inc(cells))), REGION_WORD_BYTES);
+    if bytes > MAX_REGION_CHARGE { 0 } else { bytes }
+}
+
+fn constant(value: u64, inout m: Function) -> u64 {
+    m.record(CONSTANT, value, 0, 0)
+}
+
+fn offset(address: u64, bytes: u64, inout m: Function) -> u64 {
+    let delta = constant(bytes, inout m);
+    m.record(ADD, address, delta, QWORD_BITS)
+}
+
+fn arg(in low: L, inst: InstRow, index: u64, in m: Function) -> u64 {
+    add(m.arguments, low.program.op(add(call_argument(inst.a, index), ARGUMENT_VALUE)))
+}
+
+pub fn shared_used(base: u64, inout m: Function) -> u64 {
+    let header = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
+    masked(header, ALIGNED_OFFSET_MASK, inout m)
+}
+
+// Return the old cursor. Check the unpacked sum before updating the
+// header or touching any payload. A full frame plus one word must fault
+// instead of carrying into the limit bits and wrapping to offset zero.
+pub fn advance_cursor(
+    base: u64,
+    size: u64,
+    shared: bool,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let header = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
+    let before = if shared {
+        let cursor = masked(header, ALIGNED_OFFSET_MASK, inout m);
+        let limit = m.record(SHR, header, REGION_OFFSET_BITS, QWORD_BITS);
+        let next = offset(cursor, size, inout m);
+        let exhausted = m.record(COMPARE, next, limit, UNSIGNED_GREATER);
+        guard(exhausted, inout m, inout graph);
+        cursor
+    } else {
+        header
+    };
+    let after = offset(header, size, inout m);
+    m.store_addressed(base, after, ScalarKind::U64, REGION_USED_OFFSET);
+    before
+}
+
+pub fn collection_store(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    base: u64,
+    shared: bool,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let size = collection_bytes(in low, inst);
+    if size == 0 {
+        return NO_VALUE;
+    }
+    let count = low.program.op(add(inst.a, CALL_COUNT));
+    let entries = records(in low, inst);
+    let start = wrapping_mul(inc(entries), REGION_WORD_BYTES);
+    let mut fields = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let source = arg(in low, inst, i, in m);
+        if !product_cells(in low, source, in m, inout fields) {
+            return NO_VALUE;
+        }
+    }
+    if add(start, wrapping_mul(fields.len(), REGION_WORD_BYTES)) != size {
+        return NO_VALUE;
+    }
+    let before = advance_cursor(base, size, shared, inout m, inout graph);
+    let first = if shared {
+        offset(before, REGION_WORD_BYTES, inout m)
+    } else {
+        match m.region.slot(inst) {
+            Option::Some(slot) => constant(slot.offset, inout m),
+            Option::None => return NO_VALUE,
+        }
+    };
+    let table = m.record(ADD, base, first, QWORD_BITS);
+    let length = constant(count, inout m);
+    m.store_addressed(table, length, ScalarKind::U64, LENGTH);
+    let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
+    let stride = wrapping_mul(cells, REGION_WORD_BYTES);
+    for i in 0..entries {
+        let index = wrapping_mul(inc(i), REGION_WORD_BYTES);
+        let generation = offset(first, index, inout m);
+        let upper = m.record(SHL, generation, GENERATION_SHIFT, QWORD_BITS);
+        let payload = offset(first, add(add(start, wrapping_mul(i, stride)), INDEXED), inout m);
+        let handle = m.record(OR, upper, payload, QWORD_BITS);
+        m.store_addressed(table, handle, ScalarKind::U64, index);
+    }
+    let data = offset(table, start, inout m);
+    if !store_fields(in fields, data, block, inout m) {
+        return NO_VALUE;
+    }
+    table
+}
+
+pub fn collection_value(table: u64, inout m: Function) -> u64 {
+    offset(table, PRODUCT_START, inout m)
+}
+
+// get/set on a copy collection select position zero. The table always
+// has a first entry, but removal can leave that entry vacant.
+pub fn first_address(table: u64, base: u64, inout m: Function, inout graph: CallGraph) -> u64 {
+    let handle = m.record(LOAD, table, FIRST_ENTRY, QWORD_BITS);
+    let empty = masked(handle, VACANT, inout m);
+    let zero = constant(0, inout m);
+    let absent = m.record(COMPARE, empty, zero, NOT_EQUAL);
+    guard(absent, inout m, inout graph);
+    payload_address(handle, base, inout m)
+}
+
+fn guard(fault: u64, inout m: Function, inout graph: CallGraph) {
+    let ready = m.record(BRANCH_ZERO, fault, 0, 0);
+    let status = constant(REGION_FAULT_STATUS, inout m);
+    let mut args = CallArguments::new();
+    args.push(status, 0, inout m);
+    let exit = graph.discover_import(NativeImport::Exit);
+    let _ = args.call(exit, ScalarKind::Unit, false, inout m);
+    let _ = m.record(EARLY_RETURN, TRAP_VALUE, 0, ready);
+}
+
+fn masked(value: u64, mask: u64, inout m: Function) -> u64 {
+    let bits = constant(mask, inout m);
+    m.record(AND, value, bits, QWORD_BITS)
+}
+
+fn generation_address(handle: u64, base: u64, inout m: Function) -> u64 {
+    let upper = m.record(SHR, handle, GENERATION_SHIFT, QWORD_BITS);
+    let index = masked(upper, ALIGNED_OFFSET_MASK, inout m);
+    m.record(ADD, base, index, QWORD_BITS)
+}
+
+fn payload_address(handle: u64, base: u64, inout m: Function) -> u64 {
+    let data = masked(handle, ALIGNED_OFFSET_MASK, inout m);
+    m.record(ADD, base, data, QWORD_BITS)
+}
+
+// A direct ref has no table. Select the valid frame header before the
+// speculative generation load, then test only tagged references.
+pub fn reference_address(handle: u64, base: u64, inout m: Function, inout graph: CallGraph) -> u64 {
+    let indexed = masked(handle, INDEXED, inout m);
+    let generation = generation_address(handle, base, inout m);
+    let checked = m.record(SELECT, indexed, generation, base);
+    let current = m.record(LOAD, checked, 0, QWORD_BITS);
+    let mismatch = m.record(COMPARE, current, handle, NOT_EQUAL);
+    let stale = m.record(AND, mismatch, indexed, QWORD_BITS);
+    guard(stale, inout m, inout graph);
+    let data = payload_address(handle, base, inout m);
+    m.record(SELECT, indexed, data, handle)
+}
+
+pub fn collection_access(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    op: u8,
+    base: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let source = arg(in low, inst, 0, in m);
+    let table = m.read(source, block);
+    if table == NO_VALUE {
+        return NO_VALUE;
+    }
+    let count = m.record(LOAD, table, LENGTH, QWORD_BITS);
+    if op == RegionOp::Len {
+        return count;
+    }
+    let second = arg(in low, inst, 1, in m);
+    let operand = m.read(second, block);
+    if operand == NO_VALUE {
+        return NO_VALUE;
+    }
+    let first = offset(table, FIRST_ENTRY, inout m);
+    let stride = constant(REGION_WORD_BYTES, inout m);
+    let keyed = op == RegionOp::Lookup || op == RegionOp::Remove;
+    let entry = if keyed {
+        let address = generation_address(operand, base, inout m);
+        let relative = m.record(SUB, address, first, QWORD_BITS);
+        let bytes = m.record(MUL, count, stride, QWORD_BITS);
+        let foreign = m.record(COMPARE, relative, bytes, UNSIGNED_GREATER_EQUAL);
+        guard(foreign, inout m, inout graph);
+        address
+    } else {
+        let out_of_range = m.record(COMPARE, operand, count, UNSIGNED_GREATER_EQUAL);
+        guard(out_of_range, inout m, inout graph);
+        let delta = m.record(MUL, operand, stride, QWORD_BITS);
+        m.record(ADD, first, delta, QWORD_BITS)
+    };
+    let handle = m.record(LOAD, entry, 0, QWORD_BITS);
+    let empty = masked(handle, VACANT, inout m);
+    let zero = constant(0, inout m);
+    if op == RegionOp::Insert {
+        let occupied = m.record(COMPARE, empty, zero, EQUAL);
+        guard(occupied, inout m, inout graph);
+        let value = arg(in low, inst, INSERT_VALUE, in m);
+        let address = payload_address(handle, base, inout m);
+        let mut fields = ChunkSeq::new[u64]();
+        if !product_cells(in low, value, in m, inout fields)
+            || !store_fields(in fields, address, block, inout m)
+        {
+            return NO_VALUE;
+        }
+        let live = m.record(SUB, handle, empty, QWORD_BITS);
+        m.store_addressed(entry, live, ScalarKind::U64, 0);
+        return live;
+    }
+    let absent = m.record(COMPARE, empty, zero, NOT_EQUAL);
+    guard(absent, inout m, inout graph);
+    if keyed {
+        let stale = m.record(COMPARE, operand, handle, NOT_EQUAL);
+        guard(stale, inout m, inout graph);
+    }
+    if op != RegionOp::Remove {
+        return handle;
+    }
+    // Retire aliases immediately. Refuse generation exhaustion before
+    // modifying the table, so a stale key cannot become live again.
+    let next = offset(handle, EPOCH_STEP, inout m);
+    let overflow = masked(next, VACANT, inout m);
+    let exhausted = m.record(COMPARE, overflow, zero, NOT_EQUAL);
+    guard(exhausted, inout m, inout graph);
+    let retired = offset(next, VACANT, inout m);
+    m.store_addressed(entry, retired, ScalarKind::U64, 0);
+    let address = payload_address(handle, base, inout m);
+    let kind = scalar_kind(in low, inst.ty);
+    if is_aggregate(kind) {
+        if !load_product(in low, add(m.arguments, widen_u64(inst.dest)), address, block, inout m) {
+            return NO_VALUE;
+        }
+        return zero;
+    }
+    if kind == ScalarKind::Unit {
+        return zero;
+    }
+    let load = if is_float(kind) { FLOAT_LOAD } else { LOAD };
+    m.record(load, address, 0, abi_width(kind))
+}

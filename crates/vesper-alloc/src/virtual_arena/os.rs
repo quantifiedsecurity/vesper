@@ -27,6 +27,8 @@ const COMMIT_STEP: usize = 64 * 1024;
 
 pub(crate) struct Reserved {
     pub base: NonNull<u8>,
+    #[cfg(all(windows, not(miri)))]
+    pub allocation_base: NonNull<u8>,
     pub mapping_len: usize,
     pub kind: VirtualBackingKind,
     pub huge: HugePageStatus,
@@ -35,6 +37,8 @@ pub(crate) struct Reserved {
 
 pub(crate) struct Reservation {
     base: NonNull<u8>,
+    #[cfg(all(windows, not(miri)))]
+    allocation_base: NonNull<u8>,
     len: usize,
     mapping_len: usize,
     committed: usize,
@@ -63,6 +67,8 @@ impl Reservation {
         };
         Ok(Self {
             base: reserved.base,
+            #[cfg(all(windows, not(miri)))]
+            allocation_base: reserved.allocation_base,
             len,
             mapping_len: reserved.mapping_len,
             committed,
@@ -159,9 +165,13 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        #[cfg(all(windows, not(miri)))]
+        let base = self.allocation_base;
+        #[cfg(not(all(windows, not(miri))))]
+        let base = self.base;
         // SAFETY: exactly the range from `reserve`; `&mut self` ends every
         // borrow of it.
-        unsafe { imp::unreserve(self.base, self.mapping_len, self.kind) }
+        unsafe { imp::unreserve(base, self.mapping_len, self.kind) }
     }
 }
 
@@ -342,7 +352,9 @@ mod imp {
 
 #[cfg(all(windows, not(miri)))]
 mod imp {
-    use super::{HugePageStatus, Reserved, VIRTUAL_PAGE, VirtualArenaError, VirtualBackingKind};
+    use super::{
+        HUGE_PAGE, HugePageStatus, Reserved, VIRTUAL_PAGE, VirtualArenaError, VirtualBackingKind,
+    };
     use std::ffi::c_void;
     use std::ptr::NonNull;
 
@@ -382,6 +394,12 @@ mod imp {
         } else {
             len
         };
+        // Windows can only MEM_RELEASE the entire original reservation.
+        // Keep both addresses and commit only the aligned usable prefix.
+        let mapping_len = mapping_len
+            .checked_add(if huge_hint { HUGE_PAGE } else { 0 })
+            .filter(|n| *n <= isize::MAX as usize)
+            .ok_or(VirtualArenaError::SizeOverflow)?;
         // SAFETY: reserves fresh address space at a system-chosen address.
         let p = unsafe {
             VirtualAlloc(
@@ -391,7 +409,15 @@ mod imp {
                 PAGE_NOACCESS,
             )
         };
-        let p = NonNull::new(p.cast::<u8>()).ok_or(VirtualArenaError::ReserveFailed)?;
+        let allocation_base =
+            NonNull::new(p.cast::<u8>()).ok_or(VirtualArenaError::ReserveFailed)?;
+        let p = if huge_hint {
+            let offset = allocation_base.as_ptr().align_offset(HUGE_PAGE);
+            // SAFETY: u8 stride, power-of-two alignment and HUGE_PAGE slack.
+            unsafe { allocation_base.add(offset) }
+        } else {
+            allocation_base
+        };
         if guard_page {
             // SAFETY: `[len, len + VIRTUAL_PAGE)` is the trailing guard page
             // inside our owned reservation. Commit and explicitly mark it
@@ -407,19 +433,20 @@ mod imp {
             };
             if committed.is_null() || protected == 0 {
                 // SAFETY: releasing the reservation we just created.
-                unsafe { VirtualFree(p.as_ptr().cast(), 0, MEM_RELEASE) };
+                unsafe { VirtualFree(allocation_base.as_ptr().cast(), 0, MEM_RELEASE) };
                 return Err(VirtualArenaError::ReserveFailed);
             }
         }
         // Large pages need SeLockMemoryPrivilege and are committed eagerly
         // (MEM_LARGE_PAGES), which defeats lazy reservation: not attempted.
         let huge = if huge_hint {
-            HugePageStatus::Unsupported
+            HugePageStatus::AlignedOnly
         } else {
             HugePageStatus::NotRequested
         };
         Ok(Reserved {
             base: p,
+            allocation_base,
             mapping_len,
             kind: VirtualBackingKind::VirtualAlloc,
             huge,
@@ -451,6 +478,93 @@ mod imp {
     pub unsafe fn unreserve(base: NonNull<u8>, _len: usize, _kind: VirtualBackingKind) {
         // SAFETY: caller contract; MEM_RELEASE requires size 0.
         unsafe { VirtualFree(base.as_ptr().cast(), 0, MEM_RELEASE) };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{COMMIT_STEP, Reservation};
+        use super::*;
+
+        const MEM_FREE: u32 = 0x10000;
+
+        // The Win32 MEMORY_BASIC_INFORMATION layout. The partition field
+        // is present on 64-bit Windows only.
+        #[repr(C)]
+        #[derive(Default)]
+        struct MemoryInfo {
+            base: usize,
+            allocation_base: usize,
+            allocation_protect: u32,
+            #[cfg(target_pointer_width = "64")]
+            partition_id: u16,
+            region_size: usize,
+            state: u32,
+            protect: u32,
+            kind: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualQuery(address: *const c_void, info: *mut MemoryInfo, len: usize) -> usize;
+        }
+
+        fn query(address: usize) -> MemoryInfo {
+            let mut info = MemoryInfo::default();
+            let size = size_of::<MemoryInfo>();
+            // SAFETY: VirtualQuery inspects the mapping without reading
+            // the target memory, including for free and inaccessible pages.
+            let written = unsafe { VirtualQuery(address as *const c_void, &mut info, size) };
+            assert_eq!(written, size, "{}", std::io::Error::last_os_error());
+            info
+        }
+
+        #[test]
+        fn windows_reservation_page_states() {
+            let len = HUGE_PAGE + VIRTUAL_PAGE;
+            let mut reservation = Reservation::new(len, true, true).unwrap();
+            let base = reservation.base().as_ptr().addr();
+            let original = reservation.allocation_base.as_ptr().addr();
+            assert_eq!(base % HUGE_PAGE, 0);
+            assert_eq!(query(base).allocation_base, original);
+            assert_eq!(query(base).state, MEM_RESERVE);
+            let check_guard = || {
+                let guard = query(base + len);
+                assert_eq!(guard.allocation_base, original);
+                assert_eq!(guard.base, base + len);
+                assert_eq!(guard.region_size, VIRTUAL_PAGE);
+                assert_eq!(guard.state, MEM_COMMIT);
+                assert_eq!(guard.protect, PAGE_NOACCESS);
+            };
+            check_guard();
+            assert!(reservation.commit(1));
+            let prefix = query(base);
+            assert_eq!(prefix.state, MEM_COMMIT);
+            assert_eq!(prefix.protect, PAGE_READWRITE);
+            assert_eq!(prefix.region_size, COMMIT_STEP);
+            assert_eq!(query(base + COMMIT_STEP).state, MEM_RESERVE);
+            assert!(reservation.commit(len));
+            check_guard();
+            let end = reservation.base().as_ptr().wrapping_add(len - 1);
+            // SAFETY: the last usable byte is committed and exclusively
+            // owned. No borrows survive the decommit.
+            unsafe {
+                end.write_volatile(1);
+                reservation.release_tail(VIRTUAL_PAGE);
+            }
+            assert_eq!(query(base).region_size, VIRTUAL_PAGE);
+            assert_eq!(query(base + VIRTUAL_PAGE).state, MEM_RESERVE);
+            assert_eq!(query(base + len - 1).state, MEM_RESERVE);
+            check_guard();
+            assert!(reservation.commit(len));
+            // SAFETY: recommit succeeded, so the byte is readable again.
+            assert_eq!(unsafe { end.read_volatile() }, 0);
+            check_guard();
+            drop(reservation);
+            // Run this test in its own process in CI so another arena
+            // test cannot reuse the address between release and query.
+            assert_eq!(query(original).state, MEM_FREE);
+            assert_eq!(query(base + len).state, MEM_FREE);
+        }
     }
 }
 

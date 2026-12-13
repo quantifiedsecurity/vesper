@@ -1,7 +1,7 @@
 // The evaluator's site table, derived from the same checked AST and Place IR
 // that supplied the program. Site instruction numbers follow serialization
 // order, including when optimized functions use new instruction ranges.
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, REGION_OPERATIONS, region_operation};
 use @vesper/check-data::types::{
     Types, TyKind, TyPass, FAIL_NAME, RESULT_NAME, RESULT_ARITY, RESULT_ERROR_ARG, default_type,
     display
@@ -52,8 +52,6 @@ const PLUS_BYTE: u8 = 43;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const DECIMAL_BASE: u64 = 10;
-// `regions::OPERATIONS`, in declaration order.
-const REGION_OPERATION_COUNT: u64 = 8;
 // `RegionBox[r, T]`: two arguments, the payload type is the second.
 const REGION_BOX_ARITY: u64 = 2;
 const REGION_BOX_ELEMENT_ARG: u64 = 1;
@@ -417,32 +415,10 @@ fn instance_key(inout l: L, name: u32, in args: ChunkSeq[u32]) -> u64 {
     inc(w(l.ctx.names.intern(in key.as_slice())))
 }
 
-// The built-in `Region` effect's operation names (`regions::OPERATIONS`).
-fn region_operation(i: u64) -> Str {
-    if i == 0 {
-        "box"
-    } else if i == 1 {
-        "get"
-    } else if i == 2 {
-        "set"
-    } else if i == 3 {
-        "take"
-    } else if i == 4 {
-        "checkpoint"
-    } else if i == 5 {
-        "rewind"
-    } else if i == 6 {
-        "commit"
-    } else {
-        "used"
-    }
-}
-
 // `regions::active`: the world's `Region` effect is the built-in one, a
 // linear effect without generics declaring exactly the region operations.
-fn region_active(in l: L) -> bool {
-    let name = l.ctx.names.lookup(in REGION_EFFECT.as_bytes());
-    if name == MISSING_NAME {
+pub fn builtin_region(in l: L, name: u32) -> bool {
+    if !l.ctx.names.spells(name, in REGION_EFFECT.as_bytes()) {
         return false;
     }
     let index = l.ast.effect_index(name);
@@ -450,10 +426,10 @@ fn region_active(in l: L) -> bool {
         return false;
     }
     let decl = l.ast.effect_decl(index);
-    if !decl.linear || decl.generic_count != 0 || decl.op_count != REGION_OPERATION_COUNT {
+    if !decl.linear || decl.generic_count != 0 || decl.op_count != REGION_OPERATIONS {
         return false;
     }
-    for i in 0..REGION_OPERATION_COUNT {
+    for i in 0..REGION_OPERATIONS {
         let op = l.ast.eop(add(decl.op_start, i));
         if !l.ctx.names.spells(op.name, in region_operation(i).as_bytes()) {
             return false;
@@ -465,7 +441,7 @@ fn region_active(in l: L) -> bool {
 // The index of the region operation `op` in `regions::OPERATIONS`, plus one
 // (0 for any other name).
 fn region_operation_word(in names: Names, op: u32) -> u64 {
-    for i in 0..REGION_OPERATION_COUNT {
+    for i in 0..REGION_OPERATIONS {
         if names.spells(op, in region_operation(i).as_bytes()) {
             return inc(i);
         }
@@ -573,11 +549,8 @@ fn handle_site(
     global: u64,
     inout s: Sites
 ) -> bool {
-    // A user-declared `Region` effect has no region book.
-    let region = l.ctx.names.spells(h.eff_name, in REGION_EFFECT.as_bytes());
-    if region && !region_active(in l) {
-        return false;
-    }
+    // A user-declared `Region` effect dispatches ordinary clauses.
+    let region = builtin_region(in l, h.eff_name);
     let mut free = ChunkSeq::new[u64]();
     for i in 0..inc(h.op_count) {
         let mut clause_names = ChunkSeq::new[u32]();
@@ -669,7 +642,7 @@ fn region_payload_word(inout l: L, ty: u32) -> u64 {
     }
     let node = l.ctx.types.node(ty);
     if node.kind != TyKind::Named
-        || node.name != l.ctx.world.k.region_box
+        || !l.ctx.world.k.region_storage(node.name)
         || w(node.n) != REGION_BOX_ARITY
     {
         return 0;
@@ -704,10 +677,7 @@ fn call_site(
         Option::Some(found) => found,
         Option::None => return false,
     };
-    let region = l.ctx.names.spells(effect, in REGION_EFFECT.as_bytes());
-    if region && !region_active(in l) {
-        return false;
-    }
+    let region = builtin_region(in l, effect);
     let decl = l.ast.effect_index(effect);
     if decl == MISSING_DECL {
         return false;

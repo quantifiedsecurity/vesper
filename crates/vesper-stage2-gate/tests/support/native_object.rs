@@ -1463,7 +1463,10 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     assert_ne!(compile("decline_ambient_capacity"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
     assert_ne!(compile("decline_region_stale"), 0);
-    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert!(
+        read_stage2_sidecar_notes(&object)
+            .contains("E0796: region box 'b' is used after a rewind discarded its allocation")
+    );
     assert_ne!(compile("decline_explicit_handler_label"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
     assert_ne!(compile("decline_consttime_divide"), 0);
@@ -2184,7 +2187,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         assert_ne!(compile("main"), 0);
         assert!(read_stage2_sidecar_notes(&object).contains("E0303"));
     }
-    for (fixture, expected, edit) in [
+    let fixtures = [
         ("contextual_names.ves", 17, None),
         ("contextual_eff.ves", 120, None),
         ("regions/nested_functions.ves", 32, None),
@@ -2220,8 +2223,73 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
             139,
             Some(("let late = s.get(8);", "let late = s.get(4);")),
         ),
-    ] {
-        let path = repo().join("tests/fixtures").join(fixture);
+    ];
+    let regions = [
+        ("regions/slots.ves", 42),
+        ("regions/cycle.ves", 42),
+        ("regions/storage.ves", 42),
+        ("regions/unique.ves", 42),
+        ("regions/partial.ves", 42),
+        ("regions/first.ves", 42),
+        ("regions/nested.ves", 42),
+        ("regions/captured.ves", 42),
+        ("regions/generic_copy.ves", 42),
+        ("regions/explicit.ves", 42),
+        ("regions/growth.ves", 42),
+        ("regions/consumed.ves", 42),
+        ("regions/nested_take.ves", 42),
+        ("regions/reuse.ves", 42),
+        ("regions/wide.ves", 42),
+        ("regions/churn.ves", 42),
+        ("regions/weighted.ves", 42),
+        ("regions/repeated.ves", 42),
+        ("regions/balanced.ves", 42),
+        ("regions/loop_bound.ves", REGION_FAULT_STATUS),
+        ("regions/identity.ves", 42),
+        ("regions/stale_key.ves", REGION_FAULT_STATUS),
+        ("regions/stale_capture.ves", REGION_FAULT_STATUS),
+        ("regions/stale_growth.ves", REGION_FAULT_STATUS),
+        ("vesper/regions/closure_region_annotation.ves", 5),
+        ("vesper/regions/lexical_evidence.ves", 42),
+    ];
+    for (path, expected, edit) in fixtures
+        .into_iter()
+        .map(|(name, value, edit)| {
+            (
+                repo().join("tests/fixtures").join(name),
+                i32::from(value),
+                edit,
+            )
+        })
+        .chain(
+            regions
+                .into_iter()
+                .map(|(name, value)| (repo().join("tests").join(name), value, None)),
+        )
+        .chain([
+            (
+                repo().join("tests/regions/wide.ves"),
+                REGION_FAULT_STATUS,
+                Some(("r.lookup(high, fresh)", "r.lookup(high, old)")),
+            ),
+            (
+                repo().join("tests/regions/repeated.ves"),
+                REGION_FAULT_STATUS,
+                Some(("region r(104)", "region r(103)")),
+            ),
+            (
+                repo().join("tests/regions/loop_bound.ves"),
+                REGION_FAULT_STATUS,
+                Some(("store[r: Region](7u64)", "r.box(7u64)")),
+            ),
+            (
+                repo().join("tests/regions/loop_bound.ves"),
+                32,
+                Some(("region r(16)", "region r(32)")),
+            ),
+        ])
+    {
+        let fixture = path.display().to_string();
         let dest = package.join("src/lib.ves");
         if let Some((from, to)) = edit {
             let source = std::fs::read_to_string(path).unwrap();
@@ -2253,20 +2321,20 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
                 .status()
                 .unwrap()
                 .code(),
-            Some(i32::from(expected)),
+            Some(expected),
             "{fixture}"
         );
     }
-    for (fixture, expected) in [
-        (
-            "fault_bound.ves",
-            "vesper: native region fault: region bound exhausted\n",
-        ),
-        (
-            "fault_stale.ves",
-            "vesper: native region fault: region handle is stale (rewound, reset or moved out)\n",
-        ),
-    ] {
+    std::fs::copy(
+        repo().join("tests/fixtures/regions/fault_stale.ves"),
+        package.join("src/lib.ves"),
+    )
+    .unwrap();
+    assert_ne!(compile("main"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("E0796"));
+    {
+        let fixture = "fault_bound.ves";
+        let expected = "vesper: native region fault: region bound exhausted\n";
         std::fs::copy(
             repo().join("tests/fixtures/regions").join(fixture),
             package.join("src/lib.ves"),
@@ -2308,6 +2376,52 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     )
     .unwrap();
     assert_ne!(compile("main"), 0, "accepted boxes from the wrong region");
+    // The third lexical frame is the first argument to dispatch, and
+    // the third argument to weighted. Charge it for the allocation.
+    let weighted = std::fs::read_to_string(repo().join("tests/regions/weighted.ves")).unwrap();
+    let limited = weighted.replace("region third {", "region third(1) {");
+    assert_ne!(limited, weighted);
+    std::fs::write(package.join("src/lib.ves"), limited).unwrap();
+    assert_ne!(compile("main"), 0, "overcommitted a forwarded region");
+    // Replaying a loop requires both a sufficient peak bound and the
+    // original allocation stack on the back edge. A commit keeps xs.
+    let balanced = std::fs::read_to_string(repo().join("tests/regions/balanced.ves")).unwrap();
+    let short = balanced.replace("region r(48)", "region r(47)");
+    assert_ne!(short, balanced);
+    std::fs::write(package.join("src/lib.ves"), short).unwrap();
+    assert_ne!(
+        compile("main"),
+        0,
+        "overcommitted the loop's temporary slice"
+    );
+    let roomy = balanced.replace("region r(48)", "region r(512)");
+    let retained = roomy.replace("r.rewind(sink mark)", "r.commit(sink mark)");
+    assert_ne!(retained, roomy);
+    std::fs::write(package.join("src/lib.ves"), retained).unwrap();
+    assert_ne!(
+        compile("main"),
+        0,
+        "reused the committed slice on the back edge"
+    );
+    // A repeated charge needs the whole bound. The default bound cannot
+    // fit in the stack frame, including when the callee does the charging.
+    for charge in ["r.box(7u64)", "store[r: Region](7u64)"] {
+        std::fs::write(
+            package.join("src/lib.ves"),
+            format!(
+                "fn store[r: Region](n: u64) -> RegionBox[r, u64] {{ r.box(n) }}\n\
+                 fn main() -> u64 {{ region r {{ \
+                     for i in 0..4 {{ let _ = {charge}; }} r.used() \
+                 }} }}\n"
+            ),
+        )
+        .unwrap();
+        assert_ne!(
+            compile("main"),
+            0,
+            "reserved a single slot for repeated {charge}"
+        );
+    }
     std::fs::write(
         package.join("src/lib.ves"),
         "copy enum LocalError { Stop }\n\

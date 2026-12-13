@@ -8,6 +8,18 @@
 //! region r(4096) { body }    // explicit bound in bytes (1 B ..= 1 GiB)
 //!
 //! r.box(value)      -> RegionBox[r, T]   allocate `value` in region r
+//! r.ref(value)      -> RegionRef[r, T]   allocate a reference
+//! r.slice(x, ...)   -> RegionSlice[r, T] fixed homogeneous sequence
+//! r.slots(x, ...)   -> SlotArena[r, T]   fixed arena of initialized slots
+//! r.len(c)          -> u64               number of positions
+//! r.at(c, index)    -> RegionRef[r, T]   checked reference to a copy element
+//! r.key(c, i)       -> NodeId[r]         current generation of a slot
+//! r.lookup(c, key)  -> RegionRef[r, T]   validate arena and generation
+//! r.remove(c, key)  -> T                 vacate a slot, invalidate aliases
+//! r.insert(c, i, x) -> NodeId[r]         fill a vacant position
+//! A take of a unique collection moves all elements out together, as a
+//! tuple for two or more elements. For copy collections get/set operate on
+//! the first element or an indexed reference.
 //! r.get(b)          -> T                 read a copy payload
 //! r.set(b, value)   -> Unit              overwrite a copy payload in place
 //! r.take(b)         -> T                 move an affine/linear payload out
@@ -58,8 +70,8 @@
 //!   ends, by the ordinary linear exhaustion rule (E0302), and `rewind` is
 //!   rejected while a linear box of the same region is live (E0795).
 //! * Watermarks are linear and region-branded; they must be rewound or
-//!   committed. A box bound after `let m = r.checkpoint();` in the same
-//!   block cannot be used after `r.rewind(m);` (E0796).
+//!   committed. A rewind needs a local checkpoint and proof that no value
+//!   reachable afterwards depends on a discarded allocation (E0796).
 //!
 //! # Runtime
 //!
@@ -89,6 +101,65 @@ pub use vesper_syntax::parser::{MAX_REGION_CAPACITY, REGION_EFFECT, REGION_MARKE
 
 /// `RegionBox[r, T]`.
 pub const BOX_TYPE: &str = "RegionBox";
+pub const REF_TYPE: &str = "RegionRef";
+pub const SLICE_TYPE: &str = "RegionSlice";
+pub const ARENA_TYPE: &str = "SlotArena";
+pub const NODE_TYPE: &str = "NodeId";
+pub(crate) const BOX_OPERATION: &str = "box";
+pub(crate) const GET_OPERATION: &str = "get";
+pub(crate) const SET_OPERATION: &str = "set";
+pub(crate) const CHECKPOINT_OPERATION: &str = "checkpoint";
+pub(crate) const REWIND_OPERATION: &str = "rewind";
+pub(crate) const COMMIT_OPERATION: &str = "commit";
+pub(crate) const USED_OPERATION: &str = "used";
+pub(crate) const REF_OPERATION: &str = "ref";
+pub(crate) const SLICE_OPERATION: &str = "slice";
+pub(crate) const SLOTS_OPERATION: &str = "slots";
+pub(crate) const AT_OPERATION: &str = "at";
+pub(crate) const LEN_OPERATION: &str = "len";
+pub(crate) const KEY_OPERATION: &str = "key";
+pub(crate) const LOOKUP_OPERATION: &str = "lookup";
+pub(crate) const REMOVE_OPERATION: &str = "remove";
+pub(crate) const INSERT_OPERATION: &str = "insert";
+pub(crate) const RUNTIME_SYMBOLS: usize = 12;
+pub(crate) const OPEN_SYMBOL: &str = "vesper_region_open";
+pub(crate) const CLOSE_SYMBOL: &str = "vesper_region_close";
+pub(crate) const ALLOC_SYMBOL: &str = "vesper_region_alloc";
+pub(crate) const ALLOC_LINEAR_SYMBOL: &str = "vesper_region_alloc_linear";
+pub(crate) const LOAD_SYMBOL: &str = "vesper_region_load";
+pub(crate) const STORE_SYMBOL: &str = "vesper_region_store";
+pub(crate) const RELEASE_SYMBOL: &str = "vesper_region_release";
+pub(crate) const REKEY_SYMBOL: &str = "vesper_region_rekey";
+pub(crate) const CHECKPOINT_SYMBOL: &str = "vesper_region_checkpoint";
+pub(crate) const REWIND_SYMBOL: &str = "vesper_region_rewind";
+pub(crate) const COMMIT_SYMBOL: &str = "vesper_region_commit";
+pub(crate) const USED_SYMBOL: &str = "vesper_region_used";
+/// Collection handles name a word table: length, then checked child handles.
+pub(crate) const LENGTH_WORD: u64 = 0;
+pub(crate) const FIRST_ELEMENT: u64 = 1;
+/// The sign bit is never set in a live handle. Removing an element rotates
+/// its generation and reserves that handle in the table until insertion.
+pub(crate) const VACANT: u64 = 1 << (u64::BITS - 1);
+pub(crate) const INDEX_BITS: i64 = 21;
+pub(crate) const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
+pub(crate) const INVALID_HANDLE: u64 = u64::MAX;
+pub(crate) fn table_size(len: usize) -> usize {
+    (len + FIRST_ELEMENT as usize) * store::SLOT_ALIGN
+}
+
+pub(crate) fn collection(name: &str) -> bool {
+    matches!(name, SLICE_TYPE | ARENA_TYPE)
+}
+
+pub(crate) fn allocation_type(op: &str) -> Option<&'static str> {
+    match op {
+        BOX_OPERATION => Some(BOX_TYPE),
+        REF_OPERATION => Some(REF_TYPE),
+        SLICE_OPERATION => Some(SLICE_TYPE),
+        SLOTS_OPERATION => Some(ARENA_TYPE),
+        _ => None,
+    }
+}
 /// `Watermark[r]`.
 pub const WATERMARK_TYPE: &str = "Watermark";
 /// Bound of a `region r { ... }` block without an explicit capacity.
@@ -96,15 +167,24 @@ pub const DEFAULT_CAPACITY: usize = 1 << 20;
 pub(crate) const TAKE_OPERATION: &str = "take";
 
 /// Region operations, in declaration order.
-pub const OPERATIONS: [&str; 8] = [
-    "box",
-    "get",
-    "set",
+pub const OPERATIONS: [&str; 17] = [
+    BOX_OPERATION,
+    GET_OPERATION,
+    SET_OPERATION,
     TAKE_OPERATION,
-    "checkpoint",
-    "rewind",
-    "commit",
-    "used",
+    CHECKPOINT_OPERATION,
+    REWIND_OPERATION,
+    COMMIT_OPERATION,
+    USED_OPERATION,
+    REF_OPERATION,
+    SLICE_OPERATION,
+    SLOTS_OPERATION,
+    AT_OPERATION,
+    LEN_OPERATION,
+    KEY_OPERATION,
+    LOOKUP_OPERATION,
+    REMOVE_OPERATION,
+    INSERT_OPERATION,
 ];
 
 /// Declaration of the built-in effect, added to a module's World when the
@@ -221,8 +301,7 @@ fn effects_use(e: &Effects) -> bool {
 fn type_uses(t: &Type) -> bool {
     match t {
         Type::Named(n, args) => {
-            n == BOX_TYPE
-                || n == WATERMARK_TYPE
+            is_handle_name(n)
                 || (n == crate::tiled::TILED_SEQ_TYPE && args.len() == 2)
                 || args.iter().any(type_uses)
         }
@@ -370,10 +449,16 @@ pub fn row_label(t: &Type) -> Option<&str> {
         _ => None,
     }
 }
-/// `(region label, payload)` of a normalized `RegionBox`.
+/// `(region label, payload)` of a dereferenceable box or reference.
 pub fn box_parts(t: &Type) -> Option<(&str, &Type)> {
+    matches!(t.name(), BOX_TYPE | REF_TYPE)
+        .then(|| payload_parts(t))
+        .flatten()
+}
+/// Normalized, region-branded storage. A watermark carries no payload.
+pub fn payload_parts(t: &Type) -> Option<(&str, &Type)> {
     match t {
-        Type::Named(n, args) if n == BOX_TYPE => match args.as_slice() {
+        Type::Named(n, args) if is_payload_name(n) => match args.as_slice() {
             [r, payload] => Some((row_label(r)?, payload)),
             _ => None,
         },
@@ -382,8 +467,11 @@ pub fn box_parts(t: &Type) -> Option<(&str, &Type)> {
 }
 /// The region label of a normalized `Watermark`.
 pub fn watermark_label(t: &Type) -> Option<&str> {
+    handle_label(t, WATERMARK_TYPE)
+}
+fn handle_label<'a>(t: &'a Type, name: &str) -> Option<&'a str> {
     match t {
-        Type::Named(n, args) if n == WATERMARK_TYPE => match args.as_slice() {
+        Type::Named(n, args) if n == name => match args.as_slice() {
             [r] => row_label(r),
             _ => None,
         },
@@ -395,7 +483,10 @@ pub fn is_handle_type(t: &Type) -> bool {
     matches!(t, Type::Named(n, _) if is_handle_name(n))
 }
 pub fn is_handle_name(n: &str) -> bool {
-    n == BOX_TYPE || n == WATERMARK_TYPE
+    is_payload_name(n) || matches!(n, WATERMARK_TYPE | NODE_TYPE)
+}
+pub fn is_payload_name(n: &str) -> bool {
+    matches!(n, BOX_TYPE | REF_TYPE | SLICE_TYPE | ARENA_TYPE)
 }
 
 /// Rewrites source region arguments (`RegionBox[r, T]`, `Watermark[r]`,
@@ -443,11 +534,22 @@ pub fn normalize(t: &Type, labels: &BTreeMap<String, String>) -> Type {
                 .map(|(p, t)| (*p, normalize(t, labels)))
                 .collect(),
             result: Box::new(normalize(result, labels)),
-            effects: effects.clone(),
+            effects: normalize_effects(effects, labels),
             mode: *mode,
         },
+        Type::Row(effects) => Type::Row(normalize_effects(effects, labels)),
         _ => t.clone(),
     }
+}
+
+fn normalize_effects(row: &Effects, labels: &BTreeMap<String, String>) -> Effects {
+    let mut row = row.clone();
+    for effect in &mut row.instances {
+        for arg in &mut effect.args {
+            *arg = normalize(arg, labels);
+        }
+    }
+    row
 }
 
 /// A region argument as written in source: the parser reads the lower-case
@@ -489,7 +591,7 @@ pub fn validate_type(t: &Type, span: Span) -> Option<Vec<Diagnostic>> {
     if !is_handle_name(n) {
         return None;
     }
-    let arity = if n == BOX_TYPE { 2 } else { 1 };
+    let arity = if is_payload_name(n) { 2 } else { 1 };
     let mut out = vec![];
     if args.len() != arity {
         out.push(
@@ -498,8 +600,10 @@ pub fn validate_type(t: &Type, span: Span) -> Option<Vec<Diagnostic>> {
                 format!("{n} expects {arity} type arguments, found {}", args.len()),
                 span,
             )
-            .with_help(if n == BOX_TYPE {
-                "write RegionBox[r, T] for a T allocated in region r"
+            .with_help(if is_payload_name(n) {
+                "supply the region label followed by the payload type"
+            } else if n == NODE_TYPE {
+                "write NodeId[r] for a slot key in region r"
             } else {
                 "write Watermark[r] for a checkpoint of region r"
             }),
@@ -572,8 +676,11 @@ pub fn mismatch(expected: &Type, actual: &Type, span: Span) -> Option<Diagnostic
         return None;
     }
     let cross = matches!(
-        (box_parts(expected), box_parts(actual)),
+        (payload_parts(expected), payload_parts(actual)),
         (Some((a, _)), Some((b, _))) if a != b
+    ) || matches!(
+        (handle_label(expected, NODE_TYPE), handle_label(actual, NODE_TYPE)),
+        (Some(a), Some(b)) if a != b
     ) || matches!(
         (watermark_label(expected), watermark_label(actual)),
         (Some(a), Some(b)) if a != b
@@ -605,8 +712,7 @@ pub fn mismatch(expected: &Type, actual: &Type, span: Span) -> Option<Diagnostic
 
 // ----- post-check flow rule ---------------------------------------------------
 
-/// Rules checked on the typed World after the core checker: use of a box
-/// after a rewind past its allocation (E0796).
+/// Require a local proof for every rewind, including callees and closures.
 pub fn check_world(world: &crate::check::World) -> Vec<Diagnostic> {
     if !active(world) {
         return vec![];
@@ -614,9 +720,17 @@ pub fn check_world(world: &crate::check::World) -> Vec<Diagnostic> {
     let mut out = vec![];
     for f in world.functions.values() {
         if let Some(body) = &f.body {
+            let mut proven = std::collections::BTreeSet::new();
             visit_expr(body, &mut |e| {
                 if let ExprKind::Block { statements, tail } = &e.kind {
-                    rewind_flow(world, statements, tail.as_deref(), &mut out);
+                    rewind_flow(world, statements, tail.as_deref(), &mut proven, &mut out);
+                }
+                if let Some((REWIND_OPERATION, _)) = mark_operation(world, e)
+                    && !proven.contains(&e.span.start)
+                {
+                    out.push(Diagnostic::new("E0796",
+                        "rewind requires a checkpoint acquired and consumed directly in the same block",
+                        e.span.clone()));
                 }
             });
         }
@@ -626,19 +740,156 @@ pub fn check_world(world: &crate::check::World) -> Vec<Diagnostic> {
 fn ty_of<'a>(world: &'a crate::check::World, e: &Expr) -> Option<&'a Type> {
     world.types.get(&(e.span.start, e.span.end))
 }
-/// Straight-line rewind analysis of one block: the boxes of region `c` bound
-/// by `let` after `let m = r.checkpoint();` are dead after `r.rewind(m);`.
+fn mark_operation<'a>(world: &crate::check::World, e: &'a Expr) -> Option<(&'a str, &'a Expr)> {
+    let ExprKind::Call { callee, args, .. } = &e.kind else {
+        return None;
+    };
+    let ExprKind::Field(_, op) = &callee.kind else {
+        return None;
+    };
+    let [arg] = args.as_slice() else { return None };
+    watermark_label(ty_of(world, &arg.expr)?)?;
+    Some((op, &arg.expr))
+}
+
+/// A cut in a lexical block. Values created between the cut and the rewind
+/// that can reach the region are treated as young unless proven aliases of
+/// an older binding. Reject writes through which they could escape the cut.
+#[cfg_attr(test, derive(Clone))]
+struct Cut {
+    cap: Effect,
+    young: std::collections::BTreeSet<String>,
+    writes: Vec<Span>,
+}
+
+impl Cut {
+    fn branded(&self, world: &crate::check::World, value: &Expr) -> bool {
+        ty_of(world, value).is_some_and(|ty| crate::check::contains_capability(ty, &self.cap))
+    }
+
+    fn observe(&mut self, world: &crate::check::World, value: &Expr) {
+        visit_expr(value, &mut |e| {
+            // A pure closure can retain a handle without reading through
+            // it. Its function type then hides the brand, even if that
+            // closure later escapes inside an otherwise plain aggregate.
+            if let ExprKind::Closure { body, .. } = &e.kind
+                && !self.branded(world, e)
+            {
+                let free = crate::check::free_names(e);
+                let mut captures = false;
+                visit_expr(body, &mut |use_site| {
+                    if let ExprKind::Name(name) = &use_site.kind
+                        && free.contains(name)
+                        && self.branded(world, use_site)
+                    {
+                        captures = true;
+                    }
+                });
+                if captures {
+                    self.writes.push(e.span.clone());
+                }
+            }
+            let can_escape = match &e.kind {
+                ExprKind::Assign(_, _, rhs) => self.branded(world, rhs),
+                ExprKind::Call { callee, args, .. } => {
+                    let stores = matches!(&callee.kind, ExprKind::Field(_, op)
+                        if matches!(op.as_str(), SET_OPERATION | INSERT_OPERATION));
+                    // A closure may already capture an older cell. Method
+                    // receivers can carry an implicit mutable borrow.
+                    let captured = self.branded(world, callee)
+                        && !matches!(&callee.kind, ExprKind::Name(n) if world.functions.contains_key(n))
+                        && !matches!(callee.kind, ExprKind::Field(..));
+                    let receiver = matches!(&callee.kind, ExprKind::Field(object, _) if self.branded(world, object));
+                    captured
+                        || args.iter().enumerate().any(|(i, a)| {
+                            if !self.branded(world, &a.expr) {
+                                return false;
+                            }
+                            // An inout call may replace its argument. A callee
+                            // receiving a handle to branded storage may also
+                            // mutate that storage through the region capability.
+                            a.pass == Pass::Inout
+                                || receiver
+                                || (stores && i + 1 == args.len())
+                                || (matches!(callee.kind, ExprKind::Name(_))
+                                    && ty_of(world, &a.expr)
+                                        .is_some_and(|t| contains_storage_of(t, &self.cap)))
+                        })
+                }
+                ExprKind::Handle {
+                    state: Some((_, init)),
+                    ..
+                } => self.branded(world, init),
+                _ => false,
+            };
+            if can_escape {
+                self.writes.push(e.span.clone());
+            }
+        });
+    }
+
+    // All pattern components see the same pre-binding scope.
+    fn bindings(
+        &self,
+        world: &crate::check::World,
+        pat: &Pattern,
+        value: &Expr,
+        out: &mut Vec<(String, bool)>,
+    ) {
+        if let (PatternKind::Tuple(ps), ExprKind::Tuple(vs)) = (&pat.kind, &value.kind) {
+            for (p, v) in ps.iter().zip(vs) {
+                self.bindings(world, p, v, out);
+            }
+            return;
+        }
+        let young = match &value.kind {
+            ExprKind::Name(source) => self.young.contains(source),
+            _ => self.branded(world, value),
+        };
+        out.extend(pattern_binds(pat).into_iter().map(|name| (name, young)));
+    }
+
+    fn bind(&mut self, world: &crate::check::World, pat: &Pattern, value: &Expr) {
+        let mut bindings = Vec::new();
+        self.bindings(world, pat, value, &mut bindings);
+        // Shadow the old scope before installing any component. If the
+        // pattern repeats a name, keep every possible young origin, as
+        // Stage 2 does when it appends the pending rows in rewind.ves.
+        for (name, _) in &bindings {
+            self.young.remove(name);
+        }
+        self.young.extend(
+            bindings
+                .into_iter()
+                .filter_map(|(name, young)| young.then_some(name)),
+        );
+    }
+}
+
+fn contains_storage_of(t: &Type, cap: &Effect) -> bool {
+    if let Some((_, payload)) = payload_parts(t) {
+        return crate::check::contains_capability(payload, cap);
+    }
+    match t {
+        Type::Tuple(ts) | Type::Named(_, ts) => ts.iter().any(|t| contains_storage_of(t, cap)),
+        Type::Function { .. } => crate::check::contains_capability(t, cap),
+        _ => false,
+    }
+}
+
 fn rewind_flow(
     world: &crate::check::World,
     statements: &[Statement],
     tail: Option<&Expr>,
+    proven: &mut std::collections::BTreeSet<usize>,
     out: &mut Vec<Diagnostic>,
 ) {
-    // mark name -> (region capability, boxes bound since)
-    let mut marks: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
-    // dead box name -> span of the rewind that invalidated it
+    let mut marks: BTreeMap<String, Cut> = BTreeMap::new();
     let mut dead: BTreeMap<String, Span> = BTreeMap::new();
     let report = |e: &Expr, dead: &BTreeMap<String, Span>, out: &mut Vec<Diagnostic>| {
+        if dead.is_empty() {
+            return;
+        }
         let used = crate::check::free_names(e);
         for (name, rewind) in dead {
             if used.contains(name) {
@@ -658,59 +909,71 @@ fn rewind_flow(
             }
         }
     };
-    for s in statements {
-        match s {
-            Statement::Let { pat, value, .. } => {
-                report(value, &dead, out);
-                let names = pattern_binds(pat);
-                for n in &names {
-                    dead.remove(n);
-                    marks.remove(n);
-                    for (_, boxes) in marks.values_mut() {
-                        boxes.retain(|b| b != n);
-                    }
-                }
-                let ty = ty_of(world, value);
-                if let [name] = names.as_slice() {
-                    if let Some(label) = ty.and_then(watermark_label) {
-                        marks.insert(name.clone(), (label.to_owned(), vec![]));
-                    } else if let Some((label, _)) = ty.and_then(box_parts) {
-                        // An alias of an existing box dies with it; any other
-                        // box-typed value may be a fresh allocation.
-                        let alias = match &value.kind {
-                            ExprKind::Name(source) => Some(source),
-                            _ => None,
-                        };
-                        for (region, boxes) in marks.values_mut() {
-                            let fresh = match alias {
-                                Some(source) => boxes.contains(source),
-                                None => region == label,
-                            };
-                            if fresh {
-                                boxes.push(name.clone());
-                            }
-                        }
-                    }
-                }
+    let values = statements
+        .iter()
+        .map(|s| match s {
+            Statement::Let { pat, value, .. } => (Some(pat), value),
+            Statement::Expr(e) => (None, e),
+        })
+        .chain(tail.map(|e| (None, e)));
+    for (pat, e) in values {
+        report(e, &dead, out);
+        let operation = mark_operation(world, e);
+        if let Some((COMMIT_OPERATION, arg)) = operation
+            && let ExprKind::Name(mark) = &arg.kind
+        {
+            marks.remove(mark);
+        }
+        if let Some((REWIND_OPERATION, arg)) = operation
+            && let ExprKind::Name(mark) = &arg.kind
+            && let Some(cut) = marks.remove(mark)
+        {
+            proven.insert(e.span.start);
+            #[cfg(test)]
+            proof::record_cut(&cut);
+            for write in cut.writes {
+                out.push(
+                    Diagnostic::new(
+                        "E0796",
+                        "a write may retain a post-checkpoint region handle",
+                        write,
+                    )
+                    .with_related(e.span.clone(), "rewind discards this storage"),
+                );
             }
-            Statement::Expr(e) => {
-                report(e, &dead, out);
-                if let ExprKind::Call { callee, args, .. } = &e.kind
-                    && let ExprKind::Field(_, op) = &callee.kind
-                    && op == "rewind"
-                    && let [arg] = args.as_slice()
-                    && let ExprKind::Name(mark) = &arg.expr.kind
-                    && let Some((_, boxes)) = marks.remove(mark)
-                {
-                    for b in boxes {
-                        dead.insert(b, e.span.clone());
-                    }
-                }
+            for name in cut.young {
+                dead.insert(name, e.span.clone());
             }
         }
-    }
-    if let Some(t) = tail {
-        report(t, &dead, out);
+        for cut in marks.values_mut() {
+            cut.observe(world, e);
+            if let Some(pat) = pat {
+                cut.bind(world, pat, e);
+            }
+        }
+        let Some(pat) = pat else { continue };
+        for n in pattern_binds(pat) {
+            dead.remove(&n);
+            marks.remove(&n);
+        }
+        if let PatternKind::Bind(name) = &pat.kind
+            && let Some(label) = ty_of(world, e).and_then(watermark_label)
+            && let ExprKind::Call { callee, .. } = &e.kind
+            && matches!(&callee.kind, ExprKind::Field(_, op) if op == CHECKPOINT_OPERATION)
+        {
+            marks.insert(
+                name.clone(),
+                Cut {
+                    cap: Effect {
+                        label: Some(label.into()),
+                        name: REGION_EFFECT.into(),
+                        args: vec![],
+                    },
+                    young: Default::default(),
+                    writes: vec![],
+                },
+            );
+        }
     }
 }
 pub(crate) fn pattern_binds(p: &Pattern) -> Vec<String> {
@@ -726,4 +989,6 @@ pub(crate) fn pattern_binds(p: &Pattern) -> Vec<String> {
 
 pub mod generics;
 pub mod native_runtime;
+#[cfg(test)]
+pub(crate) mod proof;
 pub mod store;

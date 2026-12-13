@@ -3,8 +3,8 @@
 
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, Types};
-use @vesper/check-data::world::{Adt, constructor};
+use @vesper/check-data::types::{TyKind, TyMode, Types};
+use @vesper/check-data::world::{Adt, constructor, bounds_new, mode_of};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper-std/toml::debug::{put_debug_str};
@@ -28,9 +28,9 @@ use self::wide::{
     shift_wide, signed_of
 };
 use self::machine::{
-    C_RET, EC_EFFECT, EC_KEY, EC_LABEL, EC_PAYLOAD, Fr, HS_REGION, M, NONE32, NONE64,
+    BOUND_WORDS, C_RET, EC_EFFECT, EC_KEY, EC_LABEL, EC_PAYLOAD, Fr, HS_REGION, M, NONE32, NONE64,
     TYPE_DEPTH_LIMIT, T_BOOL, T_DATA, T_F32, T_F64, T_STR, T_TUPLE, Val, agg, binding, decline,
-    fail, field_index, find_target, item, kid, make, push_kid, put, put_sym, site, site_word,
+    fail, field_index, find_target, func, item, kid, make, push_kid, put, put_sym, site, site_word,
     stack_at, u64_val, undef, unit, val_at
 };
 
@@ -52,6 +52,20 @@ const RO_CHECKPOINT: u64 = 5;
 const RO_REWIND: u64 = 6;
 const RO_COMMIT: u64 = 7;
 const RO_USED: u64 = 8;
+const RO_REF: u64 = 9;
+const RO_SLICE: u64 = 10;
+const RO_SLOTS: u64 = 11;
+const RO_AT: u64 = 12;
+const RO_LEN: u64 = 13;
+const RO_KEY: u64 = 14;
+const RO_LOOKUP: u64 = 15;
+const RO_REMOVE: u64 = 16;
+const RO_INSERT: u64 = 17;
+const INSERT_VALUE: u64 = 2;
+const BOX_INDEX_MASK: u64 = 4294967295;
+const GENERATION_STEP: u64 = 4294967296;
+const STALE_HANDLE: Str = "region handle is stale (rewound, reset or moved out)";
+const UNKNOWN_HANDLE: Str = "region handle does not belong to this region";
 // `store::MAX_ALLOCATIONS`, `store::MAX_CHECKPOINTS` and `store::SLOT_ALIGN`.
 const REGION_MAX_ALLOCATIONS: u64 = 1048576;
 const REGION_MAX_CHECKPOINTS: u64 = 256;
@@ -70,6 +84,10 @@ pub copy struct Rb {
     serial: u64,
     value: Val,
     present: bool,
+    generation: u64,
+    vacant: bool,
+    base: u64,
+    len: u64,
 }
 
 // A watermark: its region, its book serial and whether it was not yet
@@ -145,6 +163,31 @@ fn region_open(inout machine: M, id: u64, capacity: u64) {
     machine.book_ids.push(id);
 }
 
+fn close_book(inout machine: M) {
+    match machine.books.pop() {
+        Option::Some(book) => {
+            let live = book_stats(in book).live_linear;
+            if live != 0 && !machine.failed && !machine.declined {
+                machine.failed = true;
+                machine.message.clear();
+                push_decimal(inout machine.message, live);
+                put(inout machine.message, " linear region payload(s) are still live");
+            }
+        },
+        Option::None => {},
+    }
+    machine.book_ids.truncate(wrapping_sub(machine.book_ids.len(), 1));
+}
+
+pub fn region_finish(inout machine: M) {
+    loop {
+        if machine.books.len() == 0 {
+            break;
+        }
+        close_book(inout machine);
+    }
+}
+
 // `region_end`: a region block's handler returned, so its region closes.
 pub fn region_end(inout machine: M, handler: Fr) {
     if site_word(in machine, add(handler.func_index, HS_REGION)) == 0 {
@@ -155,11 +198,7 @@ pub fn region_end(inout machine: M, handler: Fr) {
         return;
     }
     lift_book(inout machine, index);
-    match machine.books.pop() {
-        Option::Some(book) => {},
-        Option::None => {},
-    }
-    machine.book_ids.truncate(wrapping_sub(machine.book_ids.len(), 1));
+    close_book(inout machine);
 }
 
 // `Regions::open` of block `id` of the handler at stack index `found` when
@@ -224,6 +263,10 @@ pub fn region_charge(inout machine: M, id: u64, size: u64) {
                 slot: slot,
                 serial: serial,
                 value: undef(),
+                generation: 0,
+                vacant: false,
+                base: 0,
+                len: 0,
                 present: true
             });
         },
@@ -335,7 +378,18 @@ fn region_index(inout machine: M, value: Val, ty: u32, id: u64) -> u64 {
 fn rb_at(in machine: M, index: u64) -> Rb {
     match machine.rboxes.try_get(index) {
         Option::Some(found) => found,
-        Option::None => Rb { region: 0, slot: 0, serial: 0, value: undef(), present: false },
+        Option::None =>
+            Rb {
+                region: 0,
+                slot: 0,
+                serial: 0,
+                value: undef(),
+                present: false,
+                generation: 0,
+                vacant: false,
+                base: 0,
+                len: 0
+            },
     }
 }
 
@@ -381,7 +435,7 @@ fn region_mark(inout machine: M, id: u64, index: u64) -> u64 {
 // `region_perform`: operation `code` of the region effect call at site
 // `at`, on the region block its capability names; the value returns to the
 // suspended caller.
-pub fn region_perform(inout machine: M, at: u64, code: u64) {
+pub fn region_perform(inout machine: M, at: u64, code: u64, ty: u32) {
     let found = find_target(
         inout machine,
         n32(site_word(in machine, add(at, EC_EFFECT))),
@@ -415,7 +469,7 @@ pub fn region_perform(inout machine: M, at: u64, code: u64) {
             return;
         },
     };
-    let value = region_op(inout machine, inout book, at, code, id);
+    let value = region_op(inout machine, inout book, at, code, id, ty);
     machine.books.push(sink book);
     if machine.failed || machine.declined {
         return;
@@ -424,78 +478,239 @@ pub fn region_perform(inout machine: M, at: u64, code: u64) {
     machine.control = C_RET;
 }
 
-fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64) -> Val {
-    let arg = val_at(in machine.arg_vals, 0);
-    let box_sym = machine.ctx.world.k.region_box;
-    let mark_sym = machine.ctx.world.k.watermark;
-    if code == RO_BOX {
-        let payload = site_word(in machine, add(at, EC_PAYLOAD));
+fn allocate_record(
+    inout machine: M,
+    inout book: Book,
+    id: u64,
+    value: Val,
+    bytes: u64,
+    linear: bool,
+    base: u64,
+    len: u64
+) -> u64 {
+    if machine.rboxes.len() > BOX_INDEX_MASK {
+        fail(inout machine, "region bound exhausted: too many handles");
+        return NONE64;
+    }
+    let mut placed = book_alloc(inout book, bytes, SLOT_ALIGN, KIND_BYTES, 0, linear, 0, 0);
+    match placed {
+        Placed::Need { cap, align } => {
+            placed = book_alloc(
+                inout book,
+                bytes,
+                SLOT_ALIGN,
+                KIND_BYTES,
+                0,
+                linear,
+                REGION_CHUNK_BASE,
+                cap
+            );
+        },
+        _ => {},
+    }
+    match placed {
+        Placed::Done { slot, serial, addr, pending } => {
+            let index = machine.rboxes.len();
+            machine.rboxes.push(Rb {
+                region: id,
+                slot: slot,
+                serial: serial,
+                value: value,
+                present: true,
+                generation: 0,
+                vacant: false,
+                base: base,
+                len: len
+            });
+            return index;
+        },
+        Placed::Need { cap, align } =>
+            region_fail(inout machine, "region bound exhausted: ", Fault::SizeOverflow, false),
+        Placed::Fail(f) => region_fail(inout machine, "region bound exhausted: ", f, false),
+    }
+    NONE64
+}
+
+fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u32) -> Val {
+    let sym = machine.ctx.types.name(ty);
+    let collection = machine.ctx.world.k.region_collection(sym);
+    let count = machine.arg_vals.len();
+    // The allocating function's bounds determine ownership, even when the
+    // layout must be recovered from the value (e.g. T: mod copy).
+    let mut bounds = bounds_new();
+    let cursor = func(in machine, machine.frame.func_index).bounds_at;
+    for i in 0..machine.program.op(cursor) {
+        let pair = add(inc(cursor), wrapping_mul(i, BOUND_WORDS));
+        bounds.set(n32(machine.program.op(pair)), wrapping_u8(machine.program.op(inc(pair))));
+    }
+    let element = machine.ctx.types.arg(ty, 1);
+    let mode = mode_of(
+        inout machine.ctx.types,
+        in machine.ctx.names,
+        in machine.ctx.world,
+        element,
+        in bounds
+    );
+    let product = collection && mode != TyMode::Copy && count > 1;
+    let records = if product { 1 } else { count };
+    let payload = site_word(in machine, add(at, EC_PAYLOAD));
+    let base = machine.rboxes.len();
+    for i in 0..records {
+        let value = if product {
+            let start = machine.kids.len();
+            for j in 0..count {
+                let child = val_at(in machine.arg_vals, j);
+                push_kid(inout machine, 0, child);
+            }
+            make(inout machine, T_TUPLE, 0, start)
+        } else {
+            val_at(in machine.arg_vals, i)
+        };
         let size = if payload == 0 {
-            value_layout_size(inout machine, arg)
+            value_layout_size(inout machine, value)
         } else {
             wrapping_sub(payload, 1)
         };
         if size == NONE64 {
             return unit();
         }
-        let bytes = slot_bytes(size);
-        let mut placed = book_alloc(inout book, bytes, SLOT_ALIGN, KIND_BYTES, 0, false, 0, 0);
-        match placed {
-            Placed::Need { cap, align } => {
-                placed = book_alloc(
-                    inout book,
-                    bytes,
-                    SLOT_ALIGN,
-                    KIND_BYTES,
-                    0,
-                    false,
-                    REGION_CHUNK_BASE,
-                    cap
-                );
-            },
-            _ => {},
+        let raw = allocate_record(
+            inout machine,
+            inout book,
+            id,
+            value,
+            slot_bytes(size),
+            mode == TyMode::Linear,
+            0,
+            0
+        );
+        if raw == NONE64 {
+            return unit();
         }
-        match placed {
-            Placed::Done { slot, serial, addr, pending } => {
-                let index = machine.rboxes.len();
-                machine.rboxes.push(Rb {
-                    region: id,
-                    slot: slot,
-                    serial: serial,
-                    value: arg,
-                    present: true
-                });
-                return region_handle(inout machine, box_sym, id, index);
-            },
-            // A second chunk request (`placed`'s `SizeOverflow`).
-            Placed::Need { cap, align } =>
-                region_fail(inout machine, "region bound exhausted: ", Fault::SizeOverflow, false),
-            Placed::Fail(f) => region_fail(inout machine, "region bound exhausted: ", f, false),
+    }
+    let raw = if collection {
+        let bytes = wrapping_mul(inc(records), SLOT_ALIGN);
+        allocate_record(inout machine, inout book, id, unit(), bytes, false, base, count)
+    } else {
+        base
+    };
+    if raw == NONE64 {
+        unit()
+    } else {
+        region_handle(inout machine, sym, id, raw)
+    }
+}
+
+fn release_record(inout machine: M, inout book: Book, index: u64) {
+    let mut boxed = rb_at(in machine, index);
+    boxed.present = false;
+    let ok = machine.rboxes.try_set(index, boxed);
+    match book_release(inout book, boxed.slot, boxed.serial) {
+        Result::Ok(_) => {},
+        Result::Err(_) => fail(inout machine, STALE_HANDLE),
+    }
+}
+
+fn storage_op(inout machine: M, inout book: Book, code: u64, id: u64, arg: Val) -> Val {
+    let known = machine.ctx.world.k;
+    let sym = agg(in machine, arg).ctor;
+    let raw = region_index(inout machine, arg, sym, id);
+    let table = raw & BOX_INDEX_MASK;
+    if raw == NONE64 || !region_boxed(inout machine, in book, id, table) {
+        return unit();
+    }
+    let storage = rb_at(in machine, table);
+    let mut index = table;
+    let mut expected = raw;
+    let mut check_generation = true;
+    if known.region_collection(sym) {
+        if code == RO_LEN {
+            return u64_val(storage.len);
+        }
+        if code == RO_LOOKUP || code == RO_REMOVE {
+            let key = val_at(in machine.arg_vals, 1);
+            expected = region_index(inout machine, key, known.node_id, id);
+            index = expected & BOX_INDEX_MASK;
+            if index < storage.base || index >= add(storage.base, storage.len) {
+                fail(inout machine, STALE_HANDLE);
+                return unit();
+            }
+        } else {
+            let position = if code == RO_AT || code == RO_KEY || code == RO_INSERT {
+                val_at(in machine.arg_vals, 1).payload
+            } else {
+                0
+            };
+            if position >= storage.len {
+                fail(inout machine, UNKNOWN_HANDLE);
+                return unit();
+            }
+            index = add(storage.base, position);
+            check_generation = false;
+        }
+        if !region_boxed(inout machine, in book, id, index) {
+            return unit();
+        }
+    }
+    let mut boxed = rb_at(in machine, index);
+    let handle = boxed.generation | index;
+    if (check_generation && expected != handle) || boxed.vacant != (code == RO_INSERT) {
+        fail(inout machine, STALE_HANDLE);
+        return unit();
+    }
+    if code == RO_AT || code == RO_LOOKUP {
+        return region_handle(inout machine, known.region_ref, id, handle);
+    }
+    if code == RO_GET {
+        return boxed.value;
+    }
+    if code == RO_KEY {
+        return region_handle(inout machine, known.node_id, id, handle);
+    }
+    if code == RO_SET || code == RO_INSERT {
+        boxed.value = val_at(in machine.arg_vals, if code == RO_INSERT { INSERT_VALUE } else { 1 });
+        boxed.vacant = false;
+        let ok = machine.rboxes.try_set(index, boxed);
+        if code == RO_INSERT {
+            return region_handle(inout machine, known.node_id, id, handle);
         }
         return unit();
     }
-    if code == RO_GET || code == RO_SET || code == RO_TAKE {
-        let index = region_index(inout machine, arg, box_sym, id);
-        if index == NONE64 || !region_boxed(inout machine, in book, id, index) {
+    if code == RO_REMOVE {
+        let next = wrapping_add(boxed.generation, GENERATION_STEP);
+        if next == 0 {
+            fail(inout machine, "region bound exhausted: slot generation exhausted");
             return unit();
         }
-        let mut boxed = rb_at(in machine, index);
-        if code == RO_GET {
-            return boxed.value;
-        }
-        if code == RO_SET {
-            boxed.value = val_at(in machine.arg_vals, 1);
-            let ok = machine.rboxes.try_set(index, boxed);
-            return unit();
-        }
-        boxed.present = false;
+        boxed.generation = next;
+        boxed.vacant = true;
         let ok = machine.rboxes.try_set(index, boxed);
-        match book_release(inout book, boxed.slot, boxed.serial) {
-            Result::Ok(n) => {},
-            Result::Err(f) =>
-                fail(inout machine, "region handle is stale (rewound, reset or moved out)"),
+    } else {
+        if known.region_collection(sym) {
+            release_record(inout machine, inout book, table);
         }
-        return boxed.value;
+        release_record(inout machine, inout book, index);
+    }
+    boxed.value
+}
+
+fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty: u32) -> Val {
+    let arg = val_at(in machine.arg_vals, 0);
+    let mark_sym = machine.ctx.world.k.watermark;
+    if code == RO_BOX || code == RO_REF || code == RO_SLICE || code == RO_SLOTS {
+        return allocate_storage(inout machine, inout book, id, at, ty);
+    }
+    if code == RO_GET
+        || code == RO_SET
+        || code == RO_TAKE
+        || code == RO_AT
+        || code == RO_LEN
+        || code == RO_KEY
+        || code == RO_LOOKUP
+        || code == RO_REMOVE
+        || code == RO_INSERT
+    {
+        return storage_op(inout machine, inout book, code, id, arg);
     }
     if code == RO_CHECKPOINT {
         match book_checkpoint(inout book) {

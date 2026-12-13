@@ -1,16 +1,19 @@
 # vesper-alloc (Strata)
 
-The Strata host allocators of manuscript section 15: bounded regions with
+The Strata host allocators of manuscript chapter 13 include bounded regions with
 checked handles, region collections (`RegionVec`, `RegionString`,
 `RegionFlatTable`, `RegionSlotArena`, `RegionTiled2`), `CacheBTree`, `Tiled`,
 slabs and virtual arenas. `ARENA.md`, `FLAT.md` and `TILED.md` describe the
 collections.
 
-**Port freeze (port wave P1 lane 6, #903):** the Rust code takes bug fixes
-only. The region bookkeeping is ported to Vesper in `vesper/` (package
-`@vesper/alloc`); this package, `vesper-alloc`, runs it with the `vesper-port`
-feature. The port is 3-4.7x the Rust build, above the 1.5x flip bar, so the
-default build runs the Rust code. Library dependents (`vesper-crucible`,
-`vesper-kinetic`) link this package; the compiler links the Rust seed copy in
-`seed/` (`vesper-alloc-seed`) until the Stage 2 retirement. Report:
-`docs/parallel-results/port-p1-strata-alloc.md`.
+The library runs the monomorphic region and vector bookkeeping in
+`vesper/src/lib.ves`. The compiler bootstraps with `vesper-alloc-seed`,
+whose Rust implementation lives in `seed/src/`. The `vesper-port` feature
+remains available for compatibility. Run `aspect ci flip-gate -- vesper-alloc`
+to test both builds, compare their allocation traces and measure ABBA
+timings. Issue #7365 tracks the performance cost.
+
+On Windows, the 2 MiB hint aligns the usable base within a lazily committed
+reservation. `AlignedOnly` makes no claim about the physical page size.
+Remote frees publish batches to the owner with an atomic compare and swap.
+The owner detaches the list and sends empty nodes back to the sending shards.

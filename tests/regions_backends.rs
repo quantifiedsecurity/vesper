@@ -13,9 +13,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vesper::{check, native, parser, runtime::Runtime};
 
+const REGION_FAULT_STATUS: i32 = 70;
+
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 9] = [
+const PROGRAMS: &[(&str, &str, &str)] = &[
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -124,24 +126,105 @@ fn main() -> i64 {
 ",
         "51",
     ),
+    ("region_storage", include_str!("regions/storage.ves"), "42"),
+    (
+        "unique_collections",
+        include_str!("regions/unique.ves"),
+        "42",
+    ),
+    ("slot_reuse", include_str!("regions/slots.ves"), "42"),
+    ("cycle", include_str!("regions/cycle.ves"), "42"),
+    ("partial", include_str!("regions/partial.ves"), "42"),
+    ("first", include_str!("regions/first.ves"), "42"),
+    ("nested", include_str!("regions/nested.ves"), "42"),
+    ("captured", include_str!("regions/captured.ves"), "42"),
+    ("explicit", include_str!("regions/explicit.ves"), "42"),
+    ("growth", include_str!("regions/growth.ves"), "42"),
+    ("consumed", include_str!("regions/consumed.ves"), "42"),
+    ("nested_take", include_str!("regions/nested_take.ves"), "42"),
+    ("reuse", include_str!("regions/reuse.ves"), "42"),
+    ("wide", include_str!("regions/wide.ves"), "42"),
+    ("churn", include_str!("regions/churn.ves"), "42"),
+    ("weighted", include_str!("regions/weighted.ves"), "42"),
+    ("repeated", include_str!("regions/repeated.ves"), "42"),
+    ("balanced", include_str!("regions/balanced.ves"), "42"),
+    ("identity", include_str!("regions/identity.ves"), "42"),
+    (
+        "generic_copy",
+        include_str!("regions/generic_copy.ves"),
+        "42",
+    ),
 ];
 
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
-const FAULTS: [(&str, &str, &str); 3] = [
+const STALE: &str = "region handle is stale";
+const BOUND_EXHAUSTED: &str = "region bound exhausted";
+const FAULTS: [(&str, &str, &str); 11] = [
+    (
+        "loop_bound",
+        include_str!("regions/loop_bound.ves"),
+        BOUND_EXHAUSTED,
+    ),
+    (
+        "stale_growth",
+        include_str!("regions/stale_growth.ves"),
+        STALE,
+    ),
+    (
+        "stale_capture",
+        include_str!("regions/stale_capture.ves"),
+        STALE,
+    ),
+    ("stale_key", include_str!("regions/stale_key.ves"), STALE),
+    (
+        "retired_alias",
+        "fn main() -> i64 { region r { let s = r.slots(1, 2); let old = r.at(s, 0u64);
+         let _ = r.remove(s, r.key(s, 0u64)); let _ = r.insert(s, 0u64, 3); r.get(old) } }",
+        STALE,
+    ),
+    (
+        "retired_key",
+        "fn main() -> i64 { region r { let s = r.slots(1, 2); let old = r.key(s, 0u64);
+         let _ = r.remove(s, old); let _ = r.insert(s, 0u64, 3); r.get(r.lookup(s, old)) } }",
+        STALE,
+    ),
+    (
+        "other_arena",
+        "fn main() -> i64 { region r { let s = r.slots(1, 2); let other = r.slots(3, 4);
+         r.remove(other, r.key(s, 1u64)) } }",
+        STALE,
+    ),
+    (
+        "occupied",
+        "fn main() -> i64 { region r { let s = r.slots(1); let _ = r.insert(s, 0u64, 3); 0 } }",
+        STALE,
+    ),
+    (
+        "vacant",
+        "fn main() -> i64 { region r { let s = r.slots(1); let _ = r.remove(s, r.key(s, 0u64)); let _ = r.at(s, 0u64); 0 } }",
+        STALE,
+    ),
     (
         "fault_bound",
         include_str!("fixtures/regions/fault_bound.ves"),
-        "region bound exhausted",
+        BOUND_EXHAUSTED,
     ),
     (
-        "fault_stale",
-        include_str!("fixtures/regions/fault_stale.ves"),
-        "region handle is stale",
+        "bounds",
+        "fn main() -> i64 { region r { let c = r.slice(1, 2); r.get(r.at(c, 2u64)) } }",
+        "region handle does not belong to this region",
     ),
+];
+
+/// Escape and branding attempts and the diagnostic each one gets.
+const REJECTED: [(&str, &str); 10] = [
+    (include_str!("regions/reject_live.ves"), "E0795"),
+    (include_str!("regions/reject_capture.ves"), "E0799"),
+    (include_str!("regions/reject_repeated.ves"), "E0799"),
+    (include_str!("fixtures/regions/fault_stale.ves"), "E0796"),
     (
-        // The same fault inside a clone specialized by a region argument.
-        "fault_stale_argument",
+        // The same rejection inside a clone specialized by a region argument.
         "fn stale[r: Region]() -> i64 {
     let m = r.checkpoint();
     let (b, _) = (r.box(2), 0);
@@ -155,12 +238,8 @@ fn main() -> i64 {
     }
 }
 ",
-        "region handle is stale",
+        "E0796",
     ),
-];
-
-/// Escape and branding attempts and the diagnostic each one gets.
-const REJECTED: [(&str, &str); 5] = [
     (
         include_str!("fixtures/regions/reject_escape_struct.ves"),
         "E0791",
@@ -256,20 +335,26 @@ fn evaluator_jit_and_executables_agree() {
     if !link {
         eprintln!("no Unix C compiler driver: executables skipped");
     }
-    for (name, source, expected) in PROGRAMS {
+    for &(name, source, expected) in PROGRAMS {
         let world = accepted(name, source);
-        let mut runtime = Runtime::new(&world);
-        let evaluated = runtime
-            .run("main", vec![])
-            .unwrap_or_else(|e| panic!("{name}: {e}"))
-            .to_string();
-        let (opened, closed, open) = runtime.region_counts();
-        assert_eq!(
-            (opened, open),
-            (closed, 0),
-            "{name}: evaluator regions closed"
-        );
-        assert_eq!(evaluated, expected, "{name}: evaluator");
+        for optimize in [false, true] {
+            let mut runtime = Runtime::new(&world);
+            runtime.optimize = optimize;
+            let evaluated = runtime
+                .run("main", vec![])
+                .unwrap_or_else(|e| panic!("{name} (optimize={optimize}): {e}"))
+                .to_string();
+            let (opened, closed, open) = runtime.region_counts();
+            assert_eq!(
+                (opened, open),
+                (closed, 0),
+                "{name}: evaluator regions closed (optimize={optimize})"
+            );
+            assert_eq!(
+                evaluated, expected,
+                "{name}: evaluator (optimize={optimize})"
+            );
+        }
         let jit = native::jit(&world, "main")
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .to_string();
@@ -290,6 +375,42 @@ fn evaluator_jit_and_executables_agree() {
 }
 
 #[test]
+fn non_resuming_exit_checks_suspended_regions() {
+    // The front end rejects this program. Exercise the independent runtime
+    // backstop by sending the typed world directly to all three backends.
+    let c = checked(include_str!("regions/abandoned.ves"));
+    assert!(c.diagnostics.iter().any(|d| d.code == "E0402"));
+    const LIVE: &str = "linear region payload";
+    let mut runtime = Runtime::new(&c.world);
+    runtime.optimize = false;
+    let eval = runtime.run("main", vec![]).unwrap_err();
+    assert!(eval.contains(LIVE), "{eval}");
+    // Optimized IR independently rejects the live linear place (E0410).
+    assert!(native::jit(&c.world, "main").unwrap_err().contains("E0410"));
+    let jit = native::jit_with_options(&c.world, "main", false).unwrap_err();
+    assert!(jit.contains(LIVE), "{jit}");
+    if links_executables() {
+        let (bytes, _) = native::object_with_options(&c.world, "main", None, false).unwrap();
+        let temp = Temp::new();
+        let obj = temp.0.join("aborted.o");
+        let exe = temp.0.join("aborted");
+        std::fs::write(&obj, bytes).unwrap();
+        assert!(
+            Command::new("cc")
+                .arg(obj)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let run = Command::new(exe).output().unwrap();
+        assert_eq!(run.status.code(), Some(REGION_FAULT_STATUS));
+        assert!(String::from_utf8_lossy(&run.stderr).contains(LIVE));
+    }
+}
+
+#[test]
 fn run_time_faults_agree() {
     let link = links_executables();
     for (name, source, fault) in FAULTS {
@@ -303,7 +424,11 @@ fn run_time_faults_agree() {
         );
         if link {
             let (status, stderr) = executable(name, source);
-            assert_eq!(status, Some(70), "{name}: executable status");
+            assert_eq!(
+                status,
+                Some(REGION_FAULT_STATUS),
+                "{name}: executable status"
+            );
             assert!(
                 stderr.contains(&format!("vesper: native region fault: {fault}")),
                 "{name}: executable stderr: {stderr}"
@@ -373,4 +498,25 @@ fn rewind_drops_the_evaluator_values_it_discards() {
     assert!(regions.get(1, keep).is_ok());
     regions.close(1).unwrap();
     assert_eq!(Rc::strong_count(&payload), 1);
+}
+
+#[test]
+fn failed_linear_rewind_is_atomic_and_close_detects_abandonment() {
+    use vesper::regions::store::{RegionFault, Regions};
+    let mut storage = Regions::default();
+    storage.open(1, 64).unwrap();
+    let m = storage.checkpoint(1).unwrap();
+    let item = storage.alloc_payload(1, 8, Some(42), true).unwrap();
+    assert_eq!(storage.rewind(1, m), Err(RegionFault::LinearLive(1)));
+    assert_eq!(storage.used(1), Ok(8));
+    assert_eq!(storage.take(1, item), Ok(Some(42)));
+    storage.rewind(1, m).unwrap();
+    assert_eq!(storage.used(1), Ok(0));
+    storage.alloc_payload(1, 8, Some(1), true).unwrap();
+    assert_eq!(storage.close(1), Err(RegionFault::LinearLive(1)));
+    use vesper::regions::native_runtime as jit;
+    let id = jit::vesper_region_open(64);
+    jit::vesper_region_alloc_linear(id, 8);
+    assert_eq!(jit::finish(), Err(RegionFault::LinearLive(1)));
+    assert_eq!(jit::finish(), Ok(()));
 }

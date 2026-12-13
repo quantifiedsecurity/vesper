@@ -23,7 +23,7 @@ use self::detfloat::{is_detfloat};
 use self::deferred_resume::{DeferredPerform};
 use self::realtime::{realtime_row};
 use self::rtbus::{rtbus_row};
-use self::region::{RegionScope};
+use self::region::{RegionScope, RegionBinding, region_scope_binding};
 
 pub const FAIL_EFFECT: Str = "Fail";
 
@@ -195,6 +195,17 @@ pub fn import_symbol(imported: u64) -> Str {
     }
 }
 
+// The work list is copyable. Each route refers to an immutable range
+// of the call graph's region bindings, including their argument order.
+pub copy struct RegionRoute {
+    capability: u32,
+    capacity: u64,
+    brand: u32,
+    fail_ty: u32,
+    start: u64,
+    count: u64,
+}
+
 pub copy struct CallTarget {
     function: u64,
     imported: u64,
@@ -206,7 +217,7 @@ pub copy struct CallTarget {
     pure_arguments: u64,
     scoped_arguments: u64,
     selector: Option[ScopedCallable],
-    region: Option[RegionScope],
+    region: Option[RegionRoute],
     lexical_body: bool,
 }
 
@@ -352,6 +363,7 @@ pub struct CallGraph {
     indices: ChunkSeq[u64],
     imports: ChunkSeq[u64],
     pending: ChunkSeq[CallTarget],
+    region_bindings: ChunkSeq[RegionBinding],
     readonly_text: ChunkSeq[ReadonlyText],
     scalar_handlers: ChunkSeq[FailExit],
     lexical_owners: ChunkSeq[bool],
@@ -405,6 +417,39 @@ impl CallGraph {
         let id = self.scalar_handlers.len();
         self.scalar_handlers.push(route);
         id
+    }
+
+    pub fn region_scope_for(in self, route: RegionRoute) -> Option[RegionScope] {
+        let mut scope = region_scope_binding(route.capability, route.capacity);
+        scope.brand = route.brand;
+        scope.fail_ty = route.fail_ty;
+        for i in 0..route.count {
+            let binding = self.region_bindings.try_get(add(route.start, i))?;
+            scope.loans.push(binding);
+        }
+        Option::Some(scope)
+    }
+
+    fn same_region_scope(in self, route: RegionRoute, in scope: RegionScope) -> bool {
+        if route.capability != scope.capability
+            || route.capacity != scope.capacity
+            || route.brand != scope.brand
+            || route.fail_ty != scope.fail_ty
+            || route.count != scope.loans.len()
+        {
+            return false;
+        }
+        for i in 0..route.count {
+            let binding = scope.loan(i);
+            let other = match self.region_bindings.try_get(add(route.start, i)) {
+                Option::Some(found) => found,
+                Option::None => return false,
+            };
+            if binding.label != other.label || binding.brand != other.brand {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn bind_typed_scope(inout self, scope: TypedScope) -> u64 {
@@ -481,20 +526,14 @@ impl CallGraph {
     pub fn with_region_route(
         inout self,
         index: u64,
-        scope: RegionScope,
+        in scope: RegionScope,
         handler: Option[FailExit]
     ) -> u64 {
         for i in 0..self.pending.len() {
             if let Option::Some(target) = self.pending.try_get(i) {
                 if target.function == index && matches_region_route(target.handler, handler) {
                     if let Option::Some(other) = target.region {
-                        if other.capability == scope.capability
-                            && other.capacity == scope.capacity
-                            && other.borrowed == scope.borrowed
-                            && other.brand == scope.brand
-                            && other.borrowed_brand == scope.borrowed_brand
-                            && other.fail_ty == scope.fail_ty
-                        {
+                        if self.same_region_scope(other, in scope) {
                             return i;
                         }
                     }
@@ -502,6 +541,15 @@ impl CallGraph {
             }
         }
         let id = self.pending.len();
+        let route = RegionRoute {
+            capability: scope.capability,
+            capacity: scope.capacity,
+            brand: scope.brand,
+            fail_ty: scope.fail_ty,
+            start: self.region_bindings.len(),
+            count: scope.loans.len()
+        };
+        self.region_bindings.extend(in scope.loans.as_slice());
         self.pending.push(CallTarget {
             function: index,
             imported: NativeImport::None,
@@ -512,7 +560,7 @@ impl CallGraph {
             pure_arguments: 0,
             scoped_arguments: 0,
             selector: Option::None,
-            region: Option::Some(scope),
+            region: Option::Some(route),
             lexical_body: false
         });
         id

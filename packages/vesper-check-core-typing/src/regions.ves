@@ -6,14 +6,21 @@
 // The post-check flow rule (`regions::check_world`, E0796) is outside core
 // typing.
 
+use @vesper/check-data::names::{REGION_OPERATIONS, REGION_REWIND, REGION_COMMIT, REGION_CHECKPOINT};
+use @vesper/check-data::world::{
+    normalize_regions, has_linear_region_payload, region_label, REGION_STORAGE_ARITY
+};
+use @vesper/check-data::types::{vars_new};
 use @vesper/check-data::util::{add, n32, u32_at, w};
 use @vesper/check-data::types::{EffNode, Types, default_type, TyKind, TyMode};
 use self::exprs::{
     Ck, Ex, FROZEN_OWNED_CALLEE, Inst, actual_arg, cap_at, cap_label, effect_decl, expect_type,
-    expr, expr_expected, lookup_alias, mode, named, note_place_marker, require_effect, total_caps
+    expr, expr_expected, is_latent_request, lookup_alias, mode, named, note_place_marker,
+    require_effect, total_caps
 };
 use self::report::{
-    box_owner_error, error, region_operand_error, region_payload_error, watermark_owner_error
+    box_owner_error, error, region_arity_error, region_operand_error, region_payload_error,
+    watermark_owner_error
 };
 use self::relations::{item, refine_annotation, unresolved};
 
@@ -32,20 +39,26 @@ const TILED_REGION_ARITY: u32 = 2;
 const TILED_REGION_ARG: u64 = 1;
 
 // `regions::OPERATIONS`: the built-in effect's operations.
-const REGION_OPERATIONS: u32 = 8;
 const OP_BOX: Str = "box";
 const OP_GET: Str = "get";
 const OP_SET: Str = "set";
 const OP_TAKE: Str = "take";
-const OP_CHECKPOINT: Str = "checkpoint";
-const OP_REWIND: Str = "rewind";
-const OP_COMMIT: Str = "commit";
 const OP_USED: Str = "used";
+const OP_REF: Str = "ref";
+const OP_SLICE: Str = "slice";
+const OP_SLOTS: Str = "slots";
+const OP_AT: Str = "at";
+const OP_LEN: Str = "len";
+const OP_KEY: Str = "key";
+const OP_LOOKUP: Str = "lookup";
+const OP_REMOVE: Str = "remove";
+const OP_INSERT: Str = "insert";
 
 // Operand counts of the region operations.
 const NULLARY: u64 = 0;
 const UNARY: u64 = 1;
 const BINARY: u64 = 2;
+const TERNARY: u64 = 3;
 const UNKNOWN_ARITY: u64 = 18446744073709551615;
 
 fn region_sym(inout ck: Ck) -> u32 {
@@ -67,7 +80,7 @@ pub fn region_declared(in ck: Ck) -> bool {
         return false;
     }
     let decl = effect_decl(in ck, name);
-    if decl.name == NONE32 || decl.generic_count != 0 || decl.op_count != REGION_OPERATIONS {
+    if decl.name == NONE32 || decl.generic_count != 0 || w(decl.op_count) != REGION_OPERATIONS {
         return false;
     }
     let index = ck.ctx.world.effect_index(name);
@@ -78,7 +91,7 @@ pub fn region_declared(in ck: Ck) -> bool {
 pub fn region_active(inout ck: Ck) -> bool {
     let name = region_sym(inout ck);
     let decl = effect_decl(in ck, name);
-    if decl.name == NONE32 || decl.generic_count != 0 || decl.op_count != REGION_OPERATIONS {
+    if decl.name == NONE32 || decl.generic_count != 0 || w(decl.op_count) != REGION_OPERATIONS {
         return false;
     }
     let index = ck.ctx.world.effect_index(name);
@@ -97,27 +110,20 @@ pub fn region_row(inout ck: Ck, label: u32) -> u32 {
 // `regions::row_label`: the label (symbol + 1) of a normalized region
 // argument, or 0.
 pub fn row_label(in ck: Ck, ty: u32) -> u32 {
-    let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Row {
-        return 0;
-    }
-    let row = ck.ctx.types.row(node.r2);
-    if row.tail != 0 || row.n != 1 {
-        return 0;
-    }
-    let eff = ck.ctx.types.effect_at(w(row.a));
-    if eff.n != 0 || ck.ctx.names.lookup(in REGION_EFFECT.as_bytes()) != eff.name {
-        return 0;
-    }
-    eff.label
+    region_label(in ck.ctx.types, ck.ctx.world.k, ty)
 }
 
-fn box_type(inout ck: Ck, label: u32, payload: u32) -> u32 {
+fn storage_type(inout ck: Ck, sym: u32, label: u32, payload: u32) -> u32 {
     let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
     targs.push(region_row(inout ck, label));
     targs.push(payload);
-    let box_sym = ck.ctx.world.k.region_box;
-    ck.ctx.types.named(box_sym, in targs)
+    ck.ctx.types.named(sym, in targs)
+}
+
+fn key_type(inout ck: Ck, label: u32) -> u32 {
+    let mut args = ChunkSeq::new[u32]();
+    args.push(region_row(inout ck, label));
+    ck.ctx.types.named(ck.ctx.world.k.node_id, in args)
 }
 
 fn watermark_type(inout ck: Ck, label: u32) -> u32 {
@@ -130,7 +136,10 @@ fn watermark_type(inout ck: Ck, label: u32) -> u32 {
 // `regions::box_parts`: the region label of a normalized `RegionBox`, or 0.
 fn box_label(in ck: Ck, ty: u32) -> u32 {
     let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Named || node.name != ck.ctx.world.k.region_box || node.n != 2 {
+    if node.kind != TyKind::Named
+        || !ck.ctx.world.k.region_storage(node.name)
+        || node.n != REGION_STORAGE_ARITY
+    {
         return 0;
     }
     row_label(in ck, item(in ck.ctx.types, w(node.a)))
@@ -142,7 +151,7 @@ fn box_payload(in ck: Ck, ty: u32) -> u32 {
 }
 
 // `regions::watermark_label`, or 0.
-fn watermark_label(in ck: Ck, ty: u32) -> u32 {
+pub fn watermark_label(in ck: Ck, ty: u32) -> u32 {
     let node = ck.ctx.types.node(ty);
     if node.kind != TyKind::Named
         || node.n != 1
@@ -156,6 +165,12 @@ fn watermark_label(in ck: Ck, ty: u32) -> u32 {
 // `regions::mismatch` chooses E0792 over E0200: both sides are boxes or
 // watermarks of different regions.
 pub fn region_cross(in ck: Ck, expected: u32, actual: u32) -> bool {
+    let key = ck.ctx.world.k.node_id;
+    if ck.ctx.types.name(expected) == key && ck.ctx.types.name(actual) == key {
+        let l = row_label(in ck, ck.ctx.types.arg(expected, 0));
+        let r = row_label(in ck, ck.ctx.types.arg(actual, 0));
+        return l != 0 && r != 0 && l != r;
+    }
     let a = box_label(in ck, expected);
     let b = box_label(in ck, actual);
     if a != 0 && b != 0 && a != b {
@@ -183,77 +198,21 @@ fn tiled_label(in ck: Ck, ty: u32) -> u32 {
     row_label(in ck, item(in ck.ctx.types, add(w(node.a), TILED_REGION_ARG)))
 }
 
-// The source label (symbol + 1) a region argument spells: a plain name
-// `r`, or the parser's row variable `r`; 0 for another type.
-fn source_label(in ck: Ck, ty: u32) -> u32 {
-    let node = ck.ctx.types.node(ty);
-    if node.kind == TyKind::Named && node.n == 0 {
-        return wrapping_add(node.name, 1);
-    }
-    if node.kind == TyKind::Row {
-        let row = ck.ctx.types.row(node.r2);
-        if row.n == 0 {
-            return row.tail;
-        }
-    }
-    0
-}
-
-// `Checker::region_annotation` (`regions::normalize` with the capability
-// aliases): source region labels in `ty` become capability rows.
+// The checker stores labels as symbol + 1. A later binding shadows the
+// earlier one even in a function's nested effect arguments.
 pub fn region_annotation(inout ck: Ck, ty: u32) -> u32 {
-    let node = ck.ctx.types.node(ty);
-    if node.kind == TyKind::Named && node.n != 0 {
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for i in 0..w(node.n) {
-            let t = item(in ck.ctx.types, add(w(node.a), i));
-            args.push(region_annotation(inout ck, t));
-        }
-        let handle = node.name == ck.ctx.world.k.region_box
-            || ck.ctx.names.lookup(in WATERMARK_TYPE.as_bytes()) == node.name;
-        if handle {
-            let source = source_label(in ck, u32_at(in args, 0));
-            let cap = if source == 0 {
-                0
-            } else {
-                lookup_alias(in ck, source)
-            };
-            if cap != 0 {
-                let row = region_row(inout ck, cap);
-                let ok = args.try_set(0, row);
-            }
-        }
-        return ck.ctx.types.named(node.name, in args);
+    if ck.alias_from.len() == 0 {
+        return ty;
     }
-    if node.kind == TyKind::Tuple {
-        let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for i in 0..w(node.n) {
-            let t = item(in ck.ctx.types, add(w(node.a), i));
-            parts.push(region_annotation(inout ck, t));
+    let mut labels = vars_new();
+    for i in 0..ck.alias_from.len() {
+        let source = u32_at(in ck.alias_from, i);
+        let target = u32_at(in ck.alias_to, i);
+        if source != 0 && target != 0 {
+            labels.set(wrapping_sub(source, 1), wrapping_sub(target, 1));
         }
-        return ck.ctx.types.tuple(in parts);
     }
-    if node.kind == TyKind::Fn {
-        let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        for i in 0..w(node.n) {
-            let t = item(in ck.ctx.types, add(w(node.a), i));
-            params.push(region_annotation(inout ck, t));
-            passes.push(ck.ctx.types.param_pass(ty, i));
-        }
-        let result = region_annotation(inout ck, node.r);
-        return ck.ctx.types.mk_with(
-            TyKind::Fn,
-            node.mode,
-            node.name,
-            in params,
-            in passes,
-            result,
-            node.r2,
-            node.lit
-        );
-    }
-    ty
+    normalize_regions(inout ck.ctx.types, ck.ctx.world.k, ty, in labels)
 }
 
 // `contains_capability(t, cap)`: `ty` mentions the capability `label`.
@@ -270,11 +229,9 @@ pub fn type_contains_capability(in types: Types, ty: u32, label: u32) -> bool {
             if eff.label == label {
                 return true;
             }
-            if node.kind == TyKind::Row {
-                for j in 0..w(eff.n) {
-                    if type_contains_capability(in types, item(in types, add(w(eff.a), j)), label) {
-                        return true;
-                    }
+            for j in 0..w(eff.n) {
+                if type_contains_capability(in types, item(in types, add(w(eff.a), j)), label) {
+                    return true;
                 }
             }
         }
@@ -293,6 +250,29 @@ pub fn type_contains_capability(in types: Types, ty: u32, label: u32) -> bool {
         }
     }
     false
+}
+
+// Whether a region argument of the call being typed renames `label`.
+pub fn renamed_label(in ck: Ck, label: u32) -> bool {
+    for i in 0..ck.region_from.len() {
+        if u32_at(in ck.region_from, i) == label {
+            return true;
+        }
+    }
+    false
+}
+
+// A callee's written region label selects the caller's lexical capability.
+// Keep latent closure requests and user-defined effects on their own paths.
+// A label a region argument renames resolves through the renaming
+// (`enter_regions`, `request_label`) instead.
+pub fn labeled_region(in ck: Ck, request: Inst) -> bool {
+    request.label != 0
+        && request.arg_count == 0
+        && request.name == ck.ctx.names.lookup(in REGION_EFFECT.as_bytes())
+        && region_declared(in ck)
+        && !is_latent_request(in ck, request.label)
+        && !renamed_label(in ck, request.label)
 }
 
 // `Checker::region_capability`: the label of the region capability a
@@ -318,21 +298,36 @@ pub fn region_capability(inout ck: Ck, name: u32) -> u32 {
     0
 }
 
-fn region_arity(in ck: Ck, op: u32) -> u64 {
-    if is_op(in ck, op, OP_CHECKPOINT) || is_op(in ck, op, OP_USED) {
+fn region_arity(in ck: Ck, op: u32, count: u64) -> u64 {
+    if is_op(in ck, op, REGION_CHECKPOINT) || is_op(in ck, op, OP_USED) {
         NULLARY
+    } else if is_op(in ck, op, OP_SLICE) || is_op(in ck, op, OP_SLOTS) {
+        if count == 0 { UNARY } else { count }
     } else if is_op(in ck, op, OP_BOX)
+        || is_op(in ck, op, OP_REF)
+        || is_op(in ck, op, OP_LEN)
         || is_op(in ck, op, OP_GET)
         || is_op(in ck, op, OP_TAKE)
-        || is_op(in ck, op, OP_REWIND)
-        || is_op(in ck, op, OP_COMMIT)
+        || is_op(in ck, op, REGION_REWIND)
+        || is_op(in ck, op, REGION_COMMIT)
     {
         UNARY
-    } else if is_op(in ck, op, OP_SET) {
+    } else if is_op(in ck, op, OP_SET)
+        || is_op(in ck, op, OP_AT)
+        || is_op(in ck, op, OP_KEY)
+        || is_op(in ck, op, OP_LOOKUP)
+        || is_op(in ck, op, OP_REMOVE)
+    {
         BINARY
+    } else if is_op(in ck, op, OP_INSERT) {
+        TERNARY
     } else {
         UNKNOWN_ARITY
     }
+}
+
+pub fn known_region_op(in ck: Ck, op: u32) -> bool {
+    region_arity(in ck, op, 0) != UNKNOWN_ARITY
 }
 
 fn region_request(inout ck: Ck, cap: u32) -> Inst {
@@ -350,7 +345,7 @@ pub fn region_deref(inout ck: Ck, ex: Ex) -> u32 {
     // The rows of a dereference that Rust's region checks answer are not
     // reproduced outside the verification input: it skips them.
     let label = box_label(in ck, boxed);
-    if label == 0 {
+    if label == 0 || !ck.ctx.world.k.region_pointer(ck.ctx.types.name(boxed)) {
         if !ck.verification_region_returns {
             ck.skip = true;
             return hole;
@@ -367,11 +362,9 @@ pub fn region_deref(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     let payload = box_payload(in ck, boxed);
+    // A resolved box with its capability in scope: Rust's checker answers
+    // a non-copy payload here (`Checker::region_deref`), as this row does.
     if mode(inout ck, payload) != TyMode::Copy {
-        if !ck.verification_region_returns {
-            ck.skip = true;
-            return hole;
-        }
         error(
             inout ck,
             "E0793 dereference requires a copy region payload",
@@ -392,17 +385,22 @@ fn rest_exprs(inout ck: Ck, ex: Ex, from: u64) {
 }
 
 // Whether a live binding holds a box of the region `cap` whose payload is
-// linear (`rewind`'s E0795). This checker does not track moves, so such a
-// binding skips the function.
+// linear (E0795). Only the ownership walk knows which bindings have
+// already moved, so require its verdict before lowering.
 fn live_linear_box(inout ck: Ck, cap: u32) -> bool {
     for i in 0..ck.env.len() {
         let b = match ck.env.try_get(i) {
             Option::Some(b) => b,
             Option::None => continue,
         };
-        if box_label(in ck, b.ty) == cap
-            && mode(inout ck, box_payload(in ck, b.ty)) == TyMode::Linear
-        {
+        if has_linear_region_payload(
+            inout ck.ctx.types,
+            in ck.ctx.names,
+            in ck.ctx.world,
+            b.ty,
+            cap,
+            in ck.bounds
+        ) {
             return true;
         }
     }
@@ -413,9 +411,9 @@ fn live_linear_box(inout ck: Ck, cap: u32) -> bool {
 pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
-    let arity = region_arity(in ck, op);
+    let arity = region_arity(in ck, op, w(ex.n));
     if w(ex.n) != arity {
-        error(inout ck, "E0790", ex.start, ex.end);
+        region_arity_error(inout ck, op, arity == UNKNOWN_ARITY, arity, w(ex.n), ex.start, ex.end);
         rest_exprs(inout ck, ex, 0);
         return hole;
     }
@@ -444,14 +442,31 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
         let set = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
     }
     let mut result = hole;
-    if is_op(in ck, op, OP_BOX) {
+    let slice = is_op(in ck, op, OP_SLICE);
+    let slots = is_op(in ck, op, OP_SLOTS);
+    let length = is_op(in ck, op, OP_LEN);
+    let at = is_op(in ck, op, OP_AT);
+    let insert = is_op(in ck, op, OP_INSERT);
+    let key = is_op(in ck, op, OP_KEY);
+    let lookup = is_op(in ck, op, OP_LOOKUP);
+    let remove = is_op(in ck, op, OP_REMOVE);
+    let slot_op = key || lookup || remove || insert;
+    if is_op(in ck, op, OP_BOX) || is_op(in ck, op, OP_REF) || slice || slots {
         let arg = actual_arg(in ck, ex, 0);
         let arg_ex = ck.ex(arg.expr);
-        let hint = if box_label(in ck, expected) != 0 {
+        let mut hint = if box_label(in ck, expected) != 0 {
             box_payload(in ck, expected)
         } else {
             hole
         };
+        let shape = ck.ctx.types.node(hint);
+        if arity > UNARY
+            && shape.kind == TyKind::Tuple
+            && shape.n == ex.n
+            && mode(inout ck, hint) != TyMode::Copy
+        {
+            hint = ck.ctx.types.arg(hint, 0);
+        }
         let actual = expr_expected(inout ck, arg.expr, hint);
         if !arg.explicit {
             note_place_marker(inout ck, arg.expr, ex, actual);
@@ -475,8 +490,41 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
                 arg_ex.end
             );
         }
-        result = box_type(inout ck, cap, payload);
-    } else if is_op(in ck, op, OP_GET) || is_op(in ck, op, OP_SET) || is_op(in ck, op, OP_TAKE) {
+        for i in 1..arity {
+            let next = actual_arg(in ck, ex, i);
+            let site = ck.ex(next.expr);
+            let t = expr_expected(inout ck, next.expr, payload);
+            if !next.explicit {
+                note_place_marker(inout ck, next.expr, ex, t);
+            }
+            expect_type(inout ck, payload, t, site.start, site.end);
+        }
+        let product = if arity > UNARY && mode(inout ck, payload) != TyMode::Copy {
+            let mut parts = ChunkSeq::new[u32]();
+            for _ in 0..arity {
+                parts.push(payload);
+            }
+            ck.ctx.types.tuple(in parts)
+        } else {
+            payload
+        };
+        let sym = if slice {
+            known.region_slice
+        } else if slots {
+            known.slot_arena
+        } else if is_op(in ck, op, OP_REF) {
+            known.region_ref
+        } else {
+            known.region_box
+        };
+        result = storage_type(inout ck, sym, cap, product);
+    } else if is_op(in ck, op, OP_GET)
+        || is_op(in ck, op, OP_SET)
+        || is_op(in ck, op, OP_TAKE)
+        || length
+        || at
+        || slot_op
+    {
         let arg = actual_arg(in ck, ex, 0);
         let arg_ex = ck.ex(arg.expr);
         let boxed = expr(inout ck, arg.expr);
@@ -497,12 +545,18 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
             return hole;
         }
         let payload = box_payload(in ck, boxed);
+        if (at || length) && !known.region_collection(ck.ctx.types.name(boxed)) {
+            error(inout ck, "E0798 expected a RegionSlice or SlotArena", arg_ex.start, arg_ex.end);
+        }
+        if slot_op && ck.ctx.types.name(boxed) != known.slot_arena {
+            error(inout ck, "E0798 expected a SlotArena", arg_ex.start, arg_ex.end);
+        }
         if label != cap {
             box_owner_error(inout ck, label, op, arg_ex.start, arg_ex.end);
         }
         let payload_mode = mode(inout ck, payload);
         let take = is_op(in ck, op, OP_TAKE);
-        if !take && payload_mode != TyMode::Copy {
+        if !take && !length && payload_mode != TyMode::Copy {
             region_payload_error(
                 inout ck,
                 false,
@@ -523,7 +577,32 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
                 arg_ex.end
             );
         }
-        if is_op(in ck, op, OP_SET) {
+        if length {
+            result = named(inout ck, known.u64_);
+        } else if at || slot_op {
+            let index = actual_arg(in ck, ex, 1);
+            let site = ck.ex(index.expr);
+            let want = if lookup || remove {
+                key_type(inout ck, cap)
+            } else {
+                named(inout ck, known.u64_)
+            };
+            let actual = expr_expected(inout ck, index.expr, want);
+            expect_type(inout ck, want, actual, site.start, site.end);
+            if insert {
+                let item = actual_arg(in ck, ex, BINARY);
+                let value = ck.ex(item.expr);
+                let t = expr_expected(inout ck, item.expr, payload);
+                expect_type(inout ck, payload, t, value.start, value.end);
+            }
+            result = if key || insert {
+                key_type(inout ck, cap)
+            } else if remove {
+                payload
+            } else {
+                storage_type(inout ck, known.region_ref, cap, payload)
+            };
+        } else if is_op(in ck, op, OP_SET) {
             let value = actual_arg(in ck, ex, 1);
             let value_ex = ck.ex(value.expr);
             let t = expr_expected(inout ck, value.expr, payload);
@@ -535,9 +614,9 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
         } else {
             result = payload;
         }
-    } else if is_op(in ck, op, OP_CHECKPOINT) {
+    } else if is_op(in ck, op, REGION_CHECKPOINT) {
         result = watermark_type(inout ck, cap);
-    } else if is_op(in ck, op, OP_REWIND) || is_op(in ck, op, OP_COMMIT) {
+    } else if is_op(in ck, op, REGION_REWIND) || is_op(in ck, op, REGION_COMMIT) {
         let arg = actual_arg(in ck, ex, 0);
         let arg_ex = ck.ex(arg.expr);
         let mark = expr(inout ck, arg.expr);
@@ -553,9 +632,12 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
         } else if label == 0 && mark != hole {
             region_operand_error(inout ck, true, op, mark, arg_ex.start, arg_ex.end);
         }
-        if is_op(in ck, op, OP_REWIND) && live_linear_box(inout ck, cap) {
-            ck.skip = true;
-            return hole;
+        if is_op(in ck, op, REGION_REWIND) && live_linear_box(inout ck, cap) {
+            if !ck.check_rewind_moves {
+                ck.skip = true;
+                return hole;
+            }
+            ck.pending_rewinds.push(ex.start);
         }
         result = ck.ctx.types.unit;
     } else {

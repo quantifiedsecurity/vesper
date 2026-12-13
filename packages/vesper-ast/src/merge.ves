@@ -25,6 +25,7 @@ use self::{
     FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY,
     EX_BINARY, EX_IF, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
 };
+use self::region_calls::{Rename, RegionCall, identity, renamed, captures, hide, rename_receiver};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
 
@@ -72,11 +73,22 @@ const ITEM_CONFORMANCE: u8 = 6;
 // (`none()` for one not met yet).
 pub struct Merger {
     ast: Ast,
-    names: ChunkSeq[u32]
+    names: ChunkSeq[u32],
+    scope: Rename,
+    shift: u32,
+    captured: u32,
+    calls: ChunkSeq[RegionCall]
 }
 
 pub fn merger_new() -> Merger {
-    Merger { ast: ast_new(), names: ChunkSeq::new[u32]() }
+    Merger {
+        ast: ast_new(),
+        names: ChunkSeq::new[u32](),
+        scope: identity(),
+        shift: 0,
+        captured: none(),
+        calls: ChunkSeq::new[RegionCall]()
+    }
 }
 
 // Starts copying a module of `a`.
@@ -143,7 +155,8 @@ fn copy_types(inout m: Merger, in a: Ast, list: u32) -> u32 {
 
 fn copy_effect(inout m: Merger, in a: Ast, e: u32) -> u32 {
     let n = effect_at(in a, e);
-    let label = name(inout m, in a, n.label);
+    let raw = name(inout m, in a, n.label);
+    let label = renamed(in m.ast, m.scope, raw);
     let nm = name(inout m, in a, n.name);
     let args = copy_types(inout m, in a, n.args);
     m.ast.effect_nodes.alloc(EffectNode { label: label, name: nm, args: args }).raw()
@@ -156,7 +169,8 @@ fn copy_effects(inout m: Merger, in a: Ast, e: u32) -> u32 {
         ids.push(copy_effect(inout m, in a, list_at(in a, n.instances, i)));
     }
     let instances = make_list(inout m, in ids);
-    let tail = name(inout m, in a, n.tail);
+    let raw = name(inout m, in a, n.tail);
+    let tail = renamed(in m.ast, m.scope, raw);
     m.ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
 }
 
@@ -213,9 +227,19 @@ fn copy_pats(inout m: Merger, in a: Ast, list: u32) -> u32 {
 fn copy_pat(inout m: Merger, in a: Ast, p: u32) -> u32 {
     let n = pat_at(in a, p);
     let at = m.ast.pats.alloc(PatNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0 }).raw();
-    let mut row = PatNode { kind: n.kind, start: n.start, end: n.end, a: 0, b: 0, c: 0 };
+    let mut row = PatNode {
+        kind: n.kind,
+        start: wrapping_add(n.start, m.shift),
+        end: wrapping_add(n.end, m.shift),
+        a: 0,
+        b: 0,
+        c: 0
+    };
     if n.kind == PAT_BIND {
         row.a = name(inout m, in a, n.a);
+        if captures(in m.ast, m.scope, row.a) {
+            m.captured = row.a;
+        }
     } else if n.kind == PAT_LITERAL {
         row.a = copy_lit(inout m, in a, n.a);
         row.b = name(inout m, in a, n.b);
@@ -289,6 +313,9 @@ fn copy_projection_path(inout m: Merger, in a: Ast, path: u32) -> u32 {
 fn copy_param(inout m: Merger, in a: Ast, p: u32) -> u32 {
     let n = param_at(in a, p);
     let nm = name(inout m, in a, n.name);
+    if captures(in m.ast, m.scope, nm) {
+        m.captured = nm;
+    }
     let mut paths = ChunkSeq::new[u32]();
     for i in 0..list_len(in a, n.projections) {
         let path = list_at(in a, n.projections, i);
@@ -309,8 +336,8 @@ fn copy_param(inout m: Merger, in a: Ast, p: u32) -> u32 {
             projections: projections,
             projection_passes: projection_passes,
             ty: ty,
-            start: n.start,
-            end: n.end
+            start: wrapping_add(n.start, m.shift),
+            end: wrapping_add(n.end, m.shift)
         })
         .raw()
 }
@@ -371,8 +398,8 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
         .raw();
     let mut row = ExprNode {
         kind: n.kind,
-        start: n.start,
-        end: n.end,
+        start: wrapping_add(n.start, m.shift),
+        end: wrapping_add(n.end, m.shift),
         a: 0,
         b: 0,
         c: 0,
@@ -404,6 +431,12 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
     } else if n.kind == EX_CALL {
         row.a = copy_expr(inout m, in a, n.a);
         row.b = copy_types(inout m, in a, n.b);
+        if m.scope.labels != 0 {
+            rename_receiver(inout m.ast, m.scope, row.a);
+            if expr_at(in m.ast, row.a).kind == EX_NAME {
+                m.calls.push(RegionCall { expr: at, scope: m.scope });
+            }
+        }
         let mut ids = ChunkSeq::new[u32]();
         for i in 0..list_len(in a, n.c) {
             let arg = arg_at(in a, list_at(in a, n.c, i));
@@ -487,12 +520,26 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
             row.b = copy_pat(inout m, in a, n.b);
             row.c = copy_expr(inout m, in a, n.c);
         }
+        let outer = m.scope;
+        if outer.labels != 0 {
+            let label = effect_at(in a, n.a).label;
+            if captures(in m.ast, outer, label) {
+                m.captured = label;
+            }
+            // The handler binds its original label, even when it shadows
+            // a formal. Its state initializer was copied under outer.
+            let mut handler = effect_at(in m.ast, row.a);
+            handler.label = label;
+            m.ast.effect_nodes.set(idx_from_raw[EffectNode](row.a), handler);
+            m.scope = hide(inout m.ast, outer, label);
+        }
         row.d = copy_expr(inout m, in a, n.d);
         let mut ids = ChunkSeq::new[u32]();
         for i in 0..list_len(in a, n.e) {
             ids.push(copy_clause(inout m, in a, list_at(in a, n.e, i)));
         }
         row.e = make_list(inout m, in ids);
+        m.scope = outer;
     } else if n.kind == EX_LOOP {
         row.a = copy_expr(inout m, in a, n.a);
     } else if n.kind == EX_FOR {
@@ -571,8 +618,8 @@ fn copy_function(inout m: Merger, in a: Ast, f: u32) -> u32 {
             result: result,
             effects: effects,
             body: body,
-            start: n.start,
-            end: n.end
+            start: wrapping_add(n.start, m.shift),
+            end: wrapping_add(n.end, m.shift)
         }
     );
     at
@@ -924,10 +971,10 @@ pub fn ast_merge(in mods: ChunkSeq[Ast]) -> Ast {
 
 // Append compiler-provided definitions without renumbering the source module.
 pub fn append_items(inout a: Ast, in extra: Ast) {
-    let mut m = Merger { ast: replace(inout a, sink ast_new()), names: ChunkSeq::new[u32]() };
+    let mut m = merger_new();
+    m.ast = replace(inout a, sink ast_new());
     merge_items(inout m, in extra);
-    let Merger { ast: merged, names: _ } = m;
-    a = merged;
+    a = replace(inout m.ast, sink ast_new());
 }
 
 fn copy_name_list(inout m: Merger, in a: Ast, list: u32) -> u32 {
@@ -1015,10 +1062,57 @@ pub fn ast_merge_public(inout merged: Ast, in names: Interner, in public: ChunkS
 // generator inliner uses it to bring a generator of another module to its
 // consumer.
 pub fn copy_function_into(inout ast: Ast, in from: Ast, f: u32) -> u32 {
-    let mut m = Merger { ast: replace(inout ast, sink ast_new()), names: ChunkSeq::new[u32]() };
+    let mut m = merger_new();
+    m.ast = replace(inout ast, sink ast_new());
     begin_module(inout m, in from);
     let copied = copy_function(inout m, in from, f);
-    let Merger { ast: merged, names: _ } = m;
-    ast = merged;
+    ast = m.ast;
     copied
+}
+
+// Unlike an ordinary merge the destination starts as a clone of the
+// source: all original symbol numbers are stable. Copy only the function,
+// adding its own bounds and queueing nested calls under their lexical maps.
+pub fn copy_region_function(
+    inout ast: Ast,
+    in from: Ast,
+    f: u32,
+    instance: u32,
+    scope: Rename,
+    shift: u32,
+    inout work: ChunkSeq[RegionCall]
+) -> u32 {
+    let mut m = merger_new();
+    m.ast = replace(inout ast, sink ast_new());
+    m.scope = scope;
+    m.shift = shift;
+    m.calls = replace(inout work, sink ChunkSeq::new[RegionCall]());
+    begin_module(inout m, in from);
+    let copied = copy_function(inout m, in from, f);
+    match m.ast.fns.at(widen_u64(copied)) {
+        Option::Some(v) => {
+            let mut clone = v;
+            clone.name = instance;
+            m.ast.fns.set(idx_from_raw[FnNode](copied), clone);
+            let item = m.ast.items.alloc(ItemNode { kind: ITEM_FUNCTION, node: copied }).raw();
+            m.ast.m_items.push(item);
+            for i in 0..from.m_bounds.len() {
+                let b = from.bounds.get_or(
+                    idx_from_raw[BoundNode](from.m_bounds.try_get(i).unwrap_or(none())),
+                    BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() }
+                );
+                if b.owner == v.name {
+                    let mut bound = b;
+                    bound.owner = instance;
+                    let id = m.ast.bounds.alloc(bound).raw();
+                    m.ast.m_bounds.push(id);
+                }
+            }
+        },
+        Option::None => (),
+    }
+    let captured = m.captured;
+    work = m.calls;
+    ast = m.ast;
+    captured
 }

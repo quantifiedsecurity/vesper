@@ -506,10 +506,16 @@ fn tiled_operations_match_the_rust_lowering() {
 
 // ----------------------------------------------------------------- regions
 
+const SLOT_REUSE: &str = "tests/regions/slots.ves";
+
 /// The region fixtures of tests/regions_backends.rs and the verified
 /// codegen corpus, and one program per scalar payload type.
 fn region_programs() -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    // Removing and reinserting a slot exercises vesper_region_rekey.
+    let mut out = vec![(
+        SLOT_REUSE.to_owned(),
+        std::fs::read_to_string(repo().join(SLOT_REUSE)).unwrap(),
+    )];
     for dir in ["tests/fixtures/regions", "tests/fixtures/verified_codegen"] {
         let mut files: Vec<_> = std::fs::read_dir(repo().join(dir))
             .unwrap()
@@ -573,10 +579,17 @@ fn region_blocks_match_the_rust_lowering() {
             rejected.push(name);
             continue;
         };
+        let mut built = true;
         for optimize in [false, true] {
-            diff.add(compare(&name, &world, "main", hooks(), optimize, true));
+            let result = compare(&name, &world, "main", hooks(), optimize, true);
+            built &= result.worlds > 0;
+            diff.add(result);
         }
-        compiled.push(name);
+        if built {
+            compiled.push(name);
+        } else {
+            rejected.push(name);
+        }
     }
     let handled = HANDLED.load(Ordering::Relaxed) - before;
     eprintln!(
@@ -589,6 +602,8 @@ fn region_blocks_match_the_rust_lowering() {
         "region payload f32",
         "region payload bool",
         "tests/fixtures/regions/aggregates.ves",
+        "tests/fixtures/regions/linear_take.ves",
+        SLOT_REUSE,
     ] {
         assert!(
             compiled.iter().any(|c| c == name),

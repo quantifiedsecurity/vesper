@@ -8,11 +8,10 @@
 //!
 //! A [`ShardBlock`] is `Send`. When a thread that holds a different shard frees
 //! it, the free is appended to a per-target outgoing batch owned by the freeing
-//! shard; a full batch (64 frees by default) is appended to the origin shard's
-//! mutex-protected remote queue under one lock acquisition. The origin shard
-//! drains its queue on its allocation slow path, or explicitly. This follows the
-//! snmalloc message-passing shape; it is not lock-free (the queue is a `Mutex`),
-//! and there is no NUMA, hugepage, DMA or MPK placement.
+//! shard. Full batches are published by release CAS and the origin acquires
+//! the entire list on its slow path or an explicit drain. Empty nodes travel
+//! back to their sender on a second stack. Only claiming and parking a shard
+//! require the bookkeeping mutex.
 //!
 //! Blocks are linear owners: their only exits are [`Shard::free`],
 //! [`ShardedSlab::free_unbound`] and the [`crate::Alloc`] trait. Dropping one
@@ -42,10 +41,9 @@ use std::alloc::{self, Layout};
 use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Default number of remote frees batched per target shard before a flush.
@@ -68,7 +66,7 @@ pub struct ShardedSlabConfig {
     pub shards: usize,
     /// Physical 64 KiB slabs each shard may provision (1..=4096).
     pub max_slabs_per_shard: usize,
-    /// Remote frees batched per target before one locked append (1..=4096).
+    /// Remote frees batched per target before publication (1..=4096).
     pub remote_batch: usize,
 }
 
@@ -121,11 +119,146 @@ pub struct ShardedSlabStats {
     pub queued_remote_frees: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct RemoteFree {
     slab: u32,
     slot: u32,
     generation: u64,
+}
+
+struct Batch {
+    next: *mut Batch,
+    sender: Option<usize>,
+    len: usize,
+    entries: [RemoteFree; REMOTE_FREE_BATCH],
+}
+
+/// Keep the original allocation pointer through every reuse. A producer
+/// can observe head A, pause while A is detached and republished, then
+/// successfully link to A. No published allocation is freed until the last
+/// heap handle is gone, and we never reconstruct a Box during recycling.
+struct OwnedBatch(NonNull<Batch>);
+
+impl OwnedBatch {
+    fn try_empty() -> Option<Self> {
+        // SAFETY: Batch has nonzero size. Initialize before exposing the node.
+        let node = NonNull::new(unsafe { alloc::alloc(Layout::new::<Batch>()) }.cast::<Batch>())?;
+        let empty = Batch {
+            next: std::ptr::null_mut(),
+            sender: None,
+            len: 0,
+            entries: [RemoteFree::default(); REMOTE_FREE_BATCH],
+        };
+        // SAFETY: node is uniquely owned and has the layout of Batch.
+        unsafe { node.write(empty) };
+        Some(Self(node))
+    }
+}
+
+impl Deref for OwnedBatch {
+    type Target = Batch;
+    fn deref(&self) -> &Batch {
+        // SAFETY: only a detached node has an owner.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl DerefMut for OwnedBatch {
+    fn deref_mut(&mut self) -> &mut Batch {
+        // SAFETY: the owner is unique until publication.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for OwnedBatch {
+    fn drop(&mut self) {
+        // SAFETY: allocated by try_empty, now exclusively owned.
+        unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+    }
+}
+
+/// Producers never dereference the old head, even when retrying a CAS.
+/// Taking *all* nodes by swap avoids a pop CAS based on a stale next link.
+#[derive(Default)]
+struct BatchStack(AtomicPtr<Batch>);
+
+impl BatchStack {
+    fn push(&self, batch: OwnedBatch) {
+        let node = batch.0.as_ptr();
+        std::mem::forget(batch);
+        let mut head = self.0.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: until publication this producer exclusively owns node.
+            unsafe { (*node).next = head };
+            match self
+                .0
+                .compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(current) => head = current,
+            }
+        }
+    }
+
+    fn detach(&self) -> Batches {
+        Batches(self.0.swap(std::ptr::null_mut(), Ordering::Acquire))
+    }
+
+    /// Unbound senders need one spare at a time. Restore the rest in a
+    /// single publication unless another sender has replenished the pool.
+    fn take_spare(&self) -> Option<OwnedBatch> {
+        let mut list = self.detach();
+        let node = list.next()?;
+        if !list.0.is_null() {
+            if self
+                .0
+                .compare_exchange(
+                    std::ptr::null_mut(),
+                    list.0,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                list.0 = std::ptr::null_mut();
+            } else {
+                for spare in list {
+                    self.push(spare);
+                }
+            }
+        }
+        Some(node)
+    }
+}
+
+impl Drop for BatchStack {
+    fn drop(&mut self) {
+        drop(self.detach());
+    }
+}
+
+/// A private list detached from a stack. Each node is owned exactly once.
+#[derive(Default)]
+struct Batches(*mut Batch);
+
+// SAFETY: only the owner of the detached list can traverse or reuse it.
+unsafe impl Send for Batches {}
+
+impl Iterator for Batches {
+    type Item = OwnedBatch;
+    fn next(&mut self) -> Option<Self::Item> {
+        // The acquire swap transferred every published node to this
+        // list. Read the link before handing the node back for reuse.
+        let node = OwnedBatch(NonNull::new(self.0)?);
+        self.0 = node.next;
+        Some(node)
+    }
+}
+
+impl Drop for Batches {
+    fn drop(&mut self) {
+        self.by_ref().for_each(drop);
+    }
 }
 
 struct SlabMem {
@@ -249,7 +382,8 @@ struct ShardShared {
     claimed: AtomicBool,
     /// Parked bookkeeping while no thread claims this shard.
     parked: Mutex<Option<LocalShard>>,
-    remote: Mutex<Vec<RemoteFree>>,
+    remote: BatchStack,
+    returned: BatchStack,
     queued: AtomicUsize,
 }
 
@@ -257,23 +391,40 @@ struct Shared {
     id: ShardedSlabId,
     config: ShardedSlabConfig,
     shards: Box<[ShardShared]>,
+    unbound: BatchStack,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    // A panic while a queue lock is held leaves only plain data behind.
+    // A panic while the parking lock is held leaves only plain data behind.
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Shared {
-    fn push_remote(&self, shard: usize, frees: &mut Vec<RemoteFree>) {
-        if frees.is_empty() {
-            return;
-        }
+    fn push_remote(
+        &self,
+        shard: usize,
+        sender: usize,
+        spares: &mut Batches,
+        frees: &mut Vec<RemoteFree>,
+    ) {
         let target = &self.shards[shard];
-        let mut queue = lock(&target.remote);
-        // Capacity grows to the largest backlog seen and is then reused.
-        queue.extend(frees.drain(..));
-        target.queued.store(queue.len(), Ordering::Release);
+        for chunk in frees.chunks(REMOTE_FREE_BATCH) {
+            if spares.0.is_null() {
+                *spares = self.shards[sender].returned.detach();
+            }
+            let mut batch = spares
+                .next()
+                .or_else(OwnedBatch::try_empty)
+                .unwrap_or_else(|| alloc::handle_alloc_error(Layout::new::<Batch>()));
+            batch.sender = Some(sender);
+            batch.len = chunk.len();
+            batch.entries[..chunk.len()].copy_from_slice(chunk);
+            // Account before publishing, since a racing drain can consume
+            // this batch as soon as the CAS succeeds.
+            target.queued.fetch_add(chunk.len(), Ordering::Relaxed);
+            target.remote.push(batch);
+        }
+        frees.clear();
     }
 }
 
@@ -288,9 +439,10 @@ impl Drop for Shared {
             else {
                 continue;
             };
-            let queue = mem::take(shard.remote.get_mut().unwrap_or_else(|p| p.into_inner()));
-            for f in queue {
-                let _ = local.release(f.slab, f.slot, f.generation);
+            for batch in shard.remote.detach() {
+                for f in &batch.entries[..batch.len] {
+                    let _ = local.release(f.slab, f.slot, f.generation);
+                }
             }
             if local.live == 0 {
                 local.deallocate_all();
@@ -354,14 +506,11 @@ impl ShardedSlab {
             .try_reserve_exact(config.shards)
             .map_err(|_| SlabError::OutOfMemory)?;
         for _ in 0..config.shards {
-            let mut remote = Vec::new();
-            remote
-                .try_reserve(config.remote_batch)
-                .map_err(|_| SlabError::OutOfMemory)?;
             shards.push(ShardShared {
                 claimed: AtomicBool::new(false),
                 parked: Mutex::new(Some(LocalShard::new()?)),
-                remote: Mutex::new(remote),
+                remote: BatchStack::default(),
+                returned: BatchStack::default(),
                 queued: AtomicUsize::new(0),
             });
         }
@@ -370,6 +519,7 @@ impl ShardedSlab {
                 id,
                 config,
                 shards: shards.into_boxed_slice(),
+                unbound: BatchStack::default(),
             }),
         })
     }
@@ -427,11 +577,12 @@ impl ShardedSlab {
             index,
             local: Some(local),
             outgoing,
+            spares: Batches::default(),
             _not_sync: PhantomData,
         })
     }
 
-    /// Frees a block from a thread that holds no shard: one locked append to
+    /// Frees a block from a thread that holds no shard: one publication to
     /// the origin's remote queue. A foreign block is returned unchanged.
     pub fn free_unbound(&self, block: ShardBlock) -> Result<(), SlabOwnerError<ShardBlock>> {
         if block.heap != self.shared.id {
@@ -444,16 +595,22 @@ impl ShardedSlab {
                 error,
             });
         }
-        let mut one = Vec::new();
-        if one.try_reserve_exact(1).is_err() {
+        let Some(mut batch) = self
+            .shared
+            .unbound
+            .take_spare()
+            .or_else(OwnedBatch::try_empty)
+        else {
             return Err(SlabOwnerError {
                 owner: block,
                 error: SlabError::OutOfMemory,
             });
-        }
-        let shard = block.shard as usize;
-        one.push(block.disarm());
-        self.shared.push_remote(shard, &mut one);
+        };
+        let target = &self.shared.shards[block.shard as usize];
+        batch.entries[0] = block.disarm();
+        batch.len = 1;
+        target.queued.fetch_add(1, Ordering::Relaxed);
+        target.remote.push(batch);
         Ok(())
     }
 
@@ -465,7 +622,7 @@ impl ShardedSlab {
         for shard in self.shared.shards.iter() {
             let parked = lock(&shard.parked);
             let local = parked.as_ref().ok_or(SlabError::Busy)?;
-            let queued = lock(&shard.remote).len();
+            let queued = shard.queued.load(Ordering::Acquire);
             accumulate(&mut stats, local, queued);
         }
         Ok(stats)
@@ -479,7 +636,7 @@ impl ShardedSlab {
             for shard in self.shared.shards.iter() {
                 let mut parked = lock(&shard.parked);
                 let local = parked.as_mut().ok_or(SlabError::Busy)?;
-                drain_queue(shard, local);
+                drain_queue(&self.shared, shard, local);
                 live += local.live;
             }
             if live != 0 {
@@ -504,20 +661,22 @@ fn accumulate(stats: &mut ShardedSlabStats, local: &LocalShard, queued: usize) {
     stats.queued_remote_frees += queued;
 }
 
-fn drain_queue(shard: &ShardShared, local: &mut LocalShard) -> usize {
-    if shard.queued.load(Ordering::Acquire) == 0 {
-        return 0;
+fn drain_queue(shared: &Shared, shard: &ShardShared, local: &mut LocalShard) -> usize {
+    let mut n = 0;
+    for batch in shard.remote.detach() {
+        for f in &batch.entries[..batch.len] {
+            let ok = local.release(f.slab, f.slot, f.generation).is_ok();
+            debug_assert!(ok, "remote free of a non-live slot");
+        }
+        n += batch.len;
+        if let Some(sender) = batch.sender {
+            shared.shards[sender].returned.push(batch);
+        } else {
+            shared.unbound.push(batch);
+        }
     }
-    let mut queue = lock(&shard.remote);
-    let n = queue.len();
-    // `drain` keeps the queue's capacity, so steady-state remote frees do not
-    // allocate on either side.
-    for f in queue.drain(..) {
-        let ok = local.release(f.slab, f.slot, f.generation).is_ok();
-        debug_assert!(ok, "remote free of a non-live slot");
-    }
-    shard.queued.store(0, Ordering::Release);
     if n > 0 {
+        shard.queued.fetch_sub(n, Ordering::Release);
         local.remote_frees += n as u64;
         local.remote_batches += 1;
     }
@@ -531,6 +690,7 @@ pub struct Shard {
     index: usize,
     local: Option<LocalShard>,
     outgoing: Vec<Vec<RemoteFree>>,
+    spares: Batches,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -563,7 +723,7 @@ impl Shard {
         if self.local().classes[class].free.is_empty() {
             let shard = &self.shared.shards[self.index];
             let local = self.local.as_mut().expect("claimed shard bookkeeping");
-            drain_queue(shard, local);
+            drain_queue(&self.shared, shard, local);
             if local.classes[class].free.is_empty() {
                 local.provision(class, max_slabs)?;
             }
@@ -631,7 +791,8 @@ impl Shard {
         let out = &mut self.outgoing[target];
         out.push(block.disarm());
         if out.len() >= batch {
-            self.shared.push_remote(target, out);
+            self.shared
+                .push_remote(target, self.index, &mut self.spares, out);
         }
         Ok(())
     }
@@ -639,7 +800,8 @@ impl Shard {
     /// Appends every partially filled outgoing batch to its target queue.
     pub fn flush_remote(&mut self) {
         for (target, out) in self.outgoing.iter_mut().enumerate() {
-            self.shared.push_remote(target, out);
+            self.shared
+                .push_remote(target, self.index, &mut self.spares, out);
         }
     }
 
@@ -647,7 +809,7 @@ impl Shard {
     pub fn drain_remote(&mut self) -> usize {
         let shard = &self.shared.shards[self.index];
         let local = self.local.as_mut().expect("claimed shard bookkeeping");
-        drain_queue(shard, local)
+        drain_queue(&self.shared, shard, local)
     }
 
     /// Frees sitting in this shard's outgoing batches, not yet sent.
@@ -657,7 +819,9 @@ impl Shard {
 
     pub fn stats(&self) -> ShardedSlabStats {
         let mut stats = ShardedSlabStats::default();
-        let queued = lock(&self.shared.shards[self.index].remote).len();
+        let queued = self.shared.shards[self.index]
+            .queued
+            .load(Ordering::Acquire);
         accumulate(
             &mut stats,
             self.local.as_ref().expect("claimed shard bookkeeping"),
@@ -671,6 +835,9 @@ impl Drop for Shard {
     fn drop(&mut self) {
         self.flush_remote();
         let shard = &self.shared.shards[self.index];
+        for spare in &mut self.spares {
+            shard.returned.push(spare);
+        }
         *lock(&shard.parked) = self.local.take();
         shard.claimed.store(false, Ordering::Release);
     }

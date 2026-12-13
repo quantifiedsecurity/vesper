@@ -610,6 +610,10 @@ fn check_package(name: &str, source: &str, want: &str) {
 /// `@vesper/check-data` under it), handlers and bit operators included.
 #[test]
 fn place_ir_package_builds_and_runs() {
+    // Even the empty program encodes the checker's interned names. In
+    // addition to the former 75 words, each of RegionRef, RegionSlice
+    // and SlotArena adds a length and two words of bytes, NodeId two words.
+    const EMPTY_PLACE_IR_WORDS: &str = "86";
     with_large_stack(|| {
         check_package(
             "place-ir",
@@ -619,7 +623,7 @@ fn place_ir_package_builds_and_runs() {
              \x20   let words = place_ir_round_trip(in s.as_bytes());\n\
              \x20   words.len()\n\
              }\n",
-            "75",
+            EMPTY_PLACE_IR_WORDS,
         )
     });
 }

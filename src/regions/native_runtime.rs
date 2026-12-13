@@ -46,21 +46,47 @@ fn with<R: Default>(f: impl FnOnce(&mut Native) -> Result<R, RegionFault>) -> R 
 /// Symbols the native backend imports, with their addresses for the JIT.
 /// AOT executables define the same symbols in generated code
 /// (`src/regions/aot_runtime.rs`).
-pub fn symbols() -> [(&'static str, *const u8); 10] {
+pub fn symbols() -> [(&'static str, *const u8); crate::regions::RUNTIME_SYMBOLS] {
     [
-        ("vesper_region_open", vesper_region_open as *const u8),
-        ("vesper_region_close", vesper_region_close as *const u8),
-        ("vesper_region_alloc", vesper_region_alloc as *const u8),
-        ("vesper_region_load", vesper_region_load as *const u8),
-        ("vesper_region_store", vesper_region_store as *const u8),
-        ("vesper_region_release", vesper_region_release as *const u8),
+        (crate::regions::OPEN_SYMBOL, vesper_region_open as *const u8),
         (
-            "vesper_region_checkpoint",
+            crate::regions::CLOSE_SYMBOL,
+            vesper_region_close as *const u8,
+        ),
+        (
+            crate::regions::ALLOC_SYMBOL,
+            vesper_region_alloc as *const u8,
+        ),
+        (
+            crate::regions::ALLOC_LINEAR_SYMBOL,
+            vesper_region_alloc_linear as *const u8,
+        ),
+        (crate::regions::LOAD_SYMBOL, vesper_region_load as *const u8),
+        (
+            crate::regions::STORE_SYMBOL,
+            vesper_region_store as *const u8,
+        ),
+        (
+            crate::regions::RELEASE_SYMBOL,
+            vesper_region_release as *const u8,
+        ),
+        (
+            crate::regions::REKEY_SYMBOL,
+            vesper_region_rekey as *const u8,
+        ),
+        (
+            crate::regions::CHECKPOINT_SYMBOL,
             vesper_region_checkpoint as *const u8,
         ),
-        ("vesper_region_rewind", vesper_region_rewind as *const u8),
-        ("vesper_region_commit", vesper_region_commit as *const u8),
-        ("vesper_region_used", vesper_region_used as *const u8),
+        (
+            crate::regions::REWIND_SYMBOL,
+            vesper_region_rewind as *const u8,
+        ),
+        (
+            crate::regions::COMMIT_SYMBOL,
+            vesper_region_commit as *const u8,
+        ),
+        (crate::regions::USED_SYMBOL, vesper_region_used as *const u8),
     ]
 }
 
@@ -81,10 +107,16 @@ pub extern "C" fn vesper_region_close(id: u64) -> u64 {
 }
 /// Allocates a zeroed payload of `size` bytes (rounded to whole words).
 pub extern "C" fn vesper_region_alloc(id: u64, size: u64) -> u64 {
+    alloc(id, size, false)
+}
+pub extern "C" fn vesper_region_alloc_linear(id: u64, size: u64) -> u64 {
+    alloc(id, size, true)
+}
+fn alloc(id: u64, size: u64, linear: bool) -> u64 {
     with(|n| {
         let size = usize::try_from(size)
             .map_err(|_| RegionFault::Exhausted("payload exceeds the address space".into()))?;
-        n.regions.alloc(id, size, None)
+        n.regions.alloc_payload(id, size, None, linear)
     })
 }
 /// Word `index` of a payload.
@@ -98,6 +130,9 @@ pub extern "C" fn vesper_region_store(id: u64, handle: u64, index: u64, word: u6
 /// Releases a payload moved out by `take`.
 pub extern "C" fn vesper_region_release(id: u64, handle: u64) -> u64 {
     with(|n| n.regions.take(id, handle).map(|_| 0))
+}
+pub extern "C" fn vesper_region_rekey(id: u64, handle: u64) -> u64 {
+    with(|n| n.regions.rekey(id, handle))
 }
 pub extern "C" fn vesper_region_checkpoint(id: u64) -> u64 {
     with(|n| n.regions.checkpoint(id))
@@ -141,8 +176,8 @@ pub fn finish() -> Result<(), RegionFault> {
         let mut n = n.borrow_mut();
         let (opened, closed, _) = n.regions.counts();
         let finished = (n.finished.0 + opened, n.finished.1 + closed);
-        n.regions.close_all();
-        let fault = n.fault.take();
+        let abandoned = n.regions.close_all().err();
+        let fault = n.fault.take().or(abandoned);
         *n = Native {
             finished,
             ..Native::default()

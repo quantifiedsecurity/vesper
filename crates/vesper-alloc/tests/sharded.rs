@@ -301,6 +301,52 @@ fn many_threads_free_each_others_blocks() {
     assert_eq!(stats.remote_frees, (T * PER) as u64);
 }
 
+#[test]
+fn concurrent_senders_race_with_detach_and_recycle() {
+    const SENDERS: usize = 6;
+    const ROUNDS: usize = if cfg!(miri) { 2 } else { 32 };
+    const GROUP: usize = REMOTE_FREE_BATCH + 3;
+    let h = heap(SENDERS + 1);
+    let mut owner = h.claim(0).unwrap();
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for i in 1..=SENDERS {
+            let mut shard = (i % 2 == 0).then(|| h.claim(i).unwrap());
+            let heap = h.clone();
+            let (tx, rx) = mpsc::sync_channel::<Vec<ShardBlock>>(1);
+            workers.push(tx);
+            scope.spawn(move || {
+                for blocks in rx {
+                    for block in blocks {
+                        if let Some(sender) = &mut shard {
+                            sender.free(block).unwrap();
+                        } else {
+                            heap.free_unbound(block).unwrap();
+                        }
+                    }
+                    if let Some(sender) = &mut shard {
+                        sender.flush_remote();
+                    }
+                }
+            });
+        }
+        for _ in 0..ROUNDS {
+            for tx in &workers {
+                let group = (0..GROUP).map(|_| owner.allocate(8, 8).unwrap()).collect();
+                tx.send(group).unwrap();
+                owner.drain_remote();
+            }
+        }
+    });
+    owner.drain_remote();
+    let stats = owner.stats();
+    assert_eq!(stats.remote_frees, (SENDERS * GROUP * ROUNDS) as u64);
+    assert_eq!(stats.queued_remote_frees, 0);
+    assert_eq!(stats.live_blocks, 0);
+    drop(owner);
+    h.close().unwrap();
+}
+
 fn round_trip<A: Alloc>(a: &mut A) -> Result<(), SlabError>
 where
     A::Block: std::ops::DerefMut<Target = [u8]>,

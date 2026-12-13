@@ -110,9 +110,7 @@ pub use region::{
 };
 
 /// Which build this is: `"vesper"` when the region bookkeeping is the Vesper
-/// port (package `vesper-alloc` with the `vesper-port` feature), and `"rust"`
-/// otherwise (the default build, and the seed copy `vesper-alloc-seed` that
-/// the compiler links).
+/// port (package `vesper-alloc`) and `"rust"` for the compiler seed.
 pub const IMPLEMENTATION: &str = if cfg!(vesper_port) { "vesper" } else { "rust" };
 
 /// Version of the proposed Alloc/Region lowering contract.

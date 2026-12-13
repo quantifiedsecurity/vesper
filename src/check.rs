@@ -3889,6 +3889,18 @@ impl Checker<'_> {
         {
             return self.check_out_dest(receiver.span.clone());
         }
+        // A type argument can itself contain a region handle. Resolve its
+        // lexical brand before constructing or inferring the callee's types.
+        let normalized;
+        let types = if !types.is_empty() && !self.cap_aliases.is_empty() {
+            normalized = types
+                .iter()
+                .map(|ty| self.region_annotation(ty))
+                .collect::<Vec<_>>();
+            normalized.as_slice()
+        } else {
+            types
+        };
         if let Some(ty) = self.project_continuation(callee, types, args, env, &span, expected) {
             return ty;
         }
@@ -7516,7 +7528,7 @@ fn bound_capabilities(t: &Type) -> BTreeSet<String> {
     collect(t, &mut caps);
     caps
 }
-fn contains_capability(t: &Type, cap: &Effect) -> bool {
+pub(crate) fn contains_capability(t: &Type, cap: &Effect) -> bool {
     match t {
         Type::Row(effects) => effects
             .instances
@@ -7529,7 +7541,10 @@ fn contains_capability(t: &Type, cap: &Effect) -> bool {
             effects,
             ..
         } => {
-            effects.instances.iter().any(|e| e.label == cap.label)
+            effects
+                .instances
+                .iter()
+                .any(|e| e.label == cap.label || e.args.iter().any(|t| contains_capability(t, cap)))
                 || params.iter().any(|(_, t)| contains_capability(t, cap))
                 || contains_capability(result, cap)
         }

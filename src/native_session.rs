@@ -1112,6 +1112,7 @@ fn compile_session_with_linkage<M: Module>(
             narrow_homes: BTreeMap::new(),
             handlers: vec![],
             worker_operations: BTreeMap::new(),
+            open_regions: vec![],
             exits: vec![],
             inline_depth: 0,
             cycle_depth: 0,

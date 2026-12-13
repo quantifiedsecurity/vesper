@@ -1,0 +1,161 @@
+use self::{Chunk, Slot, Action, Fault, Book, Place};
+use self::records::{
+    MAX_U64, max, min, dec, inc, is_pow2, add_overflows, ChunkWord, CHUNK_WORDS, SlotWord, Flag,
+    cget, cset, sget, sset, flag, kind_of, state_of, pack
+};
+
+pub fn chunk_at(in b: Book, i: u64) -> Chunk {
+    Chunk {
+        base: cget(in b, i, ChunkWord::Base),
+        cap: cget(in b, i, ChunkWord::Cap),
+        align: cget(in b, i, ChunkWord::Align),
+        cursor: cget(in b, i, ChunkWord::Cursor)
+    }
+}
+
+fn set_chunk(inout b: Book, i: u64, c: Chunk) {
+    cset(inout b, i, ChunkWord::Base, c.base);
+    cset(inout b, i, ChunkWord::Cap, c.cap);
+    cset(inout b, i, ChunkWord::Align, c.align);
+    cset(inout b, i, ChunkWord::Cursor, c.cursor);
+}
+
+pub fn push_chunk(inout b: Book, c: Chunk) {
+    b.chunks.push(c.base);
+    b.chunks.push(c.cap);
+    b.chunks.push(c.align);
+    b.chunks.push(c.cursor);
+    b.nchunks = inc(b.nchunks);
+}
+
+fn truncate_chunks(inout b: Book, n: u64) {
+    b.chunks.truncate(wrapping_mul(n, CHUNK_WORDS));
+    b.nchunks = n;
+}
+
+pub fn cursor_of(in b: Book, i: u64) -> u64 {
+    cget(in b, i, ChunkWord::Cursor)
+}
+
+pub fn set_cursor(inout b: Book, i: u64, cursor: u64) {
+    if i < b.nchunks {
+        cset(inout b, i, ChunkWord::Cursor, cursor);
+    }
+}
+
+pub fn slot_at(in b: Book, i: u64) -> Slot {
+    let flags = sget(in b, i, SlotWord::Flags);
+    Slot {
+        serial: sget(in b, i, SlotWord::Serial),
+        addr: sget(in b, i, SlotWord::Addr),
+        chunk: sget(in b, i, SlotWord::Chunk),
+        prior: sget(in b, i, SlotWord::Prior),
+        start: sget(in b, i, SlotWord::Start),
+        len: sget(in b, i, SlotWord::Len),
+        align: sget(in b, i, SlotWord::Align),
+        kind: kind_of(flags),
+        st: state_of(flags),
+        fin: sget(in b, i, SlotWord::Fin),
+        lin: flag(flags, Flag::Lin),
+        elems: flag(flags, Flag::Elems),
+        elen: sget(in b, i, SlotWord::Elen),
+        ecap: sget(in b, i, SlotWord::Ecap),
+        esize: sget(in b, i, SlotWord::Esize),
+        edrop: sget(in b, i, SlotWord::Edrop),
+        elin: flag(flags, Flag::Elin)
+    }
+}
+
+pub fn set_slot(inout b: Book, i: u64, s: Slot) {
+    if s.edrop != 0 {
+        b.finalize_end = max(b.finalize_end, inc(i));
+    }
+    sset(inout b, i, SlotWord::Serial, s.serial);
+    sset(inout b, i, SlotWord::Chunk, s.chunk);
+    sset(inout b, i, SlotWord::Prior, s.prior);
+    sset(inout b, i, SlotWord::Start, s.start);
+    sset(inout b, i, SlotWord::Len, s.len);
+    sset(inout b, i, SlotWord::Align, s.align);
+    sset(inout b, i, SlotWord::Flags, pack(s.kind, s.st, s.lin, s.elems, s.elin));
+    sset(inout b, i, SlotWord::Fin, s.fin);
+    sset(inout b, i, SlotWord::Addr, s.addr);
+    sset(inout b, i, SlotWord::Elen, s.elen);
+    sset(inout b, i, SlotWord::Ecap, s.ecap);
+    sset(inout b, i, SlotWord::Esize, s.esize);
+    sset(inout b, i, SlotWord::Edrop, s.edrop);
+}
+
+pub fn truncate_slots(inout b: Book, n: u64) {
+    // Slot words hold no owned values. push_slot reinitializes a reused
+    // record before advancing nslots, the bound for every handle lookup.
+    b.nslots = n;
+    b.finalize_end = min(b.finalize_end, n);
+}
+
+pub fn addr_of(in b: Book, s: Slot) -> u64 {
+    s.addr
+}
+
+// ----- placement ---------------------------------------------------------------
+
+pub fn check_align(in b: Book, align: u64) -> Option[Fault] {
+    if !is_pow2(align) {
+        return Option::Some(Fault::InvalidAlignment(align));
+    }
+    if align > b.cfg.max_align {
+        return Option::Some(Fault::AlignmentTooLarge { align: align, max: b.cfg.max_align });
+    }
+    Option::None
+}
+
+// Offset of an aligned `size`-byte block at the cursor of `c`, if it fits;
+// `MAX_U64` otherwise.
+pub fn fit(c: Chunk, size: u64, align: u64) -> u64 {
+    if add_overflows(c.base, c.cursor) {
+        return MAX_U64;
+    }
+    let at = wrapping_add(c.base, c.cursor);
+    if add_overflows(at, dec(align)) {
+        return MAX_U64;
+    }
+    let bumped = wrapping_add(at, dec(align));
+    let aligned = bumped & ~dec(align);
+    let start = wrapping_sub(aligned, c.base);
+    if add_overflows(start, size) {
+        return MAX_U64;
+    }
+    if wrapping_add(start, size) <= c.cap {
+        start
+    } else {
+        MAX_U64
+    }
+}
+
+pub fn commit_placement(inout b: Book, chunk: u64, start: u64, size: u64) -> Place {
+    let prior = cursor_of(in b, chunk);
+    set_cursor(inout b, chunk, wrapping_add(start, size));
+    Place::At { chunk: chunk, prior: prior, start: start }
+}
+
+pub fn queue_release(inout b: Book, c: Chunk) {
+    b.reserved = wrapping_sub(b.reserved, c.cap);
+    b.pending.push(Action::Release { base: c.base, cap: c.cap, align: c.align });
+}
+
+// Releases chunks `from..to` and closes the gap.
+pub fn release_chunks(inout b: Book, from: u64, to: u64) {
+    if from >= to {
+        return;
+    }
+    for i in from..to {
+        let c = chunk_at(in b, i);
+        queue_release(inout b, c);
+    }
+    let n = b.nchunks;
+    let gap = wrapping_sub(to, from);
+    for i in to..n {
+        let c = chunk_at(in b, i);
+        set_chunk(inout b, wrapping_sub(i, gap), c);
+    }
+    truncate_chunks(inout b, wrapping_sub(n, gap));
+}

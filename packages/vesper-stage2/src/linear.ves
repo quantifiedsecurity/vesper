@@ -29,7 +29,9 @@ use @vesper/check-data::types::{
     FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
 };
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, w};
-use @vesper/check-data::world::{Bounds, World, bounds_new, constructor, mode_of};
+use @vesper/check-data::world::{
+    Bounds, World, bounds_new, constructor, mode_of, has_linear_region_payload
+};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{
@@ -39,9 +41,9 @@ use @vesper/place-ir-lower::ops::{
 use @vesper/place-ir-lower::lower::{
     FreeNames, closure_free_names, expression_free_names, free_names_new
 };
-use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
+use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::facts::{children};
-use self::handler_facts::{region_block};
+use self::handler_facts::{region_block, name_before};
 use self::handler_rows::{is_capability_effect};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
@@ -85,6 +87,9 @@ const COLON: u8 = 58;
 const PATH_SEPARATOR_BYTES: u64 = 2;
 const INDEX_WRITE_PREFIX: Str = "[]";
 const SET_OPERATION: Str = "set";
+const GET_OPERATION: Str = "get";
+const REWIND_OPERATION: Str = "rewind";
+const LEN_OPERATION: Str = "len";
 const TRY_SET_OPERATION: Str = "try_set";
 // Capabilities the checker declares itself: rows may name them, but they have
 // no operations to perform.
@@ -2895,8 +2900,9 @@ fn region_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) -> bool
         return false;
     }
     let operation = n32(callee.b);
-    let borrowing = c.names.spells(operation, in "get".as_bytes())
-        || c.names.spells(operation, in SET_OPERATION.as_bytes());
+    let borrowing = c.names.spells(operation, in GET_OPERATION.as_bytes())
+        || c.names.spells(operation, in SET_OPERATION.as_bytes())
+        || c.names.spells(operation, in LEN_OPERATION.as_bytes());
     for i in 0..e.n {
         let arg = a.x(add(e.b, inc(wrapping_mul(i, PAIR_WORDS))));
         if i == 0 && c.names.spells(operation, in SET_OPERATION.as_bytes()) {
@@ -2905,23 +2911,38 @@ fn region_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) -> bool
         }
         walk(inout c, inout lc, in a, arg, !borrowing || i != 0);
     }
-    if e.n > 0 && c.names.spells(operation, in "rewind".as_bytes()) {
+    if e.n > 0 && c.names.spells(operation, in REWIND_OPERATION.as_bytes()) {
         let arg = a.ex(a.x(inc(e.b)));
         let ty = c.world.expr_type(arg.s0, arg.s1);
         let label = watermark_label(in c.types, c.world.k, ty);
         if label != 0 {
+            // Standalone compilation reports the first error. Match the
+            // diagnostic checker's name order even when bindings moved.
+            let mut first = NONE64;
             for i in 0..lc.env.len() {
-                let mut b = binding(in lc, i);
+                let b = binding(in lc, i);
                 if b.region
-                    && b.required
                     && b.state == Own::Live
-                    && box_label(in c.types, c.world.k, b.ty) == label
+                    && find(in lc, b.name) == i
+                    && has_linear_region_payload(
+                        inout c.types,
+                        in c.names,
+                        in c.world,
+                        b.ty,
+                        label,
+                        in lc.bounds
+                    )
+                    && (first == NONE64
+                        || name_before(in c.names, b.name, binding(in lc, first).name))
                 {
-                    b.s0 = e.s0;
-                    b.s1 = e.s1;
-                    report(inout lc, LinearCode::RegionRewindLive, b);
-                    break;
+                    first = i;
                 }
+            }
+            if first != NONE64 {
+                let mut b = binding(in lc, first);
+                b.s0 = e.s0;
+                b.s1 = e.s1;
+                report(inout lc, LinearCode::RegionRewindLive, b);
             }
         }
     }

@@ -46,6 +46,35 @@ impl Abi for Action {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bump { pub addr: u64, pub slot: u64, pub serial: u64 }
+
+impl Abi for Bump {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.addr, &mut out[0..]);
+        Abi::put(&self.slot, &mut out[1..]);
+        Abi::put(&self.serial, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        Bump { addr: Abi::get(&words[0..]), slot: Abi::get(&words[1..]), serial: Abi::get(&words[2..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ByteRange { pub addr: u64, pub len: u64 }
+
+impl Abi for ByteRange {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.addr, &mut out[0..]);
+        Abi::put(&self.len, &mut out[1..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        ByteRange { addr: Abi::get(&words[0..]), len: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cfg { pub initial: u64, pub max_chunk: u64, pub max_reserved: u64, pub max_align: u64, pub max_allocations: u64, pub max_checkpoints: u64, pub retained: u64 }
 
 impl Abi for Cfg {
@@ -366,15 +395,15 @@ impl Abi for View {
 /// Owned handle of a Vesper `Book` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_alloc_Book_drop`.
 pub struct Book {
-    words: [u64; 18],
+    words: [u64; 19],
 }
 
 impl Book {
     /// # Safety
     /// `words` must hold a `Book` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 18];
-        owned.copy_from_slice(&words[..18]);
+        let mut owned = [0u64; 19];
+        owned.copy_from_slice(&words[..19]);
         Self { words: owned }
     }
 
@@ -438,29 +467,35 @@ impl<'a> BookRef<'a> {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[12..])
     }
-    pub fn next_serial(&self) -> u64 {
+    pub fn finalize_end(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[13..])
     }
+    pub fn next_serial(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[14..])
+    }
     pub fn marks(&self) -> vesper_port_abi::SeqRef<'a, Mark> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[14]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[15]) }
     }
     pub fn live_linear(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[15..])
+        <u64 as Abi>::get(&w[16..])
     }
     pub fn epoch(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[16..])
+        <u64 as Abi>::get(&w[17..])
     }
     pub fn pending(&self) -> vesper_port_abi::SeqRef<'a, Action> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[17]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[18]) }
     }
 }
 
 const _: () = assert!(<Action as Abi>::WORDS == 4);
+const _: () = assert!(<Bump as Abi>::WORDS == 3);
+const _: () = assert!(<ByteRange as Abi>::WORDS == 2);
 const _: () = assert!(<Cfg as Abi>::WORDS == 7);
 const _: () = assert!(<Extended as Abi>::WORDS == 7);
 const _: () = assert!(<Fault as Abi>::WORDS == 4);
@@ -501,6 +536,9 @@ unsafe extern "C" {
     fn vesper_alloc_book_take(result: *mut u64, b: *mut u64, slot: i64, serial: i64) -> i64;
     fn vesper_alloc_book_take_pending(b: *mut u64) -> i64;
     fn vesper_alloc_book_truncate(result: *mut u64, b: *mut u64, slot: i64, serial: i64, new_len: i64) -> i64;
+    fn vesper_alloc_book_try_alloc(result: *mut u64, b: *mut u64, size: i64, align: i64, kind: i64) -> i64;
+    fn vesper_alloc_book_try_push(b: *mut u64, slot: i64, serial: i64) -> i64;
+    fn vesper_alloc_book_try_range(result: *mut u64, b: *mut u64, slot: i64, serial: i64, kind: i64) -> i64;
     fn vesper_alloc_book_view(result: *mut u64, b: *mut u64, slot: i64, serial: i64, kind: i64) -> i64;
     fn vesper_alloc_config_check(result: *mut u64, c: *mut u64) -> i64;
 }
@@ -618,7 +656,7 @@ pub fn book_grow(b: &mut Book, slot: u64, serial: u64, additional: u64, exact: b
 
 /// Calls `book_new` of the Vesper library `alloc` (`vesper_alloc_book_new`).
 pub fn book_new(c: Cfg) -> Book {
-    let mut result = [0u64; 18];
+    let mut result = [0u64; 19];
     let mut arg_c = [0u64; <Cfg as Abi>::WORDS];
     Abi::put(&c, &mut arg_c);
     // SAFETY: `vesper_alloc_book_new` has exactly this signature in the export ABI; every
@@ -716,6 +754,36 @@ pub fn book_truncate(b: &mut Book, slot: u64, serial: u64, new_len: u64) -> Resu
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_alloc_book_truncate(result.as_mut_ptr(), b.words.as_mut_ptr(), slot as i64, serial as i64, new_len as i64) };
     <Result<Span, Fault> as Abi>::get(&result[0..])
+}
+
+/// Calls `book_try_alloc` of the Vesper library `alloc` (`vesper_alloc_book_try_alloc`).
+pub fn book_try_alloc(b: &mut Book, size: u64, align: u64, kind: u64) -> Bump {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_alloc_book_try_alloc` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_book_try_alloc(result.as_mut_ptr(), b.words.as_mut_ptr(), size as i64, align as i64, kind as i64) };
+    <Bump as Abi>::get(&result[0..])
+}
+
+/// Calls `book_try_push` of the Vesper library `alloc` (`vesper_alloc_book_try_push`).
+pub fn book_try_push(b: &mut Book, slot: u64, serial: u64) -> u64 {
+    // SAFETY: `vesper_alloc_book_try_push` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_book_try_push(b.words.as_mut_ptr(), slot as i64, serial as i64) };
+    raw as u64
+}
+
+/// Calls `book_try_range` of the Vesper library `alloc` (`vesper_alloc_book_try_range`).
+pub fn book_try_range(b: &Book, slot: u64, serial: u64, kind: u64) -> ByteRange {
+    let mut result = [0u64; 2];
+    let mut arg_b = b.words;
+    // SAFETY: `vesper_alloc_book_try_range` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_book_try_range(result.as_mut_ptr(), arg_b.as_mut_ptr(), slot as i64, serial as i64, kind as i64) };
+    <ByteRange as Abi>::get(&result[0..])
 }
 
 /// Calls `book_view` of the Vesper library `alloc` (`vesper_alloc_book_view`).
@@ -840,6 +908,21 @@ impl Book {
     /// `book_truncate` (`vesper_alloc_book_truncate`).
     pub fn truncate(&mut self, slot: u64, serial: u64, new_len: u64) -> Result<Span, Fault> {
         book_truncate(self, slot, serial, new_len)
+    }
+
+    /// `book_try_alloc` (`vesper_alloc_book_try_alloc`).
+    pub fn try_alloc(&mut self, size: u64, align: u64, kind: u64) -> Bump {
+        book_try_alloc(self, size, align, kind)
+    }
+
+    /// `book_try_push` (`vesper_alloc_book_try_push`).
+    pub fn try_push(&mut self, slot: u64, serial: u64) -> u64 {
+        book_try_push(self, slot, serial)
+    }
+
+    /// `book_try_range` (`vesper_alloc_book_try_range`).
+    pub fn try_range(&self, slot: u64, serial: u64, kind: u64) -> ByteRange {
+        book_try_range(self, slot, serial, kind)
     }
 
     /// `book_view` (`vesper_alloc_book_view`).

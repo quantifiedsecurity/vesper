@@ -28,6 +28,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::generators::{GeneratorShell, generator_shells};
 use @vesper/ast::lower::{lower_source};
+use @vesper/ast::region_calls::{passes_region_argument};
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::names::{GENERATOR_STREAM_PACKAGE};
 use @vesper/preludes::{
@@ -43,6 +44,7 @@ use self::prelude::{
 use self::boxes::{box_dump, needs_atomics, needs_box};
 use self::floats::{float_source};
 use self::regions::{builtin_region, needs_region, signature_uses_region};
+use @vesper/check-data::names::{region_handle_name, region_storage_name, NODE_ID_NAME};
 use self::secret::{secret_source};
 use self::trace::{asks_telemetrable, trace_prelude};
 use self::widths::{reserved_width_name, width_source};
@@ -708,7 +710,7 @@ fn put_norm(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
     if n.kind == T_NAMED {
         put_name(inout o, in a, n.a);
         let count = list_len(in a, n.b);
-        let at = if name_is(in a, n.a, "RegionBox") || name_is(in a, n.a, "Watermark") {
+        let at = if region_handle_name(in name_text(in a, n.a).as_str()) {
             0
         } else if name_is(in a, n.a, "TiledSeq") && count == 2 {
             1
@@ -1451,7 +1453,7 @@ fn w_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
         w_n(inout o, count);
         let at = if !nm.active {
             count
-        } else if name_is(in a, n.a, "RegionBox") || name_is(in a, n.a, "Watermark") {
+        } else if region_handle_name(in name_text(in a, n.a).as_str()) {
             0
         } else if name_is(in a, n.a, "TiledSeq") && count == 2 {
             1
@@ -1775,7 +1777,10 @@ fn name_mode(in name: Str, nargs: u64, in b: Bounds) -> u8 {
     if name == "String" || name == "Str" || name == "dyn" {
         return MODE_AFFINE;
     }
-    if name == "RegionBox" && nargs < 2 {
+    if name == NODE_ID_NAME {
+        return MODE_COPY;
+    }
+    if region_storage_name(in name) && nargs < 2 {
         return MODE_LINEAR;
     }
     if (name == "ChunkSeq" || name == "Slice" || name == "TiledSeq") && nargs == 0 {
@@ -1816,7 +1821,7 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
     if simple != MODE_NONE {
         return simple;
     }
-    if name_is(in a, n.a, "RegionBox") {
+    if region_storage_name(in name.as_str()) {
         return mode_visit(in w, in a, list_at(in a, n.b, 1), in b, inout seen);
     }
     if name_is(in a, n.a, "ChunkSeq")
@@ -1988,9 +1993,9 @@ pub fn nominal_mode(in w: Collected, in a: Ast, x: u32, in key: Str) -> u8 {
     if simple != MODE_NONE {
         return simple;
     }
-    if key == "RegionBox" || key == "ChunkSeq" || key == "Slice" || key == "TiledSeq" {
+    if region_storage_name(in key) || key == "ChunkSeq" || key == "Slice" || key == "TiledSeq" {
         // Each argument is a generic bounded `copy`.
-        return if key == "RegionBox" {
+        return if region_storage_name(in key) {
             MODE_COPY
         } else {
             MODE_AFFINE
@@ -2184,33 +2189,6 @@ pub fn declined(in source: Str, in a: Ast) -> bool {
         || has_generator(in a)
         || wants_stream_prelude(in a)
         || passes_region_argument(in a)
-}
-
-const REGION_EFFECT_NAME: Str = "Region";
-
-// Whether a call passes a region argument (`f[a: Region](..)`, the type
-// argument `regions::generics::region_argument` reads): the checked world of
-// such a module holds the region-specialized clones `specialize` makes
-// (`f$region$a`), which this encoding does not.
-fn passes_region_argument(in a: Ast) -> bool {
-    for t in 0..a.types.len() {
-        let n = type_at(in a, wrapping_u32(t));
-        if n.kind != T_ROW || n.a == none() {
-            continue;
-        }
-        let row = effects_node(in a, n.a);
-        if row.tail != none() || list_len(in a, row.instances) != 1 {
-            continue;
-        }
-        let x = effect_node(in a, list_at(in a, row.instances, 0));
-        if x.label != none()
-            && name_is(in a, x.name, REGION_EFFECT_NAME)
-            && list_len(in a, x.args) == 0
-        {
-            return true;
-        }
-    }
-    false
 }
 
 // The names `stream_effects::with_prelude` brings declarations in for
@@ -3678,7 +3656,7 @@ fn f_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm, inout ok: bool) {
         let count = list_len(in a, n.b);
         let at = if !nm.active {
             count
-        } else if name_is(in a, n.a, "RegionBox") || name_is(in a, n.a, "Watermark") {
+        } else if region_handle_name(in name_text(in a, n.a).as_str()) {
             0
         } else if name_is(in a, n.a, "TiledSeq") && count == 2 {
             1

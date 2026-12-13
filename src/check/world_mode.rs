@@ -158,7 +158,7 @@ fn shape<'a>(w: &'a World, ty: &'a Type, bounds: &BTreeMap<String, Mode>) -> Sha
             if crate::vector::shape_of(ty).is_some() {
                 return Shape::Leaf(Mode::Copy);
             }
-            if crate::numeric::is_scalar_name(n) {
+            if crate::numeric::is_scalar_name(n) || n == crate::regions::NODE_TYPE {
                 return Shape::Leaf(Mode::Copy);
             }
             if n == crate::strings::STRING_TYPE || n == crate::strings::STR_TYPE {
@@ -168,8 +168,8 @@ fn shape<'a>(w: &'a World, ty: &'a Type, bounds: &BTreeMap<String, Mode>) -> Sha
             if n == crate::ast::DYN_TYPE {
                 return Shape::Leaf(Mode::Affine);
             }
-            // RegionBox[r, T] has the mode of T (§15.2).
-            if n == crate::regions::BOX_TYPE {
+            // Branded storage has the mode of its payload.
+            if crate::regions::is_payload_name(n) {
                 return match args.get(1) {
                     Some(t) => Shape::Join(std::slice::from_ref(t), Mode::Copy),
                     None => Shape::Leaf(Mode::Linear),
@@ -216,7 +216,7 @@ pub fn reference(w: &World, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode 
                 if crate::vector::shape_of(ty).is_some() {
                     return Mode::Copy;
                 }
-                if crate::numeric::is_scalar_name(n) {
+                if crate::numeric::is_scalar_name(n) || n == crate::regions::NODE_TYPE {
                     return Mode::Copy;
                 }
                 if n == crate::strings::STRING_TYPE || n == crate::strings::STR_TYPE {
@@ -226,8 +226,8 @@ pub fn reference(w: &World, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode 
                 if n == crate::ast::DYN_TYPE {
                     return Mode::Affine;
                 }
-                // RegionBox[r, T] has the mode of T (§15.2).
-                if n == crate::regions::BOX_TYPE {
+                // Branded storage has the mode of its payload.
+                if crate::regions::is_payload_name(n) {
                     return args
                         .get(1)
                         .map_or(Mode::Linear, |t| visit(w, t, bounds, seen));

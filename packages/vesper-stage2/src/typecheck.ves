@@ -22,7 +22,7 @@ use self::closure_types::{
 use @vesper/check-core-typing::ints::{Lit as IntegerLit, fits as integer_fits, int_unsigned};
 use @vesper/check-core-typing::regions::{type_contains_capability};
 use @vesper/check-regions-seqs::regions::{
-    box_label, box_type, normalize, watermark_label, watermark_type
+    box_label, region_row, normalize, watermark_label, watermark_type
 };
 use @vesper/check-core-typing::relations::{
     compatible, infer, join_types, refine_annotation, unresolved
@@ -1351,6 +1351,13 @@ fn region_annotation(inout tc: Tc, ty: u32) -> u32 {
     }
 }
 
+// Resolve written type arguments before use, including when the result
+// is mutable storage whose receiver type the rewind visitor will inspect.
+fn call_type_argument(inout tc: Tc, in a: Ast, call: Ex, index: u64) -> u32 {
+    let written = n32(u64_at(in a.xs, wrapping_add(call.c, index)));
+    region_annotation(inout tc, written)
+}
+
 // Closure signature words appended by the Stage 2 AST builder.
 pub const CLOSURE_EFFECTS: u64 = 1;
 pub const CLOSURE_MODE_FLAGS: u64 = 2;
@@ -1608,10 +1615,7 @@ fn note_region_form(inout tc: Tc, problem: RegionProblem, name: u32, ex: Ex) {
     }
 }
 
-fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, method: u32) {
-    if !tc.region_fault.is_none() {
-        return;
-    }
+fn region_payload_mode(inout tc: Tc, in a: Ast, payload: u32) -> u8 {
     let mut bounds = bounds_new();
     for i in 0..tc.sugar_generic_count {
         let generic = a.generic(wrapping_add(tc.sugar_generic_start, i));
@@ -1619,7 +1623,14 @@ fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, meth
             bounds.set(generic.name, generic.bound);
         }
     }
-    let mode = mode_of(inout tc.types, in tc.names, in tc.world, payload, in bounds);
+    mode_of(inout tc.types, in tc.names, in tc.world, payload, in bounds)
+}
+
+fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, method: u32) {
+    if !tc.region_fault.is_none() {
+        return;
+    }
+    let mode = region_payload_mode(inout tc, in a, payload);
     let taking = is_op(in tc, method, in "take");
     if taking == (mode == TyMode::Copy) {
         tc.region_fault = Option::Some(RegionFault {
@@ -1640,7 +1651,7 @@ fn check_region_payload(inout tc: Tc, in a: Ast, payload: u32, operand: Ex, meth
 fn check_region_deref(inout tc: Tc, in a: Ast, e: Ex) -> u32 {
     let boxed = check_expr(inout tc, in a, e.b, tc.infer_ty);
     let label = box_label(in tc.types, tc.world.k, boxed);
-    if label == 0 {
+    if label == 0 || !tc.world.k.region_pointer(tc.types.name(boxed)) {
         note_region_form(inout tc, RegionProblem::RegionDerefOperand, 0, a.ex(e.b));
         return tc.infer_ty;
     }
@@ -1663,9 +1674,43 @@ fn check_region_deref(inout tc: Tc, in a: Ast, e: Ex) -> u32 {
     tc.infer_ty
 }
 
-// The region prelude's parameter and result types are placeholders. Stage 2
-// needs the concrete payload type for the Place IR even when the backend
-// will trap because no Wasm host implements the region operations.
+const REGION_REF_OP: Str = "ref";
+const REGION_SLICE_OP: Str = "slice";
+const REGION_SLOTS_OP: Str = "slots";
+const REGION_LEN_OP: Str = "len";
+const REGION_AT_OP: Str = "at";
+const REGION_KEY_OP: Str = "key";
+const REGION_LOOKUP_OP: Str = "lookup";
+const REGION_REMOVE_OP: Str = "remove";
+const REGION_INSERT_OP: Str = "insert";
+const INSERT_VALUE_INDEX: u64 = 2;
+
+fn storage_type(inout tc: Tc, name: u32, cap: u32, payload: u32) -> u32 {
+    let mut args = ChunkSeq::new[u32]();
+    args.push(region_row(inout tc.types, tc.world.k, cap));
+    if name != tc.world.k.node_id {
+        args.push(payload);
+    }
+    tc.types.named(name, in args)
+}
+
+fn check_region_item(inout tc: Tc, in a: Ast, arg: u64, want: u32, method: u32) {
+    let actual = check_owned_expr(inout tc, in a, arg, want);
+    constrain_literals(inout tc, in a, arg, want);
+    if tc.region_fault.is_none() && !compatible(in tc.types, tc.world.k, want, actual) {
+        let value = a.ex(arg);
+        tc.region_fault = Option::Some(RegionFault {
+            problem: RegionProblem::RegionSetPayloadMismatch(want),
+            name: method,
+            ty: actual,
+            mode: TyMode::Copy,
+            start: value.s0,
+            stop: value.s1,
+        });
+    }
+}
+
+// The region prelude's parameter and result types are placeholders.
 fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) -> Option[u32] {
     if !tc.region_active {
         return Option::None;
@@ -1708,7 +1753,16 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
             return Option::Some(tc.infer_ty);
         },
     };
-    if e.n != op.param_count {
+    let slice = is_op(in tc, method, in REGION_SLICE_OP);
+    let slots = is_op(in tc, method, in REGION_SLOTS_OP);
+    let at = is_op(in tc, method, in REGION_AT_OP);
+    let length = is_op(in tc, method, in REGION_LEN_OP);
+    let key = is_op(in tc, method, in REGION_KEY_OP);
+    let lookup = is_op(in tc, method, in REGION_LOOKUP_OP);
+    let remove = is_op(in tc, method, in REGION_REMOVE_OP);
+    let insert = is_op(in tc, method, in REGION_INSERT_OP);
+    let arena_op = key || lookup || remove || insert;
+    if e.n != op.param_count && (!(slice || slots) || e.n == 0) {
         note_region_form(
             inout tc,
             RegionProblem::RegionWrongOperationArity(op.param_count, e.n),
@@ -1721,13 +1775,23 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
     if tc.region_closure {
         tc.region_observed = observed_region_row(inout tc, wrapping_add(cap, 1), 0);
     }
-    let box_name = tc.world.k.region_box;
-    let ty = if is_op(in tc, method, in "box") {
-        let hint = if tc.types.name(expected) == box_name && tc.types.arity(expected) == 2 {
+    let known = tc.world.k;
+    let reference = is_op(in tc, method, in REGION_REF_OP);
+    let ty = if is_op(in tc, method, in "box") || reference || slots || slice {
+        let mut hint = if known.region_storage(tc.types.name(expected))
+            && tc.types.arity(expected) == 2
+        {
             tc.types.arg(expected, 1)
         } else {
             tc.infer_ty
         };
+        if e.n > 1
+            && tc.types.node(hint).kind == TyKind::Tuple
+            && tc.types.arity(hint) == e.n
+            && region_payload_mode(inout tc, in a, hint) != TyMode::Copy
+        {
+            hint = tc.types.arg(hint, 0);
+        }
         let arg = call_arg_expr(in a, e, 0);
         let actual = check_owned_expr(inout tc, in a, arg, hint);
         let payload = if hint == tc.infer_ty {
@@ -1737,15 +1801,48 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
         };
         constrain_literals(inout tc, in a, arg, payload);
         check_argument_mode(inout tc, in a, e, 0, TyPass::Sink, payload);
-        box_type(inout tc.types, tc.world.k, cap, payload)
+        for i in 1..e.n {
+            check_region_item(inout tc, in a, call_arg_expr(in a, e, i), payload, method);
+            check_argument_mode(inout tc, in a, e, i, TyPass::Sink, payload);
+        }
+        let product = if e.n > 1 && region_payload_mode(inout tc, in a, payload) != TyMode::Copy {
+            let mut parts = ChunkSeq::new[u32]();
+            for _ in 0..e.n {
+                parts.push(payload);
+            }
+            tc.types.tuple(in parts)
+        } else {
+            payload
+        };
+        let name = if slots {
+            known.slot_arena
+        } else if slice {
+            known.region_slice
+        } else if reference {
+            known.region_ref
+        } else {
+            known.region_box
+        };
+        storage_type(inout tc, name, cap, product)
     } else if is_op(in tc, method, in "checkpoint") {
         watermark_type(inout tc.types, tc.world.k, cap)
     } else if is_op(in tc, method, in "get")
         || is_op(in tc, method, in "take")
         || is_op(in tc, method, in "set")
+        || arena_op
+        || length
+        || at
     {
         let arg = call_arg_expr(in a, e, 0);
         let boxed = check_expr(inout tc, in a, arg, tc.infer_ty);
+        let name = tc.types.name(boxed);
+        if !known.region_storage(name) {
+            note_region_form(inout tc, RegionProblem::RegionNeedsStorage, method, a.ex(arg));
+        } else if arena_op && name != known.slot_arena {
+            note_region_form(inout tc, RegionProblem::RegionNeedsArena, method, a.ex(arg));
+        } else if (length || at) && !known.region_collection(name) {
+            note_region_form(inout tc, RegionProblem::RegionNeedsCollection, method, a.ex(arg));
+        }
         check_region_access(inout tc, cap, boxed, a.ex(arg), method, false);
         let pass = if is_op(in tc, method, in "take") {
             TyPass::Sink
@@ -1753,27 +1850,39 @@ fn check_region_method(inout tc: Tc, in a: Ast, e: Ex, ce: Ex, expected: u32) ->
             TyPass::In
         };
         check_argument_mode(inout tc, in a, e, 0, pass, boxed);
-        let payload = if tc.types.name(boxed) == box_name && tc.types.arity(boxed) == 2 {
+        let payload = if known.region_storage(name) && tc.types.arity(boxed) == 2 {
             let payload = tc.types.arg(boxed, 1);
-            check_region_payload(inout tc, in a, payload, a.ex(arg), method);
+            if !length {
+                check_region_payload(inout tc, in a, payload, a.ex(arg), method);
+            }
             payload
         } else {
             expected
         };
-        if is_op(in tc, method, in "set") {
-            let arg = call_arg_expr(in a, e, 1);
-            let actual = check_owned_expr(inout tc, in a, arg, payload);
-            if tc.region_fault.is_none() && !compatible(in tc.types, tc.world.k, payload, actual) {
-                let value = a.ex(arg);
-                tc.region_fault = Option::Some(RegionFault {
-                    problem: RegionProblem::RegionSetPayloadMismatch(payload),
-                    name: method,
-                    ty: actual,
-                    mode: TyMode::Copy,
-                    start: value.s0,
-                    stop: value.s1,
-                });
+        if length {
+            tc.u64_ty
+        } else if at || arena_op {
+            let key_ty = storage_type(inout tc, known.node_id, cap, payload);
+            let want = if lookup || remove { key_ty } else { tc.u64_ty };
+            check_region_item(inout tc, in a, call_arg_expr(in a, e, 1), want, method);
+            if insert {
+                check_region_item(
+                    inout tc,
+                    in a,
+                    call_arg_expr(in a, e, INSERT_VALUE_INDEX),
+                    payload,
+                    method
+                );
             }
+            if key || insert {
+                key_ty
+            } else if remove {
+                payload
+            } else {
+                storage_type(inout tc, known.region_ref, cap, payload)
+            }
+        } else if is_op(in tc, method, in "set") {
+            check_region_item(inout tc, in a, call_arg_expr(in a, e, 1), payload, method);
             tc.unit_ty
         } else {
             payload
@@ -1812,7 +1921,7 @@ fn check_sugar_effect_operation(
         let name = a.egen(wrapping_add(ef.generic_start, i));
         generics.push(name);
         if i < e.m {
-            inferred.set(name, n32(u64_at(in a.xs, wrapping_add(e.c, i))));
+            inferred.set(name, call_type_argument(inout tc, in a, e, i));
         } else {
             match context {
                 Option::Some(effect) => {
@@ -3416,7 +3525,7 @@ fn check_fn_call(
             Option::Some(gn) => {
                 gnames.push(gn.name);
                 if gi < e.m {
-                    let ta = n32(u64_at(in a.xs, wrapping_add(e.c, gi)));
+                    let ta = call_type_argument(inout tc, in a, e, gi);
                     let arg = if gn.is_row {
                         captured_argument(in tc.tr, tc.cur_fn, e, ta)
                     } else {
@@ -6223,7 +6332,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     let gn = tc.world.generic(wrapping_add(w(ad.ga), gi));
                                     gnames.push(gn.name);
                                     if gi < e.m {
-                                        let ta = n32(u64_at(in a.xs, wrapping_add(e.c, gi)));
+                                        let ta = call_type_argument(inout tc, in a, e, gi);
                                         vars.set(gn.name, ta);
                                     }
                                 }
@@ -6372,13 +6481,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 || is_op(in tc, cname, in "ChunkSeq::with_capacity"))
                                 && e.m > 0
                             {
-                                let cs_nm = tc.names.intern(in "ChunkSeq".as_bytes());
-                                named1(inout tc, cs_nm, n32(u64_at(in a.xs, e.c)))
+                                let element = call_type_argument(inout tc, in a, e, 0);
+                                named1(inout tc, tc.world.k.chunk_seq, element)
                             } else if (is_op(in tc, cname, in "TiledSeq::new")
                                 || is_op(in tc, cname, in "TiledSeq::with_capacity"))
                                 && e.m == 1
                             {
-                                named1(inout tc, tc.world.k.tiled_seq, n32(u64_at(in a.xs, e.c)))
+                                let element = call_type_argument(inout tc, in a, e, 0);
+                                named1(inout tc, tc.world.k.tiled_seq, element)
                             } else if is_op(in tc, cname, in SWAP_OPERATION)
                                 || is_op(in tc, cname, in CHUNK_SEQ_FINISH_OPERATION)
                             {

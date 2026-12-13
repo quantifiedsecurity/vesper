@@ -1,0 +1,91 @@
+use self::{Fault, Book};
+use self::records::{State, dec, inc, SlotWord, sget, kind_of, state_of};
+use self::backing::{chunk_at, cursor_of, set_cursor, slot_at, truncate_slots};
+
+pub fn mark_floor(in b: Book) -> u64 {
+    let n = b.marks.len();
+    if n == 0 {
+        0
+    } else {
+        match b.marks.try_get(dec(n)) {
+            Option::Some(m) => m.slot_len,
+            Option::None => 0,
+        }
+    }
+}
+
+fn mark_chunk(in b: Book) -> u64 {
+    let n = b.marks.len();
+    if n == 0 {
+        0
+    } else {
+        match b.marks.try_get(dec(n)) {
+            Option::Some(m) => m.chunk,
+            Option::None => 0,
+        }
+    }
+}
+
+// Whether `index` is the newest allocation, is not protected by a watermark,
+// and ends exactly at the bump cursor of the active chunk.
+pub fn is_tip(in b: Book, index: u64) -> bool {
+    if inc(index) != b.nslots || index < mark_floor(in b) {
+        return false;
+    }
+    let chunk = sget(in b, index, SlotWord::Chunk);
+    chunk == b.current
+        && cursor_of(in b, chunk)
+            == wrapping_add(sget(in b, index, SlotWord::Start), sget(in b, index, SlotWord::Len))
+}
+
+// Pops released or moved allocations at the tip so their bytes are reused.
+// When the active chunk empties, the previous chunk becomes active again.
+pub fn reclaim_tail(inout b: Book) {
+    loop {
+        let pinned = mark_chunk(in b);
+        loop {
+            if b.current <= pinned {
+                break;
+            }
+            if chunk_at(in b, b.current).cursor != 0 {
+                break;
+            }
+            let n = b.nslots;
+            if n != 0 && slot_at(in b, dec(n)).chunk >= b.current {
+                break;
+            }
+            b.current = dec(b.current);
+        }
+        let n = b.nslots;
+        if n == 0 {
+            break;
+        }
+        let last = dec(n);
+        let s = slot_at(in b, last);
+        if s.st == State::Live || !is_tip(in b, last) {
+            break;
+        }
+        truncate_slots(inout b, last);
+        set_cursor(inout b, s.chunk, s.prior);
+    }
+}
+
+// ----- handle validation -------------------------------------------------------
+
+pub fn resolve(in b: Book, slot: u64, serial: u64, kind: u64) -> Result[u64, Fault] {
+    if slot >= b.nslots || sget(in b, slot, SlotWord::Serial) != serial {
+        return Result::Err(Fault::Stale);
+    }
+    let flags = sget(in b, slot, SlotWord::Flags);
+    if kind_of(flags) != kind {
+        return Result::Err(Fault::Stale);
+    }
+    let st = state_of(flags);
+    if st == State::Live {
+        Result::Ok(slot)
+    } else if st == State::Moved {
+        Result::Err(Fault::Moved)
+    } else {
+        Result::Err(Fault::Stale)
+    }
+}

@@ -11,9 +11,11 @@ use self::call_graph::{
     lifted_function
 };
 use self::failure::{exact_fail, fail_only};
+use self::region_collections::{indexed_operation};
 use self::region::{
-    RegionOp, RegionScope, MAX_REGION_CHARGE, REGION_BOX_TYPE_ARGUMENTS, acyclic, box_bytes,
-    box_payload, region_call, region_receiver, region_scope, region_scope_binding
+    RegionOp, RegionScope, RegionBinding, MAX_REGION_CHARGE, REGION_BOX_TYPE_ARGUMENTS,
+    single_execution, allocation_bytes, box_payload, region_call, region_receiver, region_scope,
+    region_scope_binding
 };
 
 const MAX_CALL_DEPTH: u64 = 24;
@@ -24,8 +26,11 @@ const MAX_BRANDED_TYPE_DEPTH: u64 = 32;
 
 pub copy struct Usage {
     bytes: u64,
+    repeated: bool,
     accessed: bool,
     shared: bool,
+    takes: bool,
+    measures: bool,
 }
 
 pub fn region_only(in low: L, effects: u32) -> bool {
@@ -37,39 +42,56 @@ pub fn region_only(in low: L, effects: u32) -> bool {
     effect.label != 0 && effect.name == low.ctx.world.k.region && effect.n == 0
 }
 
-pub fn requested_region(in low: L, f: FnR, error_ty: u32) -> u32 {
-    if f.generic_count != 0 || !f.has_body || f.ext_count != 0 {
-        return 0;
+pub fn only_region_effects(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 || row.n == 0 {
+        return false;
     }
-    let row = low.ctx.types.row(f.effects);
-    if row.tail != 0 || (row.n != 1 && (error_ty == 0 || row.n != 2)) {
-        return 0;
-    }
-    let mut label: u32 = 0;
     for i in 0..w(row.n) {
         let effect = low.ctx.types.effect_at(add(w(row.a), i));
-        if label == 0
-            && effect.label != 0
-            && effect.name == low.ctx.world.k.region
-            && effect.n == 0
-        {
-            label = effect.label;
-        } else if effect.label != 0 || !exact_fail(in low, effect, error_ty) {
-            return 0;
+        if effect.label == 0 || effect.name != low.ctx.world.k.region || effect.n != 0 {
+            return false;
         }
     }
-    if label == 0 {
-        return 0;
-    }
+    true
+}
+
+fn declares_label(in low: L, f: FnR, label: u32) -> bool {
     for i in 0..f.cap_count {
         let cap = add(f.cap_start, wrapping_mul(i, CAPABILITY_WORDS));
         if low.ast.cap(cap) == wrapping_sub(label, 1)
             && low.ast.cap(add(cap, CAPABILITY_EFFECT)) == low.ctx.world.k.region
         {
-            return label;
+            return true;
         }
     }
-    0
+    false
+}
+
+// A helper borrows pointers in effect-row order. A failing operation
+// uses the separate failure route and consumes no region argument.
+pub fn requested_regions(in low: L, f: FnR, error_ty: u32) -> RegionScope {
+    let row = low.ctx.types.row(f.effects);
+    let mut requested = region_scope_binding(0, 0);
+    requested.fail_ty = error_ty;
+    if f.generic_count != 0 || !f.has_body || f.ext_count != 0 || row.tail != 0 {
+        return requested;
+    }
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if effect.label != 0
+            && effect.name == low.ctx.world.k.region
+            && effect.n == 0
+            && declares_label(in low, f, effect.label)
+            && requested.find_loan(effect.label) == NO_VALUE
+        {
+            let brand = brand_symbol(function_region_lookup(in low.ctx.names, f.name, i));
+            requested.loans.push(RegionBinding { label: effect.label, brand: brand });
+        } else if error_ty == 0 || effect.label != 0 || !exact_fail(in low, effect, error_ty) {
+            return region_scope_binding(0, 0);
+        }
+    }
+    requested
 }
 
 const MISSING_SYMBOL: u32 = 4294967295;
@@ -85,10 +107,6 @@ pub fn lexical_region_brand(in low: L, span: u64) -> u32 {
     brand_symbol(region_identity_lookup(in low.ctx.names, span))
 }
 
-pub fn formal_region_brand(in low: L, function: u32) -> u32 {
-    brand_symbol(function_region_lookup(in low.ctx.names, function, 0))
-}
-
 fn box_brand(in low: L, ty: u32) -> u32 {
     let brand = low.ctx.types.node(low.ctx.types.arg(ty, 0));
     if brand.kind != TyKind::Row || !region_only(in low, brand.r2) {
@@ -98,26 +116,20 @@ fn box_brand(in low: L, ty: u32) -> u32 {
     low.ctx.types.effect_at(w(row.a)).label
 }
 
-pub copy struct RegionBrandPair {
-    actual: u32,
-    formal: u32,
-    source_label: u32,
-}
-
 // A declared signature can still carry a source region name, whereas the
 // corresponding function body uses its unique formal brand.
-fn formal_box_brand(in low: L, ty: u32, brands: RegionBrandPair) -> bool {
+fn formal_box_brand(in low: L, ty: u32, formal: u32, label: u32) -> bool {
     let identity = box_brand(in low, ty);
     if identity != 0 {
-        return identity == brands.formal;
+        return identity == formal;
     }
     let source = low.ctx.types.node(low.ctx.types.arg(ty, 0));
     if source.kind == TyKind::Named && source.n == 0 {
-        return n32(inc(w(source.name))) == brands.source_label;
+        return n32(inc(w(source.name))) == label;
     }
     if source.kind == TyKind::Row {
         let row = low.ctx.types.row(source.r2);
-        return row.n == 0 && row.tail == brands.source_label;
+        return row.n == 0 && row.tail == label;
     }
     false
 }
@@ -127,7 +139,8 @@ fn branded_layout(
     in low: L,
     actual: u32,
     formal: u32,
-    brands: RegionBrandPair,
+    in caller: RegionScope,
+    in requested: RegionScope,
     opaque: bool,
     depth: u64
 ) -> bool {
@@ -145,16 +158,34 @@ fn branded_layout(
         return actual == formal;
     }
     let next = wrapping_sub(depth, 1);
-    if left.kind == TyKind::Named && left.name == low.ctx.world.k.region_box {
+    if left.kind == TyKind::Named && low.ctx.world.k.region_handle(left.name) {
+        let owner = box_brand(in low, actual);
+        if !opaque {
+            let mut found = false;
+            for i in 0..requested.loans.len() {
+                let binding = requested.loan(i);
+                if owner != 0
+                    && owner == caller.identity(binding.label)
+                    && formal_box_brand(in low, formal, binding.brand, binding.label)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        if !low.ctx.world.k.region_storage(left.name) {
+            return left.n == 1;
+        }
         return left.n == REGION_BOX_TYPE_ARGUMENTS
-            && (opaque
-                || (box_brand(in low, actual) == brands.actual
-                    && formal_box_brand(in low, formal, brands)))
             && branded_layout(
                 in low,
                 box_payload(in low, actual),
                 box_payload(in low, formal),
-                brands,
+                in caller,
+                in requested,
                 opaque,
                 next
             );
@@ -164,7 +195,8 @@ fn branded_layout(
             in low,
             low.ctx.types.arg(actual, i),
             low.ctx.types.arg(formal, i),
-            brands,
+            in caller,
+            in requested,
             opaque,
             next
         ) {
@@ -178,50 +210,77 @@ pub fn region_call_layout(
     in low: L,
     callee: FnR,
     in graph: CallGraph,
-    brands: RegionBrandPair,
+    in caller: RegionScope,
+    in requested: RegionScope,
     actual: u32,
     formal: u32
 ) -> bool {
     if actual == formal {
         return true;
     }
-    if brands.actual != 0 && brands.source_label != 0 {
-        return branded_layout(in low, actual, formal, brands, false, MAX_BRANDED_TYPE_DEPTH);
+    if requested.loans.len() != 0 {
+        return branded_layout(
+            in low,
+            actual,
+            formal,
+            in caller,
+            in requested,
+            false,
+            MAX_BRANDED_TYPE_DEPTH
+        );
     }
     // A local pure helper may move a handle as an opaque word. It cannot
     // dereference any region before returning the selected value to its caller.
     callee.has_body
         && callee.effects == low.ctx.types.empty_row
-        && branded_layout(in low, actual, formal, brands, true, MAX_BRANDED_TYPE_DEPTH)
+        && branded_layout(
+            in low,
+            actual,
+            formal,
+            in caller,
+            in requested,
+            true,
+            MAX_BRANDED_TYPE_DEPTH
+        )
         && body_uses_only_local_ops(in low, callee.name, in graph)
 }
 
 fn empty_usage() -> Usage {
-    Usage { bytes: 0, accessed: false, shared: false }
+    Usage {
+        bytes: 0,
+        repeated: false,
+        accessed: false,
+        shared: false,
+        takes: false,
+        measures: false
+    }
 }
 
 fn nested_region(
     in low: L,
     inst: InstRow,
-    scope: RegionScope,
+    in scope: RegionScope,
+    target: u32,
     in rows: ChunkSeq[u32],
     depth: u64,
     inout remaining: u64
 ) -> Option[Usage] {
-    if scope.borrowed != 0 {
-        return Option::None;
-    }
     let pool = low.program.op(add(inst.a, HANDLE_POOL));
     for j in 0..low.ast.hds.len() {
         let h = low.ast.handler(j);
         if h.pool != pool {
             continue;
         }
-        let nested = match region_scope(in low, h) {
+        let mut inner = match region_scope(in low, h) {
             Option::Some(region) => region,
             Option::None => return Option::None,
         };
-        if nested.capability == scope.capability {
+        inner.brand = lexical_region_brand(in low, inst.s0);
+        inner.fail_ty = scope.fail_ty;
+        inner.inherit(in scope, true);
+        let outer = inner
+            .visible_as(RegionBinding { label: target, brand: scope.identity(target) });
+        if outer == 0 {
             return Option::None;
         }
         let index = lifted_function(in low, h.body, in HANDLER_BODY_PREFIX);
@@ -229,27 +288,22 @@ fn nested_region(
             return Option::None;
         }
         let body = low.ast.function(index);
-        let inner = RegionScope {
-            capability: scope.capability,
-            capacity: scope.capacity,
-            borrowed: nested.capability,
-            brand: scope.brand,
-            borrowed_brand: 0,
-            fail_ty: scope.fail_ty
-        };
         let number = u32_at(in rows, w(body.name));
         if number == 0 {
             return Option::None;
         }
         let row = low.program.function(wrapping_sub(w(number), 1));
-        let use = match summarize(in low, row, inner, in rows, depth, inout remaining) {
+        let use = match summarize(in low, row, in inner, outer, in rows, depth, inout remaining) {
             Option::Some(usage) => usage,
             Option::None => return Option::None,
         };
         return Option::Some(Usage {
             bytes: use.bytes,
+            repeated: use.repeated,
             accessed: use.accessed,
-            shared: use.accessed
+            shared: use.accessed,
+            takes: use.takes,
+            measures: use.measures
         });
     }
     Option::None
@@ -258,7 +312,8 @@ fn nested_region(
 fn call_usage(
     in low: L,
     inst: InstRow,
-    scope: RegionScope,
+    in scope: RegionScope,
+    target: u32,
     in rows: ChunkSeq[u32],
     depth: u64,
     inout remaining: u64
@@ -274,8 +329,8 @@ fn call_usage(
         return Option::None;
     }
     let f = low.ast.function(index);
-    let label = requested_region(in low, f, scope.fail_ty);
-    if label == 0 {
+    let requested = requested_regions(in low, f, scope.fail_ty);
+    if requested.loans.len() == 0 {
         return if f.effects == low.ctx.types.empty_row
             || fail_only(in low, f.effects, scope.fail_ty, true)
         {
@@ -284,43 +339,62 @@ fn call_usage(
             Option::None
         };
     }
-    // The other lexical owner reserves its own frame and accounts for this call.
-    if label == scope.borrowed {
-        return Option::Some(empty_usage());
+    for i in 0..requested.loans.len() {
+        let label = requested.loan(i).label;
+        if label != scope.capability && scope.find_loan(label) == NO_VALUE {
+            return Option::None;
+        }
     }
-    if label != scope.capability {
-        return Option::None;
+    // Each owner reserves its own frame and accounts for this call.
+    if requested.find_loan(target) == NO_VALUE {
+        return Option::Some(empty_usage());
     }
     let number = u32_at(in rows, w(f.name));
     if number == 0 {
         return Option::None;
     }
     let body = low.program.function(wrapping_sub(w(number), 1));
-    let mut callee = region_scope_binding(label, scope.capacity);
-    callee.fail_ty = scope.fail_ty;
-    let usage = match summarize(in low, body, callee, in rows, depth, inout remaining) {
+    let usage = match summarize(
+        in low,
+        body,
+        in requested,
+        target,
+        in rows,
+        depth,
+        inout remaining
+    ) {
         Option::Some(usage) => usage,
         Option::None => return Option::None,
     };
     // The callee receives the capability even if this implementation does not use it.
-    Option::Some(Usage { bytes: usage.bytes, accessed: true, shared: true })
+    Option::Some(Usage {
+        bytes: usage.bytes,
+        repeated: usage.repeated,
+        accessed: true,
+        shared: true,
+        takes: usage.takes,
+        measures: usage.measures
+    })
 }
 
 fn summarize(
     in low: L,
     row: FnRow,
-    scope: RegionScope,
+    in scope: RegionScope,
+    target: u32,
     in rows: ChunkSeq[u32],
     depth: u64,
     inout remaining: u64
 ) -> Option[Usage] {
-    if row.bc == 0 || depth == 0 || scope.capability == 0 {
+    if row.bc == 0 || depth == 0 || target == 0 {
         return Option::None;
     }
     let next = wrapping_sub(depth, 1);
     let mut total = empty_usage();
-    // Sum all sites, including mutually exclusive branches and repeated calls.
+    // Sum each site once. A back edge that can revisit a charge requires
+    // reserving the entire bound and checking each advance at runtime.
     for index in 0..row.bc {
+        let before = total.bytes;
         let block = low.program.block(add(row.b0, index));
         for i in block.i0..add(block.i0, block.ic) {
             if remaining == 0 {
@@ -328,13 +402,37 @@ fn summarize(
             }
             remaining = wrapping_sub(remaining, 1);
             let inst = low.program.inst(i);
-            let op = region_call(in low, inst, scope);
+            let op = region_call(in low, inst, in scope);
             let usage = if op == RegionOp::Other {
                 let ordinary = match inst.op {
-                    Op::Call => call_usage(in low, inst, scope, in rows, next, inout remaining),
+                    Op::Call =>
+                        call_usage(in low, inst, in scope, target, in rows, next, inout remaining),
                     Op::Handle =>
-                        nested_region(in low, inst, scope, in rows, next, inout remaining),
-                    Op::Indirect | Op::Closure => Option::None,
+                        nested_region(
+                            in low,
+                            inst,
+                            in scope,
+                            target,
+                            in rows,
+                            next,
+                            inout remaining
+                        ),
+                    // Pure closures have no region access. A closure with
+                    // a region effect must expand to a read-only operation
+                    // before lowering an indirect call in a shared frame.
+                    Op::Closure => {
+                        let arrow = low.ctx.types.node(inst.ty);
+                        if arrow.kind != TyKind::Fn
+                            || (arrow.r2 != low.ctx.types.empty_row
+                                && !region_only(in low, arrow.r2))
+                        {
+                            return Option::None;
+                        }
+                        let mut usage = empty_usage();
+                        usage.accessed = arrow.r2 != low.ctx.types.empty_row;
+                        Option::Some(usage)
+                    },
+                    Op::Indirect => Option::Some(empty_usage()),
                     _ => Option::Some(empty_usage()),
                 };
                 match ordinary {
@@ -342,34 +440,56 @@ fn summarize(
                     Option::None => return Option::None,
                 }
             } else if op == RegionOp::Box
+                || indexed_operation(op)
+                || op == RegionOp::Take
                 || op == RegionOp::Get
                 || op == RegionOp::Set
                 || op == RegionOp::Used
             {
-                if region_receiver(in low, inst) != scope.capability {
+                if region_receiver(in low, inst, in scope) != target {
                     continue;
                 }
                 let bytes = if op == RegionOp::Box {
-                    box_bytes(in low, inst.ty)
+                    allocation_bytes(in low, inst)
                 } else {
                     0
                 };
                 if op == RegionOp::Box && bytes == 0 {
                     return Option::None;
                 }
-                Usage { bytes: bytes, accessed: true, shared: false }
+                Usage {
+                    bytes: bytes,
+                    repeated: false,
+                    accessed: true,
+                    shared: false,
+                    takes: op == RegionOp::Take,
+                    measures: op == RegionOp::Used
+                }
             } else {
                 return Option::None;
             };
             total.bytes = add(total.bytes, usage.bytes);
+            total.repeated = total.repeated || usage.repeated;
             total.accessed = total.accessed || usage.accessed;
             total.shared = total.shared || usage.shared;
+            total.takes = total.takes || usage.takes;
+            total.measures = total.measures || usage.measures;
+            // A shared frame reserves every allocation, including retired
+            // products. Only the static timeline can expose reclamation.
+            if total.takes && total.measures {
+                return Option::None;
+            }
             if total.bytes > MAX_REGION_CHARGE {
                 return Option::None;
             }
         }
+        if total.bytes != before && !single_execution(in low, row, index) {
+            total.repeated = true;
+        }
     }
-    if total.bytes != 0 && !acyclic(in low, row) {
+    // A consuming take can reclaim a suffix. A monotone cursor could
+    // otherwise fault on a later iteration that should fit.
+    if total.repeated && total.takes {
         return Option::None;
     }
     Option::Some(total)
@@ -378,9 +498,10 @@ fn summarize(
 pub fn region_usage(
     in low: L,
     row: FnRow,
-    scope: RegionScope,
+    in scope: RegionScope,
+    target: u32,
     in rows: ChunkSeq[u32]
 ) -> Option[Usage] {
     let mut remaining = MAX_PROOF_INSTRUCTIONS;
-    summarize(in low, row, scope, in rows, MAX_CALL_DEPTH, inout remaining)
+    summarize(in low, row, in scope, target, in rows, MAX_CALL_DEPTH, inout remaining)
 }

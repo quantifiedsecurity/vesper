@@ -1,7 +1,8 @@
-//! Cases converted from tests/closure_modes.rs, tests/regions.rs and
+//! Cases converted from tests/closure_modes.rs and
 //! tests/capability_effects_more.rs (#7002). Exercise the evaluator through
 //! the CLI. Keep the root oracles until the retirement tag for their native
 //! JIT comparisons, allocation checks and linked closure executable.
+//! The region case from #7002 runs in converted_regions.rs.
 
 #[path = "support/conformance.rs"]
 mod conformance;
@@ -62,27 +63,6 @@ fn peek(in t: Ticket) -> u64 { 0 }
 fn main() -> u64 { peek(in Ticket {}) }",
         "E0302",
         "bind a temporary linear value",
-    );
-}
-
-#[test]
-#[ignore = "#7002: Stage 2 answers this differently from Rust"]
-fn a_call_passes_its_region_for_the_callees() {
-    evaluates(
-        r#"
-fn read(b: RegionBox[r, i64]) -> i64 eff [r: Region] {
-    r.get(b)
-}
-fn main() -> i64 {
-    region a {
-        region r {
-            let x = a.box(1);
-            read[a: Region](x)
-        }
-    }
-}
-"#,
-        "1",
     );
 }
 

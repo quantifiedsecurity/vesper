@@ -200,8 +200,18 @@ pub fn check_package_with(
     options: &FrontendOptions,
 ) -> FrontendChecked {
     let check = |module: &Module| {
+        // Call-site region arguments become region-specialized clones first.
+        let specialized = match crate::regions::generics::specialize(module) {
+            Ok(s) => s,
+            Err(diagnostics) => return rejected_package(diagnostics, identity),
+        };
+        let module = specialized.as_ref().map_or(module, |s| &s.module);
         let prepared = crate::stream_effects::with_prelude(module);
-        check_prepared_package(&prepared, identity, options)
+        let mut result = check_prepared_package(&prepared, identity, options);
+        if let Some(s) = specialized {
+            s.relocate(&mut result.checked.diagnostics);
+        }
+        result
     };
     match check::modes_4axis::elaborate(module, |proof| check(proof).checked) {
         Ok(Some(projection)) => {
@@ -210,17 +220,22 @@ pub fn check_package_with(
             result
         }
         Ok(None) => check(module),
-        Err(diagnostics) => FrontendChecked {
-            checked: Checked {
-                world: World::default(),
-                diagnostics,
-                expression_types: TypeMap::new(),
-            },
-            bindings: BindingsDto::empty(identity.clone()),
-            session: None,
-            revision: None,
-            evidence: vec![],
+        Err(diagnostics) => rejected_package(diagnostics, identity),
+    }
+}
+
+/// A package whose module was rejected before its declaration pass.
+fn rejected_package(diagnostics: Vec<Diagnostic>, identity: &PackageIdentity) -> FrontendChecked {
+    FrontendChecked {
+        checked: Checked {
+            world: World::default(),
+            diagnostics,
+            expression_types: TypeMap::new(),
         },
+        bindings: BindingsDto::empty(identity.clone()),
+        session: None,
+        revision: None,
+        evidence: vec![],
     }
 }
 

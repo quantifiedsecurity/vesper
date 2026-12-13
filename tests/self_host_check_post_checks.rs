@@ -52,6 +52,7 @@ const DECLINED_TAG: u8 = b'X';
 /// `checked_fields`' decline for a clean front end: the post-checks are
 /// left to `post_checks_from_source`.
 const REASON_CLEAN: &str = "post-checks";
+const REASON_CONTRACTS: &str = "source-contracts";
 
 /// `checked_fields`' decline for a type `valid_type` rejects.
 const REASON_UNKNOWN_TYPE: &str = "type-validity";
@@ -407,6 +408,34 @@ fn str_result_sources_match_rust() {
     assert_eq!(tally.matched, STR_RESULT_SOURCES.len());
 }
 
+/// Rust's source-contract pass lays out local storage only for scalars,
+/// tuples and structs of them (`out_dest::schema`); any other storage type
+/// is an E1595 whose message names the resolved type. Lowering such storage
+/// to an ordinary local must not answer clean. The schema covers a `let`
+/// without an initializer, not an explicit `uninit`.
+#[test]
+fn unstorable_local_destinations_decline() {
+    for source in [
+        "fn main() -> u64 { let mut y: Option[u64]; y = Option::Some(3u64); y.unwrap_or(0u64) }",
+        "enum E { A, B }
+        fn main() -> u64 { let mut y: E; y = E::A; 0u64 }",
+    ] {
+        let diagnostics = rust(source).expect("parses");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "E1595", "{source}");
+        assert_eq!(all(source), Err(REASON_CONTRACTS.into()), "{source}");
+    }
+    for source in [
+        "copy struct P[T] { a: T, b: u64 }
+        fn main() -> u64 { let mut y: P[u64]; y = P { a: 1u64, b: 2u64 }; y.a }",
+        "fn main() -> u64 { let mut y: Option[u64] = uninit; y = Option::None; y.unwrap_or(1u64) }",
+    ] {
+        let diagnostics = rust(source).expect("parses");
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
 /// The sources that exercise `regions::check_world`'s rewind rule (E0796):
 /// a use of a box after a rewind, and the valid programs that rewind.
 const REWIND_FIXTURES: [&str; 3] = [
@@ -416,8 +445,166 @@ const REWIND_FIXTURES: [&str; 3] = [
 ];
 
 #[test]
+fn output_rewinds_report_only_proven_rejections() {
+    let output = include_str!("regions/reject_out.ves");
+    let expected = rust(output).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].code, "E0796");
+    assert_eq!(all(output), Ok(hybrid_fields(&expected)));
+
+    // No young write when the output precedes the mark. Rust then rejects
+    // the RegionRef storage (E1595) from its source-contract pass, naming
+    // the resolved type, so the answer is a decline, never a clean report.
+    let before = output.replace(
+        "let mark = r.checkpoint();\n        fill[r: Region](out value);",
+        "fill[r: Region](out value);\n        let mark = r.checkpoint();",
+    );
+    assert_ne!(before, output);
+    assert!(rust(&before).unwrap().iter().any(|d| d.code == "E1595"));
+    assert_eq!(all(&before), Err(REASON_CONTRACTS.into()));
+
+    // An otherwise valid scalar destination cannot manufacture a
+    // rewind rejection or bypass the missing-initialization rule.
+    let scalar = "fn fill(out dst: u64) { dst = 42u64; }
+        fn main() -> u64 { region r {
+            let mut value: u64;
+            let mark = r.checkpoint();
+            fill(out value);
+            r.rewind(sink mark);
+            value
+        } }";
+    for valid in [
+        scalar.to_owned(),
+        scalar.replace("rewind", "commit"),
+        scalar.replace("42u64", "42"),
+    ] {
+        assert!(rust(&valid).unwrap().is_empty());
+        assert_eq!(all(&valid), Ok(hybrid_fields(&[])), "{valid}");
+    }
+    let fill = "fill(out value);";
+    let rewind = "r.rewind(sink mark);";
+    let early = scalar.replace(fill, &format!("let early = value; {fill}"));
+    for (source, code) in [
+        (scalar.replace("dst = 42u64;", ""), "E1595"),
+        (scalar.replace(fill, &format!("{fill} {fill}")), "E1595"),
+        (early.clone(), "E1595"),
+        (early.replace("rewind", "commit"), "E1595"),
+        (
+            early.replace("let mut value", "let earlier = 2u64; let mut value"),
+            "E1595",
+        ),
+        (
+            scalar.replace("dst = 42u64;", "dst = 42u64; let copy = dst;"),
+            "E1595",
+        ),
+        (
+            scalar.replace(rewind, &format!("{rewind} {rewind}")),
+            "E0303",
+        ),
+    ] {
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, code);
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+
+    // The aliases at a lifted handler boundary include the outer slot
+    // even if the body shadows it. Passing it to fill adds a separate
+    // error in the lifted body, which Rust reports first.
+    let nested = scalar.replace(fill, &format!("region s {{ {fill} }};"));
+    let captured = scalar
+        .replace("region r {", "")
+        .replace("let mark =", "region r { let mark =");
+    let unused = scalar.replace(fill, &format!("region s {{ 0u64 }}; {fill}"));
+    let shadowed = scalar.replace(
+        fill,
+        &format!("{fill} region s {{ let mut value: u64; {fill} value }};"),
+    );
+    for (source, errors) in [(nested, 2), (captured, 2), (unused, 1), (shadowed, 1)] {
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(diagnostics.len(), errors, "{source}");
+        assert!(diagnostics.iter().all(|d| d.code == "E1595"));
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+    // A mark in the outer scope does not capture the inner destination.
+    let inner = scalar.replace("let mut value: u64;", "").replace(
+        fill,
+        &format!("let value = region s {{ let mut value: u64; {fill} value }};"),
+    );
+    assert!(rust(&inner).unwrap().is_empty());
+    assert_eq!(all(&inner), Ok(hybrid_fields(&[])));
+
+    // The front end's errors precede the source-contract pass, which Rust
+    // then skips; the lowered destinations reach the same rows.
+    for invalid in [
+        scalar.replace("42u64", "42u8"),
+        scalar.replace("let mark =", "let r = 3u64; let mark ="),
+    ] {
+        let diagnostics = rust(&invalid).unwrap();
+        assert!(!diagnostics.is_empty());
+        assert_eq!(all(&invalid), Ok(hybrid_fields(&diagnostics)), "{invalid}");
+    }
+}
+
+#[test]
+fn committed_marks_retire_without_discarding_their_handles() {
+    let fresh = r#"fn main() -> u64 {
+    region r {
+        let m = r.checkpoint();
+        let a = r.ref(40u64);
+        r.commit(sink m);
+        let m = r.checkpoint();
+        let b = r.ref(2u64);
+        let x = r.get(b);
+        r.rewind(sink m);
+        r.get(a) +% x
+    }
+}"#;
+    let stale = fresh.replace("r.get(a) +% x", "r.get(b) +% x");
+    let nested = stale
+        .replace("r.commit(sink m);\n        let m", "let n")
+        .replace(
+            "r.rewind(sink m);",
+            "r.commit(sink n);\n        r.rewind(sink m);",
+        );
+    let reuse = fresh.replace(
+        "r.commit(sink m);\n        let m = r.checkpoint();",
+        "r.commit(sink m);",
+    );
+    for (source, code) in [
+        (fresh, None),
+        (&stale, Some("E0796")),
+        (&nested, Some("E0796")),
+        (&reuse, Some("E0303")),
+    ] {
+        let diagnostics = rust(source).unwrap();
+        assert_eq!(
+            diagnostics.first().map(|d| d.code.as_str()),
+            code,
+            "{source}"
+        );
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
 fn region_rewinds_match_rust() {
     let _quiet = quiet_panics();
+    let consumed = include_str!("regions/consumed.ves");
+    assert_eq!(rust(consumed).unwrap(), vec![]);
+    assert_eq!(front(consumed), Err(REASON_CLEAN.into()));
+    assert_eq!(post(consumed), Ok(hybrid_fields(&[])));
+    for source in [
+        include_str!("regions/reject_state.ves"),
+        include_str!("regions/reject_growth.ves"),
+        include_str!("regions/reject_publication.ves"),
+        include_str!("regions/reject_tuple_generic.ves"),
+    ] {
+        let expected = rust(source).unwrap();
+        assert!(!expected.is_empty() && expected.iter().all(|d| d.code == "E0796"));
+        assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
+        assert_eq!(post(source), Ok(hybrid_fields(&expected)), "{source}");
+    }
     let mut tally = Tally::default();
     for path in REWIND_FIXTURES {
         let source = std::fs::read_to_string(repo().join(path)).unwrap();
@@ -425,9 +612,15 @@ fn region_rewinds_match_rust() {
     }
     tally.report("rewind fixtures");
     assert_eq!(tally.matched, REWIND_FIXTURES.len(), "{:?}", tally.differ);
-    let source = std::fs::read_to_string(repo().join(REWIND_FIXTURES[0])).unwrap();
-    let diagnostics = rust(&source).unwrap();
-    assert!(diagnostics.iter().any(|d| d.code == "E0796"));
+    for path in REWIND_FIXTURES {
+        let source = std::fs::read_to_string(repo().join(path)).unwrap();
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(
+            diagnostics.iter().any(|d| d.code == "E0796"),
+            !path.ends_with("accounting.ves"),
+            "{path}"
+        );
+    }
 }
 
 #[test]

@@ -61,6 +61,20 @@ fn same_shard_alloc_and_free_do_not_allocate_once_warm() {
 }
 
 #[test]
+fn unbound_frees_reuse_detached_nodes() {
+    let h = ShardedSlab::new(ShardedSlabConfig::default()).unwrap();
+    let mut owner = h.claim(0).unwrap();
+    let mut cycle = || {
+        for _ in 0..4 {
+            h.free_unbound(owner.allocate(40, 8).unwrap()).unwrap();
+        }
+        assert_eq!(owner.drain_remote(), 4);
+    };
+    cycle();
+    assert_eq!(count(cycle).1, 0);
+}
+
+#[test]
 fn remote_frees_and_their_drain_do_not_allocate_once_warm() {
     let h = ShardedSlab::new(ShardedSlabConfig {
         shards: 2,

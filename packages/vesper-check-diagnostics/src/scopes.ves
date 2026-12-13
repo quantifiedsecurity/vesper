@@ -41,8 +41,10 @@ const EXPR_HANDLE: u8 = 16;
 // The region capability types and effect (`regions::BOX_TYPE`,
 // `regions::WATERMARK_TYPE`, `regions::REGION_EFFECT`) and the reserved
 // vector namespaces.
-pub const REGION_BOX_TYPE: Str = "RegionBox";
-pub const WATERMARK_TYPE: Str = "Watermark";
+use @vesper/check-data::names::{
+    REGION_BOX_NAME, REGION_REF_NAME, REGION_SLICE_NAME, SLOT_ARENA_NAME, NODE_ID_NAME,
+    WATERMARK_NAME
+};
 const REGION_EFFECT: Str = "Region";
 const VECTOR_NAMESPACE: Str = "Vec::";
 const MASK_NAMESPACE: Str = "Mask::";
@@ -79,6 +81,9 @@ const BACKSLASH: u8 = 92;
 const NEWLINE: u8 = 10;
 const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
+const OPEN_PAREN: u8 = 40;
+const SPACE: u8 = 32;
+const COLON: u8 = 58;
 
 fn byte_at(in s: Slice[u8], i: u64) -> u8 {
     match s.try_get(i) {
@@ -415,6 +420,7 @@ fn outside_uses(
             && !(bracketed && depth == 0)
             && !declared_at(in items, from, name, receiver)
             && !(label && label_scoped(in a, from, name))
+            && !(label && depth == 1 && region_actual(in a, in source, from, at, name))
         {
             uses = wrapping_add(uses, 1);
             if first_only {
@@ -432,9 +438,10 @@ pub fn type_uses_outside(
     in items: Ast,
     in source: Slice[u8],
     in word: Slice[u8],
-    name: u32
+    name: u32,
+    bracketed: bool
 ) -> u64 {
-    outside_uses(in items, in items, in source, in word, name, false, false, false, false)
+    outside_uses(in items, in items, in source, in word, name, false, false, bracketed, false)
 }
 
 fn contains32(in s: ChunkSeq[u32], v: u32) -> bool {
@@ -634,8 +641,7 @@ fn unscoped(
             || sym == k.string
             || sym == k.str_
             || sym == k.dyn_
-            || sym == k.region_box
-            || sym == k.watermark
+            || k.region_handle(sym)
             || sym == k.chunk_seq
             || sym == k.slice
             || sym == k.tiled_seq
@@ -653,7 +659,9 @@ fn unscoped(
     // checks it.
     if !tail {
         let profile_uses = isa_profile_uses(inout ck, sym);
-        if profile_uses != 0 && type_uses_outside(in items, in b, in word, name) == profile_uses {
+        if profile_uses != 0
+            && type_uses_outside(in items, in b, in word, name, false) == profile_uses
+        {
             return false;
         }
     }
@@ -695,7 +703,13 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         if t.kind != TYPE_NAMED || list_len(in a, t.b) == 0 {
             continue;
         }
-        if !text_is(in a, t.a, REGION_BOX_TYPE) && !text_is(in a, t.a, WATERMARK_TYPE) {
+        if !text_is(in a, t.a, REGION_BOX_NAME)
+            && !text_is(in a, t.a, WATERMARK_NAME)
+            && !text_is(in a, t.a, REGION_REF_NAME)
+            && !text_is(in a, t.a, REGION_SLICE_NAME)
+            && !text_is(in a, t.a, SLOT_ARENA_NAME)
+            && !text_is(in a, t.a, NODE_ID_NAME)
+        {
             continue;
         }
         let first = type_at(in a, list_at(in a, t.b, 0));
@@ -725,6 +739,58 @@ fn row_declares_region(in a: Ast, row: u32, name: u32) -> bool {
         let eff = effect_node(in a, list_at(in a, e.instances, j));
         if eff.label == name && text_is(in a, eff.name, REGION_EFFECT) {
             return true;
+        }
+    }
+    false
+}
+
+fn after_space(in source: Slice[u8], start: u64) -> u64 {
+    let mut next = start;
+    while next < source.len() && byte_at(in source, next) <= SPACE {
+        next = wrapping_add(next, 1);
+    }
+    next
+}
+
+// Specialization removes the written region argument from the call's
+// type list. The instance still has that label in its effect row. The
+// label in f[dest: Region]() requests a capability (E0401). A bare
+// label in RegionRef[dest, T] must still be checked as a type (E0797).
+fn region_actual(in a: Ast, in source: Slice[u8], start: u64, end: u64, name: u32) -> bool {
+    let colon = after_space(in source, end);
+    if byte_at(in source, colon) != COLON {
+        return false;
+    }
+    let effect = after_space(in source, wrapping_add(colon, 1));
+    let region = REGION_EFFECT.as_bytes();
+    if !same_bytes(in source, effect, in region)
+        || ident_byte(byte_at(in source, wrapping_add(effect, region.len())))
+    {
+        return false;
+    }
+    for i in 0..a.exprs.len() {
+        let call = expr_at(in a, wrapping_u32(i));
+        if call.kind != EXPR_CALL || !inside(start, call.start, call.end) {
+            continue;
+        }
+        let callee = expr_at(in a, call.a);
+        if callee.kind != EXPR_NAME || widen_u64(callee.end) > start {
+            continue;
+        }
+        let mut before_args = true;
+        for j in widen_u64(callee.end)..start {
+            if byte_at(in source, j) == OPEN_PAREN {
+                before_args = false;
+                break;
+            }
+        }
+        if before_args {
+            for j in 0..a.fns.len() {
+                let f = fn_at(in a, wrapping_u32(j));
+                if f.name == callee.a && row_declares_region(in a, f.effects, name) {
+                    return true;
+                }
+            }
         }
     }
     false

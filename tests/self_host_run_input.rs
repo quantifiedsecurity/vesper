@@ -185,6 +185,28 @@ fn vesper_entry_answer(source: &str, name: &str, fuel: u64) -> Answer {
 }
 
 #[test]
+fn a_user_region_dispatches_ordinary_clauses_even_for_a_builtin_operation_name() {
+    on_compiler_stack(|| {
+        for source in [
+            include_str!("vesper/regions/own_region_effect.ves"),
+            "effect Region { fn used() -> u64; }
+             fn main() -> u64 {
+                 handle Region in { Region::used() } with {
+                     return v => v, used(k) => k(42),
+                 }
+             }",
+        ] {
+            let world = checked(source).expect("ordinary effect fixture checks");
+            assert_eq!(
+                vesper_answer(source, DEFAULT_FUEL),
+                rust_entry_answer(&world, "main", false, DEFAULT_FUEL),
+                "{source}"
+            );
+        }
+    });
+}
+
+#[test]
 fn run_input_checks_effect_sites_from_the_selected_entry() {
     on_compiler_stack(check_selected_entry_sites);
 }

@@ -47,7 +47,7 @@ use self::wide::{
     shift_wide, signed_of
 };
 use self::vector::{vector_io, vector_op};
-use self::regions::{Rb, Rm, region_end, region_perform, value_layout_size};
+use self::regions::{Rb, Rm, region_end, region_finish, region_perform, value_layout_size};
 use self::tiled::{Ts, tiled_adt, tiled_op, tiled_site};
 use self::observe::{
     MAX_KINDS, Obs, obs_consume, obs_entries, obs_entry_kind, obs_entry_live, obs_mint, obs_new,
@@ -233,12 +233,16 @@ pub copy struct En {
     seg_count: u64,
 }
 
+// The Place IR header encodes each generic bound as a name and a mode.
+pub const BOUND_WORDS: u64 = 2;
+
 // A function: its parameters `params[param_start..param_start+param_count]`,
 // its value count, its first block and whether `scan` reached it.
 pub copy struct Fi {
     name: u32,
     param_start: u64,
     param_count: u64,
+    bounds_at: u64,
     value_count: u64,
     first_block: u64,
     reached: bool,
@@ -1517,7 +1521,15 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
 pub fn find_target(inout machine: M, effect: u32, key: u64, label: u64) -> u64 {
     let mut found = NONE64;
     if label != 0 {
-        // `$label:<label>` first, then the instance as unlabelled.
+        // A lowered dereference carries the normalized capability, not
+        // the source spelling. Resolve it before a same-named inner handler.
+        let sym = n32(wrapping_sub(label, 1));
+        if effect == machine.ctx.world.k.region && bound_label(in machine, sym) {
+            let target = static_key(in machine, sym);
+            if target != NONE32 {
+                return find_static(inout machine, target);
+            }
+        }
         found = find_labelled(inout machine, label);
     }
     if found == NONE64 && key != 0 {
@@ -2624,8 +2636,9 @@ pub fn load(inout machine: M, entry_index: u64) {
         // result, effects
         let result_effects = n32(machine.program.op(inc(cursor)));
         cursor = add(cursor, 2);
-        let bound_count = machine.program.op(cursor);
-        cursor = add(inc(cursor), wrapping_mul(bound_count, 2));
+        let bounds_at = cursor;
+        let bound_count = machine.program.op(bounds_at);
+        cursor = add(inc(cursor), wrapping_mul(bound_count, BOUND_WORDS));
         let name_count = machine.program.op(cursor);
         cursor = add(inc(cursor), name_count);
         let value_entries = machine.program.op(cursor);
@@ -2663,6 +2676,7 @@ pub fn load(inout machine: M, entry_index: u64) {
             name: fn_row.name,
             param_start: param_start,
             param_count: param_count,
+            bounds_at: bounds_at,
             value_count: value_count,
             first_block: fn_row.b0,
             reached: false,
@@ -4671,6 +4685,7 @@ pub fn func(in machine: M, func_index: u64) -> Fi {
                 name: 0,
                 param_start: 0,
                 param_count: 0,
+                bounds_at: 0,
                 value_count: 0,
                 first_block: 0,
                 reached: false,
@@ -5683,7 +5698,7 @@ fn step(inout machine: M) {
             let at = site(in machine, inst_id, SITE_EFFECT_CALL);
             let region_code = site_word(in machine, add(at, EC_REGION));
             if region_code != 0 {
-                region_perform(inout machine, at, region_code);
+                region_perform(inout machine, at, region_code, inst.ty);
                 return;
             }
             perform(
@@ -6018,6 +6033,9 @@ fn drive_with_scratch(inout machine: M, compact: bool) {
 
 // The finished entry's value as the message (`Runtime::run`'s `Ok`).
 pub fn finish_entry(inout machine: M) {
+    if !machine.foreign_wait {
+        region_finish(inout machine);
+    }
     if machine.failed || machine.declined {
         return;
     }

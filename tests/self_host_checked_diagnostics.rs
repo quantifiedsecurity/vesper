@@ -2009,6 +2009,10 @@ fn operations_on_declared_capability_labels_reach_post_checks() {
 
 #[test]
 fn scalar_handler_state_preserves_linear_obligations() {
+    // The copy handle passes the ownership check. Its use as state is a
+    // publication for the subsequent region rewind check (E0796).
+    let region_state = include_str!("regions/reject_state.ves");
+    assert_eq!(vesper_fields(region_state), Err("post-checks".into()));
     let counting = include_str!("fixtures/packages/workspace/geometry/src/counting.ves");
     let initialized = "linear struct Ticket { id: i64 }
         fn spend(sink t: Ticket) -> i64 { let Ticket { id } = t; id }
@@ -2084,7 +2088,110 @@ fn scalar_handler_state_preserves_linear_obligations() {
             next(t, resume) => resume(1, sink t),
         } }";
     assert!(rust(linear_state).unwrap().is_empty());
-    assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
+    // The state guard follows an owned value into both clauses (#7434).
+    assert_eq!(vesper_fields(linear_state), Err(CERTIFIED.into()));
+    for (source, code) in [
+        (
+            linear_state.replace("let Ticket { id } = t; wrapping_add(value, id)", "value"),
+            "E0302",
+        ),
+        (
+            linear_state.replace(
+                "resume(1, sink t)",
+                "{ let Ticket { id } = t; resume(id, sink t) }",
+            ),
+            "E0303",
+        ),
+    ] {
+        let expected = rust(&source).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].code, code);
+        assert_eq!(vesper_fields(&source), Ok(hybrid_fields(&expected)));
+    }
+    // A non-resuming exit can abandon the owner even with valid clauses.
+    let abandoned = linear_state
+        .replace("i64 { handle", "i64 eff [Fail[i64]] { handle")
+        .replace(
+            "in { c.next() }",
+            "in { if true { Fail[i64]::raise(1) } else { c.next() } }",
+        );
+    let check_abort = |source: &str, count: usize| {
+        let expected = rust(source).unwrap();
+        assert_eq!(expected.len(), count, "{source}: {expected:?}");
+        assert!(expected.iter().all(|d| d.code == "E0402"), "{expected:?}");
+        assert_eq!(
+            vesper_fields(source),
+            Ok(hybrid_fields(&expected)),
+            "{source}"
+        );
+    };
+    check_abort(&abandoned, 1);
+    check_abort(
+        &abandoned
+            .replace("Fail[i64]::raise(1)", "1 / 0")
+            .replace("Fail[i64]", "Fail[RuntimeError]"),
+        1,
+    );
+    check_abort(
+        &abandoned
+            .replace("fn count", "effect Stop { fn halt() -> i64; } fn count")
+            .replace("Fail[i64]::raise(1)", "Stop::halt()")
+            .replace("eff [Fail[i64]]", "eff [Stop]"),
+        1,
+    );
+    // Compare the complete branded type, including the lexical or generic
+    // capability, and the related span of the state initializer.
+    let taking = abandoned.replace(
+        "let Ticket { id } = t;",
+        "let Ticket { id } = r.take(sink t);",
+    );
+    let local = taking
+        .replace("handle c:", "region r { let a = r.ref(seed); handle c:")
+        .replace("t = seed in", "t = a in");
+    check_abort(&format!("{local} }}"), 1);
+    check_abort(
+        &taking.replace(
+            "fn count(sink seed: Ticket) -> i64 eff [Fail[i64]]",
+            "fn count[r: eff](sink seed: RegionRef[r, Ticket]) -> i64 eff [r: Region, Fail[i64]]",
+        ),
+        1,
+    );
+    // The state row precedes live locals at the same checkpoint.
+    let with_local = abandoned
+        .replace("sink seed: Ticket", "sink seed: Ticket, sink other: Ticket")
+        .replace("handle c", "let val = handle c");
+    let body = with_local.strip_suffix("} }").unwrap();
+    check_abort(
+        &format!("{body}}}; let Ticket {{ id }} = other; wrapping_add(val, id) }}"),
+        2,
+    );
+
+    // Two state guards at the request, then just the outer one at resume.
+    let nested = "linear struct Ticket { id: i64 }
+        linear struct Stamp { id: i64 }
+        linear effect Read { fn next() -> i64; }
+        fn count(sink seed: Ticket, sink other: Stamp) -> i64 eff [Fail[i64]] {
+            handle c: Read state t = seed in {
+                handle d: Read state t = other in {
+                    if true { Fail[i64]::raise(1) } else { d.next() }
+                } with {
+                    return (value, t) => { let Stamp { id } = t; wrapping_add(value, id) },
+                    next(t, resume) => resume(1, sink t),
+                }
+            } with {
+                return (value, t) => { let Ticket { id } = t; wrapping_add(value, id) },
+                next(t, resume) => resume(1, sink t),
+            }
+        }";
+    check_abort(nested, 3);
+    let caught = linear_state.replace(
+        "in { c.next() }",
+        "in { handle Fail[i64] in {
+            if true { Fail[i64]::raise(1) } else { c.next() }
+        } with { return v => v, raise(e, _k) => e, } }",
+    );
+    assert!(rust(&caught).unwrap().is_empty());
+    assert_eq!(vesper_fields(&caught), Err(CERTIFIED.into()));
 }
 
 /// A Rust-rejected source: Vesper declines with `reason` or answers with
@@ -4579,6 +4686,73 @@ fn ownership_rules_certify_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+/// Specialization errors preserve the original source span and help text.
+#[test]
+fn region_argument_diagnostics_match_rust() {
+    for source in [
+        include_str!("regions/reject_capture.ves"),
+        include_str!("regions/reject_repeated.ves"),
+    ] {
+        let expected = rust(source).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].code, "E0799");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&expected)), "{source}");
+        assert_eq!(
+            vesper_fields(source).unwrap(),
+            hybrid_fields(&expected),
+            "{source}"
+        );
+    }
+}
+
+// Require both the rendered rows and the exact byte encoding used by
+// the driver. In particular, a bad read precedes the unconsumed-binding
+// diagnostic, and multiple live handles are reported in name order.
+#[test]
+fn region_ownership_diagnostics_match_rust() {
+    let sources = [
+        include_str!("regions/reject_live.ves"),
+        // A region body forbids jumps. It does not create an argument
+        // loan that would make a shadowing diagnostic ambiguous.
+        "fn main() -> i64 { region r { let m = r.checkpoint(); let n = r.checkpoint(); let m = n; r.rewind(sink m); 0 } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); let m = r.checkpoint(); r.rewind(sink m); 0 } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); let n = r.checkpoint(); let m = n; 0 } }",
+        "linear struct T { v: i64 }
+         fn main() -> i64 { region r {
+             let z = r.ref(T { v: 9 }); let a = r.box(T { v: 33 });
+             let mark = r.checkpoint(); r.rewind(sink mark);
+             let T { v: x } = r.take(sink z); let T { v: y } = r.take(sink a); x +% y
+         } }",
+        "linear struct T { v: i64 }
+         fn main() -> i64 { region r {
+             let b = r.box(T { v: 1 }); let T { v } = r.get(b); v
+         } }",
+        "linear struct T { v: i64 }
+         fn main() -> i64 { region r {
+             let b = r.box(T { v: 1 }); let T { v } = *b;
+             let T { v: _ } = r.take(sink b); v
+         } }",
+        "affine struct A { v: i64 }
+         fn main() -> i64 { region r {
+             let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(sink b); v
+         } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); m }; 0 }",
+        "fn main() -> i64 { let x = region r { 1 }; region q { r.box(1); 0 } }",
+        "fn leak() -> RegionBox[r, i64] { 0 } fn main() -> i64 { 0 }",
+        "fn main() -> (i64, Watermark[r]) { region r { (1, r.checkpoint()) } }",
+        "fn main() -> i64 { handle r: Region in { 1 } with { return x => x, } }",
+        "fn main() -> i64 { region r { r.frob(1); 0 } }",
+        "fn main() -> i64 { region r { r.box(1, 2); 0 } }",
+    ];
+    let mut tally = Tally::default();
+    for (i, source) in sources.iter().enumerate() {
+        tally.compare(&format!("region diagnostic {i}"), source);
+    }
+    tally.report("region ownership");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert_eq!(tally.matched, sources.len(), "{:?}", tally.declined);
+}
+
 /// Corpus programs with `inout` projections, linear region handles or linear
 /// sequence elements that Rust accepts certify.
 const OWNERSHIP_PROGRAMS: &[&str] = &[
@@ -4586,7 +4760,7 @@ const OWNERSHIP_PROGRAMS: &[&str] = &[
     "tests/fixtures/lean_extract/generator_residual_callback.ves",
     "tests/fixtures/vector/json_escape.ves",
     "tests/fixtures/regions/commit_reclaim.ves",
-    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/accounting.ves",
     "tests/fixtures/regions/linear_take.ves",
     "tests/fixtures/seq/linear_elements.ves",
     "examples/projections.ves",
@@ -6367,9 +6541,17 @@ fn tensor_shape_errors_match_rust() {
     );
 }
 
-/// Region operations the region rules reject (E0792, E0793, E0794, E0798):
-/// each must match Rust's rows (message, related labels and help) or decline.
+/// Rejected region operations must preserve the complete diagnostic sequence,
+/// including discarded linear results and unconsumed owners at block exit.
 const REGION_OPERATION_SOURCES: &[&str] = &[
+    "fn f() -> i64 eff [r: Region] { r.get(r.box(1)) } fn main() -> i64 { f() }",
+    "fn f() -> i64 eff [r: Region] { r.get(r.box(1)) } fn g() -> i64 eff [s: Region] { f() }",
+    "fn f() -> i64 eff [r: Region] { r.get(r.box(1)) } fn main() -> i64 { region s { f() } }",
+    "fn f[r: Region]() -> i64 { r.get(r.box(1)) } fn main() -> i64 { f[absent: Region]() }",
+    "fn f[r: Region, s: Region]() -> u64 { r.used() +% s.used() } fn main() -> u64 { f[first: Region, second: Region]() }",
+    "fn f[r: Region, s: Region]() -> u64 { r.used() +% s.used() } fn g() -> u64 eff [a: Region] { f[a: Region]() }",
+    "fn f[r: Region]() -> RegionRef[r, u64] { r.ref(2u64) } fn main() -> u64 { let _ = f[miss: Region](); 3u64 }",
+    "fn f[r: Region]() -> RegionRef[r, u64] { r.ref(2u64) } fn main() -> u64 { region q { let _ = f[miss : Region](); 3u64 } }",
     "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.get(p) } } }",
     "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.set(p, 6); 0 } } }",
     "fn f() -> u64 { region a(64) { region b(64) { let m = a.checkpoint(); b.rewind(m); 0 } } }",
@@ -6381,23 +6563,31 @@ const REGION_OPERATION_SOURCES: &[&str] = &[
     "linear struct L {} fn f() -> u64 { region r(64) { let b = r.box(L {}); r.get(b); 0 } }",
 ];
 
-/// How many of `REGION_OPERATION_SOURCES` answer with Rust's exact rows.
-const REGION_OPERATION_MIN_MATCHED: usize = 8;
+#[test]
+fn region_operation_errors_match_rust() {
+    for source in REGION_OPERATION_SOURCES {
+        let expected = rust(source).unwrap();
+        assert!(!expected.is_empty(), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&expected)), "{source}");
+        assert_eq!(
+            vesper_fields(source).unwrap(),
+            hybrid_fields(&expected),
+            "{source}"
+        );
+    }
+}
 
 #[test]
-fn region_operation_errors_match_rust_or_decline() {
-    let mut tally = Tally::default();
-    for (i, source) in REGION_OPERATION_SOURCES.iter().enumerate() {
-        tally.compare(&format!("region operation {i}"), source);
+fn a_missing_region_at_a_call_does_not_bind_the_name_in_a_type() {
+    let source = "fn f[r: Region]() -> RegionRef[r, u64] { r.ref(2u64) }
+        fn main() -> u64 { let _ = f[miss: Region](); let a: RegionRef[miss, u64] = 0; 3u64 }";
+    let expected = rust(source).unwrap();
+    assert!(expected.iter().any(|d| d.code == "E0401"));
+    assert!(expected.iter().any(|d| d.code == "E0797"));
+    match vesper_fields(source) {
+        Ok(fields) => assert_eq!(fields, hybrid_fields(&expected)),
+        Err(reason) => assert_eq!(reason, "type-validity"),
     }
-    tally.report("region operations");
-    assert_eq!(tally.unparsed, 0);
-    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
-    assert!(
-        tally.matched >= REGION_OPERATION_MIN_MATCHED,
-        "{} match",
-        tally.matched
-    );
 }
 
 /// A call with more arguments than parameters: Rust reports the arity and

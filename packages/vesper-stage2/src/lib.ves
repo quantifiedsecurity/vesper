@@ -5,6 +5,9 @@ use @vesper/ast::contracts::{
     elaborate as elaborate_contracts, has_contracts, problem_code, problem_message
 };
 use @vesper/ast::lower::{lower_source};
+use @vesper/ast::region_calls::{
+    region_argument_message, passes_region_argument, specialize_regions
+};
 use @vesper/ast::generators::{
     GENERATOR_PUSH_MESSAGE, GeneratorOracle, GeneratorShell, drop_push_shells, generator_shells,
     import_push_shells, inline_push_proxies, lower_deferred_generators
@@ -1586,7 +1589,12 @@ fn lower_assembled_dir(
         return (Option::None, err);
     }
     if check_only {
-        let low = l_new(sink c, sink ir_ast);
+        // Diagnose stale reads before the AST optimizer can eliminate them.
+        let mut low = l_new(sink c, sink ir_ast);
+        check_region_rewinds(inout low, inout err);
+        if err.len() != 0 {
+            return (Option::None, err);
+        }
         let checked = Lowered {
             low: low,
             call_rows: call_rows,
@@ -1653,6 +1661,20 @@ fn prepare_modules(
     prelude: Option[u32],
     inout err: ChunkSeq[u8]
 ) -> bool eff [Ffi[StdFs]] {
+    // A failing specialization leaves its original module intact. Check
+    // it before constructing an IR that would lose the call-site labels.
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if passes_region_argument(in module.ast) {
+                if let Option::Some(error) = specialize_regions(inout module.ast) {
+                    let (message, _) = region_argument_message(in module.ast, error);
+                    err.extend(in "E0799: ".as_bytes());
+                    err.extend(in message.as_slice());
+                    return false;
+                }
+            }
+        }
+    }
     let mut formals = package_destinations();
     for i in 0..mods.len() {
         if let Option::Some(module) = mods.try_get(i) {

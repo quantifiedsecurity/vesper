@@ -9,7 +9,7 @@
 // Result `?` and checks that all other obligations hold. It
 // answers false, and the caller declines, for every construct it does not
 // follow exactly: a linear value bound or consumed in a loop, a closure
-// near a linear value, non-scalar handler state, a move out of part of a linear
+// near a linear value, unproved handler state, a move out of part of a linear
 // value, a pass it cannot resolve, a linear temporary that is borrowed or
 // dropped. Every call to a function with an open row or a non-linear
 // effect, every `?` and every failing operation (core typing's `P` and
@@ -18,10 +18,13 @@
 use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD};
 use @vesper/check-core-typing::moves::{moves_exact, moves_find, moves_len, moves_names};
 use @vesper/check-core-typing::exprs::{
-    Ck, Ex, FROZEN_UNTYPED_CALLEE, HANDLER_CONTINUATION, REAP_PROJECTION, RESUME_PROJECTION,
-    answered_diagnostic, answered_function, checked_mode_at, effect_decl, ex_site, fn_index,
-    frozen_fact, is_box_new, is_capability_effect, match_guard, place_of, region_call_at
+    Ck, Ex, FROZEN_CAPABILITY_CALLEE, FROZEN_UNTYPED_CALLEE, HANDLER_CONTINUATION, REAP_PROJECTION,
+    RESUME_PROJECTION, answered_diagnostic, answered_function, checked_mode_at, effect_decl,
+    ex_site, fn_index, frozen_fact, is_box_new, is_capability_effect, match_guard, place_of,
+    region_call_at, region_block, checked_bounds_at
 };
+use @vesper/check-core-typing::regions::{watermark_label, region_declared};
+use @vesper/check-data::names::{REGION_DEREF_WORD, REGION_REWIND};
 use @vesper/check-core-typing::methods::{
     conversion_of,
     is_conversion,
@@ -33,7 +36,7 @@ use @vesper/check-core-typing::methods::{
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-core-typing::vectors::{is_isa_profile_handler};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
-use @vesper/check-data::world::{constructor};
+use @vesper/check-data::world::{constructor, has_linear_region_payload};
 use @vesper/check-data::names::{OUT_INITIALIZE};
 
 // `world::constructor` packs the variant index in its low 32 bits.
@@ -148,6 +151,7 @@ pub const PLACE_SWAP: Str = "swap";
 // and whether its value was moved out whole.
 copy struct Bound {
     name: u32,
+    ty: u32,
     lin: u8,
     // A known scalar local or a scalar parameter passed by value or shared borrow.
     capture_copy: bool,
@@ -200,6 +204,9 @@ pub const FINDING_OVERLAP: u8 = 15;
 pub const FINDING_VIEW_SOURCE: u8 = 16;
 pub const FINDING_PROJECTION_MISMATCH: u8 = 17;
 pub const FINDING_PROJECTION_OUTSIDE: u8 = 18;
+pub const FINDING_LIVE_REGION: u8 = 19;
+// The state has no binding in the handled body. Its type occupies `name`.
+pub const FINDING_STATE_ABORT: u8 = 20;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
 // place, or moves it.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
@@ -234,6 +241,11 @@ copy struct Kept {
     end: u64
 }
 
+copy struct StateGuard {
+    depth: u64,
+    initializer: u32
+}
+
 struct Proof {
     scope: u64,
     // The end of the function being walked.
@@ -254,7 +266,7 @@ struct Proof {
     // The handled bodies the walk is inside whose handler state is linear, as
     // their depth in `frame_start` (`Checker::state_guards`): an abortable
     // checkpoint beyond the catching handler may discard that state (E0402).
-    guards: ChunkSeq[u64],
+    guards: ChunkSeq[StateGuard],
     // The bindings below this index were bound outside the innermost loop
     // being walked (NONE64 outside loops).
     loop_floor: u64,
@@ -269,9 +281,10 @@ struct Proof {
     // The operations that may fail (abortable checkpoints), as start, end
     // pairs.
     ops: ChunkSeq[u64],
-    // How many argument lists, handler clauses and region or in-loop
-    // handled bodies the walk is inside (no jump out of one is followed).
+    // Argument lists may have outstanding loans by name. A region body
+    // or handler clause restricts jumps without creating such a loan.
     args: u64,
+    no_jump: bool,
     // How many `if` branches and `match` arms the walk is inside.
     branches: u64,
     // The handlers whose state or body the walk is inside, innermost last: each
@@ -804,6 +817,7 @@ fn bound_at(in st: Proof, i: u64) -> Bound {
         Option::None =>
             Bound {
                 name: NONE32,
+                ty: NONE32,
                 lin: LIN_UNKNOWN,
                 capture_copy: false,
                 owned: true,
@@ -1063,7 +1077,7 @@ fn catching_frame(inout ck: Ck, in st: Proof, start: u64, end: u64, effect: u32)
 }
 
 // The effect name of Rust's `Fail`, which `effect == NONE32` stands for.
-const FAIL_EFFECT: Str = "Fail";
+pub const FAIL_EFFECT: Str = "Fail";
 
 // The count of bindings bound outside the innermost handled body.
 fn innermost_floor(in st: Proof) -> u64 {
@@ -1081,9 +1095,35 @@ fn innermost_floor(in st: Proof) -> u64 {
 // innermost handled body is not followed.
 fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32) {
     let frame = catching_frame(inout ck, in st, start, end, effect);
-    if guarded_beyond(in st, frame) {
-        st.ok = false;
-        return;
+    // State guards precede live bindings, outermost first. A handler keeps
+    // its own state and that of the handlers enclosing it when it catches.
+    for i in 0..st.guards.len() {
+        let guard = match st.guards.try_get(i) {
+            Option::Some(g) => g,
+            Option::None => {
+                st.ok = false;
+                return;
+            },
+        };
+        if frame == UNSURE_FRAME {
+            st.ok = false;
+            return;
+        }
+        if frame != NO_FRAME && guard.depth <= frame {
+            continue;
+        }
+        let origin = ck.ex(guard.initializer);
+        st.unwinds.push(FailUnwind {
+            kind: FINDING_STATE_ABORT,
+            effect: effect,
+            use_start: 0,
+            use_end: 0,
+            start: start,
+            end: end,
+            name: ex_type(in ck, guard.initializer),
+            binding_start: origin.start,
+            binding_end: origin.end
+        });
     }
     let mut previous = NONE32;
     loop {
@@ -1134,19 +1174,6 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             binding_end: b.end
         });
     }
-}
-
-// Whether a handled body with linear state lies inside the handler that
-// catches the abort (`frame`: an index of `frame_start`, or NO_FRAME and
-// UNSURE_FRAME when none is known): those guards report the abort.
-fn guarded_beyond(in st: Proof, frame: u64) -> bool {
-    for i in 0..st.guards.len() {
-        let depth = u64_at(in st.guards, i);
-        if frame == NO_FRAME || frame == UNSURE_FRAME || depth > frame {
-            return true;
-        }
-    }
-    false
 }
 
 // The handler `frame` keeps binding `index` across the abort at `start..end`
@@ -1283,6 +1310,7 @@ fn join(
         }
         r#out.push(Bound {
             name: a.name,
+            ty: a.ty,
             lin: lin,
             capture_copy: a.capture_copy && b.capture_copy,
             owned: a.owned,
@@ -1803,15 +1831,59 @@ fn walk_kids(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
 }
 
-// A call (`Checker::call` and `apply`): the callee, the arguments by their
-// passes in order, then the callee's effects.
-// Whether the call `ex` is a region operation: its operands are values the
-// region takes, and the region effect is not abortable.
+// The watermark has already been moved. Check the remaining visible
+// bindings in name order, including borrowed parameters.
+fn rewind_payloads(inout ck: Ck, inout st: Proof, ex: Ex, cap: u32) {
+    let bounds = checked_bounds_at(in ck, st.scope);
+    let mut previous = NONE32;
+    loop {
+        let mut found = NONE64;
+        for i in 0..st.binds.len() {
+            let b = bound_at(in st, i);
+            if b.consumed
+                || find(in st, b.name) != i
+                || (previous != NONE32 && !name_before(in ck, previous, b.name))
+                || !has_linear_region_payload(
+                    inout ck.ctx.types,
+                    in ck.ctx.names,
+                    in ck.ctx.world,
+                    b.ty,
+                    cap,
+                    in bounds
+                )
+            {
+                continue;
+            }
+            if found == NONE64 || name_before(in ck, b.name, bound_at(in st, found).name) {
+                found = i;
+            }
+        }
+        if found == NONE64 {
+            break;
+        }
+        let b = bound_at(in st, found);
+        st.unwinds.push(FailUnwind {
+            kind: FINDING_LIVE_REGION,
+            effect: NONE32,
+            start: ex.start,
+            end: ex.end,
+            name: b.name,
+            binding_start: b.start,
+            binding_end: b.end,
+            use_start: 0,
+            use_end: 0
+        });
+        previous = b.name;
+    }
+}
+
+// A region operation borrows read operands and consumes the others.
 fn region_call(inout ck: Ck, inout st: Proof, ex: Ex, callee: Ex) {
     st.args = wrapping_add(st.args, 1);
     walk(inout ck, inout st, callee.x, false);
     let reads_first = name_is(inout ck, callee.y, REGION_GET)
-        || name_is(inout ck, callee.y, REGION_SET);
+        || name_is(inout ck, callee.y, REGION_SET)
+        || name_is(inout ck, callee.y, SEQ_LEN);
     for i in 0..widen_u64(ex.n) {
         let arg = match ck.args.try_get(wrapping_add(widen_u64(ex.a), i)) {
             Option::Some(a) => a,
@@ -1821,6 +1893,17 @@ fn region_call(inout ck: Ck, inout st: Proof, ex: Ex, callee: Ex) {
             },
         };
         walk(inout ck, inout st, arg.expr, i != 0 || !reads_first);
+        if i == 0 && name_is(inout ck, callee.y, REGION_REWIND) {
+            let ty = ex_type(in ck, arg.expr);
+            if ty == NONE32 {
+                st.ok = false;
+                return;
+            }
+            let cap = watermark_label(in ck, ty);
+            if cap != 0 {
+                rewind_payloads(inout ck, inout st, ex, cap);
+            }
+        }
     }
     st.args = wrapping_sub(st.args, 1);
 }
@@ -1884,7 +1967,17 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     // operands, so none is consumed.
     let reported = answered_diagnostic(in ck, ex.start, ex.end);
     st.args = wrapping_add(st.args, 1);
-    if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE {
+    if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_CAPABILITY_CALLEE {
+        // A labelled operation and its qualified spelling have the same
+        // abort behavior. A linear effect keeps the live watermark intact.
+        f = ck.labeled_ops.try_get(widen_u64(ex.x)).unwrap_or(NONE32);
+        if f == NONE32 {
+            st.ok = false;
+            return;
+        }
+        is_op = true;
+        effectful = abortable_effect(in ck, ck.fsig(f).effect);
+    } else if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE {
         // An unknown field (E0202) checks no arguments. A temporary
         // receiver still runs, including any moves in its own arguments.
         if ck.ex(callee.x).kind == E_CALL {
@@ -2060,6 +2153,23 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
     st.args = wrapping_sub(st.args, 1);
     if effectful {
+        // A resume carries the inferred effects of the suspended body
+        // and return clause. The placeholder before inference is Copy.
+        if fn_ty != NONE32 {
+            let ty = ck.ctx.types.node(fn_ty);
+            if ty.kind == TyKind::Fn && ty.name == HANDLER_CONTINUATION && ty.mode != TyMode::Copy {
+                let row = ck.ctx.types.row(ty.r2);
+                if row.tail == 0 {
+                    for i in 0..widen_u64(row.n) {
+                        let effect = ck.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i)).name;
+                        if abortable_effect(in ck, effect) {
+                            abort_report(inout ck, inout st, ex.start, ex.end, effect);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         // The one abortable effect of the callee names the checkpoint.
         let effect = abort_effect(in ck, f, is_op);
         if effect == NONE32 {
@@ -2197,6 +2307,7 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
         }
         st.binds.push(Bound {
             name: x.name,
+            ty: ty,
             lin: bound_lin,
             capture_copy: false,
             owned: owned,
@@ -2291,9 +2402,16 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
         } else {
             walk(inout ck, inout st, s.value, true);
             let ty = ex_type(in ck, s.value);
-            // An unused linear result must be consumed (E0302).
-            if lin_of(inout ck, st.scope, ty) != LIN_NO {
+            // Core typing already emitted E0302 for a discarded linear
+            // region result. Keep walking to report any still-owned handle.
+            let linear = lin_of(inout ck, st.scope, ty);
+            if linear == LIN_UNKNOWN {
                 st.ok = false;
+            } else if linear == LIN_YES && watermark_label(in ck, ty) == 0 {
+                let value = ck.ex(s.value);
+                if !region_call_at(in ck, value.start, value.end) {
+                    st.ok = false;
+                }
             }
             if never_of(in ck, s.value) {
                 dead = true;
@@ -2932,11 +3050,12 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     }
     let outer = copy_binds(in st.binds);
     st.binds = ChunkSeq::new[Bound]();
-    // A clause has its own environment, which no handler's outer environment
-    // holds: its checkpoints report every live binding.
-    let frame_start = replace(inout st.frame_start, ChunkSeq::new[u64]());
+    // A clause has its own bindings, so none are kept by an enclosing
+    // handler. Preserve handler depths for the state guards during resume.
     let frame_floor = replace(inout st.frame_floor, ChunkSeq::new[u64]());
-    let frame_id = replace(inout st.frame_id, ChunkSeq::new[u64]());
+    for _frame in 0..st.frame_start.len() {
+        st.frame_floor.push(0);
+    }
     for i in 0..widen_u64(cl.pat_count) {
         let pat = u32_at(in ck.clause_pats, wrapping_add(widen_u64(cl.pat_start), i));
         if c == 0 {
@@ -2969,9 +3088,7 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     let clause_body = ck.ex(cl.body);
     exhaust_report(inout ck, inout st, 0, clause_body.start, clause_body.end);
     st.binds = outer;
-    st.frame_start = frame_start;
     st.frame_floor = frame_floor;
-    st.frame_id = frame_id;
 }
 
 pub fn known_scalar(in ck: Ck, ty: u32) -> bool {
@@ -3044,23 +3161,21 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
         walk(inout ck, inout st, ex.z, true);
     }
     let floor = st.loop_floor;
-    let args = st.args;
+    let no_jump = st.no_jump;
     // A `return` may leave a handled body outside a loop (a `break` or
     // `continue` there finds no loop), but not a region block.
-    if floor != NONE64 || ex.y == ck.ctx.world.k.region {
-        st.args = wrapping_add(st.args, 1);
-    }
+    st.no_jump = no_jump || floor != NONE64 || ex.y == ck.ctx.world.k.region;
     let id = st.next_frame;
     st.next_frame = wrapping_add(id, 1);
     if guarded {
-        st.guards.push(st.frame_start.len());
+        st.guards.push(StateGuard { depth: st.frame_start.len(), initializer: ex.z });
     }
     st.frame_start.push(ex.start);
     st.frame_floor.push(st.binds.len());
     st.frame_id.push(id);
     walk(inout ck, inout st, ex.x, true);
     if guarded {
-        let _depth = st.guards.pop();
+        let _guard = st.guards.pop();
     }
     leave_handler(inout st, frame);
     let depth = wrapping_sub(st.frame_start.len(), 1);
@@ -3070,7 +3185,7 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     kept_report(inout ck, inout st, id);
     // No jump leaves a clause.
     st.loop_floor = NONE64;
-    st.args = wrapping_add(args, 1);
+    st.no_jump = true;
     for c in 0..widen_u64(ex.n) {
         if !st.ok {
             // Restore the enclosing loop before the caller checks its back edge.
@@ -3079,7 +3194,7 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
         clause(inout ck, inout st, ex, c);
     }
     st.loop_floor = floor;
-    st.args = args;
+    st.no_jump = no_jump;
 }
 
 // A linear closure that calls its captured linear function transfers the
@@ -3175,6 +3290,9 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         block(inout ck, inout st, ex);
     } else if k == E_CALL {
         call(inout ck, inout st, ex);
+    } else if k == E_UNARY && ex.y == REGION_DEREF_WORD {
+        // The operand is borrowed even when the payload fails the copy check.
+        walk(inout ck, inout st, ex.x, false);
     } else if k == E_UNARY {
         walk(inout ck, inout st, ex.x, true);
         if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
@@ -3202,7 +3320,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     } else if k == E_MATCH {
         match_expr(inout ck, inout st, ex);
     } else if k == E_RETURN {
-        if st.args != 0 {
+        if st.args != 0 || st.no_jump {
             // A `return` core typing refused in a handler clause (E0213)
             // leaves nothing behind: only its operand is read.
             if clause_return(in ck, ex.start) {
@@ -3228,7 +3346,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
         exhaust_jump(inout ck, inout st, 0, ex.start, ex.end);
     } else if k == E_BREAK || k == E_CONTINUE {
-        if st.args != 0 || st.loop_floor == NONE64 {
+        if st.args != 0 || st.no_jump || st.loop_floor == NONE64 {
             st.ok = false;
             return;
         }
@@ -3330,7 +3448,11 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         walk(inout ck, inout st, ex.x, true);
         try_checkpoint(inout ck, inout st, ex);
     } else if k == E_HANDLE {
-        handle(inout ck, inout st, ex);
+        // Core typing rejects manual handlers of the built-in effect
+        // before checking either the body or the clauses.
+        if ex.y != ck.ctx.world.k.region || !region_declared(in ck) || region_block(inout ck, ex) {
+            handle(inout ck, inout st, ex);
+        }
     } else if k == E_CLOSURE {
         if linear_forwarder(inout ck, in st, ex, ty) {
             walk(inout ck, inout st, ex.x, true);
@@ -3627,7 +3749,7 @@ fn proof_run(
         next_frame: 0,
         kept: ChunkSeq::new[Kept](),
         ok: true,
-        guards: ChunkSeq::new[u64](),
+        guards: ChunkSeq::new[StateGuard](),
         loop_floor: NONE64,
         loop_entry: ChunkSeq::new[Bound](),
         loop_exit: ChunkSeq::new[Bound](),
@@ -3635,6 +3757,7 @@ fn proof_run(
         branch_floor: 0,
         ops: ops,
         args: 0,
+        no_jump: false,
         branches: 0,
         frame_ids: ChunkSeq::new[u64](),
         frame_starts: ChunkSeq::new[u64](),
@@ -3656,6 +3779,7 @@ fn proof_run(
         let lin = lin_of(inout ck, lo, p.ty);
         st.binds.push(Bound {
             name: p.name,
+            ty: p.ty,
             lin: lin,
             capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
                 && known_scalar(in ck, p.ty),

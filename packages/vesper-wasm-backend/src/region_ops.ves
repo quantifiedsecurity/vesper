@@ -7,7 +7,8 @@ use @vesper/check-fip::layout::{NO_SIZE, layout_size, sizes_new};
 use self::err::{K_NOT_PORTED, WErr, werr_syms};
 use self::lower::{
     F_STATE, L, OP_BLOCK, OP_ELSE, OP_END, OP_I64_ADD, OP_I64_EQ, OP_I64_EQZ, OP_I64_GT_U,
-    OP_I64_LT_U, OP_I64_NE, OP_I64_SUB, OP_IF, OP_LOOP, OP_UNREACHABLE
+    OP_I64_LT_U, OP_I64_NE, OP_I64_SUB, OP_IF, OP_LOOP, OP_UNREACHABLE, OP_I64_GE_U, OP_I64_MUL,
+    OP_I64_AND
 };
 use self::plan::{SH_FUNCTION, SH_SCALAR, prefixed_key};
 
@@ -28,7 +29,27 @@ const SLOT_PREVIOUS: u64 = 16;
 const SLOT_NEXT_OWNED: u64 = 24;
 const SLOT_CHARGE: u64 = 32;
 const SLOT_KIND: u64 = 40;
-const SLOT_BYTES: u64 = 48;
+const SLOT_HANDLE: u64 = 48;
+const SLOT_TABLE: u64 = 56;
+const SLOT_BYTES: u64 = 64;
+const ENTRY_BYTES: u64 = 8;
+const LENGTH_OFFSET: u64 = 0;
+const ENTRY_START: u64 = ENTRY_BYTES;
+// The widest supported memory is 262144 pages. Preserve all 34 address
+// bits and retire the high-bit generation on every successful removal.
+const GENERATION_STEP: u64 = 17179869184;
+const ADDRESS_MASK: u64 = 17179869183;
+const VACANT: u64 = 4;
+const INSERT_VALUE_INDEX: u64 = 2;
+const REF_OP: Str = "ref";
+const SLICE_OP: Str = "slice";
+const SLOTS_OP: Str = "slots";
+const LEN_OP: Str = "len";
+const KEY_OP: Str = "key";
+const LOOKUP_OP: Str = "lookup";
+const REMOVE_OP: Str = "remove";
+const INSERT_OP: Str = "insert";
+const AT_OP: Str = "at";
 const MOVED: u64 = 0;
 const BOX: u64 = 1;
 const LINEAR_BOX: u64 = 2;
@@ -112,8 +133,23 @@ impl L {
         self.store(frame, F_STATE, zero);
     }
 
-    // The tail-call evacuation overwrites addresses at or above its mark.
-    // Keep recycled slots below the mark available for later region blocks.
+    // An ordinary return may free the backing of slots recycled by a
+    // nested region. Unlink those slots before restoring the caller's
+    // cursor. A leaf that never advanced the heap can skip the walk.
+    pub fn prune_before_rewind(inout self, mark: u32) {
+        if self.region_free == NONE32 {
+            return;
+        }
+        self.cur_fn.code.global_get(self.heap);
+        self.cur_fn.code.get(mark);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
+        self.prune_reclaimed_region_slots(mark);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    // Return and tail-call evacuation can overwrite addresses at or
+    // above the mark. Keep older recycled slots available for reuse.
     pub fn prune_reclaimed_region_slots(inout self, mark: u32) {
         if self.region_free == NONE32 {
             return;
@@ -169,6 +205,9 @@ impl L {
         let previous = self.region_field(state, STATE_TOP);
         let tag = self.region_word(kind);
         self.store(slot, SLOT_OWNER, state);
+        self.store(slot, SLOT_HANDLE, slot);
+        let none = self.region_word(0);
+        self.store(slot, SLOT_TABLE, none);
         self.store(slot, SLOT_VALUE, value);
         self.store(slot, SLOT_CHARGE, charge);
         self.store(slot, SLOT_KIND, tag);
@@ -181,7 +220,7 @@ impl L {
 
     fn region_snapshot(inout self, value: u32, ty: u32) -> u32 eff [Fail[WErr]] {
         let node = self.ctx.types.node(ty);
-        if node.kind == TyKind::Named && node.name == self.ctx.known.region_box {
+        if node.kind == TyKind::Named && self.ctx.known.region_handle(node.name) {
             return value;
         }
         let shape = self.ctx.shape(ty);
@@ -203,6 +242,19 @@ impl L {
         self.cur_fn.code.u64_const(limit);
         self.cur_fn.code.op(OP_I64_GT_U);
         self.trap_if();
+    }
+
+    fn charge_region(inout self, state: u32, charge: u64) -> u32 {
+        let bytes = self.region_word(charge);
+        let used = self.adjust_region(state, STATE_USED, bytes, OP_I64_ADD);
+        self.cur_fn.code.get(used);
+        self.load(state, STATE_LIMIT);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.trap_if();
+        let one = self.region_word(1);
+        let allocations = self.adjust_region(state, STATE_ALLOCS, one, OP_I64_ADD);
+        self.enforce_region_limit(allocations, MAX_ALLOCATIONS);
+        bytes
     }
 
     fn make_region_box(
@@ -229,15 +281,8 @@ impl L {
                 op
             ));
         }
-        let bytes = self.region_word(charge);
-        let used = self.adjust_region(state, STATE_USED, bytes, OP_I64_ADD);
-        self.cur_fn.code.get(used);
-        self.load(state, STATE_LIMIT);
-        self.cur_fn.code.op(OP_I64_GT_U);
-        self.trap_if();
+        let bytes = self.charge_region(state, charge);
         let one = self.region_word(1);
-        let allocations = self.adjust_region(state, STATE_ALLOCS, one, OP_I64_ADD);
-        self.enforce_region_limit(allocations, MAX_ALLOCATIONS);
         let bounds = bounds_new();
         let mode = mode_of(
             inout self.ctx.types,
@@ -258,6 +303,81 @@ impl L {
             BOX
         };
         self.region_slot(state, kind, stored, bytes)
+    }
+
+    fn make_collection(
+        inout self,
+        state: u32,
+        ty: u32,
+        op: u32,
+        in args: ChunkSeq[u32]
+    ) -> u32 eff [Fail[WErr]] {
+        let bounds = bounds_new();
+        let mode = mode_of(
+            inout self.ctx.types,
+            in self.ctx.names,
+            in self.ctx.world,
+            ty,
+            in bounds
+        );
+        let unique = args.len() > 1 && mode != TyMode::Copy;
+        let entries = if unique { 1 } else { args.len() };
+        let size = wrapping_add(ENTRY_START, wrapping_mul(ENTRY_BYTES, entries));
+        let table = self.alloc_block(size);
+        let length = self.region_word(args.len());
+        self.store(table, LENGTH_OFFSET, length);
+        for i in 0..entries {
+            let value = if unique {
+                let product = self.alloc_block(wrapping_mul(ENTRY_BYTES, args.len()));
+                for j in 0..args.len() {
+                    self.store(product, wrapping_mul(ENTRY_BYTES, j), u32_at(in args, j));
+                }
+                product
+            } else {
+                u32_at(in args, i)
+            };
+            let item = self.make_region_box(state, value, ty, op);
+            self.store(item, SLOT_TABLE, table);
+            self.store(table, wrapping_add(ENTRY_START, wrapping_mul(ENTRY_BYTES, i)), item);
+        }
+        let bytes = self.charge_region(state, size);
+        self.region_slot(state, BOX, table, bytes)
+    }
+
+    fn checked_handle(inout self, state: u32, handle: u32) -> u32 {
+        let slot = self.local();
+        self.cur_fn.code.get(handle);
+        self.cur_fn.code.u64_const(ADDRESS_MASK);
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.set(slot);
+        self.check_region_slot(state, slot);
+        self.load(slot, SLOT_HANDLE);
+        self.cur_fn.code.get(handle);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.trap_if();
+        slot
+    }
+
+    fn indexed_slot(inout self, table: u32, index: u32) -> u32 {
+        self.cur_fn.code.get(index);
+        self.load(table, LENGTH_OFFSET);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.trap_if();
+        let entry = self.local();
+        self.cur_fn.code.get(table);
+        self.cur_fn.code.get(index);
+        self.cur_fn.code.u64_const(ENTRY_BYTES);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(entry);
+        self.region_field(entry, ENTRY_START)
+    }
+
+    fn require_slot_kind(inout self, slot: u32, kind: u64) {
+        self.load(slot, SLOT_KIND);
+        self.cur_fn.code.u64_const(kind);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.trap_if();
     }
 
     fn check_region_slot(inout self, state: u32, slot: u32) {
@@ -332,8 +452,9 @@ impl L {
         self.cur_fn.code.br(0);
         self.cur_fn.code.op(OP_END);
         self.cur_fn.code.op(OP_END);
+        // A released cell below the mark still counts towards the saved
+        // cursor. Only take and commit reclaim a newly exposed suffix.
         self.pop_region_entry(state, mark, one, zero);
-        self.reclaim_region_tail(state);
     }
 
     pub fn region_operation(
@@ -362,7 +483,17 @@ impl L {
         self.cur_fn.code.tee(state);
         self.cur_fn.code.op(OP_I64_EQZ);
         self.trap_if();
-        if self.ctx.names.spells(op, in "box".as_bytes()) && args.len() == 1 {
+        if (self.ctx.names.spells(op, in SLICE_OP.as_bytes())
+            || self.ctx.names.spells(op, in SLOTS_OP.as_bytes()))
+            && args.len() > 0
+        {
+            let ty = self.ctx.types.arg(result_type, 1);
+            return Option::Some(self.make_collection(state, ty, op, in args));
+        }
+        if (self.ctx.names.spells(op, in "box".as_bytes())
+            || self.ctx.names.spells(op, in REF_OP.as_bytes()))
+            && args.len() == 1
+        {
             let ty = self.ctx.types.arg(result_type, 1);
             return Option::Some(self.make_region_box(state, u32_at(in args, 0), ty, op));
         }
@@ -379,9 +510,8 @@ impl L {
         if args.len() == 0 {
             return Option::None;
         }
-        let slot = u32_at(in args, 0);
-        self.check_region_slot(state, slot);
-        let kind = self.region_field(slot, SLOT_KIND);
+        let mut slot = self.checked_handle(state, u32_at(in args, 0));
+        let mut kind = self.region_field(slot, SLOT_KIND);
         let rewind = self.ctx.names.spells(op, in "rewind".as_bytes());
         let commit = self.ctx.names.spells(op, in "commit".as_bytes());
         if (rewind || commit) && args.len() == 1 {
@@ -401,6 +531,61 @@ impl L {
             return Option::Some(zero);
         }
         let ty = self.ctx.types.arg(first_type, 1);
+        if self.ctx.known.region_collection(self.ctx.types.name(first_type)) {
+            self.require_slot_kind(slot, BOX);
+            let table = self.region_field(slot, SLOT_VALUE);
+            if self.ctx.names.spells(op, in LEN_OP.as_bytes()) {
+                return Option::Some(self.region_field(table, LENGTH_OFFSET));
+            }
+            let lookup = self.ctx.names.spells(op, in LOOKUP_OP.as_bytes());
+            let remove = self.ctx.names.spells(op, in REMOVE_OP.as_bytes());
+            let insert = self.ctx.names.spells(op, in INSERT_OP.as_bytes());
+            let indexed = self.ctx.names.spells(op, in AT_OP.as_bytes())
+                || self.ctx.names.spells(op, in KEY_OP.as_bytes());
+            if lookup || remove {
+                let child = self.checked_handle(state, u32_at(in args, 1));
+                self.require_slot_kind(child, BOX);
+                self.load(child, SLOT_TABLE);
+                self.cur_fn.code.get(table);
+                self.cur_fn.code.op(OP_I64_NE);
+                self.trap_if();
+                if lookup {
+                    return Option::Some(self.region_field(child, SLOT_HANDLE));
+                }
+                let value = self.region_field(child, SLOT_VALUE);
+                let old = self.region_field(child, SLOT_HANDLE);
+                let step = self.region_word(GENERATION_STEP);
+                let next = self.adjust_region(child, SLOT_HANDLE, step, OP_I64_ADD);
+                self.cur_fn.code.get(next);
+                self.cur_fn.code.get(old);
+                self.cur_fn.code.op(OP_I64_LT_U);
+                self.trap_if();
+                let empty = self.region_word(VACANT);
+                self.store(child, SLOT_KIND, empty);
+                return Option::Some(self.region_snapshot(value, ty));
+            }
+            if indexed || insert {
+                let child = self.indexed_slot(table, u32_at(in args, 1));
+                self.check_region_slot(state, child);
+                if insert {
+                    self.require_slot_kind(child, VACANT);
+                    let stored = self.region_snapshot(u32_at(in args, INSERT_VALUE_INDEX), ty);
+                    self.store(child, SLOT_VALUE, stored);
+                    let live = self.region_word(BOX);
+                    self.store(child, SLOT_KIND, live);
+                } else {
+                    self.require_slot_kind(child, BOX);
+                }
+                return Option::Some(self.region_field(child, SLOT_HANDLE));
+            }
+            if self.ctx.names.spells(op, in "take".as_bytes()) {
+                let moved = self.region_word(MOVED);
+                self.store(slot, SLOT_KIND, moved);
+            }
+            slot = self.region_field(table, ENTRY_START);
+            self.check_region_slot(state, slot);
+            kind = self.region_field(slot, SLOT_KIND);
+        }
         if self.ctx.names.spells(op, in "take".as_bytes()) && args.len() == 1 {
             self.cur_fn.code.get(kind);
             self.cur_fn.code.op(OP_I64_EQZ);

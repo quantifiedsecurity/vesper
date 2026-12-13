@@ -293,7 +293,7 @@ fn the_huge_page_hint_aligns_to_2_mib_and_reports_its_outcome() {
         let huge = a.resident_huge_bytes();
         eprintln!("huge page hint: {status:?}, AnonHugePages {huge:?}");
         assert!(huge.is_some());
-    } else if cfg!(all(target_os = "macos", not(miri))) {
+    } else if cfg!(all(any(target_os = "macos", windows), not(miri))) {
         assert_eq!(a.base_addr() % HUGE_PAGE, 0);
         assert_eq!(status, HugePageStatus::AlignedOnly);
     } else {
@@ -301,6 +301,31 @@ fn the_huge_page_hint_aligns_to_2_mib_and_reports_its_outcome() {
     }
     let plain = VirtualArena::new(VirtualArenaConfig::reserve(4096)).unwrap();
     assert_eq!(plain.huge_pages(), HugePageStatus::NotRequested);
+}
+
+#[cfg(all(windows, not(miri)))]
+#[test]
+fn aligned_windows_reservation_keeps_the_guard_and_recommits_zeroed_pages() {
+    use vesper_alloc::{HUGE_PAGE, HugePageStatus, VIRTUAL_PAGE, VirtualBackingKind};
+    let len = HUGE_PAGE + VIRTUAL_PAGE;
+    let config = VirtualArenaConfig::reserve(len)
+        .huge_page_hint()
+        .with_guard_pages(true);
+    let mut arena = VirtualArena::new(config).unwrap();
+    assert_eq!(arena.backing_kind(), VirtualBackingKind::VirtualAlloc);
+    assert_eq!(arena.huge_pages(), HugePageStatus::AlignedOnly);
+    assert!(arena.has_guard_page());
+    assert_eq!(arena.base_addr() % HUGE_PAGE, 0);
+    for _ in 0..3 {
+        assert_eq!(arena.stats().committed_bytes, 0);
+        let bytes = arena.alloc_bytes(len, VIRTUAL_PAGE).unwrap();
+        assert_eq!(arena.stats().committed_bytes, len);
+        let data = arena.bytes_mut(&bytes).unwrap();
+        assert_eq!(data[len - 1], 0);
+        data[len - 1] = 1;
+        assert!(arena.alloc_bytes(1, 1).is_err());
+        arena.reset();
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! `vesper build` links one object with the system C compiler, so the region
 //! runtime cannot come from the `vesper` binary itself (the JIT uses the Rust
 //! calls in [`crate::regions::native_runtime`]). Instead the first region
-//! operation an object module lowers defines the same ten
+//! operation an object module lowers defines the same
 //! `vesper_region_*` symbols as local functions of that object. They follow
 //! the `vesper.region.accounting/1` rules of [`crate::regions::store`], which
 //! the differential tests check against the evaluator and the JIT, and use
@@ -58,6 +58,8 @@ const S_LEN: i32 = 8;
 const S_PRIOR: i32 = 16;
 const S_SERIAL: i32 = 24;
 const S_LIVE: i32 = 32;
+const LIVE: i64 = 1;
+const LINEAR: i64 = 2;
 const SLOT: i64 = 40;
 
 const M_SERIAL: i32 = 0;
@@ -65,7 +67,7 @@ const M_SLOTS: i32 = 8;
 const M_CURSOR: i32 = 16;
 const MARK: i64 = 24;
 
-const INDEX_BITS: i64 = 21;
+use crate::regions::{INDEX_BITS, INDEX_MASK};
 const MAX_SERIAL: i64 = 1 << (63 - INDEX_BITS);
 
 #[derive(Clone, Copy)]
@@ -76,8 +78,9 @@ enum Fault {
     Stale,
     Bounds,
     Memory,
+    Linear,
 }
-const FAULTS: [(Fault, &str); 6] = [
+const FAULTS: [(Fault, &str); 7] = [
     (Fault::Exhausted, "region bound exhausted"),
     (
         Fault::Allocations,
@@ -96,21 +99,24 @@ const FAULTS: [(Fault, &str); 6] = [
         "region handle does not belong to this region",
     ),
     (Fault::Memory, "out of memory"),
+    (Fault::Linear, "linear region payload(s) are still live"),
 ];
 
 /// The runtime functions: name and number of `i64` parameters (each returns
 /// one `i64`).
-pub const FUNCTIONS: [(&str, usize); 10] = [
-    ("vesper_region_open", 1),
-    ("vesper_region_close", 1),
-    ("vesper_region_alloc", 2),
-    ("vesper_region_load", 3),
-    ("vesper_region_store", 4),
-    ("vesper_region_release", 2),
-    ("vesper_region_checkpoint", 1),
-    ("vesper_region_rewind", 2),
-    ("vesper_region_commit", 2),
-    ("vesper_region_used", 1),
+pub const FUNCTIONS: [(&str, usize); crate::regions::RUNTIME_SYMBOLS] = [
+    (crate::regions::OPEN_SYMBOL, 1),
+    (crate::regions::CLOSE_SYMBOL, 1),
+    (crate::regions::ALLOC_SYMBOL, 2),
+    (crate::regions::ALLOC_LINEAR_SYMBOL, 2),
+    (crate::regions::LOAD_SYMBOL, 3),
+    (crate::regions::STORE_SYMBOL, 4),
+    (crate::regions::RELEASE_SYMBOL, 2),
+    (crate::regions::REKEY_SYMBOL, 2),
+    (crate::regions::CHECKPOINT_SYMBOL, 1),
+    (crate::regions::REWIND_SYMBOL, 2),
+    (crate::regions::COMMIT_SYMBOL, 2),
+    (crate::regions::USED_SYMBOL, 1),
 ];
 
 /// Whether `m` already holds the runtime.
@@ -239,15 +245,17 @@ pub fn define<M: Module>(m: &mut M) -> Result<(), String> {
     for (name, params) in FUNCTIONS {
         let id = local(m, name, params, true)?;
         emit(m, id, params, true, &|g, a| match name {
-            "vesper_region_open" => g.open(a[0]),
-            "vesper_region_close" => g.close(a[0]),
-            "vesper_region_alloc" => g.alloc(a[0], a[1]),
-            "vesper_region_load" => g.load_word(a[0], a[1], a[2]),
-            "vesper_region_store" => g.store_word(a[0], a[1], a[2], a[3]),
-            "vesper_region_release" => g.release(a[0], a[1]),
-            "vesper_region_checkpoint" => g.checkpoint(a[0]),
-            "vesper_region_rewind" => g.rewind(a[0], a[1]),
-            "vesper_region_commit" => g.commit(a[0], a[1]),
+            crate::regions::OPEN_SYMBOL => g.open(a[0]),
+            crate::regions::CLOSE_SYMBOL => g.close(a[0]),
+            crate::regions::ALLOC_SYMBOL => g.alloc(a[0], a[1], LIVE),
+            crate::regions::ALLOC_LINEAR_SYMBOL => g.alloc(a[0], a[1], LINEAR),
+            crate::regions::LOAD_SYMBOL => g.load_word(a[0], a[1], a[2]),
+            crate::regions::STORE_SYMBOL => g.store_word(a[0], a[1], a[2], a[3]),
+            crate::regions::RELEASE_SYMBOL => g.release(a[0], a[1]),
+            crate::regions::REKEY_SYMBOL => g.rekey(a[0], a[1]),
+            crate::regions::CHECKPOINT_SYMBOL => g.checkpoint(a[0]),
+            crate::regions::REWIND_SYMBOL => g.rewind(a[0], a[1]),
+            crate::regions::COMMIT_SYMBOL => g.commit(a[0], a[1]),
             _ => g.used(a[0]),
         })?;
     }
@@ -385,15 +393,50 @@ impl<M: Module> Gen<'_, M> {
         self.st(one, rec, SERIAL);
         self.ret(rec);
     }
+    // Check only the discarded suffix. A released slot has state zero,
+    // including when a checkpoint prevents it being popped from the tip.
+    fn check_discard(&mut self, rec: ir::Value, floor: ir::Value) {
+        let slots = self.ld(rec, SLOTS);
+        let end = self.ld(rec, NSLOTS);
+        let cursor = self.var(floor);
+        let head = self.b.create_block();
+        let step = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        let i = self.b.use_var(cursor);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, i, end);
+        self.b.ins().brif(more, step, &[], done, &[]);
+        self.b.switch_to_block(step);
+        let off = self.b.ins().imul_imm(i, SLOT);
+        let entry = self.b.ins().iadd(slots, off);
+        let state = self.ld(entry, S_LIVE);
+        let linear = self.b.ins().icmp_imm(IntCC::Equal, state, LINEAR);
+        self.fault_if(linear, Fault::Linear);
+        let next = self.b.ins().iadd_imm(i, 1);
+        self.b.def_var(cursor, next);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(done);
+    }
     fn close(&mut self, rec: ir::Value) {
+        // A resumed continuation can have already run its ordinary close.
+        // Zero is reserved for that path (open faults on a null result).
+        let close = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(rec, close, &[], done, &[]);
+        self.b.switch_to_block(close);
+        let zero = self.k(0);
+        self.check_discard(rec, zero);
         for off in [BASE, SLOTS, MARKS] {
             let p = self.ld(rec, off);
             self.call(self.imports.free, &[p]);
         }
         self.call(self.imports.free, &[rec]);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
         self.ret0();
     }
-    fn alloc(&mut self, rec: ir::Value, size: ir::Value) {
+    fn alloc(&mut self, rec: ir::Value, size: ir::Value, state: i64) {
         // slot_bytes: round up to whole words, at least one.
         let plus = self.b.ins().iadd_imm(size, 7);
         let rounded = self.b.ins().band_imm(plus, -8);
@@ -438,8 +481,8 @@ impl<M: Module> Gen<'_, M> {
         self.st(size, entry, S_LEN);
         self.st(cursor, entry, S_PRIOR);
         self.st(serial, entry, S_SERIAL);
-        let one = self.k(1);
-        self.st(one, entry, S_LIVE);
+        let state = self.k(state);
+        self.st(state, entry, S_LIVE);
         let base = self.ld(rec, BASE);
         let at = self.b.ins().iadd(base, cursor);
         let zero = self.k(0);
@@ -455,7 +498,7 @@ impl<M: Module> Gen<'_, M> {
     }
     /// `vesper_region_resolve(rec, handle)`: the live slot entry or a fault.
     fn resolve_body(&mut self, rec: ir::Value, handle: ir::Value) {
-        let index = self.b.ins().band_imm(handle, (1 << INDEX_BITS) - 1);
+        let index = self.b.ins().band_imm(handle, INDEX_MASK as i64);
         let serial = self.b.ins().ushr_imm(handle, INDEX_BITS);
         let n = self.ld(rec, NSLOTS);
         let c = self
@@ -506,6 +549,24 @@ impl<M: Module> Gen<'_, M> {
         let at = self.word(rec, handle, index);
         self.st(value, at, 0);
         self.ret0();
+    }
+    fn rekey(&mut self, rec: ir::Value, handle: ir::Value) {
+        let entry = self
+            .call(self.imports.resolve, &[rec, handle])
+            .expect("resolve result");
+        let serial = self.ld(rec, SERIAL);
+        let exhausted =
+            self.b
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, serial, MAX_SERIAL);
+        self.fault_if(exhausted, Fault::Allocations);
+        self.st(serial, entry, S_SERIAL);
+        let next = self.b.ins().iadd_imm(serial, 1);
+        self.st(next, rec, SERIAL);
+        let index = self.b.ins().band_imm(handle, INDEX_MASK as i64);
+        let high = self.b.ins().ishl_imm(serial, INDEX_BITS);
+        let fresh = self.b.ins().bor(high, index);
+        self.ret(fresh);
     }
     fn release(&mut self, rec: ir::Value, handle: ir::Value) {
         let entry = self
@@ -628,6 +689,7 @@ impl<M: Module> Gen<'_, M> {
         let entry = self.mark_at(rec, pos);
         let slots = self.ld(entry, M_SLOTS);
         let cursor = self.ld(entry, M_CURSOR);
+        self.check_discard(rec, slots);
         self.st(pos, rec, NMARKS);
         self.st(slots, rec, NSLOTS);
         self.st(cursor, rec, CURSOR);

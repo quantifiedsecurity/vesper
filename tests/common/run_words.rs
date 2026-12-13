@@ -418,7 +418,7 @@ fn sites(world: &World, program: &Program, t: &mut Tables) -> Vec<u64> {
                             .iter()
                             .position(|o| region && *o == op)
                             .map_or(0, |p| p as u64 + 1);
-                        let payload = vesper::regions::box_parts(&i.ty)
+                        let payload = vesper::regions::payload_parts(&i.ty)
                             .and_then(|(_, ty)| vesper::layout::Layout::of(world, ty).ok())
                             .map_or(0, |l| l.size as u64 + 1);
                         let effect = t.enc.name(effect);

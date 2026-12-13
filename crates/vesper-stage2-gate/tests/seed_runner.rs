@@ -40,7 +40,6 @@ const REGION_FIXTURES: &[&str] = &[
     "aggregates.ves",
     "commit_reclaim.ves",
     "fault_bound.ves",
-    "fault_stale.ves",
     "linear_take.ves",
     "nested_functions.ves",
     "recursion.ves",
@@ -2585,7 +2584,119 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
     with_large_stack(|| {
         let dir = fresh("region-runtime");
         let compiler = stage_a(&dir);
+        // The same sources and results are mandatory in tests/regions_backends.rs.
+        let source = |name: &str| {
+            std::fs::read_to_string(repo().join("tests/regions").join(format!("{name}.ves")))
+                .unwrap()
+        };
+        for name in [
+            "slots",
+            "cycle",
+            "storage",
+            "unique",
+            "partial",
+            "first",
+            "nested",
+            "captured",
+            "generic_copy",
+            "explicit",
+            "growth",
+            "consumed",
+            "nested_take",
+            "reuse",
+            "wide",
+            "churn",
+            "weighted",
+            "repeated",
+            "balanced",
+            "identity",
+        ] {
+            let component = build(&compiler, &dir, name, &source(name)).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42,
+                "{name}"
+            );
+        }
+        for (name, reason) in [
+            (
+                "reject_capture",
+                "region argument 'a' would be captured by 'read'",
+            ),
+            (
+                "reject_repeated",
+                "region 'a' is passed for two region parameters of 'read'",
+            ),
+        ] {
+            let error = build(&compiler, &dir, name, &source(name)).unwrap_err();
+            assert!(error.contains(&format!("E0799: {reason}")), "{error}");
+        }
+        // Also exercised by rewind_proof_includes_aggregates_aliases_and_side_effects.
+        for (name, code) in [
+            ("reject_publication", "E0796"),
+            ("reject_growth", "E0796"),
+            ("reject_state", "E0796"),
+            ("reject_brand", "E0792"),
+            ("reject_effect_brand", "E0791"),
+            ("reject_live", "E0795"),
+        ] {
+            let error = build(&compiler, &dir, name, &source(name)).unwrap_err();
+            assert!(error.contains(code), "{name}: {error}");
+        }
+        let generic = source("reject_tuple_generic");
+        let error = build(&compiler, &dir, "reject_tuple_generic", &generic).unwrap_err();
+        assert_eq!(error.matches("E0796:").count(), 1, "{error}");
+        for text in ["r.get(b)", "r.rewind(sink m)"] {
+            let at = generic.find(text).unwrap();
+            let end = at + text.len();
+            assert!(error.contains(&format!("(bytes {at}..{end})")), "{error}");
+        }
+        let cases = std::fs::read_to_string(repo().join("tests/regions/rewind_cases.txt")).unwrap();
+        for body in cases.lines() {
+            let program = format!(
+                "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
+            );
+            let error = build(&compiler, &dir, "rewind-escape", &program).unwrap_err();
+            assert!(error.contains("E0796:"), "{program}: {error}");
+        }
+        for name in ["stale_key", "stale_capture", "stale_growth", "loop_bound"] {
+            let component = build(&compiler, &dir, name, &source(name)).unwrap();
+            let fault = support::run(&component, &support::Ctx::default()).unwrap_err();
+            assert!(fault.contains("unreachable"), "{name}: {fault}");
+        }
+        let malformed = build(
+            &compiler,
+            &dir,
+            "bad-key",
+            "fn read[r: Region](key: NodeId[r, u64]) -> u64 { 1u64 } fn main() -> u64 { 2u64 }",
+        )
+        .unwrap_err();
+        assert!(
+            malformed.contains("E0797: NodeId expects 1 type arguments, found 2"),
+            "{malformed}"
+        );
         for (name, source) in [
+            // Returning a scalar reclaims the callee's heap. Its recycled
+            // slots must be unlinked before the next table reuses the bytes.
+            (
+                "region-scalar-reclamation",
+                r#"
+fn shared() -> u64 {
+    region r(40) {
+        let a = r.slots(20u64, 0u64);
+        r.get(a)
+    }
+}
+
+fn main() -> u64 {
+    let subtotal = shared();
+    region r(40) {
+        let b = r.slice(22u64, 0u64);
+        subtotal +% r.get(b)
+    }
+}
+"#,
+            ),
             (
                 "region-tail-reclamation",
                 r#"
@@ -3596,7 +3707,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 Some("reject_signature.ves") => Some(
                     "E0797: the first argument of RegionBox must name a region capability in scope, found r",
                 ),
-                Some("reject_use_after_rewind.ves") => {
+                Some("reject_use_after_rewind.ves" | "fault_stale.ves") => {
                     Some("E0796: region box 'b' is used after a rewind discarded its allocation")
                 }
                 _ => None,
@@ -3643,9 +3754,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
             {
                 diffs.push(format!("{name}: expected {value}, got {expected:?}"));
             }
-            if matches!(region_fixture, Some("fault_bound.ves" | "fault_stale.ves"))
-                && expected != Outcome::Trap
-            {
+            if matches!(region_fixture, Some("fault_bound.ves")) && expected != Outcome::Trap {
                 diffs.push(format!("{name}: expected a region fault, got {expected:?}"));
             }
             let got = vwasm_run(&runner, &dir, &component, &export, tag);

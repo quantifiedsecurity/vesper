@@ -1,0 +1,481 @@
+// Region arguments are a prefix of a function's labelled Region effects.
+// As in src/regions/generics.rs, specialize before collecting the world.
+// Only the name of a call changes downstream. Recursion shares instances.
+use self::{
+    Ast, ExprNode, FnNode, ItemNode, GenericNode, EffectsNode, EffectNode, ListRef, EX_CALL,
+    EX_NAME, EX_FIELD, TYPE_ROW, ast_clone_in_heap, expr_at, type_at, list_at, list_len, none
+};
+use self::merge::{copy_region_function};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+use @vesper/check-data::util::{push_decimal};
+use @vesper/check-data::names::{region_operation, REGION_OPERATIONS};
+
+const REGION: Str = "Region";
+const INSTANCE: Str = "$region$";
+const SEPARATOR: Str = ".";
+const FUNCTION_ITEM: u8 = 2;
+pub const MAX_INSTANCES: u64 = 4096;
+pub const BAD_ARITY: u8 = 1;
+pub const REPEATED: u8 = 2;
+pub const CAPTURE: u8 = 3;
+pub const TOO_MANY: u8 = 4;
+
+pub copy struct RegionError {
+    kind: u8,
+    start: u32,
+    end: u32,
+    name: u32,
+    label: u32,
+    expected: u64,
+    supplied: u64
+}
+
+// Lists in the destination AST. Replacements are simultaneous, even for
+// permutations. A handler hides a label only in its body and clauses.
+pub copy struct Rename {
+    labels: u32,
+    targets: u32
+}
+
+pub copy struct RegionCall {
+    expr: u32,
+    scope: Rename
+}
+
+pub fn identity() -> Rename {
+    Rename { labels: 0, targets: 0 }
+}
+
+fn save(inout a: Ast, in ids: ChunkSeq[u32]) -> u32 {
+    if ids.len() == 0 {
+        return 0;
+    }
+    let first = wrapping_u32(a.pool.len());
+    a.pool.extend(in ids.as_slice());
+    a.lists.alloc(ListRef { first: first, len: wrapping_u32(ids.len()) }).raw()
+}
+
+pub fn renamed(in a: Ast, r: Rename, sym: u32) -> u32 {
+    if r.labels != 0 && sym != none() {
+        for i in 0..list_len(in a, r.labels) {
+            if list_at(in a, r.labels, i) == sym {
+                return list_at(in a, r.targets, i);
+            }
+        }
+    }
+    sym
+}
+
+pub fn captures(in a: Ast, r: Rename, sym: u32) -> bool {
+    if r.labels != 0 && sym != none() {
+        for i in 0..list_len(in a, r.targets) {
+            if list_at(in a, r.targets, i) == sym && list_at(in a, r.labels, i) != sym {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn hide(inout a: Ast, r: Rename, sym: u32) -> Rename {
+    if renamed(in a, r, sym) == sym {
+        return r;
+    }
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, r.labels) {
+        let label = list_at(in a, r.labels, i);
+        labels.push(if label == sym { none() } else { label });
+    }
+    Rename { labels: save(inout a, in labels), targets: r.targets }
+}
+
+pub fn rename_receiver(inout a: Ast, r: Rename, callee: u32) {
+    let field = expr_at(in a, callee);
+    if field.kind != EX_FIELD {
+        return;
+    }
+    let mut receiver = expr_at(in a, field.a);
+    if receiver.kind != EX_NAME {
+        return;
+    }
+    let target = renamed(in a, r, receiver.a);
+    if target != receiver.a {
+        for i in 0..REGION_OPERATIONS {
+            if a.names.symbol_eq(symbol_from_id(field.b), in region_operation(i)) {
+                receiver.a = target;
+                a.exprs.set(idx_from_raw[ExprNode](field.a), receiver);
+                return;
+            }
+        }
+    }
+}
+
+fn row_instances(in a: Ast, id: u32) -> u32 {
+    a.effects
+        .get_or(idx_from_raw[EffectsNode](id), EffectsNode { instances: 0, tail: none() })
+        .instances
+}
+
+fn member(in a: Ast, list: u32, i: u64) -> EffectNode {
+    a.effect_nodes.get_or(
+        idx_from_raw[EffectNode](list_at(in a, list, i)),
+        EffectNode { label: none(), name: none(), args: 0 }
+    )
+}
+
+fn region_member(in a: Ast, x: EffectNode) -> bool {
+    x.label != none() && a.names.symbol_eq(symbol_from_id(x.name), in REGION)
+}
+
+fn argument(in a: Ast, ty: u32) -> u32 {
+    let t = type_at(in a, ty);
+    if t.kind == TYPE_ROW && t.a != none() {
+        let row = a.effects
+            .get_or(idx_from_raw[EffectsNode](t.a), EffectsNode { instances: 0, tail: none() });
+        if row.tail == none() && list_len(in a, row.instances) == 1 {
+            let x = member(in a, row.instances, 0);
+            if region_member(in a, x) && list_len(in a, x.args) == 0 {
+                return x.label;
+            }
+        }
+    }
+    none()
+}
+
+fn explicit(in a: Ast, call: ExprNode) -> bool {
+    if call.kind == EX_CALL && call.b != 0 {
+        for i in 0..list_len(in a, call.b) {
+            if argument(in a, list_at(in a, call.b, i)) != none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Check reachable type arguments, since the arena retains the old rows
+// after a call has been rewritten.
+pub fn passes_region_argument(in a: Ast) -> bool {
+    for i in 0..a.effect_nodes.len() {
+        match a.effect_nodes.at(i) {
+            Option::Some(x) => {
+                if region_member(in a, x) {
+                    for j in 0..a.exprs.len() {
+                        if explicit(in a, expr_at(in a, wrapping_u32(j))) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    false
+}
+
+fn function(in a: Ast, sym: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](a.m_items.try_get(i).unwrap_or(none())),
+            ItemNode { kind: 0, node: none() }
+        );
+        if item.kind == FUNCTION_ITEM {
+            match a.fns.at(widen_u64(item.node)) {
+                Option::Some(f) => {
+                    if f.name == sym {
+                        return item.node;
+                    }
+                },
+                Option::None => (),
+            }
+        }
+    }
+    none()
+}
+
+fn formals(in a: Ast, f: FnNode) -> ChunkSeq[u32] {
+    let mut labels = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, f.generics) {
+        let g = a.generics.get_or(
+            idx_from_raw[GenericNode](list_at(in a, f.generics, i)),
+            GenericNode { name: none(), bound: 0, row: false }
+        );
+        if g.row {
+            return labels;
+        }
+    }
+    let instances = row_instances(in a, f.effects);
+    for i in 0..list_len(in a, instances) {
+        let x = member(in a, instances, i);
+        if region_member(in a, x) {
+            labels.push(x.label);
+        }
+    }
+    labels
+}
+
+fn append_symbol(inout name: String, in a: Ast, sym: u32) {
+    let (start, end) = a.names.span(symbol_from_id(sym));
+    name.push_str(in a.names.text[start..end]);
+}
+
+fn instance_name(inout a: Ast, sym: u32, in targets: ChunkSeq[u32]) -> u32 {
+    let mut text = String::new();
+    append_symbol(inout text, in a, sym);
+    text.push_str(in INSTANCE);
+    for i in 0..targets.len() {
+        if i != 0 {
+            text.push_str(in SEPARATOR);
+        }
+        append_symbol(inout text, in a, targets.try_get(i).unwrap_or(none()));
+    }
+    a.names.intern(in text.as_str()).id()
+}
+
+// Always copy from the original, never from a function whose own calls
+// have already been specialized. This preserves implicit suffix arguments.
+fn rewrite(
+    inout a: Ast,
+    in original: Ast,
+    inout work: ChunkSeq[RegionCall],
+    site: RegionCall,
+    inout next: u32
+) -> Option[RegionError] {
+    let mut call = expr_at(in a, site.expr);
+    let mut callee = expr_at(in a, call.a);
+    if callee.kind != EX_NAME {
+        return Option::None;
+    }
+    let id = function(in original, callee.a);
+    if id == none() {
+        return Option::None;
+    }
+    let f = match original.fns.at(widen_u64(id)) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let labels = formals(in original, f);
+    if labels.len() == 0 {
+        return Option::None;
+    }
+    let mut targets = ChunkSeq::new[u32]();
+    let mut keep = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, call.b) {
+        let ty = list_at(in a, call.b, i);
+        let arg = argument(in a, ty);
+        if arg == none() {
+            keep.push(ty);
+        } else {
+            targets.push(arg);
+        }
+    }
+    let supplied = targets.len();
+    let mut error = RegionError {
+        kind: BAD_ARITY,
+        start: call.start,
+        end: call.end,
+        name: f.name,
+        label: none(),
+        expected: labels.len(),
+        supplied: supplied
+    };
+    if supplied > labels.len() {
+        return Option::Some(error);
+    }
+    for i in supplied..labels.len() {
+        targets.push(renamed(in a, site.scope, labels.try_get(i).unwrap_or(none())));
+    }
+    let mut changed = false;
+    for i in 0..targets.len() {
+        let target = targets.try_get(i).unwrap_or(none());
+        changed = changed || labels.try_get(i).unwrap_or(none()) != target;
+        for j in 0..i {
+            if targets.try_get(j).unwrap_or(none()) == target {
+                error.kind = if i < supplied { REPEATED } else { CAPTURE };
+                error.label = target;
+                return Option::Some(error);
+            }
+        }
+    }
+    if changed {
+        let name = instance_name(inout a, f.name, in targets);
+        if function(in a, name) == none() {
+            if wrapping_sub(a.fns.len(), original.fns.len()) >= MAX_INSTANCES {
+                error.kind = TOO_MANY;
+                return Option::Some(error);
+            }
+            let r = Rename { labels: save(inout a, in labels), targets: save(inout a, in targets) };
+            let instances = row_instances(in a, f.effects);
+            for i in 0..list_len(in a, instances) {
+                let x = member(in a, instances, i);
+                if renamed(in a, r, x.label) == x.label && captures(in a, r, x.label) {
+                    error.kind = CAPTURE;
+                    error.label = x.label;
+                    return Option::Some(error);
+                }
+            }
+            let shift = wrapping_sub(next, f.start);
+            let captured = copy_region_function(
+                inout a,
+                in original,
+                id,
+                name,
+                r,
+                shift,
+                inout work
+            );
+            if captured != none() {
+                error.kind = CAPTURE;
+                error.label = captured;
+                return Option::Some(error);
+            }
+            next = wrapping_add(wrapping_add(f.end, shift), 1);
+        }
+        callee.a = name;
+        a.exprs.set(idx_from_raw[ExprNode](call.a), callee);
+    }
+    if supplied != 0 {
+        call.b = save(inout a, in keep);
+        a.exprs.set(idx_from_raw[ExprNode](site.expr), call);
+    }
+    Option::None
+}
+
+// Only compiler-generated names contain the instance separator. The
+// copier translates every span of a clone by the same offset.
+pub fn region_instance_shift(in a: Ast, f: FnNode) -> u64 {
+    let sym = symbol_from_id(f.name);
+    let (start, end) = a.names.span(sym);
+    let text = a.names.text.as_bytes();
+    let marker = INSTANCE.as_bytes();
+    for j in start..end {
+        if text.try_get(j) != marker.try_get(0) {
+            continue;
+        }
+        let mut same = wrapping_add(j, marker.len()) < end;
+        for k in 0..marker.len() {
+            same = same && text.try_get(wrapping_add(j, k)) == marker.try_get(k);
+        }
+        if same {
+            if let Option::Some(origin) = a.names.lookup_span(sym, 0, wrapping_sub(j, start)) {
+                let id = function(in a, origin.id());
+                if let Option::Some(original) = a.fns.at(widen_u64(id)) {
+                    return widen_u64(wrapping_sub(f.start, original.start));
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn region_source_shift(in a: Ast, pos: u64) -> u64 {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if pos >= widen_u64(f.start) && pos <= widen_u64(f.end) {
+                return region_instance_shift(in a, f);
+            }
+        }
+    }
+    0
+}
+
+fn region_symbol(in a: Ast, sym: u32) -> String {
+    let mut text = String::new();
+    append_symbol(inout text, in a, sym);
+    text
+}
+
+pub fn region_argument_message(in a: Ast, error: RegionError) -> (ChunkSeq[u8], ChunkSeq[u8]) {
+    let mut message = ChunkSeq::new[u8]();
+    let mut help = ChunkSeq::new[u8]();
+    let name = region_symbol(in a, error.name);
+    if error.kind == BAD_ARITY {
+        message.extend(in "'".as_bytes());
+        message.extend(in name.as_bytes());
+        message.extend(in "' takes ".as_bytes());
+        push_decimal(inout message, error.expected);
+        message.extend(in " region argument".as_bytes());
+        if error.expected != 1 {
+            message.extend(in "s".as_bytes());
+        }
+        message.extend(in ", found ".as_bytes());
+        push_decimal(inout message, error.supplied);
+        help.extend(
+            in "region arguments bind the callee's region capabilities in row order".as_bytes()
+        );
+    } else if error.kind == REPEATED {
+        message.extend(in "region '".as_bytes());
+        message.extend(in region_symbol(in a, error.label).as_bytes());
+        message.extend(in "' is passed for two region parameters of '".as_bytes());
+        message.extend(in name.as_bytes());
+        message.extend(in "'".as_bytes());
+    } else if error.kind == CAPTURE {
+        message.extend(in "region argument '".as_bytes());
+        message.extend(in region_symbol(in a, error.label).as_bytes());
+        message.extend(in "' would be captured by '".as_bytes());
+        message.extend(in name.as_bytes());
+        message.extend(in "', which binds a region or value of that name".as_bytes());
+        help.extend(
+            in "rename the region at the call site or the binding inside the callee".as_bytes()
+        );
+    } else {
+        message.extend(in "region arguments specialize more than ".as_bytes());
+        push_decimal(inout message, MAX_INSTANCES);
+        message.extend(in " functions".as_bytes());
+    }
+    (message, help)
+}
+
+pub fn specialize_regions(inout a: Ast) -> Option[RegionError] {
+    if !passes_region_argument(in a) {
+        return Option::None;
+    }
+    let mut scratch = String::new();
+    let mut result = ast_clone_in_heap(in a, inout scratch);
+    let mut work = ChunkSeq::new[RegionCall]();
+    let mut next: u32 = 0;
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.end >= next {
+            next = wrapping_add(e.end, 1);
+        }
+        if explicit(in a, e) {
+            work.push(RegionCall { expr: wrapping_u32(i), scope: identity() });
+        }
+    }
+    for i in 0..a.fns.len() {
+        match a.fns.at(i) {
+            Option::Some(f) => {
+                if f.end >= next {
+                    next = wrapping_add(f.end, 1);
+                }
+            },
+            Option::None => (),
+        }
+    }
+    loop {
+        if work.len() == 0 {
+            break;
+        }
+        let last = wrapping_sub(work.len(), 1);
+        let site = match work.try_get(last) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        work.truncate(last);
+        match rewrite(inout result, in a, inout work, site, inout next) {
+            Option::Some(e) => {
+                let mut error = e;
+                let shift = wrapping_u32(region_source_shift(in result, widen_u64(e.start)));
+                error.start = wrapping_sub(e.start, shift);
+                error.end = wrapping_sub(e.end, shift);
+                return Option::Some(error);
+            },
+            Option::None => (),
+        }
+    }
+    a = result;
+    Option::None
+}

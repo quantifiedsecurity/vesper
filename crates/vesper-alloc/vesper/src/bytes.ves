@@ -1,0 +1,119 @@
+use self::{Fault, Extended, Book, Place};
+use self::placement::{place};
+use self::records::{ISIZE_MAX, Kind, State, dec, add_overflows, pack};
+use self::backing::{chunk_at, set_cursor, slot_at, set_slot, addr_of};
+use self::reclaim::{mark_floor, is_tip, reclaim_tail, resolve};
+use self::allocation::{reserve_slot, push_slot};
+
+// ----- bytes ---------------------------------------------------------------------
+
+// Appends `add` bytes to a byte allocation: in place at the unprotected tip,
+// otherwise by relocation (the old slot is released).
+pub fn book_extend(
+    inout b: Book,
+    slot: u64,
+    serial: u64,
+    add: u64,
+    fresh_base: u64,
+    fresh_cap: u64
+) -> Extended {
+    let index = match resolve(in b, slot, serial, Kind::Bytes) {
+        Result::Ok(i) => i,
+        Result::Err(f) => {
+            return Extended::Fail(f);
+        },
+    };
+    if add == 0 {
+        return Extended::Unchanged;
+    }
+    if index < mark_floor(in b) {
+        return Extended::Fail(Fault::Protected);
+    }
+    let s = slot_at(in b, index);
+    if add_overflows(s.len, add) || wrapping_add(s.len, add) > ISIZE_MAX {
+        return Extended::Fail(Fault::SizeOverflow);
+    }
+    let new_len = wrapping_add(s.len, add);
+    let src = addr_of(in b, s);
+    if is_tip(in b, index) && wrapping_add(s.start, new_len) <= chunk_at(in b, s.chunk).cap {
+        set_cursor(inout b, s.chunk, wrapping_add(s.start, new_len));
+        let mut t = s;
+        t.len = new_len;
+        set_slot(inout b, index, t);
+        return Extended::InPlace { dst: wrapping_add(src, s.len) };
+    }
+    match reserve_slot(in b) {
+        Option::Some(f) => {
+            return Extended::Fail(f);
+        },
+        Option::None => (),
+    }
+    match place(inout b, new_len, s.align, fresh_base, fresh_cap) {
+        Place::At { chunk, prior, start } => {
+            let flags = pack(Kind::Bytes, State::Live, s.lin, false, false);
+            let (i, serial, dst) = push_slot(
+                inout b,
+                chunk,
+                prior,
+                start,
+                new_len,
+                s.align,
+                flags,
+                0
+            );
+            let mut old = s;
+            old.st = State::Released;
+            old.lin = false;
+            set_slot(inout b, index, old);
+            Extended::Relocated {
+                slot: i,
+                serial: serial,
+                src: src,
+                dst: dst,
+                old_len: s.len,
+                pending: b.pending.len()
+            }
+        },
+        Place::Need { cap, align } => Extended::Need { cap: cap, align: align },
+        Place::Fail(f) => Extended::Fail(f),
+    }
+}
+
+// Releases a byte allocation; its bytes are reused at once at the tip.
+pub fn book_release(inout b: Book, slot: u64, serial: u64) -> Result[u64, Fault] {
+    match resolve(in b, slot, serial, Kind::Bytes) {
+        Result::Ok(i) => {
+            let mut s = slot_at(in b, i);
+            s.st = State::Released;
+            if s.lin {
+                s.lin = false;
+                b.live_linear = dec(b.live_linear);
+            }
+            set_slot(inout b, i, s);
+            reclaim_tail(inout b);
+            Result::Ok(0)
+        },
+        Result::Err(f) => Result::Err(f),
+    }
+}
+
+// Moves a value out of its box: no finalizer runs for it and a linear
+// obligation is discharged. Returns the value's address.
+pub fn book_take(inout b: Book, slot: u64, serial: u64) -> Result[u64, Fault] {
+    match resolve(in b, slot, serial, Kind::Value) {
+        Result::Ok(i) => {
+            let mut s = slot_at(in b, i);
+            s.st = State::Moved;
+            s.fin = 0;
+            if s.lin {
+                s.lin = false;
+                b.live_linear = dec(b.live_linear);
+            }
+            set_slot(inout b, i, s);
+            let addr = addr_of(in b, s);
+            reclaim_tail(inout b);
+            Result::Ok(addr)
+        },
+        Result::Err(f) => Result::Err(f),
+    }
+}

@@ -1,0 +1,180 @@
+// Placement, rewind, and accounting for live element buffers.
+use self::{Book, Fault, Place, Chunk};
+use self::records::{
+    MAX_U64, ISIZE_MAX, CHUNK_ALIGN, GROWTH_FACTOR, State, max, min, dec, inc, layout_ok, SlotWord,
+    Flag, sget, sset, flag, state_of
+};
+use self::backing::{
+    chunk_at, push_chunk, set_cursor, check_align, fit, commit_placement, queue_release,
+    release_chunks
+};
+use self::marks::{find_mark, finalize_from};
+
+// Reserves `size` bytes at `align`. On `Need` and `Fail` nothing changes,
+// except that an adopted fresh chunk that cannot be used is queued for release.
+pub fn place(inout b: Book, size: u64, align: u64, fresh_base: u64, fresh_cap: u64) -> Place {
+    match check_align(in b, align) {
+        Option::Some(f) => {
+            return Place::Fail(f);
+        },
+        Option::None => (),
+    }
+    if size > ISIZE_MAX {
+        return Place::Fail(Fault::SizeOverflow);
+    }
+    let n = b.nchunks;
+    if b.current < n {
+        let cur = b.current;
+        let c = chunk_at(in b, cur);
+        let start = fit(c, size, align);
+        if start != MAX_U64 {
+            set_cursor(inout b, cur, wrapping_add(start, size));
+            return Place::At { chunk: cur, prior: c.cursor, start: start };
+        }
+    }
+    place_spare_or_fresh(inout b, size, align, fresh_base, fresh_cap)
+}
+
+// Keep the uncommon reservation and spare search out of the current
+// chunk path so the caller can inline a successful bump.
+fn place_spare_or_fresh(
+    inout b: Book,
+    size: u64,
+    align: u64,
+    fresh_base: u64,
+    fresh_cap: u64
+) -> Place {
+    let n = b.nchunks;
+    // Reuse spare chunks retained by an earlier rewind. Spares before the
+    // first one that fits are released, so the chunk list stays
+    // allocation-ordered.
+    let first_spare = if n == 0 { 0 } else { inc(b.current) };
+    let mut found = MAX_U64;
+    let mut found_start: u64 = 0;
+    for i in first_spare..n {
+        if found == MAX_U64 {
+            let s = fit(chunk_at(in b, i), size, align);
+            if s != MAX_U64 {
+                found = i;
+                found_start = s;
+            }
+        }
+    }
+    if found != MAX_U64 {
+        release_chunks(inout b, first_spare, found);
+        b.current = first_spare;
+        return commit_placement(inout b, first_spare, found_start, size);
+    }
+    // No spare fits: a new chunk replaces them all, so their capacity counts
+    // as available to it.
+    let mut spare_bytes: u64 = 0;
+    for i in first_spare..n {
+        spare_bytes = wrapping_add(spare_bytes, chunk_at(in b, i).cap);
+    }
+    let growth = if first_spare == 0 {
+        b.cfg.initial
+    } else {
+        let last = chunk_at(in b, dec(first_spare)).cap;
+        let doubled = if last > ISIZE_MAX {
+            MAX_U64
+        } else {
+            wrapping_mul(last, GROWTH_FACTOR)
+        };
+        min(doubled, b.cfg.max_chunk)
+    };
+    let reserved = wrapping_sub(b.reserved, spare_bytes);
+    let remaining = wrapping_sub(b.cfg.max_reserved, reserved);
+    let exceeded = Fault::CapacityExceeded {
+        requested: size,
+        reserved: reserved,
+        limit: b.cfg.max_reserved
+    };
+    if size > remaining {
+        return Place::Fail(exceeded);
+    }
+    let capacity = max(min(growth, remaining), size);
+    if capacity == 0 {
+        return Place::Fail(exceeded);
+    }
+    let lay = max(CHUNK_ALIGN, align);
+    if !layout_ok(capacity, lay) {
+        return Place::Fail(Fault::SizeOverflow);
+    }
+    if fresh_cap == 0 {
+        return Place::Need { cap: capacity, align: lay };
+    }
+    let c = Chunk { base: fresh_base, cap: fresh_cap, align: lay, cursor: 0 };
+    b.reserved = wrapping_add(b.reserved, fresh_cap);
+    let start = fit(c, size, align);
+    if fresh_cap != capacity || start == MAX_U64 {
+        queue_release(inout b, c);
+        return Place::Fail(Fault::SizeOverflow);
+    }
+    release_chunks(inout b, first_spare, n);
+    push_chunk(inout b, c);
+    let cur = dec(b.nchunks);
+    b.current = cur;
+    commit_placement(inout b, cur, start, size)
+}
+
+// Rewinds to the watermark `serial`. `Fault::Linear(count)` leaves
+// everything unchanged. Returns the number of queued actions.
+pub fn book_rewind(inout b: Book, serial: u64) -> Result[u64, Fault] {
+    let pos = find_mark(in b, serial);
+    if pos == MAX_U64 {
+        return Result::Err(Fault::Stale);
+    }
+    let record = match b.marks.try_get(pos) {
+        Option::Some(m) => m,
+        Option::None => {
+            return Result::Err(Fault::Stale);
+        },
+    };
+    let floor = record.slot_len;
+    let mut count: u64 = 0;
+    if b.live_linear != 0 {
+        for i in floor..b.nslots {
+            let flags = sget(in b, i, SlotWord::Flags);
+            if state_of(flags) == State::Live && flag(flags, Flag::Lin) {
+                count = inc(count);
+            }
+        }
+    }
+    if count > 0 {
+        return Result::Err(Fault::Linear(count));
+    }
+    b.marks.truncate(pos);
+    finalize_from(inout b, floor);
+    for i in record.chunk..b.nchunks {
+        set_cursor(inout b, i, 0);
+    }
+    if record.chunk < b.nchunks {
+        set_cursor(inout b, record.chunk, record.cursor);
+    }
+    b.current = record.chunk;
+    b.epoch = inc(b.epoch);
+    Result::Ok(b.pending.len())
+}
+
+// Keeps the slot's linear flag and the book's counter in step with the
+// element count.
+pub fn sync_linear(inout b: Book, index: u64) {
+    let flags = sget(in b, index, SlotWord::Flags);
+    let want = state_of(flags) == State::Live
+        && flag(flags, Flag::Elems)
+        && flag(flags, Flag::Elin)
+        && sget(in b, index, SlotWord::Elen) > 0;
+    if want != flag(flags, Flag::Lin) {
+        let next = if want {
+            flags | Flag::Lin
+        } else {
+            flags & ~Flag::Lin
+        };
+        sset(inout b, index, SlotWord::Flags, next);
+        if want {
+            b.live_linear = inc(b.live_linear);
+        } else {
+            b.live_linear = dec(b.live_linear);
+        }
+    }
+}

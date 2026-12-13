@@ -240,13 +240,11 @@ fn main() -> i64 {
     );
 }
 
-/// From `run_time_faults_agree`.
+/// A tuple binding preserves the post-checkpoint origin.
 #[test]
-fn fault_stale() {
-    faults(
-        r#"// A box bound through a tuple pattern escapes the straight-line rewind
-// rule; reading it after the rewind is a run-time stale-handle fault.
-fn main() -> i64 {
+fn reject_stale_tuple() {
+    rejects(
+        r#"fn main() -> i64 {
     region r(256) {
         let m = r.checkpoint();
         let (b, _) = (r.box(2), 0);
@@ -255,16 +253,16 @@ fn main() -> i64 {
     }
 }
 "#,
-        "region handle is stale",
+        "E0796",
+        "",
+        "",
     );
 }
 
-/// From `run_time_faults_agree`.
+/// The same rejection must survive specialization.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
-fn fault_stale_argument() {
-    faults(
+fn reject_stale_tuple_argument() {
+    rejects(
         r#"fn stale[r: Region]() -> i64 {
     let m = r.checkpoint();
     let (b, _) = (r.box(2), 0);
@@ -278,6 +276,8 @@ fn main() -> i64 {
     }
 }
 "#,
-        "region handle is stale",
+        "E0796",
+        "",
+        "",
     );
 }

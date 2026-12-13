@@ -300,6 +300,15 @@ impl<B: ChunkBacking> Region<B> {
     /// Appends `value`. On failure the vector is unchanged and the value is
     /// returned in the error.
     pub fn vec_push<T>(&mut self, v: &mut RegionVec<T>, value: T) -> Result<(), InsertError<T>> {
+        if self.id == v.region {
+            let dst = ptr_at(self.book.try_push(u64::from(v.slot), v.serial));
+            if !dst.is_null() {
+                // SAFETY: the book validated the live vector and reserved
+                // one uninitialized element, with its original T layout.
+                unsafe { dst.cast::<T>().write(value) };
+                return Ok(());
+            }
+        }
         let room = match self.grow(v, 1, false, 1) {
             Ok(room) => room,
             Err(error) => return Err(InsertError { value, error }),

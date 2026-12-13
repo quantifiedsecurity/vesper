@@ -43,13 +43,17 @@ use @vesper/ast::{
     ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
+use @vesper/ast::region_calls::{
+    RegionError, region_argument_message, passes_region_argument, specialize_regions,
+    region_source_shift
+};
 use @vesper/ast::try_option::{
     FACT_ELEMENT, FACT_INTERVAL, FACT_RECEIVER, desugar_element_paths, desugar_option_tries,
     desugar_view_args, functions_end, push_element_fact
 };
 use @vesper/check-collect::{
-    collected_of, name_text, plain_conformance_module, telemetrable_injected, uses_tensor_types,
-    word32
+    collected_of, name_is, name_text, plain_conformance_module, telemetrable_injected,
+    uses_tensor_types, word32
 };
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::codes::{I_FN};
@@ -66,8 +70,10 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::names::{Names, STRUCT_BASE};
-use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::names::{
+    Names, STRUCT_BASE, NODE_ID_NAME, HELP_NODE_ID, HELP_REGION_STORAGE, HELP_WATERMARK
+};
+use @vesper/check-data::types::{TyKind, TyMode, display};
 use @vesper/check-data::world::{profile_vector, vector_words};
 use @vesper/check-data::util::{
     add, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
@@ -135,9 +141,10 @@ use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
     FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FINDING_PROJECTION_MISMATCH, FINDING_PROJECTION_OUTSIDE, FINDING_VIEW_SOURCE, FailUnwind,
-    VIEW_SOURCE_MOVED, ex_type, method_fn, op_index, param_pass_of, push_span, span_count, span_end,
-    span_start, wrapping_intrinsic, names_method, SPAN_WIDTH
+    FINDING_PROJECTION_MISMATCH, FINDING_PROJECTION_OUTSIDE, FINDING_VIEW_SOURCE,
+    FINDING_LIVE_REGION, FINDING_STATE_ABORT, FAIL_EFFECT, FailUnwind, VIEW_SOURCE_MOVED, ex_type,
+    method_fn, op_index, param_pass_of, push_span, span_count, span_end, span_start,
+    wrapping_intrinsic, names_method, SPAN_WIDTH
 };
 use self::ownership::{
     MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
@@ -221,6 +228,10 @@ const ABORT_CODE: Str = "E0402";
 const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discard live linear value '";
 const ABORT_EFFECT_START: Str = "potentially abortable effect '";
 const ABORT_EFFECT_END: Str = "' may discard live linear value '";
+const STATE_ABORT_START: Str = "abortable effect '";
+const STATE_ABORT_END: Str = "' may discard linear handler state ";
+const STATE_ORIGIN: Str = "linear handler state initializer";
+const STATE_ABORT_HELP: Str = "An abortable checkpoint may discard the suspended continuation and its owned linear state.";
 const NAME_QUOTE: Str = "'";
 // Separates the fields of a place's name.
 const PATH_SEPARATOR: u8 = 46;
@@ -235,10 +246,12 @@ const MOVED_BINDING: Str = "binding introduced here";
 const MOVED_CAUSE: Str = "earlier ownership-taking use of this place";
 const MOVED_HELP: Str = "A moved non-copy place cannot be used again, including through an overlapping projection.";
 const UNCONSUMED_CODE: Str = "E0302";
+const REGION_COPY_CODE: Str = "E0793";
+const LIVE_REGION_CODE: Str = "E0795";
 const UNKNOWN_FIELD_CODE: Str = "E0202";
 const TYPE_MISMATCH_CODE: Str = "E0200";
 const NOT_CALLABLE_CODE: Str = "E0206";
-const FIELD_AND_CALL_ROWS: u64 = 2;
+const SITE_AND_CALL_ROWS: u64 = 2;
 const UNCONSUMED_MESSAGE_START: Str = "linear value '";
 const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructure it or pass it to a sink parameter";
 const UNCONSUMED_BINDING: Str = "linear binding introduced here";
@@ -325,9 +338,10 @@ const UNKNOWN_BOUND_PARAMETER_CODE: Str = "E0607";
 
 // Why an input is declined: the first that applies.
 const REASON_FRONTEND: Str = "frontend";
-const REASON_CONTRACTS: Str = "source-contracts";
+pub const REASON_CONTRACTS: Str = "source-contracts";
 const OUT_INCOMPLETE: Str = "UninitializedOutSlotAtReturn: '";
 const OUT_INCOMPLETE_END: Str = "' is not fully initialized";
+const OUT_REPEATED: Str = "overlapping out initialization (AlreadyInitialized)";
 const INVALID_UPDATE: Str = "a strong update requires a whole inout parameter, a refinement, and the same storage type";
 const FAILED_REFINEMENT: Str = "refinement does not hold for all inputs";
 const REFINEMENT_LABEL: Str = "required refinement";
@@ -389,10 +403,9 @@ const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, u32, u64, i64, f32 or f64,
 const VECTOR_SHAPE_MESSAGE: Str = " is not a 128-, 256- or 512-bit vector shape";
 const PROFILE_SHAPE_MESSAGE: Str = " requires a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]";
 const CODE_REGION: Str = "E0797";
+const CODE_REGION_ARGUMENT: Str = "E0799";
 const CODE_EFFECT: Str = "E0400";
 const HELP_REGION_LABEL: Str = "bind one with `region r { ... }` or declare `eff [r: Region]`";
-const HELP_REGION_BOX: Str = "write RegionBox[r, T] for a T allocated in region r";
-const HELP_WATERMARK: Str = "write Watermark[r] for a checkpoint of region r";
 const MODE_CODE_COPY: u8 = 0;
 const MODE_CODE_AFFINE: u8 = 1;
 // A clean world naming `Trace` whose rules (E0750-E0754, src/
@@ -822,17 +835,35 @@ fn witness_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
     if unwind.kind != FINDING_UNCONSUMED {
         return false;
     }
-    if d.rows.len() == FIELD_AND_CALL_ROWS {
-        let field = diag_at(in d.rows, 0);
-        let call = diag_at(in d.rows, 1);
-        if code_is(in d, field, in UNKNOWN_FIELD_CODE)
-            && code_is(in d, call, in NOT_CALLABLE_CODE)
-            && unwind.start <= field.start
-            && field.start == call.start
-            && field.end < call.end
-            && call.end <= unwind.end
+    if d.rows.len() == 1 {
+        // A failed read borrows the handle. Its unconsumed binding
+        // is reported only when the surrounding scope closes.
+        let read = diag_at(in d.rows, 0);
+        if code_is(in d, read, in REGION_COPY_CODE)
+            && unwind.start <= read.start
+            && read.end <= unwind.end
         {
             return true;
+        }
+    }
+    if d.rows.len() == SITE_AND_CALL_ROWS {
+        let site = diag_at(in d.rows, 0);
+        let call = diag_at(in d.rows, 1);
+        if unwind.start <= call.start && site.end < call.end && call.end <= unwind.end {
+            if code_is(in d, site, in UNKNOWN_FIELD_CODE)
+                && code_is(in d, call, in NOT_CALLABLE_CODE)
+                && site.start == call.start
+            {
+                return true;
+            }
+            // A rejected get borrows the handle. Its argument error
+            // precedes the discarded result, then the owner at scope exit.
+            if code_is(in d, site, in REGION_COPY_CODE)
+                && code_is(in d, call, in UNCONSUMED_CODE)
+                && call.start < site.start
+            {
+                return true;
+            }
         }
     }
     for i in 0..d.rows.len() {
@@ -1213,6 +1244,12 @@ fn region_capture(in source: Str, in a: Ast, in ck: Ck) -> bool {
                 Option::None => break,
             };
             if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(top))) {
+                // A region-specialized clone (`region_calls`) lies past the
+                // source: its text is unknown, so it counts like a callee
+                // not found.
+                if widen_u64(f.end) > text.len() {
+                    return true;
+                }
                 let body = text[widen_u64(f.start)..widen_u64(f.end)];
                 if spells_region_label(in body, in ck, at, count) {
                     return true;
@@ -1781,7 +1818,7 @@ fn numeric_name(in ck: Ck, name: u32) -> bool {
 // argument is a bare label, which the source spells as a row variable.
 fn valid_region_handle(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
-    let arity = if node.name == ck.ctx.world.k.region_box {
+    let arity = if ck.ctx.world.k.region_storage(node.name) {
         REGION_BOX_ARGS
     } else {
         WATERMARK_ARGS
@@ -1903,7 +1940,7 @@ fn maybe_invalid_type(
         // `regions::validate_type` (E0797): the arity of a region handle, a
         // capability named by a bare label, and no second region argument
         // of `TiledSeq`.
-        if name == k.region_box || name == k.watermark {
+        if k.region_handle(name) {
             if !valid_region_handle(in ck, wrapping_u32(t)) {
                 return true;
             }
@@ -1913,8 +1950,7 @@ fn maybe_invalid_type(
             return true;
         }
         let builtin = name == k.dyn_
-            || name == k.region_box
-            || name == k.watermark
+            || k.region_handle(name)
             || name == k.chunk_seq
             || name == k.slice
             || name == k.tiled_seq
@@ -2894,7 +2930,9 @@ fn declaration_diag(inout d: Diags, in a: Ast, row: DeclRow) -> Diag {
     let mut help = HELP_REGION_LABEL;
     if row.kind == DECL_REGION_ARITY {
         help = if row.other == REGION_BOX_ARGS {
-            HELP_REGION_BOX
+            HELP_REGION_STORAGE
+        } else if name_is(in a, row.name, in NODE_ID_NAME) {
+            HELP_NODE_ID
         } else {
             HELP_WATERMARK
         };
@@ -3253,6 +3291,31 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         report_param(inout d, in ck, unwind);
         return;
     }
+    if unwind.kind == FINDING_LIVE_REGION {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "cannot rewind while the linear region payload '".as_bytes());
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in "' is live".as_bytes());
+        let mut row = new_diag(
+            inout d,
+            in LIVE_REGION_CODE.as_bytes(),
+            in message.as_slice(),
+            unwind.start,
+            unwind.end
+        );
+        let (a, b) = add_text(inout d, in "linear box bound here".as_bytes());
+        d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+        row.rel_n = 1;
+        let (help_a, help_b) = add_text(
+            inout d,
+            in "take and consume the linear payload before rewinding".as_bytes()
+        );
+        row.has_help = true;
+        row.help_a = help_a;
+        row.help_b = help_b;
+        d.rows.push(row);
+        return;
+    }
     let kind = unwind.kind;
     let code = if kind == FINDING_FROZEN {
         FROZEN_CODE
@@ -3284,16 +3347,26 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         NAME_QUOTE
     };
     let mut message = ChunkSeq::new[u8]();
-    if kind == FINDING_ABORT && unwind.effect != NONE32 {
-        // An abortable effect other than the `Fail` of `?` and failing operations.
-        message.extend(in ABORT_EFFECT_START.as_bytes());
-        ck.ctx.names.write(unwind.effect, inout message);
-        message.extend(in ABORT_EFFECT_END.as_bytes());
+    if kind == FINDING_STATE_ABORT {
+        message.extend(in STATE_ABORT_START.as_bytes());
+        if unwind.effect == NONE32 {
+            message.extend(in FAIL_EFFECT.as_bytes());
+        } else {
+            ck.ctx.names.write(unwind.effect, inout message);
+        }
+        message.extend(in STATE_ABORT_END.as_bytes());
+        display(in ck.ctx.types, in ck.ctx.names, unwind.name, inout message);
     } else {
-        message.extend(in text.as_bytes());
+        if kind == FINDING_ABORT && unwind.effect != NONE32 {
+            message.extend(in ABORT_EFFECT_START.as_bytes());
+            ck.ctx.names.write(unwind.effect, inout message);
+            message.extend(in ABORT_EFFECT_END.as_bytes());
+        } else {
+            message.extend(in text.as_bytes());
+        }
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in ending.as_bytes());
     }
-    ck.ctx.names.write(unwind.name, inout message);
-    message.extend(in ending.as_bytes());
     let mut row = new_diag(
         inout d,
         in code.as_bytes(),
@@ -3301,7 +3374,9 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         unwind.start,
         unwind.end
     );
-    let binding_label = if kind == FINDING_FROZEN {
+    let binding_label = if kind == FINDING_STATE_ABORT {
+        STATE_ORIGIN
+    } else if kind == FINDING_FROZEN {
         FROZEN_BINDING
     } else if kind == FINDING_MOVED {
         MOVED_BINDING
@@ -3342,7 +3417,9 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
             }
         }
     }
-    let help = if kind == FINDING_FROZEN {
+    let help = if kind == FINDING_STATE_ABORT {
+        STATE_ABORT_HELP
+    } else if kind == FINDING_FROZEN {
         FROZEN_HELP
     } else if kind == FINDING_MOVED {
         MOVED_HELP
@@ -3662,12 +3739,72 @@ fn report_function_bound(in a: Ast, failure: FunctionBoundFailure, inout d: Diag
     d.rows.push(row);
 }
 
+fn region_argument_error(inout d: Diags, in a: Ast, error: RegionError) {
+    let (message, help) = region_argument_message(in a, error);
+    let mut row = new_diag(
+        inout d,
+        in CODE_REGION_ARGUMENT.as_bytes(),
+        in message.as_slice(),
+        widen_u64(error.start),
+        widen_u64(error.end)
+    );
+    if help.len() != 0 {
+        let (first, last) = add_text(inout d, in help.as_slice());
+        row.has_help = true;
+        row.help_a = first;
+        row.help_b = last;
+    }
+    d.rows.push(row);
+}
+
+fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+    let reason = checked_module(in source, in a, standalone, inout d);
+    if diagnostic_past_source(in d, source.len()) {
+        let mut changed = false;
+        for i in 0..d.rows.len() {
+            let mut row = diag_at(in d.rows, i);
+            let shift = region_source_shift(in a, row.start);
+            if shift != 0 {
+                changed = true;
+                row.start = wrapping_sub(row.start, shift);
+                row.end = wrapping_sub(row.end, shift);
+                d.rows.try_set(i, row);
+            }
+        }
+        for i in 0..d.rels.len() {
+            let mut rel = rel_at(in d, i);
+            let shift = region_source_shift(in a, rel.start);
+            rel.start = wrapping_sub(rel.start, shift);
+            rel.end = wrapping_sub(rel.end, shift);
+            d.rels.try_set(i, rel);
+        }
+        if changed {
+            let kept = deduplicated(in d);
+            d.rows = kept;
+        }
+    }
+    reason
+}
+
 // A module that uses tensor types is checked as Rust checks it: lowered to core
 // syntax by `tensor_types` (@vesper/check-tensor-types), then typed like any
 // module, its diagnostics pointed back at the source. A module the lowering does
 // not carry through (it has tensor diagnostics, or items it leaves to Rust) is
 // checked as it is, which declines it with the elaborating frontends' reason.
-fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+fn checked_module(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+    // Failed substitutions leave the original module intact. Reproduce
+    // the failure here before collecting any unrelated type errors.
+    if passes_region_argument(in a) {
+        let mut scratch = String::new();
+        let mut copy = ast_clone_in_heap(in a, inout scratch);
+        match specialize_regions(inout copy) {
+            Option::Some(error) => {
+                region_argument_error(inout d, in a, error);
+                return ChunkSeq::new[u8]();
+            },
+            Option::None => (),
+        }
+    }
     if standalone {
         match elaborate_module(in a) {
             TensorStage::TensorLowered(lowered) => {
@@ -3927,6 +4064,9 @@ fn checked_expanded(
         Destinations::OutChecked(lowered) => {
             return checked_core(in source, in lowered, standalone, builtin_from, scan_len, inout d);
         },
+        // Rust names the storage's resolved type in its E1595 message,
+        // after every other check is clean.
+        Destinations::OutUnstorable => return reason_text(in REASON_CONTRACTS),
         Destinations::OutOccupied(site) => {
             let e = expr_at(in a, site);
             let row = new_diag(
@@ -4032,6 +4172,10 @@ fn checked_expanded(
                 let mut erased = ast_clone_in_heap(in a, inout scratch);
                 match verify_contracts(in a, inout erased) {
                     Decision::ContractUnsupported => return reason_text(in REASON_CONTRACTS),
+                    // A local output's spelling includes its Place IR slot.
+                    // Preserve the decline until the lowering pass can name it.
+                    Decision::ReadOutput(_, _) => return reason_text(in REASON_CONTRACTS),
+                    Decision::CapturedOutput(_, _, _, _) => return reason_text(in REASON_CONTRACTS),
                     Decision::ContractVerified =>
                         return checked_core_objects(
                             in source,
@@ -4048,6 +4192,16 @@ fn checked_expanded(
                             in INVALID_UPDATE.as_bytes(),
                             widen_u64(p.start),
                             widen_u64(p.end)
+                        );
+                        d.rows.push(row);
+                    },
+                    Decision::RepeatedOutput(start, end) => {
+                        let row = new_diag(
+                            inout d,
+                            in OUT_CODE.as_bytes(),
+                            in OUT_REPEATED.as_bytes(),
+                            widen_u64(start),
+                            widen_u64(end)
                         );
                         d.rows.push(row);
                     },
@@ -4473,6 +4627,7 @@ fn typed_run(
     let ctx = read_ctx(inout reader, in bytes.as_slice());
     let input_types = ctx.types.nodes.len();
     let mut ck = ck_new(sink ctx);
+    ck.check_rewind_moves = true;
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
     ck.element_scout = elements;

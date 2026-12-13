@@ -1275,6 +1275,13 @@ impl<'a> Runtime<'a> {
             Ok(()) => self.run_execution(entry, args),
             Err(error) => Err(error),
         };
+        // A non-resuming handler can abandon a region without returning
+        // through its handler frame. Preserve the first execution fault.
+        if let Err(fault) = self.regions.close_all()
+            && result.is_ok()
+        {
+            result = Err(fault.to_string());
+        }
         if let Ok(value) = &result
             && let Some(trace) = &mut self.resource_trace
             && let Err(e) = trace.validate_values(std::slice::from_ref(value))

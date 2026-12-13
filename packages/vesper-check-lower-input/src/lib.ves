@@ -69,19 +69,23 @@ use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-diagnostics::modes_4axis::{has_modal};
 use @vesper/check-diagnostics::ghost::{project};
+use @vesper/check-diagnostics::out_dest::{output_probe};
+use @vesper/check-diagnostics::source_contracts::{Decision, verify_contracts};
+use @vesper/check-diagnostics::gate_diagnostic::{OUT_CODE};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred, compact_words,
     checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
     injected_answers, names_beacon_types, option_try_module, source_params,
     struct_update_lowering_module, telemetry_injected_module, use_spans, view_args_lowering_module,
-    USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
+    USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE, REASON_CONTRACTS
 };
 use @vesper/check-diagnostics::linear::{
-    HandlerMoves, handler_moves_find, handler_moves_names, handler_moves_new, handler_moves_of,
-    failing_operations, row_spans, span_count, span_end, span_start
+    FailUnwind, linear_proof, HandlerMoves, handler_moves_find, handler_moves_names,
+    handler_moves_new, handler_moves_of, failing_operations, row_spans, span_count, span_end,
+    span_start
 };
 use @vesper/check-diagnostics::telemetry::{telemetry_rows};
-use @vesper/check-data::diag::{diags_new};
+use @vesper/check-data::diag::{Diags, diags_new};
 use @vesper/check-diagnostics::trace::{
     TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, merge_diags, trace_rows
 };
@@ -106,7 +110,7 @@ use @vesper/check-world::{
     without_generated_bodies
 };
 use @vesper/ir-check::{standalone_ir_check};
-use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
+use @vesper/place-ir::{Op, Program, program_new, put_names, put_program, put_types};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use self::chroma::{collect_chroma};
@@ -141,7 +145,7 @@ use self::regions::{
     regions_section, regions_wide_tile
 };
 use self::post::{mentions_any, post_new};
-use self::rewind::{rewind_rows};
+use self::rewind::{record_region_spans, rewind_rows};
 use self::rows::{read_rows, set_world_rows};
 use self::section::{Facts, add_fact, facts_new, lowering_section, mark_known, method_facts};
 
@@ -901,6 +905,10 @@ pub fn lower_package_destinations(
             detail.extend(in code.as_bytes());
             detail.extend(in ": unsupported out destination or call".as_bytes());
         },
+        Destinations::OutUnstorable => {
+            detail.extend(in code.as_bytes());
+            detail.extend(in ": unsupported out storage type".as_bytes());
+        },
     }
     false
 }
@@ -1036,6 +1044,51 @@ fn typed_from(
     )
 }
 
+// A live linear type alone does not prove that a handle is still owned.
+// Reuse the diagnostic pass's ownership walk for functions where a rewind
+// needs that distinction. Never lower a deferred site without a proof.
+fn checked_rewinds(inout ck: Ck) -> bool {
+    if ck.pending_rewinds.len() == 0 {
+        return true;
+    }
+    let mut user = ChunkSeq::new[u8]();
+    for _i in 0..ck.params.len() {
+        user.push(1);
+    }
+    let spans = row_spans(in ck, ROW_FUNCTION);
+    let operations = failing_operations(in ck);
+    let mut checked = ChunkSeq::new[bool]();
+    for _i in 0..span_count(in spans) {
+        checked.push(false);
+    }
+    for i in 0..ck.pending_rewinds.len() {
+        let pos = ck.pending_rewinds.try_get(i).unwrap_or(NONE64);
+        let mut covered = false;
+        for k in 0..span_count(in spans) {
+            let lo = span_start(in spans, k);
+            let hi = span_end(in spans, k);
+            if pos < lo || pos >= hi {
+                continue;
+            }
+            covered = true;
+            if !checked.try_get(k).unwrap_or(false) {
+                let mut findings = ChunkSeq::new[FailUnwind]();
+                let rows = ck.r#out.len();
+                let ok = linear_proof(inout ck, in user, in operations, lo, hi, inout findings);
+                ck.r#out.truncate(rows);
+                if !ok || findings.len() != 0 {
+                    return false;
+                }
+                let _ = checked.try_set(k, true);
+            }
+        }
+        if !covered {
+            return false;
+        }
+    }
+    true
+}
+
 // `typed_from`, optionally for a world whose typing found diagnostics (none
 // skipped, none of unknown type): the world checks `check_core` runs after an
 // error read the types core typing recorded.
@@ -1063,7 +1116,12 @@ fn typed_from_in(
     ck.answer_text.extend(in answer_texts.as_slice());
     ck.verification_scalar_handlers = verification;
     ck.verification_region_returns = verification_regions && lexical_regions_only(in w);
+    ck.check_rewind_moves = true;
     check_exprs(inout reader, in bytes, inout ck);
+    if !checked_rewinds(inout ck) {
+        code = DECLINED_TYPING;
+        return Option::None;
+    }
     let text = copy_seq(in ck.r#out);
     let rows = read_rows(in ck.ctx, in text);
     if (rows.skipped != 0 && !with_skipped) || (rows.diagnostics != 0 && !with_errors) {
@@ -1691,6 +1749,7 @@ const REASON_STR_RESULT: Str = "post-checks Str result";
 // (rewind.ves): a hidden free name (a foreign row) declines it.
 const REASON_REWIND: Str = "post-checks region rewind";
 const REWIND_WORDS: Str = " rewind ";
+const CHECKPOINT_WORDS: Str = " checkpoint ";
 // A module whose `Trace` rules the walk does not follow.
 const REASON_TRACE: Str = "post-checks trace";
 // A lowered tensor module whose post-checks report a diagnostic.
@@ -2000,6 +2059,7 @@ fn post_checks_typed(
                 Option::Some(l) => l,
                 Option::None => return post_declined_code(code),
             };
+            record_region_spans(in a, 0, inout l.ast.region_spans);
             match rewind_rows(inout l) {
                 Option::Some(rows) => post.add_diags(in rows),
                 Option::None => return post_declined(REASON_REWIND),
@@ -2267,6 +2327,77 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
     with_member_rows(in a, sink fields)
 }
 
+const OUTPUT_READ_HEAD: Str = "cannot read write-only or uninitialized destination '";
+const OUTPUT_READ_END: Str = "'";
+const OUTPUT_BOUNDARY: Str = "out destinations cannot cross a closure or handler boundary";
+const OUTPUT_FRESH: Str = "out requires fresh storage or an out parameter";
+
+fn output_row(inout rows: Diags, in message: Str, start: u32, stop: u32) {
+    let code = rows.open(OUT_CODE);
+    let msg = rows.text.len();
+    rows.text.extend(in message.as_bytes());
+    rows.close(code, msg, "", widen_u64(start), widen_u64(stop));
+}
+
+// The contract verifier identifies the invalid source read. Resolve its
+// unique lowered binding without trying to reproduce slot numbering.
+fn output_read(in low: L, start: u32, stop: u32) -> Option[u32] {
+    let mut found: Option[u32] = Option::None;
+    for i in 0..low.program.insts.len() {
+        let inst = low.program.inst(i);
+        if inst.op == Op::Read && inst.s0 == widen_u64(start) && inst.s1 == widen_u64(stop) {
+            if found.is_some() {
+                return Option::None;
+            }
+            found = Option::Some(wrapping_u32(low.program.op(inst.a)));
+        }
+    }
+    found
+}
+
+// A source contract may be outside the finite verifier's domain. Even
+// then a typed write through an output can invalidate a rewind. Only
+// return a rejection. An empty scan cannot certify the original contract.
+fn output_rejection(in source: Str, in a: Ast) -> Option[CheckedFields] {
+    let mut probe = output_probe(in a)?;
+    let mut code = PRODUCED;
+    let mut typed = typed_of(in source, in probe, inout code)?;
+    let mut low = lowered_world(inout typed, false, false, inout code)?;
+    record_region_spans(in probe, 0, inout low.ast.region_spans);
+    let mut rows = rewind_rows(inout low)?;
+    if rows.len() == 0 {
+        match verify_contracts(in a, inout probe) {
+            Decision::ReadOutput(start, stop) => {
+                let name = output_read(in low, start, stop)?;
+                let code = rows.open(OUT_CODE);
+                let msg = rows.text.len();
+                rows.text.extend(in OUTPUT_READ_HEAD.as_bytes());
+                low.ctx.names.write(name, inout rows.text);
+                rows.text.extend(in OUTPUT_READ_END.as_bytes());
+                rows.close(code, msg, "", widen_u64(start), widen_u64(stop));
+            },
+            Decision::CapturedOutput(start, stop, call_start, call_stop) => {
+                // As in the Rust checker, report the lifted body first.
+                if call_start != none() {
+                    output_row(inout rows, in OUTPUT_FRESH, call_start, call_stop);
+                }
+                output_row(inout rows, in OUTPUT_BOUNDARY, start, stop);
+            },
+            _ => return Option::None,
+        }
+    }
+    let mut post = post_new();
+    post.add_diags(in rows);
+    let (count, bytes) = post.fields();
+    Option::Some(CheckedFields::Fields(count, bytes))
+}
+
+fn probe_output(in source: Str, in reason: ChunkSeq[u8]) -> bool {
+    reason.len() == REASON_CONTRACTS.len()
+        && starts_with_at(in reason.as_slice(), 0, in REASON_CONTRACTS.as_bytes())
+        && (mentions_any(in source, REWIND_WORDS) || mentions_any(in source, CHECKPOINT_WORDS))
+}
+
 // `check::check(source).diagnostics`: the front end's rows, with the world
 // checks' rows after errors, or for a clean front end the post-checks over
 // the module the front end typed (the pass 2 module of a bounded program,
@@ -2281,6 +2412,17 @@ pub fn checked_all(in source: Str) -> CheckedFields {
         found
     };
     let fields = match deferred {
+        DeferredFields::Complete(CheckedFields::Declined(reason)) => {
+            if probe_output(in source, in reason) {
+                let a = lower_source(in source).ast;
+                match output_rejection(in source, in a) {
+                    Option::Some(rejected) => rejected,
+                    Option::None => CheckedFields::Declined(reason),
+                }
+            } else {
+                CheckedFields::Declined(reason)
+            }
+        },
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
@@ -2317,6 +2459,16 @@ pub fn checked_before_markers(
         found
     };
     let fields = match deferred {
+        DeferredFields::Complete(CheckedFields::Declined(reason)) => {
+            if probe_output(in source, in reason) {
+                match output_rejection(in source, in a) {
+                    Option::Some(rejected) => rejected,
+                    Option::None => CheckedFields::Declined(reason),
+                }
+            } else {
+                CheckedFields::Declined(reason)
+            }
+        },
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)

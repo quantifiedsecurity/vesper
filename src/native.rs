@@ -4066,6 +4066,7 @@ struct HandlerControl {
     /// How many graphs enclose the `handle`: its handled body and what is
     /// inlined into it are the graphs from this depth on.
     exits_depth: usize,
+    region_depth: usize,
 }
 #[derive(Clone, Default)]
 struct NativeInfo {
@@ -4197,6 +4198,8 @@ struct Codegen<'a, 'b, M: Module> {
     narrow_homes: BTreeMap<u32, (Variable, Type)>,
     handlers: Vec<Handler>,
     worker_operations: native_pulse::Operations,
+    // Lexically open, including handlers suspended while a clause runs.
+    open_regions: Vec<Variable>,
     /// The graphs being emitted, innermost last: the targets of `return`
     /// ([`crate::ir::Op::Exit`]) by lowered function or closure name.
     exits: Vec<ExitTarget>,
@@ -4404,6 +4407,7 @@ impl<'a, 'b, M: Module> Codegen<'a, 'b, M> {
             narrow_homes: BTreeMap::new(),
             handlers: vec![],
             worker_operations: BTreeMap::new(),
+            open_regions: vec![],
             exits: vec![],
             inline_depth: 0,
             cycle_depth: 0,
@@ -10297,6 +10301,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     returns: Rc::new(RefCell::new(vec![exit])),
                     cycle_depth: self.cycle_depth,
                     exits_depth: self.exits.len(),
+                    region_depth: self.open_regions.len(),
                 };
                 let captured = self.vars.clone();
                 let captured_types = self.local_types.clone();
@@ -10345,6 +10350,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                         .insert(format!("$label:{label}"), identity.clone());
                 }
                 let region = self.region_enter(&effect, ret)?;
+                if let Some(id) = region {
+                    self.open_regions.push(id);
+                }
                 self.handlers.push(Handler {
                     identity,
                     capabilities: outer_caps.clone(),
@@ -10361,6 +10369,9 @@ impl<M: Module> Codegen<'_, '_, M> {
                 });
                 let body_value = self.shared_control("handler_body", body)?;
                 self.region_exit(region)?;
+                if region.is_some() {
+                    self.open_regions.pop();
+                }
                 let body_type = self.ty(body);
                 self.handlers.pop();
                 self.capabilities = outer_caps;
@@ -12262,6 +12273,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         self.store(payload, values[0], &ty)?;
         self.box_drop_abort(0)?;
         self.seq_drop_exit(0)?;
+        self.region_unwind(0)?;
         self.free_sink_blocks_within(None)?;
         let returns = self.b.func.signature.returns[0].value_type;
         let placeholder = self.scalar_zero(returns);
@@ -12550,6 +12562,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             self.poll_fission(landing);
         }
         let output = self.coerce(output, Some(&h.output_type));
+        self.region_unwind(h.control.region_depth)?;
         // Leaving the handled body frees the blocks lent inside it (a
         // resumed body has freed them already).
         self.free_sink_blocks_within(Some(index))?;
@@ -12576,6 +12589,7 @@ impl<M: Module> Codegen<'_, '_, M> {
     fn return_trace_placeholder(&mut self) {
         // A trace failure leaves the whole function; it cannot fail here.
         let _ = self.seq_drop_exit(0);
+        let _ = self.region_unwind(0);
         let _ = self.free_sink_blocks_within(None);
         if self.own_abi.result_words.is_some() && self.result_buffer.is_none() {
             let tys: Vec<ir::Type> = self

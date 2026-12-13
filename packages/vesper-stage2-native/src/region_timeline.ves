@@ -1,22 +1,27 @@
-//! Static replay for regions whose allocation timeline is fixed at entry.
-use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{add, inc, w};
+//! Static replay of an entry prefix followed by balanced basic blocks.
+//! The entry block runs once. Every other block must restore the exact
+//! allocation stack it started with, on every visit.
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
 use @vesper/native-backend::scalar::{NO_VALUE};
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
 use @vesper/place-ir-lower::lower::{L};
 use self::abi::{ScalarKind, abi_width, instantiated_field_type, is_wide, product_adt, scalar_kind};
 use self::call_graph::{
-    ARGUMENT_VALUE, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument
+    ARGUMENT_VALUE, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument, call_arity
 };
-use self::patterns::{PATTERN_HEADER_WORDS};
-use self::region::{RegionOp, RegionScope, box_bytes, box_payload, region_call};
+use self::patterns::{PATTERN_HEADER_WORDS, CONSTRUCTOR_PATTERN_COUNT, pattern_payload};
+use self::region::{
+    REGION_WORD_BYTES, RegionOp, RegionPlan, allocation_bytes, box_payload, region_call
+};
+use self::region_collections::{indexed_operation};
 
 const MAX_CHECKPOINTS: u64 = 256;
 const MAX_MODE_DEPTH: u64 = 32;
 const MAX_MODE_FIELDS: u64 = 4096;
 const EXPLICIT_COPY_FIELD: u8 = 1;
 const BIND_PATTERN: u64 = 1;
-const BIND_NAME: u64 = BIND_PATTERN + PATTERN_HEADER_WORDS;
+const PATTERN_DEPTH_LIMIT: u64 = 32;
 
 enum State: _ {
     Box = 0,
@@ -32,10 +37,17 @@ copy struct Entry {
     copy_payload: bool,
 }
 
+// Tuple operands refer to immutable Place IR values. Keep their operand
+// position so a later destructuring can recover each allocation identity.
+copy enum Origin {
+    UnknownOrigin,
+    Entry(u64),
+    Tuple(u64)
+}
+
 copy struct Alias {
     source: u64,
-    entry: u64,
-    block: u64,
+    origin: Origin,
 }
 
 pub copy struct RegionChange {
@@ -74,7 +86,7 @@ impl Timeline {
         self.top = entry.previous;
     }
 
-    fn reclaim(inout self, from_rewind: bool) -> bool {
+    fn reclaim(inout self) -> bool {
         while self.top != NO_VALUE {
             let entry = match self.entries.try_get(self.top) {
                 Option::Some(entry) => entry,
@@ -82,11 +94,6 @@ impl Timeline {
             };
             if entry.state != State::Released {
                 break;
-            }
-            // Wasm eagerly reclaims a released tip exposed by rewind.
-            // The Rust allocator restores the watermark's original cursor.
-            if from_rewind && entry.bytes != 0 {
-                return false;
             }
             let id = self.top;
             self.forget(id, entry);
@@ -98,7 +105,7 @@ impl Timeline {
         let mut released = entry;
         released.state = State::Released;
         let _ = self.entries.try_set(id, released);
-        self.reclaim(false)
+        self.reclaim()
     }
 
     fn rewind(inout self, mark: u64) -> bool {
@@ -116,22 +123,101 @@ impl Timeline {
             }
             self.forget(id, entry);
             if id == mark {
-                return self.reclaim(true);
+                // Restore the saved cursor exactly. An older allocation
+                // released under this mark stays charged until a later
+                // release or commit reclaims the exposed suffix.
+                return true;
             }
         }
         false
     }
 }
 
-fn lookup(in aliases: ChunkSeq[Alias], source: u64, block: u64) -> u64 {
+fn lookup(in aliases: ChunkSeq[Alias], source: u64) -> Origin {
     for i in 0..aliases.len() {
         if let Option::Some(alias) = aliases.try_get(wrapping_sub(aliases.len(), inc(i))) {
-            if alias.source == source && (alias.block == 0 || alias.block == block) {
-                return alias.entry;
+            if alias.source == source {
+                return alias.origin;
             }
         }
     }
-    NO_VALUE
+    Origin::UnknownOrigin
+}
+
+// Only block-local values can affect a destructive operation. Propagate
+// origins through aliases and nested tuple patterns, clearing shadowed
+// names even when a component has no tracked allocation.
+fn bind_origin(
+    in low: L,
+    inout timeline: Timeline,
+    origin: Origin,
+    at: u64,
+    end: u64,
+    depth: u64
+) -> u64 {
+    let next = pattern_payload(in low, at, end);
+    if next == NO_VALUE || depth == 0 {
+        return NO_VALUE;
+    }
+    let field = add(at, PATTERN_HEADER_WORDS);
+    match low.program.op(at) {
+        Pat::Wild => next,
+        Pat::Bind => {
+            if low.program.tag(field) != Tag::Name {
+                return NO_VALUE;
+            }
+            timeline.bindings.push(Alias { source: low.program.op(field), origin: origin });
+            next
+        },
+        Pat::Tuple | Pat::Constructor => {
+            let named = low.program.op(at) == Pat::Constructor;
+            let count = low.program.op(
+                if named {
+                    add(at, CONSTRUCTOR_PATTERN_COUNT)
+                } else {
+                    field
+                }
+            );
+            if count > wrapping_sub(end, next) / PATTERN_HEADER_WORDS {
+                return NO_VALUE;
+            }
+            let tuple = match origin {
+                Origin::Tuple(source) => if named { NO_VALUE } else { source },
+                _ => NO_VALUE,
+            };
+            if tuple != NO_VALUE && low.program.op(tuple) != count {
+                return NO_VALUE;
+            }
+            let mut child = next;
+            for i in 0..count {
+                if named {
+                    if child >= end || low.program.tag(child) != Tag::Name {
+                        return NO_VALUE;
+                    }
+                    child = inc(child);
+                }
+                let part = if tuple == NO_VALUE {
+                    Origin::UnknownOrigin
+                } else {
+                    let value = low.program.op(add(inc(tuple), i));
+                    lookup(in timeline.values, value)
+                };
+                child = bind_origin(
+                    in low,
+                    inout timeline,
+                    part,
+                    child,
+                    end,
+                    wrapping_sub(depth, 1)
+                );
+                if child == NO_VALUE {
+                    return NO_VALUE;
+                }
+            }
+            child
+        },
+        _ => NO_VALUE,
+    }
 }
 
 pub fn discardable_payload(in low: L, ty: u32) -> bool {
@@ -149,7 +235,7 @@ fn copy_payload(in low: L, ty: u32, depth: u64, inout nodes: u64) -> bool {
     if node.kind == TyKind::Fn {
         return node.mode == TyMode::Copy;
     }
-    if node.kind == TyKind::Named && node.name == low.ctx.world.k.region_box {
+    if node.kind == TyKind::Named && low.ctx.world.k.region_storage(node.name) {
         return copy_payload(in low, box_payload(in low, ty), next, inout nodes);
     }
     let kind = scalar_kind(in low, ty);
@@ -188,20 +274,41 @@ fn copy_payload(in low: L, ty: u32, depth: u64, inout nodes: u64) -> bool {
     true
 }
 
+// Pure selectors such as Option::unwrap_or can return a copy handle without
+// touching this region's cursor. Inout parameters could replace a known
+// binding. Do not propagate an allocation identity through the call result.
+fn preserves_timeline(in low: L, inst: InstRow) -> bool {
+    if call_arity(in low, inst) == NO_VALUE {
+        return false;
+    }
+    let index = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if index >= low.ast.fns.len() {
+        return false;
+    }
+    let f = low.ast.function(index);
+    if !f.has_body || f.effects != low.ctx.types.empty_row {
+        return false;
+    }
+    for i in 0..f.param_count {
+        if low.ast.param(add(f.param_start, i)).pass == TyPass::Inout {
+            return false;
+        }
+    }
+    true
+}
+
 fn timeline_instruction(
     in low: L,
     inst: InstRow,
-    block: u64,
-    scope: RegionScope,
     inout timeline: Timeline,
-    inout changes: ChunkSeq[RegionChange]
+    inout plan: RegionPlan
 ) -> bool {
-    let op = region_call(in low, inst, scope);
-    if op == RegionOp::Unsupported || inst.fallible != 0 || inst.op == Op::Write {
+    let op = region_call(in low, inst, in plan.scope);
+    if op == RegionOp::Unsupported || inst.fallible != 0 {
         return false;
     }
     if op == RegionOp::Other {
-        if inst.op == Op::Call
+        if (inst.op == Op::Call && !preserves_timeline(in low, inst))
             || inst.op == Op::Indirect
             || inst.op == Op::Handle
             || inst.op == Op::Exit
@@ -209,46 +316,43 @@ fn timeline_instruction(
         {
             return false;
         }
-        if inst.op == Op::Bind
-            && block == 0
-            && inst.n == inc(BIND_NAME)
-            && low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Bind
-        {
-            let value = lookup(in timeline.values, low.program.op(inst.a), block);
-            let name = low.program.op(add(inst.a, BIND_NAME));
-            timeline.bindings.push(Alias { source: name, entry: value, block: 0 });
-        } else if inst.op == Op::Bind {
-            // Don't propagate aliases between sibling branches.
-            for operand in add(inst.a, BIND_PATTERN)..add(inst.a, inst.n) {
-                if low.program.tag(operand) == Tag::Name
-                    && lookup(in timeline.bindings, low.program.op(operand), 0) != NO_VALUE
-                {
-                    return false;
-                }
+        if inst.op == Op::Write {
+            // A write may replace a handle in a binding. Already evaluated
+            // operands are immutable, but a later read needs a fresh bind.
+            timeline.bindings.clear();
+        } else if inst.op == Op::Tuple {
+            if inst.n == 0 || low.program.op(inst.a) != wrapping_sub(inst.n, 1) {
+                return false;
             }
+            timeline.values.push(Alias { source: w(inst.dest), origin: Origin::Tuple(inst.a) });
+        } else if inst.op == Op::Bind {
+            let at = add(inst.a, BIND_PATTERN);
+            let end = add(inst.a, inst.n);
+            let value = lookup(in timeline.values, low.program.op(inst.a));
+            return bind_origin(in low, inout timeline, value, at, end, PATTERN_DEPTH_LIMIT) == end;
         } else if inst.op == Op::Read
             && inst.n == PLAIN_READ_WORDS
             && low.program.op(add(inst.a, READ_PROJECTIONS)) == 0
             && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0
         {
-            let id = lookup(in timeline.bindings, low.program.op(inst.a), 0);
-            if id != NO_VALUE {
-                timeline.values.push(Alias { source: w(inst.dest), entry: id, block: block });
-            }
+            let origin = lookup(in timeline.bindings, low.program.op(inst.a));
+            timeline.values.push(Alias { source: w(inst.dest), origin: origin });
         }
         return true;
     }
-    if op == RegionOp::Used {
+    // A copy read or update can use a reference loaded from a collection.
+    // Its generation is checked at the access. Only operations that change
+    // the allocation cursor need the identity of a particular entry here.
+    if op == RegionOp::Used || op == RegionOp::Get || op == RegionOp::Set || indexed_operation(op) {
         return true;
-    }
-    let changes_timeline = op != RegionOp::Get && op != RegionOp::Set;
-    if block != 0 && changes_timeline {
-        return false;
     }
     if op == RegionOp::Box || op == RegionOp::Checkpoint {
         let id = if op == RegionOp::Box {
-            let bytes = box_bytes(in low, inst.ty);
-            if bytes == 0 || add(timeline.used, bytes) > scope.capacity {
+            let bytes = allocation_bytes(in low, inst);
+            let offset = add(REGION_WORD_BYTES, timeline.used);
+            if add(timeline.used, bytes) > plan.scope.capacity
+                || !plan.reserve(inst, offset, bytes)
+            {
                 return false;
             }
             let ty = box_payload(in low, inst.ty);
@@ -262,18 +366,18 @@ fn timeline_instruction(
             timeline.marks = inc(timeline.marks);
             timeline.push(State::Watermark, 0, false)
         };
-        timeline.values.push(Alias { source: w(inst.dest), entry: id, block: block });
+        timeline.values.push(Alias { source: w(inst.dest), origin: Origin::Entry(id) });
         return true;
     }
     let operand = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
-    let id = lookup(in timeline.values, operand, block);
+    let id = match lookup(in timeline.values, operand) {
+        Origin::Entry(id) => id,
+        _ => return false,
+    };
     let entry = match timeline.entries.try_get(id) {
         Option::Some(entry) => entry,
         Option::None => return false,
     };
-    if op == RegionOp::Get || op == RegionOp::Set {
-        return entry.state == State::Box && entry.copy_payload;
-    }
     let applied = match op {
         RegionOp::Take => entry.state == State::Box && timeline.release(id, entry),
         RegionOp::Commit => {
@@ -287,17 +391,12 @@ fn timeline_instruction(
         _ => false,
     };
     if applied {
-        changes.push(RegionChange { instruction: inst.a, used: timeline.used });
+        plan.changes.push(RegionChange { instruction: inst.a, used: timeline.used });
     }
     applied
 }
 
-pub fn prove_region_timeline(
-    in low: L,
-    row: FnRow,
-    scope: RegionScope,
-    inout changes: ChunkSeq[RegionChange]
-) -> bool {
+pub fn prove_region_timeline(in low: L, row: FnRow, inout plan: RegionPlan) -> bool {
     let mut timeline = Timeline {
         top: NO_VALUE,
         used: 0,
@@ -307,18 +406,22 @@ pub fn prove_region_timeline(
         bindings: ChunkSeq::new[Alias]()
     };
     for index in 0..row.bc {
+        // A successor can have several predecessors, including itself.
+        // Never infer a take or watermark identity from a previous visit.
+        timeline.values.clear();
+        timeline.bindings.clear();
+        let top = timeline.top;
         let block = low.program.block(add(row.b0, index));
         for i in block.i0..add(block.i0, block.ic) {
-            if !timeline_instruction(
-                in low,
-                low.program.inst(i),
-                index,
-                scope,
-                inout timeline,
-                inout changes
-            ) {
+            if !timeline_instruction(in low, low.program.inst(i), inout timeline, inout plan) {
                 return false;
             }
+        }
+        // Entry identifiers are never reused. With only local operations
+        // above, restoring the top proves that no inherited entry changed.
+        // Comparing byte counts alone would miss a zero-size watermark.
+        if index != 0 && timeline.top != top {
+            return false;
         }
     }
     for i in 0..timeline.entries.len() {

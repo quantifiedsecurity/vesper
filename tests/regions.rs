@@ -269,6 +269,7 @@ fn a_box_cannot_escape_its_block() {
 
 #[test]
 fn escape_is_rejected_inside_tuples_watermarks_and_closures() {
+    rejects(include_str!("regions/reject_effect_brand.ves"), "E0791");
     rejects(
         "fn main() -> i64 { let p = region r { (1, r.box(2)) }; 0 }",
         "E0791",
@@ -540,6 +541,168 @@ fn main() -> i64 { region r { let b = alloc(40); r.get(b) } }"
 }
 
 #[test]
+fn partial_region_arguments_forward_the_renamed_suffix() {
+    assert_eq!(both(
+        "fn join[left: Region, right: Region](x: RegionRef[left, i64], y: RegionRef[right, i64]) -> i64 {
+            left.get(x) +% right.get(y)
+        }
+        fn relay[first: Region, right: Region]() -> i64 {
+            join[first: Region](first.ref(40), right.ref(2))
+        }
+        fn main() -> i64 { region a { region b { relay[a: Region, b: Region]() } } }"
+    ), "42");
+}
+
+#[test]
+fn package_check_specializes_storage_and_reports_original_spans() {
+    use vesper::pact_frontend::{check_package, default_identity};
+    let parsed = parser::parse(include_str!("regions/storage.ves"));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let result = check_package(&parsed.module, &default_identity()).checked;
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(result.world.functions.contains_key("read$region$a"));
+    let source = "fn f[r: Region]() -> i64 { r.get(1) }
+        fn main() -> i64 { region a { f[a: Region]() } }";
+    let result = check_package(&parser::parse(source).module, &default_identity()).checked;
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "E0798")
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(&source[errors[0].span.clone()], "1");
+}
+
+#[test]
+fn region_storage_preserves_brand_and_linear_mode() {
+    for op in ["ref", "slice", "slots"] {
+        rejects(
+            &format!("fn main() -> i64 {{ region a {{ region b {{ b.get(a.{op}(2)) }} }} }}"),
+            "E0792",
+        );
+        rejects(
+            &format!("fn main() -> i64 {{ region a {{ a.{op}(2) }}; 1 }}"),
+            "E0791",
+        );
+        let prefix = format!(
+            "linear struct T {{ v: i64 }} fn main() -> i64 {{ region r {{ let m = r.checkpoint(); let t = r.{op}(T {{ v: 1 }});"
+        );
+        rejects(&format!("{prefix} r.commit(sink m); 1 }} }}"), "E0302");
+        rejects(
+            &format!("{prefix} r.rewind(sink m); let T {{ v }} = r.take(sink t); v }} }}"),
+            "E0795",
+        );
+        rejects(
+            &format!("{prefix} r.commit(sink m); let T {{ v }} = r.get(t); v }} }}"),
+            "E0793",
+        );
+        rejects(
+            &format!(
+                "fn main() -> i64 {{ region r {{ let mark = r.checkpoint(); let c = r.{op}(1); r.rewind(sink mark); r.get(c) }} }}"
+            ),
+            "E0796",
+        );
+    }
+}
+
+#[test]
+fn slot_keys_are_branded_and_cannot_access_unique_storage() {
+    rejects(
+        "fn main() -> i64 { region a { region b {
+        let k = a.key(a.slots(1), 0u64); b.remove(b.slots(2), k)
+    } } }",
+        "E0792",
+    );
+    rejects(
+        "fn main() -> i64 { region r { r.key(r.slots(1), 0u64) }; 0 }",
+        "E0791",
+    );
+    rejects(
+        "fn main() -> i64 { region r { let _ = r.key(r.slice(1), 0u64); 0 } }",
+        "E0798",
+    );
+    rejects(
+        "linear struct T { v: i64 } fn main() -> i64 { region r {
+        let xs = r.slots(T { v: 1 }, T { v: 2 }); let _ = r.key(xs, 0u64); 0
+    } }",
+        "E0793",
+    );
+}
+
+#[test]
+fn unique_collections_transfer_every_element_once() {
+    for op in ["slice", "slots"] {
+        let start = format!(
+            "linear struct T {{ v: i64 }} fn main() -> i64 {{ region r {{
+            let xs = r.{op}(T {{ v: 1 }}, T {{ v: 2 }});"
+        );
+        rejects(
+            &format!("{start} let (a, b) = r.take(sink xs); let T {{ v }} = a; v }} }}"),
+            "E0302",
+        );
+        rejects(&format!("{start} let _ = r.at(xs, 0u64); 0 }} }}"), "E0793");
+        rejects(
+            &format!("{start} let t = r.take(sink xs); let u = r.take(sink xs); 0 }} }}"),
+            "E0303",
+        );
+        assert_eq!(
+            both(&format!(
+                "{start} let (a, b) = r.take(sink xs); let T {{ v: x }} = a; let T {{ v: y }} = b; x +% y }} }}"
+            )),
+            "3"
+        );
+    }
+}
+
+#[test]
+fn rewind_proof_includes_aggregates_aliases_and_side_effects() {
+    for source in [
+        include_str!("regions/reject_publication.ves"),
+        include_str!("regions/reject_out.ves"),
+        include_str!("regions/reject_growth.ves"),
+        include_str!("regions/reject_state.ves"),
+    ] {
+        let diagnostics = rejects(source, "E0796");
+        assert!(
+            diagnostics.iter().all(|d| d.code == "E0796"),
+            "{source}: {diagnostics:?}"
+        );
+    }
+    for body in include_str!("regions/rewind_cases.txt").lines() {
+        rejects(
+            &format!(
+                "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
+            ),
+            "E0796",
+        );
+    }
+    rejects(
+        "fn replace[r: Region](inout old: RegionRef[r, i64]) -> Unit { old = r.ref(2); }
+        fn main() -> i64 { region r {
+            let mut old = r.ref(1);
+            let m = r.checkpoint();
+            replace(inout old);
+            r.rewind(sink m);
+            r.get(old)
+        } }",
+        "E0796",
+    );
+    assert_eq!(
+        both(
+            "fn main() -> i64 { region r { region s {
+            let keep = r.ref(40);
+            let m = r.checkpoint();
+            let (alias, other) = (keep, s.ref(2));
+            let _ = r.slice(1, 2);
+            r.rewind(sink m);
+            r.get(alias) +% s.get(other)
+        } } }"
+        ),
+        "42"
+    );
+}
+
+#[test]
 fn a_call_passes_its_region_for_the_callees() {
     // The program `region_parameters_are_instantiated_per_call` rejects,
     // with the region passed explicitly. A row-declared region takes region
@@ -621,6 +784,7 @@ fn main() -> i64 { region a(4096) { fill[a: Region](3) } }",
 
 #[test]
 fn malformed_region_arguments_are_rejected() {
+    rejects(include_str!("regions/reject_brand.ves"), "E0792");
     const PREFIX: &str = "fn one[r: Region](x: i64) -> i64 { r.get(r.box(x)) }
 fn two[r: Region, s: Region](x: i64) -> i64 { r.get(r.box(x)) +% s.get(s.box(x)) }
 fn opens[r: Region](x: i64) -> i64 { let got = region a(64) { a.get(a.box(x)) }; got +% r.get(r.box(x)) }

@@ -3,12 +3,12 @@ use @vesper/ast::{
     StmtNode, VariantNode, ast_clone_in_heap, PARAM_INDEX_SELECTOR_NAME, OUT_RECEIVER_MARKER,
     EX_UNARY, TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at,
     type_name, pat_at, GenericNode, EX_LITERAL, EX_BINARY, lit_at, LIT_INT, EffectsNode, EffectNode,
-    FnNode, ClauseNode, PAT_CONSTRUCTOR
+    FnNode, ClauseNode, PAT_CONSTRUCTOR, TYPE_TUPLE
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{n32};
-use @vesper/check-data::names::{OUT_INITIALIZE, OUT_STORAGE, PULSE_SCOPE, PULSE_ARMS};
+use @vesper/check-data::names::{OUT_INITIALIZE, OUT_STORAGE, OUTPUT_PROBE, PULSE_SCOPE, PULSE_ARMS};
 use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 use self::projections::{overlaps};
@@ -68,6 +68,45 @@ pub fn check_out_dest(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
     false
 }
 
+// Rust's contract preparation views each destination as a mutable
+// argument. Preserve the annotation on uninitialized storage for this
+// diagnostic pass. The probe cannot certify initialization or be run.
+pub fn output_probe(in a: Ast) -> Option[Ast] {
+    let storage = a.names.lookup(in OUT_STORAGE)?.id();
+    let mut scratch = String::new();
+    let mut probe = ast_clone_in_heap(in a, inout scratch);
+    let marker = probe.names.intern(in OUTPUT_PROBE).id();
+    for i in 0..a.exprs.len() {
+        let mut e = expr_at(in a, n32(i));
+        if e.kind == EX_UNARY && e.a == storage {
+            e.a = marker;
+            probe.exprs.set(idx_from_raw[ExprNode](n32(i)), e);
+        }
+    }
+    for i in 0..a.params.len() {
+        let index = idx_from_raw[ParamNode](n32(i));
+        let mut p = a.params.get(index)?;
+        if p.pass == TyPass::Out {
+            p.pass = TyPass::Inout;
+            probe.params.set(index, p);
+        }
+    }
+    let mut output = false;
+    for i in 0..a.args.len() {
+        let index = idx_from_raw[ArgNode](n32(i));
+        let mut arg = a.args.get(index)?;
+        if arg.pass == TyPass::Out {
+            output = true;
+            arg.pass = TyPass::Inout;
+            probe.args.set(index, arg);
+        }
+    }
+    if !output {
+        return Option::None;
+    }
+    Option::Some(probe)
+}
+
 fn reject_out_dest(inout result: Option[GateDiagnostic], start: u32, end: u32) {
     reject_gate(inout result, GateReason::OutDestUnavailable, widen_u64(start), widen_u64(end));
 }
@@ -83,6 +122,8 @@ pub enum Destinations {
     OutIncomplete(ParamNode, u32, u32),
     OutUnwind(u32, u32),
     OutShadow(u32, u32, u32),
+    // Local storage whose type Rust's out-storage schema rejects (`storable`).
+    OutUnstorable,
     OutChecked(Ast)
 }
 
@@ -104,6 +145,11 @@ const ARM_WORDS: u64 = 2;
 const IF_BRANCHES: u64 = 2;
 
 const SLICE_TYPE: Str = "Slice";
+// `fip::BOX_TYPE`, which Rust's out-storage schema does not lay out.
+const BOX_TYPE: Str = "Box";
+// `numeric::is_scalar_name` without `Never`, one name per word.
+const STORABLE_SCALARS: Str = "u8 u16 u32 u64 usize i8 i16 i32 i64 isize i128 u128 f32 f64 bool Unit";
+const WORD_SEPARATOR: u8 = 32;
 const SLICE_FILL: Str = "fill";
 
 fn named(in a: Ast, id: u32, expected: Str) -> bool {
@@ -212,6 +258,97 @@ fn layout(
     }
     tree.limit.try_set(id, tree.leaves);
     Option::Some(tree.leaves)
+}
+
+// The types Rust's out-storage schema (`out_dest::schema`) lays out: a
+// tuple of such types, a struct other than `Box` whose fields are such
+// types, or a scalar other than `Never`. Rust's source-contract pass
+// rejects local storage of any other type with E1595 once the rest of the
+// program checks clean, naming the resolved type in its message.
+fn storable(in a: Ast, ty: u32, depth: u64) -> bool {
+    if depth > DEPTH_LIMIT {
+        return false;
+    }
+    let node = type_at(in a, ty);
+    if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, node.a) {
+            if !storable(in a, list_at(in a, node.a, i), wrapping_add(depth, 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let type_id = type_name(in a, ty);
+    if type_id == none() {
+        return false;
+    }
+    for i in 0..a.adts.len() {
+        let adt = match a.adts.at(i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if adt.name != type_id {
+            continue;
+        }
+        if adt.is_enum || named(in a, type_id, BOX_TYPE) {
+            return false;
+        }
+        let args = node.b;
+        if list_len(in a, adt.generics) != list_len(in a, args) {
+            return false;
+        }
+        let variant = match a.variants
+            .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0)))
+        {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        for k in 0..list_len(in a, variant.fields) {
+            let child = match a.fields
+                .get(idx_from_raw[FieldNode](list_at(in a, variant.fields, k)))
+            {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            let mut child_ty = child.ty;
+            for gi in 0..list_len(in a, adt.generics) {
+                let generic = match a.generics
+                    .get(idx_from_raw[GenericNode](list_at(in a, adt.generics, gi)))
+                {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                if generic.name == type_name(in a, child.ty) {
+                    child_ty = list_at(in a, args, gi);
+                }
+            }
+            if !storable(in a, child_ty, wrapping_add(depth, 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    list_len(in a, node.b) == 0 && scalar_storage(in a, type_id)
+}
+
+// Whether `type_id` spells one of `STORABLE_SCALARS`.
+fn scalar_storage(in a: Ast, type_id: u32) -> bool {
+    let name = name_text(in a, type_id);
+    let words = STORABLE_SCALARS.as_bytes();
+    let bytes = name.as_bytes();
+    let mut start: u64 = 0;
+    for end in 0..wrapping_add(words.len(), 1) {
+        if let Option::Some(c) = words.try_get(end) {
+            if c != WORD_SEPARATOR {
+                continue;
+            }
+        }
+        if words[start..end].eq(in bytes) {
+            return true;
+        }
+        start = wrapping_add(end, 1);
+    }
+    false
 }
 
 // Every mention of the root in the
@@ -824,7 +961,8 @@ fn local_destinations(
     id: u32,
     marker: u32,
     inout storage: ChunkSeq[u32],
-    inout proven: ChunkSeq[u32]
+    inout proven: ChunkSeq[u32],
+    inout boundary: bool
 ) -> Option[Destinations] {
     for bi in 0..a.exprs.len() {
         let block = expr_at(in a, n32(bi));
@@ -850,9 +988,17 @@ fn local_destinations(
             } else if !(value.kind == EX_UNARY && value.a == marker) {
                 continue;
             }
+            // Rust checks the storage a `let` without an initializer declares only
+            // in its source-contract pass (`out_dest::verify`), once the rest of
+            // the program is clean. Its rows there are not this pass's.
+            let implicit = value.kind == EX_UNARY;
+            if implicit && !storable(in a, stmt.ty, 0) {
+                return Option::Some(Destinations::OutUnstorable);
+            }
             let pat = pat_at(in a, stmt.pat);
             if !stmt.mutable || pat.kind != BIND || stmt.ty == none() || slice_type(in a, stmt.ty) {
-                return Option::Some(Destinations::OutAccess(stmt.value, false));
+                let access = Destinations::OutAccess(stmt.value, false);
+                return Option::Some(deferred(implicit, sink access));
             }
             let mut tree = empty_layout();
             tree.local = true;
@@ -882,10 +1028,12 @@ fn local_destinations(
                     Option::Some(v) => v,
                     Option::None => {
                         if writes.unwind != none() {
-                            return Option::Some(Destinations::OutUnwind(pat.a, writes.unwind));
+                            let unwind = Destinations::OutUnwind(pat.a, writes.unwind);
+                            return Option::Some(deferred(implicit, sink unwind));
                         }
                         if writes.duplicate != none() {
-                            return Option::Some(Destinations::OutAccess(writes.duplicate, true));
+                            let duplicate = Destinations::OutAccess(writes.duplicate, true);
+                            return Option::Some(deferred(implicit, sink duplicate));
                         }
                         return Option::Some(Destinations::OutUnsupported);
                     },
@@ -895,7 +1043,7 @@ fn local_destinations(
                 }
             }
             if let Option::Some(problem) = unexpected(in a, pat.a, span, in writes) {
-                return Option::Some(problem);
+                return Option::Some(deferred(implicit, sink problem));
             }
             if state.live && state.written != full {
                 let p = ParamNode {
@@ -907,13 +1055,48 @@ fn local_destinations(
                     projections: none(),
                     projection_passes: none()
                 };
-                return Option::Some(Destinations::OutIncomplete(p, block.start, block.end));
+                let incomplete = Destinations::OutIncomplete(p, block.start, block.end);
+                return Option::Some(deferred(implicit, sink incomplete));
+            }
+            if implicit && crosses_boundary(in a, block, value.end) {
+                boundary = true;
             }
             proven.extend(in writes.approved.as_slice());
             storage.push(stmt.value);
         }
     }
     Option::None
+}
+
+// Rust's source-contract pass, not this one, rejects implicit storage.
+fn deferred(implicit: bool, sink problem: Destinations) -> Destinations {
+    if implicit {
+        return Destinations::OutUnsupported;
+    }
+    problem
+}
+
+// Whether any of the storage `sites` is a `let` without an initializer.
+fn implicit_storage(in a: Ast, in sites: ChunkSeq[u32]) -> bool {
+    for site in sites {
+        if expr_at(in a, site).kind == EX_UNARY {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a handler or closure follows `start` within `block`. Its aliases
+// then include the storage, which `out_dest::verify` rejects at the
+// boundary even when the body never names it.
+fn crosses_boundary(in a: Ast, block: ExprNode, start: u32) -> bool {
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if (e.kind == HANDLE || e.kind == CLOSURE) && e.start >= start && e.end <= block.end {
+            return true;
+        }
+    }
+    false
 }
 
 fn proven_destination(in a: Ast, id: u32, in proven: ChunkSeq[u32]) -> bool {
@@ -1270,6 +1453,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
     }
     let mut storage = ChunkSeq::new[u32]();
     let mut proven = ChunkSeq::new[u32]();
+    let mut boundary = false;
     let explicit = match a.names.lookup(in UNINIT) {
         Option::Some(sym) => sym.id(),
         Option::None => none(),
@@ -1284,7 +1468,8 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             explicit,
             implicit,
             inout storage,
-            inout proven
+            inout proven,
+            inout boundary
         ) {
             return problem;
         }
@@ -1348,9 +1533,16 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
         }
     }
     if count != 0 || !calls_match(in a, in formals, actuals, in proven, inout occupied) {
-        if occupied != none() {
+        // Rust reports a second write to implicit storage as an overlapping
+        // initialization, and only from its source-contract pass.
+        if occupied != none() && !implicit_storage(in a, in storage) {
             return Destinations::OutOccupied(occupied);
         }
+        return Destinations::OutUnsupported;
+    }
+    // The source-contract verifier follows implicit storage across region
+    // handlers. Lowering it to an ordinary local would answer clean.
+    if boundary {
         return Destinations::OutUnsupported;
     }
     let mut scratch = String::new();

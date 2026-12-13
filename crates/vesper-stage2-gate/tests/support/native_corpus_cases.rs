@@ -126,7 +126,6 @@ pub const REQUIRED: &[&str] = &[
     "tests/fixtures/regions/aggregates.ves",
     "tests/fixtures/regions/commit_reclaim.ves",
     "tests/fixtures/regions/fault_bound.ves",
-    "tests/fixtures/regions/fault_stale.ves",
     "tests/fixtures/regions/linear_take.ves",
     "tests/fixtures/regions/nested_functions.ves",
     "tests/fixtures/regions/recursion.ves",

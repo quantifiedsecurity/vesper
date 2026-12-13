@@ -16,7 +16,7 @@ use crate::backing::ChunkBacking;
 use crate::error::{
     AllocError, ConfigError, HandleError, RegionError, RewindError, ValueAllocError,
 };
-use crate::port_binding::{Action, Book, Cfg, Extended, Fault, Placed, View};
+use crate::port_binding::{Action, Book, ByteRange, Cfg, Extended, Fault, Placed, View};
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -240,7 +240,9 @@ impl<B: ChunkBacking> Region<B> {
     }
 
     /// Runs an allocating book call, obtaining the chunk it asks for and
-    /// repeating it once with that chunk.
+    /// repeating it once with that chunk. Keep the retry and error buffers
+    /// out of callers that can usually allocate from the current chunk.
+    #[inline(never)]
     fn placed(
         &mut self,
         call: impl Fn(&mut Book, Fresh) -> Placed,
@@ -305,8 +307,44 @@ impl<B: ChunkBacking> Region<B> {
 
     /// Allocates `len` zero-initialized bytes aligned to `align`.
     pub fn alloc_bytes(&mut self, len: usize, align: usize) -> Result<RegionBytes, AllocError> {
-        let (slot, serial, ptr) = self
-            .placed(|b, (fb, fc)| b.alloc(word(len), word(align), KIND_BYTES, 0, false, fb, fc))?;
+        self.zeroed_bytes(len, align, false)
+    }
+
+    /// Native storage whose owner must discharge it with `release_bytes`.
+    pub fn alloc_linear_bytes(
+        &mut self,
+        len: usize,
+        align: usize,
+    ) -> Result<RegionBytes, AllocError> {
+        self.zeroed_bytes(len, align, true)
+    }
+
+    #[inline]
+    fn tracked(
+        &mut self,
+        len: usize,
+        align: usize,
+        kind: u64,
+        fin: u64,
+        linear: bool,
+    ) -> Result<(u32, u64, *mut u8), AllocError> {
+        if fin == 0 && !linear {
+            let bump = self.book.try_alloc(word(len), word(align), kind);
+            let ptr = ptr_at(bump.addr);
+            if !ptr.is_null() {
+                return Ok((bump.slot as u32, bump.serial, ptr));
+            }
+        }
+        self.placed(|b, (fb, fc)| b.alloc(word(len), word(align), kind, fin, linear, fb, fc))
+    }
+
+    fn zeroed_bytes(
+        &mut self,
+        len: usize,
+        align: usize,
+        linear: bool,
+    ) -> Result<RegionBytes, AllocError> {
+        let (slot, serial, ptr) = self.tracked(len, align, KIND_BYTES, 0, linear)?;
         // SAFETY: the book reserved `len` bytes at `ptr` inside a chunk that
         // no other live allocation overlaps.
         unsafe { ptr.write_bytes(0, len) };
@@ -319,9 +357,7 @@ impl<B: ChunkBacking> Region<B> {
         data: &[u8],
         align: usize,
     ) -> Result<RegionBytes, AllocError> {
-        let (slot, serial, ptr) = self.placed(|b, (fb, fc)| {
-            b.alloc(word(data.len()), word(align), KIND_BYTES, 0, false, fb, fc)
-        })?;
+        let (slot, serial, ptr) = self.tracked(data.len(), align, KIND_BYTES, 0, false)?;
         // SAFETY: fresh, exclusively reserved destination of `data.len()` bytes.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
         Ok(self.bytes_handle(slot, serial))
@@ -335,14 +371,44 @@ impl<B: ChunkBacking> Region<B> {
         }
     }
 
-    fn bytes_view(&self, h: &RegionBytes) -> Result<View, HandleError> {
-        self.view(h.region, h.slot, h.serial, KIND_BYTES)
+    fn payload_range(
+        &self,
+        region: RegionId,
+        slot: u32,
+        serial: u64,
+        kind: u64,
+    ) -> Result<ByteRange, HandleError> {
+        self.check_region(region)?;
+        let range = self.book.try_range(u64::from(slot), serial, kind);
+        if !ptr_at(range.addr).is_null() {
+            return Ok(range);
+        }
+        self.full_range(slot, serial, kind)
+    }
+
+    // Keep the full descriptor and diagnostic buffers out of the
+    // common path, which only needs the byte range.
+    #[cold]
+    fn full_range(&self, slot: u32, serial: u64, kind: u64) -> Result<ByteRange, HandleError> {
+        let view = self
+            .book
+            .view(u64::from(slot), serial, kind)
+            .map_err(handle_error)?;
+        Ok(ByteRange {
+            addr: view.addr,
+            len: view.len,
+        })
+    }
+
+    fn bytes_view(&self, h: &RegionBytes) -> Result<ByteRange, HandleError> {
+        self.payload_range(h.region, h.slot, h.serial, KIND_BYTES)
     }
 
     pub fn len(&self, h: &RegionBytes) -> Result<usize, HandleError> {
         Ok(size(self.bytes_view(h)?.len))
     }
 
+    #[inline]
     pub fn bytes(&self, h: &RegionBytes) -> Result<&[u8], HandleError> {
         let v = self.bytes_view(h)?;
         // SAFETY: a live byte slot, initialized at allocation and bounded by
@@ -472,17 +538,13 @@ impl<B: ChunkBacking> Region<B> {
         } else {
             0
         };
-        let placed = self.placed(|b, (fb, fc)| {
-            b.alloc(
-                word(mem::size_of::<T>()),
-                word(mem::align_of::<T>()),
-                KIND_VALUE,
-                fin,
-                linear,
-                fb,
-                fc,
-            )
-        });
+        let placed = self.tracked(
+            mem::size_of::<T>(),
+            mem::align_of::<T>(),
+            KIND_VALUE,
+            fin,
+            linear,
+        );
         let (slot, serial, ptr) = match placed {
             Ok(p) => p,
             Err(error) => return Err(ValueAllocError { value, error }),
@@ -519,7 +581,7 @@ impl<B: ChunkBacking> Region<B> {
         slot: u32,
         serial: u64,
     ) -> Result<*mut T, HandleError> {
-        let v = self.view(region, slot, serial, KIND_VALUE)?;
+        let v = self.payload_range(region, slot, serial, KIND_VALUE)?;
         Ok(ptr_at(v.addr).cast::<T>())
     }
 

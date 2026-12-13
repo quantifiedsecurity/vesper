@@ -94,12 +94,12 @@ pub enum HugePageStatus {
     /// the kernel actually backs pages with huge pages depends on the
     /// transparent-huge-page settings; see [`VirtualArena::resident_huge_bytes`].
     Advised,
-    /// 2 MiB aligned, but the platform has no advisory call (macOS).
+    /// 2 MiB aligned without a page-size request (macOS and Windows).
+    /// Windows large pages would require privilege and eager commitment.
     AlignedOnly,
     /// `madvise(MADV_HUGEPAGE)` failed (for example THP compiled out).
     Refused { errno: i32 },
-    /// Not attempted on this path (Windows large pages need
-    /// `SeLockMemoryPrivilege` and eager commit; the global-allocator path).
+    /// Not attempted on the global-allocator path.
     Unsupported,
 }
 

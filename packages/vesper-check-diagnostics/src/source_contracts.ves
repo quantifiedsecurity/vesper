@@ -4,13 +4,17 @@
 // Erasure on the cloned AST is committed only after every body is checked.
 use @vesper/ast::{
     Ast, ArgNode, ExprNode, FnNode, Lit, ParamNode, StmtNode, TypeNode, EX_BLOCK, EX_CALL, EX_IF,
-    EX_LITERAL, EX_NAME, EX_BINARY, EX_UNARY, LIT_BOOL, LIT_INT, OUT_STORAGE,
+    EX_LITERAL, EX_FIELD, EX_NAME, EX_BINARY, EX_UNARY, LIT_BOOL, LIT_INT, OUT_STORAGE,
     STRONG_UPDATE_TYPE_NAME, SUBSET_REFINEMENT_TYPE_NAME, TYPE_PART_I_EXPR, expr_at, list_at,
     list_len, lit_at, none, pat_at, type_at, type_name, TYPE_TUPLE, PARAM_INDEX_SELECTOR_NAME,
     PARAM_INDEX_RANGE_NAME
 };
 use @vesper/ast::generators::{EX_ASSIGN, EX_INDEX, EX_RETURN, INFERRED_TYPE, PAT_BIND, STMT_LET};
 use @vesper/check-data::types::{TyPass};
+use @vesper/ast::lower::{fold_integer_suffix_kind};
+use @vesper/check-collect::regions::{region_block};
+use @vesper/check-data::names::{REGION_CHECKPOINT, REGION_REWIND, REGION_COMMIT};
+use self::unknown_types::{EX_HANDLE, effect_at};
 use @vesper/check-data::util::{n32};
 use @vesper-std/arena::{idx_from_raw};
 
@@ -47,6 +51,9 @@ pub copy enum Decision {
     ContractVerified,
     ContractUnsupported,
     MissingOutput(ParamNode),
+    RepeatedOutput(u32, u32),
+    ReadOutput(u32, u32),
+    CapturedOutput(u32, u32, u32, u32),
     InvalidTransition(ParamNode),
     FailedProof(u32, u32, u32)
 }
@@ -55,6 +62,7 @@ copy enum Kind {
     Integer,
     Flag,
     UnitWord,
+    Mark,
     Unknown
 }
 
@@ -68,11 +76,15 @@ copy struct Local {
     name: u32,
     value: Word,
     output: bool,
+    storage: bool,
     fresh: bool
 }
 
 struct Frame {
     locals: ChunkSeq[Local],
+    region: u32,
+    // Prefix of locals outside a handler that captures an output slot.
+    captured: u64,
     limit: u64,
     returned: bool,
     predicate: bool,
@@ -226,6 +238,14 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
     fuel = wrapping_sub(fuel, 1);
     let next = wrapping_add(depth, 1);
     let e = expr_at(in a, id);
+    if let Option::Some(suffix) = fold_integer_suffix_kind(in a, id) {
+        if !supported_width(in a, suffix, frame.limit) {
+            return unknown();
+        }
+        let mut value = evaluate(in a, inout frame, e.b, next, inout fuel);
+        value.literal = false;
+        return value;
+    }
     if e.kind == EX_LITERAL {
         let lit = lit_at(in a, e.a);
         if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 && lit.bits <= frame.limit {
@@ -236,9 +256,13 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
         }
     }
     if e.kind == EX_NAME {
-        if let Option::Some(v) = frame.locals.try_get(slot(in frame, e.a)) {
-            if !v.fresh && !v.output {
+        let index = slot(in frame, e.a);
+        if let Option::Some(v) = frame.locals.try_get(index) {
+            if !v.fresh && !v.output && v.value.kind != Kind::Mark {
                 return v.value;
+            }
+            if !frame.predicate && index >= frame.captured && (v.output || v.fresh) {
+                frame.failure = Option::Some(Decision::ReadOutput(e.start, e.end));
             }
         }
         return unknown();
@@ -264,6 +288,35 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
     }
     if frame.predicate {
         return unknown();
+    }
+    if e.kind == EX_HANDLE && region_block(in a, id) {
+        // A lifted body sees the aliases in scope at its boundary. A
+        // captured destination cannot serve as fresh storage there.
+        if frame.captured != 0 {
+            return unknown();
+        }
+        let mut captured = 0u64;
+        for i in 0..frame.locals.len() {
+            if let Option::Some(local) = frame.locals.try_get(i) {
+                if local.output {
+                    return unknown();
+                }
+                if local.storage && slot(in frame, local.name) == i {
+                    captured = frame.locals.len();
+                }
+            }
+        }
+        let saved = frame.region;
+        frame.region = id;
+        frame.captured = captured;
+        let result = evaluate(in a, inout frame, e.d, next, inout fuel);
+        frame.region = saved;
+        frame.captured = 0;
+        if captured != 0 && result.kind != Kind::Unknown {
+            frame.failure = Option::Some(Decision::CapturedOutput(e.start, e.end, none(), none()));
+            return unknown();
+        }
+        return result;
     }
     if e.kind == EX_CALL {
         return call(in a, inout frame, e, next, inout fuel);
@@ -293,7 +346,7 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
         let branch = if condition.bits != 0 { e.b } else { e.c };
         return evaluate(in a, inout frame, branch, next, inout fuel);
     }
-    if e.kind == EX_RETURN {
+    if e.kind == EX_RETURN && frame.region == none() {
         let value = evaluate(in a, inout frame, e.a, next, inout fuel);
         frame.returned = true;
         return value;
@@ -330,7 +383,13 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
                 }
                 let mut bound = value;
                 bound.literal = false;
-                frame.locals.push(Local { name: pat.a, value: bound, output: false, fresh: fresh });
+                frame.locals.push(Local {
+                    name: pat.a,
+                    value: bound,
+                    output: false,
+                    storage: fresh,
+                    fresh: fresh
+                });
             }
         }
         let result = evaluate(in a, inout frame, e.b, next, inout fuel);
@@ -355,6 +414,8 @@ fn condition(in a: Ast, ty: u32, current: Word, prior: Local, limit: u64, inout 
     }
     let mut state = Frame {
         locals: ChunkSeq::new[Local](),
+        region: none(),
+        captured: 0,
         limit: limit,
         returned: false,
         predicate: true,
@@ -363,7 +424,9 @@ fn condition(in a: Ast, ty: u32, current: Word, prior: Local, limit: u64, inout 
     state.locals.push(prior);
     let mut bound = current;
     bound.literal = false;
-    state.locals.push(Local { name: binder, value: bound, output: false, fresh: false });
+    state
+        .locals
+        .push(Local { name: binder, value: bound, output: false, storage: false, fresh: false });
     evaluate(in a, inout state, pred.a, 0, inout fuel)
 }
 
@@ -374,8 +437,50 @@ fn parameter(in a: Ast, f: FnNode) -> Option[ParamNode] {
     a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, 0)))
 }
 
+// Only marks on an empty region are transparent to scalar verification.
+// Region storage and unknown calls still decline. Core typing and the
+// ownership and rewind passes check the brand and consumption of the mark.
+fn marker_call(in a: Ast, in frame: Frame, e: ExprNode, callee: ExprNode) -> Word {
+    let receiver = expr_at(in a, callee.a);
+    let handler = expr_at(in a, frame.region);
+    if receiver.kind != EX_NAME
+        || receiver.a != effect_at(in a, handler.a).label
+        || slot(in frame, receiver.a) != frame.locals.len()
+        || list_len(in a, e.b) != 0
+    {
+        return unknown();
+    }
+    if named(in a, callee.b, in REGION_CHECKPOINT) && list_len(in a, e.c) == 0 {
+        return Word { kind: Kind::Mark, bits: widen_u64(frame.region), literal: false };
+    }
+    if list_len(in a, e.c) == 1
+        && (named(in a, callee.b, in REGION_REWIND) || named(in a, callee.b, in REGION_COMMIT))
+    {
+        let arg = match a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, 0))) {
+            Option::Some(item) => item,
+            Option::None => return unknown(),
+        };
+        let mark = expr_at(in a, arg.expr);
+        if arg.pass == TyPass::Sink && mark.kind == EX_NAME {
+            if let Option::Some(local) = frame.locals.try_get(slot(in frame, mark.a)) {
+                if !local.fresh
+                    && !local.output
+                    && local.value.kind == Kind::Mark
+                    && local.value.bits == widen_u64(frame.region)
+                {
+                    return unit();
+                }
+            }
+        }
+    }
+    unknown()
+}
+
 fn call(in a: Ast, inout frame: Frame, e: ExprNode, depth: u64, inout fuel: u64) -> Word {
     let callee = expr_at(in a, e.a);
+    if callee.kind == EX_FIELD && frame.region != none() {
+        return marker_call(in a, in frame, e, callee);
+    }
     if callee.kind != EX_NAME {
         return unknown();
     }
@@ -440,7 +545,13 @@ fn call(in a: Ast, inout frame: Frame, e: ExprNode, depth: u64, inout fuel: u64)
             let mut typed = value;
             typed.literal = false;
             if !output && base(in a, pre) != pre {
-                let old = Local { name: p.name, value: typed, output: false, fresh: false };
+                let old = Local {
+                    name: p.name,
+                    value: typed,
+                    output: false,
+                    storage: false,
+                    fresh: false
+                };
                 let valid = condition(in a, pre, typed, old, frame.limit, inout fuel);
                 if valid.kind != Kind::Flag {
                     return unknown();
@@ -458,6 +569,26 @@ fn call(in a: Ast, inout frame: Frame, e: ExprNode, depth: u64, inout fuel: u64)
                     frame.failure = Option::Some(decision);
                     return unknown();
                 },
+            }
+            if output && name.kind == EX_NAME {
+                let index = slot(in frame, name.a);
+                if let Option::Some(local) = frame.locals.try_get(index) {
+                    if local.storage && index < frame.captured {
+                        let handler = expr_at(in a, frame.region);
+                        frame
+                            .failure = Option::Some(Decision::CapturedOutput(
+                                handler.start,
+                                handler.end,
+                                e.start,
+                                e.end
+                            ));
+                        return unknown();
+                    }
+                    if (local.storage || local.output) && !local.fresh {
+                        frame.failure = Option::Some(Decision::RepeatedOutput(e.start, e.end));
+                        return unknown();
+                    }
+                }
             }
             if (output || p.pass == TyPass::Inout)
                 && (name.kind != EX_NAME || !write(inout frame, name.a, changed, output))
@@ -483,13 +614,15 @@ fn run_body(
     }
     let mut state = Frame {
         locals: ChunkSeq::new[Local](),
+        region: none(),
+        captured: 0,
         limit: WORD_MAX,
         returned: false,
         predicate: false,
         failure: Option::None
     };
     let result_ty = type_name(in a, base(in a, f.result));
-    let mut old = Local { name: none(), value: input, output: false, fresh: false };
+    let mut old = Local { name: none(), value: input, output: false, storage: false, fresh: false };
     if named(in a, result_ty, in BYTE) {
         state.limit = BYTE_MAX;
     } else if base(in a, f.result) != f.result && !named(in a, result_ty, in WORD) {
@@ -754,7 +887,13 @@ pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
             if let Option::Some(p) = parameter(in a, f) {
                 let pre = before(in a, p.ty);
                 if p.pass != TyPass::Out && base(in a, pre) != pre {
-                    let old = Local { name: p.name, value: value, output: false, fresh: false };
+                    let old = Local {
+                        name: p.name,
+                        value: value,
+                        output: false,
+                        storage: false,
+                        fresh: false
+                    };
                     let valid = condition(in a, pre, value, old, last, inout fuel);
                     if valid.kind != Kind::Flag {
                         return Decision::ContractUnsupported;

@@ -1,0 +1,131 @@
+use self::{Fault, Span, Book};
+use self::placement::{sync_linear};
+use self::records::{
+    MAX_U64, NO_ADDRESS, Kind, State, dec, inc, SlotWord, Flag, sget, sset, flag, kind_of, state_of
+};
+use self::backing::{slot_at, set_slot, addr_of};
+use self::reclaim::{reclaim_tail, resolve};
+
+// Claim a single element without marshalling a tagged growth request.
+// The backing supplies non-null pointers. A null result means unchanged,
+// so the caller can use book_grow to allocate or report an exact error.
+pub fn book_try_push(inout b: Book, slot: u64, serial: u64) -> u64 {
+    if slot >= b.nslots || sget(in b, slot, SlotWord::Serial) != serial {
+        return NO_ADDRESS;
+    }
+    let flags = sget(in b, slot, SlotWord::Flags);
+    if kind_of(flags) != Kind::Elements || state_of(flags) != State::Live {
+        return NO_ADDRESS;
+    }
+    let len = sget(in b, slot, SlotWord::Elen);
+    if len >= sget(in b, slot, SlotWord::Ecap) {
+        return NO_ADDRESS;
+    }
+    let base = sget(in b, slot, SlotWord::Addr);
+    let stride = sget(in b, slot, SlotWord::Esize);
+    let dst = wrapping_add(base, wrapping_mul(len, stride));
+    if dst == NO_ADDRESS {
+        return NO_ADDRESS;
+    }
+    sset(inout b, slot, SlotWord::Elen, inc(len));
+    if len == 0 && flag(flags, Flag::Elin) {
+        sync_linear(inout b, slot);
+    }
+    dst
+}
+
+// Moves the last element out: its address, or `MAX_U64` when empty.
+pub fn book_pop(inout b: Book, slot: u64, serial: u64) -> Result[u64, Fault] {
+    match resolve(in b, slot, serial, Kind::Elements) {
+        Result::Ok(i) => {
+            let mut s = slot_at(in b, i);
+            if s.elen == 0 {
+                return Result::Ok(MAX_U64);
+            }
+            s.elen = dec(s.elen);
+            set_slot(inout b, i, s);
+            sync_linear(inout b, i);
+            Result::Ok(wrapping_add(addr_of(in b, s), wrapping_mul(s.elen, s.esize)))
+        },
+        Result::Err(f) => Result::Err(f),
+    }
+}
+
+// Shortens the buffer to `new_len`; the Rust side drops `from..to`.
+pub fn book_truncate(inout b: Book, slot: u64, serial: u64, new_len: u64) -> Result[Span, Fault] {
+    match resolve(in b, slot, serial, Kind::Elements) {
+        Result::Ok(i) => {
+            let mut s = slot_at(in b, i);
+            let base = addr_of(in b, s);
+            if new_len >= s.elen {
+                return Result::Ok(Span { base: base, from: s.elen, to: s.elen, pending: 0 });
+            }
+            if s.elin {
+                return Result::Err(Fault::Linear(wrapping_sub(s.elen, new_len)));
+            }
+            let len = s.elen;
+            s.elen = new_len;
+            set_slot(inout b, i, s);
+            Result::Ok(Span { base: base, from: new_len, to: len, pending: 0 })
+        },
+        Result::Err(f) => Result::Err(f),
+    }
+}
+
+// Empties the buffer, keeping its capacity; the Rust side moves `0..to` out.
+pub fn book_drain(inout b: Book, slot: u64, serial: u64) -> Result[Span, Fault] {
+    match resolve(in b, slot, serial, Kind::Elements) {
+        Result::Ok(i) => {
+            let mut s = slot_at(in b, i);
+            let len = s.elen;
+            s.elen = 0;
+            set_slot(inout b, i, s);
+            sync_linear(inout b, i);
+            Result::Ok(Span { base: addr_of(in b, s), from: 0, to: len, pending: 0 })
+        },
+        Result::Err(f) => Result::Err(f),
+    }
+}
+
+// Releases an element buffer (kind 2, or 3 for a frozen slice). A nonempty
+// linear vector fails with `Fault::Linear(len)` and is unchanged. The Rust
+// side drops `0..to`.
+pub fn book_release_elems(inout b: Book, slot: u64, serial: u64, kind: u64) -> Result[Span, Fault] {
+    match resolve(in b, slot, serial, kind) {
+        Result::Ok(i) => {
+            let s = slot_at(in b, i);
+            if s.lin {
+                return Result::Err(Fault::Linear(s.elen));
+            }
+            let len = s.elen;
+            let base = addr_of(in b, s);
+            let mut t = s;
+            t.elen = 0;
+            set_slot(inout b, i, t);
+            sync_linear(inout b, i);
+            let mut u = slot_at(in b, i);
+            u.st = State::Released;
+            set_slot(inout b, i, u);
+            reclaim_tail(inout b);
+            Result::Ok(Span { base: base, from: 0, to: len, pending: b.pending.len() })
+        },
+        Result::Err(f) => Result::Err(f),
+    }
+}
+
+// Freezes a vector into a read-only slice naming the same buffer.
+pub fn book_freeze(inout b: Book, slot: u64, serial: u64) -> Result[u64, Fault] {
+    match resolve(in b, slot, serial, Kind::Elements) {
+        Result::Ok(i) => {
+            let mut s = slot_at(in b, i);
+            if s.lin {
+                return Result::Err(Fault::Linear(s.elen));
+            }
+            s.elin = false;
+            s.kind = Kind::Frozen;
+            set_slot(inout b, i, s);
+            Result::Ok(0)
+        },
+        Result::Err(f) => Result::Err(f),
+    }
+}

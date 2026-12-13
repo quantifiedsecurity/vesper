@@ -704,18 +704,19 @@ impl Renamer<'_> {
                 }
             }
             ExprKind::Name(name) => {
-                // A call that passes its regions by name passes the renamed
-                // ones explicitly: positions up to the last renamed one.
+                // Explicit arguments bind a prefix. Complete any implicit
+                // suffix through the last renamed position before applying
+                // the substitution once (including permutations).
                 if let Some((_, labels)) = self.regional.get(name.as_str())
-                    && !types.iter().any(|t| region_argument(t).is_some())
                     && let Some(last) = labels.iter().rposition(|l| renaming.contains_key(l))
                 {
+                    let supplied = types.iter().filter_map(region_argument).count();
                     types.extend(
                         labels[..=last]
                             .iter()
-                            .map(|l| region_type_argument(renaming.get(l).unwrap_or(l))),
+                            .skip(supplied)
+                            .map(|l| region_type_argument(l)),
                     );
-                    return;
                 }
             }
             _ => self.expr(callee, renaming),

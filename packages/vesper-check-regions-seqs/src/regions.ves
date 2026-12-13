@@ -5,22 +5,13 @@
 // The expression half (`check_world`'s rewind flow and the checker methods
 // of src/regions/check.rs) walks the AST: a later PR of #1181.
 
-use @vesper/check-data::util::{add, inc32, push_decimal, u32_at, u8_at, w};
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{EffNode, Types, Vars, display, TyKind};
-use @vesper/check-data::world::{Known};
+use @vesper/check-data::util::{add, push_decimal, u8_at, w};
+use @vesper/check-data::names::{Names, HELP_NODE_ID, HELP_REGION_STORAGE, HELP_WATERMARK};
+use @vesper/check-data::types::{Types, display, TyKind};
+pub use @vesper/check-data::world::{normalize_regions as normalize, region_row};
+use @vesper/check-data::world::{region_source_name};
+use @vesper/check-data::world::{Known, REGION_STORAGE_ARITY};
 use @vesper/check-data::diag::{Diags};
-
-const NONE32: u32 = 4294967295;
-
-// `region_row(label)`: `eff [label: Region]`.
-pub fn region_row(inout types: Types, known: Known, label: u32) -> u32 {
-    let mut effects: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
-    let args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    effects.push(EffNode { label: inc32(label), name: known.region, a: 0, n: 0 });
-    let row = types.mk_row(in effects, in args, 0);
-    types.row_type(row)
-}
 
 pub fn box_type(inout types: Types, known: Known, label: u32, payload: u32) -> u32 {
     let row = region_row(inout types, known, label);
@@ -37,28 +28,15 @@ pub fn watermark_type(inout types: Types, known: Known, label: u32) -> u32 {
     types.named(known.watermark, in args)
 }
 
-// `row_label`: label symbol + 1, or 0.
-pub fn row_label(in types: Types, known: Known, ty: u32) -> u32 {
-    let node = types.node(ty);
-    if node.kind != TyKind::Row {
-        return 0;
-    }
-    let row = types.row(node.r2);
-    if row.tail != 0 || row.n != 1 {
-        return 0;
-    }
-    let effect = types.effect_at(w(row.a));
-    if effect.label != 0 && effect.name == known.region && effect.n == 0 {
-        effect.label
-    } else {
-        0
-    }
-}
+pub use @vesper/check-data::world::{region_label as row_label};
 
 // `box_parts`: the label + 1 (0 = none); the payload is argument 1.
 pub fn box_label(in types: Types, known: Known, ty: u32) -> u32 {
     let node = types.node(ty);
-    if node.kind != TyKind::Named || node.name != known.region_box || node.n != 2 {
+    if node.kind != TyKind::Named
+        || !known.region_storage(node.name)
+        || node.n != REGION_STORAGE_ARITY
+    {
         return 0;
     }
     row_label(in types, known, types.arg(ty, 0))
@@ -82,90 +60,13 @@ pub fn seq_region_label(in types: Types, known: Known, ty: u32) -> u32 {
 }
 
 pub fn is_handle_name(known: Known, sym: u32) -> bool {
-    sym == known.region_box || sym == known.watermark
+    known.region_handle(sym)
 }
 
 // `is_handle_type`.
 pub fn is_handle_type(in types: Types, known: Known, ty: u32) -> bool {
     let node = types.node(ty);
     node.kind == TyKind::Named && is_handle_name(known, node.name)
-}
-
-// `source_name`: symbol + 1, or 0.
-fn source_name(in types: Types, ty: u32) -> u32 {
-    let node = types.node(ty);
-    if node.kind == TyKind::Named && node.n == 0 {
-        return inc32(node.name);
-    }
-    if node.kind == TyKind::Row {
-        let row = types.row(node.r2);
-        if row.n == 0 && row.tail != 0 {
-            return row.tail;
-        }
-    }
-    0
-}
-
-// `normalize(t, labels)`: `labels` maps source label symbols to capability
-// identity symbols.
-pub fn normalize(inout types: Types, known: Known, ty: u32, in labels: Vars) -> u32 {
-    let node = types.node(ty);
-    if node.kind == TyKind::Named {
-        if node.n == 0 {
-            return ty;
-        }
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(node.n));
-        for i in 0..w(node.n) {
-            let arg = u32_at(in types.items, add(w(node.a), i));
-            let normalized = normalize(inout types, known, arg, in labels);
-            args.push(normalized);
-        }
-        let slot: u64 = if is_handle_name(known, node.name) {
-            0
-        } else if node.name == known.tiled_seq && node.n == 2 {
-            1
-        } else {
-            9
-        };
-        if slot != 9 {
-            let source = source_name(in types, u32_at(in args, slot));
-            if source != 0 {
-                let cap = labels.get(wrapping_sub(source, 1));
-                if cap != NONE32 {
-                    let row = region_row(inout types, known, cap);
-                    let ok = args.try_set(slot, row);
-                }
-            }
-        }
-        return types.named(node.name, in args);
-    }
-    if node.kind == TyKind::Tuple {
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(node.n));
-        for i in 0..w(node.n) {
-            let arg = u32_at(in types.items, add(w(node.a), i));
-            let normalized = normalize(inout types, known, arg, in labels);
-            args.push(normalized);
-        }
-        return types.tuple(in args);
-    }
-    if node.kind == TyKind::Fn {
-        let mut args: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](w(node.n));
-        let mut passes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](w(node.n));
-        for i in 0..w(node.n) {
-            let item_index = add(w(node.a), i);
-            passes.push(u8_at(in types.passes, item_index));
-            let normalized = normalize(
-                inout types,
-                known,
-                u32_at(in types.items, item_index),
-                in labels
-            );
-            args.push(normalized);
-        }
-        let result = normalize(inout types, known, node.r, in labels);
-        return types.mk_with(TyKind::Fn, node.mode, 0, in args, in passes, result, node.r2, 0);
-    }
-    ty
 }
 
 // `source_label`: "region@N" for `$capN`, "region of f" for `$fncap:f:i`,
@@ -224,7 +125,7 @@ pub fn region_display(
     }
     let node = types.node(ty);
     if node.kind == TyKind::Row {
-        let source = source_name(in types, ty);
+        let source = region_source_name(in types, ty);
         if source != 0 {
             names.write(wrapping_sub(source, 1), inout r#out);
             return;
@@ -293,7 +194,11 @@ pub fn validate_type(
     if !is_handle_name(known, node.name) {
         return false;
     }
-    let arity: u32 = if node.name == known.region_box { 2 } else { 1 };
+    let arity: u32 = if known.region_storage(node.name) {
+        2
+    } else {
+        1
+    };
     if node.n != arity {
         let code_start = diags.open("E0797");
         let msg_start = diags.text.len();
@@ -302,23 +207,14 @@ pub fn validate_type(
         push_decimal(inout diags.text, w(arity));
         diags.text.extend(in " type arguments, found ".as_bytes());
         push_decimal(inout diags.text, w(node.n));
-        if node.name == known.region_box {
-            diags.close(
-                code_start,
-                msg_start,
-                "write RegionBox[r, T] for a T allocated in region r",
-                start,
-                stop
-            );
+        let help = if known.region_storage(node.name) {
+            HELP_REGION_STORAGE
+        } else if node.name == known.node_id {
+            HELP_NODE_ID
         } else {
-            diags.close(
-                code_start,
-                msg_start,
-                "write Watermark[r] for a checkpoint of region r",
-                start,
-                stop
-            );
-        }
+            HELP_WATERMARK
+        };
+        diags.close(code_start, msg_start, in help, start, stop);
     } else if row_label(in types, known, types.arg(ty, 0)) == 0 {
         let code_start = diags.open("E0797");
         let msg_start = diags.text.len();
@@ -358,6 +254,15 @@ fn differ(a: u32, b: u32) -> bool {
     a != 0 && b != 0 && a != b
 }
 
+fn key_label(in types: Types, known: Known, ty: u32) -> u32 {
+    let node = types.node(ty);
+    if node.kind == TyKind::Named && node.name == known.node_id && node.n == 1 {
+        row_label(in types, known, types.arg(ty, 0))
+    } else {
+        0
+    }
+}
+
 // `mismatch`: false when neither side involves regions.
 pub fn mismatch(
     in types: Types,
@@ -373,6 +278,7 @@ pub fn mismatch(
         return false;
     }
     let cross = differ(box_label(in types, known, expected), box_label(in types, known, actual))
+        || differ(key_label(in types, known, expected), key_label(in types, known, actual))
         || differ(
             watermark_label(in types, known, expected),
             watermark_label(in types, known, actual)
