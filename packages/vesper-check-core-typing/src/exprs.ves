@@ -2306,6 +2306,33 @@ pub fn covering_signature(in ck: Ck, at: u64) -> u32 {
     sig
 }
 
+// Every checked function whose span holds `at`, once each. An inline
+// generator's lifted constructor and frame methods share the span of the
+// function they are lifted from, so `covering_signature` finds none there.
+pub fn covering_signatures(in ck: Ck, at: u64) -> ChunkSeq[u32] {
+    let mut sigs = ChunkSeq::new[u32]();
+    let mut link = first_span(in ck.checked_index, at);
+    while link != NONE64 {
+        let base = u64_at(in ck.checked_index.offsets, link);
+        link = u64_at(in ck.checked_index.links, link);
+        if u64_at(in ck.checked_spans, base) <= at
+            && at < u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_END))
+        {
+            let signature = n32(u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_SIGNATURE)));
+            let mut known = false;
+            for i in 0..sigs.len() {
+                if u32_at(in sigs, i) == signature {
+                    known = true;
+                }
+            }
+            if !known {
+                sigs.push(signature);
+            }
+        }
+    }
+    sigs
+}
+
 pub fn checked_bounds_at(in ck: Ck, at: u64) -> Bounds {
     let sig = covering_signature(in ck, at);
     if sig == NONE32 {
@@ -2316,8 +2343,29 @@ pub fn checked_bounds_at(in ck: Ck, at: u64) -> Bounds {
 }
 
 pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
-    let bounds = checked_bounds_at(in ck, at);
-    mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in bounds)
+    let sig = covering_signature(in ck, at);
+    if sig != NONE32 {
+        let bounds = bounds_of(in ck, ck.fsig(sig));
+        return mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in bounds);
+    }
+    let none_in_scope = bounds_new();
+    let mode = mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in none_in_scope);
+    // Where several functions hold `at` (an inline generator's lifted
+    // constructor and frame methods copy the generics of the function they
+    // are lifted from), `ty` has their mode when each gives it the same one.
+    let sigs = covering_signatures(in ck, at);
+    if sigs.len() == 0 {
+        return mode;
+    }
+    let first = bounds_of(in ck, ck.fsig(u32_at(in sigs, 0)));
+    let agreed = mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in first);
+    for i in 1..sigs.len() {
+        let scope = bounds_of(in ck, ck.fsig(u32_at(in sigs, i)));
+        if mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in scope) != agreed {
+            return mode;
+        }
+    }
+    agreed
 }
 
 // ----- expressions -----------------------------------------------------------
