@@ -2,13 +2,13 @@
 
 use @vesper/place-ir::codes::{Pat};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
-use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::types::{TyKind, TyPass};
 use self::enc::{Code, ValTy, OP_I32_WRAP_I64, OP_I64_ADD, code_for, vt, vt_ref};
 use self::err::{WErr, werr};
 use self::ir::{pattern_end};
-use self::lower::{HFns, L, body_each, i64s};
+use self::lower::{HFns, L, body_each, i64s, ABI_SLOT_BYTES};
 use self::module::{Builder};
-use self::plan::{HClause, Plan};
+use self::plan::{HClause, Plan, contains32};
 
 // Encoding and frame layout constants from lower.ves.
 const VT_I64: u8 = 126;
@@ -182,6 +182,37 @@ impl L {
         }
     }
 
+    // A destructuring borrow passes addresses of fields. Copy the product
+    // into private storage before taking those addresses, so another
+    // binding holding the old product cannot observe a write through them.
+    fn product_slots(
+        in self,
+        inout code: Code,
+        inout locals: ChunkSeq[ValTy],
+        nparams: u32,
+        cell: u32,
+        words: u64
+    ) -> u32 {
+        let copy = wrapping_add(nparams, wrapping_u32(locals.len()));
+        locals.push(vt(VT_I64));
+        let bytes = wrapping_mul(ABI_SLOT_BYTES, words);
+        code.u64_const(bytes);
+        code.call(self.alloc);
+        code.tee(copy);
+        code.addr();
+        code.get(cell);
+        code.addr();
+        code.load(0);
+        code.addr();
+        code.addr_const(bytes);
+        code.memory_copy();
+        code.get(cell);
+        code.addr();
+        code.get(copy);
+        code.store(0);
+        copy
+    }
+
     // `flatten`: push the flattened parameters pattern `hops[at]` binds in
     // `value` (a local of type `ty`), allocating temporaries.
     fn flatten(
@@ -192,6 +223,7 @@ impl L {
         at: u64,
         value: u32,
         ty: u32,
+        borrowed: bool,
         inout count: u64
     ) eff [Fail[WErr]] {
         let kind = self.hop(at);
@@ -205,6 +237,11 @@ impl L {
             }
             let n = self.hop(add(at, 3));
             let n_elems = self.ctx.arity(tuple_ty);
+            let base = if borrowed {
+                self.product_slots(inout code, inout locals, nparams, value, n_elems)
+            } else {
+                value
+            };
             let mut pat_at = add(at, 4);
             for i in 0..n {
                 if i >= n_elems {
@@ -212,9 +249,15 @@ impl L {
                 }
                 let member = wrapping_add(nparams, wrapping_u32(locals.len()));
                 locals.push(vt(VT_I64));
-                code.get(value);
-                code.addr();
-                code.load(wrapping_mul(8, i));
+                code.get(base);
+                let offset = wrapping_mul(ABI_SLOT_BYTES, i);
+                if borrowed {
+                    code.u64_const(offset);
+                    code.op(OP_I64_ADD);
+                } else {
+                    code.addr();
+                    code.load(offset);
+                }
                 code.set(member);
                 let elem_ty = self.ctx.tuple_elem(tuple_ty, i);
                 self.flatten(
@@ -224,6 +267,7 @@ impl L {
                     pat_at,
                     member,
                     elem_ty,
+                    borrowed,
                     inout count
                 );
                 pat_at = pattern_end(in self.ctx.facts.hops, pat_at, 0);
@@ -231,6 +275,13 @@ impl L {
         } else if kind == Pat::Constructor {
             let name = n32(self.hop(add(at, 3)));
             let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
+            let base = if borrowed {
+                let fields = self.ctx.field_count(shape, index);
+                let words = if is_enum { inc(fields) } else { fields };
+                self.product_slots(inout code, inout locals, nparams, value, words)
+            } else {
+                value
+            };
             let n = self.hop(add(at, 5));
             let mut pat_at = add(at, 6);
             for k in 0..n {
@@ -239,10 +290,16 @@ impl L {
                 if field_idx != NONE64 {
                     let member = wrapping_add(nparams, wrapping_u32(locals.len()));
                     locals.push(vt(VT_I64));
-                    code.get(value);
-                    code.addr();
+                    code.get(base);
                     let slot = if is_enum { inc(field_idx) } else { field_idx };
-                    code.load(wrapping_mul(8, slot));
+                    let offset = wrapping_mul(ABI_SLOT_BYTES, slot);
+                    if borrowed {
+                        code.u64_const(offset);
+                        code.op(OP_I64_ADD);
+                    } else {
+                        code.addr();
+                        code.load(offset);
+                    }
                     code.set(member);
                     let (field_name, elem_ty) = self.ctx.variant_field(shape, index, field_idx);
                     self.flatten(
@@ -252,6 +309,7 @@ impl L {
                         inc(pat_at),
                         member,
                         elem_ty,
+                        borrowed,
                         inout count
                     );
                 }
@@ -319,13 +377,17 @@ impl L {
         let handler_row = self.plan.handler(i);
         self.capture_values(inout code, i, clause.cap_start, clause.cap_count, frame);
         let mut count = clause.cap_count;
-        let n = self.ctx.facts.sig(clause.sig).pn;
+        let sig = self.ctx.facts.sig(clause.sig);
+        let n = sig.pn;
+        let shared = contains32(in self.plan.slot_effects, handler_row.effect_name);
         let mut pat_at = clause.pat_start;
         for j in 0..clause.pat_count {
             if j >= n {
                 break;
             }
             let arg_ty = self.plan.word(add(clause.param_ty_start, j));
+            let pass = self.ctx.facts.param(add(sig.p0, j)).pass;
+            let borrowed = pass == TyPass::Inout || (shared && pass == TyPass::In);
             self.flatten(
                 inout code,
                 inout locals,
@@ -333,6 +395,7 @@ impl L {
                 pat_at,
                 wrapping_add(args0, wrapping_u32(j)),
                 arg_ty,
+                borrowed,
                 inout count
             );
             pat_at = pattern_end(in self.ctx.facts.hops, pat_at, 0);
@@ -351,6 +414,7 @@ impl L {
                 pat_at,
                 state_tmp,
                 handler_row.state,
+                false,
                 inout count
             );
         }
@@ -400,7 +464,16 @@ impl L {
             value = pair;
             ty = self.ctx.types.tuple(in parts);
         }
-        self.flatten(inout code, inout locals, 2, handler_row.ret_pat, value, ty, inout count);
+        self.flatten(
+            inout code,
+            inout locals,
+            2,
+            handler_row.ret_pat,
+            value,
+            ty,
+            false,
+            inout count
+        );
         self.expect_params(handler_row.ret, count);
         code.call(self.func_of(handler_row.ret));
         code.op(OP_END);

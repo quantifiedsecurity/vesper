@@ -52,7 +52,7 @@ copy struct CopyBinding {
     after: u64
 }
 
-fn name_at_least(in name: Str, in previous: Str) -> bool {
+pub fn name_at_least(in name: Str, in previous: Str) -> bool {
     name >= previous
 }
 
@@ -482,6 +482,21 @@ pub fn plan_generator_branches(
         Option::Some(append_branch_step(inout steps, node.b, GeneratorAction::YieldGenerator(next)))
     } else if node.kind == EX_UNARY && (node.a == context.delegate || node.a == context.borrowed) {
         if node.a == context.borrowed {
+            let mut source = ex(in l, node.b);
+            while source.kind == EX_FIELD {
+                source = ex(in l, source.a);
+            }
+            if source.kind == EX_NAME {
+                if let Option::Some((binding, _)) = branch_visible_declaration(
+                    in l,
+                    source,
+                    context
+                ) {
+                    if !binding.mutable {
+                        return Option::None;
+                    }
+                }
+            }
             let action = GeneratorAction::BranchDelegateGenerator(steps.len(), next);
             return Option::Some(append_branch_step(inout steps, node.b, action));
         }
@@ -1057,10 +1072,10 @@ fn plan_branch_stream_loop(
     if source_type == none() {
         return Option::None;
     }
-    let direct = generator_method_result(in l, source_type, in "next");
+    let direct = generator_method_result(inout l, source_type, in "next");
     let convert = direct == none();
     let cursor_type = if convert {
-        generator_method_result(in l, source_type, in "into_stream")
+        generator_method_result(inout l, source_type, in "into_stream")
     } else {
         source_type
     };
@@ -1068,7 +1083,7 @@ fn plan_branch_stream_loop(
         return Option::None;
     }
     let item = if convert {
-        generator_method_result(in l, cursor_type, in "next")
+        generator_method_result(inout l, cursor_type, in "next")
     } else {
         direct
     };
@@ -1759,8 +1774,11 @@ fn plan_branch_binary(
     let mut comparison_type = none();
     if op.comparison {
         comparison_type = branch_fixed_operand_type(inout l, left, op, context);
+        let rhs = branch_fixed_operand_type(inout l, right, op, context);
         if comparison_type == none() {
-            comparison_type = branch_fixed_operand_type(inout l, right, op, context);
+            comparison_type = rhs;
+        } else if rhs != none() && !same_generator_type(in l.ast, comparison_type, rhs) {
+            return Option::None;
         }
     }
     if ex(in l, left).kind != EX_LITERAL {
@@ -2309,7 +2327,13 @@ fn branch_visible_declaration(
         }
         for i in 0..list_len(in l.ast, block.a) {
             let statement = generator_statement(in l, list_at(in l.ast, block.a, i));
-            if statement.kind == STMT_LET && ex(in l, statement.value).end <= value.start {
+            let initializer = ex(in l, statement.value);
+            // A synthetic initial move for a mutable inline capture runs
+            // before the body. Its unique generated endpoint is outside it.
+            let initial = initializer.kind == EX_NAME
+                && initializer.start == context.start
+                && initializer.end > context.end;
+            if statement.kind == STMT_LET && (initial || initializer.end <= value.start) {
                 let mut bindings = ChunkSeq::new[u32]();
                 collect_pattern_bindings(in l.ast, statement.pat, inout bindings);
                 for j in 0..bindings.len() {
@@ -2448,7 +2472,7 @@ fn branch_unary_operand_type(inout l: L, value: ExprNode, context: BranchContext
     none()
 }
 
-fn branch_name_has_prefix(in l: L, name: u32, in prefix: Str) -> bool {
+pub fn branch_name_has_prefix(in l: L, name: u32, in prefix: Str) -> bool {
     if let Option::Some(candidate) = l.ast
         .names
         .lookup_span(symbol_from_id(name), 0, prefix.len())
@@ -2590,14 +2614,20 @@ pub fn plan_branch_locals(
                     let order = branch_binding_order(in l, binding.a);
                     let synthetic = order != BranchBindingOrder::Source;
                     let binding_type = branch_pattern_type(in l, stmt.pat, ty, binding.a);
+                    let initializer = ex(in l, generator_statement(in l, declaration).value);
+                    let initial = initializer.kind == EX_NAME
+                        && initializer.start == context.start
+                        && initializer.end > context.end;
                     locals.push(BranchLocal {
                         pat: binding_id,
                         step: i,
                         statement_id: declaration,
                         scope_start: if synthetic {
                             binding.end
+                        } else if initial {
+                            context.start
                         } else {
-                            ex(in l, generator_statement(in l, declaration).value).end
+                            initializer.end
                         },
                         scope_end: if synthetic { root.end } else { 0 },
                         ty: binding_type,
@@ -2758,6 +2788,10 @@ pub fn plan_branch_locals(
                 let other_pattern = pat_at(in l.ast, other.pat);
                 let precedes_at_same_end = if local.order != other.order {
                     other.order < local.order
+                } else if other_pattern.start == pattern.start {
+                    // Several captures are initialized at the same source
+                    // position. Their bindings still need distinct slots.
+                    other.pat < local.pat
                 } else if local.order == BranchBindingOrder::Operand {
                     other_pattern.start > pattern.start
                 } else {
@@ -2890,7 +2924,7 @@ fn branch_yield_types(
                 },
                 GeneratorAction::BranchDelegateGenerator(_, _) => {
                     let cursor = branch_match_type(inout l, params, step.item, in locals);
-                    let result = generator_method_result(in l, cursor, in "next");
+                    let result = generator_method_result(inout l, cursor, in "next");
                     let option = type_at(in l.ast, result);
                     if option.kind == TYPE_NAMED
                         && l.ast.names.symbol_eq(symbol_from_id(option.a), in "Option")
@@ -3238,7 +3272,7 @@ fn branch_match_type(
             let ty = branch_match_type(inout l, params, place, in locals);
             let mut method = String::new();
             if l.ast.names.resolve_into(symbol_from_id(callee.b), inout method) {
-                return generator_method_result(in l, ty, in method.as_str());
+                return generator_method_result(inout l, ty, in method.as_str());
             }
         }
     }
@@ -3528,7 +3562,13 @@ fn branch_control(
     in controls: ChunkSeq[u32]
 ) -> bool {
     let node = ex(in l, id);
-    if id == none() || node.kind == EX_LITERAL || (node.kind == EX_TUPLE && node.a == 0) {
+    // A synthetic move into a mutable capture has a generated end span.
+    // Names never contain child control expressions, regardless of span.
+    if id == none()
+        || node.kind == EX_LITERAL
+        || node.kind == EX_NAME
+        || (node.kind == EX_TUPLE && node.a == 0)
+    {
         return false;
     }
     for i in 0..controls.len() {

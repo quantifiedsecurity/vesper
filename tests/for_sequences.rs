@@ -704,6 +704,22 @@ fn main() -> u64 {
 }
 
 #[test]
+fn inline_generators_retain_enclosing_generics() {
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inline_generators");
+    for stem in [
+        "genericcopy",
+        "genericaffine",
+        "genericempty",
+        "genericnested",
+        "genericmut",
+    ] {
+        let source = fs::read_to_string(fixtures.join(format!("{stem}.ves"))).unwrap();
+        assert_eq!(differential(stem, &source), 42);
+    }
+}
+
+#[test]
 fn inline_generators_lift_nested_affine_and_mutable_captures() {
     let source = r#"
 fn main() -> u64 {
@@ -1085,11 +1101,12 @@ pub fn main() -> u64 {
 #[test]
 fn generator_resumes_iteration_over_frame_owned_named_sequences() {
     let source = r#"
+fn count(in source: ChunkSeq[u64]) -> u64 { source.len() }
 gen fn readings(sink source: ChunkSeq[u64]) -> u64 {
     for item in source {
         if item == 2 { continue; }
         if item == 4 { break; }
-        yield wrapping_add(item, source.len());
+        yield wrapping_add(item, count(in source));
     }
     yield source.len();
     for source in source { yield source; }

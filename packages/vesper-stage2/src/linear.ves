@@ -21,7 +21,9 @@
 // bindings involved are no longer checked.
 
 use @vesper/check-data::input::{Ctx};
-use @vesper/ast::generators::{GENERATOR_SHELL, GENERATOR_YIELD, GENERATOR_DELEGATE};
+use @vesper/ast::generators::{
+    GENERATOR_SHELL, GENERATOR_YIELD, GENERATOR_DELEGATE, INLINE_GENERATOR_PREFIX
+};
 use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
 use @vesper/check-data::types::{
     FAIL_NAME, RESULT_OK_CTOR, RESULT_ERROR_CTOR, TyKind, TyMode, TyPass, Types, substitute
@@ -574,11 +576,16 @@ fn bind(inout c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1
         && ty != NONE32
         && c.types.kind(ty) == TyKind::Named
         && c.types.name(ty) == c.world.k.box_;
+    // A linear local with no later read has no suspension slot. Its
+    // declaration still creates an ownership obligation in this poll.
+    let generator_local = owned
+        && ty != NONE32
+        && c.names.has_prefix(name, in GENERATOR_LOCAL_SLOT_PREFIX.as_bytes());
     let mode = if owned && strict_linear {
         TyMode::Linear
     } else if boxed {
         TyMode::Affine
-    } else if owned && (region || named_record) {
+    } else if owned && (region || named_record || generator_local) {
         mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds)
     } else if owned && has_name(in lc.affine_spills, ty) {
         TyMode::Affine
@@ -2947,6 +2954,32 @@ pub fn inherent_function_name(in c: Ctx, in a: Ast, callee: Ex) -> u32 {
     }
 }
 
+fn inline_constructor(in c: Ctx, callee: Ex) -> bool {
+    callee.kind == X_NAME
+        && c.names.has_prefix(n32(callee.a), in INLINE_GENERATOR_PREFIX.as_bytes())
+}
+
+// Enter affine captures into the same move check as owned stream sources.
+// A copy argument is a snapshot and keeps its original binding live.
+fn track_capture(inout c: Ctx, inout lc: Lc, source: Ex, ty: u32) {
+    if source.kind != X_NAME
+        || ty == NONE32
+        || mode_of(inout c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Copy
+    {
+        return;
+    }
+    let i = find(in lc, n32(source.a));
+    if i != NONE64 {
+        let mut b = binding(in lc, i);
+        if !b.owned {
+            report_stream_move(inout lc, source);
+            return;
+        }
+        b.tracked = true;
+        let _ = lc.env.try_set(i, b);
+    }
+}
+
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
     let callee = a.ex(e.a);
     if lc.resume != NONE64 && callee.kind == X_NAME {
@@ -3030,6 +3063,10 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         };
         let value = a.x(inc(at));
         if i < param_count {
+            if inline_constructor(in c, callee) {
+                let param = a.param(add(param_start, i));
+                track_capture(inout c, inout lc, a.ex(value), param.ty);
+            }
             walk_parameter(inout c, inout lc, in a, value, add(param_start, i));
         } else if !value_call
             || j >= c.types.arity(value_type)
@@ -3060,6 +3097,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
     }
     if live_continuation(in lc) != NONE64
         && !resumptive_call(inout c, in a, e, callee, name, value_type, constructs)
+        && !uninstantiated_callback(in c, in a, lc.func, value_type)
     {
         check_resume_abort(inout lc, e);
     }
@@ -3119,6 +3157,123 @@ fn generator_body_resumption(inout c: Ctx, in a: Ast, function: u32, operation: 
     false
 }
 
+// A pure helper that only tail-applies its linear parameter introduces no
+// continuation frame of its own. Expose that call before the ordinary
+// one-shot check and CPS split. Never duplicate, reorder or drop an actual.
+fn forwarded_call(in a: Ast, in types: Types, site: Ex, resume: u64) -> Option[Ex] {
+    if site.kind != X_CALL || site.n == 0 {
+        return Option::None;
+    }
+    let target = a.ex(site.a);
+    let first = a.x(inc(site.b));
+    let arg = a.ex(first);
+    if target.kind != X_NAME || arg.kind != X_NAME || arg.a != resume {
+        return Option::None;
+    }
+    let id = a.fn_index(n32(target.a));
+    if id == NONE64 {
+        return Option::None;
+    }
+    let helper = a.function(id);
+    if helper.body == NONE64 || helper.param_count != site.n || helper.effects != types.empty_row {
+        return Option::None;
+    }
+    let callback = a.param(helper.param_start);
+    if callback.pass != TyPass::Sink
+        || types.kind(callback.ty) != TyKind::Fn
+        || types.node(callback.ty).mode != TyMode::Linear
+    {
+        return Option::None;
+    }
+    let block = a.ex(helper.body);
+    if block.kind != X_BLOCK || block.n != 0 || block.b == NONE64 {
+        return Option::None;
+    }
+    let mut tail = a.ex(block.b);
+    if tail.kind != X_CALL || tail.m != 0 || tail.n != types.arity(callback.ty) {
+        return Option::None;
+    }
+    let callee = a.ex(tail.a);
+    if callee.kind != X_NAME || n32(callee.a) != callback.name {
+        return Option::None;
+    }
+    // Do not confuse a locally bound function value with a declared helper.
+    for i in 0..a.pms.len() {
+        if a.param(i).name == n32(target.a) {
+            return Option::None;
+        }
+    }
+    for i in 0..a.pts.len() {
+        let p = a.pt(i);
+        if p.kind == Pat::Bind && p.a == target.a {
+            return Option::None;
+        }
+    }
+    if site.n == 1 {
+        for i in 0..tail.n {
+            let value = a.ex(a.x(inc(add(tail.b, wrapping_mul(i, PAIR_WORDS)))));
+            if value.kind != X_LITERAL {
+                return Option::None;
+            }
+        }
+    } else {
+        if inc(tail.n) != site.n {
+            return Option::None;
+        }
+        for i in 0..tail.n {
+            let value = a.ex(a.x(inc(add(tail.b, wrapping_mul(i, PAIR_WORDS)))));
+            let p = a.param(add(helper.param_start, inc(i)));
+            if value.kind != X_NAME
+                || n32(value.a) != p.name
+                || p.pass != TyPass::Sink
+                || types.param_pass(callback.ty, i) != TyPass::Sink
+            {
+                return Option::None;
+            }
+        }
+        tail.b = add(site.b, PAIR_WORDS);
+    }
+    tail.a = first;
+    tail.s0 = site.s0;
+    tail.s1 = site.s1;
+    Option::Some(tail)
+}
+
+pub fn expose_tail_resumptions(inout a: Ast, in types: Types) {
+    for i in 0..a.hds.len() {
+        let h = a.handler(i);
+        for j in 0..h.op_count {
+            let clause = a.clause(add(inc(h.return_clause), j));
+            if clause.pattern_count == 0 {
+                continue;
+            }
+            let last = wrapping_sub(add(clause.pattern_start, clause.pattern_count), 1);
+            let k = a.pt(a.x(last));
+            if k.kind != Pat::Bind {
+                continue;
+            }
+            let mut pending = ChunkSeq::new[u64]();
+            pending.push(clause.body);
+            let mut cursor: u64 = 0;
+            while cursor < pending.len() {
+                let id = pending.try_get(cursor).unwrap_or(NONE64);
+                cursor = inc(cursor);
+                if id == NONE64 {
+                    continue;
+                }
+                let site = a.ex(id);
+                if site.kind == X_CLOSURE || site.kind == X_HANDLE {
+                    continue;
+                }
+                children(in a, site, inout pending);
+                if let Option::Some(call) = forwarded_call(in a, in types, site, k.a) {
+                    a.exs.try_set(id, call);
+                }
+            }
+        }
+    }
+}
+
 fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, owner: u64) {
     // Argument evaluation still owns the continuation and can itself abort.
     for i in 0..e.n {
@@ -3147,7 +3302,8 @@ pub fn verified_resumptive_function(inout c: Ctx, in a: Ast, decl: FnR) -> bool 
 
 fn verified_generator_step(inout c: Ctx, in a: Ast, decl: FnR, failure: u32, row: u32) -> bool {
     let mut checked = ChunkSeq::new[u32]();
-    decl.has_body && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row)
+    decl.body != NONE64
+        && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row)
 }
 
 fn resumptive_function(
@@ -3158,7 +3314,7 @@ fn resumptive_function(
     depth: u64,
     handled_row: u32
 ) -> bool {
-    if !decl.has_body
+    if decl.body == NONE64
         || (!capability_only_signature(in c, in a, decl.effects)
             && !generator_effect_subset(in c, decl.effects, handled_row))
         || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
@@ -3370,6 +3526,21 @@ fn direct_generator_resumption(inout c: Ctx, in a: Ast, name: u32, row: u32) -> 
                 && row_has_generator_effect(in c, row, effect.name),
         Option::None => false,
     }
+}
+
+// An unused generic definition has no callback implementation to inspect.
+// Check its declared row here. Every emitted instance still requires the
+// transitive body proof above, even when the callback type claims purity.
+fn uninstantiated_callback(in c: Ctx, in a: Ast, caller: u32, ty: u32) -> bool {
+    if c.types.kind(ty) != TyKind::Fn || c.types.node(ty).r2 != c.types.empty_row {
+        return false;
+    }
+    let id = a.fn_index(caller);
+    if id == NONE64 {
+        return false;
+    }
+    let f = a.function(id);
+    !f.has_body && f.generic_count != 0
 }
 
 fn resumptive_call(
@@ -3974,7 +4145,7 @@ pub fn check_generator_sequence_loans(
     };
     for fi in 0..a.fns.len() {
         let func = a.function(fi);
-        if !func.has_body || func.body == NONE64 {
+        if func.body == NONE64 {
             continue;
         }
         let body = a.ex(func.body);
@@ -4158,7 +4329,7 @@ fn check_functions(
     if has_linear_handler {
         for fi in 0..a.fns.len() {
             let func = a.function(fi);
-            if func.has_body && func.body != NONE64 {
+            if func.body != NONE64 {
                 let fault = check_linear_handlers(in a, inout c, func, in moves, func.body);
                 if fault.code != LinearCode::None {
                     return fault;
@@ -4175,7 +4346,10 @@ fn check_functions(
             || has_push_loans(expr)
             || (expr.kind == X_TUPLE && expr.b == SCOPED_PAIR)
             || (expr.kind == X_CALL
-                && (expr.n > 1 || (expr.n == 1 && a.ex(expr.a).kind == X_FIELD)));
+                && (expr.n > 1
+                    || (expr.n == 1
+                        && (a.ex(expr.a).kind == X_FIELD
+                            || inline_constructor(in c, a.ex(expr.a))))));
         if option_exits && argument_loans {
             break;
         }
@@ -4199,7 +4373,7 @@ fn check_functions(
     }
     for fi in 0..a.fns.len() {
         let func = a.function(fi);
-        if !func.has_body || func.body == NONE64 {
+        if func.body == NONE64 {
             continue;
         }
         let track_option_exits = option_exits && has_option_exit(in a, in c, func.body);

@@ -81,6 +81,7 @@ fn parser<'a>(source: &'a str, tokens: Vec<Token>, limits: Limits) -> Parser<'a>
         capture_types: false,
         generator_suspensions: None,
         generator_nodes: 0,
+        inline_generics: vec![],
         new_constants: vec![],
         pending_bounds: vec![],
         limits: limits.parse,

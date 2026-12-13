@@ -325,7 +325,11 @@ impl Parser<'_> {
                 }
                 mutable_captures.push(init);
             }
-            let arg_span = self.generator_span(&span);
+            // Reserve the first synthetic keys at this constructor's start
+            // for its arguments. Their positions must not depend on the
+            // number of frame nodes emitted by a nested generator.
+            self.generator_nodes += 1;
+            let arg_span = span.start..self.source.len() + arguments.len() + 1;
             arguments.push(Arg {
                 pass: capture.pass,
                 explicit: true,
@@ -352,7 +356,7 @@ impl Parser<'_> {
             Function {
                 name: constructor_name.clone(),
                 fip: false,
-                generics: vec![],
+                generics: self.inline_generics.clone(),
                 params,
                 result,
                 effects: Effects::default(),
@@ -371,7 +375,7 @@ impl Parser<'_> {
         expr(
             ExprKind::Call {
                 callee: Box::new(callee),
-                types: vec![],
+                types: frame_arguments(&self.inline_generics),
                 args: arguments,
             },
             &span,
@@ -476,7 +480,13 @@ impl Parser<'_> {
             receiver.ty = owner.clone();
             self.bind_generator_parameters(std::slice::from_ref(receiver));
         }
+        let outer = self.inline_generics.len();
+        if let Some((_, generics)) = owner {
+            self.inline_generics.extend_from_slice(generics);
+        }
+        self.inline_generics.extend_from_slice(&header.generics);
         let generator = self.generator_body(mode, header.effects, mode_span);
+        self.inline_generics.truncate(outer);
         self.row_names = old_rows;
         self.bound_values.restore(old_values);
         let span = start..self.end();
@@ -616,23 +626,7 @@ impl Parser<'_> {
         while self.bound_values.contains(&state_name) {
             state_name.push('_');
         }
-        let state_type = Type::Named(
-            state_name.clone(),
-            constructor
-                .generics
-                .iter()
-                .map(|generic| {
-                    if generic.row {
-                        Type::Row(Effects {
-                            instances: vec![],
-                            tail: Some(generic.name.clone()),
-                        })
-                    } else {
-                        Type::named(&generic.name)
-                    }
-                })
-                .collect(),
-        );
+        let state_type = Type::Named(state_name.clone(), frame_arguments(&constructor.generics));
         // Copy captures can stay in frame fields even when the stream itself is linear.
         let straight = if constructor.params.iter().all(|p| {
             is_direct_generator_capture(&p.ty, &constructor.generics, &self.record_fields)
@@ -786,7 +780,10 @@ impl Parser<'_> {
         // Checked types, calls and moves use expression spans as keys. Keep
         // user expression locations and give each generated expression its
         // own key, anchored to this declaration after package assembly.
-        let mut next = self.source.len();
+        // An inline constructor call and its generated frame share the
+        // same start offset. Allocate their ends from one sequence so the
+        // type of a frame slot cannot shadow the callee during discovery.
+        let mut next = self.source.len() + self.generator_nodes;
         let mut mark = |node: &mut Expr| {
             generator_patterns(&mut node.kind, &span, &mut next);
             if node.span == span {
@@ -803,6 +800,7 @@ impl Parser<'_> {
                 super::function_exprs(method, &mut mark);
             }
         }
+        self.generator_nodes = next - self.source.len();
         constructor.result = state_type.clone();
         constructor.body = Some(initial);
         if mode == Mode::Linear {
@@ -821,6 +819,22 @@ impl Parser<'_> {
             .extend(conformances.into_iter().map(Item::Conformance));
         constructor
     }
+}
+
+fn frame_arguments(generics: &[Generic]) -> Vec<Type> {
+    generics
+        .iter()
+        .map(|generic| {
+            if generic.row {
+                Type::Row(Effects {
+                    instances: vec![],
+                    tail: Some(generic.name.clone()),
+                })
+            } else {
+                Type::named(&generic.name)
+            }
+        })
+        .collect()
 }
 
 fn frame_name(constructor: &str) -> String {

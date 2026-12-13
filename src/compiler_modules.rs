@@ -65,6 +65,15 @@ pub mod native_clif_opt;
 pub mod native_cold_outline;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_coverage;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
+))]
+pub mod native_handlers;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_vectorize;
 #[cfg(not(target_arch = "wasm32"))]

@@ -1386,7 +1386,7 @@ pub fn main() -> u64 {
         let error = build(stem, &manifest(stem, &[], &[]), borrowed)
             .expect_err("reject an exclusive generator receiver");
         assert!(
-            error.contains("supported affine suspension points"),
+            error.contains("E0320") && error.contains("cannot retain mutable borrows"),
             "{error}"
         );
     });
@@ -3547,7 +3547,8 @@ pub fn main() -> u64 { 0 }
         let error = build(stem, &manifest(stem, &[], &[]), &overlapping)
             .expect_err("reject writes overlapping the projected sequence");
         assert!(
-            error.contains("E0301 cannot move or modify the iterated sequence 'store'"),
+            error.contains("E0301")
+                && error.contains("cannot move or modify the iterated sequence 'store'"),
             "{error}"
         );
         for (stem, operation) in [
@@ -3564,7 +3565,8 @@ pub fn main() -> u64 { 0 }
             let error = build(stem, &manifest(stem, &[], &[]), &source)
                 .expect_err("reject access overlapping the iterated sequence's loan");
             assert!(
-                error.contains("E0301 cannot move or modify the iterated sequence 'source'"),
+                error.contains("E0301")
+                    && error.contains("cannot move or modify the iterated sequence 'source'"),
                 "{error}"
             );
         }
@@ -3746,6 +3748,374 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_first_class_handler_corpus() {
+    // The same sources are compared to the Rust evaluator in native_handlers.
+    // Wrap only the result so run() can use the gate's nullary u64 interface.
+    with_large_stack(|| {
+        let dir = repo().join("tests/fixtures/native_handlers");
+        for (name, expected) in [
+            ("abort_through_handlers", -1),
+            ("borrowed_after_resume", 42),
+            ("borrowed_fields", 42),
+            ("deep_recursion", 4001),
+            ("effect_instances", 114),
+            ("forward_resume", 42),
+            ("forwarded_abandon", 7),
+            ("inout_record", 42),
+            ("nested_forwarding", 6062),
+            ("option_resume", 42),
+            ("resume_then_compute", 42),
+            ("returned_closures", 42),
+            ("runtime_closures", 6004),
+            ("shared_function", 42),
+            ("shared_locals", 40403),
+            ("stateful_counter", 3),
+            ("tuple_continuation", 42),
+            ("unresumed", 136),
+            ("widened_function_value", 43),
+            ("wide_operation", 42),
+            ("write_after_resume", 42),
+        ] {
+            let src = std::fs::read_to_string(dir.join(format!("{name}.ves")))
+                .unwrap()
+                .replacen("fn main()", "fn program()", 1);
+            let source = format!(
+                "{src}\npub fn main() -> u64 {{ if program() == {expected} {{ 42 }} else {{ 0 }} }}"
+            );
+            let stem = name.replace('_', "-");
+            let component = build_std(&stem, &[], &source);
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{name}"
+            );
+        }
+        let src = std::fs::read_to_string(dir.join("generic_record.ves"))
+            .unwrap()
+            .replacen("fn main()", "fn program()", 1);
+        let source = format!(
+            "{src}\npub fn main() -> u64 {{ let (n, b) = program(); if b && n == 42 {{ 42 }} else {{ 0 }} }}"
+        );
+        let component = build_std("generic-record", &[], &source);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let forwarded = std::fs::read_to_string(dir.join("forward_resume.ves"))
+            .unwrap()
+            .replacen("fn main()", "fn program()", 1)
+            .replace("-> T) -> T", "-> T, sink n: i64) -> T")
+            .replace("k(20)", "k(n)")
+            .replace("resume(sink k)", "resume(sink k, 20)");
+        let source = format!(
+            "{forwarded}\npub fn main() -> u64 {{ if program() == 42 {{ 42 }} else {{ 0 }} }}"
+        );
+        let component = build_std("forward-argument", &[], &source);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        let repeated = source.replace(
+            "wrapping_mul(resume(sink k, 20), 2)",
+            "wrapping_add(resume(sink k, 20), resume(sink k, 20))",
+        );
+        let stem = "forward-twice";
+        let error = build(stem, &manifest(stem, &[], &[]), &repeated)
+            .expect_err("a helper cannot consume the same continuation twice");
+        assert!(error.contains("E0303"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_source_contracts() {
+    const LABELED: &str = r#"
+linear effect Ask { fn ask() -> u64; }
+fn get() -> u64 eff [outer: Ask @ == 1, inner: Ask @ == 1] { outer.ask() +% inner.ask() }
+pub fn main() -> u64 eff [Fuel @ <= 5] {
+    handle outer: Ask in {
+        handle inner: Ask in { get() } with {
+            return n => n, ask(k) => k(1 +% 1),
+        }
+    } with { return n => n, ask(k) => k(39 +% 1), }
+}
+"#;
+    const TICKS: &str = r#"
+fn run[k: clock](initial: u64) -> u64 {
+    let held: Later[k, u64] = delay[k](initial);
+    let value = force_tick[k](held);
+    guarded_fix[k](value, 2, |prior: Later[k, u64]| force_tick[k](prior) +% 1)
+}
+pub fn main() -> u64 { run[u64](40) }
+"#;
+    const SYMBOLIC: &str = r#"
+fn repeat[T](in item: T, n: u32) -> u64 eff [Fuel @ <= n] {
+    let mut total: u64 = 0;
+    for i in 0..n { total = total +% 1; }
+    total
+}
+fn pair(x: u32, y: u32) -> u64 eff [Fuel @ <= x + y + 1] {
+    repeat(1, y) +% repeat(2, x)
+}
+pub fn main() -> u64 eff [Fuel @ <= 43] { pair(20, 22) }
+"#;
+    const COUNTDOWN: &str = r#"
+fn count(n: u32) -> u64 eff [Fuel @ <= 3 * n + 1, Stack @ <= n + 1] {
+    if n == 0 { 0 } else { count(n -% 1) +% 1 }
+}
+pub fn main() -> u64 eff [Fuel @ <= 127, Stack @ <= 44] { count(42) }
+"#;
+    const HANDLED: &str = r#"
+effect Count { fn tick() -> u64; }
+fn twice() -> u64 eff [Count @ <= 2] { Count::tick() +% Count::tick() }
+pub fn main() -> u64 eff [Fuel @ <= 6] {
+    handle Count in { twice() } with {
+        return n => n +% 0,
+        tick(k) => k(20 +% 1),
+    }
+}
+"#;
+    const GRADED: &str = r#"
+effect Count { fn tick() -> u64; }
+fn twice() -> u64 eff [Count @ <= 2] { Count::tick() +% Count::tick() }
+pub fn main() -> u64 { handle Count in { twice() } with { return n => n, tick(k) => k(21), } }
+"#;
+    const CLOCK: &str = r#"
+fn delayed[k: clock](value: Later[k, u64]) -> Later[k, u64] { value }
+pub fn main() -> u64 { 42 }
+"#;
+    const MASKED: &str = r#"
+fn same(x: u8, y: u8) -> bool { (x & 63) == (y & 63) }
+copy quotient Key = repr u8 modulo same {
+    @respects pub fn make(value: u8) -> Key { Key { repr: value } }
+    @respects pub fn read(in self) -> u8 { self.repr & 63 }
+    @respects pub fn advance(inout self) { self.repr = self.repr +% 1; }
+}
+pub fn main() -> u64 {
+    let mut key = Key::make(105);
+    key.advance();
+    widen_u64(key.read())
+}
+"#;
+    const QUOTIENT: &str = r#"
+fn same(x: u8, y: u8) -> bool { x == y }
+copy quotient Key = repr u8 modulo same {
+    @respects pub fn make(value: u8) -> Key { Key { repr: value } }
+    @respects pub fn read(in self) -> u8 { self.repr }
+}
+pub fn main() -> u64 { let key = Key::make(42); widen_u64(key.read()) }
+"#;
+    with_large_stack(|| {
+        let peak = HANDLED.replace("Fuel", "Stack");
+        let exact = HANDLED
+            .replace("effect Count", "linear effect Count")
+            .replace("<=", "==");
+        for (stem, program, bad, diagnostic) in [
+            (
+                "labeled-grades",
+                LABELED,
+                LABELED.replace("inner.ask()", "outer.ask()"),
+                "E1594",
+            ),
+            (
+                "handler-stack",
+                peak.as_str(),
+                peak.replace("<= 6", "<= 5"),
+                "E1594",
+            ),
+            (
+                "handler-exact",
+                exact.as_str(),
+                exact.replace("linear ", ""),
+                "E1594",
+            ),
+            (
+                "symbolic-calls",
+                SYMBOLIC,
+                SYMBOLIC.replace("x + y + 1", "x + 1"),
+                "E1594",
+            ),
+            (
+                "recursion-depth",
+                COUNTDOWN,
+                COUNTDOWN.replace("Stack @ <= 44", "Stack @ <= 43"),
+                "E1594",
+            ),
+            (
+                "handler-budget",
+                HANDLED,
+                HANDLED.replace("<= 6", "<= 5"),
+                "E1594",
+            ),
+            (
+                "graded-operation",
+                GRADED,
+                GRADED.replace("<= 2", "<= 1"),
+                "E1594",
+            ),
+            (
+                "clock-feedback",
+                TICKS,
+                TICKS.replace("force_tick[k](prior)", "run[u64](0)"),
+                "E1598",
+            ),
+            (
+                "clock-bound",
+                CLOCK,
+                CLOCK.replacen("Later[k", "Later[j", 1),
+                "E1598",
+            ),
+            (
+                "quotient-observer",
+                MASKED,
+                MASKED.replace("self.repr & 63", "self.repr & 127"),
+                "E1598",
+            ),
+            (
+                "quotient",
+                QUOTIENT,
+                QUOTIENT.replace("@respects ", ""),
+                "E1598",
+            ),
+        ] {
+            let component = build_std(stem, &[], program);
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+            let stem = format!("{stem}-invalid");
+            let error = build(&stem, &manifest(&stem, &[], &[]), &bad)
+                .expect_err("reject invalid source contract before code generation");
+            assert!(error.contains(diagnostic), "{error}");
+        }
+        for (stem, bad) in [
+            ("clock-in-callback", "fn bad[k: clock](f: copy fn(Later[j, u64]) -> u64) {} pub fn main() -> u64 {42}".to_owned()),
+            ("clock-in-local", "fn bad[k: clock](x: Later[k, u64]) { let y: Later[j, u64] = x; } pub fn main() -> u64 {42}".to_owned()),
+            ("clock-in-closure", "fn bad[k: clock]() { let f = |x: Later[j, u64]| x; } pub fn main() -> u64 {42}".to_owned()),
+            ("force-wrong-clock", "fn err[k: clock, j: clock](v: Later[k, u64]) -> u64 { force_tick[j](v) }\npub fn main() -> u64 { 42 }".to_owned()),
+            ("force-ghost", "fn test[k: clock](value: Later[k,u64]) -> u64 { let ghost x: u64 = force_tick[k](value); 42 } pub fn main() -> u64 {42}".to_owned()),
+            ("effectful-step", format!("effect Ask {{ fn ask() -> u64; }}\n{}", TICKS.replace("force_tick[k](prior)", "Ask::ask()"))),
+            ("quotient-leak", QUOTIENT.replace("key.read()", "key.repr")),
+            (
+                "unused-leak",
+                format!("{QUOTIENT}\nfn leak(in key: Key) -> u8 {{ key.repr }}"),
+            ),
+            (
+                "quotient-update",
+                MASKED.replace("self.repr +% 1", "self.repr >> 1"),
+            ),
+            (
+                "quotient-forge",
+                QUOTIENT.replace("Key::make(42)", "Key { repr: 42 }"),
+            ),
+            (
+                "clock-coercion",
+                CLOCK
+                    .replace("k: clock", "k: clock, j: clock")
+                    .replace("-> Later[k", "-> Later[j"),
+            ),
+        ] {
+            let error = build(stem, &manifest(stem, &[], &[]), &bad)
+                .expect_err("opaque types must retain their abstraction boundary");
+            assert!(error.contains("E1598"), "{error}");
+        }
+    });
+}
+
+#[test]
+fn stage2_resumes_owned_inline_captures_and_dynamic_stream_loops() {
+    const RECORD: &str = r#"
+affine struct Ticket { value: u64 }
+fn captured(sink ticket: Ticket) -> u64 {
+    let mut cursor = gen -> u64 { yield ticket.value; yield ticket.value; };
+    let mut n: u64 = 0;
+    for x in inout cursor { n = n +% x; }
+    n
+}
+pub fn main() -> u64 { captured(Ticket { value: 21 }) }
+"#;
+    const SEQUENCE: &str = r#"
+pub fn main() -> u64 {
+    let mut data = ChunkSeq::new[u64]();
+    data.push(21);
+    let mut cursor = gen -> u64 {
+        yield data.len();
+        data.push(20);
+        yield data.len() +% 39;
+    };
+    let mut n: u64 = 0;
+    for x in inout cursor { n = n +% x; }
+    n
+}
+"#;
+    const STREAM: &str = r#"
+use @vesper-std/stream::{Stream};
+gen fn items(value: u64) -> u64 { yield value; yield value; }
+fn boxed() -> Box[dyn Stream[u64]] { Box::new(items(21)) }
+gen fn relay(sink source: Box[dyn Stream[u64]]) -> u64 {
+    for item in source { yield item; }
+}
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for v in relay(sink boxed()) { total = total +% v; }
+    total
+}
+"#;
+    const INLINE_STREAM: &str = r#"
+use @vesper-std/stream::{Stream};
+gen fn items(value: u64) -> u64 { yield value; yield value; }
+fn boxed() -> Box[dyn Stream[u64]] { Box::new(items(21)) }
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    let source = boxed();
+    let r = gen -> u64 { for item in source { yield item; } };
+    for v in r { total = total +% v; }
+    total
+}
+"#;
+    with_large_stack(|| {
+        let borrowed = INLINE_STREAM
+            .replace("let source = boxed()", "let mut source = boxed()")
+            .replace("in source {", "in inout source {");
+        for (stem, source, libraries) in [
+            ("inline-owned-record", RECORD, &[][..]),
+            ("inline-dyn-borrow", borrowed.as_str(), &["stream"][..]),
+            ("inline-owned-sequence", SEQUENCE, &[][..]),
+            ("suspending-dyn-stream", STREAM, &["stream"][..]),
+            ("inline-dyn-stream", INLINE_STREAM, &["stream"][..]),
+        ] {
+            let component = build_std(stem, libraries, source);
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+        let moved = RECORD.replace("let mut n: u64 = 0;", "let mut n: u64 = ticket.value;");
+        let stem = "inline-record-moved";
+        let error = build(stem, &manifest(stem, &[], &[]), &moved)
+            .expect_err("the inline constructor consumed the record");
+        assert!(error.contains("E0303"), "{error}");
+    });
+}
+
+#[test]
+fn stage2_resumes_inline_generators_with_enclosing_generics() {
+    with_large_stack(|| {
+        let fixtures = support::repo().join("tests/fixtures/inline_generators");
+        for stem in [
+            "genericcopy",
+            "genericaffine",
+            "genericempty",
+            "genericnested",
+            "genericmut",
+        ] {
+            let source = std::fs::read_to_string(fixtures.join(format!("{stem}.ves"))).unwrap();
+            let component = build_std(stem, &[], &source);
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
+    });
+}
+
+#[test]
 fn stage2_resumes_inline_generators_with_copy_captures() {
     const SOURCE: &str = r#"
 fn gen() -> u64 { 3 }
@@ -3847,24 +4217,16 @@ pub fn main() -> u64 {
                     let _cursor = gen -> u64 { yield value; };
                 }
                 pub fn main() -> u64 { 0 }",
-                "require known copy captures without exclusive loans",
+                "require known owned captures or copy snapshots",
             ),
             (
-                "inline-generator-noncopy-capture",
+                "inline-generator-borrowed-noncopy-capture",
                 "affine struct Ticket { value: u64 }
-                fn borrow(sink ticket: Ticket) {
+                fn borrow(in ticket: Ticket) {
                     let _cursor = gen -> u64 { yield ticket.value; };
                 }
                 pub fn main() -> u64 { 0 }",
-                "require known copy captures without exclusive loans",
-            ),
-            (
-                "inline-generator-generic-scope",
-                "fn items[T: mod copy]() {
-                    let _cursor = gen -> T {};
-                }
-                pub fn main() -> u64 { 0 }",
-                "require an independent body",
+                "require known owned captures or copy snapshots",
             ),
             (
                 "inline-generator-undetermined-generic-capture",
@@ -3874,7 +4236,7 @@ pub fn main() -> u64 {
                     let _cursor = gen { yield value; };
                 }
                 pub fn main() -> u64 { 0 }",
-                "require known copy captures without exclusive loans",
+                "require known owned captures or copy snapshots",
             ),
         ];
         for (stem, source, diagnostic) in unsupported {

@@ -3,6 +3,8 @@
 // `@vesper/check-data` and `@vesper/check-core-typing`.
 
 use @vesper/wasm-backend::tables::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/ast::{LATER_TYPE_NAME};
+use @vesper/ast::contracts::{REPR_FIELD, PRIVATE_REPR_FIELD};
 use @vesper/check-data::util::{stage2_heap_limit};
 use self::ast_lower::{
     I128_SIGN_WORD, HANDLER_GROUP_UNKNOWN, HANDLER_GROUP_AMBIGUOUS, HANDLER_GROUP_DUPLICATE_LABEL
@@ -197,7 +199,9 @@ enum ProjectionError: _ {
     LinearTemporary = 7,
     SequenceCopy = 8,
     BorrowedGeneratorCapture = 9,
-    AffineGeneratorOwner = 10
+    AffineGeneratorOwner = 10,
+    PrivateRepresentation = 11,
+    ClockMismatch = 12
 }
 
 copy struct ProjectionFault {
@@ -3424,7 +3428,10 @@ fn check_fn_call(
             Option::None => {},
         }
     }
-    if e.m == 0 && tc.types.kind(expected) != TyKind::Infer {
+    // An explicit prefix (in particular the clock argument of delay[k])
+    // leaves later parameters to be inferred from the arguments and result.
+    let infer_remaining = e.m < f.generic_count;
+    if infer_remaining && tc.types.kind(expected) != TyKind::Infer {
         infer(inout tc.types, tc.world.k, f.result, expected, in gnames, inout vars);
     }
     let timer = timer_scope(inout tc, in a, f, e);
@@ -3435,7 +3442,7 @@ fn check_fn_call(
     if has_recv && f.param_count > 0 {
         match a.pms.try_get(f.param_start) {
             Option::Some(pm0) => {
-                if f.generic_count > 0 && e.m == 0 {
+                if infer_remaining {
                     infer(inout tc.types, tc.world.k, pm0.ty, receiver_ty, in gnames, inout vars);
                 }
             },
@@ -3452,7 +3459,7 @@ fn check_fn_call(
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
                     let argument = a.ex(av);
-                    if e.m == 0
+                    if infer_remaining
                         && (argument.kind == X_STRUCT
                             || (argument.kind == X_CLOSURE && argument.n == 0))
                     {
@@ -3487,8 +3494,7 @@ fn check_fn_call(
                     if check_projections {
                         arg_types.push(at);
                     }
-                    if f.generic_count > 0
-                        && e.m == 0
+                    if infer_remaining
                         && !(tc.world.box_active && exact_nullary_argument(inout tc, in a, av, pt))
                     {
                         let inferred = if is_sequence_view(in tc, pt, at) {
@@ -3501,6 +3507,7 @@ fn check_fn_call(
                         infer(inout tc.types, tc.world.k, pm.ty, inferred, in gnames, inout vars);
                     }
                     let target = substitute(inout tc.types, pm.ty, in vars);
+                    check_later(inout tc, target, at, a.ex(av));
                     record_stream_argument(inout tc, target, at, a.ex(av));
                     check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, target, at);
                     check_region_call_argument(inout tc, target, at, a.ex(av));
@@ -4766,11 +4773,31 @@ fn check_generator_frame_field(
     }
 }
 
+// The clock is phantom in the runtime record. Compare the nominal
+// arguments after inference, before monomorphization can identify them.
+fn check_later(inout tc: Tc, expected: u32, actual: u32, at: Ex) {
+    if actual != expected
+        && actual != tc.never_ty
+        && actual != tc.infer_ty
+        && expected != tc.infer_ty
+        && expected != NONE32
+        && actual != NONE32
+        && tc.types.kind(expected) == TyKind::Named
+        && tc.names.spells(tc.types.name(expected), in LATER_TYPE_NAME.as_bytes())
+        && !compatible(in tc.types, tc.world.k, expected, actual)
+    {
+        projection_fault(inout tc, at, ProjectionError::ClockMismatch);
+    }
+}
+
 // Where the syntax consumes a value, a captured Copy value is a read
 // and a non-Copy value is a sink. The call/sequence paths separately
 // choose their resolved borrow modes and must not use this wrapper.
 pub fn check_owned_expr(inout tc: Tc, in a: Ast, id: u64, expected: u32) -> u32 {
     let ty = check_expr(inout tc, in a, id, expected);
+    if id != NONE64 {
+        check_later(inout tc, expected, ty, a.ex(id));
+    }
     check_value_place(inout tc, in a, id, ty, true);
     if a.projs.len() != 0 && tc.projection_fault.is_none() && id != NONE64 {
         let expr = a.ex(id);
@@ -5192,6 +5219,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             }
         }
         let ft = field_step(inout tc.types, inout tc.names, in tc.world, bt, n32(e.b), false);
+        if ft == NONE32 && tc.names.spells(n32(e.b), in REPR_FIELD.as_bytes()) {
+            let private = tc.names.intern(in PRIVATE_REPR_FIELD.as_bytes());
+            if field_step(inout tc.types, inout tc.names, in tc.world, bt, private, false)
+                != NONE32
+            {
+                projection_fault(inout tc, e, ProjectionError::PrivateRepresentation);
+            }
+        }
         if ft == NONE32 { expected } else { ft }
     } else if e.kind == X_INDEX {
         let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
@@ -7752,7 +7787,9 @@ pub fn typecheck_ast_traits(
             Option::Some(v) => v,
             Option::None => continue,
         };
-        if !f.has_body || f.body == NONE64 {
+        // Reachability controls emission only. A pruned function retains
+        // its syntax and must pass the same checks as a called function.
+        if f.body == NONE64 {
             continue;
         }
         // Keep rows from earlier functions where they are. Once their
@@ -7970,6 +8007,10 @@ pub fn typecheck_ast_traits(
             "E0300 invalid projected parameter field at "
         } else if fault.kind == ProjectionError::DuplicatePath {
             "E0301 overlapping projected parameter fields at "
+        } else if fault.kind == ProjectionError::ClockMismatch {
+            "E1598 a delayed value cannot change its clock at "
+        } else if fault.kind == ProjectionError::PrivateRepresentation {
+            "E1598 private quotient representation at "
         } else if fault.kind == ProjectionError::LinearTemporary {
             "E0306 destructure a temporary linear aggregate before projecting its fields at "
         } else if fault.kind == ProjectionError::SequenceCopy {

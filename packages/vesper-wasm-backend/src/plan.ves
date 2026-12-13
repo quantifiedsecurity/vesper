@@ -770,6 +770,9 @@ pub struct Plan {
     host: ChunkSeq[u8],
     handlers: ChunkSeq[Handler],
     clauses: ChunkSeq[HClause],
+    // A dynamic dispatch must agree on argument representation across
+    // every installation of an effect, including its tail-only handlers.
+    slot_effects: ChunkSeq[u32],
     // the handlers' and clauses' side words (types, names, keys)
     handler_words: ChunkSeq[u32],
 }
@@ -1587,6 +1590,7 @@ pub fn empty_plan() -> Plan {
         host: ChunkSeq::new[u8](),
         handlers: ChunkSeq::new[Handler](),
         clauses: ChunkSeq::new[HClause](),
+        slot_effects: ChunkSeq::new[u32](),
         handler_words: ChunkSeq::new[u32](),
     }
 }
@@ -2072,6 +2076,16 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
     if has_stage2_heap {
         let _ = stage2_heap_swap(perm);
     }
+    let mut slot_effects = ChunkSeq::new[u32]();
+    if ctx.facts.operation_slots {
+        for i in 0..p_handlers.len() {
+            if let Option::Some(h) = p_handlers.try_get(i) {
+                if (h.cps || h.stack_switching) && !contains32(in slot_effects, h.effect_name) {
+                    slot_effects.push(h.effect_name);
+                }
+            }
+        }
+    }
     Plan {
         slots: slots,
         insts: p_insts,
@@ -2085,6 +2099,7 @@ pub fn plan(inout ctx: Cx, inout refusal: ChunkSeq[u8]) -> Plan eff [Fail[WErr]]
         host: p_host,
         handlers: p_handlers,
         clauses: p_clauses,
+        slot_effects,
         handler_words: p_hw,
     }
 }
@@ -2597,9 +2612,11 @@ fn handler(
         check_prefix(in ctx, wrapping_sub(clause_found, 1), in caps);
         let mut captured = false;
         let mut mode = clause_mode(in ctx, wrapping_sub(clause_found, 1), resume, inout captured);
-        // An `inout` operation argument is a cell copied back when the
-        // operation returns: only a clause that resumes in tail position
-        // makes all its writes before that.
+        // Ordinary dispatch copies a cell back when the operation returns:
+        // only a clause that resumes in tail position makes all its writes
+        // before that. Standalone resuming clauses keep a stable slot across
+        // suspension. An abort-only clause can run after its argument frame
+        // has exited.
         for i in 0..n {
             if ctx.facts.param(add(sig.p0, i)).pass != TyPass::Inout {
                 continue;
@@ -2610,6 +2627,9 @@ fn handler(
             } else {
                 false
             };
+            if ctx.facts.operation_slots && mode != M_ABORT {
+                continue;
+            }
             if mode != M_TAIL || !bound {
                 // A specialized instance's name only exists in this planner.
                 refusal.extend(in "wasm32-wasip2: unsupported InoutEffectArgument in '".as_bytes());

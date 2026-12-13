@@ -1,6 +1,9 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
 use @vesper/ast::{Ast, ast_clone_in_heap, ast_new};
+use @vesper/ast::contracts::{
+    elaborate as elaborate_contracts, has_contracts, problem_code, problem_message
+};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::generators::{
     GENERATOR_PUSH_MESSAGE, GeneratorOracle, GeneratorShell, drop_push_shells, generator_shells,
@@ -78,8 +81,8 @@ use self::sugar_policy::{
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{
-    LinearCode, check_generator_sequence_loans, check_linear, check_region_linear, scope_blocks,
-    write_linear_fault
+    LinearCode, check_generator_sequence_loans, check_linear, check_region_linear,
+    expose_tail_resumptions, scope_blocks, write_linear_fault
 };
 pub use self::memory_profile::{profile_heap, profile_peak_sites};
 use self::region_flow::{builtin_region, check_region_rewinds};
@@ -1382,6 +1385,22 @@ fn has_declarations(in front: LibraryFront) -> bool {
     }
 }
 
+fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get_mut(i) {
+            if has_contracts(in m.ast) {
+                if let Option::Some(problem) = elaborate_contracts(inout m.ast) {
+                    err.extend(in problem_code(problem.reason).as_bytes());
+                    err.extend(in " ".as_bytes());
+                    err.extend(in problem_message(problem.reason).as_bytes());
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
@@ -1427,6 +1446,9 @@ fn lower_assembled_dir(
     };
     profile_heap(profile, in "collect_and_elaborate_traits");
     let mut mods = mods;
+    if !check_contracts(inout mods, inout err) {
+        return (Option::None, err);
+    }
     let prepared = match declarations {
         Option::Some(p) =>
             plain_traits_front(sink p, in mods, inout foreign, in "", profile, inout err),
@@ -2185,7 +2207,9 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     let mut detail = ChunkSeq::new[u8]();
-    if !prepare_modules(inout mods, prelude, inout detail) {
+    if !check_contracts(inout mods, inout detail)
+        || !prepare_modules(inout mods, prelude, inout detail)
+    {
         build_failure(in out_wasm, inout stage_log, in "typecheck", in detail.as_slice());
         fault = (FRONTEND_FAILED, detail.len());
         return Option::None;
@@ -2339,6 +2363,7 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "linearity", inout stage_log);
     scope_blocks(inout ir_ast, in c);
+    expose_tail_resumptions(inout ir_ast, in c.types);
     let linear_fault = check_linear(in ir_ast, inout c);
     if linear_fault.code != LinearCode::None {
         let mut detail = ChunkSeq::new[u8]();

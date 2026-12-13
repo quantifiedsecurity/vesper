@@ -6,7 +6,7 @@
 // declines it). `lint_surface_ok` is the verdict plus the shapes the lint
 // facts cover.
 use @vesper/ast::{
-    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, list_at,
+    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, pat_at, list_at,
     list_len, none, type_at, PROJECTION_TYPE_NAME, TYPE_FUNCTION, TYPE_INT_LITERAL, TYPE_NAMED,
     TYPE_ROW, TYPE_TUPLE
 };
@@ -530,10 +530,66 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode, outer: u32) -> u64 {
     if f.body == none() {
         return SURFACE_ADMITTED;
     }
-    visit_body(in a, inout x, f.body, in variables)
+    // A declared tuple result supplies a context for the final expression.
+    // The lint facts cannot represent that conversion. Keep the analysis
+    // partial instead of reporting an inferred tuple on an explicit result.
+    let body = expr_at(in a, f.body);
+    let result = if type_at(in a, f.result).kind == TYPE_TUPLE && body.kind == X_BLOCK {
+        body.b
+    } else {
+        none()
+    };
+    visit_body(in a, inout x, f.body, in variables, result)
 }
 
-fn visit_body(in a: Ast, inout x: Expansion, body: u32, in variables: ChunkSeq[u32]) -> u64 {
+const PAT_BIND: u8 = 2;
+const FRAME_PREFIX: Str = "_generator_frame_";
+
+fn clause_argument(in a: Ast, tuple: u32) -> bool {
+    // A resumption gets its argument type from the operation declaration.
+    // The surface walk does not resolve continuation bindings.
+    for i in 0..a.clauses.len() {
+        if let Option::Some(c) = a.clauses.at(i) {
+            let count = list_len(in a, c.pats);
+            if count == 0 {
+                continue;
+            }
+            let arm = expr_at(in a, c.body);
+            if arm.kind == X_BLOCK && arm.b == none() {
+                continue;
+            }
+            let call = if arm.kind == X_BLOCK {
+                expr_at(in a, arm.b)
+            } else {
+                arm
+            };
+            if call.kind != X_CALL || list_len(in a, call.c) == 0 {
+                continue;
+            }
+            let k = pat_at(in a, list_at(in a, c.pats, wrapping_sub(count, 1)));
+            let callee = expr_at(in a, call.a);
+            if k.kind != PAT_BIND || callee.kind != X_NAME || callee.a != k.a {
+                continue;
+            }
+            let arg = a.args.get_or(
+                idx_from_raw[ArgNode](list_at(in a, call.c, 0)),
+                ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+            );
+            if arg.expr == tuple {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn visit_body(
+    in a: Ast,
+    inout x: Expansion,
+    body: u32,
+    in variables: ChunkSeq[u32],
+    result: u32
+) -> u64 {
     let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
     stack.push(body);
     loop {
@@ -550,6 +606,9 @@ fn visit_body(in a: Ast, inout x: Expansion, body: u32, in variables: ChunkSeq[u
             if n > 1 {
                 for i in 0..n {
                     if expr_at(in a, list_at(in a, e.a, i)).kind != X_LITERAL {
+                        if top == result || clause_argument(in a, top) {
+                            return SURFACE_UNKNOWN;
+                        }
                         return SURFACE_TUPLE;
                     }
                 }
@@ -850,6 +909,16 @@ pub fn lint_surface_verdict(in a: Ast) -> u64 {
         } else if item.kind == ITEM_IMPL {
             let block = lint_impl_node(in a, item.node);
             if block.generics != none() && list_len(in a, block.generics) != 0 {
+                // Inline generators inherit the enclosing generics. Their
+                // synthetic frame impl has no source signature to lint.
+                let frame_prefix = FRAME_PREFIX.as_bytes();
+                let owner = name_text(in a, lint_impl_type_name(in a, block));
+                let owner_bytes: Slice[u8] = owner.as_bytes();
+                if owner_bytes.len() >= frame_prefix.len()
+                    && owner_bytes[0..frame_prefix.len()].eq(in frame_prefix)
+                {
+                    return SURFACE_UNKNOWN;
+                }
                 return SURFACE_GENERIC_IMPL;
             }
             let mut found = visit_type(in a, inout x, block.ty, 0);

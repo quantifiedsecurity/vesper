@@ -1,14 +1,200 @@
-# Native handler ABI (wave nine lane 9, #586)
+# Native handler ABI (#586)
 
-> **Deleted (2026-11-24, #1830).** No command reached this second backend;
-> only its own test did. The owner chose to delete it rather than port it.
-> The live handler lowering is `src/native.rs`, swapped to
-> `@vesper/codegen-control-emit`. The fixtures under
-> `tests/fixtures/native_handlers/` stay: other suites run them.
+## Current contract `vesper.native.handler-abi/2`
 
-Baseline: `5a018bd` (origin/main, descendant of the required `37f7b8b`).
+The JIT and Linux x86-64 and AArch64 object emitters use the same
+Cranelift lowering. A source function has one code address across handler
+installations. The generic `exchange` fixture calls the same definition
+under both `Swap[i64]` and `Swap[bool]`. Type arguments determine the
+capabilities to pass at the call site. They create no extra code bodies.
 
-## What was built
+Each value occupies a 64-bit word. A product word points to arena storage
+in declaration order. An enum points to a tag and a payload pointer. The
+payload uses the same layout as a product. A field write rebuilds its
+path, preserving earlier copies. An `inout` local travels through a
+shared word. The caller reads the word before checking for cancellation,
+preserving writes on abort. A borrowed operation argument points to an
+accessor and its live root slot. The accessor follows the current path
+on each read and copies the parent records before a write. This keeps
+earlier snapshots intact even when a clause writes after resumption.
+A destructuring pattern retains the path to each field.
+Closure records contain the code address followed by captured values.
+When a function value gains effects, an adapter forwards only the
+capabilities its original signature expects.
+The ABI uses the platform calling convention.
+
+| Generated function | Arguments in order |
+|---|---|
+| Source function | Runtime, capabilities, arguments |
+| Closure | Runtime, closure record, capabilities, arguments |
+| Handled body | Runtime, environment, installed capability |
+| Operation clause | Runtime, environment, one-shot continuation, state, argument vector |
+| Return clause | Runtime, environment, result, state |
+
+Capabilities follow the declaration's canonical effect order. The
+compiler resolves a captured lexical slot before looking for an ambient
+effect instance. This keeps a generator's original evidence available
+when a second handler for the same effect surrounds a poll. A handler
+descriptor contains the body, environment, return clause, state flag,
+initial state and counted table of operation clauses. An operation parks
+the current fiber. A forwarding handler parks its own fiber while awaiting
+the outer handler. A tail resumption transfers control to the driver loop.
+A non-tail resumption keeps a distinct return point on the calling stack.
+Abandonment cancels the parked frames and the unwind flag propagates to
+the matching handler. The long-loop test exercises 100,000 tail resumptions.
+
+Each clause activation receives a fresh one-shot token. Passing the
+continuation to a generic helper packages that token in a closure with
+shared code for its arity. The runtime checks for reuse and removes the
+token when the clause exits. An expired token cannot name a later
+activation, even if the runtime reuses the same stack.
+
+The runtime lives in `vesper-fiber-abi` alongside the pinned fiber machinery.
+Its imports are `vesper_handlers_handle`, `vesper_handlers_perform`,
+`vesper_handlers_resume`, `vesper_handlers_tail_resume`,
+`vesper_handlers_alloc`, and `vesper_handlers_fault`. Linked programs also
+call `vesper_handlers_run(entry, copy, out)`. This creates a fresh runtime
+for each invocation. Scalar entries take no arguments. A product entry
+takes a leading output pointer and returns zero on success. Its generated
+copier walks the arena records, selects the active variant for an enum
+and stores leaves at native layout offsets
+before releasing the arena. The C fixture checks this convention.
+
+Build the matching static library with
+`cargo +1.100.0 build --locked -p vesper-fiber-abi`. The compiler looks
+for `libvesper_fiber_abi.a` beside its executable. Set
+`VESPER_HANDLER_RUNTIME` to use a target-specific archive elsewhere.
+The ordinary executable linker adds the archive only for an object with
+the runtime entry import. Instrumented compilation, unsupported targets
+and executable builds without an archive retain the general backend.
+A runtime error never retries the program.
+
+Standalone Stage 2 runs the same 22 fixtures through its portable WebAssembly
+handler functions and continuation frames. The Wasm component has its own
+runtime representation and requires no native archive. A non-tail handler
+requires stable cells for borrowed operation arguments. All installations
+of its effect agree on the argument convention, including handlers that
+resume in tail position. A destructuring write first copies the product
+so another binding can still read the previous value. The separate
+serialized facts interface keeps its existing value-passing convention.
+
+Before checking one-shot use, Stage 2 recognizes a pure helper whose
+entire body tail-calls its linear continuation parameter. It forwards
+literal operands or the remaining sink arguments once each, in order.
+The portable compiler rejects escaping continuations.
+
+## Measurements on Linux x86-64
+
+The comparison uses the branch based on `ae16813fa`, Rust 1.100.0,
+Cargo's `port-compiler` profile and an AMD EPYC 4344P. The JIT optimizes
+generated code for speed. `code_size_against_the_specializing_path` sums
+JIT function sizes and compares them with text sections emitted by the
+general object backend, selected via the emission observer. Both measures
+exclude the shared runtime.
+
+| Fixture | ABI bytes | Specializing object bytes |
+|---|---:|---:|
+| `shared_function` | 1,464 | 185 |
+| `runtime_closures` | 2,450 | 152 |
+| `returned_closures` | 983 | 14 |
+| `generic_record` | 1,538 | 27 |
+| `inout_record` | 865 | 14 |
+| `tuple_continuation` | 808 | 30 |
+| `option_resume` | 1,055 | 14 |
+| `wide_operation` | 1,304 | 14 |
+| `borrowed_after_resume` | 685 | 68 |
+| `borrowed_fields` | 1,143 | 14 |
+| `write_after_resume` | 861 | 76 |
+| `forward_resume` | 582 | 68 |
+| `effect_instances` | 980 | 14 |
+| `forwarded_abandon` | 848 | 14 |
+| `nested_forwarding` | 2,459 | 264 |
+| `resume_then_compute` | 1,161 | 128 |
+| `shared_locals` | 696 | 14 |
+| `stateful_counter` | 1,263 | 14 |
+| `widened_function_value` | 805 | 38 |
+| `deep_recursion` | 1,518 | Exceeded inline depth |
+| `abort_through_handlers` | 1,436 | Exceeded inline depth |
+| `unresumed` | 1,706 | Exceeded inline depth |
+| `examples/checked_math` | 696 | 141 |
+| `examples/closures` | 983 | 14 |
+| `examples/counter` | 1,263 | 14 |
+| `examples/fail` | 1,287 | 229 |
+| `examples/fibonacci` | 963 | 360 |
+| `examples/projections` | 352 | 34 |
+| `examples/resumptions` | 1,161 | 128 |
+| `examples/transaction` | 84 | 26 |
+
+The runtime convention costs code space on small examples. It permits
+recursive calls that exhaust the general backend's inline budget.
+`measure_linked_handler_programs` reports one cold compile and link
+after source checking, then a median over nine batches of repeated runs
+after a warmup and an evaluator comparison. Each run includes runtime
+creation, execution, result conversion and teardown.
+
+| Fixture | Runs per batch | Compile and link | Median per run |
+|---|---:|---:|---:|
+| `shared_function` | 100 | 1.29 ms | 32.3 µs |
+| `generic_record` | 100 | 1.33 ms | 21.9 µs |
+| `deep_recursion` | 10 | 1.41 ms | 405 µs |
+
+These times are descriptive samples from a shared build host. Non-tail
+resumption depth still consumes stack, and arena storage lasts for one run.
+The first-class native path accepts word-sized integers and Boolean
+values, unit, functions, tuples, records and enums. The eight repository
+examples exercise inherent methods, checked division, `?`, recursion,
+closures, stateful handlers and resumption. Open effect rows, dynamic
+containers and floating-point operations can still require the general
+backend. The direct ABI API reports an `Unsupported` error for constructs
+outside its lowering.
+
+## Reproducing the checks
+
+Build the runtime archive in the same profile as the test. The Linux
+linkage test requires the archive and a C linker. Run it explicitly with
+`--ignored` as shown below. The Native handler ABI workflow runs it on
+Linux x86-64 and Arm64 runners. The separate cross-target test checks
+the runtime import in each object without executing it.
+
+On both Linux hosts, all 21 scalar fixtures built through `vesper build`,
+contained the runtime entry symbol, and returned the evaluator's low byte
+as their Linux exit status. The C caller checked the full nested product
+derived from `generic_record`. The JIT compared full values for all 22
+fixtures. The x86-64 host used the `port-compiler` profile. The AArch64
+run used a 16-core Neoverse V2 VM (Google Cloud C4A, Ubuntu 24.04)
+and the Cargo test profile with debug info and incremental builds off.
+Each host passed all 103 tests across `native_handlers`,
+`native_handler_loops`, `chapter5_contracts` and `for_sequences`, including
+the manual timing test. Both executed the generated code directly.
+
+The separate `self_host_wasm_backend::port_matches_rust` differential
+exercised the serialized interface under four configurations. It found
+zero discrepancies in 1,800 program and configuration pairs. The harness
+classified 1,392 as identical, agreed on 148 error classes and used
+40 sequence execution comparisons. For operations the Rust backend
+refused, the port emitted 208 modules and refused 12 cases later in
+lowering. The harness executed 327 of the matching modules and 52
+Rust-refused cases. No input was unencodable or marked unported.
+The standalone gate separately checks the compiler's internal argument
+convention on the handler fixtures.
+
+```text
+cargo +1.100.0 build --locked -p vesper-fiber-abi
+cargo +1.100.0 test --locked -p vesper-fiber-abi
+cargo +1.100.0 test --locked -p vesper --test native_handlers --test native_handler_loops -- --nocapture
+cargo +1.100.0 test --locked -p vesper --test native_handlers -- linked_handler_executables_match_the_evaluator --ignored
+cargo +1.100.0 test --locked -p vesper --test native_handlers -- measure_linked_handler_programs --ignored --nocapture
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_first_class_handler_corpus
+cargo +1.100.0 test --locked -p vesper --profile port-compiler --test self_host_wasm_backend -- port_matches_rust --test-threads=1 --nocapture
+```
+
+## Historical report
+
+The following measurements and implementation notes describe the original
+backend at baseline `5a018bd`, removed in #1830. The current JIT integration
+also exports `vesper_handlers_tail_resume`.
+
+### What was built
 
 A second native lowering, `vesper::native_handlers`, that compiles user
 effects with resuming handlers and function values **once each** and passes
@@ -224,7 +410,7 @@ There are three findings.
   Rust ownership in the run-time is not evidence that the source typing
   rules are implemented.
 
-## Remaining gaps
+## Remaining gaps in ABI version 1
 
 - Aggregates (tuples, structs, enums), generics, floats and strings, `?`,
   constructor patterns, `inout`, and row-polymorphic rows.

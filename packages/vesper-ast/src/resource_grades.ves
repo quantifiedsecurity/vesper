@@ -1,0 +1,758 @@
+// Finite grade inference on the source AST, before effects are interned as
+// runtime capabilities. The cost of a call is its contract when available.
+use self::{
+    Ast, ArgNode, ParamNode, ExprNode, pat_at, EffectsNode, EffectNode, FnNode, TypeNode, expr_at,
+    lit_at, list_len, list_at, type_at, none, EX_BINARY, EX_NAME, EX_LITERAL, EX_BLOCK, EX_IF,
+    EX_CALL, EX_TUPLE, EX_FIELD, EX_UNARY, LIT_INT, TYPE_NAMED, TYPE_PART_I_EXPR,
+    BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME, EXACT_EFFECT_GRADE_NAME
+};
+use self::generators::{
+    EX_RANGE, EX_FOR, EX_ASSIGN, EX_MATCH, EX_INDEX, EX_STRUCT, EX_HANDLE, PAT_BIND, STMT_LET,
+    collect_pattern_bindings
+};
+use self::grade_terms::{
+    Binding, Cost, Proof, proof, constant, variable, slope, term, maximum, peak, excess, at_zero,
+    same_cost, join, add, minus, multiply, MAX_DEPTH
+};
+use self::contracts::{Problem, Reason, failure, spells, finish_list};
+use @vesper/check-data::util::{w, n32, inc};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+const STACK: Str = "Stack";
+const FUEL: Str = "Fuel";
+const PLAIN_ASSIGN: Str = "=";
+const REGION: Str = "Region";
+const TIME: Str = "ConstTime";
+const WRAPPING_PREFIX: Str = "wrapping_";
+const WIDEN_PREFIX: Str = "widen_";
+const BIT_PREFIX: Str = "bit_";
+const PAIR_WORDS: u64 = 2;
+
+copy struct Grade {
+    effect: u32,
+    label: u32,
+    peak: bool,
+    exact: bool,
+    primitive: u64
+}
+
+copy struct Scope {
+    name: u32,
+    params: u32,
+    first_binding: u64,
+    meter: Grade,
+    decreasing: u32,
+    resume: u32
+}
+
+fn seq(inout p: Proof, meter: Grade, x: Cost, y: Cost) -> Option[Cost] {
+    if meter.peak {
+        join(inout p, x, y)
+    } else {
+        add(inout p, x, y)
+    }
+}
+
+fn branch(inout p: Proof, meter: Grade, x: Cost, y: Cost) -> Option[Cost] {
+    if meter.exact && !same_cost(in p, x, y) {
+        Option::None
+    } else {
+        join(inout p, x, y)
+    }
+}
+
+fn parameter(in a: Ast, params: u32, name: u32) -> Option[u64] {
+    for i in 0..list_len(in a, params) {
+        if a.params.at(w(list_at(in a, params, i)))?.name == name {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn bind(in a: Ast, inout p: Proof, scope: Scope, pat: u32) -> bool {
+    let mut bindings = ChunkSeq::new[u32]();
+    collect_pattern_bindings(in a, pat, inout bindings);
+    for i in 0..bindings.len() {
+        let name = pat_at(in a, bindings.try_get(i).unwrap_or(none())).a;
+        if name == scope.resume || parameter(in a, scope.params, name).is_some() {
+            return false;
+        }
+        p.bindings.push(Binding { name, effect: none() });
+    }
+    true
+}
+
+fn literal(in a: Ast, id: u32, n: u64) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let v = lit_at(in a, e.a);
+    v.kind == LIT_INT && !v.neg && v.hi == 0 && v.bits == n
+}
+
+fn countdown(in a: Ast, f: FnNode) -> Option[u32] {
+    let body = expr_at(in a, f.body);
+    if body.kind != EX_BLOCK || body.a != 0 {
+        return Option::None;
+    }
+    let split = expr_at(in a, body.b);
+    if split.kind != EX_IF || split.c == none() {
+        return Option::None;
+    }
+    let test = expr_at(in a, split.a);
+    if test.kind != EX_BINARY || !spells(in a, test.a, in "==") || !literal(in a, test.c, 0) {
+        return Option::None;
+    }
+    let lhs = expr_at(in a, test.b);
+    if lhs.kind != EX_NAME {
+        return Option::None;
+    }
+    let index = parameter(in a, f.params, lhs.a)?;
+    let param = a.params.at(w(list_at(in a, f.params, index)))?;
+    let _ = maximum(in a, param)?;
+    Option::Some(n32(index))
+}
+
+fn predecessor(in a: Ast, scope: Scope, args: u32) -> bool {
+    if scope.decreasing == none() || list_len(in a, args) != list_len(in a, scope.params) {
+        return false;
+    }
+    for i in 0..list_len(in a, args) {
+        let param = a.params.get(idx_from_raw[ParamNode](list_at(in a, scope.params, i)));
+        let arg = a.args.get(idx_from_raw[ArgNode](list_at(in a, args, i)));
+        if let Option::Some(formal) = param {
+            if let Option::Some(actual) = arg {
+                let mut expr = expr_at(in a, actual.expr);
+                if i == w(scope.decreasing) {
+                    if expr.kind != EX_BINARY
+                        || (!spells(in a, expr.a, in "-%") && !spells(in a, expr.a, in "-"))
+                        || !literal(in a, expr.c, 1)
+                    {
+                        return false;
+                    }
+                    expr = expr_at(in a, expr.b);
+                }
+                if expr.kind == EX_NAME && expr.a == formal.name {
+                    continue;
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn annotation(in a: Ast, entry: EffectNode) -> Option[TypeNode] {
+    let n = list_len(in a, entry.args);
+    if n == 0 {
+        return Option::None;
+    }
+    let t = type_at(in a, list_at(in a, entry.args, n -% 1));
+    if t.kind == TYPE_NAMED
+        && (spells(in a, t.a, in BOUNDED_EFFECT_GRADE_NAME)
+            || spells(in a, t.a, in EQUALITY_EFFECT_GRADE_NAME)
+            || spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME))
+    {
+        return Option::Some(t);
+    }
+    Option::None
+}
+
+fn ceiling(in a: Ast, inout p: Proof, params: u32, t: TypeNode) -> Option[Cost] {
+    let operand = type_at(in a, list_at(in a, t.b, 0));
+    if operand.kind != TYPE_PART_I_EXPR {
+        return Option::None;
+    }
+    term(in a, inout p, params, operand.a, 0)
+}
+
+fn starts(in text: Str, in prefix: Str) -> bool {
+    if text.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if text.as_bytes().try_get(i) != prefix.as_bytes().try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn cost_function(in a: Ast, inout p: Proof, f: FnNode, g: Grade, depth: u64) -> Option[Cost] {
+    if depth >= MAX_DEPTH || f.body == none() || a.effects.at(w(f.effects))?.tail != none() {
+        return Option::None;
+    }
+    let mut scope = Scope {
+        name: f.name,
+        params: f.params,
+        first_binding: p.bindings.len(),
+        meter: g,
+        decreasing: none(),
+        resume: none()
+    };
+    let row = a.effects.at(w(f.effects))?;
+    for i in 0..list_len(in a, row.instances) {
+        let effect = a.effect_nodes.at(w(list_at(in a, row.instances, i)))?;
+        if effect.label != none() {
+            p.bindings.push(Binding { name: effect.label, effect: effect.name });
+        }
+    }
+    let mut total = constant(0);
+    if let Option::Some(index) = countdown(in a, f) {
+        let split = expr_at(in a, expr_at(in a, f.body).b);
+        let test = cost(in a, inout p, scope, split.a, inc(depth))?;
+        let base = cost(in a, inout p, scope, split.b, inc(depth))?;
+        let saved = p.edges;
+        p.edges = 0;
+        scope.decreasing = index;
+        let step = cost(in a, inout p, scope, split.c, inc(depth))?;
+        let edges = p.edges;
+        p.edges = saved;
+        if edges == 0 {
+            let both = branch(inout p, g, base, step)?;
+            total = seq(inout p, g, test, both)?;
+        } else {
+            if g.exact {
+                return Option::None;
+            }
+            let start = at_zero(inout p, base, w(index));
+            let times = variable(inout p, w(index));
+            if g.peak {
+                let either = join(inout p, start, step)?;
+                let highest = join(inout p, either, test)?;
+                total = add(inout p, highest, times)?;
+            } else {
+                let increment = add(inout p, step, test)?;
+                let worst = peak(in a, in p, f.params, increment)?;
+                let repeated = multiply(inout p, times, constant(worst))?;
+                let zero = add(inout p, start, test)?;
+                total = add(inout p, zero, repeated)?;
+            }
+        }
+    } else {
+        total = cost(in a, inout p, scope, f.body, depth)?;
+    }
+    if g.peak {
+        total = add(inout p, total, constant(1))?;
+    }
+    let _ = peak(in a, in p, f.params, total)?;
+    p.bindings.truncate(scope.first_binding);
+    Option::Some(total)
+}
+
+fn is_local(in a: Ast, in p: Proof, scope: Scope, name: u32) -> bool {
+    for i in scope.first_binding..p.bindings.len() {
+        if let Option::Some(local) = p.bindings.try_get(i) {
+            if local.name == name && local.effect == none() {
+                return true;
+            }
+        }
+    }
+    parameter(in a, scope.params, name).is_some()
+}
+
+fn cost_call(
+    in a: Ast,
+    inout p: Proof,
+    scope: Scope,
+    name: u32,
+    args: u32,
+    depth: u64
+) -> Option[Cost] {
+    let g = scope.meter;
+    if name == scope.resume {
+        return Option::Some(constant(0));
+    }
+    if is_local(in a, in p, scope, name) {
+        return Option::None;
+    }
+    if name == scope.name {
+        if p.edges != 0 || !predecessor(in a, scope, args) {
+            return Option::None;
+        }
+        p.edges = inc(p.edges);
+        return Option::Some(constant(0));
+    }
+    for i in 0..a.fns.len() {
+        let f = a.fns.at(i)?;
+        if f.name != name {
+            continue;
+        }
+        let row = a.effects.at(w(f.effects))?;
+        let mut summary = cost_function(in a, inout p, f, g, depth)?;
+        for j in 0..list_len(in a, row.instances) {
+            let effect = a.effect_nodes.at(w(list_at(in a, row.instances, j)))?;
+            if effect.name == g.effect && effect.label == g.label {
+                if let Option::Some(t) = annotation(in a, effect) {
+                    if g.exact && spells(in a, t.a, in BOUNDED_EFFECT_GRADE_NAME) {
+                        return Option::None;
+                    }
+                    if !spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME) {
+                        summary = ceiling(in a, inout p, f.params, t)?;
+                    }
+                }
+            }
+        }
+        let mut result = constant(summary.base);
+        for j in 0..summary.len {
+            let n = slope(in p, summary, j);
+            if n == 0 {
+                continue;
+            }
+            if j >= list_len(in a, args) {
+                return Option::None;
+            }
+            let arg = a.args.at(w(list_at(in a, args, j)))?;
+            let value = match term(in a, inout p, scope.params, arg.expr, 0) {
+                Option::Some(v) => v,
+                Option::None => {
+                    if g.exact {
+                        return Option::None;
+                    }
+                    let param = a.params.at(w(list_at(in a, f.params, j)))?;
+                    constant(maximum(in a, param)?)
+                },
+            };
+            let part = multiply(inout p, value, constant(n))?;
+            result = add(inout p, result, part)?;
+        }
+        return Option::Some(result);
+    }
+    let mut path = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(name), inout path);
+    let mut prefix = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(g.effect), inout prefix);
+    prefix.push_str(in "::");
+    if starts(in path.as_str(), in prefix.as_str()) {
+        if g.label != none() && g.exact {
+            return Option::None;
+        }
+        return Option::Some(constant(1));
+    }
+    for i in 0..a.effect_decls.len() {
+        let decl = a.effect_decls.at(i)?;
+        prefix.clear();
+        let _ = a.names.resolve_into(symbol_from_id(decl.name), inout prefix);
+        prefix.push_str(in "::");
+        if starts(in path.as_str(), in prefix.as_str()) {
+            return Option::Some(constant(g.primitive));
+        }
+    }
+    if starts(in path.as_str(), in WRAPPING_PREFIX)
+        || starts(in path.as_str(), in WIDEN_PREFIX)
+        || starts(in path.as_str(), in BIT_PREFIX)
+    {
+        return Option::Some(constant(g.primitive));
+    }
+    Option::None
+}
+
+fn labeled_call(in a: Ast, in p: Proof, scope: Scope, base: u32) -> Option[Cost] {
+    let receiver = expr_at(in a, base);
+    if receiver.kind != EX_NAME || is_local(in a, in p, scope, receiver.a) {
+        return Option::None;
+    }
+    let mut index = p.bindings.len();
+    while index > scope.first_binding {
+        index = index -% 1;
+        let local = p.bindings.try_get(index)?;
+        if local.name != receiver.a {
+            continue;
+        }
+        for i in 0..a.effect_decls.len() {
+            if a.effect_decls.at(i)?.name == local.effect {
+                let g = scope.meter;
+                if g.label == local.name && g.effect == local.effect {
+                    return Option::Some(constant(1));
+                }
+                return Option::Some(constant(g.primitive));
+            }
+        }
+        return Option::None;
+    }
+    Option::None
+}
+
+// For a one-shot handler the continuation contributes only to the body
+// charge. The operation count scales the largest local clause overhead.
+fn handle_cost(in a: Ast, inout p: Proof, frame: Scope, e: ExprNode, next: u64) -> Option[Cost] {
+    let mut scope = frame;
+    if e.e == 0 {
+        return Option::None;
+    }
+    let effect = a.effect_nodes.at(w(e.a))?;
+    let mut declared = false;
+    for i in 0..a.effect_decls.len() {
+        let decl = a.effect_decls.at(i)?;
+        if decl.name == effect.name {
+            // Only a linear operation guarantees exactly one resumption.
+            if scope.meter.exact
+                && (!decl
+                    .linear || (scope.meter.effect == effect.name
+                        && scope.meter.label == effect.label))
+            {
+                return Option::None;
+            }
+            declared = true;
+            break;
+        }
+    }
+    let mark = p.bindings.len();
+    if !declared || (e.b != none() && !bind(in a, inout p, scope, e.b)) {
+        return Option::None;
+    }
+    p.bindings.truncate(mark);
+    scope.decreasing = none();
+    let initial = cost(in a, inout p, scope, e.c, next)?;
+    if effect.label != none() {
+        p.bindings.push(Binding { name: effect.label, effect: effect.name });
+    }
+    let work = cost(in a, inout p, scope, e.d, next)?;
+    let mut counter = scope;
+    counter
+        .meter = Grade {
+            effect: effect.name,
+            label: effect.label,
+            primitive: 0,
+            peak: false,
+            exact: scope.meter.exact
+        };
+    let count = cost(in a, inout p, counter, e.d, next)?;
+    p.bindings.truncate(mark);
+    let mut overhead = constant(0);
+    let mut returned = constant(0);
+    for i in 0..list_len(in a, e.e) {
+        let clause = a.clauses.at(w(list_at(in a, e.e, i)))?;
+        let mut arm = scope;
+        let len = list_len(in a, clause.pats);
+        for j in 0..len {
+            if !bind(in a, inout p, scope, list_at(in a, clause.pats, j)) {
+                return Option::None;
+            }
+        }
+        if i == 0 {
+            returned = cost(in a, inout p, arm, clause.body, next)?;
+        } else {
+            if len == 0 {
+                return Option::None;
+            }
+            let k = pat_at(in a, list_at(in a, clause.pats, len -% 1));
+            arm.resume = if k.kind == PAT_BIND { k.a } else { none() };
+            let local = cost(in a, inout p, arm, clause.body, next)?;
+            overhead = if i == 1 {
+                local
+            } else {
+                branch(inout p, scope.meter, overhead, local)?
+            };
+        }
+        p.bindings.truncate(mark);
+    }
+    if scope.meter.peak {
+        // Body, stacked non-tail resumptions, and the return clause may
+        // overlap. State initialization finishes before the body starts.
+        let frame = constant(1);
+        let arm = add(inout p, overhead, frame)?;
+        let clauses = multiply(inout p, count, arm)?;
+        let body = add(inout p, work, frame)?;
+        let nested = add(inout p, body, clauses)?;
+        let end = add(inout p, returned, frame)?;
+        let total = add(inout p, nested, end)?;
+        return join(inout p, initial, total);
+    }
+    let extra = multiply(inout p, count, overhead)?;
+    let body = add(inout p, initial, work)?;
+    let clauses = add(inout p, extra, returned)?;
+    add(inout p, body, clauses)
+}
+
+fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[Cost] {
+    if id == none() {
+        return Option::Some(constant(0));
+    }
+    if depth >= MAX_DEPTH || p.left == 0 {
+        return Option::None;
+    }
+    p.left = p.left -% 1;
+    let next = inc(depth);
+    let g = scope.meter;
+    let e = expr_at(in a, id);
+    if e.kind == EX_LITERAL || e.kind == EX_NAME {
+        return Option::Some(constant(0));
+    }
+    if e.kind == EX_HANDLE {
+        return handle_cost(in a, inout p, scope, e, next);
+    }
+    if e.kind == EX_CALL {
+        let callee = expr_at(in a, e.a);
+        let mut total = if callee.kind == EX_NAME {
+            cost_call(in a, inout p, scope, callee.a, e.c, next)?
+        } else if callee.kind == EX_FIELD {
+            labeled_call(in a, in p, scope, callee.a)?
+        } else {
+            return Option::None;
+        };
+        for i in 0..list_len(in a, e.c) {
+            let arg = a.args.at(w(list_at(in a, e.c, i)))?;
+            let part = cost(in a, inout p, scope, arg.expr, next)?;
+            total = seq(inout p, g, total, part)?;
+        }
+        return Option::Some(total);
+    }
+    if e.kind == EX_IF {
+        let test = cost(in a, inout p, scope, e.a, next)?;
+        let yes = cost(in a, inout p, scope, e.b, next)?;
+        let no = cost(in a, inout p, scope, e.c, next)?;
+        let arms = branch(inout p, g, yes, no)?;
+        return seq(inout p, g, test, arms);
+    }
+    if e.kind == EX_MATCH || e.kind == EX_STRUCT {
+        let mut amount = constant(0);
+        for i in 0..(list_len(in a, e.b) / PAIR_WORDS) {
+            let value = list_at(in a, e.b, inc(i *% PAIR_WORDS));
+            let mark = p.bindings.len();
+            if e.kind == EX_MATCH
+                && !bind(in a, inout p, scope, list_at(in a, e.b, i *% PAIR_WORDS))
+            {
+                return Option::None;
+            }
+            let part = cost(in a, inout p, scope, value, next)?;
+            p.bindings.truncate(mark);
+            if e.kind == EX_MATCH {
+                amount = if i == 0 {
+                    part
+                } else {
+                    branch(inout p, g, amount, part)?
+                };
+            } else {
+                amount = seq(inout p, g, amount, part)?;
+            }
+        }
+        if e.kind == EX_STRUCT {
+            return Option::Some(amount);
+        }
+        if e.b == 0 {
+            return Option::None;
+        }
+        let head = cost(in a, inout p, scope, e.a, next)?;
+        return seq(inout p, g, amount, head);
+    }
+    if e.kind == EX_FOR {
+        let range = expr_at(in a, e.b);
+        if range.kind != EX_RANGE {
+            return Option::None;
+        }
+        let lo = term(in a, inout p, scope.params, range.a, 0)?;
+        let hi = term(in a, inout p, scope.params, range.b, 0)?;
+        let trips = if hi.len == 0 && lo.len == 0 && hi.base < lo.base {
+            constant(0)
+        } else {
+            let span = minus(inout p, hi, lo)?;
+            add(inout p, span, constant(w(range.c)))?
+        };
+        let count = peak(in a, in p, scope.params, trips)?;
+        let setup = cost(in a, inout p, scope, e.b, next)?;
+        let mark = p.bindings.len();
+        if !bind(in a, inout p, scope, e.a) {
+            return Option::None;
+        }
+        let mut nested = scope;
+        nested.decreasing = none();
+        let body = cost(in a, inout p, nested, e.c, next)?;
+        p.bindings.truncate(mark);
+        let scaled = if g.peak && count != 0 {
+            body
+        } else {
+            multiply(inout p, body, trips)?
+        };
+        return seq(inout p, g, setup, scaled);
+    }
+    if e.kind == EX_BLOCK || e.kind == EX_TUPLE {
+        let mark = p.bindings.len();
+        let mut total = constant(0);
+        for i in 0..list_len(in a, e.a) {
+            let elem = list_at(in a, e.a, i);
+            let part = if e.kind == EX_BLOCK {
+                let stmt = a.stmts.at(w(elem))?;
+                let value = cost(in a, inout p, scope, stmt.value, next)?;
+                if stmt.kind == STMT_LET && !bind(in a, inout p, scope, stmt.pat) {
+                    return Option::None;
+                }
+                value
+            } else {
+                cost(in a, inout p, scope, elem, next)?
+            };
+            total = seq(inout p, g, total, part)?;
+        }
+        if e.kind == EX_TUPLE {
+            return Option::Some(total);
+        }
+        let tail = cost(in a, inout p, scope, e.b, next)?;
+        p.bindings.truncate(mark);
+        return seq(inout p, g, total, tail);
+    }
+    if e.kind == EX_BINARY || e.kind == EX_ASSIGN {
+        let x = cost(in a, inout p, scope, e.b, next)?;
+        let mut y = cost(in a, inout p, scope, e.c, next)?;
+        if e.kind == EX_ASSIGN && spells(in a, e.a, in PLAIN_ASSIGN) {
+            return seq(inout p, g, x, y);
+        }
+        if spells(in a, e.a, in "&&") || spells(in a, e.a, in "||") {
+            y = branch(inout p, g, constant(0), y)?;
+        }
+        let both = seq(inout p, g, x, y)?;
+        return seq(inout p, g, constant(g.primitive), both);
+    }
+    if e.kind == EX_UNARY {
+        let value = cost(in a, inout p, scope, e.b, next)?;
+        return seq(inout p, g, constant(g.primitive), value);
+    }
+    if e.kind == EX_FIELD {
+        return cost(in a, inout p, scope, e.a, next);
+    }
+    if e.kind == EX_RANGE || e.kind == EX_INDEX {
+        let x = cost(in a, inout p, scope, e.a, next)?;
+        let y = cost(in a, inout p, scope, e.b, next)?;
+        return seq(inout p, g, x, y);
+    }
+    Option::None
+}
+
+fn meter_only(in a: Ast, name: u32) -> bool {
+    if !spells(in a, name, in STACK)
+        && !spells(in a, name, in REGION)
+        && !spells(in a, name, in FUEL)
+    {
+        return false;
+    }
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(decl) = a.effect_decls.at(i) {
+            if decl.name == name {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn validate(in a: Ast, f: FnNode, entry: EffectNode, t: TypeNode) -> Option[Problem] {
+    let peak = spells(in a, entry.name, in STACK);
+    let time = spells(in a, entry.name, in TIME);
+    let exact = !spells(in a, t.a, in BOUNDED_EFFECT_GRADE_NAME);
+    if (peak && exact)
+        || (time && !exact)
+        || (meter_only(in a, entry.name) && list_len(in a, entry.args) != 1)
+    {
+        return failure(Reason::InvalidGrade, f.start, f.end);
+    }
+    let g = Grade {
+        effect: entry.name,
+        label: entry.label,
+        peak,
+        exact,
+        primitive: if time || spells(in a, entry.name, in FUEL) {
+            1
+        } else {
+            0
+        }
+    };
+    let inferred = spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME);
+    let mut p = proof();
+    let limit = if inferred {
+        constant(0)
+    } else {
+        match ceiling(in a, inout p, f.params, t) {
+            Option::Some(x) => x,
+            Option::None => return failure(Reason::Bound, f.start, f.end),
+        }
+    };
+    let observed = match cost_function(in a, inout p, f, g, 0) {
+        Option::Some(x) => x,
+        Option::None => return failure(Reason::Cost, f.start, f.end),
+    };
+    if !inferred {
+        let admitted = if exact {
+            same_cost(in p, observed, limit)
+        } else {
+            match excess(in a, in p, f.params, observed, limit) {
+                Option::Some(x) => x <= limit.base,
+                Option::None => false,
+            }
+        };
+        if !admitted {
+            return failure(Reason::Exceeded, f.start, f.end);
+        }
+    }
+    Option::None
+}
+
+// Validate every contract against the original program before removing any
+// annotations. Erasure preserves labels, true type arguments and row tails.
+pub fn grades(inout a: Ast) -> Option[Problem] {
+    for i in 0..a.fns.len() {
+        let f = a.fns.at(i)?;
+        let row = a.effects.at(w(f.effects))?;
+        for j in 0..list_len(in a, row.instances) {
+            let entry = a.effect_nodes.at(w(list_at(in a, row.instances, j)))?;
+            if let Option::Some(t) = annotation(in a, entry) {
+                for k in 0..j {
+                    let other = a.effect_nodes.at(w(list_at(in a, row.instances, k)))?;
+                    if other.name == entry.name && other.label == entry.label {
+                        return failure(Reason::InvalidGrade, f.start, f.end);
+                    }
+                }
+                if row.tail != none() || f.body == none() {
+                    return failure(Reason::Cost, f.start, f.end);
+                }
+                let problem = validate(in a, f, entry, t);
+                if problem.is_some() {
+                    return problem;
+                }
+            }
+        }
+    }
+    for i in 0..a.effects.len() {
+        let mut row = a.effects.at(i)?;
+        let mut kept = ChunkSeq::new[u32]();
+        let mut changed = false;
+        for j in 0..list_len(in a, row.instances) {
+            let id = list_at(in a, row.instances, j);
+            let mut effect = a.effect_nodes.at(w(id))?;
+            if annotation(in a, effect).is_some() {
+                let mut checked = false;
+                for k in 0..a.fns.len() {
+                    if w(a.fns.at(k)?.effects) == i {
+                        checked = true;
+                        break;
+                    }
+                }
+                if !checked {
+                    return failure(Reason::Cost, 0, 0);
+                }
+                if meter_only(in a, effect.name) {
+                    changed = true;
+                    continue;
+                }
+                let first = a.pool.len();
+                for k in 0..(list_len(in a, effect.args) -% 1) {
+                    let value = list_at(in a, effect.args, k);
+                    a.pool.push(value);
+                }
+                effect.args = finish_list(inout a, first);
+                a.effect_nodes.set(idx_from_raw[EffectNode](id), effect);
+            }
+            kept.push(id);
+        }
+        if changed {
+            let first = a.pool.len();
+            for j in 0..kept.len() {
+                a.pool.push(kept.try_get(j)?);
+            }
+            row.instances = finish_list(inout a, first);
+            a.effects.set(idx_from_raw[EffectsNode](n32(i)), row);
+        }
+    }
+    Option::None
+}

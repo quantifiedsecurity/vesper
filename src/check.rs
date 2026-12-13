@@ -1,6 +1,7 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 mod bindings;
 mod bitwuzla;
+mod clock_ops;
 mod clock_quotient;
 mod contracts;
 pub use contracts::Contracts;
@@ -1066,12 +1067,24 @@ impl CheckedCompilation {
 }
 
 fn check_module(module: &Module, retained: Option<&mut Option<crate::ir::Program>>) -> Checked {
-    if let Some(diagnostic) = clock_quotient::check_quotient(module).or_else(|| {
-        module.trait_bounds.iter().find_map(|bound| {
-            clock_quotient::check_clock_bound(bound)
-                .or_else(|| refinements::check_where_predicate(bound))
-        })
-    }) {
+    if clock_quotient::present(module) || resource_grades::present(module) {
+        let mut prepared = module.clone();
+        let result = clock_quotient::elaborate(&mut prepared)
+            .and_then(|()| resource_grades::elaborate(&mut prepared));
+        return match result {
+            Ok(()) => check_module(&prepared, retained),
+            Err(diagnostic) => Checked {
+                world: World::default(),
+                diagnostics: vec![diagnostic],
+                expression_types: TypeMap::new(),
+            },
+        };
+    }
+    if let Some(diagnostic) = module
+        .trait_bounds
+        .iter()
+        .find_map(refinements::check_where_predicate)
+    {
         return Checked {
             world: World::default(),
             diagnostics: vec![diagnostic],
@@ -1842,7 +1855,7 @@ impl Checker<'_> {
             return;
         }
         if self.check_refinements(t, &span)
-            || self.check_clock_quotient(t, &span)
+            || self.check_clock_quotient(t, g, &span)
             || self.check_modes_4axis(t, &span)
         {
             return;
@@ -1978,7 +1991,7 @@ impl Checker<'_> {
                 .last()
                 .is_some_and(|grade| is_effect_grade(grade.name()))
         }) {
-            self.check_resource_grades();
+            self.error("E1594", "resource grade requires a function body", span);
             return;
         }
         if let Some(row) = &effects.tail
@@ -2206,6 +2219,10 @@ impl Checker<'_> {
     }
     fn expect_type(&mut self, expected: &Type, actual: &Type, span: Span) {
         if !compatible(expected, actual) {
+            if let Some(d) = clock_ops::mismatch(expected, actual, span.clone()) {
+                self.diagnostics.push(d);
+                return;
+            }
             if let Some(d) = crate::regions::mismatch(expected, actual, span.clone()) {
                 self.diagnostics.push(d);
                 return;
@@ -2334,6 +2351,14 @@ impl Checker<'_> {
         }
         let ty = self.place_type(&b.ty, &p.path).unwrap_or_else(|| {
             transfer_allowed = false;
+            if self.private_representation(&b.ty, &p.path) {
+                self.error(
+                    clock_quotient::CODE,
+                    clock_quotient::PRIVATE_ACCESS,
+                    span.clone(),
+                );
+                return Type::Infer;
+            }
             self.error(
                 "E0202",
                 format!("unknown field in '{}'", p.display()),
@@ -2651,6 +2676,14 @@ impl Checker<'_> {
                     self.world
                         .field(&t, std::slice::from_ref(f))
                         .unwrap_or_else(|| {
+                            if self.private_representation(&t, std::slice::from_ref(f)) {
+                                self.error(
+                                    clock_quotient::CODE,
+                                    clock_quotient::PRIVATE_ACCESS,
+                                    e.span.clone(),
+                                );
+                                return Type::Infer;
+                            }
                             self.error("E0202", "unknown field", e.span.clone());
                             Type::Infer
                         })
@@ -3601,6 +3634,18 @@ impl Checker<'_> {
             self.error("E0201", format!("unknown constructor '{name}'"), span);
             return Type::Infer;
         };
+        if v.fields
+            .iter()
+            .any(|f| f.name == clock_quotient::REPRESENTATION)
+            && !matches!(fields.as_slice(), [(n, _)] if n == clock_quotient::REPRESENTATION)
+        {
+            self.error(
+                clock_quotient::CODE,
+                clock_quotient::PRIVATE_CONSTRUCTOR,
+                span,
+            );
+            return Type::Infer;
+        }
         if crate::fip::active(self.world) && a.name == crate::fip::BOX_TYPE {
             self.error(
                 "E0800",

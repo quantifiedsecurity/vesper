@@ -1,0 +1,393 @@
+// Runtime clock primitives. A feedback step observes exactly the previous
+// iteration's payload. Its signature requires a closed, copy function.
+use self::{
+    Ast, ExprNode, FnNode, ItemNode, ParamNode, PatNode, expr_at, list_len, list_at, none, type_at,
+    pat_at, EX_BLOCK, type_name, EX_CALL, EX_UNARY, EX_NAME, EX_FIELD, LATER_TYPE_NAME,
+    GHOST_ARG_OPERATOR, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR, GHOST_DECL_NAME
+};
+use self::contracts::{spells, clock_bound, named, singleton, Problem, Reason, failure};
+use self::generators::{
+    EX_INDEX, EX_CLOSURE, EX_STRUCT, FN_ITEM, NO_AST_MODE, EX_MATCH, EX_FOR, EX_HANDLE, STMT_LET,
+    collect_pattern_bindings
+};
+use self::generator_types::{COPY_AST_MODE, generator_local_mode};
+use self::lower::{lower_source};
+use self::merge::{copy_function_into};
+use @vesper/check-data::util::{n32, w, u32_at};
+use @vesper-std/arena::{idx_from_raw};
+
+pub const PAYLOAD: Str = "$delayed";
+const DELAY: Str = "delay";
+const FORCE: Str = "force_tick";
+const FIX: Str = "guarded_fix";
+const MAKE: Str = "$clock_delay";
+const OPEN: Str = "$clock_force_tick";
+const DRIVE: Str = "$clock_guarded_fix";
+const DRIVER_PARAMETERS: u64 = 3;
+const STEP: u64 = 2;
+const WRAP_ADD: Str = "wrapping_add";
+const WRAP_MUL: Str = "wrapping_mul";
+const WRAP_SUB: Str = "wrapping_sub";
+const OPERATIONS: Str = "fn delay[k: clock, T: mod affine](sink value: T) -> Later[k, T] { Payload { inner: value } }\nfn force_tick[k: clock, T: mod affine](sink previous: Later[k, T]) -> T { previous.inner }\nfn guarded_fix[k: clock, T: mod copy](seed: T, ticks: u64, step: copy fn(Later[k, T]) -> T) -> T {\n    let mut state_value = seed;\n    for i in 0..ticks {\n        let previous: Later[k, T] = Payload { inner: state_value };\n        state_value = step(previous);\n    }\n    state_value\n}";
+
+fn internal(in a: Ast, name: u32) -> Str {
+    if spells(in a, name, in DELAY) {
+        MAKE
+    } else if spells(in a, name, in FORCE) {
+        OPEN
+    } else if spells(in a, name, in FIX) {
+        DRIVE
+    } else {
+        ""
+    }
+}
+
+pub fn scope(in a: Ast, e: ExprNode) -> Option[FnNode] {
+    for i in 0..a.fns.len() {
+        let f = a.fns.at(i)?;
+        if f.start <= e.start && f.end >= e.end && f.body != none() {
+            return Option::Some(f);
+        }
+    }
+    Option::None
+}
+
+fn ghost(in a: Ast, f: FnNode, call: ExprNode) -> bool {
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(w(u32_at(in a.m_bounds, i))) {
+            if b.owner == f.name {
+                if let Option::Some(tr) = a.trait_refs.at(w(b.trait_ref)) {
+                    if spells(in a, tr.name, in GHOST_DECL_NAME) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_UNARY
+            && e.start <= call.start
+            && e.end >= call.end
+            && (spells(in a, e.a, in GHOST_ARG_OPERATOR)
+                || spells(in a, e.a, in GHOST_LET_OPERATOR)
+                || spells(in a, e.a, in GHOST_EXPR_OPERATOR))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parameter_named(in a: Ast, params: u32, name: u32) -> bool {
+    for i in 0..list_len(in a, params) {
+        if let Option::Some(p) = a.params.at(w(list_at(in a, params, i))) {
+            if p.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn binds_name(in a: Ast, pat: u32, name: u32) -> bool {
+    let mut bindings = ChunkSeq::new[u32]();
+    collect_pattern_bindings(in a, pat, inout bindings);
+    for i in 0..bindings.len() {
+        if pat_at(in a, bindings.try_get(i).unwrap_or(none())).a == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn encloses(outer: ExprNode, inner: ExprNode) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+const ARM_WORDS: u64 = 2;
+
+// An indirect call cannot borrow a proof from a same-named declaration.
+// Only bindings visible at the callee count, including enclosing captures.
+fn local_callee(in a: Ast, op: ExprNode) -> bool {
+    let Option::Some(f) = scope(in a, op) else {
+        return true;
+    };
+    if parameter_named(in a, f.params, op.a) {
+        return true;
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if !encloses(e, op) {
+            continue;
+        }
+        if e.kind == EX_CLOSURE && parameter_named(in a, e.a, op.a) {
+            return true;
+        }
+        if e.kind == EX_BLOCK {
+            for j in 0..list_len(in a, e.a) {
+                let Option::Some(s) = a.stmts.at(w(list_at(in a, e.a, j))) else {
+                    return true;
+                };
+                if s.kind == STMT_LET
+                    && expr_at(in a, s.value).end <= op.start
+                    && binds_name(in a, s.pat, op.a)
+                {
+                    return true;
+                }
+            }
+        }
+        if e.kind == EX_FOR && encloses(expr_at(in a, e.c), op) && binds_name(in a, e.a, op.a) {
+            return true;
+        }
+        if e.kind == EX_MATCH {
+            for j in 0..(list_len(in a, e.b) / ARM_WORDS) {
+                let at = j *% ARM_WORDS;
+                if encloses(expr_at(in a, list_at(in a, e.b, at +% 1)), op)
+                    && binds_name(in a, list_at(in a, e.b, at), op.a)
+                {
+                    return true;
+                }
+            }
+        }
+        if e.kind == EX_HANDLE {
+            for j in 0..list_len(in a, e.e) {
+                let Option::Some(c) = a.clauses.at(w(list_at(in a, e.e, j))) else {
+                    return true;
+                };
+                if encloses(expr_at(in a, c.body), op) {
+                    for k in 0..list_len(in a, c.pats) {
+                        if binds_name(in a, list_at(in a, c.pats, k), op.a) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Check the instantaneous part of the step graph. A call to a visiting
+// definition closes a cycle without traversing the driver's delay.
+fn dependencies(in a: Ast, body: ExprNode, inout state: ChunkSeq[u8]) -> bool {
+    for i in 0..a.exprs.len() {
+        let call = expr_at(in a, n32(i));
+        if call.kind != EX_CALL || call.start < body.start || call.end > body.end {
+            continue;
+        }
+        let op = expr_at(in a, call.a);
+        if op.kind == EX_INDEX && internal(in a, expr_at(in a, op.a).a) != "" {
+            continue;
+        }
+        if op.kind != EX_NAME || local_callee(in a, op) {
+            return false;
+        }
+        if spells(in a, op.a, in OPEN) || spells(in a, op.a, in MAKE) {
+            continue;
+        }
+        let mut resolved = false;
+        for j in 0..a.fns.len() {
+            let Option::Some(f) = a.fns.at(j) else {
+                return false;
+            };
+            if f.name != op.a {
+                continue;
+            }
+            resolved = true;
+            let Option::Some(row) = a.effects.at(w(f.effects)) else {
+                return false;
+            };
+            if row.instances != 0 || row.tail != none() || f.body == none() {
+                return false;
+            }
+            let seen = state.try_get(j).unwrap_or(0);
+            if seen == VISITING {
+                return false;
+            }
+            if seen != COMPLETE {
+                state.try_set(j, VISITING);
+                if !dependencies(in a, expr_at(in a, f.body), inout state) {
+                    return false;
+                }
+                state.try_set(j, COMPLETE);
+            }
+        }
+        // An operation or indirect call without a checked definition
+        // cannot witness a closed empty row.
+        if !resolved
+            && !spells(in a, op.a, in WRAP_ADD)
+            && !spells(in a, op.a, in WRAP_MUL)
+            && !spells(in a, op.a, in WRAP_SUB)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+const VISITING: u8 = 1;
+const COMPLETE: u8 = 2;
+
+fn step_ok(in a: Ast, f: FnNode, call: ExprNode, clock: u32) -> bool {
+    if list_len(in a, call.c) != DRIVER_PARAMETERS {
+        return false;
+    }
+    let Option::Some(arg) = a.args.at(w(list_at(in a, call.c, STEP))) else {
+        return false;
+    };
+    let closure = expr_at(in a, arg.expr);
+    if closure.kind != EX_CLOSURE || list_len(in a, closure.a) != 1 {
+        return false;
+    }
+    let mode = wrapping_u8(w(closure.b));
+    let Option::Some(row) = a.effects.at(w(closure.d)) else {
+        return false;
+    };
+    if (mode != COPY_AST_MODE && mode != NO_AST_MODE) || row.instances != 0 || row.tail != none() {
+        return false;
+    }
+    let Option::Some(previous) = a.params.at(w(list_at(in a, closure.a, 0))) else {
+        return false;
+    };
+    let ty = type_at(in a, previous.ty);
+    if !spells(in a, ty.a, in LATER_TYPE_NAME)
+        || type_name(in a, list_at(in a, ty.b, 0)) != clock
+        || generator_local_mode(in a, f.generics, list_at(in a, ty.b, 1)) != COPY_AST_MODE
+    {
+        return false;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let Option::Some(p) = a.params.at(w(list_at(in a, f.params, i))) else {
+            return false;
+        };
+        if p.name == previous.name
+            || generator_local_mode(in a, f.generics, p.ty) == COPY_AST_MODE
+        {
+            continue;
+        }
+        for j in 0..a.exprs.len() {
+            let read = expr_at(in a, n32(j));
+            if read.kind == EX_NAME
+                && read.a == p.name
+                && read.start >= closure.start
+                && read.end <= closure.end
+            {
+                return false;
+            }
+        }
+    }
+    let mut state = ChunkSeq::new[u8]();
+    state.resize(a.fns.len(), 0);
+    dependencies(in a, expr_at(in a, closure.e), inout state)
+}
+
+fn install(inout a: Ast, base: u32) {
+    let templates = lower_source(in OPERATIONS);
+    let later = a.names.intern(in LATER_TYPE_NAME).id();
+    let field = a.names.intern(in PAYLOAD).id();
+    let expressions = a.exprs.len();
+    let patterns = a.pats.len();
+    let params = a.params.len();
+    for i in 0..templates.ast.fns.len() {
+        if let Option::Some(source) = templates.ast.fns.at(i) {
+            let name = internal(in templates.ast, source.name);
+            if let Option::Some(op) = a.names.lookup(in name) {
+                let node = copy_function_into(inout a, in templates.ast, n32(i));
+                if let Option::Some(f) = a.fns.at(w(node)) {
+                    let mut helper = f;
+                    helper.name = op.id();
+                    helper.start = f.start +% base;
+                    helper.end = f.end +% base;
+                    a.fns.set(idx_from_raw[FnNode](node), helper);
+                    let item = a.items.alloc(ItemNode { kind: FN_ITEM, node }).raw();
+                    a.m_items.push(item);
+                }
+            }
+        }
+    }
+    for i in expressions..a.exprs.len() {
+        let mut e = expr_at(in a, n32(i));
+        e.start = e.start +% base;
+        e.end = e.end +% base;
+        if e.kind == EX_STRUCT {
+            e.a = later;
+            if let Option::Some(fields) = a.lists.at(w(e.b)) {
+                a.pool.try_set(w(fields.first), field);
+            }
+        } else if e.kind == EX_FIELD {
+            e.b = field;
+        }
+        a.exprs.set(idx_from_raw[ExprNode](n32(i)), e);
+    }
+    for i in patterns..a.pats.len() {
+        if let Option::Some(p) = a.pats.at(i) {
+            let mut pat = p;
+            pat.start = p.start +% base;
+            pat.end = p.end +% base;
+            a.pats.set(idx_from_raw[PatNode](n32(i)), pat);
+        }
+    }
+    for i in params..a.params.len() {
+        if let Option::Some(p) = a.params.at(i) {
+            let mut param = p;
+            param.start = p.start +% base;
+            param.end = p.end +% base;
+            a.params.set(idx_from_raw[ParamNode](n32(i)), param);
+        }
+    }
+}
+
+pub fn clock_calls(inout a: Ast) -> Option[Problem] {
+    let mut base: u32 = 0;
+    let mut used = false;
+    for i in 0..a.fns.len() {
+        let f = a.fns.at(i)?;
+        if f.end > base {
+            base = f.end;
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let mut call = expr_at(in a, n32(i));
+        if call.kind != EX_CALL {
+            continue;
+        }
+        let mut op = expr_at(in a, call.a);
+        if op.kind != EX_INDEX {
+            continue;
+        }
+        let target = expr_at(in a, op.a);
+        let clock = expr_at(in a, op.b);
+        if target.kind != EX_NAME || clock.kind != EX_NAME {
+            continue;
+        }
+        let name = internal(in a, target.a);
+        if name == "" {
+            continue;
+        }
+        let Option::Some(f) = scope(in a, call) else {
+            return failure(Reason::OperationClock, op.start, op.end);
+        };
+        if !clock_bound(in a, f.name, clock.a) {
+            return failure(Reason::OperationClock, op.start, op.end);
+        }
+        if name != MAKE && ghost(in a, f, call) {
+            return failure(Reason::GhostForce, call.start, call.end);
+        }
+        if name == DRIVE && !step_ok(in a, f, call, clock.a) {
+            return failure(Reason::Step, call.start, call.end);
+        }
+        op.kind = EX_NAME;
+        op.a = a.names.intern(in name).id();
+        op.b = none();
+        a.exprs.set(idx_from_raw[ExprNode](call.a), op);
+        let ty = named(inout a, clock.a, 0);
+        call.b = singleton(inout a, ty);
+        a.exprs.set(idx_from_raw[ExprNode](n32(i)), call);
+        used = true;
+    }
+    if used {
+        install(inout a, base);
+    }
+    Option::None
+}

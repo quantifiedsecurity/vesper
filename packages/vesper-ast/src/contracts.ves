@@ -1,0 +1,481 @@
+// Source contracts are checked on a private AST, after parsing and before
+// ordinary effect arity, nominal type inference and ownership checking.
+use self::{
+    Ast, AdtNode, FieldNode, VariantNode, GenericNode, ItemNode, FnNode, ImplNode, TypeNode,
+    ExprNode, ListRef, list_at, list_len, expr_at, lit_at, type_at, type_name, none,
+    CLOCK_BOUND_TYPE_NAME, QUOTIENT_TYPE_NAME, LATER_TYPE_NAME, EXACT_EFFECT_GRADE_NAME,
+    BOUNDED_EFFECT_GRADE_NAME, EQUALITY_EFFECT_GRADE_NAME, TYPE_NAMED, TYPE_TUPLE, EX_BLOCK,
+    EX_NAME, EX_FIELD, EX_IF, TYPE_FUNCTION, FUNCTION_PARAM_TYPE, FUNCTION_PARAM_WORDS
+};
+use self::generators::{
+    ADT_ITEM, AFFINE_AST_MODE, LINEAR_AST_MODE, NO_AST_MODE, EX_STRUCT, STMT_LET, EX_CLOSURE
+};
+use self::generator_types::{COPY_AST_MODE, generator_local_mode};
+use self::resource_grades::{grades};
+use self::clock_ops::{clock_calls, scope, PAYLOAD};
+use self::quotient_proofs::{equivalence, respects};
+use @vesper/check-data::util::{n32, w, u32_at};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+use @vesper/front::parse::{MODE_COPY_BIT, MODE_AFFINE_BIT, MODE_LINEAR_BIT};
+
+pub copy enum Reason {
+    InvalidGrade,
+    Bound,
+    Cost,
+    Exceeded,
+    Clock,
+    ClockArity,
+    OperationClock,
+    DifferentClock,
+    GhostForce,
+    Step,
+    PrivateRepr,
+    LinearPayload,
+    Relation,
+    QuotientOperation,
+    Mode
+}
+
+pub copy struct Problem {
+    reason: Reason,
+    start: u32,
+    end: u32
+}
+
+pub fn problem_code(reason: Reason) -> Str {
+    match reason {
+        Reason::InvalidGrade | Reason::Bound | Reason::Cost | Reason::Exceeded => "E1594",
+        _ => "E1598",
+    }
+}
+
+pub fn problem_message(reason: Reason) -> Str {
+    match reason {
+        Reason::InvalidGrade => "invalid or duplicate resource grade",
+        Reason::Bound => "resource grade needs a finite nonnegative bound",
+        Reason::Cost => "cannot infer a finite resource grade",
+        Reason::Exceeded => "inferred resource grade violates the declared contract",
+        Reason::Clock => "Later requires a clock bound in this scope",
+        Reason::ClockArity => "Later expects a clock and a payload",
+        Reason::OperationClock => "clock operation requires a clock bound in this scope",
+        Reason::GhostForce => "ghost forcing requires universal quantification and a fresh clock",
+        Reason::Step => "guarded_fix needs a pure copy step with no instantaneous cycle",
+        Reason::DifferentClock => "a delayed value cannot change its clock",
+        Reason::LinearPayload => "Later cannot delay a linear payload",
+        Reason::Relation => "quotient needs a pure equivalence relation on its representation",
+        Reason::QuotientOperation => "quotient operation needs a verified congruence certificate",
+        Reason::Mode => "invalid quotient usage mode",
+        Reason::PrivateRepr => "only a checked quotient operation can construct a representative",
+    }
+}
+
+pub fn failure(reason: Reason, start: u32, end: u32) -> Option[Problem] {
+    Option::Some(Problem { reason, start, end })
+}
+
+pub fn spells(in a: Ast, name: u32, in text: Str) -> bool {
+    name != none() && a.names.symbol_eq(symbol_from_id(name), in text)
+}
+
+pub fn finish_list(inout a: Ast, first: u64) -> u32 {
+    if first == a.pool.len() {
+        return 0;
+    }
+    let list = ListRef { first: n32(first), len: n32(a.pool.len() -% first) };
+    a.lists.alloc(list).raw()
+}
+
+pub fn singleton(inout a: Ast, id: u32) -> u32 {
+    let first = a.pool.len();
+    a.pool.push(id);
+    finish_list(inout a, first)
+}
+
+pub fn named(inout a: Ast, name: u32, args: u32) -> u32 {
+    a.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: args, c: 0, d: 0 }).raw()
+}
+
+fn record(inout a: Ast, name: u32, generics: u32, mode: u8, field: u32, ty: u32) {
+    let field_id = a.fields
+        .alloc(FieldNode { name: field, ty, modality: NO_AST_MODE, temperature: 0 })
+        .raw();
+    let fields = singleton(inout a, field_id);
+    let variant = a.variants.alloc(VariantNode { name, fields, named: true }).raw();
+    let variants = singleton(inout a, variant);
+    let node = a.adts
+        .alloc(AdtNode {
+            name,
+            mode,
+            generics,
+            variants,
+            is_enum: false,
+            tiled: false,
+            tile_width: 0,
+            wire: false,
+            start: 0,
+            end: 0
+        })
+        .raw();
+    let item = a.items.alloc(ItemNode { kind: ADT_ITEM, node }).raw();
+    a.m_items.push(item);
+}
+
+pub fn clock_bound(in a: Ast, owner: u32, clock: u32) -> bool {
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(w(u32_at(in a.m_bounds, i))) {
+            if b.owner == owner && b.param == clock {
+                if let Option::Some(tr) = a.trait_refs.at(w(b.trait_ref)) {
+                    if spells(in a, tr.name, in CLOCK_BOUND_TYPE_NAME) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+const LATER_ARITY: u64 = 2;
+
+fn check_type(
+    in a: Ast,
+    owner: u32,
+    generics: u32,
+    id: u32,
+    start: u32,
+    end: u32
+) -> Option[Problem] {
+    let ty = type_at(in a, id);
+    if ty.kind == TYPE_NAMED && spells(in a, ty.a, in LATER_TYPE_NAME) {
+        if list_len(in a, ty.b) != LATER_ARITY {
+            return failure(Reason::ClockArity, start, end);
+        }
+        let clock = type_at(in a, list_at(in a, ty.b, 0));
+        if clock.kind != TYPE_NAMED || clock.b != 0 || !clock_bound(in a, owner, clock.a) {
+            return failure(Reason::Clock, start, end);
+        }
+        let payload = list_at(in a, ty.b, 1);
+        let nested = check_type(in a, owner, generics, payload, start, end);
+        if nested.is_some() {
+            return nested;
+        }
+        let mode = generator_local_mode(in a, generics, payload);
+        if mode == LINEAR_AST_MODE
+            || (mode == NO_AST_MODE && !spells(in a, type_name(in a, payload), in LATER_TYPE_NAME))
+        {
+            return failure(Reason::LinearPayload, start, end);
+        }
+    } else if ty.kind == TYPE_FUNCTION {
+        for i in 0..list_len(in a, ty.a) / FUNCTION_PARAM_WORDS {
+            let pos = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
+            let problem = check_type(in a, owner, generics, list_at(in a, ty.a, pos), start, end);
+            if problem.is_some() {
+                return problem;
+            }
+        }
+        return check_type(in a, owner, generics, ty.b, start, end);
+    } else if ty.kind == TYPE_NAMED || ty.kind == TYPE_TUPLE {
+        let args = if ty.kind == TYPE_TUPLE { ty.a } else { ty.b };
+        for i in 0..list_len(in a, args) {
+            let problem = check_type(in a, owner, generics, list_at(in a, args, i), start, end);
+            if problem.is_some() {
+                return problem;
+            }
+        }
+    }
+    Option::None
+}
+
+// An unused generic may never be instantiated by the standalone compiler.
+// Check rigid parameter returns while the declared clock identities are
+// available, before the backend substitutes type variables.
+fn returned_clock(in a: Ast, f: FnNode, id: u32, clock: u32) -> Option[Problem] {
+    if id == none() {
+        return Option::None;
+    }
+    let e = expr_at(in a, id);
+    if e.kind == EX_BLOCK && e.a == 0 {
+        return returned_clock(in a, f, e.b, clock);
+    }
+    if e.kind == EX_IF {
+        let yes = returned_clock(in a, f, e.b, clock);
+        if yes.is_some() {
+            return yes;
+        }
+        return returned_clock(in a, f, e.c, clock);
+    }
+    if e.kind == EX_NAME {
+        for i in 0..list_len(in a, f.params) {
+            let p = a.params.at(w(list_at(in a, f.params, i)))?;
+            if p.name != e.a {
+                continue;
+            }
+            let ty = type_at(in a, p.ty);
+            if ty.kind == TYPE_NAMED
+                && spells(in a, ty.a, in LATER_TYPE_NAME)
+                && type_name(in a, list_at(in a, ty.b, 0)) != clock
+            {
+                return failure(Reason::DifferentClock, e.start, e.end);
+            }
+        }
+    }
+    Option::None
+}
+
+fn clocks(inout a: Ast) -> Option[Problem] {
+    for i in 0..a.adts.len() {
+        let adt = a.adts.at(i)?;
+        for j in 0..list_len(in a, adt.variants) {
+            let variant = a.variants.at(w(list_at(in a, adt.variants, j)))?;
+            for k in 0..list_len(in a, variant.fields) {
+                let field = a.fields.at(w(list_at(in a, variant.fields, k)))?;
+                let problem = check_type(
+                    in a,
+                    adt.name,
+                    adt.generics,
+                    field.ty,
+                    adt.start,
+                    adt.end
+                );
+                if problem.is_some() {
+                    return problem;
+                }
+            }
+        }
+    }
+    for i in 0..a.fns.len() {
+        let f = a.fns.at(i)?;
+        for j in 0..list_len(in a, f.params) {
+            let p = a.params.at(w(list_at(in a, f.params, j)))?;
+            let problem = check_type(in a, f.name, f.generics, p.ty, p.start, p.end);
+            if problem.is_some() {
+                return problem;
+            }
+        }
+        let problem = check_type(in a, f.name, f.generics, f.result, f.start, f.end);
+        if problem.is_some() {
+            return problem;
+        }
+        let result = type_at(in a, f.result);
+        if result.kind == TYPE_NAMED && spells(in a, result.a, in LATER_TYPE_NAME) {
+            let clock = type_name(in a, list_at(in a, result.b, 0));
+            let problem = returned_clock(in a, f, f.body, clock);
+            if problem.is_some() {
+                return problem;
+            }
+        }
+    }
+    // The standalone backend need never instantiate a private function.
+    // Check annotations here, while clocks still have lexical identities.
+    for i in 0..a.stmts.len() {
+        let s = a.stmts.at(i)?;
+        if s.kind == STMT_LET && s.ty != none() {
+            let value = expr_at(in a, s.value);
+            if let Option::Some(f) = scope(in a, value) {
+                let problem = check_type(in a, f.name, f.generics, s.ty, value.start, value.end);
+                if problem.is_some() {
+                    return problem;
+                }
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind != EX_CLOSURE {
+            continue;
+        }
+        if let Option::Some(f) = scope(in a, e) {
+            for j in 0..list_len(in a, e.a) {
+                let p = a.params.at(w(list_at(in a, e.a, j)))?;
+                let problem = check_type(in a, f.name, f.generics, p.ty, p.start, p.end);
+                if problem.is_some() {
+                    return problem;
+                }
+            }
+            if e.c != none() {
+                let problem = check_type(in a, f.name, f.generics, e.c, e.start, e.end);
+                if problem.is_some() {
+                    return problem;
+                }
+            }
+        }
+    }
+    let problem = clock_calls(inout a);
+    if problem.is_some() {
+        return problem;
+    }
+    let mut kept = ChunkSeq::new[u32]();
+    for i in 0..a.m_bounds.len() {
+        let id = u32_at(in a.m_bounds, i);
+        let b = a.bounds.at(w(id))?;
+        let tr = a.trait_refs.at(w(b.trait_ref))?;
+        if !spells(in a, tr.name, in CLOCK_BOUND_TYPE_NAME) {
+            kept.push(id);
+        }
+    }
+    a.m_bounds = kept;
+    if let Option::Some(later) = a.names.lookup(in LATER_TYPE_NAME) {
+        let clock = a.names.intern(in "K").id();
+        let payload = a.names.intern(in "T").id();
+        let k = a.generics
+            .alloc(GenericNode { name: clock, bound: LINEAR_AST_MODE, row: false })
+            .raw();
+        let t = a.generics
+            .alloc(GenericNode { name: payload, bound: AFFINE_AST_MODE, row: false })
+            .raw();
+        let first = a.pool.len();
+        a.pool.push(k);
+        a.pool.push(t);
+        let generics = finish_list(inout a, first);
+        let field = a.names.intern(in PAYLOAD).id();
+        let ty = named(inout a, payload, 0);
+        record(inout a, later.id(), generics, COPY_AST_MODE, field, ty);
+    }
+    Option::None
+}
+
+pub const REPR_FIELD: Str = "repr";
+pub const PRIVATE_REPR_FIELD: Str = "$repr";
+pub const RECEIVER: Str = "self";
+const RESPECTS: Str = "@respects";
+pub const SINGLE_FIELD_WORDS: u64 = 2;
+const QUOTIENT_NAME: u64 = 0;
+const QUOTIENT_REPR: u64 = 1;
+const QUOTIENT_RELATION: u64 = 2;
+const QUOTIENT_MODE: u64 = 3;
+pub const QUOTIENT_ATTRIBUTES: u64 = 4;
+
+fn quotients(inout a: Ast) -> Option[Problem] {
+    for i in 0..a.impls.len() {
+        let mut implementation = a.impls.at(i)?;
+        let marker = type_at(in a, implementation.ty);
+        if !spells(in a, marker.a, in QUOTIENT_TYPE_NAME) {
+            continue;
+        }
+        let name = type_name(in a, list_at(in a, marker.b, QUOTIENT_NAME));
+        let repr = list_at(in a, marker.b, QUOTIENT_REPR);
+        let relation = type_name(in a, list_at(in a, marker.b, QUOTIENT_RELATION));
+        let bits = lit_at(in a, type_at(in a, list_at(in a, marker.b, QUOTIENT_MODE)).a).bits;
+        let mode = if bits == MODE_COPY_BIT {
+            COPY_AST_MODE
+        } else if bits == 0 || bits == MODE_AFFINE_BIT {
+            AFFINE_AST_MODE
+        } else if bits == MODE_LINEAR_BIT {
+            LINEAR_AST_MODE
+        } else {
+            return failure(Reason::Mode, 0, 0);
+        };
+        let projection = match equivalence(in a, relation, repr) {
+            Option::Some(eq) => eq,
+            Option::None => return failure(Reason::Relation, 0, 0),
+        };
+        if generator_local_mode(in a, implementation.generics, repr) > mode {
+            return failure(Reason::Mode, 0, 0);
+        }
+        let attrs = if list_len(in a, marker.b) > QUOTIENT_ATTRIBUTES {
+            type_at(in a, list_at(in a, marker.b, QUOTIENT_ATTRIBUTES)).a
+        } else {
+            0
+        };
+        let field = a.names.intern(in PRIVATE_REPR_FIELD).id();
+        for j in 0..list_len(in a, implementation.methods) {
+            let f = a.fns.at(w(list_at(in a, implementation.methods, j)))?;
+            let mut proofs: u64 = 0;
+            if j < list_len(in a, attrs) {
+                let row = type_at(in a, list_at(in a, attrs, j)).a;
+                for k in 0..list_len(in a, row) {
+                    if spells(in a, type_name(in a, list_at(in a, row, k)), in RESPECTS) {
+                        proofs = proofs +% 1;
+                    }
+                }
+            }
+            if proofs != 1 || !respects(in a, projection, f, f.body, false) {
+                return failure(Reason::QuotientOperation, f.start, f.end);
+            }
+            for k in 0..a.exprs.len() {
+                let mut e = a.exprs.at(k)?;
+                if e.kind == EX_FIELD
+                    && e.start >= f.start
+                    && e.end <= f.end
+                    && spells(in a, e.b, in REPR_FIELD)
+                {
+                    let receiver = expr_at(in a, e.a);
+                    if receiver.kind == EX_NAME && spells(in a, receiver.a, in RECEIVER) {
+                        e.b = field;
+                        a.exprs.set(idx_from_raw[ExprNode](n32(k)), e);
+                    }
+                }
+            }
+        }
+        // The constructor syntax inside a certified method is ordinary
+        // record construction after the private field has been resolved.
+        for k in 0..a.exprs.len() {
+            let e = a.exprs.at(k)?;
+            if e.kind != EX_STRUCT || e.a != name {
+                continue;
+            }
+            let mut allowed = false;
+            for j in 0..list_len(in a, implementation.methods) {
+                let f = a.fns.at(w(list_at(in a, implementation.methods, j)))?;
+                if e.start >= f.start && e.end <= f.end {
+                    allowed = true;
+                    break;
+                }
+            }
+            if !allowed
+                || list_len(in a, e.b) != SINGLE_FIELD_WORDS
+                || !spells(in a, list_at(in a, e.b, 0), in REPR_FIELD)
+            {
+                return failure(Reason::PrivateRepr, e.start, e.end);
+            }
+            let fields = a.lists.at(w(e.b))?;
+            a.pool.try_set(w(fields.first), field);
+        }
+        let first = a.pool.len();
+        for j in 0..list_len(in a, implementation.generics) {
+            let g = a.generics.at(w(list_at(in a, implementation.generics, j)))?;
+            let arg = named(inout a, g.name, 0);
+            a.pool.push(arg);
+        }
+        let args = finish_list(inout a, first);
+        implementation.ty = named(inout a, name, args);
+        a.impls.set(idx_from_raw[ImplNode](n32(i)), implementation);
+        record(inout a, name, implementation.generics, mode, field, repr);
+    }
+    Option::None
+}
+
+fn has_grades(in a: Ast) -> bool {
+    a.names.lookup(in EXACT_EFFECT_GRADE_NAME).is_some()
+        || a.names.lookup(in EQUALITY_EFFECT_GRADE_NAME).is_some()
+        || a.names.lookup(in BOUNDED_EFFECT_GRADE_NAME).is_some()
+}
+
+fn has_clocks(in a: Ast) -> bool {
+    a.names.lookup(in CLOCK_BOUND_TYPE_NAME).is_some()
+        || a.names.lookup(in LATER_TYPE_NAME).is_some()
+}
+
+pub fn has_contracts(in a: Ast) -> bool {
+    has_grades(in a) || has_clocks(in a) || a.names.lookup(in QUOTIENT_TYPE_NAME).is_some()
+}
+
+pub fn elaborate(inout a: Ast) -> Option[Problem] {
+    if has_clocks(in a) {
+        let problem = clocks(inout a);
+        if problem.is_some() {
+            return problem;
+        }
+    }
+    if a.names.lookup(in QUOTIENT_TYPE_NAME).is_some() {
+        let problem = quotients(inout a);
+        if problem.is_some() {
+            return problem;
+        }
+    }
+    if has_grades(in a) {
+        return grades(inout a);
+    }
+    Option::None
+}

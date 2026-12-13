@@ -734,6 +734,31 @@ pub fn checked_functions(w: &World) -> Vec<&Function> {
         .collect()
 }
 
+/// The spans several functions share, which [`checked_functions`] leaves
+/// out. An inline generator's lifted constructor and frame methods all take
+/// the span of the `gen` expression, inside the function that holds it.
+fn shared_spans(w: &World) -> Vec<(usize, usize)> {
+    let mut spans: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for f in w.functions.values() {
+        *spans.entry((f.span.start, f.span.end)).or_default() += 1;
+    }
+    spans
+        .into_iter()
+        .filter(|&((s, t), n)| n > 1 && s < t)
+        .map(|(span, _)| span)
+        .collect()
+}
+
+/// Whether the expression at `s..t` lies strictly inside a span that
+/// functions the differential leaves out share: those functions recorded
+/// it, not the checked function around them. The `gen` expression's own
+/// span is the enclosing function's call of the constructor.
+fn inside_shared(shared: &[(usize, usize)], s: usize, t: usize) -> bool {
+    shared
+        .iter()
+        .any(|&(a, b)| a <= s && t <= b && (s, t) != (a, b))
+}
+
 /// The function table (every world function, in name order: name,
 /// generics, parameters, result, effects, the inferred result) and the
 /// method names the module's traits declare, and the checked functions'
@@ -845,16 +870,18 @@ fn exprs_input_with(w: &World, module: &Module, closures: bool) -> Vec<u8> {
 }
 
 /// Rust's side for the functions Vesper checked: every recorded expression
-/// type inside the function's span, sorted by span.
+/// type inside the function's span, sorted by span, but for those inside a
+/// span the left-out functions share (`inside_shared`).
 pub fn rust_types(w: &World, checked: &[(usize, usize)]) -> String {
     let mut out = String::new();
+    let shared = shared_spans(w);
     for &(a, b) in checked {
         out.push_str(&format!("F {a} {b}\n"));
         for ((s, t), ty) in w.types.range((a, 0)..) {
             if s > b {
                 break;
             }
-            if t <= b {
+            if t <= b && !inside_shared(&shared, s, t) {
                 out.push_str(&format!("T {s} {t} {ty:?}\n"));
             }
         }
@@ -1023,16 +1050,18 @@ pub fn vesper_calls(text: &str) -> Vec<CallRow> {
     rows.into_iter().collect()
 }
 
-/// Rust's `World::calls` rows inside the checked functions' spans, as
+/// Rust's `World::calls` rows inside the checked functions' spans (but for
+/// those inside a span the left-out functions share), as
 /// `vesper_calls` reads them.
 pub fn rust_calls(w: &World, checked: &[(usize, usize)]) -> Vec<CallRow> {
     let mut out: BTreeMap<(usize, usize), Vec<(String, String)>> = BTreeMap::new();
+    let shared = shared_spans(w);
     for &(a, b) in checked {
         for ((s, t), vars) in w.calls.range((a, 0)..) {
             if s > b {
                 break;
             }
-            if t <= b {
+            if t <= b && !inside_shared(&shared, s, t) {
                 out.insert(
                     (s, t),
                     vars.iter()

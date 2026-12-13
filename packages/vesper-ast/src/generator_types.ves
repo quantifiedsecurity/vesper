@@ -1,6 +1,6 @@
 use self::{
     Ast, AdtNode, TypeNode, FieldNode, GenericNode, VariantNode, list_len, list_at, type_at,
-    TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION
+    TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION, DYN_TYPE_NAME, none
 };
 use self::generators::{AFFINE_AST_MODE, LINEAR_AST_MODE, NO_AST_MODE};
 use self::lower::{integer_fold_bounds};
@@ -134,7 +134,31 @@ pub fn generator_linear_capture(in ast: Ast, generics: u32, id: u32) -> bool {
     false
 }
 
+// Only the owning box can cross a suspension. The inner object is a view.
+pub fn boxed_stream_item(in ast: Ast, id: u32) -> u32 {
+    let object = single_argument(in ast, id, in "Box");
+    let stream = single_argument(in ast, object, in DYN_TYPE_NAME);
+    single_argument(in ast, stream, in "Stream")
+}
+
+fn single_argument(in ast: Ast, id: u32, in name: Str) -> u32 {
+    if id == none() {
+        return none();
+    }
+    let ty = type_at(in ast, id);
+    if ty.kind == TYPE_NAMED
+        && list_len(in ast, ty.b) == 1
+        && ast.names.symbol_eq(symbol_from_id(ty.a), in name)
+    {
+        return list_at(in ast, ty.b, 0);
+    }
+    none()
+}
+
 pub fn generator_local_mode(in ast: Ast, generics: u32, id: u32) -> u8 {
+    if boxed_stream_item(in ast, id) != none() {
+        return AFFINE_AST_MODE;
+    }
     if generator_copy_capture(in ast, generics, id) {
         return COPY_AST_MODE;
     }
@@ -155,6 +179,15 @@ fn item_component_mode(
 ) -> Option[u8] {
     if generator_copy_capture(in ast, generics, id) {
         return Option::Some(COPY_AST_MODE);
+    }
+    // Generated frame fields wrap a moved owner in a prelude Option.
+    // Its mode follows its payload, including an affine nested frame.
+    let payload = single_argument(in ast, id, in OPTION_SUM_TYPE);
+    if payload != none() && !declared_adt(in ast, type_at(in ast, id).a) {
+        return item_component_mode(in ast, generics, payload, inout enclosing);
+    }
+    if boxed_stream_item(in ast, id) != none() {
+        return Option::Some(AFFINE_AST_MODE);
     }
     if generator_slot_owner_type(in ast, id) {
         return if generator_owned_capture(in ast, generics, id) {

@@ -1607,7 +1607,7 @@ impl<'a> Bindings<'a> {
         if let Some((name, span)) = sequence_loan_conflict(body, source, &path, &scope, true) {
             return Err(Diagnostic::new(
                 "E0301",
-                format!("access to '{name}' conflicts with the suspended sequence loop; only direct 'len()' reads of its source are supported in its body"),
+                format!("cannot move or modify the iterated sequence '{name}' or retain a view across suspension"),
                 span,
             )
             .with_related(iter.span.clone(), "this loop iterates the borrowed sequence"));
@@ -1811,19 +1811,30 @@ fn sequence_loan_conflict(
                     types,
                     args,
                 } = &mut value.kind
-                && let ExprKind::Field(receiver, method) = &mut callee.kind
             {
-                // The final field of a method call names the method. Only the
-                // receiver's projections can identify a disjoint place.
-                if method != "len"
-                    || !types.is_empty()
-                    || !args.is_empty()
-                    || !is_place(receiver)
-                    || field_projection(receiver) != path
-                {
-                    conflict = sequence_loan_conflict(receiver, source, path, scope, true);
+                // A method name is not a projection. Only its receiver can
+                // identify a disjoint place.
+                if let ExprKind::Field(receiver, method) = &mut callee.kind {
+                    if method != "len"
+                        || !types.is_empty()
+                        || !args.is_empty()
+                        || !is_place(receiver)
+                        || field_projection(receiver) != path
+                    {
+                        conflict = sequence_loan_conflict(receiver, source, path, scope, true);
+                    }
+                } else {
+                    conflict = sequence_loan_conflict(callee, source, path, scope, true);
                 }
                 for arg in args {
+                    if arg.explicit
+                        && arg.pass == Pass::In
+                        && arg.projections.is_empty()
+                        && is_place(&arg.expr)
+                        && field_projection(&arg.expr) == path
+                    {
+                        continue;
+                    }
                     if conflict.is_none() {
                         conflict = sequence_loan_conflict(&mut arg.expr, source, path, scope, true);
                     }
@@ -1837,7 +1848,7 @@ fn sequence_loan_conflict(
         &mut |value| {
             !allow_length
                 || !(captures(value)
-                    || matches!(&value.kind, ExprKind::Call {callee, ..} if matches!(callee.kind, ExprKind::Field(..)))
+                    || matches!(&value.kind, ExprKind::Call { .. })
                     || (is_place(value)
                         && field_projection(value)
                             .iter()

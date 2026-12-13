@@ -84,7 +84,9 @@ use @vesper/check-world::{
 };
 use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
-use self::clock_quotient::{check_clock_quotient};
+use @vesper/ast::contracts::{
+    elaborate as elaborate_contracts, has_contracts, problem_code, problem_message
+};
 use self::gate_diagnostic::{
     GateDiagnostic, GateReason, gate_code, gate_message, needs_contract_check, OUT_CODE,
     REFINEMENT_CODE
@@ -96,7 +98,6 @@ use self::modes_4axis::{has_modal, has_ghost, needs_capsule};
 use self::modal_check::{check_modal};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refinements::{check_refinements};
-use self::resource_grades::{check_resource_grades};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::builtin_prelude::{
     Builtins, DeriveErrors, Injection, ModuleBuiltins, ModuleInjection, builtins_in_module,
@@ -116,7 +117,7 @@ use @vesper/check-dyn::core::{D};
 use @vesper/check-dyn::fnobj::{relocate};
 use self::generators::{
     ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported,
-    BorrowedCapture, ConstructorRefusal, constructor_refusal
+    BorrowedCapture, ConstructorRefusal, constructor_refusal, drain_key_surplus
 };
 use self::callbacks::{put_type};
 use self::unknown_types::{
@@ -1349,6 +1350,11 @@ fn lent_loop_after(in a: Ast, in ck: Ck, loops_after: u64) -> u64 {
                 }
             }
         }
+    }
+    // Rust's drains take fewer keys than the explicit polls Stage 2 lowers.
+    let surplus = drain_key_surplus(in a);
+    if surplus < after {
+        after = wrapping_sub(after, surplus);
     }
     after
 }
@@ -3747,6 +3753,40 @@ fn checked_core(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    if has_contracts(in a) {
+        let mut scratch = String::new();
+        let mut prepared = ast_clone_in_heap(in a, inout scratch);
+        if let Option::Some(problem) = elaborate_contracts(inout prepared) {
+            let diagnostic = new_diag(
+                inout d,
+                in problem_code(problem.reason).as_bytes(),
+                in problem_message(problem.reason).as_bytes(),
+                widen_u64(problem.start),
+                widen_u64(problem.end)
+            );
+            d.rows.push(diagnostic);
+            return ChunkSeq::new[u8]();
+        }
+        return checked_prepared(
+            in source,
+            in prepared,
+            standalone,
+            builtin_from,
+            scan_len,
+            inout d
+        );
+    }
+    checked_prepared(in source, in a, standalone, builtin_from, scan_len, inout d)
+}
+
+fn checked_prepared(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
     let mut gate: Option[GateDiagnostic] = Option::None;
     match destinations(in a) {
         Destinations::OutChecked(lowered) => {
@@ -3850,8 +3890,6 @@ fn checked_core(
         || check_ghost(in a, inout gate)
         || (has_modal(in a) && check_modal(in a, inout gate, inout d.proof_ops))
         || check_refinements(in a, inout gate)
-        || check_clock_quotient(in a, inout gate)
-        || check_resource_grades(in a, inout gate)
     {
         if let Option::Some(rejection) = gate {
             if needs_contract_check(in a, rejection.reason) {

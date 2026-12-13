@@ -15,28 +15,31 @@
 // the one that is checked.
 
 use @vesper/ast::{
-    Ast, ArgNode, FnNode, ParamNode, EX_BLOCK, EX_CALL, EX_FIELD, EX_LITERAL, EX_NAME, EX_TUPLE,
-    EX_UNARY, expr_at, list_at, list_len, none as ast_none, pat_at
+    Ast, ArgNode, ExprNode, FnNode, ImplNode, Lit, ParamNode, StmtNode, EX_BLOCK, EX_CALL, EX_FIELD,
+    EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY, expr_at, list_at, list_len, lit_at, none as ast_none,
+    pat_at
 };
 use @vesper/ast::generator_types::{generator_copy_capture, generator_owned_capture};
 use @vesper/ast::lower::{lower_source, lower_source_with_limit};
 use @vesper/ast::generators::{
-    GeneratorOracle, GeneratorShell, ORACLE_NAMED, ORACLE_TUPLE, PUSH_AST_MODE, drop_push_shells,
-    generator_shells, lower_deferred_generators
+    AFFINE_AST_MODE, EX_FOR, GeneratorOracle, GeneratorShell, INLINE_GENERATOR_PREFIX, NO_AST_MODE,
+    ORACLE_NAMED, ORACLE_TUPLE, PUSH_AST_MODE, SHELL_MODE_FIELD, drop_push_shells, generator_shells,
+    lower_deferred_generators
 };
 use @vesper/check-core-typing::exprs::{Ck, FROZEN_UNTYPED_CALLEE, check_exprs, ck_new, frozen_fact};
 use @vesper/check-core-typing::methods::{NO_RECEIVER_PASS, builtin_receiver_pass};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::names::{
-    GENERATOR_STATE_FIELD, Names, RECEIVER_IN_MARKER, RECEIVER_INOUT_MARKER, RECEIVER_MARKER_PREFIX,
-    RECEIVER_SINK_MARKER
+    GENERATOR_EXHAUST_METHOD, GENERATOR_STATE_FIELD, Names, RECEIVER_IN_MARKER,
+    RECEIVER_INOUT_MARKER, RECEIVER_MARKER_PREFIX, RECEIVER_SINK_MARKER
 };
 use @vesper/check-data::types::{TyKind, TyPass, Types};
 use @vesper/check-data::util::{n32, u32_at, u64_at, w};
 use @vesper/check-world::{probe_typing_input_words_of};
 use @vesper-std/arena::{idx_from_raw};
-use self::linear::{ex_type, method_fn, param_pass_of};
+use self::linear::{DRAIN_METHOD, ex_type, method_fn, param_pass_of};
+use self::unknown_types::{fn_node};
 
 // The status word of the typing input: 1 when it built the stream.
 const STREAM_BUILT: u64 = 1;
@@ -55,6 +58,15 @@ const FIELD_PAIR: u64 = 2;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
 const WORD_BYTES: u64 = 8;
+// A declared generator's written mode keywords (`lower::mode`), and the mode
+// `copy` writes there.
+const GEN_KEYWORD: Str = "gen";
+const AFFINE_KEYWORD: Str = "affine";
+const COPY_KEYWORD: Str = "copy";
+const COPY_AST_MODE: u8 = 0;
+// The bytes a keyword is spelled with.
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
 
 // Why a module with shells is declined: the probe has no world to type (the
 // elaborating front ends), or the lowering refused a shell.
@@ -293,20 +305,31 @@ fn probe_oracle(in ast: Ast, in ck: Ck, in shells: ChunkSeq[GeneratorShell]) -> 
 // lowers them (`lower_deferred_shells`), or why not. `source` is the text
 // the module's spans index.
 pub fn lower_shells(in source: Str, sink ast: Ast) -> ShellLowering {
-    let shells = generator_shells(in ast);
-    if shells.len() == 0 {
+    let mut ast = ast;
+    let pushed = generator_shells(in ast);
+    if pushed.len() == 0 {
         return ShellLowering::Lowered(ast);
     }
     // A push-style shell is a generator taking a borrowed non-copy parameter,
     // which Rust refuses (E0320, E0305): its frame would move the borrowed
-    // value. Inlining it at its calls would accept the program.
-    for s in 0..shells.len() {
-        if let Option::Some(shell) = shells.try_get(s) {
+    // value. Inlining it at its calls, as Stage 2 does, would accept the
+    // program, so a declared one is lowered into its frame here, as Rust
+    // lowers it, for `constructor_refusal` to find the borrowed capture. An
+    // inline constructor's capture is a snapshot Rust does not refuse.
+    let mut framed = ChunkSeq::new[u32]();
+    for s in 0..pushed.len() {
+        if let Option::Some(shell) = pushed.try_get(s) {
             if shell.mode == PUSH_AST_MODE {
-                return ShellLowering::Refused(ShellRefusal::Lowering);
+                if inline_constructor(in ast, shell.id) {
+                    return ShellLowering::Refused(ShellRefusal::Lowering);
+                }
+                let mode = written_shell_mode(in source, in ast, shell.id);
+                set_shell_mode(inout ast, shell.id, mode);
+                framed.push(shell.id);
             }
         }
     }
+    let shells = generator_shells(in ast);
     let words = probe_typing_input_words_of(in source, in ast);
     if u64_at(in words, 0) != STREAM_BUILT {
         return ShellLowering::Refused(ShellRefusal::Frontend);
@@ -317,6 +340,9 @@ pub fn lower_shells(in source: Str, sink ast: Ast) -> ShellLowering {
     let mut ck = ck_new(sink ctx);
     check_exprs(inout reader, in bytes.as_slice(), inout ck);
     let oracle = probe_oracle(in ast, in ck, in shells);
+    for i in 0..framed.len() {
+        fold_marker_spans(inout ast, u32_at(in framed, i));
+    }
     let (rewritten, failure) = lower_deferred_generators(sink ast, in oracle);
     if failure.len() != 0 {
         return ShellLowering::Refused(ShellRefusal::Lowering);
@@ -341,6 +367,111 @@ pub fn lowered_standalone(in source: Str) -> ShellLowering {
 pub fn lowered_standalone_with_limit(in source: Str, limit: u64) -> ShellLowering {
     let ast = lower_source_with_limit(in source, limit).ast;
     lower_shells(in source, sink ast)
+}
+
+// Whether function `id` is an inline generator's constructor.
+fn inline_constructor(in ast: Ast, id: u32) -> bool {
+    match ast.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(f) =>
+            starts_with(in name_text(in ast, f.name).as_bytes(), INLINE_GENERATOR_PREFIX),
+        Option::None => false,
+    }
+}
+
+// The mode a declared generator `id` was written with, which its push-style
+// shell records as `PUSH_AST_MODE` instead: the mode keyword before `gen`.
+fn written_shell_mode(in source: Str, in ast: Ast, id: u32) -> u8 {
+    let start = match ast.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(f) => w(f.start),
+        Option::None => return NO_AST_MODE,
+    };
+    let text = source.as_bytes();
+    let mut at = start;
+    while at < text.len() {
+        if !keyword_byte(text.try_get(at).unwrap_or(0)) {
+            at = wrapping_add(at, 1);
+            continue;
+        }
+        let mut end = at;
+        while end < text.len() && keyword_byte(text.try_get(end).unwrap_or(0)) {
+            end = wrapping_add(end, 1);
+        }
+        if word_is(in text, at, end, in GEN_KEYWORD) {
+            return NO_AST_MODE;
+        }
+        if word_is(in text, at, end, in AFFINE_KEYWORD) {
+            return AFFINE_AST_MODE;
+        }
+        if word_is(in text, at, end, in COPY_KEYWORD) {
+            return COPY_AST_MODE;
+        }
+        at = end;
+    }
+    NO_AST_MODE
+}
+
+fn keyword_byte(byte: u8) -> bool {
+    byte >= LOWER_A && byte <= LOWER_Z
+}
+
+// Whether `text[at..end]` is `word`.
+fn word_is(in text: Slice[u8], at: u64, end: u64, in word: Str) -> bool {
+    let bytes = word.as_bytes();
+    if wrapping_sub(end, at) != bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if text.try_get(wrapping_add(at, i)).unwrap_or(0) != bytes.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Rewrites the mode field of shell `id`'s marker to `mode`.
+fn set_shell_mode(inout ast: Ast, id: u32, mode: u8) {
+    let f = match ast.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(f) => f,
+        Option::None => return,
+    };
+    let block = expr_at(in ast, f.body);
+    let marker = match ast.stmts.get(idx_from_raw[StmtNode](list_at(in ast, block.a, 0))) {
+        Option::Some(marker) => marker,
+        Option::None => return,
+    };
+    let fields = expr_at(in ast, marker.value);
+    let literal = expr_at(in ast, list_at(in ast, fields.a, SHELL_MODE_FIELD)).a;
+    let mut lit = lit_at(in ast, literal);
+    lit.bits = w(widen_u32(mode));
+    ast.lits.set(idx_from_raw[Lit](literal), lit);
+}
+
+// Folds the synthetic spans of shell `id`'s marker (its block, tuple and
+// fields) onto their start. The deferred lowering numbers its synthetic
+// nodes past the module's last span, and Rust, which lowers this generator
+// as it parses, numbers them past the source.
+fn fold_marker_spans(inout ast: Ast, id: u32) {
+    let f = match ast.fns.get(idx_from_raw[FnNode](id)) {
+        Option::Some(f) => f,
+        Option::None => return,
+    };
+    fold_span(inout ast, f.body);
+    let block = expr_at(in ast, f.body);
+    let marker = match ast.stmts.get(idx_from_raw[StmtNode](list_at(in ast, block.a, 0))) {
+        Option::Some(marker) => marker,
+        Option::None => return,
+    };
+    fold_span(inout ast, marker.value);
+    let fields = expr_at(in ast, marker.value);
+    for i in 0..list_len(in ast, fields.a) {
+        fold_span(inout ast, list_at(in ast, fields.a, i));
+    }
+}
+
+fn fold_span(inout ast: Ast, e: u32) {
+    let mut node = expr_at(in ast, e);
+    node.end = node.start;
+    ast.exprs.set(idx_from_raw[ExprNode](e), node);
 }
 
 fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
@@ -585,6 +716,59 @@ fn reads_name(in ast: Ast, e: u32, name: u32, inout site: u32) -> bool {
 fn list_reads_name(in ast: Ast, list: u32, name: u32, inout site: u32) -> bool {
     for i in 0..list_len(in ast, list) {
         if reads_name(in ast, list_at(in ast, list, i), name, inout site) {
+            return true;
+        }
+    }
+    false
+}
+
+// The span keys Rust's generated drain takes: its `for _ in self { () }`
+// numbers the receiver name, the unit body and the loop.
+const RUST_DRAIN_KEYS: u64 = 3;
+
+// How many more span keys the generated drains of `ast` take than Rust's.
+// Rust drains a linear frame with an owned `for`; Stage 2 polls an
+// effectful frame explicitly (`generator_drain_body`). Its keys follow the
+// previous method's in the frame's impl, and every later key moves with
+// them, which Rust's checks name the hidden bindings of a loop after.
+pub fn drain_key_surplus(in ast: Ast) -> u64 {
+    let mut surplus: u64 = 0;
+    for i in 0..ast.impls.len() {
+        let implementation = match ast.impls.get(idx_from_raw[ImplNode](n32(i))) {
+            Option::Some(implementation) => implementation,
+            Option::None => continue,
+        };
+        if !has_method(in ast, implementation.methods, GENERATOR_EXHAUST_METHOD) {
+            continue;
+        }
+        for j in 1..list_len(in ast, implementation.methods) {
+            let drain = method_at(in ast, implementation.methods, j);
+            if drain.body == ast_none()
+                || name_text(in ast, drain.name) != DRAIN_METHOD
+                || expr_at(in ast, drain.body).kind == EX_FOR
+            {
+                continue;
+            }
+            let previous = method_at(in ast, implementation.methods, wrapping_sub(j, 1));
+            if previous.body == ast_none() {
+                continue;
+            }
+            let keys = w(expr_at(in ast, drain.body).end) -% w(expr_at(in ast, previous.body).end);
+            if keys > RUST_DRAIN_KEYS {
+                surplus = surplus +% wrapping_sub(keys, RUST_DRAIN_KEYS);
+            }
+        }
+    }
+    surplus
+}
+
+fn method_at(in ast: Ast, methods: u32, i: u64) -> FnNode {
+    fn_node(in ast, list_at(in ast, methods, i))
+}
+
+fn has_method(in ast: Ast, methods: u32, in name: Str) -> bool {
+    for i in 0..list_len(in ast, methods) {
+        if name_text(in ast, method_at(in ast, methods, i).name) == name {
             return true;
         }
     }

@@ -1,0 +1,242 @@
+// Nonnegative affine costs over immutable unsigned parameters. Each term's
+// slopes are an immutable range in the inference arena. Ordering by parameter
+// position is independent of the symbols used by callers and callees.
+use self::{
+    Ast, ParamNode, list_len, list_at, expr_at, lit_at, type_name, EX_NAME, EX_BINARY, EX_LITERAL,
+    LIT_INT
+};
+use self::contracts::{spells};
+use self::lower::{integer_fold_bounds};
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{w, inc};
+use @vesper-std/intern::{symbol_from_id};
+
+pub const MAX_DEPTH: u64 = 64;
+const MAX_NODES: u64 = 4096;
+const MAX_GRADE: u64 = 18446744073709551615;
+
+// A lexical receiver maps to its effect. A value maps to none().
+pub copy struct Binding {
+    name: u32,
+    effect: u32
+}
+
+pub struct Proof {
+    coefficients: ChunkSeq[u64],
+    bindings: ChunkSeq[Binding],
+    left: u64,
+    edges: u64
+}
+
+pub fn proof() -> Proof {
+    Proof {
+        coefficients: ChunkSeq::new[u64](),
+        bindings: ChunkSeq::new[Binding](),
+        left: MAX_NODES,
+        edges: 0
+    }
+}
+
+pub copy struct Cost {
+    base: u64,
+    offset: u64,
+    len: u64
+}
+
+pub fn constant(base: u64) -> Cost {
+    Cost { base, offset: 0, len: 0 }
+}
+
+pub fn variable(inout p: Proof, index: u64) -> Cost {
+    let offset = p.coefficients.len();
+    for i in 0..index {
+        p.coefficients.push(0);
+    }
+    p.coefficients.push(1);
+    Cost { base: 0, offset, len: inc(index) }
+}
+
+pub fn slope(in p: Proof, x: Cost, index: u64) -> u64 {
+    if index < x.len {
+        p.coefficients.try_get(x.offset +% index).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn plus(x: u64, y: u64) -> Option[u64] {
+    if y > MAX_GRADE -% x {
+        Option::None
+    } else {
+        Option::Some(x +% y)
+    }
+}
+
+fn product(x: u64, y: u64) -> Option[u64] {
+    if wrapping_mul(widen_u128(x), widen_u128(y)) > widen_u128(MAX_GRADE) {
+        Option::None
+    } else {
+        Option::Some(x *% y)
+    }
+}
+
+copy enum Combine {
+    GradeSum,
+    GradeDifference,
+    Join
+}
+
+fn combine(x: u64, y: u64, op: Combine) -> Option[u64] {
+    match op {
+        Combine::GradeSum => plus(x, y),
+        Combine::GradeDifference => if y <= x {
+            Option::Some(x -% y)
+        } else {
+            Option::None
+        },
+        Combine::Join => Option::Some(if x > y { x } else { y }),
+    }
+}
+
+fn merge(inout p: Proof, x: Cost, y: Cost, op: Combine) -> Option[Cost] {
+    let base = combine(x.base, y.base, op)?;
+    let offset = p.coefficients.len();
+    let mut len: u64 = 0;
+    let size = if x.len > y.len { x.len } else { y.len };
+    for i in 0..size {
+        let v = combine(slope(in p, x, i), slope(in p, y, i), op)?;
+        p.coefficients.push(v);
+        if v != 0 {
+            len = inc(i);
+        }
+    }
+    Option::Some(Cost { base, offset, len })
+}
+
+pub fn add(inout p: Proof, x: Cost, y: Cost) -> Option[Cost] {
+    merge(inout p, x, y, Combine::GradeSum)
+}
+
+pub fn minus(inout p: Proof, x: Cost, y: Cost) -> Option[Cost] {
+    merge(inout p, x, y, Combine::GradeDifference)
+}
+
+pub fn join(inout p: Proof, x: Cost, y: Cost) -> Option[Cost] {
+    merge(inout p, x, y, Combine::Join)
+}
+
+pub fn multiply(inout p: Proof, x: Cost, y: Cost) -> Option[Cost] {
+    if x.len != 0 && y.len != 0 {
+        return Option::None;
+    }
+    let base = product(x.base, y.base)?;
+    let v = if x.len != 0 { x } else { y };
+    let n = if x.len != 0 { y.base } else { x.base };
+    if n == 0 || v.len == 0 {
+        return Option::Some(constant(base));
+    }
+    let offset = p.coefficients.len();
+    for i in 0..v.len {
+        let value = product(slope(in p, v, i), n)?;
+        p.coefficients.push(value);
+    }
+    Option::Some(Cost { base, offset, len: v.len })
+}
+
+pub fn at_zero(inout p: Proof, x: Cost, index: u64) -> Cost {
+    if index >= x.len {
+        return x;
+    }
+    let offset = p.coefficients.len();
+    let mut len: u64 = 0;
+    for i in 0..x.len {
+        let v = if i == index { 0 } else { slope(in p, x, i) };
+        p.coefficients.push(v);
+        if v != 0 {
+            len = inc(i);
+        }
+    }
+    Cost { base: x.base, offset, len }
+}
+
+pub fn same_cost(in p: Proof, x: Cost, y: Cost) -> bool {
+    if x.len != y.len || x.base != y.base {
+        return false;
+    }
+    for i in 0..x.len {
+        if slope(in p, x, i) != slope(in p, y, i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn maximum(in a: Ast, param: ParamNode) -> Option[u64] {
+    if param.pass == TyPass::Inout {
+        return Option::None;
+    }
+    let name = type_name(in a, param.ty);
+    let mut text = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(name), inout text);
+    let bounds = integer_fold_bounds(in text.as_str())?;
+    if bounds.signed {
+        Option::None
+    } else {
+        Option::Some(bounds.maximum)
+    }
+}
+
+// At the maximum of x - y each parameter with a positive coefficient
+// takes its greatest value, and all others take zero.
+pub fn excess(in a: Ast, in p: Proof, params: u32, x: Cost, y: Cost) -> Option[u64] {
+    let mut total = x.base;
+    for i in 0..x.len {
+        let actual = slope(in p, x, i);
+        let allowed = slope(in p, y, i);
+        if actual > allowed {
+            let param = a.params.at(w(list_at(in a, params, i)))?;
+            let delta = product(actual -% allowed, maximum(in a, param)?)?;
+            total = plus(total, delta)?;
+        }
+    }
+    Option::Some(total)
+}
+
+pub fn peak(in a: Ast, in p: Proof, params: u32, x: Cost) -> Option[u64] {
+    excess(in a, in p, params, x, constant(0))
+}
+
+pub fn term(in a: Ast, inout p: Proof, params: u32, id: u32, depth: u64) -> Option[Cost] {
+    if depth >= MAX_DEPTH {
+        return Option::None;
+    }
+    let e = expr_at(in a, id);
+    if e.kind == EX_LITERAL {
+        let value = lit_at(in a, e.a);
+        if value.kind == LIT_INT && !value.neg && value.hi == 0 {
+            return Option::Some(constant(value.bits));
+        }
+    } else if e.kind == EX_NAME {
+        for i in 0..list_len(in a, params) {
+            let param = a.params.at(w(list_at(in a, params, i)))?;
+            if param.name == e.a && maximum(in a, param).is_some() {
+                return Option::Some(variable(inout p, i));
+            }
+        }
+    } else if e.kind == EX_BINARY {
+        let x = term(in a, inout p, params, e.b, inc(depth))?;
+        let y = term(in a, inout p, params, e.c, inc(depth))?;
+        let v = if spells(in a, e.a, in "+") {
+            add(inout p, x, y)?
+        } else if spells(in a, e.a, in "-") {
+            minus(inout p, x, y)?
+        } else if spells(in a, e.a, in "*") {
+            multiply(inout p, x, y)?
+        } else {
+            return Option::None;
+        };
+        let _ = peak(in a, in p, params, v)?;
+        return Option::Some(v);
+    }
+    Option::None
+}

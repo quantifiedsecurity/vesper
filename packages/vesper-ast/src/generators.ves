@@ -4,7 +4,7 @@ use self::generator_loans::{check_generator_sequence_loans};
 use self::generator_graph::{
     branch_generator_parameters, branch_owned_parameter, append_branch_step,
     plan_generator_branches, merge_branch_jumps, plan_branch_locals, lower_generator_returns,
-    plan_copy_slots, restore_copy_slots, BranchContext
+    plan_copy_slots, restore_copy_slots, branch_name_has_prefix, BranchContext
 };
 use self::{
     Ast, ast_new, expr_at, ExprNode, PatNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
@@ -26,7 +26,7 @@ use self::generator_types::{
     same_generator_type, generator_copy_generics, generator_owned_generics, generator_copy_capture,
     generator_linear_item, generator_linear_capture, generator_owned_capture,
     generator_affine_parameter, generator_sequence_type, generator_local_mode,
-    generator_slot_owner_type, generator_string_type
+    generator_slot_owner_type, generator_string_type, boxed_stream_item
 };
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD, GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD,
@@ -74,7 +74,7 @@ const GENERATOR_CONTINUATION_PREFIX: Str = "_generator_continuation_";
 const GENERATOR_SAVED_PREFIX: Str = "$generator_saved_";
 const GENERATOR_SAVED_STATE: Str = "$generator_saved_state";
 const GENERATOR_NEXT_STATE: Str = "$generator_next_state";
-const INLINE_GENERATOR_PREFIX: Str = "$inline_generator_";
+pub const INLINE_GENERATOR_PREFIX: Str = "$inline_generator_";
 const GENERATOR_FOR_INDEX_PREFIX: Str = "$generator_for_index_";
 const GENERATOR_FOR_END_PREFIX: Str = "$generator_for_end_";
 const GENERATOR_STEP_METHOD: Str = "wrapping_add";
@@ -86,8 +86,8 @@ pub const AFFINE_AST_MODE: u8 = 1;
 pub const LINEAR_AST_MODE: u8 = 2;
 pub const NO_AST_MODE: u8 = 3;
 const NO_FIELD_TEMPERATURE: u8 = 0;
-const ADT_ITEM: u8 = 1;
-const FN_ITEM: u8 = 2;
+pub const ADT_ITEM: u8 = 1;
+pub const FN_ITEM: u8 = 2;
 const IMPL_ITEM: u8 = 4;
 const CONFORMANCE_ITEM: u8 = 6;
 pub const EX_STRUCT: u8 = 4;
@@ -96,7 +96,7 @@ pub const EX_TRY: u8 = 9;
 pub const EX_ASSIGN: u8 = 12;
 pub const EX_MATCH: u8 = 14;
 pub const EX_CLOSURE: u8 = 15;
-const EX_HANDLE: u8 = 16;
+pub const EX_HANDLE: u8 = 16;
 pub const EX_LOOP: u8 = 17;
 pub const EX_FOR: u8 = 18;
 pub const EX_RANGE: u8 = 19;
@@ -415,19 +415,9 @@ pub fn inline_generator(inout l: L) -> u32 {
         extra_end: 0,
         children: l.generator_children.len()
     };
-    if l.inline_blocked {
-        let _body = block(inout l);
-        let end = l.last;
-        diag_push_limit(
-            inout l.p.d,
-            GENERATOR_UNSUPPORTED_CODE,
-            start,
-            end,
-            in "standalone inline generators require an independent body".as_bytes(),
-            l.p.max_diag
-        );
-        return mk(inout l, EX_TUPLE, start, end, 0, none(), none());
-    }
+    // Lift the enclosing generic parameters onto both the constructor
+    // and the frame. Even a capture-free body may mention its item type.
+    let generics = l.inline_generics;
     let outer_scope = l.capture_scope;
     let outer_captures = replace(inout l.captures, sink ChunkSeq::new[ValueBinding]());
     begin_inline_captures(inout l);
@@ -437,14 +427,19 @@ pub fn inline_generator(inout l: L) -> u32 {
     l.capture_scope = outer_scope;
     for i in 0..captures.len() {
         if let Option::Some(capture) = captures.try_get(i) {
-            if capture.ty == none() || !generator_copy_capture(in l.ast, 0, capture.ty) {
+            // A shared borrow can only supply a snapshot.
+            if capture.ty == none()
+                || generator_view_type(in l.ast, capture.ty)
+                || (capture.borrowed && !generator_copy_capture(in l.ast, generics, capture.ty))
+                || generator_local_mode(in l.ast, generics, capture.ty) == NO_AST_MODE
+            {
                 l.generator_children.truncate(body_range.children);
                 diag_push_limit(
                     inout l.p.d,
                     GENERATOR_UNSUPPORTED_CODE,
                     start,
                     end,
-                    in "standalone inline generators require known copy captures without exclusive loans"
+                    in "inline generators require known owned captures or copy snapshots"
                         .as_bytes(),
                     l.p.max_diag
                 );
@@ -461,7 +456,7 @@ pub fn inline_generator(inout l: L) -> u32 {
     let constructor = FnNode {
         name,
         fip: false,
-        generics: 0,
+        generics,
         params,
         result,
         effects,
@@ -491,7 +486,31 @@ pub fn inline_generator(inout l: L) -> u32 {
     l.generator_children.truncate(body_range.children);
     l.generator_children.push(GeneratorChild { first: body_range.first, end: l.ast.exprs.len() });
     let callee = generator_name(inout l, start, name);
-    mk(inout l, EX_CALL, start, end, callee, 0, args)
+    let types = generator_named_type_parameters(inout l, generics);
+    mk(inout l, EX_CALL, start, end, callee, types, args)
+}
+
+// Sequence loops and mutable captures both need a private local. Distinct
+// names let owner liveness distinguish the constructor argument from it.
+fn private_capture(in l: L, capture: ValueBinding) -> bool {
+    capture.mutable || generator_slot_owner_type(in l.ast, capture.ty)
+}
+fn capture_parameter(inout l: L, capture: ValueBinding, index: u64) -> u32 {
+    if !private_capture(in l, capture) {
+        return capture.name;
+    }
+    l.buf.clear();
+    l.buf.push_str(in "$generator_initial_");
+    push_decimal(inout l.buf, index);
+    intern_buf(inout l)
+}
+
+fn capture_pass(capture: ValueBinding) -> u8 {
+    if capture.borrowed {
+        TyPass::In
+    } else {
+        TyPass::Sink
+    }
 }
 
 fn inline_capture_arguments(
@@ -503,9 +522,10 @@ fn inline_capture_arguments(
     let param_list = mark(in l);
     for i in 0..captures.len() {
         if let Option::Some(capture) = captures.try_get(i) {
+            let name = capture_parameter(inout l, capture, i);
             let param = l.ast.params.alloc(ParamNode {
-                name: capture.name,
-                pass: TyPass::Sink,
+                name,
+                pass: capture_pass(capture),
                 projections: 0,
                 projection_passes: 0,
                 ty: capture.ty,
@@ -519,9 +539,12 @@ fn inline_capture_arguments(
     let arg_list = mark(in l);
     for i in 0..captures.len() {
         if let Option::Some(capture) = captures.try_get(i) {
-            let value = generator_name(inout l, start, capture.name);
+            // At each inline constructor the arguments have the first
+            // synthetic span keys, independent of any nested frame.
+            let end = l.span_base +% inc(i);
+            let value = mk(inout l, EX_NAME, start, end, capture.name, none(), none());
             let arg = l.ast.args.alloc(ArgNode {
-                pass: TyPass::Sink,
+                pass: capture_pass(capture),
                 explicit: true,
                 expr: value,
                 projections: 0
@@ -535,10 +558,11 @@ fn inline_capture_arguments(
     let stmts = mark(in l);
     for i in 0..captures.len() {
         if let Option::Some(capture) = captures.try_get(i) {
-            if capture.mutable {
-                let value = generator_name(inout l, start, capture.name);
+            if private_capture(in l, capture) {
+                let initial = capture_parameter(inout l, capture, i);
+                let value = generator_name(inout l, start, initial);
                 let pat = generator_bind_pattern(inout l, start, capture.name);
-                let stmt = let_stmt(inout l, pat, capture.ty, value, true);
+                let stmt = let_stmt(inout l, pat, capture.ty, value, capture.mutable);
                 push(inout l, stmt);
             }
         }
@@ -632,17 +656,25 @@ fn lower_generator(
         if let Option::Some(param) = param {
             borrowed_params = borrowed_params
                 || (param.pass == TyPass::In
-                    && !generator_copy_capture(in l.ast, constructor.generics, param.ty)
-                    && !branch_owned_parameter(in l.ast, constructor.generics, param));
+                    && !generator_copy_capture(in l.ast, constructor.generics, param.ty));
             push_style = push_style && param.pass != TyPass::Inout && param.projections == 0;
             supported = supported && param.pass != TyPass::Inout && param.projections == 0;
             // Affine aggregates have no empty value to exchange with their
             // frame slot. Carry them in the same optional slots as linear owners.
-            let affine_owner = param.pass == TyPass::Sink
-                && (linear || !generator_affine_parameter(in l.ast, constructor.generics, param.ty))
-                && !generator_slot_owner_type(in l.ast, param.ty)
+            let inline_owner = param.pass == TyPass::Sink
+                && param.start == param.end
                 && generator_local_mode(in l.ast, constructor.generics, param.ty)
                     == AFFINE_AST_MODE;
+            let affine_owner = inline_owner
+                || param.pass == TyPass::Sink
+                    && (linear || !generator_affine_parameter(
+                        in l.ast,
+                        constructor.generics,
+                        param.ty
+                    ))
+                    && !generator_slot_owner_type(in l.ast, param.ty)
+                    && generator_local_mode(in l.ast, constructor.generics, param.ty)
+                        == AFFINE_AST_MODE;
             // Rust lowers a method's parameters as ordinary locals: any one
             // with a written, owned type that it cannot copy into the frame,
             // whatever its passing mode or whether its type is declared,
@@ -1702,10 +1734,14 @@ pub fn generator_local(
     let slot = generator_option_type(inout l, ty);
     let cursor = generator_frame_source(in l, ty);
     let mode = if let Option::Some(source) = cursor {
-        if source.linear && !generator_name_is(in l, name, GENERATOR_DELEGATE_BINDING) {
+        // The delegate slot belongs to the poll loop. A named child
+        // has a separate lifetime and must be retired when delegated.
+        if name == none() || generator_name_is(in l, name, GENERATOR_DELEGATE_BINDING) {
+            NO_AST_MODE
+        } else if source.linear {
             LINEAR_AST_MODE
         } else {
-            NO_AST_MODE
+            AFFINE_AST_MODE
         }
     } else if generator_slot_owner_type(in l.ast, ty) {
         AFFINE_AST_MODE
@@ -2262,6 +2298,22 @@ fn generator_named_type_parameters(inout l: L, generics: u32) -> u32 {
         }
     }
     list_from(inout l, names)
+}
+
+pub fn capture_constructor_type(inout l: L, name: u32, types: u32, args: u32) -> u32 {
+    if args != 0 {
+        return none();
+    }
+    let symbol = symbol_from_id(name);
+    if types == 0 && l.ast.names.symbol_eq(symbol, in GENERATOR_STRING_NEW) {
+        let string = l.ast.names.intern(in "String").id();
+        return named(inout l, string, 0);
+    }
+    if list_len(in l.ast, types) == 1 && l.ast.names.symbol_eq(symbol, in GENERATOR_SEQUENCE_NEW) {
+        let sequence = l.ast.names.intern(in "ChunkSeq").id();
+        return named(inout l, sequence, types);
+    }
+    none()
 }
 
 pub fn generator_call_result(inout l: L, node: ExprNode) -> u32 {
@@ -4600,7 +4652,9 @@ fn generator_save_params(inout l: L, frame: GeneratorFrame, params: u32) {
     for i in 0..list_len(in l.ast, params) {
         let param = l.ast.params.get(idx_from_raw[ParamNode](list_at(in l.ast, params, i)));
         if let Option::Some(param) = param {
-            if generator_slot_owner_type(in l.ast, param.ty) {
+            if generator_slot_owner_type(in l.ast, param.ty)
+                && generator_capture_index(in l, frame.captures, param.name, false) == none()
+            {
                 let value = generator_name(inout l, frame.start, param.name);
                 let saved = generator_set_field(inout l, frame, param.name, value);
                 push(inout l, saved);
@@ -5306,7 +5360,13 @@ pub fn generator_method_call_with(
     mk(inout l, EX_CALL, start, generator_at(in l), callee, 0, arguments)
 }
 
-pub fn generator_method_result(in l: L, receiver: u32, in name: Str) -> u32 {
+pub fn generator_method_result(inout l: L, receiver: u32, in name: Str) -> u32 {
+    if name == GENERATOR_NEXT {
+        let item = boxed_stream_item(in l.ast, receiver);
+        if item != none() {
+            return generator_option_type(inout l, item);
+        }
+    }
     for i in 0..l.ast.impls.len() {
         if let Option::Some(implementation) = l.ast.impls.get(idx_from_raw[ImplNode](n32(i))) {
             if implementation.generics != 0
@@ -6048,14 +6108,6 @@ fn linear_branch_next(
     generator_next_function(inout l, frame, outer, original, body)
 }
 
-fn linear_branch_drain(inout l: L, frame: GeneratorFrame) -> u32 {
-    let start = frame.start;
-    let pat = mkp(inout l, PAT_WILD, start, start, none(), none(), none());
-    let source = generator_name(inout l, start, frame.receiver);
-    let body = mk(inout l, EX_TUPLE, start, generator_at(in l), 0, none(), none());
-    mk(inout l, EX_FOR, start, generator_at(in l), pat, source, body)
-}
-
 fn generator_frame(
     inout l: L,
     id: u32,
@@ -6225,11 +6277,17 @@ fn generator_frame(
                 && captures == 0
                 && locals.len() == 0
                 && generator_pure(in l.ast, original.effects);
-            let body = if linear_graph {
-                linear_branch_drain(inout l, frame)
-            } else {
-                generator_drain_body(inout l, frame, state_ty, failure, simple)
-            };
+            // The owned-for exhaustion proof requires a pure next method.
+            // Effectful drains must explicitly poll, discharge and forward
+            // failures after the frame has published its fused state.
+            let body = generator_drain_body(
+                inout l,
+                frame,
+                state_ty,
+                failure,
+                original.generics == 0
+                    && (simple || (linear_graph && generator_pure(in l.ast, original.effects)))
+            );
             let method = generator_consuming_method(
                 inout l,
                 frame,
@@ -6328,6 +6386,9 @@ fn generator_frame(
         );
     l.ast.fns.set(idx_from_raw[FnNode](id), original);
     let mut next = l.span_base;
+    if branch_name_has_prefix(in l, original.name, in INLINE_GENERATOR_PREFIX) {
+        next = next +% list_len(in l.ast, original.params);
+    }
     generator_number_spans(inout l, original.body, original, inout next);
     for i in extra_start..l.extra.len() {
         if let Option::Some(item) = l.ast.items.get(idx_from_raw[ItemNode](u32_at(in l.extra, i))) {
@@ -6571,7 +6632,7 @@ fn generator_number_spans(inout l: L, id: u32, origin: FnNode, inout next: u64) 
 
 const GENERATOR_UNSUPPORTED_MESSAGE: Str = "E0002 this standalone generator requires supported affine suspension points";
 const GENERATOR_INFER_MESSAGE: Str = "E0200 cannot infer a common generator item type; add a result type to the generator";
-const SHELL_MODE_FIELD: u64 = 0;
+pub const SHELL_MODE_FIELD: u64 = 0;
 const SHELL_FIRST_FIELD: u64 = 1;
 const SHELL_END_FIELD: u64 = 2;
 

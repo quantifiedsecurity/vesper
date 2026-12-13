@@ -223,7 +223,7 @@ fn instance_key(name: &str, vars: &BTreeMap<String, Type>) -> String {
 /// The user trap code of code the walk proves unreachable: the end of a
 /// match with no arm taken, an `Unreachable` terminator, and the return of a
 /// call whose result type is `Never`.
-const UNREACHABLE_TRAP_CODE: u8 = 1;
+pub(crate) const UNREACHABLE_TRAP_CODE: u8 = 1;
 const FN_ARG: &str = "$fn:";
 /// Stack the native lowering keeps free before it recurses into a nested
 /// graph or expression; below it, the recursion moves to a new segment of
@@ -2932,6 +2932,30 @@ pub fn jit_with_options(
     entry: &str,
     optimize: bool,
 ) -> Result<crate::runtime::Value, String> {
+    // Use the first-class ABI for handler programs and higher-order
+    // calls. Only a compile-time refusal can select the general IR backend.
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(windows, target_arch = "x86_64")
+    ))]
+    if !world.handler_effects.is_empty()
+        || world.functions.values().any(|f| {
+            matches!(f.result, Type::Function { .. })
+                || f.params
+                    .iter()
+                    .any(|p| matches!(p.ty, Type::Function { .. }))
+        })
+    {
+        match crate::native_handlers::jit_with_options(world, entry, optimize) {
+            Ok(run) => return Ok(run.value),
+            Err(crate::native_handlers::HandlerAbiError::Unsupported(_)) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
     jit_run_entry(world, entry, optimize, EntryEffects::Handled)
 }
 /// [`jit_with_options`] for an entry carrying `eff [Trace]` lowered to the
@@ -3678,6 +3702,28 @@ pub fn object_from_input(
     instrument: Option<Instrument<'_>>,
     options: CodegenOptions,
 ) -> Result<(Vec<u8>, String), String> {
+    // Instrumented emission needs the general backend's per-instruction hooks.
+    // A single relocatable object can be linked against a separate runtime.
+    // For a bundled executable the archive has to be installed locally.
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(windows, target_arch = "x86_64")
+    ))]
+    if observer.is_none()
+        && instrument.is_none()
+        && !input.world().handler_effects.is_empty()
+        && (!options.function_sections || crate::native_handlers::runtime_archive().is_some())
+    {
+        match crate::native_handlers::object(input.world(), entry, target, optimize, options) {
+            Ok(product) => return Ok(product),
+            Err(crate::native_handlers::HandlerAbiError::Unsupported(_)) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
     let isa = object_isa_optimized(input.world(), target, optimize)?;
     if windows::is_windows(isa.triple()) {
         return windows::object(input, entry, isa, optimize, observer, instrument, options);

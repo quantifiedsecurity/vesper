@@ -1130,8 +1130,32 @@ fn link_native_executable(
         &format!("objects via {driver}"),
     );
     ui.park();
+    command.args(objects);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(windows, target_arch = "x86_64")
+    ))]
+    if let Some(archive) = vesper::native_handlers::runtime_archive() {
+        use object::{Object, ObjectSymbol};
+        let needs_runtime = objects.iter().any(|file| {
+            fs::read(file).is_ok_and(|bytes| {
+                object::File::parse(&*bytes).is_ok_and(|object| {
+                    object.symbols().any(|symbol| {
+                        symbol.is_undefined()
+                            && symbol.name() == Ok(vesper::native_handlers::runtime::RUN)
+                    })
+                })
+            })
+        });
+        if needs_runtime {
+            command.arg(archive).args(["-ldl", "-lpthread"]);
+        }
+    }
     let status = command
-        .args(objects)
         .arg("-o")
         .arg(path)
         .arg("-lm")

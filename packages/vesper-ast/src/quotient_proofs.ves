@@ -1,0 +1,259 @@
+// An equivalence is equality after a total projection. Both operands
+// must use exactly the same projection, including its constant.
+use self::{
+    Ast, FnNode, ExprNode, lit_at, expr_at, type_name, list_at, list_len, none, LIT_INT, LIT_BOOL,
+    EX_BLOCK, EX_LITERAL, EX_NAME, EX_FIELD, EX_BINARY, EX_UNARY, EX_TUPLE, EX_IF
+};
+use self::contracts::{spells, REPR_FIELD, SINGLE_FIELD_WORDS, RECEIVER};
+use self::generators::{EX_STRUCT, EX_ASSIGN, STMT_LET};
+use self::generator_types::{same_generator_type};
+use self::lower::{integer_fold_bounds, IntegerFoldBounds};
+use @vesper/check-data::types::{TyPass};
+use @vesper/check-data::util::{w};
+use @vesper-std/intern::{symbol_from_id};
+
+const RELATION_ARITY: u64 = 2;
+const BOOL_TYPE: Str = "bool";
+copy enum Project {
+    ProjectIdentity,
+    ProjectUniversal,
+    ProjectMask,
+    ProjectRemainder
+}
+
+pub copy struct Relation {
+    kind: Project,
+    operand: u64
+}
+
+fn natural(in a: Ast, id: u32) -> Option[u64] {
+    let node = expr_at(in a, id);
+    if node.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let number = lit_at(in a, node.a);
+    if number.kind == LIT_INT && number.hi == 0 && !number.neg {
+        Option::Some(number.bits)
+    } else {
+        Option::None
+    }
+}
+
+fn integer(in a: Ast, ty: u32) -> Option[IntegerFoldBounds] {
+    let mut text = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(type_name(in a, ty)), inout text);
+    integer_fold_bounds(in text.as_str())
+}
+
+fn projection(in a: Ast, id: u32) -> Option[(u32, Relation)] {
+    let e = expr_at(in a, id);
+    if e.kind == EX_NAME {
+        return Option::Some((e.a, Relation { kind: Project::ProjectIdentity, operand: 0 }));
+    }
+    if e.kind != EX_BINARY {
+        return Option::None;
+    }
+    let arg = expr_at(in a, e.b);
+    if arg.kind != EX_NAME {
+        return Option::None;
+    }
+    let operand = natural(in a, e.c)?;
+    let kind = if spells(in a, e.a, in "&") {
+        Project::ProjectMask
+    } else if operand != 0 && spells(in a, e.a, in "%") {
+        Project::ProjectRemainder
+    } else {
+        return Option::None;
+    };
+    Option::Some((arg.a, Relation { kind, operand }))
+}
+
+fn tail(in a: Ast, f: FnNode) -> ExprNode {
+    let body = expr_at(in a, f.body);
+    if body.kind == EX_BLOCK && body.a == 0 {
+        expr_at(in a, body.b)
+    } else {
+        body
+    }
+}
+
+pub fn equivalence(in a: Ast, relation: u32, repr: u32) -> Option[Relation] {
+    for i in 0..a.fns.len() {
+        let f = a.fns.at(i)?;
+        if f.name != relation {
+            continue;
+        }
+        let row = a.effects.at(w(f.effects))?;
+        if list_len(in a, f.params) != RELATION_ARITY
+            || f.generics != 0
+            || row.instances != 0
+            || row.tail != none()
+            || !spells(in a, type_name(in a, f.result), in BOOL_TYPE)
+        {
+            return Option::None;
+        }
+        let x = a.params.at(w(list_at(in a, f.params, 0)))?;
+        let y = a.params.at(w(list_at(in a, f.params, 1)))?;
+        if x.name == y.name
+            || x.pass != TyPass::In
+            || y.pass != TyPass::In
+            || !same_generator_type(in a, repr, x.ty)
+            || !same_generator_type(in a, repr, y.ty)
+        {
+            return Option::None;
+        }
+        let e = tail(in a, f);
+        if e.kind == EX_LITERAL {
+            let lit = lit_at(in a, e.a);
+            if lit.kind == LIT_BOOL && lit.bits == 1 {
+                return Option::Some(Relation { kind: Project::ProjectUniversal, operand: 0 });
+            }
+        }
+        if e.kind != EX_BINARY || !spells(in a, e.a, in "==") {
+            return Option::None;
+        }
+        let (left, lhs) = projection(in a, e.b)?;
+        let (right, rhs) = projection(in a, e.c)?;
+        if lhs.kind != rhs.kind
+            || lhs.operand != rhs.operand
+            || !((left == x.name && right == y.name) || (left == y.name && right == x.name))
+        {
+            return Option::None;
+        }
+        if lhs.kind == Project::ProjectIdentity
+            && spells(in a, type_name(in a, repr), in BOOL_TYPE)
+        {
+            return Option::Some(lhs);
+        }
+        let bounds = integer(in a, repr)?;
+        if lhs.kind == Project::ProjectIdentity
+            || (!bounds.signed && lhs.operand <= bounds.maximum)
+        {
+            return Option::Some(lhs);
+        }
+    }
+    Option::None
+}
+
+fn representative(in a: Ast, e: ExprNode) -> bool {
+    if e.kind != EX_FIELD || !spells(in a, e.b, in REPR_FIELD) {
+        return false;
+    }
+    let base = expr_at(in a, e.a);
+    base.kind == EX_NAME && spells(in a, base.a, in RECEIVER)
+}
+
+fn congruent(in a: Ast, r: Relation, op: u32) -> bool {
+    let bits = spells(in a, op, in "&") || spells(in a, op, in "|") || spells(in a, op, in "^");
+    let wrapping = spells(in a, op, in "+%")
+        || spells(in a, op, in "-%")
+        || spells(in a, op, in "*%");
+    let n = r.operand;
+    match r.kind {
+        Project::ProjectIdentity => true,
+        Project::ProjectUniversal => bits || wrapping,
+        Project::ProjectMask => bits || (wrapping && (n & (n +% 1)) == 0),
+        Project::ProjectRemainder => wrapping && (n & (n -% 1)) == 0,
+    }
+}
+
+// Public observations must agree. For an inout assignment it is enough
+// to prove that the new representatives agree under the projection.
+pub fn respects(in a: Ast, r: Relation, f: FnNode, id: u32, replacement: bool) -> bool {
+    if id == none() {
+        return false;
+    }
+    if r.kind == Project::ProjectIdentity {
+        return true;
+    }
+    let e = expr_at(in a, id);
+    if e.kind == EX_LITERAL {
+        return true;
+    }
+    if representative(in a, e) {
+        return replacement;
+    }
+    if e.kind == EX_NAME {
+        if spells(in a, e.a, in RECEIVER) {
+            return false;
+        }
+        for i in 0..list_len(in a, f.params) {
+            if let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) {
+                if e.a == param.name {
+                    return integer(in a, param.ty).is_some()
+                        || spells(in a, type_name(in a, param.ty), in BOOL_TYPE);
+                }
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_BLOCK || e.kind == EX_TUPLE {
+        for i in 0..list_len(in a, e.a) {
+            let mut item = list_at(in a, e.a, i);
+            if e.kind == EX_BLOCK {
+                let st = match a.stmts.at(w(item)) {
+                    Option::Some(v) => v,
+                    Option::None => return false,
+                };
+                if st.kind == STMT_LET {
+                    return false;
+                }
+                item = st.value;
+            }
+            if !respects(in a, r, f, item, false) {
+                return false;
+            }
+        }
+        return e.kind == EX_TUPLE || e.b == none() || respects(in a, r, f, e.b, false);
+    }
+    if e.kind == EX_STRUCT {
+        for i in 0..(list_len(in a, e.b) / SINGLE_FIELD_WORDS) {
+            let item = list_at(in a, e.b, i *% SINGLE_FIELD_WORDS +% 1);
+            if !respects(in a, r, f, item, false) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if e.kind == EX_IF {
+        return respects(in a, r, f, e.a, false)
+            && respects(in a, r, f, e.b, false)
+            && (e.c == none() || respects(in a, r, f, e.c, false));
+    }
+    if e.kind == EX_UNARY {
+        return respects(in a, r, f, e.b, false);
+    }
+    if e.kind == EX_ASSIGN
+        && spells(in a, e.a, in "=")
+        && representative(in a, expr_at(in a, e.b))
+    {
+        for i in 0..list_len(in a, f.params) {
+            if let Option::Some(param) = a.params.at(w(list_at(in a, f.params, i))) {
+                if param.pass == TyPass::Inout && spells(in a, param.name, in RECEIVER) {
+                    return respects(in a, r, f, e.c, true);
+                }
+            }
+        }
+    }
+    if e.kind == EX_BINARY {
+        if representative(in a, expr_at(in a, e.b)) {
+            if let Option::Some(n) = natural(in a, e.c) {
+                if r.kind == Project::ProjectMask
+                    && spells(in a, e.a, in "&")
+                    && (n & r.operand) == n
+                {
+                    return true;
+                }
+                if r.kind == Project::ProjectRemainder
+                    && spells(in a, e.a, in "%")
+                    && n == r.operand
+                {
+                    return true;
+                }
+            }
+        }
+        let related = replacement && congruent(in a, r, e.a);
+        return respects(in a, r, f, e.b, related) && respects(in a, r, f, e.c, related);
+    }
+    false
+}

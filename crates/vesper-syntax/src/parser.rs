@@ -627,6 +627,7 @@ fn parse_module_profile(
         record_fields: Default::default(),
         generator_suspensions: None,
         generator_nodes: 0,
+        inline_generics: vec![],
         new_constants: vec![],
         pending_bounds: vec![],
         limits,
@@ -814,6 +815,8 @@ struct Parser<'a> {
     /// The number of suspensions in the current generator, if any.
     generator_suspensions: Option<usize>,
     generator_nodes: usize,
+    // The lifted constructor must bind the same type and row variables as its use.
+    inline_generics: Vec<Generic>,
     new_constants: Vec<(String, bool)>,
     /// Trait bounds read by the latest `generics` call (`[T: Trait]`).
     pending_bounds: Vec<TraitBoundSyntax>,
@@ -2161,7 +2164,7 @@ impl<'a> Parser<'a> {
                         }
                         self.generator_function(start, Some((&ty, &generics)))
                     } else {
-                        self.method()
+                        self.method(&generics)
                     });
                 }
                 self.expect(K::RBrace);
@@ -2330,7 +2333,7 @@ impl<'a> Parser<'a> {
                 self.error("expected a quotient method after its attributes");
                 break;
             }
-            let mut method = self.method();
+            let mut method = self.method(&generics);
             if !attributes.is_empty() {
                 has_attributes = true;
                 method.span.start = start;
@@ -2476,7 +2479,7 @@ impl<'a> Parser<'a> {
                 && (self.nth(1) == K::Fn || (self.nth(1) == K::At && self.at_word(2, "fip"))))
             || (self.at(K::At) && self.at_word(1, "fip"))
     }
-    fn method(&mut self) -> Function {
+    fn method(&mut self, impl_generics: &[Generic]) -> Function {
         let start = self.start();
         let mut fip = self.fip_attr();
         let public = self.at_word(0, "pub")
@@ -2490,7 +2493,10 @@ impl<'a> Parser<'a> {
         if fip && !self.at(K::Fn) {
             self.error("@fip may only annotate a fn declaration");
         }
+        let outer = self.inline_generics.len();
+        self.inline_generics.extend_from_slice(impl_generics);
         let mut function = self.function(false, fip);
+        self.inline_generics.truncate(outer);
         if public || fip {
             function.span.start = start;
         }
@@ -2525,7 +2531,11 @@ impl<'a> Parser<'a> {
             self.expect(K::Semi);
             None
         } else {
-            Some(self.block())
+            let outer = self.inline_generics.len();
+            self.inline_generics.extend_from_slice(&generics);
+            let body = self.block();
+            self.inline_generics.truncate(outer);
+            Some(body)
         };
         self.row_names = old_rows;
         self.bound_values.restore(old_values);
@@ -3554,7 +3564,7 @@ impl<'a> Parser<'a> {
                 });
             } else if self.at_method() {
                 let mark = self.trait_bounds.len();
-                methods.push(self.method());
+                methods.push(self.method(&generics));
                 self.unsupported_owned(mark);
             } else {
                 self.error("expected 'type' or 'fn' in an impl or model");

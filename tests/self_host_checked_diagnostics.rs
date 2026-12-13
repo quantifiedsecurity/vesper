@@ -560,8 +560,45 @@ fn part_one_feature_rejection_matches_rust() {
         ("fn refine(x: u8) where x > 0 {}", "E1599"),
         ("fn refine(value: Option[u8] is Some(_)) {}", "E1599"),
         ("fn budget() eff [Stack @ <= base + 8] {}", "E1594"),
+        (
+            "fn bad(n: u32) eff [Fuel @ <= n] { for i in 0..n { let x = i +% 1 +% 1; } }",
+            "E1594",
+        ),
+        ("fn f() eff [Fuel @ <= 1] { f(); }", "E1594"),
+        (
+            "fn f() eff [Fuel @ <= 0] { let mut n: u64 = 0; n += 1; }",
+            "E1594",
+        ),
+        (
+            "fn id(n: u64) -> u64 { n } fn bad[k: clock](id: copy fn(u64) -> u64) -> u64 { guarded_fix[k](1, 2, |p: Later[k, u64]| id(force_tick[k](p))) } pub fn main() -> u64 { 42 }",
+            "E1598",
+        ),
+        (
+            "fn id(n: u64) -> u64 { n } fn bad[k: clock](f: copy fn(u64) -> u64) -> u64 { let id = f; guarded_fix[k](1, 2, |p: Later[k, u64]| id(force_tick[k](p))) } pub fn main() -> u64 { 42 }",
+            "E1598",
+        ),
+        (
+            "linear effect Ask { fn ask() -> u64; } fn unused() -> u64 eff [outer: Ask @ <= 1] { outer.ask() +% outer.ask() } pub fn main() -> u64 { 42 }",
+            "E1594",
+        ),
+        (
+            "fn f(x: bool) -> u64 eff [ConstTime @ exact] { if x { 1 } else { 1 +% 1 } }",
+            "E1594",
+        ),
+        (
+            "fn same(x: u8, y: u8) -> bool { (x & 7) == (y & 7) } copy quotient K = repr u8 modulo same { @respects pub fn leak(in self) -> u8 { self.repr } }",
+            "E1598",
+        ),
         ("fn delayed(value: Later[k, u64]) {}", "E1598"),
-        ("fn delayed[k: clock]() {}", "E1598"),
+        ("fn delayed[k: clock](value: Later[j, u64]) {}", "E1598"),
+        (
+            "fn step(n: u64) -> u64 { step(n) } fn bad[k: clock]() -> u64 { guarded_fix[k](1, 2, |p: Later[k, u64]| step(force_tick[k](p))) } pub fn main() -> u64 { 42 }",
+            "E1598",
+        ),
+        (
+            "fn bad[k: clock](f: copy fn(u64) -> u64) -> u64 { guarded_fix[k](1, 2, |p: Later[k, u64]| f(force_tick[k](p))) } pub fn main() -> u64 { 42 }",
+            "E1598",
+        ),
         ("quotient Key = repr u8 modulo same {}", "E1598"),
         ("fn init(out result: u64) {}", "E1595"),
         ("fn init(out result: u64) {result = result;}", "E1595"),

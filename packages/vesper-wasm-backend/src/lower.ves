@@ -260,10 +260,11 @@ const INVALID_RANGE_PATTERN: u64 = 642;
 
 // Callable block slots.
 // Cells and value aggregates use one i64 slot per value.
-const ABI_SLOT_BYTES: u64 = 8;
+pub const ABI_SLOT_BYTES: u64 = 8;
 // The payload of an exclusively borrowed erased stream follows its variant tag.
 pub const STREAM_UPDATE_PAYLOAD: Str = "$wasm_stream_update";
 const CALL_ARG_WORDS: u64 = 4;
+const CALL_FIRST_ROOT: u64 = CALL_FIRST_VALUE + 1;
 const STREAM_STORAGE_PREFIX: Str = "$WasmStream";
 const STREAM_UPDATE_ARITY: u64 = 2;
 const STREAM_UPDATE_ARITY_SITE: u64 = 643;
@@ -1910,8 +1911,13 @@ impl L {
         }
         self.cur_fn.values.resize(info.value_count, 0);
         let mut mode: u8 = 255;
+        let mut first_borrow = NONE64;
         if inst.role == R_OP_CLAUSE {
             let clause = self.plan.clause_of(inst.handler, inst.op);
+            let effect = self.plan.handler(inst.handler).effect_name;
+            if contains32(in self.plan.slot_effects, effect) {
+                first_borrow = clause.cap_count;
+            }
             self.cur_fn.resume = clause.resume;
             self.cur_fn.clause_handler = inst.handler;
             mode = clause.mode;
@@ -1922,7 +1928,9 @@ impl L {
             if param.name == self.cur_fn.resume {
                 continue;
             }
-            let cell = param.pass == TyPass::Inout || inst.role == R_HANDLER_BODY;
+            let cell = param.pass == TyPass::Inout
+                || inst.role == R_HANDLER_BODY
+                || (i >= first_borrow && param.pass == TyPass::In);
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell: cell });
             index = wrapping_add(index, 1);
         }
@@ -2272,6 +2280,41 @@ impl L {
 
     // ----- the block graph ---------------------------------------------------
 
+    // Allocate before branching. A resumed body can assign the place in a
+    // different block and its clause can inspect it after the body returns.
+    fn reserve_operation_slots(inout self, operands: u64) eff [Fail[WErr]] {
+        let callee = n32(self.ctx.ir.word(operands));
+        let (effect, _operation) = self.split_op(callee);
+        if !contains32(in self.plan.slot_effects, effect) {
+            return;
+        }
+        let count = self.ctx.ir.word(inc(operands));
+        for i in 0..count {
+            let root_at = add(add(operands, CALL_FIRST_ROOT), wrapping_mul(i, CALL_ARG_WORDS));
+            let root = self.ctx.ir.word(root_at);
+            let path = self.ctx.ir.word(inc(root_at));
+            if root == 0 || !self.whole_operation_argument(path) {
+                continue;
+            }
+            let name = n32(wrapping_sub(root, 1));
+            let index = self.slot_index(name);
+            if index == NONE64 {
+                continue;
+            }
+            let slot = self.name_slot(name);
+            if !slot.cell {
+                let cell = self.alloc_block(ABI_SLOT_BYTES);
+                self.store(cell, 0, slot.local);
+                self.cur_fn.names.try_set(index, NameSlot { name, local: cell, cell: true });
+            }
+        }
+    }
+
+    // Place IR may allocate a distinct empty path at each use of a root.
+    fn whole_operation_argument(in self, path: u64) -> bool {
+        path == 0 || (self.plan.slot_effects.len() != 0 && self.ctx.ir.program.path(path).n == 0)
+    }
+
     fn body(inout self, inout refusal: ChunkSeq[u8]) eff [Fail[WErr]] {
         let fn_index = self.cur_fn.inst.fn_index;
         let row = self.ctx.ir.program.function(fn_index);
@@ -2293,6 +2336,9 @@ impl L {
                 let op = self.ctx.ir.program.inst(add(blk.i0, ii)).op;
                 if op == Op::Loop {
                     loops = true;
+                } else if op == Op::Call && self.plan.slot_effects.len() != 0 {
+                    let operands = self.ctx.ir.program.inst(add(blk.i0, ii)).a;
+                    self.reserve_operation_slots(operands);
                 }
             }
         }
@@ -4753,7 +4799,7 @@ impl L {
                 continue;
             }
             let root_sym = n32(wrapping_sub(root, 1));
-            if path == 0 {
+            if self.whole_operation_argument(path) {
                 let slot_idx = self.slot_index(root_sym);
                 if slot_idx != NONE64 {
                     let slot = self.name_slot(root_sym);
@@ -4983,8 +5029,31 @@ impl L {
             }
         }
         let mut cells = ChunkSeq::new[Cell]();
-        let vals = self.call_args(inc(operands), in passes, in tys, inout cells);
+        let mut vals = self.call_args(inc(operands), in passes, in tys, inout cells);
         let n_args = self.ctx.ir.word(inc(operands));
+        if contains32(in self.plan.slot_effects, ename) {
+            for i in 0..n_args {
+                if u8_at(in passes, i) != TyPass::In {
+                    continue;
+                }
+                let root_at = add(add(operands, CALL_FIRST_ROOT), wrapping_mul(i, CALL_ARG_WORDS));
+                let root = self.ctx.ir.word(root_at);
+                if root != 0 && self.whole_operation_argument(self.ctx.ir.word(inc(root_at))) {
+                    let name = n32(wrapping_sub(root, 1));
+                    if self.slot_index(name) != NONE64 {
+                        let slot = self.name_slot(name);
+                        if slot.cell {
+                            vals.try_set(i, slot.local);
+                            continue;
+                        }
+                    }
+                }
+                // A temporary has no caller place to update.
+                let cell = self.alloc_block(ABI_SLOT_BYTES);
+                self.store(cell, 0, u32_at(in vals, i));
+                vals.try_set(i, cell);
+            }
+        }
         let targs_at = add(add(operands, 2), wrapping_mul(n_args, 4));
         let n_targs = self.ctx.ir.word(targs_at);
         let mut types = ChunkSeq::new[u32]();
@@ -5610,6 +5679,11 @@ impl L {
         if handler_row.cps {
             let record = self.local();
             emit_pending_resumes(inout self.cur_fn.code, self.abort, frame, r#out, record, hfns);
+            // A suspended clause can write its inout argument after the
+            // body returns. Commit these writes before leaving the handler.
+            if contains32(in self.plan.slot_effects, handler_row.effect_name) {
+                self.writeback_handler_cells(in cells, in cell_slots);
+            }
         }
         self.abort_check();
         r#out

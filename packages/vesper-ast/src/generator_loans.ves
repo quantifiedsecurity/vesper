@@ -8,7 +8,7 @@ use self::lower::{L, ex, inc, w, n32, u32_at};
 use self::generators::{
     STMT_LET, PAT_BIND, EX_ASSIGN, EX_MATCH, EX_FOR, EX_LOOP, EX_BREAK, EX_RETURN, EX_INDEX,
     EX_RANGE, EX_TRY, EX_CLOSURE, GENERATOR_MATCH_ARM_WORDS, collect_pattern_bindings,
-    generator_statement
+    generator_statement, capture_constructor_type, INFERRED_TYPE
 };
 use self::generator_types::{generator_sequence_type};
 use @vesper/check-data::types::{TyPass};
@@ -55,7 +55,17 @@ pub fn check_generator_sequence_loans(
         if stmt.kind == STMT_LET {
             let pat = pat_at(in l.ast, stmt.pat);
             if pat.kind == PAT_BIND {
-                bindings.push(LoanBinding { name: pat.a, ty: stmt.ty });
+                let mut ty = stmt.ty;
+                if type_at(in l.ast, ty).kind == INFERRED_TYPE {
+                    let value = ex(in l, stmt.value);
+                    if value.kind == EX_CALL {
+                        let callee = ex(in l, value.a);
+                        if callee.kind == EX_NAME {
+                            ty = capture_constructor_type(inout l, callee.a, value.b, value.c);
+                        }
+                    }
+                }
+                bindings.push(LoanBinding { name: pat.a, ty });
             } else {
                 let mut patterns = ChunkSeq::new[u32]();
                 collect_pattern_bindings(in l.ast, stmt.pat, inout patterns);
@@ -116,11 +126,9 @@ fn check_sequence_loop(
         let mut name = String::new();
         l.ast.names.resolve_into(symbol_from_id(root.a), inout name);
         let mut message = String::new();
-        message.push_str(in "access to '");
+        message.push_str(in "cannot move or modify the iterated sequence '");
         message.push_str(in name.as_str());
-        message.push_str(
-            in "' conflicts with the suspended sequence loop; only direct 'len()' reads of its source are supported in its body"
-        );
+        message.push_str(in "' or retain a view across suspension");
         push_loan_error(inout l, w(conflict.start), w(conflict.end), in message.as_str());
         diag_related(
             inout l.p.d,
@@ -270,6 +278,20 @@ fn loan_conflict(
                     .args
                     .get(idx_from_raw[ArgNode](list_at(in l.ast, node.c, i)))
                 {
+                    // A plain explicit shared argument ends at the call.
+                    // Never exempt captures, implicit moves or projections
+                    // carrying their own borrowing modes.
+                    if allow_len && arg.explicit && arg.pass == TyPass::In && arg.projections == 0 {
+                        let shared = loan_place(in l, arg.expr);
+                        let root = ex(in l, shared.root);
+                        if root.kind == EX_NAME
+                            && root.a == name
+                            && shared.fields.len() == path.len()
+                            && overlap(in shared.fields, in path)
+                        {
+                            continue;
+                        }
+                    }
                     if let Option::Some(conflict) = loan_conflict(
                         in l,
                         arg.expr,

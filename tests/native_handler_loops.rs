@@ -11,9 +11,9 @@
 //! saved. The evaluator (optimized and not), the JIT (optimized and not),
 //! AArch64 and x86-64 objects and an executable agree on loops, `break`,
 //! nested handlers, stateful handlers, looping callees, sequences built in
-//! the loop and calls through `dyn`. A clause with work after its resumption
-//! is still refused natively at an operation inside a loop (a typed error,
-//! not a hang); outside a loop it keeps working.
+//! the loop and calls through `dyn`. The scalar JIT uses a stackful
+//! handler for a clause with work after its resumption. The object entry
+//! calls the same driver through the linked runtime archive.
 use std::{
     fs,
     path::PathBuf,
@@ -200,6 +200,49 @@ fn a_stateful_handler_counts_every_iteration() {
 }
 
 #[test]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
+))]
+fn first_class_non_tail_loops_keep_break_and_continue_targets() {
+    let src = format!(
+        "{NET}
+fn sum(n: i64) -> i64 eff [Net] {{
+    let mut total: i64 = 0;
+    for i in 0..n {{
+        if i == 1 {{ continue; }}
+        if i == 5 {{ break; }}
+        total = wrapping_add(total, Net::emit(i));
+    }}
+    loop {{
+        if total > 5 {{ break total; }}
+        return 0;
+    }}
+}}
+fn main() -> i64 {{
+    handle Net in {{ sum(7) }} with {{
+        return x => x,
+        emit(v, k) => wrapping_add(k(v), 10),
+    }}
+}}"
+    );
+    let w = world(&src);
+    let expected = Runtime::new(&w).run("main", vec![]).unwrap().to_string();
+    assert_eq!(expected, "49");
+    assert_eq!(
+        vesper::native_handlers::jit(&w, "main")
+            .unwrap()
+            .value
+            .to_string(),
+        expected
+    );
+}
+
+#[test]
 fn break_leaves_the_loop_and_arms_resume_in_tail_position() {
     // 0 + 1 + 102 + 103 = 206.
     agree(
@@ -352,19 +395,48 @@ fn main() -> i64 {
 }
 ";
 
-/// Work after the resumption, at an operation inside a loop: refused
-/// natively with a typed error, never a hang; the evaluator runs it.
 #[test]
-fn a_non_tail_resumption_in_a_loop_is_refused_not_hung() {
+fn a_long_run_of_tail_resumptions_reuses_the_driver_stack() {
+    let source = NON_TAIL.replace("0..3", "0..100000").replace(
+        "wrapping_add(k(v), 1000)",
+        "if v == 0 { k(1) } else { k(v) }",
+    );
+    assert_eq!(jit(&source, false).unwrap(), "4999950001");
+}
+
+/// A distinct pending return point is kept for each dynamic operation.
+#[test]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
+))]
+fn a_non_tail_resumption_in_a_loop_runs_on_the_fiber() {
     let w = world(NON_TAIL);
     let value = Runtime::new(&w).run("main", vec![]).unwrap().to_string();
     assert_eq!(value, "3003");
     for optimize in [true, false] {
-        let error = jit(NON_TAIL, optimize).unwrap_err();
-        assert!(
-            error.contains(native::LOOP_RESUME_REFUSAL),
-            "optimize {optimize}: {error}"
-        );
+        assert_eq!(jit(NON_TAIL, optimize).unwrap(), value);
+    }
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        use object::{Object, ObjectSymbol};
+        let (bytes, _) = native::object_for_target(&w, "main", Some(target)).unwrap();
+        let file = object::File::parse(&*bytes).unwrap();
+        assert!(file.symbols().any(|symbol| symbol.is_undefined()
+            && symbol.name().ok() == Some(vesper::native_handlers::runtime::RUN)));
+    }
+    if cfg!(target_os = "linux")
+        && links_executables()
+        && (vesper::native_handlers::runtime_archive().is_some()
+            || PathBuf::from(env!("CARGO_BIN_EXE_vesper"))
+                .with_file_name(vesper::native_handlers::RUNTIME_ARCHIVE)
+                .is_file())
+    {
+        let exit_mask = i32::from(u8::MAX);
+        assert_eq!(executable_status(NON_TAIL), Some(3003 & exit_mask));
     }
 }
 

@@ -49,10 +49,11 @@ use self::effect_aliases::{expand_effect_aliases};
 use self::generators::{
     generator_call_result, generator_inferred_call_result, generator_function, generator_method,
     generator_yield, inline_generator, single_payload_pattern, GeneratorSource,
-    GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE
+    GENERATOR_KEYWORD_NODE, STMT_EXPR, PAT_BIND, INFERRED_TYPE, EX_STRUCT, capture_constructor_type
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{Interner, symbol_from_id};
+use self::generator_graph::{name_at_least};
 use @vesper/front::{P};
 use @vesper/front::lex::{
     lex, max_diagnostics, max_source_bytes, max_tokens, token_end, token_sym, token_word,
@@ -131,6 +132,7 @@ copy struct ConditionalBinding {
 
 pub copy struct ValueBinding {
     name: u32,
+    borrowed: bool,
     ty: u32,
     mutable: bool,
     initializer: u32
@@ -161,8 +163,8 @@ pub struct L {
     // End of the last consumed token (`Parser::end`).
     last: u64,
     no_struct: bool,
-    // Lifting a generator from a generic scope would lose its type bindings.
-    inline_blocked: bool,
+    // Type and row parameters in scope at an inline generator expression.
+    inline_generics: u32,
     conditional_pattern: bool,
     conditional_bindings: ChunkSeq[ConditionalBinding],
     // `bound_values`: a live count per AST symbol and an undo trail.
@@ -431,10 +433,10 @@ fn bound(in l: L, sym: u32) -> bool {
 }
 
 fn val_insert(inout l: L, sym: u32) {
-    val_declare(inout l, sym, none(), false, none());
+    val_declare(inout l, sym, none(), false, none(), false);
 }
 
-fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool, initializer: u32) {
+fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool, initializer: u32, borrowed: bool) {
     if sym == none() {
         return;
     }
@@ -444,7 +446,7 @@ fn val_declare(inout l: L, sym: u32, ty: u32, mutable: bool, initializer: u32) {
     }
     let c = u32_at(in l.vals, i);
     l.vals.try_set(i, wrapping_add(c, 1));
-    l.vals_trail.push(ValueBinding { name: sym, ty, mutable, initializer });
+    l.vals_trail.push(ValueBinding { name: sym, ty, mutable, initializer, borrowed });
 }
 
 fn vals_mark(in l: L) -> u64 {
@@ -573,6 +575,10 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
             if let Option::Some(_) = value_binding_before(in l, callee.a, before) {
                 return none();
             }
+            let built = capture_constructor_type(inout l, callee.a, node.b, node.c);
+            if built != none() {
+                return built;
+            }
             let result = generator_call_result(inout l, node);
             if result != none() || node.b != 0 {
                 return result;
@@ -587,6 +593,8 @@ fn inline_capture_expr_type(inout l: L, before: u64, id: u32) -> u32 {
             }
             return generator_inferred_call_result(inout l, node, in actuals);
         }
+    } else if node.kind == EX_STRUCT {
+        return named(inout l, node.a, 0);
     } else if node.kind == EX_TUPLE {
         let elements = mark(in l);
         for i in 0..list_len(in l.ast, node.a) {
@@ -627,7 +635,26 @@ fn note_inline_reference(inout l: L, sym: u32) {
         }
     }
     let ty = inline_capture_type(inout l, i, binding);
-    l.captures.push(ValueBinding { ty, ..binding });
+    // Match free_names in the Rust parser. Constructor argument order
+    // is lexical, independent of first use and of symbol interning.
+    let mut name = String::new();
+    let mut previous = String::new();
+    l.ast.names.resolve_into(symbol_from_id(sym), inout name);
+    let capture = ValueBinding { ty, ..binding };
+    let mut at = l.captures.len();
+    l.captures.push(capture);
+    while at != 0 {
+        let before = at -% 1;
+        let prior = l.captures.try_get(before).unwrap_or(capture);
+        previous.clear();
+        l.ast.names.resolve_into(symbol_from_id(prior.name), inout previous);
+        if name_at_least(in name.as_str(), in previous.as_str()) {
+            break;
+        }
+        l.captures.try_set(at, prior);
+        at = before;
+    }
+    l.captures.try_set(at, capture);
 }
 
 // `pattern_bindings`.
@@ -2042,7 +2069,7 @@ fn quotient_decl(inout l: L, public: bool) -> u32 {
         if !at_method(in l) {
             break;
         }
-        let f = method(inout l, gs != 0);
+        let f = method(inout l, gs);
         if attributes != 0 {
             has_attributes = true;
             let mut method = fn_at(in l, f);
@@ -2118,7 +2145,7 @@ fn impl_decl(inout l: L, start: u64) -> u32 {
             let f = generator_method(inout l, start, t, gs != 0);
             push(inout l, f);
         } else if at_method(in l) {
-            let f = method(inout l, gs != 0);
+            let f = method(inout l, gs);
             push(inout l, f);
         } else {
             break;
@@ -2266,12 +2293,12 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
             .params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, ps, i)))
         {
-            let ty = if p.pass == TyPass::Inout || p.projections != 0 {
+            let ty = if p.pass == TyPass::Inout || p.pass == TyPass::Out || p.projections != 0 {
                 none()
             } else {
                 p.ty
             };
-            val_declare(inout l, p.name, ty, false, none());
+            val_declare(inout l, p.name, ty, false, none(), p.pass == TyPass::In);
         }
     }
     expect(inout l, k_r_paren());
@@ -2318,15 +2345,26 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     } else {
         result
     };
-    let previous = l.inline_blocked;
-    l.inline_blocked = previous || gs != 0;
+    let previous = l.inline_generics;
+    if previous == 0 {
+        l.inline_generics = gs;
+    } else if gs != 0 {
+        let entries = mark(in l);
+        for i in 0..list_len(in l.ast, previous) {
+            push(inout l, list_at(in l.ast, previous, i));
+        }
+        for i in 0..list_len(in l.ast, gs) {
+            push(inout l, list_at(in l.ast, gs, i));
+        }
+        l.inline_generics = list_from(inout l, entries);
+    }
     let body = if op {
         expect(inout l, k_semi());
         none()
     } else {
         block(inout l)
     };
-    l.inline_blocked = previous;
+    l.inline_generics = previous;
     vals_restore(inout l, old_values);
     let end = l.last;
     let f = l.ast.fns.alloc(FnNode {
@@ -2401,7 +2439,7 @@ fn at_method(in l: L) -> bool {
         || (at(in l, k_at()) && at_word(in l, 1, w_fip()))
 }
 
-fn method(inout l: L, generic_impl: bool) -> u32 {
+fn method(inout l: L, impl_generics: u32) -> u32 {
     let start = cur_start(in l);
     let mut fip = fip_attr(inout l);
     let public = at_word(in l, 0, w_pub())
@@ -2413,9 +2451,10 @@ fn method(inout l: L, generic_impl: bool) -> u32 {
     if !fip {
         fip = fip_attr(inout l);
     }
-    l.inline_blocked = generic_impl;
+    let previous = l.inline_generics;
+    l.inline_generics = impl_generics;
     let f = function(inout l, false, fip);
-    l.inline_blocked = false;
+    l.inline_generics = previous;
     if public || fip {
         set_fn_start(inout l, f, start);
     }
@@ -4503,6 +4542,9 @@ fn where_clauses(inout l: L) -> u32 {
     loop {
         let start = cur_start(in l);
         let (t, tr) = if node_ahead(in l, NodeKind::WherePredicate) {
+            // The parser consumes leading trivia before it opens the
+            // predicate, even when recovery at EOF reads no expression.
+            l.last = start;
             let predicate = restricted(inout l);
             let end = l.last;
             let predicate = mkt(inout l, TYPE_PART_I_EXPR, predicate, 0, 0, 0);
@@ -4727,7 +4769,7 @@ fn conformance_rest(
             push(inout l, a.raw());
         } else if at_method(in l) {
             let bm = l.ast.m_bounds.len();
-            let f = method(inout l, gs != 0);
+            let f = method(inout l, gs);
             later.push(f);
             unsupported_owned(inout l, bm);
         }
@@ -4859,7 +4901,7 @@ pub fn block(inout l: L) -> u32 {
             expect(inout l, k_semi());
             let binder = pat_at(in l.ast, pat);
             if binder.kind == PAT_BIND {
-                val_declare(inout l, binder.a, t, mutable, value);
+                val_declare(inout l, binder.a, t, mutable, value, false);
             } else {
                 bind_pattern(inout l, pat);
             }
@@ -7137,7 +7179,7 @@ fn lower_permanent(
         pos: 0,
         last: 0,
         no_struct: false,
-        inline_blocked: false,
+        inline_generics: 0,
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -7174,6 +7216,10 @@ fn lower_permanent(
         ast_perm = ast_perm_end;
         raw
     }
+}
+
+pub fn parse_error_number(in l: L, index: u64) -> u64 {
+    @vesper/front::diag::diagnostic_number(l.p.d.code.try_get(index).unwrap_or(0))
 }
 
 pub fn lower_source(in source: Str) -> L {
@@ -7349,7 +7395,7 @@ fn lower_core_bytes_limited(
         pos: 0,
         last: 0,
         no_struct: false,
-        inline_blocked: false,
+        inline_generics: 0,
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -7463,7 +7509,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
-        inline_blocked: false,
+        inline_generics: 0,
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -7525,7 +7571,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
-        inline_blocked: false,
+        inline_generics: 0,
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
