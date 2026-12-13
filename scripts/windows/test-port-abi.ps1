@@ -37,6 +37,7 @@ try {
             $expected = @(
                 $check.failed | ForEach-Object { if ($_) { "test $_ ... FAILED" } }
                 $check.passed | ForEach-Object { if ($_) { "test $_ ... ok" } }
+                # PSMutant-Equivalent: $check.diagnostic -> $true: a check with no diagnostic adds $null or an empty string, and every log contains the empty string Contains reads either as.
                 if ($check.diagnostic) { $check.diagnostic }
             )
             if ($status -eq 0 -or ($expected | Where-Object { !$log.Contains($_) })) {

@@ -58,6 +58,8 @@ function Get-WasmtimeVersion([string]$Binary) {
     $reported = (& $Binary --version) -join "`n"
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     $fields = $reported -split '\s+'
+    # PSMutant-Equivalent: 2 -> 0: with fewer than two fields the second is $null, which is never the pinned version, so the count check only names that case.
+    # PSMutant-Equivalent: 2 -> 1: with fewer than two fields the second is $null, which is never the pinned version, so the count check only names that case.
     if (($fields.Count -lt 2 -or $fields[1] -ne $version) -and $env:VESPER_ALLOW_UNPINNED_WASMTIME -ne '1') {
         Stop-Stage2 "Expected wasmtime $version, got: $reported (set VESPER_ALLOW_UNPINNED_WASMTIME=1 to override)"
     }
@@ -101,6 +103,7 @@ function Invoke-Stage2([string]$Binary, [string]$Source, [string]$Package, [stri
     }
 }
 
+# PSMutant-Equivalent: !$args.Count -> $false: with no arguments the mode is empty and fails the usage check below with the same message and status.
 if (!$args.Count) { Stop-Stage2 $usage 2 }
 $mode = $args[0]
 $values = @($args | Select-Object -Skip 1)
@@ -133,6 +136,7 @@ switch ($mode) {
     }
     'precompile' {
         [void](Get-WasmtimeVersion $binary)
+        # PSMutant-Equivalent: 0 -> (-1): this branch runs only for one value, so the first value is the last.
         $output = if ($values.Count -eq 2) { $values[1] } else { ($values[0] -creplace '\.wasm$', '') + '.cwasm' }
         Compile-Stage2 $binary $values[0] $output
         $output
