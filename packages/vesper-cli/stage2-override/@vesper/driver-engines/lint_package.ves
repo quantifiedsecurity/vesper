@@ -32,7 +32,8 @@ use @vesper/lint-engine::{
     lint_prepare_checked_graph_with_origin, lint_prepare_package_policy, lint_prepare_mapped_policy,
     lint_prepare_package_report_with_origin, lint_prepare_package_body_with_origin,
     lint_source_limit_run, lint_sugar_world, checked_sugar_equivalent, lens_candidate,
-    package_sugar_choices, read_generated_ranges, changed_test_items
+    package_sugar_choices, read_generated_ranges, changed_test_items, ReportLayout, empty_layout,
+    replay_report, MAX_CALL_DEPTH
 };
 use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path, is_file_path};
 use self::lint_transaction::{PackageEdit};
@@ -285,6 +286,7 @@ pub fn lint_checked_report(
                         partial: buffers.partial,
                         declined: false,
                         stdout: ChunkSeq::new[u8](),
+                        layout: empty_layout(),
                         candidate: ChunkSeq::new[u8](),
                         denied: false,
                         error: match String::from_utf8(in buffers.error.as_slice()) {
@@ -295,6 +297,7 @@ pub fn lint_checked_report(
                 }
                 expected_expansion.extend(in buffers.expansion.as_slice());
                 return Option::Some(LintRun {
+                    layout: batch_layout(in buffers),
                     partial: buffers.partial,
                     declined: false,
                     stdout: buffers.report,
@@ -1274,6 +1277,7 @@ test {
             partial: true,
             declined: false,
             stdout: report,
+            layout: empty_layout(),
             denied: true,
             candidate: ChunkSeq::new[u8](),
             error: String::new()
@@ -1310,6 +1314,7 @@ test {
 }
 
 pub const COMPILER_RANGE_BYTES: u64 = 24;
+pub const UNKNOWN_PERMISSIONS: Str = "cannot preserve source permissions on this host";
 
 pub struct BatchBuffers {
     pub ordinary_result: Option[LintGraphCheck],
@@ -1318,6 +1323,14 @@ pub struct BatchBuffers {
     pub authority_complete: bool,
     pub unused: ChunkSeq[u8],
     pub report: ChunkSeq[u8],
+    // Store offsets as scalars here. A nested layout returned by the
+    // checker can live in the arena released at the end of a plan round.
+    diagnostics: u64,
+    edits_at: u64,
+    edits_end: u64,
+    outcome: u64,
+    edits: u64,
+    narrowed: bool,
     pub candidate: ChunkSeq[u8],
     pub expansion: ChunkSeq[u8],
     pub fold_base: ChunkSeq[u8],
@@ -1333,12 +1346,39 @@ pub fn batch_buffers() -> BatchBuffers {
         authority_complete: false,
         unused: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
         report: ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES),
+        diagnostics: 0,
+        edits_at: 0,
+        edits_end: 0,
+        outcome: 0,
+        edits: 0,
+        narrowed: false,
         candidate: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
         expansion: ChunkSeq::with_capacity[u8](BATCH_EXPANSION_BYTES),
         fold_base: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
         error: ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES),
         denied: false
     }
+}
+
+pub fn batch_layout(in buffers: BatchBuffers) -> ReportLayout {
+    ReportLayout {
+        diagnostics: buffers.diagnostics,
+        edits_at: buffers.edits_at,
+        edits_end: buffers.edits_end,
+        outcome: buffers.outcome,
+        edits: buffers.edits,
+        narrowed: buffers.narrowed
+    }
+}
+
+// Call only after the scratch heap is reset (see `retain_batch_plan`).
+fn retain_layout(inout buffers: BatchBuffers, layout: ReportLayout) {
+    buffers.diagnostics = layout.diagnostics;
+    buffers.edits_at = layout.edits_at;
+    buffers.edits_end = layout.edits_end;
+    buffers.outcome = layout.outcome;
+    buffers.edits = layout.edits;
+    buffers.narrowed = layout.narrowed;
 }
 
 // Copy the plan into already allocated storage before releasing the checker
@@ -1385,7 +1425,7 @@ pub fn lint_buffered_plan(
     // Do not build a sequence of overlay graphs for a replacement that
     // cannot be published. No-op --fix remains available on read-only hosts.
     if !known_permissions {
-        buffers.error.extend(in "cannot preserve source permissions on this host".as_bytes());
+        buffers.error.extend(in UNKNOWN_PERMISSIONS.as_bytes());
         return false;
     }
     let file = handle Fail[IoError] in {
@@ -1401,7 +1441,14 @@ pub fn lint_buffered_plan(
     let mut next = batch_buffers();
     next.authority_complete = buffers.authority_complete;
     next.unused.extend(in buffers.unused.as_slice());
-    for _round in 1..MAX_FIX_ROUNDS {
+    // A projection can expose one more caller per recheck. Allow the
+    // same depth as the standalone caller walk, plus the final replay.
+    let rounds = if buffers.narrowed {
+        wrapping_add(MAX_CALL_DEPTH, 1)
+    } else {
+        MAX_FIX_ROUNDS
+    };
+    for _round in 1..rounds {
         if !check_overlay(
             in root,
             in target,
@@ -1444,6 +1491,9 @@ pub fn lint_buffered_plan(
         }
         buffers.report.clear();
         buffers.report.extend(in next.report.as_slice());
+        let narrowed = buffers.narrowed || next.narrowed;
+        retain_layout(inout buffers, batch_layout(in next));
+        buffers.narrowed = narrowed;
         buffers.candidate.clear();
         buffers.candidate.extend(in next.candidate.as_slice());
         buffers.expansion.clear();
@@ -1478,6 +1528,12 @@ fn lint_plan_round(
     buffers.denied = false;
     let mut partial = false;
     let mut denied = false;
+    let mut diagnostics: u64 = 0;
+    let mut edits_at: u64 = 0;
+    let mut edits_end: u64 = 0;
+    let mut outcome: u64 = 0;
+    let mut edits: u64 = 0;
+    let mut narrowed = false;
     let scratch = stage2_heap_mark();
     let mut expanded = ChunkSeq::new[u8]();
     let ok = match lint_batch_file(
@@ -1501,6 +1557,12 @@ fn lint_plan_round(
         Option::Some(run) => {
             partial = run.partial;
             denied = run.denied;
+            diagnostics = run.layout.diagnostics;
+            edits_at = run.layout.edits_at;
+            edits_end = run.layout.edits_end;
+            outcome = run.layout.outcome;
+            edits = run.layout.edits;
+            narrowed = run.layout.narrowed;
             retain_batch_plan(in run, in expanded.as_slice(), inout buffers)
         },
         Option::None => false,
@@ -1509,6 +1571,10 @@ fn lint_plan_round(
     if ok {
         buffers.partial = partial;
         buffers.denied = denied;
+        retain_layout(
+            inout buffers,
+            ReportLayout { diagnostics, edits_at, edits_end, outcome, edits, narrowed }
+        );
     }
     if ok && has_sugar && fix {
         if buffers.candidate.len() != 0 {
@@ -1548,6 +1614,12 @@ fn lint_plan_round(
         let needs_graph = checked_analysis_required(in run);
         let plain_partial = run.partial;
         let plain_denied = run.denied;
+        diagnostics = run.layout.diagnostics;
+        edits_at = run.layout.edits_at;
+        edits_end = run.layout.edits_end;
+        outcome = run.layout.outcome;
+        edits = run.layout.edits;
+        narrowed = run.layout.narrowed;
         let plain_ok = needs_graph || retain_batch_plan(in run, in "".as_bytes(), inout buffers);
         stage2_heap_reset(plain_scratch);
         if needs_graph {
@@ -1568,6 +1640,10 @@ fn lint_plan_round(
         if plain_ok {
             buffers.partial = plain_partial;
             buffers.denied = plain_denied;
+            retain_layout(
+                inout buffers,
+                ReportLayout { diagnostics, edits_at, edits_end, outcome, edits, narrowed }
+            );
         }
         return plain_ok;
     }
@@ -1590,6 +1666,12 @@ fn lint_buffered_graph_body(
     let mut replace = false;
     let mut partial = false;
     let mut denied = false;
+    let mut diagnostics: u64 = 0;
+    let mut edits_at: u64 = 0;
+    let mut edits_end: u64 = 0;
+    let mut outcome: u64 = 0;
+    let mut edits: u64 = 0;
+    let mut narrowed = false;
     let scratch = stage2_heap_mark();
     let retained = if let Option::Some(run) = lint_graph_body_plan(
         in root,
@@ -1608,6 +1690,12 @@ fn lint_buffered_graph_body(
             && !(only_edit && run.error.as_bytes().len() == 0 && run.candidate.len() == 0);
         partial = run.partial;
         denied = run.denied;
+        diagnostics = run.layout.diagnostics;
+        edits_at = run.layout.edits_at;
+        edits_end = run.layout.edits_end;
+        outcome = run.layout.outcome;
+        edits = run.layout.edits;
+        narrowed = run.layout.narrowed;
         !replace || retain_batch_plan(in run, in "".as_bytes(), inout buffers)
     } else {
         true
@@ -1616,6 +1704,10 @@ fn lint_buffered_graph_body(
     if retained && replace {
         buffers.partial = partial;
         buffers.denied = denied;
+        retain_layout(
+            inout buffers,
+            ReportLayout { diagnostics, edits_at, edits_end, outcome, edits, narrowed }
+        );
     }
     retained
 }
@@ -1817,6 +1909,209 @@ fn lint_batch_file(
     Option::None
 }
 
+// Hold the per-file reports until the joint package has reached its final
+// signatures. Diagnostics still address the first authored buffer.
+pub struct BatchReport {
+    pub path: ChunkSeq[u8],
+    pub text: ChunkSeq[u8],
+    pub layout: ReportLayout,
+    pub denied: bool,
+    pub partial: bool,
+}
+
+// A changed signature can expose a narrower loan in another root module.
+// Recheck all current overlays and take just the next change. The edit
+// invalidates that graph, so return only the owned plan for its module.
+enum CallerPlan {
+    CallersComplete,
+    CallerChange(u64, LintRun),
+}
+
+fn next_caller(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in files: ChunkSeq[PackageEdit],
+    start: u64,
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    semver_safe: bool,
+    in unused: Slice[u8],
+    authority_complete: bool
+) -> Option[CallerPlan] eff [Ffi[StdFs]] {
+    let mut session = host_session_new();
+    if !checked_batch(inout session, in root, in target, windows, in files) {
+        return Option::None;
+    }
+    let text = dh_session_text(in session)?;
+    let ast = dh_session_ast(in session, in text.as_str())?;
+    for i in start..files.len() {
+        if let Option::Some(file) = files.try_get(i) {
+            // A fold has its own checked baseline. Sidecars describe only the
+            // original offsets. Neither can authorize a second signature pass.
+            let generated = read_generated_ranges(
+                in file.path.as_slice(),
+                in file.original.bytes.as_slice()
+            );
+            if file.expansion.len() != 0 || file.fold_base.len() != 0 || generated.len() != 0 {
+                continue;
+            }
+            // Slices are second-class borrows. Copy the current text of
+            // this member and the authority of the root module.
+            let mut source = ChunkSeq::new[u8]();
+            if file.candidate.len() == 0 {
+                source.extend(in file.original.bytes.as_slice());
+            } else {
+                source.extend(in file.candidate.as_slice());
+            }
+            let base = match dh_lint_module_base(
+                in session,
+                in file.identity.as_slice(),
+                in source.as_slice()
+            ) {
+                Option::Some(value) => value,
+                Option::None => continue,
+            };
+            let mut authority = ChunkSeq::new[u8]();
+            if i == 0 {
+                authority.extend(in unused);
+            }
+            let run = lint_prepare_checked_graph_with_origin(
+                in source.as_slice(),
+                json,
+                in config,
+                in origin,
+                true,
+                semver_safe,
+                in generated.as_slice(),
+                in text.as_str(),
+                in ast,
+                base,
+                native_regions_for_target(in target),
+                authority_complete,
+                in authority.as_slice()
+            );
+            if run.declined || run.error.as_bytes().len() != 0 {
+                return Option::None;
+            }
+            if !run.layout.narrowed {
+                continue;
+            }
+            if run.candidate.len() == 0
+                || run.candidate.len() > MAX_SOURCE_BYTES
+                || run.stdout.len() > BATCH_REPORT_BYTES
+                || run.candidate.as_slice().eq(in source.as_slice())
+            {
+                return Option::None;
+            }
+            return Option::Some(CallerPlan::CallerChange(i, run));
+        }
+    }
+    Option::Some(CallerPlan::CallersComplete)
+}
+
+// Follow narrowed signatures across root modules to a fixed point. Each
+// change replaces that module's candidate and merges its report.
+pub fn lint_follow_callers(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    inout files: ChunkSeq[PackageEdit],
+    inout reports: ChunkSeq[BatchReport],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    semver_safe: bool,
+    in unused: Slice[u8],
+    authority_complete: bool
+) -> bool eff [Ffi[StdFs]] {
+    for _round in 0..MAX_CALL_DEPTH {
+        let mut start: u64 = 0;
+        let mut changed = false;
+        while start < files.len() {
+            // Keep the returned bytes in storage reserved before loading
+            // the graph. Only scalar offsets cross the arena reset.
+            let mut candidate = ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES);
+            let mut text = ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES);
+            let mark = stage2_heap_mark();
+            let (i, run) = match next_caller(
+                in root,
+                in target,
+                windows,
+                in files,
+                start,
+                json,
+                in config,
+                in origin,
+                semver_safe,
+                in unused,
+                authority_complete
+            ) {
+                Option::None => {
+                    stage2_heap_reset(mark);
+                    return false;
+                },
+                Option::Some(CallerPlan::CallersComplete) => {
+                    stage2_heap_reset(mark);
+                    break;
+                },
+                Option::Some(CallerPlan::CallerChange(index, planned)) => (index, planned),
+            };
+            candidate.extend(in run.candidate.as_slice());
+            text.extend(in run.stdout.as_slice());
+            let diagnostics = run.layout.diagnostics;
+            let edits_at = run.layout.edits_at;
+            let edits_end = run.layout.edits_end;
+            let outcome = run.layout.outcome;
+            let edits = run.layout.edits;
+            let denied = run.denied;
+            let partial = run.partial;
+            stage2_heap_reset(mark);
+            let current = ReportLayout {
+                diagnostics,
+                edits_at,
+                edits_end,
+                outcome,
+                edits,
+                narrowed: true
+            };
+            if let Option::Some(file) = files.try_get_mut(i) {
+                file.candidate = candidate;
+            }
+            if let Option::Some(report) = reports.try_get_mut(i) {
+                if report.layout.edits == 0 {
+                    report.text = text;
+                    report.layout = current;
+                } else {
+                    let mut layout = report.layout;
+                    layout.edits = wrapping_add(layout.edits, current.edits);
+                    let merged = replay_report(
+                        in report.text.as_slice(),
+                        inout layout,
+                        in text.as_slice(),
+                        current,
+                        json
+                    );
+                    if merged.len() == 0 || merged.len() > BATCH_REPORT_BYTES {
+                        return false;
+                    }
+                    report.text = merged;
+                    report.layout = layout;
+                }
+                report.denied = denied;
+                report.partial = partial;
+            }
+            start = wrapping_add(i, 1);
+            changed = true;
+        }
+        if !changed {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn lint_recheck_batch(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -1824,9 +2119,30 @@ pub fn lint_recheck_batch(
     in edits: ChunkSeq[PackageEdit]
 ) -> bool eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
+    let mut session = host_session_new();
+    let checked = checked_batch(inout session, in root, in target, windows, in edits)
+        && batch_matches(in root, windows, in session, in edits)
+        && prove_batch_sugar(in root, in target, windows, in session, in edits)
+        && prove_batch_tests(in root, in target, windows, in edits);
+    stage2_heap_reset(scratch);
+    checked
+}
+
+// Load and check the package with every pending candidate as an overlay.
+// Members without a candidate keep their authored bytes.
+fn checked_batch(
+    inout session: HostSession,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in edits: ChunkSeq[PackageEdit]
+) -> bool eff [Ffi[StdFs]] {
     let mut overlays = ChunkSeq::new[SourceOverlay]();
     for i in 0..edits.len() {
         if let Option::Some(edit) = edits.try_get(i) {
+            if edit.candidate.len() == 0 {
+                continue;
+            }
             let mut path = ChunkSeq::new[u8]();
             let mut text = ChunkSeq::new[u8]();
             path.extend(in edit.identity.as_slice());
@@ -1834,8 +2150,7 @@ pub fn lint_recheck_batch(
             overlays.push(SourceOverlay { path, text });
         }
     }
-    let mut session = host_session_new();
-    let checked = match read_lint_package_graph(
+    match read_lint_package_graph(
         inout session,
         in root,
         in target,
@@ -1848,14 +2163,9 @@ pub fn lint_recheck_batch(
             dh_set_quiet(inout session);
             dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
                 && dh_lint_package_clean(in session)
-                && batch_matches(in root, windows, in session, in edits)
-                && prove_batch_sugar(in root, in target, windows, in session, in edits)
-                && prove_batch_tests(in root, in target, windows, in edits)
         },
         _ => false,
-    };
-    stage2_heap_reset(scratch);
-    checked
+    }
 }
 
 fn batch_matches(

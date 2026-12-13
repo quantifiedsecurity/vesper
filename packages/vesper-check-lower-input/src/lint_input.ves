@@ -30,8 +30,10 @@ use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, nested_name};
 use self::consts::{is_const_function};
 use self::effects::{call_key, sorted_calls};
 use self::lint_surface::{
-    lint_bytes_eq, lint_effect_decl_node, lint_effect_node, lint_effects_node, lint_fn_node,
-    lint_structure_ok, lint_impl_node, lint_impl_type_name, lint_param_node, lint_surface_ok
+    SURFACE_ADMITTED, SURFACE_UNKNOWN, generator_frame_impl, lint_bytes_eq, lint_effect_decl_node,
+    lint_effect_node, lint_effects_node, lint_engine_structure_ok, lint_engine_surface,
+    lint_fn_node, lint_structure_ok, lint_impl_node, lint_impl_type_name, lint_param_node,
+    lint_surface_ok
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{FnNode, ItemNode, ParamNode};
@@ -107,6 +109,8 @@ pub const OPAQUE_TRY: u8 = 5;
 pub const OPAQUE_INDIRECT: u8 = 6;
 pub const OPAQUE_CLOSURE: u8 = 7;
 pub const OPAQUE_HANDLER: u8 = 8;
+const OPAQUE_SPECIALIZED: u8 = 9;
+const OPAQUE_FRAME: u8 = 10;
 // The `opaque` code of an action that is not `Opaque`.
 const NOT_OPAQUE: u8 = 255;
 
@@ -125,6 +129,10 @@ pub fn lint_opaque_text(code: u8) -> Str {
         "unresolved Result error type for '?'"
     } else if code == OPAQUE_INDIRECT {
         "indirect call"
+    } else if code == OPAQUE_FRAME {
+        "compiler-generated generator frame method"
+    } else if code == OPAQUE_SPECIALIZED {
+        "body elaborated into separate compiler instances"
     } else if code == OPAQUE_CLOSURE {
         "closure capture/effect scope"
     } else {
@@ -1007,6 +1015,7 @@ fn put_fail_raise(
 }
 
 const FAIL_NAME: Str = "Fail";
+const TRACE_NAME: Str = "Trace";
 const REGION_NAME: Str = "Region";
 // The operations of the built-in `Region` effect
 // (packages/vesper-preludes/preludes/regions.ves).
@@ -1413,6 +1422,17 @@ fn put_actions(
                             put_opaque(inout f, OPAQUE_QUALIFIED);
                         } else {
                             let decl = effect_decl(in a, in left.as_slice());
+                            if !f.tool_facts
+                                && decl == none()
+                                && lint_bytes_eq(in left.as_slice(), in TRACE_NAME.as_bytes())
+                            {
+                                // Checked Trace operations consume a single
+                                // non-generic capability, including its label.
+                                put_perform_head(inout f, in l, at, in left.as_slice());
+                                f.acts.words.push(0);
+                                count_action(inout f);
+                                continue;
+                            }
                             if decl == none()
                                 && lint_bytes_eq(in left.as_slice(), in REGION_NAME.as_bytes())
                             {
@@ -1423,6 +1443,15 @@ fn put_actions(
                                 } else {
                                     put_opaque(inout f, OPAQUE_OPERATION_MISSING);
                                 }
+                                continue;
+                            }
+                            if !f.tool_facts
+                                && decl == none()
+                                && !lint_bytes_eq(in left.as_slice(), in FAIL_NAME.as_bytes())
+                            {
+                                // Tensor and other injected operations can
+                                // depend on dimension or row arguments.
+                                put_opaque(inout f, OPAQUE_OPERATION);
                                 continue;
                             }
                             if decl == none() {
@@ -1442,6 +1471,14 @@ fn put_actions(
                                 ) {
                                     return false;
                                 }
+                                continue;
+                            }
+                            let declaration = lint_effect_decl_node(in a, decl);
+                            if !f.tool_facts
+                                && declaration.generics != none()
+                                && list_len(in a, declaration.generics) != 0
+                            {
+                                put_opaque(inout f, OPAQUE_OPERATION);
                                 continue;
                             }
                             let op_id = effect_op(in a, decl, in right.as_slice());
@@ -1897,14 +1934,17 @@ fn next_dot(in text: Slice[u8], from: u64) -> u64 {
 // The facts of the parsed module `a` over its lowered world, or why there
 // are none.
 pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
-    if !lint_surface_ok(in a) {
+    let surface = lint_engine_surface(in a);
+    if (surface != SURFACE_UNKNOWN && surface != SURFACE_ADMITTED)
+        || !lint_engine_structure_ok(in a)
+    {
         return declined(LINT_DECLINED_SURFACE);
     }
     checked_lint_facts(in a, inout w, false, false)
 }
 
 pub fn lint_facts_in_graph(in a: Ast, inout w: LintWorld) -> LintFacts {
-    if !lint_structure_ok(in a) {
+    if !lint_engine_structure_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
     checked_lint_facts(in a, inout w, false, true)
@@ -2125,7 +2165,7 @@ fn encode_module(
             return declined(LINT_DECLINED_TYPE);
         }
         let fi = ir_function(in w.l, in full_name.as_slice());
-        if fi == NONE64 {
+        if fi == NONE64 && tool_facts {
             return declined(LINT_DECLINED_BODY);
         }
         // The modes of the generics in scope (`FunctionIr::bounds`).
@@ -2140,7 +2180,15 @@ fn encode_module(
                 }
             }
         }
-        if !put_actions(
+        if !tool_facts && generator_frame_impl(in a, entry_owner(ids.try_get(i).unwrap_or(0))) {
+            f.acts.words.push(1);
+            put_opaque(inout f, OPAQUE_FRAME);
+        } else if fi == NONE64 {
+            // A specialized body has no unique source-level IR. Charge
+            // its full row to callers and retain an explicit skip.
+            f.acts.words.push(1);
+            put_opaque(inout f, OPAQUE_SPECIALIZED);
+        } else if !put_actions(
             inout f,
             inout w.l,
             in a,

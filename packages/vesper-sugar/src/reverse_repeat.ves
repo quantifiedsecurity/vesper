@@ -23,6 +23,15 @@ pub const MAX_ADAPTIVE_SHAPES: u64 = 24;
 const NESTED_SHAPE_WORK: u64 = 8192;
 const NESTED_SLOT_WIDTH: u64 = 4;
 const NESTED_SLOT_MASK: u64 = 15;
+pub const MAX_SEQUENCE_EXTENTS: u64 = 2;
+const MIN_NESTED_ANCHORS: u64 = 2;
+const DECIMAL_RADIX: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+const SEQUENCE_PATTERN_TOKENS: u64 = 5;
+const SEQUENCE_USE_TOKENS: u64 = 3;
+const SCOPE_RESUME_TOKENS: u64 = 5;
+const SCOPE_BINDING_PREFIX: u64 = 3;
+const UNWIND_SCOPE_ARITY: u64 = 2;
 
 copy struct Repeat {
     first: u64,
@@ -132,10 +141,10 @@ fn name_index(
 }
 
 fn append_number(inout result: ChunkSeq[u8], number: u64) {
-    if number >= 10 {
-        append_number(inout result, number / 10);
+    if number >= DECIMAL_RADIX {
+        append_number(inout result, number / DECIMAL_RADIX);
     }
-    result.push(wrapping_u8(wrapping_add(48, number % 10)));
+    result.push(wrapping_u8(wrapping_add(ASCII_ZERO, number % DECIMAL_RADIX)));
 }
 
 copy struct RepeatExtent {
@@ -303,7 +312,7 @@ fn call_anchors(in template: ChunkSeq[u8], in tt: Toks, outer: Repeat) -> Option
         }
         group = repetition(in tt, at)?;
     }
-    if anchors.len() >= 2 {
+    if anchors.len() >= MIN_NESTED_ANCHORS {
         Option::Some(anchors)
     } else {
         Option::None
@@ -1305,8 +1314,8 @@ fn sequence_sort(in pattern: ChunkSeq[u8], in tokens: Toks, sort: u64) -> u8 {
 pub fn terminal_scope(in pattern: ChunkSeq[u8]) -> bool {
     if let Option::Some(tokens) = reverse_tokens(in pattern) {
         let stop = len(in tokens);
-        return stop >= 5
-            && sequence_start(in tokens, sub(stop, 5))
+        return stop >= SEQUENCE_PATTERN_TOKENS
+            && sequence_start(in tokens, sub(stop, SEQUENCE_PATTERN_TOKENS))
             && sequence_sort(in pattern, in tokens, sub(stop, 1)) == SEQUENCE_SCOPE;
     }
     false
@@ -1339,7 +1348,7 @@ pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
             let sort = sequence_sort(in pattern, in toks, add(i, 4));
             if kind(in toks, add(i, 3)) != k_colon()
                 || sort == 0
-                || (sort == SEQUENCE_BODY && add(i, 5) == len(in toks))
+                || (sort == SEQUENCE_BODY && add(i, SEQUENCE_PATTERN_TOKENS) == len(in toks))
             {
                 // Tail forms have dedicated checked handling.
                 return 0;
@@ -1347,13 +1356,13 @@ pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
             sequences = inc(sequences);
             if (sort != SEQUENCE_ARGS && sort != SEQUENCE_PATS)
                 || (i != 0 && kind(in toks, sub(i, 1)) == k_comma())
-                || kind(in toks, add(i, 5)) == k_comma()
+                || kind(in toks, add(i, SEQUENCE_PATTERN_TOKENS)) == k_comma()
             {
                 standalone_lists = false;
             }
         }
     }
-    if (sequences != 0 && (groups != 0 || standalone_lists)) || sequences > 2 {
+    if (sequences != 0 && (groups != 0 || standalone_lists)) || sequences > MAX_SEQUENCE_EXTENTS {
         return FOREST_EXTENT;
     }
     if roots > 2 || (nested && roots > 1) {
@@ -1410,7 +1419,7 @@ fn scope_resume_at(in fragment: ChunkSeq[u8], in toks: Toks, binder: u64, at: u6
     {
         return false;
     }
-    for i in add(at, 5)..len(in toks) {
+    for i in add(at, SCOPE_RESUME_TOKENS)..len(in toks) {
         if kind(in toks, i) != k_r_brace() {
             return false;
         }
@@ -1447,7 +1456,7 @@ fn render_sequences(
                     output.extend(in fragment[tok_s(in toks, at)..tok_e(in toks, at)]);
                     output.extend(in "; __vesper_rev_scope_value }".as_bytes());
                 }
-                at = add(at, 5);
+                at = add(at, SEQUENCE_PATTERN_TOKENS);
                 cursor = tok_e(in toks, sub(at, 1));
                 resumed = true;
                 continue;
@@ -1464,13 +1473,13 @@ fn render_sequences(
             return Option::None;
         }
         if sort == SEQUENCE_SCOPE {
-            if count == 0 || count > 2 {
+            if count == 0 || count > UNWIND_SCOPE_ARITY {
                 return Option::None;
             }
             if !is_pattern {
-                if at < 3
+                if at < SCOPE_BINDING_PREFIX
                     || scope_binder != len(in toks)
-                    || kind(in toks, sub(at, 3)) != k_let()
+                    || kind(in toks, sub(at, SCOPE_BINDING_PREFIX)) != k_let()
                     || kind(in toks, sub(at, 2)) != k_lower()
                     || kind(in toks, sub(at, 1)) != k_eq()
                     || kind(in toks, add(at, 3)) != k_semi()
@@ -1478,11 +1487,15 @@ fn render_sequences(
                     return Option::None;
                 }
                 scope_binder = sub(at, 2);
-                unwind_scope = count == 2;
+                unwind_scope = count == UNWIND_SCOPE_ARITY;
             }
         }
         let mut start = tok_s(in toks, at);
-        let mut next = if is_pattern { add(at, 5) } else { add(at, 3) };
+        let mut next = if is_pattern {
+            add(at, SEQUENCE_PATTERN_TOKENS)
+        } else {
+            add(at, SEQUENCE_USE_TOKENS)
+        };
         if comma_list && count == 0 {
             if kind(in toks, next) == k_comma() {
                 next = inc(next);
@@ -1509,7 +1522,7 @@ fn render_sequences(
                 } else if sort == SEQUENCE_PATS {
                     output.extend(in ":pat".as_bytes());
                 } else if sort == SEQUENCE_SCOPE {
-                    if count == 2 {
+                    if count == UNWIND_SCOPE_ARITY {
                         output.extend(in ":scope_unwind_syntax".as_bytes());
                     } else {
                         output.extend(in ":scope_syntax".as_bytes());
@@ -1549,7 +1562,7 @@ pub fn specialize_arity(
             names.push(add(i, 2));
         }
     }
-    if names.len() == 0 || names.len() > 2 {
+    if names.len() == 0 || names.len() > MAX_SEQUENCE_EXTENTS {
         return Option::None;
     }
     let new_pattern = render_sequences(

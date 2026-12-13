@@ -6,27 +6,188 @@ load("./lib/strict-json.axl", "decode_list", "decode_object")
 
 _FIXTURE = "tests/fixtures/packages/lint_sugar"
 _SOURCE = _FIXTURE + "/caller/src/lib.ves"
-_TIMEOUT = 60
+_TIMEOUT = 120
+_PERMISSION_ERROR = "cannot preserve source permissions on this host"
+_LARGE_COMMENT_LINES = 9000
+_LONG_CALL_CHAIN = 10
+_PROJECTION = "pub copy struct Pair { pub a: u64, pub b: u64 }\npub fn update(inout p: Pair) { p.a = 1; }\n"
 _OUTPUT_LIMIT = 64 * 1024
+_READ_ONLY = 0o444
+_READ_WRITE = 0o644
+_WASI_TARGET = "wasm32-wasip2"
+_LINUX_TARGET = "x86_64-unknown-linux-gnu"
+_STD_CORE = "/packages/vesper-std/core"
+_STD_SOURCE = "fn value(ok: bool) -> u64 eff [Fail[u64]] {\n    if ok {\n        1\n    } else {\n        let failure = 9;\n        Fail::raise(failure)\n    }\n}\n"
+_CALLERS = _PROJECTION.replace("pub fn", "fn") + "fn relay(inout p: Pair) { update(inout p); }\npub fn api(inout p: Pair) { relay(inout p); }\n"
+_CROSS_CALLERS = "use self::updates::{Pair, update};\nfn relay(inout p: Pair) { update(inout p); }\npub fn api(inout p: Pair) { relay(inout p); }\n"
+_PINNED_CALLER = "use self::updates::{Pair, update as change};\nfn relay(inout p: Pair) { let f: fn(inout Pair) -> Unit = change; f(inout p); }\n"
+_SAFE_CALLERS = _CALLERS.replace("inout p: Pair", "inout p.{a}: Pair", 2)
 
 
 def _run(ctx, root, work, wasmtime, cli, command):
     return bounded_run(
         ctx, root, work, wasmtime,
-        ["run", "--dir", root + "::.", "--argv0", "vesper", cli] + command,
+        ["run", "-C", "cache=y", "--dir", root + "::.", "--argv0", "vesper", cli] + command,
         timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT,
         label = "Stage 2 package lint",
     )
 
 
+def _check_replay(ctx, root, work, wasmtime, cli, original):
+    result = _run(ctx, root, work, wasmtime, cli, ["lint", _SOURCE, "--fix", "--json"])
+    report = decode_object(utf8(result.stdout))
+    if result.code == 0 or report["status"] != "invalid" or report["error"] != _PERMISSION_ERROR:
+        fail("Expected a verified edit stopped at WASI publication: " + utf8(result.stderr))
+    if ctx.std.fs.read_to_string(root + "/" + _SOURCE) != original:
+        fail("A failed publication modified its input")
+
+
+def _native_fix(ctx, root, work, cli, path, semver_safe = True):
+    args = ["lint", path, "--json", "--fix"]
+    if semver_safe:
+        args.append("--semver-safe")
+    result = bounded_run(
+        ctx, root, work, cli, args,
+        timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT,
+        label = "Native Stage 2 lint",
+    )
+    if result.code:
+        fail("Native lint failed: " + utf8(result.stdout) + utf8(result.stderr))
+    return decode_object(utf8(result.stdout))
+
+
+def _check_native(ctx, root, work, cli, sibling, direct):
+    source = root + "/example.ves"
+    ctx.std.fs.write(source, _CALLERS)
+    report = _native_fix(ctx, root, work, cli, "example.ves")
+    if report["applied_edits"] != 2 or report["outcome"]["remaining_warnings"] != 1 or ctx.std.fs.read_to_string(source) != _SAFE_CALLERS:
+        fail("Expected narrowing to stop at the public caller")
+    if _native_fix(ctx, root, work, cli, "example.ves")["changed"]:
+        fail("Standalone narrowing was not idempotent")
+
+    package = _FIXTURE + "/caller"
+    ctx.std.fs.write(root + "/" + sibling, _CALLERS)
+    if ctx.std.env.os() != "windows":
+        # A readonly peer must abort the whole batch before publication.
+        ctx.std.fs.set_permissions(root + "/" + _SOURCE, _READ_ONLY)
+        refused = bounded_run(
+            ctx, root, work, cli, ["lint", package, "--json", "--fix", "--semver-safe"],
+            timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT,
+            label = "Readonly package lint",
+        )
+        ctx.std.fs.set_permissions(root + "/" + _SOURCE, _READ_WRITE)
+        if refused.code == 0 or decode_object(utf8(refused.stdout))["status"] != "invalid":
+            fail("A readonly batch member did not prevent publication")
+        if ctx.std.fs.read_to_string(root + "/" + sibling) != _CALLERS or ctx.std.fs.read_to_string(root + "/" + _SOURCE) != direct:
+            fail("A staging failure left an edited package source")
+    joint = _native_fix(ctx, root, work, cli, package)
+    files = {file["path"].split("/")[-1]: file["report"] for file in joint["files"]}
+    if files["helpers.ves"]["applied_edits"] != 2 or files["lib.ves"]["applied_edits"] != 2:
+        fail("Expected both caller edits and both sugar edits")
+    if ctx.std.fs.read_to_string(root + "/" + sibling) != _SAFE_CALLERS:
+        fail("Package narrowing changed a public signature")
+    folded = ctx.std.fs.read_to_string(root + "/" + _SOURCE)
+    if "use @fixture/lint-sugar-author::unless" not in folded or "unless" not in folded.partition("\n")[2] or "if (flag)" in folded:
+        fail("Package autofix did not publish the import and fold together")
+    again = _native_fix(ctx, root, work, cli, package)
+    if [entry for entry in again["files"] if entry["report"]["changed"]]:
+        fail("Package autofix was not idempotent")
+    ctx.std.fs.write(root + "/" + _SOURCE, direct)
+
+
+def _check_cross_module(ctx, root, work, wasmtime, wasm, native):
+    # Enumerate the caller first so the result cannot depend on file order.
+    package = root + "/cross"
+    ctx.std.fs.create_dir_all(package + "/src")
+    manifest = ctx.std.fs.read_to_string(root + "/" + _FIXTURE + "/caller/Loom.toml")
+    ctx.std.fs.write(package + "/Loom.toml", manifest.partition("[dependencies]")[0].replace("lint-sugar-caller", "cross"))
+    caller = package + "/src/lib.ves"
+    callee = package + "/src/updates.ves"
+    ctx.std.fs.write(callee, _PROJECTION)
+    ctx.std.fs.write(caller, _PINNED_CALLER)
+    pinned = _run(ctx, root, work, wasmtime, wasm, ["lint", "cross", "--json", "--fix"])
+    if pinned.code != 0 or decode_object(utf8(pinned.stdout))["changed_files"] != 0:
+        fail("An imported function used as a value must pin the original signature")
+
+    qualified = _CROSS_CALLERS.replace("::{Pair, update}", "::Pair").replace("update(inout", "self::updates::update(inout")
+    # Exercise more than the ordinary autofix round limit in one module
+    # and across a module boundary. The final case feeds the native check.
+    chain = ""
+    previous = "update"
+    for i in range(_LONG_CALL_CHAIN):
+        name = "caller_" + str(i)
+        chain += "fn %s(inout p: Pair) { %s(inout p); }\n" % (name, previous)
+        previous = name
+    imported = "use self::updates::{Pair, update};\n" + chain
+    for source, peer in [(_PROJECTION + chain, ""), (imported, _PROJECTION), (qualified, _PROJECTION), (_CROSS_CALLERS, _PROJECTION)]:
+        ctx.std.fs.write(callee, peer)
+        ctx.std.fs.write(caller, source)
+        replay = _run(ctx, root, work, wasmtime, wasm, ["lint", "cross", "--json", "--fix"])
+        if not replay.stdout or replay.code == 0 or decode_object(utf8(replay.stdout))["error"] != _PERMISSION_ERROR:
+            fail("Cross-module narrowing did not reach publication: " + utf8(replay.stderr))
+        if ctx.std.fs.read_to_string(caller) != source or ctx.std.fs.read_to_string(callee) != peer:
+            fail("The refused publication modified its inputs")
+    if not native:
+        return
+    locked = _native_fix(ctx, root, work, native, "cross")
+    if locked["changed_files"] != 0 or ctx.std.fs.read_to_string(callee) != _PROJECTION:
+        fail("A public callee must stay unchanged under --semver-safe")
+    joint = _native_fix(ctx, root, work, native, "cross", semver_safe = False)
+    applied = {entry["path"].split("/")[-1]: entry["report"]["applied_edits"] for entry in joint["files"]}
+    if applied != {"lib.ves": 2, "updates.ves": 1}:
+        fail("Expected the joint plan to follow the narrowed loan through both callers")
+    for path, original in [(caller, _CROSS_CALLERS), (callee, _PROJECTION)]:
+        if ctx.std.fs.read_to_string(path) != original.replace("inout p: Pair", "inout p.{a}: Pair"):
+            fail("Unexpected cross-module signature after publication in " + path)
+    if _native_fix(ctx, root, work, native, "cross", semver_safe = False)["changed_files"] != 0:
+        fail("Cross-module narrowing was not idempotent")
+
+
+def _check_targets(ctx, root, work, wasmtime, cli):
+    # Only the selected source profile and its visible std catalog may fold.
+    source = ctx.std.env.aspect_root_dir() + _STD_CORE
+    core = root + _STD_CORE
+    ctx.std.fs.create_dir_all(core + "/src")
+    ctx.std.fs.copy(source + "/Loom.toml", core + "/Loom.toml")
+    ctx.std.fs.copy(source + "/src/control.ves", core + "/src/control.ves")
+    ctx.std.fs.write(core + "/src/lib.ves", "")
+    for profile in ["src", "src-wasip2"]:
+        ctx.std.fs.create_dir_all(root + "/profiles/" + profile)
+    ctx.std.fs.write(root + "/profiles/Loom.toml", ctx.std.fs.read_to_string(source + "/Loom.toml").replace("@vesper-std/core", "@fixture/profiles"))
+    ctx.std.fs.write(root + "/profiles/src/lib.ves", _PROJECTION)
+    ctx.std.fs.write(root + "/profiles/src-wasip2/lib.ves", _STD_SOURCE)
+    for target, profile, code in [(_WASI_TARGET, "src-wasip2", "L0501"), (_LINUX_TARGET, "src", "L0101")]:
+        result = _run(ctx, root, work, wasmtime, cli, ["lint", "profiles", "--target", target, "--json"])
+        if result.code:
+            fail("Target lint failed: " + utf8(result.stderr))
+        files = decode_object(utf8(result.stdout))["files"]
+        if len(files) != 1 or not files[0]["path"].endswith(profile + "/lib.ves"):
+            fail("Unexpected source selection for " + target)
+        fixes = [item for item in files[0]["report"]["diagnostics"] if item["code"] == code and item["fixable"]]
+        if len(fixes) != 1:
+            fail("Missing target-specific fix for " + target + ": " + utf8(result.stdout))
+    denied = _run(ctx, root, work, wasmtime, cli, ["lint", "profiles", "--target", "unknown-target", "--json"])
+    if denied.code == 0 or decode_object(utf8(denied.stdout))["status"] != "invalid":
+        fail("Lint accepted an unsupported target")
+
+
 def _lint_package(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     values = ctx.args.tool_args
-    if len(values) != 1:
-        fail("Pass the built Stage 2 vesper-cli.wasm path after --")
+    if len(values) not in [1, 2]:
+        fail("Pass the Stage 2 vesper-cli.wasm and optionally the native CLI after --")
     cli = root_path(ctx.std.env.current_dir(), values[0])
     wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
     work = scratch_dir(ctx, "vesper-package-lint-")
+    # Isolate publication tests from the checkout even if a future WASI
+    # filesystem starts supporting source permission preservation.
+    fixture = work + "/fixture"
+    for package in ["caller", "author"]:
+        directory = "/" + _FIXTURE + "/" + package
+        ctx.std.fs.create_dir_all(fixture + directory + "/src")
+        for name in ["/Loom.toml", "/src/lib.ves"]:
+            ctx.std.fs.copy(root + directory + name, fixture + directory + name)
+    root = fixture
     original = ctx.std.fs.read_to_string(root + "/" + _SOURCE)
     checked = _run(ctx, root, work, wasmtime, cli, ["check", _FIXTURE + "/caller", "--json"])
     if checked.code != 0 or decode_list(utf8(checked.stdout)) != []:
@@ -36,17 +197,103 @@ def _lint_package(ctx: TaskContext) -> int:
         fail("Package lint failed: " + utf8(result.stderr))
     report = decode_object(utf8(result.stdout))
     findings = [item for item in report["diagnostics"] if item["code"] == "L0502"]
-    if len(findings) != 1 or "check_it" not in findings[0]["message"] or findings[0]["fixable"]:
-        fail("Expected exactly one read-only recommendation for the resolved sugar alias")
+    if len(findings) != 1 or "check_it" not in findings[0]["message"] or not findings[0]["fixable"]:
+        fail("Expected exactly one fixable recommendation for the resolved sugar alias")
     span = findings[0]["span"]
     if not original[span["start"]:span["end"]].startswith("if (flag)"):
         fail("Expected a span in the authored caller source")
-    refused = _run(ctx, root, work, wasmtime, cli, ["lint", _SOURCE, "--fix", "--json"])
-    if refused.code == 0 or decode_object(utf8(refused.stdout))["status"] != "invalid":
-        fail("Package fix must refuse while semantic-equivalence proof is unavailable")
-    if ctx.std.fs.read_to_string(root + "/" + _SOURCE) != original:
-        fail("Package lint changed the source")
-    ctx.std.io.stdout.write("Stage 2 package lint: resolved alias, authored span and no-write refusal passed\n")
+    _check_replay(ctx, root, work, wasmtime, cli, original)
+
+    # Drop the lexical binding. The same site now requires import synthesis
+    # from a direct dependency. Verify both package and explicit-file mode.
+    direct = original.partition("\n")[2]
+    ctx.std.fs.write(root + "/" + _SOURCE, direct)
+    package = _run(ctx, root, work, wasmtime, cli, ["lint", _FIXTURE + "/caller", "--json"])
+    if package.code != 0:
+        fail("Directory lint failed: " + utf8(package.stderr))
+    files = decode_object(utf8(package.stdout))["files"]
+    if len(files) != 1:
+        fail("Expected exactly one root file")
+    folds = [item for item in files[0]["report"]["diagnostics"] if item["code"] == "L0502"]
+    if len(folds) != 1 or not folds[0]["fixable"] or "@fixture/lint-sugar-author" not in folds[0]["detail"]["import"]:
+        fail("Expected an automatic fold with an import from the direct dependency")
+    _check_replay(ctx, root, work, wasmtime, cli, direct)
+
+    # Assembly qualifies symbols in a sibling module. The edit must still
+    # be attributed to its authored declaration and the joint overlay must
+    # check both the import and the projection before publication.
+    sibling = _FIXTURE + "/caller/src/helpers.ves"
+    private_source = _PROJECTION.replace("pub fn", "fn")
+    ctx.std.fs.write(root + "/" + sibling, private_source)
+    helper = _run(ctx, root, work, wasmtime, cli, ["lint", sibling, "--json"])
+    updates = [item for item in decode_object(utf8(helper.stdout))["diagnostics"] if item["code"] == "L0101"]
+    if helper.code != 0 or len(updates) != 1 or not updates[0]["fixable"]:
+        fail("Missing projection fix for a qualified module symbol")
+    joint = _run(ctx, root, work, wasmtime, cli, ["lint", _FIXTURE + "/caller", "--fix", "--json"])
+    if joint.code == 0 or decode_object(utf8(joint.stdout))["error"] != _PERMISSION_ERROR:
+        fail("Joint overlay failed before permission verification: " + utf8(joint.stderr))
+    if ctx.std.fs.read_to_string(root + "/" + sibling) != private_source or ctx.std.fs.read_to_string(root + "/" + _SOURCE) != direct:
+        fail("A failed batch publication changed a package source")
+
+    native = None
+    if len(values) == 2:
+        native = root_path(ctx.std.env.current_dir(), values[1])
+        _check_native(ctx, root, work, native, sibling, direct)
+        ctx.std.fs.write(root + "/" + sibling, private_source)
+    _check_cross_module(ctx, root, work, wasmtime, cli, native)
+
+    # The dependency still exports the same rule, but the new consumer
+    # can reach it only through caller. No implicit transitive imports.
+    consumer = _FIXTURE + "/consumer"
+    ctx.std.fs.create_dir_all(root + "/" + consumer + "/src")
+    manifest = ctx.std.fs.read_to_string(root + "/" + _FIXTURE + "/caller/Loom.toml")
+    ctx.std.fs.write(
+        root + "/" + consumer + "/Loom.toml",
+        manifest.replace("lint-sugar-caller", "lint-sugar-consumer").replace("lint-sugar-author", "lint-sugar-caller").replace("../author", "../caller"),
+    )
+    ctx.std.fs.write(root + "/" + consumer + "/src/lib.ves", direct)
+    hidden = _run(ctx, root, work, wasmtime, cli, ["lint", consumer + "/src/lib.ves", "--json"])
+    if hidden.code != 0 or [item for item in decode_object(utf8(hidden.stdout))["diagnostics"] if item["code"] == "L0502"]:
+        fail("A transitive sugar escaped its package")
+
+    # Equal savings at one tier is an advisory even in autofix mode.
+    author = root + "/" + _FIXTURE + "/author/src/lib.ves"
+    declaration = ctx.std.fs.read_to_string(author)
+    ctx.std.fs.write(author, declaration + "\n" + declaration.replace("unless", "whenever"))
+    tied = _run(ctx, root, work, wasmtime, cli, ["lint", _SOURCE, "--fix", "--json"])
+    tied_report = decode_object(utf8(tied.stdout))
+    ties = [item for item in tied_report["diagnostics"] if item["code"] == "L0502"]
+    if tied.code != 0 or tied_report["changed"] or len(ties) != 1 or ties[0]["fixable"] or not ties[0]["detail"]["alternatives"]:
+        fail("An ambiguous sugar fold must preserve the alternatives and leave its source unchanged")
+
+    # Directory lint without a manifest must skip the nested packages.
+    path = root + "/example.ves"
+    ctx.std.fs.write(path, _PROJECTION)
+    bare = _run(ctx, root, work, wasmtime, cli, ["lint", "--json"])
+    if bare.code != 0:
+        fail("Standalone directory lint failed: " + utf8(bare.stderr))
+    report = decode_object(utf8(bare.stdout))
+    if report["manifest"] != None or len(report["files"]) != 1:
+        fail("Directory lint crossed a package boundary")
+    projection = report["files"][0]["report"]["diagnostics"]
+    if len(projection) != 1 or projection[0]["code"] != "L0101" or not projection[0]["fixable"]:
+        fail("Expected one fixable projection")
+    safe = _run(ctx, root, work, wasmtime, cli, ["lint", "example.ves", "--fix", "--semver-safe", "--json"])
+    if safe.code != 0 or decode_object(utf8(safe.stdout))["changed"] or ctx.std.fs.read_to_string(path) != _PROJECTION:
+        fail("SemVer-safe lint must preserve the exported signature")
+    # Exceed only the typed token budget. Read-only lint retains a bounded
+    # syntax report, while fixing cannot use this partial evidence.
+    large = ("// keep\n" * _LARGE_COMMENT_LINES) + private_source
+    ctx.std.fs.write(root + "/" + sibling, large)
+    partial = _run(ctx, root, work, wasmtime, cli, ["lint", sibling, "--json"])
+    if partial.code != 0 or decode_object(utf8(partial.stdout))["status"] != "partial":
+        fail("Large package modules must retain their partial diagnostics")
+    guarded = _run(ctx, root, work, wasmtime, cli, ["lint", sibling, "--fix", "--json"])
+    if guarded.code == 0 or decode_object(utf8(guarded.stdout))["status"] != "invalid" or ctx.std.fs.read_to_string(root + "/" + sibling) != large:
+        fail("The typed analysis budget must still guard publication")
+
+    _check_targets(ctx, root, work, wasmtime, cli)
+    ctx.std.io.stdout.write("Stage 2 lint passed alias, import, visibility, tie, projection, target, directory and replay checks\n")
     return 0
 
 
@@ -55,5 +302,5 @@ lint_package_sugar = task(
     group = ["ci"],
     summary = "Check compile-graph sugar diagnostics with a built Stage 2 CLI",
     implementation = _lint_package,
-    args = {"tool_args": args.trailing_var_args(description = "Path to the built Stage 2 vesper-cli.wasm.")},
+    args = {"tool_args": args.trailing_var_args(description = "Stage 2 vesper-cli.wasm and optional native CLI.")},
 )

@@ -362,19 +362,26 @@ fn argument_matches(inout ck: Ck, in a: Ast, in proj: Projections, arg: ArgNode,
     true
 }
 
-// For each expression, the field access whose base it is (not a method
-// callee), or NONE32.
-fn field_parents(in ck: Ck) -> ChunkSeq[u32] {
+// For each expression, record its enclosing field access or the direct
+// callee's projection. A local function value can shadow a free function.
+fn field_parents(in ck: Ck, in proj: Projections, inout selectors: ChunkSeq[u64]) -> ChunkSeq[u32] {
     let mut callees: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut parents: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..ck.exs.len() {
         callees.push(0);
         parents.push(NONE32);
+        selectors.push(NONE64);
     }
     for i in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
         if ex.kind == E_CALL && widen_u64(ex.x) < ck.exs.len() {
             let ok = callees.try_set(widen_u64(ex.x), 1);
+            for j in 0..widen_u64(ex.n) {
+                if let Option::Some(arg) = ck.args.try_get(wrapping_add(widen_u64(ex.a), j)) {
+                    let selected = argument_projection(in ck, in proj, wrapping_u32(i), j);
+                    let _ = selectors.try_set(widen_u64(arg.expr), selected);
+                }
+            }
         }
     }
     for i in 0..ck.exs.len() {
@@ -420,6 +427,37 @@ fn shared_use(
         return true;
     }
     false
+}
+
+fn covers_use(in proj: Projections, pi: u64, in chain: ChunkSeq[u32]) -> bool {
+    for k in 0..path_count(in proj, pi) {
+        let path = declared_path(in proj, pi, k);
+        if path.len() <= chain.len() && overlaps(in path, in chain) {
+            return true;
+        }
+    }
+    false
+}
+
+// A use outside every declared path may still forward the place to a
+// projected callee parameter. The callee then lends exactly base ++
+// selector for each of its selectors, and each must lie in a declared
+// path. A bare use, or any unknown callee, still needs the whole place.
+fn forwarded_within(in proj: Projections, pi: u64, in base: ChunkSeq[u32], selected: u64) -> bool {
+    if selected == NONE64 || path_count(in proj, selected) == 0 {
+        return false;
+    }
+    let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for k in 0..path_count(in proj, selected) {
+        chain.clear();
+        chain.extend(in base.as_slice());
+        let suffix = declared_path(in proj, selected, k);
+        chain.extend(in suffix.as_slice());
+        if !covers_use(in proj, pi, in chain) {
+            return false;
+        }
+    }
+    true
 }
 
 // Whether the projected parameter `p` of the checker (parameter `pi` of
@@ -471,7 +509,8 @@ pub fn projections_sound(
         return false;
     }
     // E0304: each use of the parameter reaches into a declared path.
-    let parents = field_parents(in ck);
+    let mut selectors = ChunkSeq::new[u64]();
+    let parents = field_parents(in ck, in proj, inout selectors);
     for id in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(id));
         if ex.kind != E_NAME || ex.x != param.name || ex.y != 0 {
@@ -504,6 +543,19 @@ pub fn projections_sound(
                 }
                 within = true;
             }
+        }
+        // Mixed-mode parameters keep the whole-place rule: a forwarded
+        // selector could otherwise mutate a shared branch.
+        if !within
+            && !mixed
+            && forwarded_within(
+                in proj,
+                pi,
+                in chain,
+                selectors.try_get(widen_u64(at)).unwrap_or(NONE64)
+            )
+        {
+            continue;
         }
         if !within {
             // Only a resolved, valid field path has exactly the E0304

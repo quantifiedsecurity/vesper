@@ -14,7 +14,7 @@ use @vesper/ast::{
     AdtNode, ConfNode, EffectDeclNode, FieldNode, FnNode, GenericNode, ImplNode, ItemNode,
     ParamNode, TraitNode, TraitRefNode, VariantNode, WhereNode
 };
-use @vesper/check-collect::{name_text};
+use @vesper/check-collect::{has_generator, name_text};
 use @vesper/check-data::names::{GENERATOR_STREAM_PACKAGE};
 use @vesper-std/arena::{idx_from_raw};
 
@@ -909,6 +909,19 @@ fn visit_trait_args(in a: Ast, inout x: Expansion, reference: u32) -> u64 {
     SURFACE_ADMITTED
 }
 
+// The generator lowerer synthesizes a generic frame, tuple construction
+// and inferred Result constructors. The checker resolves these before
+// facts are collected. Retain the hard surface and type-depth limits.
+pub fn lint_engine_surface(in a: Ast) -> u64 {
+    let verdict = lint_surface_verdict(in a);
+    if (verdict == SURFACE_GENERIC_IMPL || verdict == SURFACE_TUPLE || verdict == SURFACE_RESULT)
+        && has_generator(in a)
+    {
+        return SURFACE_UNKNOWN;
+    }
+    verdict
+}
+
 // `surface_expansion`: the refusal src/tooling/lint.rs ends with before it
 // checks the module, `SURFACE_ADMITTED` when it admits it, or
 // `SURFACE_UNKNOWN` for a module with forms this walk does not model (uses,
@@ -1131,16 +1144,52 @@ pub fn lint_surface_ok(in a: Ast) -> bool {
 // the shapes the facts cover. `vesper tool-facts lint` has no budgets
 // (`checked_facts` of src/tooling/lint.rs).
 pub fn lint_structure_ok(in a: Ast) -> bool {
+    fact_structure_ok(in a, false)
+}
+
+// Only the lint engine encodes opaque operations and generated bodies
+// separately. Keep the unbudgeted tool-facts wire contract unchanged.
+pub fn lint_engine_structure_ok(in a: Ast) -> bool {
+    fact_structure_ok(in a, true)
+}
+
+// The compiler gives a generator frame's methods the span of the
+// original generator. They do not have editable method signatures there.
+pub fn generator_frame_impl(in a: Ast, owner: u32) -> bool {
+    if owner == none() {
+        return false;
+    }
+    let block = lint_impl_node(in a, owner);
+    let name = name_text(in a, lint_impl_type_name(in a, block));
+    let prefix = FRAME_PREFIX.as_bytes();
+    let name_bytes: Slice[u8] = name.as_bytes();
+    name_bytes.len() >= prefix.len() && name_bytes[0..prefix.len()].eq(in prefix)
+}
+
+fn fact_structure_ok(in a: Ast, engine: bool) -> bool {
     for i in 0..a.m_items.len() {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if item.kind == ITEM_ADT || item.kind == ITEM_FUNCTION {
+            continue;
+        }
+        if engine
+            && (item.kind == ITEM_TRAIT
+                || item.kind == ITEM_CONFORMANCE
+                || item.kind == ITEM_EFFECT)
+        {
             continue;
         }
         if item.kind == ITEM_IMPL {
             let block = lint_impl_node(in a, item.node);
             // The facts name a method `Type::name`: the type is a plain name.
             let impl_ty = type_at(in a, block.ty);
-            if impl_ty.kind != TYPE_NAMED || list_len(in a, impl_ty.b) != 0 {
+            if impl_ty.kind != TYPE_NAMED {
+                return false;
+            }
+            if engine && generator_frame_impl(in a, item.node) {
+                continue;
+            }
+            if list_len(in a, impl_ty.b) != 0 {
                 return false;
             }
             for j in 0..list_len(in a, block.methods) {

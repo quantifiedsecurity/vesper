@@ -31,8 +31,8 @@ use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
     k_block_comment, k_colon, k_comma, k_comment, k_dot, k_eff, k_eof, k_fn, k_inout, k_int,
-    k_l_brace, k_l_bracket, k_l_paren, k_lower, k_pipe, k_r_brace, k_r_bracket, k_r_paren, k_upper,
-    k_whitespace
+    k_l_brace, k_l_bracket, k_l_paren, k_lower, k_pipe, k_r_brace, k_r_bracket, k_r_paren, k_semi,
+    k_upper, k_whitespace
 };
 use @vesper/front::lex::{lex_raw, max_source_bytes, max_tokens};
 use @vesper/lint::{AnalysisLimits, LintFail, apply_edits};
@@ -88,7 +88,7 @@ use self::idioms::{CODE_NUMBER_OVERBROAD, CODE_NUMBER_UNUSED_EFFECT};
 const MAX_FUNCTIONS: u64 = 256;
 const MAX_ACTIONS: u64 = 16384;
 const MAX_WORK: u64 = 1000000;
-const MAX_CALL_DEPTH: u64 = 64;
+pub const MAX_CALL_DEPTH: u64 = 64;
 const MAX_PROJECTION_REPAIR_PATHS: u64 = 128;
 const MAX_PROJECTION_PROOF_DEPTH: u64 = 32;
 const MAX_PROJECTION_PROOF_STEPS: u64 = 4096;
@@ -152,11 +152,68 @@ const FN_SPAN_WORDS: u64 = 2;
 const FN_NAME_WORDS: u64 = 2;
 const EDIT_WORDS: u64 = 6;
 
+// Offsets recorded by the renderer let graph replay keep diagnostics in
+// the original coordinate space and take the outcome from the final check.
+// Never search user-controlled messages or excerpts for JSON delimiters.
+pub copy struct ReportLayout {
+    pub diagnostics: u64,
+    pub edits_at: u64,
+    pub edits_end: u64,
+    pub outcome: u64,
+    pub edits: u64,
+    pub narrowed: bool,
+}
+
+pub fn empty_layout() -> ReportLayout {
+    ReportLayout {
+        diagnostics: 0,
+        edits_at: 0,
+        edits_end: 0,
+        outcome: 0,
+        edits: 0,
+        narrowed: false
+    }
+}
+
+pub fn replay_report(
+    in original: Slice[u8],
+    inout layout: ReportLayout,
+    in checked: Slice[u8],
+    final_layout: ReportLayout,
+    json: bool
+) -> ChunkSeq[u8] {
+    let mut report = ChunkSeq::new[u8]();
+    if final_layout.diagnostics > final_layout.outcome
+        || final_layout.outcome > checked.len()
+        || layout.diagnostics > layout.edits_at
+        || layout.edits_at > layout.edits_end
+        || layout.edits_end > layout.outcome
+        || layout.outcome > original.len()
+    {
+        return report;
+    }
+    report.extend(in checked[0..final_layout.diagnostics]);
+    report.extend(in original[layout.diagnostics..layout.edits_at]);
+    let edits_at = report.len();
+    if json {
+        put_number(inout report, layout.edits);
+    }
+    let edits_end = report.len();
+    report.extend(in original[layout.edits_end..layout.outcome]);
+    layout.diagnostics = final_layout.diagnostics;
+    layout.edits_at = edits_at;
+    layout.edits_end = edits_end;
+    layout.outcome = report.len();
+    report.extend(in checked[final_layout.outcome..checked.len()]);
+    report
+}
+
 // What one run answers: the standard output text, or a decline.
 pub struct LintRun {
     pub partial: bool,
     pub declined: bool,
     pub stdout: ChunkSeq[u8],
+    pub layout: ReportLayout,
     pub denied: bool,
     pub candidate: ChunkSeq[u8],
     pub error: String,
@@ -167,6 +224,7 @@ fn declined_run() -> LintRun {
         partial: false,
         declined: true,
         stdout: ChunkSeq::new[u8](),
+        layout: empty_layout(),
         denied: false,
         candidate: ChunkSeq::new[u8](),
         error: String::new()
@@ -182,6 +240,7 @@ fn failed_run(in message: Str) -> LintRun {
         partial: false,
         declined: false,
         stdout: ChunkSeq::new[u8](),
+        layout: empty_layout(),
         denied: false,
         candidate: ChunkSeq::new[u8](),
         error: str_to_string(in message)
@@ -398,6 +457,7 @@ fn invocation_available(in pass: PassResult, rule: u64) -> bool {
     lint_available(rule)
         && !pass.partial
         && pass.skips.len() == 0
+        && pass.excluded_bodies.len() == 0
         && !has_rule(in pass.unavailable_denied, rule)
         && !incomplete_rule(rule)
 }
@@ -981,7 +1041,7 @@ fn put_projection_segment(inout rep: ChunkSeq[u8], in name: Slice[u8]) {
     let tokens = lex_raw(in name, inout diagnostics);
     let kind = tokens.kind.try_get(0).unwrap_or(0);
     if kind != k_lower() && kind != k_upper() && kind != k_int() {
-        put(inout rep, in "r#");
+        put(inout rep, in RAW_IDENTIFIER_PREFIX);
     }
     rep.extend(in name);
 }
@@ -1216,15 +1276,65 @@ fn strictly_narrows_projection(
     false
 }
 
+// Source spellings the projection repair matches as tokens.
+const RAW_IDENTIFIER_PREFIX: Str = "r#";
+const PUB_KEYWORD: Str = "pub";
+const USE_KEYWORD: Str = "use";
+
 fn identifier_matches(in bytes: Slice[u8], lo: u64, hi: u64, in name: Slice[u8]) -> bool {
     if same_text(in bytes, lo, hi, in name) {
         return true;
     }
-    let raw_prefix = "r#".as_bytes();
+    let raw_prefix = RAW_IDENTIFIER_PREFIX.as_bytes();
     let after_prefix = wrapping_add(lo, raw_prefix.len());
     after_prefix < hi
         && same_text(in bytes, lo, after_prefix, in raw_prefix)
         && same_text(in bytes, after_prefix, hi, in name)
+}
+
+// Package assembly qualifies symbol names. Identify the declaration by
+// its checked header span, then use its authored spelling for token checks.
+// Value references are also checked separately by resolved symbol identity.
+fn projection_function_name(
+    in t: Tokens,
+    in bytes: Slice[u8],
+    header_start: u64,
+    header_end: u64,
+    semver_safe: bool
+) -> Option[ChunkSeq[u8]] {
+    let mut after_fn = false;
+    let mut public = false;
+    for i in 0..t.kind.len() {
+        let kind = t.kind.try_get(i)?;
+        if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
+            continue;
+        }
+        let lo = widen_u64(t.start.try_get(i)?);
+        let hi = token_end(in t, i);
+        if hi > header_end || hi > bytes.len() {
+            break;
+        }
+        if after_fn {
+            let prefix = RAW_IDENTIFIER_PREFIX.as_bytes();
+            let raw = wrapping_add(lo, prefix.len());
+            let start = if raw < hi && same_text(in bytes, lo, raw, in prefix) {
+                raw
+            } else {
+                lo
+            };
+            let mut name = ChunkSeq::new[u8]();
+            name.extend(in bytes[start..hi]);
+            return Option::Some(name);
+        }
+        if kind == k_fn() && lo >= header_start {
+            if semver_safe && public {
+                return Option::None;
+            }
+            after_fn = true;
+        }
+        public = same_text(in bytes, lo, hi, in PUB_KEYWORD.as_bytes());
+    }
+    Option::None
 }
 
 // Plain callers already lend the full argument. The checked candidate can
@@ -1239,6 +1349,7 @@ fn projection_direct_references(
 ) -> bool {
     let mut declaration = false;
     let mut prev: u8 = 0;
+    let mut importing = false;
     for i in 0..t.kind.len() {
         let kind = t.kind.try_get(i).unwrap_or(0);
         if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
@@ -1246,6 +1357,17 @@ fn projection_direct_references(
         }
         let lo = widen_u64(t.start.try_get(i).unwrap_or(none()));
         let hi = token_end(in t, i);
+        // A module import introduces a binding. Only an expression using
+        // that binding can take its address. Resolved aliases are covered
+        // by value_references over the assembled package.
+        if importing {
+            importing = kind != k_semi();
+            continue;
+        }
+        if same_text(in bytes, lo, hi, in USE_KEYWORD.as_bytes()) {
+            importing = true;
+            continue;
+        }
         if identifier_matches(in bytes, lo, hi, in name) {
             if prev == k_fn() && lo >= header_start && hi <= header_end && !declaration {
                 declaration = true;
@@ -1335,14 +1457,17 @@ fn projection_signature_replacement(
     Option::None
 }
 
+const ROW_TAIL_TOKENS: u64 = 2;
+const PROJECTION_REVIEW_ADVISORY: Str = "; narrower signature needs caller review (diagnostic only)";
+
 // A row variable is the final lowercase token, separated from explicit
 // entries by a pipe (or a comma). Ignore nested rows inside type arguments.
 fn concrete_row_end(in t: Tokens, in row: ChunkSeq[u64]) -> u64 {
-    if row.len() < 2 {
+    if row.len() < ROW_TAIL_TOKENS {
         return row.len();
     }
     let last = row.try_get(wrapping_sub(row.len(), 1)).unwrap_or(0);
-    let end = wrapping_sub(row.len(), 2);
+    let end = wrapping_sub(row.len(), ROW_TAIL_TOKENS);
     let sep = t.kind.try_get(row.try_get(end).unwrap_or(0)).unwrap_or(0);
     if t.kind.try_get(last).unwrap_or(0) == k_lower() && (sep == k_pipe() || sep == k_comma()) {
         return end;
@@ -1843,7 +1968,9 @@ pub fn lint_compiler_plan_with_origin(
                     return failed_run(in "compiler edit did not match an eligible diagnostic");
                 }
                 let provenance = policy_provenance(in config, in origin);
+                let mut layout = empty_layout();
                 let stdout = render_report(
+                    inout layout,
                     in pass,
                     in pass,
                     in levels.as_slice(),
@@ -1858,6 +1985,7 @@ pub fn lint_compiler_plan_with_origin(
                     partial: true,
                     declined: false,
                     stdout,
+                    layout,
                     denied: false,
                     candidate,
                     error: String::new()
@@ -2696,7 +2824,9 @@ pub fn lint_prepare_package_report_with_origin(
             outcome.compiler_report = pass.compiler_report;
             pass.items.push(finding);
             let provenance = policy_provenance(in config, in origin);
+            let mut layout = empty_layout();
             let stdout = render_report(
+                inout layout,
                 in pass,
                 in outcome,
                 in levels.as_slice(),
@@ -2716,6 +2846,7 @@ pub fn lint_prepare_package_report_with_origin(
                 partial: outcome.partial || outcome.skips.len() != 0,
                 declined: false,
                 stdout,
+                layout,
                 denied: outcome.denied != 0 || outcome.unavailable_denied.len() != 0,
                 candidate: plan.source,
                 error: String::new()
@@ -2729,7 +2860,9 @@ pub fn lint_prepare_package_report_with_origin(
         return failed_run(in SUGAR_SEARCH_LIMIT);
     }
     let provenance = policy_provenance(in config, in origin);
+    let mut layout = empty_layout();
     let stdout = render_report(
+        inout layout,
         in pass,
         in pass,
         in levels.as_slice(),
@@ -2744,6 +2877,7 @@ pub fn lint_prepare_package_report_with_origin(
         partial: pass.partial || pass.skips.len() != 0,
         declined: false,
         stdout,
+        layout,
         denied: pass.denied != 0 || pass.unavailable_denied.len() != 0,
         candidate: ChunkSeq::new[u8](),
         error: String::new()
@@ -3096,12 +3230,18 @@ fn catalog_findings(
     idioms
 }
 
+// Only private free functions may change their signature in SemVer-safe
+// mode. An exported type may expose its method signatures.
 fn private_function(in a: Ast, id: u32, name: u32) -> bool {
     for i in 0..a.m_public.len() {
         if a.m_public.try_get(i) == Option::Some(name) {
             return false;
         }
     }
+    free_function(in a, id)
+}
+
+fn free_function(in a: Ast, id: u32) -> bool {
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
             idx_from_raw[ItemNode](a.m_items.try_get(i).unwrap_or(none())),
@@ -3663,16 +3803,29 @@ fn analyze_checked_pass(
             if strict
                 && (!expanded || package_graph)
                 && map_span(in mappings, start, end).is_some()
-                && private_function(in module, fn_id, node.name)
+                && free_function(in module, fn_id)
+                && (!semver_safe || private_function(in module, fn_id, node.name))
+                && !referenced.try_get(widen_u64(node.name)).unwrap_or(true)
             {
-                let fn_name = lint_name_bytes(in module, node.name);
-                if projection_direct_references(
+                let fn_name = match projection_function_name(
                     in tokens,
                     in checked_bytes,
-                    in fn_name.as_slice(),
                     widen_u64(node.start),
-                    lint_body_start(in module, node)
+                    lint_body_start(in module, node),
+                    semver_safe
                 ) {
+                    Option::Some(name) => name,
+                    Option::None => ChunkSeq::new[u8](),
+                };
+                if fn_name.len() != 0
+                    && projection_direct_references(
+                        in tokens,
+                        in checked_bytes,
+                        in fn_name.as_slice(),
+                        widen_u64(node.start),
+                        lint_body_start(in module, node)
+                    )
+                {
                     let mut uniform = true;
                     for index in 0..list_len(in module, p.projection_passes) {
                         if list_at(in module, p.projection_passes, index)
@@ -3713,14 +3866,21 @@ fn analyze_checked_pass(
             let packed = word(in result, wrapping_add(wrapping_add(at, 1), i / WORD_BYTES));
             msg_buf.push(byte_of(packed, i % WORD_BYTES));
         }
-        if code_id == CODE_OVERBROAD && fixable {
-            let advisory = "; narrower signature needs caller review (diagnostic only)".as_bytes();
+        if code_id == CODE_OVERBROAD {
+            // The analysis may or may not end the message with the caller
+            // review advisory. State it exactly once, and only when the
+            // narrower signature is not offered as an edit.
+            let advisory = PROJECTION_REVIEW_ADVISORY.as_bytes();
             if message_len >= advisory.len() {
                 let suffix = wrapping_sub(message_len, advisory.len());
                 if same_text(in msg_buf.as_slice(), suffix, message_len, in advisory) {
                     msg_buf.truncate(suffix);
-                    put(inout msg_buf, in "; narrow the inout projection to these fields");
                 }
+            }
+            if fixable {
+                put(inout msg_buf, in "; narrow the inout projection to these fields");
+            } else {
+                put(inout msg_buf, in PROJECTION_REVIEW_ADVISORY);
             }
         }
         if emit && projection_reads {
@@ -4325,10 +4485,21 @@ fn analyze_checked_pass(
     }
 
     let mut unavailable_denied = ChunkSeq::new[u64]();
+    // The lint facts cover free functions and inherent methods. Account for
+    // each conformance method body, which is checked through generated
+    // dispatch functions, as an unexamined body.
+    let mut excluded = ChunkSeq::new[GeneratedRange]();
+    let conformances = conformance_bodies(in ast);
+    for span in conformances.as_slice() {
+        if let Option::Some((start, end)) = map_span(in mappings, span.start, span.end) {
+            excluded.push(GeneratedRange { start, end });
+        }
+    }
+    let incomplete_bodies = skipped != 0 || excluded.len() != 0;
     for rule in 0..lint_count() {
         let is_denied = lint_severity(in levels, rule) == LEVEL_DENY;
         let unavailable_configured = lint_configured(in levels, rule) && !lint_available(rule);
-        let skipped_explicit_deny = skipped != 0 && lint_configured(in levels, rule);
+        let skipped_explicit_deny = incomplete_bodies && lint_configured(in levels, rule);
         let incomplete_configured = lint_configured(in levels, rule) && incomplete_rule(rule);
         if is_denied && (unavailable_configured || skipped_explicit_deny || incomplete_configured) {
             unavailable_denied.push(rule);
@@ -4338,7 +4509,7 @@ fn analyze_checked_pass(
         match scopes.entries.try_get(i) {
             Option::Some(scope) => {
                 if scope.level == LEVEL_DENY
-                    && (skipped != 0 || incomplete_rule(scope.lint))
+                    && (incomplete_bodies || incomplete_rule(scope.lint))
                     && !has_rule(in unavailable_denied, scope.lint)
                 {
                     unavailable_denied.push(scope.lint);
@@ -4367,7 +4538,7 @@ fn analyze_checked_pass(
         denied: denied,
         suppressed: suppressed,
         scoped_policy: scoped_policy_json(in scopes, in bytes),
-        excluded_bodies: ChunkSeq::new[GeneratedRange](),
+        excluded_bodies: excluded,
         unavailable_denied: unavailable_denied,
         expanded: expanded,
         authority_complete: false,
@@ -4692,7 +4863,8 @@ fn replay_effect_contractions(
 fn validate_fix_delta(
     in before: PassResult,
     in after: PassResult,
-    in scheduled_finding: Slice[bool]
+    in scheduled_finding: Slice[bool],
+    narrowed_projection: bool
 ) -> bool {
     if !preserves_coverage(in before, in after) {
         return false;
@@ -4764,7 +4936,16 @@ fn validate_fix_delta(
                 remaining = wrapping_add(remaining, 1);
             }
         }
-        if remaining > prior {
+        // Narrowing a callee can reveal a redundant loan in a caller
+        // whose signature is locked (e.g. a public API under --semver-safe).
+        // Count this advisory in the outcome. Never accept a new denial
+        // or leave a newly fixable projection behind.
+        if remaining > prior
+            && !(narrowed_projection
+                && item.code == CODE_OVERBROAD
+                && !item.fixable
+                && !item.denied)
+        {
             return false;
         }
     }
@@ -4809,6 +4990,7 @@ fn scoped_policy_json(in scopes: Scopes, in bytes: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 fn render_report(
+    inout layout: ReportLayout,
     in before: PassResult,
     in outcome_from: PassResult,
     in levels: Slice[u64],
@@ -4820,6 +5002,7 @@ fn render_report(
     semver_safe: bool
 ) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
+    layout.edits = applied_edits;
     let count = before.items.len();
     let skipped = before.skips.len();
     let denied = outcome_from.denied;
@@ -4843,6 +5026,7 @@ fn render_report(
                 }
             ).as_bytes()
         );
+        layout.diagnostics = o.len();
         put(inout o, in ",\n  \"diagnostics\": ");
         if count == 0 {
             put(inout o, in "[],\n");
@@ -4936,7 +5120,9 @@ fn render_report(
                 }
             )
         );
+        layout.edits_at = o.len();
         put_number(inout o, applied_edits);
+        layout.edits_end = o.len();
         put(inout o, in ",\n  \"semver\": ");
         if semver_safe {
             // The SemVer edit gate leaves every exported signature intact.
@@ -4951,6 +5137,7 @@ fn render_report(
         put_number(inout o, before.work);
         put(inout o, in ",\n");
         put_policy(inout o, in levels, source_len, in outcome_from, in provenance);
+        layout.outcome = o.len();
         put(inout o, in "  \"outcome\": {\n    \"remaining_denied\": ");
         put_number(inout o, denied);
         put(inout o, in ",\n    \"remaining_warnings\": ");
@@ -5027,6 +5214,9 @@ fn render_report(
                 }
             )
         );
+        layout.edits_at = o.len();
+        layout.edits_end = o.len();
+        layout.outcome = o.len();
         put_number(inout o, denied);
         o.push(10);
     }
@@ -5048,7 +5238,9 @@ pub fn analyze_source(
     if pass.error.as_bytes().len() != 0 {
         return failed_run(in pass.error.as_str());
     }
+    let mut layout = empty_layout();
     let stdout = render_report(
+        inout layout,
         in pass,
         in pass,
         in levels,
@@ -5063,6 +5255,7 @@ pub fn analyze_source(
         partial: pass.partial,
         declined: false,
         stdout,
+        layout,
         denied: pass.denied != 0 || pass.unavailable_denied.len() != 0,
         candidate: ChunkSeq::new[u8](),
         error: String::new()
@@ -5263,7 +5456,7 @@ pub fn lexical_sugar_choices(
         let accepted = !after.declined
             && after.error.as_bytes().len() == 0
             && replay_effect_contractions(in before, in after, in selected.as_slice())
-            && validate_fix_delta(in before, in after, in selected.as_slice());
+            && validate_fix_delta(in before, in after, in selected.as_slice(), false);
         let _ = selected.try_set(i, false);
         if accepted {
             let text_start = replacements.len();
@@ -5667,10 +5860,80 @@ fn apply_scheduled(
         partial: false,
         declined: false,
         stdout: ChunkSeq::new[u8](),
+        layout: empty_layout(),
         denied: false,
         candidate,
         error: String::new()
     }
+}
+
+// The narrowed signatures a recheck newly proves for direct callers.
+fn projection_followups(in pass: PassResult) -> ChunkSeq[PlannedEdit] {
+    let mut edits = ChunkSeq::new[PlannedEdit]();
+    for idx in 0..pass.items.len() {
+        let item = pass.items.try_get(idx).unwrap_or(no_found());
+        if item.code == CODE_OVERBROAD && item.has_edit && item.fixable {
+            edits.push(PlannedEdit {
+                finding: idx,
+                start: item.edit_start,
+                end: item.edit_end,
+                rep_at: item.rep_at,
+                rep_len: item.rep_len
+            });
+        }
+    }
+    edits
+}
+
+fn standalone_sugar_world(in bytes: Slice[u8], native_regions: bool) -> Option[LintWorld] {
+    let mut source = ChunkSeq::with_capacity[u8](bytes.len());
+    source.extend(in bytes);
+    let expanded = match expand_module(in source, in imports_none()) {
+        Result::Ok(module) => module,
+        Result::Err(_) => return Option::None,
+    };
+    if !preflight_admits(in expanded.source.as_slice()) {
+        return Option::None;
+    }
+    let text = String::from_utf8(in expanded.source.as_slice())?;
+    let lowered = lower_source(in text.as_str());
+    if lowered.desync != 0 || lowered.p.d.code.len() != 0 {
+        return Option::None;
+    }
+    lint_sugar_world(in text.as_str(), in lowered.ast, native_regions)
+}
+
+// Compare the actual batch against the same edits without its folds.
+// A simultaneous signature or body repair must not hide a change in the
+// evaluation order, helper bindings, or drop schedule of a sugar site.
+fn standalone_folds_equivalent(
+    in bytes: Slice[u8],
+    in before: PassResult,
+    in scheduled: ChunkSeq[PlannedEdit],
+    in candidate: Slice[u8],
+    native_regions: bool
+) -> Option[bool] {
+    let mut ordinary = ChunkSeq::new[PlannedEdit]();
+    let sugar = wrapping_add(CODE_CATALOG_BASE, rule_for_number(CODE_NUMBER_SUGAR));
+    for edit in scheduled {
+        if before.items.try_get(edit.finding)?.code != sugar {
+            ordinary.push(edit);
+        }
+    }
+    if ordinary.len() == scheduled.len() {
+        return Option::Some(true);
+    }
+    let base = if ordinary.len() == 0 {
+        standalone_sugar_world(in bytes, native_regions)?
+    } else {
+        let run = apply_scheduled(in bytes, in before, in ordinary);
+        if run.declined || run.error.as_bytes().len() != 0 {
+            return Option::None;
+        }
+        standalone_sugar_world(in run.candidate.as_slice(), native_regions)?
+    };
+    let folded = standalone_sugar_world(in candidate, native_regions)?;
+    Option::Some(checked_sugar_equivalent(in base, in folded))
 }
 
 // Recompute nested arithmetic after each inner repair. Use only the
@@ -5809,6 +6072,7 @@ fn prepare_lint_pass(
             partial: false,
             declined: false,
             stdout: ChunkSeq::new[u8](),
+            layout: empty_layout(),
             denied: false,
             candidate: ChunkSeq::new[u8](),
             error: before.error
@@ -5823,7 +6087,9 @@ fn prepare_lint_pass(
     // other rules. Keep its diagnostic and withhold the candidate.
     if !fix || before.partial || before.unavailable_denied.len() != 0 {
         let provenance = policy_provenance(in config, in origin);
+        let mut layout = empty_layout();
         let out_bytes = render_report(
+            inout layout,
             in before,
             in before,
             in levels.as_slice(),
@@ -5838,6 +6104,7 @@ fn prepare_lint_pass(
             partial: before.partial || before.skips.len() != 0,
             declined: false,
             stdout: out_bytes,
+            layout,
             denied: before.denied != 0 || before.unavailable_denied.len() != 0,
             candidate: ChunkSeq::new[u8](),
             error: String::new()
@@ -5955,7 +6222,9 @@ fn prepare_lint_pass(
 
     if scheduled.len() == 0 {
         let provenance = policy_provenance(in config, in origin);
+        let mut layout = empty_layout();
         let out_bytes = render_report(
+            inout layout,
             in before,
             in before,
             in levels.as_slice(),
@@ -5970,6 +6239,7 @@ fn prepare_lint_pass(
             partial: before.partial || before.skips.len() != 0,
             declined: false,
             stdout: out_bytes,
+            layout,
             denied: before.denied != 0 || before.unavailable_denied.len() != 0,
             candidate: ChunkSeq::new[u8](),
             error: String::new()
@@ -6005,6 +6275,7 @@ fn prepare_lint_pass(
         outcome.suppressed = before.suppressed;
         outcome.excluded_bodies.extend(in before.excluded_bodies.as_slice());
         outcome.unavailable_denied.extend(in before.unavailable_denied.as_slice());
+        let mut narrowed = false;
         for i in 0..before.items.len() {
             if !scheduled_finding.try_get(i).unwrap_or(false) {
                 let item = before.items.try_get(i).unwrap_or(no_found());
@@ -6012,27 +6283,45 @@ fn prepare_lint_pass(
                     outcome.denied = wrapping_add(outcome.denied, 1);
                 }
                 outcome.items.push(item);
+            } else if before.items.try_get(i).unwrap_or(no_found()).code == CODE_OVERBROAD {
+                narrowed = true;
             }
         }
         let provenance = policy_provenance(in config, in origin);
+        let mut layout = empty_layout();
+        layout.narrowed = narrowed;
+        let stdout = render_report(
+            inout layout,
+            in before,
+            in outcome,
+            in levels.as_slice(),
+            in provenance.as_slice(),
+            policy_input_len(bytes.len(), in config),
+            json,
+            changed,
+            scheduled.len(),
+            semver_safe
+        );
         return LintRun {
             partial: false,
             declined: false,
-            stdout: render_report(
-                in before,
-                in outcome,
-                in levels.as_slice(),
-                in provenance.as_slice(),
-                policy_input_len(bytes.len(), in config),
-                json,
-                changed,
-                scheduled.len(),
-                semver_safe
-            ),
+            stdout,
+            layout,
             denied: outcome.denied != 0 || outcome.unavailable_denied.len() != 0,
             candidate,
             error: String::new()
         };
+    }
+    if !standalone_folds_equivalent(
+        in bytes,
+        in before,
+        in scheduled,
+        in candidate.as_slice(),
+        native_regions
+    )
+        .unwrap_or(false)
+    {
+        return failed_run(in "autofix could not prove checked equivalence of the sugar fold");
     }
     let mut after = analyze_pass(
         in candidate.as_slice(),
@@ -6099,6 +6388,50 @@ fn prepare_lint_pass(
             );
         }
     }
+    // A direct call to a newly narrowed function can release fields of
+    // its caller. Follow only those projection edits, validating the full
+    // result against the original findings. Sidecar offsets refer to the
+    // original source and cannot authorize edits in a shifted buffer.
+    let mut follow_callers = false;
+    if generated.len() == 0 {
+        for edit in scheduled.as_slice() {
+            if before.items.try_get(edit.finding).unwrap_or(no_found()).code == CODE_OVERBROAD {
+                follow_callers = true;
+                break;
+            }
+        }
+    }
+    let mut depth: u64 = 0;
+    while follow_callers {
+        let extra = projection_followups(in after);
+        if extra.len() == 0 {
+            break;
+        }
+        if depth >= MAX_CALL_DEPTH {
+            return failed_run(in "projection narrowing exceeded the caller depth limit");
+        }
+        let next = apply_scheduled(in candidate.as_slice(), in after, in extra);
+        if next.declined || next.error.as_bytes().len() != 0 {
+            return next;
+        }
+        if next.candidate.as_slice().eq(in candidate.as_slice()) {
+            return failed_run(in "projection narrowing made no progress");
+        }
+        candidate = next.candidate;
+        edit_count = wrapping_add(edit_count, extra.len());
+        depth = wrapping_add(depth, 1);
+        after = analyze_pass(
+            in candidate.as_slice(),
+            in levels.as_slice(),
+            semver_safe,
+            native_regions,
+            lexical_sugar_edits
+        );
+        if after.declined || after.error.as_bytes().len() != 0 {
+            return failed_run(in "autofix candidate failed recheck");
+        }
+        apply_authority(inout after, in levels.as_slice(), authority_complete, in unused_authority);
+    }
     // A body repair can eliminate the last failing operation. Validate
     // each effect-row contraction against the exact pass that proved it.
     if !replay_effect_contractions(in before, in after, in scheduled_finding.as_slice()) {
@@ -6150,13 +6483,15 @@ fn prepare_lint_pass(
             after = next;
         }
     }
-    if !validate_fix_delta(in before, in after, in scheduled_finding.as_slice()) {
+    if !validate_fix_delta(in before, in after, in scheduled_finding.as_slice(), follow_callers) {
         return failed_run(in "autofix did not cleanly resolve planned findings");
     }
     let changed = !bytes_equal(in candidate.as_slice(), in bytes);
     let applied = if changed { edit_count } else { 0 };
     let provenance = policy_provenance(in config, in origin);
+    let mut layout = empty_layout();
     let out_bytes = render_report(
+        inout layout,
         in before,
         in after,
         in levels.as_slice(),
@@ -6171,6 +6506,7 @@ fn prepare_lint_pass(
         partial: false,
         declined: false,
         stdout: out_bytes,
+        layout,
         denied: after.denied != 0 || after.unavailable_denied.len() != 0,
         candidate: if changed {
             candidate
@@ -7470,6 +7806,100 @@ test {
             && !again.declined
             && again.error.as_bytes().len() == 0
             && again.candidate.len() == 0
+    }
+
+    fn test_l0101_chases_forwarded_projections_to_a_fixed_point() -> bool {
+        let source = "copy struct Pair { left: u64, right: u64, other: u64 }\nfn update(inout p: Pair) { p.left = p.right; }\nfn apply(inout p: Pair) { update(inout p); }\nfn relay(inout p: Pair) { apply(inout p); }";
+        let run = lint_prepare_with_semver(in source.as_bytes(), true, in "", true, true);
+        let candidate = run.candidate.as_slice();
+        let again = lint_prepare_with_semver(in candidate, true, in "", true, true);
+        !run.declined
+            && run.error.as_bytes().len() == 0
+            && contains(in candidate, in "update(inout p.{left, right}: Pair)")
+            && contains(in candidate, in "apply(inout p.{left, right}: Pair)")
+            && contains(in candidate, in "relay(inout p.{left, right}: Pair)")
+            && contains(in run.stdout.as_slice(), in "\"applied_edits\": 3")
+            && !again.declined
+            && again.error.as_bytes().len() == 0
+            && again.candidate.len() == 0
+    }
+
+    fn test_l0101_stops_at_a_locked_caller_without_relaxing_deny() -> bool {
+        let source = "pub copy struct Pair { pub a: u64, pub b: u64 }\nfn set(inout p: Pair) { p.a = 1; }\nfn apply(inout p: Pair) { set(inout p); }\npub fn public_api(inout p: Pair) { apply(inout p); }";
+        let run = lint_prepare_with_semver(in source.as_bytes(), true, in "", true, true);
+        let candidate = run.candidate.as_slice();
+        let again = lint_prepare_with_semver(in candidate, true, in "", true, true);
+        let denied = lint_prepare_with_semver(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\noverbroad_inout_projection = 'deny'",
+            true,
+            true
+        );
+        !run.declined
+            && run.error.as_bytes().len() == 0
+            && contains(in candidate, in "set(inout p.{a}: Pair)")
+            && contains(in candidate, in "apply(inout p.{a}: Pair)")
+            && contains(in candidate, in "pub fn public_api(inout p: Pair)")
+            && contains(in run.stdout.as_slice(), in "\"applied_edits\": 2")
+            && contains(in run.stdout.as_slice(), in "\"remaining_warnings\": 1")
+            && !again.declined
+            && again.error.as_bytes().len() == 0
+            && again.candidate.len() == 0
+            && contains(in again.stdout.as_slice(), in "diagnostic only")
+            && denied.candidate.len() == 0
+            && contains(in denied.error.as_bytes(), in "autofix did not cleanly resolve")
+    }
+
+    fn test_l0101_forwarding_checks_every_selector_and_the_callee_binding() -> bool {
+        let covered = "copy struct Pair { a: u64, b: u64 }\nfn set(inout x.{a}: Pair) { x.a = 1; }\nfn run(inout x.{a}: Pair) { set(inout x); }";
+        let different = "copy struct Pair { a: u64, b: u64 }\nfn set(inout x.{a, b}: Pair) { x.a = x.b; }\nfn run(inout x.{a}: Pair) { set(inout x); }";
+        let whole = "copy struct Pair { a: u64, b: u64 }\nfn set(inout x: Pair) { x.a = x.b; }\nfn run(inout x.{a}: Pair) { set(inout x); }";
+        let shadowed = "copy struct Pair { a: u64, b: u64 }\nfn set(inout x.{a}: Pair) { x.a = 1; }\nfn run(inout x.{a}: Pair, sink set: fn(inout Pair) -> Unit) { set(inout x); }";
+        has_no_diagnostics(in covered)
+            && !has_no_diagnostics(in different)
+            && !has_no_diagnostics(in whole)
+            && !has_no_diagnostics(in shadowed)
+    }
+
+    fn test_l0101_public_signature_requires_unlocked_interface() -> bool {
+        let source = "pub copy struct Pair { pub a: u64, pub b: u64 }\npub fn update(inout p: Pair) { p.a = 0; }";
+        let locked = lint_prepare_with_semver(in source.as_bytes(), true, in "", true, true);
+        let unlocked = lint_prepare(in source.as_bytes(), true, in "", true);
+        !locked.declined
+            && locked.error.as_bytes().len() == 0
+            && locked.candidate.len() == 0
+            && contains(in locked.stdout.as_slice(), in "diagnostic only")
+            && contains(in unlocked.candidate.as_slice(), in "update(inout p.{a}: Pair)")
+    }
+
+    fn test_checked_lint_uses_option_rewrite_and_reports_early_return_errors() -> bool {
+        let good = "fn first(in v: Slice[u64]) -> Option[u64] { let x = v.try_get(0)?; Option::Some(x) }";
+        let bad = "fn first(in v: Slice[u64]) -> Option[u64] { let x = v.try_get(0)?; if x { Option::Some(x) } else { Option::None } }";
+        let report = lint_source(in good.as_bytes(), true);
+        let refusal = lint_refusal(in bad.as_bytes());
+        !report.declined
+            && contains(in report.stdout.as_slice(), in "\"status\": \"checked\"")
+            && refusal.found
+            && contains(in refusal.error.as_slice(), in "E0200")
+    }
+
+    fn test_checked_lint_keeps_authored_diagnostics_with_injected_methods() -> bool {
+        let source = "trait Score { fn score(in self) -> i64; }\ncopy struct Item { n: u64 }\nfn make(n: u64) -> Item { Item { n: n } }\nfn label(in s: Str) -> u64 { s.len() }";
+        let report = lint_source(in source.as_bytes(), true);
+        !report.declined
+            && contains(in report.stdout.as_slice(), in "\"status\": \"checked\"")
+            && contains(in report.stdout.as_slice(), in "\"code\": \"L0104\"")
+    }
+
+    fn test_generator_frame_signature_cannot_edit_a_labeled_generator() -> bool {
+        let source = "gen fn checked() -> i64 eff [flag: Fail[bool], number: Fail[i64]] { yield 1; let outcome: Result[i64, i64] = Result::Err(7); yield outcome?; }";
+        let run = lint_prepare(in source.as_bytes(), true, in "", true);
+        !run.declined
+            && run.error.as_bytes().len() == 0
+            && run.candidate.len() == 0
+            && contains(in run.stdout.as_slice(), in "\"status\": \"checked\"")
+            && contains(in run.stdout.as_slice(), in "compiler-generated generator frame method")
     }
 
     fn test_l0102_address_taken_function_pins_callers() -> bool {

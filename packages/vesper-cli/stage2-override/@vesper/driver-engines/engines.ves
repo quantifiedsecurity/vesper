@@ -33,7 +33,8 @@ use self::lint_package::{
     COMPILER_RANGE_BYTES, recheck_compiler_edits, compiler_report, compiler_paths,
     empty_compiler_graph, batch_buffers, lint_buffered_plan, lint_checked_package, CompilerRetry,
     empty_retry, package_retry, lint_checked_report, lint_package_paths, lint_recheck_batch,
-    native_regions_for_target, package_lens, PackagePaths, clean_open_suite
+    native_regions_for_target, package_lens, PackagePaths, clean_open_suite, BatchReport,
+    batch_layout, lint_follow_callers, UNKNOWN_PERMISSIONS
 };
 use self::lint_transaction::{PackageEdit, publish_lint_batch};
 use @vesper-std/fs::walk::{list_dir_path, entry_count, entry_kind, entry_start, entry_end};
@@ -114,7 +115,8 @@ pub fn lint_run(
     };
     let cwd = match cwd {
         Option::Some(v) => v,
-        Option::None => return refused(in "lint"),
+        Option::None =>
+            return lint_invalid(json, in "cannot resolve current directory", has_config, in config),
     };
     let windows = cwd.as_slice().try_get(0) == Option::Some(BACKSLASH)
         || cwd.as_slice().try_get(1) == Option::Some(COLON);
@@ -443,7 +445,12 @@ pub fn lint_run(
         return lint_invalid(json, in run.error.as_str(), found_config, in config_path.as_slice());
     }
     if run.declined {
-        return refused(in "lint");
+        return lint_invalid(
+            json,
+            in "lint could not analyze the source within its limits",
+            found_config,
+            in config_path.as_slice()
+        );
     }
     if fix
         && run.candidate.len() != 0
@@ -862,6 +869,15 @@ fn lint_batch(
     let mut denied = false;
     let mut partial_files: u64 = 0;
     let mut retry = empty_retry(!fix && kind != PackagePaths::LintPathsCompiler);
+    // Narrowing one module's signature can expose a narrower loan in another
+    // root module. Hold every member and its report until the callers reach
+    // a fixed point, then verify and publish the final candidates together.
+    let cross_module = fix && !compiler_fix && !policy_only && selected.len() == 0 && count > 1;
+    let mut pending = ChunkSeq::new[PackageEdit]();
+    let mut reports = ChunkSeq::new[BatchReport]();
+    let mut unused = ChunkSeq::new[u8]();
+    unused.extend(in buffers.unused.as_slice());
+    let mut narrowed = false;
     for i in 0..count {
         // One manifest diagnostic per capability, even in multi-file packages.
         if selected.len() == 0 && i != 0 && kind != PackagePaths::LintPathsCompiler {
@@ -1105,6 +1121,48 @@ fn lint_batch(
                 in config_path
             );
         }
+        if cross_module {
+            let identity = handle Fail[IoError] in {
+                canonicalize_path(in path)
+            } with {
+                return v => v,
+                raise(_e, _) => ChunkSeq::new[u8](),
+            };
+            if identity.len() == 0 {
+                return lint_invalid(json, in "cannot resolve package source", true, in config_path);
+            }
+            let layout = batch_layout(in buffers);
+            narrowed = narrowed || layout.narrowed;
+            let mut label = ChunkSeq::new[u8]();
+            label.extend(in path);
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in buffers.report.as_slice());
+            reports.push(BatchReport {
+                path: label,
+                text,
+                layout,
+                denied: buffers.denied,
+                partial: buffers.partial
+            });
+            let mut copy_path = ChunkSeq::new[u8]();
+            copy_path.extend(in path);
+            let mut candidate = ChunkSeq::new[u8]();
+            candidate.extend(in buffers.candidate.as_slice());
+            let mut expansion = ChunkSeq::new[u8]();
+            expansion.extend(in buffers.expansion.as_slice());
+            let mut fold_base = ChunkSeq::new[u8]();
+            fold_base.extend(in buffers.fold_base.as_slice());
+            pending.push(PackageEdit {
+                path: copy_path,
+                identity,
+                provenance,
+                original,
+                candidate,
+                expansion,
+                fold_base
+            });
+            continue;
+        }
         denied = denied || buffers.denied;
         if buffers.partial {
             partial_files = partial_files +% 1;
@@ -1163,6 +1221,68 @@ fn lint_batch(
             in config_path
         );
     }
+    if cross_module {
+        if narrowed
+            && !lint_follow_callers(
+                in root,
+                in target,
+                windows,
+                inout pending,
+                inout reports,
+                json,
+                in config_text,
+                in origin,
+                semver_safe,
+                in unused.as_slice(),
+                buffers.authority_complete
+            )
+        {
+            return lint_invalid(
+                json,
+                in "package projection caller recheck failed",
+                true,
+                in config_path
+            );
+        }
+        for i in 0..reports.len() {
+            if let Option::Some(report) = reports.try_get(i) {
+                denied = denied || report.denied;
+                if report.partial {
+                    partial_files = partial_files +% 1;
+                }
+                append_batch_report(
+                    inout details,
+                    in report.path.as_slice(),
+                    in report.text.as_slice(),
+                    json,
+                    i
+                );
+            }
+        }
+        while pending.len() != 0 {
+            if let Option::Some(edit) = pending.pop() {
+                if edit.candidate.len() == 0
+                    || same(in edit.original.bytes.as_slice(), in edit.candidate.as_slice())
+                {
+                    continue;
+                }
+                let scratch = stage2_heap_mark();
+                let formats = lint_candidate_formats(in edit.candidate.as_slice(), MAX_SOURCE_BYTES)
+                    || (edit.expansion.len() != 0
+                        && lint_candidate_formats(in edit.expansion.as_slice(), MAX_SOURCE_BYTES));
+                stage2_heap_reset(scratch);
+                if !formats {
+                    return lint_invalid(
+                        json,
+                        in "autofix candidate failed formatter verification",
+                        true,
+                        in config_path
+                    );
+                }
+                edits.push(sink edit);
+            }
+        }
+    }
     if edits.len() != 0 {
         // This is the final outcome after all ordinary fix rounds. A
         // resolved deny no longer contributes to it. An unavailable
@@ -1192,6 +1312,13 @@ fn lint_batch(
         };
         if failure.as_bytes().len() != 0 {
             return lint_invalid(json, in failure, true, in config_path);
+        }
+        // A caller edit can reach publication without a planning-time
+        // permission check. Refuse before staging any member.
+        for edit in edits {
+            if file_readonly(edit.original.id) == Option::None {
+                return lint_invalid(json, in UNKNOWN_PERMISSIONS, true, in config_path);
+            }
         }
         let error = publish_lint_batch(in edits, windows);
         if error.as_bytes().len() != 0 {
@@ -1533,8 +1660,7 @@ fn replace_lint_file(
         Option::Some(false) => {},
         Option::Some(true) =>
             return Option::Some(lint_message(in "lint refuses to replace a readonly source")),
-        Option::None =>
-            return Option::Some(lint_message(in "cannot preserve source permissions on this host")),
+        Option::None => return Option::Some(lint_message(in UNKNOWN_PERMISSIONS)),
     }
     let mut no_parent = false;
     let mut dir = parent(in path, windows, inout no_parent);

@@ -24,9 +24,9 @@ use self::reverse_ensure::{
 };
 use self::reverse_guard::{guard_fold, guard_option_template, guard_template};
 use self::reverse_repeat::{
-    FOREST_EXTENT, MAX_REVERSE_ARITY, NESTED_EXTENT, NESTED_VARIANTS, forest_source_extents,
-    nested_source_extents, nested_variant, opaque_splices, specialize, specialize_arity,
-    terminal_scope, tree_source_extents, variable_extents
+    FOREST_EXTENT, MAX_REVERSE_ARITY, MAX_SEQUENCE_EXTENTS, NESTED_EXTENT, NESTED_VARIANTS,
+    forest_source_extents, nested_source_extents, nested_variant, opaque_splices, specialize,
+    specialize_arity, terminal_scope, tree_source_extents, variable_extents
 };
 use self::reverse_tail::{TailFold, graph_expansions_equivalent, tail_tokens_match};
 use self::scope::{ScopeJump, recover_scope_jumps};
@@ -35,6 +35,22 @@ use self::template::{add, b8, inc, sub, w64};
 
 pub const DEFAULT_REVERSE_WORK: u64 = 4194304;
 const MAX_MATCHES: u64 = 32;
+const TAG_HOLE_TOKENS: u64 = 5;
+const TAG_LITERAL_TOKENS: u64 = 2;
+const BRACKET_TOKENS: u64 = 2;
+const BRACED_TAG_HOLE_TOKENS: u64 = TAG_HOLE_TOKENS + BRACKET_TOKENS;
+const BRACED_TAG_LITERAL_TOKENS: u64 = TAG_LITERAL_TOKENS + BRACKET_TOKENS;
+const ARGUMENT_MODE_PREFIX: u64 = 2;
+const MAX_SCOPE_JUMPS: u64 = 3;
+const MIN_REPEATED_USES: u64 = 2;
+const FORWARDING_BLOCK_TOKENS: u64 = 8;
+const SCOPE_METADATA_HOLES: u64 = 2;
+const LET_BINDING_PREFIX: u64 = 3;
+// A checked structural scan expands the original module and one proposed
+// replacement. Each tail rule also expands its own replacement and a
+// canonical reference for comparison.
+const STRUCTURAL_EXPANSIONS: u64 = 2;
+const TAIL_RULE_EXPANSIONS: u64 = 2;
 const MAX_RULES: u64 = 128;
 const MAX_RULE_BYTES: u64 = 4096;
 const MAX_FOLD_BYTES: u64 = 16384;
@@ -390,16 +406,16 @@ fn compile_rule(
     if len(in pt) == 0 || len(in tt) == 0 || (operator == 0 && kind(in pt, 0) != k_lower()) {
         return Option::None;
     }
-    let quoted_tag = tag && len(in pt) == 5 && kind(in pt, 1) == k_dollar();
+    let quoted_tag = tag && len(in pt) == TAG_HOLE_TOKENS && kind(in pt, 1) == k_dollar();
     let constant_tag = quoted_tag
         || (tag
-            && len(in pt) == 7
+            && len(in pt) == BRACED_TAG_HOLE_TOKENS
             && kind(in pt, 1) == k_l_brace()
             && kind(in pt, 2) == k_dollar()
             && kind(in pt, 6) == k_r_brace());
     let mut literal_tag = tag
-        && ((len(in pt) == 2 && kind(in pt, 1) == k_string())
-            || (len(in pt) == 4
+        && ((len(in pt) == TAG_LITERAL_TOKENS && kind(in pt, 1) == k_string())
+            || (len(in pt) == BRACED_TAG_LITERAL_TOKENS
                 && kind(in pt, 1) == k_l_brace()
                 && kind(in pt, 2) == k_string()
                 && kind(in pt, 3) == k_r_brace()));
@@ -672,8 +688,8 @@ fn place_mode_witness(in tokens: Toks, first: u64, end: u64) -> u8 {
     if kind(in tokens, end) == k_eq() {
         return k_inout();
     }
-    if first >= 2 {
-        let delimiter = kind(in tokens, sub(first, 2));
+    if first >= ARGUMENT_MODE_PREFIX {
+        let delimiter = kind(in tokens, sub(first, ARGUMENT_MODE_PREFIX));
         let mode = kind(in tokens, sub(first, 1));
         if (delimiter == k_l_paren() || delimiter == k_comma())
             && (mode == k_in() || mode == k_inout() || mode == k_out() || mode == k_sink())
@@ -1089,7 +1105,7 @@ fn recover_scope_body(
         } else {
             continue;
         };
-        if kinds.len() == 3 {
+        if kinds.len() == MAX_SCOPE_JUMPS {
             return Option::None;
         }
         kinds.push(jump);
@@ -1175,7 +1191,7 @@ fn capture_split(
     if rule.expression
         && kind(in tokens, token) == k_l_paren()
         && tree_end(in tokens, token) == end
-        && sub(end, token) > 2
+        && sub(end, token) > BRACKET_TOKENS
         && !has_top_comma(in tokens, token, end)
     {
         token = inc(token);
@@ -1299,7 +1315,7 @@ fn capture_split(
                 let wrapped = hole.sort != SEQUENCE_HOLE
                     && kind(in tokens, token) == k_l_paren()
                     && tree_end(in tokens, token) == limit
-                    && sub(limit, token) > 2
+                    && sub(limit, token) > BRACKET_TOKENS
                     && !has_top_comma(in tokens, token, limit);
                 let (inner_lo, inner_hi) = if wrapped {
                     (inc(token), sub(limit, 1))
@@ -1609,7 +1625,7 @@ fn captures(
         }
     }
     for count in uses.as_slice() {
-        if count < 2 {
+        if count < MIN_REPEATED_USES {
             return Option::None;
         }
     }
@@ -1649,12 +1665,12 @@ fn invocation(
             replacement.push(BYTE_NEWLINE);
             if matched.scope_body.len() != 0 {
                 let body = matched.scope_body.as_slice();
-                if body.len() < 2 {
+                if body.len() < BRACKET_TOKENS {
                     return ChunkSeq::new[u8]();
                 }
                 replacement.extend(in body[1..sub(body.len(), 1)]);
             } else {
-                if hi < lo || sub(hi, lo) < 2 {
+                if hi < lo || sub(hi, lo) < BRACKET_TOKENS {
                     return ChunkSeq::new[u8]();
                 }
                 replacement.extend(in source[inc(lo)..sub(hi, 1)]);
@@ -2021,7 +2037,7 @@ fn seq_eq(in left: ChunkSeq[u8], in right: ChunkSeq[u8]) -> bool {
 
 fn same_trace_capture(in value: Slice[u8], in expanded: Slice[u8]) -> bool {
     value.eq(in expanded)
-        || (expanded.len() >= 2
+        || (expanded.len() >= BRACKET_TOKENS
             && expanded.try_get(0) == Option::Some(BYTE_OPEN_PAREN)
             && expanded.try_get(sub(expanded.len(), 1)) == Option::Some(BYTE_CLOSE_PAREN)
             && value.eq(in expanded[1..sub(expanded.len(), 1)]))
@@ -2075,7 +2091,7 @@ fn sequence_trace(
 fn normal_scope_forwarding(in src: ChunkSeq[u8], lo: u64, hi: u64) -> bool {
     let body = range_of(in src, lo, hi);
     if let Option::Some(toks) = reverse_tokens(in body) {
-        return len(in toks) == 8
+        return len(in toks) == FORWARDING_BLOCK_TOKENS
             && kind(in toks, 0) == k_l_brace()
             && kind(in toks, 1) == k_let()
             && kind(in toks, 2) == k_lower()
@@ -2313,10 +2329,10 @@ fn full_roundtrip(
             // Normal scope lowering appends a forwarding block and a duplicate
             // body span to the substitution metadata. Check both before comparing
             // the original capture occurrences.
-            if hole_count < 3 {
+            if hole_count <= SCOPE_METADATA_HOLES {
                 return false;
             }
-            actual_count = sub(hole_count, 2);
+            actual_count = sub(hole_count, SCOPE_METADATA_HOLES);
             let (resume_lo, resume_hi) = reverse_hole(
                 in after.state,
                 add(hole_first, actual_count)
@@ -2721,7 +2737,7 @@ fn compile_decl_rules(
         } else {
             0
         };
-        if extents > 2 && extents != NESTED_EXTENT && extents != FOREST_EXTENT {
+        if extents > MAX_SEQUENCE_EXTENTS && extents != NESTED_EXTENT && extents != FOREST_EXTENT {
             continue;
         }
         let mut trees = ChunkSeq::new[ChunkSeq[u64]]();
@@ -2807,7 +2823,7 @@ fn compile_decl_rules(
         }
         // Opaque captures also handle arbitrarily long nonempty lists next
         // to a comma. Keep the arity probes for omitted separator syntax.
-        if extents == FOREST_EXTENT || extents == 1 || extents == 2 {
+        if extents == FOREST_EXTENT || extents == 1 || extents == MAX_SEQUENCE_EXTENTS {
             if trees.len() == 0 && rules.len() < MAX_RULES {
                 if let Option::Some(rule) = compile_rule(
                     in source,
@@ -2832,12 +2848,16 @@ fn compile_decl_rules(
             sub(add(adaptive_count, NESTED_VARIANTS), 1)
         } else if extents == 1 {
             MAX_REVERSE_ARITY
-        } else if extents == 2 {
+        } else if extents == MAX_SEQUENCE_EXTENTS {
             MAX_REVERSE_ARITY / 2
         } else {
             0
         };
-        let second_limit = if extents == 2 { first_limit } else { 0 };
+        let second_limit = if extents == MAX_SEQUENCE_EXTENTS {
+            first_limit
+        } else {
+            0
+        };
         for first in 0..inc(first_limit) {
             for second in 0..inc(second_limit) {
                 if rules.len() >= MAX_RULES || !spend(inout work, 1) {
@@ -3429,8 +3449,10 @@ fn scan_with_imports(
                         if kind(in tokens, first) != k_match() {
                             continue;
                         }
-                        let let_start = sub(first, 3);
-                        let token = if first >= 3 && kind(in tokens, let_start) == k_let() {
+                        let let_start = sub(first, LET_BINDING_PREFIX);
+                        let token = if first >= LET_BINDING_PREFIX
+                            && kind(in tokens, let_start) == k_let()
+                        {
                             let_start
                         } else {
                             first
@@ -3782,8 +3804,9 @@ pub fn reverse_declaration_import_work(
 ) -> u64 {
     let (views, expansions) = match declaration_inverse(in declaration, true) {
         DeclarationInverse::InverseUnavailable => return 0,
-        DeclarationInverse::InverseStructural(count) => (count, 2),
-        DeclarationInverse::InverseTail(count) => (1, inc(wrapping_mul(2, count))),
+        DeclarationInverse::InverseStructural(count) => (count, STRUCTURAL_EXPANSIONS),
+        DeclarationInverse::InverseTail(count) =>
+            (1, inc(wrapping_mul(TAIL_RULE_EXPANSIONS, count))),
     };
     // Repetition specialization creates multiple independently scanned
     // templates. Reserve matching work per view, within the same hard cap.

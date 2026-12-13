@@ -5,11 +5,9 @@
 // so a source that is refused is answered byte for byte; a source the
 // engine cannot tell is left to the analysis, which declines it.
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-diagnostics::{CheckedFields, is_clean_decline, option_try_module};
-use @vesper/check-lower-input::{
-    SURFACE_ADMITTED, SURFACE_UNKNOWN, checked_complete, lint_surface_text, lint_surface_verdict,
-    post_checks_from_source
-};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{SURFACE_ADMITTED, SURFACE_UNKNOWN, checked_all, lint_surface_text};
+use @vesper/check-lower-input::lint_surface::{lint_engine_surface};
 use @vesper/front::{Diags};
 use @vesper/sugar::driver::{expand_module, imports_none};
 use self::preflight::{
@@ -257,21 +255,6 @@ fn put_checked(inout o: ChunkSeq[u8], count: u64, in f: Slice[u8]) {
     o.push(LIST_CLOSE);
 }
 
-// The checker's diagnostics of `text`: the front end's, then the
-// post-checks when it is clean. `Fields(0, ..)` for a clean source; a
-// decline when the Vesper chain does not tell.
-fn checked_diagnostics_of(in text: Str) -> CheckedFields {
-    match checked_complete(in text) {
-        CheckedFields::Fields(count, fields) => return CheckedFields::Fields(count, fields),
-        CheckedFields::Declined(reason) => {
-            if !is_clean_decline(in reason.as_slice()) {
-                return CheckedFields::Declined(reason);
-            }
-        },
-    }
-    post_checks_from_source(in text)
-}
-
 // Render the preflight's refusal before checking or editing the source.
 fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -312,8 +295,6 @@ fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
 pub fn lint_preflight_refusal(in bytes: Slice[u8]) -> Refusal {
     preflight_error(package_verdict(in bytes), in bytes)
 }
-
-const GENERATOR_FN: Str = "gen fn";
 
 // Whether `text` holds `needle`.
 fn has_text(in text: Slice[u8], in needle: Str) -> bool {
@@ -371,27 +352,16 @@ fn source_refusal(in bytes: Slice[u8], allow_expansion: bool) -> Refusal {
         put_diags(inout error, in lowered.p.d);
         return refused_with(sink error);
     }
-    // A generator is lowered to items the Rust parser does not make.
-    if lowered.desync != 0 || has_text(in bytes, in GENERATOR_FN) {
-        return none_found();
-    }
-    let surface = lint_surface_verdict(in lowered.ast);
-    if surface == SURFACE_UNKNOWN {
-        return none_found();
-    }
-    if surface != SURFACE_ADMITTED {
+    // An unmodeled surface still goes through the compiler's checker.
+    // It can reject invalid imports, bounds and early returns even where
+    // there is no typed lint representation of the body.
+    let surface = lint_engine_surface(in lowered.ast);
+    if lowered.desync == 0 && surface != SURFACE_UNKNOWN && surface != SURFACE_ADMITTED {
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout error, in lint_surface_text(surface));
         return refused_with(sink error);
     }
-    // Rust's `lint` answers a module with an early-returning `?` syntax-only
-    // (the cli_front goldens, even where `check` has rows), so the rows of
-    // its rewritten module are not an error here.
-    match option_try_module(in text.as_str(), in lowered.ast) {
-        Option::Some(_) => return none_found(),
-        Option::None => {},
-    }
-    match checked_diagnostics_of(in text.as_str()) {
+    match checked_all(in text.as_str()) {
         CheckedFields::Fields(count, fields) => {
             if count == 0 {
                 return none_found();
