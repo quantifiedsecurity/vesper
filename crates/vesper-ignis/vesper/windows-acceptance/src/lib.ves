@@ -1,0 +1,2480 @@
+//! Windows DirectStorage acceptance executable.
+//! Place the executable beside the DirectStorage runtime DLLs and pass an
+//! unused absolute path for the temporary compressed fixture.
+//! Pass the Agility SDK directory as the second argument to run the shader
+//! readback as well. That check also requires the DXC runtime DLLs.
+//! Set VESPER_IGNIS_REQUIRE_DIRECT_HEAP=1 to require direct-indexed GPU readback.
+//! Set VESPER_IGNIS_REQUIRE_GPU_GDEFLATE=1 to require GPU decompression.
+//! Set VESPER_IGNIS_TEST_DXR_CAPABILITIES=1 and pass the SDK path to check DXR 1.2.
+//! Set VESPER_IGNIS_TEST_CPU_GDEFLATE=1 to run the CPU fallback acceptance.
+//! Set VESPER_IGNIS_GPU_TRACE_PATH=- to stream binary GPU frames on stdout.
+
+use @vesper/ignis-windows::{
+    discover_native_raytracing_capabilities, native_dxr_1_2_available, open_native_mesh_work_graph,
+    open_native_mesh_work_graph_with_limit, native_work_graph_info, close_native_work_graph,
+    FenceProbeError, NativeWorkGraph, execute_native_mesh_work_graph_pixel,
+    execute_native_mesh_work_graph_records, execute_native_mesh_work_graph_target,
+    MeshWorkGraphExtent, DxcStage, StorageBufferRange, StorageNativeError, StorageTextureChain,
+    StorageTextureMip, TextureSubresource, compile_native_dxc, compress_storage_gdeflate,
+    probe_storage_buffer_pair, probe_storage_shader_readback, probe_storage_texture_array,
+    probe_storage_texture_chain, execute_storage_texture_shader, ShaderDeliveryError,
+    probe_storage_texture_mip, StorageFileReadbackOutcome, begin_agility_storage_file_readback,
+    discard_storage_file_readback, finish_storage_file_readback, poll_storage_file_readback,
+    ResidentStorageFileBuffer, StorageFileEvictionOutcome, StorageFileLoadOutcome,
+    complete_storage_file_load, StorageTextureEvictionOutcome, StorageTextureLoadOutcome,
+    begin_agility_storage_texture_load, begin_agility_storage_texture_chain_load,
+    begin_agility_sampled_storage_texture_load, complete_storage_texture_load,
+    discard_storage_texture_load, stream_texture, ResidentStorageFileTexture,
+    evict_resident_storage_texture, quarantine_storage_file_texture, read_resident_storage_texture,
+    probe_resident_storage_texture_eviction, evict_resident_storage_buffer,
+    quarantine_storage_file_buffer, read_resident_storage_buffer, begin_resident_storage_readback,
+    poll_resident_storage_readback, finish_resident_storage_readback, StorageFileReloadOutcome,
+    reload_resident_storage_buffer, open_budgeted_storage_pool, read_storage_buffer_pool_slot,
+    storage_pool_budget_used, begin_available_storage_readback, BUFFER_PLACEMENT_ALIGNMENT,
+    close_storage_buffer_pool, begin_storage_pool_readback, finish_storage_pool_readback,
+    quarantine_storage_buffer_pool, StoragePoolSubmitOutcome, submit_storage_pool_consumer,
+    poll_storage_pool_consumer, StoragePoolDiscardOutcome, discard_storage_pool_readback,
+    StoragePoolTryReadbackOutcome, try_finish_storage_pool_readback, poll_storage_pool_load,
+    StoragePoolCloseOutcome, StoragePoolReadbackOutcome, BufferGraphAllocation,
+    PendingStoragePoolReadback, StorageBufferPool, quarantine_storage_pool_readback,
+    BufferGraphBarrierBatch, BufferGraphCopyPass, BufferGraphQueue, BufferGraphQueueKind,
+    BufferGraphResource, CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal,
+    StorageBufferGraphOutcome, execute_storage_buffer_copy_graph, BufferGraphPass,
+    BufferGraphTextureCopy, BufferGraphTextureDirection, execute_agility_transfer_graph,
+    execute_agility_profiled_transfer_graph, encode_graph_pass_timings, sample_storage_texture,
+    close_storage_texture_session, dispatch_shared_heap_word, begin_session_storage_texture_load,
+    storage_texture_descriptor_pairs, execute_shared_heap_compute_graph_with_inputs,
+    execute_storage_heap_compute_graph_batch, StorageGraphInput, StorageTextureSession,
+    SharedGraphInput, BufferGraphComputePass
+};
+use @vesper/pulse::{
+    FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
+    iocp_new_checked, scheduler_is_idle, scheduler_new, scheduler_pop_ready, scheduler_spawn
+};
+use @vesper-std/env::{arg, var_bytes};
+use @vesper-std/fs::{IoError, append_path, create_new, remove_file, write_path, write_stdout};
+use self::compute::{
+    bound_compute_roundtrip, compute_roundtrip_with_delivery, write_compute_acceptance_database,
+    graphics_pipeline_roundtrip, draw_resident_acceptance, graphics_roundtrip_with_delivery
+};
+use @vesper/ignis-windows::execute_mesh_frame;
+use self::mesh_plan::verify_mesh_plan;
+use @vesper/ignis-shader::material::streamed_material_shader;
+use @vesper/ignis-windows::motion::{
+    Motion, motion_tiles, append_motion, integrate_kinematics, motion_position
+};
+use @vesper/ignis-windows::meshlets::{ClipVertex, append_depth_meshlet, MESHLET_GRAPH};
+use @vesper/ignis-windows::depth::{
+    new_depth_pyramid, refresh_depth, refresh_mesh_depth, DepthBounds
+};
+use @vesper/ignis-windows::{
+    StorageGDeflatePolicy, StorageHeapPolicy, open_storage_texture_session_with_heap_policy,
+    open_storage_texture_session_with_policies, probe_warp_storage_sampling_uses_direct_heap,
+    SHARED_GRAPH_RAW_BUFFER_STRIDE, open_storage_cpu_fallback_runtime,
+    close_storage_cpu_fallback_runtime
+};
+
+const PATH_ARGUMENT: u64 = 1;
+const WARP_FALLBACK_ENV: Str = "VESPER_IGNIS_WARP_FALLBACK";
+const MESH_PREVIEW_ENV: Str = "VESPER_IGNIS_MESH_PREVIEW";
+const MESH_PREVIEW_SDK: u32 = 715;
+const MESH_RECORD_BYTES: u32 = 4;
+const MESH_BATCH_RECORDS: u32 = 2;
+const MESH_GRAPH_NODE_COUNT: u32 = 3;
+const MESH_RECORD_DRAW: u32 = 1;
+const MESH_PIXEL_VALUE: u64 = 0x0000000700000029;
+const MESH_TARGET_WIDTH: u32 = 33;
+const MESH_TARGET_HEIGHT: u32 = 2;
+const MESH_LAST_PIXEL: u64 = 0x0000000800000049;
+const MESH_GRAPH_NAME: Str = "MeshGraph";
+const MESH_EXPORT: Str = "Mesh";
+const MESH_PIXEL_EXPORT: Str = "Pixel";
+const MESH_ROOT_SOURCE: Str = "[RootSignature(\"RootFlags(0)\")] uint2 Pixel() : SV_Target { return uint2(0, 0); }";
+const MESH_SOURCE: Str = "GlobalRootSignature GraphRoot = { \"RootFlags(0)\" }; struct Payload { uint tint; }; struct Vertex { float4 position : SV_Position; }; [Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeIsProgramEntry] [NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)] void Cull(DispatchNodeInputRecord<Payload> request, [MaxRecords(1)] [NodeID(\"Expand\")] NodeOutput<Payload> visible) { uint count = request.Get().tint != 0 ? 1 : 0; ThreadNodeOutputRecords<Payload> selected = visible.GetThreadNodeOutputRecords(count); if (count != 0) { selected.Get().tint = request.Get().tint; } selected.OutputComplete(); } [Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)] void Expand(DispatchNodeInputRecord<Payload> cluster, [MaxRecords(1)] [NodeID(\"Mesh\")] NodeOutput<Payload> meshlets) { ThreadNodeOutputRecords<Payload> next = meshlets.GetThreadNodeOutputRecords(1); next.Get().tint = cluster.Get().tint; next.OutputComplete(); } [Shader(\"node\")] [NodeLaunch(\"mesh\")] [NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)] [OutputTopology(\"triangle\")] void Mesh(DispatchNodeInputRecord<Payload> p, out vertices Vertex vertices[3], out indices uint3 triangles[1]) {     SetMeshOutputCounts(3, 1);     float side = p.Get().tint != 0 ? 1.0 : -1.0;     vertices[0].position = float4(-1.0, -1.0, 0.0, 1.0);     vertices[1].position = float4(-1.0, 3.0, 0.0, 1.0);     vertices[2].position = float4(3.0 * side, -1.0, 0.0, 1.0);     triangles[0] = uint3(0, 1, 2); } uint2 Pixel(float4 position : SV_Position) : SV_Target { return uint2(41, 7) + (uint2)position.xy; }";
+const REQUIRE_DIRECT_HEAP_ENV: Str = "VESPER_IGNIS_REQUIRE_DIRECT_HEAP";
+const REQUIRE_GPU_GDEFLATE_ENV: Str = "VESPER_IGNIS_REQUIRE_GPU_GDEFLATE";
+const TEST_DXR_CAPABILITIES_ENV: Str = "VESPER_IGNIS_TEST_DXR_CAPABILITIES";
+const DXR_CAPABILITIES_ERROR: i32 = 86;
+const TEST_CPU_GDEFLATE_ENV: Str = "VESPER_IGNIS_TEST_CPU_GDEFLATE";
+const STORAGE_CPU_FALLBACK_FLAG: u32 = 0x04;
+const GPU_TRACE_PATH_ENV: Str = "VESPER_IGNIS_GPU_TRACE_PATH";
+const GPU_TRACE_STDOUT: u8 = 45;
+const REQUIRE_DIRECT_HEAP_ENABLED: u8 = 49;
+const SDK_PATH_ARGUMENT: u64 = 2;
+const DATABASE_PATH_ARGUMENT: u64 = 3;
+const PSDB_PATH_ARGUMENT: u64 = 4;
+const MISSING_PSDB_ARGUMENT: u64 = 5;
+const USAGE_ERROR: i32 = 1;
+const COMPRESSION_ERROR: i32 = 2;
+const FILE_ERROR: i32 = 3;
+const READBACK_ERROR: i32 = 4;
+const REQUEST_ERROR: i32 = 5;
+const TEXTURE_ARRAY_ERROR: i32 = 6;
+const TEXTURE_CHAIN_ERROR: i32 = 7;
+const SHADER_COMPILE_ERROR: i32 = 8;
+const SHADER_READBACK_ERROR: i32 = 9;
+const PARALLEL_READBACK_ERROR: i32 = 10;
+const FIBER_READBACK_ERROR: i32 = 11;
+const POOL_READBACK_ERROR: i32 = 12;
+const TEXTURE_GRAPH_ERROR: i32 = 18;
+const WARP_DIRECT_HEAP_AVAILABLE: i32 = 19;
+const FIBER_COMPLETION_TIMEOUT_MS: u32 = 10000;
+const POOL_CONSUMER_POLL_BUDGET: u64 = 65536;
+const AGILITY_SDK_VERSION: u32 = 620;
+const TEXEL_BYTES: u64 = 8;
+const STREAM_WAIT: u32 = 0;
+const STREAM_EXECUTE: u32 = 2;
+const STREAM_SIGNAL: u32 = 3;
+const SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(SRV(t0), UAV(u0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
+const TAGGED_TABLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(SRV(t0), UAV(u0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)) + uint2(1, 0); }";
+const TABLE_READBACK_TAG: u64 = 1;
+const DIRECT_HEAP_SAMPLE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { Texture2D<uint2> pixels = ResourceDescriptorHeap[inputIndex]; RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = pixels.Load(int3(0, 0, 0)); }";
+const SHARED_COMPUTE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint2(137, 0); }";
+const SHARED_COMPUTE_OUTPUT: u64 = 137;
+const SHARED_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { StructuredBuffer<uint2> input = ResourceDescriptorHeap[inputIndex]; StructuredBuffer<uint2> bias = ResourceDescriptorHeap[inputIndex + 1]; RWStructuredBuffer<uint4> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint4(7, 0, 0, 0); values[1] = uint4(input[0].x + bias[0].x + 12, 0, 0, 0); }";
+const RAW_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { ByteAddressBuffer input = ResourceDescriptorHeap[inputIndex]; ByteAddressBuffer bias = ResourceDescriptorHeap[inputIndex + 1]; RWByteAddressBuffer values = ResourceDescriptorHeap[outputIndex]; values.Store2(0, uint2(7, 0)); values.Store2(16, uint2(input.Load(4) + bias.Load(0) + 12, 0)); }";
+const SHARED_GRAPH_INPUT: u64 = 407;
+const SHARED_GRAPH_BIAS: u64 = 23;
+const SHARED_GRAPH_OUTPUT: u64 = 419 + SHARED_GRAPH_BIAS;
+const SHARED_STORAGE_GRAPH_OUTPUT: u64 = 0x89abcdfb + SHARED_GRAPH_BIAS;
+const RAW_GRAPH_OUTPUT: u64 = 12 + SHARED_GRAPH_BIAS;
+const RAW_STORAGE_GRAPH_OUTPUT: u64 = 0x01234573 + SHARED_GRAPH_BIAS;
+const SHARED_GRAPH_STRIDE: u64 = 16;
+const SHARED_GRAPH_BYTES: u64 = 32;
+const REVERSED_SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(UAV(u0), SRV(t0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
+
+fn directstorage_roundtrip(
+    in path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 2, slice: 1 },
+        width: 2,
+        height: 2,
+        read_x: 1,
+        read_y: 1,
+    };
+    let mut footprint = ChunkSeq::new[u8]();
+    let expected: u64 = 81985529216486895;
+    let shader_texel: u64 = 123;
+    footprint.resize(272, 0);
+    footprint.try_write_u64_le(0, shader_texel);
+    footprint.try_write_u64_le(264, expected);
+    let compressed = match compress_storage_gdeflate(in footprint.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    create_new(in path, in compressed.as_slice());
+    let bytes = wrapping_u32(compressed.len());
+    let result = probe_storage_texture_mip(in path, 0, bytes, true, mip);
+    let mut outcome = READBACK_ERROR;
+    if result == Result::Ok(expected) {
+        let failed = probe_storage_texture_mip(in path, compressed.len(), bytes, true, mip);
+        outcome = match failed {
+            Result::Err(StorageNativeError::RequestFailed(_)) => 0,
+            _ => REQUEST_ERROR,
+        };
+        if outcome == 0 {
+            outcome = match iocp_new_checked() {
+                Result::Ok(port) => {
+                    let mut sampled_mip = mip;
+                    sampled_mip.target.slice = 0;
+                    let require_direct_heap = match var_bytes(in REQUIRE_DIRECT_HEAP_ENV) {
+                        Option::Some(value) =>
+                            value.len() == 1
+                                && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED),
+                        Option::None => false,
+                    };
+                    let passed = resident_texture_roundtrip(
+                        port,
+                        in path,
+                        0,
+                        bytes,
+                        ResidentTextureTarget::Mip(mip),
+                        Option::Some(expected)
+                    )
+                        && resident_texture_roundtrip(
+                            port,
+                            in path,
+                            compressed.len(),
+                            bytes,
+                            ResidentTextureTarget::Mip(mip),
+                            Option::None
+                        )
+                        && resident_texture_roundtrip(
+                            port,
+                            in path,
+                            0,
+                            bytes,
+                            ResidentTextureTarget::ShaderMip(sampled_mip, false),
+                            Option::Some(shader_texel + TABLE_READBACK_TAG)
+                        )
+                        && (!require_direct_heap
+                            || resident_texture_roundtrip(
+                                port,
+                                in path,
+                                0,
+                                bytes,
+                                ResidentTextureTarget::ShaderMip(sampled_mip, true),
+                                Option::Some(shader_texel)
+                            ));
+                    iocp_close(in port);
+                    if passed { 0 } else { READBACK_ERROR }
+                },
+                Result::Err(_) => READBACK_ERROR,
+            };
+        }
+    }
+    remove_file(in path);
+    outcome
+}
+
+copy enum ResidentTextureTarget {
+    Mip(StorageTextureMip),
+    Chain(StorageTextureChain),
+    ShaderMip(StorageTextureMip, bool),
+}
+
+fn resident_texture_roundtrip(
+    port: IocpPort,
+    in path: Str,
+    offset: u64,
+    bytes: u32,
+    target: ResidentTextureTarget,
+    expected: Option[u64]
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv]] {
+    let mut dispatcher = iocp_dispatcher_new(port, 1);
+    let mut scheduler = scheduler_new();
+    let fiber = 31;
+    let generation = 17;
+    let policy = match var_bytes(in REQUIRE_GPU_GDEFLATE_ENV) {
+        Option::Some(value) if value.len() == 1
+            && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) =>
+            StorageGDeflatePolicy::RequireGpu,
+        _ => StorageGDeflatePolicy::RuntimeSelected,
+    };
+    let started = match target {
+        ResidentTextureTarget::Mip(mip) =>
+            begin_agility_storage_texture_load(
+                inout dispatcher,
+                inout scheduler,
+                fiber,
+                generation,
+                in path,
+                offset,
+                bytes,
+                mip,
+                0,
+                in "",
+                policy
+            ),
+        ResidentTextureTarget::Chain(chain) =>
+            begin_agility_storage_texture_chain_load(
+                inout dispatcher,
+                inout scheduler,
+                fiber,
+                generation,
+                in path,
+                offset,
+                bytes,
+                chain,
+                0,
+                in "",
+                policy
+            ),
+        ResidentTextureTarget::ShaderMip(mip, direct_heap) => {
+            let table = match compile_native_dxc(
+                DxcStage::DxcComputeCompatible,
+                in TAGGED_TABLE_SOURCE,
+                in "main"
+            ) {
+                Result::Ok(value) if value.status >= 0 => value,
+                _ => return false,
+            };
+            let (sdk_version, sdk_path, primary) = if direct_heap {
+                let path = match arg(SDK_PATH_ARGUMENT) {
+                    Option::Some(path) if path.len() != 0 => path,
+                    _ => return false,
+                };
+                let shader = match compile_native_dxc(
+                    DxcStage::DxcCompute,
+                    in DIRECT_HEAP_SAMPLE_SOURCE,
+                    in "main"
+                ) {
+                    Result::Ok(value) if value.status >= 0 => value,
+                    _ => return false,
+                };
+                (AGILITY_SDK_VERSION, path, shader.dxil)
+            } else {
+                (0, String::new(), ChunkSeq::new[u8]())
+            };
+            begin_agility_sampled_storage_texture_load(
+                inout dispatcher,
+                inout scheduler,
+                fiber,
+                generation,
+                in path,
+                offset,
+                bytes,
+                mip,
+                sdk_version,
+                in sdk_path.as_str(),
+                policy,
+                in primary.as_slice(),
+                in table.dxil.as_slice()
+            )
+        },
+    };
+    let pending = match started {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return false,
+    };
+    let pending = match complete_storage_texture_load(sink pending) {
+        StorageTextureLoadOutcome::StorageTextureLoadPending(pending) => pending,
+        StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => {
+            let _ = retire_test_texture(sink texture);
+            return false;
+        },
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(_) => return false,
+    };
+    match stream_texture(
+        sink pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    ) {
+        StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => {
+            let (texture, first) = match read_resident_storage_texture(sink texture) {
+                Result::Ok(result) => result,
+                Result::Err(_) => return false,
+            };
+            let (texture, second) = match probe_resident_storage_texture_eviction(sink texture) {
+                Result::Ok(result) => result,
+                Result::Err(_) => return false,
+            };
+            let evicted = retire_test_texture(sink texture);
+            evicted && expected == Option::Some(first) && first == second
+        },
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(StorageNativeError::RequestFailed(_)) =>
+            expected == Option::None,
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(_) => false,
+        StorageTextureLoadOutcome::StorageTextureLoadPending(pending) => {
+            let _ = discard_storage_texture_load(sink pending, inout dispatcher, inout scheduler);
+            false
+        },
+    }
+}
+
+fn retire_test_texture(sink texture: ResidentStorageFileTexture) -> bool eff [Ffi[IgnisWin32]] {
+    match evict_resident_storage_texture(sink texture) {
+        StorageTextureEvictionOutcome::StorageTextureEvicted(Result::Ok(_)) => true,
+        StorageTextureEvictionOutcome::StorageTextureEvicted(Result::Err(_)) => false,
+        StorageTextureEvictionOutcome::StorageTextureEvictionDeferred(_, texture) => {
+            quarantine_storage_file_texture(sink texture);
+            false
+        },
+    }
+}
+
+fn directstorage_array_roundtrip(
+    in path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 0, slice: 1 },
+        width: 2,
+        height: 2,
+        read_x: 1,
+        read_y: 1,
+    };
+    let mut footprint = ChunkSeq::new[u8]();
+    let first: u64 = 81985529216486895;
+    let second: u64 = 1153494538082247325;
+    footprint.resize(784, 0);
+    footprint.try_write_u64_le(264, first);
+    footprint.try_write_u64_le(776, second);
+    let compressed = match compress_storage_gdeflate(in footprint.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    create_new(in path, in compressed.as_slice());
+    let bytes = wrapping_u32(compressed.len());
+    let a = probe_storage_texture_array(in path, 0, bytes, true, mip, 2, 0);
+    let b = probe_storage_texture_array(in path, 0, bytes, true, mip, 2, 1);
+    remove_file(in path);
+    if a == Result::Ok(first) && b == Result::Ok(second) {
+        0
+    } else {
+        TEXTURE_ARRAY_ERROR
+    }
+}
+
+fn directstorage_chain_roundtrip(
+    in path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
+    let mut chain = StorageTextureChain {
+        base_width: 4,
+        base_height: 4,
+        slice: 1,
+        first_mip: 1,
+        mip_count: 2,
+        read_mip: 1,
+        read_x: 1,
+        read_y: 1,
+    };
+    let mut footprint = ChunkSeq::new[u8]();
+    let first: u64 = 1153494538082247325;
+    let second: u64 = 81985529216486895;
+    footprint.resize(520, 0);
+    footprint.try_write_u64_le(264, first);
+    footprint.try_write_u64_le(512, second);
+    let compressed = match compress_storage_gdeflate(in footprint.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    create_new(in path, in compressed.as_slice());
+    let bytes = wrapping_u32(compressed.len());
+    let a = probe_storage_texture_chain(in path, 0, bytes, true, chain);
+    chain.read_mip = 2;
+    chain.read_x = 0;
+    chain.read_y = 0;
+    let b = match iocp_new_checked() {
+        Result::Ok(port) => {
+            let passed = resident_texture_roundtrip(
+                port,
+                in path,
+                0,
+                bytes,
+                ResidentTextureTarget::Chain(chain),
+                Option::Some(second)
+            );
+            iocp_close(in port);
+            passed
+        },
+        Result::Err(_) => false,
+    };
+    remove_file(in path);
+    if a == Result::Ok(first) && b {
+        0
+    } else {
+        TEXTURE_CHAIN_ERROR
+    }
+}
+
+fn directstorage_parallel_roundtrip(
+    in path: Str,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let first_word = 81985529216486895;
+    let second_word = 1153494538082247325;
+    let mut source = ChunkSeq::new[u8]();
+    source.resize(TEXEL_BYTES, 0);
+    source.try_write_u64_le(0, first_word);
+    let mut payload = match compress_storage_gdeflate(in source.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    source.try_write_u64_le(0, second_word);
+    let second_blob = match compress_storage_gdeflate(in source.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    let offset = payload.len();
+    let first = StorageBufferRange {
+        file_offset: 0,
+        file_bytes: wrapping_u32(offset),
+        buffer_bytes: wrapping_u32(TEXEL_BYTES),
+        read_offset: 0,
+        gdeflate: true,
+    };
+    let second = StorageBufferRange {
+        file_offset: offset,
+        file_bytes: wrapping_u32(second_blob.len()),
+        buffer_bytes: wrapping_u32(TEXEL_BYTES),
+        read_offset: 0,
+        gdeflate: true,
+    };
+    payload.extend(in second_blob.as_slice());
+    create_new(in path, in payload.as_slice());
+    let result = probe_storage_buffer_pair(in path, first, second);
+    let mut past_eof = second;
+    past_eof.file_offset = payload.len();
+    let failed = probe_storage_buffer_pair(in path, first, past_eof);
+    let fiber_readback = match iocp_new_checked() {
+        Result::Ok(port) => {
+            let passed = directstorage_fiber_readback(
+                port,
+                in path,
+                in sdk_path,
+                first,
+                Option::Some(first_word),
+                Option::Some((second, second_word))
+            )
+                && directstorage_fiber_readback(
+                    port,
+                    in path,
+                    in sdk_path,
+                    past_eof,
+                    Option::None,
+                    Option::None
+                );
+            iocp_close(in port);
+            passed
+        },
+        Result::Err(_) => false,
+    };
+    let pool_readback = directstorage_pool_roundtrip(
+        in path,
+        first,
+        second,
+        past_eof,
+        first_word,
+        second_word
+    );
+    remove_file(in path);
+    if !fiber_readback {
+        return FIBER_READBACK_ERROR;
+    }
+    if !pool_readback {
+        return POOL_READBACK_ERROR;
+    }
+    match failed {
+        Result::Err(StorageNativeError::RequestFailed(_)) => (),
+        _ => return REQUEST_ERROR,
+    };
+    match result {
+        Result::Ok(words) => {
+            if words.len() == 2
+                && words.try_get(0) == Option::Some(first_word)
+                && words.try_get(1) == Option::Some(second_word)
+            {
+                0
+            } else {
+                PARALLEL_READBACK_ERROR
+            }
+        },
+        Result::Err(_) => PARALLEL_READBACK_ERROR,
+    }
+}
+
+fn directstorage_pool_roundtrip(
+    in path: Str,
+    first: StorageBufferRange,
+    second: StorageBufferRange,
+    past_eof: StorageBufferRange,
+    first_word: u64,
+    second_word: u64
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let slot_count = 3;
+    let last_slot = wrapping_sub(slot_count, 1);
+    let middle_slot = 1;
+    let budget = wrapping_mul(widen_u64(slot_count), BUFFER_PLACEMENT_ALIGNMENT);
+    let mut pool = match open_budgeted_storage_pool(
+        in path,
+        wrapping_add(budget, 1),
+        wrapping_add(slot_count, 1),
+        first.buffer_bytes
+    ) {
+        Result::Ok(pool) => pool,
+        Result::Err(_) => return false,
+    };
+    let within_budget = storage_pool_budget_used(in pool) == budget;
+    let first_pending = match begin_available_storage_readback(inout pool, first) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => {
+            let _ = close_pool_fixture(sink pool);
+            return false;
+        },
+    };
+    let mut last_pending = match begin_storage_pool_readback(inout pool, last_slot, second) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => {
+            let _ = finish_pool_fixture(inout pool, sink first_pending);
+            let _ = close_pool_fixture(sink pool);
+            return false;
+        },
+    };
+    let busy = match read_storage_buffer_pool_slot(inout pool, 0, second) {
+        Result::Err(StorageNativeError::StoragePoolSlotBusy) => true,
+        _ => false,
+    };
+    let mut pool = match close_storage_buffer_pool(sink pool) {
+        StoragePoolCloseOutcome::StoragePoolCloseDeferred(pool) => pool,
+        StoragePoolCloseOutcome::StoragePoolClosed(_) => {
+            quarantine_storage_pool_readback(sink first_pending);
+            quarantine_storage_pool_readback(sink last_pending);
+            return false;
+        },
+    };
+    let failed = match read_storage_buffer_pool_slot(inout pool, middle_slot, past_eof) {
+        Result::Err(StorageNativeError::RequestFailed(_)) => true,
+        _ => false,
+    };
+    let mut load_ready = poll_storage_pool_load(inout pool, inout last_pending, 0)
+        == Result::Ok(true);
+    for _ in 0..widen_u64(slot_count) {
+        if !load_ready {
+            load_ready = poll_storage_pool_load(
+                inout pool,
+                inout last_pending,
+                FIBER_COMPLETION_TIMEOUT_MS
+            )
+                == Result::Ok(true);
+        }
+    }
+    let load_still_ready = poll_storage_pool_load(inout pool, inout last_pending, 0)
+        == Result::Ok(true);
+    let last_pending = match submit_storage_pool_consumer(inout pool, sink last_pending) {
+        StoragePoolSubmitOutcome::StoragePoolConsumerSubmitted(pending) => pending,
+        StoragePoolSubmitOutcome::StoragePoolSubmitWrongPool(pending) => {
+            quarantine_storage_pool_readback(sink pending);
+            let _ = finish_pool_fixture(inout pool, sink first_pending);
+            let _ = close_pool_fixture(sink pool);
+            return false;
+        },
+        StoragePoolSubmitOutcome::StoragePoolSubmitFailed(_) => {
+            let _ = finish_pool_fixture(inout pool, sink first_pending);
+            let _ = close_pool_fixture(sink pool);
+            return false;
+        },
+    };
+    let polled = match poll_storage_pool_consumer(in last_pending) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let consumer_busy = match read_storage_buffer_pool_slot(inout pool, last_slot, first) {
+        Result::Err(StorageNativeError::StoragePoolSlotBusy) => true,
+        _ => false,
+    };
+    let first_read = finish_pool_fixture(inout pool, sink first_pending)
+        == Option::Some(first_word);
+    let mut pool = match close_storage_buffer_pool(sink pool) {
+        StoragePoolCloseOutcome::StoragePoolCloseDeferred(pool) => pool,
+        StoragePoolCloseOutcome::StoragePoolClosed(_) => {
+            quarantine_storage_pool_readback(sink last_pending);
+            return false;
+        },
+    };
+    let mut ready = false;
+    for _ in 0..POOL_CONSUMER_POLL_BUDGET {
+        if poll_storage_pool_consumer(in last_pending) == Result::Ok(true) {
+            ready = true;
+            break;
+        }
+    }
+    let last_read = match try_finish_storage_pool_readback(inout pool, sink last_pending) {
+        StoragePoolTryReadbackOutcome::StoragePoolTryReadbackFinished(result) =>
+            result == Result::Ok(second_word),
+        StoragePoolTryReadbackOutcome::StoragePoolReadbackDeferred(pending) => {
+            let _ = finish_pool_fixture(inout pool, sink pending);
+            false
+        },
+        StoragePoolTryReadbackOutcome::StoragePoolTryReadbackWrongPool(pending) => {
+            quarantine_storage_pool_readback(sink pending);
+            false
+        },
+    };
+    let reused = read_storage_buffer_pool_slot(inout pool, 0, second);
+    let recovered = read_storage_buffer_pool_slot(inout pool, middle_slot, first);
+    let discarded_load = discard_pool_fixture(inout pool, middle_slot, first, false);
+    let discarded_consumer = discard_pool_fixture(inout pool, middle_slot, second, true);
+    let reused_after_discard = read_storage_buffer_pool_slot(inout pool, middle_slot, first);
+    let closed = close_pool_fixture(sink pool);
+    first_read
+        && within_budget
+        && last_read
+        && busy
+        && load_ready
+        && load_still_ready
+        && polled
+        && ready
+        && consumer_busy
+        && failed
+        && reused == Result::Ok(second_word)
+        && recovered == Result::Ok(first_word)
+        && discarded_load
+        && discarded_consumer
+        && reused_after_discard == Result::Ok(first_word)
+        && closed == Result::Ok(())
+}
+
+fn close_pool_fixture(
+    sink pool: StorageBufferPool
+) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    match close_storage_buffer_pool(sink pool) {
+        StoragePoolCloseOutcome::StoragePoolClosed(result) => result,
+        StoragePoolCloseOutcome::StoragePoolCloseDeferred(pool) => {
+            quarantine_storage_buffer_pool(sink pool);
+            Result::Err(StorageNativeError::StoragePoolSlotBusy)
+        },
+    }
+}
+
+fn discard_pool_fixture(
+    inout pool: StorageBufferPool,
+    slot: u32,
+    range: StorageBufferRange,
+    submit: bool
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let pending = match begin_storage_pool_readback(inout pool, slot, range) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return false,
+    };
+    let pending = if submit {
+        match submit_storage_pool_consumer(inout pool, sink pending) {
+            StoragePoolSubmitOutcome::StoragePoolConsumerSubmitted(pending) => pending,
+            StoragePoolSubmitOutcome::StoragePoolSubmitFailed(_) => return false,
+            StoragePoolSubmitOutcome::StoragePoolSubmitWrongPool(pending) => {
+                quarantine_storage_pool_readback(sink pending);
+                return false;
+            },
+        }
+    } else {
+        pending
+    };
+    match discard_storage_pool_readback(inout pool, sink pending) {
+        StoragePoolDiscardOutcome::StoragePoolDiscarded(result) => result == Result::Ok(()),
+        StoragePoolDiscardOutcome::StoragePoolDiscardWrongPool(pending) => {
+            quarantine_storage_pool_readback(sink pending);
+            false
+        },
+    }
+}
+
+fn finish_pool_fixture(
+    inout pool: StorageBufferPool,
+    sink pending: PendingStoragePoolReadback
+) -> Option[u64] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    match finish_storage_pool_readback(inout pool, sink pending) {
+        StoragePoolReadbackOutcome::StoragePoolReadbackFinished(Result::Ok(word)) =>
+            Option::Some(word),
+        StoragePoolReadbackOutcome::StoragePoolReadbackFinished(Result::Err(_)) => Option::None,
+        StoragePoolReadbackOutcome::StoragePoolReadbackWrongPool(pending) => {
+            quarantine_storage_pool_readback(sink pending);
+            Option::None
+        },
+    }
+}
+
+fn directstorage_fiber_readback(
+    port: IocpPort,
+    in path: Str,
+    in sdk_path: Str,
+    range: StorageBufferRange,
+    expected: Option[u64],
+    reload: Option[(StorageBufferRange, u64)]
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let generation = 17;
+    let fiber = 31;
+    let unrelated = 42;
+    let mut dispatcher = iocp_dispatcher_new(port, 1);
+    let mut scheduler = scheduler_new();
+    scheduler_spawn(inout scheduler, unrelated);
+    let pending = match begin_agility_storage_file_readback(
+        inout dispatcher,
+        inout scheduler,
+        fiber,
+        generation,
+        in path,
+        range,
+        AGILITY_SDK_VERSION,
+        in sdk_path
+    ) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return false,
+    };
+    let mut pending = match finish_storage_file_readback(sink pending) {
+        StorageFileReadbackOutcome::StorageReadbackPending(pending) => pending,
+        StorageFileReadbackOutcome::StorageReadbackFinished(_) => return false,
+    };
+    if poll_storage_file_readback(
+        inout pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    )
+        != Result::Ok(true)
+    {
+        let _ = discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler);
+        return false;
+    }
+    let unrelated_ready = match scheduler_pop_ready(inout scheduler) {
+        Option::Some(entry) => entry.fiber_id == unrelated,
+        Option::None => false,
+    };
+    let event = match scheduler_pop_ready(inout scheduler) {
+        Option::Some(entry) if entry.fiber_id == fiber => Option::Some(entry.event),
+        _ => Option::None,
+    };
+    let readback = match complete_storage_file_load(sink pending) {
+        StorageFileLoadOutcome::StorageFileLoadReady(asset) => {
+            let (asset, draw_ok) = match (sdk_path.len() != 0, expected) {
+                (true, Option::Some(word)) => match draw_resident_acceptance(sink asset, word) {
+                    Result::Ok(value) => value,
+                    Result::Err(_) => return false,
+                },
+                _ => (asset, true),
+            };
+            let (asset, graph_ok) = match read_resident_in_graph(sink asset, range, expected) {
+                Result::Ok(value) => value,
+                Result::Err(_) => return false,
+            };
+            let (asset, reads_ok) = match read_resident_twice(sink asset, expected) {
+                Result::Ok(value) => value,
+                Result::Err(_) => return false,
+            };
+            let reloaded = match reload {
+                Option::Some((range, word)) =>
+                    storage_reload_roundtrip(
+                        sink asset,
+                        inout dispatcher,
+                        inout scheduler,
+                        fiber,
+                        wrapping_add(generation, 1),
+                        range,
+                        word
+                    ),
+                Option::None => evict_acceptance_asset(sink asset),
+            };
+            draw_ok && graph_ok && reads_ok && reloaded && match event {
+                Option::Some(FiberEvent::IoOk(_)) => true,
+                _ => false,
+            }
+        },
+        StorageFileLoadOutcome::StorageFileLoadFailed(StorageNativeError::RequestFailed(status)) =>
+            match (expected, event)
+        {
+            (Option::None, Option::Some(FiberEvent::IoErr(errno))) => errno == wrapping_u32(status),
+            _ => false,
+        },
+        StorageFileLoadOutcome::StorageFileLoadFailed(_) => false,
+        StorageFileLoadOutcome::StorageFileLoadPending(pending) => {
+            let _ = discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler);
+            false
+        },
+    };
+    unrelated_ready && readback && scheduler_is_idle(in scheduler)
+}
+
+fn read_resident_in_graph(
+    sink asset: ResidentStorageFileBuffer,
+    range: StorageBufferRange,
+    expected: Option[u64]
+) -> Result[(ResidentStorageFileBuffer, bool), Unit] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let source = 0;
+    let scratch = 1;
+    let readback = 2;
+    let producer = 0;
+    let consumer = 1;
+    let terminal = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphDevice,
+        bytes: widen_u64(range.buffer_bytes)
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphDevice,
+        bytes: TEXEL_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_BYTES
+    });
+    let mut copies = ChunkSeq::new[BufferGraphCopyPass]();
+    copies.push(BufferGraphCopyPass {
+        queue: producer,
+        source: source,
+        destination: scratch,
+        source_offset: range.read_offset,
+        destination_offset: 0,
+        bytes: TEXEL_BYTES
+    });
+    copies.push(BufferGraphCopyPass {
+        queue: consumer,
+        source: scratch,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: TEXEL_BYTES
+    });
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: producer, tag: STREAM_EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: producer, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand {
+        queue: consumer,
+        tag: STREAM_WAIT,
+        a: widen_u64(producer),
+        b: terminal
+    });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    match execute_storage_buffer_copy_graph(
+        sink asset,
+        source,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in copies.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    ) {
+        StorageBufferGraphOutcome::StorageBufferGraphRetained(retained, result) => {
+            let read_ok = match result {
+                Result::Ok(word) => expected == Option::Some(word),
+                Result::Err(_) => false,
+            };
+            let signaled = signals.len() == 2
+                && signals.try_get(0)
+                    == Option::Some(ObservedQueueSignal { queue: producer, value: terminal })
+                && signals.try_get(1)
+                    == Option::Some(ObservedQueueSignal { queue: consumer, value: terminal });
+            Result::Ok((retained, read_ok && signaled))
+        },
+        StorageBufferGraphOutcome::StorageBufferGraphQuarantined(_) => Result::Err(()),
+    }
+}
+
+fn read_resident_twice(
+    sink asset: ResidentStorageFileBuffer,
+    expected: Option[u64]
+) -> Result[(ResidentStorageFileBuffer, bool), Unit] eff [Ffi[IgnisWin32]] {
+    let (asset, first) = match read_resident_storage_buffer(sink asset) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Result::Err(()),
+    };
+    let pending = match begin_resident_storage_readback(sink asset) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return Result::Err(()),
+    };
+    let polled = match poll_resident_storage_readback(in pending) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let (asset, second) = match finish_resident_storage_readback(sink pending) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Result::Err(()),
+    };
+    Result::Ok((asset, polled && expected == Option::Some(first) && first == second))
+}
+
+fn evict_acceptance_asset(sink asset: ResidentStorageFileBuffer) -> bool eff [Ffi[IgnisWin32]] {
+    match evict_resident_storage_buffer(sink asset) {
+        StorageFileEvictionOutcome::StorageFileEvicted(Result::Ok(_)) => true,
+        StorageFileEvictionOutcome::StorageFileEvicted(Result::Err(_)) => false,
+        StorageFileEvictionOutcome::StorageFileEvictionDeferred(_, retained) => {
+            quarantine_storage_file_buffer(sink retained);
+            false
+        },
+    }
+}
+
+fn storage_reload_roundtrip(
+    sink asset: ResidentStorageFileBuffer,
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState,
+    fiber: u64,
+    generation: u64,
+    range: StorageBufferRange,
+    word: u64
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let mut pending = match reload_resident_storage_buffer(
+        sink asset,
+        inout dispatcher,
+        inout scheduler,
+        fiber,
+        generation,
+        range
+    ) {
+        StorageFileReloadOutcome::StorageFileReloadSubmitted(pending) => pending,
+        StorageFileReloadOutcome::StorageFileReloadDeferred(_, retained)
+        | StorageFileReloadOutcome::StorageFileReloadRejected(_, retained) => {
+            let _ = evict_acceptance_asset(sink retained);
+            return false;
+        },
+        StorageFileReloadOutcome::StorageFileReloadFailed(_) => return false,
+    };
+    if poll_storage_file_readback(
+        inout pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    )
+        != Result::Ok(true)
+    {
+        let _ = discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler);
+        return false;
+    }
+    let ready = match scheduler_pop_ready(inout scheduler) {
+        Option::Some(entry) if entry.fiber_id == fiber => match entry.event {
+            FiberEvent::IoOk(_) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+    match finish_storage_file_readback(sink pending) {
+        StorageFileReadbackOutcome::StorageReadbackFinished(result) =>
+            ready && result == Result::Ok(word),
+        StorageFileReadbackOutcome::StorageReadbackPending(pending) => {
+            let _ = discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler);
+            false
+        },
+    }
+}
+
+fn verify_storage_table_fallback(
+    in path: Str,
+    in sdk_path: Str,
+    compressed_size: u32,
+    mip: StorageTextureMip,
+    in primary: Slice[u8],
+    expected: u64
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let tagged = match compile_native_dxc(
+        DxcStage::DxcComputeCompatible,
+        in TAGGED_TABLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return false,
+    };
+    let mut session = match open_storage_texture_session_with_heap_policy(
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        StorageHeapPolicy::DescriptorTablesOnly
+    ) {
+        Result::Ok(session) => session,
+        Result::Err(_) => return false,
+    };
+    let no_fallback = ChunkSeq::new[u8]();
+    let rejected = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        compressed_size,
+        mip,
+        in primary,
+        in no_fallback.as_slice()
+    );
+    let readback = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        compressed_size,
+        mip,
+        in primary,
+        in tagged.dxil.as_slice()
+    );
+    let closed = close_storage_texture_session(sink session);
+    rejected
+        == Result::Err(StorageNativeError::ShaderSamplingFailed(
+            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+        ))
+        && readback == Result::Ok(wrapping_add(expected, TABLE_READBACK_TAG))
+        && closed == Result::Ok(())
+}
+
+const STREAMED_MATERIAL: u64 = 0x013b0000008c00d2;
+
+fn load_session_mip(
+    inout session: StorageTextureSession,
+    in path: Str,
+    offset: u64,
+    bytes: u32,
+    mip: StorageTextureMip,
+    in primary: Slice[u8],
+    in table: Slice[u8]
+) -> Option[ResidentStorageFileTexture] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let port = match iocp_new_checked() {
+        Result::Ok(port) => port,
+        Result::Err(_) => return Option::None,
+    };
+    let mut dispatcher = iocp_dispatcher_new(port, 1);
+    let mut scheduler = scheduler_new();
+    let pending = match begin_session_storage_texture_load(
+        inout session,
+        inout dispatcher,
+        inout scheduler,
+        1,
+        1,
+        in path,
+        offset,
+        bytes,
+        mip,
+        in primary,
+        in table
+    ) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => {
+            iocp_close(in port);
+            return Option::None;
+        },
+    };
+    let loaded = match stream_texture(
+        sink pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    ) {
+        StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => Option::Some(texture),
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(_) => Option::None,
+        StorageTextureLoadOutcome::StorageTextureLoadPending(pending) => {
+            let _ = discard_storage_texture_load(sink pending, inout dispatcher, inout scheduler);
+            Option::None
+        },
+    };
+    iocp_close(in port);
+    loaded
+}
+
+fn check_session_mip(
+    sink texture: ResidentStorageFileTexture,
+    expected: u64
+) -> bool eff [Ffi[IgnisWin32]] {
+    match read_resident_storage_texture(sink texture) {
+        Result::Ok((texture, value)) => retire_test_texture(sink texture) && value == expected,
+        Result::Err(_) => false,
+    }
+}
+
+// Keep two different textures resident across a graph dispatch, retire the
+// first and reuse its descriptors while the second still owns its table.
+fn overlapping_session_mips(
+    inout session: StorageTextureSession,
+    in path: Str,
+    first_bytes: u32,
+    second_bytes: u32,
+    mip: StorageTextureMip,
+    in direct: Slice[u8],
+    in table: Slice[u8],
+    in graph: Slice[u8],
+    expected: u64,
+    direct_supported: bool
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let empty = ChunkSeq::new[u8]();
+    let first = match load_session_mip(
+        inout session,
+        in path,
+        0,
+        first_bytes,
+        mip,
+        in direct,
+        in table
+    ) {
+        Option::Some(texture) => texture,
+        Option::None => return false,
+    };
+    let second = match load_session_mip(
+        inout session,
+        in path,
+        widen_u64(first_bytes),
+        second_bytes,
+        mip,
+        in empty.as_slice(),
+        in table
+    ) {
+        Option::Some(texture) => texture,
+        Option::None => {
+            let _ = retire_test_texture(sink first);
+            return false;
+        },
+    };
+    let dispatch = !direct_supported
+        || shared_heap_compute_roundtrip(
+            inout session,
+            in graph,
+            in path,
+            Option::None,
+            Option::None,
+            false
+        )
+            == Result::Ok(SHARED_GRAPH_OUTPUT);
+    let first_read = check_session_mip(sink first, expected);
+    let third_read = match load_session_mip(
+        inout session,
+        in path,
+        0,
+        first_bytes,
+        mip,
+        in direct,
+        in table
+    ) {
+        Option::Some(texture) => check_session_mip(sink texture, expected),
+        Option::None => false,
+    };
+    let second_read = check_session_mip(sink second, SHARED_GRAPH_BIAS);
+    let peak_pairs = 2;
+    dispatch
+        && first_read
+        && second_read
+        && third_read
+        && storage_texture_descriptor_pairs(in session) == peak_pairs
+}
+
+fn directstorage_shader_roundtrip(
+    in path: Str,
+    in sdk_path: Str,
+    require_direct_heap: bool,
+    decompression_policy: StorageGDeflatePolicy
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let compiled = match compile_native_dxc(
+        DxcStage::DxcComputeCompatible,
+        in SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let Option::Some(material) = streamed_material_shader() else {
+        return SHADER_COMPILE_ERROR;
+    };
+    let decoder = match compile_native_dxc(DxcStage::DxcCompute, in material.as_str(), in "main") {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let bindless = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in DIRECT_HEAP_SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let reversed = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in REVERSED_SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let compute = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in SHARED_COMPUTE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let graph_compute = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in SHARED_GRAPH_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let raw_compute = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in RAW_GRAPH_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 0, slice: 0 },
+        width: 1,
+        height: 1,
+        read_x: 0,
+        read_y: 0,
+    };
+    let expected = 81985529216486895;
+    let mut texel = ChunkSeq::new[u8]();
+    texel.resize(TEXEL_BYTES, 0);
+    texel.try_write_u64_le(0, expected);
+    let compressed = match compress_storage_gdeflate(in texel.as_slice()) {
+        Result::Ok(value) => value,
+        _ => return COMPRESSION_ERROR,
+    };
+    texel.try_write_u64_le(0, SHARED_GRAPH_BIAS);
+    let compressed_bias = match compress_storage_gdeflate(in texel.as_slice()) {
+        Result::Ok(value) => value,
+        _ => return COMPRESSION_ERROR,
+    };
+    let mut payload = ChunkSeq::new[u8]();
+    payload.extend(in compressed.as_slice());
+    payload.extend(in compressed_bias.as_slice());
+    create_new(in path, in payload.as_slice());
+    let result = probe_storage_shader_readback(
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in compiled.dxil.as_slice()
+    );
+    let mut session = match open_storage_texture_session_with_policies(
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        StorageHeapPolicy::PreferDirectHeap,
+        decompression_policy
+    ) {
+        Result::Ok(session) => session,
+        Result::Err(_) => {
+            remove_file(in path);
+            return SHADER_READBACK_ERROR;
+        },
+    };
+    let no_primary = ChunkSeq::new[u8]();
+    let decoded = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        in decoder.dxil.as_slice(),
+        in no_primary.as_slice()
+    );
+    let indexed = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        in no_primary.as_slice()
+    );
+    let automatic = execute_storage_texture_shader(
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in bindless.dxil.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    let selected_table = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        in no_primary.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    let dispatched = dispatch_shared_heap_word(inout session, in compute.dxil.as_slice());
+    let overlap = overlapping_session_mips(
+        inout session,
+        in path,
+        wrapping_u32(compressed.len()),
+        wrapping_u32(compressed_bias.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        in compiled.dxil.as_slice(),
+        in graph_compute.dxil.as_slice(),
+        expected,
+        indexed == Result::Ok(expected)
+    );
+    let planned = shared_heap_compute_roundtrip(
+        inout session,
+        in graph_compute.dxil.as_slice(),
+        in path,
+        Option::None,
+        Option::None,
+        false
+    );
+    let stream_range = StorageBufferRange {
+        file_offset: 0,
+        file_bytes: wrapping_u32(compressed.len()),
+        buffer_bytes: wrapping_u32(TEXEL_BYTES),
+        read_offset: 0,
+        gdeflate: true
+    };
+    let mut past_eof = stream_range;
+    past_eof.file_offset = payload.len();
+    let failed = match shared_heap_compute_roundtrip(
+        inout session,
+        in graph_compute.dxil.as_slice(),
+        in path,
+        Option::Some(past_eof),
+        Option::None,
+        false
+    ) {
+        Result::Err(StorageNativeError::RequestFailed(_)) => true,
+        _ => false,
+    };
+    let streamed = shared_heap_compute_roundtrip(
+        inout session,
+        in graph_compute.dxil.as_slice(),
+        in path,
+        Option::Some(stream_range),
+        Option::None,
+        false
+    );
+    let raw_upload = shared_heap_compute_roundtrip(
+        inout session,
+        in raw_compute.dxil.as_slice(),
+        in path,
+        Option::None,
+        Option::None,
+        true
+    );
+    let raw_stream = shared_heap_compute_roundtrip(
+        inout session,
+        in raw_compute.dxil.as_slice(),
+        in path,
+        Option::Some(stream_range),
+        Option::None,
+        true
+    );
+    let mut bias_range = stream_range;
+    bias_range.file_offset = compressed.len();
+    bias_range.file_bytes = wrapping_u32(compressed_bias.len());
+    let batch_failed = match shared_heap_compute_roundtrip(
+        inout session,
+        in raw_compute.dxil.as_slice(),
+        in path,
+        Option::Some(stream_range),
+        Option::Some(past_eof),
+        true
+    ) {
+        Result::Err(StorageNativeError::RequestFailed(_)) => true,
+        _ => false,
+    };
+    let batch_stream = shared_heap_compute_roundtrip(
+        inout session,
+        in raw_compute.dxil.as_slice(),
+        in path,
+        Option::Some(stream_range),
+        Option::Some(bias_range),
+        true
+    );
+    let reused = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    // The texture keeps its own references to the device, heap and retirement
+    // fence. Closing the owner must leave its last published SRV usable.
+    let retained = load_session_mip(
+        inout session,
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    let closed = close_storage_texture_session(sink session);
+    let retained_read = match retained {
+        Option::Some(texture) => check_session_mip(sink texture, expected),
+        Option::None => false,
+    };
+    let rejected = execute_storage_texture_shader(
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in reversed.dxil.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    let policy_fallback = verify_storage_table_fallback(
+        in path,
+        in sdk_path,
+        wrapping_u32(compressed.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        expected
+    );
+    remove_file(in path);
+    if result == Result::Ok(expected)
+        && overlap
+        && retained_read
+        && (decoded == Result::Ok(STREAMED_MATERIAL)
+            || !require_direct_heap
+                && decoded
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && (indexed == Result::Ok(expected)
+            || !require_direct_heap
+                && indexed
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && automatic == Result::Ok(expected)
+        && selected_table == Result::Ok(expected)
+        && (dispatched == Result::Ok(SHARED_COMPUTE_OUTPUT)
+            || !require_direct_heap
+                && dispatched
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && (planned == Result::Ok(SHARED_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && planned
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && failed
+        && batch_failed
+        && (batch_stream == Result::Ok(RAW_STORAGE_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && batch_stream
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && (streamed == Result::Ok(SHARED_STORAGE_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && streamed
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && (raw_upload == Result::Ok(RAW_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && raw_upload
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && (raw_stream == Result::Ok(RAW_STORAGE_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && raw_stream
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && reused == Result::Ok(expected)
+        && policy_fallback
+        && closed == Result::Ok(())
+        && rejected
+            == Result::Err(
+                StorageNativeError::ShaderSamplingFailed(ShaderDeliveryError::DeliveryInvalidInput)
+            )
+    {
+        0
+    } else {
+        SHADER_READBACK_ERROR
+    }
+}
+
+fn shared_heap_compute_roundtrip(
+    inout session: StorageTextureSession,
+    in shader: Slice[u8],
+    in path: Str,
+    stream: Option[StorageBufferRange],
+    second_stream: Option[StorageBufferRange],
+    raw: bool
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let compute_queue = 0;
+    let readback_queue = 1;
+    let first_output = 0;
+    let second_output = 1;
+    let readback = 2;
+    let input = 3;
+    let bias = 4;
+    let terminal = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphCompute,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    for _ in 0..readback {
+        resources.push(BufferGraphResource {
+            allocation: BufferGraphAllocation::BufferGraphUnordered,
+            bytes: SHARED_GRAPH_BYTES
+        });
+    }
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: match stream {
+            Option::Some(_) => BufferGraphAllocation::BufferGraphDevice,
+            Option::None => BufferGraphAllocation::BufferGraphUpload(SHARED_GRAPH_INPUT),
+        },
+        bytes: TEXEL_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: match second_stream {
+            Option::Some(_) => BufferGraphAllocation::BufferGraphDevice,
+            Option::None => BufferGraphAllocation::BufferGraphUpload(SHARED_GRAPH_BIAS),
+        },
+        bytes: TEXEL_BYTES
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    for output in first_output..wrapping_add(second_output, 1) {
+        passes.push(BufferGraphPass::BoundBufferCompute(BufferGraphComputePass {
+            queue: compute_queue,
+            output: output,
+            output_root: 0,
+            groups_x: 1,
+            groups_y: 1,
+            groups_z: 1
+        }));
+    }
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: readback_queue,
+        source: first_output,
+        destination: readback,
+        source_offset: SHARED_GRAPH_STRIDE,
+        destination_offset: 0,
+        bytes: TEXEL_BYTES
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand { queue: readback_queue, tag: STREAM_WAIT, a: 0, b: terminal });
+    commands.push(CopyPlanCommand { queue: readback_queue, tag: STREAM_EXECUTE, a: 2, b: 0 });
+    commands.push(CopyPlanCommand { queue: readback_queue, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let input_stride = if raw {
+        SHARED_GRAPH_RAW_BUFFER_STRIDE
+    } else {
+        TEXEL_BYTES
+    };
+    let output_stride = if raw {
+        SHARED_GRAPH_RAW_BUFFER_STRIDE
+    } else {
+        SHARED_GRAPH_STRIDE
+    };
+    let binding = SharedGraphInput { resource: input, stride: input_stride };
+    let bias_binding = SharedGraphInput { resource: bias, stride: input_stride };
+    let result = match stream {
+        Option::Some(range) => {
+            let mut additional = ChunkSeq::new[SharedGraphInput]();
+            let mut streamed = ChunkSeq::new[StorageGraphInput]();
+            streamed.push(StorageGraphInput { view: binding, range: range });
+            if let Option::Some(range) = second_stream {
+                streamed.push(StorageGraphInput { view: bias_binding, range: range });
+            } else {
+                additional.push(bias_binding);
+            }
+            execute_storage_heap_compute_graph_batch(
+                inout session,
+                in path,
+                in streamed.as_slice(),
+                in shader,
+                output_stride,
+                in additional.as_slice(),
+                in queues.as_slice(),
+                in resources.as_slice(),
+                in passes.as_slice(),
+                in commands.as_slice(),
+                in batches.as_slice(),
+                in barriers.as_slice(),
+                readback,
+                inout signals
+            )
+        },
+        Option::None => {
+            let mut inputs = ChunkSeq::new[SharedGraphInput]();
+            inputs.push(binding);
+            inputs.push(bias_binding);
+            execute_shared_heap_compute_graph_with_inputs(
+                inout session,
+                in shader,
+                output_stride,
+                in inputs.as_slice(),
+                in queues.as_slice(),
+                in resources.as_slice(),
+                in passes.as_slice(),
+                in commands.as_slice(),
+                in batches.as_slice(),
+                in barriers.as_slice(),
+                readback,
+                inout signals
+            )
+        },
+    };
+    if let Result::Err(StorageNativeError::RequestFailed(_)) = result {
+        if signals.len() != 0 {
+            return Result::Err(StorageNativeError::Device(FenceProbeError::UnsupportedCopyPlan));
+        }
+    }
+    let word = result?;
+    if signals.len() != queues.len() {
+        return Result::Err(StorageNativeError::Device(FenceProbeError::UnsupportedCopyPlan));
+    }
+    Result::Ok(word)
+}
+
+fn gpu_trace_stdout(in path: Slice[u8]) -> bool {
+    path.len() == 1 && path.try_get(0) == Option::Some(GPU_TRACE_STDOUT)
+}
+
+fn texture_graph_roundtrip(
+    in sdk_path: Str,
+    producer_kind: BufferGraphQueueKind,
+    consumer_kind: BufferGraphQueueKind,
+    in trace_path: Slice[u8]
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let pitch = 256;
+    let expected = 81985529216486895;
+    let upload = 0;
+    let texture = 1;
+    let scratch = 2;
+    let readback = 3;
+    let producer = 0;
+    let consumer = 1;
+    let terminal = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue { kind: producer_kind, initial_fence: 0 });
+    queues.push(BufferGraphQueue { kind: consumer_kind, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUpload(expected),
+        bytes: pitch
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphTexel(TextureSubresource {
+            mip: 1,
+            slice: 1
+        }),
+        bytes: TEXEL_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphDevice,
+        bytes: pitch
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_BYTES
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: producer,
+        texture: texture,
+        buffer: upload,
+        direction: BufferGraphTextureDirection::BufferToTexture
+    }));
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: consumer,
+        texture: texture,
+        buffer: scratch,
+        direction: BufferGraphTextureDirection::TextureToBuffer
+    }));
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: consumer,
+        source: scratch,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: TEXEL_BYTES
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: producer, tag: STREAM_EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: producer, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand {
+        queue: consumer,
+        tag: STREAM_WAIT,
+        a: widen_u64(producer),
+        b: terminal
+    });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_EXECUTE, a: 2, b: 0 });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    if trace_path.len() != 0 {
+        let mut selected = ChunkSeq::new[u64]();
+        for i in 0..passes.len() {
+            selected.push(i);
+        }
+        let (word, timings) = match execute_agility_profiled_transfer_graph(
+            AGILITY_SDK_VERSION,
+            in sdk_path,
+            in selected.as_slice(),
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in passes.as_slice(),
+            in commands.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice(),
+            readback,
+            inout signals
+        ) {
+            Result::Ok(profile) => profile,
+            Result::Err(_) => return false,
+        };
+        if word != expected || signals.len() != 2 || timings.len() != selected.len() {
+            return false;
+        }
+        let encoded = encode_graph_pass_timings(in timings.as_slice());
+        if gpu_trace_stdout(in trace_path) {
+            write_stdout(in encoded.as_slice());
+        } else {
+            append_path(in trace_path, in encoded.as_slice());
+        }
+        return true;
+    }
+    match execute_agility_transfer_graph(
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        false,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    ) {
+        Result::Ok(word) => word == expected && signals.len() == 2,
+        Result::Err(_) => false,
+    }
+}
+
+const CLIP_ONE: u32 = 0x3f800000;
+const CLIP_LEFT: u32 = 0xbf800000;
+const CLIP_HALF: u32 = 0x3f000000;
+const OUTSIDE_RIGHT: u32 = 0x40000000;
+const MESHLET_FIRST_PIXEL: u64 = 0x3f00000000000001;
+const MESHLET_LAST_PIXEL: u64 = 0x3f00000000000021;
+
+fn clip_point(x: u32, y: u32) -> ClipVertex {
+    ClipVertex { x_bits: x, y_bits: y, z_bits: CLIP_HALF, w_bits: CLIP_ONE }
+}
+
+fn meshlet_case(
+    inout graph: NativeWorkGraph,
+    left: u32,
+    right: u32,
+    depth: u32,
+    visible: bool
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let width = widen_u64(MESH_TARGET_WIDTH);
+    let height = widen_u64(MESH_TARGET_HEIGHT);
+    let Option::Some(history) = new_depth_pyramid(width, height) else {
+        return false;
+    };
+    let mut pyramid = history;
+    let mut samples = ChunkSeq::new[u32]();
+    let count = wrapping_mul(width, height);
+    samples.resize(count, 0);
+    samples.try_set(wrapping_sub(count, 1), depth);
+    if !refresh_depth(inout pyramid, in samples.as_slice()) {
+        return false;
+    }
+    let bounds = DepthBounds { left: 0, top: 0, right: width, bottom: height };
+    let mut bytes = ChunkSeq::new[u8]();
+    if !append_depth_meshlet(
+        inout bytes,
+        in pyramid,
+        bounds,
+        clip_point(left, CLIP_ONE),
+        clip_point(right, CLIP_ONE),
+        clip_point(left, CLIP_LEFT),
+        clip_point(right, CLIP_LEFT)
+    ) {
+        return false;
+    }
+    let extent = MeshWorkGraphExtent { width: MESH_TARGET_WIDTH, height: MESH_TARGET_HEIGHT };
+    verify_mesh_plan(
+        inout graph,
+        in bytes.as_slice(),
+        1,
+        extent,
+        if visible { MESHLET_FIRST_PIXEL } else { 0 },
+        if visible { MESHLET_LAST_PIXEL } else { 0 }
+    )
+}
+
+fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]] {
+    let width = widen_u64(MESH_TARGET_WIDTH);
+    let height = widen_u64(MESH_TARGET_HEIGHT);
+    let extent = MeshWorkGraphExtent { width: MESH_TARGET_WIDTH, height: MESH_TARGET_HEIGHT };
+    let bounds = DepthBounds { left: 0, top: 0, right: width, bottom: height };
+    let Option::Some(history) = new_depth_pyramid(width, height) else {
+        return false;
+    };
+    let mut pyramid = history;
+    let mut records = ChunkSeq::new[u8]();
+    let mut instances = motion_tiles();
+    let mut pixels = ChunkSeq::new[u64]();
+    append_motion(inout instances, Motion { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 1.0 });
+    // A half-depth occluder hides a far quad. An empty target must
+    // invalidate that occlusion and allow the far quad on the next pass.
+    for pass_index in 0..3 {
+        let dt: f32 = if pass_index < 2 { 0.5 } else { 0.0 };
+        if !integrate_kinematics(inout instances, dt) {
+            return false;
+        }
+        let z = match motion_position(in instances, 0) {
+            Option::Some((_, _, depth)) => to_bits_f32(depth),
+            Option::None => return false,
+        };
+        let expected = if pass_index == 0 { CLIP_HALF } else { CLIP_ONE };
+        if z != expected {
+            return false;
+        }
+        records.resize(0, 0);
+        let appended = append_depth_meshlet(
+            inout records,
+            in pyramid,
+            bounds,
+            ClipVertex { x_bits: CLIP_LEFT, y_bits: CLIP_ONE, z_bits: z, w_bits: CLIP_ONE },
+            ClipVertex { x_bits: CLIP_ONE, y_bits: CLIP_ONE, z_bits: z, w_bits: CLIP_ONE },
+            ClipVertex { x_bits: CLIP_LEFT, y_bits: CLIP_LEFT, z_bits: z, w_bits: CLIP_ONE },
+            ClipVertex { x_bits: CLIP_ONE, y_bits: CLIP_LEFT, z_bits: z, w_bits: CLIP_ONE }
+        );
+        if !appended {
+            return false;
+        }
+        if let Result::Err(_) = execute_mesh_frame(
+            inout graph,
+            in records.as_slice(),
+            1,
+            extent,
+            inout pixels
+        ) {
+            return false;
+        }
+        if !refresh_mesh_depth(inout pyramid, width, height, in pixels.as_slice()) {
+            return false;
+        }
+        for i in 0..pixels.len() {
+            let covered = pixels.try_get(i).unwrap_or(0) != 0;
+            if covered != (pass_index != 1) {
+                return false;
+            }
+        }
+    }
+    // Shrink and restore the same graph. A retired target must not leak
+    // either its dimensions or its pixel tail into the new readback.
+    let tiny = MeshWorkGraphExtent { width: 1, height: 1 };
+    if let Result::Err(_) = execute_mesh_frame(
+        inout graph,
+        in records.as_slice(),
+        1,
+        tiny,
+        inout pixels
+    ) {
+        return false;
+    }
+    if pixels.len() != 1 || pixels.try_get(0).unwrap_or(0) == 0 {
+        return false;
+    }
+    if let Result::Err(_) = execute_mesh_frame(
+        inout graph,
+        in records.as_slice(),
+        1,
+        extent,
+        inout pixels
+    ) {
+        return false;
+    }
+    pixels.len() == wrapping_mul(width, height)
+        && pixels.try_get(wrapping_sub(pixels.len(), 1)).unwrap_or(0) != 0
+}
+
+fn meshlet_acceptance(
+    in sdk_path: Str,
+    in root: Slice[u8]
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let mesh = match compile_native_dxc(DxcStage::DxcLibrary, in MESHLET_GRAPH, in "") {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let pixel = match compile_native_dxc(
+        DxcStage::DxcPixel,
+        in MESHLET_GRAPH,
+        in MESH_PIXEL_EXPORT
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let mut graph = match open_native_mesh_work_graph_with_limit(
+        MESH_PREVIEW_SDK,
+        in sdk_path,
+        true,
+        in mesh.dxil.as_slice(),
+        in pixel.dxil.as_slice(),
+        in root,
+        in MESH_EXPORT,
+        in MESH_PIXEL_EXPORT,
+        in MESH_GRAPH_NAME,
+        MESH_BATCH_RECORDS
+    ) {
+        Result::Ok(graph) => graph,
+        Result::Err(_) => return SHADER_READBACK_ERROR,
+    };
+    let verified = meshlet_case(inout graph, CLIP_LEFT, CLIP_ONE, CLIP_ONE, true)
+        && meshlet_case(inout graph, CLIP_LEFT, CLIP_ONE, 0, false)
+        && meshlet_case(inout graph, OUTSIDE_RIGHT, OUTSIDE_RIGHT, CLIP_ONE, false)
+        && meshlet_case(inout graph, CLIP_LEFT, CLIP_ONE, CLIP_HALF, true)
+        && mesh_depth_history(inout graph);
+    let released = close_native_work_graph(sink graph);
+    if verified && released == Result::Ok(()) {
+        0
+    } else {
+        SHADER_READBACK_ERROR
+    }
+}
+
+fn mesh_state_acceptance(in sdk_path: Str) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let mesh = match compile_native_dxc(DxcStage::DxcLibrary, in MESH_SOURCE, in "") {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let pixel = match compile_native_dxc(DxcStage::DxcPixel, in MESH_SOURCE, in MESH_PIXEL_EXPORT) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let root = match compile_native_dxc(
+        DxcStage::DxcPixel,
+        in MESH_ROOT_SOURCE,
+        in MESH_PIXEL_EXPORT
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let incompatible = match open_native_mesh_work_graph(
+        MESH_PREVIEW_SDK,
+        in sdk_path,
+        true,
+        in mesh.dxil.as_slice(),
+        in root.dxil.as_slice(),
+        in root.dxil.as_slice(),
+        in MESH_EXPORT,
+        in MESH_PIXEL_EXPORT,
+        in MESH_GRAPH_NAME
+    ) {
+        Result::Ok(graph) => {
+            let _ = close_native_work_graph(sink graph);
+            false
+        },
+        Result::Err(error) => error == ShaderDeliveryError::DeliveryInvalidInput,
+    };
+    let mut graph = match open_native_mesh_work_graph_with_limit(
+        MESH_PREVIEW_SDK,
+        in sdk_path,
+        true,
+        in mesh.dxil.as_slice(),
+        in pixel.dxil.as_slice(),
+        in root.dxil.as_slice(),
+        in MESH_EXPORT,
+        in MESH_PIXEL_EXPORT,
+        in MESH_GRAPH_NAME,
+        MESH_BATCH_RECORDS
+    ) {
+        Result::Ok(graph) => graph,
+        Result::Err(_) => return SHADER_READBACK_ERROR,
+    };
+    let info = native_work_graph_info(in graph);
+    let mut record = ChunkSeq::new[u8]();
+    let empty = execute_native_mesh_work_graph_pixel(inout graph, in record.as_slice());
+    record.resize(widen_u64(MESH_RECORD_BYTES), 0);
+    record.try_write_u32_le(0, MESH_RECORD_DRAW);
+    let drawn = execute_native_mesh_work_graph_pixel(inout graph, in record.as_slice());
+    record.try_write_u32_le(0, 0);
+    let cleared = execute_native_mesh_work_graph_pixel(inout graph, in record.as_slice());
+    let stride = widen_u64(MESH_RECORD_BYTES);
+    let batch_bytes = wrapping_mul(stride, widen_u64(MESH_BATCH_RECORDS));
+    record.resize(batch_bytes, 0);
+    record.try_write_u32_le(stride, MESH_RECORD_DRAW);
+    let extent = MeshWorkGraphExtent { width: MESH_TARGET_WIDTH, height: MESH_TARGET_HEIGHT };
+    let plan_drawn = verify_mesh_plan(
+        inout graph,
+        in record.as_slice(),
+        MESH_BATCH_RECORDS,
+        extent,
+        MESH_PIXEL_VALUE,
+        MESH_LAST_PIXEL
+    );
+    let batch_drawn = execute_native_mesh_work_graph_records(
+        inout graph,
+        in record.as_slice(),
+        MESH_BATCH_RECORDS
+    );
+    let pixel_count = wrapping_mul(widen_u64(extent.width), widen_u64(extent.height));
+    let target_drawn = match execute_native_mesh_work_graph_target(
+        inout graph,
+        in record.as_slice(),
+        MESH_BATCH_RECORDS,
+        extent
+    ) {
+        Result::Ok(pixels) =>
+            pixels.len() == pixel_count
+                && pixels.try_get(0) == Option::Some(MESH_PIXEL_VALUE)
+                && pixels.try_get(wrapping_sub(pixel_count, 1)) == Option::Some(MESH_LAST_PIXEL),
+        _ => false,
+    };
+    record.try_write_u32_le(stride, 0);
+    let plan_cleared = verify_mesh_plan(
+        inout graph,
+        in record.as_slice(),
+        MESH_BATCH_RECORDS,
+        extent,
+        0,
+        0
+    );
+    let batch_cleared = execute_native_mesh_work_graph_records(
+        inout graph,
+        in record.as_slice(),
+        MESH_BATCH_RECORDS
+    );
+    let target_cleared = match execute_native_mesh_work_graph_target(
+        inout graph,
+        in record.as_slice(),
+        MESH_BATCH_RECORDS,
+        extent
+    ) {
+        Result::Ok(pixels) =>
+            pixels.len() == pixel_count
+                && pixels.try_get(wrapping_sub(pixel_count, 1)) == Option::Some(0),
+        _ => false,
+    };
+    record.resize(wrapping_add(batch_bytes, stride), 0);
+    let above_limit = execute_native_mesh_work_graph_records(
+        inout graph,
+        in record.as_slice(),
+        wrapping_add(MESH_BATCH_RECORDS, 1)
+    );
+    let released = close_native_work_graph(sink graph);
+    if incompatible
+        && info.nodes == MESH_GRAPH_NODE_COUNT
+        && info.entrypoints == 1
+        && info.first_entry_record_bytes == MESH_RECORD_BYTES
+        && empty == Result::Err(ShaderDeliveryError::DeliveryInvalidInput)
+        && drawn == Result::Ok(MESH_PIXEL_VALUE)
+        && cleared == Result::Ok(0)
+        && batch_drawn == Result::Ok(MESH_PIXEL_VALUE)
+        && batch_cleared == Result::Ok(0)
+        && target_drawn
+        && target_cleared
+        && plan_drawn
+        && plan_cleared
+        && above_limit == Result::Err(ShaderDeliveryError::DeliveryInvalidInput)
+        && released == Result::Ok(())
+    {
+        meshlet_acceptance(in sdk_path, in root.dxil.as_slice())
+    } else {
+        SHADER_READBACK_ERROR
+    }
+}
+
+fn warp_fallback_acceptance() -> i32 eff [Ffi[IgnisWin32]] {
+    let primary = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in DIRECT_HEAP_SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let table = match compile_native_dxc(
+        DxcStage::DxcComputeCompatible,
+        in SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    match probe_warp_storage_sampling_uses_direct_heap(
+        in primary.dxil.as_slice(),
+        in table.dxil.as_slice()
+    ) {
+        Result::Ok(false) => 0,
+        Result::Ok(true) => WARP_DIRECT_HEAP_AVAILABLE,
+        Result::Err(_) => SHADER_READBACK_ERROR,
+    }
+}
+
+fn cpu_gdeflate_readback(
+    in path: Str,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let shader = match compile_native_dxc(
+        DxcStage::DxcComputeCompatible,
+        in SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(shader) if shader.status >= 0 => shader,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let expected: u64 = 81985529216486895;
+    let mut texel = ChunkSeq::new[u8]();
+    texel.resize(TEXEL_BYTES, 0);
+    texel.try_write_u64_le(0, expected);
+    let compressed = match compress_storage_gdeflate(in texel.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        _ => return COMPRESSION_ERROR,
+    };
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 0, slice: 0 },
+        width: 1,
+        height: 1,
+        read_x: 0,
+        read_y: 0
+    };
+    let no_primary = ChunkSeq::new[u8]();
+    let size = wrapping_u32(compressed.len());
+    create_new(in path, in compressed.as_slice());
+    let mut strict = match open_storage_texture_session_with_policies(
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        StorageHeapPolicy::DescriptorTablesOnly,
+        StorageGDeflatePolicy::RequireGpu
+    ) {
+        Result::Ok(session) => session,
+        Result::Err(_) => {
+            remove_file(in path);
+            return SHADER_READBACK_ERROR;
+        },
+    };
+    let rejected = match sample_storage_texture(
+        inout strict,
+        in path,
+        0,
+        size,
+        mip,
+        in no_primary.as_slice(),
+        in shader.dxil.as_slice()
+    ) {
+        Result::Err(StorageNativeError::StorageGpuDecompressionUnavailable(flags)) =>
+            (flags & STORAGE_CPU_FALLBACK_FLAG) != 0,
+        _ => false,
+    };
+    let closed = close_storage_texture_session(sink strict);
+    let loaded = probe_storage_shader_readback(
+        in path,
+        0,
+        size,
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in shader.dxil.as_slice()
+    );
+    remove_file(in path);
+    if rejected && closed == Result::Ok(()) && loaded == Result::Ok(expected) {
+        0
+    } else {
+        SHADER_READBACK_ERROR
+    }
+}
+
+fn cpu_gdeflate_acceptance(
+    in path: Str,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs]] {
+    let runtime = match open_storage_cpu_fallback_runtime() {
+        Result::Ok(runtime) => runtime,
+        Result::Err(_) => return SHADER_READBACK_ERROR,
+    };
+    let result = handle Fail[IoError] in {
+        cpu_gdeflate_readback(in path, in sdk_path)
+    } with {
+        return result => result,
+        raise(_error, _) => FILE_ERROR,
+    };
+    if !close_storage_cpu_fallback_runtime(sink runtime) {
+        return SHADER_READBACK_ERROR;
+    }
+    result
+}
+
+pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs]] {
+    if let Option::Some(value) = var_bytes(in WARP_FALLBACK_ENV) {
+        if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
+            return warp_fallback_acceptance();
+        }
+    }
+    let path = match arg(PATH_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return USAGE_ERROR,
+    };
+    if let Option::Some(value) = var_bytes(in TEST_DXR_CAPABILITIES_ENV) {
+        if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
+            return match discover_native_raytracing_capabilities(
+                AGILITY_SDK_VERSION,
+                in path.as_str()
+            ) {
+                Result::Ok(capabilities) if native_dxr_1_2_available(in capabilities) => 0,
+                _ => DXR_CAPABILITIES_ERROR,
+            };
+        }
+    }
+    if let Option::Some(value) = var_bytes(in TEST_CPU_GDEFLATE_ENV) {
+        if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
+            let Option::Some(sdk) = arg(SDK_PATH_ARGUMENT) else {
+                return USAGE_ERROR;
+            };
+            return cpu_gdeflate_acceptance(in path.as_str(), in sdk.as_str());
+        }
+    }
+    if let Option::Some(value) = var_bytes(in MESH_PREVIEW_ENV) {
+        if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
+            return mesh_state_acceptance(in path.as_str());
+        }
+    }
+    handle Fail[IoError] in {
+        let result = directstorage_roundtrip(in path.as_str());
+        let result = if result != 0 {
+            result
+        } else {
+            directstorage_array_roundtrip(in path.as_str())
+        };
+        let result = if result != 0 {
+            result
+        } else {
+            directstorage_chain_roundtrip(in path.as_str())
+        };
+        let result = if result != 0 {
+            result
+        } else {
+            match arg(SDK_PATH_ARGUMENT) {
+                Option::Some(sdk) =>
+                    directstorage_parallel_roundtrip(in path.as_str(), in sdk.as_str()),
+                Option::None => directstorage_parallel_roundtrip(in path.as_str(), in ""),
+            }
+        };
+        if result != 0 {
+            return result;
+        }
+        match arg(SDK_PATH_ARGUMENT) {
+            Option::Some(sdk_path) => {
+                let graphics = graphics_pipeline_roundtrip(
+                    AGILITY_SDK_VERSION,
+                    in sdk_path.as_str()
+                );
+                if graphics != 0 {
+                    return graphics;
+                }
+                let trace_path = match var_bytes(in GPU_TRACE_PATH_ENV) {
+                    Option::Some(path) => path,
+                    Option::None => ChunkSeq::new[u8](),
+                };
+                if trace_path.len() != 0 && !gpu_trace_stdout(in trace_path.as_slice()) {
+                    let empty = ChunkSeq::new[u8]();
+                    write_path(in trace_path.as_slice(), in empty.as_slice());
+                }
+                if !texture_graph_roundtrip(
+                    in sdk_path.as_str(),
+                    BufferGraphQueueKind::BufferGraphCopy,
+                    BufferGraphQueueKind::BufferGraphDirect,
+                    in trace_path.as_slice()
+                )
+                    || !texture_graph_roundtrip(
+                        in sdk_path.as_str(),
+                        BufferGraphQueueKind::BufferGraphDirect,
+                        BufferGraphQueueKind::BufferGraphCopy,
+                        in trace_path.as_slice()
+                    )
+                {
+                    return TEXTURE_GRAPH_ERROR;
+                }
+                let require_direct_heap = match var_bytes(in REQUIRE_DIRECT_HEAP_ENV) {
+                    Option::Some(value) =>
+                        value.len() == 1
+                            && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED),
+                    Option::None => false,
+                };
+                let decompression_policy = match var_bytes(in REQUIRE_GPU_GDEFLATE_ENV) {
+                    Option::Some(value) if value.len() == 1
+                        && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) =>
+                        StorageGDeflatePolicy::RequireGpu,
+                    _ => StorageGDeflatePolicy::RuntimeSelected,
+                };
+                let storage = directstorage_shader_roundtrip(
+                    in path.as_str(),
+                    in sdk_path.as_str(),
+                    require_direct_heap,
+                    decompression_policy
+                );
+                if storage != 0 {
+                    storage
+                } else {
+                    if let Option::Some(cache) = arg(PSDB_PATH_ARGUMENT) {
+                        let cached = compute_roundtrip_with_delivery(
+                            AGILITY_SDK_VERSION,
+                            in sdk_path.as_str(),
+                            in cache.as_str(),
+                            true
+                        );
+                        if cached != 0 {
+                            return cached;
+                        }
+                        let graphics_cached = graphics_roundtrip_with_delivery(
+                            AGILITY_SDK_VERSION,
+                            in sdk_path.as_str(),
+                            in cache.as_str(),
+                            true
+                        );
+                        if graphics_cached != 0 {
+                            return graphics_cached;
+                        }
+                        if let Option::Some(missing) = arg(MISSING_PSDB_ARGUMENT) {
+                            let fallback = compute_roundtrip_with_delivery(
+                                AGILITY_SDK_VERSION,
+                                in sdk_path.as_str(),
+                                in missing.as_str(),
+                                false
+                            );
+                            if fallback != 0 {
+                                return fallback;
+                            }
+                            return graphics_roundtrip_with_delivery(
+                                AGILITY_SDK_VERSION,
+                                in sdk_path.as_str(),
+                                in missing.as_str(),
+                                false
+                            );
+                        }
+                        return 0;
+                    }
+                    let compute = bound_compute_roundtrip(
+                        AGILITY_SDK_VERSION,
+                        in sdk_path.as_str()
+                    );
+                    if compute != 0 {
+                        compute
+                    } else {
+                        match arg(DATABASE_PATH_ARGUMENT) {
+                            Option::Some(database) =>
+                                write_compute_acceptance_database(
+                                    AGILITY_SDK_VERSION,
+                                    in sdk_path.as_str(),
+                                    in database.as_str()
+                                ),
+                            Option::None => 0,
+                        }
+                    }
+                }
+            },
+            Option::None => 0,
+        }
+    } with {
+        return result => result,
+        raise(_error, _resume) => FILE_ERROR,
+    }
+}

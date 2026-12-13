@@ -18,6 +18,7 @@ use @vesper/tool-kit::{
 };
 use self::analysis::{analyze, stable_order};
 use self::chrono::chrono_snapshot;
+use self::gpu_trace::{render_gpu_trace, stream_gpu_trace};
 use self::render::{report_human, report_json};
 use self::snapshot::{
     Fiber, Obligation, STATUS_COMPLETED, Snapshot, at, read_snapshot, snapshot_new, write_snapshot
@@ -42,6 +43,8 @@ const PERCENT_SCALE: u64 = 10;
 
 const FLAG_HELP_LONG: Str = "--help";
 const FLAG_HELP_SHORT: Str = "-h";
+const FLAG_GPU_TRACE: Str = "--gpu-trace";
+const GPU_TRACE_STDIN: Str = "-";
 const FLAG_TRACE: Str = "--trace";
 const FLAG_CHRONO: Str = "--chrono";
 const FLAG_KEY: Str = "--key";
@@ -274,6 +277,8 @@ fn module_snapshot(
 
 // What the arguments ask for.
 struct Options {
+    gpu_trace: ChunkSeq[u8],
+    has_gpu_trace: bool,
     trace: ChunkSeq[u8],
     has_trace: bool,
     chrono: ChunkSeq[u8],
@@ -317,7 +322,9 @@ fn parse_options(
         if is_flag(in a, FLAG_HELP_SHORT) || is_flag(in a, FLAG_HELP_LONG) {
             return Parsed::Help;
         }
-        let takes_value = is_flag(in a, FLAG_TRACE)
+        let is_gpu_trace = is_flag(in a, FLAG_GPU_TRACE);
+        let takes_value = is_gpu_trace
+            || is_flag(in a, FLAG_TRACE)
             || is_flag(in a, FLAG_CHRONO)
             || is_flag(in a, FLAG_KEY)
             || is_flag(in a, FLAG_KEY_FILE)
@@ -335,8 +342,13 @@ fn parse_options(
                 put(inout error, "--chrono may only be specified once");
                 return Parsed::Failed;
             }
+            if is_gpu_trace && o.has_gpu_trace {
+                put(inout error, "--gpu-trace may only be specified once");
+                return Parsed::Failed;
+            }
             if i >= count {
-                if is_trace
+                if is_gpu_trace
+                    || is_trace
                     || is_chrono
                     || is_flag(in a, FLAG_KEY_FILE)
                     || is_flag(in a, FLAG_WRITE_TRACE)
@@ -353,7 +365,10 @@ fn parse_options(
             }
             let value = argument(in args, i);
             i = wrapping_add(i, 1);
-            if is_trace {
+            if is_gpu_trace {
+                o.gpu_trace = value;
+                o.has_gpu_trace = true;
+            } else if is_trace {
                 o.trace = value;
                 o.has_trace = true;
             } else if is_chrono {
@@ -449,6 +464,8 @@ fn run(
     inout error: ChunkSeq[u8]
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut o = Options {
+        gpu_trace: ChunkSeq::new[u8](),
+        has_gpu_trace: false,
         trace: ChunkSeq::new[u8](),
         has_trace: false,
         chrono: ChunkSeq::new[u8](),
@@ -472,6 +489,41 @@ fn run(
         },
         Parsed::Failed => return false,
         Parsed::Go => (),
+    }
+    if o.has_gpu_trace {
+        let path = o.gpu_trace;
+        if o.has_trace
+            || o.has_chrono
+            || o.has_module
+            || o.has_write_trace
+            || o.has_key
+            || o.fail_on_cycle
+        {
+            put(inout error, "--gpu-trace requires a single GPU trace input");
+            return false;
+        }
+        if same(in path.as_slice(), in GPU_TRACE_STDIN.as_bytes()) {
+            if stream_gpu_trace(o.json, MAX_TRACE_BYTES) {
+                return true;
+            }
+            put(inout error, "invalid or unreadable Ignis GPU timestamp stream");
+            return false;
+        }
+        let mut data = ChunkSeq::new[u8]();
+        if !read_bounded(in path.as_slice(), MAX_TRACE_BYTES, inout data, inout error) {
+            return false;
+        }
+        if data.len() > MAX_TRACE_BYTES
+            || !render_gpu_trace(in data.as_slice(), o.json, inout r#out)
+        {
+            path_error(
+                in path.as_slice(),
+                in "invalid Ignis GPU timestamp export".as_bytes(),
+                inout error
+            );
+            return false;
+        }
+        return true;
     }
     if !o.has_trace && !o.has_chrono && !o.has_module {
         match var_bytes(TRACE_ENV) {
@@ -595,10 +647,8 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let ok = run(in args, inout r#out, inout error);
     let mut status = EXIT_OK;
-    if r#out.len() != 0 {
-        if !print(in r#out.as_slice()) {
-            status = EXIT_PANIC;
-        }
+    if r#out.len() != 0 && !print(in r#out.as_slice()) {
+        status = EXIT_PANIC;
     }
     if !ok {
         report_error(in error.as_slice());

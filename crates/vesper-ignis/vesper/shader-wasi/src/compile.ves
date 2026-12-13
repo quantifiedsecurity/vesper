@@ -1,0 +1,322 @@
+//! The DXC component response and the host-side DXIL verification boundary.
+
+use @vesper/ignis-shader::cache::{
+    ShaderCacheError,
+    ShaderCacheKey,
+    ShaderLayoutSelection,
+    VerifiedShader,
+    shader_syntax,
+    ShaderSyntax,
+    memoized_shader_cache_key,
+    shader_syntax_hits,
+    shader_query_digest,
+    set_shader_diagnostics,
+    verify_shader_for_cache,
+};
+use @vesper/ignis-shader::metadata::WireField;
+use @vesper-std/hash::blake3::{Digest, blake3};
+use super::runtime::{
+    ShaderGuestError, run_shader_component, shader_component_header_valid, shader_input_fits
+};
+use @vesper/ignis-shader::dxc_protocol::{
+    PROTOCOL_VERSION, RESPONSE_OK, RESPONSE_ERROR, MAX_RESPONSE_DIAGNOSTICS, RESPONSE_HEADER_BYTES,
+    encode_dxc_response, dxc_source_start, MAX_REQUEST_BYTES
+};
+
+const FIRST_DIGIT: u8 = 48;
+const LAST_DIGIT: u8 = 57;
+const FIRST_HEX_LETTER: u8 = 97;
+const LAST_HEX_LETTER: u8 = 102;
+const HEX_LETTER_VALUE: u64 = 10;
+const HEX_RADIX: u64 = 16;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+
+pub enum ShaderCompileError {
+    Guest(ShaderGuestError),
+    InvalidResponse,
+    CompilationFailed(ChunkSeq[u8]),
+    VerificationFailed(ShaderCacheError),
+}
+
+pub struct VerifiedCompilation {
+    pub shader: VerifiedShader,
+    pub diagnostics: ChunkSeq[u8],
+}
+
+struct DxcOutput {
+    dxil: ChunkSeq[u8],
+    diagnostics: ChunkSeq[u8],
+}
+
+fn nibble(byte: u8) -> Option[u64] {
+    if byte >= FIRST_DIGIT && byte <= LAST_DIGIT {
+        return Option::Some(wrapping_sub(widen_u64(byte), widen_u64(FIRST_DIGIT)));
+    }
+    if byte >= FIRST_HEX_LETTER && byte <= LAST_HEX_LETTER {
+        return Option::Some(wrapping_add(
+            wrapping_sub(widen_u64(byte), widen_u64(FIRST_HEX_LETTER)),
+            HEX_LETTER_VALUE
+        ));
+    }
+    Option::None
+}
+
+fn decode_hex(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if bytes.len() % HEX_DIGITS_PER_BYTE != 0 {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    for i in 0..(bytes.len() / HEX_DIGITS_PER_BYTE) {
+        let start = wrapping_mul(i, HEX_DIGITS_PER_BYTE);
+        let high = nibble(bytes.try_get(start)?)?;
+        let low = nibble(bytes.try_get(wrapping_add(start, 1))?)?;
+        output.push(wrapping_u8(wrapping_add(wrapping_mul(high, HEX_RADIX), low)));
+    }
+    Option::Some(output)
+}
+
+fn diagnostic_end(in bytes: Slice[u8]) -> Option[u64] {
+    let mut length = 0;
+    for i in 1..RESPONSE_HEADER_BYTES {
+        let digit = nibble(bytes.try_get(i)?)?;
+        length = wrapping_add(wrapping_mul(length, HEX_RADIX), digit);
+    }
+    let end = wrapping_add(RESPONSE_HEADER_BYTES, length);
+    if length > MAX_RESPONSE_DIAGNOSTICS || end > bytes.len() {
+        return Option::None;
+    }
+    Option::Some(end)
+}
+
+// Guest response: status O/E, eight lowercase hex digits giving the UTF-8
+// diagnostic length in bytes, diagnostics, and lowercase hex DXIL on success.
+fn decode_response(in response: Slice[u8]) -> Result[DxcOutput, ShaderCompileError] {
+    let end = match diagnostic_end(in response) {
+        Option::Some(end) => end,
+        Option::None => return Result::Err(ShaderCompileError::InvalidResponse),
+    };
+    let mut diagnostics = ChunkSeq::new[u8]();
+    let diagnostic_start = RESPONSE_HEADER_BYTES;
+    let response_end = response.len();
+    diagnostics.extend(in response[diagnostic_start..end]);
+    match response.try_get(0) {
+        Option::Some(status) if status == RESPONSE_ERROR && end == response.len() =>
+            Result::Err(ShaderCompileError::CompilationFailed(diagnostics)),
+        Option::Some(status) if status == RESPONSE_OK && end < response.len() => {
+            match decode_hex(in response[end..response_end]) {
+                Option::Some(dxil) =>
+                    Result::Ok(DxcOutput { dxil: dxil, diagnostics: diagnostics }),
+                Option::None => Result::Err(ShaderCompileError::InvalidResponse),
+            }
+        },
+        _ => Result::Err(ShaderCompileError::InvalidResponse),
+    }
+}
+
+/// Runs the guest and verifies its response against the requested wire layout.
+/// The exact component and request bytes participate in artifact identity.
+pub fn compile_verified_shader(
+    in component: Slice[u8],
+    request: Str,
+    fuel: u64,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[VerifiedCompilation, ShaderCompileError] eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let response = match run_shader_component(in component, request, fuel) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(error) => return Result::Err(ShaderCompileError::Guest(error)),
+    };
+    let output = decode_response(in response.as_slice())?;
+    let key = shader_component_key(
+        in component,
+        request,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    )?;
+    let DxcOutput { dxil, diagnostics } = output;
+    match verify_shader_for_cache(key, sink dxil, shader_kind, layout, in names, in fields) {
+        Result::Ok(shader) => {
+            let mut shader = shader;
+            match set_shader_diagnostics(inout shader, in diagnostics.as_slice()) {
+                Result::Ok(_) =>
+                    Result::Ok(VerifiedCompilation { shader: shader, diagnostics: diagnostics }),
+                Result::Err(error) => Result::Err(ShaderCompileError::VerificationFailed(error)),
+            }
+        },
+        Result::Err(error) => Result::Err(ShaderCompileError::VerificationFailed(error)),
+    }
+}
+
+/// Identifies the exact guest, request, target profile and wire contract before
+/// the caller starts a compilation.
+pub fn shader_component_key(
+    in component: Slice[u8],
+    request: Str,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[ShaderCacheKey, ShaderCompileError] {
+    if request.len() > MAX_REQUEST_BYTES {
+        return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InputTooLarge));
+    }
+    let identity = shader_component_identity(in component)?;
+    let mut syntax = shader_syntax();
+    shader_request_key(inout syntax, identity, request, shader_kind, layout, in names, in fields)
+}
+
+pub copy struct CompilerIdentity {
+    digest: Digest
+}
+
+/// All declarations in one immutable module expansion share this input.
+pub fn shader_component_identity(
+    in component: Slice[u8]
+) -> Result[CompilerIdentity, ShaderCompileError] {
+    if !shader_input_fits(in component, "") {
+        return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InputTooLarge));
+    }
+    if !shader_component_header_valid(in component) {
+        return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InvalidCompilerComponent));
+    }
+    Result::Ok(CompilerIdentity { digest: blake3(in component) })
+}
+
+pub fn shader_request_key(
+    inout syntax: ShaderSyntax,
+    compiler: CompilerIdentity,
+    request: Str,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[ShaderCacheKey, ShaderCompileError] {
+    if request.len() > MAX_REQUEST_BYTES {
+        return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InputTooLarge));
+    }
+    let bytes = request.as_bytes();
+    let start = dxc_source_start(in bytes);
+    let end = bytes.len();
+    match memoized_shader_cache_key(
+        inout syntax,
+        compiler.digest,
+        in bytes[start..end],
+        in bytes[0..start],
+        in PROTOCOL_VERSION.as_bytes(),
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Ok(value) => Result::Ok(value),
+        Result::Err(error) => Result::Err(ShaderCompileError::VerificationFailed(error)),
+    }
+}
+
+@test
+fn test_shader_query_invalidation() -> bool {
+    let mut syntax = shader_syntax();
+    let compiler = CompilerIdentity { digest: blake3(in "dxc".as_bytes()) };
+    let upgrade = CompilerIdentity { digest: blake3(in "dxc2".as_bytes()) };
+    let layout = ShaderLayoutSelection { root: 0, structure: 0, size: 0, alignment: 1 };
+    let fields = ChunkSeq::new[WireField]();
+    let request = "ignis-dxc/1\ncs_6_9\nmain\nvoid main(){}";
+    let comment = "ignis-dxc/1\ncs_6_9\nmain\n/* edit */void main(){}";
+    let profile = "ignis-dxc/1\nps_6_9\nmain\nvoid main(){}";
+    let body = "ignis-dxc/1\ncs_6_9\nmain\nvoid main(){return;}";
+    let Result::Ok(original) = shader_request_key(
+        inout syntax,
+        compiler,
+        request,
+        5,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let Result::Ok(spelling) = shader_request_key(
+        inout syntax,
+        compiler,
+        comment,
+        5,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let Result::Ok(target) = shader_request_key(
+        inout syntax,
+        compiler,
+        profile,
+        0,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let Result::Ok(recompiled) = shader_request_key(
+        inout syntax,
+        upgrade,
+        request,
+        5,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let Result::Ok(changed) = shader_request_key(
+        inout syntax,
+        compiler,
+        body,
+        5,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let query = shader_query_digest(original);
+    shader_syntax_hits(in syntax) == 2
+        && query == shader_query_digest(spelling)
+        && query == shader_query_digest(target)
+        && query != shader_query_digest(changed)
+        && query != shader_query_digest(recompiled)
+        && original != spelling
+        && original != target
+}
+
+@test
+fn test_component_result_framing() -> bool {
+    let framed = match encode_dxc_response(true, in "é", in "DXBC".as_bytes()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let good = match decode_response(in framed.as_bytes()) {
+        Result::Ok(output) =>
+            output.dxil.len() == 4
+                && output.dxil.try_get(0) == Option::Some(68)
+                && output.diagnostics.len() == "é".len(),
+        Result::Err(_) => false,
+    };
+    let failed = match decode_response(in "E00000003bad".as_bytes()) {
+        Result::Err(ShaderCompileError::CompilationFailed(diagnostics)) => diagnostics.len() == 3,
+        _ => false,
+    };
+    let truncated = match decode_response(in "O00000004bad".as_bytes()) {
+        Result::Err(ShaderCompileError::InvalidResponse) => true,
+        _ => false,
+    };
+    let nonhex = match decode_response(in "O00000000xz".as_bytes()) {
+        Result::Err(ShaderCompileError::InvalidResponse) => true,
+        _ => false,
+    };
+    good && failed && truncated && nonhex
+}

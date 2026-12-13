@@ -1,0 +1,474 @@
+//! Resolve references in DXC's LLVM 3.7-style module metadata.
+
+use self::bitstream::{BitcodeRecord, BlockContents};
+use self::constants::{
+    ConstantError,
+    IntegerConstants,
+    integer_value,
+    struct_field_count,
+    struct_field_shape,
+};
+
+const METADATA_STRING: u64 = 1;
+const METADATA_VALUE: u64 = 2;
+const METADATA_NODE: u64 = 3;
+const METADATA_NAME: u64 = 4;
+const METADATA_DISTINCT_NODE: u64 = 5;
+const METADATA_KIND: u64 = 6;
+const METADATA_NAMED_NODE: u64 = 10;
+const METADATA_ATTACHMENT: u64 = 11;
+const TYPE_ANNOTATIONS: Str = "dx.typeAnnotations";
+const FIELD_BUFFER_OFFSET: u64 = 3;
+const FIELD_NAME: u64 = 6;
+const FIELD_COMPONENT_TYPE: u64 = 7;
+const FIELD_ANNOTATION_PAIR_SIZE: u64 = 2;
+const STRUCT_ANNOTATION_TAG: u64 = 0;
+const BITS_PER_BYTE: u64 = 8;
+const SCALAR_BITS_16: u64 = 16;
+const SCALAR_BITS_32: u64 = 32;
+const SCALAR_BITS_64: u64 = 64;
+
+pub copy enum MetadataError {
+    UnsupportedRecord,
+    InvalidRecord,
+    InvalidReference,
+    DuplicateName,
+    MissingTypeAnnotations,
+    MissingFieldProperty,
+    DuplicateFieldProperty,
+    WrongAnnotationKind,
+    LayoutSize,
+    LayoutFieldCount,
+    LayoutName(u64),
+    LayoutOffset(u64),
+    LayoutComponent(u64),
+    LayoutShape(u64),
+    LayoutAlignment(u64),
+    LayoutFieldExtent(u64),
+    LayoutConstants(ConstantError),
+}
+
+pub struct TypeAnnotations {
+    contents: BlockContents,
+    node_rows: ChunkSeq[u64],
+    roots: ChunkSeq[u64],
+}
+
+pub copy struct FieldProperties {
+    pub name_node: u64,
+    pub byte_offset: u64,
+    pub component_type: u64,
+}
+
+pub copy struct WireField {
+    pub name_start: u64,
+    pub name_length: u64,
+    pub byte_offset: u64,
+    pub component_type: u64,
+    pub scalar_bits: u64,
+    pub lanes: u64,
+    pub alignment: u64,
+}
+
+/// Checks a selected DXIL structure against a flat wire layout. Names are
+/// byte ranges in the caller's name table. The selector indexes a type and
+/// annotation pair in the named structure root.
+pub fn verify_wire_fields(
+    in annotations: TypeAnnotations,
+    in constants: IntegerConstants,
+    root_index: u64,
+    structure_index: u64,
+    wire_size: u64,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) eff [Fail[MetadataError]] {
+    let root = required(root_node(in annotations, root_index));
+    let header = metadata_node(in annotations, root);
+    if header.operand_count == 0 || header.operand_count % FIELD_ANNOTATION_PAIR_SIZE != 1 {
+        return Fail::raise(MetadataError::InvalidRecord);
+    }
+    let tag = required(tuple_operand(in annotations, root, 0));
+    if annotated_integer(in annotations, in constants, tag) != STRUCT_ANNOTATION_TAG {
+        return Fail::raise(MetadataError::WrongAnnotationKind);
+    }
+    let pairs = wrapping_sub(header.operand_count, 1) / FIELD_ANNOTATION_PAIR_SIZE;
+    if structure_index >= pairs {
+        return Fail::raise(MetadataError::InvalidReference);
+    }
+    let pair = wrapping_add(1, wrapping_mul(structure_index, FIELD_ANNOTATION_PAIR_SIZE));
+    let (type_id, _value_id) = metadata_value(
+        in annotations,
+        required(tuple_operand(in annotations, root, pair))
+    );
+    let structure = required(tuple_operand(in annotations, root, wrapping_add(pair, 1)));
+    let size = annotated_integer(
+        in annotations,
+        in constants,
+        required(tuple_operand(in annotations, structure, 0))
+    );
+    if wire_size != size {
+        return Fail::raise(MetadataError::LayoutSize);
+    }
+    let members = handle Fail[ConstantError] in {
+        struct_field_count(in constants, type_id)
+    } with {
+        return count => count,
+        raise(error, _resume) => Fail::raise(MetadataError::LayoutConstants(error)),
+    };
+    let node = metadata_node(in annotations, structure);
+    if members != fields.len() || node.operand_count != wrapping_add(members, 1) {
+        return Fail::raise(MetadataError::LayoutFieldCount);
+    }
+    let mut previous_end = 0;
+    for i in 0..fields.len() {
+        let field = match fields.try_get(i) {
+            Option::Some(field) => field,
+            Option::None => return Fail::raise(MetadataError::LayoutFieldCount),
+        };
+        let annotation = required(tuple_operand(in annotations, structure, wrapping_add(i, 1)));
+        let reflected = field_properties(in annotations, in constants, annotation);
+        if field.name_start > names.len()
+            || field.name_length > wrapping_sub(names.len(), field.name_start)
+        {
+            return Fail::raise(MetadataError::LayoutName(i));
+        }
+        let name_end = wrapping_add(field.name_start, field.name_length);
+        if !string_equals(
+            in annotations,
+            reflected.name_node,
+            in names[field.name_start..name_end]
+        ) {
+            return Fail::raise(MetadataError::LayoutName(i));
+        }
+        if reflected.byte_offset != field.byte_offset {
+            return Fail::raise(MetadataError::LayoutOffset(i));
+        }
+        if reflected.component_type != field.component_type {
+            return Fail::raise(MetadataError::LayoutComponent(i));
+        }
+        let shape = handle Fail[ConstantError] in {
+            struct_field_shape(in constants, type_id, i)
+        } with {
+            return shape => shape,
+            raise(error, _resume) => Fail::raise(MetadataError::LayoutConstants(error)),
+        };
+        if shape.bits != field.scalar_bits || shape.lanes != field.lanes {
+            return Fail::raise(MetadataError::LayoutShape(i));
+        }
+        if !matches_scalar_alignment(shape.bits, field.alignment, reflected.byte_offset) {
+            return Fail::raise(MetadataError::LayoutAlignment(i));
+        }
+        let end = field_extent(field, wire_size, previous_end);
+        match end {
+            Option::Some(next) => previous_end = next,
+            Option::None => return Fail::raise(MetadataError::LayoutFieldExtent(i)),
+        }
+    }
+}
+
+// DXC scalar packing aligns flat scalar and vector members to the scalar
+// lane. Reflected offsets separately capture row padding and explicit offsets.
+fn matches_scalar_alignment(bits: u64, wire_alignment: u64, offset: u64) -> bool {
+    if bits != BITS_PER_BYTE
+        && bits != SCALAR_BITS_16
+        && bits != SCALAR_BITS_32
+        && bits != SCALAR_BITS_64
+    {
+        return false;
+    }
+    let alignment = bits / BITS_PER_BYTE;
+    wire_alignment == alignment && (offset & wrapping_sub(alignment, 1)) == 0
+}
+
+@test
+fn test_scalar_alignment() -> bool {
+    matches_scalar_alignment(16, 2, 6)
+        && matches_scalar_alignment(32, 4, 12)
+        && matches_scalar_alignment(64, 8, 16)
+        && !matches_scalar_alignment(32, 8, 16)
+        && !matches_scalar_alignment(16, 2, 7)
+        && !matches_scalar_alignment(24, 4, 12)
+}
+
+fn field_extent(field: WireField, record_size: u64, previous_end: u64) -> Option[u64] {
+    if field.byte_offset < previous_end
+        || field.byte_offset > record_size
+        || field.scalar_bits == 0
+        || field.scalar_bits % BITS_PER_BYTE != 0
+        || field.lanes == 0
+    {
+        return Option::None;
+    }
+    let scalar_bytes = field.scalar_bits / BITS_PER_BYTE;
+    let available = wrapping_sub(record_size, field.byte_offset);
+    match checked_mul_u64(field.lanes, scalar_bytes) {
+        Option::Some(bytes) if bytes <= available =>
+            Option::Some(wrapping_add(field.byte_offset, bytes)),
+        _ => Option::None,
+    }
+}
+
+@test
+fn test_flat_wire_field_extents() -> bool {
+    let vector = WireField {
+        name_start: 0,
+        name_length: 0,
+        byte_offset: 4,
+        component_type: 0,
+        scalar_bits: 32,
+        lanes: 3,
+        alignment: 4,
+    };
+    let oversized = WireField {
+        name_start: 0,
+        name_length: 0,
+        byte_offset: 4,
+        component_type: 0,
+        scalar_bits: 32,
+        lanes: 0xffffffffffffffff,
+        alignment: 4,
+    };
+    field_extent(vector, 16, 4) == Option::Some(16)
+        && field_extent(vector, 15, 4) == Option::None
+        && field_extent(vector, 16, 5) == Option::None
+        && field_extent(oversized, 16, 4) == Option::None
+}
+
+fn required(value: Option[u64]) -> u64 eff [Fail[MetadataError]] {
+    match value {
+        Option::Some(value) => value,
+        Option::None => Fail::raise(MetadataError::MissingFieldProperty),
+    }
+}
+
+fn set_property(inout slot: Option[u64], value: u64) eff [Fail[MetadataError]] {
+    match slot {
+        Option::Some(_) => Fail::raise(MetadataError::DuplicateFieldProperty),
+        Option::None => {
+            slot = Option::Some(value);
+        },
+    }
+}
+
+fn annotated_integer(
+    in annotations: TypeAnnotations,
+    in constants: IntegerConstants,
+    id: u64
+) -> u64 eff [Fail[MetadataError]] {
+    let (ty, value) = metadata_value(in annotations, id);
+    handle Fail[ConstantError] in {
+        integer_value(in constants, ty, value)
+    } with {
+        return value => value,
+        raise(error, _resume) => Fail::raise(MetadataError::LayoutConstants(error)),
+    }
+}
+
+/// Decodes the properties needed to compare a scalar or vector buffer field.
+pub fn field_properties(
+    in annotations: TypeAnnotations,
+    in constants: IntegerConstants,
+    id: u64
+) -> FieldProperties eff [Fail[MetadataError]] {
+    let node = metadata_node(in annotations, id);
+    if !is_tuple(node.code) || node.operand_count % FIELD_ANNOTATION_PAIR_SIZE != 0 {
+        return Fail::raise(MetadataError::InvalidRecord);
+    }
+    let mut name: Option[u64] = Option::None;
+    let mut offset: Option[u64] = Option::None;
+    let mut component: Option[u64] = Option::None;
+    for pair in 0..(node.operand_count / FIELD_ANNOTATION_PAIR_SIZE) {
+        let index = wrapping_mul(pair, FIELD_ANNOTATION_PAIR_SIZE);
+        let tag = annotated_integer(
+            in annotations,
+            in constants,
+            required(tuple_operand(in annotations, id, index))
+        );
+        let value = tuple_operand(in annotations, id, wrapping_add(index, 1));
+        if tag == FIELD_NAME {
+            let text = required(value);
+            if metadata_node(in annotations, text).code != METADATA_STRING {
+                return Fail::raise(MetadataError::InvalidRecord);
+            }
+            set_property(inout name, text);
+        } else if tag == FIELD_BUFFER_OFFSET {
+            set_property(
+                inout offset,
+                annotated_integer(in annotations, in constants, required(value))
+            );
+        } else if tag == FIELD_COMPONENT_TYPE {
+            set_property(
+                inout component,
+                annotated_integer(in annotations, in constants, required(value))
+            );
+        }
+    }
+    FieldProperties {
+        name_node: required(name),
+        byte_offset: required(offset),
+        component_type: required(component),
+    }
+}
+
+fn record_at(in contents: BlockContents, index: u64) -> BitcodeRecord eff [Fail[MetadataError]] {
+    match contents.records.try_get(index) {
+        Option::Some(record) => record,
+        Option::None => Fail::raise(MetadataError::InvalidRecord),
+    }
+}
+
+fn operand_at(
+    in contents: BlockContents,
+    record: BitcodeRecord,
+    index: u64
+) -> u64 eff [Fail[MetadataError]] {
+    if index >= record.operand_count {
+        return Fail::raise(MetadataError::InvalidRecord);
+    }
+    match contents.operands.try_get(wrapping_add(record.first_operand, index)) {
+        Option::Some(operand) => operand,
+        Option::None => Fail::raise(MetadataError::InvalidRecord),
+    }
+}
+
+fn text_equals(
+    in contents: BlockContents,
+    record: BitcodeRecord,
+    in expected: Slice[u8]
+) -> bool eff [Fail[MetadataError]] {
+    if record.operand_count != expected.len() {
+        return false;
+    }
+    for i in 0..expected.len() {
+        if operand_at(in contents, record, i) != widen_u64(expected.try_get(i).unwrap_or(0)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_tuple(code: u64) -> bool {
+    code == METADATA_NODE || code == METADATA_DISTINCT_NODE
+}
+
+/// Owns the decoded records and resolves the roots of dx.typeAnnotations.
+/// Rejects record forms whose metadata numbering this reader cannot track.
+pub fn type_annotations(sink contents: BlockContents) -> TypeAnnotations eff [Fail[MetadataError]] {
+    let mut node_rows = ChunkSeq::new[u64]();
+    let mut named_row: Option[u64] = Option::None;
+    let mut name_pending = false;
+    let mut name_matches = false;
+    for i in 0..contents.records.len() {
+        let record = record_at(in contents, i);
+        if name_pending && record.code != METADATA_NAMED_NODE {
+            return Fail::raise(MetadataError::InvalidRecord);
+        }
+        if record.code == METADATA_STRING
+            || record.code == METADATA_VALUE
+            || is_tuple(record.code)
+        {
+            node_rows.push(i);
+        } else if record.code == METADATA_NAME {
+            name_pending = true;
+            name_matches = text_equals(in contents, record, in TYPE_ANNOTATIONS.as_bytes());
+        } else if record.code == METADATA_NAMED_NODE {
+            if !name_pending {
+                return Fail::raise(MetadataError::InvalidRecord);
+            }
+            if name_matches {
+                match named_row {
+                    Option::Some(_) => return Fail::raise(MetadataError::DuplicateName),
+                    Option::None => named_row = Option::Some(i),
+                }
+            }
+            name_pending = false;
+        } else if record.code != METADATA_KIND && record.code != METADATA_ATTACHMENT {
+            return Fail::raise(MetadataError::UnsupportedRecord);
+        }
+    }
+    if name_pending {
+        return Fail::raise(MetadataError::InvalidRecord);
+    }
+    let named = match named_row {
+        Option::Some(index) => record_at(in contents, index),
+        Option::None => return Fail::raise(MetadataError::MissingTypeAnnotations),
+    };
+    let mut roots = ChunkSeq::new[u64]();
+    for i in 0..named.operand_count {
+        // Named node entries are zero-based and do not encode null.
+        let root = operand_at(in contents, named, i);
+        let row = match node_rows.try_get(root) {
+            Option::Some(index) => index,
+            Option::None => return Fail::raise(MetadataError::InvalidReference),
+        };
+        if !is_tuple(record_at(in contents, row).code) {
+            return Fail::raise(MetadataError::InvalidReference);
+        }
+        roots.push(root);
+    }
+    TypeAnnotations { contents: contents, node_rows: node_rows, roots: roots }
+}
+
+pub fn root_count(in annotations: TypeAnnotations) -> u64 {
+    annotations.roots.len()
+}
+
+pub fn root_node(in annotations: TypeAnnotations, index: u64) -> Option[u64] {
+    annotations.roots.try_get(index)
+}
+
+pub fn metadata_node(
+    in annotations: TypeAnnotations,
+    id: u64
+) -> BitcodeRecord eff [Fail[MetadataError]] {
+    match annotations.node_rows.try_get(id) {
+        Option::Some(row) => record_at(in annotations.contents, row),
+        Option::None => Fail::raise(MetadataError::InvalidReference),
+    }
+}
+
+/// Resolves a ValueAsMetadata node to its LLVM type ID and value ID.
+pub fn metadata_value(
+    in annotations: TypeAnnotations,
+    id: u64
+) -> (u64, u64) eff [Fail[MetadataError]] {
+    let node = metadata_node(in annotations, id);
+    if node.code != METADATA_VALUE || node.operand_count != 2 {
+        return Fail::raise(MetadataError::InvalidRecord);
+    }
+    (operand_at(in annotations.contents, node, 0), operand_at(in annotations.contents, node, 1))
+}
+
+/// Tuple operands use a separate encoding from named-node entries. Zero
+/// encodes null. Other operands are one greater than their metadata ID.
+pub fn tuple_operand(
+    in annotations: TypeAnnotations,
+    id: u64,
+    index: u64
+) -> Option[u64] eff [Fail[MetadataError]] {
+    let node = metadata_node(in annotations, id);
+    if !is_tuple(node.code) {
+        return Fail::raise(MetadataError::InvalidRecord);
+    }
+    let reference = operand_at(in annotations.contents, node, index);
+    if reference == 0 {
+        return Option::None;
+    }
+    let target = wrapping_sub(reference, 1);
+    if target >= annotations.node_rows.len() {
+        return Fail::raise(MetadataError::InvalidReference);
+    }
+    Option::Some(target)
+}
+
+pub fn string_equals(
+    in annotations: TypeAnnotations,
+    id: u64,
+    in expected: Slice[u8]
+) -> bool eff [Fail[MetadataError]] {
+    let node = metadata_node(in annotations, id);
+    if node.code != METADATA_STRING {
+        return false;
+    }
+    text_equals(in annotations.contents, node, in expected)
+}

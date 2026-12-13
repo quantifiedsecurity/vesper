@@ -37,7 +37,8 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{copy_seq, n32, push_decimal, u8_at, u32_at, u64_at, w};
 use @vesper/check-data::world::{
-    Bounds, Known, SpanRow, World, bounds_new, constructor, field_step, mode_of, world_new
+    Bounds, Known, SpanRow, World, bounds_new, constructor, field_step, known_new, mode_of,
+    world_new
 };
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
@@ -2997,6 +2998,81 @@ fn check_projected_call(
     }
 }
 
+// An exclusive loan can write back through the original place. Compare
+// concrete type arguments even when their layouts are identical. Type
+// variables and inference holes must remain available for substitution.
+fn conflicting_arguments(in tc: Tc, expected: u32, actual: u32) -> bool {
+    if expected == actual
+        || expected == NONE32
+        || actual == NONE32
+        || tc.types.kind(expected) != TyKind::Named
+        || tc.types.kind(actual) != TyKind::Named
+    {
+        return false;
+    }
+    let formal = tc.types.name(expected);
+    let supplied = tc.types.name(actual);
+    if formal != supplied {
+        return (tc.world.lookup(formal) != NONE32 || tc.world.k.is_integer(formal))
+            && (tc.world.lookup(supplied) != NONE32 || tc.world.k.is_integer(supplied));
+    }
+    let arity = tc.types.arity(expected);
+    if arity == tc.types.arity(actual) {
+        for index in 0..arity {
+            if conflicting_arguments(
+                in tc,
+                tc.types.arg(expected, index),
+                tc.types.arg(actual, index)
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+test {
+    fn test_exclusive_loan_preserves_phantom_arguments() -> bool {
+        let mut names = names_new();
+        let mut types = types_new(inout names);
+        let mut world = world_new(known_new(inout names));
+        let lease = names.intern(in "Lease".as_bytes());
+        let pending = names.intern(in "Pending".as_bytes());
+        let ready = names.intern(in "Ready".as_bytes());
+        let generic = names.intern(in "T".as_bytes());
+        world.index(pending, 0);
+        world.index(ready, 1);
+        let a = types.named0(pending);
+        let b = types.named0(ready);
+        let variable = types.named0(generic);
+        let mut tc = tc_new(sink names, sink types, sink world, sink empty_inputs());
+        let first = named1(inout tc, lease, a);
+        let second = named1(inout tc, lease, b);
+        let open = named1(inout tc, lease, variable);
+        let nested_first = named1(inout tc, lease, first);
+        let nested_second = named1(inout tc, lease, second);
+        conflicting_arguments(in tc, first, second)
+            && conflicting_arguments(in tc, nested_first, nested_second)
+            && !conflicting_arguments(in tc, first, first)
+            && !conflicting_arguments(in tc, open, second)
+            && !conflicting_arguments(in tc, tc.infer_ty, second)
+    }
+}
+
+fn check_exclusive_type(inout tc: Tc, pm: Pm, expected: u32, actual: u32, site: Ex) {
+    if pm.pass == TyPass::Inout
+        && pm.proj_count == 0
+        && tc.passing_mode_fault.is_none()
+        && expected != NONE32
+        && actual != NONE32
+        && tc.types.arity(expected) != 0
+        && tc.types.name(expected) == tc.types.name(actual)
+        && conflicting_arguments(in tc, expected, actual)
+    {
+        tc.passing_mode_fault = Option::Some((site, PassingFault::InvariantArgument));
+    }
+}
+
 fn check_projected_argument(inout tc: Tc, in a: Ast, id: u64, expected: u32, param: Pm) -> u32 {
     if param.proj_count == 0 {
         check_expr(inout tc, in a, id, expected)
@@ -3317,6 +3393,7 @@ fn check_fn_call(
                 }
                 check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, pm.ty, at);
                 check_region_call_argument(inout tc, pm.ty, at, a.ex(av));
+                check_exclusive_type(inout tc, pm, pm.ty, at, a.ex(av));
                 constrain_literals(inout tc, in a, av, pm.ty);
             } else {
                 let _at = check_expr(inout tc, in a, av, tc.infer_ty);
@@ -3427,6 +3504,7 @@ fn check_fn_call(
                     record_stream_argument(inout tc, target, at, a.ex(av));
                     check_sequence_view(inout tc, in a, f, receiver, e, ai, pm, target, at);
                     check_region_call_argument(inout tc, target, at, a.ex(av));
+                    check_exclusive_type(inout tc, pm, target, at, a.ex(av));
                     constrain_literals(inout tc, in a, av, target);
                 },
                 Option::None => {

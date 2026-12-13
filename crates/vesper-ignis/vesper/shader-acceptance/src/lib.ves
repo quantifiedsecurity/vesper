@@ -1,0 +1,913 @@
+//! Windows acceptance for an Ignis DXC WASI component and fresh Loom CAS.
+//! Pass the component or pinned DXC core file and a directory for the cache.
+//! Pass an Agility SDK directory as the third argument to check GPU delivery.
+//! Pass an output SODB path as the fourth argument to stage the verified shader.
+//! Pass ready and missing PSDB paths as arguments five and six to run GPU delivery
+//! from the shader cache prepared by the first run.
+
+use @vesper/ignis-shader::cache::{
+    ShaderCacheError, ShaderLayoutSelection, VerifiedShader, copy_shader_diagnostics, shader_program
+};
+use @vesper/ignis-shader::metadata::{MetadataError, WireField};
+use @vesper/ignis-shader::wire::{read_shader_wire_layout};
+use @vesper/ignis-shader::{ShaderArtifactError};
+use @vesper/ignis-shader-store::{
+    CachedShader, CachedShaderError, ShaderModuleError, ShaderStore,
+    compile_shader_module_incremental, shader_queries, shader_query_hits, compile_hlsl_cached,
+    compile_shader_declaration, open_shader_store
+};
+use @vesper/ignis-shader-wasi::{
+    DxcProfile, ShaderCompileError, ShaderGuestError, build_dxc_shader_component,
+    compile_verified_shader, encode_dxc_request
+};
+use @vesper/ignis-windows::{
+    BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphCopyPass, BufferGraphPass,
+    BufferGraphQueue, BufferGraphQueueKind, BufferGraphRaygenPass, BufferGraphResource,
+    CopyPlanBarrier, CopyPlanCommand, NativeRaytracingPipeline, ObservedQueueSignal,
+    OpacityMicromap, OpacityMicromapFormat, ShaderDeliveryError, build_native_raytracing_scene,
+    build_native_raytracing_scene_with_opacity, close_native_raytracing_pipeline,
+    execute_native_raygen_word, execute_native_raygen_plan, execute_native_raygen_frame,
+    open_verified_raytracing_pipeline_with_tables, store_verified_compute_shader_database,
+    verify_compute_shader_delivery
+};
+use @vesper-std/env::{arg, var_bytes};
+use @vesper-std/fs::{IoError, read};
+use self::gpu::{GpuDelivery, verify_gpu_roundtrip};
+use self::graphics_psdb::{verify_forge_graphics_psdb};
+use @vesper/ignis-windows::{ShaderCacheAvailability};
+use self::work_graph::{verify_wasi_work_graph};
+
+const COMPONENT_ARGUMENT: u64 = 1;
+const CACHE_ARGUMENT: u64 = 2;
+const SDK_ARGUMENT: u64 = 3;
+const DATABASE_ARGUMENT: u64 = 4;
+const READY_PSDB_ARGUMENT: u64 = 5;
+const MISSING_PSDB_ARGUMENT: u64 = 6;
+const GRAPHICS_PSDB_ARGUMENT: u64 = 7;
+const AGILITY_VERSION: u32 = 620;
+const USAGE_ERROR: i32 = 1;
+const COMPONENT_FILE_ERROR: i32 = 2;
+const CACHE_OPEN_ERROR: i32 = 3;
+const COMPILE_ERROR: i32 = 4;
+const CACHE_HIT_ERROR: i32 = 5;
+const LAYOUT_ERROR: i32 = 6;
+const DIAGNOSTIC_ERROR: i32 = 7;
+const DELIVERY_ERROR: i32 = 8;
+const DATABASE_ERROR: i32 = 9;
+const COMPONENT_BUILD_ERROR: i32 = 10;
+const SANDBOX_ERROR: i32 = 11;
+const GPU_ROUNDTRIP_ERROR: i32 = 12;
+const WORK_GRAPH_ROUNDTRIP_ERROR: i32 = 13;
+const RAYTRACING_LIBRARY_ERROR: i32 = 14;
+const RAYTRACING_OPEN_ERROR: i32 = 15;
+const REQUIRE_DXR_ENV: Str = "VESPER_IGNIS_REQUIRE_DXR";
+const ENABLED_BYTE: u8 = 49;
+const RAYTRACING_SCENE_ERROR: i32 = 16;
+const RAYTRACING_MISS_ERROR: i32 = 17;
+const RAYTRACING_PLAN_ERROR: i32 = 18;
+const RAYTRACING_CLOSE_ERROR: i32 = 19;
+const RAYTRACING_OMM_BUILD_ERROR: i32 = 20;
+const RAYTRACING_OMM_READBACK_ERROR: i32 = 21;
+const RAYTRACING_FORCED_TWO_STATE_ERROR: i32 = 22;
+const MATERIAL_DECODE_ERROR: i32 = 23;
+const EXHAUSTED_FUEL: u64 = 1;
+const WASM_VERSION_OFFSET: u64 = 4;
+const WASM_CORE_VERSION: u32 = 1;
+const FUEL_PER_COMPILE: u64 = 2000000000;
+const ARTIFACT_SHADER_MODEL: u64 = 0x69;
+const ENTRY: Str = "main";
+const PARAMS_STRUCT: Str = "Params";
+const PARAMS_ANNOTATION_ROOT: u64 = 0;
+const PARAMS_ANNOTATION_STRUCTURE: u64 = 1;
+const COUNT_FIELD_INDEX: u64 = 3;
+const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Params { red: u32le, green: u32le, blue: u32le, count: u32le } wire struct WrongParams { red: u32le, green: u32le, blue: u32le, count: i32le } }";
+const SHADER: Str = "#warning Ignis_DXC_warning_fixture\ncbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
+const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
+const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
+const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0), SRV(t0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig1 PipelineConfig = { 1, RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS }; TriangleHitGroup HitGroup = { \"Filter\", \"Closest\" }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RaytracingAccelerationStructure Scene : register(t0); RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss, closesthit, anyhit) : write(caller, miss, closesthit, anyhit); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"anyhit\")] void Filter(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += 32; IgnoreHit(); } [shader(\"closesthit\")] void Closest(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += count + 7; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3((float)red - 2.0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; static const uint ForceTwoState = 5; uint flags = blue == ForceTwoState ? RAY_FLAG_FORCE_OMM_2_STATE : RAY_FLAG_NONE; dx::HitObject hit = dx::HitObject::TraceRay(Scene, flags, 0xff, 0, 1, 0, ray, data); uint outcome = hit.IsHit() ? asuint(hit.GetRayTCurrent()) : count; dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); uint pixel = DispatchRaysIndex().y * DispatchRaysDimensions().x + DispatchRaysIndex().x; output[pixel] = uint2(data.value + pixel, outcome); }";
+// The pinned DXC reflects the payload and triangle attributes ahead of Params.
+const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 3)";
+const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 3)";
+const RAYGEN_EXPORT: Str = "RayGen";
+const MISS_EXPORT: Str = "Miss";
+const HIT_GROUP_EXPORT: Str = "HitGroup";
+const CLOSEST_HIT_EXPORT: Str = "Closest";
+const RAYGEN_EXPECTED: u64 = 0x000000040000001c;
+const RAY_FRAME_WIDTH: u32 = 33;
+const RAY_FRAME_HEIGHT: u32 = 3;
+const RAYGEN_PLAN_EXPECTED: u64 = 0x3f0000000000001b;
+const RAYGEN_TRANSPARENT_PLAN_EXPECTED: u64 = 0x0000000200000014;
+const RAYGEN_UNKNOWN_PLAN_EXPECTED: u64 = 0x0000000200000034;
+const RAYGEN_FORCED_TWO_STATE_EXPECTED: u64 = 0x0000000200000016;
+const OMM_TRANSPARENT_LEVEL_ONE: u8 = 0;
+const OMM_UNKNOWN_TRANSPARENT_LEVEL_ONE: u8 = 0xaa;
+const RAYGEN_STANDARD_CONSTANTS: (u32, u32, u32, u32) = (2, 3, 4, 2);
+const RAYGEN_FORCED_TWO_STATE_CONSTANTS: (u32, u32, u32, u32) = (2, 3, 5, 2);
+const TRIANGLE_NEGATIVE_HALF: u32 = 0xbf000000;
+const TRIANGLE_POSITIVE_HALF: u32 = 0x3f000000;
+const TRIANGLE_COORDINATE_BYTES: u64 = 4;
+const RAYGEN_QUEUE: u32 = 0;
+const RAYGEN_COPY_QUEUE: u32 = 1;
+const RAYGEN_UAV: u32 = 0;
+const RAYGEN_READBACK: u32 = 1;
+const RAYGEN_PASS: u64 = 0;
+const RAYGEN_COPY_PASS: u64 = 1;
+const PLAN_WAIT: u32 = 0;
+const PLAN_EXECUTE: u32 = 2;
+const PLAN_SIGNAL: u32 = 3;
+const RAYGEN_FENCE: u64 = 7;
+const RAYGEN_COPY_FENCE: u64 = 11;
+const RAYGEN_OUTPUT_BYTES: u64 = 8;
+
+fn verify_raygen_plan(
+    inout pipeline: NativeRaytracingPipeline,
+    constants: (u32, u32, u32, u32),
+    expected: u64
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUnordered,
+        bytes: RAYGEN_OUTPUT_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: RAYGEN_OUTPUT_BYTES
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundRaygen(BufferGraphRaygenPass {
+        queue: RAYGEN_QUEUE,
+        output: RAYGEN_UAV,
+        constants: constants
+    }));
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: RAYGEN_COPY_QUEUE,
+        source: RAYGEN_UAV,
+        destination: RAYGEN_READBACK,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: RAYGEN_OUTPUT_BYTES
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: RAYGEN_QUEUE, tag: PLAN_EXECUTE, a: RAYGEN_PASS, b: 0 });
+    commands.push(CopyPlanCommand { queue: RAYGEN_QUEUE, tag: PLAN_SIGNAL, a: 0, b: RAYGEN_FENCE });
+    commands.push(CopyPlanCommand {
+        queue: RAYGEN_COPY_QUEUE,
+        tag: PLAN_WAIT,
+        a: widen_u64(RAYGEN_QUEUE),
+        b: RAYGEN_FENCE
+    });
+    commands.push(CopyPlanCommand {
+        queue: RAYGEN_COPY_QUEUE,
+        tag: PLAN_EXECUTE,
+        a: RAYGEN_COPY_PASS,
+        b: 0
+    });
+    commands.push(CopyPlanCommand {
+        queue: RAYGEN_COPY_QUEUE,
+        tag: PLAN_SIGNAL,
+        a: 0,
+        b: RAYGEN_COPY_FENCE
+    });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let result = execute_native_raygen_plan(
+        inout pipeline,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        RAYGEN_READBACK,
+        inout signals
+    );
+    result == Result::Ok(expected)
+        && signals.len() == queues.len()
+        && signals.try_get(0)
+            == Option::Some(ObservedQueueSignal { queue: RAYGEN_QUEUE, value: RAYGEN_FENCE })
+        && signals.try_get(1)
+            == Option::Some(
+                ObservedQueueSignal { queue: RAYGEN_COPY_QUEUE, value: RAYGEN_COPY_FENCE }
+            )
+}
+
+fn raygen_triangle() -> ChunkSeq[u8] {
+    let mut positions = ChunkSeq::new[u32]();
+    positions.push(TRIANGLE_NEGATIVE_HALF);
+    positions.push(TRIANGLE_NEGATIVE_HALF);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    positions.push(TRIANGLE_NEGATIVE_HALF);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    positions.push(0);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    let mut vertices = ChunkSeq::new[u8]();
+    vertices.resize(wrapping_mul(positions.len(), TRIANGLE_COORDINATE_BYTES), 0);
+    for i in 0..positions.len() {
+        vertices.try_write_u32_le(
+            wrapping_mul(i, TRIANGLE_COORDINATE_BYTES),
+            positions.try_get(i).unwrap_or(0)
+        );
+    }
+    vertices
+}
+
+fn verify_raytracing_library(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in sdk_path: Str
+) -> i32 eff [
+    Ffi[StdEnv],
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32],
+    Ffi[IgnisWin32],
+    Ffi[PulseSys]
+] {
+    let declaration = shader_declaration(in RAYTRACING_ANNOTATION, in RAYTRACING_SHADER);
+    let wrong = shader_declaration(in RAYTRACING_WRONG_ANNOTATION, in RAYTRACING_SHADER);
+    let vectors = ChunkSeq::new[u64]();
+    let shader = match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        FUEL_PER_COMPILE
+    ) {
+        Result::Ok(CachedShader::CacheHit(shader)) => shader,
+        Result::Ok(CachedShader::Compiled(result)) => result.shader,
+        Result::Err(_) => return RAYTRACING_LIBRARY_ERROR,
+    };
+    if shader_program(in shader).shader_model != ARTIFACT_SHADER_MODEL {
+        return RAYTRACING_LIBRARY_ERROR;
+    }
+    let cached = match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        0
+    ) {
+        Result::Ok(CachedShader::CacheHit(shader)) => shader,
+        _ => return RAYTRACING_LIBRARY_ERROR,
+    };
+    match compile_shader_declaration(
+        in store,
+        in component,
+        in wrong.as_slice(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        FUEL_PER_COMPILE
+    ) {
+        Result::Err(CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(
+            ShaderCacheError::CacheShaderInvalid(ShaderArtifactError::ArtifactLayout(
+                MetadataError::LayoutComponent(COUNT_FIELD_INDEX)
+            ))
+        ))) =>
+            (),
+        _ => return RAYTRACING_LIBRARY_ERROR,
+    };
+    let required = match var_bytes(in REQUIRE_DXR_ENV) {
+        Option::Some(value) => value.len() == 1 && value.try_get(0) == Option::Some(ENABLED_BYTE),
+        Option::None => false,
+    };
+    let unavailable = if required { RAYTRACING_OPEN_ERROR } else { 0 };
+    if sdk_path.len() == 0 {
+        return unavailable;
+    }
+    let mut pipeline = match open_verified_raytracing_pipeline_with_tables(
+        AGILITY_VERSION,
+        in sdk_path,
+        sink shader,
+        in RAYGEN_EXPORT,
+        in MISS_EXPORT,
+        in HIT_GROUP_EXPORT,
+        in CLOSEST_HIT_EXPORT
+    ) {
+        Result::Ok(pipeline) => pipeline,
+        Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return unavailable,
+        Result::Err(ShaderDeliveryError::DeliveryNative(status)) => return status,
+        Result::Err(_) => return RAYTRACING_OPEN_ERROR,
+    };
+    let mut constants = ChunkSeq::new[u32]();
+    constants.push(1);
+    constants.push(2);
+    constants.push(3);
+    constants.push(4);
+    let triangle = raygen_triangle();
+    let built = build_native_raytracing_scene(inout pipeline, in triangle.as_slice());
+    let mut result = 0;
+    if built != Result::Ok(()) {
+        result = RAYTRACING_SCENE_ERROR;
+    } else {
+        let mut pixels = ChunkSeq::new[u64]();
+        // Change the ray after reset so stale readback cannot pass.
+        for iteration in 0..2 {
+            let expected = if iteration == 0 {
+                RAYGEN_EXPECTED
+            } else {
+                let (red, green, blue, count) = RAYGEN_STANDARD_CONSTANTS;
+                constants.clear();
+                constants.push(red);
+                constants.push(green);
+                constants.push(blue);
+                constants.push(count);
+                RAYGEN_PLAN_EXPECTED
+            };
+            if execute_native_raygen_word(inout pipeline, in constants.as_slice())
+                != Result::Ok(expected)
+            {
+                result = if iteration == 0 {
+                    RAYTRACING_MISS_ERROR
+                } else {
+                    RAYTRACING_PLAN_ERROR
+                };
+                break;
+            }
+            if execute_native_raygen_frame(
+                inout pipeline,
+                in constants.as_slice(),
+                RAY_FRAME_WIDTH,
+                RAY_FRAME_HEIGHT,
+                inout pixels
+            )
+                != Result::Ok(())
+                || pixels.len()
+                    != wrapping_mul(widen_u64(RAY_FRAME_WIDTH), widen_u64(RAY_FRAME_HEIGHT))
+            {
+                result = RAYTRACING_PLAN_ERROR;
+                break;
+            }
+            for i in 0..pixels.len() {
+                if pixels.try_get(i) != Option::Some(wrapping_add(expected, i)) {
+                    result = RAYTRACING_PLAN_ERROR;
+                    break;
+                }
+            }
+            if result != 0 {
+                break;
+            }
+            if !verify_raygen_plan(
+                inout pipeline,
+                RAYGEN_STANDARD_CONSTANTS,
+                RAYGEN_PLAN_EXPECTED
+            ) {
+                result = RAYTRACING_PLAN_ERROR;
+                break;
+            }
+        }
+    }
+    let closed = close_native_raytracing_pipeline(sink pipeline);
+    if result == 0 && closed != Result::Ok(()) {
+        return RAYTRACING_CLOSE_ERROR;
+    }
+    if result != 0 {
+        return result;
+    }
+    let transparent = verify_opacity_micromaps(
+        sink cached,
+        in sdk_path,
+        in triangle.as_slice(),
+        OpacityMicromapFormat::OpacityTwoState
+    );
+    if transparent != 0 {
+        return transparent;
+    }
+    let cached = match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        0
+    ) {
+        Result::Ok(CachedShader::CacheHit(shader)) => shader,
+        _ => return RAYTRACING_LIBRARY_ERROR,
+    };
+    verify_opacity_micromaps(
+        sink cached,
+        in sdk_path,
+        in triangle.as_slice(),
+        OpacityMicromapFormat::OpacityFourState
+    )
+}
+
+fn verify_opacity_micromaps(
+    sink shader: VerifiedShader,
+    in sdk_path: Str,
+    in triangle: Slice[u8],
+    format: OpacityMicromapFormat
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let mut pipeline = match open_verified_raytracing_pipeline_with_tables(
+        AGILITY_VERSION,
+        in sdk_path,
+        sink shader,
+        in RAYGEN_EXPORT,
+        in MISS_EXPORT,
+        in HIT_GROUP_EXPORT,
+        in CLOSEST_HIT_EXPORT
+    ) {
+        Result::Ok(pipeline) => pipeline,
+        Result::Err(ShaderDeliveryError::DeliveryNative(status)) => return status,
+        Result::Err(_) => return RAYTRACING_OPEN_ERROR,
+    };
+    let mut masks = ChunkSeq::new[u8]();
+    let (mask, expected) = match format {
+        OpacityMicromapFormat::OpacityTwoState =>
+            (OMM_TRANSPARENT_LEVEL_ONE, RAYGEN_TRANSPARENT_PLAN_EXPECTED),
+        OpacityMicromapFormat::OpacityFourState =>
+            (OMM_UNKNOWN_TRANSPARENT_LEVEL_ONE, RAYGEN_UNKNOWN_PLAN_EXPECTED),
+    };
+    masks.push(mask);
+    let mut maps = ChunkSeq::new[OpacityMicromap]();
+    maps.push(OpacityMicromap { byte_offset: 0, subdivision_level: 1, format: format });
+    let built = build_native_raytracing_scene_with_opacity(
+        inout pipeline,
+        in triangle,
+        in masks.as_slice(),
+        in maps.as_slice()
+    );
+    let result = if built != Result::Ok(()) {
+        RAYTRACING_OMM_BUILD_ERROR
+    } else if !verify_raygen_plan(inout pipeline, RAYGEN_STANDARD_CONSTANTS, expected) {
+        RAYTRACING_OMM_READBACK_ERROR
+    } else if format == OpacityMicromapFormat::OpacityFourState
+        && !verify_raygen_plan(
+            inout pipeline,
+            RAYGEN_FORCED_TWO_STATE_CONSTANTS,
+            RAYGEN_FORCED_TWO_STATE_EXPECTED
+        )
+    {
+        RAYTRACING_FORCED_TWO_STATE_ERROR
+    } else {
+        0
+    };
+    let closed = close_native_raytracing_pipeline(sink pipeline);
+    if result == 0 && closed != Result::Ok(()) {
+        return RAYTRACING_CLOSE_ERROR;
+    }
+    result
+}
+
+pub fn shader_declaration(in header: Str, in hlsl: Str) -> ChunkSeq[u8] {
+    named_shader_declaration(in header, in "FixtureShader", in hlsl)
+}
+
+fn named_shader_declaration(in header: Str, in name: Str, in hlsl: Str) -> ChunkSeq[u8] {
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in header.as_bytes());
+    source.extend(in " const ".as_bytes());
+    source.extend(in name.as_bytes());
+    source.extend(in ": Str = r#\"".as_bytes());
+    source.extend(in hlsl.as_bytes());
+    source.extend(in "\"#;".as_bytes());
+    source
+}
+
+fn verify_pinned_sandbox(
+    in component: Slice[u8],
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let valid = match encode_dxc_request(DxcProfile::ProfileCompute, in ENTRY, in SHADER) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    match compile_verified_shader(
+        in component,
+        in valid.text.as_str(),
+        EXHAUSTED_FUEL,
+        valid.shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Err(ShaderCompileError::Guest(ShaderGuestError::RuntimeDiagnostic(
+            message
+        ))) if message
+            .len()
+            != 0 =>
+            (),
+        _ => return false,
+    }
+    let forbidden = match encode_dxc_request(
+        DxcProfile::ProfileCompute,
+        in ENTRY,
+        in FILESYSTEM_SHADER
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    match compile_verified_shader(
+        in component,
+        in forbidden.text.as_str(),
+        FUEL_PER_COMPILE,
+        forbidden.shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Err(ShaderCompileError::CompilationFailed(message)) => message.len() != 0,
+        _ => false,
+    }
+}
+
+fn run_acceptance(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in sdk_path: Str,
+    in database_path: Str,
+    verify_sandbox: bool
+) -> i32 eff [
+    Ffi[StdEnv],
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32],
+    Ffi[IgnisWin32],
+    Ffi[PulseSys]
+] {
+    let wire = match read_shader_wire_layout(
+        in PARAMS_SCHEMA.as_bytes(),
+        in PARAMS_STRUCT.as_bytes()
+    ) {
+        Result::Ok(wire) => wire,
+        Result::Err(_) => return LAYOUT_ERROR,
+    };
+    let layout = ShaderLayoutSelection {
+        root: PARAMS_ANNOTATION_ROOT,
+        structure: PARAMS_ANNOTATION_STRUCTURE,
+        size: wire.size,
+        alignment: wire.alignment,
+    };
+
+    let vectors = ChunkSeq::new[u64]();
+    let header = "@hlsl_sm69(cs_6_9, main, Params, 0, 1)";
+    let first = shader_declaration(in header, in SHADER);
+    let second = named_shader_declaration(in header, in "CachedFixtureShader", in SHADER);
+    let mut module = String::new();
+    module.push_str(in "const UNRELATED: u64 = 0;\n");
+    let first_start = module.len();
+    let Option::Some(first_text) = String::from_utf8(in first.as_slice()) else {
+        return COMPILE_ERROR;
+    };
+    module.push_str(in first_text.as_str());
+    module.push_str(in "\n// Shader declarations are expanded in source order.\n");
+    let second_start = module.len();
+    let Option::Some(second_text) = String::from_utf8(in second.as_slice()) else {
+        return COMPILE_ERROR;
+    };
+    module.push_str(in second_text.as_str());
+    let mut queries = shader_queries();
+    let Result::Ok(compiled) = compile_shader_module_incremental(
+        inout queries,
+        in store,
+        in component,
+        in module.as_str(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        FUEL_PER_COMPILE
+    ) else {
+        return COMPILE_ERROR;
+    };
+    let mut compiled = compiled;
+    // The second annotation changes the Vesper name, not the DXC inputs.
+    if shader_query_hits(in queries) != 1 {
+        return CACHE_HIT_ERROR;
+    }
+    if compiled.len() != 2 {
+        return COMPILE_ERROR;
+    }
+    let Option::Some(second_result) = compiled.pop() else {
+        return COMPILE_ERROR;
+    };
+    if second_result.name != "CachedFixtureShader" || second_result.span.start != second_start {
+        return COMPILE_ERROR;
+    }
+    let cached_diagnostics = match second_result.artifact {
+        CachedShader::CacheHit(shader) => copy_shader_diagnostics(in shader),
+        _ => return CACHE_HIT_ERROR,
+    };
+    let Option::Some(first_result) = compiled.pop() else {
+        return COMPILE_ERROR;
+    };
+    if first_result.name != "FixtureShader" || first_result.span.start != first_start {
+        return COMPILE_ERROR;
+    }
+    match first_result.artifact {
+        CachedShader::Compiled(value) => {
+            if shader_program(in value.shader).shader_model != ARTIFACT_SHADER_MODEL {
+                return COMPILE_ERROR;
+            }
+            if verify_sandbox {
+                let Option::Some(fresh) = String::from_utf8(in value.diagnostics.as_slice()) else {
+                    return DIAGNOSTIC_ERROR;
+                };
+                let Option::Some(cached) = String::from_utf8(
+                    in cached_diagnostics.as_slice()
+                ) else {
+                    return DIAGNOSTIC_ERROR;
+                };
+                if fresh.len() == 0 || fresh != cached {
+                    return DIAGNOSTIC_ERROR;
+                }
+            }
+            if !verify_sandbox && database_path.len() != 0 {
+                match store_verified_compute_shader_database(
+                    AGILITY_VERSION,
+                    in sdk_path,
+                    in database_path,
+                    sink value.shader
+                ) {
+                    Result::Ok(_) => (),
+                    Result::Err(_) => return DATABASE_ERROR,
+                }
+            }
+        },
+        _ => return COMPILE_ERROR,
+    };
+
+    let cached = compile_hlsl_cached(
+        in store,
+        in component,
+        DxcProfile::ProfileCompute,
+        in ENTRY,
+        in SHADER,
+        0,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    );
+    match cached {
+        Result::Ok(CachedShader::CacheHit(value)) => {
+            if shader_program(in value).shader_model != ARTIFACT_SHADER_MODEL {
+                return CACHE_HIT_ERROR;
+            }
+            if sdk_path.len() != 0 {
+                match verify_compute_shader_delivery(AGILITY_VERSION, in sdk_path, sink value) {
+                    Result::Ok(_) => (),
+                    Result::Err(_) => return DELIVERY_ERROR,
+                }
+            }
+        },
+        _ => return CACHE_HIT_ERROR,
+    };
+
+    let wrong = shader_declaration(in "@hlsl_sm69(cs_6_9, main, WrongParams, 0, 1)", in SHADER);
+    let Option::Some(wrong_text) = String::from_utf8(in wrong.as_slice()) else {
+        return LAYOUT_ERROR;
+    };
+    module.push_str(in "\n");
+    let wrong_start = module.len();
+    module.push_str(in wrong_text.as_str());
+    let mismatch = compile_shader_module_incremental(
+        inout queries,
+        in store,
+        in component,
+        in module.as_str(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        FUEL_PER_COMPILE
+    );
+    // The next revision retains both earlier queries. Its new wire
+    // contract must reach the verifier, despite sharing their HLSL tree.
+    if shader_query_hits(in queries) != 3 {
+        return CACHE_HIT_ERROR;
+    }
+    match mismatch {
+        Result::Err(ShaderModuleError::ShaderExpansionFailed(
+            span,
+            CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(
+                ShaderCacheError::CacheShaderInvalid(ShaderArtifactError::ArtifactLayout(
+                    MetadataError::LayoutComponent(COUNT_FIELD_INDEX)
+                ))
+            ))
+        )) if span.start
+            == wrong_start
+            && span.end == module.len() =>
+            (),
+        _ => return LAYOUT_ERROR,
+    };
+
+    if verify_sandbox
+        && !verify_pinned_sandbox(
+            in component,
+            layout,
+            in wire.names.as_slice(),
+            in wire.fields.as_slice()
+        )
+    {
+        return SANDBOX_ERROR;
+    }
+    if verify_sandbox
+        && sdk_path.len() != 0
+        && !verify_gpu_roundtrip(
+            in store,
+            in component,
+            AGILITY_VERSION,
+            in sdk_path,
+            FUEL_PER_COMPILE,
+            GpuDelivery::Immediate
+        )
+    {
+        return GPU_ROUNDTRIP_ERROR;
+    }
+    if verify_sandbox
+        && sdk_path.len() != 0
+        && !verify_gpu_roundtrip(
+            in store,
+            in component,
+            AGILITY_VERSION,
+            in sdk_path,
+            FUEL_PER_COMPILE,
+            GpuDelivery::MaterialDecode
+        )
+    {
+        return MATERIAL_DECODE_ERROR;
+    }
+    if verify_sandbox
+        && sdk_path.len() != 0
+        && !verify_wasi_work_graph(
+            in store,
+            in component,
+            AGILITY_VERSION,
+            in sdk_path,
+            FUEL_PER_COMPILE
+        )
+    {
+        return WORK_GRAPH_ROUNDTRIP_ERROR;
+    }
+    if verify_sandbox {
+        let raytracing = verify_raytracing_library(in store, in component, in sdk_path);
+        if raytracing != 0 {
+            return raytracing;
+        }
+    }
+    if verify_sandbox && database_path.len() != 0 {
+        let path = match String::from_utf8(in database_path.as_bytes()) {
+            Option::Some(path) => path,
+            Option::None => return DATABASE_ERROR,
+        };
+        if !verify_gpu_roundtrip(
+            in store,
+            in component,
+            AGILITY_VERSION,
+            in sdk_path,
+            0,
+            GpuDelivery::StageDatabase(path)
+        ) {
+            return DATABASE_ERROR;
+        }
+    }
+    let invalid = compile_hlsl_cached(
+        in store,
+        in component,
+        DxcProfile::ProfileCompute,
+        in ENTRY,
+        in INVALID_SHADER,
+        FUEL_PER_COMPILE,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    );
+    match invalid {
+        Result::Err(CachedShaderError::CompileFailure(ShaderCompileError::CompilationFailed(
+            message
+        ))) => {
+            if message.len() == 0 {
+                DIAGNOSTIC_ERROR
+            } else {
+                0
+            }
+        },
+        _ => DIAGNOSTIC_ERROR,
+    }
+}
+
+pub fn main()
+    -> i32 eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[IgnisWasmtime],
+        Ffi[IgnisWasiWin32],
+        Ffi[IgnisWin32],
+        Ffi[PulseSys]
+    ] {
+    let component_path = match arg(COMPONENT_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return USAGE_ERROR,
+    };
+    let cache_path = match arg(CACHE_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return USAGE_ERROR,
+    };
+    let component = handle Fail[IoError] in {
+        read(in component_path.as_str())
+    } with {
+        return bytes => bytes,
+        raise(_error, _resume) => ChunkSeq::new[u8](),
+    };
+    if component.len() == 0 {
+        return COMPONENT_FILE_ERROR;
+    }
+    let pinned = component.try_read_u32_le(WASM_VERSION_OFFSET) == Option::Some(WASM_CORE_VERSION);
+    let component = if pinned {
+        match build_dxc_shader_component(in component.as_slice()) {
+            Result::Ok(component) => component,
+            Result::Err(_) => return COMPONENT_BUILD_ERROR,
+        }
+    } else {
+        component
+    };
+    let store = match open_shader_store(in cache_path.as_bytes(), true) {
+        Result::Ok(store) => store,
+        Result::Err(_) => return CACHE_OPEN_ERROR,
+    };
+    if let Option::Some(ready) = arg(READY_PSDB_ARGUMENT) {
+        let sdk = match arg(SDK_ARGUMENT) {
+            Option::Some(path) => path,
+            Option::None => return USAGE_ERROR,
+        };
+        let missing = match arg(MISSING_PSDB_ARGUMENT) {
+            Option::Some(path) => path,
+            Option::None => return USAGE_ERROR,
+        };
+        if !pinned {
+            return USAGE_ERROR;
+        }
+        if let Option::Some(mode) = arg(GRAPHICS_PSDB_ARGUMENT) {
+            if mode != "--graphics-psdb" {
+                return USAGE_ERROR;
+            }
+            let loaded = verify_forge_graphics_psdb(
+                in store,
+                in component.as_slice(),
+                AGILITY_VERSION,
+                in sdk.as_str(),
+                in ready.as_str(),
+                ShaderCacheAvailability::ShaderCacheReady
+            );
+            let fallback = loaded
+                && verify_forge_graphics_psdb(
+                    in store,
+                    in component.as_slice(),
+                    AGILITY_VERSION,
+                    in sdk.as_str(),
+                    in missing.as_str(),
+                    ShaderCacheAvailability::ShaderCacheMissing
+                );
+            return if fallback { 0 } else { GPU_ROUNDTRIP_ERROR };
+        }
+        if !verify_gpu_roundtrip(
+            in store,
+            in component.as_slice(),
+            AGILITY_VERSION,
+            in sdk.as_str(),
+            0,
+            GpuDelivery::ReadyDatabase(ready)
+        )
+            || !verify_gpu_roundtrip(
+                in store,
+                in component.as_slice(),
+                AGILITY_VERSION,
+                in sdk.as_str(),
+                0,
+                GpuDelivery::MissingDatabase(missing)
+            )
+        {
+            return GPU_ROUNDTRIP_ERROR;
+        }
+        return 0;
+    }
+    match arg(SDK_ARGUMENT) {
+        Option::Some(path) => match arg(DATABASE_ARGUMENT) {
+            Option::Some(database) =>
+                run_acceptance(
+                    in store,
+                    in component.as_slice(),
+                    in path.as_str(),
+                    in database.as_str(),
+                    pinned
+                ),
+            Option::None =>
+                run_acceptance(in store, in component.as_slice(), in path.as_str(), in "", pinned),
+        },
+        Option::None => run_acceptance(in store, in component.as_slice(), in "", in "", pinned),
+    }
+}

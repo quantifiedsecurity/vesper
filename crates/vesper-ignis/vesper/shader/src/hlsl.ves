@@ -1,0 +1,271 @@
+//! Structural HLSL input to the Forge shader query. Emit the tree in
+//! depth-first order, without building recursive nodes on the host stack.
+//! DXC still owns preprocessing, name resolution, types and diagnostics.
+
+use @vesper-std/hash::blake3::{Digest, blake3_derive_key};
+
+const TREE_DOMAIN: Str = "Vesper Ignis HLSL syntax v2";
+const OPAQUE_DOMAIN: Str = "Vesper Ignis HLSL preprocessing input v1";
+const TREE_END: u8 = 0;
+const WORD_NODE: u8 = 1;
+const OPERATOR_NODE: u8 = 2;
+const QUOTED_NODE: u8 = 3;
+const BLOCK_NODE: u8 = 4;
+const GROUP_NODE: u8 = 5;
+const INDEX_NODE: u8 = 6;
+const END_GROUP: u8 = 7;
+const STATEMENT_END: u8 = 8;
+const ARGUMENT_END: u8 = 9;
+const NUMBER_NODE: u8 = 10;
+const NUL: u8 = 0;
+const TAB: u8 = 9;
+const LF: u8 = 10;
+const CR: u8 = 13;
+const SPACE: u8 = 32;
+const DOUBLE_QUOTE: u8 = 34;
+const DIRECTIVE: u8 = 35;
+const SINGLE_QUOTE: u8 = 39;
+const LEFT_PAREN: u8 = 40;
+const RIGHT_PAREN: u8 = 41;
+const STAR: u8 = 42;
+const PLUS: u8 = 43;
+const COMMA: u8 = 44;
+const MINUS: u8 = 45;
+const DOT: u8 = 46;
+const SLASH: u8 = 47;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const SEMICOLON: u8 = 59;
+const UPPER_A: u8 = 65;
+const UPPER_E: u8 = 69;
+const UPPER_P: u8 = 80;
+const UPPER_Z: u8 = 90;
+const LEFT_BRACKET: u8 = 91;
+const ESCAPE: u8 = 92;
+const RIGHT_BRACKET: u8 = 93;
+const UNDERSCORE: u8 = 95;
+const LOWER_A: u8 = 97;
+const LOWER_E: u8 = 101;
+const LOWER_P: u8 = 112;
+const LOWER_Z: u8 = 122;
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const COMMENT_PAIR: u64 = 2;
+const FIRST_NON_ASCII: u8 = 128;
+
+fn word(c: u8) -> bool {
+    (c >= UPPER_A && c <= UPPER_Z)
+        || (c >= LOWER_A && c <= LOWER_Z)
+        || (c >= ZERO && c <= NINE)
+        || c == UNDERSCORE
+}
+
+fn whitespace(c: u8) -> bool {
+    c == SPACE || (c >= TAB && c <= CR)
+}
+
+fn punctuation(c: u8) -> bool {
+    c != NUL
+        && c < FIRST_NON_ASCII
+        && c != DOT
+        && c != SLASH
+        && c != ESCAPE
+        && c != DIRECTIVE
+        && c != DOUBLE_QUOTE
+        && c != SINGLE_QUOTE
+        && c != LEFT_BRACE
+        && c != RIGHT_BRACE
+        && c != LEFT_BRACKET
+        && c != RIGHT_BRACKET
+        && c != LEFT_PAREN
+        && c != RIGHT_PAREN
+        && c != SEMICOLON
+        && c != COMMA
+        && !whitespace(c)
+        && !word(c)
+}
+
+// A preprocessing number includes its decimal points and any sign
+// immediately after e/E or p/P. DXC decides whether that spelling is a
+// valid literal. Trivia cannot split one number without changing its tree.
+fn number_end(in source: Slice[u8], start: u64) -> u64 {
+    let mut pos = wrapping_add(start, 1);
+    let mut exponent = false;
+    while pos < source.len() {
+        let c = source.try_get(pos).unwrap_or(NUL);
+        if !word(c) && c != DOT && !(exponent && (c == PLUS || c == MINUS)) {
+            break;
+        }
+        exponent = c == LOWER_E || c == UPPER_E || c == LOWER_P || c == UPPER_P;
+        pos = wrapping_add(pos, 1);
+    }
+    pos
+}
+
+fn quoted_end(in source: Slice[u8], start: u64, delimiter: u8) -> Option[u64] {
+    let mut pos = wrapping_add(start, 1);
+    while pos < source.len() {
+        let c = source.try_get(pos)?;
+        pos = wrapping_add(pos, 1);
+        if c == delimiter {
+            return Option::Some(pos);
+        }
+        if c == NUL || c == LF || c == CR {
+            return Option::None;
+        }
+        if c == ESCAPE {
+            let escaped = source.try_get(pos)?;
+            if escaped == NUL || escaped == LF || escaped == CR {
+                return Option::None;
+            }
+            pos = wrapping_add(pos, 1);
+        }
+    }
+    Option::None
+}
+
+fn comment_end(in source: Slice[u8], start: u64, line: bool) -> Option[u64] {
+    let mut pos = wrapping_add(start, COMMENT_PAIR);
+    while pos < source.len() {
+        let c = source.try_get(pos)?;
+        pos = wrapping_add(pos, 1);
+        if c == NUL || c == ESCAPE {
+            return Option::None;
+        }
+        if line && (c == CR || c == LF) {
+            return Option::Some(pos);
+        }
+        if !line && c == STAR && source.try_get(pos) == Option::Some(SLASH) {
+            return Option::Some(wrapping_add(pos, 1));
+        }
+    }
+    if line {
+        Option::Some(pos)
+    } else {
+        Option::None
+    }
+}
+
+fn tree_digest(in source: Slice[u8]) -> Option[Digest] {
+    let mut tree = ChunkSeq::new[u8]();
+    let mut closing = ChunkSeq::new[u8]();
+    let mut pos: u64 = 0;
+    while pos < source.len() {
+        let start = pos;
+        let c = source.try_get(start)?;
+        pos = wrapping_add(pos, 1);
+        let next = source.try_get(pos).unwrap_or(NUL);
+        if c == DIRECTIVE
+            || c == ESCAPE
+            || c == NUL
+            || c >= FIRST_NON_ASCII
+            || (c == UNDERSCORE && next == UNDERSCORE)
+            || (c == DOT && next == DOT)
+        {
+            // Keep full spelling for directives, line splices, builtins
+            // such as __LINE__, and lexical extensions left to DXC.
+            return Option::None;
+        } else if whitespace(c) {
+            continue;
+        } else if c == SLASH && (next == STAR || next == SLASH) {
+            pos = comment_end(in source, start, next == SLASH)?;
+        } else if c == LEFT_BRACE {
+            closing.push(RIGHT_BRACE);
+            tree.push(BLOCK_NODE);
+        } else if c == LEFT_PAREN {
+            closing.push(RIGHT_PAREN);
+            tree.push(GROUP_NODE);
+        } else if c == LEFT_BRACKET {
+            closing.push(RIGHT_BRACKET);
+            tree.push(INDEX_NODE);
+        } else if c == RIGHT_BRACE || c == RIGHT_BRACKET || c == RIGHT_PAREN {
+            if closing.pop() != Option::Some(c) {
+                return Option::None;
+            }
+            tree.push(END_GROUP);
+        } else if c == SEMICOLON {
+            tree.push(STATEMENT_END);
+        } else if c == COMMA {
+            tree.push(ARGUMENT_END);
+        } else {
+            if c == SINGLE_QUOTE || c == DOUBLE_QUOTE {
+                pos = quoted_end(in source, start, c)?;
+                tree.push(QUOTED_NODE);
+            } else if (c >= ZERO && c <= NINE) || (c == DOT && next >= ZERO && next <= NINE) {
+                pos = number_end(in source, start);
+                tree.push(NUMBER_NODE);
+            } else if word(c) {
+                while word(source.try_get(pos).unwrap_or(NUL)) {
+                    pos = wrapping_add(pos, 1);
+                }
+                let following = source.try_get(pos).unwrap_or(NUL);
+                if following == DOUBLE_QUOTE || following == SINGLE_QUOTE {
+                    // Literal prefixes must stay attached to their quotes.
+                    return Option::None;
+                }
+                tree.push(WORD_NODE);
+            } else {
+                while punctuation(source.try_get(pos).unwrap_or(NUL)) {
+                    pos = wrapping_add(pos, 1);
+                }
+                tree.push(OPERATOR_NODE);
+            }
+            tree.extend(in source[start..pos]);
+            tree.push(TREE_END);
+        }
+    }
+    if closing.len() != 0 {
+        return Option::None;
+    }
+    Option::Some(blake3_derive_key(in TREE_DOMAIN, in tree.as_slice()))
+}
+
+/// Preserve the complete spelling for preprocessing or incomplete syntax.
+/// The artifact key additionally includes exact source bytes, because DXC
+/// diagnostics carry line numbers and columns even without directives.
+pub fn hlsl_ast_digest(in source: Slice[u8]) -> Digest {
+    match tree_digest(in source) {
+        Option::Some(digest) => digest,
+        Option::None => blake3_derive_key(in OPAQUE_DOMAIN, in source),
+    }
+}
+
+test {
+    fn test_hlsl_numeric_token_boundaries() -> bool {
+        hlsl_ast_digest(in "1.0f".as_bytes()) != hlsl_ast_digest(in "1 . 0f".as_bytes())
+            && hlsl_ast_digest(in "x=.5".as_bytes()) != hlsl_ast_digest(in "x=. 5".as_bytes())
+            && hlsl_ast_digest(in "1e-3".as_bytes()) != hlsl_ast_digest(in "1e/**/-3".as_bytes())
+            && hlsl_ast_digest(in "0x1.fp+2".as_bytes())
+                != hlsl_ast_digest(in "0x1.fp +2".as_bytes())
+            && hlsl_ast_digest(in "x=.5".as_bytes()) == hlsl_ast_digest(in "x = .5".as_bytes())
+    }
+
+    fn test_hlsl_macro_and_operator_boundaries() -> bool {
+        hlsl_ast_digest(in "__LINE__".as_bytes()) != hlsl_ast_digest(in "\n__LINE__".as_bytes())
+            && hlsl_ast_digest(in "a>=b".as_bytes()) != hlsl_ast_digest(in "a> =b".as_bytes())
+            && hlsl_ast_digest(in "a/=b".as_bytes()) != hlsl_ast_digest(in "a/ =b".as_bytes())
+            && hlsl_ast_digest(in "L\"x\"".as_bytes()) != hlsl_ast_digest(in "L \"x\"".as_bytes())
+    }
+
+    fn test_hlsl_groups_and_comments() -> bool {
+        let a = hlsl_ast_digest(in "float f(){return v[0];}".as_bytes());
+        let b = hlsl_ast_digest(in "float /* } */ f() { // (\n return v[0]; }".as_bytes());
+        let c = hlsl_ast_digest(in "float f(){return v(0);}".as_bytes());
+        let d = hlsl_ast_digest(in "float f(){return v[1];}".as_bytes());
+        a == b && a != c && a != d
+    }
+
+    fn test_hlsl_spelling_sensitive_syntax() -> bool {
+        let a = hlsl_ast_digest(in "#define X(a) #a\nX(a + b)".as_bytes());
+        let b = hlsl_ast_digest(in "#define X(a) #a\nX(a+b)".as_bytes());
+        let c = hlsl_ast_digest(in "a+ +b".as_bytes());
+        let d = hlsl_ast_digest(in "a++b".as_bytes());
+        let e = hlsl_ast_digest(in "[shader(\"//}\")]".as_bytes());
+        let f = hlsl_ast_digest(in "[shader(\"//]\")]".as_bytes());
+        a != b
+            && c != d
+            && e != f
+            && tree_digest(in "f(]".as_bytes()) == Option::None
+            && tree_digest(in "a/*".as_bytes()) == Option::None
+    }
+}

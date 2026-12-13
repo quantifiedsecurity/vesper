@@ -1,0 +1,294 @@
+//! Conservative max-depth pyramid for conventional D3D depth (near 0,
+//! far 1). Levels share one allocation. Refresh in place after a depth
+//! frame retires. Invalid history must never hide geometry.
+const FAR_DEPTH: u32 = 0x3f800000;
+const MAX_TEXTURE_EXTENT: u64 = 16384;
+const REDUCTION_WIDTH: u64 = 2;
+
+copy struct DepthLevel {
+    base: u64,
+    width: u64,
+    height: u64,
+}
+
+pub struct DepthPyramid {
+    levels: ChunkSeq[DepthLevel],
+    samples: ChunkSeq[u32],
+    valid: bool,
+}
+
+/// Half-open pixel bounds including every potentially covered sample.
+pub copy struct DepthBounds {
+    pub left: u64,
+    pub top: u64,
+    pub right: u64,
+    pub bottom: u64,
+}
+
+pub copy struct DepthFootprint {
+    pub upper_left: u32,
+    pub upper_right: u32,
+    pub lower_left: u32,
+    pub lower_right: u32,
+}
+
+fn uncovered() -> DepthFootprint {
+    DepthFootprint {
+        upper_left: FAR_DEPTH,
+        upper_right: FAR_DEPTH,
+        lower_left: FAR_DEPTH,
+        lower_right: FAR_DEPTH
+    }
+}
+
+pub fn new_depth_pyramid(width: u64, height: u64) -> Option[DepthPyramid] {
+    if width == 0 || height == 0 || width > MAX_TEXTURE_EXTENT || height > MAX_TEXTURE_EXTENT {
+        return Option::None;
+    }
+    let mut levels = ChunkSeq::new[DepthLevel]();
+    let mut w = width;
+    let mut h = height;
+    let mut total: u64 = 0;
+    loop {
+        levels.push(DepthLevel { base: total, width: w, height: h });
+        total = wrapping_add(total, wrapping_mul(w, h));
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = wrapping_add(w, 1) / REDUCTION_WIDTH;
+        h = wrapping_add(h, 1) / REDUCTION_WIDTH;
+    }
+    // GPU-only scenes need the compact offset table but no CPU depth mirror.
+    let samples = ChunkSeq::new[u32]();
+    Option::Some(DepthPyramid { levels: levels, samples: samples, valid: false })
+}
+
+fn reserve_depth_samples(inout pyramid: DepthPyramid) -> bool {
+    let Option::Some(last) = pyramid.levels.try_get(wrapping_sub(pyramid.levels.len(), 1)) else {
+        return false;
+    };
+    pyramid.samples.resize(wrapping_add(last.base, 1), FAR_DEPTH);
+    true
+}
+
+fn index(level: DepthLevel, x: u64, y: u64) -> u64 {
+    wrapping_add(level.base, wrapping_add(x, wrapping_mul(y, level.width)))
+}
+
+fn sample(in pyramid: DepthPyramid, level: DepthLevel, x: u64, y: u64) -> u32 {
+    let ix = if x >= level.width {
+        wrapping_sub(level.width, 1)
+    } else {
+        x
+    };
+    let iy = if y >= level.height {
+        wrapping_sub(level.height, 1)
+    } else {
+        y
+    };
+    match pyramid.samples.try_get(index(level, ix, iy)) {
+        Option::Some(bits) => bits,
+        Option::None => FAR_DEPTH,
+    }
+}
+
+fn farther(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+pub fn invalidate_depth(inout pyramid: DepthPyramid) {
+    pyramid.valid = false;
+}
+
+pub fn refresh_depth(inout pyramid: DepthPyramid, in depth_bits: Slice[u32]) -> bool {
+    pyramid.valid = false;
+    let Option::Some(mut_base) = pyramid.levels.try_get(0) else {
+        return false;
+    };
+    if depth_bits.len() != wrapping_mul(mut_base.width, mut_base.height)
+        || !reserve_depth_samples(inout pyramid)
+    {
+        return false;
+    }
+    for i in 0..depth_bits.len() {
+        // Nonnegative IEEE floats sort by their unsigned representation.
+        let bits = match depth_bits.try_get(i) {
+            Option::Some(value) if value <= FAR_DEPTH => value,
+            _ => FAR_DEPTH,
+        };
+        pyramid.samples.try_set(i, bits);
+    }
+    reduce_depth(inout pyramid, mut_base)
+}
+
+const CHANNEL_BITS: u64 = 32;
+
+/// Import a retired MESHLET_GRAPH target. The low word is a nonzero
+/// coverage marker and the high word is the rasterized device depth.
+/// Reuse only while the camera and opaque occluders remain unchanged.
+pub fn refresh_mesh_depth(
+    inout pyramid: DepthPyramid,
+    width: u64,
+    height: u64,
+    in pixels: Slice[u64]
+) -> bool {
+    pyramid.valid = false;
+    let Option::Some(base) = pyramid.levels.try_get(0) else {
+        return false;
+    };
+    if base.width != width
+        || base.height != height
+        || pixels.len() != wrapping_mul(width, height)
+        || !reserve_depth_samples(inout pyramid)
+    {
+        return false;
+    }
+    for i in 0..pixels.len() {
+        let pixel = pixels.try_get(i).unwrap_or(0);
+        let bits = wrapping_u32(pixel >> CHANNEL_BITS);
+        let z = if wrapping_u32(pixel) == 0 || bits > FAR_DEPTH {
+            FAR_DEPTH
+        } else {
+            bits
+        };
+        pyramid.samples.try_set(i, z);
+    }
+    reduce_depth(inout pyramid, base)
+}
+
+fn reduce_depth(inout pyramid: DepthPyramid, base: DepthLevel) -> bool {
+    let mut previous = base;
+    for i in 1..pyramid.levels.len() {
+        let Option::Some(level) = pyramid.levels.try_get(i) else {
+            return false;
+        };
+        for y in 0..level.height {
+            let top = wrapping_mul(y, REDUCTION_WIDTH);
+            let bottom = wrapping_add(top, 1);
+            for x in 0..level.width {
+                let left = wrapping_mul(x, REDUCTION_WIDTH);
+                let right = wrapping_add(left, 1);
+                let upper = farther(
+                    sample(in pyramid, previous, left, top),
+                    sample(in pyramid, previous, right, top)
+                );
+                let lower = farther(
+                    sample(in pyramid, previous, left, bottom),
+                    sample(in pyramid, previous, right, bottom)
+                );
+                pyramid.samples.try_set(index(level, x, y), farther(upper, lower));
+            }
+        }
+        previous = level;
+    }
+    pyramid.valid = true;
+    true
+}
+
+pub fn depth_footprint(in pyramid: DepthPyramid, bounds: DepthBounds) -> DepthFootprint {
+    lookup_footprint(in pyramid, bounds, 0)
+}
+
+/// Byte offsets into a GPU depth pyramid with its padded color prefix.
+/// Offset zero is reserved for unavailable or invalidated history.
+pub fn gpu_depth_footprint(
+    in pyramid: DepthPyramid,
+    bounds: DepthBounds,
+    base: u32,
+    valid: bool
+) -> DepthFootprint {
+    if !valid || base == 0 {
+        return absent_offsets();
+    }
+    lookup_footprint(in pyramid, bounds, base)
+}
+
+fn absent_offsets() -> DepthFootprint {
+    DepthFootprint { upper_left: 0, upper_right: 0, lower_left: 0, lower_right: 0 }
+}
+
+fn gpu_offset(start: u32, level: DepthLevel, x: u64, y: u64) -> u32 {
+    let word_bytes: u32 = 4;
+    wrapping_add(start, wrapping_mul(wrapping_u32(index(level, x, y)), word_bytes))
+}
+
+fn lookup_footprint(in pyramid: DepthPyramid, bounds: DepthBounds, start: u32) -> DepthFootprint {
+    let empty = if start != 0 {
+        absent_offsets()
+    } else {
+        uncovered()
+    };
+    let Option::Some(base) = pyramid.levels.try_get(0) else {
+        return empty;
+    };
+    if (start == 0 && !pyramid.valid)
+        || bounds.left >= bounds.right
+        || bounds.top >= bounds.bottom
+        || bounds.right > base.width
+        || bounds.bottom > base.height
+    {
+        return empty;
+    }
+    let mut x = bounds.left;
+    let mut y = bounds.top;
+    let mut last_x = wrapping_sub(bounds.right, 1);
+    let mut last_y = wrapping_sub(bounds.bottom, 1);
+    for i in 0..pyramid.levels.len() {
+        if wrapping_sub(last_x, x) <= 1 && wrapping_sub(last_y, y) <= 1 {
+            let Option::Some(level) = pyramid.levels.try_get(i) else {
+                return empty;
+            };
+            if start != 0 {
+                return DepthFootprint {
+                    upper_left: gpu_offset(start, level, x, y),
+                    upper_right: gpu_offset(start, level, last_x, y),
+                    lower_left: gpu_offset(start, level, x, last_y),
+                    lower_right: gpu_offset(start, level, last_x, last_y)
+                };
+            }
+            return DepthFootprint {
+                upper_left: sample(in pyramid, level, x, y),
+                upper_right: sample(in pyramid, level, last_x, y),
+                lower_left: sample(in pyramid, level, x, last_y),
+                lower_right: sample(in pyramid, level, last_x, last_y),
+            };
+        }
+        x = x / REDUCTION_WIDTH;
+        y = y / REDUCTION_WIDTH;
+        last_x = last_x / REDUCTION_WIDTH;
+        last_y = last_y / REDUCTION_WIDTH;
+    }
+    empty
+}
+
+test {
+    fn test_conservative_depth() -> bool {
+        let Option::Some(p) = new_depth_pyramid(5, 3) else {
+            return false;
+        };
+        let mut pyramid = p;
+        let bounds = DepthBounds { left: 0, top: 0, right: 5, bottom: 3 };
+        let mut bits = ChunkSeq::new[u32]();
+        bits.resize(15, 0);
+        bits.try_set(14, 0x3f000000);
+        if !refresh_depth(inout pyramid, in bits.as_slice()) {
+            return false;
+        }
+        let full = depth_footprint(in pyramid, bounds);
+        let corner = depth_footprint(
+            in pyramid,
+            DepthBounds { left: 0, top: 0, right: 2, bottom: 2 }
+        );
+        bits.try_set(14, 0x7fc00000);
+        if !refresh_depth(inout pyramid, in bits.as_slice()) {
+            return false;
+        }
+        let unknown = depth_footprint(in pyramid, bounds);
+        bits.clear();
+        !refresh_depth(inout pyramid, in bits.as_slice())
+            && full.lower_right == 0x3f000000
+            && corner.lower_right == 0
+            && unknown.lower_right == FAR_DEPTH
+            && depth_footprint(in pyramid, bounds).upper_left == FAR_DEPTH
+    }
+}

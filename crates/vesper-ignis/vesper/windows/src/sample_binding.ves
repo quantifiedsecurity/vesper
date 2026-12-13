@@ -1,0 +1,109 @@
+//! Root layouts understood by the DirectStorage sampling command list.
+
+use @vesper/ignis-shader::{read_root_signature};
+
+const ROOT_VERSION_OFFSET: u64 = 0;
+const ROOT_PARAMETER_COUNT_OFFSET: u64 = 4;
+const ROOT_FIRST_PARAMETER_OFFSET: u64 = 8;
+const ROOT_STATIC_SAMPLER_COUNT_OFFSET: u64 = 12;
+const ROOT_FLAGS_OFFSET: u64 = 20;
+const ROOT_VERSION_1_0: u32 = 1;
+const ROOT_VERSION_1_1: u32 = 2;
+const ROOT_VERSION_1_2: u32 = 3;
+const ROOT_DIRECT_HEAP_FLAG: u32 = 0x400;
+const ROOT_TABLE_PARAMETER: u32 = 0;
+const ROOT_CONSTANTS_PARAMETER: u32 = 1;
+const ROOT_PARAMETER_VISIBILITY_OFFSET: u64 = 4;
+const ROOT_PARAMETER_DATA_OFFSET: u64 = 8;
+const ROOT_VISIBILITY_ALL: u32 = 0;
+const ROOT_CONSTANT_REGISTER_OFFSET: u64 = 0;
+const ROOT_CONSTANT_SPACE_OFFSET: u64 = 4;
+const ROOT_CONSTANT_COUNT_OFFSET: u64 = 8;
+const ROOT_TABLE_RANGE_COUNT_OFFSET: u64 = 0;
+const ROOT_TABLE_RANGE_START_OFFSET: u64 = 4;
+const RANGE_KIND_OFFSET: u64 = 0;
+const RANGE_COUNT_OFFSET: u64 = 4;
+const RANGE_REGISTER_OFFSET: u64 = 8;
+const RANGE_SPACE_OFFSET: u64 = 12;
+const RANGE_TABLE_OFFSET_1_0: u64 = 16;
+const RANGE_TABLE_OFFSET_1_1: u64 = 20;
+const RANGE_BYTES_1_0: u64 = 20;
+const RANGE_BYTES_1_1: u64 = 24;
+const RANGE_KIND_SRV: u32 = 0;
+const RANGE_KIND_UAV: u32 = 1;
+const RANGE_APPEND: u32 = 0xffffffff;
+const SAMPLE_BINDING_COUNT: u32 = 2;
+
+pub copy enum StorageSampleBinding {
+    StorageSampleDescriptorTable,
+    StorageSampleDirectHeap,
+}
+
+fn word(in root: Slice[u8], start: u64, offset: u64) -> Option[u32] {
+    root.try_read_u32_le(wrapping_add(start, offset))
+}
+
+fn matches_range(in root: Slice[u8], start: u64, offset_field: u64, kind: u32, slot: u32) -> bool {
+    let offset = word(in root, start, offset_field);
+    word(in root, start, RANGE_KIND_OFFSET) == Option::Some(kind)
+        && word(in root, start, RANGE_COUNT_OFFSET) == Option::Some(1)
+        && word(in root, start, RANGE_REGISTER_OFFSET) == Option::Some(0)
+        && word(in root, start, RANGE_SPACE_OFFSET) == Option::Some(0)
+        && (offset == Option::Some(slot) || offset == Option::Some(RANGE_APPEND))
+}
+
+pub fn storage_sample_binding(in shader: Slice[u8]) -> Option[StorageSampleBinding] {
+    let part = match read_root_signature(in shader) {
+        Result::Ok(part) => part,
+        Result::Err(_) => return Option::None,
+    };
+    let root = shader[part.offset..wrapping_add(part.offset, part.size)];
+    let version = root.try_read_u32_le(ROOT_VERSION_OFFSET)?;
+    let (range_bytes, table_offset) = match version {
+        ROOT_VERSION_1_0 => (RANGE_BYTES_1_0, RANGE_TABLE_OFFSET_1_0),
+        ROOT_VERSION_1_1 | ROOT_VERSION_1_2 => (RANGE_BYTES_1_1, RANGE_TABLE_OFFSET_1_1),
+        _ => return Option::None,
+    };
+    if root.try_read_u32_le(ROOT_PARAMETER_COUNT_OFFSET) != Option::Some(1)
+        || root.try_read_u32_le(ROOT_STATIC_SAMPLER_COUNT_OFFSET) != Option::Some(0)
+    {
+        return Option::None;
+    }
+    let param = widen_u64(root.try_read_u32_le(ROOT_FIRST_PARAMETER_OFFSET)?);
+    let param_kind = word(in root, param, 0)?;
+    let payload = widen_u64(word(in root, param, ROOT_PARAMETER_DATA_OFFSET)?);
+    if word(in root, param, ROOT_PARAMETER_VISIBILITY_OFFSET) != Option::Some(ROOT_VISIBILITY_ALL) {
+        return Option::None;
+    }
+    let flags = root.try_read_u32_le(ROOT_FLAGS_OFFSET)?;
+    if (flags & ROOT_DIRECT_HEAP_FLAG) != 0 {
+        if param_kind == ROOT_CONSTANTS_PARAMETER
+            && word(in root, payload, ROOT_CONSTANT_REGISTER_OFFSET) == Option::Some(0)
+            && word(in root, payload, ROOT_CONSTANT_SPACE_OFFSET) == Option::Some(0)
+            && word(in root, payload, ROOT_CONSTANT_COUNT_OFFSET)
+                == Option::Some(SAMPLE_BINDING_COUNT)
+        {
+            return Option::Some(StorageSampleBinding::StorageSampleDirectHeap);
+        }
+        return Option::None;
+    }
+    if param_kind != ROOT_TABLE_PARAMETER
+        || word(in root, payload, ROOT_TABLE_RANGE_COUNT_OFFSET)
+            != Option::Some(SAMPLE_BINDING_COUNT)
+    {
+        return Option::None;
+    }
+    let ranges = widen_u64(word(in root, payload, ROOT_TABLE_RANGE_START_OFFSET)?);
+    if matches_range(in root, ranges, table_offset, RANGE_KIND_SRV, 0)
+        && matches_range(
+            in root,
+            wrapping_add(ranges, range_bytes),
+            table_offset,
+            RANGE_KIND_UAV,
+            1
+        )
+    {
+        return Option::Some(StorageSampleBinding::StorageSampleDescriptorTable);
+    }
+    Option::None
+}

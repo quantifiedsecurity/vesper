@@ -1,0 +1,316 @@
+//! Executes the cached WASI output on the native Windows backend.
+
+use @vesper/ignis-shader::{ShaderArtifactError};
+use @vesper/ignis-shader::material::material_shader;
+use @vesper/ignis-shader::cache::{ShaderCacheError, ShaderLayoutSelection};
+use @vesper/ignis-shader::metadata::{MetadataError};
+use @vesper/ignis-shader::wire::{read_shader_wire_layout_with_vectors};
+use @vesper/ignis-shader-store::{
+    CachedShader, CachedShaderError, ShaderStore, compile_hlsl_cached, compile_shader_module
+};
+use @vesper/ignis-shader-wasi::{DxcProfile, ShaderCompileError};
+use @vesper/ignis-windows::{
+    BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphComputePass, BufferGraphCopyPass,
+    BufferGraphPass, BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource, CopyPlanBarrier,
+    CopyPlanCommand, ObservedQueueSignal, ShaderCacheAvailability,
+    execute_agility_bound_buffer_graph, open_verified_compute_session,
+    close_verified_compute_session, execute_cached_buffer_graph,
+    verified_compute_cache_availability, store_verified_compute_shader_database
+};
+use super::shader_declaration;
+
+const WORD_SCHEMA: Str = "sys library GraphFields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Lanes { a: u16le, b: u16le, c: u16le, d: u16le, e: u16le, f: u16le, g: u16le, h: u16le } wire struct ShortLanes { a: u16le, b: u16le, c: u16le, d: u16le, e: u16le, f: u16le } wire struct Word { lanes: Lanes, trailer: u32le } wire struct WrongWord { lanes: ShortLanes, pad: ZeroPad[4], trailer: u32le } }";
+const WORD_SHADER: Str = "struct Word { vector<uint16_t, 8> lanes; uint trailer; }; RWStructuredBuffer<Word> output : register(u0); [RootSignature(\"UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { Word item; item.lanes = (vector<uint16_t, 8>)(id.x + 51966); item.lanes[0] = 213; item.trailer = id.x; output[id.x] = item; }";
+const WORD_VECTOR_FIELD: u64 = 0;
+const WORD_ANNOTATION_ROOT: u64 = 0;
+const WORD_ANNOTATION_STRUCTURE: u64 = 1;
+const EXPECTED_WORD: u64 = 0xcafecafecafe00d5;
+const MATERIAL_SHADER: Str = r#"
+struct Word { vector<uint16_t,8> lanes; uint trailer; };
+RWStructuredBuffer<Word> output : register(u0);
+[RootSignature("UAV(u0)")] [numthreads(8,1,1)]
+void main(uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {
+    uint4 result = decodeMaterial(float(101 + lane + group.x), lane);
+    if (lane == 0) {
+        Word item;
+        item.lanes = (vector<uint16_t,8>)0;
+        [unroll] for (uint channel = 0; channel < 4; ++channel)
+            item.lanes[channel] = (uint16_t)result[channel];
+        item.trailer = group.x;
+        output[group.x] = item;
+    }
+}
+"#;
+const MATERIAL_DECODED_WORD: u64 = 0x000000160012000d;
+const STREAM_WAIT: u32 = 0;
+const STREAM_EXECUTE: u32 = 2;
+const STREAM_SIGNAL: u32 = 3;
+const APP_NAME: Str = "Ignis Verified Shader Acceptance";
+const EXE_NAME: Str = "ignis-wasi-dxc-acceptance.exe";
+const ENGINE_NAME: Str = "Ignis";
+const IDENTITY_VERSION: u64 = 1;
+
+pub enum GpuDelivery {
+    Immediate,
+    MaterialDecode,
+    StageDatabase(String),
+    ReadyDatabase(String),
+    MissingDatabase(String),
+}
+
+fn material_decode(in delivery: GpuDelivery) -> bool {
+    match delivery {
+        GpuDelivery::MaterialDecode => true,
+        _ => false,
+    }
+}
+
+fn rejects_short_vector(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in vectors: Slice[u64],
+    layout: ShaderLayoutSelection,
+    fuel: u64
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let wrong = match read_shader_wire_layout_with_vectors(
+        in WORD_SCHEMA.as_bytes(),
+        in "WrongWord".as_bytes(),
+        in vectors
+    ) {
+        Result::Ok(wire) if wire.size == layout.size && wire.alignment == layout.alignment => wire,
+        _ => return false,
+    };
+    match compile_hlsl_cached(
+        in store,
+        in component,
+        DxcProfile::ProfileCompute,
+        in "main",
+        in WORD_SHADER,
+        fuel,
+        layout,
+        in wrong.names.as_slice(),
+        in wrong.fields.as_slice()
+    ) {
+        Result::Err(CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(
+            ShaderCacheError::CacheShaderInvalid(ShaderArtifactError::ArtifactLayout(
+                MetadataError::LayoutShape(WORD_VECTOR_FIELD)
+            ))
+        ))) =>
+            true,
+        _ => false,
+    }
+}
+
+pub fn verify_gpu_roundtrip(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    sdk_version: u32,
+    in sdk_path: Str,
+    fuel: u64,
+    sink delivery: GpuDelivery
+) -> bool eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32],
+    Ffi[IgnisWin32],
+    Ffi[PulseSys]
+] {
+    let mut vectors = ChunkSeq::new[u64]();
+    vectors.push(WORD_VECTOR_FIELD);
+    let wire = match read_shader_wire_layout_with_vectors(
+        in WORD_SCHEMA.as_bytes(),
+        in "Word".as_bytes(),
+        in vectors.as_slice()
+    ) {
+        Result::Ok(wire) => wire,
+        Result::Err(_) => return false,
+    };
+    let layout = ShaderLayoutSelection {
+        root: WORD_ANNOTATION_ROOT,
+        structure: WORD_ANNOTATION_STRUCTURE,
+        size: wire.size,
+        alignment: wire.alignment,
+    };
+    let (declaration, expected) = if material_decode(in delivery) {
+        let Option::Some(hlsl) = material_shader(in MATERIAL_SHADER) else {
+            return false;
+        };
+        (
+            shader_declaration(in "@hlsl_sm69(cs_6_9, main, Word, 0, 1)", in hlsl.as_str()),
+            MATERIAL_DECODED_WORD
+        )
+    } else {
+        (
+            shader_declaration(in "@hlsl_sm69(cs_6_9, main, Word, 0, 1)", in WORD_SHADER),
+            EXPECTED_WORD
+        )
+    };
+    let Option::Some(source) = String::from_utf8(in declaration.as_slice()) else {
+        return false;
+    };
+    let infer = ChunkSeq::new[u64]();
+    let Result::Ok(shaders) = compile_shader_module(
+        in store,
+        in component,
+        in source.as_str(),
+        in WORD_SCHEMA.as_bytes(),
+        in infer.as_slice(),
+        fuel
+    ) else {
+        return false;
+    };
+    let mut shaders = shaders;
+    let Option::Some(shader) = shaders.pop() else {
+        return false;
+    };
+    let shader = match shader.artifact {
+        CachedShader::Compiled(value) if fuel != 0 => value.shader,
+        CachedShader::CacheHit(value) => value,
+        _ => return false,
+    };
+    let cache = match delivery {
+        GpuDelivery::StageDatabase(path) => {
+            return match store_verified_compute_shader_database(
+                sdk_version,
+                in sdk_path,
+                in path.as_str(),
+                sink shader
+            ) {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            };
+        },
+        GpuDelivery::ReadyDatabase(path) =>
+            Option::Some((path, ShaderCacheAvailability::ShaderCacheReady)),
+        GpuDelivery::MissingDatabase(path) =>
+            Option::Some((path, ShaderCacheAvailability::ShaderCacheMissing)),
+        GpuDelivery::MaterialDecode => Option::None,
+        GpuDelivery::Immediate => {
+            if !rejects_short_vector(in store, in component, in vectors.as_slice(), layout, fuel) {
+                return false;
+            }
+            Option::None
+        },
+    };
+    let compute_queue = 0;
+    let copy_queue = 1;
+    let output = 0;
+    let readback = 1;
+    let dispatch = 0;
+    let copy = 1;
+    let terminal = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphCompute,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUnordered,
+        bytes: wire.size
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: wire.size
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundBufferCompute(BufferGraphComputePass {
+        queue: compute_queue,
+        output: output,
+        output_root: 0,
+        groups_x: 1,
+        groups_y: 1,
+        groups_z: 1
+    }));
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: copy_queue,
+        source: output,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: wire.size
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_EXECUTE, a: dispatch, b: 0 });
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand {
+        queue: copy_queue,
+        tag: STREAM_WAIT,
+        a: widen_u64(compute_queue),
+        b: terminal
+    });
+    commands.push(CopyPlanCommand { queue: copy_queue, tag: STREAM_EXECUTE, a: copy, b: 0 });
+    commands.push(CopyPlanCommand { queue: copy_queue, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let result = match cache {
+        Option::None =>
+            execute_agility_bound_buffer_graph(
+                sdk_version,
+                in sdk_path,
+                in queues.as_slice(),
+                in resources.as_slice(),
+                in passes.as_slice(),
+                in commands.as_slice(),
+                in batches.as_slice(),
+                in barriers.as_slice(),
+                sink shader,
+                readback,
+                inout signals
+            ),
+        Option::Some((path, expected)) => {
+            let app_id = Guid {
+                data1: 0x6c89d88f,
+                data2: 0xe62a,
+                data3: 0x4826,
+                byte0: 0x90,
+                byte1: 0x99,
+                byte2: 0x2b,
+                byte3: 0x86,
+                byte4: 0x3e,
+                byte5: 0xcb,
+                byte6: 0x47,
+                byte7: 0xad
+            };
+            let mut session = match open_verified_compute_session(
+                sdk_version,
+                in sdk_path,
+                in EXE_NAME,
+                in APP_NAME,
+                in ENGINE_NAME,
+                in app_id,
+                IDENTITY_VERSION,
+                IDENTITY_VERSION,
+                in path.as_str(),
+                sink shader
+            ) {
+                Result::Ok(session) => session,
+                Result::Err(_) => return false,
+            };
+            let available = verified_compute_cache_availability(in session) == expected;
+            let result = execute_cached_buffer_graph(
+                inout session,
+                in queues.as_slice(),
+                in resources.as_slice(),
+                in passes.as_slice(),
+                in commands.as_slice(),
+                in batches.as_slice(),
+                in barriers.as_slice(),
+                readback,
+                inout signals
+            );
+            if close_verified_compute_session(sink session) != Result::Ok(()) || !available {
+                return false;
+            }
+            result
+        },
+    };
+    match result {
+        Result::Ok(word) => word == expected && signals.len() == queues.len(),
+        Result::Err(_) => false,
+    }
+}

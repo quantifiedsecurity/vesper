@@ -1,0 +1,266 @@
+use @vesper-test/aura-winui-probe::application::{
+    activation_factory, new_application, new_message_host
+};
+use @vesper-test/aura-winui-probe::constants::{
+    APPLICATION_CALLBACK_IID_HIGH, APPLICATION_CALLBACK_IID_LOW, APPLICATION_CLASS,
+    APPLICATION_CREATION_FAILED, APPLICATION_EXIT_FAILED, APPLICATION_EXIT_OFFSET,
+    APPLICATION_START_FAILED, APPLICATION_START_OFFSET, APPLICATION_STATICS_IID_HIGH,
+    APPLICATION_STATICS_IID_LOW, CONTROL_ACTIVATION_FAILED, DELEGATE_PENDING_OFFSET,
+    DELEGATE_SUBSCRIPTION_OFFSET, IUIELEMENT_IID_HIGH, IUIELEMENT_IID_LOW, IWINDOW_ACTIVATE_OFFSET,
+    IWINDOW_CLOSE_OFFSET, IWINDOW_CONTENT_OFFSET, IWINDOW_IID_HIGH, IWINDOW_IID_LOW, NULL,
+    PROBE_TIMER_DELAY_MS, WINDOW_ACTIVATION_FAILED, WINDOW_CLOSE_FAILED, WINDOW_CONTENT_FAILED
+};
+use @vesper-test/aura-winui-probe::delegates::{delegate_release, new_delegate};
+use @vesper-test/aura-winui-probe::interop::{
+    activate, call_action, call_pointer, query_interface, read_pointer, release_if_present,
+    write_word
+};
+use @vesper-test/aura-winui-probe::runtime::{open_runtime, close_runtime};
+use @vesper/ignis-windows::{
+    CompositionClearColor, CompositionSwapChainClose, attach_winui_swap_chain_panel,
+    clear_composition_back_buffer, close_composition_swap_chain, detach_winui_swap_chain_panel,
+    open_composition_swap_chain, present_composition_swap_chain, quarantine_composition_swap_chain,
+    CompositionSwapChain, present_composition_frame, drain_composition_frames,
+    present_composition_pixels, composition_row_pitch, CompositionSwapChainError
+};
+
+const AGILITY_SDK: u32 = 620;
+const FRAME_WIDTH: u32 = 64;
+const FRAME_HEIGHT: u32 = 48;
+const FLOAT_ONE_BITS: u32 = 0x3f800000;
+const GREEN_RGBA8: u32 = 0xff00ff00;
+const BLUE_RGBA8: u32 = 0xffff0000;
+const RGBA_BYTES: u64 = 4;
+const COMPOSITION_FAILED: i64 = 30;
+const SWAP_CHAIN_PANEL_CLASS: Str = "Microsoft.UI.Xaml.Controls.SwapChainPanel";
+const WINDOW_CLASS: Str = "Microsoft.UI.Xaml.Window";
+
+fn cycle_frames(
+    inout chain: CompositionSwapChain,
+    green: CompositionClearColor
+) -> bool eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    let blue = CompositionClearColor {
+        red_bits: 0,
+        green_bits: 0,
+        blue_bits: FLOAT_ONE_BITS,
+        alpha_bits: FLOAT_ONE_BITS
+    };
+    let mut pixels = ChunkSeq::new[u8]();
+    if present_composition_pixels(inout chain, in pixels.as_slice(), 0)
+        != Result::Err(CompositionSwapChainError::InvalidCompositionExtent)
+    {
+        return false;
+    }
+    let pitch = composition_row_pitch(in chain);
+    pixels.resize(wrapping_mul(pitch, widen_u64(FRAME_HEIGHT)), 0);
+    let mut alternate = false;
+    for i in 0..widen_u64(FRAME_WIDTH) {
+        let color = if alternate { green } else { blue };
+        // Warm both slots with clears before switching to an uploaded image.
+        let result = if i < 2 {
+            present_composition_frame(inout chain, color, 0)
+        } else {
+            let column = wrapping_mul(i, RGBA_BYTES);
+            let rgba = if alternate { GREEN_RGBA8 } else { BLUE_RGBA8 };
+            for y in 0..widen_u64(FRAME_HEIGHT) {
+                pixels.try_write_u32_le(wrapping_add(wrapping_mul(y, pitch), column), rgba);
+            }
+            present_composition_pixels(inout chain, in pixels.as_slice(), 0)
+        };
+        if result != Result::Ok(()) {
+            return false;
+        }
+        alternate = !alternate;
+    }
+    drain_composition_frames(in chain) == Result::Ok(())
+}
+
+fn render_panel(panel: u64) -> bool eff [Ffi[IgnisWin32], Ffi[IgnisDxgi], Ffi[PulseSys]] {
+    let mut chain = match open_composition_swap_chain(
+        AGILITY_SDK,
+        in "./",
+        FRAME_WIDTH,
+        FRAME_HEIGHT
+    ) {
+        Result::Ok(chain) => chain,
+        Result::Err(_) => return false,
+    };
+    let green = CompositionClearColor {
+        red_bits: 0,
+        green_bits: FLOAT_ONE_BITS,
+        blue_bits: 0,
+        alpha_bits: FLOAT_ONE_BITS
+    };
+    let presented = attach_winui_swap_chain_panel(inout chain, panel) == Result::Ok(())
+        && clear_composition_back_buffer(inout chain, green, true)
+            == Result::Ok(Option::Some(GREEN_RGBA8))
+        && present_composition_swap_chain(in chain, 1) == Result::Ok(())
+        && cycle_frames(inout chain, green)
+        && detach_winui_swap_chain_panel(inout chain) == Result::Ok(());
+    match close_composition_swap_chain(sink chain) {
+        CompositionSwapChainClose::CompositionClosed(Result::Ok(_)) => presented,
+        CompositionSwapChainClose::CompositionClosed(Result::Err(_)) => false,
+        CompositionSwapChainClose::CompositionCloseDeferred(_, chain) => {
+            quarantine_composition_swap_chain(sink chain);
+            false
+        },
+    }
+}
+
+fn show_panel()
+    -> i64 eff [
+        Ffi[AuraWinRt],
+        Ffi[AuraCom],
+        Ffi[AuraPackageGraph],
+        Ffi[IgnisWin32],
+        Ffi[IgnisDxgi],
+        Ffi[PulseSys]
+    ] {
+    let panel = activate(in SWAP_CHAIN_PANEL_CLASS);
+    if panel == NULL {
+        return CONTROL_ACTIVATION_FAILED;
+    }
+    let instance = activate(in WINDOW_CLASS);
+    if instance == NULL {
+        release_if_present(panel);
+        return WINDOW_ACTIVATION_FAILED;
+    }
+    let window = query_interface(
+        instance,
+        InterfaceId { first: IWINDOW_IID_LOW, second: IWINDOW_IID_HIGH }
+    );
+    release_if_present(instance);
+    if window == NULL {
+        release_if_present(panel);
+        return WINDOW_ACTIVATION_FAILED;
+    }
+    let element = query_interface(
+        panel,
+        InterfaceId { first: IUIELEMENT_IID_LOW, second: IUIELEMENT_IID_HIGH }
+    );
+    let attached = element != NULL && call_pointer(window, IWINDOW_CONTENT_OFFSET, element);
+    release_if_present(element);
+    let status = if !attached {
+        WINDOW_CONTENT_FAILED
+    } else if !call_action(window, IWINDOW_ACTIVATE_OFFSET) {
+        WINDOW_ACTIVATION_FAILED
+    } else if !render_panel(panel) {
+        COMPOSITION_FAILED
+    } else {
+        0
+    };
+    let closed = call_action(window, IWINDOW_CLOSE_OFFSET);
+    release_if_present(window);
+    release_if_present(panel);
+    if status == 0 && !closed {
+        WINDOW_CLOSE_FAILED
+    } else {
+        status
+    }
+}
+
+fn report(delegate: u64, status: i64) eff [Ffi[AuraPackageGraph]] {
+    write_word(wrapping_add(delegate, DELEGATE_PENDING_OFFSET), wrapping_u64(status));
+}
+
+fn after_start(
+    host: u64,
+    _message: u32,
+    delegate: u64,
+    _time: u32
+) eff [
+    Ffi[AuraWinRt],
+    Ffi[AuraCom],
+    Ffi[AuraPackageGraph],
+    Ffi[IgnisWin32],
+    Ffi[IgnisDxgi],
+    Ffi[PulseSys]
+] {
+    let _ = AuraPackageGraph::KillTimer(host, delegate);
+    let _ = AuraPackageGraph::DestroyWindow(host);
+    let app = read_pointer(wrapping_add(delegate, DELEGATE_SUBSCRIPTION_OFFSET));
+    let status = show_panel();
+    let exited = call_action(app, APPLICATION_EXIT_OFFSET);
+    release_if_present(app);
+    report(
+        delegate,
+        if status == 0 && !exited {
+            APPLICATION_EXIT_FAILED
+        } else {
+            status
+        }
+    );
+    if !exited {
+        AuraPackageGraph::PostQuitMessage(0);
+    }
+}
+
+fn initialized(
+    delegate: u64,
+    _args: u64
+) -> i32 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let app = new_application();
+    if app == NULL {
+        report(delegate, APPLICATION_CREATION_FAILED);
+        AuraPackageGraph::PostQuitMessage(0);
+        return 0;
+    }
+    let host = new_message_host();
+    if host != NULL {
+        write_word(wrapping_add(delegate, DELEGATE_SUBSCRIPTION_OFFSET), app);
+        let timer: u64 = AuraPackageGraph::SetTimer(
+            host,
+            delegate,
+            PROBE_TIMER_DELAY_MS,
+            after_start
+        );
+        if timer != NULL {
+            return 0;
+        }
+        let _ = AuraPackageGraph::DestroyWindow(host);
+    }
+    let _ = call_action(app, APPLICATION_EXIT_OFFSET);
+    release_if_present(app);
+    AuraPackageGraph::PostQuitMessage(0);
+    0
+}
+
+fn start() -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    let factory = activation_factory(
+        in APPLICATION_CLASS,
+        APPLICATION_STATICS_IID_LOW,
+        APPLICATION_STATICS_IID_HIGH
+    );
+    if factory == NULL {
+        return APPLICATION_START_FAILED;
+    }
+    let callback = AuraPackageGraph::DecodePointer(AuraPackageGraph::EncodeInitialization(
+        initialized
+    ));
+    let iid = InterfaceId {
+        first: APPLICATION_CALLBACK_IID_LOW,
+        second: APPLICATION_CALLBACK_IID_HIGH
+    };
+    let delegate = new_delegate(NULL, iid, callback);
+    if delegate == NULL {
+        release_if_present(factory);
+        return APPLICATION_START_FAILED;
+    }
+    report(delegate, APPLICATION_START_FAILED);
+    let started = call_pointer(factory, APPLICATION_START_OFFSET, delegate);
+    let status = wrapping_i64(read_pointer(wrapping_add(delegate, DELEGATE_PENDING_OFFSET)));
+    let _ = delegate_release(delegate);
+    release_if_present(factory);
+    if started {
+        status
+    } else {
+        APPLICATION_START_FAILED
+    }
+}
+
+pub fn main() -> i64 eff [Ffi[AuraWinRt], Ffi[AuraCom], Ffi[AuraPackageGraph]] {
+    match open_runtime() {
+        Result::Ok(runtime) => close_runtime(sink runtime, start()),
+        Result::Err(status) => status,
+    }
+}

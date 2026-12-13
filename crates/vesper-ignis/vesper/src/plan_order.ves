@@ -339,32 +339,145 @@ fn get_queue(in g: Graph, q: u64) -> QueueKind {
 
 // The hazard between use `a` of pass `i` and use `b` of a later pass `j`
 // on the same resource, pushed onto `out` unless there is none.
+const EDGE_RAW: u32 = 0;
+const EDGE_WAR: u32 = 1;
+const EDGE_WAW: u32 = 2;
+const EDGE_LAYOUT: u32 = 3;
+const EDGE_ELIDED: u32 = 5;
+
+fn hazard_kind(buffer: bool, overlaps: bool, aw: bool, bw: bool, same_layout: bool) -> u32 {
+    if !overlaps && !(buffer && aw && bw) {
+        EDGE_ELIDED
+    } else if aw && bw {
+        EDGE_WAW
+    } else if aw {
+        EDGE_RAW
+    } else if bw {
+        EDGE_WAR
+    } else if buffer || same_layout {
+        EDGE_ELIDED
+    } else {
+        EDGE_LAYOUT
+    }
+}
+
+// Postcondition consumed by the Lean extractor and by the finite-domain test.
+fn ensures_hazard_kind(
+    buffer: bool,
+    overlaps: bool,
+    aw: bool,
+    bw: bool,
+    same_layout: bool,
+    result: u32
+) -> bool {
+    let ordered = (buffer && aw && bw) || (overlaps && (aw || bw || (!buffer && !same_layout)));
+    if !ordered {
+        result == EDGE_ELIDED
+    } else if !aw && !bw {
+        result == EDGE_LAYOUT
+    } else if !bw {
+        result == EDGE_RAW
+    } else if !aw {
+        result == EDGE_WAR
+    } else {
+        result == EDGE_WAW
+    }
+}
+
 fn push_hazard(inout r#out: ChunkSeq[Edge], i: u64, j: u64, a: Use, b: Use) {
-    let aw = access_is_write(a.access);
-    let bw = access_is_write(b.access);
-    let buffer_writers = a.bytes && aw && bw;
-    if buffer_writers || uses_overlap(a, b) {
-        let kind: u32 = if aw && bw {
-            2
-        } else if aw {
-            0
-        } else if bw {
-            1
-        } else if a.bytes || (a.has_layout && b.has_layout && a.layout == b.layout) {
-            5
+    let kind = hazard_kind(
+        a.bytes,
+        uses_overlap(a, b),
+        access_is_write(a.access),
+        access_is_write(b.access),
+        a.has_layout && b.has_layout && a.layout == b.layout
+    );
+    if kind != EDGE_ELIDED {
+        r#out.push(Edge {
+            before: wrapping_u32(i),
+            after: wrapping_u32(j),
+            kind: kind,
+            has_resource: 1,
+            resource: a.resource
+        });
+    }
+}
+
+fn hazard_fixture(buffer: bool, write: bool, offset: u32, generic: bool) -> Use {
+    Use {
+        resource: 0,
+        bytes: buffer,
+        start: widen_u64(offset),
+        end: wrapping_add(widen_u64(offset), 1),
+        range: SubresourceRange {
+            first_mip: offset,
+            mip_count: 1,
+            first_slice: 0,
+            slice_count: 1,
+            first_plane: 0,
+            plane_count: 1
+        },
+        access: if write {
+            ACCESS_UNORDERED_ACCESS
         } else {
-            3
-        };
-        if kind != 5 {
-            r#out.push(Edge {
-                before: wrapping_u32(i),
-                after: wrapping_u32(j),
-                kind: kind,
-                has_resource: 1,
-                resource: a.resource
-            });
+            ACCESS_SHADER_RESOURCE
+        },
+        sync: SYNC_COMPUTE_SHADING,
+        has_layout: !buffer,
+        layout: if write {
+            Layout::UnorderedAccess
+        } else if generic {
+            Layout::GenericRead
+        } else {
+            Layout::ShaderResource
         }
     }
+}
+
+// @case pairwise_uav_hazards()
+fn pairwise_uav_hazards() -> bool {
+    let mut bits: u32 = 0;
+    let buffer_bit: u32 = 1;
+    let producer_write: u32 = 2;
+    let consumer_write: u32 = 4;
+    let disjoint_bit: u32 = 8;
+    let layout_bit: u32 = 16;
+    while bits < layout_bit + layout_bit {
+        let buffer = (bits & buffer_bit) != 0;
+        let aw = (bits & producer_write) != 0;
+        let bw = (bits & consumer_write) != 0;
+        let disjoint = (bits & disjoint_bit) != 0;
+        let generic = (bits & layout_bit) != 0;
+        let result = hazard_kind(buffer, !disjoint, aw, bw, !generic);
+        if !ensures_hazard_kind(buffer, !disjoint, aw, bw, !generic, result) {
+            return false;
+        }
+        let a = hazard_fixture(buffer, aw, 0, false);
+        let b = hazard_fixture(buffer, bw, if disjoint { 1 } else { 0 }, generic);
+        let mut edges = ChunkSeq::new[Edge]();
+        push_hazard(inout edges, 0, 1, a, b);
+        // D3D12 orders buffer writers even for disjoint byte intervals.
+        let required = (buffer && aw && bw) || (!disjoint && (aw || bw || (!buffer && generic)));
+        if required {
+            let expected = if !aw && !bw {
+                EDGE_LAYOUT
+            } else if !bw {
+                EDGE_RAW
+            } else if !aw {
+                EDGE_WAR
+            } else {
+                EDGE_WAW
+            };
+            let edge = Edge { before: 0, after: 1, kind: expected, has_resource: 1, resource: 0 };
+            if edges.len() != 1 || edges.try_get(0) != Option::Some(edge) {
+                return false;
+            }
+        } else if edges.len() != 0 {
+            return false;
+        }
+        bits = wrapping_add(bits, 1);
+    }
+    true
 }
 
 // Sorts a short run of edges in place and drops duplicates (insertion
@@ -450,7 +563,7 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
         for x in 0..pp.use_count {
             let u = wrapping_add(pp.first_use, x);
             use_pass.try_set(u, wrapping_u32(p));
-            let at = wrapping_add(widen_u64(get_use(in g.uses, u).resource), 1);
+            let at = wrapping_add(widen_u64(get_use(in g.uses.as_slice(), u).resource), 1);
             let c = wrapping_add(get64(in start, at), 1);
             start.try_set(at, c);
         }
@@ -477,7 +590,7 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
         let pp = get_pass(in g, p);
         for x in 0..pp.use_count {
             let u = wrapping_add(pp.first_use, x);
-            let r = widen_u64(get_use(in g.uses, u).resource);
+            let r = widen_u64(get_use(in g.uses.as_slice(), u).resource);
             let k = get64(in fill, r);
             list.try_set(k, u);
             slot.try_set(u, k);
@@ -502,7 +615,7 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
             }
             k = wrapping_sub(k, 1);
             let u = get64(in list, k);
-            if access_is_write(get_use(in g.uses, u).access) {
+            if access_is_write(get_use(in g.uses.as_slice(), u).access) {
                 nw = k;
             }
             next_write.try_set(k, nw);
@@ -521,7 +634,7 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
         jump.clear();
         for x in 0..pi.use_count {
             let u = wrapping_add(pi.first_use, x);
-            let a = get_use(in g.uses, u);
+            let a = get_use(in g.uses.as_slice(), u);
             let r = widen_u64(a.resource);
             let stop = get64(in start, wrapping_add(r, 1));
             let mut k = wrapping_add(get64(in slot, u), 1);
@@ -555,7 +668,7 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
             }
             group.clear();
             for x in 0..pi.use_count {
-                let a = get_use(in g.uses, wrapping_add(pi.first_use, x));
+                let a = get_use(in g.uses.as_slice(), wrapping_add(pi.first_use, x));
                 let stop = get64(in end, x);
                 let mut k = get64(in cur, x);
                 loop {
@@ -563,8 +676,8 @@ fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
                         break;
                     }
                     let b = match list.try_get(k) {
-                        Option::Some(v) => get_use(in g.uses, v),
-                        Option::None => get_use(in g.uses, nu),
+                        Option::Some(v) => get_use(in g.uses.as_slice(), v),
+                        Option::None => get_use(in g.uses.as_slice(), nu),
                     };
                     push_hazard(inout group, i, widen_u64(j), a, b);
                     k = wrapping_add(k, 1);
@@ -875,7 +988,7 @@ copy enum Covered {
 }
 
 copy struct RecNode {
-    rec: Rec,
+    access_rec: Rec,
     next: u32
 }
 

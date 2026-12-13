@@ -1,0 +1,789 @@
+//! Build as a standalone Vesper executable with @vesper-std/{env,fs,process}.
+//! Arguments are plan_order.ves, plan_state.ves, two fresh output paths
+//! (compiler.ves and proofs.lean), then an optional Stage 2 vesper executable.
+//! Run from the repository root so the verifier sees lean-toolchain.
+//! The full graph compiler is extracted. Delimiters identify the subset
+//! requiring individual contracts in addition to the end-to-end theorem.
+use @vesper-std/env::{arg};
+use @vesper-std/fs::{IoError, read, create_new};
+use @vesper-std/process::{ProcCommand, arg_bytes, command, spawn, wait, success, release};
+
+const ORDER_ARG: u64 = 1;
+const STATE_ARG: u64 = 2;
+const DECISIONS_ARG: u64 = 3;
+const PROOFS_ARG: u64 = 4;
+const VERIFIER_ARG: u64 = 5;
+const KERNEL_TIMEOUT_SECONDS: Str = "300";
+const INDENT: u8 = 32;
+const QUOTE: u8 = 34;
+const CHECKER_END: Str = "// Certificate harness";
+const GRAPH_END: Str = "fn check_graph_features(";
+const D3D12: Str = "crates/vesper-ignis/vesper/src/d3d12.ves";
+const GRAPH: Str = "crates/vesper-ignis/vesper/src/graph.ves";
+const PASSES: Str = "crates/vesper-ignis/vesper/src/plan_passes.ves";
+const SLOTS: Str = "crates/vesper-ignis/vesper/src/assemble_slots.ves";
+const ASSEMBLY: Str = "crates/vesper-ignis/vesper/src/assemble.ves";
+const LOWERING: Str = "crates/vesper-ignis/vesper/src/lower.ves";
+const CHECKER: Str = "crates/vesper-ignis/vesper/tests/graph_certificates.ves";
+const MATRIX: Str = "crates/vesper-ignis/vesper/tests/graph_barriers.ves";
+
+const USAGE: i32 = 1;
+const IO_FAILURE: i32 = 2;
+const SOURCE_MISMATCH: i32 = 3;
+const VERIFY_FAILED: i32 = 4;
+const SPAWN_FAILED: i32 = 5;
+const ORDER_START: Str = "const EDGE_RAW:";
+const ORDER_END: Str = "fn push_hazard(";
+const STATE_START: Str = "const ROUTE_CONSUMER:";
+const STATE_END: Str = "// Split or single placement";
+const FUNCTION: Str = "fn ";
+const ENSURES: Str = "fn ensures_";
+const REQUIRES: Str = "fn requires_";
+const PROOF_PREFIX: Str = "ignis_sound_";
+const WITNESS_PREFIX: Str = "ignis_inhabited_";
+const CONTRACT: Str = "$contract»";
+const ADMISSIBLE: Str = "$admissible»";
+const LINE_FEED: u8 = 10;
+const OPEN_PAREN: u8 = 40;
+const UNDERSCORE: u8 = 95;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+
+copy struct Span {
+    start: u64,
+    end: u64
+}
+
+fn begins(in line: Slice[u8], in prefix: Str) -> bool {
+    line.len() >= prefix.len() && line[0..prefix.len()].eq(in prefix.as_bytes())
+}
+
+// Copy the production region verbatim. Reject ambiguous markers and
+// postconditions outside the selected region instead of silently skipping.
+fn add_region(
+    in source: Slice[u8],
+    in begin: Str,
+    in end: Str,
+    inout joined: ChunkSeq[u8]
+) -> bool {
+    let mut at: u64 = 0;
+    let mut inside = false;
+    let mut complete = false;
+    let mut contracts: u64 = 0;
+    while at < source.len() {
+        let width = source[at..source.len()]
+            .find_byte(LINE_FEED)
+            .unwrap_or(wrapping_sub(source.len(), at));
+        let next = wrapping_add(at, width);
+        let line = source[at..next];
+        if begins(in line, in begin) {
+            if inside || complete {
+                return false;
+            }
+            inside = true;
+        }
+        if begins(in line, in end) {
+            if !inside {
+                return false;
+            }
+            inside = false;
+            complete = true;
+        }
+        if begins(in line, in ENSURES) {
+            if !inside {
+                return false;
+            }
+            contracts = wrapping_add(contracts, 1);
+        }
+        if inside {
+            joined.extend(in line);
+            joined.push(LINE_FEED);
+        }
+        at = wrapping_add(next, 1);
+    }
+    complete && contracts != 0
+}
+
+fn identifier(in name: Slice[u8]) -> bool {
+    for i in 0..name.len() {
+        let c = name.try_get(i).unwrap_or(0);
+        if c != UNDERSCORE
+            && !(c >= LOWER_A && c <= LOWER_Z)
+            && !(i != 0 && c >= DIGIT_0 && c <= DIGIT_9)
+        {
+            return false;
+        }
+    }
+    name.len() != 0
+}
+
+fn occurrences(in source: Slice[u8], in spans: Slice[Span], in name: Slice[u8]) -> u64 {
+    let mut matches: u64 = 0;
+    for i in 0..spans.len() {
+        if let Option::Some(span) = spans.try_get(i) {
+            if source[span.start..span.end].eq(in name) {
+                matches = wrapping_add(matches, 1);
+            }
+        }
+    }
+    matches
+}
+
+fn discover(in source: Slice[u8], inout contracts: ChunkSeq[Span]) -> bool {
+    let mut declarations = ChunkSeq::new[Span]();
+    let mut at: u64 = 0;
+    while at < source.len() {
+        let width = source[at..source.len()]
+            .find_byte(LINE_FEED)
+            .unwrap_or(wrapping_sub(source.len(), at));
+        let next = wrapping_add(at, width);
+        let line = source[at..next];
+        if begins(in line, in FUNCTION) && !begins(in line, in REQUIRES) {
+            let post = begins(in line, in ENSURES);
+            let prefix = if post { ENSURES.len() } else { FUNCTION.len() };
+            let Option::Some(end) = line.find_byte(OPEN_PAREN) else {
+                return false;
+            };
+            if end <= prefix || !identifier(in line[prefix..end]) {
+                return false;
+            }
+            let span = Span { start: wrapping_add(at, prefix), end: wrapping_add(at, end) };
+            if post {
+                contracts.push(span);
+            } else {
+                declarations.push(span);
+            }
+        }
+        at = wrapping_add(next, 1);
+    }
+    for i in 0..contracts.len() {
+        let Option::Some(span) = contracts.try_get(i) else {
+            return false;
+        };
+        let name = source[span.start..span.end];
+        if occurrences(in source, in contracts.as_slice(), in name) != 1
+            || occurrences(in source, in declarations.as_slice(), in name) != 1
+        {
+            return false;
+        }
+    }
+    contracts.len() != 0 && contracts.len() == declarations.len()
+}
+
+// Lean inlines the Vesper constants. Recover only named decimal u32 tags
+// from the same decision fragment, without a second hand-maintained ABI.
+const TAG_DECL: Str = "const ";
+const TAG_TYPE: Str = ": u32 = ";
+const COLON: u8 = 58;
+const SEMICOLON: u8 = 59;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+
+fn emit_tags(in source: Slice[u8], inout text: ChunkSeq[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < source.len() {
+        let width = source[at..source.len()]
+            .find_byte(LINE_FEED)
+            .unwrap_or(wrapping_sub(source.len(), at));
+        let next = wrapping_add(at, width);
+        let line = source[at..next];
+        at = wrapping_add(next, 1);
+        if !begins(in line, in TAG_DECL) {
+            continue;
+        }
+        let Option::Some(colon) = line.find_byte(COLON) else {
+            return false;
+        };
+        if !begins(in line[colon..line.len()], in TAG_TYPE) {
+            continue;
+        }
+        let Option::Some(end) = line.find_byte(SEMICOLON) else {
+            return false;
+        };
+        let value = wrapping_add(colon, TAG_TYPE.len());
+        let begin = TAG_DECL.len();
+        if colon <= begin || end <= value {
+            return false;
+        }
+        for i in begin..colon {
+            let c = line.try_get(i).unwrap_or(0);
+            if c != UNDERSCORE
+                && !(c >= UPPER_A && c <= UPPER_Z)
+                && !(c >= DIGIT_0 && c <= DIGIT_9)
+            {
+                return false;
+            }
+        }
+        for i in value..end {
+            let c = line.try_get(i).unwrap_or(0);
+            if c < DIGIT_0 || c > DIGIT_9 {
+                return false;
+            }
+        }
+        text.extend(in "abbrev ".as_bytes());
+        text.extend(in line[begin..colon]);
+        text.extend(in " : UInt32 := ".as_bytes());
+        text.extend(in line[value..end]);
+        text.push(LINE_FEED);
+    }
+    true
+}
+
+// Compose the extracted decisions, first across a use's normalized predecessor
+// list, then across the uses of one resource. This does not assert that the
+// mutable planner discovered every predecessor or measured coverage correctly.
+const TRACE_PROOF: Str = r#"
+structure Pred where
+  wrote : Bool
+  sameQ : Bool
+  full : Bool
+  scopeCovers : Bool
+  known : Bool
+  implied : Bool
+
+structure Use where
+  -- Post-handoff predecessor records. Coverage and vector-clock facts
+  -- are supplied by the graph builder, not assumed true here.
+  predecessors : List Pred
+  write : Bool
+  split : Bool
+  gap : Bool
+  target : Nat
+  consumer : Bool
+  producer : Bool
+  release : Bool
+  acquire : Bool
+
+-- Abstract layout names. Zero denotes Common. Buffers preserve their incoming layout.
+def common : Nat := 0
+def target (buffer : Bool) (old : Nat) (u : Use) : Nat :=
+  if buffer then old else u.target
+def direct (buffer : Bool) (old : Nat) (u : Use) : Bool :=
+  old == target buffer old u || u.consumer
+def acquire (buffer : Bool) (old : Nat) (u : Use) : Bool :=
+  target buffer old u == common || u.acquire
+def route (buffer : Bool) (old : Nat) (u : Use) : UInt32 :=
+  Vesper.layout_route (direct buffer old u) u.producer u.release (acquire buffer old u)
+def handed (buffer : Bool) (old : Nat) (u : Use) : Nat :=
+  if route buffer old u = ROUTE_PRODUCER then target buffer old u
+  else if route buffer old u = ROUTE_COMMON then common else old
+def transition (buffer : Bool) (old : Nat) (u : Use) : Bool :=
+  handed buffer old u != target buffer old u
+def classify (u : Use) (t : Bool) (p : Pred) : UInt32 :=
+  Vesper.compile_predecessor p.wrote u.write t p.sameQ p.full p.scopeCovers
+def has (u : Use) (t : Bool) (tag : UInt32) : Bool :=
+  u.predecessors.any fun p => classify u t p == tag
+def emit (u : Use) (t : Bool) : UInt32 :=
+  Vesper.compile_barrier (has u t ORDER_BARRIER) (has u t ORDER_FENCE) t u.split u.gap
+def finish (buffer : Bool) (old : Nat) (u : Use) : Nat :=
+  if emit u (transition buffer old u) = BARRIER_NONE then handed buffer old u
+  else target buffer old u
+
+-- All choices of flags are kernel-decided on the actual Vesper definitions.
+theorem route_ok : ∀ c p r a : Bool, let k := Vesper.layout_route c p r a
+    (k = ROUTE_CONSUMER ∧ c) ∨ (k = ROUTE_PRODUCER ∧ p) ∨
+    (k = ROUTE_COMMON ∧ r ∧ a) ∨ (k = ROUTE_UNREACHABLE ∧ !c ∧ !p ∧ !(r && a)) := by decide
+theorem placement_ok : ∀ l r t s g : Bool, let k := Vesper.compile_barrier l r t s g
+    ((k = BARRIER_NONE) ↔ (l = false ∧ t = false)) ∧
+    ((k = BARRIER_SPLIT) ↔ (l = true ∧ r = false ∧ s = true ∧ g = true)) ∧
+    (k = BARRIER_NONE ∨ k = BARRIER_FULL ∨ k = BARRIER_SPLIT) := by decide
+theorem order_ok : ∀ prior w t q f s : Bool,
+    let k := Vesper.compile_predecessor prior w t q f s
+    (prior ∨ w ∨ t) →
+      (prior ∧ !w ∧ !t ∧ (f ∨ (q ∧ s))) ∨ (q ∧ k = ORDER_BARRIER) ∨
+      (q = false ∧ k = ORDER_FENCE) := by decide
+theorem wait_ok : ∀ k i : Bool, Vesper.wait_required true k i ∨ k ∨ i := by decide
+theorem edge_ok : ∀ b a w t : Bool,
+    (Vesper.hazard_kind b true a w (!t) ≠ EDGE_ELIDED) ↔ (a ∨ w ∨ (b = false ∧ t)) := by decide
+theorem read_ok : ∀ q f s : Bool,
+    Vesper.compile_predecessor false false false q f s = ORDER_REUSED := by decide
+theorem read_elision (u : Use) (read : u.write = false)
+    (allReads : ∀ p ∈ u.predecessors, p.wrote = false) :
+    emit u false = BARRIER_NONE ∧ has u false ORDER_FENCE = false := by
+  have idle (k : UInt32) (other : k ≠ ORDER_REUSED) : has u false k = false := by
+    cases h : has u false k with
+    | false => rfl
+    | true =>
+      obtain ⟨p, hp, classified⟩ := List.any_eq_true.mp h
+      have tag : classify u false p = k := beq_iff_eq.mp classified
+      unfold classify at tag
+      rw [allReads p hp, read, read_ok] at tag
+      exact False.elim (other tag.symm)
+  exact ⟨(placement_ok (has u false ORDER_BARRIER) (has u false ORDER_FENCE) false
+    u.split u.gap).1.mpr ⟨idle ORDER_BARRIER (by decide), rfl⟩,
+    idle ORDER_FENCE (by decide)⟩
+
+theorem observed (u : Use) (p : Pred) (t : Bool) (k : UInt32)
+    (hp : p ∈ u.predecessors) (h : classify u t p = k) : has u t k = true := by
+  exact List.any_eq_true.mpr ⟨p, hp, beq_iff_eq.mpr h⟩
+
+def guarded (u : Use) (t : Bool) (p : Pred) : Prop :=
+  (p.wrote ∧ !u.write ∧ !t ∧ (p.full ∨ (p.sameQ ∧ p.scopeCovers))) ∨
+  (p.sameQ ∧ (emit u t = BARRIER_FULL ∨ emit u t = BARRIER_SPLIT)) ∨
+  (p.sameQ = false ∧ has u t ORDER_FENCE ∧
+    (Vesper.wait_required (classify u t p == ORDER_FENCE) p.known p.implied ∨ p.known ∨ p.implied))
+
+theorem predecessor_guard (u : Use) (t : Bool) (p : Pred) (hp : p ∈ u.predecessors)
+    (hazard : p.wrote ∨ u.write ∨ t) : guarded u t p := by
+  rcases order_ok p.wrote u.write t p.sameQ p.full p.scopeCovers hazard with reuse | ⟨q,k⟩ | ⟨q,k⟩
+  · exact Or.inl reuse
+  · have seen := observed u p t ORDER_BARRIER hp k
+    have placement := placement_ok (has u t ORDER_BARRIER) (has u t ORDER_FENCE) t u.split u.gap
+    refine Or.inr (Or.inl ⟨q, ?_⟩)
+    rcases placement.2.2 with no | yes
+    · have impossible := (placement.1.mp no).1
+      rw [seen] at impossible
+      contradiction
+    · exact yes
+  · refine Or.inr (Or.inr ⟨q, observed u p t ORDER_FENCE hp k, ?_⟩)
+    change classify u t p = ORDER_FENCE at k
+    rw [k, beq_self_eq_true]
+    exact wait_ok p.known p.implied
+
+theorem reaches (b : Bool) (old : Nat) (u : Use) : finish b old u = target b old u := by
+  unfold finish
+  split
+  · rename_i no
+    have h := ((placement_ok (has u (transition b old u) ORDER_BARRIER)
+      (has u (transition b old u) ORDER_FENCE) (transition b old u) u.split u.gap).1.mp no).2
+    simpa [transition] using h
+  · rfl
+
+def valid (b : Bool) (old : Nat) (uses : List Use) : Prop :=
+  List.rec (motive := fun _ => Nat → Prop) (fun _ => True)
+    (fun u _ rest prior => route b prior u ≠ ROUTE_UNREACHABLE ∧ rest (target b prior u)) uses old
+
+def safe (b : Bool) (initial : Nat) (uses : List Use) : Prop :=
+  List.rec (motive := fun _ => Nat → Prop) (fun _ => True)
+  (fun u _ rest old =>
+    let t := transition b old u
+    ((route b old u = ROUTE_CONSUMER ∧ direct b old u) ∨
+      (route b old u = ROUTE_PRODUCER ∧ u.producer) ∨
+      (route b old u = ROUTE_COMMON ∧ u.release ∧ acquire b old u)) ∧
+    finish b old u = target b old u ∧
+    (emit u t = BARRIER_SPLIT ↔ (has u t ORDER_BARRIER ∧ has u t ORDER_FENCE = false ∧ u.split ∧ u.gap)) ∧
+    (emit u t = BARRIER_NONE ↔ (has u t ORDER_BARRIER = false ∧ t = false)) ∧
+    (∀ p ∈ u.predecessors,
+      (Vesper.hazard_kind b true p.wrote u.write (!t) ≠ EDGE_ELIDED ↔
+        (p.wrote ∨ u.write ∨ (b = false ∧ t))) ∧
+      ((p.wrote ∨ u.write ∨ t) → guarded u t p)) ∧
+    rest (finish b old u)) uses initial
+
+theorem trace_sound (b : Bool) (old : Nat) (uses : List Use)
+    (h : valid b old uses) : safe b old uses := by
+  induction uses generalizing old with
+  | nil => exact True.intro
+  | cons u us ih =>
+    obtain ⟨supported, next⟩ := h
+    refine ⟨?_, reaches b old u, ?_, ?_, ?_, ?_⟩
+    · rcases route_ok (direct b old u) u.producer u.release (acquire b old u) with a | d | e | bad
+      · exact Or.inl a
+      · exact Or.inr (Or.inl d)
+      · exact Or.inr (Or.inr e)
+      · exact False.elim (supported bad.1)
+    · exact (placement_ok (has u (transition b old u) ORDER_BARRIER)
+        (has u (transition b old u) ORDER_FENCE) (transition b old u) u.split u.gap).2.1
+    · exact (placement_ok (has u (transition b old u) ORDER_BARRIER)
+        (has u (transition b old u) ORDER_FENCE) (transition b old u) u.split u.gap).1
+    · intro p hp
+      exact ⟨edge_ok b p.wrote u.write (transition b old u),
+        predecessor_guard u (transition b old u) p hp⟩
+    · rw [reaches]
+      exact ih _ next
+end IgnisGraph
+"#;
+
+fn theorem(inout text: ChunkSeq[u8], in name: Slice[u8], in prefix: Str, in suffix: Str) {
+    text.extend(in "theorem ".as_bytes());
+    text.extend(in prefix.as_bytes());
+    text.extend(in name);
+    text.extend(in " : Vesper.«".as_bytes());
+    text.extend(in name);
+    text.extend(in suffix.as_bytes());
+    text.extend(in " := by unfold Vesper.«".as_bytes());
+    text.extend(in name);
+    text.extend(in suffix.as_bytes());
+    text.extend(in "; decide".as_bytes());
+    text.push(LINE_FEED);
+}
+
+fn bind(inout cmd: ProcCommand, in flag: Str, in name: Slice[u8], in prefix: Str) {
+    let mut binding = ChunkSeq::new[u8]();
+    binding.extend(in name);
+    binding.extend(in "=".as_bytes());
+    binding.extend(in prefix.as_bytes());
+    binding.extend(in name);
+    arg_bytes(inout cmd, in flag.as_bytes());
+    arg_bytes(inout cmd, in binding.as_slice());
+}
+
+fn verify(
+    in verifier: Str,
+    in decisions: Str,
+    in proofs: Str,
+    in source: Slice[u8],
+    in contracts: Slice[Span]
+) -> i32 eff [Ffi[StdProcess]] {
+    let mut cmd = command(in verifier);
+    arg_bytes(inout cmd, in "verify".as_bytes());
+    arg_bytes(inout cmd, in decisions.as_bytes());
+    arg_bytes(inout cmd, in "--extract-lean".as_bytes());
+    arg_bytes(inout cmd, in "--timeout".as_bytes());
+    arg_bytes(inout cmd, in KERNEL_TIMEOUT_SECONDS.as_bytes());
+    arg_bytes(inout cmd, in "--proofs".as_bytes());
+    arg_bytes(inout cmd, in proofs.as_bytes());
+    for i in 0..contracts.len() {
+        if let Option::Some(span) = contracts.try_get(i) {
+            let name = source[span.start..span.end];
+            bind(inout cmd, in "--contract-proof", in name, in PROOF_PREFIX);
+            bind(inout cmd, in "--contract-witness", in name, in WITNESS_PREFIX);
+        }
+    }
+    arg_bytes(inout cmd, in "--allow-axiom".as_bytes());
+    arg_bytes(inout cmd, in "propext".as_bytes());
+    arg_bytes(inout cmd, in "--allow-axiom".as_bytes());
+    arg_bytes(inout cmd, in "Classical.choice".as_bytes());
+    arg_bytes(inout cmd, in "--allow-axiom".as_bytes());
+    arg_bytes(inout cmd, in "Quot.sound".as_bytes());
+    let mut child = match spawn(sink cmd) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return SPAWN_FAILED,
+    };
+    let result = wait(inout child);
+    release(sink child);
+    match result {
+        Result::Ok(status) if success(status) => 0,
+        _ => VERIFY_FAILED,
+    }
+}
+
+// Stay within the verifier's source limit by removing indentation, never
+// declarations. Refuse quoted source instead of rewriting string contents.
+fn fragment(in bytes: Slice[u8], in stop: Str, inout joined: ChunkSeq[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        let width = bytes[at..bytes.len()]
+            .find_byte(LINE_FEED)
+            .unwrap_or(wrapping_sub(bytes.len(), at));
+        let end = wrapping_add(at, width);
+        let line = bytes[at..end];
+        if stop.len() != 0 && begins(in line, in stop) {
+            return true;
+        }
+        while at < end && bytes.try_get(at).unwrap_or(0) == INDENT {
+            at = wrapping_add(at, 1);
+        }
+        let body = bytes[at..end];
+        if !begins(in body, in "//") {
+            if let Option::Some(_) = body.find_byte(QUOTE) {
+                return false;
+            }
+        }
+        joined.extend(in body);
+        joined.push(LINE_FEED);
+        at = wrapping_add(end, 1);
+    }
+    stop.len() == 0
+}
+
+fn append_file(
+    in path: Str,
+    in stop: Str,
+    inout joined: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let bytes = read(in path);
+    fragment(in bytes.as_slice(), in stop, inout joined)
+}
+
+const COMPILER_PROOF: Str = r#"
+namespace IgnisCompiler
+open Vesper
+
+-- One fuel unit per entry into a recursive CFG block. Exhaustion, a
+-- rejected graph, and any planning fault all fail the safety predicate.
+def planFuel : Nat := 2048
+
+-- Check the dependency list itself as well as the commands. A plan with
+-- a coincidentally correct execution order but missing edges must fail.
+def exactEdge (texture first last gap : Bool) (deps : Array DepRec) : Bool :=
+  match deps.toList with
+  | [] => !first && !last
+  | [d] =>
+    d.before == 0 && d.after == (if gap then 2 else 1) && d.has_resource &&
+    d.resource == 0 && d.texture == texture &&
+    match d.kind with
+    | .ReadAfterWrite => first && !last
+    | .WriteAfterRead => !first && last
+    | .WriteAfterWrite => first && last
+    | _ => false
+  | _ => false
+
+noncomputable def sound (bits : Nat) : Bool :=
+  match «matrix_plan$fuel» (m := Option) planFuel bits.toUInt32 with
+  | some (some p) =>
+    match p.fault with
+    | .None =>
+      let texture := bits.testBit 0
+      let first := bits.testBit 1
+      let last := bits.testBit 2
+      let remote := bits.testBit 3
+      let gap := bits.testBit 4
+      let split := bits.testBit 5
+      let counts := cert_count texture first last remote gap split
+        p.cmds.size.toUInt64 p.barriers.size.toUInt64
+      let commands := p.cmds.toList.zipIdx.all fun (c, i) =>
+        cert_command texture first last remote gap split i.toUInt64 c.queue c.tag c.a c.b
+      let guards := p.barriers.toList.zipIdx.all fun (b, i) =>
+        let r := b.subresources
+        r.first_mip == 0 && r.mip_count == 1 && r.first_slice == 0 && r.slice_count == 1 &&
+        r.first_plane == 0 && r.plane_count == 1 &&
+        cert_barrier texture first last remote gap split i.toUInt64 b.texture b.resource
+          b.sync_before b.sync_after b.access_before b.access_after
+          (layout_raw b.layout_before) (layout_raw b.layout_after)
+      p.cycle.isEmpty && p.order == (if gap then #[0,1,2] else #[0,1]) &&
+        exactEdge texture first last gap p.deps && counts && commands && guards
+    | _ => false
+  | _ => false
+
+set_option maxHeartbeats 4000000
+set_option maxRecDepth 8192
+-- Compare the lowered streams with the already checked plan. Queue
+-- waits and signals retain their source indices, hence the fence values
+-- proved above. Only Metal may drop a layout-only or split-begin record.
+def vkCompute : UInt64 := 0x800
+def vkRead : UInt64 := 0x20
+def vkReadWrite : UInt64 := 0x60
+def mtlDispatch : UInt32 := 0x8000000
+def firstEvent : UInt32 := 1
+def barrierTag : UInt32 := 1
+def splitSync : UInt32 := 0x80000000
+def uavAccess : UInt32 := 0x10
+
+def vkAccess (a : UInt32) : UInt64 := if a == uavAccess then vkReadWrite else vkRead
+
+def preserve (target : GpuApiTarget) (b : BarrierRec) : Bool :=
+  match target with
+  | .Metal4 => b.sync_after != splitSync && b.sync_before != 0
+  | _ => true
+
+def nativeOk (target : GpuApiTarget) (b : BarrierRec) (n : Native) : Bool :=
+  let beginSplit := b.sync_after == splitSync
+  let endSplit := b.sync_before == splitSync
+  let src := if b.sync_before == 0 then 0 else vkCompute
+  let prior := if b.sync_before == 0 then 0 else vkAccess b.access_before
+  let scope := fun s d a z =>
+    !beginSplit && !endSplit && s == src && d == vkCompute && a == prior && z == vkAccess b.access_after
+  match target, n with
+  | .D3D12Agility1620, .D3D12 => true
+  | .Vulkan14, .ImageBarrier2 s d a z => b.texture && scope s d a z
+  | .Vulkan14, .BufferBarrier2 s d a z => !b.texture && scope s d a z
+  | .Vulkan14, .SplitEventSignal id s => beginSplit && id == firstEvent && s == vkCompute
+  | .Vulkan14, .SplitEventWait id d a z =>
+    endSplit && id == firstEvent && d == vkCompute && a == prior && z == vkAccess b.access_after
+  | .Metal4, .Metal4StageBarrier s d => s == mtlDispatch && d == mtlDispatch
+  | _, _ => false
+
+noncomputable def lowered (target : GpuApiTarget) (p : PlanOut) : Bool :=
+  let keys := p.barriers.map fun b => KeyedBarrier.mk 0 b
+  match «lower_plan$fuel» (m := Option) planFuel target #[.Direct,.Compute] p.cmds keys with
+  | none => false
+  | some result =>
+    let kept := p.cmds.toList.zipIdx.filter fun (c, _) =>
+      c.tag != barrierTag || (p.barriers[c.a.toNat]?.any (preserve target))
+    let guards := p.barriers.toList.filter (preserve target)
+    result.cmds.size == kept.length && result.natives.size == guards.length &&
+    (kept.zip result.cmds.toList).all fun ((c, i), out) =>
+      out.source == i.toUInt64 && out.stream == c.queue && out.tag == c.tag &&
+      if c.tag != barrierTag then out.count == 0 else
+      match p.barriers[c.a.toNat]?, result.natives[out.start.toNat]? with
+      | some b, some entry => out.count == 1 && entry.source == c.a && nativeOk target b entry.native
+      | _, _ => false
+
+noncomputable def allTargets (bits : Nat) : Bool :=
+  match «matrix_plan$fuel» (m := Option) planFuel bits.toUInt32 with
+  | some (some p) => lowered .D3D12Agility1620 p && lowered .Vulkan14 p && lowered .Metal4 p
+  | _ => false
+
+noncomputable def verified (bits : Nat) : Bool := sound bits && allTargets bits
+
+-- Check a row of eight at a time to bound temporary kernel terms. The
+-- concatenation proof checks for missing, reordered or duplicated inputs.
+theorem all_features_0 : (List.range' 0 8).all verified = true := by decide +kernel
+theorem all_features_1 : (List.range' 8 8).all verified = true := by decide +kernel
+theorem all_features_2 : (List.range' 16 8).all verified = true := by decide +kernel
+theorem all_features_3 : (List.range' 24 8).all verified = true := by decide +kernel
+theorem all_features_4 : (List.range' 32 8).all verified = true := by decide +kernel
+theorem all_features_5 : (List.range' 40 8).all verified = true := by decide +kernel
+theorem all_features_6 : (List.range' 48 8).all verified = true := by decide +kernel
+theorem all_features_7 : (List.range' 56 8).all verified = true := by decide +kernel
+
+theorem all_features : (List.range 64).all verified = true := by
+  have pieces : List.range 64 =
+      (List.range' 0 8) ++
+      (List.range' 8 8) ++
+      (List.range' 16 8) ++
+      (List.range' 24 8) ++
+      (List.range' 32 8) ++
+      (List.range' 40 8) ++
+      (List.range' 48 8) ++
+      (List.range' 56 8) := by decide +kernel
+  rw [pieces]
+  simp only [List.all_append, all_features_0, all_features_1, all_features_2, all_features_3, all_features_4, all_features_5, all_features_6, all_features_7, Bool.and_self]
+
+theorem preserves_hazards (bits : Nat) (h : bits < 64) :
+    sound bits = true ∧ allTargets bits = true :=
+  Bool.and_eq_true_iff.mp (List.all_eq_true.mp all_features bits (List.mem_range.mpr h))
+
+-- Two disjoint mip producers, a buffer written by the first producer,
+-- and a consumer of the whole texture and buffer. Check all three RAW
+-- edges, coalescing across mips and the two entries of a mixed batch.
+noncomputable def joinedGraph : Option Graph := do
+  let g := (graph_add_queue graph_new .Direct).2
+  let g := (graph_add_texture g 2 1 1 .UnorderedAccess false .Undefined).2
+  let g := (graph_add_buffer g 1).2
+  let mip := matrix_access true true
+  let second := { mip with range := { mip.range with first_mip := 1 } }
+  let both := { matrix_access true false with range := { mip.range with mip_count := 2 } }
+  let write := { matrix_access false true with resource := 1 }
+  let read := { matrix_access false false with resource := 1 }
+  let (.Added 0, g) ← «graph_add_pass$fuel» planFuel g 0 #[mip,write] | none
+  let (.Added 1, g) ← «graph_add_pass$fuel» planFuel g 0 #[second] | none
+  let (.Added 2, g) ← «graph_add_pass$fuel» planFuel g 0 #[both,read] | none
+  return g
+
+def joinedEdges (ds : Array DepRec) : Bool :=
+  let edge := fun (before resource : UInt32) => ds.any fun d =>
+    d.before == before && d.after == 2 && d.has_resource && d.resource == resource &&
+    d.texture == (resource == 0) && (match d.kind with | .ReadAfterWrite => true | _ => false)
+  ds.size == 3 && edge 0 0 && edge 0 1 && edge 1 0
+
+def executeTag : UInt32 := 2
+def batchCommands (cmds : Array CmdRec) : Bool :=
+  cmds.size == 4 && cmds.toList.zipIdx.all fun (c, i) =>
+    c.queue == 0 &&
+    if i == 2 then c.tag == barrierTag && c.a == 0 && c.b == 2
+    else c.tag == executeTag && c.a == (min i 2).toUInt64 && c.b == 0
+
+def batchBarriers (bs : Array BarrierRec) : Bool :=
+  bs.size == 2 && bs.toList.zipIdx.all fun (b, i) =>
+    let tex := i == 0
+    let r := b.subresources
+    b.resource == i.toUInt32 && r.first_mip == 0 && r.mip_count == (if tex then 2 else 1) &&
+    r.first_slice == 0 && r.slice_count == 1 && r.first_plane == 0 && r.plane_count == 1 &&
+    cert_barrier tex true false false false false 0 b.texture 0 b.sync_before b.sync_after
+      b.access_before b.access_after (layout_raw b.layout_before) (layout_raw b.layout_after)
+
+noncomputable def batchTarget (p : PlanOut) (target : GpuApiTarget) : Bool :=
+  let keys := p.barriers.map fun b => KeyedBarrier.mk 0 b
+  match «lower_plan$fuel» (m := Option) planFuel target #[.Direct] p.cmds keys with
+  | none => false
+  | some result =>
+    result.cmds.size == p.cmds.size && result.natives.size == 2 &&
+    (result.cmds.toList.zipIdx.all fun (cmd, i) =>
+      cmd.source == i.toUInt64 && cmd.stream == 0 &&
+      if i == 2 then cmd.tag == barrierTag && cmd.start == 0 && cmd.count == 2
+      else cmd.tag == executeTag && cmd.count == 0) &&
+    (result.natives.toList.zipIdx.all fun (n, i) =>
+      n.source == i.toUInt64 && p.barriers[i]?.any fun b => nativeOk target b n.native)
+
+noncomputable def joinedSafe : Bool := (do
+  let g ← joinedGraph
+  let p ← «graph_plan$fuel» planFuel g false
+  let .None := p.fault | none
+  return p.cycle.isEmpty && p.order == #[0,1,2] && joinedEdges p.deps &&
+    batchCommands p.cmds && batchBarriers p.barriers && batchTarget p .D3D12Agility1620 &&
+    batchTarget p .Vulkan14 && batchTarget p .Metal4 : Option Bool).getD false
+
+-- A backwards explicit dependency conflicts with the resource edges.
+-- No backend may see even the otherwise schedulable prefix of the DAG.
+noncomputable def rejectsCycle : Bool := (do
+  let g ← joinedGraph
+  let (.Added, g) ← «graph_add_dependency$fuel» planFuel g 2 0 | none
+  let p ← «graph_plan$fuel» planFuel g true
+  let .Cycle := p.fault | none
+  return !p.cycle.isEmpty && p.order.isEmpty && p.cmds.isEmpty && p.barriers.isEmpty
+    : Option Bool).getD false
+
+theorem joined_hazards : joinedSafe = true := by decide +kernel
+theorem cyclic_rejection : rejectsCycle = true := by decide +kernel
+end IgnisCompiler
+"#;
+
+fn run() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let Option::Some(order) = arg(ORDER_ARG) else {
+        return USAGE;
+    };
+    let Option::Some(state) = arg(STATE_ARG) else {
+        return USAGE;
+    };
+    let Option::Some(decisions) = arg(DECISIONS_ARG) else {
+        return USAGE;
+    };
+    let Option::Some(proofs) = arg(PROOFS_ARG) else {
+        return USAGE;
+    };
+    let order_source = read(in order.as_str());
+    let state_source = read(in state.as_str());
+    let mut source = ChunkSeq::new[u8]();
+    let mut contracts = ChunkSeq::new[Span]();
+    if !add_region(in order_source.as_slice(), in ORDER_START, in ORDER_END, inout source)
+        || !add_region(in state_source.as_slice(), in STATE_START, in STATE_END, inout source)
+        || !discover(in source.as_slice(), inout contracts)
+    {
+        return SOURCE_MISMATCH;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..contracts.len() {
+        let Option::Some(span) = contracts.try_get(i) else {
+            return SOURCE_MISMATCH;
+        };
+        let name = source[span.start..span.end];
+        theorem(inout text, in name, in PROOF_PREFIX, in CONTRACT);
+        theorem(inout text, in name, in WITNESS_PREFIX, in ADMISSIBLE);
+    }
+    text.extend(in "namespace IgnisGraph".as_bytes());
+    text.push(LINE_FEED);
+    if !emit_tags(in source.as_slice(), inout text) {
+        return SOURCE_MISMATCH;
+    }
+    text.extend(in TRACE_PROOF.as_bytes());
+    text.extend(in COMPILER_PROOF.as_bytes());
+    let mut compiler = ChunkSeq::new[u8]();
+    if !append_file(in D3D12, in "", inout compiler)
+        || !append_file(in GRAPH, in "", inout compiler)
+        || !fragment(in order_source.as_slice(), in "", inout compiler)
+        || !fragment(in state_source.as_slice(), in "", inout compiler)
+        || !append_file(in PASSES, in "", inout compiler)
+        || !append_file(in SLOTS, in "", inout compiler)
+        || !append_file(in ASSEMBLY, in "", inout compiler)
+        || !append_file(in LOWERING, in "", inout compiler)
+        || !append_file(in CHECKER, in CHECKER_END, inout compiler)
+        || !append_file(in MATRIX, in GRAPH_END, inout compiler)
+    {
+        return SOURCE_MISMATCH;
+    }
+    create_new(in decisions.as_str(), in compiler.as_slice());
+    create_new(in proofs.as_str(), in text.as_slice());
+    match arg(VERIFIER_ARG) {
+        Option::Some(exe) =>
+            verify(
+                in exe.as_str(),
+                in decisions.as_str(),
+                in proofs.as_str(),
+                in source.as_slice(),
+                in contracts.as_slice()
+            ),
+        Option::None => 0,
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        run()
+    } with {
+        return code => code,
+        raise(_, _) => IO_FAILURE,
+    }
+}

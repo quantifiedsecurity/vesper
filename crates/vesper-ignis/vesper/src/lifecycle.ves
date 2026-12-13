@@ -141,6 +141,84 @@ struct Translation {
     terminal: ChunkSeq[Point]
 }
 
+const SUBMIT_WAIT_TAG: u32 = 0;
+const SUBMIT_BARRIERS_TAG: u32 = 1;
+const SUBMIT_EXECUTE_TAG: u32 = 3;
+const SUBMIT_SIGNAL_TAG: u32 = 4;
+const STREAM_EXECUTE_TAG: u32 = 2;
+const STREAM_SIGNAL_TAG: u32 = 3;
+
+/// Resolves a backend stream's signal to the timeline owned by this flight.
+fn lifecycle_stream_signal(
+    in streams: Slice[StreamInfo],
+    in bindings: Slice[BindingRec],
+    stream: u32,
+    value: u64
+) -> Option[Point] {
+    let stream = streams.try_get(widen_u64(stream))?;
+    let binding = bindings.try_get(binding_for(in bindings, stream.graph, stream.queue))?;
+    Option::Some(Point { runtime: binding.runtime, index: binding.index, value: value })
+}
+
+fn submission_wait_stream(
+    in streams: Slice[StreamInfo],
+    in bindings: Slice[BindingRec],
+    point: Point
+) -> Option[u64] {
+    for i in 0..streams.len() {
+        if let Option::Some(candidate) = lifecycle_stream_signal(
+            in streams,
+            in bindings,
+            wrapping_u32(i),
+            point.value
+        ) {
+            if same_point(candidate, point) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+/// Projects a reserved submission into queue commands for backends that
+/// bind pass lists by pass index and barrier lists by plan command index.
+/// Scratch operations require a backend that supplies scratch bindings.
+fn lifecycle_queue_commands(
+    in submission: Translation,
+    in streams: Slice[StreamInfo],
+    in bindings: Slice[BindingRec],
+    in plan_commands: Slice[PlanCmd]
+) -> Option[ChunkSeq[CmdRec]] {
+    match submission.error {
+        LifeError::None => (),
+        _ => return Option::None,
+    }
+    let mut commands = ChunkSeq::new[CmdRec]();
+    for i in 0..submission.cmds.len() {
+        let command = submission.cmds.try_get(i)?;
+        let (tag, a, b) = match command.tag {
+            SUBMIT_WAIT_TAG =>
+                (
+                    SUBMIT_WAIT_TAG,
+                    submission_wait_stream(in streams, in bindings, command.point)?,
+                    command.point.value
+                ),
+            SUBMIT_SIGNAL_TAG => (STREAM_SIGNAL_TAG, 0, command.point.value),
+            SUBMIT_BARRIERS_TAG => {
+                let plan = plan_commands.try_get(command.source)?;
+                (SUBMIT_BARRIERS_TAG, command.source, plan.barriers)
+            },
+            SUBMIT_EXECUTE_TAG => {
+                let plan = plan_commands.try_get(command.source)?;
+                (STREAM_EXECUTE_TAG, widen_u64(plan.index), 0)
+            },
+            _ => return Option::None,
+        };
+        commands.push(CmdRec { queue: command.stream, tag: tag, a: a, b: b });
+    }
+    Option::Some(commands)
+}
+
 fn max_fence() -> u64 {
     0xfffffffffffffffe
 }

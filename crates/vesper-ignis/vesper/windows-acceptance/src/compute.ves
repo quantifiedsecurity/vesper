@@ -1,0 +1,578 @@
+//! GPU acceptance for mixed compute and copy submissions.
+use @vesper/ignis-shader::cache::{
+    ShaderLayoutSelection, VerifiedShader, shader_cache_key, take_verified_dxil,
+    verify_shader_for_cache
+};
+use @vesper/ignis-shader::wire::{read_shader_wire_layout};
+use @vesper-std/hash::blake3::{blake3};
+use @vesper/ignis-windows::{
+    BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphComputePass, BufferGraphCopyPass,
+    BufferGraphPass, BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource, CopyPlanBarrier,
+    CopyPlanCommand, DxcStage, ObservedQueueSignal, compile_native_dxc,
+    execute_agility_bound_buffer_graph, store_verified_compute_shader_database,
+    open_verified_compute_session, verified_compute_cache_availability, execute_cached_buffer_graph,
+    close_verified_compute_session, ShaderCacheAvailability, BufferGraphRenderTargetDraw,
+    BufferGraphTextureCopy, BufferGraphTextureDirection, TextureSubresource, execute_graphics_graph,
+    open_verified_graphics_session, close_verified_graphics_session, ResidentStorageFileBuffer,
+    StorageBufferGraphOutcome, execute_storage_graphics_graph,
+    store_verified_graphics_shader_database, open_cached_graphics_session,
+    verified_graphics_cache_availability
+};
+
+const COMPUTE_COMPILE_ERROR: i32 = 13;
+const COMPUTE_LAYOUT_ERROR: i32 = 14;
+const COMPUTE_READBACK_ERROR: i32 = 15;
+const COMPUTE_DATABASE_ERROR: i32 = 16;
+const COMPUTE_SHADER_KIND: u64 = 5;
+const VERTEX_SHADER_KIND: u64 = 1;
+const PIXEL_SHADER_KIND: u64 = 0;
+const GRAPHICS_DELIVERY_ERROR: i32 = 19;
+const WORD_ANNOTATION_INDEX: u64 = 1;
+const COMPUTE_SOURCE: Str = "struct Word { uint lo; uint hi; }; RWStructuredBuffer<Word> output : register(u0); [RootSignature(\"UAV(u0)\")] [numthreads(1,1,1)] void main() { Word item; item.lo = 173; item.hi = 29; output[0] = item; }";
+const VERTEX_SOURCE: Str = "struct Word { uint lo; uint hi; }; StructuredBuffer<Word> input : register(t0); [RootSignature(\"SRV(t0)\")] float4 main(uint id : SV_VertexID) : SV_Position { Word item = input[0]; float shift = float(item.lo & 1) * 0.01; return float4((id == 2 ? 3 : -1) + shift, id == 1 ? 3 : -1, 0, 1); }";
+const PIXEL_SOURCE: Str = "struct Word { uint lo; uint hi; }; StructuredBuffer<Word> input : register(t0); uint2 main() : SV_Target { Word item = input[0]; return uint2(item.lo + 1, item.hi + 2); }";
+const COMPUTE_SCHEMA: Str = "sys library GraphFields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Word { lo: u32, hi: u32 } }";
+const EXPECTED_WORD: u64 = 124554051757;
+const STREAM_EXECUTE: u32 = 2;
+const STREAM_SIGNAL: u32 = 3;
+const STREAM_WAIT: u32 = 0;
+const STREAM_BARRIERS: u32 = 1;
+const DRAW_SYNC: u32 = 0x40;
+const DRAW_ACCESS: u32 = 0x8;
+const COPY_SYNC: u32 = 0x200;
+const COPY_SOURCE_ACCESS: u32 = 0x800;
+const NO_ACCESS: u32 = 0x80000000;
+const TEXEL_FOOTPRINT: u64 = 256;
+pub const DRAW_OUTPUT_WORD: u64 = 0x0000001f000000ae;
+
+pub fn bound_compute_roundtrip(
+    sdk: u32,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    compute_roundtrip_with_delivery(sdk, in sdk_path, in "", false)
+}
+
+pub fn compute_roundtrip_with_delivery(
+    sdk: u32,
+    in sdk_path: Str,
+    in cache: Str,
+    expect_cache: bool
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let compute_queue = 0;
+    let copy_queue = 1;
+    let terminal = 1;
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand {
+        queue: copy_queue,
+        tag: STREAM_WAIT,
+        a: widen_u64(compute_queue),
+        b: terminal
+    });
+    commands.push(CopyPlanCommand { queue: copy_queue, tag: STREAM_EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: copy_queue, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    match execute_compute_acceptance_impl(
+        sdk,
+        in sdk_path,
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        in cache,
+        expect_cache,
+        inout signals
+    ) {
+        Result::Ok(_) if signals.len() == 2 => 0,
+        Result::Ok(_) => COMPUTE_READBACK_ERROR,
+        Result::Err(error) => error,
+    }
+}
+
+fn verified_acceptance_shader() -> Result[(VerifiedShader, u64), i32] eff [Ffi[IgnisWin32]] {
+    verified_word_shader(DxcStage::DxcCompute, COMPUTE_SHADER_KIND, in COMPUTE_SOURCE)
+}
+
+fn verified_word_shader(
+    stage: DxcStage,
+    kind: u64,
+    in source: Str
+) -> Result[(VerifiedShader, u64), i32] eff [Ffi[IgnisWin32]] {
+    let compiled = match compile_native_dxc(stage, in source, in "main") {
+        Result::Ok(compiled) if compiled.status >= 0 => compiled,
+        _ => return Result::Err(COMPUTE_COMPILE_ERROR),
+    };
+    let wire = match read_shader_wire_layout(in COMPUTE_SCHEMA.as_bytes(), in "Word".as_bytes()) {
+        Result::Ok(wire) => wire,
+        Result::Err(_) => return Result::Err(COMPUTE_LAYOUT_ERROR),
+    };
+    let layout = ShaderLayoutSelection {
+        root: 0,
+        structure: WORD_ANNOTATION_INDEX,
+        size: wire.size,
+        alignment: wire.alignment
+    };
+    let key = match shader_cache_key(
+        blake3(in "Windows acceptance".as_bytes()),
+        in source.as_bytes(),
+        in "main".as_bytes(),
+        in "".as_bytes(),
+        kind,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    ) {
+        Result::Ok(key) => key,
+        Result::Err(_) => return Result::Err(COMPUTE_LAYOUT_ERROR),
+    };
+    let verified = match verify_shader_for_cache(
+        key,
+        sink compiled.dxil,
+        kind,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    ) {
+        Result::Ok(verified) => verified,
+        Result::Err(_) => return Result::Err(COMPUTE_LAYOUT_ERROR),
+    };
+    Result::Ok((verified, wire.size))
+}
+
+const ACCEPTANCE_EXECUTABLE: Str = "ignis-verified-sodb-acceptance.exe";
+const ACCEPTANCE_APPLICATION: Str = "Ignis Verified Shader Acceptance";
+const ACCEPTANCE_ENGINE: Str = "Ignis";
+
+fn acceptance_app_id() -> Guid {
+    Guid {
+        data1: 0x6c89d88f,
+        data2: 0xe62a,
+        data3: 0x4826,
+        byte0: 0x90,
+        byte1: 0x99,
+        byte2: 0x2b,
+        byte3: 0x86,
+        byte4: 0x3e,
+        byte5: 0xcb,
+        byte6: 0x47,
+        byte7: 0xad
+    }
+}
+pub fn graphics_pipeline_roundtrip(
+    sdk: u32,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    graphics_roundtrip_with_delivery(sdk, in sdk_path, in "", false)
+}
+
+pub fn graphics_roundtrip_with_delivery(
+    sdk: u32,
+    in sdk_path: Str,
+    in cache: Str,
+    expect_cache: bool
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let (commands, batches, barriers) = graphics_acceptance_commands();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    match execute_graphics_acceptance_impl(
+        sdk,
+        in sdk_path,
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        in cache,
+        expect_cache,
+        inout signals
+    ) {
+        Result::Ok(_) if signals.len() == 1 => 0,
+        Result::Ok(_) => GRAPHICS_DELIVERY_ERROR,
+        Result::Err(error) => error,
+    }
+}
+
+pub fn execute_graphics_acceptance(
+    sdk: u32,
+    in sdk_path: Str,
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, i32] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    execute_graphics_acceptance_impl(
+        sdk,
+        in sdk_path,
+        in commands,
+        in batches,
+        in barriers,
+        in "",
+        false,
+        inout signals
+    )
+}
+
+fn execute_graphics_acceptance_impl(
+    sdk: u32,
+    in sdk_path: Str,
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    in cache: Str,
+    expect_cache: bool,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, i32] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let (vertex, pixel) = verified_graphics_acceptance_pair()?;
+    let opened = if cache.len() == 0 {
+        open_verified_graphics_session(sdk, in sdk_path, sink vertex, sink pixel)
+    } else {
+        let app_id = acceptance_app_id();
+        open_cached_graphics_session(
+            sdk,
+            in sdk_path,
+            in ACCEPTANCE_EXECUTABLE,
+            in ACCEPTANCE_APPLICATION,
+            in ACCEPTANCE_ENGINE,
+            in app_id,
+            1,
+            1,
+            in cache,
+            sink vertex,
+            sink pixel
+        )
+    };
+    let mut session = match opened {
+        Result::Ok(session) => session,
+        Result::Err(_) => return Result::Err(GRAPHICS_DELIVERY_ERROR),
+    };
+    let available = match verified_graphics_cache_availability(in session) {
+        Option::None => cache.len() == 0,
+        Option::Some(ShaderCacheAvailability::ShaderCacheReady) => expect_cache,
+        Option::Some(ShaderCacheAvailability::ShaderCacheMissing) => !expect_cache,
+        _ => false,
+    };
+    let (queues, resources, passes) = graphics_acceptance_bindings(
+        BufferGraphAllocation::BufferGraphUpload(EXPECTED_WORD)
+    );
+    let drawn = execute_graphics_graph(
+        inout session,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands,
+        in batches,
+        in barriers,
+        GRAPHICS_READBACK_RESOURCE,
+        inout signals
+    );
+    let closed = close_verified_graphics_session(sink session);
+
+    match (drawn, closed) {
+        (Result::Ok(word), Result::Ok(_)) if available && word == DRAW_OUTPUT_WORD =>
+            Result::Ok(word),
+        _ => Result::Err(GRAPHICS_DELIVERY_ERROR),
+    }
+}
+const GRAPHICS_READBACK_RESOURCE: u32 = 2;
+
+fn verified_graphics_acceptance_pair()
+    -> Result[(VerifiedShader, VerifiedShader), i32] eff [Ffi[IgnisWin32]] {
+    let (vertex, _) = match verified_word_shader(
+        DxcStage::DxcVertex,
+        VERTEX_SHADER_KIND,
+        in VERTEX_SOURCE
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let (pixel, _) = match verified_word_shader(
+        DxcStage::DxcPixel,
+        PIXEL_SHADER_KIND,
+        in PIXEL_SOURCE
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => {
+            let _ = take_verified_dxil(sink vertex);
+            return Result::Err(error);
+        },
+    };
+
+    Result::Ok((vertex, pixel))
+}
+
+fn graphics_acceptance_commands()
+    -> (ChunkSeq[CopyPlanCommand], ChunkSeq[BufferGraphBarrierBatch], ChunkSeq[CopyPlanBarrier]) {
+    let queue = 0;
+    let texture = 1;
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    let before_draw = 0;
+    let before_copy = 2;
+    commands.push(CopyPlanCommand { queue: queue, tag: STREAM_BARRIERS, a: before_draw, b: 1 });
+    commands.push(CopyPlanCommand { queue: queue, tag: STREAM_EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: queue, tag: STREAM_BARRIERS, a: before_copy, b: 1 });
+    commands.push(CopyPlanCommand { queue: queue, tag: STREAM_EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: queue, tag: STREAM_SIGNAL, a: 0, b: 1 });
+    let mut batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    batches
+        .push(BufferGraphBarrierBatch { command: before_draw, queue: queue, first: 0, count: 1 });
+    batches
+        .push(BufferGraphBarrierBatch { command: before_copy, queue: queue, first: 1, count: 1 });
+    let mut barriers = ChunkSeq::new[CopyPlanBarrier]();
+    barriers.push(CopyPlanBarrier {
+        texture: true,
+        resource: texture,
+        sync_before: 0,
+        sync_after: DRAW_SYNC,
+        access_before: NO_ACCESS,
+        access_after: DRAW_ACCESS
+    });
+    barriers.push(CopyPlanBarrier {
+        texture: true,
+        resource: texture,
+        sync_before: DRAW_SYNC,
+        sync_after: COPY_SYNC,
+        access_before: DRAW_ACCESS,
+        access_after: COPY_SOURCE_ACCESS
+    });
+
+    (commands, batches, barriers)
+}
+
+fn graphics_acceptance_bindings(
+    allocation: BufferGraphAllocation
+) -> (ChunkSeq[BufferGraphQueue], ChunkSeq[BufferGraphResource], ChunkSeq[BufferGraphPass]) {
+    let queue = 0;
+    let input = 0;
+    let texture = 1;
+    let readback = GRAPHICS_READBACK_RESOURCE;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource { allocation: allocation, bytes: 8 });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphRenderTarget(TextureSubresource {
+            mip: 1,
+            slice: 1
+        }),
+        bytes: 8
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_FOOTPRINT
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundRenderTargetDraw(BufferGraphRenderTargetDraw {
+        queue: queue,
+        texture: texture,
+        input: input,
+        input_root: 0,
+        vertices: 3
+    }));
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: queue,
+        buffer: readback,
+        texture: texture,
+        direction: BufferGraphTextureDirection::TextureToBuffer
+    }));
+
+    (queues, resources, passes)
+}
+
+pub fn draw_resident_acceptance(
+    sink asset: ResidentStorageFileBuffer,
+    source_word: u64
+) -> Result[(ResidentStorageFileBuffer, bool), Unit] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let channel_bits = 32;
+    let red = wrapping_add(wrapping_u32(source_word), 1);
+    let green = wrapping_add(wrapping_u32(wrapping_shr_u64(source_word, channel_bits)), 2);
+    let expected = wrapping_shl_u64(widen_u64(green), channel_bits) | widen_u64(red);
+    let (vertex, pixel) = match verified_graphics_acceptance_pair() {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => return Result::Ok((asset, false)),
+    };
+    let (queues, resources, passes) = graphics_acceptance_bindings(
+        BufferGraphAllocation::BufferGraphDevice
+    );
+    let (commands, batches, barriers) = graphics_acceptance_commands();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    match execute_storage_graphics_graph(
+        sink asset,
+        0,
+        sink vertex,
+        sink pixel,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        GRAPHICS_READBACK_RESOURCE,
+        inout signals
+    ) {
+        StorageBufferGraphOutcome::StorageBufferGraphRetained(asset, Result::Ok(word)) =>
+            Result::Ok((asset, word == expected && signals.len() == 1)),
+        StorageBufferGraphOutcome::StorageBufferGraphRetained(asset, Result::Err(_)) =>
+            Result::Ok((asset, false)),
+        StorageBufferGraphOutcome::StorageBufferGraphQuarantined(_) => Result::Err(()),
+    }
+}
+pub fn write_compute_acceptance_database(
+    sdk: u32,
+    in sdk_path: Str,
+    in database: Str
+) -> i32 eff [Ffi[IgnisWin32]] {
+    let (verified, _bytes) = match verified_acceptance_shader() {
+        Result::Ok(value) => value,
+        Result::Err(error) => return error,
+    };
+    if let Result::Err(_) = store_verified_compute_shader_database(
+        sdk,
+        in sdk_path,
+        in database,
+        sink verified
+    ) {
+        return COMPUTE_DATABASE_ERROR;
+    }
+    let (vertex, pixel) = match verified_graphics_acceptance_pair() {
+        Result::Ok(pair) => pair,
+        Result::Err(error) => return error,
+    };
+    match store_verified_graphics_shader_database(
+        sdk,
+        in sdk_path,
+        in database,
+        sink vertex,
+        sink pixel
+    ) {
+        Result::Ok(_) => 0,
+        Result::Err(_) => GRAPHICS_DELIVERY_ERROR,
+    }
+}
+
+pub fn execute_compute_acceptance(
+    sdk: u32,
+    in sdk_path: Str,
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, i32] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    execute_compute_acceptance_impl(
+        sdk,
+        in sdk_path,
+        in commands,
+        in batches,
+        in barriers,
+        in "",
+        false,
+        inout signals
+    )
+}
+
+fn execute_compute_acceptance_impl(
+    sdk: u32,
+    in sdk_path: Str,
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    in cache: Str,
+    expect_cache: bool,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, i32] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let (verified, bytes) = verified_acceptance_shader()?;
+    let compute_queue = 0;
+    let copy_queue = 1;
+    let output = 0;
+    let readback = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphCompute,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUnordered,
+        bytes: bytes
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: bytes
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundBufferCompute(BufferGraphComputePass {
+        queue: compute_queue,
+        output: output,
+        output_root: 0,
+        groups_x: 1,
+        groups_y: 1,
+        groups_z: 1
+    }));
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: copy_queue,
+        source: output,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: bytes
+    }));
+    let result = if cache.len() == 0 {
+        execute_agility_bound_buffer_graph(
+            sdk,
+            in sdk_path,
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in passes.as_slice(),
+            in commands,
+            in batches,
+            in barriers,
+            sink verified,
+            readback,
+            inout signals
+        )
+    } else {
+        let app_id = acceptance_app_id();
+        let mut session = match open_verified_compute_session(
+            sdk,
+            in sdk_path,
+            in ACCEPTANCE_EXECUTABLE,
+            in ACCEPTANCE_APPLICATION,
+            in ACCEPTANCE_ENGINE,
+            in app_id,
+            1,
+            1,
+            in cache,
+            sink verified
+        ) {
+            Result::Ok(session) => session,
+            Result::Err(_) => return Result::Err(COMPUTE_DATABASE_ERROR),
+        };
+        let available = match verified_compute_cache_availability(in session) {
+            ShaderCacheAvailability::ShaderCacheReady => expect_cache,
+            ShaderCacheAvailability::ShaderCacheMissing => !expect_cache,
+            _ => false,
+        };
+        let readback = execute_cached_buffer_graph(
+            inout session,
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in passes.as_slice(),
+            in commands,
+            in batches,
+            in barriers,
+            readback,
+            inout signals
+        );
+        let closed = close_verified_compute_session(sink session);
+        if !available || closed != Result::Ok(()) {
+            return Result::Err(COMPUTE_DATABASE_ERROR);
+        }
+        readback
+    };
+    match result {
+        Result::Ok(word) if word == EXPECTED_WORD => Result::Ok(word),
+        _ => Result::Err(COMPUTE_READBACK_ERROR),
+    }
+}

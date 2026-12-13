@@ -1,0 +1,416 @@
+//! Native host for Forge's fuel-metered Ignis shader expansion.
+
+use @vesper/front::lex::max_source_bytes;
+use @vesper/front::shader_source::{ShaderSourceError, ShaderSourceSpan};
+use @vesper/ignis-shader::cache::{
+    VerifiedShader, copy_shader_diagnostics, copy_verified_shader, shader_program,
+    take_verified_dxil
+};
+use @vesper/ignis-windows::{
+    DXIL_COMPUTE_SHADER_KIND, DXIL_PIXEL_SHADER_KIND, DXIL_VERTEX_SHADER_KIND
+};
+use @vesper/ignis-shader-store::{
+    CachedShader, CachedShaderError, CompiledModuleShader, ShaderModuleError, compile_shader_module,
+    open_shader_store
+};
+use @vesper/ignis-shader-wasi::{ShaderCompileError, ShaderGuestError, build_dxc_shader_component};
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper-std/env::arg;
+use @vesper-std/fs::{
+    IoError, create_staged, error_text, read_nofollow_limit, write_stderr, write_stdout
+};
+use self::psdb::{OfflineDelivery, OfflinePipeline, publish_pipeline_psdb};
+
+const COMPONENT_ARG: u64 = 1;
+const SOURCE_ARG: u64 = 2;
+const WIRE_ARG: u64 = 3;
+const CACHE_ARG: u64 = 4;
+const OUTPUT_ARG: u64 = 5;
+const PSDB_OPTION_ARG: u64 = 6;
+const PSDB_SDK_ARG: u64 = 7;
+const PSDB_COMPILER_ARG: u64 = 8;
+const PSDB_APP_ARG: u64 = 9;
+const PSDB_NAME_ARG: u64 = 10;
+const PSDB_EXE_ARG: u64 = 11;
+const PSDB_ADAPTER_ARG: u64 = 12;
+const PSDB_END_ARG: u64 = 13;
+const MAX_COMPONENT_SIZE: u64 = 134217728;
+const WASM_VERSION_OFFSET: u64 = 4;
+const WASM_CORE_VERSION: u32 = 1;
+const SHADER_FUEL: u64 = 2000000000;
+const ARTIFACT_PERMISSIONS: u32 = 0o600;
+const ERROR_EXIT: i32 = 1;
+const USAGE_EXIT: i32 = 2;
+
+fn input(in path: Str, max_bytes: u64) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let limit = wrapping_add(max_bytes, 1);
+    handle Fail[IoError] in {
+        let opened = read_nofollow_limit(in path.as_bytes(), limit);
+        if !opened.id.regular || opened.id.size >= limit || opened.bytes.len() >= limit {
+            let mut error = ChunkSeq::new[u8]();
+            put(inout error, in "expected a regular file within the byte limit");
+            Result::Err(error)
+        } else {
+            Result::Ok(opened.bytes)
+        }
+    } with {
+        return result => result,
+        raise(error, _) => Result::Err(error_text(error)),
+    }
+}
+
+fn put_span(inout json: ChunkSeq[u8], span: ShaderSourceSpan) {
+    put(inout json, in "{\"start\":");
+    put_u64(inout json, span.start);
+    put(inout json, in ",\"end\":");
+    put_u64(inout json, span.end);
+    put(inout json, in "}");
+}
+
+fn report(in message: Slice[u8], span: Option[ShaderSourceSpan]) -> i32 eff [Ffi[StdFs]] {
+    let mut json = ChunkSeq::new[u8]();
+    put(inout json, in "{\"message\":");
+    put_string(inout json, in message);
+    if let Option::Some(location) = span {
+        put(inout json, in ",\"span\":");
+        put_span(inout json, location);
+    }
+    put(inout json, in "}\n");
+    handle Fail[IoError] in {
+        write_stderr(in json.as_slice());
+    } with {
+        return v => v,
+        raise(_error, _) => (),
+    };
+    ERROR_EXIT
+}
+
+fn report_module(sink error: ShaderModuleError) -> i32 eff [Ffi[StdFs]] {
+    match error {
+        ShaderModuleError::ShaderDiscoveryFailed(ShaderSourceError::ShaderSourceTooLarge) =>
+            report(in "shader module exceeds the source byte limit".as_bytes(), Option::None),
+        ShaderModuleError::ShaderDiscoveryFailed(ShaderSourceError::ShaderSourceLex(start)) =>
+            report(
+                in "invalid shader module token".as_bytes(),
+                Option::Some(ShaderSourceSpan { start: start, end: start })
+            ),
+        ShaderModuleError::ShaderDiscoveryFailed(ShaderSourceError::ShaderSourceUnterminated(
+            start
+        )) =>
+            report(
+                in "unterminated shader declaration".as_bytes(),
+                Option::Some(ShaderSourceSpan { start: start, end: start })
+            ),
+        ShaderModuleError::ShaderExpansionFailed(span, detail) => {
+            let location = Option::Some(span);
+            match detail {
+                CachedShaderError::CompileFailure(ShaderCompileError::CompilationFailed(message))
+                | CachedShaderError::CompileFailure(
+                    ShaderCompileError::Guest(ShaderGuestError::RuntimeDiagnostic(message))
+                ) =>
+                    report(in message.as_slice(), location),
+                CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(_)) =>
+                    report(
+                        in "DXIL verification failed against the selected wire layout".as_bytes(),
+                        location
+                    ),
+                CachedShaderError::WireFailure(_) =>
+                    report(in "invalid shader wire declaration or layout".as_bytes(), location),
+                CachedShaderError::AnnotationParseFailure(_) =>
+                    report(in "malformed shader annotation or declaration".as_bytes(), location),
+                CachedShaderError::CacheFailure(_) =>
+                    report(in "shader cache lookup or publication failed".as_bytes(), location),
+                _ => report(in "shader expansion failed".as_bytes(), location),
+            }
+        },
+    }
+}
+
+struct GraphicsPair {
+    vertex: Option[VerifiedShader],
+    pixel: Option[VerifiedShader],
+    vertex_count: u64,
+    pixel_count: u64,
+}
+
+fn collect_graphics_shader(in shader: VerifiedShader, inout pair: GraphicsPair) {
+    let kind = shader_program(in shader).shader_kind;
+    if kind == DXIL_VERTEX_SHADER_KIND {
+        if pair.vertex_count == 0 {
+            pair.vertex = Option::Some(copy_verified_shader(in shader));
+        }
+        pair.vertex_count = wrapping_add(pair.vertex_count, 1);
+    } else if kind == DXIL_PIXEL_SHADER_KIND {
+        if pair.pixel_count == 0 {
+            pair.pixel = Option::Some(copy_verified_shader(in shader));
+        }
+        pair.pixel_count = wrapping_add(pair.pixel_count, 1);
+    }
+}
+
+fn collect_graphics_artifact(in artifact: CachedShader, inout pair: GraphicsPair) {
+    match artifact {
+        CachedShader::CacheHit(shader) => collect_graphics_shader(in shader, inout pair),
+        CachedShader::Compiled(value) => collect_graphics_shader(in value.shader, inout pair),
+    }
+}
+
+fn publish(
+    sink shaders: ChunkSeq[CompiledModuleShader],
+    in directory: Str,
+    in cache: Str,
+    in offline: OfflineDelivery
+) -> i32 eff [Ffi[StdFs], Ffi[IgnisWin32], Ffi[StdProcess]] {
+    if shaders.len() == 0 {
+        return report(in "source has no Ignis shader annotations".as_bytes(), Option::None);
+    }
+    let mut shaders = shaders;
+    let mut ordered = ChunkSeq::new[CompiledModuleShader]();
+    let mut pair = GraphicsPair {
+        vertex: Option::None,
+        pixel: Option::None,
+        vertex_count: 0,
+        pixel_count: 0
+    };
+    while let Option::Some(shader) = shaders.pop() {
+        if offline.compiler.len() != 0 {
+            collect_graphics_artifact(in shader.artifact, inout pair);
+        }
+        ordered.push(sink shader);
+    }
+    let GraphicsPair { vertex, pixel, vertex_count, pixel_count } = pair;
+    let graphics_psdb = match vertex {
+        Option::None => "",
+        Option::Some(vertex) => match pixel {
+            Option::Some(pixel) => {
+                if vertex_count != 1 || pixel_count != 1 {
+                    return report(
+                        in "graphics PSDB requires one vertex and one pixel shader per module"
+                            .as_bytes(),
+                        Option::None
+                    );
+                }
+                match publish_pipeline_psdb(
+                    in offline,
+                    sink OfflinePipeline::Graphics(vertex, pixel),
+                    in cache,
+                    0
+                ) {
+                    Result::Ok(path) => path,
+                    Result::Err(message) => return report(in message.as_bytes(), Option::None),
+                }
+            },
+            Option::None => "",
+        },
+    };
+    let mut json = ChunkSeq::new[u8]();
+    put(inout json, in "{\"schema\":\"vesper.forge.shaders/1\",\"shaders\":[");
+    let mut index: u64 = 0;
+    while let Option::Some(result) = ordered.pop() {
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in directory.as_bytes());
+        put(inout path, in "/");
+        put_u64(inout path, index);
+        put(inout path, in ".dxil");
+        let (shader, diagnostics, cached) = match result.artifact {
+            CachedShader::CacheHit(shader) => {
+                let notes = copy_shader_diagnostics(in shader);
+                (shader, notes, true)
+            },
+            CachedShader::Compiled(value) => (value.shader, value.diagnostics, false),
+        };
+        let span = result.span;
+        let kind = shader_program(in shader).shader_kind;
+        let psdb = if offline.compiler.len() != 0 && kind == DXIL_COMPUTE_SHADER_KIND {
+            match publish_pipeline_psdb(
+                in offline,
+                sink OfflinePipeline::Compute(copy_verified_shader(in shader)),
+                in cache,
+                index
+            ) {
+                Result::Ok(path) => path,
+                Result::Err(message) => return report(in message.as_bytes(), Option::Some(span)),
+            }
+        } else {
+            ""
+        };
+        let dxil = take_verified_dxil(sink shader);
+        let written = handle Fail[IoError] in {
+            create_staged(in path.as_slice(), in dxil.as_slice(), ARTIFACT_PERMISSIONS);
+            true
+        } with {
+            return value => value,
+            raise(error, _) => {
+                let message = error_text(error);
+                let _ = report(in message.as_slice(), Option::Some(span));
+                false
+            },
+        };
+        if !written {
+            return ERROR_EXIT;
+        }
+        if index != 0 {
+            put(inout json, in ",");
+        }
+        put(inout json, in "{\"name\":");
+        put_string(inout json, in result.name.as_bytes());
+        put(inout json, in ",\"path\":");
+        put_string(inout json, in path.as_slice());
+        if psdb.len() != 0 {
+            put(inout json, in ",\"psdb\":");
+            put_string(inout json, in psdb.as_bytes());
+        } else if graphics_psdb.len() != 0
+            && (kind == DXIL_VERTEX_SHADER_KIND || kind == DXIL_PIXEL_SHADER_KIND)
+        {
+            put(inout json, in ",\"psdb\":");
+            put_string(inout json, in graphics_psdb.as_bytes());
+        }
+        put(inout json, in ",\"span\":");
+        put_span(inout json, result.span);
+        put(inout json, in ",\"cached\":");
+        put(inout json, in if cached { "true" } else { "false" });
+        put(inout json, in ",\"diagnostics\":");
+        put_string(inout json, in diagnostics.as_slice());
+        put(inout json, in "}");
+        index = wrapping_add(index, 1);
+    }
+    put(inout json, in "]}\n");
+    handle Fail[IoError] in {
+        write_stdout(in json.as_slice());
+        0
+    } with {
+        return value => value,
+        raise(_error, _) => ERROR_EXIT,
+    }
+}
+
+fn usage() -> i32 eff [Ffi[StdFs]] {
+    let _ = report(
+        in "usage: ignis-shader-host COMPONENT SOURCE WIRE CACHE OUTPUT_DIRECTORY [--psdb SDK_DIRECTORY OFFLINE_COMPILER APP_ID APP_NAME EXE_NAME ADAPTER]"
+            .as_bytes(),
+        Option::None
+    );
+    USAGE_EXIT
+}
+
+fn offline_delivery() -> Option[OfflineDelivery] eff [Ffi[StdEnv]] {
+    let Option::Some(option) = arg(PSDB_OPTION_ARG) else {
+        return Option::Some(OfflineDelivery {
+            sdk_path: "",
+            compiler: "",
+            app_id: "",
+            application: "",
+            executable: "",
+            adapter: ""
+        });
+    };
+    if option != "--psdb" {
+        return Option::None;
+    }
+    if let Option::Some(_) = arg(PSDB_END_ARG) {
+        return Option::None;
+    }
+    let sdk_path = arg(PSDB_SDK_ARG)?;
+    let compiler = arg(PSDB_COMPILER_ARG)?;
+    let app_id = arg(PSDB_APP_ARG)?;
+    let application = arg(PSDB_NAME_ARG)?;
+    let executable = arg(PSDB_EXE_ARG)?;
+    let adapter = arg(PSDB_ADAPTER_ARG)?;
+    if sdk_path.len() == 0
+        || compiler.len() == 0
+        || app_id.len() == 0
+        || application.len() == 0
+        || executable.len() == 0
+        || adapter.len() == 0
+    {
+        return Option::None;
+    }
+    Option::Some(OfflineDelivery {
+        sdk_path: sdk_path,
+        compiler: compiler,
+        app_id: app_id,
+        application: application,
+        executable: executable,
+        adapter: adapter
+    })
+}
+
+pub fn main()
+    -> i32 eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[IgnisWasmtime],
+        Ffi[IgnisWasiWin32],
+        Ffi[IgnisWin32],
+        Ffi[StdProcess]
+    ] {
+    let Option::Some(component_path) = arg(COMPONENT_ARG) else {
+        return usage();
+    };
+    let Option::Some(source_path) = arg(SOURCE_ARG) else {
+        return usage();
+    };
+    let Option::Some(wire_path) = arg(WIRE_ARG) else {
+        return usage();
+    };
+    let Option::Some(cache_path) = arg(CACHE_ARG) else {
+        return usage();
+    };
+    let Option::Some(directory) = arg(OUTPUT_ARG) else {
+        return usage();
+    };
+    let Option::Some(offline) = offline_delivery() else {
+        return usage();
+    };
+    if directory.len() == 0 {
+        return usage();
+    }
+    let component = match input(in component_path.as_str(), MAX_COMPONENT_SIZE) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(error) => return report(in error.as_slice(), Option::None),
+    };
+    let component = if component.try_read_u32_le(WASM_VERSION_OFFSET)
+        == Option::Some(WASM_CORE_VERSION)
+    {
+        match build_dxc_shader_component(in component.as_slice()) {
+            Result::Ok(bytes) => bytes,
+            Result::Err(_) =>
+                return report(
+                    in "cannot package DXC as a shader component".as_bytes(),
+                    Option::None
+                ),
+        }
+    } else {
+        component
+    };
+    let source = match input(in source_path.as_str(), max_source_bytes()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(error) => return report(in error.as_slice(), Option::None),
+    };
+    let Option::Some(source) = String::from_utf8(in source.as_slice()) else {
+        return report(in "shader module must be UTF-8".as_bytes(), Option::None);
+    };
+    let wire = match input(in wire_path.as_str(), max_source_bytes()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(error) => return report(in error.as_slice(), Option::None),
+    };
+    let store = match open_shader_store(in cache_path.as_bytes(), true) {
+        Result::Ok(store) => store,
+        Result::Err(_) => return report(in "cannot open shader cache".as_bytes(), Option::None),
+    };
+    let vectors = ChunkSeq::new[u64]();
+    match compile_shader_module(
+        in store,
+        in component.as_slice(),
+        in source.as_str(),
+        in wire.as_slice(),
+        in vectors.as_slice(),
+        SHADER_FUEL
+    ) {
+        Result::Ok(shaders) =>
+            publish(sink shaders, in directory.as_str(), in cache_path.as_str(), in offline),
+        Result::Err(error) => report_module(sink error),
+    }
+}

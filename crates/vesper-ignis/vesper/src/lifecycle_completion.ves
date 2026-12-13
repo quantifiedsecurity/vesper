@@ -108,3 +108,172 @@ pub fn lifecycle_complete(inout l: Lifecycle, index: u64, value: u64) -> ChunkSe
     }
     retired
 }
+
+/// Accepts observed signals in dependency order. On an error the returned
+/// offset identifies the first unaccepted point; tickets retired by the
+/// accepted prefix are still appended to the caller's retirement list.
+fn lifecycle_observe_signals(
+    inout l: Lifecycle,
+    in points: Slice[Point],
+    inout retired: ChunkSeq[u64]
+) -> Result[Unit, (u64, LifeError)] {
+    for i in 0..points.len() {
+        let point = match points.try_get(i) {
+            Option::Some(point) => point,
+            Option::None => return Result::Err((i, LifeError::UnknownCompletion)),
+        };
+        match lifecycle_observe_point(inout l, point, inout retired) {
+            LifeError::None => (),
+            error => return Result::Err((i, error)),
+        }
+    }
+    Result::Ok(())
+}
+
+copy struct StreamFenceSignal {
+    stream: u32,
+    value: u64,
+}
+
+/// Accepts observed backend signals as (plan stream, native fence value).
+/// Streams and bindings must be those used to translate the submission.
+/// Reports the first rejected signal and preserves preceding retirements.
+fn lifecycle_observe_stream_signals(
+    inout l: Lifecycle,
+    in streams: Slice[StreamInfo],
+    in bindings: Slice[BindingRec],
+    in signals: Slice[StreamFenceSignal],
+    inout retired: ChunkSeq[u64]
+) -> Result[Unit, (u64, LifeError)] {
+    for i in 0..signals.len() {
+        let signal = match signals.try_get(i) {
+            Option::Some(signal) => signal,
+            Option::None => return Result::Err((i, LifeError::UnknownCompletion)),
+        };
+        let point = match lifecycle_stream_signal(
+            in streams,
+            in bindings,
+            signal.stream,
+            signal.value
+        ) {
+            Option::Some(point) => point,
+            Option::None => return Result::Err((i, LifeError::QueueBinding)),
+        };
+        match lifecycle_observe_point(inout l, point, inout retired) {
+            LifeError::None => (),
+            error => return Result::Err((i, error)),
+        }
+    }
+    Result::Ok(())
+}
+
+fn lifecycle_observe_point(
+    inout l: Lifecycle,
+    point: Point,
+    inout retired: ChunkSeq[u64]
+) -> LifeError {
+    let validation = lifecycle_check_completion(in l, point.runtime, point.index, point.value);
+    if let LifeError::None = validation {
+        let tickets = lifecycle_complete(inout l, point.index, point.value);
+        retired.extend(in tickets.as_slice());
+    }
+    validation
+}
+
+// @case lifecycle_observes_remapped_streams()
+fn stream_observation_retires_only_after_both_queues() -> bool {
+    let runtime = 7;
+    let graph = 3;
+    let mut queues = ChunkSeq::new[QueueKind]();
+    queues.push(QueueKind::Direct);
+    queues.push(QueueKind::Copy);
+    let mut initial = ChunkSeq::new[u64]();
+    initial.push(5);
+    initial.push(9);
+    let limits = Limits {
+        max_queues: 2,
+        max_inflight: 1,
+        max_commands: 8,
+        max_scratch: 0,
+        max_poll_events: 2,
+        max_drain_polls: 1
+    };
+    let mut lifecycle = lifecycle_new(runtime, limits, in queues.as_slice(), in initial.as_slice());
+    let mut streams = ChunkSeq::new[StreamInfo]();
+    streams.push(StreamInfo {
+        graph: graph,
+        queue: 0,
+        kind: QueueKind::Copy,
+        commands: 0,
+        barriers: 0
+    });
+    streams.push(StreamInfo {
+        graph: graph,
+        queue: 1,
+        kind: QueueKind::Direct,
+        commands: 0,
+        barriers: 0
+    });
+    let mut bindings = ChunkSeq::new[BindingRec]();
+    bindings.push(BindingRec {
+        queue_graph: graph,
+        queue_index: 0,
+        runtime: runtime,
+        index: 1,
+        alloc_runtime: runtime,
+        alloc_index: 1
+    });
+    bindings.push(BindingRec {
+        queue_graph: graph,
+        queue_index: 1,
+        runtime: runtime,
+        index: 0,
+        alloc_runtime: runtime,
+        alloc_index: 0
+    });
+    let commands = ChunkSeq::new[PlanCmd]();
+    let scratch = ChunkSeq::new[ScratchRec]();
+    let flight = lifecycle_submit(
+        inout lifecycle,
+        runtime,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in commands.as_slice(),
+        in scratch.as_slice()
+    );
+    if let LifeError::None = flight.error {
+        let accepted = 2;
+        lifecycle_settle(inout lifecycle, accepted);
+    } else {
+        return false;
+    }
+    let mut first = ChunkSeq::new[StreamFenceSignal]();
+    first.push(StreamFenceSignal { stream: 0, value: 10 });
+    first.push(StreamFenceSignal { stream: 2, value: 6 });
+    let mut retired = ChunkSeq::new[u64]();
+    match lifecycle_observe_stream_signals(
+        inout lifecycle,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in first.as_slice(),
+        inout retired
+    ) {
+        Result::Err((1, LifeError::QueueBinding)) => (),
+        _ => return false,
+    }
+    if lifecycle_observed(in lifecycle, runtime, 1) != 10 || retired.len() != 0 {
+        return false;
+    }
+    let mut last = ChunkSeq::new[StreamFenceSignal]();
+    last.push(StreamFenceSignal { stream: 1, value: 6 });
+    match lifecycle_observe_stream_signals(
+        inout lifecycle,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in last.as_slice(),
+        inout retired
+    ) {
+        Result::Ok(_) => retired.len() == 1 && retired.try_get(0) == Option::Some(flight.ticket),
+        Result::Err(_) => false,
+    }
+}

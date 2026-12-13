@@ -1,0 +1,136 @@
+//! Acceptance for a Work Graph delivered from the verified WASI DXC cache.
+
+use @vesper/ignis-shader::{ShaderArtifactError};
+use @vesper/ignis-shader::cache::{ShaderCacheError};
+use @vesper/ignis-shader::metadata::{MetadataError};
+use @vesper/ignis-shader::wire::{read_shader_wire_layout};
+use @vesper/ignis-shader-store::{
+    CachedShader, CachedShaderError, ShaderStore, ShaderAnnotation, ShaderAnnotationError,
+    compile_annotated_shader, compile_shader_declaration
+};
+use @vesper/ignis-shader-wasi::{DxcProfile, ShaderCompileError};
+use @vesper/ignis-windows::{
+    ShaderDeliveryError, open_verified_scratch, initialize_scratch, dispatch_ready_graph,
+    close_scratch
+};
+
+use super::shader_declaration;
+
+const PROGRAM: Str = "IgnisWasiGraph";
+const SCHEMA: Str = "sys library GraphFields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct WorkRecord { lo: u32le, hi: u32le } wire struct WrongRecord { lo: u32le, hi: i32le } }";
+const SOURCE: Str = "GlobalRootSignature Global = { \"UAV(u0)\" }; struct WorkRecord { uint lo; uint hi; }; RWStructuredBuffer<WorkRecord> output : register(u0); [Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeIsProgramEntry] [NodeDispatchGrid(1, 1, 1)] [NumThreads(1, 1, 1)] void Entry(DispatchNodeInputRecord<WorkRecord> record) { output[0] = record.Get(); }";
+const ANNOTATION_ROOT: u64 = 0;
+const RECORD_ANNOTATION: u64 = 1;
+const HIGH_WORD_FIELD: u64 = 1;
+const EXPECTED_WORD: u64 = 0x6c61796f75746478;
+
+pub fn verify_wasi_work_graph(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    sdk: u32,
+    in sdk_path: Str,
+    fuel: u64
+) -> bool eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32],
+    Ffi[IgnisWin32]
+] {
+    let wire = match read_shader_wire_layout(in SCHEMA.as_bytes(), in "WorkRecord".as_bytes()) {
+        Result::Ok(wire) => wire,
+        Result::Err(_) => return false,
+    };
+    let declaration = shader_declaration(in "@work_graph_pso(WorkRecord, 0, 1)", in SOURCE);
+    let wrong = shader_declaration(in "@work_graph_pso(WrongRecord, 0, 1)", in SOURCE);
+    let vectors = ChunkSeq::new[u64]();
+    let invalid_annotation = ShaderAnnotation {
+        profile: DxcProfile::ProfileCompute,
+        root_annotation: ANNOTATION_ROOT,
+        structure_annotation: RECORD_ANNOTATION
+    };
+    match compile_annotated_shader(
+        in store,
+        in component,
+        in "@work_graph_pso",
+        invalid_annotation,
+        in "",
+        in SOURCE,
+        in SCHEMA.as_bytes(),
+        in "WorkRecord".as_bytes(),
+        in vectors.as_slice(),
+        0
+    ) {
+        Result::Err(CachedShaderError::AnnotationFailure(
+            ShaderAnnotationError::WorkGraphRequiresLibrary
+        )) =>
+            (),
+        _ => return false,
+    };
+    match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        fuel
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return false,
+    };
+    let shader = match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        0
+    ) {
+        Result::Ok(CachedShader::CacheHit(shader)) => shader,
+        _ => return false,
+    };
+    match compile_shader_declaration(
+        in store,
+        in component,
+        in wrong.as_slice(),
+        in SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        fuel
+    ) {
+        Result::Err(CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(
+            ShaderCacheError::CacheShaderInvalid(ShaderArtifactError::ArtifactLayout(
+                MetadataError::LayoutComponent(HIGH_WORD_FIELD)
+            ))
+        ))) =>
+            (),
+        _ => return false,
+    };
+    let scratch = match open_verified_scratch(sdk, in sdk_path, sink shader, in PROGRAM) {
+        Result::Ok(graph) => graph,
+        Result::Err(ShaderDeliveryError::DeliveryWorkGraphsUnsupported) => return true,
+        Result::Err(_) => return false,
+    };
+    let mut record = ChunkSeq::new[u8]();
+    record.resize(wire.size, 0);
+    record.try_write_u64_le(0, EXPECTED_WORD);
+    let mut output = ChunkSeq::new[u64]();
+    let mut ready = match initialize_scratch(
+        sink scratch,
+        in record.as_slice(),
+        1,
+        1,
+        inout output
+    ) {
+        Result::Ok(ready) => ready,
+        Result::Err(_) => return false,
+    };
+    let next = wrapping_add(EXPECTED_WORD, 1);
+    record.try_write_u64_le(0, next);
+    let repeated = match dispatch_ready_graph(inout ready, in record.as_slice(), 1, 1) {
+        Result::Ok(words) => words.try_get(0) == Option::Some(next),
+        Result::Err(_) => false,
+    };
+    let released = close_scratch(sink ready);
+    output.try_get(0) == Option::Some(EXPECTED_WORD) && repeated && released == Result::Ok(())
+}

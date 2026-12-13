@@ -1,0 +1,278 @@
+//! Project checked VSYS declarations into the DXIL verifier's wire contract.
+
+use @vesper/vsys::{WireDeclarations, read_wire_declarations};
+use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::wire::{
+    WireField as DeclarationField, endian_le, endian_native, wt_int, wt_pad, wt_struct
+};
+use super::metadata::WireField;
+
+const BITS_PER_BYTE: u64 = 8;
+const BITS_I16: u8 = 16;
+const BITS_I32: u8 = 32;
+const BITS_I64: u8 = 64;
+const DXIL_I16: u64 = 2;
+const DXIL_U16: u64 = 3;
+const DXIL_I32: u64 = 4;
+const DXIL_U32: u64 = 5;
+const DXIL_I64: u64 = 6;
+const DXIL_U64: u64 = 7;
+
+pub struct ShaderWireLayout {
+    pub size: u64,
+    /// Minimum alignment for GPU access to each record.
+    pub alignment: u64,
+    pub names: ChunkSeq[u8],
+    pub fields: ChunkSeq[WireField],
+}
+
+pub copy enum ShaderWireError {
+    WireDeclaration(VsysError),
+    WireStructMissing,
+    WireFieldUnsupported(u64),
+    WireFieldAlignment(u64),
+    WireStrideAlignment,
+}
+
+enum ParsedShaderWire {
+    ShaderWireParsed(WireDeclarations),
+    ShaderWireParseFailed(VsysError),
+}
+
+fn equals(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn integer_component(bits: u8, signed: bool) -> Option[u64] {
+    match (bits, signed) {
+        (BITS_I16, true) => Option::Some(DXIL_I16),
+        (BITS_I16, false) => Option::Some(DXIL_U16),
+        (BITS_I32, true) => Option::Some(DXIL_I32),
+        (BITS_I32, false) => Option::Some(DXIL_U32),
+        (BITS_I64, true) => Option::Some(DXIL_I64),
+        (BITS_I64, false) => Option::Some(DXIL_U64),
+        _ => Option::None,
+    }
+}
+
+fn shader_integer(field: DeclarationField) -> bool {
+    field.kind == wt_int() && (field.endian == endian_native() || field.endian == endian_le())
+}
+
+/// Reads native and little-endian integer fields and explicit padding from a checked VSYS
+/// declaration. The current shader contract targets little-endian Windows.
+pub fn read_shader_wire_layout(
+    in source: Slice[u8],
+    in struct_name: Slice[u8]
+) -> Result[ShaderWireLayout, ShaderWireError] {
+    let vectors = ChunkSeq::new[u64]();
+    read_shader_wire_layout_with_vectors(in source, in struct_name, in vectors.as_slice())
+}
+
+// A vector field uses a nested wire struct containing one integer per
+// lane. The compiler's checked layout proves that the lanes have no gaps.
+fn vector_lanes(
+    in wires: WireDeclarations,
+    field: DeclarationField
+) -> Option[(DeclarationField, u64)] {
+    let arena = wires.arena.as_slice();
+    let name = arena[field.struct_name_start..field.struct_name_end];
+    for i in 0..wires.structs.len() {
+        if let Option::Some(def) = wires.structs.try_get(i) {
+            if !equals(in name, in arena[def.name_start..def.name_end]) || def.field_count == 0 {
+                continue;
+            }
+            let lane = wires.fields.try_get(def.field_start)?;
+            if !shader_integer(lane) {
+                return Option::None;
+            }
+            for index in 1..def.field_count {
+                let next = wires.fields.try_get(wrapping_add(def.field_start, index))?;
+                if !shader_integer(next) || next.bits != lane.bits || next.signed != lane.signed {
+                    return Option::None;
+                }
+            }
+            return Option::Some((lane, def.field_count));
+        }
+    }
+    Option::None
+}
+
+/// Projects the identified declaration fields as HLSL vectors. Indices are
+/// strictly increasing and zero-based, including explicit padding fields.
+pub fn read_shader_wire_layout_with_vectors(
+    in source: Slice[u8],
+    in struct_name: Slice[u8],
+    in vector_fields: Slice[u64]
+) -> Result[ShaderWireLayout, ShaderWireError] {
+    project_shader_wire(in source, in struct_name, in vector_fields, false)
+}
+
+/// Projects homogeneous nested integer records as vectors. DXIL still has
+/// to declare the same scalar type, lane count, byte offsets and alignment.
+pub fn read_shader_wire_layout_infer_vectors(
+    in source: Slice[u8],
+    in struct_name: Slice[u8]
+) -> Result[ShaderWireLayout, ShaderWireError] {
+    let vectors = ChunkSeq::new[u64]();
+    project_shader_wire(in source, in struct_name, in vectors.as_slice(), true)
+}
+
+fn project_shader_wire(
+    in source: Slice[u8],
+    in struct_name: Slice[u8],
+    in vector_fields: Slice[u64],
+    infer_vectors: bool
+) -> Result[ShaderWireLayout, ShaderWireError] {
+    let parsed: ParsedShaderWire = handle Fail[VsysError] in {
+        read_wire_declarations(in source)
+    } with {
+        return wires => ParsedShaderWire::ShaderWireParsed(wires),
+        raise(error, _resume) => ParsedShaderWire::ShaderWireParseFailed(error),
+    };
+    let wires = match parsed {
+        ParsedShaderWire::ShaderWireParsed(wires) => wires,
+        ParsedShaderWire::ShaderWireParseFailed(error) =>
+            return Result::Err(ShaderWireError::WireDeclaration(error)),
+    };
+    let arena = wires.arena.as_slice();
+    for i in 0..wires.structs.len() {
+        let def = match wires.structs.try_get(i) {
+            Option::Some(value) => value,
+            Option::None => continue,
+        };
+        if !equals(in struct_name, in arena[def.name_start..def.name_end]) {
+            continue;
+        }
+        let mut byte_offset = 0;
+        let mut record_alignment = def.alignment;
+        let mut next_vector = 0;
+        let mut names = ChunkSeq::new[u8]();
+        let mut fields = ChunkSeq::new[WireField]();
+        for field_index in 0..def.field_count {
+            let field = match wires.fields.try_get(wrapping_add(def.field_start, field_index)) {
+                Option::Some(value) => value,
+                Option::None =>
+                    return Result::Err(ShaderWireError::WireFieldUnsupported(field_index)),
+            };
+            let listed_vector = vector_fields.try_get(next_vector) == Option::Some(field_index);
+            let is_vector = listed_vector || (infer_vectors && field.kind == wt_struct());
+            if !is_vector && field.kind == wt_pad() {
+                byte_offset = wrapping_add(byte_offset, field.count);
+                continue;
+            }
+            let (scalar, lanes) = if is_vector && field.kind == wt_struct() {
+                if listed_vector {
+                    next_vector = wrapping_add(next_vector, 1);
+                }
+                match vector_lanes(in wires, field) {
+                    Option::Some(shape) => shape,
+                    Option::None =>
+                        return Result::Err(ShaderWireError::WireFieldUnsupported(field_index)),
+                }
+            } else if !is_vector && shader_integer(field) {
+                (field, 1)
+            } else {
+                return Result::Err(ShaderWireError::WireFieldUnsupported(field_index));
+            };
+            let component_type = match integer_component(scalar.bits, scalar.signed) {
+                Option::Some(value) => value,
+                Option::None =>
+                    return Result::Err(ShaderWireError::WireFieldUnsupported(field_index)),
+            };
+            let bits = widen_u64(scalar.bits);
+            let alignment = bits / BITS_PER_BYTE;
+            if (byte_offset & wrapping_sub(alignment, 1)) != 0 {
+                return Result::Err(ShaderWireError::WireFieldAlignment(field_index));
+            }
+            if alignment > record_alignment {
+                record_alignment = alignment;
+            }
+            let name_start = names.len();
+            names.extend(in arena[field.name_start..field.name_end]);
+            fields.push(WireField {
+                name_start: name_start,
+                name_length: wrapping_sub(names.len(), name_start),
+                byte_offset: byte_offset,
+                component_type: component_type,
+                scalar_bits: bits,
+                lanes: lanes,
+                alignment: alignment,
+            });
+            byte_offset = wrapping_add(byte_offset, wrapping_mul(alignment, lanes));
+        }
+        if let Option::Some(index) = vector_fields.try_get(next_vector) {
+            return Result::Err(ShaderWireError::WireFieldUnsupported(index));
+        }
+        if (def.size & wrapping_sub(record_alignment, 1)) != 0 {
+            return Result::Err(ShaderWireError::WireStrideAlignment);
+        }
+        return Result::Ok(ShaderWireLayout {
+            size: def.size,
+            alignment: record_alignment,
+            names: names,
+            fields: fields
+        });
+    }
+    Result::Err(ShaderWireError::WireStructMissing)
+}
+
+@test
+fn test_inferred_wire_requires_homogeneous_lanes() -> bool {
+    let source = "sys library Fields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Lanes { a: u16le, b: i16le } wire struct Params { lanes: Lanes } }";
+    match read_shader_wire_layout_infer_vectors(in source.as_bytes(), in "Params".as_bytes()) {
+        Result::Err(ShaderWireError::WireFieldUnsupported(0)) => true,
+        _ => false,
+    }
+}
+
+@test
+fn test_checked_wire_projection() -> bool {
+    let source = "sys library Fields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Params { lo: u16, gap: ZeroPad[2], full: i32 } }";
+    let layout = match read_shader_wire_layout(in source.as_bytes(), in "Params".as_bytes()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let hi = match layout.fields.try_get(1) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    layout.fields.len() == 2
+        && layout.size == 8
+        && layout.alignment == 4
+        && hi.byte_offset == 4
+        && hi.alignment == 4
+        && hi.component_type == DXIL_I32
+}
+
+@test
+fn test_packed_wire_requires_gpu_alignment() -> bool {
+    let source = "sys library Fields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Aligned { lo: u16le, gap: ZeroPad[2], full: i32le } wire struct Offset { lo: u16le, full: i32le } wire struct Stride { full: i32le, lo: u16le } wire struct Swapped { full: i32be } }";
+    let layout = match read_shader_wire_layout(in source.as_bytes(), in "Aligned".as_bytes()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    layout.size == 8
+        && layout.alignment == 4
+        && match read_shader_wire_layout(in source.as_bytes(), in "Offset".as_bytes())
+    {
+        Result::Err(ShaderWireError::WireFieldAlignment(1)) => true,
+        _ => false,
+    }
+    && match read_shader_wire_layout(in source.as_bytes(), in "Stride".as_bytes()) {
+        Result::Err(ShaderWireError::WireStrideAlignment) => true,
+        _ => false,
+    }
+    && match read_shader_wire_layout(in source.as_bytes(), in "Swapped".as_bytes()) {
+        Result::Err(ShaderWireError::WireFieldUnsupported(0)) => true,
+        _ => false,
+    }
+}

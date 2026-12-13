@@ -1,0 +1,273 @@
+//! GPU acceptance for a graphics PSDB produced from Forge's verified shaders.
+
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper/ignis-shader::cache::{VerifiedShader};
+use @vesper/ignis-shader-store::{CachedShader, ShaderStore, compile_shader_declaration};
+use @vesper/ignis-windows::{
+    BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphPass, BufferGraphQueue,
+    BufferGraphQueueKind, BufferGraphRenderTargetDraw, BufferGraphResource, BufferGraphTextureCopy,
+    BufferGraphTextureDirection, CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal,
+    GraphicsStartup, graphics_startup, ShaderCacheAvailability, TextureSubresource,
+    close_verified_graphics_session, execute_graphics_graph, open_cached_graphics_session,
+    verified_graphics_cache_availability
+};
+use super::shader_declaration;
+
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+
+fn append_ticks(inout line: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        append_ticks(inout line, value / DECIMAL_BASE);
+    }
+    line.push(wrapping_u8(wrapping_add(ASCII_ZERO, value % DECIMAL_BASE)));
+}
+
+fn report_startup(
+    timing: Option[GraphicsStartup],
+    availability: ShaderCacheAvailability
+) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(sample) = timing else {
+        return false;
+    };
+    let mut line = ChunkSeq::new[u8]();
+    if availability == ShaderCacheAvailability::ShaderCacheReady {
+        line.extend(in "PSDB".as_bytes());
+    } else {
+        line.extend(in "Fallback".as_bytes());
+    }
+    line.extend(in " graphics startup ticks=".as_bytes());
+    append_ticks(inout line, sample.total_ticks);
+    line.extend(in " pipeline ticks=".as_bytes());
+    append_ticks(inout line, sample.pipeline_ticks);
+    line.extend(in " ticks/s=".as_bytes());
+    append_ticks(inout line, sample.ticks_per_second);
+    line.extend(in "\n".as_bytes());
+    handle Fail[IoError] in {
+        write_stdout(in line.as_slice());
+        sample.total_ticks >= sample.pipeline_ticks && sample.ticks_per_second != 0
+    } with {
+        return valid => valid,
+        raise(_, _) => false,
+    }
+}
+
+const VERTEX_SOURCE: Str = "struct Word { uint lo; uint hi; }; StructuredBuffer<Word> input : register(t0); [RootSignature(\"SRV(t0)\")] float4 main(uint id : SV_VertexID) : SV_Position { Word item = input[0]; float shift = float(item.lo & 1) * 0.01; return float4((id == 2 ? 3 : -1) + shift, id == 1 ? 3 : -1, 0, 1); }";
+const PIXEL_SOURCE: Str = "struct Word { uint lo; uint hi; }; StructuredBuffer<Word> input : register(t0); uint2 main() : SV_Target { Word item = input[0]; return uint2(item.lo + 1, item.hi + 2); }";
+const GRAPHICS_SCHEMA: Str = "sys library GraphFields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Word { lo: u32, hi: u32 } }";
+const VERTEX_ANNOTATION: Str = "@hlsl_sm69(vs_6_9, main, Word, 0, 1)";
+const PIXEL_ANNOTATION: Str = "@hlsl_sm69(ps_6_9, main, Word, 0, 1)";
+const EXE_NAME: Str = "ignis-wasi-dxc-acceptance.exe";
+const APP_NAME: Str = "Ignis Verified Shader Acceptance";
+const ENGINE_NAME: Str = "Ignis";
+const IDENTITY_VERSION: u64 = 1;
+const DRAW_SYNC: u32 = 0x40;
+const DRAW_ACCESS: u32 = 0x8;
+const COPY_SYNC: u32 = 0x200;
+const COPY_SOURCE_ACCESS: u32 = 0x800;
+const NO_ACCESS: u32 = 0x80000000;
+const STREAM_BARRIERS: u32 = 1;
+const STREAM_EXECUTE: u32 = 2;
+const STREAM_SIGNAL: u32 = 3;
+const TEXEL_FOOTPRINT: u64 = 256;
+const INPUT_WORD: u64 = 0x0000001d000000ad;
+const EXPECTED_WORD: u64 = 0x0000001f000000ae;
+const WORD_BYTES: u64 = 8;
+const GRAPHICS_QUEUE: u32 = 0;
+const INPUT_RESOURCE: u32 = 0;
+const TARGET_RESOURCE: u32 = 1;
+const READBACK_RESOURCE: u32 = 2;
+const DRAW_PASS: u64 = 0;
+const COPY_PASS: u64 = 1;
+const DRAW_BARRIER_COMMAND: u64 = 0;
+const COPY_BARRIER_COMMAND: u64 = 2;
+const TRIANGLE_VERTICES: u32 = 3;
+
+fn cached_graphics_shader(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in annotation: Str,
+    in hlsl: Str
+) -> Option[VerifiedShader] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let declaration = shader_declaration(in annotation, in hlsl);
+    let vectors = ChunkSeq::new[u64]();
+    match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in GRAPHICS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        0
+    ) {
+        Result::Ok(CachedShader::CacheHit(shader)) => Option::Some(shader),
+        _ => Option::None,
+    }
+}
+
+pub fn verify_forge_graphics_psdb(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    version: u32,
+    in sdk: Str,
+    in psdb: Str,
+    availability: ShaderCacheAvailability
+) -> bool eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32],
+    Ffi[IgnisWin32],
+    Ffi[PulseSys]
+] {
+    let Option::Some(vertex) = cached_graphics_shader(
+        in store,
+        in component,
+        in VERTEX_ANNOTATION,
+        in VERTEX_SOURCE
+    ) else {
+        return false;
+    };
+    let Option::Some(pixel) = cached_graphics_shader(
+        in store,
+        in component,
+        in PIXEL_ANNOTATION,
+        in PIXEL_SOURCE
+    ) else {
+        return false;
+    };
+    let app_id = Guid {
+        data1: 0x6c89d88f,
+        data2: 0xe62a,
+        data3: 0x4826,
+        byte0: 0x90,
+        byte1: 0x99,
+        byte2: 0x2b,
+        byte3: 0x86,
+        byte4: 0x3e,
+        byte5: 0xcb,
+        byte6: 0x47,
+        byte7: 0xad
+    };
+    let mut session = match open_cached_graphics_session(
+        version,
+        in sdk,
+        in EXE_NAME,
+        in APP_NAME,
+        in ENGINE_NAME,
+        in app_id,
+        IDENTITY_VERSION,
+        IDENTITY_VERSION,
+        in psdb,
+        sink vertex,
+        sink pixel
+    ) {
+        Result::Ok(session) => session,
+        Result::Err(_) => return false,
+    };
+    let found = verified_graphics_cache_availability(in session) == Option::Some(availability)
+        && report_startup(graphics_startup(in session), availability);
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUpload(INPUT_WORD),
+        bytes: WORD_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphRenderTarget(TextureSubresource {
+            mip: 0,
+            slice: 0
+        }),
+        bytes: WORD_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_FOOTPRINT
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundRenderTargetDraw(BufferGraphRenderTargetDraw {
+        queue: GRAPHICS_QUEUE,
+        texture: TARGET_RESOURCE,
+        input: INPUT_RESOURCE,
+        input_root: 0,
+        vertices: TRIANGLE_VERTICES
+    }));
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: GRAPHICS_QUEUE,
+        buffer: READBACK_RESOURCE,
+        texture: TARGET_RESOURCE,
+        direction: BufferGraphTextureDirection::TextureToBuffer
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand {
+        queue: GRAPHICS_QUEUE,
+        tag: STREAM_BARRIERS,
+        a: DRAW_BARRIER_COMMAND,
+        b: 1
+    });
+    commands
+        .push(CopyPlanCommand { queue: GRAPHICS_QUEUE, tag: STREAM_EXECUTE, a: DRAW_PASS, b: 0 });
+    commands.push(CopyPlanCommand {
+        queue: GRAPHICS_QUEUE,
+        tag: STREAM_BARRIERS,
+        a: COPY_BARRIER_COMMAND,
+        b: 1
+    });
+    commands
+        .push(CopyPlanCommand { queue: GRAPHICS_QUEUE, tag: STREAM_EXECUTE, a: COPY_PASS, b: 0 });
+    commands.push(CopyPlanCommand { queue: GRAPHICS_QUEUE, tag: STREAM_SIGNAL, a: 0, b: 1 });
+    let mut batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    batches.push(BufferGraphBarrierBatch {
+        command: DRAW_BARRIER_COMMAND,
+        queue: GRAPHICS_QUEUE,
+        first: 0,
+        count: 1
+    });
+    batches.push(BufferGraphBarrierBatch {
+        command: COPY_BARRIER_COMMAND,
+        queue: GRAPHICS_QUEUE,
+        first: 1,
+        count: 1
+    });
+    let mut barriers = ChunkSeq::new[CopyPlanBarrier]();
+    barriers.push(CopyPlanBarrier {
+        texture: true,
+        resource: TARGET_RESOURCE,
+        sync_before: 0,
+        sync_after: DRAW_SYNC,
+        access_before: NO_ACCESS,
+        access_after: DRAW_ACCESS
+    });
+    barriers.push(CopyPlanBarrier {
+        texture: true,
+        resource: TARGET_RESOURCE,
+        sync_before: DRAW_SYNC,
+        sync_after: COPY_SYNC,
+        access_before: DRAW_ACCESS,
+        access_after: COPY_SOURCE_ACCESS
+    });
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let readback = execute_graphics_graph(
+        inout session,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        READBACK_RESOURCE,
+        inout signals
+    );
+    let closed = close_verified_graphics_session(sink session);
+    found && readback == Result::Ok(EXPECTED_WORD) && closed == Result::Ok(()) && signals.len() == 1
+}

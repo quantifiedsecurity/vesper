@@ -26,7 +26,7 @@ use super::{Gen};
 use super::views::{graph_views};
 use super::body::{
     CALL_ARGS, CALL_ARG_WORDS, FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, PASS_IN,
-    PASS_SINK, OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set,
+    PASS_SINK, READ_PASS, OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set,
     closure_captured_in, inline_callee_in, inline_site_in
 };
 use super::fields::{NODE_STR};
@@ -147,6 +147,13 @@ pub struct HandlerFacts {
     ops: ChunkSeq[HandlerOp],
     pats: ChunkSeq[u64],
     names: ChunkSeq[u32],
+}
+
+// A nested product travels by its storage address in the enclosing frame.
+// The handler and continuation share that frame. Split lanes need multiple
+// block arguments and cannot use this path.
+fn effect_word(lane: u64) -> bool {
+    lane == LANE_I64 || lane == LANE_PRODUCT
 }
 
 pub fn handler_facts_none() -> HandlerFacts {
@@ -1095,7 +1102,7 @@ impl Gen {
             }
         }
         let lane = self.body_lane(i.ty);
-        if lane == 0 || (!fail && lane != LANE_I64) {
+        if lane == 0 || (!fail && !effect_word(lane)) {
             return self.handle_refused(HANDLE_RESULT);
         }
         extra.push(lane);
@@ -1397,6 +1404,55 @@ impl Gen {
         true
     }
 
+    // A helper that moves every argument straight into an operation and
+    // returns its result can perform at the caller's handler. Require the
+    // entire graph to consist of the ordered reads, call and return.
+    fn forwarded_operation(in self, callee: u32) -> u32 {
+        let fi = inline_callee_in(in self.fn_by_name, callee);
+        if fi == NONE64 {
+            return callee;
+        }
+        let f = self.program.function(fi);
+        if f.bc != 1 || !graph_generic_free(in self.program, f) {
+            return callee;
+        }
+        let row = self.program.block(f.b0);
+        let count = self.program.op(f.ha);
+        if row.term != Term::Return || row.ic != inc(count) {
+            return callee;
+        }
+        let call = self.program.inst(add(row.i0, count));
+        if call.op != Op::Call
+            || self.program.op(inc(call.a)) != count
+            || self.program.op(row.ta) != widen_u64(call.dest)
+        {
+            return callee;
+        }
+        let after = add(add(call.a, CALL_ARGS), wrapping_mul(count, CALL_ARG_WORDS));
+        if self.program.op(after) != 0 || self.program.op(inc(after)) != 0 {
+            return callee;
+        }
+        let mut param = inc(f.ha);
+        for k in 0..count {
+            let read = self.program.inst(add(row.i0, k));
+            let arg = add(add(call.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            if read.op != Op::Read
+                || self.program.op(inc(param)) != PASS_SINK
+                || self.program.op(add(param, HDR_PARAM_PROJECTIONS)) != 0
+                || self.program.op(read.a) != self.program.op(param)
+                || self.program.path(self.program.op(inc(read.a))).n != 0
+                || self.program.op(add(read.a, READ_PROJECTIONS)) != 0
+                || self.program.op(add(read.a, READ_PASS)) != PASS_SINK
+                || self.program.op(arg) != PASS_SINK
+                || call_arg_value(in self.program, call.a, k) != widen_u64(read.dest)
+            {
+                return callee;
+            }
+            param = add(param, HDR_PARAM_FIXED);
+        }
+        n32(self.program.op(call.a))
+    }
+
     // The handler of an effect other than `Fail` that takes a call of
     // `callee` (`perform_values`: the innermost handler of the call's
     // effect, which must hold a clause for the operation): its depth on the
@@ -1404,6 +1460,10 @@ impl Gen {
     // both when no handler of the effect is in scope.
     pub fn effect_site(inout self, callee: u32) -> (u64, u64) {
         let mut k = self.hstack.len();
+        if k == 0 {
+            return (NONE64, NONE64);
+        }
+        let operation = self.forwarded_operation(callee);
         loop {
             if k == 0 {
                 break;
@@ -1415,7 +1475,7 @@ impl Gen {
             }
             let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
             for j in 0..r.op_n {
-                if self.callee_is_op(callee, r.effect, self.handler_op(add(r.op_a, j)).name) {
+                if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
                     return (k, j);
                 }
             }
@@ -1468,7 +1528,7 @@ impl Gen {
         let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
         let op = self.handler_op(add(r.op_a, index));
         let tail = if r.stateful { 2 } else { 1 };
-        if nargs != wrapping_sub(op.pat_n, tail) || self.body_lane(i.ty) != LANE_I64 {
+        if nargs != wrapping_sub(op.pat_n, tail) || !effect_word(self.body_lane(i.ty)) {
             return false;
         }
         for k in 0..nargs {
@@ -1476,7 +1536,7 @@ impl Gen {
             if self.program.op(at) != PASS_SINK || !self.body_operand(in h, inc(at), inout ops) {
                 return false;
             }
-            if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k)))) != LANE_I64 {
+            if !effect_word(self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, k))))) {
                 return false;
             }
         }
@@ -1572,7 +1632,8 @@ impl Gen {
         inout extra: ChunkSeq[u64]
     ) -> bool {
         let nargs = self.program.op(inc(i.a));
-        if nargs == 0 || self.body_lane(i.ty) != LANE_I64 {
+        let result_lane = self.body_lane(i.ty);
+        if nargs == 0 || !effect_word(result_lane) {
             return false;
         }
         // The callee is the first operand: the walk reads it with the rest
@@ -1588,7 +1649,8 @@ impl Gen {
             {
                 return false;
             }
-            if self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, inc(k))))) != LANE_I64 {
+            let lane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, inc(k)))));
+            if !effect_word(lane) || (k != 0 && lane != LANE_I64) {
                 return false;
             }
         }
@@ -1601,7 +1663,7 @@ impl Gen {
                 0
             }
         );
-        extra.push(LANE_I64);
+        extra.push(result_lane);
         true
     }
 

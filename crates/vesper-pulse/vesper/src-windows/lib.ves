@@ -385,11 +385,18 @@ pub copy struct IocpPollResult {
 }
 
 pub fn iocp_new() -> Option[IocpPort] eff [Ffi[PulseSys]] {
-    let h = PulseSys::CreateIoCompletionPort(PulseSys::INVALID_HANDLE_VALUE, 0, 0, 1);
-    if h == 0 {
-        return Option::None;
+    match iocp_new_checked() {
+        Result::Ok(port) => Option::Some(port),
+        Result::Err(_) => Option::None,
     }
-    Option::Some(IocpPort { port: h })
+}
+
+pub fn iocp_new_checked() -> Result[IocpPort, u32] eff [Ffi[PulseSys]] {
+    let (h, error) = PulseSys::CreateIoCompletionPort(PulseSys::INVALID_HANDLE_VALUE, 0, 0, 1);
+    if h == 0 {
+        return Result::Err(error);
+    }
+    Result::Ok(IocpPort { port: h })
 }
 
 pub fn iocp_associate(
@@ -397,12 +404,8 @@ pub fn iocp_associate(
     file_handle: u64,
     key: u64,
 ) -> (bool, u32) eff [Ffi[PulseSys]] {
-    let h = PulseSys::CreateIoCompletionPort(file_handle, port.port, key, 0);
-    if h == 0 {
-        (false, PulseSys::GetLastError())
-    } else {
-        (true, 0)
-    }
+    let (h, error) = PulseSys::CreateIoCompletionPort(file_handle, port.port, key, 0);
+    if h == 0 { (false, error) } else { (true, 0) }
 }
 
 pub fn iocp_post(
@@ -411,19 +414,15 @@ pub fn iocp_post(
     key: u64,
     overlapped: u64,
 ) -> (bool, u32) eff [Ffi[PulseSys]] {
-    let rc = PulseSys::PostQueuedCompletionStatus(port.port, bytes, key, overlapped);
-    if rc == 0 {
-        (false, PulseSys::GetLastError())
-    } else {
-        (true, 0)
-    }
+    let (rc, error) = PulseSys::PostQueuedCompletionStatus(port.port, bytes, key, overlapped);
+    if rc == 0 { (false, error) } else { (true, 0) }
 }
 
 pub fn iocp_poll_one(in port: IocpPort, timeout_ms: u32) -> IocpPollResult eff [Ffi[PulseSys]] {
     let mut bytes: u32 = 0;
     let mut key: u64 = 0;
     let mut overlapped: u64 = 0;
-    let rc = PulseSys::GetQueuedCompletionStatus(
+    let (rc, err) = PulseSys::GetQueuedCompletionStatus(
         port.port,
         inout bytes,
         inout key,
@@ -440,7 +439,6 @@ pub fn iocp_poll_one(in port: IocpPort, timeout_ms: u32) -> IocpPollResult eff [
             win32_err: 0,
         };
     }
-    let err = PulseSys::GetLastError();
     if overlapped == 0 && err == PulseSys::WAIT_TIMEOUT_ERR {
         return IocpPollResult {
             ok: true,
@@ -463,6 +461,359 @@ pub fn iocp_poll_one(in port: IocpPort, timeout_ms: u32) -> IocpPollResult eff [
 
 pub fn iocp_close(in port: IocpPort) -> () eff [Ffi[PulseSys]] {
     let _ = PulseSys::CloseHandle(port.port);
+}
+
+const IOCP_NTDLL: Str = "ntdll.dll";
+const IOCP_SEARCH_SYSTEM32: u32 = 2048;
+const IOCP_WAIT_PACKET_MAXIMUM_ALLOWED: u32 = 33554432;
+const IOCP_CREATE_WAIT_PACKET: Str = "NtCreateWaitCompletionPacket";
+const IOCP_ASSOCIATE_WAIT_PACKET: Str = "NtAssociateWaitCompletionPacket";
+const IOCP_CANCEL_WAIT_PACKET: Str = "NtCancelWaitCompletionPacket";
+const IOCP_REMOVE_SIGNALED_PACKET: u8 = 1;
+
+pub linear struct IocpEventWatch {
+    packet: u64,
+    module: u64,
+    cancel: CancelWaitPacket,
+}
+
+pub copy enum IocpEventError {
+    WaitPacketUnavailable,
+    WaitPacketCreateFailed(i32),
+    WaitPacketAssociateFailed(i32),
+}
+
+fn open_event_watch(
+    module: u64,
+    in port: IocpPort,
+    event: u64,
+    key: u64,
+    token: u64
+) -> Result[IocpEventWatch, IocpEventError] eff [Ffi[PulseSys]] {
+    let create = match PulseSys::resolve_create_wait_packet(
+        module,
+        in IOCP_CREATE_WAIT_PACKET.as_bytes()
+    ) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Result::Err(IocpEventError::WaitPacketUnavailable),
+    };
+    let associate = match PulseSys::resolve_associate_wait_packet(
+        module,
+        in IOCP_ASSOCIATE_WAIT_PACKET.as_bytes()
+    ) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Result::Err(IocpEventError::WaitPacketUnavailable),
+    };
+    let cancel = match PulseSys::resolve_cancel_wait_packet(
+        module,
+        in IOCP_CANCEL_WAIT_PACKET.as_bytes()
+    ) {
+        Result::Ok(Option::Some(method)) => method,
+        _ => return Result::Err(IocpEventError::WaitPacketUnavailable),
+    };
+    let mut packet = 0;
+    let status = PulseSys::CreateWaitPacket(
+        create,
+        inout packet,
+        IOCP_WAIT_PACKET_MAXIMUM_ALLOWED,
+        0
+    );
+    if status < 0 || packet == 0 {
+        return Result::Err(IocpEventError::WaitPacketCreateFailed(status));
+    }
+    let status = PulseSys::AssociateWaitPacket(
+        associate,
+        packet,
+        port.port,
+        event,
+        key,
+        token,
+        0,
+        0,
+        0
+    );
+    if status < 0 {
+        let _ = PulseSys::CloseHandle(packet);
+        return Result::Err(IocpEventError::WaitPacketAssociateFailed(status));
+    }
+    Result::Ok(IocpEventWatch { packet: packet, module: module, cancel: cancel })
+}
+
+/// Delivers one signal of a waitable event to the Pulse completion port.
+/// The caller keeps the event open until its producer can no longer signal it.
+pub fn iocp_watch_event(
+    in port: IocpPort,
+    event: u64,
+    key: u64,
+    token: u64
+) -> Result[IocpEventWatch, IocpEventError] eff [Ffi[PulseSys]] {
+    let module = match PulseSys::LoadLibraryExA(in IOCP_NTDLL.as_bytes(), 0, IOCP_SEARCH_SYSTEM32) {
+        Result::Ok(module) => module,
+        _ => return Result::Err(IocpEventError::WaitPacketUnavailable),
+    };
+    if module == 0 {
+        return Result::Err(IocpEventError::WaitPacketUnavailable);
+    }
+    match open_event_watch(module, in port, event, key, token) {
+        Result::Ok(watch) => Result::Ok(watch),
+        Result::Err(error) => {
+            let _ = PulseSys::FreeLibrary(module);
+            Result::Err(error)
+        },
+    }
+}
+
+/// Closes a consumed watch, or requests cancellation of an outstanding one.
+/// The returned native status lets callers detect a cancellation race.
+pub fn iocp_close_event_watch(
+    sink watch: IocpEventWatch,
+    delivered: bool
+) -> i32 eff [Ffi[PulseSys]] {
+    let IocpEventWatch { packet, module, cancel } = watch;
+    let status = if delivered {
+        0
+    } else {
+        PulseSys::CancelWaitPacket(cancel, packet, IOCP_REMOVE_SIGNALED_PACKET)
+    };
+    let _ = PulseSys::CloseHandle(packet);
+    let _ = PulseSys::FreeLibrary(module);
+    status
+}
+
+pub copy enum IocpDispatchError {
+    DispatchFull,
+    DuplicateRoute,
+    UnknownRoute,
+    UnexpectedPacket,
+    PortFailure(u32),
+    WatchFailure(IocpEventError),
+}
+
+copy struct IocpRoute {
+    key: u64,
+    token: u64,
+    packet: Option[IocpPollResult],
+}
+
+/// Routes one-shot completions on a shared port. The port's owner keeps it
+/// open until all registered routes are consumed or removed.
+pub struct IocpDispatcher {
+    port: IocpPort,
+    capacity: u64,
+    routes: ChunkSeq[IocpRoute],
+}
+
+pub fn iocp_dispatcher_new(port: IocpPort, capacity: u64) -> IocpDispatcher {
+    IocpDispatcher { port: port, capacity: capacity, routes: ChunkSeq::new[IocpRoute]() }
+}
+
+pub fn iocp_dispatcher_port(in dispatcher: IocpDispatcher) -> IocpPort {
+    dispatcher.port
+}
+
+fn iocp_route_index(in dispatcher: IocpDispatcher, key: u64, token: u64) -> Option[u64] {
+    for i in 0..dispatcher.routes.len() {
+        if let Option::Some(route) = dispatcher.routes.try_get(i) {
+            if route.key == key && route.token == token {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn iocp_dispatch_register(
+    inout dispatcher: IocpDispatcher,
+    key: u64,
+    token: u64
+) -> Result[Unit, IocpDispatchError] {
+    if let Option::Some(_) = iocp_route_index(in dispatcher, key, token) {
+        return Result::Err(IocpDispatchError::DuplicateRoute);
+    }
+    if dispatcher.routes.len() >= dispatcher.capacity {
+        return Result::Err(IocpDispatchError::DispatchFull);
+    }
+    dispatcher.routes.push(IocpRoute { key: key, token: token, packet: Option::None });
+    Result::Ok(())
+}
+
+pub fn iocp_dispatch_watch(
+    inout dispatcher: IocpDispatcher,
+    event: u64,
+    key: u64,
+    token: u64
+) -> Result[IocpEventWatch, IocpDispatchError] eff [Ffi[PulseSys]] {
+    iocp_dispatch_register(inout dispatcher, key, token)?;
+    let port = dispatcher.port;
+    match iocp_watch_event(in port, event, key, token) {
+        Result::Ok(watch) => Result::Ok(watch),
+        Result::Err(error) => {
+            let _ = iocp_dispatch_forget(inout dispatcher, key, token);
+            Result::Err(IocpDispatchError::WatchFailure(error))
+        },
+    }
+}
+
+fn iocp_remove_route(inout dispatcher: IocpDispatcher, at: u64) {
+    let last = wrapping_sub(dispatcher.routes.len(), 1);
+    if let Option::Some(route) = dispatcher.routes.try_get(last) {
+        dispatcher.routes.try_set(at, route);
+    }
+    let _ = dispatcher.routes.pop();
+}
+
+/// Removes a registration after cancellation. Returns whether its packet had
+/// already been retrieved and buffered by the dispatcher.
+pub fn iocp_dispatch_forget(inout dispatcher: IocpDispatcher, key: u64, token: u64) -> bool {
+    let at = match iocp_route_index(in dispatcher, key, token) {
+        Option::Some(index) => index,
+        Option::None => return false,
+    };
+    let delivered = match dispatcher.routes.try_get(at) {
+        Option::Some(route) => match route.packet {
+            Option::Some(_) => true,
+            Option::None => false
+        },
+        Option::None => false,
+    };
+    iocp_remove_route(inout dispatcher, at);
+    delivered
+}
+
+/// Reads at most one packet from the port. A packet for another registered
+/// waiter is retained until that waiter polls.
+pub fn iocp_dispatch_poll(
+    inout dispatcher: IocpDispatcher,
+    key: u64,
+    token: u64,
+    timeout_ms: u32
+) -> Result[Option[IocpPollResult], IocpDispatchError] eff [Ffi[PulseSys]] {
+    let wanted = match iocp_route_index(in dispatcher, key, token) {
+        Option::Some(index) => index,
+        Option::None => return Result::Err(IocpDispatchError::UnknownRoute),
+    };
+    if let Option::Some(route) = dispatcher.routes.try_get(wanted) {
+        if let Option::Some(packet) = route.packet {
+            iocp_remove_route(inout dispatcher, wanted);
+            return Result::Ok(Option::Some(packet));
+        }
+    }
+    let port = dispatcher.port;
+    let packet = iocp_poll_one(in port, timeout_ms);
+    if !packet.fired {
+        if packet.ok {
+            return Result::Ok(Option::None);
+        }
+        return Result::Err(IocpDispatchError::PortFailure(packet.win32_err));
+    }
+    let target = match iocp_route_index(in dispatcher, packet.key, packet.overlapped) {
+        Option::Some(index) => index,
+        Option::None => return Result::Err(IocpDispatchError::UnexpectedPacket),
+    };
+    if target == wanted {
+        iocp_remove_route(inout dispatcher, wanted);
+        return Result::Ok(Option::Some(packet));
+    }
+    match dispatcher.routes.try_get(target) {
+        Option::Some(route) => match route.packet {
+            Option::Some(_) => return Result::Err(IocpDispatchError::UnexpectedPacket),
+            Option::None => {},
+        },
+        Option::None => return Result::Err(IocpDispatchError::UnexpectedPacket),
+    };
+    dispatcher.routes.try_set(
+        target,
+        IocpRoute {
+            key: packet.key,
+            token: packet.overlapped,
+            packet: Option::Some(packet),
+        }
+    );
+    Result::Ok(Option::None)
+}
+
+/// Takes a buffered completion or reads one packet from the shared port.
+/// Use this when the caller owns every route and may resume any ready waiter.
+pub fn iocp_dispatch_poll_next(
+    inout dispatcher: IocpDispatcher,
+    timeout_ms: u32
+) -> Result[Option[IocpPollResult], IocpDispatchError] eff [Ffi[PulseSys]] {
+    for i in 0..dispatcher.routes.len() {
+        if let Option::Some(route) = dispatcher.routes.try_get(i) {
+            if let Option::Some(packet) = route.packet {
+                iocp_remove_route(inout dispatcher, i);
+                return Result::Ok(Option::Some(packet));
+            }
+        }
+    }
+    let port = dispatcher.port;
+    let packet = iocp_poll_one(in port, timeout_ms);
+    if !packet.fired {
+        if packet.ok {
+            return Result::Ok(Option::None);
+        }
+        return Result::Err(IocpDispatchError::PortFailure(packet.win32_err));
+    }
+    match iocp_route_index(in dispatcher, packet.key, packet.overlapped) {
+        Option::Some(index) => {
+            iocp_remove_route(inout dispatcher, index);
+            Result::Ok(Option::Some(packet))
+        },
+        Option::None => Result::Err(IocpDispatchError::UnexpectedPacket),
+    }
+}
+
+@test
+fn test_iocp_dispatch_buffers_another_generation() -> bool eff [Ffi[PulseSys]] {
+    let port = match iocp_new() {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let passed = check_iocp_dispatch(port);
+    iocp_close(in port);
+    passed
+}
+
+fn check_iocp_dispatch(port: IocpPort) -> bool eff [Ffi[PulseSys]] {
+    let mut dispatcher = iocp_dispatcher_new(port, 2);
+    let key = 5;
+    let first = 11;
+    let second = 12;
+    if iocp_dispatch_register(inout dispatcher, key, first) != Result::Ok(())
+        || iocp_dispatch_register(inout dispatcher, key, second) != Result::Ok(())
+    {
+        return false;
+    }
+    let (posted_second, _) = iocp_post(in port, 0, key, second);
+    let (posted_first, _) = iocp_post(in port, 0, key, first);
+    if !posted_second || !posted_first {
+        return false;
+    }
+    match iocp_dispatch_poll(inout dispatcher, key, first, 0) {
+        Result::Ok(Option::None) => (),
+        _ => return false,
+    };
+    let mut scheduler = scheduler_new();
+    let fiber = 27;
+    scheduler_apply_step(inout scheduler, StepKind::Io(second));
+    let buffered = scheduler_poll_iocp(inout scheduler, inout dispatcher, key, second, fiber, 0)
+        == Result::Ok(true);
+    let resumed = match scheduler_pop_ready(inout scheduler) {
+        Option::Some(entry) if entry.fiber_id == fiber => match entry.event {
+            FiberEvent::IoOk(0) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+    let received = match iocp_dispatch_poll_next(inout dispatcher, 0) {
+        Result::Ok(Option::Some(packet)) => packet.ok && packet.overlapped == first,
+        _ => false,
+    };
+    let consumed = match iocp_dispatch_poll(inout dispatcher, key, second, 0) {
+        Result::Err(IocpDispatchError::UnknownRoute) => true,
+        _ => false,
+    };
+    buffered && resumed && scheduler_is_idle(in scheduler) && received && consumed
 }
 
 pub fn iocp_roundtrip_check() -> u64 eff [Ffi[PulseSys]] {
@@ -898,6 +1249,38 @@ pub fn scheduler_enqueue_io(
         fiber_id: fiber_id,
         event: ev,
     });
+}
+
+pub fn scheduler_cancel_io_wait(inout scheduler: SchedulerState, fiber: u64) {
+    if scheduler.in_flight > 0 {
+        scheduler.in_flight = wrapping_sub(scheduler.in_flight, 1);
+    }
+    scheduler.ready.push(ReadyEntry { fiber_id: fiber, event: FiberEvent::Cancelled });
+}
+
+/// Delivers a registered IOCP request to the fiber that yielded for it.
+/// A timeout or another route's packet keeps this fiber pending.
+pub fn scheduler_poll_iocp(
+    inout scheduler: SchedulerState,
+    inout dispatcher: IocpDispatcher,
+    key: u64,
+    token: u64,
+    fiber_id: u64,
+    timeout_ms: u32
+) -> Result[bool, IocpDispatchError] eff [Ffi[PulseSys]] {
+    match iocp_dispatch_poll(inout dispatcher, key, token, timeout_ms)? {
+        Option::Some(packet) => {
+            scheduler_enqueue_io(
+                inout scheduler,
+                fiber_id,
+                packet.ok,
+                widen_u64(packet.bytes),
+                packet.win32_err
+            );
+            Result::Ok(true)
+        },
+        Option::None => Result::Ok(false),
+    }
 }
 
 pub fn scheduler_take_completed(inout s: SchedulerState) -> Option[u64] {

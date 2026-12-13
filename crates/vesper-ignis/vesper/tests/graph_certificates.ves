@@ -1,0 +1,389 @@
+//! Append after the seven planner fragments through assemble.ves and
+//! graph_barriers.ves. The native harness writes the complete matrix of
+//! graph_plan command streams as Lean data. Stage 2 extracts the Vesper
+//! checker below independently of the compiler and audits each decision.
+//! Arguments are this file, two fresh paths (checker.ves, streams.lean)
+//! and the Stage 2 vesper executable. Run from the repository root.
+
+// Certificate checker
+const CERT_WAIT: u32 = 0;
+const CERT_BARRIERS: u32 = 1;
+const CERT_EXECUTE: u32 = 2;
+const CERT_SIGNAL: u32 = 3;
+const CERT_COMPUTE: u32 = 0x80;
+const CERT_SPLIT: u32 = 0x80000000;
+const CERT_UAV: u32 = 0x10;
+const CERT_SRV: u32 = 0x80;
+const CERT_NO_ACCESS: u32 = 0x80000000;
+const CERT_UNDEFINED: u32 = 0xffffffff;
+const CERT_WRITE_LAYOUT: u32 = 3;
+const CERT_READ_LAYOUT: u32 = 6;
+const CERT_FIRST_FENCE: u64 = 1;
+const CERT_PAIR: u64 = 2;
+
+fn cert_count(
+    texture: bool,
+    first: bool,
+    last: bool,
+    remote: bool,
+    gap: bool,
+    split: bool,
+    commands: u64,
+    barriers: u64
+) -> bool {
+    let hazard = first || last;
+    let handoff = remote && hazard;
+    let transition = texture && first != last;
+    let required = (!remote && hazard) || transition;
+    let two = required && !remote && gap && split;
+    let passes: u64 = if gap { 3 } else { 2 };
+    let guards: u64 = if two {
+        CERT_PAIR
+    } else if required {
+        1
+    } else {
+        0
+    };
+    let fences: u64 = if handoff { CERT_PAIR } else { 0 };
+    barriers == guards && commands == wrapping_add(passes, wrapping_add(guards, fences))
+}
+
+fn cert_command(
+    texture: bool,
+    first: bool,
+    last: bool,
+    remote: bool,
+    gap: bool,
+    split: bool,
+    position: u64,
+    queue: u32,
+    tag: u32,
+    a: u64,
+    b: u64
+) -> bool {
+    let hazard = first || last;
+    let handoff = remote && hazard;
+    let transition = texture && first != last;
+    let barrier = (!remote && hazard) || transition;
+    let pair = barrier && !remote && gap && split;
+    let consumer: u32 = if remote { 1 } else { 0 };
+    let last_pass: u64 = if gap { 2 } else { 1 };
+    let distance: u64 = if pair || handoff { 1 } else { 0 };
+    let boundary = wrapping_add(last_pass, distance);
+    let pre = if handoff {
+        wrapping_add(boundary, 1)
+    } else {
+        boundary
+    };
+    let execute = if barrier { wrapping_add(pre, 1) } else { pre };
+    if position == 0 {
+        queue == 0 && tag == CERT_EXECUTE && a == 0 && b == 0
+    } else if position == 1 && handoff {
+        queue == 0 && tag == CERT_SIGNAL && a == 0 && b == CERT_FIRST_FENCE
+    } else if position == 1 && pair {
+        queue == 0 && tag == CERT_BARRIERS && a == 0 && b == 1
+    } else if gap && position == wrapping_add(distance, 1) {
+        queue == 0 && tag == CERT_EXECUTE && a == 1 && b == 0
+    } else if handoff && position == boundary {
+        queue == consumer && tag == CERT_WAIT && a == 0 && b == CERT_FIRST_FENCE
+    } else if barrier && position == pre {
+        let entry: u64 = if pair { 1 } else { 0 };
+        queue == consumer && tag == CERT_BARRIERS && a == entry && b == 1
+    } else {
+        position == execute && queue == consumer && tag == CERT_EXECUTE && a == last_pass && b == 0
+    }
+}
+
+fn cert_layout(texture: bool, write: bool) -> u32 {
+    if !texture {
+        CERT_UNDEFINED
+    } else if write {
+        CERT_WRITE_LAYOUT
+    } else {
+        CERT_READ_LAYOUT
+    }
+}
+
+fn cert_access(write: bool) -> u32 {
+    if write { CERT_UAV } else { CERT_SRV }
+}
+
+fn cert_barrier(
+    texture: bool,
+    first: bool,
+    last: bool,
+    remote: bool,
+    gap: bool,
+    split: bool,
+    index: u64,
+    is_texture: bool,
+    resource: u32,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    before: u32,
+    after: u32
+) -> bool {
+    let pair = !remote && gap && split;
+    let src = if remote {
+        0
+    } else if pair && index == 1 {
+        CERT_SPLIT
+    } else {
+        CERT_COMPUTE
+    };
+    let dst = if pair && index == 0 {
+        CERT_SPLIT
+    } else {
+        CERT_COMPUTE
+    };
+    let prior = if remote {
+        CERT_NO_ACCESS
+    } else {
+        cert_access(first)
+    };
+    texture == is_texture
+        && resource == 0
+        && sync_before == src
+        && sync_after == dst
+        && access_before == prior
+        && access_after == cert_access(last)
+        && before == cert_layout(texture, first)
+        && after == cert_layout(texture, last)
+}
+
+// Certificate harness
+use @vesper-std/env::{arg};
+use @vesper-std/fs::{IoError, read, create_new};
+use @vesper-std/process::{arg_bytes, command, spawn, wait, success, release};
+
+const CERT_SOURCE: u64 = 1;
+const CERT_CHECKER: u64 = 2;
+const CERT_STREAMS: u64 = 3;
+const CERT_VERIFIER: u64 = 4;
+const CERT_USAGE: i32 = 1;
+const CERT_IO: i32 = 2;
+const CERT_PLAN: i32 = 3;
+const CERT_FAILED: i32 = 4;
+const CERT_SPAWN: i32 = 5;
+const CERT_RADIX: u64 = 10;
+const CERT_ZERO: u64 = 48;
+const CERT_HARNESS: Str = "// Certificate harness";
+const CERT_IMPORTS: Str = r#"
+namespace IgnisCertificates
+
+structure Command where
+  queue : UInt32
+  tag : UInt32
+  a : UInt64
+  b : UInt64
+
+structure Barrier where
+  texture : Bool
+  resource : UInt32
+  syncBefore : UInt32
+  syncAfter : UInt32
+  accessBefore : UInt32
+  accessAfter : UInt32
+  layoutBefore : UInt32
+  layoutAfter : UInt32
+  mip : Nat
+  mips : Nat
+  layer : Nat
+  layers : Nat
+  plane : Nat
+  planes : Nat
+
+structure Stream where
+  bits : Nat
+  order : List Nat
+  commands : List Command
+  barriers : List Barrier
+
+def certified (s : Stream) : Bool :=
+  let tex := s.bits.testBit 0
+  let first := s.bits.testBit 1
+  let last := s.bits.testBit 2
+  let remote := s.bits.testBit 3
+  let gap := s.bits.testBit 4
+  let split := s.bits.testBit 5
+  let count := Vesper.cert_count tex first last remote gap split
+    s.commands.length.toUInt64 s.barriers.length.toUInt64
+  let commands := s.commands.zipIdx.all fun (cmd, i) =>
+    Vesper.cert_command tex first last remote gap split i.toUInt64 cmd.queue cmd.tag cmd.a cmd.b
+  let barriers := s.barriers.zipIdx.all fun (b, i) =>
+    b.mip == 0 && b.mips == 1 && b.layer == 0 && b.layers == 1 && b.plane == 0 && b.planes == 1 &&
+    Vesper.cert_barrier tex first last remote gap split i.toUInt64 b.texture b.resource
+      b.syncBefore b.syncAfter b.accessBefore b.accessAfter b.layoutBefore b.layoutAfter
+  count && s.order == (if gap then [0,1,2] else [0,1]) && commands && barriers
+"#;
+
+fn put_num(inout text: ChunkSeq[u8], value: u64) {
+    if value >= CERT_RADIX {
+        put_num(inout text, value / CERT_RADIX);
+    }
+    text.push(wrapping_u8(wrapping_add(CERT_ZERO, value % CERT_RADIX)));
+}
+
+fn field32(inout text: ChunkSeq[u8], value: u32) {
+    text.extend(in ", ".as_bytes());
+    put_num(inout text, widen_u64(value));
+}
+
+fn comma(inout text: ChunkSeq[u8], index: u64) {
+    if index != 0 {
+        text.extend(in ", ".as_bytes());
+    }
+}
+
+fn emit_certificate(inout text: ChunkSeq[u8], bits: u32, in plan: PlanOut) -> bool {
+    if plan.fault != PlanFault::None || plan.cycle.len() != 0 {
+        return false;
+    }
+    let id = widen_u64(bits);
+    text.extend(in "\ndef stream_".as_bytes());
+    put_num(inout text, id);
+    text.extend(in " : Stream := ⟨".as_bytes());
+    put_num(inout text, id);
+    text.extend(in ", [".as_bytes());
+    for i in 0..plan.order.len() {
+        let Option::Some(pass) = plan.order.try_get(i) else {
+            return false;
+        };
+        comma(inout text, i);
+        put_num(inout text, widen_u64(pass));
+    }
+    text.extend(in "], [".as_bytes());
+    for i in 0..plan.cmds.len() {
+        let Option::Some(cmd) = plan.cmds.try_get(i) else {
+            return false;
+        };
+        comma(inout text, i);
+        text.extend(in "⟨".as_bytes());
+        put_num(inout text, widen_u64(cmd.queue));
+        field32(inout text, cmd.tag);
+        text.extend(in ", ".as_bytes());
+        put_num(inout text, cmd.a);
+        text.extend(in ", ".as_bytes());
+        put_num(inout text, cmd.b);
+        text.extend(in "⟩".as_bytes());
+    }
+    text.extend(in "], [".as_bytes());
+    for i in 0..plan.barriers.len() {
+        let Option::Some(b) = plan.barriers.try_get(i) else {
+            return false;
+        };
+        comma(inout text, i);
+        if b.texture {
+            text.extend(in "⟨true".as_bytes());
+        } else {
+            text.extend(in "⟨false".as_bytes());
+        }
+        field32(inout text, b.resource);
+        field32(inout text, b.sync_before);
+        field32(inout text, b.sync_after);
+        field32(inout text, b.access_before);
+        field32(inout text, b.access_after);
+        field32(inout text, layout_raw(b.layout_before));
+        field32(inout text, layout_raw(b.layout_after));
+        field32(inout text, b.subresources.first_mip);
+        field32(inout text, b.subresources.mip_count);
+        field32(inout text, b.subresources.first_slice);
+        field32(inout text, b.subresources.slice_count);
+        field32(inout text, b.subresources.first_plane);
+        field32(inout text, b.subresources.plane_count);
+        text.extend(in "⟩".as_bytes());
+    }
+    text.extend(in "]⟩\ntheorem checked_".as_bytes());
+    put_num(inout text, id);
+    text.extend(in " : certified stream_".as_bytes());
+    put_num(inout text, id);
+    text.extend(in " = true := by decide\n".as_bytes());
+    true
+}
+
+fn collect_streams(inout text: ChunkSeq[u8]) -> bool {
+    text.extend(in CERT_IMPORTS.as_bytes());
+    for bits in 0..TEST_FEATURE_SETS {
+        let Option::Some(plan) = matrix_plan(bits) else {
+            return false;
+        };
+        if !emit_certificate(inout text, bits, in plan) {
+            return false;
+        }
+    }
+    text.extend(in "\ntheorem coverage : [".as_bytes());
+    for bits in 0..TEST_FEATURE_SETS {
+        comma(inout text, widen_u64(bits));
+        text.extend(in "stream_".as_bytes());
+        put_num(inout text, widen_u64(bits));
+        text.extend(in ".bits".as_bytes());
+    }
+    text.extend(in "] = List.range (2 ^ 6) := by decide\nend IgnisCertificates\n".as_bytes());
+    true
+}
+
+fn verify_streams(in verifier: Str, in checker: Str, in streams: Str) -> i32 eff [Ffi[StdProcess]] {
+    let mut cmd = command(in verifier);
+    arg_bytes(inout cmd, in "verify".as_bytes());
+    arg_bytes(inout cmd, in checker.as_bytes());
+    arg_bytes(inout cmd, in "--extract-lean".as_bytes());
+    arg_bytes(inout cmd, in "--proofs".as_bytes());
+    arg_bytes(inout cmd, in streams.as_bytes());
+    arg_bytes(inout cmd, in "--allow-axiom".as_bytes());
+    arg_bytes(inout cmd, in "propext".as_bytes());
+    arg_bytes(inout cmd, in "--allow-axiom".as_bytes());
+    arg_bytes(inout cmd, in "Classical.choice".as_bytes());
+    arg_bytes(inout cmd, in "--allow-axiom".as_bytes());
+    arg_bytes(inout cmd, in "Quot.sound".as_bytes());
+    let mut child = match spawn(sink cmd) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return CERT_SPAWN,
+    };
+    let result = wait(inout child);
+    release(sink child);
+    match result {
+        Result::Ok(status) if success(status) => 0,
+        _ => CERT_FAILED,
+    }
+}
+
+fn run_certificates() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let Option::Some(source) = arg(CERT_SOURCE) else {
+        return CERT_USAGE;
+    };
+    let Option::Some(checker) = arg(CERT_CHECKER) else {
+        return CERT_USAGE;
+    };
+    let Option::Some(streams) = arg(CERT_STREAMS) else {
+        return CERT_USAGE;
+    };
+    let Option::Some(verifier) = arg(CERT_VERIFIER) else {
+        return CERT_USAGE;
+    };
+    let data = read(in source.as_str());
+    let bytes = data.as_slice();
+    let mut text = ChunkSeq::new[u8]();
+    if !collect_streams(inout text) {
+        return CERT_PLAN;
+    }
+    for at in 0..bytes.len() {
+        let end = wrapping_add(at, CERT_HARNESS.len());
+        if end <= bytes.len() && bytes[at..end].eq(in CERT_HARNESS.as_bytes()) {
+            create_new(in checker.as_str(), in bytes[0..at]);
+            create_new(in streams.as_str(), in text.as_slice());
+            return verify_streams(in verifier.as_str(), in checker.as_str(), in streams.as_str());
+        }
+    }
+    CERT_USAGE
+}
+
+pub fn main() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        run_certificates()
+    } with {
+        return code => code,
+        raise(_, _) => CERT_IO,
+    }
+}

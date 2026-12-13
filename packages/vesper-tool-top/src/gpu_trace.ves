@@ -1,0 +1,222 @@
+//! Decode the Ignis GPU timestamp export for render-graph submissions.
+
+use @vesper/tool-kit::{print, push_decimal, same};
+use @vesper-std/process::{read_wait, stdin_handle};
+
+const LEGACY_HEADER: Str = "IGNISGPU1";
+const FRAME_HEADER: Str = "IGNISGPU2";
+const COUNT_BYTES: u64 = 8;
+const RECORD_BYTES: u64 = 32;
+const BEGIN_OFFSET: u64 = 8;
+const END_OFFSET: u64 = 16;
+const FREQUENCY_OFFSET: u64 = 24;
+const WAIT_INDEFINITELY: i64 = -1;
+
+enum StreamRead {
+    GpuStreamComplete,
+    GpuStreamEnd,
+    GpuStreamFailed,
+}
+
+fn read_exact(
+    stream: u64,
+    inout bytes: ChunkSeq[u8],
+    size: u64
+) -> StreamRead eff [Ffi[StdProcess]] {
+    bytes.resize(size, 0);
+    let mut offset = 0;
+    while offset < size {
+        match read_wait(stream, inout bytes[offset..size], WAIT_INDEFINITELY) {
+            Result::Ok(count) if count > 0 => offset = wrapping_add(offset, wrapping_u64(count)),
+            Result::Ok(0) if offset == 0 => return StreamRead::GpuStreamEnd,
+            _ => return StreamRead::GpuStreamFailed,
+        }
+    }
+    StreamRead::GpuStreamComplete
+}
+
+/// Reads a sequence of version 2 frames from stdin and flushes each complete
+/// submission immediately. JSON mode emits one JSON object per submission.
+pub fn stream_gpu_trace(json: bool, maximum_bytes: u64) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let stream = stdin_handle();
+    let header_bytes = FRAME_HEADER.len();
+    let mut header = ChunkSeq::new[u8]();
+    let mut records = ChunkSeq::new[u8]();
+    let mut submission = 0;
+    loop {
+        match read_exact(stream, inout header, wrapping_add(header_bytes, COUNT_BYTES)) {
+            StreamRead::GpuStreamComplete => (),
+            StreamRead::GpuStreamEnd => return true,
+            StreamRead::GpuStreamFailed => return false,
+        };
+        if !same(in header[0..header_bytes], in FRAME_HEADER.as_bytes()) {
+            return false;
+        }
+        let count = header.try_read_u64_le(header_bytes).unwrap_or(0);
+        if count == 0 || count > maximum_bytes / RECORD_BYTES {
+            return false;
+        }
+        match read_exact(stream, inout records, wrapping_mul(count, RECORD_BYTES)) {
+            StreamRead::GpuStreamComplete => (),
+            _ => return false,
+        };
+        let mut rendered = ChunkSeq::new[u8]();
+        let mut needs_comma = false;
+        if json {
+            put(inout rendered, "{\"schema_version\":2,\"gpu_passes\":[");
+        } else if submission == 0 {
+            put(inout rendered, "Submission  GPU pass  Elapsed ticks  Ticks per second\n");
+        }
+        if !render_gpu_records(
+            in records.as_slice(),
+            json,
+            Option::Some(submission),
+            inout needs_comma,
+            inout rendered
+        ) {
+            return false;
+        }
+        if json {
+            put(inout rendered, "]}\n");
+        }
+        if !print(in rendered.as_slice()) {
+            return false;
+        }
+        submission = wrapping_add(submission, 1);
+    }
+}
+
+fn put(inout output: ChunkSeq[u8], in text: Str) {
+    output.extend(in text.as_bytes());
+}
+
+fn render_gpu_records(
+    in trace: Slice[u8],
+    json: bool,
+    submission: Option[u64],
+    inout needs_comma: bool,
+    inout rendered: ChunkSeq[u8]
+) -> bool {
+    let mut offset = 0;
+    let mut previous = 0;
+    while offset < trace.len() {
+        let index = trace.try_read_u64_le(offset).unwrap_or(0);
+        let begin = trace.try_read_u64_le(wrapping_add(offset, BEGIN_OFFSET)).unwrap_or(0);
+        let end = trace.try_read_u64_le(wrapping_add(offset, END_OFFSET)).unwrap_or(0);
+        let frequency = trace.try_read_u64_le(wrapping_add(offset, FREQUENCY_OFFSET)).unwrap_or(0);
+        if frequency == 0 || end < begin {
+            return false;
+        }
+        if offset != 0 && index <= previous {
+            return false;
+        }
+        let elapsed = wrapping_sub(end, begin);
+        if json {
+            if needs_comma {
+                put(inout rendered, ",");
+            }
+            needs_comma = true;
+            put(inout rendered, "{");
+            if let Option::Some(id) = submission {
+                put(inout rendered, "\"submission_index\":");
+                push_decimal(inout rendered, id);
+                put(inout rendered, ",");
+            }
+            put(inout rendered, "\"pass_index\":");
+            push_decimal(inout rendered, index);
+            put(inout rendered, ",\"begin_tick\":");
+            push_decimal(inout rendered, begin);
+            put(inout rendered, ",\"end_tick\":");
+            push_decimal(inout rendered, end);
+            put(inout rendered, ",\"elapsed_ticks\":");
+            push_decimal(inout rendered, elapsed);
+            put(inout rendered, ",\"ticks_per_second\":");
+            push_decimal(inout rendered, frequency);
+            put(inout rendered, "}");
+        } else {
+            if let Option::Some(id) = submission {
+                push_decimal(inout rendered, id);
+                put(inout rendered, "\t");
+            }
+            push_decimal(inout rendered, index);
+            put(inout rendered, "\t");
+            push_decimal(inout rendered, elapsed);
+            put(inout rendered, "\t");
+            push_decimal(inout rendered, frequency);
+            put(inout rendered, "\n");
+        }
+        previous = index;
+        offset = wrapping_add(offset, RECORD_BYTES);
+    }
+    true
+}
+
+pub fn render_gpu_trace(in trace: Slice[u8], json: bool, inout output: ChunkSeq[u8]) -> bool {
+    let header_bytes = FRAME_HEADER.len();
+    if trace.len() < header_bytes {
+        return false;
+    }
+    let legacy = same(in trace[0..header_bytes], in LEGACY_HEADER.as_bytes());
+    let mut rendered = ChunkSeq::new[u8]();
+    let mut needs_comma = false;
+    if legacy {
+        if wrapping_sub(trace.len(), header_bytes) % RECORD_BYTES != 0 {
+            return false;
+        }
+        if json {
+            put(inout rendered, "{\"schema_version\":1,\"gpu_passes\":[");
+        } else {
+            put(inout rendered, "GPU pass  Elapsed ticks  Ticks per second\n");
+        }
+        if !render_gpu_records(
+            in trace[header_bytes..trace.len()],
+            json,
+            Option::None,
+            inout needs_comma,
+            inout rendered
+        ) {
+            return false;
+        }
+    } else {
+        if json {
+            put(inout rendered, "{\"schema_version\":2,\"gpu_passes\":[");
+        } else {
+            put(inout rendered, "Submission  GPU pass  Elapsed ticks  Ticks per second\n");
+        }
+        let frame_prefix = wrapping_add(header_bytes, COUNT_BYTES);
+        let mut frame = 0;
+        let mut submission = 0;
+        while frame < trace.len() {
+            let remaining = wrapping_sub(trace.len(), frame);
+            if remaining < frame_prefix {
+                return false;
+            }
+            let count_offset = wrapping_add(frame, header_bytes);
+            if !same(in trace[frame..count_offset], in FRAME_HEADER.as_bytes()) {
+                return false;
+            }
+            let count = trace.try_read_u64_le(count_offset).unwrap_or(0);
+            if count == 0 || count > wrapping_sub(remaining, frame_prefix) / RECORD_BYTES {
+                return false;
+            }
+            let first_record = wrapping_add(frame, frame_prefix);
+            let end = wrapping_add(first_record, wrapping_mul(count, RECORD_BYTES));
+            if !render_gpu_records(
+                in trace[first_record..end],
+                json,
+                Option::Some(submission),
+                inout needs_comma,
+                inout rendered
+            ) {
+                return false;
+            }
+            frame = end;
+            submission = wrapping_add(submission, 1);
+        }
+    }
+    if json {
+        put(inout rendered, "]}\n");
+    }
+    output.extend(in rendered.as_slice());
+    true
+}

@@ -1,0 +1,145 @@
+//! Each 16-instance tile stores six contiguous columns. Padding the tail
+//! once at insertion keeps both SIMD paths inside the allocation.
+const LANES: u64 = 16;
+const HALF_TILE: u64 = 8;
+const VELOCITY_OFFSET: u64 = 48;
+const TILE_FLOATS: u64 = 96;
+
+pub copy struct Motion {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub vz: f32,
+}
+
+pub struct MotionTiles {
+    data: ChunkSeq[f32],
+    count: u64,
+}
+
+pub fn motion_tiles() -> MotionTiles {
+    MotionTiles { data: ChunkSeq::new[f32](), count: 0 }
+}
+
+fn lane(index: u64) -> u64 {
+    wrapping_add(wrapping_mul(index / LANES, TILE_FLOATS), index % LANES)
+}
+
+pub fn append_motion(inout tiles: MotionTiles, item: Motion) {
+    let x = lane(tiles.count);
+    if tiles.count % LANES == 0 {
+        tiles.data.resize(wrapping_add(x, TILE_FLOATS), 0.0);
+    }
+    let y = wrapping_add(x, LANES);
+    let z = wrapping_add(y, LANES);
+    tiles.data.try_set(x, item.x);
+    tiles.data.try_set(y, item.y);
+    tiles.data.try_set(z, item.z);
+    tiles.data.try_set(wrapping_add(x, VELOCITY_OFFSET), item.vx);
+    tiles.data.try_set(wrapping_add(y, VELOCITY_OFFSET), item.vy);
+    tiles.data.try_set(wrapping_add(z, VELOCITY_OFFSET), item.vz);
+    tiles.count = wrapping_add(tiles.count, 1);
+}
+
+pub fn motion_position(in tiles: MotionTiles, index: u64) -> Option[(f32, f32, f32)] {
+    if index >= tiles.count {
+        return Option::None;
+    }
+    let x = lane(index);
+    let y = wrapping_add(x, LANES);
+    let z = wrapping_add(y, LANES);
+    Option::Some(
+        (
+            tiles.data.try_get(x).unwrap_or(0.0),
+            tiles.data.try_get(y).unwrap_or(0.0),
+            tiles.data.try_get(z).unwrap_or(0.0)
+        )
+    )
+}
+
+fn step_avx2(inout data: Slice[f32], dt: f32) eff [Isa[Avx2], Fail[RuntimeError]] {
+    let delta = Vec::splat[f32, 8](dt);
+    let mut tile: u64 = 0;
+    while tile < data.len() {
+        let end = wrapping_add(tile, VELOCITY_OFFSET);
+        let mut pos = tile;
+        while pos < end {
+            let vel = wrapping_add(pos, VELOCITY_OFFSET);
+            let p = Vec::load[f32, 8](in data, pos);
+            let v = Vec::load[f32, 8](in data, vel);
+            Vec::store(inout data, pos, Vec::mul_add(v, delta, p));
+            pos = wrapping_add(pos, HALF_TILE);
+        }
+        tile = wrapping_add(tile, TILE_FLOATS);
+    }
+}
+
+fn step_avx512(inout data: Slice[f32], dt: f32) eff [Isa[Avx512], Fail[RuntimeError]] {
+    let delta = Vec::splat[f32, 16](dt);
+    let mut tile: u64 = 0;
+    while tile < data.len() {
+        let end = wrapping_add(tile, VELOCITY_OFFSET);
+        let mut pos = tile;
+        while pos < end {
+            let vel = wrapping_add(pos, VELOCITY_OFFSET);
+            let p = Vec::load[f32, 16](in data, pos);
+            let v = Vec::load[f32, 16](in data, vel);
+            Vec::store(inout data, pos, Vec::mul_add(v, delta, p));
+            pos = wrapping_add(pos, LANES);
+        }
+        tile = wrapping_add(tile, TILE_FLOATS);
+    }
+}
+
+pub fn integrate_kinematics(inout tiles: MotionTiles, dt: f32) -> bool {
+    handle Fail[RuntimeError] in {
+        if Isa::supported[Avx512]() {
+            step_avx512(inout tiles.data.as_slice_mut(), dt);
+        } else if Isa::supported[Avx2]() {
+            step_avx2(inout tiles.data.as_slice_mut(), dt);
+        } else {
+            let mut tile: u64 = 0;
+            while tile < tiles.data.len() {
+                for i in 0..VELOCITY_OFFSET {
+                    let pos = wrapping_add(tile, i);
+                    let vel = wrapping_add(pos, VELOCITY_OFFSET);
+                    let p = tiles.data.try_get(pos).unwrap_or(0.0);
+                    let v = tiles.data.try_get(vel).unwrap_or(0.0);
+                    tiles.data.try_set(pos, p + v * dt);
+                }
+                tile = wrapping_add(tile, TILE_FLOATS);
+            }
+        }
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+test {
+    // @case motion_tail()
+    fn motion_tail() -> bool {
+        let mut batch = motion_tiles();
+        for i in 0..17 {
+            append_motion(
+                inout batch,
+                Motion { x: 0.0, y: 1.0, z: 2.0, vx: 2.0, vy: 4.0, vz: 6.0 }
+            );
+        }
+        if !integrate_kinematics(inout batch, 0.5) {
+            return false;
+        }
+        for i in 0..17 {
+            let Option::Some((x, y, z)) = motion_position(in batch, i) else {
+                return false;
+            };
+            if x != 1.0 || y != 3.0 || z != 5.0 {
+                return false;
+            }
+        }
+        motion_position(in batch, 17) == Option::None
+    }
+}

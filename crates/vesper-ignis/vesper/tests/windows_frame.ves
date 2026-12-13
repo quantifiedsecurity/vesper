@@ -1,0 +1,356 @@
+//! Preview integration fixture joined with shader-acceptance/src/lib.ves.
+//! Pass a new absolute fixture path, the shader store and the DXC component.
+//! Stage mesh preview 715 beside the executable and retail 620 in retail/.
+//! The joined package also needs @vesper/pulse and Ffi[IgnisDxgi].
+use @vesper/ignis-windows::{
+    StorageTextureMip, TextureSubresource, compress_storage_gdeflate, StorageTextureLoadOutcome,
+    StorageGDeflatePolicy, enable_graph_storage, begin_session_storage_texture_load, stream_texture,
+    NativeWorkGraph, discard_storage_texture_load, StorageTextureEvictionOutcome,
+    evict_resident_storage_texture, quarantine_storage_file_texture
+};
+use @vesper/ignis-windows::frame::frame_pixel;
+use @vesper/ignis-windows::stream_graph_background;
+use @vesper/pulse::{iocp_new_checked, iocp_close, iocp_dispatcher_new, scheduler_new};
+use @vesper-std/fs::{create_new};
+const FRAME_TEST_WIDTH: u32 = 33;
+const FRAME_TEST_HEIGHT: u32 = 16;
+const FRAME_PREVIEW_VERSION: u32 = 715;
+const FRAME_RETAIL_PATH: Str = "./retail/";
+// The hit value is 27 plus the row-major index of (16, 8).
+const FRAME_CENTER_RGBA: u32 = 0xff000133;
+const FRAME_LIBRARY_ERROR: i32 = 71;
+const FRAME_MESH_ERROR: i32 = 72;
+const FRAME_PIXEL_ERROR: i32 = 73;
+const FRAME_ROOT_ERROR: i32 = 74;
+const FRAME_GRAPH_ERROR: i32 = 75;
+const FRAME_RAY_PIPELINE_ERROR: i32 = 76;
+const FRAME_CHAIN_ERROR: i32 = 77;
+const FRAME_GEOMETRY_ERROR: i32 = 78;
+const FRAME_SCENE_ERROR: i32 = 79;
+const FRAME_VISIBILITY_ERROR: i32 = 80;
+const FRAME_LIGHTING_ERROR: i32 = 81;
+const FRAME_PRESENT_ERROR: i32 = 82;
+const FRAME_EXTENT_ERROR: i32 = 83;
+const FRAME_DRAIN_ERROR: i32 = 84;
+const FRAME_CLOSE_ERROR: i32 = 85;
+const FRAME_STORAGE_ERROR: i32 = 93;
+const FRAME_COLOR_ERROR: i32 = 94;
+const BACKGROUND: u32 = 0xff884400;
+const LOAD_TIMEOUT_MS: u32 = 10000;
+
+fn load_background(
+    inout graph: NativeWorkGraph,
+    in path: Str
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs]] {
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 0, slice: 0 },
+        width: 2,
+        height: 2,
+        read_x: 1,
+        read_y: 1
+    };
+    let mut footprint = ChunkSeq::new[u8]();
+    footprint.resize(272, 0);
+    footprint.try_write_u64_le(264, widen_u64(BACKGROUND));
+    let compressed = match compress_storage_gdeflate(in footprint.as_slice()) {
+        Result::Ok(data) => data,
+        Result::Err(_) => return false,
+    };
+    let written = handle Fail[IoError] in {
+        create_new(in path, in compressed.as_slice());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if !written {
+        return false;
+    }
+    let port = match iocp_new_checked() {
+        Result::Ok(port) => port,
+        Result::Err(_) => return false,
+    };
+    if enable_graph_storage(inout graph, StorageGDeflatePolicy::RequireGpu) != Result::Ok(()) {
+        iocp_close(in port);
+        return false;
+    }
+    let mut dispatcher = iocp_dispatcher_new(port, 1);
+    let mut scheduler = scheduler_new();
+    let empty = ChunkSeq::new[u8]();
+    let pending = match begin_session_storage_texture_load(
+        inout graph.storage,
+        inout dispatcher,
+        inout scheduler,
+        1,
+        1,
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        in empty.as_slice(),
+        in empty.as_slice()
+    ) {
+        Result::Ok(load) => load,
+        Result::Err(_) => {
+            iocp_close(in port);
+            return false;
+        },
+    };
+    let loaded = match stream_texture(
+        sink pending,
+        inout dispatcher,
+        inout scheduler,
+        LOAD_TIMEOUT_MS
+    ) {
+        StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => {
+            match stream_graph_background(inout graph, sink texture) {
+                Result::Ok(resident) => match evict_resident_storage_texture(sink resident) {
+                    StorageTextureEvictionOutcome::StorageTextureEvicted(Result::Ok(_)) => true,
+                    StorageTextureEvictionOutcome::StorageTextureEvicted(Result::Err(_)) => false,
+                    StorageTextureEvictionOutcome::StorageTextureEvictionDeferred(_, retained) => {
+                        quarantine_storage_file_texture(sink retained);
+                        false
+                    },
+                },
+                Result::Err(_) => false,
+            }
+        },
+        StorageTextureLoadOutcome::StorageTextureLoadPending(waiting) => {
+            let _ = discard_storage_texture_load(sink waiting, inout dispatcher, inout scheduler);
+            false
+        },
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(_) => false,
+    };
+    iocp_close(in port);
+    loaded
+}
+use @vesper/ignis-windows::{
+    open_graph_swap_chain, DxcStage, compile_native_dxc, open_native_mesh_work_graph_with_limit,
+    close_native_work_graph, close_composition_swap_chain, CompositionSwapChainClose,
+    quarantine_composition_swap_chain, drain_composition_frames
+};
+use @vesper/ignis-windows::meshlets::{
+    gpu_meshlet_graph, MESHLET_DEPTH_ROOT, valid_gpu_offsets, MESHLET_RECORD_BYTES
+};
+use @vesper/ignis-windows::{
+    configure_gpu_frames, finish_gpu_capture, frame_resource_epoch, gpu_frame_enhanced_barriers
+};
+const FRAME_BARRIER_ERROR: i32 = 99;
+const FRAME_OFFSET_ERROR: i32 = 100;
+const FRAME_REUSE_ERROR: i32 = 98;
+use @vesper/ignis-windows::frame::{FRAME_COMPOSITE, verify_frame_depth};
+const FRAME_DEPTH_ERROR: i32 = 97;
+const FRAME_VALIDATION_COUNT: u64 = 12;
+const FRAME_NO_CAPTURE_COUNT: u64 = 12;
+const FRAME_COMPOSITE_ERROR: i32 = 95;
+const FRAME_SHARED_ERROR: i32 = 96;
+use @vesper/ignis-windows::frame::{
+    new_frame_scene, append_instance, step_and_render_frame, FrameError
+};
+use @vesper/ignis-windows::motion::Motion;
+
+fn verify_combined_frame(
+    in path: Str,
+    in store: ShaderStore,
+    in component: Slice[u8]
+) -> i32 eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32],
+    Ffi[IgnisWin32],
+    Ffi[IgnisDxgi],
+    Ffi[PulseSys]
+] {
+    let declaration = shader_declaration(in RAYTRACING_ANNOTATION, in RAYTRACING_SHADER);
+    let vectors = ChunkSeq::new[u64]();
+    let shader = match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        FUEL_PER_COMPILE
+    ) {
+        Result::Ok(CachedShader::CacheHit(shader)) => shader,
+        Result::Ok(CachedShader::Compiled(result)) => result.shader,
+        Result::Err(_) => return FRAME_LIBRARY_ERROR,
+    };
+    let mut malformed = ChunkSeq::new[u8]();
+    malformed.resize(MESHLET_RECORD_BYTES, 0);
+    if !valid_gpu_offsets(in malformed, 1, 512, 1024) {
+        return FRAME_OFFSET_ERROR;
+    }
+    malformed.try_write_u32_le(64, 1024);
+    if valid_gpu_offsets(in malformed, 1, 512, 1024) {
+        return FRAME_OFFSET_ERROR;
+    }
+    malformed.try_write_u32_le(64, 512);
+    if valid_gpu_offsets(in malformed, 1, 512, 1024) {
+        return FRAME_OFFSET_ERROR;
+    }
+    let source = gpu_meshlet_graph();
+    let composite = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in FRAME_COMPOSITE,
+        in "Composite"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return FRAME_COMPOSITE_ERROR,
+    };
+    let mesh = match compile_native_dxc(DxcStage::DxcLibrary, in source.as_str(), in "") {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return FRAME_MESH_ERROR,
+    };
+    let pixel = match compile_native_dxc(DxcStage::DxcPixel, in source.as_str(), in "Pixel") {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return FRAME_PIXEL_ERROR,
+    };
+    let root = match compile_native_dxc(DxcStage::DxcPixel, in MESHLET_DEPTH_ROOT, in "Pixel") {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return FRAME_ROOT_ERROR,
+    };
+    let mut graph = match open_native_mesh_work_graph_with_limit(
+        FRAME_PREVIEW_VERSION,
+        in "./",
+        true,
+        in mesh.dxil.as_slice(),
+        in pixel.dxil.as_slice(),
+        in root.dxil.as_slice(),
+        in "Mesh",
+        in "Pixel",
+        in "MeshGraph",
+        2
+    ) {
+        Result::Ok(g) => g,
+        Result::Err(_) => return FRAME_GRAPH_ERROR,
+    };
+    let mut pipeline = match open_verified_raytracing_pipeline_with_tables(
+        AGILITY_VERSION,
+        in FRAME_RETAIL_PATH,
+        sink shader,
+        in RAYGEN_EXPORT,
+        in MISS_EXPORT,
+        in HIT_GROUP_EXPORT,
+        in CLOSEST_HIT_EXPORT
+    ) {
+        Result::Ok(p) => p,
+        Result::Err(_) => {
+            let _ = close_native_work_graph(sink graph);
+            return FRAME_RAY_PIPELINE_ERROR;
+        },
+    };
+    let mut chain = match open_graph_swap_chain(in graph, FRAME_TEST_WIDTH, FRAME_TEST_HEIGHT) {
+        Result::Ok(c) => c,
+        Result::Err(_) => {
+            let _ = close_native_work_graph(sink graph);
+            let _ = close_native_raytracing_pipeline(sink pipeline);
+            return FRAME_CHAIN_ERROR;
+        },
+    };
+    let vertices = raygen_triangle();
+    let mut result = 0;
+    if configure_gpu_frames(inout graph, in pipeline, in chain, in composite.dxil.as_slice(), true)
+        != Result::Ok(())
+    {
+        result = FRAME_SHARED_ERROR;
+    } else if !gpu_frame_enhanced_barriers(in graph) {
+        result = FRAME_BARRIER_ERROR;
+    }
+    if build_native_raytracing_scene(inout pipeline, in vertices.as_slice()) != Result::Ok(()) {
+        result = FRAME_GEOMETRY_ERROR;
+    }
+    let mut values = ChunkSeq::new[u32]();
+    values.push(2);
+    values.push(3);
+    values.push(4);
+    values.push(2);
+    if let Option::Some(scene) = new_frame_scene(FRAME_TEST_WIDTH, FRAME_TEST_HEIGHT, 0) {
+        let mut scene = scene;
+        if !load_background(inout graph, in path) {
+            result = FRAME_STORAGE_ERROR;
+        }
+        let added = append_instance(
+            inout scene,
+            Motion { x: 0.0, y: 0.0, z: 0.5, vx: 0.01, vy: 0.0, vz: 0.0 },
+            0.5
+        );
+        let behind = append_instance(
+            inout scene,
+            Motion { x: 0.0, y: 0.0, z: 0.75, vx: 0.01, vy: 0.0, vz: 0.0 },
+            0.0625
+        );
+        if !added || !behind {
+            result = FRAME_SCENE_ERROR;
+        }
+        let frame_count = wrapping_add(FRAME_VALIDATION_COUNT, FRAME_NO_CAPTURE_COUNT);
+        let mut steady_epoch: u64 = 0;
+        for frame in 0..frame_count {
+            if result == 0 {
+                if frame == FRAME_VALIDATION_COUNT && !finish_gpu_capture(inout graph) {
+                    result = FRAME_DEPTH_ERROR;
+                    break;
+                }
+                if frame == FRAME_VALIDATION_COUNT {
+                    steady_epoch = frame_resource_epoch(in graph, in pipeline);
+                }
+                // Alternate invalidation on motion with reuse of the previous depth pyramid.
+                let dt: f32 = if (frame & 1) == 0 { 1.0 } else { 0.0 };
+                result = match step_and_render_frame(
+                    inout scene,
+                    inout graph,
+                    inout pipeline,
+                    inout chain,
+                    in values.as_slice(),
+                    dt,
+                    0
+                ) {
+                    Result::Ok(_) => 0,
+                    Result::Err(FrameError::InvalidScene) => FRAME_SCENE_ERROR,
+                    Result::Err(FrameError::VisibilityFailed(_)) => FRAME_VISIBILITY_ERROR,
+                    Result::Err(FrameError::LightingFailed(_)) => FRAME_LIGHTING_ERROR,
+                    Result::Err(FrameError::PresentFailed(_)) => FRAME_PRESENT_ERROR,
+                };
+                if result == 0
+                    && frame < FRAME_VALIDATION_COUNT
+                    && (frame_pixel(in scene, 0, 0) != Option::Some(BACKGROUND)
+                        || frame_pixel(in scene, 16, 8) != Option::Some(FRAME_CENTER_RGBA))
+                {
+                    result = FRAME_COLOR_ERROR;
+                }
+                if result == 0 && frame < FRAME_VALIDATION_COUNT && !verify_frame_depth(in scene) {
+                    result = FRAME_DEPTH_ERROR;
+                }
+                if result == 0 && frame >= FRAME_VALIDATION_COUNT {
+                    if steady_epoch == 0
+                        || frame_resource_epoch(in graph, in pipeline) != steady_epoch
+                    {
+                        result = FRAME_REUSE_ERROR;
+                    }
+                    if let Option::Some(_) = frame_pixel(in scene, 0, 0) {
+                        result = FRAME_COLOR_ERROR;
+                    }
+                }
+            }
+        }
+    } else {
+        result = FRAME_EXTENT_ERROR;
+    }
+    if drain_composition_frames(in chain) != Result::Ok(()) {
+        result = FRAME_DRAIN_ERROR;
+    }
+    let closed = match close_composition_swap_chain(sink chain) {
+        CompositionSwapChainClose::CompositionClosed(status) => status == Result::Ok(()),
+        CompositionSwapChainClose::CompositionCloseDeferred(_, c) => {
+            quarantine_composition_swap_chain(sink c);
+            false
+        },
+    };
+    let a = close_native_work_graph(sink graph);
+    let b = close_native_raytracing_pipeline(sink pipeline);
+    if !closed || a != Result::Ok(()) || b != Result::Ok(()) {
+        return FRAME_CLOSE_ERROR;
+    }
+    result
+}

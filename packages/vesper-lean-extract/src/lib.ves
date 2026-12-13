@@ -36,11 +36,11 @@ use @vesper/check-data::{pack_text};
 use @vesper/lean-syntax::{LeanError, render_module};
 use @vesper/check-data::names::{names_new};
 use self::build::{B, D_NAMESPACE, D_OPTION, K_DEF, K_PARTIAL, builder};
-use self::head::{adt_groups, effect_classes, effect_lifts, has_fail_model};
+use self::head::{adt_groups, effect_classes, effect_lifts, has_fail_model, instance_needs};
 use self::input::{effects_from_lowering, read_effects};
 use self::fn_input::{Fns, fns_from_lowering, format_fns_summary, read_calls, read_fns};
 use self::closure_lift::{format_lifted_closures, lift_closures};
-use self::emit::{X, extract};
+use self::emit::{X, extract, LOOP_REFUSAL};
 use self::head::{recursive_structs};
 use @vesper/place-ir::{Program, read_program};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast as read_lower_ast};
@@ -91,7 +91,8 @@ fn head(in input: Str) -> B {
     lean_builder.w(D_NAMESPACE);
     lean_builder.name_fixed(in "Vesper");
     let count_at = lean_builder.hole();
-    let decl_count = head_decls(inout lean_builder, in types, in world, in effects);
+    let needs = ChunkSeq::new[u32]();
+    let decl_count = head_decls(inout lean_builder, in types, in world, in effects, in needs);
     lean_builder.fill(count_at, decl_count);
     lean_builder
 }
@@ -113,7 +114,13 @@ fn module_header(inout lean_builder: B) -> u64 {
 }
 
 // The head's declarations into `lean_builder.words`; returns their number.
-fn head_decls(inout lean_builder: B, in types: Types, in world: World, in effects: Effects) -> u64 {
+fn head_decls(
+    inout lean_builder: B,
+    in types: Types,
+    in world: World,
+    in effects: Effects,
+    in needs: ChunkSeq[u32]
+) -> u64 {
     handler_cps(inout lean_builder);
     cps_monad(inout lean_builder);
     lift_action(inout lean_builder);
@@ -122,7 +129,10 @@ fn head_decls(inout lean_builder: B, in types: Types, in world: World, in effect
     in_i64(inout lean_builder);
     divergence(inout lean_builder);
     let mut decl_count = PRELUDE_DECLARATIONS;
-    decl_count = wrapping_add(decl_count, adt_groups(inout lean_builder, in types, in world));
+    decl_count = wrapping_add(
+        decl_count,
+        adt_groups(inout lean_builder, in types, in world, in needs)
+    );
     decl_count = wrapping_add(
         decl_count,
         effect_classes(inout lean_builder, in types, in world, in effects)
@@ -242,7 +252,8 @@ pub fn extract_cfg_functions(in input: Str) -> ChunkSeq[u64] {
         fns: fns,
         fip: fip,
         recursive_structs: rec,
-        fn_by_name: by_name
+        fn_by_name: by_name,
+        fuel_family: ChunkSeq::new[u32]()
     };
     // per function: name, status, words[wa..wz] or errs[wa..wz]
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -350,7 +361,8 @@ pub fn extract_structured_functions(in input: Str) -> ChunkSeq[u64] {
         fns: fns,
         fip: fip,
         recursive_structs: rec,
-        fn_by_name: by_name
+        fn_by_name: by_name,
+        fuel_family: ChunkSeq::new[u32]()
     };
     let fip_ast = ast.fip;
     let ctx = Y { env: env, ast: ast, fip: fip_ast, infer: infer };
@@ -636,7 +648,8 @@ fn module_bytes_core(
     let world = input_ctx.world;
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // the head
-    let head_count = head_decls(inout lean_builder, in types, in world, in effects);
+    let needs = instance_needs(in lean_builder, in types, in world, in program, in fns);
+    let head_count = head_decls(inout lean_builder, in types, in world, in effects, in needs);
     if lean_builder.failed {
         put_error(inout r#out, in lean_builder.err.as_slice());
         return r#out;
@@ -658,10 +671,11 @@ fn module_bytes_core(
         fns: fns,
         fip: fip,
         recursive_structs: rec,
-        fn_by_name: by_name
+        fn_by_name: by_name,
+        fuel_family: ChunkSeq::new[u32]()
     };
     let fip_ast = ast.fip;
-    let ctx = Y { env: env, ast: ast, fip: fip_ast, infer: infer };
+    let mut ctx = Y { env: env, ast: ast, fip: fip_ast, infer: infer };
     let mut gen = gen_new();
     let mut defs = defs_new();
     let fn_count = ctx.ast.fns.len();
@@ -742,6 +756,7 @@ fn module_bytes_core(
     for i in 0..fn_count {
         if u32_at(in family, i) != 0 {
             set_by_symbol(inout gen.family, ctx.ast.function(i).name, 1);
+            set_by_symbol(inout ctx.env.fuel_family, ctx.ast.function(i).name, 1);
         }
     }
     let mut status: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -764,6 +779,42 @@ fn module_bytes_core(
             lean_builder.quiet = 0;
             gen.reset();
             let def_term = function(inout lean_builder, inout types, in ctx, inout gen, i);
+            // The structured translator cannot reconstruct a loop. Use the
+            // same checked CFG as the executable, binding fuel at every
+            // block and using total companions throughout the family.
+            if lean_builder.failed && lean_builder.err.as_slice().eq(in LOOP_REFUSAL.as_bytes()) {
+                let entry = u32_at(in ctx.env.fn_by_name, widen_u64(ctx.ast.function(i).name));
+                if entry != 0 {
+                    lean_builder.words.clear();
+                    lean_builder.failed = false;
+                    lean_builder.err.clear();
+                    lean_builder.quiet = 0;
+                    lean_builder.w(0);
+                    let count_at = lean_builder.hole();
+                    let mut count: u64 = 0;
+                    let taken = extract(
+                        inout lean_builder,
+                        inout types,
+                        in ctx.env,
+                        wrapping_sub(widen_u64(entry), 1),
+                        inout count
+                    );
+                    if taken && !lean_builder.failed {
+                        lean_builder.fill(count_at, count);
+                        let start = companion_defs.defs.len();
+                        if !take_module(inout lean_builder, inout companion_defs, i) {
+                            put(inout r#out, in "error: invalid CFG fuel module\n");
+                            return r#out;
+                        }
+                        let ok = companion.try_set(i, start);
+                        status.push(FUEL);
+                        continue;
+                    }
+                    if !lean_builder.failed {
+                        lean_builder.fail(in LOOP_REFUSAL);
+                    }
+                }
+            }
             if lean_builder.failed {
                 status.push(PARTIAL);
                 let ok1 = reason_starts.try_set(i, reasons.len());
@@ -795,13 +846,13 @@ fn module_bytes_core(
         let mut found = false;
         let mut owner: u64 = 0;
         let mut callee: u64 = 0;
-        for i in 0..fn_count {
-            let companion_index = u64_at(in companion, i);
-            if companion_index != NONE && !found {
-                let companion_def = match companion_defs.defs.try_get(companion_index) {
-                    Option::Some(def) => def,
-                    Option::None => break,
-                };
+        for k in 0..companion_defs.defs.len() {
+            let companion_def = match companion_defs.defs.try_get(k) {
+                Option::Some(def) => def,
+                Option::None => break,
+            };
+            let i = companion_def.owner;
+            if u64_at(in companion, i) != NONE && !found {
                 for j in 0..fn_count {
                     if !found
                         && u32_at(in family, j) != 0
@@ -836,12 +887,10 @@ fn module_bytes_core(
     for k in 0..companion_defs.words.len() {
         kept.words.push(u64_at(in companion_defs.words, k));
     }
-    for i in 0..fn_count {
-        let companion_index = u64_at(in companion, i);
-        if companion_index != NONE {
-            match companion_defs.defs.try_get(companion_index) {
-                Option::Some(def) => kept.defs.push(def),
-                Option::None => {},
+    for k in 0..companion_defs.defs.len() {
+        if let Option::Some(def) = companion_defs.defs.try_get(k) {
+            if u64_at(in companion, def.owner) != NONE {
+                kept.defs.push(def);
             }
         }
     }

@@ -18,7 +18,7 @@ fn state_recs(in pl: Planner, st: SubState) -> ChunkSeq[Rec] {
         }
         match pl.reads.try_get(widen_u64(at)) {
             Option::Some(n) => {
-                r#out.push(n.rec);
+                r#out.push(n.access_rec);
                 at = n.next;
             },
             Option::None => {
@@ -37,7 +37,7 @@ fn reads_of(in pl: Planner, st: SubState) -> ChunkSeq[Rec] {
 
 fn push_read(inout pl: Planner, st: SubState, r: Rec) -> SubState {
     let at = wrapping_u32(pl.reads.len());
-    pl.reads.push(RecNode { rec: r, next: none32() });
+    pl.reads.push(RecNode { access_rec: r, next: none32() });
     let mut r#out = st;
     if st.reads_tail == none32() {
         r#out.reads_head = at;
@@ -252,6 +252,164 @@ fn push_pending(
     });
 }
 
+// The graph compiler's finite control. The resource walks supply facts
+// about one subresource, segment or queue at a time. In particular, the
+// coverage bit must come from the consumer queue, never from its producer.
+// Every decision below has a closed, finite Lean extraction contract.
+const ROUTE_CONSUMER: u32 = 0;
+const ROUTE_PRODUCER: u32 = 1;
+const ROUTE_COMMON: u32 = 2;
+const ROUTE_UNREACHABLE: u32 = 3;
+
+fn layout_route(consumer: bool, producer: bool, release: bool, acquire: bool) -> u32 {
+    if consumer {
+        ROUTE_CONSUMER
+    } else if producer {
+        ROUTE_PRODUCER
+    } else if release && acquire {
+        ROUTE_COMMON
+    } else {
+        ROUTE_UNREACHABLE
+    }
+}
+
+fn ensures_layout_route(
+    consumer: bool,
+    producer: bool,
+    release: bool,
+    acquire: bool,
+    result: u32
+) -> bool {
+    (result == ROUTE_UNREACHABLE) == !(consumer || producer || (release && acquire))
+        && (result == ROUTE_CONSUMER) == consumer
+        && (result == ROUTE_PRODUCER) == (!consumer && producer)
+        && (result == ROUTE_COMMON) == (!consumer && !producer && release && acquire)
+}
+
+// Layout changes invalidate readers even when the new use only reads.
+fn exclusive_use(write: bool, texture: bool, different: bool) -> bool {
+    write || (texture && different)
+}
+
+fn ensures_exclusive_use(write: bool, texture: bool, different: bool, result: bool) -> bool {
+    if !result {
+        !write && (!texture || !different)
+    } else {
+        write || (different && texture)
+    }
+}
+
+// A covered read can reuse a prior dependency. Full coverage is the
+// only coverage that also orders a different queue's previous writer.
+fn order_writer(exclusive: bool, same_queue: bool, full: bool, scoped: bool) -> bool {
+    exclusive || !(full || (same_queue && scoped))
+}
+
+fn ensures_order_writer(
+    exclusive: bool,
+    same_queue: bool,
+    full: bool,
+    scoped: bool,
+    result: bool
+) -> bool {
+    if result {
+        exclusive || (!full && (!same_queue || !scoped))
+    } else {
+        !exclusive && (full || (scoped && same_queue))
+    }
+}
+
+const BARRIER_NONE: u32 = 0;
+const BARRIER_FULL: u32 = 1;
+const BARRIER_SPLIT: u32 = 2;
+
+// A queue wait can order a cross-queue write but cannot change layout.
+// Multiple incoming queues require an unsplit barrier after their waits.
+fn compile_barrier(local: bool, remote: bool, transition: bool, split: bool, gap: bool) -> u32 {
+    if !local && !transition {
+        BARRIER_NONE
+    } else if local && !remote && split && gap {
+        BARRIER_SPLIT
+    } else {
+        BARRIER_FULL
+    }
+}
+
+fn ensures_compile_barrier(
+    local: bool,
+    remote: bool,
+    transition: bool,
+    split: bool,
+    gap: bool,
+    result: u32
+) -> bool {
+    let required = local || transition;
+    let can_overlap = local && gap && split && !remote;
+    (result == BARRIER_NONE) == !required
+        && (result == BARRIER_SPLIT) == can_overlap
+        && (result == BARRIER_FULL) == (required && !can_overlap)
+}
+
+// Wait elision requires a local clock or another candidate's clock to cover the producer.
+fn wait_required(prior: bool, known: bool, implied: bool) -> bool {
+    prior && !known && !implied
+}
+
+fn ensures_wait_required(prior: bool, known: bool, implied: bool, result: bool) -> bool {
+    (!result) == (!prior || known || implied)
+}
+
+const ORDER_REUSED: u32 = 0;
+const ORDER_BARRIER: u32 = 1;
+const ORDER_FENCE: u32 = 2;
+
+// Compile a predecessor into the bucket consumed by placement or by
+// vector-clock reduction. A reader participates only on an exclusive use.
+fn compile_predecessor(
+    prior_write: bool,
+    write: bool,
+    transition: bool,
+    local: bool,
+    full: bool,
+    scoped: bool
+) -> u32 {
+    let exclusive = exclusive_use(write, true, transition);
+    let required = if prior_write {
+        order_writer(exclusive, local, full, scoped)
+    } else {
+        exclusive
+    };
+    if !required {
+        ORDER_REUSED
+    } else if local {
+        ORDER_BARRIER
+    } else {
+        ORDER_FENCE
+    }
+}
+
+// Check the guard selected for every predecessor against its original
+// access and layout, independently of how it was classified above.
+fn ensures_compile_predecessor(
+    prior_write: bool,
+    write: bool,
+    transition: bool,
+    local: bool,
+    full: bool,
+    scoped: bool,
+    result: u32
+) -> bool {
+    let reuse = !write && !transition && (!prior_write || full || (local && scoped));
+    let barrier = result == ORDER_BARRIER;
+    let fence = result == ORDER_FENCE;
+    let action = compile_barrier(barrier, fence, transition, false, false);
+    let needs_wait = wait_required(fence, false, false);
+    (result == ORDER_REUSED) == reuse
+        && barrier == (local && !reuse)
+        && needs_wait == (!local && !reuse)
+        && (action != BARRIER_NONE) == (transition || (local && !reuse))
+}
+
 // Split or single placement for a barrier ordering earlier work on the same
 // queue before pass `p`.
 fn placement(
@@ -259,24 +417,33 @@ fn placement(
     p: u32,
     queue: u32,
     resource: u32,
-    has_same_queue_prior: bool
-) -> Placement {
-    if pl.split && has_same_queue_prior {
-        let t = touch_at(in pl, resource, queue);
+    local: bool,
+    remote: bool,
+    transition: bool
+) -> Option[Placement] {
+    let mut t = none32();
+    let mut gap = false;
+    if pl.split && local && !remote {
+        t = touch_at(in pl, resource, queue);
         if t != none32() && t != p {
             let pp = widen_u64(get32(in pl.qpos, widen_u64(p)));
             let tp = widen_u64(get32(in pl.qpos, widen_u64(t)));
-            if pp > wrapping_add(tp, 1) {
-                return Placement { pk0: 4, pk1: t, pk2: p };
-            }
+            gap = pp > wrapping_add(tp, 1);
         }
     }
-    single(0, p)
+    let action = compile_barrier(local, remote, transition, pl.split, gap);
+    if action == BARRIER_NONE {
+        Option::None
+    } else if action == BARRIER_SPLIT {
+        Option::Some(Placement { pk0: 4, pk1: t, pk2: p })
+    } else {
+        Option::Some(single(0, p))
+    }
 }
 
 copy enum StepOutcome {
     Done(SubState),
-    Failed(PlanFault)
+    PlanningFailed(PlanFault)
 }
 
 // The producer queue transitions a subresource first when the consumer
@@ -303,18 +470,18 @@ fn handoff(
     let first = match recs.try_get(0) {
         Option::Some(r) => r,
         Option::None => {
-            return StepOutcome::Failed(unsupported);
+            return StepOutcome::PlanningFailed(unsupported);
         },
     };
     let producer = first.queue;
     if producer == queue {
-        return StepOutcome::Failed(unsupported);
+        return StepOutcome::PlanningFailed(unsupported);
     }
     for i in 0..recs.len() {
         match recs.try_get(i) {
             Option::Some(r) => {
                 if r.queue != producer {
-                    return StepOutcome::Failed(unsupported);
+                    return StepOutcome::PlanningFailed(unsupported);
                 }
             },
             Option::None => (),
@@ -322,14 +489,18 @@ fn handoff(
     }
     let pkind = get_queue(in g, widen_u64(producer));
     let kind = get_queue(in g, widen_u64(queue));
-    let mid = if queue_can_transition(pkind, cur, target) {
+    let route = layout_route(
+        false,
+        queue_can_transition(pkind, cur, target),
+        queue_can_transition(pkind, cur, Layout::Common),
+        target == Layout::Common || queue_can_transition(kind, Layout::Common, target)
+    );
+    let mid = if route == ROUTE_PRODUCER {
         target
-    } else if queue_can_transition(pkind, cur, Layout::Common)
-        && (target == Layout::Common || queue_can_transition(kind, Layout::Common, target))
-    {
+    } else if route == ROUTE_COMMON {
         Layout::Common
     } else {
-        return StepOutcome::Failed(unsupported);
+        return StepOutcome::PlanningFailed(unsupported);
     };
     let t = touch_at(in pl, resource, producer);
     let sync_before = fold_sync(in recs);
@@ -403,7 +574,7 @@ fn process(
                 Option::Some(l) => l,
                 Option::None => {
                     let s = if has_sub { sub.flat } else { 0 };
-                    return StepOutcome::Failed(PlanFault::NoLayoutForAccess {
+                    return StepOutcome::PlanningFailed(PlanFault::NoLayoutForAccess {
                         pass: p,
                         resource: resource,
                         subresource: s,
@@ -412,14 +583,15 @@ fn process(
                 },
             }
         };
-        if cur != target && !queue_can_transition(kind, cur, target) {
+        let direct = cur == target || queue_can_transition(kind, cur, target);
+        if layout_route(direct, false, false, false) != ROUTE_CONSUMER {
             let s = if has_sub { sub } else { no_sub() };
             match handoff(inout pl, in g, p, queue, resource, s, st, cur, target) {
                 StepOutcome::Done(next) => {
                     st = next;
                 },
-                StepOutcome::Failed(f) => {
-                    return StepOutcome::Failed(f);
+                StepOutcome::PlanningFailed(f) => {
+                    return StepOutcome::PlanningFailed(f);
                 },
             }
         }
@@ -427,7 +599,7 @@ fn process(
     let before_layout = st.layout;
     let needs_transition = st.has_layout && st.layout != target;
     let req_write = access_is_write(req.access);
-    let is_write = req_write || needs_transition;
+    let is_write = exclusive_use(req_write, st.has_layout, st.layout != target);
     let mut same: ChunkSeq[Rec] = ChunkSeq::new[Rec]();
     let mut cross: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut has_chain = false;
@@ -436,36 +608,47 @@ fn process(
     let cov = covered_on(in pl, st, queue);
     if st.has_write {
         let w = st.write;
-        if w.queue == queue {
-            let covered = match cov {
-                CovLookup::Found(Covered::Full) => true,
-                CovLookup::Found(Covered::Scope(s, a)) =>
-                    sync_covers(s, req.sync) && access_contains(a, req.access),
-                CovLookup::Missing => false,
-            };
-            if is_write || !covered {
-                same.push(w);
-                match cov {
-                    CovLookup::Found(Covered::Scope(s, a)) => {
-                        has_chain = true;
-                        chain_sync = s;
-                        chain_access = a;
-                    },
-                    _ => (),
-                }
+        let full = match cov {
+            CovLookup::Found(Covered::Full) => true,
+            _ => false,
+        };
+        let scoped = match cov {
+            CovLookup::Found(Covered::Scope(s, a)) =>
+                w.queue == queue && sync_covers(s, req.sync) && access_contains(a, req.access),
+            _ => false,
+        };
+        let action = compile_predecessor(
+            true,
+            req_write,
+            needs_transition,
+            w.queue == queue,
+            full,
+            scoped
+        );
+        if action == ORDER_BARRIER {
+            same.push(w);
+            match cov {
+                CovLookup::Found(Covered::Scope(s, a)) => {
+                    has_chain = true;
+                    chain_sync = s;
+                    chain_access = a;
+                },
+                _ => (),
             }
-        } else {
-            let full = match cov {
-                CovLookup::Found(Covered::Full) => true,
-                _ => false,
-            };
-            if is_write || !full {
-                cross.push(w.pass);
-            }
+        } else if action == ORDER_FENCE {
+            cross.push(w.pass);
         }
     }
     if req.has_other {
-        if req.other.queue == queue {
+        let action = compile_predecessor(
+            true,
+            req_write,
+            needs_transition,
+            req.other.queue == queue,
+            false,
+            false
+        );
+        if action == ORDER_BARRIER {
             same.push(req.other);
         } else {
             cross.push(req.other.pass);
@@ -476,7 +659,15 @@ fn process(
         for i in 0..reads.len() {
             match reads.try_get(i) {
                 Option::Some(r) => {
-                    if r.queue == queue {
+                    let action = compile_predecessor(
+                        false,
+                        req_write,
+                        needs_transition,
+                        r.queue == queue,
+                        false,
+                        false
+                    );
+                    if action == ORDER_BARRIER {
                         same.push(r);
                     } else {
                         cross.push(r.pass);
@@ -486,15 +677,22 @@ fn process(
             }
         }
     }
-    let barrier = same.len() > 0 || needs_transition;
-    if barrier {
+    let slot = placement(
+        in pl,
+        p,
+        queue,
+        resource,
+        same.len() > 0,
+        cross.len() > 0,
+        needs_transition
+    );
+    if let Option::Some(at) = slot {
         let mut sync_before = fold_sync(in same);
         let mut access_before = fold_access(in same);
         if has_chain {
             sync_before = sync_union(sync_before, chain_sync);
             access_before = access_union(access_before, chain_access);
         }
-        let at = placement(in pl, p, queue, resource, same.len() > 0 && cross.len() == 0);
         push_pending(
             inout pl,
             resource,
@@ -529,7 +727,7 @@ fn process(
     } else {
         if cross.len() > 0 {
             st = set_covered(inout pl, st, queue, Covered::Full);
-        } else if barrier {
+        } else if let Option::Some(_) = slot {
             let merged = match covered_on(in pl, st, queue) {
                 CovLookup::Found(Covered::Scope(s, a)) =>
                     Covered::Scope(s | req.sync, a | req.access),

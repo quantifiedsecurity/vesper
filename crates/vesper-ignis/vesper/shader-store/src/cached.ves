@@ -1,0 +1,620 @@
+//! Cache lookup and publication for the Windows WASI compiler path.
+
+use @vesper/front::shader_source::{ShaderSourceError, ShaderSourceSpan, shader_source_spans};
+use @vesper/ignis-shader::cache::{
+    ShaderLayoutSelection, VerifiedShader, ShaderCacheKey, verified_shader_key,
+    verified_shader_bytes, copy_verified_shader, ShaderSyntax, shader_syntax
+};
+use @vesper/ignis-shader::annotation::{
+    ParsedShaderAnnotation, ShaderAnnotationKind, ShaderAnnotationParseError,
+    parse_shader_annotation, parse_shader_declaration
+};
+use @vesper/ignis-shader::metadata::WireField;
+use @vesper/ignis-shader::wire::{
+    ShaderWireError, ShaderWireLayout, read_shader_wire_layout_infer_vectors,
+    read_shader_wire_layout_with_vectors
+};
+use @vesper/ignis-shader-wasi::{
+    DxcProfile, DxcRequestError, ShaderCompileError, VerifiedCompilation, compile_verified_shader,
+    encode_dxc_request, shader_component_key, shader_component_identity, shader_request_key,
+    CompilerIdentity
+};
+use super::{ShaderStore, ShaderStoreError, lookup_shader, publish_shader};
+
+pub enum CachedShader {
+    CacheHit(VerifiedShader),
+    Compiled(VerifiedCompilation),
+}
+
+pub enum CachedShaderError {
+    CacheFailure(ShaderStoreError),
+    CompileFailure(ShaderCompileError),
+    RequestFailure(DxcRequestError),
+    AnnotationFailure(ShaderAnnotationError),
+    AnnotationParseFailure(ShaderAnnotationParseError),
+    WireFailure(ShaderWireError),
+}
+
+pub struct CompiledModuleShader {
+    pub name: String,
+    pub span: ShaderSourceSpan,
+    pub artifact: CachedShader,
+}
+
+pub enum ShaderModuleError {
+    ShaderDiscoveryFailed(ShaderSourceError),
+    ShaderExpansionFailed(ShaderSourceSpan, CachedShaderError),
+}
+
+/// Expands the top-level shader annotations in source order. Each guest
+/// invocation receives its own fuel allowance. Verified cache entries may
+/// be reused even if a later declaration in the module fails to expand.
+/// An empty vector field list infers vectors separately for each wire type.
+pub fn compile_shader_module(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in source: Str,
+    in wire_declarations: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel_per_shader: u64
+) -> Result[ChunkSeq[CompiledModuleShader], ShaderModuleError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let mut queries = shader_queries();
+    compile_shader_module_incremental(
+        inout queries,
+        in store,
+        in component,
+        in source,
+        in wire_declarations,
+        in vector_fields,
+        fuel_per_shader
+    )
+}
+
+/// Keep these queries for as long as a Forge session owns its store.
+/// A revision re-reads the projected wire fields, target and source of
+/// each annotation. Unrelated Vesper edits leave those inputs unchanged.
+pub fn compile_shader_module_incremental(
+    inout queries: ShaderQueries,
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in source: Str,
+    in wire_declarations: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel_per_shader: u64
+) -> Result[ChunkSeq[CompiledModuleShader], ShaderModuleError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let spans = match shader_source_spans(in source) {
+        Result::Ok(spans) => spans,
+        Result::Err(error) => return Result::Err(ShaderModuleError::ShaderDiscoveryFailed(error)),
+    };
+    queries.revision = wrapping_add(queries.revision, 1);
+    let mut identity: Option[CompilerIdentity] = Option::None;
+    let bytes = source.as_bytes();
+    let mut shaders = ChunkSeq::new[CompiledModuleShader]();
+    for i in 0..spans.len() {
+        let Option::Some(span) = spans.try_get(i) else {
+            break;
+        };
+        let declaration = match parse_shader_declaration(in bytes[span.start..span.end]) {
+            Result::Ok(declaration) => declaration,
+            Result::Err(error) =>
+                return Result::Err(ShaderModuleError::ShaderExpansionFailed(
+                    span,
+                    CachedShaderError::AnnotationParseFailure(error)
+                )),
+        };
+        let annotation = declaration.annotation;
+        let wire = if vector_fields.len() == 0 {
+            read_shader_wire_layout_infer_vectors(
+                in wire_declarations,
+                in annotation.wire_name.as_slice()
+            )
+        } else {
+            read_shader_wire_layout_with_vectors(
+                in wire_declarations,
+                in annotation.wire_name.as_slice(),
+                in vector_fields
+            )
+        };
+        let wire = match wire {
+            Result::Ok(wire) => wire,
+            Result::Err(error) =>
+                return Result::Err(ShaderModuleError::ShaderExpansionFailed(
+                    span,
+                    CachedShaderError::WireFailure(error)
+                )),
+        };
+        let selection = ShaderLayoutSelection {
+            root: annotation.root,
+            structure: annotation.structure,
+            size: wire.size,
+            alignment: wire.alignment
+        };
+        match compile_module_query(
+            inout queries,
+            inout identity,
+            in store,
+            in component,
+            annotation.profile,
+            selection,
+            in annotation.entry.as_str(),
+            in declaration.hlsl.as_str(),
+            in wire,
+            fuel_per_shader
+        ) {
+            Result::Ok(artifact) =>
+                shaders.push(CompiledModuleShader {
+                    name: declaration.name,
+                    span: span,
+                    artifact: artifact
+                }),
+            Result::Err(error) =>
+                return Result::Err(ShaderModuleError::ShaderExpansionFailed(span, error)),
+        }
+    }
+    Result::Ok(shaders)
+}
+
+// Retain at most one variant per query slot. Both the row count and
+// the DXIL plus diagnostic payload per row are bounded.
+const QUERY_SLOTS: u64 = 64;
+const QUERY_ROW_BYTES: u64 = 1048576;
+
+pub struct ShaderQueries {
+    syntax: ShaderSyntax,
+    revision: u64,
+    rows: ChunkSeq[VerifiedShader],
+    verified_at: ChunkSeq[u64],
+    hits: u64
+}
+
+pub fn shader_queries() -> ShaderQueries {
+    ShaderQueries {
+        syntax: shader_syntax(),
+        revision: 0,
+        rows: ChunkSeq::new[VerifiedShader](),
+        verified_at: ChunkSeq::new[u64](),
+        hits: 0
+    }
+}
+
+pub fn shader_query_hits(in queries: ShaderQueries) -> u64 {
+    queries.hits
+}
+
+fn probe_query(in queries: ShaderQueries, key: ShaderCacheKey) -> Option[(u64, VerifiedShader)] {
+    for i in 0..queries.rows.len() {
+        match queries.rows.try_get(i) {
+            Option::Some(row) => {
+                let stored = verified_shader_key(in row);
+                if stored == key {
+                    return Option::Some((i, copy_verified_shader(in row)));
+                }
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
+fn remember_shader(inout queries: ShaderQueries, in shader: VerifiedShader) {
+    if verified_shader_bytes(in shader) > QUERY_ROW_BYTES {
+        return;
+    }
+    if queries.rows.len() < QUERY_SLOTS {
+        queries.rows.push(copy_verified_shader(in shader));
+        queries.verified_at.push(queries.revision);
+        return;
+    }
+    let mut oldest: u64 = 0;
+    for i in 1..queries.verified_at.len() {
+        if queries.verified_at.try_get(i).unwrap_or(0)
+            < queries.verified_at.try_get(oldest).unwrap_or(0)
+        {
+            oldest = i;
+        }
+    }
+    let _updated = queries.rows.try_set(oldest, copy_verified_shader(in shader));
+    let _marked = queries.verified_at.try_set(oldest, queries.revision);
+}
+
+fn compile_module_query(
+    inout queries: ShaderQueries,
+    inout identity: Option[CompilerIdentity],
+    in store: ShaderStore,
+    in component: Slice[u8],
+    profile: DxcProfile,
+    layout: ShaderLayoutSelection,
+    in entry: Str,
+    in source: Str,
+    in wire: ShaderWireLayout,
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let request = match encode_dxc_request(profile, in entry, in source) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::RequestFailure(error)),
+    };
+    let compiler = match identity {
+        Option::Some(id) => id,
+        Option::None => match shader_component_identity(in component) {
+            Result::Ok(id) => {
+                identity = Option::Some(id);
+                id
+            },
+            Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
+        },
+    };
+    let key = match shader_request_key(
+        inout queries.syntax,
+        compiler,
+        request.text.as_str(),
+        request.shader_kind,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
+    };
+    if let Option::Some((index, shader)) = probe_query(in queries, key) {
+        let _marked = queries.verified_at.try_set(index, queries.revision);
+        queries.hits = wrapping_add(queries.hits, 1);
+        return Result::Ok(CachedShader::CacheHit(shader));
+    }
+    let artifact = resolve_shader(
+        in store,
+        in component,
+        request.text.as_str(),
+        fuel,
+        key,
+        request.shader_kind,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    )?;
+    match artifact {
+        CachedShader::CacheHit(shader) => {
+            remember_shader(inout queries, in shader);
+            Result::Ok(CachedShader::CacheHit(shader))
+        },
+        CachedShader::Compiled(output) => {
+            remember_shader(inout queries, in output.shader);
+            Result::Ok(CachedShader::Compiled(output))
+        },
+    }
+}
+
+pub copy enum ShaderAnnotationError {
+    UnknownShaderAnnotation,
+    WorkGraphRequiresLibrary,
+}
+
+pub copy struct ShaderAnnotation {
+    pub profile: DxcProfile,
+    pub root_annotation: u64,
+    pub structure_annotation: u64,
+}
+
+const HLSL_ANNOTATION: Str = "@hlsl_sm69";
+const WORK_GRAPH_ANNOTATION: Str = "@work_graph_pso";
+
+/// Resolves a source annotation header before cache lookup or guest execution.
+pub fn compile_shader_annotation_source(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in annotation_source: Slice[u8],
+    in source: Str,
+    in wire_declarations: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let parsed = match parse_shader_annotation(in annotation_source) {
+        Result::Ok(parsed) => parsed,
+        Result::Err(error) => return Result::Err(CachedShaderError::AnnotationParseFailure(error)),
+    };
+    compile_parsed_annotation(
+        in store,
+        in component,
+        in parsed,
+        in source,
+        in wire_declarations,
+        in vector_fields,
+        fuel
+    )
+}
+
+/// Parses and compiles a complete annotated shader declaration.
+pub fn compile_shader_declaration(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in declaration_source: Slice[u8],
+    in wire_declarations: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let declaration = match parse_shader_declaration(in declaration_source) {
+        Result::Ok(declaration) => declaration,
+        Result::Err(error) => return Result::Err(CachedShaderError::AnnotationParseFailure(error)),
+    };
+    compile_parsed_annotation(
+        in store,
+        in component,
+        in declaration.annotation,
+        in declaration.hlsl.as_str(),
+        in wire_declarations,
+        in vector_fields,
+        fuel
+    )
+}
+
+fn compile_parsed_annotation(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in parsed: ParsedShaderAnnotation,
+    in source: Str,
+    in wire_declarations: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let name = match parsed.kind {
+        ShaderAnnotationKind::HlslShader => HLSL_ANNOTATION,
+        ShaderAnnotationKind::WorkGraphPso => WORK_GRAPH_ANNOTATION,
+    };
+    let annotation = ShaderAnnotation {
+        profile: parsed.profile,
+        root_annotation: parsed.root,
+        structure_annotation: parsed.structure
+    };
+    compile_annotated_shader(
+        in store,
+        in component,
+        in name,
+        annotation,
+        in parsed.entry.as_str(),
+        in source,
+        in wire_declarations,
+        in parsed.wire_name.as_slice(),
+        in vector_fields,
+        fuel
+    )
+}
+
+fn same_annotation(in actual: Slice[u8], in expected: Slice[u8]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    for i in 0..actual.len() {
+        if actual.try_get(i) != expected.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lowers an Ignis shader annotation and its named wire declaration into a
+/// verified shader artifact. DXC receives only the request bytes and fuel.
+pub fn compile_annotated_shader(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in annotation_name: Str,
+    annotation: ShaderAnnotation,
+    in entry: Str,
+    in source: Str,
+    in wire_declarations: Slice[u8],
+    in wire_name: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    if same_annotation(in annotation_name.as_bytes(), in WORK_GRAPH_ANNOTATION.as_bytes()) {
+        if annotation.profile != DxcProfile::ProfileLibrary {
+            return Result::Err(CachedShaderError::AnnotationFailure(
+                ShaderAnnotationError::WorkGraphRequiresLibrary
+            ));
+        }
+    } else if !same_annotation(in annotation_name.as_bytes(), in HLSL_ANNOTATION.as_bytes()) {
+        return Result::Err(CachedShaderError::AnnotationFailure(
+            ShaderAnnotationError::UnknownShaderAnnotation
+        ));
+    }
+    let wire = match read_shader_wire_layout_with_vectors(
+        in wire_declarations,
+        in wire_name,
+        in vector_fields
+    ) {
+        Result::Ok(wire) => wire,
+        Result::Err(error) => return Result::Err(CachedShaderError::WireFailure(error)),
+    };
+    compile_with_wire(in store, in component, annotation, in entry, in source, in wire, fuel)
+}
+
+fn compile_with_wire(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    annotation: ShaderAnnotation,
+    in entry: Str,
+    in source: Str,
+    in wire: ShaderWireLayout,
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let layout = ShaderLayoutSelection {
+        root: annotation.root_annotation,
+        structure: annotation.structure_annotation,
+        size: wire.size,
+        alignment: wire.alignment
+    };
+    compile_hlsl_cached(
+        in store,
+        in component,
+        annotation.profile,
+        in entry,
+        in source,
+        fuel,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    )
+}
+
+/// Compiles HLSL for the selected SM 6.9 profile or returns its verified
+/// cache entry. The profile determines the expected DXIL shader kind.
+pub fn compile_hlsl_cached(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    profile: DxcProfile,
+    in entry: Str,
+    in source: Str,
+    fuel: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let request = match encode_dxc_request(profile, in entry, in source) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::RequestFailure(error)),
+    };
+    compile_shader_cached(
+        in store,
+        in component,
+        request.text.as_str(),
+        fuel,
+        request.shader_kind,
+        layout,
+        in names,
+        in fields
+    )
+}
+
+/// Reads the cache before starting Wasmtime. Fuel applies only to cache misses.
+/// Both cached and freshly compiled objects pass the same wire verification.
+pub fn compile_shader_cached(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    request: Str,
+    fuel: u64,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let key = match shader_component_key(
+        in component,
+        request,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
+    };
+    resolve_shader(
+        in store,
+        in component,
+        request,
+        fuel,
+        key,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    )
+}
+
+fn resolve_shader(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    request: Str,
+    fuel: u64,
+    key: ShaderCacheKey,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    match lookup_shader(in store, key, shader_kind, layout, in names, in fields) {
+        Result::Ok(Option::Some(shader)) => return Result::Ok(CachedShader::CacheHit(shader)),
+        Result::Ok(Option::None) => {},
+        Result::Err(error) => return Result::Err(CachedShaderError::CacheFailure(error)),
+    }
+    let output = match compile_verified_shader(
+        in component,
+        request,
+        fuel,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
+    };
+    match publish_shader(in store, in output.shader) {
+        Result::Ok(_) => Result::Ok(CachedShader::Compiled(output)),
+        Result::Err(error) => Result::Err(CachedShaderError::CacheFailure(error)),
+    }
+}

@@ -7,7 +7,11 @@
 
 use @vesper/check-data::types::{Types, TyKind, TyPass};
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, w};
-use @vesper/check-data::world::{Adt, World};
+use @vesper/check-data::world::{Adt, World, set_by_symbol};
+use @vesper/place-ir::{Program};
+use @vesper/place-ir::codes::{Op as IrOp};
+use self::cfg::{fun};
+use self::fn_input::{Fns};
 use self::build::{
     B, B_EXPLICIT, B_IMPLICIT, D_DEF, D_INSTANCE, D_MUTUAL_TYPES, D_TYPE, K_ABBREV, K_DEF, P_BIND,
     P_CTOR, P_WILD, S_BIND, TD_CLASS, TD_INDUCTIVE, TD_STRUCTURE, T_ARROW, T_DO, T_MATCH, T_PRODUCT,
@@ -324,16 +328,107 @@ fn check_adt(inout builder: B, in types: Types, in world: World, adt: Adt, rec: 
     }
 }
 
-fn deriving(inout builder: B, adt: Adt) {
-    if adt.tile != 0 {
-        builder.w(1);
-        builder.name_fixed(in "Inhabited");
-    } else {
-        builder.w(0);
+// A recursive CFG block needs a nonempty result, including each updated
+// inout parameter. Structural comparison additionally needs BEq for the
+// compared type. Request these only for the concrete types used by the IR.
+const NEED_VALUE: u32 = 1;
+const NEED_EQUALITY: u32 = 2;
+
+fn need_instance(in types: Types, in world: World, inout needs: ChunkSeq[u32], ty: u32, flag: u32) {
+    let node = types.node(ty);
+    if node.kind == TyKind::Tuple
+        || (node.kind == TyKind::Named && node.n != 0 && flag == NEED_EQUALITY)
+    {
+        for i in 0..w(node.n) {
+            need_instance(in types, in world, inout needs, types.arg(ty, i), flag);
+        }
+        return;
+    }
+    if node.kind != TyKind::Named {
+        return;
+    }
+    let index = world.lookup(node.name);
+    if index == NONE32 || node.n != 0 {
+        return;
+    }
+    let old = u32_at(in needs, w(node.name));
+    if (old & flag) != 0 {
+        return;
+    }
+    set_by_symbol(inout needs, node.name, old | flag);
+    let adt = world.adt(index);
+    for i in 0..w(adt.vn) {
+        let variant = world.variant(add(w(adt.va), i));
+        for j in 0..w(variant.fc) {
+            let field = world.field(add(w(variant.fa), j));
+            need_instance(in types, in world, inout needs, field.ty, flag);
+        }
     }
 }
 
-fn type_declaration(inout builder: B, in types: Types, in world: World, adt: Adt, rec: bool) {
+pub fn instance_needs(
+    in builder: B,
+    in types: Types,
+    in world: World,
+    in program: Program,
+    in fns: Fns
+) -> ChunkSeq[u32] {
+    let mut needs = ChunkSeq::new[u32]();
+    for i in 0..program.fn_count() {
+        let func = fun(in program, in fns, i);
+        let mut sequence = false;
+        for b in 0..func.row.bc {
+            let block = func.block(in program, b);
+            for j in 0..block.ic {
+                let inst = program.inst(add(block.i0, j));
+                if inst.op == IrOp::Seq {
+                    sequence = true;
+                } else if inst.op == IrOp::Binary {
+                    let op = n32(program.op(inst.a));
+                    if spells(in builder, op, in "==") || spells(in builder, op, in "!=") {
+                        let operand = func.value_ty(program.op(add(inst.a, 1)));
+                        need_instance(in types, in world, inout needs, operand, NEED_EQUALITY);
+                    }
+                }
+            }
+        }
+        if sequence {
+            need_instance(in types, in world, inout needs, func.result, NEED_VALUE);
+            for p in 0..func.params.len() {
+                let param = func.param(p);
+                if param.pass == TyPass::Inout {
+                    need_instance(in types, in world, inout needs, param.ty, NEED_VALUE);
+                }
+            }
+        }
+    }
+    needs
+}
+
+fn deriving(inout builder: B, adt: Adt, flags: u32) {
+    let value = adt.tile != 0 || ((flags & NEED_VALUE) != 0 && adt.vn != 0);
+    let equality = (flags & NEED_EQUALITY) != 0;
+    let count = builder.hole();
+    let mut n: u64 = 0;
+    if value {
+        n = wrapping_add(n, 1);
+        builder.name_fixed(in "Inhabited");
+    }
+    if equality {
+        n = wrapping_add(n, 1);
+        builder.name_fixed(in "BEq");
+    }
+    builder.fill(count, n);
+}
+
+fn type_declaration(
+    inout builder: B,
+    in types: Types,
+    in world: World,
+    adt: Adt,
+    rec: bool,
+    flags: u32
+) {
     let params = generic_count(in world, adt);
     if adt.is_enum {
         builder.w(TD_INDUCTIVE);
@@ -348,7 +443,7 @@ fn type_declaration(inout builder: B, in types: Types, in world: World, adt: Adt
             field_binders(inout builder, in types, in world, variant.fa, variant.fc);
             builder.w(0);
         }
-        builder.w(0);
+        deriving(inout builder, adt, flags);
     } else if rec {
         let variant = world.variant(w(adt.va));
         builder.w(TD_INDUCTIVE);
@@ -360,7 +455,7 @@ fn type_declaration(inout builder: B, in types: Types, in world: World, adt: Adt
         builder.text(in "mk");
         field_binders(inout builder, in types, in world, variant.fa, variant.fc);
         builder.w(0);
-        deriving(inout builder, adt);
+        deriving(inout builder, adt, flags);
     } else {
         let variant = world.variant(w(adt.va));
         builder.w(TD_STRUCTURE);
@@ -374,7 +469,7 @@ fn type_declaration(inout builder: B, in types: Types, in world: World, adt: Adt
             emit_ty(inout builder, in types, field.ty, world.box_active);
             builder.w(0);
         }
-        deriving(inout builder, adt);
+        deriving(inout builder, adt, flags);
     }
 }
 
@@ -429,7 +524,12 @@ fn getters(inout builder: B, in types: Types, in world: World, adt: Adt) -> u64 
 }
 
 // The ADT groups and their getters; returns the number of declarations.
-pub fn adt_groups(inout builder: B, in types: Types, in world: World) -> u64 {
+pub fn adt_groups(
+    inout builder: B,
+    in types: Types,
+    in world: World,
+    in needs: ChunkSeq[u32]
+) -> u64 {
     let adt_graph = graph(in builder, in types, in world);
     let tarjan = scc(in adt_graph);
     let rec = recursive(in adt_graph, in tarjan, in world);
@@ -447,7 +547,14 @@ pub fn adt_groups(inout builder: B, in types: Types, in world: World) -> u64 {
         for k in comp_start..comp_end {
             let node = u32_at(in tarjan.r#out, k);
             let adt = world.adt(u32_at(in adt_graph.adts, w(node)));
-            type_declaration(inout builder, in types, in world, adt, is_rec(in rec, node));
+            type_declaration(
+                inout builder,
+                in types,
+                in world,
+                adt,
+                is_rec(in rec, node),
+                u32_at(in needs, w(adt.name))
+            );
         }
         count = wrapping_add(count, 1);
         for k in comp_start..comp_end {

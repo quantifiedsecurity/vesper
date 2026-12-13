@@ -1,0 +1,183 @@
+use @vesper/ignis-shader::cache::{ShaderCacheError, ShaderLayoutSelection};
+use @vesper/ignis-shader::metadata::WireField;
+use super::compile::{ShaderCompileError, compile_verified_shader};
+use super::runtime::{copy_runtime_bytes, run_shader_component, ShaderGuestError};
+const TEST_MAX_BYTES: u64 = 65536;
+const TEST_FUEL: u64 = 1000;
+// One page beyond the runtime's 512 MiB ceiling. Without the store limit
+// this module instantiates and the host subsequently reports no export.
+const OVERSIZED_MEMORY_COMPONENT: Str = "(component (core module $m (memory 8193)) (core instance (instantiate $m)))";
+const VESPER_ENTRY_COMPONENT: Str = "(component (core module $m (memory (export \"memory\") 1) (func (export \"realloc\") (param i32 i32 i32 i32) (result i32) i32.const 64) (func (export \"echo\") (param i32 i32) (result i32) i32.const 0 local.get 0 i32.store i32.const 4 local.get 1 i32.store i32.const 0)) (core instance $i (instantiate $m)) (func $entry (param \"request\" string) (result string) (canon lift (core func $i \"echo\") (memory (core memory $i \"memory\")) (realloc (core func $i \"realloc\")))) (instance $exports (export \"main\" (func $entry))) (export \"vesper:program/entry@0.1.0\" (instance $exports)))";
+const ECHO_COMPONENT: Str = "(component (core module $m (memory (export \"memory\") 1) (func (export \"realloc\") (param i32 i32 i32 i32) (result i32) i32.const 64) (func (export \"compile\") (param i32 i32) (result i32) local.get 1 i32.eqz if loop br 0 end end i32.const 0 local.get 0 i32.store i32.const 4 local.get 1 i32.store i32.const 0)) (core instance $i (instantiate $m)) (func (export \"compile\") (param \"request\" string) (result string) (canon lift (core func $i \"compile\") (memory (core memory $i \"memory\")) (realloc (core func $i \"realloc\")))))";
+
+fn equal_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        if a.try_get(index) != b.try_get(index) {
+            return false;
+        }
+        index = wrapping_add(index, 1);
+    }
+    true
+}
+
+fn contains_bytes(in bytes: Slice[u8], in expected: Slice[u8]) -> bool {
+    if expected.len() > bytes.len() {
+        return false;
+    }
+    let last = wrapping_sub(bytes.len(), expected.len());
+    let mut start = 0;
+    while start <= last {
+        let mut index = 0;
+        while index < expected.len()
+            && bytes.try_get(wrapping_add(start, index)) == expected.try_get(index)
+        {
+            index = wrapping_add(index, 1);
+        }
+        if index == expected.len() {
+            return true;
+        }
+        start = wrapping_add(start, 1);
+    }
+    false
+}
+
+fn component_from_text(
+    wat: Str
+) -> Option[ChunkSeq[u8]] eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let mut binary = ByteVector { size: 0, data: 0 };
+    let parse_error = IgnisWasmtime::wasmtime_wat2wasm(in wat.as_bytes(), inout binary);
+    if parse_error != 0 {
+        IgnisWasmtime::wasmtime_error_delete(parse_error);
+        return Option::None;
+    }
+    let bytes = copy_runtime_bytes(binary.data, binary.size, TEST_MAX_BYTES);
+    IgnisWasmtime::wasm_byte_vec_delete(inout binary);
+    bytes
+}
+
+@test
+fn test_shader_component_memory_ceiling() -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let component = match component_from_text(OVERSIZED_MEMORY_COMPONENT) {
+        Option::Some(bytes) => bytes,
+        Option::None => return false,
+    };
+    match run_shader_component(in component.as_slice(), "compile", TEST_FUEL) {
+        Result::Err(ShaderGuestError::RuntimeDiagnostic(message)) =>
+            contains_bytes(in message.as_slice(), in "memory".as_bytes())
+                && contains_bytes(in message.as_slice(), in "limit".as_bytes()),
+        _ => false,
+    }
+}
+
+@test
+fn test_shader_component_vesper_entry_interface()
+    -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let component = match component_from_text(VESPER_ENTRY_COMPONENT) {
+        Option::Some(component) => component,
+        Option::None => return false,
+    };
+    let request = "compile through the Vesper entry";
+    match run_shader_component(in component.as_slice(), request, TEST_FUEL) {
+        Result::Ok(response) => equal_bytes(in response.as_slice(), in request.as_bytes()),
+        Result::Err(_) => false,
+    }
+}
+
+@test
+fn test_reject_core_module_as_shader_compiler()
+    -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let core = match component_from_text("(module)") {
+        Option::Some(binary) => binary,
+        Option::None => return false,
+    };
+    match run_shader_component(in core.as_slice(), "compile", TEST_FUEL) {
+        Result::Err(ShaderGuestError::InvalidCompilerComponent) => true,
+        _ => false,
+    }
+}
+
+@test
+fn test_shader_component_fuel_and_request_transport()
+    -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    // Echo nonempty requests through the canonical ABI. Loop for empty requests.
+    let wat = ECHO_COMPONENT;
+    let component = match component_from_text(wat) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let request = "HLSL";
+    let echoed = match run_shader_component(in component.as_slice(), request, TEST_FUEL) {
+        Result::Ok(value) => equal_bytes(in value.as_slice(), in request.as_bytes()),
+        Result::Err(_) => false,
+    };
+    let exhausted = match run_shader_component(in component.as_slice(), "", TEST_FUEL) {
+        Result::Err(ShaderGuestError::RuntimeDiagnostic(value)) => {
+            contains_bytes(in value.as_slice(), in "all fuel consumed".as_bytes())
+        }
+        _ => false,
+    };
+    echoed && exhausted
+}
+
+@test
+fn test_shader_component_rejects_undeclared_import()
+    -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let wat = "(component (import \"read-host-file\" (func)))";
+    let component = match component_from_text(wat) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    match run_shader_component(in component.as_slice(), "", TEST_FUEL) {
+        Result::Err(ShaderGuestError::RuntimeDiagnostic(value)) => {
+            contains_bytes(in value.as_slice(), in "read-host-file".as_bytes())
+        }
+        _ => false,
+    }
+}
+
+@test
+fn test_compile_rejects_invalid_guest_dxil() -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let component = match component_from_text(ECHO_COMPONENT) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let fields = ChunkSeq::new[WireField]();
+    let layout = ShaderLayoutSelection { root: 0, structure: 0, size: 0, alignment: 1 };
+    let compute_shader = 5;
+    let output = compile_verified_shader(
+        in component.as_slice(),
+        "O000000044241447844584243",
+        TEST_FUEL,
+        compute_shader,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    );
+    match output {
+        Result::Err(ShaderCompileError::VerificationFailed(error)) => match error {
+            ShaderCacheError::CacheShaderInvalid(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+@test
+fn test_shader_component_has_no_wasi_preopens()
+    -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    // get-directories writes the list length at offset 4 in the return area.
+    // Instantiation traps if the host has supplied any preopened directories.
+    let wat = "(component (import \"wasi:filesystem/types@0.2.0\" (instance $types (export \"descriptor\" (type (sub resource))))) (alias export $types \"descriptor\" (type $descriptor)) (import \"wasi:filesystem/preopens@0.2.0\" (instance $preopens (export \"descriptor\" (type $shared (eq $descriptor))) (export \"get-directories\" (func (result (list (tuple (own $shared) string))))))) (core module $memory (memory (export \"memory\") 1) (func (export \"realloc\") (param i32 i32 i32 i32) (result i32) i32.const 64)) (core instance $mem (instantiate $memory)) (core func $directories (canon lower (func $preopens \"get-directories\") (memory (core memory $mem \"memory\")) (realloc (core func $mem \"realloc\")))) (core module $test (import \"host\" \"get-directories\" (func $get (param i32))) (import \"host\" \"memory\" (memory 1)) (func $start i32.const 0 call $get i32.const 4 i32.load if unreachable end) (start $start)) (core instance $host (export \"memory\" (memory $mem \"memory\")) (export \"get-directories\" (func $directories))) (core instance (instantiate $test (with \"host\" (instance $host)))))";
+    let component = match component_from_text(wat) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    match run_shader_component(in component.as_slice(), "", TEST_FUEL) {
+        Result::Err(ShaderGuestError::MissingCompileExport) => true,
+        _ => false,
+    }
+}

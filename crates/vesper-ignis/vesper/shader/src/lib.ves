@@ -1,0 +1,440 @@
+//! Structural validation of DXC output before reading shader metadata.
+//! See LLVM's DXContainer documentation and BinaryFormat/DXContainer.h.
+
+use self::bitstream::{
+    BitcodeBlock,
+    BitstreamError,
+    BlockContents,
+    append_contents,
+    empty_contents,
+    find_module,
+    read_local_block,
+};
+use self::constants::{ConstantError, IntegerConstants, read_integer_constants};
+use self::metadata::{MetadataError, WireField, type_annotations, verify_wire_fields};
+
+const WORD_BYTES: u64 = 4;
+const CONTAINER_HEADER_BYTES: u64 = 32;
+const CONTAINER_VERSION_OFFSET: u64 = 20;
+const CONTAINER_VERSION_1_0: u64 = 1;
+const CONTAINER_SIZE_OFFSET: u64 = 24;
+const PART_COUNT_OFFSET: u64 = 28;
+const PART_HEADER_BYTES: u64 = 8;
+const PROGRAM_HEADER_BYTES: u64 = 24;
+const PROGRAM_SIZE_OFFSET: u64 = 4;
+const BITCODE_HEADER_OFFSET: u64 = 8;
+const BITCODE_OFFSET_FIELD: u64 = 16;
+const BITCODE_SIZE_FIELD: u64 = 20;
+const SHADER_MODEL_OFFSET: u64 = 0;
+const SHADER_KIND_SHIFT: u32 = 16;
+const LOW_BYTE_MASK: u64 = 0xff;
+const LOW_U16_MASK: u64 = 0xffff;
+const DXBC_MAGIC: u64 = 0x43425844;
+const DXIL_MAGIC: u64 = 0x4c495844;
+const STAT_MAGIC: u64 = 0x54415453;
+const ROOT_SIGNATURE_MAGIC: u64 = 0x30535452;
+const LLVM_BITCODE_MAGIC: u64 = 0xdec04342;
+const METADATA_BLOCK_ID: u64 = 15;
+const SHADER_MODEL_6_9: u64 = 0x69;
+
+pub copy enum DxilError {
+    ContainerHeader,
+    ContainerVersion,
+    PartTable,
+    PartBounds,
+    DuplicateProgram,
+    MissingProgram,
+    DuplicateReflection,
+    MissingReflection,
+    DuplicateRootSignature,
+    MissingRootSignature,
+    ProgramHeader,
+    BitcodeBounds,
+    BitcodeMagic,
+    ReflectionBitstream(BitstreamError),
+}
+
+pub copy struct DxilProgram {
+    /// Packed shader model version. The high and low nibbles hold major and minor.
+    pub shader_model: u64,
+    pub shader_kind: u64,
+    /// Absolute file offset of the LLVM bitcode.
+    pub bitcode_offset: u64,
+    pub bitcode_size: u64,
+}
+
+pub copy struct DxilReflection {
+    pub program: DxilProgram,
+    /// Module bounds relative to the beginning of the program's bitcode.
+    pub module: BitcodeBlock,
+}
+
+/// Byte range of a serialized root-signature payload inside DXBC.
+pub copy struct RootSignatureRange {
+    pub offset: u64,
+    pub size: u64,
+}
+
+pub copy enum ShaderArtifactError {
+    ArtifactContainer(DxilError),
+    ArtifactProfile,
+    ArtifactReflectionProfile,
+    ArtifactBitstream(BitstreamError),
+    ArtifactConstants(ConstantError),
+    ArtifactLayout(MetadataError),
+}
+
+/// Checks both the executable program and its embedded reflection before
+/// publishing an SM 6.9 shader with a verified buffer layout.
+pub fn check_compiled_shader(
+    in object: Slice[u8],
+    shader_kind: u64,
+    annotation_root: u64,
+    structure: u64,
+    wire_size: u64,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> DxilProgram eff [Fail[ShaderArtifactError]] {
+    match check_compiled_shader_result(
+        in object,
+        shader_kind,
+        annotation_root,
+        structure,
+        wire_size,
+        in names,
+        in fields
+    ) {
+        Result::Ok(program) => program,
+        Result::Err(error) => Fail::raise(error),
+    }
+}
+
+pub fn check_compiled_shader_result(
+    in object: Slice[u8],
+    shader_kind: u64,
+    annotation_root: u64,
+    structure: u64,
+    wire_size: u64,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[DxilProgram, ShaderArtifactError] {
+    let program = match read_dxil(in object) {
+        Result::Ok(program) => program,
+        Result::Err(error) => return Result::Err(ShaderArtifactError::ArtifactContainer(error)),
+    };
+    if program.shader_model != SHADER_MODEL_6_9 || program.shader_kind != shader_kind {
+        return Result::Err(ShaderArtifactError::ArtifactProfile);
+    }
+    let reflection = match reflection_module(in object) {
+        Result::Ok(reflection) => reflection,
+        Result::Err(error) => return Result::Err(ShaderArtifactError::ArtifactContainer(error)),
+    };
+    if reflection.program.shader_model != program.shader_model
+        || reflection.program.shader_kind != program.shader_kind
+    {
+        return Result::Err(ShaderArtifactError::ArtifactReflectionProfile);
+    }
+    match verify_shader_layout(
+        in object,
+        reflection,
+        annotation_root,
+        structure,
+        wire_size,
+        in names,
+        in fields
+    ) {
+        Result::Ok(_) => Result::Ok(program),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+copy enum LayoutCheck {
+    Matches,
+    LayoutRejected(ShaderArtifactError)
+}
+
+fn verify_shader_layout(
+    in object: Slice[u8],
+    reflection: DxilReflection,
+    annotation_root: u64,
+    structure: u64,
+    wire_size: u64,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[Unit, ShaderArtifactError] {
+    let start = reflection.program.bitcode_offset;
+    let end = wrapping_add(start, reflection.program.bitcode_size);
+    let outcome: LayoutCheck = handle Fail[BitstreamError] in {
+        let records = reflection_metadata(in object, reflection);
+        handle Fail[ConstantError] in {
+            let constants = read_integer_constants(in object[start..end], reflection.module);
+            handle Fail[MetadataError] in {
+                let annotations = type_annotations(sink records);
+                verify_wire_fields(
+                    in annotations,
+                    in constants,
+                    annotation_root,
+                    structure,
+                    wire_size,
+                    in names,
+                    in fields
+                );
+                LayoutCheck::Matches
+            } with {
+                return value => value,
+                raise(error, _resume) =>
+                    LayoutCheck::LayoutRejected(ShaderArtifactError::ArtifactLayout(error)),
+            }
+        } with {
+            return value => value,
+            raise(error, _resume) =>
+                LayoutCheck::LayoutRejected(ShaderArtifactError::ArtifactConstants(error)),
+        }
+    } with {
+        return value => value,
+        raise(error, _resume) =>
+            LayoutCheck::LayoutRejected(ShaderArtifactError::ArtifactBitstream(error)),
+    };
+    match outcome {
+        LayoutCheck::Matches => Result::Ok(()),
+        LayoutCheck::LayoutRejected(error) => Result::Err(error),
+    }
+}
+
+/// Opens the reflection's LLVM module for metadata decoding.
+pub fn reflection_module(in bytes: Slice[u8]) -> Result[DxilReflection, DxilError] {
+    let reflection = match read_dxil_reflection(in bytes) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(error),
+    };
+    let start = reflection.bitcode_offset;
+    let end = wrapping_add(start, reflection.bitcode_size);
+    handle Fail[BitstreamError] in {
+        let module = find_module(in bytes[start..end]);
+        DxilReflection { program: reflection, module: module }
+    } with {
+        return value => Result::Ok(value),
+        raise(error, _resume) => Result::Err(DxilError::ReflectionBitstream(error)),
+    }
+}
+
+/// Reads the module-level LLVM metadata records after validating the shader
+/// container with reflection_module.
+pub fn reflection_metadata(
+    in bytes: Slice[u8],
+    reflection: DxilReflection
+) -> BlockContents eff [Fail[BitstreamError]] {
+    let start = reflection.program.bitcode_offset;
+    let size = reflection.program.bitcode_size;
+    if start > bytes.len() || size > wrapping_sub(bytes.len(), start) {
+        return Fail::raise(BitstreamError::BitstreamTruncated);
+    }
+    let bitcode = bytes[start..wrapping_add(start, size)];
+    let module = read_local_block(in bitcode, reflection.module);
+    let mut metadata = empty_contents();
+    let mut found = false;
+    for i in 0..module.children.len() {
+        match module.children.try_get(i) {
+            Option::Some(child) => {
+                if child.id == METADATA_BLOCK_ID {
+                    let contents = read_local_block(in bitcode, child.block);
+                    append_contents(inout metadata, in contents);
+                    found = true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if !found {
+        return Fail::raise(BitstreamError::MissingMetadata);
+    }
+    metadata
+}
+
+// Callers validate the full word range before reading.
+fn word(in bytes: Slice[u8], at: u64) -> u64 {
+    widen_u64(bytes.try_read_u32_le(at).unwrap_or(0))
+}
+
+fn program(in bytes: Slice[u8], start: u64, size: u64) -> Result[DxilProgram, DxilError] {
+    if size < PROGRAM_HEADER_BYTES
+        || wrapping_mul(word(in bytes, wrapping_add(start, PROGRAM_SIZE_OFFSET)), WORD_BYTES)
+            != size
+        || word(in bytes, wrapping_add(start, BITCODE_HEADER_OFFSET)) != DXIL_MAGIC
+    {
+        return Result::Err(DxilError::ProgramHeader);
+    }
+    let offset = wrapping_add(
+        BITCODE_HEADER_OFFSET,
+        word(in bytes, wrapping_add(start, BITCODE_OFFSET_FIELD))
+    );
+    let length = word(in bytes, wrapping_add(start, BITCODE_SIZE_FIELD));
+    if offset < PROGRAM_HEADER_BYTES
+        || offset > size
+        || length < WORD_BYTES
+        || length > wrapping_sub(size, offset)
+    {
+        return Result::Err(DxilError::BitcodeBounds);
+    }
+    let bitcode = wrapping_add(start, offset);
+    if word(in bytes, bitcode) != LLVM_BITCODE_MAGIC {
+        return Result::Err(DxilError::BitcodeMagic);
+    }
+    // ShaderKind is the high half of the first program word.
+    let version_and_kind = word(in bytes, wrapping_add(start, SHADER_MODEL_OFFSET));
+    Result::Ok(DxilProgram {
+        shader_model: version_and_kind & LOW_BYTE_MASK,
+        shader_kind: wrapping_shr_u64(version_and_kind, SHADER_KIND_SHIFT) & LOW_U16_MASK,
+        bitcode_offset: bitcode,
+        bitcode_size: length,
+    })
+}
+
+test {
+    // @case bounds()
+    fn dxil_container_bounds() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(72, 0);
+        bytes.try_write_u32_le(0, 0x43425844);
+        bytes.try_write_u32_le(20, 1);
+        bytes.try_write_u32_le(24, 72);
+        bytes.try_write_u32_le(28, 1);
+        bytes.try_write_u32_le(32, 36);
+        bytes.try_write_u32_le(36, 0x4c495844);
+        bytes.try_write_u32_le(40, 28);
+        bytes.try_write_u32_le(44, 0x00050069);
+        bytes.try_write_u32_le(48, 7);
+        bytes.try_write_u32_le(52, 0x4c495844);
+        bytes.try_write_u32_le(60, 16);
+        bytes.try_write_u32_le(64, 4);
+        bytes.try_write_u32_le(68, 0xdec04342);
+        let valid = match read_dxil(in bytes.as_slice()) {
+            Result::Ok(p) =>
+                p.shader_model == 0x69
+                    && p.shader_kind == 5
+                    && p.bitcode_offset == 68
+                    && p.bitcode_size == 4,
+            _ => false,
+        };
+        bytes.try_write_u32_le(64, 5);
+        let overflow = match read_dxil(in bytes.as_slice()) {
+            Result::Err(DxilError::BitcodeBounds) => true,
+            _ => false,
+        };
+        bytes.try_write_u32_le(32, 32);
+        let overlap = match read_dxil(in bytes.as_slice()) {
+            Result::Err(DxilError::PartBounds) => true,
+            _ => false,
+        };
+        bytes.try_write_u32_le(32, 36);
+        bytes.try_write_u32_le(36, 0x54415453);
+        bytes.try_write_u32_le(64, 4);
+        let embedded = match read_dxil_reflection(in bytes.as_slice()) {
+            Result::Ok(p) => p.bitcode_offset == 68 && p.bitcode_size == 4,
+            _ => false,
+        };
+        let detached = {
+            let all = bytes.as_slice();
+            match read_dxil_reflection(in all[36..72]) {
+                Result::Ok(p) => p.bitcode_offset == 32 && p.bitcode_size == 4,
+                _ => false,
+            }
+        };
+        bytes.try_write_u32_le(36, wrapping_u32(ROOT_SIGNATURE_MAGIC));
+        let root_range = match read_root_signature(in bytes.as_slice()) {
+            Result::Ok(root) => root.offset == 44 && root.size == 28,
+            _ => false,
+        };
+        bytes.try_write_u32_le(40, 0);
+        let empty_root = match read_root_signature(in bytes.as_slice()) {
+            Result::Err(DxilError::PartBounds) => true,
+            _ => false,
+        };
+        valid && overflow && overlap && embedded && detached && root_range && empty_root
+    }
+}
+
+/// Locates the sole DXIL program in a DXBC container. Offsets in the part
+/// table must be in file order and each part must fit before the next.
+pub fn read_dxil(in bytes: Slice[u8]) -> Result[DxilProgram, DxilError] {
+    read_container_program(in bytes, DXIL_MAGIC)
+}
+
+/// Locates reflection bitcode in a shader container or a detached DXC
+/// reflection blob. DXC writes a part header at byte zero of the detached blob.
+pub fn read_dxil_reflection(in bytes: Slice[u8]) -> Result[DxilProgram, DxilError] {
+    if bytes.len() >= PART_HEADER_BYTES && word(in bytes, 0) == STAT_MAGIC {
+        let size = word(in bytes, WORD_BYTES);
+        if size != wrapping_sub(bytes.len(), PART_HEADER_BYTES) {
+            return Result::Err(DxilError::PartBounds);
+        }
+        return program(in bytes, PART_HEADER_BYTES, size);
+    }
+    read_container_program(in bytes, STAT_MAGIC)
+}
+
+fn read_container_program(in bytes: Slice[u8], tag: u64) -> Result[DxilProgram, DxilError] {
+    let part = read_container_part(in bytes, tag)?;
+    program(in bytes, part.offset, part.size)
+}
+
+/// Locates the serialized root signature for creation on the target device.
+pub fn read_root_signature(in bytes: Slice[u8]) -> Result[RootSignatureRange, DxilError] {
+    read_container_part(in bytes, ROOT_SIGNATURE_MAGIC)
+}
+
+fn read_container_part(in bytes: Slice[u8], tag: u64) -> Result[RootSignatureRange, DxilError] {
+    let length = bytes.len();
+    if length < CONTAINER_HEADER_BYTES
+        || word(in bytes, 0) != DXBC_MAGIC
+        || word(in bytes, CONTAINER_SIZE_OFFSET) != length
+    {
+        return Result::Err(DxilError::ContainerHeader);
+    }
+    if word(in bytes, CONTAINER_VERSION_OFFSET) != CONTAINER_VERSION_1_0 {
+        return Result::Err(DxilError::ContainerVersion);
+    }
+    let count = word(in bytes, PART_COUNT_OFFSET);
+    let table_size = wrapping_mul(count, WORD_BYTES);
+    if table_size > wrapping_sub(length, CONTAINER_HEADER_BYTES) {
+        return Result::Err(DxilError::PartTable);
+    }
+    let mut previous_end = wrapping_add(CONTAINER_HEADER_BYTES, table_size);
+    let mut program_start = 0;
+    let mut program_size = 0;
+    for i in 0..count {
+        let slot = wrapping_add(CONTAINER_HEADER_BYTES, wrapping_mul(i, WORD_BYTES));
+        let part = word(in bytes, slot);
+        if part < previous_end || part > length || wrapping_sub(length, part) < PART_HEADER_BYTES {
+            return Result::Err(DxilError::PartBounds);
+        }
+        let start = wrapping_add(part, PART_HEADER_BYTES);
+        let size = word(in bytes, wrapping_add(part, WORD_BYTES));
+        if size > wrapping_sub(length, start) {
+            return Result::Err(DxilError::PartBounds);
+        }
+        previous_end = wrapping_add(start, size);
+        if word(in bytes, part) == tag {
+            if program_start != 0 {
+                return Result::Err(match tag {
+                    DXIL_MAGIC => DxilError::DuplicateProgram,
+                    STAT_MAGIC => DxilError::DuplicateReflection,
+                    _ => DxilError::DuplicateRootSignature,
+                });
+            }
+            program_start = start;
+            program_size = size;
+        }
+    }
+    if program_start == 0 {
+        return Result::Err(match tag {
+            DXIL_MAGIC => DxilError::MissingProgram,
+            STAT_MAGIC => DxilError::MissingReflection,
+            _ => DxilError::MissingRootSignature,
+        });
+    }
+    if tag == ROOT_SIGNATURE_MAGIC && program_size == 0 {
+        return Result::Err(DxilError::PartBounds);
+    }
+    Result::Ok(RootSignatureRange { offset: program_start, size: program_size })
+}

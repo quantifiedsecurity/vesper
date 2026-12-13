@@ -1,0 +1,54 @@
+//! Eight lanes decode one latent vector. All threads enter both barriers,
+//! including lanes without a channel to project in the second layer.
+const DECODER: Str = r#"
+groupshared float hidden[8];
+groupshared uint rgba[4];
+uint4 decodeMaterial(float latent, uint lane) {
+    hidden[lane] = max(0.0, latent - 100.0);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 4) {
+        vector<float,8> features;
+        [unroll] for (uint i = 0; i < 8; ++i) features[i] = hidden[i];
+        vector<float,8> weights = (vector<float,8>)1.0;
+        float bias = -40;
+        if (lane == 0) { weights = vector<float,8>(1,0,1,0,1,0,1,0); bias = -3; }
+        if (lane == 1) { weights = vector<float,8>(0,1,0,1,0,1,0,1); bias = -2; }
+        if (lane == 2) { weights = vector<float,8>(-1,-1,-1,-1,1,1,1,1); bias = 6; }
+        rgba[lane] = uint(clamp(dot(features, weights) + bias, 0.0, 65535.0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return uint4(rgba[0],rgba[1],rgba[2],rgba[3]);
+}
+"#;
+
+const STREAM_INPUT: Str = r#"
+cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; };
+[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)")]
+[numthreads(8,1,1)]
+void main(uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {
+    Texture2D<uint2> pixels = ResourceDescriptorHeap[inputIndex];
+    RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex];
+    uint2 packed = pixels.Load(int3(group.xy,0));
+    const uint bitsPerFeature = 8, featuresPerWord = 4, featureMask = 255;
+    uint feature = (packed[lane / featuresPerWord] >> ((lane % featuresPerWord)*bitsPerFeature)) & featureMask;
+    uint4 result = decodeMaterial(float(feature),lane);
+    if (lane == 0) {
+        uint width,height;
+        pixels.GetDimensions(width,height);
+        const uint channelBits = 16;
+        values[group.y*width+group.x] = result.xz | (result.yw << channelBits);
+    }
+}
+"#;
+
+/// Append an entry point that invokes decodeMaterial from eight threads.
+pub fn material_shader(in entry: Str) -> Option[String] {
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in DECODER.as_bytes());
+    source.extend(in entry.as_bytes());
+    String::from_utf8(in source.as_slice())
+}
+
+pub fn streamed_material_shader() -> Option[String] {
+    material_shader(in STREAM_INPUT)
+}

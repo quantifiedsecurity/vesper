@@ -1,0 +1,1079 @@
+// scripts/windows/test-ignis-lifecycle.ps1 assembles this fixture with the
+// Ignis planner and lifecycle fragments and runs it against Agility SDK 620.
+use @vesper/ignis-windows::{
+    CopyPlanBarrier, CopyPlanCommand, CrossQueueReadbackOutcome, ObservedQueueSignal,
+    execute_agility_bound_buffer_copy_graph, begin_cross_queue_copy_submission,
+    finish_cross_queue_readback, poll_cross_queue_readback, probe_agility_fence_barriers,
+    try_finish_cross_queue_readback, BufferGraphPass, BufferGraphTextureCopy,
+    BufferGraphTextureDirection, TextureSubresource, execute_agility_transfer_graph,
+    BufferGraphRenderTargetClear, BufferGraphAllocation, BufferGraphBarrierBatch,
+    BufferGraphCopyPass, BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource,
+    FenceProbeError, execute_bound_buffer_copy_graph, execute_agility_timed_transfer_graph,
+    execute_agility_profiled_transfer_graph, DxcStage, ShaderDeliveryError, compile_native_dxc,
+    open_native_work_graph, native_work_graph_info, close_native_work_graph,
+    execute_native_work_graph_word, execute_native_work_graph_records,
+    discover_native_work_graph_capabilities, CompositionSwapChainClose, open_composition_swap_chain,
+    CompositionClearColor, clear_composition_back_buffer, present_composition_swap_chain,
+    close_composition_swap_chain, quarantine_composition_swap_chain
+};
+use @vesper-std/env::arg;
+use self::compute::{execute_compute_acceptance, execute_graphics_acceptance, DRAW_OUTPUT_WORD};
+
+const LIFECYCLE_TEST_AGILITY_VERSION: u32 = 620;
+const LIFECYCLE_TEST_AGILITY_PATH: Str = "./";
+const LIFECYCLE_TEST_DEFAULT_NODE: u32 = 0;
+const LIFECYCLE_TEST_COPY_LIST: i32 = 3;
+const LIFECYCLE_TEST_SDK_ERROR: i32 = 1;
+const LIFECYCLE_TEST_READBACK_ERROR: i32 = 3;
+const LIFECYCLE_TEST_CROSS_QUEUE_ERROR: i32 = 4;
+const LIFECYCLE_TEST_COMPUTE_ERROR: i32 = 5;
+const LIFECYCLE_TEST_COMPUTE_ARGUMENT: u64 = 1;
+const LIFECYCLE_TEST_REQUIRE_WORK_GRAPHS_ARGUMENT: u64 = 2;
+const LIFECYCLE_TEST_DRAW_ERROR: i32 = 6;
+const LIFECYCLE_TEST_WORK_GRAPH_ERROR: i32 = 7;
+const LIFECYCLE_TEST_COMPOSITION_ERROR: i32 = 8;
+const TEST_COLOR_ONE_BITS: u32 = 0x3f800000;
+const WORK_GRAPH_PROGRAM: Str = "IgnisAcceptanceGraph";
+const WORK_GRAPH_SOURCE: Str = "GlobalRootSignature Global = { \"UAV(u0)\" }; RWStructuredBuffer<uint2> output : register(u0); struct InputRecord { uint lo; uint hi; uint slot; }; [Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeIsProgramEntry] [NodeDispatchGrid(1, 1, 1)] [NumThreads(1, 1, 1)] void Entry(DispatchNodeInputRecord<InputRecord> record) { InputRecord item = record.Get(); output[item.slot] = uint2(item.lo, item.hi); }";
+const WORK_GRAPH_RECORD_BYTES: u64 = 12;
+const WORK_GRAPH_RECORD_SLOT_OFFSET: u64 = 8;
+const WORK_GRAPH_RECORD_PAIR: u32 = 2;
+
+copy enum LifecycleFixturePass {
+    LifecycleBufferCopy,
+    LifecycleTextureCopy,
+    LifecycleTextureClear,
+    LifecycleLegacyTextureCopy,
+    LifecycleLegacyTextureClear,
+    LifecycleTextureDraw,
+}
+
+pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[IgnisDxgi], Ffi[PulseSys], Ffi[StdEnv]] {
+    if !composition_swap_chain_acceptance() {
+        return LIFECYCLE_TEST_COMPOSITION_ERROR;
+    }
+    match probe_agility_fence_barriers(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        LIFECYCLE_TEST_DEFAULT_NODE,
+        LIFECYCLE_TEST_COPY_LIST
+    ) {
+        // A successful query includes Tier 0. Submit the same split plan so
+        // the runtime can exercise its transition fallback on those adapters.
+        Result::Ok(_) => (),
+        Result::Err(_) => return LIFECYCLE_TEST_SDK_ERROR,
+    };
+    if !lifecycle_native_gpu_readback() {
+        return LIFECYCLE_TEST_CROSS_QUEUE_ERROR;
+    }
+    if let Option::Some(_) = arg(LIFECYCLE_TEST_COMPUTE_ARGUMENT) {
+        let require_work_graphs = match arg(LIFECYCLE_TEST_REQUIRE_WORK_GRAPHS_ARGUMENT) {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        if !work_graph_acceptance(require_work_graphs) {
+            return LIFECYCLE_TEST_WORK_GRAPH_ERROR;
+        }
+        if !lifecycle_native_compute_readback() {
+            return LIFECYCLE_TEST_COMPUTE_ERROR;
+        }
+        if !lifecycle_native_shader_readback(true) {
+            return LIFECYCLE_TEST_RAYGEN_ERROR;
+        }
+        if !planner_readback_lifecycle(
+            false,
+            LifecycleFixturePass::LifecycleTextureDraw,
+            in LIFECYCLE_TEST_AGILITY_PATH
+        ) {
+            return LIFECYCLE_TEST_DRAW_ERROR;
+        }
+    }
+    if planner_readback_lifecycle(
+        true,
+        LifecycleFixturePass::LifecycleBufferCopy,
+        in LIFECYCLE_TEST_AGILITY_PATH
+    )
+        && planner_readback_lifecycle(false, LifecycleFixturePass::LifecycleBufferCopy, in "")
+        && planner_readback_lifecycle(true, LifecycleFixturePass::LifecycleBufferCopy, in "")
+        && planner_readback_lifecycle(false, LifecycleFixturePass::LifecycleTextureCopy, in "")
+        && planner_readback_lifecycle(
+            false,
+            LifecycleFixturePass::LifecycleTextureCopy,
+            in LIFECYCLE_TEST_AGILITY_PATH
+        )
+        && planner_readback_lifecycle(
+            false,
+            LifecycleFixturePass::LifecycleTextureClear,
+            in LIFECYCLE_TEST_AGILITY_PATH
+        )
+        && planner_readback_lifecycle(
+            false,
+            LifecycleFixturePass::LifecycleLegacyTextureCopy,
+            in LIFECYCLE_TEST_AGILITY_PATH
+        )
+        && planner_readback_lifecycle(
+            false,
+            LifecycleFixturePass::LifecycleLegacyTextureClear,
+            in LIFECYCLE_TEST_AGILITY_PATH
+        )
+        && native_multi_queue_split_copy()
+    {
+        0
+    } else {
+        LIFECYCLE_TEST_READBACK_ERROR
+    }
+}
+
+fn composition_swap_chain_acceptance()
+    -> bool eff [Ffi[IgnisWin32], Ffi[IgnisDxgi], Ffi[PulseSys]] {
+    let mut session = match open_composition_swap_chain(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        64,
+        48
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let green = CompositionClearColor {
+        red_bits: 0,
+        green_bits: TEST_COLOR_ONE_BITS,
+        blue_bits: 0,
+        alpha_bits: TEST_COLOR_ONE_BITS
+    };
+    let rendered = match clear_composition_back_buffer(inout session, green, true) {
+        Result::Ok(Option::Some(pixel)) => pixel == 0xff00ff00,
+        _ => false,
+    };
+    let presented = rendered && match present_composition_swap_chain(in session, 1) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    match close_composition_swap_chain(sink session) {
+        CompositionSwapChainClose::CompositionClosed(Result::Ok(_)) => presented,
+        CompositionSwapChainClose::CompositionClosed(Result::Err(_)) => false,
+        CompositionSwapChainClose::CompositionCloseDeferred(_, session) => {
+            quarantine_composition_swap_chain(sink session);
+            false
+        },
+    }
+}
+
+fn work_graph_acceptance(required: bool) -> bool eff [Ffi[IgnisWin32]] {
+    let capabilities = match discover_native_work_graph_capabilities(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        false
+    ) {
+        Result::Ok(capabilities) => capabilities,
+        Result::Err(_) => return false,
+    };
+    let object = match compile_native_dxc(DxcStage::DxcLibrary, in WORK_GRAPH_SOURCE, in "") {
+        Result::Ok(object) if object.status >= 0 => object,
+        _ => return false,
+    };
+    let mut graph = match open_native_work_graph(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        in object.dxil.as_slice(),
+        in WORK_GRAPH_PROGRAM
+    ) {
+        Result::Ok(graph) => graph,
+        Result::Err(ShaderDeliveryError::DeliveryWorkGraphsUnsupported) =>
+            return !required && capabilities.tier == 0,
+        Result::Err(_) => return false,
+    };
+    let info = native_work_graph_info(in graph);
+    let first_word = 0x123456789abcdeff;
+    let second_word = 0xf0e1d2c3b4a59687;
+    let mut record = ChunkSeq::new[u8]();
+    let invalid = execute_native_work_graph_word(inout graph, in record.as_slice());
+    record.resize(WORK_GRAPH_RECORD_BYTES, 0);
+    record.try_write_u64_le(0, first_word);
+    let first = execute_native_work_graph_word(inout graph, in record.as_slice());
+    record.try_write_u64_le(0, second_word);
+    let second = execute_native_work_graph_word(inout graph, in record.as_slice());
+    record.resize(wrapping_mul(WORK_GRAPH_RECORD_BYTES, widen_u64(WORK_GRAPH_RECORD_PAIR)), 0);
+    record.try_write_u32_le(WORK_GRAPH_RECORD_SLOT_OFFSET, 1);
+    record.try_write_u64_le(WORK_GRAPH_RECORD_BYTES, first_word);
+    let pair = match execute_native_work_graph_records(
+        inout graph,
+        in record.as_slice(),
+        WORK_GRAPH_RECORD_PAIR,
+        WORK_GRAPH_RECORD_PAIR
+    ) {
+        Result::Ok(words) =>
+            words.len() == widen_u64(WORK_GRAPH_RECORD_PAIR)
+                && words.try_get(0) == Option::Some(first_word)
+                && words.try_get(1) == Option::Some(second_word),
+        Result::Err(_) => false,
+    };
+    let released = close_native_work_graph(sink graph);
+    released == Result::Ok(())
+        && info.tier != 0
+        && info.tier == capabilities.tier
+        && info.entrypoints == 1
+        && widen_u64(info.first_entry_record_bytes) == WORK_GRAPH_RECORD_BYTES
+        && info.minimum_backing_bytes <= info.maximum_backing_bytes
+        && invalid == Result::Err(ShaderDeliveryError::DeliveryInvalidInput)
+        && first == Result::Ok(first_word)
+        && second == Result::Ok(second_word)
+        && pair
+}
+
+fn native_multi_queue_split_copy() -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let word = 8683823673737837111;
+    let word_bytes = 8;
+    let copy = 0;
+    let direct = 1;
+    let upload = 0;
+    let intermediate = 1;
+    let bridge = 2;
+    let unrelated = 3;
+    let readback = 4;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUpload(word),
+        bytes: word_bytes
+    });
+    for _i in intermediate..readback {
+        resources.push(BufferGraphResource {
+            allocation: BufferGraphAllocation::BufferGraphDevice,
+            bytes: word_bytes
+        });
+    }
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: word_bytes
+    });
+    let mut passes = ChunkSeq::new[BufferGraphCopyPass]();
+    passes.push(BufferGraphCopyPass {
+        queue: copy,
+        source: upload,
+        destination: intermediate,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: word_bytes
+    });
+    passes.push(BufferGraphCopyPass {
+        queue: copy,
+        source: upload,
+        destination: unrelated,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: word_bytes
+    });
+    passes.push(BufferGraphCopyPass {
+        queue: copy,
+        source: intermediate,
+        destination: bridge,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: word_bytes
+    });
+    passes.push(BufferGraphCopyPass {
+        queue: direct,
+        source: bridge,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: word_bytes
+    });
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    let mut batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let mut barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut split = CopyPlanBarrier {
+        texture: false,
+        resource: intermediate,
+        sync_before: SYNC_COPY,
+        sync_after: SYNC_SPLIT,
+        access_before: ACCESS_COPY_DEST,
+        access_after: ACCESS_COPY_SOURCE
+    };
+    for i in 0..passes.len() {
+        if let Option::Some(pass) = passes.try_get(i) {
+            if pass.queue == direct {
+                commands.push(CopyPlanCommand { queue: copy, tag: STREAM_SIGNAL_TAG, a: 0, b: 1 });
+                commands.push(CopyPlanCommand {
+                    queue: direct,
+                    tag: SUBMIT_WAIT_TAG,
+                    a: widen_u64(copy),
+                    b: 1
+                });
+            }
+            if pass.source == intermediate || pass.destination == unrelated {
+                if pass.source == intermediate {
+                    split.sync_before = SYNC_SPLIT;
+                    split.sync_after = SYNC_COPY;
+                }
+                let source = commands.len();
+                batches.push(BufferGraphBarrierBatch {
+                    command: source,
+                    queue: copy,
+                    first: barriers.len(),
+                    count: 1
+                });
+                commands.push(CopyPlanCommand {
+                    queue: copy,
+                    tag: SUBMIT_BARRIERS_TAG,
+                    a: source,
+                    b: 1
+                });
+                barriers.push(split);
+            }
+            commands
+                .push(CopyPlanCommand { queue: pass.queue, tag: STREAM_EXECUTE_TAG, a: i, b: 0 });
+        }
+    }
+    commands.push(CopyPlanCommand { queue: direct, tag: STREAM_SIGNAL_TAG, a: 0, b: 1 });
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let result = execute_agility_bound_buffer_copy_graph(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    );
+    result == Result::Ok(word)
+        && signals.try_get(0) == Option::Some(ObservedQueueSignal { queue: copy, value: 1 })
+        && signals.try_get(1) == Option::Some(ObservedQueueSignal { queue: direct, value: 1 })
+}
+
+// @case lifecycle_native_gpu_readback()
+fn lifecycle_native_gpu_readback() -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let graph = 1;
+    let runtime = 1;
+    let mut kinds = ChunkSeq::new[QueueKind]();
+    kinds.push(QueueKind::Direct);
+    kinds.push(QueueKind::Copy);
+    let mut render_graph = graph_new();
+    let consumer = match graph_add_queue(inout render_graph, QueueKind::Direct) {
+        QueueOutcome::Added(index) => widen_u64(index),
+        _ => return false,
+    };
+    let producer = match graph_add_queue(inout render_graph, QueueKind::Copy) {
+        QueueOutcome::Added(index) => widen_u64(index),
+        _ => return false,
+    };
+    let uses = ChunkSeq::new[UseDesc]();
+    let upload = match graph_add_pass(inout render_graph, producer, in uses.as_slice()) {
+        PassOutcome::Added(index) => widen_u64(index),
+        _ => return false,
+    };
+    let readback = match graph_add_pass(inout render_graph, consumer, in uses.as_slice()) {
+        PassOutcome::Added(index) => widen_u64(index),
+        _ => return false,
+    };
+    match graph_add_dependency(inout render_graph, upload, readback) {
+        DependencyOutcome::Added => (),
+        _ => return false,
+    }
+    let planned = graph_plan(in render_graph, false);
+    if let PlanFault::None = planned.fault {
+        ()
+    } else {
+        return false;
+    }
+    let mut plan = ChunkSeq::new[PlanCmd]();
+    for i in 0..planned.cmds.len() {
+        if let Option::Some(command) = planned.cmds.try_get(i) {
+            if command.tag == SUBMIT_BARRIERS_TAG {
+                return false;
+            }
+            plan.push(PlanCmd {
+                stream: command.queue,
+                tag: command.tag,
+                graph: graph,
+                index: wrapping_u32(command.a),
+                value: command.b,
+                barriers: 0
+            });
+        }
+    }
+    let mut initial = ChunkSeq::new[u64]();
+    initial.push(10);
+    initial.push(20);
+    let limits = Limits {
+        max_queues: 2,
+        max_inflight: 1,
+        max_commands: 8,
+        max_scratch: 0,
+        max_poll_events: 3,
+        max_drain_polls: 1
+    };
+    let mut lifecycle = lifecycle_new(runtime, limits, in kinds.as_slice(), in initial.as_slice());
+    let mut streams = ChunkSeq::new[StreamInfo]();
+    let mut bindings = ChunkSeq::new[BindingRec]();
+    for i in 0..2 {
+        let index = wrapping_u32(i);
+        let kind = kinds.try_get(i).unwrap_or(QueueKind::Direct);
+        streams
+            .push(StreamInfo { graph: graph, queue: index, kind: kind, commands: 2, barriers: 0 });
+        bindings.push(BindingRec {
+            queue_graph: graph,
+            queue_index: index,
+            runtime: runtime,
+            index: i,
+            alloc_runtime: runtime,
+            alloc_index: i
+        });
+    }
+    let scratch = ChunkSeq::new[ScratchRec]();
+    let flight = lifecycle_submit(
+        inout lifecycle,
+        runtime,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in plan.as_slice(),
+        in scratch.as_slice()
+    );
+    let projected = match lifecycle_queue_commands(
+        in flight,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in plan.as_slice()
+    ) {
+        Option::Some(commands) => commands,
+        Option::None => return false,
+    };
+    let mut native = ChunkSeq::new[CopyPlanCommand]();
+    for i in 0..projected.len() {
+        if let Option::Some(command) = projected.try_get(i) {
+            native.push(CopyPlanCommand {
+                queue: command.queue,
+                tag: command.tag,
+                a: command.a,
+                b: command.b
+            });
+        }
+    }
+    let word = 1153494538082247325;
+    let mut observed = ChunkSeq::new[ObservedQueueSignal]();
+    let mut pending = match begin_cross_queue_copy_submission(word, in native.as_slice()) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return false,
+    };
+    let accepted = 2;
+    lifecycle_settle(inout lifecycle, accepted);
+    let poll = poll_cross_queue_readback(inout pending, 1, inout observed);
+    let bounded = poll == Result::Ok(false) && observed.len() <= 1;
+    let readback = match try_finish_cross_queue_readback(sink pending) {
+        CrossQueueReadbackOutcome::ReadbackPending(retained) =>
+            finish_cross_queue_readback(sink retained, inout observed),
+        CrossQueueReadbackOutcome::ReadbackFinished(_) => return false,
+    };
+    if !bounded || readback != Result::Ok(word) {
+        return false;
+    }
+    let mut reports = ChunkSeq::new[StreamFenceSignal]();
+    for i in 0..observed.len() {
+        if let Option::Some(point) = observed.try_get(i) {
+            reports.push(StreamFenceSignal { stream: point.queue, value: point.value });
+        }
+    }
+    let mut retired = ChunkSeq::new[u64]();
+    match lifecycle_observe_stream_signals(
+        inout lifecycle,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in reports.as_slice(),
+        inout retired
+    ) {
+        Result::Ok(_) =>
+            retired.try_get(0) == Option::Some(flight.ticket)
+                && retired.len() == 1
+                && lifecycle_inflight(in lifecycle) == 0,
+        Result::Err(_) => false,
+    }
+}
+
+// @case planner_buffer_barrier_gpu_readback(false)
+// @case planner_split_buffer_barrier_gpu_readback(true)
+fn planner_buffer_barrier_gpu_readback(split: bool) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    planner_readback_lifecycle(split, LifecycleFixturePass::LifecycleBufferCopy, in "")
+}
+
+// @case planner_texture_mip_array_gpu_readback()
+fn planner_texture_mip_array_gpu_readback() -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    planner_readback_lifecycle(false, LifecycleFixturePass::LifecycleTextureCopy, in "")
+}
+
+fn planner_readback_lifecycle(
+    split: bool,
+    fixture: LifecycleFixturePass,
+    in sdk_path: Str
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let texture = match fixture {
+        LifecycleFixturePass::LifecycleBufferCopy => false,
+        _ => true
+    };
+    let draw = match fixture {
+        LifecycleFixturePass::LifecycleTextureDraw => true,
+        _ => false
+    };
+    let clear = match fixture {
+        LifecycleFixturePass::LifecycleTextureClear
+        | LifecycleFixturePass::LifecycleLegacyTextureClear =>
+            true,
+        _ => false
+    };
+    let force_legacy_barriers = match fixture {
+        LifecycleFixturePass::LifecycleLegacyTextureCopy
+        | LifecycleFixturePass::LifecycleLegacyTextureClear =>
+            true,
+        _ => false
+    };
+    let render_target = clear || draw;
+    let word_bytes = 8;
+    let mut graph = graph_new();
+    let kind = if texture {
+        QueueKind::Direct
+    } else {
+        QueueKind::Copy
+    };
+    let queue = match graph_add_queue(inout graph, kind) {
+        QueueOutcome::Added(index) => widen_u64(index),
+        _ => return false,
+    };
+    // Resource zero is the upload binding. The two passes declare the
+    // intermediate buffer whose access transition the backend must record.
+    let input = match graph_add_buffer(inout graph, word_bytes) {
+        ResourceOutcome::Added(input) => input,
+        _ => return false,
+    };
+    let target = SubresourceRange {
+        first_mip: 1,
+        mip_count: 1,
+        first_slice: 1,
+        slice_count: 1,
+        first_plane: 0,
+        plane_count: 1
+    };
+    let resource = if texture {
+        graph_add_texture(
+            inout graph,
+            wrapping_add(target.first_mip, target.mip_count),
+            wrapping_add(target.first_slice, target.slice_count),
+            target.plane_count,
+            Layout::Common,
+            false,
+            Layout::Undefined
+        )
+    } else {
+        graph_add_buffer(inout graph, word_bytes)
+    };
+    let intermediate = match resource {
+        ResourceOutcome::Added(index) => index,
+        _ => return false,
+    };
+    let mut uses = ChunkSeq::new[UseDesc]();
+    let mut access = UseDesc {
+        foreign: false,
+        resource: intermediate,
+        bytes: !texture,
+        offset: 0,
+        size: word_bytes,
+        range: if texture { target } else { empty_range() },
+        access: if render_target {
+            ACCESS_RENDER_TARGET
+        } else {
+            ACCESS_COPY_DEST
+        },
+        sync: if render_target {
+            SYNC_RENDER_TARGET
+        } else {
+            SYNC_COPY
+        },
+        has_layout: texture,
+        layout: if render_target {
+            Layout::RenderTarget
+        } else if texture {
+            Layout::CopyDest
+        } else {
+            Layout::Undefined
+        }
+    };
+    uses.push(access);
+    if draw {
+        uses.push(UseDesc {
+            foreign: false,
+            resource: input,
+            bytes: true,
+            offset: 0,
+            size: word_bytes,
+            range: empty_range(),
+            access: ACCESS_SHADER_RESOURCE,
+            sync: SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING,
+            has_layout: false,
+            layout: Layout::Undefined
+        });
+    }
+    match graph_add_pass(inout graph, queue, in uses.as_slice()) {
+        PassOutcome::Added(_) => (),
+        _ => return false,
+    }
+    if draw {
+        let _ = uses.pop();
+    }
+    if split {
+        let independent = ChunkSeq::new[UseDesc]();
+        match graph_add_pass(inout graph, queue, in independent.as_slice()) {
+            PassOutcome::Added(_) => (),
+            _ => return false,
+        }
+    }
+    access.access = ACCESS_COPY_SOURCE;
+    access.sync = SYNC_COPY;
+    if texture {
+        access.layout = Layout::CopySource;
+    }
+    uses.try_set(0, access);
+    match graph_add_pass(inout graph, queue, in uses.as_slice()) {
+        PassOutcome::Added(_) => (),
+        _ => return false,
+    }
+    let plan = graph_plan(in graph, split);
+    match plan.fault {
+        PlanFault::None => (),
+        _ => return false,
+    }
+    let runtime = 1;
+    let graph_id = 1;
+    let mut kinds = ChunkSeq::new[QueueKind]();
+    kinds.push(kind);
+    let mut initial = ChunkSeq::new[u64]();
+    initial.push(10);
+    let command_limit = wrapping_add(wrapping_add(plan.cmds.len(), plan.barriers.len()), 1);
+    let limits = Limits {
+        max_queues: 1,
+        max_inflight: 1,
+        max_commands: command_limit,
+        max_scratch: 0,
+        max_poll_events: 1,
+        max_drain_polls: 1
+    };
+    let mut lifecycle = lifecycle_new(runtime, limits, in kinds.as_slice(), in initial.as_slice());
+    let mut streams = ChunkSeq::new[StreamInfo]();
+    streams.push(StreamInfo {
+        graph: graph_id,
+        queue: 0,
+        kind: kind,
+        commands: plan.cmds.len(),
+        barriers: plan.barriers.len()
+    });
+    let mut bindings = ChunkSeq::new[BindingRec]();
+    bindings.push(BindingRec {
+        queue_graph: graph_id,
+        queue_index: 0,
+        runtime: runtime,
+        index: 0,
+        alloc_runtime: runtime,
+        alloc_index: 0
+    });
+    let mut plan_commands = ChunkSeq::new[PlanCmd]();
+    for i in 0..plan.cmds.len() {
+        if let Option::Some(cmd) = plan.cmds.try_get(i) {
+            let barriers = if cmd.tag == SUBMIT_BARRIERS_TAG {
+                cmd.b
+            } else {
+                0
+            };
+            plan_commands.push(PlanCmd {
+                stream: cmd.queue,
+                tag: cmd.tag,
+                graph: graph_id,
+                index: wrapping_u32(cmd.a),
+                value: cmd.b,
+                barriers: barriers
+            });
+        }
+    }
+    let scratch = ChunkSeq::new[ScratchRec]();
+    let flight = lifecycle_submit(
+        inout lifecycle,
+        runtime,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in plan_commands.as_slice(),
+        in scratch.as_slice()
+    );
+    let projected = match lifecycle_queue_commands(
+        in flight,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in plan_commands.as_slice()
+    ) {
+        Option::Some(commands) => commands,
+        Option::None => return false,
+    };
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    let mut batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    for i in 0..projected.len() {
+        if let Option::Some(cmd) = projected.try_get(i) {
+            commands.push(CopyPlanCommand { queue: cmd.queue, tag: cmd.tag, a: cmd.a, b: cmd.b });
+            if cmd.tag == SUBMIT_BARRIERS_TAG {
+                match plan.cmds.try_get(cmd.a) {
+                    Option::Some(source) =>
+                        batches.push(BufferGraphBarrierBatch {
+                            command: cmd.a,
+                            queue: cmd.queue,
+                            first: source.a,
+                            count: cmd.b
+                        }),
+                    Option::None => return false,
+                }
+            }
+        }
+    }
+    let mut barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut split_begin = false;
+    let mut split_end = false;
+    for i in 0..plan.barriers.len() {
+        if let Option::Some(barrier) = plan.barriers.try_get(i) {
+            split_begin = split_begin || barrier.sync_after == SYNC_SPLIT;
+            split_end = split_end || barrier.sync_before == SYNC_SPLIT;
+            let scopes = CopyPlanBarrier {
+                texture: barrier.texture,
+                resource: barrier.resource,
+                sync_before: barrier.sync_before,
+                sync_after: barrier.sync_after,
+                access_before: barrier.access_before,
+                access_after: barrier.access_after
+            };
+            if texture {
+                let range = barrier.subresources;
+                if !barrier.texture
+                    || range.first_mip != target.first_mip
+                    || range.mip_count != target.mip_count
+                    || range.first_slice != target.first_slice
+                    || range.slice_count != target.slice_count
+                    || range.first_plane != target.first_plane
+                    || range.plane_count != target.plane_count
+                {
+                    return false;
+                }
+            }
+            barriers.push(scopes);
+        }
+    }
+    if split_begin != split || split_end != split {
+        return false;
+    }
+    let clear_word = 0x0000000200000001;
+    let word = if draw {
+        DRAW_OUTPUT_WORD
+    } else if clear {
+        clear_word
+    } else {
+        1153494538082247325
+    };
+    let result = if draw {
+        let mut observed = ChunkSeq::new[ObservedQueueSignal]();
+        match execute_graphics_acceptance(
+            LIFECYCLE_TEST_AGILITY_VERSION,
+            in sdk_path,
+            in commands.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice(),
+            inout observed
+        ) {
+            Result::Ok(word) if observed.len() == 1 => match observed.try_get(0) {
+                Option::Some(point) => Result::Ok((word, point)),
+                Option::None => Result::Err(FenceProbeError::UnsupportedCopyPlan),
+            },
+            _ => Result::Err(FenceProbeError::UnsupportedCopyPlan),
+        }
+    } else if texture {
+        run_general_texture_readback(
+            word,
+            clear,
+            TextureSubresource { mip: target.first_mip, slice: target.first_slice },
+            in sdk_path,
+            force_legacy_barriers,
+            in commands.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice()
+        )
+    } else {
+        run_general_buffer_readback(
+            word,
+            word_bytes,
+            split,
+            in sdk_path,
+            in commands.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice()
+        )
+    };
+    let (readback, observed) = match result {
+        Result::Ok(result) => result,
+        Result::Err(_) => return false,
+    };
+    let accepted = 2;
+    lifecycle_settle(inout lifecycle, accepted);
+    let mut signals = ChunkSeq::new[StreamFenceSignal]();
+    signals.push(StreamFenceSignal { stream: observed.queue, value: observed.value });
+    let mut retired = ChunkSeq::new[u64]();
+    match lifecycle_observe_stream_signals(
+        inout lifecycle,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in signals.as_slice(),
+        inout retired
+    ) {
+        Result::Ok(_) => readback == word && retired.try_get(0) == Option::Some(flight.ticket),
+        Result::Err(_) => false,
+    }
+}
+
+fn run_general_texture_readback(
+    word: u64,
+    clear: bool,
+    target: TextureSubresource,
+    in sdk_path: Str,
+    force_legacy_barriers: bool,
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier]
+) -> Result[(u64, ObservedQueueSignal), FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let footprint_bytes = 256;
+    let texel_bytes = 8;
+    let upload = 0;
+    let texture = 1;
+    let readback = 2;
+    let queue = 0;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUpload(word),
+        bytes: footprint_bytes
+    });
+    resources.push(BufferGraphResource {
+        allocation: if clear {
+            BufferGraphAllocation::BufferGraphRenderTarget(target)
+        } else {
+            BufferGraphAllocation::BufferGraphPlannedTexel(target)
+        },
+        bytes: texel_bytes
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: footprint_bytes
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    if clear {
+        let one_f32_bits = TEST_COLOR_ONE_BITS;
+        let two_f32_bits = 0x40000000;
+        passes.push(BufferGraphPass::BoundRenderTargetClear(BufferGraphRenderTargetClear {
+            queue: queue,
+            texture: texture,
+            red_bits: one_f32_bits,
+            green_bits: two_f32_bits,
+            blue_bits: 0,
+            alpha_bits: one_f32_bits
+        }));
+    } else {
+        passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+            queue: queue,
+            buffer: upload,
+            texture: texture,
+            direction: BufferGraphTextureDirection::BufferToTexture
+        }));
+    }
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: queue,
+        buffer: readback,
+        texture: texture,
+        direction: BufferGraphTextureDirection::TextureToBuffer
+    }));
+    let mut observed = ChunkSeq::new[ObservedQueueSignal]();
+    let value = if sdk_path.len() != 0 && !force_legacy_barriers {
+        let mut pass_indices = ChunkSeq::new[u64]();
+        pass_indices.push(0);
+        pass_indices.push(1);
+        let (word, timings) = execute_agility_profiled_transfer_graph(
+            LIFECYCLE_TEST_AGILITY_VERSION,
+            in sdk_path,
+            in pass_indices.as_slice(),
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in passes.as_slice(),
+            in commands,
+            in batches,
+            in barriers,
+            readback,
+            inout observed
+        )?;
+        if timings.len() != pass_indices.len() {
+            return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+        }
+        for i in 0..timings.len() {
+            let timing = match timings.try_get(i) {
+                Option::Some(timing) => timing,
+                Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+            };
+            if timing.pass_index != i
+                || timing.readback.begin_tick == 0
+                || timing.readback.end_tick < timing.readback.begin_tick
+                || timing.readback.ticks_per_second == 0
+            {
+                return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+            }
+        }
+        word
+    } else {
+        execute_agility_transfer_graph(
+            LIFECYCLE_TEST_AGILITY_VERSION,
+            in sdk_path,
+            force_legacy_barriers,
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in passes.as_slice(),
+            in commands,
+            in batches,
+            in barriers,
+            readback,
+            inout observed
+        )?
+    };
+    match observed.try_get(0) {
+        Option::Some(point) if observed.len() == 1 => Result::Ok((value, point)),
+        _ => Result::Err(FenceProbeError::UnsupportedCopyPlan),
+    }
+}
+
+fn run_general_buffer_readback(
+    word: u64,
+    bytes: u64,
+    split: bool,
+    in sdk_path: Str,
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier]
+) -> Result[(u64, ObservedQueueSignal), FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let upload = 0;
+    let intermediate = 1;
+    let readback = 2;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUpload(word),
+        bytes: bytes
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphDevice,
+        bytes: bytes
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: bytes
+    });
+    let mut passes = ChunkSeq::new[BufferGraphCopyPass]();
+    passes.push(BufferGraphCopyPass {
+        queue: 0,
+        source: upload,
+        destination: intermediate,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: bytes
+    });
+    if split {
+        let independent = wrapping_u32(resources.len());
+        resources.push(BufferGraphResource {
+            allocation: BufferGraphAllocation::BufferGraphDevice,
+            bytes: bytes
+        });
+        passes.push(BufferGraphCopyPass {
+            queue: 0,
+            source: upload,
+            destination: independent,
+            source_offset: 0,
+            destination_offset: 0,
+            bytes: bytes
+        });
+    }
+    passes.push(BufferGraphCopyPass {
+        queue: 0,
+        source: intermediate,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: bytes
+    });
+    let mut points = ChunkSeq::new[ObservedQueueSignal]();
+    let result = if sdk_path.len() == 0 {
+        execute_bound_buffer_copy_graph(
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in passes.as_slice(),
+            in commands,
+            in batches,
+            in barriers,
+            readback,
+            inout points
+        )
+    } else {
+        execute_agility_bound_buffer_copy_graph(
+            LIFECYCLE_TEST_AGILITY_VERSION,
+            in sdk_path,
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in passes.as_slice(),
+            in commands,
+            in batches,
+            in barriers,
+            readback,
+            inout points
+        )
+    };
+    let result = result?;
+    if sdk_path.len() != 0 {
+        let mut timed_passes = ChunkSeq::new[BufferGraphPass]();
+        for pass in passes.as_slice() {
+            timed_passes.push(BufferGraphPass::BoundBufferCopy(pass));
+        }
+        let readback_pass = wrapping_sub(timed_passes.len(), 1);
+        let mut timing_points = ChunkSeq::new[ObservedQueueSignal]();
+        let timing = execute_agility_timed_transfer_graph(
+            LIFECYCLE_TEST_AGILITY_VERSION,
+            in sdk_path,
+            readback_pass,
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in timed_passes.as_slice(),
+            in commands,
+            in batches,
+            in barriers,
+            readback,
+            inout timing_points
+        )?;
+        if timing.word != result
+            || timing.ticks_per_second == 0
+            || timing.begin_tick == 0
+            || timing.end_tick < timing.begin_tick
+            || timing_points.len() != points.len()
+        {
+            return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+        }
+    }
+    match points.try_get(0) {
+        Option::Some(point) if points.len() == 1 => Result::Ok((result, point)),
+        _ => Result::Err(FenceProbeError::QueueCompletionUncertain),
+    }
+}

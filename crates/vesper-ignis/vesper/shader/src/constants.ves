@@ -1,0 +1,287 @@
+//! Resolve module-level integer constants referenced by DXIL annotations.
+
+use self::bitstream::{
+    BLOCKINFO_BLOCK_ID,
+    BitcodeBlock,
+    BitcodeRecord,
+    BitstreamError,
+    BlockContents,
+    empty_block_info,
+    empty_contents,
+    read_block_info,
+    read_block_with_info,
+    read_local_block,
+};
+
+const CONSTANTS_BLOCK_ID: u64 = 11;
+const TYPE_BLOCK_ID: u64 = 17;
+const TYPE_NUM_ENTRIES: u64 = 1;
+const TYPE_INTEGER: u64 = 7;
+const TYPE_FLOAT: u64 = 3;
+const TYPE_DOUBLE: u64 = 4;
+const TYPE_HALF: u64 = 10;
+const TYPE_VECTOR: u64 = 12;
+const TYPE_STRUCT_ANON: u64 = 18;
+const TYPE_STRUCT_NAME: u64 = 19;
+const TYPE_STRUCT_NAMED: u64 = 20;
+const HALF_BITS: u64 = 16;
+const FLOAT_BITS: u64 = 32;
+const DOUBLE_BITS: u64 = 64;
+const LAST_DXIL_TYPE_CODE: u64 = 21;
+const MODULE_GLOBAL: u64 = 7;
+const MODULE_FUNCTION: u64 = 8;
+const MODULE_ALIAS: u64 = 9;
+const MODULE_PURGE_VALUES: u64 = 10;
+const CONST_SET_TYPE: u64 = 1;
+const CONST_NULL: u64 = 2;
+const CONST_INTEGER: u64 = 4;
+const LAST_DXIL_CONSTANT_CODE: u64 = 23;
+const MAX_INTEGER_BITS: u64 = 64;
+
+pub copy enum ConstantError {
+    InvalidTable,
+    InvalidType,
+    InvalidValue,
+}
+
+copy struct Value {
+    type_id: u64,
+    integer: Option[u64],
+}
+
+pub struct IntegerConstants {
+    values: ChunkSeq[Value],
+    types: BlockContents,
+    type_rows: ChunkSeq[u64],
+}
+
+pub copy struct ScalarShape {
+    pub bits: u64,
+    pub lanes: u64,
+}
+
+fn record_at(in block: BlockContents, index: u64) -> BitcodeRecord eff [Fail[ConstantError]] {
+    match block.records.try_get(index) {
+        Option::Some(record) => record,
+        Option::None => Fail::raise(ConstantError::InvalidTable),
+    }
+}
+
+fn operand(
+    in block: BlockContents,
+    record: BitcodeRecord,
+    i: u64
+) -> u64 eff [Fail[ConstantError]] {
+    if i >= record.operand_count {
+        return Fail::raise(ConstantError::InvalidTable);
+    }
+    match block.operands.try_get(wrapping_add(record.first_operand, i)) {
+        Option::Some(value) => value,
+        Option::None => Fail::raise(ConstantError::InvalidTable),
+    }
+}
+
+fn one_operand(in block: BlockContents, record: BitcodeRecord) -> u64 eff [Fail[ConstantError]] {
+    if record.operand_count != 1 {
+        return Fail::raise(ConstantError::InvalidTable);
+    }
+    operand(in block, record, 0)
+}
+
+fn index_types(
+    in block: BlockContents,
+    inout rows: ChunkSeq[u64],
+    inout widths: ChunkSeq[u64]
+) eff [Fail[ConstantError]] {
+    let count = record_at(in block, 0);
+    if count.code != TYPE_NUM_ENTRIES {
+        return Fail::raise(ConstantError::InvalidTable);
+    }
+    let count = one_operand(in block, count);
+    for i in 1..block.records.len() {
+        let record = record_at(in block, i);
+        if record.code == TYPE_INTEGER {
+            rows.push(i);
+            widths.push(one_operand(in block, record));
+        } else if record.code != TYPE_STRUCT_NAME {
+            if record.code <= TYPE_NUM_ENTRIES || record.code > LAST_DXIL_TYPE_CODE {
+                return Fail::raise(ConstantError::InvalidTable);
+            }
+            rows.push(i);
+            widths.push(0);
+        }
+    }
+    if widths.len() != count {
+        return Fail::raise(ConstantError::InvalidTable);
+    }
+}
+
+fn append_constants(
+    in block: BlockContents,
+    in widths: ChunkSeq[u64],
+    inout values: ChunkSeq[Value]
+) eff [Fail[ConstantError]] {
+    let mut current_type: Option[u64] = Option::None;
+    for i in 0..block.records.len() {
+        let record = record_at(in block, i);
+        if record.code == CONST_SET_TYPE {
+            let id = one_operand(in block, record);
+            if id >= widths.len() {
+                return Fail::raise(ConstantError::InvalidType);
+            }
+            current_type = Option::Some(id);
+        } else {
+            let id = match current_type {
+                Option::Some(id) => id,
+                Option::None => return Fail::raise(ConstantError::InvalidType),
+            };
+            if record.code < CONST_NULL || record.code > LAST_DXIL_CONSTANT_CODE {
+                return Fail::raise(ConstantError::InvalidTable);
+            }
+            let width = widths.try_get(id).unwrap_or(0);
+            let mut integer: Option[u64] = Option::None;
+            if width != 0 && width <= MAX_INTEGER_BITS {
+                if record.code == CONST_NULL && record.operand_count == 0 {
+                    integer = Option::Some(0);
+                } else if record.code == CONST_INTEGER {
+                    let encoded = one_operand(in block, record);
+                    let value = wrapping_shr_u64(encoded, 1);
+                    // Offsets, sizes and tags use nonnegative constants.
+                    if (encoded & 1) == 0
+                        && (width == MAX_INTEGER_BITS
+                            || wrapping_shr_u64(value, wrapping_u32(width)) == 0)
+                    {
+                        integer = Option::Some(value);
+                    }
+                }
+            }
+            values.push(Value { type_id: id, integer: integer });
+        }
+    }
+}
+
+pub fn read_integer_constants(
+    in bytes: Slice[u8],
+    module_block: BitcodeBlock
+) -> IntegerConstants eff [Fail[BitstreamError], Fail[ConstantError]] {
+    let module = read_local_block(in bytes, module_block);
+    let mut info = empty_block_info();
+    let mut widths = ChunkSeq::new[u64]();
+    let mut types = empty_contents();
+    let mut type_rows = ChunkSeq::new[u64]();
+    let mut have_types = false;
+    let mut values = ChunkSeq::new[Value]();
+    let mut scanned = 0;
+    for i in 0..module.children.len() {
+        let child = match module.children.try_get(i) {
+            Option::Some(child) => child,
+            Option::None => return Fail::raise(ConstantError::InvalidTable),
+        };
+        for j in scanned..child.preceding_records {
+            let record = record_at(in module, j);
+            if record.code == MODULE_GLOBAL
+                || record.code == MODULE_FUNCTION
+                || record.code == MODULE_ALIAS
+            {
+                // These occupy a value ID but are never integer literals.
+                values.push(Value { type_id: 0, integer: Option::None });
+            } else if record.code == MODULE_PURGE_VALUES {
+                return Fail::raise(ConstantError::InvalidTable);
+            }
+        }
+        scanned = child.preceding_records;
+        if child.id == BLOCKINFO_BLOCK_ID {
+            read_block_info(in bytes, child.block, inout info);
+        } else if child.id == TYPE_BLOCK_ID {
+            if have_types {
+                return Fail::raise(ConstantError::InvalidTable);
+            }
+            types = read_block_with_info(in bytes, child.block, in info, child.id);
+            index_types(in types, inout type_rows, inout widths);
+            have_types = true;
+        } else if child.id == CONSTANTS_BLOCK_ID {
+            let block = read_block_with_info(in bytes, child.block, in info, child.id);
+            append_constants(in block, in widths, inout values);
+        }
+    }
+    IntegerConstants { values: values, types: types, type_rows: type_rows }
+}
+
+fn type_at(in constants: IntegerConstants, id: u64) -> BitcodeRecord eff [Fail[ConstantError]] {
+    match constants.type_rows.try_get(id) {
+        Option::Some(row) => record_at(in constants.types, row),
+        Option::None => Fail::raise(ConstantError::InvalidType),
+    }
+}
+
+pub fn struct_field_count(
+    in constants: IntegerConstants,
+    type_id: u64
+) -> u64 eff [Fail[ConstantError]] {
+    let record = type_at(in constants, type_id);
+    if (record.code != TYPE_STRUCT_ANON && record.code != TYPE_STRUCT_NAMED)
+        || record.operand_count == 0
+    {
+        return Fail::raise(ConstantError::InvalidType);
+    }
+    // The first operand describes packing, followed by the field type IDs.
+    wrapping_sub(record.operand_count, 1)
+}
+
+fn scalar_bits(
+    in constants: IntegerConstants,
+    record: BitcodeRecord
+) -> u64 eff [Fail[ConstantError]] {
+    if record.code == TYPE_INTEGER {
+        return one_operand(in constants.types, record);
+    }
+    if record.code == TYPE_HALF {
+        return HALF_BITS;
+    }
+    if record.code == TYPE_FLOAT {
+        return FLOAT_BITS;
+    }
+    if record.code == TYPE_DOUBLE {
+        return DOUBLE_BITS;
+    }
+    Fail::raise(ConstantError::InvalidType)
+}
+
+/// Reads the actual LLVM lane count and scalar bit width of a struct field.
+pub fn struct_field_shape(
+    in constants: IntegerConstants,
+    type_id: u64,
+    field: u64
+) -> ScalarShape eff [Fail[ConstantError]] {
+    if field >= struct_field_count(in constants, type_id) {
+        return Fail::raise(ConstantError::InvalidType);
+    }
+    let record = type_at(in constants, type_id);
+    let field_id = operand(in constants.types, record, wrapping_add(field, 1));
+    let field_type = type_at(in constants, field_id);
+    if field_type.code == TYPE_VECTOR {
+        let lanes = operand(in constants.types, field_type, 0);
+        let element = type_at(in constants, operand(in constants.types, field_type, 1));
+        return ScalarShape { bits: scalar_bits(in constants, element), lanes: lanes };
+    }
+    ScalarShape { bits: scalar_bits(in constants, field_type), lanes: 1 }
+}
+
+pub fn integer_value(
+    in constants: IntegerConstants,
+    type_id: u64,
+    id: u64
+) -> u64 eff [Fail[ConstantError]] {
+    match constants.values.try_get(id) {
+        Option::Some(value) => {
+            if value.type_id == type_id {
+                match value.integer {
+                    Option::Some(number) => return number,
+                    Option::None => {},
+                }
+            }
+        },
+        Option::None => {},
+    }
+    Fail::raise(ConstantError::InvalidValue)
+}

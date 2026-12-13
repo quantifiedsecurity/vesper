@@ -1,0 +1,297 @@
+//! Budgeted leases for 64 KiB placed-resource slots. One pool per live native heap.
+use self::{
+    FencePoint, RequestId, LoadObservation, LoadOutcome, LoadDeferred, EvictionDeferred,
+    ResidencyError, track_submitted_load, finish_load, descriptor_for_submission, evict_after_fences
+};
+
+pub const TILE_BYTES: u64 = 65536;
+const FREE: u64 = 0;
+const LAST_GENERATION: u64 = 18446744073709551615;
+
+pub struct VramTilePool {
+    heap: u64,
+    slots: SlotLedger,
+}
+
+/// A generation identifies one use of a placed slot. The enclosing pool
+/// owns the heap identity and checks completion before releasing the slot.
+pub struct SlotLedger {
+    limit: u64,
+    sequence: u64,
+    owners: ChunkSeq[u64],
+}
+
+copy struct Allocation {
+    heap: u64,
+    slot: u64,
+    generation: u64,
+}
+
+pub linear struct PendingTileLoad[T] {
+    allocation: Allocation,
+    load: self::PendingTileLoad,
+}
+
+pub linear struct ResidentAsset[T] {
+    allocation: Allocation,
+    asset: self::ResidentAsset,
+}
+
+pub copy struct BindlessSrv[T] {
+    pub index: u32,
+}
+
+pub linear struct RetiredFenceReceipt {
+    allocation: Allocation,
+}
+
+pub enum TileCompletion[T] {
+    PoolLoaded(ResidentAsset[T]),
+    PoolWaiting(ResidencyError, PendingTileLoad[T]),
+    PoolFailed(i32, RetiredFenceReceipt),
+}
+
+pub fn slot_ledger(limit: u64) -> SlotLedger {
+    SlotLedger { limit: limit, sequence: 0, owners: ChunkSeq::new[u64]() }
+}
+
+/// Allocate ownership records at heap creation, before frame submission.
+pub fn fixed_slot_ledger(limit: u64) -> SlotLedger {
+    let mut slots = slot_ledger(limit);
+    for _ in 0..limit {
+        slots.owners.push(FREE);
+    }
+    slots
+}
+
+pub fn slot_owner(in slots: SlotLedger, index: u64) -> u64 {
+    match slots.owners.try_get(index) {
+        Option::Some(owner) => owner,
+        Option::None => FREE,
+    }
+}
+
+pub fn claim_slot(inout slots: SlotLedger, index: u64) -> Option[u64] {
+    if index >= slots.limit
+        || slots.sequence >= wrapping_sub(LAST_GENERATION, 1)
+        || slot_owner(in slots, index) != FREE
+    {
+        return Option::None;
+    }
+    while slots.owners.len() <= index {
+        slots.owners.push(FREE);
+    }
+    slots.sequence = wrapping_add(slots.sequence, 1);
+    slots.owners.try_set(index, slots.sequence);
+    Option::Some(slots.sequence)
+}
+
+pub fn release_slot(inout slots: SlotLedger, index: u64, generation: u64) -> bool {
+    if generation == FREE || slot_owner(in slots, index) != generation {
+        return false;
+    }
+    slots.owners.try_set(index, FREE);
+    true
+}
+
+pub fn slots_busy(in slots: SlotLedger) -> bool {
+    for i in 0..slots.owners.len() {
+        if slot_owner(in slots, i) != FREE {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn tile_pool(heap: u64, budget_bytes: u64) -> VramTilePool {
+    VramTilePool { heap: heap, slots: slot_ledger(budget_bytes / TILE_BYTES) }
+}
+
+pub fn reserve_tile[T](
+    inout pool: VramTilePool,
+    request: RequestId,
+    fence: FencePoint,
+    srv: u32
+) -> Option[PendingTileLoad[T]] {
+    if pool.heap == 0 || fence.value == 0 || fence.value == LAST_GENERATION {
+        return Option::None;
+    }
+    let mut slot = pool.slots.owners.len();
+    for i in 0..pool.slots.owners.len() {
+        if pool.slots.owners.try_get(i) == Option::Some(FREE) {
+            slot = i;
+            break;
+        }
+    }
+    let Option::Some(generation) = claim_slot(inout pool.slots, slot) else {
+        return Option::None;
+    };
+    let allocation = Allocation { heap: pool.heap, slot: slot, generation: generation };
+    Option::Some(PendingTileLoad {
+        allocation: allocation,
+        load: track_submitted_load(request, fence, slot, srv)
+    })
+}
+
+pub fn placement_offset[T](in pending: PendingTileLoad[T]) -> u64 {
+    wrapping_mul(pending.allocation.slot, TILE_BYTES)
+}
+
+pub fn complete_tile[T](
+    sink pending: PendingTileLoad[T],
+    observation: LoadObservation
+) -> TileCompletion[T] {
+    let PendingTileLoad { allocation, load } = pending;
+    match finish_load(sink load, observation) {
+        Result::Ok(LoadOutcome::Ready(asset)) =>
+            TileCompletion::PoolLoaded(ResidentAsset { allocation: allocation, asset: asset }),
+        Result::Ok(LoadOutcome::TileLoadFailed(failure)) =>
+            TileCompletion::PoolFailed(
+                failure.hresult,
+                RetiredFenceReceipt { allocation: allocation }
+            ),
+        Result::Err(deferred) => {
+            let LoadDeferred { reason, pending } = deferred;
+            TileCompletion::PoolWaiting(
+                reason,
+                PendingTileLoad { allocation: allocation, load: pending }
+            )
+        },
+    }
+}
+
+pub fn tile_srv[T](
+    inout tile: ResidentAsset[T],
+    fence: FencePoint
+) -> Result[BindlessSrv[T], ResidencyError] {
+    let index = descriptor_for_submission(inout tile.asset, fence)?;
+    Result::Ok(BindlessSrv { index: index })
+}
+
+pub fn retire_tile[T](
+    sink tile: ResidentAsset[T],
+    in observations: Slice[FencePoint]
+) -> Result[RetiredFenceReceipt, ResidentAsset[T]] {
+    let ResidentAsset { allocation, asset } = tile;
+    match evict_after_fences(sink asset, in observations) {
+        Result::Ok(_) => Result::Ok(RetiredFenceReceipt { allocation: allocation }),
+        Result::Err(deferred) => {
+            let EvictionDeferred { reason: _, resident } = deferred;
+            Result::Err(ResidentAsset { allocation: allocation, asset: resident })
+        },
+    }
+}
+
+pub fn reclaim_verified_slot(
+    inout pool: VramTilePool,
+    sink receipt: RetiredFenceReceipt
+) -> Result[Unit, RetiredFenceReceipt] {
+    let RetiredFenceReceipt { allocation } = receipt;
+    if pool.heap != allocation.heap
+        || !release_slot(inout pool.slots, allocation.slot, allocation.generation)
+    {
+        return Result::Err(RetiredFenceReceipt { allocation: allocation });
+    }
+    Result::Ok(())
+}
+
+test {
+    // @case stale_slot_generation()
+    fn stale_slot_generation() -> bool {
+        let mut slots = fixed_slot_ledger(3);
+        let Option::Some(first) = claim_slot(inout slots, 2) else {
+            return false;
+        };
+        if claim_slot(inout slots, 2) != Option::None
+            || claim_slot(inout slots, 3) != Option::None
+            || release_slot(inout slots, 0, first)
+            || !release_slot(inout slots, 2, first)
+        {
+            return false;
+        }
+        let Option::Some(second) = claim_slot(inout slots, 2) else {
+            return false;
+        };
+        second != first
+            && !release_slot(inout slots, 2, first)
+            && slots_busy(in slots)
+            && release_slot(inout slots, 2, second)
+            && !slots_busy(in slots)
+    }
+
+    fn abandon(sink proof: RetiredFenceReceipt) {
+        let RetiredFenceReceipt { allocation: _ } = proof;
+    }
+    fn cancel(sink pending: PendingTileLoad[u32]) {
+        let PendingTileLoad { allocation: _, load } = pending;
+        self::quarantine_load(sink load);
+    }
+    // @case budget_and_reuse()
+    fn budget_and_reuse() -> bool {
+        let mut pool = tile_pool(7, 90000);
+        let request = RequestId { queue: 1, status_slot: 2, generation: 3 };
+        let fence = FencePoint { runtime: 1, timeline: 2, value: 4 };
+        let load = match reserve_tile[u32](inout pool, request, fence, 8) {
+            Option::Some(load) => load,
+            Option::None => return false,
+        };
+        let aligned = placement_offset(in load) == 0;
+        let observation = LoadObservation {
+            request: request,
+            fence: fence,
+            status: self::StorageStatus::StorageComplete(0)
+        };
+        let mut tile = match complete_tile(sink load, observation) {
+            TileCompletion::PoolLoaded(tile) => tile,
+            TileCompletion::PoolWaiting(_, pending) => {
+                cancel(sink pending);
+                return false;
+            },
+            TileCompletion::PoolFailed(_, proof) => {
+                abandon(sink proof);
+                return false;
+            },
+        };
+        let consumer = FencePoint { runtime: 1, timeline: 5, value: 6 };
+        let bound = match tile_srv(inout tile, consumer) {
+            Result::Ok(view) => view.index == 8,
+            _ => false,
+        };
+        let mut points = ChunkSeq::new[FencePoint]();
+        let waiting = match retire_tile(sink tile, in points.as_slice()) {
+            Result::Err(tile) => tile,
+            Result::Ok(proof) => {
+                abandon(sink proof);
+                return false;
+            },
+        };
+        let full = match reserve_tile[u32](inout pool, request, fence, 9) {
+            Option::None => true,
+            Option::Some(pending) => {
+                cancel(sink pending);
+                false
+            },
+        };
+        points.push(consumer);
+        let receipt = match retire_tile(sink waiting, in points.as_slice()) {
+            Result::Ok(receipt) => receipt,
+            Result::Err(live) => {
+                let ResidentAsset { allocation: _, asset } = live;
+                self::quarantine_resident(sink asset);
+                return false;
+            },
+        };
+        let mut other = tile_pool(9, TILE_BYTES);
+        let proof = match reclaim_verified_slot(inout other, sink receipt) {
+            Result::Err(proof) => proof,
+            Result::Ok(_) => return false,
+        };
+        match reclaim_verified_slot(inout pool, sink proof) {
+            Result::Ok(_) => aligned && bound && full && !slots_busy(in pool.slots),
+            Result::Err(proof) => {
+                abandon(sink proof);
+                false
+            },
+        }
+    }
+}

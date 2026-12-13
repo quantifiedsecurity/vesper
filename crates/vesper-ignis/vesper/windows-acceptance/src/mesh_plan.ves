@@ -1,0 +1,194 @@
+//! Exercises mesh dispatch through the native plan's direct and copy queues.
+
+use @vesper/ignis-windows::{
+    BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphMeshWorkGraphPass, BufferGraphPass,
+    BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource, BufferGraphTextureCopy,
+    BufferGraphTextureDirection, CopyPlanBarrier, CopyPlanCommand, MeshWorkGraphExtent,
+    NativeWorkGraph, ObservedQueueSignal, ShaderDeliveryError, TextureSubresource,
+    execute_native_mesh_render_target_plan
+};
+
+const WAIT: u32 = 0;
+const BARRIERS: u32 = 1;
+const EXECUTE: u32 = 2;
+const SIGNAL: u32 = 3;
+const DRAW_SYNC: u32 = 0x40;
+const NO_ACCESS: u32 = 0x80000000;
+const DRAW_ACCESS: u32 = 0x8;
+const COPY_SYNC: u32 = 0x200;
+const COPY_SOURCE_ACCESS: u32 = 0x800;
+const TEXEL_BYTES: u64 = 8;
+const COPY_ROW_ALIGNMENT: u64 = 256;
+
+pub fn verify_mesh_plan(
+    inout graph: NativeWorkGraph,
+    in records: Slice[u8],
+    record_count: u32,
+    extent: MeshWorkGraphExtent,
+    expected_first: u64,
+    expected_last: u64
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let direct = 0;
+    let copy = 1;
+    let target = 0;
+    let readback = 1;
+    let before_draw = 0;
+    let before_copy = 2;
+    let wait_for_draw = 4;
+    let copy_done = 6;
+    let terminal = 1;
+    let pixels = wrapping_mul(widen_u64(extent.width), widen_u64(extent.height));
+    let row_bytes = wrapping_mul(widen_u64(extent.width), TEXEL_BYTES);
+    let mask = wrapping_sub(COPY_ROW_ALIGNMENT, 1);
+    let row_pitch = wrapping_add(row_bytes, mask) & ~mask;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphRenderTarget(TextureSubresource {
+            mip: 1,
+            slice: 1
+        }),
+        bytes: wrapping_mul(pixels, TEXEL_BYTES)
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: wrapping_mul(row_pitch, widen_u64(extent.height))
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundMeshWorkGraph(BufferGraphMeshWorkGraphPass {
+        queue: direct,
+        texture: target
+    }));
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: copy,
+        buffer: readback,
+        texture: target,
+        direction: BufferGraphTextureDirection::TextureToBuffer
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: direct, tag: BARRIERS, a: before_draw, b: 1 });
+    commands.push(CopyPlanCommand { queue: direct, tag: EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: direct, tag: BARRIERS, a: before_copy, b: 1 });
+    commands.push(CopyPlanCommand { queue: direct, tag: SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand { queue: copy, tag: WAIT, a: widen_u64(direct), b: terminal });
+    commands.push(CopyPlanCommand { queue: copy, tag: EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: copy, tag: SIGNAL, a: 0, b: terminal });
+    let mut batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    batches
+        .push(BufferGraphBarrierBatch { command: before_draw, queue: direct, first: 0, count: 1 });
+    batches
+        .push(BufferGraphBarrierBatch { command: before_copy, queue: direct, first: 1, count: 1 });
+    let mut barriers = ChunkSeq::new[CopyPlanBarrier]();
+    barriers.push(CopyPlanBarrier {
+        texture: true,
+        resource: target,
+        sync_before: 0,
+        sync_after: DRAW_SYNC,
+        access_before: NO_ACCESS,
+        access_after: DRAW_ACCESS
+    });
+    barriers.push(CopyPlanBarrier {
+        texture: true,
+        resource: target,
+        sync_before: DRAW_SYNC,
+        sync_after: 0,
+        access_before: DRAW_ACCESS,
+        access_after: NO_ACCESS
+    });
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let common = barriers
+        .try_get(1)
+        .unwrap_or(CopyPlanBarrier {
+            texture: true,
+            resource: target,
+            sync_before: DRAW_SYNC,
+            sync_after: 0,
+            access_before: DRAW_ACCESS,
+            access_after: NO_ACCESS
+        });
+    let mut wrong = common;
+    wrong.sync_after = COPY_SYNC;
+    wrong.access_after = COPY_SOURCE_ACCESS;
+    barriers.try_set(1, wrong);
+    let invalid_layout = execute_native_mesh_render_target_plan(
+        inout graph,
+        in records,
+        record_count,
+        extent,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    );
+    if let Result::Err(ShaderDeliveryError::DeliveryInvalidInput) = invalid_layout {
+        if signals.len() != 0 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    barriers.try_set(1, common);
+    commands
+        .try_set(wait_for_draw, CopyPlanCommand { queue: copy, tag: SIGNAL, a: 0, b: terminal });
+    commands.try_set(
+        copy_done,
+        CopyPlanCommand { queue: copy, tag: SIGNAL, a: 0, b: wrapping_add(terminal, 1) }
+    );
+    let missing_wait = execute_native_mesh_render_target_plan(
+        inout graph,
+        in records,
+        record_count,
+        extent,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    );
+    if let Result::Err(ShaderDeliveryError::DeliveryInvalidInput) = missing_wait {
+        if signals.len() != 0 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    commands.try_set(
+        wait_for_draw,
+        CopyPlanCommand { queue: copy, tag: WAIT, a: widen_u64(direct), b: terminal }
+    );
+    commands.try_set(copy_done, CopyPlanCommand { queue: copy, tag: SIGNAL, a: 0, b: terminal });
+    let Result::Ok(result) = execute_native_mesh_render_target_plan(
+        inout graph,
+        in records,
+        record_count,
+        extent,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    ) else {
+        return false;
+    };
+    result.len() == pixels
+        && result.try_get(0) == Option::Some(expected_first)
+        && result.try_get(wrapping_sub(pixels, 1)) == Option::Some(expected_last)
+        && signals.try_get(0)
+            == Option::Some(ObservedQueueSignal { queue: direct, value: terminal })
+        && signals.try_get(1) == Option::Some(ObservedQueueSignal { queue: copy, value: terminal })
+}

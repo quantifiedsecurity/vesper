@@ -1,0 +1,215 @@
+//! Offline pipeline database publication for verified Forge shaders.
+
+use @vesper/ignis-shader::cache::{VerifiedShader, shader_key_digest, verified_shader_key};
+use @vesper/ignis-windows::{
+    store_verified_compute_shader_database, store_verified_graphics_shader_database
+};
+use @vesper/json-doc::json::{put, put_u64};
+use @vesper-std/fs::{
+    IoError, create_dir, create_dir_all, is_file_path, process_id, remove_dir_all, rename
+};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-std/process::{
+    ProcCommand, arg as process_arg, command_path, null, release, spawn, stdin_stream, stdio,
+    stdout_stream, wait
+};
+
+const IGNIS_AGILITY_SDK: u32 = 620;
+const IDENTITY_FIELD_SEPARATOR: u8 = 0;
+const PIPELINE_CACHE_DIRECTORY: Str = "pipelines";
+const PIPELINE_DATABASE_NAME: Str = "shader.psdb";
+const STATE_OBJECT_DATABASE_NAME: Str = "shader.sodb";
+
+pub struct OfflineDelivery {
+    pub sdk_path: String,
+    pub compiler: String,
+    pub app_id: String,
+    pub application: String,
+    pub executable: String,
+    pub adapter: String,
+}
+
+pub enum OfflinePipeline {
+    Compute(VerifiedShader),
+    Graphics(VerifiedShader, VerifiedShader),
+}
+
+fn join_path(in parent: Str, in name: Str) -> String {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in parent.as_bytes());
+    put(inout bytes, in "/");
+    bytes.extend(in name.as_bytes());
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(path) => path,
+        Option::None => "",
+    }
+}
+
+fn append_shader_key(in shader: VerifiedShader, inout bytes: ChunkSeq[u8]) {
+    let mut key = String::new();
+    digest_hex(shader_key_digest(verified_shader_key(in shader)), inout key);
+    bytes.extend(in key.as_bytes());
+}
+
+fn cache_filename(in config: OfflineDelivery, in pipeline: OfflinePipeline) -> String {
+    let mut bytes = ChunkSeq::new[u8]();
+    match pipeline {
+        OfflinePipeline::Compute(shader) => append_shader_key(in shader, inout bytes),
+        OfflinePipeline::Graphics(vertex, pixel) => {
+            append_shader_key(in vertex, inout bytes);
+            append_shader_key(in pixel, inout bytes);
+        },
+    };
+    bytes.push(IDENTITY_FIELD_SEPARATOR);
+    bytes.extend(in config.app_id.as_bytes());
+    bytes.push(IDENTITY_FIELD_SEPARATOR);
+    bytes.extend(in config.application.as_bytes());
+    bytes.push(IDENTITY_FIELD_SEPARATOR);
+    bytes.extend(in config.executable.as_bytes());
+    bytes.push(IDENTITY_FIELD_SEPARATOR);
+    bytes.extend(in config.adapter.as_bytes());
+    bytes.push(IDENTITY_FIELD_SEPARATOR);
+    bytes.extend(in config.sdk_path.as_bytes());
+    bytes.push(IDENTITY_FIELD_SEPARATOR);
+    bytes.extend(in config.compiler.as_bytes());
+    let mut filename = String::new();
+    digest_hex(blake3(in bytes.as_slice()), inout filename);
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in filename.as_bytes());
+    put(inout result, in ".psdb");
+    match String::from_utf8(in result.as_slice()) {
+        Option::Some(path) => path,
+        Option::None => "",
+    }
+}
+
+fn run_offline_compiler(sink command: ProcCommand) -> bool eff [Ffi[StdProcess]] {
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    let status = wait(inout child);
+    release(sink child);
+    match status {
+        Result::Ok(status) => status.exited && status.code == 0,
+        Result::Err(_) => false,
+    }
+}
+
+fn build_pipeline_database(
+    in config: OfflineDelivery,
+    sink pipeline: OfflinePipeline,
+    in stage: Str,
+    in destination: Str
+) -> Result[Unit, String] eff [Ffi[IgnisWin32], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let sodb = join_path(in stage, in STATE_OBJECT_DATABASE_NAME);
+    let psdb = join_path(in stage, in PIPELINE_DATABASE_NAME);
+    let staged = match pipeline {
+        OfflinePipeline::Compute(shader) =>
+            store_verified_compute_shader_database(
+                IGNIS_AGILITY_SDK,
+                in config.sdk_path.as_str(),
+                in sodb.as_str(),
+                sink shader
+            ),
+        OfflinePipeline::Graphics(vertex, pixel) =>
+            store_verified_graphics_shader_database(
+                IGNIS_AGILITY_SDK,
+                in config.sdk_path.as_str(),
+                in sodb.as_str(),
+                sink vertex,
+                sink pixel
+            ),
+    };
+    if let Result::Err(_) = staged {
+        return Result::Err("cannot stage the pipeline state object");
+    }
+    let mut identity = command_path(in config.compiler.as_bytes());
+    stdio(inout identity, stdin_stream(), null());
+    stdio(inout identity, stdout_stream(), null());
+    process_arg(inout identity, in "set-identity");
+    process_arg(inout identity, in sodb.as_str());
+    process_arg(inout identity, in "--app-id");
+    process_arg(inout identity, in config.app_id.as_str());
+    process_arg(inout identity, in "--name");
+    process_arg(inout identity, in config.application.as_str());
+    process_arg(inout identity, in "--exe-filename");
+    process_arg(inout identity, in config.executable.as_str());
+    process_arg(inout identity, in "--app-version");
+    process_arg(inout identity, in "0x1");
+    process_arg(inout identity, in "--engine");
+    process_arg(inout identity, in "Ignis");
+    process_arg(inout identity, in "--engine-version");
+    process_arg(inout identity, in "0x1");
+    if !run_offline_compiler(sink identity) {
+        return Result::Err("cannot set the state object database identity");
+    }
+    let mut compile = command_path(in config.compiler.as_bytes());
+    stdio(inout compile, stdin_stream(), null());
+    stdio(inout compile, stdout_stream(), null());
+    process_arg(inout compile, in "compile");
+    process_arg(inout compile, in "--adapter");
+    process_arg(inout compile, in config.adapter.as_str());
+    process_arg(inout compile, in "--single-threaded");
+    process_arg(inout compile, in sodb.as_str());
+    process_arg(inout compile, in psdb.as_str());
+    if !run_offline_compiler(sink compile) || !is_file_path(in psdb.as_bytes()) {
+        return Result::Err("offline pipeline database compilation failed");
+    }
+    rename(in psdb.as_str(), in destination);
+    Result::Ok(())
+}
+
+pub fn publish_pipeline_psdb(
+    in config: OfflineDelivery,
+    sink pipeline: OfflinePipeline,
+    in cache: Str,
+    index: u64
+) -> Result[String, String] eff [Ffi[IgnisWin32], Ffi[StdFs], Ffi[StdProcess]] {
+    let pipeline_cache = join_path(in cache, in PIPELINE_CACHE_DIRECTORY);
+    let name = cache_filename(in config, in pipeline);
+    let destination = join_path(in pipeline_cache.as_str(), in name.as_str());
+    let mut stage_name = ChunkSeq::new[u8]();
+    put(inout stage_name, in ".staging-");
+    put_u64(inout stage_name, widen_u64(process_id()));
+    put(inout stage_name, in "-");
+    put_u64(inout stage_name, index);
+    let Option::Some(stage_name) = String::from_utf8(in stage_name.as_slice()) else {
+        return Result::Err("cannot encode the pipeline database staging directory");
+    };
+    let stage = join_path(in pipeline_cache.as_str(), in stage_name.as_str());
+    let created = handle Fail[IoError] in {
+        create_dir_all(in pipeline_cache.as_str());
+        create_dir(in stage.as_str());
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !created {
+        return Result::Err("cannot create the pipeline database staging directory");
+    }
+    let result = handle Fail[IoError] in {
+        build_pipeline_database(
+            in config,
+            sink pipeline,
+            in stage.as_str(),
+            in destination.as_str()
+        )
+    } with {
+        return value => value,
+        raise(_, _) => Result::Err("cannot publish the pipeline database"),
+    };
+    let clean = handle Fail[IoError] in {
+        remove_dir_all(in stage.as_str());
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    match result {
+        Result::Ok(_) if clean => Result::Ok(destination),
+        Result::Ok(_) => Result::Err("cannot remove the pipeline database staging directory"),
+        Result::Err(error) => Result::Err(error),
+    }
+}

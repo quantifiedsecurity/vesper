@@ -21,21 +21,28 @@ use self::arithmetic::{
     shift_count_guard, shift_direction, shift_term
 };
 use self::build::{
-    B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_PARTIAL, OP_ADD, OP_BIT_AND, OP_BIT_OR,
-    OP_BIT_XOR, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT,
-    OP_MOD, OP_MUL, OP_SUB, P_BIND, P_BOOL, P_CTOR, P_INT, P_STRING, P_TUPLE, P_WILD, S_BIND, S_LET,
-    SYNC, T_APP, T_ARROW, T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH, T_NAT, T_PRODUCT,
-    T_PROJECT, T_REF, T_STRING, T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG, put_decimal
+    B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DEF, K_PARTIAL, P_NAT, OP_ADD, OP_BIT_AND,
+    OP_BIT_OR, OP_BIT_XOR, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT,
+    OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BIND, P_BOOL, P_CTOR, P_INT, P_STRING, P_TUPLE, P_WILD,
+    S_BIND, S_LET, SYNC, T_APP, T_ARROW, T_ASCRIBE, T_BOOL, T_DO, T_FUN, T_IF, T_MATCH, T_NAT,
+    T_PRODUCT, T_PROJECT, T_REF, T_STRING, T_TUPLE, T_UNARY, T_UPDATE, U_BOOL_NOT, U_NEG,
+    put_decimal
 };
 use self::ty::{emit_ty, primitive, spells, ty_check};
 use self::fn_input::{Fns, Sig, SigParam};
 use self::cfg::{
-    ARG_WORDS, EFFECT_SEPARATOR, Fun, NONE32, NONE64, arg_at, arm_bindings, block_has, block_params,
-    fun, liveness, checked_arithmetic_overflow, checked_narrowing, checked_zero_divisor, row_aborts,
-    call_bindings, call_capability, matching_effect, instruction_failure, row_operation,
-    conversion_opcode, is_replace, machine_integer, pattern_end, reachable_blocks, set_next, takes
+    ArrayOp, array_op, ARG_WORDS, EFFECT_SEPARATOR, Fun, NONE32, NONE64, arg_at, arm_bindings,
+    block_has, block_params, fun, liveness, checked_arithmetic_overflow, checked_narrowing,
+    checked_zero_divisor, row_aborts, call_bindings, call_capability, matching_effect,
+    instruction_failure, row_operation, conversion_opcode, is_replace, machine_integer, pattern_end,
+    reachable_blocks, set_next, takes
 };
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use self::build::T;
+use self::tm::{
+    binary, get, gapp1, gapp2, gapp3, ite, nat_u64 as term_nat, project_fixed, unit as term_unit
+};
+use self::arithmetic::decide;
 
 pub const LOOP_REFUSAL: Str = "Lean extraction requires a pure CFG for iterative control flow and a tail expression for returns";
 const GENERATOR_EXHAUST_SUFFIX: Str = "::$generator_exhaust";
@@ -59,6 +66,8 @@ copy enum CastMode {
 // What the emitter reads besides the builder and the type table.
 pub struct X {
     program: Program,
+    // Nonempty only while emitting total companions for recursive code.
+    fuel_family: ChunkSeq[u32],
     world: World,
     fns: Fns,
     fip: bool,
@@ -71,6 +80,7 @@ pub struct X {
 // One function's emitter state.
 pub struct S {
     func: Fun,
+    fuel: bool,
     live: ChunkSeq[u64],
     arms: ChunkSeq[u64],
     sig: Sig,
@@ -163,12 +173,15 @@ fn name2_check(inout builder: B, a: u32, c: u32) {
 }
 
 // `$block_{f}_{b}`.
-fn block_sym(inout builder: B, in func: Fun, block_index: u64) -> u32 {
+fn block_sym(inout builder: B, in emitter: S, block_index: u64) -> u32 {
     let mut spelling: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout spelling, in "$block_");
-    builder.names.write(func.row.name, inout spelling);
+    builder.names.write(emitter.func.row.name, inout spelling);
     put(inout spelling, in "_");
     put_decimal(inout spelling, block_index);
+    if emitter.fuel {
+        put(inout spelling, in CFG_FUEL);
+    }
     builder.names.intern(in spelling.as_slice())
 }
 
@@ -208,7 +221,35 @@ fn generic_args(inout builder: B, in env: X, sig: Sig) {
     }
 }
 
+const CFG_FUEL: Str = "$fuel";
+const DIVERGE_CLASS: Str = "VesperDiverge";
+const FUEL_BINDERS: u64 = 2;
+const FUEL_CASES: u64 = 2;
+
+// Match on Nat before entering a block. Every jump and recursive call
+// receives the predecessor. Exhaustion has the same semantics as in the
+// structured extractor, including when a call returns updated places.
+fn fuel_match(inout builder: B) {
+    builder.w(T_MATCH);
+    builder.w(FUEL_CASES);
+    builder.named(in CFG_FUEL);
+    builder.w(P_NAT);
+    builder.text(in "0");
+    builder.named2(in DIVERGE_CLASS, in "diverge");
+    builder.w(P_CTOR);
+    builder.w(1);
+    builder.w(2);
+    builder.text(in "Nat");
+    builder.text(in "succ");
+    builder.w(1);
+    builder.w(P_BIND);
+    builder.text(in CFG_FUEL);
+}
+
 fn effect_binder_count(in emitter: S) -> u64 {
+    if emitter.fuel {
+        return add(MONAD_BINDERS, FUEL_BINDERS);
+    }
     if !emitter.monadic {
         return 0;
     }
@@ -221,6 +262,17 @@ fn effect_params(inout builder: B, in types: Types, in env: X, in emitter: S) {
     }
     builder.implicit_type_m();
     builder.monad_instance();
+    if emitter.fuel {
+        builder.instance_binder();
+        let mark = builder.app(1);
+        builder.named(in DIVERGE_CLASS);
+        builder.args(mark);
+        builder.arg();
+        builder.named(in "m");
+        builder.binder(B_EXPLICIT, in CFG_FUEL);
+        builder.global(in "Nat");
+        return;
+    }
     let row = types.row(types.node(emitter.func.effects).r2);
     for i in 0..emitter.effect_count {
         let effect = types.effect_at(add(w(row.a), i));
@@ -367,8 +419,8 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
         add(generic_count(in env, emitter.sig), live_count(in emitter, block_index)),
         effect_args
     );
-    let mark = builder.app(arity);
-    let name = block_sym(inout builder, in emitter.func, block_index);
+    let mark = builder.app(if emitter.fuel { inc(arity) } else { arity });
+    let name = block_sym(inout builder, in emitter, block_index);
     builder.quiet = inc(builder.quiet);
     builder.sref(name);
     builder.quiet = wrapping_sub(builder.quiet, 1);
@@ -377,6 +429,10 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
     if emitter.monadic {
         builder.named_arg(in "m");
         builder.named(in "m");
+    }
+    if emitter.fuel {
+        builder.arg();
+        builder.named(in CFG_FUEL);
     }
     if emitter.explicit_caps {
         for i in 0..emitter.effect_count {
@@ -1442,6 +1498,135 @@ fn integer_conversion_instruction(
     builder.paste(in statements);
 }
 
+// Build the right hand side using SSA operands, then update the receiver's
+// original place. A failed checked copy leaves the destination unchanged.
+fn array_instruction(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    in emitter: S,
+    inst: InstRow
+) -> u64 {
+    let op = array_op(in env.program, in builder.names, inst);
+    let args = inc(inst.a);
+    let n = env.program.op(args);
+    let arity: u64 = match op {
+        ArrayOp::ArrayNew => 0,
+        ArrayOp::ArrayCapacity | ArrayOp::ArrayLength | ArrayOp::ArrayAsSlice
+        | ArrayOp::ArrayClear =>
+            1,
+        ArrayOp::ArrayTrySet | ArrayOp::ArrayCopyFrom | ArrayOp::ArraySubSlice => 3,
+        _ => 2,
+    };
+    if n != arity || op == ArrayOp::ArrayUnsupported {
+        builder.fail(in "unsupported CFG array operation");
+        return 0;
+    }
+    let scratch = builder.at();
+    let mut terms = ChunkSeq::new[T]();
+    for i in 0..n {
+        let mark = builder.at();
+        value(inout builder, env.program.op(inc(arg_at(args, i))));
+        terms.push(builder.since(mark));
+    }
+    let a = get(in terms, 0);
+    let b = get(in terms, 1);
+    let c = get(in terms, 2);
+    let mut update: Option[T] = Option::None;
+    let zero = term_nat(inout builder, 0);
+    let mut result = term_unit(inout builder);
+    match op {
+        ArrayOp::ArrayNew => {
+            result = gapp1(inout builder, in "Array", in "emptyWithCapacity", zero);
+        },
+        ArrayOp::ArrayCapacity => {
+            let cap = project_fixed(inout builder, a, in "toNat");
+            result = gapp1(inout builder, in "Array", in "emptyWithCapacity", cap);
+        },
+        ArrayOp::ArrayAsSlice => {
+            result = a;
+        },
+        ArrayOp::ArraySubSlice => {
+            let lo = project_fixed(inout builder, b, in "toNat");
+            let hi = project_fixed(inout builder, c, in "toNat");
+            result = gapp3(inout builder, in "Array", in "extract", a, lo, hi);
+        },
+        ArrayOp::ArrayLength => {
+            let len = gapp1(inout builder, in "Array", in "size", a);
+            result = gapp1(inout builder, in "Nat", in "toUInt64", len);
+        },
+        ArrayOp::ArrayPush => {
+            update = Option::Some(gapp2(inout builder, in "Array", in "push", a, b));
+        },
+        ArrayOp::ArrayExtend => {
+            update = Option::Some(gapp2(inout builder, in "Array", in "append", a, b));
+        },
+        ArrayOp::ArrayClear => {
+            update = Option::Some(gapp1(inout builder, in "Array", in "emptyWithCapacity", zero));
+        },
+        ArrayOp::ArrayTruncate => {
+            let end = project_fixed(inout builder, b, in "toNat");
+            update = Option::Some(gapp3(inout builder, in "Array", in "extract", a, zero, end));
+        },
+        ArrayOp::ArrayTryGet => {
+            let i = project_fixed(inout builder, b, in "toNat");
+            result = gapp2(inout builder, in "GetElem?", in "getElem?", a, i);
+        },
+        ArrayOp::ArrayTrySet => {
+            let i = project_fixed(inout builder, b, in "toNat");
+            let len = gapp1(inout builder, in "Array", in "size", a);
+            let ok = binary(inout builder, OP_LT, i, len);
+            result = decide(inout builder, ok);
+            update = Option::Some(gapp3(inout builder, in "Array", in "setIfInBounds", a, i, c));
+        },
+        ArrayOp::ArrayCopyFrom => {
+            let i = project_fixed(inout builder, b, in "toNat");
+            let len = gapp1(inout builder, in "Array", in "size", a);
+            let count = gapp1(inout builder, in "Array", in "size", c);
+            let end = binary(inout builder, OP_ADD, i, count);
+            let fits = binary(inout builder, OP_LE, end, len);
+            result = decide(inout builder, fits);
+            let left = gapp3(inout builder, in "Array", in "extract", a, zero, i);
+            let right = gapp3(inout builder, in "Array", in "extract", a, end, len);
+            let prefix = gapp2(inout builder, in "Array", in "append", left, c);
+            let all = gapp2(inout builder, in "Array", in "append", prefix, right);
+            update = Option::Some(ite(inout builder, result, all, a));
+        },
+        ArrayOp::ArrayUnsupported => return 0,
+    }
+    let start = builder.at();
+    let_dest(inout builder, in types, in env, inst);
+    builder.put(result);
+    let_dest_end(inout builder, in types, in env, inst);
+    let mut count: u64 = 1;
+    if let Option::Some(new_value) = update {
+        let receiver = arg_at(args, 0);
+        let root = env.program.op(add(receiver, 2));
+        if root == 0 || env.program.op(receiver) != TyPass::Inout {
+            builder.fail(in "mutable array operand requires an inout place");
+            return 0;
+        }
+        let path = ir_path(in env.program, env.program.op(add(receiver, 3)));
+        let mark = builder.at();
+        builder.put(new_value);
+        let updated = builder.cut(mark);
+        let_update(
+            inout builder,
+            inout types,
+            in env,
+            in emitter.func,
+            n32(wrapping_sub(root, 1)),
+            in path,
+            in updated
+        );
+        count = inc(count);
+    }
+    let statements = builder.cut(start);
+    builder.words.truncate(scratch);
+    builder.paste(in statements);
+    count
+}
+
 // Statements of instruction `inst`; returns how many.
 fn instruction(
     inout builder: B,
@@ -1554,6 +1739,9 @@ fn instruction(
         value(inout builder, env.program.op(inc(target)));
         let_dest_end(inout builder, in types, in env, inst);
         return 2;
+    }
+    if op == Op::Seq {
+        return array_instruction(inout builder, inout types, in env, in emitter, inst);
     }
     if (op == Op::Unary || op == Op::Binary)
         && float_intrinsic(in builder, n32(env.program.op(operand_at)))
@@ -1703,6 +1891,9 @@ fn instruction(
                     U_BOOL_NOT
                 }
             );
+            value(inout builder, env.program.op(inc(operand_at)));
+        } else if spells(in builder, op_sym, in "~") {
+            global_app(inout builder, in "Complement", in "complement");
             value(inout builder, env.program.op(inc(operand_at)));
         } else {
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2025,7 +2216,8 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
     }
     let sig = env.fns.sig(w(sig_index));
     let call_row = env.fns.call(inst.s0, inst.s1);
-    let delegate = sig.effectful;
+    let fuel_call = emitter.fuel && u32_at(in env.fuel_family, w(callee)) != 0;
+    let delegate = sig.effectful || fuel_call;
     let publish = if delegate && emitter.sync {
         let entry = u32_at(in env.fn_by_name, w(callee));
         let child = fun(in env.program, in env.fns, w(wrapping_sub(entry, 1)));
@@ -2077,9 +2269,17 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
             named_count = inc(named_count);
         }
     }
+    if fuel_call {
+        named_count = inc(named_count);
+    }
     let mark = builder.app(add(named_count, arg_count));
     builder.quiet = inc(builder.quiet);
-    builder.sref(callee);
+    if fuel_call {
+        let companion = builder.joined(in "", callee, in CFG_FUEL);
+        builder.sref(companion);
+    } else {
+        builder.sref(callee);
+    }
     builder.quiet = wrapping_sub(builder.quiet, 1);
     builder.args(mark);
     for i in 0..sig.gn {
@@ -2097,6 +2297,10 @@ fn call(inout builder: B, inout types: Types, in env: X, in emitter: S, inst: In
         for i in 0..dictionaries.len() {
             pass_capability(inout builder, i, w(u32_at(in dictionaries, i)));
         }
+    }
+    if fuel_call {
+        builder.arg();
+        builder.named(in CFG_FUEL);
     }
     for k in 0..arg_count {
         builder.arg();
@@ -2524,9 +2728,9 @@ fn block_definition(
     block_index: u64
 ) {
     let block = emitter.func.block(in env.program, block_index);
-    let name = block_sym(inout builder, in emitter.func, block_index);
+    let name = block_sym(inout builder, in emitter, block_index);
     builder.w(D_DEF);
-    builder.w(K_PARTIAL);
+    builder.w(if emitter.fuel { K_DEF } else { K_PARTIAL });
     builder.quiet = inc(builder.quiet);
     builder.name(name);
     builder.quiet = wrapping_sub(builder.quiet, 1);
@@ -2551,6 +2755,9 @@ fn block_definition(
     }
     sync_param(inout builder, in types, in env, in emitter, false);
     result_type(inout builder, in types, in env, in emitter);
+    if emitter.fuel {
+        fuel_match(inout builder);
+    }
     if !emitter.monadic {
         global_app(inout builder, in "Id", in "run");
     }
@@ -2600,9 +2807,14 @@ fn block_definition(
 // `partial def f {T..} (params..) : result := $block_f_0 ..`.
 fn main_definition(inout builder: B, inout types: Types, in env: X, in emitter: S) {
     builder.w(D_DEF);
-    builder.w(K_PARTIAL);
+    builder.w(if emitter.fuel { K_DEF } else { K_PARTIAL });
     builder.quiet = inc(builder.quiet);
-    builder.name(emitter.func.row.name);
+    if emitter.fuel {
+        let companion = builder.joined(in "", emitter.func.row.name, in CFG_FUEL);
+        builder.name(companion);
+    } else {
+        builder.name(emitter.func.row.name);
+    }
     builder.quiet = wrapping_sub(builder.quiet, 1);
     let effect_binders = effect_binder_count(in emitter);
     builder.w(add(
@@ -2622,6 +2834,9 @@ fn main_definition(inout builder: B, inout types: Types, in env: X, in emitter: 
     result_type(inout builder, in types, in env, in emitter);
     builder.check(emitter.func.row.name, in "name");
     result_check(inout builder, in types, in env, in emitter.func);
+    if emitter.fuel {
+        fuel_match(inout builder);
+    }
     call_block(inout builder, in env, in emitter, 0, NONE64);
 }
 
@@ -2637,6 +2852,13 @@ pub fn extract(
     inout count: u64
 ) -> bool {
     let func = fun(in env.program, in env.fns, func_index);
+    let fuel = env.fuel_family.len() != 0;
+    if fuel {
+        let effects = types.row(types.node(func.effects).r2);
+        if effects.n != 0 || effects.tail != 0 {
+            return false;
+        }
+    }
     if !takes(
         in env.program,
         in builder.names,
@@ -2656,6 +2878,9 @@ pub fn extract(
         let block = func.block(in env.program, block_index);
         for inst_index in 0..block.ic {
             let inst = env.program.inst(add(block.i0, inst_index));
+            if fuel && (inst.op == Op::Closure || inst.op == Op::Indirect) {
+                return false;
+            }
             if inst.op == Op::Closure {
                 let closure_index = env.fns.closure(func.row.name, w(inst.dest));
                 if closure_index == NONE32 {
@@ -2690,7 +2915,7 @@ pub fn extract(
     // the keep-writes callback before a potentially aborting action.
     let row = types.row(types.node(func.effects).r2);
     let sync = row_aborts(in types, in env.world, in func);
-    let monadic = row.n != 0 || row.tail != 0;
+    let monadic = fuel || row.n != 0 || row.tail != 0;
     let mut explicit_caps = false;
     for i in 0..w(row.n) {
         if types.effect_at(add(w(row.a), i)).label != 0 {
@@ -2704,6 +2929,7 @@ pub fn extract(
     };
     let emitter = S {
         func: func,
+        fuel: fuel,
         live: live,
         arms: arms,
         sig: sig,

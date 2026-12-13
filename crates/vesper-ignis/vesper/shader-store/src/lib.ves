@@ -1,0 +1,180 @@
+//! Persists verified Ignis shader artifacts in a Loom CAS store.
+
+pub use self::cached::{
+    CachedShader, CachedShaderError, ShaderAnnotation, ShaderAnnotationError,
+    compile_annotated_shader, compile_hlsl_cached, compile_shader_annotation_source,
+    compile_shader_declaration, CompiledModuleShader, ShaderModuleError, compile_shader_module,
+    compile_shader_module_incremental, ShaderQueries, shader_queries, shader_query_hits
+};
+use @vesper/cas-store::{
+    is_ok, store_lookup_derivation, store_open, store_publish_derivation, store_put_blob, store_read
+};
+use @vesper/cas-store::report::error_text_of;
+use @vesper/ignis-shader::cache::{
+    ShaderCacheError, ShaderCacheKey, ShaderLayoutSelection, VerifiedShader, decode_cached_shader,
+    encode_cached_shader, shader_key_digest, shader_query_digest, verified_shader_key
+};
+use @vesper/ignis-shader::metadata::WireField;
+use @vesper/loom-cas-codec::DrvErr;
+use @vesper/loom-cas-codec::drv::drv_encode_into;
+use @vesper/loom-cas-codec::id::object_hash;
+use @vesper-std/hash::blake3::digest_bytes;
+
+const BUILDER: Str = "ignis-dxc";
+const FORMAT_VERSION: Str = "shader-cache/3";
+const RECIPE_NAME: Str = "recipe";
+const SOURCE_DOMAIN: u8 = 1;
+const ARTIFACT_DOMAIN: u8 = 3;
+const BLOB_KIND: u8 = 1;
+const OBJECT_ID_BYTES: u64 = 34;
+const BLOB_SIZE_BYTES: u64 = 8;
+const STORED_BLOB_REPLY_BYTES: u64 = OBJECT_ID_BYTES + BLOB_SIZE_BYTES + 1 + 1;
+const LOOKUP_MISS_BYTES: u64 = 2;
+const LOOKUP_HIT_BYTES: u64 = LOOKUP_MISS_BYTES + OBJECT_ID_BYTES;
+const LOOKUP_FOUND: u8 = 1;
+const LOOKUP_ABSENT: u8 = 0;
+
+pub struct ShaderStore {
+    root: ChunkSeq[u8],
+    durable: bool,
+}
+
+pub enum ShaderStoreError {
+    ShaderStoreIo(ChunkSeq[u8]),
+    ShaderStoreReplyInvalid,
+    ShaderStoreDerivationInvalid,
+    ShaderStoreArtifactInvalid(ShaderCacheError),
+}
+
+fn recipe_bytes(key: ShaderCacheKey) -> ChunkSeq[u8] {
+    // Persist both identities. The first identifies the compiler and
+    // syntax tree, the second its exact source, target and wire contract.
+    let mut bytes = ChunkSeq::new[u8]();
+    digest_bytes(shader_query_digest(key), inout bytes);
+    digest_bytes(shader_key_digest(key), inout bytes);
+    bytes
+}
+
+fn derivation(in recipe_id: Slice[u8]) -> Result[ChunkSeq[u8], ShaderStoreError] {
+    let mut strings = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    strings.extend(in BUILDER.as_bytes());
+    ends.push(strings.len());
+    strings.extend(in FORMAT_VERSION.as_bytes());
+    ends.push(strings.len());
+    strings.extend(in RECIPE_NAME.as_bytes());
+    ends.push(strings.len());
+    let mut info: u64 = 0;
+    handle Fail[DrvErr] in {
+        drv_encode_into(
+            ARTIFACT_DOMAIN,
+            false,
+            0,
+            1,
+            in strings.as_slice(),
+            in ends.as_slice(),
+            in recipe_id,
+            inout info
+        )
+    } with {
+        return bytes => Result::Ok(bytes),
+        raise(_error, _resume) => Result::Err(ShaderStoreError::ShaderStoreDerivationInvalid),
+    }
+}
+
+fn put_shader_blob(
+    in store: ShaderStore,
+    domain: u8,
+    in bytes: Slice[u8]
+) -> Result[ChunkSeq[u8], ShaderStoreError] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let stored = store_put_blob(in store.root.as_slice(), store.durable, domain, in bytes);
+    if !is_ok(in stored.as_slice()) {
+        return Result::Err(ShaderStoreError::ShaderStoreIo(error_text_of(in stored.as_slice())));
+    }
+    if stored.len() != STORED_BLOB_REPLY_BYTES {
+        return Result::Err(ShaderStoreError::ShaderStoreReplyInvalid);
+    }
+    let id_end = OBJECT_ID_BYTES;
+    let mut id = ChunkSeq::new[u8]();
+    id.extend(in stored[0..id_end]);
+    Result::Ok(id)
+}
+
+pub fn open_shader_store(
+    in path: Slice[u8],
+    durable: bool
+) -> Result[ShaderStore, ShaderStoreError] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let reply = store_open(in path, durable);
+    if !is_ok(in reply.as_slice()) {
+        return Result::Err(ShaderStoreError::ShaderStoreIo(error_text_of(in reply.as_slice())));
+    }
+    let mut root = ChunkSeq::new[u8]();
+    root.extend(in reply[0..wrapping_sub(reply.len(), 1)]);
+    Result::Ok(ShaderStore { root: root, durable: durable })
+}
+
+pub fn publish_shader(
+    in store: ShaderStore,
+    in shader: VerifiedShader
+) -> Result[(), ShaderStoreError] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let recipe = recipe_bytes(verified_shader_key(in shader));
+    let recipe_id = put_shader_blob(in store, SOURCE_DOMAIN, in recipe.as_slice())?;
+    let encoding = derivation(in recipe_id.as_slice())?;
+    let payload = encode_cached_shader(in shader);
+    let artifact_id = put_shader_blob(in store, ARTIFACT_DOMAIN, in payload.as_slice())?;
+    let published = store_publish_derivation(
+        in store.root.as_slice(),
+        store.durable,
+        in encoding.as_slice(),
+        in artifact_id.as_slice()
+    );
+    if !is_ok(in published.as_slice()) {
+        return Result::Err(ShaderStoreError::ShaderStoreIo(error_text_of(in published.as_slice())));
+    }
+    Result::Ok(())
+}
+
+pub fn lookup_shader(
+    in store: ShaderStore,
+    key: ShaderCacheKey,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[Option[VerifiedShader], ShaderStoreError] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let recipe = recipe_bytes(key);
+    let digest = object_hash(SOURCE_DOMAIN, BLOB_KIND, in recipe.as_slice());
+    let mut recipe_id = ChunkSeq::new[u8]();
+    recipe_id.push(SOURCE_DOMAIN);
+    recipe_id.push(BLOB_KIND);
+    recipe_id.extend(in digest.as_slice());
+    let encoding = derivation(in recipe_id.as_slice())?;
+    let root = store.root.as_slice();
+    let found = store_lookup_derivation(in root, in encoding.as_slice());
+    if !is_ok(in found.as_slice()) {
+        return Result::Err(ShaderStoreError::ShaderStoreIo(error_text_of(in found.as_slice())));
+    }
+    let tag = found.try_get(0);
+    if found.len() == LOOKUP_MISS_BYTES && tag == Option::Some(LOOKUP_ABSENT) {
+        return Result::Ok(Option::None);
+    }
+    if found.len() != LOOKUP_HIT_BYTES || tag != Option::Some(LOOKUP_FOUND) {
+        return Result::Err(ShaderStoreError::ShaderStoreReplyInvalid);
+    }
+    let id_end = wrapping_add(1, OBJECT_ID_BYTES);
+    let payload = store_read(in root, in found[1..id_end], BLOB_KIND);
+    if !is_ok(in payload.as_slice()) {
+        return Result::Err(ShaderStoreError::ShaderStoreIo(error_text_of(in payload.as_slice())));
+    }
+    match decode_cached_shader(
+        key,
+        in payload[0..wrapping_sub(payload.len(), 1)],
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Ok(shader) => Result::Ok(Option::Some(shader)),
+        Result::Err(error) => Result::Err(ShaderStoreError::ShaderStoreArtifactInvalid(error)),
+    }
+}

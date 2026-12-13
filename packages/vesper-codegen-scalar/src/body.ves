@@ -2269,6 +2269,21 @@ impl Gen {
                 != 0
     }
 
+    // Foreign callback arguments can reach Place IR without a concrete type.
+    // A proven read of a static function name still emits a one-word tag.
+    fn inferred_function_tag(in self, f: FnRow, value: u64) -> bool {
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            for ii in 0..block.ic {
+                let i = self.program.inst(add(block.i0, ii));
+                if widen_u64(i.dest) == value {
+                    return i.op == Op::Read && self.fn_tag_read(i);
+                }
+            }
+        }
+        false
+    }
+
     // The function index of the graph a call to `name` inlines (#5717), or
     // NONE64: the Rust walk expands a callee with an `inline_fail_row` in its
     // caller (`call_function_into`'s `specialized_function` branch).
@@ -4944,11 +4959,14 @@ impl Gen {
         }
         let ty = default_type(inout self.ctx.types, i.ty);
         let post = self.body_kind(ty);
+        let function_tag = i.op == Op::Read && self.fn_lane && self.fn_tag_read(i);
         // A small enum kept as words is only made by a call (#2581) or a
         // sequence operation's `Option` (#2654).
         let kept = self.body_words(in h, dest);
-        if post == NONE64
-            || (self.body_lane(i.ty) == 0 && !(kept != 0 && (i.op == Op::Call || i.op == Op::Seq)))
+        if !function_tag
+            && (post == NONE64
+                || (self.body_lane(i.ty) == 0
+                    && !(kept != 0 && (i.op == Op::Call || i.op == Op::Seq))))
         {
             self.why = why_of(WHY_INST_LANE, widen_u64(i.op));
             return false;
@@ -5152,7 +5170,7 @@ impl Gen {
             if !self.body_binary(in h, i, planned, inout ops, inout kind, inout extra) {
                 return false;
             }
-        } else if i.op == Op::Read && self.fn_lane && self.fn_tag_read(i) {
+        } else if function_tag {
             // A top-level function's name is its tag (`function_tag`).
             kind = INST_FN_TAG;
         } else if i.op == Op::Closure {
@@ -5942,6 +5960,9 @@ impl Gen {
                 && kind != INST_RAISE
                 && kind != INST_EXIT
                 && kind != INST_HANDLE
+                && kind != INST_HANDLE_EFFECT
+                && kind != INST_PERFORM
+                && kind != INST_RESUME
                 && kind != INST_VECTOR
             {
                 return false;
@@ -5955,6 +5976,8 @@ impl Gen {
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_INLINE_CALL
+                && kind != INST_PERFORM
+                && kind != INST_RESUME
                 && kind != INST_ATOMIC
                 && kind != INST_PINNED_ADDRESS
                 && kind != INST_FOREIGN
@@ -10209,10 +10232,16 @@ impl Gen {
         graph_words.push(h.vty.len());
         for k in 0..h.vty.len() {
             // A small enum kept as words before one kept in memory (#2654).
+            let ty = n32(u64_at(in h.vty, k));
             let lane = if self.body_words(in h, k) != 0 {
                 LANE_WORDS
+            } else if self.fn_lane
+                && self.ctx.types.kind(ty) == TyKind::Infer
+                && self.inferred_function_tag(f, u64_at(in h.vid, k))
+            {
+                LANE_I64
             } else {
-                self.body_lane(n32(u64_at(in h.vty, k)))
+                self.body_lane(ty)
             };
             if lane == 0 {
                 self.why = why_of(WHY_VALUE_LANE, u64_at(in h.vty, k));

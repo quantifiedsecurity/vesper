@@ -1,0 +1,128 @@
+//! Finds shader expansion inputs in a mixed Forge source module.
+
+use super::Tokens;
+use super::diag::diags_new;
+use super::kinds::{
+    k_at, k_eof, k_error, k_l_brace, k_l_bracket, k_l_paren, k_r_brace, k_r_bracket, k_r_paren,
+    k_semi, k_slash
+};
+use super::lex::{
+    lex_raw, max_source_bytes, token_count, token_end, token_kind, token_start, trivia_kind
+};
+
+const HLSL_NAME: Str = "hlsl_sm69";
+const WORK_GRAPH_NAME: Str = "work_graph_pso";
+
+pub copy struct ShaderSourceSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub copy enum ShaderSourceError {
+    ShaderSourceTooLarge,
+    ShaderSourceLex(u64),
+    ShaderSourceUnterminated(u64),
+}
+
+fn next_significant(in tokens: Tokens, index: u64) -> u64 {
+    let mut next = wrapping_add(index, 1);
+    while trivia_kind(token_kind(in tokens, next)) {
+        next = wrapping_add(next, 1);
+    }
+    next
+}
+
+/// Returns byte spans covering each top-level shader annotation and its
+/// declaration, in source order. The shader declaration parser checks the
+/// annotation arguments and the declaration inside each span.
+pub fn shader_source_spans(
+    in source: Str
+) -> Result[ChunkSeq[ShaderSourceSpan], ShaderSourceError] {
+    let bytes = source.as_bytes();
+    if bytes.len() > max_source_bytes() {
+        return Result::Err(ShaderSourceError::ShaderSourceTooLarge);
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in bytes, inout diagnostics);
+    let mut spans = ChunkSeq::new[ShaderSourceSpan]();
+    let mut depth: u64 = 0;
+    let mut start: Option[u64] = Option::None;
+    for i in 0..token_count(in tokens) {
+        let kind = token_kind(in tokens, i);
+        let offset = token_start(in tokens, i);
+        if kind == k_error() {
+            return Result::Err(ShaderSourceError::ShaderSourceLex(offset));
+        }
+        if depth == 0 && kind == k_at() {
+            let name_index = next_significant(in tokens, i);
+            let following = next_significant(in tokens, name_index);
+            if token_kind(in tokens, following) == k_slash() {
+                continue;
+            }
+            let name = bytes[token_start(in tokens, name_index)..token_end(in tokens, name_index)];
+            if let Option::Some(text) = String::from_utf8(in name) {
+                if text == HLSL_NAME || text == WORK_GRAPH_NAME {
+                    if let Option::Some(earlier) = start {
+                        return Result::Err(ShaderSourceError::ShaderSourceUnterminated(earlier));
+                    }
+                    start = Option::Some(offset);
+                }
+            }
+        }
+        if depth == 0 && kind == k_semi() {
+            if let Option::Some(first) = start {
+                spans.push(ShaderSourceSpan { start: first, end: token_end(in tokens, i) });
+                start = Option::None;
+            }
+        }
+        if kind == k_l_brace() || kind == k_l_bracket() || kind == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        }
+        if depth > 0 && (kind == k_r_brace() || kind == k_r_bracket() || kind == k_r_paren()) {
+            depth = wrapping_sub(depth, 1);
+        }
+        if kind == k_eof() {
+            break;
+        }
+    }
+    if let Option::Some(first) = start {
+        return Result::Err(ShaderSourceError::ShaderSourceUnterminated(first));
+    }
+    Result::Ok(spans)
+}
+
+@test
+fn shader_source_spans_ignore_nested_tokens_and_shader_text() -> bool {
+    let first = "@hlsl_sm69(cs_6_9, main, Record, 0, 0)\npub const Compute: Str = r#\"// @work_graph_pso(not_a_declaration);\nvoid main() { uint a = 0; }\"#;";
+    let second = "@work_graph_pso(Record, 0, 0) const Graph: Str = r#\"graph\"#;";
+    let prefix = "// @work_graph_pso(comment)\nuse @hlsl_sm69/tools::Value;\nfn ignored() { @hlsl_sm69(nested); }\n";
+    let between = "\nconst Unrelated: Str = \"@hlsl_sm69(string);\";\n";
+    let mut source = String::new();
+    source.push_str(in prefix);
+    source.push_str(in first);
+    source.push_str(in between);
+    source.push_str(in second);
+    let Result::Ok(spans) = shader_source_spans(in source.as_str()) else {
+        return false;
+    };
+    let Option::Some(a) = spans.try_get(0) else {
+        return false;
+    };
+    let Option::Some(b) = spans.try_get(1) else {
+        return false;
+    };
+    spans.len() == 2
+        && a.start == prefix.len()
+        && a.end == wrapping_add(a.start, first.len())
+        && b.start == wrapping_add(a.end, between.len())
+        && b.end == source.len()
+}
+
+@test
+fn shader_source_spans_reject_missing_semicolon() -> bool {
+    let source = "@work_graph_pso(Record, 0, 0) const Graph: Str = r#\"graph\"#";
+    match shader_source_spans(in source) {
+        Result::Err(ShaderSourceError::ShaderSourceUnterminated(start)) => start == 0,
+        _ => false,
+    }
+}

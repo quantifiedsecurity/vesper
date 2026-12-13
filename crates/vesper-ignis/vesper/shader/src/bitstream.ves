@@ -1,0 +1,575 @@
+//! LLVM bitstream framing for DXIL reflection.
+
+const BYTE_BITS: u64 = 8;
+const WORD_BITS: u64 = 32;
+const WORD_MASK: u64 = 31;
+const UINT_BITS: u64 = 64;
+const MAGIC_BYTES: u64 = 4;
+const BITCODE_MAGIC: u32 = 0xdec04342;
+const ROOT_CODE_WIDTH: u64 = 2;
+const END_BLOCK: u64 = 0;
+const ENTER_SUBBLOCK: u64 = 1;
+const DEFINE_ABBREV: u64 = 2;
+const UNABBREV_RECORD: u64 = 3;
+const FIRST_USER_ABBREV: u64 = 4;
+const BLOCK_ID_GROUP_WIDTH: u64 = 8;
+const CODE_WIDTH_GROUP_WIDTH: u64 = 4;
+const MODULE_BLOCK_ID: u64 = 8;
+const RECORD_GROUP_WIDTH: u64 = 6;
+const ABBREV_COUNT_WIDTH: u64 = 5;
+const ABBREV_LITERAL_WIDTH: u64 = 8;
+const ABBREV_KIND_WIDTH: u64 = 3;
+const CHAR6_WIDTH: u64 = 6;
+const CHAR6_ALPHA_COUNT: u64 = 26;
+const CHAR6_DIGIT_START: u64 = 52;
+const CHAR6_DOT: u64 = 62;
+const ASCII_LOWER_A: u64 = 97;
+const ASCII_UPPER_A: u64 = 65;
+const ASCII_ZERO: u64 = 48;
+const ASCII_DOT: u64 = 46;
+const ASCII_UNDERSCORE: u64 = 95;
+const ENC_LITERAL: u64 = 0;
+const ENC_FIXED: u64 = 1;
+const ENC_VBR: u64 = 2;
+const ENC_ARRAY: u64 = 3;
+const ENC_CHAR6: u64 = 4;
+const ENC_BLOB: u64 = 5;
+pub const BLOCKINFO_BLOCK_ID: u64 = 0;
+const BLOCKINFO_SET_BID: u64 = 1;
+const BLOCKINFO_BLOCK_NAME: u64 = 2;
+const BLOCKINFO_RECORD_NAME: u64 = 3;
+
+pub copy enum BitstreamError {
+    BitstreamBadMagic,
+    BadWidth,
+    BitstreamTruncated,
+    IntegerOverflow,
+    InvalidPadding,
+    InvalidRootEntry,
+    DuplicateModule,
+    MissingModule,
+    InvalidBlockEnd,
+    InvalidAbbreviation,
+    MissingMetadata,
+}
+
+/// Positions are relative to the beginning of the LLVM payload.
+pub copy struct BitcodeBlock {
+    pub start_bit: u64,
+    pub end_bit: u64,
+    pub code_width: u64,
+}
+
+pub copy struct ChildBlock {
+    pub id: u64,
+    pub block: BitcodeBlock,
+    pub preceding_records: u64,
+}
+
+pub copy struct BitcodeRecord {
+    pub code: u64,
+    pub first_operand: u64,
+    pub operand_count: u64,
+}
+
+pub struct BlockContents {
+    pub children: ChunkSeq[ChildBlock],
+    pub records: ChunkSeq[BitcodeRecord],
+    pub operands: ChunkSeq[u64],
+}
+
+pub fn empty_contents() -> BlockContents {
+    BlockContents {
+        children: ChunkSeq::new[ChildBlock](),
+        records: ChunkSeq::new[BitcodeRecord](),
+        operands: ChunkSeq::new[u64](),
+    }
+}
+
+pub fn append_contents(inout dest: BlockContents, in source: BlockContents) {
+    let base = dest.operands.len();
+    dest.children.extend(in source.children.as_slice());
+    dest.operands.extend(in source.operands.as_slice());
+    for i in 0..source.records.len() {
+        match source.records.try_get(i) {
+            Option::Some(r) =>
+                dest.records.push(BitcodeRecord {
+                    code: r.code,
+                    first_operand: wrapping_add(base, r.first_operand),
+                    operand_count: r.operand_count,
+                }),
+            Option::None => {},
+        }
+    }
+}
+
+copy struct OperandEncoding {
+    kind: u64,
+    data: u64,
+}
+
+copy struct Abbreviation {
+    first: u64,
+    count: u64,
+}
+
+pub struct BlockInfo {
+    block_ids: ChunkSeq[u64],
+    abbreviations: ChunkSeq[Abbreviation],
+    encodings: ChunkSeq[OperandEncoding],
+}
+
+pub fn empty_block_info() -> BlockInfo {
+    BlockInfo {
+        block_ids: ChunkSeq::new[u64](),
+        abbreviations: ChunkSeq::new[Abbreviation](),
+        encodings: ChunkSeq::new[OperandEncoding](),
+    }
+}
+
+copy struct Cursor {
+    position: u64,
+    end: u64,
+}
+
+fn fixed(in bytes: Slice[u8], inout cursor: Cursor, width: u64) -> u64 eff [Fail[BitstreamError]] {
+    if width > UINT_BITS {
+        return Fail::raise(BitstreamError::BadWidth);
+    }
+    if width > wrapping_sub(cursor.end, cursor.position) {
+        return Fail::raise(BitstreamError::BitstreamTruncated);
+    }
+    let mut value: u64 = 0;
+    let mut written: u64 = 0;
+    while written < width {
+        let byte_position = cursor.position / BYTE_BITS;
+        let bit_in_byte = cursor.position % BYTE_BITS;
+        let available = wrapping_sub(BYTE_BITS, bit_in_byte);
+        let remaining = wrapping_sub(width, written);
+        let take = if remaining < available {
+            remaining
+        } else {
+            available
+        };
+        let mask = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(take)), 1);
+        let byte = widen_u64(bytes.try_get(byte_position).unwrap_or(0));
+        let bits = wrapping_shr_u64(byte, wrapping_u32(bit_in_byte)) & mask;
+        value = value | wrapping_shl_u64(bits, wrapping_u32(written));
+        written = wrapping_add(written, take);
+        cursor.position = wrapping_add(cursor.position, take);
+    }
+    value
+}
+
+fn vbr(in bytes: Slice[u8], inout cursor: Cursor, width: u64) -> u64 eff [Fail[BitstreamError]] {
+    if width < 2 || width > WORD_BITS {
+        return Fail::raise(BitstreamError::BadWidth);
+    }
+    let payload_width = wrapping_sub(width, 1);
+    let continuation = wrapping_shl_u64(1, wrapping_u32(payload_width));
+    let mask = wrapping_sub(continuation, 1);
+    let mut result = 0;
+    let mut shift: u64 = 0;
+    loop {
+        let group = fixed(in bytes, inout cursor, width);
+        let payload = group & mask;
+        let shifted = wrapping_shl_u64(payload, wrapping_u32(shift));
+        if wrapping_shr_u64(shifted, wrapping_u32(shift)) != payload {
+            return Fail::raise(BitstreamError::IntegerOverflow);
+        }
+        result = result | shifted;
+        if (group & continuation) == 0 {
+            return result;
+        }
+        shift = wrapping_add(shift, payload_width);
+        if shift >= UINT_BITS {
+            return Fail::raise(BitstreamError::IntegerOverflow);
+        }
+    }
+}
+
+fn read_block(
+    in bytes: Slice[u8],
+    inout cursor: Cursor
+) -> (u64, BitcodeBlock) eff [Fail[BitstreamError]] {
+    let id = vbr(in bytes, inout cursor, BLOCK_ID_GROUP_WIDTH);
+    let code_width = vbr(in bytes, inout cursor, CODE_WIDTH_GROUP_WIDTH);
+    if code_width < ROOT_CODE_WIDTH || code_width > WORD_BITS {
+        return Fail::raise(BitstreamError::BadWidth);
+    }
+    align_word(in bytes, inout cursor);
+    let size = wrapping_mul(fixed(in bytes, inout cursor, WORD_BITS), WORD_BITS);
+    let start = cursor.position;
+    if size > wrapping_sub(cursor.end, start) {
+        return Fail::raise(BitstreamError::BitstreamTruncated);
+    }
+    (
+        id,
+        BitcodeBlock {
+            start_bit: start,
+            end_bit: wrapping_add(start, size),
+            code_width: code_width,
+        }
+    )
+}
+
+fn align_word(in bytes: Slice[u8], inout cursor: Cursor) eff [Fail[BitstreamError]] {
+    let padding = wrapping_sub(0, cursor.position) & WORD_MASK;
+    if fixed(in bytes, inout cursor, padding) != 0 {
+        Fail::raise(BitstreamError::InvalidPadding);
+    }
+}
+
+fn encoding(
+    in bytes: Slice[u8],
+    inout cursor: Cursor
+) -> OperandEncoding eff [Fail[BitstreamError]] {
+    if fixed(in bytes, inout cursor, 1) != 0 {
+        return OperandEncoding {
+            kind: ENC_LITERAL,
+            data: vbr(in bytes, inout cursor, ABBREV_LITERAL_WIDTH)
+        };
+    }
+    let kind = fixed(in bytes, inout cursor, ABBREV_KIND_WIDTH);
+    if kind == ENC_FIXED || kind == ENC_VBR {
+        let width = vbr(in bytes, inout cursor, ABBREV_COUNT_WIDTH);
+        if width == 0 || width > WORD_BITS || (kind == ENC_VBR && width < 2) {
+            return Fail::raise(BitstreamError::BadWidth);
+        }
+        return OperandEncoding { kind: kind, data: width };
+    }
+    if kind != ENC_ARRAY && kind != ENC_CHAR6 && kind != ENC_BLOB {
+        return Fail::raise(BitstreamError::InvalidAbbreviation);
+    }
+    OperandEncoding { kind: kind, data: 0 }
+}
+
+fn scalar(
+    in bytes: Slice[u8],
+    inout cursor: Cursor,
+    e: OperandEncoding
+) -> u64 eff [Fail[BitstreamError]] {
+    if e.kind == ENC_LITERAL {
+        return e.data;
+    }
+    if e.kind == ENC_FIXED {
+        return fixed(in bytes, inout cursor, e.data);
+    }
+    if e.kind == ENC_VBR {
+        return vbr(in bytes, inout cursor, e.data);
+    }
+    if e.kind == ENC_CHAR6 {
+        let index = fixed(in bytes, inout cursor, CHAR6_WIDTH);
+        if index < CHAR6_ALPHA_COUNT {
+            return wrapping_add(ASCII_LOWER_A, index);
+        }
+        if index < CHAR6_DIGIT_START {
+            return wrapping_add(ASCII_UPPER_A, wrapping_sub(index, CHAR6_ALPHA_COUNT));
+        }
+        if index < CHAR6_DOT {
+            return wrapping_add(ASCII_ZERO, wrapping_sub(index, CHAR6_DIGIT_START));
+        }
+        if index == CHAR6_DOT {
+            return ASCII_DOT;
+        }
+        return ASCII_UNDERSCORE;
+    }
+    Fail::raise(BitstreamError::InvalidAbbreviation)
+}
+
+fn add_abbrev(
+    in bytes: Slice[u8],
+    inout cursor: Cursor,
+    inout encodings: ChunkSeq[OperandEncoding],
+    inout abbreviations: ChunkSeq[Abbreviation]
+) eff [Fail[BitstreamError]] {
+    let count = vbr(in bytes, inout cursor, ABBREV_COUNT_WIDTH);
+    if count == 0 || count > wrapping_sub(cursor.end, cursor.position) {
+        return Fail::raise(BitstreamError::InvalidAbbreviation);
+    }
+    let first = encodings.len();
+    let mut array_element = false;
+    for i in 0..count {
+        let e = encoding(in bytes, inout cursor);
+        if e.kind == ENC_ARRAY {
+            if i == 0 || wrapping_sub(count, i) != 2 {
+                return Fail::raise(BitstreamError::InvalidAbbreviation);
+            }
+            array_element = true;
+        } else if e.kind == ENC_BLOB {
+            if i == 0 || array_element || wrapping_sub(count, i) != 1 {
+                return Fail::raise(BitstreamError::InvalidAbbreviation);
+            }
+        } else if array_element && e.kind == ENC_LITERAL {
+            return Fail::raise(BitstreamError::InvalidAbbreviation);
+        }
+        encodings.push(e);
+    }
+    abbreviations.push(Abbreviation { first: first, count: count });
+}
+
+fn encoding_at(
+    in values: ChunkSeq[OperandEncoding],
+    i: u64
+) -> OperandEncoding eff [Fail[BitstreamError]] {
+    match values.try_get(i) {
+        Option::Some(value) => value,
+        Option::None => Fail::raise(BitstreamError::InvalidAbbreviation),
+    }
+}
+
+fn abbreviated(
+    in bytes: Slice[u8],
+    inout cursor: Cursor,
+    a: Abbreviation,
+    in encodings: ChunkSeq[OperandEncoding],
+    inout operands: ChunkSeq[u64]
+) -> u64 eff [Fail[BitstreamError]] {
+    let code = scalar(in bytes, inout cursor, encoding_at(in encodings, a.first));
+    let end = wrapping_add(a.first, a.count);
+    let mut i = wrapping_add(a.first, 1);
+    while i < end {
+        let e = encoding_at(in encodings, i);
+        if e.kind == ENC_ARRAY {
+            let count = vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH);
+            i = wrapping_add(i, 1);
+            let element = encoding_at(in encodings, i);
+            for _j in 0..count {
+                operands.push(scalar(in bytes, inout cursor, element));
+            }
+        } else if e.kind == ENC_BLOB {
+            let count = vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH);
+            align_word(in bytes, inout cursor);
+            for _j in 0..count {
+                operands.push(fixed(in bytes, inout cursor, BYTE_BITS));
+            }
+            align_word(in bytes, inout cursor);
+        } else {
+            operands.push(scalar(in bytes, inout cursor, e));
+        }
+        i = wrapping_add(i, 1);
+    }
+    code
+}
+
+fn block_cursor(in bytes: Slice[u8], block: BitcodeBlock) -> Cursor eff [Fail[BitstreamError]] {
+    if bytes.len() > wrapping_sub(0, 1) / BYTE_BITS
+        || block.start_bit > block.end_bit
+        || block.end_bit > wrapping_mul(bytes.len(), BYTE_BITS)
+    {
+        return Fail::raise(BitstreamError::BitstreamTruncated);
+    }
+    if block.code_width < ROOT_CODE_WIDTH || block.code_width > WORD_BITS {
+        return Fail::raise(BitstreamError::BadWidth);
+    }
+    Cursor { position: block.start_bit, end: block.end_bit }
+}
+
+pub fn read_block_info(
+    in bytes: Slice[u8],
+    block: BitcodeBlock,
+    inout info: BlockInfo
+) eff [Fail[BitstreamError]] {
+    let mut cursor = block_cursor(in bytes, block);
+    let mut current: Option[u64] = Option::None;
+    while cursor.position < cursor.end {
+        let abbrev = fixed(in bytes, inout cursor, block.code_width);
+        if abbrev == END_BLOCK {
+            align_word(in bytes, inout cursor);
+            if cursor.position != cursor.end {
+                return Fail::raise(BitstreamError::InvalidBlockEnd);
+            }
+            return;
+        }
+        if abbrev == DEFINE_ABBREV {
+            let id = match current {
+                Option::Some(value) => value,
+                Option::None => return Fail::raise(BitstreamError::InvalidAbbreviation),
+            };
+            add_abbrev(in bytes, inout cursor, inout info.encodings, inout info.abbreviations);
+            info.block_ids.push(id);
+        } else if abbrev == UNABBREV_RECORD {
+            let code = vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH);
+            let count = vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH);
+            if code == BLOCKINFO_SET_BID && count == 1 {
+                current = Option::Some(vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH));
+            } else if code == BLOCKINFO_BLOCK_NAME || code == BLOCKINFO_RECORD_NAME {
+                for _i in 0..count {
+                    let _ = vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH);
+                }
+            } else {
+                return Fail::raise(BitstreamError::InvalidAbbreviation);
+            }
+        } else {
+            return Fail::raise(BitstreamError::InvalidAbbreviation);
+        }
+    }
+    Fail::raise(BitstreamError::InvalidBlockEnd)
+}
+
+/// Reads a block whose abbreviations are defined locally.
+pub fn read_local_block(
+    in bytes: Slice[u8],
+    block: BitcodeBlock
+) -> BlockContents eff [Fail[BitstreamError]] {
+    let info = empty_block_info();
+    read_block_with_info(in bytes, block, in info, BLOCKINFO_BLOCK_ID)
+}
+
+/// Reads inherited abbreviations before local definitions, in stream order.
+pub fn read_block_with_info(
+    in bytes: Slice[u8],
+    block: BitcodeBlock,
+    in info: BlockInfo,
+    id: u64
+) -> BlockContents eff [Fail[BitstreamError]] {
+    let mut cursor = block_cursor(in bytes, block);
+    let mut encodings = ChunkSeq::new[OperandEncoding]();
+    let mut abbreviations = ChunkSeq::new[Abbreviation]();
+    for i in 0..info.block_ids.len() {
+        if info.block_ids.try_get(i).unwrap_or(0) == id {
+            match info.abbreviations.try_get(i) {
+                Option::Some(a) => {
+                    let first = encodings.len();
+                    for j in 0..a.count {
+                        encodings.push(encoding_at(in info.encodings, wrapping_add(a.first, j)));
+                    }
+                    abbreviations.push(Abbreviation { first: first, count: a.count });
+                },
+                Option::None => return Fail::raise(BitstreamError::InvalidAbbreviation),
+            }
+        }
+    }
+    let mut contents = empty_contents();
+    while cursor.position < cursor.end {
+        let abbrev = fixed(in bytes, inout cursor, block.code_width);
+        if abbrev == END_BLOCK {
+            align_word(in bytes, inout cursor);
+            if cursor.position != cursor.end {
+                return Fail::raise(BitstreamError::InvalidBlockEnd);
+            }
+            return contents;
+        }
+        if abbrev == ENTER_SUBBLOCK {
+            let (id, child) = read_block(in bytes, inout cursor);
+            contents.children.push(ChildBlock {
+                id: id,
+                block: child,
+                preceding_records: contents.records.len()
+            });
+            cursor.position = child.end_bit;
+        } else if abbrev == DEFINE_ABBREV {
+            add_abbrev(in bytes, inout cursor, inout encodings, inout abbreviations);
+        } else {
+            let first = contents.operands.len();
+            let code = if abbrev == UNABBREV_RECORD {
+                let code = vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH);
+                let count = vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH);
+                for _i in 0..count {
+                    contents.operands.push(vbr(in bytes, inout cursor, RECORD_GROUP_WIDTH));
+                }
+                code
+            } else {
+                let a = match abbreviations.try_get(wrapping_sub(abbrev, FIRST_USER_ABBREV)) {
+                    Option::Some(value) => value,
+                    Option::None => return Fail::raise(BitstreamError::InvalidAbbreviation),
+                };
+                abbreviated(in bytes, inout cursor, a, in encodings, inout contents.operands)
+            };
+            contents.records.push(BitcodeRecord {
+                code: code,
+                first_operand: first,
+                operand_count: wrapping_sub(contents.operands.len(), first),
+            });
+        }
+    }
+    Fail::raise(BitstreamError::InvalidBlockEnd)
+}
+
+/// Finds the unique top-level LLVM module block without scanning the payload
+/// of other blocks. Its contents use their own abbreviation width.
+pub fn find_module(in bytes: Slice[u8]) -> BitcodeBlock eff [Fail[BitstreamError]] {
+    if bytes.try_read_u32_le(0).unwrap_or(0) != BITCODE_MAGIC {
+        return Fail::raise(BitstreamError::BitstreamBadMagic);
+    }
+    if bytes.len() > wrapping_sub(0, 1) / BYTE_BITS {
+        return Fail::raise(BitstreamError::IntegerOverflow);
+    }
+    let mut cursor = Cursor {
+        position: wrapping_mul(MAGIC_BYTES, BYTE_BITS),
+        end: wrapping_mul(bytes.len(), BYTE_BITS),
+    };
+    let mut found: Option[BitcodeBlock] = Option::None;
+    while cursor.position < cursor.end {
+        if fixed(in bytes, inout cursor, ROOT_CODE_WIDTH) != ENTER_SUBBLOCK {
+            return Fail::raise(BitstreamError::InvalidRootEntry);
+        }
+        let (id, block) = read_block(in bytes, inout cursor);
+        cursor.position = block.end_bit;
+        if id == MODULE_BLOCK_ID {
+            match found {
+                Option::Some(_) => return Fail::raise(BitstreamError::DuplicateModule),
+                Option::None => found = Option::Some(block),
+            }
+        }
+    }
+    match found {
+        Option::Some(block) => block,
+        Option::None => Fail::raise(BitstreamError::MissingModule),
+    }
+}
+
+test {
+    // @case unabbreviated_record()
+    fn reads_record_operands() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(4, 0);
+        // Code width 3, record code 4, one operand with value 21, then END_BLOCK.
+        bytes.try_write_u32_le(0, 0x0a8223);
+        let block = BitcodeBlock { start_bit: 0, end_bit: 32, code_width: 3 };
+        handle Fail[BitstreamError] in {
+            let contents = read_local_block(in bytes.as_slice(), block);
+            match contents.records.try_get(0) {
+                Option::Some(r) =>
+                    contents.records.len() == 1
+                        && r.code == 4
+                        && r.first_operand == 0
+                        && r.operand_count == 1
+                        && contents.operands.try_get(0).unwrap_or(0) == 21,
+                Option::None => false,
+            }
+        } with {
+            return value => value,
+            raise(_error, _resume) => false,
+        }
+    }
+
+    // @case module_bounds()
+    fn bitcode_root_bounds() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(16, 0);
+        bytes.try_write_u32_le(0, 0xdec04342);
+        // ENTER_SUBBLOCK, vbr8 block ID 8, vbr4 code width 3, zero padding.
+        bytes.try_write_u32_le(4, 0x0c21);
+        bytes.try_write_u32_le(8, 1);
+        let valid = handle Fail[BitstreamError] in {
+            let block = find_module(in bytes.as_slice());
+            block.start_bit == 96 && block.end_bit == 128 && block.code_width == 3
+        } with {
+            return value => value,
+            raise(_error, _resume) => false,
+        };
+        bytes.try_write_u32_le(8, 2);
+        let truncated = handle Fail[BitstreamError] in {
+            let _ = find_module(in bytes.as_slice());
+            false
+        } with {
+            return value => value,
+            raise(error, _resume) => match error {
+                BitstreamError::BitstreamTruncated => true,
+                _ => false,
+            },
+        };
+        valid && truncated
+    }
+}

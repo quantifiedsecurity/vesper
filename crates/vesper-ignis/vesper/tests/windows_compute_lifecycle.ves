@@ -1,0 +1,331 @@
+use @vesper/ignis-windows::{
+    BufferGraphRaygenPass, close_native_raytracing_pipeline, execute_native_raygen_plan,
+    open_verified_raytracing_pipeline
+};
+use @vesper/ignis-shader::cache::{ShaderLayoutSelection, shader_cache_key, verify_shader_for_cache};
+use @vesper/ignis-shader::wire::{read_shader_wire_layout};
+use @vesper-std/hash::blake3::{blake3};
+
+const LIFECYCLE_TEST_RAYGEN_ERROR: i32 = 8;
+const LIFECYCLE_RAYGEN_LIBRARY_KIND: u64 = 6;
+const LIFECYCLE_RAYGEN_REFLECTION_ROOT: u64 = 0;
+const LIFECYCLE_RAYGEN_REFLECTION_RECORD: u64 = 1;
+const LIFECYCLE_RAYGEN_OUTPUT_BYTES: u64 = 8;
+const LIFECYCLE_RAYGEN_EXPECTED: u64 = 0x0000000400000018;
+const LIFECYCLE_RAYGEN_EXPORT: Str = "RayGen";
+const LIFECYCLE_RAYGEN_WIRE: Str = "sys library RayLayout(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Params { red: u32le, green: u32le, blue: u32le, count: u32le } }";
+const LIFECYCLE_RAYGEN_SOURCE: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint2> output : register(u0); [shader(\"raygeneration\")] void RayGen() { dx::HitObject hit = dx::HitObject::MakeNop(); dx::MaybeReorderThread(hit, count, 2); output[DispatchRaysIndex().x] = uint2((red + green + blue) * count, count); }";
+
+fn execute_lifecycle_raygen(
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    inout observed: ChunkSeq[ObservedQueueSignal]
+) -> Result[bool, ShaderDeliveryError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let object = match compile_native_dxc(DxcStage::DxcLibrary, in LIFECYCLE_RAYGEN_SOURCE, in "") {
+        Result::Ok(object) if object.status >= 0 => object,
+        _ => return Result::Err(ShaderDeliveryError::DeliveryInvalidInput),
+    };
+    let Result::Ok(wire) = read_shader_wire_layout(
+        in LIFECYCLE_RAYGEN_WIRE.as_bytes(),
+        in "Params".as_bytes()
+    ) else {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    };
+    let layout = ShaderLayoutSelection {
+        root: LIFECYCLE_RAYGEN_REFLECTION_ROOT,
+        structure: LIFECYCLE_RAYGEN_REFLECTION_RECORD,
+        size: wire.size,
+        alignment: wire.alignment
+    };
+    // This fixture verifies native DXC output without publishing it to the CAS.
+    let identity = blake3(in "Ignis lifecycle native DXC fixture".as_bytes());
+    let Result::Ok(key) = shader_cache_key(
+        identity,
+        in LIFECYCLE_RAYGEN_SOURCE.as_bytes(),
+        in "".as_bytes(),
+        in "".as_bytes(),
+        LIFECYCLE_RAYGEN_LIBRARY_KIND,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    ) else {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    };
+    let Result::Ok(shader) = verify_shader_for_cache(
+        key,
+        sink object.dxil,
+        LIFECYCLE_RAYGEN_LIBRARY_KIND,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    ) else {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    };
+    let mut pipeline = open_verified_raytracing_pipeline(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        sink shader,
+        in LIFECYCLE_RAYGEN_EXPORT
+    )?;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUnordered,
+        bytes: LIFECYCLE_RAYGEN_OUTPUT_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: LIFECYCLE_RAYGEN_OUTPUT_BYTES
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundRaygen(BufferGraphRaygenPass {
+        queue: 0,
+        output: 0,
+        constants: (1, 2, 3, 4)
+    }));
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: 1,
+        source: 0,
+        destination: 1,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: LIFECYCLE_RAYGEN_OUTPUT_BYTES
+    }));
+    let result = execute_native_raygen_plan(
+        inout pipeline,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands,
+        in batches,
+        in barriers,
+        1,
+        inout observed
+    );
+    close_native_raytracing_pipeline(sink pipeline)?;
+    Result::Ok(result? == LIFECYCLE_RAYGEN_EXPECTED)
+}
+
+// @case lifecycle_native_compute_readback()
+fn lifecycle_native_compute_readback() -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    lifecycle_native_shader_readback(false)
+}
+
+fn lifecycle_native_shader_readback(raytracing: bool) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let runtime = 1;
+    let graph_id = 1;
+    let word_bytes = 8;
+    let mut graph = graph_new();
+    let mut kinds = ChunkSeq::new[QueueKind]();
+    kinds.push(
+        if raytracing {
+            QueueKind::Direct
+        } else {
+            QueueKind::Compute
+        }
+    );
+    kinds.push(QueueKind::Copy);
+    for i in 0..kinds.len() {
+        match graph_add_queue(inout graph, kinds.try_get(i).unwrap_or(QueueKind::Copy)) {
+            QueueOutcome::Added(_) => (),
+            _ => return false,
+        }
+    }
+    let output = match graph_add_buffer(inout graph, word_bytes) {
+        ResourceOutcome::Added(index) => index,
+        _ => return false,
+    };
+    let mut uses = ChunkSeq::new[UseDesc]();
+    let mut access = UseDesc {
+        foreign: false,
+        resource: output,
+        bytes: true,
+        offset: 0,
+        size: word_bytes,
+        range: empty_range(),
+        access: ACCESS_UNORDERED_ACCESS,
+        sync: if raytracing {
+            SYNC_RAYTRACING
+        } else {
+            SYNC_COMPUTE_SHADING
+        },
+        has_layout: false,
+        layout: Layout::Undefined
+    };
+    uses.push(access);
+    match graph_add_pass(inout graph, 0, in uses.as_slice()) {
+        PassOutcome::Added(_) => (),
+        _ => return false,
+    }
+    access.access = ACCESS_COPY_SOURCE;
+    access.sync = SYNC_COPY;
+    uses.try_set(0, access);
+    match graph_add_pass(inout graph, 1, in uses.as_slice()) {
+        PassOutcome::Added(_) => (),
+        _ => return false,
+    }
+    let planned = graph_plan(in graph, false);
+    match planned.fault {
+        PlanFault::None => (),
+        _ => return false,
+    }
+    let mut commands = ChunkSeq::new[PlanCmd]();
+    let mut streams = ChunkSeq::new[StreamInfo]();
+    let mut bindings = ChunkSeq::new[BindingRec]();
+    let mut initial = ChunkSeq::new[u64]();
+    for i in 0..kinds.len() {
+        let mut command_count = 0;
+        let mut barrier_count = 0;
+        let queue = wrapping_u32(i);
+        for j in 0..planned.cmds.len() {
+            if let Option::Some(cmd) = planned.cmds.try_get(j) {
+                if cmd.queue == queue {
+                    let barriers = if cmd.tag == SUBMIT_BARRIERS_TAG {
+                        cmd.b
+                    } else {
+                        0
+                    };
+                    commands.push(PlanCmd {
+                        stream: queue,
+                        tag: cmd.tag,
+                        graph: graph_id,
+                        index: wrapping_u32(cmd.a),
+                        value: cmd.b,
+                        barriers: barriers
+                    });
+                    command_count = wrapping_add(command_count, 1);
+                    barrier_count = wrapping_add(barrier_count, barriers);
+                }
+            }
+        }
+        streams.push(StreamInfo {
+            graph: graph_id,
+            queue: queue,
+            kind: kinds.try_get(i).unwrap_or(QueueKind::Copy),
+            commands: command_count,
+            barriers: barrier_count
+        });
+        bindings.push(BindingRec {
+            queue_graph: graph_id,
+            queue_index: queue,
+            runtime: runtime,
+            index: i,
+            alloc_runtime: runtime,
+            alloc_index: i
+        });
+        initial.push(0);
+    }
+    let limit = wrapping_add(kinds.len(), wrapping_add(planned.cmds.len(), planned.barriers.len()));
+    let limits = Limits {
+        max_queues: kinds.len(),
+        max_inflight: 1,
+        max_commands: limit,
+        max_scratch: 0,
+        max_poll_events: limit,
+        max_drain_polls: 1
+    };
+    let mut lifecycle = lifecycle_new(runtime, limits, in kinds.as_slice(), in initial.as_slice());
+    let scratch = ChunkSeq::new[ScratchRec]();
+    let flight = lifecycle_submit(
+        inout lifecycle,
+        runtime,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in commands.as_slice(),
+        in scratch.as_slice()
+    );
+    let projected = match lifecycle_queue_commands(
+        in flight,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in commands.as_slice()
+    ) {
+        Option::Some(projected) => projected,
+        Option::None => return false,
+    };
+    let mut native = ChunkSeq::new[CopyPlanCommand]();
+    let mut batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    for i in 0..projected.len() {
+        if let Option::Some(cmd) = projected.try_get(i) {
+            native.push(CopyPlanCommand { queue: cmd.queue, tag: cmd.tag, a: cmd.a, b: cmd.b });
+            if cmd.tag == SUBMIT_BARRIERS_TAG {
+                match planned.cmds.try_get(cmd.a) {
+                    Option::Some(source) =>
+                        batches.push(BufferGraphBarrierBatch {
+                            command: cmd.a,
+                            queue: cmd.queue,
+                            first: source.a,
+                            count: cmd.b
+                        }),
+                    Option::None => return false,
+                }
+            }
+        }
+    }
+    let mut barriers = ChunkSeq::new[CopyPlanBarrier]();
+    for i in 0..planned.barriers.len() {
+        if let Option::Some(barrier) = planned.barriers.try_get(i) {
+            barriers.push(CopyPlanBarrier {
+                texture: barrier.texture,
+                resource: barrier.resource,
+                sync_before: barrier.sync_before,
+                sync_after: barrier.sync_after,
+                access_before: barrier.access_before,
+                access_after: barrier.access_after
+            });
+        }
+    }
+    let mut observed = ChunkSeq::new[ObservedQueueSignal]();
+    if raytracing {
+        match execute_lifecycle_raygen(
+            in native.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice(),
+            inout observed
+        ) {
+            Result::Ok(true) => (),
+            Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return true,
+            _ => return false,
+        };
+    } else {
+        match execute_compute_acceptance(
+            LIFECYCLE_TEST_AGILITY_VERSION,
+            in LIFECYCLE_TEST_AGILITY_PATH,
+            in native.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice(),
+            inout observed
+        ) {
+            Result::Ok(_) => (),
+            Result::Err(_) => return false,
+        };
+    }
+    let accepted = 2;
+    lifecycle_settle(inout lifecycle, accepted);
+    let mut reports = ChunkSeq::new[StreamFenceSignal]();
+    for i in 0..observed.len() {
+        if let Option::Some(point) = observed.try_get(i) {
+            reports.push(StreamFenceSignal { stream: point.queue, value: point.value });
+        }
+    }
+    let mut retired = ChunkSeq::new[u64]();
+    match lifecycle_observe_stream_signals(
+        inout lifecycle,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in reports.as_slice(),
+        inout retired
+    ) {
+        Result::Ok(_) =>
+            retired.len() == 1
+                && retired.try_get(0) == Option::Some(flight.ticket)
+                && lifecycle_inflight(in lifecycle) == 0,
+        Result::Err(_) => false,
+    }
+}

@@ -1,0 +1,356 @@
+//! Builds a no-preopen WASI component from the pinned Wasm DXC artifact.
+
+use @vesper/ignis-shader::dxc_module::{DxcCoreModuleError, link_dxc_component_template};
+use super::dxc_io::append_dxc_io_module;
+use super::runtime::copy_runtime_bytes;
+
+const MAX_TEMPLATE_BYTES: u64 = 65536;
+const DXC_PLACEHOLDER: Str = "(core module $dxc\n(func (export \"P\"))\n(func (export \"Q\") (param i32 i32) (result i32) unreachable)\n(func (export \"S\") (param i32 i32) (result i32) unreachable)\n(func (export \"ignis_get_pass_registry\") (result i32) unreachable)\n(func (export \"ignis_init_dxil_value_cache\") (param i32) unreachable)\n(func (export \"ignis_init_post_dominator\") (param i32) unreachable)\n)\n";
+fn append_dxc_driver(inout wat: ChunkSeq[u8]) {
+    wat.extend(in "(core module $driver\n".as_bytes());
+    wat.extend(in "  (import \"io\" \"memory\" (memory 284 8192))\n".as_bytes());
+    wat.extend(
+        in "  (import \"io\" \"configure\" (func $configure (param i32 i32 i32 i32 i32 i32)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "  (import \"io\" \"output-length\" (func $output_length (result i32)))\n".as_bytes()
+    );
+    wat.extend(
+        in "  (import \"io\" \"diagnostics-length\" (func $diagnostics_length (result i32)))\n"
+            .as_bytes()
+    );
+    wat.extend(in "  (import \"dxc\" \"P\" (func $construct))\n".as_bytes());
+    wat.extend(
+        in "  (import \"dxc\" \"Q\" (func $main (param i32 i32) (result i32)))\n".as_bytes()
+    );
+    wat.extend(
+        in "  (import \"dxc\" \"S\" (func $alloc (param i32 i32) (result i32)))\n".as_bytes()
+    );
+    wat.extend(
+        in "  (import \"dxc\" \"ignis_get_pass_registry\" (func $registry (result i32)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "  (import \"dxc\" \"ignis_init_dxil_value_cache\" (func $init_cache (param i32)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "  (import \"dxc\" \"ignis_init_post_dominator\" (func $init_pdom (param i32)))\n"
+            .as_bytes()
+    );
+    wat.extend(in "  (export \"memory\" (memory 0))\n".as_bytes());
+    wat.extend(
+        in "  (data (i32.const 150) \"dxc\\00-T\\00-E\\00-validator-version\\001.9\\00-Fo\\00\")\n"
+            .as_bytes()
+    );
+    wat.extend(in "  (data (i32.const 200) \"ignis-dxc/1\\0a\")\n".as_bytes());
+    wat.extend(in "  (data (i32.const 224) \"0123456789abcdef\")\n".as_bytes());
+    wat.extend(in "  (data (i32.const 240) \"E0000000finvalid request\")\n".as_bytes());
+    wat.extend(in "  (data (i32.const 264) \"DXC reported no output\")\n".as_bytes());
+    wat.extend(in "  (data (i32.const 288) \"-enable-16bit-types\\00\")\n".as_bytes());
+    wat.extend(in "  (func $initialize\n".as_bytes());
+    wat.extend(in "    (call $construct)\n".as_bytes());
+    wat.extend(in "    (call $init_cache (call $registry))\n".as_bytes());
+    wat.extend(in "    (call $init_pdom (call $registry)))\n".as_bytes());
+    wat.extend(in "  (start $initialize)\n".as_bytes());
+    wat.extend(
+        in "  (func $allocate (param $align i32) (param $size i32) (result i32)\n".as_bytes()
+    );
+    wat.extend(in "    (local $ptr i32)\n".as_bytes());
+    wat.extend(
+        in "    (local.set $ptr (call $alloc (local.get $align) (local.get $size)))\n".as_bytes()
+    );
+    wat.extend(in "    (if (i32.eqz (local.get $ptr)) (then unreachable))\n".as_bytes());
+    wat.extend(in "    (local.get $ptr))\n".as_bytes());
+    wat.extend(
+        in "  (func (export \"realloc\") (param $old i32) (param i32) (param $align i32) (param $size i32) (result i32)\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (if (i32.eqz (local.get $size)) (then (return (i32.const 0))))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (if (i32.or (local.get $old) (i32.gt_u (local.get $size) (i32.const 4194304))) (then unreachable))\n"
+            .as_bytes()
+    );
+    wat.extend(in "    (call $allocate (local.get $align) (local.get $size)))\n".as_bytes());
+    wat.extend(
+        in "  (func $return_pair (param $bytes i32) (param $length i32) (result i32)\n".as_bytes()
+    );
+    wat.extend(in "    (i32.store (i32.const 64) (local.get $bytes))\n".as_bytes());
+    wat.extend(in "    (i32.store offset=4 (i32.const 64) (local.get $length))\n".as_bytes());
+    wat.extend(in "    (i32.const 64))\n".as_bytes());
+    wat.extend(
+        in "  (func $invalid (result i32) (call $return_pair (i32.const 240) (i32.const 24)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "  (func $line_end (param $cursor i32) (param $end i32) (result i32)\n".as_bytes()
+    );
+    wat.extend(in "    (loop $seek\n".as_bytes());
+    wat.extend(
+        in "      (if (i32.ge_u (local.get $cursor) (local.get $end)) (then (return (i32.const 0))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "      (if (i32.eq (i32.load8_u (local.get $cursor)) (i32.const 10)) (then (return (local.get $cursor))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "      (local.set $cursor (i32.add (local.get $cursor) (i32.const 1)))\n".as_bytes()
+    );
+    wat.extend(in "      (br $seek))\n".as_bytes());
+    wat.extend(in "    unreachable)\n".as_bytes());
+    wat.extend(
+        in "  (func $argument (param $first i32) (param $end i32) (result i32)\n".as_bytes()
+    );
+    wat.extend(in "    (local $len i32) (local $ptr i32)\n".as_bytes());
+    wat.extend(
+        in "    (local.set $len (i32.sub (local.get $end) (local.get $first)))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $ptr (call $allocate (i32.const 8) (i32.add (local.get $len) (i32.const 1))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (memory.copy (local.get $ptr) (local.get $first) (local.get $len))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (i32.store8 (i32.add (local.get $ptr) (local.get $len)) (i32.const 0))\n".as_bytes()
+    );
+    wat.extend(in "    (local.get $ptr))\n".as_bytes());
+    wat.extend(in "  (func $digit (param $nibble i32) (result i32)\n".as_bytes());
+    wat.extend(in "    (i32.load8_u (i32.add (i32.const 224) (local.get $nibble))))\n".as_bytes());
+    wat.extend(
+        in "  (func $response (param $object i32) (param $object_len i32) (param $diag i32) (param $diag_len i32) (result i32)\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (local $size i32) (local $ptr i32) (local $cursor i32) (local $index i32) (local $byte i32)\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $size (i32.add (i32.add (i32.const 9) (local.get $diag_len)) (i32.shl (local.get $object_len) (i32.const 1))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $ptr (call $allocate (i32.const 8) (local.get $size)))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (i32.store8 (local.get $ptr) (select (i32.const 79) (i32.const 69) (local.get $object_len)))\n"
+            .as_bytes()
+    );
+    wat.extend(in "    (local.set $index (i32.const 0))\n".as_bytes());
+    wat.extend(in "    (loop $digits\n".as_bytes());
+    wat.extend(
+        in "      (i32.store8 (i32.add (i32.add (local.get $ptr) (i32.const 1)) (local.get $index))\n"
+            .as_bytes()
+    );
+    wat.extend(in "        (call $digit (i32.and (i32.shr_u (local.get $diag_len)\n".as_bytes());
+    wat.extend(
+        in "          (i32.shl (i32.sub (i32.const 7) (local.get $index)) (i32.const 2))) (i32.const 15))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "      (local.set $index (i32.add (local.get $index) (i32.const 1)))\n".as_bytes()
+    );
+    wat.extend(
+        in "      (br_if $digits (i32.lt_u (local.get $index) (i32.const 8))))\n".as_bytes()
+    );
+    wat.extend(in "    (local.set $cursor (i32.add (local.get $ptr) (i32.const 9)))\n".as_bytes());
+    wat.extend(
+        in "    (memory.copy (local.get $cursor) (local.get $diag) (local.get $diag_len))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $cursor (i32.add (local.get $cursor) (local.get $diag_len)))\n"
+            .as_bytes()
+    );
+    wat.extend(in "    (local.set $index (i32.const 0))\n".as_bytes());
+    wat.extend(in "    (block $done\n".as_bytes());
+    wat.extend(in "      (loop $hex\n".as_bytes());
+    wat.extend(
+        in "        (br_if $done (i32.ge_u (local.get $index) (local.get $object_len)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "        (local.set $byte (i32.load8_u (i32.add (local.get $object) (local.get $index))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "        (i32.store8 (local.get $cursor) (call $digit (i32.shr_u (local.get $byte) (i32.const 4))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "        (i32.store8 offset=1 (local.get $cursor) (call $digit (i32.and (local.get $byte) (i32.const 15))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "        (local.set $cursor (i32.add (local.get $cursor) (i32.const 2)))\n".as_bytes()
+    );
+    wat.extend(
+        in "        (local.set $index (i32.add (local.get $index) (i32.const 1)))\n".as_bytes()
+    );
+    wat.extend(in "        (br $hex)))\n".as_bytes());
+    wat.extend(in "    (call $return_pair (local.get $ptr) (local.get $size)))\n".as_bytes());
+    wat.extend(
+        in "  (func (export \"compile\") (param $request i32) (param $length i32) (result i32)\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (local $end i32) (local $target i32) (local $target_end i32) (local $entry i32) (local $entry_end i32)\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (local $source i32) (local $argv i32) (local $argc i32) (local $slot i32)\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (local $object i32) (local $diag i32) (local $object_len i32) (local $diag_len i32)\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (if (i32.or (i32.lt_u (local.get $length) (i32.const 20)) (i32.gt_u (local.get $length) (i32.const 4194304))) (then (return (call $invalid))))\n"
+            .as_bytes()
+    );
+    wat.extend(in "    (if (i32.or\n".as_bytes());
+    wat.extend(
+        in "      (i64.ne (i64.load (local.get $request)) (i64.load (i32.const 200)))\n".as_bytes()
+    );
+    wat.extend(
+        in "      (i32.ne (i32.load offset=8 (local.get $request)) (i32.load (i32.const 208))))\n"
+            .as_bytes()
+    );
+    wat.extend(in "      (then (return (call $invalid))))\n".as_bytes());
+    wat.extend(
+        in "    (local.set $end (i32.add (local.get $request) (local.get $length)))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $target (i32.add (local.get $request) (i32.const 12)))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $target_end (call $line_end (local.get $target) (local.get $end)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (if (i32.eqz (local.get $target_end)) (then (return (call $invalid))))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $entry (i32.add (local.get $target_end) (i32.const 1)))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $entry_end (call $line_end (local.get $entry) (local.get $end)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (if (i32.eqz (local.get $entry_end)) (then (return (call $invalid))))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $source (i32.add (local.get $entry_end) (i32.const 1)))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $object (call $allocate (i32.const 8) (i32.const 32505856)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $diag (call $allocate (i32.const 8) (i32.const 1048576)))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (local.set $argv (call $allocate (i32.const 8) (i32.const 48)))\n".as_bytes()
+    );
+    wat.extend(
+        in "    (call $configure (local.get $source) (i32.sub (local.get $end) (local.get $source))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "      (local.get $object) (i32.const 32505856) (local.get $diag) (i32.const 1048576))\n"
+            .as_bytes()
+    );
+    wat.extend(in "    (i32.store (local.get $argv) (i32.const 150))\n".as_bytes());
+    wat.extend(in "    (i32.store offset=4 (local.get $argv) (i32.const 154))\n".as_bytes());
+    wat.extend(
+        in "    (i32.store offset=8 (local.get $argv) (call $argument (local.get $target) (local.get $target_end)))\n"
+            .as_bytes()
+    );
+    wat.extend(in "    (local.set $slot (i32.add (local.get $argv) (i32.const 12)))\n".as_bytes());
+    wat.extend(in "    (local.set $argc (i32.const 9))\n".as_bytes());
+    wat.extend(in "    (if (i32.ne (local.get $entry) (local.get $entry_end))\n".as_bytes());
+    wat.extend(in "      (then\n".as_bytes());
+    wat.extend(in "        (i32.store (local.get $slot) (i32.const 157))\n".as_bytes());
+    wat.extend(
+        in "        (i32.store offset=4 (local.get $slot) (call $argument (local.get $entry) (local.get $entry_end)))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "        (local.set $slot (i32.add (local.get $slot) (i32.const 8)))\n".as_bytes()
+    );
+    wat.extend(in "        (local.set $argc (i32.const 11))))\n".as_bytes());
+    wat.extend(in "    (i32.store (local.get $slot) (i32.const 160))\n".as_bytes());
+    wat.extend(in "    (i32.store offset=4 (local.get $slot) (i32.const 179))\n".as_bytes());
+    wat.extend(in "    (i32.store offset=8 (local.get $slot) (i32.const 183))\n".as_bytes());
+    wat.extend(in "    (i32.store offset=12 (local.get $slot) (i32.const 139))\n".as_bytes());
+    wat.extend(in "    (i32.store offset=16 (local.get $slot) (i32.const 128))\n".as_bytes());
+    wat.extend(in "    (i32.store offset=20 (local.get $slot) (i32.const 288))\n".as_bytes());
+    wat.extend(in "    (i32.store offset=24 (local.get $slot) (i32.const 0))\n".as_bytes());
+    wat.extend(
+        in "    (if (i32.eqz (call $main (local.get $argc) (local.get $argv)))\n".as_bytes()
+    );
+    wat.extend(in "      (then (local.set $object_len (call $output_length))))\n".as_bytes());
+    wat.extend(in "    (local.set $diag_len (call $diagnostics_length))\n".as_bytes());
+    wat.extend(
+        in "    (if (i32.eqz (i32.or (local.get $object_len) (local.get $diag_len)))\n".as_bytes()
+    );
+    wat.extend(
+        in "      (then (local.set $diag (i32.const 264)) (local.set $diag_len (i32.const 22))))\n"
+            .as_bytes()
+    );
+    wat.extend(
+        in "    (call $response (local.get $object) (local.get $object_len) (local.get $diag) (local.get $diag_len)))\n"
+            .as_bytes()
+    );
+    wat.extend(in ")\n".as_bytes());
+}
+const DXC_LINKAGE: Str = "(core instance $io_instance (instantiate $io))\n(core instance $dxc_instance (instantiate $dxc (with \"a\" (instance $io_instance))))\n(core instance $driver_instance (instantiate $driver (with \"io\" (instance $io_instance)) (with \"dxc\" (instance $dxc_instance))))\n(func (export \"compile\") (param \"request\" string) (result string) (canon lift (core func $driver_instance \"compile\") (memory (core memory $driver_instance \"memory\")) (realloc (core func $driver_instance \"realloc\"))))\n)";
+
+pub enum DxcComponentBuildError {
+    TemplateEncoding,
+    TemplateAssembly(ChunkSeq[u8]),
+    InvalidCompiler(DxcCoreModuleError),
+}
+
+pub fn build_dxc_shader_component(
+    in artifact: Slice[u8]
+) -> Result[ChunkSeq[u8], DxcComponentBuildError] eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let mut wat = ChunkSeq::new[u8]();
+    wat.extend(in "(component ".as_bytes());
+    wat.extend(in DXC_PLACEHOLDER.as_bytes());
+    append_dxc_io_module(inout wat);
+    append_dxc_driver(inout wat);
+    wat.extend(in DXC_LINKAGE.as_bytes());
+    let mut binary = ByteVector { size: 0, data: 0 };
+    let error = IgnisWasmtime::wasmtime_wat2wasm(in wat.as_slice(), inout binary);
+    if error != 0 {
+        let mut message = ByteVector { size: 0, data: 0 };
+        IgnisWasmtime::wasmtime_error_message(error, inout message);
+        let detail = copy_runtime_bytes(message.data, message.size, MAX_TEMPLATE_BYTES);
+        IgnisWasmtime::wasm_byte_vec_delete(inout message);
+        IgnisWasmtime::wasmtime_error_delete(error);
+        let detail = match detail {
+            Option::Some(detail) => detail,
+            Option::None => ChunkSeq::new[u8](),
+        };
+        return Result::Err(DxcComponentBuildError::TemplateAssembly(detail));
+    }
+    let template = copy_runtime_bytes(binary.data, binary.size, MAX_TEMPLATE_BYTES);
+    IgnisWasmtime::wasm_byte_vec_delete(inout binary);
+    match template {
+        Option::Some(template) =>
+            match link_dxc_component_template(in artifact, in template.as_slice())
+        {
+            Result::Ok(component) => Result::Ok(component),
+            Result::Err(error) => Result::Err(DxcComponentBuildError::InvalidCompiler(error)),
+        },
+        Option::None => Result::Err(DxcComponentBuildError::TemplateEncoding),
+    }
+}

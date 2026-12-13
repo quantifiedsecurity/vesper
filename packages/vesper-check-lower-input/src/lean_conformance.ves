@@ -1,0 +1,73 @@
+use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/place-ir-lower::ast::{X_CALL, read_ast};
+use self::{checked_all, lean_lower_input_bytes};
+
+// The production Ignis plan_order Edge, the hazard tags it stores, and
+// both forms of trait call used when comparing dependencies.
+const GRAPH_EDGE: Str = r#"copy struct Edge {
+    before: u32,
+    after: u32,
+    kind: u32,
+    has_resource: u32,
+    resource: u32
+}
+
+impl Ord for Edge {}
+impl Eq for Edge {}
+
+const EDGE_RAW: u32 = 0;
+const EDGE_WAR: u32 = 1;
+const EDGE_WAW: u32 = 2;
+
+fn hazard_kind(aw: bool, bw: bool) -> u32 {
+    if aw && bw { EDGE_WAW } else if aw { EDGE_RAW } else { EDGE_WAR }
+}
+
+fn compare(in a: Edge, in b: Edge) -> Ordering { a.cmp(in b) }
+fn duplicate(in a: Edge, in b: Edge) -> bool { Eq::eq(in a, in b) }"#;
+
+test {
+    fn test_graph_edge_derives_lower_to_concrete_calls() -> bool {
+        match checked_all(in GRAPH_EDGE) {
+            CheckedFields::Fields(0, _) => {},
+            _ => return false,
+        }
+        let buf = match lean_lower_input_bytes(in GRAPH_EDGE) {
+            Option::Some(buf) => buf,
+            Option::None => return false,
+        };
+        let bytes = buf.as_slice();
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in bytes);
+        let ast = read_ast(inout reader, in bytes, in ctx);
+        let mut compare = false;
+        let mut duplicate = false;
+        for i in 0..ast.exs.len() {
+            let call = ast.ex(i);
+            if call.kind != X_CALL || call.s1 > GRAPH_EDGE.as_bytes().len() {
+                continue;
+            }
+            let symbol = wrapping_u32(ast.ex(call.a).a);
+            let index = ast.fn_index(symbol);
+            if index >= ast.fns.len() || ast.function(index).param_count != call.n {
+                return false;
+            }
+            if symbol == ctx.names.lookup(in "impl$Ord.Edge$cmp".as_bytes()) {
+                compare = true;
+            }
+            if symbol == ctx.names.lookup(in "impl$Eq.Edge$eq".as_bytes()) {
+                duplicate = true;
+            }
+        }
+        compare && duplicate
+    }
+
+    fn test_graph_edge_derives_reject_an_ill_typed_constant() -> bool {
+        let source = "copy struct Edge {kind:u32} impl Ord for Edge {} impl Eq for Edge {} const EDGE_RAW:u32=0; const BAD:bool=EDGE_RAW;";
+        match lean_lower_input_bytes(in source) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+}

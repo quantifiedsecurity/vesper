@@ -1,0 +1,464 @@
+//! Derivation identity and verified artifact payloads for the shader cache.
+
+use @vesper-std/hash::blake3::{Digest, blake3, blake3_derive_key, digest_bytes};
+use self::{DxilProgram, ShaderArtifactError, check_compiled_shader_result};
+use self::dxc_protocol::MAX_RESPONSE_DIAGNOSTICS;
+use self::hlsl::hlsl_ast_digest;
+use self::metadata::{WireField};
+
+const CACHE_KEY_CONTEXT: Str = "Vesper Ignis DXIL Shader Model 6.9 cache v4";
+const SYNTAX_QUERY_CONTEXT: Str = "Vesper Ignis DXC HLSL query v1";
+const CACHE_HEADER_BYTES: u64 = 64;
+const CACHE_DIGEST_BYTES: u64 = 32;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+// Version tag at the start of the integrity-checked payload. Legacy payloads
+// start with the DXBC container signature instead.
+const DIAGNOSTIC_PAYLOAD_TAG: u64 = 0x31445349;
+const DIAGNOSTIC_TAG_BYTES: u64 = WORD_BYTES;
+const DIAGNOSTIC_HEADER_BYTES: u64 = DIAGNOSTIC_TAG_BYTES + WORD_BYTES;
+
+pub copy struct ShaderCacheKey {
+    query: Digest,
+    digest: Digest,
+}
+
+impl Eq for ShaderCacheKey {}
+
+pub copy struct ShaderLayoutSelection {
+    pub root: u64,
+    pub structure: u64,
+    pub size: u64,
+    pub alignment: u64,
+}
+
+pub copy enum ShaderCacheError {
+    CacheLayoutName(u64),
+    CacheRecordAlignment,
+    CacheTruncated,
+    CacheWrongKey,
+    CacheWrongObject,
+    CacheInvalidDiagnostics,
+    CacheShaderInvalid(ShaderArtifactError),
+}
+
+pub struct VerifiedShader {
+    bytes: ChunkSeq[u8],
+    key: ShaderCacheKey,
+    program: DxilProgram,
+    diagnostics: ChunkSeq[u8],
+}
+
+fn append_word(inout bytes: ChunkSeq[u8], value: u64) {
+    let mut shift: u32 = 0;
+    for _i in 0..WORD_BYTES {
+        bytes.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+        shift = wrapping_add(shift, BYTE_BITS);
+    }
+}
+
+fn append_slice(inout material: ChunkSeq[u8], in bytes: Slice[u8]) {
+    append_word(inout material, bytes.len());
+    material.extend(in bytes);
+}
+
+const SYNTAX_ROWS: u64 = 64;
+
+copy struct SyntaxRow {
+    spelling: Digest,
+    tree: Digest
+}
+
+pub struct ShaderSyntax {
+    rows: ChunkSeq[SyntaxRow],
+    next: u64,
+    hits: u64
+}
+
+pub fn shader_syntax() -> ShaderSyntax {
+    ShaderSyntax { rows: ChunkSeq::new[SyntaxRow](), next: 0, hits: 0 }
+}
+
+pub fn shader_syntax_hits(in syntax: ShaderSyntax) -> u64 {
+    syntax.hits
+}
+
+// The host tree depends on the source alone. Changing the compiler, wire
+// declaration or target invalidates the specialization but keeps this row.
+fn syntax_row(inout syntax: ShaderSyntax, in source: Slice[u8]) -> SyntaxRow {
+    let spelling = blake3(in source);
+    for i in 0..syntax.rows.len() {
+        if let Option::Some(row) = syntax.rows.try_get(i) {
+            if row.spelling == spelling {
+                syntax.hits = wrapping_add(syntax.hits, 1);
+                return row;
+            }
+        }
+    }
+    let row = SyntaxRow { spelling: spelling, tree: hlsl_ast_digest(in source) };
+    if syntax.rows.len() < SYNTAX_ROWS {
+        syntax.rows.push(row);
+    } else {
+        let index: u64 = syntax.next;
+        let _updated = syntax.rows.try_set(index, row);
+        let next = wrapping_add(index, 1);
+        syntax.next = if next == SYNTAX_ROWS { 0 } else { next };
+    }
+    row
+}
+
+/// Includes the exact compiler artifact, source, entry point, ordered
+/// compiler options, target kind, and the selected wire layout contract.
+pub fn shader_cache_key(
+    compiler: Digest,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in options: Slice[u8],
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[ShaderCacheKey, ShaderCacheError] {
+    let mut syntax = shader_syntax();
+    memoized_shader_cache_key(
+        inout syntax,
+        compiler,
+        in source,
+        in entry,
+        in options,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    )
+}
+
+pub fn memoized_shader_cache_key(
+    inout syntax: ShaderSyntax,
+    compiler: Digest,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in options: Slice[u8],
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[ShaderCacheKey, ShaderCacheError] {
+    if !valid_record_alignment(layout, in fields) {
+        return Result::Err(ShaderCacheError::CacheRecordAlignment);
+    }
+    // Group specializations by compiler and HLSL tree. Keep the exact
+    // spelling in the specialization so source locations in diagnostics
+    // never leak across otherwise equivalent edits.
+    let row = syntax_row(inout syntax, in source);
+    let mut inputs = ChunkSeq::new[u8]();
+    digest_bytes(compiler, inout inputs);
+    digest_bytes(row.tree, inout inputs);
+    let query = blake3_derive_key(in SYNTAX_QUERY_CONTEXT, in inputs.as_slice());
+    let mut material = ChunkSeq::new[u8]();
+    digest_bytes(query, inout material);
+    digest_bytes(row.spelling, inout material);
+    append_slice(inout material, in entry);
+    append_slice(inout material, in options);
+    append_word(inout material, shader_kind);
+    append_word(inout material, layout.root);
+    append_word(inout material, layout.structure);
+    append_word(inout material, layout.size);
+    append_word(inout material, layout.alignment);
+    append_word(inout material, fields.len());
+    for i in 0..fields.len() {
+        let field = match fields.try_get(i) {
+            Option::Some(field) => field,
+            Option::None => return Result::Err(ShaderCacheError::CacheLayoutName(i)),
+        };
+        if field.name_start > names.len()
+            || field.name_length > wrapping_sub(names.len(), field.name_start)
+        {
+            return Result::Err(ShaderCacheError::CacheLayoutName(i));
+        }
+        let end = wrapping_add(field.name_start, field.name_length);
+        append_slice(inout material, in names[field.name_start..end]);
+        append_word(inout material, field.byte_offset);
+        append_word(inout material, field.component_type);
+        append_word(inout material, field.scalar_bits);
+        append_word(inout material, field.lanes);
+        append_word(inout material, field.alignment);
+    }
+    Result::Ok(ShaderCacheKey {
+        query: query,
+        digest: blake3_derive_key(in CACHE_KEY_CONTEXT, in material.as_slice()),
+    })
+}
+
+fn valid_record_alignment(layout: ShaderLayoutSelection, in fields: Slice[WireField]) -> bool {
+    let mask = wrapping_sub(layout.alignment, 1);
+    if layout.alignment == 0 || (layout.alignment & mask) != 0 || (layout.size & mask) != 0 {
+        return false;
+    }
+    for i in 0..fields.len() {
+        match fields.try_get(i) {
+            Option::Some(field) if field.alignment <= layout.alignment => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+pub fn shader_query_digest(key: ShaderCacheKey) -> Digest {
+    key.query
+}
+
+pub fn shader_key_digest(key: ShaderCacheKey) -> Digest {
+    key.digest
+}
+
+/// Only checked compiler output can produce a publishable shader.
+pub fn verify_shader_for_cache(
+    key: ShaderCacheKey,
+    sink bytes: ChunkSeq[u8],
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[VerifiedShader, ShaderCacheError] {
+    if !valid_record_alignment(layout, in fields) {
+        return Result::Err(ShaderCacheError::CacheRecordAlignment);
+    }
+    let checked = check_compiled_shader_result(
+        in bytes.as_slice(),
+        shader_kind,
+        layout.root,
+        layout.structure,
+        layout.size,
+        in names,
+        in fields
+    );
+    match checked {
+        Result::Ok(program) =>
+            Result::Ok(VerifiedShader {
+                bytes: bytes,
+                key: key,
+                program: program,
+                diagnostics: ChunkSeq::new[u8]()
+            }),
+        Result::Err(error) => Result::Err(ShaderCacheError::CacheShaderInvalid(error)),
+    }
+}
+
+pub fn shader_program(in shader: VerifiedShader) -> DxilProgram {
+    shader.program
+}
+
+pub fn verified_shader_key(in shader: VerifiedShader) -> ShaderCacheKey {
+    shader.key
+}
+
+pub fn verified_shader_bytes(in shader: VerifiedShader) -> u64 {
+    wrapping_add(shader.bytes.len(), shader.diagnostics.len())
+}
+
+pub fn take_verified_dxil(sink shader: VerifiedShader) -> ChunkSeq[u8] {
+    let VerifiedShader { bytes, key: _, program: _, diagnostics: _ } = shader;
+    bytes
+}
+
+fn copy_verified_dxil(in shader: VerifiedShader) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in shader.bytes.as_slice());
+    bytes
+}
+
+pub fn copy_verified_shader(in shader: VerifiedShader) -> VerifiedShader {
+    VerifiedShader {
+        bytes: copy_verified_dxil(in shader),
+        key: shader.key,
+        program: shader.program,
+        diagnostics: copy_shader_diagnostics(in shader)
+    }
+}
+
+pub fn copy_shader_diagnostics(in shader: VerifiedShader) -> ChunkSeq[u8] {
+    let mut diagnostics = ChunkSeq::new[u8]();
+    diagnostics.extend(in shader.diagnostics.as_slice());
+    diagnostics
+}
+
+pub fn set_shader_diagnostics(
+    inout shader: VerifiedShader,
+    in diagnostics: Slice[u8]
+) -> Result[(), ShaderCacheError] {
+    if diagnostics.len() > MAX_RESPONSE_DIAGNOSTICS {
+        return Result::Err(ShaderCacheError::CacheInvalidDiagnostics);
+    }
+    let mut stored = ChunkSeq::new[u8]();
+    stored.extend(in diagnostics);
+    shader.diagnostics = stored;
+    Result::Ok(())
+}
+
+/// Encodes a blob ready for content-addressed storage.
+pub fn encode_cached_shader(in shader: VerifiedShader) -> ChunkSeq[u8] {
+    let mut payload = ChunkSeq::new[u8]();
+    if shader.diagnostics.len() != 0 {
+        append_word(inout payload, DIAGNOSTIC_PAYLOAD_TAG);
+        append_word(inout payload, shader.diagnostics.len());
+        payload.extend(in shader.diagnostics.as_slice());
+    }
+    payload.extend(in shader.bytes.as_slice());
+    let mut output = ChunkSeq::new[u8]();
+    digest_bytes(shader.key.digest, inout output);
+    digest_bytes(blake3(in payload.as_slice()), inout output);
+    output.extend(in payload.as_slice());
+    output
+}
+
+fn matches_digest(in expected: Slice[u8], digest: Digest) -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    digest_bytes(digest, inout bytes);
+    if expected.len() != bytes.len() {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if expected.try_get(i) != bytes.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks the derivation identity, object digest and wire layout on a cache
+/// hit before returning bytecode for pipeline creation.
+pub fn decode_cached_shader(
+    key: ShaderCacheKey,
+    in encoded: Slice[u8],
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[VerifiedShader, ShaderCacheError] {
+    if encoded.len() <= CACHE_HEADER_BYTES {
+        return Result::Err(ShaderCacheError::CacheTruncated);
+    }
+    if !matches_digest(in encoded[0..CACHE_DIGEST_BYTES], key.digest) {
+        return Result::Err(ShaderCacheError::CacheWrongKey);
+    }
+    let header = CACHE_HEADER_BYTES;
+    let digest = CACHE_DIGEST_BYTES;
+    let payload = encoded[header..encoded.len()];
+    if !matches_digest(in encoded[digest..header], blake3(in payload)) {
+        return Result::Err(ShaderCacheError::CacheWrongObject);
+    }
+    let dxil_start = if payload.try_read_u64_le(0) == Option::Some(DIAGNOSTIC_PAYLOAD_TAG) {
+        let length = payload.try_read_u64_le(DIAGNOSTIC_TAG_BYTES).unwrap_or(0);
+        let start = wrapping_add(DIAGNOSTIC_HEADER_BYTES, length);
+        if length == 0 || length > MAX_RESPONSE_DIAGNOSTICS || start >= payload.len() {
+            return Result::Err(ShaderCacheError::CacheInvalidDiagnostics);
+        }
+        start
+    } else {
+        0
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in payload[dxil_start..payload.len()]);
+    let mut shader = verify_shader_for_cache(
+        key,
+        sink bytes,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    )?;
+    if dxil_start != 0 {
+        let diagnostic_start = DIAGNOSTIC_HEADER_BYTES;
+        set_shader_diagnostics(inout shader, in payload[diagnostic_start..dxil_start])?;
+    }
+    Result::Ok(shader)
+}
+
+test {
+    // @case shader_cache_preserves_record_alignment()
+    fn shader_cache_preserves_record_alignment() -> bool {
+        let compiler = blake3(in "compiler".as_bytes());
+        let natural = ShaderLayoutSelection { root: 0, structure: 0, size: 8, alignment: 4 };
+        let mut aligned = natural;
+        aligned.alignment = 8;
+        let mut underaligned = natural;
+        underaligned.alignment = 2;
+        let mut fields = ChunkSeq::new[WireField]();
+        fields.push(WireField {
+            name_start: 0,
+            name_length: 1,
+            byte_offset: 0,
+            component_type: 5,
+            scalar_bits: 32,
+            lanes: 1,
+            alignment: 4
+        });
+        let first = shader_cache_key(
+            compiler,
+            in "source".as_bytes(),
+            in "main".as_bytes(),
+            in "".as_bytes(),
+            5,
+            natural,
+            in "x".as_bytes(),
+            in fields.as_slice()
+        );
+        let second = shader_cache_key(
+            compiler,
+            in "source".as_bytes(),
+            in "main".as_bytes(),
+            in "".as_bytes(),
+            5,
+            aligned,
+            in "x".as_bytes(),
+            in fields.as_slice()
+        );
+        let invalid = shader_cache_key(
+            compiler,
+            in "source".as_bytes(),
+            in "main".as_bytes(),
+            in "".as_bytes(),
+            5,
+            underaligned,
+            in "x".as_bytes(),
+            in fields.as_slice()
+        );
+        match (first, second, invalid) {
+            (Result::Ok(a), Result::Ok(b), Result::Err(ShaderCacheError::CacheRecordAlignment)) =>
+                a != b,
+            _ => false,
+        }
+    }
+
+    // @case cache_options_are_delimited()
+    fn cache_options_are_delimited() -> bool {
+        let compiler = blake3(in "compiler".as_bytes());
+        let layout = ShaderLayoutSelection { root: 0, structure: 0, size: 0, alignment: 1 };
+        let fields = ChunkSeq::new[WireField]();
+        let first = shader_cache_key(
+            compiler,
+            in "source".as_bytes(),
+            in "ab".as_bytes(),
+            in "c".as_bytes(),
+            5,
+            layout,
+            in "".as_bytes(),
+            in fields.as_slice()
+        );
+        let second = shader_cache_key(
+            compiler,
+            in "source".as_bytes(),
+            in "a".as_bytes(),
+            in "bc".as_bytes(),
+            5,
+            layout,
+            in "".as_bytes(),
+            in fields.as_slice()
+        );
+        match (first, second) {
+            (Result::Ok(a), Result::Ok(b)) => a != b,
+            _ => false,
+        }
+    }
+}

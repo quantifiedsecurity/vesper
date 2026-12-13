@@ -5,9 +5,12 @@ use self::constants::{
 };
 use self::interop::{ascii_wide, succeeded};
 
-pub fn run_with_runtime(
-    run: fn() -> i64 eff [Ffi[AuraPackageGraph], Ffi[AuraWinRt], Ffi[AuraCom]]
-) -> i64 eff [Ffi[AuraPackageGraph], Ffi[AuraWinRt], Ffi[AuraCom]] {
+pub linear struct WinUiRuntime {
+    dependency: u64,
+    context: u64,
+}
+
+pub fn open_runtime() -> Result[WinUiRuntime, i64] eff [Ffi[AuraPackageGraph], Ffi[AuraWinRt]] {
     let family = ascii_wide(in "Microsoft.WindowsAppRuntime.1.8_8wekyb3d8bbwe");
     let mut dependency = NULL;
     if !succeeded(AuraPackageGraph::TryCreatePackageDependency(
@@ -20,7 +23,7 @@ pub fn run_with_runtime(
         DEFAULT_OPTIONS,
         inout dependency
     )) {
-        return PACKAGE_RESOLUTION_FAILED;
+        return Result::Err(PACKAGE_RESOLUTION_FAILED);
     }
     let mut context = NULL;
     let add = AuraPackageGraph::AddPackageDependency(
@@ -30,32 +33,48 @@ pub fn run_with_runtime(
         inout context,
         NULL
     );
-    let status = if add < 0 {
-        PACKAGE_ATTACH_FAILED
-    } else {
-        let result = if AuraWinRt::RoInitialize(SINGLE_THREADED) < 0 {
-            APARTMENT_INIT_FAILED
-        } else {
-            let result = run();
-            AuraWinRt::RoUninitialize();
-            result
-        };
-        let remove = AuraPackageGraph::RemovePackageDependency(context);
-        if result == 0 && remove < 0 {
-            PACKAGE_CLEANUP_FAILED
-        } else {
-            result
-        }
-    };
+    if add < 0 {
+        let _ = release_dependency(dependency);
+        return Result::Err(PACKAGE_ATTACH_FAILED);
+    }
+    if AuraWinRt::RoInitialize(SINGLE_THREADED) < 0 {
+        let _ = AuraPackageGraph::RemovePackageDependency(context);
+        let _ = release_dependency(dependency);
+        return Result::Err(APARTMENT_INIT_FAILED);
+    }
+    Result::Ok(WinUiRuntime { dependency: dependency, context: context })
+}
+
+fn release_dependency(dependency: u64) -> bool eff [Ffi[AuraPackageGraph]] {
     let delete = AuraPackageGraph::DeletePackageDependency(dependency);
     let freed = AuraPackageGraph::HeapFree(
         AuraPackageGraph::GetProcessHeap(),
         DEFAULT_OPTIONS,
         dependency
     );
-    if status == 0 && (delete < 0 || freed == 0) {
+    delete >= 0 && freed != 0
+}
+
+pub fn close_runtime(
+    sink runtime: WinUiRuntime,
+    status: i64
+) -> i64 eff [Ffi[AuraPackageGraph], Ffi[AuraWinRt]] {
+    let WinUiRuntime { dependency, context } = runtime;
+    AuraWinRt::RoUninitialize();
+    let removed = AuraPackageGraph::RemovePackageDependency(context);
+    let released = release_dependency(dependency);
+    if status == 0 && (removed < 0 || !released) {
         PACKAGE_CLEANUP_FAILED
     } else {
         status
+    }
+}
+
+pub fn run_with_runtime(
+    run: fn() -> i64 eff [Ffi[AuraPackageGraph], Ffi[AuraWinRt], Ffi[AuraCom]]
+) -> i64 eff [Ffi[AuraPackageGraph], Ffi[AuraWinRt], Ffi[AuraCom]] {
+    match open_runtime() {
+        Result::Ok(runtime) => close_runtime(sink runtime, run()),
+        Result::Err(status) => status,
     }
 }

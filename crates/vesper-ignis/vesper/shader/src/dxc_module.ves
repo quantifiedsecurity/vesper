@@ -1,0 +1,198 @@
+//! Adapts the pinned DXC core module for an in-memory component linker.
+//! The input is dxc.wasm from dxc-wasm-prebuilt.zip in the
+//! dxc-wasm-prebuilt-latest release of Devsh-Graphics-Programming/llvmpipe2wasm.
+//! Archive SHA-256: 62d1111dab719ae84fb892b6491a40892d482460a53658b7be6d862b24b5b3bd.
+
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+
+const DXC_CORE_DIGEST: Str = "98cbba74dc9964994c1c3c969c630ea5dec1a2a0576a11bf26b818c0286f9d36";
+const DXC_CORE_BYTES: u64 = 17334087;
+const CORE_HEADER_BYTES: u64 = 8;
+const COMPONENT_CORE_MODULE_SECTION: u8 = 1;
+const WASM_MAGIC: u32 = 0x6d736100;
+const WASM_CORE_VERSION: u32 = 1;
+const WASM_COMPONENT_VERSION: u32 = 0x0001000d;
+const WASM_VERSION_OFFSET: u64 = 4;
+const IMPORT_SECTION: u8 = 2;
+const MEMORY_SECTION: u8 = 5;
+const EXPORT_SECTION: u8 = 7;
+const EXTERNAL_FUNCTION: u8 = 0;
+const EXTERNAL_MEMORY: u8 = 2;
+const MEMORY_WITH_MAXIMUM: u8 = 1;
+const INITIAL_PAGES: u64 = 284;
+const MAXIMUM_PAGES: u64 = 8192;
+const IMPORT_NAMESPACE: Str = "a";
+const MEMORY_FIELD: Str = "memory";
+const GET_REGISTRY: u64 = 335;
+const INIT_DXIL_VALUE_CACHE: u64 = 5793;
+const INIT_POST_DOMINATOR: u64 = 4010;
+const EXTRA_EXPORTS: u64 = 3;
+const LEB_MASK: u64 = 127;
+const LEB_CONTINUATION: u8 = 128;
+const LEB_SHIFT: u32 = 7;
+const U32_LEB_BYTES: u64 = 5;
+const U32_MAX: u64 = 0xffffffff;
+
+pub copy enum DxcCoreModuleError {
+    UnexpectedArtifact,
+    InvalidModule,
+    InvalidComponentTemplate,
+}
+
+/// Replaces the first core module of the adapter template with pinned DXC.
+/// The template's first module supplies the exports referenced by the driver
+/// when the text format is assembled. Wasmtime validates the combined module.
+pub fn link_dxc_component_template(
+    in source: Slice[u8],
+    in template: Slice[u8]
+) -> Result[ChunkSeq[u8], DxcCoreModuleError] {
+    if template.try_read_u32_le(0) != Option::Some(WASM_MAGIC)
+        || template.try_read_u32_le(WASM_VERSION_OFFSET) != Option::Some(WASM_COMPONENT_VERSION)
+        || template.try_get(CORE_HEADER_BYTES) != Option::Some(COMPONENT_CORE_MODULE_SECTION)
+    {
+        return Result::Err(DxcCoreModuleError::InvalidComponentTemplate);
+    }
+    let envelope = wrapping_add(CORE_HEADER_BYTES, 1);
+    let mut offset = envelope;
+    let size = match read_uleb(in template, inout offset) {
+        Option::Some(size) if size <= wrapping_sub(template.len(), offset)
+            && size >= CORE_HEADER_BYTES =>
+            size,
+        _ => return Result::Err(DxcCoreModuleError::InvalidComponentTemplate),
+    };
+    if template.try_read_u32_le(offset) != Option::Some(WASM_MAGIC)
+        || template.try_read_u32_le(wrapping_add(offset, WASM_VERSION_OFFSET))
+            != Option::Some(WASM_CORE_VERSION)
+    {
+        return Result::Err(DxcCoreModuleError::InvalidComponentTemplate);
+    }
+    let core = prepare_dxc_core_module(in source)?;
+    let rest = wrapping_add(offset, size);
+    let end = template.len();
+    let mut output = ChunkSeq::with_capacity[u8](wrapping_add(core.len(), end));
+    output.extend(in template[0..envelope]);
+    write_uleb(inout output, core.len());
+    output.extend(in core.as_slice());
+    output.extend(in template[rest..end]);
+    Result::Ok(output)
+}
+
+fn read_uleb(in bytes: Slice[u8], inout offset: u64) -> Option[u64] {
+    let mut value = 0;
+    let mut shift = 0;
+    for _ in 0..U32_LEB_BYTES {
+        let byte = bytes.try_get(offset)?;
+        offset = wrapping_add(offset, 1);
+        value = value | wrapping_shl_u64(widen_u64(byte) & LEB_MASK, shift);
+        if (byte & LEB_CONTINUATION) == 0 {
+            if value <= U32_MAX {
+                return Option::Some(value);
+            }
+            return Option::None;
+        }
+        shift = wrapping_add(shift, LEB_SHIFT);
+    }
+    Option::None
+}
+
+fn write_uleb(inout output: ChunkSeq[u8], value: u64) {
+    let mut left = value;
+    while left > LEB_MASK {
+        output.push(wrapping_u8(left & LEB_MASK) | LEB_CONTINUATION);
+        left = wrapping_shr_u64(left, LEB_SHIFT);
+    }
+    output.push(wrapping_u8(left));
+}
+
+fn write_name(inout output: ChunkSeq[u8], in name: Str) {
+    write_uleb(inout output, name.len());
+    output.extend(in name.as_bytes());
+}
+
+fn write_function_export(inout output: ChunkSeq[u8], in name: Str, index: u64) {
+    write_name(inout output, in name);
+    output.push(EXTERNAL_FUNCTION);
+    write_uleb(inout output, index);
+}
+
+fn rewrite_vector(
+    in section: Slice[u8],
+    memory_import: bool,
+    inout output: ChunkSeq[u8]
+) -> Option[Unit] {
+    let mut offset = 0;
+    let count = read_uleb(in section, inout offset)?;
+    let end = section.len();
+    let mut payload = ChunkSeq::new[u8]();
+    let extra = if memory_import { 1 } else { EXTRA_EXPORTS };
+    write_uleb(inout payload, wrapping_add(count, extra));
+    payload.extend(in section[offset..end]);
+    if memory_import {
+        write_name(inout payload, in IMPORT_NAMESPACE);
+        write_name(inout payload, in MEMORY_FIELD);
+        payload.push(EXTERNAL_MEMORY);
+        payload.push(MEMORY_WITH_MAXIMUM);
+        write_uleb(inout payload, INITIAL_PAGES);
+        write_uleb(inout payload, MAXIMUM_PAGES);
+    } else {
+        write_function_export(inout payload, in "ignis_get_pass_registry", GET_REGISTRY);
+        write_function_export(
+            inout payload,
+            in "ignis_init_dxil_value_cache",
+            INIT_DXIL_VALUE_CACHE
+        );
+        write_function_export(inout payload, in "ignis_init_post_dominator", INIT_POST_DOMINATOR);
+    }
+    output.push(
+        if memory_import {
+            IMPORT_SECTION
+        } else {
+            EXPORT_SECTION
+        }
+    );
+    write_uleb(inout output, payload.len());
+    output.extend(in payload.as_slice());
+    Option::Some(())
+}
+
+fn rewrite_module(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut output = ChunkSeq::with_capacity[u8](bytes.len());
+    output.extend(in bytes[0..CORE_HEADER_BYTES]);
+    let mut offset = CORE_HEADER_BYTES;
+    while offset < bytes.len() {
+        let start = offset;
+        let kind = bytes.try_get(offset)?;
+        offset = wrapping_add(offset, 1);
+        let length = read_uleb(in bytes, inout offset)?;
+        if length > wrapping_sub(bytes.len(), offset) {
+            return Option::None;
+        }
+        let end = wrapping_add(offset, length);
+        match kind {
+            IMPORT_SECTION => rewrite_vector(in bytes[offset..end], true, inout output)?,
+            EXPORT_SECTION => rewrite_vector(in bytes[offset..end], false, inout output)?,
+            MEMORY_SECTION => (),
+            _ => output.extend(in bytes[start..end]),
+        }
+        offset = end;
+    }
+    Option::Some(output)
+}
+
+/// Verifies the exact upstream compiler before interpreting function indices.
+/// The compiler's original memory index is preserved, but the linker now
+/// supplies that memory. The analysis exports let the guest initialize DXC.
+pub fn prepare_dxc_core_module(in bytes: Slice[u8]) -> Result[ChunkSeq[u8], DxcCoreModuleError] {
+    if bytes.len() != DXC_CORE_BYTES {
+        return Result::Err(DxcCoreModuleError::UnexpectedArtifact);
+    }
+    let mut digest = String::new();
+    digest_hex(blake3(in bytes), inout digest);
+    if digest != DXC_CORE_DIGEST {
+        return Result::Err(DxcCoreModuleError::UnexpectedArtifact);
+    }
+    match rewrite_module(in bytes) {
+        Option::Some(module) => Result::Ok(module),
+        Option::None => Result::Err(DxcCoreModuleError::InvalidModule),
+    }
+}

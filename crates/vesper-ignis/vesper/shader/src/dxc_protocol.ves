@@ -1,0 +1,313 @@
+//! Shader Model 6.9 requests for the Ignis DXC component.
+
+pub const PROTOCOL_VERSION: Str = "ignis-dxc/1";
+pub const MAX_REQUEST_BYTES: u64 = 4194304;
+pub const MAX_RESPONSE_BYTES: u64 = 67108864;
+pub const MAX_RESPONSE_DIAGNOSTICS: u64 = 1048576;
+pub const RESPONSE_OK: u8 = 79;
+pub const RESPONSE_ERROR: u8 = 69;
+pub const RESPONSE_LENGTH_DIGITS: u64 = 8;
+pub const RESPONSE_HEADER_BYTES: u64 = 1 + RESPONSE_LENGTH_DIGITS;
+const HEX_SYMBOLS: Str = "0123456789abcdef";
+const HEX_NIBBLE_MASK: u64 = 15;
+const HEX_NIBBLE_BITS: u32 = 4;
+const HEX_DIGITS_PER_BYTE: u64 = 2;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const NUL: u8 = 0;
+const REQUEST_HEADER_LINES: u64 = 3;
+const PIXEL_KIND: u64 = 0;
+const VERTEX_KIND: u64 = 1;
+const GEOMETRY_KIND: u64 = 2;
+const HULL_KIND: u64 = 3;
+const DOMAIN_KIND: u64 = 4;
+const COMPUTE_KIND: u64 = 5;
+const LIBRARY_KIND: u64 = 6;
+const MESH_KIND: u64 = 13;
+const AMPLIFICATION_KIND: u64 = 14;
+
+pub copy enum DxcProfile {
+    ProfilePixel,
+    ProfileVertex,
+    ProfileGeometry,
+    ProfileHull,
+    ProfileDomain,
+    ProfileCompute,
+    ProfileLibrary,
+    ProfileMesh,
+    ProfileAmplification,
+}
+
+pub copy enum DxcRequestError {
+    InvalidEntryPoint,
+    InvalidEncoding,
+    InvalidProtocol,
+    InvalidTarget,
+    RequestTooLarge,
+}
+
+pub struct DxcGuestRequest {
+    pub profile: DxcProfile,
+    pub entry: String,
+    pub source: String,
+}
+
+pub copy enum DxcResponseEncodingError {
+    ResponseTooLarge,
+    EmptyObject,
+    InvalidEncoding,
+}
+
+pub struct DxcRequest {
+    pub text: String,
+    pub shader_kind: u64,
+}
+
+pub fn profile_target(profile: DxcProfile) -> (String, u64) {
+    match profile {
+        DxcProfile::ProfilePixel => ("ps_6_9", PIXEL_KIND),
+        DxcProfile::ProfileVertex => ("vs_6_9", VERTEX_KIND),
+        DxcProfile::ProfileGeometry => ("gs_6_9", GEOMETRY_KIND),
+        DxcProfile::ProfileHull => ("hs_6_9", HULL_KIND),
+        DxcProfile::ProfileDomain => ("ds_6_9", DOMAIN_KIND),
+        DxcProfile::ProfileCompute => ("cs_6_9", COMPUTE_KIND),
+        DxcProfile::ProfileLibrary => ("lib_6_9", LIBRARY_KIND),
+        DxcProfile::ProfileMesh => ("ms_6_9", MESH_KIND),
+        DxcProfile::ProfileAmplification => ("as_6_9", AMPLIFICATION_KIND),
+    }
+}
+
+fn valid_entry(in bytes: Slice[u8], library: bool) -> bool {
+    if (bytes.len() == 0) != library {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        match bytes.try_get(i) {
+            Option::Some(byte) if byte != NUL && byte != CARRIAGE_RETURN && byte != LINE_FEED => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Encode the version, target and entry as LF-terminated lines followed by
+/// the complete UTF-8 source. The source can contain arbitrary line endings.
+pub fn encode_dxc_request(
+    profile: DxcProfile,
+    in entry: Str,
+    in source: Str
+) -> Result[DxcRequest, DxcRequestError] {
+    let (target, kind) = profile_target(profile);
+    let header_bytes = wrapping_add(
+        wrapping_add(PROTOCOL_VERSION.len(), target.len()),
+        REQUEST_HEADER_LINES
+    );
+    let payload_limit = wrapping_sub(MAX_REQUEST_BYTES, header_bytes);
+    if entry.len() > payload_limit || source.len() > wrapping_sub(payload_limit, entry.len()) {
+        return Result::Err(DxcRequestError::RequestTooLarge);
+    }
+    if !valid_entry(in entry.as_bytes(), kind == LIBRARY_KIND) {
+        return Result::Err(DxcRequestError::InvalidEntryPoint);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in PROTOCOL_VERSION.as_bytes());
+    bytes.push(LINE_FEED);
+    bytes.extend(in target.as_bytes());
+    bytes.push(LINE_FEED);
+    bytes.extend(in entry.as_bytes());
+    bytes.push(LINE_FEED);
+    bytes.extend(in source.as_bytes());
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) => Result::Ok(DxcRequest { text: text, shader_kind: kind }),
+        Option::None => Result::Err(DxcRequestError::InvalidEncoding),
+    }
+}
+
+fn line_feed(in bytes: Slice[u8], start: u64) -> Option[u64] {
+    for index in start..bytes.len() {
+        if bytes.try_get(index) == Option::Some(LINE_FEED) {
+            return Option::Some(index);
+        }
+    }
+    Option::None
+}
+
+/// Exact prefix used by the artifact key. Keep all header bytes, including
+/// line terminators, even for a custom component with a different protocol.
+pub fn dxc_source_start(in bytes: Slice[u8]) -> u64 {
+    let mut start: u64 = 0;
+    for _ in 0..REQUEST_HEADER_LINES {
+        match line_feed(in bytes, start) {
+            Option::Some(pos) => start = wrapping_add(pos, 1),
+            Option::None => return 0,
+        }
+    }
+    start
+}
+
+pub fn decode_profile(in target: String) -> Option[DxcProfile] {
+    let mut profiles = ChunkSeq::new[DxcProfile]();
+    profiles.push(DxcProfile::ProfilePixel);
+    profiles.push(DxcProfile::ProfileVertex);
+    profiles.push(DxcProfile::ProfileGeometry);
+    profiles.push(DxcProfile::ProfileHull);
+    profiles.push(DxcProfile::ProfileDomain);
+    profiles.push(DxcProfile::ProfileCompute);
+    profiles.push(DxcProfile::ProfileLibrary);
+    profiles.push(DxcProfile::ProfileMesh);
+    profiles.push(DxcProfile::ProfileAmplification);
+    for index in 0..profiles.len() {
+        if let Option::Some(profile) = profiles.try_get(index) {
+            let (name, _) = profile_target(profile);
+            if name == target {
+                return Option::Some(profile);
+            }
+        }
+    }
+    Option::None
+}
+
+/// Parses exactly the three header lines and leaves the HLSL source intact.
+pub fn decode_dxc_request(in text: Str) -> Result[DxcGuestRequest, DxcRequestError] {
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Result::Err(DxcRequestError::RequestTooLarge);
+    }
+    let version_end = PROTOCOL_VERSION.len();
+    if bytes.try_get(version_end) != Option::Some(LINE_FEED) {
+        return Result::Err(DxcRequestError::InvalidProtocol);
+    }
+    match String::from_utf8(in bytes[0..version_end]) {
+        Option::Some(version) if version == PROTOCOL_VERSION => (),
+        _ => return Result::Err(DxcRequestError::InvalidProtocol),
+    }
+    let target_start = wrapping_add(version_end, 1);
+    let target_end = match line_feed(in bytes, target_start) {
+        Option::Some(end) => end,
+        Option::None => return Result::Err(DxcRequestError::InvalidProtocol),
+    };
+    let target = match String::from_utf8(in bytes[target_start..target_end]) {
+        Option::Some(target) => target,
+        Option::None => return Result::Err(DxcRequestError::InvalidEncoding),
+    };
+    let profile = match decode_profile(in target) {
+        Option::Some(profile) => profile,
+        Option::None => return Result::Err(DxcRequestError::InvalidTarget),
+    };
+    let entry_start = wrapping_add(target_end, 1);
+    let entry_end = match line_feed(in bytes, entry_start) {
+        Option::Some(end) => end,
+        Option::None => return Result::Err(DxcRequestError::InvalidProtocol),
+    };
+    let (_, kind) = profile_target(profile);
+    if !valid_entry(in bytes[entry_start..entry_end], kind == LIBRARY_KIND) {
+        return Result::Err(DxcRequestError::InvalidEntryPoint);
+    }
+    let source_start = wrapping_add(entry_end, 1);
+    let source_end = bytes.len();
+    match (
+        String::from_utf8(in bytes[entry_start..entry_end]),
+        String::from_utf8(in bytes[source_start..source_end])
+    ) {
+        (Option::Some(entry), Option::Some(source)) =>
+            Result::Ok(DxcGuestRequest { profile: profile, entry: entry, source: source }),
+        _ => Result::Err(DxcRequestError::InvalidEncoding),
+    }
+}
+
+/// Frames DXC output for the component's UTF-8 result. Failed compilations
+/// carry diagnostics alone, and successful ones include the bytecode as hex.
+pub fn encode_dxc_response(
+    success: bool,
+    in diagnostics: Str,
+    in dxil: Slice[u8]
+) -> Result[String, DxcResponseEncodingError] {
+    let length = diagnostics.len();
+    let available = wrapping_sub(MAX_RESPONSE_BYTES, RESPONSE_HEADER_BYTES);
+    if length > MAX_RESPONSE_DIAGNOSTICS
+        || dxil.len() > wrapping_sub(available, length) / HEX_DIGITS_PER_BYTE
+    {
+        return Result::Err(DxcResponseEncodingError::ResponseTooLarge);
+    }
+    if success && dxil.len() == 0 {
+        return Result::Err(DxcResponseEncodingError::EmptyObject);
+    }
+    let symbols = HEX_SYMBOLS.as_bytes();
+    let mut response = ChunkSeq::new[u8]();
+    response.push(if success { RESPONSE_OK } else { RESPONSE_ERROR });
+    for index in 0..RESPONSE_LENGTH_DIGITS {
+        let remaining = wrapping_sub(wrapping_sub(RESPONSE_LENGTH_DIGITS, 1), index);
+        let shift = wrapping_mul(wrapping_u32(remaining), HEX_NIBBLE_BITS);
+        let digit = wrapping_shr_u64(length, shift) & HEX_NIBBLE_MASK;
+        response.push(symbols.try_get(digit).unwrap_or(0));
+    }
+    response.extend(in diagnostics.as_bytes());
+    if success {
+        for index in 0..dxil.len() {
+            let byte = widen_u64(dxil.try_get(index).unwrap_or(0));
+            response.push(symbols.try_get(wrapping_shr_u64(byte, HEX_NIBBLE_BITS)).unwrap_or(0));
+            response.push(symbols.try_get(byte & HEX_NIBBLE_MASK).unwrap_or(0));
+        }
+    }
+    match String::from_utf8(in response.as_slice()) {
+        Option::Some(response) => Result::Ok(response),
+        Option::None => Result::Err(DxcResponseEncodingError::InvalidEncoding),
+    }
+}
+
+@test
+fn test_dxc_request_framing() -> bool {
+    let compute = match encode_dxc_request(DxcProfile::ProfileCompute, in "main", in "a\nb\n") {
+        Result::Ok(request) =>
+            request.shader_kind == COMPUTE_KIND
+                && request.text == "ignis-dxc/1\ncs_6_9\nmain\na\nb\n",
+        Result::Err(_) => false,
+    };
+    let library = match encode_dxc_request(DxcProfile::ProfileLibrary, in "", in "library") {
+        Result::Ok(request) =>
+            request.shader_kind == LIBRARY_KIND
+                && request.text == "ignis-dxc/1\nlib_6_9\n\nlibrary",
+        Result::Err(_) => false,
+    };
+    let injected = match encode_dxc_request(
+        DxcProfile::ProfileCompute,
+        in "main\nforced",
+        in "source"
+    ) {
+        Result::Err(DxcRequestError::InvalidEntryPoint) => true,
+        _ => false,
+    };
+    compute && library && injected
+}
+
+@test
+fn test_guest_protocol_roundtrip() -> bool {
+    let source = "// Café\r\na\nb\n";
+    let request = match encode_dxc_request(DxcProfile::ProfilePixel, in "shade", in source) {
+        Result::Ok(request) => request,
+        Result::Err(_) => return false,
+    };
+    let parsed = match decode_dxc_request(in request.text.as_str()) {
+        Result::Ok(parsed) => parsed,
+        Result::Err(_) => return false,
+    };
+    let (_, kind) = profile_target(parsed.profile);
+    let valid = kind == PIXEL_KIND && parsed.source == source && parsed.entry == "shade";
+    let wrong_profile = match decode_dxc_request(in "ignis-dxc/1\ncs_6_8\nmain\nshader") {
+        Result::Err(DxcRequestError::InvalidTarget) => true,
+        _ => false,
+    };
+    let empty_entry = match decode_dxc_request(in "ignis-dxc/1\ncs_6_9\n\nshader") {
+        Result::Err(DxcRequestError::InvalidEntryPoint) => true,
+        _ => false,
+    };
+    let encoded = match encode_dxc_response(true, in "é", in "DXBC".as_bytes()) {
+        Result::Ok(response) => response == "O00000002é44584243",
+        Result::Err(_) => false,
+    };
+    let error = match encode_dxc_response(false, in "bad", in "ignored".as_bytes()) {
+        Result::Ok(response) => response == "E00000003bad",
+        Result::Err(_) => false,
+    };
+    valid && wrong_profile && empty_entry && encoded && error
+}

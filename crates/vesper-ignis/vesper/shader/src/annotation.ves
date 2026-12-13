@@ -1,0 +1,327 @@
+//! Parses Ignis shader annotations and raw-string declarations for Forge.
+
+use @vesper/vsys::lexer::{Lexed, Tok, VsysError, lex, tok_eof, tok_num, tok_punct, tok_word};
+use super::dxc_protocol::{DxcProfile, decode_profile};
+
+const HLSL_NAME: Str = "hlsl_sm69";
+const WORK_GRAPH_NAME: Str = "work_graph_pso";
+const AT_SIGN: u64 = 64;
+const OPEN_PAREN: u64 = 40;
+const CLOSE_PAREN: u64 = 41;
+const COMMA: u64 = 44;
+const COLON: u64 = 58;
+const ASSIGN: u64 = 61;
+const SEMICOLON: u64 = 59;
+const RAW_PREFIX: u8 = 114;
+const QUOTE: u8 = 34;
+const HASH: u8 = 35;
+const SLASH: u8 = 47;
+const LINE_FEED: u8 = 10;
+const MAX_RAW_HASHES: u64 = 32;
+const MAX_SHADER_DECLARATION_BYTES: u64 = 1048576;
+
+pub copy enum ShaderAnnotationKind {
+    HlslShader,
+    WorkGraphPso,
+}
+
+pub struct ParsedShaderAnnotation {
+    pub kind: ShaderAnnotationKind,
+    pub profile: DxcProfile,
+    pub entry: String,
+    pub wire_name: ChunkSeq[u8],
+    pub root: u64,
+    pub structure: u64,
+}
+
+pub struct ParsedShaderDeclaration {
+    pub annotation: ParsedShaderAnnotation,
+    pub name: String,
+    pub hlsl: String,
+}
+
+pub copy enum ShaderAnnotationParseError {
+    AnnotationLex(VsysError),
+    AnnotationSyntax,
+}
+
+enum AnnotationTokens {
+    AnnotationLexed(Lexed),
+    AnnotationLexFailed(VsysError),
+}
+
+fn take(in tokens: Lexed, inout cursor: u64, kind: u8) -> Option[Tok] {
+    let token = tokens.toks.try_get(cursor)?;
+    if token.kind != kind {
+        return Option::None;
+    }
+    cursor = wrapping_add(cursor, 1);
+    Option::Some(token)
+}
+
+fn punctuation(in tokens: Lexed, inout cursor: u64, byte: u64) -> Option[Unit] {
+    let token = take(in tokens, inout cursor, tok_punct())?;
+    if token.text_start != byte {
+        return Option::None;
+    }
+    Option::Some(())
+}
+
+fn word(in tokens: Lexed, inout cursor: u64) -> Option[String] {
+    let token = take(in tokens, inout cursor, tok_word())?;
+    let text = tokens.arena.as_slice();
+    String::from_utf8(in text[token.text_start..token.text_end])
+}
+
+fn parse_tokens(in tokens: Lexed, inout cursor: u64) -> Option[ParsedShaderAnnotation] {
+    punctuation(in tokens, inout cursor, AT_SIGN)?;
+    let name = word(in tokens, inout cursor)?;
+    punctuation(in tokens, inout cursor, OPEN_PAREN)?;
+    let (kind, profile, entry) = if name == HLSL_NAME {
+        let target = word(in tokens, inout cursor)?;
+        let profile = decode_profile(in target)?;
+        punctuation(in tokens, inout cursor, COMMA)?;
+        let entry = if profile == DxcProfile::ProfileLibrary {
+            ""
+        } else {
+            let entry = word(in tokens, inout cursor)?;
+            punctuation(in tokens, inout cursor, COMMA)?;
+            entry
+        };
+        (ShaderAnnotationKind::HlslShader, profile, entry)
+    } else if name == WORK_GRAPH_NAME {
+        (ShaderAnnotationKind::WorkGraphPso, DxcProfile::ProfileLibrary, "")
+    } else {
+        return Option::None;
+    };
+    let wire = take(in tokens, inout cursor, tok_word())?;
+    let text = tokens.arena.as_slice();
+    let mut wire_name = ChunkSeq::new[u8]();
+    wire_name.extend(in text[wire.text_start..wire.text_end]);
+    punctuation(in tokens, inout cursor, COMMA)?;
+    let root = take(in tokens, inout cursor, tok_num())?;
+    punctuation(in tokens, inout cursor, COMMA)?;
+    let structure = take(in tokens, inout cursor, tok_num())?;
+    punctuation(in tokens, inout cursor, CLOSE_PAREN)?;
+    Option::Some(ParsedShaderAnnotation {
+        kind: kind,
+        profile: profile,
+        entry: entry,
+        wire_name: wire_name,
+        root: root.num,
+        structure: structure.num
+    })
+}
+
+fn lex_annotation(in source: Slice[u8]) -> Result[Lexed, ShaderAnnotationParseError] {
+    let lexed: AnnotationTokens = handle Fail[VsysError] in {
+        lex(in source)
+    } with {
+        return tokens => AnnotationTokens::AnnotationLexed(tokens),
+        raise(error, _resume) => AnnotationTokens::AnnotationLexFailed(error),
+    };
+    match lexed {
+        AnnotationTokens::AnnotationLexed(tokens) => Result::Ok(tokens),
+        AnnotationTokens::AnnotationLexFailed(error) =>
+            Result::Err(ShaderAnnotationParseError::AnnotationLex(error)),
+    }
+}
+
+fn complete_header(in tokens: Lexed) -> Option[ParsedShaderAnnotation] {
+    let mut cursor = 0;
+    let annotation = parse_tokens(in tokens, inout cursor)?;
+    take(in tokens, inout cursor, tok_eof())?;
+    Option::Some(annotation)
+}
+
+/// Parses `@hlsl_sm69(profile, entry, wire, root, structure)`,
+/// `@hlsl_sm69(lib_6_9, wire, root, structure)`, or
+/// `@work_graph_pso(wire, root, structure)` as a complete annotation header.
+pub fn parse_shader_annotation(
+    in source: Slice[u8]
+) -> Result[ParsedShaderAnnotation, ShaderAnnotationParseError] {
+    let tokens = lex_annotation(in source)?;
+    match complete_header(in tokens) {
+        Option::Some(annotation) => Result::Ok(annotation),
+        Option::None => Result::Err(ShaderAnnotationParseError::AnnotationSyntax),
+    }
+}
+
+fn byte_at(in source: Slice[u8], offset: u64) -> u8 {
+    source.try_get(offset).unwrap_or(0)
+}
+
+fn layout_space(byte: u8) -> bool {
+    match byte {
+        9 | 10 | 11 | 12 | 13 | 32 => true,
+        _ => false,
+    }
+}
+
+fn skip_layout(in source: Slice[u8], offset: u64) -> u64 {
+    let mut cursor = offset;
+    while cursor < source.len() {
+        let byte = byte_at(in source, cursor);
+        if layout_space(byte) {
+            cursor = wrapping_add(cursor, 1);
+        } else if byte == SLASH && byte_at(in source, wrapping_add(cursor, 1)) == SLASH {
+            cursor = wrapping_add(cursor, 2);
+            while cursor < source.len() && byte_at(in source, cursor) != LINE_FEED {
+                cursor = wrapping_add(cursor, 1);
+            }
+        } else {
+            break;
+        }
+    }
+    cursor
+}
+
+fn assignment_end(in source: Slice[u8]) -> Option[u64] {
+    let mut cursor = skip_layout(in source, 0);
+    while cursor < source.len() {
+        if widen_u64(byte_at(in source, cursor)) == ASSIGN {
+            return Option::Some(wrapping_add(cursor, 1));
+        }
+        cursor = skip_layout(in source, wrapping_add(cursor, 1));
+    }
+    Option::None
+}
+
+fn declaration_prefix(in tokens: Lexed) -> Option[(ParsedShaderAnnotation, String)] {
+    let mut cursor = 0;
+    let annotation = parse_tokens(in tokens, inout cursor)?;
+    let modifier = word(in tokens, inout cursor)?;
+    let item = if modifier == "pub" {
+        word(in tokens, inout cursor)?
+    } else {
+        modifier
+    };
+    if item != "const" {
+        return Option::None;
+    }
+    let name = word(in tokens, inout cursor)?;
+    punctuation(in tokens, inout cursor, COLON)?;
+    let ty = word(in tokens, inout cursor)?;
+    if ty != "Str" {
+        return Option::None;
+    }
+    punctuation(in tokens, inout cursor, ASSIGN)?;
+    take(in tokens, inout cursor, tok_eof())?;
+    Option::Some((annotation, name))
+}
+
+fn raw_hlsl(in source: Slice[u8], offset: u64) -> Option[String] {
+    let prefix = skip_layout(in source, offset);
+    if byte_at(in source, prefix) != RAW_PREFIX {
+        return Option::None;
+    }
+    let marker = wrapping_add(prefix, 1);
+    let mut quote = marker;
+    while byte_at(in source, quote) == HASH {
+        quote = wrapping_add(quote, 1);
+        if wrapping_sub(quote, marker) > MAX_RAW_HASHES {
+            return Option::None;
+        }
+    }
+    if byte_at(in source, quote) != QUOTE {
+        return Option::None;
+    }
+    let hashes = wrapping_sub(quote, marker);
+    let start = wrapping_add(quote, 1);
+    for i in start..source.len() {
+        if byte_at(in source, i) != QUOTE {
+            continue;
+        }
+        let after = wrapping_add(i, 1);
+        let mut end = after;
+        while wrapping_sub(end, after) < hashes && byte_at(in source, end) == HASH {
+            end = wrapping_add(end, 1);
+        }
+        if wrapping_sub(end, after) != hashes {
+            continue;
+        }
+        let semicolon = skip_layout(in source, end);
+        if widen_u64(byte_at(in source, semicolon)) != SEMICOLON
+            || skip_layout(in source, wrapping_add(semicolon, 1)) != source.len()
+        {
+            return Option::None;
+        }
+        return String::from_utf8(in source[start..i]);
+    }
+    Option::None
+}
+
+/// Reads one annotated Vesper `const NAME: Str = r#"..."#;` declaration.
+/// The raw literal preserves HLSL bytes, including quotes and newlines.
+pub fn parse_shader_declaration(
+    in source: Slice[u8]
+) -> Result[ParsedShaderDeclaration, ShaderAnnotationParseError] {
+    if source.len() > MAX_SHADER_DECLARATION_BYTES {
+        return Result::Err(ShaderAnnotationParseError::AnnotationSyntax);
+    }
+    let end = match assignment_end(in source) {
+        Option::Some(end) => end,
+        Option::None => return Result::Err(ShaderAnnotationParseError::AnnotationSyntax),
+    };
+    let tokens = lex_annotation(in source[0..end])?;
+    let prefix = match declaration_prefix(in tokens) {
+        Option::Some(prefix) => prefix,
+        Option::None => return Result::Err(ShaderAnnotationParseError::AnnotationSyntax),
+    };
+    let (annotation, name) = prefix;
+    let hlsl = match raw_hlsl(in source, end) {
+        Option::Some(hlsl) => hlsl,
+        Option::None => return Result::Err(ShaderAnnotationParseError::AnnotationSyntax),
+    };
+    Result::Ok(ParsedShaderDeclaration { annotation: annotation, name: name, hlsl: hlsl })
+}
+
+@test
+fn parses_ignis_annotation_and_requires_complete_header() -> bool {
+    let hlsl = "@hlsl_sm69(cs_6_9, main, Params, 0, 1)";
+    let graph = "@work_graph_pso(WorkRecord, 0, 1)";
+    let trailing = "@work_graph_pso(WorkRecord, 0, 1) unexpected";
+    let invalid_target = "@hlsl_sm69(cs_6_8, main, Params, 0, 1)";
+    let compute = match parse_shader_annotation(in hlsl.as_bytes()) {
+        Result::Ok(annotation) => annotation,
+        Result::Err(_) => return false,
+    };
+    let work_graph = match parse_shader_annotation(in graph.as_bytes()) {
+        Result::Ok(annotation) => annotation,
+        Result::Err(_) => return false,
+    };
+    compute.kind == ShaderAnnotationKind::HlslShader
+        && compute.profile == DxcProfile::ProfileCompute
+        && compute.root == 0
+        && compute.structure == 1
+        && work_graph.kind == ShaderAnnotationKind::WorkGraphPso
+        && work_graph.profile == DxcProfile::ProfileLibrary
+        && work_graph.entry.len() == 0
+        && match parse_shader_annotation(in trailing.as_bytes())
+    {
+        Result::Err(ShaderAnnotationParseError::AnnotationSyntax) => true,
+        _ => false,
+    }
+    && match parse_shader_annotation(in invalid_target.as_bytes()) {
+        Result::Err(ShaderAnnotationParseError::AnnotationSyntax) => true,
+        _ => false,
+    }
+}
+
+@test
+fn parses_raw_hlsl_declaration_without_rewriting_source() -> bool {
+    let source = "@work_graph_pso(WorkRecord, 0, 1) // comment with =\npub const Graph: Str = r#\"[Shader(\"node\")]\nvoid Entry() {}\"#;";
+    let invalid = "@work_graph_pso(WorkRecord, 0, 1) const Graph: Str = r#\"HLSL\";";
+    let declaration = match parse_shader_declaration(in source.as_bytes()) {
+        Result::Ok(declaration) => declaration,
+        Result::Err(_) => return false,
+    };
+    declaration.name == "Graph"
+        && declaration.hlsl == "[Shader(\"node\")]\nvoid Entry() {}"
+        && declaration.annotation.kind == ShaderAnnotationKind::WorkGraphPso
+        && match parse_shader_declaration(in invalid.as_bytes())
+    {
+        Result::Err(ShaderAnnotationParseError::AnnotationSyntax) => true,
+        _ => false,
+    }
+}

@@ -35,11 +35,14 @@ use self::tm::{
     project_fixed, pure, pair_get, record, rooted2, sequence, sref, tuple, tuple_get, unary, unit,
     update
 };
-use self::ty::{E_NONE, emit_ty, emit_ty_m, report, spells, ty_check, ty_error, ty_error_m};
-use self::cfg::{effectful_arrow, is_generator_next};
+use self::ty::{
+    E_NONE, emit_ty, emit_ty_m, primitive, report, spells, ty_check, ty_error, ty_error_m
+};
+use self::cfg::{conversion_opcode, effectful_arrow, is_generator_next, machine_integer};
 use self::arithmetic::{
-    decide, in_range, int_kind, kind_signed, negative, op_is, overflow_action, overflow_check,
-    saturating_arithmetic, saturation_operator, shift_count_guard, shift_direction, shift_term
+    integer_widens_to, saturating_machine_integer, total_machine_integer, decide, in_range,
+    int_kind, kind_signed, negative, op_is, overflow_action, overflow_check, saturating_arithmetic,
+    saturation_operator, shift_count_guard, shift_direction, shift_term
 };
 use self::fn_input::{Fns, Sig, SlotAlias};
 use self::emit::{
@@ -63,6 +66,9 @@ const FUNCTION_SLOT_SEPARATOR: Str = ":";
 const HANDLER_SLOT_LABEL: u64 = 1;
 
 const NONE64: u64 = 18446744073709551615;
+const WIDEN_PREFIX: Str = "widen_";
+const WRAPPING_PREFIX: Str = "wrapping_";
+const SATURATING_PREFIX: Str = "saturating$";
 
 const INOUT_SLICE: Str = "Lean extraction does not model inout Slice arguments: they write through to their sequence";
 const MUTABLE_VIEW_REFUSAL: Str = "Lean extraction only supports replacing a ChunkSeq element through a mutable view";
@@ -2271,6 +2277,18 @@ fn unary_expr(
 ) -> T {
     let op = ctx.ast.xs(expr_id, 0);
     let operand_id = ctx.ast.x(expr_id, 1);
+    if let Option::Some(converted) = total_integer_term(
+        inout builder,
+        inout types,
+        in ctx,
+        inout gen,
+        expr_id,
+        op,
+        operand_id,
+        inout r#out
+    ) {
+        return converted;
+    }
     let value = expr(inout builder, inout types, in ctx, inout gen, operand_id, inout r#out);
     let kind = int_kind(in builder, in types, type_of(in ctx, operand_id));
     if op_is(in builder, op, in "-") && overflow(in ctx, expr_id) && kind != 0 {
@@ -2305,6 +2323,9 @@ fn unary_expr(
     }
     if op_is(in builder, op, in "!") {
         return unary(inout builder, U_BOOL_NOT, value);
+    }
+    if op_is(in builder, op, in "~") {
+        return gapp1(inout builder, in "Complement", in "complement", value);
     }
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout message, in "unsupported Lean unary operator ");
@@ -3158,6 +3179,54 @@ fn route_at(in ctx: Y, expr_id: u64) -> u64 {
     add(inc(type_count_at), type_count)
 }
 
+// The structured path shares the CFG extractor's machine-integer semantics.
+// Require the target suffix and the checked expression type to agree.
+// Leave checked narrowing and mixed floating-point casts to their own paths.
+fn total_integer_term(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    expr_id: u64,
+    operation: u32,
+    operand_id: u64,
+    inout r#out: ChunkSeq[T]
+) -> Option[T] {
+    let target = type_of(in ctx, expr_id);
+    let source = type_of(in ctx, operand_id);
+    if target == NONE32
+        || source == NONE32
+        || !machine_integer(in types, in ctx.env.world, target)
+        || !machine_integer(in types, in ctx.env.world, source)
+    {
+        return Option::None;
+    }
+    let name = types.node(target).name;
+    let source_kind = int_kind(in builder, in types, source);
+    let target_kind = int_kind(in builder, in types, target);
+    let saturating = conversion_opcode(in builder.names, operation, name, in SATURATING_PREFIX);
+    if !saturating
+        && !conversion_opcode(in builder.names, operation, name, in WRAPPING_PREFIX)
+        && !(conversion_opcode(in builder.names, operation, name, in WIDEN_PREFIX)
+            && integer_widens_to(source_kind, target_kind))
+    {
+        return Option::None;
+    }
+    let operand = expr(inout builder, inout types, in ctx, inout gen, operand_id, inout r#out);
+    let lean_type = primitive(in builder, name);
+    if saturating {
+        Option::Some(saturating_machine_integer(
+            inout builder,
+            source_kind,
+            target_kind,
+            in lean_type,
+            operand
+        ))
+    } else {
+        Option::Some(total_machine_integer(inout builder, source_kind, in lean_type, operand))
+    }
+}
+
 // `call(expr_id, callee, args, out)`. `rewritten` is the method name symbol
 // when the callee is the rewritten `Type::method` of a method call, else
 // NONE32 (the callee expression is then `callee`).
@@ -3366,6 +3435,20 @@ fn call(
         let float = ctx.ast.x(expr_id, add(route, 6));
         let is_int = ctx.ast.x(expr_id, add(route, 7)) != 0;
         let wrapping = ctx.ast.x(expr_id, add(route, 8));
+        if !local && !is_fn && args.len() == 1 {
+            if let Option::Some(value) = total_integer_term(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                expr_id,
+                callee_name,
+                args.try_get(0).unwrap_or(NONE),
+                inout r#out
+            ) {
+                return value;
+            }
+        }
         if float != NONE && !local && !is_fn {
             fail_sym(inout builder, ctx.ast.sym(float));
             return unit(inout builder);

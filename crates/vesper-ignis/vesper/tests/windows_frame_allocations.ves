@@ -1,0 +1,83 @@
+//! Optional debug CRT check for the combined Windows frame fixture.
+//! Join with windows_frame.ves and call measure_steady_frames after its
+//! no-capture loop. Add windows_frame_allocations.vsys and Ffi[FrameDebugHeap]
+//! to the acceptance package. Pass /INCLUDE:malloc /INCLUDE:realloc
+//! /INCLUDE:free libucrtd.lib before the release CRT libraries to link.exe.
+//! The counter covers Vesper's static CRT, excluding private driver heaps.
+use @vesper/ignis-windows::{CompositionSwapChain};
+use @vesper/ignis-windows::frame::{FrameScene};
+
+const FRAME_COUNTER_INVALID: i32 = 101;
+const FRAME_ALLOCATED: i32 = 102;
+const FRAME_PROFILE_FAILED: i32 = 103;
+const CONTROL_BYTES: u64 = 65537;
+
+const MARKER_BYTES: u32 = 1;
+const NORMAL_BLOCK: i32 = 1;
+const BAD_REQUEST_ID: i32 = 0;
+
+fn allocation_request_id() -> i32 eff [Ffi[FrameDebugHeap]] {
+    let marker = FrameDebugHeap::allocate_marker(widen_u64(MARKER_BYTES), NORMAL_BLOCK, 0, 0);
+    if marker == 0 {
+        return BAD_REQUEST_ID;
+    }
+    let mut id: i32 = BAD_REQUEST_ID;
+    let valid = FrameDebugHeap::allocation_id(marker, MARKER_BYTES, inout id, 0, 0);
+    FrameDebugHeap::release_marker(marker, NORMAL_BLOCK);
+    if valid == 0 { BAD_REQUEST_ID } else { id }
+}
+
+// Each debug CRT allocation and reallocation advances its request ID,
+// including blocks already freed by the time the next marker is made.
+// Check both an idle interval and a growing Vesper sequence before use.
+fn allocation_probe_valid() -> bool eff [Ffi[FrameDebugHeap]] {
+    let idle = allocation_request_id();
+    let before = allocation_request_id();
+    let mut control = ChunkSeq::new[u8]();
+    control.push(1);
+    let initial = allocation_request_id();
+    control.resize(CONTROL_BYTES, 0);
+    let after = allocation_request_id();
+    idle > BAD_REQUEST_ID
+        && before == wrapping_add(idle, 1)
+        && initial > wrapping_add(before, 1)
+        && after > wrapping_add(initial, 1)
+        && control.try_get(0) == Option::Some(1)
+        && control.len() == CONTROL_BYTES
+}
+
+fn measure_steady_frames(
+    inout scene: FrameScene,
+    inout graph: NativeWorkGraph,
+    inout pipeline: NativeRaytracingPipeline,
+    inout chain: CompositionSwapChain,
+    in constants: Slice[u32]
+) -> i32 eff [Ffi[IgnisWin32], Ffi[IgnisDxgi], Ffi[FrameDebugHeap]] {
+    if !allocation_probe_valid() {
+        return FRAME_COUNTER_INVALID;
+    }
+    for frame in 0..FRAME_NO_CAPTURE_COUNT {
+        let dt: f32 = if (frame & 1) == 0 { 1.0 } else { 0.0 };
+        let before = allocation_request_id();
+        let rendered = step_and_render_frame(
+            inout scene,
+            inout graph,
+            inout pipeline,
+            inout chain,
+            in constants,
+            dt,
+            0
+        );
+        let after = allocation_request_id();
+        if let Result::Err(_) = rendered {
+            return FRAME_PROFILE_FAILED;
+        }
+        if before <= BAD_REQUEST_ID || after <= before {
+            return FRAME_COUNTER_INVALID;
+        }
+        if after != wrapping_add(before, 1) {
+            return FRAME_ALLOCATED;
+        }
+    }
+    0
+}

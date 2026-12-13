@@ -1,0 +1,349 @@
+//! Ownership and completion rules for DirectStorage buffer residency.
+
+const D3D12_DEVICE_REMOVED_VALUE: u64 = 18446744073709551615;
+
+pub copy struct FencePoint {
+    pub runtime: u64,
+    pub timeline: u64,
+    pub value: u64,
+}
+
+pub copy struct RequestId {
+    pub queue: u64,
+    pub status_slot: u32,
+    pub generation: u64,
+}
+
+pub copy enum StorageStatus {
+    Pending,
+    StorageComplete(i32),
+}
+
+/// The Windows backend reads the status array and D3D12 fence after wakeup.
+pub copy struct LoadObservation {
+    pub request: RequestId,
+    pub fence: FencePoint,
+    pub status: StorageStatus,
+}
+
+pub copy enum ResidencyError {
+    WrongRequest,
+    WrongFence,
+    Incomplete,
+    ResidencyDeviceRemoved,
+    InvalidConsumerFence,
+    DescriptorUnavailable,
+    DescriptorAlreadyBound,
+}
+
+pub linear struct PendingTileLoad {
+    request: RequestId,
+    fence: FencePoint,
+    heap_slot: u64,
+    srv: Option[u32],
+}
+
+pub linear struct ResidentAsset {
+    runtime: u64,
+    heap_slot: u64,
+    srv: Option[u32],
+    consumers: ChunkSeq[FencePoint],
+}
+
+pub linear struct LoadDeferred {
+    pub reason: ResidencyError,
+    pub pending: PendingTileLoad,
+}
+
+pub linear struct EvictionDeferred {
+    pub reason: ResidencyError,
+    pub resident: ResidentAsset,
+}
+
+pub copy struct FailedLoad {
+    pub heap_slot: u64,
+    pub hresult: i32,
+}
+
+pub enum LoadOutcome {
+    Ready(ResidentAsset),
+    TileLoadFailed(FailedLoad),
+}
+
+/// Starts ownership tracking after the Windows backend enqueues a load,
+/// status write and fence signal in that order.
+pub fn track_submitted_load(
+    request: RequestId,
+    fence: FencePoint,
+    heap_slot: u64,
+    srv: u32
+) -> PendingTileLoad {
+    PendingTileLoad { request: request, fence: fence, heap_slot: heap_slot, srv: Option::Some(srv) }
+}
+
+/// Tracks a GPU buffer whose consumers use native copy bindings.
+pub fn track_buffer_load(request: RequestId, fence: FencePoint, heap_slot: u64) -> PendingTileLoad {
+    PendingTileLoad { request: request, fence: fence, heap_slot: heap_slot, srv: Option::None }
+}
+
+fn same_timeline(a: FencePoint, b: FencePoint) -> bool {
+    a.runtime == b.runtime && a.timeline == b.timeline
+}
+
+fn fence_error(expected: FencePoint, observed: FencePoint) -> Option[ResidencyError] {
+    if !same_timeline(expected, observed) {
+        return Option::Some(ResidencyError::WrongFence);
+    }
+    if observed.value == D3D12_DEVICE_REMOVED_VALUE {
+        return Option::Some(ResidencyError::ResidencyDeviceRemoved);
+    }
+    if observed.value < expected.value {
+        return Option::Some(ResidencyError::Incomplete);
+    }
+    Option::None
+}
+
+pub fn finish_load(
+    sink pending: PendingTileLoad,
+    observation: LoadObservation
+) -> Result[LoadOutcome, LoadDeferred] {
+    let request = pending.request;
+    let observed = observation.request;
+    if request.queue != observed.queue
+        || request.status_slot != observed.status_slot
+        || request.generation != observed.generation
+    {
+        return Result::Err(LoadDeferred { reason: ResidencyError::WrongRequest, pending: pending });
+    }
+    match fence_error(pending.fence, observation.fence) {
+        Option::Some(reason) =>
+            return Result::Err(LoadDeferred { reason: reason, pending: pending }),
+        Option::None => {},
+    }
+    let hresult = match observation.status {
+        StorageStatus::Pending => {
+            return Result::Err(LoadDeferred {
+                reason: ResidencyError::Incomplete,
+                pending: pending
+            });
+        },
+        StorageStatus::StorageComplete(result) => result,
+    };
+    let PendingTileLoad { request: _, fence, heap_slot, srv } = pending;
+    if hresult < 0 {
+        return Result::Ok(LoadOutcome::TileLoadFailed(FailedLoad {
+            heap_slot: heap_slot,
+            hresult: hresult
+        }));
+    }
+    Result::Ok(LoadOutcome::Ready(ResidentAsset {
+        runtime: fence.runtime,
+        heap_slot: heap_slot,
+        srv: srv,
+        consumers: ChunkSeq::new[FencePoint](),
+    }))
+}
+
+/// Track the terminal signal before making the descriptor available for that
+/// submission. Repeated uses on a timeline retain its greatest fence value.
+pub fn descriptor_for_submission(
+    inout resident: ResidentAsset,
+    fence: FencePoint
+) -> Result[u32, ResidencyError] {
+    let descriptor = match resident.srv {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(ResidencyError::DescriptorUnavailable),
+    };
+    record_consumer(inout resident, fence)?;
+    Result::Ok(descriptor)
+}
+
+/// Publishes the view after the backend creates it for a completed load.
+pub fn bind_resident_descriptor(
+    inout resident: ResidentAsset,
+    slot: u32
+) -> Result[Unit, ResidencyError] {
+    match resident.srv {
+        Option::Some(_) => Result::Err(ResidencyError::DescriptorAlreadyBound),
+        Option::None => {
+            resident.srv = Option::Some(slot);
+            Result::Ok(())
+        },
+    }
+}
+
+/// Records a GPU use that accesses the native resource through a binding
+/// other than a shader-visible descriptor, such as a readback copy.
+pub fn record_consumer(
+    inout resident: ResidentAsset,
+    fence: FencePoint
+) -> Result[Unit, ResidencyError] {
+    if fence.runtime != resident.runtime
+        || fence.value == 0
+        || fence.value == D3D12_DEVICE_REMOVED_VALUE
+    {
+        return Result::Err(ResidencyError::InvalidConsumerFence);
+    }
+    for i in 0..resident.consumers.len() {
+        match resident.consumers.try_get(i) {
+            Option::Some(previous) => {
+                if same_timeline(previous, fence) {
+                    if previous.value < fence.value {
+                        resident.consumers.try_set(i, fence);
+                    }
+                    return Result::Ok(());
+                }
+            },
+            Option::None => {},
+        }
+    }
+    resident.consumers.push(fence);
+    Result::Ok(())
+}
+
+/// Consume a lease without returning its allocation to the pool. The owner
+/// uses this when native completion can no longer be established.
+pub fn quarantine_resident(sink resident: ResidentAsset) {
+    let ResidentAsset { runtime: _, heap_slot: _, srv: _, consumers: _ } = resident;
+}
+
+/// Consume an unresolved load without making its heap slot reusable.
+pub fn quarantine_load(sink pending: PendingTileLoad) {
+    let PendingTileLoad { request: _, fence: _, heap_slot: _, srv: _ } = pending;
+}
+
+/// Enumerates the native timelines that must be observed before eviction.
+pub fn consumer_fences(in resident: ResidentAsset, inout points: ChunkSeq[FencePoint]) {
+    points.extend(in resident.consumers.as_slice());
+}
+
+/// Reclaims the slot only after every registered GPU use has completed.
+/// Observations come from the backend's original GPU fence timelines.
+pub fn evict_after_fences(
+    sink resident: ResidentAsset,
+    in observations: Slice[FencePoint]
+) -> Result[u64, EvictionDeferred] {
+    for i in 0..resident.consumers.len() {
+        match resident.consumers.try_get(i) {
+            Option::Some(fence) => {
+                let mut complete = false;
+                for j in 0..observations.len() {
+                    let observed = match observations.try_get(j) {
+                        Option::Some(value) => value,
+                        Option::None => continue,
+                    };
+                    if same_timeline(fence, observed) {
+                        match fence_error(fence, observed) {
+                            Option::Some(ResidencyError::ResidencyDeviceRemoved) => {
+                                return Result::Err(EvictionDeferred {
+                                    reason: ResidencyError::ResidencyDeviceRemoved,
+                                    resident: resident,
+                                });
+                            },
+                            Option::Some(_) => {},
+                            Option::None => complete = true,
+                        }
+                    }
+                }
+                if !complete {
+                    return Result::Err(EvictionDeferred {
+                        reason: ResidencyError::Incomplete,
+                        resident: resident
+                    });
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let ResidentAsset { runtime: _, heap_slot, srv: _, consumers: _ } = resident;
+    Result::Ok(heap_slot)
+}
+
+test {
+    fn discard_resident(sink asset: ResidentAsset) {
+        let ResidentAsset { runtime: _, heap_slot: _, srv: _, consumers: _ } = asset;
+    }
+    fn discard_pending(sink p: PendingTileLoad) {
+        let PendingTileLoad { request: _, fence: _, heap_slot: _, srv: _ } = p;
+    }
+    // @case load_and_evict()
+    fn load_and_evict() -> bool {
+        let request = RequestId { queue: 1, status_slot: 2, generation: 3 };
+        let fence = FencePoint { runtime: 1, timeline: 2, value: 4 };
+        let p = track_buffer_load(request, fence, 12);
+        let waiting = LoadObservation {
+            request: request,
+            fence: fence,
+            status: StorageStatus::Pending
+        };
+        let pending = match finish_load(sink p, waiting) {
+            Result::Err(deferred) => {
+                let LoadDeferred { reason: _, pending } = deferred;
+                pending
+            },
+            Result::Ok(LoadOutcome::Ready(asset)) => {
+                discard_resident(sink asset);
+                return false;
+            },
+            Result::Ok(LoadOutcome::TileLoadFailed(_)) => return false,
+        };
+        let finished = LoadObservation {
+            request: request,
+            fence: fence,
+            status: StorageStatus::StorageComplete(0)
+        };
+        let mut asset = match finish_load(sink pending, finished) {
+            Result::Ok(LoadOutcome::Ready(asset)) => asset,
+            Result::Err(deferred) => {
+                let LoadDeferred { reason: _, pending } = deferred;
+                discard_pending(sink pending);
+                return false;
+            },
+            Result::Ok(LoadOutcome::TileLoadFailed(_)) => return false,
+        };
+        let a = FencePoint { runtime: 1, timeline: 5, value: 6 };
+        let b = FencePoint { runtime: 1, timeline: 7, value: 8 };
+        let later_a = FencePoint { runtime: 1, timeline: 5, value: 9 };
+        let other_runtime = FencePoint { runtime: 2, timeline: 5, value: 9 };
+        let unavailable = match descriptor_for_submission(inout asset, a) {
+            Result::Err(ResidencyError::DescriptorUnavailable) => true,
+            _ => false,
+        };
+        let bound = bind_resident_descriptor(inout asset, 24) == Result::Ok(());
+        let duplicate = match bind_resident_descriptor(inout asset, 25) {
+            Result::Err(ResidencyError::DescriptorAlreadyBound) => true,
+            _ => false,
+        };
+        if !unavailable
+            || !bound
+            || !duplicate
+            || descriptor_for_submission(inout asset, a) != Result::Ok(24)
+        {
+            discard_resident(sink asset);
+            return false;
+        }
+        let _ = descriptor_for_submission(inout asset, b);
+        let _ = descriptor_for_submission(inout asset, later_a);
+        let _ = descriptor_for_submission(inout asset, a);
+        let mut points = ChunkSeq::new[FencePoint]();
+        points.push(a);
+        points.push(b);
+        points.push(other_runtime);
+        let resident = match evict_after_fences(sink asset, in points.as_slice()) {
+            Result::Err(deferred) => {
+                let EvictionDeferred { reason: _, resident } = deferred;
+                resident
+            },
+            Result::Ok(_) => return false,
+        };
+        points.push(later_a);
+        match evict_after_fences(sink resident, in points.as_slice()) {
+            Result::Ok(slot) => slot == 12,
+            Result::Err(deferred) => {
+                let EvictionDeferred { reason: _, resident } = deferred;
+                discard_resident(sink resident);
+                false
+            },
+        }
+    }
+}

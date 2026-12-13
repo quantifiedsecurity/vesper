@@ -1,15 +1,16 @@
+use @vesper/check-data::input::{Reader};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-regions-seqs::regions::{box_label};
 use @vesper/place-ir::{Op};
-use self::{lowered_for_verification, lowered_from_source};
+use @vesper/place-ir-lower::lower::{L};
+use self::{checked_all, lowered_for_verification, lowered_from_source};
 
 const LOCAL_REGION: Str = "fn read(value:u64)->u64 {region r(64) {let b:RegionBox[r,u64]=r.box(value);r.get(in b)}}";
+const AMBIENT_REGION: Str = "fn take(in b:RegionBox[r,u64])->u64 eff [r:Region] {r.get(in b)}";
+const INVALID_REGION: Str = "E0797";
 
 test {
-    fn test_verification_lowers_a_typed_lexical_region() -> bool {
-        let mut code = 0u64;
-        let lowered = match lowered_for_verification(in LOCAL_REGION, inout code) {
-            Option::Some(l) => l,
-            Option::None => return false,
-        };
+    fn has_lexical_region_operations(in lowered: L) -> bool {
         let mut handlers = 0u64;
         let mut calls = 0u64;
         for i in 0..lowered.program.fn_count() {
@@ -29,6 +30,14 @@ test {
         handlers == 1 && calls == 2
     }
 
+    fn test_verification_lowers_a_typed_lexical_region() -> bool {
+        let mut code = 0u64;
+        match lowered_for_verification(in LOCAL_REGION, inout code) {
+            Option::Some(l) => has_lexical_region_operations(in l),
+            Option::None => false,
+        }
+    }
+
     fn test_verification_rejects_wrong_region_for_box() -> bool {
         let mut code = 0u64;
         let lowered = lowered_for_verification(
@@ -41,10 +50,57 @@ test {
         }
     }
 
-    fn test_verification_declines_ambient_region_signatures() -> bool {
+    fn test_verification_normalizes_ambient_region_signatures() -> bool {
+        let mut code = 0u64;
+        let l = match lowered_for_verification(in AMBIENT_REGION, inout code) {
+            Option::Some(l) => l,
+            Option::None => return false,
+        };
+        let index = l.ast.fn_index(l.ctx.names.lookup(in "take".as_bytes()));
+        if index >= l.ast.fns.len() {
+            return false;
+        }
+        let f = l.ast.function(index);
+        if f.param_count != 1 || f.cap_count != 1 {
+            return false;
+        }
+        // The capability keeps the surface label. The parameter's type
+        // uses the distinct capability that belongs to this function.
+        let ty = l.ast.param(f.param_start).ty;
+        let label = box_label(in l.ctx.types, l.ctx.world.k, ty);
+        label != 0
+            && wrapping_sub(label, 1) == l.ctx.names.lookup(in "$fncap:take:0".as_bytes())
+            && l.ast.cap(f.cap_start) == l.ctx.names.lookup(in "r".as_bytes())
+            && l.ast.cap(wrapping_add(f.cap_start, 1)) == l.ctx.world.k.region
+    }
+
+    fn test_checker_rejects_undeclared_region_in_signature() -> bool {
+        // An unused parameter isolates signature validation from checks
+        // on the region operations in the function body.
+        let source = "fn take(in b:RegionBox[r,u64])->u64 eff [s:Region] {0}";
+        let fields = match checked_all(in source) {
+            CheckedFields::Fields(1, fields) => fields,
+            _ => return false,
+        };
+        let mut reader = Reader { pos: 0 };
+        let bytes = fields.as_slice();
+        let count = reader.word(in bytes);
+        let length = reader.word(in bytes);
+        if count != 1 || length != INVALID_REGION.len() {
+            return false;
+        }
+        for i in 0..length {
+            if bytes.try_get(wrapping_add(reader.pos, i)) != INVALID_REGION.as_bytes().try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_verification_rejects_mismatched_ambient_region_access() -> bool {
         let mut code = 0u64;
         let lowered = lowered_for_verification(
-            in "fn take(in b:RegionBox[r,u64])->u64 eff [r:Region] {r.get(in b)}",
+            in "fn take(in b:RegionBox[r,u64])->u64 eff [r:Region,s:Region] {s.get(in b)}",
             inout code
         );
         match lowered {
@@ -53,11 +109,11 @@ test {
         }
     }
 
-    fn test_ordinary_lowering_keeps_its_region_decline() -> bool {
+    fn test_ordinary_lowering_preserves_lexical_region_operations() -> bool {
         let mut code = 0u64;
         match lowered_from_source(in LOCAL_REGION, inout code) {
-            Option::None => true,
-            Option::Some(_) => false,
+            Option::Some(l) => has_lexical_region_operations(in l),
+            Option::None => false,
         }
     }
 }

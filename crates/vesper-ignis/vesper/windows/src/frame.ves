@@ -1,0 +1,390 @@
+//! Cross-device composition. A configured graph exchanges GPU lighting
+//! through an NT shared resource and keeps its depth history in VRAM.
+use super::{
+    CompositionSwapChain, CompositionSwapChainError, NativeWorkGraph, NativeRaytracingPipeline,
+    MeshWorkGraphExtent, ShaderDeliveryError, composition_row_pitch, present_composition_pixels,
+    execute_mesh_frame, execute_native_raygen_frame, ResidentStorageFileTexture, StorageNativeError,
+    read_resident_storage_texture
+};
+use self::depth::{DepthBounds, DepthPyramid, new_depth_pyramid, refresh_mesh_depth};
+use self::motion::{
+    Motion, MotionTiles, motion_tiles, append_motion, motion_position, integrate_kinematics
+};
+use self::meshlets::{ClipVertex, append_footprint_meshlet};
+
+const CLIP_W: u32 = 0x3f800000;
+const OPAQUE: u32 = 0xff000000;
+const PIXEL_BYTES: u64 = 4;
+const DEPTH_REDUCTION: u64 = 2;
+
+/// One buffer holds padded RGBA8 rows followed by densely packed max-Z
+/// levels. A zero source selects the visibility/lighting pass. Each later
+/// dispatch reads just the preceding level after its UAV barrier.
+pub const FRAME_COMPOSITE: Str = r#"
+ByteAddressBuffer visibility : register(t0);
+ByteAddressBuffer lighting : register(t1);
+ByteAddressBuffer streamed : register(t2);
+RWByteAddressBuffer target : register(u0);
+cbuffer Params : register(b0) {
+    uint width, height, source, destination, pitch, background, texelOffset;
+};
+[RootSignature("SRV(t0),SRV(t1),UAV(u0),RootConstants(num32BitConstants=7,b0),SRV(t2)")]
+[numthreads(8,8,1)]
+void Composite(uint3 id : SV_DispatchThreadID) {
+    const uint wordBytes=4, pairBytes=8, opaque=0xff000000;
+    if (!source) {
+        if (id.x>=width || id.y>=height) return;
+        uint2 pixel = visibility.Load2(id.y*pitch + id.x*pairBytes);
+        uint index = id.y*width + id.x;
+        const uint solid = 0xffffffff;
+        uint color = background;
+        if (pixel.x) color = lighting.Load(index*pairBytes);
+        else if (texelOffset != solid) color = streamed.Load(texelOffset);
+        uint row = destination / height;
+        target.Store(id.y*row + id.x*wordBytes, color | opaque);
+        target.Store(destination + index*wordBytes, pixel.x ? pixel.y : asuint(1.0f));
+    } else {
+        uint2 child = id.xy * 2;
+        if (child.x >= width || child.y >= height) return;
+        uint2 next = min(child+1, uint2(width-1,height-1));
+        uint a = source + child.y*width*wordBytes;
+        uint b = source + next.y*width*wordBytes;
+        uint nearCol = child.x*wordBytes, farCol = next.x*wordBytes;
+        uint top = max(target.Load(a+nearCol),target.Load(a+farCol));
+        uint bottom = max(target.Load(b+nearCol),target.Load(b+farCol));
+        uint index = id.y*((width+1)/2)+id.x;
+        target.Store(destination+index*wordBytes, max(top,bottom));
+    }
+}
+"#;
+
+pub enum FrameError {
+    InvalidScene,
+    VisibilityFailed(ShaderDeliveryError),
+    LightingFailed(ShaderDeliveryError),
+    PresentFailed(CompositionSwapChainError),
+}
+
+pub struct FrameScene {
+    width: u32,
+    height: u32,
+    positions: MotionTiles,
+    radii: ChunkSeq[f32],
+    records: ChunkSeq[u8],
+    visibility: ChunkSeq[u64],
+    lighting: ChunkSeq[u64],
+    rgba: ChunkSeq[u8],
+    pitch: u64,
+    history: DepthPyramid,
+    gpu_history: u64,
+    gpu_terminal: u64,
+    background: u32,
+}
+
+pub fn new_frame_scene(width: u32, height: u32, background: u32) -> Option[FrameScene] {
+    let history = new_depth_pyramid(widen_u64(width), widen_u64(height))?;
+    Option::Some(FrameScene {
+        width: width,
+        height: height,
+        positions: motion_tiles(),
+        radii: ChunkSeq::new[f32](),
+        records: ChunkSeq::new[u8](),
+        visibility: ChunkSeq::new[u64](),
+        lighting: ChunkSeq::new[u64](),
+        rgba: ChunkSeq::new[u8](),
+        pitch: 0,
+        history: history,
+        gpu_history: 0,
+        gpu_terminal: 0,
+        background: background
+    })
+}
+
+/// Capture the selected resident texel as the scene background. The caller
+/// still owns the asset and must retire it through its normal eviction path.
+pub fn stream_background(
+    inout scene: FrameScene,
+    sink texture: ResidentStorageFileTexture
+) -> Result[ResidentStorageFileTexture, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let (resident, texel) = read_resident_storage_texture(sink texture)?;
+    scene.background = wrapping_u32(texel);
+    Result::Ok(resident)
+}
+
+/// A clip-space quad expands into two triangles in the mesh node.
+pub fn append_instance(inout scene: FrameScene, item: Motion, radius: f32) -> bool {
+    if !(radius > 0.0) {
+        return false;
+    }
+    append_motion(inout scene.positions, item);
+    scene.radii.push(radius);
+    scene.gpu_history = 0;
+    self::depth::invalidate_depth(inout scene.history);
+    true
+}
+
+/// Inspect a composed RGBA8 pixel. The padded part of each row is private.
+pub fn frame_pixel(in scene: FrameScene, x: u32, y: u32) -> Option[u32] {
+    if scene.pitch == 0 || x >= scene.width || y >= scene.height {
+        return Option::None;
+    }
+    scene.rgba.try_read_u32_le(wrapping_add(
+        wrapping_mul(widen_u64(y), scene.pitch),
+        wrapping_mul(widen_u64(x), PIXEL_BYTES)
+    ))
+}
+
+/// Validate a captured GPU pyramid independently, including odd-sized
+/// reductions. Recompute each level from its predecessor and compare every
+/// sample. This code only runs when a caller explicitly requests validation.
+pub fn verify_frame_depth(in scene: FrameScene) -> bool {
+    if scene.pitch == 0 {
+        return false;
+    }
+    let mut w = widen_u64(scene.width);
+    let mut h = widen_u64(scene.height);
+    let mut base = wrapping_mul(scene.pitch, h);
+    let far: u32 = 0x3f800000;
+    let mut covered = false;
+    let pixels: u64 = wrapping_mul(w, h);
+    for i in 0..pixels {
+        let Option::Some(z) = scene
+            .rgba
+            .try_read_u32_le(wrapping_add(base, wrapping_mul(i, PIXEL_BYTES))) else {
+            return false;
+        };
+        if z > far {
+            return false;
+        }
+        if z < far {
+            covered = true;
+        }
+    }
+    loop {
+        let next = wrapping_add(base, wrapping_mul(wrapping_mul(w, h), PIXEL_BYTES));
+        if w == 1 && h == 1 {
+            return covered && next == scene.rgba.len();
+        }
+        let nw: u64 = wrapping_add(w, 1) / DEPTH_REDUCTION;
+        let nh: u64 = wrapping_add(h, 1) / DEPTH_REDUCTION;
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut max_z: u32 = 0;
+                for dy in 0..DEPTH_REDUCTION {
+                    let sy = wrapping_add(wrapping_mul(y, DEPTH_REDUCTION), dy);
+                    for dx in 0..DEPTH_REDUCTION {
+                        let sx = wrapping_add(wrapping_mul(x, DEPTH_REDUCTION), dx);
+                        if sx < w && sy < h {
+                            let source = wrapping_add(wrapping_mul(sy, w), sx);
+                            let address = wrapping_add(base, wrapping_mul(source, PIXEL_BYTES));
+                            let Option::Some(z) = scene.rgba.try_read_u32_le(address) else {
+                                return false;
+                            };
+                            if z > max_z {
+                                max_z = z;
+                            }
+                        }
+                    }
+                }
+                let index = wrapping_add(wrapping_mul(y, nw), x);
+                let address = wrapping_add(next, wrapping_mul(index, PIXEL_BYTES));
+                let Option::Some(actual) = scene.rgba.try_read_u32_le(address) else {
+                    return false;
+                };
+                if actual != max_z {
+                    return false;
+                }
+            }
+        }
+        base = next;
+        w = nw;
+        h = nh;
+    }
+}
+
+fn point(x: f32, y: f32, z: f32) -> ClipVertex {
+    ClipVertex {
+        x_bits: to_bits_f32(x),
+        y_bits: to_bits_f32(y),
+        z_bits: to_bits_f32(z),
+        w_bits: CLIP_W
+    }
+}
+
+// Clip-space W is one. Round outwards with one guard pixel for viewport
+// rounding, and keep right and bottom exclusive for depth_footprint.
+fn viewport_edge(clip: f32, extent: u32, upper: bool) -> u64 {
+    let half: f32 = 0.5;
+    let guard: u64 = 1;
+    let limit = widen_u64(extent);
+    let pixel = widen_u64(((clip + 1.0) * half * nearest_f32(extent)) as| u32);
+    if upper {
+        let end = wrapping_add(wrapping_add(pixel, 1), guard);
+        if end > limit { limit } else { end }
+    } else if pixel <= guard {
+        0
+    } else if pixel >= limit {
+        limit
+    } else {
+        wrapping_sub(pixel, guard)
+    }
+}
+
+fn build_records(inout scene: FrameScene, dt: f32, gpu_base: u32, reuse: bool) -> bool {
+    if !integrate_kinematics(inout scene.positions, dt) {
+        return false;
+    }
+    scene.records.clear();
+    for i in 0..scene.radii.len() {
+        let Option::Some((x, y, z)) = motion_position(in scene.positions, i) else {
+            return false;
+        };
+        let r = scene.radii.try_get(i).unwrap_or(0.0);
+        let bounds = DepthBounds {
+            left: viewport_edge(x - r, scene.width, false),
+            top: viewport_edge(0.0 - (y + r), scene.height, false),
+            right: viewport_edge(x + r, scene.width, true),
+            bottom: viewport_edge(0.0 - (y - r), scene.height, true)
+        };
+        let footprint = if gpu_base == 0 {
+            self::depth::depth_footprint(in scene.history, bounds)
+        } else {
+            self::depth::gpu_depth_footprint(in scene.history, bounds, gpu_base, reuse)
+        };
+        if !append_footprint_meshlet(
+            inout scene.records,
+            footprint,
+            point(x - r, y + r, z),
+            point(x + r, y + r, z),
+            point(x - r, y - r, z),
+            point(x + r, y - r, z)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn compose(inout scene: FrameScene, pitch: u64) -> bool {
+    let width = widen_u64(scene.width);
+    let height = widen_u64(scene.height);
+    let count = wrapping_mul(width, height);
+    if scene.visibility.len() != count
+        || scene.lighting.len() != count
+        || pitch < wrapping_mul(width, PIXEL_BYTES)
+    {
+        return false;
+    }
+    scene.pitch = pitch;
+    scene.rgba.resize(wrapping_mul(pitch, height), 0);
+    for y in 0..height {
+        let row = wrapping_mul(y, pitch);
+        for x in 0..width {
+            let index = wrapping_add(wrapping_mul(y, width), x);
+            let visible = wrapping_u32(scene.visibility.try_get(index).unwrap_or(0)) != 0;
+            let color = if visible {
+                wrapping_u32(scene.lighting.try_get(index).unwrap_or(0))
+            } else {
+                scene.background
+            };
+            scene
+                .rgba
+                .try_write_u32_le(wrapping_add(row, wrapping_mul(x, PIXEL_BYTES)), color | OPAQUE);
+        }
+    }
+    true
+}
+
+/// The ray generation shader writes packed RGB in the low word of each
+/// row-major uint2. The mesh graph must implement the MESHLET_GRAPH ABI.
+pub fn step_and_render_frame(
+    inout scene: FrameScene,
+    inout graph: NativeWorkGraph,
+    inout pipeline: NativeRaytracingPipeline,
+    inout chain: CompositionSwapChain,
+    in constants: Slice[u32],
+    dt: f32,
+    interval: u32
+) -> Result[Unit, FrameError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    let count = wrapping_u32(scene.radii.len());
+    if count == 0
+        || widen_u64(count) != scene.radii.len()
+        || !super::composition_extent_matches(in chain, scene.width, scene.height)
+    {
+        return Result::Err(FrameError::InvalidScene);
+    }
+    if dt != 0.0 {
+        self::depth::invalidate_depth(inout scene.history);
+    }
+    let gpu = graph.composite;
+    let gpu_base = if gpu.output == 0 {
+        0
+    } else {
+        wrapping_u32(wrapping_mul(composition_row_pitch(in chain), widen_u64(scene.height)))
+    };
+    let reuse = dt == 0.0
+        && gpu.history
+        && gpu.output == scene.gpu_history
+        && graph.mesh_terminal == scene.gpu_terminal;
+    scene.gpu_history = 0;
+    scene.pitch = 0;
+    if !build_records(inout scene, dt, gpu_base, reuse) {
+        return Result::Err(FrameError::InvalidScene);
+    }
+    let extent = MeshWorkGraphExtent { width: scene.width, height: scene.height };
+    if gpu.output != 0 {
+        self::depth::invalidate_depth(inout scene.history);
+        super::render_gpu_frame(
+            inout graph,
+            inout pipeline,
+            inout chain,
+            in scene.records,
+            count,
+            extent,
+            scene.background,
+            in constants,
+            interval,
+            inout scene.visibility,
+            inout scene.rgba
+        )?;
+        scene.gpu_history = gpu.output;
+        scene.gpu_terminal = graph.mesh_terminal;
+        if gpu.capture != 0 {
+            scene.pitch = composition_row_pitch(in chain);
+        }
+        return Result::Ok(());
+    }
+    if let Result::Err(error) = execute_mesh_frame(
+        inout graph,
+        in scene.records.as_slice(),
+        count,
+        extent,
+        inout scene.visibility
+    ) {
+        return Result::Err(FrameError::VisibilityFailed(error));
+    }
+    if !refresh_mesh_depth(
+        inout scene.history,
+        widen_u64(scene.width),
+        widen_u64(scene.height),
+        in scene.visibility.as_slice()
+    ) {
+        return Result::Err(FrameError::InvalidScene);
+    }
+    if let Result::Err(error) = execute_native_raygen_frame(
+        inout pipeline,
+        in constants,
+        scene.width,
+        scene.height,
+        inout scene.lighting
+    ) {
+        return Result::Err(FrameError::LightingFailed(error));
+    }
+    if !compose(inout scene, composition_row_pitch(in chain)) {
+        return Result::Err(FrameError::InvalidScene);
+    }
+    match present_composition_pixels(inout chain, in scene.rgba.as_slice(), interval) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(error) => Result::Err(FrameError::PresentFailed(error)),
+    }
+}
