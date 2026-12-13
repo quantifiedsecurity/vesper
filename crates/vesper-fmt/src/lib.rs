@@ -524,6 +524,7 @@ fn once(
         false,
         Fill::None,
         false,
+        true,
         0,
         0,
         &mut document,
@@ -719,6 +720,9 @@ impl Line {
         let Some(weakest) = breaks.iter().map(|&(_, level)| level).min() else {
             return document.push(Doc::Concat(self.docs[start..end].to_vec()));
         };
+        // A head's `{` breaks with its arm's body, so that body stays in the
+        // arm's group.
+        let arm = trail.is_none();
         let mut segments = Vec::new();
         let mut operand = start;
         let mut child_breaks = 0;
@@ -735,14 +739,14 @@ impl Line {
                     &breaks[child_breaks..index],
                     None,
                 )?;
-                segments.push(layout_continuation(document, lead, rhs, weakest)?);
+                segments.push(layout_continuation(document, lead, rhs, weakest, arm)?);
             }
             lead = Some(self.docs[offset]);
             operand = offset + 1;
             child_breaks = index + 1;
         }
         let rhs = self.layout(document, operand, end, &breaks[child_breaks..], None)?;
-        segments.push(layout_continuation(document, lead, rhs, weakest)?);
+        segments.push(layout_continuation(document, lead, rhs, weakest, arm)?);
         segments.extend(trail);
         let concat = document.push(Doc::Concat(segments))?;
         document.push(Doc::Group(concat))
@@ -803,8 +807,9 @@ impl Chain {
         // holds a line break.
         let alone = match (chain.width, before_last) {
             (Some(w), Some(b)) => Some(
+                // The step's `.` follows the indent.
                 indent
-                    .checked_add(5)
+                    .checked_add(INDENT_WIDTH + 1)
                     .and_then(|i| i.checked_add(w - b))
                     .ok_or(Error::Overflow)?,
             ),
@@ -837,13 +842,22 @@ fn layout_continuation(
     lead: Option<DocId>,
     content: DocId,
     level: u8,
+    arm: bool,
 ) -> Result<DocId, Error> {
     if let Some(lead) = lead {
         let continuation = document.push(Doc::Concat(vec![lead, content]))?;
         if level == OR_PATTERN_PRECEDENCE {
+            // A pattern that breaks puts each alternative on its own line.
+            Ok(continuation)
+        } else if level == OR_LITERAL_PRECEDENCE {
             document.push(Doc::Group(continuation))
+        } else if level == ARM_BODY_PRECEDENCE && arm {
+            // An arm's body follows its `=>` whenever it fits there, also
+            // after a pattern that took more than one line (`| C => true,`).
+            let nest = document.push(Doc::Nest(INDENT_WIDTH, continuation))?;
+            document.push(Doc::Group(nest))
         } else {
-            document.push(Doc::Nest(4, continuation))
+            document.push(Doc::Nest(INDENT_WIDTH, continuation))
         }
     } else {
         Ok(content)
@@ -873,7 +887,12 @@ fn is_binary_operator(kind: K) -> bool {
 /// closure.
 const PIPE_PRECEDENCE: u8 = 6;
 const ARM_BODY_PRECEDENCE: u8 = 1;
+/// The columns a block, a delimited list or a continuation line indents by.
+const INDENT_WIDTH: usize = 4;
 const OR_PATTERN_PRECEDENCE: u8 = 13;
+/// The break level of a `|` between two literal alternatives (`103 | 104`),
+/// which fill their lines like a table instead of taking a line each.
+const OR_LITERAL_PRECEDENCE: u8 = 14;
 fn infix_precedence(kind: K) -> Option<u8> {
     Some(match kind {
         K::Or | K::Coalesce | K::RequireSome => 2,
@@ -1142,6 +1161,178 @@ fn grouping_paren(atoms: &[Piece<'_>], open: usize) -> bool {
         }
     }
     false
+}
+fn is_literal(kind: K) -> bool {
+    matches!(
+        kind,
+        K::Int
+            | K::Float
+            | K::String
+            | K::Character
+            | K::Byte
+            | K::ByteString
+            | K::SuffixedInt
+            | K::SuffixedFloat
+            | K::True
+            | K::False
+    )
+}
+/// Whether the pattern `|` at `pipe` joins two alternatives that are each one
+/// literal, perhaps negated (`-1 | 0x7538`).
+fn literal_alternatives(atoms: &[Piece<'_>], pipe: usize) -> bool {
+    let kind = |at: usize| atoms.get(at).map(|a| (a.kind, a.pattern));
+    let bounds = |found: Option<(K, bool)>, open: K, close: K| {
+        found.is_none_or(|(k, pattern)| {
+            !pattern || matches!(k, K::Pipe | K::Comma) || k == open || k == close
+        })
+    };
+    // The alternative after the `|`.
+    let mut next = pipe + 1;
+    if kind(next).is_some_and(|(k, _)| k == K::Minus) {
+        next += 1;
+    }
+    if !kind(next).is_some_and(|(k, _)| is_literal(k))
+        || !bounds(kind(next + 1), K::RParen, K::RBracket)
+    {
+        return false;
+    }
+    // The alternative before it.
+    let Some(mut before) = pipe.checked_sub(2) else {
+        return false;
+    };
+    if !kind(before + 1).is_some_and(|(k, _)| is_literal(k)) {
+        return false;
+    }
+    if kind(before).is_some_and(|(k, _)| k == K::Minus) {
+        match before.checked_sub(1) {
+            Some(b) => before = b,
+            None => return true,
+        }
+    }
+    bounds(kind(before), K::LParen, K::LBracket)
+}
+/// Where a match arm's body that can stay on the `=>` line ends: the index of
+/// its closing delimiter and the number of `?` after it, when the body is one struct literal, call, method
+/// call, tuple or array (`Row { .. }`, `Some(f(x))`, `out.push(r)`, `(a, b)`,
+/// `[a, b]`) that ends the arm.
+/// rustfmt keeps such a body's first line after the `=>` when the body does
+/// not fit on a line of its own.
+fn arm_body(atoms: &[Piece<'_>], start: usize, end: Option<K>) -> Option<(usize, usize)> {
+    // The path before a call's `(` or a struct literal's `{`: names joined
+    // by `::`, or a method's receiver and name joined by `.`.
+    let mut open = start;
+    let mut last = None;
+    let mut method = false;
+    while let Some(atom) = atoms.get(open) {
+        let fits = if last.is_none_or(|k| matches!(k, K::ColonColon | K::Dot)) {
+            matches!(atom.kind, K::Lower | K::Upper | K::SelfKw)
+        } else {
+            matches!(atom.kind, K::ColonColon | K::Dot)
+        };
+        if !fits {
+            break;
+        }
+        method |= atom.kind == K::Dot;
+        last = Some(atom.kind);
+        open += 1;
+    }
+    let opener = atoms.get(open)?;
+    let opens_body = match (opener.kind, last) {
+        (K::LParen, None | Some(K::Lower | K::Upper | K::SelfKw)) => true,
+        (K::LBracket, None) => true,
+        (K::LBrace, Some(K::Upper)) => opener.expr && !method,
+        _ => false,
+    };
+    if !opens_body || opener.sugar_gap.is_some() || opener.tagged {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (at, atom) in atoms.iter().enumerate().skip(open) {
+        match atom.kind {
+            K::LParen | K::LBracket | K::LBrace => depth += 1,
+            K::RParen | K::RBracket | K::RBrace => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    // `?` may follow the body (`Some(f(x)?)?`).
+                    let tries = atoms[at + 1..]
+                        .iter()
+                        .take_while(|a| a.kind == K::Question)
+                        .count();
+                    let after = atoms.get(at + 1 + tries).map(|a| a.kind);
+                    return (after == Some(K::Comma) || after.is_none() || after == end)
+                        .then_some((at, tries));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+/// Keep a match arm's body on the `=>` line (`None => Row {`), as rustfmt
+/// does, unless the body fits on a line of its own or its first line does not
+/// fit after the `=>`. `at` is the arm's break, the last in `line.breaks`, and
+/// the body's delimited group is the last doc on `line` but its `tries` `?`.
+fn hug_arm_body(
+    line: &mut Line,
+    at: usize,
+    tries: usize,
+    line_start: usize,
+    indent: usize,
+    next: Option<&Piece<'_>>,
+    document: &mut Document<'_>,
+) -> Result<(), Error> {
+    let Some(&(offset, level)) = line.breaks.get(at) else {
+        return Ok(());
+    };
+    // A body whose chain still breaks at its dots moves to its own line.
+    if level != ARM_BODY_PRECEDENCE || at + 1 != line.breaks.len() || offset + 1 >= line.docs.len()
+    {
+        return Ok(());
+    }
+    let mut widths = Vec::with_capacity(line.docs.len());
+    for &doc in &line.docs {
+        widths.push(document.width(doc)?);
+    }
+    let sum = |from: usize, to: usize, base: usize| {
+        widths[from..to]
+            .iter()
+            .try_fold(base, |total, &w| total.checked_add(w?))
+    };
+    // The body and its arm's comma on a line of their own.
+    let comma = usize::from(next.is_some_and(|a| a.kind == K::Comma));
+    let alone = indent
+        .checked_add(INDENT_WIDTH)
+        .and_then(|column| sum(offset + 1, line.docs.len(), column.checked_add(comma)?));
+    if alone.is_some_and(|w| w <= DEFAULT_LINE_WIDTH) {
+        return Ok(());
+    }
+    // The first line: the arm up to `=>`, a space, the body's path and its
+    // opening delimiter.
+    let Some(last) = line
+        .docs
+        .len()
+        .checked_sub(1 + tries)
+        .filter(|&l| l > offset)
+    else {
+        return Ok(());
+    };
+    let head = sum(0, offset, line_start)
+        .and_then(|w| sum(offset + 1, last, w.checked_add(1)?))
+        .and_then(|w| w.checked_add(1));
+    if head.is_none_or(|w| w > DEFAULT_LINE_WIDTH) {
+        return Ok(());
+    }
+    // The pattern before `=>` keeps its own breaks (`A\n| B => Row {`), in a
+    // group that breaks only when the pattern can't fit on one line.
+    let space = document.push(Doc::Text(" "))?;
+    if at == 0 {
+        line.docs[offset] = space;
+    } else {
+        let pattern = line.layout(document, 0, offset, &line.breaks[..at], None)?;
+        line.docs.splice(..=offset, [pattern, space]);
+    }
+    line.breaks.clear();
+    Ok(())
 }
 fn overflow_argument(atoms: &[Piece<'_>], open: usize) -> Option<usize> {
     let first = atoms.get(open + 1)?;
@@ -1428,6 +1619,9 @@ fn sequence<'a>(
     block: bool,
     fill: Fill,
     hug: bool,
+    // The sequence holds items (the module, or an `impl`, `trait` or `test`
+    // body), where a multi-line item is followed by one blank line.
+    items: bool,
     // The least column a line inside this sequence can start at: every
     // delimiter or block it is nested in adds 4 once it breaks, and a line
     // break inside one means it broke.
@@ -1479,6 +1673,15 @@ fn sequence<'a>(
     // A call's arguments kept on its line (`fold(xs, 0, |a, x| {`), which
     // start past `indent`: their commas never break.
     let inline = list && column != indent;
+    // The previous atom was a block holding at least one token, which always
+    // takes more than one line.
+    let mut previous_lines = false;
+    // The item being laid out has an `fn`, so its block holds statements.
+    let mut item_fn = false;
+    // A match arm's body that may stay on the `=>` line: the index of its
+    // break in `line.breaks` and of its last atom, and the number of `?`
+    // after its closing delimiter.
+    let mut arm: Option<(usize, usize, usize)> = None;
     while *pos < atoms.len() && Some(atoms[*pos].kind) != end {
         let current = atoms[*pos];
         let trailing_comment = current.kind == K::Comment
@@ -1592,6 +1795,8 @@ fn sequence<'a>(
             if or_pattern {
                 if matches!(spacing, Gap::Hard) {
                     spacing
+                } else if literal_alternatives(atoms, *pos) {
+                    Gap::Operator(OR_LITERAL_PRECEDENCE)
                 } else {
                     Gap::Operator(OR_PATTERN_PRECEDENCE)
                 }
@@ -1638,9 +1843,15 @@ fn sequence<'a>(
             Gap::Hard => {
                 line.flush(document, &mut output)?;
                 line_start = indent;
+                // A multi-line item is followed by one blank line, before the
+                // comments that lead the next item.
+                // A comment after the item's `}` on its line moves to a
+                // line of its own too, so it is no exception.
+                let after_item = items && previous_lines && current.in_item;
+                item_fn = false;
                 // Keep at most one blank line where the source had one or more
                 // between two items; the bare newline leaves no indentation.
-                if current.blank {
+                if current.blank || after_item {
                     output.push(document.push(Doc::Text("\n"))?);
                 }
                 output.push(document.push(Doc::HardLine)?);
@@ -1668,12 +1879,19 @@ fn sequence<'a>(
                 chain.dot(line.breaks.len() - 1);
             }
             Gap::Operator(precedence) => {
+                if precedence == ARM_BODY_PRECEDENCE && !head {
+                    arm = arm_body(atoms, *pos, end)
+                        .map(|(close, tries)| (line.breaks.len(), close + tries, tries));
+                }
                 line.push_break(document.push(Doc::SoftLineOrSpace)?, precedence);
             }
             _ => {}
         }
         if is_block && !soft_block {
-            let spaced = matches!(spacing, Gap::Soft | Gap::Space);
+            // A block after a list's comma starts its own line when the list
+            // breaks, with no space before its `{`.
+            let separated = matches!(spacing, Gap::Soft) && list && after_comma && !inline;
+            let spaced = matches!(spacing, Gap::Soft | Gap::Space) && !separated;
             if spaced && after_head && (!line.breaks.is_empty() || line.grouped) {
                 line.flush_head(document, &mut output)?;
             } else {
@@ -1693,6 +1911,9 @@ fn sequence<'a>(
                 current.text,
                 "test" | "test_case" | "case" | "fip" | "derive" | "export"
             );
+        let empty_block = is_block && atoms.get(*pos + 1).is_some_and(|a| a.kind == K::RBrace);
+        let block_items = items && is_block && !item_fn;
+        item_fn |= current.kind == K::Fn;
         *pos += 1;
         let inner_start = *pos;
         let mut params = false;
@@ -1771,7 +1992,7 @@ fn sequence<'a>(
             let inner_indent = if tagged == Tagged::Hug || overflow.is_some() || grouping {
                 indent
             } else {
-                indent.checked_add(4).ok_or(Error::Overflow)?
+                indent.checked_add(INDENT_WIDTH).ok_or(Error::Overflow)?
             };
             let inner = sequence(
                 atoms,
@@ -1780,6 +2001,7 @@ fn sequence<'a>(
                 is_block,
                 fill,
                 tagged == Tagged::Hug,
+                block_items,
                 inner_indent,
                 overflow
                     .or(after_open.filter(|_| grouping))
@@ -1833,7 +2055,7 @@ fn sequence<'a>(
                 let nest = if tagged == Tagged::Hug {
                     content
                 } else {
-                    document.push(Doc::Nest(4, content))?
+                    document.push(Doc::Nest(INDENT_WIDTH, content))?
                 };
                 let trail = document.push(if soft_block || hugged && !last_is_line_comment {
                     Doc::SoftLineOrSpace
@@ -1876,6 +2098,23 @@ fn sequence<'a>(
                 current.kind,
             )?;
         }
+        // The arm's body ends: it stays on the `=>` line when it can't fit
+        // on a line of its own but its first line fits after the `=>`.
+        if let Some((at, _, tries)) = arm.filter(|&(_, last, _)| *pos > last) {
+            arm = None;
+            // A method call's chain ends with the body, so its dots that
+            // stay together are glued before the body is measured.
+            chain.finish(&mut line, indent, document)?;
+            hug_arm_body(
+                &mut line,
+                at,
+                tries,
+                line_start,
+                indent,
+                atoms.get(*pos),
+                document,
+            )?;
+        }
         // The short `if` ends: it becomes one group that breaks like any
         // other `if`, with the breaks in its condition kept on one line.
         if let Some((close, docs, breaks)) = short_if.filter(|&(close, _, _)| *pos > close) {
@@ -1897,6 +2136,7 @@ fn sequence<'a>(
             }
         }
         previous_block = is_block;
+        previous_lines = is_block && !soft_block && !empty_block;
         after_attribute = attribute_args && current.kind == K::LParen
             || attribute
                 && (current.text == "fip" || atoms.get(*pos).is_none_or(|a| a.kind != K::LParen));

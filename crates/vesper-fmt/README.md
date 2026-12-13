@@ -43,7 +43,14 @@ stay together, and an indivisible token can exceed the ribbon.
 Prefix `-`/`!` bind to their operand, calls/generic arguments attach to what they
 apply to, and a keyword such as `return` keeps a space before `(`. Where the source
 has one or more blank lines between two items or statements, exactly one is kept;
-blank lines just inside a block are dropped.
+blank lines just inside a block are dropped. An item that takes more than one
+line, at the top level or in an `impl`, `trait` or `test` body, is followed by
+one blank line. A match arm's struct literal, call, method call, tuple or array
+body stays on the `=>` line when it can't fit on a line of its own, as in
+rustfmt (`None => Row {`). A block in a broken list starts its own line. A
+match pattern that can't fit on one line puts each `|` alternative on its own
+line, with the body after the last one's `=>` when it fits there; alternatives
+that are each one literal (`103 | 104`) fill their lines instead.
 
 Line comments always have a hard newline before the next token, including closing
 delimiters. Nested block comments, CR bytes in line comments, Unicode text and

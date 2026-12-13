@@ -782,7 +782,12 @@ fn trivia(k: u8) -> bool {
 // closure.
 const PIPE_PRECEDENCE: u8 = 6;
 const ARM_BODY_PRECEDENCE: u8 = 1;
+// The columns a block, a delimited list or a continuation line indents by.
+const INDENT_WIDTH: u64 = 4;
 const OR_PATTERN_PRECEDENCE: u8 = 13;
+// The break level of a `|` between two literal alternatives (`103 | 104`),
+// which fill their lines like a table instead of taking a line each.
+const OR_LITERAL_PRECEDENCE: u8 = 14;
 
 // Weakest to strongest, matching the parser. A pipe can also open a closure.
 fn infix_precedence(k: u8) -> u8 {
@@ -1229,6 +1234,58 @@ fn pattern_follows(in at: Atoms, pos: u64) -> bool {
     }
 }
 
+fn is_literal(k: u8) -> bool {
+    k == K_INT
+        || k == K_FLOAT
+        || k == K_STRING
+        || k == K_CHARACTER
+        || k == K_BYTE
+        || k == K_BYTE_STRING
+        || k == K_SUFFIXED_INT
+        || k == K_SUFFIXED_FLOAT
+        || k == K_TRUE
+        || k == K_FALSE
+}
+
+// Whether the atom at `i` ends a pattern alternative: a `|` or `,`, the
+// delimiter `open` or `close`, or no part of the pattern at all.
+fn bounds_alternative(in at: Atoms, i: u64, open: u8, close: u8) -> bool {
+    let k = akind(in at, i);
+    k == K_EOF
+        || (aflags(in at, i) & ATOM_PATTERN) == 0
+        || k == K_PIPE
+        || k == K_COMMA
+        || k == open
+        || k == close
+}
+
+// Whether the pattern `|` at `pipe` joins two alternatives that are each one
+// literal, perhaps negated (`-1 | 0x7538`).
+fn literal_alternatives(in at: Atoms, pipe: u64) -> bool {
+    // The alternative after the `|`.
+    let mut next = wrapping_add(pipe, 1);
+    if akind(in at, next) == K_MINUS {
+        next = wrapping_add(next, 1);
+    }
+    if !is_literal(akind(in at, next))
+        || !bounds_alternative(in at, wrapping_add(next, 1), K_R_PAREN, K_R_BRACKET)
+    {
+        return false;
+    }
+    // The alternative before it.
+    if pipe < 2 || !is_literal(akind(in at, wrapping_sub(pipe, 1))) {
+        return false;
+    }
+    let mut before = wrapping_sub(pipe, 2);
+    if akind(in at, before) == K_MINUS {
+        if before == 0 {
+            return true;
+        }
+        before = wrapping_sub(before, 1);
+    }
+    bounds_alternative(in at, before, K_L_PAREN, K_L_BRACKET)
+}
+
 fn starts_range_bound(k: u8) -> bool {
     k == K_INT
         || k == K_FLOAT
@@ -1421,7 +1478,8 @@ fn chain_finish(
     let alone = if chain.width == NONE || before_last == NONE {
         NONE
     } else {
-        cadd(cadd(indent, 5), wrapping_sub(chain.width, before_last))
+        // The step's `.` follows the indent.
+        cadd(cadd(cadd(indent, INDENT_WIDTH), 1), wrapping_sub(chain.width, before_last))
     };
     let mut kept: u64 = 0;
     if chain.calls == 1 && chain.ends_with_call && (alone == NONE || alone > LINE_WIDTH) {
@@ -1455,16 +1513,25 @@ fn layout_continuation(
     inout d: Doc,
     lead: u64,
     content: u64,
-    level: u8
+    level: u8,
+    arm: bool
 ) -> u64 eff [Fail[FmtFail]] {
     if lead == NONE {
         content
     } else {
         let continuation = push_concat2(inout d, lead, content);
         if level == OR_PATTERN_PRECEDENCE {
+            // A pattern that breaks puts each alternative on its own line.
+            continuation
+        } else if level == OR_LITERAL_PRECEDENCE {
             push_group(inout d, continuation)
+        } else if level == ARM_BODY_PRECEDENCE && arm {
+            // An arm's body follows its `=>` whenever it fits there, also
+            // after a pattern that took more than one line (`| C => true,`).
+            let nest = push_nest(inout d, INDENT_WIDTH, continuation);
+            push_group(inout d, nest)
         } else {
-            push_nest(inout d, 4, continuation)
+            push_nest(inout d, INDENT_WIDTH, continuation)
         }
     }
 }
@@ -1511,7 +1578,13 @@ fn layout_line(
                     NONE,
                     inout d
                 );
-                segments.push(wrapping_u32(layout_continuation(inout d, lead, rhs, weakest)));
+                segments.push(wrapping_u32(layout_continuation(
+                    inout d,
+                    lead,
+                    rhs,
+                    weakest,
+                    trail == NONE
+                )));
             }
             lead = w32(in ids, b.offset);
             operand = wrapping_add(b.offset, 1);
@@ -1519,7 +1592,9 @@ fn layout_line(
         }
     }
     let rhs = layout_line(in ids, in breaks, operand, end, child, last, NONE, inout d);
-    segments.push(wrapping_u32(layout_continuation(inout d, lead, rhs, weakest)));
+    // A head's `{` breaks with its arm's body, so that body stays in the
+    // arm's group.
+    segments.push(wrapping_u32(layout_continuation(inout d, lead, rhs, weakest, trail == NONE)));
     if trail != NONE {
         segments.push(wrapping_u32(trail));
     }
@@ -1955,6 +2030,180 @@ fn grouping_paren(in at: Atoms, open: u64) -> bool {
     false
 }
 
+// `arm_body` when the arm's body can't stay on the `=>` line.
+const NO_ARM_BODY: (u64, u64) = (NONE, 0);
+
+// Where a match arm's body that can stay on the `=>` line ends: the index of
+// its closing delimiter and the number of `?` after it, when the body is one
+// struct literal, call, method call, tuple or array (`Row { .. }`,
+// `Some(f(x))`, `out.push(r)`, `(a, b)`, `[a, b]`) that ends the arm.
+// rustfmt keeps such a body's first line after the `=>` when the body does
+// not fit on a line of its own.
+fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
+    let n = at.kind.len();
+    // The path before a call's `(` or a struct literal's `{`: names joined
+    // by `::`, or a method's receiver and name joined by `.` (K_EOF: no
+    // name yet).
+    let mut open = start;
+    let mut last = K_EOF;
+    let mut method = false;
+    loop {
+        if open >= n {
+            break;
+        }
+        let k = akind(in at, open);
+        let fits = if last == K_EOF || last == K_COLON_COLON || last == K_DOT {
+            k == K_LOWER || k == K_UPPER || k == K_SELF_KW
+        } else {
+            k == K_COLON_COLON || k == K_DOT
+        };
+        if !fits {
+            break;
+        }
+        if k == K_DOT {
+            method = true;
+        }
+        last = k;
+        open = wrapping_add(open, 1);
+    }
+    let opener = akind(in at, open);
+    let flags = aflags(in at, open);
+    let opens_body = if opener == K_L_PAREN {
+        last == K_EOF || last == K_LOWER || last == K_UPPER || last == K_SELF_KW
+    } else if opener == K_L_BRACKET {
+        last == K_EOF
+    } else if opener == K_L_BRACE {
+        last == K_UPPER && (flags & ATOM_EXPR) != 0 && !method
+    } else {
+        false
+    };
+    if !opens_body || sugar_at(in at, open) || (flags & ATOM_TAGGED) != 0 {
+        return NO_ARM_BODY;
+    }
+    let mut depth: u64 = 0;
+    for i in open..n {
+        let k = akind(in at, i);
+        if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
+            depth = wrapping_add(depth, 1);
+        } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
+            if depth == 0 {
+                return NO_ARM_BODY;
+            }
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                // `?` may follow the body (`Some(f(x)?)?`).
+                let mut tries: u64 = 0;
+                loop {
+                    if akind(in at, wrapping_add(wrapping_add(i, 1), tries)) != K_QUESTION {
+                        break;
+                    }
+                    tries = wrapping_add(tries, 1);
+                }
+                let after = akind(in at, wrapping_add(wrapping_add(i, 1), tries));
+                if after == K_COMMA || after == K_EOF || after == end {
+                    return (i, tries);
+                }
+                return NO_ARM_BODY;
+            }
+        }
+    }
+    NO_ARM_BODY
+}
+
+// The flat width of `line[from..to]` after `base` columns, or NONE when one
+// of them holds a line break.
+fn span_width(
+    in d: Doc,
+    in line: ChunkSeq[u32],
+    from: u64,
+    to: u64,
+    base: u64
+) -> u64 eff [Fail[FmtFail]] {
+    let mut total = base;
+    for i in from..to {
+        let w = width_at(in d, w32(in line, i));
+        if total == NONE || w == NONE {
+            return NONE;
+        }
+        total = cadd(total, w);
+    }
+    total
+}
+
+// Keep a match arm's body on the `=>` line (`None => Row {`), as rustfmt
+// does, unless the body fits on a line of its own or its first line does not
+// fit after the `=>`. `at` is the arm's break, the last in `breaks`, and the
+// body's delimited group is the last doc on `line` but its `tries` `?`.
+fn hug_arm_body(
+    inout line: ChunkSeq[u32],
+    inout breaks: ChunkSeq[LayoutBreak],
+    at: u64,
+    tries: u64,
+    line_start: u64,
+    indent: u64,
+    comma: bool,
+    inout d: Doc
+) eff [Fail[FmtFail]] {
+    if at >= breaks.len() {
+        return;
+    }
+    let b = break_at(in breaks, at);
+    let offset = b.offset;
+    // A body whose chain still breaks at its dots moves to its own line.
+    if b.level != ARM_BODY_PRECEDENCE
+        || wrapping_add(at, 1) != breaks.len()
+        || wrapping_add(offset, 1) >= line.len()
+    {
+        return;
+    }
+    // The body and its arm's comma on a line of their own.
+    let comma_width: u64 = if comma { 1 } else { 0 };
+    let alone = span_width(
+        in d,
+        in line,
+        wrapping_add(offset, 1),
+        line.len(),
+        cadd(cadd(indent, INDENT_WIDTH), comma_width)
+    );
+    if alone != NONE && alone <= LINE_WIDTH {
+        return;
+    }
+    // The first line: the arm up to `=>`, a space, the body's path and its
+    // opening delimiter.
+    let docs = line.len();
+    if docs < wrapping_add(tries, 1) {
+        return;
+    }
+    let last = wrapping_sub(docs, wrapping_add(tries, 1));
+    if last <= offset {
+        return;
+    }
+    let pattern_width = span_width(in d, in line, 0, offset, line_start);
+    if pattern_width == NONE {
+        return;
+    }
+    let head = span_width(in d, in line, wrapping_add(offset, 1), last, cadd(pattern_width, 1));
+    if head == NONE || cadd(head, 1) > LINE_WIDTH {
+        return;
+    }
+    // The pattern before `=>` keeps its own breaks (`A\n| B => Row {`), in a
+    // group that breaks only when the pattern can't fit on one line.
+    let space = push_leaf(inout d, D_SPACE);
+    if at == 0 {
+        let _ = line.try_set(offset, wrapping_u32(space));
+    } else {
+        let pattern = layout_line(in line, in breaks, 0, offset, 0, at, NONE, inout d);
+        let mut hugged = ChunkSeq::with_capacity[u32](wrapping_sub(docs, offset));
+        hugged.push(wrapping_u32(pattern));
+        hugged.push(wrapping_u32(space));
+        for i in wrapping_add(offset, 1)..docs {
+            hugged.push(wrapping_u32(w32(in line, i)));
+        }
+        line = hugged;
+    }
+    breaks.truncate(0);
+}
+
 fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
     let n = at.kind.len();
     let mut i = wrapping_add(open, 1);
@@ -2082,6 +2331,7 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
         NONE
     }
 }
+
 copy struct DelimiterLayout {
     kind: u8,
     previous: u8,
@@ -2093,6 +2343,8 @@ copy struct DelimiterLayout {
     soft_block: bool,
     attribute_args: bool,
     previous_unary: bool,
+    // The block holds items (an `impl`, `trait` or `test` body).
+    items: bool,
     indent: u64,
     line_start: u64
 }
@@ -2194,7 +2446,7 @@ fn delimited(
     let inner_indent = if tagged == TAG_HUG || overflow != NONE || grouping {
         indent
     } else {
-        cadd(indent, 4)
+        cadd(indent, INDENT_WIDTH)
     };
     let inner = sequence(
         in at,
@@ -2203,6 +2455,7 @@ fn delimited(
         is_block,
         fill,
         tagged == TAG_HUG,
+        layout.items,
         inner_indent,
         if overflow != NONE {
             overflow
@@ -2277,7 +2530,7 @@ fn delimited(
         let nest = if tagged == TAG_HUG {
             content
         } else {
-            push_nest(inout d, 4, content)
+            push_nest(inout d, INDENT_WIDTH, content)
         };
         let trail = push_leaf(
             inout d,
@@ -2315,6 +2568,9 @@ fn sequence(
     block: bool,
     fill: u8,
     hug: bool,
+    // The sequence holds items (the module, or an `impl`, `trait` or `test`
+    // body), where a multi-line item is followed by one blank line.
+    items: bool,
     // The least column a line inside this sequence can start at: every
     // delimiter or block it is nested in adds 4 once it breaks, and a line
     // break inside one means it broke.
@@ -2370,6 +2626,17 @@ fn sequence(
     // A call's arguments kept on its line (`fold(xs, 0, |a, x| {`), which
     // start past `indent`: their commas never break.
     let inline = list && column != indent;
+    // The previous atom was a block holding at least one token, which always
+    // takes more than one line.
+    let mut previous_lines = false;
+    // The item being laid out has an `fn`, so its block holds statements.
+    let mut item_fn = false;
+    // A match arm's body that may stay on the `=>` line: the index of its
+    // break in `breaks` and of its last atom (NONE: none is open), and the
+    // number of `?` after its closing delimiter.
+    let mut arm_at: u64 = 0;
+    let mut arm_last = NONE;
+    let mut arm_tries: u64 = 0;
     loop {
         if pos >= n {
             break;
@@ -2558,7 +2825,13 @@ fn sequence(
             concat_group(inout line, inout breaks, inout d, inout output);
             line_grouped = false;
             line_start = indent;
-            if blank {
+            // A multi-line item is followed by one blank line, before the
+            // comments that lead the next item.
+            // A comment after the item's `}` on its line moves to a line of
+            // its own too, so it is no exception.
+            let after_item = items && previous_lines && (f & ATOM_ITEM) != 0;
+            item_fn = false;
+            if blank || after_item {
                 output.push(wrapping_u32(push_leaf(inout d, D_NEWLINE)));
             }
             output.push(wrapping_u32(push_leaf(inout d, D_HARD)));
@@ -2592,6 +2865,8 @@ fn sequence(
                 12
             } else if spacing == G_ARM_BODY {
                 ARM_BODY_PRECEDENCE
+            } else if or_pattern && literal_alternatives(in at, pos) {
+                OR_LITERAL_PRECEDENCE
             } else if or_pattern {
                 OR_PATTERN_PRECEDENCE
             } else if sugar == G_OPERATOR {
@@ -2604,6 +2879,16 @@ fn sequence(
             } else {
                 infix_precedence(c)
             };
+            if level == ARM_BODY_PRECEDENCE && !head {
+                let (close, tries) = arm_body(in at, pos, end);
+                arm_at = breaks.len();
+                arm_tries = tries;
+                arm_last = if close == NONE {
+                    NONE
+                } else {
+                    wrapping_add(close, tries)
+                };
+            }
             breaks.push(LayoutBreak { offset: line.len(), level: level });
             line.push(wrapping_u32(lead));
             if spacing == G_EMPTY {
@@ -2611,7 +2896,10 @@ fn sequence(
             }
         }
         if is_block && !soft_block {
-            let spaced = spacing == G_SOFT || spacing == G_SPACE;
+            // A block after a list's comma starts its own line when the list
+            // breaks, with no space before its `{`.
+            let separated = spacing == G_SOFT && list && after_comma && !inline;
+            let spaced = (spacing == G_SOFT || spacing == G_SPACE) && !separated;
             if spaced && after_head && (breaks.len() != 0 || line_grouped) {
                 head_group(inout line, inout breaks, inout d, inout output);
                 line_grouped = false;
@@ -2641,6 +2929,11 @@ fn sequence(
                 || text_is(in src, cs, ce, in "derive".as_bytes())
                 || text_is(in src, cs, ce, in "export".as_bytes())
                 || text_is(in src, cs, ce, in "fip".as_bytes()));
+        let empty_block = is_block && akind(in at, wrapping_add(pos, 1)) == K_R_BRACE;
+        let block_items = items && is_block && !item_fn;
+        if c == K_FN {
+            item_fn = true;
+        }
         pos = wrapping_add(pos, 1);
         let (node, params, grouped) = if c == K_L_PAREN || c == K_L_BRACKET || c == K_L_BRACE {
             let layout = DelimiterLayout {
@@ -2654,6 +2947,7 @@ fn sequence(
                 soft_block: soft_block,
                 attribute_args: attribute_args,
                 previous_unary: previous_unary,
+                items: block_items,
                 indent: indent,
                 line_start: line_start
             };
@@ -2671,6 +2965,24 @@ fn sequence(
             line.push(wrapping_u32(node));
             line_grouped = line_grouped || grouped;
             chain_push(inout chain, width_at(in d, node), c == K_L_PAREN, c);
+        }
+        // The arm's body ends: it stays on the `=>` line when it can't fit
+        // on a line of its own but its first line fits after the `=>`.
+        if arm_last != NONE && pos > arm_last {
+            arm_last = NONE;
+            // A method call's chain ends with the body, so its dots that
+            // stay together are glued before the body is measured.
+            chain_finish(inout chain, inout line, inout breaks, indent, inout d);
+            hug_arm_body(
+                inout line,
+                inout breaks,
+                arm_at,
+                arm_tries,
+                line_start,
+                indent,
+                akind(in at, pos) == K_COMMA,
+                inout d
+            );
         }
         // The short `if` ends: it becomes one group that breaks like any
         // other `if`, with the breaks in its condition kept on one line.
@@ -2691,6 +3003,7 @@ fn sequence(
             }
         }
         previous_block = is_block;
+        previous_lines = is_block && !soft_block && !empty_block;
         after_attribute = attribute_args && c == K_L_PAREN
             || attribute
                 && (akind(in at, pos) != K_L_PAREN || text_is(in src, cs, ce, in "fip".as_bytes()));
@@ -3394,7 +3707,19 @@ fn render_atoms(
     dl.max_work = wrapping_sub(w.max, w.used);
     let mut d = doc_new(in dl, wrapping_add(wrapping_mul(at.kind.len(), 3), 8));
     let mut pos: u64 = 0;
-    let root = sequence(in at, inout pos, NO_END, false, FILL_NONE, false, 0, 0, inout d, in src);
+    let root = sequence(
+        in at,
+        inout pos,
+        NO_END,
+        false,
+        FILL_NONE,
+        false,
+        true,
+        0,
+        0,
+        inout d,
+        in src
+    );
     let end = push_leaf(inout d, D_HARD);
     let root = push_concat2(inout d, root, end);
     let r#out = render(inout d, in src, root);
@@ -5261,15 +5586,14 @@ pub fn format_recovery(
         recovery_run(in source.as_bytes(), in lim, inout w)
     } with {
         return v => v,
-        raise(e, _) =>
-            RecoveryFormat {
-                ok: false,
-                fail: e,
-                output: ChunkSeq::new[u8](),
-                changed: false,
-                edits: ChunkSeq::new[u64](),
-                formatted: 0
-            },
+        raise(e, _) => RecoveryFormat {
+            ok: false,
+            fail: e,
+            output: ChunkSeq::new[u8](),
+            changed: false,
+            edits: ChunkSeq::new[u64](),
+            formatted: 0
+        },
     }
 }
 

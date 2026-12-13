@@ -100,6 +100,7 @@ fn struct_literals_stay_on_one_line_when_they_fit() {
     x: u64,
     y: u64
 }
+
 fn f(a: u64) -> P {
     let p = P { x: 1, y: P { x: 2, y: 3 }.x };
     match p {
@@ -484,7 +485,7 @@ fn keeps_line_comments_with_the_statement_or_field_they_follow() {
         verify(
             "fn f(){let x=1;// inline\r\n// standalone\r\ng(x);}\ncopy struct Row{x:i64,// field\ny:i64}"
         ),
-        "fn f() {\n    let x = 1; // inline\r\n    // standalone\r\n    g(x);\n}\ncopy struct Row {\n    x: i64, // field\n    y: i64\n}\n"
+        "fn f() {\n    let x = 1; // inline\r\n    // standalone\r\n    g(x);\n}\n\ncopy struct Row {\n    x: i64, // field\n    y: i64\n}\n"
     );
 }
 
@@ -535,7 +536,7 @@ fn one_blank_line_between_items_and_statements_is_kept() {
     );
     assert_eq!(
         output,
-        "fn a() -> u64 {\n    let x = 1;\n\n    x\n}\n\nfn b() -> u64 {\n    2\n}\n// next\nfn c() -> u64 {\n    3\n}\n"
+        "fn a() -> u64 {\n    let x = 1;\n\n    x\n}\n\nfn b() -> u64 {\n    2\n}\n\n// next\nfn c() -> u64 {\n    3\n}\n"
     );
     // A blank line right inside a block is not kept, and none has trailing spaces.
     assert_eq!(
@@ -656,6 +657,10 @@ fn formatting_work_grows_linearly_with_the_file() {
 fn many_methods_in_one_block_are_not_a_depth_error() {
     let mut source = String::from("impl Wheel {\n");
     for i in 0..64 {
+        // A multi-line method is followed by a blank line.
+        if i > 0 {
+            source.push('\n');
+        }
         source.push_str(&format!(
             "    pub fn tick_{i}(inout self: Wheel, in now: u64) -> u64 {{\n        now\n    }}\n"
         ));
@@ -971,7 +976,7 @@ fn short_if_else_expressions_stay_on_one_line_like_rustfmt() {
     );
 }
 #[test]
-fn match_patterns_pack_at_the_arm_indent_and_long_bodies_can_wrap() {
+fn match_patterns_take_a_line_per_alternative_and_long_bodies_can_wrap() {
     let out = verify(concat!(
         "fn classify(in value:Kind)->i64{match value{",
         "Kind::FirstChoiceHere|Kind::SecondChoiceHere|Kind::ThirdChoiceHere|",
@@ -979,21 +984,57 @@ fn match_patterns_pack_at_the_arm_indent_and_long_bodies_can_wrap() {
         "Kind::HighlySpecificFallbackChoiceThatCannotBeShortened=>compute_fallback_value_for_this_case(value),",
         "_=>0}}"
     ));
-    assert!(
-        out.contains("Kind::FirstChoiceHere | Kind::SecondChoiceHere"),
-        "{out}"
+    assert_eq!(
+        out,
+        "fn classify(in value: Kind) -> i64 {
+    match value {
+        Kind::FirstChoiceHere
+        | Kind::SecondChoiceHere
+        | Kind::ThirdChoiceHere
+        | Kind::FourthChoiceHere
+        | Kind::FifthChoiceHere => 1,
+        Kind::HighlySpecificFallbackChoiceThatCannotBeShortened =>
+            compute_fallback_value_for_this_case(value),
+        _ => 0
+    }
+}
+"
     );
-    assert!(out.contains("\n        | Kind::"), "{out}");
-    assert!(
-        out.contains("=>\n            compute_fallback_value_for_this_case(value)"),
-        "{out}"
-    );
-    assert!(out.lines().all(|line| line.len() <= 100), "{out}");
 
     let commented = verify("fn f(x:Kind)->i64{match x{Kind::A // same arm\n|Kind::B=>1,_=>0}}");
     assert!(
         commented.contains("\n        | Kind::B => 1,"),
         "{commented}"
+    );
+}
+
+#[test]
+fn a_broken_patterns_body_follows_its_last_alternative_and_literal_lists_fill_lines() {
+    let source = "fn code(n: u32) -> u32 { match n { 103 | 104 | 105 | 120 | 124 | 127 | 131 | \
+138 | 140 | 146 | 155 | 157 | 169 | 172 | 174 | 178 | 183 | 184 => 5, -1 | 0 => 0, Shape::Line | \
+Shape::Arc(radius) | Shape::Spiral { turns, radius } | Shape::Polygon(points_of_it) => 2, \
+Shape::Line | Shape::Arc(radius) | Shape::Spiral { turns, radius } | Shape::Polygon(points) => \
+compute_the_fallback_value(first_argument_value, second_argument), _ => 1 } }";
+    assert_eq!(
+        verify(source),
+        "fn code(n: u32) -> u32 {
+    match n {
+        103 | 104 | 105 | 120 | 124 | 127 | 131 | 138 | 140 | 146 | 155 | 157 | 169 | 172 | 174
+        | 178 | 183 | 184 => 5,
+        -1 | 0 => 0,
+        Shape::Line
+        | Shape::Arc(radius)
+        | Shape::Spiral { turns, radius }
+        | Shape::Polygon(points_of_it) => 2,
+        Shape::Line
+        | Shape::Arc(radius)
+        | Shape::Spiral { turns, radius }
+        | Shape::Polygon(points) =>
+            compute_the_fallback_value(first_argument_value, second_argument),
+        _ => 1
+    }
+}
+"
     );
 }
 
@@ -1097,6 +1138,7 @@ fn a_calls_one_argument_stays_on_its_line_and_breaks_inside_like_rustfmt() {
         right: second_long_field_value_name_here
     }))
 }
+
 fn g() -> u64 {
     wrap(Pair { left: a, right: b })
 }
@@ -1333,5 +1375,122 @@ fn wrapping_updates_space_like_compound_assignments() {
     assert_eq!(
         verify("fn f(){x+%=1;self.n-%=y;x *%=   2;x+=1;}"),
         "fn f() {\n    x +%= 1;\n    self.n -%= y;\n    x *%= 2;\n    x += 1;\n}\n"
+    );
+}
+
+#[test]
+fn a_match_arms_body_stays_on_the_arrow_line_when_it_cannot_fit_alone_like_rustfmt() {
+    let source = "fn f(x: Kind) -> Row { match x { Kind::Zero => Row { first_field_name: x, \
+second_field_name: x, third_field_name: x, fourth_field_name: x }, Kind::One | Kind::Two => \
+rows.push(Row { first_field_name: x, second_field_name: x, third_field_name: x, fourth: x }), \
+Kind::Three => Some(compute_the_value(first_argument_value, second_argument_value, \
+third_argument_value)?)?, Kind::Four => Row { first_field_name: x, second_field_name: x, \
+third_field_name: x }, _ => Row::empty() } }";
+    assert_eq!(
+        verify(source),
+        "fn f(x: Kind) -> Row {
+    match x {
+        Kind::Zero => Row {
+            first_field_name: x,
+            second_field_name: x,
+            third_field_name: x,
+            fourth_field_name: x
+        },
+        Kind::One | Kind::Two => rows.push(Row {
+            first_field_name: x,
+            second_field_name: x,
+            third_field_name: x,
+            fourth: x
+        }),
+        Kind::Three => Some(
+            compute_the_value(first_argument_value, second_argument_value, third_argument_value)?
+        )?,
+        Kind::Four => Row { first_field_name: x, second_field_name: x, third_field_name: x },
+        _ => Row::empty()
+    }
+}
+"
+    );
+}
+
+#[test]
+fn a_block_after_a_lists_comma_starts_its_line_without_a_space() {
+    let source = "fn f(x: u64) -> u64 { combine(first_long_argument_value_name, \
+second_long_argument_value_name, { let y = x; y }, { x }) }";
+    assert_eq!(
+        verify(source),
+        "fn f(x: u64) -> u64 {
+    combine(
+        first_long_argument_value_name,
+        second_long_argument_value_name,
+        {
+            let y = x;
+            y
+        },
+        {
+            x
+        }
+    )
+}
+"
+    );
+}
+
+#[test]
+fn a_multi_line_item_is_followed_by_a_blank_line() {
+    let source = "struct A { x: u64 }
+struct B {}
+fn one() -> u64 { if true { 1 } else { 2 } }
+// leads two
+fn two() -> u64 {
+    let x = 1;
+    if x == 1 {
+        return 2;
+    }
+    x
+}
+impl A { fn get(self) -> u64 { self.x } fn set(inout self, x: u64) { self.x = x; } }
+fn three() {}
+";
+    assert_eq!(
+        verify(source),
+        "struct A {
+    x: u64
+}
+
+struct B {}
+fn one() -> u64 {
+    if true { 1 } else { 2 }
+}
+
+// leads two
+fn two() -> u64 {
+    let x = 1;
+    if x == 1 {
+        return 2;
+    }
+    x
+}
+
+impl A {
+    fn get(self) -> u64 {
+        self.x
+    }
+
+    fn set(inout self, x: u64) {
+        self.x = x;
+    }
+}
+
+fn three() {}
+"
+    );
+}
+
+#[test]
+fn a_comment_after_an_items_brace_keeps_the_blank_line_stable() {
+    assert_eq!(
+        verify("fn a() -> u64 { 1 } // tail\nfn b() -> u64 { 2 }\n"),
+        "fn a() -> u64 {\n    1\n}\n\n// tail\nfn b() -> u64 {\n    2\n}\n"
     );
 }
