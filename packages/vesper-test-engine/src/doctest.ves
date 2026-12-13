@@ -1,0 +1,795 @@
+// `vesper test --doc <FILE>` in the Rust-free @vesper/test-engine (#7629,
+// part of #6606): runs the doctest sandbox (src/doctest.rs +
+// src/doctest_commands.rs) over @vesper/test-runner (preflight, extract,
+// guard, wrappers, generate, verdict, doc_text), @vesper/check-lower-input,
+// and @vesper/run-input.
+
+use @vesper-std/intern::{symbol_from_id};
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{checked_all};
+use @vesper/cli-commands::{json_string};
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/run::{RUN_DECLINED, RUN_OK};
+use @vesper/run-input::{run_checked};
+use @vesper/test-runner::{
+    doctest_extract_words, doctest_generate_words, doctest_guard_words, doctest_preflight_words,
+    doctest_verdict_words, doctest_wrappers_words
+};
+use @vesper/test-runner::report::{doc_text};
+use @vesper/test-runner::words::{put_flag, put_text, put_word};
+use super::evaluate::{lowered_program};
+use super::Run;
+
+// `ItemNode::kind` for Function (`packages/vesper-ast/src/lib.ves`).
+const ITEM_FN: u8 = 2;
+
+// `DocTestLimits::default()` of src/doctest.rs.
+const MAX_SOURCE_BYTES: u64 = 131072;
+const MAX_SNIPPET_BYTES: u64 = 16384;
+const MAX_COMBINED_BYTES: u64 = 524288;
+const MAX_TOTAL_CHECK_BYTES: u64 = 8388608;
+const MAX_TOKENS: u64 = 8192;
+const MAX_NESTING: u64 = 32;
+const MAX_SEGMENT_TOKENS: u64 = 128;
+const MAX_DECLARATIONS: u64 = 128;
+const MAX_EXAMPLES: u64 = 64;
+const MAX_NOMINAL_EXPANSION: u64 = 8192;
+const RUNS_PER_EXAMPLE: u64 = 2;
+const EVAL_FUEL: u64 = 1000000;
+
+// Word-stream constants.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const STATUS_OK: u64 = 0;
+const NEWLINE: u8 = 10;
+
+// Messages matching src/doctest.rs and src/doctest_commands.rs.
+const ERR_SOURCE_BYTES: Str = "doctest source byte limit";
+const ERR_TOTAL_CHECK_BYTES: Str = "doctest total check-byte limit";
+const ERR_NO_EXAMPLES: Str = "no Vesper documentation examples found";
+const ERR_MERGED_BYTES: Str = "doctest merged source byte limit";
+const ERR_REPEATED_DIFFER: Str = "repeated results differ";
+const ERR_MERGED_CHECK_PREFIX: Str = "merged positive module check/provenance failed: ";
+const ERR_EVAL_PREFIX: Str = "evaluator execution failed: ";
+const ERR_DOCTESTS_FAILED: Str = "documentation tests failed";
+const MSG_EVAL_PASSED: Str = "executed repeatedly on the reference evaluator";
+
+enum SourceCheck {
+    DocCheckClean,
+    DocCheckErrors(ChunkSeq[u8]),
+    DocCheckError(ChunkSeq[u8]),
+    DocCheckDeclined
+}
+
+// Per-example results, kept as parallel sequences: the Stage 2 wasm
+// backend cannot project fields out of a struct borrowed from a sequence.
+// `words` holds EXAMPLE_WORDS words per example at the EX_* offsets.
+struct Examples {
+    words: ChunkSeq[u64],
+    messages: ChunkSeq[ChunkSeq[u8]],
+    results: ChunkSeq[ChunkSeq[u8]],
+    diags: ChunkSeq[ChunkSeq[u8]]
+}
+
+const EXAMPLE_WORDS: u64 = 5;
+const EX_INDEX: u64 = 0;
+const EX_LINE: u64 = 1;
+const EX_COLUMN: u64 = 2;
+const EX_PASSED: u64 = 3;
+const EX_HAS_RESULT: u64 = 4;
+
+fn examples_new() -> Examples {
+    Examples {
+        words: ChunkSeq::new[u64](),
+        messages: ChunkSeq::new[ChunkSeq[u8]](),
+        results: ChunkSeq::new[ChunkSeq[u8]](),
+        diags: ChunkSeq::new[ChunkSeq[u8]]()
+    }
+}
+
+// Append an example without a recorded result.
+fn push_example(
+    inout e: Examples,
+    index: u64,
+    line: u64,
+    column: u64,
+    passed: bool,
+    sink message: ChunkSeq[u8],
+    sink diag_words: ChunkSeq[u8]
+) {
+    e.words.push(index);
+    e.words.push(line);
+    e.words.push(column);
+    e.words.push(if passed { 1 } else { 0 });
+    e.words.push(0);
+    e.messages.push(sink message);
+    e.results.push(sink ChunkSeq::new[u8]());
+    e.diags.push(sink diag_words);
+}
+
+fn example_word(in e: Examples, i: u64, field: u64) -> u64 {
+    e.words.try_get(wrapping_add(wrapping_mul(i, EXAMPLE_WORDS), field)).unwrap_or(0)
+}
+
+fn set_example_word(inout e: Examples, i: u64, field: u64, value: u64) {
+    let _ = e.words.try_set(wrapping_add(wrapping_mul(i, EXAMPLE_WORDS), field), value);
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn u64_at(in words: Slice[u64], at: u64) -> u64 {
+    words.try_get(at).unwrap_or(0)
+}
+
+fn read_u64_le(in bytes: Slice[u8], inout pos: u64) -> u64 {
+    let v = bytes.try_read_u64_le(pos).unwrap_or(0);
+    pos = wrapping_add(pos, WORD_BYTES);
+    v
+}
+
+fn read_word_text(in words: Slice[u64], inout pos: u64) -> ChunkSeq[u8] {
+    let len = u64_at(in words, pos);
+    pos = wrapping_add(pos, 1);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let word_count = wrapping_add(len, 7) / WORD_BYTES;
+    for w in 0..word_count {
+        let mut word = u64_at(in words, wrapping_add(pos, w));
+        for b in 0..WORD_BYTES {
+            let idx = wrapping_add(wrapping_mul(w, WORD_BYTES), b);
+            if idx < len {
+                r#out.push(wrapping_u8(word & BYTE_MASK));
+            }
+            word = word >> BYTE_BITS;
+        }
+    }
+    pos = wrapping_add(pos, word_count);
+    r#out
+}
+
+fn skip_word_text(in words: Slice[u64], inout pos: u64) {
+    let len = u64_at(in words, pos);
+    pos = wrapping_add(pos, 1);
+    let word_count = wrapping_add(len, 7) / WORD_BYTES;
+    pos = wrapping_add(pos, word_count);
+}
+
+fn str_bytes(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn bytes_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn line_col(in source: Slice[u8], offset: u64) -> (u64, u64) {
+    let limit = if offset < source.len() {
+        offset
+    } else {
+        source.len()
+    };
+    let mut line: u64 = 1;
+    let mut col: u64 = 1;
+    for i in 0..limit {
+        if source.try_get(i).unwrap_or(0) == NEWLINE {
+            line = wrapping_add(line, 1);
+            col = 1;
+        } else {
+            col = wrapping_add(col, 1);
+        }
+    }
+    (line, col)
+}
+
+fn declined() -> Run {
+    Run { declined: true, stdout: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() }
+}
+
+fn error_run(in path: Slice[u8], in message: Slice[u8], json: bool) -> Run {
+    let mut stdout: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if json {
+        stdout.extend(in "{\"error\":".as_bytes());
+        json_string(inout stdout, in message);
+        stdout.extend(in ",\"file\":".as_bytes());
+        json_string(inout stdout, in path);
+        stdout.extend(in ",\"passed\":false}\n".as_bytes());
+    }
+    let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    err.extend(in message);
+    Run { declined: false, stdout: stdout, error: err }
+}
+
+// ------------------------------------------------------------------ checking
+
+fn check_source(in source: Slice[u8], inout checked_bytes: u64) -> SourceCheck {
+    let next = wrapping_add(checked_bytes, source.len());
+    if next < checked_bytes || next > MAX_TOTAL_CHECK_BYTES {
+        return SourceCheck::DocCheckError(str_bytes(in ERR_TOTAL_CHECK_BYTES));
+    }
+    checked_bytes = next;
+    let mut pre_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout pre_in, in source);
+    put_word(inout pre_in, MAX_TOKENS);
+    put_word(inout pre_in, MAX_NESTING);
+    put_word(inout pre_in, MAX_SEGMENT_TOKENS);
+    put_word(inout pre_in, MAX_DECLARATIONS);
+    let pre_out = doctest_preflight_words(in pre_in.as_slice());
+    if u64_at(in pre_out.as_slice(), 0) != STATUS_OK {
+        let mut p: u64 = 1;
+        return SourceCheck::DocCheckError(read_word_text(in pre_out.as_slice(), inout p));
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return SourceCheck::DocCheckDeclined,
+    };
+    let parsed = parse_for(in text.as_str(), false);
+    if diagnostic_count(in parsed) != 0 {
+        return SourceCheck::DocCheckErrors(syntax_fields(in parsed));
+    }
+    let mut guard_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout guard_in, in source);
+    put_word(inout guard_in, MAX_DECLARATIONS);
+    put_word(inout guard_in, MAX_NOMINAL_EXPANSION);
+    let guard_out = doctest_guard_words(in guard_in.as_slice());
+    if u64_at(in guard_out.as_slice(), 0) != STATUS_OK {
+        let mut p: u64 = 1;
+        return SourceCheck::DocCheckError(read_word_text(in guard_out.as_slice(), inout p));
+    }
+    match checked_all(in text.as_str()) {
+        CheckedFields::Declined(_) => SourceCheck::DocCheckDeclined,
+        CheckedFields::Fields(count, fields) => if count == 0 {
+            SourceCheck::DocCheckClean
+        } else {
+            SourceCheck::DocCheckErrors(fields)
+        },
+    }
+}
+
+fn has_fn_in_range(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    range_start: u64,
+    range_end: u64
+) -> bool {
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let lowered = lower_source(in text.as_str());
+    let ast = lowered.ast;
+    let entry_sym = match ast.names.lookup_view(in entry) {
+        Option::Some(s) => s.id(),
+        Option::None => return false,
+    };
+    for i in 0..ast.items.len() {
+        let item = match ast.items.at(i) {
+            Option::Some(it) => it,
+            Option::None => continue,
+        };
+        if item.kind == ITEM_FN {
+            let f = match ast.fns.at(widen_u64(item.node)) {
+                Option::Some(fn_node) => fn_node,
+                Option::None => continue,
+            };
+            if f.name == entry_sym {
+                if widen_u64(f.start) >= range_start && widen_u64(f.end) <= range_end {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn render_doc_text(
+    in path: Slice[u8],
+    in base_diags: Slice[u8],
+    in examples: Examples
+) -> ChunkSeq[u8] {
+    let mut req: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout req, in path);
+    req.extend(in base_diags);
+    put_word(inout req, examples.messages.len());
+    let no_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..examples.messages.len() {
+        put_word(inout req, example_word(in examples, i, EX_INDEX));
+        put_word(inout req, example_word(in examples, i, EX_LINE));
+        put_word(inout req, example_word(in examples, i, EX_COLUMN));
+        put_flag(inout req, example_word(in examples, i, EX_PASSED) != 0);
+        // A match borrows each byte sequence in place; Stage 2 refuses to
+        // copy a non-copy element out of a sequence.
+        match examples.messages.try_get(i) {
+            Option::Some(m) => put_text(inout req, in m.as_slice()),
+            Option::None => put_text(inout req, in no_bytes.as_slice()),
+        }
+        let has_result = example_word(in examples, i, EX_HAS_RESULT) != 0;
+        put_flag(inout req, has_result);
+        if has_result {
+            match examples.results.try_get(i) {
+                Option::Some(r) => put_text(inout req, in r.as_slice()),
+                Option::None => put_text(inout req, in no_bytes.as_slice()),
+            }
+        }
+        match examples.diags.try_get(i) {
+            Option::Some(d) => req.extend(in d.as_slice()),
+            Option::None => {},
+        }
+    }
+    let words = doc_text(in req.as_slice());
+    let mut p: u64 = 1;
+    read_word_text(in words.as_slice(), inout p)
+}
+
+// ------------------------------------------------------------------ entry
+
+// Run `vesper test --doc <path>` on standalone file `source`.
+pub fn run_doctest_file(in path: Slice[u8], in source: Slice[u8], json: bool) -> Run {
+    if source.len() > MAX_SOURCE_BYTES {
+        return error_run(in path, in ERR_SOURCE_BYTES.as_bytes(), json);
+    }
+    let mut checked_bytes: u64 = 0;
+    let mut base_diags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match check_source(in source, inout checked_bytes) {
+        SourceCheck::DocCheckDeclined => return declined(),
+        SourceCheck::DocCheckError(msg) => return error_run(in path, in msg.as_slice(), json),
+        SourceCheck::DocCheckErrors(fields) => {
+            if json {
+                return declined();
+            }
+            let mut p: u64 = 0;
+            let count = read_u64_le(in fields.as_slice(), inout p);
+            put_word(inout base_diags, count);
+            for _ in 0..count {
+                let cl = read_u64_le(in fields.as_slice(), inout p);
+                let ca = p;
+                p = wrapping_add(p, cl);
+                let ml = read_u64_le(in fields.as_slice(), inout p);
+                let ma = p;
+                p = wrapping_add(p, ml);
+                let ds = read_u64_le(in fields.as_slice(), inout p);
+                let _de = read_u64_le(in fields.as_slice(), inout p);
+                let (ln, col) = line_col(in source, ds);
+                put_word(inout base_diags, ln);
+                put_word(inout base_diags, col);
+                put_text(inout base_diags, in fields.as_slice()[ca..wrapping_add(ca, cl)]);
+                put_text(inout base_diags, in fields.as_slice()[ma..wrapping_add(ma, ml)]);
+            }
+            let empty_ex = examples_new();
+            let stdout = render_doc_text(in path, in base_diags.as_slice(), in empty_ex);
+            return Run {
+                declined: false,
+                stdout: stdout,
+                error: str_bytes(in ERR_DOCTESTS_FAILED)
+            };
+        },
+        SourceCheck::DocCheckClean => {
+            put_word(inout base_diags, 0);
+        },
+    }
+    let mut ext_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout ext_in, in source);
+    put_word(inout ext_in, MAX_SNIPPET_BYTES);
+    put_word(inout ext_in, MAX_EXAMPLES);
+    let ext_out = doctest_extract_words(in ext_in.as_slice());
+    if u64_at(in ext_out.as_slice(), 0) != STATUS_OK {
+        let mut p: u64 = 1;
+        let msg = read_word_text(in ext_out.as_slice(), inout p);
+        return error_run(in path, in msg.as_slice(), json);
+    }
+    let example_count = u64_at(in ext_out.as_slice(), 1);
+    if example_count == 0 {
+        return error_run(in path, in ERR_NO_EXAMPLES.as_bytes(), json);
+    }
+    if json {
+        return declined();
+    }
+    let base_text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return declined(),
+    };
+    let base_ast = lower_source(in base_text.as_str()).ast;
+    let mut fn_count: u64 = 0;
+    for i in 0..base_ast.items.len() {
+        let item = match base_ast.items.at(i) {
+            Option::Some(it) => it,
+            Option::None => continue,
+        };
+        if item.kind == ITEM_FN {
+            match base_ast.fns.at(widen_u64(item.node)) {
+                Option::Some(_) => fn_count = wrapping_add(fn_count, 1),
+                Option::None => {}
+            }
+        }
+    }
+    let mut wrap_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_word(inout wrap_in, fn_count);
+    for i in 0..base_ast.items.len() {
+        let item = match base_ast.items.at(i) {
+            Option::Some(it) => it,
+            Option::None => continue,
+        };
+        if item.kind == ITEM_FN {
+            let f = match base_ast.fns.at(widen_u64(item.node)) {
+                Option::Some(fn_node) => fn_node,
+                Option::None => continue,
+            };
+            let mut name_buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let (name_start, name_end) = base_ast.names.span(symbol_from_id(f.name));
+            for j in name_start..name_end {
+                match base_ast.names.text_byte(j) {
+                    Option::Some(b) => name_buf.push(b),
+                    Option::None => {}
+                }
+            }
+            put_text(inout wrap_in, in name_buf.as_slice());
+        }
+    }
+    put_word(inout wrap_in, example_count);
+    let mut ep: u64 = 2;
+    for _ in 0..example_count {
+        ep = wrapping_add(ep, 2);
+        skip_word_text(in ext_out.as_slice(), inout ep);
+        let has_entry = u64_at(in ext_out.as_slice(), ep);
+        ep = wrapping_add(ep, 1);
+        let entry_bytes = read_word_text(in ext_out.as_slice(), inout ep);
+        let has_sim = u64_at(in ext_out.as_slice(), ep);
+        ep = wrapping_add(ep, 1);
+        if has_sim != 0 {
+            return declined();
+        }
+        ep = wrapping_add(ep, 2);
+        put_flag(inout wrap_in, has_entry != 0);
+        if has_entry != 0 {
+            put_text(inout wrap_in, in entry_bytes.as_slice());
+        }
+        let line_count = u64_at(in ext_out.as_slice(), ep);
+        ep = wrapping_add(ep, 1);
+        put_word(inout wrap_in, line_count);
+        for _ in 0..line_count {
+            let ls = u64_at(in ext_out.as_slice(), ep);
+            let le = u64_at(in ext_out.as_slice(), wrapping_add(ep, 1));
+            ep = wrapping_add(ep, 2);
+            put_text(inout wrap_in, in source[ls..le]);
+        }
+    }
+    let wrap_out = doctest_wrappers_words(in wrap_in.as_slice());
+    if u64_at(in wrap_out.as_slice(), 0) != STATUS_OK {
+        let mut p: u64 = 1;
+        let msg = read_word_text(in wrap_out.as_slice(), inout p);
+        return error_run(in path, in msg.as_slice(), json);
+    }
+    let mut examples = examples_new();
+    let mut merged: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    merged.extend(in source);
+    let mut run_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // Per runnable: (example_index, name_start, name_end, frag_start, frag_end).
+    let mut run_meta: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut run_count: u64 = 0;
+    let mut ep2: u64 = 2;
+    let mut wp: u64 = 2;
+    for ex in 0..example_count {
+        let offset = u64_at(in ext_out.as_slice(), ep2);
+        ep2 = wrapping_add(ep2, 1);
+        let has_expected = u64_at(in ext_out.as_slice(), ep2) != 0;
+        ep2 = wrapping_add(ep2, 1);
+        let expected_bytes = read_word_text(in ext_out.as_slice(), inout ep2);
+        let has_entry = u64_at(in ext_out.as_slice(), ep2) != 0;
+        ep2 = wrapping_add(ep2, 1);
+        let entry_bytes = read_word_text(in ext_out.as_slice(), inout ep2);
+        ep2 = wrapping_add(ep2, 3);
+        let line_count = u64_at(in ext_out.as_slice(), ep2);
+        ep2 = wrapping_add(ep2, 1);
+        let lines_pos = ep2;
+        ep2 = wrapping_add(ep2, wrapping_mul(line_count, 2));
+        let wrapper = read_word_text(in wrap_out.as_slice(), inout wp);
+        let mut gen_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout gen_in, in source);
+        put_word(inout gen_in, line_count);
+        for l in 0..line_count {
+            let ls = u64_at(in ext_out.as_slice(), wrapping_add(lines_pos, wrapping_mul(l, 2)));
+            let le = u64_at(
+                in ext_out.as_slice(),
+                wrapping_add(lines_pos, wrapping_add(wrapping_mul(l, 2), 1))
+            );
+            put_text(inout gen_in, in source[ls..le]);
+        }
+        put_text(inout gen_in, in wrapper.as_slice());
+        put_flag(inout gen_in, has_entry);
+        if has_entry {
+            put_text(inout gen_in, in entry_bytes.as_slice());
+        }
+        put_flag(inout gen_in, has_expected);
+        put_flag(inout gen_in, false);
+        let gen_out = doctest_generate_words(in gen_in.as_slice());
+        if u64_at(in gen_out.as_slice(), 0) != STATUS_OK {
+            let mut p: u64 = 1;
+            let msg = read_word_text(in gen_out.as_slice(), inout p);
+            return error_run(in path, in msg.as_slice(), json);
+        }
+        let mut gp: u64 = 1;
+        let gen_src = read_word_text(in gen_out.as_slice(), inout gp);
+        let snippet_start = u64_at(in gen_out.as_slice(), gp);
+        gp = wrapping_add(gp, 1);
+        let code_start = u64_at(in gen_out.as_slice(), gp);
+        gp = wrapping_add(gp, 1);
+        let seg_count = u64_at(in gen_out.as_slice(), gp);
+        gp = wrapping_add(gp, 1);
+        let segs_pos = gp;
+        gp = wrapping_add(gp, wrapping_mul(seg_count, 2));
+        let has_gen_entry = u64_at(in gen_out.as_slice(), gp) != 0;
+        gp = wrapping_add(gp, 1);
+        let gen_entry = if has_gen_entry {
+            read_word_text(in gen_out.as_slice(), inout gp)
+        } else {
+            ChunkSeq::new[u8]()
+        };
+        if gen_src.len() > MAX_COMBINED_BYTES {
+            return error_run(in path, in ERR_MERGED_BYTES.as_bytes(), json);
+        }
+        let mut err_fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut has_errors = false;
+        match check_source(in gen_src.as_slice(), inout checked_bytes) {
+            SourceCheck::DocCheckDeclined => return declined(),
+            SourceCheck::DocCheckError(msg) => return error_run(in path, in msg.as_slice(), json),
+            SourceCheck::DocCheckErrors(fields) => {
+                err_fields = fields;
+                has_errors = true;
+            },
+            SourceCheck::DocCheckClean => (),
+        }
+        let own_entry = has_gen_entry
+            && has_fn_in_range(
+                in gen_src.as_slice(),
+                in gen_entry.as_slice(),
+                snippet_start,
+                gen_src.len()
+            );
+        let mut v_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout v_in, in source);
+        put_word(inout v_in, offset);
+        put_word(inout v_in, line_count);
+        for l in 0..line_count {
+            let ls = u64_at(in ext_out.as_slice(), wrapping_add(lines_pos, wrapping_mul(l, 2)));
+            let le = u64_at(
+                in ext_out.as_slice(),
+                wrapping_add(lines_pos, wrapping_add(wrapping_mul(l, 2), 1))
+            );
+            put_word(inout v_in, ls);
+            put_word(inout v_in, wrapping_sub(le, ls));
+        }
+        put_word(inout v_in, snippet_start);
+        put_word(inout v_in, code_start);
+        put_word(inout v_in, seg_count);
+        for s in 0..seg_count {
+            let ss = u64_at(in gen_out.as_slice(), wrapping_add(segs_pos, wrapping_mul(s, 2)));
+            let se = u64_at(
+                in gen_out.as_slice(),
+                wrapping_add(segs_pos, wrapping_add(wrapping_mul(s, 2), 1))
+            );
+            put_word(inout v_in, ss);
+            put_word(inout v_in, se);
+        }
+        if has_errors {
+            let mut fp: u64 = 0;
+            let err_count = read_u64_le(in err_fields.as_slice(), inout fp);
+            put_word(inout v_in, err_count);
+            for _ in 0..err_count {
+                let cl = read_u64_le(in err_fields.as_slice(), inout fp);
+                let ca = fp;
+                fp = wrapping_add(fp, cl);
+                let ml = read_u64_le(in err_fields.as_slice(), inout fp);
+                let ma = fp;
+                fp = wrapping_add(fp, ml);
+                let ds = read_u64_le(in err_fields.as_slice(), inout fp);
+                let de = read_u64_le(in err_fields.as_slice(), inout fp);
+                put_text(inout v_in, in err_fields.as_slice()[ca..wrapping_add(ca, cl)]);
+                put_text(inout v_in, in err_fields.as_slice()[ma..wrapping_add(ma, ml)]);
+                put_word(inout v_in, ds);
+                put_word(inout v_in, de);
+            }
+        } else {
+            put_word(inout v_in, 0);
+        }
+        put_flag(inout v_in, has_expected);
+        if has_expected {
+            put_text(inout v_in, in expected_bytes.as_slice());
+        }
+        put_flag(inout v_in, own_entry);
+        let v_out = doctest_verdict_words(in v_in.as_slice());
+        let ex_line = u64_at(in v_out.as_slice(), 1);
+        let ex_col = u64_at(in v_out.as_slice(), 2);
+        let mut vp: u64 = 3;
+        let diag_count = u64_at(in v_out.as_slice(), vp);
+        vp = wrapping_add(vp, 1);
+        let mut ex_diags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_word(inout ex_diags, diag_count);
+        for _ in 0..diag_count {
+            let dc = read_word_text(in v_out.as_slice(), inout vp);
+            let dm = read_word_text(in v_out.as_slice(), inout vp);
+            let _ps = u64_at(in v_out.as_slice(), vp);
+            let _pe = u64_at(in v_out.as_slice(), wrapping_add(vp, 1));
+            let pl = u64_at(in v_out.as_slice(), wrapping_add(vp, 2));
+            let pc = u64_at(in v_out.as_slice(), wrapping_add(vp, 3));
+            vp = wrapping_add(vp, 4);
+            put_word(inout ex_diags, pl);
+            put_word(inout ex_diags, pc);
+            put_text(inout ex_diags, in dc.as_slice());
+            put_text(inout ex_diags, in dm.as_slice());
+        }
+        let has_decided = u64_at(in v_out.as_slice(), vp) != 0;
+        vp = wrapping_add(vp, 1);
+        if has_decided {
+            let ex_passed = u64_at(in v_out.as_slice(), vp) != 0;
+            vp = wrapping_add(vp, 1);
+            let ex_msg = read_word_text(in v_out.as_slice(), inout vp);
+            push_example(
+                inout examples,
+                ex,
+                ex_line,
+                ex_col,
+                ex_passed,
+                sink ex_msg,
+                sink ex_diags
+            );
+        } else {
+            let code_len = wrapping_sub(gen_src.len(), snippet_start);
+            let next_merged = wrapping_add(wrapping_add(merged.len(), code_len), 1);
+            if next_merged > MAX_COMBINED_BYTES {
+                return error_run(in path, in ERR_MERGED_BYTES.as_bytes(), json);
+            }
+            merged.push(NEWLINE);
+            let frag_start = merged.len();
+            merged.extend(in gen_src.as_slice()[snippet_start..gen_src.len()]);
+            let frag_end = merged.len();
+            let name_start = run_names.len();
+            run_names.extend(in gen_entry.as_slice());
+            let name_end = run_names.len();
+            run_meta.push(ex);
+            run_meta.push(name_start);
+            run_meta.push(name_end);
+            run_meta.push(frag_start);
+            run_meta.push(frag_end);
+            run_count = wrapping_add(run_count, 1);
+            let pending: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_example(inout examples, ex, ex_line, ex_col, false, sink pending, sink ex_diags);
+        }
+    }
+    if run_count != 0 {
+        let mut merged_codes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut merged_ok = true;
+        match check_source(in merged.as_slice(), inout checked_bytes) {
+            SourceCheck::DocCheckDeclined => return declined(),
+            SourceCheck::DocCheckError(msg) => return error_run(in path, in msg.as_slice(), json),
+            SourceCheck::DocCheckErrors(fields) => {
+                merged_ok = false;
+                let mut fp: u64 = 0;
+                let count = read_u64_le(in fields.as_slice(), inout fp);
+                for d in 0..count {
+                    let cl = read_u64_le(in fields.as_slice(), inout fp);
+                    let ca = fp;
+                    fp = wrapping_add(fp, cl);
+                    let ml = read_u64_le(in fields.as_slice(), inout fp);
+                    fp = wrapping_add(fp, ml);
+                    let _s = read_u64_le(in fields.as_slice(), inout fp);
+                    let _e = read_u64_le(in fields.as_slice(), inout fp);
+                    if d != 0 {
+                        merged_codes.extend(in ",".as_bytes());
+                    }
+                    merged_codes.extend(in fields.as_slice()[ca..wrapping_add(ca, cl)]);
+                }
+            },
+            SourceCheck::DocCheckClean => (),
+        }
+        if merged_ok {
+            for r in 0..run_count {
+                let base = wrapping_mul(r, 5);
+                let ns = u64_at(in run_meta.as_slice(), wrapping_add(base, 1));
+                let ne = u64_at(in run_meta.as_slice(), wrapping_add(base, 2));
+                let fs = u64_at(in run_meta.as_slice(), wrapping_add(base, 3));
+                let fe = u64_at(in run_meta.as_slice(), wrapping_add(base, 4));
+                if !has_fn_in_range(in merged.as_slice(), in run_names.as_slice()[ns..ne], fs, fe) {
+                    merged_ok = false;
+                }
+            }
+        }
+        if !merged_ok {
+            let mut msg = str_bytes(in ERR_MERGED_CHECK_PREFIX);
+            msg.extend(in merged_codes.as_slice());
+            for r in 0..run_count {
+                let base = wrapping_mul(r, 5);
+                let ex_idx = u64_at(in run_meta.as_slice(), base);
+                let copy = bytes_of(in msg.as_slice());
+                let _ = examples.messages.try_set(ex_idx, sink copy);
+            }
+        } else {
+            let mtext = match String::from_utf8(in merged.as_slice()) {
+                Option::Some(t) => t,
+                Option::None => return declined(),
+            };
+            let no_drop: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut l = match lowered_program(in mtext.as_str(), in no_drop.as_slice()) {
+                Option::Some(lowered) => lowered,
+                Option::None => return declined(),
+            };
+            for r in 0..run_count {
+                let base = wrapping_mul(r, 5);
+                let ex_idx = u64_at(in run_meta.as_slice(), base);
+                let ns = u64_at(in run_meta.as_slice(), wrapping_add(base, 1));
+                let ne = u64_at(in run_meta.as_slice(), wrapping_add(base, 2));
+                let entry = run_names.as_slice()[ns..ne];
+                let mut first: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let mut has_first = false;
+                let mut failed_msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                let mut failed = false;
+                for _ in 0..RUNS_PER_EXAMPLE {
+                    let answer = run_checked(in mtext.as_str(), inout l, in entry, EVAL_FUEL);
+                    if answer.status == RUN_DECLINED {
+                        return declined();
+                    }
+                    if answer.status != RUN_OK {
+                        failed = true;
+                        failed_msg = str_bytes(in ERR_EVAL_PREFIX);
+                        failed_msg.extend(in answer.message.as_slice());
+                        break;
+                    }
+                    if has_first {
+                        if !bytes_eq(in first.as_slice(), in answer.message.as_slice()) {
+                            failed = true;
+                            failed_msg = str_bytes(in ERR_EVAL_PREFIX);
+                            failed_msg.extend(in ERR_REPEATED_DIFFER.as_bytes());
+                            break;
+                        }
+                    } else {
+                        first = answer.message;
+                        has_first = true;
+                    }
+                }
+                if failed {
+                    set_example_word(inout examples, ex_idx, EX_PASSED, 0);
+                    let _ = examples.messages.try_set(ex_idx, sink failed_msg);
+                } else {
+                    set_example_word(inout examples, ex_idx, EX_PASSED, 1);
+                    let passed_msg = str_bytes(in MSG_EVAL_PASSED);
+                    let _ = examples.messages.try_set(ex_idx, sink passed_msg);
+                    set_example_word(
+                        inout examples,
+                        ex_idx,
+                        EX_HAS_RESULT,
+                        if has_first { 1 } else { 0 }
+                    );
+                    let _ = examples.results.try_set(ex_idx, sink first);
+                }
+            }
+        }
+    }
+    let mut all_passed = true;
+    for i in 0..examples.messages.len() {
+        if example_word(in examples, i, EX_PASSED) == 0 {
+            all_passed = false;
+        }
+    }
+    let stdout = render_doc_text(in path, in base_diags.as_slice(), in examples);
+    let err = if all_passed {
+        ChunkSeq::new[u8]()
+    } else {
+        str_bytes(in ERR_DOCTESTS_FAILED)
+    };
+    Run { declined: false, stdout: stdout, error: err }
+}
