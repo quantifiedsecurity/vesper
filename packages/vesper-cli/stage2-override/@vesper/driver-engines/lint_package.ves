@@ -29,14 +29,51 @@ use @vesper/lint-engine::{
     PolicyOrigin, exceeds_projection_limit, lint_structure_ok, OperatorIndex, operator_index,
     operator_storage, retain_operators, lint_compiler_plan_with_origin, LintRun, lint_report_limit,
     MAX_SOURCE_BYTES, PackageLintModule, SOURCE_LIMIT, collect_authority,
-    lint_prepare_checked_graph_with_origin, lint_prepare_package_policy, lint_prepare_mapped_policy,
-    lint_prepare_package_report_with_origin, lint_prepare_package_body_with_origin,
-    lint_source_limit_run, lint_sugar_world, checked_sugar_equivalent, lens_candidate,
-    package_sugar_choices, read_generated_ranges, changed_test_items, ReportLayout, empty_layout,
-    replay_report, MAX_CALL_DEPTH
+    lint_prepare_checked_graph_with_origin, lint_prepare_package_policy,
+    lint_prepare_package_policy_with_decline, lint_prepare_mapped_policy,
+    lint_prepare_package_report_with_origin, lint_prepare_package_report_with_decline,
+    lint_prepare_package_body_with_origin, lint_source_limit_run, lint_sugar_world,
+    checked_sugar_equivalent, lens_candidate, package_sugar_choices, read_generated_ranges,
+    changed_test_items, ReportLayout, empty_layout, replay_report, MAX_CALL_DEPTH
 };
 use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path, is_file_path};
 use self::lint_transaction::{PackageEdit};
+
+const DECLINE_ASSEMBLED: Str = "graph check failed: dh_assembled";
+const DECLINE_PREPARE_LINT_GRAPH: Str = "graph check failed: dh_prepare_lint_graph";
+const DECLINE_GRAPH_SESSION_AST: Str = "graph check failed: dh_session_ast";
+const DECLINE_LINT_MODULE_BASE: Str = "checked module unavailable: dh_lint_module_base";
+const DECLINE_SESSION_TEXT: Str = "checked module unavailable: dh_session_text";
+const DECLINE_SESSION_AST: Str = "checked module unavailable: dh_session_ast";
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_MINUS: u8 = 45;
+const ASCII_CLOSE_PAREN: u8 = 41;
+
+fn append_decline_code(inout buf: ChunkSeq[u8], in stage: Str, code: i64) {
+    buf.extend(in stage.as_bytes());
+    if code != 0 {
+        buf.extend(in " (code ".as_bytes());
+        let mut n = if code < 0 {
+            buf.push(ASCII_MINUS);
+            wrapping_sub(0u64, wrapping_u64(code))
+        } else {
+            wrapping_u64(code)
+        };
+        let mut digits = ChunkSeq::new[u8]();
+        while n > 0 {
+            let d = n % DECIMAL_BASE;
+            digits.push(wrapping_add(ASCII_ZERO, wrapping_u8(d)));
+            n = n / DECIMAL_BASE;
+        }
+        let mut i = digits.len();
+        while i > 0 {
+            i = wrapping_sub(i, 1);
+            buf.push(digits.try_get(i).unwrap_or(ASCII_ZERO));
+        }
+        buf.push(ASCII_CLOSE_PAREN);
+    }
+}
 
 pub fn native_regions_for_target(in target: Slice[u8]) -> bool {
     arch() == arch_x86_64()
@@ -155,12 +192,14 @@ pub fn lint_checked_report(
             if !fix {
                 if let Option::Some(prior) = checked_sessions.try_get(0) {
                     if dh_same_lint_graph(in prior, in bytes.as_slice()) {
+                        let mut module_decline = ChunkSeq::new[u8]();
                         let checked_module = lint_checked_module(
                             in prior,
                             in file.as_slice(),
                             in source,
                             in info,
-                            native_regions_for_target(in target)
+                            native_regions_for_target(in target),
+                            inout module_decline
                         );
                         if info.include_sites.len() != 0 && !checked_module.is_some() {
                             stage2_heap_reset(scratch);
@@ -179,7 +218,7 @@ pub fn lint_checked_report(
                             unused.clear();
                         }
                         let module = retry_module(in retry, ordinal, in path, in source);
-                        return Option::Some(lint_prepare_package_report_with_origin(
+                        return Option::Some(lint_prepare_package_report_with_decline(
                             in source,
                             json,
                             in config,
@@ -192,6 +231,7 @@ pub fn lint_checked_report(
                             false,
                             false,
                             in checked_module,
+                            in module_decline.as_slice(),
                             inout expected_expansion,
                             retry.probe,
                             in retry.operators.as_slice(),
@@ -206,6 +246,7 @@ pub fn lint_checked_report(
             // temporary arena. Keep only the validated catalog and authority
             // evidence across this boundary.
             let check_scratch = stage2_heap_mark();
+            let mut graph_decline = ChunkSeq::new[u8]();
             let checked = {
                 let words = assembled_words_from(
                     sink assembly,
@@ -214,32 +255,62 @@ pub fn lint_checked_report(
                     true
                 );
                 dh_set_quiet(inout session);
-                if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
-                    && dh_prepare_lint_graph(
-                        inout session,
-                        if fix {
-                            MAX_SOURCE_BYTES
-                        } else {
-                            lint_report_limit()
-                        },
-                        !fix
-                    )
-                {
+                let assembled_code = dh_assembled(
+                    inout session,
+                    in words.as_slice(),
+                    in bytes.as_slice()
+                );
+                if assembled_code != 0 {
+                    append_decline_code(inout graph_decline, in DECLINE_ASSEMBLED, assembled_code);
+                    Option::None
+                } else if !dh_prepare_lint_graph(
+                    inout session,
+                    if fix {
+                        MAX_SOURCE_BYTES
+                    } else {
+                        lint_report_limit()
+                    },
+                    !fix
+                ) {
+                    graph_decline.extend(in DECLINE_PREPARE_LINT_GRAPH.as_bytes());
+                    Option::None
+                } else {
                     match dh_session_ast(in session, in "") {
                         Option::Some(ast) => Option::Some(collect_authority(
                             in info.manifest.as_slice(),
                             in ast,
                             inout unused
                         )),
-                        Option::None => Option::None,
+                        Option::None => {
+                            graph_decline.extend(in DECLINE_GRAPH_SESSION_AST.as_bytes());
+                            Option::None
+                        },
                     }
-                } else {
-                    Option::None
                 }
             };
             let authority_complete = match checked {
                 Option::Some(complete) => complete,
                 Option::None => {
+                    if !fix && !replay_buffers.is_some() {
+                        let empty_checked: Option[PackageLintModule] = Option::None;
+                        let report = lint_prepare_package_policy_with_decline(
+                            in source,
+                            json,
+                            in config,
+                            in origin,
+                            in info.imports,
+                            in info.candidates,
+                            false,
+                            in unused.as_slice(),
+                            in generated.as_slice(),
+                            false,
+                            false,
+                            in empty_checked,
+                            in graph_decline.as_slice(),
+                            inout expected_expansion
+                        );
+                        return Option::Some(report);
+                    }
                     stage2_heap_reset(scratch);
                     return Option::None;
                 },
@@ -304,18 +375,20 @@ pub fn lint_checked_report(
                     error: String::new()
                 });
             }
+            let mut module_decline = ChunkSeq::new[u8]();
             let checked_module = lint_checked_module(
                 in session,
                 in file.as_slice(),
                 in source,
                 in info,
-                native_regions_for_target(in target)
+                native_regions_for_target(in target),
+                inout module_decline
             );
             if info.include_sites.len() != 0 && !checked_module.is_some() {
                 stage2_heap_reset(scratch);
                 return Option::None;
             }
-            let report = lint_prepare_package_policy(
+            let report = lint_prepare_package_policy_with_decline(
                 in source,
                 json,
                 in config,
@@ -328,6 +401,7 @@ pub fn lint_checked_report(
                 false,
                 false,
                 in checked_module,
+                in module_decline.as_slice(),
                 inout expected_expansion
             );
             Option::Some(report)
@@ -518,15 +592,36 @@ fn lint_checked_module(
     in file: Slice[u8],
     in source: Slice[u8],
     in info: LintSugarGraph,
-    native_regions: bool
+    native_regions: bool,
+    inout decline_reason: ChunkSeq[u8]
 ) -> Option[PackageLintModule] eff [Ffi[StdFs]] {
-    let base = if info.include_sites.len() == 0 {
-        dh_lint_module_base(in session, in file, in source)?
-    } else {
-        dh_lint_module_base(in session, in file, in info.included_text.as_slice())?
+    let base = match (
+        if info.include_sites.len() == 0 {
+            dh_lint_module_base(in session, in file, in source)
+        } else {
+            dh_lint_module_base(in session, in file, in info.included_text.as_slice())
+        }
+    ) {
+        Option::Some(b) => b,
+        Option::None => {
+            decline_reason.extend(in DECLINE_LINT_MODULE_BASE.as_bytes());
+            return Option::None;
+        },
     };
-    let text = dh_session_text(in session)?;
-    let ast = dh_session_ast(in session, in text.as_str())?;
+    let text = match dh_session_text(in session) {
+        Option::Some(t) => t,
+        Option::None => {
+            decline_reason.extend(in DECLINE_SESSION_TEXT.as_bytes());
+            return Option::None;
+        },
+    };
+    let ast = match dh_session_ast(in session, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => {
+            decline_reason.extend(in DECLINE_SESSION_AST.as_bytes());
+            return Option::None;
+        },
+    };
     let mut include_sites = ChunkSeq::new[u64]();
     include_sites.extend(in info.include_sites.as_slice());
     Option::Some(PackageLintModule { text, ast, base, native_regions, include_sites })

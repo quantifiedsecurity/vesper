@@ -4145,6 +4145,81 @@ edition = "2026"
         .unwrap();
         let backend = lint(&dir, "src/enc.ves");
         assert!(backend.contains("typed package catalog only"), "{backend}");
+        assert!(backend.contains("\"detail\":"), "{backend}");
+    });
+}
+
+/// Verify that `vesper lint --json` exposes individual graph-check and
+/// lowering decline reasons in `skipped` and `policy.unavailable[*].detail`
+/// instead of collapsing sub-phase failures into a generic message.
+#[test]
+#[ignore = "focused Stage 2 package lint run"]
+fn typed_package_lint_exposes_decline_reasons() {
+    with_large_stack(|| {
+        let dir = fresh("typed-package-decline");
+        let bytes = match std::env::var_os("VESPER_STAGE2_LINT_CLI") {
+            Some(path) => std::fs::read(path).unwrap(),
+            None => {
+                let stage = stage_a(&dir);
+                stage
+                    .build_wide(
+                        &dir,
+                        &[CLI_PACKAGE, "/out/vesper-cli.wasm"],
+                        &dir.join("vesper-cli.wasm"),
+                    )
+                    .unwrap()
+            }
+        };
+        let cli = Compiler::new("vesper-cli", bytes, None);
+        const PACKAGE_LINT_FUEL: u64 = 400_000_000_000;
+        let lint = |cwd: &Path, file: &str| {
+            let args = ["vesper", "lint", file, "--json"].map(str::to_owned);
+            let answer = cli
+                .prepared
+                .answer_with_budget(&args, cwd, &[], PACKAGE_LINT_FUEL)
+                .unwrap();
+            String::from_utf8(answer.stdout).unwrap()
+        };
+
+        // 1. A package with a graph-check failure must expose the specific
+        //    sub-phase decline reason in both `skipped` and `policy.unavailable[*].detail`.
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Loom.toml"),
+            r#"[package]
+name = "@test/decline-lint"
+version = "0.1.0"
+edition = "2026"
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/bad.ves"), "pub fn broken() -> i64 { true }\n").unwrap();
+        std::fs::write(
+            dir.join("src/lib.ves"),
+            "use self::bad::{broken};\npub fn main() -> i64 { broken() }\n",
+        )
+        .unwrap();
+        let broken_report = lint(&dir, "src/lib.ves");
+        assert!(
+            broken_report.contains("\"detail\":"),
+            "expected policy.unavailable detail in JSON: {broken_report}"
+        );
+        assert!(
+            broken_report.contains("graph check failed: dh_"),
+            "expected specific graph-check sub-phase decline reason: {broken_report}"
+        );
+
+        // 2. Full-package Wasm backend graph probe: `cfg.ves` must expose
+        //    concrete decline detail when falling back to partial/syntax-only analysis.
+        let wasm_report = lint(&repo(), "packages/vesper-wasm-backend/src/cfg.ves");
+        assert!(
+            wasm_report.contains("\"detail\":"),
+            "expected decline detail on wasm-backend cfg.ves: {wasm_report}"
+        );
+        assert!(
+            !wasm_report.contains("checked module source map unavailable"),
+            "generic source map decline should be replaced by specific sub-phase reason: {wasm_report}"
+        );
     });
 }
 

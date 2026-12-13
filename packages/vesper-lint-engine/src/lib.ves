@@ -773,6 +773,19 @@ fn put_policy(
                 "incomplete rule coverage"
             };
             put_json_string(inout o, in reason.as_bytes());
+            if pass.partial {
+                if let Option::Some(sk) = pass.skips.try_get(0) {
+                    if sk.function_len == 0 && sk.reason_len != 0 {
+                        put(inout o, in ", \"detail\": ");
+                        put_json_range(
+                            inout o,
+                            in pass.skip_strings.as_slice(),
+                            sk.reason_at,
+                            wrapping_add(sk.reason_at, sk.reason_len)
+                        );
+                    }
+                }
+            }
             put(inout o, in "}");
         }
     }
@@ -2169,6 +2182,25 @@ fn partial_report(
     pass
 }
 
+const PACKAGE_CATALOG_TEXT_MISMATCH: Str = "package_catalog: source text mismatch";
+const PACKAGE_CATALOG_EMPTY_INDEX: Str = "package_catalog: empty file index";
+const PACKAGE_CATALOG_WORLD_FAILED: Str = "package_catalog: lint_world_of failed";
+const PACKAGE_CATALOG_LEX_FAILED: Str = "package_catalog: lex failed";
+const PACKAGE_CATALOG_TOKEN_OUT_OF_RANGE: Str = "package_catalog: token offset out of range";
+const PACKAGE_CATALOG_FUNCTION_OUT_OF_RANGE: Str = "package_catalog: function index out of range";
+const DECLINE_REASON_SEPARATOR: Str = "; ";
+const CHECKED_MODULE_UNAVAILABLE_DEFAULT: Str = "checked module source map unavailable";
+const ASCII_CLOSE_PAREN: u8 = 41;
+
+fn append_decline_detail(inout buf: ChunkSeq[u8], in stage: Str, code: u64) {
+    put(inout buf, in stage);
+    if code != 0 {
+        put(inout buf, in " (code ");
+        put_number(inout buf, code);
+        buf.push(ASCII_CLOSE_PAREN);
+    }
+}
+
 // Keep checker and IR spans in the merged coordinate system. Lex only the
 // requested file and relocate its token starts. Policy and report offsets
 // return to the authored file after the typed rules have finished.
@@ -2177,29 +2209,49 @@ fn package_catalog(
     in levels: Slice[u64],
     in ast: Ast,
     in joined: Str,
-    base: u64
+    base: u64,
+    inout decline_reason: ChunkSeq[u8]
 ) -> Option[PassResult] {
     let end = wrapping_add(base, bytes.len());
     if end < base
         || end > joined.as_bytes().len()
         || !same_text(in joined.as_bytes(), base, end, in bytes)
     {
+        append_decline_detail(inout decline_reason, in PACKAGE_CATALOG_TEXT_MISMATCH, 0);
         return Option::None;
     }
     let mut sorted = ChunkSeq::new[u32]();
     let index = lint_file_index(in ast, base, end, inout sorted);
     if sorted.len() == 0 {
+        append_decline_detail(inout decline_reason, in PACKAGE_CATALOG_EMPTY_INDEX, 0);
         return Option::None;
     }
     let mut code: u64 = 1;
-    let world = lint_world_of(in joined, in ast, inout code)?;
+    let world = match lint_world_of(in joined, in ast, inout code) {
+        Option::Some(w) => w,
+        Option::None => {
+            append_decline_detail(inout decline_reason, in PACKAGE_CATALOG_WORLD_FAILED, code);
+            return Option::None;
+        },
+    };
     let mut diags = diags_new();
     let mut tokens = lex_raw(in bytes, inout diags);
     if tokens.limited || tokens.rejected || diags.code.len() != 0 {
+        append_decline_detail(inout decline_reason, in PACKAGE_CATALOG_LEX_FAILED, 0);
         return Option::None;
     }
     for i in 0..tokens.start.len() {
-        let offset = tokens.start.try_get(i)?;
+        let offset = match tokens.start.try_get(i) {
+            Option::Some(off) => off,
+            Option::None => {
+                append_decline_detail(
+                    inout decline_reason,
+                    in PACKAGE_CATALOG_TOKEN_OUT_OF_RANGE,
+                    0
+                );
+                return Option::None;
+            },
+        };
         let _ = tokens.start.try_set(i, wrapping_add(offset, wrapping_u32(base)));
     }
     let items = catalog_findings(
@@ -2216,7 +2268,18 @@ fn package_catalog(
             continue;
         }
         let mut finding = item;
-        finding.function_index = widen_u64(sorted.try_get(item.function_index)?);
+        let func_idx = match sorted.try_get(item.function_index) {
+            Option::Some(idx) => idx,
+            Option::None => {
+                append_decline_detail(
+                    inout decline_reason,
+                    in PACKAGE_CATALOG_FUNCTION_OUT_OF_RANGE,
+                    0
+                );
+                return Option::None;
+            },
+        };
+        finding.function_index = widen_u64(func_idx);
         finding.start = wrapping_sub(item.start, base);
         finding.end = wrapping_sub(item.end, base);
         local.push(finding);
@@ -2485,9 +2548,7 @@ pub fn lint_prepare_package_policy(
     in checked: Option[PackageLintModule],
     inout expected_expansion: ChunkSeq[u8]
 ) -> LintRun {
-    let empty = ChunkSeq::new[OperatorIndex]();
-    let mut requested = false;
-    lint_prepare_package_report_with_origin(
+    lint_prepare_package_policy_with_decline(
         in bytes,
         json,
         in config,
@@ -2500,6 +2561,43 @@ pub fn lint_prepare_package_policy(
         fix,
         semver_safe,
         in checked,
+        in "".as_bytes(),
+        inout expected_expansion
+    )
+}
+
+pub fn lint_prepare_package_policy_with_decline(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
+    in generated: Slice[GeneratedRange],
+    fix: bool,
+    semver_safe: bool,
+    in checked: Option[PackageLintModule],
+    in decline_reason: Slice[u8],
+    inout expected_expansion: ChunkSeq[u8]
+) -> LintRun {
+    let empty = ChunkSeq::new[OperatorIndex]();
+    let mut requested = false;
+    lint_prepare_package_report_with_decline(
+        in bytes,
+        json,
+        in config,
+        in origin,
+        in imports,
+        in candidates,
+        authority_complete,
+        in unused_authority,
+        in generated,
+        fix,
+        semver_safe,
+        in checked,
+        in decline_reason,
         inout expected_expansion,
         false,
         in empty.as_slice(),
@@ -2569,6 +2667,48 @@ pub fn lint_prepare_package_report_with_origin(
     module_id: Option[u64],
     inout requested: bool
 ) -> LintRun {
+    lint_prepare_package_report_with_decline(
+        in bytes,
+        json,
+        in config,
+        in origin,
+        in imports,
+        in candidates,
+        authority_complete,
+        in unused_authority,
+        in generated,
+        fix,
+        semver_safe,
+        in checked,
+        in "".as_bytes(),
+        inout expected_expansion,
+        allow_retry,
+        in operators,
+        module_id,
+        inout requested
+    )
+}
+
+pub fn lint_prepare_package_report_with_decline(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
+    in generated: Slice[GeneratedRange],
+    fix: bool,
+    semver_safe: bool,
+    in checked: Option[PackageLintModule],
+    in decline_reason: Slice[u8],
+    inout expected_expansion: ChunkSeq[u8],
+    allow_retry: bool,
+    in operators: Slice[OperatorIndex],
+    module_id: Option[u64],
+    inout requested: bool
+) -> LintRun {
     requested = false;
     let ok: u64 = 0;
     let (levels, error) = handle Fail[LintFail] in {
@@ -2606,7 +2746,15 @@ pub fn lint_prepare_package_report_with_origin(
                 module.native_regions,
                 in module.include_sites.as_slice()
             ),
-        Option::None => declined_stage(in "checked module source map unavailable", 0),
+        Option::None => {
+            if decline_reason.len() != 0 {
+                let mut declined = empty_pass(true, String::new());
+                declined.skip_strings.extend(in decline_reason);
+                declined
+            } else {
+                declined_stage(in CHECKED_MODULE_UNAVAILABLE_DEFAULT, 0)
+            }
+        },
     };
     if !included && !fix && allow_retry && operators.len() == 0 && pass.typed_lowering_declined {
         requested = true;
@@ -2616,15 +2764,24 @@ pub fn lint_prepare_package_report_with_origin(
     // analysis declines.
     if pass.declined {
         if let Option::Some(module) = checked {
+            let mut catalog_decline = ChunkSeq::new[u8]();
             match package_catalog(
                 in bytes,
                 in levels.as_slice(),
                 in module.ast,
                 in module.text.as_str(),
-                module.base
+                module.base,
+                inout catalog_decline
             ) {
                 Option::Some(typed) => pass = typed,
-                Option::None => {},
+                Option::None => {
+                    if catalog_decline.len() != 0 {
+                        if pass.skip_strings.len() != 0 {
+                            put(inout pass.skip_strings, in DECLINE_REASON_SEPARATOR);
+                        }
+                        pass.skip_strings.extend(in catalog_decline.as_slice());
+                    }
+                },
             }
         }
     }
