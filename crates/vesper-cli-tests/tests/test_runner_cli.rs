@@ -8,6 +8,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// The engine every unit test reports: the Rust-free `vesper test` always
+/// runs them on the evaluator (the retired Rust CLI chose a JIT for scalar
+/// tests).
+const EVALUATOR: &str = "evaluator";
+
 struct Temp(PathBuf);
 impl Temp {
     fn new(files: &[(&str, &str)]) -> Self {
@@ -113,11 +118,11 @@ fn unit_tests_discover_bool_unit_and_at_test_markers_across_jit_and_evaluator() 
     assert_eq!(report["failed"], 0);
     let tests = report["files"][0]["tests"].as_array().unwrap();
     assert_eq!(tests[0]["name"], "test_clamp_scalar_jit");
-    assert_eq!(tests[0]["engine"], "jit");
+    assert_eq!(tests[0]["engine"], EVALUATOR);
     assert_eq!(tests[1]["name"], "test_limit_bounds");
-    assert_eq!(tests[1]["engine"], "jit");
+    assert_eq!(tests[1]["engine"], EVALUATOR);
     assert_eq!(tests[2]["name"], "regression_outcome_ok");
-    assert_eq!(tests[2]["engine"], "evaluator");
+    assert_eq!(tests[2]["engine"], EVALUATOR);
     assert_eq!(tests[3]["name"], "test_unit_pass");
 
     // Plain text output.
@@ -384,8 +389,8 @@ test {
         let cases = report["files"][0]["tests"].as_array().unwrap();
         assert_eq!(cases[0]["name"], "test_host_count::present");
         assert_eq!(cases[1]["name"], "test_host_count::absent");
-        assert_eq!(cases[0]["engine"], "evaluator");
-        assert_eq!(cases[1]["engine"], "evaluator");
+        assert_eq!(cases[0]["engine"], EVALUATOR);
+        assert_eq!(cases[1]["engine"], EVALUATOR);
         assert_eq!(cases[2]["engine"], "checker");
     }
 
@@ -704,8 +709,6 @@ fn test_only_positive() -> bool {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn parameterized_cases_report_separate_outcomes_and_can_be_filtered() {
     let source = r#"
 fn __vesper_test_case_0(a: i64, b: i64) -> i64 {
@@ -730,7 +733,7 @@ fn ordinary() -> bool { true }
     assert_eq!(report["failed"], 1);
     let cases = report["files"][0]["tests"].as_array().unwrap();
     assert_eq!(cases[0]["name"], "compare::negative");
-    assert_eq!(cases[0]["engine"], "jit");
+    assert_eq!(cases[0]["engine"], EVALUATOR);
     assert_eq!(cases[0]["passed"], true);
     assert_eq!(cases[1]["name"], "compare::nested");
     assert_eq!(cases[1]["passed"], true);
@@ -749,8 +752,6 @@ fn ordinary() -> bool { true }
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn invalid_parameterized_rows_report_the_case_location() {
     for (rows, expected) in [
         (

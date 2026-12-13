@@ -30,7 +30,7 @@ use @vesper/driver-front::front::{
 };
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/forge-engine::policy::{checked_regions};
-use @vesper/test-runner::source::{Expanded, expand_cases, discover_input};
+use @vesper/test-runner::source::{Expanded, case_row_at, expand_cases, discover_input};
 use @vesper/test-runner::util::{location, push_decimal};
 use self::evaluate::{
     ITEM_NONE, Negative, Outcome, Verdict, check_module, lowered_pass_two, lowered_program,
@@ -69,6 +69,8 @@ pub struct Run {
 }
 
 const DOT_BYTE: u8 = 46;
+const COLON: u8 = 58;
+const COLON_SPACE: Str = ": ";
 const SEMANTIC: Str = "semantic";
 const SYNTAX: Str = "syntax";
 const FIRST_DIAGNOSTIC_OFFSET: u64 = 8;
@@ -203,6 +205,38 @@ fn first_error(in stage: Str, count: u64, in fields: ChunkSeq[u8]) -> ChunkSeq[u
     )
 }
 
+// The span start of the first diagnostic of the `fields`.
+fn first_start(in fields: Slice[u8]) -> u64 {
+    let code_len = fields.try_read_u64_le(FIRST_DIAGNOSTIC_OFFSET).unwrap_or(0);
+    let code_end = wrapping_add(wrapping_add(FIRST_DIAGNOSTIC_OFFSET, WORD_BYTES), code_len);
+    let message_len = fields.try_read_u64_le(code_end).unwrap_or(0);
+    let message_end = wrapping_add(wrapping_add(code_end, WORD_BYTES), message_len);
+    fields.try_read_u64_le(message_end).unwrap_or(0)
+}
+
+// The "LINE:COLUMN: NAME: " prefix of the case wrapper of the expanded text
+// that holds the byte `at` (`test_diagnostic` names the case a diagnostic
+// belongs to). Empty when `at` lies in no wrapper.
+fn case_prefix(
+    in original: Slice[u8],
+    in map: ChunkSeq[u64],
+    in rows: Slice[u64],
+    in names: Slice[u8],
+    at: u64
+) -> ChunkSeq[u8] {
+    let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if let Option::Some((name_start, name_end, span_start)) = case_row_at(in rows, at) {
+        let (line, column) = case_location(in original, in map, span_start);
+        push_decimal(inout prefix, line);
+        prefix.push(COLON);
+        push_decimal(inout prefix, column);
+        prefix.extend(in COLON_SPACE.as_bytes());
+        prefix.extend(in names[name_start..name_end]);
+        prefix.extend(in COLON_SPACE.as_bytes());
+    }
+    prefix
+}
+
 // The checks of the module `ast` of `text` without its `expect_error`
 // functions (`drop` lists their items).
 fn world_verdict(in text: Str, in ast: Ast, in drop: Slice[u64]) -> Verdict {
@@ -298,6 +332,11 @@ fn file_step(
         if let Option::Some(_) = macro_start(in original, true) {
             return FileStep::StepDeclined;
         }
+        // A package's sugar imports are not applied to its files yet: their
+        // sugar forms are not syntax errors.
+        if packaged {
+            return FileStep::StepDeclined;
+        }
         let mut copy = ChunkSeq::new[u8]();
         copy.extend(in original);
         let expanded = expand_words(in copy, in imports_none(), true);
@@ -364,6 +403,23 @@ fn file_step(
     } else {
         cases_text.as_str()
     };
+    if case_rows.len() != 0 {
+        // A case's arguments that do not parse fail the file, named by case.
+        let parsed = parse_for(in text, true);
+        let syntax = diagnostic_count(in parsed);
+        if syntax != 0 {
+            let fields = syntax_fields(in parsed);
+            let mut shown = case_prefix(
+                in original,
+                in map,
+                in case_rows.as_slice(),
+                in case_names.as_slice(),
+                first_start(in fields.as_slice())
+            );
+            shown.extend(in first_error(in SYNTAX, syntax, in fields).as_slice());
+            return FileStep::StepReported(file_error(in display, sink shown), 0);
+        }
+    }
     let ast = if case_rows.len() == 0 {
         initial
     } else {
@@ -459,12 +515,22 @@ fn file_step(
         // functions must check clean.
         match world_verdict(in text, in ast, in negatives.as_slice()) {
             Verdict::VerdictClean => {},
-            Verdict::VerdictDiagnosed(count, code, message) => {
-                let shown = diagnostic_text(
-                    count,
-                    in SEMANTIC,
-                    in code.as_slice(),
-                    in message.as_slice()
+            Verdict::VerdictDiagnosed(count, code, message, start) => {
+                let mut shown = case_prefix(
+                    in original,
+                    in map,
+                    in case_rows.as_slice(),
+                    in case_names.as_slice(),
+                    start
+                );
+                shown.extend(
+                    in diagnostic_text(
+                        count,
+                        in SEMANTIC,
+                        in code.as_slice(),
+                        in message.as_slice()
+                    )
+                        .as_slice()
                 );
                 return FileStep::StepReported(file_error(in display, sink shown), total);
             },
