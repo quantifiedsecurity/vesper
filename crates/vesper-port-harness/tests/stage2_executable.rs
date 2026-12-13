@@ -2160,9 +2160,10 @@ fn rust_free_run_matches_reference() {
 
 /// `main`s whose shape only `build` checks (no arguments, an integer or Unit
 /// result): `emit --emit object|clif` compiles them all (#6666).
-const EMIT_MAINS: [(&str, &str); 3] = [
+const EMIT_MAINS: [(&str, &str); 4] = [
     ("float", "fn main() -> f64 { 7.5 % 2.0 }\n"),
     ("argument", "fn main(x: i64) -> i64 { x }\n"),
+    ("tuple", "fn main() -> (i64, i64) { (1, 2) }\n"),
     (INTEGER_MAIN, "fn main() -> i64 { 3 }\n"),
 ];
 const EMIT_OBJECT: &str = "object";
