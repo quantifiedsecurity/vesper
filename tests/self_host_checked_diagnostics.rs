@@ -10071,4 +10071,17 @@ fn droppable_handle_abort_matches_rust() {
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(got, Err(CERTIFIED.into()), "{clean}");
     }
+    // Moved into an affine closure before the checkpoint -> clean in Rust,
+    // declined (not a spurious E0402) in Stage 2.
+    let closure_clean = format!(
+        "{prelude}
+         fn ok(sink p: Probe) -> u64 eff [Fail[Bad]] {{
+             let f = || close_probe(sink p);
+             let m = f();
+             wrapping_add(risky(4), m)
+         }}"
+    );
+    let (diags, got) = check_drop(&closure_clean);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert!(got.is_err(), "{got:?}");
 }
