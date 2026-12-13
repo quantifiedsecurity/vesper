@@ -572,7 +572,7 @@ pub fn library_inline_apply_words(
     // leaves room for the encoding a compaction and the answer take, at
     // first guessed from the first read, then measured.
     let mut reserve = wrapping_mul(input.len(), ENCODE_RESERVE_FACTOR);
-    let mut limit = apply_limit(base, reserve);
+    let mut limit = inline_limit(base, reserve);
     loop {
         if at.state != ApplyState::Running {
             break;
@@ -601,7 +601,7 @@ pub fn library_inline_apply_words(
         tables = kt;
         at = ka;
         reserve = wrapping_add(encoding, encoding / RESERVE_SLACK_SHARE);
-        limit = apply_limit(base, reserve);
+        limit = inline_limit(base, reserve);
     }
     if at.state == ApplyState::Mismatch {
         return (Status::InlineMismatch, ChunkSeq::new[u64]());
@@ -692,13 +692,16 @@ fn keep_fits(base: u64, read_bytes: u64) -> bool {
     wrapping_add(read_bytes, read_bytes / READ_SLACK_SHARE) < wrapping_sub(top, base)
 }
 
-// `keep_applied` for the state alone.
+// Keep the encoded state below the reader's scratch space. A compiler-sized
+// program is counted before its exact read. The temporary tables of that
+// first pass can grow past the high copy even when the final tables fit.
 fn keep_state(in c: Ctx, in p: Program, in calls: Calls, base: u64) -> (Ctx, Program, Calls, u64) {
     let top = stage2_heap_mark();
-    let kept = calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p));
+    let bytes = calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p));
     let encoding = wrapping_sub(stage2_heap_mark(), top);
-    // The read back writes only below `top`, where the copy starts.
-    stage2_heap_reset(base);
+    // If the encoding outgrew the old state, keep_stage leaves the cursor
+    // above the original bytes. Neither read can overwrite its own input.
+    let (kept, _moved) = keep_stage(sink bytes, base, top, top, true, true);
     let mut r = Reader { pos: 0 };
     let kc = read_ctx(inout r, in kept.as_slice());
     let kp = read_program_sized(inout r, in kept.as_slice(), in kc);
@@ -757,6 +760,25 @@ fn apply_limit(base: u64, reserve: u64) -> u64 {
         MAX_APPLY_STEP_BYTES
     };
     wrapping_add(now, step)
+}
+
+// Reconstructing the inliner's program also appends a full set of opaque
+// instruction templates. The 2 GiB hoisting interval can place the high
+// copy inside the space needed by that reconstruction. Use the available
+// interval below the encoding reserve before moving the live state.
+fn inline_limit(base: u64, reserve: u64) -> u64 {
+    if base == NO_HEAP_MARK {
+        return 0;
+    }
+    let memory = stage2_memory_bytes();
+    if memory <= reserve {
+        return 0;
+    }
+    let end = wrapping_sub(memory, reserve);
+    if end <= wrapping_add(stage2_heap_mark(), MIN_APPLY_STEP_BYTES) {
+        return 0;
+    }
+    end
 }
 
 // `library_inline_apply`'s state, compacted: encoded as a calls input at
