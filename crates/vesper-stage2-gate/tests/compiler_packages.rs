@@ -509,3 +509,32 @@ fn cli_engines_override_matches_the_engines_module() {
         "{CLI_ENGINES_OVERRIDE} must declare {DRIVER_ENGINES_MODULE}'s public functions"
     );
 }
+
+#[test]
+fn doc_formats_multi_digit_parser_diagnostic_code() {
+    with_large_stack(|| {
+        let dir = fresh("doc-parser-code");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let probe = dir.join("bad_yield.ves");
+        std::fs::write(&probe, "fn main() -> i64 { yield 1; 0 }\n").unwrap();
+        let args = vec![
+            String::from("vesper"),
+            String::from("doc"),
+            String::from("--json"),
+            String::from("bad_yield.ves"),
+        ];
+        let ans = cli.prepared.answer(&args, &dir).unwrap();
+        assert_ne!(ans.code, 0, "expected doc on invalid syntax to fail");
+        let stderr = String::from_utf8_lossy(&ans.stderr);
+        assert!(
+            stderr.contains("E0222"),
+            "expected multi-digit parser code E0222 without declining, got:\n{stderr}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
