@@ -1,0 +1,697 @@
+// `vesper tool-facts shot --doctest <file>` in the Rust-free vesper (#7608):
+// runs the doctest sandbox (src/doctest.rs + `run_doctest` of src/tool_facts.rs)
+// over @vesper/test-runner (preflight, extract, guard, wrappers, generate,
+// verdict), the Vesper checker (@vesper/check-lower-input) and the Vesper
+// evaluator (@vesper/run-input).
+
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{checked_all};
+use @vesper/cli-commands::{json_string};
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/lsp-features::nav::{put_name};
+use @vesper/run::{RUN_DECLINED, RUN_OK};
+use @vesper/run-input::{run_checked};
+use @vesper/test-engine::evaluate::{lowered_program};
+use @vesper/test-runner::{
+    doctest_extract_words, doctest_generate_words, doctest_guard_words, doctest_preflight_words,
+    doctest_verdict_words, doctest_wrappers_words
+};
+use @vesper/test-runner::words::{put_flag, put_text, put_word};
+
+// `ItemNode::kind` for Function (`packages/vesper-ast/src/lib.ves`).
+const ITEM_FN: u8 = 2;
+
+// `DocTestLimits::default()` of src/doctest.rs.
+const MAX_SOURCE_BYTES: u64 = 131072;
+const MAX_SNIPPET_BYTES: u64 = 16384;
+const MAX_COMBINED_BYTES: u64 = 524288;
+const MAX_TOTAL_CHECK_BYTES: u64 = 8388608;
+const MAX_TOKENS: u64 = 8192;
+const MAX_NESTING: u64 = 32;
+const MAX_SEGMENT_TOKENS: u64 = 128;
+const MAX_DECLARATIONS: u64 = 128;
+const MAX_EXAMPLES: u64 = 64;
+const MAX_NOMINAL_EXPANSION: u64 = 8192;
+const RUNS_PER_EXAMPLE: u64 = 2;
+const EVAL_FUEL: u64 = 1000000;
+
+// Word-stream constants.
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u32 = 8;
+const BYTE_MASK: u64 = 255;
+const STATUS_OK: u64 = 0;
+const NEWLINE: u8 = 10;
+
+// Error messages matching src/doctest.rs.
+const ERR_SOURCE_BYTES: Str = "doctest source byte limit";
+const ERR_TOTAL_CHECK_BYTES: Str = "doctest total check-byte limit";
+const ERR_NO_EXAMPLES: Str = "no Vesper documentation examples found";
+const ERR_MERGED_BYTES: Str = "doctest merged source byte limit";
+const ERR_REPEATED_DIFFER: Str = "repeated results differ";
+const ERR_MERGED_CHECK_PREFIX: Str = "merged positive module check/provenance failed: ";
+const ERR_EVAL_PREFIX: Str = "evaluator execution failed: ";
+
+pub enum DoctestOutcome {
+    // `{"doctest_error": "<message>"}`.
+    DoctestError(ChunkSeq[u8]),
+    // `(passed, "{\"passed\":...,\"reasons\":[...]}")`.
+    DoctestVerdict(bool, ChunkSeq[u8]),
+    // Not answered by this build (e.g. `sim(...)` fences or evaluator decline).
+    DoctestDeclined
+}
+
+enum SourceCheck {
+    CheckClean,
+    CheckErrors(ChunkSeq[u8]),
+    CheckError(ChunkSeq[u8]),
+    CheckDeclined
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn u64_at(in words: Slice[u64], at: u64) -> u64 {
+    words.try_get(at).unwrap_or(0)
+}
+
+fn read_u64_le(in bytes: Slice[u8], inout pos: u64) -> u64 {
+    let v = bytes.try_read_u64_le(pos).unwrap_or(0);
+    pos = wrapping_add(pos, WORD_BYTES);
+    v
+}
+
+// Read a length-prefixed byte sequence packed into `u64` words (`put_text` of
+// @vesper/test-runner).
+fn read_word_text(in words: Slice[u64], inout pos: u64) -> ChunkSeq[u8] {
+    let len = u64_at(in words, pos);
+    pos = wrapping_add(pos, 1);
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let word_count = wrapping_add(len, 7) / WORD_BYTES;
+    for w in 0..word_count {
+        let mut word = u64_at(in words, wrapping_add(pos, w));
+        for b in 0..WORD_BYTES {
+            let idx = wrapping_add(wrapping_mul(w, WORD_BYTES), b);
+            if idx < len {
+                r#out.push(wrapping_u8(word & BYTE_MASK));
+            }
+            word = word >> BYTE_BITS;
+        }
+    }
+    pos = wrapping_add(pos, word_count);
+    r#out
+}
+
+fn skip_word_text(in words: Slice[u64], inout pos: u64) {
+    let len = u64_at(in words, pos);
+    pos = wrapping_add(pos, 1);
+    let word_count = wrapping_add(len, 7) / WORD_BYTES;
+    pos = wrapping_add(pos, word_count);
+}
+
+fn str_bytes(in text: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in text.as_bytes());
+    r#out
+}
+
+fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn append_reason(inout reasons: ChunkSeq[u8], inout count: u64, in text: Slice[u8]) {
+    if count != 0 {
+        reasons.extend(in ",".as_bytes());
+    }
+    json_string(inout reasons, in text);
+    count = wrapping_add(count, 1);
+}
+
+fn append_code_message(
+    inout reasons: ChunkSeq[u8],
+    inout count: u64,
+    in code: Slice[u8],
+    in message: Slice[u8]
+) {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in code);
+    line.extend(in ": ".as_bytes());
+    line.extend(in message);
+    append_reason(inout reasons, inout count, in line.as_slice());
+}
+
+fn make_verdict_json(passed: bool, in reasons: Slice[u8]) -> ChunkSeq[u8] {
+    let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    doc.extend(in "{\"passed\":".as_bytes());
+    if passed {
+        doc.extend(in "true".as_bytes());
+    } else {
+        doc.extend(in "false".as_bytes());
+    }
+    doc.extend(in ",\"reasons\":[".as_bytes());
+    doc.extend(in reasons);
+    doc.extend(in "]}".as_bytes());
+    doc
+}
+
+// ------------------------------------------------------------------ checking
+
+fn check_source(in source: Slice[u8], inout checked_bytes: u64) -> SourceCheck {
+    let next = wrapping_add(checked_bytes, source.len());
+    if next < checked_bytes || next > MAX_TOTAL_CHECK_BYTES {
+        return SourceCheck::CheckError(str_bytes(in ERR_TOTAL_CHECK_BYTES));
+    }
+    checked_bytes = next;
+    // Preflight token/nesting/segment/declaration limits.
+    let mut pre_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout pre_in, in source);
+    put_word(inout pre_in, MAX_TOKENS);
+    put_word(inout pre_in, MAX_NESTING);
+    put_word(inout pre_in, MAX_SEGMENT_TOKENS);
+    put_word(inout pre_in, MAX_DECLARATIONS);
+    let pre_out = doctest_preflight_words(in pre_in.as_slice());
+    if u64_at(in pre_out.as_slice(), 0) != STATUS_OK {
+        let mut p: u64 = 1;
+        return SourceCheck::CheckError(read_word_text(in pre_out.as_slice(), inout p));
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return SourceCheck::CheckDeclined,
+    };
+    let parsed = parse_for(in text.as_str(), false);
+    if diagnostic_count(in parsed) != 0 {
+        return SourceCheck::CheckErrors(syntax_fields(in parsed));
+    }
+    // Fail-closed AST guard.
+    let mut guard_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout guard_in, in source);
+    put_word(inout guard_in, MAX_DECLARATIONS);
+    put_word(inout guard_in, MAX_NOMINAL_EXPANSION);
+    let guard_out = doctest_guard_words(in guard_in.as_slice());
+    if u64_at(in guard_out.as_slice(), 0) != STATUS_OK {
+        let mut p: u64 = 1;
+        return SourceCheck::CheckError(read_word_text(in guard_out.as_slice(), inout p));
+    }
+    match checked_all(in text.as_str()) {
+        CheckedFields::Declined(_) => SourceCheck::CheckDeclined,
+        CheckedFields::Fields(count, fields) => if count == 0 {
+            SourceCheck::CheckClean
+        } else {
+            SourceCheck::CheckErrors(fields)
+        },
+    }
+}
+
+// Whether `source` defines a top-level function named `entry` whose span lies
+// within `[range_start..range_end]`.
+fn has_fn_in_range(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    range_start: u64,
+    range_end: u64
+) -> bool {
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let lowered = lower_source(in text.as_str());
+    let ast = lowered.ast;
+    let entry_sym = match ast.names.lookup_view(in entry) {
+        Option::Some(s) => s.id(),
+        Option::None => return false,
+    };
+    for i in 0..ast.items.len() {
+        let item = match ast.items.at(i) {
+            Option::Some(it) => it,
+            Option::None => continue,
+        };
+        if item.kind == ITEM_FN {
+            let f = match ast.fns.at(widen_u64(item.node)) {
+                Option::Some(fn_node) => fn_node,
+                Option::None => continue,
+            };
+            if f.name == entry_sym {
+                if widen_u64(f.start) >= range_start && widen_u64(f.end) <= range_end {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// ------------------------------------------------------------------ evaluator
+
+// Lower `merged` once and run each runnable entry `RUNS_PER_EXAMPLE` times,
+// appending any failure messages to `reasons`. Returns `false` if lowering or
+// evaluation was declined by this build.
+fn run_merged_entries(
+    in merged: Slice[u8],
+    in run_names: Slice[u8],
+    in run_meta: Slice[u64],
+    run_count: u64,
+    inout all_passed: bool,
+    inout reasons: ChunkSeq[u8],
+    inout rcount: u64
+) -> bool {
+    let text = match String::from_utf8(in merged) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let no_drop: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut l = match lowered_program(in text.as_str(), in no_drop.as_slice()) {
+        Option::Some(lowered) => lowered,
+        Option::None => return false,
+    };
+    for r in 0..run_count {
+        let base = wrapping_mul(r, 4);
+        let ns = u64_at(in run_meta, base);
+        let ne = u64_at(in run_meta, wrapping_add(base, 1));
+        let entry = run_names[ns..ne];
+        let mut first: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut has_first = false;
+        for _ in 0..RUNS_PER_EXAMPLE {
+            let answer = run_checked(in text.as_str(), inout l, in entry, EVAL_FUEL);
+            if answer.status == RUN_DECLINED {
+                return false;
+            }
+            if answer.status != RUN_OK {
+                let mut msg = str_bytes(in ERR_EVAL_PREFIX);
+                msg.extend(in answer.message.as_slice());
+                all_passed = false;
+                append_reason(inout reasons, inout rcount, in msg.as_slice());
+                break;
+            }
+            if has_first {
+                if !bytes_eq(in first.as_slice(), in answer.message.as_slice()) {
+                    let mut msg = str_bytes(in ERR_EVAL_PREFIX);
+                    msg.extend(in ERR_REPEATED_DIFFER.as_bytes());
+                    all_passed = false;
+                    append_reason(inout reasons, inout rcount, in msg.as_slice());
+                    break;
+                }
+            } else {
+                first = answer.message;
+                has_first = true;
+            }
+        }
+    }
+    true
+}
+
+// ------------------------------------------------------------------ entry
+
+// Run the doctest sandbox on `source`, matching `run_doctest` of
+// src/tool_facts.rs.
+pub fn run_doctest(in source: Slice[u8]) -> DoctestOutcome {
+    if source.len() > MAX_SOURCE_BYTES {
+        return DoctestOutcome::DoctestError(str_bytes(in ERR_SOURCE_BYTES));
+    }
+    let mut checked_bytes: u64 = 0;
+    match check_source(in source, inout checked_bytes) {
+        SourceCheck::CheckDeclined => return DoctestOutcome::DoctestDeclined,
+        SourceCheck::CheckError(msg) => return DoctestOutcome::DoctestError(msg),
+        SourceCheck::CheckErrors(fields) => {
+            let mut reasons: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let mut rcount: u64 = 0;
+            let mut p: u64 = 0;
+            let count = read_u64_le(in fields.as_slice(), inout p);
+            for i in 0..count {
+                let code_len = read_u64_le(in fields.as_slice(), inout p);
+                let code_at = p;
+                p = wrapping_add(p, code_len);
+                let msg_len = read_u64_le(in fields.as_slice(), inout p);
+                let msg_at = p;
+                p = wrapping_add(p, msg_len);
+                // Skip start and end offsets.
+                let _s = read_u64_le(in fields.as_slice(), inout p);
+                let _e = read_u64_le(in fields.as_slice(), inout p);
+                append_code_message(
+                    inout reasons,
+                    inout rcount,
+                    in fields.as_slice()[code_at..wrapping_add(code_at, code_len)],
+                    in fields.as_slice()[msg_at..wrapping_add(msg_at, msg_len)]
+                );
+            }
+            return DoctestOutcome::DoctestVerdict(
+                false,
+                make_verdict_json(false, in reasons.as_slice())
+            );
+        },
+        SourceCheck::CheckClean => (),
+    }
+    // Extract doctest fences.
+    let mut ext_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout ext_in, in source);
+    put_word(inout ext_in, MAX_SNIPPET_BYTES);
+    put_word(inout ext_in, MAX_EXAMPLES);
+    let ext_out = doctest_extract_words(in ext_in.as_slice());
+    if u64_at(in ext_out.as_slice(), 0) != STATUS_OK {
+        let mut p: u64 = 1;
+        return DoctestOutcome::DoctestError(read_word_text(in ext_out.as_slice(), inout p));
+    }
+    let example_count = u64_at(in ext_out.as_slice(), 1);
+    if example_count == 0 {
+        return DoctestOutcome::DoctestError(str_bytes(in ERR_NO_EXAMPLES));
+    }
+    // Build wrappers input: base function names + each example's entry & lines.
+    let base_text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return DoctestOutcome::DoctestDeclined,
+    };
+    let base_ast = lower_source(in base_text.as_str()).ast;
+    let mut fn_count: u64 = 0;
+    for i in 0..base_ast.items.len() {
+        let item = match base_ast.items.at(i) {
+            Option::Some(it) => it,
+            Option::None => continue,
+        };
+        if item.kind == ITEM_FN {
+            match base_ast.fns.at(widen_u64(item.node)) {
+                Option::Some(_) => fn_count = wrapping_add(fn_count, 1),
+                Option::None => {}
+            }
+        }
+    }
+    let mut wrap_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_word(inout wrap_in, fn_count);
+    for i in 0..base_ast.items.len() {
+        let item = match base_ast.items.at(i) {
+            Option::Some(it) => it,
+            Option::None => continue,
+        };
+        if item.kind == ITEM_FN {
+            let f = match base_ast.fns.at(widen_u64(item.node)) {
+                Option::Some(fn_node) => fn_node,
+                Option::None => continue,
+            };
+            let mut name_buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            put_name(inout name_buf, in base_ast, f.name);
+            put_text(inout wrap_in, in name_buf.as_slice());
+        }
+    }
+    put_word(inout wrap_in, example_count);
+    // First pass over `ext_out` to feed `wrappers` and check for `sim(...)`.
+    let mut ep: u64 = 2;
+    for ex in 0..example_count {
+        let _offset = u64_at(in ext_out.as_slice(), ep);
+        ep = wrapping_add(ep, 1);
+        let _has_expected = u64_at(in ext_out.as_slice(), ep);
+        ep = wrapping_add(ep, 1);
+        skip_word_text(in ext_out.as_slice(), inout ep);
+        let has_entry = u64_at(in ext_out.as_slice(), ep);
+        ep = wrapping_add(ep, 1);
+        let entry_bytes = read_word_text(in ext_out.as_slice(), inout ep);
+        let has_sim = u64_at(in ext_out.as_slice(), ep);
+        ep = wrapping_add(ep, 1);
+        if has_sim != 0 {
+            return DoctestOutcome::DoctestDeclined;
+        }
+        // Skip seed and devices.
+        ep = wrapping_add(ep, 2);
+        put_flag(inout wrap_in, has_entry != 0);
+        if has_entry != 0 {
+            put_text(inout wrap_in, in entry_bytes.as_slice());
+        }
+        let line_count = u64_at(in ext_out.as_slice(), ep);
+        ep = wrapping_add(ep, 1);
+        put_word(inout wrap_in, line_count);
+        for l in 0..line_count {
+            let line_start = u64_at(in ext_out.as_slice(), ep);
+            let line_end = u64_at(in ext_out.as_slice(), wrapping_add(ep, 1));
+            ep = wrapping_add(ep, 2);
+            put_text(inout wrap_in, in source[line_start..line_end]);
+        }
+    }
+    let wrap_out = doctest_wrappers_words(in wrap_in.as_slice());
+    if u64_at(in wrap_out.as_slice(), 0) != STATUS_OK {
+        let mut p: u64 = 1;
+        return DoctestOutcome::DoctestError(read_word_text(in wrap_out.as_slice(), inout p));
+    }
+    // Second pass: generate, check, verdict, and collect runnable examples.
+    let mut reasons: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut rcount: u64 = 0;
+    let mut all_passed = true;
+    let mut merged: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    merged.extend(in source);
+    // Runnable entries: packed entry names + (entry_start, entry_end, frag_start, frag_end).
+    let mut run_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut run_meta: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut run_count: u64 = 0;
+    let mut ep2: u64 = 2;
+    let mut wp: u64 = 2;
+    for ex in 0..example_count {
+        let offset = u64_at(in ext_out.as_slice(), ep2);
+        ep2 = wrapping_add(ep2, 1);
+        let has_expected = u64_at(in ext_out.as_slice(), ep2) != 0;
+        ep2 = wrapping_add(ep2, 1);
+        let expected_bytes = read_word_text(in ext_out.as_slice(), inout ep2);
+        let has_entry = u64_at(in ext_out.as_slice(), ep2) != 0;
+        ep2 = wrapping_add(ep2, 1);
+        let entry_bytes = read_word_text(in ext_out.as_slice(), inout ep2);
+        // Skip has_sim, seed, devices.
+        ep2 = wrapping_add(ep2, 3);
+        let line_count = u64_at(in ext_out.as_slice(), ep2);
+        ep2 = wrapping_add(ep2, 1);
+        let lines_pos = ep2;
+        ep2 = wrapping_add(ep2, wrapping_mul(line_count, 2));
+        let wrapper = read_word_text(in wrap_out.as_slice(), inout wp);
+        // Generate module for this example.
+        let mut gen_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout gen_in, in source);
+        put_word(inout gen_in, line_count);
+        for l in 0..line_count {
+            let ls = u64_at(in ext_out.as_slice(), wrapping_add(lines_pos, wrapping_mul(l, 2)));
+            let le = u64_at(
+                in ext_out.as_slice(),
+                wrapping_add(lines_pos, wrapping_add(wrapping_mul(l, 2), 1))
+            );
+            put_text(inout gen_in, in source[ls..le]);
+        }
+        put_text(inout gen_in, in wrapper.as_slice());
+        put_flag(inout gen_in, has_entry);
+        if has_entry {
+            put_text(inout gen_in, in entry_bytes.as_slice());
+        }
+        put_flag(inout gen_in, has_expected);
+        put_flag(inout gen_in, false);
+        let gen_out = doctest_generate_words(in gen_in.as_slice());
+        if u64_at(in gen_out.as_slice(), 0) != STATUS_OK {
+            let mut p: u64 = 1;
+            return DoctestOutcome::DoctestError(read_word_text(in gen_out.as_slice(), inout p));
+        }
+        let mut gp: u64 = 1;
+        let gen_src = read_word_text(in gen_out.as_slice(), inout gp);
+        let snippet_start = u64_at(in gen_out.as_slice(), gp);
+        gp = wrapping_add(gp, 1);
+        let code_start = u64_at(in gen_out.as_slice(), gp);
+        gp = wrapping_add(gp, 1);
+        let seg_count = u64_at(in gen_out.as_slice(), gp);
+        gp = wrapping_add(gp, 1);
+        let segs_pos = gp;
+        gp = wrapping_add(gp, wrapping_mul(seg_count, 2));
+        let has_gen_entry = u64_at(in gen_out.as_slice(), gp) != 0;
+        gp = wrapping_add(gp, 1);
+        let gen_entry = if has_gen_entry {
+            read_word_text(in gen_out.as_slice(), inout gp)
+        } else {
+            ChunkSeq::new[u8]()
+        };
+        if gen_src.len() > MAX_COMBINED_BYTES {
+            return DoctestOutcome::DoctestError(str_bytes(in ERR_MERGED_BYTES));
+        }
+        // Check generated module.
+        let mut err_fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut has_errors = false;
+        match check_source(in gen_src.as_slice(), inout checked_bytes) {
+            SourceCheck::CheckDeclined => return DoctestOutcome::DoctestDeclined,
+            SourceCheck::CheckError(msg) => return DoctestOutcome::DoctestError(msg),
+            SourceCheck::CheckErrors(fields) => {
+                err_fields = fields;
+                has_errors = true;
+            },
+            SourceCheck::CheckClean => (),
+        }
+        let own_entry = has_gen_entry
+            && has_fn_in_range(
+                in gen_src.as_slice(),
+                in gen_entry.as_slice(),
+                snippet_start,
+                gen_src.len()
+            );
+        // Compute verdict.
+        let mut v_in: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout v_in, in source);
+        put_word(inout v_in, offset);
+        put_word(inout v_in, line_count);
+        for l in 0..line_count {
+            let ls = u64_at(in ext_out.as_slice(), wrapping_add(lines_pos, wrapping_mul(l, 2)));
+            let le = u64_at(
+                in ext_out.as_slice(),
+                wrapping_add(lines_pos, wrapping_add(wrapping_mul(l, 2), 1))
+            );
+            put_word(inout v_in, ls);
+            put_word(inout v_in, wrapping_sub(le, ls));
+        }
+        put_word(inout v_in, snippet_start);
+        put_word(inout v_in, code_start);
+        put_word(inout v_in, seg_count);
+        for s in 0..seg_count {
+            let ss = u64_at(in gen_out.as_slice(), wrapping_add(segs_pos, wrapping_mul(s, 2)));
+            let se = u64_at(
+                in gen_out.as_slice(),
+                wrapping_add(segs_pos, wrapping_add(wrapping_mul(s, 2), 1))
+            );
+            put_word(inout v_in, ss);
+            put_word(inout v_in, se);
+        }
+        if has_errors {
+            let mut fp: u64 = 0;
+            let err_count = read_u64_le(in err_fields.as_slice(), inout fp);
+            put_word(inout v_in, err_count);
+            for d in 0..err_count {
+                let cl = read_u64_le(in err_fields.as_slice(), inout fp);
+                let ca = fp;
+                fp = wrapping_add(fp, cl);
+                let ml = read_u64_le(in err_fields.as_slice(), inout fp);
+                let ma = fp;
+                fp = wrapping_add(fp, ml);
+                let ds = read_u64_le(in err_fields.as_slice(), inout fp);
+                let de = read_u64_le(in err_fields.as_slice(), inout fp);
+                put_text(inout v_in, in err_fields.as_slice()[ca..wrapping_add(ca, cl)]);
+                put_text(inout v_in, in err_fields.as_slice()[ma..wrapping_add(ma, ml)]);
+                put_word(inout v_in, ds);
+                put_word(inout v_in, de);
+            }
+        } else {
+            put_word(inout v_in, 0);
+        }
+        put_flag(inout v_in, has_expected);
+        if has_expected {
+            put_text(inout v_in, in expected_bytes.as_slice());
+        }
+        put_flag(inout v_in, own_entry);
+        let v_out = doctest_verdict_words(in v_in.as_slice());
+        // Skip status, line, column.
+        let mut vp: u64 = 3;
+        let diag_count = u64_at(in v_out.as_slice(), vp);
+        vp = wrapping_add(vp, 1);
+        let diags_pos = vp;
+        for d in 0..diag_count {
+            skip_word_text(in v_out.as_slice(), inout vp);
+            skip_word_text(in v_out.as_slice(), inout vp);
+            vp = wrapping_add(vp, 4);
+        }
+        let has_decided = u64_at(in v_out.as_slice(), vp) != 0;
+        vp = wrapping_add(vp, 1);
+        if has_decided {
+            let ex_passed = u64_at(in v_out.as_slice(), vp) != 0;
+            vp = wrapping_add(vp, 1);
+            let ex_msg = read_word_text(in v_out.as_slice(), inout vp);
+            if !ex_passed {
+                all_passed = false;
+                append_reason(inout reasons, inout rcount, in ex_msg.as_slice());
+                let mut dp = diags_pos;
+                for d in 0..diag_count {
+                    let dc = read_word_text(in v_out.as_slice(), inout dp);
+                    let dm = read_word_text(in v_out.as_slice(), inout dp);
+                    dp = wrapping_add(dp, 4);
+                    append_code_message(
+                        inout reasons,
+                        inout rcount,
+                        in dc.as_slice(),
+                        in dm.as_slice()
+                    );
+                }
+            }
+        } else {
+            let code_len = wrapping_sub(gen_src.len(), snippet_start);
+            let next_merged = wrapping_add(wrapping_add(merged.len(), code_len), 1);
+            if next_merged > MAX_COMBINED_BYTES {
+                return DoctestOutcome::DoctestError(str_bytes(in ERR_MERGED_BYTES));
+            }
+            merged.push(NEWLINE);
+            let frag_start = merged.len();
+            merged.extend(in gen_src.as_slice()[snippet_start..gen_src.len()]);
+            let frag_end = merged.len();
+            let name_start = run_names.len();
+            run_names.extend(in gen_entry.as_slice());
+            let name_end = run_names.len();
+            run_meta.push(name_start);
+            run_meta.push(name_end);
+            run_meta.push(frag_start);
+            run_meta.push(frag_end);
+            run_count = wrapping_add(run_count, 1);
+        }
+    }
+    // Execute runnable positive examples in the merged module.
+    if run_count != 0 {
+        let mut merged_codes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut merged_ok = true;
+        match check_source(in merged.as_slice(), inout checked_bytes) {
+            SourceCheck::CheckDeclined => return DoctestOutcome::DoctestDeclined,
+            SourceCheck::CheckError(msg) => return DoctestOutcome::DoctestError(msg),
+            SourceCheck::CheckErrors(fields) => {
+                merged_ok = false;
+                let mut fp: u64 = 0;
+                let count = read_u64_le(in fields.as_slice(), inout fp);
+                for d in 0..count {
+                    let cl = read_u64_le(in fields.as_slice(), inout fp);
+                    let ca = fp;
+                    fp = wrapping_add(fp, cl);
+                    let ml = read_u64_le(in fields.as_slice(), inout fp);
+                    fp = wrapping_add(fp, ml);
+                    let _s = read_u64_le(in fields.as_slice(), inout fp);
+                    let _e = read_u64_le(in fields.as_slice(), inout fp);
+                    if d != 0 {
+                        merged_codes.extend(in ",".as_bytes());
+                    }
+                    merged_codes.extend(in fields.as_slice()[ca..wrapping_add(ca, cl)]);
+                }
+            },
+            SourceCheck::CheckClean => (),
+        }
+        if merged_ok {
+            for r in 0..run_count {
+                let base = wrapping_mul(r, 4);
+                let ns = u64_at(in run_meta.as_slice(), base);
+                let ne = u64_at(in run_meta.as_slice(), wrapping_add(base, 1));
+                let fs = u64_at(in run_meta.as_slice(), wrapping_add(base, 2));
+                let fe = u64_at(in run_meta.as_slice(), wrapping_add(base, 3));
+                if !has_fn_in_range(in merged.as_slice(), in run_names.as_slice()[ns..ne], fs, fe) {
+                    merged_ok = false;
+                }
+            }
+        }
+        if !merged_ok {
+            all_passed = false;
+            let mut msg = str_bytes(in ERR_MERGED_CHECK_PREFIX);
+            msg.extend(in merged_codes.as_slice());
+            for r in 0..run_count {
+                append_reason(inout reasons, inout rcount, in msg.as_slice());
+            }
+        } else if !run_merged_entries(
+            in merged.as_slice(),
+            in run_names.as_slice(),
+            in run_meta.as_slice(),
+            run_count,
+            inout all_passed,
+            inout reasons,
+            inout rcount
+        ) {
+            return DoctestOutcome::DoctestDeclined;
+        }
+    }
+    let final_passed = all_passed && example_count == 1;
+    DoctestOutcome::DoctestVerdict(
+        final_passed,
+        make_verdict_json(final_passed, in reasons.as_slice())
+    )
+}

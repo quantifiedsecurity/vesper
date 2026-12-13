@@ -33,6 +33,7 @@ use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{checked_all, editor_chroma_facts, editor_hover_of};
 use @vesper/lsp-features::{callout_session};
 use @vesper/loom-calculus::{lock_graph_focus_error};
+use self::tool_facts_doctest::{DoctestOutcome, run_doctest};
 use self::tool_facts_lint::{lint_facts_document};
 use self::fuzz_serve::{fuzz_serve};
 use @vesper-std/fs::{IoError, read_path, write_path};
@@ -482,6 +483,7 @@ pub fn run_tool_facts(
     let mut has_entry = false;
     let mut fuel: u64 = 0;
     let mut has_fuel = false;
+    let mut doctest_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_doctest = false;
     let mut span_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut span_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -541,6 +543,7 @@ pub fn run_tool_facts(
                 has_fuel = true;
             }
         } else if eq(in name, in OPTION_DOCTEST) {
+            doctest_path = value;
             has_doctest = true;
         } else if eq(in name, in OPTION_SPAN) {
             let span = parse_span(in value.as_slice());
@@ -597,11 +600,34 @@ pub fn run_tool_facts(
     } else if eq(in kind.as_slice(), in KIND_CHROMA) {
         chroma(in source)
     } else if eq(in kind.as_slice(), in KIND_SHOT) {
-        // The doctest sandbox verdict is not in Vesper yet.
         if has_doctest {
-            return delegate();
+            let mut doctest_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            let doc_unreadable = read_source(in doctest_path.as_slice(), inout doctest_source);
+            if doc_unreadable.len() != 0 {
+                return fail(in doc_unreadable.as_slice());
+            }
+            match run_doctest(in doctest_source.as_slice()) {
+                DoctestOutcome::DoctestDeclined => return delegate(),
+                DoctestOutcome::DoctestError(err) => {
+                    let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    doc.extend(in "{\"doctest_error\":".as_bytes());
+                    json_string(inout doc, in err.as_slice());
+                    facts_header(inout doc, in KIND_SHOT);
+                    Facts::FactsDocument(doc)
+                },
+                DoctestOutcome::DoctestVerdict(passed, verdict_json) => if !passed {
+                    let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    doc.extend(in "{\"doctest\":".as_bytes());
+                    doc.extend(in verdict_json.as_slice());
+                    facts_header(inout doc, in KIND_SHOT);
+                    Facts::FactsDocument(doc)
+                } else {
+                    shot(in source, in span_starts, in span_ends, in verdict_json.as_slice())
+                },
+            }
+        } else {
+            shot(in source, in span_starts, in span_ends, in "".as_bytes())
         }
-        shot(in source, in span_starts, in span_ends)
     } else {
         if known_kind(in kind.as_slice()) {
             // A kind whose engine is not in Vesper yet.
@@ -1051,12 +1077,14 @@ fn put_callout_answers(
     true
 }
 
-// `vesper tool-facts shot` without a doctest: the Chroma facts and the
-// checker's answer for each callout span, in order (`null` when it has none).
+// `vesper tool-facts shot`: the Chroma facts, the checker's answer for each
+// callout span in order (`null` when it has none), and the optional doctest
+// verdict when `--doctest` passed.
 fn shot(
     in source: ChunkSeq[u8],
     in span_starts: ChunkSeq[u64],
-    in span_ends: ChunkSeq[u64]
+    in span_ends: ChunkSeq[u64],
+    in doctest_json: Slice[u8]
 ) -> Facts {
     let analysis = analyze(in source, in hard_limits());
     let mut chroma_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1139,6 +1167,10 @@ fn shot(
     document.extend(in answers.as_slice());
     document.extend(in ",\"chroma\":".as_bytes());
     document.extend(in chroma_json.as_slice());
+    if doctest_json.len() != 0 {
+        document.extend(in ",\"doctest\":".as_bytes());
+        document.extend(in doctest_json);
+    }
     facts_header(inout document, in KIND_SHOT);
     Facts::FactsDocument(document)
 }
