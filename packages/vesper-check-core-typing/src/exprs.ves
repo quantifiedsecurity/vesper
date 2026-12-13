@@ -80,6 +80,12 @@ pub const FLOOR_CLAUSE: u8 = 2;
 pub const BARRIER_FUNCTION: u8 = 0;
 pub const BARRIER_REGION: u8 = 1;
 pub const BARRIER_CLAUSE: u8 = 2;
+// A `lent_bodies` record (`World::lent_closures`): the body span of a lent
+// closure, then the count of its own parameters, which follow its captures.
+pub const LENT_BODY_START: u64 = 0;
+pub const LENT_BODY_END: u64 = 1;
+pub const LENT_BODY_PARAMS: u64 = 2;
+pub const LENT_BODY_WORDS: u64 = 3;
 // The spellings only the package loader resolves.
 const AT_SIGN: u8 = 64;
 const SELF_PATH: Str = "self::";
@@ -873,6 +879,9 @@ pub struct Ck {
     pub moves: Moves,
     // The start of the closure argument being lent (§4.2), or NONE64.
     lent_closure: u64,
+    // The bodies of the round's lent closures (`LENT_BODY_WORDS` each),
+    // which borrow their captures `in` (§4.2).
+    pub lent_bodies: ChunkSeq[u64],
     // The pass of the element view `match` whose scrutinee is being
     // checked, or NO_ELEMENT_VIEW (`Checker::element_view`).
     element_view: u8,
@@ -1070,6 +1079,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         closure_free: ChunkSeq::new[u32](),
         moves: moves_new(),
         lent_closure: NONE64,
+        lent_bodies: ChunkSeq::new[u64](),
         element_view: NO_ELEMENT_VIEW,
         r#out: ChunkSeq::new[u8](),
         static_text: false,
@@ -5103,12 +5113,21 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             arm_bodies.push(arm.body);
         }
     }
+    // A guard can fail after its pattern matches. Only unguarded rows
+    // contribute to coverage. Keep every row for typing and checking that
+    // the alternatives of one arm bind the same names.
+    let mut coverage = ChunkSeq::new[u32]();
+    for i in 0..arm_pats.len() {
+        if match_guard(in ck, u32_at(in arm_bodies, i)) == NONE32 {
+            coverage.push(u32_at(in arm_pats, i));
+        }
+    }
     if !arms_cover(
         inout ck.ctx.types,
         inout ck.ctx.names,
         in ck.ctx.world,
         inout ck.pats,
-        in arm_pats,
+        in coverage,
         scrutinee_ty
     ) {
         error(
@@ -5162,14 +5181,13 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 return hole;
             }
             continue;
-        } else {
-            group_pat = pat;
-            group_names.clear();
-            group_tys.clear();
-            group_passes.clear();
-            record_bindings(in ck, mark, inout group_names, inout group_tys, inout group_passes);
-            group_out = ck.r#out.len();
         }
+        group_pat = pat;
+        group_names.clear();
+        group_tys.clear();
+        group_passes.clear();
+        record_bindings(in ck, mark, inout group_names, inout group_tys, inout group_passes);
+        group_out = ck.r#out.len();
         let guarded = match_guard(in ck, body);
         let arm_body = if guarded != NONE32 {
             // `Expr::match_guard`: the guard is a `bool` condition and the
@@ -5396,6 +5414,11 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let body_actual = expr_expected(inout ck, ex.x, result);
     let body_ex = ck.ex(ex.x);
+    if lent {
+        ck.lent_bodies.push(body_ex.start);
+        ck.lent_bodies.push(body_ex.end);
+        ck.lent_bodies.push(w(sig.param_count));
+    }
     let actual = if ck.skip || ck.returned == NONE32 {
         body_actual
     } else {
@@ -6617,7 +6640,7 @@ fn changeable_source(in ck: Ck, b: Bind) -> bool {
     }
 }
 
-// The E0213 of a `for` over a view of non-copy elements that is not bound
+// The E0213 of a `for` that cannot lend its non-copy elements
 // (`Checker::for_sequence`): the checker gives up on the loop, so its body is
 // not checked at all. The body is typed with an open loop variable for the
 // later passes, and the rows that typing it adds are dropped.
@@ -9836,6 +9859,16 @@ fn run_body(
     ck.rerunnable = prior;
 }
 
+fn clear_expression_facts(inout ck: Ck, first: u32, limit: u64) {
+    for e in w(first)..limit {
+        let ok = ck.ex_types.try_set(e, NONE32);
+        let cleared = ck.field_base_types.try_set(e, NONE32);
+        let cleared_frozen = ck.frozen_facts.try_set(e, FROZEN_UNKNOWN);
+        let cleared_op = ck.labeled_ops.try_set(e, NONE32);
+        let cleared_view = ck.shared_view_args.try_set(e, false);
+    }
+}
+
 fn run_body_once(
     inout ck: Ck,
     sig_index: u32,
@@ -9854,15 +9887,9 @@ fn run_body_once(
     begin_run(inout ck.facts, body);
     ck.env.truncate(0);
     ck.r#out.truncate(body_mark);
-    // read_expr appends a body's root after all its children. Later
-    // functions already occupy the suffix and own their own reset.
-    for e in w(first)..inc(w(body)) {
-        let ok = ck.ex_types.try_set(e, NONE32);
-        let cleared = ck.field_base_types.try_set(e, NONE32);
-        let cleared_frozen = ck.frozen_facts.try_set(e, FROZEN_UNKNOWN);
-        let cleared_op = ck.labeled_ops.try_set(e, NONE32);
-        let cleared_view = ck.shared_view_args.try_set(e, false);
-    }
+    // read_expr appends each parent after its children, so body is the
+    // last expression owned by this function, even for probe retries.
+    clear_expression_facts(inout ck, first, inc(w(body)));
     let sig = ck.fsig(sig_index);
     for i in 0..w(sig.param_count) {
         let param = ck.param(add(w(sig.param_start), i));
@@ -10108,6 +10135,13 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
     let out_mark = ck.r#out.len();
     let mut round: u64 = 0;
     loop {
+        // A previous round may have typed later functions. Earlier callers
+        // must still see a fresh expression table during inference, even
+        // when operation facts look up another body before we check it.
+        if round != 0 && fn_count != 0 {
+            let limit = ck.ex_types.len();
+            clear_expression_facts(inout ck, u32_at(in firsts, 0), limit);
+        }
         round = inc(round);
         ck.r#out.truncate(out_mark);
         ck.next_spans.truncate(0);
@@ -10119,6 +10153,7 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
         ck.checked_spans.truncate(0);
         ck.call_vars.truncate(0);
         moves_clear(inout ck.moves);
+        ck.lent_bodies.truncate(0);
         let mut updates: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for i in 0..fn_count {
             let name = u32_at(in names, i);
@@ -10164,4 +10199,54 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
     ck.checked_index = index_spans(in ck.checked_spans, CHECKED_SPAN_WIDTH);
     index_uses(inout ck);
     write_rows(inout ck);
+}
+
+test {
+    use @vesper/check-data::input::{ctx_new};
+
+    fn test_checked_signature_keeps_enclosing_and_duplicate_ranges() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        ck.checked_functions.push(CheckedFunction { start: 28, end: 34, signature: 2, body: 3 });
+        ck.checked_functions.push(CheckedFunction { start: 4, end: 48, signature: 0, body: 0 });
+        ck.checked_functions.push(CheckedFunction { start: 4, end: 48, signature: 0, body: 1 });
+        ck.checked_functions.push(CheckedFunction { start: 14, end: 18, signature: 1, body: 2 });
+        for f in ck.checked_functions.as_slice() {
+            ck.checked_spans.push(f.start);
+            ck.checked_spans.push(f.end);
+            ck.checked_spans.push(w(f.signature));
+        }
+        ck.checked_index = index_spans(in ck.checked_spans, CHECKED_SPAN_WIDTH);
+        covering_signature(in ck, 3) == NONE32
+            && covering_signature(in ck, 4) == 0
+            && covering_signature(in ck, 14) == NONE32
+            && covering_signature(in ck, 18) == 0
+            && covering_signature(in ck, 28) == NONE32
+            && covering_signature(in ck, 47) == 0
+            && covering_signature(in ck, 48) == NONE32
+    }
+
+    fn test_expression_retries_reset_only_their_body() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        for i in 0..4 {
+            let id = push_ex(inout ck, blank(E_NAME, i, i +% 1));
+            let _ = ck.ex_types.try_set(w(id), id);
+            let _ = ck.field_base_types.try_set(w(id), id);
+            let _ = ck.frozen_facts.try_set(w(id), FROZEN_MUTABLE_PLACE);
+            let _ = ck.shared_view_args.try_set(w(id), true);
+        }
+        clear_expression_facts(inout ck, 1, 3);
+        for i in 0..4 {
+            let cleared = i == 1 || i == 2;
+            let ty = if cleared { NONE32 } else { n32(i) };
+            if u32_at(in ck.ex_types, i) != ty
+                || u32_at(in ck.field_base_types, i) != ty
+                || (u8_at(in ck.frozen_facts, i) == FROZEN_UNKNOWN) != cleared
+                || ck.shared_view_args.try_get(i).unwrap_or(false) == cleared
+            {
+                return false;
+            }
+        }
+        clear_expression_facts(inout ck, 0, 4);
+        u32_at(in ck.ex_types, 0) == NONE32 && u32_at(in ck.ex_types, 3) == NONE32
+    }
 }

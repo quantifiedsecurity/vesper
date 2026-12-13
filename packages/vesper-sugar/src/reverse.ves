@@ -12,7 +12,7 @@ use @vesper/front::kinds::{
 use @vesper/front::parse::{precedence};
 use @vesper/front::tree::{NodeKind};
 use self::driver::{
-    Cst, HelperAlias, Imports, St, call_node, children_of, definition_header, expand_bounded,
+    Cst, Ex, HelperAlias, Imports, St, call_node, children_of, definition_header, expand_metered,
     imports_none, leaf_e, leaf_k, leaf_is, leaf_s, n_end, n_start, node_at, parse_bootstrap,
     range_of, reverse_authored_capture, reverse_enclosed_resume, reverse_expanded_capture,
     reverse_hole, reverse_region, reverse_region_bounds, reverse_region_count, sig_start,
@@ -1730,6 +1730,23 @@ fn substitute(
     result
 }
 
+// The caller has already reserved the full allowance. Recycle only work
+// left after a successful bounded expansion. An exhausted or rejected
+// expansion cannot make more work available to the search.
+fn replay_probe(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    budget: u64,
+    inout unused: u64
+) -> Ex {
+    let mut remaining = budget;
+    let expanded = expand_metered(in source, in imports, false, inout remaining);
+    if !expanded.diag.failed {
+        unused = add(unused, remaining);
+    }
+    expanded
+}
+
 fn tail_roundtrip(
     in source: ChunkSeq[u8],
     in tokens: Toks,
@@ -1737,11 +1754,30 @@ fn tail_roundtrip(
     in rule: Rule,
     in fold: TailFold,
     start: u64,
+    in matches: ChunkSeq[ReverseSugarMatch],
+    inout unused: u64,
     inout work: u64
 ) -> bool {
     let budget = probe_budget(source.len());
     if !spend(inout work, add(budget, budget)) {
         return false;
+    }
+    // Different tail rules can propose the very same call. The complete
+    // invocation has already replayed under these imports, and record_match
+    // would discard this exact duplicate. Keep the reservation until all
+    // alternatives at the site have been considered.
+    for prior in matches.as_slice() {
+        if prior.start == start && prior.end == fold.end {
+            if !spend(inout work, add(rule.name.len(), fold.replacement.len())) {
+                return false;
+            }
+            if prior.name.as_slice().eq(in rule.name.as_slice())
+                && prior.replacement.as_slice().eq(in fold.replacement.as_slice())
+            {
+                unused = add(unused, add(budget, budget));
+                return false;
+            }
+        }
     }
     for i in 0..len(in tokens) {
         if text_is(in source, in tokens, i, in fold.binder.as_slice()) {
@@ -1749,7 +1785,7 @@ fn tail_roundtrip(
         }
     }
     let updated = substitute(in source, start, fold.end, in fold.replacement);
-    let after = expand_bounded(in updated, in imports, false, budget);
+    let after = replay_probe(in updated, in imports, budget, inout unused);
     if after.diag.failed || !after.changed || !spend(inout work, after.state.src.len()) {
         return false;
     }
@@ -1778,10 +1814,12 @@ fn tail_roundtrip(
         }
     }
     if !found {
+        // A different rule won. Its reference never ran.
+        unused = add(unused, budget);
         return false;
     }
     let canonical = substitute(in source, start, fold.end, in fold.canonical);
-    let reference = expand_bounded(in canonical, in imports, false, budget);
+    let reference = replay_probe(in canonical, in imports, budget, inout unused);
     !reference.diag.failed
         && spend(inout work, reference.state.src.len())
         && tail_tokens_match(
@@ -1801,6 +1839,8 @@ fn tail_match(
     in rule: Rule,
     in fold: TailFold,
     first: u64,
+    in matches: ChunkSeq[ReverseSugarMatch],
+    inout unused: u64,
     inout work: u64
 ) -> Option[ReverseSugarMatch] {
     let replacement = match reverse_tokens(in fold.replacement) {
@@ -1818,6 +1858,8 @@ fn tail_match(
             in rule,
             in fold,
             tok_s(in tokens, first),
+            in matches,
+            inout unused,
             inout work
         )
     {
@@ -2210,7 +2252,7 @@ fn full_roundtrip(
     updated.extend(in source[0..start]);
     updated.extend(in replacement.as_slice());
     updated.extend(in source[end..source.len()]);
-    let after = expand_bounded(in updated, in imports, false, budget);
+    let after = replay_probe(in updated, in imports, budget, inout work);
     if after.diag.failed || !after.changed || !spend(inout work, after.state.src.len()) {
         return false;
     }
@@ -3051,6 +3093,65 @@ fn possible_head(in rule: Rule, head: u8) -> bool {
     true
 }
 
+// Literal tokens and named captures each consume one token, including
+// repeated uses. Stop at the first variable-width capture. Helper aliases
+// can replace a whole qualified path, and an expression
+// can be wrapped in parentheses or a block of memoizing let bindings. Leave
+// these cases to the full matcher, including all hygienic name checks.
+fn literal_head_possible(
+    in rule: Rule,
+    in tokens: Toks,
+    first: u64,
+    stop: u64,
+    inout work: u64
+) -> bool {
+    if rule.tail != 0 {
+        return true;
+    }
+    if rule.expression
+        && (kind(in tokens, first) == k_l_paren()
+            || (rule.checked_candidate
+                && kind(in tokens, first) == k_l_brace()
+                && kind(in tokens, inc(first)) == k_let()
+                && kind(in tokens, add(first, 2)) == k_lower()
+                && kind(in tokens, add(first, 3)) == k_eq()))
+    {
+        return true;
+    }
+    let mut at: u64 = 0;
+    let mut token = first;
+    while at < len(in rule.tt) {
+        if !spend(inout work, 1) {
+            return false;
+        }
+        let expected = kind(in rule.tt, at);
+        if expected == k_dollar() {
+            if rule.unwind_scope {
+                return true;
+            }
+            if !spend(inout work, rule.holes.len()) {
+                return false;
+            }
+            let slot = find_hole(in rule, inc(at), false);
+            let sort = hole_at(in rule.holes, slot).sort;
+            if !named_hole(sort) {
+                return true;
+            }
+            if token >= stop || !named_capture(sort, kind(in tokens, token)) {
+                return false;
+            }
+            at = add(at, 2);
+        } else {
+            if token >= stop || kind(in tokens, token) != expected {
+                return false;
+            }
+            at = inc(at);
+        }
+        token = inc(token);
+    }
+    token == stop
+}
+
 fn scan_with_imports(
     in source: ChunkSeq[u8],
     in imports: Imports,
@@ -3143,7 +3244,7 @@ fn scan_with_imports(
         Option::Some(tokens) => tokens,
         Option::None => return result,
     };
-    let before = expand_bounded(in source, in imports, false, budget);
+    let before = replay_probe(in source, in imports, budget, inout left);
     if before.diag.failed || !spend(inout left, before.state.src.len()) {
         if left == 0 {
             exhausted = true;
@@ -3222,6 +3323,25 @@ fn scan_with_imports(
             }
         }
     }
+    // Raw nodes overlap by construction. Index comments once by leaf so
+    // deeply nested expressions never rescan their descendants for trivia.
+    let mut comments = ChunkSeq::new[u32]();
+    if any_head {
+        let leaves = cst.leaves.len();
+        if !spend(inout left, leaves) {
+            exhausted = true;
+            return ChunkSeq::new[ReverseSugarMatch]();
+        }
+        let mut last: u32 = 0;
+        comments.push(last);
+        for leaf in 0..leaves {
+            let k = leaf_k(in cst, leaf);
+            if k == k_comment() || k == k_block_comment() {
+                last = wrapping_u32(inc(leaf));
+            }
+            comments.push(last);
+        }
+    }
     // Preorder reversed puts children before parents. Ranking among candidates
     // for the same span belongs to the lint adapter.
     for n in 0..sites.len() {
@@ -3250,12 +3370,19 @@ fn scan_with_imports(
                 continue;
             }
         }
-        if width == 0 || width > MAX_FOLD_BYTES || !spend(inout left, width) {
+        if width == 0
+            || width > MAX_FOLD_BYTES
+            || !spend(inout left, if any_head { 1 } else { width })
+        {
             continue;
         }
         if site.raw_node != NO_NODE {
             let node = node_at(in cst, site.raw_node);
-            if has_comment(in cst, widen_u64(node.lo), widen_u64(node.hi)) {
+            let lo = widen_u64(node.lo);
+            let hi = widen_u64(node.hi);
+            if (any_head && comments.try_get(lo) != comments.try_get(hi))
+                || (!any_head && has_comment(in cst, lo, hi))
+            {
                 continue;
             }
         }
@@ -3266,6 +3393,10 @@ fn scan_with_imports(
         {
             continue;
         }
+        // Reserve both expansions independently for every competing
+        // tail rule at this site. Only a complete ranking may release
+        // unused work to the next site.
+        let mut unused: u64 = 0;
         for r in 0..rules.len() {
             if !spend(inout left, 1) || result.len() >= MAX_MATCHES {
                 exhausted = true;
@@ -3277,6 +3408,17 @@ fn scan_with_imports(
                         continue;
                     }
                     if selected.len() != 0 && !possible_head(in in_rule, kind(in tokens, first)) {
+                        continue;
+                    }
+                    if helpers.len() == 0
+                        && !literal_head_possible(
+                            in in_rule,
+                            in tokens,
+                            first,
+                            if in_rule.semi { inc(stop) } else { stop },
+                            inout left
+                        )
+                    {
                         continue;
                     }
                     if !spend(inout left, width) {
@@ -3318,6 +3460,8 @@ fn scan_with_imports(
                                     in in_rule,
                                     in fold,
                                     token,
+                                    in result,
+                                    inout unused,
                                     inout left
                                 ) {
                                     record_match(inout result, sink found);
@@ -3367,6 +3511,8 @@ fn scan_with_imports(
                                 in in_rule,
                                 in fold,
                                 first,
+                                in result,
+                                inout unused,
                                 inout left
                             ) {
                                 record_match(inout result, sink found);
@@ -3490,6 +3636,9 @@ fn scan_with_imports(
                 },
                 Option::None => {},
             }
+        }
+        if left != 0 {
+            left = add(left, unused);
         }
     }
     if left == 0 {
@@ -4402,6 +4551,40 @@ test {
         }
     }
 
+    fn accepts_head(in rule: Rule, in text: Str) -> bool {
+        let input = source(in text);
+        let tokens = match reverse_tokens(in input) {
+            Option::Some(tokens) => tokens,
+            Option::None => return false,
+        };
+        let mut work = DEFAULT_REVERSE_WORK;
+        literal_head_possible(in rule, in tokens, 0, len(in tokens), inout work)
+    }
+
+    fn test_named_capture_prefixes_reject_only_impossible_sites() -> bool {
+        let code = source(
+            in "sugar twice: expr { rule (twice($f:ident, $x:expr)) => { $f($f($x)) } }"
+        );
+        let cst = match parse_bootstrap(in code, false) {
+            Option::Some(cst) => cst,
+            Option::None => return false,
+        };
+        let mut rules = ChunkSeq::new[Rule]();
+        let mut nodes = ChunkSeq::new[u64]();
+        let mut work = DEFAULT_REVERSE_WORK;
+        collect_local_rules(in code, in cst, inout rules, inout nodes, true, inout work);
+        let rule = match rules.pop() {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        accepts_head(in rule, in "call(call(first + second))")
+            && accepts_head(in rule, in "(call(call(first)))")
+            && !accepts_head(in rule, in "call.field(first)")
+            && !accepts_head(in rule, in "call(call.field(first))")
+            && !accepts_head(in rule, in "call(1)")
+            && !accepts_head(in rule, in "call")
+    }
+
     fn test_checked_candidate_inverts_two_pipeline_sequences() -> bool {
         let declaration = source(
             in "sugar pipe_at: infix(`|>`, pipeline, left) { rule ($value:expr |> $callee:ident($..before:args, _, $..after:args)) => { { let piped = $value; $callee($..before, piped, $..after) } } }"
@@ -4967,6 +5150,50 @@ test {
             && unrelated.len() == 0
             && exhausted
             && partial.len() == 0
+    }
+
+    fn test_prospective_tail_import_replays_each_distinct_site() -> bool {
+        let decl = source(
+            in "pub sugar guard: stmt { rule (guard let Option::Some($name:ident) = $rhs:expr else { return $error:expr; }; $..rest:stmts) => { let $name = match $rhs { Option::Some(payload) => payload, Option::None => { return $error; }, }; $..rest } rule (guard let $pat:pat = $rhs:expr else $diverge:block; $..rest:stmts) => { match $rhs { $pat => { $..rest }, _ => { let rejected: Never = $diverge; rejected }, } } }"
+        );
+        let input = source(
+            in "fn head(in s: Slice[u64]) -> u64 { let a = match s.try_get(0) { Option::Some(v) => v, Option::None => { return 1; }, }; a } fn second(in s: Slice[u64]) -> u64 { let b = match s.try_get(1) { Option::Some(w) => w, Option::None => { return 2; }, }; b }"
+        );
+        let work = reverse_declaration_import_work(in decl, input.len(), probe_budget(input.len()));
+        let mut defs = ChunkSeq::new[self::driver::PackageSugarDefinition]();
+        defs.push(
+            self::driver::PackageSugarDefinition {
+                module_index: 0,
+                name: source(in "guard"),
+                declaration: decl
+            }
+        );
+        let mut bindings = ChunkSeq::new[self::driver::PackageSugarBinding]();
+        bindings.push(
+            self::driver::PackageSugarBinding {
+                module_index: 1,
+                alias: source(in "guard"),
+                definition: 0
+            }
+        );
+        let Option::Some(imports) = self::driver::plan_bootstrap_sugars(
+            1,
+            2,
+            in defs,
+            in bindings
+        ) else {
+            return false;
+        };
+        let mut exhausted = false;
+        let matches = reverse_candidates_bounded(
+            in input,
+            in imports,
+            in ChunkSeq::new[HelperAlias](),
+            in "guard".as_bytes(),
+            work,
+            inout exhausted
+        );
+        !exhausted && matches.len() == 2
     }
 
     fn test_decline_tie_beyond_rule_limit() -> bool {

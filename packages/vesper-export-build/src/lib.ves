@@ -1833,16 +1833,55 @@ pub fn foreign_inputs(
     }
 }
 
+fn mentions_vsys(in source: ChunkSeq[u8]) -> bool {
+    for i in 0..source.len() {
+        if starts_with_at(in source, i, "vsys") {
+            return true;
+        }
+    }
+    false
+}
+
+// Inline imports of the root module as the native build reads them. The
+// ordinary Bridge checker only checks direct handlers: never silently
+// downgrade an isolated import or link to the direct tier.
+pub fn direct_inline_sources(
+    in source: ChunkSeq[u8],
+    in triple: Slice[u8]
+) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    if !mentions_vsys(in source) {
+        return Option::Some(ChunkSeq::new[ChunkSeq[u8]]());
+    }
+    let target = target_of(in triple)?;
+    let none = ChunkSeq::new[u8]();
+    let dump = directives_text(in source, in target.triple, in target.abi, in none);
+    let plain = plain_directives(in dump)?;
+    for link in plain.links.as_slice() {
+        if link.handler == HANDLER_ISOLATED {
+            return Option::None;
+        }
+    }
+    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    for body in plain.inline.as_slice() {
+        if body.handler != HANDLER_DIRECT {
+            return Option::None;
+        }
+        let mut copy = ChunkSeq::new[u8]();
+        copy.extend(in body.body.as_slice());
+        texts.push(sink copy);
+    }
+    Option::Some(texts)
+}
+
 pub fn foreign_inputs_with_discovery(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     in triple: Slice[u8],
     inout discovered: Option[PackageGraph]
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
-    let mut r#out = ChunkSeq::new[ForeignSource]();
     let target = match target_for(in os, in triple) {
         Option::Some(t) => t,
-        Option::None => return Option::Some(r#out),
+        Option::None => return Option::Some(ChunkSeq::new[ForeignSource]()),
     };
     let mut root_path = ChunkSeq::new[u8]();
     root_path.extend(in root_dir);
@@ -1857,6 +1896,42 @@ pub fn foreign_inputs_with_discovery(
             Option::None => return Option::None,
         },
     };
+    foreign_inputs_of(in root_dir, in target, in source, inout discovered)
+}
+
+// The overlay lives only in the loader. Reopening src/lib.ves here would
+// miss inline imports on the selected platform, or inspect stale directives.
+pub fn lint_foreign_inputs(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in triple: Slice[u8],
+    in source: ChunkSeq[u8],
+    inout discovered: Option[PackageGraph]
+) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+    let descriptors = @vesper/stage2::loader::lint_has_descriptors(in discovered)?;
+    if !descriptors && !mentions_vsys(in source) {
+        return Option::Some(ChunkSeq::new[ForeignSource]());
+    }
+    // A WASI driver with no native target selected reads the reference
+    // descriptors, just like graph_vsys_sources. An explicit target must
+    // have a matching descriptor ABI.
+    let target = if triple.len() != 0 {
+        target_of(in triple)?
+    } else if os.len() == 0 {
+        target_of(in LINUX_X86_64.as_bytes())?
+    } else {
+        host_target_of(in os)?
+    };
+    foreign_inputs_of(in root_dir, in target, in source, inout discovered)
+}
+
+fn foreign_inputs_of(
+    in root_dir: Slice[u8],
+    in target: Target,
+    in source: ChunkSeq[u8],
+    inout discovered: Option[PackageGraph]
+) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+    let mut r#out = ChunkSeq::new[ForeignSource]();
     let none = ChunkSeq::new[u8]();
     let dump = directives_text(in source, in target.triple, in target.abi, in none);
     let plain = match plain_directives(in dump) {

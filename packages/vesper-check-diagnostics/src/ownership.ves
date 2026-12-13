@@ -11,8 +11,8 @@
 use @vesper/check-core-typing::exprs::{
     region_block, Arg, Ck, Ex, MethodRange, LET_VIEW_BLOCK_END, SELF_SOURCE_WIDTH, LET_VIEW_LET_END,
     LET_VIEW_NAME, LET_VIEW_PAT_END, LET_VIEW_PAT_START, LET_VIEW_PLACE, LET_VIEW_WIDTH,
-    answered_diagnostic, answered_function, ex_site, field_path, fn_index, place_of, index_spans,
-    first_span, SpanIndex
+    answered_diagnostic, answered_function, covering_signature, ex_site, field_path, fn_index,
+    match_guard, place_of, index_spans, first_span, SpanIndex
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic, is_vector_store};
 use @vesper/check-core-typing::methods::{
@@ -29,9 +29,9 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    SPAN_WIDTH, drain_checkpoint, FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_MOVE,
-    FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_OVERLAP,
-    FINDING_PROJECTION_MISMATCH, FINDING_PROJECTION_OUTSIDE, FINDING_SHARED_WRITE,
+    SPAN_WIDTH, drain_checkpoint, FINDING_BORROWED_MOVE, FINDING_GUARD, FINDING_LOAN,
+    FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED, FINDING_NESTED_LOAN,
+    FINDING_OVERLAP, FINDING_PROJECTION_MISMATCH, FINDING_PROJECTION_OUTSIDE, FINDING_SHARED_WRITE,
     FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, VIEW_SOURCE_WRITTEN, builtin_receiver,
     copy_slice_iter, ex_type, failing_operations, iterated_place, known_scalar, lent_iter,
     lent_seq_place, linear_facts, linear_function, linear_proof, loop_place_touched, marked,
@@ -91,6 +91,73 @@ const P_IN: u8 = 0;
 const P_INOUT: u8 = 1;
 const P_SINK: u8 = 2;
 
+// The guard's environment is discarded before the successful arm runs.
+// A write or move of an existing binding therefore gives one E0215 for
+// the guard. Resolve by declaration site: a variable introduced inside the
+// guard is not a change to its environment on entry.
+fn guard_findings(
+    in ck: Ck,
+    in writes: ChunkSeq[Write],
+    inout found: ChunkSeq[FailUnwind]
+) -> bool {
+    if writes.len() == 0 {
+        return true;
+    }
+    for i in 0..ck.arms.len() {
+        let arm = match ck.arms.try_get(i) {
+            Option::Some(arm) => arm,
+            Option::None => return false,
+        };
+        if match_guard(in ck, arm.body) == NONE32 {
+            continue;
+        }
+        let guard = ck.ex(ck.ex(arm.body).x);
+        for write in writes.as_slice() {
+            if write.start < guard.start || write.end > guard.end || write.root == NONE32 {
+                continue;
+            }
+            if write.site >= guard.start && write.site < guard.end {
+                continue;
+            }
+            if write.assumed || write.site >= guard.end {
+                return false;
+            }
+            // A nested clause, closure, or guarded arm may use a private
+            // copy of this environment. Its writes cannot be attributed
+            // to this guard by span alone.
+            let scope = covering_signature(in ck, guard.start);
+            if scope == NONE32 || scope != covering_signature(in ck, write.start) {
+                return false;
+            }
+            for nested in ck.exs.as_slice() {
+                if nested.start >= guard.start
+                    && nested.end <= guard.end
+                    && nested.start <= write.start
+                    && nested.end >= write.end
+                    && (nested.kind == E_CLOSURE
+                        || nested.kind == E_HANDLE
+                        || nested.kind == E_MATCH)
+                {
+                    return false;
+                }
+            }
+            found.push(FailUnwind {
+                kind: FINDING_GUARD,
+                effect: NONE32,
+                start: guard.start,
+                end: guard.end,
+                name: write.root,
+                binding_start: write.site,
+                binding_end: write.site,
+                use_start: write.start,
+                use_end: write.end
+            });
+            break;
+        }
+    }
+    true
+}
+
 // The reasons `maybe_ownership_error` declines for.
 const OWNERSHIP_PARAMETER: Str = "ownership-parameter";
 const OWNERSHIP_LINEAR: Str = "ownership-linear";
@@ -125,6 +192,9 @@ const ROW_FUNCTION: u8 = 70;
 // An `inout` write of the place rooted at `root`, at `start..end`.
 copy struct Write {
     root: u32,
+    // A receiver borrow retains its call so that a confirmed builtin
+    // mutation can point at the receiver's original place.
+    receiver_call: u32,
     start: u64,
     end: u64,
     // A move of the place, not a write or an `inout` loan.
@@ -291,6 +361,20 @@ fn call_type_is_hole(in ck: Ck, ex: Ex) -> bool {
 // The pass of argument `i` of the call `ex`.
 fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
     let callee = ck.ex(ex.x);
+    // An unqualified call can resolve to a local function value even
+    // when the module has a helper with the same name. Its own checked
+    // signature determines which arguments it borrows.
+    if callee.kind == E_NAME && ex_site(in ck, ex.x) != NONE64 {
+        let ty = ex_type(in ck, ex.x);
+        if ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn {
+            if arg.explicit {
+                return arg.pass;
+            }
+            if i < widen_u64(ck.ctx.types.node(ty).n) {
+                return ck.ctx.types.param_pass(ty, i);
+            }
+        }
+    }
     // A slice store lends its slice `inout` even where the source says
     // otherwise (`vector_slice_io`: E0308 rejects the spelling).
     if i == 0
@@ -356,6 +440,23 @@ fn borrowed_param(
     lent: bool,
     copy_ok: bool
 ) -> bool {
+    borrowed_param_site(inout ck, in user, in spans, at, name, NONE64, lent, copy_ok)
+}
+
+// A binding introduced by a pattern or a local declaration can shadow a
+// borrowed parameter. A move through that binding is a parameter move
+// only when the use resolves to the parameter's declaration site. Retain
+// the conservative name check when core typing could not resolve a site.
+fn borrowed_param_site(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: FunctionSpans,
+    at: u64,
+    name: u32,
+    site: u64,
+    lent: bool,
+    copy_ok: bool
+) -> bool {
     let (lo, hi) = function_at(in spans, at);
     let mut link = first_param(in spans, name);
     while link != NONE64 {
@@ -369,7 +470,7 @@ fn borrowed_param(
         if p.start < lo || p.end > hi {
             continue;
         }
-        if p.name != name {
+        if p.name != name || (site != NONE64 && p.start != site) {
             continue;
         }
         if p.pass == P_INOUT && lent {
@@ -410,6 +511,111 @@ fn lent_param(
         }
     }
     false
+}
+
+// A literal directly supplied to a resolved, unprojected, non-copy
+// function parameter passed `in` is lent for the duration of this call
+// (§4.2). A local callable with the same spelling, an escaping literal
+// or a sink argument does not prove that lifetime.
+fn lent_literal_call(in ck: Ck, literal: u32) -> u32 {
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        if ck.ex_kind(id) != E_CALL {
+            continue;
+        }
+        let call = ck.ex(id);
+        for k in 0..widen_u64(call.n) {
+            let arg = arg_at(in ck, wrapping_add(widen_u64(call.a), k));
+            if arg.expr != literal {
+                continue;
+            }
+            let callee = ck.ex(call.x);
+            if callee.kind != E_NAME
+                || ex_site(in ck, call.x) != NONE64
+                || (arg.explicit && arg.pass != P_IN)
+            {
+                return NONE32;
+            }
+            let f = fn_index(in ck, callee.x);
+            if f == NONE32 || param_pass(in ck, f, k) != P_IN {
+                return NONE32;
+            }
+            let sig = ck.fsig(f);
+            let param = ck.param(wrapping_add(widen_u64(sig.param_start), k));
+            if param.projections != 0 || param.ty == NONE32 {
+                return NONE32;
+            }
+            let ty = ck.ctx.types.node(param.ty);
+            if ty.kind == TyKind::Fn && ty.mode != TyMode::Copy {
+                return id;
+            }
+            return NONE32;
+        }
+    }
+    NONE32
+}
+
+// A borrowed callback may be called from a lent literal. Prove each
+// occurrence is a direct call of this exact parameter, and exclude a
+// competing use in the enclosing call or capture by a nested closure.
+fn lent_callback_read(
+    in ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: FunctionSpans,
+    in uses: NameUses,
+    literal: u32,
+    name: u32
+) -> bool {
+    let closure = ck.ex(literal);
+    let (lo, hi) = function_at(in spans, closure.start);
+    let mut site = NONE64;
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start < lo || p.end > hi || p.name != name || !marked(in user, wrapping_u32(i)) {
+            continue;
+        }
+        if site != NONE64 || p.pass != P_IN || p.projections != 0 || p.ty == NONE32 {
+            return false;
+        }
+        let ty = ck.ctx.types.node(p.ty);
+        if ty.kind != TyKind::Fn || ty.mode == TyMode::Copy {
+            return false;
+        }
+        site = p.start;
+    }
+    if site == NONE64 {
+        return false;
+    }
+    let parent = lent_literal_call(in ck, literal);
+    if parent == NONE32 {
+        return false;
+    }
+    let call = ck.ex(parent);
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        if id != literal
+            && (ck.ex_kind(id) == E_CLOSURE || ck.ex_kind(id) == E_HANDLE)
+            && within(ck.ex(id), closure)
+        {
+            return false;
+        }
+    }
+    let mut found = false;
+    let mut id = uses.heads.try_get(widen_u64(name)).unwrap_or(NONE32);
+    while id != NONE32 {
+        let occurrence = ck.ex(id);
+        if within(occurrence, call) {
+            if !within(occurrence, closure)
+                || ex_site(in ck, id) != site
+                || call_of_callee(in ck, id) == NONE32
+            {
+                return false;
+            }
+            found = true;
+        }
+        id = u32_at(in uses.next, widen_u64(id));
+    }
+    found
 }
 
 // The call whose callee is the expression `e`, or NONE32.
@@ -506,8 +712,57 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
     false
 }
 
-// A lent element is an implicit borrowed parameter. A direct move to a
-// sink reports E0305 at the use and points back to the loop pattern.
+// The complete place moved to a local binding. A field read has a
+// type on the last projection, not necessarily on the root expression.
+fn lent_initializer(inout ck: Ck, root: u32) -> u32 {
+    for i in 0..ck.stmts.len() {
+        if let Option::Some(stmt) = ck.stmts.try_get(i) {
+            if !stmt.is_let || ck.pats.pat(stmt.pat).kind != PAT_BIND {
+                continue;
+            }
+            let mut at = stmt.value;
+            while ck.ex_kind(at) == E_FIELD {
+                at = ck.ex(at).x;
+            }
+            if at == root {
+                let ty = ex_type(in ck, stmt.value);
+                if ty != NONE32 && mode_at(inout ck, ty, ck.ex(at).start) == TyMode::Affine {
+                    return stmt.value;
+                }
+            }
+        }
+    }
+    NONE32
+}
+
+// Only a resolved inout receiver proves a write. The conservative
+// receiver_pass fallback for an unknown builtin is not evidence.
+fn lent_receiver_write(inout ck: Ck, root: u32) -> bool {
+    let ty = ex_type(in ck, root);
+    if ty == NONE32 {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let call = ck.ex(wrapping_u32(i));
+        if call.kind != E_CALL {
+            continue;
+        }
+        let callee = ck.ex(call.x);
+        if callee.kind == E_FIELD && callee.x == root {
+            let resolved = answered_function(in ck, call.start, call.end);
+            let method = if resolved != NONE32 {
+                resolved
+            } else {
+                inherent_index(inout ck, ty, callee.y)
+            };
+            return method != NONE32 && param_pass(in ck, method, 0) == P_INOUT;
+        }
+    }
+    false
+}
+
+// A lent element is an implicit shared parameter. Its declaration
+// span is the loop pattern for both moves (E0305) and writes (E0307).
 fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     let binding = match ck.pat_extras.try_get(widen_u64(ex.y)) {
         Option::Some(x) => x,
@@ -534,13 +789,30 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind
             return false;
         }
         if !borrowed_position(inout ck, wrapping_u32(i)) {
-            if access_pass(inout ck, wrapping_u32(i)) != P_SINK
+            let index = wrapping_u32(i);
+            let site = ex_site(in ck, index);
+            if (site != NONE64 && site != binding.start)
                 || bound_inside(in ck, name, NONE64, body.start, body.end)
                 || named_after(in ck, name, occurrence.end, body.end)
             {
                 return false;
             }
-            found.push(borrowed_move_finding(occurrence, name, binding.start, binding.end));
+            let pass = access_pass(inout ck, index);
+            if pass == P_SINK {
+                found.push(borrowed_move_finding(occurrence, name, binding.start, binding.end));
+            } else if pass == P_INOUT && lent_receiver_write(inout ck, index) {
+                let mut write = borrowed_move_finding(occurrence, name, binding.start, binding.end);
+                write.kind = FINDING_SHARED_WRITE;
+                found.push(write);
+            } else {
+                let place = lent_initializer(inout ck, index);
+                let mut path = ChunkSeq::new[u32]();
+                if place == NONE32 || place_of(in ck, place, inout path) != name {
+                    return false;
+                }
+                let full = place_name(inout ck, name, in path);
+                found.push(borrowed_move_finding(ck.ex(place), full, binding.start, binding.end));
+            }
             moved = true;
         }
     }
@@ -1160,8 +1432,8 @@ fn disjoint_args(
 // of an `inout` argument, so a later argument that only reads the place does
 // not conflict with it; a move, an `inout` lend or a `sink`/`inout` method
 // receiver does, and answers false.
-fn reads_only(inout ck: Ck, root: u32, e: u32) -> bool {
-    reads_only_in(inout ck, root, e, false)
+fn reads_only(inout ck: Ck, in uses: NameUses, root: u32, e: u32) -> bool {
+    reads_only_in(inout ck, in uses, root, e, false)
 }
 
 // `reads_only`; `temporary`: the expression is an argument of a call whose
@@ -1178,18 +1450,24 @@ fn scalar_value(inout ck: Ck, ty: u32) -> bool {
     node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name)
 }
 
-fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
+fn reads_only_in(inout ck: Ck, in uses: NameUses, root: u32, e: u32, temporary: bool) -> bool {
     let ex = ck.ex(e);
-    if !names_inside(in ck, root, ex.start, ex.end) {
+    if !indexed_name_inside(in ck, in uses, root, ex.start, ex.end) {
         return true;
     }
     if ex.kind == E_BINARY {
-        return reads_only_in(inout ck, root, ex.x, temporary)
-            && reads_only_in(inout ck, root, ex.z, temporary);
+        return reads_only_in(inout ck, in uses, root, ex.x, temporary)
+            && reads_only_in(inout ck, in uses, root, ex.z, temporary);
     }
     if ex.kind == E_STRUCT {
         for k in 0..widen_u64(ex.n) {
-            if !reads_only_in(inout ck, root, ck.kid(wrapping_add(widen_u64(ex.a), k)), temporary) {
+            if !reads_only_in(
+                inout ck,
+                in uses,
+                root,
+                ck.kid(wrapping_add(widen_u64(ex.a), k)),
+                temporary
+            ) {
                 return false;
             }
         }
@@ -1204,7 +1482,7 @@ fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
         }
         let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
         return field_chain(in ck, e, inout path) != NONE32
-            || reads_only_in(inout ck, root, ex.x, temporary);
+            || reads_only_in(inout ck, in uses, root, ex.x, temporary);
     }
     if ex.kind != E_CALL {
         return false;
@@ -1227,11 +1505,13 @@ fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
         }
         let mut receiver: ChunkSeq[u32] = ChunkSeq::new[u32]();
         if field_chain(in ck, callee.x, inout receiver) == NONE32
-            && !reads_only_in(inout ck, root, callee.x, true)
+            && !reads_only_in(inout ck, in uses, root, callee.x, true)
         {
             return false;
         }
-    } else if callee.kind != E_NAME || names_inside(in ck, root, callee.start, callee.end) {
+    } else if callee.kind != E_NAME
+        || indexed_name_inside(in ck, in uses, root, callee.start, callee.end)
+    {
         return false;
     }
     for k in 0..widen_u64(ex.n) {
@@ -1240,7 +1520,7 @@ fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
             continue;
         }
         let a = ck.ex(arg.expr);
-        if !names_inside(in ck, root, a.start, a.end) {
+        if !indexed_name_inside(in ck, in uses, root, a.start, a.end) {
             continue;
         }
         // A `copy` value passed `sink` is read, not moved.
@@ -1250,7 +1530,7 @@ fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
         }
         let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
         if field_chain(in ck, arg.expr, inout chain) == NONE32
-            && !reads_only_in(inout ck, root, arg.expr, independent)
+            && !reads_only_in(inout ck, in uses, root, arg.expr, independent)
         {
             return false;
         }
@@ -1258,11 +1538,56 @@ fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
     true
 }
 
+// A reverse construction keeps references to each interned name in arena
+// order. Generated spans may overlap source spans or belong to a different
+// function, so retain every reference and still check the exact range.
+struct NameUses {
+    heads: ChunkSeq[u32],
+    next: ChunkSeq[u32]
+}
+
+fn name_uses(in ck: Ck) -> NameUses {
+    let mut heads = ChunkSeq::new[u32]();
+    let mut next = ChunkSeq::new[u32]();
+    heads.resize(ck.ctx.names.len(), NONE32);
+    next.resize(ck.exs.len(), NONE32);
+    let mut at = ck.exs.len();
+    while at != 0 {
+        at = at -% 1;
+        let e = wrapping_u32(at);
+        if ck.ex_kind(e) == E_NAME {
+            let key = widen_u64(ck.ex_x(e));
+            let prior = heads.try_get(key).unwrap_or(NONE32);
+            let linked = next.try_set(at, prior);
+            let entered = heads.try_set(key, e);
+        }
+    }
+    NameUses { heads: heads, next: next }
+}
+
+// Look only at references to this root. Span containment is still
+// checked for every candidate, including duplicate and generated spans.
+// An unresolved or newly interned name is outside this snapshot.
+fn indexed_name_inside(in ck: Ck, in uses: NameUses, root: u32, start: u64, end: u64) -> bool {
+    if widen_u64(root) >= uses.heads.len() {
+        return names_inside(in ck, root, start, end);
+    }
+    let mut id = u32_at(in uses.heads, widen_u64(root));
+    while id != NONE32 {
+        if ck.ex_start(id) >= start && ck.ex_end(id) <= end {
+            return true;
+        }
+        id = u32_at(in uses.next, widen_u64(id));
+    }
+    false
+}
+
 // Whether an expression inside `start..end` names `root` other than within an
 // argument of `call` that is a view disjoint from argument `i`, or that only
 // reads it.
 fn names_outside_views(
     inout ck: Ck,
+    in uses: NameUses,
     in proj: Projections,
     root: u32,
     start: u64,
@@ -1271,17 +1596,14 @@ fn names_outside_views(
     call_id: u32,
     i: u64
 ) -> bool {
-    let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
-    loop {
-        if next == NONE32 {
-            break;
-        }
-        let k = next;
-        next = u32_at(in ck.name_previous, widen_u64(k));
-        if ck.ex_start(k) < start || ck.ex_end(k) > end {
+    let mut cursor = uses.heads.try_get(widen_u64(root)).unwrap_or(NONE32);
+    while cursor != NONE32 {
+        let id = cursor;
+        cursor = u32_at(in uses.next, widen_u64(id));
+        if ck.ex_start(id) < start || ck.ex_end(id) > end {
             continue;
         }
-        let name = ck.ex(k);
+        let name = ck.ex(id);
         let mut covered = false;
         for j in 0..widen_u64(call.n) {
             if j == i {
@@ -1300,7 +1622,7 @@ fn names_outside_views(
                 && name.end <= inside.end
                 && (disjoint_args(inout ck, in proj, call, call_id, i, j)
                     || (arg_pass(inout ck, call, j, arg) != P_INOUT
-                        && reads_only(inout ck, root, arg.expr)
+                        && reads_only(inout ck, in uses, root, arg.expr)
                         && (j > i
                             || (place_root(in ck, arg.expr) == NONE32
                                 && scalar_value(inout ck, ex_type(in ck, arg.expr))))))
@@ -1439,12 +1761,12 @@ fn span_reads_only(inout ck: Ck, root: u32, lo: u64, hi: u64) -> bool {
 }
 
 // Whether the view bound expression `bound` (if any) names the binding `root`.
-fn bound_names(in ck: Ck, bound: u32, root: u32) -> bool {
+fn bound_names(in ck: Ck, in uses: NameUses, bound: u32, root: u32) -> bool {
     if widen_u64(bound) >= ck.exs.len() {
         return false;
     }
     let b = ck.ex(bound);
-    names_inside(in ck, root, b.start, b.end)
+    indexed_name_inside(in ck, in uses, root, b.start, b.end)
 }
 
 // Whether the expression `e` has a resolved copy type.
@@ -1482,12 +1804,54 @@ fn match_borrows_write(inout ck: Ck, scrutinee: u32, wr: Write) -> bool {
     held.len() == 0 || written.len() == 0 || paths_overlap(in held, in written)
 }
 
+// A slice of an independent shared parameter can use the mutable
+// receiver in its bounds. The bounds have already been checked for
+// read-only access. Require two disjoint parameter loans from the same
+// signature, using resolved binding sites so shadowing and local aliases
+// cannot satisfy this proof.
+fn independent_view_parameters(in ck: Ck, receiver: u32, source: u32) -> bool {
+    let write = ck.ex(receiver);
+    let read = ck.ex(source);
+    let owner = covering_signature(in ck, write.start);
+    if owner == NONE32 || owner != covering_signature(in ck, read.start) || write.x == read.x {
+        return false;
+    }
+    let write_site = ex_site(in ck, receiver);
+    let read_site = ex_site(in ck, source);
+    if write_site == NONE64 || read_site == NONE64 || write_site == read_site {
+        return false;
+    }
+    let sig = ck.fsig(owner);
+    let mut mutable = false;
+    let mut shared = false;
+    for i in 0..widen_u64(sig.param_count) {
+        let p = ck.param(widen_u64(sig.param_start) +% i);
+        if p.pass == P_INOUT && p.name == write.x && p.start == write_site {
+            mutable = true;
+        }
+        if p.pass == P_IN
+            && p.name == read.x
+            && p.start == read_site
+            && is_seq_or_slice(in ck, p.ty)
+        {
+            shared = true;
+        }
+    }
+    mutable && shared
+}
+
 // Whether the argument `arg` of a method call on the field place `receiver_id`
 // (`self.durable.m(self.visible[a..b])`) is a field place, or an interval view
-// of one, of the same binding whose path is disjoint from the receiver's, with
-// bounds that do not name the binding. Rust tracks loans by field path, so a
-// disjoint field never conflicts with the reserved receiver.
-fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> bool {
+// of one, disjoint from the reserved receiver. Slice bounds may read the
+// receiver. The underlying view must come from a separate parameter
+// or a disjoint field path of the same binding.
+fn disjoint_field_arg(
+    inout ck: Ck,
+    in uses: NameUses,
+    receiver_id: u32,
+    arg: Ex,
+    arg_id: u32
+) -> bool {
     let mut place_id = arg_id;
     if arg.kind == E_INDEX {
         if arg.y == 0 {
@@ -1495,8 +1859,9 @@ fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> b
         }
         place_id = arg.x;
         let root = place_root(in ck, receiver_id);
-        if bound_names(in ck, arg.z, root) && !reads_only(inout ck, root, arg.z)
-            || bound_names(in ck, arg.b, root) && !reads_only(inout ck, root, arg.b)
+        if bound_names(in ck, in uses, arg.z, root) && !reads_only(inout ck, in uses, root, arg.z)
+            || bound_names(in ck, in uses, arg.b, root)
+                && !reads_only(inout ck, in uses, root, arg.b)
         {
             return false;
         }
@@ -1505,24 +1870,28 @@ fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> b
     let mut arg_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let receiver_root = field_chain(in ck, receiver_id, inout receiver_path);
     let arg_root = field_chain(in ck, place_id, inout arg_path);
-    if receiver_root == NONE32
-        || arg_root == NONE32
-        || receiver_path.len() == 0
-        || arg_path.len() == 0
-    {
+    if receiver_root == NONE32 || arg_root == NONE32 || receiver_path.len() == 0 {
         return false;
     }
     if ck.ex(receiver_root).x != ck.ex(arg_root).x {
-        return false;
+        return arg.kind == E_INDEX
+            && arg_path.len() == 0
+            && independent_view_parameters(in ck, receiver_root, arg_root);
     }
-    ! paths_overlap(in receiver_path, in arg_path)
+    arg_path.len() != 0 && !paths_overlap(in receiver_path, in arg_path)
 }
 
 // Whether the argument `arg` (`arg_id`) of a method call on the field place
 // `receiver_id` is a method call whose `in` receiver is a field place disjoint
 // from it (`self.out.extend(in self.section.as_slice())`) and whose own
 // arguments do not name the binding.
-fn disjoint_method_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> bool {
+fn disjoint_method_arg(
+    inout ck: Ck,
+    in uses: NameUses,
+    receiver_id: u32,
+    arg: Ex,
+    arg_id: u32
+) -> bool {
     if arg.kind != E_CALL {
         return false;
     }
@@ -1540,11 +1909,11 @@ fn disjoint_method_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> 
             continue;
         }
         let x = ck.ex(inner.expr);
-        if names_inside(in ck, root, x.start, x.end) {
+        if indexed_name_inside(in ck, in uses, root, x.start, x.end) {
             return false;
         }
     }
-    disjoint_field_arg(inout ck, receiver_id, ck.ex(callee.x), callee.x)
+    disjoint_field_arg(inout ck, in uses, receiver_id, ck.ex(callee.x), callee.x)
 }
 
 // Whether typing already reported the source argument at `start..end` as a
@@ -1583,6 +1952,7 @@ fn shared_element_view(
 
 fn call_conflicts(
     inout ck: Ck,
+    in uses: NameUses,
     in user: ChunkSeq[u8],
     in spans: FunctionSpans,
     in proj: Projections,
@@ -1614,6 +1984,7 @@ fn call_conflicts(
             let root = place_root(in ck, callee.x);
             writes.push(Write {
                 root: root,
+                receiver_call: e,
                 start: ex.start,
                 end: ex.end,
                 moved: false,
@@ -1627,13 +1998,13 @@ fn call_conflicts(
                     let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
                     if widen_u64(arg.expr) < ck.exs.len() {
                         let a = ck.ex(arg.expr);
-                        if names_inside(in ck, root, a.start, a.end)
+                        if indexed_name_inside(in ck, in uses, root, a.start, a.end)
                             && !self_source(in ck, a.start, a.end)
                             && !sibling_field_query(inout ck, callee.x, a)
-                            && !disjoint_field_arg(inout ck, callee.x, a, arg.expr)
-                            && !disjoint_method_arg(inout ck, callee.x, a, arg.expr)
+                            && !disjoint_field_arg(inout ck, in uses, callee.x, a, arg.expr)
+                            && !disjoint_method_arg(inout ck, in uses, callee.x, a, arg.expr)
                             && !(arg_pass(inout ck, ex, i, arg) != P_INOUT
-                                && reads_only(inout ck, root, arg.expr))
+                                && reads_only(inout ck, in uses, root, arg.expr))
                             && !(place_root(in ck, arg.expr) == NONE32
                                 && !borrows_view(in ck, arg.expr)
                                 && span_reads_only(inout ck, root, a.start, a.end))
@@ -1687,6 +2058,7 @@ fn call_conflicts(
         }
         writes.push(Write {
             root: root,
+            receiver_call: NONE32,
             start: a.start,
             end: a.end,
             moved: false,
@@ -1703,12 +2075,13 @@ fn call_conflicts(
         if callee.kind == E_FIELD
             && lo == ex.start
             && receiver_pass(inout ck, e, ex, callee) == P_IN
-            && disjoint_field_arg(inout ck, arg.expr, ck.ex(callee.x), callee.x)
+            && disjoint_field_arg(inout ck, in uses, arg.expr, ck.ex(callee.x), callee.x)
         {
             scan_lo = ck.ex(callee.x).end;
         }
-        if !pair && names_outside_views(inout ck, in proj, root, scan_lo, a.start, ex, e, i)
-            || !pair && names_outside_views(inout ck, in proj, root, a.end, hi, ex, e, i)
+        if !pair
+            && names_outside_views(inout ck, in uses, in proj, root, scan_lo, a.start, ex, e, i)
+            || !pair && names_outside_views(inout ck, in uses, in proj, root, a.end, hi, ex, e, i)
         {
             return true;
         }
@@ -1741,7 +2114,8 @@ fn shared_write(
     }
     let mut k = ck.next_enclosing(0, ex.start, ex.end);
     while k < ck.exs.len() {
-        if ck.ex_kind(wrapping_u32(k)) == E_MATCH {
+        // A scrutinee acquires its loan before the pattern lends it.
+        if ck.ex_kind(wrapping_u32(k)) == E_MATCH && ck.ex(wrapping_u32(k)).x != place {
             return false;
         }
         k = ck.next_enclosing(wrapping_add(k, 1), ex.start, ex.end);
@@ -1776,6 +2150,55 @@ fn shared_write(
         use_end: target.end
     });
     true
+}
+
+// Whether a `for` around `start..end` iterates a place of `root`. Rust
+// answers a write there with the loop's E0301 beside E0307, which the loop
+// places model only for `ChunkSeq` places.
+fn written_in_loop_over(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
+    let mut k = ck.next_enclosing(0, start, end);
+    while k < ck.exs.len() {
+        let around = ck.ex(wrapping_u32(k));
+        k = ck.next_enclosing(wrapping_add(k, 1), start, end);
+        if around.kind == E_FOR {
+            let mut path = ChunkSeq::new[u32]();
+            if place_of(in ck, around.x, inout path) == root {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Some unclassified builtin calls are conservatively treated as writes
+// while computing loans. Only a known mutable operation or mutable
+// element view is evidence for E0307. Keep the original receiver span,
+// including for the try_get_mut introduced by element desugaring.
+fn shared_receiver_write(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    write: Write,
+    inout found: ChunkSeq[FailUnwind]
+) -> bool {
+    if write.receiver_call == NONE32 || write.site == NONE64 {
+        return false;
+    }
+    let call = ck.ex(write.receiver_call);
+    let callee = ck.ex(call.x);
+    if callee.kind != E_FIELD || answered_function(in ck, call.start, call.end) != NONE32 {
+        return false;
+    }
+    let ty = ex_type(in ck, callee.x);
+    if ty == NONE32 || !is_seq_or_slice(in ck, ty) {
+        return false;
+    }
+    let mutable_view = (is_method(in ck, callee.y, "try_get_mut")
+        || is_method(in ck, callee.y, CHECKED_INDEX_MUT))
+        && element_view_call(inout ck, call);
+    if !mutable_view && builtin_receiver_pass(in ck, ty, callee.y, call.n) != P_INOUT {
+        return false;
+    }
+    shared_write(inout ck, in user, callee.x, false, inout found)
 }
 
 // A call `f(inout x, inout x)` of a user function whose two parameters are
@@ -2846,7 +3269,17 @@ fn move_conflicts(
         return false;
     }
     let moved = ck.ex(e);
-    let lent = borrowed_param(inout ck, in user, in spans, moved.start, root, true, false);
+    let site = root_site(in ck, e);
+    let lent = borrowed_param_site(
+        inout ck,
+        in user,
+        in spans,
+        moved.start,
+        root,
+        site,
+        true,
+        false
+    );
     // A match on a place of a borrowed parameter borrows it
     // (`borrowed_scrutinee`): the scrutinee moves nothing, and the arms' writes
     // are the enclosing match's loan.
@@ -2869,7 +3302,6 @@ fn move_conflicts(
     }
     let end = function_end(in spans, moved.start);
     let terminal = returned && returns_from_function(in ck, moved, end);
-    let site = root_site(in ck, e);
     let reach = reach_end(inout ck, e, end);
     if !terminal && names_binding_overlapping(in ck, root, site, moved.end, reach, moved, e) {
         return true;
@@ -3610,7 +4042,16 @@ fn affine_findings(
     // records the place as moved, but without a cause, so a later use is
     // E0303 with no "earlier ownership-taking use" label, and a later move
     // is refused again. Only whole parameters are modelled.
-    let refused = borrowed_param(inout ck, in user, in spans, ck.ex(e).start, root, true, false)
+    let refused = borrowed_param_site(
+        inout ck,
+        in user,
+        in spans,
+        ck.ex(e).start,
+        root,
+        site,
+        true,
+        false
+    )
         || borrowed_view(in ck, root, site)
         || arm_binder_borrowed(inout ck, in user, in spans, root, site, ck.ex(e).start);
     if refused && projected {
@@ -3840,6 +4281,7 @@ pub fn maybe_ownership_error(
             return OWNERSHIP_LINEAR;
         }
     }
+    let uses = name_uses(in ck);
     let mut writes: ChunkSeq[Write] = ChunkSeq::new[Write]();
     let mut loop_places: ChunkSeq[LoopPlace] = ChunkSeq::new[LoopPlace]();
     // Moves of affine values that conflict with a later use: reported as
@@ -3881,11 +4323,12 @@ pub fn maybe_ownership_error(
         if ex.kind == E_CALL {
             // Calling an affine or linear function value consumes it
             // (E0303 on a second call): a move of the binding, which the
-            // checks below skip for callees.
+            // checks below skip for callees. A lexical callee still
+            // consumes its own binding when it shadows a global function.
             let callee = ck.ex(ex.x);
             if callee.kind == E_NAME
                 && callee.y == 0
-                && fn_index(in ck, callee.x) == NONE32
+                && (fn_index(in ck, callee.x) == NONE32 || ex_site(in ck, ex.x) != NONE64)
                 && mode_at(inout ck, ex_type(in ck, ex.x), callee.start) != TyMode::Copy
                 && mode_at(inout ck, ex_type(in ck, ex.x), callee.start) != TyMode::Linear
                 && !lent_param(inout ck, in user, in spans, callee.start, callee.x)
@@ -3896,6 +4339,7 @@ pub fn maybe_ownership_error(
             mark(inout callees, ex.x);
             if call_conflicts(
                 inout ck,
+                in uses,
                 in user,
                 in spans,
                 in proj,
@@ -3928,6 +4372,7 @@ pub fn maybe_ownership_error(
                 let target = ck.ex(ex.x);
                 writes.push(Write {
                     root: place_root(in ck, ex.x),
+                    receiver_call: NONE32,
                     start: ex.start,
                     end: target.end,
                     moved: false,
@@ -3996,7 +4441,9 @@ pub fn maybe_ownership_error(
             // E0310: a captured borrowed parameter.
             for k in 0..widen_u64(ex.n) {
                 let name = u32_at(in ck.closure_free, wrapping_add(widen_u64(ex.b), k));
-                if borrowed_param(inout ck, in user, in spans, ex.start, name, true, true) {
+                if borrowed_param(inout ck, in user, in spans, ex.start, name, true, true)
+                    && !lent_callback_read(in ck, in user, in spans, in uses, wrapping_u32(i), name)
+                {
                     return OWNERSHIP_CAPTURE;
                 }
             }
@@ -4125,23 +4572,27 @@ pub fn maybe_ownership_error(
         }
         // A move out of a borrowed parameter is E0305, a finding of the
         // linear proof above or of `affine_findings`.
-        let proven = borrowed_param(inout ck, in user, in spans, ex.start, root, false, false)
-            || borrowed_view(in ck, root, root_site(in ck, e))
-            || arm_binder_borrowed(
-                inout ck,
-                in user,
-                in spans,
-                root,
-                root_site(in ck, e),
-                ex.start
-            );
+        let site = root_site(in ck, e);
+        let proven = borrowed_param_site(
+            inout ck,
+            in user,
+            in spans,
+            ex.start,
+            root,
+            site,
+            false,
+            false
+        )
+            || borrowed_view(in ck, root, site)
+            || arm_binder_borrowed(inout ck, in user, in spans, root, site, ex.start);
         if !matched && !proven {
             writes.push(Write {
                 root: root,
+                receiver_call: NONE32,
                 start: ex.start,
                 end: ex.end,
                 moved: true,
-                site: root_site(in ck, e),
+                site: site,
                 assumed: false
             });
         }
@@ -4222,6 +4673,8 @@ pub fn maybe_ownership_error(
         if !wr.assumed
             && (wr.site == NONE64 || is_param_site(in spans, wr.root, wr.site))
             && borrowed_param(inout ck, in user, in spans, wr.start, wr.root, false, false)
+            && (written_in_loop_over(in ck, wr.root, wr.start, wr.end)
+                || !shared_receiver_write(inout ck, in user, wr, inout found))
         {
             return OWNERSHIP_SHARED;
         }
@@ -4251,6 +4704,9 @@ pub fn maybe_ownership_error(
                 return OWNERSHIP_MATCH;
             }
         }
+    }
+    if !guard_findings(in ck, in writes, inout found) {
+        return OWNERSHIP_MATCH;
     }
     // The loop-place findings joined `found` since the first check.
     if !flow_in_one_function(in spans, in found) {
@@ -4396,4 +4852,48 @@ pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
         }
     }
     r#out
+}
+
+test {
+    use @vesper/check-data::input::{ctx_new};
+    use @vesper/check-core-typing::exprs::{ck_new};
+
+    fn test_name_uses_keep_duplicate_spans_and_ignore_non_names() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let x = ck.ctx.names.intern(in "x".as_bytes());
+        let y = ck.ctx.names.intern(in "y".as_bytes());
+        let mut ex = Ex {
+            kind: E_NAME,
+            start: 13,
+            end: 14,
+            x,
+            y: 0,
+            z: NONE32,
+            a: 0,
+            b: 0,
+            m: 0,
+            n: 0,
+            neg: false,
+            mag: 0,
+            hi: 0
+        };
+        ck.exs.push(ex);
+        ex.x = y;
+        ck.exs.push(ex);
+        ex.x = x;
+        ex.kind = E_FIELD;
+        ck.exs.push(ex);
+        ex.kind = E_NAME;
+        ck.exs.push(ex);
+        let uses = name_uses(in ck);
+        u32_at(in uses.heads, widen_u64(x)) == 0
+            && u32_at(in uses.heads, widen_u64(y)) == 1
+            && u32_at(in uses.next, 0) == 3
+            && u32_at(in uses.next, 1) == NONE32
+            && u32_at(in uses.next, 3) == NONE32
+            && indexed_name_inside(in ck, in uses, x, 13, 14)
+            && !indexed_name_inside(in ck, in uses, x, 13, 13)
+            && !indexed_name_inside(in ck, in uses, x, 14, 15)
+            && !indexed_name_inside(in ck, in uses, NONE32, 0, NONE64)
+    }
 }

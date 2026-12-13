@@ -7,10 +7,13 @@
 // loader never reads it.
 use @vesper/driver::{Args, cmd_check, exclusive, parse, parsed_ok, slot_entry, slot_input};
 use @vesper/driver::triple::{vsys_target_abi};
-use self::load::{max_lint_package_text_bytes};
+use self::load::{target_triple};
+use @vesper/export-build::{direct_inline_sources};
+use self::lint_sugar::{MAX_LINT_GRAPH_BYTES};
 use @vesper/sugar::reverse_tail::{graph_expansions_equivalent};
 use @vesper/ffi-rewrite::{
-    BridgeLowered, bridge_declined, bridge_lower, decline_detail, decline_name
+    BridgeLowered, bridge_declined, bridge_lower, bridge_needs_frontend, decline_detail,
+    decline_name
 };
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/env::{var_bytes};
@@ -21,16 +24,18 @@ use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::callbacks::{callback_source};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
-    TensorModule, checked_all, checked_all_of, emit_ir_input_words_of,
+    TensorModule, checked_all, checked_all_of, checked_all_for_graph, emit_ir_input_words_of,
     lean_lower_input_words_lowered_of, lean_lower_input_words_of, lean_lower_input_words_pact,
-    optimizer_types, optimizer_types_pact, pact_lowering_module, pact_with_module,
-    TYPING_DETAIL_BASE, optimizer_types_lowered, run_lower_input_words_of, tensor_diagnostics_debug,
-    tensor_module_of
+    optimizer_types, optimizer_types_pact, pact_lowering_module, pact_with_module, recheck_pact_run,
+    TYPING_DETAIL_BASE, optimizer_types_lowered, run_lower_input_words_of,
+    run_lower_input_words_pact, tensor_diagnostics_debug, tensor_module_of
 };
 use @vesper/check-collect::{
     TYPING_BOUNDS, TYPING_CONFORMANCE, TYPING_GENERATOR, TYPING_MODEL_USES, TYPING_OTHER_FRONTEND,
-    TYPING_TRAIT, decls_bytes_of, has_generator, name_text, typing_declined_with_lowered_generators
+    TYPING_TRAIT, decls_bytes_of, has_generator, name_text, typing_declined,
+    typing_declined_with_lowered_generators
 };
+use @vesper/check-data::names::{GENERATED_PRELUDE_FILE};
 use @vesper/check-data::input::{Reader, read_ctx};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
@@ -42,7 +47,7 @@ use super::interface::{interface_projections};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/optimize::{optimize_checked};
-use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at};
+use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at, DYN_TYPE_NAME, TYPE_NAMED};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
@@ -176,6 +181,8 @@ pub struct HostSession {
     fuel: u64,
     // The loaded package carries `.vsys` libraries.
     vsys: bool,
+    vsys_target: u64,
+    inline_vsys: ChunkSeq[ChunkSeq[u8]],
     // The command, and whether an option only the Rust path answers for a
     // package with `.vsys` libraries (`exclusive`) was given.
     command: u32,
@@ -217,6 +224,8 @@ pub fn host_session_new() -> HostSession {
         entry: ChunkSeq::new[u8](),
         fuel: 0,
         vsys: false,
+        vsys_target: VSYS_REFERENCE_TARGET,
+        inline_vsys: ChunkSeq::new[ChunkSeq[u8]](),
         command: 0,
         exclusive: false,
         quiet: false,
@@ -1069,18 +1078,77 @@ pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     run_program_with(inout s, false, true, false)
 }
 
+// A package can need Pact through an imported conformance or bounded
+// helper even when the entry has no generics. Use the checked module and
+// the source its spans index together, including after an AST rewrite.
+fn pact_package_run(in s: HostSession) -> Option[(String, Ast, ChunkSeq[u64])] {
+    if !s.packaged || s.include_tests {
+        return Option::None;
+    }
+    let text = session_text(in s)?;
+    match s.merged.try_get(0) {
+        Option::Some(a) => pact_run_of(in text.as_str(), in a, s.ast_optimize),
+        Option::None => Option::None,
+    }
+}
+
+fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, ChunkSeq[u64])] {
+    if !typing_declined(in text, in a) || has_generator(in a) {
+        return Option::None;
+    }
+    // The interpreter does not implement dynamic dispatch. A field read
+    // in its place would execute a different program.
+    if let Option::Some(symbol) = a.names.lookup(in DYN_TYPE_NAME) {
+        for i in 0..a.types.len() {
+            let ty = type_at(in a, wrapping_u32(i));
+            if ty.kind == TYPE_NAMED && ty.a == symbol.id() {
+                return Option::None;
+            }
+        }
+    }
+    let first = pact_lowering_module(in text, in a)?;
+    let resolved = if optimize {
+        let typed = optimizer_types_pact(in first)?;
+        let (optimized, changed) = optimize_checked(
+            sink typed.ast,
+            in typed.codes,
+            in typed.inferred
+        );
+        if changed {
+            recheck_pact_run(in first, in optimized, text.len())?
+        } else {
+            first
+        }
+    } else {
+        first
+    };
+    let words = run_lower_input_words_pact(in resolved)?;
+    Option::Some((resolved.text, resolved.module, words))
+}
+
 fn run_program_with(
     inout s: HostSession,
     print: bool,
     pure: bool,
     observe: bool
 ) -> i64 eff [Ffi[StdFs]] {
-    let (text, parsed) = match lowering_module(in s) {
-        Lowering::LowerModule(text, parsed) => (text, parsed),
-        Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
-        Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
+    let elaborated = if pure {
+        Option::None
+    } else {
+        pact_package_run(in s)
     };
-    let words = run_lower_input_words_of(in text.as_str(), in parsed);
+    let (text, parsed, words) = match elaborated {
+        Option::Some(run) => run,
+        Option::None => {
+            let (text, parsed) = match lowering_module(in s) {
+                Lowering::LowerModule(text, parsed) => (text, parsed),
+                Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
+                Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
+            };
+            let words = run_lower_input_words_of(in text.as_str(), in parsed);
+            (text, parsed, words)
+        },
+    };
     // The collected world gives the entry's error; a module it declines (an
     // unused trait, say) gives it from the lowering below.
     let mut entry_checked = false;
@@ -1301,6 +1369,8 @@ const ONE_DIAGNOSTIC: u64 = 1;
 const GRAPH_FILE_ROW: u64 = 5;
 // A `.vsys` library of the `Graph` argument: its package, display and text.
 const GRAPH_VSYS_TEXTS: u64 = 3;
+const GRAPH_NAME_RANGE: u64 = 2;
+const GRAPH_PATH_SEPARATOR: u8 = 47;
 const GRAPH_BASE: u64 = 2;
 const GRAPH_TEXT_START: u64 = 3;
 const GRAPH_TEXT_END: u64 = 4;
@@ -1696,21 +1766,76 @@ copy enum GraphText {
     DiagnosticFiles,
     JoinedSource,
     ExpandedFiles,
-    RootModules
+    RootModules,
+    RootSource,
+    CompilerSource,
+    CompilerModules
+}
+
+// Stage 2 compiler input has no driver envelope. Keep module indices for
+// the high word of IR spans and byte ranges into that exact input.
+pub fn compiler_root_modules(
+    in input: Slice[u8],
+    in override_dir: Slice[u8],
+    inout overrides: bool
+) -> ChunkSeq[u8] {
+    graph_text_for(in input, GraphText::CompilerModules, in override_dir, inout overrides)
+}
+
+// The root selected for this target, including any pending body overlay.
+pub fn compiler_root_source(in input: Slice[u8]) -> ChunkSeq[u8] {
+    graph_text(in input, GraphText::CompilerSource)
+}
+
+// The compiler assigns an override to the dependency it replaces. Its path
+// must lie under the root override directory and that exact package name.
+fn compiler_override(
+    in path: Slice[u8],
+    in directory: Slice[u8],
+    in package_name: Slice[u8]
+) -> bool {
+    let start = wrapping_add(directory.len(), 1);
+    let end = wrapping_add(start, package_name.len());
+    directory.len() != 0
+        && package_name.len() != 0
+        && path.len() > wrapping_add(end, 1)
+        && byte_at(in path, directory.len()) == GRAPH_PATH_SEPARATOR
+        && byte_at(in path, end) == GRAPH_PATH_SEPARATOR
+        && path[0..directory.len()].eq(in directory)
+        && path[start..end].eq(in package_name)
 }
 
 // The text of every file of the graph the session kept, from the input's
 // file and module tables (as `graph_file` reads them).
 fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
+    let mut overrides = false;
+    graph_text_for(in graph, kind, in "".as_bytes(), inout overrides)
+}
+
+fn graph_text_for(
+    in graph: Slice[u8],
+    kind: GraphText,
+    in override_dir: Slice[u8],
+    inout overrides: bool
+) -> ChunkSeq[u8] {
     let mut at: u64 = 0;
-    let input_len = read_word(in graph, inout at);
+    let input_len = if kind == GraphText::CompilerModules || kind == GraphText::CompilerSource {
+        graph.len()
+    } else {
+        read_word(in graph, inout at)
+    };
     let input_start = at;
     let input = graph[at..wrapping_add(at, input_len)];
     let input_end = wrapping_add(at, input_len);
     at = 0;
     let packages = read_word(in input, inout at);
+    let mut names = ChunkSeq::new[u64]();
     for _ in 0..packages {
-        let _ = read_range(in input, inout at);
+        let (start, end) = read_range(in input, inout at);
+        if kind == GraphText::CompilerModules {
+            names.push(start);
+            names.push(end);
+        }
         let deps = read_word(in input, inout at);
         for _ in 0..deps {
             let _ = read_range(in input, inout at);
@@ -1736,7 +1861,10 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
     }
     let modules = read_word(in input, inout at);
     let mut root_files = ChunkSeq::new[u64]();
-    for _ in 0..modules {
+    let mut compiler = ChunkSeq::new[u8]();
+    put_u64(inout compiler, 0);
+    let mut count: u64 = 0;
+    for module in 0..modules {
         let package = read_word(in input, inout at);
         let segments = read_word(in input, inout at);
         for _ in 0..segments {
@@ -1747,7 +1875,36 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
             root_files.push(module_file);
         }
         let (start, end) = read_range(in input, inout at);
+        if (kind == GraphText::RootSource || kind == GraphText::CompilerSource)
+            && package == ROOT_PACKAGE_INDEX
+            && segments == 0
+        {
+            let mut root = ChunkSeq::new[u8]();
+            root.extend(in input[start..end]);
+            return root;
+        }
         let row = wrapping_mul(module_file, GRAPH_FILE_ROW);
+        if kind == GraphText::CompilerModules && module_file < files && package < packages {
+            let lo = table.try_get(row).unwrap_or(0);
+            let hi = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
+            if input[lo..hi].eq(in GENERATED_PRELUDE_FILE.as_bytes()) {
+                continue;
+            }
+            if package != 0 {
+                let key = wrapping_mul(package, GRAPH_NAME_RANGE);
+                let a = names.try_get(key).unwrap_or(0);
+                let z = names.try_get(wrapping_add(key, 1)).unwrap_or(0);
+                if !compiler_override(in input[lo..hi], in override_dir, in input[a..z]) {
+                    continue;
+                }
+                overrides = true;
+            }
+            put_len_bytes(inout compiler, in input[lo..hi]);
+            put_u64(inout compiler, module);
+            put_u64(inout compiler, start);
+            put_u64(inout compiler, end);
+            count = wrapping_add(count, 1);
+        }
         if module_file < files
             && table.try_get(wrapping_add(row, GRAPH_TEXT_END)).unwrap_or(0) == 0
         {
@@ -1756,6 +1913,13 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
             let _ = table
                 .try_set(wrapping_add(row, GRAPH_TEXT_END), wrapping_add(input_start, end));
         }
+    }
+    if kind == GraphText::RootSource || kind == GraphText::CompilerSource {
+        return ChunkSeq::new[u8]();
+    }
+    if kind == GraphText::CompilerModules {
+        let _ = compiler.try_write_u64_le(0, count);
+        return compiler;
     }
     if kind == GraphText::RootModules {
         let mut paths = ChunkSeq::new[u8]();
@@ -1891,32 +2055,132 @@ pub fn dh_heap_reset(mark: u64) {
 // The package lint only consumes a clean check, without printing check's
 // diagnostics or confusing an unsupported checker path with a clean graph.
 pub fn dh_lint_package_clean(in s: HostSession) -> bool {
-    if !s.packaged || s.vsys || s.include_tests {
-        return false;
+    !s.vsys && lint_graph_check(in s, MAX_LINT_GRAPH_BYTES) == LintGraphCheck::LintGraphClean
+}
+
+// Reporting may inspect the checked nominal FFI rows. Publication still
+// requires the stricter replay graph and refuses opaque system libraries.
+pub fn dh_prepare_lint_graph(inout s: HostSession, budget: u64, report: bool) -> bool {
+    dh_lint_graph_check(inout s, budget, report) == LintGraphCheck::LintGraphClean
+}
+
+pub copy enum LintGraphCheck {
+    LintGraphClean,
+    LintGraphDeclined,
+    LintGraphInvalid
+}
+
+pub fn dh_lint_graph_check(inout s: HostSession, budget: u64, report: bool) -> LintGraphCheck {
+    let root = graph_text(in s.graph.as_slice(), GraphText::RootSource);
+    let inline = match direct_inline_sources(in root, in target_triple(s.vsys_target).as_bytes()) {
+        Option::Some(texts) => texts,
+        Option::None => return LintGraphCheck::LintGraphInvalid,
+    };
+    if inline.len() != 0 {
+        s.vsys = true;
+    }
+    s.inline_vsys = inline;
+    if s.vsys {
+        if !report {
+            return LintGraphCheck::LintGraphInvalid;
+        }
+        // Use the same Bridge lowering as check. Keep that exact AST in
+        // the session for authority, typed facts and per-file reporting.
+        let mut retry = false;
+        let lowered = match vsys_ast_for(in s, inout retry) {
+            Option::Some(module) => module,
+            Option::None => {
+                if retry {
+                    return LintGraphCheck::LintGraphDeclined;
+                }
+                return LintGraphCheck::LintGraphInvalid;
+            },
+        };
+        s.merged.clear();
+        s.merged.push(sink lowered);
+    }
+    lint_graph_check(in s, budget)
+}
+
+fn lint_graph_check(in s: HostSession, budget: u64) -> LintGraphCheck {
+    if !s.packaged || s.include_tests {
+        return LintGraphCheck::LintGraphInvalid;
     }
     // Keep the verdict alone, so resetting checker scratch cannot invalidate
     // any session fields.
     let scratch = dh_heap_mark();
-    let clean = lint_checked_fields(in s);
+    let clean = lint_checked_fields(in s, budget);
     dh_heap_reset(scratch);
     clean
 }
 
-fn lint_checked_fields(in s: HostSession) -> bool {
-    let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
-    if joined.len() > max_lint_package_text_bytes() {
-        return false;
+pub fn dh_same_lint_graph(in s: HostSession, in graph: Slice[u8]) -> bool {
+    s.packaged && s.graph.as_slice().eq(in graph)
+}
+
+// Reuse the exact checked graph, including the target's selected dependencies.
+// The driver envelope starts with one length-prefixed Stage 2 input.
+pub fn dh_lint_compiler_input(in s: HostSession) -> Option[ChunkSeq[u8]] {
+    if !s.packaged || s.include_tests {
+        return Option::None;
     }
-    let text = match String::from_utf8(in joined.as_slice()) {
+    let graph = s.graph.as_slice();
+    let mut at: u64 = 0;
+    let size = read_word(in graph, inout at);
+    if at > graph.len() || size == 0 || size > graph.len() -% at {
+        return Option::None;
+    }
+    let mut encoded = ChunkSeq::with_capacity[u8](size);
+    encoded.extend(in graph[at..(at +% size)]);
+    Option::Some(encoded)
+}
+
+// A standalone file above the seed's aggregate budget still passes the
+// ordinary checker before a compiler report. It has no package imports.
+pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
+    let text = match String::from_utf8(in source) {
         Option::Some(text) => text,
         Option::None => return false,
     };
+    let lowered = lower_source(in text.as_str());
+    if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
+        return false;
+    }
+    let mut retry = false;
+    match checked_all_for_graph(in text.as_str(), in lowered.ast, inout retry) {
+        CheckedFields::Fields(count, _fields) => count == 0,
+        CheckedFields::Declined(_reason) => retry,
+    }
+}
+
+// A diagnostic from the ordinary checker must never be downgraded to
+// partial lint. Only a front-end decline permits a compiler retry.
+fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
+    let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
+    if joined.len() > budget {
+        return LintGraphCheck::LintGraphInvalid;
+    }
+    let text = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return LintGraphCheck::LintGraphInvalid,
+    };
+    let mut retry = false;
     match s.merged.try_get(0) {
-        Option::Some(merged) => match checked_all_of(in text.as_str(), in merged) {
-            CheckedFields::Fields(count, _fields) => count == 0,
-            CheckedFields::Declined(_reason) => false,
+        Option::Some(merged) =>
+            match checked_all_for_graph(in text.as_str(), in merged, inout retry)
+        {
+            CheckedFields::Fields(count, _fields) => if count == 0 {
+                LintGraphCheck::LintGraphClean
+            } else {
+                LintGraphCheck::LintGraphInvalid
+            },
+            CheckedFields::Declined(_reason) => if retry {
+                LintGraphCheck::LintGraphDeclined
+            } else {
+                LintGraphCheck::LintGraphInvalid
+            },
         },
-        Option::None => false,
+        Option::None => LintGraphCheck::LintGraphInvalid,
     }
 }
 
@@ -2018,12 +2282,14 @@ pub fn dh_lint_expansion_matches(
     false
 }
 
-// The `.vsys` target a check reads the libraries for: the reference platform
-// (x86-64 Linux), as the loader reads a WebAssembly host's sources. A library
-// the Rust `check` reads for another host differs only in what `@TARGET@`
-// and `@ABI@` stand for.
+// A WebAssembly host with no selected native target uses the reference
+// platform. Native and explicitly targeted checks use the loader's choice.
 const VSYS_REFERENCE_TARGET: u64 = 0;
-const VSYS_REFERENCE_TRIPLE: Str = "x86_64-unknown-linux-gnu";
+
+pub fn dh_set_vsys_target(inout s: HostSession, selected: u64) {
+    s.vsys_target = selected;
+}
+
 const VSYS_TARGET_MARK: Str = "@TARGET@";
 const VSYS_ABI_MARK: Str = "@ABI@";
 
@@ -2070,9 +2336,9 @@ fn replace_all(in text: Slice[u8], in from: Slice[u8], in to: Slice[u8]) -> Chun
 }
 
 // The `.vsys` libraries of a package graph as `PackageVsys::source_for` reads
-// them for the reference target, in graph order; `None` when a per-target
+// them for the selected target, in graph order; `None` when a per-target
 // import has no file for it.
-fn graph_vsys_sources(in graph: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+fn graph_vsys_sources(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     let mut at: u64 = 0;
     let input_len = read_word(in graph, inout at);
     at = wrapping_add(at, input_len);
@@ -2091,7 +2357,7 @@ fn graph_vsys_sources(in graph: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
                 let target = read_word(in graph, inout at);
                 let _ = read_range(in graph, inout at);
                 let (text_start, text_end) = read_range(in graph, inout at);
-                if target == VSYS_REFERENCE_TARGET {
+                if target == selected {
                     start = text_start;
                     end = text_end;
                     found = true;
@@ -2104,12 +2370,12 @@ fn graph_vsys_sources(in graph: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
         let with_target = replace_all(
             in graph[start..end],
             in VSYS_TARGET_MARK.as_bytes(),
-            in VSYS_REFERENCE_TRIPLE.as_bytes()
+            in target_triple(selected).as_bytes()
         );
         let with_abi = replace_all(
             in with_target.as_slice(),
             in VSYS_ABI_MARK.as_bytes(),
-            in vsys_target_abi(wrapping_u32(VSYS_REFERENCE_TARGET)).as_bytes()
+            in vsys_target_abi(wrapping_u32(selected)).as_bytes()
         );
         texts.push(sink with_abi);
     }
@@ -2148,7 +2414,40 @@ fn graph_root_name(in graph: Slice[u8]) -> Option[ChunkSeq[u8]] {
 // libraries (the module `check` types against them), for an engine that
 // checks it itself; none when the Bridge port declines the package.
 pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
-    let texts = match graph_vsys_sources(in s.graph.as_slice()) {
+    let mut retry = false;
+    vsys_ast_for(in s, inout retry)
+}
+
+pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    if let Option::Some(s) = sessions.try_get(0) {
+        if s.vsys {
+            return session_vsys_sources(in s);
+        }
+    }
+    Option::Some(ChunkSeq::new[ChunkSeq[u8]]())
+}
+
+fn session_vsys_sources(in s: HostSession) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    let imports = graph_vsys_sources(in s.graph.as_slice(), s.vsys_target)?;
+    if s.inline_vsys.len() == 0 {
+        return Option::Some(imports);
+    }
+    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    for body in s.inline_vsys.as_slice() {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in body.as_slice());
+        texts.push(sink text);
+    }
+    for body in imports.as_slice() {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in body.as_slice());
+        texts.push(sink text);
+    }
+    Option::Some(texts)
+}
+
+fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
+    let texts = match session_vsys_sources(in s) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
@@ -2167,7 +2466,10 @@ pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
     };
     match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
-        BridgeLowered::BridgeDeclined(_reason) => Option::None,
+        BridgeLowered::BridgeDeclined(reason) => {
+            retry = bridge_needs_frontend(reason);
+            Option::None
+        },
     }
 }
 
@@ -2181,7 +2483,7 @@ fn vsys_run(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     if s.command != cmd_check() || s.exclusive || s.include_tests || !s.packaged {
         return declined(inout s, WHY_VSYS_NOT_A_CHECK);
     }
-    let texts = match graph_vsys_sources(in s.graph.as_slice()) {
+    let texts = match graph_vsys_sources(in s.graph.as_slice(), s.vsys_target) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_VSYS_NO_SOURCES),
     };
@@ -2553,4 +2855,113 @@ pub fn dh_write(inout s: HostSession, in text: Slice[u8]) -> i64 eff [Ffi[StdFs]
     s.text.clear();
     s.text.extend(in detail.as_slice());
     PASS_FAILED
+}
+
+test {
+    fn test_package_run_uses_checked_pact_calls_in_both_modes() -> bool {
+        let source = "fn lesser[T: mod copy + Ord](a: T, b: T) -> T { match b.cmp(a) { Less => b, _ => a, } } copy struct Point { x: u64 } fn sample(in points: Slice[Point]) -> u64 { match points.try_get(0) { Option::Some(p) => p.x, Option::None => 0, } } pub fn main() -> i32 { 0 }";
+        let parsed = lower_source(in source);
+        for i in 0..2 {
+            match pact_run_of(in source, in parsed.ast, i == 1) {
+                Option::Some((_, _, words)) if words.try_get(0)
+                    == Option::Some(INPUT_PRODUCED) =>
+                {},
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn graph_test_bytes(inout bytes: ChunkSeq[u8], in value: Str) {
+        put_len_bytes(inout bytes, in value.as_bytes());
+        let rem = bytes.len() % WORD_BYTES;
+        if rem != 0 {
+            for _ in rem..WORD_BYTES {
+                bytes.push(0);
+            }
+        }
+    }
+
+    fn test_compiler_override_ownership_and_module_index() -> bool {
+        let mut graph = ChunkSeq::new[u8]();
+        put_u64(inout graph, 2);
+        for i in 0..2 {
+            if i == 0 {
+                graph_test_bytes(inout graph, in "app");
+            } else {
+                graph_test_bytes(inout graph, in "@d/a");
+            }
+            put_u64(inout graph, 0);
+            put_u64(inout graph, 0);
+        }
+        put_u64(inout graph, 4);
+        graph_test_bytes(inout graph, in "app/src/main.ves");
+        put_u64(inout graph, 0);
+        graph_test_bytes(inout graph, in "dep/src/lib.ves");
+        put_u64(inout graph, 1);
+        graph_test_bytes(inout graph, in "app/stage2-override/@d/ab/foreign.ves");
+        put_u64(inout graph, 2);
+        graph_test_bytes(inout graph, in "app/stage2-override/@d/a/host.ves");
+        put_u64(inout graph, 3);
+        put_u64(inout graph, 4);
+        for i in 0..4 {
+            put_u64(inout graph, if i == 0 { 0 } else { 1 });
+            put_u64(inout graph, 0);
+            put_u64(inout graph, i);
+            graph_test_bytes(inout graph, in "module");
+        }
+        let mut overrides = false;
+        let table = compiler_root_modules(
+            in graph.as_slice(),
+            in "app/stage2-override".as_bytes(),
+            inout overrides
+        );
+        let mut at: u64 = 0;
+        let count = read_word(in table.as_slice(), inout at);
+        for _ in 0..2 {
+            let n = read_word(in table.as_slice(), inout at);
+            at = wrapping_add(at, n);
+            let index = read_word(in table.as_slice(), inout at);
+            let start = read_word(in table.as_slice(), inout at);
+            let end = read_word(in table.as_slice(), inout at);
+            if wrapping_sub(end, start) != 6
+                || !same_bytes(in graph.as_slice(), start, in "module".as_bytes())
+            {
+                return false;
+            }
+            if index != 0 && index != 3 {
+                return false;
+            }
+        }
+        let root = compiler_root_source(in graph.as_slice());
+        count == 2 && overrides && at == table.len() && root.as_slice().eq(in "module".as_bytes())
+    }
+
+    fn test_bridge_source_uses_selected_target_only() -> bool {
+        let mut graph = ChunkSeq::new[u8]();
+        put_u64(inout graph, 0);
+        put_u64(inout graph, 1);
+        graph_test_bytes(inout graph, in "pkg");
+        graph_test_bytes(inout graph, in "lib-@OS@.vsys");
+        graph_test_bytes(inout graph, in "plain");
+        put_u64(inout graph, 2);
+        put_u64(inout graph, 0);
+        graph_test_bytes(inout graph, in "lib-linux.vsys");
+        graph_test_bytes(inout graph, in "wrong");
+        put_u64(inout graph, 3);
+        graph_test_bytes(inout graph, in "lib-windows.vsys");
+        graph_test_bytes(inout graph, in "@TARGET@ @ABI@");
+        let chosen = match graph_vsys_sources(in graph.as_slice(), 3) {
+            Option::Some(texts) => match texts.try_get(0) {
+                Option::Some(text) =>
+                    text.as_slice().eq(in "x86_64-pc-windows-msvc win64".as_bytes()),
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        chosen && match graph_vsys_sources(in graph.as_slice(), 2) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
 }

@@ -130,7 +130,7 @@ fn work(inout b: Bud, n: u64) -> Unit eff [Fail[GErr]] {
     if n > b.remaining {
         fail(6, 0);
     }
-    b.remaining = wrapping_sub(b.remaining, n);
+    b.remaining = b.remaining -% n;
 }
 
 // Budget::reserve of `count` elements of `size` bytes.
@@ -151,10 +151,10 @@ fn nonnegative(n: u64, at: u64) -> u64 eff [Fail[GErr]] {
 }
 
 fn ffail(f: Fb, kind: u64, at: u64) -> Never eff [Fail[GErr]] {
-    if at > wrapping_sub(none(), f.base) {
+    if at > (none() -% f.base) {
         fail(kind, f.base);
     }
-    fail(kind, wrapping_add(f.base, at))
+    fail(kind, f.base +% at)
 }
 
 // Fb::bytes: the input position of `[at, at + len)` of the buffer.
@@ -164,7 +164,7 @@ fn fbytes(f: Fb, inout b: Bud, at: u64, len: u64) -> u64 eff [Fail[GErr]] {
     if end > f.len {
         ffail(f, 12, at);
     }
-    wrapping_add(f.base, at)
+    (f.base +% at)
 }
 
 fn fu8(in input: Slice[u8], f: Fb, inout b: Bud, at: u64) -> u64 eff [Fail[GErr]] {
@@ -202,9 +202,9 @@ fn claim(
     let n = regs.len() / REGION_WORDS;
     for i in 0..n {
         work(inout b, 1);
-        let rs = cw(in regs, wrapping_mul(i, REGION_WORDS));
-        let re = cw(in regs, wrapping_add(wrapping_mul(i, REGION_WORDS), 1));
-        let rr = cw(in regs, wrapping_add(wrapping_mul(i, REGION_WORDS), 2));
+        let rs = cw(in regs, i *% REGION_WORDS);
+        let re = cw(in regs, (i *% REGION_WORDS) +% 1);
+        let rr = cw(in regs, (i *% REGION_WORDS) +% 2);
         if start < re && rs < end {
             if start == rs
                 && end == re
@@ -225,10 +225,7 @@ fn claim(
 }
 
 fn cw(in s: ChunkSeq[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
+    (s.try_get(i)).unwrap_or(0)
 }
 
 fn offset(in input: Slice[u8], f: Fb, inout b: Bud, at: u64) -> u64 eff [Fail[GErr]] {
@@ -311,12 +308,12 @@ fn table(
     }
     let distance = fu32(in input, f, inout b, pos);
     let vtable = if distance >= SOFFSET_SIGN {
-        add_or(pos, wrapping_sub(SOFFSET_RANGE, distance), 9, pos)
+        add_or(pos, SOFFSET_RANGE -% distance, 9, pos)
     } else {
         if distance > pos {
             ffail(f, 12, pos);
         }
-        wrapping_sub(pos, distance)
+        (pos -% distance)
     };
     if (vtable & VOFFSET_MASK) != 0 {
         ffail(f, 13, vtable);
@@ -331,13 +328,10 @@ fn table(
         ffail(f, 12, vtable);
     }
     claim(f, inout b, inout regs, in lim, vtable, length, ROLE_VTABLE);
-    claim(f, inout b, inout regs, in lim, pos, object, wrapping_add(ROLE_TABLE, kind));
-    let slots = wrapping_sub(length, VTABLE_HEADER_BYTES) / VOFFSET_BYTES;
+    claim(f, inout b, inout regs, in lim, pos, object, ROLE_TABLE +% kind);
+    let slots = (length -% VTABLE_HEADER_BYTES) / VOFFSET_BYTES;
     for index in 0..slots {
-        let slot = wrapping_add(
-            wrapping_add(vtable, VTABLE_HEADER_BYTES),
-            wrapping_mul(index, VOFFSET_BYTES)
-        );
+        let slot = (vtable +% VTABLE_HEADER_BYTES) +% (index *% VOFFSET_BYTES);
         let off = fu16(in input, f, inout b, slot);
         if off != 0 {
             let width = kwidth(kind, index);
@@ -347,29 +341,26 @@ fn table(
             let align = min(width, STRUCT_ALIGN);
             if off < UOFFSET_BYTES
                 || add_or(off, width, 9, off) > object
-                || (add_or(pos, off, 9, pos) & wrapping_sub(align, 1)) != 0
+                || (add_or(pos, off, 9, pos) & (align -% 1)) != 0
             {
-                ffail(f, 12, wrapping_add(pos, off));
+                ffail(f, 12, pos +% off);
             }
             for prior in 0..index {
-                let pslot = wrapping_add(
-                    wrapping_add(vtable, VTABLE_HEADER_BYTES),
-                    wrapping_mul(prior, VOFFSET_BYTES)
-                );
+                let pslot = (vtable +% VTABLE_HEADER_BYTES) +% (prior *% VOFFSET_BYTES);
                 let previous = fu16(in input, f, inout b, pslot);
                 if previous != 0 {
                     let old = kwidth(kind, prior);
                     if old == 0 {
                         ffail(f, 24, pslot);
                     }
-                    if off < wrapping_add(previous, old) && previous < wrapping_add(off, width) {
-                        ffail(f, 14, wrapping_add(pos, off));
+                    if off < (previous +% old) && previous < (off +% width) {
+                        ffail(f, 14, pos +% off);
                     }
                 }
             }
         }
     }
-    Table { pos: pos, vtable: vtable, slots: slots }
+    Table { pos, vtable, slots }
 }
 
 // Fb::field: the buffer position of slot `index`, or none().
@@ -381,16 +372,9 @@ fn field(in input: Slice[u8], f: Fb, inout b: Bud, t: Table, index: u64) -> u64 
         in input,
         f,
         inout b,
-        wrapping_add(
-            wrapping_add(t.vtable, VTABLE_HEADER_BYTES),
-            wrapping_mul(index, VOFFSET_BYTES)
-        )
+        (t.vtable +% VTABLE_HEADER_BYTES) +% (index *% VOFFSET_BYTES)
     );
-    if off == 0 {
-        none()
-    } else {
-        wrapping_add(t.pos, off)
-    }
+    if off == 0 { none() } else { t.pos +% off }
 }
 
 fn scalar8(
@@ -462,11 +446,11 @@ fn vector(
         ffail(f, 3, target);
     }
     let start = add_or(target, UOFFSET_BYTES, 9, target);
-    if count != 0 && (start & wrapping_sub(alignment, 1)) != 0 {
+    if count != 0 && (start & (alignment -% 1)) != 0 {
         ffail(f, 13, start);
     }
     let len = add_or(UOFFSET_BYTES, mul_or(count, width, 9, count), 9, UOFFSET_BYTES);
-    claim(f, inout b, inout regs, in lim, target, len, wrapping_add(ROLE_VECTOR, width));
+    claim(f, inout b, inout regs, in lim, target, len, ROLE_VECTOR +% width);
     pair(start, count)
 }
 
@@ -528,7 +512,7 @@ fn string(
         ffail(f, 12, nul);
     }
     let from = fbytes(f, inout b, start, len);
-    let to = wrapping_add(from, len);
+    let to = from +% len;
     if valid_up_to(in input, from, to) != to {
         ffail(f, 15, start);
     }
@@ -580,7 +564,7 @@ fn schema(
         MAX_FEATURES
     );
     for i in 0..features.b {
-        let at = wrapping_add(features.a, wrapping_mul(i, I64_BYTES));
+        let at = features.a +% (i *% I64_BYTES);
         if fi64(in input, f, inout b, at) != 0 {
             ffail(f, 25, at);
         }
@@ -599,7 +583,7 @@ fn schema(
     );
     reserve(inout b, in lim, list.b, sw(in lim, 13));
     for i in 0..list.b {
-        let at = offset(in input, f, inout b, wrapping_add(list.a, wrapping_mul(i, UOFFSET_BYTES)));
+        let at = offset(in input, f, inout b, list.a +% (i *% UOFFSET_BYTES));
         let ft = table(in input, f, inout b, inout regs, in lim, at, T_FIELD, 3);
         if field(in input, f, inout b, ft, 4) != none() {
             ffail(f, 22, at);
@@ -675,10 +659,10 @@ fn column_range(
 }
 
 fn column_fail(kind: u64, at: u64, body_at: u64) -> Never eff [Fail[GErr]] {
-    let offset = if at > wrapping_sub(none(), body_at) {
+    let offset = if at > (none() -% body_at) {
         body_at
     } else {
-        wrapping_add(body_at, at)
+        body_at +% at
     };
     fail2(31, offset, kind, 0)
 }
@@ -741,7 +725,7 @@ fn batch(
     if variadic.b != 0 {
         ffail(f, 27, t.pos);
     }
-    let rows = nonnegative(scalar64(in input, f, inout b, t, 0, 0), wrapping_add(f.base, t.pos));
+    let rows = nonnegative(scalar64(in input, f, inout b, t, 0, 0), f.base +% t.pos);
     if rows > sw(in lim, 5) || rows > remaining_rows {
         ffail(f, 3, t.pos);
     }
@@ -783,26 +767,26 @@ fn batch(
     let profile = sw(in lim, 18);
     let mut ranges = ChunkSeq::new[u64]();
     for i in 0..buffers.b {
-        let at = wrapping_add(buffers.a, wrapping_mul(i, BUFFER_BYTES));
+        let at = buffers.a +% (i *% BUFFER_BYTES);
         let offset_bytes = fi64(in input, f, inout b, at);
-        let byte_length = fi64(in input, f, inout b, wrapping_add(at, I64_BYTES));
+        let byte_length = fi64(in input, f, inout b, at +% I64_BYTES);
         let range = column_range(body_len, offset_bytes, byte_length, body_at);
         for j in 0..i {
             work(inout b, 1);
-            let os = cw(in ranges, wrapping_mul(j, RANGE_WORDS));
-            let oe = cw(in ranges, wrapping_add(wrapping_mul(j, RANGE_WORDS), 1));
+            let os = cw(in ranges, j *% RANGE_WORDS);
+            let oe = cw(in ranges, (j *% RANGE_WORDS) +% 1);
             if range.a != range.b && os != oe && range.a < oe && os < range.b {
-                fail(14, wrapping_add(body_at, range.a));
+                fail(14, body_at +% range.a);
             }
         }
         if range.a != range.b && (profile == P_RELATIVE64 || profile == P_HOST_ADDRESS64) {
             if (range.a & ALIGN_64_MASK) != 0 {
-                fail(13, wrapping_add(body_at, range.a));
+                fail(13, body_at +% range.a);
             }
             if profile == P_HOST_ADDRESS64
                 && (add_or(body_address, range.a, 9, body_address) & ALIGN_64_MASK) != 0
             {
-                fail(13, wrapping_add(body_at, range.a));
+                fail(13, body_at +% range.a);
             }
         }
         ranges.push(range.a);
@@ -812,31 +796,31 @@ fn batch(
     r#out.push(body_at);
     r#out.push(body_len);
     r#out.push(version);
-    let body_end = wrapping_add(body_at, body_len);
+    let body_end = body_at +% body_len;
     for i in 0..nf {
-        let at = wrapping_add(nodes.a, wrapping_mul(i, FIELD_NODE_BYTES));
+        let at = nodes.a +% (i *% FIELD_NODE_BYTES);
         let row_length = fi64(in input, f, inout b, at);
-        let null_count = fi64(in input, f, inout b, wrapping_add(at, I64_BYTES));
-        if nonnegative(row_length, wrapping_add(f.base, at)) != rows {
+        let null_count = fi64(in input, f, inout b, at +% I64_BYTES);
+        if nonnegative(row_length, f.base +% at) != rows {
             ffail(f, 28, at);
         }
-        if cw(in fields, wrapping_add(wrapping_mul(i, FIELD_WORDS), 2)) == 0 && null_count != 0 {
+        if cw(in fields, (i *% FIELD_WORDS) +% 2) == 0 && null_count != 0 {
             ffail(f, 29, at);
         }
         work(inout b, rows);
-        let vs = cw(in ranges, wrapping_mul(i, FIELD_RANGE_WORDS));
-        let ve = cw(in ranges, wrapping_add(wrapping_mul(i, FIELD_RANGE_WORDS), 1));
-        let ws = cw(in ranges, wrapping_add(wrapping_mul(i, FIELD_RANGE_WORDS), 2));
-        let we = cw(in ranges, wrapping_add(wrapping_mul(i, FIELD_RANGE_WORDS), 3));
+        let vs = cw(in ranges, i *% FIELD_RANGE_WORDS);
+        let ve = cw(in ranges, (i *% FIELD_RANGE_WORDS) +% 1);
+        let ws = cw(in ranges, (i *% FIELD_RANGE_WORDS) +% 2);
+        let we = cw(in ranges, (i *% FIELD_RANGE_WORDS) +% 3);
         let request = ArReq {
-            row_length: row_length,
-            null_count: null_count,
+            row_length,
+            null_count,
             validity_offset: vs,
-            validity_length: wrapping_sub(ve, vs),
+            validity_length: (ve -% vs),
             values_offset: ws,
-            values_length: wrapping_sub(we, ws),
+            values_length: (we -% ws),
             profile: P_RELATIVE8,
-            body_address: body_address,
+            body_address,
             max_body_bytes: sw(in lim, 0),
             max_rows: sw(in lim, 5),
             max_work: rows
@@ -935,7 +919,7 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
             for i in 0..batches.len() {
                 r#out.push(cw(in batches, i));
             }
-            r#out.push(wrapping_sub(sw(in lim, 10), b.remaining));
+            r#out.push(sw(in lim, 10) -% b.remaining);
             r#out.push(b.allocation);
             r#out.push(consumed);
             return r#out;
@@ -958,9 +942,9 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
         if body_at > n {
             fail(10, metadata_at);
         }
-        let cap = min(sw(in lim, 8), wrapping_add(length / UOFFSET_BYTES, 1));
+        let cap = min(sw(in lim, 8), (length / UOFFSET_BYTES) +% 1);
         reserve(inout b, in lim, cap, sw(in lim, 12));
-        let f = Fb { base: metadata_at, len: length, cap: cap };
+        let f = Fb { base: metadata_at, len: length, cap };
         let mut regs = ChunkSeq::new[u64]();
         claim(f, inout b, inout regs, in lim, 0, UOFFSET_BYTES, ROLE_ROOT);
         let root_at = offset(in input, f, inout b, 0);
@@ -972,7 +956,7 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
         empty_metadata(in input, f, inout b, inout regs, in lim, message, 4);
         let body_len = nonnegative(
             scalar64(in input, f, inout b, message, 3, 0),
-            wrapping_add(metadata_at, message.pos)
+            metadata_at +% message.pos
         );
         if (body_len & BUFFER_ALIGN_MASK) != 0 {
             fail(13, body_at);
@@ -989,7 +973,7 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
             schema(in input, f, inout b, inout regs, in lim, message, inout fields);
             have_schema = true;
             schema_version = version;
-            reserve(inout b, in lim, min(sw(in lim, 4), wrapping_add(n / 8, 1)), sw(in lim, 16));
+            reserve(inout b, in lim, min(sw(in lim, 4), (n / 8) +% 1), sw(in lim, 16));
             framing = frame;
         } else if h == HEADER_RECORD_BATCH {
             if !have_schema {
@@ -998,7 +982,7 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
             if count >= sw(in lim, 4) {
                 fail(3, pos);
             }
-            let remaining = wrapping_sub(sw(in lim, 6), total_rows);
+            let remaining = sw(in lim, 6) -% total_rows;
             let rows = batch(
                 in input,
                 f,
@@ -1017,7 +1001,7 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
             if total_rows > sw(in lim, 6) {
                 fail(3, pos);
             }
-            count = wrapping_add(count, 1);
+            count = count +% 1;
         } else if h == HEADER_DICTIONARY_BATCH {
             fail(22, pos);
         } else {

@@ -1,13 +1,16 @@
 // Conservative §19.7 checks over the source AST and unoptimized Place IR.
 use @vesper/ast::{
-    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, list_at,
-    list_len, lit_at, none, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME,
-    EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT, LIT_WIDE_INT, PAT_CONSTRUCTOR
+    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, ParamNode, StmtNode, expr_at,
+    list_at, list_len, lit_at, none, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL,
+    EX_NAME, EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT, LIT_WIDE_INT, PAT_CONSTRUCTOR
 };
 use @vesper/check-data::names::{STRUCT_BASE, sequence_empty_name};
-use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::world::{bounds_new, read_mode};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/check-lower-input::lint_surface::{
+    ITEM_FUNCTION, item_node, lint_effect_node, lint_effects_node
+};
 use @vesper/front::{Tokens};
 use @vesper/front::lex::{token_end};
 
@@ -15,13 +18,23 @@ use @vesper/front::kinds::{
     k_amp, k_bang, k_block_comment, k_comment, k_dot, k_dot_dot, k_dot_dot_eq, k_eq, k_eq_eq, k_if,
     k_int, k_l_paren, k_lower, k_minus, k_r_paren, k_match, k_suffixed_int, k_whitespace
 };
-use @vesper/place-ir::{InstRow, Lit, Op};
+use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Pat, PoolKind};
+use @vesper/place-ir-lower::lower::{L};
 use @vesper-std/arena::{idx_from_raw};
 
+pub const CODE_NUMBER_OVERBROAD: u64 = 101;
+pub const CODE_NUMBER_UNUSED_EFFECT: u64 = 102;
+pub const MODE: u64 = 103;
+pub const MODE_INOUT: u8 = 0;
+pub const MODE_SINK: u8 = 1;
+pub const MODE_DROP_ADVICE: u8 = 2;
+pub const FIELD_PATH_SEPARATOR: u8 = 46;
 pub const IDENTICAL: u64 = 601;
 pub const FLOAT_EQUALITY: u64 = 602;
 pub const EMPTY_BOUNDS: u64 = 603;
 pub const PRECEDENCE: u64 = 605;
+pub const IGNORED_VALUE: u64 = 606;
+pub const UNRESERVED_PUSH: u64 = 611;
 pub const LENGTH_ZERO: u64 = 615;
 pub const ABS_DIFF: u8 = 1;
 pub const POWER_OF_TWO: u8 = 2;
@@ -66,6 +79,7 @@ const VARIANT_WRAP: u8 = 1;
 const VARIANT_ALLOC: u8 = 2;
 const VARIANT_ASSIGN_TYPO: u8 = 1;
 const VARIANT_IDENTICAL_BRANCH: u8 = 1;
+const VARIANT_IDENTICAL_CONSTANT: u8 = 2;
 const VARIANT_OFF_BY_ONE: u8 = 1;
 const VARIANT_INVERTED_CLAMP: u8 = 2;
 const VARIANT_COLLAPSIBLE_IF: u8 = 1;
@@ -83,7 +97,11 @@ pub copy struct IdiomFinding {
 }
 
 pub fn idiom_message(finding: IdiomFinding) -> Str {
-    if finding.code == IDENTICAL {
+    if finding.code == CODE_NUMBER_OVERBROAD {
+        "this exclusive loan reads and writes only a proper subset of the record fields"
+    } else if finding.code == CODE_NUMBER_UNUSED_EFFECT {
+        "this Fail capability is unused by the checked body and its direct callees"
+    } else if finding.code == IDENTICAL {
         if finding.variant == VARIANT_IDENTICAL_BRANCH {
             "branches produce identical values"
         } else {
@@ -163,36 +181,36 @@ fn add_finding(
     });
 }
 
-fn instruction(in world: LintWorld, in definitions: ChunkSeq[u64], value: u64) -> Option[InstRow] {
+fn instruction(in world: L, in definitions: ChunkSeq[u64], value: u64) -> Option[InstRow] {
     let at = definitions.try_get(value).unwrap_or(NO_INDEX);
     if at == NO_INDEX {
         Option::None
     } else {
-        Option::Some(world.l.program.inst(at))
+        Option::Some(world.program.inst(at))
     }
 }
 
-fn operand(in world: LintWorld, inst: InstRow, offset: u64) -> u64 {
-    world.l.program.op(wrapping_add(inst.a, offset))
+fn operand(in world: L, inst: InstRow, offset: u64) -> u64 {
+    world.program.op(wrapping_add(inst.a, offset))
 }
 
-fn symbol_is(in world: LintWorld, symbol: u64, in text: Str) -> bool {
-    world.l.ctx.names.spells(wrapping_u32(symbol), in text.as_bytes())
+fn symbol_is(in world: L, symbol: u64, in text: Str) -> bool {
+    world.ctx.names.spells(wrapping_u32(symbol), in text.as_bytes())
 }
 
-fn float_type(in world: LintWorld, ty: u32) -> bool {
-    let t = world.l.ctx.types.node(ty);
-    let known = world.l.ctx.world.k;
+fn float_type(in world: L, ty: u32) -> bool {
+    let t = world.ctx.types.node(ty);
+    let known = world.ctx.world.k;
     t.kind == TyKind::Named && t.n == 0 && (t.name == known.f32_ || t.name == known.f64_)
 }
 
-fn exact_integer(in world: LintWorld, ty: u32) -> bool {
-    let t = world.l.ctx.types.node(ty);
+fn exact_integer(in world: L, ty: u32) -> bool {
+    let t = world.ctx.types.node(ty);
     t.kind == TyKind::Lit
-        || (t.kind == TyKind::Named && t.n == 0 && world.l.ctx.world.k.is_integer(t.name))
+        || (t.kind == TyKind::Named && t.n == 0 && world.ctx.world.k.is_integer(t.name))
 }
 
-fn same_read_place(in world: LintWorld, left: InstRow, right: InstRow) -> bool {
+fn same_read_place(in world: L, left: InstRow, right: InstRow) -> bool {
     if left.op != Op::Read
         || right.op != Op::Read
         || left.tin != right.tin
@@ -204,25 +222,25 @@ fn same_read_place(in world: LintWorld, left: InstRow, right: InstRow) -> bool {
     }
     let l = operand(in world, left, READ_PATH);
     let r = operand(in world, right, READ_PATH);
-    let n = world.l.program.path(l).n;
-    if n != world.l.program.path(r).n {
+    let n = world.program.path(l).n;
+    if n != world.program.path(r).n {
         return false;
     }
     for i in 0..n {
-        if world.l.program.path_name(l, i) != world.l.program.path_name(r, i) {
+        if world.program.path_name(l, i) != world.program.path_name(r, i) {
             return false;
         }
     }
     true
 }
 
-fn same_scalar(in world: LintWorld, left: InstRow, right: InstRow) -> bool {
+fn same_scalar(in world: L, left: InstRow, right: InstRow) -> bool {
     if left.ty != right.ty || left.op != right.op || left.fallible != 0 || right.fallible != 0 {
         return false;
     }
-    let ty = world.l.ctx.types.node(left.ty);
+    let ty = world.ctx.types.node(left.ty);
     if !exact_integer(in world, left.ty)
-        && !(ty.kind == TyKind::Named && ty.name == world.l.ctx.world.k.bool_)
+        && !(ty.kind == TyKind::Named && ty.name == world.ctx.world.k.bool_)
     {
         return false;
     }
@@ -234,7 +252,7 @@ fn same_scalar(in world: LintWorld, left: InstRow, right: InstRow) -> bool {
     same_read_place(in world, left, right)
 }
 
-fn integer_constant(in world: LintWorld, inst: InstRow) -> bool {
+fn integer_constant(in world: L, inst: InstRow) -> bool {
     if inst.op != Op::Const {
         return false;
     }
@@ -242,7 +260,7 @@ fn integer_constant(in world: LintWorld, inst: InstRow) -> bool {
     kind == Lit::Int || kind == Lit::WideInt
 }
 
-fn constant_nan(in world: LintWorld, in defs: ChunkSeq[u64], inst: InstRow) -> bool {
+fn constant_nan(in world: L, in defs: ChunkSeq[u64], inst: InstRow) -> bool {
     if inst.op == Op::Const && operand(in world, inst, 0) == Lit::Float {
         return from_bits_f64(operand(in world, inst, LITERAL_LOW))
             != from_bits_f64(operand(in world, inst, LITERAL_LOW));
@@ -274,37 +292,37 @@ fn constant_nan(in world: LintWorld, in defs: ChunkSeq[u64], inst: InstRow) -> b
     }
 }
 
-fn standard_length(in world: LintWorld, inst: InstRow) -> bool {
+fn standard_length(in world: L, inst: InstRow) -> bool {
     if inst.op != Op::Seq {
         return false;
     }
-    let label = widen_u64(world.l.program.pool_row(operand(in world, inst, 0)).label);
+    let label = widen_u64(world.program.pool_row(operand(in world, inst, 0)).label);
     symbol_is(in world, label, in "Len")
         || symbol_is(in world, label, in "SliceLen")
         || symbol_is(in world, label, in "Str(Len)")
 }
 
-fn zero(in world: LintWorld, inst: InstRow) -> bool {
+fn zero(in world: L, inst: InstRow) -> bool {
     integer_constant(in world, inst)
         && operand(in world, inst, LITERAL_LOW) == 0
         && operand(in world, inst, LITERAL_HIGH) == 0
 }
 
-fn symbol_starts_with(in world: LintWorld, symbol: u64, in prefix: Str) -> bool {
+fn symbol_starts_with(in world: L, symbol: u64, in prefix: Str) -> bool {
     let sym = wrapping_u32(symbol);
     let bytes = prefix.as_bytes();
-    if world.l.ctx.names.size(sym) < bytes.len() {
+    if world.ctx.names.size(sym) < bytes.len() {
         return false;
     }
     for i in 0..bytes.len() {
-        if world.l.ctx.names.byte(sym, i) != bytes.try_get(i).unwrap_or(0) {
+        if world.ctx.names.byte(sym, i) != bytes.try_get(i).unwrap_or(0) {
             return false;
         }
     }
     true
 }
 
-fn scan_unary(in world: LintWorld, inst: InstRow, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+fn scan_unary(in world: L, inst: InstRow, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
     let op = operand(in world, inst, 0);
     if symbol_starts_with(in world, op, in WRAPPING_PREFIX) {
         add_finding(inout r#out, RESTRICTED, fi, inst.s0, inst.s1, VARIANT_WRAP);
@@ -317,7 +335,7 @@ fn scan_unary(in world: LintWorld, inst: InstRow, fi: u64, inout r#out: ChunkSeq
 // corresponding max(min(...), lo). Only primitive binary operations
 // qualify. A user function named min or max remains an ordinary call.
 fn inverted_clamp(
-    in world: LintWorld,
+    in world: L,
     in defs: ChunkSeq[u64],
     outer_min: bool,
     nested: InstRow,
@@ -344,7 +362,7 @@ fn inverted_clamp(
             let inner = from_bits_f64(operand(in world, other, LITERAL_LOW));
             let low = if outer_min { inner } else { outer };
             let high = if outer_min { outer } else { inner };
-            if world.l.ctx.types.node(bound.ty).name == world.l.ctx.world.k.f32_ {
+            if world.ctx.types.node(bound.ty).name == world.ctx.world.k.f32_ {
                 if nearest_f32(low) > nearest_f32(high) {
                     return true;
                 }
@@ -356,12 +374,63 @@ fn inverted_clamp(
     false
 }
 
+// A checked graph can already contain literals in place of Bridge or
+// module constants. Compare the original tokens too. Numeric literals of
+// different spelling are equivalent once the checked kinds and bits agree.
+fn same_constant_tokens(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    left: InstRow,
+    right: InstRow
+) -> bool {
+    if left.s0 >= left.s1 || right.s0 >= right.s1 || left.s1 > right.s0 || right.s1 > bytes.len() {
+        return false;
+    }
+    let a = bytes[left.s0..left.s1];
+    let b = bytes[right.s0..right.s1];
+    if a.eq(in b) {
+        return true;
+    }
+    let mut i = token_at(in tokens, left.s0);
+    let mut j = token_at(in tokens, right.s0);
+    if tokens_start(in tokens, i) != left.s0 || tokens_start(in tokens, j) != right.s0 {
+        return false;
+    }
+    let mut seen = false;
+    loop {
+        while tokens_start(in tokens, i) < left.s1 && trivia(token_kind(in tokens, i)) {
+            i = i +% 1;
+        }
+        while tokens_start(in tokens, j) < right.s1 && trivia(token_kind(in tokens, j)) {
+            j = j +% 1;
+        }
+        let lo = tokens_start(in tokens, i);
+        let ro = tokens_start(in tokens, j);
+        if lo >= left.s1 || ro >= right.s1 {
+            return seen && lo >= left.s1 && ro >= right.s1;
+        }
+        let l = token_kind(in tokens, i);
+        let r = token_kind(in tokens, j);
+        if !((l == k_int() || l == k_suffixed_int()) && (r == k_int() || r == k_suffixed_int()))
+            && (l != r
+                || !bytes[lo..token_end(in tokens, i)].eq(in bytes[ro..token_end(in tokens, j)]))
+        {
+            return false;
+        }
+        seen = true;
+        i = i +% 1;
+        j = j +% 1;
+    }
+}
+
 fn scan_binary(
-    in world: LintWorld,
+    in world: L,
     in defs: ChunkSeq[u64],
     inst: InstRow,
     fi: u64,
     det_float: bool,
+    in tokens: Tokens,
+    in source: Slice[u8],
     inout r#out: ChunkSeq[IdiomFinding]
 ) {
     let left = match instruction(in world, in defs, operand(in world, inst, BINARY_LEFT)) {
@@ -399,12 +468,20 @@ fn scan_binary(
         }
     }
     if same_scalar(in world, left, right)
+        && (left.op != Op::Const
+            || source.len() == 0
+            || same_constant_tokens(in tokens, in source, left, right))
         && (comparison
             || symbol_is(in world, op, in "-")
             || symbol_is(in world, op, in "wrapping_sub")
             || symbol_is(in world, op, in "^"))
     {
-        add_finding(inout r#out, IDENTICAL, fi, inst.s0, inst.s1, 0);
+        let variant = if left.op == Op::Const {
+            VARIANT_IDENTICAL_CONSTANT
+        } else {
+            0
+        };
+        add_finding(inout r#out, IDENTICAL, fi, inst.s0, inst.s1, variant);
     }
     if inst.s0 < inst.s1
         && equality
@@ -1245,7 +1322,7 @@ fn same_scalar_tree(in ast: Ast, in world: LintWorld, x: u32, y: u32, depth: u64
     let node = world.l.ctx.types.node(ty);
     let child = wrapping_add(depth, 1);
     ty != none()
-        && (exact_integer(in world, ty)
+        && (exact_integer(in world.l, ty)
             || (node.kind == TyKind::Named && node.name == world.l.ctx.world.k.bool_))
         && same_scalar_tree(in ast, in world, a.b, b.b, child)
         && (a.kind == EX_UNARY || same_scalar_tree(in ast, in world, a.c, b.c, child))
@@ -1271,7 +1348,7 @@ fn unsigned_place(in ast: Ast, in world: LintWorld, id: u32) -> bool {
         return false;
     }
     let ty = world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end));
-    if ty == none() || !exact_integer(in world, ty) {
+    if ty == none() || !exact_integer(in world.l, ty) {
         return false;
     }
     let name = world.l.ctx.types.node(ty).name;
@@ -1557,7 +1634,7 @@ pub fn idiom_findings(
                     if inst.s0 < inst.s1
                         && inst.s0 >= widen_u64(body.start)
                         && inst.s1 <= widen_u64(body.end)
-                        && standard_length(in world, inst)
+                        && standard_length(in world.l, inst)
                     {
                         len_spans.push(inst.s0);
                         len_spans.push(inst.s1);
@@ -1573,9 +1650,18 @@ pub fn idiom_findings(
                         && inst.s1 <= widen_u64(body.end)
                     {
                         if inst.op == Op::Binary {
-                            scan_binary(in world, in defs, inst, fi, det_float, inout r#out);
+                            scan_binary(
+                                in world.l,
+                                in defs,
+                                inst,
+                                fi,
+                                det_float,
+                                in tokens,
+                                in bytes,
+                                inout r#out
+                            );
                         } else if inst.op == Op::Unary {
-                            scan_unary(in world, inst, fi, inout r#out);
+                            scan_unary(in world.l, inst, fi, inout r#out);
                         }
                     }
                 }
@@ -1832,6 +1918,1033 @@ pub fn idiom_boolean_replacement(
     Option::None
 }
 
+// Keep only module-local facts from the compiler arena. The same primitive
+// checks run for ordinary lint and for the assembled target graph. A span
+// is never interpreted as a local offset before checking its module tag.
+const COMPILER_MODULE_SHIFT: u32 = 32;
+pub const KEPT_MODULES: u64 = 65536;
+pub const KEPT_OPERATORS: u64 = 1048576;
+const AUXILIARY_SITE: u64 = 0;
+const PURE_OPERATION: u8 = 1;
+const SEQUENCE_BIND: u8 = 2;
+const SEQUENCE_PUSH: u8 = 3;
+const SEQUENCE_LEN: u8 = 4;
+const MODE_PARAMETER: u8 = 5;
+const FAIL_FREE_BODY: u8 = 6;
+const PARTIAL_PARAMETER: u8 = 7;
+const FAIL_EFFECT: Str = "Fail";
+pub const BIND_KIND: u64 = 1;
+pub const BIND_SLOT: u64 = 4;
+pub const SEQ_ARG_COUNT: u64 = 1;
+pub const RECEIVER_PASS: u64 = 2;
+pub const RECEIVER_VALUE: u64 = 3;
+pub const RECEIVER_ROOT: u64 = 4;
+pub const RECEIVER_PATH: u64 = 5;
+pub const READ_PASS: u64 = 2;
+pub const STMT_LET: u8 = 1;
+pub const BUILTIN_NEW: Str = "New";
+pub const BUILTIN_PUSH: Str = "Push";
+
+copy struct CompilerSite {
+    start: u32,
+    end: u32,
+    code: u64,
+    variant: u8,
+    slot: u64,
+    next: u64
+}
+
+pub struct CompilerIdioms {
+    heads: ChunkSeq[u64],
+    sites: ChunkSeq[CompilerSite]
+}
+
+// Storage preallocated before entering the compiler arena is an optimization.
+// When it does not fit the caller keeps the complete original index instead.
+pub fn compiler_idiom_storage() -> CompilerIdioms {
+    CompilerIdioms {
+        heads: ChunkSeq::with_capacity[u64](KEPT_MODULES),
+        sites: ChunkSeq::with_capacity[CompilerSite](KEPT_OPERATORS)
+    }
+}
+
+pub fn retain_compiler_idioms(in index: CompilerIdioms, inout kept: CompilerIdioms) -> bool {
+    if index.heads.len() > KEPT_MODULES || index.sites.len() > KEPT_OPERATORS {
+        return false;
+    }
+    kept.heads.extend(in index.heads.as_slice());
+    kept.sites.extend(in index.sites.as_slice());
+    true
+}
+
+fn index_site(
+    inout index: CompilerIdioms,
+    in bases: Slice[u64],
+    inst: InstRow,
+    code: u64,
+    variant: u8,
+    slot: u64
+) {
+    index_span(inout index, in bases, inst.s0, inst.s1, code, variant, slot);
+}
+
+fn index_span(
+    inout index: CompilerIdioms,
+    in bases: Slice[u64],
+    s0: u64,
+    s1: u64,
+    code: u64,
+    variant: u8,
+    slot: u64
+) {
+    let module = s0 >> COMPILER_MODULE_SHIFT;
+    if s0 >= s1 || (s1 >> COMPILER_MODULE_SHIFT) != module {
+        return;
+    }
+    let base = bases.try_get(module).unwrap_or(NO_INDEX);
+    let start = widen_u64(wrapping_u32(s0));
+    let end = widen_u64(wrapping_u32(s1));
+    if start < base {
+        return;
+    }
+    let next = index.heads.try_get(module).unwrap_or(NO_INDEX);
+    let _ = index.heads.try_set(module, index.sites.len());
+    index.sites.push(CompilerSite {
+        start: wrapping_u32(start -% base),
+        end: wrapping_u32(end -% base),
+        code,
+        variant,
+        slot,
+        next
+    });
+}
+
+fn compiler_sequence_site(
+    in low: L,
+    in definitions: ChunkSeq[u64],
+    inst: InstRow
+) -> Option[(u8, u64)] {
+    if inst.op == Op::Bind && operand(in low, inst, BIND_KIND) == Pat::Bind {
+        let origin = instruction(in low, in definitions, operand(in low, inst, 0))?;
+        if origin.op != Op::Seq
+            || origin.s0 != inst.s0
+            || origin.s1 != inst.s1
+            || operand(in low, origin, SEQ_ARG_COUNT) != 0
+        {
+            return Option::None;
+        }
+        let ty = low.ctx.types.node(origin.ty);
+        let pool = low.program.pool_row(operand(in low, origin, 0));
+        if ty.kind == TyKind::Named
+            && ty.name == low.ctx.world.k.chunk_seq
+            && ty.n == 1
+            && (pool.kind == PoolKind::MakeSeq || pool.kind == PoolKind::Seq)
+            && low.ctx.names.spells(pool.label, in BUILTIN_NEW.as_bytes())
+        {
+            return Option::Some((SEQUENCE_BIND, operand(in low, inst, BIND_SLOT)));
+        }
+    } else if inst.op == Op::Seq {
+        if standard_length(in low, inst) {
+            return Option::Some((SEQUENCE_LEN, NO_INDEX));
+        }
+        let pool = low.program.pool_row(operand(in low, inst, 0));
+        if (pool.kind != PoolKind::Seq && pool.kind != PoolKind::MakeSeq)
+            || !low.ctx.names.spells(pool.label, in BUILTIN_PUSH.as_bytes())
+            || operand(in low, inst, SEQ_ARG_COUNT) == 0
+            || operand(in low, inst, RECEIVER_PASS) != widen_u64(TyPass::Inout)
+            || low.program.path(operand(in low, inst, RECEIVER_PATH)).n != 0
+        {
+            return Option::None;
+        }
+        let read = instruction(in low, in definitions, operand(in low, inst, RECEIVER_VALUE))?;
+        if read.op == Op::Read
+            && operand(in low, read, READ_PROJECTIONS) == 0
+            && operand(in low, read, READ_PASS) == widen_u64(TyPass::Inout)
+            && low.program.path(operand(in low, read, READ_PATH)).n == 0
+        {
+            let slot = operand(in low, read, 0);
+            if operand(in low, inst, RECEIVER_ROOT) == slot +% 1 {
+                return Option::Some((SEQUENCE_PUSH, slot));
+            }
+        }
+    }
+    Option::None
+}
+
+fn simple_scalar(in low: L, in defs: ChunkSeq[u64], value: u64) -> bool {
+    let inst = match instruction(in low, in defs, value) {
+        Option::Some(inst) => inst,
+        Option::None => return false,
+    };
+    if inst.fallible != 0
+        || float_type(in low, inst.ty)
+        || (inst.op != Op::Const && inst.op != Op::Read)
+    {
+        return false;
+    }
+    let ty = low.ctx.types.node(inst.ty);
+    ty.kind == TyKind::Lit
+        || (ty.kind == TyKind::Named && ty.n == 0 && low.ctx.world.k.is_scalar(ty.name))
+}
+
+// The operand of Write spells the complete destination place. A write to
+// any descendant pins the root. Read instead names a slot and a path.
+fn written_place(in low: L, inst: InstRow) -> (u32, u32) {
+    let name = wrapping_u32(operand(in low, inst, 0));
+    let start = low.ctx.names.start(name);
+    let end = low.ctx.names.end(name);
+    let text = low.ctx.names.text.as_slice();
+    for pos in start..end {
+        if text.try_get(pos) == Option::Some(FIELD_PATH_SEPARATOR) {
+            let slot = low.ctx.names.lookup(in text[start..pos]);
+            let first = pos +% 1;
+            let mut last = first;
+            while last < end && text.try_get(last) != Option::Some(FIELD_PATH_SEPARATOR) {
+                last = last +% 1;
+            }
+            return (slot, low.ctx.names.lookup(in text[first..last]));
+        }
+    }
+    (if start == end { none() } else { name }, none())
+}
+
+copy struct FieldAccess {
+    field: u32,
+    written: bool,
+    next: u64
+}
+
+struct FieldFootprints {
+    heads: ChunkSeq[u64],
+    accesses: ChunkSeq[FieldAccess],
+    touched: ChunkSeq[bool]
+}
+
+// Zero means an empty chain. NO_INDEX excludes a slot from consideration.
+fn add_access(inout fields: FieldFootprints, slot: u64, field: u32, written: bool) {
+    let next = fields.heads.try_get(slot).unwrap_or(NO_INDEX);
+    if next != NO_INDEX {
+        fields.accesses.push(FieldAccess { field, written, next });
+        let _ = fields.heads.try_set(slot, fields.accesses.len());
+    }
+}
+
+// Cover nested paths by their top-level field. This over-approximates the
+// footprint, so an untouched sibling still witnesses strict narrowing.
+fn proper_footprint(in low: L, ty: u32, head: u64, inout fields: FieldFootprints) -> bool {
+    if head == NO_INDEX || head == 0 {
+        return false;
+    }
+    let node = low.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    let id = low.ctx.world.lookup(node.name);
+    if id == none() {
+        return false;
+    }
+    let adt = low.ctx.world.adt(id);
+    if adt.is_enum || adt.vn != 1 {
+        return false;
+    }
+    let variant = low.ctx.world.variant(widen_u64(adt.va));
+    let mut at = head;
+    let mut whole = false;
+    let mut written = false;
+    let mut count: u64 = 0;
+    while let Option::Some(access) = fields.accesses.try_get(at -% 1) {
+        at = access.next;
+        written = written || access.written;
+        let field = widen_u64(access.field);
+        if field >= fields.touched.len() {
+            whole = true;
+        } else if !fields.touched.try_get(field).unwrap_or(true) {
+            let _ = fields.touched.try_set(field, true);
+            count = count +% 1;
+        }
+    }
+    at = head;
+    while let Option::Some(access) = fields.accesses.try_get(at -% 1) {
+        at = access.next;
+        let _ = fields.touched.try_set(widen_u64(access.field), false);
+    }
+    written && !whole && count < widen_u64(variant.fc)
+}
+
+// Reuse one symbol table across functions. Entries are live only for this
+// row's parameters and are cleared together, including on uncertain paths.
+// No per-parameter walk of the CFG is necessary.
+fn compiler_modes(
+    in low: L,
+    in bases: Slice[u64],
+    row: FnRow,
+    address_taken: bool,
+    inout fields: FieldFootprints,
+    inout candidates: ChunkSeq[u8],
+    inout index: CompilerIdioms
+) {
+    let owner = low.ast.fn_index(row.name);
+    if owner == NO_INDEX || row.bc == 0 {
+        return;
+    }
+    let f = low.ast.function(owner);
+    if !f.has_body || f.generic_count != 0 || f.ext_count != 0 {
+        return;
+    }
+    let mut any = false;
+    fields.accesses.clear();
+    for i in 0..f.param_count {
+        let p = low.ast.param(f.param_start +% i);
+        if (p.pass == TyPass::Inout || p.pass == TyPass::Sink)
+            && p.proj_count == 0
+            && p.s0 < p.s1
+            && low.ctx.types.kind(p.ty) != TyKind::Infer
+        {
+            let _ = candidates.try_set(widen_u64(p.name), p.pass);
+            if p.pass == TyPass::Inout && !address_taken {
+                let _ = fields.heads.try_set(widen_u64(p.name), 0);
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    let mut opaque = false;
+    for bi in row.b0..(row.b0 +% row.bc) {
+        let block = low.program.block(bi);
+        for at in block.i0..(block.i0 +% block.ic) {
+            let inst = low.program.inst(at);
+            if inst.op == Op::Closure || inst.op == Op::Handle || inst.op == Op::Indirect {
+                // A lifted function can capture a slot without a local Read.
+                opaque = true;
+                break;
+            }
+            if inst.op == Op::Write {
+                let (slot, field) = written_place(in low, inst);
+                if slot == none() {
+                    opaque = true;
+                    break;
+                }
+                let _ = candidates.try_set(widen_u64(slot), TyPass::In);
+                add_access(inout fields, widen_u64(slot), field, true);
+            } else if inst.op == Op::Seq
+                && inst.n > RECEIVER_PATH
+                && operand(in low, inst, SEQ_ARG_COUNT) != 0
+                && operand(in low, inst, RECEIVER_PASS) == widen_u64(TyPass::Inout)
+            {
+                // An indexed write can read the sequence as `in` and then
+                // lend its element exclusively. The receiver operand, not
+                // that initial read, records the loan of the backing place.
+                let root = operand(in low, inst, RECEIVER_ROOT);
+                if root == 0 {
+                    opaque = true;
+                    break;
+                }
+                let slot = root -% 1;
+                let _ = candidates.try_set(slot, TyPass::In);
+                let path = operand(in low, inst, RECEIVER_PATH);
+                let field = if low.program.path(path).n == 0 {
+                    none()
+                } else {
+                    low.program.path_name(path, 0)
+                };
+                add_access(inout fields, slot, field, true);
+            } else if inst.op == Op::Read {
+                let slot = operand(in low, inst, 0);
+                if fields.heads.try_get(slot).unwrap_or(NO_INDEX) != NO_INDEX {
+                    let path = operand(in low, inst, READ_PATH);
+                    let field = if low.program.path(path).n == 0
+                        || operand(in low, inst, READ_PROJECTIONS) != 0
+                    {
+                        none()
+                    } else {
+                        low.program.path_name(path, 0)
+                    };
+                    add_access(inout fields, slot, field, false);
+                }
+                let mode = candidates.try_get(slot).unwrap_or(TyPass::In);
+                let pass = operand(in low, inst, READ_PASS);
+                if mode == TyPass::In || pass == widen_u64(TyPass::In) {
+                    continue;
+                }
+                // Scalar copies from an exclusive loan never consume the
+                // owner. A sink of an owning parameter still pins its mode.
+                let ty = low.ctx.types.node(inst.ty);
+                let copied = mode == TyPass::Inout
+                    && pass == widen_u64(TyPass::Sink)
+                    && ty.kind == TyKind::Named
+                    && ty.n == 0
+                    && low.ctx.world.k.is_scalar(ty.name);
+                if !copied {
+                    let _ = candidates.try_set(slot, TyPass::In);
+                }
+            }
+        }
+        if opaque {
+            break;
+        }
+    }
+    let bounds = bounds_new();
+    for i in 0..f.param_count {
+        let p = low.ast.param(f.param_start +% i);
+        let slot = widen_u64(p.name);
+        let mode = candidates.try_get(slot).unwrap_or(TyPass::In);
+        let _ = candidates.try_set(slot, TyPass::In);
+        let head = fields.heads.try_get(slot).unwrap_or(NO_INDEX);
+        let _ = fields.heads.try_set(slot, NO_INDEX);
+        if !opaque && proper_footprint(in low, p.ty, head, inout fields) {
+            index_span(inout index, in bases, p.s0, p.s1, AUXILIARY_SITE, PARTIAL_PARAMETER, owner);
+        }
+        if opaque || mode == TyPass::In {
+            continue;
+        }
+        let variant = if mode == TyPass::Inout {
+            MODE_INOUT
+        } else if read_mode(in low.ctx.types, in low.ctx.names, in low.ctx.world, p.ty, in bounds)
+            == TyMode::Copy
+        {
+            MODE_SINK
+        } else {
+            MODE_DROP_ADVICE
+        };
+        index_span(
+            inout index,
+            in bases,
+            p.s0,
+            p.s1,
+            AUXILIARY_SITE,
+            MODE_PARAMETER,
+            widen_u64(variant)
+        );
+    }
+}
+
+// Original Stage 2 functions store row IDs. Functions loaded through the
+// checked wire and lifted functions carry a Row type instead.
+fn closed_failure_row(in low: L, owner: u64) -> bool {
+    if owner == NO_INDEX {
+        return false;
+    }
+    let f = low.ast.function(owner);
+    if !f.has_body || f.constant || f.ext_count != 0 || f.generic_count != 0 {
+        return false;
+    }
+    let id = if owner < low.native_effect_row_limit {
+        f.effects
+    } else {
+        let ty = low.ctx.types.node(f.effects);
+        if ty.kind != TyKind::Row {
+            return false;
+        }
+        ty.r2
+    };
+    let row = low.ctx.types.row(id);
+    if row.tail != 0 || row.n != 1 {
+        return false;
+    }
+    let effect = low.ctx.types.effect_at(widen_u64(row.a));
+    effect.label == 0
+        && effect.n == 1
+        && low.ctx.names.spells(effect.name, in FAIL_EFFECT.as_bytes())
+}
+
+copy struct CallerEdge {
+    caller: u64,
+    next: u64
+}
+
+// A reverse call graph solves the may-fail fixed point. Recursion alone
+// cannot introduce a failure. Every unknown transfer, performed effect or
+// reachable failing primitive blocks the entire upstream call chain.
+fn compiler_effects(
+    in low: L,
+    in bases: Slice[u64],
+    in taken: ChunkSeq[bool],
+    inout index: CompilerIdioms
+) {
+    let count = low.program.fn_count();
+    let mut rows = ChunkSeq::new[u64]();
+    rows.resize(low.ctx.names.len(), NO_INDEX);
+    let mut candidates = ChunkSeq::new[u64]();
+    for fi in 0..count {
+        let row = low.program.function(fi);
+        let _ = rows.try_set(widen_u64(row.name), fi);
+        if row.bc != 0 && closed_failure_row(in low, low.ast.fn_index(row.name)) {
+            candidates.push(fi);
+        }
+    }
+    if candidates.len() == 0 {
+        return;
+    }
+    let mut heads = ChunkSeq::new[u64]();
+    heads.resize(count, NO_INDEX);
+    let mut edges = ChunkSeq::new[CallerEdge]();
+    let mut blocked = ChunkSeq::new[bool]();
+    blocked.resize(count, false);
+    let mut pending = ChunkSeq::new[u64]();
+    for fi in 0..count {
+        let row = low.program.function(fi);
+        let owner = low.ast.fn_index(row.name);
+        let mut unknown = row.bc == 0
+            || owner == NO_INDEX
+            || taken.try_get(widen_u64(row.name)).unwrap_or(true);
+        if !unknown {
+            let f = low.ast.function(owner);
+            unknown = !f.has_body || f.ext_count != 0 || f.generic_count != 0;
+        }
+        for bi in row.b0..(row.b0 +% row.bc) {
+            let block = low.program.block(bi);
+            for at in block.i0..(block.i0 +% block.ic) {
+                let inst = low.program.inst(at);
+                if unknown {
+                    continue;
+                }
+                if inst.op == Op::Call {
+                    let callee = rows.try_get(operand(in low, inst, 0)).unwrap_or(NO_INDEX);
+                    if callee == NO_INDEX {
+                        unknown = true;
+                    } else {
+                        let next = heads.try_get(callee).unwrap_or(NO_INDEX);
+                        let _ = heads.try_set(callee, edges.len());
+                        edges.push(CallerEdge { caller: fi, next });
+                    }
+                } else if inst.op == Op::Unary || inst.op == Op::Binary {
+                    unknown = inst.has_token != 0
+                        || low.ctx.world.may_overflow(inst.s0, inst.s1)
+                        || low.ctx.world.is_partial(inst.s0, inst.s1);
+                } else if inst.op != Op::Const
+                    && inst.op != Op::Unit
+                    && inst.op != Op::Read
+                    && inst.op != Op::Bind
+                    && inst.op != Op::Write
+                    && inst.op != Op::Tuple
+                    && inst.op != Op::Data
+                    && inst.op != Op::Project
+                {
+                    unknown = true;
+                }
+                if inst.op != Op::Call && inst.fallible != 0 {
+                    unknown = true;
+                }
+            }
+        }
+        if unknown && !blocked.try_get(fi).unwrap_or(true) {
+            let _ = blocked.try_set(fi, true);
+            pending.push(fi);
+        }
+    }
+    while let Option::Some(fi) = pending.pop() {
+        let mut at = heads.try_get(fi).unwrap_or(NO_INDEX);
+        while let Option::Some(edge) = edges.try_get(at) {
+            at = edge.next;
+            if !blocked.try_get(edge.caller).unwrap_or(true) {
+                let _ = blocked.try_set(edge.caller, true);
+                pending.push(edge.caller);
+            }
+        }
+    }
+    for fi in candidates.as_slice() {
+        if !blocked.try_get(fi).unwrap_or(true) {
+            let f = low.ast.function(low.ast.fn_index(low.program.function(fi).name));
+            let body = low.ast.ex(f.body);
+            index_span(inout index, in bases, body.s0, body.s1, AUXILIARY_SITE, FAIL_FREE_BODY, fi);
+        }
+    }
+}
+
+pub fn compiler_idiom_index(in low: L, in bases: Slice[u64]) -> CompilerIdioms {
+    let no_tokens = @vesper/front::lex::tokens_new(0);
+    let mut index = CompilerIdioms {
+        heads: ChunkSeq::new[u64](),
+        sites: ChunkSeq::new[CompilerSite]()
+    };
+    index.heads.resize(bases.len(), NO_INDEX);
+    // Function-valued reads pin signatures across module boundaries. Mark
+    // before analyzing any owner so source/discovery order is immaterial.
+    let mut taken = ChunkSeq::new[bool]();
+    taken.resize(low.ctx.names.len(), false);
+    for inst in low.program.insts.as_slice() {
+        if inst.op == Op::Read {
+            let _ = taken.try_set(operand(in low, inst, 0), true);
+        }
+    }
+    compiler_effects(in low, in bases, in taken, inout index);
+    let mut fields = FieldFootprints {
+        heads: ChunkSeq::new[u64](),
+        accesses: ChunkSeq::new[FieldAccess](),
+        touched: ChunkSeq::new[bool]()
+    };
+    fields.heads.resize(low.ctx.names.len(), NO_INDEX);
+    fields.touched.resize(low.ctx.names.len(), false);
+    let mut defs = ChunkSeq::new[u64]();
+    let mut findings = ChunkSeq::new[IdiomFinding]();
+    let mut candidates = ChunkSeq::new[u8]();
+    candidates.resize(low.ctx.names.len(), TyPass::In);
+    for fi in 0..low.program.fn_count() {
+        let row = low.program.function(fi);
+        let pinned = taken.try_get(widen_u64(row.name)).unwrap_or(true);
+        compiler_modes(in low, in bases, row, pinned, inout fields, inout candidates, inout index);
+        // SSA numbering restarts in each lowered function, including lifted
+        // closure bodies. Collect all blocks before following an operand.
+        defs.clear();
+        for bi in row.b0..(row.b0 +% row.bc) {
+            let block = low.program.block(bi);
+            for at in block.i0..(block.i0 +% block.ic) {
+                let inst = low.program.inst(at);
+                if inst.dest == none() {
+                    continue;
+                }
+                let id = widen_u64(inst.dest);
+                if id >= defs.len() {
+                    defs.resize(id +% 1, NO_INDEX);
+                }
+                let _ = defs.try_set(id, at);
+            }
+        }
+        for bi in row.b0..(row.b0 +% row.bc) {
+            let block = low.program.block(bi);
+            for at in block.i0..(block.i0 +% block.ic) {
+                let inst = low.program.inst(at);
+                if inst.s0 >= inst.s1 {
+                    continue;
+                }
+                findings.clear();
+                if inst.op == Op::Binary {
+                    // The source function's DetFloat row is checked on
+                    // projection, after the graph arena has been released.
+                    // Compiler sites are reconciled with their authored
+                    // operands in append_compiler_idioms after releasing IR.
+                    scan_binary(
+                        in low,
+                        in defs,
+                        inst,
+                        fi,
+                        false,
+                        in no_tokens,
+                        in "".as_bytes(),
+                        inout findings
+                    );
+                    if inst.fallible == 0
+                        && inst.has_token == 0
+                        && simple_scalar(in low, in defs, operand(in low, inst, BINARY_LEFT))
+                        && simple_scalar(in low, in defs, operand(in low, inst, BINARY_RIGHT))
+                    {
+                        index_site(
+                            inout index,
+                            in bases,
+                            inst,
+                            AUXILIARY_SITE,
+                            PURE_OPERATION,
+                            NO_INDEX
+                        );
+                    }
+                } else if inst.op == Op::Unary {
+                    scan_unary(in low, inst, fi, inout findings);
+                } else if let Option::Some((variant, slot)) = compiler_sequence_site(
+                    in low,
+                    in defs,
+                    inst
+                ) {
+                    index_site(inout index, in bases, inst, AUXILIARY_SITE, variant, slot);
+                }
+                for finding in findings.as_slice() {
+                    index_site(
+                        inout index,
+                        in bases,
+                        inst,
+                        finding.code,
+                        finding.variant,
+                        NO_INDEX
+                    );
+                }
+            }
+        }
+    }
+    index
+}
+
+// Hash both ends. Left-associative binary expressions often share a start
+// offset. The bucket is only a lookup hint, never evidence of identity.
+fn site_key(start: u32, end: u32, buckets: u64) -> u64 {
+    if buckets == 0 {
+        return 0;
+    }
+    ((wrapping_shl_u64(widen_u64(start), COMPILER_MODULE_SHIFT) | widen_u64(end))
+        ^ widen_u64(start))
+        % buckets
+}
+
+fn local_sites(
+    in index: CompilerIdioms,
+    module: u64,
+    bytes: u64,
+    expressions: u64
+) -> CompilerIdioms {
+    let mut local = CompilerIdioms {
+        heads: ChunkSeq::new[u64](),
+        sites: ChunkSeq::new[CompilerSite]()
+    };
+    local.heads.resize(expressions +% 1, NO_INDEX);
+    let mut at = index.heads.try_get(module).unwrap_or(NO_INDEX);
+    loop {
+        let mut site = match index.sites.try_get(at) {
+            Option::Some(site) => site,
+            Option::None => break,
+        };
+        at = site.next;
+        if widen_u64(site.end) > bytes {
+            continue;
+        }
+        let key = site_key(site.start, site.end, local.heads.len());
+        site.next = local.heads.try_get(key).unwrap_or(NO_INDEX);
+        let mut previous = site.next;
+        let mut duplicate = false;
+        while let Option::Some(other) = local.sites.try_get(previous) {
+            if other.start == site.start
+                && other.end == site.end
+                && other.code == site.code
+                && other.variant == site.variant
+                && other.slot == site.slot
+            {
+                duplicate = true;
+                break;
+            }
+            previous = other.next;
+        }
+        if !duplicate {
+            let _ = local.heads.try_set(key, local.sites.len());
+            local.sites.push(site);
+        }
+    }
+    local
+}
+
+fn site_for(in local: CompilerIdioms, e: ExprNode) -> u64 {
+    local.heads.try_get(site_key(e.start, e.end, local.heads.len())).unwrap_or(NO_INDEX)
+}
+
+fn auxiliary(in local: CompilerIdioms, e: ExprNode, kind: u8) -> Option[u64] {
+    auxiliary_span(in local, e.start, e.end, kind)
+}
+
+fn auxiliary_span(in local: CompilerIdioms, start: u32, end: u32, kind: u8) -> Option[u64] {
+    let key = site_key(start, end, local.heads.len());
+    let mut at = local.heads.try_get(key).unwrap_or(NO_INDEX);
+    let mut matched: Option[u64] = Option::None;
+    while let Option::Some(site) = local.sites.try_get(at) {
+        at = site.next;
+        if site.start == start
+            && site.end == end
+            && site.code == AUXILIARY_SITE
+            && site.variant == kind
+        {
+            if matched.is_some() {
+                return Option::None;
+            }
+            matched = Option::Some(site.slot);
+        }
+    }
+    matched
+}
+
+fn block_stmt(in ast: Ast, block: ExprNode, i: u64) -> StmtNode {
+    ast.stmts.get_or(
+        idx_from_raw[StmtNode](list_at(in ast, block.a, i)),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
+    )
+}
+
+fn simple_operand(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    e.kind == EX_NAME || e.kind == EX_LITERAL
+}
+
+// A fresh sequence immediately followed by unconditional pushes in a
+// nonempty constant loop. Binding identity is the checked Place IR slot.
+// Even a syntactically identical .push on a shadowing binding must fail.
+fn compiler_bounded_push(
+    in ast: Ast,
+    in local: CompilerIdioms,
+    init: ExprNode,
+    rep: ExprNode
+) -> bool {
+    if init.kind != EX_CALL || rep.kind != EX_FOR {
+        return false;
+    }
+    let slot = match auxiliary(in local, init, SEQUENCE_BIND) {
+        Option::Some(slot) => slot,
+        Option::None => return false,
+    };
+    let range = expr_at(in ast, rep.b);
+    if range.kind != EX_RANGE {
+        return false;
+    }
+    let lo = match natural_bound(in ast, range.a, 0) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    let hi = match natural_bound(in ast, range.b, 0) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    if lo > hi || (lo == hi && range.c == 0) {
+        return false;
+    }
+    let body = expr_at(in ast, rep.c);
+    if body.kind != EX_BLOCK || body.b != none() || list_len(in ast, body.a) == 0 {
+        return false;
+    }
+    for i in 0..list_len(in ast, body.a) {
+        let stmt = block_stmt(in ast, body, i);
+        let call = expr_at(in ast, stmt.value);
+        if stmt.kind != EXPRESSION_STATEMENT
+            || call.kind != EX_CALL
+            || list_len(in ast, call.c) != 1
+            || auxiliary(in local, call, SEQUENCE_PUSH) != Option::Some(slot)
+        {
+            return false;
+        }
+        let arg = match ast.args.get(idx_from_raw[ArgNode](list_at(in ast, call.c, 0))) {
+            Option::Some(arg) => arg,
+            Option::None => return false,
+        };
+        if !simple_operand(in ast, arg.expr) {
+            return false;
+        }
+    }
+    true
+}
+
+fn compiler_block(
+    in ast: Ast,
+    in local: CompilerIdioms,
+    block: ExprNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    let count = list_len(in ast, block.a);
+    for i in 0..count {
+        let stmt = block_stmt(in ast, block, i);
+        let e = expr_at(in ast, stmt.value);
+        if stmt.kind == EXPRESSION_STATEMENT
+            && e.kind == EX_BINARY
+            && simple_operand(in ast, e.b)
+            && simple_operand(in ast, e.c)
+            && auxiliary(in local, e, PURE_OPERATION).is_some()
+        {
+            add_finding(inout found, IGNORED_VALUE, fi, widen_u64(e.start), widen_u64(e.end), 0);
+        } else if stmt.kind == STMT_LET && stmt.mutable && i +% 1 < count {
+            let next = block_stmt(in ast, block, i +% 1);
+            if next.kind == EXPRESSION_STATEMENT
+                && compiler_bounded_push(in ast, in local, e, expr_at(in ast, next.value))
+            {
+                add_finding(
+                    inout found,
+                    UNRESERVED_PUSH,
+                    fi,
+                    widen_u64(e.start),
+                    widen_u64(e.end),
+                    0
+                );
+            }
+        }
+    }
+}
+
+// Bridge and constant evaluation can replace different source operands by
+// the same scalar on one target. Such equality does not establish a
+// reflexive comparison. Check the authored operands at the exact IR span.
+fn identical_constant_origin(in ast: Ast, e: ExprNode) -> bool {
+    let (left, right) = if e.kind == EX_BINARY {
+        (e.b, e.c)
+    } else if e.kind == EX_CALL && list_len(in ast, e.c) == 2 {
+        let a = match ast.args.get(idx_from_raw[ArgNode](list_at(in ast, e.c, 0))) {
+            Option::Some(arg) => arg.expr,
+            Option::None => return false,
+        };
+        let b = match ast.args.get(idx_from_raw[ArgNode](list_at(in ast, e.c, 1))) {
+            Option::Some(arg) => arg.expr,
+            Option::None => return false,
+        };
+        (a, b)
+    } else {
+        return false;
+    };
+    same_pure_literal(in ast, left, right) || same_place_ast(in ast, left, right)
+}
+
+pub fn append_compiler_idioms(
+    in ast: Ast,
+    bytes: u64,
+    in index: CompilerIdioms,
+    module: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    if module >= index.heads.len() {
+        return;
+    }
+    let local = local_sites(in index, module, bytes, ast.exprs.len());
+    // Only authored free functions have independently editable effects.
+    // Methods and pact members are not top-level function items.
+    for id in ast.m_items.as_slice() {
+        let item = item_node(in ast, id);
+        if item.kind != ITEM_FUNCTION {
+            continue;
+        }
+        let f = lint_fn_node(in ast, item.node);
+        if f.body == none() {
+            continue;
+        }
+        for i in 0..list_len(in ast, f.params) {
+            let p = match ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i))) {
+                Option::Some(p) => p,
+                Option::None => continue,
+            };
+            if p.pass == TyPass::Inout
+                && list_len(in ast, p.projections) == 0
+                && auxiliary_span(in local, p.start, p.end, PARTIAL_PARAMETER).is_some()
+            {
+                add_finding(
+                    inout found,
+                    CODE_NUMBER_OVERBROAD,
+                    widen_u64(item.node),
+                    widen_u64(p.start),
+                    widen_u64(p.end),
+                    0
+                );
+            }
+        }
+        let effects = lint_effects_node(in ast, f.effects);
+        if f.body == none() || effects.tail != none() || list_len(in ast, effects.instances) != 1 {
+            continue;
+        }
+        let effect = lint_effect_node(in ast, list_at(in ast, effects.instances, 0));
+        let body = expr_at(in ast, f.body);
+        if effect.label == none()
+            && ast_symbol_is(in ast, effect.name, in FAIL_EFFECT)
+            && f.start < body.start
+            && auxiliary(in local, body, FAIL_FREE_BODY).is_some()
+        {
+            add_finding(
+                inout found,
+                CODE_NUMBER_UNUSED_EFFECT,
+                widen_u64(item.node),
+                widen_u64(f.start),
+                widen_u64(body.start),
+                0
+            );
+        }
+    }
+    let mut visited = ChunkSeq::new[bool]();
+    visited.resize(ast.exprs.len(), false);
+    let mut stack = ChunkSeq::new[u32]();
+    for fi in 0..ast.fns.len() {
+        let f = lint_fn_node(in ast, wrapping_u32(fi));
+        if f.body == none() || widen_u64(f.end) > bytes {
+            continue;
+        }
+        let deterministic = has_effect(in ast, f.effects, in DET_FLOAT);
+        for i in 0..list_len(in ast, f.params) {
+            let p = match ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i))) {
+                Option::Some(p) => p,
+                Option::None => continue,
+            };
+            if p.pass != TyPass::Inout && p.pass != TyPass::Sink {
+                continue;
+            }
+            if let Option::Some(mode) = auxiliary_span(in local, p.start, p.end, MODE_PARAMETER) {
+                if (mode == widen_u64(MODE_INOUT)) == (p.pass == TyPass::Inout) {
+                    add_finding(
+                        inout found,
+                        MODE,
+                        fi,
+                        widen_u64(p.start),
+                        widen_u64(p.end),
+                        wrapping_u8(mode)
+                    );
+                }
+            }
+        }
+        if has_effect(in ast, f.effects, in ALLOC) {
+            add_finding(
+                inout found,
+                RESTRICTED,
+                fi,
+                widen_u64(f.start),
+                widen_u64(f.end),
+                VARIANT_ALLOC
+            );
+        }
+        stack.push(f.body);
+        loop {
+            let id = match stack.pop() {
+                Option::Some(id) => id,
+                Option::None => break,
+            };
+            if visited.try_get(widen_u64(id)).unwrap_or(true) {
+                continue;
+            }
+            let _ = visited.try_set(widen_u64(id), true);
+            let e = expr_at(in ast, id);
+            push_children(in ast, e, inout stack);
+            if e.kind == EX_BLOCK {
+                compiler_block(in ast, in local, e, fi, inout found);
+            } else if e.kind == EX_FOR {
+                let range = expr_at(in ast, e.b);
+                if range.kind == EX_RANGE && range.c != 0 && is_zero_literal(in ast, range.a) {
+                    let hi = expr_at(in ast, range.b);
+                    let pat = @vesper/ast::pat_at(in ast, e.a);
+                    if pat.kind == PAT_BIND
+                        && hi.kind == EX_CALL
+                        && list_len(in ast, hi.c) == 0
+                        && auxiliary(in local, hi, SEQUENCE_LEN).is_some()
+                    {
+                        let callee = expr_at(in ast, hi.a);
+                        if callee.kind == EX_FIELD
+                            && body_indexes_len_var(in ast, e.c, pat.a, callee.a)
+                        {
+                            add_finding(
+                                inout found,
+                                EMPTY_BOUNDS,
+                                fi,
+                                widen_u64(range.start),
+                                widen_u64(range.end),
+                                VARIANT_OFF_BY_ONE
+                            );
+                        }
+                    }
+                }
+            } else if e.kind == EX_BINARY || e.kind == EX_UNARY || e.kind == EX_CALL {
+                let mut at = site_for(in local, e);
+                while let Option::Some(site) = local.sites.try_get(at) {
+                    at = site.next;
+                    if site.start != e.start || site.end != e.end || site.code == AUXILIARY_SITE {
+                        continue;
+                    }
+                    if deterministic && site.code == FLOAT_EQUALITY && site.variant != VARIANT_NAN {
+                        continue;
+                    }
+                    if site.code == IDENTICAL
+                        && site.variant == VARIANT_IDENTICAL_CONSTANT
+                        && !identical_constant_origin(in ast, e)
+                    {
+                        continue;
+                    }
+                    add_finding(
+                        inout found,
+                        site.code,
+                        fi,
+                        widen_u64(e.start),
+                        widen_u64(e.end),
+                        site.variant
+                    );
+                }
+            }
+        }
+    }
+}
+
 test {
     use @vesper/ast::lower::{lower_source};
     use @vesper/check-lower-input::{lint_facts, lint_sorted_functions, lint_world_of};
@@ -1982,6 +3095,171 @@ test {
             }
         }
         false
+    }
+
+    fn indexed_idioms(in source: Str, module: u64) -> ChunkSeq[IdiomFinding] {
+        let lowered = lower_source(in source);
+        let mut code: u64 = 1;
+        let world = match lint_world_of(in source, in lowered.ast, inout code) {
+            Option::Some(w) => w,
+            Option::None => return ChunkSeq::new[IdiomFinding](),
+        };
+        let mut bases = ChunkSeq::new[u64]();
+        bases.push(0);
+        bases.push(source.len());
+        let index = compiler_idiom_index(in world.l, in bases.as_slice());
+        let mut found = ChunkSeq::new[IdiomFinding]();
+        append_compiler_idioms(in lowered.ast, source.len(), in index, module, inout found);
+        found
+    }
+
+    fn test_compiler_checked_idioms_respect_source_and_types() -> bool {
+        let text = "fn same(x: u64) -> bool { x == x } fn different(x: u64, y: u64) -> bool { x == y } fn floats(a: f64,b: f64) -> bool { a == b } fn exact(a: f64,b: f64) -> bool eff [DetFloat] { a == b } fn nan(x:f64)->bool { x != x }";
+        let checked = indexed_idioms(in text, 0);
+        let missing = indexed_idioms(in text, 1);
+        count_code(in checked, IDENTICAL) == 1
+            && count_code(in checked, FLOAT_EQUALITY) == 1
+            && missing.len() == 0
+    }
+
+    fn test_compiler_identity_requires_matching_constant_origins() -> bool {
+        // Descriptor expansion retains the outer comparison's source span.
+        let folded = "fn check() -> bool { 1         == 1 }";
+        let raw = "fn check() -> bool { Abi::WORD == 1 }";
+        let lowered = lower_source(in folded);
+        let mut code: u64 = 1;
+        let mut world = match lint_world_of(in folded, in lowered.ast, inout code) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let mut bases = ChunkSeq::new[u64]();
+        bases.push(0);
+        let index = compiler_idiom_index(in world.l, in bases.as_slice());
+        let mut literal = ChunkSeq::new[IdiomFinding]();
+        append_compiler_idioms(in lowered.ast, folded.len(), in index, 0, inout literal);
+        let mut mixed = ChunkSeq::new[IdiomFinding]();
+        let authored = lower_source(in raw);
+        append_compiler_idioms(in authored.ast, raw.len(), in index, 0, inout mixed);
+        let same = indexed_idioms(in "fn same() -> u64 { wrapping_sub(1, 1) }", 0);
+        let facts = lint_facts(in lowered.ast, inout world);
+        let sorted = lint_sorted_functions(in lowered.ast);
+        let direct = idiom_findings(
+            in lowered.ast,
+            in world,
+            in authored.p.t,
+            in raw.as_bytes(),
+            in sorted,
+            in facts
+        );
+        let original = idiom_findings(
+            in lowered.ast,
+            in world,
+            in lowered.p.t,
+            in folded.as_bytes(),
+            in sorted,
+            in facts
+        );
+        raw.len() == folded.len()
+            && count_code(in original, IDENTICAL) == 1
+            && count_code(in direct, IDENTICAL) == 0
+            && count_code(in literal, IDENTICAL) == 1
+            && count_code(in mixed, IDENTICAL) == 0
+            && count_code(in same, IDENTICAL) == 1
+    }
+
+    fn test_compiler_checks_resolved_lengths_and_push_slots() -> bool {
+        let text = "copy struct Custom { n:u64 } impl Custom { fn len(in self) -> u64 { self.n } } fn custom(in s:Custom)->bool { s.len()==0 } fn empty(in s: Slice[u8])->bool { s.len()==0 }";
+        let lengths = indexed_idioms(in text, 0);
+        let pushes = indexed_idioms(
+            in "fn build() -> ChunkSeq[u64] { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } xs } fn other(inout ys: ChunkSeq[u64]) -> ChunkSeq[u64] { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { ys.push(i); } xs } fn reserved() -> ChunkSeq[u64] { let mut xs = ChunkSeq::with_capacity[u64](8); for i in 0..8 { xs.push(i); } xs }",
+            0
+        );
+        count_code(in lengths, LENGTH_ZERO) == 1 && count_code(in pushes, UNRESERVED_PUSH) == 1
+    }
+
+    fn test_compiler_discards_require_total_scalar_operands() -> bool {
+        let items = indexed_idioms(
+            in "fn side(inout x: u64) -> u64 { x = x +% 1; x } fn values(inout x: u64) -> u64 { x == 1; side(inout x) == 3; x }",
+            0
+        );
+        count_code(in items, IGNORED_VALUE) == 1
+    }
+
+    fn test_compiler_mode_advice_preserves_writes_moves_and_drops() -> bool {
+        let items = indexed_idioms(
+            in "copy struct Pair { x: u64, y: u64 } fn read(inout p: Pair) -> u64 { p.x } fn set(inout p: Pair) { p.x = 1; } fn forward(inout p: Pair) { set(inout p); } fn observe(in x: u64) -> u64 { x } fn borrow(sink n: u64) -> u64 { observe(in n) } fn moved(sink n: u64) -> u64 { n } fn drop_later(sink s: ChunkSeq[u64]) -> u64 { s.len() } fn captured(sink n:u64) -> u64 { let k = || n; k() }",
+            0
+        );
+        count_code(in items, MODE) == 3
+            && has_variant(in items, MODE, MODE_INOUT)
+            && has_variant(in items, MODE, MODE_SINK)
+            && has_variant(in items, MODE, MODE_DROP_ADVICE)
+    }
+
+    fn test_compiler_element_receiver_loan_keeps_owner_exclusive() -> bool {
+        let source = "fn inspect(inout entries: ChunkSeq[u64]) -> Option[u64] { entries.try_get(0) }";
+        let lowered = lower_source(in source);
+        let mut code: u64 = 1;
+        let mut world = match lint_world_of(in source, in lowered.ast, inout code) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let mut bases = ChunkSeq::new[u64]();
+        bases.push(0);
+        bases.push(source.len());
+        let shared = compiler_idiom_index(in world.l, in bases.as_slice());
+        let mut before = ChunkSeq::new[IdiomFinding]();
+        append_compiler_idioms(in lowered.ast, source.len(), in shared, 0, inout before);
+        // Mirror Stage 2's mark_mut_element_views over the same IR. The
+        // receiver becomes exclusive while its producing Read stays shared.
+        let mut marked = false;
+        let row = world.l.program.function(0);
+        for bi in row.b0..(row.b0 +% row.bc) {
+            let block = world.l.program.block(bi);
+            for at in block.i0..(block.i0 +% block.ic) {
+                let inst = world.l.program.inst(at);
+                if inst.op == Op::Seq && inst.n > RECEIVER_PATH {
+                    marked = world
+                        .l
+                        .program
+                        .ops
+                        .try_set(inst.a +% RECEIVER_PASS, widen_u64(TyPass::Inout));
+                }
+            }
+        }
+        let exclusive = compiler_idiom_index(in world.l, in bases.as_slice());
+        let mut after = ChunkSeq::new[IdiomFinding]();
+        append_compiler_idioms(in lowered.ast, source.len(), in exclusive, 0, inout after);
+        marked
+            && has_variant(in before, MODE, MODE_INOUT)
+            && !has_variant(in after, MODE, MODE_INOUT)
+    }
+
+    fn test_compiler_fail_propagation_and_recursive_cycles() -> bool {
+        let clean = indexed_idioms(
+            in "fn leaf(x:u64)->u64 eff [Fail[ArithOverflow]] { x +% 1 } fn call(x:u64)->u64 eff [Fail[ArithOverflow]] { leaf(x) } fn left(x:u64)->u64 eff [Fail[ArithOverflow]] { if x==0 { x } else { right(x -% 1) } } fn right(x:u64)->u64 eff [Fail[ArithOverflow]] { left(x) }",
+            0
+        );
+        let dirty = indexed_idioms(
+            in "fn leaf(x:u64)->u64 eff [Fail[ArithOverflow]] { x + 1 } fn call(x:u64)->u64 eff [Fail[ArithOverflow]] { leaf(x) } fn left(x:u64)->u64 eff [Fail[ArithOverflow]] { if x==0 { call(x) } else { right(x -% 1) } } fn right(x:u64)->u64 eff [Fail[ArithOverflow]] { left(x) }",
+            0
+        );
+        let pinned = indexed_idioms(
+            in "fn target()->u64 eff [Fail[ArithOverflow]] { 42 } fn direct()->u64 eff [Fail[ArithOverflow]] { target() } fn indirect()->u64 eff [Fail[ArithOverflow]] { let f: fn()->u64 eff [Fail[ArithOverflow]] = target; f() } fn separate()->u64 eff [Fail[ArithOverflow]] { 1 }",
+            0
+        );
+        count_code(in clean, CODE_NUMBER_UNUSED_EFFECT) == 4
+            && count_code(in dirty, RESTRICTED) != 0
+            && count_code(in dirty, CODE_NUMBER_UNUSED_EFFECT) == 0
+            && count_code(in pinned, CODE_NUMBER_UNUSED_EFFECT) == 1
+    }
+
+    fn test_compiler_projection_requires_proper_checked_footprint() -> bool {
+        let items = indexed_idioms(
+            in "copy struct Point { x:u64, y:u64 } copy struct Rec { at:Point, value:u64, spare:u64 } fn narrow(inout p:Rec) { p.at.x = p.value; } fn full(inout p:Rec) { p.at.x = p.value; p.spare = 0; } fn replace(inout p:Rec, q:Rec) { p = q; } fn read(inout p:Rec)->u64 { p.at.y } fn indirect(inout p:Rec) { let cb:fn(inout Rec)->Unit = target; cb(inout p); } fn target(inout p:Rec) { p.value = p.at.y; }",
+            0
+        );
+        count_code(in items, CODE_NUMBER_OVERBROAD) == 1 && count_code(in items, MODE) == 1
     }
 
     fn test_composite_identity_and_bounds() -> bool {

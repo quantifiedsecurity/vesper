@@ -17,7 +17,7 @@ use self::preflight::{
     VERDICT_IDENTIFIER, VERDICT_LEXICAL, VERDICT_NESTING, VERDICT_RECURSIVE, VERDICT_TOKENS,
     VERDICT_TOKEN_RUN, VERDICT_TYPE_DEPTH, package_verdict, preflight_verdict
 };
-use @vesper/front::diag::{diags_new};
+use @vesper/front::diag::{diagnostic_number, diags_new};
 use @vesper/front::lex::{lex_raw};
 
 // What `lint_refusal` found: the error Rust's `lint` ends with, or nothing.
@@ -134,18 +134,19 @@ fn put_code(inout o: ChunkSeq[u8], code: u64) {
     o.push(QUOTE);
 }
 
-// `{:?}` of the front end's diagnostics (a lexical or parse error carries
-// no related label and no help).
+// Front-end labels follow their owning diagnostic in source order. Keep
+// one cursor across the rows so each label is rendered exactly once.
 pub fn put_diags(inout o: ChunkSeq[u8], in d: Diags) {
     o.push(LIST_OPEN);
     let text = d.text.as_slice();
+    let mut next_label: u64 = 0;
     let n = d.code.len();
     for i in 0..n {
         if i > 0 {
             put(inout o, in LIST_SEPARATOR);
         }
         put(inout o, in ROW_OPEN);
-        put_code(inout o, widen_u64(d.code.try_get(i).unwrap_or(0)));
+        put_code(inout o, diagnostic_number(d.code.try_get(i).unwrap_or(0)));
         put(inout o, in ROW_MESSAGE);
         let from = widen_u64(d.at.try_get(i).unwrap_or(0));
         let to = match d.at.try_get(wrapping_add(i, 1)) {
@@ -158,6 +159,30 @@ pub fn put_diags(inout o: ChunkSeq[u8], in d: Diags) {
         put(inout o, in RANGE);
         put_number(inout o, widen_u64(d.end.try_get(i).unwrap_or(0)));
         put(inout o, in ROW_RELATED);
+        let first = next_label;
+        for index in first..d.labels.len() {
+            let Option::Some(label) = d.labels.try_get(index) else {
+                break;
+            };
+            if widen_u64(label.diagnostic) != i {
+                break;
+            }
+            if index != first {
+                put(inout o, in LIST_SEPARATOR);
+            }
+            next_label = index +% 1;
+            let end = match d.labels.try_get(next_label) {
+                Option::Some(next) => widen_u64(next.at),
+                Option::None => d.label_text.len(),
+            };
+            put(inout o, in LABEL_OPEN);
+            put_number(inout o, widen_u64(label.start));
+            put(inout o, in RANGE);
+            put_number(inout o, widen_u64(label.end));
+            put(inout o, in LABEL_MESSAGE);
+            put_debug_text(inout o, in d.label_text.as_slice(), widen_u64(label.at), end);
+            put(inout o, in LABEL_CLOSE);
+        }
         put(inout o, in ROW_HELP_NONE);
     }
     o.push(LIST_CLOSE);
@@ -414,4 +439,22 @@ fn put_json_string(inout o: ChunkSeq[u8], in text: Slice[u8]) {
         }
     }
     o.push(QUOTE);
+}
+
+test {
+    fn test_generator_refusals_report_full_diagnostic_numbers() -> bool {
+        let borrow = "gen fn repeat(inout value: i64) -> i64 { yield value; }";
+        let loan = "gen fn drain(sink input: ChunkSeq[u64]) -> u64 { let mut xs: ChunkSeq[u64] = input; for x in xs { yield x; xs.push(x); } }";
+        let captured = lint_refusal(in borrow.as_bytes());
+        let suspended = lint_refusal(in loan.as_bytes());
+        captured.found
+            && has_text(in captured.error.as_slice(), in "E0320")
+            && has_text(in captured.error.as_slice(), in "related: []")
+            && suspended.found
+            && has_text(in suspended.error.as_slice(), in "E0301")
+            && has_text(
+                in suspended.error.as_slice(),
+                in "this loop iterates the borrowed sequence"
+            )
+    }
 }

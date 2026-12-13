@@ -16,16 +16,21 @@
 // sections are empty; a package that needs them is declined
 // (`DECLINE_FEATURES`).
 use @vesper/check-data::input::{put_world};
-use @vesper/check-data::types::{EffNode, FAIL_NAME, TyMode};
-use @vesper/check-data::util::{add, copy_seq, inc, n32, u32_at, u64_at};
-use @vesper/check-data::world::{Bounds, SpanRow, find_span, mode_of, set_by_symbol, span_row};
-use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types};
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::types::{
+    EffNode, FAIL_NAME, MAX_MONO_TYPE_SIZE, TyKind, TyMode, Types, debug_type, fits_type_budget,
+    types_new
+};
+use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at};
+use @vesper/check-data::world::{Bounds, SpanRow, find_span, mode_of, set_by_symbol};
+use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types, replay_program};
 use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
 use @vesper/stage2::typecheck::{sort_spans};
 use @vesper/stage2::{
     Lowered, called_libraries, foreign_gate_plan, foreign_target_refusal, profile_heap,
-    put_foreign_facts, put_handler_facts, stage2_lower_dir_for_evaluation, stage2_lower_dir_tensor
+    put_foreign_facts, put_handler_facts, put_replay_handler_facts, stage2_lower_dir_for_evaluation,
+    stage2_lower_dir_tensor
 };
 use @vesper/stage2::loader::{PackageGraph};
 use @vesper/stage2::ffi::{jit_calls_checked, jit_imports};
@@ -41,11 +46,9 @@ const WORLD_ELEMENT_VIEWS: u64 = 4;
 // With `WORLD_ELEMENT_VIEWS`, the views' spans follow the flags word
 // (@vesper/codegen-calls data.ves `WORLD_VIEW_SPANS`).
 const WORLD_VIEW_SPANS: u64 = 8;
-// The calls wire stores start and end for each element view.
+// One element view span record (@vesper/codegen-calls `VIEW_SPAN_WORDS`):
+// its start, then its end.
 const VIEW_SPAN_WORDS: u64 = 2;
-// While indexing candidate spans, the row payload records the access mode.
-const SHARED_VIEW: u32 = 0;
-const MUTABLE_VIEW: u32 = 1;
 
 // The IR AST's expression kinds (@vesper/place-ir-lower ast.ves `X_*`).
 const X_FOREIGN: u8 = 0;
@@ -1177,6 +1180,344 @@ fn effect_types(inout lw: Lowered, native_entry: bool) -> ChunkSeq[u32] {
     r#out
 }
 
+// Stage 2 keeps row IDs in its AST and in the original function headers
+// until calls-input preparation. Only then may an effect operand be read
+// as a Type. Run that same conversion on the consumed lint lowering,
+// preserving full rows (including marker effects) on both sides.
+pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[u8] {
+    let mut lw = checked;
+    let views = element_view_sites(inout lw);
+    let rows = effect_types(inout lw, false);
+    let mut facts = ChunkSeq::new[u64]();
+    put_foreign_facts(in lw.low.program, in lw.low.ctx.names, inout lw.foreign, in os, inout facts);
+    if !put_replay_handler_facts(inout lw.low, inout facts) {
+        return ChunkSeq::new[u8]();
+    }
+    let mut proof = replay_program(in lw.low.program, in lw.low.ctx.types, in lw.low.ctx.names);
+    if proof.len() == 0
+        || !replay_signatures(in lw, in rows, inout proof)
+        || !replay_substitutions(in lw, inout proof)
+        || !replay_dispatch(in lw, inout proof)
+    {
+        return ChunkSeq::new[u8]();
+    }
+    if views.len() != 0 {
+        if !replay_view_modes(in views, inout proof) {
+            return ChunkSeq::new[u8]();
+        }
+        for i in 0..lw.low.program.insts.len() {
+            let inst = lw.low.program.inst(i);
+            replay_site(in views, i, inst.s0, inst.s1, inout proof);
+        }
+    }
+    // Pool references alone do not contain handler patterns, operation
+    // bindings or the target-dependent body of a foreign operation.
+    if facts.len() != 0 {
+        proof.extend(in "facts".as_bytes());
+        proof_number(inout proof, facts.len());
+        let start = proof.len();
+        proof.resize(start +% (facts.len() *% WORD_BYTES), 0);
+        for i in 0..facts.len() {
+            if !proof.try_write_u64_le(start +% (i *% WORD_BYTES), u64_at(in facts, i)) {
+                return ChunkSeq::new[u8]();
+            }
+        }
+    }
+    proof
+}
+
+fn proof_number(inout proof: ChunkSeq[u8], number: u64) {
+    proof.extend(in " ".as_bytes());
+    push_decimal(inout proof, number);
+}
+
+fn proof_symbol(inout proof: ChunkSeq[u8], in names: Names, name: u32) -> bool {
+    if widen_u64(name) >= names.len() {
+        return false;
+    }
+    proof_number(inout proof, names.size(name));
+    proof.extend(in ":".as_bytes());
+    proof.extend(in names.text[names.start(name)..names.end(name)]);
+    true
+}
+
+fn proof_type(inout proof: ChunkSeq[u8], in types: Types, in names: Names, ty: u32) -> bool {
+    let mut remaining = MAX_MONO_TYPE_SIZE;
+    if widen_u64(ty) >= types.nodes.len() || !fits_type_budget(in types, ty, inout remaining) {
+        return false;
+    }
+    proof.extend(in " ".as_bytes());
+    debug_type(in types, in names, ty, inout proof);
+    true
+}
+
+fn replay_signatures(in lw: Lowered, in rows: ChunkSeq[u32], inout proof: ChunkSeq[u8]) -> bool {
+    // Include declarations without a Place IR body and row generics,
+    // which are absent from the non-row bounds in the function header.
+    if rows.len() != lw.low.ast.fns.len() {
+        return false;
+    }
+    proof.extend(in "signatures".as_bytes());
+    proof_number(inout proof, rows.len());
+    for i in 0..rows.len() {
+        let f = lw.low.ast.function(i);
+        let ty = u32_at(in rows, i);
+        if !proof_symbol(inout proof, in lw.low.ctx.names, f.name)
+            || lw.low.ctx.types.kind(ty) != TyKind::Row
+            || lw.low.ctx.types.node(ty).r2 != f.effects
+            || !proof_type(inout proof, in lw.low.ctx.types, in lw.low.ctx.names, ty)
+        {
+            return false;
+        }
+        proof_number(inout proof, f.generic_count);
+        for j in 0..f.generic_count {
+            let g = lw.low.ast.generic(f.generic_start +% j);
+            if !proof_symbol(inout proof, in lw.low.ctx.names, g.name) {
+                return false;
+            }
+            proof_number(inout proof, widen_u64(g.bound));
+            proof_number(inout proof, if g.is_row { 1 } else { 0 });
+        }
+        if !f.has_body {
+            proof.extend(in "declaration".as_bytes());
+            proof_number(inout proof, f.param_count);
+            for j in 0..f.param_count {
+                let p = lw.low.ast.param(f.param_start +% j);
+                proof_number(inout proof, widen_u64(p.pass));
+                if !proof_type(inout proof, in lw.low.ctx.types, in lw.low.ctx.names, p.ty) {
+                    return false;
+                }
+            }
+            if !proof_type(inout proof, in lw.low.ctx.types, in lw.low.ctx.names, f.result) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The checker's call rows are sorted by source key. Locations move after
+// formatting. Preserve each equal-span group and associate that group
+// with its instruction ordinals, so swapping two sets of inferred type
+// arguments is observable even when both calls have the same IR type.
+fn replay_substitutions(in lw: Lowered, inout proof: ChunkSeq[u8]) -> bool {
+    let mut spans = ChunkSeq::with_capacity[SpanRow](lw.call_rows.len());
+    proof.extend(in "substitutions".as_bytes());
+    proof_number(inout proof, lw.call_rows.len());
+    let mut first = true;
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    for row in lw.call_rows.as_slice() {
+        if row.s0 > row.s1
+            || row.s0 < start
+            || (row.s0 == start && row.s1 < end)
+            || row.vn == 0
+            || row.v0 > lw.call_pairs.len()
+            || row.vn > lw.call_pairs.len() -% row.v0
+        {
+            return false;
+        }
+        if first || row.s0 != start || row.s1 != end {
+            first = false;
+            start = row.s0;
+            end = row.s1;
+            spans.push(SpanRow { start, end, ty: 0 });
+            proof.extend(in "group".as_bytes());
+        }
+        proof_number(inout proof, row.vn);
+        for j in row.v0..(row.v0 +% row.vn) {
+            let p = match lw.call_pairs.try_get(j) {
+                Option::Some(pair) => pair,
+                Option::None => return false,
+            };
+            if !proof_symbol(inout proof, in lw.low.ctx.names, p.name)
+                || !proof_type(inout proof, in lw.low.ctx.types, in lw.low.ctx.names, p.ty)
+            {
+                return false;
+            }
+        }
+    }
+    if spans.len() != 0 {
+        proof.extend(in "sites".as_bytes());
+        for i in 0..lw.low.program.insts.len() {
+            let inst = lw.low.program.inst(i);
+            replay_site(in spans, i, inst.s0, inst.s1, inout proof);
+        }
+    }
+    true
+}
+
+fn replay_site(
+    in spans: ChunkSeq[SpanRow],
+    instruction: u64,
+    start: u64,
+    end: u64,
+    inout proof: ChunkSeq[u8]
+) {
+    let ordinal = find_span(in spans, start, end);
+    if ordinal < spans.len() {
+        proof_number(inout proof, instruction);
+        proof_number(inout proof, ordinal);
+    }
+}
+
+fn replay_view_modes(in views: ChunkSeq[SpanRow], inout proof: ChunkSeq[u8]) -> bool {
+    proof.extend(in "element views".as_bytes());
+    proof_number(inout proof, views.len());
+    for view in views.as_slice() {
+        // Different access modes at one key are sufficient for the
+        // emitter's union of spans, but ambiguous for edit authorization.
+        if view.ty != SHARED_SCRUTINEE && view.ty != MUTABLE_SCRUTINEE {
+            return false;
+        }
+        proof_number(inout proof, widen_u64(view.ty));
+    }
+    true
+}
+
+fn replay_dispatch(in lw: Lowered, inout proof: ChunkSeq[u8]) -> bool {
+    if lw.dyn_out.stubs.len() != lw.dyn_out.stub_slots.len() {
+        return false;
+    }
+    proof.extend(in "stubs".as_bytes());
+    proof_number(inout proof, lw.dyn_out.stubs.len());
+    for i in 0..lw.dyn_out.stubs.len() {
+        let sym = u32_at(in lw.dyn_out.stubs, i);
+        if !proof_symbol(inout proof, in lw.low.ctx.names, sym) {
+            return false;
+        }
+        proof_number(inout proof, widen_u64(u32_at(in lw.dyn_out.stub_slots, i)));
+    }
+    proof.extend(in "vtables".as_bytes());
+    proof_number(inout proof, lw.dyn_out.vtabs.len());
+    for table in lw.dyn_out.vtabs.as_slice() {
+        if table.t0 > lw.dyn_out.slots.len()
+            || table.tn > lw.dyn_out.slots.len() -% table.t0
+            || !proof_type(inout proof, in lw.low.ctx.types, in lw.low.ctx.names, table.object)
+            || !proof_type(inout proof, in lw.low.ctx.types, in lw.low.ctx.names, table.self_ty)
+        {
+            return false;
+        }
+        proof_number(inout proof, table.tn);
+        for j in table.t0..(table.t0 +% table.tn) {
+            if !proof_symbol(inout proof, in lw.low.ctx.names, u32_at(in lw.dyn_out.slots, j)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+test {
+    // Allocate both graphs in exactly the same order. The numeric row,
+    // type and symbol IDs match even when the effect payload changes.
+    fn row_evidence(in payload: Str, with_noise: bool) -> ChunkSeq[u8] {
+        let mut names = names_new();
+        let mut types = types_new(inout names);
+        if with_noise {
+            let _ = types.named0(names.intern(in "Unrelated".as_bytes()));
+        }
+        let mut args = ChunkSeq::new[u32]();
+        args.push(types.named0(names.intern(in payload.as_bytes())));
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { name: names.intern(in FAIL_NAME.as_bytes()), label: 0, a: 0, n: 1 });
+        let row = types.mk_row(in effects, in args, 0);
+        let ty = types.row_type(row);
+        let mut proof = ChunkSeq::new[u8]();
+        if !proof_type(inout proof, in types, in names, ty) {
+            return ChunkSeq::new[u8]();
+        }
+        proof
+    }
+
+    fn test_replay_resolves_effects_by_structure() -> bool {
+        let before = row_evidence(in "ReadError", false);
+        let equivalent = row_evidence(in "ReadError", true);
+        let changed = row_evidence(in "WriteError", false);
+        before.len() != 0
+            && changed.len() != 0
+            && before.as_slice().eq(in equivalent.as_slice())
+            && !before.as_slice().eq(in changed.as_slice())
+    }
+
+    fn test_replay_distinguishes_inferred_type_and_variable() -> bool {
+        let mut names = names_new();
+        let mut types = types_new(inout names);
+        let t = names.intern(in "T".as_bytes());
+        let u = names.intern(in "U".as_bytes());
+        let a = types.named0(names.intern(in "u32".as_bytes()));
+        let b = types.named0(names.intern(in "i32".as_bytes()));
+        let mut before = ChunkSeq::new[u8]();
+        let mut retyped = ChunkSeq::new[u8]();
+        let mut renamed = ChunkSeq::new[u8]();
+        proof_symbol(inout before, in names, t)
+            && proof_type(inout before, in types, in names, a)
+            && proof_symbol(inout retyped, in names, t)
+            && proof_type(inout retyped, in types, in names, b)
+            && proof_symbol(inout renamed, in names, u)
+            && proof_type(inout renamed, in types, in names, a)
+            && !before.as_slice().eq(in retyped.as_slice())
+            && !before.as_slice().eq(in renamed.as_slice())
+            && !proof_symbol(inout before, in names, NO_NAME)
+            && !proof_type(inout before, in types, in names, NO_NAME)
+    }
+
+    fn test_replay_tracks_site_identity_after_offset_changes() -> bool {
+        let mut spans = ChunkSeq::new[SpanRow]();
+        spans.push(SpanRow { start: 1, end: 7, ty: 0 });
+        spans.push(SpanRow { start: 1, end: 10, ty: 0 });
+        let mut original = ChunkSeq::new[u8]();
+        replay_site(in spans, 3, 1, 7, inout original);
+        replay_site(in spans, 4, 1, 10, inout original);
+        spans.clear();
+        spans.push(SpanRow { start: 5, end: 11, ty: 0 });
+        spans.push(SpanRow { start: 5, end: 20, ty: 0 });
+        let mut shifted = ChunkSeq::new[u8]();
+        replay_site(in spans, 3, 5, 11, inout shifted);
+        replay_site(in spans, 4, 5, 20, inout shifted);
+        let mut swapped = ChunkSeq::new[u8]();
+        replay_site(in spans, 3, 5, 20, inout swapped);
+        replay_site(in spans, 4, 5, 11, inout swapped);
+        original.len() != 0
+            && original.as_slice().eq(in shifted.as_slice())
+            && !original.as_slice().eq(in swapped.as_slice())
+    }
+
+    fn test_replay_indexes_views_by_full_span_and_preserves_mutability() -> bool {
+        let mut candidates = ChunkSeq::new[SpanRow]();
+        candidates.push(SpanRow { start: 10, end: 15, ty: MUTABLE_SCRUTINEE });
+        candidates.push(SpanRow { start: 3, end: 3, ty: SHARED_SCRUTINEE });
+        candidates.push(SpanRow { start: 10, end: 12, ty: SHARED_SCRUTINEE });
+        candidates.push(SpanRow { start: 10, end: 15, ty: MUTABLE_SCRUTINEE });
+        let mut sites = view_index(sink candidates);
+        if sites.len() != 3
+            || find_span(in sites, 3, 3) != 0
+            || find_span(in sites, 10, 12) != 1
+            || find_span(in sites, 10, 15) != 2
+            || find_span(in sites, 10, 13) != sites.len()
+        {
+            return false;
+        }
+        let mut first = ChunkSeq::new[u8]();
+        if !replay_view_modes(in sites, inout first) {
+            return false;
+        }
+        let shared = SpanRow { start: 10, end: 15, ty: SHARED_SCRUTINEE };
+        if !sites.try_set(2, shared) {
+            return false;
+        }
+        let mut changed = ChunkSeq::new[u8]();
+        if !replay_view_modes(in sites, inout changed)
+            || first.as_slice().eq(in changed.as_slice())
+        {
+            return false;
+        }
+        sites.push(SpanRow { start: 10, end: 15, ty: MUTABLE_SCRUTINEE });
+        let ambiguous = view_index(sink sites);
+        ambiguous.len() == 3 && !replay_view_modes(in ambiguous, inout changed)
+    }
+}
+
 // A header parameter's name and pass words, and its type and span words.
 const PARAM_NAME_PASS: u64 = 2;
 const PARAM_TYPE_SPAN: u64 = 3;
@@ -1202,10 +1543,39 @@ const BOUND_WORDS: u64 = 2;
 // unknown here counts as a view; a type parameter takes the bound of the
 // graph it is read in (`T: mod copy` is a copy element, not a view).
 pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    // Index scrutinees once. Scanning them for each instruction and copying
-    // the sorted output after each insertion exhausted the Stage 2 heap
-    // while parking the CLI graph.
+    let views = element_view_sites(inout lw);
+    let mut words = ChunkSeq::with_capacity[u64](views.len() *% VIEW_SPAN_WORDS);
+    for view in views.as_slice() {
+        words.push(view.start);
+        words.push(view.end);
+    }
+    words
+}
+
+// A source key can be used more than once, including a shared body of
+// or-pattern alternatives. Keep every passing mode for replay. The
+// calls input itself continues to consume a sorted set of source keys.
+const SHARED_SCRUTINEE: u32 = 1;
+const MUTABLE_SCRUTINEE: u32 = 2;
+
+fn view_index(sink candidates: ChunkSeq[SpanRow]) -> ChunkSeq[SpanRow] {
+    let mut rows = candidates;
+    sort_spans(inout rows);
+    let mut unique = ChunkSeq::with_capacity[SpanRow](rows.len());
+    for row in rows.as_slice() {
+        let last = unique.len() -% 1;
+        if let Option::Some(previous) = unique.try_get_mut(last) {
+            if previous.start == row.start && previous.end == row.end {
+                previous.ty = previous.ty | row.ty;
+                continue;
+            }
+        }
+        unique.push(row);
+    }
+    unique
+}
+
+fn element_view_sites(inout lw: Lowered) -> ChunkSeq[SpanRow] {
     let mut candidates = ChunkSeq::new[SpanRow]();
     let ex_len = lw.low.ast.exs.len();
     for ii in 0..ex_len {
@@ -1216,7 +1586,7 @@ pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
             // binding of any other iterable (Rust's `Plan::Seq`). Its
             // mode is checked below, and only a try_get has the span.
             let iter = lw.low.ast.ex(e.b);
-            candidates.push(SpanRow { start: iter.s0, end: iter.s0, ty: SHARED_VIEW });
+            candidates.push(SpanRow { start: iter.s0, end: iter.s0, ty: SHARED_SCRUTINEE });
         }
         if e.kind != X_MATCH || e.a >= ex_len {
             continue;
@@ -1231,19 +1601,20 @@ pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
         }
         let is_mut = lw.low.ctx.names.spells(n32(ce.b), in "try_get_mut".as_bytes());
         if is_mut || lw.low.ctx.names.spells(n32(ce.b), in "try_get".as_bytes()) {
-            candidates.push(SpanRow {
-                start: sc.s0,
-                end: sc.s1,
-                ty: if is_mut { MUTABLE_VIEW } else { SHARED_VIEW }
-            });
+            let mode = if is_mut {
+                MUTABLE_SCRUTINEE
+            } else {
+                SHARED_SCRUTINEE
+            };
+            candidates.push(SpanRow { start: sc.s0, end: sc.s1, ty: mode });
         }
     }
     if candidates.len() == 0 {
-        return r#out;
+        return candidates;
     }
-    sort_spans(inout candidates);
-    let mut selected = ChunkSeq::new[bool]();
-    selected.resize(candidates.len(), false);
+    let sites = view_index(sink candidates);
+    let mut confirmed = ChunkSeq::new[bool]();
+    confirmed.resize(sites.len(), false);
     for fi in 0..lw.low.program.fn_count() {
         let f = lw.low.program.function(fi);
         let bounds = function_bounds(in lw.low.program, f.ha);
@@ -1260,16 +1631,9 @@ pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
                 {
                     continue;
                 }
-                // find_span returns the first equal row. Repeated lowered
-                // calls can share a span. Retain the union of their modes
-                // and emit that key only once.
-                let first = find_span(in candidates, inst.s0, inst.s1);
-                for vi in first..candidates.len() {
-                    let candidate = span_row(in candidates, vi);
-                    if candidate.start != inst.s0 || candidate.end != inst.s1 {
-                        break;
-                    }
-                    let mut view = candidate.ty == MUTABLE_VIEW;
+                let vi = find_span(in sites, inst.s0, inst.s1);
+                if let Option::Some(site) = sites.try_get(vi) {
+                    let mut view = (site.ty & MUTABLE_SCRUTINEE) != 0;
                     if !view {
                         let result = lw.low.ctx.types.node(inst.ty);
                         let option = lw.low.ctx.names.spells(result.name, in "Option".as_bytes());
@@ -1288,20 +1652,21 @@ pub fn element_view_spans(inout lw: Lowered) -> ChunkSeq[u64] {
                         }
                     }
                     if view {
-                        let _ = selected.try_set(first, true);
+                        let _ = confirmed.try_set(vi, true);
                     }
                 }
             }
         }
     }
-    for i in 0..candidates.len() {
-        if selected.try_get(i).unwrap_or(false) {
-            let row = span_row(in candidates, i);
-            r#out.push(row.start);
-            r#out.push(row.end);
+    let mut views = ChunkSeq::new[SpanRow]();
+    for i in 0..sites.len() {
+        if confirmed.try_get(i).unwrap_or(false) {
+            if let Option::Some(site) = sites.try_get(i) {
+                views.push(site);
+            }
         }
     }
-    r#out
+    views
 }
 
 // The generic bounds of the graph whose header starts at `ha` (the

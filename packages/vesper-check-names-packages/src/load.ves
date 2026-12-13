@@ -32,7 +32,7 @@
 
 use @vesper/ast::{
     Ast, AdtNode, EffectDeclNode, FnNode, ItemNode, TraitNode, UseNameNode, UseNode, VariantNode,
-    list_at, list_len, none as ast_none
+    ast_new, list_at, list_len, none as ast_none
 };
 use @vesper/check-data::util::{
     stage2_heap_limit, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap
@@ -565,6 +565,21 @@ pub fn collect_all(inout loader: St, in input: Str) {
 const PARSE_AST_SLAB_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn collect_all_bytes(inout loader: St, in input: Slice[u8]) {
+    collect_modules_bytes(inout loader, in input, true);
+}
+
+// Sugar import graphs contain only use statements and declaration rows.
+// Their callers consume the resolver tables, never executable module ASTs.
+// Use the identical parser and collector, reclaiming each shell in turn.
+pub fn collect_imports_bytes(inout loader: St, in input: Slice[u8]) {
+    collect_modules_bytes(inout loader, in input, false);
+}
+
+fn collect_modules_bytes(inout loader: St, in input: Slice[u8], retain: bool) {
+    if retain {
+        loader.cached_asts.reserve(loader.mod_pkg.len());
+    }
+    let empty = ast_new();
     let has_perm = stage2_heap_mark() != 0;
     let mut ast_perm: u64 = 0;
     let mut ast_perm_end: u64 = 0;
@@ -585,11 +600,20 @@ pub fn collect_all_bytes(inout loader: St, in input: Slice[u8]) {
                     begin_module(inout loader);
                     collect(inout loader, in given, n32(module));
                     collect_constants(inout loader, in given, n32(module));
-                    loader.cached_asts.push(sink given);
+                    if retain {
+                        loader.cached_asts.push(sink Option::Some(given));
+                    }
                     continue;
                 },
                 Option::None => {},
             }
+        }
+        // Empty import shells still own their module and use ranges.
+        // Keep the rows in their original positions without a fresh parse.
+        if !retain && start == end {
+            begin_module(inout loader);
+            collect(inout loader, in empty, n32(module));
+            continue;
         }
         let defer_constants = loader.sugar_row.contains_key(n32(module));
         let lowered = if at32(in loader.mod_pkg, module) == loader.tests_package {
@@ -625,18 +649,14 @@ pub fn collect_all_bytes(inout loader: St, in input: Slice[u8]) {
         begin_module(inout loader);
         collect(inout loader, in lowered.ast, n32(module));
         collect_constants(inout loader, in lowered.ast, n32(module));
-        loader.cached_asts.push(sink lowered.ast);
-    }
-    let mut reversed = ChunkSeq::with_capacity[Ast](loader.cached_asts.len());
-    loop {
-        match loader.cached_asts.pop() {
-            Option::Some(cached) => reversed.push(sink cached),
-            Option::None => {
-                break;
-            },
+        if retain {
+            loader.cached_asts.push(sink Option::Some(lowered.ast));
+        } else if ast_perm_end != 0 {
+            // All persisted names, ranges and diagnostics now belong to
+            // loader. Only the parse slab is reusable, never its tables.
+            ast_perm = ast_perm_end -% PARSE_AST_SLAB_BYTES;
         }
     }
-    loader.cached_asts = reversed;
 }
 
 // The parse diagnostics of `module` as rows of `parse_diag_rows` (its

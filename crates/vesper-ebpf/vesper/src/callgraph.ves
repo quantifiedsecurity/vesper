@@ -17,10 +17,6 @@ fn f32w(in s: Slice[u32], i: u64) -> u32 {
     s.try_get(i).unwrap_or(0)
 }
 
-fn cw(in s: Slice[u64], i: u64) -> u64 {
-    s.try_get(i).unwrap_or(0)
-}
-
 // Frame size of `id`, or None when no function has that id.
 fn frame(in ids: Slice[u64], in frames: Slice[u32], id: u64) -> Option[u32] {
     for i in 0..ids.len() {
@@ -38,25 +34,17 @@ fn error(kind: u64, word: u64) -> ChunkSeq[u64] {
     r#out
 }
 
-// Error `kind` carrying the path `pool[start .. start + len]`, plus `extra`
-// when `with_extra`.
-fn path_error(
-    kind: u64,
-    word: u64,
-    in pool: ChunkSeq[u64],
-    start: u64,
-    len: u64,
-    with_extra: bool,
-    extra: u64
-) -> ChunkSeq[u64] {
-    let mut r#out = error(kind, word);
-    for i in 0..len {
-        r#out.push(cw(in pool.as_slice(), wrapping_add(start, i)));
+// Keep (function, saturated bytes) pairs after the two result words. The
+// active path becomes the error payload without allocating a second copy.
+fn finish_path(inout path: ChunkSeq[u64], kind: u64, word: u64) {
+    path.try_set(0, kind);
+    path.try_set(1, word);
+    let depth = (path.len() >> 1) -% 1;
+    for i in 0..depth {
+        let id = w(in path.as_slice(), 2 +% (i *% 2));
+        path.try_set(2 +% i, id);
     }
-    if with_extra {
-        r#out.push(extra);
-    }
-    r#out
+    path.truncate(2 +% depth);
 }
 
 pub fn check_stack(
@@ -73,8 +61,8 @@ pub fn check_stack(
     }
     let ncalls = calls.len() >> 1;
     for e in 0..ncalls {
-        let a = w(in calls, wrapping_mul(e, 2));
-        let b = w(in calls, wrapping_add(wrapping_mul(e, 2), 1));
+        let a = w(in calls, e *% 2);
+        let b = w(in calls, (e *% 2) +% 1);
         match frame(in ids, in frames, a) {
             Option::Some(f) => (),
             Option::None => {
@@ -94,103 +82,85 @@ pub fn check_stack(
             return error(4, root);
         },
     };
-    // The work stack holds paths in `pool`: entry k is (start, len, bytes)
-    // in `stack`. Paths are copied as Rust clones them.
-    let mut pool: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    pool.push(root);
-    stack.push(0);
-    stack.push(1);
-    stack.push(widen_u64(root_frame));
+    let mut path = error(0, 0);
+    path.push(root);
+    path.push(widen_u64(root_frame));
     let mut worst: u64 = 0;
-    let lim = widen_u64(limit);
-    let mut callees: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut resumed = false;
+    let mut previous: u64 = 0;
     loop {
-        if !(stack.len() > 0) {
-            break;
+        let top = path.len() -% 2;
+        let last = w(in path.as_slice(), top);
+        let bytes = w(in path.as_slice(), top +% 1);
+        if bytes > widen_u64(limit) {
+            finish_path(inout path, 1, bytes);
+            return path;
         }
-        let top = wrapping_sub(stack.len(), 3);
-        let start = cw(in stack.as_slice(), top);
-        let len = cw(in stack.as_slice(), wrapping_add(top, 1));
-        let bytes = cw(in stack.as_slice(), wrapping_add(top, 2));
-        stack.truncate(top);
-        if bytes > lim {
-            return path_error(1, bytes, in pool, start, len, false, 0);
-        }
-        if len > max_frames {
-            return path_error(3, 0, in pool, start, len, false, 0);
+        let depth = top >> 1;
+        if depth > max_frames {
+            finish_path(inout path, 3, 0);
+            return path;
         }
         if bytes > worst {
             worst = bytes;
         }
-        let last = cw(in pool.as_slice(), wrapping_add(start, wrapping_sub(len, 1)));
-        // sorted, deduplicated callees of `last`
-        callees.truncate(0);
+        // The original DFS pushes sorted children, visiting the largest
+        // first. It reports the smallest recursive edge before descending.
+        let mut next: u64 = 0;
+        let mut found = false;
+        let mut cycle: u64 = 0;
+        let mut recursive = false;
         for e in 0..ncalls {
-            if w(in calls, wrapping_mul(e, 2)) == last {
-                let c = w(in calls, wrapping_add(wrapping_mul(e, 2), 1));
-                let mut at: u64 = 0;
-                let mut dup = false;
-                loop {
-                    if !(at < callees.len()) {
-                        break;
-                    }
-                    let v = cw(in callees.as_slice(), at);
-                    if v == c {
-                        dup = true;
-                        break;
-                    }
-                    if v > c {
-                        break;
-                    }
-                    at = wrapping_add(at, 1);
-                }
-                if !dup {
-                    callees.push(0);
-                    let mut j = wrapping_sub(callees.len(), 1);
-                    loop {
-                        if !(j > at) {
-                            break;
+            let at = e *% 2;
+            if w(in calls, at) != last {
+                continue;
+            }
+            let child = w(in calls, at +% 1);
+            if !resumed {
+                for i in 0..depth {
+                    if w(in path.as_slice(), 2 +% (i *% 2)) == child {
+                        if !recursive || child < cycle {
+                            recursive = true;
+                            cycle = child;
                         }
-                        let prev = cw(in callees.as_slice(), wrapping_sub(j, 1));
-                        callees.try_set(j, prev);
-                        j = wrapping_sub(j, 1);
+                        break;
                     }
-                    callees.try_set(at, c);
                 }
+            }
+            if (!resumed || child < previous) && (!found || child > next) {
+                found = true;
+                next = child;
             }
         }
-        for k in 0..callees.len() {
-            let c = cw(in callees.as_slice(), k);
-            let mut seen = false;
-            for i in 0..len {
-                if cw(in pool.as_slice(), wrapping_add(start, i)) == c {
-                    seen = true;
-                }
-            }
-            if seen {
-                return path_error(2, 0, in pool, start, len, true, c);
-            }
-            let f = match frame(in ids, in frames, c) {
+        if recursive {
+            finish_path(inout path, 2, 0);
+            path.push(cycle);
+            return path;
+        }
+        if found {
+            let size = match frame(in ids, in frames, next) {
                 Option::Some(x) => widen_u64(x),
-                Option::None => {
-                    return error(4, c);
-                },
+                Option::None => return error(4, next),
             };
-            let mut b = wrapping_add(bytes, f);
-            if b > 4294967295 {
-                b = 4294967295;
+            let total = bytes +% size;
+            path.push(next);
+            path.push(
+                if total > 4294967295 {
+                    4294967295
+                } else {
+                    total
+                }
+            );
+            resumed = false;
+        } else {
+            path.truncate(top);
+            if top == 2 {
+                break;
             }
-            let nstart = pool.len();
-            for i in 0..len {
-                let v = cw(in pool.as_slice(), wrapping_add(start, i));
-                pool.push(v);
-            }
-            pool.push(c);
-            stack.push(nstart);
-            stack.push(wrapping_add(len, 1));
-            stack.push(b);
+            previous = last;
+            resumed = true;
         }
     }
-    error(0, worst)
+    path.try_set(1, worst);
+    path
 }

@@ -4,7 +4,7 @@
 
 use self::util::{add, copy_seq, inc, fold, inc32, n32, u32_at, u64_at, u8_at, w};
 use self::names::{Names};
-use self::types::{EffNode, Types, Vars, substitute, vars_new, TyKind, TyMode};
+use self::types::{EffNode, Types, Vars, substitute, vars_new, TyKind, TyMode, MAX_MONO_INSTANCES};
 
 const NONE32: u32 = 4294967295;
 pub const REGION_STORAGE_ARITY: u32 = 2;
@@ -463,6 +463,44 @@ pub fn set_by_symbol(inout table: ChunkSeq[u32], name: u32, value: u32) {
         table.push(0);
     }
     let ok = table.try_set(w(name), value);
+}
+
+// A path dependency closure is one compilation unit. Unrelated generic
+// definitions must not consume one another's specialization budget. Charge
+// each distinct substitution and evidence tuple to its original definition,
+// across every caller. The planners still enforce depth and type size.
+// All links are one-based so row zero remains a valid instance.
+pub struct MonoIndex {
+    heads: ChunkSeq[u32],
+    next: ChunkSeq[u32],
+    counts: ChunkSeq[u32],
+    by_name: ChunkSeq[u32]
+}
+
+pub fn mono_index_new() -> MonoIndex {
+    MonoIndex {
+        heads: ChunkSeq::new[u32](),
+        next: ChunkSeq::new[u32](),
+        counts: ChunkSeq::new[u32](),
+        by_name: ChunkSeq::new[u32]()
+    }
+}
+
+impl MonoIndex {
+    pub fn full(in self, origin: u32) -> bool {
+        w(u32_at(in self.counts, w(origin))) >= MAX_MONO_INSTANCES
+            || self.next.len() >= w(NONE32) -% 1
+    }
+
+    pub fn record(inout self, origin: u32, name: u32) {
+        let prior = u32_at(in self.heads, w(origin));
+        let count = u32_at(in self.counts, w(origin));
+        self.next.push(prior);
+        let link = n32(self.next.len());
+        set_by_symbol(inout self.heads, origin, link);
+        set_by_symbol(inout self.counts, origin, inc32(count));
+        set_by_symbol(inout self.by_name, name, link);
+    }
 }
 
 pub fn span_row(in rows: ChunkSeq[SpanRow], i: u64) -> SpanRow {
@@ -1437,5 +1475,25 @@ test {
                     && row.named,
             Option::None => false,
         }
+    }
+}
+
+test {
+    fn test_specialization_limit_is_shared_by_callers_of_each_definition() -> bool {
+        let mut index = mono_index_new();
+        for i in 0..MAX_MONO_INSTANCES {
+            if index.full(0) || index.full(n32(i +% 1)) {
+                return false;
+            }
+            index.record(0, n32(i *% 2));
+            index.record(n32(i +% 1), n32(i *% 2 +% 1));
+        }
+        let head = u32_at(in index.heads, 0);
+        index.full(0)
+            && !index.full(1)
+            && head == n32(MAX_MONO_INSTANCES *% 2 -% 1)
+            && u32_at(in index.next, w(head) -% 1) == head -% 2
+            && u32_at(in index.by_name, 0) == 1
+            && u32_at(in index.by_name, 1) == 2
     }
 }

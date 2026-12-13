@@ -31,7 +31,7 @@ use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl};
 use @vesper/check-names-packages::{
     AssembledModule, Assembly, AssemblyMetadata, append_parse_diagnostics, assemble_next_bytes,
     assembly_begin_bytes, assembly_begin_given_bytes, assembly_file_is, assembly_metadata,
-    assembly_parse_errors
+    assembly_module_count, assembly_parse_errors
 };
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/wasm-backend::{compile_with_facts, compile_with_facts_diag};
@@ -65,18 +65,20 @@ use self::handler_rows::{infer_handler_rows};
 use self::tables::{ConstantAccess, lower_constants, lower_table_reads, restore_seq_eq};
 pub use self::ffi::{
     ForeignSource, called_libraries, foreign_gate_plan, foreign_source, foreign_target_refusal,
-    put_foreign_facts
+    put_foreign_facts, same_foreign_sources
 };
-pub use self::handler_facts::{put_handler_facts};
+pub use self::handler_facts::{put_handler_facts, put_replay_handler_facts};
 use self::ffi::{
     Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_is_empty,
-    foreign_none, foreign_read, rename_foreign_calls
+    foreign_none, foreign_read, foreign_replay_supported, rename_foreign_calls
 };
 use self::loader::{
     PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph_generated,
     encode_checked_graph, encode_library_export_graph
 };
-pub use self::loader::{GeneratedModule};
+pub use self::loader::{
+    GeneratedModule, ModuleOverlay, lint_override_dir, lint_override_fragment, load_lint_overlay
+};
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
     GeneratedPolicy, PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, empty_inputs,
@@ -185,7 +187,7 @@ pub fn stage2_collect_dir(in root_dir: Str) -> (u64, u64, u64, u64) eff [Ffi[Std
         },
     };
     let mut a = assembly_begin_bytes(in encoded.as_slice());
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
             Option::Some(m) => {
@@ -446,7 +448,7 @@ const LOAD_KEEP_SLACK: u64 = 65536;
 // reset to the copy's end, so only the graph outlives the load. Under a
 // host without Stage 2's heap, or when the graph does not fit the hole, the
 // graph is returned where the loader left it.
-fn load_graph_compact(
+pub fn load_graph_compact(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     traits: bool,
@@ -467,6 +469,24 @@ fn load_graph_compact(
 
 // No source appended to the root module.
 const NO_ROOT_EXTRA: Str = "";
+
+// Share discovery with the build's target-specific foreign input reader.
+pub fn load_lint_graph_compact(
+    in root: Slice[u8],
+    in os: Slice[u8],
+    in discovered: Option[PackageGraph]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut detail = ChunkSeq::new[u8]();
+    load_graph_compact_with(
+        in root,
+        in os,
+        in NO_ROOT_EXTRA.as_bytes(),
+        true,
+        false,
+        in discovered,
+        inout detail
+    )
+}
 
 fn graph_bytes(
     in root_dir: Slice[u8],
@@ -540,6 +560,27 @@ pub fn load_library_export_graph(
     let scratch = stage2_heap_mark();
     let encoded = encode_library_export_graph(in graph, in native_os, inout share)?;
     keep_encoded_graph(sink encoded, scratch)
+}
+
+// Once the compiler index is retained outside the lowering arena, only
+// the exact replay bytes need to survive. Reuse the dead prefix if the
+// entire destination fits before the first byte of the witness. Never
+// truncate, or reclaim an arena that could still own part of the result.
+pub fn keep_lint_witness(sink witness: ChunkSeq[u8], scratch: u64, start: u64) -> ChunkSeq[u8] {
+    if scratch == 0 || start <= scratch {
+        return witness;
+    }
+    let room = start -% scratch;
+    if room < LOAD_KEEP_SLACK || witness.len() > room -% LOAD_KEEP_SLACK {
+        return witness;
+    }
+    let saved = stage2_heap_swap(scratch);
+    let mut copy = ChunkSeq::with_capacity[u8](witness.len());
+    copy.extend(in witness.as_slice());
+    let end = stage2_heap_mark();
+    let _ = stage2_heap_swap(saved);
+    stage2_heap_reset(end);
+    copy
 }
 
 fn keep_encoded_graph(sink encoded: ChunkSeq[u8], scratch: u64) -> Option[ChunkSeq[u8]] {
@@ -1073,6 +1114,65 @@ pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFro
     assemble_native_front(in encoded, retain, sink foreign_none(), in NO_TENSOR_SOURCE.as_bytes())
 }
 
+// Both lint passes use the same descriptor source, either native build
+// inputs (including the handler tier), or the direct Bridge session.
+pub fn assemble_foreign_library_front(
+    in encoded: Slice[u8],
+    in sources: ChunkSeq[ForeignSource],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    replay: bool
+) -> Option[LibraryFront] {
+    assemble_descriptor_front(in encoded, in sources, in texts, replay, true)
+}
+
+// Lint keeps the exact encoded input in CompilerGraph and reassembles
+// overlays from that input. It never runs the optimizer's second assembly.
+pub fn assemble_lint_library_front(
+    in encoded: Slice[u8],
+    in sources: ChunkSeq[ForeignSource],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    replay: bool
+) -> Option[LibraryFront] {
+    assemble_descriptor_front(in encoded, in sources, in texts, replay, false)
+}
+
+fn assemble_descriptor_front(
+    in encoded: Slice[u8],
+    in sources: ChunkSeq[ForeignSource],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    replay: bool,
+    keep_encoded: bool
+) -> Option[LibraryFront] {
+    if texts.len() == 0 && sources.len() == 0 {
+        return Option::Some(assemble_front(
+            in encoded,
+            false,
+            sink foreign_none(),
+            in NO_TENSOR_SOURCE.as_bytes(),
+            keep_encoded
+        ));
+    }
+    let foreign = if sources.len() != 0 {
+        foreign_read(in sources)?
+    } else {
+        let mut direct = ChunkSeq::new[ForeignSource]();
+        for text in texts.as_slice() {
+            direct.push(foreign_source(@vesper/ffi-lowering::H_DIRECT, in text));
+        }
+        foreign_read(in direct)?
+    };
+    if replay && !foreign_replay_supported(in foreign, in sources) {
+        return Option::None;
+    }
+    Option::Some(assemble_front(
+        in encoded,
+        false,
+        sink foreign,
+        in NO_TENSOR_SOURCE.as_bytes(),
+        keep_encoded
+    ))
+}
+
 // The front of a library whose root module `tensor_source` writes tensor types.
 pub fn assemble_tensor_library_front(
     in encoded: Slice[u8],
@@ -1114,6 +1214,16 @@ fn assemble_native_front(
     sink foreign: Foreign,
     in tensor_source: Slice[u8]
 ) -> LibraryFront {
+    assemble_front(in encoded, retain, sink foreign, in tensor_source, true)
+}
+
+fn assemble_front(
+    in encoded: Slice[u8],
+    retain: bool,
+    sink foreign: Foreign,
+    in tensor_source: Slice[u8],
+    keep_encoded: bool
+) -> LibraryFront {
     // The front end's tables are moved into this region once the assembly
     // is done, and everything after it is freed (#2931): assembling a
     // compiler-sized package allocates more than a GiB that is dead once
@@ -1121,8 +1231,13 @@ fn assemble_native_front(
     // The graph's bytes are copied below that region's mark, so a lowering
     // that resets the heap to the mark (the first one of
     // `optimize_library_front`) keeps them.
-    let mut kept: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](encoded.len());
-    kept.extend(in encoded);
+    let kept = if keep_encoded {
+        let mut bytes = ChunkSeq::with_capacity[u8](encoded.len());
+        bytes.extend(in encoded);
+        bytes
+    } else {
+        ChunkSeq::new[u8]()
+    };
     // The tensor source is kept the same way: the front outlives that reset.
     let mut source: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](tensor_source.len());
     source.extend(in tensor_source);
@@ -1134,7 +1249,7 @@ fn assemble_native_front(
         stage2_heap_mark()
     };
     let mut a = begin_front_assembly(in encoded, in tensor_source);
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded) {
             Option::Some(m) => {
@@ -1283,7 +1398,7 @@ fn optimize_library_front_with(
         stage2_heap_mark()
     };
     let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
             Option::Some(m) => {
@@ -1509,6 +1624,9 @@ fn lower_assembled_dir(
     ) {
         return (Option::None, err);
     }
+    // The IR now owns its nodes and span information. Release the
+    // source ASTs on native hosts before allocating the checked world.
+    mods.clear();
     let meta = assembly_metadata(sink a);
     if meta.diagnostics.len() > 0 {
         err.extend(in meta.diagnostics.as_slice());
@@ -1862,6 +1980,60 @@ fn front_with_traits(
             inout err
         );
     }
+    let (names, types, plan, dyn_objects) = plan_program_traits(
+        sink first,
+        in mods,
+        inout foreign,
+        profile,
+        rust_shape,
+        inout err
+    )?;
+    profile_heap(profile, in "compact_first_pass");
+    let (names_k, types_k, plan_k, dyn_k) = keep_first_pass(
+        scratch,
+        sink names,
+        sink types,
+        sink plan,
+        sink dyn_objects
+    );
+    profile_heap(profile, in "collect_second_pass");
+    let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
+    record_native_prelude(inout second, prelude);
+    add_foreign_decls(inout second, inout foreign);
+    profile_heap(profile, in "build_second_ir_ast");
+    let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
+        sink second,
+        in mods,
+        in entry_name,
+        profile
+    );
+    if invalid_alias {
+        err.extend(in INVALID_TYPE_ALIAS.as_bytes());
+        return Option::None;
+    }
+    if tr.invalid_profile {
+        err.extend(in INVALID_PROFILE.as_bytes());
+        return Option::None;
+    }
+    Option::Some((ir, n, t, wd, dyn_k))
+}
+
+// Only the names, types, plan and dynamic metadata cross the pass
+// boundary. Give the first IR, checked world, trait and call tables a
+// distinct native owner scope, just as keep_first_pass compacts the
+// bump heap before building the second IR.
+fn plan_program_traits(
+    sink collected: CollectedProgram,
+    in mods: ChunkSeq[AssembledModule],
+    inout foreign: Foreign,
+    profile: bool,
+    rust_shape: bool,
+    inout err: ChunkSeq[u8]
+) -> Option[(Names, Types, MonoPlan, DynOut)] eff [Ffi[StdFs]] {
+    let mut first = collected;
+    // Instance discovery must resolve the same foreign signatures as the
+    // final pass, including the payload types of validated results.
+    add_foreign_decls(inout first, inout foreign);
     let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
@@ -1876,6 +2048,10 @@ fn front_with_traits(
         err.extend(in INVALID_PROFILE.as_bytes());
         return Option::None;
     }
+    let mut ir1 = ir1;
+    let mut names1 = names1;
+    rename_foreign_calls(inout ir1, inout names1, in foreign);
+    define_foreign_consts(inout ir1, inout names1, in foreign);
     profile_heap(profile, in "typecheck_first_pass");
     let (names2, types2, world2, _rows, _pairs, _bad, calls, tr2) = typecheck_ast_traits(
         in ir1,
@@ -1920,34 +2096,7 @@ fn front_with_traits(
         },
     };
     let dyn_objects = dyn_out(in plan, in tr2, inout names);
-    profile_heap(profile, in "compact_first_pass");
-    let (names_k, types_k, plan_k, dyn_k) = keep_first_pass(
-        scratch,
-        sink names,
-        sink types,
-        sink plan,
-        sink dyn_objects
-    );
-    profile_heap(profile, in "collect_second_pass");
-    let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
-    record_native_prelude(inout second, prelude);
-    add_foreign_decls(inout second, inout foreign);
-    profile_heap(profile, in "build_second_ir_ast");
-    let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
-        sink second,
-        in mods,
-        in entry_name,
-        profile
-    );
-    if invalid_alias {
-        err.extend(in INVALID_TYPE_ALIAS.as_bytes());
-        return Option::None;
-    }
-    if tr.invalid_profile {
-        err.extend(in INVALID_PROFILE.as_bytes());
-        return Option::None;
-    }
-    Option::Some((ir, n, t, wd, dyn_k))
+    Option::Some((names, types, plan, dyn_objects))
 }
 
 fn plain_traits_front(
@@ -2201,7 +2350,7 @@ fn stage2_lower_entry_impl(
     let m_front = front_perm_end;
     let mut a = assembly_begin_bytes(in encoded.as_slice());
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     let mut prelude: Option[u32] = Option::None;
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {

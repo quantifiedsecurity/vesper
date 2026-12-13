@@ -1,0 +1,465 @@
+// Build with vesper build tools/lint-scale -o target/lint-scale.
+// Inventory from the checkout root with git ls-files -z -- '*.ves' > target/scale-inputs
+// Run target/lint-scale target/scale-inputs FACTOR OUTPUT with a fresh
+// directory and FACTOR set to smoke, 1, 2, 5, or 10. Check and build
+// OUTPUT/p0. Its executable returns zero only on a full checksum match.
+// Lint each package under OUTPUT when collecting diagnostics. The root
+// imports all packages but only reports sites from its own modules.
+// Reject incomplete reports and require operator_sites before fixing.
+// Include test bodies, reject fixtures and isolated module fragments.
+// For invalid syntax, count significant tokens
+// toward the expression target to avoid treating parser failure as empty.
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fs::{IoError, create_new, create_dir, read_path, write_stdout, write_stderr};
+use @vesper/front::util::push_decimal;
+use @vesper/front::lex::max_source_bytes;
+use @vesper/front::kinds::k_fn;
+use @vesper/ast::lower::lower_source_tests;
+
+const SEPARATOR: u8 = 0;
+
+copy struct Work {
+    files: u64,
+    functions: u64,
+    expressions: u64,
+    tokens: u64,
+    recovered: u64
+}
+
+fn empty() -> Work {
+    Work { files: 0, functions: 0, expressions: 0, tokens: 0, recovered: 0 }
+}
+
+fn accumulate_work(inout a: Work, b: Work) {
+    a.files = a.files +% b.files;
+    a.functions = a.functions +% b.functions;
+    a.expressions = a.expressions +% b.expressions;
+    a.tokens = a.tokens +% b.tokens;
+    a.recovered = a.recovered +% b.recovered;
+}
+
+fn measure(in bytes: Slice[u8]) -> Option[Work] {
+    if bytes.len() > max_source_bytes() {
+        return Option::None;
+    }
+    let text = String::from_utf8(in bytes)?;
+    let l = lower_source_tests(in text.as_str(), false);
+    if l.p.t.limited || l.p.t.rejected {
+        return Option::None;
+    }
+    let mut work = Work {
+        files: 1,
+        functions: l.ast.fns.len(),
+        expressions: l.ast.exprs.len(),
+        tokens: l.p.sig.len(),
+        recovered: 0
+    };
+    if !l.p.d.code.is_empty() || l.desync != 0 {
+        work.recovered = 1;
+        let mut count: u64 = 0;
+        for kind in l.p.t.kind.as_slice() {
+            if kind == k_fn() {
+                count = count +% 1;
+            }
+        }
+        if work.functions < count {
+            work.functions = count;
+        }
+        if work.expressions < work.tokens {
+            work.expressions = work.tokens;
+        }
+    }
+    Option::Some(work)
+}
+
+fn census(in entries: Slice[u8]) -> Option[Work] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut work = empty();
+    let mut start: u64 = 0;
+    for i in 0..entries.len() {
+        if entries.try_get(i) == Option::Some(SEPARATOR) {
+            let path = entries[start..i];
+            let data = read_path(in path);
+            match measure(in data.as_slice()) {
+                Option::Some(found) => accumulate_work(inout work, found),
+                Option::None => {
+                    write_stderr(in path);
+                    return Option::None;
+                },
+            }
+            start = i +% 1;
+        }
+    }
+    if work.files == 0 || start != entries.len() {
+        return Option::None;
+    }
+    Option::Some(work)
+}
+
+fn number(inout line: ChunkSeq[u8], in key: Str, n: u64) {
+    line.extend(in key.as_bytes());
+    push_decimal(inout line, n);
+}
+
+fn report(inout line: ChunkSeq[u8], a: Work) {
+    number(inout line, in " files=", a.files);
+    number(inout line, in " functions=", a.functions);
+    number(inout line, in " expressions=", a.expressions);
+    number(inout line, in " tokens=", a.tokens);
+    number(inout line, in " recovered=", a.recovered);
+    line.extend(in "\n".as_bytes());
+}
+
+// The output is one balanced package tree. All leaf results flow into
+// main, whose independent checksum rejects dropped modules and bad edits.
+// Keep each module small enough for the ordinary lexical lint budget.
+const FANOUT: u64 = 4;
+const KERNELS: u64 = 6;
+const STAGES: u64 = 16;
+const DISPATCH_AND_MACRO_MODULES: u64 = 2;
+const DEPTH_RANGE: u64 = 3;
+const COEFFICIENT_RANGE: u64 = 151;
+const BIT_WIDTH: u64 = 64;
+const NODE_MARKER: u8 = 35;
+const STAGE_MARKER: u8 = 126;
+const SMALL_GRAPH: u64 = 3;
+const SOURCE_DIR: Str = "/src";
+const SEED: u64 = 17;
+const SALT: u64 = 2654435761;
+const CHECKSUM_MULTIPLIER: u64 = 1099511628211;
+const BASE: Str = "[package]\nname = \"@scale/p#\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Alloc\"]\n";
+const DEPENDENCY: Str = "\"@scale/p#\" = { version = \"^0.1\", path = \"../p#\" }\n";
+const RULE: Str = "pub sugar perturb#: call { rule (perturb#!($v:expr)) => { $v +% #u64 } }\n";
+const HEADER: Str = "copy struct Key# { weight: u64 }\ntrait Rank# { fn rank(in self) -> u64; }\nimpl Rank# for Key# { fn rank(in self) -> u64 { self.weight } }\nfn rated#[T: mod copy](in k: T) -> u64 where T: Rank# { k.rank() }\nfn invoke#(in f: fn(u64)->u64, x: u64) -> u64 { f(x) }\nfn sample#(x: u64) -> u64 eff [Fail[u64]] { if (x & 1) == 0 { Fail::raise(x); } x +% 3 }\nfn recur#(x: u64, n: u64) -> u64 { if n == 0 { return x; } recur#(x *% 7, n -% 1) }\nfn update#(inout x: u64, y: u64) { x = x +% y; }\n";
+const STEP: Str = "fn pass#_~(x: u64) -> u64 {\nlet mut y = x ^ ";
+const FINISH: Str = "pub fn fold#(x: u64) -> u64 {\nlet offset = #u64;\nlet mut y = invoke#(|in z: u64| z ^ offset, rated#(Key# { weight: x }));\nlet addend = handle Fail[u64] in { sample#(y) } with { return v => v, raise(e, _) => e -% 3, };\nupdate#(inout y, addend);\n";
+
+fn append(inout text: ChunkSeq[u8], in s: Str) {
+    text.extend(in s.as_bytes());
+}
+
+fn render(inout text: ChunkSeq[u8], in template: Str, node: u64, step: u64) {
+    for b in template.as_bytes() {
+        if b == NODE_MARKER {
+            push_decimal(inout text, node);
+        } else if b == STAGE_MARKER {
+            push_decimal(inout text, step);
+        } else {
+            text.push(b);
+        }
+    }
+}
+
+fn seed(id: u64, stage: u64) -> u64 {
+    (id *% STAGES +% stage) *% SALT
+}
+
+fn kernel(id: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    render(inout text, in HEADER, id, 0);
+    for stage in 0..STAGES {
+        let value = seed(id, stage);
+        render(inout text, in STEP, id, stage);
+        push_decimal(inout text, value);
+        number(inout text, in ";\nfor i in 0..", value % DEPTH_RANGE +% 1);
+        number(inout text, in " {\ny = (y *% ", value % COEFFICIENT_RANGE +% 1);
+        number(inout text, in ") +% i;\n}\nif (y & ", 1u64 <<% (value % BIT_WIDTH));
+        number(inout text, in ") == 0 { wrapping_add(y, ", value);
+        number(inout text, in ") } else { y -% ", value);
+        append(inout text, in " }\n}\n");
+    }
+    render(inout text, in FINISH, id, 0);
+    for stage in 0..STAGES {
+        render(inout text, in "y = pass#_~(y);\n", id, stage);
+    }
+    render(inout text, in "recur#(y, ", id, 0);
+    push_decimal(inout text, id % DEPTH_RANGE +% 1);
+    append(inout text, in ")\n}\n");
+    text
+}
+
+fn expected(id: u64, x: u64) -> u64 {
+    let a = x ^ id;
+    let mut y = if (a & 1) == 0 {
+        a +% a -% 3
+    } else {
+        a +% a +% 3
+    };
+    for stage in 0..STAGES {
+        let v = seed(id, stage);
+        y = y ^ v;
+        for i in 0..(v % DEPTH_RANGE +% 1) {
+            y = y *% (v % COEFFICIENT_RANGE +% 1) +% i;
+        }
+        if ((y >>% (v % BIT_WIDTH)) & 1) == 0 {
+            y = y +% v;
+        } else {
+            y = y -% v;
+        }
+    }
+    for _ in 0..(id % DEPTH_RANGE +% 1) {
+        y = y *% 7;
+    }
+    y
+}
+
+fn path(in dir: Str, in part: Str, id: u64) -> String {
+    let mut result = ChunkSeq::new[u8]();
+    append(inout result, in dir);
+    render(inout result, in part, id, 0);
+    String::from_utf8(in result.as_slice()).unwrap_or(String::new())
+}
+
+fn put(in dir: Str, in name: Str, id: u64, in text: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let file = path(in dir, in name, id);
+    create_new(in file.as_str(), in text);
+}
+
+// A wrapping kernel can erase bits of its input, e.g. by multiplying
+// by an even number. Carry the previous checksum around each call.
+// Multiplication by an odd word is invertible modulo 2^64, so equal
+// outputs of one call cannot collapse distinct input checksums.
+fn mix(previous: u64, output: u64) -> u64 {
+    (previous *% CHECKSUM_MULTIPLIER) ^ output
+}
+
+fn mix_call(inout body: ChunkSeq[u8], in call: Str, id: u64) {
+    number(inout body, in "result = (result *% ", CHECKSUM_MULTIPLIER);
+    append(inout body, in "u64) ^ ");
+    render(inout body, in call, id, 0);
+}
+
+// Depth-first traversal for the reference value. Each generated call
+// observes its predecessor and each module owns distinct coefficients.
+fn package_node(
+    in root: Str,
+    id: u64,
+    count: u64,
+    seed_value: u64
+) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    let dir = path(in root, in "/p#", id);
+    let src = path(in dir.as_str(), in SOURCE_DIR, id);
+    create_dir(in dir.as_str());
+    create_dir(in src.as_str());
+    let mut manifest = ChunkSeq::new[u8]();
+    let mut imports = ChunkSeq::new[u8]();
+    let mut body = ChunkSeq::new[u8]();
+    let mut syntax = ChunkSeq::new[u8]();
+    render(inout manifest, in BASE, id, 0);
+    render(inout syntax, in RULE, id +% 1, 0);
+    render(inout imports, in "use self::macros::{perturb#};\n", id +% 1, 0);
+    render(
+        inout body,
+        in "pub fn run#(input: u64) -> u64 {\nlet mut result = perturb~!(input);\n",
+        id,
+        id +% 1
+    );
+    let mut value = seed_value +% id +% 1;
+    let first = id *% FANOUT +% 1;
+    if first < count {
+        append(inout manifest, in "[dependencies]\n");
+        for child in first..(first +% FANOUT) {
+            if child < count {
+                render(inout manifest, in DEPENDENCY, child, 0);
+                render(inout imports, in "use @scale/p#::{run#};\n", child, 0);
+                mix_call(inout body, in "run#(result);\n", child);
+                let result = package_node(in root, child, count, value);
+                value = mix(value, result);
+            }
+        }
+    }
+    for i in 0..KERNELS {
+        let index = id *% KERNELS +% i +% 1;
+        render(inout imports, in "use self::k#::{fold#};\n", index, 0);
+        mix_call(inout body, in "fold#(result);\n", index);
+        let text = kernel(index);
+        put(in src.as_str(), in "/k#.ves", index, in text.as_slice());
+        value = mix(value, expected(index, value));
+    }
+    append(inout body, in "result\n}\n");
+    if id == 0 {
+        number(inout body, in "pub fn main() -> u64 { if run0(", SEED);
+        number(inout body, in ") == ", value);
+        append(inout body, in "u64 { 0 } else { 1 } }\n");
+    }
+    imports.extend(in body.as_slice());
+    put(in dir.as_str(), in "/Loom.toml", id, in manifest.as_slice());
+    put(in src.as_str(), in "/macros.ves", id, in syntax.as_slice());
+    put(in src.as_str(), in "/lib.ves", id, in imports.as_slice());
+    value
+}
+
+fn multiply(work: Work, factor: u64) -> Work {
+    Work {
+        files: work.files *% factor,
+        functions: work.functions *% factor,
+        expressions: work.expressions *% factor,
+        tokens: work.tokens *% factor,
+        recovered: work.recovered *% factor,
+    }
+}
+
+fn covers(a: Work, b: Work) -> bool {
+    a.files >= b.files
+        && a.functions >= b.functions
+        && a.expressions >= b.expressions
+        && a.tokens >= b.tokens
+}
+
+// The calibration uses only ordinary executable kernel modules. Each
+// specialization has the same AST shape. Its varying constants are numeric
+// literals and its identifiers have distinct indices. Package entry points,
+// dependency edges, the sugar catalog and checksum code are additional work.
+fn unit() -> Option[Work] {
+    let source = kernel(1);
+    let mut sample = measure(in source.as_slice())?;
+    if sample.recovered != 0
+        || sample.functions <= 1
+        || sample.expressions == 0
+        || sample.tokens == 0
+    {
+        return Option::None;
+    }
+    // The trait signature is not an executable function.
+    sample.functions = sample.functions -% 1;
+    Option::Some(multiply(sample, KERNELS))
+}
+
+fn package_count(unit_work: Work, target: Work) -> u64 {
+    let mut count: u64 = 1;
+    loop {
+        if covers(multiply(unit_work, count), target) {
+            break;
+        }
+        count = count +% 1;
+    }
+    count
+}
+
+const INVENTORY_ARG: u64 = 1;
+const FACTOR_ARG: u64 = 2;
+const DIRECTORY_ARG: u64 = 3;
+const ARGUMENTS: u64 = 4;
+const DOUBLE: u64 = 2;
+const FIVEFOLD: u64 = 5;
+const TENFOLD: u64 = 10;
+const USAGE: Str = "Expected a NUL-delimited Vesper source list, one of smoke|1|2|5|10, and a new output directory.\n";
+
+fn run() -> bool eff [Ffi[StdFs], Ffi[StdEnv], Fail[IoError]] {
+    if arg_count() != ARGUMENTS {
+        write_stderr(in USAGE.as_bytes());
+        return false;
+    }
+    let file = match arg_bytes(INVENTORY_ARG) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    let scale = match arg_bytes(FACTOR_ARG) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let factor: u64 = if scale.as_slice().eq(in "smoke".as_bytes()) {
+        0
+    } else if scale.as_slice().eq(in "1".as_bytes()) {
+        1
+    } else if scale.as_slice().eq(in "2".as_bytes()) {
+        DOUBLE
+    } else if scale.as_slice().eq(in "5".as_bytes()) {
+        FIVEFOLD
+    } else if scale.as_slice().eq(in "10".as_bytes()) {
+        TENFOLD
+    } else {
+        write_stderr(in USAGE.as_bytes());
+        return false;
+    };
+    let directory = match arg_bytes(DIRECTORY_ARG) {
+        Option::Some(d) => d,
+        Option::None => return false,
+    };
+    let root = match String::from_utf8(in directory.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let entries = read_path(in file.as_slice());
+    let work = match census(in entries.as_slice()) {
+        Option::Some(w) => w,
+        Option::None => return false,
+    };
+    let measured = match unit() {
+        Option::Some(w) => w,
+        Option::None => return false,
+    };
+    let count = if factor == 0 {
+        SMALL_GRAPH
+    } else {
+        package_count(measured, work) *% factor
+    };
+    let mut line = ChunkSeq::new[u8]();
+    append(inout line, in "corpus");
+    report(inout line, work);
+    append(inout line, in "kernels");
+    report(inout line, multiply(measured, count));
+    number(inout line, in "packages=", count);
+    number(inout line, in " package_edges=", count -% 1);
+    number(inout line, in " modules=", count *% (KERNELS +% DISPATCH_AND_MACRO_MODULES));
+    number(inout line, in " operator_sites=", count *% KERNELS *% STAGES);
+    number(inout line, in " sugar_calls=", count);
+    number(inout line, in " generic_calls=", count *% KERNELS);
+    create_dir(in root.as_str());
+    let checksum = package_node(in root.as_str(), 0, count, SEED);
+    number(inout line, in " checksum=", checksum);
+    append(inout line, in "\n");
+    write_stdout(in line.as_slice());
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        if run() { 0 } else { 1 }
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}
+
+test {
+    fn test_checksum_preserves_input_after_a_kernel_collision() -> bool {
+        let other = SEED ^ (1u64 <<% (BIT_WIDTH -% 1));
+        let left = expected(1, SEED);
+        let right = expected(1, other);
+        left == right && mix(SEED, left) != mix(other, right)
+    }
+
+    fn test_measure_only_counts_real_functions() -> bool {
+        let sample = "// fn fake() {}\nfn real() -> u64 { 17 }";
+        match measure(in sample.as_bytes()) {
+            Option::Some(w) => w.functions == 1 && w.expressions > 0 && w.recovered == 0,
+            Option::None => false,
+        }
+    }
+
+    fn test_capacity_satisfies_every_coordinate() -> bool {
+        let base = Work { files: 2, functions: 10, expressions: 80, tokens: 100, recovered: 0 };
+        let mut target = multiply(base, 3);
+        target.expressions = target.expressions +% 1;
+        package_count(base, target) == 4 && !covers(multiply(base, 3), target)
+    }
+
+    fn test_distinct_kernels_have_equal_shape() -> bool {
+        let left = kernel(1);
+        let right = kernel(37);
+        let a = match measure(in left.as_slice()) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let b = match measure(in right.as_slice()) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        a.recovered == 0
+            && b.recovered == 0
+            && covers(a, b)
+            && covers(b, a)
+            && !left.as_slice().eq(in right.as_slice())
+            && expected(1, SEED) != expected(37, SEED)
+    }
+}

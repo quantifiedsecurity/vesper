@@ -47,7 +47,7 @@
 // tests/self_host_check_atomics_input.rs the atomics checks' diagnostics to
 // Rust's (`atomics_from_source` and its mutants).
 
-use @vesper/ast::lower::{lower_source};
+use @vesper/ast::lower::{lower_source, source_may_name_upper};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{
     AdtNode, Ast, EffectDeclNode, EffectNode, EffectsNode, ItemNode, ListRef, ParamNode, TypeNode,
@@ -74,8 +74,8 @@ use @vesper/check-diagnostics::source_contracts::{Decision, verify_contracts};
 use @vesper/check-diagnostics::gate_diagnostic::{OUT_CODE};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred, compact_words,
-    checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
-    injected_answers, names_beacon_types, option_try_module, source_params,
+    checked_markers_deferred, checked_markers_for_graph, checked_fields_of_deferred,
+    injected_answers, names_beacon_types, option_try_module, recheck_pact_bodies, source_params,
     struct_update_lowering_module, telemetry_injected_module, use_spans, view_args_lowering_module,
     USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE, REASON_CONTRACTS
 };
@@ -287,13 +287,24 @@ pub fn run_lower_input_pass_two_of(in source: Str, in a: Ast) -> Option[PassTwoR
     if !m.second {
         return Option::None;
     }
+    let words = run_lower_input_words_pact(in m)?;
+    Option::Some(PassTwoRun { text: m.text, words })
+}
+
+// The checked Pact module carries its elaborated calls and their source
+// offsets. Lower those calls after optimization using the same injected
+// answers as the front end. Unresolved dispatch cannot be interpreted.
+pub fn run_lower_input_words_pact(in m: InjectedModule) -> Option[ChunkSeq[u64]] {
+    if !m.second && !m.plain {
+        return Option::None;
+    }
     let mut code = PRODUCED;
     let mut t = typed_injected(in m, inout code)?;
     let input = lower_typed(inout t);
-    if input.element_views {
+    if input.element_views || input.views.len() != 0 {
         return Option::None;
     }
-    Option::Some(PassTwoRun { text: m.text, words: input.words })
+    Option::Some(input.words)
 }
 
 // The input of the driver's `vesper emit --emit ir` (`emit_ir_json` of
@@ -383,6 +394,30 @@ pub fn pact_with_module(sink m: InjectedModule, sink module: Ast) -> InjectedMod
     let mut r = m;
     r.module = module;
     r
+}
+
+// Keep the optimized input and its checked Pact context together. The
+// optimizer runs on elaborated bodies, so checking the rewritten module
+// as an ordinary source graph would run elaboration a second time.
+pub fn recheck_pact_run(
+    in first: InjectedModule,
+    in optimized: Ast,
+    source_len: u64
+) -> Option[InjectedModule] {
+    let checked = recheck_pact_bodies(in first, in optimized, source_len)?;
+    let mut code = PRODUCED;
+    let typed = typed_injected(in checked, inout code)?;
+    let fields = post_checks_typed(
+        in checked.text.as_str(),
+        in checked.module,
+        in checked.original,
+        sink typed,
+        checked.injected
+    );
+    match with_member_rows(in checked.module, sink fields) {
+        CheckedFields::Fields(0, _) => Option::Some(checked),
+        _ => Option::None,
+    }
 }
 
 // The typed world of an elaborated module read for a lowering: every body is
@@ -1787,6 +1822,7 @@ fn check_lowered(inout t: Typed, with_program: bool, check_local_returns: bool) 
         in lowering.calls,
         in lowering.views,
         in lowering.initializers,
+        in t.ck.lent_bodies,
         in modes
     );
     // Names and types are the context's own: identity maps.
@@ -1816,6 +1852,32 @@ pub fn ir_check_from_source(in source: Str) -> ChunkSeq[u64] {
 // as well as on the final expression.
 pub fn ir_check_ghost_from_source(in source: Str) -> ChunkSeq[u64] {
     lower_and_check(in source, false, true)
+}
+
+test {
+    // `PRODUCED` and no diagnostics.
+    const CLEAN_ANSWER_WORDS: u64 = 2;
+
+    fn ir_clean(in source: Str) -> bool {
+        let words = ir_check_from_source(in source);
+        words.len() == CLEAN_ANSWER_WORDS
+            && words.try_get(0) == Option::Some(PRODUCED)
+            && words.try_get(1) == Option::Some(0)
+    }
+
+    fn ir_diagnosed(in source: Str) -> bool {
+        let words = ir_check_from_source(in source);
+        words.try_get(0) == Option::Some(PRODUCED) && words.try_get(1).unwrap_or(0) != 0
+    }
+
+    // A closure literal for a lent parameter borrows its captures `in`
+    // (§4.2), so calling a captured lent callback twice only reads it.
+    // A closure that owns an affine callback still consumes it per call.
+    fn test_lent_closure_reads_its_captured_callback() -> bool {
+        let lent = "fn apply(f: fn(u64) -> u64) -> u64 { f(1) }\nfn twice(f: fn(u64) -> u64) -> u64 { wrapping_add(apply(f), apply(|x: u64| f(f(x)))) }\nfn main() -> u64 { twice(|x: u64| wrapping_add(x, 1)) }";
+        let owned = "fn apply(f: fn(u64) -> u64) -> u64 { f(1) }\nfn twice(sink f: fn(u64) -> u64) -> u64 { let g = |x: u64| f(f(x)); apply(g) }\nfn main() -> u64 { twice(|x: u64| wrapping_add(x, 1)) }";
+        ir_clean(in lent) && ir_diagnosed(in owned)
+    }
 }
 
 // `ir_check_from_source` with the lowered program ahead of the IR check's
@@ -1866,6 +1928,25 @@ const REASON_VECTOR_ADTS: Str = "post-checks vector isa: ADT spans do not match 
 const ISA_MISSING_LINE: Str = "missing ";
 const ISA_LINE_END: u8 = 10;
 const VECTOR_WORDS: Str = " Vec Mask Isa Baseline128 Avx2 Avx512 Sve2 Rvv1 ";
+
+// Confirm a raw hit with the lexer before constructing the full ISA
+// model. A quoted example or a comment like `Vec<T>` is not a type.
+// Lexer limits or diagnostics conservatively retain the ISA walk.
+fn mentions_vector(in source: Str) -> bool {
+    mentions_any(in source, VECTOR_WORDS) && source_may_name_upper(in source, in VECTOR_WORDS)
+}
+
+test {
+    fn test_isa_detection_matches_whole_identifiers_only() -> bool {
+        !mentions_vector(in "fn f() -> Str { \"Vec\" } // Isa Mask Baseline128")
+            && !mentions_vector(in "struct Vector { x: u64 }")
+            && mentions_vector(in "fn v(in a: Vec[u32, L4]) {}")
+            && mentions_vector(in "fn v() eff [Isa[Avx2]] {}")
+            && mentions_vector(in "struct Device { profile: Rvv1 }")
+            && mentions_vector(in "fn f() { /* Vec")
+    }
+}
+
 // `strings::check_world`'s rule for a function whose result is `Str`
 // reads its body, which core typing's tree lacks or holds an expression
 // the tree does not model.
@@ -2133,7 +2214,7 @@ fn post_checks_typed(
     }
     let effects_bytes = packed_bytes(in effects, 1);
     post.add_bin(in effects_bytes.as_slice());
-    if mentions_any(in source, VECTOR_WORDS) {
+    if mentions_vector(in source) {
         let mut body_ids = ChunkSeq::new[u32]();
         let walk = match isa_input(inout t.ck.ctx, in t.w, inout body_ids) {
             Option::Some(input) => input,
@@ -2340,12 +2421,18 @@ pub fn error_world_rows(in source: Str, in a: Ast) -> CheckedFields {
 // row (the untyped value enum members' duplicates, name clashes and
 // non-literal initializers; their declarations are not in the checked module).
 fn with_member_rows(in a: Ast, sink fields: CheckedFields) -> CheckedFields {
+    let mut retry = false;
+    graph_member_rows(in a, sink fields, inout retry)
+}
+
+fn graph_member_rows(in a: Ast, sink fields: CheckedFields, inout retry: bool) -> CheckedFields {
     let mut post = post_new();
     member_rows(in a, inout post);
     let (more, extra) = post.fields();
     if more == 0 {
         return fields;
     }
+    retry = false;
     match fields {
         CheckedFields::Declined(reason) => CheckedFields::Declined(reason),
         CheckedFields::Fields(count, bytes) => {
@@ -2565,8 +2652,15 @@ pub fn checked_all(in source: Str) -> CheckedFields {
 // `checked_all` over the module `a` the caller lowered (a package graph's
 // merged module), `source` being the text its spans index.
 pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
+    let mut retry = false;
+    checked_all_for_graph(in source, in a, inout retry)
+}
+
+// Preserve the distinction between an unavailable front-end pass and an
+// ordinary source error, including a pass that declined after reporting one.
+pub fn checked_all_for_graph(in source: Str, in a: Ast, inout retry: bool) -> CheckedFields {
     let mut markers = ChunkSeq::new[u64]();
-    let fields = checked_before_markers(in source, in a, inout markers);
+    let fields = graph_before_markers(in source, in a, inout markers, inout retry);
     with_marker_rows(sink fields, in markers)
 }
 
@@ -2577,7 +2671,17 @@ pub fn checked_before_markers(
     in a: Ast,
     inout markers: ChunkSeq[u64]
 ) -> CheckedFields {
-    let (deferred, found) = checked_markers_deferred_of(in source, in a);
+    let mut retry = false;
+    graph_before_markers(in source, in a, inout markers, inout retry)
+}
+
+fn graph_before_markers(
+    in source: Str,
+    in a: Ast,
+    inout markers: ChunkSeq[u64],
+    inout retry: bool
+) -> CheckedFields {
+    let (deferred, found) = checked_markers_for_graph(in source, in a, inout retry);
     markers = if found.len() != 0 && has_generator(in a) {
         ChunkSeq::new[u64]()
     } else {
@@ -2600,7 +2704,10 @@ pub fn checked_before_markers(
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
-    with_member_rows(in a, sink fields)
+    if markers.len() != 0 {
+        retry = false;
+    }
+    graph_member_rows(in a, sink fields, inout retry)
 }
 
 // The post-checks over the module a clean front end typed. A row of a module
@@ -3305,6 +3412,17 @@ pub fn expression_type_rows(
 // `typing_declined_why` word, or `TYPING_DETAIL_BASE` plus the typing decline
 // code of the checker.
 pub const TYPING_DETAIL_BASE: u64 = 16;
+
+// The first Bridge pass can ask for a different typing front end or for a
+// source desugaring this pass cannot perform. Neither is a diagnostic.
+// Keep collection, unknown rows and all other checker failures terminal.
+pub fn bridge_retryable_typing_detail(detail: u64) -> bool {
+    if detail < TYPING_DETAIL_BASE {
+        return detail != 0;
+    }
+    let code = wrapping_sub(detail, TYPING_DETAIL_BASE);
+    code == DECLINED_VIEW_ARGS || code == DECLINED_EARLY_TRY || code == DECLINED_OPTION_TRY
+}
 
 pub fn expression_type_rows_why(
     in source: Str,

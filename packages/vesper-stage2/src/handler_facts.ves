@@ -30,7 +30,7 @@
 //
 // A text is its byte length, then its bytes in words (little-endian,
 // the last one padded with zeros).
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyKind};
 use @vesper/check-data::util::{n32, u64_at, w};
 use @vesper/place-ir::{Program};
@@ -303,8 +303,39 @@ pub fn region_block(in names: Names, in ast: Ast, h: Hd, ret: Cl) -> bool {
     true
 }
 
+// The native planner consumes real graph names. A lint proof instead records
+// each checked graph's function ordinal, after matching the source-derived
+// name exactly. Reject a missing graph or a second edge to the same graph.
+copy struct ReplayGraph {
+    symbol: u32,
+    claimed: bool,
+}
+
+fn put_graph(
+    inout o: ChunkSeq[u64],
+    in names: Names,
+    in graph: Slice[u8],
+    inout index: ChunkSeq[ReplayGraph]
+) -> bool {
+    if index.len() == 0 {
+        put_text(inout o, in graph);
+        return true;
+    }
+    let key = w(names.lookup(in graph));
+    let mut row = match index.try_get(key) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    if row.symbol == NONE32 || row.claimed {
+        return false;
+    }
+    row.claimed = true;
+    put_name(inout o, in names, row.symbol);
+    index.try_set(key, row)
+}
+
 // The facts of handler `h`.
-fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd) {
+fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd, inout index: ChunkSeq[ReplayGraph]) -> bool {
     put_name(inout o, in l.ctx.names, h.eff_name);
     o.push(h.arg_ty_count);
     for k in 0..h.arg_ty_count {
@@ -329,7 +360,9 @@ fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd) {
     );
     let bx = l.ast.ex(h.body);
     let body = nested_name(in BODY_PREFIX, bx.s0, bx.s1);
-    put_text(inout o, in body.as_slice());
+    if !put_graph(inout o, in l.ctx.names, in body.as_slice(), inout index) {
+        return false;
+    }
     if ret.pattern_count == 1 {
         put_return_pattern(inout o, in l, l.ast.xs.try_get(ret.pattern_start).unwrap_or(0));
     } else {
@@ -337,7 +370,9 @@ fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd) {
     }
     let rx = l.ast.ex(ret.body);
     let ret_graph = nested_name(in CLAUSE_PREFIX, rx.s0, rx.s1);
-    put_text(inout o, in ret_graph.as_slice());
+    if !put_graph(inout o, in l.ctx.names, in ret_graph.as_slice(), inout index) {
+        return false;
+    }
     // A state's pattern binds in every clause.
     let mut state: ChunkSeq[u32] = ChunkSeq::new[u32]();
     if h.has_state {
@@ -362,7 +397,9 @@ fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd) {
         }
         let cx = l.ast.ex(c.body);
         let graph = nested_name(in CLAUSE_PREFIX, cx.s0, cx.s1);
-        put_text(inout o, in graph.as_slice());
+        if !put_graph(inout o, in l.ctx.names, in graph.as_slice(), inout index) {
+            return false;
+        }
         clause_free(in l, c, in graph.as_slice(), in state, inout free);
     }
     o.push(free.len());
@@ -387,14 +424,20 @@ fn put_handler(inout o: ChunkSeq[u64], in l: L, h: Hd) {
     for k in 0..used.len() {
         put_name(inout o, in l.ctx.names, used.try_get(k).unwrap_or(NONE32));
     }
+    true
 }
 
 // The section, after the calls input's calls section (nothing when the
 // program has no handler).
 pub fn put_handler_facts(in l: L, inout o: ChunkSeq[u64]) {
+    let mut index = ChunkSeq::new[ReplayGraph]();
+    let emitted = handler_section(in l, inout o, inout index);
+}
+
+fn handler_section(in l: L, inout o: ChunkSeq[u64], inout index: ChunkSeq[ReplayGraph]) -> bool {
     let n = l.ast.hds.len();
     if n == 0 {
-        return;
+        return true;
     }
     o.push(POOL_HANDLER_FACTS);
     o.push(n);
@@ -402,9 +445,115 @@ pub fn put_handler_facts(in l: L, inout o: ChunkSeq[u64]) {
         match l.ast.hds.try_get(k) {
             Option::Some(h) => {
                 o.push(h.pool);
-                put_handler(inout o, in l, h);
+                if !put_handler(inout o, in l, h, inout index) {
+                    return false;
+                }
             },
-            Option::None => {},
+            Option::None => return false,
         }
+    }
+    true
+}
+
+// Solely for a consumed lint lowering. Canonicalize the definition and
+// signature together, never an operand, string literal, or call target
+// sharing a spelling. Compute captures before renaming the definitions.
+pub fn put_replay_handler_facts(inout l: L, inout o: ChunkSeq[u64]) -> bool {
+    if l.ast.hds.len() == 0 {
+        return true;
+    }
+    let mut index = ChunkSeq::new[ReplayGraph]();
+    index.resize(l.ctx.names.len(), ReplayGraph { symbol: NONE32, claimed: false });
+    for i in 0..l.program.fn_count() {
+        let sym = l.program.function(i).name;
+        if !l.ctx.names.has_prefix(sym, in BODY_PREFIX.as_bytes())
+            && !l.ctx.names.has_prefix(sym, in CLAUSE_PREFIX.as_bytes())
+        {
+            continue;
+        }
+        let row = match index.try_get(w(sym)) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        if row.symbol != NONE32 {
+            return false;
+        }
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in "$replay_handler_".as_bytes());
+        push_dec(inout name, i);
+        if l.ctx.names.lookup(in name.as_slice()) != NONE32 {
+            return false;
+        }
+        let symbol = l.ctx.names.intern(in name.as_slice());
+        let assigned = ReplayGraph { symbol, claimed: false };
+        if !index.try_set(w(sym), assigned) {
+            return false;
+        }
+    }
+    if !handler_section(in l, inout o, inout index) {
+        return false;
+    }
+    for i in 0..l.program.fn_count() {
+        let mut f = l.program.function(i);
+        let row = match index.try_get(w(f.name)) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        if row.symbol != NONE32 {
+            if !row.claimed {
+                return false;
+            }
+            f.name = row.symbol;
+            if !l.program.fns.try_set(i, f) {
+                return false;
+            }
+        }
+    }
+    for i in 0..l.ast.fns.len() {
+        let mut f = l.ast.function(i);
+        let row = match index.try_get(w(f.name)) {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        if row.claimed {
+            f.name = row.symbol;
+            if !l.ast.fns.try_set(i, f) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+test {
+    fn test_handler_replay_graph_edges_are_unique() -> bool {
+        let mut names = names_new();
+        let body = nested_name(in BODY_PREFIX, 10, 20);
+        let shifted = nested_name(in BODY_PREFIX, 11, 21);
+        let clause = nested_name(in CLAUSE_PREFIX, 10, 20);
+        let key = names.intern(in body.as_slice());
+        let other = names.intern(in shifted.as_slice());
+        let graph = names.intern(in "$replay_handler_1".as_bytes());
+        let mut index = ChunkSeq::new[ReplayGraph]();
+        index.resize(names.len(), ReplayGraph { symbol: NONE32, claimed: false });
+        let row = ReplayGraph { symbol: graph, claimed: false };
+        let mut first = ChunkSeq::new[u64]();
+        let mut second = ChunkSeq::new[u64]();
+        if !index.try_set(w(key), row)
+            || !put_graph(inout first, in names, in body.as_slice(), inout index)
+            || put_graph(inout second, in names, in body.as_slice(), inout index)
+            || put_graph(inout second, in names, in shifted.as_slice(), inout index)
+            || put_graph(inout second, in names, in clause.as_slice(), inout index)
+            || !index.try_set(w(other), row)
+            || !put_graph(inout second, in names, in shifted.as_slice(), inout index)
+        {
+            return false;
+        }
+        for i in 0..first.len() {
+            if first.try_get(i) != second.try_get(i) {
+                return false;
+            }
+        }
+        first.len() != 0 && first.len() == second.len()
     }
 }

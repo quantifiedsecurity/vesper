@@ -5677,83 +5677,87 @@ fn step(inout machine: M) {
             return;
         }
         result = kid(in machine, add(aggregate.kid_start, index_value.payload));
-    } else if op == Op::Call {
-        let n = collect_args(inout machine, inc(operand_at));
-        if machine.failed {
-            return;
-        }
-        suspend(inout machine, inst.dest, inst.ty);
-        let callee_index = u64_at(in machine.aux, inst_id);
-        if site(in machine, inst_id, SITE_FOREIGN_MEMORY) != NONE64 {
-            fail(inout machine, "foreign memory is unsupported in the evaluator");
-            return;
-        }
-        let stub_site = site(in machine, inst_id, SITE_STUB_CALL);
-        if stub_site != NONE64 {
-            stub_call(inout machine, stub_site);
-            return;
-        }
-        if callee_index == NONE64 {
-            // An effect operation (`Value::EffectOp`).
-            let at = site(in machine, inst_id, SITE_EFFECT_CALL);
-            let region_code = site_word(in machine, add(at, EC_REGION));
-            if region_code != 0 {
-                region_perform(inout machine, at, region_code, inst.ty);
+    } else {
+        if op == Op::Call {
+            let n = collect_args(inout machine, inc(operand_at));
+            if machine.failed {
                 return;
             }
-            perform(
-                inout machine,
-                n32(site_word(in machine, add(at, EC_EFFECT))),
-                n32(site_word(in machine, add(at, EC_OP))),
-                site_word(in machine, add(at, EC_KEY)),
-                site_word(in machine, add(at, EC_LABEL))
-            );
+            suspend(inout machine, inst.dest, inst.ty);
+            let callee_index = u64_at(in machine.aux, inst_id);
+            if site(in machine, inst_id, SITE_FOREIGN_MEMORY) != NONE64 {
+                fail(inout machine, "foreign memory is unsupported in the evaluator");
+                return;
+            }
+            let stub_site = site(in machine, inst_id, SITE_STUB_CALL);
+            if stub_site != NONE64 {
+                stub_call(inout machine, stub_site);
+                return;
+            }
+            if callee_index == NONE64 {
+                // An effect operation (`Value::EffectOp`).
+                let at = site(in machine, inst_id, SITE_EFFECT_CALL);
+                let region_code = site_word(in machine, add(at, EC_REGION));
+                if region_code != 0 {
+                    region_perform(inout machine, at, region_code, inst.ty);
+                    return;
+                }
+                perform(
+                    inout machine,
+                    n32(site_word(in machine, add(at, EC_EFFECT))),
+                    n32(site_word(in machine, add(at, EC_OP))),
+                    site_word(in machine, add(at, EC_KEY)),
+                    site_word(in machine, add(at, EC_LABEL))
+                );
+                return;
+            }
+            let dyn_site = site(in machine, inst_id, SITE_DYN_CALL);
+            if dyn_site != NONE64 {
+                machine.dyn_site = inc(dyn_site);
+            }
+            if n == 0 && constant_call(inout machine, callee_index) {
+                return;
+            }
+            push_callee_evidence(inout machine, callee_index);
+            invoke(inout machine, callee_index);
             return;
         }
-        let dyn_site = site(in machine, inst_id, SITE_DYN_CALL);
-        if dyn_site != NONE64 {
-            machine.dyn_site = inc(dyn_site);
-        }
-        if n == 0 && constant_call(inout machine, callee_index) {
+        if op == Op::Handle {
+            suspend(inout machine, inst.dest, inst.ty);
+            machine.pending = inst_id;
+            machine.control = C_INSTALL;
             return;
         }
-        push_callee_evidence(inout machine, callee_index);
-        invoke(inout machine, callee_index);
-        return;
-    } else if op == Op::Handle {
-        suspend(inout machine, inst.dest, inst.ty);
-        machine.pending = inst_id;
-        machine.control = C_INSTALL;
-        return;
-    } else if op == Op::Indirect {
-        let callee = get(inout machine, machine.program.op(operand_at));
-        let n = collect_args(inout machine, inc(operand_at));
-        if machine.failed {
+        if op == Op::Indirect {
+            let callee = get(inout machine, machine.program.op(operand_at));
+            let n = collect_args(inout machine, inc(operand_at));
+            if machine.failed {
+                return;
+            }
+            suspend(inout machine, inst.dest, inst.ty);
+            call_value(inout machine, callee);
             return;
         }
-        suspend(inout machine, inst.dest, inst.ty);
-        call_value(inout machine, callee);
-        return;
-    } else if op == Op::Try {
-        let value = get(inout machine, machine.program.op(operand_at));
-        if machine.failed {
+        if op == Op::Try {
+            let value = get(inout machine, machine.program.op(operand_at));
+            if machine.failed {
+                return;
+            }
+            suspend(inout machine, inst.dest, inst.ty);
+            let mut try_frame = machine.frame;
+            try_frame.kind = FR_TRY;
+            // The `Fail` instance key the `?` raises through.
+            let try_site = site(in machine, inst_id, SITE_TRY);
+            try_frame.dest = if try_site == NONE64 {
+                0
+            } else {
+                n32(site_word(in machine, add(try_site, TRY_KEY)))
+            };
+            machine.stack.push(try_frame);
+            machine.ret_value = value;
+            machine.control = C_RET;
             return;
         }
-        suspend(inout machine, inst.dest, inst.ty);
-        let mut try_frame = machine.frame;
-        try_frame.kind = FR_TRY;
-        // The `Fail` instance key the `?` raises through.
-        let try_site = site(in machine, inst_id, SITE_TRY);
-        try_frame.dest = if try_site == NONE64 {
-            0
-        } else {
-            n32(site_word(in machine, add(try_site, TRY_KEY)))
-        };
-        machine.stack.push(try_frame);
-        machine.ret_value = value;
-        machine.control = C_RET;
-        return;
-    } else {
         fail(inout machine, "the run machine does not know this operation");
         return;
     }

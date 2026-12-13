@@ -14,11 +14,12 @@ use @vesper/ast::{Ast, Lit, expr_at, list_at, list_len, lit_at, none, type_at};
 use @vesper/ast::{TYPE_FUNCTION, TYPE_INT_LITERAL, TYPE_NAMED, TYPE_ROW, TYPE_TUPLE, LIT_INT};
 use @vesper/check-collect::{name_text};
 use @vesper/ast::merge::{ast_merge};
+use @vesper/check-collect::widths::{reserved_width_name};
 use @vesper/check-data::names::{
     Names, REGION_OPERATIONS, function_region_lookup, region_identity_lookup, region_operation
 };
 use @vesper/check-data::types::{TyKind, TyMode, Types};
-use @vesper/check-data::util::{bytes_at, n32, w};
+use @vesper/check-data::util::{bytes_at, n32, stable_name_order, text_less, w};
 use @vesper/check-data::world::{
     BASELINE_BITS, BITS_PER_BYTE, RVV_PROFILE, SVE_PROFILE, Bounds, bounds_new, mode_of,
     profile_bits, scalable_profile
@@ -26,6 +27,7 @@ use @vesper/check-data::world::{
 use @vesper/place-ir::{FnRow, Op, Pat, Program};
 use @vesper/place-ir::vector::{Scalable, elem_width, lane_op, slice_op};
 use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, nested_name};
+use self::consts::{is_const_function};
 use self::effects::{call_key, sorted_calls};
 use self::lint_surface::{
     lint_bytes_eq, lint_effect_decl_node, lint_effect_node, lint_effects_node, lint_fn_node,
@@ -481,18 +483,6 @@ fn put_ctx_type(inout o: Out, in names: Names, in types: Types, t: u32, depth: u
 
 // ---------------------------------------------------------------- names
 
-fn text_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() };
-    for i in 0..n {
-        let x = a.try_get(i).unwrap_or(0);
-        let y = b.try_get(i).unwrap_or(0);
-        if x != y {
-            return x < y;
-        }
-    }
-    a.len() < b.len()
-}
-
 fn ctx_text(in names: Names, sym: u32) -> ChunkSeq[u8] {
     let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
     names.write(sym, inout t);
@@ -554,7 +544,7 @@ const ENTRY_OWNER_SHIFT: u64 = 32;
 
 // The user functions and impl methods in module order, as packed entries
 // (impl node << 32 | `FnNode` id).
-fn module_entries(in a: Ast) -> ChunkSeq[u64] {
+fn module_entries(in a: Ast, tool_facts: bool) -> ChunkSeq[u64] {
     let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
@@ -562,7 +552,13 @@ fn module_entries(in a: Ast) -> ChunkSeq[u64] {
             ItemNode { kind: 0, node: none() }
         );
         if item.kind == ITEM_FUNCTION {
-            ids.push(pack_entry(item.node, none()));
+            // The parser encodes constants as synthetic initializer
+            // functions. They have no executable IR body. Keep their
+            // values in the typed world and omit them from runtime IDs.
+            let name = name_text(in a, lint_fn_node(in a, item.node).name);
+            if tool_facts || !is_const_function(in name.as_bytes()) {
+                ids.push(pack_entry(item.node, none()));
+            }
         } else if item.kind == ITEM_IMPL {
             let block = lint_impl_node(in a, item.node);
             for j in 0..list_len(in a, block.methods) {
@@ -582,7 +578,7 @@ pub fn lint_file_index(
     inout functions: ChunkSeq[u32]
 ) -> LintFacts {
     let mut index = empty_facts();
-    for entry in module_entries(in a) {
+    for entry in module_entries(in a, true) {
         let id = entry_id(entry);
         let node = lint_fn_node(in a, id);
         if node.body == none() || widen_u64(node.start) < start || widen_u64(node.end) > end {
@@ -597,28 +593,28 @@ pub fn lint_file_index(
     index
 }
 
-fn sorted_entries(in a: Ast) -> ChunkSeq[u64] {
-    let mut ids = module_entries(in a);
-    // Insertion sort by name text.
-    for i in 1..ids.len() {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let left = entry_name(in a, ids.try_get(wrapping_sub(j, 1)).unwrap_or(0));
-            let right = entry_name(in a, ids.try_get(j).unwrap_or(0));
-            if text_less(in right.as_slice(), in left.as_slice()) {
-                let swapped = ids.try_get(j).unwrap_or(0);
-                let _ = ids.try_set(j, ids.try_get(wrapping_sub(j, 1)).unwrap_or(0));
-                let _ = ids.try_set(wrapping_sub(j, 1), swapped);
-                j = wrapping_sub(j, 1);
-            } else {
-                break;
-            }
-        }
+// `module_entries` in name order.
+fn sorted_entries(in a: Ast, tool_facts: bool) -> ChunkSeq[u64] {
+    let ids = module_entries(in a, tool_facts);
+    // Materialize each qualified name once. Sorting the indices keeps the
+    // order stable even for equal keys, with linear scratch storage.
+    if ids.len() < 2 {
+        return ids;
     }
-    ids
+    let mut names = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::new[u64]();
+    for id in ids.as_slice() {
+        offsets.push(names.len());
+        let name = entry_name(in a, id);
+        names.extend(in name.as_slice());
+    }
+    offsets.push(names.len());
+    let order = stable_name_order(in names.as_slice(), in offsets.as_slice(), ids.len());
+    let mut sorted = ChunkSeq::with_capacity[u64](ids.len());
+    for index in order.as_slice() {
+        sorted.push(ids.try_get(index).unwrap_or(0));
+    }
+    sorted
 }
 
 fn pack_entry(id: u32, owner: u32) -> u64 {
@@ -627,7 +623,7 @@ fn pack_entry(id: u32, owner: u32) -> u64 {
 
 // The `FnNode` ids of `sorted_entries`.
 fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
-    let entries = sorted_entries(in a);
+    let entries = sorted_entries(in a, false);
     let mut ids: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..entries.len() {
         ids.push(entry_id(entries.try_get(i).unwrap_or(0)));
@@ -1904,21 +1900,28 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     if !lint_surface_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
-    checked_lint_facts(in a, inout w, false)
+    checked_lint_facts(in a, inout w, false, false)
 }
 
 pub fn lint_facts_in_graph(in a: Ast, inout w: LintWorld) -> LintFacts {
     if !lint_structure_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
-    checked_lint_facts(in a, inout w, false)
+    checked_lint_facts(in a, inout w, false, true)
 }
 
 // The checker injects the four Option methods together. Exclude these
 // synthetic definitions from the count of authored functions. An explicit
 // impl stays on the ordinary checked call path via user_names.
 fn injected_copy_prelude(in l: L, sym: u32, in text: Slice[u8]) -> bool {
-    if !text.eq(in "Option::unwrap_or".as_bytes())
+    // The checker reserves width intrinsics and injects their definitions.
+    // Require a body and a closed, empty effect row below even for those.
+    let width = match String::from_utf8(in text) {
+        Option::Some(name) => reserved_width_name(in name.as_str()),
+        Option::None => false,
+    };
+    if !width
+        && !text.eq(in "Option::unwrap_or".as_bytes())
         && !text.eq(in "Option::or".as_bytes())
         && !text.eq(in "Option::is_some".as_bytes())
         && !text.eq(in "Option::is_none".as_bytes())
@@ -1957,12 +1960,17 @@ pub fn lint_facts_unbudgeted(in a: Ast, inout w: LintWorld) -> LintFacts {
     if !lint_structure_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
-    checked_lint_facts(in a, inout w, true)
+    checked_lint_facts(in a, inout w, true, false)
 }
 
-fn checked_lint_facts(in a: Ast, inout w: LintWorld, tool_facts: bool) -> LintFacts {
+fn checked_lint_facts(
+    in a: Ast,
+    inout w: LintWorld,
+    tool_facts: bool,
+    package_graph: bool
+) -> LintFacts {
     let builtins = ChunkSeq::new[u8]();
-    encode_module(in a, inout w, in builtins, tool_facts)
+    encode_module(in a, inout w, in builtins, tool_facts, package_graph)
 }
 
 // Include methods from the checker's actual Option prelude as non-source
@@ -1974,7 +1982,7 @@ pub fn facts_with_prelude(sink a: Ast, sink option: Ast, inout w: LintWorld) -> 
         let facts = lint_facts(in a, inout w);
         return (a, facts);
     }
-    let ids = sorted_entries(in option);
+    let ids = sorted_entries(in option, false);
     let mut builtins = ChunkSeq::new[u8]();
     for i in 0..ids.len() {
         let name = entry_name(in option, ids.try_get(i).unwrap_or(0));
@@ -1985,7 +1993,7 @@ pub fn facts_with_prelude(sink a: Ast, sink option: Ast, inout w: LintWorld) -> 
     modules.push(sink a);
     modules.push(sink option);
     let combined = ast_merge(in modules);
-    let facts = encode_module(in combined, inout w, in builtins, false);
+    let facts = encode_module(in combined, inout w, in builtins, false, false);
     (combined, facts)
 }
 
@@ -1993,12 +2001,13 @@ fn encode_module(
     in a: Ast,
     inout w: LintWorld,
     in builtins: ChunkSeq[u8],
-    tool_facts: bool
+    tool_facts: bool,
+    package_graph: bool
 ) -> LintFacts {
     if !lint_types_within_depth(in w.l.ctx.types) {
         return declined(LINT_DECLINED_TYPE_COMPLEXITY);
     }
-    let ids = sorted_entries(in a);
+    let ids = sorted_entries(in a, tool_facts);
     // Separate authored functions from lifts and injected methods.
     let mut user_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..ids.len() {
@@ -2006,21 +2015,42 @@ fn encode_module(
         user_names.extend(in t.as_slice());
         user_names.push(0);
     }
-    let mut named: u64 = 0;
-    for i in 0..w.l.ast.fns.len() {
-        let f = w.l.ast.function(i);
-        let t = ctx_text(in w.l.ctx.names, f.name);
-        if !has_prefix_dollar(in t.as_slice())
-            && !(!tool_facts
-                && (injected_copy_prelude(in w.l, f.name, in t.as_slice())
-                    || string_prelude_name(in t.as_slice()))
-                && !lists_name(in user_names.as_slice(), in t.as_slice()))
-        {
-            named = wrapping_add(named, 1);
+    if package_graph {
+        // Resolve every authored name to a distinct lowered row. The IR
+        // body is checked below. Additional prelude functions still go
+        // through the opaque/effect handling in put_actions.
+        let mut previous = NONE32;
+        for id in ids.as_slice() {
+            let text = entry_name(in a, id);
+            let symbol = w.l.ctx.names.lookup(in text.as_slice());
+            let row = w.l.ast.fn_index(symbol);
+            if symbol == NONE32
+                || symbol == previous
+                || row == NONE64
+                || w.l.ast.function(row).name != symbol
+            {
+                return declined(LINT_DECLINED_FUNCTIONS);
+            }
+            previous = symbol;
         }
-    }
-    if named != ids.len() {
-        return declined(LINT_DECLINED_FUNCTIONS);
+    } else {
+        let mut named: u64 = 0;
+        for i in 0..w.l.ast.fns.len() {
+            let f = w.l.ast.function(i);
+            let t = ctx_text(in w.l.ctx.names, f.name);
+            if !has_prefix_dollar(in t.as_slice())
+                && (tool_facts || !f.constant)
+                && !(!tool_facts
+                    && (injected_copy_prelude(in w.l, f.name, in t.as_slice())
+                        || string_prelude_name(in t.as_slice()))
+                    && !lists_name(in user_names.as_slice(), in t.as_slice()))
+            {
+                named = wrapping_add(named, 1);
+            }
+        }
+        if named != ids.len() {
+            return declined(LINT_DECLINED_FUNCTIONS);
+        }
     }
     let table = call_table(in w.calls);
     let mut f = Facts {
@@ -2349,7 +2379,7 @@ pub fn lint_sorted_functions(in a: Ast) -> ChunkSeq[u32] {
 // The functions of the facts in name order, each packed as `lint_entry_id`
 // and `lint_entry_owner` read it.
 pub fn lint_sorted_entries(in a: Ast) -> ChunkSeq[u64] {
-    sorted_entries(in a)
+    sorted_entries(in a, false)
 }
 
 // The `FnNode` id of an entry of `lint_sorted_entries`.
@@ -2534,4 +2564,23 @@ pub fn lint_effect_count(in a: Ast, node: FnNode) -> u64 {
     }
     let row = lint_effects_node(in a, node.effects);
     list_len(in a, row.instances)
+}
+
+test {
+    fn test_stable_lint_order() -> bool {
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        offsets.push(3);
+        offsets.push(4);
+        offsets.push(5);
+        offsets.push(6);
+        let order = stable_name_order(in "zaaaba".as_bytes(), in offsets.as_slice(), 5);
+        order.len() == 5
+            && order.try_get(0) == Option::Some(2)
+            && order.try_get(1) == Option::Some(4)
+            && order.try_get(2) == Option::Some(1)
+            && order.try_get(3) == Option::Some(3)
+            && order.try_get(4) == Option::Some(0)
+    }
 }

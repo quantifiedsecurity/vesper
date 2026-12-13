@@ -137,7 +137,7 @@ fn parse_head(in h: Slice[u8], limits: Limits) -> Result[Head, Error] {
     // Sized once from the head, so no field grows while it is filled.
     let mut head = Head {
         method: ChunkSeq::with_capacity[u8](m_hi),
-        target: ChunkSeq::with_capacity[u8](wrapping_sub(t_hi, t_lo)),
+        target: ChunkSeq::with_capacity[u8](t_hi -% t_lo),
         names: ChunkSeq::with_capacity[u8](n),
         name_ends: ChunkSeq::with_capacity[u64](16),
         values: ChunkSeq::with_capacity[u8](n),
@@ -181,7 +181,7 @@ fn parse_head(in h: Slice[u8], limits: Limits) -> Result[Head, Error] {
         let v = trim_ows(in h, inc(colon), hi);
         // Each name is compared only with the literals of its length, so most
         // fields make no comparison call at all.
-        let name_len = wrapping_sub(colon, at);
+        let name_len = colon -% at;
         if name_len == 4 && named(in h, at, colon, "host") {
             if host {
                 return bad(Error::DuplicateHost);
@@ -196,9 +196,7 @@ fn parse_head(in h: Slice[u8], limits: Limits) -> Result[Head, Error] {
             }
             let length = match decimal(in h, v.lo, v.hi) {
                 Option::Some(length) => length,
-                Option::None => {
-                    return bad(Error::InvalidContentLength);
-                },
+                Option::None => return bad(Error::InvalidContentLength),
             };
             if length > limits.max_body_bytes {
                 return bad(Error::BodyLimit);
@@ -244,7 +242,7 @@ fn parse_head(in h: Slice[u8], limits: Limits) -> Result[Head, Error] {
 }
 
 pub fn decoder_core_new(limits: Limits) -> DecoderCore eff [Fail[Error]] {
-    let sum = wrapping_add(limits.max_head_bytes, limits.max_body_bytes);
+    let sum = limits.max_head_bytes +% limits.max_body_bytes;
     if limits.max_head_bytes < 4
         || limits.max_headers == 0
         || sum < limits.max_head_bytes
@@ -253,7 +251,7 @@ pub fn decoder_core_new(limits: Limits) -> DecoderCore eff [Fail[Error]] {
         Fail::raise(Error::InvalidLimits)
     } else {
         DecoderCore {
-            limits: limits,
+            limits,
             scan: 0,
             line_start: 0,
             after_cr: false,
@@ -273,7 +271,7 @@ pub fn decoder_core_admit(inout d: DecoderCore, buffered: u64, incoming: u64) ->
     if d.ended {
         return Option::Some(Error::InputEnded);
     }
-    if incoming > wrapping_sub(d.limits.max_buffered_bytes, buffered) {
+    if incoming > (d.limits.max_buffered_bytes -% buffered) {
         d.poisoned = true;
         return Option::Some(Error::BufferedLimit);
     }
@@ -284,7 +282,7 @@ pub fn decoder_core_end_input(inout d: DecoderCore) {
     d.ended = true;
 }
 
-fn incomplete(inout d: DecoderCore, total: u64) -> Step {
+fn incomplete(inout d.{poisoned, ended}: DecoderCore, total: u64) -> Step {
     if d.ended && total != 0 {
         d.poisoned = true;
         Step::Failed(Error::UnexpectedEof)
@@ -311,7 +309,7 @@ fn line_break(in s: Slice[u8], lo: u64, hi: u64) -> u64 {
         return hi;
     }
     match crlf(in s[lo..hi]) {
-        Option::Some(i) => wrapping_add(lo, i),
+        Option::Some(i) => (lo +% i),
         Option::None => hi,
     }
 }
@@ -319,8 +317,12 @@ fn line_break(in s: Slice[u8], lo: u64, hi: u64) -> u64 {
 // The incremental CRLF scan, every byte examined once. Outside a Ascii::Cr, the run
 // of bytes that are neither Ascii::Cr nor Ascii::Lf is skipped with `find_byte`, up to the
 // end of the current slice or the head limit, whichever is first.
-fn scan_head(inout d: DecoderCore, in front: Slice[u8], in back: Slice[u8]) -> Scan {
-    let total = wrapping_add(front.len(), back.len());
+fn scan_head(
+    inout d.{after_cr, line_start, scan, limits.max_head_bytes}: DecoderCore,
+    in front: Slice[u8],
+    in back: Slice[u8]
+) -> Scan {
+    let total = front.len() +% back.len();
     let front_len = front.len();
     let stop = if total < d.limits.max_head_bytes {
         total
@@ -339,10 +341,7 @@ fn scan_head(inout d: DecoderCore, in front: Slice[u8], in back: Slice[u8]) -> S
         } else if d.scan < front_len {
             line_break(in front, d.scan, if stop < front_len { stop } else { front_len })
         } else {
-            wrapping_add(
-                front_len,
-                line_break(in back, wrapping_sub(d.scan, front_len), wrapping_sub(stop, front_len))
-            )
+            front_len +% line_break(in back, d.scan -% front_len, stop -% front_len)
         };
         if skip_to > d.scan {
             d.scan = skip_to;
@@ -379,7 +378,7 @@ pub fn decoder_core_next(inout d: DecoderCore, in front: Slice[u8], in back: Sli
     if d.poisoned {
         return Step::Failed(Error::Poisoned);
     }
-    let total = wrapping_add(front.len(), back.len());
+    let total = front.len() +% back.len();
     if !d.pending {
         match scan_head(inout d, in front, in back) {
             Scan::Found(head_bytes) => {
@@ -390,7 +389,7 @@ pub fn decoder_core_next(inout d: DecoderCore, in front: Slice[u8], in back: Sli
                 } else {
                     let mut h: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](head_bytes);
                     h.extend(in front);
-                    h.extend(in back[0..wrapping_sub(head_bytes, front.len())]);
+                    h.extend(in back[0..(head_bytes -% front.len())]);
                     parse_head(in h.as_slice(), d.limits)
                 };
                 match parsed {
@@ -414,7 +413,7 @@ pub fn decoder_core_next(inout d: DecoderCore, in front: Slice[u8], in back: Sli
             },
         }
     }
-    let consumed = wrapping_add(d.head_bytes, d.head.content_length);
+    let consumed = d.head_bytes +% d.head.content_length;
     if total < consumed {
         return incomplete(inout d, total);
     }
@@ -422,27 +421,21 @@ pub fn decoder_core_next(inout d: DecoderCore, in front: Slice[u8], in back: Sli
     d.scan = 0;
     d.line_start = 0;
     d.after_cr = false;
-    Step::Ready { head_bytes: d.head_bytes, consumed: consumed }
+    Step::Ready { head_bytes: d.head_bytes, consumed }
 }
 
 // The status of the minimal `Connection: close` response the connection
 // sends after a decoder failure; 0 means close without one.
 pub fn decoder_error_status(e: Error) -> u64 {
     match e {
-        Error::UnexpectedEof => 0,
-        Error::InputEnded => 0,
-        Error::Poisoned => 0,
-        Error::AllocationFailed => 500,
-        Error::InvalidLimits => 500,
-        Error::BodyLimit => 413,
-        Error::BufferedLimit => 413,
-        Error::HeadLimit => 431,
-        Error::HeaderCountLimit => 431,
+        Error::UnexpectedEof | Error::InputEnded | Error::Poisoned => 0,
+        Error::AllocationFailed | Error::InvalidLimits => 500,
+        Error::BodyLimit | Error::BufferedLimit => 413,
+        Error::HeadLimit | Error::HeaderCountLimit => 431,
         Error::UnsupportedVersion => 505,
         Error::UnsupportedExpectation => 417,
-        Error::UnsupportedTransferCoding => 501,
-        Error::UnsupportedUpgrade => 501,
-        Error::UnsupportedMethod => 501,
+        Error::UnsupportedTransferCoding | Error::UnsupportedUpgrade | Error::UnsupportedMethod =>
+            501,
         _ => 400,
     }
 }

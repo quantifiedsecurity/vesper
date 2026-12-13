@@ -7,7 +7,7 @@ use @vesper/check-collect::floats::{float_defined_mask, float_source_masks, floa
 use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
-use @vesper/check-names-packages::{resolve_sugar_imports_bytes};
+use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
 use @vesper/preludes::{
     atomics_source, option_source, streaming_source, strings_source, telemetrable_source,
     trace_source, workers_source
@@ -16,7 +16,7 @@ use self::builtin_traits::{append_builtin_prelude, append_derived, builtin_trait
 use self::codegen_policy::{codegen_source_problem};
 use self::secret_prelude::{append_secret_operations};
 use @vesper/sugar::driver::{
-    BootstrapSugarOutput, FREE_NAME_WORDS, Imports, ModuleSugarOutput, PackageSugarBinding,
+    BootstrapSugarOutput, FREE_NAME_WORDS, ModuleSugarOutput, PackageSugarBinding,
     PackageSugarDefinition, SugarDeclarationSpan, SugarImportSpan, expand_bootstrap_module,
     expand_module, inspect_module_sugars, may_declare_sugar, plan_bootstrap_definitions,
     plan_bootstrap_sugars, public_helper
@@ -635,7 +635,8 @@ pub struct PackageGraph {
 
 pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] eff [Ffi[StdFs]] {
     let mut packages = ChunkSeq::new[PkgNode]();
-    match load_pkg_graph(in root_dir, inout packages) {
+    let mut keys = package_keys();
+    match load_pkg_graph(in root_dir, inout keys, inout packages) {
         Option::Some(_) =>
             Option::Some(PackageGraph {
                 root: normalize_dir(in ".".as_bytes(), in root_dir),
@@ -929,18 +930,18 @@ fn add_generated_modules(
     true
 }
 
-fn find_pkg_by_dir(in pkgs: ChunkSeq[PkgNode], in dir: Slice[u8]) -> Option[u64] {
-    for i in 0..pkgs.len() {
-        match pkgs.try_get(i) {
-            Option::Some(p) => {
-                if eq_bytes(in p.dir.as_slice(), in dir) {
-                    return Option::Some(i);
-                }
-            },
-            Option::None => {},
-        }
-    }
-    Option::None
+struct PackageKeys {
+    directories: GraphKeys,
+    names: GraphKeys,
+}
+
+fn package_keys() -> PackageKeys {
+    PackageKeys { directories: graph_keys(), names: graph_keys() }
+}
+
+fn record_package(inout keys: PackageKeys, index: u64, in dir: Slice[u8], in name: Slice[u8]) {
+    keys.directories.index_row(in dir, index);
+    keys.names.index_row(in name, index);
 }
 
 // `deps` with each path resolved against the directory `base` of the
@@ -1003,10 +1004,11 @@ fn override_deps(
 
 fn load_pkg_graph(
     in root_dir: Slice[u8],
+    inout keys: PackageKeys,
     inout pkgs: ChunkSeq[PkgNode]
 ) -> Option[u64] eff [Ffi[StdFs]] {
     let norm = normalize_dir(in ".".as_bytes(), in root_dir);
-    match find_pkg_by_dir(in pkgs, in norm.as_slice()) {
+    match keys.directories.find_row(in norm.as_slice()) {
         Option::Some(idx) => {
             return Option::Some(idx);
         },
@@ -1048,6 +1050,7 @@ fn load_pkg_graph(
     let mut dir_copy = ChunkSeq::new[u8]();
     dir_copy.extend(in norm.as_slice());
     let idx = pkgs.len();
+    record_package(inout keys, idx, in norm.as_slice(), in manifest.name.as_slice());
     pkgs.push(sink PkgNode {
         name: manifest.name,
         dir: norm,
@@ -1068,7 +1071,7 @@ fn load_pkg_graph(
         let i = order.try_get(k).unwrap_or(0);
         match deps.try_get(i) {
             Option::Some(d) => {
-                match load_pkg_graph(in d.path.as_slice(), inout pkgs) {
+                match load_pkg_graph(in d.path.as_slice(), inout keys, inout pkgs) {
                     Option::Some(di) => {
                         let mut dn = ChunkSeq::new[u8]();
                         dn.extend(in d.name.as_slice());
@@ -1096,18 +1099,33 @@ fn load_pkg_graph(
     Option::Some(idx)
 }
 
-fn has_file(in files: ChunkSeq[FileEntry], in fpath: Slice[u8]) -> bool {
-    for i in 0..files.len() {
-        match files.try_get(i) {
-            Option::Some(f) => {
-                if eq_bytes(in f.display.as_slice(), in fpath) {
-                    return true;
-                }
-            },
-            Option::None => {},
-        }
+// Reuse one scratch key even for misses and repeated directory probes.
+// Module identity includes its package and length-delimited segments.
+struct ModuleKeys {
+    paths: GraphKeys,
+    modules: GraphKeys,
+    key: ChunkSeq[u8],
+}
+
+fn module_keys() -> ModuleKeys {
+    ModuleKeys { paths: graph_keys(), modules: graph_keys(), key: ChunkSeq::new[u8]() }
+}
+
+fn module_key(inout index: ModuleKeys, pkg: u64, in segs: ChunkSeq[ChunkSeq[u8]]) {
+    index.key.clear();
+    put_u64(inout index.key, pkg);
+    for segment in segs.as_slice() {
+        put_str(inout index.key, in segment.as_slice());
     }
-    false
+}
+
+fn known_module(inout index: ModuleKeys, pkg: u64, in segs: ChunkSeq[ChunkSeq[u8]]) -> bool {
+    module_key(inout index, pkg, in segs);
+    index.modules.find_row(in index.key.as_slice()) != Option::None
+}
+
+fn known_file(in index: ModuleKeys, in path: Slice[u8]) -> bool {
+    index.paths.find_row(in path) != Option::None
 }
 
 fn same_seg(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
@@ -1386,6 +1404,7 @@ fn json_string(in bytes: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 fn collect_mod_files(
+    inout index: ModuleKeys,
     pkg_idx: u64,
     in pkg_dir: Slice[u8],
     in src_dir: Slice[u8],
@@ -1396,9 +1415,12 @@ fn collect_mod_files(
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry]
 ) eff [Ffi[StdFs]] {
-    if has_file(in files, in fpath) || has_mod(in mods, pkg_idx, in segs) {
+    if known_file(in index, in fpath) || known_module(inout index, pkg_idx, in segs) {
         return;
     }
+    // The successful miss above left the full module key in scratch.
+    index.paths.index_row(in fpath, files.len());
+    index.modules.index_row(in index.key.as_slice(), mods.len());
     let expanded = expand_includes(in pkg_dir, in text.as_slice());
     let text = match expanded {
         Option::Some(t) => t,
@@ -1444,12 +1466,13 @@ fn collect_mod_files(
                 let mut sn = ChunkSeq::new[u8]();
                 sn.extend(in sub.as_slice());
                 next_segs.push(sink sn);
-                if !has_file(in files, in p1.as_slice())
-                    && !has_mod(in mods, pkg_idx, in next_segs)
+                if !known_file(in index, in p1.as_slice())
+                    && !known_module(inout index, pkg_idx, in next_segs)
                 {
                     match try_read_file(in p1.as_slice()) {
                         Option::Some(sub_text) => {
                             collect_mod_files(
+                                inout index,
                                 pkg_idx,
                                 in pkg_dir,
                                 in src_dir,
@@ -1467,6 +1490,7 @@ fn collect_mod_files(
                             match try_read_file(in p2.as_slice()) {
                                 Option::Some(sub_text) => {
                                     collect_mod_files(
+                                        inout index,
                                         pkg_idx,
                                         in pkg_dir,
                                         in sub_dir.as_slice(),
@@ -1509,12 +1533,13 @@ fn collect_mod_files(
                 let mut sn = ChunkSeq::new[u8]();
                 sn.extend(in sup.as_slice());
                 next_segs.push(sink sn);
-                if !has_file(in files, in p1.as_slice())
-                    && !has_mod(in mods, pkg_idx, in next_segs)
+                if !known_file(in index, in p1.as_slice())
+                    && !known_module(inout index, pkg_idx, in next_segs)
                 {
                     match try_read_file(in p1.as_slice()) {
                         Option::Some(sub_text) => {
                             collect_mod_files(
+                                inout index,
                                 pkg_idx,
                                 in pkg_dir,
                                 in src_dir,
@@ -1555,20 +1580,6 @@ fn pkg_src_dir(in pkg_dir: Slice[u8], in os: Slice[u8]) -> ChunkSeq[u8] eff [Ffi
         Option::Some(_) => wasi_dir,
         Option::None => join_path(in pkg_dir, in "src".as_bytes()),
     }
-}
-
-fn find_pkg_by_name(in pkgs: ChunkSeq[PkgNode], in nm: Slice[u8]) -> u64 {
-    for i in 0..pkgs.len() {
-        match pkgs.try_get(i) {
-            Option::Some(p) => {
-                if eq_bytes(in p.name.as_slice(), in nm) {
-                    return i;
-                }
-            },
-            Option::None => {},
-        }
-    }
-    pkgs.len()
 }
 
 const STANDARD_PACKAGE_PREFIX: Str = "@vesper-std/";
@@ -1684,6 +1695,7 @@ fn standard_dependency(
     in root: Slice[u8],
     in os: Slice[u8],
     in name: Slice[u8],
+    inout keys: PackageKeys,
     inout pkgs: ChunkSeq[PkgNode]
 ) -> Option[u64] eff [Ffi[StdFs]] {
     let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
@@ -1702,11 +1714,10 @@ fn standard_dependency(
     if !is_dir_path(in src.as_slice()) {
         return Option::None;
     }
-    let same_name = find_pkg_by_name(in pkgs, in name);
-    if same_name < pkgs.len() {
-        return find_pkg_by_dir(in pkgs, in norm.as_slice());
+    if keys.names.find_row(in name) != Option::None {
+        return keys.directories.find_row(in norm.as_slice());
     }
-    load_pkg_graph(in norm.as_slice(), inout pkgs)
+    load_pkg_graph(in norm.as_slice(), inout keys, inout pkgs)
 }
 
 struct StandardRoot {
@@ -1722,6 +1733,7 @@ fn attach_standard_imports(
     owner: u64,
     in source: ChunkSeq[u8],
     inout catalog: StandardRoot,
+    inout keys: PackageKeys,
     inout pkgs: ChunkSeq[PkgNode]
 ) -> bool eff [Ffi[StdFs]] {
     let missing = match pkgs.try_get(owner) {
@@ -1773,6 +1785,7 @@ fn attach_standard_imports(
             in catalog.path.as_slice(),
             in os,
             in source[start..end],
+            inout keys,
             inout pkgs
         ) {
             Option::Some(dep) => dep,
@@ -1809,9 +1822,9 @@ const SOURCE_SUFFIX: Str = ".ves";
 // The caller can then append modules without copying the source being scanned.
 fn scan_pkg_submods(
     in src: Slice[u8],
-    in pkgs: ChunkSeq[PkgNode],
+    in keys: PackageKeys,
     in dirs: ChunkSeq[ChunkSeq[u8]],
-    in files: ChunkSeq[FileEntry]
+    in index: ModuleKeys
 ) -> ChunkSeq[ImportedSubmodule] {
     let mut imports = ChunkSeq::new[ImportedSubmodule]();
     let mut pos: u64 = 0;
@@ -1846,8 +1859,7 @@ fn scan_pkg_submods(
                     cc1 = wrapping_add(cc1, 1);
                 }
                 if cc1 < rz {
-                    let pi = find_pkg_by_name(in pkgs, in src[ra..cc1]);
-                    if pi < pkgs.len() {
+                    if let Option::Some(pi) = keys.names.find_row(in src[ra..cc1]) {
                         let m0 = wrapping_add(cc1, 2);
                         let mut m1 = m0;
                         loop {
@@ -1867,7 +1879,7 @@ fn scan_pkg_submods(
                                     rel.extend(in src[m0..m1]);
                                     rel.extend(in SOURCE_SUFFIX.as_bytes());
                                     let path = join_path(in dir.as_slice(), in rel.as_slice());
-                                    if !has_file(in files, in path.as_slice()) {
+                                    if !known_file(in index, in path.as_slice()) {
                                         let mut name = ChunkSeq::new[u8]();
                                         name.extend(in src[m0..m1]);
                                         imports.push(sink ImportedSubmodule {
@@ -1889,6 +1901,7 @@ fn scan_pkg_submods(
 }
 
 fn load_imported_submodule(
+    inout index: ModuleKeys,
     in sub: ImportedSubmodule,
     in pkgs: ChunkSeq[PkgNode],
     in dirs: ChunkSeq[ChunkSeq[u8]],
@@ -1897,7 +1910,7 @@ fn load_imported_submodule(
     inout mods: ChunkSeq[ModEntry]
 ) eff [Ffi[StdFs]] {
     // An earlier import can have added this file and its submodules.
-    if has_file(in files, in sub.path.as_slice()) {
+    if known_file(in index, in sub.path.as_slice()) {
         return;
     }
     let text = match try_read_file(in sub.path.as_slice()) {
@@ -1913,6 +1926,7 @@ fn load_imported_submodule(
             match dirs.try_get(sub.pkg) {
                 Option::Some(dir) =>
                     collect_mod_files(
+                        inout index,
                         sub.pkg,
                         in pkg.dir.as_slice(),
                         in dir.as_slice(),
@@ -3377,6 +3391,7 @@ fn blank_method(in text: Slice[u8], in name: Str, inout blank: ChunkSeq[bool]) {
 }
 
 fn scan_dir_mods(
+    inout index: ModuleKeys,
     pkg_idx: u64,
     in pkg_dir: Slice[u8],
     in dir: Slice[u8],
@@ -3419,10 +3434,13 @@ fn scan_dir_mods(
             let mut sn = ChunkSeq::new[u8]();
             sn.extend(in nb[0..wrapping_sub(nb.len(), 4)]);
             next_segs.push(sink sn);
-            if !has_file(in files, in p1.as_slice()) && !has_mod(in mods, pkg_idx, in next_segs) {
+            if !known_file(in index, in p1.as_slice())
+                && !known_module(inout index, pkg_idx, in next_segs)
+            {
                 match try_read_file(in p1.as_slice()) {
                     Option::Some(sub_text) => {
                         collect_mod_files(
+                            inout index,
                             pkg_idx,
                             in pkg_dir,
                             in dir,
@@ -3461,10 +3479,13 @@ fn scan_dir_mods(
             sn.extend(in nb);
             next_segs.push(sink sn);
             let p2 = join_path(in sub_dir.as_slice(), in "mod.ves".as_bytes());
-            if !has_file(in files, in p2.as_slice()) && !has_mod(in mods, pkg_idx, in next_segs) {
+            if !known_file(in index, in p2.as_slice())
+                && !known_module(inout index, pkg_idx, in next_segs)
+            {
                 match try_read_file(in p2.as_slice()) {
                     Option::Some(sub_text) => {
                         collect_mod_files(
+                            inout index,
                             pkg_idx,
                             in pkg_dir,
                             in sub_dir.as_slice(),
@@ -3480,6 +3501,7 @@ fn scan_dir_mods(
                 }
             }
             scan_dir_mods(
+                inout index,
                 pkg_idx,
                 in pkg_dir,
                 in sub_dir.as_slice(),
@@ -3503,6 +3525,18 @@ pub fn package_graph_vsys_paths(
         Option::Some(graph) => Option::Some(discovered_vsys_paths(in graph)),
         Option::None => Option::None,
     }
+}
+
+pub fn lint_has_descriptors(in discovered: Option[PackageGraph]) -> Option[bool] {
+    if let Option::Some(graph) = discovered {
+        for pkg in graph.packages.as_slice() {
+            if pkg.vsys_paths.len() != 0 {
+                return Option::Some(true);
+            }
+        }
+        return Option::Some(false);
+    }
+    Option::None
 }
 
 pub fn discovered_vsys_paths(in graph: PackageGraph) -> ChunkSeq[ChunkSeq[u8]] {
@@ -3623,10 +3657,25 @@ pub fn load_package_graph_bytes_with(
 // swap a module a hybrid build answers through foreign calls.
 const OVERRIDE_DIR: Str = "stage2-override";
 
+// Match the driver spelling of a root to the exact path prefix emitted by
+// collect_overrides. Only descendants of this component can be root-owned.
+pub fn lint_override_dir(in root: Slice[u8]) -> ChunkSeq[u8] {
+    let normalized = normalize_dir(in ".".as_bytes(), in root);
+    join_path(in normalized.as_slice(), in OVERRIDE_DIR.as_bytes())
+}
+
+// An override's dependency fragment is consumed by its enclosing compiler
+// graph. A real nested package keeps its own manifest and lint policy.
+pub fn lint_override_fragment(in text: Slice[u8]) -> bool {
+    let manifest = parse_manifest(in text);
+    manifest.name.len() == 0 && manifest.deps.len() != 0
+}
+
 // Collects, before package `pi`'s own modules, the override files the root
 // package `root` holds for it, so the package's `mod` of the same name finds
 // the module already loaded and keeps the override.
 fn collect_overrides(
+    inout index: ModuleKeys,
     pi: u64,
     in root: Slice[u8],
     in pkg: PkgNode,
@@ -3657,6 +3706,7 @@ fn collect_overrides(
                 let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
                 segs.push(sink seg);
                 collect_mod_files(
+                    inout index,
                     pi,
                     in pkg.dir.as_slice(),
                     in dir.as_slice(),
@@ -3810,15 +3860,141 @@ fn encode_graph(
     inout share: bool,
     inout detail: ChunkSeq[u8]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let edits = ChunkSeq::new[ModuleOverlay]();
+    encode_graph_with_overlays(
+        in graph,
+        in os,
+        in root_extra,
+        traits,
+        in generated,
+        inout indices,
+        in native_os,
+        workers,
+        inout share,
+        in edits.as_slice(),
+        inout detail
+    )
+}
+
+// A body edit cannot add imports or change the module graph. Reopen the
+// same root modules, check their original bytes, and replace text before
+// contract preparation, sugar expansion and the construction of source maps.
+pub struct ModuleOverlay {
+    pub module: u64,
+    pub path: ChunkSeq[u8],
+    pub original: ChunkSeq[u8],
+    pub replacement: ChunkSeq[u8],
+}
+
+pub fn load_lint_overlay(
+    in discovered: Option[PackageGraph],
+    in os: Slice[u8],
+    in edits: Slice[ModuleOverlay]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let generated = ChunkSeq::new[GeneratedModule]();
+    let mut indices = ChunkSeq::new[u64]();
+    let mut share = false;
+    let mut detail = ChunkSeq::new[u8]();
+    match discovered {
+        Option::Some(graph) =>
+            encode_graph_with_overlays(
+                in graph,
+                in os,
+                in "".as_bytes(),
+                true,
+                in generated,
+                inout indices,
+                in "".as_bytes(),
+                false,
+                inout share,
+                in edits,
+                inout detail
+            ),
+        Option::None => Option::None,
+    }
+}
+
+// Only the root and the *actual rows* contributed by collect_overrides
+// are editable. Never infer ownership from an authored path alone. Module
+// ids are in load order. Reject duplicates, unsorted, and stale ids too.
+fn overlay_range(
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    in edits: Slice[ModuleOverlay],
+    package: u64,
+    first: u64,
+    owned_end: u64,
+    inout next: u64,
+    inout base: u64
+) -> bool {
+    if owned_end > mods.len() || first > owned_end {
+        return false;
+    }
+    for i in first..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if let Option::Some(file) = files.try_get_mut(i) {
+                if module.pkg != package || module.file != i {
+                    return false;
+                }
+                if let Option::Some(edit) = edits.try_get(next) {
+                    if edit.module < i || (edit.module == i && i >= owned_end) {
+                        return false;
+                    }
+                    if edit.module == i {
+                        if !file.display.as_slice().eq(in edit.path.as_slice())
+                            || !module.text.as_slice().eq(in edit.original.as_slice())
+                        {
+                            return false;
+                        }
+                        module.text.clear();
+                        module.text.extend(in edit.replacement.as_slice());
+                        module.rust_len = module.text.len();
+                        next = wrapping_add(next, 1);
+                    }
+                }
+                file.base = base;
+                base = wrapping_add(base, wrapping_add(module.rust_len, 1));
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn encode_graph_with_overlays(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool,
+    in generated: ChunkSeq[GeneratedModule],
+    inout indices: ChunkSeq[u64],
+    in native_os: Slice[u8],
+    workers: bool,
+    inout share: bool,
+    in edits: Slice[ModuleOverlay],
+    inout detail: ChunkSeq[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut index = module_keys();
     let mut pkgs = copy_package_graph(in graph).packages;
+    let mut keys = package_keys();
+    for i in 0..pkgs.len() {
+        if let Option::Some(pkg) = pkgs.try_get(i) {
+            record_package(inout keys, i, in pkg.dir.as_slice(), in pkg.name.as_slice());
+        }
+    }
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
     let mut source_dirs = ChunkSeq::new[ChunkSeq[u8]]();
     let mut base_off: u64 = 0;
     let mut catalog = StandardRoot { searched: false, path: ChunkSeq::new[u8]() };
     let mut pi: u64 = 0;
+    let mut next_edit: u64 = 0;
     while pi < pkgs.len() {
         let first_module = mods.len();
+        let first_base = base_off;
         let dir = match pkgs.try_get(pi) {
             Option::Some(p) => {
                 let mut d = ChunkSeq::new[u8]();
@@ -3831,6 +4007,7 @@ fn encode_graph(
             match pkgs.try_get(pi) {
                 Option::Some(p) => {
                     collect_overrides(
+                        inout index,
                         pi,
                         in graph.root.as_slice(),
                         in p,
@@ -3842,6 +4019,7 @@ fn encode_graph(
                 Option::None => {},
             }
         }
+        let override_end = mods.len();
         let src_dir = pkg_src_dir(in dir.as_slice(), in os);
         if share {
             let native_dir = pkg_src_dir(in dir.as_slice(), in native_os);
@@ -3864,6 +4042,7 @@ fn encode_graph(
                     t.extend(in root_extra);
                 }
                 collect_mod_files(
+                    inout index,
                     pi,
                     in dir.as_slice(),
                     in src_dir.as_slice(),
@@ -3879,6 +4058,7 @@ fn encode_graph(
                 match try_read_file(in main_p.as_slice()) {
                     Option::Some(t) => {
                         collect_mod_files(
+                            inout index,
                             pi,
                             in dir.as_slice(),
                             in src_dir.as_slice(),
@@ -3895,6 +4075,7 @@ fn encode_graph(
             },
         }
         scan_dir_mods(
+            inout index,
             pi,
             in dir.as_slice(),
             in src_dir.as_slice(),
@@ -3903,6 +4084,22 @@ fn encode_graph(
             inout files,
             inout mods
         );
+        if next_edit < edits.len() {
+            base_off = first_base;
+            let owned_end = if pi == 0 { mods.len() } else { override_end };
+            if !overlay_range(
+                inout files,
+                inout mods,
+                in edits,
+                pi,
+                first_module,
+                owned_end,
+                inout next_edit,
+                inout base_off
+            ) {
+                return Option::None;
+            }
+        }
         source_dirs.push(sink src_dir);
         for m in first_module..mods.len() {
             if let Option::Some(module) = mods.try_get(m) {
@@ -3912,6 +4109,7 @@ fn encode_graph(
                     pi,
                     in module.text,
                     inout catalog,
+                    inout keys,
                     inout pkgs
                 ) {
                     return Option::None;
@@ -3919,6 +4117,9 @@ fn encode_graph(
             }
         }
         pi = wrapping_add(pi, 1);
+    }
+    if next_edit != edits.len() {
+        return Option::None;
     }
     let mut scan_idx: u64 = 0;
     loop {
@@ -3937,13 +4138,14 @@ fn encode_graph(
         }
         let imports = match mods.try_get(scan_idx) {
             Option::Some(m) =>
-                scan_pkg_submods(in m.text.as_slice(), in pkgs, in source_dirs, in files),
+                scan_pkg_submods(in m.text.as_slice(), in keys, in source_dirs, in index),
             Option::None => ChunkSeq::new[ImportedSubmodule](),
         };
         for i in 0..imports.len() {
             match imports.try_get(i) {
                 Option::Some(sub) =>
                     load_imported_submodule(
+                        inout index,
                         in sub,
                         in pkgs,
                         in source_dirs,
@@ -3956,6 +4158,7 @@ fn encode_graph(
         }
         scan_idx = wrapping_add(scan_idx, 1);
     }
+    let before_generated = mods.len();
     if !add_generated_modules(
         in generated,
         inout indices,
@@ -3965,12 +4168,94 @@ fn encode_graph(
     ) {
         return Option::None;
     }
+    for i in before_generated..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            module_key(inout index, m.pkg, in m.segs);
+            index.modules.index_row(in index.key.as_slice(), i);
+            if let Option::Some(file) = files.try_get(m.file) {
+                index.paths.index_row(in file.display.as_slice(), m.file);
+            }
+        }
+    }
+    finish_graph(
+        in pkgs,
+        inout files,
+        inout mods,
+        inout index,
+        inout base_off,
+        traits,
+        workers,
+        inout share
+    )
+}
+
+// The one-module package of a standalone build, entirely in memory. Keep
+// the caller's opened file and path. Do not enumerate sibling sources or
+// accidentally discover a scratch directory's package or dependencies.
+const STANDALONE_PACKAGE: Str = "@single/program";
+
+pub fn standalone_lint_graph(
+    in path: Slice[u8],
+    in source: Slice[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if path.eq(in GENERATED_PRELUDE_FILE.as_bytes()) {
+        return Option::None;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in source);
+    if !prepare_contracts(inout text) {
+        return Option::None;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in STANDALONE_PACKAGE.as_bytes());
+    let mut pkgs = ChunkSeq::new[PkgNode]();
+    pkgs.push(PkgNode {
+        name,
+        dir: ChunkSeq::new[u8](),
+        dep_names: ChunkSeq::new[ChunkSeq[u8]](),
+        dep_indices: ChunkSeq::new[u64](),
+        vsys_types: ChunkSeq::new[ChunkSeq[u8]](),
+        vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
+        object_paths: ChunkSeq::new[ChunkSeq[u8]]()
+    });
+    let mut files = ChunkSeq::new[FileEntry]();
+    let mut display = ChunkSeq::new[u8]();
+    display.extend(in path);
+    files.push(FileEntry { display, base: 0 });
+    let mut mods = ChunkSeq::new[ModEntry]();
+    let segs = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut index = module_keys();
+    module_key(inout index, 0, in segs);
+    index.modules.index_row(in index.key.as_slice(), 0);
+    index.paths.index_row(in path, 0);
+    mods.push(sink module_entry(0, sink segs, 0, sink text));
+    let mut base_off = wrapping_add(source.len(), 1);
+    let mut share = false;
+    finish_graph(
+        in pkgs,
+        inout files,
+        inout mods,
+        inout index,
+        inout base_off,
+        true,
+        false,
+        inout share
+    )
+}
+
+fn finish_graph(
+    in pkgs: ChunkSeq[PkgNode],
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    inout index: ModuleKeys,
+    inout base_off: u64,
+    traits: bool,
+    workers: bool,
+    inout share: bool
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let added_secrets = append_root_secret_operations(inout mods, inout base_off);
     share = share && !added_secrets;
-    let mut sp_segs = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut sp_seg = ChunkSeq::new[u8]();
-    sp_seg.extend(in "intrinsics".as_bytes());
-    sp_segs.push(sink sp_seg);
+    let sp_segs = prelude_segments(in mods);
     let mut sp_src = ChunkSeq::new[u8]();
     let needs_builtins = (traits || share) && graph_builtin_traits_wanted(in mods);
     share = share && !needs_builtins;
@@ -3996,6 +4281,7 @@ fn encode_graph(
         append_builtin_prelude(inout sp_src);
     }
     collect_mod_files(
+        inout index,
         0,
         in "".as_bytes(),
         in "".as_bytes(),
@@ -4007,6 +4293,23 @@ fn encode_graph(
         inout mods
     );
     prepare_sugar_graph(in pkgs, inout files, inout mods)
+}
+
+// Preserve the ordinary prelude path where possible. An authored module
+// can legally be named intrinsics. Do not let collect_mod_files mistake
+// the generated declarations for an already loaded source module.
+fn prelude_segments(in mods: ChunkSeq[ModEntry]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut segments = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in "intrinsics".as_bytes());
+    segments.push(sink name);
+    if has_mod(in mods, 0, in segments) {
+        let mut reserved = ChunkSeq::new[u8]();
+        reserved.extend(in GENERATED_PRELUDE_FILE.as_bytes());
+        segments.clear();
+        segments.push(sink reserved);
+    }
+    segments
 }
 
 fn secret_operations_of(in text: Slice[u8]) -> ChunkSeq[u8] {
@@ -4352,7 +4655,6 @@ fn import_helper(
 fn expand_graph_module(
     module: u64,
     in pkgs: ChunkSeq[PkgNode],
-    in plan: Imports,
     in mods: ChunkSeq[ModEntry],
     in bindings: ChunkSeq[PackageSugarBinding],
     in catalogue: ChunkSeq[PackageSugarDefinition],
@@ -4360,6 +4662,7 @@ fn expand_graph_module(
     inout sugar_policy_words: ChunkSeq[u64],
     inout extra: ChunkSeq[u8]
 ) -> Option[BootstrapSugarOutput] {
+    let plan = plan_bootstrap_sugars(module, mods.len(), in catalogue, in bindings)?;
     let mut expanded = match mods.try_get(module) {
         Option::Some(source) => {
             match expand_bootstrap_module(in source.text, in plan) {
@@ -4710,29 +5013,35 @@ fn prepare_sugar_graph(
             Option::None => {},
         }
     }
-    if !possible_sugar || stage2_heap_mark() == 0 {
-        return prepare_sugar_graph_in_scratch(in pkgs, inout files, inout mods, possible_sugar);
-    }
-    // The self-built compiler cannot free its temporary surface trees
-    // and import tables individually. Reserve the result before the
-    // pass, then keep only the encoded graph.
-    let reserve = wrapping_add(wrapping_mul(source_bytes, 2), SUGAR_GRAPH_RESERVE_SLACK_BYTES);
-    let mut kept = ChunkSeq::new[u8]();
-    kept.reserve(reserve);
+    // Keep the output below the parsing scratch. Encoding directly here
+    // avoids a second whole-graph byte buffer and a full copy at the end.
+    let compact = possible_sugar && stage2_heap_mark() != 0;
+    let reserve = if compact {
+        source_bytes *% 2 +% SUGAR_GRAPH_RESERVE_SLACK_BYTES
+    } else {
+        0
+    };
+    let mut kept = ChunkSeq::with_capacity[u8](reserve);
     let scratch_start = stage2_heap_mark();
-    let encoded = match prepare_sugar_graph_in_scratch(in pkgs, inout files, inout mods, true) {
-        Option::Some(encoded) => encoded,
+    let size = match prepare_sugar_graph_in_scratch(
+        in pkgs,
+        inout files,
+        inout mods,
+        possible_sugar,
+        inout kept
+    ) {
+        Option::Some(size) => size,
         Option::None => {
-            stage2_heap_reset(scratch_start);
+            if compact {
+                stage2_heap_reset(scratch_start);
+            }
             return Option::None;
         },
     };
-    if encoded.len() > reserve {
-        return Option::Some(encoded);
+    // A growth past reserve can relocate the buffer into the scratch.
+    if compact && size <= reserve {
+        stage2_heap_reset(scratch_start);
     }
-    kept.extend(in encoded.as_slice());
-    // The caller only returns the graph, not the scratch-backed modules.
-    stage2_heap_reset(scratch_start);
     Option::Some(kept)
 }
 
@@ -4757,29 +5066,39 @@ fn packages_near_sugar(in pkgs: ChunkSeq[PkgNode], in mods: ChunkSeq[ModEntry]) 
             Option::None => {},
         }
     }
-    // A dependency graph of n packages settles within n rounds.
-    for _ in 0..pkgs.len() {
-        let mut changed = false;
-        for p in 0..pkgs.len() {
-            if near.try_get(p) == Option::Some(true) {
-                continue;
-            }
-            match pkgs.try_get(p) {
-                Option::Some(pkg) => {
-                    for d in 0..pkg.dep_indices.len() {
-                        let dep = pkg.dep_indices.try_get(d).unwrap_or(p);
-                        if near.try_get(dep) == Option::Some(true) {
-                            near.try_set(p, true);
-                            changed = true;
-                            break;
-                        }
-                    }
-                },
-                Option::None => {},
+    // Propagate once per edge. A manifest chain with the declaration in
+    // the last package would otherwise rescan the graph at every hop.
+    let mut dependents = ChunkSeq::with_capacity[ChunkSeq[u64]](pkgs.len());
+    let mut pending = ChunkSeq::with_capacity[u64](pkgs.len());
+    for p in 0..pkgs.len() {
+        dependents.push(sink ChunkSeq::new[u64]());
+        if near.try_get(p) == Option::Some(true) {
+            pending.push(p);
+        }
+    }
+    for p in 0..pkgs.len() {
+        if near.try_get(p) == Option::Some(true) {
+            continue;
+        }
+        if let Option::Some(pkg) = pkgs.try_get(p) {
+            for d in pkg.dep_indices.as_slice() {
+                if let Option::Some(users) = dependents.try_get_mut(d) {
+                    users.push(p);
+                }
             }
         }
-        if !changed {
-            break;
+    }
+    let mut head: u64 = 0;
+    while head < pending.len() {
+        let next = pending.try_get(head).unwrap_or(pkgs.len());
+        head = head +% 1;
+        if let Option::Some(users) = dependents.try_get(next) {
+            for p in users.as_slice() {
+                if near.try_get(p) == Option::Some(false) {
+                    near.try_set(p, true);
+                    pending.push(p);
+                }
+            }
         }
     }
     near
@@ -4844,8 +5163,9 @@ fn prepare_sugar_graph_in_scratch(
     in pkgs: ChunkSeq[PkgNode],
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
-    possible_sugar: bool
-) -> Option[ChunkSeq[u8]] {
+    possible_sugar: bool,
+    inout result: ChunkSeq[u8]
+) -> Option[u64] {
     let mut catalogue = ChunkSeq::new[PackageSugarDefinition]();
     let mut public = ChunkSeq::new[bool]();
     let mut imports = ChunkSeq::new[ChunkSeq[u8]]();
@@ -4947,7 +5267,9 @@ fn prepare_sugar_graph_in_scratch(
             shadowed_modules.push(shadows_prelude);
         }
         if catalogue.len() != 0 {
-            let index = encode_package_graph(
+            let mut index = ChunkSeq::new[u8]();
+            encode_package_graph(
+                inout index,
                 in pkgs,
                 in files,
                 in mods,
@@ -4960,7 +5282,26 @@ fn prepare_sugar_graph_in_scratch(
                 in sugar_scopes
             );
             let resolved = resolve_sugar_imports_bytes(in index.as_slice());
-            let mut bindings = ChunkSeq::new[PackageSugarBinding]();
+            // Resolution picks the last definition with this module and
+            // spelling. Index in reverse so first-row lookup preserves it.
+            let mut declarations = graph_keys();
+            let mut key = ChunkSeq::new[u8]();
+            let mut cursor = catalogue.len();
+            while cursor != 0 {
+                cursor = cursor -% 1;
+                if let Option::Some(definition) = catalogue.try_get(cursor) {
+                    key.clear();
+                    put_u64(inout key, definition.module_index);
+                    key.extend(in definition.name.as_slice());
+                    declarations.index_row(in key.as_slice(), cursor);
+                }
+            }
+            // Preserve the resolver's order within each caller's own
+            // horizon. Expansion and free-name replay visit only its edges.
+            let mut scopes = ChunkSeq::with_capacity[ChunkSeq[PackageSugarBinding]](mods.len());
+            for _module in 0..mods.len() {
+                scopes.push(sink ChunkSeq::new[PackageSugarBinding]());
+            }
             let empty = ChunkSeq::new[bool]();
             let mut imported = empty;
             for module in 0..mods.len() {
@@ -4976,34 +5317,24 @@ fn prepare_sugar_graph_in_scratch(
                         {
                             return Option::None;
                         }
-                        let mut definition_index = catalogue.len();
-                        // The last row of a repeated definition is the
-                        // ordinary resolver's choice; expansion rejects
-                        // duplicate rules in the defining module itself.
-                        for j in 0..catalogue.len() {
-                            match catalogue.try_get(j) {
-                                Option::Some(definition) => {
-                                    if definition.module_index == author
-                                        && eq_bytes(
-                                            in definition.name.as_slice(),
-                                            in edge.definition_name.as_bytes()
-                                        )
-                                    {
-                                        definition_index = j;
-                                    }
-                                },
-                                Option::None => {},
-                            }
-                        }
-                        if definition_index < catalogue.len() {
+                        key.clear();
+                        put_u64(inout key, author);
+                        key.extend(in edge.definition_name.as_bytes());
+                        if let Option::Some(definition_index) = declarations
+                            .find_row(in key.as_slice())
+                        {
                             let mut alias = ChunkSeq::new[u8]();
                             alias.extend(in edge.local_name.as_bytes());
-                            bindings.push(sink PackageSugarBinding {
-                                module_index: caller,
-                                alias: alias,
-                                definition: definition_index
-                            });
-                            imported.try_set(caller, true);
+                            if let Option::Some(bindings) = scopes.try_get_mut(caller) {
+                                bindings.push(sink PackageSugarBinding {
+                                    module_index: caller,
+                                    alias: alias,
+                                    definition: definition_index
+                                });
+                                imported.try_set(caller, true);
+                            } else {
+                                return Option::None;
+                            }
                         }
                     },
                     Option::None => {},
@@ -5013,28 +5344,19 @@ fn prepare_sugar_graph_in_scratch(
                 if surface_modules.try_get(module) == Option::Some(true)
                     && imported.try_get(module) == Option::Some(true)
                 {
-                    let plan = match plan_bootstrap_sugars(
-                        module,
-                        mods.len(),
-                        in catalogue,
-                        in bindings
-                    ) {
-                        Option::Some(plan) => plan,
-                        Option::None => return Option::None,
-                    };
                     let mut extra = ChunkSeq::new[u8]();
-                    let expanded = match expand_graph_module(
-                        module,
-                        in pkgs,
-                        in plan,
-                        in mods,
-                        in bindings,
-                        in catalogue,
-                        in declaration_spans,
-                        inout sugar_policy_words,
-                        inout extra
-                    ) {
-                        Option::Some(expanded) => expanded,
+                    let expanded = match scopes.try_get(module) {
+                        Option::Some(bindings) =>
+                            expand_graph_module(
+                                module,
+                                in pkgs,
+                                in mods,
+                                in bindings,
+                                in catalogue,
+                                in declaration_spans,
+                                inout sugar_policy_words,
+                                inout extra
+                            )?,
                         Option::None => return Option::None,
                     };
                     match mods.try_get_mut(module) {
@@ -5105,7 +5427,8 @@ fn prepare_sugar_graph_in_scratch(
         }
     }
     rebase_files_like_rust(in pkgs, inout files, in mods);
-    Option::Some(encode_package_graph(
+    encode_package_graph(
+        inout result,
         in pkgs,
         in files,
         in mods,
@@ -5116,10 +5439,12 @@ fn prepare_sugar_graph_in_scratch(
         in source_segments,
         in sugar_policy_words,
         in sugar_scopes
-    ))
+    );
+    Option::Some(result.len())
 }
 
 fn encode_package_graph(
+    inout r#out: ChunkSeq[u8],
     in pkgs: ChunkSeq[PkgNode],
     in files: ChunkSeq[FileEntry],
     in mods: ChunkSeq[ModEntry],
@@ -5130,8 +5455,7 @@ fn encode_package_graph(
     in source_segments: ChunkSeq[BootstrapSourceSegment],
     in sugar_policy_words: ChunkSeq[u64],
     in sugar_scopes: ChunkSeq[u8]
-) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::new[u8]();
+) {
     put_u64(inout r#out, pkgs.len());
     for pi in 0..pkgs.len() {
         match pkgs.try_get(pi) {
@@ -5258,10 +5582,24 @@ fn encode_package_graph(
         }
     }
     r#out.extend(in sugar_scopes.as_slice());
-    r#out
 }
 
 test {
+    fn test_override_directory_matches_normalized_compiler_root() -> bool {
+        let dir = lint_override_dir(in "C:\\work\\app\\.\\".as_bytes());
+        let local = lint_override_dir(in ".".as_bytes());
+        dir.as_slice().eq(in "C:/work/app/stage2-override".as_bytes())
+            && local.as_slice().eq(in "stage2-override".as_bytes())
+    }
+
+    fn test_override_dependency_fragment_is_not_a_package() -> bool {
+        let fragment = "[dependencies]\ncore = { path = \"../core\" }\n";
+        let nested = "[package]\nname = \"nested\"\n[dependencies]\ncore = { path = \"../core\" }\n";
+        lint_override_fragment(in fragment.as_bytes())
+            && !lint_override_fragment(in nested.as_bytes())
+            && !lint_override_fragment(in "broken".as_bytes())
+    }
+
     fn test_streaming_prelude_injects_only_unshadowed_names() -> bool {
         let source = "trait Stream[T] { fn read(in self) -> T; }\nfn f() eff [Emit[i64]] {} // Sink\n";
         let (mentions, declares, _) = scan_streaming_names(in source.as_bytes());
@@ -5274,6 +5612,96 @@ test {
         );
         let (_, injected, _) = scan_streaming_names(in selected.as_slice());
         declares == StreamingName::PullStream && injected == StreamingName::EmitEffect
+    }
+
+    fn overlay_root(
+        inout files: ChunkSeq[FileEntry],
+        inout mods: ChunkSeq[ModEntry],
+        in edits: Slice[ModuleOverlay],
+        inout base: u64
+    ) -> bool {
+        let mut next: u64 = 0;
+        let end = mods.len();
+        base = 0;
+        overlay_range(inout files, inout mods, in edits, 0, 0, end, inout next, inout base)
+            && next == edits.len()
+    }
+
+    fn test_override_edits_rebase_dependency_but_cannot_edit_it() -> bool {
+        let mut mods = ChunkSeq::new[ModEntry]();
+        let mut files = ChunkSeq::new[FileEntry]();
+        for i in 0..2 {
+            files.push(FileEntry { display: fixture_bytes(in "lib.ves"), base: 0 });
+            mods.push(
+                sink module_entry(1, ChunkSeq::new[ChunkSeq[u8]](), i, fixture_bytes(in "old"))
+            );
+        }
+        let mut edits = ChunkSeq::new[ModuleOverlay]();
+        for i in 0..2 {
+            edits.push(ModuleOverlay {
+                module: i,
+                path: fixture_bytes(in "lib.ves"),
+                original: fixture_bytes(in "old"),
+                replacement: fixture_bytes(in "longer")
+            });
+        }
+        let mut base: u64 = 3;
+        let mut next: u64 = 0;
+        if !overlay_range(inout files, inout mods, in edits[0..1], 1, 0, 1, inout next, inout base)
+            || base != 14
+            || next != 1
+        {
+            return false;
+        }
+        ! overlay_range(
+            inout files,
+            inout mods,
+            in edits.as_slice(),
+            1,
+            1,
+            1,
+            inout next,
+            inout base
+        )
+    }
+
+    fn test_lint_overlay_preserves_identity_and_rebases_unedited_modules() -> bool {
+        let mut mods = ChunkSeq::new[ModEntry]();
+        let mut files = ChunkSeq::new[FileEntry]();
+        for i in 0..2 {
+            files.push(FileEntry { display: fixture_bytes(in "lib.ves"), base: 0 });
+            mods.push(
+                sink module_entry(0, ChunkSeq::new[ChunkSeq[u8]](), i, fixture_bytes(in "old"))
+            );
+        }
+        let mut edits = ChunkSeq::new[ModuleOverlay]();
+        edits.push(ModuleOverlay {
+            module: 0,
+            path: fixture_bytes(in "lib.ves"),
+            original: fixture_bytes(in "old"),
+            replacement: fixture_bytes(in "longer")
+        });
+        let mut base: u64 = 0;
+        if !overlay_root(inout files, inout mods, in edits.as_slice(), inout base) || base != 11 {
+            return false;
+        }
+        let rebased = match files.try_get(1) {
+            Option::Some(f) => f.base == 7,
+            Option::None => false,
+        };
+        rebased && !overlay_root(inout files, inout mods, in edits.as_slice(), inout base)
+    }
+
+    fn test_generated_prelude_distinct_from_authored_intrinsics() -> bool {
+        let mut modules = ChunkSeq::new[ModEntry]();
+        let ordinary = prelude_segments(in modules);
+        let name = match ordinary.try_get(0) {
+            Option::Some(name) => name.as_slice().eq(in "intrinsics".as_bytes()),
+            Option::None => false,
+        };
+        modules.push(sink module_entry(0, sink ordinary, 0, sink ChunkSeq::new[u8]()));
+        let generated = prelude_segments(in modules);
+        name && !has_mod(in modules, 0, in generated) && generated.len() == 1
     }
 
     fn test_module_contract_preparation_preserves_offsets_and_rejects_failure() -> bool {
@@ -5340,6 +5768,34 @@ test {
             vsys_paths: ChunkSeq::new[ChunkSeq[u8]](),
             object_paths: ChunkSeq::new[ChunkSeq[u8]]()
         }
+    }
+
+    fn test_sugar_reachability_handles_shared_edges_and_cycles() -> bool {
+        let mut packages = ChunkSeq::new[PkgNode]();
+        let mut root = fixture_package(in "@fixture/root");
+        root.dep_indices.push(1);
+        root.dep_indices.push(2);
+        packages.push(sink root);
+        let mut mid = fixture_package(in "@fixture/mid");
+        mid.dep_indices.push(0);
+        mid.dep_indices.push(2);
+        packages.push(sink mid);
+        packages.push(sink fixture_package(in "@fixture/leaf"));
+        packages.push(sink fixture_package(in "@fixture/unrelated"));
+        let mut modules = ChunkSeq::new[ModEntry]();
+        modules.push(
+            sink module_entry(
+                2,
+                ChunkSeq::new[ChunkSeq[u8]](),
+                0,
+                fixture_bytes(in "pub sugar word: expr {}")
+            )
+        );
+        let near = packages_near_sugar(in packages, in modules);
+        near.try_get(0) == Option::Some(true)
+            && near.try_get(1) == Option::Some(true)
+            && near.try_get(2) == Option::Some(true)
+            && near.try_get(3) == Option::Some(false)
     }
 
     fn fixture_graph(in declaration: Str, shadow_intrinsic: bool) -> Option[ChunkSeq[u8]] {

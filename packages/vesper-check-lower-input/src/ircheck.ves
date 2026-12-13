@@ -17,7 +17,9 @@
 // caller declines the program.
 
 use @vesper/ast::{Ast};
-use @vesper/check-core-typing::exprs::{Ck, actual_arg};
+use @vesper/check-core-typing::exprs::{
+    Ck, LENT_BODY_END, LENT_BODY_PARAMS, LENT_BODY_START, LENT_BODY_WORDS, actual_arg
+};
 use @vesper/check-data::names::{Names, OUT_INITIALIZE};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, substitute_row, vars_new};
 use @vesper/place-ir::codes::{PoolKind};
@@ -1014,6 +1016,47 @@ pub fn local_return_instruction(in l: L, f: FnRow, block: BlockRow) -> Option[In
     }
 }
 
+// The capture parameters of the lent closure body `f` (§4.2): those before
+// the closure's own parameters, which the lowering passes `sink`. A lent
+// closure borrows its captures `in` (`World::lent_closures`), so a call of a
+// captured lent callback only reads it. Any other function has none.
+fn lent_captures(
+    in l: L,
+    world_fns: u64,
+    f: FnRow,
+    params: u64,
+    in lent_bodies: ChunkSeq[u64]
+) -> u64 {
+    if lent_bodies.len() == 0 {
+        return 0;
+    }
+    // The lowering appends nested bodies after the world functions and
+    // does not index them by name.
+    let mut index = world_fns;
+    while index < l.ast.fns.len() && l.ast.function(index).name != f.name {
+        index = inc(index);
+    }
+    if index >= l.ast.fns.len() {
+        return 0;
+    }
+    let body = l.ast.ex(l.ast.function(index).body);
+    let mut at: u64 = 0;
+    while add(at, LENT_BODY_WORDS) <= lent_bodies.len() {
+        if u64_at(in lent_bodies, add(at, LENT_BODY_START)) == body.s0
+            && u64_at(in lent_bodies, add(at, LENT_BODY_END)) == body.s1
+        {
+            let own = u64_at(in lent_bodies, add(at, LENT_BODY_PARAMS));
+            return if own > params {
+                0
+            } else {
+                wrapping_sub(params, own)
+            };
+        }
+        at = add(at, LENT_BODY_WORDS);
+    }
+    0
+}
+
 // One function (`ir_body`'s loop body).
 fn function(
     inout l: L,
@@ -1024,6 +1067,7 @@ fn function(
     in index: ChunkSeq[u64],
     in views: ChunkSeq[u64],
     in initializers: ChunkSeq[u64],
+    in lent_bodies: ChunkSeq[u64],
     in modes: ReadModes,
     inout body: IrBody
 ) {
@@ -1032,9 +1076,15 @@ fn function(
     let np = l.program.op(pos);
     pos = inc(pos);
     body.words.push(np);
+    let captures = lent_captures(in l, world_fns, f, np, in lent_bodies);
     for i in 0..np {
         let name = l.program.op(pos);
-        let pass = l.program.op(add(pos, PARAM_PASS));
+        let declared = l.program.op(add(pos, PARAM_PASS));
+        let pass = if i < captures && declared == widen_u64(TyPass::Sink) {
+            widen_u64(TyPass::In)
+        } else {
+            declared
+        };
         let k = l.program.op(add(pos, PARAM_COUNT));
         let tail = add(add(pos, PARAM_PROJECTIONS), k);
         body.words.push(name);
@@ -1177,6 +1227,7 @@ pub fn ir_body(
     in calls: ChunkSeq[u64],
     in views: ChunkSeq[u64],
     in initializers: ChunkSeq[u64],
+    in lent_bodies: ChunkSeq[u64],
     in modes: ReadModes
 ) -> IrBody {
     let mut body = IrBody { words: ChunkSeq::new[u64]() };
@@ -1229,6 +1280,7 @@ pub fn ir_body(
                 in index,
                 in views,
                 in initializers,
+                in lent_bodies,
                 in modes,
                 inout body
             );

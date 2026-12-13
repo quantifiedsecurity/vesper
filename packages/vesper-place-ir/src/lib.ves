@@ -456,7 +456,12 @@ impl Program {
     }
 
     pub fn tag(in self, i: u64) -> u8 {
-        u8_at(in self.tags, i)
+        let kind = u8_at(in self.tags, i);
+        if kind == Tag::SourceOffset {
+            Tag::Raw
+        } else {
+            kind
+        }
     }
 
     pub fn path(in self, i: u64) -> PathRow {
@@ -1072,10 +1077,23 @@ fn word(inout o: ChunkSeq[u8], in t: Types, in names: Names, x: u64, tag: u8) {
     }
 }
 
-fn words(inout o: ChunkSeq[u8], in p: Program, in t: Types, in names: Names, a: u64, n: u64) {
+fn words(
+    inout o: ChunkSeq[u8],
+    in p: Program,
+    in t: Types,
+    in names: Names,
+    a: u64,
+    n: u64,
+    locations: bool
+) {
     for i in a..add(a, n) {
         o.push(32);
-        word(inout o, in t, in names, p.op(i), p.tag(i));
+        if !locations && u8_at(in p.tags, i) == Tag::SourceOffset {
+            // A distinct marker cannot be mistaken for a numeric operand.
+            o.push(64);
+        } else {
+            word(inout o, in t, in names, p.op(i), p.tag(i));
+        }
     }
 }
 
@@ -1123,12 +1141,47 @@ fn pool_kind(inout o: ChunkSeq[u8], k: u64) {
 
 // The canonical dump (ir_words.rs `Tables::dump`), line for line.
 pub fn dump_program(in p: Program, in t: Types, in names: Names, inout o: ChunkSeq[u8]) {
+    dump_program_mode(in p, in t, in names, inout o, true);
+}
+
+// A lint replay compares all functions, blocks, operands, types, token
+// chains, failure flags and trailers. Source locations alone may shift.
+// Preserve numeric discriminants even when the display name is shared.
+pub fn replay_program(in p: Program, in t: Types, in names: Names) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    dump_program_mode(in p, in t, in names, inout bytes, false);
+    bytes
+}
+
+fn replay_bit_alias(in names: Names, sym: u32) -> u8 {
+    if names.spells(sym, in "bit_and".as_bytes()) {
+        38
+    } else if names.spells(sym, in "bit_or".as_bytes()) {
+        124
+    } else if names.spells(sym, in "bit_xor".as_bytes()) {
+        94
+    } else {
+        0
+    }
+}
+
+fn dump_program_mode(
+    in p: Program,
+    in t: Types,
+    in names: Names,
+    inout o: ChunkSeq[u8],
+    locations: bool
+) {
     for i in 0..p.pool.len() {
         let row = p.pool_row(i);
         put(inout o, "pool #");
         push_decimal(inout o, i);
         o.push(32);
-        pool_kind(inout o, row.kind);
+        if locations {
+            pool_kind(inout o, row.kind);
+        } else {
+            push_decimal(inout o, row.kind);
+        }
         o.push(32);
         quoted(inout o, in names, row.label);
         o.push(10);
@@ -1149,13 +1202,13 @@ pub fn dump_program(in p: Program, in t: Types, in names: Names, inout o: ChunkS
         quoted(inout o, in names, f.name);
         o.push(10);
         put(inout o, "  header");
-        words(inout o, in p, in t, in names, f.ha, f.hn);
+        words(inout o, in p, in t, in names, f.ha, f.hn, locations);
         o.push(10);
         for bi in 0..f.bc {
             let bk = p.block(add(f.b0, bi));
             put(inout o, "  b");
             push_decimal(inout o, bi);
-            words(inout o, in p, in t, in names, bk.ha, bk.hn);
+            words(inout o, in p, in t, in names, bk.ha, bk.hn, locations);
             o.push(10);
             for k in 0..bk.ic {
                 let i = p.inst(add(bk.i0, k));
@@ -1164,12 +1217,37 @@ pub fn dump_program(in p: Program, in t: Types, in names: Names, inout o: ChunkS
                 o.push(32);
                 debug_type(in t, in names, i.ty, inout o);
                 put(inout o, " = ");
-                op_name(inout o, i.op);
-                words(inout o, in p, in t, in names, i.a, i.n);
-                put(inout o, " @");
-                push_decimal(inout o, i.s0);
-                put(inout o, "..");
-                push_decimal(inout o, i.s1);
+                if locations {
+                    op_name(inout o, i.op);
+                } else {
+                    push_decimal(inout o, widen_u64(i.op));
+                }
+                // Only the operation name of a typed binary instruction can
+                // denote an intrinsic alias. Never normalize a call target.
+                let alias = if !locations
+                    && i.op == Op::Binary
+                    && i.n == 3
+                    && p.tag(i.a) == Tag::Name
+                {
+                    replay_bit_alias(in names, n32(p.op(i.a)))
+                } else {
+                    0
+                };
+                if alias != 0 {
+                    o.push(32);
+                    o.push(34);
+                    o.push(alias);
+                    o.push(34);
+                    words(inout o, in p, in t, in names, add(i.a, 1), 2, locations);
+                } else {
+                    words(inout o, in p, in t, in names, i.a, i.n, locations);
+                }
+                if locations {
+                    put(inout o, " @");
+                    push_decimal(inout o, i.s0);
+                    put(inout o, "..");
+                    push_decimal(inout o, i.s1);
+                }
                 if i.has_token != 0 {
                     put(inout o, " tok ");
                     push_decimal(inout o, i.tin);
@@ -1183,11 +1261,11 @@ pub fn dump_program(in p: Program, in t: Types, in names: Names, inout o: ChunkS
             }
             put(inout o, "    term ");
             push_decimal(inout o, widen_u64(bk.term));
-            words(inout o, in p, in t, in names, bk.ta, bk.tn);
+            words(inout o, in p, in t, in names, bk.ta, bk.tn, locations);
             o.push(10);
         }
         put(inout o, "  trailer");
-        words(inout o, in p, in t, in names, f.ta, f.tn);
+        words(inout o, in p, in t, in names, f.ta, f.tn, locations);
         o.push(10);
     }
 }

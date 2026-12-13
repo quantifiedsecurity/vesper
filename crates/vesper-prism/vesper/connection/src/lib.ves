@@ -130,7 +130,7 @@ const MIN_COMPACT_PREFIX: u64 = 64;
 const U64_MAX: u64 = 18446744073709551615;
 
 fn saturating_add(a: u64, b: u64) -> u64 {
-    let s = wrapping_add(a, b);
+    let s = a +% b;
     if s < a { U64_MAX } else { s }
 }
 
@@ -149,7 +149,7 @@ fn chunk_at(in c: ConnectionCore, i: u64) -> Chunk {
 }
 
 fn outbound_len(in c: ConnectionCore) -> u64 {
-    wrapping_sub(c.outbound.len(), c.out_head)
+    c.outbound.len() -% c.out_head
 }
 
 // `Connection::new`'s own limit check (`InvalidLimits` when false); the
@@ -165,10 +165,10 @@ pub fn connection_core_new(
     max_total: u64
 ) -> ConnectionCore {
     ConnectionCore {
-        connection: connection,
-        max_in_flight: max_in_flight,
-        max_outbound: max_outbound,
-        max_total: max_total,
+        connection,
+        max_in_flight,
+        max_outbound,
+        max_total,
         base_sequence: 0,
         next_sequence: 0,
         slots: ChunkSeq::new[Slot](),
@@ -201,7 +201,7 @@ pub fn connection_core_intake(
         c.discarded_input = saturating_add(c.discarded_input, len);
         return Intake::Discard;
     }
-    let capacity = wrapping_sub(max_buffered, buffered);
+    let capacity = max_buffered -% buffered;
     if len < capacity {
         Intake::Accept(len)
     } else {
@@ -230,8 +230,8 @@ pub fn connection_core_poll(inout c: ConnectionCore) -> Gate {
 // A request was decoded: issue its sequence.
 pub fn connection_core_issue(inout c: ConnectionCore, head: bool, close: bool) -> u64 {
     let sequence = c.next_sequence;
-    c.next_sequence = wrapping_add(sequence, 1);
-    c.slots.push(Slot { id: true, head: head, request_close: close, phase: 0, len: 0 });
+    c.next_sequence = sequence +% 1;
+    c.slots.push(Slot { id: true, head, request_close: close, phase: 0, len: 0 });
     if close {
         c.has_close_after = true;
         c.close_after = sequence;
@@ -248,7 +248,7 @@ pub fn connection_core_idle(inout c: ConnectionCore) -> bool {
     c.stop_issuing = true;
     if c.slots.len() > 0 {
         c.has_close_after = true;
-        c.close_after = wrapping_sub(c.next_sequence, 1);
+        c.close_after = c.next_sequence -% 1;
     }
     true
 }
@@ -260,7 +260,7 @@ pub fn connection_core_fail(inout c: ConnectionCore) -> u64 {
     c.has_failure = true;
     c.failure_reported = true;
     let sequence = c.next_sequence;
-    c.next_sequence = wrapping_add(sequence, 1);
+    c.next_sequence = sequence +% 1;
     sequence
 }
 
@@ -277,14 +277,14 @@ fn promote(inout c: ConnectionCore, inout plan: ChunkSeq[Action]) {
         let n = c.slots.len();
         for i in 1..n {
             let moved = slot_at(in c, i);
-            c.slots.try_set(wrapping_sub(i, 1), moved);
+            c.slots.try_set(i -% 1, moved);
         }
-        c.slots.truncate(wrapping_sub(n, 1));
+        c.slots.truncate(n -% 1);
         let sequence = c.base_sequence;
-        c.base_sequence = wrapping_add(sequence, 1);
+        c.base_sequence = sequence +% 1;
         if front.phase == 1 || front.phase == 2 {
-            c.outbound.push(Chunk { id: front.id, sequence: sequence, len: front.len });
-            plan.push(Action::Promote { sequence: sequence, id: front.id });
+            c.outbound.push(Chunk { id: front.id, sequence, len: front.len });
+            plan.push(Action::Promote { sequence, id: front.id });
         }
         if c.has_close_after && c.close_after == sequence {
             c.close_promoted = true;
@@ -302,10 +302,10 @@ pub fn connection_core_record_failure(
 ) -> ChunkSeq[Action] {
     let mut plan: ChunkSeq[Action] = ChunkSeq::new[Action]();
     if response {
-        c.retained = wrapping_add(c.retained, len);
+        c.retained = c.retained +% len;
     }
     let phase: u64 = if response { 2 } else { 3 };
-    c.slots.push(Slot { id: false, head: false, request_close: true, phase: phase, len: len });
+    c.slots.push(Slot { id: false, head: false, request_close: true, phase, len });
     c.has_close_after = true;
     c.close_after = sequence;
     promote(inout c, inout plan);
@@ -327,7 +327,7 @@ pub fn connection_core_check(in c: ConnectionCore, connection: u64, sequence: u6
     if sequence < c.base_sequence {
         return Check::Refuse(Refusal::Stale);
     }
-    let slot = slot_at(in c, wrapping_sub(sequence, c.base_sequence));
+    let slot = slot_at(in c, sequence -% c.base_sequence);
     if slot.phase != 0 {
         return Check::Refuse(Refusal::Duplicate);
     }
@@ -342,7 +342,7 @@ pub fn connection_core_check(in c: ConnectionCore, connection: u64, sequence: u6
 // leave room for one maximal response at the front; otherwise later
 // completions could block the earliest submission forever.
 pub fn connection_core_fits(in c: ConnectionCore, sequence: u64, len: u64) -> bool {
-    let index = wrapping_sub(sequence, c.base_sequence);
+    let index = sequence -% c.base_sequence;
     let reserve = if index == 0 { 0 } else { c.max_total };
     saturating_add(saturating_add(c.retained, len), reserve) <= c.max_outbound
 }
@@ -352,16 +352,16 @@ fn close_at(inout c: ConnectionCore, sequence: u64, inout plan: ChunkSeq[Action]
     c.has_close_after = true;
     c.close_after = sequence;
     c.stop_issuing = true;
-    let keep = wrapping_add(wrapping_sub(sequence, c.base_sequence), 1);
+    let keep = (sequence -% c.base_sequence) +% 1;
     let n = c.slots.len();
     if keep >= n {
         return;
     }
     for i in keep..n {
         let slot = slot_at(in c, i);
-        let at = wrapping_add(c.base_sequence, i);
+        let at = c.base_sequence +% i;
         if slot.phase == 1 || slot.phase == 2 {
-            c.retained = wrapping_sub(c.retained, slot.len);
+            c.retained = c.retained -% slot.len;
         }
         if slot.id {
             plan.push(Action::Abandon { sequence: at });
@@ -382,12 +382,12 @@ pub fn connection_core_submit(
     close: bool
 ) -> ChunkSeq[Action] {
     let mut plan: ChunkSeq[Action] = ChunkSeq::new[Action]();
-    let index = wrapping_sub(sequence, c.base_sequence);
+    let index = sequence -% c.base_sequence;
     let slot = slot_at(in c, index);
-    c.retained = wrapping_add(c.retained, len);
+    c.retained = c.retained +% len;
     c.slots.try_set(
         index,
-        Slot { id: slot.id, head: slot.head, request_close: slot.request_close, phase: 1, len: len }
+        Slot { id: slot.id, head: slot.head, request_close: slot.request_close, phase: 1, len }
     );
     if close {
         close_at(inout c, sequence, inout plan);
@@ -400,7 +400,7 @@ fn front_pending(in c: ConnectionCore) -> u64 {
     if outbound_len(in c) == 0 {
         0
     } else {
-        wrapping_sub(chunk_at(in c, c.out_head).len, c.cursor)
+        chunk_at(in c, c.out_head).len -% c.cursor
     }
 }
 
@@ -411,21 +411,21 @@ pub fn connection_core_cursor(in c: ConnectionCore) -> u64 {
 pub fn connection_core_pending_len(in c: ConnectionCore) -> u64 {
     let mut total: u64 = 0;
     for i in c.out_head..c.outbound.len() {
-        total = wrapping_add(total, chunk_at(in c, i).len);
+        total = total +% chunk_at(in c, i).len;
     }
-    wrapping_sub(total, c.cursor)
+    (total -% c.cursor)
 }
 
 // `advance_output`: the transport accepted `written` bytes of the front.
 pub fn connection_core_advance(inout c: ConnectionCore, written: u64) -> Advance {
     let pending = front_pending(in c);
     if written > pending {
-        return Advance::Overrun { pending: pending, advanced: written };
+        return Advance::Overrun { pending, advanced: written };
     }
-    c.cursor = wrapping_add(c.cursor, written);
-    c.retained = wrapping_sub(c.retained, written);
+    c.cursor = c.cursor +% written;
+    c.retained = c.retained -% written;
     if pending > 0 && written == pending {
-        c.out_head = wrapping_add(c.out_head, 1);
+        c.out_head = c.out_head +% 1;
         c.cursor = 0;
         if c.out_head == c.outbound.len() {
             c.outbound.clear();
@@ -465,7 +465,7 @@ pub fn connection_core_owners(in c: ConnectionCore) -> ChunkSeq[Owner] {
     let mut r#out: ChunkSeq[Owner] = ChunkSeq::new[Owner]();
     for i in 0..c.slots.len() {
         let slot = slot_at(in c, i);
-        let at = wrapping_add(c.base_sequence, i);
+        let at = c.base_sequence +% i;
         if slot.id && slot.phase == 1 {
             r#out.push(Owner::Blocked(at));
         } else if slot.id && slot.phase == 0 {

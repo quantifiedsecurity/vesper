@@ -869,6 +869,11 @@ pub fn inspect_module_sugars(
             }
         }
     }
+    // Record local binders before trying either expansion engine. A
+    // bootstrap shadowing rejection must survive full expansion fallback.
+    if surface.has_calls && !bootstrap_caller_clear(in source, in cst) {
+        surface.shadows_bootstrap_prelude = true;
+    }
     Option::Some(surface)
 }
 
@@ -2595,11 +2600,11 @@ pub fn plan_bootstrap_sugars(
     in definitions: ChunkSeq[PackageSugarDefinition],
     in bindings: ChunkSeq[PackageSugarBinding]
 ) -> Option[Imports] {
-    if caller >= module_count
-        || module_count > MAX_STEPS
-        || definitions.len() > MAX_STEPS
-        || bindings.len() > MAX_STEPS
-    {
+    // The loader groups bindings by caller before it plans expansion.
+    // Charge the rows we visit. The module and definition tables are
+    // random-access, so unrelated modules consume no expansion steps.
+    // import_plan_add also enforces the byte and distinct-import bounds.
+    if caller >= module_count || bindings.len() > MAX_STEPS {
         return Option::None;
     }
     let mut imports = imports_none();
@@ -2964,6 +2969,21 @@ pub fn expand_bounded(
     include_tests: bool,
     budget: u64
 ) -> Ex {
+    let mut work = budget;
+    expand_metered(in source, in imports, include_tests, inout work)
+}
+
+// Reverse search reserves a separate expansion allowance for each probe.
+// Return the unused part so another independent site can use it.
+pub fn expand_metered(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    include_tests: bool,
+    inout work: u64
+) -> Ex {
+    if work > WORK {
+        work = WORK;
+    }
     let mut registry = Reg {
         pool: ChunkSeq::new[u8](),
         defs: ChunkSeq::new[u64](),
@@ -2983,7 +3003,6 @@ pub fn expand_bounded(
     if source.len() > MAX_BYTES || n_imports(in imports) > MAX_STEPS {
         return ex_err(limit(0, 0), sink state, sink registry);
     }
-    let mut work = if budget < WORK { budget } else { WORK };
     let import_result = read_imports(inout registry, in imports, inout work);
     if import_result.failed {
         return ex_err(sink import_result, sink state, sink registry);
@@ -5607,6 +5626,53 @@ pub fn expand_module(
 }
 
 test {
+    fn test_bootstrap_scope_budget_is_local_to_the_caller() -> bool {
+        let mut definitions = ChunkSeq::new[PackageSugarDefinition]();
+        let mut name = ChunkSeq::new[u8]();
+        cat(inout name, in "identity");
+        let mut declaration = ChunkSeq::new[u8]();
+        cat(inout declaration, in "sugar identity: expr { rule (identity($x:expr)) => { $x } }");
+        definitions.push(sink PackageSugarDefinition {
+            module_index: 0,
+            name: name,
+            declaration: declaration,
+        });
+        let mut bindings = ChunkSeq::new[PackageSugarBinding]();
+        let mut alias = ChunkSeq::new[u8]();
+        cat(inout alias, in "identity");
+        bindings.push(sink PackageSugarBinding {
+            module_index: MAX_STEPS,
+            alias: alias,
+            definition: 0,
+        });
+        let count = inc(MAX_STEPS);
+        let Option::Some(plan) = plan_bootstrap_sugars(
+            MAX_STEPS,
+            count,
+            in definitions,
+            in bindings
+        ) else {
+            return false;
+        };
+        if visible_import_count(in plan) != 1 {
+            return false;
+        }
+        if let Option::Some(_) = plan_bootstrap_sugars(count, count, in definitions, in bindings) {
+            return false;
+        }
+        for _ in 0..MAX_STEPS {
+            bindings.push(sink PackageSugarBinding {
+                module_index: MAX_STEPS,
+                alias: ChunkSeq::new[u8](),
+                definition: 0,
+            });
+        }
+        match plan_bootstrap_sugars(MAX_STEPS, count, in definitions, in bindings) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
     fn test_nested_defer_keeps_policy_children_in_their_copies() -> bool {
         let mut source = ChunkSeq::new[u8]();
         cat(

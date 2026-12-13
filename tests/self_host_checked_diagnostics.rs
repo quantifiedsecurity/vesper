@@ -2387,9 +2387,11 @@ fn checked_byte_index_is_a_shared_copy_read() {
         assert!(rust(&source).unwrap().is_empty());
         assert_eq!(vesper_fields(&source), Err(CERTIFIED.into()), "{read}");
     }
+    // A confirmed mutation of a shared sequence answers Rust's E0307 row.
     let shared = "fn bad(in bytes: ChunkSeq[u8]) { bytes.try_set(0, 1u8); } fn main() -> u64 { 0 }";
-    assert!(rust(shared).unwrap().iter().any(|d| d.code == "E0307"));
-    assert_eq!(vesper_fields(shared), Err("ownership-shared".into()));
+    let rows = rust(shared).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0307"));
+    assert_eq!(vesper_fields(shared), Ok(hybrid_fields(&rows)), "{shared}");
 }
 
 #[test]
@@ -2415,16 +2417,15 @@ fn ownership_recognizes_shared_view_operands_of_sequence_builtins() {
         "{extend_self}"
     );
 
+    // The write is to `text`, not to the shared view of `arch`. Ownership
+    // answers it with an E0307 row, after which the chain cannot run the
+    // world checks of a source that names `Str`, so it declines.
     let shared = "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }";
     assert!(
         rust(shared).unwrap().iter().any(|d| d.code == "E0307"),
         "{shared}"
     );
-    assert_eq!(
-        vesper_fields(shared),
-        Err("ownership-shared".into()),
-        "{shared}"
-    );
+    assert_eq!(vesper_fields(shared), Err("str-slice".into()), "{shared}");
 }
 
 #[test]

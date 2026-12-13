@@ -23,17 +23,16 @@ use @vesper/front::kinds::{
 };
 use @vesper/place-ir::{Op};
 use @vesper-std/arena::{idx_from_raw};
-use self::idioms::{IdiomFinding, lifted_bodies, push_children};
-use self::perf_lints::{LARGE_COPY, STACK_ARRAY};
+use self::idioms::{IdiomFinding, lifted_bodies, push_children, STMT_LET};
+use self::perf_lints::{LARGE_COPY, STACK_ARRAY, integer_operator};
 
+pub use self::idioms::{IGNORED_VALUE};
 pub const LOOP_PROGRESS: u64 = 604;
 const MISSING_FUNCTION: u64 = 18446744073709551615;
-pub const IGNORED_VALUE: u64 = 606;
 pub const MANUAL_COMBINATOR: u64 = 622;
 pub const VACUOUS_TEST: u64 = 631;
 pub const MANUAL_ENDIAN: u64 = 632;
 
-const STMT_LET: u8 = 1;
 const STMT_EXPR: u8 = 2;
 const PAT_WILD: u8 = 1;
 const PAT_BIND: u8 = 2;
@@ -312,6 +311,7 @@ fn scalar_tree(
     in world: LintWorld,
     id: u32,
     depth: u64,
+    in operators: ChunkSeq[bool],
     inout reads: ChunkSeq[u32]
 ) -> bool {
     if depth == MAX_SHAPE_DEPTH || id == none() {
@@ -351,17 +351,46 @@ fn scalar_tree(
     }
     let deeper = wrapping_add(depth, 1);
     if e.kind == EX_BINARY {
-        return scalar_tree(in ast, in world, e.b, deeper, inout reads)
-            && scalar_tree(in ast, in world, e.c, deeper, inout reads);
+        return scalar_tree(in ast, in world, e.b, deeper, in operators, inout reads)
+            && scalar_tree(in ast, in world, e.c, deeper, in operators, inout reads);
+    }
+    // A builtin call and its infix spelling must agree on purity before
+    // L0623 edits the expression. Only the checked binary opcode qualifies.
+    if e.kind == EX_CALL && operators.len() != 0 {
+        if list_len(in ast, e.c) != BINARY_ARITY
+            || expr_at(in ast, e.a).kind != EX_NAME
+            || !operators.try_get(world.l.ctx.world.expr_type_index(start, end)).unwrap_or(false)
+        {
+            return false;
+        }
+        for i in 0..BINARY_ARITY {
+            let a = arg(in ast, e.c, i);
+            if a.explicit
+                || list_len(in ast, a.projections) != 0
+                || !scalar_tree(in ast, in world, a.expr, deeper, in operators, inout reads)
+            {
+                return false;
+            }
+        }
+        return true;
     }
     e.kind == EX_UNARY
         && (ast_spells(in ast, e.a, in "!") || ast_spells(in ast, e.a, in "~"))
-        && scalar_tree(in ast, in world, e.b, deeper, inout reads)
+        && scalar_tree(in ast, in world, e.b, deeper, in operators, inout reads)
 }
 
 fn pure_scalar(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    combinator_scalar(in ast, in world, id, in ChunkSeq::new[bool]())
+}
+
+fn combinator_scalar(
+    in ast: Ast,
+    in world: LintWorld,
+    id: u32,
+    in operators: ChunkSeq[bool]
+) -> bool {
     let mut reads = ChunkSeq::new[u32]();
-    scalar_tree(in ast, in world, id, 0, inout reads)
+    scalar_tree(in ast, in world, id, 0, in operators, inout reads)
 }
 
 // A closed row alone cannot rule out mutation or divergence. Require
@@ -743,15 +772,9 @@ fn stale_block(
     block.b == none() || stale_expr(in ast, in world, block.b, in reads, deeper)
 }
 
-fn scan_loop(
-    in ast: Ast,
-    in world: LintWorld,
-    in tokens: Tokens,
-    in bytes: Slice[u8],
-    e: ExprNode,
-    fi: u64,
-    inout found: ChunkSeq[IdiomFinding]
-) {
+// The one-iteration proof is structural. Share it across both frontend
+// paths, keeping the typed stale-condition proof in the checked visitor.
+fn loop_children(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], e: ExprNode) -> (u32, u32) {
     let mut body = none();
     let mut condition = none();
     if e.kind == EX_LOOP && starts_with(in tokens, in bytes, e, in WHILE_WORD) {
@@ -768,13 +791,60 @@ fn scan_loop(
     } else if e.kind == EX_FOR && starts_with(in tokens, in bytes, e, in FOR_WORD) {
         body = e.c;
     }
-    if exits_iteration(in ast, body, 0)
+    (body, condition)
+}
+
+fn one_iteration(in ast: Ast, body: u32, condition: u32) -> bool {
+    exits_iteration(in ast, body, 0)
         && (condition == none() || !contains_continue(in ast, condition, 0))
-    {
+}
+
+pub fn compiler_flow_findings(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    let mut visited = ChunkSeq::new[bool]();
+    visited.resize(ast.exprs.len(), false);
+    let mut pending = ChunkSeq::new[u32]();
+    for fi in 0..ast.fns.len() {
+        pending.push(lint_fn_node(in ast, wrapping_u32(fi)).body);
+        while let Option::Some(id) = pending.pop() {
+            if visited.try_get(widen_u64(id)).unwrap_or(true) {
+                continue;
+            }
+            let _ = visited.try_set(widen_u64(id), true);
+            let e = expr_at(in ast, id);
+            push_children(in ast, e, inout pending);
+            if (e.kind == EX_LOOP || e.kind == EX_FOR)
+                && e.start < e.end
+                && widen_u64(e.end) <= bytes.len()
+            {
+                let (body, condition) = loop_children(in ast, in tokens, in bytes, e);
+                if one_iteration(in ast, body, condition) {
+                    emit_expr(inout found, LOOP_PROGRESS, fi, e, VARIANT_NEVER_LOOP);
+                }
+            }
+        }
+    }
+}
+
+fn scan_loop(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    let (body, condition) = loop_children(in ast, in tokens, in bytes, e);
+    if one_iteration(in ast, body, condition) {
         emit_expr(inout found, LOOP_PROGRESS, fi, e, VARIANT_NEVER_LOOP);
     } else if condition != none() {
         let mut reads = ChunkSeq::new[u32]();
-        if scalar_tree(in ast, in world, condition, 0, inout reads)
+        if scalar_tree(in ast, in world, condition, 0, in ChunkSeq::new[bool](), inout reads)
             && reads.len() != 0
             && stale_block(in ast, in world, body, in reads, 0)
         {
@@ -1104,7 +1174,12 @@ fn is_builtin_result(in ast: Ast, in world: LintWorld, ty: u32) -> bool {
 
 // Builtin Option/Result with scalar copy payloads and pure, non-diverging
 // arms whose evaluation count and effect row agree with unwrap_or / ok_or / map.
-fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8] {
+fn manual_combinator(
+    in ast: Ast,
+    in world: LintWorld,
+    e: ExprNode,
+    in operators: ChunkSeq[bool]
+) -> Option[u8] {
     if list_len(in ast, e.b) != wrapping_mul(TWO_ARMS, PAIR_WORDS) {
         return Option::None;
     }
@@ -1154,7 +1229,7 @@ fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8
                 && is_builtin_option(in ast, in world, result_ty)
                 && other.kind == EX_NAME
                 && ast_spells(in ast, other.a, in OPTION_NONE)
-                && pure_scalar(in ast, in world, some_arg)
+                && combinator_scalar(in ast, in world, some_arg, in operators)
                 && !(expr_at(in ast, some_arg).kind == EX_NAME
                     && expr_at(in ast, some_arg).a == p.a)
             {
@@ -1163,7 +1238,7 @@ fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8
             if other.kind == EX_NAME
                 && ast_spells(in ast, other.a, in OPTION_NONE)
                 && is_builtin_option(in ast, in world, result_ty)
-                && conditional_option(in ast, in world, body_id)
+                && conditional_option(in ast, in world, body_id, in operators)
             {
                 return Option::Some(VARIANT_AND_THEN);
             }
@@ -1187,7 +1262,7 @@ fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8
                 && is_builtin_result(in ast, in world, result_ty)
                 && expr_at(in ast, err_arg).kind == EX_NAME
                 && expr_at(in ast, err_arg).a == err_pat.a
-                && pure_scalar(in ast, in world, ok_arg)
+                && combinator_scalar(in ast, in world, ok_arg, in operators)
                 && !(expr_at(in ast, ok_arg).kind == EX_NAME && expr_at(in ast, ok_arg).a == p.a)
             {
                 return Option::Some(VARIANT_MAP);
@@ -1197,7 +1272,7 @@ fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8
                 && is_builtin_result(in ast, in world, result_ty)
                 && expr_at(in ast, err_arg).kind == EX_NAME
                 && expr_at(in ast, err_arg).a == err_pat.a
-                && conditional_result(in ast, in world, body)
+                && conditional_result(in ast, in world, body, in operators)
             {
                 return Option::Some(VARIANT_AND_THEN);
             }
@@ -1206,8 +1281,16 @@ fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8
     Option::None
 }
 
-fn conditional_result(in ast: Ast, in world: LintWorld, body: ExprNode) -> bool {
-    if body.kind != EX_IF || body.c == none() || !pure_scalar(in ast, in world, body.a) {
+fn conditional_result(
+    in ast: Ast,
+    in world: LintWorld,
+    body: ExprNode,
+    in operators: ChunkSeq[bool]
+) -> bool {
+    if body.kind != EX_IF
+        || body.c == none()
+        || !combinator_scalar(in ast, in world, body.a, in operators)
+    {
         return false;
     }
     let yes = unwrap_trivial_block(in ast, body.b);
@@ -1225,8 +1308,8 @@ fn conditional_result(in ast: Ast, in world: LintWorld, body: ExprNode) -> bool 
     );
     ok != none()
         && error != none()
-        && pure_scalar(in ast, in world, ok)
-        && pure_scalar(in ast, in world, error)
+        && combinator_scalar(in ast, in world, ok, in operators)
+        && combinator_scalar(in ast, in world, error, in operators)
 }
 
 const UNWRAP_HELPER: Str = "unwrap_or";
@@ -1757,9 +1840,17 @@ pub fn flow_replacement(
 
 // A direct conditional Option produces the callback result itself. Restrict
 // each arm to a pure Some expression or None and require both alternatives.
-fn conditional_option(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+fn conditional_option(
+    in ast: Ast,
+    in world: LintWorld,
+    id: u32,
+    in operators: ChunkSeq[bool]
+) -> bool {
     let body = expr_at(in ast, unwrap_trivial_block(in ast, id));
-    if body.kind != EX_IF || body.c == none() || !pure_scalar(in ast, in world, body.a) {
+    if body.kind != EX_IF
+        || body.c == none()
+        || !combinator_scalar(in ast, in world, body.a, in operators)
+    {
         return false;
     }
     let yes = unwrap_trivial_block(in ast, body.b);
@@ -1773,14 +1864,19 @@ fn conditional_option(in ast: Ast, in world: LintWorld, id: u32) -> bool {
     } else {
         return false;
     };
-    some != none() && pure_scalar(in ast, in world, some)
+    some != none() && combinator_scalar(in ast, in world, some, in operators)
 }
 
 // ------------------------------------------------------------------ L0632
 
-// Spans of checked primitive integer widening operations in Place IR, not
-// calls to equally named user helpers.
-fn widen_spans(in world: LintWorld, name: u32, body: ExprNode) -> ChunkSeq[u32] {
+// Collect both widening spans and resolved integer operator facts during
+// the same Place IR walk. User helpers lower to Call, never Binary.
+fn integer_spans(
+    in world: LintWorld,
+    name: u32,
+    body: ExprNode,
+    inout operators: ChunkSeq[bool]
+) -> ChunkSeq[u32] {
     let mut spans = ChunkSeq::new[u32]();
     let lifted = lifted_bodies(in world, body);
     for i in 0..world.l.program.fn_count() {
@@ -1792,11 +1888,16 @@ fn widen_spans(in world: LintWorld, name: u32, body: ExprNode) -> ChunkSeq[u32] 
             let b = world.l.program.block(wrapping_add(f.b0, j));
             for k in 0..b.ic {
                 let inst = world.l.program.inst(wrapping_add(b.i0, k));
-                if inst.op == Op::Unary
-                    && inst.s0 < inst.s1
-                    && inst.s0 >= widen_u64(body.start)
-                    && inst.s1 <= widen_u64(body.end)
+                if inst.s0 >= inst.s1
+                    || inst.s0 < widen_u64(body.start)
+                    || inst.s1 > widen_u64(body.end)
                 {
+                    continue;
+                }
+                if inst.op == Op::Binary && integer_operator(in world.l, inst) != 0 {
+                    let index = world.l.ctx.world.expr_type_index(inst.s0, inst.s1);
+                    let _ = operators.try_set(index, true);
+                } else if inst.op == Op::Unary {
                     let op = wrapping_u32(world.l.program.op(inst.a));
                     if world.l.ctx.names.spells(op, in WIDEN_U16.as_bytes())
                         || world.l.ctx.names.spells(op, in WIDEN_U32.as_bytes())
@@ -2977,6 +3078,8 @@ pub fn flow_findings(
     scan_test_blocks(in world, in tokens, in bytes, inout found);
     let mut skip_endian = ChunkSeq::new[bool]();
     skip_endian.resize(ast.exprs.len(), false);
+    let mut operators = ChunkSeq::new[bool]();
+    operators.resize(world.l.ctx.world.expr_types.len(), false);
     let mut stack = ChunkSeq::new[u32]();
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
@@ -2987,7 +3090,7 @@ pub fn flow_findings(
         let end = wrapping_add(start, facts.name_lens.try_get(fi).unwrap_or(0));
         let sym = world.l.ctx.names.lookup(in facts.blob[start..end]);
         let body = expr_at(in ast, f.body);
-        let spans = widen_spans(in world, sym, body);
+        let spans = integer_spans(in world, sym, body, inout operators);
         scan_test_attributes(in ast, in world, in tokens, in bytes, f, fi, inout found);
         stack.push(f.body);
         loop {
@@ -3038,7 +3141,12 @@ pub fn flow_findings(
             } else if e.kind == EX_MATCH
                 && token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_match()
             {
-                if let Option::Some(variant) = manual_combinator(in ast, in world, e) {
+                if let Option::Some(variant) = manual_combinator(
+                    in ast,
+                    in world,
+                    e,
+                    in operators
+                ) {
                     emit_expr(inout found, MANUAL_COMBINATOR, fi, e, variant);
                 }
             } else if e.kind == EX_BINARY
@@ -3118,6 +3226,20 @@ test {
             }
         }
         false
+    }
+
+    fn test_compiler_loops_preserve_continue_paths() -> bool {
+        let source = "fn exits() -> u64 { loop { return 1; } } fn conditional(c: bool) -> u64 { loop { if c { continue; } return 2; } }";
+        let lowered = lower_source(in source);
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let mut found = ChunkSeq::new[IdiomFinding]();
+        compiler_flow_findings(in lowered.ast, in tokens, in source.as_bytes(), inout found);
+        match found.try_get(0) {
+            Option::Some(item) =>
+                found.len() == 1 && item.code == LOOP_PROGRESS && item.function_index == 0,
+            Option::None => false,
+        }
     }
 
     fn test_l0604_never_loop_and_stale_while() -> bool {
@@ -3306,6 +3428,22 @@ test {
         );
         count_code(in found, VACUOUS_TEST) == 2
             && has_variant(in found, VACUOUS_TEST, VARIANT_EMPTY_TEST)
+    }
+
+    fn test_l0622_resolved_integer_calls_and_infix_agree() -> bool {
+        let calls = run_flow(
+            in "fn f(o:Option[u64],k:u64)->Option[u64] { match o { Option::Some(x)=>Option::Some(wrapping_add(k,wrapping_mul(x,2))), Option::None=>Option::None } } fn g(r:Result[u64,u64])->Result[u64,u64] { match r { Result::Ok(x)=>Result::Ok[u64,u64](bit_xor(x,1)), Result::Err(e)=>Result::Err[u64,u64](e) } }"
+        );
+        let shadow = run_flow(
+            in "fn bit_xor(a:u64,b:u64)->u64 { a } fn f(o:Option[u64])->Option[u64] { match o { Option::Some(x)=>Option::Some(bit_xor(x,1)), Option::None=>Option::None } }"
+        );
+        let partial = run_flow(
+            in "fn f(o:Option[u64],k:u64)->Option[u64] eff [Fail[RuntimeError]] { match o { Option::Some(x)=>Option::Some(wrapping_add(x,1/k)), Option::None=>Option::None } }"
+        );
+        count_code(in calls, MANUAL_COMBINATOR) == 2
+            && has_variant(in calls, MANUAL_COMBINATOR, VARIANT_MAP)
+            && count_code(in shadow, MANUAL_COMBINATOR) == 0
+            && count_code(in partial, MANUAL_COMBINATOR) == 0
     }
 
     fn test_l0622_manual_option_result_combinators() -> bool {

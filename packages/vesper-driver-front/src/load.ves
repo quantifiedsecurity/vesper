@@ -47,12 +47,14 @@ use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{k_lower};
 use @vesper-std/fs::walk::{Entries, entry_count, entry_start, entry_end, entry_kind, list_dir_path};
 use @vesper/cli-commands::{join, parent};
-use @vesper/driver::triple::{driver_target_os, is_freestanding, is_wasi_target, vsys_target_abi};
+use @vesper/driver::triple::{
+    driver_target_os, is_freestanding, is_wasi_target, vsys_target_abi, vsys_target_index
+};
 use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
 // `include_str` calls, expanded as the loader reads a module.
-use self::host::HostSession;
-use self::includes::{IncludeText, IoEnd, NOT_UTF8, expand_includes, push_decimal};
+use self::host::{HostSession, dh_set_vsys_target};
+use self::includes::{IncludeText, IoEnd, NOT_UTF8, expand_includes_mapped, push_decimal};
 use self::lossy::lossy;
 use self::winpath::{
     PREFIX_NONE, win_dependency_dir, win_dependency_shown, win_from_zero, win_has_root,
@@ -64,8 +66,9 @@ use self::front::{MACRO_CODE_NUMBER, MACRO_KEYWORD, MACRO_MESSAGE, macro_start};
 use self::assemble::{HOLE, PLACE, SugarOrigins, graph_parse_errors, no_sugar_origins};
 // The sugar of a graph whose modules do not all parse (#2529).
 use @vesper/check-names-packages::{
-    Assembly, assembly_begin_tests_bytes, assembly_failed_modules, assembly_parse_errors,
-    assembly_replace_parse_diagnostics, assembly_sugar_horizon, resolve_sugar_imports_bytes
+    Assembly, GraphKeys, graph_keys, assembly_begin_tests_bytes, assembly_failed_modules,
+    assembly_parse_errors, assembly_replace_parse_diagnostics, assembly_sugar_horizon,
+    resolve_sugar_imports_bytes
 };
 use @vesper/sugar::{sugar_expand_scoped_words};
 use @vesper/sugar::driver::{
@@ -102,9 +105,8 @@ fn max_depth() -> u64 {
     32
 }
 
-fn max_packages() -> u64 {
-    256
-}
+// Limit recursive call depth independently of the size of the graph.
+const MAX_ACTIVE_PACKAGES: u64 = 256;
 
 // The `.vsys` targets (`VSYS_TARGETS`): 5 stands for none.
 fn target_count() -> u64 {
@@ -136,9 +138,14 @@ struct Ld {
     // Per package: name (start, end), canonical directory (start, end),
     // version (start, end).
     pkgs: ChunkSeq[u64],
+    directories: GraphKeys,
+    package_names: GraphKeys,
     // Dependencies (package, name start, name end, package index), in the
     // order they are added.
     deps: ChunkSeq[u64],
+    // Row offsets by declaring package, including late catalog edges.
+    dep_rows: ChunkSeq[ChunkSeq[u64]],
+    opt_rows: ChunkSeq[ChunkSeq[u64]],
     // Dependency rows resolved by the standard catalog without a manifest declaration.
     implicit_standard: ChunkSeq[u64],
     // Optional dependencies (package, name start, name end).
@@ -187,7 +194,10 @@ struct Ld {
     lint_path: ChunkSeq[u8],
     lint_module: u64,
     lint_manifest: ChunkSeq[u8],
+    lint_authored: ChunkSeq[u8],
+    lint_includes: ChunkSeq[u64],
     lint_source_budget: u64,
+    lint_graph_budget: u64,
     lint_source_too_large: bool,
 }
 
@@ -556,7 +566,7 @@ fn read_text_with_budget(
     in path: Slice[u8],
     budget: u64
 ) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
-    if budget != 0 && l.t.len() > max_lint_package_text_bytes() {
+    if budget != 0 && l.t.len() > l.lint_graph_budget {
         l.failed = true;
         l.lint_source_too_large = true;
         return ChunkSeq::new[u8]();
@@ -933,7 +943,7 @@ fn is_module_segment(in s: Slice[u8]) -> bool {
 
 // ---------------------------------------------------------- targets
 
-fn target_triple(t: u64) -> Str {
+pub fn target_triple(t: u64) -> Str {
     if t == 0 {
         "x86_64-unknown-linux-gnu"
     } else if t == 1 {
@@ -1314,6 +1324,16 @@ fn load_standard_root(inout l: Ld) eff [Ffi[StdFs]] {
     l.standard_root_known = true;
 }
 
+fn add_dependency(inout l: Ld, owner: u64, start: u64, end: u64, dep: u64) {
+    if let Option::Some(rows) = l.dep_rows.try_get_mut(owner) {
+        rows.push(l.deps.len());
+    }
+    l.deps.push(owner);
+    l.deps.push(start);
+    l.deps.push(end);
+    l.deps.push(dep);
+}
+
 fn standard_dep_declared(
     in l: Ld,
     in manifest: LoadedManifest,
@@ -1328,17 +1348,16 @@ fn standard_dep_declared(
             return true;
         }
     }
-    for k in 0..l.deps.len() / DEP {
-        let row = wrapping_mul(k, DEP);
-        if w(in l.deps.as_slice(), row) == owner
-            && same_text(
+    if let Option::Some(edges) = l.dep_rows.try_get(owner) {
+        for row in edges.as_slice() {
+            if same_text(
                 in l,
                 w(in l.deps.as_slice(), wrapping_add(row, DEP_NAME)),
                 w(in l.deps.as_slice(), wrapping_add(row, DEP_NAME_END)),
                 in name
-            )
-        {
-            return true;
+            ) {
+                return true;
+            }
         }
     }
     false
@@ -1515,10 +1534,7 @@ fn load_standard_imports(
             }
             let (start, end) = keep(inout l, in source[start..end]);
             l.implicit_standard.push(l.deps.len() / DEP);
-            l.deps.push(owner);
-            l.deps.push(start);
-            l.deps.push(end);
-            l.deps.push(dep);
+            add_dependency(inout l, owner, start, end, dep);
         }
     }
 }
@@ -1532,7 +1548,7 @@ fn package(
     in dir: Slice[u8],
     in shown: Slice[u8]
 ) -> u64 eff [Ffi[StdFs]] {
-    if l.lint_source_budget != 0 && l.t.len() > max_lint_package_text_bytes() {
+    if l.lint_source_budget != 0 && l.t.len() > l.lint_graph_budget {
         l.failed = true;
         l.lint_source_too_large = true;
         return NO_PACKAGE;
@@ -1547,11 +1563,11 @@ fn package(
     let np = l.pkgs.len() / PKG;
     // A cycle is a manifest error: the names from the repeated package on,
     // then its name again.
-    for k in 0..l.stack.len() {
-        let p = w(in l.stack.as_slice(), k);
-        let cs = w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_CANON));
-        let ce = w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_CANON_END));
-        if same_text(in l, cs, ce, in canon.as_slice()) {
+    if let Option::Some(p) = l.directories.find_row(in canon.as_slice()) {
+        for k in 0..l.stack.len() {
+            if w(in l.stack.as_slice(), k) != p {
+                continue;
+            }
             let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
             message.extend(in "package dependency cycle: ".as_bytes());
             for j in k..l.stack.len() {
@@ -1565,19 +1581,13 @@ fn package(
             manifest_error(inout l, in shown, CYCLE, in message.as_slice());
             return NO_PACKAGE;
         }
+        return p;
     }
-    for p in 0..np {
-        let cs = w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_CANON));
-        let ce = w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_CANON_END));
-        if same_text(in l, cs, ce, in canon.as_slice()) {
-            return p;
-        }
-    }
-    if np >= max_packages() {
+    if l.stack.len() >= MAX_ACTIVE_PACKAGES {
         let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
         message.extend(in "more than ".as_bytes());
-        push_decimal(inout message, max_packages());
-        message.extend(in " packages".as_bytes());
+        push_decimal(inout message, MAX_ACTIVE_PACKAGES);
+        message.extend(in " packages on one dependency path".as_bytes());
         fail_with(inout l, in message.as_slice());
         return 0;
     }
@@ -1649,27 +1659,23 @@ fn package(
     let name_seq = copy(in ms, na, ne);
     let name = name_seq.as_slice();
     // A package loaded from two directories is a manifest error.
-    for p in 0..np {
-        let s0 = w(in l.pkgs.as_slice(), wrapping_mul(p, PKG));
-        let e0 = w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_NAME_END));
-        if same_text(in l, s0, e0, in name) {
-            let other = tx(
-                in l,
-                w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_SHOWN)),
-                w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_SHOWN_END))
-            );
-            let here = display(in shown);
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            message.extend(in "package ".as_bytes());
-            message.extend(in name);
-            message.extend(in " is loaded from two directories (".as_bytes());
-            message.extend(in other.as_slice());
-            message.extend(in " and ".as_bytes());
-            message.extend(in here.as_slice());
-            message.extend(in ")".as_bytes());
-            manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
-            return NO_PACKAGE;
-        }
+    if let Option::Some(p) = l.package_names.find_row(in name) {
+        let other = tx(
+            in l,
+            w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_SHOWN)),
+            w(in l.pkgs.as_slice(), wrapping_add(wrapping_mul(p, PKG), PKG_SHOWN_END))
+        );
+        let here = display(in shown);
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in "package ".as_bytes());
+        message.extend(in name);
+        message.extend(in " is loaded from two directories (".as_bytes());
+        message.extend(in other.as_slice());
+        message.extend(in " and ".as_bytes());
+        message.extend(in here.as_slice());
+        message.extend(in ")".as_bytes());
+        manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+        return NO_PACKAGE;
     }
     let index = np;
     if index == ROOT_PACKAGE {
@@ -1818,9 +1824,22 @@ fn package(
         // The loader expands a module's `include_str` calls as it reads it
         // (`packages::expand_includes`); a call it rejects ends the load
         // with the module's path and the call's error.
-        let mut text = match expand_includes(in dir, in read.as_slice(), l.windows) {
+        let capture = l.lint_source_budget > MAX_LINT_GRAPH_BYTES
+            && l.lint_module == l.mods.len() / MODULE;
+        let mut text = match expand_includes_mapped(
+            in dir,
+            in read.as_slice(),
+            l.windows,
+            capture,
+            inout l.lint_includes
+        ) {
             IncludeText::NoIncludes => read,
-            IncludeText::IncludesExpanded(t) => t,
+            IncludeText::IncludesExpanded(t) => {
+                if capture {
+                    l.lint_authored = read;
+                }
+                t
+            },
             IncludeText::IncludeRejected(why) => {
                 fail_at(inout l, in path_seq.as_slice(), in why.as_slice());
                 return 0;
@@ -1829,6 +1848,10 @@ fn package(
         match prepare_for_compilation(in text.as_slice(), DEFAULT_SEARCH_BUDGET) {
             Preparation::OrdinarySource => {},
             Preparation::CheckedExecutable(erased) => {
+                if capture {
+                    // No composite map for contract erasure plus includes.
+                    l.lint_includes.clear();
+                }
                 text.truncate(0);
                 text.extend(in erased.as_bytes());
             },
@@ -2110,6 +2133,10 @@ fn package(
     let (ss0, se0) = keep(inout l, in shown_text.as_slice());
     l.pkgs.push(ss0);
     l.pkgs.push(se0);
+    l.directories.index_row(in canon.as_slice(), index);
+    l.package_names.index_row(in name, index);
+    l.dep_rows.push(sink ChunkSeq::new[u64]());
+    l.opt_rows.push(sink ChunkSeq::new[u64]());
     l.stack.push(index);
     // The dependencies, in name order; optional ones are not loaded.
     let ndep = rd(in ms, inout at);
@@ -2123,6 +2150,9 @@ fn package(
         let dep_name = dep_seq.as_slice();
         if optional {
             let (ks, ke) = keep(inout l, in dep_name);
+            if let Option::Some(rows) = l.opt_rows.try_get_mut(index) {
+                rows.push(l.opts.len());
+            }
             l.opts.push(index);
             l.opts.push(ks);
             l.opts.push(ke);
@@ -2199,10 +2229,7 @@ fn package(
             continue;
         }
         let (ks, ke) = keep(inout l, in dep_name);
-        l.deps.push(index);
-        l.deps.push(ks);
-        l.deps.push(ke);
-        l.deps.push(d);
+        add_dependency(inout l, index, ks, ke, d);
     }
     load_standard_imports(inout s, inout l, in lm, index, first_module, end_module);
     l.stack.truncate(wrapping_sub(l.stack.len(), 1));
@@ -2298,47 +2325,21 @@ fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
                 w(in l.pkgs.as_slice(), at)..w(in l.pkgs.as_slice(), wrapping_add(at, PKG_NAME_END))
             ]
         );
-        let mut n: u64 = 0;
-        for k in 0..l.deps.len() / DEP {
-            if w(in l.deps.as_slice(), wrapping_mul(k, DEP)) == p {
-                n = wrapping_add(n, 1);
+        if let Option::Some(edges) = l.dep_rows.try_get(p) {
+            put(inout o, edges.len());
+            for a in edges.as_slice() {
+                let start = w(in l.deps.as_slice(), a +% DEP_NAME);
+                let end = w(in l.deps.as_slice(), a +% DEP_NAME_END);
+                put_str(inout o, in t[start..end]);
+                put(inout o, w(in l.deps.as_slice(), a +% DEP_INDEX));
             }
         }
-        put(inout o, n);
-        for k in 0..l.deps.len() / DEP {
-            let a = wrapping_mul(k, DEP);
-            if w(in l.deps.as_slice(), a) == p {
-                put_str(
-                    inout o,
-                    in t[
-                        w(in l.deps.as_slice(), wrapping_add(a, DEP_NAME))..w(
-                            in l.deps.as_slice(),
-                            wrapping_add(a, NAMED_END)
-                        )
-                    ]
-                );
-                put(inout o, w(in l.deps.as_slice(), wrapping_add(a, DEP_INDEX)));
-            }
-        }
-        n = 0;
-        for k in 0..l.opts.len() / NAMED {
-            if w(in l.opts.as_slice(), wrapping_mul(k, NAMED)) == p {
-                n = wrapping_add(n, 1);
-            }
-        }
-        put(inout o, n);
-        for k in 0..l.opts.len() / NAMED {
-            let a = wrapping_mul(k, NAMED);
-            if w(in l.opts.as_slice(), a) == p {
-                put_str(
-                    inout o,
-                    in t[
-                        w(in l.opts.as_slice(), wrapping_add(a, NAMED_START))..w(
-                            in l.opts.as_slice(),
-                            wrapping_add(a, NAMED_END)
-                        )
-                    ]
-                );
+        if let Option::Some(options) = l.opt_rows.try_get(p) {
+            put(inout o, options.len());
+            for a in options.as_slice() {
+                let start = w(in l.opts.as_slice(), a +% NAMED_START);
+                let end = w(in l.opts.as_slice(), a +% NAMED_END);
+                put_str(inout o, in t[start..end]);
             }
         }
     }
@@ -3494,13 +3495,17 @@ fn has_module(in modules: ChunkSeq[u64], m: u64) -> bool {
 }
 
 // This is the exact source of the selected module before sugar expansion.
-// Never match lint spans against loader rewrites such as `include_str`.
+// Require the authored bytes from this exact load. The diagnostic-only
+// include map never authorizes a contract, sugar or edit overlay.
 fn lint_source_matches(in l: Ld, in g: Sg, in expected: Slice[u8]) -> bool {
     let m = l.lint_module;
     if m >= l.mods.len() / MODULE {
         return false;
     }
     let r = w(in g.row_of.as_slice(), m);
+    if l.lint_includes.len() != 0 {
+        return r == NO_ROW && eq(in l.lint_authored.as_slice(), in expected);
+    }
     if r != NO_ROW {
         return same_text(
             in l,
@@ -3520,15 +3525,14 @@ fn lint_import_path(in l: Ld, module: u64, in name: Slice[u8]) -> ChunkSeq[u8] {
     if pkg == ROOT_PACKAGE {
         path.extend(in "self".as_bytes());
     } else {
-        for k in 0..l.deps.len() / DEP {
-            let dep = wrapping_mul(k, DEP);
-            if w(in l.deps.as_slice(), dep) == ROOT_PACKAGE
-                && w(in l.deps.as_slice(), wrapping_add(dep, DEP_INDEX)) == pkg
-            {
-                let s = w(in l.deps.as_slice(), wrapping_add(dep, DEP_NAME));
-                let e = w(in l.deps.as_slice(), wrapping_add(dep, DEP_NAME_END));
-                path.extend(in l.t[s..e]);
-                break;
+        if let Option::Some(edges) = l.dep_rows.try_get(ROOT_PACKAGE) {
+            for dep in edges.as_slice() {
+                if w(in l.deps.as_slice(), dep +% DEP_INDEX) == pkg {
+                    let s = w(in l.deps.as_slice(), wrapping_add(dep, DEP_NAME));
+                    let e = w(in l.deps.as_slice(), wrapping_add(dep, DEP_NAME_END));
+                    path.extend(in l.t[s..e]);
+                    break;
+                }
             }
         }
         if path.len() == 0 {
@@ -3581,17 +3585,16 @@ fn catalog_package_present(in l: Ld, in name: Slice[u8]) -> bool {
     if eq(in root.as_slice(), in name) {
         return true;
     }
-    for k in 0..l.deps.len() / DEP {
-        let row = wrapping_mul(k, DEP);
-        if w(in l.deps.as_slice(), row) == ROOT_PACKAGE
-            && same_text(
+    if let Option::Some(edges) = l.dep_rows.try_get(ROOT_PACKAGE) {
+        for row in edges.as_slice() {
+            if same_text(
                 in l,
                 w(in l.deps.as_slice(), wrapping_add(row, DEP_NAME)),
                 w(in l.deps.as_slice(), wrapping_add(row, DEP_NAME_END)),
                 in name
-            )
-        {
-            return true;
+            ) {
+                return true;
+            }
         }
     }
     false
@@ -3704,6 +3707,7 @@ fn append_lint_catalog(
 ) eff [Ffi[StdFs]] {
     let os = copy(in l.os.as_slice(), 0, l.os.len());
     let mut catalog = new_ld(l.wasi, false, sink os, l.windows);
+    catalog.host = l.host;
     catalog.freestanding = l.freestanding;
     catalog.lint_source_budget = l.lint_source_budget;
     catalog.standard_profile = dev_version.len() == 0;
@@ -4014,10 +4018,7 @@ fn load_dev_edges(
         {
             return false;
         }
-        l.deps.push(ROOT_PACKAGE);
-        l.deps.push(ns);
-        l.deps.push(ne);
-        l.deps.push(id);
+        add_dependency(inout l, ROOT_PACKAGE, ns, ne, id);
     }
     true
 }
@@ -4066,10 +4067,7 @@ fn load_suite(
     let at = wrapping_mul(host, PKG);
     let start = w(in l.pkgs.as_slice(), at);
     let end = w(in l.pkgs.as_slice(), wrapping_add(at, PKG_NAME_END));
-    l.deps.push(ROOT_PACKAGE);
-    l.deps.push(start);
-    l.deps.push(end);
-    l.deps.push(host);
+    add_dependency(inout l, ROOT_PACKAGE, start, end, host);
     load_dev_edges(inout s, inout l, in root)
 }
 
@@ -4095,6 +4093,16 @@ fn lint_graph(
     // including per-target .vsys imports and statically linked objects.
     // Their presence alone neither uses nor invalidates a host capability.
     result.manifest.extend(in l.lint_manifest.as_slice());
+    if l.lint_includes.len() != 0 {
+        let file = file_of(in l, caller);
+        result
+            .included_text = tx(
+                in l,
+                file_field(in l, file, FILE_TEXT),
+                file_field(in l, file, FILE_TEXT_END)
+            );
+        result.include_sites.extend(in l.lint_includes.as_slice());
+    }
     if g.decls.len() == 0 {
         return Option::Some(result);
     }
@@ -4301,7 +4309,7 @@ fn host_arch_name() -> Str {
 // The source-directory OS of a build for `target` (the host without `has_target`,
 // @vesper/driver's `driver_target_os`), or `None` on a host whose OS is
 // none of the `.vsys` targets'.
-fn source_os(has_target: bool, in target: Slice[u8]) -> Option[ChunkSeq[u8]] {
+pub fn source_os(has_target: bool, in target: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let os_name = driver_target_os(has_target, in target, in host_os_name().as_bytes());
     if os_name.len() == 0 {
         Option::None
@@ -4324,6 +4332,37 @@ fn host_vsys_target() -> u64 {
     no_target()
 }
 
+// On a WebAssembly host with no explicit target, source_os selects Linux
+// and Bridge uses the x86_64 Linux descriptor. Register the same descriptor's
+// foreign types during assembly, before resolving imports from dependencies.
+const REFERENCE_VSYS_TARGET: u64 = 0;
+
+fn selected_vsys_target(host: u64, wasm: bool, has_target: bool, in target: Slice[u8]) -> u64 {
+    if has_target {
+        if let Option::Some(selected) = vsys_target_index(in target) {
+            return widen_u64(selected);
+        }
+    } else if wasm && host == no_target() {
+        return REFERENCE_VSYS_TARGET;
+    }
+    host
+}
+
+test {
+    fn test_descriptor_target_matches_source_and_bridge() -> bool {
+        let empty = "".as_bytes();
+        let macos = "aarch64-apple-darwin".as_bytes();
+        let reference = selected_vsys_target(no_target(), true, false, in empty);
+        let explicit = selected_vsys_target(no_target(), true, true, in macos);
+        eq(in target_triple(reference).as_bytes(), in "x86_64-unknown-linux-gnu".as_bytes())
+            && eq(in target_triple(explicit).as_bytes(), in macos)
+            && selected_vsys_target(3, false, false, in empty) == 3
+            && selected_vsys_target(no_target(), false, false, in empty) == no_target()
+            && selected_vsys_target(no_target(), true, true, in "wasm32-wasip2".as_bytes())
+                == no_target()
+    }
+}
+
 // An empty read for a build on `os` (`wasi` for a wasm target).
 fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows: bool) -> Ld {
     Ld {
@@ -4341,7 +4380,11 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         failed: false,
         t: ChunkSeq::new[u8](),
         pkgs: ChunkSeq::new[u64](),
+        directories: graph_keys(),
+        package_names: graph_keys(),
         deps: ChunkSeq::new[u64](),
+        dep_rows: ChunkSeq::new[ChunkSeq[u64]](),
+        opt_rows: ChunkSeq::new[ChunkSeq[u64]](),
         implicit_standard: ChunkSeq::new[u64](),
         opts: ChunkSeq::new[u64](),
         foreign: ChunkSeq::new[u64](),
@@ -4363,7 +4406,10 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         lint_path: ChunkSeq::new[u8](),
         lint_module: NO_ROW,
         lint_manifest: ChunkSeq::new[u8](),
+        lint_authored: ChunkSeq::new[u8](),
+        lint_includes: ChunkSeq::new[u64](),
         lint_source_budget: 0,
+        lint_graph_budget: MAX_LINT_GRAPH_BYTES,
         lint_source_too_large: false,
     }
 }
@@ -4719,11 +4765,25 @@ fn read_graph_internal(
     };
     let wasi = is_wasi_target(has_target, in target);
     let mut l = new_ld(wasi, include_tests, sink os_bytes, windows);
+    l.host = selected_vsys_target(l.host, os() == OS_WASM, has_target, in target);
+    dh_set_vsys_target(
+        inout s,
+        if l.host == no_target() {
+            REFERENCE_VSYS_TARGET
+        } else {
+            l.host
+        }
+    );
     l.freestanding = has_target && is_freestanding(in target);
     l.overlays = overlays;
     l.script_path = copy(in script_path, 0, script_path.len());
     l.lint_path = copy(in lint_path, 0, lint_path.len());
     l.lint_source_budget = source_budget;
+    // Read-only lint can use the frontend report budget for the assembled
+    // graph. Edit replay and catalog discovery retain their smaller ceilings.
+    if source_budget > MAX_LINT_GRAPH_BYTES {
+        l.lint_graph_budget = source_budget;
+    }
     // The root's shown path is the input as `Path::components` reads it.
     let shown = if l.windows {
         win_to_zero(in input)
@@ -4752,8 +4812,8 @@ fn read_graph_internal(
     if l.failed {
         return GraphRead::GraphLoadFailed(l.error);
     }
-    if source_budget != 0 && l.t.len() > max_lint_package_text_bytes() {
-        return GraphRead::GraphHandedBack;
+    if source_budget != 0 && l.t.len() > l.lint_graph_budget {
+        return GraphRead::GraphSourceLimit;
     }
     let tests_package = if l.tests {
         ROOT_PACKAGE

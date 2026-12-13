@@ -24,7 +24,9 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, Types};
-use @vesper/check-data::util::{add, n32, put_text_words, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, n32, push_sort_word, put_text_words, stable_name_order, text_less, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-pact::{
     MonoDiags, MonoPlan, mono_diags_new, session_is_ok, session_mono_plan, session_open
 };
@@ -234,49 +236,52 @@ fn enc_ast_type(inout e: Enc, in a: Ast, t: u32) -> u64 {
             args.push(arg);
         }
         words.push(TYPE_WORD_TUPLE);
-    } else if n.kind == TYPE_ROW {
-        // As `enc_type`'s rows: the written instances, then the tail.
-        let row = a.effects
-            .get_or(idx_from_raw[EffectsNode](n.a), EffectsNode { instances: 0, tail: none() });
-        let mut effects = ChunkSeq::new[u64]();
-        for i in 0..list_len(in a, row.instances) {
-            let eff = a.effect_nodes.get_or(
-                idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
-                EffectNode { label: none(), name: none(), args: 0 }
-            );
-            let mut eff_args = ChunkSeq::new[u64]();
-            for j in 0..list_len(in a, eff.args) {
-                let arg = enc_ast_type(inout e, in a, list_at(in a, eff.args, j));
-                eff_args.push(arg);
-            }
-            if eff.label == none() {
-                effects.push(0);
-            } else {
-                let label_text = name_text(in a, eff.label);
-                let label = enc_name(inout e, label_text.as_bytes());
-                effects.push(add(label, 1));
-            }
-            let name_text_of = name_text(in a, eff.name);
-            let name = enc_name(inout e, name_text_of.as_bytes());
-            effects.push(name);
-            effects.push(eff_args.len());
-            effects.extend(in eff_args.as_slice());
-        }
-        words.push(TYPE_WORD_ROW);
-        words.push(list_len(in a, row.instances));
-        words.extend(in effects.as_slice());
-        if row.tail == none() {
-            words.push(0);
-        } else {
-            let tail_text = name_text(in a, row.tail);
-            let tail = enc_name(inout e, tail_text.as_bytes());
-            words.push(add(tail, 1));
-        }
-        let at = e.type_count;
-        e.type_count = add(at, 1);
-        e.types.extend(in words.as_slice());
-        return at;
     } else {
+        if n.kind == TYPE_ROW {
+            // As `enc_type`'s rows: the written instances, then the tail.
+            let row = a.effects.get_or(
+                idx_from_raw[EffectsNode](n.a),
+                EffectsNode { instances: 0, tail: none() }
+            );
+            let mut effects = ChunkSeq::new[u64]();
+            for i in 0..list_len(in a, row.instances) {
+                let eff = a.effect_nodes.get_or(
+                    idx_from_raw[EffectNode](list_at(in a, row.instances, i)),
+                    EffectNode { label: none(), name: none(), args: 0 }
+                );
+                let mut eff_args = ChunkSeq::new[u64]();
+                for j in 0..list_len(in a, eff.args) {
+                    let arg = enc_ast_type(inout e, in a, list_at(in a, eff.args, j));
+                    eff_args.push(arg);
+                }
+                if eff.label == none() {
+                    effects.push(0);
+                } else {
+                    let label_text = name_text(in a, eff.label);
+                    let label = enc_name(inout e, label_text.as_bytes());
+                    effects.push(add(label, 1));
+                }
+                let name_text_of = name_text(in a, eff.name);
+                let name = enc_name(inout e, name_text_of.as_bytes());
+                effects.push(name);
+                effects.push(eff_args.len());
+                effects.extend(in eff_args.as_slice());
+            }
+            words.push(TYPE_WORD_ROW);
+            words.push(list_len(in a, row.instances));
+            words.extend(in effects.as_slice());
+            if row.tail == none() {
+                words.push(0);
+            } else {
+                let tail_text = name_text(in a, row.tail);
+                let tail = enc_name(inout e, tail_text.as_bytes());
+                words.push(add(tail, 1));
+            }
+            let at = e.type_count;
+            e.type_count = add(at, 1);
+            e.types.extend(in words.as_slice());
+            return at;
+        }
         e.failed = true;
         return 0;
     }
@@ -322,19 +327,6 @@ fn words_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
 
 // ---------------------------------------------------------------- the module
 
-fn text_less(x: Slice[u8], y: Slice[u8]) -> bool {
-    let n = if x.len() < y.len() { x.len() } else { y.len() };
-    for i in 0..n {
-        let p = x.try_get(i).unwrap_or(0);
-        let q = y.try_get(i).unwrap_or(0);
-        if p != q {
-            return p < q;
-        }
-    }
-    x.len() < y.len()
-}
-
-// Whether function node `x` sorts before function node `y` by name.
 fn same_text(x: Slice[u8], y: Slice[u8]) -> bool {
     if x.len() != y.len() {
         return false;
@@ -347,28 +339,10 @@ fn same_text(x: Slice[u8], y: Slice[u8]) -> bool {
     true
 }
 
-// The inherent impl that function `f` is a method of: its node, or `NONE32`.
-fn impl_of(in a: Ast, f: u32) -> u32 {
-    for i in 0..a.m_items.len() {
-        let item = item_at(in a, u32_at(in a.m_items, i));
-        if item.kind != ITEM_IMPL {
-            continue;
-        }
-        let imp = impl_at(in a, item.node);
-        for j in 0..list_len(in a, imp.methods) {
-            if list_at(in a, imp.methods, j) == f {
-                return item.node;
-            }
-        }
-    }
-    NONE32
-}
-
 // The name the plan gives function `f`: `Type::method` for a method of an
 // inherent impl (`collect_mono_funcs`), else its own.
-fn plan_name(in a: Ast, f: u32) -> String {
+fn plan_name(in a: Ast, f: u32, imp: u32) -> String {
     let node = fn_at(in a, f);
-    let imp = impl_of(in a, f);
     if imp == NONE32 {
         return name_text(in a, node.name);
     }
@@ -376,9 +350,8 @@ fn plan_name(in a: Ast, f: u32) -> String {
 }
 
 // The type parameters of function `f` in the plan: its impl's, then its own.
-fn plan_generics(in a: Ast, f: u32) -> ChunkSeq[u32] {
+fn plan_generics(in a: Ast, f: u32, imp: u32) -> ChunkSeq[u32] {
     let mut ids = ChunkSeq::new[u32]();
-    let imp = impl_of(in a, f);
     if imp != NONE32 {
         let leading = impl_at(in a, imp).generics;
         for g in 0..list_len(in a, leading) {
@@ -390,12 +363,6 @@ fn plan_generics(in a: Ast, f: u32) -> ChunkSeq[u32] {
         ids.push(list_at(in a, own, g));
     }
     ids
-}
-
-fn fn_name_less(in a: Ast, x: u32, y: u32) -> bool {
-    let p = plan_name(in a, x);
-    let q = plan_name(in a, y);
-    text_less(p.as_bytes(), q.as_bytes())
 }
 
 fn item_at(in a: Ast, id: u32) -> ItemNode {
@@ -421,11 +388,27 @@ fn trait_ref_at(in a: Ast, id: u32) -> TraitRefNode {
     )
 }
 
-// The functions of the module and the methods of its inherent impls, by plan
-// name (`collect_mono_funcs` is a `BTreeMap`), or `None` for an impl whose
-// type is not a named type.
-fn sorted_functions(in a: Ast) -> Option[ChunkSeq[u32]] {
-    let mut all = ChunkSeq::new[u32]();
+// Positions in order are Pact function numbers. Its values are indices
+// into ids and offsets in declaration order. Owners are indexed by FnNode
+// so all references to one method use the first declaring impl.
+struct PlanFunctions {
+    ids: ChunkSeq[u32],
+    owners: ChunkSeq[u32],
+    names: ChunkSeq[u8],
+    offsets: ChunkSeq[u64],
+    order: ChunkSeq[u64]
+}
+
+fn plan_function(in fns: PlanFunctions, position: u64) -> u32 {
+    u32_at(in fns.ids, u64_at(in fns.order, position))
+}
+
+// Qualify each name once. Looking up an impl in the comparison loop used
+// to walk every module item for every pair of functions.
+fn sorted_functions(in a: Ast) -> Option[PlanFunctions] {
+    let mut ids = ChunkSeq::new[u32]();
+    let mut owners = ChunkSeq::new[u32]();
+    owners.resize(a.fns.len(), NONE32);
     for i in 0..a.m_items.len() {
         let item = item_at(in a, u32_at(in a.m_items, i));
         if item.kind == ITEM_IMPL {
@@ -434,53 +417,140 @@ fn sorted_functions(in a: Ast) -> Option[ChunkSeq[u32]] {
                 return Option::None;
             }
             for j in 0..list_len(in a, imp.methods) {
-                all.push(list_at(in a, imp.methods, j));
+                let method = list_at(in a, imp.methods, j);
+                if w(method) >= owners.len() {
+                    return Option::None;
+                }
+                if u32_at(in owners, w(method)) == NONE32 {
+                    let _ = owners.try_set(w(method), item.node);
+                }
+                ids.push(method);
             }
         }
         if item.kind == ITEM_FN {
-            all.push(item.node);
-        }
-    }
-    // Selection by name: the smallest unused function each round.
-    let mut used = ChunkSeq::new[bool]();
-    for _ in 0..all.len() {
-        used.push(false);
-    }
-    let mut fns = ChunkSeq::new[u32]();
-    for _ in 0..all.len() {
-        let mut best = NONE64;
-        for k in 0..all.len() {
-            if used.try_get(k).unwrap_or(true) {
-                continue;
+            if w(item.node) >= owners.len() {
+                return Option::None;
             }
-            if best == NONE64 || fn_name_less(in a, u32_at(in all, k), u32_at(in all, best)) {
-                best = k;
-            }
+            ids.push(item.node);
         }
-        if best == NONE64 {
-            break;
-        }
-        let ok = used.try_set(best, true);
-        fns.push(u32_at(in all, best));
     }
-    Option::Some(fns)
+    let mut names = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::new[u64]();
+    for id in ids.as_slice() {
+        offsets.push(names.len());
+        let name = plan_name(in a, id, u32_at(in owners, w(id)));
+        names.extend(in name.as_bytes());
+    }
+    offsets.push(names.len());
+    let order = stable_name_order(in names.as_slice(), in offsets.as_slice(), ids.len());
+    Option::Some(PlanFunctions { ids, owners, names, offsets, order })
 }
 
-// The index of the function named like `text`, or NONE64.
-fn function_named(in a: Ast, in fns: ChunkSeq[u32], in text: ChunkSeq[u8]) -> u64 {
-    for i in 0..fns.len() {
-        let name = plan_name(in a, u32_at(in fns, i));
-        if same_text(name.as_bytes(), text.as_slice()) {
-            return i;
+// Lower bound, preserving the first match when several entries share a name.
+fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = fns.order.len();
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) / 2);
+        let at = u64_at(in fns.order, mid);
+        let start = u64_at(in fns.offsets, at);
+        let end = u64_at(in fns.offsets, at +% 1);
+        if text_less(in fns.names[start..end], in text) {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < fns.order.len() {
+        let at = u64_at(in fns.order, lo);
+        let start = u64_at(in fns.offsets, at);
+        let end = u64_at(in fns.offsets, at +% 1);
+        if fns.names[start..end].eq(in text) {
+            return lo;
         }
     }
     NONE64
 }
 
+// Arena rows grouped by source start. Insert backwards so equal spans retain
+// the first match in arena order. Always check both endpoints on lookup.
+struct SpanRows {
+    heads: ChunkSeq[u64],
+    next: ChunkSeq[u64]
+}
+
+fn span_rows(count: u64) -> SpanRows {
+    let mut size: u64 = 1;
+    while size < count {
+        size = size +% size;
+    }
+    let mut heads = ChunkSeq::with_capacity[u64](size);
+    heads.resize(size, NONE64);
+    let mut next = ChunkSeq::with_capacity[u64](count);
+    next.resize(count, NONE64);
+    SpanRows { heads, next }
+}
+
+fn first_row(in rows: SpanRows, start: u64) -> u64 {
+    u64_at(in rows.heads, start & (rows.heads.len() -% 1))
+}
+
+fn prepend(inout rows: SpanRows, start: u64, index: u64) {
+    let head = first_row(in rows, start);
+    let bucket = start & (rows.heads.len() -% 1);
+    let _ = rows.next.try_set(index, head);
+    let _ = rows.heads.try_set(bucket, index);
+}
+
+struct PlanSpans {
+    answers: SpanRows,
+    calls: SpanRows,
+    typed: SpanRows,
+    callees: ChunkSeq[u8]
+}
+
+fn plan_spans(in ck: Ck, in a: Ast) -> PlanSpans {
+    let count = ck.answers.len() / ANSWER_WIDTH;
+    let mut answers = span_rows(count);
+    for offset in 0..count {
+        let i = count -% 1 -% offset;
+        let start = u64_at(in ck.answers, i *% ANSWER_WIDTH +% ANSWER_START);
+        prepend(inout answers, start, i);
+    }
+    let mut calls = span_rows(a.exprs.len());
+    let mut callees = ChunkSeq::new[u8]();
+    callees.resize(a.exprs.len(), 0);
+    for offset in 0..a.exprs.len() {
+        let i = a.exprs.len() -% 1 -% offset;
+        let n = expr_at(in a, n32(i));
+        if n.kind == EX_CALL {
+            prepend(inout calls, w(n.start), i);
+            let _ = callees.try_set(w(n.a), 1);
+        }
+    }
+    let mut typed = span_rows(ck.exs.len());
+    for offset in 0..ck.exs.len() {
+        let i = ck.exs.len() -% 1 -% offset;
+        let ex = ck.ex(n32(i));
+        prepend(inout typed, ex.start, i);
+    }
+    PlanSpans { answers, calls, typed, callees }
+}
+
 // The function a call row names: the Pact answer for a trait call, else the
 // name of a plain callee. NONE64 when it is no function of the module.
-fn callee_of(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], start: u64, end: u64) -> u64 {
-    for r in 0..ck.answers.len() / ANSWER_WIDTH {
+fn callee_of(
+    in ck: Ck,
+    in a: Ast,
+    in fns: PlanFunctions,
+    in spans: PlanSpans,
+    start: u64,
+    end: u64
+) -> u64 {
+    let mut answer = first_row(in spans.answers, start);
+    while answer != NONE64 {
+        let r = answer;
+        answer = u64_at(in spans.answers.next, r);
         let row = wrapping_mul(r, ANSWER_WIDTH);
         if u64_at(in ck.answers, add(row, ANSWER_START)) == start
             && u64_at(in ck.answers, add(row, ANSWER_END)) == end
@@ -488,34 +558,38 @@ fn callee_of(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], start: u64, end: u64) 
         {
             let mut text = ChunkSeq::new[u8]();
             ck.ctx.names.write(n32(u64_at(in ck.answers, add(row, ANSWER_A))), inout text);
-            return function_named(in a, in fns, in text);
+            return function_named(in fns, in text.as_slice());
         }
     }
-    for i in 0..a.exprs.len() {
+    let mut call = first_row(in spans.calls, start);
+    while call != NONE64 {
+        let i = call;
+        call = u64_at(in spans.calls.next, i);
         let n = expr_at(in a, n32(i));
         if n.kind != EX_CALL || w(n.start) != start || w(n.end) != end {
             continue;
         }
         let callee = expr_at(in a, n.a);
         if callee.kind == EX_FIELD {
-            return method_callee(in ck, in a, in fns, callee);
+            return method_callee(in ck, in a, in fns, in spans.typed, callee);
         }
         if callee.kind != EX_NAME {
             continue;
         }
         let name = name_text(in a, callee.a);
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(name.as_bytes());
-        return function_named(in a, in fns, in text);
+        return function_named(in fns, in name.as_bytes());
     }
     NONE64
 }
 
 // The head type name of the expression spanning `start..end` in core typing's
 // expression types (`world.types`), or an empty text.
-fn typed_head(in ck: Ck, start: u64, end: u64) -> ChunkSeq[u8] {
+fn typed_head(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
-    for e in 0..ck.exs.len() {
+    let mut at = first_row(in typed, start);
+    while at != NONE64 {
+        let e = at;
+        at = u64_at(in typed.next, e);
         let ex = ck.ex(n32(e));
         if ex.start != start || ex.end != end || e >= ck.ex_types.len() {
             continue;
@@ -533,17 +607,25 @@ fn typed_head(in ck: Ck, start: u64, end: u64) -> ChunkSeq[u8] {
 // `Mono::callee`'s `Type::method` of the receiver's type. NONE64 when that is
 // no function of the module; `UNRESOLVED_CALL` when the receiver's type is not
 // known here and a method of that name exists.
-fn method_callee(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], callee: ExprNode) -> u64 {
+fn method_callee(
+    in ck: Ck,
+    in a: Ast,
+    in fns: PlanFunctions,
+    in typed: SpanRows,
+    callee: ExprNode
+) -> u64 {
     let mut receiver = expr_at(in a, callee.a);
     if receiver.kind == EX_UNARY {
         receiver = expr_at(in a, receiver.b);
     }
     let method = name_text(in a, callee.b);
-    let mut key = typed_head(in ck, w(receiver.start), w(receiver.end));
+    let mut key = typed_head(in ck, in typed, w(receiver.start), w(receiver.end));
     if key.len() == 0 {
-        for i in 0..fns.len() {
-            let f = u32_at(in fns, i);
-            if impl_of(in a, f) != NONE32 && name_text(in a, fn_at(in a, f).name) == method {
+        for i in 0..fns.order.len() {
+            let f = plan_function(in fns, i);
+            if u32_at(in fns.owners, w(f)) != NONE32
+                && name_text(in a, fn_at(in a, f).name) == method
+            {
                 return UNRESOLVED_CALL;
             }
         }
@@ -551,10 +633,10 @@ fn method_callee(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], callee: ExprNode) 
     }
     key.extend(MEMBER_SEPARATOR.as_bytes());
     key.extend(method.as_bytes());
-    function_named(in a, in fns, in key)
+    function_named(in fns, in key.as_slice())
 }
 
-// The function values inside the function spanning `start..end` (`fn_val_uses`
+// Module function values, filtered by enclosing span at emission (`fn_val_uses`
 // of `Mono::build_input`): a name of a module function used other than as a
 // callee, that core typing gave a function type. Rows of (span start, span
 // end, target function index), in the arena's order.
@@ -567,31 +649,21 @@ copy struct FunctionValue {
 fn function_values(
     in ck: Ck,
     in a: Ast,
-    in fns: ChunkSeq[u32],
-    start: u64,
-    end: u64
+    in fns: PlanFunctions,
+    in spans: PlanSpans
 ) -> ChunkSeq[FunctionValue] {
-    let mut callees = ChunkSeq::new[u32]();
-    for i in 0..a.exprs.len() {
-        let n = expr_at(in a, n32(i));
-        if n.kind == EX_CALL {
-            callees.push(n.a);
-        }
-    }
     let mut found = ChunkSeq::new[FunctionValue]();
     for i in 0..a.exprs.len() {
         let n = expr_at(in a, n32(i));
-        if n.kind != EX_NAME || w(n.start) < start || w(n.end) > end {
+        if n.kind != EX_NAME || flag_set(in spans.callees, i) {
             continue;
         }
-        if contains_u32(in callees, n32(i)) {
+        if !typed_as_function(in ck, in spans.typed, w(n.start), w(n.end)) {
             continue;
         }
         let name = name_text(in a, n.a);
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(name.as_bytes());
-        let target = function_named(in a, in fns, in text);
-        if target == NONE64 || !typed_as_function(in ck, w(n.start), w(n.end)) {
+        let target = function_named(in fns, in name.as_bytes());
+        if target == NONE64 {
             continue;
         }
         let row = FunctionValue { start: w(n.start), end: w(n.end), target: target };
@@ -601,8 +673,11 @@ fn function_values(
 }
 
 // Whether core typing typed the name expression at `start..end` as a function.
-fn typed_as_function(in ck: Ck, start: u64, end: u64) -> bool {
-    for e in 0..ck.exs.len() {
+fn typed_as_function(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> bool {
+    let mut at = first_row(in typed, start);
+    while at != NONE64 {
+        let e = at;
+        at = u64_at(in typed.next, e);
         let ex = ck.ex(n32(e));
         if ex.kind == CK_EX_NAME && ex.start == start && ex.end == end && e < ck.ex_types.len() {
             return ck.ctx.types.node(u32_at(in ck.ex_types, e)).kind == TyKind::Fn;
@@ -690,22 +765,14 @@ fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u32 {
 // the plan input cannot spell.
 fn type_bound_rows(
     in ck: Ck,
-    in a: Ast,
-    in fns: ChunkSeq[u32],
+    in fns: PlanFunctions,
     in original: Ast
 ) -> Option[ChunkSeq[TypeBoundRow]] {
     let mut rows = ChunkSeq::new[TypeBoundRow]();
     for i in 0..original.m_bounds.len() {
         let b = bound_at(in original, u32_at(in original.m_bounds, i));
         let owner = name_text(in original, b.owner);
-        let mut on_function = false;
-        for k in 0..fns.len() {
-            let name = plan_name(in a, u32_at(in fns, k));
-            if same_text(name.as_bytes(), owner.as_bytes()) {
-                on_function = true;
-            }
-        }
-        if on_function {
+        if function_named(in fns, in owner.as_bytes()) != NONE64 {
             continue;
         }
         let adt_index = world_adt_named(in ck, owner.as_bytes());
@@ -799,6 +866,9 @@ fn walked_types(
     in bounded: ChunkSeq[u32],
     inout seen: ChunkSeq[u8]
 ) -> ChunkSeq[u32] {
+    if bounded.len() == 0 {
+        return ChunkSeq::new[u32]();
+    }
     let mut candidates = ChunkSeq::new[u32]();
     for i in 0..ck.checked_functions.len() {
         if let Option::Some(f) = ck.checked_functions.try_get(i) {
@@ -836,6 +906,93 @@ fn walked_types(
     found
 }
 
+copy struct PlanCall {
+    start: u64,
+    end: u64,
+    offset: u64,
+    count: u64
+}
+
+// Big-endian keys sort by unsigned value. Complement the end so outer
+// calls come first for a shared start, in the same order as a preorder walk.
+fn sorted_calls(in calls: ChunkSeq[u64]) -> ChunkSeq[PlanCall] {
+    let n = calls.len() / CALL_ROW_WIDTH;
+    let mut source = ChunkSeq::with_capacity[PlanCall](n);
+    let mut keys = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::new[u64]();
+    let mut at: u64 = 0;
+    for i in 0..n {
+        let row = i *% CALL_ROW_WIDTH;
+        let start = u64_at(in calls, row);
+        let end = u64_at(in calls, row +% 1);
+        let count = u64_at(in calls, row +% CALL_ROW_COUNT);
+        source.push(PlanCall { start, end, offset: at, count });
+        at = at +% count *% CALL_VAR_WIDTH;
+        offsets.push(keys.len());
+        push_sort_word(inout keys, start);
+        push_sort_word(inout keys, NONE64 -% end);
+    }
+    offsets.push(keys.len());
+    let order = stable_name_order(in keys.as_slice(), in offsets.as_slice(), n);
+    let mut result = ChunkSeq::with_capacity[PlanCall](n);
+    // Repeated spans retain their original offsets, with the count of
+    // the last matching row, as in the checker's span lookup.
+    let mut first: u64 = 0;
+    for index in order.as_slice() {
+        if let Option::Some(call) = source.try_get(index) {
+            if let Option::Some(previous) = result.try_get(first) {
+                if previous.start != call.start || previous.end != call.end {
+                    finish_group(inout result, first);
+                    first = result.len();
+                }
+            }
+            result.push(call);
+        }
+    }
+    finish_group(inout result, first);
+    result
+}
+
+fn finish_group(inout calls: ChunkSeq[PlanCall], first: u64) {
+    if calls.len() <= first +% 1 {
+        return;
+    }
+    let last = calls.len() -% 1;
+    if let Option::Some(final_row) = calls.try_get(last) {
+        for i in first..last {
+            if let Option::Some(row) = calls.try_get(i) {
+                let _ = calls.try_set(
+                    i,
+                    PlanCall {
+                        start: row.start,
+                        end: row.end,
+                        offset: row.offset,
+                        count: final_row.count
+                    }
+                );
+            }
+        }
+    }
+}
+
+fn first_call(in calls: ChunkSeq[PlanCall], start: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = calls.len();
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) / 2);
+        if let Option::Some(call) = calls.try_get(mid) {
+            if call.start < start {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
+        } else {
+            return calls.len();
+        }
+    }
+    lo
+}
+
 // The plan input of the typed first pass module `a` (`ck`), or `None`.
 fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Option[ChunkSeq[u8]] {
     let fns = match sorted_functions(in a) {
@@ -846,7 +1003,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
     let mut body = ChunkSeq::new[u64]();
     // The ADT table (the ADTs whose parameters are bounded) and the type
     // bounds, per ADT.
-    let tb_rows = match type_bound_rows(in ck, in a, in fns, in original) {
+    let tb_rows = match type_bound_rows(in ck, in fns, in original) {
         Option::Some(rows) => rows,
         Option::None => return Option::None,
     };
@@ -906,11 +1063,16 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
     for _ in 0..ck.ctx.types.nodes.len() {
         walked_seen.push(0);
     }
-    body.push(fns.len());
-    for fi in 0..fns.len() {
-        let f = fn_at(in a, u32_at(in fns, fi));
-        let name = plan_name(in a, u32_at(in fns, fi));
-        let generic_ids = plan_generics(in a, u32_at(in fns, fi));
+    let calls = sorted_calls(in ck.calls);
+    let spans = plan_spans(in ck, in a);
+    let values = function_values(in ck, in a, in fns, in spans);
+    body.push(fns.order.len());
+    for fi in 0..fns.order.len() {
+        let id = plan_function(in fns, fi);
+        let f = fn_at(in a, id);
+        let owner = u32_at(in fns.owners, w(id));
+        let name = plan_name(in a, id, owner);
+        let generic_ids = plan_generics(in a, id, owner);
         let name_word = enc_name(inout e, name.as_bytes());
         body.push(name_word);
         body.push(w(f.start));
@@ -988,94 +1150,36 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
             body.push(at);
             enc_trait_args(inout e, in original, tr, inout body);
         }
-        // The calls: by start, outer before inner at one start (pre-order).
-        let mut found = ChunkSeq::new[u64]();
-        let mut at: u64 = 0;
-        for r in 0..ck.calls.len() / CALL_ROW_WIDTH {
-            let row = wrapping_mul(r, CALL_ROW_WIDTH);
-            let count_vars = u64_at(in ck.calls, add(row, CALL_ROW_COUNT));
-            let start = u64_at(in ck.calls, row);
-            let end = u64_at(in ck.calls, add(row, 1));
-            if start >= w(f.start) && end <= w(f.end) {
-                found.push(start);
-                found.push(end);
-                found.push(at);
-            }
-            at = add(at, wrapping_mul(count_vars, CALL_VAR_WIDTH));
-        }
-        // `found` holds (start, end, var offset) triples; order them (start
-        // ascending, end descending) by selection.
-        let mut rows = ChunkSeq::new[u64]();
-        let mut taken = ChunkSeq::new[bool]();
-        for _ in 0..found.len() / 3 {
-            taken.push(false);
-        }
-        for _ in 0..found.len() / 3 {
-            let mut best = NONE64;
-            for k in 0..found.len() / 3 {
-                if taken.try_get(k).unwrap_or(true) {
-                    continue;
-                }
-                if best == NONE64 {
-                    best = k;
-                    continue;
-                }
-                let ks = u64_at(in found, wrapping_mul(k, 3));
-                let ke = u64_at(in found, add(wrapping_mul(k, 3), 1));
-                let bs = u64_at(in found, wrapping_mul(best, 3));
-                let be = u64_at(in found, add(wrapping_mul(best, 3), 1));
-                if ks < bs || (ks == bs && ke > be) {
-                    best = k;
-                }
-            }
-            if best == NONE64 {
+        // Each function selects a range in the shared call order. Filter
+        // by end as well, since generated functions may have overlapping spans.
+        let call_count_at = body.len();
+        body.push(0);
+        let mut call_count: u64 = 0;
+        let from = first_call(in calls, w(f.start));
+        for i in from..calls.len() {
+            let call = match calls.try_get(i) {
+                Option::Some(call) => call,
+                Option::None => return Option::None,
+            };
+            if call.start > w(f.end) {
                 break;
             }
-            let ok = taken.try_set(best, true);
-            let at3 = wrapping_mul(best, 3);
-            rows.push(u64_at(in found, at3));
-            rows.push(u64_at(in found, add(at3, 1)));
-            rows.push(u64_at(in found, add(at3, 2)));
-        }
-        // Keep the rows that name a function of the module.
-        let mut kept = ChunkSeq::new[u64]();
-        for r in 0..rows.len() / 3 {
-            let row = wrapping_mul(r, 3);
-            let callee = callee_of(
-                in ck,
-                in a,
-                in fns,
-                u64_at(in rows, row),
-                u64_at(in rows, add(row, 1))
-            );
+            if call.end > w(f.end) {
+                continue;
+            }
+            let callee = callee_of(in ck, in a, in fns, in spans, call.start, call.end);
             if callee == UNRESOLVED_CALL {
                 return Option::None;
             }
             if callee == NONE64 {
                 continue;
             }
-            kept.push(u64_at(in rows, row));
-            kept.push(u64_at(in rows, add(row, 1)));
-            kept.push(u64_at(in rows, add(row, 2)));
-            kept.push(callee);
-        }
-        body.push(kept.len() / 4);
-        for r in 0..kept.len() / 4 {
-            let row = wrapping_mul(r, 4);
-            body.push(u64_at(in kept, row));
-            body.push(u64_at(in kept, add(row, 1)));
-            body.push(u64_at(in kept, add(row, 3)));
-            let var_at = u64_at(in kept, add(row, 2));
-            // The variable count is on the call row of the same span.
-            let mut vars: u64 = 0;
-            for q in 0..ck.calls.len() / CALL_ROW_WIDTH {
-                let qrow = wrapping_mul(q, CALL_ROW_WIDTH);
-                if u64_at(in ck.calls, qrow) == u64_at(in kept, row)
-                    && u64_at(in ck.calls, add(qrow, 1)) == u64_at(in kept, add(row, 1))
-                {
-                    vars = u64_at(in ck.calls, add(qrow, CALL_ROW_COUNT));
-                }
-            }
+            call_count = call_count +% 1;
+            body.push(call.start);
+            body.push(call.end);
+            body.push(callee);
+            let var_at = call.offset;
+            let vars = call.count;
             body.push(vars);
             for v in 0..vars {
                 let slot = add(var_at, wrapping_mul(v, CALL_VAR_WIDTH));
@@ -1088,7 +1192,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
             }
             // The `use model` layers in effect at the call, outermost first,
             // one model each (`scopes_at`).
-            let layers = model_scopes_at(in original, u64_at(in kept, row));
+            let layers = model_scopes_at(in original, call.start);
             body.push(layers.len());
             for model in layers.as_slice() {
                 body.push(1);
@@ -1096,15 +1200,20 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
                 body.push(model_word);
             }
         }
+        let _ = body.try_set(call_count_at, call_count);
         // The function values, then the walked types that hold a bounded ADT.
-        let values = function_values(in ck, in a, in fns, w(f.start), w(f.end));
-        body.push(values.len());
-        for k in 0..values.len() {
-            let value = values.try_get(k).unwrap_or(FunctionValue { start: 0, end: 0, target: 0 });
-            body.push(value.start);
-            body.push(value.end);
-            body.push(value.target);
+        let count_at = body.len();
+        body.push(0);
+        let mut value_count: u64 = 0;
+        for value in values.as_slice() {
+            if value.start >= w(f.start) && value.end <= w(f.end) {
+                body.push(value.start);
+                body.push(value.end);
+                body.push(value.target);
+                value_count = value_count +% 1;
+            }
         }
+        let _ = body.try_set(count_at, value_count);
         let walked = walked_types(in ck, w(f.start), w(f.end), in tb_adts, inout walked_seen);
         body.push(walked.len());
         for k in 0..walked.len() {
@@ -1119,6 +1228,9 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
     // walked (a field type, an annotation core typing loses): the plan could
     // miss its bound, so it declines.
     for t in 0..input_types {
+        if tb_adts.len() == 0 {
+            break;
+        }
         if flag_set(in walked_seen, t) {
             continue;
         }
@@ -1128,8 +1240,8 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
         }
     }
     // Whether each function has a `dyn` parameter (`has_dyn`).
-    for fi in 0..fns.len() {
-        let f = fn_at(in a, u32_at(in fns, fi));
+    for fi in 0..fns.order.len() {
+        let f = fn_at(in a, plan_function(in fns, fi));
         let mut has_dyn = false;
         for g in 0..list_len(in a, f.generics) {
             if is_dyn_parameter(in a, generic_at(in a, list_at(in a, f.generics, g)).name) {
@@ -1140,8 +1252,8 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
     }
     // The boxed-object coercions of each function (`box_coercions_in`): the
     // call span, the value type and the trait name.
-    for fi in 0..fns.len() {
-        let f = fn_at(in a, u32_at(in fns, fi));
+    for fi in 0..fns.order.len() {
+        let f = fn_at(in a, plan_function(in fns, fi));
         let mut count: u64 = 0;
         for r in 0..ck.box_coercions.len() / BOX_ROW_WIDTH {
             let row = wrapping_mul(r, BOX_ROW_WIDTH);
@@ -1438,4 +1550,64 @@ fn words_bytes_from(in words: ChunkSeq[u64], first: u64) -> ChunkSeq[u8] {
         }
     }
     bytes
+}
+
+test {
+    use @vesper/ast::lower::{lower_source};
+
+    fn test_plan_lookup_qualifies_methods_and_preserves_first_duplicate() -> bool {
+        let src = "fn z() {} struct Boxed { x: u64 } impl Boxed { fn get(in self) -> u64 { self.x } } fn aa() {} fn a() {} fn a() {}";
+        let a = lower_source(in src).ast;
+        let table = match sorted_functions(in a) {
+            Option::Some(table) => table,
+            Option::None => return false,
+        };
+        table.order.len() == 5
+            && function_named(in table, in "Boxed::get".as_bytes()) == 0
+            && function_named(in table, in "get".as_bytes()) == NONE64
+            && function_named(in table, in "a".as_bytes()) == 1
+            && function_named(in table, in "aa".as_bytes()) == 3
+            && function_named(in table, in "zz".as_bytes()) == NONE64
+            && plan_function(in table, 1) == u32_at(in table.ids, 3)
+            && plan_function(in table, 2) == u32_at(in table.ids, 4)
+    }
+
+    fn test_plan_calls_keep_preorder_variable_offsets_and_ties() -> bool {
+        let mut calls = ChunkSeq::new[u64]();
+        for word in [256u64, 270, 1, 1, 4, 2, 1, 9, 3, 1, 4, 4] {
+            calls.push(word);
+        }
+        let rows = sorted_calls(in calls);
+        if rows.len() != 4
+            || first_call(in rows, 1) != 0
+            || first_call(in rows, 2) != 3
+            || first_call(in rows, 257) != 4
+        {
+            return false;
+        }
+        let mut index: u64 = 0;
+        for expected in [3u64, 1, 6, 0] {
+            let call = match rows.try_get(index) {
+                Option::Some(call) => call,
+                Option::None => return false,
+            };
+            if call.offset != expected *% CALL_VAR_WIDTH || (call.end == 4 && call.count != 4) {
+                return false;
+            }
+            index = index +% 1;
+        }
+        true
+    }
+
+    fn test_span_buckets_keep_arena_order_across_collisions() -> bool {
+        let mut rows = span_rows(3);
+        prepend(inout rows, 17, 2);
+        prepend(inout rows, 1, 1);
+        prepend(inout rows, 17, 0);
+        first_row(in rows, 17) == 0
+            && u64_at(in rows.next, 0) == 1
+            && u64_at(in rows.next, 1) == 2
+            && u64_at(in rows.next, 2) == NONE64
+            && first_row(in rows, 2) == NONE64
+    }
 }

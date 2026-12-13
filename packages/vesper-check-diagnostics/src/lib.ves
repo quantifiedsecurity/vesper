@@ -40,7 +40,8 @@
 
 use @vesper/ast::{
     FnNode, Ast, ArgNode, ExprNode, ItemNode, ParamNode, PatNode, StmtNode, TraitNode, UseNode,
-    ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
+    EX_BINARY, EX_FIELD, EX_LITERAL, EX_UNARY, ast_clone_in_heap, ast_new, expr_at, list_at,
+    list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
@@ -58,7 +59,7 @@ use @vesper/check-collect::{
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::codes::{I_FN};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
-use @vesper/check-collect::trace::{declares_beacon, trace_prelude};
+use @vesper/check-collect::trace::{declares_beacon, declares_or_names_trace, trace_prelude};
 use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
     ANSWER_DIAGNOSTIC, ANSWER_END, ANSWER_FUNCTION, ANSWER_START, ANSWER_WIDTH, Arg, Ck, Ex,
@@ -142,17 +143,17 @@ use @vesper/check-core-typing::floats::{is_float_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
-    FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FINDING_PROJECTION_MISMATCH, FINDING_PROJECTION_OUTSIDE, FINDING_VIEW_SOURCE,
-    FINDING_LIVE_REGION, FINDING_STATE_ABORT, FAIL_EFFECT, FailUnwind, VIEW_SOURCE_MOVED, ex_type,
-    method_fn, op_index, param_pass_of, push_span, span_count, span_end, span_start,
-    wrapping_intrinsic, names_method, SPAN_WIDTH
+    FINDING_GUARD, FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE,
+    FINDING_UNCONSUMED, FINDING_PROJECTION_MISMATCH, FINDING_PROJECTION_OUTSIDE,
+    FINDING_VIEW_SOURCE, FINDING_LIVE_REGION, FINDING_STATE_ABORT, FAIL_EFFECT, FailUnwind,
+    VIEW_SOURCE_MOVED, ex_type, method_fn, op_index, param_pass_of, push_span, span_count, span_end,
+    span_start, wrapping_intrinsic, names_method, SPAN_WIDTH
 };
 use self::ownership::{
     MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
     view_sources_only, method_range
 };
-use @vesper/ast::lower::{lower_source};
+use @vesper/ast::lower::{lower_source, source_may_name_upper};
 use self::pact_ast::{
     INSTANCE_INFIX, InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast,
     mono_text_of, pact_mono_text, pact_pass1_ast, pact_pass1_text, plan_from_comments, stage_text,
@@ -167,7 +168,9 @@ use self::scopes::{SHAPE_ARGS, stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope, push_env_arg};
-use self::unknown_types::{profile_spelling, slice_placement_sound, unknown_names};
+use self::unknown_types::{
+    profile_spelling, slice_placement_sound, static_results_sound, unknown_names
+};
 
 const NONE32: u32 = 4294967295;
 // The type arguments of the region handles (`regions::validate_type`).
@@ -1686,7 +1689,7 @@ fn world_check_reason(in source: Str, in a: Ast, in ck: Ck) -> Str {
         return REASON_ATOMICS;
     }
     let b = source.as_bytes();
-    if has_word(in b, "Str")
+    if (has_word(in b, "Str") && !static_results_sound(in source, in a, in ck))
         || (has_word(in b, "Slice") && !slice_placement_sound(in source, in a, in ck))
     {
         return REASON_STR_SLICE;
@@ -3237,6 +3240,9 @@ fn report_kept(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     d.rows.push(row);
 }
 
+const GUARD_CHANGE_CODE: Str = "E0215";
+const GUARD_CHANGE_MESSAGE: Str = "a match guard cannot move or modify a binding from its arm or surrounding scope";
+
 fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     if unwind.kind == FINDING_PROJECTION_MISMATCH || unwind.kind == FINDING_PROJECTION_OUTSIDE {
         let mut message = ChunkSeq::new[u8]();
@@ -3253,6 +3259,17 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
             inout d,
             in code.as_bytes(),
             in message.as_slice(),
+            unwind.start,
+            unwind.end
+        );
+        d.rows.push(row);
+        return;
+    }
+    if unwind.kind == FINDING_GUARD {
+        let row = new_diag(
+            inout d,
+            in GUARD_CHANGE_CODE.as_bytes(),
+            in GUARD_CHANGE_MESSAGE.as_bytes(),
             unwind.start,
             unwind.end
         );
@@ -3492,13 +3509,116 @@ fn builtin_rows(in d: Diags, user_len: u64) -> bool {
     false
 }
 
+// A match in a comment or a string is not an effect declaration. Only
+// tokenize a source whose text actually contains a Beacon candidate.
+fn names_trace(in source: Str) -> bool {
+    has_word(in source.as_bytes(), TRACE_EFFECT)
+        && source_may_name_upper(in source, in TRACE_EFFECT)
+}
+
 // Whether the text names a type or the effect of the Beacon prelude other than
 // `TelemetryAttr` and `Telemetrable`.
 pub fn names_beacon_types(in source: Str) -> bool {
     let text = source.as_bytes();
-    has_word(in text, TRACE_EFFECT)
-        || has_word(in text, ACTIVE_SPAN_TYPE)
-        || has_word(in text, SPAN_CONTEXT_TYPE)
+    names_trace(in source)
+        || (has_word(in text, ACTIVE_SPAN_TYPE)
+            && source_may_name_upper(in source, in ACTIVE_SPAN_TYPE))
+        || (has_word(in text, SPAN_CONTEXT_TYPE)
+            && source_may_name_upper(in source, in SPAN_CONTEXT_TYPE))
+}
+
+test {
+    fn rejects_iterand(in source: Str, in iterand: Str) -> bool {
+        let mut d = diags_new();
+        let reason = checked(in source, inout d);
+        if reason.len() != 0 || d.rows.len() != 1 {
+            return false;
+        }
+        let row = diag_at(in d.rows, 0);
+        code_is(in d, row, in "E0213")
+            && row.end == row.start +% iterand.as_bytes().len()
+            && starts_with_at(in source.as_bytes(), row.start, in iterand)
+    }
+
+    fn test_for_rejects_resolved_non_iterables_at_the_operand() -> bool {
+        rejects_iterand(in "fn f() { for item in 7 {} }", in "7")
+            && rejects_iterand(
+                in "fn f() { let entries: ChunkSeq[(String, u64)] = ChunkSeq::new(); for (key, value) in entries {} }",
+                in "entries"
+            )
+            && rejects_iterand(
+                in "fn label() -> Str { \"text\" } fn f() { for text in [label(), label()] {} }",
+                in "[label(), label()]"
+            )
+    }
+
+    fn test_for_rejected_pattern_does_not_move_a_borrowed_sequence() -> bool {
+        rejects_iterand(
+            in "fn f(in entries: ChunkSeq[(String, u64)]) { for (key, value) in entries {} }",
+            in "entries"
+        )
+            && rejects_iterand(
+                in "fn f(inout values: ChunkSeq[(String, u64)]) { for (a, b) in values {} }",
+                in "values"
+            )
+            && rejects_iterand(
+                in "fn f(in borrowed: Slice[(String, u64)]) { for (a, b) in borrowed {} }",
+                in "borrowed"
+            )
+    }
+
+    fn needs_str_world_check(in source: Str) -> bool {
+        let mut d = diags_new();
+        let reason = checked(in source, inout d);
+        reason.as_slice().eq(in REASON_STR_SLICE.as_bytes())
+    }
+
+    fn test_for_static_text_proof_respects_other_str_placements() -> bool {
+        rejects_iterand(
+            in "fn label(ok: bool) -> Str { if ok { \"ok\" } else { \"none\" } } fn f() { for s in [label(true), label(false)] {} }",
+            in "[label(true), label(false)]"
+        )
+            && needs_str_world_check(
+                in "fn bad() -> Str { let saved = \"a\"; saved } fn f() { for x in 7 {} }"
+            )
+            && needs_str_world_check(
+                in "fn bad(sink text: Str) -> Str { \"a\" } fn f() { for x in 7 {} }"
+            )
+            && needs_str_world_check(
+                in "fn bad() -> (Str, u64) { (\"a\", 2) } fn f() { for x in 7 {} }"
+            )
+    }
+
+    fn test_for_lends_whole_elements_and_keeps_literal_text_iteration() -> bool {
+        let source = "fn f() { let entries: ChunkSeq[(String, u64)] = ChunkSeq::new(); for entry in entries {} for _ in entries {} for word in [\"a\", \"b\"] {} }";
+        match checked_fields(in source) {
+            CheckedFields::Fields(count, _) => count == 0,
+            CheckedFields::Declined(reason) => is_clean_decline(in reason.as_slice()),
+        }
+    }
+
+    fn test_beacon_guard_uses_the_path_head() -> bool {
+        let variant = lower_source(
+            in "enum Mode { Silent, Trace } fn mode() -> Mode { Mode::Trace }"
+        );
+        let declaration = lower_source(in "effect Trace { fn emit(); }");
+        let operation = lower_source(in "fn emit() eff [Trace] { Trace::emit(); }");
+        variant.p.d.code.len() == 0
+            && declaration.p.d.code.len() == 0
+            && operation.p.d.code.len() == 0
+            && !declares_or_names_trace(in variant.ast)
+            && declares_or_names_trace(in declaration.ast)
+            && declares_or_names_trace(in operation.ast)
+    }
+
+    fn test_beacon_guard_distinguishes_identifiers_from_text() -> bool {
+        !names_beacon_types(in "fn f() -> Str { \"Trace\" } // ActiveSpan SpanContext")
+            && !names_beacon_types(in "fn g() -> Str { r#\"Trace SpanContext\"# }")
+            && !names_trace(in "struct TraceData {}")
+            && names_trace(in "effect Trace { fn emit(); }")
+            && names_beacon_types(in "fn f(in span: ActiveSpan) {}")
+            && names_beacon_types(in "fn g(in ctx: SpanContext) {}")
+    }
 }
 
 // `checked` of a module the builtin `Eq`/`Ord`/`Hash` prelude was appended to
@@ -4549,6 +4669,52 @@ fn checked_pass2(
         return reason_text(in REASON_MONOMORPHIZE);
     }
     reason
+}
+
+// The AST optimizer rewrites the module *after* Pact elaboration. Recheck
+// those bodies in the same session as checked_pass2 / checked_lowered:
+// re-injecting the prelude or treating an instance as source loses its
+// original declarations and the resolver's answers.
+pub fn recheck_pact_bodies(
+    in first: InjectedModule,
+    in rewritten: Ast,
+    source_len: u64
+) -> Option[InjectedModule] {
+    if !first.plain && !first.second {
+        return Option::None;
+    }
+    let mut d = diags_new();
+    d.defer_world = true;
+    d.tensor_lowered = first.tensor;
+    let reason = checked_typed(
+        in first.text.as_str(),
+        in rewritten,
+        first.plain,
+        in first.original,
+        first.resolving,
+        if first.second {
+            first.text.len()
+        } else {
+            source_len
+        },
+        first.injected,
+        first.second,
+        NONE64,
+        inout d
+    );
+    // A pass-two instance has no source markers of its own. Original
+    // markers have already been checked before the optimizer was run.
+    if d.rows.len() != 0 {
+        return Option::None;
+    }
+    let markers = resolved_markers(in d, first.text.len());
+    if markers.len() != 0 {
+        return Option::None;
+    }
+    match deferred_of(sink reason, sink d) {
+        DeferredFields::CleanModule(checked) => Option::Some(checked),
+        _ => Option::None,
+    }
 }
 
 // Monomorphization's errors as the module's diagnostics (Rust's
@@ -6370,10 +6536,30 @@ pub fn checked_markers_deferred(in source: Str) -> (DeferredFields, ChunkSeq[u64
 // `checked_markers_deferred` over a package's merged module `a` the caller
 // lowered, `source` being the joined text its spans index.
 pub fn checked_markers_deferred_of(in source: Str, in a: Ast) -> (DeferredFields, ChunkSeq[u64]) {
+    let mut retry = false;
+    checked_markers_for_graph(in source, in a, inout retry)
+}
+
+// A declined pass can have emitted diagnostics before reaching an unsupported
+// body. fields_of returns only the refusal in that case. Record the distinction
+// before moving the diagnostic rows, so lint cannot mistake it for a clean
+// front-end refusal and retry the graph on another checker.
+fn graph_retry_allowed(in d: Diags) -> bool {
+    d.rows.len() == 0 && d.world_pending.len() == 0 && !d.unported && !d.unhandled
+}
+
+pub fn checked_markers_for_graph(
+    in source: Str,
+    in a: Ast,
+    inout retry: bool
+) -> (DeferredFields, ChunkSeq[u64]) {
     let base = stage2_heap_mark();
     let mut d = diags_new();
     d.defer_world = true;
     let reason = checked_package(in source, in a, inout d);
+    retry = reason.len() != 0
+        && !is_clean_decline(in reason.as_slice())
+        && graph_retry_allowed(in d);
     let markers = resolved_markers(in d, source.len());
     let result = deferred_of(sink reason, sink d);
     if base == NO_HEAP_MARK {
@@ -6421,6 +6607,99 @@ fn copy_module(in m: InjectedModule) -> InjectedModule {
         injected: m.injected,
         second: m.second,
         tensor: m.tensor
+    }
+}
+
+test {
+    fn test_graph_retry_requires_no_diagnostic_rows() -> bool {
+        let mut d = diags_new();
+        if !graph_retry_allowed(in d) {
+            return false;
+        }
+        d.rows.push(no_diag());
+        if graph_retry_allowed(in d) {
+            return false;
+        }
+        d.rows.clear();
+        d.unhandled = true;
+        if graph_retry_allowed(in d) {
+            return false;
+        }
+        d.unhandled = false;
+        d.unported = true;
+        !graph_retry_allowed(in d)
+    }
+}
+
+test {
+    fn test_shared_sequence_mutations_reject_confirmed_receiver_writes() -> bool {
+        let nested = "struct Item { log: ChunkSeq[u64] }\nstruct Group { records: ChunkSeq[Item] }\nfn add(in group: Group, i: u64) eff [Fail[RuntimeError]] { group.records[i].log.push(1); }";
+        let mut d = diags_new();
+        let why = checked(in nested, inout d);
+        let row = diag_at(in d.rows, 0);
+        if why.len() != 0
+            || d.rows.len() != 1
+            || !code_is(in d, row, "E0307")
+            || row.end != row.start +% "group.records".len()
+            || !starts_with_at(in nested.as_bytes(), row.start, "group.records[i]")
+        {
+            return false;
+        }
+        let direct = "fn add(in values: ChunkSeq[u64]) { values.push(1); }";
+        let mut errors = diags_new();
+        let reason = checked(in direct, inout errors);
+        reason.len() == 0
+            && errors.rows.len() == 1
+            && code_is(in errors, diag_at(in errors.rows, 0), "E0307")
+    }
+
+    fn test_shared_sequence_accepts_reads_and_local_mutation() -> bool {
+        let source = "fn add(in values: ChunkSeq[u64]) -> u64 { let n = values.len(); let mut values = ChunkSeq::new[u64](); values.push(n); values.len() }";
+        match checked_fields_deferred(in source) {
+            DeferredFields::CleanModule(_) => true,
+            _ => false,
+        }
+    }
+
+    fn test_element_projection_keeps_bounds_failure() -> bool {
+        let source = "struct Item { log: ChunkSeq[u64] }\nfn add(inout items: ChunkSeq[Item], i: u64) { items[i].log.push(1); }";
+        let mut d = diags_new();
+        let why = checked(in source, inout d);
+        let row = diag_at(in d.rows, 0);
+        why.len() == 0
+            && d.rows.len() == 1
+            && code_is(in d, row, "E0401")
+            && starts_with_at(in source.as_bytes(), row.start, "items[i]")
+            && row.end == row.start +% "items[i".len()
+    }
+
+    fn test_element_projection_keeps_operand_errors() -> bool {
+        let source = "struct Item { log: ChunkSeq[u64] }\nfn add(inout items: ChunkSeq[Item], i: u64) eff [Fail[RuntimeError]] { items[i].log.push(false); }";
+        let mut d = diags_new();
+        let why = checked(in source, inout d);
+        let row = diag_at(in d.rows, 0);
+        why.len() == 0
+            && d.rows.len() != 0
+            && code_is(in d, row, "E0200")
+            && starts_with_at(in source.as_bytes(), row.start, "false")
+    }
+
+    fn test_element_projection_does_not_move_owned_field() -> bool {
+        let source = "struct Item { log: ChunkSeq[u64] }\nfn take(in items: ChunkSeq[Item], i: u64) -> ChunkSeq[u64] eff [Fail[RuntimeError]] { items[i].log }";
+        match checked_fields_deferred(in source) {
+            DeferredFields::Complete(CheckedFields::Declined(why)) =>
+                why.as_slice().eq(in "ownership-move".as_bytes()),
+            _ => false,
+        }
+    }
+
+    fn test_element_projection_cannot_split_overlapping_views() -> bool {
+        let source = "struct Item { log: ChunkSeq[u64], count: u64 }\nfn alter(inout x: u64, inout y: u64) { x = 0; y = 1; }\nfn bad(inout items: ChunkSeq[Item], i: u64) eff [Fail[RuntimeError]] {\n    alter(inout items[i].count, inout items[i].count)\n}";
+        match checked_fields_deferred(in source) {
+            DeferredFields::Complete(CheckedFields::Declined(why)) =>
+                why.as_slice().eq(in REASON_ELEMENT_PATH.as_bytes()),
+            _ => false,
+        }
     }
 }
 
@@ -6706,5 +6985,166 @@ test {
             CheckedFields::Fields(1, _) => true,
             _ => false,
         }
+    }
+
+    fn clean_through_ownership(in src: Str) -> bool {
+        let a = lower_source(in src).ast;
+        match checked_fields_of_deferred(in src, in a) {
+            DeferredFields::CleanModule(_) => true,
+            DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 0,
+            _ => false,
+        }
+    }
+
+    fn test_guard_walks_scalar_condition_not_synthetic_fallback() -> bool {
+        clean_through_ownership(
+            in "fn f(n: u64) -> Option[u64] { let x = handle Fail[ArithOverflow] in { Option::Some(n + 1) } with {return v => v, raise(_, _) => Option::None,}; match x { Option::Some(value) if value < n && value != 0 => Option::None, _ => x, } }"
+        )
+    }
+
+    fn test_guard_walk_rejects_mutating_and_non_boolean_conditions() -> bool {
+        !clean_through_ownership(
+            in "fn change(inout n: u64) -> bool { n = 1; true } fn f(inout n: u64) -> Option[u64] { let x = handle Fail[ArithOverflow] in { Option::Some(n + 1) } with {return v => v, raise(_, _) => Option::None,}; match x { Option::Some(value) if change(inout n) => Option::None, _ => x, } }"
+        )
+            && !clean_through_ownership(
+                in "fn f(n: u64) -> Option[u64] { let x = handle Fail[ArithOverflow] in { Option::Some(n + 1) } with {return v => v, raise(_, _) => Option::None,}; match x { Option::Some(value) if value => Option::None, _ => x, } }"
+            )
+    }
+
+    fn test_separate_view_allows_read_only_bound() -> bool {
+        clean_through_ownership(
+            in "struct Buffer { bytes: ChunkSeq[u8], end: u64 } fn append(inout b: Buffer, in src: Slice[u8]) { b.bytes.extend(in src[0..b.end]); }"
+        )
+    }
+
+    fn test_view_proof_rejects_alias_and_effectful_bound() -> bool {
+        !clean_through_ownership(
+            in "struct Buffer { bytes: ChunkSeq[u8], end: u64 } fn append(inout b: Buffer) { let src = b.bytes.as_slice(); b.bytes.extend(in src[0..b.end]); }"
+        )
+            && !clean_through_ownership(
+                in "struct Buffer { bytes: ChunkSeq[u8], end: u64 } fn update(inout b: Buffer) -> u64 { b.end = 0; b.end } fn append(inout b: Buffer, in src: Slice[u8]) { b.bytes.extend(in src[0..update(inout b)]); }"
+            )
+    }
+
+    fn has_single_error(in source: Str, in code: Str) -> bool {
+        let mut details = diags_new();
+        let reason = checked(in source, inout details);
+        if reason.len() != 0 || details.rows.len() != 1 {
+            return false;
+        }
+        let row = diag_at(in details.rows, 0);
+        details.text.as_slice()[row.code_a..row.code_b].eq(in code.as_bytes())
+    }
+
+    fn test_nested_lent_callback_lifetime() -> bool {
+        clean_through_ownership(
+            in "fn apply(x: u64, p: fn(in u64) -> bool) -> bool { p(in x) } fn cmp(key: u64, less: fn(in u64, in u64) -> bool) -> bool { apply(1, |in x| less(in key, in x)) }"
+        )
+            && !clean_through_ownership(
+                in "fn apply(x: u64, sink p: fn(in u64) -> bool) -> bool { p(in x) } fn cmp(key: u64, less: fn(in u64, in u64) -> bool) -> bool { apply(1, |in x| less(in key, in x)) }"
+            )
+            && !clean_through_ownership(
+                in "fn cmp(less: fn(u64) -> bool) -> fn(u64) -> bool { |x| less(x) }"
+            )
+            && !clean_through_ownership(
+                in "fn apply(p: fn(u64) -> bool) -> bool { p(1) } fn cmp(less: fn(u64) -> bool) -> bool { apply(|x| { let f = less; f(x) }) }"
+            )
+    }
+
+    fn test_lent_element_moves_and_receiver_writes() -> bool {
+        has_single_error(
+            in "fn scan(in words: ChunkSeq[String]) { for word in words { let saved = word; } }",
+            in "E0305"
+        )
+            && has_single_error(
+                in "struct Key { name: String } struct Row { key: Key } fn scan(in rows: Slice[Row]) { for row in rows { let saved = row.key.name; } }",
+                in "E0305"
+            )
+            && has_single_error(
+                in "struct Row { key: String } impl Row { fn clear(inout self) {} } fn scan(in rows: ChunkSeq[Row]) { for row in rows { row.clear(); } }",
+                in "E0307"
+            )
+            && clean_through_ownership(
+                in "struct Row { key: String, index: u64 } fn scan(in rows: ChunkSeq[Row]) { for row in rows { let id = row.index; } }"
+            )
+            && clean_through_ownership(
+                in "struct Row { key: String } impl Row { fn inspect(in self) {} } fn scan(in rows: ChunkSeq[Row]) { for row in rows { row.inspect(); } }"
+            )
+    }
+
+    fn test_guarded_cases_do_not_prove_exhaustiveness() -> bool {
+        has_single_error(
+            in "fn f() -> u64 { match true { true if true => 42, false => 0 } }",
+            in "E0212"
+        )
+    }
+
+    fn test_guard_cannot_modify_surrounding_binding() -> bool {
+        has_single_error(
+            in "fn tick(inout n: u64) -> bool { n = 42; true } fn f() -> u64 { let mut n = 0u64; match true { true if tick(inout n) => n, _ => 0 } }",
+            in "E0215"
+        )
+    }
+
+    fn test_guard_cannot_write_array_or_sequence() -> bool {
+        has_single_error(
+            in "fn main() -> u64 { let mut a: [u64; 1] = [0]; match true { true if { a.set(0, 42); false } => 0, _ => a[0] } }",
+            in "E0215"
+        )
+            && has_single_error(
+                in "fn main() -> u64 { let mut a = ChunkSeq[u64]::new(); match true { true if { a.push(42); false } => 0, _ => a.len() } }",
+                in "E0215"
+            )
+    }
+
+    fn test_guard_keeps_local_mutation_private() -> bool {
+        clean_through_ownership(
+            in "fn f(n: u64) -> u64 { match true { true if { let mut tmp = n; tmp = 7; tmp > n } => 42, _ => n } }"
+        )
+    }
+
+    fn test_guard_on_or_pattern_does_not_prove_coverage() -> bool {
+        has_single_error(
+            in "fn f(x: bool) -> u64 { match x { true | false if true => 42 } }",
+            in "E0212"
+        )
+    }
+    fn test_guard_copy_constructor_checks_every_operand() -> bool {
+        clean_through_ownership(
+            in "copy struct Entry { slot: Option[u64] } fn f(n: u64) -> Option[Entry] { let x = handle Fail[ArithOverflow] in { Option::Some(Entry { slot: Option::Some(n + 1) }) } with {return v => v, raise(_, _) => Option::None,}; match x { Option::Some(item) if item.slot != Option::Some(n) => x, _ => Option::None, } }"
+        )
+            && !clean_through_ownership(
+                in "copy struct Entry { slot: Option[u64] } fn tick(inout n: u64) -> u64 { n = 42; n } fn f(inout n: u64) -> Option[Entry] { let x = handle Fail[ArithOverflow] in { Option::Some(Entry { slot: Option::Some(n + 1) }) } with {return v => v, raise(_, _) => Option::None,}; match x { Option::Some(item) if item.slot != Option::Some(tick(inout n)) => x, _ => Option::None, } }"
+            )
+    }
+
+    fn test_shadowed_global_does_not_change_callback_ownership() -> bool {
+        has_single_error(
+            in "fn callback(x: u64) -> u64 { x } fn twice(sink callback: fn(u64) -> u64) -> u64 { let prior = callback(1); callback(prior) }",
+            in "E0303"
+        )
+            && clean_through_ownership(
+                in "fn callback(x: u64) -> u64 { x } fn twice(in callback: fn(u64) -> u64) -> u64 { let prior = callback(1); callback(prior) }"
+            )
+    }
+
+    fn test_moves_resolve_shadowed_parameter_sites() -> bool {
+        clean_through_ownership(
+            in "fn make(in data: Slice[u8]) -> Option[ChunkSeq[u8]] { Option::Some(ChunkSeq::new[u8]()) } fn take(in data: Slice[u8]) -> ChunkSeq[u8] { match make(in data) { Option::Some(data) => data, Option::None => ChunkSeq::new[u8](), } }"
+        )
+            && clean_through_ownership(
+                in "fn take(in data: ChunkSeq[u8]) -> ChunkSeq[u8] { let data = ChunkSeq::new[u8](); data }"
+            )
+            && has_single_error(
+                in "fn make(in data: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] { Option::Some(ChunkSeq::new[u8]()) } fn take(in data: ChunkSeq[u8]) -> ChunkSeq[u8] { match make(in data) { Option::Some(data) => data, Option::None => data, } }",
+                in "E0305"
+            )
+            && has_single_error(
+                in "fn take(in data: ChunkSeq[u8]) -> u64 { let data = ChunkSeq::new[u8](); let rest = data; data.len() }",
+                in "E0303"
+            )
+            && !clean_through_ownership(
+                in "fn take(in data: Option[ChunkSeq[u8]]) -> ChunkSeq[u8] { match data { Option::Some(data) => data, Option::None => ChunkSeq::new[u8](), } }"
+            )
     }
 }

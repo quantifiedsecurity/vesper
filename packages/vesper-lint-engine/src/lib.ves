@@ -4,6 +4,8 @@
 // governed by hierarchical Loom.toml + scoped attribute policy, and
 // transactionally fixed via @vesper/lint::apply_edits + full recheck.
 use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/place-ir::{replay_program};
 use @vesper/ast::lower::{lower_source, lower_surface_source_limits};
 use @vesper/check-data::util::{push_decimal};
 use @vesper/check-data::types::{TyKind, TyPass};
@@ -14,10 +16,12 @@ use @vesper/ast::{
 };
 use @vesper/check-lower-input::{
     DECLINED_LINT_TYPE_COMPLEXITY, LintFacts, LintWorld, checked_all, lint_body_start,
-    lint_effect_count, lint_effect_json, lint_facts_in_graph, lint_file_index,
-    lint_fn_node, lint_module_with_target, lint_name_bytes, lint_opaque_text, lint_param_name,
-    lint_shorthand_candidates, lint_sorted_functions, lint_world_of, lint_world_with_target
+    lint_effect_count, lint_effect_json, lint_facts_in_graph, lint_file_index, lint_fn_node,
+    lint_module_with_target, lint_name_bytes, lint_opaque_text, lint_param_name,
+    lint_replay_world_with_target, lint_shorthand_candidates, lint_sorted_functions, lint_world_of,
+    lint_world_with_target
 };
+pub use @vesper/check-lower-input::lint_surface::{lint_structure_ok};
 use @vesper/check-lower-input::lint_surface::{lint_param_node};
 use @vesper/check-lower-input::lint_input::{
     LINT_DECLINED_TYPE_COMPLEXITY, lint_checked_parameter_type
@@ -32,6 +36,7 @@ use @vesper/front::kinds::{
 };
 use @vesper/front::lex::{lex_raw, max_source_bytes, max_tokens};
 use @vesper/lint::{AnalysisLimits, LintFail, apply_edits};
+use @vesper-std/toml::{parse};
 use @vesper/lint::policy::{
     lint_available, lint_code, lint_code_number, lint_configured, lint_cosmetic, lint_count,
     lint_name, lint_severity, policy_error_message, policy_failure_code, policy_usage_offset,
@@ -52,11 +57,14 @@ use self::authority::{UNUSED_AUTHORITY, capability_name};
 pub use self::authority::{collect_authority};
 use self::comprehension::{COMPREHENSION, comprehension_findings, comprehension_message};
 use self::flow_lints::{
-    ProofName, verified_findings, flow_findings, flow_message, flow_replacement, flow_rule
+    compiler_flow_findings, ProofName, verified_findings, flow_findings, flow_message,
+    flow_replacement, flow_rule, MANUAL_COMBINATOR
 };
+pub use self::perf_lints::{OperatorIndex, operator_index, operator_storage, retain_operators};
 use self::perf_lints::{
-    OVEROWNED_VIEW, PerfRepairs, perf_findings, perf_message, perf_repairs_new, perf_replacement,
-    perf_rule, view_argument, view_argument_count
+    compiler_operator_repair, compiler_operators, OVEROWNED_VIEW, PerfRepairs, perf_findings,
+    perf_message, perf_repairs_new, perf_replacement, perf_rule, view_argument, view_argument_count,
+    PREFER_OPERATORS
 };
 use self::substructural_lints::{
     allocation_region_replacement, mode_repairable, mode_tokens, substructural_findings,
@@ -70,7 +78,11 @@ use self::scoped::{Scopes, effective_level, read_scopes};
 use self::sugar_import::{SugarAction, lexical_standard, plan_sugar_import};
 use self::generated::{overlaps_generated};
 pub use self::errors::{Refusal, invalid_report, lint_preflight_refusal, lint_refusal};
-pub use self::generated::{GeneratedRange, read_generated_ranges};
+pub use self::generated::{
+    GeneratedRange, GeneratedSnapshot, generated_snapshot, generated_snapshot_matches,
+    read_generated_ranges
+};
+use self::idioms::{CODE_NUMBER_OVERBROAD, CODE_NUMBER_UNUSED_EFFECT};
 
 // `Limits::default()` of crates/vesper-lint/src/lib.rs.
 const MAX_FUNCTIONS: u64 = 256;
@@ -85,6 +97,15 @@ const ITEM_FUNCTION: u8 = 2;
 const ITEM_CONFORMANCE: u8 = 6;
 // `MAX_BYTES` of src/lint_commands.rs: the largest source linted.
 pub use self::preflight::{MAX_SOURCE_BYTES, SOURCE_LIMIT};
+
+// Avoid repeating an analysis which rejects the graph before visiting bodies.
+pub fn exceeds_projection_limit(in ast: Ast) -> bool {
+    if ast.fns.len() <= MAX_FUNCTIONS {
+        return false;
+    }
+    let sorted = lint_sorted_functions(in ast);
+    sorted.len() > MAX_FUNCTIONS
+}
 
 // The bounded diagnostic-only visitor needs no candidate buffer or graph
 // replay. Edits, including every package overlay, retain the port ceiling.
@@ -113,8 +134,6 @@ const CODE_CATALOG_BASE: u64 = 3;
 const LEVEL_ALLOW: u64 = 1;
 const LEVEL_DENY: u64 = 3;
 
-const CODE_NUMBER_OVERBROAD: u64 = 101;
-const CODE_NUMBER_UNUSED_EFFECT: u64 = 102;
 const CODE_NUMBER_SHORTHAND: u64 = 104;
 const CODE_NUMBER_STD_SUGAR: u64 = 501;
 const CODE_NUMBER_SUGAR: u64 = 502;
@@ -135,6 +154,7 @@ const EDIT_WORDS: u64 = 6;
 
 // What one run answers: the standard output text, or a decline.
 pub struct LintRun {
+    pub partial: bool,
     pub declined: bool,
     pub stdout: ChunkSeq[u8],
     pub denied: bool,
@@ -144,6 +164,7 @@ pub struct LintRun {
 
 fn declined_run() -> LintRun {
     LintRun {
+        partial: false,
         declined: true,
         stdout: ChunkSeq::new[u8](),
         denied: false,
@@ -158,6 +179,7 @@ pub fn lint_source_limit_run() -> LintRun {
 
 fn failed_run(in message: Str) -> LintRun {
     LintRun {
+        partial: false,
         declined: false,
         stdout: ChunkSeq::new[u8](),
         denied: false,
@@ -475,6 +497,148 @@ fn policy_input_len(source_len: u64, in config: Str) -> u64 {
     }
 }
 
+// The JSON provenance of a run: a file policy names its path, size and
+// digest in the same form `with_file_policy` writes, and a path-free one
+// renders its kind.
+fn policy_provenance(in config: Str, in origin: PolicyOrigin) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    if origin.path.len() == 0 {
+        put(inout o, in file_provenance(in config));
+        return o;
+    }
+    let mut hex = String::new();
+    digest_hex(blake3(in config.as_bytes()), inout hex);
+    let kind = if origin.explicit {
+        EXPLICIT
+    } else {
+        DISCOVERED
+    };
+    put(inout o, in "{\n      \"kind\": ");
+    put_json_string(inout o, in kind.as_bytes());
+    put(inout o, in ",\n      \"path\": ");
+    put_json_string(inout o, in origin.path.as_slice());
+    put(inout o, in ",\n      \"bytes\": ");
+    put_number(inout o, config.len());
+    put(inout o, in ",\n      \"blake3\": ");
+    put_json_string(inout o, in hex.as_bytes());
+    put(inout o, in "\n    }");
+    o
+}
+
+// Whether a partial pass is the syntax-only analysis (its reason may carry
+// the refusal detail after the fixed text).
+fn syntax_only(in pass: PassResult) -> bool {
+    pass.partial
+        && pass.skip_strings.len() >= SYNTAX_ONLY_REASON.len()
+        && same_text(
+            in pass.skip_strings.as_slice(),
+            0,
+            SYNTAX_ONLY_REASON.len(),
+            in SYNTAX_ONLY_REASON.as_bytes()
+        )
+}
+
+// A nearest Loom.toml may supply local lint policy without declaring
+// a compilation unit. Only an unambiguous policy document can do that.
+// Real graph fields always take the package path, even if incomplete.
+const PACKAGE_SIGIL: u8 = 64;
+const PATH_SEPARATOR: u8 = 47;
+
+pub enum LintDocument {
+    InvalidDocument,
+    PackageDocument,
+    PolicyDocument
+}
+
+pub fn lint_document(in config: Str) -> LintDocument {
+    // Apply the same structural and depth budgets as the policy reader
+    // before inspecting decoded TOML names and values.
+    let accepted = handle Fail[LintFail] in {
+        let levels = read_hierarchical_policy(in config);
+        levels.len() >= lint_count()
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !accepted {
+        return LintDocument::InvalidDocument;
+    }
+    let doc = parse(in config.as_bytes());
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => return LintDocument::InvalidDocument,
+    };
+    let fields = match doc.table_fields(root) {
+        Option::Some(entries) => entries,
+        Option::None => return LintDocument::InvalidDocument,
+    };
+    let mut lints = false;
+    for field in fields.as_slice() {
+        let key = field.name.as_slice();
+        if key.eq(in "lints".as_bytes()) {
+            if !doc.is_table(field.value) {
+                return LintDocument::InvalidDocument;
+            }
+            lints = true;
+        } else if key.eq(in "package".as_bytes()) {
+            let metadata = match doc.table_fields(field.value) {
+                Option::Some(items) => items,
+                Option::None => return LintDocument::InvalidDocument,
+            };
+            let mut named = false;
+            for item in metadata.as_slice() {
+                let label = item.name.as_slice();
+                if label.eq(in "name".as_bytes()) {
+                    let name = match doc.string_bytes(item.value) {
+                        Option::Some(text) => text,
+                        Option::None => return LintDocument::InvalidDocument,
+                    };
+                    if name.len() == 0 {
+                        return LintDocument::InvalidDocument;
+                    }
+                    // An unqualified display name alone does not declare
+                    // a Loom package. A qualified one must resolve.
+                    for b in name.as_slice() {
+                        if b == PACKAGE_SIGIL || b == PATH_SEPARATOR {
+                            return LintDocument::PackageDocument;
+                        }
+                    }
+                    named = true;
+                } else if label.eq(in "description".as_bytes()) || label.eq(in "notes".as_bytes()) {
+                    match doc.string_bytes(item.value) {
+                        Option::None => return LintDocument::InvalidDocument,
+                        Option::Some(_) => {},
+                    }
+                } else {
+                    return LintDocument::PackageDocument;
+                }
+            }
+            if !named {
+                return LintDocument::InvalidDocument;
+            }
+        } else {
+            return LintDocument::PackageDocument;
+        }
+    }
+    if lints {
+        LintDocument::PolicyDocument
+    } else {
+        LintDocument::PackageDocument
+    }
+}
+
+// The CLI retains the selected path and the digest of the exact bytes
+// that were parsed. An empty path represents an in-memory policy.
+pub struct PolicyOrigin {
+    pub path: ChunkSeq[u8],
+    pub explicit: bool,
+    pub digest: String,
+}
+
+pub fn anonymous_policy() -> PolicyOrigin {
+    PolicyOrigin { path: ChunkSeq::new[u8](), explicit: false, digest: String::new() }
+}
+
 fn put_policy(
     inout o: ChunkSeq[u8],
     in levels: Slice[u64],
@@ -535,7 +699,9 @@ fn put_policy(
             put(inout o, in ", \"configured\": ");
             put(inout o, in (if configured { "true" } else { "false" }));
             put(inout o, in ", \"available\": false, \"reason\": ");
-            let reason = if pass.partial && pass.skip_strings.as_slice().eq(in SYNTAX_ONLY_REASON.as_bytes()) {
+            let reason = if pass.compiler_report {
+                "partial compiler graph analysis"
+            } else if syntax_only(in pass) {
                 "syntax-only analysis"
             } else if pass.partial {
                 "typed package catalog only"
@@ -665,6 +831,8 @@ struct PassResult {
     unavailable_denied: ChunkSeq[u64],
     expanded: bool,
     partial: bool,
+    compiler_report: bool,
+    typed_lowering_declined: bool,
     authority_complete: bool,
 }
 
@@ -1303,7 +1471,9 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
         unavailable_denied: ChunkSeq::new[u64](),
         expanded: false,
         authority_complete: false,
-        partial: false
+        partial: false,
+        compiler_report: false,
+        typed_lowering_declined: false
     }
 }
 
@@ -1313,6 +1483,7 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
 fn incomplete_rule(rule: u64) -> bool {
     let code = lint_code_number(rule);
     code != CODE_NUMBER_OVERBROAD
+        && code != PREFER_OPERATORS
         && code != CODE_NUMBER_UNUSED_EFFECT
         && code != CODE_NUMBER_SHORTHAND
 }
@@ -1327,6 +1498,7 @@ fn has_rule(in rules: ChunkSeq[u64], rule: u64) -> bool {
 }
 
 const SYNTAX_ONLY_REASON: Str = "lint: syntax-only analysis; typed rules were skipped";
+const COMPILER_REPORT_REASON: Str = "lint: partial compiler graph analysis (surface rules and checked Place IR idioms only)";
 const PACKAGE_CATALOG_REASON: Str = "lint: typed package catalog only; interprocedural effects, modes and shorthand were skipped";
 
 // A conformance is checked through generated dispatch functions. The lint
@@ -1444,6 +1616,24 @@ pub fn lint_verified_contracts(
     in config: Str,
     in generated: Slice[GeneratedRange]
 ) -> LintRun {
+    lint_verified_contracts_with_origin(
+        in bytes,
+        in erased,
+        json,
+        in config,
+        in anonymous_policy(),
+        in generated
+    )
+}
+
+pub fn lint_verified_contracts_with_origin(
+    in bytes: Slice[u8],
+    in erased: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in generated: Slice[GeneratedRange]
+) -> LintRun {
     let levels = handle Fail[LintFail] in {
         read_hierarchical_policy(in config)
     } with {
@@ -1452,7 +1642,7 @@ pub fn lint_verified_contracts(
     if levels.len() < lint_count() || bytes.len() != erased.len() {
         return failed_run(in "invalid verified lint input");
     }
-    let before = syntax_surface(in bytes, in levels.as_slice(), in erased, true);
+    let before = syntax_surface(in bytes, in levels.as_slice(), in erased, true, in "".as_bytes());
     if before.declined {
         return failed_run(in "could not parse verified executable");
     }
@@ -1460,6 +1650,7 @@ pub fn lint_verified_contracts(
         in bytes,
         json,
         in config,
+        in origin,
         false,
         false,
         in generated,
@@ -1473,15 +1664,233 @@ pub fn lint_verified_contracts(
     )
 }
 
+// Carry the refusal stage through the fallback. A syntax report must
+// distinguish a missing source map from a checked graph beyond the limits.
+fn declined_stage(in stage: Str, code: u64) -> PassResult {
+    let mut pass = empty_pass(true, String::new());
+    put(inout pass.skip_strings, in stage);
+    if code != 0 {
+        put(inout pass.skip_strings, in " (code ");
+        put_number(inout pass.skip_strings, code);
+        pass.skip_strings.push(41);
+    }
+    pass
+}
+
 fn syntax_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
-    syntax_surface(in bytes, in levels, in bytes, false)
+    syntax_surface(in bytes, in levels, in bytes, false, in "".as_bytes())
 }
 
 fn syntax_surface(
     in bytes: Slice[u8],
     in levels: Slice[u64],
     in executable: Slice[u8],
-    proof: bool
+    proof: bool,
+    in detail: Slice[u8]
+) -> PassResult {
+    let empty = ChunkSeq::new[OperatorIndex]();
+    surface_report(in bytes, in levels, in executable, proof, in detail, in empty.as_slice(), 0)
+}
+
+pub fn compiler_program(in low: L) -> ChunkSeq[u8] {
+    replay_program(in low.program, in low.ctx.types, in low.ctx.names)
+}
+
+pub fn lint_compiler_module(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in generated: Slice[GeneratedRange],
+    in operators: Slice[OperatorIndex],
+    module: u64,
+    exact: bool
+) -> LintRun {
+    lint_compiler_plan(
+        in bytes,
+        json,
+        in config,
+        in generated,
+        in operators,
+        module,
+        exact,
+        false,
+        false
+    )
+}
+
+// Only program-backed body spans that survived policy selection may
+// become candidates. The driver must jointly lower and compare the new
+// graph before emitting this report or publishing any candidate.
+pub fn lint_compiler_plan(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in generated: Slice[GeneratedRange],
+    in operators: Slice[OperatorIndex],
+    module: u64,
+    exact: bool,
+    fix: bool,
+    semver_safe: bool
+) -> LintRun {
+    lint_compiler_plan_with_origin(
+        in bytes,
+        json,
+        in config,
+        in anonymous_policy(),
+        in generated,
+        in operators,
+        module,
+        exact,
+        fix,
+        semver_safe
+    )
+}
+
+pub fn lint_compiler_plan_with_origin(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in generated: Slice[GeneratedRange],
+    in operators: Slice[OperatorIndex],
+    module: u64,
+    exact: bool,
+    fix: bool,
+    semver_safe: bool
+) -> LintRun {
+    let ok: u64 = 0;
+    let (levels, error) = handle Fail[LintFail] in {
+        (read_hierarchical_policy(in config), ok)
+    } with {
+        raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
+    };
+    if levels.len() < lint_count() {
+        return failed_run(in policy_error_message(error));
+    }
+    let mut pass = if exact {
+        surface_report(
+            in bytes,
+            in levels.as_slice(),
+            in bytes,
+            false,
+            in "".as_bytes(),
+            in operators,
+            module
+        )
+    } else {
+        syntax_surface(
+            in bytes,
+            in levels.as_slice(),
+            in bytes,
+            false,
+            in "compiler module source map unavailable".as_bytes()
+        )
+    };
+    if pass.declined {
+        return failed_run(in "lint could not parse the source within the frontend limits");
+    }
+    if fix
+        && exact
+        && generated.len() == 0
+        && pass.excluded_bodies.len() == 0
+        && pass.error.as_bytes().len() == 0
+        && pass.denied == 0
+        && pass.unavailable_denied.len() == 0
+    {
+        let code = wrapping_add(CODE_CATALOG_BASE, rule_for_number(PREFER_OPERATORS));
+        let mut eligible = ChunkSeq::new[GeneratedRange]();
+        for finding in pass.items.as_slice() {
+            if finding.code == code {
+                eligible.push(GeneratedRange { start: finding.start, end: finding.end });
+            }
+        }
+        let mut edits: u64 = 0;
+        let mut applied = ChunkSeq::new[GeneratedRange]();
+        if eligible.len() != 0 {
+            if let Option::Some(candidate) = compiler_operator_repair(
+                in bytes,
+                in eligible.as_slice(),
+                in operators,
+                module,
+                inout edits,
+                inout applied
+            ) {
+                if edits == 0
+                    || edits != applied.len()
+                    || edits > eligible.len()
+                    || candidate.len() > lint_report_limit()
+                {
+                    return failed_run(in "invalid compiler operator edit plan");
+                }
+                // A call has one unique start in the authored token stream.
+                let mut ends = ChunkSeq::new[u64]();
+                ends.resize(bytes.len(), 0);
+                for span in applied.as_slice() {
+                    let _ = ends.try_set(span.start, span.end);
+                }
+                let mut marked: u64 = 0;
+                for i in 0..pass.items.len() {
+                    if let Option::Some(finding) = pass.items.try_get_mut(i) {
+                        if finding.code == code
+                            && ends.try_get(finding.start) == Option::Some(finding.end)
+                        {
+                            finding.fixable = true;
+                            marked = wrapping_add(marked, 1);
+                        }
+                    }
+                }
+                if marked != edits {
+                    return failed_run(in "compiler edit did not match an eligible diagnostic");
+                }
+                let provenance = policy_provenance(in config, in origin);
+                let stdout = render_report(
+                    in pass,
+                    in pass,
+                    in levels.as_slice(),
+                    in provenance.as_slice(),
+                    policy_input_len(bytes.len(), in config),
+                    json,
+                    true,
+                    edits,
+                    semver_safe
+                );
+                return LintRun {
+                    partial: true,
+                    declined: false,
+                    stdout,
+                    denied: false,
+                    candidate,
+                    error: String::new()
+                };
+            }
+        }
+    }
+    prepare_lint_pass(
+        in bytes,
+        json,
+        in config,
+        in origin,
+        false,
+        false,
+        in generated,
+        in levels,
+        sink pass,
+        false,
+        false,
+        false,
+        false,
+        in "".as_bytes()
+    )
+}
+
+fn surface_report(
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    in executable: Slice[u8],
+    proof: bool,
+    in detail: Slice[u8],
+    in operators: Slice[OperatorIndex],
+    module: u64
 ) -> PassResult {
     let text = match String::from_utf8(in executable) {
         Option::Some(t) => t,
@@ -1497,6 +1906,10 @@ fn syntax_surface(
         return empty_pass(true, String::new());
     }
     let mut items = syntax_idiom_findings(in lowered.ast, in lowered.p.t, bytes.len());
+    if let Option::Some(index) = operators.try_get(0) {
+        compiler_operators(in lowered.ast, in bytes, in index, module, inout items);
+        compiler_flow_findings(in lowered.ast, in lowered.p.t, in bytes, inout items);
+    }
     let mut proof_names = ChunkSeq::new[ProofName]();
     if proof {
         let mut diagnostics = diags_new();
@@ -1510,6 +1923,17 @@ fn syntax_surface(
             inout items
         );
     }
+    let compiler_report = operators.len() != 0;
+    let mut reason = ChunkSeq::new[u8]();
+    if compiler_report {
+        put(inout reason, in COMPILER_REPORT_REASON);
+    } else {
+        put(inout reason, in SYNTAX_ONLY_REASON);
+    }
+    if detail.len() != 0 {
+        put(inout reason, in " / ");
+        reason.extend(in detail);
+    }
     let excluded = conformance_bodies(in lowered.ast);
     partial_report(
         in bytes,
@@ -1519,7 +1943,8 @@ fn syntax_surface(
         in items,
         in proof_names,
         sink excluded,
-        in SYNTAX_ONLY_REASON
+        in reason.as_slice(),
+        compiler_report
     )
 }
 
@@ -1534,7 +1959,8 @@ fn partial_report(
     in items: ChunkSeq[IdiomFinding],
     in proof_names: ChunkSeq[ProofName],
     sink excluded: ChunkSeq[GeneratedRange],
-    in reason: Str
+    in reason: Slice[u8],
+    compiler_report: bool
 ) -> PassResult {
     let scopes = read_scopes(in executable, in levels);
     if scopes.error.as_bytes().len() != 0 {
@@ -1542,9 +1968,10 @@ fn partial_report(
     }
     let mut pass = empty_pass(false, String::new());
     pass.partial = true;
+    pass.compiler_report = compiler_report;
     pass.scoped_policy = scoped_policy_json(in scopes, in bytes);
     pass.excluded_bodies = excluded;
-    pass.skip_strings.extend(in reason.as_bytes());
+    pass.skip_strings.extend(in reason);
     pass.skips.push(SkipEntry {
         function_at: 0,
         function_len: 0,
@@ -1686,7 +2113,8 @@ fn package_catalog(
         in local,
         in proof_names,
         sink excluded,
-        in PACKAGE_CATALOG_REASON
+        in PACKAGE_CATALOG_REASON.as_bytes(),
+        false
     ))
 }
 
@@ -1801,6 +2229,7 @@ pub struct PackageLintModule {
     pub ast: Ast,
     pub base: u64,
     pub native_regions: bool,
+    pub include_sites: ChunkSeq[u64],
 }
 
 fn report_visible_matches(
@@ -1896,6 +2325,123 @@ pub fn lint_prepare_package_with_authority(
     in checked: Option[PackageLintModule],
     inout expected_expansion: ChunkSeq[u8]
 ) -> LintRun {
+    lint_prepare_package_policy(
+        in bytes,
+        json,
+        in config,
+        in anonymous_policy(),
+        in imports,
+        in candidates,
+        authority_complete,
+        in unused_authority,
+        in generated,
+        fix,
+        semver_safe,
+        in checked,
+        inout expected_expansion
+    )
+}
+
+pub fn lint_prepare_package_policy(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
+    in generated: Slice[GeneratedRange],
+    fix: bool,
+    semver_safe: bool,
+    in checked: Option[PackageLintModule],
+    inout expected_expansion: ChunkSeq[u8]
+) -> LintRun {
+    let empty = ChunkSeq::new[OperatorIndex]();
+    let mut requested = false;
+    lint_prepare_package_report_with_origin(
+        in bytes,
+        json,
+        in config,
+        in origin,
+        in imports,
+        in candidates,
+        authority_complete,
+        in unused_authority,
+        in generated,
+        fix,
+        semver_safe,
+        in checked,
+        inout expected_expansion,
+        false,
+        in empty.as_slice(),
+        Option::None,
+        inout requested
+    )
+}
+
+// The package driver can retry a graph-wide typed lowering decline after
+// releasing its file arena. Never treat a policy, scope, source-map, budget
+// or ordinary checking failure as permission to switch analysis.
+pub fn lint_prepare_package_report(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
+    in generated: Slice[GeneratedRange],
+    fix: bool,
+    semver_safe: bool,
+    in checked: Option[PackageLintModule],
+    inout expected_expansion: ChunkSeq[u8],
+    allow_retry: bool,
+    in operators: Slice[OperatorIndex],
+    module_id: Option[u64],
+    inout requested: bool
+) -> LintRun {
+    lint_prepare_package_report_with_origin(
+        in bytes,
+        json,
+        in config,
+        in anonymous_policy(),
+        in imports,
+        in candidates,
+        authority_complete,
+        in unused_authority,
+        in generated,
+        fix,
+        semver_safe,
+        in checked,
+        inout expected_expansion,
+        allow_retry,
+        in operators,
+        module_id,
+        inout requested
+    )
+}
+
+pub fn lint_prepare_package_report_with_origin(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
+    in generated: Slice[GeneratedRange],
+    fix: bool,
+    semver_safe: bool,
+    in checked: Option[PackageLintModule],
+    inout expected_expansion: ChunkSeq[u8],
+    allow_retry: bool,
+    in operators: Slice[OperatorIndex],
+    module_id: Option[u64],
+    inout requested: bool
+) -> LintRun {
+    requested = false;
     let ok: u64 = 0;
     let (levels, error) = handle Fail[LintFail] in {
         (read_hierarchical_policy(in config), ok)
@@ -1905,7 +2451,22 @@ pub fn lint_prepare_package_with_authority(
     if levels.len() < lint_count() {
         return failed_run(in policy_error_message(error));
     }
+    let included = match checked {
+        Option::Some(module) => module.include_sites.len() != 0,
+        Option::None => false,
+    };
+    if fix && included {
+        return failed_run(in "cannot publish edits through an include expansion");
+    }
     let mut pass = match checked {
+        Option::Some(module) if !included && !fix && operators.len() != 0 && module_id.is_some() =>
+            projected_package_pass(
+                in bytes,
+                in levels.as_slice(),
+                in module,
+                in operators,
+                module_id.unwrap_or(0)
+            ),
         Option::Some(module) =>
             analyze_package_pass(
                 in bytes,
@@ -1914,10 +2475,15 @@ pub fn lint_prepare_package_with_authority(
                 in module.text.as_str(),
                 in module.ast,
                 module.base,
-                module.native_regions
+                module.native_regions,
+                in module.include_sites.as_slice()
             ),
-        Option::None => syntax_pass(in bytes, in levels.as_slice()),
+        Option::None => declined_stage(in "checked module source map unavailable", 0),
     };
+    if !included && !fix && allow_retry && operators.len() == 0 && pass.typed_lowering_declined {
+        requested = true;
+        return declined_run();
+    }
     // The checked package catalog still covers an authored file the full
     // analysis declines.
     if pass.declined {
@@ -1935,13 +2501,27 @@ pub fn lint_prepare_package_with_authority(
         }
     }
     if pass.declined {
-        pass = syntax_pass(in bytes, in levels.as_slice());
+        pass = syntax_surface(
+            in bytes,
+            in levels.as_slice(),
+            in bytes,
+            false,
+            in pass.skip_strings.as_slice()
+        );
     }
     if pass.error.as_bytes().len() != 0 {
         return failed_run(in pass.error.as_str());
     }
     if pass.declined {
-        return lint_prepare_with_provenance(in bytes, json, in config, false, false, in generated);
+        return lint_prepare_mapped_policy(
+            in bytes,
+            json,
+            in config,
+            in origin,
+            false,
+            false,
+            in generated
+        );
     }
     apply_generated_ranges(inout pass, in bytes, in generated);
     // This path cannot replay changes against the assembled package. Keep
@@ -2029,7 +2609,10 @@ pub fn lint_prepare_package_with_authority(
             }
             pass.items = other_items;
         }
-        finding.fixable = !plan.ambiguous && generated.len() == 0;
+        // A graph proposal alone has not passed the cross-module proof.
+        // The driver only publishes a fix report after rechecking every
+        // affected overlay. Keep all unverified choices available to Lens.
+        finding.fixable = fix && !plan.ambiguous && generated.len() == 0;
         finding
             .denied = effective_level(in scopes, in levels.as_slice(), rule, plan.start, plan.end)
             == LEVEL_DENY;
@@ -2101,7 +2684,7 @@ pub fn lint_prepare_package_with_authority(
         }
         put(inout pass.strings, in "}");
         finding.detail_len = wrapping_sub(pass.strings.len(), finding.detail_at);
-        if fix && finding.fixable {
+        if fix && finding.fixable && pass.unavailable_denied.len() == 0 {
             let mut outcome = empty_pass(false, String::new());
             outcome.items.extend(in pass.items.as_slice());
             outcome.denied = pass.denied;
@@ -2110,12 +2693,14 @@ pub fn lint_prepare_package_with_authority(
             outcome.excluded_bodies.extend(in pass.excluded_bodies.as_slice());
             outcome.unavailable_denied.extend(in pass.unavailable_denied.as_slice());
             outcome.partial = pass.partial;
+            outcome.compiler_report = pass.compiler_report;
             pass.items.push(finding);
+            let provenance = policy_provenance(in config, in origin);
             let stdout = render_report(
                 in pass,
                 in outcome,
                 in levels.as_slice(),
-                in file_provenance(in config).as_bytes(),
+                in provenance.as_slice(),
                 policy_input_len(bytes.len(), in config),
                 json,
                 true,
@@ -2128,6 +2713,7 @@ pub fn lint_prepare_package_with_authority(
             );
             expected_expansion.extend(in plan.expansion.as_slice());
             return LintRun {
+                partial: outcome.partial || outcome.skips.len() != 0,
                 declined: false,
                 stdout,
                 denied: outcome.denied != 0 || outcome.unavailable_denied.len() != 0,
@@ -2142,11 +2728,12 @@ pub fn lint_prepare_package_with_authority(
     } else if fix && over_limit {
         return failed_run(in SUGAR_SEARCH_LIMIT);
     }
+    let provenance = policy_provenance(in config, in origin);
     let stdout = render_report(
         in pass,
         in pass,
         in levels.as_slice(),
-        in file_provenance(in config).as_bytes(),
+        in provenance.as_slice(),
         policy_input_len(bytes.len(), in config),
         json,
         false,
@@ -2154,6 +2741,7 @@ pub fn lint_prepare_package_with_authority(
         false
     );
     LintRun {
+        partial: pass.partial || pass.skips.len() != 0,
         declined: false,
         stdout,
         denied: pass.denied != 0 || pass.unavailable_denied.len() != 0,
@@ -2232,9 +2820,109 @@ fn code_text(code: u64) -> Str {
     }
 }
 
+// A diagnostic-only include map starts with the checked module's bounds,
+// the authored file's bounds and MAP_INCLUDES. Its other rows describe the
+// loader's replacement ranges. Ordinary sugar mappings keep their own format.
+const MAP_INCLUDES: u64 = 2;
+const INCLUDE_SITE_WORDS: u64 = 4;
+
+fn include_map(
+    in bytes: Slice[u8],
+    in checked: Slice[u8],
+    base: u64,
+    in sites: Slice[u64],
+    inout mappings: ChunkSeq[u64]
+) -> bool {
+    if base > checked.len() || sites.len() == 0 || sites.len() % INCLUDE_SITE_WORDS != 0 {
+        return false;
+    }
+    let capacity = checked.len() -% base;
+    mappings.push(base);
+    mappings.push(base);
+    mappings.push(0);
+    mappings.push(bytes.len());
+    mappings.push(MAP_INCLUDES);
+    let mut previous: u64 = 0;
+    let mut original: u64 = 0;
+    for i in 0..sites.len() / INCLUDE_SITE_WORDS {
+        let at = i *% INCLUDE_SITE_WORDS;
+        let es = sites.try_get(at).unwrap_or(NONE);
+        let ee = sites.try_get(at +% 1).unwrap_or(NONE);
+        let os = sites.try_get(at +% 2).unwrap_or(NONE);
+        let oe = sites.try_get(at +% 3).unwrap_or(NONE);
+        if es < previous
+            || es >= ee
+            || ee > capacity
+            || os < original
+            || os >= oe
+            || oe > bytes.len()
+            || es -% previous != os -% original
+            || !checked[base +% previous..base +% es].eq(in bytes[original..os])
+        {
+            return false;
+        }
+        mappings.push(base +% es);
+        mappings.push(base +% ee);
+        mappings.push(os);
+        mappings.push(oe);
+        mappings.push(0);
+        previous = ee;
+        original = oe;
+    }
+    let tail = bytes.len() -% original;
+    if tail > capacity -% previous {
+        return false;
+    }
+    let end = base +% previous +% tail;
+    checked[base +% previous..end].eq(in bytes[original..bytes.len()])
+        && mappings.try_set(MAP_EXP_END, end)
+}
+
+// Only the boundaries of a replaced call are source positions. A span
+// enclosing a whole include can be mapped, but a byte inside the quoted
+// payload cannot. The sites are ordered and non-overlapping.
+fn include_position(in mappings: Slice[u64], offset: u64) -> Option[u64] {
+    let start = mappings.try_get(MAP_EXP_START)?;
+    let end = mappings.try_get(MAP_EXP_END)?;
+    if offset < start || offset > end {
+        return Option::None;
+    }
+    let mut lo: u64 = 1;
+    let mut hi = mappings.len() / MAP_WORDS;
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2;
+        if mappings.try_get(mid *% MAP_WORDS +% MAP_EXP_START)? <= offset {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 1 {
+        return Option::Some(offset -% start);
+    }
+    let row = (lo -% 1) *% MAP_WORDS;
+    if offset == mappings.try_get(row +% MAP_EXP_START)? {
+        return mappings.try_get(row +% MAP_ORIG_START);
+    }
+    let after = mappings.try_get(row +% MAP_EXP_END)?;
+    if offset < after {
+        return Option::None;
+    }
+    let authored = mappings.try_get(row +% MAP_ORIG_END)?;
+    Option::Some(authored +% (offset -% after))
+}
+
 fn map_span(in mappings: Slice[u64], start: u64, end: u64) -> Option[(u64, u64)] {
     if mappings.len() == 0 {
         return Option::Some((start, end));
+    }
+    if mappings.try_get(MAP_COPIED) == Option::Some(MAP_INCLUDES) {
+        if end < start {
+            return Option::None;
+        }
+        let lo = include_position(in mappings, start)?;
+        let hi = include_position(in mappings, end)?;
+        return Option::Some((lo, hi));
     }
     let rows = mappings.len() / MAP_WORDS;
     for r in 0..rows {
@@ -2493,7 +3181,7 @@ fn analyze_pass(
         Option::Some(w) => w,
         Option::None if code == DECLINED_LINT_TYPE_COMPLEXITY =>
             return empty_pass(false, str_to_string(in TYPE_NESTING_LIMIT)),
-        Option::None => return empty_pass(true, String::new()),
+        Option::None => return declined_stage(in TYPED_LOWERING_DECLINED, code),
     };
     analyze_checked_pass(
         in bytes,
@@ -2514,6 +3202,35 @@ fn analyze_pass(
     )
 }
 
+const TYPED_LOWERING_DECLINED: Str = "typed lowering declined";
+
+fn projected_package_pass(
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    in module: PackageLintModule,
+    in operators: Slice[OperatorIndex],
+    module_id: u64
+) -> PassResult {
+    let checked = module.text.as_bytes();
+    let end = module.base +% bytes.len();
+    if !preflight_admits(in bytes)
+        || end < module.base
+        || end > checked.len()
+        || !checked[module.base..end].eq(in bytes)
+    {
+        return declined_stage(in "checked module source map unavailable", 0);
+    }
+    surface_report(
+        in bytes,
+        in levels,
+        in bytes,
+        false,
+        in TYPED_LOWERING_DECLINED.as_bytes(),
+        in operators,
+        module_id
+    )
+}
+
 fn analyze_package_pass(
     in bytes: Slice[u8],
     in levels: Slice[u64],
@@ -2521,10 +3238,11 @@ fn analyze_package_pass(
     in checked_text: Str,
     in ast: Ast,
     base: u64,
-    native_regions: bool
+    native_regions: bool,
+    in include_sites: Slice[u64]
 ) -> PassResult {
     if !preflight_admits(in bytes) {
-        return empty_pass(true, String::new());
+        return declined_stage(in "module preflight declined", 0);
     }
     let scopes = read_scopes(in bytes, in levels);
     if scopes.error.as_bytes().len() != 0 {
@@ -2534,21 +3252,38 @@ fn analyze_package_pass(
     raw.extend(in bytes);
     let end = wrapping_add(base, bytes.len());
     let checked_bytes = checked_text.as_bytes();
-    if end > checked_bytes.len() || !checked_bytes[base..end].eq(in bytes) {
-        return empty_pass(true, String::new());
-    }
     let mut mappings = ChunkSeq::with_capacity[u64](MAP_WORDS);
-    mappings.push(base);
-    mappings.push(end);
-    mappings.push(0);
-    mappings.push(bytes.len());
-    mappings.push(1);
+    if include_sites.len() != 0 {
+        if !include_map(in bytes, in checked_bytes, base, in include_sites, inout mappings) {
+            return empty_pass(false, str_to_string(in "include map does not match checked source"));
+        }
+    } else {
+        if end < base || end > checked_bytes.len() || !checked_bytes[base..end].eq(in bytes) {
+            return declined_stage(in "module bytes do not match checked source", 0);
+        }
+        mappings.push(base);
+        mappings.push(end);
+        mappings.push(0);
+        mappings.push(bytes.len());
+        mappings.push(1);
+    }
+    // A package graph replays the checked lowering. Its decline lets the
+    // driver retry with the compiler graph after releasing its file arena.
     let mut code: u64 = 1;
-    let mut world = match lint_world_with_target(in checked_text, in ast, native_regions, inout code) {
+    let mut world = match lint_replay_world_with_target(
+        in checked_text,
+        in ast,
+        native_regions,
+        inout code
+    ) {
         Option::Some(w) => w,
         Option::None if code == DECLINED_LINT_TYPE_COMPLEXITY =>
             return empty_pass(false, str_to_string(in TYPE_NESTING_LIMIT)),
-        Option::None => return empty_pass(true, String::new()),
+        Option::None => {
+            let mut pass = declined_stage(in TYPED_LOWERING_DECLINED, code);
+            pass.typed_lowering_declined = true;
+            return pass;
+        },
     };
     let facts = lint_facts_in_graph(in ast, inout world);
     analyze_checked_pass(
@@ -2724,7 +3459,7 @@ fn analyze_checked_pass(
         return empty_pass(false, str_to_string(in TYPE_NESTING_LIMIT));
     }
     if facts.declined != 0 {
-        return empty_pass(true, String::new());
+        return declined_stage(in "lint fact extraction declined", facts.declined);
     }
     let sorted = lint_sorted_functions(in module);
     let referenced = value_references(in module);
@@ -2751,7 +3486,7 @@ fn analyze_checked_pass(
     }
     let blob_text = match String::from_utf8(in facts.blob.as_slice()) {
         Option::Some(t) => t,
-        Option::None => return empty_pass(true, String::new()),
+        Option::None => return declined_stage(in "invalid fact text", 0),
     };
     let result = handle Fail[LintFail] in {
         let limits = AnalysisLimits {
@@ -2766,7 +3501,7 @@ fn analyze_checked_pass(
         raise(_e, _) => ChunkSeq::new[u64](),
     };
     if result.len() < 2 {
-        return empty_pass(true, String::new());
+        return declined_stage(in "projection analysis refused graph", 0);
     }
     let work = word(in result, 0);
     let findings = word(in result, 1);
@@ -2866,7 +3601,11 @@ fn analyze_checked_pass(
             fixable = emit
                 && (!expanded || package_graph)
                 && (!semver_safe
-                    || private_function(in module, sorted.try_get(fi).unwrap_or(none()), node.name));
+                    || private_function(
+                        in module,
+                        sorted.try_get(fi).unwrap_or(none()),
+                        node.name
+                    ));
             if fixable {
                 edit_kind = EDIT_EFFECT;
             }
@@ -2936,7 +3675,9 @@ fn analyze_checked_pass(
                 ) {
                     let mut uniform = true;
                     for index in 0..list_len(in module, p.projection_passes) {
-                        if list_at(in module, p.projection_passes, index) != widen_u32(TyPass::Inout) {
+                        if list_at(in module, p.projection_passes, index)
+                            != widen_u32(TyPass::Inout)
+                        {
                             uniform = false;
                             break;
                         }
@@ -3630,7 +4371,9 @@ fn analyze_checked_pass(
         unavailable_denied: unavailable_denied,
         expanded: expanded,
         authority_complete: false,
-        partial: false
+        partial: false,
+        compiler_report: false,
+        typed_lowering_declined: false
     }
 }
 
@@ -4080,7 +4823,11 @@ fn render_report(
     let count = before.items.len();
     let skipped = before.skips.len();
     let denied = outcome_from.denied;
-    let remaining_warnings = wrapping_sub(outcome_from.items.len(), denied);
+    let remaining_warnings = if changed && before.compiler_report {
+        wrapping_sub(wrapping_sub(outcome_from.items.len(), denied), applied_edits)
+    } else {
+        wrapping_sub(outcome_from.items.len(), denied)
+    };
     let has_unavailable_deny = outcome_from.unavailable_denied.len() != 0;
     if json {
         put(inout o, in "{\n  \"schema_version\": 1,\n  \"status\": ");
@@ -4313,6 +5060,7 @@ pub fn analyze_source(
         false
     );
     LintRun {
+        partial: pass.partial,
         declined: false,
         stdout,
         denied: pass.denied != 0 || pass.unavailable_denied.len() != 0,
@@ -4566,7 +5314,36 @@ pub fn lint_prepare_with_provenance(
     semver_safe: bool,
     in generated: Slice[GeneratedRange]
 ) -> LintRun {
-    lint_prepare_with_target(in bytes, json, in config, fix, semver_safe, in generated, false)
+    lint_prepare_mapped_policy(
+        in bytes,
+        json,
+        in config,
+        in anonymous_policy(),
+        fix,
+        semver_safe,
+        in generated
+    )
+}
+
+pub fn lint_prepare_mapped_policy(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    fix: bool,
+    semver_safe: bool,
+    in generated: Slice[GeneratedRange]
+) -> LintRun {
+    lint_prepare_target_policy(
+        in bytes,
+        json,
+        in config,
+        in origin,
+        fix,
+        semver_safe,
+        in generated,
+        false
+    )
 }
 
 pub fn lint_prepare_with_target(
@@ -4578,10 +5355,33 @@ pub fn lint_prepare_with_target(
     in generated: Slice[GeneratedRange],
     native_regions: bool
 ) -> LintRun {
+    lint_prepare_target_policy(
+        in bytes,
+        json,
+        in config,
+        in anonymous_policy(),
+        fix,
+        semver_safe,
+        in generated,
+        native_regions
+    )
+}
+
+pub fn lint_prepare_target_policy(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    fix: bool,
+    semver_safe: bool,
+    in generated: Slice[GeneratedRange],
+    native_regions: bool
+) -> LintRun {
     lint_prepare_target_mode(
         in bytes,
         json,
         in config,
+        in origin,
         fix,
         semver_safe,
         in generated,
@@ -4605,10 +5405,37 @@ pub fn lint_prepare_package_body(
     authority_complete: bool,
     in unused_authority: Slice[u8]
 ) -> LintRun {
+    lint_prepare_package_body_with_origin(
+        in bytes,
+        json,
+        in config,
+        in anonymous_policy(),
+        fix,
+        semver_safe,
+        in generated,
+        native_regions,
+        authority_complete,
+        in unused_authority
+    )
+}
+
+pub fn lint_prepare_package_body_with_origin(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    fix: bool,
+    semver_safe: bool,
+    in generated: Slice[GeneratedRange],
+    native_regions: bool,
+    authority_complete: bool,
+    in unused_authority: Slice[u8]
+) -> LintRun {
     lint_prepare_target_mode(
         in bytes,
         json,
         in config,
+        in origin,
         fix,
         semver_safe,
         in generated,
@@ -4623,6 +5450,7 @@ fn lint_prepare_target_mode(
     in bytes: Slice[u8],
     json: bool,
     in config: Str,
+    in origin: PolicyOrigin,
     fix: bool,
     semver_safe: bool,
     in generated: Slice[GeneratedRange],
@@ -4651,7 +5479,13 @@ fn lint_prepare_target_mode(
         lexical_sugar_edits
     );
     if before.declined {
-        before = syntax_pass(in bytes, in levels.as_slice());
+        before = syntax_surface(
+            in bytes,
+            in levels.as_slice(),
+            in bytes,
+            false,
+            in before.skip_strings.as_slice()
+        );
         if before.declined {
             if fix {
                 return failed_run(
@@ -4665,6 +5499,7 @@ fn lint_prepare_target_mode(
         in bytes,
         json,
         in config,
+        in origin,
         fix,
         semver_safe,
         in generated,
@@ -4694,6 +5529,38 @@ pub fn lint_prepare_checked_graph(
     authority_complete: bool,
     in unused_authority: Slice[u8]
 ) -> LintRun {
+    lint_prepare_checked_graph_with_origin(
+        in bytes,
+        json,
+        in config,
+        in anonymous_policy(),
+        fix,
+        semver_safe,
+        in generated,
+        in checked_text,
+        in ast,
+        base,
+        native_regions,
+        authority_complete,
+        in unused_authority
+    )
+}
+
+pub fn lint_prepare_checked_graph_with_origin(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in origin: PolicyOrigin,
+    fix: bool,
+    semver_safe: bool,
+    in generated: Slice[GeneratedRange],
+    in checked_text: Str,
+    in ast: Ast,
+    base: u64,
+    native_regions: bool,
+    authority_complete: bool,
+    in unused_authority: Slice[u8]
+) -> LintRun {
     let no_policy_error: u64 = 0;
     let (levels, policy_error) = handle Fail[LintFail] in {
         (read_hierarchical_policy(in config), no_policy_error)
@@ -4703,6 +5570,7 @@ pub fn lint_prepare_checked_graph(
     if levels.len() < lint_count() {
         return failed_run(in policy_error_message(policy_error));
     }
+    let no_includes = ChunkSeq::new[u64]();
     let before = analyze_package_pass(
         in bytes,
         in levels.as_slice(),
@@ -4710,7 +5578,8 @@ pub fn lint_prepare_checked_graph(
         in checked_text,
         in ast,
         base,
-        native_regions
+        native_regions,
+        in no_includes.as_slice()
     );
     if before.declined {
         return declined_run();
@@ -4719,6 +5588,7 @@ pub fn lint_prepare_checked_graph(
         in bytes,
         json,
         in config,
+        in origin,
         fix,
         semver_safe,
         in generated,
@@ -4794,6 +5664,7 @@ fn apply_scheduled(
         return failed_run(in "autofix edit validation failed");
     }
     LintRun {
+        partial: false,
         declined: false,
         stdout: ChunkSeq::new[u8](),
         denied: false,
@@ -4802,9 +5673,53 @@ fn apply_scheduled(
     }
 }
 
-fn mode_edits(in pass: PassResult) -> ChunkSeq[PlannedEdit] {
+// Recompute nested arithmetic after each inner repair. Use only the
+// rechecked spans and keep mode changes in their own nonoverlapping batch.
+fn followup_edits(in pass: PassResult, modes: bool) -> ChunkSeq[PlannedEdit] {
     let mode = wrapping_add(CODE_CATALOG_BASE, rule_for_number(103));
+    let operators = wrapping_add(CODE_CATALOG_BASE, rule_for_number(PREFER_OPERATORS));
+    let combinator = wrapping_add(CODE_CATALOG_BASE, rule_for_number(MANUAL_COMBINATOR));
     let mut edits = ChunkSeq::new[PlannedEdit]();
+    for idx in 0..pass.items.len() {
+        let item = pass.items.try_get(idx).unwrap_or(no_found());
+        if item.code == operators
+            && item.fixable
+            && item.has_edit
+            && !overlaps_any(in edits.as_slice(), item.edit_start, item.edit_end)
+        {
+            edits.push(PlannedEdit {
+                finding: idx,
+                start: item.edit_start,
+                end: item.edit_end,
+                rep_at: item.rep_at,
+                rep_len: item.rep_len
+            });
+        }
+    }
+    // An operator rewrite can prove the last apparent capture was a
+    // primitive callee. Recheck the callback proof after all operators
+    // have been rewritten and before changing any callers' modes.
+    if edits.len() == 0 {
+        for idx in 0..pass.items.len() {
+            let item = pass.items.try_get(idx).unwrap_or(no_found());
+            if item.code == combinator
+                && item.fixable
+                && item.has_edit
+                && !overlaps_any(in edits.as_slice(), item.edit_start, item.edit_end)
+            {
+                edits.push(PlannedEdit {
+                    finding: idx,
+                    start: item.edit_start,
+                    end: item.edit_end,
+                    rep_at: item.rep_at,
+                    rep_len: item.rep_len
+                });
+            }
+        }
+    }
+    if !modes || edits.len() != 0 {
+        return edits;
+    }
     for idx in 0..pass.items.len() {
         let item = pass.items.try_get(idx).unwrap_or(no_found());
         if item.code == mode && item.edit_kind == EDIT_VIEW && item.fixable && item.has_edit {
@@ -4876,6 +5791,7 @@ fn prepare_lint_pass(
     in bytes: Slice[u8],
     json: bool,
     in config: Str,
+    in origin: PolicyOrigin,
     fix: bool,
     semver_safe: bool,
     in generated: Slice[GeneratedRange],
@@ -4890,6 +5806,7 @@ fn prepare_lint_pass(
     let mut before = before;
     if before.error.as_bytes().len() != 0 {
         return LintRun {
+            partial: false,
             declined: false,
             stdout: ChunkSeq::new[u8](),
             denied: false,
@@ -4902,12 +5819,15 @@ fn prepare_lint_pass(
     if fix && before.partial && before.excluded_bodies.len() == 0 {
         return failed_run(in "autofix requires checked lint analysis; no changes were made");
     }
-    if !fix || before.partial {
+    // An unavailable deny cannot be discharged by scheduling edits in
+    // other rules. Keep its diagnostic and withhold the candidate.
+    if !fix || before.partial || before.unavailable_denied.len() != 0 {
+        let provenance = policy_provenance(in config, in origin);
         let out_bytes = render_report(
             in before,
             in before,
             in levels.as_slice(),
-            in file_provenance(in config).as_bytes(),
+            in provenance.as_slice(),
             policy_input_len(bytes.len(), in config),
             json,
             false,
@@ -4915,6 +5835,7 @@ fn prepare_lint_pass(
             false
         );
         return LintRun {
+            partial: before.partial || before.skips.len() != 0,
             declined: false,
             stdout: out_bytes,
             denied: before.denied != 0 || before.unavailable_denied.len() != 0,
@@ -4941,6 +5862,8 @@ fn prepare_lint_pass(
     // newly introduced calls are checked against the original signature.
     let mode = wrapping_add(CODE_CATALOG_BASE, rule_for_number(103));
     let defer_modes = !graph_recheck && generated.len() == 0;
+    let operators = wrapping_add(CODE_CATALOG_BASE, rule_for_number(PREFER_OPERATORS));
+    let mut arithmetic = false;
     let mut calls_changed = false;
     let mut deferred = false;
     // Sort body edits shortest-span first so nested idioms/sugars resolve cleanly.
@@ -4951,6 +5874,7 @@ fn prepare_lint_pass(
             && item.has_edit
             && item.edit_start < item.edit_end
         {
+            arithmetic = arithmetic || item.code == operators;
             body_order.push(idx);
         }
     }
@@ -4968,8 +5892,14 @@ fn prepare_lint_pass(
             let alen = wrapping_sub(a.edit_end, a.edit_start);
             let blen = wrapping_sub(b.edit_end, b.edit_start);
             let order_modes = defer_modes && (a.code == mode) != (b.code == mode);
+            // A spelling preference must not displace a reduction or a
+            // comprehension that consumes the entire call.
+            let order_ops = !order_modes && (a.code == operators) != (b.code == operators);
             if (order_modes && b.code == mode)
-                || (!order_modes && (alen < blen || (alen == blen && a.edit_start < b.edit_start)))
+                || (order_ops && b.code == operators)
+                || (!order_modes
+                    && !order_ops
+                    && (alen < blen || (alen == blen && a.edit_start < b.edit_start)))
             {
                 let hv = body_order.try_get(y).unwrap_or(0);
                 let _ = body_order.try_set(y, body_order.try_get(wrapping_sub(y, 1)).unwrap_or(0));
@@ -5024,11 +5954,12 @@ fn prepare_lint_pass(
     }
 
     if scheduled.len() == 0 {
+        let provenance = policy_provenance(in config, in origin);
         let out_bytes = render_report(
             in before,
             in before,
             in levels.as_slice(),
-            in file_provenance(in config).as_bytes(),
+            in provenance.as_slice(),
             policy_input_len(bytes.len(), in config),
             json,
             false,
@@ -5036,6 +5967,7 @@ fn prepare_lint_pass(
             semver_safe
         );
         return LintRun {
+            partial: before.partial || before.skips.len() != 0,
             declined: false,
             stdout: out_bytes,
             denied: before.denied != 0 || before.unavailable_denied.len() != 0,
@@ -5082,13 +6014,15 @@ fn prepare_lint_pass(
                 outcome.items.push(item);
             }
         }
+        let provenance = policy_provenance(in config, in origin);
         return LintRun {
+            partial: false,
             declined: false,
             stdout: render_report(
                 in before,
                 in outcome,
                 in levels.as_slice(),
-                in file_provenance(in config).as_bytes(),
+                in provenance.as_slice(),
                 policy_input_len(bytes.len(), in config),
                 json,
                 changed,
@@ -5119,14 +6053,22 @@ fn prepare_lint_pass(
     let mut edit_count = scheduled.len();
     let mut forwarded = deferred;
     for edit in scheduled.as_slice() {
-        if before.items.try_get(edit.finding).unwrap_or(no_found()).code == mode {
+        let code = before.items.try_get(edit.finding).unwrap_or(no_found()).code;
+        if code == mode {
             forwarded = true;
-            break;
         }
     }
-    if forwarded && generated.len() == 0 {
+    if (forwarded || arithmetic) && generated.len() == 0 {
+        // The outer calls were deferred when a shorter inner edit won.
+        // Require every fixable operator finding to disappear on replay.
+        for i in 0..before.items.len() {
+            let item = before.items.try_get(i).unwrap_or(no_found());
+            if item.code == operators && item.has_edit && item.fixable {
+                let _ = scheduled_finding.try_set(i, true);
+            }
+        }
         for _ in 0..MAX_CALL_DEPTH {
-            let extra = mode_edits(in after);
+            let extra = followup_edits(in after, forwarded);
             if extra.len() == 0 {
                 break;
             }
@@ -5135,7 +6077,7 @@ fn prepare_lint_pass(
                 return next;
             }
             if next.candidate.len() >= candidate.len() {
-                return failed_run(in "mode autofix made no progress");
+                return failed_run(in "follow-up autofix made no progress");
             }
             candidate = next.candidate;
             edit_count = wrapping_add(edit_count, extra.len());
@@ -5213,11 +6155,12 @@ fn prepare_lint_pass(
     }
     let changed = !bytes_equal(in candidate.as_slice(), in bytes);
     let applied = if changed { edit_count } else { 0 };
+    let provenance = policy_provenance(in config, in origin);
     let out_bytes = render_report(
         in before,
         in after,
         in levels.as_slice(),
-        in file_provenance(in config).as_bytes(),
+        in provenance.as_slice(),
         policy_input_len(bytes.len(), in config),
         json,
         changed,
@@ -5225,6 +6168,7 @@ fn prepare_lint_pass(
         semver_safe
     );
     LintRun {
+        partial: false,
         declined: false,
         stdout: out_bytes,
         denied: after.denied != 0 || after.unavailable_denied.len() != 0,
@@ -5238,6 +6182,67 @@ fn prepare_lint_pass(
 }
 
 test {
+    fn test_standalone_lint_document() -> bool {
+        lint_document(in "[lints.vesper]\nunused_effect_capability='deny'")
+            == LintDocument::PolicyDocument
+            && lint_document(
+                in "[package]\nname='tool'\ndescription='[dependencies]'\n[\"lints\".\"vesper\"]\nunused_effect_capability='allow'"
+            )
+                == LintDocument::PolicyDocument
+            && lint_document(in "[package]\nname='@local/tool'\n[lints.vesper]")
+                == LintDocument::PackageDocument
+            && lint_document(in "[package]\nname='tool'\nversion='1'\n[lints.vesper]")
+                == LintDocument::PackageDocument
+            && lint_document(in "[lints.vesper]\n[dependencies]") == LintDocument::PackageDocument
+            && lint_document(in "[workspace]\n[lints.vesper]") == LintDocument::PackageDocument
+    }
+
+    fn test_malformed_policy_cannot_select_standalone_lint() -> bool {
+        lint_document(in "[lints.vesper]\nno_such_rule='deny'") == LintDocument::InvalidDocument
+            && lint_document(
+                in "[lints.vesper]\nunused_effect_capability='deny'\nunused_effect_capability='allow'"
+            )
+                == LintDocument::InvalidDocument
+            && lint_document(in "[package]\nname=4\n[lints.vesper]")
+                == LintDocument::InvalidDocument
+            && lint_document(in "[package]\nname='tool'\nnotes=7\n[lints.vesper]")
+                == LintDocument::InvalidDocument
+            && lint_document(in "[lints.vesper]\n[package") == LintDocument::InvalidDocument
+            && lint_document(in "[lints.vesper]\n[package]\nname=''")
+                == LintDocument::InvalidDocument
+    }
+
+    fn test_explicit_empty_policy_and_discovery_are_distinct() -> bool {
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in "a\"b.toml".as_bytes());
+        let mut origin = PolicyOrigin { path: path, explicit: true, digest: String::new() };
+        let ranges = ChunkSeq::new[GeneratedRange]();
+        let source = "fn answer() -> u64 { 42 }";
+        let first = lint_prepare_mapped_policy(
+            in source.as_bytes(),
+            true,
+            in "",
+            in origin,
+            false,
+            false,
+            in ranges.as_slice()
+        );
+        origin.explicit = false;
+        let other = lint_prepare_mapped_policy(
+            in source.as_bytes(),
+            true,
+            in "",
+            in origin,
+            false,
+            false,
+            in ranges.as_slice()
+        );
+        contains_slice(in first.stdout.as_slice(), in "\"kind\": \"explicit\"".as_bytes())
+            && contains_slice(in first.stdout.as_slice(), in "\"path\": \"a\\\"b.toml\"".as_bytes())
+            && contains_slice(in first.stdout.as_slice(), in "\"bytes\": 0".as_bytes())
+            && contains_slice(in other.stdout.as_slice(), in "\"kind\": \"discovered\"".as_bytes())
+    }
+
     fn test_generated_sidecar_range_preserves_authored_fix() -> bool {
         let prefix = "copy struct Pair { a: u64 }\nfn generated(a: u64) -> Pair { Pair { a: a } }\n";
         let authored = "fn authored(a: u64) -> Pair { Pair { a: a } }\n";
@@ -5356,6 +6361,8 @@ test {
             false
         );
         !report.declined
+            && report.partial
+            && enforce.partial
             && !report.denied
             && contains(in report.stdout.as_slice(), in "\"status\": \"partial\"")
             && contains(in report.stdout.as_slice(), in "\"function\": \"report\"")
@@ -5368,6 +6375,509 @@ test {
                 in enforce.stdout.as_slice(),
                 in "\"unavailable_denied_rules\": [\"unused_effect_capability\"]"
             )
+    }
+
+    fn test_include_map_checks_boundaries_and_copied_bytes() -> bool {
+        let raw = "Ainclude_str(\"x\")Binclude_str(\"y\")C";
+        let text = "xxA\"a\"B\"def\"Cyy";
+        let mut sites = ChunkSeq::new[u64]();
+        sites.push(1);
+        sites.push(4);
+        sites.push(1);
+        sites.push(17);
+        sites.push(5);
+        sites.push(10);
+        sites.push(18);
+        sites.push(34);
+        let mut maps = ChunkSeq::new[u64]();
+        if !include_map(in raw.as_bytes(), in text.as_bytes(), 2, in sites.as_slice(), inout maps) {
+            return false;
+        }
+        let m = maps.as_slice();
+        let (start, end) = match map_span(in m, 2, 13) {
+            Option::Some(span) => span,
+            Option::None => return false,
+        };
+        let (lo, hi) = match map_span(in m, 6, 7) {
+            Option::Some(span) => span,
+            Option::None => return false,
+        };
+        if start != 0
+            || end != 35
+            || lo != 17
+            || hi != 18
+            || include_position(in m, 12) != Option::Some(34)
+            || map_span(in m, 4, 5).is_some()
+            || map_span(in m, 2, 9).is_some()
+            || map_span(in m, 1, 3).is_some()
+            || map_span(in m, 3, 14).is_some()
+            || map_span(in m, 7, 6).is_some()
+        {
+            return false;
+        }
+        let mut stale = ChunkSeq::new[u64]();
+        if include_map(
+            in raw.as_bytes(),
+            in "xxA\"a\"D\"def\"Cyy".as_bytes(),
+            2,
+            in sites.as_slice(),
+            inout stale
+        ) {
+            return false;
+        }
+        let _ = sites.try_set(4, 3);
+        let mut overlap = ChunkSeq::new[u64]();
+        !include_map(in raw.as_bytes(), in text.as_bytes(), 2, in sites.as_slice(), inout overlap)
+    }
+
+    fn test_include_report_maps_typed_calls_and_refuses_edits() -> bool {
+        let raw = "fn label()->Str { include_str(\"x\") }\nfn mix(x:u64)->u64 { wrapping_add(x, 1) }";
+        let text = "fn label()->Str { \"abc\" }\nfn mix(x:u64)->u64 { wrapping_add(x, 1) }";
+        let mut sites = ChunkSeq::new[u64]();
+        sites.push(18);
+        sites.push(23);
+        sites.push(18);
+        sites.push(34);
+        let checked = Option::Some(PackageLintModule {
+            text: str_to_string(in text),
+            ast: lower_source(in text).ast,
+            base: 0,
+            native_regions: false,
+            include_sites: sites
+        });
+        let candidates = ChunkSeq::new[PackageSugarCandidate]();
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let unused = ChunkSeq::new[u8]();
+        let mut expansion = ChunkSeq::new[u8]();
+        let report = lint_prepare_package_with_authority(
+            in raw.as_bytes(),
+            true,
+            in "",
+            in imports_none(),
+            in candidates,
+            true,
+            in unused.as_slice(),
+            in generated.as_slice(),
+            false,
+            false,
+            in checked,
+            inout expansion
+        );
+        if report.declined
+            || report.error.as_bytes().len() != 0
+            || !contains(in report.stdout.as_slice(), in "L0623")
+            || !contains(in report.stdout.as_slice(), in "\"start\": 58")
+        {
+            return false;
+        }
+        let fix = lint_prepare_package_with_authority(
+            in raw.as_bytes(),
+            true,
+            in "",
+            in imports_none(),
+            in candidates,
+            true,
+            in unused.as_slice(),
+            in generated.as_slice(),
+            true,
+            false,
+            in checked,
+            inout expansion
+        );
+        contains(in fix.error.as_bytes(), in "cannot publish edits through an include expansion")
+    }
+
+    fn test_package_projection_keeps_authority_and_unavailable_denies() -> bool {
+        let text = "fn mix(x:u64)->u64 { wrapping_add(x, 1) }";
+        let parsed = lower_source(in text);
+        let mut code: u64 = 1;
+        let world = match lint_world_with_target(in text, in parsed.ast, false, inout code) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let mut bases = ChunkSeq::new[u64]();
+        bases.push(0);
+        let mut operators = ChunkSeq::new[OperatorIndex]();
+        operators.push(sink operator_index(in world.l, in bases.as_slice()));
+        let checked = Option::Some(PackageLintModule {
+            text: str_to_string(in text),
+            ast: parsed.ast,
+            base: 0,
+            native_regions: false,
+            include_sites: ChunkSeq::new[u64]()
+        });
+        let candidates = ChunkSeq::new[PackageSugarCandidate]();
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let mut unused = ChunkSeq::new[u8]();
+        unused.push(1);
+        let mut expanded = ChunkSeq::new[u8]();
+        let mut retry = false;
+        let empty = ChunkSeq::new[OperatorIndex]();
+        let ordinary = lint_prepare_package_report(
+            in text.as_bytes(),
+            true,
+            in "",
+            in imports_none(),
+            in candidates,
+            true,
+            in unused.as_slice(),
+            in generated.as_slice(),
+            false,
+            false,
+            in checked,
+            inout expanded,
+            true,
+            in empty.as_slice(),
+            Option::None,
+            inout retry
+        );
+        if retry
+            || ordinary.declined
+            || ordinary.error.as_bytes().len() != 0
+            || !contains(in ordinary.stdout.as_slice(), in "L0623")
+        {
+            return false;
+        }
+        let mismatch = lint_prepare_package_report(
+            in "fn mix(x:u64)->u64 { wrapping_sub(x, 1) }".as_bytes(),
+            true,
+            in "",
+            in imports_none(),
+            in candidates,
+            true,
+            in unused.as_slice(),
+            in generated.as_slice(),
+            false,
+            false,
+            in checked,
+            inout expanded,
+            false,
+            in operators.as_slice(),
+            Option::Some(0),
+            inout retry
+        );
+        if retry || !mismatch.partial || contains(in mismatch.stdout.as_slice(), in "L0623") {
+            return false;
+        }
+        let projected = lint_prepare_package_report(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nunused_effect_capability = 'deny'",
+            in imports_none(),
+            in candidates,
+            true,
+            in unused.as_slice(),
+            in generated.as_slice(),
+            false,
+            false,
+            in checked,
+            inout expanded,
+            false,
+            in operators.as_slice(),
+            Option::Some(0),
+            inout retry
+        );
+        !retry
+            && !projected.declined
+            && projected.partial
+            && projected.denied
+            && projected.candidate.len() == 0
+            && contains(in projected.stdout.as_slice(), in "L0623")
+            && contains(in projected.stdout.as_slice(), in "L0401")
+            && contains(in projected.stdout.as_slice(), in "partial compiler graph analysis")
+    }
+
+    fn test_compiler_module_operators_require_exact_source_and_module() -> bool {
+        let text = "fn mix(x:u64)->u64 { wrapping_add(x, wrapping_mul(x, 2)) } fn plain(x:u64)->u64 { x +% x }";
+        let parsed = lower_source(in text);
+        let mut code: u64 = 1;
+        let world = match lint_world_with_target(in text, in parsed.ast, false, inout code) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let mut operators = ChunkSeq::new[OperatorIndex]();
+        let mut bases = ChunkSeq::new[u64]();
+        bases.push(0);
+        bases.push(text.as_bytes().len());
+        operators.push(sink operator_index(in world.l, in bases.as_slice()));
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let report = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            0,
+            true
+        );
+        let other = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            1,
+            true
+        );
+        let mismatch = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            0,
+            false
+        );
+        let deny = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nprefer_arithmetic_operators = 'deny'",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            0,
+            true
+        );
+        let quiet = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nprefer_arithmetic_operators = 'allow'",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            0,
+            true
+        );
+        report.partial
+            && !report.denied
+            && report.candidate.len() == 0
+            && contains(in report.stdout.as_slice(), in "L0623")
+            && contains(in report.stdout.as_slice(), in "\"function\": \"mix\"")
+            && !contains(in report.stdout.as_slice(), in "\"function\": \"plain\"")
+            && !contains(in other.stdout.as_slice(), in "L0623")
+            && !contains(in mismatch.stdout.as_slice(), in "L0623")
+            && !contains(in quiet.stdout.as_slice(), in "L0623")
+            && deny.denied
+    }
+
+    fn replay_fixture(in text: Str) -> Option[ChunkSeq[u8]] {
+        let parsed = lower_source(in text);
+        let mut code: u64 = 1;
+        let world = lint_world_with_target(in text, in parsed.ast, false, inout code)?;
+        Option::Some(compiler_program(in world.l))
+    }
+
+    fn test_compiler_replay_compares_operations_and_evaluation_order() -> bool {
+        let original = match replay_fixture(
+            in "fn f(x:u64,y:u64)->u64 { wrapping_sub(bit_and(x,y), y) }"
+        ) {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        let same = match replay_fixture(in "fn f(x:u64,y:u64)->u64 { (x & y) -% y }") {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        let reordered = match replay_fixture(in "fn f(x:u64,y:u64)->u64 { y -% (x & y) }") {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        let different = match replay_fixture(in "fn f(x:u64,y:u64)->u64 { (x | y) -% y }") {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        original.len() > 0
+            && original.as_slice().eq(in same.as_slice())
+            && !original.as_slice().eq(in reordered.as_slice())
+            && !original.as_slice().eq(in different.as_slice())
+    }
+
+    fn test_compiler_replay_preserves_later_parameters_and_bindings() -> bool {
+        let original = match replay_fixture(
+            in "fn f(x:u64)->u64 { wrapping_add(x,1) } fn g(y:u64)->u64 { let z = wrapping_sub(y,1); z }"
+        ) {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        let same = match replay_fixture(
+            in "fn f(x:u64)->u64 { x +% 1 } fn g(y:u64)->u64 { let z = y -% 1; z }"
+        ) {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        let different = match replay_fixture(
+            in "fn f(x:u64)->u64 { x +% 1 } fn g(y:u64)->u64 { let z = y -% 2; z }"
+        ) {
+            Option::Some(bytes) => bytes,
+            Option::None => return false,
+        };
+        original.as_slice().eq(in same.as_slice())
+            && !original.as_slice().eq(in different.as_slice())
+    }
+
+    fn test_compiler_plan_requires_policy_and_authored_source() -> bool {
+        let text = "fn f(x:u64)->u64 { wrapping_add(x, wrapping_mul(x, 2)) }";
+        let parsed = lower_source(in text);
+        let mut code: u64 = 1;
+        let world = match lint_world_with_target(in text, in parsed.ast, false, inout code) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let mut operators = ChunkSeq::new[OperatorIndex]();
+        let mut bases = ChunkSeq::new[u64]();
+        bases.push(0);
+        bases.push(text.as_bytes().len());
+        operators.push(sink operator_index(in world.l, in bases.as_slice()));
+        let mut ranges = ChunkSeq::new[GeneratedRange]();
+        let fix = lint_compiler_plan(
+            in text.as_bytes(),
+            true,
+            in "",
+            in ranges.as_slice(),
+            in operators.as_slice(),
+            0,
+            true,
+            true,
+            true
+        );
+        let quiet = lint_compiler_plan(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nprefer_arithmetic_operators = 'allow'",
+            in ranges.as_slice(),
+            in operators.as_slice(),
+            0,
+            true,
+            true,
+            true
+        );
+        let deny = lint_compiler_plan(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nprefer_arithmetic_operators = 'deny'",
+            in ranges.as_slice(),
+            in operators.as_slice(),
+            0,
+            true,
+            true,
+            true
+        );
+        let unmapped = lint_compiler_plan(
+            in text.as_bytes(),
+            true,
+            in "",
+            in ranges.as_slice(),
+            in operators.as_slice(),
+            0,
+            false,
+            true,
+            true
+        );
+        ranges.push(GeneratedRange { start: 0, end: text.as_bytes().len() });
+        let generated = lint_compiler_plan(
+            in text.as_bytes(),
+            true,
+            in "",
+            in ranges.as_slice(),
+            in operators.as_slice(),
+            0,
+            true,
+            true,
+            true
+        );
+        !fix.declined
+            && !fix.denied
+            && fix.partial
+            && contains(in fix.candidate.as_slice(), in "x +%")
+            && contains(in fix.candidate.as_slice(), in "x *% 2")
+            && quiet.candidate.len() == 0
+            && deny.denied
+            && deny.candidate.len() == 0
+            && unmapped.candidate.len() == 0
+            && generated.candidate.len() == 0
+    }
+
+    fn test_operator_preference_with_constant_and_width_intrinsic() -> bool {
+        let source = "const OFFSET: u64 = 12; fn bump(x: u64) -> u64 { wrapping_add(wrapping_shl_u64(x, 2), OFFSET) }";
+        let report = lint_prepare(in source.as_bytes(), true, in "", false);
+        !report.declined && !report.partial && contains(in report.stdout.as_slice(), in "L0623")
+    }
+
+    fn test_operator_preference_nested_and_policy() -> bool {
+        let source = "fn mix(a:u64,b:u64,c:u64)->u64 { wrapping_mul(wrapping_add(a,b),wrapping_sub(c,b)) }";
+        let report = lint_prepare(in source.as_bytes(), true, in "", false);
+        let fix = lint_prepare(in source.as_bytes(), true, in "", true);
+        let again = lint_prepare(in fix.candidate.as_slice(), true, in "", true);
+        let quiet = lint_prepare(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\nprefer_arithmetic_operators = 'allow'",
+            false
+        );
+        contains(in report.stdout.as_slice(), in "L0623")
+            && !report.denied
+            && !fix.declined
+            && fix.error.as_bytes().len() == 0
+            && contains(in fix.candidate.as_slice(), in "a +% b")
+            && contains(in fix.candidate.as_slice(), in " *% ")
+            && contains(in fix.candidate.as_slice(), in "c -% b")
+            && !contains(in fix.candidate.as_slice(), in "wrapping_")
+            && !contains(in again.stdout.as_slice(), in "L0623")
+            && !contains(in quiet.stdout.as_slice(), in "L0623")
+    }
+
+    fn test_operator_preference_inside_capturing_match_is_idempotent() -> bool {
+        let source = "fn next(o:Option[u64],base:u64)->Option[u64] { match o { Option::Some(x)=>Option::Some(wrapping_add(base,x)), Option::None=>Option::None } }";
+        let fix = lint_prepare(in source.as_bytes(), true, in "", true);
+        let again = lint_prepare(in fix.candidate.as_slice(), true, in "", true);
+        !fix.declined
+            && fix.error.as_bytes().len() == 0
+            && contains(in fix.stdout.as_slice(), in "L0622")
+            && contains(in fix.candidate.as_slice(), in "base +% x")
+            && !again.declined
+            && again.error.as_bytes().len() == 0
+            && again.candidate.len() == 0
+            && contains(in again.stdout.as_slice(), in "L0622")
+            && !contains(in again.stdout.as_slice(), in "L0623")
+    }
+
+    fn test_operator_preference_with_proven_map_helper() -> bool {
+        let source = "fn map[T: mod copy,U: mod copy](o:Option[T],sink f:fn(T)->U)->Option[U] { match o { Option::Some(x)=>Option::Some(f(x)), Option::None=>Option::None } } fn read(o:Option[u64])->Option[u64] { match o { Option::Some(n)=>Option::Some(wrapping_add(n,1)), Option::None=>Option::None } } fn captured(o:Option[u64],k:u64)->Option[u64] { match o { Option::Some(n)=>Option::Some(wrapping_sub(n,k)), Option::None=>Option::None } }";
+        let fix = lint_prepare(in source.as_bytes(), true, in "", true);
+        let again = lint_prepare(in fix.candidate.as_slice(), true, in "", true);
+        !fix.declined
+            && fix.error.as_bytes().len() == 0
+            && contains(in fix.candidate.as_slice(), in "map[u64, u64](o, sink |n: u64|")
+            && contains(in fix.candidate.as_slice(), in "n +% 1")
+            && contains(in fix.candidate.as_slice(), in "Option::Some(n -% k)")
+            && !again.declined
+            && again.error.as_bytes().len() == 0
+            && again.candidate.len() == 0
+    }
+
+    fn test_operator_preference_groups_operands_once() -> bool {
+        let source = "fn f(x:u64,y:u64)->u64 { wrapping_mul(x ^ (x >> 3), y) }";
+        let fix = lint_prepare(in source.as_bytes(), true, in "", true);
+        let bits = lint_prepare(
+            in "fn mask(x:u64,y:u64)->u64 { bit_and(x, y) }".as_bytes(),
+            true,
+            in "",
+            true
+        );
+        contains(in fix.candidate.as_slice(), in "(x ^ (x >> 3)) *% y")
+            && contains(in bits.candidate.as_slice(), in "x & y")
+    }
+
+    fn test_operator_preference_preserves_comments_and_existing_operators() -> bool {
+        let source = "fn mix(a:u64,b:u64)->u64 { wrapping_add(a, /* keep */ b) }";
+        let fix = lint_prepare(in source.as_bytes(), true, in "", true);
+        let plain = lint_prepare(
+            in "fn mix(a:u64,b:u64)->u64 { a +% b }".as_bytes(),
+            true,
+            in "",
+            false
+        );
+        contains(in fix.stdout.as_slice(), in "L0623")
+            && fix.candidate.len() == 0
+            && !contains(in plain.stdout.as_slice(), in "L0623")
     }
 
     fn test_policy_groups_overrides_and_unavailable_deny() -> bool {
@@ -5402,6 +6912,34 @@ test {
             && unavail_group.denied
             && contains(in unavail_group.stdout.as_slice(), in "\"demote_alloc_to_region\"")
             && contains(in unavail_group.stdout.as_slice(), in "\"status\": \"denied\"")
+    }
+
+    fn test_unavailable_deny_withholds_otherwise_fixable_source() -> bool {
+        let text = "copy struct Pair { a: u64 }\nfn make(a: u64) -> Pair { Pair { a: a } }\n";
+        let allowed = lint_prepare(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nfield_shorthand = 'deny'",
+            true
+        );
+        let denied = lint_prepare(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nfield_shorthand = 'deny'\ntautological_or_identical_op = 'deny'",
+            true
+        );
+        !allowed.declined
+            && allowed.error.as_bytes().len() == 0
+            && !allowed.denied
+            && contains(in allowed.candidate.as_slice(), in "Pair { a }")
+            && !denied.declined
+            && denied.error.as_bytes().len() == 0
+            && denied.denied
+            && denied.candidate.len() == 0
+            && contains(
+                in denied.stdout.as_slice(),
+                in "\"unavailable_denied_rules\": [\"tautological_or_identical_op\"]"
+            )
     }
 
     fn test_incomplete_rule_denies_fail_closed_without_findings() -> bool {
@@ -5611,7 +7149,7 @@ test {
 
     fn test_l0103_repairs_copy_modes_and_callers_together() -> bool {
         let source = "copy struct Entry { v: u64, w: u64 }\nfn read(inout item: Entry) -> u64 { item.v }\nfn inspect(in item: Entry) -> u64 { item.v }\nfn shared(sink item: Entry) -> u64 { inspect(in item) }\nfn main() -> u64 {\n    let mut a = Entry { v: 42, w: 0 };\n    wrapping_sub(read(inout a), shared(sink a))\n}\n";
-        let expected = "copy struct Entry { v: u64, w: u64 }\nfn read(in item: Entry) -> u64 { item.v }\nfn inspect(in item: Entry) -> u64 { item.v }\nfn shared(in item: Entry) -> u64 { inspect(in item) }\nfn main() -> u64 {\n    let mut a = Entry { v: 42, w: 0 };\n    wrapping_sub(read(in a), shared(in a))\n}\n";
+        let expected = "copy struct Entry { v: u64, w: u64 }\nfn read(in item: Entry) -> u64 { item.v }\nfn inspect(in item: Entry) -> u64 { item.v }\nfn shared(in item: Entry) -> u64 { inspect(in item) }\nfn main() -> u64 {\n    let mut a = Entry { v: 42, w: 0 };\n    read(in a) -% shared(in a)\n}\n";
         let fixed = lint_prepare_with_semver(in source.as_bytes(), true, in "", true, true);
         let again = lint_prepare_with_semver(
             in fixed.candidate.as_slice(),
