@@ -32,9 +32,27 @@ pub(super) fn mask_count(bits: &[u64; MASK_WORDS]) -> usize {
 }
 
 #[cfg(feature = "vesper-port")]
+const SUMMARY_FIELD_MASK: u64 = 0xffff;
+#[cfg(feature = "vesper-port")]
+const SUMMARY_FIRST_SHIFT: u32 = 16;
+#[cfg(feature = "vesper-port")]
+const SUMMARY_LAST_SHIFT: u32 = 32;
+
+#[cfg(feature = "vesper-port")]
 pub(super) fn mask_edge(bits: &[u64; MASK_WORDS], last: bool) -> Option<usize> {
     let [a, b, c, d] = *bits;
     (crate::port::vvec_mask_edge(a, b, c, d, last) as usize).checked_sub(1)
+}
+
+#[cfg(feature = "vesper-port")]
+#[allow(dead_code)]
+pub(super) fn mask_summary(bits: &[u64; MASK_WORDS]) -> (usize, Option<usize>, Option<usize>) {
+    let [a, b, c, d] = *bits;
+    let packed = crate::port::vvec_mask_summary(a, b, c, d);
+    let count = (packed & SUMMARY_FIELD_MASK) as usize;
+    let first = (((packed >> SUMMARY_FIRST_SHIFT) & SUMMARY_FIELD_MASK) as usize).checked_sub(1);
+    let last = (((packed >> SUMMARY_LAST_SHIFT) & SUMMARY_FIELD_MASK) as usize).checked_sub(1);
+    (count, first, last)
 }
 
 #[cfg(feature = "vesper-port")]
@@ -172,6 +190,17 @@ pub(super) mod reference {
                 .next()
                 .map(|(i, w)| i * WORD_BITS + w.trailing_zeros() as usize)
         }
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::vvec) fn mask_summary(
+        bits: &[u64; MASK_WORDS],
+    ) -> (usize, Option<usize>, Option<usize>) {
+        (
+            mask_count(bits),
+            mask_edge(bits, false),
+            mask_edge(bits, true),
+        )
     }
 
     pub(in crate::vvec) fn prefix_bits(n: usize, bits: &mut [u64; MASK_WORDS]) {
@@ -341,22 +370,20 @@ mod tests {
         const MASKS: usize = 4096;
         let mut rng = Rng(INPUT_SEED);
         let masks: Vec<_> = (0..MASKS).map(|i| rng.mask(i % MAX_LANES + 1)).collect();
-        let predicates =
-            |count: fn(&[u64; MASK_WORDS]) -> usize,
-             edge: fn(&[u64; MASK_WORDS], bool) -> Option<usize>| {
-                black_box(&masks)
-                    .iter()
-                    .map(|m| {
-                        (count(m)
-                            + edge(m, false).unwrap_or_default()
-                            + edge(m, true).unwrap_or_default()) as u64
-                    })
-                    .sum()
-            };
+        type MaskSummaryFn = fn(&[u64; MASK_WORDS]) -> (usize, Option<usize>, Option<usize>);
+        let predicates = |summary: MaskSummaryFn| {
+            black_box(&masks)
+                .iter()
+                .map(|m| {
+                    let (count, first, last) = summary(m);
+                    (count + first.unwrap_or_default() + last.unwrap_or_default()) as u64
+                })
+                .sum()
+        };
         abba(
             "masks",
-            || predicates(rust::mask_count, rust::mask_edge),
-            || predicates(super::mask_count, super::mask_edge),
+            || predicates(rust::mask_summary),
+            || predicates(super::mask_summary),
         );
     }
 
@@ -407,6 +434,7 @@ mod tests {
                     for last in [false, true] {
                         assert_eq!(super::mask_edge(&bits, last), rust::mask_edge(&bits, last));
                     }
+                    assert_eq!(super::mask_summary(&bits), rust::mask_summary(&bits));
                 }
                 for op in [MaskOp::And, MaskOp::Or, MaskOp::Xor, MaskOp::AndNot] {
                     let (mut want, mut got) = (a, a);
