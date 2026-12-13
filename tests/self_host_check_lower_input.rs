@@ -699,3 +699,16 @@ fn lean_lower_differential() {
         );
     }
 }
+
+#[test]
+fn emit_ir_input_accepts_float_literals() {
+    let entry = input_package().entry("emit_ir_input_words", true);
+    let source = "fn main() -> f64 { 7.5 + -0.0 + 3.141592653589793 }\n";
+    let words = entry.words(source.as_bytes());
+    assert_eq!(
+        words.first(),
+        Some(&PRODUCED),
+        "expected emit_ir_input_words to accept float literals, got {:?}",
+        words.first()
+    );
+}

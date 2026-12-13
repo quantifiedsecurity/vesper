@@ -306,6 +306,22 @@ fn vesper_json_preserves_nonfinite_bits_with_and_without_sidecars() {
 }
 
 #[test]
+fn vesper_json_formats_finite_floats_without_sidecars() {
+    let json = package().entry("place_ir_json", true);
+    let source = "fn main() -> (f64, f64, f64, f64, f64, f64) {\n\
+                      (0.0, -0.0, 7.5, 3.141592653589793, 1e-10, 1e20)\n\
+                  }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let program = vesper::ir::lower(&checked);
+    let expected = serde_json::to_string_pretty(&program).unwrap();
+    let (bare, _) = ir_words::program_only_input(&program).unwrap();
+    assert_eq!(json.text(&bare), expected);
+}
+
+#[test]
 fn vesper_json_covers_edge_cases() {
     use std::collections::{BTreeMap, BTreeSet};
     use vesper::ast::{
