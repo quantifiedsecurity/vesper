@@ -9,9 +9,9 @@
 #set document(
   title: "Vesper: Language Design and Formal Specification",
   author: "Vesper",
-  description: "An under-review Vesper language and platform design: Parts I–VIII (Chapters 1–44), selected Lean 4 models, and the official brand specification.",
-  keywords: ("Vesper", "systems programming", "linear types", "lexical effects", "refinement types", "Lean 4"),
-  date: datetime(year: 2026, month: 11, day: 29),
+  description: "An under-review Vesper language and self-hosted platform design: Parts I–VIII (Chapters 1–44), selected Lean 4 models, and the official brand specification.",
+  keywords: ("Vesper", "systems programming", "linear types", "lexical effects", "refinement types", "self-hosting", "Lean 4"),
+  date: datetime(year: 2026, month: 12, day: 12),
 )
 #set text(font: "Libertinus Serif", size: 10.5pt, fill: ink, lang: "en", hyphenate: true)
 #set par(justify: true, leading: 0.58em, spacing: 0.7em)
@@ -63,7 +63,7 @@
 #v(7mm)
 #text(size: 12pt)[Parts I–VIII · Chapters 1–44 · Appendices A and B]
 #v(1fr)
-#text(size: 10.5pt, fill: muted)[Manuscript edition\ 29 November 2026]
+#text(size: 10.5pt, fill: muted)[Manuscript edition\ 12 December 2026]
 #v(8mm)
 #link("https://vesper-lang.org")[vesper-lang.org]
 
@@ -72,13 +72,15 @@
 #counter(page).update(1)
 #text(size: 18pt, weight: "bold")[About this specification]
 #v(8mm)
-This manuscript describes the proposed Vesper programming language and platform. It is for systems programmers, compiler developers, and programming-language researchers familiar with types, ownership, and concurrency. It introduces Vesper's notation as needed; the formal chapters assume experience reading typing judgments and operational semantics.
+This manuscript describes the Vesper programming language and its self-hosted platform. It is written for systems programmers, compiler developers, and programming-language researchers who already work with types, ownership, and concurrency. Vesper notation is introduced as it appears, though the formal chapters assume comfort reading typing judgments and operational semantics.
 
-The draft combines design proposals, illustrative rules and listings, implemented components, and Lean 4 models. Each model establishes properties of its stated fragment. The manuscript remains under technical review and does not establish a conformance standard or an end-to-end soundness or security proof. Validate runtime isolation, cancellation, snapshots, and distributed-memory behavior against the implementation before relying on those claims.
+The text mixes design proposals, illustrative listings, implemented components, and Lean 4 models. Each model proves properties of its stated fragment. Because the manuscript is still under technical review, it is neither a conformance standard nor an end-to-end soundness or security proof. Check runtime isolation, cancellation, snapshots, and distributed-memory behavior against the implementation before relying on them.
 
-The eight parts progress from language foundations to platform applications. Part I covers ownership, borrowing, refinements, effects, traits, and macros. Part II covers compilation, proof extraction, bootstrap, packages, and compatibility. Part III introduces memory management, vectors, fibers, foreign interfaces, and WebAssembly plugins. Part IV covers developer tools and testing. Parts V–VII describe kernel and security services; data, networking, and storage; and interfaces, graphics, simulation, audio, and tensor compute. Part VIII contains the Lean model overview in Appendix A and the visual identity specification in Appendix B.
+This edition reflects the self-hosting and Rust-exit plan. The compiler, developer tools, runtime substrates, and domain libraries are written in Vesper and boot from a committed WebAssembly seed with no Rust compiler in the build chain. OS and C libraries are reached directly through `.vsys` bindings. Rust remains only for two narrow classes: thin C-ABI shims over vetted Rust-only libraries with no C equivalent (`vesper-cranelift-sys` until the native Vesper backend reaches parity, `vesper-crypto-sys` and `vesper-warp-tls` unless replaced by C libraries, and an optional shader shim if SPIR-V cannot be precompiled) and intentionally diverse verification and test code (`vesper-codegen-verified` for diverse double-compiling and `crates/vesper-oracles` for differential test oracles). Transitional Rust reference layouts retained from the bootstrap workspace are marked as such where they appear.
 
-Start with the Specification Overview for a map of the design. Read Chapters 1–5 for the core concepts before the proposed continuation-fission extension in Chapter 6. For proof scope, read Appendix A alongside Chapters 9–10. The repository's `docs/manuscript/REVIEW-STATUS.md` tracks unresolved technical findings; `VALIDATION.md` records publication checks and earlier validation results.
+The eight parts move from core language theory to platform libraries. Part I covers ownership, borrowing, refinements, effects, traits, and macros. Part II covers the self-hosted compiler pipeline, proof extraction, WebAssembly-seed bootstrap, packages, and interface compatibility. Part III introduces memory regions, vectors, fibers, foreign interfaces, and WebAssembly plugins. Part IV covers developer tools and testing. Parts V through VII describe kernel and security subsystems, data and networking libraries, and interfaces, graphics, simulation, audio, and tensor compute. Part VIII holds the Lean model overview in Appendix A and the visual identity specification in Appendix B.
+
+Begin with the Specification Overview for a map of the platform. Read Chapters 1–5 for the core calculus before the proposed continuation-fission extension in Chapter 6. For proof boundaries, read Appendix A alongside Chapters 9 and 10. Open technical findings live in `docs/manuscript/REVIEW-STATUS.md`; publication checks and earlier validation runs are recorded in `VALIDATION.md`.
 
 #v(5mm)
 #text(weight: "bold")[Provenance]
@@ -90,7 +92,7 @@ Start with the Specification Overview for a map of the design. Read Chapters 1�
 #v(5mm)
 #text(weight: "bold")[Typography and navigation]
 
-Linked contents, cross-references, and PDF bookmarks connect the parts, chapters, and appendices. The editable Typst sources contain the inference rules, equations, tables, and code listings. Long listings wrap and continue across pages; the publication verifier checks that PDF text extraction preserves their source text.
+Linked contents, cross-references, and PDF bookmarks connect the parts, chapters, and appendices. The editable Typst sources contain the inference rules, equations, tables, and code listings. Long listings wrap across pages, and the publication verifier checks that PDF text extraction preserves their source text.
 
 #v(5mm)
 #text(size: 9pt, fill: muted)[Typeset with Typst 0.15.1. Libertinus Serif, DejaVu Sans Mono, and New Computer Modern Math are embedded using Typst's bundled fonts.]
