@@ -84,6 +84,8 @@ thread_local! {
     /// The functions emitted from Vesper on this thread: unlike
     /// `EMITTED`, tests running beside it do not add to it.
     static EMITTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The bodies declined on this thread for a call the walk does not make directly.
+    static CALL_DECLINED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The names of the functions emitted from Vesper on this thread.
     static EMITTED_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The names of the functions emitted from Vesper on this thread's
@@ -253,6 +255,7 @@ fn body(lent: &mut Lent<'_, '_>) -> Result<bool, String> {
         }
         0 if callees.contains(&codegen_swap::body::NO_CALLEE) => {
             CALL_DECLINED.fetch_add(1, Ordering::Relaxed);
+            CALL_DECLINED_HERE.with(|n| n.set(n.get() + 1));
             Ok(false)
         }
         BODY_ERROR => Err(format!(
@@ -5663,9 +5666,9 @@ fn vesper_chrono_and_loom_cas_port_bodies_match() {
         for (dir, entry) in cases {
             vesper();
             let checked = foreign_package(&check_harness::repo(), dir);
-            let before_declined = CALL_DECLINED.load(Ordering::Relaxed);
+            let before_declined = CALL_DECLINED_HERE.with(std::cell::Cell::get);
             let (total, entry_emitted) = checked_bodies(&checked, entry, dir);
-            let declined = CALL_DECLINED.load(Ordering::Relaxed) - before_declined;
+            let declined = CALL_DECLINED_HERE.with(std::cell::Cell::get) - before_declined;
             eprintln!(
                 "{dir} {entry}: {}; {entry_emitted} emitted, {declined} call-declined",
                 total.summary()

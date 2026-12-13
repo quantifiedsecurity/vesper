@@ -25,7 +25,7 @@ use @vesper/check-layout::{L_PRODUCT, layout_of};
 use @vesper/place-ir::{FnRow, InstRow};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
 use super::{Gen};
-use super::body::{Header, LANE_F64, LANE_I64, LANE_I128, LANE_PRODUCT};
+use super::body::{Header, LANE_F64, LANE_I64, LANE_I128, LANE_PRODUCT, grow_set};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -685,6 +685,20 @@ impl Gen {
         inout stack: ChunkSeq[u64],
         inout budget: u64
     ) -> u64 {
+        let mut memo: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        self.table_resolve_memo(f, name, bi, ii, inout stack, inout memo, inout budget)
+    }
+
+    fn table_resolve_memo(
+        inout self,
+        f: FnRow,
+        name: u64,
+        bi: u64,
+        ii: u64,
+        inout stack: ChunkSeq[u64],
+        inout memo: ChunkSeq[u64],
+        inout budget: u64
+    ) -> u64 {
         if budget == 0 {
             return RESOLVED_UNKNOWN;
         }
@@ -705,6 +719,12 @@ impl Gen {
                 return add(PHI_BASE, bi);
             }
         }
+        if ii == row.ic {
+            let cached = memo.try_get(bi).unwrap_or(0);
+            if cached != 0 {
+                return wrapping_sub(cached, 1);
+            }
+        }
         if bi == 0 {
             let h = self.body_header(f);
             for p in 0..h.params.len() {
@@ -722,15 +742,20 @@ impl Gen {
             if !self.table_jumps_to(f, pi, bi) {
                 continue;
             }
-            // A block no edge reaches adds an argument the walk may not
-            // emit (a zero, `use_var` of an undefined variable): either way
-            // the other arguments decide whether the index is bounded.
             if pi != 0 && !self.table_reached(f, pi) {
                 continue;
             }
             preds = inc(preds);
             let p = self.program.block(add(f.b0, pi));
-            let r = self.table_resolve(f, name, pi, p.ic, inout stack, inout budget);
+            let r = self.table_resolve_memo(
+                f,
+                name,
+                pi,
+                p.ic,
+                inout stack,
+                inout memo,
+                inout budget
+            );
             if r == RESOLVED_UNKNOWN {
                 reached = RESOLVED_UNKNOWN;
                 break;
@@ -748,7 +773,11 @@ impl Gen {
         if preds == 0 || reached == NONE64 || reached == RESOLVED_UNKNOWN {
             return RESOLVED_UNKNOWN;
         }
-        if phi { add(PHI_BASE, bi) } else { reached }
+        let res = if phi { add(PHI_BASE, bi) } else { reached };
+        if ii == row.ic && (res < PHI_BASE || res == add(PHI_BASE, bi)) {
+            grow_set(inout memo, bi, inc(res));
+        }
+        res
     }
 
     // Whether some block of graph `f` other than `b` has an edge to `b`.
