@@ -177,6 +177,30 @@ fn test_passing() -> bool {
     assert_eq!(parse_json(&empty_filter)["passed"], false);
 }
 
+/// A test file the checker rejects is reported as a file error: the report
+/// keeps the error text after the engine has finished with it (#7528: the
+/// report held a stale handle and the native vesper died with
+/// "ChunkSeq fault: out of memory").
+#[test]
+fn a_file_with_a_semantic_error_reports_the_error_instead_of_faulting() {
+    let temp = Temp::new(&[(
+        "bad.ves",
+        "test {\n    fn test_bad_type() -> bool { 42 }\n}\n",
+    )]);
+    let out = vesper(&temp.0, &["test", "bad.ves"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("ChunkSeq fault") && !stdout.contains("ChunkSeq fault"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("bad.ves") && stdout.contains("error(s); first: "),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
 #[test]
 fn directory_discovery_uses_loom_manifest_and_skips_non_test_helpers() {
     let temp = Temp::new(&[
