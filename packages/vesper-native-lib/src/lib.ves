@@ -92,6 +92,7 @@ use self::generic::{
 };
 use @vesper/codegen-scalar::views::{graph_views};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
+use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
 use @vesper/bounds-hoist::hoists::{HOIST_NONE};
 use @vesper/bounds-hoist::hoists::{view_tail_words};
 
@@ -213,13 +214,13 @@ impl Reader {
     }
 }
 
-fn push64(inout r#out: ChunkSeq[u8], value: u64) {
+pub fn push64(inout r#out: ChunkSeq[u8], value: u64) {
     let at = r#out.len();
     r#out.resize(wrapping_add(at, WORD_BYTES), 0);
     let ok = r#out.try_write_u64_le(at, value);
 }
 
-fn put_str(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
+pub fn put_str(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
     push64(inout r#out, bytes.len());
     r#out.extend(in bytes);
 }
@@ -287,6 +288,7 @@ fn define_one(
     inout batch_at: ChunkSeq[u64],
     inout batch_big: u64,
     inout log: ClifLog,
+    inout fs_log: FreestandingLog,
     inout stats: BuildStats
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -558,6 +560,7 @@ fn define_one(
     } else {
         stats.emitted_functions = wrapping_add(stats.emitted_functions, 1);
         clif_log_definition(inout log, in m, from, in d, index);
+        freestanding_log_definition(inout fs_log, in m, in d, index);
     }
     err
 }
@@ -572,6 +575,7 @@ fn define_deferred(
     sink b: Builder,
     in d: Declared,
     inout log: ClifLog,
+    inout fs_log: FreestandingLog,
     inout stats: BuildStats
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -614,6 +618,7 @@ fn define_deferred(
         stats.emitted_functions = wrapping_add(stats.emitted_functions, 1);
         stats.outlined_helpers = wrapping_add(stats.outlined_helpers, widen_u64(helpers));
         clif_log_definition(inout log, in m, from, in d, index);
+        freestanding_log_definition(inout fs_log, in m, in d, index);
     }
     err
 }
@@ -627,6 +632,7 @@ fn define_pending(
     in pending_at: ChunkSeq[u64],
     in d: Declared,
     inout log: ClifLog,
+    inout fs_log: FreestandingLog,
     inout stats: BuildStats
 ) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     // Popped once into `order`, the builders come off it first to last.
@@ -654,6 +660,7 @@ fn define_pending(
                         sink b,
                         in d,
                         inout log,
+                        inout fs_log,
                         inout stats
                     );
                     if err.len() != 0 {
@@ -1389,6 +1396,7 @@ pub fn object_bytes_with_origin(
     executable: bool,
     inout stats: BuildStats
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let mut fs_log = freestanding_log_new(false);
     object_of_measured(
         in req,
         executable,
@@ -1399,6 +1407,7 @@ pub fn object_bytes_with_origin(
         in NO_WALK.as_bytes(),
         false,
         in NO_WALK.as_bytes(),
+        inout fs_log,
         inout stats
     )
 }
@@ -1453,6 +1462,7 @@ pub fn library_object_batched_with_stats(
     if batches.len() == 0 {
         return (false, malformed_batches());
     }
+    let mut fs_log = freestanding_log_new(false);
     let (ok, bytes, _) = object_of_measured(
         in req,
         false,
@@ -1463,6 +1473,7 @@ pub fn library_object_batched_with_stats(
         in main,
         false,
         in batches,
+        inout fs_log,
         inout stats
     );
     (ok, bytes)
@@ -1497,6 +1508,35 @@ pub fn library_facts(
 
 pub fn executable_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     serialized_object(in req, true)
+}
+
+// An executable object for a freestanding target (#7633): `OK`, the object
+// bytes, the defined-function count, and the serialized per-function
+// metadata (`FreestandingLog`); or `FAILED` and the error message.
+pub fn freestanding_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let mut stats = build_stats();
+    let mut fs_log = freestanding_log_new(true);
+    let (ok, bytes, _clif) = object_of_measured(
+        in req,
+        true,
+        false,
+        false,
+        PHASE_ALL,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes(),
+        false,
+        in NO_WALK.as_bytes(),
+        inout fs_log,
+        inout stats
+    );
+    let mut r#out = ChunkSeq::new[u8]();
+    push64(inout r#out, if ok { OK } else { FAILED });
+    put_str(inout r#out, in bytes.as_slice());
+    if ok {
+        push64(inout r#out, fs_log.count);
+        put_str(inout r#out, in fs_log.entries.as_slice());
+    }
+    r#out
 }
 
 pub fn executable_object_bytes(
@@ -2173,6 +2213,7 @@ fn object_of_with_batches(
     in batches: Slice[u8]
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let mut stats = build_stats();
+    let mut fs_log = freestanding_log_new(false);
     object_of_measured(
         in req,
         executable,
@@ -2183,6 +2224,7 @@ fn object_of_with_batches(
         in main_in,
         publish,
         in batches,
+        inout fs_log,
         inout stats
     )
 }
@@ -2197,12 +2239,15 @@ fn object_of_measured(
     in main_in: Slice[u8],
     publish: bool,
     in batches: Slice[u8],
+    inout fs_log: FreestandingLog,
     inout stats: BuildStats
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
     let mut flags = r.bytes(in req);
-    flags.extend(in SKIP_DEFINITION_READBACK.as_bytes());
+    if !fs_log.keep {
+        flags.extend(in SKIP_DEFINITION_READBACK.as_bytes());
+    }
     if split_sections {
         flags.extend(in SPLIT_FUNCTION_SECTIONS.as_bytes());
     }
@@ -2236,7 +2281,7 @@ fn object_of_measured(
     }
     let declare_from = stage2_heap_mark();
     let mut d = declared_new();
-    d.keep_keys = keep;
+    d.keep_keys = keep || fs_log.keep;
     d.select_entry = phase == PHASE_ALL || phase == PHASE_WALK;
     let declare_err = if executable {
         declare_executable(inout m, in req[calls_start..calls_end], in exports, inout d)
@@ -2361,6 +2406,7 @@ fn object_of_measured(
             publish,
             in batches,
             phase == PHASE_PROBE,
+            inout fs_log,
             inout stats
         );
     }
@@ -2418,6 +2464,7 @@ fn object_of_measured(
         publish,
         in NO_WALK.as_bytes(),
         false,
+        inout fs_log,
         inout stats
     )
 }
@@ -2443,6 +2490,7 @@ fn define_walked(
     publish: bool,
     in batches: Slice[u8],
     probe: bool,
+    inout fs_log: FreestandingLog,
     inout stats: BuildStats
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     if probe {
@@ -2465,6 +2513,7 @@ fn define_walked(
         keep,
         in main,
         in batches,
+        inout fs_log,
         inout stats
     );
     if !ok {
@@ -2595,6 +2644,7 @@ pub fn compile_entry(
     let mut positions = ChunkSeq::new[u64]();
     let mut big = 0u64;
     let mut log = clif_log_new(false);
+    let mut fs_log = freestanding_log_new(false);
     let mut stats = build_stats();
     let mut observed = EmittedEntry {
         bodies: ChunkSeq::new[EmittedBody](),
@@ -2618,6 +2668,7 @@ pub fn compile_entry(
             inout positions,
             inout big,
             inout log,
+            inout fs_log,
             inout stats
         );
         if err.len() != 0 {
@@ -2665,6 +2716,7 @@ pub fn define_into(
     keep: bool,
     in main: Slice[u8],
     in batches: Slice[u8],
+    inout fs_log: FreestandingLog,
     inout stats: BuildStats
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let from = if rest > calls.len() {
@@ -2733,6 +2785,7 @@ pub fn define_into(
                 inout batch_at,
                 inout batch_big,
                 inout log,
+                inout fs_log,
                 inout stats
             );
             if err.len() != 0 {
@@ -2793,6 +2846,7 @@ pub fn define_into(
         in pending_at,
         in d,
         inout log,
+        inout fs_log,
         inout stats
     );
     if err.len() != 0 {

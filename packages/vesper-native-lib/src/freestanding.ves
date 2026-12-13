@@ -1,0 +1,68 @@
+// Freestanding object emission metadata for @vesper/native-lib (#7633, part
+// of #6601): captures per-function machine code, trap-site records, frame
+// size, function ID, and ELF symbol name as each function is defined into
+// the Cranelift module, so @vesper/codegen-freestanding and
+// @vesper/codegen-freestanding-runtime can link a freestanding image.
+use @vesper/cranelift::{module_last_code, module_last_frame_size, module_last_traps};
+use super::declare::{Declared};
+use super::{at64, push64, put_str};
+
+// Per-function metadata captured during freestanding emission. When `keep`
+// is false, every hook returns immediately without allocating.
+pub struct FreestandingLog {
+    pub keep: bool,
+    pub count: u64,
+    // Serialized per-function entries:
+    //   func_id: u64,
+    //   symbol: length-prefixed bytes,
+    //   code: length-prefixed bytes,
+    //   traps: length-prefixed bytes (module_last_traps layout),
+    //   frame_size: u64
+    pub entries: ChunkSeq[u8],
+}
+
+pub fn freestanding_log_new(keep: bool) -> FreestandingLog {
+    FreestandingLog { keep: keep, count: 0, entries: ChunkSeq::new[u8]() }
+}
+
+// Where instance `index`'s ELF symbol is in `d.symbols`: its start and end
+// (equal when symbols were not collected).
+fn symbol_range(in d: Declared, index: u64) -> (u64, u64) {
+    let start = at64(in d.symbol_at, index);
+    let next = wrapping_add(index, 1);
+    let end = if next < d.symbol_at.len() {
+        at64(in d.symbol_at, next)
+    } else {
+        d.symbols.len()
+    };
+    if start > end || end > d.symbols.len() {
+        return (0, 0);
+    }
+    (start, end)
+}
+
+// Record the just-defined function `index` from `m`.
+pub fn freestanding_log_definition(
+    inout log: FreestandingLog,
+    in m: Module,
+    in d: Declared,
+    index: u64
+) eff [Ffi[Cranelift]] {
+    if !log.keep {
+        return;
+    }
+    let id = at64(in d.ids, index);
+    let (sym_start, sym_end) = symbol_range(in d, index);
+    let code = module_last_code(in m);
+    let traps = module_last_traps(in m);
+    let frame_size = module_last_frame_size(in m);
+    push64(inout log.entries, id);
+    put_str(inout log.entries, in d.symbols[sym_start..sym_end]);
+    put_str(inout log.entries, in code.as_slice());
+    push64(inout log.entries, traps.len());
+    for i in 0..traps.len() {
+        push64(inout log.entries, at64(in traps, i));
+    }
+    push64(inout log.entries, frame_size);
+    log.count = wrapping_add(log.count, 1);
+}
