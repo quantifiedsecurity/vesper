@@ -37,7 +37,9 @@ use self::branches::{
     propagate_branch_conditions, sink_compares, thread_branches, thread_constant_param_jumps,
     thread_decided_branches
 };
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
+use @vesper/check-data::util::{
+    stage2_heap_mark, stage2_heap_reset, stage2_heap_room, stage2_heap_swap
+};
 use @vesper/clif::{Func, inc, n32, read_func, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     CC_EQ, CC_NE, F_STACK_SLOT, NONE, OP_BAND, OP_BITCAST, OP_BOR, OP_BRIF, OP_BXOR, OP_F32CONST,
@@ -1075,6 +1077,11 @@ const COMPACT_HOLE_MIN_BYTES: u64 = 1048576;
 const COMPACT_HOLE_MAX_BYTES: u64 = 805306368;
 // Heap growth since the last copy that makes the next one worth its time.
 const COMPACT_GARBAGE_BYTES: u64 = 134217728;
+// At most a quarter (one part in this many) of the heap's room after the
+// holes may build up as garbage before a copy: a worker of a threaded build
+// has a 256 MiB slab, which 128 MiB of garbage, the holes and a large
+// function outgrow (#7626). A compiler's main heap has far more room.
+const COMPACT_ROOM_PARTS: u64 = 4;
 // Room kept at a hole's end past a measured copy.
 const COMPACT_SLACK_BYTES: u64 = 4096;
 
@@ -1086,10 +1093,19 @@ struct Compactor {
     // the hole the next copy goes to
     to_b: bool,
     enabled: bool,
+    // the heap growth since the last copy that starts the next one
+    garbage: u64,
 }
 
 fn compactor_new(in words: Slice[u8]) -> Compactor {
-    let off = Compactor { work: 0, hole_a: 0, hole_b: 0, to_b: false, enabled: false };
+    let off = Compactor {
+        work: 0,
+        hole_a: 0,
+        hole_b: 0,
+        to_b: false,
+        enabled: false,
+        garbage: COMPACT_GARBAGE_BYTES
+    };
     if stage2_heap_mark() == 0 {
         return off;
     }
@@ -1107,7 +1123,20 @@ fn compactor_new(in words: Slice[u8]) -> Compactor {
     let mut b = ChunkSeq::new[u8]();
     b.reserve(hole);
     let work = stage2_heap_mark();
-    Compactor { work: work, hole_a: hole_a, hole_b: hole_b, to_b: false, enabled: true }
+    let room = stage2_heap_room() / COMPACT_ROOM_PARTS;
+    let garbage = if room != 0 && room < COMPACT_GARBAGE_BYTES {
+        room
+    } else {
+        COMPACT_GARBAGE_BYTES
+    };
+    Compactor {
+        work: work,
+        hole_a: hole_a,
+        hole_b: hole_b,
+        to_b: false,
+        enabled: true,
+        garbage: garbage
+    }
 }
 
 // `f` copied into the next hole when enough garbage has built up since the
@@ -1118,7 +1147,7 @@ fn compact_func(inout f: Func, inout c: Compactor) {
         return;
     }
     let top = stage2_heap_mark();
-    if top < c.work || wrapping_sub(top, c.work) < COMPACT_GARBAGE_BYTES {
+    if top < c.work || wrapping_sub(top, c.work) < c.garbage {
         return;
     }
     // Measured at the top first, so that a copy that would not fit the hole

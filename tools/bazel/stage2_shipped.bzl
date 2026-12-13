@@ -13,6 +13,13 @@ does, with no Rust compiler in the loop:
 3. The host links the object and the plan's inputs with MSVC on Windows
    or the C compiler driver on Unix.
 
+With `runner` set, the exe builder is a threaded core module
+(//:exe_builder_threaded, #7626) and every phase runs on
+crates/vesper-stage2-runner instead of the wasmtime CLI, with
+`STAGE2_SHIPPED_WORKERS` worker threads: the object phase's per-function
+optimization (`parallel_for` in @vesper/native-lib, #7195) then runs on
+them, and the runner serves `vesper:cranelift/vcl` natively.
+
 This target is `manual`, so wildcard builds skip it; `//:vesper_shipped` depends on it.
 The action reports failed phases and refused definitions. The executable
 integration test uses the same shipping driver.
@@ -27,8 +34,21 @@ load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 STAGE2_SHIPPED_MEMORY_MB = 15360
 STAGE2_SHIPPED_CPUS = 1
 
+# Worker threads beside the main one for a threaded exe builder: with the
+# main thread they fill the 4 CPUs of a cloud container, as for
+# //:port_builder_threaded. //:exe_builder_threaded is built with as many.
+STAGE2_SHIPPED_WORKERS = 3
+
+# crates/vesper-port-harness/src/stage2.rs `EXE_RUNNER_ENV` and
+# `EXE_RUNNER_THREADS_ENV`: the runner, and the most workers it may start.
+_RUNNER_ENV = "VESPER_STAGE2_RUNNER"
+_RUNNER_THREADS_ENV = "VESPER_STAGE2_RUNNER_THREADS"
+
 def _stage2_shipped_resources(_os_name, _input_count):
     return {"memory": STAGE2_SHIPPED_MEMORY_MB, "cpu": STAGE2_SHIPPED_CPUS}
+
+def _stage2_shipped_threaded_resources(_os_name, _input_count):
+    return {"memory": STAGE2_SHIPPED_MEMORY_MB, "cpu": STAGE2_SHIPPED_CPUS + STAGE2_SHIPPED_WORKERS}
 
 def _stage2_shipped_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
@@ -46,6 +66,16 @@ def _stage2_shipped_impl(ctx):
     sh7 = Sh7Sources in ctx.attr.package
     if sh7 == ctx.attr.reference or bool(archive) != ctx.attr.reference:
         fail("The native compiler requires SH7 sources. Only the reference uses the Cranelift package and archive.")
+    runner = ctx.executable.runner
+    if runner and sh7:
+        fail("An SH7 exe builder runs on the serial host, not the runner")
+    # Only the reference linker needs the static archive directory.
+    env = dict(SH7_ENV) if sh7 else {"LIBRARY_PATH": archive.dirname}
+    tools = [ctx.executable._wasmtime]
+    if runner:
+        env[_RUNNER_ENV] = runner.path
+        env[_RUNNER_THREADS_ENV] = str(STAGE2_SHIPPED_WORKERS)
+        tools.append(runner)
     args = ctx.actions.args()
     args.add("--stage2-exe")
     args.add(ctx.executable._wasmtime)
@@ -55,15 +85,17 @@ def _stage2_shipped_impl(ctx):
     args.add(manifest)
     ctx.actions.run(
         executable = ctx.executable._port_tool,
-        tools = [ctx.executable._wasmtime],
+        tools = tools,
         arguments = [args],
         inputs = files + [builder, manifest] + ctx.files.cranelift_archive,
         outputs = [ctx.outputs.out],
-        # Only the reference linker needs the static archive directory.
-        env = SH7_ENV if sh7 else {"LIBRARY_PATH": archive.dirname},
+        env = env,
         mnemonic = "Stage2Shipped",
-        progress_message = "Building %s with the Stage 2 exe builder" % ctx.attr.package.label,
-        resource_set = _stage2_shipped_resources,
+        progress_message = "Building %s with the Stage 2 exe builder%s" % (
+            ctx.attr.package.label,
+            ", threaded" if runner else "",
+        ),
+        resource_set = _stage2_shipped_threaded_resources if runner else _stage2_shipped_resources,
         use_default_shell_env = True,
     )
     return [DefaultInfo(
@@ -90,7 +122,14 @@ stage2_shipped = rule(
         "exe_builder": attr.label(
             allow_single_file = [".wasm"],
             mandatory = True,
-            doc = "//:exe_builder, the executable builder component.",
+            doc = "//:exe_builder, the executable builder component, or with `runner` " +
+                  "//:exe_builder_threaded, its threaded core module.",
+        ),
+        "runner": attr.label(
+            executable = True,
+            cfg = "exec",
+            doc = "crates/vesper-stage2-runner, which runs a threaded exe builder " +
+                  "(reference builds only).",
         ),
         "_port_tool": attr.label(
             default = "//crates/vesper-port-harness:bin/vesper-port-build",

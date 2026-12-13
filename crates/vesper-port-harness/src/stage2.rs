@@ -769,6 +769,127 @@ fn wait_for_profiled_exe(
     child.wait()
 }
 
+/// The native Stage 2 runner (crates/vesper-stage2-runner) for an exe
+/// builder built as a threaded core module (`//:exe_builder_threaded`,
+/// #7626). When set, every exe builder run goes to it instead of the
+/// wasmtime CLI: the object phase's `parallel_for` then runs on worker
+/// threads, and the runner serves `vesper:cranelift/vcl` natively.
+pub const EXE_RUNNER_ENV: &str = "VESPER_STAGE2_RUNNER";
+/// The most worker threads the runner may start for the exe builder: the
+/// builder's own pool size (`VESPER_STAGE2_THREADS` when Stage 2 built it).
+pub const EXE_RUNNER_THREADS_ENV: &str = "VESPER_STAGE2_RUNNER_THREADS";
+const RUNNER_DIR: &str = "--dir";
+const RUNNER_ENV: &str = "--env";
+const RUNNER_MAX_THREADS: &str = "--max-threads";
+const RUNNER_MEMORY_RESERVATION: &str = "--memory-reservation";
+// The builder is our own compiler, so a trap is a bug to fix rather than
+// a guest to contain. Without epoch checks a threaded module runs about a
+// fifth faster (#7168); after a trap the runner still sets the trap flag,
+// wakes the pool and stops parked workers, and a busy worker ends when its
+// function does.
+const RUNNER_NO_EPOCH_INTERRUPTS: &str = "--no-epoch-interrupts";
+
+/// What runs the exe builder: the wasmtime CLI for a component, or the
+/// native runner for a threaded core module ([`EXE_RUNNER_ENV`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExeHost {
+    Wasmtime,
+    Runner { path: PathBuf, threads: String },
+}
+
+impl ExeHost {
+    fn from_environment(backend: Backend) -> Result<Self, String> {
+        Self::select(
+            std::env::var_os(EXE_RUNNER_ENV),
+            std::env::var(EXE_RUNNER_THREADS_ENV).ok(),
+            backend,
+        )
+    }
+
+    fn select(
+        runner: Option<std::ffi::OsString>,
+        threads: Option<String>,
+        backend: Backend,
+    ) -> Result<Self, String> {
+        let Some(runner) = runner.filter(|r| !r.is_empty()) else {
+            return Ok(Self::Wasmtime);
+        };
+        // The runner links the Cranelift shim; an SH7 build must not.
+        if backend == Backend::Sh7 {
+            return Err(format!(
+                "{EXE_RUNNER_ENV}: an SH7 exe builder runs on the serial host, not the runner"
+            ));
+        }
+        let threads = threads
+            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| {
+                format!("{EXE_RUNNER_ENV} needs {EXE_RUNNER_THREADS_ENV}, a decimal thread count")
+            })?;
+        Ok(Self::Runner {
+            path: PathBuf::from(runner),
+            threads,
+        })
+    }
+
+    /// The program a failed run is reported against.
+    fn program<'a>(&'a self, wasmtime: &'a Path) -> &'a Path {
+        match self {
+            Self::Wasmtime => wasmtime,
+            Self::Runner { path, .. } => path,
+        }
+    }
+
+    /// A command that runs `builder` with `base` preopened as [`GUEST_ROOT`]
+    /// and `env` in its environment; the builder's own arguments follow.
+    fn command(
+        &self,
+        wasmtime: &Path,
+        backend: Backend,
+        base: &Path,
+        env: &[(&str, &str)],
+        builder: &Path,
+    ) -> Result<Command, String> {
+        match self {
+            Self::Wasmtime => {
+                let mut command = builder_command(wasmtime, backend)?;
+                for (key, value) in env {
+                    command.arg("--env").arg(format!("{key}={value}"));
+                }
+                command
+                    .arg("--dir")
+                    .arg(format!("{}::{GUEST_ROOT}", base.display()))
+                    .args(["--argv0", "exe-builder"])
+                    .arg(builder);
+                Ok(command)
+            }
+            Self::Runner { path, threads } => {
+                // The runner splits `--dir` at its first `=`.
+                let host = base
+                    .to_str()
+                    .filter(|b| !b.contains('='))
+                    .ok_or_else(|| format!("{}: not a runner preopen", base.display()))?;
+                let mut command = Command::new(path);
+                if cfg!(target_pointer_width = "64") {
+                    command
+                        .arg(RUNNER_MEMORY_RESERVATION)
+                        .arg(MEMORY_RESERVATION_BYTES.to_string());
+                }
+                command
+                    .args([RUNNER_MAX_THREADS, threads])
+                    .arg(RUNNER_NO_EPOCH_INTERRUPTS);
+                for (key, value) in env {
+                    command.arg(RUNNER_ENV).arg(format!("{key}={value}"));
+                }
+                command
+                    .arg(RUNNER_DIR)
+                    .arg(format!("{host}={GUEST_ROOT}"))
+                    .arg(builder);
+                Ok(command)
+            }
+        }
+    }
+}
+
 /// One executable object the exe builder makes: `vesper build`'s object
 /// for the package's `main`, before the link.
 #[derive(Debug, Clone)]
@@ -1067,20 +1188,16 @@ fn run_exe_builder_for(
     );
     let base = crate::common_ancestor(&dirs);
     let guest = |p: &Path| guest_path(&base, p);
-    let mut command = builder_command(r.wasmtime, backend)?;
+    let host = ExeHost::from_environment(backend)?;
+    let program = host.program(r.wasmtime);
     let profile = std::env::var(EXE_MEMORY_PROFILE).as_deref() == Ok(EXE_MEMORY_PROFILE_ON);
-    if profile {
-        command
-            .arg("--env")
-            .arg(format!("{EXE_MEMORY_PROFILE}={EXE_MEMORY_PROFILE_ON}"));
-    }
-    command
-        .arg("--dir")
-        .arg(format!("{}::{GUEST_ROOT}", base.display()))
-        .args(["--argv0", "exe-builder"])
-        .arg(r.builder)
-        .arg(guest(package)?)
-        .arg(r.target);
+    let env: &[(&str, &str)] = if profile {
+        &[(EXE_MEMORY_PROFILE, EXE_MEMORY_PROFILE_ON)]
+    } else {
+        &[]
+    };
+    let mut command = host.command(r.wasmtime, backend, &base, env, r.builder)?;
+    command.arg(guest(package)?).arg(r.target);
     for out in &outputs {
         command.arg(guest(out)?);
     }
@@ -1092,7 +1209,7 @@ fn run_exe_builder_for(
         command
             .spawn()
             .and_then(wait_for_profiled_exe)
-            .map_err(|e| format!("{}: {e}", r.wasmtime.display()))
+            .map_err(|e| format!("{}: {e}", program.display()))
             .and_then(|status| {
                 status
                     .success()
@@ -1100,7 +1217,7 @@ fn run_exe_builder_for(
                     .ok_or_else(|| format!("{command:?} failed ({status})"))
             })
     } else {
-        crate::run(&mut command, r.wasmtime)
+        crate::run(&mut command, program)
     };
     let text = std::fs::read_to_string(&status);
     let mut outcome = match (ran, text) {
@@ -1289,6 +1406,94 @@ pub fn build_shipped(
         ));
     }
     link_executable(&object, &built.link, scratch, exe)
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    const RUNNER: &str = "/tools/vesper-stage2-runner";
+    const WORKERS: &str = "3";
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn no_runner_keeps_the_wasmtime_cli() {
+        for runner in [None, Some(std::ffi::OsString::new())] {
+            let host = ExeHost::select(runner, None, Backend::Cranelift).unwrap();
+            assert_eq!(host, ExeHost::Wasmtime);
+        }
+    }
+
+    #[test]
+    fn a_runner_needs_a_thread_count_and_the_reference_backend() {
+        let runner = || Some(std::ffi::OsString::from(RUNNER));
+        assert!(ExeHost::select(runner(), None, Backend::Cranelift).is_err());
+        assert!(ExeHost::select(runner(), Some("three".into()), Backend::Cranelift).is_err());
+        assert!(ExeHost::select(runner(), Some(WORKERS.into()), Backend::Sh7).is_err());
+        let host = ExeHost::select(runner(), Some(WORKERS.into()), Backend::Cranelift).unwrap();
+        assert_eq!(host.program(Path::new("wasmtime")), Path::new(RUNNER));
+    }
+
+    #[test]
+    fn the_runner_gets_the_preopen_threads_and_environment_before_the_builder() {
+        let host = ExeHost::Runner {
+            path: PathBuf::from(RUNNER),
+            threads: WORKERS.into(),
+        };
+        let command = host
+            .command(
+                Path::new("wasmtime"),
+                Backend::Cranelift,
+                Path::new("/sandbox/stage"),
+                &[(EXE_MEMORY_PROFILE, EXE_MEMORY_PROFILE_ON)],
+                Path::new("/sandbox/exe-builder.wasm"),
+            )
+            .unwrap();
+        assert_eq!(command.get_program(), RUNNER);
+        let args = args(&command);
+        let tail = [
+            RUNNER_MAX_THREADS,
+            WORKERS,
+            RUNNER_NO_EPOCH_INTERRUPTS,
+            RUNNER_ENV,
+            "VESPER_STAGE2_MEMORY_PROFILE=1",
+            RUNNER_DIR,
+            "/sandbox/stage=/w",
+            "/sandbox/exe-builder.wasm",
+        ];
+        assert!(args.ends_with(&tail.map(String::from)), "{args:?}");
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(
+                args[..2],
+                [
+                    RUNNER_MEMORY_RESERVATION.to_string(),
+                    MEMORY_RESERVATION_BYTES.to_string()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_runner_preopen_cannot_hold_an_equals_sign() {
+        let host = ExeHost::Runner {
+            path: PathBuf::from(RUNNER),
+            threads: WORKERS.into(),
+        };
+        let built = host.command(
+            Path::new("wasmtime"),
+            Backend::Cranelift,
+            Path::new("/sandbox/a=b"),
+            &[],
+            Path::new("/sandbox/exe-builder.wasm"),
+        );
+        assert!(built.is_err());
+    }
 }
 
 #[cfg(test)]

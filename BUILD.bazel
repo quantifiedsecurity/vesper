@@ -4,7 +4,7 @@ load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:loom_legacy_aliases.bzl", "loom_legacy_aliases")
 load("//tools/bazel:loom_package.bzl", "loom_files")
 load("//tools/bazel:stage2_port_builder.bzl", "stage2_bootstrap", "stage2_port_builder")
-load("//tools/bazel:stage2_shipped.bzl", "stage2_shipped")
+load("//tools/bazel:stage2_shipped.bzl", "STAGE2_SHIPPED_WORKERS", "stage2_shipped")
 load("//tools/bazel:stage2_sources.bzl", "reference_only", "stage2_package")
 load("//tools/bazel:vesper_tool.bzl", "vesper_tool")
 load("//tools/receipt-component:shipping.bzl", "receipt_checker_files")
@@ -1943,6 +1943,7 @@ _PORT_PACKAGE = stage2_package("vesper-port-builder")
 _EXE_PACKAGE = stage2_package("vesper-exe-builder")
 _CLI_PACKAGE = stage2_package("vesper-cli")
 _REFERENCE_COMPONENT = reference_only("//crates/vesper-cranelift-component:component")
+_REFERENCE_LINUX = "//tools/bazel:reference_compiler_linux"
 
 stage2_bootstrap(
     name = "stage2_compiler",
@@ -2014,6 +2015,22 @@ stage2_port_builder(
     visibility = ["//visibility:public"],
 )
 
+# The same exe builder as a threaded core module (#7626, part of #6872), for
+# crates/vesper-stage2-runner: //:vesper_reference_compiler runs it there on
+# Linux, so the object phase's per-function optimization
+# (`parallel_for` in @vesper/native-lib, #7195) runs on worker threads. Its
+# 16 GiB heap is shared and 64-bit (#6991).
+stage2_port_builder(
+    name = "exe_builder_threaded",
+    out = "vesper-exe-builder-threaded.wasm",
+    compiler = ":stage2_compiler",
+    heap_pages = STAGE2_WIDE_HEAP_PAGES,
+    package = _EXE_PACKAGE,
+    tags = ["manual"],
+    threads = STAGE2_SHIPPED_WORKERS,
+    visibility = ["//visibility:public"],
+)
+
 # The Rust-free `vesper` (packages/vesper-cli, #2831) built for wasm32-wasip2
 # the same way, so its `build` (#2918) runs under the pinned wasmtime CLI.
 # Its `check` of a compiler package holds the package's whole graph (15 MB of
@@ -2057,10 +2074,19 @@ stage2_shipped(
         ":cli_wasm",
         ":exe_builder",
     ],
-    exe_builder = ":exe_builder",
+    # On Linux the reference runs the threaded exe builder on the Stage 2
+    # runner, so the CLIF passes of each batch run on worker threads (#7626).
+    exe_builder = select({
+        _REFERENCE_LINUX: ":exe_builder_threaded",
+        "//conditions:default": ":exe_builder",
+    }),
     package = _CLI_PACKAGE,
     receipt_checker = [],
     reference = True,
+    runner = select({
+        _REFERENCE_LINUX: "//crates/vesper-stage2-runner:bin/vesper-stage2-runner",
+        "//conditions:default": None,
+    }),
     tags = ["manual"],
     visibility = ["//crates/vesper-port-harness:__pkg__"],
 )
