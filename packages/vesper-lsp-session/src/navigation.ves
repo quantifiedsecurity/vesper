@@ -9,8 +9,7 @@ use @vesper/lsp::commands::{bounded_u64, get, kind_is, method_is, token};
 use @vesper/lsp-features::{workspace_symbol_query_ok};
 use @vesper/serde::{Doc, Kind};
 use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
-use self::publish::{Standing, analyze};
-use self::unavailable::{semantic_unavailable};
+use self::snapshot::{check_snapshot};
 
 // `unsigned`'s bound: a position's line and character are `u32`.
 const U32_MAX: u64 = 4294967295;
@@ -176,23 +175,16 @@ pub fn snapshot_error(
     inout result: ChunkSeq[u8]
 ) -> u64 {
     let text_end = wrapping_add(found.text_at, found.text_len);
-    let text = match String::from_utf8(in docs[found.text_at..text_end]) {
-        Option::Some(v) => v,
-        Option::None => return Answer::AnsDeclined,
-    };
-    let mut count: u64 = 0;
-    let mut fields = ChunkSeq::new[u8]();
-    if analyze(in text.as_str(), inout count, inout fields) != Standing::StRejected {
-        return Answer::AnsDeclined;
-    }
-    semantic_unavailable(
+    let answer = check_snapshot(
         inout result,
         in uri,
         found.version,
-        in docs[found.text_at..text_end],
-        count,
-        in fields.as_slice()
-    )
+        in docs[found.text_at..text_end]
+    );
+    if answer == Answer::AnsResult {
+        return Answer::AnsDeclined;
+    }
+    answer
 }
 
 // `textDocument/documentSymbol` and `textDocument/definition`: `with_position`
@@ -253,14 +245,14 @@ fn open_error(in docs: Slice[u8], inout result: ChunkSeq[u8]) -> u64 {
         let text_len_at = wrapping_add(version_at, WORD_BYTES);
         let text_len = docs.try_read_u64_le(text_len_at).unwrap_or(0);
         let text_at = wrapping_add(text_len_at, WORD_BYTES);
-        let found = Found {
-            ok: true,
-            version: wrapping_i64(docs.try_read_u64_le(version_at).unwrap_or(0)),
-            text_at: text_at,
-            text_len: text_len
-        };
-        let answer = snapshot_error(in docs[uri_at..version_at], in docs, found, inout result);
-        if answer != Answer::AnsDeclined {
+        let version = wrapping_i64(docs.try_read_u64_le(version_at).unwrap_or(0));
+        let answer = check_snapshot(
+            inout result,
+            in docs[uri_at..version_at],
+            version,
+            in docs[text_at..wrapping_add(text_at, text_len)]
+        );
+        if answer != Answer::AnsResult {
             return answer;
         }
         at = wrapping_add(text_at, text_len);
