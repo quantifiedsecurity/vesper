@@ -498,6 +498,12 @@ fn source_contracts_match_rust() {
         ("fn update(inout value: u64 ~> u8) {}", Some("E1599")),
         ("fn refine(value: { n: u8 | n > 0 }) {}", None),
         ("fn init(out result: u64) {}", Some("E1595")),
+        // A word operation is evaluated at its own width, not at the byte
+        // result type: the wrapped sum is 0, so `n == 1` fails.
+        (
+            "fn f() -> { n: u8 | n == 1 } { let x: u16 = 65535; if wrapping_add(x, 1) == 0 { 0 } else { 1 } }",
+            Some("E1599"),
+        ),
         ("fn init(out result: u64) { result = 1; }", None),
         (
             "fn init(out result[1..3]: [u8; 3]) { result[1] = 2; result[2] = 3; }",
@@ -540,15 +546,6 @@ fn source_contracts_match_rust() {
         if !matches!(&err, Answer::Rows(rows) if rows.first().is_some_and(|d| d.code == "E1599")) {
             mismatches.push(format!("{source}: {err:?}"));
         }
-    }
-    // The portable checker must not evaluate a word operation at byte
-    // width, or apply a byte result type to an unrelated narrow local.
-    let mixed = "fn f() -> { n: u8 | n == 1 } {
-        let x: u16 = 65535;
-        if wrapping_add(x, 1) == 0 { 0 } else { 1 }
-    }";
-    if vesper_fields(mixed) != Err("source-contracts".into()) {
-        mismatches.push(format!("expected an unsupported width in {mixed}"));
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }

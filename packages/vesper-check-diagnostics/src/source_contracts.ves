@@ -15,6 +15,7 @@ use @vesper/ast::lower::{fold_integer_suffix_kind};
 use @vesper/check-collect::regions::{region_block};
 use @vesper/check-data::names::{REGION_CHECKPOINT, REGION_REWIND, REGION_COMMIT};
 use self::unknown_types::{EX_HANDLE, effect_at};
+use self::source_proof::{prove_module, resolve, refined_type};
 use @vesper/check-data::util::{n32};
 use @vesper-std/arena::{idx_from_raw};
 
@@ -107,14 +108,14 @@ fn unknown() -> Word {
     Word { kind: Kind::Unknown, bits: 0, literal: false }
 }
 
-fn named(in a: Ast, name: u32, in spelling: Str) -> bool {
+pub fn named(in a: Ast, name: u32, in spelling: Str) -> bool {
     match a.names.lookup(in spelling) {
         Option::Some(s) => s.id() == name,
         Option::None => false,
     }
 }
 
-fn base(in a: Ast, ty: u32) -> u32 {
+pub fn base(in a: Ast, ty: u32) -> u32 {
     if named(in a, type_name(in a, ty), in SUBSET_REFINEMENT_TYPE_NAME) {
         list_at(in a, type_at(in a, ty).b, 0)
     } else {
@@ -122,7 +123,7 @@ fn base(in a: Ast, ty: u32) -> u32 {
     }
 }
 
-fn before(in a: Ast, ty: u32) -> u32 {
+pub fn before(in a: Ast, ty: u32) -> u32 {
     if named(in a, type_name(in a, ty), in STRONG_UPDATE_TYPE_NAME) {
         list_at(in a, type_at(in a, ty).b, 0)
     } else {
@@ -130,7 +131,7 @@ fn before(in a: Ast, ty: u32) -> u32 {
     }
 }
 
-fn after(in a: Ast, ty: u32) -> u32 {
+pub fn after(in a: Ast, ty: u32) -> u32 {
     if before(in a, ty) != ty {
         list_at(in a, type_at(in a, ty).b, 1)
     } else {
@@ -219,7 +220,7 @@ fn binary(in a: Ast, op: u32, left: Word, right: Word, limit: u64) -> Word {
     unknown()
 }
 
-fn storage(in a: Ast, e: ExprNode) -> bool {
+pub fn storage(in a: Ast, e: ExprNode) -> bool {
     e.kind == EX_UNARY && named(in a, e.a, in OUT_STORAGE)
 }
 
@@ -807,6 +808,13 @@ fn erase_subset(in a: Ast, inout erased: Ast, ty: u32) {
 }
 
 pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
+    // Symbolic proofs first. They bind to the module only when every
+    // function Rust would verify is covered.
+    match prove_module(in a) {
+        Decision::ContractVerified => return erase_signatures(in a, inout erased),
+        Decision::ContractUnsupported => {},
+        other => return other,
+    }
     let mut fuel = WORK_LIMIT;
     for i in 0..a.fns.len() {
         let index = idx_from_raw[FnNode](n32(i));
@@ -916,6 +924,12 @@ pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
         f.result = base(in a, f.result);
         erased.fns.set(index, f);
     }
+    erase_arguments(in a, inout erased);
+    Decision::ContractVerified
+}
+
+// Destinations are plain mutable arguments once their obligations hold.
+pub fn erase_arguments(in a: Ast, inout erased: Ast) {
     for i in 0..a.args.len() {
         let index = idx_from_raw[ArgNode](n32(i));
         if let Option::Some(arg) = a.args.get(index) {
@@ -936,5 +950,66 @@ pub fn verify_contracts(in a: Ast, inout erased: Ast) -> Decision {
             erased.exprs.set(index, e);
         }
     }
+}
+
+// The type under any refinement wrapper and alias.
+fn unrefined_type(in a: Ast, ty: u32) -> u32 {
+    base(in a, resolve(in a, base(in a, ty)))
+}
+
+// The signatures of a module whose obligations were all proved symbolically:
+// every parameter and result loses its refinement wrapper.
+pub fn erase_signatures(in a: Ast, inout erased: Ast) -> Decision {
+    for i in 0..a.fns.len() {
+        let index = idx_from_raw[FnNode](n32(i));
+        let mut f = match a.fns.get(index) {
+            Option::Some(v) => v,
+            Option::None => return Decision::ContractUnsupported,
+        };
+        for k in 0..list_len(in a, f.params) {
+            let slot = idx_from_raw[ParamNode](list_at(in a, f.params, k));
+            let mut p = match a.params.get(slot) {
+                Option::Some(v) => v,
+                Option::None => return Decision::ContractUnsupported,
+            };
+            let pre = before(in a, p.ty);
+            let post = after(in a, p.ty);
+            if pre != p.ty
+                && (p.pass != TyPass::Inout
+                    || list_len(in a, type_at(in a, p.ty).b) != UPDATE_ARGS
+                    || type_name(in a, unrefined_type(in a, pre))
+                        != type_name(in a, unrefined_type(in a, post))
+                    || (!refined_type(in a, pre) && !refined_type(in a, post)))
+            {
+                return Decision::InvalidTransition(p);
+            }
+            erase_subset(in a, inout erased, pre);
+            if pre != p.ty {
+                erase_subset(in a, inout erased, post);
+                erased.types.set(idx_from_raw[TypeNode](p.ty), type_at(in a, base(in a, pre)));
+            }
+            p.ty = base(in a, pre);
+            erased.params.set(slot, p);
+        }
+        erase_subset(in a, inout erased, f.result);
+        f.result = base(in a, f.result);
+        erased.fns.set(index, f);
+    }
+    // A refined local binding proved above loses its wrapper too.
+    for i in 0..a.stmts.len() {
+        if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](n32(i))) {
+            if stmt.kind == STMT_LET {
+                erase_subset(in a, inout erased, stmt.ty);
+            }
+        }
+    }
+    // An alias keeps no wrapper either, or the type-validity pass would
+    // still see its predicate.
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            erase_subset(in a, inout erased, alias.ty);
+        }
+    }
+    erase_arguments(in a, inout erased);
     Decision::ContractVerified
 }
