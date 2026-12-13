@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn vesper_highlight_color_quantize(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_color_relative_luminance_from_lin(r_bits: i64, g_bits: i64, b_bits: i64) -> i64;
     fn vesper_highlight_css_hex6(hex: i64, dst: *mut u64) -> i64;
+    fn vesper_highlight_css_stylesheet(dusk_hexes: *mut u64, dawn_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_css_vars(hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_facts_check_range(start: i64, end: i64, src_len: i64, start_boundary: i64, end_boundary: i64) -> i64;
     fn vesper_highlight_facts_exact_span(starts: *mut u64, ends: *mut u64, r_start: i64, r_end: i64) -> i64;
@@ -146,6 +147,15 @@ pub fn css_hex6(hex: u32, dst: &mut [u8]) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_css_hex6(hex as i64, view_dst) });
     raw != 0
+}
+
+/// Calls `css_stylesheet` of the Vesper library `highlight` (`vesper_highlight_css_stylesheet`).
+pub fn css_stylesheet(dusk_hexes: &[u32], dawn_hexes: &[u32], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_css_stylesheet` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(dusk_hexes, |view_dusk_hexes| vesper_port_abi::with_slice(dawn_hexes, |view_dawn_hexes| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_css_stylesheet(view_dusk_hexes, view_dawn_hexes, view_dst) })));
+    raw as u64
 }
 
 /// Calls `css_vars` of the Vesper library `highlight` (`vesper_highlight_css_vars`).

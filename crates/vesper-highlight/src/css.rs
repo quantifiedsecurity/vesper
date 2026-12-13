@@ -45,6 +45,7 @@ const ROLES: [SwatchRole; 8] = [
     SwatchRole::CommentSlate,
 ];
 
+#[cfg(any(not(vesper_port), test))]
 fn vars(p: &ChromaPalette, out: &mut String) {
     #[cfg(vesper_port)]
     {
@@ -93,6 +94,24 @@ pub(crate) fn hex6(hex: u32) -> String {
 
 /// The complete stylesheet.
 pub fn stylesheet() -> String {
+    #[cfg(vesper_port)]
+    {
+        const STYLESHEET_BUF_LEN: usize = 2048;
+        let (dusk, dawn) = (ChromaPalette::vesper_dusk(), ChromaPalette::vesper_dawn());
+        let dusk_hexes = ROLES.map(|role| dusk.swatch(role).srgb_hex);
+        let dawn_hexes = ROLES.map(|role| dawn.swatch(role).srgb_hex);
+        let mut buf = [0u8; STYLESHEET_BUF_LEN];
+        let n = crate::port::css_stylesheet(&dusk_hexes, &dawn_hexes, &mut buf) as usize;
+        String::from_utf8(buf[..n].to_vec()).expect("ascii css stylesheet")
+    }
+    #[cfg(not(vesper_port))]
+    {
+        stylesheet_reference()
+    }
+}
+
+#[cfg(any(not(vesper_port), test))]
+fn stylesheet_reference() -> String {
     let (dusk, dawn) = (ChromaPalette::vesper_dusk(), ChromaPalette::vesper_dawn());
     let mut s = String::with_capacity(TARGET_BYTES);
     s.push_str(":root,[data-vesper-theme=dusk]{");
@@ -132,5 +151,10 @@ mod tests {
             vars_reference(&p, &mut expected);
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn stylesheet_matches_reference() {
+        assert_eq!(stylesheet(), stylesheet_reference());
     }
 }
