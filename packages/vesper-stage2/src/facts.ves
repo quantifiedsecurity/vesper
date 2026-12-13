@@ -27,14 +27,72 @@ use @vesper/check-data::world::{Bounds, SpanRow, World, bounds_new, constructor,
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ex, FnR, Hd, Pm, Pt, PT_MUTABLE};
 use self::typecheck::{find_eop, sort_spans};
+use @vesper/check-core-typing::fact_domain::{
+    B,
+    C_EQ,
+    C_GE,
+    C_GT,
+    C_LE,
+    C_LT,
+    C_NE,
+    FB,
+    FRAME_FUNCTION,
+    FRAME_LOOP,
+    FRAME_OTHER,
+    Fr,
+    K,
+    OptV,
+    R,
+    R_DIVISION_BY_ZERO,
+    R_OK,
+    R_OVERFLOW,
+    R_UNKNOWN,
+    SIGN_BIT,
+    V,
+    WIDE_BITS,
+    WORD_BITS,
+    bounds,
+    contains_name,
+    copy_env,
+    fact_fits,
+    fact_neg,
+    fits,
+    flip_comparison,
+    is_minus_one,
+    is_u128,
+    is_zero,
+    kind_max,
+    kind_min,
+    loop_range,
+    missing_binding,
+    negate_comparison,
+    no_bounds,
+    no_kind,
+    no_v,
+    note_written,
+    push_rows,
+    some_v,
+    v_add,
+    v_big,
+    v_div,
+    v_eq,
+    v_le,
+    v_lt,
+    v_max,
+    v_min,
+    v_mul,
+    v_one,
+    v_pred,
+    v_rem,
+    v_small,
+    v_sub,
+    v_succ,
+    v_zero,
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const U64_MAX: u64 = 18446744073709551615;
-// 2^63: the magnitude of i64::MIN.
-const SIGN_BIT: u64 = 9223372036854775808;
-const WORD_BITS: u32 = 64;
-const WIDE_BITS: u32 = 128;
 // The deepest `+`/`-`/`&` chain an array index's bounds look through
 // (src/arrays/check.rs `array_index_bounds`).
 const INDEX_BOUNDS_DEPTH: u64 = 8;
@@ -73,19 +131,6 @@ const X_NONE: u8 = 255;
 const I_WRAPPING: u64 = 1;
 const I_CONVERSION: u64 = 4;
 
-// Control frames (src/loops/check.rs `ControlFrame`): the target of a
-// `break` is the innermost frame only when it is a loop.
-const FRAME_FUNCTION: u8 = 0;
-const FRAME_LOOP: u8 = 1;
-const FRAME_OTHER: u8 = 2;
-
-// `fact_checked` outcomes (`Result<i128, ArithFailure>`, plus the values
-// this pass cannot hold).
-const R_OK: u8 = 0;
-const R_OVERFLOW: u8 = 1;
-const R_DIVISION_BY_ZERO: u8 = 2;
-const R_UNKNOWN: u8 = 3;
-
 const NARROW_PREFIX: Str = "narrow_";
 const FINISH_NAME: Str = "ChunkSeq::finish";
 // The unmasked slice loads and stores (`SliceIo`), which check their lanes
@@ -94,66 +139,6 @@ const VEC_LOAD_NAME: Str = "Vec::load";
 const VEC_LOAD_ARGS: u64 = 2;
 const VEC_STORE_NAME: Str = "Vec::store";
 const VEC_STORE_ARGS: u64 = 3;
-
-// An integer value: sign and magnitude, or `big` (magnitude of at least
-// 2^64, sign only). Zero is never negative.
-copy struct V {
-    neg: bool,
-    mag: u64,
-    big: bool,
-}
-
-// An optional value.
-copy struct OptV {
-    has: bool,
-    v: V,
-}
-
-// Optional inclusive bounds.
-copy struct B {
-    has: bool,
-    lo: V,
-    hi: V,
-}
-
-// An integer kind: `bits` is 0 for a type that is not an integer.
-copy struct K {
-    bits: u32,
-    signed: bool,
-}
-
-// The outcome of a checked operation on facts.
-copy struct R {
-    st: u8,
-    v: V,
-}
-
-// A binding of the environment (src/check.rs `Binding`): `id` stands for
-// its span (one binding event), `mutation` for its write identity.
-copy struct FB {
-    name: u32,
-    id: u64,
-    pass: u8,
-    ty: u32,
-    has_int: bool,
-    int: V,
-    nonzero: bool,
-    has_range: bool,
-    lo: V,
-    hi: V,
-    at: u64,
-    looped: bool,
-    mutation: u64,
-}
-
-// A control frame; a loop's exit environments are `exits` rows
-// `exit_start..`, each `entry_len` bindings long.
-copy struct Fr {
-    kind: u8,
-    entry_len: u64,
-    exit_start: u64,
-    count: u64,
-}
 
 struct Fw {
     names: Names,
@@ -177,171 +162,6 @@ struct Fw {
 
 // ----- values ------------------------------------------------------------
 
-fn v_small(neg: bool, mag: u64) -> V {
-    V { neg: neg && mag != 0, mag: mag, big: false }
-}
-
-fn v_big(neg: bool) -> V {
-    V { neg: neg, mag: 0, big: true }
-}
-
-fn v_zero() -> V {
-    v_small(false, 0)
-}
-
-fn v_one() -> V {
-    v_small(false, 1)
-}
-
-fn some_v(v: V) -> OptV {
-    OptV { has: true, v: v }
-}
-
-fn no_v() -> OptV {
-    OptV { has: false, v: v_zero() }
-}
-
-fn no_bounds() -> B {
-    B { has: false, lo: v_zero(), hi: v_zero() }
-}
-
-fn bounds(lo: V, hi: V) -> B {
-    B { has: true, lo: lo, hi: hi }
-}
-
-fn v_eq(a: V, b: V) -> bool {
-    !a.big && !b.big && a.neg == b.neg && a.mag == b.mag
-}
-
-fn is_zero(a: V) -> bool {
-    !a.big && a.mag == 0
-}
-
-fn is_minus_one(a: V) -> bool {
-    !a.big && a.neg && a.mag == 1
-}
-
-// -1, 0 or 1 as `a` is below, equal to or above `b`. Two big values of one
-// sign compare equal.
-fn v_cmp(a: V, b: V) -> i64 {
-    if a.neg != b.neg {
-        return if a.neg { -1 } else { 1 };
-    }
-    let above = if a.big && b.big {
-        return 0;
-    } else if a.big {
-        true
-    } else if b.big {
-        false
-    } else {
-        if a.mag == b.mag {
-            return 0;
-        }
-        a.mag > b.mag
-    };
-    // A larger magnitude is above for positives and below for negatives.
-    if above != a.neg { 1 } else { -1 }
-}
-
-fn v_lt(a: V, b: V) -> bool {
-    v_cmp(a, b) < 0
-}
-
-fn v_le(a: V, b: V) -> bool {
-    v_cmp(a, b) <= 0
-}
-
-fn v_min(a: V, b: V) -> V {
-    if v_le(a, b) { a } else { b }
-}
-
-fn v_max(a: V, b: V) -> V {
-    if v_le(a, b) { b } else { a }
-}
-
-fn v_neg(a: V) -> V {
-    if a.big {
-        return v_big(!a.neg);
-    }
-    v_small(!a.neg, a.mag)
-}
-
-// `a + b` exactly, `big` past 64 bits of magnitude; `has` is false when
-// an operand is big.
-fn v_add(a: V, b: V) -> OptV {
-    if a.big || b.big {
-        return no_v();
-    }
-    if a.neg == b.neg {
-        let sum = wrapping_add(a.mag, b.mag);
-        if sum < a.mag {
-            return some_v(v_big(a.neg));
-        }
-        return some_v(v_small(a.neg, sum));
-    }
-    if a.mag >= b.mag {
-        some_v(v_small(a.neg, wrapping_sub(a.mag, b.mag)))
-    } else {
-        some_v(v_small(b.neg, wrapping_sub(b.mag, a.mag)))
-    }
-}
-
-fn v_sub(a: V, b: V) -> OptV {
-    v_add(a, v_neg(b))
-}
-
-fn v_mul(a: V, b: V) -> OptV {
-    if a.big || b.big {
-        return no_v();
-    }
-    let neg = a.neg != b.neg;
-    if a.mag == 0 || b.mag == 0 {
-        return some_v(v_zero());
-    }
-    let product = wrapping_mul(a.mag, b.mag);
-    if quotient(product, a.mag) != b.mag {
-        return some_v(v_big(neg));
-    }
-    some_v(v_small(neg, product))
-}
-
-// Truncating `a / b` (b nonzero, neither big).
-fn v_div(a: V, b: V) -> V {
-    v_small(a.neg != b.neg, quotient(a.mag, b.mag))
-}
-
-// `a % b` with the dividend's sign (b nonzero, neither big).
-fn v_rem(a: V, b: V) -> V {
-    v_small(a.neg, remainder(a.mag, b.mag))
-}
-
-// `n / d` and `n % d`, 0 for a zero divisor.
-fn quotient(n: u64, d: u64) -> u64 {
-    if d == 0 {
-        return 0;
-    }
-    n / d
-}
-
-fn remainder(n: u64, d: u64) -> u64 {
-    if d == 0 {
-        return 0;
-    }
-    n % d
-}
-
-// `a + 1` and `a - 1`, kept at `a` where the domain ends (Rust's
-// `saturating_add`/`saturating_sub` at the `i128` ends).
-fn v_succ(a: V) -> V {
-    let s = v_add(a, v_one());
-    if s.has { s.v } else { a }
-}
-
-fn v_pred(a: V) -> V {
-    let s = v_sub(a, v_one());
-    if s.has { s.v } else { a }
-}
-
 // The value of an integer literal row: a 128-bit two's complement
 // `(lo, hi)` (ast_lower.ves).
 fn v_of_literal(lo: u64, hi: u64) -> V {
@@ -355,10 +175,6 @@ fn v_of_literal(lo: u64, hi: u64) -> V {
 }
 
 // ----- kinds -------------------------------------------------------------
-
-fn no_kind() -> K {
-    K { bits: 0, signed: false }
-}
 
 fn kind_of_sym(in fw: Fw, sym: u32) -> K {
     let k = fw.world.k;
@@ -411,48 +227,6 @@ fn ty_of(in fw: Fw, e: Ex) -> u32 {
 
 fn kind_of(in fw: Fw, e: Ex) -> K {
     kind_of_ty(in fw, ty_of(in fw, e))
-}
-
-fn is_u128(k: K) -> bool {
-    k.bits == WIDE_BITS && !k.signed
-}
-
-fn kind_min(k: K) -> V {
-    if !k.signed {
-        return v_zero();
-    }
-    if k.bits >= WIDE_BITS {
-        return v_big(true);
-    }
-    v_small(true, wrapping_shl_u64(1, wrapping_sub(k.bits, 1)))
-}
-
-fn kind_max(k: K) -> V {
-    if k.bits >= WIDE_BITS {
-        return v_big(false);
-    }
-    if !k.signed && k.bits == WORD_BITS {
-        return v_small(false, U64_MAX);
-    }
-    let width = if k.signed {
-        wrapping_sub(w(k.bits), 1)
-    } else {
-        w(k.bits)
-    };
-    v_small(false, wrapping_sub(wrapping_shl_u64(1, n32(width)), 1))
-}
-
-// `IntegerKind::fits`; a big value fits a 128-bit kind of its sign.
-fn fits(k: K, v: V) -> bool {
-    if v.big {
-        return k.bits >= WIDE_BITS && (k.signed || !v.neg);
-    }
-    v_le(kind_min(k), v) && v_le(v, kind_max(k))
-}
-
-// `fact_fits`: every pattern is a `u128` value.
-fn fact_fits(k: K, v: V) -> bool {
-    is_u128(k) || fits(k, v)
 }
 
 // `IntegerKind::widens_to`: `to` holds every value of `from`.
@@ -639,26 +413,6 @@ fn pop_scope(inout fw: Fw) {
     }
 }
 
-fn copy_env(in env: ChunkSeq[FB]) -> ChunkSeq[FB] {
-    let mut r#out = ChunkSeq::with_capacity[FB](env.len());
-    for i in 0..env.len() {
-        match env.try_get(i) {
-            Option::Some(b) => r#out.push(b),
-            Option::None => {},
-        }
-    }
-    r#out
-}
-
-fn push_rows(inout r#out: ChunkSeq[FB], in env: ChunkSeq[FB], start: u64, count: u64) {
-    for i in start..wrapping_add(start, count) {
-        match env.try_get(i) {
-            Option::Some(b) => r#out.push(b),
-            Option::None => {},
-        }
-    }
-}
-
 fn take_env(inout fw: Fw) -> ChunkSeq[FB] {
     let mut r#out = ChunkSeq::new[FB]();
     swap(inout r#out, inout fw.env);
@@ -720,19 +474,6 @@ fn single_op(in fw: Fw, op: u32) -> u8 {
         return 0;
     }
     fw.names.byte(op, 0)
-}
-
-// `fact_neg`.
-fn fact_neg(k: K, a: V) -> OptV {
-    if is_u128(k) {
-        return if is_zero(a) { some_v(v_zero()) } else { no_v() };
-    }
-    let n = v_neg(a);
-    if n.big || !fits(k, n) {
-        no_v()
-    } else {
-        some_v(n)
-    }
 }
 
 // `IntegerKind::wrapping` of `+`, `-` or `*` for kinds of at most 64 bits.
@@ -935,10 +676,6 @@ fn binding_bounds(in fw: Fw, b: FB) -> B {
         hi = v_min(hi, b.hi);
     }
     bounds(lo, hi)
-}
-
-fn loop_range(b: FB) -> bool {
-    b.has_range && b.looped && b.at == b.mutation
 }
 
 fn loop_index(in fw: Fw, in a: Ast, id: u64) -> bool {
@@ -1415,25 +1152,6 @@ fn merge(
     }
 }
 
-// A binding that is in no environment (its name matches none).
-fn missing_binding() -> FB {
-    FB {
-        name: NONE32,
-        id: 0,
-        pass: 0,
-        ty: NONE32,
-        has_int: false,
-        int: v_zero(),
-        nonzero: false,
-        has_range: false,
-        lo: v_zero(),
-        hi: v_zero(),
-        at: 0,
-        looped: false,
-        mutation: 0
-    }
-}
-
 // ----- conditions --------------------------------------------------------
 
 fn zero_literal(x: Ex) -> bool {
@@ -1477,14 +1195,6 @@ fn refine_condition(inout fw: Fw, in a: Ast, id: u64, truth: bool) {
     }
 }
 
-// Comparison codes, normalized to `name op bound`.
-const C_LT: u8 = 1;
-const C_LE: u8 = 2;
-const C_GT: u8 = 3;
-const C_GE: u8 = 4;
-const C_EQ: u8 = 5;
-const C_NE: u8 = 6;
-
 fn comparison_code(in fw: Fw, op: u32) -> u8 {
     if spells(in fw, op, "<") {
         C_LT
@@ -1500,38 +1210,6 @@ fn comparison_code(in fw: Fw, op: u32) -> u8 {
         C_NE
     } else {
         0
-    }
-}
-
-fn negate_comparison(c: u8) -> u8 {
-    if c == C_LT {
-        C_GE
-    } else if c == C_LE {
-        C_GT
-    } else if c == C_GT {
-        C_LE
-    } else if c == C_GE {
-        C_LT
-    } else if c == C_EQ {
-        C_NE
-    } else if c == C_NE {
-        C_EQ
-    } else {
-        0
-    }
-}
-
-fn flip_comparison(c: u8) -> u8 {
-    if c == C_LT {
-        C_GT
-    } else if c == C_LE {
-        C_GE
-    } else if c == C_GT {
-        C_LT
-    } else if c == C_GE {
-        C_LE
-    } else {
-        c
     }
 }
 
@@ -2331,12 +2009,6 @@ fn summary_value(
 
 // ----- loops -------------------------------------------------------------
 
-fn note_written(inout written: ChunkSeq[u32], name: u32) {
-    if name != NONE32 {
-        written.push(name);
-    }
-}
-
 // The names a loop body may write (`havoc`'s visit): assignment targets,
 // call receivers, called locals and argument places. Returns whether the
 // body calls anything.
@@ -2490,15 +2162,6 @@ pub fn loop_break_values(in a: Ast, body: u64, inout r#out: ChunkSeq[u64]) {
     for i in 0..child.len() {
         loop_break_values(in a, u64_at(in child, i), inout r#out);
     }
-}
-
-fn contains_name(in names: ChunkSeq[u32], name: u32) -> bool {
-    for i in 0..names.len() {
-        if u32_at(in names, i) == name {
-            return true;
-        }
-    }
-    false
 }
 
 // `havoc`: forget the facts of every binding the body may write.

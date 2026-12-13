@@ -1,0 +1,404 @@
+// The integer fact domain of the Rust checker's `i128` facts, shared by the
+// fact walks of this package (opfacts.ves, over the checker's expression
+// rows) and of @vesper/stage2 (facts.ves, over the IR AST): exact values in
+// sign and magnitude, integer kinds and their ranges, checked arithmetic,
+// bounds, environment bindings and control frames.
+use @vesper/check-data::util::{n32, u32_at, w};
+
+const NONE32: u32 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+
+// 2^63: the magnitude of i64::MIN.
+pub const SIGN_BIT: u64 = 9223372036854775808;
+pub const WORD_BITS: u32 = 64;
+pub const WIDE_BITS: u32 = 128;
+// `fact_checked` outcomes (`Result<i128, ArithFailure>`, plus the values
+// this pass cannot hold).
+pub const R_OK: u8 = 0;
+pub const R_OVERFLOW: u8 = 1;
+pub const R_DIVISION_BY_ZERO: u8 = 2;
+pub const R_UNKNOWN: u8 = 3;
+// Comparison codes, normalized to `name op bound`.
+pub const C_LT: u8 = 1;
+pub const C_LE: u8 = 2;
+pub const C_GT: u8 = 3;
+pub const C_GE: u8 = 4;
+pub const C_EQ: u8 = 5;
+pub const C_NE: u8 = 6;
+// Control frames (src/loops/check.rs `ControlFrame`): the target of a
+// `break` is the innermost frame only when it is a loop.
+pub const FRAME_FUNCTION: u8 = 0;
+pub const FRAME_LOOP: u8 = 1;
+pub const FRAME_OTHER: u8 = 2;
+// An integer value: sign and magnitude, or `big` (magnitude of at least
+// 2^64, sign only). Zero is never negative.
+pub copy struct V {
+    neg: bool,
+    mag: u64,
+    big: bool,
+}
+
+// An optional value.
+pub copy struct OptV {
+    has: bool,
+    v: V,
+}
+
+// Optional inclusive bounds.
+pub copy struct B {
+    has: bool,
+    lo: V,
+    hi: V,
+}
+
+// An integer kind: `bits` is 0 for a type that is not an integer.
+pub copy struct K {
+    bits: u32,
+    signed: bool,
+}
+
+// The outcome of a checked operation on facts.
+pub copy struct R {
+    st: u8,
+    v: V,
+}
+
+// A binding of the environment (src/check.rs `Binding`): `id` stands for
+// its span (one binding event), `mutation` for its write identity.
+pub copy struct FB {
+    name: u32,
+    id: u64,
+    pass: u8,
+    ty: u32,
+    has_int: bool,
+    int: V,
+    nonzero: bool,
+    has_range: bool,
+    lo: V,
+    hi: V,
+    at: u64,
+    looped: bool,
+    mutation: u64,
+}
+
+// A control frame; a loop's exit environments are `exits` rows
+// `exit_start..`, each `entry_len` bindings long.
+pub copy struct Fr {
+    kind: u8,
+    entry_len: u64,
+    exit_start: u64,
+    count: u64,
+}
+
+pub fn v_small(neg: bool, mag: u64) -> V {
+    V { neg: neg && mag != 0, mag: mag, big: false }
+}
+
+pub fn v_big(neg: bool) -> V {
+    V { neg: neg, mag: 0, big: true }
+}
+
+pub fn v_zero() -> V {
+    v_small(false, 0)
+}
+
+pub fn v_one() -> V {
+    v_small(false, 1)
+}
+
+pub fn some_v(v: V) -> OptV {
+    OptV { has: true, v: v }
+}
+
+pub fn no_v() -> OptV {
+    OptV { has: false, v: v_zero() }
+}
+
+pub fn no_bounds() -> B {
+    B { has: false, lo: v_zero(), hi: v_zero() }
+}
+
+pub fn bounds(lo: V, hi: V) -> B {
+    B { has: true, lo: lo, hi: hi }
+}
+
+pub fn v_eq(a: V, b: V) -> bool {
+    !a.big && !b.big && a.neg == b.neg && a.mag == b.mag
+}
+
+pub fn is_zero(a: V) -> bool {
+    !a.big && a.mag == 0
+}
+
+pub fn is_minus_one(a: V) -> bool {
+    !a.big && a.neg && a.mag == 1
+}
+
+// -1, 0 or 1 as `a` is below, equal to or above `b`. Two big values of one
+// sign compare equal.
+pub fn v_cmp(a: V, b: V) -> i64 {
+    if a.neg != b.neg {
+        return if a.neg { -1 } else { 1 };
+    }
+    let above = if a.big && b.big {
+        return 0;
+    } else if a.big {
+        true
+    } else if b.big {
+        false
+    } else if a.mag == b.mag {
+        return 0;
+    } else {
+        a.mag > b.mag
+    };
+    // A larger magnitude is above for positives and below for negatives.
+    if above != a.neg { 1 } else { -1 }
+}
+
+pub fn v_lt(a: V, b: V) -> bool {
+    v_cmp(a, b) < 0
+}
+
+pub fn v_le(a: V, b: V) -> bool {
+    v_cmp(a, b) <= 0
+}
+
+pub fn v_min(a: V, b: V) -> V {
+    if v_le(a, b) { a } else { b }
+}
+
+pub fn v_max(a: V, b: V) -> V {
+    if v_le(a, b) { b } else { a }
+}
+
+pub fn v_neg(a: V) -> V {
+    if a.big {
+        return v_big(!a.neg);
+    }
+    v_small(!a.neg, a.mag)
+}
+
+// `a + b` exactly, `big` past 64 bits of magnitude; `has` is false when
+// an operand is big.
+pub fn v_add(a: V, b: V) -> OptV {
+    if a.big || b.big {
+        return no_v();
+    }
+    if a.neg == b.neg {
+        let sum = wrapping_add(a.mag, b.mag);
+        if sum < a.mag {
+            return some_v(v_big(a.neg));
+        }
+        return some_v(v_small(a.neg, sum));
+    }
+    if a.mag >= b.mag {
+        some_v(v_small(a.neg, wrapping_sub(a.mag, b.mag)))
+    } else {
+        some_v(v_small(b.neg, wrapping_sub(b.mag, a.mag)))
+    }
+}
+
+pub fn v_sub(a: V, b: V) -> OptV {
+    v_add(a, v_neg(b))
+}
+
+pub fn v_mul(a: V, b: V) -> OptV {
+    if a.big || b.big {
+        return no_v();
+    }
+    let neg = a.neg != b.neg;
+    if a.mag == 0 || b.mag == 0 {
+        return some_v(v_zero());
+    }
+    let product = wrapping_mul(a.mag, b.mag);
+    if quotient(product, a.mag) != b.mag {
+        return some_v(v_big(neg));
+    }
+    some_v(v_small(neg, product))
+}
+
+// Truncating `a / b` (b nonzero, neither big).
+pub fn v_div(a: V, b: V) -> V {
+    v_small(a.neg != b.neg, quotient(a.mag, b.mag))
+}
+
+// `a % b` with the dividend's sign (b nonzero, neither big).
+pub fn v_rem(a: V, b: V) -> V {
+    v_small(a.neg, remainder(a.mag, b.mag))
+}
+
+// `n / d` and `n % d`, 0 for a zero divisor.
+pub fn quotient(n: u64, d: u64) -> u64 {
+    if d == 0 {
+        return 0;
+    }
+    n / d
+}
+
+pub fn remainder(n: u64, d: u64) -> u64 {
+    if d == 0 {
+        return 0;
+    }
+    n % d
+}
+
+// `a + 1` and `a - 1`, kept at `a` where the domain ends (Rust's
+// `saturating_add`/`saturating_sub` at the `i128` ends).
+pub fn v_succ(a: V) -> V {
+    let s = v_add(a, v_one());
+    if s.has { s.v } else { a }
+}
+
+pub fn v_pred(a: V) -> V {
+    let s = v_sub(a, v_one());
+    if s.has { s.v } else { a }
+}
+
+pub fn no_kind() -> K {
+    K { bits: 0, signed: false }
+}
+
+pub fn is_u128(k: K) -> bool {
+    k.bits == WIDE_BITS && !k.signed
+}
+
+pub fn kind_min(k: K) -> V {
+    if !k.signed {
+        return v_zero();
+    }
+    if k.bits >= WIDE_BITS {
+        return v_big(true);
+    }
+    v_small(true, wrapping_shl_u64(1, wrapping_sub(k.bits, 1)))
+}
+
+pub fn kind_max(k: K) -> V {
+    if k.bits >= WIDE_BITS {
+        return v_big(false);
+    }
+    if !k.signed && k.bits == WORD_BITS {
+        return v_small(false, U64_MAX);
+    }
+    let width = if k.signed {
+        wrapping_sub(w(k.bits), 1)
+    } else {
+        w(k.bits)
+    };
+    v_small(false, wrapping_sub(wrapping_shl_u64(1, n32(width)), 1))
+}
+
+// `IntegerKind::fits`; a big value fits a 128-bit kind of its sign.
+pub fn fits(k: K, v: V) -> bool {
+    if v.big {
+        return k.bits >= WIDE_BITS && (k.signed || !v.neg);
+    }
+    v_le(kind_min(k), v) && v_le(v, kind_max(k))
+}
+
+// `fact_fits`: every pattern is a `u128` value.
+pub fn fact_fits(k: K, v: V) -> bool {
+    is_u128(k) || fits(k, v)
+}
+
+// `fact_neg`.
+pub fn fact_neg(k: K, a: V) -> OptV {
+    if is_u128(k) {
+        return if is_zero(a) { some_v(v_zero()) } else { no_v() };
+    }
+    let n = v_neg(a);
+    if n.big || !fits(k, n) {
+        no_v()
+    } else {
+        some_v(n)
+    }
+}
+
+pub fn loop_range(b: FB) -> bool {
+    b.has_range && b.looped && b.at == b.mutation
+}
+
+pub fn copy_env(in env: ChunkSeq[FB]) -> ChunkSeq[FB] {
+    let mut r#out = ChunkSeq::with_capacity[FB](env.len());
+    for i in 0..env.len() {
+        match env.try_get(i) {
+            Option::Some(b) => r#out.push(b),
+            Option::None => {},
+        }
+    }
+    r#out
+}
+
+pub fn push_rows(inout r#out: ChunkSeq[FB], in env: ChunkSeq[FB], start: u64, count: u64) {
+    for i in start..wrapping_add(start, count) {
+        match env.try_get(i) {
+            Option::Some(b) => r#out.push(b),
+            Option::None => {},
+        }
+    }
+}
+
+// A binding that is in no environment (its name matches none).
+pub fn missing_binding() -> FB {
+    FB {
+        name: NONE32,
+        id: 0,
+        pass: 0,
+        ty: NONE32,
+        has_int: false,
+        int: v_zero(),
+        nonzero: false,
+        has_range: false,
+        lo: v_zero(),
+        hi: v_zero(),
+        at: 0,
+        looped: false,
+        mutation: 0
+    }
+}
+
+pub fn negate_comparison(c: u8) -> u8 {
+    if c == C_LT {
+        C_GE
+    } else if c == C_LE {
+        C_GT
+    } else if c == C_GT {
+        C_LE
+    } else if c == C_GE {
+        C_LT
+    } else if c == C_EQ {
+        C_NE
+    } else if c == C_NE {
+        C_EQ
+    } else {
+        0
+    }
+}
+
+pub fn flip_comparison(c: u8) -> u8 {
+    if c == C_LT {
+        C_GT
+    } else if c == C_LE {
+        C_GE
+    } else if c == C_GT {
+        C_LT
+    } else if c == C_GE {
+        C_LE
+    } else {
+        c
+    }
+}
+
+pub fn note_written(inout written: ChunkSeq[u32], name: u32) {
+    if name != NONE32 {
+        written.push(name);
+    }
+}
+
+pub fn contains_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
