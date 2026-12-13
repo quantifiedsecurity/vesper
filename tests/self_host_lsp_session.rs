@@ -2223,6 +2223,23 @@ fn rejected_buffer_hover_matches_rust() {
             );
         }
     }
+    for (n, text) in ["fn main( -> {\n", "fn (\n", "struct {\n"]
+        .iter()
+        .enumerate()
+    {
+        let docs = [Open {
+            uri,
+            version: 2 + n as i64,
+            text,
+        }];
+        hover.compare(
+            json!({}),
+            0,
+            &docs,
+            "textDocument/hover",
+            json!({"textDocument":{"uri":uri},"position":{"line":0,"character":3}}),
+        );
+    }
     hover.report("rejected hover");
     assert_eq!(hover.declined, 0);
     assert!(hover.checker_differs.is_empty());
