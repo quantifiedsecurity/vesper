@@ -630,7 +630,7 @@ fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u6
     let mut p = p0;
     let mut calls = calls0;
     let mut reserve = encode_reserve(in p);
-    let mut limit = apply_limit(base, reserve);
+    let mut limit = hoist_limit(base, reserve);
     // A caller that read `input` itself, from the heap mark `floor` on, lets
     // the state take the room of `input` too: it is read back from `floor` by
     // a first compaction, and `input` is not read again.
@@ -645,7 +645,7 @@ fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u6
         p = kp;
         calls = kcalls;
         reserve = wrapping_add(encoding, encoding / HOIST_RESERVE_SLACK_SHARE);
-        limit = apply_limit(reset_to, reserve);
+        limit = hoist_limit(reset_to, reserve);
     }
     let n = p.fn_count();
     // Token threading, then (from `threaded` on) bounds hoisting.
@@ -677,7 +677,7 @@ fn library_hoist_kept(in input: Slice[u8], floor: u64) -> (u64, ChunkSeq[u8], u6
         p = kp;
         calls = kcalls;
         reserve = wrapping_add(encoding, encoding / HOIST_RESERVE_SLACK_SHARE);
-        limit = apply_limit(reset_to, reserve);
+        limit = hoist_limit(reset_to, reserve);
     }
     (Status::Ok, calls_input_bytes_sized(in c, in p, in calls, calls_input_hint(in p)), rest)
 }
@@ -736,10 +736,25 @@ const MIN_APPLY_STEP_BYTES: u64 = 67108864;
 // which a host with less RAM than the memory's maximum would not reach.
 const MAX_APPLY_STEP_BYTES: u64 = 2147483648;
 
+// The most the heap grows between the hoisting's compactions. Each one
+// writes and reads back the whole program (more than half of the hoist
+// phase of a compiler-sized build at `MAX_APPLY_STEP_BYTES`), and the
+// phase's peak at this step stays below the request phase's, the build's peak.
+const HOIST_MAX_STEP_BYTES: u64 = 3221225472;
+
 // The heap mark at which `library_inline_apply` compacts: what is left of
 // the memory past `reserve`, at most `MAX_APPLY_STEP_BYTES` past the mark
 // now (0, no limit, when that is under a step).
 fn apply_limit(base: u64, reserve: u64) -> u64 {
+    limit_stepped(base, reserve, MAX_APPLY_STEP_BYTES)
+}
+
+// `apply_limit` for the hoisting, at most `HOIST_MAX_STEP_BYTES` past the mark.
+fn hoist_limit(base: u64, reserve: u64) -> u64 {
+    limit_stepped(base, reserve, HOIST_MAX_STEP_BYTES)
+}
+
+fn limit_stepped(base: u64, reserve: u64, max_step: u64) -> u64 {
     if base == NO_HEAP_MARK {
         return 0;
     }
@@ -754,11 +769,7 @@ fn apply_limit(base: u64, reserve: u64) -> u64 {
         return 0;
     }
     let room = wrapping_sub(left, reserve);
-    let step = if room < MAX_APPLY_STEP_BYTES {
-        room
-    } else {
-        MAX_APPLY_STEP_BYTES
-    };
+    let step = if room < max_step { room } else { max_step };
     wrapping_add(now, step)
 }
 

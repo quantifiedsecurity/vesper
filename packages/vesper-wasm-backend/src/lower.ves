@@ -7310,23 +7310,15 @@ impl L {
             self.cur_fn.code.get(in_bounds);
             self.cur_fn.code.op(OP_I32_WRAP_I64);
             self.cur_fn.code.open(OP_IF);
-            for i in 0..bytes {
-                // Byte `i` of the value, low first; `big` stores it at the
-                // mirrored offset.
+            if big {
+                self.wide_store_big(addr, val, bytes);
+            } else {
+                // Wasm memory is little-endian and allows unaligned access,
+                // so one store writes the whole value.
                 self.cur_fn.code.get(addr);
                 self.cur_fn.code.addr();
                 self.cur_fn.code.get(val);
-                self.cur_fn.code.u64_const(wrapping_mul(i, 8));
-                self.cur_fn.code.op(OP_I64_SHR_U);
-                self.cur_fn.code.mem(
-                    OP_I64_STORE8,
-                    0,
-                    if big {
-                        wrapping_sub(wrapping_sub(bytes, 1), i)
-                    } else {
-                        i
-                    }
-                );
+                self.cur_fn.code.mem(wide_store_op(bytes), UNALIGNED, 0);
             }
             self.cur_fn.code.op(OP_END);
             if total {
@@ -7344,22 +7336,13 @@ impl L {
         self.cur_fn.code.get(in_bounds);
         self.cur_fn.code.op(OP_I32_WRAP_I64);
         self.cur_fn.code.open(OP_IF);
-        for i in 0..bytes {
-            self.cur_fn.code.get(val);
+        if big {
+            self.wide_load_big(addr, val, bytes);
+        } else {
+            // One little-endian load, as for the store above.
             self.cur_fn.code.get(addr);
             self.cur_fn.code.addr();
-            self.cur_fn.code.mem(
-                OP_I64_LOAD8_U,
-                0,
-                if big {
-                    wrapping_sub(wrapping_sub(bytes, 1), i)
-                } else {
-                    i
-                }
-            );
-            self.cur_fn.code.u64_const(wrapping_mul(i, 8));
-            self.cur_fn.code.op(OP_I64_SHL);
-            self.cur_fn.code.op(OP_I64_OR);
+            self.cur_fn.code.mem(wide_load_op(bytes), UNALIGNED, 0);
             self.cur_fn.code.set(val);
         }
         self.cur_fn.code.op(OP_END);
@@ -7375,6 +7358,67 @@ impl L {
             self.cur_fn.code.get(val);
             self.cur_fn.code.set(dest);
         }
+    }
+
+    // A big-endian wide store: byte `i` of `val`, low first, at the
+    // mirrored offset (wasm has no byte swap).
+    fn wide_store_big(inout self, addr: u32, val: u32, bytes: u64) {
+        for i in 0..bytes {
+            self.cur_fn.code.get(addr);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.get(val);
+            self.cur_fn.code.u64_const(wrapping_mul(i, BITS_PER_BYTE));
+            self.cur_fn.code.op(OP_I64_SHR_U);
+            self.cur_fn.code.mem(OP_I64_STORE8, UNALIGNED, wrapping_sub(wrapping_sub(bytes, 1), i));
+        }
+    }
+
+    // A big-endian wide load into `val`, which holds 0: the bytes from the
+    // last, each shifted into place.
+    fn wide_load_big(inout self, addr: u32, val: u32, bytes: u64) {
+        for i in 0..bytes {
+            self.cur_fn.code.get(val);
+            self.cur_fn.code.get(addr);
+            self.cur_fn.code.addr();
+            self.cur_fn
+                .code
+                .mem(OP_I64_LOAD8_U, UNALIGNED, wrapping_sub(wrapping_sub(bytes, 1), i));
+            self.cur_fn.code.u64_const(wrapping_mul(i, BITS_PER_BYTE));
+            self.cur_fn.code.op(OP_I64_SHL);
+            self.cur_fn.code.op(OP_I64_OR);
+            self.cur_fn.code.set(val);
+        }
+    }
+}
+
+// A memory access's alignment hint (log2 bytes): a wide access may sit at
+// any byte offset.
+const UNALIGNED: u64 = 0;
+const BITS_PER_BYTE: u64 = 8;
+// The widths of `read_u16_le` and the rest of the wide accesses.
+const WIDE_U16_BYTES: u64 = 2;
+const WIDE_U32_BYTES: u64 = 4;
+const WIDE_U64_BYTES: u64 = 8;
+
+// The little-endian load of a 2, 4 or 8 byte wide read, zero-extended.
+fn wide_load_op(bytes: u64) -> u8 {
+    if bytes == WIDE_U16_BYTES {
+        OP_I64_LOAD16_U
+    } else if bytes == WIDE_U32_BYTES {
+        OP_I64_LOAD32_U
+    } else {
+        OP_I64_LOAD
+    }
+}
+
+// The little-endian store of a 2, 4 or 8 byte wide write.
+fn wide_store_op(bytes: u64) -> u8 {
+    if bytes == WIDE_U16_BYTES {
+        OP_I64_STORE16
+    } else if bytes == WIDE_U32_BYTES {
+        OP_I64_STORE32
+    } else {
+        OP_I64_STORE
     }
 }
 
@@ -7399,11 +7443,11 @@ fn tramp_operands(inout code: Code, ncaps: u64, arity: u64, caps: u32) {
 fn wide_bytes(k: u64) -> u64 {
     let width_index = wrapping_shr_u64(k, 3);
     if width_index == 0 {
-        2
+        WIDE_U16_BYTES
     } else if width_index == 1 {
-        4
+        WIDE_U32_BYTES
     } else {
-        8
+        WIDE_U64_BYTES
     }
 }
 

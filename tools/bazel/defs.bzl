@@ -37,6 +37,15 @@ load("@vesper_cargo//:packages.bzl", "PACKAGES")
 load(":cargo_test.bzl", "cargo_test")
 load(":loom_package.bzl", "loom_crate_packages")
 
+# MODULE.bazel's OPTIMIZED_DEP_FLAGS for a workspace crate: optimized in
+# every build, debug assertions and overflow checks on. Keep the two lists
+# in step (MODULE.bazel cannot load this file).
+OPTIMIZED_CRATE_FLAGS = [
+    "-Copt-level=2",
+    "-Cdebug-assertions=on",
+    "-Coverflow-checks=on",
+]
+
 # Files that are never inputs, whichever package glob picks them up.
 _NEVER = [
     "**/target/**",
@@ -294,7 +303,8 @@ def vesper_crate(
         test_size = "medium",
         test_target_compatible_with = {},
         test_timeouts = {},
-        all_test_tags = []):
+        all_test_tags = [],
+        library_rustc_flags = []):
     """Declares the Cargo targets of the workspace member in this package.
 
     Args:
@@ -326,6 +336,8 @@ def vesper_crate(
       extra_test_path_binaries: binaries of other packages that every
         integration test without a test_path_binaries entry finds on PATH
         (the root package's `vesper-<tool>` binaries, SH0 lane 2).
+      library_rustc_flags: extra rustc flags for the library alone, such as
+        OPTIMIZED_CRATE_FLAGS for a crate that a bootstrap runs hot.
       remote_tests: audited target names (or "*") allowed to execute remotely.
         Other Rust tests keep no-remote-exec, including when RBE is enabled.
       extra_compile_data: labels of files outside the package read at compile
@@ -550,6 +562,7 @@ def vesper_crate(
             compile_data = compile_files,
             deps = normal + build_deps,
             rustc_env = pkg_env,
+            rustc_flags = library_rustc_flags,
             visibility = ["//visibility:public"],
             **shipped
         )
