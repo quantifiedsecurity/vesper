@@ -352,6 +352,7 @@ impl<B: ChunkBacking> Region<B> {
     }
 
     /// Allocates a copy of `data` aligned to `align`.
+    #[inline]
     pub fn alloc_bytes_copy(
         &mut self,
         data: &[u8],
@@ -371,6 +372,7 @@ impl<B: ChunkBacking> Region<B> {
         }
     }
 
+    #[inline]
     fn payload_range(
         &self,
         region: RegionId,
@@ -528,6 +530,7 @@ impl<B: ChunkBacking> Region<B> {
 
     // ----- typed values -----------------------------------------------------
 
+    #[inline]
     fn alloc_typed<T: 'static>(
         &mut self,
         value: T,
@@ -560,6 +563,7 @@ impl<B: ChunkBacking> Region<B> {
     }
 
     /// Moves an affine or copy value into the region.
+    #[inline]
     pub fn alloc_value<T: 'static>(
         &mut self,
         value: T,
@@ -575,6 +579,7 @@ impl<B: ChunkBacking> Region<B> {
         self.alloc_typed(value, true)
     }
 
+    #[inline]
     fn value_ptr<T>(
         &self,
         region: RegionId,
@@ -585,6 +590,7 @@ impl<B: ChunkBacking> Region<B> {
         Ok(ptr_at(v.addr).cast::<T>())
     }
 
+    #[inline]
     pub fn get<T>(&self, b: &RegionBox<T>) -> Result<&T, HandleError> {
         let ptr = self.value_ptr::<T>(b.region, b.slot, b.serial)?;
         // SAFETY: a live value slot minted for this handle's `T` (serials are

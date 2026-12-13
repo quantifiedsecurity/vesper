@@ -1,7 +1,7 @@
 use self::{Cfg, Mark, Action, Fault, View, Stats, Book, ByteRange};
 use self::records::{
-    NO_ADDRESS, CHUNK_ALIGN, MAX_ALLOCATIONS, ConfigError, max, is_pow2, layout_ok, SlotWord, Flag,
-    sget, flag
+    NO_ADDRESS, CHUNK_ALIGN, MAX_ALLOCATIONS, ConfigError, max, is_pow2, layout_ok, SlotWord,
+    SLOT_WORDS, KIND_STATE_MASK, Flag, sget, flag
 };
 use self::backing::{chunk_at};
 use self::reclaim::{resolve};
@@ -80,11 +80,34 @@ pub fn book_take_pending(inout b: Book) -> ChunkSeq[Action] {
 // Byte and value reads need neither the element counts nor the linear
 // flags. A null address asks the caller to fetch the full diagnostic.
 pub fn book_try_range(in b: Book, slot: u64, serial: u64, kind: u64) -> ByteRange {
-    match resolve(in b, slot, serial, kind) {
-        Result::Ok(i) =>
-            ByteRange { addr: sget(in b, i, SlotWord::Addr), len: sget(in b, i, SlotWord::Len) },
-        Result::Err(_) => ByteRange { addr: NO_ADDRESS, len: 0 },
+    let miss = ByteRange { addr: NO_ADDRESS, len: 0 };
+    if slot >= b.nslots {
+        return miss;
     }
+    let base = wrapping_mul(slot, SLOT_WORDS);
+    let s = match b.slots.try_get(wrapping_add(base, SlotWord::Serial)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    if s != serial {
+        return miss;
+    }
+    let flags = match b.slots.try_get(wrapping_add(base, SlotWord::Flags)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    if (flags & KIND_STATE_MASK) != kind {
+        return miss;
+    }
+    let addr = match b.slots.try_get(wrapping_add(base, SlotWord::Addr)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    let len = match b.slots.try_get(wrapping_add(base, SlotWord::Len)) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    };
+    ByteRange { addr: addr, len: len }
 }
 
 pub fn book_view(in b: Book, slot: u64, serial: u64, kind: u64) -> Result[View, Fault] {
