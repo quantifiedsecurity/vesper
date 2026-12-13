@@ -4,16 +4,76 @@
 // instruction is, its flow-control class, whether it is a far transfer, and
 // the target of a near relative branch.
 //
-// The instruction-set knowledge is a decision DAG in x86_tables.ves, generated
-// from iced-x86 by crates/vesper-oracles/src/bin/x86_tables.rs. This module
-// owns the part that is not a table: the prefix scan, the choice of opcode
-// map, the encoding of the VEX / XOP / EVEX payload bytes into DAG variables,
+// The decision DAG lives in x86_tables.ves. This module handles the
+// prefix scan, the opcode map, the encoding of VEX / XOP / EVEX payloads,
 // the ModRM / SIB / displacement lengths and the branch target arithmetic.
-use self::x86_tables::child_entry;
-use self::x86_tables::d3now_valid;
-use self::x86_tables::node_word;
-use self::x86_tables::outcome_word;
-use self::x86_tables::root_entry;
+use self::x86_tables::{NODES, CHILDREN, ROOTS, OUTCOMES, D3NOW};
+
+// Four 16-bit edges per word. A set high bit selects an outcome.
+const EDGE_WORD_SHIFT: u64 = 2;
+const EDGE_SLOT_MASK: u64 = 3;
+const EDGE_BITS: u64 = 16;
+const EDGE_MASK: u64 = 65535;
+const LEAF_BIT: u64 = 32768;
+const OUTCOME_MASK: u64 = 32767;
+const VARIABLE_MASK: u64 = 255;
+const VARIABLE_BITS: u64 = 8;
+const BITSET_WORD_SHIFT: u64 = 6;
+const BITSET_INDEX_MASK: u64 = 63;
+
+fn edge(word: u64, i: u64) -> u64 {
+    let shift = wrapping_mul(i & EDGE_SLOT_MASK, EDGE_BITS);
+    wrapping_shr_u64(word, wrapping_u32(shift)) & EDGE_MASK
+}
+
+// The bounds checker can prove fixed array accesses guarded by enum
+// values. These extents count words in the packed tables.
+enum TableWords: _ {
+    Nodes = 1397,
+    Children = 2961,
+    Roots = 13,
+    Outcomes = 58,
+    Suffixes = 4,
+}
+
+fn node_word(i: u64) -> u64 {
+    if i < TableWords::Nodes { NODES[i] } else { 0 }
+}
+
+fn child_entry(i: u64) -> u64 {
+    let k = i >> EDGE_WORD_SHIFT;
+    if k < TableWords::Children {
+        edge(CHILDREN[k], i)
+    } else {
+        0
+    }
+}
+
+fn root_entry(i: u64) -> u64 {
+    let k = i >> EDGE_WORD_SHIFT;
+    if k < TableWords::Roots {
+        edge(ROOTS[k], i)
+    } else {
+        0
+    }
+}
+
+fn outcome_word(i: u64) -> u64 {
+    if i < TableWords::Outcomes {
+        OUTCOMES[i]
+    } else {
+        0
+    }
+}
+
+fn d3now_valid(b: u64) -> bool {
+    let k = b >> BITSET_WORD_SHIFT;
+    if k < TableWords::Suffixes {
+        (wrapping_shr_u64(D3NOW[k], wrapping_u32(b & BITSET_INDEX_MASK)) & 1) == 1
+    } else {
+        false
+    }
+}
 
 // Decoder limits and byte values.
 fn max_insn_len() -> u64 {
@@ -307,15 +367,15 @@ fn feat_value(in f: Feat, var: u64, modrm: u64) -> u64 {
 fn walk(root: u64, in f: Feat, modrm: u64) -> u64 {
     let mut cur = root;
     loop {
-        if (cur & 32768) != 0 {
-            return outcome_word(cur & 32767);
+        if (cur & LEAF_BIT) != 0 {
+            return outcome_word(cur & OUTCOME_MASK);
         }
         let nw = node_word(cur);
-        let v = feat_value(in f, nw & 255, modrm);
+        let v = feat_value(in f, nw & VARIABLE_MASK, modrm);
         if v >= no_byte() {
             return 0;
         }
-        cur = child_entry(wrapping_add(nw >> 8, v));
+        cur = child_entry(wrapping_add(nw >> VARIABLE_BITS, v));
     }
 }
 

@@ -62,17 +62,14 @@ pub enum Unavailable {
     HardwareBranchTrace,
     /// Optional kernel facilities vary by host. See `arena::probe_write_tracking`.
     KernelWriteTracking,
-    /// `vesper replay` CLI and Lens DAP surfaces (integration B, #136).
-    ReplayCli,
     /// Interposition on the native EvidenceVector (r15/x28) by compiled code.
     EvidenceVectorInterposition,
 }
 
 impl Unavailable {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 3] = [
         Self::HardwareBranchTrace,
         Self::KernelWriteTracking,
-        Self::ReplayCli,
         Self::EvidenceVectorInterposition,
     ];
     pub fn reason(self) -> &'static str {
@@ -83,7 +80,6 @@ impl Unavailable {
             Self::KernelWriteTracking => {
                 "The portable backend uses mprotect or Windows write watches. Linux async WP needs kernel support and permission. Mach page snapshots require macOS. Probe each host before use."
             }
-            Self::ReplayCli => "the vesper replay CLI is integration B (#136)",
             Self::EvidenceVectorInterposition => {
                 "compiled code does not call the recorder; embedders record effect outcomes explicitly"
             }

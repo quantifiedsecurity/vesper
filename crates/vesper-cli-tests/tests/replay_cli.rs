@@ -74,6 +74,171 @@ fn bundle(leak: bool) -> Vec<u8> {
 }
 
 #[test]
+fn lens_dap_reverse_watchpoints() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+
+    let temp = Temp::new();
+    let mut rec = FlightRecorder::new(RecorderConfig::small()).unwrap();
+    rec.record_effect(1, 1, 3, 4, b"start").unwrap();
+    rec.record_inout_write(1, 2, 0xab, 9).unwrap();
+    rec.record_inout_write(3, 3, u64::MAX, 8).unwrap();
+    rec.capture_snapshot(4, b"img").unwrap();
+    rec.record_inout_write(2, 5, 0xab, 10).unwrap();
+    rec.record_inout_write(u64::MAX, 6, u64::MAX, 11).unwrap();
+    let bytes = Bundle::capture(&rec, &RedactionPolicy::new(), b"meta")
+        .seal(&BundleKey::new(KEY))
+        .unwrap();
+    let file = temp.write("run.vchrono", &bytes);
+    let key = temp.write("key", &KEY);
+    let mut child = support::vesper()
+        .args(["replay", &file, "--key-file", &key, "--dap"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut client = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut seq = 0;
+    let mut send = |command: &str, arguments: Value| {
+        seq += 1;
+        let body = json!({"seq":seq, "type":"request", "command":command, "arguments":arguments})
+            .to_string();
+        write!(client, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+        client.flush().unwrap();
+    };
+    let mut received = 0;
+    let mut read = || {
+        const LENGTH: &str = "Content-Length: ";
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let len = line
+            .trim_end()
+            .strip_prefix(LENGTH)
+            .unwrap_or_else(|| panic!("bad header {line:?}"))
+            .parse()
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "\r\n");
+        let mut buf = vec![0; len];
+        reader.read_exact(&mut buf).unwrap();
+        let m: Value = serde_json::from_slice(&buf).unwrap();
+        received += 1;
+        assert_eq!(m["seq"], received);
+        m
+    };
+    // Force the first frame to span multiple reads.
+    send(
+        "initialize",
+        json!({"adapterID":"lens", "clientName":"x".repeat(10_000)}),
+    );
+    let init = read();
+    assert_eq!(init["request_seq"], 1);
+    assert_eq!(init["body"]["supportsDataBreakpoints"], true);
+    assert_eq!(init["body"]["supportsStepBack"], true);
+    send("launch", json!({}));
+    assert_eq!(read()["success"], true);
+    assert_eq!(read()["event"], "initialized");
+    send("dataBreakpointInfo", json!({"name":"0xab"}));
+    let id = read()["body"]["dataId"].clone();
+    assert_eq!(id, "171");
+    send("dataBreakpointInfo", json!({"name":"18446744073709551616"}));
+    assert_eq!(read()["body"]["dataId"], Value::Null);
+    send(
+        "setDataBreakpoints",
+        json!({"breakpoints":[
+            {"dataId":id, "accessType":"read"}, {"dataId":id, "accessType":"write"},
+            {"dataId":"0xffffffffffffffff"}, {"dataId":u64::MAX.to_string()}
+        ]}),
+    );
+    let bp = read();
+    assert_eq!(bp["body"]["breakpoints"][0]["verified"], false);
+    assert_eq!(bp["body"]["breakpoints"][1]["verified"], true);
+    send("configurationDone", json!({}));
+    assert_eq!(read()["success"], true);
+    assert_eq!(read()["body"]["reason"], "entry");
+    send("reverseContinue", json!({"threadId":2}));
+    assert_eq!(read()["success"], false);
+    send("reverseContinue", json!({"threadId":1}));
+    assert_eq!(read()["success"], true);
+    let latest = read();
+    assert_eq!(latest["body"]["lamportSeq"], "6");
+    assert_eq!(latest["body"]["placeHash"], u64::MAX.to_string());
+    assert_eq!(latest["body"]["fiberId"], u64::MAX.to_string());
+    assert_eq!(latest["body"]["hitBreakpointIds"], json!([3, 4]));
+    // Replacement removes both watches for the write at sequence 3.
+    send(
+        "setDataBreakpoints",
+        json!({"breakpoints":[
+            {"dataId":id, "condition":"false"}, {"dataId":id}
+        ]}),
+    );
+    assert_eq!(read()["body"]["breakpoints"][0]["verified"], false);
+    for (seq, fiber, span, epoch) in [("5", "2", 10, 1), ("2", "1", 9, 0)] {
+        send("reverseContinue", json!({"threadId":1}));
+        assert_eq!(read()["success"], true);
+        let hit = read();
+        assert_eq!(hit["event"], "stopped");
+        assert_eq!(hit["body"]["reason"], "data breakpoint");
+        assert_eq!(hit["body"]["hitBreakpointIds"], json!([2]));
+        assert_eq!(hit["body"]["lamportSeq"], seq);
+        assert_eq!(hit["body"]["fiberId"], fiber);
+        assert_eq!(hit["body"]["sourceSpanId"], span);
+        assert_eq!(hit["body"]["epochId"], epoch);
+    }
+    send("reverseContinue", json!({"threadId":1}));
+    assert_eq!(read()["success"], false);
+    send("stepBack", json!({"threadId":1}));
+    assert_eq!(read()["success"], true);
+    assert_eq!(read()["body"]["lamportSeq"], "1");
+    send("disconnect", json!({}));
+    assert_eq!(read()["success"], true);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn lens_dap_rejects_bad_authentication_and_invalid_frames_without_stdout() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let temp = Temp::new();
+    let file = temp.write("run.vchrono", &bundle(false));
+    let wrong = "00".repeat(KEY.len());
+    let rejected = vesper(&["replay", &file, "--key", &wrong, "--dap"]);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(text(&rejected).contains("Bundle(Authentication)"));
+    for frame in [
+        "Content-Length: 40\r\n\r\n{}",
+        "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        "Content-Length: 2\r\n\r\n{}",
+    ] {
+        let mut child = support::vesper()
+            .args(["replay", &file, "--key", &key_hex(), "--dap"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(frame.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            text(&output).contains("Lens DAP request"),
+            "{}",
+            text(&output)
+        );
+    }
+}
+
+#[test]
 fn replay_verifies_replays_and_answers_queries() {
     let temp = Temp::new();
     let file = temp.write("run.vchrono", &bundle(false));
@@ -170,6 +335,10 @@ fn replay_reports_typed_usage_errors() {
     for (args, message) in [
         (vec!["replay"], "missing bundle"),
         (vec!["replay", file.as_str()], "replay requires --key"),
+        (
+            vec!["replay", &file, "--key", &key_hex(), "--dap", "--timeline"],
+            "--dap cannot be combined",
+        ),
         (
             vec!["replay", file.as_str(), "--key", "abc"],
             "64 hex digits",

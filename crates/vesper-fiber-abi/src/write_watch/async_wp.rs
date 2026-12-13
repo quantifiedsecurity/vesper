@@ -25,6 +25,13 @@ pub(super) struct Watch {
 
 impl Watch {
     pub(super) fn new(region: &TrackedRegion) -> io::Result<Self> {
+        Self::register(region.base as u64, region.len as u64, region.page)
+    }
+
+    /// Register `len` bytes at `start`, both multiples of `page`. The
+    /// caller keeps the range mapped while it needs the dirty set; WP_ASYNC
+    /// never blocks a writer, so the registration cannot stall the owner.
+    pub(super) fn register(start: u64, len: u64, page: usize) -> io::Result<Self> {
         let flags = libc::O_CLOEXEC | libc::O_NONBLOCK | sys::UFFD_USER_MODE_ONLY as i32;
         // SAFETY: no pointers. Successful syscall returns a fresh fd.
         let fd = unsafe { libc::syscall(libc::SYS_userfaultfd, flags) };
@@ -49,18 +56,16 @@ impl Watch {
                 "missing asynchronous userfaultfd WP",
             ));
         }
-        let range = sys::uffdio_range {
-            start: region.base as u64,
-            len: region.len as u64,
-        };
+        let range = sys::uffdio_range { start, len };
         let mut reg = sys::uffdio_register {
             range,
             mode: sys::UFFDIO_REGISTER_MODE_WP.into(),
             ioctls: 0,
         };
         let register = libc::_IOWR::<sys::uffdio_register>(sys::UFFDIO, sys::_UFFDIO_REGISTER);
-        // SAFETY: the region owns the entire page-aligned range until after
-        // this fd closes. Only write-protection events are requested.
+        // SAFETY: the kernel validates the page-aligned range against the
+        // live mappings. Only write-protection events are requested, and in
+        // WP_ASYNC mode the kernel resolves them without a reader.
         if unsafe { libc::ioctl(fd.as_raw_fd(), register, &mut reg) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -68,7 +73,7 @@ impl Watch {
             fd,
             map: File::open(PAGEMAP)?,
             range,
-            page: region.page,
+            page,
         })
     }
 

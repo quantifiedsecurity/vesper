@@ -1,0 +1,429 @@
+// Lens replay is one logical thread. A recorded fiber id is a u64, not a
+// DAP threadId. Preserve it and the place and sequence as decimal strings.
+use self::{parse_u64, put};
+use @vesper/chrono::replay::{ReplaySession, seek, step_back};
+use @vesper/chrono::timeline::{InOutWriteEvent, last_watched_before, watched_writes};
+use @vesper/lsp::{Cursor, NO_TOKEN, Perr, decoded, default_limits, read_frame};
+use @vesper/lsp::commands::{get, int32, kind_is, token};
+use @vesper/serde::{Doc, Error, Kind, doc_new, doc_parse};
+use @vesper/serde::json::{json_limits, quote_json};
+use @vesper/tool-kit::{print, push_decimal, same};
+use @vesper-std/process::{read_wait, stdin_handle};
+
+const READ_CHUNK: u64 = 8192;
+const WAIT_FOREVER: i64 = -1;
+const MAX_BREAKPOINTS: u64 = 64;
+const ROOT: u64 = 0;
+const REPLAY_THREAD: i64 = 1;
+const REQUEST: Str = "request";
+const INITIALIZE: Str = "initialize";
+const LAUNCH: Str = "launch";
+const ATTACH: Str = "attach";
+const CONFIGURED: Str = "configurationDone";
+const INFO: Str = "dataBreakpointInfo";
+const SET_DATA: Str = "setDataBreakpoints";
+const REVERSE: Str = "reverseContinue";
+const BACK: Str = "stepBack";
+const THREADS: Str = "threads";
+const STACK: Str = "stackTrace";
+const SCOPES: Str = "scopes";
+const DISCONNECT: Str = "disconnect";
+const WRITE: Str = "write";
+const INVALID: Str = "invalid Lens DAP request";
+
+copy enum Phase {
+    Fresh,
+    Initialized,
+    Configuring,
+    Stopped,
+    Closed,
+}
+
+copy struct Watch {
+    place: u64,
+    id: u64,
+}
+
+struct Adapter {
+    phase: Phase,
+    next: u64,
+    watches: ChunkSeq[Watch],
+    writes: ChunkSeq[InOutWriteEvent],
+}
+
+fn text(in doc: Doc, in body: Slice[u8], i: u64) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    if kind_is(in doc, i, Kind::String) {
+        decoded(in doc, in body, i, inout s);
+    }
+    s
+}
+
+fn is(in value: ChunkSeq[u8], in expected: Str) -> bool {
+    same(in value.as_slice(), in expected.as_bytes())
+}
+
+fn frame(inout stream: ChunkSeq[u8], in body: ChunkSeq[u8]) {
+    put(inout stream, in "Content-Length: ");
+    push_decimal(inout stream, body.len());
+    put(inout stream, in "\r\n\r\n");
+    stream.extend(in body.as_slice());
+}
+
+fn message(inout adapter: Adapter) -> ChunkSeq[u8] {
+    let mut m = ChunkSeq::new[u8]();
+    put(inout m, in "{\"seq\":");
+    push_decimal(inout m, adapter.next);
+    adapter.next = wrapping_add(adapter.next, 1);
+    m
+}
+
+fn event(inout adapter: Adapter, inout stream: ChunkSeq[u8], in name: Str, in body: ChunkSeq[u8]) {
+    let mut m = message(inout adapter);
+    put(inout m, in ",\"type\":\"event\",\"event\":");
+    quote_json(inout m, in name.as_bytes());
+    if body.len() > 0 {
+        put(inout m, in ",\"body\":");
+        m.extend(in body.as_slice());
+    }
+    put(inout m, in "}");
+    frame(inout stream, in m);
+}
+
+fn set_data(
+    in session: ReplaySession,
+    inout adapter: Adapter,
+    in doc: Doc,
+    in body: Slice[u8],
+    args: u64,
+    inout result: ChunkSeq[u8]
+) -> Str {
+    let array = get(in doc, in body, args, in "breakpoints");
+    if !kind_is(in doc, array, Kind::Array) {
+        return "expected a breakpoints array";
+    }
+    let mut watches = ChunkSeq::new[Watch]();
+    let mut places = ChunkSeq::new[u64]();
+    let mut at = wrapping_add(array, 1);
+    let mut id: u64 = 0;
+    put(inout result, in "{\"breakpoints\":[");
+    while at < token(in doc, array).next {
+        if id >= MAX_BREAKPOINTS {
+            return "too many data breakpoints";
+        }
+        if id > 0 {
+            put(inout result, in ",");
+        }
+        id = wrapping_add(id, 1);
+        let data = text(in doc, in body, get(in doc, in body, at, in "dataId"));
+        let access = get(in doc, in body, at, in "accessType");
+        let mode = text(in doc, in body, access);
+        let mut place: u64 = 0;
+        if (access == NO_TOKEN || is(in mode, in WRITE))
+            && get(in doc, in body, at, in "condition") == NO_TOKEN
+            && get(in doc, in body, at, in "hitCondition") == NO_TOKEN
+            && parse_u64(in data.as_slice(), inout place)
+        {
+            watches.push(Watch { place: place, id: id });
+            places.push(place);
+            put(inout result, in "{\"verified\":true,\"id\":");
+            push_decimal(inout result, id);
+            put(inout result, in "}");
+        } else {
+            put(
+                inout result,
+                in "{\"verified\":false,\"message\":\"expected an unconditional write to a u64 place hash\"}"
+            );
+        }
+        at = token(in doc, at).next;
+    }
+    put(inout result, in "]}");
+    adapter.writes = watched_writes(in session.timeline, in places.as_slice());
+    adapter.watches = watches;
+    ""
+}
+
+fn stop_body(in session: ReplaySession, inout stop: ChunkSeq[u8], in reason: Str) {
+    put(inout stop, in "{\"threadId\":");
+    push_decimal(inout stop, wrapping_u64(REPLAY_THREAD));
+    put(inout stop, in ",\"allThreadsStopped\":true,\"reason\":");
+    quote_json(inout stop, in reason.as_bytes());
+    put(inout stop, in ",\"lamportSeq\":\"");
+    push_decimal(inout stop, session.cursor.lamport_seq);
+    put(inout stop, in "\",\"epochId\":");
+    push_decimal(inout stop, widen_u64(session.cursor.epoch_id));
+}
+
+// The cursor moves only on a hit. Equal sequences are excluded, so
+// repeating the command advances to the preceding write.
+fn reverse(inout session: ReplaySession, in adapter: Adapter, inout stop: ChunkSeq[u8]) -> Str {
+    let q = last_watched_before(
+        in session.timeline,
+        in adapter.writes.as_slice(),
+        session.cursor.lamport_seq
+    );
+    if !q.found {
+        return "no earlier retained write to a watched place";
+    }
+    let best = q.write;
+    let watches = adapter.watches.as_slice();
+    match seek(inout session, best.lamport_seq) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return "write outside retained history",
+    }
+    stop_body(in session, inout stop, in "data breakpoint");
+    put(inout stop, in ",\"description\":\"Write to place ");
+    push_decimal(inout stop, best.place_hash);
+    put(inout stop, in " by fiber ");
+    push_decimal(inout stop, best.fiber_id);
+    put(inout stop, in " at span ");
+    push_decimal(inout stop, widen_u64(best.span_id));
+    put(inout stop, in "\",\"placeHash\":\"");
+    push_decimal(inout stop, best.place_hash);
+    put(inout stop, in "\",\"fiberId\":\"");
+    push_decimal(inout stop, best.fiber_id);
+    put(inout stop, in "\",\"sourceSpanId\":");
+    push_decimal(inout stop, widen_u64(best.span_id));
+    put(inout stop, in ",\"hitBreakpointIds\":[");
+    let mut comma = false;
+    for i in 0..watches.len() {
+        match watches.try_get(i) {
+            Option::Some(w) => {
+                if w.place == best.place_hash {
+                    if comma {
+                        put(inout stop, in ",");
+                    }
+                    push_decimal(inout stop, w.id);
+                    comma = true;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    put(inout stop, in "]}");
+    ""
+}
+
+fn dispatch(
+    inout session: ReplaySession,
+    inout adapter: Adapter,
+    in command: ChunkSeq[u8],
+    in doc: Doc,
+    in body: Slice[u8],
+    inout result: ChunkSeq[u8],
+    inout stop: ChunkSeq[u8]
+) -> Str {
+    let args = get(in doc, in body, ROOT, in "arguments");
+    if is(in command, in DISCONNECT) {
+        adapter.phase = Phase::Closed;
+    } else if is(in command, in INITIALIZE) && adapter.phase == Phase::Fresh {
+        adapter.phase = Phase::Initialized;
+        put(
+            inout result,
+            in "{\"supportsConfigurationDoneRequest\":true,\"supportsDataBreakpoints\":true,\"supportsStepBack\":true}"
+        );
+    } else if (is(in command, in LAUNCH) || is(in command, in ATTACH))
+        && adapter.phase == Phase::Initialized
+    {
+        adapter.phase = Phase::Configuring;
+    } else if adapter.phase == Phase::Fresh || adapter.phase == Phase::Initialized {
+        return "initialize and launch or attach the replay first";
+    } else if is(in command, in CONFIGURED) && adapter.phase == Phase::Configuring {
+        adapter.phase = Phase::Stopped;
+        stop_body(in session, inout stop, in "entry");
+        put(inout stop, in "}");
+    } else if is(in command, in INFO) {
+        let name = text(in doc, in body, get(in doc, in body, args, in "name"));
+        let mut place: u64 = 0;
+        if parse_u64(in name.as_slice(), inout place) {
+            put(inout result, in "{\"dataId\":\"");
+            push_decimal(inout result, place);
+            put(inout result, in "\",\"description\":\"Chrono inout place ");
+            push_decimal(inout result, place);
+            put(inout result, in "\",\"accessTypes\":[\"write\"],\"canPersist\":false}");
+        } else {
+            put(
+                inout result,
+                in "{\"dataId\":null,\"description\":\"expected a decimal or 0x place hash\"}"
+            );
+        }
+    } else if is(in command, in SET_DATA) {
+        return set_data(in session, inout adapter, in doc, in body, args, inout result);
+    } else if is(in command, in THREADS) {
+        put(inout result, in "{\"threads\":[{\"id\":");
+        push_decimal(inout result, wrapping_u64(REPLAY_THREAD));
+        put(inout result, in ",\"name\":\"Chrono replay\"}]}");
+    } else if is(in command, in SCOPES) {
+        put(inout result, in "{\"scopes\":[]}");
+    } else if adapter.phase != Phase::Stopped {
+        return "expected configurationDone";
+    } else if is(in command, in REVERSE) || is(in command, in BACK) || is(in command, in STACK) {
+        let thread = get(in doc, in body, args, in "threadId");
+        if int32(in doc, in body, thread) != Option::Some(REPLAY_THREAD) {
+            return "unknown replay thread";
+        }
+        if is(in command, in REVERSE) {
+            return reverse(inout session, in adapter, inout stop);
+        }
+        if is(in command, in BACK) {
+            match step_back(inout session) {
+                Result::Err(_) => return "at the start of retained history",
+                Result::Ok(_) => {
+                    stop_body(in session, inout stop, in "step");
+                    put(inout stop, in "}");
+                },
+            }
+        } else {
+            put(inout result, in "{\"stackFrames\":[{\"id\":1,\"name\":\"Chrono sequence ");
+            push_decimal(inout result, session.cursor.lamport_seq);
+            put(inout result, in "\",\"line\":0,\"column\":0}],\"totalFrames\":1}");
+        }
+    } else {
+        return "unsupported replay command";
+    }
+    ""
+}
+
+fn request(
+    inout session: ReplaySession,
+    inout adapter: Adapter,
+    in body: Slice[u8],
+    inout stream: ChunkSeq[u8]
+) -> bool {
+    let mut doc = doc_new();
+    let parsed = handle Fail[Error] in {
+        doc_parse(inout doc, in body, json_limits());
+        true
+    } with {
+        return ok => ok,
+        raise(_, resume) => false,
+    };
+    if !parsed {
+        return false;
+    }
+    let kind = text(in doc, in body, get(in doc, in body, ROOT, in "type"));
+    let cmd = text(in doc, in body, get(in doc, in body, ROOT, in "command"));
+    let seq = int32(in doc, in body, get(in doc, in body, ROOT, in "seq"));
+    let number = match seq {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    if number < 0
+        || !is(in kind, in REQUEST)
+        || cmd.len() == 0
+        || cmd.len() > default_limits().max_method_bytes
+    {
+        return false;
+    }
+    let mut result = ChunkSeq::new[u8]();
+    let mut stop = ChunkSeq::new[u8]();
+    let error = dispatch(
+        inout session,
+        inout adapter,
+        in cmd,
+        in doc,
+        in body,
+        inout result,
+        inout stop
+    );
+    let mut response = message(inout adapter);
+    put(inout response, in ",\"type\":\"response\",\"request_seq\":");
+    push_decimal(inout response, wrapping_u64(number));
+    put(inout response, in ",\"command\":");
+    quote_json(inout response, in cmd.as_slice());
+    if error.len() == 0 {
+        put(inout response, in ",\"success\":true");
+        if result.len() > 0 {
+            put(inout response, in ",\"body\":");
+            response.extend(in result.as_slice());
+        }
+    } else {
+        put(inout response, in ",\"success\":false,\"message\":");
+        quote_json(inout response, in error.as_bytes());
+    }
+    put(inout response, in "}");
+    frame(inout stream, in response);
+    if error.len() == 0 {
+        if is(in cmd, in LAUNCH) || is(in cmd, in ATTACH) {
+            event(inout adapter, inout stream, in "initialized", in stop);
+        } else if stop.len() > 0 {
+            event(inout adapter, inout stream, in "stopped", in stop);
+        }
+    }
+    true
+}
+
+// Keep the incomplete tail across reads. Lens enforces header and body
+// budgets even when the client never finishes sending the request.
+pub fn serve(
+    inout session: ReplaySession,
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut adapter = Adapter {
+        phase: Phase::Fresh,
+        next: 1,
+        watches: ChunkSeq::new[Watch](),
+        writes: ChunkSeq::new[InOutWriteEvent]()
+    };
+    let mut pending = ChunkSeq::new[u8]();
+    let input = stdin_handle();
+    let limits = default_limits();
+    loop {
+        let mut cursor = Cursor { pos: 0 };
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
+        let ok = handle Fail[Perr] in {
+            match read_frame(in pending.as_slice(), inout cursor, limits) {
+                Option::Some(b) => {
+                    start = b.start;
+                    end = wrapping_add(start, b.len);
+                },
+                Option::None => (),
+            }
+            true
+        } with {
+            return v => v,
+            raise(e, resume) => e == Perr::PTruncated,
+        };
+        if !ok {
+            put(inout error, in INVALID);
+            return false;
+        }
+        if start == 0 {
+            let at = pending.len();
+            pending.resize(wrapping_add(at, READ_CHUNK), 0);
+            match read_wait(input, inout pending[at..pending.len()], WAIT_FOREVER) {
+                Result::Ok(n) => {
+                    if n == 0 && at == 0 {
+                        return true;
+                    }
+                    if n <= 0 {
+                        put(inout error, in "truncated Lens DAP request");
+                        return false;
+                    }
+                    pending.truncate(wrapping_add(at, wrapping_u64(n)));
+                },
+                Result::Err(_) => {
+                    put(inout error, in "failed to read Lens DAP request");
+                    return false;
+                },
+            }
+        } else {
+            let mut stream = ChunkSeq::new[u8]();
+            if !request(inout session, inout adapter, in pending[start..end], inout stream) {
+                put(inout error, in INVALID);
+                return false;
+            }
+            if !print(in stream.as_slice()) {
+                put(inout error, in "failed to write Lens DAP response");
+                return false;
+            }
+            if adapter.phase == Phase::Closed {
+                return true;
+            }
+            let mut tail = ChunkSeq::new[u8]();
+            tail.extend(in pending[end..pending.len()]);
+            pending = tail;
+        }
+    }
+}

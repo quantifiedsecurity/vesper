@@ -1,9 +1,7 @@
 // `vesper-replay <bundle.vchrono> (--key <hex> | --key-file <path>) [options]`:
-// authenticate, inspect and replay a Chrono flight-log bundle
-// (crates/vesper-tools/src/replay.rs). Every line of standard output and
-// every error text is what the Rust tool prints; the `{:?}` texts of the
-// Rust error enums are rebuilt from the codes and detail words the
-// @vesper/chrono functions answer.
+// Authenticate the bundle before serving Lens DAP or inspecting the
+// recording. The CLI preserves the error texts in the replay goldens.
+use self::dap::serve;
 use @vesper/chrono::lineage::{audit_complete, chain, leaked, open_obligations, provenance_ids};
 use @vesper/chrono::replay::{
     ReplayBundle, ReplaySession, from_bundle_detail, reverse_watch_inout, seek
@@ -26,11 +24,12 @@ use @vesper/tool-kit::{
     print, push_decimal, push_hex, report_error, same, starts_with_byte
 };
 
-const HELP: Str = "Usage: vesper replay <bundle.vchrono> (--key <hex> | --key-file <path>) [options]\n\nAuthenticate, inspect and replay a Chrono flight-log bundle.\n\nOptions:\n  --key <hex>          32-byte bundle key as 64 hex digits\n  --key-file <path>    File holding the key (32 raw bytes or 64 hex digits)\n  --timeline           List every retained record\n  --watch <place>      Last write to this inout place hash before the cursor\n  --before <seq>       Cursor for --watch (default: end of the recording)\n  --lineage <id>       Obligation lineage (hops and ancestors)\n";
+const HELP: Str = "Usage: vesper replay <bundle.vchrono> (--key <hex> | --key-file <path>) [options]\n\nAuthenticate, inspect and replay a Chrono flight-log bundle.\n\nOptions:\n  --key <hex>          32-byte bundle key as 64 hex digits\n  --key-file <path>    File holding the key (32 raw bytes or 64 hex digits)\n  --dap                Serve Lens reverse watchpoints over standard input and output\n  --timeline           List every retained record\n  --watch <place>      Last write to this inout place hash before the cursor\n  --before <seq>       Cursor for --watch (default: end of the recording)\n  --lineage <id>       Obligation lineage (hops and ancestors)\n";
 const HELP_LONG: Str = "--help";
 const HELP_SHORT: Str = "-h";
 const FLAG_KEY: Str = "--key";
 const FLAG_KEY_FILE: Str = "--key-file";
+const FLAG_DAP: Str = "--dap";
 const FLAG_TIMELINE: Str = "--timeline";
 const FLAG_WATCH: Str = "--watch";
 const FLAG_BEFORE: Str = "--before";
@@ -159,7 +158,7 @@ fn copy_of(in text: Str) -> ChunkSeq[u8] {
     r#out
 }
 
-fn put(inout r#out: ChunkSeq[u8], in text: Str) {
+pub fn put(inout r#out: ChunkSeq[u8], in text: Str) {
     r#out.extend(in text.as_bytes());
 }
 
@@ -212,7 +211,7 @@ fn put_hex_digest(inout r#out: ChunkSeq[u8], in digest: Slice[u8]) {
 }
 
 // `parse_u64`: `0x` hex or decimal, an optional `+`, no other sign.
-fn parse_u64(in text: Slice[u8], inout value: u64) -> bool {
+pub fn parse_u64(in text: Slice[u8], inout value: u64) -> bool {
     let mut start: u64 = 0;
     let mut radix = DECIMAL_RADIX;
     if text.len() >= HEX_PREFIX_BYTES
@@ -692,6 +691,7 @@ struct Options {
     input: ChunkSeq[u8],
     has_key: bool,
     key: ChunkSeq[u8],
+    dap: bool,
     timeline: bool,
     has_watch: bool,
     watch: u64,
@@ -784,6 +784,8 @@ fn parse_options(
                     options.has_lineage = true;
                 }
             }
+        } else if same(in a, in FLAG_DAP.as_bytes()) {
+            options.dap = true;
         } else if same(in a, in FLAG_TIMELINE.as_bytes()) {
             options.timeline = true;
         } else if starts_with_byte(in a, OPTION_START) {
@@ -1088,12 +1090,13 @@ fn run(
     in args: Arguments,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut options = Options {
         has_input: false,
         input: ChunkSeq::new[u8](),
         has_key: false,
         key: ChunkSeq::new[u8](),
+        dap: false,
         timeline: false,
         has_watch: false,
         watch: 0,
@@ -1117,6 +1120,12 @@ fn run(
     }
     if !options.has_key {
         error.extend(in MISSING_KEY.as_bytes());
+        return false;
+    }
+    if options.dap
+        && (options.timeline || options.has_watch || options.has_lineage || options.has_before)
+    {
+        put(inout error, in "--dap cannot be combined with inspection options");
         return false;
     }
     if options.has_before && !options.has_watch {
@@ -1162,6 +1171,9 @@ fn run(
     match from_bundle_detail(sink replay_bundle, inout words) {
         Result::Ok(session) => {
             let mut live = session;
+            if options.dap {
+                return serve(inout live, inout error);
+            }
             return inspect(inout live, in options, inout r#out, inout error);
         },
         Result::Err(code) => {
@@ -1201,16 +1213,14 @@ fn run(
     }
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let args = arguments();
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let ok = run(in args, inout r#out, inout error);
     let mut status = EXIT_OK;
-    if r#out.len() != 0 {
-        if !print(in r#out.as_slice()) {
-            status = EXIT_PANIC;
-        }
+    if r#out.len() != 0 && !print(in r#out.as_slice()) {
+        status = EXIT_PANIC;
     }
     if !ok {
         report_error(in error.as_slice());

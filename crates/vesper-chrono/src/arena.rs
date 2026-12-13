@@ -703,7 +703,7 @@ mod linux {
             exercised: true,
             used: false,
             detail: format!(
-                "{detail}; soft-dirty bits are process-wide and need pagemap scans, so TrackedArena uses mprotect faults instead"
+                "{detail}; clearing soft-dirty bits affects the entire process, so TrackedArena uses per-mapping write protection"
             ),
         }
     }

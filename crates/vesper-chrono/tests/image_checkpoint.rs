@@ -125,7 +125,8 @@ mod native {
             let spawn = |arg| jit.spawn_pulse_read_with(arg, ev.clone(), config).unwrap();
             let expected = prototype::expected_pulse_read(ARG, 1001, &INBOX);
 
-            let a = parked(RecordedActivation::start(spawn(ARG)).unwrap());
+            let mut a = parked(RecordedActivation::start(spawn(ARG)).unwrap());
+            let tracking = a.take_dirty_stack_pages().is_ok();
             let c1 = a.checkpoint().unwrap();
             assert!(c1.image.is_some());
             let a = parked(resume_value(a, 0));
@@ -141,8 +142,15 @@ mod native {
             assert_eq!(r.activation.journal(), c2.journal.as_slice());
             assert_eq!(r.activation.checkpoint().unwrap().data, c2.data);
             assert_eq!(finish_read(r.activation), expected, "{opt:?} image park 2");
-            let r = c1.restore_image(spawn(ARG)).unwrap();
-            assert_eq!(finish_read(parked(resume_value(r.activation, 0))), expected);
+            let mut r = c1.restore_image(spawn(ARG)).unwrap();
+            if tracking {
+                assert!(r.activation.take_dirty_stack_pages().unwrap().is_empty());
+            }
+            let mut resumed = parked(resume_value(r.activation, 0));
+            if tracking {
+                assert!(!resumed.take_dirty_stack_pages().unwrap().is_empty());
+            }
+            assert_eq!(finish_read(resumed), expected);
             assert_eq!(unsafe { *clock }, 1, "{opt:?}: a direct handler re-ran");
 
             // Re-execution of the same checkpoint does run it again, which

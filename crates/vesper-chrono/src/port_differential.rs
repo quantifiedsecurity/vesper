@@ -202,7 +202,7 @@ fn abba_formatter() {
     );
 }
 
-// ---- x86 decoder (src/x86.rs, vesper/src/x86.ves) against iced-x86 ----
+// ---- x86 decoder (src/x86.rs, vesper/src/x86.ves) against the seed and frozen corpus ----
 
 /// Code sizes the decoder is checked in.
 const BITNESSES: [u32; 3] = [16, 32, 64];
@@ -326,26 +326,52 @@ fn x86_case(r: &mut Rng, structured: bool) -> Vec<u8> {
     v
 }
 
-fn check_x86(bitness: u32, bytes: &[u8], ip: u64) {
+fn check_x86(bitness: u32, bytes: &[u8], ip: u64) -> Option<x86::Insn> {
     let port = x86::decode(bitness, bytes, ip);
-    let iced = x86::decode_reference(bitness, bytes, ip);
-    assert_eq!(port, iced, "{bitness}-bit {bytes:02x?} at {ip:#x}");
+    let seed = x86::decode_reference(bitness, bytes, ip);
+    assert_eq!(port, seed, "{bitness}-bit {bytes:02x?} at {ip:#x}");
+    port
 }
 
 #[test]
-fn x86_decoder_matches_iced_on_generated_streams() {
+fn x86_decoder_matches_seed_on_generated_streams() {
     let mut r = Rng(0x86_DEC0DE);
     let mut valid = 0u64;
+    let mut digest = blake3::Hasher::new();
     for case in 0..X86_CASES {
         let bitness = BITNESSES[(case % BITNESSES.len() as u64) as usize];
         let structured = r.below(RANDOM_ONE_IN) != 0;
         let bytes = x86_case(&mut r, structured);
         let ip = IP_BASE + r.below(IP_SPREAD);
-        check_x86(bitness, &bytes, ip);
-        valid += u64::from(x86::decode_reference(bitness, &bytes, ip).is_some());
+        if let Some(insn) = check_x86(bitness, &bytes, ip) {
+            valid += 1;
+            digest.update(&[insn.len, insn.flow as u8, u8::from(insn.far)]);
+            digest.update(&insn.target.to_le_bytes());
+        } else {
+            digest.update(&[0]);
+        }
     }
-    // Both outcomes are well covered.
+    // Frozen answers from iced-x86 1.21.0 (no options), including invalid
+    // instructions. Keep an independent check even when the seed and the
+    // Vesper decoder consult the same opcode tables.
+    const ICED_1_21_DIGEST: &str =
+        "e978092af06c39413e7245e52d14a445b2f2cc5c9495f161a244a8bbe5798026";
+    assert_eq!(digest.finalize().to_hex().as_str(), ICED_1_21_DIGEST);
     assert!(valid > X86_CASES / 4 && valid < X86_CASES, "{valid} valid");
+}
+
+#[test]
+fn x86_decoder_matches_seed_on_truncated_streams() {
+    const PREFIX_CASES: usize = 4096;
+    let mut r = Rng(0x86_FACE);
+    for bitness in BITNESSES {
+        for _ in 0..PREFIX_CASES {
+            let bytes = x86_case(&mut r, true);
+            for end in 0..MAX_INSN_LEN {
+                let _ = check_x86(bitness, &bytes[..end], IP_BASE);
+            }
+        }
+    }
 }
 
 /// The `.text` of an ELF64 image: its address and bytes.
@@ -374,7 +400,7 @@ fn elf_text(image: &[u8]) -> Option<(u64, &[u8])> {
 /// A linear sweep of this test binary's own x86-64 code (Rust, with SIMD),
 /// the way a disassembler walks a code image.
 #[test]
-fn x86_decoder_matches_iced_on_this_binary() {
+fn x86_decoder_matches_seed_on_this_binary() {
     let image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
     let Some((base, text)) = elf_text(&image) else {
         return; // not an ELF image on this platform
@@ -389,8 +415,7 @@ fn x86_decoder_matches_iced_on_this_binary() {
         }
         let bytes = &text[at..(at + MAX_INSN_LEN).min(text.len())];
         let ip = base + at as u64;
-        check_x86(64, bytes, ip);
-        at += x86::decode_reference(64, bytes, ip).map_or(1, |i| usize::from(i.len));
+        at += check_x86(64, bytes, ip).map_or(1, |i| usize::from(i.len));
     }
 }
 

@@ -72,6 +72,49 @@ pub fn page_size() -> usize {
     sys::page_size()
 }
 
+/// Asynchronous userfaultfd write tracking of a range this module did not
+/// map, such as the usable pages of a fiber stack. It uses the same
+/// backend as [`TrackedRegion::new_async_wp`] and claims no handler slot.
+/// Collect only while every writer of the range is quiescent, and drop the
+/// watch before the range is unmapped.
+#[cfg(target_os = "linux")]
+pub struct AsyncRangeWatch {
+    watch: async_wp::Watch,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for AsyncRangeWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncRangeWatch").finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsyncRangeWatch {
+    /// Register and arm the page-aligned `[start, end)`. A successful
+    /// `UFFDIO_API` does not show that `PAGEMAP_SCAN` works, so one scan
+    /// of the fresh epoch runs here: a kernel without either is an error,
+    /// never a clean epoch.
+    pub fn register((start, end): (u64, u64)) -> io::Result<Self> {
+        let len = end
+            .checked_sub(start)
+            .filter(|len| *len > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty watched range"))?;
+        let watch = async_wp::Watch::register(start, len, page_size())?;
+        watch.protect(true)?;
+        if !watch.collect(true)?.is_empty() {
+            return Err(io::Error::other("new userfaultfd epoch already dirty"));
+        }
+        Ok(Self { watch })
+    }
+
+    /// Ascending page indices, relative to `start`, written since
+    /// registration or the previous call. Re-arms the whole range.
+    pub fn take_dirty(&mut self) -> io::Result<Vec<usize>> {
+        self.watch.collect(true)
+    }
+}
+
 /// Counters of one region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrackingStats {

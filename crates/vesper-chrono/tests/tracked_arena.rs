@@ -1,5 +1,5 @@
 //! Kernel-tracked arena checkpoints: raw-pointer stores are caught by the
-//! MMU (mprotect faults on Linux and macOS, write watches on Windows) and
+//! MMU (Linux userfaultfd, Unix mprotect or Windows write watches) and
 //! end up in the next delta, which replays onto a `ShardArena` replica and
 //! through the flight recorder.
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -64,9 +64,38 @@ fn raw_pointer_writes_reach_the_checkpoint_delta() {
     d3.apply(&mut replica).unwrap();
     replica.checkpoint();
     assert_eq!(shard_bytes(&replica), bytes(&arena));
-    if cfg!(unix) {
+    if arena.mechanism() == vesper_fiber_abi::write_watch::Mechanism::MprotectFaults {
         assert!(arena.serviced_faults() >= 5);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn async_wp_scans_disjoint_runs_past_one_scan_batch() {
+    use vesper_fiber_abi::write_watch::Mechanism;
+    // Every other page of these is written: more runs than one scan batch.
+    const PAGES: usize = 300;
+    let page = shard();
+    let mut arena = match TrackedArena::new_async_wp(PAGES * page, page) {
+        Ok(arena) => arena,
+        Err(e) => {
+            eprintln!("userfaultfd WP unavailable: {e}");
+            return;
+        }
+    };
+    assert_eq!(arena.mechanism(), Mechanism::AsyncWriteProtect);
+    // Touch previously absent pages.
+    let indices: Vec<u32> = (0..PAGES as u32).step_by(2).collect();
+    for &index in &indices {
+        arena.write(index as usize * page, &[1]).unwrap();
+    }
+    let delta = arena.checkpoint().unwrap();
+    assert_eq!(
+        delta.shards.iter().map(|s| s.0).collect::<Vec<_>>(),
+        indices
+    );
+    assert!(arena.checkpoint().unwrap().shards.is_empty());
+    assert_eq!(arena.serviced_faults(), 0);
 }
 
 #[test]

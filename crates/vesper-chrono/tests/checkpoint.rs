@@ -123,6 +123,54 @@ mod native {
         e.result
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn independent_stack_epochs_across_parks() {
+        use vesper_chrono::arena::{WriteTracking, probe_write_tracking};
+        let jit = JitPrototype::new(OptLevel::Speed).unwrap();
+        let mut a = parked(RecordedActivation::start(fiber(&jit, ARG)).unwrap());
+        let mut b = parked(RecordedActivation::start(fiber(&jit, ARG)).unwrap());
+        let probe = probe_write_tracking()
+            .into_iter()
+            .find(|p| p.mechanism == WriteTracking::UserfaultfdWriteProtect)
+            .unwrap();
+        println!("{}", probe.detail);
+        if !probe.exercised {
+            assert!(a.take_dirty_stack_pages().is_err());
+            assert!(b.take_dirty_stack_pages().is_err());
+            assert!(a.checkpoint().is_ok());
+        } else {
+            let page = vesper_fiber_abi::write_watch::page_size();
+            let (lo, hi) = a.parked().fiber().stack_range();
+            let pages = (hi - lo) as usize / page;
+            let first = a.take_dirty_stack_pages().unwrap();
+            assert!(first.contains(&(pages - 1)), "{first:?}");
+            assert!(first.iter().all(|&p| p < pages));
+            assert!(a.take_dirty_stack_pages().unwrap().is_empty());
+            assert!(!b.take_dirty_stack_pages().unwrap().is_empty());
+        }
+        // A rejected resumption returns the same stack and registration.
+        let wrong = a.parked().request().evidence.wrapping_add(1);
+        let mut a = a
+            .resume(Resumption::value(wrong, 0))
+            .unwrap_err()
+            .activation;
+        if probe.exercised {
+            assert!(a.take_dirty_stack_pages().unwrap().is_empty());
+        }
+        let mut a = parked(resume_value(a, 0));
+        if probe.exercised {
+            assert!(!a.take_dirty_stack_pages().unwrap().is_empty());
+            assert!(b.take_dirty_stack_pages().unwrap().is_empty());
+        }
+        let result = finish_read(a);
+        let mut b = parked(resume_value(b, 0));
+        if probe.exercised {
+            assert!(!b.take_dirty_stack_pages().unwrap().is_empty());
+        }
+        assert_eq!(finish_read(b), result);
+    }
+
     fn opts() -> [OptLevel; 2] {
         [OptLevel::None, OptLevel::Speed]
     }
