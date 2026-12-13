@@ -350,70 +350,6 @@ fn str_op_name(in names: Names, label: u32) -> Str {
     ""
 }
 
-fn seq_unsupported_name(in names: Names, label: u32) -> Str {
-    if has_prefix_str(in names, label, in "CopyFrom") {
-        return "copy_from";
-    }
-    if has_prefix_str(in names, label, in "CopyWithin") {
-        return "copy_within";
-    }
-    if spells(in names, label, in "Fill") {
-        return "fill";
-    }
-    if spells(in names, label, in "Resize") {
-        return "resize";
-    }
-    if has_prefix_str(in names, label, in "FillRange") {
-        return "fill_range";
-    }
-    if has_prefix_str(in names, label, in "ExtendFromWithin") {
-        return "extend_from_within";
-    }
-    if spells(in names, label, in "ExtendReversed") {
-        return "extend_reversed";
-    }
-    if spells(in names, label, in "Swap") {
-        return "swap";
-    }
-    if spells(in names, label, in "Replace") {
-        return "replace";
-    }
-    if spells(in names, label, in "SumBe16") {
-        return "sum_be16";
-    }
-    if spells(in names, label, in "BytesEq") {
-        return "eq";
-    }
-    if spells(in names, label, in "BytesCmp") {
-        return "cmp";
-    }
-    if spells(in names, label, in "FindByte") {
-        return "find_byte";
-    }
-    if spells(in names, label, in "FindEither") {
-        return "find_either";
-    }
-    if spells(in names, label, in "FindNotIn") {
-        return "find_not_in";
-    }
-    if has_prefix_str(in names, label, in "AtomicLoad") {
-        return "atomic_load";
-    }
-    if has_prefix_str(in names, label, in "AtomicStore") {
-        return "atomic_store";
-    }
-    if spells(in names, label, in "EqIgnoreAsciiCase") {
-        return "eq_ignore_ascii_case";
-    }
-    if has_prefix_str(in names, label, in "MakeAsciiLowercase") {
-        return "make_ascii_lowercase";
-    }
-    if spells(in names, label, in "ExtendAsciiLowercase") {
-        return "extend_ascii_lowercase";
-    }
-    ""
-}
-
 fn push_bytes(in s: Str, inout r#out: ChunkSeq[u8]) {
     let b = s.as_bytes();
     for i in 0..b.len() {
@@ -428,7 +364,13 @@ fn is_text_ty(in ctx: Ctx, ty: u32) -> bool {
         && (ctx.types.name(ty) == ctx.world.k.str_ || ctx.types.name(ty) == ctx.world.k.string)
 }
 
-fn push_seq_refusal(inout ctx: Ctx, label: u32, first_ty: u32, inout r#out: ChunkSeq[u64]) {
+fn push_seq_refusal(
+    inout ctx: Ctx,
+    label: u32,
+    first_ty: u32,
+    operation: u32,
+    inout r#out: ChunkSeq[u64]
+) {
     if has_prefix_str(in ctx.names, label, in "Str(") {
         let op = str_op_name(in ctx.names, label);
         let mut msg = ChunkSeq::new[u8]();
@@ -454,24 +396,21 @@ fn push_seq_refusal(inout ctx: Ctx, label: u32, first_ty: u32, inout r#out: Chun
         r#out.push(w(sym));
         return;
     }
-    let unsup = seq_unsupported_name(in ctx.names, label);
-    if unsup.as_bytes().len() > 0 {
-        let mut msg = ChunkSeq::new[u8]();
-        push_bytes(in "the Lean model of sequences has no ChunkSeq::", inout msg);
-        push_bytes(in unsup, inout msg);
-        push_bytes(in " yet", inout msg);
-        let sym = ctx.names.intern(in msg.as_slice());
-        r#out.push(ROUTE_REFUSAL);
-        r#out.push(w(sym));
-        return;
-    }
     let code = seq_code_from_label(in ctx.names, label);
     if code != 0 {
         r#out.push(ROUTE_CODE);
         r#out.push(code);
     } else {
-        r#out.push(ROUTE_NONE);
-        r#out.push(0);
+        // The sequence resolver has identified the call. Preserve its
+        // spelling, including try_, element width and byte order. Labels
+        // such as CopyFrom alone cannot distinguish the total operation.
+        let mut msg = ChunkSeq::new[u8]();
+        push_bytes(in "the Lean model of sequences has no ChunkSeq::", inout msg);
+        ctx.names.write(operation, inout msg);
+        push_bytes(in " yet", inout msg);
+        let sym = ctx.names.intern(in msg.as_slice());
+        r#out.push(ROUTE_REFUSAL);
+        r#out.push(w(sym));
     }
 }
 
@@ -496,7 +435,12 @@ fn push_seq_route(
         let arg0 = lower.ex(lower.x(add(ex.b, CALL_ARG_VALUE_OFFSET)));
         first_ty = expr_type_id(inout ctx, arg0.s0, arg0.s1);
     }
-    push_seq_refusal(inout ctx, res.label, first_ty, inout r#out);
+    let operation = if widen_u64(callee.kind) == X_FIELD {
+        n32(callee.b)
+    } else {
+        n32(callee.a)
+    };
+    push_seq_refusal(inout ctx, res.label, first_ty, operation, inout r#out);
 }
 
 fn is_tiled_seq_ty(in ctx: Ctx, ty: u32) -> bool {

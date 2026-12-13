@@ -1,15 +1,16 @@
 # @vesper/lean-extract
 
 Lean extraction (`src/lean.rs`, `src/lean_ir.rs`, `src/lean_nodes.rs`) in
-Vesper, self-hosting wave SH5 lane 18 (#1341). Rust stays the default
-extractor; nothing here replaces Rust code.
+Vesper, self-hosting wave SH5 lane 18 (#1341). Stage 2 uses this package
+for Lean output and verification reports. The native Rust CLI and
+differential tests retain the reference implementation.
 
 Part 1 ports the head of the module `lean::extract_report` builds, which is
 everything before the first source function:
 
 | Rust (`src/lean.rs`) | Vesper |
 |---|---|
-| `prelude`, `arithmetic_simp_bundle`, `divergence`, `fail_models` | `src/prelude.ves` |
+| `prelude`, `arithmetic_simp_bundle`, `model_simp_bundle`, `divergence`, `fail_models` | `src/prelude.ves` |
 | `adt_groups`, `lean_nodes::recursive_structs` (petgraph `tarjan_scc` over a `DiGraphMap`), the getters, the effect classes and lifts | `src/head.ves` |
 | `lean_nodes::ty_with_fip` (no ambient monad) | `src/ty.ves` |
 | `lean_nodes::{ident, source_name, source_ref, global}`, `Ident::new` | `src/build.ves` |
@@ -23,8 +24,10 @@ text pool. Errors keep Rust's order: types are checked in Rust's evaluation
 order before they are written (`ty_error`), and the first error wins.
 
 Part 2 ports the CFG extractor (`src/lean_ir.rs`), which the module uses
-for every pure function without fallible operations (about 60% of the
-corpus's functions):
+for eligible pure functions without fallible operations. Constructor folds
+and guarded `u64` counters take the structured path to retain the pattern
+or guard on the recursive edge. The measure can occur in any parameter
+position and must agree on both edges of a two-function cycle.
 
 | Rust (`src/lean_ir.rs`) | Vesper |
 |---|---|
@@ -58,6 +61,7 @@ module:
 |---|---|
 | `order_definitions` (petgraph `tarjan_scc` over `Term::free_references`), `recursive_reach`, `omitted_executable_definitions` | `src/module.ves` |
 | the `$fuel` companions (`Generator` with `fuel`), `Totality` | `src/gen.ves`, `src/lib.ves` |
+| `termination_kind`, structural folds and checked `termination_by` definitions | `src/gen.ves`, `src/module.ves`, `@vesper/lean-syntax` |
 | `contracts`, `contract` (`$contract` and `$admissible` propositions) | `src/contract.ves` |
 | the proof module | `src/lib.ves` |
 
@@ -94,11 +98,13 @@ and its `ensures_` predicate, then per function its generics (name, bound,
 row). It returns the module, then `-- proof` and the proof module, then
 `-- omitted`, `-- totality` and `-- contracts` lines, or `error: <message>`.
 
-The entry `extract_text` takes the same input as bytes and returns only
-the module (what `lean::extract` returns), or `error: <message>`. The
-hybrid's `lean_extract` swap (crates/vesper-hybrid/modules/lean_extract)
-serves `vesper emit --emit lean` and the driver's Lean emit step from it;
-its input encoder is tests/common/lean_words.rs, shared with the tests.
+The original hybrid `lean_extract` swap used `extract_text`, which takes the
+same input as bytes and returns only the module or `error: <message>`.
+The Stage 2 driver now passes checked lowering directly to
+`extract_text_bytes_from_lowering` for `vesper emit --emit lean` and
+`extract_report_bytes_from_lowering` for `vesper verify --extract`.
+The [proof report](../../docs/parallel-results/lean-extractor-proofs.md)
+describes measured definitions, the fuel projection and combined contracts.
 
 ## Test
 
@@ -109,23 +115,29 @@ declarations wherever the full extraction succeeds. Mutants cover the
 refusals (128-bit fields, rows, effectful function fields, names Lean
 cannot spell).
 
-For part 2, `cfg_functions_match_rust_on_the_corpus` compares every
-corpus function with `lean::cfg_function_nodes` (a hidden hook over
-`extract_function_nodes`), and `cfg_functions_match_rust_on_test_sources`
-does the same for the Vesper programs in `tests/lean*.rs` and
-`tests/tiled.rs`, tiled-sequence programs, and mutants that rename
-functions to names Lean cannot spell.
+The corpus test checks the head, CFG declarations, structured functions,
+lifted closures, signatures and both complete module reports in a single
+pass. It also runs the unoptimized JIT for the head and CFG on every
+seventh world. All comparisons require exact bytes, including line
+endings. A structured `skip` does not receive credit for the reference
+implementation's output.
 
-For part 3a, `structured_functions_match_rust_on_the_corpus` and
-`structured_functions_match_rust_on_test_sources` compare
-`extract_structured_functions` with `lean::structured_function_nodes`
-(a hidden hook over `Generator::function` with `Id` or `m`). A function
-the port writes as `skip` would take Rust's text; since part 3b there are
-none.
+The separate `cfg_functions_match_rust_on_test_sources` and
+`structured_functions_match_rust_on_test_sources` tests use the Vesper
+programs in `tests/lean*.rs` and `tests/tiled.rs`, tiled-sequence programs
+and mutants with names Lean cannot spell.
 
-For part 3c, `modules_match_rust_on_the_corpus` and
-`modules_match_rust_on_test_sources` compare `extract_module` with the
-rendered `lean::extract_report` (module, proof module, omitted
-definitions, totality and contracts). Mutants cover contracts on pure,
-fallible, recursive, generic and `inout` functions, and the predicate and
-signature refusals.
+For part 3c, `modules_match_rust_on_the_corpus` streams the same checked
+world through `extract_module` and `extract_module_from_lowering`.
+Each must reproduce the rendered `lean::extract_report`, including the
+executable module, proof projection, omissions, totality, contracts or
+first refusal. An input that cannot be encoded fails the comparison.
+The two test-source checks cover the same encodings on programs and
+mutants. The combined contract test also compares a projected `inout`
+write to a generic record with two labeled failures, a handled state
+effect and recursion.
+
+Run `aspect ci flip-gate -- lean-extract --portable` for the full gate.
+The timing workload runs each ABBA pair on a checked world before
+releasing it. The Vesper side includes lifting and encoding. Timing
+does not establish semantic agreement.

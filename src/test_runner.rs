@@ -673,7 +673,12 @@ fn run_tests_on_world(
                 } else if let Some(reason) = fallback.get(entry) {
                     let runtime = evaluator.get_or_insert_with(|| Runtime::new(world));
                     runtime.fuel = fuel;
-                    runtime.optimize = optimize;
+                    // On large packages optimizing every dependency's IR
+                    // can dominate even one filtered unit. Keep ordinary
+                    // fallback optimization within the native batch budget.
+                    // Mutation baselines and mutants retain their shared mode.
+                    runtime.optimize =
+                        optimize && (!prefer_jit || BatchLimits::default().accepts_world(world));
                     let (passed, result, message) = evaluate_outcome(runtime.run(entry, vec![]));
                     (
                         passed,

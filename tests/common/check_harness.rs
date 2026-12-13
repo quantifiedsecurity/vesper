@@ -274,6 +274,18 @@ fn check_case(path: &Path, package: bool, entry: Option<fn(&Function) -> bool>) 
     })
 }
 
+/// Select a seed for synthetic mutants without materializing every later
+/// package. Use the same order and admission test as the streamed corpus.
+#[allow(dead_code)]
+pub fn first_corpus_case(accept: impl Fn(&Case) -> bool) -> Option<Case> {
+    corpus_programs().into_iter().find_map(|(path, package)| {
+        let case = quietly(|| std::panic::catch_unwind(|| check_case(&path, package, None)))
+            .ok()
+            .flatten()?;
+        accept(&case).then_some(case)
+    })
+}
+
 /// The corpus file at repository-relative `name` as [`corpus`] holds it,
 /// or loaded from its file when `CHECK_HARNESS_STRIDE` sampled it out, so
 /// a sampled run still compares the few worlds a test pins for an op that

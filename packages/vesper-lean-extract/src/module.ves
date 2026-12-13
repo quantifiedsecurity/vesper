@@ -10,7 +10,10 @@ use @vesper/check-data::types::{Types};
 use @vesper/check-data::util::{add, inc, u32_at, u64_at, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/lean-syntax::{binders_end, free_references_at, references, term_end};
-use self::build::{B, D_DEF, K_DEF, K_PARTIAL};
+use self::build::{
+    B, D_DEF, K_DECREASING, K_DEF, K_NONCOMPUTABLE_DECREASING, K_PARTIAL, K_STRUCTURAL,
+    K_NONCOMPUTABLE_STRUCTURAL
+};
 use self::emit::{extract};
 use self::gen::{G, Y, function};
 use self::head::{Graph, scc};
@@ -100,7 +103,11 @@ pub fn take_module(inout builder: B, inout defs: Defs, owner: u64) -> bool {
             return false;
         }
         let kind_at = inc(at);
-        let name_at = inc(kind_at);
+        let name_at = if wd_at(in words, kind_at) == K_DECREASING {
+            inc(inc(kind_at))
+        } else {
+            inc(kind_at)
+        };
         let part_count = wd_at(in words, inc(name_at));
         let off = wd_at(in words, add(name_at, 2));
         let len = wd_at(in words, add(name_at, 3));
@@ -265,7 +272,15 @@ pub fn order(
         comp_start = comp_end;
         let first = wrapping_u32(u64_at(in group, 0));
         let cyclic = group.len() > 1 || def_graph.has_edge(first, first);
-        let mut reaches = cyclic;
+        let mut decreasing = cyclic;
+        for k in 0..group.len() {
+            let member = def_at(in defs, add(from, u64_at(in group, k)));
+            let kind = u64_at(in defs.words, member.at);
+            if kind != K_DECREASING && kind != K_STRUCTURAL {
+                decreasing = false;
+            }
+        }
+        let mut reaches = cyclic && !decreasing;
         if !reaches {
             for k in 0..group.len() {
                 let member = u64_at(in group, k);
@@ -294,14 +309,16 @@ pub fn order(
                 let ok2 = reach.try_set(def.owner, 1);
             }
         }
-        ordered.cyclic.push(cyclic);
+        ordered.cyclic.push(cyclic && (!decreasing || group.len() > 1));
         ordered.member_start.push(ordered.members.len());
         ordered.member_count.push(group.len());
         for k in 0..group.len() {
             let member = u64_at(in group, k);
             let def = def_at(in defs, add(from, member));
             ordered.members.push(add(from, member));
-            let kind = if cyclic {
+            let kind = if decreasing {
+                u64_at(in defs.words, def.at)
+            } else if cyclic {
                 recursive
             } else if def.block && def.nullary {
                 K_ABBREV
@@ -354,11 +371,24 @@ pub fn emit_ordered(
                 builder.w(D_DEF);
             }
             if kind == NONE {
-                builder.w(u64_at(in ordered.kinds, add(member_start, i)));
+                let original = u64_at(in ordered.kinds, add(member_start, i));
+                if use_skip && original == K_DECREASING {
+                    builder.w(K_NONCOMPUTABLE_DECREASING);
+                } else if use_skip && original == K_STRUCTURAL {
+                    builder.w(K_NONCOMPUTABLE_STRUCTURAL);
+                } else {
+                    builder.w(original);
+                }
             } else {
                 builder.w(kind);
             }
-            for j in inc(def.at)..def.end {
+            let mut start = inc(def.at);
+            if u64_at(in defs.words, def.at) == K_DECREASING
+                && u64_at(in ordered.kinds, add(member_start, i)) != K_DECREASING
+            {
+                start = inc(start);
+            }
+            for j in start..def.end {
                 builder.w(u64_at(in defs.words, j));
             }
         }

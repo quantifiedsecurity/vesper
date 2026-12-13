@@ -2231,6 +2231,24 @@ fn ownership_keeps_bound_str_byte_views_read_only_and_in_scope() {
 }
 
 #[test]
+fn checked_byte_index_is_a_shared_copy_read() {
+    for read in ["bytes[? 1]", "bytes.try_get(1)"] {
+        let source = format!(
+            "fn check(in bytes: Slice[u8]) -> bool {{
+                let Option::Some(high) = {read} else {{ return false; }};
+                high == 255u8
+             }}
+             fn main() -> u64 {{ 0 }}"
+        );
+        assert!(rust(&source).unwrap().is_empty());
+        assert_eq!(vesper_fields(&source), Err(CERTIFIED.into()), "{read}");
+    }
+    let shared = "fn bad(in bytes: ChunkSeq[u8]) { bytes.try_set(0, 1u8); } fn main() -> u64 { 0 }";
+    assert!(rust(shared).unwrap().iter().any(|d| d.code == "E0307"));
+    assert_eq!(vesper_fields(shared), Err("ownership-shared".into()));
+}
+
+#[test]
 fn ownership_recognizes_shared_view_operands_of_sequence_builtins() {
     let header = "fn banner(in arch: Str) -> ChunkSeq[u8] {
         let mut text = ChunkSeq::new[u8]();";
@@ -6906,6 +6924,49 @@ fn ffi_cascade_fixtures_match_rust() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert_eq!(tally.matched, FFI_CASCADE_FIXTURES.len());
+}
+
+/// A projected copy write borrows the record even when a sibling may be
+/// linear. The proof must still reject discarding a linear field, mutation
+/// through a shared borrow and writes outside the declared projection.
+#[test]
+fn inout_copy_field_of_generic_record_preserves_ownership() {
+    let source = "struct Tagged[T] { payload:T, tag:u64 }
+        fn bump[T](inout cell.{tag}: Tagged[T]) -> u64 {
+            let old = cell.tag;
+            cell.tag = wrapping_add(old,1);
+            old
+        }
+        fn main() -> u64 { 0 }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper(source), Answer::Declined(CERTIFIED.into()));
+    assert_eq!(vesper_fields(source), Err(CERTIFIED.into()));
+
+    for (source, code) in [
+        (
+            "struct Tagged[T] { payload:T, tag:u64 } fn overwrite[T](inout cell:Tagged[T], sink value:T) {cell.payload=value;} fn main()->u64 {0}",
+            "E0302",
+        ),
+        (
+            "struct Tagged[T] { payload:T, tag:u64 } fn shared[T](in cell:Tagged[T]) {cell.tag=1;} fn main()->u64 {0}",
+            "E0307",
+        ),
+        (
+            "struct Tagged[T] { payload:T, tag:u64 } fn wrong[T](inout cell.{payload}:Tagged[T]) {cell.tag=1;} fn main()->u64 {0}",
+            "E0304",
+        ),
+        (
+            "linear struct Token { raw:u64 } struct Tagged[T] { payload:T, tag:u64 } fn overwrite(inout cell:Tagged[Token], sink value:Token) {cell.payload=value;} fn main()->u64 {0}",
+            "E0302",
+        ),
+    ] {
+        let diagnostics = rust(source).unwrap();
+        assert!(diagnostics.iter().any(|d| d.code == code));
+        match vesper(source) {
+            Answer::Rows(rows) => assert_eq!(rows, rows_of(&diagnostics)),
+            Answer::Declined(reason) => assert_ne!(reason, CERTIFIED),
+        }
+    }
 }
 
 /// A field with a modality beside no declaration error is the ownership

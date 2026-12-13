@@ -26,6 +26,8 @@ mod check_words;
 mod ir_lower_words;
 #[path = "common/ir_words.rs"]
 mod ir_words;
+#[path = "common/lean_refinement.rs"]
+mod lean_refinement;
 #[path = "common/lean_words.rs"]
 mod lean_words;
 
@@ -117,45 +119,18 @@ fn namespace(m: &Module) -> &[Declaration] {
     }
 }
 
-#[test]
-fn head_matches_rust_on_the_corpus() {
-    let corpus = corpus();
-    let errors = corpus
-        .iter()
-        .filter(|c| rust_text(&c.world).starts_with("error: "))
-        .count();
-    let adts: usize = corpus.iter().map(|c| c.world.adts.len()).sum();
-    let effects: usize = corpus.iter().map(|c| c.world.effects.len()).sum();
-    eprintln!(
-        "lean head: {} worlds, {adts} ADTs, {effects} effects, {errors} refused by Rust",
-        corpus.len()
-    );
-    let bad = differential(
-        "lean head",
-        |c| rust_text(&c.world),
-        |c| vesper_text(&c.world, true),
-    );
-    assert_eq!(bad, 0);
-}
-
-#[test]
-fn unoptimized_jit_agrees() {
-    let corpus = corpus();
-    let mut bad = 0;
-    for c in corpus.iter().step_by(7) {
-        if vesper_text(&c.world, false) != vesper_text(&c.world, true) {
-            bad += 1;
-            eprintln!("{}: optimized and unoptimized JIT differ", c.name);
-        }
-        if vesper_cfg_text(&c.world, false) != vesper_cfg_text(&c.world, true) {
-            bad += 1;
-            eprintln!(
-                "{}: optimized and unoptimized CFG extraction differ",
-                c.name
-            );
-        }
-    }
-    assert_eq!(bad, 0);
+// The shared diagnostic helper compares lines and ignores a final newline.
+// Extraction parity includes every byte of the generated files.
+fn exact_difference(rust: &str, vesper: &str) -> Option<String> {
+    (rust != vesper).then(|| {
+        first_difference(rust, vesper).unwrap_or_else(|| {
+            format!(
+                "different line endings ({} vs {} bytes)",
+                rust.len(),
+                vesper.len()
+            )
+        })
+    })
 }
 
 fn named(n: &str, args: Vec<Type>) -> Type {
@@ -221,9 +196,7 @@ fn with_adt(base: &World, name: &str, is_enum: bool, fields: Vec<Type>) -> World
 /// cannot spell) and the type shapes the corpus rarely has (function fields
 /// with `inout` parameters, results, tiled sequences, nested tuples).
 fn mutants() -> Vec<(String, World)> {
-    let base = &corpus()
-        .iter()
-        .find(|c| !c.world.effects.is_empty() && !c.world.adts.is_empty())
+    let base = &first_corpus_case(|c| !c.world.effects.is_empty() && !c.world.adts.is_empty())
         .expect("a corpus world with effects")
         .world;
     let u8_ = || named("u8", vec![]);
@@ -328,7 +301,7 @@ fn mutants_match_rust() {
                 .find(|l| l.starts_with("error") || l.contains("x0"))
                 .unwrap_or("")
         );
-        if let Some(d) = first_difference(&r, &v) {
+        if let Some(d) = exact_difference(&r, &v) {
             bad += 1;
             eprintln!("lean head mutant {name} differs at {d}");
         }
@@ -348,39 +321,18 @@ const HEAD_NEEDS_MONAD: &str = "effectful function type needs an ambient Lean mo
 /// The head of every world whose full extraction succeeds is the first
 /// declarations of the full module: removing the functions changes nothing
 /// before them.
-#[test]
-fn head_is_a_prefix_of_the_full_module() {
-    let mut full = 0;
-    let mut head_refused = 0;
-    let (mut head_bytes, mut full_bytes) = (0, 0);
-    for c in corpus() {
-        let Ok(module) = vesper::lean::extract_module(&c.world) else {
-            continue;
-        };
-        full += 1;
-        let head = match vesper::lean::extract_module(&head_world(&c.world)) {
-            Ok(head) => head,
-            // A world whose types hold effectful function values: only its
-            // functions give the first-order callback model the ambient
-            // monad (`callbacks::prepare`), so the head alone is refused.
-            Err(e) if e == HEAD_NEEDS_MONAD => {
-                head_refused += 1;
-                continue;
-            }
-            Err(e) => panic!("{}: {e}", c.name),
-        };
-        let (h, f) = (namespace(&head), namespace(&module));
-        assert!(h.len() <= f.len(), "{}", c.name);
-        assert_eq!(h, &f[..h.len()], "{}", c.name);
-        head_bytes += head.render().unwrap().len();
-        full_bytes += module.render().unwrap().len();
-    }
-    eprintln!(
-        "lean head: {full} of {} worlds extract in full ({head_refused} refuse the head alone); \
-         the head is {head_bytes} of their {full_bytes} bytes",
-        corpus().len()
-    );
-    assert!(full > head_refused);
+fn head_is_a_prefix_of_the_full_module(c: &Case) -> bool {
+    let module = vesper::lean::extract_module(&c.world).unwrap();
+    let head = match vesper::lean::extract_module(&head_world(&c.world)) {
+        Ok(head) => head,
+        // Only the functions supply the ambient callback monad.
+        Err(e) if e == HEAD_NEEDS_MONAD => return false,
+        Err(e) => panic!("{}: {e}", c.name),
+    };
+    let (h, f) = (namespace(&head), namespace(&module));
+    assert!(h.len() <= f.len(), "{}", c.name);
+    assert_eq!(h, &f[..h.len()], "{}", c.name);
+    true
 }
 
 /// ABBA timing of the head, Rust against Vesper
@@ -456,35 +408,6 @@ fn cfg_entry(optimize: bool) -> &'static Entry {
 /// cannot hold the program (a literal over 64 bits).
 fn vesper_cfg_text(world: &World, optimize: bool) -> Option<String> {
     cfg_input(world).map(|input| cfg_entry(optimize).text(&input))
-}
-
-#[test]
-fn cfg_functions_match_rust_on_the_corpus() {
-    let mut skipped = 0;
-    let (mut functions, mut taken, mut errors) = (0, 0, 0);
-    let bad = differential(
-        "lean cfg",
-        |c| {
-            let text = rust_cfg_text(&c.world);
-            functions += text.lines().filter(|l| l.starts_with("fn ")).count();
-            let none = text.lines().filter(|l| *l == "none").count();
-            let refused = text.lines().filter(|l| l.starts_with("error: ")).count();
-            taken += text.lines().filter(|l| l.starts_with("fn ")).count() - none;
-            errors += refused;
-            text
-        },
-        |c| match vesper_cfg_text(&c.world, true) {
-            Some(text) => text,
-            None => {
-                skipped += 1;
-                rust_cfg_text(&c.world)
-            }
-        },
-    );
-    eprintln!(
-        "lean cfg: {functions} functions, {taken} taken by the CFG extractor, {errors} refused; {skipped} worlds not encodable"
-    );
-    assert_eq!(bad, 0);
 }
 
 /// The string literals of a Rust test file (plain and raw), unescaped.
@@ -743,7 +666,7 @@ fn cyclic_generator_cfg_matches_rust() {
             let rust = rust_cfg_text(&checked.world);
             assert!(rust.contains("partial def «$block__generator_frame_items::next"));
             if let Some(port) = vesper_cfg_text(&checked.world, true) {
-                assert_eq!(first_difference(&rust, &port), None);
+                assert_eq!(exact_difference(&rust, &port), None);
             }
         })
         .expect("start cyclic extraction test")
@@ -765,7 +688,7 @@ fn linear_generator_cfg_matches_rust() {
             assert!(rust.contains("partial def «$block__generator_frame_tickets::next"));
             assert!(rust.contains("generator continuation is not idle"));
             let port = vesper_cfg_text(&checked.world, true).expect("encode linear generator CFG");
-            assert_eq!(first_difference(&rust, &port), None);
+            assert_eq!(exact_difference(&rust, &port), None);
         })
         .expect("start linear generator extraction test")
         .join()
@@ -822,11 +745,11 @@ fn effectful_generator_extraction_matches_rust() {
                 assert!(rust.contains(evidence), "missing {evidence} in {rust}");
                 let port =
                     vesper_cfg_text(&checked.world, true).expect("encode effectful generator CFG");
-                assert_eq!(first_difference(&rust, &port), None);
+                assert_eq!(exact_difference(&rust, &port), None);
                 let rust = rust_module_text(&checked.world);
                 let port = vesper_module_text(&checked.world, true)
                     .expect("encode effectful generator module");
-                assert_eq!(first_difference(&rust, &port), None);
+                assert_eq!(exact_difference(&rust, &port), None);
             }
         })
         .expect("start effectful generator extraction test")
@@ -851,11 +774,11 @@ fn scoped_generator_row_dictionary_selection_matches_rust() {
                 assert!(rust.starts_with("import"), "{rust}");
                 let port =
                     vesper_module_text(&checked.world, true).expect("encode scoped generator");
-                assert_eq!(first_difference(&rust, &port), None);
+                assert_eq!(exact_difference(&rust, &port), None);
                 let input = lowering_input_full(&checked.world)
                     .expect("encode scoped generator for lowering");
                 let lowered = module_from_lowering_entry(true).text(&input);
-                assert_eq!(first_difference(&rust, &lowered), None);
+                assert_eq!(exact_difference(&rust, &lowered), None);
             }
         })
         .unwrap()
@@ -877,11 +800,11 @@ fn generator_try_extraction_matches_rust() {
             assert!(rust.contains("partial def «$block__generator_frame_items::next"));
             assert!(rust.contains("(_root_.«Except».«error» «$error»)"));
             let port = vesper_cfg_text(&checked.world, true).expect("encode generator try CFG");
-            assert_eq!(first_difference(&rust, &port), None);
+            assert_eq!(exact_difference(&rust, &port), None);
             let rust = rust_module_text(&checked.world);
             let port =
                 vesper_module_text(&checked.world, true).expect("encode generator try module");
-            assert_eq!(first_difference(&rust, &port), None);
+            assert_eq!(exact_difference(&rust, &port), None);
         })
         .expect("start generator try extraction test")
         .join()
@@ -907,11 +830,11 @@ fn generator_division_extraction_matches_rust() {
             );
             let port =
                 vesper_cfg_text(&checked.world, true).expect("encode generator division CFG");
-            assert_eq!(first_difference(&rust, &port), None);
+            assert_eq!(exact_difference(&rust, &port), None);
             let rust = rust_module_text(&checked.world);
             let port =
                 vesper_module_text(&checked.world, true).expect("encode generator division module");
-            assert_eq!(first_difference(&rust, &port), None);
+            assert_eq!(exact_difference(&rust, &port), None);
         })
         .expect("start generator division extraction test")
         .join()
@@ -950,11 +873,11 @@ fn generator_overflow_extraction_matches_rust() {
                 );
                 let port =
                     vesper_cfg_text(&checked.world, true).expect("encode generator overflow CFG");
-                assert_eq!(first_difference(&rust, &port), None);
+                assert_eq!(exact_difference(&rust, &port), None);
                 let rust = rust_module_text(&checked.world);
                 let port = vesper_module_text(&checked.world, true)
                     .expect("encode generator overflow module");
-                assert_eq!(first_difference(&rust, &port), None);
+                assert_eq!(exact_difference(&rust, &port), None);
             }
         })
         .expect("start generator overflow extraction test")
@@ -990,11 +913,11 @@ fn generator_integer_casts_extraction_matches_rust() {
                 assert!(!rust.contains("$sync"));
                 let port =
                     vesper_cfg_text(&checked.world, true).expect("encode generator cast CFG");
-                assert_eq!(first_difference(&rust, &port), None);
+                assert_eq!(exact_difference(&rust, &port), None);
                 let rust = rust_module_text(&checked.world);
                 let port =
                     vesper_module_text(&checked.world, true).expect("encode generator cast module");
-                assert_eq!(first_difference(&rust, &port), None);
+                assert_eq!(exact_difference(&rust, &port), None);
             }
         })
         .expect("start generator cast extraction test")
@@ -1019,10 +942,9 @@ fn cfg_functions_match_rust_on_test_sources() {
         functions += r.lines().filter(|l| l.starts_with("fn ")).count();
         taken += r.lines().filter(|l| l.starts_with("fn ")).count()
             - r.lines().filter(|l| *l == "none").count();
-        let Some(v) = vesper_cfg_text(world, true) else {
-            continue;
-        };
-        if let Some(d) = first_difference(&r, &v) {
+        let v =
+            vesper_cfg_text(world, true).unwrap_or_else(|| panic!("{name}: unencodable program"));
+        if let Some(d) = exact_difference(&r, &v) {
             bad += 1;
             if bad <= 8 {
                 eprintln!("lean cfg {name} differs at {d}");
@@ -1135,69 +1057,12 @@ fn chunks(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Vesper's text with Rust's chunk for each `skip`, and the skip count.
-fn fill_skips(rust: &str, vesper: &str) -> (String, usize) {
-    let (r, v) = (chunks(rust), chunks(vesper));
-    if r.len() != v.len() {
-        return (vesper.to_string(), 0);
-    }
-    let mut out = String::new();
-    let mut skips = 0;
-    for (r, v) in r.iter().zip(&v) {
-        if v.lines().nth(1) == Some("skip") {
-            skips += 1;
-            out.push_str(r);
-        } else {
-            out.push_str(v);
-        }
-    }
-    (out, skips)
-}
-
-#[test]
-fn structured_functions_match_rust_on_the_corpus() {
-    let (mut functions, mut generated, mut errors, mut skips, mut unencodable) = (0, 0, 0, 0, 0);
-    let bad = differential(
-        "lean structured",
-        |c| {
-            let text = rust_structured_text(&c.world);
-            for chunk in chunks(&text) {
-                functions += 1;
-                match chunk.lines().nth(1) {
-                    Some("none") => {}
-                    Some(l) if l.starts_with("error: ") => errors += 1,
-                    _ => generated += 1,
-                }
-            }
-            text
-        },
-        |c| {
-            let rust = rust_structured_text(&c.world);
-            match vesper_structured_text(&c.world, true) {
-                Some(text) => {
-                    let (text, s) = fill_skips(&rust, &text);
-                    skips += s;
-                    text
-                }
-                None => {
-                    unencodable += 1;
-                    rust
-                }
-            }
-        },
-    );
-    eprintln!(
-        "lean structured: {functions} functions, {generated} generated and {errors} refused by the structured extractor; {skips} skipped by the port; {unencodable} worlds not encodable"
-    );
-    assert_eq!(bad, 0);
-}
-
 #[test]
 fn structured_functions_match_rust_on_test_sources() {
     let mut bad = 0;
     let mut cases = test_sources().to_vec();
     cases.extend(cfg_mutants());
-    let (mut generated, mut errors, mut skips) = (0, 0, 0);
+    let (mut generated, mut errors) = (0, 0);
     for (name, world) in &cases {
         let r = rust_structured_text(world);
         for chunk in chunks(&r) {
@@ -1207,12 +1072,9 @@ fn structured_functions_match_rust_on_test_sources() {
                 _ => generated += 1,
             }
         }
-        let Some(v) = vesper_structured_text(world, true) else {
-            continue;
-        };
-        let (v, s) = fill_skips(&r, &v);
-        skips += s;
-        if let Some(d) = first_difference(&r, &v) {
+        let v = vesper_structured_text(world, true)
+            .unwrap_or_else(|| panic!("{name}: unencodable program"));
+        if let Some(d) = exact_difference(&r, &v) {
             bad += 1;
             if bad <= 8 {
                 eprintln!("lean structured {name} differs at {d}");
@@ -1220,7 +1082,7 @@ fn structured_functions_match_rust_on_test_sources() {
         }
     }
     eprintln!(
-        "lean structured: {} test programs and mutants, {generated} generated, {errors} refused, {skips} skipped by the port, {bad} differ",
+        "lean structured: {} test programs and mutants, {generated} generated, {errors} refused, {bad} differ",
         cases.len()
     );
     assert!(generated > 0);
@@ -1346,38 +1208,123 @@ fn abstract_trait_signatures_do_not_become_executable_definitions() {
 
 #[test]
 fn modules_match_rust_on_the_corpus() {
-    let (mut worlds, mut errors, mut contracts, mut unencodable) = (0, 0, 0, 0);
-    let (mut fuel, mut partial, mut stated) = (0, 0, 0);
-    let bad = differential(
-        "lean module",
-        |c| {
-            let text = rust_module_text(&c.world);
-            worlds += 1;
-            if text.starts_with("error: ") {
-                errors += 1;
-            }
-            fuel += text.lines().filter(|l| l.ends_with(": fuel")).count();
-            stated += contract_count(&text);
-            partial += text.lines().filter(|l| l.contains(": partial: ")).count();
-            text
-        },
-        |c| {
-            if has_contract(&c.world) {
-                contracts += 1;
-            }
-            match vesper_module_text(&c.world, true) {
-                Some(text) => text,
-                None => {
-                    unencodable += 1;
-                    rust_module_text(&c.world)
-                }
-            }
-        },
-    );
+    // Stream the checked worlds. Keeping both encodings for every package
+    // alive exceeds the compiler workers' memory reservation.
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(compare_corpus_modules)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Compare all extractor stages during a single pass. A checked package
+/// can take several GiB. Keeping the cases or rechecking every dependency
+/// separately for each stage makes the unsampled gate impractical.
+#[derive(Default)]
+struct CorpusComparison {
+    worlds: usize,
+    full_prefixes: usize,
+    contracts: usize,
+    errors: usize,
+    differences: Vec<String>,
+    unavailable: Vec<String>,
+}
+
+impl CorpusComparison {
+    fn compare(&mut self, case: &Case, path: &str, expected: &str, report: Option<String>) {
+        let Some(text) = report else {
+            self.unavailable.push(format!("{} ({path})", case.name));
+            return;
+        };
+        if let Some(d) = exact_difference(expected, &text) {
+            let failure = format!("{} ({path}): {d}", case.name);
+            eprintln!("{failure}");
+            self.differences.push(failure);
+        }
+    }
+
+    fn check(&mut self, index: usize, case: &Case) {
+        const SAMPLE_INTERVAL: usize = 7;
+        let world = &case.world;
+        self.worlds += 1;
+        let expected = rust_module_text(world);
+        self.errors += usize::from(expected.starts_with("error: "));
+        self.contracts += contract_count(&expected);
+        self.compare(case, "world", &expected, vesper_module_text(world, true));
+        self.compare(
+            case,
+            "lowering",
+            &expected,
+            lowering_input_full(world).map(|input| module_from_lowering_entry(true).text(&input)),
+        );
+        if !expected.starts_with("error: ") && head_is_a_prefix_of_the_full_module(case) {
+            self.full_prefixes += 1;
+        }
+
+        // A refusal at the module boundary must not mask a disagreement
+        // on a later function or a lifted closure.
+        let head = rust_text(world);
+        self.compare(case, "head", &head, Some(vesper_text(world, true)));
+        let cfg = rust_cfg_text(world);
+        self.compare(case, "CFG", &cfg, vesper_cfg_text(world, true));
+        if index.is_multiple_of(SAMPLE_INTERVAL) {
+            self.compare(
+                case,
+                "unoptimized head",
+                &head,
+                Some(vesper_text(world, false)),
+            );
+            self.compare(case, "unoptimized CFG", &cfg, vesper_cfg_text(world, false));
+        }
+        self.compare(
+            case,
+            "structured",
+            &rust_structured_text(world),
+            vesper_structured_text(world, true),
+        );
+        self.compare(
+            case,
+            "closures",
+            &rust_lifted_closures_text(world),
+            vesper_lifted_closures_text(world, true),
+        );
+        self.compare(
+            case,
+            "signatures",
+            &rust_fns_summary_text(world),
+            vesper_fns_summary_text(world, true),
+        );
+    }
+}
+
+fn compare_corpus_modules() {
+    let mut report = CorpusComparison::default();
+    for_each_corpus_case(|index, case| report.check(index, &case));
     eprintln!(
-        "lean module: {worlds} worlds ({contracts} with contracts, {stated} contracts stated), {errors} refused, {fuel} fuel companions, {partial} partial functions; {unencodable} not encodable take Rust's text"
+        "lean module: {} checked worlds, {} contracts, {} refusals, {} prefix checks, {} differences, {} unencodable inputs",
+        report.worlds,
+        report.contracts,
+        report.errors,
+        report.full_prefixes,
+        report.differences.len(),
+        report.unavailable.len()
     );
-    assert_eq!(bad, 0);
+    if flip_gate::on() {
+        // A case is one checked world, including both input encodings.
+        println!(
+            "\nflip-gate differential differences={} cases={}",
+            report.differences.len() + report.unavailable.len(),
+            report.worlds
+        );
+    }
+    assert!(report.worlds > 0 && report.full_prefixes > 0);
+    assert!(
+        report.differences.is_empty() && report.unavailable.is_empty(),
+        "differences: {:#?}\nunencodable: {:#?}",
+        report.differences,
+        report.unavailable
+    );
 }
 
 #[test]
@@ -1391,15 +1338,14 @@ fn modules_match_rust_on_test_sources() {
             contracts += 1;
         }
         let r = rust_module_text(world);
-        let Some(v) = vesper_module_text(world, true) else {
-            continue;
-        };
+        let v = vesper_module_text(world, true)
+            .unwrap_or_else(|| panic!("{name}: unencodable checked world"));
         compared += 1;
         if r.starts_with("error: ") {
             errors += 1;
         }
         stated += contract_count(&r);
-        if let Some(d) = first_difference(&r, &v) {
+        if let Some(d) = exact_difference(&r, &v) {
             bad += 1;
             if bad <= 8 {
                 eprintln!("lean module {name} differs at {d}");
@@ -1425,53 +1371,52 @@ fn abba_module() {
     if !speed() {
         return;
     }
-    // The corpus worlds by reference and one input at a time: copies of
-    // every world and input do not fit next to the corpus in 16 GB.
-    let worlds: Vec<&World> = corpus()
-        .iter()
-        .filter(|c| cfg_input_full(&c.world, true, true).is_some())
-        .map(|c| &c.world)
-        .collect();
+    // Time each pair on the same checked world before releasing it. This
+    // excludes loading and checking from both sides and bounds peak memory.
+    const LOCAL_ROUNDS: usize = 3;
+    const WORKLOAD: &str = "lean-module-encoded";
+    let rounds = if flip_gate::on() {
+        flip_gate::epochs()
+    } else {
+        LOCAL_ROUNDS
+    };
+    let mut pairs = vec![(std::time::Duration::ZERO, std::time::Duration::ZERO); rounds];
     let e = module_entry(true);
-    let encode = time(|| {
-        for w in &worlds {
-            std::hint::black_box(cfg_input_full(w, true, true));
+    let mut count = 0;
+    for_each_corpus_case(|_, c| {
+        count += 1;
+        let rust = || {
+            time(|| {
+                std::hint::black_box(rust_module_text(&c.world));
+            })
+        };
+        let vesper = || {
+            time(|| {
+                let input = cfg_input_full(&c.world, true, true)
+                    .unwrap_or_else(|| panic!("{}: unencodable checked world", c.name));
+                std::hint::black_box(e.text(&input));
+            })
+        };
+        rust();
+        vesper();
+        for (r, v) in &mut pairs {
+            *r += rust();
+            *v += vesper();
+            *v += vesper();
+            *r += rust();
         }
     });
-    let mut run = std::time::Duration::ZERO;
-    for w in &worlds {
-        let input = cfg_input_full(w, true, true).unwrap();
-        run += time(|| {
-            std::hint::black_box(e.text(&input));
-        });
+    assert!(count > 0);
+    if flip_gate::on() {
+        flip_gate::print_pairs(WORKLOAD, &pairs);
     }
-    let lifting = time(|| {
-        for w in &worlds {
-            std::hint::black_box(lift(w));
-        }
+    pairs.sort_by(|a, b| {
+        (a.1.as_secs_f64() / a.0.as_secs_f64()).total_cmp(&(b.1.as_secs_f64() / b.0.as_secs_f64()))
     });
+    let (r, v) = pairs[pairs.len() / 2];
     eprintln!(
-        "lean module: encoding {encode:?} (lowering and lifting {lifting:?}), extraction {run:?}"
-    );
-    // The swap's whole path, the flip gate's workload: it lowers and lifts
-    // (inside `cfg_input_full`), encodes and runs the Vesper module.
-    abba(
-        "lean module encoded",
-        &mut || {
-            time(|| {
-                for w in &worlds {
-                    std::hint::black_box(rust_module_text(w));
-                }
-            })
-        },
-        &mut || {
-            time(|| {
-                for w in &worlds {
-                    let input = cfg_input_full(w, true, true).unwrap();
-                    std::hint::black_box(e.text(&input));
-                }
-            })
-        },
+        "ABBA {WORKLOAD}: {count} worlds, {rounds} rounds, median pair rust {r:?} vesper {v:?} ratio {:.3}",
+        v.as_secs_f64() / r.as_secs_f64()
     );
 }
 
@@ -1493,7 +1438,6 @@ fn wide_literals_match_rust() {
             "fn loop_top(n: u64) -> bool {{ let mut i: u128 = 0; for k in 0..n {{ i = {WIDE}; }} match i {{ {WIDE} => true, _ => false }} }}"
         ),
     ];
-    let mut compared = 0;
     for src in &sources {
         let parsed = vesper::parser::parse(src);
         assert!(
@@ -1517,17 +1461,62 @@ fn wide_literals_match_rust() {
             (rust_module_text(world), vesper_module_text(world, true)),
         ];
         for (k, (rust, vesper)) in pairs.into_iter().enumerate() {
-            let Some(vesper) = vesper else { continue };
-            let vesper = if k == 1 {
-                fill_skips(&rust, &vesper).0
-            } else {
-                vesper
-            };
-            compared += 1;
+            let vesper = vesper.unwrap_or_else(|| panic!("{src}: unencodable path {k}"));
             assert_eq!(rust, vesper, "{src} (path {k})");
         }
     }
-    assert!(compared >= sources.len(), "only {compared} texts compared");
+}
+
+// Pin the packages whose first refusal or encoding differed in the
+// full corpus. Always run these even under the sampled Bazel configuration.
+#[test]
+fn checked_package_refusals_agree_on_both_inputs() {
+    const PACKAGES: &[(&str, &str)] = &[
+        (
+            "tests/fixtures/packages/accept/tensor_traits_across_modules",
+            "ChunkSeq::try_copy_from",
+        ),
+        ("packages/vesper-egraph", "ChunkSeq::try_read_u64_le"),
+        ("packages/vesper-ffi-lowering", "ChunkSeq::try_read_u64_le"),
+        (
+            "crates/vesper-port-harness/tests/stage2_executable/checked_wide",
+            "128",
+        ),
+        (
+            "crates/vesper-port-harness/tests/stage2_executable/wide_rotations",
+            "128",
+        ),
+    ];
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(|| {
+            for &(path, operation) in PACKAGES {
+                let world = Package::load(path).world;
+                let expected = rust_module_text(&world);
+                assert!(
+                    expected.starts_with("error: ") && expected.contains(operation),
+                    "{path}: {expected}"
+                );
+                let encoded = vesper_module_text(&world, true).expect("encode checked package");
+                assert_eq!(exact_difference(&expected, &encoded), None, "{path}");
+                let input = lowering_input_full(&world).expect("encode package lowering");
+                let lowered = module_from_lowering_entry(true).text(&input);
+                assert_eq!(exact_difference(&expected, &lowered), None, "{path}");
+            }
+            // The module can refuse an earlier declaration and hide a
+            // structured body that incorrectly turns raw bytes into text.
+            let world = Package::load(
+                "crates/vesper-port-harness/tests/stage2_executable/byte_literal_surface",
+            )
+            .world;
+            let expected = rust_structured_text(&world);
+            assert!(expected.contains("error: byte strings are unsupported in Lean extraction"));
+            let actual = vesper_structured_text(&world, true).expect("encode byte string");
+            assert_eq!(exact_difference(&expected, &actual), None);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 fn lift_closures_entry(optimize: bool) -> &'static Entry {
@@ -1555,29 +1544,6 @@ fn vesper_lifted_closures_text(world: &World, optimize: bool) -> Option<String> 
     let reference = vesper::ir::lower_world(world);
     let (input, _) = ir_lower_words::lower_input(world, &reference)?;
     Some(lift_closures_entry(optimize).text(&input))
-}
-
-#[test]
-fn lifted_closures_match_rust_on_the_corpus() {
-    let mut compared = 0usize;
-    let mut closures = 0usize;
-    let bad = differential(
-        "lean closure lift",
-        |c| {
-            let text = rust_lifted_closures_text(&c.world);
-            closures += text.lines().count();
-            text
-        },
-        |c| match vesper_lifted_closures_text(&c.world, true) {
-            Some(text) => {
-                compared += 1;
-                text
-            }
-            None => rust_lifted_closures_text(&c.world),
-        },
-    );
-    eprintln!("lean closure lift: {compared} worlds compared, {closures} lifted closures");
-    assert_eq!(bad, 0, "lifted closure mismatches on the corpus");
 }
 
 fn fns_from_lowering_entry(optimize: bool) -> &'static Entry {
@@ -1632,24 +1598,6 @@ fn vesper_fns_summary_text(world: &World, optimize: bool) -> Option<String> {
     let reference = vesper::ir::lower_world(world);
     let (input, _) = ir_lower_words::lower_input(world, &reference)?;
     Some(fns_from_lowering_entry(optimize).text(&input))
-}
-
-#[test]
-fn fns_from_lowering_match_rust_on_the_corpus() {
-    let mut compared = 0usize;
-    let bad = differential(
-        "lean fns from lowering",
-        |c| rust_fns_summary_text(&c.world),
-        |c| match vesper_fns_summary_text(&c.world, true) {
-            Some(text) => {
-                compared += 1;
-                text
-            }
-            None => rust_fns_summary_text(&c.world),
-        },
-    );
-    eprintln!("lean fns from lowering: {compared} worlds compared");
-    assert_eq!(bad, 0, "fns_from_lowering mismatches on the corpus");
 }
 
 fn module_from_lowering_entry(optimize: bool) -> &'static Entry {
@@ -1715,6 +1663,37 @@ fn lowering_input_full(world: &World) -> Option<Vec<u8>> {
 }
 
 #[test]
+fn decreasing_and_combined_contract_reports_match_on_both_inputs() {
+    std::thread::Builder::new()
+        .stack_size(EXTRACTOR_STACK_BYTES)
+        .spawn(|| {
+            let refinement = lean_refinement::declarations() + lean_refinement::MAIN;
+            for source in [
+                refinement.as_str(),
+                include_str!("fixtures/lean_extract/decreases.ves"),
+                include_str!("fixtures/lean_extract/combined_contracts.ves"),
+                include_str!("fixtures/lean_extract/recursive_callbacks.ves"),
+                include_str!("fixtures/lean_extract/recursion.ves"),
+            ] {
+                let parsed = vesper::parser::parse(source);
+                assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+                let checked = vesper::check::check(&parsed.module);
+                assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+                let expected = rust_module_text(&checked.world);
+                assert!(!expected.starts_with("error:"), "{expected}");
+                let input = lowering_input_full(&checked.world).expect("encode checked lowering");
+                let driver = module_from_lowering_entry(true).text(&input);
+                assert_eq!(exact_difference(&expected, &driver), None);
+                let port = vesper_module_text(&checked.world, true).expect("encode checked world");
+                assert_eq!(exact_difference(&expected, &port), None);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn residual_callback_module_from_lowering_matches_rust() {
     std::thread::Builder::new()
         .stack_size(EXTRACTOR_STACK_BYTES)
@@ -1738,9 +1717,9 @@ fn compare_residual_callback_from_lowering() {
         let rust = rust_module_text(&checked.world);
         assert!(rust.contains("$generator_invoke_"), "{rust}");
         let port = module_from_lowering_entry(true).text(&input);
-        assert_eq!(first_difference(&rust, &port), None);
+        assert_eq!(exact_difference(&rust, &port), None);
         let port = vesper_module_text(&checked.world, true).expect("encode checked callback frame");
-        assert_eq!(first_difference(&rust, &port), None);
+        assert_eq!(exact_difference(&rust, &port), None);
     }
 }
 
@@ -1752,12 +1731,11 @@ fn modules_from_lowering_match_rust_on_test_sources() {
     let mut compared = 0usize;
     for (name, world) in &cases {
         let r = rust_module_text(world);
-        let Some(input) = lowering_input_full(world) else {
-            continue;
-        };
+        let input =
+            lowering_input_full(world).unwrap_or_else(|| panic!("{name}: unencodable lowering"));
         let v = module_from_lowering_entry(true).text(&input);
         compared += 1;
-        if let Some(d) = first_difference(&r, &v) {
+        if let Some(d) = exact_difference(&r, &v) {
             bad += 1;
             if bad <= 8 {
                 eprintln!("lean module from lowering {name} differs at {d}");

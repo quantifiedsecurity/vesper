@@ -2,22 +2,11 @@ namespace VesperProofs.Recursion
 open Vesper
 
 theorem length_two :
-    «length$fuel» (m := Option) 8 (.Cons 7 (.Cons 8 .Nil)) = some 2 := by
+    Vesper.length (.Cons 7 (.Cons 8 .Nil)) = 2 := by
   rfl
 
-/-- Partial correctness by induction on fuel: whenever `drain` returns, it
-returns zero. -/
-theorem drain_returns_zero : ∀ (fuel : Nat) (n r : UInt64),
-    «drain$fuel» (m := Option) fuel n = some r → r = 0 := by
-  intro fuel
-  induction fuel with
-  | zero => intro n r h; simp [«drain$fuel», VesperDiverge.diverge] at h
-  | succ fuel ih =>
-    intro n r h
-    unfold «drain$fuel» at h
-    by_cases z : n = 0
-    · simp [z] at h; exact h.symm
-    · simp [z] at h; exact ih _ _ h
+theorem drain_returns_zero (n : UInt64) : drain n = 0 := by
+  induction n using drain.induct <;> rw [drain] <;> simp_all
 
 theorem countdown_sub (n : UInt64) (positive : n ≠ 0) :
     (n - 1).toNat = n.toNat - 1 := by
@@ -36,37 +25,6 @@ decreasing_by
   have nonzero : n.toNat ≠ 0 := fun h => positive (UInt64.toNat_inj.mp h)
   rw [countdown_sub n positive]
   omega
-
-theorem drain_fuel_step (fuel : Nat) (n : UInt64) :
-    «drain$fuel» (m := Option) (fuel + 1) n =
-      if n = 0 then some 0 else «drain$fuel» (m := Option) fuel (n - 1) := by
-  by_cases done : n = 0 <;> simp [«drain$fuel», done]
-
-theorem drain_fuel_succeeds_iff (fuel : Nat) (n : UInt64) :
-    («drain$fuel» (m := Option) fuel n).isSome ↔ n.toNat < fuel := by
-  induction fuel generalizing n with
-  | zero => simp [«drain$fuel», VesperDiverge.diverge]
-  | succ fuel ih =>
-    rw [drain_fuel_step]
-    by_cases done : n = 0
-    · simp [done]
-    · rw [ite_eq_right done, ih, countdown_sub n done]
-      have nonzero : n.toNat ≠ 0 := fun h => done (UInt64.toNat_inj.mp h)
-      omega
-
-theorem drain_fuel_agrees_with_measure (fuel : Nat) (n : UInt64) (enough : n.toNat < fuel) :
-    «drain$fuel» (m := Option) fuel n = some (drainMeasured n) := by
-  induction fuel generalizing n with
-  | zero => omega
-  | succ fuel ih =>
-    rw [drain_fuel_step, drainMeasured]
-    by_cases done : n = 0
-    · simp [done]
-    · rw [ite_eq_right done, ite_eq_right done]
-      apply ih
-      rw [countdown_sub n done]
-      have nonzero : n.toNat ≠ 0 := fun h => done (UInt64.toNat_inj.mp h)
-      omega
 
 theorem drain_state_fuel_step (fuel : Nat) (n : UInt64) :
     «drain_state$fuel» (m := Option) (fuel + 1) n =
@@ -97,16 +55,10 @@ theorem drain_state_fuel_exact (fuel : Nat) (n : UInt64) :
         omega
       simp only [bound]
 
-/-- Mutual recursion: the companions decide parity on small inputs. -/
-theorem parity : «is_even$fuel» (m := Option) 20 10 = some true ∧
-    «is_odd$fuel» (m := Option) 20 7 = some true := by
-  constructor <;> rfl
+theorem parity : is_even 10 = true ∧ is_odd 7 = true := by
+  simp [is_even, is_odd]
 
-/-- Running out of fuel is divergence, never a fabricated result. -/
-theorem no_fuel (n : UInt64) : «drain$fuel» (m := Option) 0 n = none := by
-  rfl
-
-theorem main_value : «main$fuel» (m := Option) 8 = some 2 := by
+theorem main_value : Vesper.main = 2 := by
   rfl
 
 end VesperProofs.Recursion

@@ -36,6 +36,13 @@ pub fn pairs(
         let (r1, v1, v2, r2) = (rust(), vesper(), vesper(), rust());
         rounds.push((r1 + r2, v1 + v2));
     }
+    print_pairs(workload, &rounds);
+    rounds
+}
+
+/// Emit the same gate format for paired measurements accumulated while
+/// streaming worlds whose combined size exceeds the worker memory budget.
+pub fn print_pairs(workload: &str, rounds: &[(Duration, Duration)]) {
     let line: String = rounds
         .iter()
         .map(|(r, v)| format!(" {}:{}", r.as_nanos().max(1), v.as_nanos().max(1)))
@@ -44,5 +51,4 @@ pub fn pairs(
     // printed `test <name> ... ` without a newline, and the gate reads only
     // lines that start with `flip-gate pairs`.
     println!("\nflip-gate pairs {workload}{line}");
-    rounds
 }

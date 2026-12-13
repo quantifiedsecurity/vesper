@@ -18,6 +18,8 @@ use vesper_loom_cas::{DerivationInputs, Domain, Store, blob_id};
 const MODEL: &str = include_str!("../lean/StylusAndLintSafety.lean");
 const SCHEMA: &str = "vesper.format-proof/1";
 const EXTRACT_SCHEMA: &str = "vesper.verify-extract/1";
+const NATIVE_SCHEMA: &str = "vesper.native-verification/1";
+const STAGE2_CLI: &str = "VESPER_STAGE2_CLI";
 const EXTRACT_BUILDER: &str = "vesper-verify-extract";
 const EXTRACT_BUILDER_VERSION: &str = "1";
 const MAX_INPUT: usize = 128 * 1024;
@@ -34,7 +36,7 @@ const MAX_PATH_BYTES: usize = 4096;
 /// Windows `FILE_FLAG_OPEN_REPARSE_POINT`: open a link itself, not its target.
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const HELP: &str = "Usage: vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract: Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n";
+const HELP: &str = "Usage: vesper verify SOURCE [--json] [--check-stability] [--concolic-ms MS] [--allow-trusted DIGEST ...]\n       vesper verify SOURCE --format [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n       vesper verify SOURCE --extract [--proofs FILE.lean] [--theorem Name ...] [--contract-proof Function=Theorem --contract-witness Function=Theorem ...] [--allow-axiom Name ...] [--olean-store DIR|default] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nBare verify runs the packaged native contract checker via Wasmtime. Set VESPER_STAGE2_CLI to vesper-cli.wasm.\n--format: Kernel-check a formatter document-algebra comment-conservation model with Lean 4.35.0.\n--extract: Extract a Lean 4 proof model from checked .ves source, compile and replay through the Lean 4.35.0 kernel, and audit axioms (sorryAx is always forbidden). Total fuel companions are noncomputable; original recursive executable definitions and their callers are omitted and listed in JSON.\n--proofs joins an explicit Lean proof script containing theorem proofs for the extracted model.\n--theorem selects theorem names to audit (default: theorems discovered in --proofs, or an internal model-compilation witness).\n--contract-proof binds an emitted function contract to a theorem; when used, every emitted contract must be covered. Each binding requires --contract-witness for the generated existential input precondition. This checks model partial correctness and inhabited input preconditions, not termination or native-code correspondence. Explicit contract admission permits only the three standard Lean axioms.\n--allow-axiom permits named axioms such as propext, Quot.sound, or Classical.choice.\n--olean-store stores audited .olean artifacts and compares cache hits with a fresh compilation in a Loom CAS directory (`default` is ~/.vesper/store).\n--emit-lean prints the generated Lean source only after compilation and kernel replay.\n--timeout bounds each Lean process (1 to 300 seconds; default 30).\nThe selected Lean toolchain and artifact parser remain trusted.\n";
 
 #[derive(Debug)]
 pub(crate) struct Failure {
@@ -1490,6 +1492,72 @@ fn execute(options: &Options) -> Result<Vec<u8>, Failure> {
         .map_err(|e| Failure::new("resource", e))?;
     Ok(output.0)
 }
+/// The packaged command owns ordinary source verification, including receipt
+/// replay. Do not synthesize a verdict in the reference compiler. In
+/// particular, a missing component must never look like a failed proof.
+fn native_verify(args: &[String], json: bool) -> Result<(), String> {
+    let unavailable = |reason: String| {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": NATIVE_SCHEMA, "status": "unavailable", "message": reason
+                })
+            );
+        }
+        reason
+    };
+    let component = env::var_os(STAGE2_CLI)
+        .ok_or_else(|| unavailable(format!("set {STAGE2_CLI} to the packaged vesper-cli.wasm")))?;
+    let component =
+        fs::canonicalize(component).map_err(|e| unavailable(format!("{STAGE2_CLI}: {e}")))?;
+    let wasmtime = env::var_os("VESPER_PORT_WASMTIME")
+        .or_else(|| env::var_os("WASMTIME_BIN"))
+        .unwrap_or_else(|| "wasmtime".into());
+    let mut command = Command::new(wasmtime);
+    command.arg("run");
+    // Preserve source paths in diagnostic and replay records. Grant the
+    // component the source directory only, including its sibling modules.
+    let mut options = true;
+    let mut value = false;
+    for arg in args {
+        if value {
+            value = false;
+        } else if options && arg == "--" {
+            options = false;
+        } else if options && arg.starts_with('-') {
+            value = matches!(arg.as_str(), "--allow-trusted" | "--concolic-ms");
+        } else {
+            let source = Path::new(arg);
+            let dir = if source.is_dir() {
+                source
+            } else {
+                source
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+            };
+            if dir.to_string_lossy().contains("::") {
+                return Err(unavailable("unsupported Wasmtime preopen path".into()));
+            }
+            command.arg("--dir").arg(dir);
+            break;
+        }
+    }
+    let status = command
+        .args(["--argv0", "vesper"])
+        .arg(component)
+        .arg("verify")
+        .args(args)
+        .status()
+        .map_err(|e| unavailable(format!("could not run the packaged verifier: {e}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("packaged verifier exited with {status}"))
+    }
+}
+
 pub fn run(args: Vec<String>) -> Result<(), String> {
     if args
         .iter()
@@ -1507,6 +1575,14 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         .iter()
         .take_while(|a| a.as_str() != "--")
         .any(|a| a == "--extract");
+    if !extract
+        && !args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "--format")
+    {
+        return native_verify(&args, json);
+    }
     let result = options(args).and_then(|options| execute(&options));
     match result {
         Ok(output) => io::stdout()

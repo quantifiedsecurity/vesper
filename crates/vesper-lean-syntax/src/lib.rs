@@ -11,6 +11,8 @@
 
 use std::fmt;
 
+const MISSING_BINDER: &str = "missing required binder";
+
 // Generated and committed, but kept outside src/ so formatters, which check
 // every file under src/, never reflow it (see the porting recipe).
 #[cfg(vesper_port)]
@@ -773,6 +775,16 @@ pub enum DefinitionKind {
     Abbrev,
     /// `@[simp] def`: unfolded by `simp` without being named.
     SimpDef,
+    /// The selected binder is an unsigned counter. Lean must check every
+    /// recursive call decreases its natural value, including wraparound.
+    DecreasingDef {
+        parameter: usize,
+        noncomputable: bool,
+    },
+    /// Lean checks strict constructor subterms of the first argument.
+    StructuralDef {
+        noncomputable: bool,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Definition {
@@ -846,6 +858,7 @@ pub enum Declaration {
     Type(TypeDeclaration),
     MutualDefinitions(Vec<Definition>),
     MutualTypes(Vec<TypeDeclaration>),
+    NoncomputableSection(Vec<Declaration>),
     Namespace {
         name: Name,
         declarations: Vec<Declaration>,
@@ -1073,7 +1086,7 @@ impl Printer {
             }
             Term::Lambda { binders, body } | Term::Forall { binders, body } => {
                 if binders.is_empty() {
-                    return Err(Error("lambda/forall requires at least one binder".into()));
+                    return Err(Error(MISSING_BINDER.into()));
                 }
                 let (keyword, separator) = if matches!(value, Term::Lambda { .. }) {
                     ("fun", "=>")
@@ -1337,6 +1350,20 @@ impl Printer {
                     DefinitionKind::PartialDef => "partial def",
                     DefinitionKind::Abbrev => "abbrev",
                     DefinitionKind::SimpDef => "@[simp] def",
+                    DefinitionKind::DecreasingDef {
+                        noncomputable: false,
+                        ..
+                    }
+                    | DefinitionKind::StructuralDef {
+                        noncomputable: false,
+                    } => "def",
+                    DefinitionKind::DecreasingDef {
+                        noncomputable: true,
+                        ..
+                    }
+                    | DefinitionKind::StructuralDef {
+                        noncomputable: true,
+                    } => "noncomputable def",
                 },
                 Self::name(&value.name),
                 Self::binders(&value.binders)?,
@@ -1344,6 +1371,24 @@ impl Printer {
                 Self::term(&value.body)?
             ),
         );
+        if let DefinitionKind::DecreasingDef { parameter, .. } = value.kind {
+            let counter = value
+                .binders
+                .get(parameter)
+                .filter(|b| b.kind == BinderKind::Explicit)
+                .and_then(|b| b.name.as_ref())
+                .ok_or_else(|| Error(MISSING_BINDER.into()))?;
+            Self::line(
+                out,
+                indent,
+                &format!("termination_by {}.toNat", Self::ident(counter)),
+            );
+            Self::line(
+                out,
+                indent,
+                "decreasing_by rw [UInt64.toNat_sub_of_le] <;> simp (config := {zetaDelta := true}) [← UInt64.toNat_inj, UInt64.le_iff_toNat_le] at * <;> omega",
+            );
+        }
         Ok(())
     }
     fn type_declaration(
@@ -1520,6 +1565,13 @@ impl Printer {
                 Self::line(out, indent, "mutual");
                 for value in values {
                     Self::type_declaration(value, indent + 2, out)?;
+                }
+                Self::line(out, indent, "end");
+            }
+            Declaration::NoncomputableSection(declarations) => {
+                Self::line(out, indent, "noncomputable section");
+                for value in declarations {
+                    Self::declaration(value, indent, out)?;
                 }
                 Self::line(out, indent, "end");
             }

@@ -122,33 +122,15 @@ theorem model_matches_extracted (fuel : Nat) (n : UInt64) :
   rw [Vesper.ExtractorSoundness.invocation_correspondence]
   exact source_matches_extracted fuel n
 
-open Vesper.ExtractorSoundness.MeasuredCalls (runFuel runFuel_succ)
-
 /-- The non-tail recursive length function consumes its list and resumes
-the caller with the result of the recursive call. -/
+the caller with the result of the recursive call. Its activation depth is
+the number of constructors. -/
 noncomputable def listRank : Vesper.List → Nat :=
   Vesper.List.rec (motive := fun _ => Nat) 0 (fun _ _ depth => depth + 1)
 
 private noncomputable def listWord : Vesper.List → Value :=
   Vesper.List.rec (motive := fun _ => Value) (.data "List::Nil" [])
     (fun head _ tail => .data "List::Cons" [("head", .word head), ("tail", tail)])
-
-private noncomputable def listBody : Vesper.ExtractorSoundness.MeasuredCalls.ProgramBody listRank UInt64
-  | .Nil => .done 0
-  | .Cons _ tail => .call tail (Nat.lt_succ_self _) (fun len => .done (1 + len))
-
-theorem list_fuel_model (fuel : Nat) (xs : Vesper.List) :
-    Vesper.«length$fuel» (m := Option) fuel xs = runFuel listBody fuel xs := by
-  induction fuel generalizing xs with
-  | zero => rfl
-  | succ fuel ih =>
-    cases xs with
-    | Nil => rfl
-    | Cons head tail =>
-      rw [Vesper.«length$fuel», runFuel_succ]
-      change ((Vesper.«length$fuel» (m := Option) fuel tail).bind (fun n => some (1 + n))) =
-        (runFuel listBody fuel tail).bind (fun n => some (1 + n))
-      rw [ih]
 
 private def lengthResult (len : UInt64) : Result := ⟨.word len, [], []⟩
 
@@ -167,17 +149,22 @@ private theorem bind_list (fuel : Nat) (head : UInt64) (tail : Vesper.List) :
       (listWord (.Cons head tail)) =
     some [("$slot4_head", .word head), ("$slot5_tail", listWord tail)] := rfl
 
+/-- Each activation of the source program costs two steps of fuel and the
+return continuation one more. With enough fuel for every activation the
+source program returns the total extracted `Vesper.length`, and otherwise
+it runs out of fuel. -/
 theorem list_source_matches_extracted (fuel : Nat) (xs : Vesper.List) :
     invoke sourceProgram (2 * fuel + 1) "length" [listWord xs] =
-      (Vesper.«length$fuel» (m := Option) fuel xs).map lengthResult := by
+      if listRank xs < fuel then some (lengthResult (Vesper.length xs)) else none := by
   induction fuel generalizing xs with
-  | zero => cases xs <;> rfl
+  | zero =>
+    rw [ite_eq_right (Nat.not_lt_zero _)]
+    cases xs <;> rfl
   | succ fuel ih =>
     rw [show 2 * (fuel + 1) + 1 = (2 * fuel + 1) + 2 by omega]
     cases xs with
     | Nil => rfl
     | Cons head tail =>
-      rw [Vesper.«length$fuel»]
       change run evalSourceBlock returnValues sourceProgram (fun _ _ => false)
         (2 * fuel + 2) lengthFn 3 ⟨[], [(0, listWord (.Cons head tail))], []⟩ = _
       rw [run_succ]
@@ -190,19 +177,24 @@ theorem list_source_matches_extracted (fuel : Nat) (xs : Vesper.List) :
       change run evalSourceBlock returnValues sourceProgram (fun _ _ => false)
         (2 * fuel + 1) lengthFn 0 ⟨[("l", listWord tail)], [], []⟩ = _ at child
       rw [child]
-      cases Vesper.«length$fuel» (m := Option) fuel tail <;> rfl
+      have rank : listRank (.Cons head tail) = listRank tail + 1 := rfl
+      have total : Vesper.length (.Cons head tail) = 1 + Vesper.length tail := rfl
+      rw [rank, total]
+      by_cases enough : listRank tail < fuel
+      · rw [ite_eq_left enough, ite_eq_left (by omega)]
+        rfl
+      · rw [ite_eq_right enough, ite_eq_right (by omega)]
 
-theorem list_source_agrees_with_measure (fuel : Nat) (xs : Vesper.List)
+theorem list_source_returns_length (fuel : Nat) (xs : Vesper.List)
     (enough : listRank xs < fuel) :
     invoke sourceProgram (2 * fuel + 1) "length" [listWord xs] =
-      (Vesper.ExtractorSoundness.MeasuredCalls.run listBody xs).map lengthResult := by
-  rw [list_source_matches_extracted, list_fuel_model,
-    Vesper.ExtractorSoundness.MeasuredCalls.runFuel_agrees listBody fuel xs enough]
+      some (lengthResult (Vesper.length xs)) := by
+  rw [list_source_matches_extracted, ite_eq_left enough]
 
 theorem list_tree_matches_extracted (fuel : Nat) (xs : Vesper.List) :
     Vesper.ExtractorSoundness.invokeInput sourceTree sourceNames (2 * fuel + 1)
       "length" [listWord xs] =
-      .ok ((Vesper.«length$fuel» (m := Option) fuel xs).map lengthResult) := by
+      .ok (if listRank xs < fuel then some (lengthResult (Vesper.length xs)) else none) := by
   rw [Vesper.ExtractorSoundness.invocation_checked (Validation.input_decoded sourceProgram_validated),
     Vesper.ExtractorSoundness.invocation_correspondence, list_source_matches_extracted]
 

@@ -21,7 +21,8 @@ const NATIVE_VERIFICATION_SCHEMA: &str = "vesper.native-verification/1";
 const STRUCTS: &str = include_str!("../../../tests/fixtures/lean_extract/structs.ves");
 const STRUCTS_PROOFS: &str =
     include_str!("../../../tests/fixtures/lean_extract/structs.proofs.lean");
-const PARTIAL_CONTRACTS: &str = include_str!("../../../tests/fixtures/lean_extract/contracts.ves");
+const RECURSIVE_CONTRACTS: &str =
+    include_str!("../../../tests/fixtures/lean_extract/contracts.ves");
 const TOTAL_CONTRACTS: &str = "\
 fn clamp(x: u64, hi: u64) -> u64 {
     if x > hi { hi } else { x }
@@ -208,21 +209,21 @@ fn help_documents_extract_mode_and_options() {
 }
 
 #[test]
-fn extract_rejects_invalid_flags_and_forbidden_axiom_policies() {
+fn bare_verify_uses_the_native_contract_verifier() {
     let f = Fixture::new(TOTAL_CONTRACTS.as_bytes());
-    let proofs = f.root.join("p.lean");
-    fs::write(&proofs, STRUCTS_PROOFS).unwrap();
-    let store = f.root.join("cas");
-
-    // Bare `vesper verify SOURCE --json` is the native contract verifier (the
-    // default mode), not a formatter-proof or extraction request; it is not
-    // certified here, and its report has its own schema.
     let bare = f.verify(&["--json"]);
     assert_eq!(bare.status.code(), Some(1));
     let bare_json: Value = serde_json::from_slice(&bare.stdout).unwrap();
     assert_eq!(bare_json["schema"], NATIVE_VERIFICATION_SCHEMA);
     assert_ne!(bare_json["status"], "verified");
+}
 
+#[test]
+fn extract_rejects_invalid_flags_and_forbidden_axiom_policies() {
+    let f = Fixture::new(TOTAL_CONTRACTS.as_bytes());
+    let proofs = f.root.join("p.lean");
+    fs::write(&proofs, STRUCTS_PROOFS).unwrap();
+    let store = f.root.join("cas");
     let cases: &[&[&str]] = &[
         &["--format", "--extract", "--json"],
         &["--format", "--proofs", proofs.to_str().unwrap(), "--json"],
@@ -259,6 +260,14 @@ fn extract_rejects_invalid_flags_and_forbidden_axiom_policies() {
             "clamp=Proof.ok",
             "--contract-proof",
             "clamp=Proof.other",
+            "--json",
+        ],
+        &[
+            "--extract",
+            "--contract-witness",
+            "clamp=Proof.input",
+            "--contract-witness",
+            "clamp=Proof.other_input",
             "--json",
         ],
         &["--extract", "--allow-axiom", "sorryAx", "--json"],
@@ -537,8 +546,28 @@ fn actual_lean_extract_verification_contracts_policy_and_olean_cas_roundtrip() {
     assert_eq!(cert2["object_id"], oid1);
     assert_eq!(second_json["audit"]["kernel_replayed"], true);
 
-    // 4. Recursive models use the total projection, with explicit scope.
-    let f_partial = Fixture::new(PARTIAL_CONTRACTS.as_bytes());
+    // 4. A checked measure keeps the executable equations in scope. A
+    // wrapping step that can skip zero still needs the fuel projection.
+    let measured = Fixture::new(RECURSIVE_CONTRACTS.as_bytes());
+    let output = measured.verify(&[
+        "--extract",
+        "--json",
+        "--lean",
+        lean_str,
+        "--timeout",
+        "300",
+    ]);
+    let checked: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{checked}");
+    assert_eq!(checked["scope"], "source_lean_extraction");
+    assert_eq!(checked["totality"]["countdown"], "total");
+    assert_eq!(
+        checked["omitted_executable_definitions"],
+        serde_json::json!([])
+    );
+    assert_eq!(checked["audit"]["kernel_replayed"], true);
+    let unmeasured = RECURSIVE_CONTRACTS.replace("wrapping_sub(n, 1)", "wrapping_sub(n, 2)");
+    let f_partial = Fixture::new(unmeasured.as_bytes());
     let projected = f_partial.verify(&[
         "--extract",
         "--json",
@@ -1273,6 +1302,108 @@ fn multi_fail_contract_admission_checks_tagged_model_results() {
         serde_json::json!({"choose": "choose_input"})
     );
     let wrong = Fixture::new(source.replace("else { n }", "else { 0 }").as_bytes());
+    reject_json(wrong.verify(&args), Some("compile"));
+}
+
+#[test]
+fn combined_contracts_check_both_witnesses_and_reject_a_missing_write() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(lean) = lean() else { return };
+    let source = include_str!("../../../tests/fixtures/lean_extract/combined_contracts.ves");
+    let f = Fixture::new(source.as_bytes());
+    let proofs = f.root.join("combined.lean");
+    fs::write(
+        &proofs,
+        include_str!("../../../tests/fixtures/lean_extract/combined_contracts.proofs.lean"),
+    )
+    .unwrap();
+    let args = [
+        "--extract",
+        "--proofs",
+        proofs.to_str().unwrap(),
+        "--contract-proof",
+        "bump=VesperProofs.CombinedContracts.bump_contract",
+        "--contract-witness",
+        "bump=VesperProofs.CombinedContracts.bump_input",
+        "--contract-proof",
+        "settle=VesperProofs.CombinedContracts.settle_contract",
+        "--contract-witness",
+        "settle=VesperProofs.CombinedContracts.settle_input",
+        "--allow-axiom",
+        "propext",
+        "--allow-axiom",
+        "Classical.choice",
+        "--allow-axiom",
+        "Quot.sound",
+        "--lean",
+        lean.to_str().unwrap(),
+        "--timeout",
+        "300",
+        "--json",
+    ];
+    let output = f.verify(&args);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["audit"]["kernel_replayed"], true);
+    for function in ["bump", "settle"] {
+        assert_eq!(
+            report["checked_contracts"][function],
+            format!("VesperProofs.CombinedContracts.{function}_contract")
+        );
+        assert_eq!(
+            report["checked_preconditions"][function],
+            format!("VesperProofs.CombinedContracts.{function}_input")
+        );
+    }
+    for mutant in [
+        source.replace("cell.tag = updated;", ""),
+        source.replace("wrapping_add(count, 1)", "wrapping_add(count, 2)"),
+    ] {
+        assert_ne!(mutant, source);
+        reject_json(
+            Fixture::new(mutant.as_bytes()).verify(&args),
+            Some("compile"),
+        );
+    }
+}
+
+#[test]
+fn recursive_callbacks_keep_distinct_fail_labels_in_proofs() {
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(lean) = lean() else { return };
+    let source = include_str!("../../../tests/fixtures/lean_extract/recursive_callbacks.ves");
+    let f = Fixture::new(source.as_bytes());
+    let proofs = f.root.join("recursive-callbacks.lean");
+    fs::write(
+        &proofs,
+        include_str!("../../../tests/fixtures/lean_extract/recursive_callbacks.proofs.lean"),
+    )
+    .unwrap();
+    let args = [
+        "--extract",
+        "--proofs",
+        proofs.to_str().unwrap(),
+        "--contract-proof",
+        "bounce=VesperProofs.RecursiveCallbacks.bounce_contract",
+        "--contract-witness",
+        "bounce=VesperProofs.RecursiveCallbacks.bounce_input",
+        "--allow-axiom",
+        "propext",
+        "--allow-axiom",
+        "Classical.choice",
+        "--allow-axiom",
+        "Quot.sound",
+        "--lean",
+        lean.to_str().unwrap(),
+        "--timeout",
+        "300",
+        "--json",
+    ];
+    let output = f.verify(&args);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["audit"]["kernel_replayed"], true);
+    let wrong = Fixture::new(source.replace("left.raise(7)", "right.raise(7)").as_bytes());
     reject_json(wrong.verify(&args), Some("compile"));
 }
 

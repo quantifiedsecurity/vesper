@@ -274,8 +274,9 @@ fn known_type(t: &Type) -> bool {
 /// `simp only [Vesper.«$arith_simps»]`. Keep it structured and free of custom
 /// attribute initializers so the same module still passes artifact replay.
 fn arithmetic_simp_bundle() -> Result<Declaration, String> {
+    const WORDS: [(u32, &str); 4] = [(8, "UInt8"), (16, "UInt16"), (32, "UInt32"), (64, "UInt64")];
     let mut rules = Vec::new();
-    for (width, kind) in [(8, "UInt8"), (16, "UInt16"), (32, "UInt32"), (64, "UInt64")] {
+    for (width, kind) in WORDS {
         let x = named("x");
         let y = named("y");
         let nat = |value| app(global(&[kind, "toNat"]), [value]);
@@ -305,6 +306,8 @@ fn arithmetic_simp_bundle() -> Result<Declaration, String> {
             (BinaryOp::Add, "toNat_add"),
             (BinaryOp::Sub, "toNat_sub"),
             (BinaryOp::Mul, "toNat_mul"),
+            (BinaryOp::Div, "toNat_div"),
+            (BinaryOp::Mod, "toNat_mod"),
         ] {
             let result = if op == BinaryOp::Sub {
                 Term::binary(
@@ -318,7 +321,13 @@ fn arithmetic_simp_bundle() -> Result<Declaration, String> {
             let proposition = Term::binary(
                 BinaryOp::Eq,
                 nat(Term::binary(op, x.clone(), y.clone())),
-                Term::binary(BinaryOp::Mod, result, modulus()),
+                // Quotient and remainder already fit. This includes Lean's
+                // total word operations at zero, independent of Vesper's guards.
+                if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                    result
+                } else {
+                    Term::binary(BinaryOp::Mod, result, modulus())
+                },
             );
             let binders = vec![
                 explicit(fixed("x"), global(&[kind])),
@@ -346,14 +355,107 @@ fn arithmetic_simp_bundle() -> Result<Declaration, String> {
             },
             lambda(binders, global(&[kind, "toNat_ofNat"])),
         ));
+        let one_word = |proposition, proof| {
+            let binders = vec![explicit(fixed("x"), global(&[kind]))];
+            (
+                Term::Forall {
+                    binders: binders.clone(),
+                    body: Box::new(proposition),
+                },
+                lambda(binders, proof),
+            )
+        };
+        rules.push(one_word(
+            Term::binary(BinaryOp::Lt, nat(x.clone()), modulus()),
+            app(global(&[kind, "toNat_lt"]), [x.clone()]),
+        ));
+        rules.push(one_word(
+            Term::binary(
+                BinaryOp::Eq,
+                app(global(&[kind, "ofNat"]), [nat(x.clone())]),
+                x.clone(),
+            ),
+            global(&[kind, "ofNat_toNat"]),
+        ));
+        for (target_width, target) in WORDS {
+            if width == target_width {
+                continue;
+            }
+            let cast = app(global(&[kind, &format!("to{target}")]), [x.clone()]);
+            let converted = app(global(&[target, "toNat"]), [cast]);
+            let mut value = nat(x.clone());
+            if width > target_width {
+                value = Term::binary(
+                    BinaryOp::Mod,
+                    value,
+                    Term::Nat((1u128 << target_width).into()),
+                );
+            }
+            rules.push(one_word(
+                Term::binary(BinaryOp::Eq, converted, value),
+                app(global(&[kind, &format!("toNat_to{target}")]), [x.clone()]),
+            ));
+        }
     }
-    let (mut proposition, mut proof) = rules.pop().expect("fixed nonempty arithmetic rules");
+    simp_bundle("$arith_simps", rules)
+}
+
+/// State travels as the second component of a pair. The fuel projection
+/// distinguishes divergence (none) from both kinds of completed action.
+fn model_simp_bundle() -> Result<Declaration, String> {
+    let mut rules = Vec::new();
+    let mut equation = |params: &[(&str, &str)], left: Term, right: Term| {
+        let mut binders = vec![implicit("A", type0()), implicit("E", type0())];
+        binders.extend(
+            params
+                .iter()
+                .map(|(name, ty)| explicit(fixed(name), named(ty))),
+        );
+        rules.push((
+            Term::Forall {
+                binders: binders.clone(),
+                body: Box::new(Term::binary(BinaryOp::Eq, left.clone(), right)),
+            },
+            lambda(binders, app(global(&["Eq", "refl"]), [left])),
+        ));
+    };
+    for (field, value) in [("fst", "a"), ("snd", "e")] {
+        equation(
+            &[("a", "A"), ("e", "E")],
+            app(
+                global(&["Prod", field]),
+                [tuple_term(&[named("a"), named("e")])],
+            ),
+            named(value),
+        );
+    }
+    for (action, constructor, value, ty) in [
+        (["Pure", "pure"], "ok", "a", "A"),
+        (["MonadExcept", "throw"], "error", "e", "E"),
+    ] {
+        let model = app(
+            global(&["ExceptT"]),
+            [named("E"), global(&["Option"]), named("A")],
+        );
+        let computation = ascribe(app(global(&action), [named(value)]), model);
+        let result = app(global(&["Except", constructor]), [named(value)]);
+        equation(
+            &[(value, ty)],
+            app(global(&["ExceptT", "run"]), [computation]),
+            app(global(&["Option", "some"]), [result]),
+        );
+    }
+    simp_bundle("$model_simps", rules)
+}
+
+fn simp_bundle(name: &str, mut rules: Vec<(Term, Term)>) -> Result<Declaration, String> {
+    let (mut proposition, mut proof) = rules.pop().expect("nonempty set of generated rules");
     while let Some((next, evidence)) = rules.pop() {
         proposition = Term::binary(BinaryOp::And, next, proposition);
         proof = app(global(&["And", "intro"]), [evidence, proof]);
     }
     Ok(Declaration::Theorem {
-        name: source_name("$arith_simps")?,
+        name: source_name(name)?,
         binders: vec![],
         proposition,
         proof,
@@ -436,6 +538,7 @@ fn prelude() -> Result<Vec<Declaration>, String> {
         kind: DefinitionKind::Def,
     }));
     declarations.push(arithmetic_simp_bundle()?);
+    declarations.push(model_simp_bundle()?);
     declarations.push(Declaration::Definition(Definition {
         name: source_name("$arithmetic_semantics")?,
         binders: vec![],
@@ -635,8 +738,8 @@ pub fn extract(world: &World) -> Result<String, String> {
 
 /// The swappable text extraction behind [`extract`] (self-hosting SH5 lane
 /// 18, #1341). `@vesper/lean-extract` (packages/vesper-lean-extract)
-/// builds the same text; the hybrid's `lean_extract` swap installs it, and
-/// tests/self_host_lean_extract.rs compares the two on the corpus.
+/// builds the same text. This is the original hybrid swap boundary. The
+/// Stage 2 driver now calls the Vesper extractor directly on checked lowering.
 #[derive(Clone, Copy)]
 pub struct LeanExtractTable {
     /// [`extract`].
@@ -943,6 +1046,14 @@ pub fn extract_report(world: &World) -> Result<Extraction, ExtractError> {
         let Some(lowered) = program.functions.get(&f.name) else {
             continue;
         };
+        // Keep the guard and the recursive edge in one definition. Splitting
+        // them across mutually recursive CFG blocks loses the path hypothesis.
+        if let Some(kind) = termination_kind(world, f) {
+            let mut definition = Generator::new(world, global(&["Id"])).function(f)?;
+            definition.kind = kind;
+            functions.push((f.name.clone(), definition));
+            continue;
+        }
         if let Some(nodes) = crate::lean_ir::extract_function_nodes(world, lowered) {
             for node in nodes? {
                 match node {
@@ -978,6 +1089,7 @@ pub fn extract_report(world: &World) -> Result<Extraction, ExtractError> {
     let ordered = order_definitions(functions, DefinitionKind::PartialDef);
     let family = std::rc::Rc::new(ordered.recursive_reach);
     let mut proof_declarations = declarations.clone();
+    let mut has_measure = false;
     let mut omitted_executable_definitions = vec![];
     for declaration in &ordered.declarations {
         let definitions = match declaration {
@@ -1004,6 +1116,23 @@ pub fn extract_report(world: &World) -> Result<Extraction, ExtractError> {
                         .join(".")
                 )
             }));
+        } else if definitions.iter().any(|d| measured(d.kind)) {
+            // Suppress the compiler's auxiliary unsafe recursion in the
+            // audited projection while retaining the identical equation.
+            has_measure = true;
+            let mut audited = definitions.to_vec();
+            for d in &mut audited {
+                match &mut d.kind {
+                    DefinitionKind::DecreasingDef { noncomputable, .. }
+                    | DefinitionKind::StructuralDef { noncomputable } => *noncomputable = true,
+                    _ => unreachable!("termination must cover every member"),
+                }
+            }
+            proof_declarations.push(if audited.len() == 1 {
+                Declaration::Definition(audited.pop().unwrap())
+            } else {
+                Declaration::MutualDefinitions(audited)
+            });
         } else {
             proof_declarations.push(declaration.clone());
         }
@@ -1096,6 +1225,11 @@ pub fn extract_report(world: &World) -> Result<Extraction, ExtractError> {
         })
     };
     let module = make_module(declarations)?;
+    // Callers of measured functions may themselves be abbreviations or
+    // simp definitions. Preserve those attributes in the proof projection.
+    if has_measure {
+        proof_declarations = vec![Declaration::NoncomputableSection(proof_declarations)];
+    }
     let proof_module = make_module(proof_declarations)?;
     omitted_executable_definitions.sort();
     Ok(Extraction {
@@ -1286,6 +1420,187 @@ pub struct Extraction {
     pub contracts: Vec<String>,
 }
 
+fn measured(kind: DefinitionKind) -> bool {
+    matches!(
+        kind,
+        DefinitionKind::DecreasingDef { .. } | DefinitionKind::StructuralDef { .. }
+    )
+}
+
+fn empty_block_tail(e: &Expr) -> Option<&Expr> {
+    match &e.kind {
+        ExprKind::Block { statements, tail } if statements.is_empty() => tail.as_deref(),
+        _ => None,
+    }
+}
+
+fn direct_call(e: &Expr) -> Option<(&str, &[Arg])> {
+    let ExprKind::Call { callee, args, .. } = &e.kind else {
+        return None;
+    };
+    let ExprKind::Name(name) = &callee.kind else {
+        return None;
+    };
+    Some((name, args))
+}
+
+/// A pure forwarder of the form `apply(f, x, y) { f(x, y) }` neither
+/// stores the callback nor observes its result. Beta-reduce only when all
+/// inputs occur exactly once in order. This lets a diverging callback stay
+/// in the companion monad without pretending it is a total pure function.
+fn forwards_once(f: &Function) -> bool {
+    let Some((callback, parameters)) = f.params.split_first() else {
+        return false;
+    };
+    if effectful_function(f)
+        || !f.generics.is_empty()
+        || !matches!(callback.ty, Type::Function { .. })
+        || f.params
+            .iter()
+            .any(|p| p.pass == Pass::Inout || !p.projections.is_empty())
+    {
+        return false;
+    }
+    let Some((name, args)) = f
+        .body
+        .as_ref()
+        .and_then(empty_block_tail)
+        .and_then(direct_call)
+    else {
+        return false;
+    };
+    name == callback.name
+        && args.len() == parameters.len()
+        && args
+            .iter()
+            .zip(parameters)
+            .all(|(arg, p)| matches!(&arg.expr.kind, ExprKind::Name(n) if *n == p.name))
+}
+
+const WRAPPING_SUM: &str = "wrapping_add";
+const COUNT_TYPE: &str = "u64";
+
+/// A structural fold may recur only on direct constructor fields bound
+/// by the current arm. In particular a wildcard or the whole input is
+/// never evidence of descent. Lean checks the resulting recursor too.
+fn structural_fold(f: &Function) -> bool {
+    let [param] = f.params.as_slice() else {
+        return false;
+    };
+    if param.pass == Pass::Inout || f.result.name() != COUNT_TYPE {
+        return false;
+    }
+    let Some(ExprKind::Match { value, arms }) =
+        f.body.as_ref().and_then(empty_block_tail).map(|e| &e.kind)
+    else {
+        return false;
+    };
+    if !matches!(&value.kind, ExprKind::Name(n) if *n == param.name) {
+        return false;
+    }
+    fn fold_term(e: &Expr, f: &Function, p: &Pattern, recurs: &mut bool) -> bool {
+        if matches!(e.kind, ExprKind::Literal(Literal::Int(_))) {
+            return true;
+        }
+        match direct_call(e) {
+            Some((WRAPPING_SUM, [x, y])) => {
+                fold_term(&x.expr, f, p, recurs) && fold_term(&y.expr, f, p, recurs)
+            }
+            Some((name, [arg])) if name == f.name => {
+                let (PatternKind::Constructor { fields, .. }, ExprKind::Name(n)) =
+                    (&p.kind, &arg.expr.kind)
+                else {
+                    return false;
+                };
+                *recurs = true;
+                fields
+                    .iter()
+                    .any(|(_, sub)| matches!(&sub.kind, PatternKind::Bind(field) if field == n))
+            }
+            _ => false,
+        }
+    }
+    let mut recurs = false;
+    arms.iter().all(|(p, e)| fold_term(e, f, p, &mut recurs)) && recurs
+}
+
+fn termination_kind(world: &World, f: &Function) -> Option<DefinitionKind> {
+    if !f.generics.is_empty() || effectful_function(f) {
+        return None;
+    }
+    if structural_fold(f) {
+        return Some(DefinitionKind::StructuralDef {
+            noncomputable: false,
+        });
+    }
+    let (parameter, callee) = decreasing_edge(f)?;
+    // A cycle must close on the same measure. A nonrecursive forwarder
+    // needs no annotation, and a mixed cycle must keep its fuel projection.
+    if callee != f.name {
+        let peer = world.functions.get(callee)?;
+        if decreasing_edge(peer)? != (parameter, f.name.as_str()) {
+            return None;
+        }
+    }
+    Some(DefinitionKind::DecreasingDef {
+        parameter,
+        noncomputable: false,
+    })
+}
+
+/// Check the entire recursive edge, including all non-measure arguments.
+fn decreasing_edge(f: &Function) -> Option<(usize, &str)> {
+    const BOOLEAN_TYPE: &str = "bool";
+    const SUB: &str = "wrapping_sub";
+    const MUL: &str = "wrapping_mul";
+    const ZERO_TEST: &str = "==";
+
+    fn scalar(f: &Function, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Name(n) => f.params.iter().any(|p| p.name == *n),
+            ExprKind::Literal(Literal::Int(_) | Literal::Bool(_)) => true,
+            _ => matches!(direct_call(e), Some((WRAPPING_SUM | SUB | MUL, [x, y]))
+                if scalar(f, &x.expr) && scalar(f, &y.expr)),
+        }
+    }
+    if !f.generics.is_empty()
+        || effectful_function(f)
+        || !matches!(f.result.name(), COUNT_TYPE | BOOLEAN_TYPE)
+        || f.params
+            .iter()
+            .any(|p| p.pass != Pass::In || p.ty.name() != COUNT_TYPE)
+    {
+        return None;
+    }
+    let ExprKind::If {
+        condition,
+        then,
+        otherwise: Some(otherwise),
+    } = &empty_block_tail(f.body.as_ref()?)?.kind
+    else {
+        return None;
+    };
+    let ExprKind::Binary(op, lhs, rhs) = &condition.kind else {
+        return None;
+    };
+    let ExprKind::Name(counter) = &lhs.kind else {
+        return None;
+    };
+    let parameter = f.params.iter().position(|p| p.name == *counter)?;
+    let (name, args) = direct_call(empty_block_tail(otherwise)?)?;
+    let (SUB, [from, by]) = direct_call(&args.get(parameter)?.expr)? else {
+        return None;
+    };
+    (op == ZERO_TEST
+        && matches!(rhs.kind, ExprKind::Literal(Literal::Int(0)))
+        && scalar(f, empty_block_tail(then)?)
+        && args.len() == f.params.len()
+        && matches!(&from.expr.kind, ExprKind::Name(n) if n == counter)
+        && matches!(by.expr.kind, ExprKind::Literal(Literal::Int(1)))
+        && args.iter().all(|arg| scalar(f, &arg.expr)))
+    .then_some((parameter, name))
+}
+
 struct Ordered {
     declarations: Vec<Declaration>,
     /// Owners of definitions in, or reaching, a recursive group.
@@ -1318,7 +1633,11 @@ fn order_definitions(definitions: Vec<(String, Definition)>, recursive: Definiti
     for mut group in petgraph::algo::tarjan_scc(&graph) {
         group.sort_unstable();
         let cyclic = group.len() > 1 || graph.contains_edge(group[0], group[0]);
-        let reaches = cyclic
+        let terminating = cyclic
+            && group
+                .iter()
+                .all(|&i| measured(slots[i].as_ref().unwrap().1.kind));
+        let reaches = (cyclic && !terminating)
             || group
                 .iter()
                 .any(|&i| graph.neighbors(i).any(|j| tainted.contains(&j)));
@@ -1330,12 +1649,16 @@ fn order_definitions(definitions: Vec<(String, Definition)>, recursive: Definiti
             tainted.extend(group.iter().copied());
             recursive_reach.extend(members.iter().map(|(o, _)| o.clone()));
         }
-        if cyclic {
+        if terminating && members.len() == 1 {
+            declarations.push(Declaration::Definition(
+                members.into_iter().next().unwrap().1,
+            ));
+        } else if cyclic {
             declarations.push(Declaration::MutualDefinitions(
                 members
                     .into_iter()
                     .map(|(_, d)| Definition {
-                        kind: recursive,
+                        kind: if terminating { d.kind } else { recursive },
                         ..d
                     })
                     .collect(),
@@ -2976,10 +3299,15 @@ impl Generator<'_> {
         } else {
             result
         };
+        // Matching a mutable copy loses the constructor's connection to the
+        // original argument. A checked fold has no writes to that argument.
+        let direct_scrutinee = !effectful && f.generics.is_empty() && structural_fold(f);
         let mut out = vec![];
         for p in &f.params {
             let lean = ident(&p.name)?;
-            let_local(&mut out, lean.clone(), reference(&lean), None, true);
+            if !direct_scrutinee {
+                let_local(&mut out, lean.clone(), reference(&lean), None, true);
+            }
             self.declare_as(&p.name, p.ty.clone(), lean);
         }
         // Track the parameters by binding identity: a shadowing local of the
@@ -3086,46 +3414,62 @@ impl Generator<'_> {
                         &local.ty,
                         local.depth,
                     )?
-                } else if self.in_family(n) {
-                    let f = &self.world.functions[n];
-                    if !effectful_function(f)
-                        || !f.generics.is_empty()
-                        || self.monad == global(&["Id"])
-                        || function_requirements(f).iter().any(|e| e.label.is_some())
-                    {
-                        return Err(format!(
-                            "a fuel companion cannot pass the recursive function '{n}' as a value unless it is effectful, non-generic, unlabeled and in a monadic context"
-                        ));
+                } else if let Some(f) = self.world.functions.get(n) {
+                    let recursive = self.in_family(n);
+                    let mut arguments = Vec::new();
+                    if recursive {
+                        if !effectful_function(f)
+                            || self.monad == global(&["Id"])
+                            || takes_sync(self.world, f)
+                        {
+                            return Err(format!(
+                                "a fuel companion cannot pass the recursive function '{n}' as a value without a monadic callback type and a closed state frame"
+                            ));
+                        }
+                        arguments.push(Argument::Named {
+                            name: fixed(FUEL),
+                            value: named(FUEL),
+                        });
                     }
-                    // Its callback type already returns m A. Capture the
-                    // predecessor fuel while preserving that monadic type.
-                    let arguments = vec![Argument::Named {
-                        name: fixed(FUEL),
-                        value: named(FUEL),
-                    }];
-                    let value = Term::App {
-                        function: Box::new(Term::Ref(fuel_name(n)?)),
-                        arguments,
+                    // Bind labeled dictionaries before storing a closure. Type
+                    // class search alone conflates distinct equal-payload Fail
+                    // instances. Generic types are inferred from the callback.
+                    for (index, req) in function_requirements(f).iter().enumerate() {
+                        if let Some(label) = &req.label {
+                            let evidence = self.caps.get(label).ok_or_else(|| {
+                                format!("missing lexical capability '{label}' for function value")
+                            })?;
+                            arguments.push(Argument::Named {
+                                name: ident(&format!("$cap{index}"))?,
+                                value: self.evidence(evidence)?,
+                            });
+                        }
+                    }
+                    let callee = if recursive {
+                        Term::Ref(fuel_name(n)?)
+                    } else {
+                        source_ref(n)?
+                    };
+                    let value = if arguments.is_empty() {
+                        callee
+                    } else {
+                        Term::App {
+                            function: Box::new(callee),
+                            arguments,
+                        }
                     };
                     if f.params.is_empty() {
-                        lambda(vec![explicit(fixed("$unit"), global(&["Unit"]))], value)
+                        lambda(
+                            vec![Binder {
+                                name: recursive.then(|| fixed("$unit")),
+                                ty: Box::new(global(&["Unit"])),
+                                kind: BinderKind::Explicit,
+                            }],
+                            value,
+                        )
                     } else {
                         value
                     }
-                } else if self
-                    .world
-                    .functions
-                    .get(n)
-                    .is_some_and(|f| f.params.is_empty())
-                {
-                    lambda(
-                        vec![Binder {
-                            name: None,
-                            ty: Box::new(global(&["Unit"])),
-                            kind: BinderKind::Explicit,
-                        }],
-                        source_ref(n)?,
-                    )
                 } else {
                     source_ref(n)?
                 }
@@ -3157,7 +3501,12 @@ impl Generator<'_> {
                             .map(|((n, _), v)| Ok((ident(n)?, v)))
                             .collect::<Result<Vec<_>, String>>()?,
                     },
-                    source_ref(n)?,
+                    // A generic record literal needs its instantiated result
+                    // type even when the surrounding do binding is annotated.
+                    match self.type_of(e) {
+                        Some(t @ Type::Named(_, _)) => self.ty(&t)?,
+                        _ => source_ref(n)?,
+                    },
                 )
             }
             ExprKind::Field(base, n) => {
@@ -3821,6 +4170,21 @@ impl Generator<'_> {
             .functions
             .get(n)
             .ok_or_else(|| format!("unknown Lean callee {n}"))?;
+        if self.fuel.is_some()
+            && !self.in_family(n)
+            && let Some((callback, rest)) = args.split_first()
+            && let ExprKind::Name(target) = &callback.expr.kind
+            && !self.scope.contains_key(target)
+            && self.in_family(target)
+            && let Some(recursive) = self.world.functions.get(target)
+            && !effectful_function(recursive)
+            && recursive.generics.is_empty()
+            && recursive.params.len() == rest.len()
+            && recursive.params.iter().all(|p| p.pass != Pass::Inout)
+            && forwards_once(f)
+        {
+            return self.call(e, &callback.expr, rest, out);
+        }
         let solved = self.world.calls.get(&(e.span.start, e.span.end)).cloned();
         let mut evidence_args = vec![];
         for (index, req) in function_requirements(f).iter().enumerate() {

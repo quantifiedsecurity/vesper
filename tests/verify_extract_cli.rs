@@ -177,6 +177,49 @@ fn reject_json(out: Output, expected_stage: Option<&str>) {
     }
 }
 
+const STAGE2_CLI: &str = "VESPER_STAGE2_CLI";
+const NATIVE_SCHEMA: &str = "vesper.native-verification/1";
+const NATIVE_INC: &str = "fn inc(x: u64) -> u64
+ensures result == wrapping_add(x, 1)
+{ wrapping_add(x, 1) }";
+
+#[test]
+fn bare_verify_distinguishes_missing_component_from_a_failed_contract() {
+    let f = Fixture::new(NATIVE_INC.as_bytes());
+    let out = run(Command::new(binary())
+        .env_remove(STAGE2_CLI)
+        .arg("verify")
+        .arg(&f.source)
+        .arg("--json"));
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["schema"], NATIVE_SCHEMA);
+    assert_eq!(report["status"], "unavailable");
+    assert!(report["message"].as_str().unwrap().contains(STAGE2_CLI));
+}
+
+#[test]
+fn configured_packaged_verifier_checks_the_actual_body() {
+    if std::env::var_os(STAGE2_CLI).is_none() {
+        eprintln!("set {STAGE2_CLI} to exercise the packaged WASI verifier");
+        return;
+    }
+    for (source, expected) in [
+        (NATIVE_INC.to_owned(), "verified"),
+        (
+            NATIVE_INC.replace("{ wrapping_add(x, 1) }", "{ x }"),
+            "refuted",
+        ),
+    ] {
+        let f = Fixture::new(source.as_bytes());
+        let out = f.verify(&["--json"]);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["schema"], NATIVE_SCHEMA);
+        assert_eq!(report["status"], expected, "{report}");
+        assert_eq!(out.status.success(), expected == "verified");
+    }
+}
+
 #[test]
 fn extract_replays_ghost_witnesses_and_rejects_a_false_result() {
     const SOURCE: &str = "ghost linear struct Ticket {}
@@ -260,9 +303,10 @@ fn extract_rejects_valid_unrelated_artifact_under_current_source_cache_key() {
     let f = Fixture::new(PURE_VES.as_bytes());
     let parsed = vesper::parser::parse(PURE_VES);
     let checked = vesper::check::check(&parsed.module);
+    // The cache key is bound to the exact proof projection used by verify.
     let extracted = vesper::lean::extract_report(&checked.world)
         .unwrap()
-        .module
+        .proof_module
         .render()
         .unwrap();
     let bundle = format!(

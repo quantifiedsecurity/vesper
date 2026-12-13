@@ -408,12 +408,19 @@ const MAX_FUNCTION_PARAMS: usize = 64;
 /// The most generic parameters one batch function may take.
 const MAX_FUNCTION_GENERICS: usize = 32;
 
+impl BatchLimits {
+    /// Whether a whole-world pass is within the batch's structural budget.
+    /// The unit runner uses this before optimizing the evaluator fallback.
+    pub fn accepts_world(&self, world: &World) -> bool {
+        world.adts.len() <= MAX_WORLD_ADTS
+            && world.effects.len() <= MAX_WORLD_EFFECTS
+            && world.types.len() <= self.max_ast_nodes
+            && world.calls.len() <= self.max_ast_nodes
+    }
+}
+
 fn preflight_world(world: &World, limits: BatchLimits) -> Result<(), String> {
-    if world.adts.len() > MAX_WORLD_ADTS
-        || world.effects.len() > MAX_WORLD_EFFECTS
-        || world.types.len() > limits.max_ast_nodes
-        || world.calls.len() > limits.max_ast_nodes
-    {
+    if !limits.accepts_world(world) {
         return Err("native batch world limit".into());
     }
     Ok(())

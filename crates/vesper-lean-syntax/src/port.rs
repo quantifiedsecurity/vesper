@@ -16,7 +16,7 @@ pub fn error(e: LeanError) -> Error {
     Error(
         match e {
             LeanError::OneTuple => "Lean has no one-element tuple syntax",
-            LeanError::NoBinders => "lambda/forall requires at least one binder",
+            LeanError::NoBinders => MISSING_BINDER,
             LeanError::ShortProduct => "product type needs at least two elements",
             LeanError::EmptyMatch => "empty match syntax is unsupported",
             LeanError::EmptyUpdate => "record update needs at least one field",
@@ -400,13 +400,34 @@ impl Enc {
         }
     }
     fn definition(&mut self, d: &Definition) {
+        const DECREASING: u64 = 5;
+        const NONCOMPUTABLE_DECREASING: u64 = 6;
+        const STRUCTURAL: u64 = 7;
+        const NONCOMPUTABLE_STRUCTURAL: u64 = 8;
         self.w(match d.kind {
             DefinitionKind::Def => 0,
             DefinitionKind::NoncomputableDef => 1,
             DefinitionKind::PartialDef => 2,
             DefinitionKind::Abbrev => 3,
             DefinitionKind::SimpDef => 4,
+            DefinitionKind::DecreasingDef {
+                noncomputable: false,
+                ..
+            } => DECREASING,
+            DefinitionKind::DecreasingDef {
+                noncomputable: true,
+                ..
+            } => NONCOMPUTABLE_DECREASING,
+            DefinitionKind::StructuralDef {
+                noncomputable: false,
+            } => STRUCTURAL,
+            DefinitionKind::StructuralDef {
+                noncomputable: true,
+            } => NONCOMPUTABLE_STRUCTURAL,
         });
+        if let DefinitionKind::DecreasingDef { parameter, .. } = d.kind {
+            self.len(parameter);
+        }
         self.name(&d.name);
         self.binders(&d.binders);
         self.term(&d.result);
@@ -540,6 +561,14 @@ impl Enc {
                 self.len(ts.len());
                 for t in ts {
                     self.type_declaration(t);
+                }
+            }
+            Declaration::NoncomputableSection(declarations) => {
+                const NONCOMPUTABLE_SECTION: u64 = 11;
+                self.w(NONCOMPUTABLE_SECTION);
+                self.len(declarations.len());
+                for d in declarations {
+                    self.declaration(d);
                 }
             }
             Declaration::Namespace { name, declarations } => {

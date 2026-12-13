@@ -4,6 +4,12 @@
 //! Lean 4.35.0 when `VESPER_LEAN` (or `lean` on PATH) is available. Every
 //! theorem's axiom closure is printed and must not contain `sorryAx` or
 //! `Lean.ofReduceBool`.
+#[path = "common/lean_advance.rs"]
+mod lean_advance;
+#[path = "common/lean_refinement.rs"]
+mod lean_refinement;
+
+use object::{Object, ObjectSection, ObjectSymbol};
 use std::{
     collections::BTreeMap,
     fs,
@@ -27,12 +33,34 @@ fn world(source: &str) -> check::World {
 
 fn lean() -> Option<String> {
     let compiler = std::env::var("VESPER_LEAN").unwrap_or_else(|_| "lean".into());
-    Command::new(&compiler)
+    let available = Command::new(&compiler)
         .arg("--version")
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|_| compiler)
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        available || std::env::var_os("VESPER_LEAN").is_none(),
+        "configured Lean compiler failed to start"
+    );
+    available.then_some(compiler)
+}
+
+#[test]
+fn byte_strings_are_never_extracted_as_lean_text() {
+    let source =
+        r#"fn main() -> u64 { let bytes = b"A\xFF\0"; if bytes.len() == 3 { 42 } else { 0 } }"#;
+    assert_eq!(
+        lean::extract(&world(source)).unwrap_err(),
+        "byte strings are unsupported in Lean extraction"
+    );
+}
+
+#[test]
+fn indexed_assignment_refusal_names_the_whole_operator() {
+    let source = "struct Words { cells: [u64; 2] } fn update(inout w: Words) { w.cells[0] = 4; } fn main() -> u64 {0}";
+    assert_eq!(
+        lean::extract(&world(source)).unwrap_err(),
+        r#"unsupported Lean binary operator "[]""#
+    );
 }
 
 #[test]
@@ -173,21 +201,54 @@ fn enums_and_match_with_checked_arithmetic() {
 }
 
 #[test]
-fn recursion_gets_total_fuel_companions() {
+fn structural_and_mutual_recursion_use_checked_total_definitions() {
     let (source, proofs) = fixture!("recursion");
+    let report = lean::extract_report(&world(source)).unwrap();
+    // Only the `inout` countdown keeps a fuel companion: its state is not
+    // an `in` measure, so the proof projection omits its CFG executable.
+    assert_eq!(
+        report.omitted_executable_definitions,
+        [
+            "Vesper.$block_drain_state_0",
+            "Vesper.$block_drain_state_1",
+            "Vesper.$block_drain_state_2",
+            "Vesper.$block_drain_state_3",
+            "Vesper.drain_state",
+        ]
+    );
+    let text = report.module.render().unwrap();
+    assert_eq!(text.matches("termination_by").count(), 3);
+    let companions: Vec<_> = text
+        .match_indices("def «")
+        .filter_map(|(at, head)| text[at + head.len()..].split('»').next())
+        .filter(|name| name.ends_with("$fuel"))
+        .collect();
+    assert_eq!(companions, ["drain_state$fuel"], "{text}");
     proves(
         source,
         proofs,
         &[
-            ("length", Totality::Fuel),
-            ("drain", Totality::Fuel),
+            ("length", Totality::Total),
+            ("drain", Totality::Total),
             ("drain_state", Totality::Fuel),
-            ("is_even", Totality::Fuel),
-            ("is_odd", Totality::Fuel),
-            ("main", Totality::Fuel),
+            ("is_even", Totality::Total),
+            ("is_odd", Totality::Total),
+            ("main", Totality::Total),
         ],
         "2",
     );
+    // A single unchecked back edge invalidates the entire mutual group.
+    let changed = source.replace("is_even(wrapping_sub(n, 1))", "is_even(n)");
+    let report = lean::extract_report(&world(&changed)).unwrap();
+    assert_eq!(report.totality["is_even"], Totality::Fuel);
+    assert_eq!(report.totality["is_odd"], Totality::Fuel);
+    let changed = source.replace(
+        "length(sink tail)",
+        "length(List::Cons { head: head, tail: tail })",
+    );
+    let report = lean::extract_report(&world(&changed)).unwrap();
+    assert_eq!(report.totality["length"], Totality::Fuel);
+    assert_eq!(report.totality["main"], Totality::Fuel);
 }
 
 #[test]
@@ -270,10 +331,303 @@ fn contracts_are_lean_propositions() {
         &[
             ("clamp", Totality::Total),
             ("add_small", Totality::Total),
-            ("countdown", Totality::Fuel),
+            ("countdown", Totality::Total),
         ],
         "4",
     );
+}
+
+#[test]
+fn generic_inout_contracts_with_two_labeled_failure_channels() {
+    let (source, proofs) = fixture!("combined_contracts");
+    let report = lean::extract_report(&world(source)).unwrap();
+    assert_eq!(report.contracts, ["bump", "settle"]);
+    // Updating the tag does not duplicate the generic payload. Adding
+    // Copy bounds should leave both extracted projections unchanged.
+    let bounded = source
+        .replace("[T](", "[T: mod copy](")
+        .replace("[U](", "[U: mod copy](")
+        .replace("[A](", "[A: mod copy](")
+        .replace("struct Tagged[T]", "struct Tagged[T: mod copy]");
+    assert_ne!(bounded, source);
+    let other = lean::extract_report(&world(&bounded)).unwrap();
+    assert_eq!(report.module, other.module);
+    assert_eq!(report.proof_module, other.proof_module);
+    proves(
+        source,
+        proofs,
+        &[("bump", Totality::Total), ("settle", Totality::Fuel)],
+        "42",
+    );
+}
+
+// Read the actual exported instructions. Reject code needing a linker
+// fixup, and let the Lean decoder reject unknown words.
+fn aarch64_code(file: &object::File<'_>, name: &str) -> Vec<u32> {
+    let symbol = file.symbol_by_name(name).unwrap();
+    assert_eq!(symbol.kind(), object::SymbolKind::Text);
+    let section = file
+        .section_by_index(symbol.section_index().unwrap())
+        .unwrap();
+    let end = symbol.address().checked_add(symbol.size()).unwrap();
+    for (offset, _) in section.relocations() {
+        assert!(!(symbol.address()..end).contains(&(section.address() + offset)));
+    }
+    let bytes = section
+        .data_range(symbol.address(), symbol.size())
+        .unwrap()
+        .unwrap();
+    assert!(!bytes.is_empty());
+    let (words, tail) = bytes.as_chunks::<{ size_of::<u32>() }>();
+    assert!(tail.is_empty());
+    words.iter().copied().map(u32::from_le_bytes).collect()
+}
+
+// Cross-link when LLD is available (including the pinned Lean toolchain).
+// Only a missing tool can skip this check. A failed link must fail the test.
+fn link_aarch64_exports(object: &[u8], symbols: &[&str]) -> Option<Vec<u8>> {
+    const INPUT: &str = "refinement.o";
+    const OUTPUT: &str = "refinement.elf";
+    let stage = vesper::proof_commands::Stage::new().unwrap();
+    fs::write(stage.0.join(INPUT), object).unwrap();
+    // Scalar inout exports bring unused sequence runtime sections into the
+    // object. Keep all tested roots, discard unreachable runtime stubs, and
+    // reject any remaining imports. No host startup code is involved.
+    let (entry, others) = symbols.split_first().unwrap();
+    let result = Command::new("ld.lld")
+        .current_dir(&stage.0)
+        .args(["--gc-sections", "--no-undefined", "--entry", entry])
+        .args(others.iter().map(|name| format!("--undefined={name}")))
+        .args([INPUT, "-o", OUTPUT])
+        .output();
+    if let Err(e) = &result
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        eprintln!("ld.lld unavailable, checking the relocatable object only");
+        return None;
+    }
+    let result = result.unwrap();
+    assert!(result.status.success(), "{result:?}");
+    Some(fs::read(stage.0.join(OUTPUT)).unwrap())
+}
+
+#[test]
+fn extracted_word_operations_refine_aarch64_exports() {
+    use vesper::native::export::{LibraryOptions, compile_source};
+
+    // Take these production declarations verbatim. A changed body must be
+    // recompiled on both sides before the universal proofs can pass.
+    let mut source = lean_refinement::declarations();
+    let options = LibraryOptions {
+        library: "refinement",
+        target: Some("aarch64-unknown-linux-gnu"),
+        optimize: true,
+    };
+    let library = compile_source("refinement.ves", &source, &options).unwrap();
+    let file = object::File::parse(library.object.as_slice()).unwrap();
+    assert!(file.is_little_endian());
+    assert_eq!(file.architecture(), object::Architecture::Aarch64);
+    let symbols = lean_refinement::EXPORTS
+        .iter()
+        .map(|&(_, name)| {
+            library
+                .interface
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .symbol
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    let image = link_aarch64_exports(&library.object, &symbols);
+    let linked = image.as_deref().map(|bytes| {
+        let elf = object::File::parse(bytes).unwrap();
+        assert_eq!(elf.kind(), object::ObjectKind::Executable);
+        assert_eq!(elf.architecture(), file.architecture());
+        assert!(elf.is_little_endian());
+        assert!(
+            elf.dynamic_relocations()
+                .into_iter()
+                .flatten()
+                .next()
+                .is_none()
+        );
+        elf
+    });
+    let mut proofs = String::new();
+    for (&(_, name), symbol) in lean_refinement::EXPORTS.iter().zip(symbols) {
+        let words = aarch64_code(&file, symbol);
+        if let Some(elf) = &linked {
+            assert_eq!(aarch64_code(elf, symbol), words, "{name}");
+        }
+        proofs.push_str(&format!("def {name}_code : List UInt32 := {words:?}\n"));
+    }
+    proofs.push_str(include_str!("fixtures/lean_extract/aarch64.proofs.lean"));
+    proofs.push_str(include_str!(
+        "fixtures/lean_extract/state_exports.proofs.lean"
+    ));
+    source.push_str(lean_refinement::MAIN);
+    proves(
+        &source,
+        &proofs,
+        &[
+            ("inc", Totality::Total),
+            ("saturating_add_u64", Totality::Total),
+            ("add_if", Totality::Total),
+            ("replace", Totality::Total),
+            ("guarded", Totality::Total),
+        ],
+        "42",
+    );
+
+    // Printing axioms alone does not inspect the auxiliary implementations
+    // generated for recursive decoders. Replay the exact compiled artifact.
+    audit_refinement(
+        &source,
+        &proofs,
+        &[
+            "VesperProofs.AArch64.increment_refines",
+            "VesperProofs.AArch64.saturating_add_refines",
+            "VesperProofs.AArch64.changed_instruction_refuted",
+            "VesperProofs.Memory.add_if_refines",
+            "VesperProofs.Memory.replace_refines",
+            "VesperProofs.Memory.guarded_refines",
+            "VesperProofs.Memory.lost_store_refuted",
+            "VesperProofs.Memory.wrong_guard_refuted",
+        ],
+    );
+}
+
+fn audit_refinement(source: &str, proofs: &str, theorems: &[&str]) {
+    if let Some(compiler) = lean() {
+        const MODULE: &str = "WordRefinement";
+        let stage = vesper::proof_commands::Stage::new().unwrap();
+        let model = lean::extract_report(&world(source))
+            .unwrap()
+            .proof_module
+            .render()
+            .unwrap();
+        let input = format!("{MODULE}.lean");
+        fs::write(stage.0.join(&input), format!("{model}\n{proofs}")).unwrap();
+        let result = Command::new(&compiler)
+            .current_dir(&stage.0)
+            .arg("-o")
+            .arg(format!("{MODULE}.olean"))
+            .arg(input)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        vesper::proof_commands::audit_generated_with_policy(
+            &stage.0,
+            MODULE,
+            theorems,
+            &["propext", "Classical.choice", "Quot.sound"],
+            &compiler,
+            vesper::proof_commands::MAX_TIMEOUT_SECONDS,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn linked_recursive_call_restores_the_stack_and_refines_advance() {
+    use vesper::native::export::{LibraryOptions, compile_source};
+
+    let source = include_str!("fixtures/lean_extract/decreases.ves");
+    let (entry, _) = source.split_once("fn advance_last(").unwrap();
+    let library = compile_source(
+        "advance.ves",
+        entry,
+        &LibraryOptions {
+            library: "refinement",
+            target: Some("aarch64-unknown-linux-gnu"),
+            optimize: true,
+        },
+    )
+    .unwrap();
+    let symbol = library
+        .interface
+        .functions
+        .iter()
+        .find(|f| f.name == "advance")
+        .unwrap()
+        .symbol
+        .as_str();
+    // The relocatable object's BL immediate is a placeholder. Only the linked
+    // image supplies a concrete target that can participate in the theorem.
+    let Some(image) = link_aarch64_exports(&library.object, &[symbol]) else {
+        return;
+    };
+    let elf = object::File::parse(image.as_slice()).unwrap();
+    assert_eq!(elf.kind(), object::ObjectKind::Executable);
+    assert_eq!(elf.architecture(), object::Architecture::Aarch64);
+    assert!(elf.is_little_endian());
+    assert!(
+        elf.dynamic_relocations()
+            .into_iter()
+            .flatten()
+            .next()
+            .is_none()
+    );
+    let words = aarch64_code(&elf, symbol);
+    let mut program = vesper::ir::lower_world(&world(entry));
+    let function = program.functions.get_mut("advance").unwrap();
+    let ir = lean_advance::blocks(function);
+    lean_advance::wrong_increment(function);
+    let mutant = lean_advance::blocks(function);
+    let proofs = format!(
+        "def advance_code : List UInt32 := {words:?}\n{}\n{}\n{}\n\
+         def lowered : List Block := {ir}\ndef faulty : List Block := {mutant}\n{}",
+        include_str!("fixtures/lean_extract/decreases.proofs.lean"),
+        include_str!("fixtures/lean_extract/advance_native.proofs.lean"),
+        include_str!("fixtures/lean_extract/advance_ir.lean"),
+        include_str!("fixtures/lean_extract/advance_ir.proofs.lean"),
+    );
+    audit_refinement(
+        source,
+        &proofs,
+        &[
+            "VesperProofs.Decreases.advance_spec",
+            "VesperProofs.Calls.advance_refines",
+            "VesperProofs.Calls.skipped_call_refuted",
+            "VesperProofs.Lowering.lowering_correct",
+            "VesperProofs.Lowering.wrong_lowering_refuted",
+            "VesperProofs.Lowering.source_to_linked",
+        ],
+    );
+}
+
+#[test]
+fn decreases_requires_a_guard_and_a_strict_step_on_every_recursive_edge() {
+    let source = include_str!("fixtures/lean_extract/decreases.ves");
+    let report = lean::extract_report(&world(source)).unwrap();
+    for module in [&report.module, &report.proof_module] {
+        let text = module.render().unwrap();
+        assert!(text.contains("termination_by «remaining».toNat"), "{text}");
+        assert!(text.contains("decreasing_by"), "{text}");
+    }
+    proves(
+        source,
+        include_str!("fixtures/lean_extract/decreases.proofs.lean"),
+        &[("advance", Totality::Total), ("main", Totality::Total)],
+        "42",
+    );
+    for changed in [
+        source.replace("remaining == 0", "remaining == 1"),
+        source.replace("wrapping_sub(remaining, 1)", "remaining"),
+        source.replace("wrapping_sub(remaining, 1)", "wrapping_sub(remaining, 2)"),
+        source.replace("wrapping_add(acc, 1)", "advance(remaining, acc)"),
+    ] {
+        let report = lean::extract_report(&world(&changed)).unwrap();
+        assert_eq!(report.totality["advance"], Totality::Fuel, "{changed}");
+        assert_eq!(report.totality["main"], Totality::Fuel);
+        assert!(!report.module.render().unwrap().contains("termination_by"));
+    }
 }
 
 #[test]
@@ -420,8 +774,25 @@ fn malformed_contracts_are_typed_errors() {
 }
 
 #[test]
-fn recursion_through_function_values_stays_partial_and_says_why() {
-    let source = "fn apply(sink f: fn(u64) -> u64, x: u64) -> u64 { f(x) } fn spin(n: u64) -> u64 { if n == 0 { 0 } else { apply(spin, wrapping_sub(n, 1)) } } fn ensures_spin(n: u64, r: u64) -> bool { true } fn main() -> u64 { 0 }";
+fn recursive_callbacks_keep_generic_types_labels_and_fuel() {
+    let (source, proofs) = fixture!("recursive_callbacks");
+    proves(
+        source,
+        proofs,
+        &[
+            ("apply", Totality::Total),
+            ("bounce", Totality::Fuel),
+            ("tagged", Totality::Fuel),
+            ("down", Totality::Fuel),
+            ("main", Totality::Fuel),
+        ],
+        "42",
+    );
+}
+
+#[test]
+fn pure_callback_that_is_not_a_forwarder_stays_partial() {
+    let source = "fn apply(sink f: fn(u64) -> u64, x: u64) -> u64 { wrapping_add(f(x), 1) } fn spin(n: u64) -> u64 { if n == 0 { 0 } else { apply(spin, wrapping_sub(n, 1)) } } fn ensures_spin(n: u64, r: u64) -> bool { true } fn main() -> u64 { 0 }";
     let world = world(source);
     let without_contract = {
         let source = source.replace("fn ensures_spin(n: u64, r: u64) -> bool { true } ", "");
@@ -533,6 +904,24 @@ fn generated_unsigned_simp_bundle_preserves_machine_ranges() {
     let mut proofs = String::from("namespace VesperProofs.UnsignedArithmetic\n");
     for (kind, width) in [("UInt8", 8), ("UInt16", 16), ("UInt32", 32), ("UInt64", 64)] {
         let modulus = 1u128 << width;
+        proofs.push_str(&format!(
+            "theorem {kind}_bound (x : {kind}) : x.toNat < {modulus} ∧ {kind}.ofNat x.toNat = x := by\n  simp only [Vesper.«$arith_simps», and_self]\n"
+        ));
+        for target in [8, 16, 32, 64] {
+            if target != width {
+                let modulus = if width > target {
+                    format!(" % {}", 1u128 << target)
+                } else {
+                    String::new()
+                };
+                proofs.push_str(&format!(
+                    "theorem {kind}_to{target} (x : {kind}) : x.toUInt{target}.toNat = x.toNat{modulus} := by\n  simp only [Vesper.«$arith_simps»]\n"
+                ));
+            }
+        }
+        proofs.push_str(&format!(
+            "theorem {kind}_divmod (x y : {kind}) : (x / y).toNat = x.toNat / y.toNat ∧ (x % y).toNat = x.toNat % y.toNat := by\n  constructor <;> simp only [Vesper.«$arith_simps»]\n"
+        ));
         proofs.push_str(&format!(
             "theorem {kind}_addition (x y : {kind}) (h : x.toNat + y.toNat < {modulus}) : (x + y).toNat = x.toNat + y.toNat := by\n  simp only [Vesper.«$arith_simps»]; omega\n\
              theorem {kind}_multiplication (x y : {kind}) (h : x.toNat * y.toNat < {modulus}) : (x * y).toNat = x.toNat * y.toNat := by\n  simp only [Vesper.«$arith_simps»]; omega\n\

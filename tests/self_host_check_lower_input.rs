@@ -346,6 +346,31 @@ fn rejected_sources_are_declined_and_wide_literals_encoded() {
     );
 }
 
+/// Exercise the packaged encoder, before either extraction input is read.
+/// A byte-string symbol used to travel as a wide-integer payload.
+#[test]
+fn byte_string_symbols_survive_source_lowering() {
+    let entry = input_package().entry("lower_check_words", true);
+    let source =
+        r#"fn main() -> u64 { let bytes = b"A\xFF\0"; if bytes.len() == 3 { 42 } else { 0 } }"#;
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let expected = vesper::ir::lower_world(&checked.world);
+    let words = entry.words(source.as_bytes());
+    let [PRODUCED, length, rest @ ..] = words.as_slice() else {
+        panic!("source lowering declined: {words:?}");
+    };
+    let (lowered, diagnostics) = rest.split_at(*length as usize);
+    let actual = ir_words::decode_program(lowered, &rust_pool(&checked.world));
+    assert_eq!(
+        format!("{:#?}", actual.functions["main"]),
+        format!("{:#?}", expected.functions["main"])
+    );
+    assert_eq!(diagnostics, [PRODUCED, 0]);
+}
+
 /// `ir_check_from_source` over a clean source: `PRODUCED` and no
 /// diagnostics, as `ir_check::validate` reports.
 #[test]

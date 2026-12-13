@@ -285,18 +285,33 @@ macro_rules! generator {
                 }
             }
             fn definition(rng: &mut Rng, depth: u32) -> Definition {
+                let kinds = [
+                    DefinitionKind::Def,
+                    DefinitionKind::NoncomputableDef,
+                    DefinitionKind::PartialDef,
+                    DefinitionKind::Abbrev,
+                    DefinitionKind::SimpDef,
+                    DefinitionKind::DecreasingDef {
+                        parameter: 0,
+                        noncomputable: false,
+                    },
+                    DefinitionKind::DecreasingDef {
+                        parameter: 1,
+                        noncomputable: true,
+                    },
+                    DefinitionKind::StructuralDef {
+                        noncomputable: false,
+                    },
+                    DefinitionKind::StructuralDef {
+                        noncomputable: true,
+                    },
+                ];
                 Definition {
                     name: name(rng),
                     binders: binders(rng, depth, false),
                     result: term(rng, depth),
                     body: term(rng, depth),
-                    kind: [
-                        DefinitionKind::Def,
-                        DefinitionKind::NoncomputableDef,
-                        DefinitionKind::PartialDef,
-                        DefinitionKind::Abbrev,
-                        DefinitionKind::SimpDef,
-                    ][rng.below(5) as usize],
+                    kind: kinds[rng.below(kinds.len() as u64) as usize],
                 }
             }
             fn field_list(rng: &mut Rng, depth: u32) -> Vec<Field> {
@@ -382,6 +397,9 @@ macro_rules! generator {
                             Declaration::Check(term(rng, depth))
                         }
                     }
+                    _ if rng.chance(2) => Declaration::NoncomputableSection(many(rng, 2, |r| {
+                        declaration(r, depth - 1)
+                    })),
                     _ => Declaration::Namespace {
                         name: name(rng),
                         declarations: many(rng, 2, |r| declaration(r, depth - 1)),

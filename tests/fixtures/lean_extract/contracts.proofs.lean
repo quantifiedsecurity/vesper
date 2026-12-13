@@ -19,17 +19,11 @@ theorem add_small_contract : «add_small$contract» := by
   simp [ensures_add_small]
   split <;> simp_all [«$arith_simps»] <;> omega
 
-/-- Recursive contract: partial correctness of the fuel companion. -/
+/-- The executable equation itself suffices, with no fuel hypothesis. -/
 theorem countdown_contract : «countdown$contract» := by
-  intro n fuel
-  revert n
-  induction fuel with
-  | zero => intro n r h; simp [«countdown$fuel», VesperDiverge.diverge] at h
-  | succ fuel ih =>
-    intro n r h
-    unfold «countdown$fuel» at h
-    by_cases z : n = 0
-    · simp [z] at h; subst h; rfl
-    · simp [z] at h; exact ih (n - 1) r h
+  intro n
+  have zero : countdown n = 0 := by
+    induction n using countdown.induct <;> rw [countdown] <;> simp_all
+  simp [ensures_countdown, zero]
 
 end VesperProofs.Contracts

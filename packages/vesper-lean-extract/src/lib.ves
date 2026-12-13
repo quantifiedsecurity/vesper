@@ -35,7 +35,10 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::{pack_text};
 use @vesper/lean-syntax::{LeanError, render_module};
 use @vesper/check-data::names::{names_new};
-use self::build::{B, D_NAMESPACE, D_OPTION, K_DEF, K_PARTIAL, builder};
+use self::build::{
+    B, D_NAMESPACE, D_NONCOMPUTABLE_SECTION, D_OPTION, K_DECREASING, K_DEF, K_PARTIAL, K_STRUCTURAL,
+    builder
+};
 use self::head::{adt_groups, effect_classes, effect_lifts, has_fail_model, instance_needs};
 use self::input::{effects_from_lowering, read_effects};
 use self::fn_input::{Fns, fns_from_lowering, format_fns_summary, read_calls, read_fns};
@@ -55,15 +58,15 @@ use self::markers::{MacroMarkers, empty_markers, emit_markers};
 use self::input::{Effects};
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::world::{World};
-use self::gen::{G, Y, collect_slot_aliases, function, gen_new};
+use self::gen::{G, Y, collect_slot_aliases, termination, function, gen_new};
 use self::prelude::{
     arithmetic_semantics, arithmetic_simp_bundle, cps_monad, divergence, fail_models, handler_cps,
-    in_i64, lift_action
+    in_i64, lift_action, model_simp_bundle
 };
 
 // The prelude's declarations: HandlerCPS, its Monad, liftAction, the simp
-// set, the semantics tag, inI64 and the four divergence declarations.
-const PRELUDE_DECLARATIONS: u64 = 10;
+// sets, the semantics tag, inI64 and the four divergence declarations.
+const PRELUDE_DECLARATIONS: u64 = 11;
 const FAIL_MODEL_DECLARATIONS: u64 = 2;
 const NONE32: u32 = 4294967295;
 
@@ -125,6 +128,7 @@ fn head_decls(
     cps_monad(inout lean_builder);
     lift_action(inout lean_builder);
     arithmetic_simp_bundle(inout lean_builder);
+    model_simp_bundle(inout lean_builder);
     arithmetic_semantics(inout lean_builder);
     in_i64(inout lean_builder);
     divergence(inout lean_builder);
@@ -148,7 +152,7 @@ fn head_decls(
 fn printer_error(error: LeanError) -> Str {
     match error {
         LeanError::OneTuple => "Lean has no one-element tuple syntax",
-        LeanError::NoBinders => "lambda/forall requires at least one binder",
+        LeanError::NoBinders => "missing required binder",
         LeanError::ShortProduct => "product type needs at least two elements",
         LeanError::EmptyMatch => "empty match syntax is unsupported",
         LeanError::EmptyUpdate => "record update needs at least one field",
@@ -703,7 +707,9 @@ fn module_bytes_core(
         let count_at = lean_builder.hole();
         let mut count: u64 = 0;
         let mut taken = false;
-        if program_entry != 0 {
+        if program_entry != 0
+            && termination(in lean_builder, in types, in ctx, func).kind == K_PARTIAL
+        {
             taken = extract(
                 inout lean_builder,
                 inout types,
@@ -962,7 +968,15 @@ fn module_bytes_core(
     // the proof module
     put(inout r#out, in "-- proof\n");
     lean_builder.words.clear();
-    let proof_count_at = module_header(inout lean_builder);
+    let mut proof_count_at = module_header(inout lean_builder);
+    for kind in exec.kinds {
+        if kind == K_DECREASING || kind == K_STRUCTURAL {
+            lean_builder.fill(proof_count_at, 1);
+            lean_builder.w(D_NONCOMPUTABLE_SECTION);
+            proof_count_at = lean_builder.hole();
+            break;
+        }
+    }
     for k in 0..head_words.len() {
         lean_builder.w(u64_at(in head_words, k));
     }

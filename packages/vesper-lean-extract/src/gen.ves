@@ -21,10 +21,10 @@ use self::ast::{
     X_NAME, X_STRUCT, X_TRY, X_TUPLE, X_UNARY, X_MUTABLE_VIEW_MATCH
 };
 use self::build::{
-    B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DEF, K_PARTIAL, OP_ADD, OP_BIT_AND, OP_BIT_OR,
-    OP_BIT_XOR, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR, OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT,
-    OP_MOD, OP_MUL, OP_SUB, P_BOOL, P_INT, P_RECORD, P_STRING, RUNTIME_ERROR_TYPE, SYNC, T, T_BOOL,
-    T_REF, T_STRING, U_BOOL_NOT, U_NEG, put_decimal
+    B, B_EXPLICIT, B_IMPLICIT, B_INSTANCE, D_DEF, K_DECREASING, K_DEF, K_PARTIAL, K_STRUCTURAL,
+    OP_ADD, OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BOOL_AND, OP_BOOL_EQ, OP_BOOL_NE, OP_BOOL_OR,
+    OP_DIV, OP_GE, OP_GT, OP_LE, OP_LT, OP_MOD, OP_MUL, OP_SUB, P_BOOL, P_INT, P_RECORD, P_STRING,
+    RUNTIME_ERROR_TYPE, SYNC, T, T_BOOL, T_REF, T_STRING, U_BOOL_NOT, U_NEG, put_decimal
 };
 use self::tm::{
     arrow, arrows, let_instance, match_stmt2, app, app1, app2, app3, app_args, arm, ascribe,
@@ -46,7 +46,8 @@ use self::arithmetic::{
 };
 use self::fn_input::{Fns, Sig, SlotAlias};
 use self::emit::{
-    LOOP_REFUSAL, X, adt_of, f32_bits, lookup_constructor, parse_index, put_u128, variant_of
+    BYTE_STRING_PATTERN_REFUSAL, BYTE_STRING_REFUSAL, LOOP_REFUSAL, X, adt_of, f32_bits,
+    lookup_constructor, parse_index, put_u128, variant_of
 };
 
 // The callback model's names: Rust's `generator_callback_world` writes them
@@ -79,8 +80,6 @@ const MATCH_ABSENT_BODY: u64 = 5;
 const CTOR_FIELD_COUNT: u64 = 2;
 // `=`, trimmed from the end of a compound-assignment operator.
 const ASSIGN_BYTE: u8 = 61;
-const BYTE_STRING_REFUSAL: Str = "byte strings are unsupported in Lean extraction";
-const BYTE_STRING_PATTERN_REFUSAL: Str = "byte string pattern";
 const CTOR_FIRST_PATTERN: u64 = 4;
 const CALL_FIRST_PASS: u64 = 2;
 const CALL_FIRST_VALUE: u64 = 3;
@@ -2145,58 +2144,76 @@ fn name_expr(inout builder: B, inout types: Types, in ctx: Y, inout gen: G, name
         let current_ref = lref(inout builder, gen.cur(entry.id));
         return adapt_callable(inout builder, in types, in gen, current_ref, entry.ty, entry.depth);
     }
-    if gen.in_family(name) {
-        let func_index = ctx.ast.fn_index(name);
-        let sig = ctx.env.fns.sig(w(ctx.env.fns.find(name)));
-        let mut labeled = false;
-        if func_index != NONE {
-            let reqs = requirements(in types, in ctx, func_index);
-            for index in 0..reqs.len() {
-                if types.effect_at(u64_at(in reqs, index)).label != 0 {
-                    labeled = true;
-                }
-            }
-        }
+    let recursive = gen.in_family(name);
+    let func_index = ctx.ast.fn_index(name);
+    let sig_index = ctx.env.fns.find(name);
+    if sig_index == NONE32 {
+        return sref(inout builder, name);
+    }
+    let sig = ctx.env.fns.sig(w(sig_index));
+    let mut fargs = empty();
+    if recursive {
         if func_index == NONE
             || !fn_effectful(in types, in ctx, func_index)
-            || sig.gn != 0
             || gen.monad_id
-            || labeled
+            || takes_sync(in types, in ctx, func_index)
         {
             fail_with_name(
                 inout builder,
                 in "a fuel companion cannot pass the recursive function '",
                 name,
-                in "' as a value unless it is effectful, non-generic, unlabeled and in a monadic context"
+                in "' as a value without a monadic callback type and a closed state frame"
             );
             return unit(inout builder);
         }
         let fuel_value = named(inout builder, in FUEL);
-        let fuel_arg = named_arg(inout builder, in FUEL, fuel_value);
-        let mut fargs = empty();
-        fargs.push(fuel_arg);
-        let fuel_fn = fuel_ref(inout builder, name);
-        let value = app_args(inout builder, fuel_fn, in fargs);
-        if sig.param_count == 0 {
-            let unit_ty = global(inout builder, in "Unit");
-            let unit_sym = builder.intern(in "$unit");
-            let binder = explicit(inout builder, unit_sym, unit_ty);
-            let mut binders = empty();
-            binders.push(binder);
-            return lambda(inout builder, in binders, value);
-        }
-        return value;
+        fargs.push(named_arg(inout builder, in FUEL, fuel_value));
     }
-    let sig_index = ctx.env.fns.find(name);
-    if sig_index != NONE32 && ctx.env.fns.sig(w(sig_index)).param_count == 0 {
+    if func_index != NONE {
+        let reqs = requirements(in types, in ctx, func_index);
+        for index in 0..reqs.len() {
+            let req = types.effect_at(u64_at(in reqs, index));
+            if req.label != 0 {
+                let label = wrapping_sub(req.label, 1);
+                let cap = gen.cap(label);
+                if cap.removed {
+                    fail_with_name(
+                        inout builder,
+                        in "missing lexical capability '",
+                        label,
+                        in "' for function value"
+                    );
+                    return unit(inout builder);
+                }
+                let cap_sym = builder.numbered(in "$cap", index);
+                let cap_evidence = evidence(inout builder, in gen, cap);
+                fargs.push(named_arg_sym(inout builder, cap_sym, cap_evidence));
+            }
+        }
+    }
+    let callee = if recursive {
+        fuel_ref(inout builder, name)
+    } else {
+        sref(inout builder, name)
+    };
+    let value = if fargs.len() == 0 {
+        callee
+    } else {
+        app_args(inout builder, callee, in fargs)
+    };
+    if sig.param_count == 0 {
         let unit_ty = global(inout builder, in "Unit");
-        let binder = anonymous(inout builder, B_EXPLICIT, unit_ty);
+        let binder = if recursive {
+            let unit_sym = builder.intern(in "$unit");
+            explicit(inout builder, unit_sym, unit_ty)
+        } else {
+            anonymous(inout builder, B_EXPLICIT, unit_ty)
+        };
         let mut binders = empty();
         binders.push(binder);
-        let fn_ref = sref(inout builder, name);
-        return lambda(inout builder, in binders, fn_ref);
+        return lambda(inout builder, in binders, value);
     }
-    sref(inout builder, name)
+    value
 }
 
 fn struct_expr(
@@ -2263,6 +2280,11 @@ fn struct_expr(
         field_terms.push(field_term);
     }
     let record_term = record(inout builder, in field_terms);
+    let instance = type_of(in ctx, expr_id);
+    if instance != NONE32 && types.kind(instance) == TyKind::Named {
+        let record_ty = ty(inout builder, in types, in ctx, inout gen, instance);
+        return ascribe(inout builder, record_term, record_ty);
+    }
     let struct_ref = sref(inout builder, struct_name);
     ascribe(inout builder, record_term, struct_ref)
 }
@@ -3595,6 +3617,36 @@ fn call(
     }
     let sig = ctx.env.fns.sig(w(ctx.env.fns.find(callee_name)));
     let func_index = ctx.ast.fn_index(callee_name);
+    // Beta-reduce only a transparent, single-use pure callback. Never
+    // coerce a divergent fuel computation into a pure return value.
+    if gen.fuel && !gen.in_family(callee_name) && func_index != NONE && args.len() != 0 {
+        let callback = u64_at(in args, 0);
+        if ctx.ast.kind(callback) == X_NAME {
+            let target = ctx.ast.xs(callback, 0);
+            let target_index = ctx.ast.fn_index(target);
+            if !gen.has(target)
+                && gen.in_family(target)
+                && target_index != NONE
+                && forwards_once(in types, in ctx, func_index, target_index)
+            {
+                let mut rest = ChunkSeq::new[u64]();
+                for i in 1..args.len() {
+                    rest.push(u64_at(in args, i));
+                }
+                return call(
+                    inout builder,
+                    inout types,
+                    in ctx,
+                    inout gen,
+                    expr_id,
+                    callback,
+                    target,
+                    in rest,
+                    inout r#out
+                );
+            }
+        }
+    }
     let call_index = ctx.env.fns.call(ctx.ast.start(expr_id), ctx.ast.end(expr_id));
     let mut vars = vars_new();
     if call_index != NONE32 {
@@ -6043,7 +6095,291 @@ fn closure(
 
 // ----- functions -----------------------------------------------------------------
 
-// `Generator::function(f)` as a module of one `partial def` declaration
+// Only the single tail edge may recurse. Keep both the guard and its
+// predecessor in the same structured definition as Rust's decreasing_counter.
+const CALL_ARG_STRIDE: u64 = 2;
+const CALL_ARITY: u64 = 1;
+const BINARY_ARITY: u64 = 2;
+const INTEGER_LOW: u64 = 1;
+const INTEGER_HIGH: u64 = 2;
+const BINARY_LEFT: u64 = 1;
+const BINARY_RIGHT: u64 = 2;
+const IF_THEN: u64 = 1;
+const IF_ELSE: u64 = 2;
+const BLOCK_TAIL_WITHOUT_STATEMENTS: u64 = 1;
+const COUNTER_TYPE: Str = "u64";
+const COUNTER_ZERO_TEST: Str = "==";
+const COUNTER_ADD: Str = "wrapping_add";
+const COUNTER_SUB: Str = "wrapping_sub";
+const COUNTER_MUL: Str = "wrapping_mul";
+
+fn counter_tail(in ast: Ast, block: u64) -> u64 {
+    if block == NONE || ast.kind(block) != X_BLOCK || ast.x(block, 0) != 0 {
+        return NONE;
+    }
+    ast.x(block, BLOCK_TAIL_WITHOUT_STATEMENTS)
+}
+
+fn counter_name(in ast: Ast, e: u64, name: u32) -> bool {
+    ast.kind(e) == X_NAME && ast.xs(e, 0) == name
+}
+
+fn forwards_once(in types: Types, in ctx: Y, fn_index: u64, target_index: u64) -> bool {
+    let f = ctx.ast.function(fn_index);
+    let target = ctx.ast.function(target_index);
+    let sig = ctx.env.fns.sig(w(ctx.env.fns.find(f.name)));
+    if fn_effectful(in types, in ctx, fn_index)
+        || fn_effectful(in types, in ctx, target_index)
+        || sig.gn != 0
+        || ctx.env.fns.sig(w(ctx.env.fns.find(target.name))).gn != 0
+        || f.param_count != inc(target.param_count)
+    {
+        return false;
+    }
+    let body = counter_tail(in ctx.ast, f.body);
+    if body == NONE
+        || ctx.ast.kind(body) != X_CALL
+        || ctx.ast.x(body, CALL_ARITY) != target.param_count
+        || !counter_name(in ctx.ast, ctx.ast.x(body, 0), ctx.ast.param_name(f, 0))
+    {
+        return false;
+    }
+    for i in 0..f.param_count {
+        if ctx.ast.param_pass(f, i) == TyPass::Inout || ctx.env.fns.param(sig, i).proj_count != 0 {
+            return false;
+        }
+    }
+    for i in 0..target.param_count {
+        let arg = ctx.ast.x(body, add(CALL_FIRST_VALUE, wrapping_mul(i, CALL_ARG_STRIDE)));
+        if ctx.ast.param_pass(target, i) == TyPass::Inout
+            || !counter_name(in ctx.ast, arg, ctx.ast.param_name(f, inc(i)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn counter_literal(in ast: Ast, e: u64, value: u64) -> bool {
+    ast.kind(e) == X_LITERAL
+        && ast.x(e, 0) == L_INT
+        && ast.x(e, INTEGER_LOW) == value
+        && ast.x(e, INTEGER_HIGH) == 0
+}
+
+fn counter_scalar(in builder: B, in ast: Ast, func: SrcFn, e: u64) -> bool {
+    if ast.kind(e) == X_LITERAL {
+        return ast.x(e, 0) == L_INT || ast.x(e, 0) == L_BOOL;
+    }
+    if ast.kind(e) == X_NAME {
+        for i in 0..func.param_count {
+            if counter_name(in ast, e, ast.param_name(func, i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ast.kind(e) != X_CALL || ast.x(e, CALL_ARITY) != BINARY_ARITY {
+        return false;
+    }
+    let callee = ast.x(e, 0);
+    if ast.kind(callee) != X_NAME {
+        return false;
+    }
+    let op = ast.xs(callee, 0);
+    (spells(in builder, op, in COUNTER_ADD)
+        || spells(in builder, op, in COUNTER_SUB)
+        || spells(in builder, op, in COUNTER_MUL))
+        && counter_scalar(in builder, in ast, func, ast.x(e, CALL_FIRST_VALUE))
+        && counter_scalar(in builder, in ast, func, ast.x(e, CALL_SECOND_VALUE))
+}
+
+pub copy struct Termination {
+    kind: u64,
+    parameter: u64,
+}
+
+copy struct CounterEdge {
+    target: u32,
+    parameter: u64,
+}
+
+const MATCH_COUNT: u64 = 1;
+const MATCH_PATTERN: u64 = 2;
+const MATCH_BODY: u64 = 3;
+const MATCH_STRIDE: u64 = 2;
+const PAT_FIELD_COUNT: u64 = 2;
+const PAT_FIRST_CHILD: u64 = 4;
+const PAT_FIELD_STRIDE: u64 = 2;
+const COUNTER_BOOLEAN: Str = "bool";
+
+fn fold_term(
+    in builder: B,
+    in ast: Ast,
+    e: u64,
+    pat_id: u64,
+    name: u32,
+    inout recurs: bool
+) -> bool {
+    if ast.kind(e) == X_LITERAL {
+        return ast.x(e, 0) == L_INT;
+    }
+    if ast.kind(e) != X_CALL {
+        return false;
+    }
+    let callee = ast.x(e, 0);
+    if ast.kind(callee) != X_NAME {
+        return false;
+    }
+    if ast.x(e, CALL_ARITY) == BINARY_ARITY
+        && spells(in builder, ast.xs(callee, 0), in COUNTER_ADD)
+    {
+        return fold_term(in builder, in ast, ast.x(e, CALL_FIRST_VALUE), pat_id, name, inout recurs)
+            && fold_term(
+                in builder,
+                in ast,
+                ast.x(e, CALL_SECOND_VALUE),
+                pat_id,
+                name,
+                inout recurs
+            );
+    }
+    if ast.x(e, CALL_ARITY) != 1
+        || !counter_name(in ast, callee, name)
+        || ast.pkind(pat_id) != PK_CTOR
+    {
+        return false;
+    }
+    let arg = ast.x(e, CALL_FIRST_VALUE);
+    for i in 0..ast.px(pat_id, PAT_FIELD_COUNT) {
+        let field = ast.px(pat_id, add(PAT_FIRST_CHILD, wrapping_mul(i, PAT_FIELD_STRIDE)));
+        if ast.pkind(field) == PK_BIND && counter_name(in ast, arg, ast.pxs(field, 0)) {
+            recurs = true;
+            return true;
+        }
+    }
+    false
+}
+
+fn structural_fold(in builder: B, in types: Types, in ast: Ast, func: SrcFn, body: u64) -> bool {
+    if func.param_count != 1
+        || ast.param_pass(func, 0) == TyPass::Inout
+        || !is_named(in builder, in types, func.result, in COUNTER_TYPE)
+        || ast.kind(body) != X_MATCH
+        || !counter_name(in ast, ast.x(body, 0), ast.param_name(func, 0))
+    {
+        return false;
+    }
+    let mut recurs = false;
+    for i in 0..ast.x(body, MATCH_COUNT) {
+        let at = wrapping_mul(i, MATCH_STRIDE);
+        if !fold_term(
+            in builder,
+            in ast,
+            ast.x(body, add(MATCH_BODY, at)),
+            ast.x(body, add(MATCH_PATTERN, at)),
+            func.name,
+            inout recurs
+        ) {
+            return false;
+        }
+    }
+    recurs
+}
+
+fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Option[CounterEdge] {
+    if func.polymorphic
+        || func.param_count == 0
+        || (!is_named(in builder, in types, func.result, in COUNTER_TYPE)
+            && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN))
+        || ctx.env.fns.sig(w(ctx.env.fns.find(func.name))).gn != 0
+    {
+        return Option::None;
+    }
+    let branch = counter_tail(in ctx.ast, func.body);
+    if branch == NONE || ctx.ast.kind(branch) != X_IF {
+        return Option::None;
+    }
+    let guard = ctx.ast.x(branch, 0);
+    if ctx.ast.kind(guard) != X_BINARY
+        || !op_is(in builder, ctx.ast.xs(guard, 0), in COUNTER_ZERO_TEST)
+        || !counter_literal(in ctx.ast, ctx.ast.x(guard, BINARY_RIGHT), 0)
+    {
+        return Option::None;
+    }
+    let base = counter_tail(in ctx.ast, ctx.ast.x(branch, IF_THEN));
+    let call = counter_tail(in ctx.ast, ctx.ast.x(branch, IF_ELSE));
+    if base == NONE
+        || !counter_scalar(in builder, in ctx.ast, func, base)
+        || call == NONE
+        || ctx.ast.kind(call) != X_CALL
+        || ctx.ast.kind(ctx.ast.x(call, 0)) != X_NAME
+        || ctx.ast.x(call, CALL_ARITY) != func.param_count
+    {
+        return Option::None;
+    }
+    let mut parameter = NONE;
+    for i in 0..func.param_count {
+        let arg = ctx.ast.x(call, add(CALL_FIRST_VALUE, wrapping_mul(i, CALL_ARG_STRIDE)));
+        if ctx.ast.param_pass(func, i) != TyPass::In
+            || !is_named(in builder, in types, ctx.ast.param_ty(func, i), in COUNTER_TYPE)
+            || !counter_scalar(in builder, in ctx.ast, func, arg)
+        {
+            return Option::None;
+        }
+        let counter = ctx.ast.param_name(func, i);
+        if counter_name(in ctx.ast, ctx.ast.x(guard, BINARY_LEFT), counter) {
+            if ctx.ast.kind(arg) != X_CALL || ctx.ast.x(arg, CALL_ARITY) != BINARY_ARITY {
+                return Option::None;
+            }
+            let sub = ctx.ast.x(arg, 0);
+            if ctx.ast.kind(sub) != X_NAME
+                || !spells(in builder, ctx.ast.xs(sub, 0), in COUNTER_SUB)
+                || !counter_name(in ctx.ast, ctx.ast.x(arg, CALL_FIRST_VALUE), counter)
+                || !counter_literal(in ctx.ast, ctx.ast.x(arg, CALL_SECOND_VALUE), 1)
+            {
+                return Option::None;
+            }
+            parameter = i;
+        }
+    }
+    if parameter == NONE {
+        return Option::None;
+    }
+    Option::Some(CounterEdge { parameter: parameter, target: ctx.ast.xs(ctx.ast.x(call, 0), 0) })
+}
+
+pub fn termination(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Termination {
+    let fallback = Termination { kind: K_PARTIAL, parameter: 0 };
+    let body = counter_tail(in ctx.ast, func.body);
+    if body == NONE || func.polymorphic || ctx.env.fns.sig(w(ctx.env.fns.find(func.name))).gn != 0 {
+        return fallback;
+    }
+    if structural_fold(in builder, in types, in ctx.ast, func, body) {
+        return Termination { kind: K_STRUCTURAL, parameter: 0 };
+    }
+    let edge = match decreasing_edge(in builder, in types, in ctx, func) {
+        Option::Some(found) => found,
+        Option::None => return fallback,
+    };
+    if edge.target != func.name {
+        let peer = ctx.ast.fn_index(edge.target);
+        if peer == NONE {
+            return fallback;
+        }
+        match decreasing_edge(in builder, in types, in ctx, ctx.ast.function(peer)) {
+            Option::Some(back) => {
+                if back.target != func.name || back.parameter != edge.parameter {
+                    return fallback;
+                }
+            },
+            Option::None => return fallback,
+        }
+    }
+    Termination { kind: K_DECREASING, parameter: edge.parameter }
+}
+
+// `Generator::function(f)` as a module of one definition
 // (no imports), over the ambient monad `m` when `func` is polymorphic and
 // over `Id` otherwise.
 pub fn function(
@@ -6202,12 +6538,15 @@ pub fn function(
         let monad_ref = named(inout builder, in "m");
         result = app1(inout builder, monad_ref, result);
     }
+    let measure = termination(in builder, in types, in ctx, func);
     let mut r#out = empty();
     for i in 0..func.param_count {
         let param_name = ctx.ast.param_name(func, i);
-        let param_ref = lref(inout builder, param_name);
-        let none = unit(inout builder);
-        let_local(inout builder, inout r#out, param_name, param_ref, false, none, true);
+        if measure.kind != K_STRUCTURAL || effectful {
+            let param_ref = lref(inout builder, param_name);
+            let none = unit(inout builder);
+            let_local(inout builder, inout r#out, param_name, param_ref, false, none, true);
+        }
         let id = declare_as(inout gen, param_name, ctx.ast.param_ty(func, i), param_name);
     }
     if sync {
@@ -6280,7 +6619,10 @@ pub fn function(
         let fname = builder.joined(in "", func.name, in FUEL);
         builder.name(fname);
     } else {
-        builder.w(K_PARTIAL);
+        builder.w(measure.kind);
+        if measure.kind == K_DECREASING {
+            builder.w(measure.parameter);
+        }
         builder.name(func.name);
     }
     builder.w(binders.len());

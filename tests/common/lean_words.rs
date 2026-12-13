@@ -209,7 +209,7 @@ pub fn add_closures(
 /// closures: n, per closure: owner, dest, lifted name, nc, nc slot names
 /// ```
 ///
-/// `None` when the program has a literal the format cannot hold.
+/// `None` when preparation fails or a type cannot be encoded.
 pub fn cfg_input(world: &World) -> Option<Vec<u8>> {
     cfg_input_with(world, false)
 }
@@ -293,9 +293,14 @@ pub fn cfg_input_full(world: &World, structured: bool, effects: bool) -> Option<
     // The extractor reads expression types from the AST section, so the
     // world's own table is left empty.
     let w = enc.world_untyped(&l.world);
-    // A literal type past 64 bits cannot be encoded (`ir_words::encodable`,
-    // checked here on what was interned, not by a walk of its own).
-    if enc.unfit {
+    // check-data's read_types accepts WIDE_LITERAL_WORD with both limbs.
+    // The shared legacy flag also covers PartITerm, which has no encoding.
+    if enc.unfit
+        && enc
+            .type_list
+            .iter()
+            .any(|t| matches!(t, Type::PartITerm(_)))
+    {
         return None;
     }
     Some(enc.finish(&w, &tail))

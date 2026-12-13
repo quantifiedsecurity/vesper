@@ -14,7 +14,7 @@
 pub copy enum LeanError {
     // 1: "Lean has no one-element tuple syntax"
     OneTuple,
-    // 2: "lambda/forall requires at least one binder"
+    // 2: "missing required binder"
     NoBinders,
     // 3: "product type needs at least two elements"
     ShortProduct,
@@ -102,7 +102,8 @@ enum Decl: _ {
     Theorem = 7,
     Example = 8,
     Eval = 9,
-    Check = 10
+    Check = 10,
+    NoncomputableSection = 11
 }
 
 enum BinOp: _ {
@@ -145,7 +146,11 @@ enum DefKind: _ {
     Noncomputable = 1,
     Partial = 2,
     Abbrev = 3,
-    Simp = 4
+    Simp = 4,
+    Decreasing = 5,
+    NoncomputableDecreasing = 6,
+    Structural = 7,
+    NoncomputableStructural = 8
 }
 
 enum BinderKind: _ {
@@ -1144,13 +1149,18 @@ fn end_line(inout p: P) {
     p.r#out.push_str("\n");
 }
 
-// Definition: kind, name, binders, result, body.
+// Definition: kind, [counter parameter], name, binders, result, body.
 fn definition(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, ind: u64) {
     let kind = take(in s, inout at);
+    let measured = kind == DefKind::Decreasing || kind == DefKind::NoncomputableDecreasing;
+    let parameter = if measured { take(in s, inout at) } else { 0 };
     indent(inout p, ind);
-    if kind == DefKind::Def {
+    if kind == DefKind::Def || kind == DefKind::Decreasing || kind == DefKind::Structural {
         p.r#out.push_str("def ");
-    } else if kind == DefKind::Noncomputable {
+    } else if kind == DefKind::Noncomputable
+        || kind == DefKind::NoncomputableDecreasing
+        || kind == DefKind::NoncomputableStructural
+    {
         p.r#out.push_str("noncomputable def ");
     } else if kind == DefKind::Partial {
         p.r#out.push_str("partial def ");
@@ -1161,6 +1171,7 @@ fn definition(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, ind: u6
     }
     name(inout p, in s, in pool, inout at);
     p.r#out.push_str(" ");
+    let mut counter = at;
     binders(inout p, in s, in pool, inout at);
     if p.err != 0 {
         return;
@@ -1173,6 +1184,35 @@ fn definition(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, ind: u6
     p.r#out.push_str(" := ");
     term(inout p, in s, in pool, inout at);
     end_line(inout p);
+    if measured && p.err == 0 {
+        if take(in s, inout counter) <= parameter {
+            fail(inout p, Code::NoBinders);
+            return;
+        }
+        for i in 0..parameter {
+            let prior_kind = take(in s, inout counter);
+            let named = take(in s, inout counter);
+            if named != 0 {
+                let off = take(in s, inout counter);
+                let len = take(in s, inout counter);
+            }
+            counter = term_end(in s, in pool, counter);
+        }
+        if take(in s, inout counter) != BinderKind::Explicit || take(in s, inout counter) == 0 {
+            fail(inout p, Code::NoBinders);
+            return;
+        }
+        indent(inout p, ind);
+        p.r#out.push_str("termination_by ");
+        ident(inout p, in s, in pool, inout counter);
+        p.r#out.push_str(".toNat");
+        end_line(inout p);
+        indent(inout p, ind);
+        p.r#out.push_str(
+            "decreasing_by rw [UInt64.toNat_sub_of_le] <;> simp (config := {zetaDelta := true}) [← UInt64.toNat_inj, UInt64.le_iff_toNat_le] at * <;> omega"
+        );
+        end_line(inout p);
+    }
 }
 
 // Fields: count, (field, type, has default, [default]).
@@ -1345,6 +1385,18 @@ fn declaration(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, ind: u
             } else {
                 type_declaration(inout p, in s, in pool, inout at, wrapping_add(ind, INDENT));
             }
+            if p.err != 0 {
+                return;
+            }
+        }
+        indent(inout p, ind);
+        p.r#out.push_str("end\n");
+    } else if tag == Decl::NoncomputableSection {
+        indent(inout p, ind);
+        p.r#out.push_str("noncomputable section\n");
+        let n = take(in s, inout at);
+        for i in 0..n {
+            declaration(inout p, in s, in pool, inout at, ind);
             if p.err != 0 {
                 return;
             }
