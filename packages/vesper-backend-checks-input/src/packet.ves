@@ -12,8 +12,14 @@ use self::windows_frame::{windows_frame_size};
 pub const MEMCPY: Str = "libcall:Memcpy";
 pub const MEMMOVE: Str = "libcall:Memmove";
 pub const MEMSET: Str = "libcall:Memset";
-const RECORD_KIND: u64 = 1;
-const RECORD_TARGET: u64 = 2;
+pub const RECORD_KIND: u64 = 1;
+pub const RECORD_TARGET: u64 = 2;
+
+pub copy struct PacketHeader {
+    length: u64,
+    records_at: u64,
+    frame: u64
+}
 
 fn write_libcall(mask: u64, id: u64, in text: Str, inout names: Names, inout r#out: ChunkSeq[u64]) {
     if (mask & wrapping_shl_u64(1, wrapping_u32(id))) != 0 {
@@ -24,6 +30,32 @@ fn write_libcall(mask: u64, id: u64, in text: Str, inout names: Names, inout r#o
 // The packet is [length, code bytes, length, unwind bytes] followed by
 // (offset, kind, symbol) relocation triples. Validate before emitting any
 // words so a failed packet cannot shift the following function's rows.
+pub fn packet_header(in packet: Slice[u8], windows: bool, aarch64: bool) -> Option[PacketHeader] {
+    let length = packet.try_read_u64_le(0)?;
+    if length == 0 || length > wrapping_sub(packet.len(), WORD_BYTES) {
+        return Option::None;
+    }
+    let end = wrapping_add(WORD_BYTES, length);
+    let unwind = packet.try_read_u64_le(end)?;
+    let start = wrapping_add(end, WORD_BYTES);
+    if unwind > wrapping_sub(packet.len(), start) {
+        return Option::None;
+    }
+    let records_at = wrapping_add(start, unwind);
+    let stride = RECORD_WORDS * WORD_BYTES;
+    let rest = wrapping_sub(packet.len(), records_at);
+    if rest % stride != 0 || (aarch64 && windows) {
+        return Option::None;
+    }
+    let frame = if windows {
+        windows_frame_size(in packet[start..records_at])
+    } else {
+        system_v_frame_size(in packet[start..records_at], aarch64)
+    };
+    let size = frame?;
+    Option::Some(PacketHeader { length: length, records_at: records_at, frame: size })
+}
+
 pub fn packet_section(
     in packet: Slice[u8],
     windows: bool,
@@ -31,34 +63,15 @@ pub fn packet_section(
     inout names: Names,
     inout r#out: ChunkSeq[u64]
 ) -> bool {
-    let length = packet.try_read_u64_le(0).unwrap_or(0);
-    if length == 0 || length > wrapping_sub(packet.len(), WORD_BYTES) {
-        return false;
-    }
-    let end = wrapping_add(WORD_BYTES, length);
-    let unwind = match packet.try_read_u64_le(end) {
-        Option::Some(n) => n,
+    let header = match packet_header(in packet, windows, aarch64) {
+        Option::Some(v) => v,
         Option::None => return false,
     };
-    let start = wrapping_add(end, WORD_BYTES);
-    if unwind > wrapping_sub(packet.len(), start) {
-        return false;
-    }
-    let records_at = wrapping_add(start, unwind);
+    let length = header.length;
+    let end = wrapping_add(WORD_BYTES, length);
+    let records_at = header.records_at;
     let stride = RECORD_WORDS * WORD_BYTES;
     let rest = wrapping_sub(packet.len(), records_at);
-    if rest % stride != 0 || (aarch64 && windows) {
-        return false;
-    }
-    let frame = if windows {
-        windows_frame_size(in packet[start..records_at])
-    } else {
-        system_v_frame_size(in packet[start..records_at], aarch64)
-    };
-    let size = match frame {
-        Option::Some(n) => n,
-        Option::None => return false,
-    };
     let mut mask: u64 = 0;
     for i in 0..rest / stride {
         let at = wrapping_add(records_at, wrapping_mul(i, stride));
@@ -87,7 +100,7 @@ pub fn packet_section(
         }
         r#out.push(word);
     }
-    r#out.push(size);
+    r#out.push(header.frame);
     // Rust writes a BTreeSet of strings, so the order is lexical rather
     // than relocation order or libcall number.
     r#out.push(widen_u64(count_ones_u64(mask)));

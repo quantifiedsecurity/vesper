@@ -1,0 +1,115 @@
+// Compile a standalone body with the same encoder and unwind decoder as
+// the stack verifier. The documentation pass owns the resulting bytes and
+// never defines or links a symbol.
+use @vesper/backend-checks::input::{WORD_BYTES};
+use @vesper/backend-checks-input::packet::{RECORD_KIND, RECORD_TARGET, packet_header};
+use @vesper/backend-checks-input::ssa::{verify_function};
+use @vesper/check-data::util::{add};
+use @vesper/cranelift-native::api::{Builder, Module, builder_free};
+use @vesper/cranelift-native::codes::{RelocKind as K, RelocTarget as T};
+use @vesper/cranelift-native::encode::{encode_with_unwind};
+use @vesper/cranelift-native::func::{Cat, Func, NameKind, NONE, w};
+use @vesper/cranelift-native::machine::{CC_WINDOWS, FUNCTION_NAMESPACE};
+use @vesper/cranelift-native::module::{RECORD_WORDS};
+
+// EmittedBody.call_words counts pairs, one for each call site.
+const CALL_WORDS: u64 = 2;
+
+pub struct Measurement {
+    code: ChunkSeq[u8],
+    relocs: ChunkSeq[u64],
+    frame: u64,
+    call_words: u64
+}
+
+// Walk the optimized layout independently of the relocation records.
+// Neither an indirect call nor a library routine has a local stack bound.
+fn direct_calls(in f: Func, inout callees: ChunkSeq[u32]) -> bool {
+    let mut block = f.first_block();
+    while block != NONE {
+        let mut inst = f.first_inst(block);
+        while inst != NONE {
+            let row = f.inst(inst);
+            if row.cat == Cat::CallIndirect {
+                return false;
+            }
+            if row.cat == Cat::Call || row.cat == Cat::ReturnCall {
+                let callee = f.ext_func(row.ent);
+                if callee.kind != NameKind::User || callee.ns != FUNCTION_NAMESPACE {
+                    return false;
+                }
+                callees.push(callee.index);
+            }
+            inst = f.next_inst(inst);
+        }
+        block = f.next_block(block);
+    }
+    true
+}
+
+// Instruction scheduling may reorder calls. Each target occurrence must
+// still correspond to exactly one call in the optimized layout.
+fn consume_call(inout callees: ChunkSeq[u32], id: u64) -> bool {
+    if id >= w(NONE) {
+        return false;
+    }
+    for i in 0..callees.len() {
+        if callees.try_get(i) == Option::Some(wrapping_u32(id)) {
+            callees[? i] = NONE;
+            return true;
+        }
+    }
+    false
+}
+
+fn measure(in m: Module, in f: Func) -> Option[Measurement] {
+    let mut callees = ChunkSeq::new[u32]();
+    if !verify_function(in f) || !direct_calls(in f, inout callees) {
+        return Option::None;
+    }
+    let packet = encode_with_unwind(in f, m.raw.target, in m.raw.decls);
+    let bytes = packet.as_slice();
+    let header = packet_header(in bytes, f.sig.cc == CC_WINDOWS, m.raw.target.aarch64)?;
+    let stride = RECORD_WORDS * WORD_BYTES;
+    if wrapping_sub(bytes.len(), header.records_at) / stride != callees.len() {
+        return Option::None;
+    }
+    let mut relocs = ChunkSeq::new[u64]();
+    for i in 0..callees.len() {
+        let at = add(header.records_at, wrapping_mul(i, stride));
+        let offset = bytes.try_read_u64_le(at)?;
+        let kind = bytes.try_read_u64_le(add(at, RECORD_KIND * WORD_BYTES))?;
+        let id = bytes.try_read_u64_le(add(at, RECORD_TARGET * WORD_BYTES))?;
+        let rel = m.raw.hosted_relocation(offset, kind, id);
+        if rel.space != T::Function
+            || (rel.kind != K::X86CallPltRel4
+                && rel.kind != K::X86CallPcRel4
+                && rel.kind != K::Arm64Call)
+            || !rel.fits(header.length)
+            || !consume_call(inout callees, rel.target)
+        {
+            return Option::None;
+        }
+        rel.append(inout relocs);
+    }
+    let mut code = ChunkSeq::new[u8]();
+    let start = WORD_BYTES;
+    code.extend(in bytes[start..add(start, header.length)]);
+    Option::Some(Measurement {
+        code: code,
+        relocs: relocs,
+        frame: header.frame,
+        call_words: wrapping_mul(callees.len(), CALL_WORDS)
+    })
+}
+
+pub fn observe_body(in m: Module, inout batch: ChunkSeq[Builder]) -> Option[Measurement] {
+    let b = batch.pop()?;
+    let result = if batch.len() == 0 && b.helpers.len() == 0 {
+        measure(in m, in b.raw.f)
+    } else {
+        Option::None
+    };
+    builder_free(sink b);
+    result
+}
