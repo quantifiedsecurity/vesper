@@ -1,0 +1,123 @@
+//! Hosted single-file object emission with Stage 2's native entry lowering.
+//! Select the lowering before making a request or writing an object. Package
+//! ABIs, target features, freestanding ISAs and CLIF use the module emitter.
+use @vesper/ast::{Ast, TYPE_FUNCTION, none};
+use @vesper/ast::lower::{HANDLER_EXPR_KIND, lower_source};
+use @vesper/check-collect::{declined, name_is};
+use @vesper/driver::{Options, has, slot_target_features};
+use @vesper/driver-front::{error, write_atomic_output};
+use @vesper/driver-front::host::{HostSession};
+use @vesper/exe-builder::object::{beside, parked_text};
+use @vesper/stage2-native::{entry_object, hosted_target};
+use super::single::{package_new_lib, package_remove, remove_quietly};
+
+const DIAGNOSTIC_SUFFIX: Str = ".err.txt";
+const ENTRY_FAILED: Str = "could not emit the native entry object";
+const DENORM: Str = "ConstDenorm";
+const REALTIME: Str = "Realtime";
+const FAILURE: Str = "Fail";
+
+// The entry lowerer keeps trait elaboration, effect substitutions and
+// lifted handler bodies together. A plain unlabelled Fail can stay on
+// the module ABI unless its enclosing function must be realtime bounded.
+fn needs_entry(in source: Str, in a: Ast) -> bool {
+    if declined(in source, in a) || a.effect_decls.len() != 0 {
+        return true;
+    }
+    for i in 0..a.types.len() {
+        if let Option::Some(ty) = a.types.at(i) {
+            if ty.kind == TYPE_FUNCTION {
+                return true;
+            }
+        }
+    }
+    let mut realtime = false;
+    for i in 0..a.effect_nodes.len() {
+        if let Option::Some(effect) = a.effect_nodes.at(i) {
+            if name_is(in a, effect.name, in DENORM) {
+                return true;
+            }
+            if name_is(in a, effect.name, in REALTIME) {
+                realtime = true;
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        if let Option::Some(e) = a.exprs.at(i) {
+            if e.kind == HANDLER_EXPR_KIND {
+                if let Option::Some(effect) = a.effect_nodes.at(widen_u64(e.a)) {
+                    if realtime
+                        || effect.label != none()
+                        || !name_is(in a, effect.name, in FAILURE)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn emit_hosted_entry(
+    inout s: HostSession,
+    in o: Options,
+    in source: Slice[u8],
+    in triple: Slice[u8],
+    in scratch: Slice[u8],
+    in entry: Str,
+    in missing: Str
+) -> Option[i64] eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    if o.verifiers != 0 || has(in o, slot_target_features()) {
+        return Option::None;
+    }
+    let target = hosted_target(in triple)?;
+    let text = String::from_utf8(in source)?;
+    let parsed = lower_source(in text.as_str());
+    if parsed.p.d.code.len() != 0 || !needs_entry(in text.as_str(), in parsed.ast) {
+        return Option::None;
+    }
+    let mut found = false;
+    for i in 0..parsed.ast.fns.len() {
+        if let Option::Some(f) = parsed.ast.fns.at(i) {
+            if name_is(in parsed.ast, f.name, in entry) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        return Option::Some(error(in missing.as_bytes()));
+    }
+    let root = match package_new_lib(in scratch, in source) {
+        Option::Some(root) => root,
+        Option::None => return Option::Some(error(in ENTRY_FAILED.as_bytes())),
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    let status = match String::from_utf8(in root.as_slice()) {
+        Option::Some(dir) => {
+            let (code, size) = entry_object(
+                in dir.as_str(),
+                in dir.as_str(),
+                in entry,
+                target,
+                inout bytes
+            );
+            if code == 0 && size != 0 && size == bytes.len() {
+                write_atomic_output(inout s, in o, in bytes.as_slice())
+            } else {
+                let sidecar = beside(in root.as_slice(), in DIAGNOSTIC_SUFFIX);
+                let message = parked_text(in sidecar.as_slice());
+                remove_quietly(in sidecar.as_slice(), false);
+                if message.len() == 0 {
+                    error(in ENTRY_FAILED.as_bytes())
+                } else {
+                    error(in message.as_slice())
+                }
+            }
+        },
+        Option::None => error(in ENTRY_FAILED.as_bytes()),
+    };
+    package_remove(in root.as_slice());
+    Option::Some(status)
+}
