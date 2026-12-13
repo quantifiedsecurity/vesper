@@ -2090,3 +2090,131 @@ pub fn palette_by_name_kind(in name: Slice[u8]) -> u8 {
         PALETTE_NAME_NONE
     }
 }
+
+// ---------------------------------------------------------------------------
+// ansi.rs: 24-bit SGR ANSI renderer.
+
+const ANSI_ESC: u8 = 27;
+const ANSI_SGR_END: u8 = 109;
+const ANSI_SGR_PREFIX: Str = "[38;2;";
+const ANSI_SGR_UNDERLINE: Str = "[4m";
+const ANSI_SGR_ITALIC: Str = "[3m";
+const ANSI_SGR_RESET: Str = "[0m";
+const ANSI_DEC_200: u64 = 200;
+const ANSI_DEC_100: u64 = 100;
+const ANSI_DEC_10: u64 = 10;
+
+fn ansi_write_u8_dec(v: u32, inout dst: Slice[u8], start: u64) -> u64 {
+    let mut out_len = start;
+    let mut rem = widen_u64(v & CHANNEL_MASK);
+    if rem >= ANSI_DEC_100 {
+        let mut d2: u64 = 1;
+        if rem >= ANSI_DEC_200 {
+            d2 = 2;
+            rem = wrapping_sub(rem, ANSI_DEC_200);
+        } else {
+            rem = wrapping_sub(rem, ANSI_DEC_100);
+        }
+        dst.try_set(out_len, wrapping_u8(wrapping_add(d2, widen_u64(ESC_CHAR_0))));
+        out_len = wrapping_add(out_len, 1);
+    }
+    if rem >= ANSI_DEC_10 || out_len != start {
+        let mut d1: u64 = 0;
+        loop {
+            if rem < ANSI_DEC_10 {
+                break;
+            }
+            rem = wrapping_sub(rem, ANSI_DEC_10);
+            d1 = wrapping_add(d1, 1);
+        }
+        dst.try_set(out_len, wrapping_u8(wrapping_add(d1, widen_u64(ESC_CHAR_0))));
+        out_len = wrapping_add(out_len, 1);
+    }
+    dst.try_set(out_len, wrapping_u8(wrapping_add(rem, widen_u64(ESC_CHAR_0))));
+    wrapping_add(out_len, 1)
+}
+
+fn ansi_write_esc_str(in suffix: Str, inout dst: Slice[u8], start: u64) -> u64 {
+    dst.try_set(start, ANSI_ESC);
+    css_write_bytes(in suffix.as_bytes(), inout dst, wrapping_add(start, 1))
+}
+
+fn ansi_copy_span(
+    in src: Slice[u8],
+    span_start: u64,
+    span_end: u64,
+    inout dst: Slice[u8],
+    out_start: u64
+) -> u64 {
+    let mut i = span_start;
+    let mut out_len = out_start;
+    let limit = if span_end <= src.len() {
+        span_end
+    } else {
+        src.len()
+    };
+    loop {
+        if i >= limit {
+            break;
+        }
+        dst.try_set(out_len, wire_g8(in src, i));
+        out_len = wrapping_add(out_len, 1);
+        i = wrapping_add(i, 1);
+    }
+    out_len
+}
+
+pub fn ansi_render(
+    in src: Slice[u8],
+    in starts: Slice[u32],
+    in ends: Slice[u32],
+    in classes: Slice[u32],
+    in live_linear: Slice[u8],
+    in rgb_hexes: Slice[u32],
+    inout dst: Slice[u8],
+) -> u64 {
+    let count = starts.len();
+    if ends.len() != count
+        || classes.len() != count
+        || live_linear.len() != count
+        || rgb_hexes.len() != count
+    {
+        return 0;
+    }
+    let mut out_len: u64 = 0;
+    let mut i: u64 = 0;
+    loop {
+        if i >= count {
+            break;
+        }
+        let span_start = widen_u64(facts_g32(in starts, i));
+        let span_end = widen_u64(facts_g32(in ends, i));
+        let class_id = wrapping_u16(widen_u64(facts_g32(in classes, i)));
+        if class_id == TC_WHITESPACE {
+            out_len = ansi_copy_span(in src, span_start, span_end, inout dst, out_len);
+        } else {
+            let hex = facts_g32(in rgb_hexes, i);
+            let r = (hex >> CHANNEL_RED_SHIFT) & CHANNEL_MASK;
+            let g = (hex >> CHANNEL_GREEN_SHIFT) & CHANNEL_MASK;
+            let b = hex & CHANNEL_MASK;
+            out_len = ansi_write_esc_str(in ANSI_SGR_PREFIX, inout dst, out_len);
+            out_len = ansi_write_u8_dec(r, inout dst, out_len);
+            dst.try_set(out_len, CSS_SEMICOLON);
+            out_len = ansi_write_u8_dec(g, inout dst, wrapping_add(out_len, 1));
+            dst.try_set(out_len, CSS_SEMICOLON);
+            out_len = ansi_write_u8_dec(b, inout dst, wrapping_add(out_len, 1));
+            dst.try_set(out_len, ANSI_SGR_END);
+            out_len = wrapping_add(out_len, 1);
+            if wire_g8(in live_linear, i) != 0 {
+                out_len = ansi_write_esc_str(in ANSI_SGR_UNDERLINE, inout dst, out_len);
+            }
+            if class_id == TC_EFFECT_ABORTABLE {
+                out_len = ansi_write_esc_str(in ANSI_SGR_ITALIC, inout dst, out_len);
+            }
+            out_len = ansi_copy_span(in src, span_start, span_end, inout dst, out_len);
+            out_len = ansi_write_esc_str(in ANSI_SGR_RESET, inout dst, out_len);
+        }
+        i = wrapping_add(i, 1);
+    }
+    out_len
+}

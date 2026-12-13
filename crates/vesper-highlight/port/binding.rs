@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn vesper_highlight_seq_new(capacity: i64, stride: i64) -> i64;
     fn vesper_highlight_seq_free(seq: i64) -> i64;
     fn vesper_highlight_live_allocations() -> i64;
+    fn vesper_highlight_ansi_render(src: *mut u64, starts: *mut u64, ends: *mut u64, classes: *mut u64, live_linear: *mut u64, rgb_hexes: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_ansi_strip(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_color_channels_hex(r: i64, g: i64, b: i64) -> i64;
     fn vesper_highlight_color_contrast_ratio_from_lums(la_bits: i64, lb_bits: i64) -> i64;
@@ -84,6 +85,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_highlight_live_allocations() }
+}
+
+/// Calls `ansi_render` of the Vesper library `highlight` (`vesper_highlight_ansi_render`).
+pub fn ansi_render(src: &[u8], starts: &[u32], ends: &[u32], classes: &[u32], live_linear: &[u8], rgb_hexes: &[u32], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_ansi_render` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice(starts, |view_starts| vesper_port_abi::with_slice(ends, |view_ends| vesper_port_abi::with_slice(classes, |view_classes| vesper_port_abi::with_slice(live_linear, |view_live_linear| vesper_port_abi::with_slice(rgb_hexes, |view_rgb_hexes| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_ansi_render(view_src, view_starts, view_ends, view_classes, view_live_linear, view_rgb_hexes, view_dst) })))))));
+    raw as u64
 }
 
 /// Calls `ansi_strip` of the Vesper library `highlight` (`vesper_highlight_ansi_strip`).
