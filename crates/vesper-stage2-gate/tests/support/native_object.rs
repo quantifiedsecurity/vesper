@@ -966,14 +966,6 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
                  wrapping_add(r.get(first), r.get(second))\n\
              }\n\
          }\n\
-         pub fn decline_region_stale(read: bool) -> i64 {\n\
-             region r(256) {\n\
-                 let m = r.checkpoint();\n\
-                 let (b, _) = (r.box(2), 0);\n\
-                 r.rewind(sink m);\n\
-                 if read { r.get(b) } else { 0 }\n\
-             }\n\
-         }\n\
          pub fn constant_time_equal(x: u64, y: u64) -> bool eff [ConstTime] {\n\
              wrapping_sub(x, y) == 0\n\
          }\n\
@@ -1462,11 +1454,6 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
     assert_ne!(compile("decline_ambient_capacity"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
-    assert_ne!(compile("decline_region_stale"), 0);
-    assert!(
-        read_stage2_sidecar_notes(&object)
-            .contains("E0796: region box 'b' is used after a rewind discarded its allocation")
-    );
     assert_ne!(compile("decline_explicit_handler_label"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
     assert_ne!(compile("decline_consttime_divide"), 0);
@@ -1590,6 +1577,29 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     );
     let routes_object = dir.join("native-enum-routes.o");
     std::fs::rename(&object, &routes_object).unwrap();
+    // Rewind checking runs before entry selection. Keep this invalid access
+    // out of the package until all the valid scalar entries have compiled.
+    std::fs::write(
+        package.join("src/lib.ves"),
+        "pub fn decline_region_stale(read: bool) -> i64 {\n\
+             region r(256) {\n\
+                 let m = r.checkpoint();\n\
+                 let (b, _) = (r.box(2), 0);\n\
+                 r.rewind(sink m);\n\
+                 if read { r.get(b) } else { 0 }\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    assert_ne!(compile("decline_region_stale"), 0);
+    assert!(
+        read_stage2_sidecar_notes(&object)
+            .contains("E0796: region box 'b' is used after a rewind discarded its allocation")
+    );
+    assert!(
+        !object.exists(),
+        "rejected stale region access emitted an object"
+    );
     let alternatives =
         std::fs::read_to_string(repo().join("tests/fixtures/ergonomics/or_patterns.ves")).unwrap();
     std::fs::write(
