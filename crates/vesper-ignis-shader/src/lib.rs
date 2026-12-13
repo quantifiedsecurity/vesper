@@ -3,6 +3,8 @@
 //! and explicit entry names. Host paths never cross the guest boundary.
 
 mod artifact;
+#[cfg(vesper_port)]
+pub(crate) mod port;
 pub use artifact::{Artifact, Bundle, Target, WireField, WireRecord};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -10,9 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use vesper_loom_sandbox::{ResourceLimits, SandboxError, compiler::CompilerGuest};
 
+#[cfg(not(vesper_port))]
 const MAX_SOURCE: usize = 1 << 20;
 const MAX_GUEST: usize = 64 << 20;
+#[cfg(not(vesper_port))]
 const MAX_ENTRY: usize = 256;
+#[cfg(not(vesper_port))]
 const MAX_ENTRIES: usize = 32;
 const MAX_OUTPUT: usize = 32 << 20;
 const MEMORY: usize = 512 << 20;
@@ -113,27 +118,34 @@ impl Compiler {
     }
 
     fn key(&self, source: &str, entries: &[&str], targets: Targets) -> Result<blake3::Hash, Error> {
-        if source.is_empty() || source.len() > MAX_SOURCE || source.contains('\0') {
-            return Err(Error::Request("invalid shader source size or embedded NUL"));
-        }
-        if !(1..=MAX_ENTRIES).contains(&entries.len()) {
-            return Err(Error::Request("invalid shader entry count"));
+        #[cfg(vesper_port)]
+        crate::port::validate_request(source, entries)?;
+        #[cfg(not(vesper_port))]
+        {
+            if source.is_empty() || source.len() > MAX_SOURCE || source.contains('\0') {
+                return Err(Error::Request("invalid shader source size or embedded NUL"));
+            }
+            if !(1..=MAX_ENTRIES).contains(&entries.len()) {
+                return Err(Error::Request("invalid shader entry count"));
+            }
+            for (i, name) in entries.iter().enumerate() {
+                if name.is_empty()
+                    || name.len() > MAX_ENTRY
+                    || entries[..i].contains(name)
+                    || !name.bytes().enumerate().all(|(j, c)| {
+                        c == b'_' || c.is_ascii_alphabetic() || (j > 0 && c.is_ascii_digit())
+                    })
+                {
+                    return Err(Error::Request("invalid or repeated shader entry"));
+                }
+            }
         }
         let mut h = blake3::Hasher::new_derive_key(DOMAIN);
         h.update(self.identity.as_bytes());
         h.update(targets.argument().as_bytes());
         h.update(&(source.len() as u64).to_le_bytes());
         h.update(source.as_bytes());
-        for (i, name) in entries.iter().enumerate() {
-            if name.is_empty()
-                || name.len() > MAX_ENTRY
-                || entries[..i].contains(name)
-                || !name.bytes().enumerate().all(|(j, c)| {
-                    c == b'_' || c.is_ascii_alphabetic() || (j > 0 && c.is_ascii_digit())
-                })
-            {
-                return Err(Error::Request("invalid or repeated shader entry"));
-            }
+        for name in entries {
             h.update(&(name.len() as u64).to_le_bytes());
             h.update(name.as_bytes());
         }

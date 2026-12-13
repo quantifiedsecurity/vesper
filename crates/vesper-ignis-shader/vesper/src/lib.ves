@@ -1,0 +1,570 @@
+// Vesper port of crates/vesper-ignis-shader pure validation and reflection logic:
+// - Request validation (source size/NUL, entry count, identifier syntax, uniqueness)
+// - SPIR-V 1.6 framing and OpEntryPoint stage verification
+// - IGNIS01 artifact bundle framing verification
+// - Slang JSON reflection wire-record layout verification
+
+use @vesper/json-doc::json::{
+    ARRAY, Doc, NONE, failed, field, item, items, kind, parse, root, str_is, u64_value
+};
+
+// Request validation limits.
+const MAX_SOURCE: u64 = 1048576;
+const MAX_ENTRY: u64 = 256;
+const MAX_ENTRIES: u64 = 32;
+
+// Request validation status codes.
+pub const REQ_OK: u64 = 0;
+pub const REQ_BAD_SOURCE: u64 = 1;
+pub const REQ_BAD_ENTRY_COUNT: u64 = 2;
+pub const REQ_BAD_ENTRY: u64 = 3;
+
+// ASCII byte constants for identifier validation.
+const BYTE_NUL: u8 = 0;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_UPPER_A: u8 = 65;
+const BYTE_UPPER_Z: u8 = 90;
+const BYTE_UNDERSCORE: u8 = 95;
+const BYTE_LOWER_A: u8 = 97;
+const BYTE_LOWER_Z: u8 = 122;
+
+// Byte/word sizes and bit shifts.
+const WORD_BYTES: u64 = 4;
+const OPCODE_BITS: u32 = 16;
+const OPCODE_MASK: u64 = 65535;
+
+// SPIR-V 1.6 constants.
+const SPIRV_MAGIC: u64 = 119734787;
+const SPIRV_VERSION_1_6: u64 = 67072;
+const SPIRV_HEADER_WORDS: u64 = 5;
+const SPIRV_HEADER_BYTES: u64 = 20;
+const SPIRV_OP_ENTRY_POINT: u64 = 15;
+const SPIRV_ENTRY_MIN_WORDS: u64 = 4;
+
+// SPIR-V ExecutionModel values.
+const MODEL_VERTEX: u64 = 0;
+const MODEL_FRAGMENT: u64 = 4;
+const MODEL_GL_COMPUTE: u64 = 5;
+const MODEL_RAY_GENERATION_KHR: u64 = 5313;
+const MODEL_INTERSECTION_KHR: u64 = 5314;
+const MODEL_ANY_HIT_KHR: u64 = 5315;
+const MODEL_CLOSEST_HIT_KHR: u64 = 5316;
+const MODEL_MISS_KHR: u64 = 5317;
+const MODEL_CALLABLE_KHR: u64 = 5318;
+const MODEL_TASK_EXT: u64 = 5364;
+const MODEL_MESH_EXT: u64 = 5365;
+
+// Returned stage codes for check_spirv (1..=11).
+pub const STAGE_NONE: u64 = 0;
+pub const STAGE_COMPUTE: u64 = 1;
+pub const STAGE_VERTEX: u64 = 2;
+pub const STAGE_FRAGMENT: u64 = 3;
+pub const STAGE_MESH: u64 = 4;
+pub const STAGE_AMPLIFICATION: u64 = 5;
+pub const STAGE_RAYGEN: u64 = 6;
+pub const STAGE_CLOSEST_HIT: u64 = 7;
+pub const STAGE_ANY_HIT: u64 = 8;
+pub const STAGE_MISS: u64 = 9;
+pub const STAGE_INTERSECTION: u64 = 10;
+pub const STAGE_CALLABLE: u64 = 11;
+
+// Error codes for check_spirv (>= 100).
+pub const ERR_MISALIGNED: u64 = 100;
+pub const ERR_VERSION: u64 = 101;
+pub const ERR_INST_LEN: u64 = 102;
+pub const ERR_ENTRY_POINT: u64 = 103;
+pub const ERR_UNSUPPORTED_STAGE: u64 = 104;
+pub const ERR_DUPLICATE_ENTRY: u64 = 105;
+pub const ERR_MISSING_ENTRY: u64 = 106;
+
+// IGNIS01 bundle magic bytes ("IGNIS01\0").
+const MAGIC_LEN: u64 = 8;
+const MAGIC_0: u8 = 73;
+const MAGIC_1: u8 = 71;
+const MAGIC_2: u8 = 78;
+const MAGIC_3: u8 = 73;
+const MAGIC_4: u8 = 83;
+const MAGIC_5: u8 = 48;
+const MAGIC_6: u8 = 49;
+const MAGIC_7: u8 = 0;
+
+// Bundle framing status codes.
+pub const FRAME_OK: u64 = 0;
+pub const FRAME_BAD_MAGIC: u64 = 1;
+pub const FRAME_TRUNCATED: u64 = 2;
+pub const FRAME_EMPTY: u64 = 3;
+pub const FRAME_TRAILING: u64 = 4;
+
+// Wire field packed record header: 3 u32s (offset, bytes, lanes) + u32 name_len + name + u32 scalar_len + scalar.
+const WIRE_FIXED_U32S: u64 = 3;
+
+fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
+    match bytes.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn read_u32_le(in bytes: Slice[u8], offset: u64) -> u64 {
+    match bytes.try_read_u32_le(offset) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn is_ascii_alpha(c: u8) -> bool {
+    (c >= BYTE_UPPER_A && c <= BYTE_UPPER_Z) || (c >= BYTE_LOWER_A && c <= BYTE_LOWER_Z)
+}
+
+fn is_ascii_digit(c: u8) -> bool {
+    c >= BYTE_ZERO && c <= BYTE_NINE
+}
+
+fn slice_eq(in a: Slice[u8], a_off: u64, in b: Slice[u8], b_off: u64, len: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < len {
+        if byte_at(in a, wrapping_add(a_off, i)) != byte_at(in b, wrapping_add(b_off, i)) {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    true
+}
+
+fn valid_entry_name(in buf: Slice[u8], off: u64, len: u64) -> bool {
+    if len == 0 || len > MAX_ENTRY {
+        return false;
+    }
+    let mut j: u64 = 0;
+    while j < len {
+        let c: u8 = byte_at(in buf, wrapping_add(off, j));
+        let ok: bool = c == BYTE_UNDERSCORE || is_ascii_alpha(c) || (j > 0 && is_ascii_digit(c));
+        if !ok {
+            return false;
+        }
+        j = wrapping_add(j, 1);
+    }
+    true
+}
+
+// Validate shader source and length-prefixed entry names.
+pub fn validate_request(
+    in source: Slice[u8],
+    in entries_packed: Slice[u8],
+    entry_count: u64
+) -> u64 {
+    let src_len: u64 = source.len();
+    if src_len == 0 || src_len > MAX_SOURCE {
+        return REQ_BAD_SOURCE;
+    }
+    let mut si: u64 = 0;
+    while si < src_len {
+        if byte_at(in source, si) == BYTE_NUL {
+            return REQ_BAD_SOURCE;
+        }
+        si = wrapping_add(si, 1);
+    }
+    if entry_count == 0 || entry_count > MAX_ENTRIES {
+        return REQ_BAD_ENTRY_COUNT;
+    }
+    let mut offsets: ChunkSeq[u64] = ChunkSeq::new();
+    let mut lens: ChunkSeq[u64] = ChunkSeq::new();
+    let mut pos: u64 = 0;
+    let total: u64 = entries_packed.len();
+    let mut i: u64 = 0;
+    while i < entry_count {
+        if wrapping_add(pos, WORD_BYTES) > total {
+            return REQ_BAD_ENTRY;
+        }
+        let len: u64 = read_u32_le(in entries_packed, pos);
+        pos = wrapping_add(pos, WORD_BYTES);
+        if wrapping_add(pos, len) > total {
+            return REQ_BAD_ENTRY;
+        }
+        if !valid_entry_name(in entries_packed, pos, len) {
+            return REQ_BAD_ENTRY;
+        }
+        let mut prev: u64 = 0;
+        while prev < i {
+            let p_len: u64 = match lens.try_get(prev) {
+                Option::Some(v) => v,
+                Option::None => 0,
+            };
+            if p_len == len {
+                let p_off: u64 = match offsets.try_get(prev) {
+                    Option::Some(v) => v,
+                    Option::None => 0,
+                };
+                if slice_eq(in entries_packed, p_off, in entries_packed, pos, len) {
+                    return REQ_BAD_ENTRY;
+                }
+            }
+            prev = wrapping_add(prev, 1);
+        }
+        offsets.push(pos);
+        lens.push(len);
+        pos = wrapping_add(pos, len);
+        i = wrapping_add(i, 1);
+    }
+    if pos != total {
+        return REQ_BAD_ENTRY;
+    }
+    REQ_OK
+}
+
+fn execution_model_stage(model: u64) -> u64 {
+    if model == MODEL_GL_COMPUTE {
+        return STAGE_COMPUTE;
+    }
+    if model == MODEL_VERTEX {
+        return STAGE_VERTEX;
+    }
+    if model == MODEL_FRAGMENT {
+        return STAGE_FRAGMENT;
+    }
+    if model == MODEL_MESH_EXT {
+        return STAGE_MESH;
+    }
+    if model == MODEL_TASK_EXT {
+        return STAGE_AMPLIFICATION;
+    }
+    if model == MODEL_RAY_GENERATION_KHR {
+        return STAGE_RAYGEN;
+    }
+    if model == MODEL_CLOSEST_HIT_KHR {
+        return STAGE_CLOSEST_HIT;
+    }
+    if model == MODEL_ANY_HIT_KHR {
+        return STAGE_ANY_HIT;
+    }
+    if model == MODEL_MISS_KHR {
+        return STAGE_MISS;
+    }
+    if model == MODEL_INTERSECTION_KHR {
+        return STAGE_INTERSECTION;
+    }
+    if model == MODEL_CALLABLE_KHR {
+        return STAGE_CALLABLE;
+    }
+    STAGE_NONE
+}
+
+fn entry_name_matches(
+    in bytes: Slice[u8],
+    name_off: u64,
+    name_bytes: u64,
+    in entry: Slice[u8]
+) -> bool {
+    let entry_len: u64 = entry.len();
+    let mut nul_pos: u64 = name_bytes;
+    let mut i: u64 = 0;
+    while i < name_bytes {
+        if byte_at(in bytes, wrapping_add(name_off, i)) == BYTE_NUL {
+            nul_pos = i;
+            break;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if nul_pos == name_bytes || nul_pos != entry_len {
+        return false;
+    }
+    slice_eq(in bytes, name_off, in entry, 0, entry_len)
+}
+
+// Verify SPIR-V 1.6 framing and OpEntryPoint for `entry`.
+// Returns STAGE_* (1..=11) on success, or ERR_* (>= 100) on error.
+pub fn check_spirv(in bytes: Slice[u8], in entry: Slice[u8]) -> u64 {
+    let total_bytes: u64 = bytes.len();
+    if total_bytes % WORD_BYTES != 0 {
+        return ERR_MISALIGNED;
+    }
+    if total_bytes < SPIRV_HEADER_BYTES {
+        return ERR_VERSION;
+    }
+    let magic: u64 = read_u32_le(in bytes, 0);
+    let version: u64 = read_u32_le(in bytes, WORD_BYTES);
+    let reserved: u64 = read_u32_le(in bytes, wrapping_mul(WORD_BYTES, 4));
+    if magic != SPIRV_MAGIC || version != SPIRV_VERSION_1_6 || reserved != 0 {
+        return ERR_VERSION;
+    }
+    let total_words: u64 = total_bytes / WORD_BYTES;
+    let mut word_idx: u64 = SPIRV_HEADER_WORDS;
+    let mut found: u64 = STAGE_NONE;
+    while word_idx < total_words {
+        let first: u64 = read_u32_le(in bytes, wrapping_mul(word_idx, WORD_BYTES));
+        let size: u64 = first >> OPCODE_BITS;
+        let remaining: u64 = wrapping_sub(total_words, word_idx);
+        if size == 0 || size > remaining {
+            return ERR_INST_LEN;
+        }
+        let opcode: u64 = first & OPCODE_MASK;
+        if opcode == SPIRV_OP_ENTRY_POINT {
+            if size < SPIRV_ENTRY_MIN_WORDS {
+                return ERR_ENTRY_POINT;
+            }
+            let model: u64 = read_u32_le(
+                in bytes,
+                wrapping_mul(wrapping_add(word_idx, 1), WORD_BYTES)
+            );
+            let name_off: u64 = wrapping_mul(wrapping_add(word_idx, 3), WORD_BYTES);
+            let name_bytes: u64 = wrapping_mul(wrapping_sub(size, 3), WORD_BYTES);
+            if entry_name_matches(in bytes, name_off, name_bytes, in entry) {
+                let stage: u64 = execution_model_stage(model);
+                if stage == STAGE_NONE {
+                    return ERR_UNSUPPORTED_STAGE;
+                }
+                if found != STAGE_NONE {
+                    return ERR_DUPLICATE_ENTRY;
+                }
+                found = stage;
+            }
+        }
+        word_idx = wrapping_add(word_idx, size);
+    }
+    if found == STAGE_NONE {
+        return ERR_MISSING_ENTRY;
+    }
+    found
+}
+
+fn has_ignis_magic(in data: Slice[u8]) -> bool {
+    if data.len() < MAGIC_LEN {
+        return false;
+    }
+    if byte_at(in data, 0) != MAGIC_0 {
+        return false;
+    }
+    if byte_at(in data, 1) != MAGIC_1 {
+        return false;
+    }
+    if byte_at(in data, 2) != MAGIC_2 {
+        return false;
+    }
+    if byte_at(in data, 3) != MAGIC_3 {
+        return false;
+    }
+    if byte_at(in data, 4) != MAGIC_4 {
+        return false;
+    }
+    if byte_at(in data, 5) != MAGIC_5 {
+        return false;
+    }
+    if byte_at(in data, 6) != MAGIC_6 {
+        return false;
+    }
+    byte_at(in data, 7) == MAGIC_7
+}
+
+// Verify IGNIS01 bundle framing: magic + target_count * (1 reflection + entry_count code blobs) + no trailing bytes.
+pub fn check_bundle_framing(in data: Slice[u8], target_count: u64, entry_count: u64) -> u64 {
+    if !has_ignis_magic(in data) {
+        return FRAME_BAD_MAGIC;
+    }
+    let total: u64 = data.len();
+    let mut pos: u64 = MAGIC_LEN;
+    let blobs_per_target: u64 = wrapping_add(1, entry_count);
+    let total_blobs: u64 = wrapping_mul(target_count, blobs_per_target);
+    let mut i: u64 = 0;
+    while i < total_blobs {
+        if wrapping_add(pos, WORD_BYTES) > total {
+            return FRAME_TRUNCATED;
+        }
+        let len: u64 = read_u32_le(in data, pos);
+        pos = wrapping_add(pos, WORD_BYTES);
+        if len == 0 {
+            return FRAME_EMPTY;
+        }
+        if wrapping_add(pos, len) > total {
+            return FRAME_TRUNCATED;
+        }
+        pos = wrapping_add(pos, len);
+        i = wrapping_add(i, 1);
+    }
+    if pos != total {
+        return FRAME_TRAILING;
+    }
+    FRAME_OK
+}
+
+fn copy_subslice(in src: Slice[u8], off: u64, len: u64) -> ChunkSeq[u8] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new();
+    let mut i: u64 = 0;
+    while i < len {
+        buf.push(byte_at(in src, wrapping_add(off, i)));
+        i = wrapping_add(i, 1);
+    }
+    buf
+}
+
+fn str_eq_lit(in doc: Doc, node_id: u64, in lit: Str) -> bool {
+    let lit_bytes: Slice[u8] = lit.as_bytes();
+    str_is(in doc, node_id, in lit_bytes)
+}
+
+// Verify Slang reflection JSON against an expected WireRecord.
+// fields_packed encodes `field_count` records, each:
+//   offset: u32 LE, bytes: u32 LE, lanes: u32 LE,
+//   name_len: u32 LE, name: [u8; name_len],
+//   scalar_len: u32 LE, scalar: [u8; scalar_len]
+pub fn verify_wire_record(
+    in reflection_json: Slice[u8],
+    in parameter: Slice[u8],
+    expected_size: u64,
+    in fields_packed: Slice[u8],
+    field_count: u64
+) -> bool {
+    let doc: Doc = parse(in reflection_json);
+    if failed(in doc) {
+        return false;
+    }
+    let root_node: u64 = root(in doc);
+    let params: u64 = field(in doc, root_node, in "parameters");
+    if kind(in doc, params) != ARRAY {
+        return false;
+    }
+    let param_count: u64 = items(in doc, params);
+    let mut param: u64 = NONE;
+    let mut pi: u64 = 0;
+    while pi < param_count {
+        let cand: u64 = item(in doc, params, pi);
+        let name_node: u64 = field(in doc, cand, in "name");
+        if str_is(in doc, name_node, in parameter) {
+            param = cand;
+            break;
+        }
+        pi = wrapping_add(pi, 1);
+    }
+    if param == NONE {
+        return false;
+    }
+    let param_type: u64 = field(in doc, param, in "type");
+    let record: u64 = field(in doc, param_type, in "resultType");
+    let fields: u64 = field(in doc, record, in "fields");
+    if kind(in doc, fields) != ARRAY {
+        return false;
+    }
+    if items(in doc, fields) != field_count {
+        return false;
+    }
+    let sizes: u64 = field(in doc, record, in "sizes");
+    if kind(in doc, sizes) != ARRAY {
+        return false;
+    }
+    let size_count: u64 = items(in doc, sizes);
+    let mut size_ok: bool = false;
+    let mut si: u64 = 0;
+    while si < size_count {
+        let s: u64 = item(in doc, sizes, si);
+        let s_kind: u64 = field(in doc, s, in "kind");
+        let s_val: u64 = field(in doc, s, in "value");
+        if str_eq_lit(in doc, s_kind, in "uniform") {
+            match u64_value(in doc, s_val) {
+                Option::Some(v) => {
+                    if v == expected_size {
+                        size_ok = true;
+                        break;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        si = wrapping_add(si, 1);
+    }
+    if !size_ok {
+        return false;
+    }
+    let packed_len: u64 = fields_packed.len();
+    let mut pos: u64 = 0;
+    let mut fi: u64 = 0;
+    while fi < field_count {
+        if wrapping_add(pos, wrapping_mul(WIRE_FIXED_U32S, WORD_BYTES)) > packed_len {
+            return false;
+        }
+        let want_offset: u64 = read_u32_le(in fields_packed, pos);
+        let want_bytes: u64 = read_u32_le(in fields_packed, wrapping_add(pos, WORD_BYTES));
+        let want_lanes: u64 = read_u32_le(
+            in fields_packed,
+            wrapping_add(pos, wrapping_mul(WORD_BYTES, 2))
+        );
+        pos = wrapping_add(pos, wrapping_mul(WIRE_FIXED_U32S, WORD_BYTES));
+
+        if wrapping_add(pos, WORD_BYTES) > packed_len {
+            return false;
+        }
+        let name_len: u64 = read_u32_le(in fields_packed, pos);
+        pos = wrapping_add(pos, WORD_BYTES);
+        if wrapping_add(pos, name_len) > packed_len {
+            return false;
+        }
+        let want_name_seq: ChunkSeq[u8] = copy_subslice(in fields_packed, pos, name_len);
+        pos = wrapping_add(pos, name_len);
+
+        if wrapping_add(pos, WORD_BYTES) > packed_len {
+            return false;
+        }
+        let scalar_len: u64 = read_u32_le(in fields_packed, pos);
+        pos = wrapping_add(pos, WORD_BYTES);
+        if wrapping_add(pos, scalar_len) > packed_len {
+            return false;
+        }
+        let want_scalar_seq: ChunkSeq[u8] = copy_subslice(in fields_packed, pos, scalar_len);
+        pos = wrapping_add(pos, scalar_len);
+
+        let actual: u64 = item(in doc, fields, fi);
+        let actual_name: u64 = field(in doc, actual, in "name");
+        let want_name_slice: Slice[u8] = want_name_seq.as_slice();
+        if !str_is(in doc, actual_name, in want_name_slice) {
+            return false;
+        }
+        let binding: u64 = field(in doc, actual, in "binding");
+        if !str_eq_lit(in doc, field(in doc, binding, in "kind"), in "uniform") {
+            return false;
+        }
+        match u64_value(in doc, field(in doc, binding, in "offset")) {
+            Option::Some(v) => {
+                if v != want_offset {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        match u64_value(in doc, field(in doc, binding, in "size")) {
+            Option::Some(v) => {
+                if v != want_bytes {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        let ty: u64 = field(in doc, actual, in "type");
+        let ty_kind: u64 = field(in doc, ty, in "kind");
+        let want_scalar_slice: Slice[u8] = want_scalar_seq.as_slice();
+        if str_eq_lit(in doc, ty_kind, in "vector") {
+            match u64_value(in doc, field(in doc, ty, in "elementCount")) {
+                Option::Some(v) => {
+                    if v != want_lanes {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+            let elem_ty: u64 = field(in doc, ty, in "elementType");
+            if !str_is(in doc, field(in doc, elem_ty, in "scalarType"), in want_scalar_slice) {
+                return false;
+            }
+        } else {
+            if want_lanes != 1 {
+                return false;
+            }
+            if !str_eq_lit(in doc, ty_kind, in "scalar") {
+                return false;
+            }
+            if !str_is(in doc, field(in doc, ty, in "scalarType"), in want_scalar_slice) {
+                return false;
+            }
+        }
+        fi = wrapping_add(fi, 1);
+    }
+    pos == packed_len
+}

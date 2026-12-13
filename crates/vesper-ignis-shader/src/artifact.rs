@@ -1,13 +1,20 @@
 use super::{Error, Targets};
 use serde_json::Value;
+#[cfg(any(test, not(vesper_port)))]
 use spirv::{ExecutionModel, Op};
 
 const MAGIC: &[u8] = b"IGNIS01\0";
+#[cfg(any(test, not(vesper_port)))]
 const VERSION_1_6: u32 = 0x0001_0600;
+#[cfg(not(vesper_port))]
 const HEADER_WORDS: usize = 5;
+#[cfg(any(test, not(vesper_port)))]
 const OPCODE_BITS: u32 = 16;
+#[cfg(not(vesper_port))]
 const UNIFORM: &str = "uniform";
+#[cfg(not(vesper_port))]
 const VECTOR: &str = "vector";
+#[cfg(not(vesper_port))]
 const SCALAR: &str = "scalar";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +66,12 @@ fn words(bytes: &[u8]) -> Result<Vec<u32>, Error> {
 
 // This checks framing and entry identity. It is not a substitute for a full
 // SPIR-V validator. Only trusted toolchains may supply executable artifacts.
+#[cfg(vesper_port)]
+fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
+    crate::port::check_spirv(bytes, entry)
+}
+
+#[cfg(not(vesper_port))]
 fn check_spirv(bytes: &[u8], entry: &str) -> Result<&'static str, Error> {
     let words = words(bytes)?;
     if !matches!(
@@ -128,13 +141,15 @@ impl Bundle {
         selection: Targets,
         fuel_consumed: Option<u64>,
     ) -> Result<Self, Error> {
-        let mut data = data
-            .strip_prefix(MAGIC)
-            .ok_or(Error::Artifact("unknown Slang protocol"))?;
         let targets: &[Target] = match selection {
             Targets::Vulkan | Targets::VulkanHeap => &[Target::Spirv],
             Targets::Portable => &[Target::Spirv, Target::Hlsl, Target::Metal],
         };
+        #[cfg(vesper_port)]
+        crate::port::check_bundle_framing(data, targets.len(), entries.len())?;
+        let mut data = data
+            .strip_prefix(MAGIC)
+            .ok_or(Error::Artifact("unknown Slang protocol"))?;
         let mut artifacts = Vec::new();
         let mut stages = Vec::new();
         for &target in targets {
@@ -228,6 +243,15 @@ impl Artifact {
         self.code.get(index).map(Vec::as_slice)
     }
 
+    #[cfg(vesper_port)]
+    fn matches(&self, expected: &WireRecord<'_>) -> bool {
+        let Ok(reflection_json) = serde_json::to_vec(&self.reflection) else {
+            return false;
+        };
+        crate::port::verify_wire_record(&reflection_json, expected)
+    }
+
+    #[cfg(not(vesper_port))]
     fn matches(&self, expected: &WireRecord<'_>) -> bool {
         let Some(param) = self.reflection["parameters"]
             .as_array()
@@ -267,6 +291,30 @@ impl Artifact {
 mod tests {
     use super::*;
 
+    fn spirv_with_entry(model: ExecutionModel, name: &str) -> Vec<u8> {
+        let mut name_bytes = name.as_bytes().to_vec();
+        name_bytes.push(0);
+        while !name_bytes.len().is_multiple_of(size_of::<u32>()) {
+            name_bytes.push(0);
+        }
+        let name_words = name_bytes.len() / size_of::<u32>();
+        let inst_words = 3 + name_words;
+        let mut words = vec![
+            spirv::MAGIC_NUMBER,
+            VERSION_1_6,
+            0,
+            2,
+            0,
+            ((inst_words as u32) << OPCODE_BITS) | (Op::EntryPoint as u32),
+            model as u32,
+            1,
+        ];
+        for &chunk in name_bytes.as_chunks::<{ size_of::<u32>() }>().0 {
+            words.push(u32::from_le_bytes(chunk));
+        }
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
     #[test]
     fn malformed_blobs_are_rejected_without_a_guest() {
         let decode = |input: &[u8]| {
@@ -290,5 +338,94 @@ mod tests {
             assert!(check_spirv(&code, "main").is_err());
             data.pop();
         }
+    }
+
+    #[test]
+    fn valid_spirv_and_wire_record_verification() {
+        let compute = spirv_with_entry(ExecutionModel::GLCompute, "integrate");
+        assert_eq!(check_spirv(&compute, "integrate").unwrap(), "compute");
+        assert!(check_spirv(&compute, "other").is_err());
+        assert!(check_spirv(&compute[..compute.len() - 1], "integrate").is_err());
+
+        let raygen = spirv_with_entry(ExecutionModel::RayGenerationKHR, "trace");
+        assert_eq!(check_spirv(&raygen, "trace").unwrap(), "raygeneration");
+
+        let reflection = serde_json::json!({
+            "entryPoints": [{"name": "integrate", "stage": "compute"}],
+            "parameters": [{
+                "name": "particles",
+                "type": {
+                    "resultType": {
+                        "sizes": [{"kind": "uniform", "value": 20}],
+                        "fields": [
+                            {
+                                "name": "position",
+                                "binding": {"kind": "uniform", "offset": 0, "size": 16},
+                                "type": {
+                                    "kind": "vector",
+                                    "elementCount": 4,
+                                    "elementType": {"scalarType": "float32"}
+                                }
+                            },
+                            {
+                                "name": "count",
+                                "binding": {"kind": "uniform", "offset": 16, "size": 4},
+                                "type": {"kind": "scalar", "scalarType": "uint32"}
+                            }
+                        ]
+                    }
+                }
+            }]
+        });
+        let reflection_bytes = serde_json::to_vec(&reflection).unwrap();
+        let mut raw = MAGIC.to_vec();
+        raw.extend_from_slice(&(reflection_bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&reflection_bytes);
+        raw.extend_from_slice(&(compute.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&compute);
+
+        let bundle = Bundle::decode(
+            blake3::hash(b"ok"),
+            &raw,
+            &["integrate"],
+            Targets::Vulkan,
+            Some(42),
+        )
+        .unwrap();
+        let mut fields = [
+            WireField {
+                name: "position",
+                offset: 0,
+                bytes: 16,
+                scalar: "float32",
+                lanes: 4,
+            },
+            WireField {
+                name: "count",
+                offset: 16,
+                bytes: 4,
+                scalar: "uint32",
+                lanes: 1,
+            },
+        ];
+        assert!(
+            bundle
+                .verify(&WireRecord {
+                    parameter: "particles",
+                    size: 20,
+                    fields: &fields,
+                })
+                .is_ok()
+        );
+        fields[1].offset = 12;
+        assert!(
+            bundle
+                .verify(&WireRecord {
+                    parameter: "particles",
+                    size: 20,
+                    fields: &fields,
+                })
+                .is_err()
+        );
     }
 }
