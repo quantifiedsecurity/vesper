@@ -501,6 +501,20 @@ fn let_else_evaluates_once_and_exposes_mutable_bindings() {
 }
 
 #[test]
+fn let_else_accepts_a_diverging_initializer() {
+    let output = differential(
+        "fn choose(value: Option[u64], fallback: u64) -> u64 {
+             let Some(n) = value else { let _ = return fallback; };
+             n
+         }
+         fn main() -> (u64, u64) {
+             (choose(None, 31), choose(Some(8), 11))
+         }",
+    );
+    assert_eq!(output, "(31, 8)");
+}
+
+#[test]
 fn let_else_rejects_fallthrough() {
     let source = "fn f(o: Option[u64]) -> u64 { let Some(x) = o else { 17 }; x }";
     let parsed = parser::parse(source);

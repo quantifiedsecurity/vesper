@@ -24,41 +24,45 @@ fn package() -> &'static Package {
     PACKAGE.get_or_init(|| Package::load("packages/vesper-check-core-typing"))
 }
 
-/// The CLI's package check must agree with the Stage 2 builder (#6435).
-/// The Rust checker still treats the first two blocks as unit. Stage 2
-/// infers Never from the initializer when there is no tail, while still
-/// checking later statements and the type of an explicit tail.
+/// Both checkers must agree with the Stage 2 builder (#6435). An
+/// initializer of type Never supplies the result when there is no tail,
+/// while later statements and the type of an explicit tail are checked.
 #[test]
 fn let_initializer_divergence_preserves_tail_and_statement_checks() {
     let entry = package().entry("core_typing_exprs", true);
+    let wrong_binding = ("false", "expected u64, found bool");
+    let wrong_tail = ("true", "expected u64, found bool");
+    let wrong_body = ("{ let _ = return 3; true }", "expected u64, found bool");
+    let fallthrough = ("{ let _ = 4; }", "expected Never, found ()");
     for (source, expected) in [
         (
             "fn nested(m: Option[u64]) -> u64 {
                 let Option::Some(v) = m else { let _ = return 7; };
                 v
             }",
-            None,
+            &[][..],
         ),
-        ("fn annotated() -> u64 { let _: u64 = return 9; }", None),
+        ("fn annotated() -> u64 { let _: u64 = return 9; }", &[]),
         (
             "fn later() -> u64 { let _ = return 1; let _: u64 = false; }",
-            Some("expected u64, found bool"),
+            &[wrong_binding, wrong_binding],
         ),
         (
             "fn tail() -> u64 { let _ = return 3; true }",
-            Some("expected u64, found bool"),
+            &[wrong_tail, wrong_body, wrong_body],
         ),
         (
             "fn falls_through(m: Option[u64]) -> u64 {
                 let Option::Some(v) = m else { let _ = 4; };
                 v
             }",
-            Some("expected Never, found ()"),
+            &[fallthrough, fallthrough],
         ),
     ] {
         let parsed = vesper::parser::parse(source);
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         let module = parsed.module;
+        let rust = vesper::check::check(&module);
         let (world, errors) = World::collect(&module);
         assert!(errors.is_empty(), "{errors:?}");
         let text = entry.text(&exprs_input(&world, &module));
@@ -67,20 +71,31 @@ fn let_initializer_divergence_preserves_tail_and_statement_checks() {
         let mut errors = text
             .lines()
             .filter(|line| line.starts_with("D "))
-            .peekable();
+            .collect::<Vec<_>>();
+        // The raw core checker reports both the expression check and
+        // the enclosing binding or function check. Pin those rows before
+        // applying the public Rust checker's finish_check deduplication.
         assert_eq!(
-            errors.peek().is_some(),
-            expected.is_some(),
+            errors,
+            expected
+                .iter()
+                .map(|&(fragment, message)| {
+                    let start = source.find(fragment).unwrap();
+                    let end = start + fragment.len();
+                    format!("D E0200 {start} {end} {message}")
+                })
+                .collect::<Vec<_>>(),
             "{source}\n{text}"
         );
-        if let Some(message) = expected {
-            for error in errors {
-                assert!(
-                    error.starts_with("D E0200 ") && error.ends_with(message),
-                    "{source}\n{text}"
-                );
-            }
-        }
+        errors.dedup();
+        assert_eq!(
+            errors,
+            rust.diagnostics
+                .iter()
+                .map(|d| format!("D {} {} {} {}", d.code, d.span.start, d.span.end, d.message))
+                .collect::<Vec<_>>(),
+            "{source}\n{text}"
+        );
     }
 }
 
