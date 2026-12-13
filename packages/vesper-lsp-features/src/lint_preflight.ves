@@ -15,7 +15,7 @@ use @vesper/front::kinds::{
     k_l_brace, k_r_brace, k_l_bracket, k_r_bracket, k_semi, k_dot, k_question, k_arrow, k_eq,
     k_plus_eq, k_minus_eq, k_star_eq, k_slash_eq, k_percent_eq, k_plus, k_minus, k_star, k_slash,
     k_percent, k_eq_eq, k_ne, k_lt, k_le, k_gt, k_ge, k_and, k_or, k_bang, k_pipe, k_amp, k_caret,
-    k_shl, k_shr
+    k_shl, k_shr, k_comma
 };
 use self::json::{byte, put, put_u64};
 
@@ -145,9 +145,16 @@ fn refuse_lexical(inout o: ChunkSeq[u8], in d: Diags) {
     put(inout o, in "]");
 }
 
+copy struct BlockBudget {
+    recursive_tokens: u64,
+    branches: u64,
+    close: u8,
+}
+
 // The budgets over the token table, or the first refusal into `o`.
 fn budgets(inout o: ChunkSeq[u8], in t: Tokens) -> bool {
     let mut depth = 0;
+    let mut frames = ChunkSeq::new[BlockBudget]();
     let mut run = 0;
     let mut branches = 0;
     let mut recursive_tokens = 0;
@@ -185,10 +192,38 @@ fn budgets(inout o: ChunkSeq[u8], in t: Tokens) -> bool {
                 refuse(inout o, in "lint nesting limit (32)");
                 return false;
             }
-        } else if (k == k_r_paren() || k == k_r_bracket() || k == k_r_brace()) && depth > 0 {
-            depth = wrapping_sub(depth, 1);
+            let close = if k == k_l_brace() {
+                k_r_brace()
+            } else if k == k_l_paren() {
+                k_r_paren()
+            } else {
+                k_r_bracket()
+            };
+            frames.push(BlockBudget { recursive_tokens, branches, close });
+        } else if k == k_r_paren() || k == k_r_bracket() || k == k_r_brace() {
+            if depth > 0 {
+                depth = wrapping_sub(depth, 1);
+            }
+            if frames.len() > 0 {
+                if let Option::Some(parent) = frames.try_get(wrapping_sub(frames.len(), 1)) {
+                    if parent.close == k {
+                        let _ = frames.pop();
+                        recursive_tokens = parent.recursive_tokens;
+                        branches = parent.branches;
+                    }
+                }
+            }
         }
-        if k == k_semi() || k == k_l_brace() || k == k_r_brace() {
+        if depth == 0 && (k == k_r_brace() || k == k_semi()) {
+            recursive_tokens = 0;
+            branches = 0;
+        } else if (k == k_semi() || k == k_comma()) && frames.len() > 0 {
+            if let Option::Some(parent) = frames.try_get(wrapping_sub(frames.len(), 1)) {
+                recursive_tokens = parent.recursive_tokens;
+                branches = parent.branches;
+            }
+        }
+        if k == k_semi() || k == k_comma() || k == k_l_brace() || k == k_r_brace() {
             run = 0;
         }
         if run > MAX_TOKEN_RUN {

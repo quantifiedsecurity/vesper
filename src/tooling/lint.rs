@@ -86,6 +86,13 @@ const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_CONDITIONALS: usize = 64;
 const MAX_NESTING: usize = 32;
 const MAX_TOKEN_RUN: usize = 256;
+#[derive(Clone, Copy)]
+struct BlockBudget {
+    recursive_tokens: usize,
+    branches: usize,
+    close: K,
+}
+
 fn preflight(source: &str) -> Result<Vec<Token>, String> {
     if source.len() > MAX_BYTES {
         return Err("lint source exceeds 256 KiB".into());
@@ -98,6 +105,7 @@ fn preflight(source: &str) -> Result<Vec<Token>, String> {
         return Err("lint token limit (8192)".into());
     }
     let mut depth = 0usize;
+    let mut frames: Vec<BlockBudget> = Vec::new();
     let mut run = 0usize;
     let mut branches = 0usize;
     let mut recursive_tokens = 0usize;
@@ -158,11 +166,39 @@ fn preflight(source: &str) -> Result<Vec<Token>, String> {
                 if depth > MAX_NESTING {
                     return Err("lint nesting limit (32)".into());
                 }
+                let close = match token.kind {
+                    K::LBrace => K::RBrace,
+                    K::LParen => K::RParen,
+                    _ => K::RBracket,
+                };
+                frames.push(BlockBudget {
+                    recursive_tokens,
+                    branches,
+                    close,
+                });
             }
-            K::RParen | K::RBracket | K::RBrace => depth = depth.saturating_sub(1),
+            K::RParen | K::RBracket | K::RBrace => {
+                depth = depth.saturating_sub(1);
+                if let Some(parent) = frames.last().copied()
+                    && parent.close == token.kind
+                {
+                    frames.pop();
+                    recursive_tokens = parent.recursive_tokens;
+                    branches = parent.branches;
+                }
+            }
             _ => (),
         }
-        if matches!(token.kind, K::Semi | K::LBrace | K::RBrace) {
+        if depth == 0 && matches!(token.kind, K::RBrace | K::Semi) {
+            recursive_tokens = 0;
+            branches = 0;
+        } else if matches!(token.kind, K::Semi | K::Comma)
+            && let Some(parent) = frames.last()
+        {
+            recursive_tokens = parent.recursive_tokens;
+            branches = parent.branches;
+        }
+        if matches!(token.kind, K::Semi | K::Comma | K::LBrace | K::RBrace) {
             run = 0;
         }
         if run > MAX_TOKEN_RUN {
@@ -1377,6 +1413,32 @@ mod tests {
         checked_source("linear struct Ticket{x:u64} fn done(sink t:Ticket){let Ticket{x}=t;}")
             .unwrap();
         assert!(checked_source("linear struct Ticket{x:u64} fn done(sink t:Ticket){}").is_err());
+    }
+
+    #[test]
+    fn preflight_scopes_budgets_per_statement_and_comma() {
+        let mut sequential = "fn f(x: u64) -> u64 {\n".to_owned();
+        for _ in 0..150 {
+            sequential.push_str("    let y = x + 1;\n");
+        }
+        sequential.push_str("    x\n}\n");
+        assert!(preflight(&sequential).is_ok());
+
+        let mut commas = "fn f() -> u64 { let a = [0".to_owned();
+        for _ in 0..150 {
+            commas.push_str(", 1");
+        }
+        commas.push_str("]; 0 }");
+        assert!(preflight(&commas).is_ok());
+
+        let unary = format!("fn main()->bool{{ {}true }}", "!".repeat(257));
+        assert!(preflight(&unary).unwrap_err().contains("token budget"));
+
+        let chain = format!("fn main()->u64{{ {}1 }}", "if true {0} else ".repeat(65));
+        assert!(preflight(&chain).unwrap_err().contains("conditional limit"));
+
+        let arrows = format!("fn main()->{}u64;", "fn()->".repeat(65));
+        assert!(preflight(&arrows).unwrap_err().contains("token-run limit"));
     }
 }
 
