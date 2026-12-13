@@ -230,6 +230,7 @@ pub fn evaluate(op: &VectorOp, args: &[Value]) -> Result<Value, String> {
             constants,
         } => (*intrinsic, *shape, constants.as_slice()),
     };
+    let shape = shape.live()?;
     let elem = shape.elem;
     let n = usize::from(shape.lanes);
     let arg = |i: usize| {
@@ -426,27 +427,46 @@ pub fn slice_io(
     at: u64,
     value: Option<&Value>,
 ) -> Result<Option<Value>, String> {
-    let shape = io.shape;
+    slice_access(io, items, at, None, value)
+}
+
+/// A predicate can be sparser than the view's tail. Intersect it with
+/// the view before indexing, including when the offset is past the end.
+pub(crate) fn slice_access(
+    io: SliceIo,
+    items: &mut [Value],
+    at: u64,
+    predicate: Option<&Value>,
+    value: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    let shape = io.shape.live()?;
     let n = u64::from(shape.lanes);
     let len = items.len() as u64;
     if !io.masked && !(at <= len && n <= len - at) {
         return Ok(None);
     }
+    let active = predicate.map(|v| mask(shape, v)).transpose()?;
+    let enabled =
+        |i: u64| in_range(at, len, i) && active.as_ref().is_none_or(|bits| bits[i as usize]);
     if io.store {
         let lanes = vector(shape, value.ok_or("Vec::store lacks its vector")?)?;
         for (i, lane) in lanes.into_iter().enumerate() {
-            if in_range(at, len, i as u64) {
+            if enabled(i as u64) {
                 items[(at + i as u64) as usize] = lane_value(shape.elem, lane);
             }
         }
         return Ok(Some(Value::Tuple(vec![])));
     }
+    let passthru = value
+        .map(|v| raw(shape.elem, v))
+        .transpose()?
+        .unwrap_or_default();
     let lanes = (0..n)
         .map(|i| {
-            if in_range(at, len, i) {
+            if enabled(i) {
                 raw(shape.elem, &items[(at + i) as usize])
             } else {
-                Ok(0)
+                Ok(passthru)
             }
         })
         .collect::<Result<Vec<_>, _>>()?;

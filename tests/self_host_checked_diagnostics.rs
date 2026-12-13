@@ -363,7 +363,12 @@ fn missing_traits_on_function_bounds_match_rust() {
     assert_eq!(ds.len(), 1);
     assert_eq!(ds[0].code, "E0607");
     assert_eq!(vesper_fields(invalid_parameter), Ok(hybrid_fields(&ds)));
-    let mut injected_traits = vec!["Eq".to_owned(), "Ord".to_owned(), "Hash".to_owned()];
+    let mut injected_traits = vec![
+        "Eq".to_owned(),
+        "Ord".to_owned(),
+        "Hash".to_owned(),
+        "IsaProfile".to_owned(),
+    ];
     for prelude in [
         include_str!("../packages/vesper-preludes/preludes/streaming.ves"),
         include_str!("../packages/vesper-preludes/preludes/telemetrable.ves"),

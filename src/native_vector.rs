@@ -17,6 +17,7 @@
 //! `f32` lanes are gathered from and scattered to that stride with one byte
 //! shuffle per chunk; every other lane type's stride is its lane width.
 use super::Codegen;
+use crate::vector::Profile;
 use crate::vector::{
     BinOp, CmpOp, Conv, Elem, Intrinsic, MaskOp, ReduceOp, Shape, ShiftOp, SliceIo, UnaryOp,
     VectorOp,
@@ -27,6 +28,15 @@ use cranelift_codegen::ir::{
     types,
 };
 use cranelift_module::Module;
+use vesper_simd::vvec::runtime::{self, Op as ScalableOp};
+
+fn scalable_target(isa: &dyn cranelift_codegen::isa::TargetIsa, profile: Profile) -> bool {
+    use target_lexicon::Architecture;
+    matches!(
+        (profile, isa.triple().architecture),
+        (Profile::Sve2, Architecture::Aarch64(_)) | (Profile::Rvv1, Architecture::Riscv64(_))
+    )
+}
 
 fn chunk_type(elem: Elem) -> ir::Type {
     match elem {
@@ -191,12 +201,68 @@ fn request_intrinsic(i: Intrinsic) -> Option<u64> {
 }
 
 impl<M: Module> Codegen<'_, '_, M> {
+    /// An out-of-line intrinsic keeps scalable registers inside a single
+    /// hardware leaf. The caller owns the slot, including across calls.
+    fn scalable_call(
+        &mut self,
+        profile: Profile,
+        op: ScalableOp,
+        operands: &[ir::Value],
+    ) -> Result<ir::Value, String> {
+        if !scalable_target(self.m.isa(), profile) {
+            return Err(format!(
+                "{} vector lowering is unavailable on {}",
+                profile.name(),
+                self.m.isa().triple()
+            ));
+        }
+        let word = ir::AbiParam::new(types::I64);
+        let mut sig = self.m.make_signature();
+        sig.params.extend([word; runtime::ARGUMENTS]);
+        sig.returns.push(word);
+        let id = self
+            .m
+            .declare_function(runtime::SYMBOL, cranelift_module::Linkage::Import, &sig)
+            .map_err(|e| e.to_string())?;
+        let fun = self.m.declare_func_in_func(id, self.b.func);
+        let mut words = [self.zero(); runtime::ARGUMENTS];
+        words[runtime::OPCODE_SLOT] = self.b.ins().iconst(types::I64, op as i64);
+        if op.result_bytes() != 0 {
+            words[runtime::RESULT_SLOT] = self.alloc_uninit(op.result_bytes() as u32);
+        }
+        words[runtime::OPERAND_START..]
+            .get_mut(..operands.len())
+            .ok_or("too many scalable operands")?
+            .copy_from_slice(operands);
+        let call = self.b.ins().call(fun, &words);
+        Ok(self.b.inst_results(call)[0])
+    }
+
     /// Lower one vector operation on its IR operands.
     pub(super) fn vector_op(
         &mut self,
         op: &VectorOp,
         args: &[ir::Value],
     ) -> Result<ir::Value, String> {
+        match op {
+            VectorOp::IsaSupported(p) if p.is_scalable() => {
+                if !scalable_target(self.m.isa(), *p) {
+                    return Ok(self.zero());
+                }
+                let lanes = self.scalable_call(*p, ScalableOp::Probe, &[])?;
+                let supported = self.b.ins().icmp_imm(IntCC::NotEqual, lanes, 0);
+                return Ok(self.b.ins().uextend(types::I64, supported));
+            }
+            VectorOp::Lanes {
+                intrinsic, shape, ..
+            } if shape.scalable.is_some() => {
+                let code = intrinsic
+                    .scalable_op()
+                    .ok_or("unsupported scalable vector operation")?;
+                return self.scalable_call(shape.required_profile(), code, args);
+            }
+            _ => {}
+        }
         // SH4 swap point (#1285): the `numeric` hook may emit the
         // operation (`codegen_swap::numeric::VECTOR`); none is installed by
         // default.
@@ -563,17 +629,43 @@ impl<M: Module> Codegen<'_, '_, M> {
         io: SliceIo,
         base: ir::Value,
         len: ir::Value,
-        at: ir::Value,
-        value: Option<ir::Value>,
+        args: &[ir::Value],
         stride: i64,
     ) -> Result<ir::Value, String> {
+        let at = *args.get(1).ok_or("native vector access lacks an offset")?;
+        let (predicate, payload) = io.operands(args);
+        let value = payload.copied();
+        if io.store && value.is_none() {
+            return Err("native vector store lacks its vector".into());
+        }
         let shape = io.shape;
+        if let Some(p) = shape.scalable {
+            if !io.masked || stride != 1 || shape.elem != Elem::U8 {
+                return Err("expected a predicated scalable byte access".into());
+            }
+            let start = self.b.ins().iadd(base, at);
+            let available = self.available(at, len);
+            let mask = *predicate.ok_or("missing scalable predicate")?;
+            let data = value.ok_or("missing scalable payload")?;
+            let op = if io.store {
+                ScalableOp::Store
+            } else {
+                ScalableOp::Load
+            };
+            return self.scalable_call(p, op, &[start, available, mask, data]);
+        }
         let lanes = i64::from(shape.lanes);
         let available = self.available(at, len);
-        let full = self
+        let mut full = self
             .b
             .ins()
             .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, available, lanes);
+        let bits = predicate.map(|p| self.bitmask(*p, shape));
+        if let Some(bits) = bits {
+            let all = u64::MAX >> (u64::BITS - u32::from(shape.lanes));
+            let entire = self.b.ins().icmp_imm(IntCC::Equal, bits, all as i64);
+            full = self.b.ins().band(full, entire);
+        }
         if !io.masked {
             // One check for the whole interval `at..at + N`.
             self.seq_guard(full)?;
@@ -584,6 +676,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         // writes every byte.
         let result = match (io.store, io.masked) {
             (true, _) => None,
+            (false, true) if predicate.is_some() => Some(self.alloc_uninit(shape.bytes())),
             (false, true) => Some(self.alloc(shape.bytes())),
             (false, false) => Some(self.alloc_uninit(shape.bytes())),
         };
@@ -609,9 +702,28 @@ impl<M: Module> Codegen<'_, '_, M> {
         }
         if let (Some(slow), Some(join)) = (slow, join) {
             self.jump(join, &[]);
-            // The lanes inside the view, one at a time; a load's other
-            // lanes stay zero.
+            // The slow path visits only lanes inside both the strip and
+            // the view. Skip holes before forming a memory operand.
             self.b.switch_to_block(slow);
+            let limit = if bits.is_some() {
+                if let Some(r) = result {
+                    let fill = value.ok_or("native predicated load lacks a passthrough")?;
+                    let lane = self.lane_of(fill, shape.elem);
+                    let chunk = self.b.ins().splat(chunk_type(shape.elem), lane);
+                    for i in 0..shape.chunks() {
+                        self.b.ins().store(
+                            little(),
+                            chunk,
+                            r,
+                            (i as u32 * (crate::vector::CHUNK_BITS / u8::BITS)) as i32,
+                        );
+                    }
+                }
+                let width = self.b.ins().iconst(types::I64, lanes);
+                self.b.ins().umin(available, width)
+            } else {
+                available
+            };
             let width = i64::from(shape.elem.bits() / 8);
             let lane_ty = lane_type(shape.elem);
             let head = self.b.create_block();
@@ -621,9 +733,20 @@ impl<M: Module> Codegen<'_, '_, M> {
             self.jump(head, &[zero.into()]);
             self.b.switch_to_block(head);
             let k = self.b.block_params(head)[0];
-            let more = self.b.ins().icmp(IntCC::UnsignedLessThan, k, available);
+            let more = self.b.ins().icmp(IntCC::UnsignedLessThan, k, limit);
             self.branch(more, body, &[], join, &[]);
             self.b.switch_to_block(body);
+            let advance = if let Some(bits) = bits {
+                let access = self.b.create_block();
+                let advance = self.b.create_block();
+                let shifted = self.b.ins().ushr(bits, k);
+                let active = self.b.ins().band_imm(shifted, 1);
+                self.branch(active, access, &[], advance, &[]);
+                self.b.switch_to_block(access);
+                Some(advance)
+            } else {
+                None
+            };
             let element = self.b.ins().imul_imm(k, stride);
             let element = self.b.ins().iadd(start, element);
             let lane = self.b.ins().imul_imm(k, width);
@@ -639,6 +762,10 @@ impl<M: Module> Codegen<'_, '_, M> {
             };
             let x = self.b.ins().load(lane_ty, MemFlags::new(), from, 0);
             self.b.ins().store(MemFlags::new(), x, to, 0);
+            if let Some(advance) = advance {
+                self.jump(advance, &[]);
+                self.b.switch_to_block(advance);
+            }
             let next = self.b.ins().iadd_imm(k, 1);
             self.jump(head, &[next.into()]);
             self.b.switch_to_block(join);

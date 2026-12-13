@@ -12,7 +12,7 @@
 //!   no hardware has) is testable on any host.
 //! * [`Sve`] is AArch64 SVE: `whilelo` predicates, `ld1b`/`st1b` with a
 //!   governing predicate, `cmpeq`/`cmplo` into predicate registers, `eorv`.
-//! * [`Rvv`] is RISC-V Vector 1.0: `vsetvli` at `e8, m1`, `vle8.v`/`vse8.v`
+//! * [`Rvv`] is RISC-V Vector 1.0: `vsetvl` at `e8` and a chosen [`Lmul`], `vle8.v`/`vse8.v`
 //!   under a `v0.t` mask, `vmseq`/`vmsltu`, `vredxor.vs`.
 //!
 //! Rust's SVE and RVV intrinsics are unstable, so both hardware paths are
@@ -63,6 +63,7 @@ macro_rules! dispatch {
 }
 
 pub mod kernels;
+pub mod runtime;
 #[cfg(target_arch = "riscv64")]
 mod rvv;
 mod scalar;
@@ -74,7 +75,12 @@ mod sve;
 /// [`VvecError::VectorTooLong`] from [`Rvv::detect`] (the [`kernels`] work at
 /// any width).
 pub const MAX_LANES: usize = 256;
-const MASK_WORDS: usize = MAX_LANES / 64;
+const WORD_BITS: usize = u64::BITS as usize;
+const MASK_WORDS: usize = MAX_LANES / WORD_BITS;
+
+fn mask_bit(bits: &[u64; MASK_WORDS], lane: usize) -> bool {
+    lane < MAX_LANES && bits[lane / WORD_BITS] >> (lane % WORD_BITS) & 1 != 0
+}
 
 /// The instruction set a profile runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -201,15 +207,20 @@ pub trait IsaProfile: Copy + fmt::Debug + Eq + sealed::Sealed {
     /// `u8` lanes per vector (the vector length in bytes).
     fn lanes(&self) -> usize;
 
+    /// RVV register grouping. Other profiles use one register.
+    fn lmul(&self) -> Lmul {
+        Lmul::M1
+    }
+
     /// The governing predicate for the strip at `offset` of a `total_len`
     /// stream: lanes `0..min(lanes, total_len - offset)` are active, none
-    /// when `offset >= total_len` (SVE `whilelo`, RVV `vid.v`+`vmsltu`).
+    /// when `offset >= total_len` (SVE `whilelo`, RVV `vid.v`+`vmsleu`).
     fn active_mask(&self, offset: usize, total_len: usize) -> VMask<Self> {
         let n = self.lanes().min(total_len.saturating_sub(offset));
         let mut bits = [0u64; MASK_WORDS];
         dispatch!(Self::ISA,
             sve => sve::while_lt(n, &mut bits),
-            rvv => rvv::while_lt(n, self.lanes(), &mut bits),
+            rvv => rvv::while_lt(self.lmul(), n, self.lanes(), &mut bits),
             scalar => scalar::prefix_bits(n, &mut bits),
         );
         VMask {
@@ -292,21 +303,43 @@ impl IsaProfile for Sve {
     }
 }
 
-/// Evidence that this hart runs RVV 1.0 with `VLEN / 8 = lanes` bytes per
-/// vector register (`e8`, `m1`). `!Send`, like [`Sve`], for symmetry: VLEN
+/// Integral register group sizes, encoded as the RVV `vtype.vlmul` field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lmul {
+    M1 = 0,
+    M2 = 1,
+    M4 = 2,
+    M8 = 3,
+}
+
+impl Lmul {
+    pub const fn registers(self) -> usize {
+        1 << (self as usize)
+    }
+}
+
+/// Evidence that this hart runs RVV 1.0 with `VLEN / 8 * LMUL` byte lanes
+/// per group. `!Send`, like [`Sve`], for symmetry: VLEN
 /// is fixed per hart, but the token is local evidence, not a portability
 /// claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rvv {
     lanes: usize,
+    lmul: Lmul,
     _thread: PhantomData<*const ()>,
 }
 
 impl Rvv {
     pub fn detect() -> Result<Self, VvecError> {
+        Self::detect_with_lmul(Lmul::M1)
+    }
+
+    /// Check the whole group against the lane and mask storage limit.
+    pub fn detect_with_lmul(lmul: Lmul) -> Result<Self, VvecError> {
         let bytes = VectorIsa::Rvv
             .hardware_vector_bytes()
-            .ok_or(VvecError::Unavailable(VectorIsa::Rvv))?;
+            .ok_or(VvecError::Unavailable(VectorIsa::Rvv))?
+            .saturating_mul(lmul.registers());
         if bytes > MAX_LANES {
             return Err(VvecError::VectorTooLong {
                 isa: VectorIsa::Rvv,
@@ -315,6 +348,7 @@ impl Rvv {
         }
         Ok(Self {
             lanes: bytes,
+            lmul,
             _thread: PhantomData,
         })
     }
@@ -323,6 +357,9 @@ impl Rvv {
 impl sealed::Sealed for Rvv {}
 impl IsaProfile for Rvv {
     const ISA: VectorIsa = VectorIsa::Rvv;
+    fn lmul(&self) -> Lmul {
+        self.lmul
+    }
     fn lanes(&self) -> usize {
         self.lanes
     }
@@ -360,28 +397,19 @@ impl<P: IsaProfile> VMask<P> {
         self.bits[0]
     }
     pub fn test(&self, lane: usize) -> bool {
-        lane < MAX_LANES && self.bits[lane / 64] >> (lane % 64) & 1 != 0
+        mask_bit(&self.bits, lane)
     }
     pub fn count_ones(&self) -> usize {
-        self.bits.iter().map(|w| w.count_ones() as usize).sum()
+        scalar::mask_count(&self.bits)
     }
     pub fn any(&self) -> bool {
-        self.bits.iter().any(|w| *w != 0)
+        self.first_active().is_some()
     }
     pub fn first_active(&self) -> Option<usize> {
-        self.bits
-            .iter()
-            .enumerate()
-            .find(|(_, w)| **w != 0)
-            .map(|(i, w)| i * 64 + w.trailing_zeros() as usize)
+        scalar::mask_edge(&self.bits, false)
     }
     pub fn last_active(&self) -> Option<usize> {
-        self.bits
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, w)| **w != 0)
-            .map(|(i, w)| i * 64 + 63 - w.leading_zeros() as usize)
+        scalar::mask_edge(&self.bits, true)
     }
     /// Combine lane-wise, keeping `self`'s profile. Two scalar profiles of
     /// different widths share a type, so the result is clipped to `self`'s
@@ -429,19 +457,19 @@ impl<P: IsaProfile> fmt::Debug for VVec<P> {
     }
 }
 
-/// Check that every active lane of `mask` at `offset` is inside `len`.
+/// Check the last active lane once. False means the strip is empty.
 fn check_bounds<P: IsaProfile>(
     mask: &VMask<P>,
     offset: usize,
     len: usize,
-) -> Result<(), VvecError> {
-    if let Some(lane) = mask.last_active() {
-        match offset.checked_add(lane) {
-            Some(end) if end < len => {}
-            _ => return Err(VvecError::OutOfBounds { offset, lane, len }),
-        }
+) -> Result<bool, VvecError> {
+    let Some(lane) = mask.last_active() else {
+        return Ok(false);
+    };
+    match offset.checked_add(lane) {
+        Some(end) if end < len => Ok(true),
+        _ => Err(VvecError::OutOfBounds { offset, lane, len }),
     }
-    Ok(())
 }
 
 impl<P: IsaProfile> VVec<P> {
@@ -460,7 +488,7 @@ impl<P: IsaProfile> VVec<P> {
         let n = profile.lanes();
         dispatch!(P::ISA,
             sve => sve::splat(value, n, &mut lanes),
-            rvv => rvv::splat(value, n, &mut lanes),
+            rvv => rvv::splat(profile.lmul(), value, n, &mut lanes),
             scalar => scalar::splat(value, n, &mut lanes),
         );
         Self { profile, lanes }
@@ -476,11 +504,11 @@ impl<P: IsaProfile> VVec<P> {
         mask: &VMask<P>,
         passthru: u8,
     ) -> Result<Self, VvecError> {
-        check_bounds(mask, offset, data.len())?;
+        let active = check_bounds(mask, offset, data.len())?;
         let profile = mask.profile;
         let n = profile.lanes();
         let mut lanes = [0u8; MAX_LANES];
-        if !mask.any() {
+        if !active {
             lanes[..n].fill(passthru);
             return Ok(Self { profile, lanes });
         }
@@ -488,7 +516,7 @@ impl<P: IsaProfile> VVec<P> {
         let src = &data[offset..];
         dispatch!(P::ISA,
             sve => sve::load_masked(src.as_ptr(), &mask.bits, passthru, n, &mut lanes),
-            rvv => rvv::load_masked(src.as_ptr(), &mask.bits, passthru, n, &mut lanes),
+            rvv => rvv::load_masked(profile.lmul(), src.as_ptr(), &mask.bits, passthru, n, &mut lanes),
             scalar => scalar::load_masked(src, &mask.bits, passthru, n, &mut lanes),
         );
         Ok(Self { profile, lanes })
@@ -502,15 +530,14 @@ impl<P: IsaProfile> VVec<P> {
         offset: usize,
         mask: &VMask<P>,
     ) -> Result<(), VvecError> {
-        check_bounds(mask, offset, out.len())?;
-        if !mask.any() {
+        if !check_bounds(mask, offset, out.len())? {
             return Ok(());
         }
         let n = self.profile.lanes();
         let dst = &mut out[offset..];
         dispatch!(P::ISA,
             sve => sve::store_masked(dst.as_mut_ptr(), &mask.bits, n, &self.lanes),
-            rvv => rvv::store_masked(dst.as_mut_ptr(), &mask.bits, n, &self.lanes),
+            rvv => rvv::store_masked(self.profile.lmul(), dst.as_mut_ptr(), &mask.bits, n, &self.lanes),
             scalar => scalar::store_masked(dst, &mask.bits, n, &self.lanes),
         );
         Ok(())
@@ -521,7 +548,7 @@ impl<P: IsaProfile> VVec<P> {
         let mut bits = [0u64; MASK_WORDS];
         dispatch!(P::ISA,
             sve => sve::compare(op, n, &self.lanes, &other.lanes, &mut bits),
-            rvv => rvv::compare(op, n, &self.lanes, &other.lanes, &mut bits),
+            rvv => rvv::compare(self.profile.lmul(), op, n, &self.lanes, &other.lanes, &mut bits),
             scalar => scalar::compare(op, n, &self.lanes, &other.lanes, &mut bits),
         );
         VMask {
@@ -545,7 +572,7 @@ impl<P: IsaProfile> VVec<P> {
         let mut lanes = [0u8; MAX_LANES];
         dispatch!(P::ISA,
             sve => sve::binary(op, n, &self.lanes, &other.lanes, &mut lanes),
-            rvv => rvv::binary(op, n, &self.lanes, &other.lanes, &mut lanes),
+            rvv => rvv::binary(self.profile.lmul(), op, n, &self.lanes, &other.lanes, &mut lanes),
             scalar => scalar::binary(op, n, &self.lanes, &other.lanes, &mut lanes),
         );
         Self {
@@ -572,7 +599,7 @@ impl<P: IsaProfile> VVec<P> {
         let n = self.profile.lanes();
         dispatch!(P::ISA,
             sve => sve::reduce_xor(n, &self.lanes),
-            rvv => rvv::reduce_xor(n, &self.lanes),
+            rvv => rvv::reduce_xor(self.profile.lmul(), n, &self.lanes),
             scalar => scalar::reduce_xor(n, &self.lanes),
         )
     }
@@ -585,15 +612,6 @@ enum CmpOp {
     Eq = 0,
     LtU = 1,
 }
-#[cfg_attr(all(feature = "vesper-port", not(test)), allow(dead_code))]
-impl CmpOp {
-    fn eval(self, a: u8, b: u8) -> bool {
-        match self {
-            CmpOp::Eq => a == b,
-            CmpOp::LtU => a < b,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BinOp {
@@ -601,17 +619,6 @@ enum BinOp {
     And = 1,
     Or = 2,
     Add = 3,
-}
-#[cfg_attr(all(feature = "vesper-port", not(test)), allow(dead_code))]
-impl BinOp {
-    fn eval(self, a: u8, b: u8) -> u8 {
-        match self {
-            BinOp::Xor => a ^ b,
-            BinOp::And => a & b,
-            BinOp::Or => a | b,
-            BinOp::Add => a.wrapping_add(b),
-        }
-    }
 }
 
 /// Lane-wise mask logic.
@@ -621,17 +628,6 @@ enum MaskOp {
     Or = 1,
     Xor = 2,
     AndNot = 3,
-}
-#[cfg_attr(all(feature = "vesper-port", not(test)), allow(dead_code))]
-impl MaskOp {
-    fn eval(self, a: u64, b: u64) -> u64 {
-        match self {
-            MaskOp::And => a & b,
-            MaskOp::Or => a | b,
-            MaskOp::Xor => a ^ b,
-            MaskOp::AndNot => a & !b,
-        }
-    }
 }
 
 /// Design §14.3's `scan_record_delimiters`, written against the `VVec` API

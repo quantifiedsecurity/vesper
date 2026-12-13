@@ -4,6 +4,7 @@ use self::worker_job::{WorkerBinding};
 use self::typed_effect::{TypedScope};
 use self::scoped_callable::{ScopedCallable, same_scope};
 use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::world::{profile_bits, scalable_profile};
 use @vesper/check-data::util::{add, inc, n32, u32_at, w};
 use @vesper/native-backend::scalar::{MAX_ARGUMENTS, NO_VALUE};
 use @vesper/native-backend::x86_64::{QWORD_BITS};
@@ -58,6 +59,8 @@ pub fn body_uses_only_local_ops(in low: L, name: u32, in graph: CallGraph) -> bo
 
 // The instruction lowering discharges Fail, DetFloat and ConstTime without
 // runtime evidence.
+const ISA_EFFECT: Str = "Isa";
+
 pub fn direct_call_effects(in low: L, effects: u32, operation: Option[TailOperation]) -> bool {
     if operation.is_none() && (realtime_row(in low, effects) || denorm_row(in low, effects)) {
         return true;
@@ -78,6 +81,21 @@ pub fn direct_call_effects(in low: L, effects: u32, operation: Option[TailOperat
         }
         if is_detfloat(in low, effect) || is_consttime(in low, effect) {
             continue;
+        }
+        // An ISA witness has no call-frame payload. This emitter decomposes
+        // wider fixed operations into baseline register chunks.
+        if effect.label == 0
+            && effect.n == 1
+            && low.ctx.names.spells(effect.name, in ISA_EFFECT.as_bytes())
+        {
+            let p = low.ctx.types.node(u32_at(in low.ctx.types.items, w(effect.a)));
+            if p.kind == TyKind::Named
+                && p.n == 0
+                && (profile_bits(in low.ctx.names, p.name) != 0
+                    || scalable_profile(in low.ctx.names, p.name))
+            {
+                continue;
+            }
         }
         match operation {
             Option::Some(op) => if effect.name != op.effect || effect.label != 0 || effect.n != 0 {
@@ -143,7 +161,8 @@ pub enum NativeImport: _ {
     StrRelease = 21,
     StrPushStr = 22,
     StrPushChar = 23,
-    Count = 24,
+    Scalable = 24,
+    Count = 25,
 }
 
 pub fn import_symbol(imported: u64) -> Str {
@@ -159,6 +178,7 @@ pub fn import_symbol(imported: u64) -> Str {
         NativeImport::Round => "round",
         NativeImport::Roundf => "roundf",
         NativeImport::Fma => "fma",
+        NativeImport::Scalable => "vesper_scalable_u8",
         NativeImport::Fmaf => "fmaf",
         NativeImport::Calloc => "calloc",
         NativeImport::Free => "free",

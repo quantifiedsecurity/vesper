@@ -146,7 +146,10 @@ pub(crate) fn check_source_module(
 
 fn check_projected(module: &Module, retained: Option<&mut Option<crate::ir::Program>>) -> Checked {
     // Call-site region arguments become region-specialized clones first.
-    match crate::regions::generics::specialize(module) {
+    match crate::regions::generics::specialize(module).and_then(|regions| match regions {
+        Some(_) => Ok(regions),
+        None => crate::vector::profiles::specialize(module),
+    }) {
         Ok(Some(specialized)) => {
             let mut checked = check_projected(&specialized.module, retained);
             specialized.relocate(&mut checked.diagnostics);
@@ -226,6 +229,27 @@ fn check_prepared_package(
     identity: &PackageIdentity,
     options: &FrontendOptions,
 ) -> FrontendChecked {
+    match crate::vector::profiles::specialize(module) {
+        Ok(Some(specialized)) => {
+            let mut out = check_prepared_package(&specialized.module, identity, options);
+            specialized.relocate(&mut out.checked.diagnostics);
+            return out;
+        }
+        Ok(None) => {}
+        Err(diagnostics) => {
+            return FrontendChecked {
+                checked: Checked {
+                    world: World::default(),
+                    diagnostics,
+                    expression_types: TypeMap::new(),
+                },
+                bindings: BindingsDto::empty(identity.clone()),
+                session: None,
+                revision: None,
+                evidence: vec![],
+            };
+        }
+    }
     if !crate::dyn_fn::uses_fn_objects(module) {
         return check_lowered_package(module, identity, options);
     }
@@ -2288,7 +2312,9 @@ impl Frontend {
             SourcePackage::new(self.identity.clone(), self.base_world.clone(), &self.module)
                 .map_err(|e| bridge_diagnostics(&e, &self.spans))?
                 .with_fingerprint(declaration_fingerprint(&self.module));
-        let mut builder = SessionBuilder::new(Arc::new(prelude_world()));
+        let mut prelude = prelude_world();
+        crate::vector::profiles::register_trait_types(&self.module, &mut prelude);
+        let mut builder = SessionBuilder::new(Arc::new(prelude));
         for (p, b) in &self.deps {
             builder = builder.package(p.clone(), b.clone());
         }

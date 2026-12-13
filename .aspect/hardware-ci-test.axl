@@ -18,22 +18,24 @@ def _vectors(target, require):
     prefix = "CARGO_TARGET_" + target.replace("-", "_").upper()
     base = ["test", "--locked", "--release", "--target", target]
     tests = [["-p", "vesper-simd", "--test", "vvec"], ["-p", "vesper-serde-seed", "--test", "simd_scalable"]]
-    _equal(calls[:2], [("cargo", base + args + ["--no-run"], {prefix + "_LINKER": "test-linker"}) for args in tests])
-    _equal(calls[2:4], [
-        ("cargo", base + args + ["--", "--nocapture"], {
-            prefix + "_LINKER": "test-linker",
-            prefix + "_RUNNER": "qemu -L /toolchain -cpu cpu,vector=on",
-            require: "1",
-        })
-        for args in tests
+    compiler = "./target/port-compiler/vesper"
+    entry = "mark_sve" if require == "VESPER_REQUIRE_SVE" else "mark_rvv"
+    obj = "./target/" + entry + ".o"
+    _equal(calls[:2], [
+        ("cargo", ["build", "--locked", "--profile", "port-compiler", "-p", "vesper", "--bin", "vesper"], {}),
+        (compiler, ["emit", "crates/vesper-simd/tests/source.ves", "--entry", entry, "--target", target, "--emit", "object", "-o", obj], {}),
     ])
-    _equal(calls[4:], [
-        ("env", ["-u", require, "cargo"] + base + args + ["--", "--nocapture"], {
-            prefix + "_LINKER": "test-linker",
-            prefix + "_RUNNER": "qemu -L /toolchain -cpu cpu,vector=off",
-        })
-        for args in tests
-    ])
+    expected = []
+    for cpu in ["", "on", "off"]:
+        for args in tests:
+            env = {prefix + "_LINKER": "test-linker", "VESPER_PORT_COMPILER": compiler}
+            if cpu:
+                env[prefix + "_RUNNER"] = "qemu -L /toolchain -cpu cpu,vector=" + cpu
+                env[require] = "1" if cpu == "on" else "0"
+            if args == tests[0]:
+                env[prefix + "_RUSTFLAGS"] = "--cfg vesper_scalable_source -C link-arg=" + obj
+            expected.append(("cargo", base + args + (["--", "--nocapture"] if cpu else ["--no-run"]), env))
+    _equal(calls[2:], expected)
 
 def _device(initial, statuses, discovered, expected, status, message = []):
     calls = []

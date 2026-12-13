@@ -9,6 +9,34 @@ use super::{BinOp, CmpOp, MASK_WORDS, MAX_LANES, MaskOp};
 #[cfg(not(feature = "vesper-port"))]
 pub(super) use reference::*;
 
+/// Operation indices shared with the Vesper port's FOLD constants.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Fold {
+    Add,
+    And,
+    Or,
+    Min,
+    Max,
+}
+
+#[cfg(feature = "vesper-port")]
+pub(super) fn fold(op: Fold, lanes: &[u8]) -> u8 {
+    crate::port::vvec_fold(op as u64, lanes.len() as u64, lanes)
+}
+
+#[cfg(feature = "vesper-port")]
+pub(super) fn mask_count(bits: &[u64; MASK_WORDS]) -> usize {
+    let [a, b, c, d] = *bits;
+    crate::port::vvec_mask_count(a, b, c, d) as usize
+}
+
+#[cfg(feature = "vesper-port")]
+pub(super) fn mask_edge(bits: &[u64; MASK_WORDS], last: bool) -> Option<usize> {
+    let [a, b, c, d] = *bits;
+    (crate::port::vvec_mask_edge(a, b, c, d, last) as usize).checked_sub(1)
+}
+
 #[cfg(feature = "vesper-port")]
 pub(super) fn prefix_bits(n: usize, bits: &mut [u64; MASK_WORDS]) {
     crate::port::vvec_prefix_bits(n as u64, bits);
@@ -78,16 +106,78 @@ pub(super) fn scan(data: &[u8], delim: u8) -> (u64, u8) {
     (counts.matches, counts.xor)
 }
 
-/// The Rust scalar arms: the default build's, and the port tests'
-/// reference.
-#[cfg_attr(all(feature = "vesper-port", not(test)), allow(dead_code))]
+/// The seed's scalar operations and the port tests' reference.
+#[cfg(any(not(feature = "vesper-port"), test))]
 pub(super) mod reference {
-    use super::super::{BinOp, CmpOp, MASK_WORDS, MAX_LANES, MaskOp};
+    use super::super::{BinOp, CmpOp, MASK_WORDS, MAX_LANES, MaskOp, WORD_BITS, mask_bit};
+    use super::Fold;
+
+    impl CmpOp {
+        fn eval(self, a: u8, b: u8) -> bool {
+            match self {
+                CmpOp::Eq => a == b,
+                CmpOp::LtU => a < b,
+            }
+        }
+    }
+
+    impl BinOp {
+        fn eval(self, a: u8, b: u8) -> u8 {
+            match self {
+                BinOp::Xor => a ^ b,
+                BinOp::And => a & b,
+                BinOp::Or => a | b,
+                BinOp::Add => a.wrapping_add(b),
+            }
+        }
+    }
+
+    impl MaskOp {
+        fn eval(self, a: u64, b: u64) -> u64 {
+            match self {
+                MaskOp::And => a & b,
+                MaskOp::Or => a | b,
+                MaskOp::Xor => a ^ b,
+                MaskOp::AndNot => a & !b,
+            }
+        }
+    }
+
+    pub(in crate::vvec) fn fold(op: Fold, lanes: &[u8]) -> u8 {
+        lanes
+            .iter()
+            .copied()
+            .reduce(|x, y| match op {
+                Fold::Add => x.wrapping_add(y),
+                Fold::And => x & y,
+                Fold::Or => x | y,
+                Fold::Min => x.min(y),
+                Fold::Max => x.max(y),
+            })
+            .expect("profiles have a nonzero vector length")
+    }
+
+    pub(in crate::vvec) fn mask_count(bits: &[u64; MASK_WORDS]) -> usize {
+        bits.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub(in crate::vvec) fn mask_edge(bits: &[u64; MASK_WORDS], last: bool) -> Option<usize> {
+        let mut words = bits.iter().enumerate().filter(|(_, w)| **w != 0);
+        if last {
+            words
+                .next_back()
+                .map(|(i, w)| (i + 1) * WORD_BITS - 1 - w.leading_zeros() as usize)
+        } else {
+            words
+                .next()
+                .map(|(i, w)| i * WORD_BITS + w.trailing_zeros() as usize)
+        }
+    }
 
     pub(in crate::vvec) fn prefix_bits(n: usize, bits: &mut [u64; MASK_WORDS]) {
         for (i, w) in bits.iter_mut().enumerate() {
-            let lo = i * 64;
-            *w = if n >= lo + 64 {
+            let lo = i * WORD_BITS;
+            *w = if n >= lo + WORD_BITS {
                 u64::MAX
             } else if n > lo {
                 (1u64 << (n - lo)) - 1
@@ -114,10 +204,6 @@ pub(super) mod reference {
         lanes[..n].fill(value);
     }
 
-    fn test(bits: &[u64; MASK_WORDS], lane: usize) -> bool {
-        bits[lane / 64] >> (lane % 64) & 1 != 0
-    }
-
     pub(in crate::vvec) fn load_masked(
         src: &[u8],
         bits: &[u64; MASK_WORDS],
@@ -126,7 +212,7 @@ pub(super) mod reference {
         lanes: &mut [u8; MAX_LANES],
     ) {
         for (i, lane) in lanes[..n].iter_mut().enumerate() {
-            *lane = if test(bits, i) { src[i] } else { passthru };
+            *lane = if mask_bit(bits, i) { src[i] } else { passthru };
         }
     }
 
@@ -137,7 +223,7 @@ pub(super) mod reference {
         lanes: &[u8; MAX_LANES],
     ) {
         for (i, lane) in lanes[..n].iter().enumerate() {
-            if test(bits, i) {
+            if mask_bit(bits, i) {
                 dst[i] = *lane;
             }
         }
@@ -153,7 +239,7 @@ pub(super) mod reference {
         *bits = [0; MASK_WORDS];
         for i in 0..n {
             if op.eval(a[i], b[i]) {
-                bits[i / 64] |= 1 << (i % 64);
+                bits[i / WORD_BITS] |= 1 << (i % WORD_BITS);
             }
         }
     }
@@ -183,8 +269,96 @@ pub(super) mod reference {
 
 #[cfg(all(test, feature = "vesper-port"))]
 mod tests {
-    use super::super::{BinOp, CmpOp, MASK_WORDS, MAX_LANES, MaskOp};
+    use super::super::{BinOp, CmpOp, MASK_WORDS, MAX_LANES, MaskOp, mask_bit};
+    use super::Fold;
     use super::reference as rust;
+    use std::hint::black_box;
+    use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+    const INPUT_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    struct Arm<F>(F);
+
+    impl<F: FnMut() -> u64> BenchCase for Arm<F> {
+        type Input = ();
+        type Output = u64;
+        type Error = ();
+
+        fn setup(&mut self, _: Invocation) -> Result<(), ()> {
+            Ok(())
+        }
+
+        fn run(&mut self, (): ()) -> Result<u64, ()> {
+            Ok(black_box((self.0)()))
+        }
+    }
+
+    fn abba(name: &str, mut baseline: impl FnMut() -> u64, mut port: impl FnMut() -> u64) {
+        const MAX_REGRESSION_BP: i64 = 5_000;
+        assert_eq!(baseline(), port());
+        let config = RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 8,
+            max_total_calls: 100_000,
+            max_elapsed_nanos: 600_000_000_000,
+            layout_seed: 1,
+        };
+        let run = run_abba(config, &mut Arm(baseline), &mut Arm(port)).expect("ABBA");
+        let stats = analyze_pairs(run.pairs(), MAX_REGRESSION_BP).expect("paired samples");
+        let interval = stats.interval.expect("median interval");
+        let pairs: Vec<_> = run
+            .pairs()
+            .iter()
+            .map(|p| format!("{}:{}", p.baseline_total(), p.candidate_total()))
+            .collect();
+        println!("flip-gate pairs {name} {}", pairs.join(" "));
+        println!(
+            "{name} Vesper/Rust median interval [{:.3}, {:.3}]",
+            interval.lower.candidate_total() as f64 / interval.lower.baseline_total() as f64,
+            interval.upper.candidate_total() as f64 / interval.upper.baseline_total() as f64
+        );
+    }
+
+    #[test]
+    #[ignore = "release-mode ABBA measurement"]
+    fn abba_vvec_scan() {
+        let _guard = crate::port_test_lock();
+        const BUFFER_BYTES: usize = 64 * 1024;
+        let mut rng = Rng(INPUT_SEED);
+        let data: [u8; BUFFER_BYTES] = rng.bytes(16);
+        let scan = |f: fn(&[u8], u8) -> (u64, u8)| {
+            let (count, checksum) = f(black_box(&data), 0);
+            (count << u8::BITS) | u64::from(checksum)
+        };
+        abba("scan", || scan(rust::scan), || scan(super::scan));
+    }
+
+    #[test]
+    #[ignore = "release-mode ABBA measurement"]
+    fn abba_vvec_masks() {
+        let _guard = crate::port_test_lock();
+        const MASKS: usize = 4096;
+        let mut rng = Rng(INPUT_SEED);
+        let masks: Vec<_> = (0..MASKS).map(|i| rng.mask(i % MAX_LANES + 1)).collect();
+        let predicates =
+            |count: fn(&[u64; MASK_WORDS]) -> usize,
+             edge: fn(&[u64; MASK_WORDS], bool) -> Option<usize>| {
+                black_box(&masks)
+                    .iter()
+                    .map(|m| {
+                        (count(m)
+                            + edge(m, false).unwrap_or_default()
+                            + edge(m, true).unwrap_or_default()) as u64
+                    })
+                    .sum()
+            };
+        abba(
+            "masks",
+            || predicates(rust::mask_count, rust::mask_edge),
+            || predicates(super::mask_count, super::mask_edge),
+        );
+    }
 
     struct Rng(u64);
     impl Rng {
@@ -217,18 +391,23 @@ mod tests {
     #[test]
     fn vesper_port_vvec_scalar_arms_match_rust() {
         let _guard = crate::port_test_lock();
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let widths = (1..=MAX_LANES)
-            .step_by(7)
-            .chain([16, 48, 64, 65, 128, 255, 256]);
-        for n in widths {
-            for _ in 0..8 {
+        const TRIALS_PER_WIDTH: usize = 8;
+        let mut rng = Rng(INPUT_SEED);
+        let mut cases = 0;
+        for n in 1..=MAX_LANES {
+            for _ in 0..TRIALS_PER_WIDTH {
                 let (mut want, mut got) = ([0; MASK_WORDS], [0; MASK_WORDS]);
                 rust::prefix_bits(n, &mut want);
                 super::prefix_bits(n, &mut got);
                 assert_eq!(got, want, "prefix {n}");
 
                 let (a, b) = (rng.mask(MAX_LANES), rng.mask(MAX_LANES));
+                for bits in [a, b, got, [0; MASK_WORDS]] {
+                    assert_eq!(super::mask_count(&bits), rust::mask_count(&bits));
+                    for last in [false, true] {
+                        assert_eq!(super::mask_edge(&bits, last), rust::mask_edge(&bits, last));
+                    }
+                }
                 for op in [MaskOp::And, MaskOp::Or, MaskOp::Xor, MaskOp::AndNot] {
                     let (mut want, mut got) = (a, a);
                     rust::mask_zip(op, n, &mut want, &b);
@@ -251,6 +430,13 @@ mod tests {
                     assert_eq!(got, want, "{op:?} {n}");
                 }
                 assert_eq!(super::reduce_xor(n, &x), rust::reduce_xor(n, &x), "{n}");
+                for op in [Fold::Add, Fold::And, Fold::Or, Fold::Min, Fold::Max] {
+                    assert_eq!(
+                        super::fold(op, &x[..n]),
+                        rust::fold(op, &x[..n]),
+                        "{op:?}, {n}"
+                    );
+                }
                 let (mut want, mut got) = (x, x);
                 rust::splat(0xa5, n, &mut want);
                 super::splat(0xa5, n, &mut got);
@@ -259,7 +445,7 @@ mod tests {
                 // The source is exactly as long as the last active lane
                 // needs, so a read of an inactive lane past it would fail.
                 let bits = rng.mask(n);
-                let last = (0..n).rev().find(|i| bits[i / 64] >> (i % 64) & 1 != 0);
+                let last = (0..n).rev().find(|&i| mask_bit(&bits, i));
                 let src = &x[..last.map_or(0, |l| l + 1)];
                 let (mut want, mut got) = (y, y);
                 rust::load_masked(src, &bits, 7, n, &mut want);
@@ -270,6 +456,7 @@ mod tests {
                 rust::store_masked(&mut want, &bits, n, &x);
                 super::store_masked(&mut got, &bits, n, &x);
                 assert_eq!(got, want, "store {n}");
+                cases += 1;
             }
         }
         for len in (0..300).chain([4096, 65_537]) {
@@ -278,9 +465,11 @@ mod tests {
                 for delim in [0, 1, 4, 0xff] {
                     let d = &data[start..];
                     assert_eq!(super::scan(d, delim), rust::scan(d, delim), "{len} {start}");
+                    cases += 1;
                 }
             }
         }
         assert_eq!(crate::port::live_allocations(), 0);
+        println!("flip-gate differential differences=0 cases={cases}");
     }
 }

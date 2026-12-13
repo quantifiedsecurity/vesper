@@ -103,6 +103,29 @@ pub(crate) fn candidate(words: &[u64], bytes: &[u8]) -> Vec<u8> {
     binding::x86_64_coff_object(words, bytes)
 }
 
+#[test]
+fn win64_encodes_a_vector_on_either_side_of_a_call() {
+    // The same three records in both orders. A vector consumed before
+    // the call leaves just a scalar to preserve in the caller; one live
+    // across it takes a full-width caller-save slot in the Win64 frame.
+    const WINDOWS_ABI: u64 = 1 << (u64::BITS - 1);
+    const VECTOR_CONSTANT: u64 = 158;
+    const VECTOR_HIGH_BITS: u64 = 180;
+    const CALL_VOID: u64 = 40;
+    const VECTOR_ID: u64 = 0;
+    const BITS_BEFORE_CALL: u64 = 1;
+    const BITS_AFTER_CALL: u64 = 2;
+    let vector = [VECTOR_CONSTANT, u64::MAX, 0, 0];
+    let bits = [VECTOR_HIGH_BITS, VECTOR_ID, 0, u64::from(u8::BITS)];
+    let call = [CALL_VOID, 0, 0, 0];
+    let mut consumed = vec![WINDOWS_ABI, BITS_BEFORE_CALL];
+    consumed.extend([vector, bits, call].concat());
+    assert!(!binding::x86_64_windows_function(&consumed).is_empty());
+    let mut live = vec![WINDOWS_ABI, BITS_AFTER_CALL];
+    live.extend([vector, call, bits].concat());
+    assert!(!binding::x86_64_windows_function(&live).is_empty());
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn windows_packet(packet: &[u8]) -> (&[u8], &[u8], &[u8]) {
     let (length, body) = packet.split_first_chunk::<MACHINE_WORD_BYTES>().unwrap();

@@ -3,7 +3,10 @@
 //! requirements are checked afterwards by [`crate::vector::check_world`].
 use super::{Checker, Env, Place, Usage};
 use crate::ast::*;
-use crate::vector::{Elem, Intrinsic, Kind, Profile, Shape, SliceIo, shape_of};
+use crate::vector::{
+    Elem, Intrinsic, Kind, PAYLOAD, PREDICATE, PREDICATED_ARGS, Profile, Shape, SliceIo, VMASK,
+    VVEC, is_profile_type, profile_shape, shape_of,
+};
 
 impl Checker<'_> {
     /// Typecheck a call of a reserved `Vec::`, `Mask::` or `Isa::` path.
@@ -44,7 +47,10 @@ impl Checker<'_> {
                 self.peek_type(&a.expr, env)
             }
         });
-        if SliceIo::applies(name, first.as_ref()) {
+        let (space, op) = name.split_once("::")?;
+        let profile = Profile::from_name(space);
+        let scalable = matches!(space, VVEC | VMASK) || profile.is_some();
+        if SliceIo::applies(name, first.as_ref()) || scalable && intrinsic == I::LoadMasked {
             return Some(self.vector_slice_io(name, intrinsic, types, args, env, span, expected));
         }
         for a in args {
@@ -70,7 +76,23 @@ impl Checker<'_> {
         }
         // The shape: explicit `[T, N]`, else the expected type, else the
         // first operand.
-        let explicit = if intrinsic.takes_shape_arguments() {
+        let lanes = scalable && op == "lanes";
+        let explicit = if scalable && (intrinsic.takes_shape_arguments() || lanes) {
+            let shape = match (profile, types) {
+                (Some(p), [lane]) => profile_shape(&[Type::named(p.name()), lane.clone()]),
+                (None, args) => profile_shape(args),
+                _ => None,
+            };
+            if shape.is_none() {
+                self.error(
+                    "E1401",
+                    format!("'{name}' needs a supported profile and lane type"),
+                    span,
+                );
+                return Some(self.vector_fallback(args, env));
+            }
+            shape
+        } else if intrinsic.takes_shape_arguments() {
             match types {
                 [] => None,
                 [elem, Type::Named(count, none)] if none.is_empty() => {
@@ -114,7 +136,7 @@ impl Checker<'_> {
             Kind::Vec
         };
         let from_expected = shape_of(expected)
-            .filter(|(k, _)| *k == result_kind)
+            .filter(|(k, _)| *k == result_kind && is_profile_type(expected) == scalable)
             .map(|(_, s)| s);
         let (shape, rest) = if let Some(s) = explicit {
             (s, 0)
@@ -144,12 +166,12 @@ impl Checker<'_> {
             };
             let same_shape = operand_kind == result_kind && !matches!(intrinsic, I::Convert(_));
             let goal = match (from_expected, same_shape) {
-                (Some(s), true) => s.ty(operand_kind),
+                (Some(_), true) => expected.clone(),
                 _ => Type::Infer,
             };
             let t = self.expr_expected(&first.expr, env, Usage::Own, &goal);
             match shape_of(&t) {
-                Some((k, s)) if k == operand_kind => (s, 1),
+                Some((k, s)) if k == operand_kind && is_profile_type(&t) == scalable => (s, 1),
                 _ => {
                     if t != Type::Infer {
                         self.error(
@@ -168,11 +190,26 @@ impl Checker<'_> {
                 }
             }
         };
+        if shape.scalable.is_some() && intrinsic.scalable_op().is_none() {
+            self.error(
+                "E1402",
+                format!("'{name}' has no scalable byte lowering"),
+                span.clone(),
+            );
+        }
         if let Some(message) = intrinsic.lane_error(shape.elem) {
             self.error("E1402", message, span.clone());
         }
-        let vec = shape.vec_type();
-        let mask = shape.mask_type();
+        let vec = if scalable {
+            shape.profile_type(Kind::Vec)
+        } else {
+            shape.vec_type()
+        };
+        let mask = if scalable {
+            shape.profile_type(Kind::Mask)
+        } else {
+            shape.mask_type()
+        };
         let lane = shape.elem.ty();
         let u64t = Type::named("u64");
         let string = Type::named("String");
@@ -184,6 +221,9 @@ impl Checker<'_> {
             I::Not | I::Unary(_) => (vec![vec.clone()], vec.clone()),
             I::MulAdd => (vec![vec.clone(), vec.clone(), vec.clone()], vec.clone()),
             I::Convert(c) => match c.result(shape) {
+                Some(r) if scalable && r.bits() == shape.bits() => {
+                    (vec![vec.clone()], r.profile_type(Kind::Vec))
+                }
                 Some(r) => (vec![vec.clone()], r.vec_type()),
                 None => {
                     self.error(
@@ -280,12 +320,20 @@ impl Checker<'_> {
     ) -> Type {
         let store = matches!(intrinsic, Intrinsic::Store | Intrinsic::StoreMasked);
         let masked = matches!(intrinsic, Intrinsic::LoadMasked | Intrinsic::StoreMasked);
+        let predicated = name.starts_with("VVec::");
         let result_fallback = if store { Type::unit() } else { Type::Infer };
-        if !self.arity(name, args, if store { 3 } else { 2 }, span.clone()) {
+        let arity = if predicated {
+            PREDICATED_ARGS
+        } else if store {
+            3
+        } else {
+            2
+        };
+        if !self.arity(name, args, arity, span.clone()) {
             self.vector_fallback(args, env);
             return result_fallback;
         }
-        if store && !types.is_empty() {
+        if (store || predicated) && !types.is_empty() {
             self.error(
                 "E0207",
                 format!("'{name}' does not take type arguments"),
@@ -359,7 +407,42 @@ impl Checker<'_> {
         }
         // The shape: the stored vector's, else explicit `[T, N]`, else the
         // expected result.
-        let shape = if store {
+        let shape = if predicated {
+            // The mask determines both lane type and profile, even for an
+            // unannotated load. Keep the view borrowed through both operands.
+            let m = &args[PREDICATE];
+            let payload = &args[PAYLOAD];
+            if m.pass != Pass::In || payload.pass != Pass::In {
+                self.error(
+                    "E0308",
+                    format!("'{name}' takes its mask and payload by value"),
+                    span.clone(),
+                );
+            }
+            let ty = self.expr_expected(&m.expr, env, Usage::Own, &Type::Infer);
+            let shape = shape_of(&ty)
+                .filter(|(kind, _)| *kind == Kind::Mask && is_profile_type(&ty))
+                .map(|(_, shape)| shape);
+            let goal = match shape {
+                Some(s) if store => s.profile_type(Kind::Vec),
+                Some(s) => s.elem.ty(),
+                None => {
+                    self.error(
+                        "E1402",
+                        format!("'{name}' requires a VMask, found {ty}"),
+                        m.expr.span.clone(),
+                    );
+                    Type::Infer
+                }
+            };
+            let got = self.expr_expected(&payload.expr, env, Usage::Own, &goal);
+            self.expect_type(&goal, &got, payload.expr.span.clone());
+            if matches!(got, Type::IntLiteral(_)) {
+                self.types
+                    .insert((payload.expr.span.start, payload.expr.span.end), goal);
+            }
+            shape
+        } else if store {
             let v = &args[2];
             if v.pass != Pass::In {
                 self.error(
@@ -370,7 +453,7 @@ impl Checker<'_> {
             }
             let t = self.expr_expected(&v.expr, env, Usage::Own, &Type::Infer);
             match shape_of(&t) {
-                Some((Kind::Vec, s)) => Some(s),
+                Some((Kind::Vec, s)) if !is_profile_type(&t) => Some(s),
                 _ => {
                     if t != Type::Infer {
                         self.error(
@@ -385,7 +468,7 @@ impl Checker<'_> {
         } else {
             match types {
                 [] => match shape_of(expected) {
-                    Some((Kind::Vec, s)) => Some(s),
+                    Some((Kind::Vec, s)) if !is_profile_type(expected) => Some(s),
                     _ => {
                         self.error(
                             "E1401",
@@ -439,6 +522,7 @@ impl Checker<'_> {
         }
         match (store, shape) {
             (true, _) => Type::unit(),
+            (false, Some(s)) if predicated => s.profile_type(Kind::Vec),
             (false, Some(s)) => s.vec_type(),
             (false, None) => Type::Infer,
         }

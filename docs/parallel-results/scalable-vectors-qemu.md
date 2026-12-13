@@ -136,7 +136,11 @@ Results of the workspace runs are in the PR description.
 * The new SVE path uses only base SVE instructions, so SVE2 hardware runs it;
   the design's profile name is `Sve2`.
 
-## Remaining gaps
+## Remaining gaps at the original milestone
+
+The [source kernel and RVV follow-up](source-vvec-profiles.md) covers
+source-level profiles, integral LMUL groups and the QEMU 10 startup fault
+listed below.
 
 * No performance claims: QEMU is functional validation only, and no SVE or
   RVV hardware was available. None of this ran on real silicon.

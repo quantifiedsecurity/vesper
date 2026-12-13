@@ -7,7 +7,7 @@
 //! failure so a QEMU job cannot silently skip them.
 use vesper_simd::ScanResult;
 use vesper_simd::vvec::{
-    IsaProfile, MAX_LANES, Rvv, Scalar, Sve, VMask, VVec, VectorIsa, VvecError, kernels,
+    IsaProfile, Lmul, MAX_LANES, Rvv, Scalar, Sve, VMask, VVec, VectorIsa, VvecError, kernels,
     scan_record_delimiters,
 };
 
@@ -285,12 +285,31 @@ fn sve_profile_matches_scalar() {
 fn rvv_profile_matches_scalar() {
     match Rvv::detect() {
         Ok(p) => {
-            eprintln!("RVV VLEN: {} bits", p.lanes() * 8);
-            check_profile(p, 13);
-            check_against_scalar(p);
+            assert_eq!(p.lmul(), Lmul::M1);
+            for lmul in [Lmul::M1, Lmul::M2, Lmul::M4, Lmul::M8] {
+                let bytes = p.lanes() * lmul.registers();
+                let profile = Rvv::detect_with_lmul(lmul);
+                if bytes > MAX_LANES {
+                    assert_eq!(
+                        profile,
+                        Err(VvecError::VectorTooLong {
+                            isa: VectorIsa::Rvv,
+                            bytes,
+                        })
+                    );
+                    continue;
+                }
+                let group = profile.unwrap();
+                eprintln!("RVV {lmul:?}: {bytes} lanes");
+                assert_eq!(group.lanes(), bytes);
+                assert_eq!(group.lmul(), lmul);
+                check_profile(group, 13);
+                check_against_scalar(group);
+            }
         }
         Err(e) => {
             assert!(!required("VESPER_REQUIRE_RVV"), "RVV required: {e}");
+            assert!(Rvv::detect_with_lmul(Lmul::M8).is_err());
             eprintln!("RVV unavailable here ({e}); skipped");
         }
     }
@@ -298,6 +317,15 @@ fn rvv_profile_matches_scalar() {
 
 #[test]
 fn hardware_isas_report_consistently() {
+    // The vector-off run must actually exercise the unavailable path.
+    for (isa, var) in [
+        (VectorIsa::Sve, "VESPER_REQUIRE_SVE"),
+        (VectorIsa::Rvv, "VESPER_REQUIRE_RVV"),
+    ] {
+        if std::env::var(var).as_deref() == Ok("0") {
+            assert!(!isa.is_available(), "{isa:?} should be disabled");
+        }
+    }
     assert!(VectorIsa::Scalar.is_available());
     assert_eq!(VectorIsa::Scalar.hardware_vector_bytes(), None);
     for isa in [VectorIsa::Sve, VectorIsa::Rvv] {
@@ -312,6 +340,71 @@ fn hardware_isas_report_consistently() {
     }
     if !cfg!(target_arch = "riscv64") {
         assert!(!VectorIsa::Rvv.is_available());
+    }
+}
+
+// The hardware CI task links the target object emitted from source.ves.
+// This exercises the source compiler's slice ABI, loop and mutable stores
+// together with the predicated instructions, including disabled CPUs.
+#[cfg(vesper_scalable_source)]
+fn source_strip(bytes: &mut [u8]) {
+    use vesper_simd::vvec::runtime;
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "aarch64", link_name = "mark_sve")]
+        #[cfg_attr(target_arch = "riscv64", link_name = "mark_rvv")]
+        fn mark(data: *const usize, n: usize, needle: u64, replacement: u64) -> u64;
+    }
+    const NEEDLE: u8 = 0;
+    const REPLACEMENT: u8 = 231;
+    let mut expected = bytes.to_vec();
+    let result = if runtime::lanes() == 0 {
+        u64::MAX
+    } else {
+        let mut count = 0;
+        let mut checksum = 0;
+        for x in &mut expected {
+            checksum ^= *x;
+            if *x == NEEDLE {
+                *x = REPLACEMENT;
+                count += 1;
+            }
+        }
+        (count << u8::BITS) | u64::from(checksum)
+    };
+    let header = [bytes.len(), 0, bytes.as_mut_ptr() as usize];
+    let slice = [header.as_ptr() as usize, 0, bytes.len()];
+    // SAFETY: both descriptors and the exclusive buffer live for the call.
+    let value = unsafe {
+        mark(
+            slice.as_ptr(),
+            bytes.len(),
+            NEEDLE.into(),
+            REPLACEMENT.into(),
+        )
+    };
+    assert_eq!(value, result, "length {}", bytes.len());
+    assert_eq!(bytes, expected);
+}
+
+#[cfg(vesper_scalable_source)]
+#[test]
+fn source_kernel_matches_scalar() {
+    use vesper_simd::vvec::runtime;
+    for group in [Lmul::M1, Lmul::M2, Lmul::M4, Lmul::M8] {
+        runtime::with_lmul(group, || {
+            let n = runtime::lanes();
+            if required("VESPER_REQUIRE_RVV") {
+                let bytes = VectorIsa::Rvv.hardware_vector_bytes().unwrap() * group.registers();
+                assert_eq!(n, if bytes <= MAX_LANES { bytes } else { 0 });
+            }
+            if required("VESPER_REQUIRE_SVE") {
+                assert_eq!(Some(n), VectorIsa::Sve.hardware_vector_bytes());
+            }
+            for size in [0, 1, n.saturating_sub(1), n, n + 1, 2 * n + 1, 65_539] {
+                let mut data: Vec<u8> = (0..size).map(|i| (i % 7) as u8).collect();
+                source_strip(&mut data);
+            }
+        });
     }
 }
 
@@ -355,6 +448,13 @@ fn masked_access_skips_a_guard_page() {
                     .store_masked(data, offset, &mask)
                     .unwrap();
                 v.store_masked(data, offset, &mask).unwrap();
+                #[cfg(vesper_scalable_source)]
+                if P::ISA != VectorIsa::Scalar {
+                    vesper_simd::vvec::runtime::with_lmul(p.lmul(), || {
+                        source_strip(&mut data[offset..]);
+                    });
+                    v.store_masked(data, offset, &mask).unwrap();
+                }
                 let r = kernels::scan(&p, &data[offset..], (offset as u8).wrapping_add(1));
                 assert_eq!(
                     r,
@@ -368,7 +468,9 @@ fn masked_access_skips_a_guard_page() {
     if let Ok(p) = Sve::detect() {
         run(p);
     }
-    if let Ok(p) = Rvv::detect() {
-        run(p);
+    for lmul in [Lmul::M1, Lmul::M2, Lmul::M4, Lmul::M8] {
+        if let Ok(p) = Rvv::detect_with_lmul(lmul) {
+            run(p);
+        }
     }
 }

@@ -16,6 +16,13 @@ assert_eq!(result.matches, 2);
 # }
 ```
 
+The default Cargo and Bazel builds use the Vesper port for the scanner,
+profile decisions and scalar vector operations. The compiler still links
+the bootstrap seed. Run `aspect ci flip-gate -- vesper-simd` for the port,
+bootstrap, differential and ABBA checks. Use
+`cargo test -p vesper-simd --no-default-features` to test the Rust
+reference separately.
+
 The scanner is the Vesper native backend's encoding of one block program
 (`vesper/src/scanner.ves`, `@vesper/simd`). The crate embeds the resulting
 machine code and objects (`src/code/bytes.rs`, because the compiler's own build
@@ -94,12 +101,27 @@ output path as arguments. Grant it access to the output directory.
 
 ## Scalable vectors (`vvec`)
 
-`vesper_simd::vvec` implements §13.3's length-agnostic strip-mined predication
-for `u8` lanes. A profile fixes the lanes per vector: `Scalar::new(lanes)` (any
+`vesper_simd::vvec` implements §14.3's length-agnostic strip-mined predication
+for `u8` lanes. Choose a profile with `Scalar::new(lanes)` (any
 1..=256, the portable reference), `Sve::detect()` (AArch64 SVE, `cntb` bytes) or
 `Rvv::detect()` (RVV 1.0, `vlenb` bytes at `e8, m1`). Hardware tokens have
 private fields, exist only after run-time detection and are `!Send` (the SVE
 vector length is per-thread state).
+
+`Rvv::detect_with_lmul(Lmul::M2)` requests a two-register group. The
+supported multipliers are `M1`, `M2`, `M4` and `M8`. The mask and lane
+buffers hold up to 256 byte lanes. For example, at VLEN 512, M4 uses
+all 256 lanes and M8 returns `VvecError::VectorTooLong`. The ordinary
+`detect()` call keeps M1. A scanner must use the value returned by
+`lanes()` for that group, including when computing a tail predicate.
+
+Source kernels compiled for `Sve2` and `Rvv1` import
+`vvec::runtime::vesper_scalable_u8`. Link the target's SIMD runtime when
+using these objects. The source-level SVE2 probe also checks SVE2, since
+the hardware API can run on an SVE-only host. Use
+`vvec::runtime::with_lmul(Lmul::M4, || ...)` around an RVV kernel call
+to change the group for the calling thread. The previous group is restored
+on return or unwind. The source probe returns false if the group is too wide.
 
 ```rust
 use vesper_simd::vvec::{IsaProfile, Scalar, VVec, scan_record_delimiters};
@@ -127,5 +149,7 @@ contract. Vector values cross operations through memory, so the per-op API is
 a reference shape, not a fast path. The tests (`tests/vvec.rs`) compare every
 operation and both scanners with the scalar reference at the profile's own
 length; `.github/workflows/scalable-vectors.yml` runs them under QEMU user mode
-at SVE 128/256/384/512/2048 bits and RVV VLEN 128/256/512/1024. QEMU runs show
-functional behaviour only; no performance is claimed.
+at SVE 128/256/384/512/2048 bits and RVV VLEN 128/256/512/1024. The RVV
+matrix covers QEMU 8 and 10. These runs check functional behaviour.
+See the [source kernel report](../../docs/parallel-results/source-vvec-profiles.md)
+for the separate compiler implementation and the QEMU 10 diagnosis.

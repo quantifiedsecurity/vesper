@@ -1,0 +1,46 @@
+// One strip-mined function for both scalable machines. The low byte
+// carries the checksum and the upper bits carry the number of writes.
+const CHECKSUM_RADIX: u64 = 256;
+const ABSENT: u64 = 18446744073709551615;
+
+fn mark[P: IsaProfile](
+    inout data: Slice[u8],
+    n: u64,
+    needle: u8,
+    replacement: u8
+) -> u64 eff [Isa[P]] {
+    let pattern = VVec::splat[P, u8](needle);
+    let new_byte = VVec::splat[P, u8](replacement);
+    let mut count: u64 = 0;
+    let mut at: u64 = 0;
+    let mut checksum = VVec::splat[P, u8](0);
+    loop {
+        if at >= n {
+            break;
+        }
+        let mask: VMask[P, u8] = P::active_mask[u8](at, n);
+        let chunk = VVec::load_masked(in data, at, mask, 0);
+        let hits = chunk.simd_eq(pattern).and(mask);
+        VVec::store_masked(inout data, at, hits, new_byte);
+        count = wrapping_add(count, hits.count_ones());
+        checksum = checksum.bit_xor(chunk);
+        at = wrapping_add(at, P::lanes[u8](mask));
+    }
+    wrapping_add(wrapping_mul(count, CHECKSUM_RADIX), widen_u64(checksum.reduce_xor()))
+}
+
+pub fn mark_sve(inout data: Slice[u8], n: u64, needle: u8, replacement: u8) -> u64 {
+    if Isa::supported[Sve2]() {
+        mark[Sve2](inout data, n, needle, replacement)
+    } else {
+        ABSENT
+    }
+}
+
+pub fn mark_rvv(inout data: Slice[u8], n: u64, needle: u8, replacement: u8) -> u64 {
+    if Isa::supported[Rvv1]() {
+        mark[Rvv1](inout data, n, needle, replacement)
+    } else {
+        ABSENT
+    }
+}

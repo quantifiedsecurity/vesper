@@ -9,6 +9,7 @@ use super::ScanCounts;
 
 // The mask words of a profile: 256 lanes, one bit each.
 const MASK_WORDS: u64 = 4;
+const WORD_BITS: u64 = 64;
 const ALL_ONES: u64 = 0xffffffffffffffff;
 
 // `CmpOp` of src/vvec/mod.rs.
@@ -50,7 +51,7 @@ fn word(in s: Slice[u64], i: u64) -> u64 {
 // Word `i` of the mask whose lanes `0..n` are active.
 fn prefix_word(n: u64, i: u64) -> u64 {
     let lo = wrapping_mul(i, 64);
-    if n >= wrapping_add(lo, 64) {
+    if n >= wrapping_add(lo, WORD_BITS) {
         ALL_ONES
     } else if n > lo {
         wrapping_sub(wrapping_shl_u64(1, wrapping_u32(wrapping_sub(n, lo))), 1)
@@ -64,6 +65,58 @@ pub fn prefix_bits(n: u64, inout bits: Slice[u64]) {
     for i in 0..MASK_WORDS {
         bits.try_set(i, prefix_word(n, i));
     }
+}
+
+// The predicate has four words on every target. Passing them by value
+// avoids building and bounds-checking a slice for each scalar query.
+const SECOND_WORD: u64 = WORD_BITS;
+const THIRD_WORD: u64 = SECOND_WORD + WORD_BITS;
+const FOURTH_WORD: u64 = THIRD_WORD + WORD_BITS;
+
+pub fn mask_count(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let lo = wrapping_add(count_ones_u64(a), count_ones_u64(b));
+    let hi = wrapping_add(count_ones_u64(c), count_ones_u64(d));
+    widen_u64(wrapping_add(lo, hi))
+}
+
+fn first_bit(bits: u64, base: u64) -> u64 {
+    wrapping_add(base, wrapping_add(widen_u64(trailing_zeros_u64(bits)), 1))
+}
+
+fn last_bit(bits: u64, base: u64) -> u64 {
+    wrapping_add(base, wrapping_sub(WORD_BITS, widen_u64(leading_zeros_u64(bits))))
+}
+
+// One-based so that zero represents an empty predicate in the word ABI.
+pub fn mask_edge(a: u64, b: u64, c: u64, d: u64, last: bool) -> u64 {
+    if last {
+        if d != 0 {
+            return last_bit(d, FOURTH_WORD);
+        }
+        if c != 0 {
+            return last_bit(c, THIRD_WORD);
+        }
+        if b != 0 {
+            return last_bit(b, SECOND_WORD);
+        }
+        if a != 0 {
+            return last_bit(a, 0);
+        }
+    } else {
+        if a != 0 {
+            return first_bit(a, 0);
+        }
+        if b != 0 {
+            return first_bit(b, SECOND_WORD);
+        }
+        if c != 0 {
+            return first_bit(c, THIRD_WORD);
+        }
+        if d != 0 {
+            return first_bit(d, FOURTH_WORD);
+        }
+    }
+    0
 }
 
 // `a = op(a, b)` lane-wise, clipped to the first `lanes` lanes (the
@@ -245,6 +298,31 @@ pub fn binary(op: u64, n: u64, in a: Slice[u8], in b: Slice[u8], inout r#out: Sl
         let y = widen_u64(byte(in b, i));
         r#out.try_set(i, wrapping_u8(binary_word(op, x, y)));
     }
+}
+
+// Fold in src/vvec/scalar.rs. Profile detection guarantees at least one
+// live lane. Starting from that lane also handles min and max.
+const FOLD_ADD: u64 = 0;
+const FOLD_AND: u64 = 1;
+const FOLD_OR: u64 = 2;
+const FOLD_MIN: u64 = 3;
+const FOLD_MAX: u64 = 4;
+
+pub fn fold(op: u64, n: u64, in a: Slice[u8]) -> u8 {
+    let mut acc = byte(in a, 0);
+    for i in 1..n {
+        let x = byte(in a, i);
+        if op == FOLD_ADD {
+            acc = wrapping_add(acc, x);
+        } else if op == FOLD_AND {
+            acc = acc & x;
+        } else if op == FOLD_OR {
+            acc = acc | x;
+        } else if (op == FOLD_MIN && x < acc) || (op == FOLD_MAX && x > acc) {
+            acc = x;
+        }
+    }
+    acc
 }
 
 // XOR of lanes `0..n`.

@@ -10,253 +10,26 @@
 // lanes: 4 }, constants: [] }`), which the lowering writes the same way on
 // both sides.
 
-use @vesper/check-data::util::{add, inc, n32, u64_at, u8_at};
+use @vesper/check-data::util::{add, n32, u64_at};
+use @vesper/place-ir::vector::{Scalable, ELEM_F32, elem_width, lane_op, slice_op};
 use @vesper/place-ir::InstRow;
 use super::{Gen};
 use super::body::{Header, SEQ_VECTOR};
 
-const NONE64: u64 = 18446744073709551615;
 // The operands of an `Op::Vector`, after its pool row: their count, then
 // the values.
 const VECTOR_OPERAND_COUNT: u64 = 1;
 const VECTOR_OPERANDS: u64 = 2;
 
-// The label's parts, in order.
-const LABEL_PREFIX: Str = "Lanes { intrinsic: ";
-const LABEL_SHAPE: Str = ", shape: Shape { elem: ";
-const LABEL_LANES: Str = ", lanes: ";
-const LABEL_CONSTANTS: Str = " }, constants: [";
-const LABEL_SUFFIX: Str = "] }";
-const LABEL_SEPARATOR: Str = ", ";
-const ELEM_NAMES: Str = "U8 U32 U64 I64 F32 F64";
-// The label of a slice load or store (`SeqOp::Vector`, `Vector(SliceIo {
-// shape: Shape { elem: U32, lanes: 4 }, store: false, masked: false })`): its
-// parts, in order.
-const IO_PREFIX: Str = "Vector(SliceIo { shape: Shape { elem: ";
-const IO_STORE: Str = " }, store: ";
-const IO_MASKED: Str = ", masked: ";
-const IO_SUFFIX: Str = " })";
-const IO_TRUE: Str = "true";
-const IO_FALSE: Str = "false";
-// A slice load or store's operands: the view, the index and, for a store,
-// the vector.
+// A fixed load takes a view and index. A fixed store adds a vector.
+// A predicated operation adds a mask and the scalar fill or stored vector.
 const IO_LOAD_OPERANDS: u64 = 2;
 const IO_STORE_OPERANDS: u64 = 3;
-// The element codes `ELEM_NAMES` numbers, and their lane widths in bytes.
-const ELEM_F32: u64 = 4;
-const ELEM_U8: u64 = 0;
-const ELEM_U32: u64 = 1;
-const ELEM_BYTES_U8: u64 = 1;
-const ELEM_BYTES_32: u64 = 4;
-const ELEM_BYTES_64: u64 = 8;
+const IO_PREDICATED_OPERANDS: u64 = 4;
 const F32_SLOT_BYTES: u64 = 8;
 
-// `numeric::VECTOR`'s intrinsic names, `Intrinsic`'s variants in the order
-// of `request_intrinsic`'s families (the family is the name's index from
-// FIRST_FAMILY), and the operations of the families that have them (the
-// operation is the name's index).
-const FIRST_FAMILY: u64 = 2;
-const FAMILY_NAMES: Str = "Splat From Binary Not Unary MulAdd Convert Shift Compare Select MaskBinary MaskNot MaskCount MaskBitmask MaskAny MaskAll Reduce Extract Replace Shuffle LoadMasked Load Store StoreMasked InBounds Active";
-const BINARY_NAMES: Str = "Add Sub Mul Div Min Max And Or Xor SaturatingAdd SaturatingSub";
-const UNARY_NAMES: Str = "Sqrt Abs Neg";
-const CONVERT_NAMES: Str = "ToBits FromBits Widen Narrow";
-const SHIFT_NAMES: Str = "Shl Shr";
-const COMPARE_NAMES: Str = "Eq Ne Lt Le Gt Ge";
-const MASK_BINARY_NAMES: Str = "And Or Xor";
-const REDUCE_NAMES: Str = "Add Xor Or And Min Max";
-// `numeric::VECTOR`'s families that carry an inner operation.
-const FAMILY_BINARY: u64 = 4;
-const FAMILY_UNARY: u64 = 6;
-const FAMILY_CONVERT: u64 = 8;
-const FAMILY_SHIFT: u64 = 9;
-const FAMILY_COMPARE: u64 = 10;
-const FAMILY_MASK_BINARY: u64 = 12;
-const FAMILY_REDUCE: u64 = 18;
-const INTRINSIC_FAMILY_SHIFT: u32 = 8;
-const NAME_SEPARATOR: u8 = 32;
-const OPEN_PAREN: u8 = 40;
-const CLOSE_PAREN: u8 = 41;
-const DIGIT_ZERO: u8 = 48;
-const DIGIT_NINE: u8 = 57;
-const DECIMAL_BASE: u64 = 10;
-// A lane count or constant above this is no vector's.
-const MAX_LANE_VALUE: u64 = 65535;
 // The widest vector: 512 bits of the narrowest lane.
 const MAX_OPERANDS: u64 = 64;
-
-// The byte of a pattern, 0 past its end.
-fn pattern_byte(in pattern: Str, i: u64) -> u8 {
-    let bytes = pattern.as_bytes();
-    match bytes.try_get(i) {
-        Option::Some(value) => value,
-        Option::None => 0,
-    }
-}
-
-// The length of a pattern.
-fn pattern_len(in pattern: Str) -> u64 {
-    let bytes = pattern.as_bytes();
-    bytes.len()
-}
-
-// Whether `text` holds `pattern` at `at`.
-fn vector_matches_at(in text: ChunkSeq[u8], at: u64, in pattern: Str) -> bool {
-    let n = pattern_len(in pattern);
-    if add(at, n) > text.len() {
-        return false;
-    }
-    for k in 0..n {
-        if u8_at(in text, add(at, k)) != pattern_byte(in pattern, k) {
-            return false;
-        }
-    }
-    true
-}
-
-// Where `pattern` first occurs in `text` from `from`, or NONE64.
-fn vector_find(in text: ChunkSeq[u8], from: u64, in pattern: Str) -> u64 {
-    let n = pattern_len(in pattern);
-    let mut at = from;
-    loop {
-        if add(at, n) > text.len() {
-            return NONE64;
-        }
-        if vector_matches_at(in text, at, in pattern) {
-            return at;
-        }
-        at = inc(at);
-    }
-}
-
-// The index of the word `text[from..to]` among the space-separated `names`,
-// or NONE64.
-fn vector_name_index(in text: ChunkSeq[u8], from: u64, to: u64, in names: Str) -> u64 {
-    let n = wrapping_sub(to, from);
-    let total = pattern_len(in names);
-    let mut index: u64 = 0;
-    let mut start: u64 = 0;
-    for k in 0..inc(total) {
-        if k == total || pattern_byte(in names, k) == NAME_SEPARATOR {
-            if wrapping_sub(k, start) == n {
-                let mut same = true;
-                for j in 0..n {
-                    if pattern_byte(in names, add(start, j)) != u8_at(in text, add(from, j)) {
-                        same = false;
-                    }
-                }
-                if same {
-                    return index;
-                }
-            }
-            index = inc(index);
-            start = inc(k);
-        }
-    }
-    NONE64
-}
-
-// The decimal number `text[from..to]`, or NONE64.
-fn vector_number(in text: ChunkSeq[u8], from: u64, to: u64) -> u64 {
-    if from >= to {
-        return NONE64;
-    }
-    let mut value: u64 = 0;
-    for k in from..to {
-        let digit = u8_at(in text, k);
-        if digit < DIGIT_ZERO || digit > DIGIT_NINE {
-            return NONE64;
-        }
-        value = add(wrapping_mul(value, DECIMAL_BASE), widen_u64(wrapping_sub(digit, DIGIT_ZERO)));
-        if value > MAX_LANE_VALUE {
-            return NONE64;
-        }
-    }
-    value
-}
-
-// Whether a family names an inner operation (`Binary(Add)`).
-fn family_has_op(family: u64) -> bool {
-    family == FAMILY_BINARY
-        || family == FAMILY_UNARY
-        || family == FAMILY_CONVERT
-        || family == FAMILY_SHIFT
-        || family == FAMILY_COMPARE
-        || family == FAMILY_MASK_BINARY
-        || family == FAMILY_REDUCE
-}
-
-// The index of the inner operation `text[from..to]` of `family`, or NONE64.
-fn family_op_index(family: u64, in text: ChunkSeq[u8], from: u64, to: u64) -> u64 {
-    if family == FAMILY_BINARY {
-        vector_name_index(in text, from, to, in BINARY_NAMES)
-    } else if family == FAMILY_UNARY {
-        vector_name_index(in text, from, to, in UNARY_NAMES)
-    } else if family == FAMILY_CONVERT {
-        vector_name_index(in text, from, to, in CONVERT_NAMES)
-    } else if family == FAMILY_SHIFT {
-        vector_name_index(in text, from, to, in SHIFT_NAMES)
-    } else if family == FAMILY_COMPARE {
-        vector_name_index(in text, from, to, in COMPARE_NAMES)
-    } else if family == FAMILY_MASK_BINARY {
-        vector_name_index(in text, from, to, in MASK_BINARY_NAMES)
-    } else {
-        vector_name_index(in text, from, to, in REDUCE_NAMES)
-    }
-}
-
-// The intrinsic code of the name `text[from..to]`: `Name` or
-// `Name(Inner)`; NONE64 for a name `numeric::VECTOR` has no code for.
-fn vector_intrinsic(in text: ChunkSeq[u8], from: u64, to: u64) -> u64 {
-    let mut name_end = to;
-    for k in from..to {
-        if u8_at(in text, k) == OPEN_PAREN && name_end == to {
-            name_end = k;
-        }
-    }
-    let index = vector_name_index(in text, from, name_end, in FAMILY_NAMES);
-    if index == NONE64 {
-        return NONE64;
-    }
-    let family = add(index, FIRST_FAMILY);
-    let has_op = name_end != to;
-    if !family_has_op(family) {
-        if has_op {
-            return NONE64;
-        }
-        return wrapping_shl_u64(family, INTRINSIC_FAMILY_SHIFT);
-    }
-    // `Name(Inner)`: the inner name between the parentheses.
-    if !has_op || to == 0 || u8_at(in text, wrapping_sub(to, 1)) != CLOSE_PAREN {
-        return NONE64;
-    }
-    let op = family_op_index(family, in text, inc(name_end), wrapping_sub(to, 1));
-    if op == NONE64 {
-        return NONE64;
-    }
-    add(wrapping_shl_u64(family, INTRINSIC_FAMILY_SHIFT), op)
-}
-
-// 1 for `true` and 0 for `false` spelled in `text[from..to]`, else NONE64.
-fn vector_bool(in text: ChunkSeq[u8], from: u64, to: u64) -> u64 {
-    if vector_name_index(in text, from, to, in IO_TRUE) == 0 {
-        return 1;
-    }
-    if vector_name_index(in text, from, to, in IO_FALSE) == 0 {
-        return 0;
-    }
-    NONE64
-}
-
-// A lane element's width in bytes.
-fn elem_width(elem: u64) -> u64 {
-    if elem == ELEM_U8 {
-        ELEM_BYTES_U8
-    } else if elem == ELEM_U32 || elem == ELEM_F32 {
-        ELEM_BYTES_32
-    } else {
-        ELEM_BYTES_64
-    }
-}
 
 impl Gen {
     // `Op::Vector` of a `Lanes` operation (`INST_VECTOR`): the request's
@@ -274,56 +47,12 @@ impl Gen {
     ) -> bool {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         self.ctx.names.write(label, inout text);
-        if !vector_matches_at(in text, 0, in LABEL_PREFIX) {
-            return false;
-        }
-        let intrinsic_from = pattern_len(in LABEL_PREFIX);
-        let shape_at = vector_find(in text, intrinsic_from, in LABEL_SHAPE);
-        if shape_at == NONE64 {
-            return false;
-        }
-        let intrinsic = vector_intrinsic(in text, intrinsic_from, shape_at);
-        let elem_from = add(shape_at, pattern_len(in LABEL_SHAPE));
-        let lanes_at = vector_find(in text, elem_from, in LABEL_LANES);
-        if intrinsic == NONE64 || lanes_at == NONE64 {
-            return false;
-        }
-        let elem = vector_name_index(in text, elem_from, lanes_at, in ELEM_NAMES);
-        let lanes_from = add(lanes_at, pattern_len(in LABEL_LANES));
-        let constants_at = vector_find(in text, lanes_from, in LABEL_CONSTANTS);
-        if elem == NONE64 || constants_at == NONE64 {
-            return false;
-        }
-        let lanes = vector_number(in text, lanes_from, constants_at);
-        let constants_from = add(constants_at, pattern_len(in LABEL_CONSTANTS));
-        if lanes == NONE64
-            || !vector_matches_at(
-                in text,
-                wrapping_sub(text.len(), pattern_len(in LABEL_SUFFIX)),
-                in LABEL_SUFFIX
-            )
-        {
-            return false;
-        }
-        let constants_to = wrapping_sub(text.len(), pattern_len(in LABEL_SUFFIX));
-        let mut constants: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        let mut from = constants_from;
-        while from < constants_to {
-            let next = vector_find(in text, from, in LABEL_SEPARATOR);
-            let to = if next == NONE64 || next > constants_to {
-                constants_to
-            } else {
-                next
-            };
-            let value = vector_number(in text, from, to);
-            if value == NONE64 {
-                return false;
-            }
-            constants.push(value);
-            from = add(to, pattern_len(in LABEL_SEPARATOR));
-        }
+        let op = match lane_op(in text) {
+            Option::Some(op) => op,
+            Option::None => return false,
+        };
         let nvalues = self.program.op(add(i.a, VECTOR_OPERAND_COUNT));
-        if nvalues > MAX_OPERANDS {
+        if nvalues > MAX_OPERANDS || op.scalable != Scalable::Fixed {
             return false;
         }
         for k in 0..nvalues {
@@ -337,18 +66,18 @@ impl Gen {
                 return false;
             }
         }
-        extra.push(intrinsic);
-        extra.push(elem);
-        extra.push(lanes);
-        extra.push(constants.len());
-        extra.extend(in constants.as_slice());
+        extra.push(op.intrinsic);
+        extra.push(op.elem);
+        extra.push(op.lanes);
+        extra.push(op.constants.len());
+        extra.extend(in op.constants.as_slice());
         true
     }
 
     // `SeqOp::Vector` (`SEQ_VECTOR`): the form, the lane element and count,
     // whether a store and whether masked, the element stride, then for an
     // unmasked access the raise of `IndexOutOfBounds` (`seq_guard`). The
-    // operands (the view, the index and for a store the vector) are the
+    // operands (including any predicate and payload) are the
     // instruction's. `false` for a view whose elements are not packed at
     // their lane width (an `f32` in its eight-byte slot aside).
     pub fn body_seq_vector(
@@ -364,34 +93,26 @@ impl Gen {
     ) -> bool {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         self.ctx.names.write(label, inout text);
-        if kept != 0 || !vector_matches_at(in text, 0, in IO_PREFIX) {
+        if kept != 0 {
             return false;
         }
-        let elem_from = pattern_len(in IO_PREFIX);
-        let lanes_at = vector_find(in text, elem_from, in LABEL_LANES);
-        let store_at = vector_find(in text, elem_from, in IO_STORE);
-        let masked_at = vector_find(in text, elem_from, in IO_MASKED);
-        if lanes_at == NONE64 || store_at == NONE64 || masked_at == NONE64 {
+        let io = match slice_op(in text) {
+            Option::Some(io) => io,
+            Option::None => return false,
+        };
+        if io.scalable != Scalable::Fixed {
             return false;
         }
-        let elem = vector_name_index(in text, elem_from, lanes_at, in ELEM_NAMES);
-        let lanes = vector_number(in text, add(lanes_at, pattern_len(in LABEL_LANES)), store_at);
-        let store = vector_bool(in text, add(store_at, pattern_len(in IO_STORE)), masked_at);
-        let masked_from = add(masked_at, pattern_len(in IO_MASKED));
-        let suffix_at = wrapping_sub(text.len(), pattern_len(in IO_SUFFIX));
-        if !vector_matches_at(in text, suffix_at, in IO_SUFFIX) || masked_from > suffix_at {
-            return false;
-        }
-        let masked = vector_bool(in text, masked_from, suffix_at);
-        if elem == NONE64 || lanes == NONE64 || store == NONE64 || masked == NONE64 {
-            return false;
-        }
+        let elem = io.elem;
+        let lanes = io.lanes;
+        let store = io.store;
+        let masked = io.masked;
         let expected = if store != 0 {
             IO_STORE_OPERANDS
         } else {
             IO_LOAD_OPERANDS
         };
-        if n != expected {
+        if n != expected && !(masked != 0 && n == IO_PREDICATED_OPERANDS) {
             return false;
         }
         let (stride, _) = self.body_elem(receiver);

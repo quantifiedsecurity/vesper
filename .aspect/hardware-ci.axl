@@ -28,19 +28,27 @@ install_scalable_qemu = task(
     implementation = _install_qemu,
 )
 
-def run_scalable_suite(run, target, linker, qemu = "", cpu = "", require = "", absent = False):
+def run_scalable_suite(run, target, linker, qemu = "", cpu = "", require = "", absent = False, root = "."):
     prefix = "CARGO_TARGET_" + target.upper().replace("-", "_")
-    env = {prefix + "_LINKER": linker}
+    # Build one host compiler for the port and the §14 source fixture.
+    # The guest test binary supplies the scalable runtime import.
+    compiler = root + "/target/port-compiler/vesper"
+    entry = "mark_sve" if target.startswith("aarch64-") else "mark_rvv"
+    obj = root + "/target/" + entry + ".o"
+    if not cpu:
+        run("cargo", ["build", "--locked", "--profile", "port-compiler", "-p", "vesper", "--bin", "vesper"], {})
+        run(compiler, ["emit", "crates/vesper-simd/tests/source.ves", "--entry", entry, "--target", target, "--emit", "object", "-o", obj], {})
+    env = {prefix + "_LINKER": linker, "VESPER_PORT_COMPILER": compiler}
     if cpu:
         env[prefix + "_RUNNER"] = qemu + " -cpu " + cpu
-        if not absent:
-            env[require] = "1"
-    tool = "env" if absent else "cargo"
-    args = ["-u", require, "cargo"] if absent else []
-    args += ["test", "--locked", "--release", "--target", target]
+        env[require] = "0" if absent else "1"
+    args = ["test", "--locked", "--release", "--target", target]
     flags = ["--", "--nocapture"] if cpu else ["--no-run"]
     for package, suite in [("vesper-simd", "vvec"), ("vesper-serde-seed", "simd_scalable")]:
-        run(tool, args + ["-p", package, "--test", suite] + flags, env)
+        suite_env = dict(env)
+        if package == "vesper-simd":
+            suite_env[prefix + "_RUSTFLAGS"] = "--cfg vesper_scalable_source -C link-arg=" + obj
+        run("cargo", args + ["-p", package, "--test", suite] + flags, suite_env)
 
 def _scalable(ctx: TaskContext, build: bool) -> int:
     root = ctx.std.env.aspect_root_dir()
@@ -51,18 +59,18 @@ def _scalable(ctx: TaskContext, build: bool) -> int:
         check(ctx, tool, args, root, env)
 
     if build:
-        run_scalable_suite(run, target, linker)
+        run_scalable_suite(run, target, linker, root = root)
         return 0
     qemu = _required(ctx, "QEMU")
     require = _required(ctx, "REQUIRE")
     for cpu in _required(ctx, "CPUS").split():
         ctx.std.io.stdout.write("::group::-cpu " + cpu + "\n")
-        run_scalable_suite(run, target, linker, qemu, cpu, require)
+        run_scalable_suite(run, target, linker, qemu, cpu, require, root = root)
         ctx.std.io.stdout.write("::endgroup::\n")
     # Without the vector unit the paths must refuse with typed errors.
     without = _required(ctx, "WITHOUT")
     ctx.std.io.stdout.write("::group::-cpu " + without + " (vector unit absent)\n")
-    run_scalable_suite(run, target, linker, qemu, without, require, absent = True)
+    run_scalable_suite(run, target, linker, qemu, without, require, absent = True, root = root)
     ctx.std.io.stdout.write("::endgroup::\n")
     return 0
 

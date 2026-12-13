@@ -716,10 +716,12 @@ fn main() -> Option[(u32, u32)] { if Isa::supported[Baseline128]() { Some(kernel
 fn dispatch_follows_the_code_generator() {
     let source = "fn main() -> (bool, bool, bool, bool, bool) { (Isa::supported[Baseline128](), Isa::supported[Avx2](), Isa::supported[Avx512](), Isa::supported[Sve2](), Isa::supported[Rvv1]()) }";
     let expected = format!(
-        "({}, {}, {}, false, false)",
+        "({}, {}, {}, {}, {})",
         cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
         vector::host_enabled(vector::Profile::Avx2),
         vector::host_enabled(vector::Profile::Avx512),
+        vector::host_enabled(vector::Profile::Sve2),
+        vector::host_enabled(vector::Profile::Rvv1),
     );
     assert_eq!(differential(source), expected);
     // Object emission for a named target folds the probe from that target's

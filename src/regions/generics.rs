@@ -223,9 +223,9 @@ fn row_labels(effects: &mut Effects, g: &mut dyn FnMut(&mut String)) {
 }
 
 /// The end of the module's spans.
-fn span_end(module: &Module) -> usize {
+fn span_end_of_items(items: &[Item]) -> usize {
     let mut hi = 0;
-    for item in &module.items {
+    for item in items {
         item.clone()
             .visit_spans(&mut |span| hi = hi.max(span.start).max(span.end));
     }
@@ -286,7 +286,13 @@ pub fn specialize(module: &Module) -> Result<Option<Specialized>, Vec<Diagnostic
     if !s.errors.is_empty() {
         return Err(s.errors);
     }
-    let mut next = span_end(&out) + 1;
+    Ok(Some(with_clones(out, clones)))
+}
+
+/// Allocate disjoint type-map keys for specialized bodies, retaining the
+/// source coordinates for diagnostics from each instance.
+pub(crate) fn with_clones(mut out: Module, clones: Vec<Item>) -> Specialized {
+    let mut next = span_end_of_items(&out.items).max(span_end_of_items(&clones)) + 1;
     let mut ranges = Vec::with_capacity(clones.len());
     for mut clone in clones {
         let (range, lo) = relocate(&mut clone, next);
@@ -294,14 +300,14 @@ pub fn specialize(module: &Module) -> Result<Option<Specialized>, Vec<Diagnostic
         ranges.push((range, lo));
         out.items.push(clone);
     }
-    Ok(Some(Specialized {
+    Specialized {
         module: out,
         ranges,
-    }))
+    }
 }
 
 /// The functions an item declares, with bodies to rewrite.
-fn item_functions(item: &mut Item) -> Vec<&mut Function> {
+pub(crate) fn item_functions(item: &mut Item) -> Vec<&mut Function> {
     match item {
         Item::Function(f) => vec![&mut **f],
         Item::Impl { methods, .. } => methods.iter_mut().collect(),

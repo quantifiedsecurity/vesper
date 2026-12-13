@@ -183,7 +183,8 @@ fn elaborated_sources_decline() {
 
 /// The corpus files the package declines, by path prefix: the checker
 /// elaborates them before core typing (bounded generics, the tensor prelude,
-/// the `Telemetrable` trait, traits and boxed trait objects).
+/// the `Telemetrable` trait, traits and boxed trait objects, ISA profile
+/// kernels).
 const ELABORATED_FIRST: &[&str] = &[
     "tests/fixtures/bounded_generics/",
     "tests/fixtures/tensor_types/",
@@ -193,6 +194,12 @@ const ELABORATED_FIRST: &[&str] = &[
     // The builtin `Eq`/`Ord`/`Hash` prelude: `builtin_traits::wanted` reads
     // string values, and this file's `"Ordering"` asks for it (#6740).
     "tests/fixtures/check_gates/strings_name_gated_words.ves",
+    // A profile-polymorphic kernel (`fn mark[P: IsaProfile]`). Before
+    // collecting, `check` clones it once per profile and drops the bound
+    // (`vector::profiles::specialize`, `mark$isa$Sve2`), then rewrites the
+    // vector method sugar (`vector::profiles::methods`). The package keeps
+    // declining modules with bounds (`typing_declined`, TYPING_BOUNDS).
+    "crates/vesper-simd/tests/source.ves",
 ];
 
 /// A generator source, whose shells the checker lowers before core typing

@@ -1480,6 +1480,9 @@ fn check_core_round(
             Err(error) => diagnostics.push(error),
         }
     }
+    if let Some(rewritten) = crate::vector::profiles::methods(module, &world) {
+        return Round::Again(rewritten);
+    }
     if let Some(rewritten) = crate::seq::element_paths::desugar(module, &world, &world.types, after)
     {
         return Round::Again(rewritten);
@@ -4078,6 +4081,13 @@ impl Checker<'_> {
             if t == Type::Infer && crate::check::Place::from_expr(base).is_none() {
                 // A literal or call receiver (`"a".concat(b)`).
                 t = self.receiver_type(base, env);
+            }
+            // Record the receiver type for the vector method rewrite.
+            // A place normally records only the entire field path.
+            if crate::vector::profiles::method_path(&t, method).is_some() {
+                self.check_receiver_mode(base, Pass::In);
+                self.expr(base, env, Usage::Own);
+                return Type::Infer;
             }
             if method == "to_bits"
                 && (crate::numeric::FloatKind::from_type(&t).is_some()

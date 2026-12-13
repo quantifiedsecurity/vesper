@@ -654,6 +654,30 @@ fn program_facts(checked: &check::Checked, program: &ir::Program) -> CheckedProg
                         args: vec![Type::named("RuntimeError")],
                     }));
                 }
+                // Isa is erased before ordinary effect calls are collected.
+                // Charge a declared witness for the actual operation, not
+                // for a capability probe or a guarded call from plain code.
+                let vector = match &instruction.op {
+                    ir::Op::Vector { op, .. } => op.shape(),
+                    ir::Op::Seq {
+                        op: crate::seq::SeqOp::Vector(io),
+                        ..
+                    } => Some(io.shape),
+                    _ => None,
+                };
+                if let Some(shape) = vector {
+                    let needed = shape.required_profile();
+                    if let Some(witness) = f
+                        .effects
+                        .instances
+                        .iter()
+                        .filter_map(|e| crate::vector::profile_of(e).map(|p| (p, e)))
+                        .filter(|(p, _)| needed.le(*p))
+                        .min_by_key(|(p, _)| *p)
+                    {
+                        actions.push(Action::Perform(witness.1.clone()));
+                    }
+                }
                 match &instruction.op {
                     ir::Op::Call {
                         callee, capability, ..

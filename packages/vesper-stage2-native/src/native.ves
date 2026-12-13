@@ -47,6 +47,7 @@ use self::ambient_region::{
     RegionBrandPair, formal_region_brand, region_call_layout, requested_region
 };
 use self::sequence::{SequenceFrame, plan_sequence_uses};
+use self::vectors::{VectorFrame, vector_frame, plan_vector, lower_vector, lower_vector_memory};
 use self::sequence_builder::{lower_builder_call};
 use self::sequence_option::{sequence_option, word_row_tags};
 use self::borrowed_access::{needs_byte_fallback};
@@ -239,6 +240,7 @@ pub struct Function {
     region: RegionPlan,
     region_home: u64,
     sequence: SequenceFrame,
+    vectors: VectorFrame,
     sequence_home: u64,
     borrowed_home: u64,
     string_scope: Option[StringScope],
@@ -1219,6 +1221,10 @@ fn lower_local_store(
         }
         let target = argument_value(in low, f, name);
         if m.is_inout(target) {
+            // A borrowed slice permits mutation of its elements only.
+            if kind == ScalarKind::ByteSlice {
+                return false;
+            }
             let width = abi_width(kind);
             if width == 0 || m.value_kind(target) != kind {
                 return false;
@@ -1627,7 +1633,14 @@ fn lower_call(
             }
             scoped_arguments = scoped_arguments | block_bit(i);
         }
-        if (is_borrowed_bytes(kind) || text_value_kind(kind)) && (indirect || pass != TyPass::In) {
+        let byte_output = kind == ScalarKind::ByteSlice
+            && inout_arg
+            && !indirect
+            && m.is_inout(argument_value(in low, caller, argument_root(in low, at)));
+        if (is_borrowed_bytes(kind) || text_value_kind(kind))
+            && (indirect || pass != TyPass::In)
+            && !byte_output
+        {
             return NO_VALUE;
         }
         if is_private_sequence(kind)
@@ -1654,7 +1667,7 @@ fn lower_call(
                 pure_arguments = pure_arguments | block_bit(i);
             }
         }
-        let value = if inout_arg && is_private_sequence(kind) {
+        let value = if (inout_arg && is_private_sequence(kind)) || byte_output {
             m.read(add(m.arguments, operand), block)
         } else if inout_arg {
             let name = argument_root(in low, at);
@@ -2087,7 +2100,10 @@ fn plan_types(in low: L, row: FnRow, inout m: Function) -> bool {
             return false;
         }
         let value = low.program.op(at);
-        let kind = if m.literal_views.contains(n32(value)) {
+        let ty = n32(low.program.op(ty_at));
+        let kind = if m.vectors.reserve(in low, ty, value) {
+            ScalarKind::Vector
+        } else if m.literal_views.contains(n32(value)) {
             ScalarKind::TextView
         } else if m.string_owners.contains(n32(value)) {
             ScalarKind::LocalString
@@ -3088,7 +3104,11 @@ fn plan_homes(in low: L, f: FnR, row: FnRow, inout m: Function) -> bool {
                 }
                 continue;
             }
-            if inst.op == Op::Seq {
+            if inst.op == Op::Vector {
+                if !plan_vector(in low, inst, block, inout m) {
+                    return false;
+                }
+            } else if inst.op == Op::Seq {
                 if !plan_sequence_uses(in low, inst, block, inout m) {
                     return false;
                 }
@@ -5281,7 +5301,25 @@ fn lower_block(
             }
             continue;
         }
+        if inst.op == Op::Vector {
+            if !lower_vector(in low, inst, block, inout m, inout graph) {
+                return false;
+            }
+            continue;
+        }
         if inst.op == Op::Seq {
+            if let Option::Some(ok) = lower_vector_memory(
+                in low,
+                inst,
+                block,
+                inout m,
+                inout graph
+            ) {
+                if !ok {
+                    return false;
+                }
+                continue;
+            }
             if let Option::Some(ok) = m.lower_string_operation(in low, inst, block, inout graph) {
                 if !ok {
                     return false;
@@ -5401,7 +5439,9 @@ fn lower_block(
             }
             continue;
         }
-        let kind = if inst.op == Op::Const && m.literal_views.contains(inst.dest) {
+        let kind = if m.kind(w(inst.dest)) == ScalarKind::Vector {
+            ScalarKind::Vector
+        } else if inst.op == Op::Const && m.literal_views.contains(inst.dest) {
             ScalarKind::TextView
         } else {
             scalar_kind(in low, inst.ty)
@@ -5432,8 +5472,19 @@ fn lower_block(
                 return false;
             }
             for field in 0..count {
-                let field_kind = scalar_kind(in low, low.ctx.types.arg(inst.ty, field));
+                let field_ty = low.ctx.types.arg(inst.ty, field);
                 let value = low.program.op(add(inc(at), field));
+                // A local tuple refers to the existing vector slot. Check
+                // the full type, since different shapes can share a size.
+                if m.kind(value) == ScalarKind::Vector {
+                    if declared_value_type(in low, row, m.arguments, value)
+                        != Option::Some(field_ty)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                let field_kind = scalar_kind(in low, field_ty);
                 if field_kind == ScalarKind::Unsupported || m.kind(value) != field_kind {
                     return false;
                 }
@@ -5567,7 +5618,7 @@ fn lower_block(
                 }
                 let op = if is_float(kind) { FLOAT_LOAD } else { LOAD };
                 m.record(op, address, 0, abi_width(kind))
-            } else if m.is_inout(source) {
+            } else if m.is_inout(source) && kind != ScalarKind::ByteSlice {
                 let address = m.read(source, block);
                 if address == NO_VALUE {
                     return false;
@@ -5650,6 +5701,11 @@ fn lower_block(
         if value == NO_VALUE {
             return false;
         }
+        let value = if kind == ScalarKind::Vector {
+            m.copy_vector(w(inst.dest), value)
+        } else {
+            value
+        };
         if kind != ScalarKind::Unit
             && !is_aggregate(kind)
             && !m.define(add(f.param_count, w(inst.dest)), block, value)
@@ -6672,6 +6728,7 @@ fn lower_function(
         mutable_slots: ChunkSeq::new[u32](),
         mutable_values: ChunkSeq::new[LocalValue](),
         addressed_locals: ChunkSeq::new[u32](),
+        vectors: vector_frame(),
         mutable_bytes: 0,
         home_bytes: 0
     };
@@ -6805,6 +6862,7 @@ fn lower_function(
     frame_bytes = reserve_worker_storage(frame_bytes, inout m);
     frame_bytes = m.literal_views.reserve_frame(frame_bytes);
     frame_bytes = m.string_owners.reserve(frame_bytes);
+    frame_bytes = m.vectors.allocate(frame_bytes);
     if frame_bytes != 0 {
         let _ = m.record(STACK_SLOT, frame_bytes, HOME_BYTES, 0);
     }

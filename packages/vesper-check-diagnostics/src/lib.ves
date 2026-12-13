@@ -68,6 +68,7 @@ use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{Names, STRUCT_BASE};
 use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::world::{profile_vector, vector_words};
 use @vesper/check-data::util::{
     add, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
 };
@@ -155,7 +156,7 @@ use self::scopes::{SHAPE_ARGS, stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, trait_scope, push_env_arg};
-use self::unknown_types::{slice_placement_sound, unknown_names};
+use self::unknown_types::{profile_spelling, slice_placement_sound, unknown_names};
 
 const NONE32: u32 = 4294967295;
 // The type arguments of the region handles (`regions::validate_type`).
@@ -384,6 +385,7 @@ const ISA_ENTRY_MESSAGE: Str = "'Isa' takes one ISA profile argument, found [";
 const HELP_ISA_ENTRY: Str = "use Isa[Baseline128], Isa[Avx2], Isa[Avx512], Isa[Sve2] or Isa[Rvv1]";
 const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, u32, u64, i64, f32 or f64, found ";
 const VECTOR_SHAPE_MESSAGE: Str = " is not a 128-, 256- or 512-bit vector shape";
+const PROFILE_SHAPE_MESSAGE: Str = " requires a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]";
 const CODE_REGION: Str = "E0797";
 const CODE_EFFECT: Str = "E0400";
 const HELP_REGION_LABEL: Str = "bind one with `region r { ... }` or declare `eff [r: Region]`";
@@ -1805,11 +1807,15 @@ fn maybe_invalid_type(
     let k = ck.ctx.world.k;
     let generics = generic_names(in ck);
     // The profile of an `Isa[P]` row entry is not read as a type either.
-    let profiles = isa_profile_nodes(inout ck, input_types);
+    let mut profiles = isa_profile_nodes(inout ck, input_types);
     // The lane-count nodes of vector spellings: `valid_type` checks those
     // types as a whole (E1401) and never reads their arguments.
     let mut lanes: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for t in 0..input_types {
+        let node = ck.ctx.types.node(wrapping_u32(t));
+        if node.kind == TyKind::Named && node.n != 0 && profile_vector(in ck.ctx.names, node.name) {
+            profiles.push(ck.ctx.types.arg(wrapping_u32(t), 0));
+        }
         let lane = vector_lane(in ck, wrapping_u32(t));
         if lane != NONE32 {
             lanes.push(lane);
@@ -1840,6 +1846,14 @@ fn maybe_invalid_type(
         }
         // A lane count the source writes only where its shape is checked.
         if numeric_ok && node.n == 0 && numeric_name(in ck, node.name) {
+            continue;
+        }
+        if profile_vector(in ck.ctx.names, node.name) {
+            if !vectors_ok
+                && vector_words(in ck.ctx.types, in ck.ctx.names, k, wrapping_u32(t)) == 0
+            {
+                return true;
+            }
             continue;
         }
         let lane = vector_lane(in ck, wrapping_u32(t));
@@ -2783,7 +2797,11 @@ fn vector_message(in a: Ast, row: DeclRow, inout message: ChunkSeq[u8]) {
         let _ = put_type(in a, list_at(in a, spelled.b, 0), inout message);
     } else {
         let _ = put_type(in a, row.name, inout message);
-        message.extend(in VECTOR_SHAPE_MESSAGE.as_bytes());
+        if profile_spelling(in a, spelled.a) {
+            message.extend(in PROFILE_SHAPE_MESSAGE.as_bytes());
+        } else {
+            message.extend(in VECTOR_SHAPE_MESSAGE.as_bytes());
+        }
     }
 }
 

@@ -31,10 +31,14 @@ const ALLOWED: &[(&str, &str)] = &[
         "trace effects run on the span pool and telemetry ring",
     ),
     (
-        "vesper-chrono",
+        "vesper-chrono-seed",
         "`vesper test` simulation capsules (anvil_sim)",
     ),
     ("vesper-core", "shared compiler data types"),
+    (
+        "vesper-cranelift-sys",
+        "native fiber lowering and Windows unwind tables",
+    ),
     (
         "vesper-crucible-seed",
         "`vesper test` simulation and native coverage probes",
@@ -50,6 +54,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ),
     ("vesper-forge-seed", "the Forge front end"),
     (
+        "vesper-highlight-seed",
+        "terminal build diagnostics style source rows (#7221)",
+    ),
+    (
         "vesper-kinetic-seed",
         "the `detfloat` backend verifier (eff [DetFloat])",
     ),
@@ -64,9 +72,14 @@ const ALLOWED: &[(&str, &str)] = &[
         "test verdict cache, doc certificates, `vesper verify`",
     ),
     ("vesper-lsp", "`vesper lsp`"),
+    ("vesper-native-link", "link and execute JIT code"),
+    (
+        "vesper-native-machine",
+        "native machine and object lowering",
+    ),
     ("vesper-pact-binding", "the Pact front end"),
     ("vesper-pact-seed", "the Pact front end"),
-    ("vesper-pulse", "atomics workers and native sessions"),
+    ("vesper-pulse-seed", "atomics workers and native sessions"),
     (
         "vesper-resonance-seed",
         "the `realtime` backend verifier (eff [Realtime])",
@@ -80,7 +93,11 @@ const ALLOWED: &[(&str, &str)] = &[
         "vesper-silicon-seed",
         "stack bounds and freestanding images",
     ),
-    ("vesper-simpulse-seed", "linked through vesper-chrono"),
+    (
+        "vesper-simd-seed",
+        "scalable vector layout, hardware widths and JIT runtime (#7352)",
+    ),
+    ("vesper-simpulse-seed", "linked through vesper-chrono-seed"),
     ("vesper-span-seed", "source spans"),
     ("vesper-syntax", "the parser"),
     (
@@ -96,7 +113,7 @@ const ALLOWED: &[(&str, &str)] = &[
 
 /// Crates that SH6 lane 3 moved out; named so a regression says which.
 const MOVED_OUT: &[&str] = &[
-    "vesper-highlight-seed",
+    "vesper-highlight",
     "vesper-loom-admission",
     "vesper-loom-trust",
     "vesper-migrate",

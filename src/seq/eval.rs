@@ -274,8 +274,14 @@ impl Runtime<'_> {
                 let (cell, start, len) = view(arg(0)?)?;
                 let at = index(arg(1)?)?;
                 let mut items = cell.borrow_mut();
-                match crate::vector::slice_io(io, &mut items[start..start + len], at, args.get(2))?
-                {
+                let (predicate, payload) = io.operands(&args);
+                match crate::vector::slice_access(
+                    io,
+                    &mut items[start..start + len],
+                    at,
+                    predicate,
+                    payload,
+                )? {
                     Some(v) => V(v),
                     None => OutOfBounds,
                 }

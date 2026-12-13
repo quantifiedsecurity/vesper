@@ -1,11 +1,12 @@
 //! Stage 2 type checking for vector and fixed-array calls.
-use @vesper/check-data::types::{TyKind, default_type};
+use @vesper/check-data::types::{TyKind, TyPass, default_type};
 use @vesper/check-data::util::{n32, u64_at};
 use @vesper/place-ir-lower::ast::{Ast, Ex};
-use self::traits::{split_last_colon};
+use @vesper/place-ir-lower::ops::{vector_method};
+use self::traits::{needs_instance, split_last_colon};
 use self::typecheck::{
-    NONE32, REPLACE_OPERATION, Tc, call_arg_expr, check_expr, constrain_literals, is_op,
-    record_span, retype_span, span_ty
+    NONE32, REPLACE_OPERATION, Tc, call_arg_expr, check_argument_mode, check_expr,
+    constrain_literals, is_op, record_span, retype_span, span_ty
 };
 use self::vector_operand::{
     VI_NONE, VI_SPLAT, VI_FROM, VI_BINARY, VI_UNARY, VI_MUL_ADD, VI_CONVERT, VI_SHIFT, VI_COMPARE,
@@ -13,8 +14,8 @@ use self::vector_operand::{
     VI_REPLACE, VI_SHUFFLE, VI_LOAD_MASKED, VI_IN_BOUNDS, VI_ACTIVE, VI_LOAD, VI_STORE,
     VI_STORE_MASKED, VI_ISA_SUPPORTED, VC_TO_BITS, VC_FROM_BITS, VC_WIDEN, VC_NARROW, VG_VEC,
     VG_MASK, VG_LANE, VG_U64, VG_STRING, VECTOR_SHAPE_ARGS, VECTOR_LOAD_ARGS, VECTOR_STORE_ARGS,
-    VECTOR_AT_ARG, VECTOR_STORED_ARG, vector_takes_shape, vector_mask_result, vector_mask_operand,
-    vector_operand
+    VECTOR_AT_ARG, VECTOR_STORED_ARG, VECTOR_PREDICATED_ARGS, VECTOR_MASK_ARG, VECTOR_PAYLOAD_ARG,
+    vector_takes_shape, vector_mask_result, vector_mask_operand, vector_operand
 };
 
 // The family and conversion a `Vec::`/`Mask::` method names, (VI_NONE, 0)
@@ -194,6 +195,56 @@ fn explicit_vector_shape(in tc: Tc, in a: Ast, e: Ex) -> (u32, u32) {
     (elem, lanes)
 }
 
+// The receiver has already been checked. Binary scanner operations
+// preserve the shape, comparisons produce a mask, reductions a scalar.
+pub fn check_vector_method(
+    inout tc: Tc,
+    in a: Ast,
+    e: Ex,
+    receiver: u32,
+    method: u32
+) -> Option[u32] {
+    let kind = tc.types.name(receiver);
+    let (elem, lanes) = vector_shape(in tc, receiver, kind);
+    if elem == NONE32 {
+        return Option::None;
+    }
+    let path = vector_method(in tc.names, kind == tc.world.k.mask, method);
+    if path.as_bytes().len() == 0 {
+        return Option::None;
+    }
+    let sym = tc.names.intern(in path.as_bytes());
+    let (qual, op) = split_last_colon(inout tc.names, sym);
+    let (fam, _) = vector_family(in tc, qual, op);
+    let arity: u64 = if fam == VI_REDUCE || fam == VI_MASK_COUNT {
+        0
+    } else {
+        1
+    };
+    if e.m != 0 || e.n != arity {
+        tc.callable_fault = Option::Some(e);
+        return Option::Some(tc.infer_ty);
+    }
+    if arity != 0 {
+        let arg = check_expr(inout tc, in a, call_arg_expr(in a, e, 0), receiver);
+        check_argument_mode(inout tc, in a, e, 0, TyPass::In, arg);
+        if arg != receiver {
+            tc.callable_fault = Option::Some(e);
+        }
+    }
+    let result = if fam == VI_REDUCE {
+        elem
+    } else if fam == VI_MASK_COUNT {
+        tc.u64_ty
+    } else if fam == VI_COMPARE {
+        vector_type(inout tc, tc.world.k.mask, elem, lanes)
+    } else {
+        receiver
+    };
+    record_span(inout tc, e.s0, e.s1, result);
+    Option::Some(result)
+}
+
 // The type of a reserved vector call, None outside the vector namespaces.
 pub fn check_vector_call(inout tc: Tc, in a: Ast, e: Ex, cname: u32, expected: u32) -> Option[u32] {
     let (qual, m) = split_last_colon(inout tc.names, cname);
@@ -214,6 +265,9 @@ fn vector_call_type(inout tc: Tc, in a: Ast, e: Ex, fam: u8, conv: u8, expected:
     let mask_k = tc.world.k.mask;
     if fam == VI_ISA_SUPPORTED {
         return tc.bool_ty;
+    }
+    if (fam == VI_LOAD_MASKED || fam == VI_STORE_MASKED) && e.n == VECTOR_PREDICATED_ARGS {
+        return predicated_io(inout tc, in a, e, fam == VI_STORE_MASKED);
     }
     let mut first_ty = NONE32;
     if fam == VI_LOAD_MASKED && e.n > 0 {
@@ -309,6 +363,47 @@ fn vector_call_type(inout tc: Tc, in a: Ast, e: Ex, fam: u8, conv: u8, expected:
         return elem;
     }
     if result_k == mask_k { mask_ty } else { vec_ty }
+}
+
+// After specialization, the predicate carries both the lane type and
+// count. A load's scalar fill may be an otherwise unconstrained literal.
+fn predicated_io(inout tc: Tc, in a: Ast, e: Ex, store: bool) -> u32 {
+    let seq = check_expr(inout tc, in a, call_arg_expr(in a, e, 0), tc.infer_ty);
+    let pass = if store { TyPass::Inout } else { TyPass::In };
+    check_argument_mode(inout tc, in a, e, 0, pass, seq);
+    let offset = check_expr(inout tc, in a, call_arg_expr(in a, e, VECTOR_AT_ARG), tc.u64_ty);
+    check_argument_mode(inout tc, in a, e, VECTOR_AT_ARG, TyPass::In, offset);
+    let mask = check_expr(inout tc, in a, call_arg_expr(in a, e, VECTOR_MASK_ARG), tc.infer_ty);
+    check_argument_mode(inout tc, in a, e, VECTOR_MASK_ARG, TyPass::In, mask);
+    let (elem, lanes) = vector_shape(in tc, mask, tc.world.k.mask);
+    let payload = call_arg_expr(in a, e, VECTOR_PAYLOAD_ARG);
+    // The trait pass records calls before P has a value. Its instance
+    // pass checks the actual mask, sequence and payload together.
+    if elem == NONE32 && tc.tr.active && needs_instance(in tc.tr, tc.cur_fn) {
+        let _ = check_expr(inout tc, in a, payload, tc.infer_ty);
+        return tc.infer_ty;
+    }
+    if elem == NONE32
+        || e.m != 0
+        || (offset != tc.u64_ty && tc.types.kind(offset) != TyKind::Lit)
+        || (tc.types.name(seq) != tc.world.k.chunk_seq && tc.types.name(seq) != tc.world.k.slice)
+        || tc.types.arg(seq, 0) != elem
+    {
+        let _ = check_expr(inout tc, in a, payload, tc.infer_ty);
+        if tc.callable_fault.is_none() {
+            tc.callable_fault = Option::Some(e);
+        }
+        return tc.infer_ty;
+    }
+    let vec = vector_type(inout tc, tc.world.k.vec, elem, lanes);
+    let goal = if store { vec } else { elem };
+    let got = check_expr(inout tc, in a, payload, goal);
+    check_argument_mode(inout tc, in a, e, VECTOR_PAYLOAD_ARG, TyPass::In, got);
+    constrain_literals(inout tc, in a, payload, goal);
+    if got != goal && (store || tc.types.kind(got) != TyKind::Lit) && tc.callable_fault.is_none() {
+        tc.callable_fault = Option::Some(e);
+    }
+    if store { tc.unit_ty } else { vec }
 }
 
 // `Vec::load[T, N](in s, at)`, `Vec::store(inout s, at, v)` and their

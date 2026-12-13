@@ -640,6 +640,12 @@ fn use_imports_answer_e0110_after_the_post_checks() {
 /// function values, methods, widening, aggregates holding vectors and a
 /// reserved ADT name.
 const VECTOR_SOURCES: &[&str] = &[
+    "fn f(a: VVec[Rvv1, u8]) -> u8 eff [Isa[Sve2]] { VVec::reduce_xor(a) }",
+    "fn f() -> VMask[Sve2, u8] { Sve2::active_mask[u8](1, 8) }",
+    "fn f(a: VVec[Avx2, u32]) -> u32 eff [Isa[Baseline128]] { VVec::reduce_add(a) }",
+    "fn f(a: VMask[Avx512, u8]) -> u64 { VMask::count_ones(a) }",
+    "fn f() -> VMask[Avx2, u64] { Avx2::active_mask[u64](1, 8) }",
+    "fn f() -> u32 eff [Isa[Avx2]] { let v = VVec::splat[Avx2, u32](1); VVec::reduce_add(v) }",
     "fn f(a: Vec[u32, 8]) -> u32 { if Isa::supported[Avx2]() { Vec::reduce_add(a) } else { 0 } }",
     "fn f(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { let g = |v: Vec[u32, 8]| Vec::reduce_add(v); g(a) }",
     "fn wide(a: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(a) }\nfn f(a: Vec[u32, 8]) -> u32 eff [Isa[Baseline128]] { wide(a) }",
@@ -689,6 +695,7 @@ fn vector_ownership_errors_answer_rust_rows() {
 
 /// Vector spellings of no valid shape at declared type sites (E1401).
 const INVALID_VECTOR_TYPES: &[&str] = &[
+    "fn f(a: VVec[Rvv1, bool]) {}",
     "fn f(a: Vec[u32, 3]) -> u64 { 0 }",
     "fn f(a: Vec[bool, 4]) -> u64 { 0 }",
     "fn f(a: Mask[u8, 99999]) -> u64 { 0 }",

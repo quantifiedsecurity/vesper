@@ -552,6 +552,14 @@ fn vx_reduce_step(
     }
 }
 
+fn full_lane_mask(lanes: u32) -> i64 {
+    if lanes == ALL_LANES_64 {
+        -1
+    } else {
+        wrapping_i64(wrapping_sub(wrapping_shl_u64(1, lanes), 1))
+    }
+}
+
 // Lane `i` of the mask at `ptr` as bit `i` of an `i64`.
 fn vx_bitmask(
     inout builder: Builder,
@@ -887,19 +895,27 @@ pub fn vector_slice_io(
     masked: bool,
     base: Value,
     at: Value,
+    predicate: Value,
     value: Value,
     stride: u64,
     available: Value,
     full: Value
 ) -> Value eff [Ffi[Cranelift]] {
+    let predicated = !is_invalid(predicate);
+    let mut bits = Value { id: invalid() };
+    let mut whole = full;
+    if predicated {
+        bits = vx_bitmask(inout builder, predicate, elem, lanes);
+        let entire = ins_icmp_imm(inout builder, IntCc::Eq, bits, full_lane_mask(lanes));
+        whole = ins_binary(inout builder, Bin::Band, full, entire);
+    }
     let offset = ins_imul_imm(inout builder, at, wrapping_i64(stride));
     let start = ins_iadd(inout builder, base, offset);
-    // A masked load's lanes past the end stay zero; an unmasked load
-    // writes every byte.
+    // A predicated load fills inactive lanes in the slow block.
     let result = if store {
         Value { id: invalid() }
     } else {
-        vx_alloc(inout builder, in module, shape_bytes(elem, lanes), masked)
+        vx_alloc(inout builder, in module, shape_bytes(elem, lanes), masked && !predicated)
     };
     let mut slow = Block { id: invalid() };
     let mut join = Block { id: invalid() };
@@ -909,7 +925,7 @@ pub fn vector_slice_io(
         let fast = create_block(inout builder);
         slow = create_block(inout builder);
         join = create_block(inout builder);
-        ins_brif0(inout builder, full, fast, slow);
+        ins_brif0(inout builder, whole, fast, slow);
         switch_to_block(inout builder, fast);
     }
     if store {
@@ -919,9 +935,26 @@ pub fn vector_slice_io(
     }
     if masked {
         ins_jump0(inout builder, join);
-        // The lanes inside the view, one at a time; a load's other lanes
-        // stay zero.
+        // A sparse mask can take this path even with a full view.
         switch_to_block(inout builder, slow);
+        let mut limit = available;
+        if predicated {
+            if !store {
+                let lane = vx_lane_of(inout builder, value, elem);
+                let chunk = ins_convert(inout builder, Cv::Splat, vty(chunk_ty(elem)), lane);
+                for i in 0..widen_u64(shape_chunks(elem, lanes)) {
+                    ins_store(
+                        inout builder,
+                        MemFlag::LittleEndian,
+                        chunk,
+                        result,
+                        vx_chunk_offset(i)
+                    );
+                }
+            }
+            let count = ins_iconst(inout builder, vx_i64(), widen_i64(lanes));
+            limit = ins_binary(inout builder, Bin::Umin, available, count);
+        }
         let width = widen_u64(elem_bits(elem) >> 3);
         let head = create_block(inout builder);
         let body = create_block(inout builder);
@@ -932,10 +965,19 @@ pub fn vector_slice_io(
         ins_jump(inout builder, head, in first.as_slice());
         switch_to_block(inout builder, head);
         let k = block_param(inout builder, head, 0);
-        let more = ins_icmp(inout builder, IntCc::Ult, k, available);
+        let more = ins_icmp(inout builder, IntCc::Ult, k, limit);
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_brif(inout builder, more, body, in no_args.as_slice(), join, in no_args.as_slice());
         switch_to_block(inout builder, body);
+        let mut advance = Block { id: invalid() };
+        if predicated {
+            let access = create_block(inout builder);
+            advance = create_block(inout builder);
+            let shifted = ins_binary(inout builder, Bin::Ushr, bits, k);
+            let active = ins_binary_imm(inout builder, BinImm::BandImm, shifted, 1);
+            ins_brif0(inout builder, active, access, advance);
+            switch_to_block(inout builder, access);
+        }
         let element = ins_imul_imm(inout builder, k, wrapping_i64(stride));
         let element = ins_iadd(inout builder, start, element);
         let lane = ins_imul_imm(inout builder, k, wrapping_i64(width));
@@ -945,6 +987,10 @@ pub fn vector_slice_io(
         let to = if store { element } else { lane };
         let x = ins_load(inout builder, vty(lane_ty(elem)), MF_PLAIN, from, 0);
         ins_store(inout builder, MF_PLAIN, x, to, 0);
+        if predicated {
+            ins_jump0(inout builder, advance);
+            switch_to_block(inout builder, advance);
+        }
         let next = ins_iadd_imm(inout builder, k, 1);
         let mut again: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](1);
         again.push(next.id);
@@ -1303,11 +1349,7 @@ fn vx_emit(
         let flag = if family == I_MASK_ANY {
             ins_icmp_imm(inout builder, IntCc::Ne, bits, 0)
         } else {
-            let full = if lanes == ALL_LANES_64 {
-                -1
-            } else {
-                wrapping_i64(wrapping_sub(wrapping_shl_u64(1, lanes), 1))
-            };
+            let full = full_lane_mask(lanes);
             ins_icmp_imm(inout builder, IntCc::Eq, bits, full)
         };
         return ins_convert(inout builder, Cv::Uextend, vx_i64(), flag);

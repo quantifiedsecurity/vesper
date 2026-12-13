@@ -3,6 +3,10 @@
 //! docs/maintenance/porting-a-crate.md).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Only the application crate owns the public AOT entry. The compiler
+    // registers its private seed implementation by address for JIT calls.
+    println!("cargo:rustc-check-cfg=cfg(vesper_simd_export_runtime)");
+    println!("cargo:rustc-cfg=vesper_simd_export_runtime");
     #[cfg(feature = "vesper-port")]
     {
         let port = vesper_port_harness::Port::new("simd", "vesper").binding("port/binding.rs");

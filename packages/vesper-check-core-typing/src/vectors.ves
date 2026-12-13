@@ -6,7 +6,10 @@
 
 use @vesper/check-data::util::{add, u32_at, u8_at, w};
 use @vesper/check-data::types::{default_type, TyKind};
-use @vesper/check-data::world::{vector_words};
+use @vesper/check-data::world::{
+    VECTOR_TYPE_ARGS, SCALABLE_SLOT_BITS, scalable_profile, profile_bits, profile_vector,
+    vector_lanes, vector_words
+};
 use self::exprs::{
     Arg, Ck, Ex, ISA_EFFECT, actual_arg, expect_type, expr, expr_expected, is_named, named, note,
     record
@@ -68,11 +71,14 @@ const OP_TO_BITS: u8 = 5;
 const OP_FROM_BITS: u8 = 6;
 const OP_WIDEN: u8 = 7;
 const OP_NARROW: u8 = 8;
+const OP_ADD: u8 = 9;
 
 // The reserved namespaces.
 const VEC_SPACE: Str = "Vec::";
 const MASK_SPACE: Str = "Mask::";
 const ISA_SPACE: Str = "Isa::";
+const VVEC_SPACE: Str = "VVec::";
+const VMASK_SPACE: Str = "VMask::";
 
 // `Kind`.
 const KIND_VEC: u8 = 0;
@@ -104,6 +110,9 @@ const DECIMAL: u64 = 10;
 // The operands of a slice load and of a slice store.
 const LOAD_OPERANDS: u64 = 2;
 const STORE_OPERANDS: u64 = 3;
+const PREDICATED_OPERANDS: u64 = 4;
+const PREDICATE: u64 = 2;
+const PAYLOAD: u64 = 3;
 
 // A resolved intrinsic name.
 copy struct Intr {
@@ -114,12 +123,13 @@ copy struct Intr {
 // A vector shape: the lane kind symbol and lane count; `lanes == 0` is no
 // shape.
 copy struct Shape {
+    profile: u32,
     elem: u32,
     lanes: u64,
 }
 
 fn no_shape() -> Shape {
-    Shape { elem: NONE32, lanes: 0 }
+    Shape { profile: NONE32, elem: NONE32, lanes: 0 }
 }
 
 fn intr(family: u8, op: u8) -> Intr {
@@ -172,8 +182,9 @@ fn vec_op(in text: ChunkSeq[u8], at: u64) -> Intr {
         intr(F_SPLAT, OP_OTHER)
     } else if rest_is(in text, at, "from") {
         intr(F_FROM, OP_OTHER)
-    } else if rest_is(in text, at, "add")
-        || rest_is(in text, at, "sub")
+    } else if rest_is(in text, at, "add") {
+        intr(F_BINARY, OP_ADD)
+    } else if rest_is(in text, at, "sub")
         || rest_is(in text, at, "min")
         || rest_is(in text, at, "max")
     {
@@ -269,10 +280,68 @@ fn mask_op(in text: ChunkSeq[u8], at: u64) -> Intr {
     }
 }
 
+fn profile_prefix(in text: ChunkSeq[u8]) -> Str {
+    if has_prefix(in text, in "Baseline128::") {
+        PROFILE_BASELINE128
+    } else if has_prefix(in text, in "Avx2::") {
+        PROFILE_AVX2
+    } else if has_prefix(in text, in "Avx512::") {
+        PROFILE_AVX512
+    } else if has_prefix(in text, in "Sve2::") {
+        PROFILE_SVE2
+    } else if has_prefix(in text, in "Rvv1::") {
+        PROFILE_RVV1
+    } else {
+        ""
+    }
+}
+
 // `Intrinsic::lookup`.
 fn lookup_intrinsic(in ck: Ck, name: u32) -> Intr {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout text);
+    if has_prefix(in text, VVEC_SPACE) {
+        let at = text_len(VVEC_SPACE);
+        if rest_is(in text, at, "lanes") {
+            return intr(F_MASK_COUNT, OP_OTHER);
+        }
+        if rest_is(in text, at, "simd_eq") || rest_is(in text, at, "simd_lt") {
+            return intr(F_COMPARE, OP_OTHER);
+        }
+        if rest_is(in text, at, "bit_xor")
+            || rest_is(in text, at, "bit_and")
+            || rest_is(in text, at, "bit_or")
+        {
+            return intr(F_BINARY, OP_BITWISE);
+        }
+        if rest_is(in text, at, "wrapping_add") {
+            return intr(F_BINARY, OP_ADD);
+        }
+        if rest_is(in text, at, "load") || rest_is(in text, at, "store") {
+            return intr(F_UNKNOWN, OP_OTHER);
+        }
+        return vec_op(in text, at);
+    }
+    if has_prefix(in text, VMASK_SPACE) {
+        let at = text_len(VMASK_SPACE);
+        if rest_is(in text, at, "count_ones") {
+            return intr(F_MASK_COUNT, OP_OTHER);
+        }
+        if rest_is(in text, at, "to_bitmask64") {
+            return intr(F_MASK_BITMASK, OP_OTHER);
+        }
+        return mask_op(in text, at);
+    }
+    let prefix = profile_prefix(in text);
+    if text_len(in prefix) != 0 {
+        let at = add(text_len(in prefix), text_len(in "::"));
+        if rest_is(in text, at, "active_mask") {
+            return intr(F_ACTIVE, OP_OTHER);
+        }
+        if rest_is(in text, at, "lanes") {
+            return intr(F_MASK_COUNT, OP_OTHER);
+        }
+    }
     if has_prefix(in text, VEC_SPACE) {
         return vec_op(in text, text_len(VEC_SPACE));
     }
@@ -465,7 +534,7 @@ fn lane_row(inout ck: Ck, reason: u8, ex: Ex) {
 fn shape_new(in ck: Ck, elem: u32, lanes: u64) -> Shape {
     let bits = wrapping_mul(w(ck.ctx.world.k.elem_bits(elem)), lanes);
     if bits == BITS_128 || bits == BITS_256 || bits == BITS_512 {
-        Shape { elem: elem, lanes: lanes }
+        Shape { profile: NONE32, elem: elem, lanes: lanes }
     } else {
         no_shape()
     }
@@ -491,6 +560,20 @@ fn lane_count(in ck: Ck, sym: u32) -> u64 {
     lanes
 }
 
+fn profile_shape(in ck: Ck, profile: u32, lane: u32) -> Shape {
+    let elem = ck.ctx.types.node(lane);
+    let bits = if elem.name == ck.ctx.world.k.u8_ && scalable_profile(in ck.ctx.names, profile) {
+        SCALABLE_SLOT_BITS
+    } else {
+        profile_bits(in ck.ctx.names, profile)
+    };
+    let width = ck.ctx.world.k.elem_bits(elem.name);
+    if elem.kind != TyKind::Named || elem.n != 0 || bits == 0 || width == 0 {
+        return no_shape();
+    }
+    Shape { profile, elem: elem.name, lanes: vector_lanes(w(bits), w(width)) }
+}
+
 // The shape of `ty`, a valid `Vec[e, N]` (KIND_VEC) or `Mask[e, N]`
 // (KIND_MASK) of `kind`, or no shape (`vector::shape_of`).
 fn shape_of(in ck: Ck, ty: u32, kind: u8) -> Shape {
@@ -499,6 +582,16 @@ fn shape_of(in ck: Ck, ty: u32, kind: u8) -> Shape {
         return no_shape();
     }
     let node = ck.ctx.types.node(ty);
+    if profile_vector(in ck.ctx.names, node.name) {
+        if (kind == KIND_VEC) != ck.ctx.names.spells(node.name, in "VVec".as_bytes()) {
+            return no_shape();
+        }
+        return profile_shape(
+            in ck,
+            ck.ctx.types.name(ck.ctx.types.arg(ty, 0)),
+            ck.ctx.types.arg(ty, 1)
+        );
+    }
     let want = if kind == KIND_VEC {
         known.vec
     } else {
@@ -509,7 +602,7 @@ fn shape_of(in ck: Ck, ty: u32, kind: u8) -> Shape {
     }
     let elem = ck.ctx.types.node(ck.ctx.types.arg(ty, 0)).name;
     let count = ck.ctx.types.node(ck.ctx.types.arg(ty, 1)).name;
-    Shape { elem: elem, lanes: lane_count(in ck, count) }
+    Shape { profile: NONE32, elem: elem, lanes: lane_count(in ck, count) }
 }
 
 // The explicit `[T, N]` shape of the call, `lanes == 0` when the type
@@ -517,7 +610,7 @@ fn shape_of(in ck: Ck, ty: u32, kind: u8) -> Shape {
 // have the `[T, N]` form at all.
 fn explicit_shape(inout ck: Ck, ex: Ex, inout spelled: bool) -> Shape {
     spelled = false;
-    if ex.m != 2 {
+    if ex.m != VECTOR_TYPE_ARGS {
         return no_shape();
     }
     let elem_ty = u32_at(in ck.targs, w(ex.b));
@@ -540,6 +633,14 @@ fn explicit_shape(inout ck: Ck, ex: Ex, inout spelled: bool) -> Shape {
 }
 
 fn shape_type(inout ck: Ck, shape: Shape, kind: u8) -> u32 {
+    if shape.profile != NONE32 {
+        let mut args = ChunkSeq::new[u32]();
+        args.push(named(inout ck, shape.profile));
+        args.push(named(inout ck, shape.elem));
+        let spelling = if kind == KIND_VEC { "VVec" } else { "VMask" };
+        let sym = ck.ctx.names.intern(in spelling.as_bytes());
+        return ck.ctx.types.named(sym, in args);
+    }
     let known = ck.ctx.world.k;
     let mut digits = ChunkSeq::new[u8]();
     put_decimal(inout digits, shape.lanes);
@@ -760,7 +861,38 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
     // The shape: explicit `[T, N]`, else the expected type, else the first
     // operand.
     let mut shape = no_shape();
-    if takes_shape_arguments(family) && ex.m != 0 {
+    let mut path = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout path);
+    let prefix = profile_prefix(in path);
+    let qualified = text_len(in prefix) != 0;
+    let profiled = qualified || has_prefix(in path, VVEC_SPACE) || has_prefix(in path, VMASK_SPACE);
+    if profiled
+        && (takes_shape_arguments(family)
+            || qualified
+            || ck.ctx.names.spells(name, in "VVec::lanes".as_bytes()))
+    {
+        if qualified && ex.m == 1 {
+            let profile = ck.ctx.names.intern(in prefix.as_bytes());
+            shape = profile_shape(in ck, profile, u32_at(in ck.targs, w(ex.b)));
+        } else if !qualified && ex.m == VECTOR_TYPE_ARGS {
+            let p = ck.ctx.types.node(u32_at(in ck.targs, w(ex.b)));
+            if p.kind == TyKind::Named && p.n == 0 {
+                shape = profile_shape(in ck, p.name, u32_at(in ck.targs, add(w(ex.b), 1)));
+            }
+        }
+        if shape.lanes == 0 {
+            fail(
+                inout ck,
+                "E1401 '$n' needs a supported profile and lane type",
+                w(name),
+                0,
+                0,
+                ex.start,
+                ex.end
+            );
+            return fallback(inout ck, ex, 0);
+        }
+    } else if takes_shape_arguments(family) && ex.m != 0 {
         let mut spelled = false;
         shape = explicit_shape(inout ck, ex, inout spelled);
         if ck.skip {
@@ -810,7 +942,7 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
             return hole;
         }
         let operand_shape = shape_of(in ck, t, operand_kind);
-        if operand_shape.lanes == 0 {
+        if operand_shape.lanes == 0 || (operand_shape.profile != NONE32) != profiled {
             if t != hole {
                 let first_ex = ck.ex(first.expr);
                 if operand_kind == KIND_MASK {
@@ -839,6 +971,23 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         }
         shape = operand_shape;
         rest = 1;
+    }
+    if shape.profile != NONE32
+        && scalable_profile(in ck.ctx.names, shape.profile)
+        && !(family == F_SPLAT
+            || family == F_ACTIVE
+            || family == F_COMPARE
+            || family == F_NOT
+            || family == F_SELECT
+            || family == F_MASK_BINARY
+            || family == F_MASK_NOT
+            || family == F_MASK_COUNT
+            || family == F_MASK_ANY
+            || family == F_MASK_ALL
+            || family == F_REDUCE
+            || (family == F_BINARY && (it.op == OP_ADD || it.op == OP_BITWISE)))
+    {
+        fail(inout ck, "E1402 '$n' has no scalable byte lowering", w(name), 0, 0, ex.start, ex.end);
     }
     let lane_reason = lane_error(in ck, it, shape.elem);
     if lane_reason != LANE_OK {
@@ -871,7 +1020,10 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         operands.push(vec);
     } else if family == F_CONVERT {
         operands.push(vec);
-        let converted = shape_new(in ck, conv_target(in ck, it.op, shape.elem), shape.lanes);
+        let mut converted = shape_new(in ck, conv_target(in ck, it.op, shape.elem), shape.lanes);
+        if known.elem_bits(converted.elem) == known.elem_bits(shape.elem) {
+            converted.profile = shape.profile;
+        }
         if converted.lanes == 0 {
             let target_bits = wrapping_mul(
                 w(ck.ctx.world.k.elem_bits(conv_target(in ck, it.op, shape.elem))),
@@ -994,12 +1146,19 @@ fn slice_io(inout ck: Ck, ex: Ex, name: u32, family: u8, expected: u32) -> u32 {
     let known = ck.ctx.world.k;
     let store = family == F_STORE || family == F_STORE_MASKED;
     let fallback_ty = if store { ck.ctx.types.unit } else { hole };
-    let operands = if store { STORE_OPERANDS } else { LOAD_OPERANDS };
+    let predicated = ck.ctx.names.has_prefix(name, in VVEC_SPACE.as_bytes());
+    let operands = if predicated {
+        PREDICATED_OPERANDS
+    } else if store {
+        STORE_OPERANDS
+    } else {
+        LOAD_OPERANDS
+    };
     if !arity(inout ck, ex, name, operands) {
         let t = fallback(inout ck, ex, 0);
         return fallback_ty;
     }
-    if store && ex.m != 0 {
+    if (store || predicated) && ex.m != 0 {
         fail(inout ck, "E0207 '$n' does not take type arguments", w(name), 0, 0, ex.start, ex.end);
     }
     let s = actual_arg(in ck, ex, 0);
@@ -1060,7 +1219,53 @@ fn slice_io(inout ck: Ck, ex: Ex, name: u32, family: u8, expected: u32) -> u32 {
     // The shape: the stored vector's, else explicit `[T, N]`, else the
     // expected result.
     let mut shape = no_shape();
-    if store {
+    if predicated {
+        let m = actual_arg(in ck, ex, PREDICATE);
+        let payload = actual_arg(in ck, ex, PAYLOAD);
+        if m.pass != P_IN || payload.pass != P_IN {
+            fail(
+                inout ck,
+                "E0308 '$n' takes its mask and payload by value",
+                w(name),
+                0,
+                0,
+                ex.start,
+                ex.end
+            );
+        }
+        let ty = expr_expected(inout ck, m.expr, hole);
+        if ck.skip {
+            return hole;
+        }
+        shape = shape_of(in ck, ty, KIND_MASK);
+        let goal = if shape.profile == NONE32 {
+            let site = ck.ex(m.expr);
+            fail(
+                inout ck,
+                "E1402 '$n' requires a VMask, found $t",
+                w(name),
+                w(ty),
+                0,
+                site.start,
+                site.end
+            );
+            shape = no_shape();
+            hole
+        } else if store {
+            shape_type(inout ck, shape, KIND_VEC)
+        } else {
+            named(inout ck, shape.elem)
+        };
+        let got = expr_expected(inout ck, payload.expr, goal);
+        if ck.skip {
+            return hole;
+        }
+        let site = ck.ex(payload.expr);
+        expect_type(inout ck, goal, got, site.start, site.end);
+        if ck.ctx.types.kind(got) == TyKind::Lit {
+            record(inout ck, payload.expr, goal);
+        }
+    } else if store {
         let v = actual_arg(in ck, ex, 2);
         let v_ex = ck.ex(v.expr);
         if v.pass != P_IN {

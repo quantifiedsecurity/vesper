@@ -12,7 +12,9 @@ use @vesper/check-data::types::{
     vars_new
 };
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u8_at, w};
-use @vesper/check-data::world::{Bounds, World, bounds_new, mode_of};
+use @vesper/check-data::world::{
+    Bounds, World, bounds_new, mode_of, SVE_SLOT, RVV_SLOT, SCALABLE_SLOT_BITS, vector_lanes
+};
 use self::ast::{Ast, Ex, FnR, X_CALL};
 use @vesper/place-ir::codes::{Lit};
 
@@ -884,11 +886,29 @@ fn put_elem(inout r#out: ChunkSeq[u8], elem: u8) {
     }
 }
 
+// Internal u16 shape tags. pack_shape never accepts either as a
+// user-written lane count. Serialize capacity and ISA separately.
+const SVE_TAG: u64 = 65534;
+const RVV_TAG: u64 = 65533;
+const LANE_FIELD_BITS: u32 = 16;
+
 fn put_shape(inout r#out: ChunkSeq[u8], elem: u8, lanes: u64) {
     put_str(inout r#out, "Shape { elem: ");
     put_elem(inout r#out, elem);
     put_str(inout r#out, ", lanes: ");
-    push_decimal(inout r#out, lanes);
+    if lanes == SVE_TAG || lanes == RVV_TAG {
+        push_decimal(inout r#out, vector_lanes(w(SCALABLE_SLOT_BITS), elem_bits(elem)));
+        put_str(
+            inout r#out,
+            if lanes == SVE_TAG {
+                ", scalable: Sve2"
+            } else {
+                ", scalable: Rvv1"
+            }
+        );
+    } else {
+        push_decimal(inout r#out, lanes);
+    }
     put_str(inout r#out, " }");
 }
 
@@ -933,6 +953,18 @@ fn elem_from_type(in ctx: Ctx, ty: u32) -> u8 {
     }
 }
 
+fn packed_vector(in names: Names, elem: u8, count: u32) -> u64 {
+    if elem == E_U8 {
+        if names.spells(count, in SVE_SLOT.as_bytes()) {
+            return wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | SVE_TAG;
+        }
+        if names.spells(count, in RVV_SLOT.as_bytes()) {
+            return wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | RVV_TAG;
+        }
+    }
+    pack_shape(elem, parse_u16_sym(in names, count))
+}
+
 fn shape_of(in ctx: Ctx, ty: u32) -> u64 {
     if ty == NONE32 {
         return NONE64;
@@ -953,11 +985,7 @@ fn shape_of(in ctx: Ctx, ty: u32) -> u64 {
     if lanes_node.kind != TyKind::Named || lanes_node.n != 0 {
         return NONE64;
     }
-    let lanes = parse_u16_sym(in ctx.names, lanes_node.name);
-    if lanes == NONE64 {
-        return NONE64;
-    }
-    pack_shape(elem, lanes)
+    packed_vector(in ctx.names, elem, lanes_node.name)
 }
 
 fn explicit_shape(in ctx: Ctx, in ast: Ast, ex: Ex) -> u64 {
@@ -972,11 +1000,7 @@ fn explicit_shape(in ctx: Ctx, in ast: Ast, ex: Ex) -> u64 {
     if lanes_node.kind != TyKind::Named {
         return NONE64;
     }
-    let lanes = parse_u16_sym(in ctx.names, lanes_node.name);
-    if lanes == NONE64 {
-        return NONE64;
-    }
-    pack_shape(elem, lanes)
+    packed_vector(in ctx.names, elem, lanes_node.name)
 }
 
 // ----- SliceIo & SeqOp -------------------------------------------------------
@@ -2331,6 +2355,54 @@ fn lookup_vec_intrinsic(
         return true;
     }
     false
+}
+
+// The scanner's method syntax is sugar for these reserved paths. Callers
+// establish a vector or mask receiver before consulting this table.
+pub fn vector_method(in names: Names, mask: bool, method: u32) -> Str {
+    if mask {
+        if names.spells(method, in "count_ones".as_bytes()) {
+            return "Mask::count";
+        }
+        if names.spells(method, in "to_bitmask64".as_bytes()) {
+            return "Mask::bitmask";
+        }
+        if names.spells(method, in "and".as_bytes()) {
+            return "Mask::and";
+        }
+        if names.spells(method, in "or".as_bytes()) {
+            return "Mask::or";
+        }
+        if names.spells(method, in "xor".as_bytes()) {
+            return "Mask::xor";
+        }
+    } else {
+        if names.spells(method, in "simd_eq".as_bytes()) {
+            return "Vec::eq";
+        }
+        if names.spells(method, in "simd_lt".as_bytes()) {
+            return "Vec::lt";
+        }
+        if names.spells(method, in "bit_xor".as_bytes()) {
+            return "Vec::xor";
+        }
+        if names.spells(method, in "bit_and".as_bytes()) {
+            return "Vec::and";
+        }
+        if names.spells(method, in "bit_or".as_bytes()) {
+            return "Vec::or";
+        }
+        if names.spells(method, in "wrapping_add".as_bytes()) {
+            return "Vec::add";
+        }
+        if names.spells(method, in "reduce_xor".as_bytes()) {
+            return "Vec::reduce_xor";
+        }
+        if names.spells(method, in "reduce_add".as_bytes()) {
+            return "Vec::reduce_add";
+        }
+    }
+    ""
 }
 
 pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes {

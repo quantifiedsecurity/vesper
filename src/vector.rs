@@ -1,5 +1,6 @@
 //! Vesper Vector source integration (design §14): fixed-width vector types
-//! `Vec[T, N]` and `Mask[T, N]`, the ISA capability `eff [Isa[P]]`, and the
+//! `Vec[T, N]` and `Mask[T, N]`, profile-sized `VVec[P, T]` and `VMask[P, T]`,
+//! the ISA capability `eff [Isa[P]]`, and the
 //! reference semantics of every vector operation.
 //!
 //! * **Types.** `Vec[T, N]` holds `N` lanes of `T` and `Mask[T, N]` holds one
@@ -38,7 +39,22 @@ use std::collections::BTreeMap;
 
 #[path = "vector/eval.rs"]
 mod eval;
+pub(crate) use eval::slice_access;
 pub use eval::{evaluate, slice_io};
+pub(crate) mod profiles;
+#[cfg(not(target_arch = "wasm32"))]
+pub use profiles::dispatch_simd;
+#[cfg(not(target_arch = "wasm32"))]
+mod dispatch;
+#[cfg(not(target_arch = "wasm32"))]
+pub use dispatch::{SimdArg, SimdKernel, dispatch_simd_with_args};
+
+pub(crate) const VVEC: &str = "VVec";
+pub(crate) const VMASK: &str = "VMask";
+pub(crate) const PREDICATED_ARGS: usize = 4;
+pub(crate) const FIXED_PAYLOAD: usize = 2;
+pub(crate) const PREDICATE: usize = FIXED_PAYLOAD;
+pub(crate) const PAYLOAD: usize = PREDICATE + 1;
 
 /// The reserved ISA capability effect.
 pub const ISA: &str = "Isa";
@@ -142,16 +158,49 @@ impl Kind {
 }
 
 /// The lane type and count of a vector or mask.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Shape {
     pub elem: Elem,
+    /// Fixed lane count, or the slot capacity for a scalable profile.
     pub lanes: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scalable: Option<Profile>,
 }
+
+impl std::fmt::Debug for Shape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shape = f.debug_struct("Shape");
+        shape.field("elem", &self.elem).field("lanes", &self.lanes);
+        if let Some(profile) = self.scalable {
+            shape.field("scalable", &profile);
+        }
+        shape.finish()
+    }
+}
+
 impl Shape {
+    /// Resolve the live prefix for the evaluator. Never use the backing
+    /// slot's capacity as the width of a strip.
+    fn live(self) -> Result<Self, String> {
+        let Some(profile) = self.scalable else {
+            return Ok(self);
+        };
+        let lanes = profile
+            .host_lanes()
+            .ok_or_else(|| format!("{} unavailable on this host", profile.name()))?;
+        Ok(Self {
+            lanes: lanes as u16,
+            ..self
+        })
+    }
     /// A shape of 128, 256 or 512 bits.
     pub fn new(elem: Elem, lanes: u16) -> Option<Self> {
         let bits = elem.bits() * u32::from(lanes);
-        matches!(bits, 128 | 256 | 512).then_some(Self { elem, lanes })
+        matches!(bits, 128 | 256 | 512).then_some(Self {
+            elem,
+            lanes,
+            scalable: None,
+        })
     }
     pub fn bits(self) -> u32 {
         self.elem.bits() * u32::from(self.lanes)
@@ -172,6 +221,16 @@ impl Shape {
             vec![self.elem.ty(), Type::Named(self.lanes.to_string(), vec![])],
         )
     }
+    pub fn profile_type(self, kind: Kind) -> Type {
+        let name = match kind {
+            Kind::Vec => VVEC,
+            Kind::Mask => VMASK,
+        };
+        Type::Named(
+            name.into(),
+            vec![Type::named(self.required_profile().name()), self.elem.ty()],
+        )
+    }
     pub fn vec_type(self) -> Type {
         self.ty(Kind::Vec)
     }
@@ -180,6 +239,9 @@ impl Shape {
     }
     /// The narrowest profile whose fixed registers hold this shape.
     pub fn required_profile(self) -> Profile {
+        if let Some(profile) = self.scalable {
+            return profile;
+        }
         match self.bits() {
             128 => Profile::Baseline128,
             256 => Profile::Avx2,
@@ -196,10 +258,35 @@ impl std::fmt::Display for Shape {
 /// Whether `t` is spelled as a vector or mask type (`Vec[_, _]` or
 /// `Mask[_, _]` whose second argument is a lane count), valid or not.
 pub fn is_vector_spelling(t: &Type) -> bool {
-    matches!(t, Type::Named(n, args)
+    is_profile_type(t)
+        || matches!(t, Type::Named(n, args)
         if (n == "Vec" || n == "Mask")
             && args.len() == 2
             && matches!(&args[1], Type::Named(d, a) if a.is_empty() && is_lane_count(d)))
+}
+pub fn is_profile_type(t: &Type) -> bool {
+    matches!(t.name(), VVEC | VMASK)
+}
+
+/// The scalable byte ABI reserves a bounded slot. Its capacity has no
+/// bearing on the runtime strip length or on the required capability.
+pub fn profile_shape(args: &[Type]) -> Option<Shape> {
+    let [Type::Named(name, params), lane] = args else {
+        return None;
+    };
+    let profile = Profile::from_name(name)?;
+    if !params.is_empty() {
+        return None;
+    }
+    let elem = Elem::from_type(lane)?;
+    if profile.is_scalable() {
+        return (elem == Elem::U8).then_some(Shape {
+            elem,
+            lanes: vesper_simd::vvec::MAX_LANES as u16,
+            scalable: Some(profile),
+        });
+    }
+    Shape::new(elem, (profile.fixed_bits() / elem.bits()) as u16)
 }
 fn is_lane_count(d: &str) -> bool {
     !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
@@ -210,6 +297,8 @@ pub fn shape_of(t: &Type) -> Option<(Kind, Shape)> {
         return None;
     };
     let kind = match n.as_str() {
+        VVEC => return Some((Kind::Vec, profile_shape(args)?)),
+        VMASK => return Some((Kind::Mask, profile_shape(args)?)),
         "Vec" => Kind::Vec,
         "Mask" => Kind::Mask,
         _ => return None,
@@ -231,7 +320,9 @@ pub fn type_error(t: &Type) -> Option<String> {
     let Type::Named(n, args) = t else {
         return None;
     };
-    Some(if Elem::from_type(&args[0]).is_none() {
+    Some(if is_profile_type(t) {
+        format!("{t} requires a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]")
+    } else if Elem::from_type(&args[0]).is_none() {
         format!(
             "{n} lanes must be u8, u32, u64, i64, f32 or f64, found {}",
             args[0]
@@ -244,7 +335,13 @@ pub fn type_error(t: &Type) -> Option<String> {
 /// The native value layout of a vector or mask: its packed lane bytes as
 /// eight-byte words (lane `i` occupies bytes `i * width ..`, little endian).
 pub fn layout_words(t: &Type) -> Option<u32> {
-    shape_of(t).map(|(_, s)| s.bytes() / 8)
+    shape_of(t).map(|(kind, s)| {
+        if kind == Kind::Mask && s.scalable.is_some() {
+            (vesper_simd::vvec::runtime::MASK_BYTES / size_of::<u64>()) as u32
+        } else {
+            s.bytes() / 8
+        }
+    })
 }
 
 /// An ISA profile (§14.2).
@@ -257,6 +354,20 @@ pub enum Profile {
     Rvv1,
 }
 impl Profile {
+    pub fn is_scalable(self) -> bool {
+        matches!(self, Self::Sve2 | Self::Rvv1)
+    }
+
+    fn host_lanes(self) -> Option<usize> {
+        if !(cfg!(target_arch = "aarch64") && self == Self::Sve2
+            || cfg!(target_arch = "riscv64") && self == Self::Rvv1)
+        {
+            return None;
+        }
+        let n = vesper_simd::vvec::runtime::lanes();
+        (n != 0).then_some(n)
+    }
+
     pub const ALL: [Profile; 5] = [
         Profile::Baseline128,
         Profile::Avx2,
@@ -281,8 +392,7 @@ impl Profile {
         self == other || self == Self::Baseline128 || (self == Self::Avx2 && other == Self::Avx512)
     }
     /// Widest fixed-width vector this profile's code may use. The scalable
-    /// profiles grant 128-bit fixed vectors only; their length-agnostic
-    /// `VVec` layer is not implemented.
+    /// profiles grant 128-bit fixed vectors only.
     pub fn fixed_bits(self) -> u32 {
         match self {
             Self::Avx2 => 256,
@@ -375,6 +485,9 @@ pub fn isa_enabled(isa: &dyn cranelift_codegen::isa::TargetIsa, p: Profile) -> b
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_enabled(p: Profile) -> bool {
     use std::sync::OnceLock;
+    if p.is_scalable() {
+        return p.host_lanes().is_some();
+    }
     static HOST: OnceLock<BTreeMap<Profile, bool>> = OnceLock::new();
     HOST.get_or_init(|| {
         let isa = cranelift_native::builder().ok().and_then(|b| {
@@ -502,6 +615,15 @@ pub struct SliceIo {
     pub masked: bool,
 }
 impl SliceIo {
+    /// The trailing operands in evaluation order. The original fixed
+    /// forms have no predicate and only a store carries a payload.
+    pub(crate) fn operands<T>(self, args: &[T]) -> (Option<&T>, Option<&T>) {
+        if self.masked && args.len() == PREDICATED_ARGS {
+            (args.get(PREDICATE), args.get(PAYLOAD))
+        } else {
+            (None, args.get(FIXED_PAYLOAD))
+        }
+    }
     pub fn name(self) -> &'static str {
         match (self.store, self.masked) {
             (false, false) => "Vec::load",
@@ -529,8 +651,10 @@ impl SliceIo {
         let intrinsic = Intrinsic::lookup(name)?.ok()?;
         let store = matches!(intrinsic, Intrinsic::Store | Intrinsic::StoreMasked);
         let masked = matches!(intrinsic, Intrinsic::LoadMasked | Intrinsic::StoreMasked);
-        let shape = if store {
-            shape_of(arg_types.get(2)?)?.1
+        let shape = if masked && arg_types.len() == PREDICATED_ARGS {
+            shape_of(arg_types.get(PREDICATE)?)?.1
+        } else if store {
+            shape_of(arg_types.get(FIXED_PAYLOAD)?)?.1
         } else {
             shape_of(result)
                 .map(|(_, s)| s)
@@ -614,11 +738,65 @@ pub enum Intrinsic {
     IsaSupported,
 }
 impl Intrinsic {
+    /// Only operations with a length-agnostic implementation are legal
+    /// here. In particular a single u64 cannot hold every scalable mask.
+    pub(crate) fn scalable_op(self) -> Option<vesper_simd::vvec::runtime::Op> {
+        use vesper_simd::vvec::runtime::Op;
+        Some(match self {
+            Self::Active => Op::Active,
+            Self::Splat => Op::Splat,
+            Self::LoadMasked => Op::Load,
+            Self::StoreMasked => Op::Store,
+            Self::Compare(CmpOp::Eq) => Op::Eq,
+            Self::Compare(CmpOp::Ne) => Op::Ne,
+            Self::Compare(CmpOp::Lt) => Op::Lt,
+            Self::Compare(CmpOp::Le) => Op::Le,
+            Self::Compare(CmpOp::Gt) => Op::Gt,
+            Self::Compare(CmpOp::Ge) => Op::Ge,
+            Self::MaskBinary(MaskOp::And) => Op::MaskAnd,
+            Self::MaskBinary(MaskOp::Or) => Op::MaskOr,
+            Self::MaskBinary(MaskOp::Xor) => Op::MaskXor,
+            Self::MaskNot => Op::MaskNot,
+            Self::MaskCount => Op::Count,
+            Self::MaskAny => Op::Any,
+            Self::MaskAll => Op::All,
+            Self::Binary(BinOp::Add) => Op::Add,
+            Self::Binary(BinOp::Xor) => Op::Xor,
+            Self::Binary(BinOp::Or) => Op::Or,
+            Self::Binary(BinOp::And) => Op::And,
+            Self::Not => Op::Not,
+            Self::Reduce(ReduceOp::Xor) => Op::ReduceXor,
+            Self::Reduce(ReduceOp::Add) => Op::ReduceAdd,
+            Self::Reduce(ReduceOp::Or) => Op::ReduceOr,
+            Self::Reduce(ReduceOp::And) => Op::ReduceAnd,
+            Self::Reduce(ReduceOp::Max) => Op::ReduceMax,
+            Self::Reduce(ReduceOp::Min) => Op::ReduceMin,
+            Self::Select => Op::Select,
+            _ => return None,
+        })
+    }
+
     /// The intrinsic a reserved path names, `Err(())` for an unknown name in
     /// a reserved namespace, `None` outside them.
     pub fn lookup(name: &str) -> Option<Result<Self, ()>> {
         let (space, op) = name.split_once("::")?;
         use Intrinsic as I;
+        let (space, op) = match (space, op) {
+            (VVEC, "simd_eq") => ("Vec", "eq"),
+            (VVEC, "simd_lt") => ("Vec", "lt"),
+            (VVEC, "bit_xor") => ("Vec", "xor"),
+            (VVEC, "bit_and") => ("Vec", "and"),
+            (VVEC, "bit_or") => ("Vec", "or"),
+            (VVEC, "wrapping_add") => ("Vec", "add"),
+            (VMASK, "count_ones") | (VVEC, "lanes") => ("Mask", "count"),
+            (VMASK, "to_bitmask64") => ("Mask", "bitmask"),
+            (VVEC, "load" | "store") => return Some(Err(())),
+            (VVEC, _) => ("Vec", op),
+            (VMASK, _) => ("Mask", op),
+            (_, "active_mask") if Profile::from_name(space).is_some() => ("Mask", "active"),
+            (_, "lanes") if Profile::from_name(space).is_some() => ("Mask", "count"),
+            _ => (space, op),
+        };
         Some(Ok(match (space, op) {
             ("Vec", "splat") => I::Splat,
             ("Vec", "from") => I::From,
@@ -851,7 +1029,7 @@ pub fn check_world_probe(world: &World) -> Vec<Diagnostic> {
 pub(crate) fn check_world(world: &World) -> Vec<Diagnostic> {
     let mut out = vec![];
     for (name, a) in &world.adts {
-        if matches!(name.as_str(), "Vec" | "Mask") && a.generics.len() == 2 {
+        if matches!(name.as_str(), "Vec" | "Mask" | VVEC | VMASK) && a.generics.len() == 2 {
             out.push(Diagnostic::new(
                 "E1401",
                 format!("'{name}' with two parameters is reserved for vector types"),
@@ -938,13 +1116,17 @@ impl IsaWalker<'_> {
         );
     }
     fn vector_width(&mut self, shape: Shape, available: &[Profile], name: &str, span: Span) {
-        if available.iter().any(|p| p.fixed_bits() >= shape.bits()) {
+        if shape.scalable.is_none() && available.iter().any(|p| p.fixed_bits() >= shape.bits()) {
             return;
         }
         self.require(
             shape.required_profile(),
             available,
-            format!("'{name}' on {}-bit vectors", shape.bits()),
+            if shape.scalable.is_some() {
+                format!("'{name}' on scalable vectors")
+            } else {
+                format!("'{name}' on {}-bit vectors", shape.bits())
+            },
             span,
         );
     }
@@ -1179,6 +1361,18 @@ pub fn lanes(value: &Value) -> Option<&[Value]> {
 /// lane tuple. Mask lanes are all ones or all zeros.
 pub fn decode(t: &Type, bytes: &[u8]) -> Option<Value> {
     let (kind, shape) = shape_of(t)?;
+    let shape = shape.live().ok()?;
+    if shape.scalable.is_some() && kind == Kind::Mask {
+        let bits = usize::from(shape.lanes);
+        let bytes = bytes.get(..bits.div_ceil(u8::BITS as usize))?;
+        return Some(Value::Tuple(
+            (0..bits)
+                .map(|i| {
+                    Value::Bool(bytes[i / u8::BITS as usize] & (1 << (i % u8::BITS as usize)) != 0)
+                })
+                .collect(),
+        ));
+    }
     let width = (shape.elem.bits() / 8) as usize;
     let lanes = bytes
         .get(..shape.bytes() as usize)?

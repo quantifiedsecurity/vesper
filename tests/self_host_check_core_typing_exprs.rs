@@ -185,6 +185,23 @@ fn floating_bit_method_types_match_rust() {
 }
 
 #[test]
+fn profile_vector_types_match_rust() {
+    let kernel = r#"
+        fn scan(inout s: Slice[u8], n: u64) -> u64 eff [Isa[Baseline128]] {
+            let m = Baseline128::active_mask[u8](0, n);
+            let a = VVec::load_masked(in s, 0, m, 7);
+            let b = VVec::splat[Baseline128, u8](2);
+            let hits = VMask::and(VVec::simd_eq(a, b), m);
+            VVec::store_masked(inout s, 0, hits, b);
+            Baseline128::lanes[u8](hits)
+        }
+    "#;
+    for profile in ["Baseline128", "Sve2", "Rvv1"] {
+        assert_types_match_rust(&kernel.replace("Baseline128", profile));
+    }
+}
+
+#[test]
 fn explicit_shared_intrinsic_arguments_match_rust() {
     let source = "fn add(x: u64) -> u64 { wrapping_add(in x, in 1) }
                   fn rotate(x: u8) -> u64 { widen_u64(in rotate_left(in x, in 1)) }

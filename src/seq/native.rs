@@ -1200,8 +1200,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             let (h, start, len) = self.seq_view(arg(0)?, &arg_types[0]);
             let zero = self.zero();
             let base = self.seq_elem_addr(h, start, zero, stride);
-            let value = if io.store { Some(arg(2)?) } else { None };
-            return self.vector_slice_io(io, base, len, arg(1)?, value, stride);
+            return self.vector_slice_io(io, base, len, args, stride);
         }
         if self.seq_hook_active() {
             use crate::codegen_swap::{seq as sops, value_of, word};

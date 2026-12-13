@@ -60,6 +60,12 @@ const AT_NAMED: u8 = 1;
 const P_BASE: u8 = 1;
 const P_AVX2: u8 = 2;
 const P_AVX512: u8 = 3;
+const P_SVE: u8 = 4;
+const P_RVV: u8 = 5;
+// These shape tags are disjoint from fixed bit counts.
+const SHAPE_SVE: u64 = 4;
+const SHAPE_RVV: u64 = 5;
+const VECTOR_SHAPE_ARGS: u64 = 2;
 
 // Intrinsic classes the walk distinguishes (`Intrinsic`), 0 = not one.
 const I_OTHER: u8 = 1;
@@ -599,10 +605,37 @@ fn shape_of(in ast: Ast, in walk: I, ty: u32) -> u64 {
         return 0;
     }
     let name = walk.name(ty);
+    if walk.count(ty) == VECTOR_SHAPE_ARGS
+        && (sym_is(in ast, name, in "VVec") || sym_is(in ast, name, in "VMask"))
+    {
+        let p = walk.item(ty, 0);
+        let elem = walk.item(ty, 1);
+        if walk.kind(p) != TK_NAMED
+            || walk.count(p) != 0
+            || walk.kind(elem) != TK_NAMED
+            || walk.count(elem) != 0
+            || elem_bits_of(in ast, walk.name(elem)) == 0
+        {
+            return 0;
+        }
+        let profile = profile_of_sym(in ast, walk.name(p));
+        if profile == P_BASE || profile == P_AVX2 || profile == P_AVX512 {
+            return fixed_bits(profile);
+        }
+        if sym_is(in ast, walk.name(elem), in "u8") {
+            if profile == P_SVE {
+                return SHAPE_SVE;
+            }
+            if profile == P_RVV {
+                return SHAPE_RVV;
+            }
+        }
+        return 0;
+    }
     if name != walk.vec_name && name != walk.mask_name {
         return 0;
     }
-    if walk.count(ty) != 2 {
+    if walk.count(ty) != VECTOR_SHAPE_ARGS {
         return 0;
     }
     let elem_ty = walk.item(ty, 0);
@@ -665,8 +698,23 @@ fn intrinsic(in ast: Ast, name: u32) -> u8 {
     }
     let method_start = wrapping_add(sep_at, 2);
     let text_len = text.len();
-    let is_vec = range_is(in text, 0, sep_at, in "Vec");
-    let is_mask = range_is(in text, 0, sep_at, in "Mask");
+    let vvec = range_is(in text, 0, sep_at, in "VVec");
+    let vmask = range_is(in text, 0, sep_at, in "VMask");
+    let is_vec = vvec || range_is(in text, 0, sep_at, in "Vec");
+    let is_mask = vmask || range_is(in text, 0, sep_at, in "Mask");
+    if (vvec
+        && word_in(
+            in text,
+            method_start,
+            text_len,
+            in "lanes simd_eq simd_lt bit_and bit_xor bit_or wrapping_add"
+        ))
+        || (vmask && word_in(in text, method_start, text_len, in "count_ones to_bitmask64"))
+        || (word_in(in text, 0, sep_at, in "Baseline128 Avx2 Avx512 Sve2 Rvv1")
+            && word_in(in text, method_start, text_len, in "active_mask lanes"))
+    {
+        return I_OTHER;
+    }
     let is_isa = range_is(in text, 0, sep_at, in "Isa");
     if is_vec {
         if range_is(in text, method_start, text_len, in "load") {
@@ -1022,6 +1070,15 @@ fn vector_width(
     start: u32,
     end: u32
 ) {
+    if bits == SHAPE_SVE || bits == SHAPE_RVV {
+        let needed = if bits == SHAPE_SVE { P_SVE } else { P_RVV };
+        let mut operation = ChunkSeq::new[u8]();
+        operation.push(39);
+        operation.extend(in name.as_slice());
+        operation.extend(in "' on scalable vectors".as_bytes());
+        require(inout walk, needed, in available, in operation, start, end);
+        return;
+    }
     for i in 0..available.len() {
         if fixed_bits(u8_at(in available, i)) >= bits {
             return;
@@ -1463,7 +1520,10 @@ pub fn isa_text_of(
     }
     for i in 0..adt_count {
         let adt_name = u32_at(in walk.adt_name, i);
-        if (adt_name == walk.vec_name || adt_name == walk.mask_name)
+        if (adt_name == walk.vec_name
+            || adt_name == walk.mask_name
+            || sym_is(in ast, adt_name, in "VVec")
+            || sym_is(in ast, adt_name, in "VMask"))
             && u64_at(in walk.adt_generic_count, i) == 2
         {
             let start = wrapping_u32(u64_at(in spans, wrapping_mul(i, 2)));

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 #[path = "flip_gate.rs"]
 pub mod flip_gate;
-use vesper::ast::{Effects, Mode, Pass, Type};
+use vesper::ast::{Effects, Function, Mode, Pass, Type};
 use vesper::check::World;
 use vesper::{check, ffi_lowering, native, packages};
 
@@ -240,7 +240,7 @@ fn corpus_programs() -> Vec<(PathBuf, bool)> {
 
 /// The program at `path` parsed and checked, or `None` when it does not
 /// load, parse or check with no diagnostics.
-fn check_case(path: &Path, package: bool, entry: Option<&str>) -> Option<Case> {
+fn check_case(path: &Path, package: bool, entry: Option<fn(&Function) -> bool>) -> Option<Case> {
     let (module, name) = if package {
         let a = packages::load(path).ok()?;
         if !a.ok() {
@@ -258,11 +258,11 @@ fn check_case(path: &Path, package: bool, entry: Option<&str>) -> Option<Case> {
         }
         (parsed.module, relative(path))
     };
-    if entry.is_some_and(|name| {
+    if entry.is_some_and(|accept| {
         !module
             .items
             .iter()
-            .any(|item| matches!(item, vesper::ast::Item::Function(f) if f.name == name))
+            .any(|item| matches!(item, vesper::ast::Item::Function(f) if accept(f)))
     }) {
         return None;
     }
@@ -326,7 +326,7 @@ fn load_workers() -> usize {
 
 /// Stack of a corpus loader thread: the deepest packages recurse far in
 /// the checker.
-const LOAD_STACK_BYTES: usize = 256 << 20;
+pub const LOAD_STACK_BYTES: usize = 256 << 20;
 
 /// Free memory a loader thread waits for before it starts another
 /// program while another is loading. Large packages take 1-3 GiB each
@@ -478,24 +478,42 @@ pub fn for_each_corpus_case_where(keep: impl Fn(usize) -> bool, f: impl FnMut(us
     stream_cases(None, &CORPUS_POSITIONS, keep, f);
 }
 
+const MAIN_ENTRY: &str = "main";
+
 /// Stream executable cases without typechecking library-only modules.
 pub fn for_each_main_case(mut f: impl FnMut(Case)) {
     static MAIN_POSITIONS: OnceLock<Vec<usize>> = OnceLock::new();
-    const ENTRY: &str = "main";
     stream_cases(
-        Some(ENTRY),
+        Some(|f| f.name == MAIN_ENTRY),
         &MAIN_POSITIONS,
         |_| true,
         |_, c| {
-            if c.world.functions.contains_key(ENTRY) {
+            if c.world.functions.contains_key(MAIN_ENTRY) {
                 f(c);
             }
         },
     );
 }
 
+/// The evaluator can only invoke a pure, nullary main. Filter by the
+/// declared signature before checking expensive compiler and CLI packages.
+/// Recheck the resolved signature in the caller as usual.
+pub fn for_each_runnable_case(mut f: impl FnMut(Case)) {
+    static RUNNABLE_POSITIONS: OnceLock<Vec<usize>> = OnceLock::new();
+    stream_cases(
+        Some(|f| f.name == MAIN_ENTRY && runnable_signature(f)),
+        &RUNNABLE_POSITIONS,
+        |_| true,
+        |_, c| f(c),
+    );
+}
+
+pub fn runnable_signature(f: &Function) -> bool {
+    f.params.is_empty() && f.effects.instances.is_empty() && f.effects.tail.is_none()
+}
+
 fn stream_cases(
-    entry: Option<&str>,
+    entry: Option<fn(&Function) -> bool>,
     cache: &OnceLock<Vec<usize>>,
     keep: impl Fn(usize) -> bool,
     mut f: impl FnMut(usize, Case),

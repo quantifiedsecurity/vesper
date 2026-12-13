@@ -11,6 +11,7 @@ use @vesper/native-backend::scalar::{
 };
 use @vesper/native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
+use @vesper/place-ir::vector::{slice_op};
 use @vesper/place-ir-lower::ast::{FnR};
 use @vesper/place-ir-lower::lower::{L};
 use @vesper/place-ir-lower::ops::{SEQ_FINISH_LABEL};
@@ -45,6 +46,9 @@ pub const LENGTH_OFFSET: u64 = 0;
 pub const DATA_OFFSET: u64 = WORD_BYTES;
 const MAX_BUFFER_BYTES: u64 = 2048;
 pub const ARGUMENT_LIMIT: u64 = 3;
+const FIXED_LOAD_ARGS: u64 = 2;
+pub const PREDICATED_ARGS: u64 = 4;
+const VECTOR_IO_PREFIX: Str = "Vector(SliceIo";
 
 const NEW_LABEL: Str = "New";
 const CAPACITY_LABEL: Str = "WithCapacity";
@@ -84,6 +88,8 @@ pub enum SequenceOp: _ {
     TrySet = 14,
     SubSlice = 15,
     Extend = 16,
+    VectorLoad = 17,
+    VectorStore = 18,
 }
 
 pub copy struct SequenceLayout {
@@ -548,7 +554,7 @@ pub fn plan_sequence_frame(
 }
 
 pub fn plan_sequence_uses(in low: L, inst: InstRow, block: u64, inout m: Function) -> bool {
-    for i in 0..ARGUMENT_LIMIT {
+    for i in 0..PREDICATED_ARGS {
         if let Option::Some(arg) = sequence_argument(in low, inst, i) {
             if !plan_value(in low, arg.value, block, inout m) {
                 return false;
@@ -590,7 +596,7 @@ pub fn word_sequence(in low: L, ty: u32) -> bool {
 
 pub fn sequence_argument(in low: L, inst: InstRow, index: u64) -> Option[SequenceArgument] {
     if inst.n < CALL_ARGUMENTS
-        || index >= ARGUMENT_LIMIT
+        || index >= PREDICATED_ARGS
         || index >= low.program.op(add(inst.a, CALL_COUNT))
     {
         return Option::None;
@@ -631,7 +637,7 @@ pub fn sequence_op(in low: L, inst: InstRow) -> Option[u8] {
         return Option::None;
     }
     let count = low.program.op(add(inst.a, CALL_COUNT));
-    if count > ARGUMENT_LIMIT
+    if count > PREDICATED_ARGS
         || inst.n != add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS))
     {
         return Option::None;
@@ -641,9 +647,26 @@ pub fn sequence_op(in low: L, inst: InstRow) -> Option[u8] {
         return Option::None;
     }
     let label = pool.label;
-    let (op, first_pass, second_pass) = if count == 0
-        && low.ctx.names.spells(label, in NEW_LABEL.as_bytes())
+    let (op, first_pass, second_pass): (u8, u8, u8) = if low.ctx
+        .names
+        .has_prefix(label, in VECTOR_IO_PREFIX.as_bytes())
     {
+        let mut text = ChunkSeq::new[u8]();
+        low.ctx.names.write(label, inout text);
+        let io = match slice_op(in text) {
+            Option::Some(io) => io,
+            Option::None => return Option::None,
+        };
+        let fixed = add(FIXED_LOAD_ARGS, io.store);
+        if count != fixed && !(count == PREDICATED_ARGS && io.masked != 0) {
+            return Option::None;
+        }
+        if io.store != 0 {
+            (SequenceOp::VectorStore, TyPass::Inout, TyPass::Sink)
+        } else {
+            (SequenceOp::VectorLoad, TyPass::In, TyPass::Sink)
+        }
+    } else if count == 0 && low.ctx.names.spells(label, in NEW_LABEL.as_bytes()) {
         (SequenceOp::New, TyPass::Sink, TyPass::Sink)
     } else if count == 1 && low.ctx.names.spells(label, in CAPACITY_LABEL.as_bytes()) {
         (SequenceOp::WithCapacity, TyPass::Sink, TyPass::Sink)
@@ -833,10 +856,12 @@ fn sequence_loan(in low: L, row: FnRow, owner: u32, ty: u32) -> bool {
             let op = sequence_op(in low, inst);
             if (word_sequence(in low, ty)
                 && op != Option::Some(SequenceOp::Get)
+                && op != Option::Some(SequenceOp::VectorLoad)
                 && op != Option::Some(SequenceOp::Length)
                 && op != Option::Some(SequenceOp::View))
                 || (!word_sequence(in low, ty)
                     && op != Option::Some(SequenceOp::ViewGet)
+                    && op != Option::Some(SequenceOp::VectorLoad)
                     && op != Option::Some(SequenceOp::TryGet)
                     && op != Option::Some(SequenceOp::ViewLength))
             {
@@ -901,16 +926,21 @@ fn plan_built_owner(in low: L, row: FnRow, origin: u64, at: u64, call: InstRow) 
     if owner == n32(NO_VALUE) {
         return owner;
     }
-    let bytes = match element_layout(in low, call.ty) {
-        Option::Some(element) => element.kind == ScalarKind::U8,
-        Option::None => false,
+    let element = match element_layout(in low, call.ty) {
+        Option::Some(layout) => layout,
+        Option::None => return n32(NO_VALUE),
     };
+    let bytes = element.kind == ScalarKind::U8;
     let mut state = OwnerState {
         name: owner,
         ty: call.ty,
         values: ChunkSeq::new[u64](),
         pushes: 0,
-        finish: Option::None
+        limit: inline_limit(element.stride).unwrap_or(0),
+        linear: element.linear,
+        finish: Option::None,
+        exact: ChunkSeq::new[KnownLength](),
+        moved: false
     };
     state.values.push(w(call.dest));
     for b in 0..row.bc {
@@ -1273,7 +1303,7 @@ fn owner_step(
     {
         return Option::None;
     }
-    for i in 1..ARGUMENT_LIMIT {
+    for i in 1..PREDICATED_ARGS {
         if let Option::Some(arg) = sequence_argument(in low, inst, i) {
             if includes_value(in state.values, arg.value) || arg.root == root {
                 return Option::None;
@@ -1336,6 +1366,8 @@ fn owner_step(
             }
         );
     } else if op != SequenceOp::Get
+        && op != SequenceOp::VectorLoad
+        && op != SequenceOp::VectorStore
         && op != SequenceOp::Length
         && op != SequenceOp::View
         && op != SequenceOp::Set

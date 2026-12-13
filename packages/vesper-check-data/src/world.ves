@@ -763,20 +763,103 @@ test {
     }
 }
 
-// `vector::layout_words`: words of a valid `Vec[e, N]` / `Mask[e, N]`, or 0.
+pub const BASELINE_BITS: u32 = 128;
+const AVX2_BITS: u32 = 256;
+const AVX512_BITS: u32 = 512;
+const BASELINE_PROFILE: Str = "Baseline128";
+const AVX2_PROFILE: Str = "Avx2";
+const AVX512_PROFILE: Str = "Avx512";
+pub const SVE_PROFILE: Str = "Sve2";
+pub const RVV_PROFILE: Str = "Rvv1";
+pub const ISA_PROFILE_BOUND: Str = "IsaProfile";
+const PROFILE_VECTOR_NAME: Str = "VVec";
+const PROFILE_MASK_NAME: Str = "VMask";
+const WORD_BITS: u32 = 64;
+pub const VECTOR_TYPE_ARGS: u32 = 2;
+
+pub fn vector_lanes(bits: u64, width: u64) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    bits / width
+}
+
+// Scalable values use a bounded stack slot. Only a hardware predicate
+// determines how much of the slot is live. Keep distinct, internal type
+// names in compact IR so an emitter cannot confuse the slot with a Vec.
+pub const SCALABLE_SLOT_BITS: u32 = 2048;
+pub const BITS_PER_BYTE: u32 = 8;
+const SCALABLE_MASK_BITS: u32 = SCALABLE_SLOT_BITS / BITS_PER_BYTE;
+const SCALABLE_VECTOR_WORDS: u32 = SCALABLE_SLOT_BITS / WORD_BITS;
+const SCALABLE_MASK_WORDS: u32 = SCALABLE_MASK_BITS / WORD_BITS;
+pub const SVE_SLOT: Str = "$Sve2";
+pub const RVV_SLOT: Str = "$Rvv1";
+
+pub fn scalable_profile(in names: Names, name: u32) -> bool {
+    names.spells(name, in SVE_PROFILE.as_bytes()) || names.spells(name, in RVV_PROFILE.as_bytes())
+}
+
+pub fn scalable_slot(in names: Names, name: u32) -> bool {
+    names.spells(name, in SVE_SLOT.as_bytes()) || names.spells(name, in RVV_SLOT.as_bytes())
+}
+
+// Fixed profiles alone have a compile-time vector length.
+pub fn profile_bits(in names: Names, profile: u32) -> u32 {
+    if names.spells(profile, in BASELINE_PROFILE.as_bytes()) {
+        BASELINE_BITS
+    } else if names.spells(profile, in AVX2_PROFILE.as_bytes()) {
+        AVX2_BITS
+    } else if names.spells(profile, in AVX512_PROFILE.as_bytes()) {
+        AVX512_BITS
+    } else {
+        0
+    }
+}
+
+pub fn profile_vector(in names: Names, sym: u32) -> bool {
+    names.spells(sym, in PROFILE_VECTOR_NAME.as_bytes())
+        || names.spells(sym, in PROFILE_MASK_NAME.as_bytes())
+}
+
+// `vector::layout_words`: words of a valid vector or mask, or 0.
 pub fn vector_words(in types: Types, in names: Names, known: Known, ty: u32) -> u32 {
     let node = types.node(ty);
-    if node.kind != TyKind::Named
-        || (node.name != known.vec && node.name != known.mask)
-        || node.n != 2
-    {
+    if node.kind != TyKind::Named || node.n != VECTOR_TYPE_ARGS {
         return 0;
+    }
+    if node.name != known.vec && node.name != known.mask {
+        if !profile_vector(in names, node.name) {
+            return 0;
+        }
+        let p = types.node(types.arg(ty, 0));
+        let t = types.node(types.arg(ty, 1));
+        if p.kind != TyKind::Named
+            || p.n != 0
+            || t.kind != TyKind::Named
+            || t.n != 0
+            || known.elem_bits(t.name) == 0
+        {
+            return 0;
+        }
+        if scalable_profile(in names, p.name) && t.name == known.u8_ {
+            if names.spells(node.name, in PROFILE_MASK_NAME.as_bytes()) {
+                return SCALABLE_MASK_WORDS;
+            }
+            return SCALABLE_VECTOR_WORDS;
+        }
+        return profile_bits(in names, p.name) / WORD_BITS;
     }
     let elem = types.arg(ty, 0);
     let count = types.arg(ty, 1);
     let count_node = types.node(count);
     if count_node.kind != TyKind::Named || count_node.n != 0 {
         return 0;
+    }
+    if scalable_slot(in names, count_node.name) && types.name(elem) == known.u8_ {
+        if node.name == known.mask {
+            return SCALABLE_MASK_WORDS;
+        }
+        return SCALABLE_VECTOR_WORDS;
     }
     let size = names.size(count_node.name);
     if size == 0 {

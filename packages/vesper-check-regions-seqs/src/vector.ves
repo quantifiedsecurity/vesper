@@ -7,7 +7,10 @@
 use @vesper/check-data::util::{add, push_decimal, u32_at, w};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{EffNode, Types, display, TyKind};
-use @vesper/check-data::world::{Known};
+use @vesper/check-data::world::{
+    Known, SCALABLE_SLOT_BITS, scalable_profile, profile_bits, profile_vector, vector_lanes,
+    VECTOR_TYPE_ARGS
+};
 use @vesper/check-data::diag::{Diags};
 
 const NONE32: u32 = 4294967295;
@@ -164,12 +167,14 @@ fn lane_value(in names: Names, sym: u32) -> u64 {
     value
 }
 
-// 1 for `Vec`, 2 for `Mask`, else 0.
+const VECTOR_KIND: u8 = 1;
+const MASK_KIND: u8 = 2;
+
 fn kind_of(known: Known, sym: u32) -> u8 {
     if sym == known.vec {
-        1
+        VECTOR_KIND
     } else if sym == known.mask {
-        2
+        MASK_KIND
     } else {
         0
     }
@@ -178,6 +183,9 @@ fn kind_of(known: Known, sym: u32) -> u8 {
 // `is_vector_spelling`.
 pub fn is_vector_spelling(in types: Types, in names: Names, known: Known, ty: u32) -> bool {
     let node = types.node(ty);
+    if node.kind == TyKind::Named && profile_vector(in names, node.name) {
+        return true;
+    }
     if node.kind != TyKind::Named || kind_of(known, node.name) == 0 || node.n != 2 {
         return false;
     }
@@ -192,6 +200,27 @@ pub fn shape_of(in types: Types, in names: Names, known: Known, ty: u32) -> Shap
     let node = types.node(ty);
     if node.kind != TyKind::Named {
         return no_shape();
+    }
+    if node.n == VECTOR_TYPE_ARGS && profile_vector(in names, node.name) {
+        let p = types.node(types.arg(ty, 0));
+        let elem = elem_of(in types, known, types.arg(ty, 1));
+        if elem == 0 || p.kind != TyKind::Named || p.n != 0 {
+            return no_shape();
+        }
+        let bits = if elem == E_U8 && scalable_profile(in names, p.name) {
+            SCALABLE_SLOT_BITS
+        } else {
+            profile_bits(in names, p.name)
+        };
+        if bits == 0 {
+            return no_shape();
+        }
+        let kind = if names.spells(node.name, in "VVec".as_bytes()) {
+            VECTOR_KIND
+        } else {
+            MASK_KIND
+        };
+        return Shape { kind, elem, lanes: vector_lanes(w(bits), elem_bits(elem)) };
     }
     let kind = kind_of(known, node.name);
     if kind == 0 || node.n != 2 {
@@ -224,6 +253,14 @@ pub fn type_error(
         || shape_of(in types, in names, known, ty).elem != 0
     {
         return false;
+    }
+    if profile_vector(in names, types.name(ty)) {
+        display(in types, in names, ty, inout r#out);
+        r#out.extend(
+            in " requires a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]"
+                .as_bytes()
+        );
+        return true;
     }
     let first = types.arg(ty, 0);
     if elem_of(in types, known, first) == 0 {

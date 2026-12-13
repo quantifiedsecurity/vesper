@@ -1,0 +1,1179 @@
+//! Local vector values are addresses of typed frame slots. The instruction
+//! stream uses the backend's 128-bit operations on each register chunk.
+//! No vector address is passed through the public scalar ABI.
+use @vesper/check-data::util::{add, inc, n32, w, u64_at};
+use @vesper/check-data::world::{vector_words, vector_lanes};
+use @vesper/native-backend::scalar::{
+    SIGNED_LESS, SIGNED_LESS_EQUAL, SIGNED_GREATER, SIGNED_GREATER_EQUAL, ADD, ADD_IMMEDIATE, AND,
+    COMPARE, CONSTANT, EQUAL, LOAD, MUL, NOT_EQUAL, NO_VALUE, OR, POPULATION_COUNT, SELECT, SHL,
+    STACK_ADDRESS, STORE_BYTE, STORE_QWORD, SUB, UNSIGNED_LESS, UNSIGNED_LESS_EQUAL,
+    UNSIGNED_GREATER, UNSIGNED_GREATER_EQUAL, XOR, VECTOR_ADD, VECTOR_SUB, VECTOR_MUL, VECTOR_AND,
+    VECTOR_OR, VECTOR_XOR, VECTOR_CONSTANT, VECTOR_SPLAT, VECTOR_INSERT, VECTOR_LOAD, VECTOR_STORE,
+    VECTOR_INTEGER_COMPARE, VECTOR_HIGH_BITS, VECTOR_CONDITION_SHIFT, VECTOR_LANE_INDEX_SHIFT,
+    VECTOR_LANE_WIDTH_MASK, VECTOR_FLOAT_ADD, VECTOR_FLOAT_SUB, VECTOR_FLOAT_MUL, VECTOR_FLOAT_DIV,
+    BITS_TO_FLOAT, FLOAT_TO_BITS, FLOAT_LOAD, FLOAT_STORE32, FLOAT_STORE64, FLOAT_PROMOTE,
+    FLOAT_DEMOTE, FLOAT_ADD, FLOAT_MIN, FLOAT_MAX, VECTOR_FLOAT_MIN, VECTOR_FLOAT_MAX,
+    VECTOR_FLOAT_SQRT, VECTOR_FLOAT_NEG, VECTOR_FLOAT_ABS, VECTOR_FLOAT_COMPARE, VECTOR_FLOAT_FMA32,
+    VECTOR_FLOAT_FMA64, VECTOR_SHL, VECTOR_SHR, VECTOR_SAR, VECTOR_UNSIGNED_SAT_ADD,
+    VECTOR_UNSIGNED_SAT_SUB
+};
+use @vesper/native-backend::x86_64::{
+    BYTE_BITS, DWORD_BITS, QWORD_BITS, VECTOR_BITS, FLOAT_NOT_EQUAL, FLOAT_EQUAL, FLOAT_LESS,
+    FLOAT_LESS_EQUAL, FLOAT_GREATER, FLOAT_GREATER_EQUAL
+};
+use @vesper/stage2::float_math::{FloatMath, FUSED_FLOAT_ARGUMENTS};
+use self::float_operations::{FloatOperands, lower_float_math};
+use @vesper/place-ir::{InstRow, Op, Tag, PoolKind};
+use @vesper/place-ir::vector::{
+    ELEM_F32, ELEM_U8, SliceOp, FAMILY_BINARY, FAMILY_COMPARE, FAMILY_CONVERT, FAMILY_MASK_BINARY,
+    FAMILY_REDUCE, FAMILY_UNARY, FAMILY_SHIFT, INTRINSIC_FAMILY_SHIFT, LaneOp, elem_width, lane_op,
+    slice_op
+};
+use @vesper/place-ir-lower::lower::{L};
+use self::abi::{ScalarKind};
+use self::native::{Function, HOME_SLOT, plan_value};
+use self::call_graph::{CALL_COUNT, CallGraph, NativeImport};
+use self::call_abi::{CallArguments};
+use @vesper/place-ir::vector::{Scalable};
+use self::sequence::{
+    SequenceOp, PREDICATED_ARGS, DATA_OFFSET, LENGTH_OFFSET, sequence_argument, sequence_op
+};
+use self::borrowed_bytes::{SLICE_BASE, SLICE_START, SLICE_LENGTH, SEQUENCE_DATA, SEQUENCE_LENGTH};
+
+const WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
+const CHUNK_BYTES: u64 = VECTOR_BITS / BYTE_BITS;
+const COUNT_AT: u64 = 1;
+const FIRST_VALUE: u64 = 2;
+const BASELINE_QUERY: Str = "IsaSupported(Baseline128)";
+const SVE_QUERY: Str = "IsaSupported(Sve2)";
+const QUERY_PREFIX: Str = "IsaSupported(";
+
+// Family and sub-operation indices in place-ir::vector.
+const SPLAT: u64 = 2;
+const FROM: u64 = 3;
+const BIT_NOT: u64 = 5;
+const MUL_ADD: u64 = 7;
+const REPLACE: u64 = 20;
+const SHUFFLE: u64 = 21;
+const TEXT_LOAD: u64 = 22;
+const TEXT_BOUNDS: u64 = 26;
+const TEXT_OPERANDS: u64 = 2;
+const MASK_NOT: u64 = 13;
+const MASK_COUNT: u64 = 14;
+const MASK_BITS: u64 = 15;
+const MASK_ANY: u64 = 16;
+const MASK_ALL: u64 = 17;
+const EXTRACT: u64 = 19;
+const ACTIVE: u64 = 27;
+const OP_ADD: u64 = 0;
+const OP_SUB: u64 = 1;
+const OP_MUL: u64 = 2;
+const OP_DIV: u64 = 3;
+const OP_MIN: u64 = 4;
+const OP_MAX: u64 = 5;
+const OP_SAT_ADD: u64 = 9;
+const OP_SAT_SUB: u64 = 10;
+const UNARY_SQRT: u64 = 0;
+const UNARY_ABS: u64 = 1;
+const UNARY_NEG: u64 = 2;
+const SHIFT_LEFT: u64 = 0;
+const SHIFT_RIGHT: u64 = 1;
+const WIDEN: u64 = 2;
+const NARROW: u64 = 3;
+const THIRD_ARG: u64 = 2;
+const OP_AND: u64 = 6;
+const OP_OR: u64 = 7;
+const OP_XOR: u64 = 8;
+const REDUCE_ADD: u64 = 0;
+const REDUCE_XOR: u64 = 1;
+const REDUCE_OR: u64 = 2;
+const REDUCE_AND: u64 = 3;
+const TO_BITS: u64 = 0;
+const FROM_BITS: u64 = 1;
+const ALL_BITS: u64 = 18446744073709551615;
+
+pub copy struct Slot {
+    offset: u64,
+    bytes: u64,
+}
+
+pub struct VectorFrame {
+    base: u64,
+    bytes: u64,
+    slots: ChunkSeq[Slot],
+}
+
+pub fn vector_frame() -> VectorFrame {
+    VectorFrame { base: 0, bytes: 0, slots: ChunkSeq::new[Slot]() }
+}
+
+impl VectorFrame {
+    pub fn reserve(inout self, in low: L, ty: u32, dest: u64) -> bool {
+        let words = vector_words(in low.ctx.types, in low.ctx.names, low.ctx.world.k, ty);
+        if words == 0 {
+            return false;
+        }
+        let bytes = wrapping_mul(w(words), WORD_BYTES);
+        if dest >= self.slots.len() {
+            self.slots.resize(inc(dest), Slot { offset: 0, bytes: 0 });
+        }
+        let _ = self.slots.try_set(dest, Slot { offset: self.bytes, bytes: bytes });
+        self.bytes = add(self.bytes, bytes);
+        true
+    }
+
+    pub fn allocate(inout self, base: u64) -> u64 {
+        self.base = base;
+        if self.bytes == 0 {
+            return base;
+        }
+        // One private word for masked-out accesses.
+        add(add(base, self.bytes), WORD_BYTES)
+    }
+
+    fn slot(in self, dest: u64) -> Slot {
+        self.slots.try_get(dest).unwrap_or(Slot { offset: 0, bytes: 0 })
+    }
+}
+
+impl Function {
+    fn vector_address(inout self, dest: u64) -> u64 {
+        let slot = self.vectors.slot(dest);
+        if slot.bytes == 0 {
+            return NO_VALUE;
+        }
+        let offset = add(self.vectors.base, slot.offset);
+        self.record(STACK_ADDRESS, HOME_SLOT, offset, 0)
+    }
+
+    pub fn copy_vector(inout self, dest: u64, source: u64) -> u64 {
+        let address = self.vector_address(dest);
+        let bytes = self.vectors.slot(dest).bytes;
+        for chunk in 0..vector_lanes(bytes, CHUNK_BYTES) {
+            let offset = wrapping_mul(chunk, CHUNK_BYTES);
+            let v = self.record(VECTOR_LOAD, source, offset, 0);
+            let _ = self.record(VECTOR_STORE, address, v, offset);
+        }
+        address
+    }
+}
+
+pub fn plan_vector(in low: L, inst: InstRow, block: u64, inout m: Function) -> bool {
+    if inst.n < FIRST_VALUE || low.program.tag(inst.a) != Tag::Pool {
+        return false;
+    }
+    let count = low.program.op(add(inst.a, COUNT_AT));
+    if count != wrapping_sub(inst.n, FIRST_VALUE) {
+        return false;
+    }
+    for i in 0..count {
+        let at = add(add(inst.a, FIRST_VALUE), i);
+        if low.program.tag(at) != Tag::Value
+            || !plan_value(in low, low.program.op(at), block, inout m)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+const MASK_AND: u64 = 0;
+const MASK_OR: u64 = 1;
+const MASK_XOR: u64 = 2;
+const ELEM_I64: u64 = 3;
+const EQ: u64 = 0;
+const NE: u64 = 1;
+const LT: u64 = 2;
+const LE: u64 = 3;
+const GT: u64 = 4;
+const GE: u64 = 5;
+
+fn float_comparison(op: u64) -> u64 {
+    match op {
+        EQ => FLOAT_EQUAL,
+        NE => FLOAT_NOT_EQUAL,
+        LT => FLOAT_LESS,
+        LE => FLOAT_LESS_EQUAL,
+        GT => FLOAT_GREATER,
+        GE => FLOAT_GREATER_EQUAL,
+        _ => NO_VALUE,
+    }
+}
+
+fn comparison(op: u64, signed: bool) -> u64 {
+    if op == EQ {
+        return EQUAL;
+    }
+    if op == NE {
+        return NOT_EQUAL;
+    }
+    if op == LT {
+        return if signed { SIGNED_LESS } else { UNSIGNED_LESS };
+    }
+    if op == LE {
+        return if signed {
+            SIGNED_LESS_EQUAL
+        } else {
+            UNSIGNED_LESS_EQUAL
+        };
+    }
+    if op == GT {
+        return if signed {
+            SIGNED_GREATER
+        } else {
+            UNSIGNED_GREATER
+        };
+    }
+    if op == GE {
+        return if signed {
+            SIGNED_GREATER_EQUAL
+        } else {
+            UNSIGNED_GREATER_EQUAL
+        };
+    }
+    NO_VALUE
+}
+
+fn vector_binary(family: u64, op: u64, floats: bool) -> u64 {
+    if family == FAMILY_MASK_BINARY {
+        if op == MASK_AND {
+            return VECTOR_AND;
+        }
+        if op == MASK_OR {
+            return VECTOR_OR;
+        }
+        if op == MASK_XOR {
+            return VECTOR_XOR;
+        }
+        return NO_VALUE;
+    }
+    if family != FAMILY_BINARY {
+        return NO_VALUE;
+    }
+    if floats {
+        if op == OP_ADD {
+            return VECTOR_FLOAT_ADD;
+        }
+        if op == OP_SUB {
+            return VECTOR_FLOAT_SUB;
+        }
+        if op == OP_MUL {
+            return VECTOR_FLOAT_MUL;
+        }
+        if op == OP_DIV {
+            return VECTOR_FLOAT_DIV;
+        }
+        if op == OP_MIN {
+            return VECTOR_FLOAT_MIN;
+        }
+        if op == OP_MAX {
+            return VECTOR_FLOAT_MAX;
+        }
+        return NO_VALUE;
+    }
+    if op == OP_ADD {
+        return VECTOR_ADD;
+    }
+    if op == OP_SUB {
+        return VECTOR_SUB;
+    }
+    if op == OP_MUL {
+        return VECTOR_MUL;
+    }
+    if op == OP_SAT_ADD {
+        return VECTOR_UNSIGNED_SAT_ADD;
+    }
+    if op == OP_SAT_SUB {
+        return VECTOR_UNSIGNED_SAT_SUB;
+    }
+    if op == OP_AND {
+        return VECTOR_AND;
+    }
+    if op == OP_OR {
+        return VECTOR_OR;
+    }
+    if op == OP_XOR {
+        return VECTOR_XOR;
+    }
+    NO_VALUE
+}
+
+fn packed_index(start: u64, bits: u64) -> u64 {
+    let mut word: u64 = 0;
+    for i in 0..vector_lanes(QWORD_BITS, bits) {
+        word = word | wrapping_shl_u64(add(start, i), n32(wrapping_mul(i, bits)));
+    }
+    word
+}
+
+fn mask_or_reduce(in op: LaneOp, family: u64, sub: u64, source: u64, inout m: Function) -> u64 {
+    let width = elem_width(op.elem);
+    let bits = wrapping_mul(width, BYTE_BITS);
+    let per = vector_lanes(VECTOR_BITS, bits);
+    if family == EXTRACT {
+        let index = op.constants.try_get(0).unwrap_or(NO_VALUE);
+        if index >= op.lanes {
+            return NO_VALUE;
+        }
+        let x = m.record(LOAD, source, wrapping_mul(index, width), bits);
+        if op.elem >= ELEM_F32 {
+            return m.record(BITS_TO_FLOAT, x, 0, bits);
+        }
+        return x;
+    }
+    if family == FAMILY_REDUCE {
+        // The evaluation order is observable for floating-point addition.
+        if op.elem >= ELEM_F32 {
+            let code = match sub {
+                REDUCE_ADD => FLOAT_ADD,
+                REDUCE_MIN => FLOAT_MIN,
+                REDUCE_MAX => FLOAT_MAX,
+                _ => return NO_VALUE,
+            };
+            let mut acc = m.record(FLOAT_LOAD, source, 0, bits);
+            for i in 1..op.lanes {
+                let lane = m.record(FLOAT_LOAD, source, wrapping_mul(i, width), bits);
+                acc = m.record(code, acc, lane, bits);
+            }
+            return acc;
+        }
+        if sub == REDUCE_MIN || sub == REDUCE_MAX {
+            let cond = comparison(if sub == REDUCE_MIN { LT } else { GT }, op.elem == ELEM_I64);
+            let mut acc = m.record(LOAD, source, 0, bits);
+            for i in 1..op.lanes {
+                let lane = m.record(LOAD, source, wrapping_mul(i, width), bits);
+                let take = m.record(COMPARE, lane, acc, cond);
+                acc = m.record(SELECT, take, lane, acc);
+            }
+            return acc;
+        }
+        let code = if sub == REDUCE_ADD {
+            ADD
+        } else if sub == REDUCE_XOR {
+            XOR
+        } else if sub == REDUCE_OR {
+            OR
+        } else if sub == REDUCE_AND {
+            AND
+        } else {
+            return NO_VALUE;
+        };
+        let mut acc = m.record(LOAD, source, 0, bits);
+        for i in 1..op.lanes {
+            let lane = m.record(LOAD, source, wrapping_mul(i, width), bits);
+            acc = m.record(code, acc, lane, bits);
+        }
+        return acc;
+    }
+    let mut mask = NO_VALUE;
+    for chunk in 0..vector_lanes(op.lanes, per) {
+        let v = m.record(VECTOR_LOAD, source, wrapping_mul(chunk, CHUNK_BYTES), 0);
+        let part = m.record(VECTOR_HIGH_BITS, v, 0, bits);
+        if chunk == 0 {
+            mask = part;
+        } else {
+            let shifted = m.record(SHL, part, wrapping_mul(chunk, per), QWORD_BITS);
+            mask = m.record(OR, mask, shifted, QWORD_BITS);
+        }
+    }
+    if mask == NO_VALUE {
+        return NO_VALUE;
+    }
+    if family == MASK_BITS {
+        return mask;
+    }
+    if family == MASK_COUNT {
+        return m.record(POPULATION_COUNT, mask, 0, QWORD_BITS);
+    }
+    let all = wrapping_shr_u64(ALL_BITS, n32(wrapping_sub(QWORD_BITS, op.lanes)));
+    let goal = m.record(CONSTANT, if family == MASK_ALL { all } else { 0 }, 0, 0);
+    m.record(COMPARE, mask, goal, if family == MASK_ALL { EQUAL } else { NOT_EQUAL })
+}
+
+// vesper_simd::vvec::runtime::Op, in ABI order. The comparison and mask
+// binary groups each follow the sub-operation order of place-ir::vector.
+const RT_PROBE: u64 = 0;
+const RT_ACTIVE: u64 = 1;
+const RT_SPLAT: u64 = 2;
+const RT_LOAD: u64 = 3;
+const RT_STORE: u64 = 4;
+const RT_COMPARE: u64 = 5;
+const RT_MASK_BINARY: u64 = 11;
+const RT_MASK_NOT: u64 = 14;
+const RT_COUNT: u64 = 15;
+const RT_ANY: u64 = 16;
+const RT_ALL: u64 = 17;
+const RT_XOR: u64 = 18;
+const RT_OR: u64 = 19;
+const RT_AND: u64 = 20;
+const RT_ADD: u64 = 21;
+const RT_NOT: u64 = 22;
+const RT_REDUCE_XOR: u64 = 23;
+const RT_REDUCE_ADD: u64 = 24;
+const RT_REDUCE_AND: u64 = 25;
+const RT_REDUCE_OR: u64 = 26;
+const RT_REDUCE_MIN: u64 = 27;
+const RT_REDUCE_MAX: u64 = 28;
+const RT_SELECT: u64 = 29;
+const FAMILY_SELECT: u64 = 11;
+const REDUCE_MIN: u64 = 4;
+const REDUCE_MAX: u64 = 5;
+const RT_OPERANDS: u64 = 4;
+
+fn scalable_op(family: u64, sub: u64) -> u64 {
+    if family == ACTIVE {
+        return RT_ACTIVE;
+    }
+    if family == SPLAT {
+        return RT_SPLAT;
+    }
+    if family == FAMILY_COMPARE && sub <= GE {
+        return add(RT_COMPARE, sub);
+    }
+    if family == FAMILY_MASK_BINARY && sub <= MASK_XOR {
+        return add(RT_MASK_BINARY, sub);
+    }
+    if family == MASK_NOT {
+        return RT_MASK_NOT;
+    }
+    if family == MASK_COUNT {
+        return RT_COUNT;
+    }
+    if family == MASK_ANY {
+        return RT_ANY;
+    }
+    if family == MASK_ALL {
+        return RT_ALL;
+    }
+    if family == BIT_NOT {
+        return RT_NOT;
+    }
+    if family == FAMILY_SELECT {
+        return RT_SELECT;
+    }
+    if family == FAMILY_BINARY {
+        if sub == OP_XOR {
+            return RT_XOR;
+        }
+        if sub == OP_OR {
+            return RT_OR;
+        }
+        if sub == OP_AND {
+            return RT_AND;
+        }
+        if sub == OP_ADD {
+            return RT_ADD;
+        }
+    }
+    if family == FAMILY_REDUCE {
+        if sub == REDUCE_XOR {
+            return RT_REDUCE_XOR;
+        }
+        if sub == REDUCE_ADD {
+            return RT_REDUCE_ADD;
+        }
+        if sub == REDUCE_AND {
+            return RT_REDUCE_AND;
+        }
+        if sub == REDUCE_OR {
+            return RT_REDUCE_OR;
+        }
+        if sub == REDUCE_MIN {
+            return RT_REDUCE_MIN;
+        }
+        if sub == REDUCE_MAX {
+            return RT_REDUCE_MAX;
+        }
+    }
+    NO_VALUE
+}
+
+fn runtime_call(
+    code: u64,
+    dest: u64,
+    in args: ChunkSeq[u64],
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    if !m.aarch64 || code == NO_VALUE || args.len() > RT_OPERANDS {
+        return NO_VALUE;
+    }
+    let target = graph.discover_import(NativeImport::Scalable);
+    let zero = m.record(CONSTANT, 0, 0, 0);
+    let op = m.record(CONSTANT, code, 0, 0);
+    let mut call = CallArguments::new();
+    call.push(op, 0, inout m);
+    call.push(if dest == NO_VALUE { zero } else { dest }, 0, inout m);
+    for i in 0..RT_OPERANDS {
+        call.push(args.try_get(i).unwrap_or(zero), 0, inout m);
+    }
+    call.call(target, ScalarKind::U64, false, inout m)
+}
+
+// The true lanes have all bits set. One bitwise blend handles integers,
+// floating point (including NaN payloads) and every supported lane size.
+fn blend(mask: u64, yes: u64, no: u64, inout m: Function) -> u64 {
+    let diff = m.record(VECTOR_XOR, yes, no, 0);
+    let change = m.record(VECTOR_AND, diff, mask, 0);
+    m.record(VECTOR_XOR, no, change, 0)
+}
+
+fn float_lanes(
+    in op: LaneOp,
+    family: u64,
+    sub: u64,
+    dest: u64,
+    in args: ChunkSeq[u64],
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    // Baseline x86 lacks FMA. Use the scalar math import to round only once.
+    let fused = family == MUL_ADD;
+    let width = elem_width(op.elem);
+    let bits = wrapping_mul(width, BYTE_BITS);
+    let out_bits = if fused {
+        bits
+    } else if sub == WIDEN {
+        QWORD_BITS
+    } else {
+        DWORD_BITS
+    };
+    let out_width = vector_lanes(out_bits, BYTE_BITS);
+    if m.vectors.slot(dest).bytes != wrapping_mul(out_width, op.lanes) {
+        return NO_VALUE;
+    }
+    let address = m.vector_address(dest);
+    let store = if out_bits == DWORD_BITS {
+        FLOAT_STORE32
+    } else {
+        FLOAT_STORE64
+    };
+    let kind = if bits == DWORD_BITS {
+        ScalarKind::F32
+    } else {
+        ScalarKind::F64
+    };
+    for i in 0..op.lanes {
+        let offset = wrapping_mul(i, width);
+        let first = m.record(FLOAT_LOAD, u64_at(in args, 0), offset, bits);
+        let lane = if fused {
+            let second = m.record(FLOAT_LOAD, u64_at(in args, 1), offset, bits);
+            let third = m.record(FLOAT_LOAD, u64_at(in args, THIRD_ARG), offset, bits);
+            let inputs = FloatOperands { first: first, second: second, third: third };
+            lower_float_math(FloatMath::Fma, kind, inputs, inout m, inout graph)
+        } else {
+            m.record(
+                if sub == WIDEN {
+                    FLOAT_PROMOTE
+                } else {
+                    FLOAT_DEMOTE
+                },
+                first,
+                bits,
+                out_bits
+            )
+        };
+        if lane == NO_VALUE {
+            return NO_VALUE;
+        }
+        let _ = m.record(store, address, lane, wrapping_mul(i, out_width));
+    }
+    address
+}
+
+// Both string intrinsics borrow their first operand for this instruction.
+pub fn text_vector_operand(in low: L, inst: InstRow, at: u64) -> bool {
+    if inst.op != Op::Vector
+        || inst.n != add(FIRST_VALUE, TEXT_OPERANDS)
+        || at != add(inst.a, FIRST_VALUE)
+        || low.program.tag(inst.a) != Tag::Pool
+    {
+        return false;
+    }
+    let pool = low.program.pool_row(low.program.op(inst.a));
+    if pool.kind != PoolKind::MakeVector {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    low.ctx.names.write(pool.label, inout text);
+    match lane_op(in text) {
+        Option::Some(op) => {
+            let family = wrapping_shr_u64(op.intrinsic, INTRINSIC_FAMILY_SHIFT);
+            family == TEXT_LOAD || family == TEXT_BOUNDS
+        },
+        Option::None => false,
+    }
+}
+
+fn available_lanes(index: u64, length: u64, zero: u64, inout m: Function) -> u64 {
+    let before = m.record(COMPARE, index, length, UNSIGNED_LESS);
+    let diff = m.record(SUB, length, index, QWORD_BITS);
+    m.record(SELECT, before, diff, zero)
+}
+
+// The same masked memory primitive implements byte strings and slices.
+// A missing explicit mask requests the prefix that is inside the view.
+fn masked_transfer(
+    base: u64,
+    remaining: u64,
+    buffer: u64,
+    lanes: u64,
+    width: u64,
+    mask: u64,
+    fill: u64,
+    write: bool,
+    inout m: Function
+) {
+    let bits = wrapping_mul(width, BYTE_BITS);
+    let scratch_offset = add(m.vectors.base, m.vectors.bytes);
+    let scratch = m.record(STACK_ADDRESS, HOME_SLOT, scratch_offset, 0);
+    let _ = m.record(STORE_QWORD, scratch, fill, 0);
+    let store = if width == 1 { STORE_BYTE } else { STORE_QWORD };
+    for i in 0..lanes {
+        let at = wrapping_mul(i, width);
+        let lane = m.record(CONSTANT, i, 0, 0);
+        let inside = m.record(COMPARE, lane, remaining, UNSIGNED_LESS);
+        let active = if mask != NO_VALUE {
+            let flag = m.record(LOAD, mask, at, bits);
+            m.record(AND, inside, flag, QWORD_BITS)
+        } else {
+            inside
+        };
+        let ptr = m.record(ADD_IMMEDIATE, base, at, QWORD_BITS);
+        let address = m.record(SELECT, active, ptr, scratch);
+        if !write {
+            let x = m.record(LOAD, address, 0, bits);
+            let _ = m.record(store, buffer, x, at);
+        } else {
+            let x = m.record(LOAD, buffer, at, bits);
+            let _ = m.record(store, address, x, 0);
+        }
+    }
+}
+
+fn lower_lanes(
+    in low: L,
+    inst: InstRow,
+    in op: LaneOp,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let family = wrapping_shr_u64(op.intrinsic, INTRINSIC_FAMILY_SHIFT);
+    let sub = op.intrinsic & VECTOR_LANE_WIDTH_MASK;
+    let count = low.program.op(add(inst.a, COUNT_AT));
+    let width = elem_width(op.elem);
+    let bits = wrapping_mul(width, BYTE_BITS);
+    let per = vector_lanes(VECTOR_BITS, bits);
+    let bytes = wrapping_mul(width, op.lanes);
+    if bytes == 0
+        || (bytes & wrapping_sub(CHUNK_BYTES, 1)) != 0
+        || (op.scalable == Scalable::Fixed && op.lanes > QWORD_BITS)
+    {
+        return NO_VALUE;
+    }
+    let text = family == TEXT_LOAD || family == TEXT_BOUNDS;
+    if text && (count != TEXT_OPERANDS || op.elem != ELEM_U8 || op.scalable != Scalable::Fixed) {
+        return NO_VALUE;
+    }
+    let mut args = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let v = low.program.op(add(add(inst.a, FIRST_VALUE), i));
+        if text && i == 0 && m.kind(v) != ScalarKind::TextView {
+            return NO_VALUE;
+        }
+        let mask = family == FAMILY_MASK_BINARY
+            || family == MASK_NOT
+            || (family >= MASK_COUNT && family <= MASK_ALL)
+            || (family == FAMILY_SELECT && i == 0);
+        let operand_bytes = if mask && op.scalable != Scalable::Fixed {
+            vector_lanes(bytes, BYTE_BITS)
+        } else {
+            bytes
+        };
+        if !text
+            && family != ACTIVE
+            && family != SPLAT
+            && family != FROM
+            && !((family == FAMILY_SHIFT || family == REPLACE) && i == 1)
+            && m.vectors.slot(v).bytes != operand_bytes
+        {
+            return NO_VALUE;
+        }
+        let x = m.read(add(m.arguments, v), block);
+        if x == NO_VALUE {
+            return NO_VALUE;
+        }
+        args.push(x);
+    }
+    if count == 0 {
+        return NO_VALUE;
+    }
+    let a = u64_at(in args, 0);
+    let b = args.try_get(1).unwrap_or(NO_VALUE);
+    if op.scalable != Scalable::Fixed {
+        if op.scalable != Scalable::Sve2 || op.elem != ELEM_U8 {
+            return NO_VALUE;
+        }
+        let code = scalable_op(family, sub);
+        let scalar = (family >= MASK_COUNT && family <= FAMILY_REDUCE);
+        let slot = if scalar {
+            NO_VALUE
+        } else {
+            m.vector_address(w(inst.dest))
+        };
+        let mask = family == ACTIVE
+            || family == FAMILY_COMPARE
+            || family == FAMILY_MASK_BINARY
+            || family == MASK_NOT;
+        let result_bytes = if mask {
+            vector_lanes(bytes, BYTE_BITS)
+        } else {
+            bytes
+        };
+        if !scalar && (slot == NO_VALUE || m.vectors.slot(w(inst.dest)).bytes != result_bytes) {
+            return NO_VALUE;
+        }
+        return runtime_call(code, slot, in args, inout m, inout graph);
+    }
+    if (family >= MASK_COUNT && family <= FAMILY_REDUCE) || family == EXTRACT {
+        return mask_or_reduce(in op, family, sub, a, inout m);
+    }
+    let dest = w(inst.dest);
+    if family == MUL_ADD && (op.elem < ELEM_F32 || count != FUSED_FLOAT_ARGUMENTS) {
+        return NO_VALUE;
+    }
+    if (family == MUL_ADD && !m.aarch64)
+        || (family == FAMILY_CONVERT && (sub == WIDEN || sub == NARROW))
+    {
+        return float_lanes(in op, family, sub, dest, in args, inout m, inout graph);
+    }
+    if m.vectors.slot(dest).bytes != bytes {
+        return NO_VALUE;
+    }
+    let address = m.vector_address(dest);
+    let floats = op.elem >= ELEM_F32;
+    let binary = vector_binary(family, sub, floats);
+    let mut broadcast = NO_VALUE;
+    if (family == ACTIVE || text) && b != NO_VALUE {
+        let (index, length) = if text {
+            (b, m.record(LOAD, a, SEQUENCE_LENGTH, QWORD_BITS))
+        } else {
+            (a, b)
+        };
+        let zero = m.record(CONSTANT, 0, 0, 0);
+        let available = available_lanes(index, length, zero, inout m);
+        if family == TEXT_LOAD {
+            let data = m.record(LOAD, a, SEQUENCE_DATA, QWORD_BITS);
+            let base = m.record(ADD, data, index, QWORD_BITS);
+            masked_transfer(
+                base,
+                available,
+                address,
+                op.lanes,
+                width,
+                NO_VALUE,
+                zero,
+                false,
+                inout m
+            );
+            return address;
+        }
+        // Clamp before narrowing to a byte.
+        let n = m.record(CONSTANT, op.lanes, 0, 0);
+        let partial = m.record(COMPARE, available, n, UNSIGNED_LESS);
+        let active = m.record(SELECT, partial, available, n);
+        broadcast = m.record(VECTOR_SPLAT, active, 0, bits);
+    } else if family == SPLAT {
+        let raw = if floats {
+            m.record(FLOAT_TO_BITS, a, 0, bits)
+        } else {
+            a
+        };
+        broadcast = m.record(VECTOR_SPLAT, raw, 0, bits);
+    }
+    for chunk in 0..vector_lanes(bytes, CHUNK_BYTES) {
+        let offset = wrapping_mul(chunk, CHUNK_BYTES);
+        let start = wrapping_mul(chunk, per);
+        let value = if (family == ACTIVE || family == TEXT_BOUNDS) && broadcast != NO_VALUE {
+            let indices = m.record(
+                VECTOR_CONSTANT,
+                packed_index(start, bits),
+                packed_index(add(start, vector_lanes(QWORD_BITS, bits)), bits),
+                0
+            );
+            m.record(
+                VECTOR_INTEGER_COMPARE,
+                indices,
+                broadcast,
+                bits | wrapping_shl_u64(UNSIGNED_LESS, VECTOR_CONDITION_SHIFT)
+            )
+        } else if family == SPLAT {
+            broadcast
+        } else if family == FROM && count == op.lanes {
+            let mut v = m.record(VECTOR_CONSTANT, 0, 0, 0);
+            for i in 0..per {
+                let x = u64_at(in args, add(start, i));
+                let raw = if floats {
+                    m.record(FLOAT_TO_BITS, x, 0, bits)
+                } else {
+                    x
+                };
+                v = m.record(
+                    VECTOR_INSERT,
+                    v,
+                    raw,
+                    bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT)
+                );
+            }
+            v
+        } else if family == SHUFFLE && op.constants.len() == op.lanes {
+            let mut v = m.record(VECTOR_CONSTANT, 0, 0, 0);
+            for i in 0..per {
+                let index = u64_at(in op.constants, add(start, i));
+                if index >= op.lanes {
+                    return NO_VALUE;
+                }
+                let lane = m.record(LOAD, a, wrapping_mul(index, width), bits);
+                v = m.record(
+                    VECTOR_INSERT,
+                    v,
+                    lane,
+                    bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT)
+                );
+            }
+            v
+        } else if family == FROM || family == ACTIVE {
+            return NO_VALUE;
+        } else {
+            let left = m.record(VECTOR_LOAD, a, offset, 0);
+            if family == BIT_NOT || family == MASK_NOT {
+                let ones = m.record(VECTOR_CONSTANT, ALL_BITS, ALL_BITS, 0);
+                m.record(VECTOR_XOR, left, ones, 0)
+            } else if family == FAMILY_CONVERT && (sub == TO_BITS || sub == FROM_BITS) {
+                left
+            } else if family == FAMILY_UNARY && floats {
+                let code = match sub {
+                    UNARY_SQRT => VECTOR_FLOAT_SQRT,
+                    UNARY_NEG => VECTOR_FLOAT_NEG,
+                    UNARY_ABS => VECTOR_FLOAT_ABS,
+                    _ => return NO_VALUE,
+                };
+                m.record(code, left, 0, bits)
+            } else if b == NO_VALUE {
+                return NO_VALUE;
+            } else {
+                if family == FAMILY_SHIFT {
+                    let code = if sub == SHIFT_LEFT {
+                        VECTOR_SHL
+                    } else if sub == SHIFT_RIGHT {
+                        if op.elem == ELEM_I64 {
+                            VECTOR_SAR
+                        } else {
+                            VECTOR_SHR
+                        }
+                    } else {
+                        return NO_VALUE;
+                    };
+                    let mask = m.record(CONSTANT, wrapping_sub(bits, 1), 0, 0);
+                    let shift = m.record(AND, b, mask, QWORD_BITS);
+                    m.record(code, left, shift, bits)
+                } else if family == REPLACE {
+                    let index = op.constants.try_get(0).unwrap_or(NO_VALUE);
+                    if index >= op.lanes {
+                        return NO_VALUE;
+                    }
+                    let i = wrapping_sub(index, start);
+                    if i >= per {
+                        left
+                    } else {
+                        let raw = if floats {
+                            m.record(FLOAT_TO_BITS, b, 0, bits)
+                        } else {
+                            b
+                        };
+                        m.record(
+                            VECTOR_INSERT,
+                            left,
+                            raw,
+                            bits | wrapping_shl_u64(i, VECTOR_LANE_INDEX_SHIFT)
+                        )
+                    }
+                } else {
+                    let right = m.record(VECTOR_LOAD, b, offset, 0);
+                    if family == FAMILY_COMPARE {
+                        let cond = if floats {
+                            float_comparison(sub)
+                        } else {
+                            comparison(sub, op.elem == ELEM_I64)
+                        };
+                        if cond == NO_VALUE {
+                            return NO_VALUE;
+                        }
+                        m.record(
+                            if floats {
+                                VECTOR_FLOAT_COMPARE
+                            } else {
+                                VECTOR_INTEGER_COMPARE
+                            },
+                            left,
+                            right,
+                            bits | wrapping_shl_u64(cond, VECTOR_CONDITION_SHIFT)
+                        )
+                    } else if family == FAMILY_BINARY
+                        && !floats
+                        && (sub == OP_MIN || sub == OP_MAX)
+                    {
+                        let cond = comparison(
+                            if sub == OP_MIN { LT } else { GT },
+                            op.elem == ELEM_I64
+                        );
+                        let test = m.record(
+                            VECTOR_INTEGER_COMPARE,
+                            left,
+                            right,
+                            bits | wrapping_shl_u64(cond, VECTOR_CONDITION_SHIFT)
+                        );
+                        blend(test, left, right, inout m)
+                    } else if family == FAMILY_SELECT || family == MUL_ADD {
+                        let c = args.try_get(THIRD_ARG).unwrap_or(NO_VALUE);
+                        if c == NO_VALUE {
+                            return NO_VALUE;
+                        }
+                        let third = m.record(VECTOR_LOAD, c, offset, 0);
+                        if family == FAMILY_SELECT {
+                            blend(left, right, third, inout m)
+                        } else {
+                            m.record(
+                                if bits == DWORD_BITS {
+                                    VECTOR_FLOAT_FMA32
+                                } else {
+                                    VECTOR_FLOAT_FMA64
+                                },
+                                left,
+                                right,
+                                third
+                            )
+                        }
+                    } else if binary != NO_VALUE {
+                        let mode = if binary == VECTOR_XOR
+                            || binary == VECTOR_AND
+                            || binary == VECTOR_OR
+                        {
+                            0
+                        } else {
+                            bits
+                        };
+                        m.record(binary, left, right, mode)
+                    } else {
+                        return NO_VALUE;
+                    }
+                }
+            }
+        };
+        let _ = m.record(VECTOR_STORE, address, value, offset);
+    }
+    address
+}
+
+pub fn lower_vector(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    let pool = low.program.pool_row(low.program.op(inst.a));
+    if pool.kind != PoolKind::MakeVector {
+        return false;
+    }
+    let value = if m.aarch64 && low.ctx.names.spells(pool.label, in SVE_QUERY.as_bytes()) {
+        let args = ChunkSeq::new[u64]();
+        let lanes = runtime_call(RT_PROBE, NO_VALUE, in args, inout m, inout graph);
+        let zero = m.record(CONSTANT, 0, 0, 0);
+        m.record(COMPARE, lanes, zero, NOT_EQUAL)
+    } else if low.ctx.names.has_prefix(pool.label, in QUERY_PREFIX.as_bytes()) {
+        // The standalone targets advertise the baseline instruction set.
+        let enabled = low.ctx.names.spells(pool.label, in BASELINE_QUERY.as_bytes());
+        m.record(CONSTANT, if enabled { 1 } else { 0 }, 0, 0)
+    } else {
+        let mut text = ChunkSeq::new[u8]();
+        low.ctx.names.write(pool.label, inout text);
+        match lane_op(in text) {
+            Option::Some(op) => lower_lanes(in low, inst, in op, block, inout m, inout graph),
+            Option::None => return false,
+        }
+    };
+    value != NO_VALUE && m.define(add(m.arguments, w(inst.dest)), block, value)
+}
+
+const ELEM_U64: u64 = 2;
+const MASK_OPERAND: u64 = 2;
+const PAYLOAD_OPERAND: u64 = 3;
+
+pub fn lower_vector_memory(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph: CallGraph
+) -> Option[bool] {
+    let code = sequence_op(in low, inst);
+    if code != Option::Some(SequenceOp::VectorLoad)
+        && code != Option::Some(SequenceOp::VectorStore)
+    {
+        return Option::None;
+    }
+    let label = low.program.pool_row(low.program.op(inst.a)).label;
+    let mut text = ChunkSeq::new[u8]();
+    low.ctx.names.write(label, inout text);
+    match slice_op(in text) {
+        Option::Some(io) =>
+            Option::Some(emit_memory(in low, inst, block, io, inout m, inout graph)),
+        Option::None => Option::Some(false),
+    }
+}
+
+// Form an address only after intersecting the requested lanes with the
+// remaining length. An inactive lane uses a private, initialized scratch
+// word, including when the caller supplied an empty slice with a null base.
+fn emit_memory(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    io: SliceOp,
+    inout m: Function,
+    inout graph: CallGraph
+) -> bool {
+    let receiver = match sequence_argument(in low, inst, 0) {
+        Option::Some(arg) => arg,
+        Option::None => return false,
+    };
+    let kind = m.kind(receiver.value);
+    let view = kind == ScalarKind::ByteSlice || kind == ScalarKind::WordSlice;
+    let byte = kind == ScalarKind::ByteSlice || kind == ScalarKind::FixedSequence;
+    if (!view && kind != ScalarKind::WordSequence && kind != ScalarKind::FixedSequence)
+        || (byte && io.elem != ELEM_U8)
+        || (!byte && io.elem != ELEM_U64)
+    {
+        return false;
+    }
+    if !view && io.store != 0 && !m.sequence.owns(receiver.root) {
+        return false;
+    }
+    let count = low.program.op(add(inst.a, CALL_COUNT));
+    let predicated = count == PREDICATED_ARGS;
+    let width = elem_width(io.elem);
+    let bytes = wrapping_mul(width, io.lanes);
+    let dest = w(inst.dest);
+    if (io.store == 0 && m.vectors.slot(dest).bytes != bytes) || io.lanes == 0 {
+        return false;
+    }
+    let mut args = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let arg = match sequence_argument(in low, inst, i) {
+            Option::Some(arg) => arg,
+            Option::None => return false,
+        };
+        let operand_bytes = if predicated && i == MASK_OPERAND && io.scalable != Scalable::Fixed {
+            vector_lanes(bytes, BYTE_BITS)
+        } else {
+            bytes
+        };
+        if (i == MASK_OPERAND || (i == PAYLOAD_OPERAND && io.store != 0))
+            && m.vectors.slot(arg.value).bytes != operand_bytes
+        {
+            return false;
+        }
+        let value = m.read(add(m.arguments, arg.value), block);
+        if value == NO_VALUE {
+            return false;
+        }
+        args.push(value);
+    }
+    let src = u64_at(in args, 0);
+    let index = u64_at(in args, 1);
+    let zero = m.record(CONSTANT, 0, 0, 0);
+    let (data, length) = if view {
+        let header = m.record(LOAD, src, SLICE_BASE, QWORD_BITS);
+        let start = m.record(LOAD, src, SLICE_START, QWORD_BITS);
+        let requested = m.record(LOAD, src, SLICE_LENGTH, QWORD_BITS);
+        let nonnull = m.record(COMPARE, header, zero, NOT_EQUAL);
+        // An empty slice need not have a readable base. Its descriptor
+        // still has three readable words, which serve as the fallback.
+        let nonempty = m.record(COMPARE, requested, zero, NOT_EQUAL);
+        let readable = m.record(AND, nonnull, nonempty, QWORD_BITS);
+        let safe = m.record(SELECT, readable, header, src);
+        let total = m.record(LOAD, safe, SEQUENCE_LENGTH, QWORD_BITS);
+        let base = m.record(LOAD, safe, SEQUENCE_DATA, QWORD_BITS);
+        let ok = m.record(COMPARE, start, total, UNSIGNED_LESS_EQUAL);
+        let valid = m.record(AND, readable, ok, QWORD_BITS);
+        let remaining = m.record(SUB, total, start, QWORD_BITS);
+        let short = m.record(COMPARE, requested, remaining, UNSIGNED_LESS);
+        let bounded = m.record(SELECT, short, requested, remaining);
+        let len = m.record(SELECT, valid, bounded, zero);
+        let stride = m.record(CONSTANT, width, 0, 0);
+        let offset = m.record(MUL, start, stride, QWORD_BITS);
+        (m.record(ADD, base, offset, QWORD_BITS), len)
+    } else {
+        let len = m.record(LOAD, src, LENGTH_OFFSET, QWORD_BITS);
+        (m.record(ADD_IMMEDIATE, src, DATA_OFFSET, QWORD_BITS), len)
+    };
+    let remaining = available_lanes(index, length, zero, inout m);
+    let stride = m.record(CONSTANT, width, 0, 0);
+    let offset = m.record(MUL, index, stride, QWORD_BITS);
+    let base = m.record(ADD, data, offset, QWORD_BITS);
+    let buffer = if io.store == 0 {
+        m.vector_address(dest)
+    } else {
+        u64_at(in args, wrapping_sub(count, 1))
+    };
+    if io.scalable != Scalable::Fixed {
+        if io.scalable != Scalable::Sve2 || !predicated || !byte || io.masked == 0 {
+            return false;
+        }
+        let mut operands = ChunkSeq::new[u64]();
+        operands.push(base);
+        operands.push(remaining);
+        operands.push(u64_at(in args, MASK_OPERAND));
+        operands.push(u64_at(in args, PAYLOAD_OPERAND));
+        let code = if io.store == 0 { RT_LOAD } else { RT_STORE };
+        let slot = if io.store == 0 { buffer } else { NO_VALUE };
+        let result = runtime_call(code, slot, in operands, inout m, inout graph);
+        return result != NO_VALUE
+            && (io.store != 0 || m.define(add(m.arguments, dest), block, result));
+    }
+    if io.masked == 0 {
+        let needed = m.record(CONSTANT, io.lanes, 0, 0);
+        let fault = m.record(COMPARE, remaining, needed, UNSIGNED_LESS);
+        if !m.raise_index_fault(in low, fault) {
+            return false;
+        }
+        for i in 0..vector_lanes(bytes, CHUNK_BYTES) {
+            let at = wrapping_mul(i, CHUNK_BYTES);
+            let read = if io.store == 0 { base } else { buffer };
+            let write = if io.store == 0 { buffer } else { base };
+            let v = m.record(VECTOR_LOAD, read, at, 0);
+            let _ = m.record(VECTOR_STORE, write, v, at);
+        }
+    } else {
+        let mask = if predicated {
+            u64_at(in args, MASK_OPERAND)
+        } else {
+            NO_VALUE
+        };
+        let fill = args.try_get(PAYLOAD_OPERAND).unwrap_or(zero);
+        masked_transfer(
+            base,
+            remaining,
+            buffer,
+            io.lanes,
+            width,
+            mask,
+            fill,
+            io.store != 0,
+            inout m
+        );
+    }
+    io.store != 0 || m.define(add(m.arguments, dest), block, buffer)
+}

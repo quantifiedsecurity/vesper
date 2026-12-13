@@ -34,7 +34,10 @@ unsafe extern "C" {
     fn vesper_simd_scanner_object(aarch64: i64) -> i64;
     fn vesper_simd_vvec_binary(op: i64, n: i64, a: *mut u64, b: *mut u64, out: *mut u64) -> i64;
     fn vesper_simd_vvec_compare(op: i64, n: i64, a: *mut u64, b: *mut u64, bits: *mut u64) -> i64;
+    fn vesper_simd_vvec_fold(op: i64, n: i64, a: *mut u64) -> i64;
     fn vesper_simd_vvec_load_masked(src: *mut u64, bits: *mut u64, passthru: i64, n: i64, lanes: *mut u64) -> i64;
+    fn vesper_simd_vvec_mask_count(a: i64, b: i64, c: i64, d: i64) -> i64;
+    fn vesper_simd_vvec_mask_edge(a: i64, b: i64, c: i64, d: i64, last: i64) -> i64;
     fn vesper_simd_vvec_mask_zip(op: i64, lanes: i64, a: *mut u64, b: *mut u64) -> i64;
     fn vesper_simd_vvec_prefix_bits(n: i64, bits: *mut u64) -> i64;
     fn vesper_simd_vvec_reduce_xor(n: i64, a: *mut u64) -> i64;
@@ -109,6 +112,15 @@ pub fn vvec_compare(op: u64, n: u64, a: &[u8], b: &[u8], bits: &mut [u64]) -> ()
     { let _ = raw; }
 }
 
+/// Calls `vvec_fold` of the Vesper library `simd` (`vesper_simd_vvec_fold`).
+pub fn vvec_fold(op: u64, n: u64, a: &[u8]) -> u8 {
+    // SAFETY: `vesper_simd_vvec_fold` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(a, |view_a| unsafe { vesper_simd_vvec_fold(op as i64, n as i64, view_a) });
+    raw as u8
+}
+
 /// Calls `vvec_load_masked` of the Vesper library `simd` (`vesper_simd_vvec_load_masked`).
 pub fn vvec_load_masked(src: &[u8], bits: &[u64], passthru: u8, n: u64, lanes: &mut [u8]) -> () {
     // SAFETY: `vesper_simd_vvec_load_masked` has exactly this signature in the export ABI; every
@@ -116,6 +128,24 @@ pub fn vvec_load_masked(src: &[u8], bits: &[u64], passthru: u8, n: u64, lanes: &
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice(bits, |view_bits| vesper_port_abi::with_slice_mut(lanes, |view_lanes| unsafe { vesper_simd_vvec_load_masked(view_src, view_bits, passthru as i64, n as i64, view_lanes) })));
     { let _ = raw; }
+}
+
+/// Calls `vvec_mask_count` of the Vesper library `simd` (`vesper_simd_vvec_mask_count`).
+pub fn vvec_mask_count(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: `vesper_simd_vvec_mask_count` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simd_vvec_mask_count(a as i64, b as i64, c as i64, d as i64) };
+    raw as u64
+}
+
+/// Calls `vvec_mask_edge` of the Vesper library `simd` (`vesper_simd_vvec_mask_edge`).
+pub fn vvec_mask_edge(a: u64, b: u64, c: u64, d: u64, last: bool) -> u64 {
+    // SAFETY: `vesper_simd_vvec_mask_edge` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_simd_vvec_mask_edge(a as i64, b as i64, c as i64, d as i64, last as i64) };
+    raw as u64
 }
 
 /// Calls `vvec_mask_zip` of the Vesper library `simd` (`vesper_simd_vvec_mask_zip`).

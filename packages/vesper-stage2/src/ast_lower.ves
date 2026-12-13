@@ -14,7 +14,8 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{
-    Bounds, Generic, SOURCE_OFFSET_BITS, Variant, World, bounds_new, constructor, set_by_symbol
+    Bounds, Generic, SOURCE_OFFSET_BITS, Variant, World, bounds_new, constructor, profile_bits,
+    scalable_profile, SVE_SLOT, RVV_SLOT, set_by_symbol, vector_lanes
 };
 use @vesper/check-names-packages::{AssembledModule};
 use @vesper/place-ir::codes::{Lit, Pat};
@@ -24,7 +25,7 @@ use @vesper/place-ir-lower::ast::{
     call_arg_projected_word, hd_lit_tys, projected_path, PT_MUTABLE
 };
 use @vesper/place-ir-lower::lower::{wrapping_op};
-use @vesper/place-ir-lower::ops::{INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT};
+use @vesper/place-ir-lower::ops::{INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, vector_method};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use self::collect::{
@@ -40,6 +41,7 @@ use self::traits::{
     inst_at, inst_vars, normalize_associated, projection_owner, split_last_colon, thunk_at
 };
 use self::type_aliases::{Aliases, alias_type_or_mark};
+use self::vector_operand::{VECTOR_SHAPE_ARGS, VECTOR_PREDICATED_ARGS};
 
 const NONE64: u64 = 18446744073709551615;
 // The first high word outside the positive i128 range.
@@ -49,7 +51,8 @@ const PATTERN_FIELD_WORDS: u64 = 2;
 const COPY_FIELD_FLOOR: u8 = 1;
 const CONSTRUCTOR_VARIANT_MASK: u64 = 4294967295;
 const REST_FIELD_WORK_LIMIT: u64 = 1048576;
-const REST_TYPE_DEPTH_LIMIT: u64 = 128;
+const TYPE_DEPTH_LIMIT: u64 = 128;
+const PROFILE_TYPE_WORK_LIMIT: u64 = 1048576;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
@@ -106,7 +109,7 @@ fn rest_type_copy(
     depth: u64,
     inout remaining: u64
 ) -> bool {
-    if remaining == 0 || depth == REST_TYPE_DEPTH_LIMIT {
+    if remaining == 0 || depth == TYPE_DEPTH_LIMIT {
         return false;
     }
     remaining = wrapping_sub(remaining, 1);
@@ -348,6 +351,7 @@ struct LowerCtx {
     alias_error: bool,
     inst: u32,
     inst_vars: Vars,
+    isa_param: u32,
     inst_off: u64,
     // The first pass of the trait frontend leaves `x.eq(y)` and `x.hash()`
     // method calls for the checker to resolve.
@@ -361,6 +365,216 @@ fn span_off(in lc: LowerCtx, mod_idx: u64) -> u64 {
     } else {
         wrapping_shl_u64(mod_idx, 32)
     }
+}
+
+// Once P is concrete, the compact IR can use the ordinary Vec[T, N] and
+// Mask[T, N] encodings. No width is assumed for an unknown or scalable ISA.
+fn profile_lanes(inout lc: LowerCtx, profile: u32, elem: u32) -> u32 {
+    if scalable_profile(in lc.names, profile)
+        && lc.types.name(elem) == lc.world.k.u8_
+        && lc.types.arity(elem) == 0
+    {
+        let marker = if name_eq(in lc.names, profile, in "Sve2") {
+            SVE_SLOT
+        } else {
+            RVV_SLOT
+        };
+        let sym = lc.names.intern(in marker.as_bytes());
+        return lc.types.named0(sym);
+    }
+    let bits = profile_bits(in lc.names, profile);
+    let width = lc.world.k.elem_bits(lc.types.name(elem));
+    if bits == 0 || width == 0 || lc.types.arity(elem) != 0 {
+        if lc.inst != 0 || profile != lc.isa_param {
+            lc.traits.invalid_profile = true;
+        }
+        return NONE32;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    push_decimal(inout digits, vector_lanes(w(bits), w(width)));
+    let count = lc.names.intern(in digits.as_slice());
+    lc.types.named0(count)
+}
+
+fn profile_type(inout lc: LowerCtx, ty: u32) -> u32 {
+    let mut remaining = PROFILE_TYPE_WORK_LIMIT;
+    lower_profile_type(inout lc, ty, 0, inout remaining)
+}
+
+// An annotation can contain vectors inside tuples, type arguments or
+// function signatures. Rebuild only paths whose representation changes.
+fn lower_profile_type(inout lc: LowerCtx, ty: u32, depth: u64, inout remaining: u64) -> u32 {
+    if remaining == 0 || depth == TYPE_DEPTH_LIMIT {
+        lc.traits.invalid_profile = true;
+        return ty;
+    }
+    remaining = wrapping_sub(remaining, 1);
+    let node = lc.types.node(ty);
+    if node.kind == TyKind::Named {
+        if name_eq(in lc.names, node.name, in "VVec") {
+            let kind = lc.world.k.vec;
+            return profile_shape_type(inout lc, ty, kind);
+        }
+        if name_eq(in lc.names, node.name, in "VMask") {
+            let kind = lc.world.k.mask;
+            return profile_shape_type(inout lc, ty, kind);
+        }
+    } else if node.kind != TyKind::Tuple && node.kind != TyKind::Fn {
+        return ty;
+    }
+    if node.n == 0 && node.kind != TyKind::Fn {
+        return ty;
+    }
+    let next = wrapping_add(depth, 1);
+    let mut args = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let arg = lc.types.arg(ty, i);
+        let lowered = lower_profile_type(inout lc, arg, next, inout remaining);
+        changed = changed || arg != lowered;
+        args.push(lowered);
+        if node.kind == TyKind::Fn {
+            passes.push(lc.types.param_pass(ty, i));
+        }
+    }
+    let result = if node.kind == TyKind::Fn {
+        lower_profile_type(inout lc, node.r, next, inout remaining)
+    } else {
+        node.r
+    };
+    if !changed && result == node.r {
+        return ty;
+    }
+    lc.types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, node.r2, node.lit)
+}
+
+fn profile_shape_type(inout lc: LowerCtx, ty: u32, kind: u32) -> u32 {
+    if lc.types.arity(ty) != VECTOR_SHAPE_ARGS || lc.types.arity(lc.types.arg(ty, 0)) != 0 {
+        lc.traits.invalid_profile = true;
+        return ty;
+    }
+    let profile = lc.types.name(lc.types.arg(ty, 0));
+    let elem = lc.types.arg(ty, 1);
+    let lanes = profile_lanes(inout lc, profile, elem);
+    if lanes == NONE32 {
+        return ty;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    args.push(elem);
+    args.push(lanes);
+    lc.types.named(kind, in args)
+}
+
+// Normalize the callee and shape arguments together. A four-operand
+// masked access keeps its explicit predicate and passthrough in the IR.
+fn profile_call(
+    inout lc: LowerCtx,
+    callee: u64,
+    start: u64,
+    arity: u64,
+    operands: u64
+) -> (u64, u64) {
+    let mut ce = lc.ir.ex(callee);
+    if ce.kind != X_NAME {
+        return (start, arity);
+    }
+    let sym = n32(ce.a);
+    let vec = lc.names.has_prefix(sym, in "VVec::".as_bytes());
+    let mask = lc.names.has_prefix(sym, in "VMask::".as_bytes());
+    if !vec && !mask && (arity != 1 || !lc.names.contains(sym, in "::".as_bytes())) {
+        return (start, arity);
+    }
+    let (qual, op) = split_last_colon(inout lc.names, sym);
+    if qual == NONE32 {
+        return (start, arity);
+    }
+    let mut c = start;
+    let mut m = arity;
+    let mut name = NONE32;
+    if !vec && !mask {
+        let active = name_eq(in lc.names, op, in "active_mask");
+        if !active && !name_eq(in lc.names, op, in "lanes") {
+            return (start, arity);
+        }
+        if qual != lc.isa_param
+            && profile_bits(in lc.names, qual) == 0
+            && !name_eq(in lc.names, qual, in "Sve2")
+            && !name_eq(in lc.names, qual, in "Rvv1")
+        {
+            return (start, arity);
+        }
+        let bound = lc.inst_vars.get(qual);
+        let profile = if bound == NONE32 {
+            qual
+        } else {
+            lc.types.name(bound)
+        };
+        let elem = n32(lc.ir.x(start));
+        let lanes = profile_lanes(inout lc, profile, elem);
+        if lanes == NONE32 {
+            return (start, arity);
+        }
+        if active {
+            name = lc.names.intern(in "Mask::active".as_bytes());
+            c = lc.ir.xs.len();
+            lc.ir.xs.push(w(elem));
+            lc.ir.xs.push(w(lanes));
+            m = VECTOR_SHAPE_ARGS;
+        } else {
+            name = lc.names.intern(in "Mask::count".as_bytes());
+            c = 0;
+            m = 0;
+        }
+    } else {
+        let io = vec
+            && (name_eq(in lc.names, op, in "load_masked")
+                || name_eq(in lc.names, op, in "store_masked"));
+        let shaped = (vec
+            && (name_eq(in lc.names, op, in "splat")
+                || name_eq(in lc.names, op, in "from")
+                || name_eq(in lc.names, op, in "lanes")))
+            || (mask
+                && (name_eq(in lc.names, op, in "active")
+                    || name_eq(in lc.names, op, in "in_bounds")));
+        if (io && operands != VECTOR_PREDICATED_ARGS)
+            || (shaped && arity != VECTOR_SHAPE_ARGS)
+            || (!shaped && arity != 0)
+            || (vec
+                && (name_eq(in lc.names, op, in "load") || name_eq(in lc.names, op, in "store")))
+        {
+            lc.traits.invalid_profile = true;
+            return (start, arity);
+        }
+        if arity == VECTOR_SHAPE_ARGS {
+            let profile = lc.types.name(n32(lc.ir.x(start)));
+            let elem = n32(lc.ir.x(wrapping_add(start, 1)));
+            let lanes = profile_lanes(inout lc, profile, elem);
+            if lanes == NONE32 {
+                return (start, arity);
+            }
+            c = lc.ir.xs.len();
+            lc.ir.xs.push(w(elem));
+            lc.ir.xs.push(w(lanes));
+        }
+        let path = vector_method(in lc.names, mask, op);
+        name = if path.as_bytes().len() != 0 {
+            lc.names.intern(in path.as_bytes())
+        } else if name_eq(in lc.names, sym, in "VVec::lanes") {
+            m = 0;
+            c = 0;
+            lc.names.intern(in "Mask::count".as_bytes())
+        } else {
+            let mut buf = ChunkSeq::new[u8]();
+            for i in 1..lc.names.size(sym) {
+                buf.push(lc.names.byte(sym, i));
+            }
+            lc.names.intern(in buf.as_slice())
+        };
+    }
+    ce.a = w(name);
+    let _ = lc.ir.exs.try_set(callee, ce);
+    (c, m)
 }
 
 // Apply the instance arguments, then resolve projections at the source site.
@@ -378,13 +592,14 @@ fn inst_ty(inout lc: LowerCtx, ty: u32, mod_idx: u64, start: u32) -> u32 {
         inout lc.alias_error
     );
     let span = wrapping_shl_u64(mod_idx, 32) | w(start);
-    normalize_associated(
+    let resolved = normalize_associated(
         in lc.traits,
         in lc.names,
         inout lc.types,
         instantiated,
         ProjectionSite { span: span, conf: lc.projection_conf }
-    )
+    );
+    profile_type(inout lc, resolved)
 }
 
 fn sym(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, sym_id: u32) -> u32 {
@@ -1444,6 +1659,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             }
             push_xs(inout lc, in args)
         };
+        let (c0, m) = profile_call(inout lc, callee, c0, m, n);
         let iclass: u64 = match lc.ir.exs.try_get(callee) {
             Option::Some(ce) => if ce.kind == X_NAME {
                 intrinsic_class(in lc.names, n32(ce.a))
@@ -2153,6 +2369,7 @@ pub fn build_ir_ast_traits(
         alias_error: prog_alias_error,
         inst: 0,
         inst_vars: vars_new(),
+        isa_param: NONE32,
         inst_off: 0,
         plain_methods: plain
     };
@@ -2253,6 +2470,23 @@ pub fn build_ir_ast_traits(
             lc.alias_bound = alias_bound(in prog_fn_generics, f.ga, f.gn, lc.types.infer);
         }
         lc.inst_vars = inst_vars(in lc.mono, f.inst);
+        let isa = u32_at(in lc.traits.isa_params, w(origin));
+        lc.isa_param = if isa == 0 {
+            NONE32
+        } else {
+            wrapping_sub(isa, 1)
+        };
+        if isa != 0 && f.inst != 0 {
+            let ty = lc.inst_vars.get(lc.isa_param);
+            if ty == NONE32
+                || lc.types.kind(ty) != TyKind::Named
+                || lc.types.arity(ty) != 0
+                || (profile_bits(in lc.names, lc.types.name(ty)) == 0
+                    && !scalable_profile(in lc.names, lc.types.name(ty)))
+            {
+                lc.traits.invalid_profile = true;
+            }
+        }
         lc.inst_off = wrapping_shl_u64(
             wrapping_add(mods.len(), widen_u64(f.inst)),
             SOURCE_OFFSET_BITS
@@ -2280,12 +2514,13 @@ pub fn build_ir_ast_traits(
                             Option::None => (0, 0),
                         }
                     };
+                    let ty = profile_type(inout lc, pm.ty);
                     lc.ir.pms.push(Pm {
                         name: pm.name,
                         pass: pm.pass,
                         proj_start: start,
                         proj_count: count,
-                        ty: pm.ty,
+                        ty: ty,
                         s0: widen_u64(pm.start),
                         s1: widen_u64(pm.end)
                     });
@@ -2341,6 +2576,7 @@ pub fn build_ir_ast_traits(
             }
         }
         let fidx = lc.ir.fns.len();
+        let result = profile_type(inout lc, f.result);
         lc.ir.fns.push(FnR {
             key: f.name,
             name: f.name,
@@ -2350,7 +2586,7 @@ pub fn build_ir_ast_traits(
             body: body_id,
             param_start: pa,
             param_count: widen_u64(f.pn),
-            result: f.result,
+            result: result,
             effects: f.effects,
             generic_start: ga,
             generic_count: widen_u64(f.gn),

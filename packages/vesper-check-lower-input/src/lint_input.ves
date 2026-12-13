@@ -17,8 +17,12 @@ use @vesper/ast::merge::{ast_merge};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode, Types};
 use @vesper/check-data::util::{n32, w};
-use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
+use @vesper/check-data::world::{
+    BASELINE_BITS, BITS_PER_BYTE, RVV_PROFILE, SVE_PROFILE, Bounds, bounds_new, mode_of,
+    profile_bits, scalable_profile
+};
 use @vesper/place-ir::{FnRow, Op, Program};
+use @vesper/place-ir::vector::{Scalable, elem_width, lane_op, slice_op};
 use @vesper/place-ir-lower::lower::{L};
 use self::effects::{call_key, sorted_calls};
 use self::lint_surface::{
@@ -961,11 +965,85 @@ fn put_effect_arguments(
     true
 }
 
+const ISA_CAPABILITY: Str = "Isa";
+
+// Prefer the narrowest declared profile satisfying the operation.
+// An ISA probe does not consume a capability.
+fn vector_action(inout f: Facts, in l: L, in a: Ast, effects: u32, at: u64, seq: bool) -> bool {
+    if effects == none() {
+        return true;
+    }
+    let label = l.program.pool_row(l.program.op(at)).label;
+    let text = ctx_text(in l.ctx.names, label);
+    let (bytes, profile): (u64, u8) = if seq {
+        match slice_op(in text) {
+            Option::Some(io) => (wrapping_mul(io.lanes, elem_width(io.elem)), io.scalable),
+            Option::None => return true,
+        }
+    } else {
+        match lane_op(in text) {
+            Option::Some(op) => (wrapping_mul(op.lanes, elem_width(op.elem)), op.scalable),
+            Option::None => return true,
+        }
+    };
+    let row = lint_effects_node(in a, effects);
+    let mut rank = NONE64;
+    let mut witness = none();
+    for i in 0..list_len(in a, row.instances) {
+        let e = lint_effect_node(in a, list_at(in a, row.instances, i));
+        if list_len(in a, e.args) != 1 || e.label != none() {
+            continue;
+        }
+        let name = name_text(in a, e.name);
+        if !lint_bytes_eq(in name.as_bytes(), in ISA_CAPABILITY.as_bytes()) {
+            continue;
+        }
+        let arg = list_at(in a, e.args, 0);
+        let t = type_at(in a, arg);
+        if t.kind != TYPE_NAMED {
+            continue;
+        }
+        let p = name_text(in a, t.a);
+        let sym = l.ctx.names.lookup(in p.as_bytes());
+        if sym == NONE32 {
+            continue;
+        }
+        let width = w(profile_bits(in l.ctx.names, sym) / BITS_PER_BYTE);
+        let matches = (profile == Scalable::Sve2
+            && lint_bytes_eq(in p.as_bytes(), in SVE_PROFILE.as_bytes()))
+            || (profile == Scalable::Rvv1
+                && lint_bytes_eq(in p.as_bytes(), in RVV_PROFILE.as_bytes()));
+        if matches || (profile == Scalable::Fixed && width >= bytes && width < rank) {
+            rank = width;
+            witness = arg;
+        } else if witness == none()
+            && profile == Scalable::Fixed
+            && bytes == w(BASELINE_BITS / BITS_PER_BYTE)
+            && scalable_profile(in l.ctx.names, sym)
+        {
+            witness = arg;
+        }
+    }
+    if witness == none() {
+        return true;
+    }
+    f.acts.words.push(ACTION_PERFORM);
+    f.acts.words.push(0);
+    put_text(inout f.acts, in ISA_CAPABILITY.as_bytes());
+    f.acts.words.push(1);
+    if !put_parse_type(inout f.acts, in a, witness, 0) {
+        return false;
+    }
+    count_action(inout f);
+    true
+}
+
 fn put_actions(
     inout f: Facts,
     inout l: L,
     in a: Ast,
     fi: u64,
+    effects: u32,
     in calls: ChunkSeq[u64],
     in call_vars: ChunkSeq[u32],
     in table: CallTable,
@@ -988,7 +1066,11 @@ fn put_actions(
                 put_perform_fail_named(inout f, in RUNTIME_NAME);
             }
             let at = inst.a;
-            if inst.op == Op::Call {
+            if inst.op == Op::Vector || inst.op == Op::Seq {
+                if !vector_action(inout f, in l, in a, effects, at, inst.op == Op::Seq) {
+                    return false;
+                }
+            } else if inst.op == Op::Call {
                 let callee = n32(l.program.op(at));
                 let text = ctx_text(in l.ctx.names, callee);
                 if lists_name(in user_names.as_slice(), in text.as_slice()) {
@@ -1430,6 +1512,7 @@ fn encode_module(in a: Ast, inout w: LintWorld, in builtins: ChunkSeq[u8]) -> Li
             inout w.l,
             in a,
             fi,
+            node.effects,
             in w.calls,
             in w.call_vars,
             in table,

@@ -1860,6 +1860,7 @@ pub(crate) fn instances_for_roots(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryEffects {
     Handled,
+    HostIsa(crate::vector::Profile),
     FailOnly,
     CapabilityOrFail,
     TraceHost,
@@ -1960,6 +1961,12 @@ fn compile_entry_with_templates<M: Module>(
     let _inputs = crate::swap_input::open(world);
     let entry_fn = world.functions.get(entry).ok_or("unknown entry")?;
     world.contracts.check_entry(entry)?;
+    // Only the host dispatcher grants this capability. Check the actual
+    // JIT flags as well as the profile named by the checked entry.
+    let isa_ok = matches!(entry_effects, EntryEffects::HostIsa(p)
+        if (crate::vector::isa_enabled(m.isa(), p) || (p.is_scalable() && crate::vector::host_enabled(p)))
+            && entry_fn.effects.tail.is_none()
+            && matches!(entry_fn.effects.instances.as_slice(), [effect] if crate::vector::profile_of(effect) == Some(p)));
     // Foreign capabilities are granted by the package's `.vsys` import.
     let trace_ok = entry_effects == EntryEffects::TraceHost
         && crate::trace_effects::active(world)
@@ -1984,6 +1991,7 @@ fn compile_entry_with_templates<M: Module>(
             && entry_fn.effects.tail.is_none()
             && capability_only(entry_fn))
         && !trace_ok
+        && !isa_ok
     {
         return Err("native entry must handle all effects".into());
     }
@@ -2912,6 +2920,13 @@ fn define_instances_observed_with_trace<M: Module>(
 pub fn jit(world: &World, entry: &str) -> Result<crate::runtime::Value, String> {
     jit_with_options(world, entry, true)
 }
+pub(crate) fn jit_simd(
+    world: &World,
+    entry: &str,
+    profile: crate::vector::Profile,
+) -> Result<crate::runtime::Value, String> {
+    jit_run_entry(world, entry, true, EntryEffects::HostIsa(profile))
+}
 pub fn jit_with_options(
     world: &World,
     entry: &str,
@@ -2954,7 +2969,17 @@ impl WordFunction {
     /// parameter and the result must have an eight-byte native lane or be
     /// an `in` aggregate, and the row must be empty.
     pub fn compile(world: &World, entry: &str, optimize: bool) -> Result<Self, String> {
-        Self::compile_with(world, entry, optimize, false)
+        Self::compile_with(world, entry, optimize, Some(EntryEffects::Handled))
+    }
+    /// The SIMD boundary validates each argument and supplies a leading
+    /// result slot when the native signature returns a tuple.
+    pub(crate) fn compile_simd(
+        world: &World,
+        entry: &str,
+        profile: crate::vector::Profile,
+        optimize: bool,
+    ) -> Result<Self, String> {
+        Self::compile_with(world, entry, optimize, Some(EntryEffects::HostIsa(profile)))
     }
     /// [`Self::compile`] for an entry whose row holds only foreign
     /// (`.vsys`) effects, under the foreign-call plan
@@ -2964,29 +2989,33 @@ impl WordFunction {
         entry: &str,
         optimize: bool,
     ) -> Result<Self, String> {
-        Self::compile_with(world, entry, optimize, true)
+        Self::compile_with(world, entry, optimize, None)
     }
     fn compile_with(
         world: &World,
         entry: &str,
         optimize: bool,
-        foreign: bool,
+        effects: Option<EntryEffects>,
     ) -> Result<Self, String> {
         let f = world.functions.get(entry).ok_or("unknown entry")?;
-        let effects_ok = if foreign {
-            f.effects
+        let effects_ok = match effects {
+            None => f
+                .effects
                 .instances
                 .iter()
-                .all(|e| crate::ffi_lowering::is_foreign_effect(&e.name))
-        } else {
-            f.effects.instances.is_empty()
+                .all(|e| crate::ffi_lowering::is_foreign_effect(&e.name)),
+            Some(EntryEffects::HostIsa(p)) => matches!(f.effects.instances.as_slice(),
+                [effect] if crate::vector::profile_of(effect) == Some(p)),
+            _ => f.effects.instances.is_empty(),
         };
-        if !effects_ok || f.effects.tail.is_some() || f.params.len() > MAX_WORD_FUNCTION_ARGS {
+        let aggregate = Layout::of(world, &f.result)?.aggregate();
+        let arity = f.params.len() + usize::from(aggregate);
+        if !effects_ok || f.effects.tail.is_some() || arity > MAX_WORD_FUNCTION_ARGS {
             return Err(format!(
                 "a word function takes at most {MAX_WORD_FUNCTION_ARGS} words and has no effects"
             ));
         }
-        if Layout::of(world, &f.result)?.aggregate() {
+        if aggregate && !matches!(effects, Some(EntryEffects::HostIsa(_))) {
             return Err("a word function returns one word".into());
         }
         let mut flags = settings::builder();
@@ -3016,12 +3045,12 @@ impl WordFunction {
             None,
             None,
             CodegenOptions::default(),
-            EntryEffects::Handled,
+            effects.unwrap_or(EntryEffects::Handled),
             DefinitionLinkage::Jit,
             &BTreeMap::new(),
         )?;
         let sig = signature(&m, world, f)?;
-        if sig.params.len() != f.params.len()
+        if sig.params.len() != arity
             || sig.returns.len() != 1
             || sig
                 .params
@@ -3037,7 +3066,7 @@ impl WordFunction {
         Ok(Self {
             _module: m,
             code,
-            arity: f.params.len(),
+            arity,
         })
     }
     /// Calls the function with `args` (one word per parameter).
@@ -3121,6 +3150,10 @@ pub(crate) fn jit_runtime_symbols(
     }
     symbols.extend(crate::tiled::native_runtime::symbols());
     symbols.extend(crate::seq::native_runtime::symbols());
+    symbols.push((
+        vesper_simd::vvec::runtime::SYMBOL,
+        vesper_simd::vvec::runtime::vesper_scalable_u8 as *const u8,
+    ));
     symbols.extend(crate::fip::native_runtime::symbols());
     symbols.extend(crate::atomics::workers::symbols());
     symbols
@@ -3249,12 +3282,16 @@ fn jit_run_entry(
             }
         }
     };
+    finish_jit_call()?;
+    Ok(value)
+}
+
+pub(crate) fn finish_jit_call() -> Result<(), String> {
     let sequences = crate::seq::native_runtime::finish();
     crate::regions::native_runtime::finish().map_err(|e| format!("native region fault: {e}"))?;
     crate::tiled::native_runtime::finish().map_err(|e| format!("native tiled fault: {e}"))?;
     crate::fip::native_runtime::finish();
-    sequences?;
-    Ok(value)
+    sequences
 }
 pub fn object(world: &World, entry: &str) -> Result<(Vec<u8>, String), String> {
     object_for_target(world, entry, None)
