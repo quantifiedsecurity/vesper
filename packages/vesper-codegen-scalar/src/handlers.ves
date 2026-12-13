@@ -218,6 +218,82 @@ pub fn read_handler_facts(
     facts
 }
 
+fn swap_pool_entry(inout pools: ChunkSeq[u64], inout order: ChunkSeq[u64], a: u64, b: u64) {
+    let pa = u64_at(in pools, a);
+    let pb = u64_at(in pools, b);
+    let oa = u64_at(in order, a);
+    let ob = u64_at(in order, b);
+    let _ok0 = pools.try_set(a, pb);
+    let _ok1 = pools.try_set(b, pa);
+    let _ok2 = order.try_set(a, ob);
+    let _ok3 = order.try_set(b, oa);
+}
+
+fn pool_less(in pools: ChunkSeq[u64], in order: ChunkSeq[u64], a: u64, b: u64) -> bool {
+    let pa = u64_at(in pools, a);
+    let pb = u64_at(in pools, b);
+    pa < pb || (pa == pb && u64_at(in order, a) < u64_at(in order, b))
+}
+
+fn sift_pool_down(inout pools: ChunkSeq[u64], inout order: ChunkSeq[u64], root_in: u64, len: u64) {
+    let mut root = root_in;
+    loop {
+        let left = inc(wrapping_mul(root, 2));
+        if left >= len {
+            break;
+        }
+        let mut largest = root;
+        if pool_less(in pools, in order, largest, left) {
+            largest = left;
+        }
+        let right = inc(left);
+        if right < len && pool_less(in pools, in order, largest, right) {
+            largest = right;
+        }
+        if largest == root {
+            break;
+        }
+        swap_pool_entry(inout pools, inout order, root, largest);
+        root = largest;
+    }
+}
+
+fn sort_pool_index(inout pools: ChunkSeq[u64], inout order: ChunkSeq[u64]) {
+    let len = pools.len();
+    if len <= 1 {
+        return;
+    }
+    let half = len / 2;
+    for rev in 0..half {
+        let start = wrapping_sub(wrapping_sub(half, 1), rev);
+        sift_pool_down(inout pools, inout order, start, len);
+    }
+    for rev in 0..wrapping_sub(len, 1) {
+        let end = wrapping_sub(wrapping_sub(len, 1), rev);
+        swap_pool_entry(inout pools, inout order, 0, end);
+        sift_pool_down(inout pools, inout order, 0, end);
+    }
+}
+
+fn find_pool_index(in pools: ChunkSeq[u64], in order: ChunkSeq[u64], pool: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = pools.len();
+    let mut found = NONE64;
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) / 2);
+        let p = u64_at(in pools, mid);
+        if p == pool {
+            found = u64_at(in order, mid);
+            hi = mid;
+        } else if p < pool {
+            lo = inc(mid);
+        } else {
+            hi = mid;
+        }
+    }
+    found
+}
+
 // A graph word of the facts: the program index, or with `named` (Stage 2's
 // facts) its name's symbol, which `read_pool_handler_facts` resolves.
 fn read_graph(inout reader: Reader, in bytes: Slice[u8], inout names: Names, named: bool) -> u64 {
@@ -344,10 +420,13 @@ pub fn read_pool_handler_facts(
     let n = reader.word(in bytes);
     let mut keyed: ChunkSeq[HandlerRow] = ChunkSeq::new[HandlerRow]();
     let mut pools: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pool_order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..n {
         pools.push(reader.word(in bytes));
+        pool_order.push(k);
         keyed.push(read_row(inout reader, in bytes, inout names, inout facts, true));
     }
+    sort_pool_index(inout pools, inout pool_order);
     // The graphs by their names' symbols.
     let mut by_name: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for fi in 0..program.fn_count() {
@@ -386,13 +465,12 @@ pub fn read_pool_handler_facts(
                     continue;
                 }
                 let pool = program.op(add(i.a, HANDLE_POOL));
-                let mut found = handler_row_none();
-                for k in 0..pools.len() {
-                    if u64_at(in pools, k) == pool {
-                        found = keyed.try_get(k).unwrap_or(handler_row_none());
-                        break;
-                    }
-                }
+                let k = find_pool_index(in pools, in pool_order, pool);
+                let found = if k != NONE64 {
+                    keyed.try_get(k).unwrap_or(handler_row_none())
+                } else {
+                    handler_row_none()
+                };
                 facts.rows.push(found);
                 count = inc(count);
             }
