@@ -84,6 +84,14 @@ const NOT_A_VIEW: u32 = 0;
 const READ_PASS_AT: u64 = 2;
 const PATH_FIELD_BYTE: u8 = 46;
 const PATH_INDEX_BYTE: u8 = 91;
+// A numbered slot name is `$slot`, digits, `_`, then the source name.
+const SLOT_PREFIX_LEN: u64 = 5;
+const BYTE_DOLLAR: u8 = 36;
+const BYTE_S: u8 = 115;
+const BYTE_L: u8 = 108;
+const BYTE_O: u8 = 111;
+const BYTE_T: u8 = 116;
+const BYTE_UNDERSCORE: u8 = 95;
 
 // The `Bind` instructions that bind an element view.
 pub struct ViewBinds {
@@ -121,44 +129,158 @@ fn ends_with_some(in names: Names, sym: u32) -> bool {
         && names.byte(sym, add(at, 3)) == SOME_BYTE_3
 }
 
-// Whether `place` is `root` or a field or element path below it.
-fn rooted(in names: Names, place: u32, root: u32) -> bool {
-    if place == root {
-        return true;
-    }
-    let size = names.size(root);
-    if names.size(place) <= size {
+// Whether `place` is the name `root` spells from its byte `skip` on, or a
+// field or element path below it.
+fn rooted(in names: Names, place: u32, root: u32, skip: u64) -> bool {
+    let size = wrapping_sub(names.size(root), skip);
+    if names.size(place) < size {
         return false;
     }
     for i in 0..size {
-        if names.byte(place, i) != names.byte(root, i) {
+        if names.byte(place, i) != names.byte(root, add(skip, i)) {
             return false;
         }
+    }
+    if names.size(place) == size {
+        return true;
     }
     let next = names.byte(place, size);
     next == PATH_FIELD_BYTE || next == PATH_INDEX_BYTE
 }
 
-// Whether function `fi` writes to `name` or passes it `inout`: a view that is
-// only read needs no alias of its element.
-fn written_through(in program: Program, in names: Names, fi: u64, name: u32) -> bool {
+// The byte where the source name of the slot name `sym` starts
+// (`$slot12_view` -> `view`), or 0 when `sym` is not a numbered slot name.
+fn source_name_at(in names: Names, sym: u32) -> u64 {
+    let size = names.size(sym);
+    if size <= SLOT_PREFIX_LEN {
+        return 0;
+    }
+    if names.byte(sym, 0) != BYTE_DOLLAR
+        || names.byte(sym, 1) != BYTE_S
+        || names.byte(sym, 2) != BYTE_L
+        || names.byte(sym, 3) != BYTE_O
+        || names.byte(sym, 4) != BYTE_T
+    {
+        return 0;
+    }
+    let mut at = SLOT_PREFIX_LEN;
+    while at < size && names.byte(sym, at) >= DIGIT_ZERO && names.byte(sym, at) <= DIGIT_NINE {
+        at = inc(at);
+    }
+    if at == SLOT_PREFIX_LEN || at >= size || names.byte(sym, at) != BYTE_UNDERSCORE {
+        return 0;
+    }
+    inc(at)
+}
+
+// Whether function `fi` writes to the name `root` (from its byte `skip`) or
+// passes it `inout`.
+fn writes_name(in program: Program, in names: Names, fi: u64, root: u32, skip: u64) -> bool {
     let f = program.function(fi);
     for bi in f.b0..add(f.b0, f.bc) {
         let b = program.block(bi);
         for ii in b.i0..add(b.i0, b.ic) {
             let inst = program.inst(ii);
-            if inst.op == Op::Write && rooted(in names, n32(program.op(inst.a)), name) {
+            if inst.op == Op::Write && rooted(in names, n32(program.op(inst.a)), root, skip) {
                 return true;
             }
             if inst.op == Op::Read
-                && n32(program.op(inst.a)) == name
                 && program.op(add(inst.a, READ_PASS_AT)) == widen_u64(TyPass::Inout)
+                && rooted(in names, n32(program.op(inst.a)), root, skip)
             {
                 return true;
             }
         }
     }
     false
+}
+
+// The decimal number that ends `sym` after `skip` underscore-separated
+// numbers (`$handler_body_173_233`: 233 for 0, 173 for 1), or `MISSING_DECL`.
+fn trailing_number(in names: Names, sym: u32, skip: u64) -> u64 {
+    let mut end = names.size(sym);
+    let mut seen: u64 = 0;
+    loop {
+        let mut at = end;
+        while at > 0
+            && names.byte(sym, wrapping_sub(at, 1)) >= DIGIT_ZERO
+            && names.byte(sym, wrapping_sub(at, 1)) <= DIGIT_NINE
+        {
+            at = wrapping_sub(at, 1);
+        }
+        if at == end {
+            return MISSING_DECL;
+        }
+        if seen == skip {
+            let mut value: u64 = 0;
+            for i in at..end {
+                let digit = widen_u64(wrapping_sub(names.byte(sym, i), DIGIT_ZERO));
+                value = add(wrapping_mul(value, DECIMAL_BASE), digit);
+            }
+            return value;
+        }
+        if at == 0 || names.byte(sym, wrapping_sub(at, 1)) != BYTE_UNDERSCORE {
+            return MISSING_DECL;
+        }
+        end = wrapping_sub(at, 1);
+        seen = inc(seen);
+    }
+}
+
+// Whether a function lifted out of the span `s0..s1` of function `fi`
+// (a handler body, handler clause) writes the source name `source` of the
+// slot name `name` that `bind` of `fi` introduces.
+fn lifted_write(
+    in program: Program,
+    in names: Names,
+    fi: u64,
+    bind: u64,
+    name: u32,
+    source: u64
+) -> bool {
+    let f = program.function(fi);
+    for bi in f.b0..add(f.b0, f.bc) {
+        let b = program.block(bi);
+        for ii in b.i0..add(b.i0, b.ic) {
+            let inst = program.inst(ii);
+            if inst.op != Op::Handle || ii < bind {
+                continue;
+            }
+            for fj in 0..program.fn_count() {
+                let lifted = program.function(fj).name;
+                if fj == fi || names.byte(lifted, 0) != BYTE_DOLLAR {
+                    continue;
+                }
+                let end = trailing_number(in names, lifted, 0);
+                let start = trailing_number(in names, lifted, 1);
+                if start != MISSING_DECL
+                    && end != MISSING_DECL
+                    && start >= inst.s0
+                    && end <= inst.s1
+                    && writes_name(in program, in names, fj, name, source)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether the binding `name`, introduced by instruction `bind` of function
+// `fi`, is written through: a view that is only read needs no alias of its
+// element. A handler body or clause is lifted into a function of its own that
+// refers to the binding by its source name, so the functions lifted out of
+// the handlers that follow the binding are scanned for that name too.
+fn written_through(in program: Program, in names: Names, fi: u64, bind: u64, name: u32) -> bool {
+    if writes_name(in program, in names, fi, name, 0) {
+        return true;
+    }
+    let source = source_name_at(in names, name);
+    if source == 0 {
+        return false;
+    }
+    lifted_write(in program, in names, fi, bind, name, source)
 }
 
 // The element-view binds of `p` (`Op::Bind { Some(x), value }` where `value`
@@ -226,7 +348,7 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
                     continue;
                 }
                 let name = n32(program.op(add(payload, PAYLOAD_NAME_AT)));
-                if !written_through(in program, in names, fi, name) {
+                if !written_through(in program, in names, fi, ii, name) {
                     continue;
                 }
                 rows.push(base);

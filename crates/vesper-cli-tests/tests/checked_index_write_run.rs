@@ -68,3 +68,54 @@ fn a_checked_index_assignment_through_an_inout_slice_writes_the_element() {
     }\n";
     assert_eq!(run(source), "42");
 }
+
+#[test]
+fn a_write_inside_an_effect_handler_body_reaches_the_element() {
+    let source = "fn main() -> u64 {\n\
+        let mut xs = ChunkSeq::new[u64]();\n\
+        xs.push(1);\n\
+        match xs.try_get_mut(0) {\n\
+            Option::Some(v) => {\n\
+                let _ = handle Fail[u64] in {\n\
+                    v = 42;\n\
+                    0u64\n\
+                } with {\n\
+                    return r => r,\n\
+                    raise(_, _) => 1u64,\n\
+                };\n\
+            },\n\
+            Option::None => {},\n\
+        }\n\
+        xs[? 0] ?? 9u64\n\
+    }\n";
+    assert_eq!(run(source), "42");
+}
+
+#[test]
+fn a_copy_of_an_element_is_not_aliased_by_an_unrelated_handler_write() {
+    let source = "fn other() -> u64 {\n\
+        let mut v: u64 = 0;\n\
+        let _ = handle Fail[u64] in {\n\
+            v = 3;\n\
+            0u64\n\
+        } with {\n\
+            return r => r,\n\
+            raise(_, _) => 1u64,\n\
+        };\n\
+        v\n\
+    }\n\
+    fn main() -> u64 {\n\
+        let mut xs = ChunkSeq::new[u64]();\n\
+        xs.push(1);\n\
+        let mut got: u64 = 0;\n\
+        match xs.try_get(0) {\n\
+            Option::Some(v) => {\n\
+                xs[? 0] = 2;\n\
+                got = v;\n\
+            },\n\
+            Option::None => {},\n\
+        }\n\
+        wrapping_add(wrapping_mul(got, 100), other())\n\
+    }\n";
+    assert_eq!(run(source), "103");
+}
