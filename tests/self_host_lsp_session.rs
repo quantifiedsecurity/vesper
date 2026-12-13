@@ -2567,6 +2567,28 @@ fn code_lenses_match_rust() {
     ] {
         sweep.compare(json!({}), 0, &docs, "textDocument/codeLens", params);
     }
+    // Damaged / parse-error buffers also answer `[]` without declining.
+    for (n, damaged) in [
+        "fn broken( -> {\n",
+        "fn main() -> u64 { 1 }\nfn damaged(",
+        "fn f() -> u64 { 0 }\nstruct {",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let docs = [Open {
+            uri: "file:///damaged.ves",
+            version: 1 + n as i64,
+            text: damaged,
+        }];
+        sweep.compare(
+            json!({}),
+            0,
+            &docs,
+            "textDocument/codeLens",
+            json!({"textDocument":{"uri":"file:///damaged.ves"}}),
+        );
+    }
     sweep.report("code lenses");
     assert!(
         sweep.results >= MIN_LENS_ANSWERS && sweep.nonempty >= MIN_LENS_NONEMPTY,
