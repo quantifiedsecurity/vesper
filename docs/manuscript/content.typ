@@ -285,15 +285,17 @@ These six invariants describe the intended lookahead properties; the current pro
 + Effect declarations state whether handlers may abort (`effect Fail[E]`, binding `affine` continuations) or must resume (`linear effect Storage`, binding `linear` continuations). Clauses written `eff [...]` attach optional lexical labels and `@` pomonoid resource grades (`eff [scratch: Region @ <= 64 * count, Stack @ <= 512 | r]`).
 + User-defined syntactic sugar (`sugar`, #link(<ch-6-sugar>)[Section 7.5]) extends surface notation without changing parser tables on `import`. Stage 1 parses three *Phrase Skeleton* slots whose two-token lookahead sets (`FIRST_2`) stay disjoint from core expressions: clause, block-tail, and item forms (`LowerIdent` followed by `let`, a pass-mode keyword, a literal, another identifier, or a spaced `'{'`, avoiding `PostfixOp`'s `'(' | '[' | '.' | '?'`); lexically tiered operators (`'|>' | '|?>'` at pipeline precedence, and `.`-prefixed symbolic operators such as `.+`, `.*`, and `.==` whose precedence comes from the glyph after `.`); and tagged delimited literals (`TagIdent`, a `LowerIdent` touching `'"'` or `'{'` with no space, distinct from `UpperIdent '{'` struct literals). The disambiguation rules for these slots follow the grammar.
 
-=== 2.2 Proposed Surface Grammar (Incomplete EBNF)
+=== 2.2 Normative LL(2) Surface Grammar
 <ch-2-2>
+
+The normative surface grammar below is machine-verified to be unambiguous LL(2) (zero `FIRST_2`/`FOLLOW_2` conflicts, zero undefined, unreachable, or unproductive nonterminals) by `crates/vesper-syntax/src/ll2_grammar.rs`. Key LL(2) disambiguations factored into the grammar include: `PackageRoot` (`@pkg/sub`) as a single root token disjoint from `@index`; `BracketType` left-factoring `[T; N]` vs `[T as Trait]::Assoc`; `NonEffType` in return positions so trailing `eff [...]` attaches to the enclosing function; `HeaderExpr` excluding bare struct literals before `{`; `LetInitExpr` excluding bare `if` before `let ... else`; comma-separated `MatchArm`/`OpClause` lists; `RefinePat` in `is` refinements; and requiring a `Block` body when a closure specifies `-> T` or `eff [...]`.
 
 ```text
 (* ==================== 1. MODULES & TOP-LEVEL DECLARATIONS ============== *)
 Module         ::= ( UseDecl | Attr* Item | TestBlock )* ;
 TestBlock      ::= 'test' '{' ( UseDecl | Attr* Item )* '}' ;
 UseDecl        ::= Vis? 'use' UseRoot ( '::' LowerIdent )* '::' UseTarget ';' ;
-UseRoot        ::= '@' PackagePart ( '::' | '/' ) PackagePart  (* dependency *)
+UseRoot        ::= PackageRoot                         (* `@pkg/sub` or `@pkg::sub` *)
                  | 'self'                              (* this package's root *)
                  | 'super' ( '::' 'super' )* ;         (* an ancestor module *)
 PackagePart    ::= LowerIdent ( '-' LowerIdent )* ;

@@ -51,3 +51,67 @@ fn package_constant_reads_keep_their_names_until_resolution() {
     };
     assert_eq!(tail.kind, ExprKind::Name("VALUE".into()));
 }
+
+#[test]
+fn normative_ll2_grammar_is_machine_verified_conflict_free() {
+    let report = vesper_syntax::ll2_grammar::normative_ll2_grammar().verify_ll2();
+    assert!(
+        report.is_valid_ll2(),
+        "normative LL(2) grammar check failed: {report:?}"
+    );
+    assert!(report.nonterminal_count > 100);
+    assert!(report.production_count > 200);
+}
+
+#[test]
+fn chapter_2_manuscript_examples_parse_without_diagnostics() {
+    let source = r##"
+use @vesper-std/core::Option;
+
+effect alias IoErr = [Fail[u32]];
+
+pub struct Pair[T: copy] {
+    pub first: T,
+    second: T,
+}
+
+fn ch2_literals_and_ops(r#in: u8, s: ChunkSeq[u64]) -> u64 {
+    let _hex: u8 = 0xff_u8;
+    let _bin: u64 = 0b10_10;
+    let _oct: u64 = 0o12;
+    let _flt: f64 = 1_000.5_00e-0_3;
+    let _ch: u32 = 'λ';
+    let _byte: u8 = b'/';
+    let _bstr = b"A\xFF\0";
+    let _raw = r#"C:\new"#;
+    let _wrap: u8 = 250u8 +% 3u8 *% 4u8 -% 1u8;
+    let _sat: u8 = 250u8 +| 10u8;
+    let _wide: u64 = r#in :> u64;
+    let _checked = s[?0];
+    let _fallback = _checked ?? 42;
+    for b in 0..=255 {
+        if b == 10 {
+            break;
+        }
+    }
+    region scratch(cap = 65_536) {
+        let mut acc: u64 = _wide;
+        acc |= 1;
+        acc
+    }
+}
+
+fn ch2_patterns_and_control(opt: Option[u8]) -> u8 {
+    let Option::Some(val) = opt else {
+        return 0;
+    };
+    match val {
+        b'0'..=b'9' => 1,
+        1 | 2 => 2,
+        _ => 3,
+    }
+}
+"##;
+    let parsed = vesper_syntax::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+}
