@@ -638,6 +638,57 @@ test {
                 show(&json_ans)
             );
         }
+        if only.is_none() || only.as_deref() == Some("property") {
+            let prop_source = r#"
+test {
+    @test(cases = 16)
+    fn prop_comm(a: i64, b: i64) -> bool {
+        (a == b) == (b == a)
+    }
+
+    @test(cases = 16)
+    fn prop_bound(x: u32) -> bool {
+        x < 10
+    }
+}
+"#;
+            std::fs::write(work.join("property.ves"), prop_source).unwrap();
+            let text_argv = ["vesper", "test", "property.ves", "--no-cache"]
+                .map(String::from)
+                .to_vec();
+            let text_ans = cli
+                .prepared
+                .answer(&text_argv, &work)
+                .unwrap_or_else(|e| panic!("vesper test property.ves trapped: {e}"));
+            let expected_text = "property.ves:3:5: PASS prop_comm (ok (16 case(s))) [crucible]\nproperty.ves:8:5: FAIL prop_bound (property 'prop_bound' returned false; counterexample=(10)) [crucible]\n  pin regression: @test_case(10)\ntests: 1 passed, 1 failed (0 file error(s))\n";
+            assert!(
+                text_ans.code == 1
+                    && text_ans.stdout == expected_text.as_bytes()
+                    && text_ans.stderr == b"vesper: 1 test(s) failed (0 file error(s))\n",
+                "vesper test property.ves answered:\n{}",
+                show(&text_ans)
+            );
+            let json_argv = ["vesper", "test", "property.ves", "--no-cache", "--json"]
+                .map(String::from)
+                .to_vec();
+            let json_ans = cli
+                .prepared
+                .answer(&json_argv, &work)
+                .unwrap_or_else(|e| panic!("vesper test property.ves --json trapped: {e}"));
+            let expected_json = concat!(
+                "{\"failed\":1,\"files\":[{\"file\":\"property.ves\",\"passed\":false,\"tests\":[",
+                "{\"anvil_mode\":\"Property\",\"cached\":false,\"column\":5,\"engine\":\"crucible\",\"line\":3,\"message\":\"ok (16 case(s))\",\"name\":\"prop_comm\",\"passed\":true},",
+                "{\"anvil_mode\":\"Property\",\"cached\":false,\"column\":5,\"engine\":\"crucible\",\"line\":8,\"message\":\"property 'prop_bound' returned false; counterexample=(10)\",\"name\":\"prop_bound\",\"passed\":false,\"test_case_pin\":\"@test_case(10)\"}",
+                "]}],\"mode\":\"unit\",\"passed\":false,\"total\":2}\n"
+            );
+            assert!(
+                json_ans.code == 1
+                    && json_ans.stdout == expected_json.as_bytes()
+                    && json_ans.stderr == b"vesper: 1 test(s) failed (0 file error(s))\n",
+                "vesper test property.ves --json answered:\n{}",
+                show(&json_ans)
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
         for (label, (yes, no)) in &by_label {
             eprintln!("{label}: {yes} answered, {no} declined");

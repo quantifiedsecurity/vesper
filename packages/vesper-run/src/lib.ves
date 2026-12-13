@@ -63,12 +63,14 @@
 // - 1: the error text (`Runtime::run`'s `Err`);
 // - 2: declined; the text says what the machine does not run yet.
 
-use @vesper/check-data::util::{put_text_words};
+use @vesper/check-data::util::{add, put_text_words};
 use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/place-ir::{read_program};
 use self::machine::{
-    M, machine_new, load, read_sites, scan, drive, begin_entry, entry_step, finish_entry,
-    clear_entry_arguments, observe_begin, observed_obligations, observed_truncated
+    M, machine_new, load, read_sites, scan, drive, drive_entry, begin_entry, entry_step,
+    finish_entry, clear_entry_arguments, observe_begin, observed_obligations, observed_truncated,
+    func, param, int_kind
 };
 use self::foreign::{read_libraries};
 pub use self::machine::{M};
@@ -92,6 +94,7 @@ pub use self::task::{
 };
 pub use self::machine::{Val, int_val, bool_val, unit};
 pub use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8};
+pub const K_BOOL: u8 = 8;
 
 pub const RUN_OK: u64 = 0;
 pub const RUN_ERROR: u64 = 1;
@@ -179,6 +182,55 @@ pub fn evaluate(in bytes: Slice[u8]) -> RunOutput {
         RUN_OK
     };
     RunOutput { status: status, message: machine.message }
+}
+
+pub fn evaluate_args(in bytes: Slice[u8], in args: Slice[Val]) -> RunOutput {
+    let mut machine = loaded_machine(in bytes);
+    if !machine.declined {
+        clear_entry_arguments(inout machine);
+        for i in 0..args.len() {
+            match args.try_get(i) {
+                Option::Some(v) => push_argument(inout machine, v),
+                Option::None => {},
+            };
+        }
+        drive_entry(inout machine);
+    }
+    let status = if machine.declined {
+        RUN_DECLINED
+    } else if machine.failed {
+        RUN_ERROR
+    } else {
+        RUN_OK
+    };
+    RunOutput { status: status, message: machine.message }
+}
+
+pub fn entry_param_types(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut machine = loaded_machine(in bytes);
+    if machine.declined || machine.failed {
+        return Option::None;
+    }
+    let f = func(in machine, machine.entry);
+    let mut out_kinds: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..f.param_count {
+        let p = param(in machine, add(f.param_start, i));
+        if p.pass != widen_u64(TyPass::In) {
+            return Option::None;
+        }
+        let ik = int_kind(inout machine, p.ty);
+        if ik <= K_I32 {
+            out_kinds.push(ik);
+        } else if machine.ctx.types.kind(p.ty) == TyKind::Named
+            && machine.ctx.types.arity(p.ty) == 0
+            && machine.ctx.types.name(p.ty) == machine.ctx.world.k.bool_
+        {
+            out_kinds.push(K_BOOL);
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(out_kinds)
 }
 
 // `evaluate` with the resource observer on (`observe_begin`): the entry's

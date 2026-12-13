@@ -48,10 +48,11 @@ use self::source::{
     Probe, Source, manifest_name, probe, probe_dir, read_source, source_display, source_path,
     walk_sources
 };
+use self::property::{PropertyResult, run_property};
 use self::tests::{
-    BUDGET_MAX_CYCLES, BUDGET_MAX_STACK, BUDGET_ZERO_ALLOC, Discovery, ROW_BUDGET, ROW_ENTRY_END,
-    ROW_ENTRY_START, ROW_ITEM, ROW_NAME, ROW_NEGATIVE, ROW_SPAN_START, ROW_SPEC_END, ROW_SPEC_START,
-    ROW_WORDS, discover_unit
+    BUDGET_MAX_CYCLES, BUDGET_MAX_STACK, BUDGET_ZERO_ALLOC, Discovery, KIND_BUDGET, KIND_NEGATIVE,
+    KIND_PROPERTY, ROW_ENTRY_END, ROW_ENTRY_START, ROW_EXTRA, ROW_ITEM, ROW_KIND, ROW_NAME,
+    ROW_SPAN_START, ROW_SPEC_END, ROW_SPEC_START, ROW_WORDS, discover_unit
 };
 use @vesper-std/fs::{is_dir_path};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -303,7 +304,10 @@ fn negative_case(
         has_result: false,
         result: ChunkSeq::new[u8](),
         negative: true,
-        budget_gate: false
+        budget_gate: false,
+        property: false,
+        has_pin: false,
+        pin: ChunkSeq::new[u8]()
     })
 }
 
@@ -488,7 +492,7 @@ fn file_step(
     let mut negatives: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for t in 0..total {
         let at = wrapping_mul(t, ROW_WORDS);
-        if rows.try_get(wrapping_add(at, ROW_NEGATIVE)).unwrap_or(0) != 0 {
+        if rows.try_get(wrapping_add(at, ROW_KIND)).unwrap_or(0) == KIND_NEGATIVE {
             negatives.push(rows.try_get(wrapping_add(at, ROW_ITEM)).unwrap_or(ITEM_NONE));
         }
     }
@@ -521,7 +525,7 @@ fn file_step(
     for k in 0..selected.len() {
         let t = selected.try_get(k).unwrap_or(0);
         let at = wrapping_mul(t, ROW_WORDS);
-        if rows.try_get(wrapping_add(at, ROW_NEGATIVE)).unwrap_or(0) == 0 {
+        if rows.try_get(wrapping_add(at, ROW_KIND)).unwrap_or(0) != KIND_NEGATIVE {
             units = wrapping_add(units, 1);
         }
     }
@@ -621,7 +625,8 @@ fn file_step(
     for k in 0..selected.len() {
         let t = selected.try_get(k).unwrap_or(0);
         let at = wrapping_mul(t, ROW_WORDS);
-        if rows.try_get(wrapping_add(at, ROW_NEGATIVE)).unwrap_or(0) != 0 {
+        let row_kind = rows.try_get(wrapping_add(at, ROW_KIND)).unwrap_or(0);
+        if row_kind == KIND_NEGATIVE {
             match negative_case(
                 in text,
                 in names.as_slice(),
@@ -659,8 +664,37 @@ fn file_step(
         let (line, column) = case_location(in original, in map, span_start);
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         name.extend(in name_bytes[name_start..entry_start]);
-        let budget_bits = rows.try_get(wrapping_add(at, ROW_BUDGET)).unwrap_or(0);
-        let is_budget_gate = budget_bits != 0;
+        if row_kind == KIND_PROPERTY {
+            let cases_n = rows.try_get(wrapping_add(at, ROW_EXTRA)).unwrap_or(0);
+            let mut prop_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            prop_name.extend(in name_bytes[name_start..entry_start]);
+            match run_property(inout program, in entry.as_str(), cases_n, o.fuel) {
+                PropertyResult::PropertyDeclined => return FileStep::StepDeclined,
+                PropertyResult::PropertyDone(passed, message, has_pin, pin) => {
+                    cases.push(Case {
+                        name: prop_name,
+                        line: line,
+                        column: column,
+                        passed: passed,
+                        message: message,
+                        has_result: false,
+                        result: ChunkSeq::new[u8](),
+                        negative: false,
+                        budget_gate: false,
+                        property: true,
+                        has_pin: has_pin,
+                        pin: pin
+                    });
+                },
+            };
+            continue;
+        }
+        let is_budget_gate = row_kind == KIND_BUDGET;
+        let budget_bits = if is_budget_gate {
+            rows.try_get(wrapping_add(at, ROW_EXTRA)).unwrap_or(0)
+        } else {
+            0
+        };
         let outcome = if use_joined {
             run_test(in joined.as_str(), inout program, in entry.as_str(), o.fuel)
         } else {
@@ -696,7 +730,10 @@ fn file_step(
                     has_result: has_result,
                     result: shown,
                     negative: false,
-                    budget_gate: is_budget_gate
+                    budget_gate: is_budget_gate,
+                    property: false,
+                    has_pin: false,
+                    pin: ChunkSeq::new[u8]()
                 });
             },
         };
