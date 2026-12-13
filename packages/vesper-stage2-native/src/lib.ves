@@ -1,10 +1,8 @@
-//! Standalone Stage 2 native compiler (SH7, #2209). The Vesper machine
-//! backend writes x86-64 or AArch64 Linux ELF and x86-64 macOS Mach-O
-//! relocatable objects from Stage 2's lowered entry. It is its own
-//! program so @vesper/stage2, which other compiler packages build on, does
-//! not carry the backend.
+//! Stage 2 entry object compiler (SH7, #2209). The standalone command
+//! and the SH7 CLI share the checked lowering, ownership checks and target
+//! selection. Keeping these in this package lets other users of
+//! @vesper/stage2 omit the machine backend.
 use @vesper/wasm-backend::ir::{CallRow, Pair};
-use @vesper/place-ir-lower::lower::{L};
 use @vesper-std/env::{arg, arg_count};
 use @vesper-std/fs::{IoError, write_path};
 use @vesper/stage2::{stage2_lower_entry, write_err_header, write_stage};
@@ -41,6 +39,22 @@ fn argument_matches(in value: Str, in expected: Str) -> bool {
     bytes.eq(in expected.as_bytes())
 }
 
+pub fn hosted_target(in triple: Slice[u8]) -> Option[u8] {
+    if triple.eq(in X86_64_LINUX.as_bytes()) {
+        Option::Some(NativeTarget::X86Elf)
+    } else if triple.eq(in AARCH64_LINUX.as_bytes()) {
+        Option::Some(NativeTarget::ArmElf)
+    } else if triple.eq(in X86_64_DARWIN.as_bytes()) {
+        Option::Some(NativeTarget::X86MachO)
+    } else if triple.eq(in AARCH64_DARWIN.as_bytes()) {
+        Option::Some(NativeTarget::ArmMachO)
+    } else if triple.eq(in X86_64_WINDOWS.as_bytes()) {
+        Option::Some(NativeTarget::WinCoff)
+    } else {
+        Option::None
+    }
+}
+
 fn unsupported_entry(target_format: u8) -> Str {
     match target_format {
         NativeTarget::ArmElf => "unsupported AArch64 ELF entry",
@@ -51,21 +65,22 @@ fn unsupported_entry(target_format: u8) -> Str {
     }
 }
 
-fn write_native_object(
-    in low: L,
-    entry: u32,
-    in entry_name: Str,
+fn compile_entry(
+    in root_dir: Str,
     in output: Str,
+    in entry_name: Str,
     target_format: u8
 ) -> (u64, u64) eff [Ffi[StdFs]] {
-    let bytes = compile_object(in low, entry, in entry_name.as_bytes(), target_format);
-    if bytes.len() == 0 {
-        write_err_header(
-            in output,
-            in "native_backend",
-            in unsupported_entry(target_format).as_bytes()
-        );
-        return (NATIVE_UNSUPPORTED, 0);
+    let mut bytes = ChunkSeq::new[u8]();
+    let (code, value) = entry_object(
+        in root_dir,
+        in output,
+        in entry_name,
+        target_format,
+        inout bytes
+    );
+    if code != 0 {
+        return (code, value);
     }
     let wrote = handle Fail[IoError] in {
         write_path(in output.as_bytes(), in bytes.as_slice());
@@ -81,12 +96,16 @@ fn write_native_object(
     (0, bytes.len())
 }
 
-fn compile_entry(
+/// Lower and check the entry before publishing any output. The caller owns
+/// the bytes and supplies the base path for Stage 2 diagnostic sidecars.
+pub fn entry_object(
     in root_dir: Str,
     in output: Str,
     in entry_name: Str,
-    target_format: u8
+    target_format: u8,
+    inout bytes: ChunkSeq[u8]
 ) -> (u64, u64) eff [Ffi[StdFs]] {
+    bytes.clear();
     let mut stage_log = ChunkSeq::new[u8]();
     let mut front_perm_buf = ChunkSeq::new[u8]();
     let mut entry: u32 = 0;
@@ -118,7 +137,16 @@ fn compile_entry(
     }
     materialize_layout_types(inout low);
     write_stage(false, in output, in "native_backend", inout stage_log);
-    write_native_object(in low, entry, in entry_name, in output, target_format)
+    bytes = compile_object(in low, entry, in entry_name.as_bytes(), target_format);
+    if bytes.len() == 0 {
+        write_err_header(
+            in output,
+            in "native_backend",
+            in unsupported_entry(target_format).as_bytes()
+        );
+        return (NATIVE_UNSUPPORTED, 0);
+    }
+    (0, bytes.len())
 }
 
 /// The entry defaults to `main` and the target defaults to x86-64 Linux.
@@ -146,19 +174,10 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             Option::Some(s) => s,
             Option::None => return MISSING_ARGUMENTS
         };
-        if argument_matches(in target.as_str(), in AARCH64_LINUX) {
-            target_format = NativeTarget::ArmElf;
-        } else if argument_matches(in target.as_str(), in X86_64_DARWIN) {
-            target_format = NativeTarget::X86MachO;
-        } else if argument_matches(in target.as_str(), in AARCH64_DARWIN) {
-            target_format = NativeTarget::ArmMachO;
-        } else if argument_matches(in target.as_str(), in X86_64_WINDOWS) {
-            target_format = NativeTarget::WinCoff;
-        }
+        let format = hosted_target(in target.as_bytes());
         if flag_at > wrapping_add(ENTRY_ARGUMENT, 1)
             || !argument_matches(in flag.as_str(), in TARGET_FLAG)
-            || (target_format == NativeTarget::X86Elf
-                && !argument_matches(in target.as_str(), in X86_64_LINUX))
+            || format.is_none()
         {
             write_err_header(
                 in output.as_str(),
@@ -168,6 +187,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             );
             return MISSING_ARGUMENTS;
         }
+        target_format = format.unwrap_or(target_format);
         entries = flag_at;
     }
     let (code, value) = if entries > ENTRY_ARGUMENT {
