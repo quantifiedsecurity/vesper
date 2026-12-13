@@ -424,7 +424,7 @@ theorem backtrack_complete
     intro s sl w t hw ht hlen _
     cases w with
     | nil =>
-      simp only [run, Option.some.injEq] at hw
+      simp only [run_nil_eq, Option.some.injEq] at hw
       subst t
       exact ⟨[], by simp [backtrack, ht], Equiv.refl _⟩
     | cons => simp at hlen
@@ -432,7 +432,7 @@ theorem backtrack_complete
     intro s sl w t hw ht hlen hsl
     cases w with
     | nil =>
-      simp only [run, Option.some.injEq] at hw
+      simp only [run_nil_eq, Option.some.injEq] at hw
       subst t
       exact ⟨[], by simp [backtrack, ht], Equiv.refl _⟩
     | cons a w =>
