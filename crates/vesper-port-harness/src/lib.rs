@@ -54,6 +54,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod nested_build;
 pub mod stage2;
 
 /// Set to `1` to rewrite a stale committed binding instead of failing.
@@ -988,7 +989,7 @@ pub fn compiler() -> Result<PathBuf, String> {
             .env_remove("CLIPPY_ARGS")
             .env_remove("RUSTC_WORKSPACE_WRAPPER");
     }
-    run(&mut command, Path::new(&cargo))?;
+    nested_build::run_alone(&mut command, Path::new(&cargo), &target_dir)?;
     let exe = format!("vesper{}", std::env::consts::EXE_SUFFIX);
     Ok(target_dir.join(host).join(PROFILE).join(exe))
 }

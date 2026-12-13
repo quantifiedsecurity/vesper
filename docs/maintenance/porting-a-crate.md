@@ -354,6 +354,10 @@ act (`transport.send(..)`), Vesper returns the actions as a sequence of a
       `cargo build -p vesper --bin vesper --profile port-compiler --target <host> --target-dir <target>/vesper-port-compiler`
       (about two minutes the first time, a no-op afterwards), so a plain
       `cargo test -p <crate>` works. Set `VESPER_PORT_COMPILER` to skip it.
+      The other port build scripts wait for the nested build, taking turns
+      on a lock file before each starts its own no-op Cargo check, and lend
+      their job slots back to Cargo meanwhile. The nested build and the rest
+      of the outer build share the outer `-j`.
 
    **CPU features.** The harness passes the outer build's
    `CARGO_CFG_TARGET_FEATURE` as `--target-features`, so the port's object is
