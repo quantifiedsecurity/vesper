@@ -38,8 +38,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // The identifier classes: `loop` is never a keyword.
     (
         "words",
-        "        after == K_L_BRACE\n    } else if w == W_FOR {",
-        "        false\n    } else if w == W_FOR {",
+        "if w == W_LOOP {\n        after == K_L_BRACE",
+        "if w == W_LOOP {\n        false",
     ),
     // The CST walk: tokens inside `TYPE` nodes are not types.
     (

@@ -96,8 +96,8 @@ const EDITS: &[(&str, &str)] = &[
     ),
     // 11 btf_ext.rs: line info keeps 9 bits of the column, not 10.
     (
-        "        out.push(lc & LINE_COL_MASK);\n",
-        "        out.push(lc & (LINE_COL_MASK >> 1));\n",
+        "        r#out.push(lc & LINE_COL_MASK);\n",
+        "        r#out.push(lc & (LINE_COL_MASK >> 1));\n",
     ),
     // 12 interp.rs (the run): the byte just before `data` is readable.
     (

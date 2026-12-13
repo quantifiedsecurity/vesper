@@ -61,8 +61,8 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     // helpers.ves: the escape mask lets a backslash escape a backslash.
     (
         "helpers",
-        "carry = backslashes & bit != 0 && !carry;",
-        "carry = backslashes & bit != 0;",
+        "carry = (backslashes & bit) != 0 && !carry;",
+        "carry = (backslashes & bit) != 0;",
     ),
     // binary.ves: StreamVByte writes every value one byte too wide.
     (

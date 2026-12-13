@@ -68,8 +68,8 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     // quic: a short header without the fixed bit is accepted.
     (
         "quic",
-        "    if first & FIXED_BIT == 0 {",
-        "    if first & FIXED_BIT == 1 {",
+        "    if (first & FIXED_BIT) == 0 {",
+        "    if (first & FIXED_BIT) == 1 {",
     ),
     // process: restart reuses the old epoch instead of advancing it.
     (

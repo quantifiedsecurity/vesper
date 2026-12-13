@@ -56,8 +56,8 @@ const DIVERGENT_EDITS: &[(&str, &str)] = &[
     ),
     // batch: a cwnd update is ignored.
     (
-        "                if cwnd_set & bit(l) != 0 {",
-        "                if cwnd_set & bit(l) == 65536 {",
+        "                if (cwnd_set & bit(l)) != 0 {",
+        "                if (cwnd_set & bit(l)) == 65536 {",
     ),
     // rss: the Toeplitz hash skips the first input byte.
     (

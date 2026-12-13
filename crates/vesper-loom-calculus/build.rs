@@ -79,7 +79,7 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // (graph_json graph_json_matches_serde_json).
     (
         "graph_json",
-        "key(inout r#out, \"requested_features\", false);",
-        "key(inout r#out, \"requested\", false);",
+        "    key(inout r#out, \"requested_features\", false);",
+        "    key(inout r#out, \"requested\", false);",
     ),
 ];

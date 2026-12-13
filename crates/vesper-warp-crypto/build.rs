@@ -32,7 +32,11 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // nonce: the packet number skips the fifth IV byte.
     ("nonce", "let m = if i < 4 {", "let m = if i < 5 {"),
     // header: long headers protect five first-byte bits.
-    ("header", "{ 15 } else { 31 }", "{ 31 } else { 31 }"),
+    (
+        "header",
+        "LONG_HEADER_BIT) != 0 {\n        15",
+        "LONG_HEADER_BIT) != 0 {\n        31",
+    ),
     // sealer: a reused packet number reports a regression.
     (
         "sealer",

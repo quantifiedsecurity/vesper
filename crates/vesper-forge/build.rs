@@ -38,8 +38,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // parse: `with` is no longer reserved, so it can name a binder.
     (
         "parse",
-        "\n        && !text_is(in toks, in text, p.pos, in \"with\") {",
-        " {",
+        "\n        && !text_is(in toks, in text, p.pos, in \"with\")",
+        "",
     ),
     // resolve: a binding scope covers tokens newer than its binder, so a
     // caller's `let` captures macro-generated references.

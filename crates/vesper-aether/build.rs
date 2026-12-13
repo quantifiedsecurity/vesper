@@ -100,8 +100,8 @@ const DIVERGENT_EDITS: &[(&str, &str)] = &[
     ),
     // block: discard accepts unaligned sector/count.
     (
-        "            if sector % BLK_DISCARD_SECTOR_ALIGNMENT != 0",
-        "            if false && sector % BLK_DISCARD_SECTOR_ALIGNMENT != 0",
+        "            && (sector % BLK_DISCARD_SECTOR_ALIGNMENT != 0",
+        "            && false && (sector % BLK_DISCARD_SECTOR_ALIGNMENT != 0",
     ),
     // net: TX validation accepts oversized frames.
     (

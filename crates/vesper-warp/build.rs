@@ -35,8 +35,8 @@ const DIVERGENT_EDITS: &[(&str, &str, &str)] = &[
     // frame.ves: a STREAM frame's FIN bit reads inverted.
     (
         "frame",
-        "fin: ty & stream_fin() != 0,",
-        "fin: ty & stream_fin() == 0,",
+        "fin: (ty & stream_fin()) != 0,",
+        "fin: (ty & stream_fin()) == 0,",
     ),
     // ack.ves: an immediate ACK waits for three ack-eliciting packets.
     (

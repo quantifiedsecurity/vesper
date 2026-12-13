@@ -42,8 +42,8 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
     // capnp.rs: the segment table pads the wrong segment counts.
     (
         "capnp",
-        "let pad: u64 = if count & 1 == 0 {",
-        "let pad: u64 = if count & 1 == 1 {",
+        "let pad: u64 = if (count & 1) == 0 {",
+        "let pad: u64 = if (count & 1) == 1 {",
     ),
     // capnp_packed.rs: a run tag counts one word too many.
     (

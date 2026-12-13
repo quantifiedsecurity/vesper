@@ -25,10 +25,7 @@ const EDITS: &[(&str, &str)] = &[
     // pdc.ves: a node's arrival is its earliest forward input, not its latest.
     ("if l > a {", "if l < a || a == 0 {"),
     // slab.ves: every delay line's head returns to 0 when it wraps.
-    (
-        "slots.set(m + Slot::Head, next % cap);",
-        "slots.set(m + Slot::Head, 0);",
-    ),
+    ("let rem = wrapping_sub(next, cap);", "let rem: u64 = 0;"),
     // lease.ves: frames may be written out of order.
     ("if frame != written {", "if frame > frames {"),
     // simd.ves: the 4-lane path's right channel takes the left pan weights.
@@ -43,7 +40,7 @@ const EDITS: &[(&str, &str)] = &[
     ),
     // graph.ves: the Vesper graph's gain nodes ignore their gain.
     (
-        "sum_inputs(in r.slab, in r.plan[ins..p], block, inout r.out, 0, true, gain);",
-        "sum_inputs(in r.slab, in r.plan[ins..p], block, inout r.out, 0, false, gain);",
+        "sum_inputs(in r.slab, in r.plan[ins..p], block, inout r.r#out, 0, true, gain);",
+        "sum_inputs(in r.slab, in r.plan[ins..p], block, inout r.r#out, 0, false, gain);",
     ),
 ];

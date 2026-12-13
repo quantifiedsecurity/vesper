@@ -32,7 +32,7 @@ const EDITS: &[(&str, &str)] = &[
         "if h.threshold == 0 || id <= h.threshold {",
     ),
     // aia.ves, APLIC: equal priorities go to the higher source number.
-    ("if !found || prio < bp {", "if !found || prio <= bp {"),
+    ("(!found || prio < bp)", "(!found || prio <= bp)"),
     // intc.ves, PLIC: a claim leaves its source pending.
     (
         "set_b(inout f.p_pending, at, false);",

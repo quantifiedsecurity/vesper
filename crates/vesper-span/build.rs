@@ -33,8 +33,8 @@ const EDITS: &[(&str, &str, &str)] = &[
     // The edit checks: an insertion at the end of another edit is allowed.
     (
         "edits",
-        "|| (start == end && start == b_end)",
-        "|| (start == end && start == b_end && false)",
+        "let start_empty = start == end;",
+        "let start_empty = false;",
     ),
     // The diagnostic checks: a diagnostic without a primary label passes.
     (
