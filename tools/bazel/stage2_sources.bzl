@@ -37,6 +37,18 @@ sh7_sources = repository_rule(
     local = True,
 )
 
+def _native_provider_impl(_settings, attr):
+    # Select the source tree before resolving the CLI and its executable
+    # builder. The seed rebuild inherits the same setting. Leave the port
+    # tool selection, including precompiled library builders, alone.
+    return {_SOURCES: "//tools/bazel:no_sh7_sources" if attr.reference else "@vesper_sh7//:sources"}
+
+native_provider = transition(
+    implementation = _native_provider_impl,
+    inputs = [],
+    outputs = [_SOURCES],
+)
+
 def reference_only(value):
     """Exclude the reference package, archive or component in SH7 builds."""
     return select({_REFERENCE: value, "//conditions:default": None})

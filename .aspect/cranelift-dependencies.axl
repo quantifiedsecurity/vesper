@@ -265,22 +265,27 @@ def _cquery(ctx: TaskContext, query: str, startup = [], config = []):
 _SH7_PROVIDER = "vesper_sh7//:tree/packages/vesper-cranelift-native/"
 _SH7_PORT = "//crates/vesper-semver:semver_vesper"
 _SH7_ROOTS = [_SHIPPED_COMPILER, "//:port_builder", "//:cli_wasm", _SH7_PORT]
-_SH7_REQUIRED = _SH7_ROOTS + [
+_NATIVE_REQUIRED = [
+    _SHIPPED_COMPILER,
     "//:stage2_compiler",
     "//:exe_builder",
     "//:vesper_shipped_stage2",
+    _SH7_PROVIDER + "src/api.ves",
+] + ["//:sh7_vesper-" + name for name in ["stage2", "exe-builder", "cli"]]
+_SH7_REQUIRED = _NATIVE_REQUIRED + _SH7_ROOTS[1:] + [
     "//:vesper-port-builder.wasm",
     "//tools/bazel:sh7_port_tools",
-    _SH7_PROVIDER + "src/api.ves",
-] + ["//:sh7_vesper-" + name for name in ["stage2", "port-builder", "exe-builder", "cli"]]
+    "//:sh7_vesper-port-builder",
+]
+_NATIVE_QUERY = 'filter("cranelift|/vcl[._]|^@*//:", deps(%s))' % _SHIPPED_COMPILER
 _SH7_QUERY = (
     'filter("cranelift|/vcl[._]|^@*//:|//tools/bazel:.*port_tools|%s", ' % _SH7_PORT +
     "deps(set(%s)))" % " ".join(_SH7_ROOTS)
 )
 
-def _compiler_errors(output):
+def _compiler_errors(output, required = _SH7_REQUIRED):
     labels = _bazel_labels(output)
-    errors = ["missing " + label for label in _SH7_REQUIRED if label not in labels]
+    errors = ["missing " + label for label in required if label not in labels]
     for label in labels:
         if label.startswith(_SH7_PROVIDER):
             continue
@@ -290,6 +295,12 @@ def _compiler_errors(output):
     return errors
 
 def _check_sh7(ctx: TaskContext) -> int:
+    # The shipping action selects the provider itself. A command-line
+    # override would conceal a regression in the ordinary build.
+    native = _cquery(ctx, _NATIVE_QUERY, ctx.args.tool_args)
+    errors = _compiler_errors(native, _NATIVE_REQUIRED)
+    if errors:
+        ctx.std.process.exit(1, "Default native compiler graph failed\n" + "\n".join(errors))
     output = _cquery(ctx, _SH7_QUERY, ctx.args.tool_args, ["--config=sh7-compiler"])
     errors = _compiler_errors(output)
     if errors:
@@ -481,6 +492,9 @@ def _test(ctx: TaskContext) -> int:
         if not _bazel_paths(graph_root + output):
             fail("Accepted unqualified Bazel closure: " + output)
     clean = "\n".join(_SH7_REQUIRED) + "\n"
+    native = "\n".join(_NATIVE_REQUIRED) + "\n"
+    if _compiler_errors(native, _NATIVE_REQUIRED) or not _compiler_errors(native):
+        fail("The full SH7 graph must also include the port tools and WASI command")
     if _compiler_errors(clean + "@wasmtime//:wasmtime") or not _compiler_errors(""):
         fail("SH7 needs its complete compiler graph and permits the external Wasm host")
     for banned in [
@@ -489,7 +503,7 @@ def _test(ctx: TaskContext) -> int:
         "//tools/bazel:stage2_port_tools",
         "@vesper_sh7//:tree/packages/vesper-stage2/src/vcl_decls.ves",
     ]:
-        if not _compiler_errors(clean + banned):
+        if not _compiler_errors(clean + banned) or not _compiler_errors(native + banned, _NATIVE_REQUIRED):
             fail("Accepted reference input " + banned)
     for output in ["", "main", "_start\nvcl_module_new", "_start\n_ZN17cranelift_codegen5buildE", "_start\ncranelift_bitset"]:
         if not _symbol_errors(output):

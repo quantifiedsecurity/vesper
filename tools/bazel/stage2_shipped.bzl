@@ -18,7 +18,7 @@ The action reports failed phases and refused definitions. The executable
 integration test uses the same shipping driver.
 """
 
-load("//tools/bazel:stage2_sources.bzl", "SH7_ENV", "Sh7Sources", "stage2_source_path")
+load("//tools/bazel:stage2_sources.bzl", "SH7_ENV", "Sh7Sources", "native_provider", "stage2_source_path")
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
 # The compiler-sized shipping runs in #2931 hit the local guard at up to
@@ -44,8 +44,8 @@ def _stage2_shipped_impl(ctx):
     builder = ctx.file.exe_builder
     archive = ctx.file.cranelift_archive
     sh7 = Sh7Sources in ctx.attr.package
-    if sh7 == bool(archive):
-        fail("Only the reference CLI must link the Cranelift archive")
+    if sh7 == ctx.attr.reference or bool(archive) != ctx.attr.reference:
+        fail("The native compiler requires SH7 sources. Only the reference uses the Cranelift package and archive.")
     args = ctx.actions.args()
     args.add("--stage2-exe")
     args.add(ctx.executable._wasmtime)
@@ -69,13 +69,16 @@ def _stage2_shipped_impl(ctx):
     return [DefaultInfo(
         files = depset([ctx.outputs.out] + ctx.files.receipt_checker),
         executable = ctx.outputs.out,
-        runfiles = ctx.runfiles(files = ctx.files.receipt_checker),
+        runfiles = ctx.runfiles(files = ctx.files.receipt_checker + ctx.files.data),
     )]
 
 stage2_shipped = rule(
     implementation = _stage2_shipped_impl,
+    cfg = native_provider,
     doc = "packages/vesper-cli built into a native executable by the Stage 2 exe builder and host linker.",
     attrs = {
+        "reference": attr.bool(doc = "Build the independent compiler for the reference differential."),
+        "data": attr.label_list(allow_files = True, doc = "Test inputs that must use the same provider as this CLI."),
         "receipt_checker": attr.label_list(allow_files = True, mandatory = True),
         "out": attr.output(mandatory = True, doc = "The executable (`shipped-stage2/vesper`)."),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True, doc = "//packages/vesper-cli:package."),
@@ -98,6 +101,9 @@ stage2_shipped = rule(
             default = "@wasmtime//:wasmtime",
             executable = True,
             cfg = "exec",
+        ),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
         ),
     },
 )

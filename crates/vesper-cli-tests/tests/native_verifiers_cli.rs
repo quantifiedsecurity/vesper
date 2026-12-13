@@ -1,5 +1,5 @@
-//! Integration B (#136): Stage-5 verifier hooks on the Cranelift functions
-//! `src/native.rs` emits, on x86_64 and AArch64, and the guarantee that
+//! Integration B (#136): Stage-5 verifier hooks on native functions
+//! emitted for x86_64 and AArch64, and the guarantee that
 //! programs compile to identical code without a verifier flag.
 mod support;
 use std::{
@@ -9,7 +9,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const TARGETS: [&str; 2] = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
+const X86_64: &str = "x86_64-unknown-linux-gnu";
+const AARCH64: &str = "aarch64-unknown-linux-gnu";
+const TARGETS: [&str; 2] = [X86_64, AARCH64];
 
 fn fixture() -> PathBuf {
     support::repo_root().join("tests/fixtures/integration_b/verifiers.ves")
@@ -107,8 +109,6 @@ fn accepts(temp: &Temp, entry: &str, flags: &[&str], verifier: &str) {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn const_time_rejects_a_secret_branch_and_accepts_a_secret_flow() {
     let temp = Temp::new();
     let planted = temp.policy(
@@ -143,8 +143,6 @@ fn const_time_rejects_a_secret_branch_and_accepts_a_secret_flow() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn stack_rejects_recursion_and_budgets_and_accepts_a_bounded_root() {
     let temp = Temp::new();
     rejects(
@@ -167,18 +165,26 @@ fn stack_rejects_recursion_and_budgets_and_accepts_a_bounded_root() {
         let t = text(&o);
         assert!(!o.status.success(), "{t}");
         assert!(t.contains("silicon.stack.budget_exceeded"), "{t}");
-        assert!(
-            t.contains("(exceeded) via ct_main -> select"),
-            "{flags:?}: {t}"
-        );
-        // Optimized objects inline `select` into `ct_main` (#959) and keep
-        // its locals in registers (#972): the verifier budgets the frame that
-        // ships, which is at most the frame record (0 bytes on x86-64, 16 on
-        // AArch64), so only the path is target-neutral.
+        // Check the actual frame sizes and path, including the return PC.
+        // On x86-64 the two 32-byte callees tie. The lower function id
+        // (forward) wins. On AArch64 select has the larger frame.
+        let path = match target {
+            X86_64 => "48 bytes of 8 byte budget (exceeded) via ct_main -> forward\n",
+            AARCH64 => "176 bytes of 8 byte budget (exceeded) via ct_main -> select\n",
+            _ => unreachable!(),
+        };
+        assert!(t.contains(path), "{flags:?}: {t}");
+        // Optimized objects inline both calls. Only the return PC on
+        // x86-64 consumes stack. The exact budget is permitted.
         let flags = &["--verify-stack", "--verify-policy", policy][..];
         let (o, _) = emit(&temp, "ct_main", target, flags);
         let t = text(&o);
-        assert!(t.contains(") via ct_main\n"), "{flags:?}: {t}");
+        let leaf = match target {
+            X86_64 => "8 bytes of 8 byte budget (ok) via ct_main\n",
+            AARCH64 => "0 bytes of 8 byte budget (ok) via ct_main\n",
+            _ => unreachable!(),
+        };
+        assert!(o.status.success() && t.contains(leaf), "{flags:?}: {t}");
         assert!(!t.contains("-> select"), "{flags:?}: {t}");
     }
     let roomy = temp.policy(
@@ -194,8 +200,6 @@ fn stack_rejects_recursion_and_budgets_and_accepts_a_bounded_root() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn realtime_rejects_recursion_and_undeclared_imports_and_accepts_a_confined_root() {
     let temp = Temp::new();
     let rec = temp.policy(
@@ -283,8 +287,6 @@ fn realtime_rejects_recursion_and_undeclared_imports_and_accepts_a_confined_root
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn detfloat_rejects_platform_libm_and_accepts_integer_code() {
     let temp = Temp::new();
     rejects(
@@ -298,8 +300,6 @@ fn detfloat_rejects_platform_libm_and_accepts_integer_code() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn verifier_flags_validate_their_inputs() {
     let temp = Temp::new();
     let file = fixture();
