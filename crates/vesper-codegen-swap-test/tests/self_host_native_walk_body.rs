@@ -5653,6 +5653,33 @@ fn vesper_ffi_test_packages_match() {
     });
 }
 
+#[test]
+fn vesper_chrono_and_loom_cas_port_bodies_match() {
+    big_stack(|| {
+        let cases = [
+            ("crates/vesper-chrono/vesper-perf/x86_64", "perf_aux_commit"),
+            ("crates/vesper-chrono/vesper", "x86_decode"),
+        ];
+        for (dir, entry) in cases {
+            vesper();
+            let checked = foreign_package(&check_harness::repo(), dir);
+            let before_declined = CALL_DECLINED.load(Ordering::Relaxed);
+            let (total, entry_emitted) = checked_bodies(&checked, entry, dir);
+            let declined = CALL_DECLINED.load(Ordering::Relaxed) - before_declined;
+            eprintln!(
+                "{dir} {entry}: {}; {entry_emitted} emitted, {declined} call-declined",
+                total.summary()
+            );
+            assert!(total.is_clean(), "{dir} {entry}: {}", total.summary());
+            assert_eq!(
+                declined, 0,
+                "{dir} {entry}: {declined} call-declined (DECLINE_NO_CALLEE)"
+            );
+            assert!(entry_emitted > 0, "{dir} {entry}: 0 emitted");
+        }
+    });
+}
+
 /// `tests/ffi/foreign_alias`'s cases (#6912): each is built as the
 /// package's `src/main.ves`, over the package's own `Loom.toml` and `.vsys`.
 const FFI_ALIAS_CASES: &[&str] = &[
