@@ -1,0 +1,96 @@
+// JSON helpers the Codex sections share (badges, capabilities, footprints,
+// heatmaps and modes): parsing a section's JSON with the page's limits and
+// reading its string and boolean tokens.
+use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_parse};
+use @vesper/serde::index::tok;
+use self::page::{NO_LIMIT, SERDE_JSON_NESTING, escape_string_token, field, put};
+
+const ASCII_TRUE_T: u8 = 116; // 't'
+
+// Parse `json` into `doc` under the page's limits: false when it is not JSON.
+pub fn parse_json(inout doc: Doc, in json: Slice[u8]) -> bool {
+    let limits = Limits {
+        max_input_bytes: NO_LIMIT,
+        max_depth: SERDE_JSON_NESTING,
+        max_tokens: NO_LIMIT,
+        max_string_bytes: NO_LIMIT,
+        max_total_string_bytes: NO_LIMIT,
+        max_work: NO_LIMIT,
+        max_index_bytes: NO_LIMIT,
+    };
+    let ok = handle Fail[Error] in {
+        doc_parse(inout doc, in json, limits);
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    ok
+}
+
+// Whether `t` is an unescaped string token spelling `expected`.
+pub fn str_token_eq(in json: Slice[u8], t: Token, in expected: Str) -> bool {
+    if t.kind != Kind::String || t.escaped {
+        return false;
+    }
+    let exp = expected.as_bytes();
+    let start = wrapping_add(t.start, 1);
+    let end = wrapping_sub(t.end, 1);
+    if wrapping_sub(end, start) != exp.len() {
+        return false;
+    }
+    let mut i: u64 = 0;
+    loop {
+        if i >= exp.len() {
+            return true;
+        }
+        let jb = json.try_get(wrapping_add(start, i)).unwrap_or(0);
+        let eb = exp.try_get(i).unwrap_or(0);
+        if jb != eb {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+}
+
+// Whether field `key` of object `obj` is `true`; false when it is missing.
+pub fn bool_field(in doc: Doc, in json: Slice[u8], obj: u64, in key: Str) -> bool {
+    match field(in doc, in json, obj, in key) {
+        Option::Some(v) => {
+            let t = tok(in doc.tokens, v);
+            t.kind == Kind::Bool && json.try_get(t.start).unwrap_or(0) == ASCII_TRUE_T
+        },
+        Option::None => false,
+    }
+}
+
+// The escaped strings of array `arr_idx`, separated by `sep`; nothing when
+// the token is not an array.
+pub fn put_joined_strings(
+    inout o: ChunkSeq[u8],
+    in doc: Doc,
+    in json: Slice[u8],
+    arr_idx: u64,
+    in sep: Str
+) {
+    let a = tok(in doc.tokens, arr_idx);
+    if a.kind != Kind::Array {
+        return;
+    }
+    let mut item = wrapping_add(arr_idx, 1);
+    let mut first = true;
+    loop {
+        if item >= a.next {
+            break;
+        }
+        let t = tok(in doc.tokens, item);
+        if t.kind == Kind::String {
+            if !first {
+                put(inout o, in sep);
+            }
+            escape_string_token(inout o, in json, t);
+            first = false;
+        }
+        item = t.next;
+    }
+}

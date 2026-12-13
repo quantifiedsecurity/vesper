@@ -3,52 +3,10 @@
 // Takes the compact JSON serialization of `vesper_doc::footprints::MayUseReport`
 // and writes the static HTML `<section id="codex-may-use">...</section>`.
 
-use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_new, doc_parse};
+use @vesper/serde::{Doc, Kind, Token, doc_new};
 use @vesper/serde::index::tok;
-use self::page::{
-    NO_LIMIT,
-    SERDE_JSON_NESTING,
-    escape_string_token,
-    field,
-    put,
-    string_field,
-};
-
-const ASCII_TRUE_T: u8 = 116; // 't'
-
-fn str_token_eq(in json: Slice[u8], t: Token, in expected: Str) -> bool {
-    if t.kind != Kind::String || t.escaped {
-        return false;
-    }
-    let exp = expected.as_bytes();
-    let start = wrapping_add(t.start, 1);
-    let end = wrapping_sub(t.end, 1);
-    if wrapping_sub(end, start) != exp.len() {
-        return false;
-    }
-    let mut i: u64 = 0;
-    loop {
-        if i >= exp.len() {
-            return true;
-        }
-        let jb = json.try_get(wrapping_add(start, i)).unwrap_or(0);
-        let eb = exp.try_get(i).unwrap_or(0);
-        if jb != eb {
-            return false;
-        }
-        i = wrapping_add(i, 1);
-    }
-}
-
-fn bool_field(in doc: Doc, in json: Slice[u8], obj: u64, in key: Str) -> bool {
-    match field(in doc, in json, obj, in key) {
-        Option::Some(v) => {
-            let t = tok(in doc.tokens, v);
-            t.kind == Kind::Bool && json.try_get(t.start).unwrap_or(0) == ASCII_TRUE_T
-        },
-        Option::None => false,
-    }
-}
+use self::page::{escape_string_token, field, put, string_field};
+use self::tokens::{bool_field, parse_json, put_joined_strings, str_token_eq};
 
 fn access_label(in json: Slice[u8], t: Token) -> Str {
     if str_token_eq(in json, t, in "read") {
@@ -59,29 +17,6 @@ fn access_label(in json: Slice[u8], t: Token) -> Str {
         "consume"
     } else {
         "free"
-    }
-}
-
-fn put_joined_strings(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], arr_idx: u64) {
-    let a = tok(in doc.tokens, arr_idx);
-    if a.kind != Kind::Array {
-        return;
-    }
-    let mut cur = wrapping_add(arr_idx, 1);
-    let mut first = true;
-    loop {
-        if cur >= a.next {
-            break;
-        }
-        let t = tok(in doc.tokens, cur);
-        if t.kind == Kind::String {
-            if !first {
-                put(inout o, ", ");
-            }
-            escape_string_token(inout o, in json, t);
-            first = false;
-        }
-        cur = t.next;
     }
 }
 
@@ -154,7 +89,7 @@ fn render_param(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], p: u64) 
     if has_array_elements(in doc, in json, p, in "unused_declared") {
         put(inout o, "; <strong>declared but unused</strong>: ");
         match field(in doc, in json, p, in "unused_declared") {
-            Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+            Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx, in ", "),
             Option::None => {},
         }
     }
@@ -195,7 +130,7 @@ fn render_function(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], f: u6
 
     put(inout o, "</ul><p>Inferred effects: <code>eff [");
     match field(in doc, in json, f, in "performed_effects") {
-        Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+        Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx, in ", "),
         Option::None => {},
     }
     put(inout o, "]</code>");
@@ -205,7 +140,7 @@ fn render_function(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], f: u6
     if has_array_elements(in doc, in json, f, in "declared_unperformed") {
         put(inout o, "; declared but never performed: ");
         match field(in doc, in json, f, in "declared_unperformed") {
-            Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+            Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx, in ", "),
             Option::None => {},
         }
     }
@@ -216,22 +151,7 @@ fn render_function(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], f: u6
 // JSON, `false` if parsing fails.
 pub fn render_footprints_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
     let mut doc = doc_new();
-    let limits = Limits {
-        max_input_bytes: NO_LIMIT,
-        max_depth: SERDE_JSON_NESTING,
-        max_tokens: NO_LIMIT,
-        max_string_bytes: NO_LIMIT,
-        max_total_string_bytes: NO_LIMIT,
-        max_work: NO_LIMIT,
-        max_index_bytes: NO_LIMIT,
-    };
-    let ok = handle Fail[Error] in {
-        doc_parse(inout doc, in json, limits);
-        true
-    } with {
-        return v => v,
-        raise(_e, _k) => false,
-    };
+    let ok = parse_json(inout doc, in json);
     if !ok || doc.tokens.len() == 0 {
         return false;
     }

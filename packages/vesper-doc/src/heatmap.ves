@@ -3,16 +3,10 @@
 // Takes the compact JSON serialization of `vesper_doc::heatmap::Heatmaps`
 // and writes the static HTML `<section id="codex-heatmaps">...</section>`.
 
-use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_new, doc_parse};
+use @vesper/serde::{Doc, Kind, Token, doc_new};
 use @vesper/serde::index::tok;
-use self::page::{
-    NO_LIMIT,
-    SERDE_JSON_NESTING,
-    escape_string_token,
-    field,
-    put,
-    string_field,
-};
+use self::page::{escape_string_token, field, put, string_field};
+use self::tokens::{parse_json, put_joined_strings, str_token_eq};
 
 const PERCENT: u64 = 100;
 const CHANNEL_MAX: u64 = 255;
@@ -49,31 +43,6 @@ const COLOR_FREE: Str = "#eef0f3";
 const COLOR_READ: Str = "#9cc3e6";
 const COLOR_WRITE: Str = "#e8916f";
 const COLOR_CONSUME: Str = "#b48ad6";
-
-// Compare an unescaped JSON string token `t` against `expected`.
-fn str_token_eq(in json: Slice[u8], t: Token, in expected: Str) -> bool {
-    if t.kind != Kind::String || t.escaped {
-        return false;
-    }
-    let exp = expected.as_bytes();
-    let start = wrapping_add(t.start, 1);
-    let end = wrapping_sub(t.end, 1);
-    if wrapping_sub(end, start) != exp.len() {
-        return false;
-    }
-    let mut i: u64 = 0;
-    loop {
-        if i >= exp.len() {
-            return true;
-        }
-        let jb = json.try_get(wrapping_add(start, i)).unwrap_or(0);
-        let eb = exp.try_get(i).unwrap_or(0);
-        if jb != eb {
-            return false;
-        }
-        i = wrapping_add(i, 1);
-    }
-}
 
 fn parse_u64(in json: Slice[u8], t: Token) -> u64 {
     let mut acc: u64 = 0;
@@ -207,30 +176,6 @@ fn put_pass_text(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], row: u6
     }
 }
 
-// Write a comma-separated list of HTML-escaped strings from a JSON array.
-fn put_joined_strings(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], arr_idx: u64) {
-    let a = tok(in doc.tokens, arr_idx);
-    if a.kind != Kind::Array {
-        return;
-    }
-    let mut item = wrapping_add(arr_idx, 1);
-    let mut first = true;
-    loop {
-        if item >= a.next {
-            break;
-        }
-        let t = tok(in doc.tokens, item);
-        if t.kind == Kind::String {
-            if !first {
-                put(inout o, ", ");
-            }
-            escape_string_token(inout o, in json, t);
-            first = false;
-        }
-        item = t.next;
-    }
-}
-
 fn put_selector(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], row: u64) {
     let arr_idx = match field(in doc, in json, row, in "selector") {
         Option::Some(v) => v,
@@ -241,7 +186,7 @@ fn put_selector(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], row: u64
         return;
     }
     put(inout o, ".{");
-    put_joined_strings(inout o, in doc, in json, arr_idx);
+    put_joined_strings(inout o, in doc, in json, arr_idx, in ", ");
     put(inout o, "}");
 }
 
@@ -326,7 +271,7 @@ fn render_row(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], row: u64) 
     put_cells(inout o, in doc, in json, row);
     put(inout o, "<td>");
     match field(in doc, in json, row, in "free") {
-        Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx),
+        Option::Some(arr_idx) => put_joined_strings(inout o, in doc, in json, arr_idx, in ", "),
         Option::None => {},
     }
     put(inout o, "</td></tr>");
@@ -520,22 +465,7 @@ fn render_heatmap(inout o: ChunkSeq[u8], in doc: Doc, in json: Slice[u8], m: u64
 // JSON, `false` if parsing fails.
 pub fn render_heatmaps_json(inout o: ChunkSeq[u8], in json: Slice[u8]) -> bool {
     let mut doc = doc_new();
-    let limits = Limits {
-        max_input_bytes: NO_LIMIT,
-        max_depth: SERDE_JSON_NESTING,
-        max_tokens: NO_LIMIT,
-        max_string_bytes: NO_LIMIT,
-        max_total_string_bytes: NO_LIMIT,
-        max_work: NO_LIMIT,
-        max_index_bytes: NO_LIMIT,
-    };
-    let ok = handle Fail[Error] in {
-        doc_parse(inout doc, in json, limits);
-        true
-    } with {
-        return v => v,
-        raise(_e, _k) => false,
-    };
+    let ok = parse_json(inout doc, in json);
     if !ok || doc.tokens.len() == 0 {
         return false;
     }
