@@ -9,6 +9,7 @@ extern crate vesper_crypto_sys;
 #[rustfmt::skip]
 #[path = "../port/binding.rs"]
 mod binding;
+pub mod network;
 
 use serde::{Deserialize, Serialize};
 use std::{
