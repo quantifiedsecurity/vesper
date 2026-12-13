@@ -36,6 +36,7 @@ use self::evaluate::{
     ITEM_NONE, Negative, Outcome, Verdict, check_module, lowered_pass_two, lowered_program,
     lowered_program_of, parse_tests, parse_without, run_negative, run_test
 };
+use self::mutate::{run_mutate_file};
 use self::options::{Options, parse_options};
 use self::report::{
     Case, FileReport, all_passed, error_json, keep_report, kept_cases, kept_errors, kept_failed,
@@ -1054,6 +1055,9 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
         return run_doctest_file(in o.path.as_slice(), in text.as_str().as_bytes(), o.json);
     }
     if is_dir_path(in o.path.as_slice()) {
+        if o.mutate {
+            return declined_run();
+        }
         // A directory of a package runs the package's tests; any other
         // directory is walked for sources, which is Rust's.
         return match probe_dir(in o.path.as_slice()) {
@@ -1064,7 +1068,12 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
     }
     match probe(in o.path.as_slice()) {
         Probe::ProbeFailed(message) => return failed_run(in o, in message.as_slice()),
-        Probe::ProbePackaged(root) => return run_package(in o, in root.as_slice(), false, false),
+        Probe::ProbePackaged(root) => {
+            if o.mutate {
+                return declined_run();
+            }
+            return run_package(in o, in root.as_slice(), false, false);
+        },
         Probe::ProbeStandalone => {},
     };
     let text = match read_source(in o.path.as_slice()) {
@@ -1072,6 +1081,9 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
         Source::SourceNotUtf8 => return declined_run(),
         Source::SourceText(t) => t,
     };
+    if o.mutate && contains(in text.as_str().as_bytes(), in "@case".as_bytes()) {
+        return declined_run();
+    }
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
     let discovered = match file_step(
         in o,
@@ -1088,5 +1100,15 @@ pub fn run_unit_tests(in packed: Slice[u8]) -> Run eff [Ffi[StdFs]] {
             n
         },
     };
+    if o.mutate {
+        let outcome = run_mutate_file(
+            in o,
+            in o.path.as_slice(),
+            in text.as_str(),
+            in files,
+            discovered
+        );
+        return Run { declined: outcome.declined, stdout: outcome.stdout, error: outcome.error };
+    }
     conclude(in o, in files, discovered)
 }

@@ -1,0 +1,664 @@
+// Standalone-file `vesper test --mutate` (#6606): baseline gate, mutant
+// collection via @vesper/test-runner, splice/check/replay loop, and text/JSON
+// reporting matching src/test_runner.rs.
+
+use @vesper/ast::{Ast};
+use @vesper/cli-commands::{json_bool, json_key, json_string};
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/test-runner::{mutants_words, report_baseline_text_words, report_mutants_text_words};
+use @vesper/test-runner::source::{discover_input};
+use @vesper/test-runner::util::{location, push_decimal};
+use @vesper/test-runner::words::{
+    cursor_new, next_text, next_word, put_flag, put_text, put_word, status_error
+};
+use super::evaluate::{
+    ITEM_NONE, Outcome, Verdict, check_module, lowered_pass_two, lowered_program, parse_tests,
+    parse_without, run_test
+};
+use super::options::{Options};
+use super::report::{FileReport, all_passed, json_file, text_input, total_cases};
+use super::tests::{
+    Discovery, KIND_NEGATIVE, KIND_UNIT, ROW_ENTRY_END, ROW_ENTRY_START, ROW_ITEM, ROW_KIND,
+    ROW_NAME, ROW_WORDS, discover_unit
+};
+
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const LEFT_BRACKET: u8 = 91;
+const RIGHT_BRACKET: u8 = 93;
+const COMMA: u8 = 44;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const SINGLE_QUOTE: u8 = 39;
+
+const FIRST_DIAGNOSTIC_OFFSET: u64 = 8;
+const WORD_BYTES: u64 = 8;
+
+const OUTCOME_KILLED: u64 = 0;
+const OUTCOME_SURVIVED: u64 = 1;
+const OUTCOME_ILL_TYPED: u64 = 2;
+
+const MODE_MUTATE: Str = "mutate";
+const STATUS_KILLED: Str = "killed";
+const STATUS_SURVIVED: Str = "survived";
+const STATUS_ILL_TYPED: Str = "ill_typed";
+const SYNTAX: Str = "syntax";
+const SEMANTIC: Str = "semantic";
+const BASELINE_FAILED_ERROR: Str = "baseline unit tests failed before mutation testing";
+const ALL_REPLAYED_PASSED: Str = "all replayed tests still passed";
+
+pub struct MutateOutcome {
+    pub declined: bool,
+    pub stdout: ChunkSeq[u8],
+    pub error: ChunkSeq[u8]
+}
+
+struct Candidate {
+    function: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    original: ChunkSeq[u8],
+    replacement: ChunkSeq[u8]
+}
+
+struct MutantResult {
+    index: u64,
+    line: u64,
+    column: u64,
+    function: ChunkSeq[u8],
+    original: ChunkSeq[u8],
+    replacement: ChunkSeq[u8],
+    outcome: u64,
+    has_killer: bool,
+    killer: ChunkSeq[u8],
+    has_detail: bool,
+    detail: ChunkSeq[u8]
+}
+
+fn declined_outcome() -> MutateOutcome {
+    MutateOutcome { declined: true, stdout: ChunkSeq::new[u8](), error: ChunkSeq::new[u8]() }
+}
+
+fn text_of(in s: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in s.as_bytes());
+    bytes
+}
+
+fn contains(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() == 0 {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let last = wrapping_sub(hay.len(), needle.len());
+    for start in 0..wrapping_add(last, 1) {
+        let mut matched = true;
+        for k in 0..needle.len() {
+            if hay.try_get(wrapping_add(start, k)).unwrap_or(0) != needle.try_get(k).unwrap_or(0) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn mutate_error_json(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(LEFT_BRACE);
+    json_key(inout r#out, in "error", true);
+    json_string(inout r#out, in message);
+    json_key(inout r#out, in "mode", false);
+    json_string(inout r#out, in MODE_MUTATE.as_bytes());
+    json_key(inout r#out, in "passed", false);
+    json_bool(inout r#out, false);
+    r#out.push(RIGHT_BRACE);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+fn mutate_error_outcome(in o: Options, in message: Slice[u8]) -> MutateOutcome {
+    let stdout = if o.json {
+        mutate_error_json(in message)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    error.extend(in message);
+    MutateOutcome { declined: false, stdout: stdout, error: error }
+}
+
+fn baseline_failed_json(in files: ChunkSeq[FileReport], in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(LEFT_BRACE);
+    json_key(inout r#out, in "error", true);
+    json_string(inout r#out, in message);
+    json_key(inout r#out, in "files", false);
+    r#out.push(LEFT_BRACKET);
+    for i in 0..files.len() {
+        if i != 0 {
+            r#out.push(COMMA);
+        }
+        match files.try_get(i) {
+            Option::Some(f) => json_file(inout r#out, in f),
+            Option::None => {},
+        };
+    }
+    r#out.push(RIGHT_BRACKET);
+    json_key(inout r#out, in "mode", false);
+    json_string(inout r#out, in MODE_MUTATE.as_bytes());
+    json_key(inout r#out, in "passed", false);
+    json_bool(inout r#out, false);
+    r#out.push(RIGHT_BRACE);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+fn baseline_failed_text(in files: ChunkSeq[FileReport]) -> ChunkSeq[u8] {
+    let input = text_input(in files);
+    let result = report_baseline_text_words(in input.as_slice());
+    let mut c = cursor_new(sink result);
+    match status_error(inout c) {
+        Option::Some(message) => message,
+        Option::None => next_text(inout c),
+    }
+}
+
+fn diagnostic_text(
+    count: u64,
+    in kind: Str,
+    in code: Slice[u8],
+    in message: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout text, count);
+    text.push(SPACE);
+    text.extend(in kind.as_bytes());
+    text.extend(in " error(s); first: ".as_bytes());
+    text.extend(in code);
+    text.push(SPACE);
+    text.extend(in message);
+    text
+}
+
+fn first_syntax_error(count: u64, in fields: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let bytes = fields.as_slice();
+    let code_len = bytes.try_read_u64_le(FIRST_DIAGNOSTIC_OFFSET).unwrap_or(0);
+    let code_start = wrapping_add(FIRST_DIAGNOSTIC_OFFSET, WORD_BYTES);
+    let code_end = wrapping_add(code_start, code_len);
+    let message_len = bytes.try_read_u64_le(code_end).unwrap_or(0);
+    let message_start = wrapping_add(code_end, WORD_BYTES);
+    let message_end = wrapping_add(message_start, message_len);
+    diagnostic_text(
+        count,
+        in SYNTAX,
+        in bytes[code_start..code_end],
+        in bytes[message_start..message_end]
+    )
+}
+
+fn world_verdict(in text: Str, in ast: Ast, in drop: Slice[u64]) -> Verdict {
+    if drop.len() == 0 {
+        return check_module(in text, in ast);
+    }
+    check_module(in text, in parse_without(in text, in drop, ITEM_NONE))
+}
+
+fn splice_source(
+    in original: Slice[u8],
+    start: u64,
+    end: u64,
+    in replacement: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut spliced: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if start > end || end > original.len() {
+        return spliced;
+    }
+    spliced.extend(in original[0..start]);
+    spliced.extend(in replacement);
+    spliced.extend(in original[end..original.len()]);
+    spliced
+}
+
+fn status_name(outcome: u64) -> Str {
+    if outcome == OUTCOME_KILLED {
+        STATUS_KILLED
+    } else if outcome == OUTCOME_SURVIVED {
+        STATUS_SURVIVED
+    } else {
+        STATUS_ILL_TYPED
+    }
+}
+
+fn json_mutant(inout r#out: ChunkSeq[u8], in display: Slice[u8], in m: MutantResult) {
+    r#out.push(LEFT_BRACE);
+    json_key(inout r#out, in "column", true);
+    push_decimal(inout r#out, m.column);
+    if m.has_detail {
+        json_key(inout r#out, in "detail", false);
+        json_string(inout r#out, in m.detail.as_slice());
+    }
+    json_key(inout r#out, in "file", false);
+    json_string(inout r#out, in display);
+    json_key(inout r#out, in "function", false);
+    json_string(inout r#out, in m.function.as_slice());
+    json_key(inout r#out, in "index", false);
+    push_decimal(inout r#out, m.index);
+    if m.has_killer {
+        json_key(inout r#out, in "killed_by", false);
+        json_string(inout r#out, in m.killer.as_slice());
+    }
+    json_key(inout r#out, in "line", false);
+    push_decimal(inout r#out, m.line);
+    json_key(inout r#out, in "original", false);
+    json_string(inout r#out, in m.original.as_slice());
+    json_key(inout r#out, in "replacement", false);
+    json_string(inout r#out, in m.replacement.as_slice());
+    json_key(inout r#out, in "status", false);
+    json_string(inout r#out, in status_name(m.outcome).as_bytes());
+    r#out.push(RIGHT_BRACE);
+}
+
+fn mutate_json(
+    in display: Slice[u8],
+    passed: bool,
+    total_candidates: u64,
+    offset: u64,
+    tested: u64,
+    capped: bool,
+    killed: u64,
+    survived: u64,
+    ill_typed: u64,
+    in results: ChunkSeq[MutantResult]
+) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(LEFT_BRACE);
+    json_key(inout r#out, in "capped", true);
+    json_bool(inout r#out, capped);
+    json_key(inout r#out, in "ill_typed", false);
+    push_decimal(inout r#out, ill_typed);
+    json_key(inout r#out, in "killed", false);
+    push_decimal(inout r#out, killed);
+    json_key(inout r#out, in "mode", false);
+    json_string(inout r#out, in MODE_MUTATE.as_bytes());
+    json_key(inout r#out, in "mutants", false);
+    r#out.push(LEFT_BRACKET);
+    for i in 0..results.len() {
+        if i != 0 {
+            r#out.push(COMMA);
+        }
+        match results.try_get(i) {
+            Option::Some(m) => json_mutant(inout r#out, in display, in m),
+            Option::None => {},
+        };
+    }
+    r#out.push(RIGHT_BRACKET);
+    json_key(inout r#out, in "offset", false);
+    push_decimal(inout r#out, offset);
+    json_key(inout r#out, in "passed", false);
+    json_bool(inout r#out, passed);
+    json_key(inout r#out, in "survived", false);
+    push_decimal(inout r#out, survived);
+    json_key(inout r#out, in "tested", false);
+    push_decimal(inout r#out, tested);
+    json_key(inout r#out, in "total_candidates", false);
+    push_decimal(inout r#out, total_candidates);
+    r#out.push(RIGHT_BRACE);
+    r#out.push(LINE_FEED);
+    r#out
+}
+
+fn mutate_text(
+    in display: Slice[u8],
+    in results: ChunkSeq[MutantResult],
+    killed: u64,
+    survived: u64,
+    ill_typed: u64,
+    tested: u64,
+    total_candidates: u64
+) -> ChunkSeq[u8] {
+    let mut w: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_word(inout w, results.len());
+    for i in 0..results.len() {
+        match results.try_get(i) {
+            Option::Some(m) => {
+                put_text(inout w, in display);
+                put_word(inout w, m.line);
+                put_word(inout w, m.column);
+                put_text(inout w, in m.function.as_slice());
+                put_text(inout w, in m.original.as_slice());
+                put_text(inout w, in m.replacement.as_slice());
+                put_word(inout w, m.outcome);
+                if m.outcome == OUTCOME_KILLED {
+                    put_flag(inout w, m.has_killer);
+                    if m.has_killer {
+                        put_text(inout w, in m.killer.as_slice());
+                    }
+                }
+            },
+            Option::None => {},
+        };
+    }
+    put_word(inout w, killed);
+    put_word(inout w, survived);
+    put_word(inout w, ill_typed);
+    put_word(inout w, tested);
+    put_word(inout w, total_candidates);
+    let words = report_mutants_text_words(in w.as_slice());
+    let mut c = cursor_new(sink words);
+    match status_error(inout c) {
+        Option::Some(message) => message,
+        Option::None => next_text(inout c),
+    }
+}
+
+// Runs standalone-file mutation testing after the baseline unit suite ran.
+pub fn run_mutate_file(
+    in o: Options,
+    in display: Slice[u8],
+    in original_text: Str,
+    in baseline_files: ChunkSeq[FileReport],
+    discovered: u64
+) -> MutateOutcome {
+    if !all_passed(in baseline_files) {
+        let stdout = if o.json {
+            baseline_failed_json(in baseline_files, in BASELINE_FAILED_ERROR.as_bytes())
+        } else {
+            baseline_failed_text(in baseline_files)
+        };
+        return MutateOutcome {
+            declined: false,
+            stdout: stdout,
+            error: text_of(in BASELINE_FAILED_ERROR)
+        };
+    }
+    if discovered == 0 {
+        let mut msg = text_of(in "no Vesper unit tests found in ");
+        msg.extend(in o.path.as_slice());
+        return mutate_error_outcome(in o, in msg.as_slice());
+    }
+    if o.has_filter && total_cases(in baseline_files) == 0 {
+        let mut msg = text_of(in "no Vesper unit tests matched filter '");
+        msg.extend(in o.filter.as_slice());
+        msg.push(SINGLE_QUOTE);
+        return mutate_error_outcome(in o, in msg.as_slice());
+    }
+    if diagnostic_count(in parse_for(in original_text, true)) != 0 {
+        return declined_outcome();
+    }
+    let original_bytes = original_text.as_bytes();
+    let ast = parse_tests(in original_text);
+    let empty_rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let empty_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let disc_in = discover_input(
+        in original_bytes,
+        in ast,
+        in empty_rows.as_slice(),
+        in empty_names.as_slice()
+    );
+    let (names, rows, _) = match discover_unit(in disc_in.as_slice(), in ast) {
+        Discovery::FoundUnit(names, rows, specs) => (names, rows, specs),
+        Discovery::DiscoverFailed(_) | Discovery::FoundOtherMode => return declined_outcome(),
+    };
+    let name_bytes = names.as_slice();
+    let total = rows.len() / ROW_WORDS;
+    let mut negatives: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut selected: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut minput: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_text(inout minput, in original_bytes);
+    put_word(inout minput, total);
+    for t in 0..total {
+        let at = wrapping_mul(t, ROW_WORDS);
+        let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
+        let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
+        let entry_end = rows.try_get(wrapping_add(at, ROW_ENTRY_END)).unwrap_or(0);
+        put_text(inout minput, in name_bytes[entry_start..entry_end]);
+        if rows.try_get(wrapping_add(at, ROW_KIND)).unwrap_or(KIND_UNIT) == KIND_NEGATIVE {
+            negatives.push(rows.try_get(wrapping_add(at, ROW_ITEM)).unwrap_or(ITEM_NONE));
+        } else if !o.has_filter
+            || contains(in name_bytes[name_start..entry_start], in o.filter.as_slice())
+        {
+            selected.push(t);
+        }
+    }
+    if selected.len() == 0 {
+        return declined_outcome();
+    }
+    let mwords = mutants_words(in minput.as_slice());
+    let mut c = cursor_new(sink mwords);
+    match status_error(inout c) {
+        Option::Some(_) => return declined_outcome(),
+        Option::None => {},
+    };
+    let total_candidates = next_word(inout c);
+    if total_candidates == 0 {
+        let mut msg = text_of(in "no mutation sites found outside test functions in ");
+        msg.extend(in o.path.as_slice());
+        msg.extend(
+            in " (mutants are replayed against unit, budget-gate, property and SimPulse tests)"
+                .as_bytes()
+        );
+        return mutate_error_outcome(in o, in msg.as_slice());
+    }
+    if o.mutant_offset >= total_candidates {
+        let mut msg = text_of(in "--mutant-offset ");
+        push_decimal(inout msg, o.mutant_offset);
+        msg.extend(in " is outside the ".as_bytes());
+        push_decimal(inout msg, total_candidates);
+        msg.extend(in " mutation candidate(s)".as_bytes());
+        return mutate_error_outcome(in o, in msg.as_slice());
+    }
+    let start = o.mutant_offset;
+    let remaining = wrapping_sub(total_candidates, start);
+    let limit = if remaining < o.max_mutants {
+        remaining
+    } else {
+        o.max_mutants
+    };
+    let end = wrapping_add(start, limit);
+    let capped = end < total_candidates;
+    let mut candidates: ChunkSeq[Candidate] = ChunkSeq::new[Candidate]();
+    for i in 0..total_candidates {
+        let func = next_text(inout c);
+        let cstart = next_word(inout c);
+        let cend = next_word(inout c);
+        let orig = next_text(inout c);
+        let repl = next_text(inout c);
+        if i >= start && i < end {
+            candidates.push(Candidate {
+                function: func,
+                start: cstart,
+                end: cend,
+                original: orig,
+                replacement: repl
+            });
+        }
+    }
+    let mut killed: u64 = 0;
+    let mut survived: u64 = 0;
+    let mut ill_typed: u64 = 0;
+    let mut results: ChunkSeq[MutantResult] = ChunkSeq::new[MutantResult]();
+    for k in 0..candidates.len() {
+        let idx = wrapping_add(start, k);
+        let cand = match candidates.try_get(k) {
+            Option::Some(v) => v,
+            Option::None => return declined_outcome(),
+        };
+        if cand.start > cand.end || cand.end > original_bytes.len() {
+            return declined_outcome();
+        }
+        let (line, column) = location(in original_bytes, cand.start);
+        let spliced_bytes = splice_source(
+            in original_bytes,
+            cand.start,
+            cand.end,
+            in cand.replacement.as_slice()
+        );
+        let spliced = match String::from_utf8(in spliced_bytes.as_slice()) {
+            Option::Some(s) => s,
+            Option::None => return declined_outcome(),
+        };
+        let parsed = parse_for(in spliced.as_str(), true);
+        let syntax_n = diagnostic_count(in parsed);
+        if syntax_n != 0 {
+            let err = first_syntax_error(syntax_n, in syntax_fields(in parsed));
+            ill_typed = wrapping_add(ill_typed, 1);
+            results.push(MutantResult {
+                index: idx,
+                line: line,
+                column: column,
+                function: cand.function,
+                original: cand.original,
+                replacement: cand.replacement,
+                outcome: OUTCOME_ILL_TYPED,
+                has_killer: false,
+                killer: ChunkSeq::new[u8](),
+                has_detail: true,
+                detail: err
+            });
+            continue;
+        }
+        let mast = parse_tests(in spliced.as_str());
+        match world_verdict(in spliced.as_str(), in mast, in negatives.as_slice()) {
+            Verdict::VerdictClean => {},
+            Verdict::VerdictDiagnosed(count, code, message, _) => {
+                let err = diagnostic_text(
+                    count,
+                    in SEMANTIC,
+                    in code.as_slice(),
+                    in message.as_slice()
+                );
+                ill_typed = wrapping_add(ill_typed, 1);
+                results.push(MutantResult {
+                    index: idx,
+                    line: line,
+                    column: column,
+                    function: cand.function,
+                    original: cand.original,
+                    replacement: cand.replacement,
+                    outcome: OUTCOME_ILL_TYPED,
+                    has_killer: false,
+                    killer: ChunkSeq::new[u8](),
+                    has_detail: true,
+                    detail: err
+                });
+                continue;
+            },
+            Verdict::VerdictUnchecked => return declined_outcome(),
+        };
+        let mut joined = String::new();
+        let mut program = match lowered_program(in spliced.as_str(), in negatives.as_slice()) {
+            Option::Some(l) => l,
+            Option::None =>
+                match lowered_pass_two(
+                    in spliced.as_str(),
+                    in parse_without(in spliced.as_str(), in negatives.as_slice(), ITEM_NONE)
+                )
+            {
+                Option::Some((l, pass_two_text)) => {
+                    joined = pass_two_text;
+                    l
+                },
+                Option::None => return declined_outcome(),
+            },
+        };
+        let use_joined = joined.len() != 0;
+        let mut was_killed = false;
+        let mut killer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for s_idx in 0..selected.len() {
+            let t = selected.try_get(s_idx).unwrap_or(0);
+            let at = wrapping_mul(t, ROW_WORDS);
+            let name_start = rows.try_get(wrapping_add(at, ROW_NAME)).unwrap_or(0);
+            let entry_start = rows.try_get(wrapping_add(at, ROW_ENTRY_START)).unwrap_or(0);
+            let entry_end = rows.try_get(wrapping_add(at, ROW_ENTRY_END)).unwrap_or(0);
+            let entry = match String::from_utf8(in name_bytes[entry_start..entry_end]) {
+                Option::Some(e) => e,
+                Option::None => return declined_outcome(),
+            };
+            let outcome = if use_joined {
+                run_test(in joined.as_str(), inout program, in entry.as_str(), o.fuel)
+            } else {
+                run_test(in spliced.as_str(), inout program, in entry.as_str(), o.fuel)
+            };
+            match outcome {
+                Outcome::TestDeclined => return declined_outcome(),
+                Outcome::TestEnded(passed, _, message) => {
+                    if !passed {
+                        was_killed = true;
+                        killer.extend(in name_bytes[name_start..entry_start]);
+                        detail = message;
+                        break;
+                    }
+                },
+            };
+        }
+        if was_killed {
+            killed = wrapping_add(killed, 1);
+            results.push(MutantResult {
+                index: idx,
+                line: line,
+                column: column,
+                function: cand.function,
+                original: cand.original,
+                replacement: cand.replacement,
+                outcome: OUTCOME_KILLED,
+                has_killer: true,
+                killer: killer,
+                has_detail: true,
+                detail: detail
+            });
+        } else {
+            survived = wrapping_add(survived, 1);
+            results.push(MutantResult {
+                index: idx,
+                line: line,
+                column: column,
+                function: cand.function,
+                original: cand.original,
+                replacement: cand.replacement,
+                outcome: OUTCOME_SURVIVED,
+                has_killer: false,
+                killer: ChunkSeq::new[u8](),
+                has_detail: true,
+                detail: text_of(in ALL_REPLAYED_PASSED)
+            });
+        }
+    }
+    if wrapping_add(killed, survived) == 0 {
+        let mut msg = text_of(in "all ");
+        push_decimal(inout msg, ill_typed);
+        msg.extend(in " mutant(s) were ill-typed; no runnable mutant to test".as_bytes());
+        return mutate_error_outcome(in o, in msg.as_slice());
+    }
+    let passed = survived == 0;
+    let tested = results.len();
+    let stdout = if o.json {
+        mutate_json(
+            in display,
+            passed,
+            total_candidates,
+            start,
+            tested,
+            capped,
+            killed,
+            survived,
+            ill_typed,
+            in results
+        )
+    } else {
+        mutate_text(in display, in results, killed, survived, ill_typed, tested, total_candidates)
+    };
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !passed {
+        error.extend(in "mutation gate failed: ".as_bytes());
+        push_decimal(inout error, survived);
+        error.extend(in " mutant(s) survived".as_bytes());
+    }
+    MutateOutcome { declined: false, stdout: stdout, error: error }
+}
