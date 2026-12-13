@@ -581,6 +581,63 @@ fn cli_test_engine_answers_as_recorded() {
                 show(&ours)
             );
         }
+        if only.is_none() || only.as_deref() == Some("budget_gate") {
+            let budget_source = r#"
+test {
+    @test(max_stack = 1024, zero_alloc = true)
+    fn gate_pass() -> bool {
+        true
+    }
+
+    @test
+    fn ct_gate() -> bool eff [ConstTime] {
+        true
+    }
+
+    @test(max_cycles = 500)
+    fn gate_fail() -> bool {
+        false
+    }
+}
+"#;
+            std::fs::write(work.join("budget_gate.ves"), budget_source).unwrap();
+            let text_argv = ["vesper", "test", "budget_gate.ves", "--no-cache"]
+                .map(String::from)
+                .to_vec();
+            let text_ans = cli
+                .prepared
+                .answer(&text_argv, &work)
+                .unwrap_or_else(|e| panic!("vesper test budget_gate.ves trapped: {e}"));
+            let expected_text = "budget_gate.ves:3:5: FAIL gate_pass (budget gate not enforced: this harness cannot yet check max_stack, zero_alloc (the unit run passed)) [evaluator]\nbudget_gate.ves:8:5: FAIL ct_gate (budget gate not enforced: this harness cannot yet check its budget (the unit run passed)) [evaluator]\nbudget_gate.ves:13:5: FAIL gate_fail (assertion failed: test returned false) [evaluator]\ntests: 0 passed, 3 failed (0 file error(s))\n";
+            assert!(
+                text_ans.code == 1
+                    && text_ans.stdout == expected_text.as_bytes()
+                    && text_ans.stderr == b"vesper: 3 test(s) failed (0 file error(s))\n",
+                "vesper test budget_gate.ves answered:\n{}",
+                show(&text_ans)
+            );
+            let json_argv = ["vesper", "test", "budget_gate.ves", "--no-cache", "--json"]
+                .map(String::from)
+                .to_vec();
+            let json_ans = cli
+                .prepared
+                .answer(&json_argv, &work)
+                .unwrap_or_else(|e| panic!("vesper test budget_gate.ves --json trapped: {e}"));
+            let expected_json = concat!(
+                "{\"failed\":3,\"files\":[{\"file\":\"budget_gate.ves\",\"passed\":false,\"tests\":[",
+                "{\"anvil_mode\":\"BudgetGate\",\"column\":5,\"engine\":\"evaluator\",\"line\":3,\"message\":\"budget gate not enforced: this harness cannot yet check max_stack, zero_alloc (the unit run passed)\",\"name\":\"gate_pass\",\"passed\":false,\"result\":\"true\"},",
+                "{\"anvil_mode\":\"BudgetGate\",\"column\":5,\"engine\":\"evaluator\",\"line\":8,\"message\":\"budget gate not enforced: this harness cannot yet check its budget (the unit run passed)\",\"name\":\"ct_gate\",\"passed\":false,\"result\":\"true\"},",
+                "{\"anvil_mode\":\"BudgetGate\",\"column\":5,\"engine\":\"evaluator\",\"line\":13,\"message\":\"assertion failed: test returned false\",\"name\":\"gate_fail\",\"passed\":false,\"result\":\"false\"}",
+                "]}],\"mode\":\"unit\",\"passed\":false,\"total\":3}\n"
+            );
+            assert!(
+                json_ans.code == 1
+                    && json_ans.stdout == expected_json.as_bytes()
+                    && json_ans.stderr == b"vesper: 3 test(s) failed (0 file error(s))\n",
+                "vesper test budget_gate.ves --json answered:\n{}",
+                show(&json_ans)
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
         for (label, (yes, no)) in &by_label {
             eprintln!("{label}: {yes} answered, {no} declined");

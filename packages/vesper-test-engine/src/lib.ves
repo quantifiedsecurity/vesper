@@ -47,8 +47,9 @@ use self::source::{
     walk_sources
 };
 use self::tests::{
-    Discovery, ROW_ENTRY_END, ROW_ENTRY_START, ROW_ITEM, ROW_NAME, ROW_NEGATIVE, ROW_SPAN_START,
-    ROW_SPEC_END, ROW_SPEC_START, ROW_WORDS, discover_unit
+    BUDGET_MAX_CYCLES, BUDGET_MAX_STACK, BUDGET_ZERO_ALLOC, Discovery, ROW_BUDGET, ROW_ENTRY_END,
+    ROW_ENTRY_START, ROW_ITEM, ROW_NAME, ROW_NEGATIVE, ROW_SPAN_START, ROW_SPEC_END, ROW_SPEC_START,
+    ROW_WORDS, discover_unit
 };
 use @vesper-std/fs::{is_dir_path};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -299,8 +300,37 @@ fn negative_case(
         message: message,
         has_result: false,
         result: ChunkSeq::new[u8](),
-        negative: true
+        negative: true,
+        budget_gate: false
     })
+}
+
+fn append_gate_name(inout msg: ChunkSeq[u8], inout any: bool, in label: Str) {
+    if any {
+        msg.extend(in ", ".as_bytes());
+    }
+    msg.extend(in label.as_bytes());
+    any = true;
+}
+
+fn budget_gate_message(budget_bits: u64) -> ChunkSeq[u8] {
+    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    msg.extend(in "budget gate not enforced: this harness cannot yet check ".as_bytes());
+    let mut any = false;
+    if (budget_bits & BUDGET_MAX_STACK) != 0 {
+        append_gate_name(inout msg, inout any, in "max_stack");
+    }
+    if (budget_bits & BUDGET_MAX_CYCLES) != 0 {
+        append_gate_name(inout msg, inout any, in "max_cycles");
+    }
+    if (budget_bits & BUDGET_ZERO_ALLOC) != 0 {
+        append_gate_name(inout msg, inout any, in "zero_alloc");
+    }
+    if !any {
+        msg.extend(in "its budget".as_bytes());
+    }
+    msg.extend(in " (the unit run passed)".as_bytes());
+    msg
 }
 
 // What one file left: nothing to report (its tests are declined), no
@@ -627,6 +657,8 @@ fn file_step(
         let (line, column) = case_location(in original, in map, span_start);
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         name.extend(in name_bytes[name_start..entry_start]);
+        let budget_bits = rows.try_get(wrapping_add(at, ROW_BUDGET)).unwrap_or(0);
+        let is_budget_gate = budget_bits != 0;
         let outcome = if use_joined {
             run_test(in joined.as_str(), inout program, in entry.as_str(), o.fuel)
         } else {
@@ -635,6 +667,16 @@ fn file_step(
         match outcome {
             Outcome::TestDeclined => return FileStep::StepDeclined,
             Outcome::TestEnded(passed, result, message) => {
+                let final_passed = if is_budget_gate && passed {
+                    false
+                } else {
+                    passed
+                };
+                let final_message = if is_budget_gate && passed {
+                    budget_gate_message(budget_bits)
+                } else {
+                    message
+                };
                 let mut shown: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 let has_result = match result {
                     Option::Some(r) => {
@@ -647,11 +689,12 @@ fn file_step(
                     name: name,
                     line: line,
                     column: column,
-                    passed: passed,
-                    message: message,
+                    passed: final_passed,
+                    message: final_message,
                     has_result: has_result,
                     result: shown,
-                    negative: false
+                    negative: false,
+                    budget_gate: is_budget_gate
                 });
             },
         };

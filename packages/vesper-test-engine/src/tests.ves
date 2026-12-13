@@ -13,7 +13,14 @@ use @vesper/test-runner::words::{
 
 // `TestMode` numbers of tests_words (`mode` of tests/common/test_runner_words.rs).
 const MODE_UNIT: u64 = 0;
+const MODE_BUDGET_GATE: u64 = 3;
 const MODE_EXPECT_ERROR: u64 = 4;
+
+// Budget gate bitmask stored in `ROW_BUDGET`.
+pub const BUDGET_MAX_STACK: u64 = 1;
+pub const BUDGET_MAX_CYCLES: u64 = 2;
+pub const BUDGET_ZERO_ALLOC: u64 = 4;
+const BUDGET_GATE_FLAG: u64 = 8;
 // `FaultProfile` words: none, the three named ones, else a custom text.
 const FAULT_NONE: u64 = 0;
 const FAULT_NAMED_LAST: u64 = 3;
@@ -47,14 +54,19 @@ fn skip_flagged_word(inout c: Cursor) {
     }
 }
 
-// What kind of test a discovered plan is.
+// What kind of test a discovered plan is, plus its `ROW_BUDGET` bitmask.
 enum PlanKind {
-    // A plain unit test.
+    // A plain unit test or budget-gated unit test.
     PlanUnit,
     // An `expect_error` test: its spec was written to `specs`.
     PlanNegative,
     // Any other mode, or a pin: not run by this engine.
     PlanOther
+}
+
+struct PlanMeta {
+    kind: PlanKind,
+    budget: u64
 }
 
 // A flagged text of the plan (`Option<String>`), written to `specs` as the
@@ -72,14 +84,16 @@ fn copy_flagged_text(inout c: Cursor, inout specs: ChunkSeq[u8]) {
 // One discovered test's plan, read past, and its kind. An `expect_error`
 // spec goes to `specs` in `verify_expect_error`'s order (the plan has the
 // primary and related texts before the message).
-fn read_plan(inout c: Cursor, inout specs: ChunkSeq[u8]) -> PlanKind {
+fn read_plan(inout c: Cursor, inout specs: ChunkSeq[u8]) -> PlanMeta {
     let name = next_text(inout c);
     let mode = next_word(inout c);
     // has_property_params, uses_simpulse
     let property_params = next_flag(inout c);
     let simpulse = next_flag(inout c);
-    skip_option(inout c);
-    skip_option(inout c);
+    let has_max_stack = next_flag(inout c);
+    let _ = next_word(inout c);
+    let has_max_cycles = next_flag(inout c);
+    let _ = next_word(inout c);
     // zero_alloc, const_time, realtime
     let zero_alloc = next_flag(inout c);
     let const_time = next_flag(inout c);
@@ -107,7 +121,7 @@ fn read_plan(inout c: Cursor, inout specs: ChunkSeq[u8]) -> PlanKind {
     let seed = next_word(inout c);
     let pins = next_word(inout c);
     if pins != 0 {
-        return PlanKind::PlanOther;
+        return PlanMeta { kind: PlanKind::PlanOther, budget: 0 };
     }
     // fuel_limit and timeout_ms: a flag, then the value only when set.
     skip_flagged_word(inout c);
@@ -116,11 +130,23 @@ fn read_plan(inout c: Cursor, inout specs: ChunkSeq[u8]) -> PlanKind {
     let nondeterministic = next_flag(inout c);
     let ambient = next_flag(inout c);
     if mode == MODE_UNIT {
-        PlanKind::PlanUnit
+        PlanMeta { kind: PlanKind::PlanUnit, budget: 0 }
     } else if mode == MODE_EXPECT_ERROR && has_expect_error {
-        PlanKind::PlanNegative
+        PlanMeta { kind: PlanKind::PlanNegative, budget: 0 }
+    } else if mode == MODE_BUDGET_GATE {
+        let mut bits = BUDGET_GATE_FLAG;
+        if has_max_stack {
+            bits = bits | BUDGET_MAX_STACK;
+        }
+        if has_max_cycles {
+            bits = bits | BUDGET_MAX_CYCLES;
+        }
+        if zero_alloc {
+            bits = bits | BUDGET_ZERO_ALLOC;
+        }
+        PlanMeta { kind: PlanKind::PlanUnit, budget: bits }
     } else {
-        PlanKind::PlanOther
+        PlanMeta { kind: PlanKind::PlanOther, budget: 0 }
     }
 }
 
@@ -147,7 +173,8 @@ pub fn discover_unit(in input: Slice[u8], in a: Ast) -> Discovery {
         let span_start = next_word(inout c);
         let span_end = next_word(inout c);
         let spec_start = specs.len();
-        let negative = match read_plan(inout c, inout specs) {
+        let plan_meta = read_plan(inout c, inout specs);
+        let negative = match plan_meta.kind {
             PlanKind::PlanUnit => false,
             PlanKind::PlanNegative => true,
             PlanKind::PlanOther => return Discovery::FoundOtherMode,
@@ -168,14 +195,16 @@ pub fn discover_unit(in input: Slice[u8], in a: Ast) -> Discovery {
         rows.push(if negative { 1 } else { 0 });
         rows.push(spec_start);
         rows.push(specs.len());
+        rows.push(plan_meta.budget);
     }
     Discovery::FoundUnit(names, rows, specs)
 }
 
 // Words of `rows` per test: the name start, the entry start and end in
 // `names`, the span start, the module item index, whether it is an
-// `expect_error` test, and the start and end of its spec in `specs`.
-pub const ROW_WORDS: u64 = 8;
+// `expect_error` test, the start and end of its spec in `specs`, and its
+// `BudgetGate` bitmask (0 for non-budget tests).
+pub const ROW_WORDS: u64 = 9;
 pub const ROW_NAME: u64 = 0;
 pub const ROW_ENTRY_START: u64 = 1;
 pub const ROW_ENTRY_END: u64 = 2;
@@ -184,3 +213,4 @@ pub const ROW_ITEM: u64 = 4;
 pub const ROW_NEGATIVE: u64 = 5;
 pub const ROW_SPEC_START: u64 = 6;
 pub const ROW_SPEC_END: u64 = 7;
+pub const ROW_BUDGET: u64 = 8;
