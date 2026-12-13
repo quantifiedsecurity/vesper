@@ -562,8 +562,6 @@ fn main() -> i64 { region a { region s { reads[a: Region](1) } } }
 
 /// From `errors_inside_a_specialized_clone_point_at_the_source_once`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn error_in_specialized_clone() {
     rejects(
         r#"fn bad[r: Region](x: i64) -> i64 { r.get(x) }
@@ -577,8 +575,6 @@ fn main() -> i64 { region a { bad[a: Region](1) } }
 
 /// From `region_arguments_specialize_recursive_callees`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn specialize_recursive_callee() {
     evaluates(
         r#"fn fill[r: Region](n: i64) -> i64 {
