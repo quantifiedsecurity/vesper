@@ -52,6 +52,7 @@ unsafe extern "C" {
     fn vesper_highlight_html_is_crlf(has_term: i64, term: i64, has_next: i64, next_byte: i64) -> i64;
     fn vesper_highlight_html_is_line_end(has_term: i64, term: i64, is_crlf: i64) -> i64;
     fn vesper_highlight_json_hex_bytes(src: *mut u64, dst: *mut u64) -> i64;
+    fn vesper_highlight_json_render(theme: *mut u64, tier: i64, has_fallback: i64, fb_kind: *mut u64, fb_code: *mut u64, fb_has_msg: i64, fb_msg: *mut u64, fb_has_span: i64, fb_start: i64, fb_end: i64, span_starts: *mut u64, span_lens: *mut u64, span_meta: *mut u64, span_hovers: *mut u64, hover_starts: *mut u64, hover_ends: *mut u64, hover_texts: *mut u64, hover_text_starts: *mut u64, hover_text_ends: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_json_string_escape(src: *mut u64, dst: *mut u64) -> i64;
     fn vesper_highlight_palette_by_name_kind(name: *mut u64) -> i64;
     fn vesper_highlight_palette_contrast_gate(a: i64, b: i64, num: i64, den: i64) -> i64;
@@ -318,6 +319,15 @@ pub fn json_hex_bytes(src: &[u8], dst: &mut [u8]) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(src, |view_src| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_json_hex_bytes(view_src, view_dst) }));
+    raw as u64
+}
+
+/// Calls `json_render` of the Vesper library `highlight` (`vesper_highlight_json_render`).
+pub fn json_render(theme: &[u8], tier: u8, has_fallback: bool, fb_kind: &[u8], fb_code: &[u8], fb_has_msg: bool, fb_msg: &[u8], fb_has_span: bool, fb_start: u64, fb_end: u64, span_starts: &[u32], span_lens: &[u32], span_meta: &[u32], span_hovers: &[u32], hover_starts: &[u64], hover_ends: &[u64], hover_texts: &[u8], hover_text_starts: &[u32], hover_text_ends: &[u32], dst: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_highlight_json_render` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(theme, |view_theme| vesper_port_abi::with_slice(fb_kind, |view_fb_kind| vesper_port_abi::with_slice(fb_code, |view_fb_code| vesper_port_abi::with_slice(fb_msg, |view_fb_msg| vesper_port_abi::with_slice(span_starts, |view_span_starts| vesper_port_abi::with_slice(span_lens, |view_span_lens| vesper_port_abi::with_slice(span_meta, |view_span_meta| vesper_port_abi::with_slice(span_hovers, |view_span_hovers| vesper_port_abi::with_slice(hover_starts, |view_hover_starts| vesper_port_abi::with_slice(hover_ends, |view_hover_ends| vesper_port_abi::with_slice(hover_texts, |view_hover_texts| vesper_port_abi::with_slice(hover_text_starts, |view_hover_text_starts| vesper_port_abi::with_slice(hover_text_ends, |view_hover_text_ends| vesper_port_abi::with_slice_mut(dst, |view_dst| unsafe { vesper_highlight_json_render(view_theme, tier as i64, has_fallback as i64, view_fb_kind, view_fb_code, fb_has_msg as i64, view_fb_msg, fb_has_span as i64, fb_start as i64, fb_end as i64, view_span_starts, view_span_lens, view_span_meta, view_span_hovers, view_hover_starts, view_hover_ends, view_hover_texts, view_hover_text_starts, view_hover_text_ends, view_dst) }))))))))))))));
     raw as u64
 }
 

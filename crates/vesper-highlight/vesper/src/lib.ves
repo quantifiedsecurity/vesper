@@ -1610,14 +1610,20 @@ const ESC_CHAR_A: u8 = 97;
 const ESC_NIBBLE_MASK: u8 = 15;
 const ESC_HIGH_SHIFT: u8 = 4;
 
-pub fn json_string_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
-    let n = src.len();
-    let mut out_len: u64 = 0;
+fn json_write_escaped_range(
+    in src: Slice[u8],
+    r_start: u64,
+    r_end: u64,
+    inout dst: Slice[u8],
+    out_start: u64,
+) -> u64 {
+    let limit = if r_end <= src.len() { r_end } else { src.len() };
+    let mut out_len = out_start;
     dst.try_set(out_len, ESC_QUOTE);
     out_len = wrapping_add(out_len, 1);
-    let mut i: u64 = 0;
+    let mut i = r_start;
     loop {
-        if i >= n {
+        if i >= limit {
             break;
         }
         let b = wire_g8(in src, i);
@@ -1645,7 +1651,7 @@ pub fn json_string_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
             dst.try_set(wrapping_add(out_len, 3), ESC_CHAR_0);
             dst.try_set(
                 wrapping_add(out_len, 4),
-                hex_nibble(widen_u32((b >> ESC_HIGH_SHIFT) & ESC_NIBBLE_MASK))
+                hex_nibble(widen_u32((b >> ESC_HIGH_SHIFT) & ESC_NIBBLE_MASK)),
             );
             dst.try_set(wrapping_add(out_len, 5), hex_nibble(widen_u32(b & ESC_NIBBLE_MASK)));
             out_len = wrapping_add(out_len, 6);
@@ -1656,6 +1662,10 @@ pub fn json_string_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
     }
     dst.try_set(out_len, ESC_QUOTE);
     wrapping_add(out_len, 1)
+}
+
+pub fn json_string_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
+    json_write_escaped_range(in src, 0, src.len(), inout dst, 0)
 }
 
 pub fn html_escape(in src: Slice[u8], inout dst: Slice[u8]) -> u64 {
@@ -2217,4 +2227,294 @@ pub fn ansi_render(
         i = wrapping_add(i, 1);
     }
     out_len
+}
+
+// ---------------------------------------------------------------------------
+// json.rs: json_render.
+
+const TC_PASS_MODE_IN: u16 = 2;
+const TC_FIELD_LEAF_READ: u16 = 7;
+const TC_TYPE_NOMINAL: u16 = 10;
+const TC_FUNCTION_IDENT: u16 = 12;
+const TC_LITERAL_SCALAR: u16 = 13;
+const TC_PUNCT_LIGATURE: u16 = 15;
+
+const JSON_COMMA: u8 = 44;
+const JSON_BRACE_CLOSE: u8 = 125;
+const JSON_NO_HOVER_U32: u32 = 4294967295;
+const JSON_BYTE_BITS: u64 = 8;
+const JSON_BYTE_MASK: u64 = 255;
+const JSON_NIBBLE_MASK: u64 = 15;
+const JSON_U16_BYTES: u64 = 2;
+const JSON_U32_BYTES: u64 = 4;
+const JSON_U16_BITS: u64 = 16;
+const JSON_U16_MASK: u64 = 65535;
+
+const JSON_SCHEMA: Str = "vesper.chroma.spans/1";
+const JSON_SCHEMA_PREFIX: Str = "{\"schema\":";
+const JSON_THEME_KEY: Str = ",\"theme\":";
+const JSON_TIER_KEY: Str = ",\"tier\":";
+const JSON_FALLBACK_KEY: Str = ",\"fallback\":";
+const JSON_NULL: Str = "null";
+const JSON_KIND_OPEN: Str = "{\"kind\":";
+const JSON_CODE_KEY: Str = ",\"code\":";
+const JSON_MESSAGE_KEY: Str = ",\"message\":";
+const JSON_START_KEY: Str = ",\"start\":";
+const JSON_END_KEY: Str = ",\"end\":";
+const JSON_SPANS_OPEN: Str = ",\"spans\":[";
+const JSON_SPAN_START_KEY: Str = "{\"byte_start\":";
+const JSON_SPAN_LEN_KEY: Str = ",\"byte_len\":";
+const JSON_SPAN_TC_KEY: Str = ",\"token_class\":";
+const JSON_SPAN_CLASS_KEY: Str = ",\"class\":\"";
+const JSON_SPAN_FLAGS_KEY: Str = "\",\"semantic_flags\":";
+const JSON_SPAN_HOVER_KEY: Str = ",\"hover_sym_id\":";
+const JSON_HOVERS_OPEN: Str = "],\"hovers\":[";
+const JSON_HOVER_START_KEY: Str = "{\"start\":";
+const JSON_HOVER_TEXT_KEY: Str = ",\"text\":";
+const JSON_WIRE_HEX_OPEN: Str = "],\"wire_hex\":\"";
+const JSON_TRAILER: Str = "\"}\n";
+
+fn json_write_str(in s: Str, inout dst: Slice[u8], start: u64) -> u64 {
+    css_write_bytes(in s.as_bytes(), inout dst, start)
+}
+
+fn json_write_u64_dec(v: u64, inout dst: Slice[u8], start: u64) -> u64 {
+    let width = html_decimal_width(v);
+    let end = wrapping_add(start, width);
+    let mut pos = end;
+    let mut cur = v;
+    loop {
+        pos = wrapping_sub(pos, 1);
+        let digit = cur % DECIMAL_BASE;
+        cur = cur / DECIMAL_BASE;
+        dst.try_set(pos, wrapping_u8(wrapping_add(digit, widen_u64(ESC_CHAR_0))));
+        if pos <= start {
+            break;
+        }
+    }
+    end
+}
+
+fn json_write_hex_u32_le(v: u32, byte_count: u64, inout dst: Slice[u8], start: u64) -> u64 {
+    let mut out_len = start;
+    let mut val = widen_u64(v);
+    let mut b_idx: u64 = 0;
+    loop {
+        if b_idx >= byte_count {
+            break;
+        }
+        let byte_val = val & JSON_BYTE_MASK;
+        val = val >> JSON_BYTE_BITS;
+        dst.try_set(
+            out_len,
+            hex_nibble(wrapping_u32((byte_val >> ESC_HIGH_SHIFT) & JSON_NIBBLE_MASK)),
+        );
+        dst.try_set(
+            wrapping_add(out_len, 1),
+            hex_nibble(wrapping_u32(byte_val & JSON_NIBBLE_MASK)),
+        );
+        out_len = wrapping_add(out_len, 2);
+        b_idx = wrapping_add(b_idx, 1);
+    }
+    out_len
+}
+
+fn tc_name(class_id: u16) -> Str {
+    if class_id == TC_KEYWORD_CONTROL {
+        return "keyword-control";
+    }
+    if class_id == TC_MODAL_SPECIFIER {
+        return "modal-specifier";
+    }
+    if class_id == TC_PASS_MODE_IN {
+        return "pass-mode-in";
+    }
+    if class_id == TC_PASS_MODE_INOUT {
+        return "pass-mode-inout";
+    }
+    if class_id == TC_PASS_MODE_SINK {
+        return "pass-mode-sink";
+    }
+    if class_id == TC_LINEAR_BINDING {
+        return "linear-binding";
+    }
+    if class_id == TC_FIELD_LEAF_MUT {
+        return "field-leaf-mut";
+    }
+    if class_id == TC_FIELD_LEAF_READ {
+        return "field-leaf-read";
+    }
+    if class_id == TC_EFFECT_LINEAR {
+        return "effect-linear";
+    }
+    if class_id == TC_EFFECT_ABORTABLE {
+        return "effect-abortable";
+    }
+    if class_id == TC_TYPE_NOMINAL {
+        return "type-nominal";
+    }
+    if class_id == TC_WIRE_ENDIAN_SCALAR {
+        return "wire-endian-scalar";
+    }
+    if class_id == TC_FUNCTION_IDENT {
+        return "function-ident";
+    }
+    if class_id == TC_LITERAL_SCALAR {
+        return "literal-scalar";
+    }
+    if class_id == TC_DOC_PROOF_ANCHOR {
+        return "doc-proof-anchor";
+    }
+    if class_id == TC_PUNCT_LIGATURE {
+        return "punct-ligature";
+    }
+    if class_id == TC_COMMENT_TRIVIA {
+        return "comment-trivia";
+    }
+    "whitespace"
+}
+
+pub fn json_render(
+    in theme: Slice[u8],
+    tier: u8,
+    has_fallback: bool,
+    in fb_kind: Slice[u8],
+    in fb_code: Slice[u8],
+    fb_has_msg: bool,
+    in fb_msg: Slice[u8],
+    fb_has_span: bool,
+    fb_start: u64,
+    fb_end: u64,
+    in span_starts: Slice[u32],
+    in span_lens: Slice[u32],
+    in span_meta: Slice[u32],
+    in span_hovers: Slice[u32],
+    in hover_starts: Slice[u64],
+    in hover_ends: Slice[u64],
+    in hover_texts: Slice[u8],
+    in hover_text_starts: Slice[u32],
+    in hover_text_ends: Slice[u32],
+    inout dst: Slice[u8],
+) -> u64 {
+    let mut out_len = json_write_str(in JSON_SCHEMA_PREFIX, inout dst, 0);
+    out_len = json_write_escaped_range(
+        in JSON_SCHEMA.as_bytes(),
+        0,
+        JSON_SCHEMA.len(),
+        inout dst,
+        out_len,
+    );
+    out_len = json_write_str(in JSON_THEME_KEY, inout dst, out_len);
+    out_len = json_write_escaped_range(in theme, 0, theme.len(), inout dst, out_len);
+    out_len = json_write_str(in JSON_TIER_KEY, inout dst, out_len);
+    out_len = json_write_u64_dec(widen_u64(widen_u32(tier)), inout dst, out_len);
+    out_len = json_write_str(in JSON_FALLBACK_KEY, inout dst, out_len);
+    if !has_fallback {
+        out_len = json_write_str(in JSON_NULL, inout dst, out_len);
+    } else {
+        out_len = json_write_str(in JSON_KIND_OPEN, inout dst, out_len);
+        out_len = json_write_escaped_range(in fb_kind, 0, fb_kind.len(), inout dst, out_len);
+        out_len = json_write_str(in JSON_CODE_KEY, inout dst, out_len);
+        out_len = json_write_escaped_range(in fb_code, 0, fb_code.len(), inout dst, out_len);
+        if fb_has_msg {
+            out_len = json_write_str(in JSON_MESSAGE_KEY, inout dst, out_len);
+            out_len = json_write_escaped_range(in fb_msg, 0, fb_msg.len(), inout dst, out_len);
+            if fb_has_span {
+                out_len = json_write_str(in JSON_START_KEY, inout dst, out_len);
+                out_len = json_write_u64_dec(fb_start, inout dst, out_len);
+                out_len = json_write_str(in JSON_END_KEY, inout dst, out_len);
+                out_len = json_write_u64_dec(fb_end, inout dst, out_len);
+            }
+        }
+        dst.try_set(out_len, JSON_BRACE_CLOSE);
+        out_len = wrapping_add(out_len, 1);
+    }
+    out_len = json_write_str(in JSON_SPANS_OPEN, inout dst, out_len);
+    let span_count = span_starts.len();
+    let mut i: u64 = 0;
+    loop {
+        if i >= span_count {
+            break;
+        }
+        if i > 0 {
+            dst.try_set(out_len, JSON_COMMA);
+            out_len = wrapping_add(out_len, 1);
+        }
+        let s_start = facts_g32(in span_starts, i);
+        let s_len = facts_g32(in span_lens, i);
+        let s_meta = widen_u64(facts_g32(in span_meta, i));
+        let s_class = wrapping_u16(s_meta & JSON_U16_MASK);
+        let s_flags = wrapping_u16((s_meta >> JSON_U16_BITS) & JSON_U16_MASK);
+        let s_hover = facts_g32(in span_hovers, i);
+        out_len = json_write_str(in JSON_SPAN_START_KEY, inout dst, out_len);
+        out_len = json_write_u64_dec(widen_u64(s_start), inout dst, out_len);
+        out_len = json_write_str(in JSON_SPAN_LEN_KEY, inout dst, out_len);
+        out_len = json_write_u64_dec(widen_u64(s_len), inout dst, out_len);
+        out_len = json_write_str(in JSON_SPAN_TC_KEY, inout dst, out_len);
+        out_len = json_write_u64_dec(widen_u64(widen_u32(s_class)), inout dst, out_len);
+        out_len = json_write_str(in JSON_SPAN_CLASS_KEY, inout dst, out_len);
+        out_len = json_write_str(in tc_name(s_class), inout dst, out_len);
+        out_len = json_write_str(in JSON_SPAN_FLAGS_KEY, inout dst, out_len);
+        out_len = json_write_u64_dec(widen_u64(widen_u32(s_flags)), inout dst, out_len);
+        out_len = json_write_str(in JSON_SPAN_HOVER_KEY, inout dst, out_len);
+        if s_hover == JSON_NO_HOVER_U32 {
+            out_len = json_write_str(in JSON_NULL, inout dst, out_len);
+        } else {
+            out_len = json_write_u64_dec(widen_u64(s_hover), inout dst, out_len);
+        }
+        dst.try_set(out_len, JSON_BRACE_CLOSE);
+        out_len = wrapping_add(out_len, 1);
+        i = wrapping_add(i, 1);
+    }
+    out_len = json_write_str(in JSON_HOVERS_OPEN, inout dst, out_len);
+    let hover_count = hover_starts.len();
+    i = 0;
+    loop {
+        if i >= hover_count {
+            break;
+        }
+        if i > 0 {
+            dst.try_set(out_len, JSON_COMMA);
+            out_len = wrapping_add(out_len, 1);
+        }
+        let h_start = match hover_starts.try_get(i) {
+            Some(v) => v,
+            None => 0
+        };
+        let h_end = match hover_ends.try_get(i) {
+            Some(v) => v,
+            None => 0
+        };
+        let t_start = widen_u64(facts_g32(in hover_text_starts, i));
+        let t_end = widen_u64(facts_g32(in hover_text_ends, i));
+        out_len = json_write_str(in JSON_HOVER_START_KEY, inout dst, out_len);
+        out_len = json_write_u64_dec(h_start, inout dst, out_len);
+        out_len = json_write_str(in JSON_END_KEY, inout dst, out_len);
+        out_len = json_write_u64_dec(h_end, inout dst, out_len);
+        out_len = json_write_str(in JSON_HOVER_TEXT_KEY, inout dst, out_len);
+        out_len = json_write_escaped_range(in hover_texts, t_start, t_end, inout dst, out_len);
+        dst.try_set(out_len, JSON_BRACE_CLOSE);
+        out_len = wrapping_add(out_len, 1);
+        i = wrapping_add(i, 1);
+    }
+    out_len = json_write_str(in JSON_WIRE_HEX_OPEN, inout dst, out_len);
+    i = 0;
+    loop {
+        if i >= span_count {
+            break;
+        }
+        let s_start = facts_g32(in span_starts, i);
+        let s_len = facts_g32(in span_lens, i);
+        let s_meta = widen_u64(facts_g32(in span_meta, i));
+        let s_class = s_meta & JSON_U16_MASK;
+        let s_flags = (s_meta >> JSON_U16_BITS) & JSON_U16_MASK;
+        let s_hover = facts_g32(in span_hovers, i);
+        out_len = json_write_hex_u32_le(s_start, JSON_U32_BYTES, inout dst, out_len);
+        out_len = json_write_hex_u32_le(s_len, JSON_U32_BYTES, inout dst, out_len);
+        out_len = json_write_hex_u32_le(wrapping_u32(s_class), JSON_U16_BYTES, inout dst, out_len);
+        out_len = json_write_hex_u32_le(wrapping_u32(s_flags), JSON_U16_BYTES, inout dst, out_len);
+        out_len = json_write_hex_u32_le(s_hover, JSON_U32_BYTES, inout dst, out_len);
+        i = wrapping_add(i, 1);
+    }
+    json_write_str(in JSON_TRAILER, inout dst, out_len)
 }
