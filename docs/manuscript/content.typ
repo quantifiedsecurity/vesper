@@ -13926,12 +13926,9 @@ impl TensorIr {
     pub fn fuse_epilogues(self) -> Self {
         match self {
             Self::Q4MatVec { weight, input } => match input.fuse_epilogues() {
-                Self::RmsNorm { x, weight: norm_weight, eps_bits } => Self::FusedRmsNormQ4MatVec {
-                    weight,
-                    norm_weight,
-                    x,
-                    eps_bits,
-                },
+                Self::RmsNorm { x, weight: norm_weight, eps_bits } => {
+                    Self::FusedRmsNormQ4MatVec { weight, norm_weight, x, eps_bits }
+                }
                 other => Self::Q4MatVec { weight, input: Box::new(other) },
             },
             Self::RmsNorm { x, weight, eps_bits } => Self::RmsNorm {
