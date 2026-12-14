@@ -28,10 +28,12 @@
 //!    CI builds `vesper` once and passes it here.
 //!    With [`stage2::BUILDER_ENV`] set, the Stage 2 port builder runs
 //!    first, and the compiler only builds the ports it declines.
-//! 3. Otherwise the in-tree compiler, built by a nested
-//!    `cargo build -p vesper --bin vesper --profile port-compiler` into
-//!    `<target dir>/vesper-port-compiler`, so a plain
-//!    `cargo test -p <crate>` works with nothing installed.
+//! 3. Otherwise there is no compiler: the build stops and says to set
+//!    [`COMPILER_ENV`]. The Rust compiler that a nested
+//!    `cargo build -p vesper` used to build left the repository with the
+//!    tag `rust-compiler-final`; build the shipped one with
+//!    `bazel build //:vesper_shipped` and point [`COMPILER_ENV`] at its
+//!    `vesper`.
 //!
 //! With [`stage2::backend::BACKEND_ENV`] set to `sh7` for qualification,
 //! the builder is required and prebuilt, skipped and fallback builds fail.
@@ -54,7 +56,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-mod nested_build;
 pub mod stage2;
 
 /// Set to `1` to rewrite a stale committed binding instead of failing.
@@ -70,10 +71,6 @@ pub const GENERATED_BINDING_ENV: &str = "VESPER_PORT_GENERATED_BINDING";
 /// dependencies are not beside the crate (Bazel passes execpaths). They add
 /// to the package closure found from the source.
 pub const OBJECT_PACKAGES_ENV: &str = "VESPER_PORT_OBJECT_PACKAGES";
-/// Set on the nested compiler build. A port build script that sees it is
-/// inside the compiler's own dependency closure, which the seed-copy rule
-/// forbids, and fails instead of recursing.
-pub const IN_COMPILER_BUILD_ENV: &str = "VESPER_PORT_IN_COMPILER_BUILD";
 /// The cfg [`Port::build`] sets on the crate being built.
 pub const CFG: &str = "vesper_port";
 /// Set to `1` for a check-only build (`cargo check`): no port is compiled,
@@ -233,7 +230,6 @@ impl Port {
             COMPILER_ENV,
             OBJECT_ENV,
             GENERATED_BINDING_ENV,
-            IN_COMPILER_BUILD_ENV,
             CHECK_ONLY_ENV,
             // So a `cargo build` after `cargo clippy` reruns this script
             // and compiles the ports a clippy run skipped.
@@ -266,15 +262,6 @@ impl Port {
             check_only,
             prebuilt_object.is_some(),
         )?;
-        if std::env::var_os(IN_COMPILER_BUILD_ENV).is_some() {
-            return Err(format!(
-                "{} is port-backed but is being built inside the vesper compiler's own \
-                 dependency closure. Crates inside `cargo tree -p vesper -e normal,build` must \
-                 depend on the frozen seed package instead (see \"Crates the compiler links\" \
-                 in docs/maintenance/porting-a-crate.md).",
-                std::env::var("CARGO_PKG_NAME").unwrap_or_default()
-            ));
-        }
         println!("cargo:rustc-check-cfg=cfg({CFG})");
         println!("cargo:rustc-cfg={CFG}");
         let source = dir.join(&self.source);
@@ -915,152 +902,29 @@ pub(crate) fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The workspace root: the nearest ancestor of the crate being built whose
-/// `Cargo.toml` declares `[workspace]`. Found at run time, because compiled
-/// code must not embed build paths (`env!("CARGO_MANIFEST_DIR")`).
-fn repository() -> Result<PathBuf, String> {
-    let crate_dir = std::fs::canonicalize(env("CARGO_MANIFEST_DIR")?)
-        .map_err(|e| format!("CARGO_MANIFEST_DIR: {e}"))?;
-    crate_dir
-        .ancestors()
-        .find(|dir| {
-            std::fs::read_to_string(dir.join("Cargo.toml"))
-                .is_ok_and(|text| text.lines().any(|l| l.trim() == "[workspace]"))
-        })
-        .map(Path::to_path_buf)
-        .ok_or_else(|| format!("no [workspace] Cargo.toml above {}", crate_dir.display()))
-}
-
-/// The `vesper` executable: [`COMPILER_ENV`], or the in-tree compiler built
-/// by a nested Cargo build (see the crate documentation).
-/// The `vesper` executable ports are compiled with: [`COMPILER_ENV`], else
-/// the one built from this repository (a no-op build when fresh). Crates
-/// that also run it, such as `vesper-sim-session`, call this from build.rs.
+/// The `vesper` executable ports are compiled with: [`COMPILER_ENV`]. CI
+/// builds the shipped compiler once (`bazel build //:vesper_shipped`) and
+/// passes it here. Crates that also run it, such as `vesper-sim-session`,
+/// call this from build.rs.
 pub fn compiler() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os(COMPILER_ENV) {
-        let path = PathBuf::from(path);
-        if !path.is_file() {
-            return Err(format!(
-                "{COMPILER_ENV}={} is not a file; build it with `cargo build --bin vesper`",
-                path.display()
-            ));
-        }
-        println!("cargo:rerun-if-changed={}", path.display());
-        return Ok(path);
+    let Some(path) = std::env::var_os(COMPILER_ENV) else {
+        return Err(format!(
+            "{COMPILER_ENV} is not set: a port needs a `vesper` to build it, and the Rust \
+             compiler that `cargo build -p vesper` built is gone (tag \
+             `rust-compiler-final`). Build the shipped compiler with \
+             `bazel build //:vesper_shipped` and set {COMPILER_ENV} to its `vesper`, or set \
+             {CHECK_ONLY_ENV}=1 to type-check without building ports."
+        ));
+    };
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        return Err(format!(
+            "{COMPILER_ENV}={} is not a file; build it with `bazel build //:vesper_shipped`",
+            path.display()
+        ));
     }
-    let root = repository()?;
-    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) => root.join(dir),
-        None => root.join("target"),
-    }
-    .join("vesper-port-compiler");
-    // Rebuild when the host tool or its local dependency closure changes.
-    for input in [
-        "src",
-        "Cargo.lock",
-        "packages/vesper-preludes/preludes",
-        "lean/RewriteWitness.lean",
-        "lean/StylusAndLintSafety.lean",
-        "tools/proof-audit/Audit.lean",
-    ] {
-        println!("cargo:rerun-if-changed={}", root.join(input).display());
-    }
-    watch_compiler_dependencies(&root)?;
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    // An explicit host triple: the compiler runs here, whatever target the
-    // outer build (or CARGO_BUILD_TARGET) selects, and its path is then
-    // always `<target dir>/<host>/<profile>`.
-    const PROFILE: &str = "port-compiler";
-    let host = env("HOST")?;
-    let mut command = Command::new(&cargo);
-    command
-        .current_dir(&root)
-        .args(["build", "--locked", "-p", "vesper", "--bin", "vesper"])
-        .args(["--profile", PROFILE, "--target", &host])
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env(IN_COMPILER_BUILD_ENV, "1")
-        // Flags the outer build chose for its own target, not this host tool.
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("CARGO_TARGET_DIR");
-    if std::env::var_os("CLIPPY_ARGS").is_some() {
-        // The host compiler is a build dependency of the linted package.
-        command
-            .env_remove("CLIPPY_ARGS")
-            .env_remove("RUSTC_WORKSPACE_WRAPPER");
-    }
-    nested_build::run_alone(&mut command, Path::new(&cargo), &target_dir)?;
-    let exe = format!("vesper{}", std::env::consts::EXE_SUFFIX);
-    Ok(target_dir.join(host).join(PROFILE).join(exe))
-}
-
-/// Cargo resolves registry dependencies from the lockfile. Watch the local
-/// packages reached by normal or build dependencies, including target-specific
-/// and inherited workspace dependencies. Dev dependencies do not build the
-/// host compiler.
-fn watch_compiler_dependencies(root: &Path) -> Result<(), String> {
-    use std::collections::BTreeSet;
-
-    fn read_manifest(path: &Path) -> Result<toml::Table, String> {
-        let source =
-            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        toml::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))
-    }
-
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("{}: {e}", root.display()))?;
-    let manifest = root.join("Cargo.toml");
-    println!("cargo:rerun-if-changed={}", manifest.display());
-    let workspace = read_manifest(&manifest)?;
-    let inherited = workspace
-        .get("workspace")
-        .and_then(|w| w.get("dependencies"));
-    let mut paths = vec![root.clone()];
-    let mut seen = BTreeSet::new();
-    while let Some(dir) = paths.pop() {
-        if !seen.insert(dir.clone()) {
-            continue;
-        }
-        let member = if dir == root {
-            &workspace
-        } else {
-            println!("cargo:rerun-if-changed={}", dir.display());
-            &read_manifest(&dir.join("Cargo.toml"))?
-        };
-        let targets = member.get("target").and_then(toml::Value::as_table);
-        let tables = std::iter::once(member).chain(
-            targets
-                .into_iter()
-                .flat_map(|t| t.values().filter_map(toml::Value::as_table)),
-        );
-        for table in tables {
-            for key in ["dependencies", "build-dependencies"] {
-                let Some(deps) = table.get(key).and_then(toml::Value::as_table) else {
-                    continue;
-                };
-                for (name, spec) in deps {
-                    let (spec, base) =
-                        if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
-                            (inherited.and_then(|d| d.get(name)), &root)
-                        } else {
-                            (Some(spec), &dir)
-                        };
-                    if let Some(path) = spec
-                        .and_then(|d| d.get("path"))
-                        .and_then(toml::Value::as_str)
-                    {
-                        let path = base.join(path);
-                        paths.push(
-                            path.canonicalize()
-                                .map_err(|e| format!("{}: {e}", path.display()))?,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+    println!("cargo:rerun-if-changed={}", path.display());
+    Ok(path)
 }
 
 pub(crate) fn run(command: &mut Command, program: &Path) -> Result<(), String> {

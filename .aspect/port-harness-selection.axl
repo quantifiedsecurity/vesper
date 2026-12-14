@@ -3,6 +3,7 @@
 load("./lib/process.axl", "capture", "command")
 
 _USAGE = "usage: aspect ci port-harness-selection -- --profile {pr|full} --head REF [--event EVENT] [--base REF]"
+_LINK_ROOTS = ["vesper-cranelift-sys", "vesper-codegen-verified"]
 _LINK_TARGETS = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro", "bin", "custom-build"]
 
 def _normalize(path: str) -> str:
@@ -26,7 +27,9 @@ def _workspace(ctx: TaskContext, root: str):
         path = _normalize(_parent(package["manifest_path"]))
         by_path[path] = package["name"]
         directories[package["name"]] = path.removeprefix(workspace_root).lstrip("/")
-    compiler = by_path[workspace_root]
+    # The Rust that survives the compiler's retirement: a change to anything
+    # these crates link can alter every port's build, so it selects them all.
+    link_roots = {name: True for name in _LINK_ROOTS if name in directories}
     linked = {}
     dependents = {}
     sources = {}
@@ -47,7 +50,7 @@ def _workspace(ctx: TaskContext, root: str):
                 if dependency.get("kind") != "dev" and not dependency.get("optional"):
                     linked[name][member] = True
                 dependents.setdefault(member, {})[name] = True
-    return struct(compiler = compiler, directories = directories, linked = linked, sources = sources, dependents = dependents)
+    return struct(link_roots = link_roots, directories = directories, linked = linked, sources = sources, dependents = dependents)
 
 def _closure(seeds: dict, edges: dict) -> dict:
     seen = dict(seeds)
@@ -65,16 +68,16 @@ def _closure(seeds: dict, edges: dict) -> dict:
     return seen
 
 def _select(workspace, changed: list[str]) -> str:
-    compiler_closure = _closure({workspace.compiler: True}, workspace.linked)
+    link_closure = _closure(workspace.link_roots, workspace.linked)
     touched = {}
     for path in changed:
         if path == "docs" or path.startswith("docs/") or ("/" not in path and path != ".md" and path.endswith(".md")):
             continue
         owners = []
         for name, directories in workspace.sources.items():
-            if name != workspace.compiler and any([directory and (path == directory or path.startswith(directory + "/")) for directory in directories]):
+            if any([directory and (path == directory or path.startswith(directory + "/")) for directory in directories]):
                 owners.append(name)
-        if not owners or any([name in compiler_closure for name in owners]):
+        if not owners or any([name in link_closure for name in owners]):
             return "all"
         for name in owners:
             touched[name] = True
@@ -161,10 +164,10 @@ def _test_selection(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     workspace = _workspace(ctx, root)
     for path in [
-        "src/lib.rs", "tests/fixtures/self_host/driver.rs", "Cargo.lock", "Cargo.toml",
+        "tests/fixtures/self_host/driver.rs", "Cargo.lock", "Cargo.toml",
         "scripts/port-harness-plan.json", ".github/workflows/platforms.yml",
-        "packages/vesper-std/src/lib.ves", "crates/vesper-syntax/src/lib.rs",
-        "crates/vesper-alloc/src/lib.rs",
+        "packages/vesper-std/src/lib.ves", "crates/vesper-cranelift-sys/src/lib.rs",
+        "crates/vesper-native-link/src/lib.rs",
     ]:
         if _select(workspace, [path]) != "all":
             fail("Expected all ports for " + path)
@@ -180,9 +183,6 @@ def _test_selection(ctx: TaskContext) -> int:
         if result != expected:
             fail("Expected port selection %r for %r, got %r" % (expected, changed, result))
 
-    seeds = sorted([name for name in _closure({workspace.compiler: True}, workspace.linked) if name.endswith("-seed")])
-    if not seeds or _select(workspace, [workspace.directories[seeds[0]] + "/src/lib.rs"]) != "all":
-        fail("Expected all ports for a compiler seed")
     picked = _select(workspace, ["crates/vesper-beacon/tests/behavior.rs", "docs/x.md"]).split()
     if "vesper-beacon" not in picked or "vesper-beacon-arrow" not in picked:
         fail("Expected the Beacon port and its dependent")

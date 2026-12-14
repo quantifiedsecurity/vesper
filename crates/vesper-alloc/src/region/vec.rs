@@ -203,6 +203,3 @@ pub(crate) unsafe fn drop_elems<T>(base: *mut u8, len: usize) {
     // first `len` elements are initialized, and removes the slot first.
     unsafe { drop_range(base.cast::<T>(), 0, len) }
 }
-
-#[cfg(not(vesper_port))]
-include!("../../seed/src/vec.rs");

@@ -530,7 +530,7 @@ fn guest_path(base: &Path, path: &Path) -> Result<String, String> {
 }
 
 /// A single-file port as a package whose `src/lib.ves` is the file, as
-/// tests/self_host_codegen_export.rs builds it for @vesper/export-build.
+/// the Stage 2 export builder (@vesper/export-build) is given it.
 fn wrap_file(file: &Path, library: &str, dir: &Path) -> Result<PathBuf, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let manifest = format!(

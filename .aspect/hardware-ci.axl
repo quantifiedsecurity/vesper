@@ -1,6 +1,13 @@
 """Prepare dependencies and run hardware and interop checks on CI."""
 
+load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
+
+# The Stage 2 compiler that emits the §14 source fixture's selected entry
+# (#7741) and that the ports build with (`VESPER_PORT_COMPILER`), now that
+# the Rust compiler is gone. The Cranelift-backed reference reaches both
+# guests; the SH7 shipped compiler has no RISC-V backend.
+_PORT_COMPILER_TARGET = "//:vesper_reference_compiler"
 
 def _required(ctx, name):
     value = ctx.std.env.var(name)
@@ -28,15 +35,13 @@ install_scalable_qemu = task(
     implementation = _install_qemu,
 )
 
-def run_scalable_suite(run, target, linker, qemu = "", cpu = "", require = "", absent = False, root = "."):
+def run_scalable_suite(run, target, linker, compiler, qemu = "", cpu = "", require = "", absent = False, root = "."):
     prefix = "CARGO_TARGET_" + target.upper().replace("-", "_")
-    # Build one host compiler for the port and the §14 source fixture.
+    # `compiler` emits the §14 source fixture and builds the ports.
     # The guest test binary supplies the scalable runtime import.
-    compiler = root + "/target/port-compiler/vesper"
     entry = "mark_sve" if target.startswith("aarch64-") else "mark_rvv"
     obj = root + "/target/" + entry + ".o"
     if not cpu:
-        run("cargo", ["build", "--locked", "--profile", "port-compiler", "-p", "vesper", "--bin", "vesper"], {})
         run(compiler, ["emit", "crates/vesper-simd/tests/source.ves", "--entry", entry, "--target", target, "--emit", "object", "-o", obj], {})
     env = {prefix + "_LINKER": linker, "VESPER_PORT_COMPILER": compiler}
     if cpu:
@@ -44,7 +49,7 @@ def run_scalable_suite(run, target, linker, qemu = "", cpu = "", require = "", a
         env[require] = "0" if absent else "1"
     args = ["test", "--locked", "--release", "--target", target]
     flags = ["--", "--nocapture"] if cpu else ["--no-run"]
-    for package, suite in [("vesper-simd", "vvec"), ("vesper-serde-seed", "simd_scalable")]:
+    for package, suite in [("vesper-simd", "vvec"), ("vesper-serde", "simd_scalable")]:
         suite_env = dict(env)
         if package == "vesper-simd":
             suite_env[prefix + "_RUSTFLAGS"] = "--cfg vesper_scalable_source -C link-arg=" + obj
@@ -54,23 +59,24 @@ def _scalable(ctx: TaskContext, build: bool) -> int:
     root = ctx.std.env.aspect_root_dir()
     target = _required(ctx, "TARGET")
     linker = _required(ctx, "LINKER")
+    compiler = ctx.std.env.var("VESPER_PORT_COMPILER") or executable(ctx, root, _PORT_COMPILER_TARGET)
 
     def run(tool, args, env):
         check(ctx, tool, args, root, env)
 
     if build:
-        run_scalable_suite(run, target, linker, root = root)
+        run_scalable_suite(run, target, linker, compiler, root = root)
         return 0
     qemu = _required(ctx, "QEMU")
     require = _required(ctx, "REQUIRE")
     for cpu in _required(ctx, "CPUS").split():
         ctx.std.io.stdout.write("::group::-cpu " + cpu + "\n")
-        run_scalable_suite(run, target, linker, qemu, cpu, require, root = root)
+        run_scalable_suite(run, target, linker, compiler, qemu, cpu, require, root = root)
         ctx.std.io.stdout.write("::endgroup::\n")
     # Without the vector unit the paths must refuse with typed errors.
     without = _required(ctx, "WITHOUT")
     ctx.std.io.stdout.write("::group::-cpu " + without + " (vector unit absent)\n")
-    run_scalable_suite(run, target, linker, qemu, without, require, absent = True, root = root)
+    run_scalable_suite(run, target, linker, compiler, qemu, without, require, absent = True, root = root)
     ctx.std.io.stdout.write("::endgroup::\n")
     return 0
 

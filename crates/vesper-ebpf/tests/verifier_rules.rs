@@ -38,7 +38,11 @@ fn corpus_verdicts() {
 #[test]
 fn every_rule_is_covered() {
     let covered: BTreeSet<&str> = corpus().iter().filter_map(|c| c.rule).collect();
-    let src = include_str!("../seed/src/engine/verifier.rs");
+    // The rule names live in the shared API and in the Vesper verifier.
+    let src = concat!(
+        include_str!("../src/verifier.rs"),
+        include_str!("../vesper/src/verifier.ves")
+    );
     let mut rules = BTreeSet::new();
     for (i, _) in src.match_indices('"') {
         let rest = &src[i + 1..];

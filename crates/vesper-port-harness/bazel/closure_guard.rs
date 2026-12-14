@@ -13,12 +13,12 @@ fn ports(var: &str) -> Vec<String> {
 }
 
 #[test]
-fn compiler_and_verified_backend_link_no_port_object() {
-    for var in ["PORTS_IN_VESPER", "PORTS_IN_CODEGEN_VERIFIED"] {
+fn linked_rust_and_verified_backend_link_no_port_object() {
+    for var in ["PORTS_IN_CRANELIFT_SYS", "PORTS_IN_CODEGEN_VERIFIED"] {
         assert_eq!(
             ports(var),
             Vec::<String>::new(),
-            "{var}: a port object is in the closure; crates inside the compiler's closure \
+            "{var}: a port object is in the closure; crates inside the linked Rust closure \
              must depend on the seed package (docs/maintenance/porting-a-crate.md)"
         );
     }

@@ -23,12 +23,14 @@ fn main() {
         };
         port.build();
     }
-    // Sessions run on `vesper sim-host` (src/machine.rs). A Cargo build
-    // finds the compiler the harness built; Bazel passes a prebuilt object
-    // and puts `vesper` on the tests' PATH instead.
-    if std::env::var_os(vesper_port_harness::OBJECT_ENV).is_none() {
-        let compiler =
-            vesper_port_harness::compiler().unwrap_or_else(|e| panic!("vesper-port: {e}"));
+    // Sessions run on `vesper sim-host` (packages/vesper-cli/src/sim_host.ves).
+    // A Cargo build records the compiler the ports were built with, the
+    // last place the host is searched for (VESPER_COMPILER and PATH come
+    // first); Bazel passes a prebuilt object and puts `vesper` on the
+    // tests' PATH instead. A check-only build has no compiler to record.
+    if std::env::var_os(vesper_port_harness::OBJECT_ENV).is_none()
+        && let Ok(compiler) = vesper_port_harness::compiler()
+    {
         println!(
             "cargo:rustc-env=VESPER_SIM_BUILT_COMPILER={}",
             compiler.display()

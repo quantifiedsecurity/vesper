@@ -68,135 +68,13 @@ _NEVER = [
     "MODULE.bazel.lock",
 ]
 
-# Name prefixes, after `self_host_`, of the codegen differentials: the codegen
-# swap point and the backends, which BuildBuddy runs as "Self-host codegen
-# differentials" (#1519).
-_SELF_HOST_CODEGEN = (
-    "bounds_hoist",
-    "codegen_",
-    "ebpf_backend",
-    "ffi_",
-    "freestanding",
-    "native_walk",
-    "walk_state",
-    "wasm_backend",
-)
-
-# Name prefixes, after `self_host_`, of the codegen differentials that run as
-# "Self-host codegen differentials 2" (tag `self_host_codegen2`) instead of the
-# first check. On 2026-12-08 the single check took 3397 s on #6658 (its tests
-# summed to 6700 s, three at a time) and was cut off at the hour on #6661, with
-# self_host_native_walk (760 s) alone at the end. The prefixes below sum to
-# about 3300 s of test time, `codegen_` alone to 3200 s.
-#
-# On a GitHub runner (#6781) each check took 59 to 88 minutes, so the codegen
-# differentials run as four checks of about 1700 to 2900 s of tests each:
-# `native_walk` and `walk_state` (2350 s) moved to "Self-host codegen
-# differentials 4" (tag `self_host_codegen4`), and the `codegen_` tests of
-# _SELF_HOST_SWAP_PACKAGE (2850 s) to "Self-host codegen differentials 3"
-# (tag `self_host_codegen3`). The `codegen_` tests of the root package (1850 s)
-# stay in the first check, the prefixes below (1700 s) in the second.
-_SELF_HOST_CODEGEN2 = (
-    "bounds_hoist",
-    "ebpf_backend",
-    "ffi_",
-    "freestanding",
-    "wasm_backend",
-)
-
-# Name prefixes, after `self_host_`, of the codegen differentials that run as
-# "Self-host codegen differentials 4" (tag `self_host_codegen4`).
-_SELF_HOST_CODEGEN4 = (
-    "native_walk",
-    "walk_state",
-)
-
-# Name prefixes, after `self_host_`, of the codegen differentials of
-# _SELF_HOST_SWAP_PACKAGE that run as "Self-host codegen differentials 3" (tag
-# `self_host_codegen3`); the root package has tests of the same prefix.
-_SELF_HOST_CODEGEN3 = (
-    "codegen_",
-)
-_SELF_HOST_SWAP_PACKAGE = "crates/vesper-codegen-swap-test"
-
-# Name prefixes, after `self_host_`, of the non-codegen differentials that
-# BuildBuddy runs as "Self-host differentials 2" (tag `self_host_part2`): on
-# one runner, three at a time, all of them neared the one-hour limit (#1882).
-# The rest stay in "Self-host differentials". To rebalance, move prefixes
-# here using the per-target times the two checks print. Moving `stage2_`,
-# `proof_lens` and `verify_format` here on 2026-12-04 (balancing the summed
-# times, 3800 s and 3900 s) made this check outrun the hour on #5813:
-# self_host_check_pact shard 1 ran over 1880 s, against 633 s at most on main.
-# They stay in "Self-host differentials". The check still took 3275 s on #6658
-# (27 tests summing to 5242 s), so `ir_` (four tests, 1490 s) moved to
-# "Self-host differentials 3", which took 1330 s, on 2026-12-08.
-_SELF_HOST_PART2 = (
-    "backend_checks",
-    "check",
-)
-
-# Name prefixes, after `self_host_`, of the differentials that run as
-# "Self-host differentials 6" (tag `self_host_part6`), checked before
-# _SELF_HOST_PART2. On a GitHub runner (#6781) "Self-host differentials 2" took
-# 86 minutes: its 23 tests summed to 3700 s and ran one at a time under
-# --config=gha. These (check_pact 747 s, check_effects 390 s, check_data 267 s,
-# the fip and checked_ ones 570 s) sum to about 2000 s, the rest to 1700 s.
-# Numbered 6 because "Self-host differentials 4" is the nightly part4.
-_SELF_HOST_PART6 = (
-    "check_data",
-    "check_effects",
-    "check_fip",
-    "check_pact",
-    "checked_",
-)
-
-# Name prefixes, after `self_host_`, of the differentials that run as
-# "Self-host differentials 5" (tag `self_host_part5`), checked after the other
-# parts. On a GitHub runner (#6781) "Self-host differentials" took 60 to 84
-# minutes: its tests summed to 4200 s. These (lsp_ 730 s, native_ 780 s,
-# place_ir 560 s) sum to about 2000 s, the rest to 2300 s.
-_SELF_HOST_PART5 = (
-    "lsp_",
-    "native_",
-    "place_ir",
-)
-
-# Name prefixes, after `self_host_`, of the non-codegen differentials that
-# BuildBuddy runs as "Self-host differentials 3" (tag `self_host_part3`). On
-# 2026-12-06 "Self-host differentials" asked for more than its 32GB VM and ran
-# past the hour: self_host_proof_audit and self_host_proof_lens took about 30
-# minutes each, self_host_stage2_calls_input about 9, and
-# self_host_verified_codegen is the one the kernel killed at 25GB (#2418).
-# `ir_` came from part 2 on 2026-12-08 with explicit reservations (BUILD.bazel)
-# for the ones over the 6 GiB default; this check keeps ci_tests' 18 GiB budget:
-# at 22 GiB the kernel killed self_host_ir_lower and a `vesper build` of
-# self_host_stage2_calls_input on #6692, the compiles of the other tests holding
-# 20 GiB beside the tests' budget.
-_SELF_HOST_PART3 = (
-    "ir_",
-    "lean_extract",
-    "proof_",
-    "stage2_",
-    "verif",
-)
-
-# Name prefixes, after `self_host_`, of the differentials that GitHub Actions runs
-# nightly in .github/workflows/self-host-scheduled.yml (tag `self_host_part4`), checked before
-# _SELF_HOST_PART3. In "Self-host differentials 3" self_host_proof_lens shared
-# the runner with self_host_proof_audit and was still running when the check
-# hit the hour on 2026-12-06.
-_SELF_HOST_PART4 = (
-    "proof_lens",
-)
-
-# Bazel's memory reservation for each "Self-host differentials" test.
-_SELF_HOST_MEMORY = "resources:memory:6144"
-
-# The reservation of an untagged test in "Self-host differentials" and
-# "Self-host differentials 2", which ran three at a time on BuildBuddy's 22 GiB
-# local budget and, measured by the CI watcher, hold 5 to 7 GiB each (#6567).
-# On a GitHub runner (`--config=gha`, 11 GiB for local tests) one runs at a time.
-_SELF_HOST_MEMORY_RAISED = "resources:memory:7168"
+# Bazel's memory reservation for each "Self-host differentials" test. They
+# ran three at a time on BuildBuddy's 22 GiB local budget and, measured by the
+# CI watcher, hold 5 to 7 GiB each (#6567). On a GitHub runner
+# (`--config=gha`, 11 GiB for local tests) one runs at a time. The codegen and
+# split self-host checks compared the Rust compiler with Stage 2 and left with
+# it after `rust-compiler-final` (#7032).
+_SELF_HOST_MEMORY = "resources:memory:7168"
 
 # Test threads for each "Self-host differentials" test unless its target sets
 # RUST_TEST_THREADS itself. Cargo's default is one thread per CPU, and every
@@ -205,22 +83,15 @@ _SELF_HOST_MEMORY_RAISED = "resources:memory:7168"
 # self_host_check_regions_seqs were both Killed after 118 s on #6396 (#6414).
 _SELF_HOST_TEST_THREADS = "4"
 
-def _fix_label(label):
-    # rules_rs renders a path dependency on the workspace root crate as
-    # "//" + <absolute workspace path>; the root crate is //:vesper.
-    if label.startswith("///") or label.startswith("//") and ":" in label[2:4]:
-        return "//:vesper"
-    return label
-
 def _sanitize(crate_data):
     data = dict(crate_data)
     for kind in ["deps", "dev_deps", "build_deps"]:
-        data[kind] = [_fix_label(d) for d in data.get(kind, [])]
+        data[kind] = list(data.get(kind, []))
         data[kind + "_by_platform"] = {
-            p: [_fix_label(d) for d in deps]
+            p: list(deps)
             for p, deps in data.get(kind + "_by_platform", {}).items()
         }
-    data["aliases"] = {_fix_label(k): v for k, v in data.get("aliases", {}).items()}
+    data["aliases"] = dict(data.get("aliases", {}))
     return data
 
 def _without_dev_only(aliases, crate_data):
@@ -275,6 +146,25 @@ def _enabled(target, crate_data):
 
 def _strip_rs(src):
     return src[:-3] if src.endswith(".rs") else src
+
+def vesper_workspace_root(extra_files = []):
+    """Declares the root package, which is no longer a Cargo crate.
+
+    The Rust compiler (the root `vesper` crate) left with the tag
+    `rust-compiler-final`, so the root manifest is a virtual workspace and
+    has no `vesper_crate()`. `:files` stays: the whole package, for the
+    crates and gates that read docs/, examples/, lean/, scripts/, tests/ and
+    tools/.
+
+    Args:
+      extra_files: additional labels exported by the :files target.
+    """
+    loom_crate_packages()
+    native.filegroup(
+        name = "files",
+        srcs = native.glob(["**"], exclude = _NEVER) + extra_files,
+        visibility = ["//visibility:public"],
+    )
 
 def vesper_crate(
         compile_data = None,
@@ -466,57 +356,17 @@ def vesper_crate(
 
     def execution_tags(label):
         # `self_host` marks the corpus differentials (test/self_host_*), which
-        # BuildBuddy runs apart from "Test all targets" so no check passes its
-        # one-hour limit (#1519). The codegen differentials (_SELF_HOST_CODEGEN)
-        # also get `self_host_codegen` and run as "Self-host codegen
-        # differentials". Those in _SELF_HOST_PART2 also get `self_host_part2`
-        # and run as "Self-host differentials 2", those in _SELF_HOST_PART4 get
-        # `self_host_part4` and run nightly (self-host-scheduled.yml), those in
-        # _SELF_HOST_PART3 get `self_host_part3` and run as "Self-host
-        # differentials 3"; the rest run as "Self-host differentials". The
-        # codegen tests of _SELF_HOST_CODEGEN2, _SELF_HOST_CODEGEN4 and
-        # _SELF_HOST_SWAP_PACKAGE get `self_host_codegen2`, `self_host_codegen4`
-        # and `self_host_codegen3` too, and _SELF_HOST_PART6 and
-        # _SELF_HOST_PART5 `self_host_part6` and `self_host_part5` (checks
-        # "Self-host codegen differentials 2" to "4" and "Self-host
-        # differentials 6" and "5").
+        # run as "Self-host differentials", apart from "Test all targets", so
+        # no check passes its time limit (#1519).
         test_name = label.split("/")[-1]
         self_host = ["self_host"] if test_name.startswith("self_host_") else []
         label_tags = test_tags.get(label, []) + ([] if self_host else all_test_tags)
-        reservation = _SELF_HOST_MEMORY
-        suffix = test_name[len("self_host_"):]
-        if self_host and suffix.startswith(_SELF_HOST_CODEGEN):
-            self_host.append("self_host_codegen")
-            if suffix.startswith(_SELF_HOST_CODEGEN4):
-                self_host.append("self_host_codegen4")
-            elif suffix.startswith(_SELF_HOST_CODEGEN2):
-                self_host.append("self_host_codegen2")
-            elif suffix.startswith(_SELF_HOST_CODEGEN3) and native.package_name() == _SELF_HOST_SWAP_PACKAGE:
-                self_host.append("self_host_codegen3")
-        elif self_host and suffix.startswith(_SELF_HOST_PART6):
-            self_host.append("self_host_part6")
-            reservation = _SELF_HOST_MEMORY_RAISED
-        elif self_host and suffix.startswith(_SELF_HOST_PART2):
-            self_host.append("self_host_part2")
-            reservation = _SELF_HOST_MEMORY_RAISED
-        elif self_host and suffix.startswith(_SELF_HOST_PART4):
-            self_host.append("self_host_part4")
-        elif self_host and suffix.startswith(_SELF_HOST_PART3):
-            self_host.append("self_host_part3")
-        elif self_host and suffix.startswith(_SELF_HOST_PART5):
-            self_host.append("self_host_part5")
-            reservation = _SELF_HOST_MEMORY_RAISED
-        elif self_host:
-            reservation = _SELF_HOST_MEMORY_RAISED
         if self_host and not [tag for tag in label_tags if tag.startswith("resources:memory:")]:
             # Four of these at once outgrew the 22 GB runner: the kernel killed
             # the Bazel server mid-run ("Server terminated abruptly", no JVM
-            # error) on main at 2ed400d8 and on #1372. Reserving 6 GiB of the
-            # 18 GiB --local_resources budget runs three at a time. The codegen
-            # differentials get it too: unreserved, four at a time (6.3-7.5 GiB
-            # each) filled the 28GB VM and the kernel killed
-            # self_host_wasm_backend and self_host_codegen_scalar on #2431/#2435.
-            self_host.append(reservation)
+            # error) on main at 2ed400d8 and on #1372. A reservation of the
+            # --local_resources budget keeps fewer running at once.
+            self_host.append(_SELF_HOST_MEMORY)
         return label_tags + self_host + ([] if "*" in remote_tests or label in remote_tests else ["no-remote-exec"])
 
     def wrapped_test(label, path_binaries = [], **kwargs):

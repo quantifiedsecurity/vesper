@@ -3,21 +3,9 @@
 load("./lib/process.axl", "check")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
-_LINT = {
-    "effects": ("fuzzed_facts_lint_identically", "fuzzed_documents_parse_identically"),
-    "projections": ("fuzzed_facts_lint_identically", "fuzzed_documents_parse_identically"),
-    "toml": ("fuzzed_documents_parse_identically", "fuzzed_facts_lint_identically"),
-    "edits": ("fuzzed_edits_apply_identically", "fuzzed_facts_lint_identically"),
-    "modes": ("repository_sources_match_the_definition", "fuzzed_documents_parse_identically"),
+_SILICON = {
+    "3": ("dtb", "qemu_riscv_virt_memory_harts_and_plic", "malformed_headers_are_typed_errors"),
 }
-_SILICON = [
-    ("parity", "imsic_files_match", "every_fixture_parses_identically"),
-    ("parity", "aplic_domains_match", "imsic_files_match"),
-    ("parity", "interrupt_fabrics_match", "imsic_files_match"),
-    ("dtb", "qemu_riscv_virt_memory_harts_and_plic", "malformed_headers_are_typed_errors"),
-    ("parity", "hazard_traces_match", "imsic_files_match"),
-    ("parity", "prologue_measurers_match", "imsic_files_match"),
-]
 _RESONANCE = [
     ("bank_render_matches_reference_with_events", "host_reports_its_paths"),
     ("malformed_event_streams_are_typed_errors", "emergency_silence_zeroes_the_rest_and_drops_are_counted"),
@@ -46,26 +34,11 @@ def _tests(ctx, failed, passed):
     for name in passed:
         ctx.std.io.stdout.write("test " + name + " ... ok\n")
 
-def _mock_lint(ctx, cwd, argv):
-    area = ctx.std.env.var("VESPER_LINT_DIVERGE")
-    equal(argv[:4], ["test", "--locked", "-p", "vesper-lint"])
-    if not area:
-        if argv[4:6] == ["-p", "vesper-lint-seed"]:
-            equal(argv[6:], ["--", "--skip", "port_frees_its_allocations"])
-        return 0
-    equal(argv[4:], ["--features", "vesper-port,vesper-port-divergent", "--no-fail-fast",
-                     "--test", "differential", "--test", "typed", "--test", "policy", "--test", "modes",
-                     "--", "--skip", "port_frees_its_allocations"])
-    failed, passed = _LINT[area]
-    _append(ctx, cwd, "lint.log", area)
-    _tests(ctx, [failed], [] if area == "modes" and ctx.std.env.var("DROP_MODES_CONTROL") else [passed])
-    return 101
-
 def _mock_simpulse(ctx, cwd, argv):
     mode = ctx.std.env.var("VESPER_TEST_PORT_MODE")
     equal(argv[:2], ["test", "--locked"])
     _append(ctx, cwd, "port.log", "|".join(argv))
-    if argv == ["test", "--locked", "-p", "vesper-simpulse", "-p", "vesper-simpulse-seed"]:
+    if argv == ["test", "--locked", "-p", "vesper-simpulse"]:
         return 37 if mode == "stable-failed" else 0
     equal(argv, ["test", "--locked", "-p", "vesper-simpulse", "--features",
                  "vesper-port-divergent", "--test", "kernel", "--", "--test-threads=1"])
@@ -77,10 +50,10 @@ def _mock_simpulse(ctx, cwd, argv):
 
 def _mock_silicon(ctx, cwd, argv):
     index = ctx.std.env.var("VESPER_SILICON_DIVERGENT")
-    if argv == ["test", "--locked", "-p", "vesper-silicon", "-p", "vesper-silicon-seed"]:
+    if argv == ["test", "--locked", "-p", "vesper-silicon"]:
         equal(index, None)
         return 0
-    suite, failed, passed = _SILICON[int(index)]
+    suite, failed, passed = _SILICON[index]
     equal(argv, ["test", "--locked", "-p", "vesper-silicon", "--features", "vesper-port-divergent",
                  "--test", suite, "--", "--test-threads=1"])
     check(ctx, "test", ["-c", "/dev/stdin"], cwd)
@@ -173,7 +146,7 @@ def mock_port_regression(ctx, cwd, variant, tool, argv):
             ctx.std.io.stdout.write("unexpected prefix before warp_wan: transcript differs\n")
         return 101
     return {
-        "lint": _mock_lint, "simpulse": _mock_simpulse, "silicon": _mock_silicon, "ignis": _mock_ignis, "harness": _mock_harness,
+        "simpulse": _mock_simpulse, "silicon": _mock_silicon, "ignis": _mock_ignis, "harness": _mock_harness,
     }[variant](ctx, cwd, argv)
 
 def _ports(ctx, workspace, launcher):
@@ -183,14 +156,8 @@ def _ports(ctx, workspace, launcher):
         variables = dict(launcher, VESPER_FIXTURE_CASE = "port-regression-" + variant, **env)
         return invoke_fixture(ctx, argv, cwd, status, variables)
 
-    for file in ["lint.log", "port.log", "audio.log"]:
+    for file in ["port.log", "audio.log"]:
         ctx.std.fs.write(root + "/" + file, "")
-    lint = ["crate", "lint", "test-port"]
-    contains("Detected divergent lint port (modes)", run("lint", lint, env = {"DROP_MODES_CONTROL": ""}).stdout)
-    equal(ctx.std.fs.read_to_string(root + "/lint.log").splitlines(), list(_LINT))
-    contains("Divergence check did not fail as expected: lint port (modes)",
-             run("lint", lint, 1, {"DROP_MODES_CONTROL": "1"}).stderr)
-
     log = root + "/port.log"
     simpulse = ["crate", "simpulse", "check"]
     for mode, code, calls in [("normal", 0, 2), ("stable-failed", 37, 1), ("missing-failure", 1, 2),
@@ -215,9 +182,8 @@ def _ports(ctx, workspace, launcher):
 
     ctx.std.fs.write(log, "")
     result = run("silicon", ["crate", "silicon", "check"])
-    equal(ctx.std.fs.read_to_string(log).splitlines(), ["0", "1", "2", "3", "4", "5"])
-    for area in ["imsic", "aplic", "plic", "dtb", "hazard", "prologue"]:
-        contains("Detected divergent silicon port (" + area + ")", result.stdout)
+    equal(ctx.std.fs.read_to_string(log).splitlines(), ["3"])
+    contains("Detected divergent silicon port (dtb)", result.stdout)
 
     result = run("line-prefix", ["crate", "sim-session", "test-port"], 1)
     equal(result.stdout, "Detected divergent sim-session port (link)\n")

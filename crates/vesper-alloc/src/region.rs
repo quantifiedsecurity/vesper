@@ -273,9 +273,6 @@ impl Watermark {
     }
 }
 
-#[cfg(not(vesper_port))]
-include!("../seed/src/region.rs");
-
 /// A bounded region (port-backed build). The Vesper `Book` holds the chunk
 /// table, the allocation table and the watermarks; this struct holds the
 /// backing that supplies the chunk memory and the queue of destructor and

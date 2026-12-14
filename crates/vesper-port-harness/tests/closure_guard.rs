@@ -1,14 +1,15 @@
 //! The seed-copy guard (port wave P1 lane 2, #899; "Crates the compiler
 //! links" in docs/maintenance/porting-a-crate.md). No port-backed package,
 //! that is no package whose build script runs this harness, may be in the
-//! normal or build dependency closure of the compiler (`vesper`) or of the
+//! normal or build dependency closure of the Rust the shipped compiler links
+//! (`vesper-cranelift-sys`, the Cranelift shim) or of the
 //! verified backend (`vesper-codegen-verified`, which links no Vesper-built
 //! code at all). Bazel checks the same on its own graph
 //! (crates/vesper-port-harness/BUILD.bazel, `:compiler_closure_has_no_ports`).
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const ROOTS: [&str; 2] = ["vesper", "vesper-codegen-verified"];
+const ROOTS: [&str; 2] = ["vesper-cranelift-sys", "vesper-codegen-verified"];
 
 fn metadata() -> Option<Value> {
     // Cargo sets CARGO for the tests it runs; Bazel does not, and runs the
@@ -106,7 +107,7 @@ fn violations(meta: &Value, root: &str) -> Vec<String> {
 }
 
 #[test]
-fn compiler_closure_links_only_seed_packages() {
+fn linked_rust_closure_has_only_seed_packages() {
     let Some(meta) = metadata() else {
         eprintln!("skipped: not run by Cargo (Bazel runs :compiler_closure_has_no_ports)");
         return;
@@ -128,13 +129,13 @@ fn compiler_closure_links_only_seed_packages() {
 }
 
 #[test]
-fn guard_fails_when_the_compiler_links_a_port() {
+fn guard_fails_when_the_linked_rust_reaches_a_port() {
     let Some(mut meta) = metadata() else {
         eprintln!("skipped: not run by Cargo");
         return;
     };
-    // The deliberate violation: point the compiler's dependency on the
-    // Beacon seed at the port-backed package instead.
+    // The deliberate violation: point the Cranelift shim fiber ABI crate's dependency on the
+    // Pulse seed at the port-backed package instead.
     let names = names(&meta);
     let id = |name: &str| {
         names
@@ -143,18 +144,19 @@ fn guard_fails_when_the_compiler_links_a_port() {
             .map(|(id, _)| id.clone())
             .unwrap()
     };
-    let (vesper, seed, port) = (id("vesper"), id("vesper-beacon-seed"), id("vesper-beacon"));
+    let (abi, seed, port) = (
+        id("vesper-fiber-abi"),
+        id("vesper-pulse-seed"),
+        id("vesper-pulse"),
+    );
     let nodes = meta["resolve"]["nodes"].as_array_mut().unwrap();
-    let node = nodes
-        .iter_mut()
-        .find(|n| n["id"] == vesper.as_str())
-        .unwrap();
+    let node = nodes.iter_mut().find(|n| n["id"] == abi.as_str()).unwrap();
     let dep = node["deps"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
         .find(|d| d["pkg"] == seed.as_str())
-        .expect("vesper depends on vesper-beacon-seed");
+        .expect("vesper-fiber-abi depends on vesper-pulse-seed");
     dep["pkg"] = Value::String(port);
-    assert_eq!(violations(&meta, "vesper"), ["vesper-beacon"]);
+    assert_eq!(violations(&meta, "vesper-cranelift-sys"), ["vesper-pulse"]);
 }
