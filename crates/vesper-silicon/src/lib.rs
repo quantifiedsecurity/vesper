@@ -69,9 +69,6 @@ pub mod irq;
 pub mod ledger;
 pub mod mmio;
 pub mod pac;
-// The seed build (no cfg(vesper_port)) keeps the Rust measurers, copied to
-// seed/src/engine/prologue.rs when the port-backed build flipped to Vesper.
-#[cfg_attr(not(vesper_port), path = "../seed/src/engine/prologue.rs")]
 pub mod prologue;
 pub mod stack;
 pub mod svd;
