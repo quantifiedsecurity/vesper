@@ -162,6 +162,7 @@ pub enum CallFile {
 
 const PACKAGE_MANIFEST: Str = "Loom.toml";
 const PATH_SEPARATOR: u8 = 47;
+const BACKSLASH: u8 = 92;
 const PACKAGE_SOURCES: Str = "src";
 const PACKAGE_TARGET_SOURCES: Str = "src-";
 const WINDOWS_OS: Str = "windows";
@@ -177,25 +178,39 @@ enum PackageLookup {
     LookupUnknown
 }
 
-fn starts_with_directory(in path: Slice[u8], in root: Slice[u8], in directory: Slice[u8]) -> bool {
-    let mut prefix = ChunkSeq::new[u8]();
-    prefix.extend(in root);
-    prefix.push(PATH_SEPARATOR);
-    prefix.extend(in directory);
-    prefix.push(PATH_SEPARATOR);
-    if path.len() < prefix.len() {
+fn is_separator(byte: u8) -> bool eff [Ffi[StdEnv]] {
+    byte == PATH_SEPARATOR || (os_name() == WINDOWS_OS && byte == BACKSLASH)
+}
+
+fn starts_with_directory(
+    in path: Slice[u8],
+    in root: Slice[u8],
+    in directory: Slice[u8]
+) -> bool eff [Ffi[StdEnv]] {
+    let sep1 = root.len();
+    let dir_start = wrapping_add(sep1, 1);
+    let sep2 = wrapping_add(dir_start, directory.len());
+    let min_len = wrapping_add(sep2, 1);
+    if path.len() < min_len {
         return false;
     }
-    same(in path[0..prefix.len()], in prefix.as_slice())
+    if !same(in path[0..sep1], in root) {
+        return false;
+    }
+    if !is_separator(path.try_get(sep1).unwrap_or(0)) {
+        return false;
+    }
+    if !same(in path[dir_start..sep2], in directory) {
+        return false;
+    }
+    is_separator(path.try_get(sep2).unwrap_or(0))
 }
 
 // The package of the file `path`: the nearest directory above it (its own
 // included) with a manifest, and whether the file is one of its source
 // modules (below `src` or `src-<os>`).
-fn package_lookup(in path: Slice[u8]) -> PackageLookup eff [Ffi[StdFs]] {
-    if os_name() == WINDOWS_OS {
-        return PackageLookup::LookupUnknown;
-    }
+fn package_lookup(in path: Slice[u8]) -> PackageLookup eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let windows = os_name() == WINDOWS_OS;
     let absolute = handle Fail[IoError] in {
         Option::Some(canonicalize_path(in path))
     } with {
@@ -225,12 +240,12 @@ fn package_lookup(in path: Slice[u8]) -> PackageLookup eff [Ffi[StdFs]] {
                 break;
             }
             cut = wrapping_sub(cut, 1);
-            if bytes.try_get(cut) == Option::Some(PATH_SEPARATOR) {
+            if is_separator(bytes.try_get(cut).unwrap_or(0)) {
                 break;
             }
         }
         let mut manifest = ChunkSeq::new[u8]();
-        if cut == 0 && bytes.try_get(0) != Option::Some(PATH_SEPARATOR) {
+        if cut == 0 && !is_separator(bytes.try_get(0).unwrap_or(0)) {
             // The working directory of a path written without one: its
             // package root has no spelling in the path, so it is left to
             // the Rust tool.
@@ -255,7 +270,15 @@ fn package_lookup(in path: Slice[u8]) -> PackageLookup eff [Ffi[StdFs]] {
             let mut root_copy = ChunkSeq::new[u8]();
             root_copy.extend(in root);
             let mut relative = ChunkSeq::new[u8]();
-            relative.extend(in bytes[wrapping_add(cut, 1)..bytes.len()]);
+            let rel_slice = bytes[wrapping_add(cut, 1)..bytes.len()];
+            if windows {
+                for ri in 0..rel_slice.len() {
+                    let b = rel_slice.try_get(ri).unwrap_or(0);
+                    relative.push(if b == BACKSLASH { PATH_SEPARATOR } else { b });
+                }
+            } else {
+                relative.extend(in rel_slice);
+            }
             let mut file_copy = ChunkSeq::new[u8]();
             file_copy.extend(in bytes);
             return PackageLookup::LookupPackage(root_copy, file_copy, relative);

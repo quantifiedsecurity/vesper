@@ -712,3 +712,54 @@ fn cli_build_tee_package_checks_vsys_before_park() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+#[test]
+fn cli_migrate_call_modes_package_lookup() {
+    with_large_stack(|| {
+        let dir = fresh("cli-migrate-call-modes");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+
+        let pkg_dir = dir.join("pkg");
+        std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
+        std::fs::write(
+            pkg_dir.join("Loom.toml"),
+            "[package]\nname = \"@test/migrate_pkg\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join("src/helper.ves"),
+            "pub fn bump(inout n: u64) { n = n +% 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join("src/main.ves"),
+            "use self::helper::bump;\nfn main() -> u64 { let mut n = 0u64; bump(n); n }\n",
+        )
+        .unwrap();
+
+        let argv = vec![
+            "vesper".to_string(),
+            "migrate".to_string(),
+            "--call-modes".to_string(),
+            "pkg/src/main.ves".to_string(),
+        ];
+        let ans = cli
+            .prepared
+            .answer(&argv, &dir)
+            .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
+        let stdout = String::from_utf8_lossy(&ans.stdout);
+        let stderr = String::from_utf8_lossy(&ans.stderr);
+        assert_eq!(ans.code, 0, "stderr={stderr}");
+        assert!(
+            stdout.contains("bump(inout n)"),
+            "expected rewritten call mode in stdout: {stdout}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
