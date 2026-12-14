@@ -1,6 +1,6 @@
 use vesper_quarry::page::{
-    page_crc32c, PageError, SlottedPage, HEADER_SIZE, MAX_RECORD_SIZE, MAX_SLOTS, PAGE_SIZE,
-    SLOT_SIZE,
+    crc32c, page_crc32c, PageError, SlottedPage, HEADER_SIZE, MAX_RECORD_SIZE, MAX_SLOTS,
+    PAGE_SIZE, SLOT_SIZE,
 };
 use vesper_quarry::pool::{BufferPool, PageImage, PoolError, PoolLimits};
 
@@ -380,4 +380,44 @@ fn page_lsn_wire_bytes_are_little_endian_and_maximum_lsn_fails_future_advancemen
     assert_eq!(failure.error, PoolError::InvalidLsn);
     pool.unpin_aborted(failure.pin).unwrap();
     assert_eq!(pool.evict(5).unwrap().page().read(0).unwrap(), b"maximum");
+}
+
+/// Castagnoli CRC32C one bit at a time, with no tables: the independent
+/// reference for the port's slicing-by-8 tables (vesper/src/crc.ves).
+fn bitwise_crc32c(bytes: &[u8]) -> u32 {
+    const POLY_REFLECTED: u32 = 0x82f6_3b78;
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..u8::BITS {
+            crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { POLY_REFLECTED };
+        }
+    }
+    !crc
+}
+
+#[test]
+fn crc32c_matches_a_bitwise_castagnoli_crc() {
+    // Every single byte reaches each word of the byte table; longer strings
+    // go through all eight slicing tables and the byte tail.
+    for byte in 0..=u8::MAX {
+        assert_eq!(crc32c(&[byte]), bitwise_crc32c(&[byte]), "byte {byte}");
+    }
+    let mut seed = 0x000c_3c32_c004_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    };
+    for case in 0..2_000 {
+        let len = (next() >> 32) % 300;
+        let buf: Vec<u8> = (0..len).map(|_| (next() >> 56) as u8).collect();
+        assert_eq!(crc32c(&buf), bitwise_crc32c(&buf), "case {case}");
+    }
+    let page = SlottedPage::new(3, 9);
+    let mut covered = page.as_bytes().to_vec();
+    covered[16..20].fill(0);
+    assert_eq!(
+        page_crc32c(page.as_bytes()).unwrap(),
+        bitwise_crc32c(&covered)
+    );
 }

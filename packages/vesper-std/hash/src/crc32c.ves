@@ -1,0 +1,211 @@
+// @vesper-std/hash::crc32c: CRC-32C (Castagnoli), the checksum of Kafka
+// record batches, iSCSI and Quarry's pages and WAL. Polynomial 0x1edc6f41,
+// bit-reflected 0x82f63b78, initial state and final XOR 0xffffffff.
+//
+// Slicing-by-8 over eight tables of 256 words: table `k` holds the CRC
+// state of a byte followed by `k` zero bytes, so table 0 is the plain byte
+// table.
+//
+// `crc32c` is the whole checksum. `crc32c_update` and `crc32c_step` carry
+// a raw state for checksums built in pieces: start at `CRC32C_INIT`, update
+// with each piece and finish with `crc32c_finish`.
+
+use self::crc32c_tables::{
+    CRC32C_T0, CRC32C_T1, CRC32C_T2, CRC32C_T3, CRC32C_T4, CRC32C_T5, CRC32C_T6, CRC32C_T7,
+    TABLE_ENTRIES
+};
+
+const TABLE_SLICES: u64 = 8;
+const TABLE_WORDS: u64 = TABLE_ENTRIES * TABLE_SLICES;
+// The masks restate the bounds for the checker, which does not carry
+// `idx < TABLE_ENTRIES` into the index.
+const ENTRY_MASK: u64 = TABLE_ENTRIES - 1;
+// `idx >> ENTRY_BITS` is the table of entry `idx` of all eight.
+const ENTRY_BITS: u64 = 8;
+const MASK_32: u64 = 4294967295;
+const BYTE_BITS: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
+const SHIFT_32: u64 = 32;
+// Bytes folded per slicing-by-8 step, one table each.
+const SLICE_BYTES: u64 = 8;
+const SLICE_0: u64 = 0;
+const SLICE_1: u64 = 1;
+const SLICE_2: u64 = 2;
+const SLICE_3: u64 = 3;
+const SLICE_4: u64 = 4;
+const SLICE_5: u64 = 5;
+const SLICE_6: u64 = 6;
+
+// The reflected polynomial, for the bitwise definition in the tests.
+const POLY_REFLECTED: u64 = 0x82f63b78;
+
+// The state before any byte.
+pub const CRC32C_INIT: u64 = 4294967295;
+
+// Entry `idx` of the eight tables taken in order (0 past the end).
+pub fn crc32c_table_word(idx: u64) -> u64 {
+    if idx < TABLE_WORDS {
+        slice_word(idx >> ENTRY_BITS, idx & ENTRY_MASK)
+    } else {
+        0
+    }
+}
+
+// Entry `idx` (masked to 0..=255) of byte table `k` (`SLICE_0` to `SLICE_6`,
+// table 7 for any other `k`).
+fn slice_word(k: u64, idx: u64) -> u64 {
+    widen_u64(
+        if k == SLICE_0 {
+            CRC32C_T0[idx & ENTRY_MASK]
+        } else if k == SLICE_1 {
+            CRC32C_T1[idx & ENTRY_MASK]
+        } else if k == SLICE_2 {
+            CRC32C_T2[idx & ENTRY_MASK]
+        } else if k == SLICE_3 {
+            CRC32C_T3[idx & ENTRY_MASK]
+        } else if k == SLICE_4 {
+            CRC32C_T4[idx & ENTRY_MASK]
+        } else if k == SLICE_5 {
+            CRC32C_T5[idx & ENTRY_MASK]
+        } else if k == SLICE_6 {
+            CRC32C_T6[idx & ENTRY_MASK]
+        } else {
+            CRC32C_T7[idx & ENTRY_MASK]
+        },
+    )
+}
+
+fn byte_at(in b: Slice[u8], i: u64) -> u64 {
+    widen_u64(b.try_get(i).unwrap_or(0))
+}
+
+fn u64_at(in b: Slice[u8], i: u64) -> u64 {
+    b.try_read_u64_le(i).unwrap_or(0)
+}
+
+// The state after one more byte (its low 8 bits).
+pub fn crc32c_step(state: u64, byte: u64) -> u64 {
+    ((state & MASK_32) >> BYTE_BITS) ^ widen_u64(CRC32C_T0[(state ^ byte) & ENTRY_MASK])
+}
+
+// The state after the bytes `b[start..end]` (none if `end <= start`; bytes
+// past the end of `b` read as 0).
+pub fn crc32c_update(state: u64, in b: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut crc = state & MASK_32;
+    // Whole 8-byte blocks run only over bytes that are in `b`; the rest,
+    // padding included, goes through the byte path.
+    let bulk_end = if end < b.len() { end } else { b.len() };
+    let mut at = start;
+    loop {
+        if at >= bulk_end || wrapping_sub(bulk_end, at) < SLICE_BYTES {
+            break;
+        }
+        let w = u64_at(in b, at);
+        let lo = (crc ^ w) & MASK_32;
+        let hi = w >> SHIFT_32;
+        crc = widen_u64(CRC32C_T7[lo & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T6[(lo >> BYTE_BITS) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T5[(lo >> SHIFT_16) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T4[(lo >> SHIFT_24) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T3[hi & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T2[(hi >> BYTE_BITS) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T1[(hi >> SHIFT_16) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T0[(hi >> SHIFT_24) & ENTRY_MASK]);
+        at = wrapping_add(at, SLICE_BYTES);
+    }
+    for i in at..end {
+        crc = crc32c_step(crc, byte_at(in b, i));
+    }
+    crc
+}
+
+// The checksum of a finished state.
+pub fn crc32c_finish(state: u64) -> u64 {
+    (state ^ MASK_32) & MASK_32
+}
+
+// The CRC-32C of `b`.
+pub fn crc32c(in b: Slice[u8]) -> u64 {
+    crc32c_finish(crc32c_update(CRC32C_INIT, in b, 0, b.len()))
+}
+
+test {
+    // The CRC catalogue's check value and RFC 3720 (iSCSI) section B.4.
+    // @case empty(in "", 0x00000000)
+    // @case check(in "123456789", 0xe3069283)
+    // @case one_byte(in "a", 0xc1d04330)
+    // @case past_one_slice(in "The quick brown fox jumps over the lazy dog", 0x22620404)
+    fn test_crc32c(in input: Str, expected: u64) -> bool {
+        crc32c(in input.as_bytes()) == expected
+    }
+
+    // Every 0..=255 single byte and a byte run of each length to 40 against
+    // the bitwise definition, and pieces agree with the whole.
+    fn test_crc32c_matches_bitwise() -> bool {
+        let mut ok = true;
+        for v in 0..TABLE_ENTRIES {
+            let mut one: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            one.push(wrapping_u8(v));
+            ok = ok && crc32c(in one.as_slice()) == bitwise(in one.as_slice());
+        }
+        let mut run: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for n in 0..RUN_LENGTHS {
+            run.push(wrapping_u8(wrapping_add(wrapping_mul(n, RUN_STEP), RUN_START)));
+            let s = run.as_slice();
+            ok = ok && crc32c(in s) == bitwise(in s);
+            let half = n / 2;
+            let pieces = crc32c_update(
+                crc32c_update(CRC32C_INIT, in s, 0, half),
+                in s,
+                half,
+                s.len()
+            );
+            ok = ok && crc32c_finish(pieces) == bitwise(in s);
+        }
+        ok
+    }
+
+    // An update that runs past the end of the slice reads the missing bytes
+    // as 0, whether it runs in one piece or byte by byte.
+    fn test_crc32c_pads_past_the_end() -> bool {
+        let mut short: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        short.push(wrapping_u8(PAD_BYTE));
+        let mut padded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        padded.push(wrapping_u8(PAD_BYTE));
+        for _i in 1..PAD_LENGTH {
+            padded.push(0);
+        }
+        let mut stepped = CRC32C_INIT;
+        for i in 0..PAD_LENGTH {
+            stepped = crc32c_update(stepped, in short.as_slice(), i, i + 1);
+        }
+        let whole = crc32c_update(CRC32C_INIT, in short.as_slice(), 0, PAD_LENGTH);
+        whole == stepped && crc32c_finish(whole) == bitwise(in padded.as_slice())
+    }
+
+    // Two whole slicing steps, so the first block straddles the slice end.
+    const PAD_LENGTH: u64 = 16;
+    const PAD_BYTE: u64 = 1;
+
+    // Run lengths cover several slicing steps plus every tail length; the
+    // bytes step by a prime so no two neighbours repeat.
+    const RUN_LENGTHS: u64 = 40;
+    const RUN_STEP: u64 = 37;
+    const RUN_START: u64 = 11;
+
+    fn bitwise(in b: Slice[u8]) -> u64 {
+        let mut crc = CRC32C_INIT;
+        for i in 0..b.len() {
+            crc = crc ^ byte_at(in b, i);
+            for _bit in 0..BYTE_BITS {
+                crc = if (crc & 1) == 1 {
+                    (crc >> 1) ^ POLY_REFLECTED
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc32c_finish(crc)
+    }
+}

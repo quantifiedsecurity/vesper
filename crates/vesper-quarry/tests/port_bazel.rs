@@ -90,6 +90,15 @@ fn divergent_page_fails_the_corrupt_header_test() {
 }
 
 #[test]
+fn divergent_crc_table_fails_the_bitwise_crc_test() {
+    run(
+        "VESPER_QUARRY_DIVERGENT_CRC",
+        &["crc32c_matches_a_bitwise_castagnoli_crc"],
+        "shared_exclusive_conflicts_capacity_and_pinned_eviction",
+    );
+}
+
+#[test]
 fn divergent_wal_fails_reopen_recovery_test() {
     run(
         "VESPER_QUARRY_DIVERGENT_WAL",

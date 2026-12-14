@@ -11,9 +11,18 @@
 // failure in the same order, each string checked to be UTF-8 even when it
 // is skipped, and each length bounded by the bytes left.
 use self::KwErr;
+use @vesper-std/hash::crc32c::{CRC32C_INIT, crc32c_finish, crc32c_update};
 
 const I16_MAX: u64 = 32767;
 const I32_MAX: u64 = 2147483647;
+// The v2 batch CRC-32C: stored big-endian at frame bytes 17..21, covering
+// the attributes (frame byte 21) to the end. The body that `batch_head`
+// reads starts after the 12-byte base offset and length.
+const BATCH_CRC_AT: u64 = 17;
+const BATCH_ATTRIBUTES_AT: u64 = 21;
+const BATCH_LOG_OVERHEAD: u64 = 12;
+const BODY_CRC_AT: u64 = BATCH_CRC_AT - BATCH_LOG_OVERHEAD;
+const BODY_ATTRIBUTES_AT: u64 = BATCH_ATTRIBUTES_AT - BATCH_LOG_OVERHEAD;
 
 // `KwErr::Proto` reasons (`PROTO` in src/kafka_wire.rs).
 pub const P_CORRELATION: u64 = 0;
@@ -1760,8 +1769,7 @@ pub fn parse_assignment(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
 // ---------------------------------------------------------------------
 
 // A v2 batch around an already compressed `payload`: base offset 0, the
-// partition leader epoch -1, magic 2 and a zero CRC-32C the caller fills
-// in over `[21..]`.
+// partition leader epoch -1, magic 2 and the CRC-32C over `[21..]`.
 pub fn batch_frame(
     in payload: Slice[u8],
     attributes: i64,
@@ -1792,14 +1800,22 @@ pub fn batch_frame(
     p32(inout o, sequence);
     p32(inout o, count);
     o.extend(in payload);
+    let crc = crc32c_finish(crc32c_update(
+        CRC32C_INIT,
+        in o.as_slice(),
+        BATCH_ATTRIBUTES_AT,
+        o.len()
+    ));
+    let _ = o.try_write_u32_be(BATCH_CRC_AT, wrapping_u32(crc));
     o
 }
 
 // The batch at `at` of concatenated v2 batches (`decode_batches`' header
 // reads): the words kind, then for kind 1 (a batch) base offset, body
 // start, body end, stored CRC, attributes, last offset delta, base
-// timestamp, producer id, record count and a failure to raise after the
-// CRC check (0 none, 1 malformed, 2 batch header). Kind 0 is the end (no
+// timestamp, producer id, record count, a failure to raise after the
+// CRC check (0 none, 1 malformed, 2 batch header) and the CRC-32C the body
+// has, to compare with the stored one. Kind 0 is the end (no
 // whole batch left), 2 a negative batch length, 3 malformed before the
 // CRC, 4 a legacy magic.
 pub fn batch_head(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
@@ -1841,7 +1857,7 @@ pub fn batch_head(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
         r#out.push(res);
         return r#out;
     }
-    let crc = match body.try_read_u32_be(5) {
+    let crc = match body.try_read_u32_be(BODY_CRC_AT) {
         Option::Some(v) => wrapping_i64(widen_u64(v)),
         Option::None => {
             r#out.push(3);
@@ -1877,5 +1893,11 @@ pub fn batch_head(in b: Slice[u8], at0: u64) -> ChunkSeq[i64] {
         raise(e, k) => 1,
     };
     r#out.push(post);
+    r#out.push(wrapping_i64(crc32c_finish(crc32c_update(
+        CRC32C_INIT,
+        in body,
+        BODY_ATTRIBUTES_AT,
+        body.len()
+    ))));
     r#out
 }

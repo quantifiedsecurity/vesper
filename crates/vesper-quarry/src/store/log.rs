@@ -28,7 +28,7 @@
 //! then *drops* the previous region from the header.
 use super::error::{corrupt, overflow, StoreError, StoreErrorKind, StoreResult};
 use crate::device::{Device, FileId};
-use crate::page::{crc32c, CRC_TABLES, PAGE_SIZE};
+use crate::page::{crc32c, PAGE_SIZE};
 #[cfg(test)]
 use crate::page::{crc32c_update, CRC32C_XOR};
 use crate::wal::FRAME_HEADER;
@@ -355,8 +355,7 @@ fn read_frames(bytes: &[u8], gen: u64, base: u64) -> StoreResult<Frames> {
 
     let max_frames = bytes.len() / FRAME_HEADER + 1;
     let mut out = vec![0u64; SCAN_FRAMES + max_frames * SCAN_FRAME_WORDS];
-    let count = crate::port::binding::store_log_read_frames(bytes, gen, base, &CRC_TABLES, &mut out)
-        as usize;
+    let count = crate::port::binding::store_log_read_frames(bytes, gen, base, &mut out) as usize;
     let mut records = Vec::with_capacity(count);
     for i in 0..count {
         let slot = SCAN_FRAMES + i * SCAN_FRAME_WORDS;
@@ -607,13 +606,7 @@ impl StoreLog {
         for payload in payloads {
             let lsn = self.next_lsn;
             let mut hdr = [0u8; FRAME_HEADER];
-            crate::port::binding::wal_frame_header(
-                self.cur_gen,
-                lsn,
-                &payload,
-                &CRC_TABLES,
-                &mut hdr,
-            );
+            crate::port::binding::wal_frame_header(self.cur_gen, lsn, &payload, &mut hdr);
             self.buffer.extend_from_slice(&hdr);
             self.buffer.extend_from_slice(&payload);
             self.next_lsn += 1;
@@ -1141,7 +1134,7 @@ mod header_differential {
     fn store_log_frame_header_matches_reference() {
         let payload = vec![0xab; 256];
         let mut hdr = [0u8; FRAME_HEADER];
-        crate::port::binding::wal_frame_header(7, 42, &payload, &CRC_TABLES, &mut hdr);
+        crate::port::binding::wal_frame_header(7, 42, &payload, &mut hdr);
         assert_eq!(hdr, frame_header_reference(7, 42, &payload));
     }
 
@@ -1171,7 +1164,6 @@ mod header_differential {
                     7,
                     42,
                     black_box(&payload),
-                    &CRC_TABLES,
                     black_box(&mut hdr),
                 );
             }
@@ -1183,7 +1175,6 @@ mod header_differential {
                     7,
                     42,
                     black_box(&payload),
-                    &CRC_TABLES,
                     black_box(&mut hdr),
                 );
             }

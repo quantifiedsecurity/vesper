@@ -165,16 +165,24 @@ fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
 #[cfg(test)]
 const CRC_RANGE: Range<usize> = HDR_CHECKSUM..HDR_CHECKSUM + size_of::<u32>();
 
+// The CRC32C slicing-by-8 tables live in the Vesper port
+// (vesper/src/crc.ves, #7735). The const-built tables below are kept only as
+// the test reference: every word is checked against the port's.
+
 /// Castagnoli polynomial, bit-reflected.
+#[cfg(test)]
 const CRC32C_POLY_REFLECTED: u32 = 0x82f6_3b78;
 /// Initial and final XOR of CRC32C: all ones.
 #[cfg(test)]
 pub(crate) const CRC32C_XOR: u32 = !0;
 /// Entries of a byte-indexed CRC table: one per byte value.
+#[cfg(test)]
 const CRC_TABLE_LEN: usize = 1 << u8::BITS;
 /// Selects the low byte of a CRC state.
+#[cfg(test)]
 const BYTE_MASK: u32 = u8::MAX as u32;
 
+#[cfg(test)]
 pub(crate) const CRC_TABLE: [u32; CRC_TABLE_LEN] = {
     let mut table = [0u32; CRC_TABLE_LEN];
     let mut i = 0;
@@ -196,10 +204,13 @@ pub(crate) const CRC_TABLE: [u32; CRC_TABLE_LEN] = {
     table
 };
 
-/// Number of byte tables of the slicing-by-8 CRC the Vesper WAL frame walk
-/// reads: table `k` holds the CRC state of a byte followed by `k` zero bytes.
+/// Number of byte tables of the slicing-by-8 CRC
+/// (vesper/src/crc.ves): table `k` holds the CRC state of a byte followed by
+/// `k` zero bytes.
+#[cfg(test)]
 pub(crate) const CRC_SLICES: usize = 8;
 
+#[cfg(test)]
 pub(crate) const CRC_TABLES: [u32; CRC_TABLE_LEN * CRC_SLICES] = {
     let mut tables = [0u32; CRC_TABLE_LEN * CRC_SLICES];
     let mut i = 0;
@@ -227,7 +238,7 @@ pub fn page_crc32c(bytes: &[u8]) -> Result<u32, PageError> {
     if bytes.len() != PAGE_SIZE {
         return Err(PageError::Size);
     }
-    Ok(crate::port::binding::page_crc32c(bytes, &CRC_TABLES) as u32)
+    Ok(crate::port::binding::page_crc32c(bytes) as u32)
 }
 
 /// Table-driven CRC32C state update; callers apply the initial and final XOR.
@@ -241,7 +252,7 @@ pub(crate) fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
 
 /// Castagnoli CRC32C of a whole byte string (used by WAL frames and headers).
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    crate::port::binding::page_crc32c_bytes(bytes, &CRC_TABLES) as u32
+    crate::port::binding::page_crc32c_bytes(bytes) as u32
 }
 
 /// Validated page bytes. Mutations never expose raw mutable bytes.
@@ -263,12 +274,7 @@ impl SlottedPage {
         let mut page = Self {
             bytes: Box::new([0; PAGE_SIZE]),
         };
-        binding::page_new_slotted(
-            page.bytes.as_mut(),
-            page_id,
-            u64::from(right_sibling_page),
-            &CRC_TABLES,
-        );
+        binding::page_new_slotted(page.bytes.as_mut(), page_id, u64::from(right_sibling_page));
         page
     }
 
@@ -288,7 +294,7 @@ impl SlottedPage {
     /// Validates borrowed bytes before copying, so failures preserve the input.
     pub fn decode(bytes: &[u8]) -> Result<Self, PageError> {
         let mut seen = [0u64; VALIDATE_BITMAP_WORDS];
-        let err = binding::page_decode_slotted(bytes, &CRC_TABLES, &mut seen);
+        let err = binding::page_decode_slotted(bytes, &mut seen);
         if err != 0 {
             return Err(page_error(err));
         }
@@ -390,7 +396,7 @@ impl SlottedPage {
         }
     }
     pub(crate) fn set_lsn(&mut self, lsn: u64) {
-        binding::page_set_lsn(self.bytes.as_mut(), lsn, &CRC_TABLES);
+        binding::page_set_lsn(self.bytes.as_mut(), lsn);
     }
     #[cfg(test)]
     fn set_lsn_reference(&mut self, lsn: u64) {
@@ -398,7 +404,7 @@ impl SlottedPage {
         self.refresh_crc_reference();
     }
     fn refresh_crc(&mut self) {
-        binding::store_pages_seal(self.bytes.as_mut(), &CRC_TABLES);
+        binding::store_pages_seal(self.bytes.as_mut());
     }
     #[cfg(test)]
     fn refresh_crc_reference(&mut self) {
@@ -548,6 +554,38 @@ mod tests {
             page_crc32c(&page[..PAGE_SIZE - 1]),
             page_crc32c_reference(&page[..PAGE_SIZE - 1])
         );
+    }
+
+    #[test]
+    fn vesper_crc_tables_match_reference() {
+        for (idx, &word) in CRC_TABLES.iter().enumerate() {
+            assert_eq!(
+                crate::port::binding::page_crc_table_word(idx as u64),
+                u64::from(word),
+                "table word {idx}"
+            );
+        }
+        assert_eq!(
+            crate::port::binding::page_crc_table_word(CRC_TABLES.len() as u64),
+            0,
+            "past the end"
+        );
+    }
+
+    #[test]
+    fn vesper_crc32c_matches_reference_on_random_strings() {
+        const CASES: usize = 20_000;
+        const MAX_LEN: u64 = 600;
+        let mut seed = 0x000c_3c32_c003_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for case in 0..CASES {
+            let len = (next() >> 32) % (MAX_LEN + 1);
+            let buf: Vec<u8> = (0..len).map(|_| (next() >> 56) as u8).collect();
+            assert_eq!(crc32c(&buf), crc32c_reference(&buf), "case {case}");
+        }
     }
 
     #[test]

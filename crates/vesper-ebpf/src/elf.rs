@@ -1,4 +1,11 @@
-//! BPF ELF emission and read-back (`object` crate).
+//! BPF ELF emission and read-back. The writer ([`write_object`]) runs in
+//! Vesper (`vesper/src/elf.ves`), laying the object out byte for byte as
+//! the `object` crate does; the `object` crate's writer stays as
+//! [`write_object_reference`] for the differential test and the seed
+//! build. Reading an object back ([`read_object`]) also runs its ELF
+//! container (header, sections, symbols, REL/RELA/CREL relocations) in
+//! Vesper, with the `object` crate's reader kept as
+//! [`read_object_reference`].
 //!
 //! The emitted relocatable object follows the layout libbpf and aya load:
 //!
@@ -617,8 +624,121 @@ pub fn needs_ext_reference(prog: &Program) -> bool {
         || crate::btf::subprog_starts(prog).len() > 1
 }
 
-/// Emit a relocatable BPF ELF object for `prog`.
+/// Emit a relocatable BPF ELF object for `prog`: backed by
+/// [`write_object_vesper`] (`vesper/src/elf.ves`) when `vesper_port` is
+/// active.
 pub fn write_object(prog: &Program) -> Result<Vec<u8>, ElfError> {
+    #[cfg(vesper_port)]
+    {
+        write_object_vesper(prog)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        write_object_reference(prog)
+    }
+}
+
+/// Header words of the Vesper writer's flattened program (`WO_*` in
+/// `vesper/src/elf.ves`): the section name, license and program name as
+/// byte ranges of the names, whether the object has a `.BTF.ext`, whether
+/// building it failed, the `.maps` size and the record counts. The
+/// records follow: per map its name, offset and member count; per named
+/// function and per kfunc call its name and slot; per map relocation its
+/// slot and map.
+#[cfg(vesper_port)]
+mod wo {
+    pub const HEADER_WORDS: usize = 13;
+    pub const ERR_WORDS: usize = 2;
+    pub const ERR_CODE: usize = 0;
+    pub const ERR_DETAIL: usize = 1;
+    pub const ERR_MISSING_SLOT: u64 = 1;
+    pub const ERR_EXT: u64 = 2;
+    pub const ERR_MISSING_MAP: u64 = 3;
+}
+
+/// The Vesper ELF writer (`vesper/src/elf.ves`), for the differential test
+/// and the ABBA run.
+#[cfg(vesper_port)]
+#[doc(hidden)]
+pub fn write_object_vesper(prog: &Program) -> Result<Vec<u8>, ElfError> {
+    let section = program_section(prog);
+    let rich = needs_ext(prog);
+    let mut ext_error = None;
+    let (btf, ext, offsets, maps_size) = if rich {
+        match crate::btf_ext::build(prog, &section) {
+            Ok(e) => (e.btf, e.ext, e.map_offsets, e.maps_size),
+            Err(e) => {
+                ext_error = Some(e.to_string());
+                (Vec::new(), Vec::new(), Vec::new(), 0)
+            }
+        }
+    } else if prog.maps.is_empty() {
+        (Vec::new(), Vec::new(), Vec::new(), 0)
+    } else {
+        let (btf, offsets, size) = maps_btf(&prog.maps);
+        (btf, Vec::new(), offsets, size)
+    };
+    let mut strs: Vec<u8> = Vec::new();
+    let mut name = |s: &str| -> [u64; 2] {
+        let at = strs.len() as u64;
+        strs.extend_from_slice(s.as_bytes());
+        [at, s.len() as u64]
+    };
+    let maps: Vec<(&MapDef, &u64)> = prog.maps.iter().zip(&offsets).collect();
+    let [section_at, section_len] = name(&section);
+    let [license_at, license_len] = name(&prog.license);
+    let [name_at, name_len] = name(&prog.name);
+    let mut words = vec![
+        section_at,
+        section_len,
+        license_at,
+        license_len,
+        name_at,
+        name_len,
+        u64::from(rich),
+        u64::from(ext_error.is_some()),
+        maps_size,
+        maps.len() as u64,
+        prog.functions.len() as u64,
+        prog.kfuncs.len() as u64,
+        prog.map_relocs.len() as u64,
+    ];
+    debug_assert_eq!(words.len(), wo::HEADER_WORDS);
+    for (m, off) in &maps {
+        words.extend_from_slice(&name(&m.name));
+        words.extend_from_slice(&[**off, map_fields(m).len() as u64]);
+    }
+    for (n, e) in &prog.functions {
+        words.extend_from_slice(&name(n));
+        words.push(*e as u64);
+    }
+    for k in &prog.kfuncs {
+        words.extend_from_slice(&name(&k.name));
+        words.push(k.slot as u64);
+    }
+    for &(at, map) in &prog.map_relocs {
+        words.extend_from_slice(&[at as u64, map as u64]);
+    }
+    let mut err = [0u64; wo::ERR_WORDS];
+    let bytes =
+        crate::port::ffi::elf_write_object(&prog.insns, &strs, &words, &btf, &ext, &mut err);
+    let detail = err[wo::ERR_DETAIL];
+    match err[wo::ERR_CODE] {
+        wo::ERR_MISSING_SLOT => Err(ElfError::Write(format!(
+            "relocation at missing slot {detail}"
+        ))),
+        wo::ERR_EXT => Err(ElfError::Write(ext_error.unwrap_or_default())),
+        wo::ERR_MISSING_MAP => Err(ElfError::Write(format!(
+            "relocation to missing map {detail}"
+        ))),
+        _ => Ok(bytes),
+    }
+}
+
+/// The Rust ELF writer (the `object` crate's), kept for the differential
+/// test and `#[cfg(not(vesper_port))]` builds.
+#[doc(hidden)]
+pub fn write_object_reference(prog: &Program) -> Result<Vec<u8>, ElfError> {
     let mut obj = Object::new(BinaryFormat::Elf, Architecture::Bpf, Endianness::Little);
     let text = obj.add_section(
         Vec::new(),
@@ -771,8 +891,371 @@ pub fn write_object(prog: &Program) -> Result<Vec<u8>, ElfError> {
 
 /// Read a BPF object written by [`write_object`] (or by clang for the same
 /// subset) back into a [`Program`]: the `xdp` section, its map relocations
-/// resolved against the BTF `.maps` definitions, and the license.
+/// resolved against the BTF `.maps` definitions, and the license. The ELF
+/// container is read by [`read_object_vesper`] (`vesper/src/elf.ves`) when
+/// `vesper_port` is active.
 pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
+    #[cfg(vesper_port)]
+    {
+        read_object_vesper(bytes)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        read_object_reference(bytes)
+    }
+}
+
+/// The table `elf_read_object_table` returns (vesper/src/elf.ves `RO_*`).
+#[cfg(vesper_port)]
+mod ro {
+    pub const HEADER_WORDS: usize = 6;
+    pub const ERR: usize = 0;
+    pub const MACHINE: usize = 1;
+    pub const SECTIONS: usize = 2;
+    pub const SYMBOLS: usize = 3;
+    pub const SEC_WORDS: usize = 9;
+    pub const SEC_TYPE: usize = 0;
+    pub const SEC_FLAGS: usize = 1;
+    pub const SEC_NAME: usize = 2;
+    pub const SEC_DATA: usize = 5;
+    pub const SYM_WORDS: usize = 7;
+    pub const SYM_NAME: usize = 0;
+    pub const SYM_TYPE: usize = 3;
+    pub const SYM_SECTION: usize = 4;
+    pub const SYM_VALUE: usize = 5;
+    pub const SYM_UNDEFINED: usize = 6;
+    /// A name or data entry: status, offset, length.
+    pub const RANGE_STATUS: usize = 0;
+    pub const RANGE_AT: usize = 1;
+    pub const RANGE_LEN: usize = 2;
+    pub const GOOD: u64 = 0;
+    pub const OK: u64 = 0;
+    pub const REL_WORDS: usize = 3;
+    pub const REL_OFFSET: usize = 0;
+    pub const REL_SYMBOL: usize = 1;
+    pub const REL_TYPE: usize = 2;
+    pub const EM_BPF: u64 = 247;
+    pub const SHT_PROGBITS: u64 = 1;
+    pub const SHF_ALLOC: u64 = 0x2;
+    pub const SHF_EXECINSTR: u64 = 0x4;
+    pub const STT_FUNC: u64 = 2;
+    pub const STT_GNU_IFUNC: u64 = 10;
+    /// The `object` crate's message for each parse error code (index 0 is
+    /// success).
+    pub const MESSAGES: [&str; 22] = [
+        "",
+        "Could not read file magic",
+        "Unknown file magic",
+        "Unsupported file format",
+        "Invalid ELF header size or alignment",
+        "Unsupported ELF header",
+        "Missing ELF section headers for e_phnum overflow",
+        "Invalid ELF section header entry size",
+        "Invalid ELF section header offset or size",
+        "Invalid ELF program header entry size",
+        "Invalid ELF program header size or alignment",
+        "Invalid ELF section header offset/size/alignment",
+        "Missing ELF e_shstrndx",
+        "Invalid ELF e_shstrndx",
+        "Invalid ELF shstrtab size",
+        "Invalid ELF symbol table data",
+        "Invalid ELF section index",
+        "Invalid ELF string section type",
+        "Invalid ELF string section offset or size",
+        "Invalid ELF symtab_shndx data",
+        "Invalid ELF sh_info for relocation section",
+        "Unsupported ELF sh_info for relocation section",
+    ];
+    pub const SECTION_NAME_OFFSET: &str = "Invalid ELF section name offset";
+    pub const SECTION_NAME_UTF8: &str = "Non UTF-8 ELF section name";
+    pub const SECTION_DATA: &str = "Invalid ELF section size or offset";
+    pub const SYMBOL_INDEX: &str = "Invalid ELF symbol index";
+    pub const SYMBOL_NAME_OFFSET: &str = "Invalid ELF symbol name offset";
+    pub const SYMBOL_NAME_UTF8: &str = "Non UTF-8 ELF symbol name";
+}
+
+/// An object as the Vesper reader lists it: its sections and symbols, with
+/// names and data as ranges of `bytes`.
+#[cfg(vesper_port)]
+struct VesperElf<'a> {
+    bytes: &'a [u8],
+    table: Vec<u64>,
+    sections: usize,
+    symbols: usize,
+}
+
+#[cfg(vesper_port)]
+impl<'a> VesperElf<'a> {
+    fn word(&self, at: usize) -> u64 {
+        self.table.get(at).copied().unwrap_or(0)
+    }
+
+    fn sec(&self, i: usize, field: usize) -> u64 {
+        self.word(ro::HEADER_WORDS + i * ro::SEC_WORDS + field)
+    }
+
+    fn sym(&self, k: usize, field: usize) -> u64 {
+        self.word(ro::HEADER_WORDS + self.sections * ro::SEC_WORDS + k * ro::SYM_WORDS + field)
+    }
+
+    /// The bytes of a name or data entry starting at table word `at`.
+    fn range(&self, at: usize) -> Option<&'a [u8]> {
+        if self.word(at + ro::RANGE_STATUS) != ro::GOOD {
+            return None;
+        }
+        let len = self.word(at + ro::RANGE_LEN) as usize;
+        if len == 0 {
+            // `object` reads no bytes, wherever an empty range starts.
+            return Some(&[]);
+        }
+        let start = self.word(at + ro::RANGE_AT) as usize;
+        self.bytes.get(start..start + len)
+    }
+
+    fn sec_at(&self, i: usize, field: usize) -> usize {
+        ro::HEADER_WORDS + i * ro::SEC_WORDS + field
+    }
+
+    fn sec_name_bytes(&self, i: usize) -> Option<&'a [u8]> {
+        self.range(self.sec_at(i, ro::SEC_NAME))
+    }
+
+    fn sec_name(&self, i: usize) -> Result<&'a str, ElfError> {
+        let n = self
+            .sec_name_bytes(i)
+            .ok_or_else(|| ElfError::Read(ro::SECTION_NAME_OFFSET.into()))?;
+        std::str::from_utf8(n).map_err(|_| ElfError::Read(ro::SECTION_NAME_UTF8.into()))
+    }
+
+    fn sec_data(&self, i: usize) -> Result<&'a [u8], ElfError> {
+        self.range(self.sec_at(i, ro::SEC_DATA))
+            .ok_or_else(|| ElfError::Read(ro::SECTION_DATA.into()))
+    }
+
+    /// The first section, the null one included, whose name reads as
+    /// `name`.
+    fn by_name(&self, name: &[u8]) -> Option<usize> {
+        (0..self.sections).find(|&i| self.sec_name_bytes(i) == Some(name))
+    }
+
+    fn is_text(&self, i: usize) -> bool {
+        let flags = self.sec(i, ro::SEC_FLAGS);
+        self.sec(i, ro::SEC_TYPE) == ro::SHT_PROGBITS
+            && flags & ro::SHF_ALLOC != 0
+            && flags & ro::SHF_EXECINSTR != 0
+    }
+
+    fn sym_name(&self, k: usize) -> Result<&'a str, ElfError> {
+        let at =
+            ro::HEADER_WORDS + self.sections * ro::SEC_WORDS + k * ro::SYM_WORDS + ro::SYM_NAME;
+        let n = self
+            .range(at)
+            .ok_or_else(|| ElfError::Read(ro::SYMBOL_NAME_OFFSET.into()))?;
+        std::str::from_utf8(n).map_err(|_| ElfError::Read(ro::SYMBOL_NAME_UTF8.into()))
+    }
+
+    /// The symbol's section index plus one, or 0 for none.
+    fn sym_section(&self, k: usize) -> u64 {
+        self.sym(k, ro::SYM_SECTION)
+    }
+}
+
+// What `classify_reloc` says a relocation is: the tags that the Vesper
+// port's `elf_classify_reloc` returns too.
+const RELOC_CLASS_KFUNC: u64 = 0;
+const RELOC_CLASS_MAP: u64 = 1;
+const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
+#[cfg(any(test, not(vesper_port)))]
+const RELOC_CLASS_ERR_UNSUPPORTED_RELOC: u64 = 3;
+const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
+
+/// [`read_object`] with the ELF container read by the Vesper port
+/// (vesper/src/elf.ves `read_object_table`) in place of the `object` crate,
+/// for the differential test and the ABBA run.
+#[cfg(vesper_port)]
+#[doc(hidden)]
+pub fn read_object_vesper(bytes: &[u8]) -> Result<Program, ElfError> {
+    let table = crate::port::ffi::elf_read_object_table(bytes);
+    let err = table.get(ro::ERR).copied().unwrap_or(ro::OK);
+    if err != ro::OK {
+        let msg = ro::MESSAGES.get(err as usize).copied().unwrap_or("");
+        return Err(ElfError::Read(msg.into()));
+    }
+    let sections = table.get(ro::SECTIONS).copied().unwrap_or(0) as usize;
+    let symbols = table.get(ro::SYMBOLS).copied().unwrap_or(0) as usize;
+    let file = VesperElf {
+        bytes,
+        table,
+        sections,
+        symbols,
+    };
+    if file.word(ro::MACHINE) != ro::EM_BPF {
+        return Err(ElfError::Malformed("not a BPF object".into()));
+    }
+    let mut found = None;
+    for i in 1..file.sections {
+        if !file.is_text(i) {
+            continue;
+        }
+        let n = file.sec_name(i)?;
+        if let Some(t) = parse_section(n) {
+            if found.is_some() {
+                return Err(ElfError::Malformed("more than one program section".into()));
+            }
+            found = Some((i, t));
+        }
+    }
+    let (text, (prog_type, attach)) =
+        found.ok_or_else(|| ElfError::Malformed("no program section".into()))?;
+    let code = file.sec_data(text)?;
+    let mut insns = slots_from_bytes(code).map_err(|e| ElfError::Malformed(e.to_string()))?;
+    let license = match file.by_name(b"license") {
+        Some(s) => {
+            let d = file.sec_data(s)?;
+            let end = cstr_len(d);
+            String::from_utf8(d[..end].to_vec())
+                .map_err(|_| ElfError::Malformed("license is not UTF-8".into()))?
+        }
+        None => return Err(ElfError::Malformed("no license section".into())),
+    };
+    let mut maps: Vec<MapDef> = Vec::new();
+    let mut map_at: Vec<u64> = Vec::new();
+    let maps_index = file.by_name(b".maps");
+    let text_name = file.sec_name(text)?.to_owned();
+    let mut ext = crate::btf_ext::ObjectExt::default();
+    let malformed = |e: crate::btf::BtfError| ElfError::Malformed(e.to_string());
+    match (file.by_name(b".BTF"), file.by_name(b".BTF.ext")) {
+        (Some(b), Some(x)) => {
+            let d = file.sec_data(b)?;
+            let btf = crate::btf::Btf::parse(d).map_err(malformed)?;
+            for (off, def) in crate::btf_ext::maps_from_btf(&btf).map_err(malformed)? {
+                map_at.push(off);
+                maps.push(def);
+            }
+            let xd = file.sec_data(x)?;
+            ext = crate::btf_ext::parse_ext(&btf, xd, &text_name).map_err(malformed)?;
+        }
+        (Some(b), None) => {
+            let d = file.sec_data(b)?;
+            for (off, def) in parse_maps_btf(d)? {
+                map_at.push(off);
+                maps.push(def);
+            }
+        }
+        (None, Some(_)) => return Err(ElfError::Malformed(".BTF.ext without .BTF".into())),
+        (None, None) => {}
+    }
+    let mut kfuncs = Vec::new();
+    let mut map_relocs = Vec::new();
+    // One relocation section at a time, so the first bad record stops the
+    // read before later sections are decoded.
+    let mut rel_section = text as u64;
+    loop {
+        rel_section = crate::port::ffi::elf_read_object_next_reloc(&file.table, rel_section);
+        if rel_section == 0 {
+            break;
+        }
+        let relocs =
+            crate::port::ffi::elf_read_object_section_relocs(bytes, &file.table, rel_section);
+        for rel in relocs.as_chunks::<{ ro::REL_WORDS }>().0 {
+            let off = rel[ro::REL_OFFSET];
+            let sym_index = rel[ro::REL_SYMBOL] as usize;
+            let r_type = rel[ro::REL_TYPE] as u32;
+            let sym = if sym_index == 0 {
+                None
+            } else if sym_index < file.symbols {
+                Some(sym_index)
+            } else {
+                return Err(ElfError::Read(ro::SYMBOL_INDEX.into()));
+            };
+            let (has_symbol, sym_undefined, sym_in_maps) = match sym {
+                Some(k) => (
+                    true,
+                    file.sym(k, ro::SYM_UNDEFINED) != 0,
+                    maps_index.is_some_and(|m| file.sym_section(k) == m as u64 + 1),
+                ),
+                None => (false, false, false),
+            };
+            match classify_reloc(r_type, has_symbol, sym_undefined, sym_in_maps) {
+                RELOC_CLASS_KFUNC => {
+                    let k = sym.expect("kfunc reloc has symbol");
+                    let slot = apply_reloc(&mut insns, off, true, 0)?;
+                    kfuncs.push(crate::program::KfuncRef {
+                        slot,
+                        name: file.sym_name(k)?.to_owned(),
+                    });
+                }
+                RELOC_CLASS_MAP => {
+                    let k = sym.expect("map reloc has symbol");
+                    let m = find_u64(&map_at, file.sym(k, ro::SYM_VALUE))
+                        .ok_or_else(|| ElfError::Malformed("relocation to unknown map".into()))?;
+                    let slot = apply_reloc(&mut insns, off, false, m)?;
+                    map_relocs.push((slot, m));
+                }
+                RELOC_CLASS_ERR_UNSUPPORTED_CALL => {
+                    return Err(ElfError::Malformed(format!(
+                        "unsupported call relocation at {off}"
+                    )));
+                }
+                RELOC_CLASS_ERR_NON_MAP => {
+                    return Err(ElfError::Malformed("relocation to a non-map symbol".into()));
+                }
+                _ => {
+                    if !has_symbol
+                        && (r_type == object::elf::R_BPF_64_32
+                            || r_type == object::elf::R_BPF_64_64)
+                    {
+                        return Err(ElfError::Malformed("relocation without symbol".into()));
+                    }
+                    return Err(ElfError::Malformed(format!(
+                        "unsupported relocation at {off}"
+                    )));
+                }
+            }
+        }
+    }
+    map_relocs.sort_unstable();
+    let mut name = String::new();
+    let mut functions = Vec::new();
+    for k in 1..file.symbols {
+        let kind = file.sym(k, ro::SYM_TYPE);
+        if file.sym_section(k) == text as u64 + 1
+            && (kind == ro::STT_FUNC || kind == ro::STT_GNU_IFUNC)
+        {
+            let n = file.sym_name(k)?.to_owned();
+            let address = file.sym(k, ro::SYM_VALUE);
+            if subprog_is_global(address) {
+                name = n;
+            } else {
+                functions.push((n, byte_offset_to_slot(address)));
+            }
+        }
+    }
+    functions.sort_by_key(|(_, e)| *e);
+    kfuncs.sort_by_key(|k| k.slot);
+    let mut prog = Program {
+        name,
+        prog_type,
+        insns,
+        maps,
+        map_relocs,
+        functions,
+        license,
+        attach,
+        kfuncs,
+        core_relos: ext.core_relos,
+        lines: ext.lines,
+    };
+    // TYPE_ID_* immediates name types of the object's BTF; renumber them
+    // for the BTF this crate emits for the program
+    crate::btf_ext::assign_local_ids(&mut prog).map_err(|e| ElfError::Malformed(e.0))?;
+    Ok(prog)
+}
+
+/// Rust reference [`read_object`] on the `object` crate's reader, kept for
+/// the differential tests and `#[cfg(not(vesper_port))]` builds.
+#[doc(hidden)]
+pub fn read_object_reference(bytes: &[u8]) -> Result<Program, ElfError> {
     let file = object::File::parse(bytes).map_err(|e| ElfError::Read(e.to_string()))?;
     if file.architecture() != Architecture::Bpf {
         return Err(ElfError::Malformed("not a BPF object".into()));
@@ -836,10 +1319,6 @@ pub fn read_object(bytes: &[u8]) -> Result<Program, ElfError> {
     }
     let mut kfuncs = Vec::new();
     let mut map_relocs = Vec::new();
-    const RELOC_CLASS_KFUNC: u64 = 0;
-    const RELOC_CLASS_MAP: u64 = 1;
-    const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
-    const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
     for (off, rel) in text.relocations() {
         let r_type = match rel.flags() {
             RelocationFlags::Elf { r_type } => r_type,
@@ -1316,11 +1795,6 @@ fn classify_reloc_reference(
     sym_undefined: bool,
     sym_in_maps: bool,
 ) -> u64 {
-    const RELOC_CLASS_KFUNC: u64 = 0;
-    const RELOC_CLASS_MAP: u64 = 1;
-    const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
-    const RELOC_CLASS_ERR_UNSUPPORTED_RELOC: u64 = 3;
-    const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
     if r_type == object::elf::R_BPF_64_32 {
         if !has_symbol {
             return RELOC_CLASS_ERR_UNSUPPORTED_RELOC;

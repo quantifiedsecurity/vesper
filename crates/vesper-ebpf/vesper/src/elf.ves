@@ -1,8 +1,9 @@
 // Module elf of @vesper/ebpf (see lib.ves): the `.BTF` writer for a
-// program's `.maps` section (src/elf.rs `maps_btf`). Port of the L5 lane
-// (#3915); the ELF container itself is still written by Rust.
+// program's `.maps` section (src/elf.rs `maps_btf`) and the ELF container
+// itself (src/elf.rs `write_object` and the container half of `read_object`).
+// Port of the L5 lane (#3915, reader #7734).
 
-use self::insn::{RawInsn};
+use self::insn::{RawInsn, slots_to_bytes};
 use self::btf_ext::{bytes_of, word_at};
 
 const BTF_MAGIC_LO: u8 = 159;
@@ -67,9 +68,9 @@ fn new_out() -> BtfOut {
 
 fn put_u32(inout b: BtfOut, v: u64) {
     b.types.push(wrapping_u8(v));
-    b.types.push(wrapping_u8(v >> 8));
-    b.types.push(wrapping_u8(v >> 16));
-    b.types.push(wrapping_u8(v >> 24));
+    b.types.push(wrapping_u8(v >> SHIFT_8));
+    b.types.push(wrapping_u8(v >> SHIFT_16));
+    b.types.push(wrapping_u8(v >> SHIFT_24));
 }
 
 fn same_bytes(in strs: Slice[u8], at: u64, in want: Slice[u8]) -> bool {
@@ -113,9 +114,9 @@ fn header(inout b: BtfOut, name: u64, kind: u64, vlen: u64, size_or_type: u64) -
 
 fn push_u32_le(inout r#out: ChunkSeq[u8], v: u64) {
     r#out.push(wrapping_u8(v));
-    r#out.push(wrapping_u8(v >> 8));
-    r#out.push(wrapping_u8(v >> 16));
-    r#out.push(wrapping_u8(v >> 24));
+    r#out.push(wrapping_u8(v >> SHIFT_8));
+    r#out.push(wrapping_u8(v >> SHIFT_16));
+    r#out.push(wrapping_u8(v >> SHIFT_24));
 }
 
 fn finish(in b: BtfOut) -> ChunkSeq[u8] {
@@ -276,14 +277,16 @@ const BTF_OFF_TYPE_OFF: u64 = 8;
 const BTF_OFF_TYPE_LEN: u64 = 12;
 const BTF_OFF_STR_OFF: u64 = 16;
 const BTF_OFF_STR_LEN: u64 = 20;
-const BTF_SHIFT_8: u64 = 8;
-const BTF_SHIFT_16: u64 = 16;
+// Byte positions within a little-endian word.
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
 
 fn rd32(in b: Slice[u8], at: u64) -> u64 {
     widen_u64(byte_of(in b, at))
-        | (widen_u64(byte_of(in b, wrapping_add(at, 1))) << BTF_SHIFT_8)
-        | (widen_u64(byte_of(in b, wrapping_add(at, 2))) << BTF_SHIFT_16)
-        | (widen_u64(byte_of(in b, wrapping_add(at, 3))) << BTF_KIND_SHIFT)
+        | (widen_u64(byte_of(in b, wrapping_add(at, 1))) << SHIFT_8)
+        | (widen_u64(byte_of(in b, wrapping_add(at, 2))) << SHIFT_16)
+        | (widen_u64(byte_of(in b, wrapping_add(at, 3))) << SHIFT_24)
 }
 
 fn cstr_end(in b: Slice[u8], start: u64, strs_end: u64) -> u64 {
@@ -909,8 +912,8 @@ pub fn find_u64(in hay: Slice[u64], needle: u64, inout idx_out: Slice[u64]) -> b
     false
 }
 
-const R_BPF_64_64_U64: u64 = 1;
-const R_BPF_64_32_U64: u64 = 10;
+const R_BPF_64_64: u64 = 1;
+const R_BPF_64_32: u64 = 10;
 const RELOC_CLASS_KFUNC: u64 = 0;
 const RELOC_CLASS_MAP: u64 = 1;
 const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
@@ -923,7 +926,7 @@ pub fn classify_reloc(
     sym_undefined: bool,
     sym_in_maps: bool,
 ) -> u64 {
-    if r_type == R_BPF_64_32_U64 {
+    if r_type == R_BPF_64_32 {
         if !has_symbol {
             return RELOC_CLASS_ERR_UNSUPPORTED_RELOC;
         }
@@ -932,7 +935,7 @@ pub fn classify_reloc(
         }
         return RELOC_CLASS_KFUNC;
     }
-    if r_type != R_BPF_64_64_U64 || !has_symbol {
+    if r_type != R_BPF_64_64 || !has_symbol {
         return RELOC_CLASS_ERR_UNSUPPORTED_RELOC;
     }
     if !sym_in_maps {
@@ -959,4 +962,1736 @@ const MAP_FIELD_PTR_BYTES: u64 = 8;
 
 pub fn map_struct_size(field_count: u64) -> u64 {
     wrapping_mul(field_count, MAP_FIELD_PTR_BYTES)
+}
+
+// --- The ELF container (`elf::write_object`) ---
+//
+// A relocatable 64-bit little-endian BPF object laid out byte for byte as
+// the `object` crate's writer (0.37) lays it out: the file header; the
+// section data in the order the sections are added, each at its alignment;
+// the symbol table (locals before globals, each group in the order the
+// symbols are added); `.strtab`; the `.rel` entries; `.shstrtab`; the
+// section headers. Both string tables share suffixes the way the crate's
+// does (strings sorted by their reversed bytes, a string that ends the one
+// before it points into it).
+
+// The flattened program (`words`): a header, then the map, function,
+// kfunc and map-relocation records. Names are byte ranges of `strs`.
+const WO_SECTION_AT: u64 = 0;
+const WO_SECTION_LEN: u64 = 1;
+const WO_LICENSE_AT: u64 = 2;
+const WO_LICENSE_LEN: u64 = 3;
+const WO_NAME_AT: u64 = 4;
+const WO_NAME_LEN: u64 = 5;
+const WO_RICH: u64 = 6;
+const WO_EXT_FAILED: u64 = 7;
+const WO_MAPS_SIZE: u64 = 8;
+const WO_MAP_COUNT: u64 = 9;
+const WO_FN_COUNT: u64 = 10;
+const WO_KFUNC_COUNT: u64 = 11;
+const WO_RELOC_COUNT: u64 = 12;
+const WO_HEADER_WORDS: u64 = 13;
+// A map: name, offset in `.maps`, number of `__uint()` members.
+const WO_MAP_WORDS: u64 = 4;
+const WO_MAP_OFFSET: u64 = 2;
+const WO_MAP_FIELDS: u64 = 3;
+// A function or a kfunc call: name, slot.
+const WO_REF_WORDS: u64 = 3;
+const WO_REF_SLOT: u64 = 2;
+// A map relocation: slot, map index.
+const WO_RELOC_WORDS: u64 = 2;
+const WO_RELOC_MAP: u64 = 1;
+// A distinct kfunc: the word offset of its first call record, its symbol.
+const KFUNC_SYM_WORDS: u64 = 2;
+const KFUNC_SYM_SYMBOL: u64 = 1;
+
+// `err`: the error code and its detail.
+const WO_ERR_CODE: u64 = 0;
+const WO_ERR_DETAIL: u64 = 1;
+const WO_OK: u64 = 0;
+const WO_ERR_MISSING_SLOT: u64 = 1;
+const WO_ERR_EXT: u64 = 2;
+const WO_ERR_MISSING_MAP: u64 = 3;
+
+const ELF_CLASS64: u8 = 2;
+const ELF_DATA_LSB: u8 = 1;
+const ELF_VERSION_CURRENT: u64 = 1;
+const ELF_IDENT_PAD: u64 = 9;
+const ELF_TYPE_REL: u64 = 1;
+const ELF_MACHINE_BPF: u64 = 247;
+const ELF_HEADER_BYTES: u64 = 64;
+const ELF_SECTION_HEADER_BYTES: u64 = 64;
+const ELF_SYM_BYTES: u64 = 24;
+const ELF_REL_BYTES: u64 = 16;
+const ELF_ALIGN: u64 = 8;
+const ELF_MAG0: u8 = 127;
+const ELF_MAG1: u8 = 69;
+const ELF_MAG2: u8 = 76;
+const ELF_MAG3: u8 = 70;
+const SHT_PROGBITS: u64 = 1;
+const SHT_SYMTAB: u64 = 2;
+const SHT_STRTAB: u64 = 3;
+const SHT_REL: u64 = 9;
+const SHF_WRITE_ALLOC: u64 = 3;
+const SHF_ALLOC_EXECINSTR: u64 = 6;
+const SHF_INFO_LINK: u64 = 64;
+const STB_LOCAL: u64 = 0;
+const STB_GLOBAL: u64 = 1;
+const STT_NOTYPE: u64 = 0;
+const STT_OBJECT: u64 = 1;
+const STT_FUNC: u64 = 2;
+const ST_BIND_SHIFT: u64 = 4;
+const REL_SYM_SHIFT: u64 = 32;
+const TEXT_ALIGN: u64 = 8;
+const LICENSE_ALIGN: u64 = 1;
+const BTF_ALIGN: u64 = 4;
+const MAPS_ALIGN: u64 = 8;
+const NO_SECTION: u64 = 0;
+const STRTAB_ALIGN: u64 = 1;
+
+// A section: name, flags, alignment and its data in the data pool.
+const SEC_WORDS: u64 = 6;
+const SEC_NAME: u64 = 0;
+const SEC_NAME_LEN: u64 = 1;
+const SEC_FLAGS: u64 = 2;
+const SEC_ALIGN: u64 = 3;
+const SEC_DATA: u64 = 4;
+const SEC_DATA_LEN: u64 = 5;
+// A symbol, in the order added: name, `st_info`, the section (its index
+// in the section list plus one, or `NO_SECTION`), value, size, local.
+const SYM_WORDS: u64 = 7;
+const SYM_NAME: u64 = 0;
+const SYM_NAME_LEN: u64 = 1;
+const SYM_INFO: u64 = 2;
+const SYM_SECTION: u64 = 3;
+const SYM_VALUE: u64 = 4;
+const SYM_SIZE: u64 = 5;
+const SYM_LOCAL: u64 = 6;
+// A relocation of the code: offset, symbol (in the order added), type.
+const REL_WORDS: u64 = 3;
+const REL_SYMBOL: u64 = 1;
+const REL_TYPE: u64 = 2;
+// A string reference: offset and length in the pool.
+const STR_WORDS: u64 = 2;
+
+fn push_u16_le(inout r#out: ChunkSeq[u8], v: u64) {
+    r#out.push(wrapping_u8(v));
+    r#out.push(wrapping_u8(v >> SHIFT_8));
+}
+
+fn push_u64_le(inout r#out: ChunkSeq[u8], v: u64) {
+    push_u32_le(inout r#out, v & U32_MASK);
+    push_u32_le(inout r#out, v >> REL_SYM_SHIFT);
+}
+
+// Alignments are powers of two.
+fn pad_to(inout r#out: ChunkSeq[u8], align: u64) {
+    let target = align_up(r#out.len(), align);
+    while r#out.len() < target {
+        r#out.push(0);
+    }
+}
+
+fn align_up(at: u64, align: u64) -> u64 {
+    if align > 1 {
+        let mask = wrapping_sub(align, 1);
+        wrapping_add(at, mask) & (mask ^ umax_word())
+    } else {
+        at
+    }
+}
+
+// Append `s` to the pool; its offset.
+fn pool_add(inout pool: ChunkSeq[u8], in s: Slice[u8]) -> u64 {
+    let at = pool.len();
+    pool.extend(in s);
+    at
+}
+
+fn ranges_equal(in pool: Slice[u8], a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len != b_len {
+        return false;
+    }
+    for i in 0..a_len {
+        if byte_of(in pool, wrapping_add(a, i)) != byte_of(in pool, wrapping_add(b, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// The byte `pos` places from the end of a string (1 is the last), or 0
+// past its start.
+fn byte_from_end(in pool: Slice[u8], at: u64, len: u64, pos: u64) -> u8 {
+    if pos > len {
+        0
+    } else {
+        byte_of(in pool, wrapping_add(at, wrapping_sub(len, pos)))
+    }
+}
+
+// Whether string `a` sorts before string `b`: by their reversed bytes,
+// greater first, a string before the strings it ends with.
+fn sorts_before(in pool: Slice[u8], a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    let n = max_len(a_len, b_len);
+    for p in 0..n {
+        let pos = wrapping_add(p, 1);
+        let x = byte_from_end(in pool, a, a_len, pos);
+        let y = byte_from_end(in pool, b, b_len, pos);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn max_len(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn ends_with(in pool: Slice[u8], a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if b_len > a_len {
+        return false;
+    }
+    ranges_equal(in pool, wrapping_add(a, wrapping_sub(a_len, b_len)), b_len, b, b_len)
+}
+
+// The string table of `refs` (`STR_WORDS` per string, every string
+// nonempty): a NUL, then the distinct strings sorted and suffix-shared.
+// `offs` gets the offset of each reference.
+fn string_table(
+    in pool: Slice[u8],
+    in refs: Slice[u64],
+    inout offs: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
+    let n = refs.len() / STR_WORDS;
+    // The first reference of each distinct string, and each reference's
+    // distinct string.
+    let mut uniq: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut which: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        let at = word_at(in refs, wrapping_mul(i, STR_WORDS));
+        let len = word_at(in refs, wrapping_add(wrapping_mul(i, STR_WORDS), 1));
+        let mut found = uniq.len();
+        for u in 0..uniq.len() {
+            let r = word_at(in uniq.as_slice(), u);
+            let rat = word_at(in refs, wrapping_mul(r, STR_WORDS));
+            let rlen = word_at(in refs, wrapping_add(wrapping_mul(r, STR_WORDS), 1));
+            if found == uniq.len() && ranges_equal(in pool, at, len, rat, rlen) {
+                found = u;
+            }
+        }
+        if found == uniq.len() {
+            uniq.push(i);
+        }
+        which.push(found);
+    }
+    // Insertion sort of the distinct strings.
+    let nu = uniq.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for u in 0..nu {
+        order.push(u);
+    }
+    for i in 1..nu {
+        let key = word_at(in order.as_slice(), i);
+        let kr = word_at(in uniq.as_slice(), key);
+        let kat = word_at(in refs, wrapping_mul(kr, STR_WORDS));
+        let klen = word_at(in refs, wrapping_add(wrapping_mul(kr, STR_WORDS), 1));
+        let mut j = i;
+        while j > 0 {
+            let prev = word_at(in order.as_slice(), wrapping_sub(j, 1));
+            let pr = word_at(in uniq.as_slice(), prev);
+            let pat = word_at(in refs, wrapping_mul(pr, STR_WORDS));
+            let plen = word_at(in refs, wrapping_add(wrapping_mul(pr, STR_WORDS), 1));
+            if !sorts_before(in pool, kat, klen, pat, plen) {
+                break;
+            }
+            order.try_set(j, prev);
+            j = wrapping_sub(j, 1);
+        }
+        order.try_set(j, key);
+    }
+    let mut table: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    table.push(0);
+    let mut uoff: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    uoff.resize(nu, 0);
+    let mut prev_at: u64 = 0;
+    let mut prev_len: u64 = 0;
+    for k in 0..nu {
+        let u = word_at(in order.as_slice(), k);
+        let r = word_at(in uniq.as_slice(), u);
+        let at = word_at(in refs, wrapping_mul(r, STR_WORDS));
+        let len = word_at(in refs, wrapping_add(wrapping_mul(r, STR_WORDS), 1));
+        if ends_with(in pool, prev_at, prev_len, at, len) {
+            uoff.try_set(u, wrapping_sub(wrapping_sub(table.len(), len), 1));
+        } else {
+            uoff.try_set(u, table.len());
+            for i in 0..len {
+                table.push(byte_of(in pool, wrapping_add(at, i)));
+            }
+            table.push(0);
+            prev_at = at;
+            prev_len = len;
+        }
+    }
+    for i in 0..n {
+        offs.push(word_at(in uoff.as_slice(), word_at(in which.as_slice(), i)));
+    }
+    table
+}
+
+fn add_section(
+    inout secs: ChunkSeq[u64],
+    inout data: ChunkSeq[u8],
+    name: u64,
+    name_len: u64,
+    flags: u64,
+    align: u64,
+    in bytes: Slice[u8],
+) -> u64 {
+    // `data` is the file from the end of the header, which is aligned to
+    // every section alignment: each section starts at its alignment.
+    pad_to(inout data, align);
+    secs.push(name);
+    secs.push(name_len);
+    secs.push(flags);
+    secs.push(align);
+    secs.push(pool_add(inout data, in bytes));
+    secs.push(bytes.len());
+    secs.len() / SEC_WORDS
+}
+
+fn add_symbol(
+    inout syms: ChunkSeq[u64],
+    name: u64,
+    name_len: u64,
+    info: u64,
+    section: u64,
+    value: u64,
+    size: u64,
+    local: bool,
+) -> u64 {
+    syms.push(name);
+    syms.push(name_len);
+    syms.push(info);
+    syms.push(section);
+    syms.push(value);
+    syms.push(size);
+    syms.push(if local { 1 } else { 0 });
+    wrapping_sub(syms.len() / SYM_WORDS, 1)
+}
+
+fn st_info(bind: u64, kind: u64) -> u64 {
+    (bind << ST_BIND_SHIFT) | kind
+}
+
+fn fail(inout err: Slice[u64], code: u64, detail: u64) -> ChunkSeq[u8] {
+    err.try_set(WO_ERR_CODE, code);
+    err.try_set(WO_ERR_DETAIL, detail);
+    ChunkSeq::new[u8]()
+}
+
+fn push_section_header(
+    inout r#out: ChunkSeq[u8],
+    name: u64,
+    sh_type: u64,
+    flags: u64,
+    offset: u64,
+    size: u64,
+    link: u64,
+    info: u64,
+    align: u64,
+    entsize: u64,
+) {
+    push_u32_le(inout r#out, name);
+    push_u32_le(inout r#out, sh_type);
+    push_u64_le(inout r#out, flags);
+    push_u64_le(inout r#out, 0);
+    push_u64_le(inout r#out, offset);
+    push_u64_le(inout r#out, size);
+    push_u32_le(inout r#out, link);
+    push_u32_le(inout r#out, info);
+    push_u64_le(inout r#out, align);
+    push_u64_le(inout r#out, entsize);
+}
+
+// `elf::write_object`: the object for the flattened program `words` (see
+// `WO_*`) with instructions `insns`, names in `strs` and the `.BTF` and
+// `.BTF.ext` blobs; on an error, `err` gets its code and detail and the
+// result is empty.
+pub fn write_object(
+    in insns: Slice[RawInsn],
+    in strs: Slice[u8],
+    in words: Slice[u64],
+    in btf: Slice[u8],
+    in ext: Slice[u8],
+    inout err: Slice[u64],
+) -> ChunkSeq[u8] {
+    err.try_set(WO_ERR_CODE, WO_OK);
+    err.try_set(WO_ERR_DETAIL, 0);
+    let n_maps = word_at(in words, WO_MAP_COUNT);
+    let n_fns = word_at(in words, WO_FN_COUNT);
+    let n_kfuncs = word_at(in words, WO_KFUNC_COUNT);
+    let n_relocs = word_at(in words, WO_RELOC_COUNT);
+    let maps_at = WO_HEADER_WORDS;
+    let fns_at = wrapping_add(maps_at, wrapping_mul(n_maps, WO_MAP_WORDS));
+    let kfuncs_at = wrapping_add(fns_at, wrapping_mul(n_fns, WO_REF_WORDS));
+    let relocs_at = wrapping_add(kfuncs_at, wrapping_mul(n_kfuncs, WO_REF_WORDS));
+    let rich = word_at(in words, WO_RICH) != 0;
+
+    // Map immediates are zero in the object; the relocation names the map.
+    let mut code_slots: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
+    code_slots.extend(in insns);
+    for r in 0..n_relocs {
+        let at = word_at(in words, wrapping_add(relocs_at, wrapping_mul(r, WO_RELOC_WORDS)));
+        match code_slots.as_slice().try_get(at) {
+            Option::Some(s) => {
+                code_slots.try_set(
+                    at,
+                    RawInsn { code: s.code, dst: s.dst, src: s.src, off: s.off, imm: 0 }
+                );
+            }
+            Option::None => {
+                return fail(inout err, WO_ERR_MISSING_SLOT, at);
+            }
+        }
+    }
+    if word_at(in words, WO_EXT_FAILED) != 0 {
+        return fail(inout err, WO_ERR_EXT, 0);
+    }
+    for r in 0..n_relocs {
+        let map = word_at(
+            in words,
+            wrapping_add(wrapping_add(relocs_at, wrapping_mul(r, WO_RELOC_WORDS)), WO_RELOC_MAP)
+        );
+        if map >= n_maps {
+            return fail(inout err, WO_ERR_MISSING_MAP, map);
+        }
+    }
+    let code = slots_to_bytes(in code_slots.as_slice());
+
+    // Every name, in one pool: the program's, then the fixed ones.
+    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    pool.extend(in strs);
+    let n_license = bytes_of("license");
+    let at_license = pool_add(inout pool, in n_license.as_slice());
+    let n_sym_license = bytes_of("_license");
+    let at_sym_license = pool_add(inout pool, in n_sym_license.as_slice());
+    let n_btf = bytes_of(".BTF");
+    let at_btf = pool_add(inout pool, in n_btf.as_slice());
+    let n_ext = bytes_of(".BTF.ext");
+    let at_ext = pool_add(inout pool, in n_ext.as_slice());
+    let n_maps_sec = bytes_of(".maps");
+    let at_maps_sec = pool_add(inout pool, in n_maps_sec.as_slice());
+    let n_symtab = bytes_of(".symtab");
+    let at_symtab = pool_add(inout pool, in n_symtab.as_slice());
+    let n_strtab = bytes_of(".strtab");
+    let at_strtab = pool_add(inout pool, in n_strtab.as_slice());
+    let n_shstrtab = bytes_of(".shstrtab");
+    let at_shstrtab = pool_add(inout pool, in n_shstrtab.as_slice());
+    let n_rel = bytes_of(".rel");
+    let at_rel = pool_add(inout pool, in n_rel.as_slice());
+    let sec_at = word_at(in words, WO_SECTION_AT);
+    let sec_len = word_at(in words, WO_SECTION_LEN);
+    for i in 0..sec_len {
+        pool.push(byte_of(in strs, wrapping_add(sec_at, i)));
+    }
+    let rel_len = wrapping_add(n_rel.len(), sec_len);
+
+    // Sections, in the order added.
+    let mut secs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let text = add_section(
+        inout secs,
+        inout data,
+        sec_at,
+        sec_len,
+        SHF_ALLOC_EXECINSTR,
+        TEXT_ALIGN,
+        in code.as_slice()
+    );
+    let lic_at = word_at(in words, WO_LICENSE_AT);
+    let lic_len = word_at(in words, WO_LICENSE_LEN);
+    let mut lic: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..lic_len {
+        lic.push(byte_of(in strs, wrapping_add(lic_at, i)));
+    }
+    lic.push(0);
+    let license = add_section(
+        inout secs,
+        inout data,
+        at_license,
+        n_license.len(),
+        SHF_WRITE_ALLOC,
+        LICENSE_ALIGN,
+        in lic.as_slice()
+    );
+    let mut syms: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    add_symbol(
+        inout syms,
+        at_sym_license,
+        n_sym_license.len(),
+        st_info(STB_GLOBAL, STT_OBJECT),
+        license,
+        0,
+        lic.len(),
+        false
+    );
+    if rich {
+        add_section(inout secs, inout data, at_btf, n_btf.len(), 0, BTF_ALIGN, in btf);
+        add_section(inout secs, inout data, at_ext, n_ext.len(), 0, BTF_ALIGN, in ext);
+    }
+    let mut map_syms: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if n_maps > 0 {
+        let mut zeros: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        zeros.resize(word_at(in words, WO_MAPS_SIZE), 0);
+        let maps = add_section(
+            inout secs,
+            inout data,
+            at_maps_sec,
+            n_maps_sec.len(),
+            SHF_WRITE_ALLOC,
+            MAPS_ALIGN,
+            in zeros.as_slice()
+        );
+        for m in 0..n_maps {
+            let base = wrapping_add(maps_at, wrapping_mul(m, WO_MAP_WORDS));
+            map_syms.push(add_symbol(
+                inout syms,
+                word_at(in words, base),
+                word_at(in words, wrapping_add(base, 1)),
+                st_info(STB_GLOBAL, STT_OBJECT),
+                maps,
+                word_at(in words, wrapping_add(base, WO_MAP_OFFSET)),
+                map_struct_size(word_at(in words, wrapping_add(base, WO_MAP_FIELDS))),
+                false
+            ));
+        }
+        if !rich {
+            add_section(inout secs, inout data, at_btf, n_btf.len(), 0, BTF_ALIGN, in btf);
+        }
+    }
+
+    // The entry function and the named subprograms, by entry slot (a
+    // stable sort, so equal slots keep their order).
+    let mut entries: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    entries.push(word_at(in words, WO_NAME_AT));
+    entries.push(word_at(in words, WO_NAME_LEN));
+    entries.push(0);
+    for f in 0..n_fns {
+        let base = wrapping_add(fns_at, wrapping_mul(f, WO_REF_WORDS));
+        let slot = word_at(in words, wrapping_add(base, WO_REF_SLOT));
+        if slot != 0 {
+            entries.push(word_at(in words, base));
+            entries.push(word_at(in words, wrapping_add(base, 1)));
+            entries.push(slot);
+        }
+    }
+    let n_entries = entries.len() / WO_REF_WORDS;
+    for i in 1..n_entries {
+        let kb = wrapping_mul(i, WO_REF_WORDS);
+        let k_at = word_at(in entries.as_slice(), kb);
+        let k_len = word_at(in entries.as_slice(), wrapping_add(kb, 1));
+        let k_slot = word_at(in entries.as_slice(), wrapping_add(kb, WO_REF_SLOT));
+        let mut j = i;
+        while j > 0 {
+            let pb = wrapping_mul(wrapping_sub(j, 1), WO_REF_WORDS);
+            let p_slot = word_at(in entries.as_slice(), wrapping_add(pb, WO_REF_SLOT));
+            if p_slot <= k_slot {
+                break;
+            }
+            let jb = wrapping_mul(j, WO_REF_WORDS);
+            entries.try_set(jb, word_at(in entries.as_slice(), pb));
+            entries
+                .try_set(wrapping_add(jb, 1), word_at(in entries.as_slice(), wrapping_add(pb, 1)));
+            entries.try_set(wrapping_add(jb, WO_REF_SLOT), p_slot);
+            j = wrapping_sub(j, 1);
+        }
+        let jb = wrapping_mul(j, WO_REF_WORDS);
+        entries.try_set(jb, k_at);
+        entries.try_set(wrapping_add(jb, 1), k_len);
+        entries.try_set(wrapping_add(jb, WO_REF_SLOT), k_slot);
+    }
+    let insn_count = insns.len();
+    for i in 0..n_entries {
+        let b = wrapping_mul(i, WO_REF_WORDS);
+        let start = word_at(in entries.as_slice(), wrapping_add(b, WO_REF_SLOT));
+        let next = wrapping_add(i, 1);
+        let end = if next < n_entries {
+            word_at(
+                in entries.as_slice(),
+                wrapping_add(wrapping_mul(next, WO_REF_WORDS), WO_REF_SLOT)
+            )
+        } else {
+            insn_count
+        };
+        let len_slots = if end >= start {
+            wrapping_sub(end, start)
+        } else {
+            0
+        };
+        let global = subprog_is_global(i);
+        add_symbol(
+            inout syms,
+            word_at(in entries.as_slice(), b),
+            word_at(in entries.as_slice(), wrapping_add(b, 1)),
+            st_info(if global { STB_GLOBAL } else { STB_LOCAL }, STT_FUNC),
+            text,
+            slot_byte_offset(start),
+            slot_byte_offset(len_slots),
+            !global
+        );
+    }
+
+    // Kfunc calls: R_BPF_64_32 against an undefined global symbol, one
+    // per name; then the map relocations.
+    let mut rels: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // `(kfunc record, symbol)` per distinct kfunc name.
+    let mut kfunc_syms: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..n_kfuncs {
+        let base = wrapping_add(kfuncs_at, wrapping_mul(k, WO_REF_WORDS));
+        let k_at = word_at(in words, base);
+        let k_len = word_at(in words, wrapping_add(base, 1));
+        let mut sym = umax_word();
+        let nk = kfunc_syms.len() / KFUNC_SYM_WORDS;
+        for s in 0..nk {
+            let ob = word_at(in kfunc_syms.as_slice(), wrapping_mul(s, KFUNC_SYM_WORDS));
+            let o_at = word_at(in words, ob);
+            let o_len = word_at(in words, wrapping_add(ob, 1));
+            if sym == umax_word() && ranges_equal(in strs, k_at, k_len, o_at, o_len) {
+                sym = word_at(
+                    in kfunc_syms.as_slice(),
+                    wrapping_add(wrapping_mul(s, KFUNC_SYM_WORDS), KFUNC_SYM_SYMBOL)
+                );
+            }
+        }
+        if sym == umax_word() {
+            sym = add_symbol(
+                inout syms,
+                k_at,
+                k_len,
+                st_info(STB_GLOBAL, STT_NOTYPE),
+                NO_SECTION,
+                0,
+                0,
+                false
+            );
+            kfunc_syms.push(base);
+            kfunc_syms.push(sym);
+        }
+        rels.push(slot_byte_offset(word_at(in words, wrapping_add(base, WO_REF_SLOT))));
+        rels.push(sym);
+        rels.push(R_BPF_64_32);
+    }
+    for r in 0..n_relocs {
+        let base = wrapping_add(relocs_at, wrapping_mul(r, WO_RELOC_WORDS));
+        let map = word_at(in words, wrapping_add(base, WO_RELOC_MAP));
+        rels.push(slot_byte_offset(word_at(in words, base)));
+        rels.push(word_at(in map_syms.as_slice(), map));
+        rels.push(R_BPF_64_64);
+    }
+    let n_rels = rels.len() / REL_WORDS;
+    write_elf(
+        in pool.as_slice(),
+        in secs.as_slice(),
+        in data.as_slice(),
+        in syms.as_slice(),
+        in rels.as_slice(),
+        at_rel,
+        rel_len,
+        at_symtab,
+        n_symtab.len(),
+        at_strtab,
+        n_strtab.len(),
+        at_shstrtab,
+        n_shstrtab.len(),
+        n_rels
+    )
+}
+
+fn umax_word() -> u64 {
+    U32_MASK | (U32_MASK << REL_SYM_SHIFT)
+}
+
+// Lay out and write the object: `secs` and `syms` as built by
+// `write_object`, `rels` the relocations of the first section, whose
+// `.rel` name is at `rel_at` in the pool (`rel_at` is the start of ".rel"
+// followed by the section's name).
+fn write_elf(
+    in pool: Slice[u8],
+    in secs: Slice[u64],
+    in data: Slice[u8],
+    in syms: Slice[u64],
+    in rels: Slice[u64],
+    rel_at: u64,
+    rel_len: u64,
+    symtab_at: u64,
+    symtab_len: u64,
+    strtab_at: u64,
+    strtab_len: u64,
+    shstrtab_at: u64,
+    shstrtab_len: u64,
+    n_rels: u64,
+) -> ChunkSeq[u8] {
+    let n_secs = secs.len() / SEC_WORDS;
+    // Section indexes (null is 0) and data offsets.
+    let mut sec_index: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut sec_offset: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut shnames: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut next_index: u64 = 1;
+    let at_data = ELF_HEADER_BYTES;
+    let mut at = wrapping_add(at_data, data.len());
+    for s in 0..n_secs {
+        let b = wrapping_mul(s, SEC_WORDS);
+        sec_index.push(next_index);
+        next_index = wrapping_add(next_index, 1);
+        sec_offset.push(wrapping_add(at_data, word_at(in secs, wrapping_add(b, SEC_DATA))));
+        shnames.push(word_at(in secs, wrapping_add(b, SEC_NAME)));
+        shnames.push(word_at(in secs, wrapping_add(b, SEC_NAME_LEN)));
+        if s == 0 && n_rels > 0 {
+            next_index = wrapping_add(next_index, 1);
+            shnames.push(rel_at);
+            shnames.push(rel_len);
+        }
+    }
+
+    // Symbol indexes: the null symbol, the locals, the globals.
+    let n_syms = syms.len() / SYM_WORDS;
+    let mut sym_index: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sym_index.resize(n_syms, 0);
+    let mut next_sym: u64 = 1;
+    for s in 0..n_syms {
+        if word_at(in syms, wrapping_add(wrapping_mul(s, SYM_WORDS), SYM_LOCAL)) != 0 {
+            sym_index.try_set(s, next_sym);
+            next_sym = wrapping_add(next_sym, 1);
+        }
+    }
+    let num_local = next_sym;
+    for s in 0..n_syms {
+        if word_at(in syms, wrapping_add(wrapping_mul(s, SYM_WORDS), SYM_LOCAL)) == 0 {
+            sym_index.try_set(s, next_sym);
+            next_sym = wrapping_add(next_sym, 1);
+        }
+    }
+    let symtab_count = next_sym;
+    // Names of the named symbols, in the order added.
+    let mut sym_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for s in 0..n_syms {
+        let b = wrapping_mul(s, SYM_WORDS);
+        let len = word_at(in syms, wrapping_add(b, SYM_NAME_LEN));
+        if len != 0 {
+            sym_names.push(word_at(in syms, wrapping_add(b, SYM_NAME)));
+            sym_names.push(len);
+        }
+    }
+    let mut sym_name_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let strtab = string_table(in pool, in sym_names.as_slice(), inout sym_name_offs);
+
+    let symtab_index = next_index;
+    let strtab_index = wrapping_add(symtab_index, 1);
+    let shstrtab_index = wrapping_add(symtab_index, 2);
+    let shnum = wrapping_add(shstrtab_index, 1);
+    shnames.push(symtab_at);
+    shnames.push(symtab_len);
+    shnames.push(strtab_at);
+    shnames.push(strtab_len);
+    shnames.push(shstrtab_at);
+    shnames.push(shstrtab_len);
+    let mut shname_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let shstrtab = string_table(in pool, in shnames.as_slice(), inout shname_offs);
+
+    at = align_up(at, ELF_ALIGN);
+    let symtab_off = at;
+    at = wrapping_add(at, wrapping_mul(symtab_count, ELF_SYM_BYTES));
+    let strtab_off = at;
+    at = wrapping_add(at, strtab.len());
+    let mut rel_off: u64 = 0;
+    if n_rels > 0 {
+        at = align_up(at, ELF_ALIGN);
+        rel_off = at;
+        at = wrapping_add(at, wrapping_mul(n_rels, ELF_REL_BYTES));
+    }
+    let shstrtab_off = at;
+    at = wrapping_add(at, shstrtab.len());
+    at = align_up(at, ELF_ALIGN);
+    let shoff = at;
+
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(ELF_MAG0);
+    r#out.push(ELF_MAG1);
+    r#out.push(ELF_MAG2);
+    r#out.push(ELF_MAG3);
+    r#out.push(ELF_CLASS64);
+    r#out.push(ELF_DATA_LSB);
+    r#out.push(wrapping_u8(ELF_VERSION_CURRENT));
+    for _pad in 0..ELF_IDENT_PAD {
+        r#out.push(0);
+    }
+    push_u16_le(inout r#out, ELF_TYPE_REL);
+    push_u16_le(inout r#out, ELF_MACHINE_BPF);
+    push_u32_le(inout r#out, ELF_VERSION_CURRENT);
+    push_u64_le(inout r#out, 0);
+    push_u64_le(inout r#out, 0);
+    push_u64_le(inout r#out, shoff);
+    push_u32_le(inout r#out, 0);
+    push_u16_le(inout r#out, ELF_HEADER_BYTES);
+    push_u16_le(inout r#out, 0);
+    push_u16_le(inout r#out, 0);
+    push_u16_le(inout r#out, ELF_SECTION_HEADER_BYTES);
+    push_u16_le(inout r#out, shnum);
+    push_u16_le(inout r#out, shstrtab_index);
+
+    r#out.extend(in data);
+
+    pad_to(inout r#out, ELF_ALIGN);
+    for _pad in 0..ELF_SYM_BYTES {
+        r#out.push(0);
+    }
+    for pass in 0..2 {
+        let want_local: u64 = if pass == 0 { 1 } else { 0 };
+        let mut named: u64 = 0;
+        for s in 0..n_syms {
+            let b = wrapping_mul(s, SYM_WORDS);
+            let has_name = word_at(in syms, wrapping_add(b, SYM_NAME_LEN)) != 0;
+            let name = if has_name {
+                word_at(in sym_name_offs.as_slice(), named)
+            } else {
+                0
+            };
+            if has_name {
+                named = wrapping_add(named, 1);
+            }
+            if word_at(in syms, wrapping_add(b, SYM_LOCAL)) == want_local {
+                let section = word_at(in syms, wrapping_add(b, SYM_SECTION));
+                let shndx = if section == NO_SECTION {
+                    0
+                } else {
+                    word_at(in sec_index.as_slice(), wrapping_sub(section, 1))
+                };
+                push_u32_le(inout r#out, name);
+                r#out.push(wrapping_u8(word_at(in syms, wrapping_add(b, SYM_INFO))));
+                r#out.push(0);
+                push_u16_le(inout r#out, shndx);
+                push_u64_le(inout r#out, word_at(in syms, wrapping_add(b, SYM_VALUE)));
+                push_u64_le(inout r#out, word_at(in syms, wrapping_add(b, SYM_SIZE)));
+            }
+        }
+    }
+    r#out.extend(in strtab.as_slice());
+    if n_rels > 0 {
+        pad_to(inout r#out, ELF_ALIGN);
+        for r in 0..n_rels {
+            let b = wrapping_mul(r, REL_WORDS);
+            push_u64_le(inout r#out, word_at(in rels, b));
+            let sym = word_at(
+                in sym_index.as_slice(),
+                word_at(in rels, wrapping_add(b, REL_SYMBOL))
+            );
+            push_u64_le(
+                inout r#out,
+                (sym << REL_SYM_SHIFT) | word_at(in rels, wrapping_add(b, REL_TYPE))
+            );
+        }
+    }
+    r#out.extend(in shstrtab.as_slice());
+
+    pad_to(inout r#out, ELF_ALIGN);
+    for _pad in 0..ELF_SECTION_HEADER_BYTES {
+        r#out.push(0);
+    }
+    let mut name_k: u64 = 0;
+    for s in 0..n_secs {
+        let b = wrapping_mul(s, SEC_WORDS);
+        let flags = word_at(in secs, wrapping_add(b, SEC_FLAGS));
+        push_section_header(
+            inout r#out,
+            word_at(in shname_offs.as_slice(), name_k),
+            SHT_PROGBITS,
+            flags,
+            word_at(in sec_offset.as_slice(), s),
+            word_at(in secs, wrapping_add(b, SEC_DATA_LEN)),
+            0,
+            0,
+            word_at(in secs, wrapping_add(b, SEC_ALIGN)),
+            0
+        );
+        name_k = wrapping_add(name_k, 1);
+        if s == 0 && n_rels > 0 {
+            push_section_header(
+                inout r#out,
+                word_at(in shname_offs.as_slice(), name_k),
+                SHT_REL,
+                SHF_INFO_LINK,
+                rel_off,
+                wrapping_mul(n_rels, ELF_REL_BYTES),
+                symtab_index,
+                word_at(in sec_index.as_slice(), 0),
+                ELF_ALIGN,
+                ELF_REL_BYTES
+            );
+            name_k = wrapping_add(name_k, 1);
+        }
+    }
+    push_section_header(
+        inout r#out,
+        word_at(in shname_offs.as_slice(), name_k),
+        SHT_SYMTAB,
+        0,
+        symtab_off,
+        wrapping_mul(symtab_count, ELF_SYM_BYTES),
+        strtab_index,
+        num_local,
+        ELF_ALIGN,
+        ELF_SYM_BYTES
+    );
+    push_section_header(
+        inout r#out,
+        word_at(in shname_offs.as_slice(), wrapping_add(name_k, 1)),
+        SHT_STRTAB,
+        0,
+        strtab_off,
+        strtab.len(),
+        0,
+        0,
+        STRTAB_ALIGN,
+        0
+    );
+    push_section_header(
+        inout r#out,
+        word_at(in shname_offs.as_slice(), wrapping_add(name_k, 2)),
+        SHT_STRTAB,
+        0,
+        shstrtab_off,
+        shstrtab.len(),
+        0,
+        0,
+        STRTAB_ALIGN,
+        0
+    );
+    r#out
+}
+
+// The ELF reader: the container half of src/elf.rs `read_object`, with the
+// accept and reject rules of the `object` crate's ELF reader (0.37.3, with
+// the `archive` and `unaligned` features of the workspace build). It checks
+// the file header, the program and section header tables, the section name
+// table, both symbol tables and the relocation sections, then lists every
+// section and symbol for src/elf.rs, which does the program-level checks.
+
+// Parse errors, in the order `object` reports them; src/elf.rs maps each to
+// `object`'s message.
+const RO_OK: u64 = 0;
+const RO_ERR_MAGIC_READ: u64 = 1;
+const RO_ERR_MAGIC_UNKNOWN: u64 = 2;
+const RO_ERR_FORMAT: u64 = 3;
+const RO_ERR_HEADER_SIZE: u64 = 4;
+const RO_ERR_HEADER: u64 = 5;
+const RO_ERR_PHNUM_OVERFLOW: u64 = 6;
+const RO_ERR_SHENTSIZE: u64 = 7;
+const RO_ERR_SECTION_0: u64 = 8;
+const RO_ERR_PHENTSIZE: u64 = 9;
+const RO_ERR_PHDRS: u64 = 10;
+const RO_ERR_SHDRS: u64 = 11;
+const RO_ERR_NO_SHSTRNDX: u64 = 12;
+const RO_ERR_SHSTRNDX: u64 = 13;
+const RO_ERR_SHSTRTAB_SIZE: u64 = 14;
+const RO_ERR_SYMTAB_DATA: u64 = 15;
+const RO_ERR_SECTION_INDEX: u64 = 16;
+const RO_ERR_STRTAB_TYPE: u64 = 17;
+const RO_ERR_STRTAB_SIZE: u64 = 18;
+const RO_ERR_SHNDX_DATA: u64 = 19;
+const RO_ERR_RELOC_INFO: u64 = 20;
+const RO_ERR_RELOC_TARGET: u64 = 21;
+
+// The table `read_object_table` returns: a header, then `RO_SEC_WORDS` per
+// section (index 0 included), then `RO_SYM_WORDS` per symbol of the
+// `SHT_SYMTAB` table (index 0 included).
+const RO_HEADER_WORDS: u64 = 6;
+const RO_ERR: u64 = 0;
+const RO_MACHINE: u64 = 1;
+const RO_SECTIONS: u64 = 2;
+const RO_SYMBOLS: u64 = 3;
+const RO_IS64: u64 = 4;
+const RO_BIG: u64 = 5;
+// A section: type, flags, its name and its data (each a status, `RO_GOOD`
+// or `RO_BAD`, then an offset and a length in the file), and the next
+// relocation section applying to it (0 for none).
+const RO_SEC_WORDS: u64 = 9;
+const RO_SEC_TYPE: u64 = 0;
+const RO_SEC_DATA_OK: u64 = 5;
+const RO_SEC_DATA_AT: u64 = 6;
+const RO_SEC_DATA_LEN: u64 = 7;
+const RO_SEC_RELOC: u64 = 8;
+// A symbol: its name (status, offset, length), `st_type`, its section
+// (index plus one, or 0 for none), value and whether it is undefined.
+const RO_SYM_WORDS: u64 = 7;
+const RO_GOOD: u64 = 0;
+const RO_BAD: u64 = 1;
+// A decoded relocation in `read_object_section_relocs`: offset, symbol index, type.
+const RO_REL_WORDS: u64 = 3;
+
+const ELF_MAGIC_LE32: u64 = 1179403647;
+const AR_MAGIC_LE64: u64 = 738142165265366049;
+const AR_THIN_MAGIC_LE64: u64 = 738148787938409505;
+// The 64-bit header, section, symbol and REL sizes and the class, data
+// and version bytes are the writer's `ELF_*` constants above.
+const ELF_IDENT_LEN: u64 = 16;
+const EI_CLASS: u64 = 4;
+const EI_DATA: u64 = 5;
+const EI_VERSION: u64 = 6;
+const ELFCLASS32: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
+const EHDR32_SIZE: u64 = 52;
+const SHDR32_SIZE: u64 = 40;
+const PHDR32_SIZE: u64 = 32;
+const PHDR64_SIZE: u64 = 56;
+const SYM32_SIZE: u64 = 16;
+const REL32_SIZE: u64 = 8;
+const RELA32_SIZE: u64 = 12;
+const RELA64_SIZE: u64 = 24;
+const WORD32_SIZE: u64 = 4;
+const WORD64_SIZE: u64 = 8;
+const SHNDX_ENTRY_SIZE: u64 = 4;
+const E_MACHINE_AT: u64 = 18;
+const PN_XNUM: u64 = 65535;
+const SHN_XINDEX: u64 = 65535;
+const SHN_UNDEF: u64 = 0;
+const SHN_LORESERVE: u64 = 65280;
+const SHT_RELA: u64 = 4;
+const SHT_NOBITS: u64 = 8;
+const SHT_DYNSYM: u64 = 11;
+const SHT_SYMTAB_SHNDX: u64 = 18;
+const SHT_CREL: u64 = 1073741844;
+const ST_TYPE_MASK: u64 = 15;
+const R32_SYM_SHIFT: u64 = 8;
+const R32_TYPE_MASK: u64 = 255;
+const LEB_DATA_MASK: u64 = 127;
+const LEB_MORE: u64 = 128;
+const LEB_SIGN: u64 = 64;
+const LEB_STEP: u64 = 7;
+const LEB_LAST_SHIFT: u64 = 63;
+const LEB_WORD_BITS: u64 = 64;
+const ULEB_LAST_ONE: u64 = 1;
+const SLEB_LAST_MINUS: u64 = 127;
+const CREL_COUNT_SHIFT: u64 = 3;
+const CREL_ADDEND_BIT: u64 = 4;
+const CREL_SHIFT_MASK: u64 = 3;
+const CREL_FLAG_BITS_RELA: u64 = 3;
+const CREL_FLAG_BITS_REL: u64 = 2;
+const CREL_DELTA_SYMBOL: u64 = 1;
+const CREL_DELTA_TYPE: u64 = 2;
+const CREL_DELTA_ADDEND: u64 = 4;
+const CREL_FIRST_BYTE_BITS: u64 = 7;
+
+// Field offsets in the 32- and 64-bit file and section headers and symbols.
+const EH32_PHOFF: u64 = 28;
+const EH32_SHOFF: u64 = 32;
+const EH32_PHENTSIZE: u64 = 42;
+const EH32_PHNUM: u64 = 44;
+const EH32_SHENTSIZE: u64 = 46;
+const EH32_SHNUM: u64 = 48;
+const EH32_SHSTRNDX: u64 = 50;
+const EH64_PHOFF: u64 = 32;
+const EH64_SHOFF: u64 = 40;
+const EH64_PHENTSIZE: u64 = 54;
+const EH64_PHNUM: u64 = 56;
+const EH64_SHENTSIZE: u64 = 58;
+const EH64_SHNUM: u64 = 60;
+const EH64_SHSTRNDX: u64 = 62;
+const SH_TYPE: u64 = 4;
+const SH_FLAGS: u64 = 8;
+const SH32_OFFSET: u64 = 16;
+const SH32_SIZE: u64 = 20;
+const SH32_LINK: u64 = 24;
+const SH32_INFO: u64 = 28;
+const SH64_OFFSET: u64 = 24;
+const SH64_SIZE: u64 = 32;
+const SH64_LINK: u64 = 40;
+const SH64_INFO: u64 = 44;
+const ST32_VALUE: u64 = 4;
+const ST32_INFO: u64 = 12;
+const ST32_SHNDX: u64 = 14;
+const ST64_INFO: u64 = 4;
+const ST64_SHNDX: u64 = 6;
+const ST64_VALUE: u64 = 8;
+
+// The byte order and class of the file being read.
+copy struct RoFmt {
+    is64: bool,
+    big: bool,
+}
+
+fn ro_u16(in b: Slice[u8], at: u64, f: RoFmt) -> u64 {
+    let v = if f.big {
+        b.try_read_u16_be(at)
+    } else {
+        b.try_read_u16_le(at)
+    };
+    match v {
+        Option::Some(x) => widen_u64(x),
+        Option::None => 0,
+    }
+}
+
+fn ro_u32(in b: Slice[u8], at: u64, f: RoFmt) -> u64 {
+    let v = if f.big {
+        b.try_read_u32_be(at)
+    } else {
+        b.try_read_u32_le(at)
+    };
+    match v {
+        Option::Some(x) => widen_u64(x),
+        Option::None => 0,
+    }
+}
+
+fn ro_u64(in b: Slice[u8], at: u64, f: RoFmt) -> u64 {
+    let v = if f.big {
+        b.try_read_u64_be(at)
+    } else {
+        b.try_read_u64_le(at)
+    };
+    match v {
+        Option::Some(x) => x,
+        Option::None => 0,
+    }
+}
+
+// An address-sized field: 32 bits in a 32-bit file, 64 in a 64-bit one.
+fn ro_word(in b: Slice[u8], at: u64, f: RoFmt) -> u64 {
+    if f.is64 {
+        ro_u64(in b, at, f)
+    } else {
+        ro_u32(in b, at, f)
+    }
+}
+
+fn ro_pick(f: RoFmt, at32: u64, at64: u64) -> u64 {
+    if f.is64 { at64 } else { at32 }
+}
+
+fn ro_sym_size(f: RoFmt) -> u64 {
+    if f.is64 { ELF_SYM_BYTES } else { SYM32_SIZE }
+}
+
+fn ro_rel_size(f: RoFmt, rel: bool) -> u64 {
+    if f.is64 {
+        if rel { ELF_REL_BYTES } else { RELA64_SIZE }
+    } else if rel {
+        REL32_SIZE
+    } else {
+        RELA32_SIZE
+    }
+}
+
+// `object`'s `read_bytes_at` on a slice: an empty read always succeeds.
+fn ro_in_file(len: u64, at: u64, size: u64) -> bool {
+    size == 0 || (at <= len && size <= wrapping_sub(len, at))
+}
+
+// The fields of section header `i`.
+fn ro_sh_at(shoff: u64, i: u64, f: RoFmt) -> u64 {
+    wrapping_add(shoff, wrapping_mul(i, ro_pick(f, SHDR32_SIZE, ELF_SECTION_HEADER_BYTES)))
+}
+
+fn ro_sh_type(in b: Slice[u8], h: u64, f: RoFmt) -> u64 {
+    ro_u32(in b, wrapping_add(h, SH_TYPE), f)
+}
+
+fn ro_sh_offset(in b: Slice[u8], h: u64, f: RoFmt) -> u64 {
+    ro_word(in b, wrapping_add(h, ro_pick(f, SH32_OFFSET, SH64_OFFSET)), f)
+}
+
+fn ro_sh_size(in b: Slice[u8], h: u64, f: RoFmt) -> u64 {
+    ro_word(in b, wrapping_add(h, ro_pick(f, SH32_SIZE, SH64_SIZE)), f)
+}
+
+fn ro_sh_link(in b: Slice[u8], h: u64, f: RoFmt) -> u64 {
+    ro_u32(in b, wrapping_add(h, ro_pick(f, SH32_LINK, SH64_LINK)), f)
+}
+
+fn ro_sh_info(in b: Slice[u8], h: u64, f: RoFmt) -> u64 {
+    ro_u32(in b, wrapping_add(h, ro_pick(f, SH32_INFO, SH64_INFO)), f)
+}
+
+fn ro_is_reloc(t: u64) -> bool {
+    t == SHT_REL || t == SHT_RELA || t == SHT_CREL
+}
+
+// A section's data in the file: `(ok, offset, length)`. `SHT_NOBITS` has
+// none.
+fn ro_data(in b: Slice[u8], h: u64, f: RoFmt) -> (bool, u64, u64) {
+    if ro_sh_type(in b, h, f) == SHT_NOBITS {
+        return (true, 0, 0);
+    }
+    let at = ro_sh_offset(in b, h, f);
+    let size = ro_sh_size(in b, h, f);
+    if ro_in_file(b.len(), at, size) {
+        (true, at, size)
+    } else {
+        (false, 0, 0)
+    }
+}
+
+// A string table: whether it exists, and its bounds in the file.
+copy struct RoStrs {
+    present: bool,
+    start: u64,
+    end: u64,
+}
+
+fn ro_no_strs() -> RoStrs {
+    RoStrs { present: false, start: 0, end: 0 }
+}
+
+// For each byte of the string table `s`, where its string ends: the first
+// NUL at or after it, or `s.end` when none follows. Built once per table so
+// that names cost O(1) each, however many symbols share one long string.
+fn ro_nul_ends(in b: Slice[u8], s: RoStrs) -> ChunkSeq[u64] {
+    let mut ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !s.present || s.start > s.end || s.end > b.len() {
+        return ends;
+    }
+    let len = wrapping_sub(s.end, s.start);
+    ends.resize(len, s.end);
+    let mut next = s.end;
+    let mut j = len;
+    while j > 0 {
+        j = wrapping_sub(j, 1);
+        let i = wrapping_add(s.start, j);
+        if byte_of(in b, i) == 0 {
+            next = i;
+        }
+        ends.try_set(j, next);
+    }
+    ends
+}
+
+// `object`'s `StringTable::get`: the string at `off`, up to its NUL, with
+// `ends` from `ro_nul_ends` for the same table.
+fn ro_push_str(in b: Slice[u8], s: RoStrs, in ends: Slice[u64], off: u64, inout t: ChunkSeq[u64]) {
+    let start = match checked_add_u64(s.start, off) {
+        Option::Some(v) => v,
+        Option::None => {
+            ro_push3(inout t, RO_BAD, 0, 0);
+            return;
+        }
+    };
+    if !s.present || start >= s.end || s.end > b.len() {
+        ro_push3(inout t, RO_BAD, 0, 0);
+        return;
+    }
+    let j = wrapping_sub(start, s.start);
+    if j >= ends.len() {
+        ro_push3(inout t, RO_BAD, 0, 0);
+        return;
+    }
+    let end = word_at(in ends, j);
+    if end < s.end {
+        ro_push3(inout t, RO_GOOD, start, wrapping_sub(end, start));
+    } else {
+        ro_push3(inout t, RO_BAD, 0, 0);
+    }
+}
+
+fn ro_push3(inout t: ChunkSeq[u64], a: u64, b: u64, c: u64) {
+    t.push(a);
+    t.push(b);
+    t.push(c);
+}
+
+fn ro_fail(code: u64) -> ChunkSeq[u64] {
+    let mut t: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    t.push(code);
+    t
+}
+
+// A symbol table as `object`'s `SymbolTable::parse` reads it.
+copy struct RoSymtab {
+    err: u64,
+    index: u64,
+    count: u64,
+    at: u64,
+    strs: RoStrs,
+    shndx_at: u64,
+    shndx_count: u64,
+}
+
+fn ro_symtab_err(code: u64) -> RoSymtab {
+    RoSymtab {
+        err: code,
+        index: 0,
+        count: 0,
+        at: 0,
+        strs: ro_no_strs(),
+        shndx_at: 0,
+        shndx_count: 0,
+    }
+}
+
+// The first section of type `sh_type` read as a symbol table, or an empty
+// table when there is none.
+fn ro_symtab(in b: Slice[u8], shoff: u64, n: u64, f: RoFmt, sh_type: u64) -> RoSymtab {
+    let mut index = n;
+    for i in 0..n {
+        if ro_sh_type(in b, ro_sh_at(shoff, i, f), f) == sh_type {
+            index = i;
+            break;
+        }
+    }
+    if index == n {
+        return ro_symtab_err(RO_OK);
+    }
+    let h = ro_sh_at(shoff, index, f);
+    let (ok, at, size) = ro_data(in b, h, f);
+    if !ok {
+        return ro_symtab_err(RO_ERR_SYMTAB_DATA);
+    }
+    // `object` reads the symbols as a whole array of entries.
+    let count = size / ro_sym_size(f);
+    if wrapping_mul(count, ro_sym_size(f)) != size {
+        return ro_symtab_err(RO_ERR_SYMTAB_DATA);
+    }
+    let link = ro_sh_link(in b, h, f);
+    let mut strs = ro_no_strs();
+    if link != 0 {
+        if link >= n {
+            return ro_symtab_err(RO_ERR_SECTION_INDEX);
+        }
+        let lh = ro_sh_at(shoff, link, f);
+        if ro_sh_type(in b, lh, f) != SHT_STRTAB {
+            return ro_symtab_err(RO_ERR_STRTAB_TYPE);
+        }
+        let s_at = ro_sh_offset(in b, lh, f);
+        match checked_add_u64(s_at, ro_sh_size(in b, lh, f)) {
+            Option::Some(end) => {
+                strs = RoStrs { present: true, start: s_at, end: end };
+            }
+            Option::None => {
+                return ro_symtab_err(RO_ERR_STRTAB_SIZE);
+            }
+        }
+    }
+    let mut shndx_at: u64 = 0;
+    let mut shndx_count: u64 = 0;
+    for i in 0..n {
+        let sh = ro_sh_at(shoff, i, f);
+        if ro_sh_type(in b, sh, f) == SHT_SYMTAB_SHNDX && ro_sh_link(in b, sh, f) == index {
+            let (x_ok, x_at, x_size) = ro_data(in b, sh, f);
+            let x_count = x_size / SHNDX_ENTRY_SIZE;
+            if !x_ok || wrapping_mul(x_count, SHNDX_ENTRY_SIZE) != x_size {
+                return ro_symtab_err(RO_ERR_SHNDX_DATA);
+            }
+            shndx_at = x_at;
+            shndx_count = x_count;
+        }
+    }
+    RoSymtab {
+        err: RO_OK,
+        index: index,
+        count: count,
+        at: at,
+        strs: strs,
+        shndx_at: shndx_at,
+        shndx_count: shndx_count,
+    }
+}
+
+// Section 0's header, where the counts that overflow the file header live:
+// `(error, present)`.
+fn ro_section0(len: u64, shoff: u64, shentsize: u64, f: RoFmt) -> (u64, bool) {
+    if shoff == 0 {
+        return (RO_OK, false);
+    }
+    let size = ro_pick(f, SHDR32_SIZE, ELF_SECTION_HEADER_BYTES);
+    if shentsize != size {
+        return (RO_ERR_SHENTSIZE, false);
+    }
+    if !ro_in_file(len, shoff, size) {
+        return (RO_ERR_SECTION_0, false);
+    }
+    (RO_OK, true)
+}
+
+pub fn read_object_table(in b: Slice[u8]) -> ChunkSeq[u64] {
+    let len = b.len();
+    if len < ELF_IDENT_LEN {
+        return ro_fail(RO_ERR_MAGIC_READ);
+    }
+    let magic8 = rd64_le(in b, 0);
+    if magic8 == AR_MAGIC_LE64 || magic8 == AR_THIN_MAGIC_LE64 {
+        return ro_fail(RO_ERR_FORMAT);
+    }
+    let class = byte_of(in b, EI_CLASS);
+    if rd32(in b, 0) != ELF_MAGIC_LE32 || (class != ELFCLASS32 && class != ELF_CLASS64) {
+        return ro_fail(RO_ERR_MAGIC_UNKNOWN);
+    }
+    let is64 = class == ELF_CLASS64;
+    let ehsize = if is64 { ELF_HEADER_BYTES } else { EHDR32_SIZE };
+    if len < ehsize {
+        return ro_fail(RO_ERR_HEADER_SIZE);
+    }
+    let data = byte_of(in b, EI_DATA);
+    if (data != ELF_DATA_LSB && data != ELFDATA2MSB)
+        || byte_of(in b, EI_VERSION) != wrapping_u8(ELF_VERSION_CURRENT)
+    {
+        return ro_fail(RO_ERR_HEADER);
+    }
+    let f = RoFmt { is64: is64, big: data == ELFDATA2MSB };
+    let machine = ro_u16(in b, E_MACHINE_AT, f);
+    let phoff = ro_word(in b, ro_pick(f, EH32_PHOFF, EH64_PHOFF), f);
+    let shoff = ro_word(in b, ro_pick(f, EH32_SHOFF, EH64_SHOFF), f);
+    let phentsize = ro_u16(in b, ro_pick(f, EH32_PHENTSIZE, EH64_PHENTSIZE), f);
+    let e_phnum = ro_u16(in b, ro_pick(f, EH32_PHNUM, EH64_PHNUM), f);
+    let shentsize = ro_u16(in b, ro_pick(f, EH32_SHENTSIZE, EH64_SHENTSIZE), f);
+    let e_shnum = ro_u16(in b, ro_pick(f, EH32_SHNUM, EH64_SHNUM), f);
+    let e_shstrndx = ro_u16(in b, ro_pick(f, EH32_SHSTRNDX, EH64_SHSTRNDX), f);
+
+    // Program headers are checked, never used.
+    if phoff != 0 {
+        let mut phnum = e_phnum;
+        if e_phnum >= PN_XNUM {
+            let (err, present) = ro_section0(len, shoff, shentsize, f);
+            if err != RO_OK {
+                return ro_fail(err);
+            }
+            if !present {
+                return ro_fail(RO_ERR_PHNUM_OVERFLOW);
+            }
+            phnum = ro_sh_info(in b, shoff, f);
+        }
+        if phnum != 0 {
+            let phsize = ro_pick(f, PHDR32_SIZE, PHDR64_SIZE);
+            if phentsize != phsize {
+                return ro_fail(RO_ERR_PHENTSIZE);
+            }
+            if !ro_in_file(len, phoff, wrapping_mul(phnum, phsize)) {
+                return ro_fail(RO_ERR_PHDRS);
+            }
+        }
+    }
+
+    // The section header table.
+    let shsize = ro_pick(f, SHDR32_SIZE, ELF_SECTION_HEADER_BYTES);
+    let mut n: u64 = 0;
+    if shoff != 0 {
+        if e_shnum > 0 {
+            n = e_shnum;
+        } else {
+            let (err, present) = ro_section0(len, shoff, shentsize, f);
+            if err != RO_OK {
+                return ro_fail(err);
+            }
+            if present {
+                n = ro_sh_size(in b, shoff, f);
+            }
+        }
+        if n != 0 {
+            if shentsize != shsize {
+                return ro_fail(RO_ERR_SHENTSIZE);
+            }
+            match checked_mul_u64(n, shsize) {
+                Option::Some(total) => {
+                    if !ro_in_file(len, shoff, total) {
+                        return ro_fail(RO_ERR_SHDRS);
+                    }
+                }
+                Option::None => {
+                    return ro_fail(RO_ERR_SHDRS);
+                }
+            }
+        }
+    }
+
+    // The section name table.
+    let mut names = ro_no_strs();
+    if n != 0 {
+        let index = if e_shstrndx != SHN_XINDEX {
+            e_shstrndx
+        } else {
+            ro_sh_link(in b, shoff, f)
+        };
+        if index == 0 {
+            return ro_fail(RO_ERR_NO_SHSTRNDX);
+        }
+        if index >= n {
+            return ro_fail(RO_ERR_SHSTRNDX);
+        }
+        let h = ro_sh_at(shoff, index, f);
+        if ro_sh_type(in b, h, f) != SHT_NOBITS {
+            let at = ro_sh_offset(in b, h, f);
+            match checked_add_u64(at, ro_sh_size(in b, h, f)) {
+                Option::Some(end) => {
+                    names = RoStrs { present: true, start: at, end: end };
+                }
+                Option::None => {
+                    return ro_fail(RO_ERR_SHSTRTAB_SIZE);
+                }
+            }
+        }
+    }
+
+    let symtab = ro_symtab(in b, shoff, n, f, SHT_SYMTAB);
+    if symtab.err != RO_OK {
+        return ro_fail(symtab.err);
+    }
+    let dynsym = ro_symtab(in b, shoff, n, f, SHT_DYNSYM);
+    if dynsym.err != RO_OK {
+        return ro_fail(dynsym.err);
+    }
+
+    // Relocation sections, chained per target section as `object` does:
+    // `chain[target]` is the first and `chain[rel]` the next.
+    let mut chain: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    chain.resize(n, 0);
+    let mut i = n;
+    while i > 0 {
+        i = wrapping_sub(i, 1);
+        let h = ro_sh_at(shoff, i, f);
+        if !ro_is_reloc(ro_sh_type(in b, h, f)) || ro_sh_link(in b, h, f) != symtab.index {
+            continue;
+        }
+        let target = ro_sh_info(in b, h, f);
+        if target == 0 {
+            continue;
+        }
+        if target >= n {
+            return ro_fail(RO_ERR_RELOC_INFO);
+        }
+        if ro_is_reloc(ro_sh_type(in b, ro_sh_at(shoff, target, f), f)) {
+            return ro_fail(RO_ERR_RELOC_TARGET);
+        }
+        let next = word_at(in chain.as_slice(), target);
+        chain.try_set(target, i);
+        chain.try_set(i, next);
+    }
+
+    let mut t: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    t.push(RO_OK);
+    t.push(machine);
+    t.push(n);
+    t.push(symtab.count);
+    t.push(if is64 { 1 } else { 0 });
+    t.push(if f.big { 1 } else { 0 });
+    let name_ends = ro_nul_ends(in b, names);
+    let sym_ends = ro_nul_ends(in b, symtab.strs);
+    for s in 0..n {
+        let h = ro_sh_at(shoff, s, f);
+        t.push(ro_sh_type(in b, h, f));
+        t.push(ro_word(in b, wrapping_add(h, SH_FLAGS), f));
+        ro_push_str(in b, names, in name_ends.as_slice(), ro_u32(in b, h, f), inout t);
+        let (ok, at, size) = ro_data(in b, h, f);
+        ro_push3(inout t, if ok { RO_GOOD } else { RO_BAD }, at, size);
+        t.push(word_at(in chain.as_slice(), s));
+    }
+    let symsize = ro_sym_size(f);
+    for k in 0..symtab.count {
+        let e = wrapping_add(symtab.at, wrapping_mul(k, symsize));
+        ro_push_str(in b, symtab.strs, in sym_ends.as_slice(), ro_u32(in b, e, f), inout t);
+        let info = widen_u64(byte_of(in b, wrapping_add(e, ro_pick(f, ST32_INFO, ST64_INFO))));
+        let shndx = ro_u16(in b, wrapping_add(e, ro_pick(f, ST32_SHNDX, ST64_SHNDX)), f);
+        let value = ro_word(in b, wrapping_add(e, ro_pick(f, ST32_VALUE, ST64_VALUE)), f);
+        t.push(info & ST_TYPE_MASK);
+        t.push(ro_symbol_section(in b, symtab, k, shndx, f));
+        t.push(value);
+        t.push(if shndx == SHN_UNDEF { 1 } else { 0 });
+    }
+    t
+}
+
+// `object`'s `ObjectSymbol::section_index`, plus one (0 for none).
+fn ro_symbol_section(in b: Slice[u8], s: RoSymtab, k: u64, shndx: u64, f: RoFmt) -> u64 {
+    if shndx == SHN_UNDEF {
+        return 0;
+    }
+    if shndx == SHN_XINDEX {
+        if k >= s.shndx_count {
+            return 0;
+        }
+        let x = ro_u32(in b, wrapping_add(s.shndx_at, wrapping_mul(k, SHNDX_ENTRY_SIZE)), f);
+        return if x == 0 { 0 } else { wrapping_add(x, 1) };
+    }
+    if shndx < SHN_LORESERVE {
+        return wrapping_add(shndx, 1);
+    }
+    0
+}
+
+// A LEB128 reader over `b[pos..end]`, as `object`'s `Bytes`.
+copy struct RoLeb {
+    ok: bool,
+    value: u64,
+    pos: u64,
+}
+
+fn ro_uleb(in b: Slice[u8], pos: u64, end: u64) -> RoLeb {
+    let mut result: u64 = 0;
+    let mut shift: u64 = 0;
+    let mut p = pos;
+    loop {
+        if p >= end {
+            return RoLeb { ok: false, value: 0, pos: p };
+        }
+        let byte = widen_u64(byte_of(in b, p));
+        p = wrapping_add(p, 1);
+        if shift == LEB_LAST_SHIFT && byte != 0 && byte != ULEB_LAST_ONE {
+            return RoLeb { ok: false, value: 0, pos: p };
+        }
+        result = result | wrapping_shl_u64(byte & LEB_DATA_MASK, wrapping_u32(shift));
+        shift = wrapping_add(shift, LEB_STEP);
+        if byte & LEB_MORE == 0 {
+            return RoLeb { ok: true, value: result, pos: p };
+        }
+    }
+}
+
+fn ro_sleb(in b: Slice[u8], pos: u64, end: u64) -> RoLeb {
+    let mut result: u64 = 0;
+    let mut shift: u64 = 0;
+    let mut p = pos;
+    loop {
+        if p >= end {
+            return RoLeb { ok: false, value: 0, pos: p };
+        }
+        let byte = widen_u64(byte_of(in b, p));
+        p = wrapping_add(p, 1);
+        if shift == LEB_LAST_SHIFT && byte != 0 && byte != SLEB_LAST_MINUS {
+            return RoLeb { ok: false, value: 0, pos: p };
+        }
+        result = result | wrapping_shl_u64(byte & LEB_DATA_MASK, wrapping_u32(shift));
+        shift = wrapping_add(shift, LEB_STEP);
+        if byte & LEB_MORE == 0 {
+            if shift < LEB_WORD_BITS && byte & LEB_SIGN != 0 {
+                result = result | wrapping_shl_u64(umax_word(), wrapping_u32(shift));
+            }
+            return RoLeb { ok: true, value: result, pos: p };
+        }
+    }
+}
+
+// The relocation section after `section` in its chain, for a file that
+// `read_object_table` accepted (its table is `t`); 0 at the end. Starting
+// from a code section gives its first relocation section.
+pub fn read_object_next_reloc(in t: Slice[u64], section: u64) -> u64 {
+    let n = word_at(in t, RO_SECTIONS);
+    if section >= n {
+        return 0;
+    }
+    let rec = wrapping_add(RO_HEADER_WORDS, wrapping_mul(section, RO_SEC_WORDS));
+    let next = word_at(in t, wrapping_add(rec, RO_SEC_RELOC));
+    if next >= n { 0 } else { next }
+}
+
+// The relocations `object` yields for relocation section `rel_section`:
+// `RO_REL_WORDS` each. One section at a time, so a caller can stop at the
+// first bad record and never holds more than one section's records.
+pub fn read_object_section_relocs(
+    in b: Slice[u8],
+    in t: Slice[u64],
+    rel_section: u64
+) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let f = RoFmt { is64: word_at(in t, RO_IS64) != 0, big: word_at(in t, RO_BIG) != 0 };
+    let rs = wrapping_add(RO_HEADER_WORDS, wrapping_mul(rel_section, RO_SEC_WORDS));
+    if word_at(in t, wrapping_add(rs, RO_SEC_DATA_OK)) != RO_GOOD {
+        return r#out;
+    }
+    let at = word_at(in t, wrapping_add(rs, RO_SEC_DATA_AT));
+    let size = word_at(in t, wrapping_add(rs, RO_SEC_DATA_LEN));
+    let sh_type = word_at(in t, wrapping_add(rs, RO_SEC_TYPE));
+    if sh_type == SHT_CREL {
+        ro_crel(in b, at, wrapping_add(at, size), inout r#out);
+        return r#out;
+    }
+    let entry = ro_rel_size(f, sh_type == SHT_REL);
+    // `object` reads REL and RELA data as a whole array of entries and
+    // skips a section whose size is not a multiple of one.
+    let count = size / entry;
+    if wrapping_mul(count, entry) != size {
+        return r#out;
+    }
+    let word = ro_pick(f, WORD32_SIZE, WORD64_SIZE);
+    for k in 0..count {
+        let e = wrapping_add(at, wrapping_mul(k, entry));
+        let info = ro_word(in b, wrapping_add(e, word), f);
+        r#out.push(ro_word(in b, e, f));
+        if f.is64 {
+            r#out.push(info >> REL_SYM_SHIFT);
+            r#out.push(info & U32_MASK);
+        } else {
+            r#out.push(info >> R32_SYM_SHIFT);
+            r#out.push(info & R32_TYPE_MASK);
+        }
+    }
+    r#out
+}
+
+// A compact (`SHT_CREL`) relocation section in `b[at..end]`, decoded as
+// `object`'s `CrelIterator`: a bad header yields nothing, and the first bad
+// entry ends the section.
+fn ro_crel(in b: Slice[u8], at: u64, end: u64, inout r#out: ChunkSeq[u64]) {
+    let header = ro_uleb(in b, at, end);
+    if !header.ok {
+        return;
+    }
+    let count = header.value >> CREL_COUNT_SHIFT;
+    let is_rela = header.value & CREL_ADDEND_BIT != 0;
+    let flag_bits = if is_rela {
+        CREL_FLAG_BITS_RELA
+    } else {
+        CREL_FLAG_BITS_REL
+    };
+    let shift = header.value & CREL_SHIFT_MASK;
+    let flag_mask = wrapping_sub(wrapping_shl_u64(1, wrapping_u32(flag_bits)), 1);
+    let mut pos = header.pos;
+    let mut offset: u64 = 0;
+    let mut symidx: u64 = 0;
+    let mut typ: u64 = 0;
+    let mut k: u64 = 0;
+    while k < count {
+        k = wrapping_add(k, 1);
+        if pos >= end {
+            return;
+        }
+        let byte = widen_u64(byte_of(in b, pos));
+        pos = wrapping_add(pos, 1);
+        let flags = byte & flag_mask;
+        let mut delta = wrapping_shr_u64(byte & LEB_DATA_MASK, wrapping_u32(flag_bits));
+        if byte & LEB_MORE != 0 {
+            let more = ro_uleb(in b, pos, end);
+            if !more.ok {
+                return;
+            }
+            pos = more.pos;
+            let up = wrapping_sub(CREL_FIRST_BYTE_BITS, flag_bits);
+            delta = delta | wrapping_shl_u64(more.value, wrapping_u32(up));
+        }
+        offset = wrapping_add(offset, delta);
+        if flags & CREL_DELTA_SYMBOL != 0 {
+            let d = ro_sleb(in b, pos, end);
+            if !d.ok {
+                return;
+            }
+            pos = d.pos;
+            symidx = wrapping_add(symidx, d.value) & U32_MASK;
+        }
+        if flags & CREL_DELTA_TYPE != 0 {
+            let d = ro_sleb(in b, pos, end);
+            if !d.ok {
+                return;
+            }
+            pos = d.pos;
+            typ = wrapping_add(typ, d.value) & U32_MASK;
+        }
+        if is_rela && flags & CREL_DELTA_ADDEND != 0 {
+            let d = ro_sleb(in b, pos, end);
+            if !d.ok {
+                return;
+            }
+            pos = d.pos;
+        }
+        r#out.push(wrapping_shl_u64(offset, wrapping_u32(shift)));
+        r#out.push(symidx);
+        r#out.push(typ);
+    }
 }

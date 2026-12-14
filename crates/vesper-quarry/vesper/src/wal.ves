@@ -1,7 +1,8 @@
 // @vesper/quarry::wal: WAL record and header codec (`src/wal.rs`).
 
 use self::btree::{get_u8};
-use self::page::{table_word, wr_u16, wr_u32};
+use @vesper-std/hash::crc32c::{CRC32C_INIT, crc32c_finish, crc32c_step, crc32c_update};
+use self::page::{wr_u16, wr_u32};
 
 const PAGE_SIZE: u64 = 16384;
 const MAX_PAYLOAD: u64 = 32832;
@@ -265,7 +266,7 @@ const HDR_MAGIC_7: u64 = 49;
 
 const HDR_MAGIC_LE64: u64 = 0x31304c4157595251;
 
-pub fn decode_header(in h: Slice[u8], in table: Slice[u32], inout r#out: Slice[u64]) -> u64 {
+pub fn decode_header(in h: Slice[u8], inout r#out: Slice[u64]) -> u64 {
     if h.len() != HEADER_SLOT {
         return 0;
     }
@@ -275,7 +276,7 @@ pub fn decode_header(in h: Slice[u8], in table: Slice[u32], inout r#out: Slice[u
     if rd_u32(in h, HDR_PAD_OFF) != 0 {
         return 0;
     }
-    if rd_u32(in h, HDR_CRC_OFF) != crc_slice_range(MASK_32, in h, 0, HDR_CRC_OFF, in table) {
+    if rd_u32(in h, HDR_CRC_OFF) != crc_slice_range(CRC32C_INIT, in h, 0, HDR_CRC_OFF) {
         return 0;
     }
     let seq = rd_u64(in h, HDR_SEQ_OFF);
@@ -288,11 +289,11 @@ pub fn decode_header(in h: Slice[u8], in table: Slice[u32], inout r#out: Slice[u
     1
 }
 
-pub fn encode_header(seq: u64, base_lsn: u64, in table: Slice[u32], inout r#out: Slice[u8]) {
+pub fn encode_header(seq: u64, base_lsn: u64, inout r#out: Slice[u8]) {
     wr_u64(inout r#out, 0, HDR_MAGIC_LE64);
     wr_u64(inout r#out, HDR_SEQ_OFF, seq);
     wr_u64(inout r#out, HDR_BASE_LSN_OFF, base_lsn);
-    let crc = crc_slice_range(MASK_32, in r#out, 0, HDR_CRC_OFF, in table);
+    let crc = crc_slice_range(CRC32C_INIT, in r#out, 0, HDR_CRC_OFF);
     wr_u32(inout r#out, HDR_CRC_OFF, crc);
     wr_u32(inout r#out, HDR_PAD_OFF, 0);
 }
@@ -304,15 +305,11 @@ pub fn encode_header(seq: u64, base_lsn: u64, in table: Slice[u32], inout r#out:
 const FRAME_HEADER: u64 = 16;
 const FRAME_LSN_OFF: u64 = 4;
 const FRAME_CRC_OFF: u64 = 12;
-const MASK_32: u64 = 4294967295;
 const U64_MAX: u64 = 18446744073709551615;
 const U64_BYTES: u64 = 8;
 const U32_BYTES: u64 = 4;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
-const TABLE_ENTRIES: u64 = 256;
-// Payload bytes one slicing-by-8 step takes.
-const SLICE_BYTES: u64 = 8;
 
 // Why a scan stopped before the end of the file (`TailDefect`, 0 = none).
 const TAIL_NONE: u64 = 0;
@@ -333,17 +330,8 @@ const SCAN_COUNT: u64 = 2;
 const SCAN_FRAMES: u64 = 3;
 const SCAN_FRAME_WORDS: u64 = 2;
 
-// Entry `idx` of byte table `k` of the slicing-by-8 tables (256 entries each).
-fn slice_word(in table: Slice[u32], k: u64, idx: u64) -> u64 {
-    table_word(in table, wrapping_add(wrapping_mul(k, TABLE_ENTRIES), idx))
-}
-
-fn crc_step_byte(crc_in: u64, byte: u64, in table: Slice[u32]) -> u64 {
-    (crc_in >> BYTE_BITS) ^ table_word(in table, (crc_in ^ byte) & BYTE_MASK)
-}
-
 // Feeds the `width` low bytes of `v`, little endian.
-fn crc_word(crc_in: u64, v: u64, width: u64, in table: Slice[u32]) -> u64 {
+fn crc_word(crc_in: u64, v: u64, width: u64) -> u64 {
     let mut crc = crc_in;
     let mut rest = v;
     let mut i: u64 = 0;
@@ -351,46 +339,24 @@ fn crc_word(crc_in: u64, v: u64, width: u64, in table: Slice[u32]) -> u64 {
         if i >= width {
             break;
         }
-        crc = crc_step_byte(crc, rest & BYTE_MASK, in table);
+        crc = crc32c_step(crc, rest & BYTE_MASK);
         rest = rest >> BYTE_BITS;
         i = wrapping_add(i, 1);
     }
     crc
 }
 
-// CRC32C of one frame: generation, length, LSN, then `payload[start..end]`.
+// The finished CRC32C of `b[start..end]`, continuing from state `crc_in`.
 fn crc_slice_range(
     crc_in: u64,
     in b: Slice[u8],
     start: u64,
     end: u64,
-    in table: Slice[u32]
 ) -> u64 {
-    let mut crc = crc_in;
-    let mut at: u64 = start;
-    loop {
-        if wrapping_add(at, SLICE_BYTES) > end {
-            break;
-        }
-        let w = rd_u64(in b, at);
-        let lo = (crc ^ w) & MASK_32;
-        let hi = w >> 32;
-        crc = slice_word(in table, 7, lo & BYTE_MASK)
-            ^ slice_word(in table, 6, (lo >> BYTE_BITS) & BYTE_MASK)
-            ^ slice_word(in table, 5, (lo >> 16) & BYTE_MASK)
-            ^ slice_word(in table, 4, lo >> 24)
-            ^ slice_word(in table, 3, hi & BYTE_MASK)
-            ^ slice_word(in table, 2, (hi >> BYTE_BITS) & BYTE_MASK)
-            ^ slice_word(in table, 1, (hi >> 16) & BYTE_MASK)
-            ^ slice_word(in table, 0, hi >> 24);
-        at = wrapping_add(at, SLICE_BYTES);
-    }
-    for i in at..end {
-        crc = crc_step_byte(crc, get_u8(in b, i), in table);
-    }
-    (crc ^ MASK_32) & MASK_32
+    crc32c_finish(crc32c_update(crc_in, in b, start, end))
 }
 
+// CRC32C of one frame: generation, length, LSN, then `payload[start..end]`.
 fn frame_crc(
     seq: u64,
     len: u64,
@@ -398,26 +364,19 @@ fn frame_crc(
     in b: Slice[u8],
     start: u64,
     end: u64,
-    in table: Slice[u32]
 ) -> u64 {
-    let mut crc = crc_word(MASK_32, seq, U64_BYTES, in table);
-    crc = crc_word(crc, len, U32_BYTES, in table);
-    crc = crc_word(crc, lsn, U64_BYTES, in table);
-    crc_slice_range(crc, in b, start, end, in table)
+    let mut crc = crc_word(CRC32C_INIT, seq, U64_BYTES);
+    crc = crc_word(crc, len, U32_BYTES);
+    crc = crc_word(crc, lsn, U64_BYTES);
+    crc_slice_range(crc, in b, start, end)
 }
 
 // Writes the 16-byte frame header for `payload` into `out[0..16]`.
-pub fn frame_header(
-    seq: u64,
-    lsn: u64,
-    in payload: Slice[u8],
-    in table: Slice[u32],
-    inout r#out: Slice[u8]
-) {
+pub fn frame_header(seq: u64, lsn: u64, in payload: Slice[u8], inout r#out: Slice[u8]) {
     let len = payload.len();
     wr_u32(inout r#out, 0, len);
     wr_u64(inout r#out, FRAME_LSN_OFF, lsn);
-    wr_u32(inout r#out, FRAME_CRC_OFF, frame_crc(seq, len, lsn, in payload, 0, len, in table));
+    wr_u32(inout r#out, FRAME_CRC_OFF, frame_crc(seq, len, lsn, in payload, 0, len));
 }
 
 fn scan_frames_with_limit(
@@ -426,7 +385,6 @@ fn scan_frames_with_limit(
     seq: u64,
     expected: u64,
     max_payload: u64,
-    in table: Slice[u32],
     inout r#out: Slice[u64]
 ) -> u64 {
     let total = file.len();
@@ -455,7 +413,7 @@ fn scan_frames_with_limit(
             tail = TAIL_TORN_PAYLOAD;
             break;
         }
-        if frame_crc(seq, len, lsn, in file, body, next, in table) != crc {
+        if frame_crc(seq, len, lsn, in file, body, next) != crc {
             tail = TAIL_BAD_CHECKSUM;
             break;
         }
@@ -489,20 +447,18 @@ pub fn scan_frames(
     start: u64,
     seq: u64,
     expected: u64,
-    in table: Slice[u32],
     inout r#out: Slice[u64]
 ) -> u64 {
-    scan_frames_with_limit(in file, start, seq, expected, MAX_PAYLOAD, in table, inout r#out)
+    scan_frames_with_limit(in file, start, seq, expected, MAX_PAYLOAD, inout r#out)
 }
 
 pub fn scan_store_log_frames(
     in file: Slice[u8],
     gen: u64,
     base: u64,
-    in table: Slice[u32],
     inout r#out: Slice[u64]
 ) -> u64 {
-    scan_frames_with_limit(in file, 0, gen, base, MAX_LOG_PAYLOAD, in table, inout r#out)
+    scan_frames_with_limit(in file, 0, gen, base, MAX_LOG_PAYLOAD, inout r#out)
 }
 
 const RESERVE_OK: u64 = 0;
@@ -572,13 +528,7 @@ pub fn check_append_group(
     APPEND_OK
 }
 
-pub fn prepare_append(
-    seq: u64,
-    next_lsn: u64,
-    in payload: Slice[u8],
-    in table: Slice[u32],
-    inout hdr: Slice[u8]
-) -> u64 {
+pub fn prepare_append(seq: u64, next_lsn: u64, in payload: Slice[u8], inout hdr: Slice[u8]) -> u64 {
     if payload.len() > MAX_PAYLOAD {
         return APPEND_LIMIT;
     }
@@ -586,7 +536,7 @@ pub fn prepare_append(
     if next < next_lsn {
         return APPEND_OVERFLOW;
     }
-    frame_header(seq, next_lsn, in payload, in table, inout hdr);
+    frame_header(seq, next_lsn, in payload, inout hdr);
     APPEND_OK
 }
 

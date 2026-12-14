@@ -672,11 +672,9 @@ const HEADER_OVERHEAD_BYTES: usize = 2 * MAX_VARINT_BYTES;
 /// length and header count.
 const META_WORDS: usize = 4;
 
-/// A batch's bytes before its body (base offset and length), where its
-/// CRC-32C sits, where the attributes it covers start, and its header size.
+/// A batch's bytes before its body (base offset and length), and its
+/// header size.
 const BATCH_LOG_OVERHEAD: usize = 12;
-const BATCH_CRC_AT: std::ops::Range<usize> = 17..21;
-const BATCH_ATTRIBUTES_AT: usize = 21;
 const BATCH_HEADER_BYTES: usize = 61;
 /// Attribute bits: the codec, a transactional batch, a control batch.
 const ATTR_CODEC_MASK: i64 = 0x7;
@@ -685,8 +683,8 @@ const ATTR_CONTROL: i64 = 1 << 5;
 
 /// `kw_batch_head`'s words: the kind, then for a batch the base offset,
 /// body start and end, stored CRC, attributes, last offset delta, base
-/// timestamp, producer id, record count and the failure to raise after
-/// the CRC check.
+/// timestamp, producer id, record count, the failure to raise after the
+/// CRC check, and the CRC-32C the port computed over the body.
 mod head {
     pub const KIND: usize = 0;
     pub const BASE_OFFSET: usize = 1;
@@ -699,6 +697,8 @@ mod head {
     pub const PRODUCER_ID: usize = 8;
     pub const COUNT: usize = 9;
     pub const FAILURE: usize = 10;
+    /// The CRC-32C of the body from the attributes on, to match `CRC`.
+    pub const CRC_COMPUTED: usize = 11;
     /// Kinds: no whole batch left, a batch, a negative batch length, a
     /// legacy magic.
     pub const KIND_END: i64 = 0;
@@ -830,7 +830,8 @@ pub(crate) fn encode_batch(
     if stamp.transactional {
         attributes |= ATTR_TRANSACTIONAL;
     }
-    let mut batch = crate::port::binding::kw_batch_frame(
+    // The frame carries its CRC-32C, computed in the port.
+    crate::port::binding::kw_batch_frame(
         &payload,
         i64::from(attributes),
         i64::from(count),
@@ -840,11 +841,7 @@ pub(crate) fn encode_batch(
         i64::from(stamp.epoch),
         i64::from(stamp.sequence),
     )
-    .map_err(|_| Fail::Local(Error::Overflow))?;
-    // The CRC-32C covers attributes to the end; it sits at [17..21].
-    let crc = crc32c::crc32c(&batch[BATCH_ATTRIBUTES_AT..]);
-    batch[BATCH_CRC_AT].copy_from_slice(&crc.to_be_bytes());
-    Ok(batch)
+    .map_err(|_| Fail::Local(Error::Overflow))
 }
 
 /// One decoded batch.
@@ -879,8 +876,7 @@ pub(crate) fn decode_batches(bytes: &[u8], max_decoded: usize) -> KResult<Vec<Ba
         }
         let (start, end) = (h[head::START] as usize, h[head::END] as usize);
         let body = &bytes[start..end];
-        if crc32c::crc32c(&body[BATCH_ATTRIBUTES_AT - BATCH_LOG_OVERHEAD..]) != h[head::CRC] as u32
-        {
+        if h[head::CRC_COMPUTED] != h[head::CRC] {
             return Err(Fail::Proto("batch checksum"));
         }
         match h[head::FAILURE] {
@@ -1321,6 +1317,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Where a v2 batch's magic, stored CRC-32C and the attributes it
+    /// covers sit in the frame.
+    const TEST_MAGIC_AT: usize = 16;
+    const TEST_CRC_AT: std::ops::Range<usize> = 17..21;
+    const TEST_ATTRIBUTES_AT: usize = 21;
+    /// Body lengths for the CRC differential: every length through a few
+    /// slicing-by-8 steps, then longer pseudo-random ones.
+    const CRC_SHORT_LENGTHS: usize = 70;
+    const CRC_LONG_CASES: u64 = 200;
+    const CRC_LONG_MAX: u64 = 70_000;
+
+    /// A frame whose header reads as a v2 batch, with `tail` after the CRC.
+    fn crc_frame(tail: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0u8; TEST_ATTRIBUTES_AT];
+        let length = (TEST_ATTRIBUTES_AT - BATCH_LOG_OVERHEAD + tail.len()) as u32;
+        frame[8..BATCH_LOG_OVERHEAD].copy_from_slice(&length.to_be_bytes());
+        frame[TEST_MAGIC_AT] = 2;
+        frame.extend_from_slice(tail);
+        frame
+    }
+
+    #[test]
+    fn batch_crc32c_matches_the_crc32c_crate() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut tails: Vec<Vec<u8>> = (0..CRC_SHORT_LENGTHS)
+            .map(|n| (0..n).map(|_| (next() & 0xff) as u8).collect())
+            .collect();
+        for _ in 0..CRC_LONG_CASES {
+            let n = (next() % CRC_LONG_MAX) as usize;
+            tails.push((0..n).map(|_| (next() & 0xff) as u8).collect());
+        }
+        tails.push(vec![0xff; 4_096]);
+        for tail in &tails {
+            let frame = crc_frame(tail);
+            let h = crate::port::binding::kw_batch_head(&frame, 0);
+            assert_eq!(h[head::KIND], head::KIND_BATCH, "length {}", tail.len());
+            assert_eq!(
+                h[head::CRC_COMPUTED] as u32,
+                crc32c::crc32c(&frame[TEST_ATTRIBUTES_AT..]),
+                "length {}",
+                tail.len()
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_batches_carry_the_crc32c_and_a_flipped_byte_fails_it() {
+        let records: Vec<_> = (0..40).map(rec).collect();
+        let batch = encode_batch(&records, KafkaCompression::None, ProducerStamp::NONE).unwrap();
+        let stored = u32::from_be_bytes(batch[TEST_CRC_AT].try_into().unwrap());
+        assert_eq!(stored, crc32c::crc32c(&batch[TEST_ATTRIBUTES_AT..]));
+        assert_eq!(decode_batches(&batch, usize::MAX).unwrap().len(), 1);
+        let mut bad = batch.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(matches!(
+            decode_batches(&bad, usize::MAX),
+            Err(Fail::Proto("batch checksum"))
+        ));
     }
 
     #[test]

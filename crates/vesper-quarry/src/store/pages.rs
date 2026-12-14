@@ -16,8 +16,7 @@ use super::error::{corrupt, limit, StoreResult};
 #[cfg(test)]
 use crate::page::{page_crc32c, HDR_FREE_SPACE, HDR_KIND, HDR_LEVEL, HDR_RIGHT_SIBLING};
 use crate::page::{
-    CRC_TABLES, HDR_CHECKSUM, HDR_FLAGS, HDR_LSN, HDR_PAGE_ID, HDR_SLOT_COUNT, HEADER_SIZE,
-    PAGE_SIZE,
+    HDR_CHECKSUM, HDR_FLAGS, HDR_LSN, HDR_PAGE_ID, HDR_SLOT_COUNT, HEADER_SIZE, PAGE_SIZE,
 };
 use crate::{ColumnDef, ScalarType, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -158,7 +157,7 @@ pub(crate) fn format_reference(b: &mut [u8], id: u64, kind: u8, level: u8) {
 }
 /// Writes the checksum field (done only when a page goes to the device).
 pub(crate) fn seal(b: &mut Page) {
-    crate::port::binding::store_pages_seal(b, &CRC_TABLES);
+    crate::port::binding::store_pages_seal(b);
 }
 #[cfg(test)]
 pub(crate) fn seal_reference(b: &mut Page) {
@@ -174,7 +173,7 @@ pub(crate) fn diff_skips(at: usize) -> bool {
 /// Validates a page read from the device: checksum, id and structure.
 pub(crate) fn check_disk(b: &Page, id: u64) -> StoreResult<()> {
     let mut detail = [0u64; 1];
-    let route = crate::port::binding::store_pages_check_disk_route(b, id, &CRC_TABLES, &mut detail);
+    let route = crate::port::binding::store_pages_check_disk_route(b, id, &mut detail);
     dispatch_structure_route(b, id, route, detail[0])
 }
 #[cfg(test)]

@@ -19,9 +19,9 @@
 //! log ends at the first torn, mismatching or out-of-sequence frame.
 use crate::device::{Device, FileId};
 use crate::durable::{DbError, DbErrorKind};
+use crate::page::PAGE_SIZE;
 #[cfg(test)]
 use crate::page::{crc32c, crc32c_update};
-use crate::page::{CRC_TABLES, PAGE_SIZE};
 use std::mem::size_of;
 #[cfg(test)]
 use std::ops::Range;
@@ -323,12 +323,12 @@ pub(crate) struct Scan {
 
 fn encode_header(seq: u64, base_lsn: u64) -> [u8; HEADER_SLOT] {
     let mut h = [0u8; HEADER_SLOT];
-    crate::port::binding::wal_encode_header(seq, base_lsn, &CRC_TABLES, &mut h);
+    crate::port::binding::wal_encode_header(seq, base_lsn, &mut h);
     h
 }
 fn decode_header(h: &[u8]) -> Option<(u64, u64)> {
     let mut out = [0u64; DECODED_HEADER_WORDS];
-    if crate::port::binding::wal_decode_header(h, &CRC_TABLES, &mut out) == 0 {
+    if crate::port::binding::wal_decode_header(h, &mut out) == 0 {
         return None;
     }
     Some((out[0], out[1]))
@@ -369,14 +369,8 @@ type Frames = (Vec<(u64, LogRecord)>, usize, Option<TailDefect>);
 /// the payloads it found.
 fn scan_frames(file: &[u8], seq: u64, base_lsn: u64) -> Result<Frames, DbError> {
     let mut out = vec![0u64; SCAN_FRAMES + SCAN_FRAME_WORDS * (file.len() / FRAME_HEADER + 1)];
-    let count = crate::port::binding::wal_scan_frames(
-        file,
-        HEADER_BYTES,
-        seq,
-        base_lsn,
-        &CRC_TABLES,
-        &mut out,
-    ) as usize;
+    let count =
+        crate::port::binding::wal_scan_frames(file, HEADER_BYTES, seq, base_lsn, &mut out) as usize;
     let mut records = Vec::with_capacity(count);
     for i in 0..count {
         let frame = &out[SCAN_FRAMES + i * SCAN_FRAME_WORDS..][..SCAN_FRAME_WORDS];
@@ -551,13 +545,7 @@ impl Wal {
         let payload = record.encode();
         let lsn = self.next_lsn;
         let mut header = [0u8; FRAME_HEADER];
-        match crate::port::binding::wal_prepare_append(
-            self.seq,
-            lsn,
-            &payload,
-            &CRC_TABLES,
-            &mut header,
-        ) {
+        match crate::port::binding::wal_prepare_append(self.seq, lsn, &payload, &mut header) {
             APPEND_OK => {
                 self.buffer.extend_from_slice(&header);
                 self.buffer.extend_from_slice(&payload);
@@ -580,7 +568,7 @@ impl Wal {
             .checked_add(1)
             .ok_or_else(|| DbError::new(DbErrorKind::Overflow, "LSN exhausted"))?;
         let mut header = [0u8; FRAME_HEADER];
-        crate::port::binding::wal_frame_header(self.seq, lsn, &payload, &CRC_TABLES, &mut header);
+        crate::port::binding::wal_frame_header(self.seq, lsn, &payload, &mut header);
         self.buffer.extend_from_slice(&header);
         self.buffer.extend_from_slice(&payload);
         self.next_lsn = next;
