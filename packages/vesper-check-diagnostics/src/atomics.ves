@@ -1,0 +1,578 @@
+// Soundness check for `atomics::check_world`: certifies that a module with
+// `Atomic` operations or `parallel_for` workers triggers no `E0820`-`E0824`
+// diagnostic in Rust's `atomics::check_world`.
+
+use @vesper/ast::{Ast};
+use @vesper/check-collect::{name_text};
+use @vesper/check-core-typing::exprs::{Ck, Ex, FnSig, fn_index};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{add, n32, u32_at, w};
+
+const NONE32: u32 = 4294967295;
+
+const E_NAME: u8 = 5;
+const E_STRUCT: u8 = 7;
+const E_CALL: u8 = 9;
+const E_FIELD: u8 = 10;
+
+const PASS_IN: u8 = 0;
+const PASS_INOUT: u8 = 1;
+
+const ATOMIC_NAME: Str = "Atomic";
+const ATOMIC_PREFIX: Str = "Atomic::";
+const METHOD_NEW: Str = "new";
+const METHOD_INTO_INNER: Str = "into_inner";
+
+const OP_LOAD_NAME: Str = "load";
+const OP_STORE_NAME: Str = "store";
+const OP_SWAP_NAME: Str = "swap";
+const OP_CAS_NAME: Str = "compare_exchange";
+const OP_FETCH_ADD_NAME: Str = "fetch_add";
+const OP_FETCH_SUB_NAME: Str = "fetch_sub";
+const OP_FETCH_AND_NAME: Str = "fetch_and";
+const OP_FETCH_OR_NAME: Str = "fetch_or";
+const OP_FETCH_XOR_NAME: Str = "fetch_xor";
+
+const OP_NONE: u8 = 0;
+const OP_LOAD: u8 = 1;
+const OP_STORE: u8 = 2;
+const OP_CAS: u8 = 3;
+const OP_BOOL_OK: u8 = 4;
+const OP_INT_ONLY: u8 = 5;
+
+const VALUES_LOAD: u64 = 0;
+const VALUES_ONE: u64 = 1;
+const VALUES_CAS: u64 = 2;
+
+const CELL_INVALID: u8 = 0;
+const CELL_BOOL: u8 = 1;
+const CELL_INT: u8 = 2;
+
+const BOOL_NAME: Str = "bool";
+const I8_NAME: Str = "i8";
+const U8_NAME: Str = "u8";
+const I16_NAME: Str = "i16";
+const U16_NAME: Str = "u16";
+const I32_NAME: Str = "i32";
+const U32_NAME: Str = "u32";
+const I64_NAME: Str = "i64";
+const U64_NAME: Str = "u64";
+const ISIZE_NAME: Str = "isize";
+const USIZE_NAME: Str = "usize";
+
+const ORDER_PREFIX: Str = "MemoryOrder::";
+const ORDER_RELAXED: Str = "Relaxed";
+const ORDER_ACQUIRE: Str = "Acquire";
+const ORDER_RELEASE: Str = "Release";
+const ORDER_ACQREL: Str = "AcqRel";
+const ORDER_SEQCST: Str = "SeqCst";
+
+const ORDER_NONE: u8 = 0;
+const ORDER_RELAXED_ID: u8 = 1;
+const ORDER_ACQUIRE_ID: u8 = 2;
+const ORDER_RELEASE_ID: u8 = 3;
+const ORDER_ACQREL_ID: u8 = 4;
+const ORDER_SEQCST_ID: u8 = 5;
+
+const PARALLEL_FOR_NAME: Str = "parallel_for";
+const PARALLEL_FOR_ARITY: u32 = 3;
+const PARALLEL_FOR_BODY_ARG: u64 = 2;
+
+const CAP_CONST_TIME: Str = "ConstTime";
+const CAP_REALTIME: Str = "Realtime";
+const CAP_DET_FLOAT: Str = "DetFloat";
+const CAP_CONST_DENORM: Str = "ConstDenorm";
+const CAP_ISA: Str = "Isa";
+const FFI_EFFECT_PREFIX: Str = "Ffi$";
+const ALLOC_EFFECT_NAME: Str = "Alloc";
+
+fn byte_at(in s: Slice[u8], i: u64) -> u8 {
+    match s.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn str_eq(in a: Str, in b: Str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    for i in 0..ab.len() {
+        if byte_at(in ab, i) != byte_at(in bb, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn str_starts_with(in a: Str, in prefix: Str) -> bool {
+    let ab = a.as_bytes();
+    let pb = prefix.as_bytes();
+    if ab.len() < pb.len() {
+        return false;
+    }
+    for i in 0..pb.len() {
+        if byte_at(in ab, i) != byte_at(in pb, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn str_eq_at(in a: Str, offset: u64, in b: Str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if wrapping_sub(ab.len(), offset) != bb.len() || ab.len() < offset {
+        return false;
+    }
+    for i in 0..bb.len() {
+        if byte_at(in ab, add(offset, i)) != byte_at(in bb, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sym_eq(in names: Names, sym: u32, in text: Str) -> bool {
+    let b = text.as_bytes();
+    if names.size(sym) != b.len() {
+        return false;
+    }
+    for i in 0..b.len() {
+        if names.byte(sym, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sym_starts_with(in names: Names, sym: u32, in prefix: Str) -> bool {
+    let b = prefix.as_bytes();
+    if names.size(sym) < b.len() {
+        return false;
+    }
+    for i in 0..b.len() {
+        if names.byte(sym, i) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sym_eq_at(in names: Names, sym: u32, offset: u64, in text: Str) -> bool {
+    let size = names.size(sym);
+    let b = text.as_bytes();
+    if size < offset || wrapping_sub(size, offset) != b.len() {
+        return false;
+    }
+    for i in 0..b.len() {
+        if names.byte(sym, add(offset, i)) != byte_at(in b, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sym_op_kind(in names: Names, sym: u32, offset: u64) -> u8 {
+    if sym_eq_at(in names, sym, offset, in OP_LOAD_NAME) {
+        return OP_LOAD;
+    }
+    if sym_eq_at(in names, sym, offset, in OP_STORE_NAME) {
+        return OP_STORE;
+    }
+    if sym_eq_at(in names, sym, offset, in OP_CAS_NAME) {
+        return OP_CAS;
+    }
+    if sym_eq_at(in names, sym, offset, in OP_SWAP_NAME)
+        || sym_eq_at(in names, sym, offset, in OP_FETCH_AND_NAME)
+        || sym_eq_at(in names, sym, offset, in OP_FETCH_OR_NAME)
+        || sym_eq_at(in names, sym, offset, in OP_FETCH_XOR_NAME)
+    {
+        return OP_BOOL_OK;
+    }
+    if sym_eq_at(in names, sym, offset, in OP_FETCH_ADD_NAME)
+        || sym_eq_at(in names, sym, offset, in OP_FETCH_SUB_NAME)
+    {
+        return OP_INT_ONLY;
+    }
+    OP_NONE
+}
+
+fn op_values(op: u8) -> u64 {
+    if op == OP_LOAD {
+        return VALUES_LOAD;
+    }
+    if op == OP_CAS {
+        return VALUES_CAS;
+    }
+    VALUES_ONE
+}
+
+fn op_on_bool(op: u8) -> bool {
+    op != OP_INT_ONLY
+}
+
+fn is_prelude_str(atomic: bool, workers: bool, in name: Str) -> bool {
+    if workers && str_eq(in name, in PARALLEL_FOR_NAME) {
+        return true;
+    }
+    if !atomic || !str_starts_with(in name, in ATOMIC_PREFIX) {
+        return false;
+    }
+    let off = ATOMIC_PREFIX.len();
+    str_eq_at(in name, off, in METHOD_NEW)
+        || str_eq_at(in name, off, in METHOD_INTO_INNER)
+        || str_eq_at(in name, off, in OP_LOAD_NAME)
+        || str_eq_at(in name, off, in OP_STORE_NAME)
+        || str_eq_at(in name, off, in OP_CAS_NAME)
+        || str_eq_at(in name, off, in OP_SWAP_NAME)
+        || str_eq_at(in name, off, in OP_FETCH_ADD_NAME)
+        || str_eq_at(in name, off, in OP_FETCH_SUB_NAME)
+        || str_eq_at(in name, off, in OP_FETCH_AND_NAME)
+        || str_eq_at(in name, off, in OP_FETCH_OR_NAME)
+        || str_eq_at(in name, off, in OP_FETCH_XOR_NAME)
+}
+
+fn is_prelude_sym(in names: Names, atomic: bool, workers: bool, sym: u32) -> bool {
+    if workers && sym_eq(in names, sym, in PARALLEL_FOR_NAME) {
+        return true;
+    }
+    if !atomic || !sym_starts_with(in names, sym, in ATOMIC_PREFIX) {
+        return false;
+    }
+    let off = ATOMIC_PREFIX.len();
+    sym_eq_at(in names, sym, off, in METHOD_NEW)
+        || sym_eq_at(in names, sym, off, in METHOD_INTO_INNER)
+        || sym_op_kind(in names, sym, off) != OP_NONE
+}
+
+fn in_prelude_span(in a: Ast, atomic: bool, workers: bool, start: u64, end: u64) -> bool {
+    for i in 0..a.fns.len() {
+        let f = match a.fns.at(i) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        if !is_prelude_str(atomic, workers, in name_text(in a, f.name)) {
+            continue;
+        }
+        let fs = w(f.start);
+        let fe = w(f.end);
+        if start >= fs && end <= fe {
+            return true;
+        }
+    }
+    false
+}
+
+fn ex_type(in ck: Ck, e: u32) -> u32 {
+    let idx = w(e);
+    if idx >= ck.ex_types.len() {
+        return NONE32;
+    }
+    u32_at(in ck.ex_types, idx)
+}
+
+fn cell_type(in ck: Ck, ty: u32) -> u32 {
+    if ty == NONE32 {
+        return NONE32;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Named
+        && node.n == 1
+        && sym_eq(in ck.ctx.names, node.name, in ATOMIC_NAME)
+    {
+        return u32_at(in ck.ctx.types.items, w(node.a));
+    }
+    NONE32
+}
+
+fn cell_kind(in ck: Ck, ty: u32) -> u8 {
+    if ty == NONE32 {
+        return CELL_INVALID;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Lit {
+        return CELL_INT;
+    }
+    if node.kind != TyKind::Named || node.n != 0 {
+        return CELL_INVALID;
+    }
+    let name = node.name;
+    if sym_eq(in ck.ctx.names, name, in BOOL_NAME) {
+        return CELL_BOOL;
+    }
+    if sym_eq(in ck.ctx.names, name, in I8_NAME)
+        || sym_eq(in ck.ctx.names, name, in U8_NAME)
+        || sym_eq(in ck.ctx.names, name, in I16_NAME)
+        || sym_eq(in ck.ctx.names, name, in U16_NAME)
+        || sym_eq(in ck.ctx.names, name, in I32_NAME)
+        || sym_eq(in ck.ctx.names, name, in U32_NAME)
+        || sym_eq(in ck.ctx.names, name, in I64_NAME)
+        || sym_eq(in ck.ctx.names, name, in U64_NAME)
+        || sym_eq(in ck.ctx.names, name, in ISIZE_NAME)
+        || sym_eq(in ck.ctx.names, name, in USIZE_NAME)
+    {
+        return CELL_INT;
+    }
+    CELL_INVALID
+}
+
+fn order_id(in ck: Ck, ex: Ex) -> u8 {
+    if ex.kind != E_NAME {
+        return ORDER_NONE;
+    }
+    if !sym_starts_with(in ck.ctx.names, ex.x, in ORDER_PREFIX) {
+        return ORDER_NONE;
+    }
+    let off = ORDER_PREFIX.len();
+    if sym_eq_at(in ck.ctx.names, ex.x, off, in ORDER_RELAXED) {
+        return ORDER_RELAXED_ID;
+    }
+    if sym_eq_at(in ck.ctx.names, ex.x, off, in ORDER_ACQUIRE) {
+        return ORDER_ACQUIRE_ID;
+    }
+    if sym_eq_at(in ck.ctx.names, ex.x, off, in ORDER_RELEASE) {
+        return ORDER_RELEASE_ID;
+    }
+    if sym_eq_at(in ck.ctx.names, ex.x, off, in ORDER_ACQREL) {
+        return ORDER_ACQREL_ID;
+    }
+    if sym_eq_at(in ck.ctx.names, ex.x, off, in ORDER_SEQCST) {
+        return ORDER_SEQCST_ID;
+    }
+    ORDER_NONE
+}
+
+fn call_args_sound(
+    in ck: Ck,
+    method_sym: u32,
+    method_off: u64,
+    receiver: u32,
+    rest_start: u64,
+    rest_count: u64
+) -> bool {
+    let cell = cell_type(in ck, receiver);
+    if cell == NONE32 {
+        return true;
+    }
+    let kind = cell_kind(in ck, cell);
+    if kind == CELL_INVALID {
+        return false;
+    }
+    let op = sym_op_kind(in ck.ctx.names, method_sym, method_off);
+    if op == OP_NONE {
+        return true;
+    }
+    if kind == CELL_BOOL && !op_on_bool(op) {
+        return false;
+    }
+    let values = op_values(op);
+    if rest_count <= values {
+        return true;
+    }
+    for i in values..rest_count {
+        let arg = match ck.args.try_get(add(rest_start, i)) {
+            Option::Some(a) => a,
+            Option::None => return false,
+        };
+        let ord = order_id(in ck, ck.ex(arg.expr));
+        if ord == ORDER_NONE {
+            return false;
+        }
+        let loads = op == OP_LOAD || (op == OP_CAS && i == add(values, 1));
+        if loads && (ord == ORDER_RELEASE_ID || ord == ORDER_ACQREL_ID) {
+            return false;
+        }
+        if op == OP_STORE && (ord == ORDER_ACQUIRE_ID || ord == ORDER_ACQREL_ID) {
+            return false;
+        }
+    }
+    true
+}
+
+fn expr_atomic_sound(in ck: Ck, e: u32, ex: Ex, has_wide_int: bool) -> bool {
+    if ex.kind == E_STRUCT && sym_eq(in ck.ctx.names, ex.x, in ATOMIC_NAME) {
+        return false;
+    }
+    if ex.kind != E_CALL {
+        return true;
+    }
+    let callee = ck.ex(ex.x);
+    if callee.kind == E_FIELD {
+        let base_ty = ex_type(in ck, callee.x);
+        if base_ty == NONE32 || ck.ctx.types.node(base_ty).kind == TyKind::Infer {
+            return false;
+        }
+        if cell_type(in ck, base_ty) == NONE32 {
+            return true;
+        }
+        return call_args_sound(in ck, callee.y, 0, base_ty, w(ex.a), w(ex.n));
+    }
+    if callee.kind == E_NAME {
+        if !sym_starts_with(in ck.ctx.names, callee.x, in ATOMIC_PREFIX) {
+            return true;
+        }
+        let off = ATOMIC_PREFIX.len();
+        if sym_eq_at(in ck.ctx.names, callee.x, off, in METHOD_NEW) {
+            let ty = ex_type(in ck, e);
+            if ty == NONE32 || ck.ctx.types.node(ty).kind == TyKind::Infer {
+                return false;
+            }
+            let cell = cell_type(in ck, ty);
+            if cell != NONE32 && ck.ctx.types.node(cell).kind == TyKind::Infer && ex.n == 1 {
+                if let Option::Some(arg0) = ck.args.try_get(w(ex.a)) {
+                    let arg_ty = ex_type(in ck, arg0.expr);
+                    let arg_kind = cell_kind(in ck, arg_ty);
+                    if arg_kind != CELL_INVALID {
+                        let is_lit = arg_ty != NONE32
+                            && ck.ctx.types.node(arg_ty).kind == TyKind::Lit;
+                        return !is_lit || !has_wide_int;
+                    }
+                }
+                return false;
+            }
+            return call_args_sound(in ck, callee.x, off, ty, w(ex.a), w(ex.n));
+        }
+        if ex.n == 0 {
+            return true;
+        }
+        let first = match ck.args.try_get(w(ex.a)) {
+            Option::Some(a) => a,
+            Option::None => return false,
+        };
+        let recv_ty = ex_type(in ck, first.expr);
+        if recv_ty == NONE32 || ck.ctx.types.node(recv_ty).kind == TyKind::Infer {
+            return false;
+        }
+        return call_args_sound(
+            in ck,
+            callee.x,
+            off,
+            recv_ty,
+            add(w(ex.a), 1),
+            wrapping_sub(w(ex.n), 1)
+        );
+    }
+    true
+}
+
+fn is_capability_effect(in names: Names, name: u32) -> bool {
+    sym_eq(in names, name, in CAP_CONST_TIME)
+        || sym_eq(in names, name, in CAP_REALTIME)
+        || sym_eq(in names, name, in CAP_DET_FLOAT)
+        || sym_eq(in names, name, in CAP_CONST_DENORM)
+        || sym_eq(in names, name, in CAP_ISA)
+}
+
+fn is_empty_alloc_effect(in ck: Ck, name: u32) -> bool {
+    if !sym_eq(in ck.ctx.names, name, in ALLOC_EFFECT_NAME) {
+        return false;
+    }
+    for i in 0..ck.effect_decls.len() {
+        let d = match ck.effect_decls.try_get(i) {
+            Option::Some(d) => d,
+            Option::None => continue,
+        };
+        if d.name == name {
+            return d.op_count == 0;
+        }
+    }
+    false
+}
+
+fn worker_row_sound(in ck: Ck, sig: FnSig) -> bool {
+    if sig.row_tail != 0 {
+        return false;
+    }
+    for i in 0..w(sig.inst_count) {
+        let inst = match ck.insts.try_get(add(w(sig.inst_start), i)) {
+            Option::Some(inst) => inst,
+            Option::None => return false,
+        };
+        if inst.label != 0 {
+            return false;
+        }
+        if is_capability_effect(in ck.ctx.names, inst.name)
+            || sym_starts_with(in ck.ctx.names, inst.name, in FFI_EFFECT_PREFIX)
+            || is_empty_alloc_effect(in ck, inst.name)
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn expr_workers_sound(in ck: Ck, atomic: bool, workers: bool, ex: Ex) -> bool {
+    if ex.kind != E_CALL || ex.n != PARALLEL_FOR_ARITY {
+        return true;
+    }
+    let callee = ck.ex(ex.x);
+    if callee.kind != E_NAME || !sym_eq(in ck.ctx.names, callee.x, in PARALLEL_FOR_NAME) {
+        return true;
+    }
+    let arg0 = match ck.args.try_get(w(ex.a)) {
+        Option::Some(a) => a,
+        Option::None => return false,
+    };
+    if arg0.pass == PASS_INOUT {
+        return false;
+    }
+    let arg2 = match ck.args.try_get(add(w(ex.a), PARALLEL_FOR_BODY_ARG)) {
+        Option::Some(a) => a,
+        Option::None => return false,
+    };
+    let body = ck.ex(arg2.expr);
+    if body.kind != E_NAME {
+        return false;
+    }
+    let f_idx = fn_index(in ck, body.x);
+    if f_idx == NONE32 {
+        return false;
+    }
+    let sig = match ck.fns.try_get(w(f_idx)) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    if sig.param_count != 0 {
+        let p0 = match ck.params.try_get(w(sig.param_start)) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        if p0.pass != PASS_IN {
+            return false;
+        }
+    }
+    sig.generic_count == 0
+        && worker_row_sound(in ck, sig)
+        && !is_prelude_sym(in ck.ctx.names, atomic, workers, sig.name)
+}
+
+pub fn atomics_sound(
+    in a: Ast,
+    in ck: Ck,
+    atomic: bool,
+    workers: bool,
+    has_wide_int: bool,
+    source_len: u64
+) -> bool {
+    if !atomic && !workers {
+        return true;
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ck.ex(n32(i));
+        if ex.start >= source_len || in_prelude_span(in a, atomic, workers, ex.start, ex.end) {
+            continue;
+        }
+        if atomic && !expr_atomic_sound(in ck, n32(i), ex, has_wide_int) {
+            return false;
+        }
+        if workers && !expr_workers_sound(in ck, atomic, workers, ex) {
+            return false;
+        }
+    }
+    true
+}
