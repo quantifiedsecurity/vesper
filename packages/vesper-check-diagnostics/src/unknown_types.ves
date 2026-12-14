@@ -1115,6 +1115,7 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
 const PARAM_IN: u8 = 0;
 const PARAM_INOUT: u8 = 1;
 const SLICE_WORD: Str = "Slice";
+const STR_WORD: Str = "Str";
 
 // Whether `seq::check_world` (E1520) finds nothing in `a`: every
 // whole-word `Slice` of `source` is the whole type of an `in` or `inout`
@@ -1165,27 +1166,41 @@ pub fn slice_placement_sound(in source: Str, in a: Ast, in ck: Ck) -> bool {
     word_count(in source.as_bytes(), in SLICE_WORD.as_bytes()) == placed
 }
 
-// A plain Str result is legal when the body returns only static text.
-// Require every use to be such a result in both the source and the AST.
-// Other placements still need the full E1530 world check.
+// A plain `Str` is legal as the whole type of an `in` parameter or as a
+// function result returning only static text. Require every use to be one of
+// these in both the source and the AST. Other placements still need E1530.
 pub fn static_results_sound(in source: Str, in a: Ast, in ck: Ck) -> bool {
     let mut placed = 0;
+    let mut has_result = false;
     for i in 0..a.fns.len() {
         let f = fn_node(in a, wrapping_u32(i));
         let n = type_at(in a, f.result);
-        if n.kind != TYPE_NAMED || ck_name(in a, in ck, n.a) != ck.ctx.world.k.str_ {
-            continue;
+        if n.kind == TYPE_NAMED && ck_name(in a, in ck, n.a) == ck.ctx.world.k.str_ {
+            if list_len(in a, n.b) != 0 || is_effect_op(in a, i) {
+                return false;
+            }
+            let idx = fn_index(in ck, ck_name(in a, in ck, f.name));
+            if idx == NONE32
+                || ck.fsig(idx).effect != NONE32
+                || !is_str(in ck, ck.fsig(idx).result)
+            {
+                return false;
+            }
+            placed = placed +% 1;
+            has_result = true;
         }
-        if list_len(in a, n.b) != 0 || is_effect_op(in a, i) {
-            return false;
+        for p in 0..list_len(in a, f.params) {
+            let param = param_node(in a, list_at(in a, f.params, p));
+            let pn = type_at(in a, param.ty);
+            if pn.kind == TYPE_NAMED && ck_name(in a, in ck, pn.a) == ck.ctx.world.k.str_ {
+                if is_effect_op(in a, i) || param.pass != PARAM_IN || list_len(in a, pn.b) != 0 {
+                    return false;
+                }
+                placed = placed +% 1;
+            }
         }
-        let idx = fn_index(in ck, ck_name(in a, in ck, f.name));
-        if idx == NONE32 || ck.fsig(idx).effect != NONE32 || !is_str(in ck, ck.fsig(idx).result) {
-            return false;
-        }
-        placed = placed +% 1;
     }
-    if placed == 0 || word_count(in source.as_bytes(), in "Str".as_bytes()) != placed {
+    if word_count(in source.as_bytes(), in STR_WORD.as_bytes()) != placed {
         return false;
     }
     let mut declared = 0;
@@ -1197,6 +1212,9 @@ pub fn static_results_sound(in source: Str, in a: Ast, in ck: Ck) -> bool {
     }
     if declared != placed {
         return false;
+    }
+    if !has_result {
+        return true;
     }
     let results = str_results(in ck);
     !results.unknown && results.rows.len() == 0
