@@ -11,6 +11,9 @@
 // Never send mutually exclusive choices as source.fixAll.
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{interface_scalar_only};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{k_handle, k_lower};
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
 use @vesper/lint-engine::{SugarImportFix, lexical_sugar_choices, lint_source};
 use @vesper/lsp-features::json::{put, put_i64, put_string};
 use @vesper/lsp-features::nav::{cursor, index_new, put_source_range};
@@ -116,7 +119,33 @@ fn read_only(
 
 // Whether the Vesper lint engine reports `text` with no finding and nothing
 // skipped.
+fn has_handle_token(in text: Slice[u8]) -> bool {
+    let mut diags = diags_new();
+    let tokens = lex_raw(in text, inout diags);
+    let count = token_count(in tokens);
+    let handle_kind = k_handle();
+    let lower_kind = k_lower();
+    let region_kw = "region".as_bytes();
+    for i in 0..count {
+        let kind = token_kind(in tokens, i);
+        if kind == handle_kind {
+            return true;
+        }
+        if kind == lower_kind {
+            let start = token_start(in tokens, i);
+            let end = token_end(in tokens, i);
+            if end <= text.len() && start <= end && text[start..end].eq(in region_kw) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn lint_clean(in text: Slice[u8]) -> bool {
+    if has_handle_token(in text) {
+        return false;
+    }
     let run = lint_source(in text, true);
     if run.declined {
         return false;
@@ -422,5 +451,14 @@ test {
         }
         let expected = "[{\"edit\":{\"documentChanges\":[{\"edits\":[{\"newText\":\"a ok { ping(); }\",\"range\":{\"end\":{\"character\":43,\"line\":3},\"start\":{\"character\":24,\"line\":3}}}],\"textDocument\":{\"uri\":\"file:///t.ves\",\"version\":17}}]},\"kind\":\"quickfix\",\"title\":\"Fold into a ok { ping(); }\"},{\"edit\":{\"documentChanges\":[{\"edits\":[{\"newText\":\"b ok { ping(); }\",\"range\":{\"end\":{\"character\":43,\"line\":3},\"start\":{\"character\":24,\"line\":3}}}],\"textDocument\":{\"uri\":\"file:///t.ves\",\"version\":17}}]},\"kind\":\"quickfix\",\"title\":\"Fold into b ok { ping(); }\"}]";
         result.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_lint_clean_declines_handler_token_not_comment() -> bool {
+        let with_handler = "fn main() -> i64 { handle Fail[ArithOverflow] in { 3 } with { return v => v, raise(e, _) => -1, } }\n";
+        let with_region = "fn main() -> bool { region r(64) { true } }\n";
+        let with_comment = "// handle Fail[ArithOverflow] region\nfn main() -> i64 { 3 }\n";
+        has_handle_token(in with_handler.as_bytes())
+            && has_handle_token(in with_region.as_bytes())
+            && !has_handle_token(in with_comment.as_bytes())
     }
 }
