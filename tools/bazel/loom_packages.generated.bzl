@@ -112,6 +112,8 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-library-ir",
     "packages/vesper-lint-engine",
     "packages/vesper-loom-admission",
+    "packages/vesper-loom-btree",
+    "packages/vesper-loom-quorum",
     "packages/vesper-lsp",
     "packages/vesper-lsp-features",
     "packages/vesper-lsp-format",

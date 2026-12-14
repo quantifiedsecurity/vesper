@@ -268,6 +268,7 @@ Describe 'bootstrap-stage2.ps1' {
             $null = New-TestFile 'external/+wasmtime+wasmtime_a/wasmtime'
             $null = New-TestFile 'external/+wasmtime+wasmtime_c/wasmtime.exe'
             $null = New-TestFile 'external/+wasmtime+wasmtime_b/wasmtime.exe'
+            $null = New-TestFile 'external/!other/wasmtime.exe'
             $null = New-TestFile 'external/other/wasmtime.exe'
             $expected = Add-Wasmtime (Join-Path $script:Here 'external/+wasmtime+wasmtime_b/wasmtime.exe')
             $result = Invoke-Stage2Script @('which')

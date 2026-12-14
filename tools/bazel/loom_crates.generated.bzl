@@ -266,6 +266,13 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-front:package"],
         ),
     ],
+    "crates/vesper-ignis-shader": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+            deps = ["//packages/vesper-json-doc:package"],
+        ),
+    ],
     "crates/vesper-ignis-vulkan": [
         struct(
             name = "anvil_package",
@@ -388,13 +395,6 @@ LOOM_CRATES = {
                 "//crates/vesper-aura:winui-probe_package",
                 "//crates/vesper-ignis:windows_package",
             ],
-        ),
-    ],
-    "crates/vesper-ignis-shader": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-json-doc:package"],
         ),
     ],
     "crates/vesper-kinetic": [
