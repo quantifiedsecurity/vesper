@@ -715,6 +715,7 @@ pub const INST_CLOSURE_CALL: u64 = 143;
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
 // A closure's `aliases` pair: a name and the name it has in the enclosing graph.
+const CLOSURE_HEADER_WORDS: u64 = 2;
 const ALIAS_PAIR_WORDS: u64 = 2;
 // The mark on an inline call's slot in the plan's builtin list, which the
 // emitter reads to refuse a call the walk and the plan disagree on.
@@ -8587,7 +8588,47 @@ impl Gen {
                 // small enum's words (`INST_EXIT_WORDS`, `INST_EXIT_MEMORY`)
                 // and one leaving from a handler's graph (`seq_drop_exit(0)`).
                 if i.op == Op::Closure {
-                    return self.drop_refused(DROP_INST);
+                    let x = add(row.i0, ii);
+                    let cfi = closure_graph_of(in self.program, in self.ctx.names, x);
+                    if cfi == NONE64 || cfi >= self.program.fn_count() {
+                        return self.drop_refused(DROP_INST);
+                    }
+                    let ch = self.body_header(self.program.function(cfi));
+                    let cty = default_type(inout self.ctx.types, i.ty);
+                    let cnode = self.ctx.types.node(cty);
+                    if cnode.kind != TyKind::Fn || widen_u64(cnode.n) > ch.params.len() {
+                        return self.drop_refused(DROP_INST);
+                    }
+                    let captured = wrapping_sub(ch.params.len(), widen_u64(cnode.n));
+                    let aliases = inc(i.a);
+                    let n_aliases = self.program.op(aliases);
+                    for ck in 0..captured {
+                        let cname = u64_at(in ch.params, ck);
+                        if word_in(in slots, cname) {
+                            return self.drop_refused(DROP_INST);
+                        }
+                        for j in 0..n_aliases {
+                            let at = add(inc(aliases), wrapping_mul(j, ALIAS_PAIR_WORDS));
+                            if self.program.op(at) == cname
+                                && word_in(in slots, self.program.op(inc(at)))
+                            {
+                                return self.drop_refused(DROP_INST);
+                            }
+                        }
+                    }
+                    let moves_at = add(inc(aliases), wrapping_mul(n_aliases, ALIAS_PAIR_WORDS));
+                    if add(CLOSURE_HEADER_WORDS, wrapping_mul(n_aliases, ALIAS_PAIR_WORDS))
+                        < widen_u64(i.n)
+                    {
+                        let n_moves = self.program.op(moves_at);
+                        for k in 0..n_moves {
+                            let mroot = self.program
+                                .op(add(inc(moves_at), wrapping_mul(k, ALIAS_PAIR_WORDS)));
+                            if word_in(in slots, mroot) {
+                                return self.drop_refused(DROP_INST);
+                            }
+                        }
+                    }
                 }
                 if i.op == Op::Handle {
                     self.handler_moved_names(i, inout refused);
