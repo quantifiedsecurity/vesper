@@ -93,13 +93,10 @@ fn lens_measures_the_open_snapshot_and_refreshes_its_title() {
     use serde_json::json;
     const COMMAND: &str = "vesper.runBenchmark";
     const DEADLINE: Duration = Duration::from_secs(30);
+    // The lens benchmarks with the compiler under test, which answers
+    // `vesper bench` itself since #6650.
     let mut server = support::vesper();
-    if std::env::var_os("TEST_SRCDIR").is_some() {
-        let compiler = support::repo_root()
-            .join("bin")
-            .join(format!("vesper{}", std::env::consts::EXE_SUFFIX));
-        server.env("VESPER_LENS_COMPILER", compiler);
-    }
+    server.env("VESPER_LENS_COMPILER", support::vesper_path());
     let mut child = server
         .arg("lsp")
         .stdin(Stdio::piped())
