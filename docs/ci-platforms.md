@@ -337,7 +337,7 @@ Lean replay checks.
 
 The Lean/Logos replay tests include `lean4lean_*42`, `logos42_acceptance`,
 `oracle42_acceptance`, `resource_oracle42` (those three in
-`crates/vesper-oracles`), `resource_model42` and `replay42_kernel`. They run on every scheduled `main` run and on pull requests
+`crates/vesper-oracles`) and `resource_model42`. They run on every scheduled `main` run and on pull requests
 that touch paths in `.aspect/lean-replay-scope.axl`. Put `[ci full]` in a
 PR commit message to force a replay. The replay step queries the tagged
 test labels and builds only those targets and their dependencies.
