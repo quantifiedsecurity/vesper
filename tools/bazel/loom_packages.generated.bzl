@@ -79,6 +79,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-cranelift",
     "packages/vesper-cranelift-native",
     "packages/vesper-crypto",
+    "packages/vesper-disasm",
     "packages/vesper-doc",
     "packages/vesper-doc-engine",
     "packages/vesper-driver",
