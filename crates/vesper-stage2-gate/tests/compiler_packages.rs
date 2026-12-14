@@ -540,6 +540,43 @@ fn doc_formats_multi_digit_parser_diagnostic_code() {
 }
 
 #[test]
+fn doc_admits_empty_and_comment_only_modules() {
+    with_large_stack(|| {
+        let dir = fresh("doc-admit-empty");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        for (file, source) in [
+            ("empty.ves", ""),
+            ("docs_only.ves", "/// Module documentation.\n"),
+        ] {
+            std::fs::write(dir.join(file), source).unwrap();
+            let args = vec![
+                String::from("vesper"),
+                String::from("doc"),
+                String::from("--json"),
+                String::from(file),
+            ];
+            let ans = cli.prepared.answer(&args, &dir).unwrap();
+            let stdout = String::from_utf8_lossy(&ans.stdout);
+            let stderr = String::from_utf8_lossy(&ans.stderr);
+            assert_eq!(
+                ans.code, 0,
+                "expected doc --json on {file} to succeed, stderr:\n{stderr}\nstdout:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("\"status\": \"valid\"") && stdout.contains("\"document\": {"),
+                "expected valid doc --json output for {file}, got:\n{stdout}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+#[test]
 fn cli_script_cli_lowering_matches_rust() {
     with_large_stack(|| {
         let dir = fresh("cli-script-cli");
