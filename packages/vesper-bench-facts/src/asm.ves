@@ -4,10 +4,12 @@
 // `--expect-vectorized`.
 //
 // Rust recompiles each function with Cranelift and adds its machine code
-// listing. The Rust-free compiler has no disassembler, so it lists the CLIF
-// that `vesper emit --emit clif --no-opt` prints, and the size and BLAKE3 of
-// the object the kernel was built from (Matt, 2026-12-14: ship `--asm`
-// without the machine listing).
+// listing. The Rust-free compiler lists the CLIF that `vesper emit --emit
+// clif --no-opt` prints, then disassembles every function of the object the
+// kernel was built from (@vesper/disasm, #7744) in the notation of
+// Cranelift's machine listing, with the object's size and BLAKE3. An object
+// the disassembler does not read leaves the machine listing out, as `--asm`
+// first shipped (Matt, 2026-12-14).
 //
 // The text gives no value's type, only a type suffix on an instruction and
 // the block parameters' types, so an instruction is vector-typed when it
@@ -16,6 +18,10 @@
 // type of its own, reads one (`icmp` of two vectors). An instruction that
 // reduces a vector to a scalar gives a scalar.
 use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper/disasm::{
+    OBJECT_ARCH, OBJECT_CODE_END, OBJECT_CODE_START, OBJECT_NAME_END, OBJECT_NAME_START,
+    OBJECT_FIELDS, listing, object_field, object_functions
+};
 
 const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
@@ -53,7 +59,40 @@ const REDUCES_ALL_TRUE: Str = "vall_true";
 const REDUCES_HIGH_BITS: Str = "vhigh_bits";
 
 const NO_FUNCTIONS: Str = "no compiled functions to list";
-const LISTING_SCOPE: Str = "the benchmark's unoptimized CLIF as `vesper emit --emit clif --no-opt` prints it; the Rust-free compiler has no disassembler, so there is no machine listing, and the object's size and BLAKE3 cover the whole kernel object";
+const LISTING_SCOPE: Str = "the benchmark's unoptimized CLIF as `vesper emit --emit clif --no-opt` prints it, and the machine code of the kernel object the benchmark runs, disassembled in Cranelift's machine listing notation; the object's size and BLAKE3 cover the whole kernel object";
+const UNLISTED_SCOPE: Str = "the benchmark's unoptimized CLIF as `vesper emit --emit clif --no-opt` prints it; the disassembler does not read this kernel object, so there is no machine listing, and the object's size and BLAKE3 cover the whole kernel object";
+
+// A machine listing line that names a vector register, as Rust's `--asm`
+// counts them: an x86-64 vector register, an Arm64 arrangement or an SVE
+// register.
+fn names_vector_register(in text: Slice[u8], from: u64, end: u64) -> bool {
+    for mark in [
+        "%xmm", "%ymm", "%zmm", ".16b", ".8b", ".8h", ".4h", ".4s", ".2s", ".2d", ".1d", " z0"
+    ] {
+        if find(in text, from, end, in mark) < end {
+            return true;
+        }
+    }
+    false
+}
+
+// How many lines of the machine listing `text` name a vector register.
+fn vector_register_lines(in text: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    let mut from: u64 = 0;
+    let end = text.len();
+    while from < end {
+        let mut stop = from;
+        while stop < end && at(in text, stop) != NEWLINE {
+            stop = wrapping_add(stop, 1);
+        }
+        if names_vector_register(in text, from, stop) {
+            count = wrapping_add(count, 1);
+        }
+        from = wrapping_add(stop, 1);
+    }
+    count
+}
 
 // One function of the listing, as a row of `FIELDS` words of a flat table:
 // its bytes in the text, its name and source name, and its counts.
@@ -406,15 +445,16 @@ fn listing_error(in message: Str) -> ChunkSeq[u8] {
 }
 
 // The answer's `asm` object for the CLIF `clif` of the kernel built for
-// `target` into an object of `object_bytes` bytes hashing to
-// `object_blake3`: `{"ok": {"data", "text", "vector_instructions"}}`, or
-// `{"error": message}` when it lists no function.
+// `target` into `object`, which hashes to `object_blake3`:
+// `{"ok": {"data", "text", "vector_instructions"}}`, or `{"error": message}`
+// when it lists no function.
 pub fn asm_listing(
     in clif: Slice[u8],
     in target: Slice[u8],
-    object_bytes: u64,
+    in object: Slice[u8],
     in object_blake3: Slice[u8]
 ) -> ChunkSeq[u8] {
+    let object_bytes = object.len();
     let functions = listed_functions(in clif);
     if functions.len() == 0 {
         return listing_error(in NO_FUNCTIONS);
@@ -462,13 +502,53 @@ pub fn asm_listing(
         put_u64(inout entries, vector);
         put(inout entries, in "}");
     }
-    text.extend(in ";; no machine code listing (".as_bytes());
+    // The machine code of every function of the object.
+    let machine_rows = object_functions(in object);
+    let machine_count = machine_rows.len() / OBJECT_FIELDS;
+    let mut machine = ChunkSeq::new[u8]();
+    if machine_count == 0 {
+        text.extend(in ";; no machine code listing (".as_bytes());
+    } else {
+        text.extend(in ";; machine code (".as_bytes());
+    }
     text.extend(in target);
     text.extend(in "): object ".as_bytes());
     put_u64(inout text, object_bytes);
     text.extend(in " bytes, blake3 ".as_bytes());
     text.extend(in object_blake3);
     text.extend(in "\n".as_bytes());
+    for k in 0..machine_count {
+        let rows = machine_rows.as_slice();
+        let name_start = object_field(in rows, k, OBJECT_NAME_START);
+        let name_stop = object_field(in rows, k, OBJECT_NAME_END);
+        let code_start = object_field(in rows, k, OBJECT_CODE_START);
+        let code_end = object_field(in rows, k, OBJECT_CODE_END);
+        let mut code = ChunkSeq::new[u8]();
+        for i in code_start..code_end {
+            code.push(object.try_get(i).unwrap_or(0));
+        }
+        let lines = listing(object_field(in rows, k, OBJECT_ARCH), in code.as_slice());
+        let vector_lines = vector_register_lines(in lines.as_slice());
+        let code_bytes = wrapping_sub(code_end, code_start);
+        text.extend(in ";; ".as_bytes());
+        append_range(inout text, in object, name_start, name_stop);
+        text.extend(in ": ".as_bytes());
+        put_u64(inout text, code_bytes);
+        text.extend(in " code bytes\n".as_bytes());
+        text.extend(in lines.as_slice());
+        if k != 0 {
+            put(inout machine, in ",");
+        }
+        put(inout machine, in "{\"symbol\":");
+        put_range(inout machine, in object, name_start, name_stop);
+        put(inout machine, in ",\"code_bytes\":");
+        put_u64(inout machine, code_bytes);
+        put(inout machine, in ",\"machine\":");
+        put_string(inout machine, in lines.as_slice());
+        put(inout machine, in ",\"machine_vector_register_lines\":");
+        put_u64(inout machine, vector_lines);
+        put(inout machine, in "}");
+    }
     let mut r#out = ChunkSeq::new[u8]();
     put(inout r#out, in "{\"ok\":{\"data\":{\"target\":");
     put_string(inout r#out, in target);
@@ -478,8 +558,15 @@ pub fn asm_listing(
     put_u64(inout r#out, object_bytes);
     put(inout r#out, in ",\"object_blake3\":");
     put_string(inout r#out, in object_blake3);
+    put(inout r#out, in ",\"machine_functions\":[");
+    r#out.extend(in machine.as_slice());
+    put(inout r#out, in "]");
     put(inout r#out, in ",\"scope\":");
-    put_string(inout r#out, in LISTING_SCOPE.as_bytes());
+    if machine_count == 0 {
+        put_string(inout r#out, in UNLISTED_SCOPE.as_bytes());
+    } else {
+        put_string(inout r#out, in LISTING_SCOPE.as_bytes());
+    }
     put(inout r#out, in "},\"text\":");
     put_string(inout r#out, in text.as_slice());
     put(inout r#out, in ",\"vector_instructions\":");

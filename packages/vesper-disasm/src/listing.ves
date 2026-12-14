@@ -1,0 +1,473 @@
+// A function's machine code as Cranelift's machine listing lays it out:
+// the frame setup, then `blockN:` headers at the entry and at every branch
+// target, two spaces before each instruction, and a conditional branch
+// written with both of its targets, `jb      label3; j label2` on x86-64 and
+// `b.lo label3 ; b label2` on Arm64. A jump that follows a conditional
+// branch is folded into it, as Cranelift prints the pair as one line.
+// Constants and jump tables next to the code are left out, as Cranelift
+// leaves them out. Bytes that do not decode are written as `.byte 0x..`
+// one at a time on x86-64, and as `.word 0x..` an instruction at a time
+// on Arm64.
+
+use self::text::{bytes_from_hex, put, put_decimal, put_hex, same, sign_extend};
+use self::x86_64::{
+    DATA_CONSTANT, DATA_TABLE, Decoded, KIND_BRANCH, KIND_CALL, KIND_END, KIND_INVALID, KIND_JUMP,
+    KIND_PLAIN, decode_x86_64
+};
+use self::aarch64::{decode_aarch64};
+
+// The architectures the listing reads.
+pub const ARCH_X86_64: u64 = 0;
+pub const ARCH_AARCH64: u64 = 1;
+
+const INSTRUCTION_INDENT: Str = "  ";
+const BLOCK_PREFIX: Str = "block";
+const LABEL_PREFIX: Str = "label";
+const BYTE_DIRECTIVE: Str = ".byte ";
+// An Arm64 word that does not decode is written whole.
+const WORD_DIRECTIVE: Str = ".word ";
+const WORD_BYTES: u64 = 4;
+const BITS_PER_BYTE: u64 = 8;
+const NO_LABEL: u64 = 0xffffffffffffffff;
+const ASCII_COLON: u8 = 0x3a;
+const ASCII_LF: u8 = 0x0a;
+const ASCII_SPACE: u8 = 0x20;
+const TRAP_TARGET: Str = " #trap";
+// Cranelift's trap instructions: `ud2` on x86-64, `udf` on Arm64.
+const X86_TRAP: Str = "ud2";
+const A64_TRAP: Str = "udf ";
+
+pub fn listing_x86_64(in code: Slice[u8]) -> ChunkSeq[u8] {
+    listing(ARCH_X86_64, in code)
+}
+
+pub fn listing_aarch64(in code: Slice[u8]) -> ChunkSeq[u8] {
+    listing(ARCH_AARCH64, in code)
+}
+
+fn decode_at(arch: u64, in code: Slice[u8], at: u64) -> Decoded {
+    if arch == ARCH_AARCH64 {
+        decode_aarch64(in code, at)
+    } else {
+        decode_x86_64(in code, at)
+    }
+}
+
+// Cranelift lists the frame setup before `block0:`. These are the
+// instructions its prologue is made of: the frame record, callee-saved
+// registers and the stack allocation. Arm64 pushes callee-saved registers
+// before the allocation and x86-64 stores them after it.
+const X86_PUSH_FRAME: Str = "pushq %rbp";
+const X86_SET_FRAME: Str = "movq %rsp, %rbp";
+const X86_ALLOCATE: Str = "subq $";
+const X86_ALLOCATE_END: Str = ", %rsp";
+const X86_PUSH: Str = "pushq %r";
+const X86_SAVE: Str = "movq %r";
+const X86_SAVE_VECTOR: Str = "movdqu %xmm";
+const X86_STACK_SLOT: Str = "(%rsp)";
+const A64_PUSH_FRAME: Str = "stp fp, lr, [sp, #-16]!";
+const A64_SET_FRAME: Str = "mov fp, sp";
+const A64_ALLOCATE: Str = "sub sp, sp, #";
+const A64_PUSH_END: Str = ", [sp, #-16]!";
+const A64_STORE: Str = "str ";
+const A64_STORE_PAIR: Str = "stp ";
+const A64_SIGN_RETURN_A: Str = "paciasp";
+const A64_SIGN_RETURN_B: Str = "pacibsp";
+const A64_BRANCH_TARGET: Str = "bti c";
+
+fn prologue_end(arch: u64, in code: Slice[u8]) -> u64 {
+    let size = code.len();
+    let mut at: u64 = 0;
+    let mut framed = false;
+    let mut allocated = false;
+    while at < size {
+        let d = decode_at(arch, in code, at);
+        if d.kind != KIND_PLAIN {
+            break;
+        }
+        let t = d.text.as_slice();
+        let part = if arch == ARCH_AARCH64 {
+            if same(in t, in A64_PUSH_FRAME.as_bytes()) && !framed {
+                framed = true;
+                true
+            } else if same(in t, in A64_SET_FRAME.as_bytes())
+                || same(in t, in A64_SIGN_RETURN_A.as_bytes())
+                || same(in t, in A64_SIGN_RETURN_B.as_bytes())
+                || same(in t, in A64_BRANCH_TARGET.as_bytes())
+            {
+                true
+            } else if starts_with(in t, in A64_ALLOCATE.as_bytes()) && framed {
+                allocated = true;
+                true
+            } else {
+                framed
+                    && !allocated
+                    && (starts_with(in t, in A64_STORE.as_bytes())
+                        || starts_with(in t, in A64_STORE_PAIR.as_bytes()))
+                    && ends_with(in t, in A64_PUSH_END.as_bytes())
+            }
+        } else if same(in t, in X86_PUSH_FRAME.as_bytes()) && !framed {
+            framed = true;
+            true
+        } else if same(in t, in X86_SET_FRAME.as_bytes()) {
+            true
+        } else if starts_with(in t, in X86_ALLOCATE.as_bytes())
+            && ends_with(in t, in X86_ALLOCATE_END.as_bytes())
+            && framed
+        {
+            allocated = true;
+            true
+        } else if starts_with(in t, in X86_PUSH.as_bytes()) && framed && !allocated {
+            true
+        } else {
+            allocated
+                && (starts_with(in t, in X86_SAVE.as_bytes())
+                    || starts_with(in t, in X86_SAVE_VECTOR.as_bytes()))
+                && ends_with(in t, in X86_STACK_SLOT.as_bytes())
+        };
+        if !part {
+            break;
+        }
+        at = wrapping_add(at, d.length);
+    }
+    at
+}
+
+fn starts_with(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    let n = prefix.len();
+    if text.len() < n {
+        return false;
+    }
+    for i in 0..n {
+        if text.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ends_with(in text: Slice[u8], in suffix: Slice[u8]) -> bool {
+    let n = suffix.len();
+    let length = text.len();
+    if length < n {
+        return false;
+    }
+    let offset = wrapping_sub(length, n);
+    for i in 0..n {
+        if text.try_get(wrapping_add(offset, i)).unwrap_or(0) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the instruction at `address` is a trap.
+fn traps(arch: u64, in code: Slice[u8], address: u64) -> bool {
+    if address >= code.len() {
+        return false;
+    }
+    let d = decode_at(arch, in code, address);
+    if arch == ARCH_AARCH64 {
+        starts_with(in d.text.as_slice(), in A64_TRAP.as_bytes())
+    } else {
+        same(in d.text.as_slice(), in X86_TRAP.as_bytes())
+    }
+}
+
+// The text between a conditional branch's first target and the target it
+// falls to.
+fn else_spelling(arch: u64) -> Str {
+    if arch == ARCH_AARCH64 {
+        " ; b "
+    } else {
+        "; j "
+    }
+}
+
+pub fn listing(arch: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
+    // First pass: every instruction's start, and every address a label
+    // names.
+    let mut starts = ChunkSeq::new[u64]();
+    let mut targets = ChunkSeq::new[u64]();
+    let size = code.len();
+    let body = prologue_end(arch, in code);
+    let mut at: u64 = 0;
+    if size > 0 {
+        targets.push(body);
+    }
+    // Constants and jump tables the code reads, which Cranelift's listing
+    // leaves out.
+    let mut constants = ChunkSeq::new[u64]();
+    let mut tables = ChunkSeq::new[u64]();
+    while at < size {
+        if contains(in tables.as_slice(), at) {
+            // An address taken by `lea` or `adr` that holds no table is
+            // decoded as code.
+            let after = skip_table(in code, at, inout targets);
+            if after > at {
+                at = after;
+                continue;
+            }
+        }
+        if contains(in constants.as_slice(), at) {
+            at = next_after(in targets.as_slice(), at, size);
+            continue;
+        }
+        starts.push(at);
+        let d = decode_at(arch, in code, at);
+        let next = wrapping_add(at, d.length);
+        if d.data_kind == DATA_CONSTANT && d.data >= next && d.data < size {
+            constants.push(d.data);
+        } else if d.data_kind == DATA_TABLE && d.data >= next && d.data < size {
+            tables.push(d.data);
+        }
+        if d.kind == KIND_JUMP && d.target < size {
+            targets.push(d.target);
+        }
+        if d.kind == KIND_JUMP || d.kind == KIND_END {
+            // Padding before the constants and tables that follow the last
+            // block is not code: go straight to the data when no label
+            // comes first.
+            let data = first_data_after(in constants.as_slice(), in tables.as_slice(), next, size);
+            if data < size
+                && next_after(in targets.as_slice(), wrapping_sub(next, 1), size) >= data
+            {
+                at = data;
+                continue;
+            }
+        } else if d.kind == KIND_BRANCH && !traps(arch, in code, d.target) {
+            if d.target < size {
+                targets.push(d.target);
+            }
+            // A following jump is folded into the branch, so its target is
+            // the one the branch falls to.
+            let mut otherwise = next;
+            if next < size {
+                let following = decode_at(arch, in code, next);
+                if following.kind == KIND_JUMP {
+                    otherwise = following.target;
+                }
+            }
+            if otherwise < size {
+                targets.push(otherwise);
+            }
+        }
+        at = next;
+    }
+    let labels = sorted_unique(in targets.as_slice());
+
+    // Second pass: the text.
+    let mut r#out = ChunkSeq::new[u8]();
+    let count = starts.len();
+    let mut i: u64 = 0;
+    // Set after an instruction that never falls through, where a trap with
+    // no label is one of Cranelift's trap islands, which its listing folds
+    // into the branches that reach them.
+    let mut after_end = false;
+    while i < count {
+        let start = starts.try_get(i).unwrap_or(0);
+        let label = label_of(in labels.as_slice(), start);
+        if after_end && label == NO_LABEL && traps(arch, in code, start) {
+            i = wrapping_add(i, 1);
+            continue;
+        }
+        if label != NO_LABEL {
+            put(inout r#out, BLOCK_PREFIX);
+            put_decimal(inout r#out, label);
+            r#out.push(ASCII_COLON);
+            r#out.push(ASCII_LF);
+        }
+        let d = decode_at(arch, in code, start);
+        after_end = d.kind == KIND_END || d.kind == KIND_JUMP;
+        put(inout r#out, INSTRUCTION_INDENT);
+        if d.kind == KIND_INVALID && arch == ARCH_AARCH64 && d.length == WORD_BYTES {
+            put(inout r#out, WORD_DIRECTIVE);
+            put_hex(inout r#out, little_endian_word(in code, start));
+        } else if d.kind == KIND_INVALID {
+            put(inout r#out, BYTE_DIRECTIVE);
+            put_hex(inout r#out, widen_u64(code.try_get(start).unwrap_or(0)));
+        } else {
+            r#out.extend(in d.text.as_slice());
+            if d.kind == KIND_JUMP {
+                put_target(inout r#out, in labels.as_slice(), d.target);
+            } else if d.kind == KIND_CALL {
+                put_hex(inout r#out, d.target);
+            } else if d.kind == KIND_BRANCH && traps(arch, in code, d.target) {
+                // Cranelift names the trap's code, which the bytes don't
+                // carry.
+                while r#out.len() > 0
+                    && r#out.try_get(wrapping_sub(r#out.len(), 1)).unwrap_or(0) == ASCII_SPACE
+                {
+                    r#out.pop();
+                }
+                put(inout r#out, TRAP_TARGET);
+            } else if d.kind == KIND_BRANCH {
+                put_target(inout r#out, in labels.as_slice(), d.target);
+                put(inout r#out, in else_spelling(arch));
+                let next = wrapping_add(start, d.length);
+                let mut otherwise = next;
+                // Fold a following jump that no label names.
+                if wrapping_add(i, 1) < count && label_of(in labels.as_slice(), next) == NO_LABEL {
+                    let following = decode_at(arch, in code, next);
+                    if following.kind == KIND_JUMP {
+                        otherwise = following.target;
+                        i = wrapping_add(i, 1);
+                    }
+                }
+                put_target(inout r#out, in labels.as_slice(), otherwise);
+            }
+        }
+        r#out.push(ASCII_LF);
+        i = wrapping_add(i, 1);
+    }
+    r#out
+}
+
+// The four bytes at `at` as a little-endian Arm64 instruction word.
+fn little_endian_word(in code: Slice[u8], at: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..WORD_BYTES {
+        let byte = widen_u64(code.try_get(wrapping_add(at, i)).unwrap_or(0));
+        value = value | wrapping_shl_u64(byte, wrapping_u32(wrapping_mul(i, BITS_PER_BYTE)));
+    }
+    value
+}
+
+fn contains(in values: Slice[u64], value: u64) -> bool {
+    for i in 0..values.len() {
+        if values.try_get(i).unwrap_or(NO_LABEL) == value {
+            return true;
+        }
+    }
+    false
+}
+
+// The first constant or table at or after `at`; `size` when none.
+fn first_data_after(in constants: Slice[u64], in tables: Slice[u64], at: u64, size: u64) -> u64 {
+    let mut best = size;
+    for i in 0..constants.len() {
+        let c = constants.try_get(i).unwrap_or(size);
+        if c >= at && c < best {
+            best = c;
+        }
+    }
+    for i in 0..tables.len() {
+        let t = tables.try_get(i).unwrap_or(size);
+        if t >= at && t < best {
+            best = t;
+        }
+    }
+    best
+}
+
+// The first label after `at`, where code starts again after a constant;
+// the end when none follows, as for the constants Cranelift puts last.
+fn next_after(in targets: Slice[u64], at: u64, size: u64) -> u64 {
+    let mut best = size;
+    for i in 0..targets.len() {
+        let t = targets.try_get(i).unwrap_or(NO_LABEL);
+        if t > at && t < best {
+            best = t;
+        }
+    }
+    best
+}
+
+// A jump table's entries are 32-bit offsets from its start, one for each
+// target. Reads entries while they land inside the function, adds their
+// targets as labels and returns the address after the table.
+const TABLE_ENTRY_BYTES: u64 = 4;
+const TABLE_ENTRY_BITS: u64 = 32;
+
+fn skip_table(in code: Slice[u8], start: u64, inout targets: ChunkSeq[u64]) -> u64 {
+    let size = code.len();
+    let mut at = start;
+    while wrapping_add(at, TABLE_ENTRY_BYTES) <= size {
+        let target = wrapping_add(
+            start,
+            sign_extend(little_endian_word(in code, at), TABLE_ENTRY_BITS)
+        );
+        if target >= size
+            || target == start
+            || (at != start && contains(in targets.as_slice(), at))
+        {
+            break;
+        }
+        targets.push(target);
+        at = wrapping_add(at, TABLE_ENTRY_BYTES);
+    }
+    at
+}
+
+// `labelN` for an address the listing labels, else its offset.
+fn put_target(inout r#out: ChunkSeq[u8], in labels: Slice[u64], address: u64) {
+    let label = label_of(in labels, address);
+    if label == NO_LABEL {
+        put_hex(inout r#out, address);
+    } else {
+        put(inout r#out, LABEL_PREFIX);
+        put_decimal(inout r#out, label);
+    }
+}
+
+fn label_of(in labels: Slice[u64], address: u64) -> u64 {
+    for i in 0..labels.len() {
+        if labels.try_get(i).unwrap_or(NO_LABEL) == address {
+            return i;
+        }
+    }
+    NO_LABEL
+}
+
+// The values in ascending order, each once.
+fn sorted_unique(in values: Slice[u64]) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    let mut floor: u64 = 0;
+    let mut first = true;
+    loop {
+        let mut best = NO_LABEL;
+        let mut found = false;
+        for i in 0..values.len() {
+            let v = values.try_get(i).unwrap_or(NO_LABEL);
+            if (first || v > floor) && (!found || v < best) {
+                best = v;
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+        r#out.push(best);
+        floor = best;
+        first = false;
+    }
+    r#out
+}
+
+test {
+    // A loop as Cranelift compiles it for `loop/load/imul`:
+    // `xorq; movq; jmp; cmpq; jb; ...; jmp`.
+    // @case counted_loop(in "4d31c04c89c0eb0090", in "block0:\n  xorq %r8, %r8\n  movq %r8, %rax\n  jmp     label1\nblock1:\n  nop\n")
+    // @case branch_pair(in "7202eb01c3c3", in "block0:\n  jb      label1; j label2\nblock1:\n  retq\nblock2:\n  retq\n")
+    // @case branch_fallthrough(in "7201c3c3", in "block0:\n  jb      label2; j label1\nblock1:\n  retq\nblock2:\n  retq\n")
+    // @case bad_byte(in "06c3", in "block0:\n  .byte 0x6\n  retq\n")
+    // @case trap_branch(in "85c07401c30f0b", in "block0:\n  testl %eax, %eax\n  jz #trap\n  retq\n")
+    // An address that `lea` takes but that holds no table.
+    // @case lea_not_table(in "488d0500000000c3", in "block0:\n  leaq (%rip), %rax\n  retq\n")
+    // @case constant_tail(in "f20f100508000000c3000000000000000000000000002440", in "block0:\n  movsd (%rip), %xmm0\n  retq\n")
+    fn test_x86_64_listing(in hex: Str, in expected: Str) -> bool {
+        let bytes = bytes_from_hex(in hex);
+        let text = listing_x86_64(in bytes.as_slice());
+        same(in text.as_slice(), in expected.as_bytes())
+    }
+
+    // @case branch_pair(in "1f0001eb4300005402000014c0035fd6c0035fd6", in "block0:\n  subs xzr, x0, x1\n  b.lo label1 ; b label2\nblock1:\n  ret\nblock2:\n  ret\n")
+    // @case compare_branch(in "40000034c0035fd6c0035fd6", in "block0:\n  cbz w0, label2 ; b label1\nblock1:\n  ret\nblock2:\n  ret\n")
+    // @case bad_word(in "ffffffffc0035fd6", in "block0:\n  .word 0xffffffff\n  ret\n")
+    // @case trap_branch(in "40000034c0035fd61fc10000", in "block0:\n  cbz w0, #trap\n  ret\n")
+    fn test_aarch64_listing(in hex: Str, in expected: Str) -> bool {
+        let bytes = bytes_from_hex(in hex);
+        let text = listing_aarch64(in bytes.as_slice());
+        same(in text.as_slice(), in expected.as_bytes())
+    }
+}

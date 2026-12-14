@@ -1,0 +1,133 @@
+// Text helpers shared by the two disassemblers.
+
+use @vesper-std/fmt::{write_hex_u64, write_str, write_u64};
+
+const ASCII_SPACE: u8 = 0x20;
+const ASCII_MINUS: u8 = 0x2d;
+const HEX_PREFIX: Str = "0x";
+const SIGN_BIT: u64 = 0x8000000000000000;
+// Capstone, and so Cranelift, writes offsets from -9 to 9 without `0x`.
+const LARGEST_BARE_OFFSET: u64 = 9;
+
+pub fn put(inout r#out: ChunkSeq[u8], in s: Str) {
+    write_str(inout r#out, in s);
+}
+
+pub fn put_decimal(inout r#out: ChunkSeq[u8], value: u64) {
+    write_u64(inout r#out, value);
+}
+
+// `-` and the magnitude in decimal when `bits` is negative as an i64.
+pub fn put_signed_decimal(inout r#out: ChunkSeq[u8], bits: u64) {
+    if is_negative(bits) {
+        r#out.push(ASCII_MINUS);
+        write_u64(inout r#out, negate(bits));
+    } else {
+        write_u64(inout r#out, bits);
+    }
+}
+
+// `0x` and lowercase hexadecimal.
+pub fn put_hex(inout r#out: ChunkSeq[u8], value: u64) {
+    put(inout r#out, HEX_PREFIX);
+    write_hex_u64(inout r#out, value, 1);
+}
+
+// Lowercase hexadecimal without `0x`.
+pub fn put_bare_hex(inout r#out: ChunkSeq[u8], value: u64) {
+    write_hex_u64(inout r#out, value, 1);
+}
+
+// A signed offset as capstone writes a memory displacement: nothing for
+// 0, `-` for a negative one, and `0x` only past 9 either way.
+pub fn put_offset(inout r#out: ChunkSeq[u8], bits: u64) {
+    if bits == 0 {
+        return;
+    }
+    let mut magnitude = bits;
+    if is_negative(bits) {
+        r#out.push(ASCII_MINUS);
+        magnitude = negate(bits);
+    }
+    if magnitude > LARGEST_BARE_OFFSET {
+        put(inout r#out, HEX_PREFIX);
+    }
+    write_hex_u64(inout r#out, magnitude, 1);
+}
+
+// `name` followed by spaces up to `width` columns, then one more space,
+// as Cranelift's `ljustify` lays out a pseudo-instruction's mnemonic.
+pub fn put_justified(inout r#out: ChunkSeq[u8], in name: Str, width: u64) {
+    put(inout r#out, in name);
+    let mut column = name.as_bytes().len();
+    while column < width {
+        r#out.push(ASCII_SPACE);
+        column = wrapping_add(column, 1);
+    }
+    r#out.push(ASCII_SPACE);
+}
+
+pub fn is_negative(bits: u64) -> bool {
+    (bits & SIGN_BIT) != 0
+}
+
+pub fn negate(bits: u64) -> u64 {
+    wrapping_sub(0, bits)
+}
+
+// `value`'s low `bits` bits, sign-extended to 64.
+pub fn sign_extend(value: u64, bits: u64) -> u64 {
+    if bits >= 64 {
+        return value;
+    }
+    let shift = wrapping_u32(wrapping_sub(64, bits));
+    wrapping_u64(wrapping_shr_i64(wrapping_i64(wrapping_shl_u64(value, shift)), shift))
+}
+
+// `value`'s low `bits` bits.
+pub fn low_bits(value: u64, bits: u64) -> u64 {
+    if bits >= 64 {
+        return value;
+    }
+    value & wrapping_sub(wrapping_shl_u64(1, wrapping_u32(bits)), 1)
+}
+
+// Whether two byte strings are equal.
+pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The bytes a run of hexadecimal digit pairs spells, for tests.
+pub fn bytes_from_hex(in hex: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let count = hex.as_bytes().len();
+    let mut i: u64 = 0;
+    while wrapping_add(i, 1) < count {
+        let high = hex_value(widen_u64(hex.as_bytes().try_get(i).unwrap_or(0)));
+        let low = hex_value(widen_u64(hex.as_bytes().try_get(wrapping_add(i, 1)).unwrap_or(0)));
+        r#out.push(wrapping_u8(wrapping_add(wrapping_shl_u64(high, NIBBLE_BITS), low)));
+        i = wrapping_add(i, 2);
+    }
+    r#out
+}
+
+const ASCII_ZERO: u64 = 0x30;
+const ASCII_LOWER_A: u64 = 0x61;
+const DECIMAL_DIGITS: u64 = 10;
+const NIBBLE_BITS: u32 = 4;
+
+fn hex_value(digit: u64) -> u64 {
+    if digit >= ASCII_LOWER_A {
+        wrapping_add(wrapping_sub(digit, ASCII_LOWER_A), DECIMAL_DIGITS)
+    } else {
+        wrapping_sub(digit, ASCII_ZERO)
+    }
+}

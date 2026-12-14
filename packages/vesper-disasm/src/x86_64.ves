@@ -1,0 +1,2405 @@
+// One x86-64 instruction decoded and written in the notation of
+// Cranelift's machine listing: AT&T operand order and size suffixes as
+// cranelift-assembler-x64 (and capstone) write them, `$0x` immediates
+// sign-extended to the operand size, and capstone's displacements.
+//
+// The decoder reads legacy prefixes, REX, two- and three-byte VEX, the
+// one-byte, 0F, 0F38 and 0F3A opcode maps, ModRM, SIB, displacement and
+// immediate. It covers what @vesper/native-backend and Cranelift emit:
+// general-purpose integer instructions, SSE through SSE4.1, AVX forms of
+// those, FMA and BMI. A byte sequence it does not know is reported as
+// not decoded.
+
+use self::text::{
+    is_negative, low_bits, negate, put, put_bare_hex, put_decimal, put_hex, put_signed_decimal,
+    put_justified, put_offset, same, sign_extend, bytes_from_hex
+};
+
+// What an instruction does to control flow, for the listing's labels.
+pub const KIND_PLAIN: u64 = 0;
+// A direct unconditional jump to `target`.
+pub const KIND_JUMP: u64 = 1;
+// A direct conditional jump to `target` that otherwise falls through.
+pub const KIND_BRANCH: u64 = 2;
+// A direct call of `target`.
+pub const KIND_CALL: u64 = 3;
+// A return, an indirect jump or a trap: no fall-through.
+pub const KIND_END: u64 = 4;
+// Bytes that do not decode.
+pub const KIND_INVALID: u64 = 5;
+
+// One decoded instruction. `text` has no target operand: the listing
+// writes the label of a jump or the offset of a call.
+pub struct Decoded {
+    pub length: u64,
+    pub kind: u64,
+    pub target: u64,
+    // What the instruction reads next to the code, by its address: a
+    // constant (DATA_CONSTANT) or the start of a jump table (DATA_TABLE).
+    pub data_kind: u64,
+    pub data: u64,
+    pub text: ChunkSeq[u8],
+}
+
+pub const DATA_NONE: u64 = 0;
+pub const DATA_CONSTANT: u64 = 1;
+pub const DATA_TABLE: u64 = 2;
+
+// The longest x86-64 instruction.
+const MAX_INSTRUCTION_BYTES: u64 = 15;
+// Cranelift's `ljustify` width for a jump's mnemonic.
+const JUMP_MNEMONIC_WIDTH: u64 = 7;
+
+// Prefix bytes.
+const OPERAND_SIZE_PREFIX: u64 = 0x66;
+const ADDRESS_SIZE_PREFIX: u64 = 0x67;
+const REP_PREFIX: u64 = 0xf3;
+const REPNE_PREFIX: u64 = 0xf2;
+const LOCK_PREFIX: u64 = 0xf0;
+const SEGMENT_CS: u64 = 0x2e;
+const SEGMENT_SS: u64 = 0x36;
+const SEGMENT_DS: u64 = 0x3e;
+const SEGMENT_ES: u64 = 0x26;
+const SEGMENT_FS: u64 = 0x64;
+const SEGMENT_GS: u64 = 0x65;
+const REX_HIGH_NIBBLE: u64 = 0x40;
+const HIGH_NIBBLE_MASK: u64 = 0xf0;
+const REX_W: u64 = 0x08;
+const REX_R: u64 = 0x04;
+const REX_X: u64 = 0x02;
+const REX_B: u64 = 0x01;
+const TWO_BYTE_ESCAPE: u64 = 0x0f;
+const ESCAPE_0F38: u64 = 0x38;
+const ESCAPE_0F3A: u64 = 0x3a;
+const VEX3: u64 = 0xc4;
+const VEX2: u64 = 0xc5;
+
+// VEX fields. R, X, B and vvvv are stored inverted.
+const VEX_R_BIT: u64 = 0x80;
+const VEX_X_BIT: u64 = 0x40;
+const VEX_B_BIT: u64 = 0x20;
+const VEX_MAP_MASK: u64 = 0x1f;
+const VEX_W_BIT: u64 = 0x80;
+const VEX_VVVV_SHIFT: u32 = 3;
+const VEX_VVVV_MASK: u64 = 0x0f;
+const VEX_L_BIT: u64 = 0x04;
+const VEX_PP_MASK: u64 = 0x03;
+const VEX_PP_66: u64 = 1;
+const VEX_PP_F3: u64 = 2;
+const VEX_PP_F2: u64 = 3;
+
+// Opcode maps.
+const MAP_ONE_BYTE: u64 = 0;
+const MAP_0F: u64 = 1;
+const MAP_0F38: u64 = 2;
+const MAP_0F3A: u64 = 3;
+
+// ModRM and SIB fields.
+const MOD_SHIFT: u32 = 6;
+const REG_SHIFT: u32 = 3;
+const FIELD_MASK: u64 = 0x07;
+const MOD_MEMORY: u64 = 0;
+const MOD_DISP8: u64 = 1;
+const MOD_DISP32: u64 = 2;
+const MOD_REGISTER: u64 = 3;
+const RM_SIB: u64 = 4;
+const RM_RIP_OR_DISP32: u64 = 5;
+const SIB_NO_INDEX: u64 = 4;
+const SIB_NO_BASE: u64 = 5;
+const HIGH_REGISTER: u64 = 8;
+
+// Operand sizes in bytes.
+const BYTE: u64 = 1;
+const WORD: u64 = 2;
+const DWORD: u64 = 4;
+const QWORD: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+
+// Register numbers.
+const RAX: u64 = 0;
+const RCX: u64 = 1;
+const FIRST_HIGH_BYTE_REGISTER: u64 = 4;
+
+pub fn decode_x86_64(in code: Slice[u8], start: u64) -> Decoded {
+    let mut s = State {
+        start: start,
+        at: start,
+        ok: true,
+        operand16: false,
+        rep: false,
+        repne: false,
+        lock: false,
+        segment: 0,
+        rex: false,
+        w: false,
+        r: 0,
+        x: 0,
+        b: 0,
+        vex: false,
+        vex_l: false,
+        vvvv: 0,
+        kind: KIND_PLAIN,
+        target: 0,
+        data_kind: DATA_NONE,
+        data_disp: 0,
+        text: ChunkSeq::new[u8](),
+    };
+    let decoded = decode(in code, inout s);
+    let length = wrapping_sub(s.at, start);
+    if !decoded || !s.ok || length > MAX_INSTRUCTION_BYTES {
+        return invalid();
+    }
+    Decoded {
+        length: length,
+        kind: s.kind,
+        target: s.target,
+        data_kind: s.data_kind,
+        data: wrapping_add(s.at, s.data_disp),
+        text: s.text,
+    }
+}
+
+// A byte that does not start an instruction.
+pub fn invalid() -> Decoded {
+    Decoded {
+        length: 1,
+        kind: KIND_INVALID,
+        target: 0,
+        data_kind: DATA_NONE,
+        data: 0,
+        text: ChunkSeq::new[u8]()
+    }
+}
+
+struct State {
+    start: u64,
+    at: u64,
+    ok: bool,
+    operand16: bool,
+    rep: bool,
+    repne: bool,
+    lock: bool,
+    segment: u64,
+    rex: bool,
+    w: bool,
+    r: u64,
+    x: u64,
+    b: u64,
+    vex: bool,
+    vex_l: bool,
+    vvvv: u64,
+    kind: u64,
+    target: u64,
+    // A %rip-relative operand, by its displacement from the next
+    // instruction.
+    data_kind: u64,
+    data_disp: u64,
+    text: ChunkSeq[u8],
+}
+
+// A ModRM operand: a register, or memory as base + index * scale + disp.
+struct ModRm {
+    reg: u64,
+    extension: u64,
+    memory: bool,
+    rm: u64,
+    has_base: bool,
+    base: u64,
+    has_index: bool,
+    index: u64,
+    scale: u64,
+    disp: u64,
+    rip: bool,
+}
+
+fn next(in code: Slice[u8], inout s: State) -> u64 {
+    match code.try_get(s.at) {
+        Option::Some(v) => {
+            s.at = wrapping_add(s.at, 1);
+            widen_u64(v)
+        },
+        Option::None => {
+            s.ok = false;
+            0
+        },
+    }
+}
+
+fn peek(in code: Slice[u8], at: u64) -> u64 {
+    match code.try_get(at) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+// A little-endian immediate of `bytes` bytes.
+fn immediate(in code: Slice[u8], inout s: State, bytes: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..bytes {
+        let byte = next(in code, inout s);
+        value = value | wrapping_shl_u64(byte, wrapping_u32(wrapping_mul(i, BITS_PER_BYTE)));
+    }
+    value
+}
+
+fn decode(in code: Slice[u8], inout s: State) -> bool {
+    loop {
+        let byte = peek(in code, s.at);
+        if byte == OPERAND_SIZE_PREFIX {
+            s.operand16 = true;
+        } else if byte == REP_PREFIX {
+            s.rep = true;
+        } else if byte == REPNE_PREFIX {
+            s.repne = true;
+        } else if byte == LOCK_PREFIX {
+            s.lock = true;
+        } else if byte == SEGMENT_FS || byte == SEGMENT_GS {
+            s.segment = byte;
+        } else if byte == SEGMENT_CS
+            || byte == SEGMENT_SS
+            || byte == SEGMENT_DS
+            || byte == SEGMENT_ES
+        {} else if byte == ADDRESS_SIZE_PREFIX {
+            return false;
+        } else {
+            break;
+        }
+        s.at = wrapping_add(s.at, 1);
+        if wrapping_sub(s.at, s.start) >= MAX_INSTRUCTION_BYTES {
+            return false;
+        }
+    }
+    let mut op = next(in code, inout s);
+    if (op & HIGH_NIBBLE_MASK) == REX_HIGH_NIBBLE {
+        s.rex = true;
+        s.w = (op & REX_W) != 0;
+        s.r = if (op & REX_R) != 0 { HIGH_REGISTER } else { 0 };
+        s.x = if (op & REX_X) != 0 { HIGH_REGISTER } else { 0 };
+        s.b = if (op & REX_B) != 0 { HIGH_REGISTER } else { 0 };
+        op = next(in code, inout s);
+    }
+    if op == VEX3 || op == VEX2 {
+        if s.rex || s.operand16 || s.rep || s.repne || s.lock {
+            return false;
+        }
+        s.vex = true;
+        let first = next(in code, inout s);
+        s.r = if (first & VEX_R_BIT) == 0 {
+            HIGH_REGISTER
+        } else {
+            0
+        };
+        let mut map = MAP_0F;
+        let mut last = first;
+        if op == VEX3 {
+            s.x = if (first & VEX_X_BIT) == 0 {
+                HIGH_REGISTER
+            } else {
+                0
+            };
+            s.b = if (first & VEX_B_BIT) == 0 {
+                HIGH_REGISTER
+            } else {
+                0
+            };
+            map = first & VEX_MAP_MASK;
+            last = next(in code, inout s);
+            s.w = (last & VEX_W_BIT) != 0;
+        }
+        s.vvvv = (wrapping_shr_u64(last, VEX_VVVV_SHIFT) & VEX_VVVV_MASK) ^ VEX_VVVV_MASK;
+        s.vex_l = (last & VEX_L_BIT) != 0;
+        let pp = last & VEX_PP_MASK;
+        s.operand16 = pp == VEX_PP_66;
+        s.rep = pp == VEX_PP_F3;
+        s.repne = pp == VEX_PP_F2;
+        let opcode = next(in code, inout s);
+        return match map {
+            MAP_0F => two_byte(in code, inout s, opcode),
+            MAP_0F38 => map_0f38(in code, inout s, opcode),
+            MAP_0F3A => map_0f3a(in code, inout s, opcode),
+            _ => false,
+        };
+    }
+    if op == TWO_BYTE_ESCAPE {
+        let second = next(in code, inout s);
+        if second == ESCAPE_0F38 {
+            let opcode = next(in code, inout s);
+            return map_0f38(in code, inout s, opcode);
+        }
+        if second == ESCAPE_0F3A {
+            let opcode = next(in code, inout s);
+            return map_0f3a(in code, inout s, opcode);
+        }
+        return two_byte(in code, inout s, second);
+    }
+    one_byte(in code, inout s, op)
+}
+
+fn read_modrm(in code: Slice[u8], inout s: State) -> ModRm {
+    let byte = next(in code, inout s);
+    let mode = wrapping_shr_u64(byte, MOD_SHIFT);
+    let field = wrapping_shr_u64(byte, REG_SHIFT) & FIELD_MASK;
+    let low = byte & FIELD_MASK;
+    let mut m = ModRm {
+        reg: field | s.r,
+        extension: field,
+        memory: mode != MOD_REGISTER,
+        rm: low | s.b,
+        has_base: true,
+        base: low | s.b,
+        has_index: false,
+        index: 0,
+        scale: 1,
+        disp: 0,
+        rip: false,
+    };
+    if mode == MOD_REGISTER {
+        return m;
+    }
+    if low == RM_SIB {
+        let sib = next(in code, inout s);
+        let index = (wrapping_shr_u64(sib, REG_SHIFT) & FIELD_MASK) | s.x;
+        let base = sib & FIELD_MASK;
+        m.scale = wrapping_shl_u64(1, wrapping_u32(wrapping_shr_u64(sib, MOD_SHIFT)));
+        if index != SIB_NO_INDEX {
+            m.has_index = true;
+            m.index = index;
+        }
+        if base == SIB_NO_BASE && mode == MOD_MEMORY {
+            m.has_base = false;
+            m.disp = sign_extend(immediate(in code, inout s, DWORD), DWORD * BITS_PER_BYTE);
+            return m;
+        }
+        m.base = base | s.b;
+    } else if low == RM_RIP_OR_DISP32 && mode == MOD_MEMORY {
+        m.has_base = false;
+        m.rip = true;
+        m.disp = sign_extend(immediate(in code, inout s, DWORD), DWORD * BITS_PER_BYTE);
+        return m;
+    }
+    if mode == MOD_DISP8 {
+        m.disp = sign_extend(immediate(in code, inout s, BYTE), BYTE * BITS_PER_BYTE);
+    } else if mode == MOD_DISP32 {
+        m.disp = sign_extend(immediate(in code, inout s, DWORD), DWORD * BITS_PER_BYTE);
+    }
+    m
+}
+
+// ------------------------------------------------------------- operands
+
+fn gpr_name(reg: u64, size: u64, rex: bool) -> Str {
+    if size == QWORD {
+        return match reg {
+            0 => "%rax",
+            1 => "%rcx",
+            2 => "%rdx",
+            3 => "%rbx",
+            4 => "%rsp",
+            5 => "%rbp",
+            6 => "%rsi",
+            7 => "%rdi",
+            8 => "%r8",
+            9 => "%r9",
+            10 => "%r10",
+            11 => "%r11",
+            12 => "%r12",
+            13 => "%r13",
+            14 => "%r14",
+            _ => "%r15",
+        };
+    }
+    if size == DWORD {
+        return match reg {
+            0 => "%eax",
+            1 => "%ecx",
+            2 => "%edx",
+            3 => "%ebx",
+            4 => "%esp",
+            5 => "%ebp",
+            6 => "%esi",
+            7 => "%edi",
+            8 => "%r8d",
+            9 => "%r9d",
+            10 => "%r10d",
+            11 => "%r11d",
+            12 => "%r12d",
+            13 => "%r13d",
+            14 => "%r14d",
+            _ => "%r15d",
+        };
+    }
+    if size == WORD {
+        return match reg {
+            0 => "%ax",
+            1 => "%cx",
+            2 => "%dx",
+            3 => "%bx",
+            4 => "%sp",
+            5 => "%bp",
+            6 => "%si",
+            7 => "%di",
+            8 => "%r8w",
+            9 => "%r9w",
+            10 => "%r10w",
+            11 => "%r11w",
+            12 => "%r12w",
+            13 => "%r13w",
+            14 => "%r14w",
+            _ => "%r15w",
+        };
+    }
+    if !rex && reg >= FIRST_HIGH_BYTE_REGISTER && reg < HIGH_REGISTER {
+        return match reg {
+            4 => "%ah",
+            5 => "%ch",
+            6 => "%dh",
+            _ => "%bh",
+        };
+    }
+    match reg {
+        0 => "%al",
+        1 => "%cl",
+        2 => "%dl",
+        3 => "%bl",
+        4 => "%spl",
+        5 => "%bpl",
+        6 => "%sil",
+        7 => "%dil",
+        8 => "%r8b",
+        9 => "%r9b",
+        10 => "%r10b",
+        11 => "%r11b",
+        12 => "%r12b",
+        13 => "%r13b",
+        14 => "%r14b",
+        _ => "%r15b",
+    }
+}
+
+fn gpr(inout s: State, reg: u64, size: u64) {
+    let rex = s.rex;
+    put(inout s.text, in gpr_name(reg, size, rex));
+}
+
+fn vector(inout s: State, reg: u64) {
+    if s.vex_l {
+        put(inout s.text, "%ymm");
+    } else {
+        put(inout s.text, "%xmm");
+    }
+    put_decimal(inout s.text, reg);
+}
+
+fn xmm(inout s: State, reg: u64) {
+    put(inout s.text, "%xmm");
+    put_decimal(inout s.text, reg);
+}
+
+fn memory(inout s: State, in m: ModRm) {
+    if m.rip {
+        s.data_kind = DATA_CONSTANT;
+        s.data_disp = m.disp;
+    }
+    if s.segment == SEGMENT_FS {
+        put(inout s.text, "%fs:");
+    } else if s.segment == SEGMENT_GS {
+        put(inout s.text, "%gs:");
+    }
+    if !m.has_base && !m.has_index && !m.rip {
+        put_hex(inout s.text, m.disp);
+        return;
+    }
+    if m.rip {
+        // Cranelift prints a constant's address before the constant has a
+        // place, so with no displacement.
+        put(inout s.text, "(%rip)");
+        return;
+    }
+    put_offset(inout s.text, m.disp);
+    put(inout s.text, "(");
+    if m.has_base {
+        gpr(inout s, m.base, QWORD);
+    }
+    if m.has_index {
+        put(inout s.text, ", ");
+        gpr(inout s, m.index, QWORD);
+        if m.scale > 1 {
+            put(inout s.text, ", ");
+            put_decimal(inout s.text, m.scale);
+        }
+    }
+    put(inout s.text, ")");
+}
+
+// A memory operand as Cranelift's own `Amode` prints it, for the few
+// instructions it prints itself, such as `call *321(%rsi,%rcx,8)`: a
+// signed decimal displacement, no spaces, and the scale always.
+fn legacy_memory(inout s: State, in m: ModRm) {
+    put_signed_decimal(inout s.text, m.disp);
+    put(inout s.text, "(");
+    if m.rip {
+        put(inout s.text, "%rip");
+    } else if m.has_base {
+        gpr(inout s, m.base, QWORD);
+    }
+    if m.has_index {
+        put(inout s.text, ",");
+        gpr(inout s, m.index, QWORD);
+        put(inout s.text, ",");
+        put_decimal(inout s.text, m.scale);
+    }
+    put(inout s.text, ")");
+}
+
+// A general-purpose register or memory operand.
+fn rm(inout s: State, in m: ModRm, size: u64) {
+    if m.memory {
+        memory(inout s, in m);
+    } else {
+        gpr(inout s, m.rm, size);
+    }
+}
+
+// A vector register or memory operand.
+fn vrm(inout s: State, in m: ModRm) {
+    if m.memory {
+        memory(inout s, in m);
+    } else {
+        vector(inout s, m.rm);
+    }
+}
+
+fn comma(inout s: State) {
+    put(inout s.text, ", ");
+}
+
+fn imm(inout s: State, value: u64, size: u64) {
+    put(inout s.text, "$");
+    put_hex(inout s.text, low_bits(value, wrapping_mul(size, BITS_PER_BYTE)));
+}
+
+fn suffix(size: u64) -> Str {
+    match size {
+        1 => "b",
+        2 => "w",
+        4 => "l",
+        _ => "q",
+    }
+}
+
+// The general-purpose operand size: REX.W, else 66, else 32 bits.
+fn operand_size(in s: State) -> u64 {
+    if s.w {
+        QWORD
+    } else if s.operand16 {
+        WORD
+    } else {
+        DWORD
+    }
+}
+
+fn mnemonic(inout s: State, in name: Str, size: u64) {
+    if s.lock {
+        put(inout s.text, "lock ");
+    }
+    put(inout s.text, in name);
+    put(inout s.text, in suffix(size));
+    put(inout s.text, " ");
+}
+
+fn plain(inout s: State, in name: Str) {
+    put(inout s.text, in name);
+}
+
+// Intel `op E, G`: AT&T `op G, E`.
+fn emit_eg(in code: Slice[u8], inout s: State, in name: Str, size: u64) -> ModRm {
+    let m = read_modrm(in code, inout s);
+    mnemonic(inout s, in name, size);
+    gpr(inout s, m.reg, size);
+    comma(inout s);
+    rm(inout s, in m, size);
+    m
+}
+
+// Intel `op G, E`: AT&T `op E, G`.
+fn emit_ge(in code: Slice[u8], inout s: State, in name: Str, size: u64) -> ModRm {
+    let m = read_modrm(in code, inout s);
+    mnemonic(inout s, in name, size);
+    rm(inout s, in m, size);
+    comma(inout s);
+    gpr(inout s, m.reg, size);
+    m
+}
+
+// The immediate of `size` bytes (4 for a 64-bit operand), sign-extended
+// to the operand.
+fn operand_immediate(in code: Slice[u8], inout s: State, size: u64) -> u64 {
+    if size == QWORD {
+        return sign_extend(immediate(in code, inout s, DWORD), DWORD * BITS_PER_BYTE);
+    }
+    immediate(in code, inout s, size)
+}
+
+fn imm8_extended(in code: Slice[u8], inout s: State) -> u64 {
+    sign_extend(immediate(in code, inout s, BYTE), BYTE * BITS_PER_BYTE)
+}
+
+fn relative_target(inout s: State, displacement: u64) {
+    s.target = wrapping_add(s.at, displacement);
+}
+
+// ---------------------------------------------------- condition codes
+
+// The condition as cranelift-assembler-x64 spells it in `setcc` and
+// `cmovcc`.
+fn condition(code: u64) -> Str {
+    match code {
+        0 => "o",
+        1 => "no",
+        2 => "b",
+        3 => "ae",
+        4 => "e",
+        5 => "ne",
+        6 => "be",
+        7 => "a",
+        8 => "s",
+        9 => "ns",
+        10 => "p",
+        11 => "np",
+        12 => "l",
+        13 => "ge",
+        14 => "le",
+        _ => "g",
+    }
+}
+
+// A conditional jump as Cranelift's `JmpCond` spells it (`CC`'s names).
+fn jump_name(code: u64) -> Str {
+    match code {
+        0 => "jo",
+        1 => "jno",
+        2 => "jb",
+        3 => "jnb",
+        4 => "jz",
+        5 => "jnz",
+        6 => "jbe",
+        7 => "jnbe",
+        8 => "js",
+        9 => "jns",
+        10 => "jp",
+        11 => "jnp",
+        12 => "jl",
+        13 => "jnl",
+        14 => "jle",
+        _ => "jnle",
+    }
+}
+
+fn alu_name(index: u64) -> Str {
+    match index {
+        0 => "add",
+        1 => "or",
+        2 => "adc",
+        3 => "sbb",
+        4 => "and",
+        5 => "sub",
+        6 => "xor",
+        _ => "cmp",
+    }
+}
+
+fn shift_name(index: u64) -> Str {
+    match index {
+        0 => "rol",
+        1 => "ror",
+        2 => "rcl",
+        3 => "rcr",
+        4 => "shl",
+        5 => "shr",
+        6 => "shl",
+        _ => "sar",
+    }
+}
+
+// --------------------------------------------------------- one-byte map
+
+const ALU_OPCODES_END: u64 = 0x40;
+const ALU_FORM_MASK: u64 = 0x07;
+const ALU_FORM_EB_GB: u64 = 0;
+const ALU_FORM_EV_GV: u64 = 1;
+const ALU_FORM_GB_EB: u64 = 2;
+const ALU_FORM_GV_EV: u64 = 3;
+const ALU_FORM_AL_IB: u64 = 4;
+const ALU_FORM_EAX_IZ: u64 = 5;
+const ALU_INDEX_SHIFT: u32 = 3;
+const PUSH_REGISTER: u64 = 0x50;
+const POP_REGISTER: u64 = 0x58;
+const REGISTER_IN_OPCODE_MASK: u64 = 0xf8;
+const MOVSXD: u64 = 0x63;
+const PUSH_IMM32: u64 = 0x68;
+const IMUL_IMM32: u64 = 0x69;
+const PUSH_IMM8: u64 = 0x6a;
+const IMUL_IMM8: u64 = 0x6b;
+const JCC_SHORT: u64 = 0x70;
+const CONDITION_MASK: u64 = 0x0f;
+const GROUP1_IB: u64 = 0x80;
+const GROUP1_IZ: u64 = 0x81;
+const GROUP1_IB_EXTENDED: u64 = 0x83;
+const TEST_EB_GB: u64 = 0x84;
+const TEST_EV_GV: u64 = 0x85;
+const XCHG_EB_GB: u64 = 0x86;
+const XCHG_EV_GV: u64 = 0x87;
+const MOV_EB_GB: u64 = 0x88;
+const MOV_EV_GV: u64 = 0x89;
+const MOV_GB_EB: u64 = 0x8a;
+const MOV_GV_EV: u64 = 0x8b;
+const LEA: u64 = 0x8d;
+const POP_EV: u64 = 0x8f;
+const NOP: u64 = 0x90;
+const XCHG_ACCUMULATOR: u64 = 0x90;
+const CONVERT_ACCUMULATOR: u64 = 0x98;
+const CONVERT_TO_DOUBLE: u64 = 0x99;
+const TEST_AL_IB: u64 = 0xa8;
+const TEST_EAX_IZ: u64 = 0xa9;
+const MOV_R8_IB: u64 = 0xb0;
+const MOV_R_IV: u64 = 0xb8;
+const SHIFT_EB_IB: u64 = 0xc0;
+const SHIFT_EV_IB: u64 = 0xc1;
+const RET_IW: u64 = 0xc2;
+const RET: u64 = 0xc3;
+const MOV_EB_IB: u64 = 0xc6;
+const MOV_EV_IZ: u64 = 0xc7;
+const LEAVE: u64 = 0xc9;
+const INT3: u64 = 0xcc;
+const SHIFT_EB_1: u64 = 0xd0;
+const SHIFT_EV_1: u64 = 0xd1;
+const SHIFT_EB_CL: u64 = 0xd2;
+const SHIFT_EV_CL: u64 = 0xd3;
+const CALL_REL32: u64 = 0xe8;
+const JMP_REL32: u64 = 0xe9;
+const JMP_REL8: u64 = 0xeb;
+const HLT: u64 = 0xf4;
+const GROUP3_EB: u64 = 0xf6;
+const GROUP3_EV: u64 = 0xf7;
+const GROUP4: u64 = 0xfe;
+const GROUP5: u64 = 0xff;
+
+fn one_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
+    if op < ALU_OPCODES_END && (op & ALU_FORM_MASK) <= ALU_FORM_EAX_IZ {
+        let name = alu_name(wrapping_shr_u64(op, ALU_INDEX_SHIFT));
+        let form = op & ALU_FORM_MASK;
+        let size = operand_size(in s);
+        if form == ALU_FORM_EB_GB {
+            emit_eg(in code, inout s, in name, BYTE);
+        } else if form == ALU_FORM_EV_GV {
+            emit_eg(in code, inout s, in name, size);
+        } else if form == ALU_FORM_GB_EB {
+            emit_ge(in code, inout s, in name, BYTE);
+        } else if form == ALU_FORM_GV_EV {
+            emit_ge(in code, inout s, in name, size);
+        } else if form == ALU_FORM_AL_IB {
+            let value = immediate(in code, inout s, BYTE);
+            mnemonic(inout s, in name, BYTE);
+            imm(inout s, value, BYTE);
+            comma(inout s);
+            gpr(inout s, RAX, BYTE);
+        } else {
+            let value = operand_immediate(in code, inout s, size);
+            mnemonic(inout s, in name, size);
+            imm(inout s, value, size);
+            comma(inout s);
+            gpr(inout s, RAX, size);
+        }
+        return true;
+    }
+    let row = op & REGISTER_IN_OPCODE_MASK;
+    if row == PUSH_REGISTER || row == POP_REGISTER {
+        let size = if s.operand16 { WORD } else { QWORD };
+        let name = if row == PUSH_REGISTER { "push" } else { "pop" };
+        mnemonic(inout s, in name, size);
+        gpr(inout s, (op & FIELD_MASK) | s.b, size);
+        return true;
+    }
+    // 0x90 to 0x97 exchange a register with the accumulator; 0x90 alone,
+    // with no REX.B, is `nop`.
+    if row == XCHG_ACCUMULATOR && (op != NOP || s.b != 0) {
+        let size = operand_size(in s);
+        mnemonic(inout s, "xchg", size);
+        gpr(inout s, (op & FIELD_MASK) | s.b, size);
+        comma(inout s);
+        gpr(inout s, RAX, size);
+        return true;
+    }
+    if (op & HIGH_NIBBLE_MASK) == JCC_SHORT {
+        let displacement = imm8_extended(in code, inout s);
+        relative_target(inout s, displacement);
+        s.kind = KIND_BRANCH;
+        put_justified(inout s.text, in jump_name(op & CONDITION_MASK), JUMP_MNEMONIC_WIDTH);
+        return true;
+    }
+    if row == MOV_R8_IB {
+        let value = immediate(in code, inout s, BYTE);
+        mnemonic(inout s, "mov", BYTE);
+        imm(inout s, value, BYTE);
+        comma(inout s);
+        gpr(inout s, (op & FIELD_MASK) | s.b, BYTE);
+        return true;
+    }
+    if row == MOV_R_IV {
+        let reg = (op & FIELD_MASK) | s.b;
+        if s.w {
+            let value = immediate(in code, inout s, QWORD);
+            plain(inout s, "movabsq ");
+            imm(inout s, value, QWORD);
+        } else {
+            let size = operand_size(in s);
+            let value = immediate(in code, inout s, size);
+            mnemonic(inout s, "mov", size);
+            imm(inout s, value, size);
+        }
+        comma(inout s);
+        gpr(inout s, reg, operand_size(in s));
+        return true;
+    }
+    match op {
+        MOVSXD => {
+            let m = read_modrm(in code, inout s);
+            plain(inout s, if s.w { "movslq " } else { "movsll " });
+            rm(inout s, in m, DWORD);
+            comma(inout s);
+            gpr(inout s, m.reg, operand_size(in s));
+        },
+        PUSH_IMM32 => {
+            let value = sign_extend(immediate(in code, inout s, DWORD), DWORD * BITS_PER_BYTE);
+            mnemonic(inout s, "push", QWORD);
+            imm(inout s, value, QWORD);
+        },
+        PUSH_IMM8 => {
+            let value = imm8_extended(in code, inout s);
+            mnemonic(inout s, "push", QWORD);
+            imm(inout s, value, QWORD);
+        },
+        IMUL_IMM32 | IMUL_IMM8 => {
+            let size = operand_size(in s);
+            let m = read_modrm(in code, inout s);
+            let value = if op == IMUL_IMM8 {
+                imm8_extended(in code, inout s)
+            } else {
+                operand_immediate(in code, inout s, size)
+            };
+            mnemonic(inout s, "imul", size);
+            imm(inout s, value, size);
+            comma(inout s);
+            rm(inout s, in m, size);
+            comma(inout s);
+            gpr(inout s, m.reg, size);
+        },
+        GROUP1_IB | GROUP1_IZ | GROUP1_IB_EXTENDED => {
+            let size = if op == GROUP1_IB {
+                BYTE
+            } else {
+                operand_size(in s)
+            };
+            let m = read_modrm(in code, inout s);
+            let value = if op == GROUP1_IZ {
+                operand_immediate(in code, inout s, size)
+            } else if op == GROUP1_IB {
+                immediate(in code, inout s, BYTE)
+            } else {
+                imm8_extended(in code, inout s)
+            };
+            mnemonic(inout s, in alu_name(m.extension), size);
+            imm(inout s, value, size);
+            comma(inout s);
+            rm(inout s, in m, size);
+        },
+        TEST_EB_GB => {
+            emit_eg(in code, inout s, "test", BYTE);
+        },
+        TEST_EV_GV => {
+            emit_eg(in code, inout s, "test", operand_size(in s));
+        },
+        XCHG_EB_GB => {
+            emit_eg(in code, inout s, "xchg", BYTE);
+        },
+        XCHG_EV_GV => {
+            emit_eg(in code, inout s, "xchg", operand_size(in s));
+        },
+        MOV_EB_GB => {
+            emit_eg(in code, inout s, "mov", BYTE);
+        },
+        MOV_EV_GV => {
+            emit_eg(in code, inout s, "mov", operand_size(in s));
+        },
+        MOV_GB_EB => {
+            emit_ge(in code, inout s, "mov", BYTE);
+        },
+        MOV_GV_EV => {
+            emit_ge(in code, inout s, "mov", operand_size(in s));
+        },
+        LEA => {
+            let m = emit_ge(in code, inout s, "lea", operand_size(in s));
+            if !m.memory {
+                return false;
+            }
+            // Cranelift takes a jump table's address this way.
+            if m.rip {
+                s.data_kind = DATA_TABLE;
+            }
+        },
+        POP_EV => {
+            let m = read_modrm(in code, inout s);
+            mnemonic(inout s, "pop", QWORD);
+            rm(inout s, in m, QWORD);
+        },
+        NOP => {
+            plain(inout s, if s.rep { "pause" } else { "nop" });
+        },
+        CONVERT_ACCUMULATOR => {
+            plain(
+                inout s,
+                if s.w {
+                    "cltq "
+                } else if s.operand16 {
+                    "cbtw "
+                } else {
+                    "cwtl "
+                }
+            );
+            let size = operand_size(in s);
+            implicit(inout s, REG_RAX, NO_REGISTER, size, false);
+        },
+        CONVERT_TO_DOUBLE => {
+            plain(
+                inout s,
+                if s.w {
+                    "cqto "
+                } else if s.operand16 {
+                    "cwtd "
+                } else {
+                    "cltd "
+                }
+            );
+            let size = operand_size(in s);
+            implicit(inout s, REG_RDX, REG_RAX, size, false);
+        },
+        TEST_AL_IB => {
+            let value = immediate(in code, inout s, BYTE);
+            mnemonic(inout s, "test", BYTE);
+            imm(inout s, value, BYTE);
+            comma(inout s);
+            gpr(inout s, RAX, BYTE);
+        },
+        TEST_EAX_IZ => {
+            let size = operand_size(in s);
+            let value = operand_immediate(in code, inout s, size);
+            mnemonic(inout s, "test", size);
+            imm(inout s, value, size);
+            comma(inout s);
+            gpr(inout s, RAX, size);
+        },
+        SHIFT_EB_IB | SHIFT_EV_IB | SHIFT_EB_1 | SHIFT_EV_1 | SHIFT_EB_CL | SHIFT_EV_CL => {
+            let byte_form = op == SHIFT_EB_IB || op == SHIFT_EB_1 || op == SHIFT_EB_CL;
+            let size = if byte_form { BYTE } else { operand_size(in s) };
+            let m = read_modrm(in code, inout s);
+            mnemonic(inout s, in shift_name(m.extension), size);
+            if op == SHIFT_EB_IB || op == SHIFT_EV_IB {
+                let value = immediate(in code, inout s, BYTE);
+                imm(inout s, value, BYTE);
+                comma(inout s);
+            } else if op == SHIFT_EB_CL || op == SHIFT_EV_CL {
+                gpr(inout s, RCX, BYTE);
+                comma(inout s);
+            }
+            rm(inout s, in m, size);
+        },
+        RET => {
+            plain(inout s, "retq");
+            s.kind = KIND_END;
+        },
+        RET_IW => {
+            let value = immediate(in code, inout s, WORD);
+            plain(inout s, "retq ");
+            imm(inout s, value, WORD);
+            s.kind = KIND_END;
+        },
+        MOV_EB_IB | MOV_EV_IZ => {
+            let size = if op == MOV_EB_IB {
+                BYTE
+            } else {
+                operand_size(in s)
+            };
+            let m = read_modrm(in code, inout s);
+            if m.extension != 0 {
+                return false;
+            }
+            let value = operand_immediate(in code, inout s, size);
+            mnemonic(inout s, "mov", size);
+            imm(inout s, value, size);
+            comma(inout s);
+            rm(inout s, in m, size);
+        },
+        LEAVE => {
+            plain(inout s, "leaveq");
+        },
+        INT3 => {
+            plain(inout s, "int3");
+            s.kind = KIND_END;
+        },
+        HLT => {
+            plain(inout s, "hlt");
+            s.kind = KIND_END;
+        },
+        CALL_REL32 => {
+            let displacement = sign_extend(
+                immediate(in code, inout s, DWORD),
+                DWORD * BITS_PER_BYTE
+            );
+            relative_target(inout s, displacement);
+            s.kind = KIND_CALL;
+            put_justified(inout s.text, "call", JUMP_MNEMONIC_WIDTH);
+        },
+        JMP_REL32 | JMP_REL8 => {
+            let displacement = if op == JMP_REL8 {
+                imm8_extended(in code, inout s)
+            } else {
+                sign_extend(immediate(in code, inout s, DWORD), DWORD * BITS_PER_BYTE)
+            };
+            relative_target(inout s, displacement);
+            s.kind = KIND_JUMP;
+            put_justified(inout s.text, "jmp", JUMP_MNEMONIC_WIDTH);
+        },
+        GROUP3_EB | GROUP3_EV => return group3(in code, inout s, op == GROUP3_EB),
+        GROUP4 | GROUP5 => return group5(in code, inout s, op == GROUP4),
+        _ => return false,
+    }
+    true
+}
+
+const GROUP3_TEST: u64 = 0;
+const GROUP3_TEST_ALIAS: u64 = 1;
+
+fn group3(in code: Slice[u8], inout s: State, byte_form: bool) -> bool {
+    let size = if byte_form { BYTE } else { operand_size(in s) };
+    let m = read_modrm(in code, inout s);
+    if m.extension == GROUP3_TEST || m.extension == GROUP3_TEST_ALIAS {
+        let value = operand_immediate(in code, inout s, size);
+        mnemonic(inout s, "test", size);
+        imm(inout s, value, size);
+        comma(inout s);
+        rm(inout s, in m, size);
+        return true;
+    }
+    let name = match m.extension {
+        2 => "not",
+        3 => "neg",
+        4 => "mul",
+        5 => "imul",
+        6 => "div",
+        _ => "idiv",
+    };
+    mnemonic(inout s, in name, size);
+    rm(inout s, in m, size);
+    let widening = m.extension >= GROUP3_MUL;
+    if widening && size == BYTE {
+        implicit(inout s, REG_RAX, NO_REGISTER, WORD, m.extension >= GROUP3_DIV);
+    } else if widening {
+        implicit(inout s, REG_RAX, REG_RDX, size, m.extension >= GROUP3_DIV);
+    }
+    true
+}
+
+const GROUP3_MUL: u64 = 4;
+const GROUP3_DIV: u64 = 6;
+const REG_RAX: u64 = 0;
+const REG_RCX: u64 = 1;
+const REG_RDX: u64 = 2;
+const REG_RBX: u64 = 3;
+const NO_REGISTER: u64 = 16;
+// Cranelift's code for the trap a division raises, division by zero.
+const DIVIDE_TRAP: u64 = 252;
+
+// Cranelift's assembler names the registers an instruction uses without
+// encoding them in a comment: `cqto  ;; implicit: %rdx, %rax`, and with a
+// division's trap, `idivq %r15 ;; implicit: %rax, %rdx, trap=252`.
+fn implicit(inout s: State, first: u64, second: u64, size: u64, trap: bool) {
+    put(inout s.text, " ;; implicit: ");
+    gpr(inout s, first, size);
+    if second != NO_REGISTER {
+        put(inout s.text, ", ");
+        gpr(inout s, second, size);
+    }
+    if trap {
+        put(inout s.text, ", trap=");
+        put_decimal(inout s.text, DIVIDE_TRAP);
+    }
+}
+
+const GROUP5_INC: u64 = 0;
+const GROUP5_DEC: u64 = 1;
+const GROUP5_CALL: u64 = 2;
+const GROUP5_JMP: u64 = 4;
+const GROUP5_PUSH: u64 = 6;
+
+fn group5(in code: Slice[u8], inout s: State, byte_form: bool) -> bool {
+    let size = if byte_form { BYTE } else { operand_size(in s) };
+    let m = read_modrm(in code, inout s);
+    if m.extension == GROUP5_INC || m.extension == GROUP5_DEC {
+        mnemonic(
+            inout s,
+            if m.extension == GROUP5_INC {
+                "inc"
+            } else {
+                "dec"
+            },
+            size
+        );
+        rm(inout s, in m, size);
+        return true;
+    }
+    if byte_form {
+        return false;
+    }
+    if m.extension == GROUP5_CALL || m.extension == GROUP5_JMP {
+        // Cranelift's `CallUnknown` and `JmpUnknown` spellings.
+        let name = if m.extension == GROUP5_CALL {
+            "call"
+        } else {
+            "jmp"
+        };
+        put_justified(inout s.text, in name, JUMP_MNEMONIC_WIDTH);
+        put(inout s.text, "*");
+        if m.memory {
+            legacy_memory(inout s, in m);
+        } else {
+            gpr(inout s, m.rm, QWORD);
+        }
+        if m.extension == GROUP5_JMP {
+            s.kind = KIND_END;
+        }
+        return true;
+    }
+    if m.extension == GROUP5_PUSH {
+        mnemonic(inout s, "push", QWORD);
+        rm(inout s, in m, QWORD);
+        return true;
+    }
+    false
+}
+
+// --------------------------------------------------------- vector forms
+
+// The suffix an SSE arithmetic opcode takes from its prefix.
+fn sse_suffix(in s: State) -> Str {
+    if s.rep {
+        "ss"
+    } else if s.repne {
+        "sd"
+    } else if s.operand16 {
+        "pd"
+    } else {
+        "ps"
+    }
+}
+
+fn scalar(in s: State) -> bool {
+    s.rep || s.repne
+}
+
+fn vector_mnemonic(inout s: State, in name: Str, in tail: Str) {
+    if s.vex {
+        put(inout s.text, "v");
+    }
+    put(inout s.text, in name);
+    put(inout s.text, in tail);
+    put(inout s.text, " ");
+}
+
+fn vvvv_operand(inout s: State, nds: bool) {
+    if s.vex && nds {
+        let reg = s.vvvv;
+        vector(inout s, reg);
+        comma(inout s);
+    }
+}
+
+// `op xmm/mem, [vvvv,] xmm`: a load form or a register operation.
+fn packed(in code: Slice[u8], inout s: State, in name: Str, in tail: Str, nds: bool) -> bool {
+    let m = read_modrm(in code, inout s);
+    vector_mnemonic(inout s, in name, in tail);
+    vrm(inout s, in m);
+    comma(inout s);
+    vvvv_operand(inout s, nds);
+    vector(inout s, m.reg);
+    true
+}
+
+// A conversion between lane widths, `op xmm/mem, xmm`: with VEX.L one of
+// its registers is a ymm register, the destination when the lanes widen
+// and the source when they narrow.
+fn packed_convert(in code: Slice[u8], inout s: State, in name: Str, widen: bool) -> bool {
+    let m = read_modrm(in code, inout s);
+    let wide = s.vex_l;
+    vector_mnemonic(inout s, in name, "");
+    s.vex_l = wide && !widen;
+    vrm(inout s, in m);
+    comma(inout s);
+    s.vex_l = wide && widen;
+    vector(inout s, m.reg);
+    s.vex_l = wide;
+    true
+}
+
+// `op xmm, xmm/mem`: a store form.
+fn packed_store(in code: Slice[u8], inout s: State, in name: Str, in tail: Str) -> bool {
+    let m = read_modrm(in code, inout s);
+    vector_mnemonic(inout s, in name, in tail);
+    vector(inout s, m.reg);
+    comma(inout s);
+    vrm(inout s, in m);
+    true
+}
+
+// `op $imm, xmm/mem, [vvvv,] xmm`.
+fn packed_imm(in code: Slice[u8], inout s: State, in name: Str, in tail: Str, nds: bool) -> bool {
+    let m = read_modrm(in code, inout s);
+    let value = immediate(in code, inout s, BYTE);
+    vector_mnemonic(inout s, in name, in tail);
+    imm(inout s, value, BYTE);
+    comma(inout s);
+    vrm(inout s, in m);
+    comma(inout s);
+    vvvv_operand(inout s, nds);
+    vector(inout s, m.reg);
+    true
+}
+
+// `op gpr/mem, [vvvv,] xmm` with the source's size in the mnemonic's
+// `l` or `q`, as `cvtsi2sdq`.
+fn from_gpr(in code: Slice[u8], inout s: State, in name: Str, sized: bool, nds: bool) -> bool {
+    let m = read_modrm(in code, inout s);
+    let size = if s.w { QWORD } else { DWORD };
+    if s.vex {
+        put(inout s.text, "v");
+    }
+    put(inout s.text, in name);
+    if sized {
+        put(inout s.text, in suffix(size));
+    }
+    put(inout s.text, " ");
+    rm(inout s, in m, size);
+    comma(inout s);
+    vvvv_operand(inout s, nds);
+    xmm(inout s, m.reg);
+    true
+}
+
+// `op xmm/mem, gpr`.
+fn to_gpr(in code: Slice[u8], inout s: State, in name: Str, size: u64) -> bool {
+    let m = read_modrm(in code, inout s);
+    vector_mnemonic(inout s, in name, "");
+    vrm(inout s, in m);
+    comma(inout s);
+    gpr(inout s, m.reg, size);
+    true
+}
+
+// --------------------------------------------------------------- 0F map
+
+const SYSCALL: u64 = 0x05;
+const UD2: u64 = 0x0b;
+const NOP_EV: u64 = 0x1f;
+const MOVU_LOAD: u64 = 0x10;
+const MOVU_STORE: u64 = 0x11;
+const UNPCKL: u64 = 0x14;
+const UNPCKH: u64 = 0x15;
+const MOVHPS_LOAD: u64 = 0x16;
+const MOVHPS_STORE: u64 = 0x17;
+const MOVA_LOAD: u64 = 0x28;
+const MOVA_STORE: u64 = 0x29;
+const CVTSI2S: u64 = 0x2a;
+const CVTTS2SI: u64 = 0x2c;
+const CVTS2SI: u64 = 0x2d;
+const UCOMIS: u64 = 0x2e;
+const COMIS: u64 = 0x2f;
+const CMOVCC: u64 = 0x40;
+const MOVMSK: u64 = 0x50;
+const SQRT: u64 = 0x51;
+const RSQRT: u64 = 0x52;
+const RCP: u64 = 0x53;
+const ANDP: u64 = 0x54;
+const ANDNP: u64 = 0x55;
+const ORP: u64 = 0x56;
+const XORP: u64 = 0x57;
+const ADD: u64 = 0x58;
+const MUL: u64 = 0x59;
+const CVT_PRECISION: u64 = 0x5a;
+const CVT_DQ: u64 = 0x5b;
+const SUB: u64 = 0x5c;
+const MIN: u64 = 0x5d;
+const DIV: u64 = 0x5e;
+const MAX: u64 = 0x5f;
+const PACKED_ROW_6: u64 = 0x60;
+const PACKED_ROW_6_LAST: u64 = 0x6d;
+const MOVD_TO_XMM: u64 = 0x6e;
+const MOVDQ_LOAD: u64 = 0x6f;
+const PSHUF: u64 = 0x70;
+const SHIFT_WORDS_IMM: u64 = 0x71;
+const SHIFT_DWORDS_IMM: u64 = 0x72;
+const SHIFT_QWORDS_IMM: u64 = 0x73;
+const PCMPEQB: u64 = 0x74;
+const PCMPEQW: u64 = 0x75;
+const PCMPEQD: u64 = 0x76;
+const MOVD_FROM_XMM: u64 = 0x7e;
+const MOVDQ_STORE: u64 = 0x7f;
+const JCC_NEAR: u64 = 0x80;
+const SETCC: u64 = 0x90;
+const CPUID: u64 = 0xa2;
+const BT_EV_GV: u64 = 0xa3;
+const SHLD_IB: u64 = 0xa4;
+const SHLD_CL: u64 = 0xa5;
+const BTS_EV_GV: u64 = 0xab;
+const SHRD_IB: u64 = 0xac;
+const SHRD_CL: u64 = 0xad;
+const FENCES: u64 = 0xae;
+const IMUL_GV_EV: u64 = 0xaf;
+const CMPXCHG_EB_GB: u64 = 0xb0;
+const CMPXCHG_EV_GV: u64 = 0xb1;
+const BTR_EV_GV: u64 = 0xb3;
+const MOVZB: u64 = 0xb6;
+const MOVZW: u64 = 0xb7;
+const POPCNT: u64 = 0xb8;
+const BT_GROUP_IB: u64 = 0xba;
+const BTC_EV_GV: u64 = 0xbb;
+const BSF: u64 = 0xbc;
+const BSR: u64 = 0xbd;
+const MOVSB: u64 = 0xbe;
+const MOVSW: u64 = 0xbf;
+const XADD_EB_GB: u64 = 0xc0;
+const XADD_EV_GV: u64 = 0xc1;
+const CMP_PACKED: u64 = 0xc2;
+const PINSRW: u64 = 0xc4;
+const PEXTRW: u64 = 0xc5;
+const SHUFP: u64 = 0xc6;
+const GROUP9: u64 = 0xc7;
+const BSWAP: u64 = 0xc8;
+const PACKED_ROW_D: u64 = 0xd0;
+const MOVQ_STORE: u64 = 0xd6;
+const PMOVMSKB: u64 = 0xd7;
+const CVT_PACKED_DQ: u64 = 0xe6;
+const MFENCE_MODRM_EXTENSION: u64 = 6;
+const LFENCE_MODRM_EXTENSION: u64 = 5;
+const SFENCE_MODRM_EXTENSION: u64 = 7;
+const CMPXCHG16B_EXTENSION: u64 = 1;
+
+fn two_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
+    if (op & HIGH_NIBBLE_MASK) == CMOVCC && !s.vex {
+        let cc = op & CONDITION_MASK;
+        let size = operand_size(in s);
+        let m = read_modrm(in code, inout s);
+        put(inout s.text, "cmov");
+        put(inout s.text, in condition(cc));
+        put(inout s.text, in suffix(size));
+        put(inout s.text, " ");
+        rm(inout s, in m, size);
+        comma(inout s);
+        gpr(inout s, m.reg, size);
+        return true;
+    }
+    if (op & HIGH_NIBBLE_MASK) == JCC_NEAR && !s.vex {
+        let displacement = sign_extend(immediate(in code, inout s, DWORD), DWORD * BITS_PER_BYTE);
+        relative_target(inout s, displacement);
+        s.kind = KIND_BRANCH;
+        put_justified(inout s.text, in jump_name(op & CONDITION_MASK), JUMP_MNEMONIC_WIDTH);
+        return true;
+    }
+    if (op & HIGH_NIBBLE_MASK) == SETCC && !s.vex {
+        let m = read_modrm(in code, inout s);
+        put(inout s.text, "set");
+        put(inout s.text, in condition(op & CONDITION_MASK));
+        put(inout s.text, " ");
+        rm(inout s, in m, BYTE);
+        return true;
+    }
+    if (op & REGISTER_IN_OPCODE_MASK) == BSWAP && !s.vex {
+        let size = if s.w { QWORD } else { DWORD };
+        mnemonic(inout s, "bswap", size);
+        gpr(inout s, (op & FIELD_MASK) | s.b, size);
+        return true;
+    }
+    if op >= PACKED_ROW_6 && op <= PACKED_ROW_6_LAST {
+        if !s.operand16 {
+            return false;
+        }
+        let name = match op {
+            0x60 => "punpcklbw",
+            0x61 => "punpcklwd",
+            0x62 => "punpckldq",
+            0x63 => "packsswb",
+            0x64 => "pcmpgtb",
+            0x65 => "pcmpgtw",
+            0x66 => "pcmpgtd",
+            0x67 => "packuswb",
+            0x68 => "punpckhbw",
+            0x69 => "punpckhwd",
+            0x6a => "punpckhdq",
+            0x6b => "packssdw",
+            0x6c => "punpcklqdq",
+            _ => "punpckhqdq",
+        };
+        return packed(in code, inout s, in name, "", true);
+    }
+    if op > PACKED_ROW_D && op != MOVQ_STORE && op != PMOVMSKB && op != CVT_PACKED_DQ {
+        return packed_integer(in code, inout s, op);
+    }
+    match op {
+        SYSCALL => plain(inout s, "syscall"),
+        UD2 => {
+            plain(inout s, "ud2");
+            s.kind = KIND_END;
+        },
+        NOP_EV => {
+            let size = if s.operand16 { WORD } else { DWORD };
+            let m = read_modrm(in code, inout s);
+            mnemonic(inout s, "nop", size);
+            rm(inout s, in m, size);
+        },
+        MOVU_LOAD | MOVU_STORE => {
+            let name = if s.rep {
+                "movss"
+            } else if s.repne {
+                "movsd"
+            } else if s.operand16 {
+                "movupd"
+            } else {
+                "movups"
+            };
+            if scalar(in s) {
+                let m = read_modrm(in code, inout s);
+                vector_mnemonic(inout s, in name, "");
+                // Between registers the VEX forms merge with vvvv.
+                if op == MOVU_LOAD {
+                    vrm(inout s, in m);
+                    comma(inout s);
+                    vvvv_operand(inout s, !m.memory);
+                    vector(inout s, m.reg);
+                } else {
+                    vector(inout s, m.reg);
+                    comma(inout s);
+                    vvvv_operand(inout s, !m.memory);
+                    vrm(inout s, in m);
+                }
+                return true;
+            }
+            if op == MOVU_LOAD {
+                return packed(in code, inout s, in name, "", false);
+            }
+            return packed_store(in code, inout s, in name, "");
+        },
+        UNPCKL => {
+            return packed(in code, inout s, "unpckl", in sse_suffix(in s), true);
+        },
+        UNPCKH => {
+            return packed(in code, inout s, "unpckh", in sse_suffix(in s), true);
+        },
+        MOVHPS_LOAD => {
+            let m = read_modrm(in code, inout s);
+            let name = if !m.memory {
+                "movlhps"
+            } else if s.operand16 {
+                "movhpd"
+            } else {
+                "movhps"
+            };
+            vector_mnemonic(inout s, in name, "");
+            vrm(inout s, in m);
+            comma(inout s);
+            vvvv_operand(inout s, true);
+            vector(inout s, m.reg);
+        },
+        MOVHPS_STORE => {
+            return packed_store(
+                in code,
+                inout s,
+                if s.operand16 { "movhpd" } else { "movhps" },
+                ""
+            );
+        },
+        MOVA_LOAD => {
+            return packed(
+                in code,
+                inout s,
+                if s.operand16 { "movapd" } else { "movaps" },
+                "",
+                false
+            );
+        },
+        MOVA_STORE => {
+            return packed_store(
+                in code,
+                inout s,
+                if s.operand16 { "movapd" } else { "movaps" },
+                ""
+            );
+        },
+        CVTSI2S => {
+            if !scalar(in s) {
+                return false;
+            }
+            return from_gpr(
+                in code,
+                inout s,
+                if s.rep { "cvtsi2ss" } else { "cvtsi2sd" },
+                true,
+                true
+            );
+        },
+        CVTTS2SI | CVTS2SI => {
+            if !scalar(in s) {
+                return false;
+            }
+            let name = if op == CVTTS2SI {
+                if s.rep { "cvttss2si" } else { "cvttsd2si" }
+            } else if s.rep {
+                "cvtss2si"
+            } else {
+                "cvtsd2si"
+            };
+            return to_gpr(in code, inout s, in name, if s.w { QWORD } else { DWORD });
+        },
+        UCOMIS | COMIS => {
+            if scalar(in s) {
+                return false;
+            }
+            let base = if op == UCOMIS { "ucomis" } else { "comis" };
+            return packed(in code, inout s, in base, if s.operand16 { "d" } else { "s" }, false);
+        },
+        MOVMSK => {
+            if scalar(in s) {
+                return false;
+            }
+            return to_gpr(
+                in code,
+                inout s,
+                if s.operand16 { "movmskpd" } else { "movmskps" },
+                DWORD
+            );
+        },
+        SQRT | RSQRT | RCP => {
+            let base = match op {
+                SQRT => "sqrt",
+                RSQRT => "rsqrt",
+                _ => "rcp",
+            };
+            return packed(in code, inout s, in base, in sse_suffix(in s), scalar(in s));
+        },
+        ANDP | ANDNP | ORP | XORP => {
+            if scalar(in s) {
+                return false;
+            }
+            let base = match op {
+                ANDP => "and",
+                ANDNP => "andn",
+                ORP => "or",
+                _ => "xor",
+            };
+            return packed(in code, inout s, in base, in sse_suffix(in s), true);
+        },
+        ADD | MUL | SUB | MIN | DIV | MAX => {
+            let base = match op {
+                ADD => "add",
+                MUL => "mul",
+                SUB => "sub",
+                MIN => "min",
+                DIV => "div",
+                _ => "max",
+            };
+            return packed(in code, inout s, in base, in sse_suffix(in s), true);
+        },
+        CVT_PRECISION => {
+            let name = if s.rep {
+                "cvtss2sd"
+            } else if s.repne {
+                "cvtsd2ss"
+            } else if s.operand16 {
+                return packed_convert(in code, inout s, "cvtpd2ps", false);
+            } else {
+                return packed_convert(in code, inout s, "cvtps2pd", true);
+            };
+            return packed(in code, inout s, in name, "", scalar(in s));
+        },
+        CVT_DQ => {
+            if s.repne {
+                return false;
+            }
+            let name = if s.rep {
+                "cvttps2dq"
+            } else if s.operand16 {
+                "cvtps2dq"
+            } else {
+                "cvtdq2ps"
+            };
+            return packed(in code, inout s, in name, "", false);
+        },
+        MOVD_TO_XMM => {
+            if !s.operand16 {
+                return false;
+            }
+            return from_gpr(in code, inout s, if s.w { "movq" } else { "movd" }, false, false);
+        },
+        MOVDQ_LOAD | MOVDQ_STORE => {
+            let name = if s.rep {
+                "movdqu"
+            } else if s.operand16 {
+                "movdqa"
+            } else {
+                return false;
+            };
+            if op == MOVDQ_LOAD {
+                return packed(in code, inout s, in name, "", false);
+            }
+            return packed_store(in code, inout s, in name, "");
+        },
+        PSHUF => {
+            let name = if s.rep {
+                "pshufhw"
+            } else if s.repne {
+                "pshuflw"
+            } else if s.operand16 {
+                "pshufd"
+            } else {
+                return false;
+            };
+            return packed_imm(in code, inout s, in name, "", false);
+        },
+        SHIFT_WORDS_IMM | SHIFT_DWORDS_IMM | SHIFT_QWORDS_IMM => {
+            return packed_shift_imm(in code, inout s, op);
+        },
+        PCMPEQB | PCMPEQW | PCMPEQD => {
+            if !s.operand16 {
+                return false;
+            }
+            let name = match op {
+                PCMPEQB => "pcmpeqb",
+                PCMPEQW => "pcmpeqw",
+                _ => "pcmpeqd",
+            };
+            return packed(in code, inout s, in name, "", true);
+        },
+        MOVD_FROM_XMM => {
+            if s.rep {
+                return packed(in code, inout s, "movq", "", false);
+            }
+            if !s.operand16 {
+                return false;
+            }
+            let size = if s.w { QWORD } else { DWORD };
+            let m = read_modrm(in code, inout s);
+            vector_mnemonic(inout s, if s.w { "movq" } else { "movd" }, "");
+            xmm(inout s, m.reg);
+            comma(inout s);
+            rm(inout s, in m, size);
+        },
+        MOVQ_STORE => {
+            if !s.operand16 {
+                return false;
+            }
+            return packed_store(in code, inout s, "movq", "");
+        },
+        PMOVMSKB => {
+            if !s.operand16 {
+                return false;
+            }
+            return to_gpr(in code, inout s, "pmovmskb", DWORD);
+        },
+        CVT_PACKED_DQ => {
+            if s.rep {
+                return packed_convert(in code, inout s, "cvtdq2pd", true);
+            }
+            let name = if s.repne {
+                "cvtpd2dq"
+            } else if s.operand16 {
+                "cvttpd2dq"
+            } else {
+                return false;
+            };
+            return packed_convert(in code, inout s, in name, false);
+        },
+        CPUID => plain(inout s, "cpuid"),
+        BT_EV_GV => {
+            emit_eg(in code, inout s, "bt", operand_size(in s));
+        },
+        BTS_EV_GV => {
+            emit_eg(in code, inout s, "bts", operand_size(in s));
+        },
+        BTR_EV_GV => {
+            emit_eg(in code, inout s, "btr", operand_size(in s));
+        },
+        BTC_EV_GV => {
+            emit_eg(in code, inout s, "btc", operand_size(in s));
+        },
+        SHLD_IB | SHRD_IB | SHLD_CL | SHRD_CL => {
+            let size = operand_size(in s);
+            let m = read_modrm(in code, inout s);
+            let name = if op == SHLD_IB || op == SHLD_CL {
+                "shld"
+            } else {
+                "shrd"
+            };
+            mnemonic(inout s, in name, size);
+            if op == SHLD_IB || op == SHRD_IB {
+                let value = immediate(in code, inout s, BYTE);
+                imm(inout s, value, BYTE);
+            } else {
+                gpr(inout s, RCX, BYTE);
+            }
+            comma(inout s);
+            gpr(inout s, m.reg, size);
+            comma(inout s);
+            rm(inout s, in m, size);
+        },
+        FENCES => {
+            let m = read_modrm(in code, inout s);
+            if m.memory {
+                return false;
+            }
+            match m.extension {
+                LFENCE_MODRM_EXTENSION => plain(inout s, "lfence"),
+                MFENCE_MODRM_EXTENSION => plain(inout s, "mfence"),
+                SFENCE_MODRM_EXTENSION => plain(inout s, "sfence"),
+                _ => return false,
+            }
+        },
+        IMUL_GV_EV => {
+            emit_ge(in code, inout s, "imul", operand_size(in s));
+        },
+        CMPXCHG_EB_GB => {
+            emit_eg(in code, inout s, "cmpxchg", BYTE);
+            implicit(inout s, REG_RAX, NO_REGISTER, BYTE, false);
+        },
+        CMPXCHG_EV_GV => {
+            let size = operand_size(in s);
+            emit_eg(in code, inout s, "cmpxchg", size);
+            implicit(inout s, REG_RAX, NO_REGISTER, size, false);
+        },
+        XADD_EB_GB => {
+            emit_eg(in code, inout s, "xadd", BYTE);
+        },
+        XADD_EV_GV => {
+            emit_eg(in code, inout s, "xadd", operand_size(in s));
+        },
+        MOVZB | MOVZW | MOVSB | MOVSW => {
+            let size = operand_size(in s);
+            let from = if op == MOVZB || op == MOVSB {
+                BYTE
+            } else {
+                WORD
+            };
+            let m = read_modrm(in code, inout s);
+            put(
+                inout s.text,
+                if op == MOVZB || op == MOVZW {
+                    "movz"
+                } else {
+                    "movs"
+                }
+            );
+            put(inout s.text, in suffix(from));
+            put(inout s.text, in suffix(size));
+            put(inout s.text, " ");
+            rm(inout s, in m, from);
+            comma(inout s);
+            gpr(inout s, m.reg, size);
+        },
+        POPCNT => {
+            if !s.rep {
+                return false;
+            }
+            emit_ge(in code, inout s, "popcnt", operand_size(in s));
+        },
+        BSF | BSR => {
+            let name = if op == BSF {
+                if s.rep { "tzcnt" } else { "bsf" }
+            } else if s.rep {
+                "lzcnt"
+            } else {
+                "bsr"
+            };
+            emit_ge(in code, inout s, in name, operand_size(in s));
+        },
+        BT_GROUP_IB => {
+            let size = operand_size(in s);
+            let m = read_modrm(in code, inout s);
+            let name = match m.extension {
+                4 => "bt",
+                5 => "bts",
+                6 => "btr",
+                7 => "btc",
+                _ => return false,
+            };
+            let value = immediate(in code, inout s, BYTE);
+            mnemonic(inout s, in name, size);
+            imm(inout s, value, BYTE);
+            comma(inout s);
+            rm(inout s, in m, size);
+        },
+        CMP_PACKED => {
+            return packed_imm(in code, inout s, "cmp", in sse_suffix(in s), true);
+        },
+        PINSRW => {
+            if !s.operand16 {
+                return false;
+            }
+            let m = read_modrm(in code, inout s);
+            let value = immediate(in code, inout s, BYTE);
+            vector_mnemonic(inout s, "pinsrw", "");
+            imm(inout s, value, BYTE);
+            comma(inout s);
+            rm(inout s, in m, DWORD);
+            comma(inout s);
+            vvvv_operand(inout s, true);
+            xmm(inout s, m.reg);
+        },
+        PEXTRW => {
+            if !s.operand16 {
+                return false;
+            }
+            let m = read_modrm(in code, inout s);
+            let value = immediate(in code, inout s, BYTE);
+            vector_mnemonic(inout s, "pextrw", "");
+            imm(inout s, value, BYTE);
+            comma(inout s);
+            vrm(inout s, in m);
+            comma(inout s);
+            gpr(inout s, m.reg, DWORD);
+        },
+        SHUFP => {
+            if scalar(in s) {
+                return false;
+            }
+            return packed_imm(in code, inout s, "shuf", in sse_suffix(in s), true);
+        },
+        GROUP9 => {
+            let m = read_modrm(in code, inout s);
+            if m.extension != CMPXCHG16B_EXTENSION || !m.memory {
+                return false;
+            }
+            if s.lock {
+                put(inout s.text, "lock ");
+            }
+            put(inout s.text, if s.w { "cmpxchg16b " } else { "cmpxchg8b " });
+            memory(inout s, in m);
+            put(inout s.text, " ;; implicit: ");
+            let size = if s.w { QWORD } else { DWORD };
+            gpr(inout s, REG_RAX, size);
+            comma(inout s);
+            gpr(inout s, REG_RDX, size);
+            comma(inout s);
+            gpr(inout s, REG_RBX, size);
+            comma(inout s);
+            gpr(inout s, REG_RCX, size);
+        },
+        _ => return false,
+    }
+    true
+}
+
+// 66 0F D1..FF.
+fn packed_integer(in code: Slice[u8], inout s: State, op: u64) -> bool {
+    if !s.operand16 {
+        return false;
+    }
+    let name = match op {
+        0xd1 => "psrlw",
+        0xd2 => "psrld",
+        0xd3 => "psrlq",
+        0xd4 => "paddq",
+        0xd5 => "pmullw",
+        0xd8 => "psubusb",
+        0xd9 => "psubusw",
+        0xda => "pminub",
+        0xdb => "pand",
+        0xdc => "paddusb",
+        0xdd => "paddusw",
+        0xde => "pmaxub",
+        0xdf => "pandn",
+        0xe0 => "pavgb",
+        0xe1 => "psraw",
+        0xe2 => "psrad",
+        0xe3 => "pavgw",
+        0xe4 => "pmulhuw",
+        0xe5 => "pmulhw",
+        0xe8 => "psubsb",
+        0xe9 => "psubsw",
+        0xea => "pminsw",
+        0xeb => "por",
+        0xec => "paddsb",
+        0xed => "paddsw",
+        0xee => "pmaxsw",
+        0xef => "pxor",
+        0xf1 => "psllw",
+        0xf2 => "pslld",
+        0xf3 => "psllq",
+        0xf4 => "pmuludq",
+        0xf5 => "pmaddwd",
+        0xf6 => "psadbw",
+        0xf8 => "psubb",
+        0xf9 => "psubw",
+        0xfa => "psubd",
+        0xfb => "psubq",
+        0xfc => "paddb",
+        0xfd => "paddw",
+        0xfe => "paddd",
+        0xe7 => return packed_store(in code, inout s, "movntdq", ""),
+        _ => return false,
+    };
+    packed(in code, inout s, in name, "", true)
+}
+
+const SHIFT_RIGHT_LOGICAL: u64 = 2;
+const SHIFT_RIGHT_BYTES: u64 = 3;
+const SHIFT_RIGHT_ARITHMETIC: u64 = 4;
+const SHIFT_LEFT: u64 = 6;
+const SHIFT_LEFT_BYTES: u64 = 7;
+
+// 66 0F 71..73 /n ib: `op $imm, xmm` (VEX: `op $imm, xmm, vvvv`).
+fn packed_shift_imm(in code: Slice[u8], inout s: State, op: u64) -> bool {
+    if !s.operand16 {
+        return false;
+    }
+    let m = read_modrm(in code, inout s);
+    if m.memory {
+        return false;
+    }
+    let name = match op {
+        SHIFT_WORDS_IMM => match m.extension {
+            SHIFT_RIGHT_LOGICAL => "psrlw",
+            SHIFT_RIGHT_ARITHMETIC => "psraw",
+            SHIFT_LEFT => "psllw",
+            _ => return false,
+        },
+        SHIFT_DWORDS_IMM => match m.extension {
+            SHIFT_RIGHT_LOGICAL => "psrld",
+            SHIFT_RIGHT_ARITHMETIC => "psrad",
+            SHIFT_LEFT => "pslld",
+            _ => return false,
+        },
+        _ => match m.extension {
+            SHIFT_RIGHT_LOGICAL => "psrlq",
+            SHIFT_RIGHT_BYTES => "psrldq",
+            SHIFT_LEFT => "psllq",
+            SHIFT_LEFT_BYTES => "pslldq",
+            _ => return false,
+        },
+    };
+    let value = immediate(in code, inout s, BYTE);
+    vector_mnemonic(inout s, in name, "");
+    imm(inout s, value, BYTE);
+    comma(inout s);
+    vector(inout s, m.rm);
+    if s.vex {
+        comma(inout s);
+        let reg = s.vvvv;
+        vector(inout s, reg);
+    }
+    true
+}
+
+// ------------------------------------------------------------- 0F38 map
+
+const PBLENDVB: u64 = 0x10;
+const BLENDVPS: u64 = 0x14;
+const BLENDVPD: u64 = 0x15;
+const FMA_FIRST: u64 = 0x96;
+const FMA_LAST: u64 = 0xbf;
+const FMA_ORDER_MASK: u64 = 0xf0;
+const FMA_ORDER_132: u64 = 0x90;
+const FMA_ORDER_213: u64 = 0xa0;
+const FMA_KIND_MASK: u64 = 0x0f;
+const ANDN: u64 = 0xf2;
+const BMI_GROUP: u64 = 0xf3;
+const BZHI: u64 = 0xf5;
+const MULX: u64 = 0xf6;
+const SHIFTX: u64 = 0xf7;
+const BLSR_EXTENSION: u64 = 1;
+const BLSMSK_EXTENSION: u64 = 2;
+const BLSI_EXTENSION: u64 = 3;
+
+fn map_0f38(in code: Slice[u8], inout s: State, op: u64) -> bool {
+    if op >= FMA_FIRST && op <= FMA_LAST && s.vex && s.operand16 {
+        return fma(in code, inout s, op);
+    }
+    if op == ANDN || op == BMI_GROUP || op == BZHI || op == MULX || op == SHIFTX {
+        return bmi(in code, inout s, op);
+    }
+    if !s.operand16 {
+        return false;
+    }
+    if op == PBLENDVB || op == BLENDVPS || op == BLENDVPD {
+        if s.vex {
+            return false;
+        }
+        let name = match op {
+            PBLENDVB => "pblendvb",
+            BLENDVPS => "blendvps",
+            _ => "blendvpd",
+        };
+        let m = read_modrm(in code, inout s);
+        vector_mnemonic(inout s, in name, "");
+        xmm(inout s, 0);
+        comma(inout s);
+        vrm(inout s, in m);
+        comma(inout s);
+        vector(inout s, m.reg);
+        return true;
+    }
+    let (name, nds) = match op {
+        0x00 => ("pshufb", true),
+        0x01 => ("phaddw", true),
+        0x02 => ("phaddd", true),
+        0x04 => ("pmaddubsw", true),
+        0x0b => ("pmulhrsw", true),
+        0x17 => ("ptest", false),
+        0x18 => ("broadcastss", false),
+        0x1c => ("pabsb", false),
+        0x1d => ("pabsw", false),
+        0x1e => ("pabsd", false),
+        0x20 => ("pmovsxbw", false),
+        0x21 => ("pmovsxbd", false),
+        0x22 => ("pmovsxbq", false),
+        0x23 => ("pmovsxwd", false),
+        0x24 => ("pmovsxwq", false),
+        0x25 => ("pmovsxdq", false),
+        0x28 => ("pmuldq", true),
+        0x29 => ("pcmpeqq", true),
+        0x2b => ("packusdw", true),
+        0x30 => ("pmovzxbw", false),
+        0x31 => ("pmovzxbd", false),
+        0x32 => ("pmovzxbq", false),
+        0x33 => ("pmovzxwd", false),
+        0x34 => ("pmovzxwq", false),
+        0x35 => ("pmovzxdq", false),
+        0x37 => ("pcmpgtq", true),
+        0x38 => ("pminsb", true),
+        0x39 => ("pminsd", true),
+        0x3a => ("pminuw", true),
+        0x3b => ("pminud", true),
+        0x3c => ("pmaxsb", true),
+        0x3d => ("pmaxsd", true),
+        0x3e => ("pmaxuw", true),
+        0x3f => ("pmaxud", true),
+        0x40 => ("pmulld", true),
+        0x58 => ("pbroadcastd", false),
+        0x59 => ("pbroadcastq", false),
+        0x78 => ("pbroadcastb", false),
+        0x79 => ("pbroadcastw", false),
+        _ => return false,
+    };
+    packed(in code, inout s, in name, "", nds)
+}
+
+// VEX 66 0F38 96..BF: the fused multiply-adds.
+fn fma(in code: Slice[u8], inout s: State, op: u64) -> bool {
+    let order = match op & FMA_ORDER_MASK {
+        FMA_ORDER_132 => "132",
+        FMA_ORDER_213 => "213",
+        _ => "231",
+    };
+    let (name, packed_form) = match op & FMA_KIND_MASK {
+        0x6 => ("vfmaddsub", true),
+        0x7 => ("vfmsubadd", true),
+        0x8 => ("vfmadd", true),
+        0x9 => ("vfmadd", false),
+        0xa => ("vfmsub", true),
+        0xb => ("vfmsub", false),
+        0xc => ("vfnmadd", true),
+        0xd => ("vfnmadd", false),
+        0xe => ("vfnmsub", true),
+        0xf => ("vfnmsub", false),
+        _ => return false,
+    };
+    let tail = if packed_form {
+        if s.w { "pd" } else { "ps" }
+    } else if s.w {
+        "sd"
+    } else {
+        "ss"
+    };
+    let m = read_modrm(in code, inout s);
+    put(inout s.text, in name);
+    put(inout s.text, in order);
+    put(inout s.text, in tail);
+    put(inout s.text, " ");
+    vrm(inout s, in m);
+    comma(inout s);
+    let reg = s.vvvv;
+    vector(inout s, reg);
+    comma(inout s);
+    vector(inout s, m.reg);
+    true
+}
+
+// VEX 0F38 F2..F7: andn, blsr, blsmsk, blsi, bzhi, mulx, sarx, shlx, shrx.
+fn bmi(in code: Slice[u8], inout s: State, op: u64) -> bool {
+    if !s.vex {
+        return false;
+    }
+    let size = if s.w { QWORD } else { DWORD };
+    let m = read_modrm(in code, inout s);
+    let vvvv = s.vvvv;
+    if op == BMI_GROUP {
+        if s.operand16 || scalar(in s) {
+            return false;
+        }
+        let name = match m.extension {
+            BLSR_EXTENSION => "blsr",
+            BLSMSK_EXTENSION => "blsmsk",
+            BLSI_EXTENSION => "blsi",
+            _ => return false,
+        };
+        mnemonic(inout s, in name, size);
+        rm(inout s, in m, size);
+        comma(inout s);
+        gpr(inout s, vvvv, size);
+        return true;
+    }
+    if op == ANDN || op == MULX {
+        let valid = if op == ANDN {
+            !s.operand16 && !scalar(in s)
+        } else {
+            s.repne
+        };
+        if !valid {
+            return false;
+        }
+        mnemonic(inout s, if op == ANDN { "andn" } else { "mulx" }, size);
+        rm(inout s, in m, size);
+        comma(inout s);
+        gpr(inout s, vvvv, size);
+        comma(inout s);
+        gpr(inout s, m.reg, size);
+        if op != ANDN {
+            implicit(inout s, REG_RDX, NO_REGISTER, size, false);
+        }
+        return true;
+    }
+    // bzhi and the shifts: Intel `op r, r/m, vvvv`.
+    let name = if op == BZHI {
+        if s.operand16 || scalar(in s) {
+            return false;
+        }
+        "bzhi"
+    } else if s.operand16 {
+        "shlx"
+    } else if s.rep {
+        "sarx"
+    } else if s.repne {
+        "shrx"
+    } else {
+        return false;
+    };
+    mnemonic(inout s, in name, size);
+    gpr(inout s, vvvv, size);
+    comma(inout s);
+    rm(inout s, in m, size);
+    comma(inout s);
+    gpr(inout s, m.reg, size);
+    true
+}
+
+// ------------------------------------------------------------- 0F3A map
+
+const ROUNDPS: u64 = 0x08;
+const ROUNDPD: u64 = 0x09;
+const ROUNDSS: u64 = 0x0a;
+const ROUNDSD: u64 = 0x0b;
+const PEXTRB: u64 = 0x14;
+const PEXTRD: u64 = 0x16;
+const EXTRACTPS: u64 = 0x17;
+const PINSRB: u64 = 0x20;
+const PINSRD: u64 = 0x22;
+const BLENDV_VEX_PS: u64 = 0x4a;
+const BLENDV_VEX_PD: u64 = 0x4b;
+const BLENDV_VEX_B: u64 = 0x4c;
+const RORX: u64 = 0xf0;
+const IS4_REGISTER_SHIFT: u32 = 4;
+
+fn map_0f3a(in code: Slice[u8], inout s: State, op: u64) -> bool {
+    if op == RORX {
+        if !s.vex || !s.repne {
+            return false;
+        }
+        let size = if s.w { QWORD } else { DWORD };
+        let m = read_modrm(in code, inout s);
+        let value = immediate(in code, inout s, BYTE);
+        mnemonic(inout s, "rorx", size);
+        imm(inout s, value, BYTE);
+        comma(inout s);
+        rm(inout s, in m, size);
+        comma(inout s);
+        gpr(inout s, m.reg, size);
+        return true;
+    }
+    if !s.operand16 {
+        return false;
+    }
+    match op {
+        ROUNDPS => return packed_imm(in code, inout s, "roundps", "", false),
+        ROUNDPD => return packed_imm(in code, inout s, "roundpd", "", false),
+        ROUNDSS => return packed_imm(in code, inout s, "roundss", "", true),
+        ROUNDSD => return packed_imm(in code, inout s, "roundsd", "", true),
+        0x0c => return packed_imm(in code, inout s, "blendps", "", true),
+        0x0d => return packed_imm(in code, inout s, "blendpd", "", true),
+        0x0e => return packed_imm(in code, inout s, "pblendw", "", true),
+        0x0f => return packed_imm(in code, inout s, "palignr", "", true),
+        0x21 => return packed_imm(in code, inout s, "insertps", "", true),
+        PEXTRB | PEXTRD | EXTRACTPS => {
+            let m = read_modrm(in code, inout s);
+            let value = immediate(in code, inout s, BYTE);
+            let name = if op == PEXTRB {
+                "pextrb"
+            } else if op == EXTRACTPS {
+                "extractps"
+            } else if s.w {
+                "pextrq"
+            } else {
+                "pextrd"
+            };
+            let size = if s.w && op == PEXTRD { QWORD } else { DWORD };
+            vector_mnemonic(inout s, in name, "");
+            imm(inout s, value, BYTE);
+            comma(inout s);
+            xmm(inout s, m.reg);
+            comma(inout s);
+            rm(inout s, in m, size);
+            return true;
+        },
+        PINSRB | PINSRD => {
+            let m = read_modrm(in code, inout s);
+            let value = immediate(in code, inout s, BYTE);
+            let name = if op == PINSRB {
+                "pinsrb"
+            } else if s.w {
+                "pinsrq"
+            } else {
+                "pinsrd"
+            };
+            let size = if s.w && op == PINSRD { QWORD } else { DWORD };
+            vector_mnemonic(inout s, in name, "");
+            imm(inout s, value, BYTE);
+            comma(inout s);
+            rm(inout s, in m, size);
+            comma(inout s);
+            vvvv_operand(inout s, true);
+            xmm(inout s, m.reg);
+            return true;
+        },
+        BLENDV_VEX_PS | BLENDV_VEX_PD | BLENDV_VEX_B => {
+            if !s.vex {
+                return false;
+            }
+            let m = read_modrm(in code, inout s);
+            let is4 = wrapping_shr_u64(immediate(in code, inout s, BYTE), IS4_REGISTER_SHIFT);
+            let name = match op {
+                BLENDV_VEX_PS => "vblendvps",
+                BLENDV_VEX_PD => "vblendvpd",
+                _ => "vpblendvb",
+            };
+            put(inout s.text, in name);
+            put(inout s.text, " ");
+            vector(inout s, is4);
+            comma(inout s);
+            vrm(inout s, in m);
+            comma(inout s);
+            let reg = s.vvvv;
+            vector(inout s, reg);
+            comma(inout s);
+            vector(inout s, m.reg);
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+test {
+    fn decodes_to(in bytes: Slice[u8], in expected: Str) -> bool {
+        let d = decode_x86_64(in bytes, 0);
+        d.kind != KIND_INVALID
+            && d.length == bytes.len()
+            && same(in d.text.as_slice(), in expected.as_bytes())
+    }
+
+    // The bytes and text come from Cranelift 0.125's listing of the same
+    // instruction.
+    // @case push(in "55", in "pushq %rbp")
+    // @case frame(in "4889e5", in "movq %rsp, %rbp")
+    // @case xor(in "4d31c0", in "xorq %r8, %r8")
+    // @case cmp(in "4939d0", in "cmpq %rdx, %r8")
+    // @case lea_disp(in "4d8d4801", in "leaq 1(%r8), %r9")
+    // @case imul_sib(in "4e0faf54c710", in "imulq 0x10(%rdi, %r8, 8), %r10")
+    // @case lea_index(in "4e8d1410", in "leaq (%rax, %r10), %r10")
+    // @case sub_rsp(in "4883ec30", in "subq $0x30, %rsp")
+    // @case store_rsp(in "48895c2410", in "movq %rbx, 0x10(%rsp)")
+    // @case movsx_byte(in "4d0fbec8", in "movsbq %r8b, %r9")
+    // @case cmp_negative(in "4983fafb", in "cmpq $0xfffffffffffffffb, %r10")
+    // @case cmov(in "490f4fc2", in "cmovgq %r10, %rax")
+    // @case shift(in "48c1e807", in "shrq $0x7, %rax")
+    // @case cqo(in "4899", in "cqto  ;; implicit: %rdx, %rax")
+    // @case idiv(in "49f7ff", in "idivq %r15 ;; implicit: %rax, %rdx, trap=252")
+    // @case mul_byte(in "f6e1", in "mulb %cl ;; implicit: %ax")
+    // @case cmpxchg(in "f0480fb10f", in "lock cmpxchgq %rcx, (%rdi) ;; implicit: %rax")
+    // @case mov_imm(in "b902000000", in "movl $0x2, %ecx")
+    // @case store_byte(in "4588872c010000", in "movb %r8b, 0x12c(%r15)")
+    // @case load_word(in "490fbf87d4feffff", in "movswq -0x12c(%r15), %rax")
+    // @case popcnt(in "f34c0fb8d8", in "popcntq %rax, %r11")
+    // @case ret(in "c3", in "retq")
+    // @case vaddsd(in "c5db58e6", in "vaddsd %xmm6, %xmm4, %xmm4")
+    // @case vcvtsi2sd(in "c5d32af7", in "vcvtsi2sdl %edi, %xmm5, %xmm6")
+    // @case vfmadd(in "c4e2d1a9c1", in "vfmadd213sd %xmm1, %xmm5, %xmm0")
+    // @case movdqa(in "660f6ff8", in "movdqa %xmm0, %xmm7")
+    // @case vmovdqu_store(in "c5fa7f4720", in "vmovdqu %xmm0, 0x20(%rdi)")
+    // @case vmovupd_load(in "c5f9104ff8", in "vmovupd -8(%rdi), %xmm1")
+    // @case vpmulld(in "c4e27940c1", in "vpmulld %xmm1, %xmm0, %xmm0")
+    // @case rorx(in "c4c3fbf0c337", in "rorxq $0x37, %r11, %rax")
+    // @case lzcnt(in "f34d0fbddb", in "lzcntq %r11, %r11")
+    // @case paddd(in "660ffec1", in "paddd %xmm1, %xmm0")
+    // @case cvttsd2si(in "f2480f2cc0", in "cvttsd2si %xmm0, %rax")
+    // @case movq_to_xmm(in "66480f6ec7", in "movq %rdi, %xmm0")
+    // @case pshufd(in "660f70c11b", in "pshufd $0x1b, %xmm1, %xmm0")
+    // @case setcc(in "0f95c0", in "setne %al")
+    // @case movzbl(in "0fb6c1", in "movzbl %cl, %eax")
+    // @case movslq(in "4863c1", in "movslq %ecx, %rax")
+    // @case movabs(in "48b88967452301000000", in "movabsq $0x123456789, %rax")
+    // @case rip(in "f20f100510000000", in "movsd (%rip), %xmm0")
+    // @case call_indirect(in "41ffd0", in "call    *%r8")
+    // @case call_memory(in "ff94ce41010000", in "call    *321(%rsi,%rcx,8)")
+    // @case lock_xadd(in "f0480fc10f", in "lock xaddq %rcx, (%rdi)")
+    // @case xchg_r8d(in "4190", in "xchgl %r8d, %eax")
+    // @case xchg_r8(in "4990", in "xchgq %r8, %rax")
+    // @case widen_ymm(in "c5fc5ac1", in "vcvtps2pd %xmm1, %ymm0")
+    // @case narrow_ymm(in "c5fde6c1", in "vcvttpd2dq %ymm1, %xmm0")
+    // @case narrow_ps_ymm(in "c5fd5ac1", in "vcvtpd2ps %ymm1, %xmm0")
+    // @case widen_dq_ymm(in "c5fee6c1", in "vcvtdq2pd %xmm1, %ymm0")
+    fn test_decodes(in hex: Str, in expected: Str) -> bool {
+        let bytes = bytes_from_hex(in hex);
+        decodes_to(in bytes.as_slice(), in expected)
+    }
+
+    // @case jcc_short(in "7205", 7, KIND_BRANCH, in "jb      ")
+    // @case jmp_back(in "ebfe", 0, KIND_JUMP, in "jmp     ")
+    // @case jcc_near(in "0f8410000000", 0x16, KIND_BRANCH, in "jz      ")
+    // @case call_near(in "e800000000", 5, KIND_CALL, in "call    ")
+    fn test_branch_targets(in hex: Str, target: u64, kind: u64, in expected: Str) -> bool {
+        let bytes = bytes_from_hex(in hex);
+        let d = decode_x86_64(in bytes.as_slice(), 0);
+        d.kind == kind && d.target == target && same(in d.text.as_slice(), in expected.as_bytes())
+    }
+
+    // @case truncated(in "48")
+    // @case unknown(in "0f04")
+    // @case lea_register(in "488dc0")
+    fn test_rejects(in hex: Str) -> bool {
+        let bytes = bytes_from_hex(in hex);
+        decode_x86_64(in bytes.as_slice(), 0).kind == KIND_INVALID
+    }
+}

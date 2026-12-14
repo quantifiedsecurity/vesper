@@ -1,0 +1,2576 @@
+// One A64 instruction decoded and written as Cranelift's machine listing
+// writes it (cranelift-codegen's aarch64 `print_with_state`): no `cmp`,
+// `tst`, `neg` or `mul` aliases, `fp` and `lr` for x29 and x30, a
+// shifted register as `LSL 3` without `#`, an extended one as `UXTW`,
+// decimal immediates, and a read-modify-write vector operand written
+// twice, as `bsl v8.16b, v8.16b, v9.16b, v1.16b`.
+//
+// The decoder covers the base integer, load and store, branch, scalar
+// floating-point and Advanced SIMD instructions that
+// @vesper/native-backend and Cranelift emit. SVE and other encodings are
+// reported as not decoded.
+
+use self::text::{put, put_decimal, put_hex, put_signed_decimal, same, sign_extend, bytes_from_hex};
+use self::x86_64::{
+    DATA_CONSTANT, DATA_NONE, DATA_TABLE, Decoded, KIND_BRANCH, KIND_CALL, KIND_END, KIND_INVALID,
+    KIND_JUMP, KIND_PLAIN, invalid
+};
+
+pub const INSTRUCTION_BYTES: u64 = 4;
+
+const BITS_PER_BYTE: u64 = 8;
+const REGISTER_MASK: u64 = 0x1f;
+const ZERO_OR_SP: u64 = 31;
+const FRAME_POINTER: u64 = 29;
+const LINK_REGISTER: u64 = 30;
+const WORD_BITS: u64 = 32;
+const DOUBLEWORD_BITS: u64 = 64;
+
+// Register sizes.
+const SIZE_32: u64 = 0;
+const SIZE_64: u64 = 1;
+
+pub fn decode_aarch64(in code: Slice[u8], start: u64) -> Decoded {
+    let mut word: u64 = 0;
+    for i in 0..INSTRUCTION_BYTES {
+        match code.try_get(wrapping_add(start, i)) {
+            Option::Some(b) => {
+                word = word
+                    | wrapping_shl_u64(widen_u64(b), wrapping_u32(wrapping_mul(i, BITS_PER_BYTE)));
+            },
+            Option::None => {
+                return invalid();
+            },
+        }
+    }
+    let mut s = A64 {
+        word: word,
+        at: start,
+        kind: KIND_PLAIN,
+        target: 0,
+        data_kind: DATA_NONE,
+        data: 0,
+        text: ChunkSeq::new[u8](),
+    };
+    if !decode(inout s) {
+        let mut bad = invalid();
+        bad.length = INSTRUCTION_BYTES;
+        return bad;
+    }
+    Decoded {
+        length: INSTRUCTION_BYTES,
+        kind: s.kind,
+        target: s.target,
+        data_kind: s.data_kind,
+        data: s.data,
+        text: s.text,
+    }
+}
+
+struct A64 {
+    word: u64,
+    at: u64,
+    kind: u64,
+    target: u64,
+    data_kind: u64,
+    data: u64,
+    text: ChunkSeq[u8],
+}
+
+// Bits `low` .. `low + width` of the instruction.
+fn bits(in s: A64, low: u32, width: u64) -> u64 {
+    wrapping_shr_u64(s.word, low) & wrapping_sub(wrapping_shl_u64(1, wrapping_u32(width)), 1)
+}
+
+fn bit(in s: A64, index: u32) -> u64 {
+    bits(in s, index, 1)
+}
+
+fn rd(in s: A64) -> u64 {
+    bits(in s, 0, 5)
+}
+
+fn rn(in s: A64) -> u64 {
+    bits(in s, 5, 5)
+}
+
+fn rm(in s: A64) -> u64 {
+    bits(in s, 16, 5)
+}
+
+fn ra(in s: A64) -> u64 {
+    bits(in s, 10, 5)
+}
+
+// ------------------------------------------------------------- operands
+
+fn text(inout s: A64, in t: Str) {
+    put(inout s.text, in t);
+}
+
+fn comma(inout s: A64) {
+    text(inout s, ", ");
+}
+
+fn op(inout s: A64, in name: Str) {
+    text(inout s, in name);
+    text(inout s, " ");
+}
+
+// An integer register: `xzr` (or `sp` where the encoding means it) for 31,
+// `fp` and `lr` for 29 and 30 at either size, as Cranelift names them.
+fn gpr(inout s: A64, reg: u64, size: u64, sp: bool) {
+    if reg == ZERO_OR_SP {
+        if sp {
+            text(inout s, "sp");
+        } else if size == SIZE_64 {
+            text(inout s, "xzr");
+        } else {
+            text(inout s, "wzr");
+        }
+        return;
+    }
+    if reg == FRAME_POINTER {
+        text(inout s, "fp");
+        return;
+    }
+    if reg == LINK_REGISTER {
+        text(inout s, "lr");
+        return;
+    }
+    text(inout s, if size == SIZE_64 { "x" } else { "w" });
+    put_decimal(inout s.text, reg);
+}
+
+fn x(inout s: A64, reg: u64) {
+    gpr(inout s, reg, SIZE_64, false);
+}
+
+fn xsp(inout s: A64, reg: u64) {
+    gpr(inout s, reg, SIZE_64, true);
+}
+
+// A scalar floating-point or vector register by its access size in bytes:
+// b, h, s, d, q.
+fn fpr(inout s: A64, reg: u64, bytes: u64) {
+    let prefix = match bytes {
+        1 => "b",
+        2 => "h",
+        4 => "s",
+        8 => "d",
+        _ => "q",
+    };
+    text(inout s, in prefix);
+    put_decimal(inout s.text, reg);
+}
+
+// `vN.<arrangement>` for a lane size in bytes and the Q bit.
+fn vreg(inout s: A64, reg: u64, lane: u64, q: u64) {
+    text(inout s, "v");
+    put_decimal(inout s.text, reg);
+    let arrangement = match lane {
+        1 => if q == 1 { ".16b" } else { ".8b" },
+        2 => if q == 1 { ".8h" } else { ".4h" },
+        4 => if q == 1 { ".4s" } else { ".2s" },
+        _ => if q == 1 { ".2d" } else { ".1d" },
+    };
+    text(inout s, in arrangement);
+}
+
+// `vN.<lane>[index]`.
+fn velement(inout s: A64, reg: u64, lane: u64, index: u64) {
+    text(inout s, "v");
+    put_decimal(inout s.text, reg);
+    let suffix = match lane {
+        1 => ".b[",
+        2 => ".h[",
+        4 => ".s[",
+        _ => ".d[",
+    };
+    text(inout s, in suffix);
+    put_decimal(inout s.text, index);
+    text(inout s, "]");
+}
+
+fn imm(inout s: A64, value: u64) {
+    text(inout s, "#");
+    put_decimal(inout s.text, value);
+}
+
+fn simm(inout s: A64, value: u64) {
+    text(inout s, "#");
+    put_signed_decimal(inout s.text, value);
+}
+
+fn condition(code: u64) -> Str {
+    match code {
+        0 => "eq",
+        1 => "ne",
+        2 => "hs",
+        3 => "lo",
+        4 => "mi",
+        5 => "pl",
+        6 => "vs",
+        7 => "vc",
+        8 => "hi",
+        9 => "ls",
+        10 => "ge",
+        11 => "lt",
+        12 => "gt",
+        13 => "le",
+        14 => "al",
+        _ => "nv",
+    }
+}
+
+const CONDITION_INVERT: u64 = 1;
+
+fn shift_name(code: u64) -> Str {
+    match code {
+        0 => "LSL",
+        1 => "LSR",
+        2 => "ASR",
+        _ => "ROR",
+    }
+}
+
+fn extend_name(code: u64) -> Str {
+    match code {
+        0 => "UXTB",
+        1 => "UXTH",
+        2 => "UXTW",
+        3 => "UXTX",
+        4 => "SXTB",
+        5 => "SXTH",
+        6 => "SXTW",
+        _ => "SXTX",
+    }
+}
+
+// ------------------------------------------------------------ dispatch
+
+// Bits 25..29: the major encoding group.
+const GROUP_SHIFT: u32 = 25;
+const GROUP_WIDTH: u64 = 4;
+// The groups, each with its two or four values of op0.
+const GROUP_DATA_IMMEDIATE: u64 = 0x8;
+const GROUP_DATA_IMMEDIATE_ALT: u64 = 0x9;
+const GROUP_BRANCH_SYSTEM: u64 = 0xa;
+const GROUP_BRANCH_SYSTEM_ALT: u64 = 0xb;
+const GROUP_LOAD_STORE_A: u64 = 0x4;
+const GROUP_LOAD_STORE_B: u64 = 0x6;
+const GROUP_LOAD_STORE_C: u64 = 0xc;
+const GROUP_LOAD_STORE_D: u64 = 0xe;
+const GROUP_DATA_REGISTER: u64 = 0x5;
+const GROUP_DATA_REGISTER_ALT: u64 = 0xd;
+const GROUP_FLOAT_SIMD: u64 = 0x7;
+const GROUP_FLOAT_SIMD_ALT: u64 = 0xf;
+
+fn decode(inout s: A64) -> bool {
+    let group = bits(in s, GROUP_SHIFT, GROUP_WIDTH);
+    match group {
+        GROUP_DATA_IMMEDIATE | GROUP_DATA_IMMEDIATE_ALT => data_immediate(inout s),
+        GROUP_BRANCH_SYSTEM | GROUP_BRANCH_SYSTEM_ALT => branch_system(inout s),
+        GROUP_LOAD_STORE_A | GROUP_LOAD_STORE_B | GROUP_LOAD_STORE_C | GROUP_LOAD_STORE_D =>
+            load_store(inout s),
+        GROUP_DATA_REGISTER | GROUP_DATA_REGISTER_ALT => data_register(inout s),
+        GROUP_FLOAT_SIMD | GROUP_FLOAT_SIMD_ALT => float_simd(inout s),
+        _ => {
+            if s.word < UDF_LIMIT {
+                text(inout s, "udf ");
+                text(inout s, "#");
+                put_hex(inout s.text, s.word);
+                s.kind = KIND_END;
+                return true;
+            }
+            false
+        },
+    }
+}
+
+// `udf #imm16`: the top 16 bits are zero.
+const UDF_LIMIT: u64 = 0x10000;
+
+// ----------------------------------------------- data processing (imm)
+
+fn data_immediate(inout s: A64) -> bool {
+    let kind = bits(in s, 23, 3);
+    let sf = bit(in s, 31);
+    match kind {
+        0 | 1 => {
+            // adr, adrp
+            let low = bits(in s, 29, 2);
+            let high = bits(in s, 5, 19);
+            let mut offset = sign_extend(wrapping_add(wrapping_shl_u64(high, 2), low), 21);
+            let page = bit(in s, 31) == 1;
+            if page {
+                offset = wrapping_shl_u64(offset, 12);
+            }
+            if !page {
+                // Cranelift takes a jump table's address this way.
+                s.data_kind = DATA_TABLE;
+                s.data = wrapping_add(s.at, offset);
+            }
+            op(inout s, if page { "adrp" } else { "adr" });
+            x(inout s, rd(in s));
+            text(inout s, ", pc+");
+            put_signed_decimal(inout s.text, offset);
+            true
+        },
+        2 => {
+            // add/sub immediate
+            let subtract = bit(in s, 30) == 1;
+            let flags = bit(in s, 29) == 1;
+            let shifted = bit(in s, 22) == 1;
+            let mut value = bits(in s, 10, 12);
+            if shifted {
+                value = wrapping_shl_u64(value, 12);
+            }
+            if !subtract && !flags && value == 0 && sf == SIZE_64 {
+                op(inout s, "mov");
+                xsp(inout s, rd(in s));
+                comma(inout s);
+                xsp(inout s, rn(in s));
+                return true;
+            }
+            let name = if subtract {
+                if flags { "subs" } else { "sub" }
+            } else if flags {
+                "adds"
+            } else {
+                "add"
+            };
+            op(inout s, in name);
+            gpr(inout s, rd(in s), sf, !flags);
+            comma(inout s);
+            gpr(inout s, rn(in s), sf, true);
+            comma(inout s);
+            imm(inout s, value);
+            true
+        },
+        4 => {
+            // logical immediate
+            let n = bit(in s, 22);
+            if sf == SIZE_32 && n == 1 {
+                return false;
+            }
+            let (valid, value) = bitmask(n, bits(in s, 16, 6), bits(in s, 10, 6), sf);
+            if !valid {
+                return false;
+            }
+            let opc = bits(in s, 29, 2);
+            let name = match opc {
+                0 => "and",
+                1 => "orr",
+                2 => "eor",
+                _ => "ands",
+            };
+            op(inout s, in name);
+            gpr(inout s, rd(in s), sf, opc != 3);
+            comma(inout s);
+            gpr(inout s, rn(in s), sf, false);
+            comma(inout s);
+            imm(inout s, value);
+            true
+        },
+        5 => {
+            // move wide
+            let opc = bits(in s, 29, 2);
+            let hw = bits(in s, 21, 2);
+            if sf == SIZE_32 && hw > 1 {
+                return false;
+            }
+            let value = bits(in s, 5, 16);
+            let name = match opc {
+                0 => "movn",
+                2 => "movz",
+                3 => "movk",
+                _ => return false,
+            };
+            op(inout s, in name);
+            gpr(inout s, rd(in s), sf, false);
+            comma(inout s);
+            if opc == 3 {
+                gpr(inout s, rd(in s), sf, false);
+                comma(inout s);
+            }
+            imm(inout s, value);
+            if hw != 0 {
+                text(inout s, ", LSL #");
+                put_decimal(inout s.text, wrapping_mul(hw, 16));
+            }
+            true
+        },
+        6 => bitfield(inout s),
+        7 => {
+            // extr
+            if bit(in s, 22) != sf || bits(in s, 29, 2) != 0 {
+                return false;
+            }
+            op(inout s, "extr");
+            gpr(inout s, rd(in s), sf, false);
+            comma(inout s);
+            gpr(inout s, rn(in s), sf, false);
+            comma(inout s);
+            // Cranelift's rotate-by-immediate names its one source once.
+            if rm(in s) != rn(in s) {
+                gpr(inout s, rm(in s), sf, false);
+                comma(inout s);
+            }
+            imm(inout s, bits(in s, 10, 6));
+            true
+        },
+        _ => false,
+    }
+}
+
+// imms's six bits, inverted with N above them.
+const IMMS_MASK: u64 = 0x3f;
+const ALL_ONES: u64 = 0xffffffffffffffff;
+
+// DecodeBitMasks: the value of a logical immediate.
+fn bitmask(n: u64, immr: u64, imms: u64, sf: u64) -> (bool, u64) {
+    let combined = wrapping_add(wrapping_shl_u64(n, 6), imms ^ IMMS_MASK);
+    // The element size is the highest set bit of N:NOT(imms).
+    let mut length: u64 = 6;
+    loop {
+        if (wrapping_shr_u64(combined, wrapping_u32(length)) & 1) == 1 {
+            break;
+        }
+        if length == 0 {
+            return (false, 0);
+        }
+        length = wrapping_sub(length, 1);
+    }
+    if length == 0 {
+        return (false, 0);
+    }
+    let element = wrapping_shl_u64(1, wrapping_u32(length));
+    let mask = wrapping_sub(element, 1);
+    let ones = wrapping_add(imms & mask, 1);
+    if ones == element {
+        return (false, 0);
+    }
+    let rotate = immr & mask;
+    let run = if ones >= DOUBLEWORD_BITS {
+        ALL_ONES
+    } else {
+        wrapping_sub(wrapping_shl_u64(1, wrapping_u32(ones)), 1)
+    };
+    let mut pattern = run;
+    if rotate != 0 {
+        let element_mask = if element >= DOUBLEWORD_BITS {
+            ALL_ONES
+        } else {
+            wrapping_sub(wrapping_shl_u64(1, wrapping_u32(element)), 1)
+        };
+        pattern = (wrapping_shr_u64(run, wrapping_u32(rotate))
+            | wrapping_shl_u64(run, wrapping_u32(wrapping_sub(element, rotate))))
+            & element_mask;
+    }
+    let width = if sf == SIZE_64 {
+        DOUBLEWORD_BITS
+    } else {
+        WORD_BITS
+    };
+    let mut value: u64 = 0;
+    let mut filled: u64 = 0;
+    while filled < width {
+        value = value | wrapping_shl_u64(pattern, wrapping_u32(filled));
+        filled = wrapping_add(filled, element);
+    }
+    (true, value)
+}
+
+const BITFIELD_SIGNED: u64 = 0;
+const BITFIELD_INSERT: u64 = 1;
+const BITFIELD_UNSIGNED: u64 = 2;
+const BYTE_TOP: u64 = 7;
+const HALF_TOP: u64 = 15;
+const WORD_TOP: u64 = 31;
+
+// sbfm, bfm and ubfm, printed with the aliases Cranelift's shifts and
+// extensions use.
+fn bitfield(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    let opc = bits(in s, 29, 2);
+    if bit(in s, 22) != sf {
+        return false;
+    }
+    let immr = bits(in s, 16, 6);
+    let imms = bits(in s, 10, 6);
+    let top = if sf == SIZE_64 { 63 } else { 31 };
+    let d = rd(in s);
+    let n = rn(in s);
+    if opc == BITFIELD_UNSIGNED {
+        if (imms != top && wrapping_add(imms, 1) == immr) || (immr == 0 && imms == top) {
+            op(inout s, "lsl");
+            gpr(inout s, d, sf, false);
+            comma(inout s);
+            gpr(inout s, n, sf, false);
+            comma(inout s);
+            imm(inout s, wrapping_sub(top, imms));
+            return true;
+        }
+        if imms == top {
+            op(inout s, "lsr");
+            gpr(inout s, d, sf, false);
+            comma(inout s);
+            gpr(inout s, n, sf, false);
+            comma(inout s);
+            imm(inout s, immr);
+            return true;
+        }
+        if immr == 0 && (imms == BYTE_TOP || imms == HALF_TOP) && sf == SIZE_32 {
+            op(inout s, if imms == BYTE_TOP { "uxtb" } else { "uxth" });
+            gpr(inout s, d, SIZE_32, false);
+            comma(inout s);
+            gpr(inout s, n, SIZE_32, false);
+            return true;
+        }
+        if immr == 0 {
+            op(inout s, "ubfx");
+            gpr(inout s, d, sf, false);
+            comma(inout s);
+            gpr(inout s, n, sf, false);
+            text(inout s, ", #0, ");
+            imm(inout s, wrapping_add(imms, 1));
+            return true;
+        }
+    } else if opc == BITFIELD_SIGNED {
+        if imms == top {
+            op(inout s, "asr");
+            gpr(inout s, d, sf, false);
+            comma(inout s);
+            gpr(inout s, n, sf, false);
+            comma(inout s);
+            imm(inout s, immr);
+            return true;
+        }
+        if immr == 0
+            && (imms == BYTE_TOP || imms == HALF_TOP || (imms == WORD_TOP && sf == SIZE_64))
+        {
+            let name = match imms {
+                BYTE_TOP => "sxtb",
+                HALF_TOP => "sxth",
+                _ => "sxtw",
+            };
+            op(inout s, in name);
+            gpr(inout s, d, sf, false);
+            comma(inout s);
+            gpr(inout s, n, SIZE_32, false);
+            return true;
+        }
+        if immr == 0 {
+            op(inout s, "sbfx");
+            gpr(inout s, d, sf, false);
+            comma(inout s);
+            gpr(inout s, n, sf, false);
+            text(inout s, ", #0, ");
+            imm(inout s, wrapping_add(imms, 1));
+            return true;
+        }
+    } else if opc != BITFIELD_INSERT {
+        return false;
+    }
+    let name = match opc {
+        BITFIELD_SIGNED => "sbfm",
+        BITFIELD_INSERT => "bfm",
+        _ => "ubfm",
+    };
+    op(inout s, in name);
+    gpr(inout s, d, sf, false);
+    comma(inout s);
+    gpr(inout s, n, sf, false);
+    comma(inout s);
+    imm(inout s, immr);
+    comma(inout s);
+    imm(inout s, imms);
+    true
+}
+
+// ------------------------------------------------- branches and system
+
+const RET_MASK: u64 = 0xfffffc1f;
+const RET: u64 = 0xd65f0000;
+const BR: u64 = 0xd61f0000;
+const BLR: u64 = 0xd63f0000;
+const NOP: u64 = 0xd503201f;
+const CSDB: u64 = 0xd503229f;
+const DMB_ISH: u64 = 0xd5033bbf;
+const DMB_ISHLD: u64 = 0xd50339bf;
+const DSB_ISH: u64 = 0xd5033b9f;
+const ISB: u64 = 0xd5033fdf;
+const CLREX_MASK: u64 = 0xfffff0ff;
+const CLREX: u64 = 0xd503305f;
+const BRK_MASK: u64 = 0xffe0001f;
+const BRK: u64 = 0xd4200000;
+const SYSTEM_REGISTER_MASK: u64 = 0xffffffe0;
+const MSR_NZCV: u64 = 0xd51b4200;
+const MRS_NZCV: u64 = 0xd53b4200;
+const PACIASP: u64 = 0xd503233f;
+const PACIBSP: u64 = 0xd503237f;
+const AUTIASP: u64 = 0xd50323bf;
+const AUTIBSP: u64 = 0xd50323ff;
+const XPACLRI: u64 = 0xd50320ff;
+const BTI: u64 = 0xd503241f;
+const BTI_C: u64 = 0xd503245f;
+const BTI_J: u64 = 0xd503249f;
+const BTI_JC: u64 = 0xd50324df;
+const RETAA: u64 = 0xd65f0bff;
+const RETAB: u64 = 0xd65f0fff;
+const HLT: u64 = 0xd4400000;
+
+// Bits 26..31 of b and bl, bits 25..31 of cbz/cbnz and tbz/tbnz (each
+// with sf clear and set), bits 24..31 of b.cond.
+const OP_B: u64 = 0x05;
+const OP_BL: u64 = 0x25;
+const OP_CBZ_W: u64 = 0x1a;
+const OP_CBZ_X: u64 = 0x5a;
+const OP_TBZ_LOW: u64 = 0x1b;
+const OP_TBZ_HIGH: u64 = 0x5b;
+const OP_B_COND: u64 = 0x54;
+
+fn branch_system(inout s: A64) -> bool {
+    let top6 = bits(in s, 26, 6);
+    if top6 == OP_B || top6 == OP_BL {
+        let offset = wrapping_shl_u64(sign_extend(bits(in s, 0, 26), 26), 2);
+        s.target = wrapping_add(s.at, offset);
+        if top6 == OP_B {
+            op(inout s, "b");
+            s.kind = KIND_JUMP;
+        } else {
+            op(inout s, "bl");
+            s.kind = KIND_CALL;
+        }
+        return true;
+    }
+    let top7 = bits(in s, 25, 7);
+    if top7 == OP_CBZ_W || top7 == OP_CBZ_X {
+        // cbz, cbnz
+        let sf = bit(in s, 31);
+        let offset = wrapping_shl_u64(sign_extend(bits(in s, 5, 19), 19), 2);
+        s.target = wrapping_add(s.at, offset);
+        s.kind = KIND_BRANCH;
+        op(inout s, if bit(in s, 24) == 1 { "cbnz" } else { "cbz" });
+        gpr(inout s, rd(in s), sf, false);
+        comma(inout s);
+        return true;
+    }
+    if top7 == OP_TBZ_LOW || top7 == OP_TBZ_HIGH {
+        // tbz, tbnz
+        let number = wrapping_add(wrapping_shl_u64(bit(in s, 31), 5), bits(in s, 19, 5));
+        let offset = wrapping_shl_u64(sign_extend(bits(in s, 5, 14), 14), 2);
+        s.target = wrapping_add(s.at, offset);
+        s.kind = KIND_BRANCH;
+        op(inout s, if bit(in s, 24) == 1 { "tbnz" } else { "tbz" });
+        gpr(inout s, rd(in s), bit(in s, 31), false);
+        text(inout s, ", ");
+        imm(inout s, number);
+        comma(inout s);
+        return true;
+    }
+    if bits(in s, 24, 8) == OP_B_COND && bit(in s, 4) == 0 {
+        let offset = wrapping_shl_u64(sign_extend(bits(in s, 5, 19), 19), 2);
+        s.target = wrapping_add(s.at, offset);
+        s.kind = KIND_BRANCH;
+        text(inout s, "b.");
+        op(inout s, in condition(bits(in s, 0, 4)));
+        return true;
+    }
+    let masked = s.word & RET_MASK;
+    if masked == RET {
+        s.kind = KIND_END;
+        if rn(in s) == LINK_REGISTER {
+            text(inout s, "ret");
+        } else {
+            op(inout s, "ret");
+            x(inout s, rn(in s));
+        }
+        return true;
+    }
+    if masked == BR {
+        s.kind = KIND_END;
+        op(inout s, "br");
+        x(inout s, rn(in s));
+        return true;
+    }
+    if masked == BLR {
+        op(inout s, "blr");
+        x(inout s, rn(in s));
+        return true;
+    }
+    if (s.word & SYSTEM_REGISTER_MASK) == MSR_NZCV {
+        op(inout s, "msr nzcv,");
+        x(inout s, rd(in s));
+        return true;
+    }
+    if (s.word & SYSTEM_REGISTER_MASK) == MRS_NZCV {
+        op(inout s, "mrs");
+        x(inout s, rd(in s));
+        text(inout s, ", nzcv");
+        return true;
+    }
+    match s.word {
+        NOP => text(inout s, "nop"),
+        PACIASP => text(inout s, "paciasp"),
+        PACIBSP => text(inout s, "pacibsp"),
+        AUTIASP => text(inout s, "autiasp"),
+        AUTIBSP => text(inout s, "autibsp"),
+        XPACLRI => text(inout s, "xpaclri"),
+        BTI => text(inout s, "bti"),
+        BTI_C => text(inout s, "bti c"),
+        BTI_J => text(inout s, "bti j"),
+        BTI_JC => text(inout s, "bti jc"),
+        RETAA => {
+            text(inout s, "retaasp");
+            s.kind = KIND_END;
+        },
+        RETAB => {
+            text(inout s, "retabsp");
+            s.kind = KIND_END;
+        },
+        CSDB => text(inout s, "csdb"),
+        DMB_ISH => text(inout s, "dmb ish"),
+        DMB_ISHLD => text(inout s, "dmb ishld"),
+        DSB_ISH => text(inout s, "dsb ish"),
+        ISB => text(inout s, "isb"),
+        _ => {
+            if (s.word & CLREX_MASK) == CLREX {
+                text(inout s, "clrex");
+                return true;
+            }
+            let trap = s.word & BRK_MASK;
+            if trap == BRK || trap == HLT {
+                op(inout s, if trap == BRK { "brk" } else { "hlt" });
+                text(inout s, "#");
+                put_hex(inout s.text, bits(in s, 5, 16));
+                s.kind = KIND_END;
+                return true;
+            }
+            return false;
+        },
+    }
+    true
+}
+
+// ------------------------------------------------------ loads and stores
+// A load or store's register and mnemonic, from size, V and opc.
+struct Access {
+    valid: bool,
+    load: bool,
+    // Register: an integer one of `size`, else a b/h/s/d/q one.
+    vector: bool,
+    size: u64,
+    // Bytes moved, which scale an unsigned offset.
+    bytes: u64,
+    // The integer form, `size * 4 + opc`, which names the mnemonic.
+    form: u64,
+}
+
+// Integer load and store forms by `size * 4 + opc`.
+const FORM_STRB: u64 = 0;
+const FORM_LDRB: u64 = 1;
+const FORM_LDRSB_X: u64 = 2;
+const FORM_LDRSB_W: u64 = 3;
+const FORM_STRH: u64 = 4;
+const FORM_LDRH: u64 = 5;
+const FORM_LDRSH_X: u64 = 6;
+const FORM_LDRSH_W: u64 = 7;
+const FORM_STR_W: u64 = 8;
+const FORM_LDR_W: u64 = 9;
+const FORM_LDRSW: u64 = 10;
+const FORM_STR_X: u64 = 12;
+const FORM_LDR_X: u64 = 13;
+// The scalar floating-point and vector forms.
+const FORM_VECTOR_STORE: u64 = 16;
+const FORM_VECTOR_LOAD: u64 = 17;
+const FORM_NONE: u64 = 18;
+const Q_REGISTER_BYTES: u64 = 16;
+
+fn access(size: u64, vector: bool, opc: u64) -> Access {
+    let mut a = Access {
+        valid: true,
+        load: opc != 0,
+        vector: vector,
+        size: SIZE_64,
+        bytes: wrapping_shl_u64(1, wrapping_u32(size)),
+        form: FORM_NONE,
+    };
+    if vector {
+        // opc 10/11 with size 00 is a q register.
+        if opc >= 2 {
+            if size != 0 {
+                a.valid = false;
+            }
+            a.bytes = Q_REGISTER_BYTES;
+            a.load = opc == 3;
+        }
+        a.form = if a.load {
+            FORM_VECTOR_LOAD
+        } else {
+            FORM_VECTOR_STORE
+        };
+        return a;
+    }
+    let form = pack(size, 4, opc);
+    let (reg, load): (u64, bool) = match form {
+        FORM_STRB | FORM_STRH => (SIZE_32, false),
+        FORM_LDRB | FORM_LDRSB_W | FORM_LDRH | FORM_LDRSH_W | FORM_LDR_W => (SIZE_32, true),
+        FORM_STR_W => (SIZE_32, false),
+        FORM_LDRSB_X | FORM_LDRSH_X | FORM_LDRSW | FORM_LDR_X => (SIZE_64, true),
+        FORM_STR_X => (SIZE_64, false),
+        _ => {
+            a.valid = false;
+            (SIZE_64, false)
+        },
+    };
+    a.form = form;
+    a.size = reg;
+    a.load = load;
+    a
+}
+
+fn access_name(form: u64) -> Str {
+    match form {
+        FORM_STRB => "strb",
+        FORM_LDRB => "ldrb",
+        FORM_LDRSB_X | FORM_LDRSB_W => "ldrsb",
+        FORM_STRH => "strh",
+        FORM_LDRH => "ldrh",
+        FORM_LDRSH_X | FORM_LDRSH_W => "ldrsh",
+        FORM_LDRSW => "ldrsw",
+        FORM_STR_W | FORM_STR_X | FORM_VECTOR_STORE => "str",
+        _ => "ldr",
+    }
+}
+
+// `high * scale + low`, to match on several fields at once.
+fn pack(high: u64, scale: u64, low: u64) -> u64 {
+    wrapping_add(wrapping_mul(high, scale), low)
+}
+
+fn transfer_register(inout s: A64, in a: Access, reg: u64) {
+    if a.vector {
+        fpr(inout s, reg, a.bytes);
+    } else {
+        gpr(inout s, reg, a.size, false);
+    }
+}
+
+fn load_store(inout s: A64) -> bool {
+    let op0 = bits(in s, 28, 2);
+    let vector = bit(in s, 26) == 1;
+    if op0 == 0 {
+        if vector {
+            return replicate(inout s);
+        }
+        return exclusive(inout s);
+    }
+    if op0 == 2 {
+        return pair(inout s);
+    }
+    if op0 == 1 {
+        return literal(inout s);
+    }
+    let size = bits(in s, 30, 2);
+    let opc = bits(in s, 22, 2);
+    if bit(in s, 24) == 0 && bit(in s, 21) == 1 && bits(in s, 10, 2) == 0 && !vector {
+        return atomic(inout s);
+    }
+    let a = access(size, vector, opc);
+    if !a.valid {
+        return false;
+    }
+    let base = rn(in s);
+    let t = rd(in s);
+    if bit(in s, 24) == 1 {
+        // unsigned scaled offset
+        let offset = wrapping_mul(bits(in s, 10, 12), a.bytes);
+        op(inout s, in access_name(a.form));
+        transfer_register(inout s, in a, t);
+        text(inout s, ", [");
+        xsp(inout s, base);
+        if offset != 0 {
+            comma(inout s);
+            imm(inout s, offset);
+        }
+        text(inout s, "]");
+        return true;
+    }
+    if bit(in s, 21) == 1 {
+        if bits(in s, 10, 2) != 2 {
+            return false;
+        }
+        // register offset
+        let option = bits(in s, 13, 3);
+        let scaled = bit(in s, 12) == 1;
+        op(inout s, in access_name(a.form));
+        transfer_register(inout s, in a, t);
+        text(inout s, ", [");
+        xsp(inout s, base);
+        comma(inout s);
+        let index_size = if option == 2 || option == 6 {
+            SIZE_32
+        } else {
+            SIZE_64
+        };
+        gpr(inout s, rm(in s), index_size, false);
+        let amount = trailing_zeros(a.bytes);
+        if option == 3 {
+            if scaled {
+                text(inout s, ", LSL #");
+                put_decimal(inout s.text, amount);
+            }
+        } else {
+            comma(inout s);
+            text(inout s, in extend_name(option));
+            if scaled {
+                text(inout s, " #");
+                put_decimal(inout s.text, amount);
+            }
+        }
+        text(inout s, "]");
+        return true;
+    }
+    let offset = sign_extend(bits(in s, 12, 9), 9);
+    let mode = bits(in s, 10, 2);
+    match mode {
+        0 => {
+            // Cranelift chooses the unscaled encoding when it emits a
+            // register-plus-offset address and still prints it as `ldr`.
+            op(inout s, in access_name(a.form));
+            transfer_register(inout s, in a, t);
+            text(inout s, ", [");
+            xsp(inout s, base);
+            if offset != 0 {
+                comma(inout s);
+                simm(inout s, offset);
+            }
+            text(inout s, "]");
+        },
+        1 => {
+            op(inout s, in access_name(a.form));
+            transfer_register(inout s, in a, t);
+            text(inout s, ", [");
+            xsp(inout s, base);
+            text(inout s, "], ");
+            simm(inout s, offset);
+        },
+        3 => {
+            op(inout s, in access_name(a.form));
+            transfer_register(inout s, in a, t);
+            text(inout s, ", [");
+            xsp(inout s, base);
+            comma(inout s);
+            simm(inout s, offset);
+            text(inout s, "]!");
+        },
+        _ => return false,
+    }
+    true
+}
+
+// `ldr rt, pc+offset`: a load from a literal pool next to the code.
+fn literal(inout s: A64) -> bool {
+    if bits(in s, 24, 2) != 0 {
+        return false;
+    }
+    let opc = bits(in s, 30, 2);
+    let offset = wrapping_shl_u64(sign_extend(bits(in s, 5, 19), 19), 2);
+    if bit(in s, 26) == 1 {
+        if opc == 3 {
+            return false;
+        }
+        op(inout s, "ldr");
+        fpr(inout s, rd(in s), wrapping_shl_u64(4, wrapping_u32(opc)));
+    } else {
+        match opc {
+            0 => {
+                op(inout s, "ldr");
+                gpr(inout s, rd(in s), SIZE_32, false);
+            },
+            1 => {
+                op(inout s, "ldr");
+                x(inout s, rd(in s));
+            },
+            2 => {
+                op(inout s, "ldrsw");
+                x(inout s, rd(in s));
+            },
+            _ => return false,
+        }
+    }
+    text(inout s, ", pc+");
+    put_signed_decimal(inout s.text, offset);
+    s.data_kind = DATA_CONSTANT;
+    s.data = wrapping_add(s.at, offset);
+    true
+}
+
+// `ld1r { vt.T }, [xn]`: one element loaded into every lane.
+const LD1R_MASK: u64 = 0xbffff000;
+const LD1R: u64 = 0x0d40c000;
+
+fn replicate(inout s: A64) -> bool {
+    if (s.word & LD1R_MASK) != LD1R {
+        return false;
+    }
+    op(inout s, "ld1r");
+    text(inout s, "{ ");
+    vreg(inout s, rd(in s), lane_bytes(bits(in s, 10, 2)), bit(in s, 30));
+    text(inout s, " }, [");
+    xsp(inout s, rn(in s));
+    text(inout s, "]");
+    true
+}
+
+// The LSE atomics: `ldaddal w1, w2, [x3]`, `swpal`...
+fn atomic(inout s: A64) -> bool {
+    let size = bits(in s, 30, 2);
+    let name = match pack(bit(in s, 15), 8, bits(in s, 12, 3)) {
+        0 => "ldadd",
+        1 => "ldclr",
+        2 => "ldeor",
+        3 => "ldset",
+        4 => "ldsmax",
+        5 => "ldsmin",
+        6 => "ldumax",
+        7 => "ldumin",
+        8 => "swp",
+        _ => return false,
+    };
+    let order = match pack(bit(in s, 23), 2, bit(in s, 22)) {
+        0 => "",
+        1 => "l",
+        2 => "a",
+        _ => "al",
+    };
+    let width = match size {
+        0 => "b",
+        1 => "h",
+        _ => "",
+    };
+    text(inout s, in name);
+    text(inout s, in order);
+    op(inout s, in width);
+    let reg_size = if size == 3 { SIZE_64 } else { SIZE_32 };
+    gpr(inout s, rm(in s), reg_size, false);
+    comma(inout s);
+    gpr(inout s, rd(in s), reg_size, false);
+    text(inout s, ", [");
+    xsp(inout s, rn(in s));
+    text(inout s, "]");
+    true
+}
+
+fn trailing_zeros(value: u64) -> u64 {
+    let mut count: u64 = 0;
+    let mut v = value;
+    while v > 1 {
+        v = wrapping_shr_u64(v, 1);
+        count = wrapping_add(count, 1);
+    }
+    count
+}
+
+fn pair(inout s: A64) -> bool {
+    let opc = bits(in s, 30, 2);
+    let vector = bit(in s, 26) == 1;
+    let mode = bits(in s, 23, 2);
+    if mode == 0 {
+        return false;
+    }
+    let load = bit(in s, 22) == 1;
+    let bytes = if vector {
+        wrapping_shl_u64(4, wrapping_u32(opc))
+    } else if opc == 2 {
+        8
+    } else if opc == 0 {
+        4
+    } else {
+        return false;
+    };
+    if vector && opc == 3 {
+        return false;
+    }
+    let offset = wrapping_mul(sign_extend(bits(in s, 15, 7), 7), bytes);
+    let first = rd(in s);
+    let second = ra(in s);
+    op(inout s, if load { "ldp" } else { "stp" });
+    if vector {
+        fpr(inout s, first, bytes);
+        comma(inout s);
+        fpr(inout s, second, bytes);
+    } else {
+        let size = if bytes == 8 { SIZE_64 } else { SIZE_32 };
+        gpr(inout s, first, size, false);
+        comma(inout s);
+        gpr(inout s, second, size, false);
+    }
+    text(inout s, ", [");
+    xsp(inout s, rn(in s));
+    match mode {
+        1 => {
+            text(inout s, "], ");
+            simm(inout s, offset);
+        },
+        2 => {
+            if offset != 0 {
+                comma(inout s);
+                simm(inout s, offset);
+            }
+            text(inout s, "]");
+        },
+        _ => {
+            comma(inout s);
+            simm(inout s, offset);
+            text(inout s, "]!");
+        },
+    }
+    true
+}
+
+// Exclusive and acquire/release loads and stores, and compare-and-swap.
+fn exclusive(inout s: A64) -> bool {
+    if bits(in s, 24, 4) != 8 {
+        return false;
+    }
+    let size = bits(in s, 30, 2);
+    let load = bit(in s, 22) == 1;
+    let o2 = bit(in s, 23);
+    let o1 = bit(in s, 21);
+    let o0 = bit(in s, 15);
+    let reg_size = if size == 3 { SIZE_64 } else { SIZE_32 };
+    let suffix = match size {
+        0 => "b",
+        1 => "h",
+        _ => "",
+    };
+    if o2 == 1 && o1 == 1 {
+        // cas family: casb, cash, cas with a, l, al.
+        let name = match pack(bit(in s, 22), 2, o0) {
+            0 => "cas",
+            1 => "casl",
+            2 => "casa",
+            _ => "casal",
+        };
+        text(inout s, in name);
+        op(inout s, in suffix);
+        // Cranelift writes the compared register twice, as read and written.
+        gpr(inout s, rm(in s), reg_size, false);
+        comma(inout s);
+        gpr(inout s, rm(in s), reg_size, false);
+        comma(inout s);
+        gpr(inout s, rd(in s), reg_size, false);
+        text(inout s, ", [");
+        xsp(inout s, rn(in s));
+        text(inout s, "]");
+        return true;
+    }
+    if o1 == 1 {
+        return false;
+    }
+    let name = if o2 == 0 {
+        if load {
+            if o0 == 1 { "ldaxr" } else { "ldxr" }
+        } else if o0 == 1 {
+            "stlxr"
+        } else {
+            "stxr"
+        }
+    } else if load {
+        if o0 == 1 { "ldar" } else { "ldlar" }
+    } else if o0 == 1 {
+        "stlr"
+    } else {
+        "stllr"
+    };
+    text(inout s, in name);
+    op(inout s, in suffix);
+    if o2 == 0 && !load {
+        gpr(inout s, rm(in s), SIZE_32, false);
+        comma(inout s);
+    }
+    gpr(inout s, rd(in s), reg_size, false);
+    text(inout s, ", [");
+    xsp(inout s, rn(in s));
+    text(inout s, "]");
+    true
+}
+
+// ------------------------------------------------ data processing (reg)
+
+fn data_register(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    let op1 = bit(in s, 28);
+    let op2 = bits(in s, 21, 4);
+    if op1 == 0 {
+        if bit(in s, 24) == 0 {
+            return logical_register(inout s);
+        }
+        if bit(in s, 21) == 0 {
+            return add_shifted(inout s);
+        }
+        return add_extended(inout s);
+    }
+    match op2 {
+        0 => {
+            // adc, adcs, sbc, sbcs
+            if bits(in s, 10, 6) != 0 {
+                return false;
+            }
+            let name = match bits(in s, 29, 2) {
+                0 => "adc",
+                1 => "adcs",
+                2 => "sbc",
+                _ => "sbcs",
+            };
+            three(inout s, in name, sf);
+            true
+        },
+        2 => conditional_compare(inout s),
+        4 => conditional_select(inout s),
+        6 => {
+            if bit(in s, 30) == 1 {
+                return one_source(inout s);
+            }
+            two_source(inout s)
+        },
+        _ => {
+            if bit(in s, 24) == 1 {
+                return three_source(inout s);
+            }
+            false
+        },
+    }
+}
+
+fn three(inout s: A64, in name: Str, sf: u64) {
+    op(inout s, in name);
+    gpr(inout s, rd(in s), sf, false);
+    comma(inout s);
+    gpr(inout s, rn(in s), sf, false);
+    comma(inout s);
+    gpr(inout s, rm(in s), sf, false);
+}
+
+fn shift_suffix(inout s: A64) {
+    let amount = bits(in s, 10, 6);
+    if amount != 0 {
+        comma(inout s);
+        text(inout s, in shift_name(bits(in s, 22, 2)));
+        text(inout s, " ");
+        put_decimal(inout s.text, amount);
+    }
+}
+
+fn logical_register(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    if sf == SIZE_32 && bit(in s, 15) == 1 {
+        return false;
+    }
+    let opc = bits(in s, 29, 2);
+    let negate = bit(in s, 21) == 1;
+    if opc == 1 && !negate && rn(in s) == ZERO_OR_SP && bits(in s, 10, 6) == 0 {
+        op(inout s, "mov");
+        gpr(inout s, rd(in s), sf, false);
+        comma(inout s);
+        gpr(inout s, rm(in s), sf, false);
+        return true;
+    }
+    let name = match pack(opc, 2, if negate { 1 } else { 0 }) {
+        0 => "and",
+        1 => "bic",
+        2 => "orr",
+        3 => "orn",
+        4 => "eor",
+        5 => "eon",
+        6 => "ands",
+        _ => "bics",
+    };
+    three(inout s, in name, sf);
+    shift_suffix(inout s);
+    true
+}
+
+fn add_shifted(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    if bits(in s, 22, 2) == 3 {
+        return false;
+    }
+    let name = match bits(in s, 29, 2) {
+        0 => "add",
+        1 => "adds",
+        2 => "sub",
+        _ => "subs",
+    };
+    three(inout s, in name, sf);
+    shift_suffix(inout s);
+    true
+}
+
+fn add_extended(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    if bits(in s, 22, 2) != 0 || bits(in s, 10, 3) > 4 {
+        return false;
+    }
+    let flags = bit(in s, 29) == 1;
+    let name = match bits(in s, 29, 2) {
+        0 => "add",
+        1 => "adds",
+        2 => "sub",
+        _ => "subs",
+    };
+    op(inout s, in name);
+    gpr(inout s, rd(in s), sf, !flags);
+    comma(inout s);
+    gpr(inout s, rn(in s), sf, true);
+    comma(inout s);
+    gpr(inout s, rm(in s), sf, false);
+    comma(inout s);
+    text(inout s, in extend_name(bits(in s, 13, 3)));
+    let amount = bits(in s, 10, 3);
+    if amount != 0 {
+        text(inout s, " #");
+        put_decimal(inout s.text, amount);
+    }
+    true
+}
+
+fn nzcv(inout s: A64, flags: u64) {
+    text(inout s, "#");
+    text(inout s, if (flags & 8) != 0 { "N" } else { "n" });
+    text(inout s, if (flags & 4) != 0 { "Z" } else { "z" });
+    text(inout s, if (flags & 2) != 0 { "C" } else { "c" });
+    text(inout s, if (flags & 1) != 0 { "V" } else { "v" });
+}
+
+fn conditional_compare(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    if bit(in s, 29) != 1 || bit(in s, 10) != 0 || bit(in s, 4) != 0 {
+        return false;
+    }
+    op(inout s, if bit(in s, 30) == 1 { "ccmp" } else { "ccmn" });
+    gpr(inout s, rn(in s), sf, false);
+    comma(inout s);
+    if bit(in s, 11) == 1 {
+        imm(inout s, rm(in s));
+    } else {
+        gpr(inout s, rm(in s), sf, false);
+    }
+    comma(inout s);
+    nzcv(inout s, bits(in s, 0, 4));
+    comma(inout s);
+    text(inout s, in condition(bits(in s, 12, 4)));
+    true
+}
+
+fn conditional_select(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    if bit(in s, 29) != 0 || bit(in s, 11) != 0 {
+        return false;
+    }
+    let negate = bit(in s, 30);
+    let increment = bit(in s, 10);
+    let cond = bits(in s, 12, 4);
+    let n = rn(in s);
+    let m = rm(in s);
+    if n == ZERO_OR_SP && m == ZERO_OR_SP && negate != increment {
+        // cset and csetm: csinc and csinv of zero on the inverted condition.
+        op(inout s, if negate == 1 { "csetm" } else { "cset" });
+        gpr(inout s, rd(in s), sf, false);
+        comma(inout s);
+        text(inout s, in condition(cond ^ CONDITION_INVERT));
+        return true;
+    }
+    let name = match pack(negate, 2, increment) {
+        0 => "csel",
+        1 => "csinc",
+        2 => "csinv",
+        _ => "csneg",
+    };
+    three(inout s, in name, sf);
+    comma(inout s);
+    text(inout s, in condition(cond));
+    true
+}
+
+fn one_source(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    if bits(in s, 16, 5) != 0 {
+        return false;
+    }
+    let name = match bits(in s, 10, 6) {
+        0 => "rbit",
+        1 => "rev16",
+        // Cranelift names the full-width byte reverse by its width.
+        2 => "rev32",
+        3 => if sf == SIZE_64 { "rev64" } else { return false },
+        4 => "clz",
+        5 => "cls",
+        _ => return false,
+    };
+    op(inout s, in name);
+    gpr(inout s, rd(in s), sf, false);
+    comma(inout s);
+    gpr(inout s, rn(in s), sf, false);
+    true
+}
+
+fn two_source(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    let name = match bits(in s, 10, 6) {
+        2 => "udiv",
+        3 => "sdiv",
+        8 => "lsl",
+        9 => "lsr",
+        10 => "asr",
+        // Cranelift spells a rotate by register `extr`.
+        11 => "extr",
+        _ => return false,
+    };
+    three(inout s, in name, sf);
+    true
+}
+
+fn three_source(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    let op31 = bits(in s, 21, 3);
+    let o0 = bit(in s, 15);
+    if op31 == 0 {
+        three(inout s, if o0 == 1 { "msub" } else { "madd" }, sf);
+        comma(inout s);
+        gpr(inout s, ra(in s), sf, false);
+        return true;
+    }
+    if sf == SIZE_32 {
+        return false;
+    }
+    if op31 == 2 || op31 == 6 {
+        if o0 != 0 {
+            return false;
+        }
+        three(inout s, if op31 == 2 { "smulh" } else { "umulh" }, SIZE_64);
+        return true;
+    }
+    let name = match pack(op31, 2, o0) {
+        2 => "smaddl",
+        3 => "smsubl",
+        10 => "umaddl",
+        11 => "umsubl",
+        _ => return false,
+    };
+    op(inout s, in name);
+    x(inout s, rd(in s));
+    comma(inout s);
+    gpr(inout s, rn(in s), SIZE_32, false);
+    comma(inout s);
+    gpr(inout s, rm(in s), SIZE_32, false);
+    comma(inout s);
+    x(inout s, ra(in s));
+    true
+}
+
+// --------------------------------------------- floating point and SIMD
+
+const SCALAR_FLOAT: u64 = 0x1e;
+const SCALAR_FLOAT_THREE_SOURCE: u64 = 0x1f;
+// Scalar pairwise: bits 17..21 and the opcode, bits 10..16, of addp.
+const PAIRWISE_SELECT: u64 = 0x18;
+const PAIRWISE_ADDP: u64 = 0x6e;
+// Bits 10..14 of a floating-point data-processing (1 source) instruction.
+const FLOAT_ONE_SOURCE: u64 = 0x10;
+
+fn float_simd(inout s: A64) -> bool {
+    let top = bits(in s, 24, 5);
+    if bit(in s, 30) == 0 && top == SCALAR_FLOAT_THREE_SOURCE {
+        return float_three_source(inout s);
+    }
+    if bit(in s, 30) == 0 && top == SCALAR_FLOAT {
+        return float_scalar(inout s);
+    }
+    if bit(in s, 31) != 0 {
+        return false;
+    }
+    if bit(in s, 28) == 1 {
+        if bit(in s, 30) == 0 {
+            return false;
+        }
+        return simd_scalar(inout s);
+    }
+    simd(inout s)
+}
+
+// Advanced SIMD scalar: copy (`mov s1, v30.s[2]`), pairwise
+// (`addp d0, v30.2d`) and shifts by immediate on d registers.
+fn simd_scalar(inout s: A64) -> bool {
+    let u = bit(in s, 29);
+    let top = bits(in s, 24, 5);
+    if top == SCALAR_FLOAT && u == 0 && bits(in s, 21, 3) == 0 && bits(in s, 10, 6) == 1 {
+        let (lane, index) = imm5_lane(bits(in s, 16, 5));
+        if lane == 0 {
+            return false;
+        }
+        op(inout s, "mov");
+        fpr(inout s, rd(in s), lane);
+        comma(inout s);
+        velement(inout s, rn(in s), lane, index);
+        return true;
+    }
+    if top == SCALAR_FLOAT
+        && u == 0
+        && bits(in s, 17, 5) == PAIRWISE_SELECT
+        && bits(in s, 10, 7) == PAIRWISE_ADDP
+    {
+        // addp d, v.2d
+        if bits(in s, 22, 2) != 3 {
+            return false;
+        }
+        op(inout s, "addp");
+        fpr(inout s, rd(in s), 8);
+        comma(inout s);
+        vreg(inout s, rn(in s), 8, 1);
+        return true;
+    }
+    if top == SCALAR_FLOAT_THREE_SOURCE && bit(in s, 10) == 1 && bit(in s, 22) == 1 {
+        // 64-bit shifts by immediate
+        let immhb = bits(in s, 16, 7);
+        let right = wrapping_sub(128, immhb);
+        let left = wrapping_sub(immhb, 64);
+        let (name, amount, insert) = match pack(u, 32, bits(in s, 11, 5)) {
+            0x00 => ("sshr", right, false),
+            0x20 => ("ushr", right, false),
+            0x0a => ("shl", left, false),
+            0x2a => ("sli", left, true),
+            _ => return false,
+        };
+        op(inout s, in name);
+        fpr(inout s, rd(in s), 8);
+        comma(inout s);
+        if insert {
+            fpr(inout s, rd(in s), 8);
+            comma(inout s);
+        }
+        fpr(inout s, rn(in s), 8);
+        comma(inout s);
+        imm(inout s, amount);
+        return true;
+    }
+    false
+}
+
+// The scalar size in bytes from the `type` field: 00 s, 01 d, 11 h.
+fn float_bytes(kind: u64) -> u64 {
+    match kind {
+        0 => 4,
+        1 => 8,
+        3 => 2,
+        _ => 0,
+    }
+}
+
+fn float_three_source(inout s: A64) -> bool {
+    let bytes = float_bytes(bits(in s, 22, 2));
+    if bytes == 0 {
+        return false;
+    }
+    let name = match pack(bit(in s, 21), 2, bit(in s, 15)) {
+        0 => "fmadd",
+        1 => "fmsub",
+        2 => "fnmadd",
+        _ => "fnmsub",
+    };
+    op(inout s, in name);
+    fpr(inout s, rd(in s), bytes);
+    comma(inout s);
+    fpr(inout s, rn(in s), bytes);
+    comma(inout s);
+    fpr(inout s, rm(in s), bytes);
+    comma(inout s);
+    fpr(inout s, ra(in s), bytes);
+    true
+}
+
+fn float_scalar(inout s: A64) -> bool {
+    let kind = bits(in s, 22, 2);
+    let bytes = float_bytes(kind);
+    if bit(in s, 21) == 0 {
+        return float_fixed_point(inout s);
+    }
+    let low = bits(in s, 10, 2);
+    if low == 0 {
+        if bits(in s, 10, 3) == 4 {
+            // fmov immediate
+            if bytes == 0 || bits(in s, 5, 5) != 0 {
+                return false;
+            }
+            op(inout s, "fmov");
+            fpr(inout s, rd(in s), bytes);
+            comma(inout s);
+            float_immediate(inout s, bits(in s, 13, 8));
+            return true;
+        }
+        if bits(in s, 10, 5) == 8 {
+            // fcmp
+            if bytes == 0 {
+                return false;
+            }
+            op(inout s, if bit(in s, 4) == 1 { "fcmpe" } else { "fcmp" });
+            fpr(inout s, rn(in s), bytes);
+            comma(inout s);
+            if bit(in s, 3) == 1 {
+                text(inout s, "#0.0");
+            } else {
+                fpr(inout s, rm(in s), bytes);
+            }
+            return true;
+        }
+        if bits(in s, 10, 5) == FLOAT_ONE_SOURCE {
+            return float_one_source(inout s, bytes);
+        }
+        if bits(in s, 10, 6) == 0 {
+            return float_integer(inout s);
+        }
+        return false;
+    }
+    if bytes == 0 {
+        return false;
+    }
+    if low == 2 {
+        let name = match bits(in s, 12, 4) {
+            0 => "fmul",
+            1 => "fdiv",
+            2 => "fadd",
+            3 => "fsub",
+            4 => "fmax",
+            5 => "fmin",
+            6 => "fmaxnm",
+            7 => "fminnm",
+            8 => "fnmul",
+            _ => return false,
+        };
+        op(inout s, in name);
+        fpr(inout s, rd(in s), bytes);
+        comma(inout s);
+        fpr(inout s, rn(in s), bytes);
+        comma(inout s);
+        fpr(inout s, rm(in s), bytes);
+        return true;
+    }
+    if low == 3 {
+        op(inout s, "fcsel");
+        fpr(inout s, rd(in s), bytes);
+        comma(inout s);
+        fpr(inout s, rn(in s), bytes);
+        comma(inout s);
+        fpr(inout s, rm(in s), bytes);
+        comma(inout s);
+        text(inout s, in condition(bits(in s, 12, 4)));
+        return true;
+    }
+    false
+}
+
+fn float_one_source(inout s: A64, bytes: u64) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let opcode = bits(in s, 15, 6);
+    if opcode >= 4 && opcode <= 7 {
+        // fcvt to s (4), d (5) or h (7)
+        let to = match opcode {
+            4 => 4,
+            5 => 8,
+            7 => 2,
+            _ => return false,
+        };
+        op(inout s, "fcvt");
+        fpr(inout s, rd(in s), to);
+        comma(inout s);
+        fpr(inout s, rn(in s), bytes);
+        return true;
+    }
+    let name = match opcode {
+        0 => "fmov",
+        1 => "fabs",
+        2 => "fneg",
+        3 => "fsqrt",
+        8 => "frintn",
+        9 => "frintp",
+        10 => "frintm",
+        11 => "frintz",
+        12 => "frinta",
+        14 => "frintx",
+        15 => "frinti",
+        _ => return false,
+    };
+    op(inout s, in name);
+    fpr(inout s, rd(in s), bytes);
+    comma(inout s);
+    fpr(inout s, rn(in s), bytes);
+    true
+}
+
+// Conversions between floating point and integer registers, and fmov
+// between them.
+fn float_integer(inout s: A64) -> bool {
+    let sf = bit(in s, 31);
+    let kind = bits(in s, 22, 2);
+    let rmode = bits(in s, 19, 2);
+    let opcode = bits(in s, 16, 3);
+    if kind == 2 {
+        // fmov x, v.d[1] and back
+        if sf != SIZE_64 || rmode != 1 || opcode < 6 {
+            return false;
+        }
+        op(inout s, "fmov");
+        if opcode == 6 {
+            x(inout s, rd(in s));
+            comma(inout s);
+            velement(inout s, rn(in s), 8, 1);
+        } else {
+            velement(inout s, rd(in s), 8, 1);
+            comma(inout s);
+            x(inout s, rn(in s));
+        }
+        return true;
+    }
+    let bytes = float_bytes(kind);
+    if bytes == 0 {
+        return false;
+    }
+    if opcode == 6 || opcode == 7 {
+        if rmode != 0 {
+            return false;
+        }
+        op(inout s, "fmov");
+        if opcode == 6 {
+            gpr(inout s, rd(in s), sf, false);
+            comma(inout s);
+            fpr(inout s, rn(in s), bytes);
+        } else {
+            fpr(inout s, rd(in s), bytes);
+            comma(inout s);
+            gpr(inout s, rn(in s), sf, false);
+        }
+        return true;
+    }
+    if opcode == 2 || opcode == 3 {
+        if rmode != 0 {
+            return false;
+        }
+        op(inout s, if opcode == 2 { "scvtf" } else { "ucvtf" });
+        fpr(inout s, rd(in s), bytes);
+        comma(inout s);
+        gpr(inout s, rn(in s), sf, false);
+        return true;
+    }
+    if opcode > 1 {
+        return false;
+    }
+    let rounding = match rmode {
+        0 => "n",
+        1 => "p",
+        2 => "m",
+        _ => "z",
+    };
+    text(inout s, "fcvt");
+    text(inout s, in rounding);
+    op(inout s, if opcode == 0 { "s" } else { "u" });
+    gpr(inout s, rd(in s), sf, false);
+    comma(inout s);
+    fpr(inout s, rn(in s), bytes);
+    true
+}
+
+fn float_fixed_point(inout s: A64) -> bool {
+    false
+}
+
+// The value of an 8-bit floating-point immediate abcdefgh:
+// ±(16 + efgh) / 16 times 2 to the power NOT(b):c:d - 3, so from 0.125 to
+// 31. In units of 1/128 it is the exact integer (16 + efgh) << NOT(b):c:d,
+// which prints as Rust's shortest float display does.
+const FLOAT_IMM_SIGN: u64 = 0x80;
+const FLOAT_IMM_EXPONENT_FLIP: u64 = 0x4;
+// imm8 is a:b:cd:efgh, and the value (16 + efgh) << (NOT(b):c:d) / 128.
+const FLOAT_IMM_FRACTION_MASK: u64 = 0xf;
+const FLOAT_IMM_IMPLICIT_ONE: u64 = 16;
+const FLOAT_IMM_EXPONENT_SHIFT: u32 = 4;
+const FLOAT_IMM_EXPONENT_MASK: u64 = 0x7;
+const FRACTION_UNITS: u64 = 128;
+const FRACTION_BITS: u32 = 7;
+const DECIMAL: u64 = 10;
+const ASCII_ZERO: u8 = 0x30;
+
+fn float_immediate(inout s: A64, imm8: u64) {
+    let mantissa = wrapping_add(FLOAT_IMM_IMPLICIT_ONE, imm8 & FLOAT_IMM_FRACTION_MASK);
+    let exponent = (wrapping_shr_u64(imm8, FLOAT_IMM_EXPONENT_SHIFT) & FLOAT_IMM_EXPONENT_MASK)
+        ^ FLOAT_IMM_EXPONENT_FLIP;
+    let units = wrapping_shl_u64(mantissa, wrapping_u32(exponent));
+    text(inout s, "#");
+    if (imm8 & FLOAT_IMM_SIGN) != 0 {
+        text(inout s, "-");
+    }
+    put_decimal(inout s.text, wrapping_shr_u64(units, FRACTION_BITS));
+    let mut fraction = units & wrapping_sub(FRACTION_UNITS, 1);
+    if fraction != 0 {
+        text(inout s, ".");
+        while fraction != 0 {
+            fraction = wrapping_mul(fraction, DECIMAL);
+            s.text.push(wrapping_u8(wrapping_add(
+                widen_u64(ASCII_ZERO),
+                wrapping_shr_u64(fraction, FRACTION_BITS)
+            )));
+            fraction = fraction & wrapping_sub(FRACTION_UNITS, 1);
+        }
+    }
+}
+
+// ---------------------------------------------------- Advanced SIMD
+
+// Bits 24..28 of the vector groups: three-register and similar, then
+// modified immediate and shift by immediate.
+const SIMD_REGISTERS: u64 = 0x0e;
+const SIMD_IMMEDIATE: u64 = 0x0f;
+
+fn simd(inout s: A64) -> bool {
+    let q = bit(in s, 30);
+    let u = bit(in s, 29);
+    let top = bits(in s, 24, 5);
+    if top == SIMD_REGISTERS && bit(in s, 21) == 1 && bit(in s, 10) == 1 {
+        return simd_three_same(inout s, q, u);
+    }
+    if top == SIMD_REGISTERS
+        && bit(in s, 21) == 1
+        && bits(in s, 17, 4) == 0
+        && bits(in s, 10, 2) == 2
+    {
+        return simd_two_misc(inout s, q, u);
+    }
+    if top == SIMD_REGISTERS
+        && bit(in s, 21) == 1
+        && bits(in s, 17, 4) == 8
+        && bits(in s, 10, 2) == 2
+    {
+        return simd_across(inout s, q, u);
+    }
+    if top == SIMD_REGISTERS && bit(in s, 21) == 1 && bits(in s, 10, 2) == 0 {
+        return simd_three_different(inout s, q, u);
+    }
+    if top == SIMD_REGISTERS && bits(in s, 21, 3) == 0 && bit(in s, 15) == 0 && bit(in s, 10) == 1 {
+        return simd_copy(inout s, q, u);
+    }
+    if top == SIMD_REGISTERS
+        && bit(in s, 21) == 0
+        && bit(in s, 15) == 0
+        && bits(in s, 10, 2) == 0
+        && u == 0
+    {
+        return simd_table(inout s, q);
+    }
+    if top == SIMD_REGISTERS
+        && bit(in s, 21) == 0
+        && bit(in s, 15) == 0
+        && bits(in s, 10, 2) == 2
+        && u == 0
+    {
+        return simd_permute(inout s, q);
+    }
+    if top == SIMD_REGISTERS
+        && u == 1
+        && bits(in s, 21, 3) == 0
+        && bit(in s, 15) == 0
+        && bit(in s, 10) == 0
+    {
+        // ext
+        op(inout s, "ext");
+        vreg(inout s, rd(in s), 1, q);
+        comma(inout s);
+        vreg(inout s, rn(in s), 1, q);
+        comma(inout s);
+        vreg(inout s, rm(in s), 1, q);
+        comma(inout s);
+        imm(inout s, bits(in s, 11, 4));
+        return true;
+    }
+    if top == SIMD_IMMEDIATE && bit(in s, 10) == 1 {
+        if bits(in s, 19, 4) == 0 {
+            return simd_modified_immediate(inout s, q, u);
+        }
+        return simd_shift_immediate(inout s, q, u);
+    }
+    false
+}
+
+fn lane_bytes(size: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(size))
+}
+
+fn vector3(inout s: A64, in name: Str, lane: u64, q: u64, accumulate: bool) -> bool {
+    op(inout s, in name);
+    vreg(inout s, rd(in s), lane, q);
+    comma(inout s);
+    if accumulate {
+        vreg(inout s, rd(in s), lane, q);
+        comma(inout s);
+    }
+    vreg(inout s, rn(in s), lane, q);
+    comma(inout s);
+    vreg(inout s, rm(in s), lane, q);
+    true
+}
+
+// Three-same opcodes from this one up are floating point.
+const THREE_SAME_FLOAT: u64 = 0x18;
+// The low four bits of a floating-point three-same opcode.
+const THREE_SAME_FLOAT_OPCODE: u64 = 0xf;
+
+fn simd_three_same(inout s: A64, q: u64, u: u64) -> bool {
+    let size = bits(in s, 22, 2);
+    let opcode = bits(in s, 11, 5);
+    if opcode >= THREE_SAME_FLOAT {
+        // floating point: size bit 0 picks s or d, bit 1 the second op.
+        let lane = if (size & 1) == 1 { 8 } else { 4 };
+        if lane == 8 && q == 0 {
+            return false;
+        }
+        let high = wrapping_shr_u64(size, 1);
+        let (name, accumulate) = match pack(
+            u,
+            32,
+            pack(high, 16, opcode & THREE_SAME_FLOAT_OPCODE)
+        ) {
+            0x9 => ("fmla", true),
+            0x19 => ("fmls", true),
+            0xa => ("fadd", false),
+            0x1a => ("fsub", false),
+            0xc => ("fcmeq", false),
+            0xe => ("fmax", false),
+            0x1e => ("fmin", false),
+            0x8 => ("fmaxnm", false),
+            0x18 => ("fminnm", false),
+            0x2a => ("faddp", false),
+            0x2b => ("fmul", false),
+            0x2c => ("fcmge", false),
+            0x3c => ("fcmgt", false),
+            0x2f => ("fdiv", false),
+            0x3a => ("fabd", false),
+            _ => return false,
+        };
+        return vector3(inout s, in name, lane, q, accumulate);
+    }
+    if opcode == 3 {
+        // logical: size picks the op
+        let (name, accumulate) = match pack(u, 4, size) {
+            0 => ("and", false),
+            1 => ("bic", false),
+            2 => ("orr", false),
+            3 => ("orn", false),
+            4 => ("eor", false),
+            5 => ("bsl", true),
+            6 => ("bit", true),
+            _ => ("bif", true),
+        };
+        if u == 0 && size == 2 && rn(in s) == rm(in s) {
+            op(inout s, "mov");
+            vreg(inout s, rd(in s), 1, q);
+            comma(inout s);
+            vreg(inout s, rn(in s), 1, q);
+            return true;
+        }
+        return vector3(inout s, in name, 1, q, accumulate);
+    }
+    let lane = lane_bytes(size);
+    if lane == 8 && q == 0 {
+        return false;
+    }
+    let (name, accumulate) = match pack(u, 32, opcode) {
+        0x01 => ("sqadd", false),
+        0x21 => ("uqadd", false),
+        0x02 => ("srhadd", false),
+        0x22 => ("urhadd", false),
+        0x05 => ("sqsub", false),
+        0x25 => ("uqsub", false),
+        0x06 => ("cmgt", false),
+        0x26 => ("cmhi", false),
+        0x07 => ("cmge", false),
+        0x27 => ("cmhs", false),
+        0x08 => ("sshl", false),
+        0x28 => ("ushl", false),
+        0x0c => ("smax", false),
+        0x2c => ("umax", false),
+        0x0d => ("smin", false),
+        0x2d => ("umin", false),
+        0x10 => ("add", false),
+        0x30 => ("sub", false),
+        0x11 => ("cmtst", false),
+        0x31 => ("cmeq", false),
+        0x12 => ("mla", true),
+        0x32 => ("mls", true),
+        0x13 => ("mul", false),
+        0x14 => ("smaxp", false),
+        0x34 => ("umaxp", false),
+        0x15 => ("sminp", false),
+        0x35 => ("uminp", false),
+        0x16 => ("sqdmulh", false),
+        0x36 => ("sqrdmulh", false),
+        0x17 => ("addp", false),
+        _ => return false,
+    };
+    vector3(inout s, in name, lane, q, accumulate)
+}
+
+// `op vd.T, vn.T`.
+fn vector2(inout s: A64, in name: Str, lane_d: u64, q_d: u64, lane_n: u64, q_n: u64) -> bool {
+    op(inout s, in name);
+    vreg(inout s, rd(in s), lane_d, q_d);
+    comma(inout s);
+    vreg(inout s, rn(in s), lane_n, q_n);
+    true
+}
+
+fn simd_two_misc(inout s: A64, q: u64, u: u64) -> bool {
+    let size = bits(in s, 22, 2);
+    let opcode = bits(in s, 12, 5);
+    let lane = lane_bytes(size);
+    let float_lane = if (size & 1) == 1 { 8 } else { 4 };
+    let high = wrapping_shr_u64(size, 1);
+    let second = q == 1;
+    match pack(u, 32, opcode) {
+        0x00 => return vector2(inout s, "rev64", lane, q, lane, q),
+        0x01 => return vector2(inout s, "rev16", lane, q, lane, q),
+        0x20 => return vector2(inout s, "rev32", lane, q, lane, q),
+        0x05 => return vector2(inout s, "cnt", 1, q, 1, q),
+        0x02 => return vector2(inout s, "saddlp", wrapping_mul(lane, 2), q, lane, q),
+        0x22 => return vector2(inout s, "uaddlp", wrapping_mul(lane, 2), q, lane, q),
+        0x25 => {
+            if size == 0 {
+                return vector2(inout s, "mvn", 1, q, 1, q);
+            }
+            return vector2(inout s, "rbit", 1, q, 1, q);
+        },
+        0x0b => return vector2(inout s, "abs", lane, q, lane, q),
+        0x2b => return vector2(inout s, "neg", lane, q, lane, q),
+        0x08 | 0x09 | 0x0a | 0x29 => {
+            let name = match pack(u, 32, opcode) {
+                0x08 => "cmgt",
+                0x09 => "cmeq",
+                0x0a => "cmlt",
+                _ => "cmle",
+            };
+            vector2(inout s, in name, lane, q, lane, q);
+            text(inout s, ", #0");
+            return true;
+        },
+        0x28 => {
+            vector2(inout s, "cmge", lane, q, lane, q);
+            text(inout s, ", #0");
+            return true;
+        },
+        0x12 | 0x14 | 0x32 | 0x34 => {
+            // xtn, sqxtn, sqxtun, uqxtn: narrow to half the lane
+            let base = match pack(u, 32, opcode) {
+                0x12 => "xtn",
+                0x14 => "sqxtn",
+                0x32 => "sqxtun",
+                _ => "uqxtn",
+            };
+            return narrow(inout s, in base, lane, second);
+        },
+        0x33 => {
+            // shll
+            text(inout s, "shll");
+            if second {
+                text(inout s, "2");
+            }
+            text(inout s, " ");
+            vreg(inout s, rd(in s), wrapping_mul(lane, 2), 1);
+            comma(inout s);
+            vreg(inout s, rn(in s), lane, q);
+            text(inout s, ", ");
+            imm(inout s, wrapping_mul(lane, BITS_PER_BYTE));
+            return true;
+        },
+        _ => {},
+    }
+    // floating point forms
+    let (name, kind) = match pack(u, 64, pack(high, 32, opcode)) {
+        0x16 => ("fcvtn", 1),
+        0x17 => ("fcvtl", 2),
+        0x18 => ("frintn", 0),
+        0x19 => ("frintm", 0),
+        0x1a => ("fcvtns", 0),
+        0x1b => ("fcvtms", 0),
+        0x1c => ("fcvtas", 0),
+        0x1d => ("scvtf", 0),
+        0x38 => ("frintp", 0),
+        0x39 => ("frintz", 0),
+        0x3a => ("fcvtps", 0),
+        0x3b => ("fcvtzs", 0),
+        0x2c => ("fcmgt", 3),
+        0x2d => ("fcmeq", 3),
+        0x2e => ("fcmlt", 3),
+        0x2f => ("fabs", 0),
+        0x5d => ("ucvtf", 0),
+        0x58 => ("frinta", 0),
+        0x59 => ("frintx", 0),
+        0x7b => ("fcvtzu", 0),
+        0x79 => ("frinti", 0),
+        0x6c => ("fcmge", 3),
+        0x6d => ("fcmle", 3),
+        0x6f => ("fneg", 0),
+        0x7f => ("fsqrt", 0),
+        _ => return false,
+    };
+    if kind == 1 {
+        // fcvtn: s from d, h from s
+        return narrow(inout s, in name, wrapping_shr_u64(float_lane, 1), second);
+    }
+    if kind == 2 {
+        // fcvtl: widen
+        let from = if float_lane == 8 { 4 } else { 2 };
+        text(inout s, in name);
+        if second {
+            text(inout s, "2");
+        }
+        text(inout s, " ");
+        vreg(inout s, rd(in s), wrapping_mul(from, 2), 1);
+        comma(inout s);
+        vreg(inout s, rn(in s), from, q);
+        return true;
+    }
+    if float_lane == 8 && q == 0 {
+        return false;
+    }
+    vector2(inout s, in name, float_lane, q, float_lane, q);
+    if kind == 3 {
+        text(inout s, ", #0.0");
+    }
+    true
+}
+
+// A narrowing op to lanes of `to` bytes from lanes twice as wide; the `2`
+// form keeps the low half and Cranelift writes its destination twice.
+fn narrow(inout s: A64, in name: Str, to: u64, second: bool) -> bool {
+    if to == 8 {
+        return false;
+    }
+    let from = wrapping_mul(to, 2);
+    text(inout s, in name);
+    if second {
+        text(inout s, "2");
+    }
+    text(inout s, " ");
+    let q = if second { 1 } else { 0 };
+    vreg(inout s, rd(in s), to, q);
+    comma(inout s);
+    if second {
+        vreg(inout s, rd(in s), to, q);
+        comma(inout s);
+    }
+    vreg(inout s, rn(in s), from, 1);
+    true
+}
+
+fn simd_across(inout s: A64, q: u64, u: u64) -> bool {
+    let size = bits(in s, 22, 2);
+    let opcode = bits(in s, 12, 5);
+    let lane = lane_bytes(size);
+    let name = match pack(u, 32, opcode) {
+        0x03 => "saddlv",
+        0x23 => "uaddlv",
+        0x0a => "smaxv",
+        0x2a => "umaxv",
+        0x1a => "sminv",
+        0x3a => "uminv",
+        0x1b => "addv",
+        _ => return false,
+    };
+    let wide = opcode == 3;
+    op(inout s, in name);
+    fpr(inout s, rd(in s), if wide { wrapping_mul(lane, 2) } else { lane });
+    comma(inout s);
+    vreg(inout s, rn(in s), lane, q);
+    true
+}
+
+fn simd_three_different(inout s: A64, q: u64, u: u64) -> bool {
+    let size = bits(in s, 22, 2);
+    let opcode = bits(in s, 12, 4);
+    let lane = lane_bytes(size);
+    if lane == 8 {
+        return false;
+    }
+    let (name, accumulate) = match pack(u, 16, opcode) {
+        0x00 => ("saddl", false),
+        0x10 => ("uaddl", false),
+        0x02 => ("ssubl", false),
+        0x12 => ("usubl", false),
+        0x08 => ("smlal", true),
+        0x18 => ("umlal", true),
+        0x0c => ("smull", false),
+        0x1c => ("umull", false),
+        0x0e => ("pmull", false),
+        _ => return false,
+    };
+    text(inout s, in name);
+    if q == 1 {
+        text(inout s, "2");
+    }
+    text(inout s, " ");
+    let wide = wrapping_mul(lane, 2);
+    vreg(inout s, rd(in s), wide, 1);
+    comma(inout s);
+    if accumulate {
+        vreg(inout s, rd(in s), wide, 1);
+        comma(inout s);
+    }
+    vreg(inout s, rn(in s), lane, q);
+    comma(inout s);
+    vreg(inout s, rm(in s), lane, q);
+    true
+}
+
+// The lane size and index an imm5 names: the lowest set bit picks b, h,
+// s or d, and the bits above it are the index.
+fn imm5_lane(imm5: u64) -> (u64, u64) {
+    if (imm5 & 1) != 0 {
+        return (1, wrapping_shr_u64(imm5, 1));
+    }
+    if (imm5 & 2) != 0 {
+        return (2, wrapping_shr_u64(imm5, 2));
+    }
+    if (imm5 & 4) != 0 {
+        return (4, wrapping_shr_u64(imm5, 3));
+    }
+    if (imm5 & 8) != 0 {
+        return (8, wrapping_shr_u64(imm5, 4));
+    }
+    (0, 0)
+}
+
+fn simd_copy(inout s: A64, q: u64, op_bit: u64) -> bool {
+    let imm5 = bits(in s, 16, 5);
+    let imm4 = bits(in s, 11, 4);
+    let (lane, index) = imm5_lane(imm5);
+    if lane == 0 {
+        return false;
+    }
+    let d = rd(in s);
+    let n = rn(in s);
+    if op_bit == 1 {
+        // ins element: mov vd.T[i], vd.T[i], vn.T[j]
+        if q != 1 {
+            return false;
+        }
+        let source = wrapping_shr_u64(imm4, wrapping_u32(trailing_zeros(lane)));
+        op(inout s, "mov");
+        velement(inout s, d, lane, index);
+        comma(inout s);
+        velement(inout s, d, lane, index);
+        comma(inout s);
+        velement(inout s, n, lane, source);
+        return true;
+    }
+    match imm4 {
+        0 => {
+            op(inout s, "dup");
+            vreg(inout s, d, lane, q);
+            comma(inout s);
+            velement(inout s, n, lane, index);
+        },
+        1 => {
+            op(inout s, "dup");
+            vreg(inout s, d, lane, q);
+            comma(inout s);
+            gpr(inout s, n, if lane == 8 { SIZE_64 } else { SIZE_32 }, false);
+        },
+        3 => {
+            if q != 1 {
+                return false;
+            }
+            op(inout s, "mov");
+            velement(inout s, d, lane, index);
+            comma(inout s);
+            velement(inout s, d, lane, index);
+            comma(inout s);
+            gpr(inout s, n, if lane == 8 { SIZE_64 } else { SIZE_32 }, false);
+        },
+        5 => {
+            op(inout s, "smov");
+            gpr(inout s, d, q, false);
+            comma(inout s);
+            velement(inout s, n, lane, index);
+        },
+        7 => {
+            // umov; Cranelift writes the 32- and 64-bit forms as mov
+            let wide = lane >= 4;
+            op(inout s, if wide { "mov" } else { "umov" });
+            gpr(inout s, d, if lane == 8 { SIZE_64 } else { SIZE_32 }, false);
+            comma(inout s);
+            velement(inout s, n, lane, index);
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn simd_table(inout s: A64, q: u64) -> bool {
+    if bits(in s, 22, 2) != 0 {
+        return false;
+    }
+    let count = wrapping_add(bits(in s, 13, 2), 1);
+    let extend = bit(in s, 12) == 1;
+    op(inout s, if extend { "tbx" } else { "tbl" });
+    vreg(inout s, rd(in s), 1, q);
+    comma(inout s);
+    if extend {
+        vreg(inout s, rd(in s), 1, q);
+        comma(inout s);
+    }
+    text(inout s, "{ ");
+    for i in 0..count {
+        if i > 0 {
+            comma(inout s);
+        }
+        vreg(inout s, (wrapping_add(rn(in s), i)) & REGISTER_MASK, 1, 1);
+    }
+    text(inout s, " }, ");
+    vreg(inout s, rm(in s), 1, q);
+    true
+}
+
+fn simd_permute(inout s: A64, q: u64) -> bool {
+    let lane = lane_bytes(bits(in s, 22, 2));
+    if lane == 8 && q == 0 {
+        return false;
+    }
+    let name = match bits(in s, 12, 3) {
+        1 => "uzp1",
+        2 => "trn1",
+        3 => "zip1",
+        5 => "uzp2",
+        6 => "trn2",
+        7 => "zip2",
+        _ => return false,
+    };
+    vector3(inout s, in name, lane, q, false)
+}
+
+// cmode 1111 is fmov's immediate; 1110 with op set is movi with each imm8
+// bit standing for a whole byte of ones.
+const CMODE_FLOAT: u64 = 0xf;
+const CMODE_BYTES: u64 = 0xe;
+const BYTE_ONES: u64 = 0xff;
+
+fn simd_modified_immediate(inout s: A64, q: u64, op_bit: u64) -> bool {
+    let cmode = bits(in s, 12, 4);
+    let abc = bits(in s, 16, 3);
+    let defgh = bits(in s, 5, 5);
+    let imm8 = wrapping_add(wrapping_shl_u64(abc, 5), defgh);
+    if cmode == CMODE_FLOAT {
+        // fmov vector immediate
+        if bit(in s, 11) != 0 {
+            return false;
+        }
+        let lane = if op_bit == 1 { 8 } else { 4 };
+        if lane == 8 && q == 0 {
+            return false;
+        }
+        op(inout s, "fmov");
+        vreg(inout s, rd(in s), lane, q);
+        comma(inout s);
+        float_immediate(inout s, imm8);
+        return true;
+    }
+    if cmode == CMODE_BYTES && op_bit == 1 {
+        // movi with a byte mask: each bit of imm8 is a whole byte
+        let mut value: u64 = 0;
+        for i in 0..8 {
+            if (wrapping_shr_u64(imm8, wrapping_u32(i)) & 1) == 1 {
+                value = value
+                    | wrapping_shl_u64(BYTE_ONES, wrapping_u32(wrapping_mul(i, BITS_PER_BYTE)));
+            }
+        }
+        op(inout s, "movi");
+        if q == 1 {
+            vreg(inout s, rd(in s), 8, 1);
+        } else {
+            fpr(inout s, rd(in s), 8);
+        }
+        comma(inout s);
+        imm(inout s, value);
+        return true;
+    }
+    let (lane, shift, ones): (u64, u64, bool) = if cmode < 8 {
+        (4, wrapping_mul(wrapping_shr_u64(cmode, 1), 8), false)
+    } else if cmode < 12 {
+        (2, wrapping_mul(wrapping_shr_u64(cmode & 3, 1), 8), false)
+    } else if cmode < 14 {
+        (4, wrapping_mul(wrapping_add(cmode & 1, 1), 8), true)
+    } else {
+        (1, 0, false)
+    };
+    let orr_form = (cmode & 1) == 1 && cmode < 12;
+    let name = if orr_form {
+        if op_bit == 1 { "bic" } else { "orr" }
+    } else if op_bit == 1 && cmode != CMODE_BYTES {
+        "mvni"
+    } else {
+        "movi"
+    };
+    op(inout s, in name);
+    vreg(inout s, rd(in s), lane, q);
+    comma(inout s);
+    imm(inout s, imm8);
+    if shift != 0 {
+        text(inout s, if ones { ", MSL #" } else { ", LSL #" });
+        put_decimal(inout s.text, shift);
+    }
+    true
+}
+
+fn simd_shift_immediate(inout s: A64, q: u64, u: u64) -> bool {
+    let immh = bits(in s, 19, 4);
+    let immhb = bits(in s, 16, 7);
+    let opcode = bits(in s, 11, 5);
+    let lane = if immh >= 8 {
+        8
+    } else if immh >= 4 {
+        4
+    } else if immh >= 2 {
+        2
+    } else {
+        1
+    };
+    let element = wrapping_mul(lane, BITS_PER_BYTE);
+    let right = wrapping_sub(wrapping_mul(element, 2), immhb);
+    let left = wrapping_sub(immhb, element);
+    match pack(u, 32, opcode) {
+        0x00 | 0x20 | 0x02 | 0x22 => {
+            if lane == 8 && q == 0 {
+                return false;
+            }
+            let name = match pack(u, 32, opcode) {
+                0x00 => "sshr",
+                0x20 => "ushr",
+                0x02 => "ssra",
+                _ => "usra",
+            };
+            vector2(inout s, in name, lane, q, lane, q);
+            text(inout s, ", ");
+            imm(inout s, right);
+            true
+        },
+        0x0a | 0x2a => {
+            if lane == 8 && q == 0 {
+                return false;
+            }
+            if u == 1 {
+                // sli reads its destination, which Cranelift writes twice.
+                op(inout s, "sli");
+                vreg(inout s, rd(in s), lane, q);
+                comma(inout s);
+                vreg(inout s, rd(in s), lane, q);
+                comma(inout s);
+                vreg(inout s, rn(in s), lane, q);
+            } else {
+                vector2(inout s, "shl", lane, q, lane, q);
+            }
+            text(inout s, ", ");
+            imm(inout s, left);
+            true
+        },
+        0x14 | 0x34 => {
+            if lane == 8 {
+                return false;
+            }
+            // sshll/ushll; with no shift Cranelift writes sxtl/uxtl
+            let signed = u == 0;
+            let name = if left == 0 {
+                if signed { "sxtl" } else { "uxtl" }
+            } else if signed {
+                "sshll"
+            } else {
+                "ushll"
+            };
+            text(inout s, in name);
+            if q == 1 {
+                text(inout s, "2");
+            }
+            text(inout s, " ");
+            vreg(inout s, rd(in s), wrapping_mul(lane, 2), 1);
+            comma(inout s);
+            vreg(inout s, rn(in s), lane, q);
+            if left != 0 {
+                text(inout s, ", ");
+                imm(inout s, left);
+            }
+            true
+        },
+        0x10 | 0x11 => {
+            if lane == 8 {
+                return false;
+            }
+            // shrn, rshrn: narrow from twice the lane
+            let name = if opcode == 0x10 { "shrn" } else { "rshrn" };
+            let narrow_right = wrapping_sub(wrapping_mul(element, 2), immhb);
+            text(inout s, in name);
+            if q == 1 {
+                text(inout s, "2");
+            }
+            text(inout s, " ");
+            vreg(inout s, rd(in s), lane, q);
+            comma(inout s);
+            vreg(inout s, rn(in s), wrapping_mul(lane, 2), 1);
+            text(inout s, ", ");
+            imm(inout s, narrow_right);
+            true
+        },
+        _ => false,
+    }
+}
+
+test {
+    fn decodes(in hex: Str, in expected: Str) -> bool {
+        let bytes = bytes_from_hex(in hex);
+        let d = decode_aarch64(in bytes.as_slice(), 0);
+        d.kind != KIND_INVALID && same(in d.text.as_slice(), in expected.as_bytes())
+    }
+
+    // Bytes and text from Cranelift 0.125's listing and emit tests.
+    // @case mov(in "eb0300aa", in "mov x11, x0")
+    // @case movz(in "040080d2", in "movz x4, #0")
+    // @case subs_zero(in "9f0002eb", in "subs xzr, x4, x2")
+    // @case ldr_scaled(in "af7964f8", in "ldr x15, [x13, x4, LSL #3]")
+    // @case madd(in "e001019b", in "madd x0, x15, x1, x0")
+    // @case add_imm(in "6d410091", in "add x13, x11, #16")
+    // @case fmul(in "10dc616e", in "fmul v16.2d, v0.2d, v1.2d")
+    // @case ldr_q(in "100040ad", in "ldp q16, q0, [x0]")
+    // @case ret(in "c0035fd6", in "ret")
+    // @case stp_pre(in "fd7bbfa9", in "stp fp, lr, [sp, #-16]!")
+    // @case ldp_post(in "fd7bc1a8", in "ldp fp, lr, [sp], #16")
+    // @case mov_sp(in "fd030091", in "mov fp, sp")
+    // @case movk(in "c3c4a4f2", in "movk x3, x3, #9766, LSL #16")
+    // @case lsr(in "63fc47d3", in "lsr x3, x3, #7")
+    // @case csel(in "03c0989a", in "csel x3, x0, x24, gt")
+    // @case fmov_imm(in "18b0241e", in "fmov s24, #10.5")
+    // @case udf(in "1fc10000", in "udf #0xc11f")
+    // Cranelift writes an extended register at the instruction's size.
+    // @case add_uxtw(in "0040218b", in "add x0, x0, x1, UXTW")
+    // @case lsl_zero(in "6a7d0053", in "lsl w10, w11, #0")
+    // @case rotate_register(in "a42cc69a", in "extr x4, x5, x6")
+    // @case csetm(in "e0139fda", in "csetm x0, eq")
+    // @case ldaddal(in "2801e7b8", in "ldaddal w7, w8, [x9]")
+    // @case casal(in "6fffe7c8", in "casal x7, x7, x15, [x27]")
+    // @case xtn2(in "4329614e", in "xtn2 v3.8h, v3.8h, v10.4s")
+    // @case fmov_vector(in "00f4006f", in "fmov v0.2d, #2")
+    // @case ld1r(in "1fcc404d", in "ld1r { v31.2d }, [x0]")
+    // @case mov_scalar(in "c107145e", in "mov s1, v30.s[2]")
+    // @case ldr_literal(in "01020058", in "ldr x1, pc+64")
+    fn test_decodes(in hex: Str, in expected: Str) -> bool {
+        decodes(in hex, in expected)
+    }
+}
