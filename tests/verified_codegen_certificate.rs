@@ -430,12 +430,71 @@ fn generated_guards_certify_mixed_variant_payloads() {
     assert!(validate(&program, &guarded).is_err());
 }
 
+/// Results and payloads of functions that can fail share the result words,
+/// so their ranges must survive the join of a callee's exits.
+const STATUS_RESULTS_SOURCE: &str = "copy enum Diag { Lex(i64), Expected(i64, i64) }
+    fn fail(d: Diag) -> i64 eff [Fail[Diag]] { Fail::raise(d) }
+    fn at(x: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+        if x < 0 { fail(Diag::Expected(x, 7)) } else { x + 1 }
+    }
+    fn small(x: i64) -> bool eff [Fail[Diag], Fail[ArithOverflow]] {
+        if x > 90 { fail(Diag::Lex(x)) < 0 } else { at(x) < 10 }
+    }
+    fn step(inout p: i64) eff [Fail[Diag], Fail[ArithOverflow]] {
+        p = at(p);
+    }
+    fn walk(x: i64) -> i64 eff [Fail[Diag], Fail[ArithOverflow]] {
+        let mut p = x;
+        step(inout p);
+        if small(p) { at(p) * 2 } else { p - 1 }
+    }
+    fn code(d: Diag) -> i64 eff [Fail[ArithOverflow]] {
+        match d { Diag::Lex(a) => a + 1, Diag::Expected(a, b) => a * 100 + b }
+    }
+    fn run(x: i64) -> i64 eff [Fail[ArithOverflow]] {
+        handle Fail[Diag] in { walk(x) } with {
+            return v => v,
+            raise(d, resume) => code(d),
+        }
+    }
+    fn main() -> (i64, i64, i64) eff [Fail[ArithOverflow]] { (run(3), run(-4), run(95)) }";
+
+#[test]
+fn failing_callees_results_and_payloads_keep_their_ranges() {
+    let program = lower(STATUS_RESULTS_SOURCE);
+    // The plain certificate suffices: no guards on the status word.
+    let cert = certificate::generate(&program);
+    validate(&program, &cert).unwrap_or_else(|r| panic!("{r}"));
+    let reads: Vec<&Lir> = program
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .filter(|row| matches!(row, Lir::ReadOut { .. }))
+        .collect();
+    assert!(
+        reads.iter().any(
+            |row| matches!(row, Lir::ReadOut { mode: WordRead::Signed, index, .. } if *index >= 1)
+        ),
+        "{reads:?}"
+    );
+    // A raw read of a result or payload word loses the range again.
+    let mut raw = program.clone();
+    for (_, rows) in &mut raw {
+        for row in rows {
+            if let Lir::ReadOut { dst, index, .. } = *row {
+                *row = Lir::LoadOut { dst, index };
+            }
+        }
+    }
+    assert!(validate(&raw, &certificate::generate(&raw)).is_err());
+}
+
 #[test]
 fn imprecise_programs_require_disabling_the_default_gate() {
     let target = Target::from_triple("x86_64-unknown-linux-gnu").unwrap();
-    // `spin` never returns, so its continuation has no facts.
-    let source = "fn spin() -> i64 { spin() }
-                  fn main() -> i64 eff [Fail[ArithOverflow]] { spin() + 1 }";
+    // `spin` never returns, so its continuation has no facts (a `u8`
+    // result word is read raw).
+    let source = "fn spin() -> u8 { spin() }
+                  fn main() -> u8 eff [Fail[ArithOverflow]] { spin() + 1 }";
     let world = world(source);
     let err = vc::compile(&world, "main", &Options::new(target)).expect_err("refused");
     assert!(
@@ -1004,10 +1063,10 @@ fn full_frame_cases() -> (Vec<FrameCase>, usize) {
             name: name.to_owned(),
         });
     };
-    for (name, program) in fixtures()
-        .into_iter()
-        .chain([("mixed enum".into(), lower(MIXED_ENUM_SOURCE))])
-    {
+    for (name, program) in fixtures().into_iter().chain([
+        ("mixed enum".into(), lower(MIXED_ENUM_SOURCE)),
+        ("guarded status".into(), lower(GUARDED_STATUS_SOURCE)),
+    ]) {
         let cert = certificate::check(&program).unwrap_or_else(|e| panic!("{name}: {e}"));
         compare(&name, &program, &cert, true);
         // The entry must supply its own facts. Each source also gets a
@@ -1015,7 +1074,7 @@ fn full_frame_cases() -> (Vec<FrameCase>, usize) {
         let mut forged = cert.clone();
         forged.functions[0].annotations[0].push((Loc::In(0), Kind::U8));
         compare(&format!("{name} entry"), &program, &forged, false);
-        if name == "mixed enum" || name == "fail_implicit.ves" {
+        if name == "mixed enum" || name == "guarded status" {
             let mut forged = cert;
             let mut guards = forged.variants.iter_mut().flat_map(|f| {
                 f.states
@@ -1194,9 +1253,21 @@ fn rust_mirror_agrees_with_lean_eval() {
     );
 }
 
+/// A `u8` result is read raw, so only a guard on the status word gives the
+/// caller's arithmetic its range.
+const GUARDED_STATUS_SOURCE: &str = "fn bump(x: u8) -> u8 eff [Fail[ArithOverflow]] { x + 200 }
+    fn twice(x: u8) -> u8 eff [Fail[ArithOverflow]] { bump(x) + 1 }
+    fn main() -> (u8, u8) {
+        handle Fail[ArithOverflow] in { (twice(10), twice(100)) } with {
+            return v => v,
+            raise(_, _) => (0, 0),
+        }
+    }";
+
 #[test]
 fn generated_guards_certify_implicit_fail_payloads() {
-    let program = lower(include_str!("fixtures/verified_codegen/fail_implicit.ves"));
+    let program = lower(GUARDED_STATUS_SOURCE);
+    assert!(validate(&program, &certificate::generate(&program)).is_err());
     let certificate = certificate::check(&program).expect("guarded status certificate");
     assert!(certificate.variants.iter().any(|f| !f.post.is_empty()));
 }

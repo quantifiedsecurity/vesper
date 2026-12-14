@@ -2747,6 +2747,17 @@ fn write_annotations(inout c: Cert, in st: Summ, n: u64, discover: bool) {
     }
 }
 
+// Whether function `f` has a `Return` row.
+fn has_return_row(in p: Prog, f: u64) -> bool {
+    let base = first_row(in p, f);
+    for pc in 0..row_count(in p, f) {
+        if row_at(in p, wrapping_add(base, pc)).tag == LIR_RETURN {
+            return true;
+        }
+    }
+    false
+}
+
 // Analyse function `f` under the current summaries, writing the state
 // before each row as its annotation; whether a summary changed.
 fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64, in plan: Cert) -> bool {
@@ -2781,7 +2792,7 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64, in plan: Cert) ->
     for pc in 0..n {
         queued.push(pc == 0);
     }
-    // Rows the entry does not reach are analysed from an empty state once
+    // Rows the entry does not reach are analysed from the exit summary once
     // the reachable part is done; their returns and calls feed no summary.
     let mut seeded = false;
     loop {
@@ -3115,10 +3126,36 @@ fn analyse(in p: Prog, inout g: Gen, inout cert: Cert, f: u64, in plan: Cert) ->
             break;
         }
         seeded = true;
-        let none_f = ChunkSeq::new[u64]();
+        // The continuation of a call whose callee never returns (no exit
+        // summary) is still checked against the call's facts when the callee
+        // has return rows, so it starts from them. Any other such row has no
+        // incoming edge and may assume the exit summary its returns are
+        // checked against.
+        let mut seed_f = ChunkSeq::new[u64]();
+        let mut seed_v = ChunkSeq::new[VariantFact]();
+        let mut at_call = false;
+        if first > 0 {
+            let call = wrapping_sub(first, 1);
+            let r = row_at(in p, wrapping_add(base, call));
+            if r.tag == LIR_CALL {
+                match g.entries.get(r.f1) {
+                    Option::Some(callee) => {
+                        if has_return_row(in p, callee) {
+                            at_call = true;
+                            seed_f = summ_facts(in st, call);
+                            retain_not_out(inout seed_f);
+                        }
+                    }
+                    Option::None => {}
+                }
+            }
+        }
+        if !at_call && at_bool(in g.post.h, f) {
+            seed_f = summ_facts(in g.post, f);
+            seed_v = summ_variants(in g.post, f);
+        }
         let none_o = ChunkSeq::new[u64]();
-        let none_v = ChunkSeq::new[VariantFact]();
-        let _ = join_into(inout st, first, in none_f, in none_o, in none_v);
+        let _ = join_into(inout st, first, in seed_f, in none_o, in seed_v);
         let ok = queued.try_set(first, true);
         work.push(first);
     }

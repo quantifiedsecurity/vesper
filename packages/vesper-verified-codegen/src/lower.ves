@@ -736,6 +736,70 @@ fn word_read(in lw: Lw, s: Sh, i: u64) -> u8 {
     WORD_RAW
 }
 
+// A payload word no variant of a raised enum has yet (`raised_reads`).
+const READ_UNSET: u8 = 254;
+// A payload word two variants of a raised enum read differently.
+const READ_MIXED: u8 = 253;
+
+// `raised_reads`: how a handler reads each word of a raised value of type
+// `ty0` from the result area. A payload word of an enum is a union of the
+// variants' words, so it is read at the mode every variant that has the
+// word agrees on (a shorter variant leaves it zero), and raw otherwise.
+fn raised_reads(inout lw: Lw, ty0: u32, func: u32) -> ChunkSeq[u8] eff [Fail[VErr]] {
+    let whole = shape(inout lw, ty0, func);
+    let mut reads = ChunkSeq::new[u8]();
+    for k in 0..whole.n {
+        reads.push(word_read(in lw, whole, k));
+    }
+    let ty = lw.dflt(ty0);
+    let node = lw.c.types.node(ty);
+    if node.kind != TyKind::Named {
+        return reads;
+    }
+    let ai = lw.c.world.lookup(node.name);
+    if ai == NO_ADT {
+        return reads;
+    }
+    let adt = lw.c.world.adt(ai);
+    if !adt.is_enum {
+        return reads;
+    }
+    let vars = adt_vars(in lw, adt, ty);
+    let mut agreed = ChunkSeq::new[u8]();
+    for k in 1..whole.n {
+        agreed.push(READ_UNSET);
+    }
+    for vi in 0..w(adt.vn) {
+        let v = lw.c.world.variant(add(w(adt.va), vi));
+        let mut slot: u64 = 0;
+        for fi in 0..w(v.fc) {
+            let f = lw.c.world.field(add(w(v.fa), fi));
+            let t = substitute(inout lw.c.types, f.ty, in vars);
+            let fs = shape(inout lw, t, func);
+            for j in 0..fs.n {
+                if slot < agreed.len() {
+                    let mode = word_read(in lw, fs, j);
+                    let old = u8_at(in agreed, slot);
+                    let next = if old == READ_UNSET || old == mode {
+                        mode
+                    } else {
+                        READ_MIXED
+                    };
+                    let ok = agreed.try_set(slot, next);
+                }
+                slot = inc(slot);
+            }
+        }
+    }
+    for k in 0..agreed.len() {
+        let mode = u8_at(in agreed, k);
+        if mode != READ_UNSET && mode != READ_MIXED {
+            let ok = reads.try_set(inc(k), mode);
+        }
+    }
+    reads
+}
+
 // `Shape::range`: the words whose path starts with `path` (symbols
 // `comps[0..k]`), as (start, len); (len, 0) when none does.
 fn range(in lw: Lw, s: Sh, in comps: ChunkSeq[u32]) -> (u64, u64) {
@@ -3268,9 +3332,30 @@ fn call_opening(
         push(inout fl, lir(LIR_LOAD_OUT, 0, 0, st, 0, 0));
         status_is(inout fl, st, 0, inc(st), errl);
     }
+    // Read full-width scalar results in their type's representation, so they
+    // carry a range past the join of the callee's exits. A failing callee
+    // leaves its payload in the same words, so a `bool` result of one is
+    // renormalised (`word != 0`) to carry its range.
     let base = result_base(target);
+    let scratch = if target.status {
+        alloc(in lw, inout fl, 2)
+    } else {
+        0
+    };
     for k in 0..target.result.n {
-        push(inout fl, lir(LIR_LOAD_OUT, 0, 0, add(dst, k), add(base, k), 0));
+        let (to, index) = (add(dst, k), add(base, k));
+        if target.status && sh_kind(in lw, target.result, k) == K_BOOL {
+            push(inout fl, lir(LIR_READ_OUT, WORD_UNSIGNED, 0, scratch, index, 0));
+            push(inout fl, lir(LIR_CONST, 0, 0, inc(scratch), 0, 0));
+            push(inout fl, lir(LIR_COMPARE, C_NE, K_U64, to, scratch, inc(scratch)));
+            continue;
+        }
+        let mode = word_read(in lw, target.result, k);
+        if mode == WORD_RAW {
+            push(inout fl, lir(LIR_LOAD_OUT, 0, 0, to, index, 0));
+        } else {
+            push(inout fl, lir(LIR_READ_OUT, mode, 0, to, index, 0));
+        }
     }
     if target.status {
         let cont = fresh(inout fl);
@@ -3407,10 +3492,13 @@ fn handle_fail(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fai
     call(inout lw, inout fl, in plan, ret, in args2, dst);
     push(inout fl, lir(LIR_JUMP, 0, 0, end, 0, 0));
     push(inout fl, lir(LIR_LABEL, 0, 0, handler, 0, 0));
-    let sh = shape(inout lw, h.error, fl.f.name);
-    let payload = alloc(in lw, inout fl, sh.n);
-    for k in 0..sh.n {
-        let mode = word_read(in lw, sh, k);
+    // The status word selects the payload type in the shared result area.
+    // Read its full-width scalar fields in that type's representation, and
+    // an enum's payload words at the kind its variants agree on.
+    let reads = raised_reads(inout lw, h.error, fl.f.name);
+    let payload = alloc(in lw, inout fl, reads.len());
+    for k in 0..reads.len() {
+        let mode = u8_at(in reads, k);
         let tag = if mode == WORD_RAW {
             LIR_LOAD_OUT
         } else {

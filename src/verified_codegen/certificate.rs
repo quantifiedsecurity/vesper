@@ -1353,7 +1353,7 @@ fn analyse(
     queued[0] = true;
     // Rows the entry does not reach (handler stubs no failure is routed
     // to, continuations of calls that never return) are still checked, so
-    // they are analysed from an empty state once the reachable part is
+    // they are analysed from the exit summary once the reachable part is
     // done. Their `Return`s and calls do not feed the summaries.
     let mut seeded = false;
     loop {
@@ -1518,7 +1518,31 @@ fn analyse(
         match states.iter().position(Option::is_none) {
             Some(pc) => {
                 seeded = true;
-                states[pc] = Some(State::default());
+                // The continuation of a call whose callee never returns
+                // (no exit summary) is still checked against the call's
+                // facts when the callee has `Return` rows, so it starts from
+                // them. Any other such row has no incoming edge and may
+                // assume the exit summary its `Return`s are checked against.
+                let at_call = pc.checked_sub(1).and_then(|call| match &rows[call] {
+                    Lir::Call { callee }
+                        if entries
+                            .get(callee)
+                            .is_some_and(|&g| whole.functions[g].1.contains(&Lir::Return)) =>
+                    {
+                        states[call].clone()
+                    }
+                    _ => None,
+                });
+                let mut seed = match at_call {
+                    Some(mut state) => {
+                        state.retain(|l| !matches!(l, Loc::Out(_)));
+                        state.variant = VariantState::default();
+                        state
+                    }
+                    None => summaries.post[f].clone().unwrap_or_default(),
+                };
+                seed.origins.clear();
+                states[pc] = Some(seed);
                 queued[pc] = true;
                 work.push(pc);
             }

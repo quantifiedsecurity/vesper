@@ -61,6 +61,51 @@ pub const TAG: &str = "#tag";
 /// Path prefix of an enum's payload words.
 pub const PAYLOAD: &str = "#payload";
 
+/// How a handler reads each word of a raised value of type `ty` from the
+/// result area. A payload word of an enum is a union of the variants'
+/// words, so it is read at the mode every variant that has the word
+/// agrees on (a shorter variant leaves it zero), and raw otherwise.
+fn raised_reads(world: &World, ty: &Type, function: &str) -> Result<Vec<WordRead>, VerifiedError> {
+    let whole = shape(world, ty, function)?;
+    let mut reads: Vec<WordRead> = whole
+        .0
+        .iter()
+        .map(|(path, kind)| Shape::word_read(path, *kind))
+        .collect();
+    let ty = crate::numeric::default_type(ty);
+    let Type::Named(n, args) = &ty else {
+        return Ok(reads);
+    };
+    let Some(adt) = world.adts.get(n).filter(|a| a.is_enum) else {
+        return Ok(reads);
+    };
+    let vars = adt_vars(adt, args);
+    // Per payload word: `None` until a variant has it, then the agreed mode
+    // (`Some(None)` once two variants disagree).
+    let mut agreed: Vec<Option<Option<WordRead>>> = vec![None; reads.len().saturating_sub(1)];
+    for v in &adt.variants {
+        let mut words = vec![];
+        for f in &v.fields {
+            let t = substitute(&f.ty, &vars);
+            words.extend(shape(world, &t, function)?.0);
+        }
+        for (slot, (path, kind)) in agreed.iter_mut().zip(&words) {
+            let mode = Shape::word_read(path, *kind);
+            *slot = match *slot {
+                None => Some(Some(mode)),
+                Some(Some(a)) if a == mode => Some(Some(a)),
+                _ => Some(None),
+            };
+        }
+    }
+    for (read, mode) in reads.iter_mut().skip(1).zip(agreed) {
+        if let Some(Some(mode)) = mode {
+            *read = mode;
+        }
+    }
+    Ok(reads)
+}
+
 /// The generic substitution of `adt` instantiated at `args`.
 fn adt_vars(adt: &crate::ast::Adt, args: &[Type]) -> BTreeMap<String, Type> {
     adt.generics
@@ -1894,11 +1939,16 @@ impl FnLower<'_> {
         let cap_slots = self.cap_arguments(&caps, opening)?;
         let target = &self.plan.functions[n];
         let callee_name = target.name.clone();
-        let (label, ret, base, nres, ranges, status, raises) = (
+        let reads: Vec<(WordRead, Kind)> = target
+            .result
+            .0
+            .iter()
+            .map(|(path, kind)| (Shape::word_read(path, *kind), *kind))
+            .collect();
+        let (label, ret, base, ranges, status, raises) = (
             target.label,
             target.ret_words,
             target.result_base(),
-            target.result.len(),
             target.writeback.clone(),
             target.status,
             target.raises.clone(),
@@ -1948,10 +1998,36 @@ impl FnLower<'_> {
         } else {
             None
         };
-        for w in 0..nres {
-            self.push(Lir::LoadOut {
-                dst: dst + w,
-                index: base + w,
+        // Read full-width scalar results in their type's representation, so
+        // they carry a range past the join of the callee's exits. A failing
+        // callee leaves its payload in the same words, so a `bool` result
+        // of one is renormalised (`word != 0`) to carry its range.
+        let scratch = if status { self.alloc(2)? } else { 0 };
+        for (w, (mode, kind)) in reads.into_iter().enumerate() {
+            let (dst, index) = (dst + w as u32, base + w as u32);
+            if status && kind == Kind::Bool {
+                self.push(Lir::ReadOut {
+                    dst: scratch,
+                    index,
+                    mode: WordRead::Unsigned,
+                })?;
+                self.push(Lir::Const {
+                    dst: scratch + 1,
+                    word: 0,
+                })?;
+                self.push(Lir::Compare {
+                    cond: Cond::Ne,
+                    kind: Kind::U64,
+                    dst,
+                    a: scratch,
+                    b: scratch + 1,
+                })?;
+                continue;
+            }
+            self.push(if mode == WordRead::Raw {
+                Lir::LoadOut { dst, index }
+            } else {
+                Lir::ReadOut { dst, index, mode }
             })?;
         }
         if let Some((st, err)) = failed {
@@ -2136,14 +2212,14 @@ impl FnLower<'_> {
         self.push(Lir::Jump(end))?;
         self.push(Lir::Label(handler))?;
         // The status word selects the payload type in the shared result area.
-        // Read its full-width scalar fields in that type's representation.
-        let shape = shape(self.world, &h.error, &self.f.name)?;
-        let payload = self.alloc(shape.len())?;
-        for (w, (path, kind)) in shape.0.iter().enumerate() {
+        // Read its full-width scalar fields in that type's representation,
+        // and an enum's payload words at the kind its variants agree on.
+        let reads = raised_reads(self.world, &h.error, &self.f.name)?;
+        let payload = self.alloc(reads.len() as u32)?;
+        for (w, mode) in reads.into_iter().enumerate() {
             let w = w as u32;
             let dst = payload + w;
             let index = 1 + w;
-            let mode = Shape::word_read(path, *kind);
             self.push(if mode == WordRead::Raw {
                 Lir::LoadOut { dst, index }
             } else {
