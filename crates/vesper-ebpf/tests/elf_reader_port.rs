@@ -823,8 +823,6 @@ fn read_object_matches_the_rust_reader_on_other_file_kinds() {
         b"!<arch>\nfoo.o/          0           0     0     644     8         `\n".to_vec(),
         b"!<thin>\n".to_vec(),
         b"!<thin>\n/               0           0     0     644     8         `\n".to_vec(),
-        vec![0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1, 3, 0, 0, 0, 1, 0, 0, 0],
-        b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00".to_vec(),
         b"\0asm\x01\0\0\0\0\0\0\0\0\0\0\0".to_vec(),
     ];
     for class in 0..4u8 {
@@ -841,6 +839,18 @@ fn read_object_matches_the_rust_reader_on_other_file_kinds() {
         same(b, &format!("file kind {i}"), &mut tally);
     }
     assert!(tally.errors.len() >= 4, "{:?}", tally.errors);
+    // object's message for a Mach-O or PE header depends on which of its
+    // format features the build unifies: Bazel turns on `macho` and `pe`
+    // through other workspace crates, Cargo for this package alone does not.
+    // The port reads ELF only, so both readers just have to refuse them.
+    let foreign: [&[u8]; 2] = [
+        &[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1, 3, 0, 0, 0, 1, 0, 0, 0],
+        b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00",
+    ];
+    for bytes in foreign {
+        assert!(read_object_reference(bytes).is_err(), "{bytes:02x?}");
+        assert!(read_object_vesper(bytes).is_err(), "{bytes:02x?}");
+    }
 }
 
 /// ELF64 header fields the header cases set.
