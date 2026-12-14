@@ -1,0 +1,293 @@
+// `vesper tool-facts bench` up to the build of the kernel
+// (src/tool_facts_bench.rs `bench`): the source guards, the first parse
+// error, the scalar profile, the first check error and the native batch plan,
+// each refused in Rust's words, then the library the Rust-free CLI builds for
+// `vesper bench` to load (#6650).
+//
+// The library is the source with one more exported function, the wrapper,
+// which calls the entry and returns its value in the C word the bench tool
+// reads (`NativeKernel::run`): a `u64` or `i64` for an integer, 1 or 0 for a
+// bool, 0 for unit, and the float itself.
+use @vesper/ast::lower::{lower_source};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{checked_all, lowered_run_source};
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper/place-ir-lower::lower::{L};
+use self::guard::{refusal_text, scalar_refusal, source_refusal};
+use self::plan::{
+    PLANNED, Plan, RESULT_BOOL, RESULT_F32, RESULT_F64, RESULT_SIGNED, RESULT_UNIT, RESULT_UNSIGNED,
+    batch_plan, plan_refusal_text
+};
+
+// The library's name (`build --lib --lib-name`): its exports are named
+// `vesper_<library>_<function>`.
+pub const LIBRARY_NAME: Str = "bench";
+const EXPORT_PREFIX: Str = "vesper_";
+const EXPORT_SEPARATOR: Str = "_";
+// The wrapper's name, with a number after it when the source already uses
+// the name.
+const WRAPPER_NAME: Str = "bench_kernel_word";
+const NO_SYMBOL: u32 = 4294967295;
+
+const SCHEMA: Str = "vesper.tool-facts/1";
+const KIND: Str = "bench";
+
+// One native batch is one module compiled once (`BatchStats`).
+const BATCH_MODULES: u64 = 1;
+const BATCH_COMPILATIONS: u64 = 1;
+const BATCH_ENTRIES: u64 = 1;
+
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+// What `bench` answers: Rust's error, a source this build does not answer,
+// or the kernel to build.
+pub enum Bench {
+    BenchError(ChunkSeq[u8]),
+    BenchDeclined,
+    BenchKernel(Kernel),
+}
+
+pub struct Kernel {
+    // The library's source: the bench source and the wrapper.
+    pub library: ChunkSeq[u8],
+    // The wrapper's exported symbol.
+    pub symbol: ChunkSeq[u8],
+    // The `batch` object of the answer.
+    pub batch: ChunkSeq[u8],
+}
+
+fn error(in message: Slice[u8]) -> Bench {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in message);
+    Bench::BenchError(text)
+}
+
+fn guard_error(code: u64) -> Bench {
+    let mut text = String::new();
+    refusal_text(code, inout text);
+    error(in text.as_bytes())
+}
+
+fn read_word(in f: Slice[u8], inout pos: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let byte = f.try_get(wrapping_add(pos, k)).unwrap_or(0);
+        value = value | wrapping_shl_u64(widen_u64(byte), wrapping_u32(k * BYTE_BITS));
+    }
+    pos = wrapping_add(pos, WORD_BYTES);
+    value
+}
+
+fn read_text(in f: Slice[u8], inout pos: u64, inout r#out: ChunkSeq[u8]) {
+    let len = read_word(in f, inout pos);
+    r#out.extend(in f[pos..wrapping_add(pos, len)]);
+    pos = wrapping_add(pos, len);
+}
+
+// The first diagnostic of `fields` (a count word, then each diagnostic's
+// code, message and span) as Rust formats it: `{code} at {start}..{end}:
+// {message}`.
+fn first_diagnostic(in fields: Slice[u8]) -> Bench {
+    let mut pos = WORD_BYTES;
+    let mut code = ChunkSeq::new[u8]();
+    read_text(in fields, inout pos, inout code);
+    let mut message = ChunkSeq::new[u8]();
+    read_text(in fields, inout pos, inout message);
+    let start = read_word(in fields, inout pos);
+    let end = read_word(in fields, inout pos);
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in code.as_slice());
+    put(inout text, in " at ");
+    put_u64(inout text, start);
+    put(inout text, in "..");
+    put_u64(inout text, end);
+    put(inout text, in ": ");
+    text.extend(in message.as_slice());
+    Bench::BenchError(text)
+}
+
+// The kernel of `entry` in `source`, or why Rust refuses it. `syntax` holds
+// the source's parse errors as `syntax_fields` of @vesper/driver-front writes
+// them, empty when it parses.
+pub fn bench_kernel(in source: Slice[u8], in syntax: Slice[u8], in entry: Slice[u8]) -> Bench {
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return Bench::BenchDeclined,
+    };
+    match source_refusal(in text.as_str()) {
+        Option::Some(code) => return guard_error(code),
+        Option::None => {},
+    }
+    if syntax.len() != 0 {
+        return first_diagnostic(in syntax);
+    }
+    match scalar_refusal(in lower_source(in text.as_str()).ast) {
+        Option::Some(code) => return guard_error(code),
+        Option::None => {},
+    }
+    match checked_all(in text.as_str()) {
+        CheckedFields::Fields(count, fields) => if count != 0 {
+            return first_diagnostic(in fields.as_slice());
+        },
+        CheckedFields::Declined(_) => return Bench::BenchDeclined,
+    }
+    let mut atomic = false;
+    let mut declined: u64 = 0;
+    let l: L = match lowered_run_source(in text.as_str(), inout atomic, inout declined) {
+        Option::Some(l) => l,
+        Option::None => return Bench::BenchDeclined,
+    };
+    let plan = batch_plan(in l, in entry);
+    if plan.refusal != PLANNED {
+        let mut message = ChunkSeq::new[u8]();
+        plan_refusal_text(in l, in plan, in entry, inout message);
+        return Bench::BenchError(message);
+    }
+    let wrapper = wrapper_name(in l);
+    let mut library = ChunkSeq::new[u8]();
+    library.extend(in source);
+    put_wrapper(inout library, in wrapper.as_slice(), in entry, in plan);
+    let mut symbol = ChunkSeq::new[u8]();
+    put(inout symbol, in EXPORT_PREFIX);
+    put(inout symbol, in LIBRARY_NAME);
+    put(inout symbol, in EXPORT_SEPARATOR);
+    symbol.extend(in wrapper.as_slice());
+    Bench::BenchKernel(Kernel {
+        library: library,
+        symbol: symbol,
+        batch: batch_json(in entry, in plan),
+    })
+}
+
+// The wrapper's name: one the source does not use.
+fn wrapper_name(in l: L) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    put(inout name, in WRAPPER_NAME);
+    let mut suffix: u64 = 0;
+    loop {
+        if l.ctx.names.lookup(in name.as_slice()) == NO_SYMBOL {
+            return name;
+        }
+        suffix = wrapping_add(suffix, 1);
+        name.clear();
+        put(inout name, in WRAPPER_NAME);
+        put(inout name, in EXPORT_SEPARATOR);
+        put_u64(inout name, suffix);
+    }
+}
+
+// `pub fn <wrapper>() -> <word> { <entry>() as a word }`.
+fn put_wrapper(
+    inout r#out: ChunkSeq[u8],
+    in wrapper: Slice[u8],
+    in entry: Slice[u8],
+    in plan: Plan
+) {
+    let class = plan.result.class;
+    put(inout r#out, in "\npub fn ");
+    r#out.extend(in wrapper);
+    if class == RESULT_SIGNED {
+        put(inout r#out, in "() -> i64 { wrapping_i64(");
+    } else if class == RESULT_F64 {
+        put(inout r#out, in "() -> f64 { ");
+    } else if class == RESULT_F32 {
+        put(inout r#out, in "() -> f32 { ");
+    } else if class == RESULT_BOOL {
+        put(inout r#out, in "() -> u64 { if ");
+    } else if class == RESULT_UNIT {
+        put(inout r#out, in "() -> u64 { ");
+    } else {
+        put(inout r#out, in "() -> u64 { wrapping_u64(");
+    }
+    r#out.extend(in entry);
+    if class == RESULT_SIGNED || class == RESULT_UNSIGNED {
+        put(inout r#out, in "()) }\n");
+    } else if class == RESULT_BOOL {
+        put(inout r#out, in "() { 1 } else { 0 } }\n");
+    } else if class == RESULT_UNIT {
+        put(inout r#out, in "(); 0 }\n");
+    } else {
+        put(inout r#out, in "() }\n");
+    }
+}
+
+// `{"entries":[{"name":..,"result":..}],"stats":{..}}`, the keys sorted as
+// serde_json writes a `json!` object.
+fn batch_json(in entry: Slice[u8], in plan: Plan) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, in "{\"entries\":[{\"name\":");
+    put_string(inout r#out, in entry);
+    put(inout r#out, in ",\"result\":");
+    let class = plan.result.class;
+    if class == RESULT_UNSIGNED {
+        put(inout r#out, in "{\"unsigned\":");
+        put_u64(inout r#out, plan.result.bits);
+        put(inout r#out, in "}");
+    } else if class == RESULT_SIGNED {
+        put(inout r#out, in "{\"signed\":");
+        put_u64(inout r#out, plan.result.bits);
+        put(inout r#out, in "}");
+    } else if class == RESULT_F64 {
+        put(inout r#out, in "\"f64\"");
+    } else if class == RESULT_F32 {
+        put(inout r#out, in "\"f32\"");
+    } else if class == RESULT_BOOL {
+        put(inout r#out, in "\"bool\"");
+    } else {
+        put(inout r#out, in "\"unit\"");
+    }
+    put(inout r#out, in "}],\"stats\":{\"compilations\":");
+    put_u64(inout r#out, BATCH_COMPILATIONS);
+    put(inout r#out, in ",\"defined_functions\":");
+    put_u64(inout r#out, plan.defined_functions);
+    put(inout r#out, in ",\"entries\":");
+    put_u64(inout r#out, BATCH_ENTRIES);
+    put(inout r#out, in ",\"max_entry_work\":");
+    put_u64(inout r#out, plan.max_entry_work);
+    put(inout r#out, in ",\"modules\":");
+    put_u64(inout r#out, BATCH_MODULES);
+    put(inout r#out, in "}}");
+    r#out
+}
+
+fn put_header(inout r#out: ChunkSeq[u8]) {
+    put(inout r#out, in ",\"kind\":");
+    put_string(inout r#out, in KIND.as_bytes());
+    put(inout r#out, in ",\"schema\":");
+    put_string(inout r#out, in SCHEMA.as_bytes());
+    put(inout r#out, in "}");
+}
+
+// The answer of a built kernel: the batch, the image the bench tool loads
+// (`image` at `path`, the wrapper's `symbol`) and, when asked for, the
+// `steps` object of steps.ves (empty when not asked for).
+pub fn kernel_document(
+    in kernel: Kernel,
+    in image: Slice[u8],
+    in steps: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, in "{\"batch\":");
+    r#out.extend(in kernel.batch.as_slice());
+    put(inout r#out, in ",\"image\":{\"path\":");
+    put_string(inout r#out, in image);
+    put(inout r#out, in ",\"symbol\":");
+    put_string(inout r#out, in kernel.symbol.as_slice());
+    put(inout r#out, in "}");
+    if steps.len() != 0 {
+        put(inout r#out, in ",\"steps\":");
+        r#out.extend(in steps);
+    }
+    put_header(inout r#out);
+    r#out
+}
+
+// The answer of a refused kernel: Rust's `Err` under `error`.
+pub fn error_document(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, in "{\"error\":");
+    put_string(inout r#out, in message);
+    put_header(inout r#out);
+    r#out
+}

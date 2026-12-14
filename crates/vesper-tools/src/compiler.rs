@@ -35,6 +35,16 @@ const ANSWER_EXTENSION: &str = "json";
 /// The field an answer carries when the compiler service itself failed.
 const ERROR_FIELD: &str = "error";
 
+/// The field of a bench answer that names a kernel library, and the suffix
+/// the Rust-free compiler gives its path after the answer's
+/// (packages/vesper-cli/src/tool_facts_bench.ves `IMAGE_SUFFIX` and
+/// `IMAGE_SUFFIX_WINDOWS`).
+const IMAGE_FIELD: &str = "image";
+#[cfg(not(windows))]
+const IMAGE_SUFFIX: &str = ".kernel.so";
+#[cfg(windows)]
+const IMAGE_SUFFIX: &str = ".kernel.dll";
+
 /// The `vesper` executable's file name on this host.
 fn compiler_name() -> String {
     format!("vesper{}", env::consts::EXE_SUFFIX)
@@ -151,6 +161,16 @@ pub fn facts(kind: &str, source: &Path, options: &[&str]) -> Result<Value, Strin
     }
     if let Some(error) = value.get(ERROR_FIELD) {
         return Err(error.as_str().unwrap_or_default().to_owned());
+    }
+    // A kernel library is loaded only from where this tool's answer lives.
+    if let Some(image) = value.get(IMAGE_FIELD) {
+        let expected = format!("{}{IMAGE_SUFFIX}", answer.0.display());
+        if image["path"].as_str() != Some(expected.as_str()) {
+            return Err(format!(
+                "{FACTS_COMMAND} {kind}: the compiler's kernel library is not beside its answer; \
+                 use a matching vesper"
+            ));
+        }
     }
     Ok(value)
 }

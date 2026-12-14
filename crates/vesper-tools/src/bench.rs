@@ -500,7 +500,7 @@ impl Compiled {
     /// Load the kernel into this process.
     fn load(mut self) -> Result<SourceCase, String> {
         // SAFETY: these facts came from the host compiler compiling this benchmark.
-        let runner = unsafe { NativeKernel::load(&self.facts["batch"], &self.entry) }?;
+        let runner = unsafe { NativeKernel::load_answer(&self.facts, &self.entry) }?;
         Ok(SourceCase {
             runner,
             source_id: self.source_id,
@@ -2423,7 +2423,7 @@ mod metronome_rest_tests {
                       fn main() -> f64 { rem(17.5, 4.0) }";
         let facts = compiler::facts_about(BENCH_FACTS, source, &["--entry", "main"]).unwrap();
         // SAFETY: this is the host compiler's checked batch for the fixture.
-        let mut kernel = unsafe { NativeKernel::load(&facts["batch"], "main") }.unwrap();
+        let mut kernel = unsafe { NativeKernel::load_answer(&facts, "main") }.unwrap();
         assert_eq!(kernel.run().unwrap(), Scalar::Float(1.5));
     }
 

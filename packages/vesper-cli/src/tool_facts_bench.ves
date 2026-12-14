@@ -1,0 +1,252 @@
+// `vesper tool-facts bench --entry <fn>` in the Rust-free vesper (#6650):
+// the kernel `vesper bench` loads into its own process.
+//
+// Rust answers with the native batch's machine code and relocations, which
+// the bench tool links into executable memory. This build answers with a
+// shared library instead: @vesper/bench-facts checks the source as Rust does
+// and writes the library's source (the bench source and an exported wrapper
+// of the entry), this process builds it with its own `build --lib`, and `cc`
+// links the object into the image named in the answer. The bench tool loads
+// the image, calls the wrapper's symbol and removes the file.
+//
+// `--steps <n>` adds the run evaluator's deterministic step count
+// (@vesper/bench-facts steps.ves). On Windows the object links into a DLL
+// that exports the wrapper, with the MSVC-style linker `vesper build` uses.
+// `--asm` needs the CLIF listing, which this build does not have, so a
+// request with it is declined, and so is a kernel the build cannot build.
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/bench-facts::{
+    Bench, LIBRARY_NAME, REPETITIONS_OUT_OF_RANGE, bench_kernel, bench_steps, error_document,
+    kernel_document, repetitions_in_range
+};
+use @vesper-std/env::{current_exe_bytes, os, os_macos, os_windows};
+use @vesper-std/fs::{IoError, remove_file, write_path};
+use @vesper-std/process::{
+    ProcCommand, arg_bytes, command_path, null, release, spawn, stderr_stream, stdio, stdout_stream,
+    wait
+};
+use @vesper/msvc::{apply_library_environment, find_lld_link, find_msvc_if, has_lib_env};
+
+// The files beside the answer: the library's source and object, and the image.
+const SOURCE_SUFFIX: Str = ".kernel.ves";
+const OBJECT_SUFFIX: Str = ".kernel.o";
+const IMAGE_SUFFIX: Str = ".kernel.so";
+const IMAGE_SUFFIX_WINDOWS: Str = ".kernel.dll";
+
+// `vesper build --lib --lib-name <name> --simple -o <object> <source>`.
+const BUILD_COMMAND: Str = "build";
+const LIB_FLAG: Str = "--lib";
+const LIB_NAME_FLAG: Str = "--lib-name";
+const QUIET_FLAG: Str = "--simple";
+const OUTPUT_FLAG: Str = "-o";
+
+// `cc -shared <object> -o <image> -lm` (`-dynamiclib` on macOS), as
+// tests/bench_kernel_port.rs links an exported library; `-lm` resolves a
+// float remainder's `fmod`.
+const C_DRIVER: Str = "cc";
+const SHARED_FLAG: Str = "-shared";
+const SHARED_FLAG_MACOS: Str = "-dynamiclib";
+const LIBM_FLAG: Str = "-lm";
+
+// `<linker> /NOLOGO /DLL /MACHINE:X64 /DEBUG:NONE /OUT:<image>
+// /EXPORT:<symbol> <object>` with the static MSVC runtime, as
+// @vesper/driver `windows_link_args_nul` links an executable: `lld-link` on
+// `PATH`, else the installed Visual Studio's `link.exe`, else `link.exe`.
+const MSVC_LINKER: Str = "link.exe";
+const NOLOGO_FLAG: Str = "/NOLOGO";
+const DLL_FLAG: Str = "/DLL";
+const MACHINE_FLAG: Str = "/MACHINE:X64";
+const DEBUG_FLAG: Str = "/DEBUG:NONE";
+const WINDOWS_OUT_FLAG: Str = "/OUT:";
+const WINDOWS_EXPORT_FLAG: Str = "/EXPORT:";
+const RUNTIME_LIBCMT: Str = "libcmt.lib";
+const RUNTIME_UCRT: Str = "libucrt.lib";
+const RUNTIME_VCRUNTIME: Str = "libvcruntime.lib";
+const RUNTIME_KERNEL32: Str = "kernel32.lib";
+
+// The answer of `bench` for `entry` in `source`, its image beside `answer`,
+// with `steps` evaluator repetitions when asked for; None when this build
+// does not answer it.
+pub fn bench_facts(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in answer: Slice[u8],
+    steps: Option[u64]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut syntax = ChunkSeq::new[u8]();
+    match String::from_utf8(in source) {
+        Option::Some(text) => {
+            let words = parse_for(in text.as_str(), false);
+            if diagnostic_count(in words) != 0 {
+                syntax = syntax_fields(in words);
+            }
+        },
+        Option::None => return Option::None,
+    }
+    let kernel = match bench_kernel(in source, in syntax.as_slice(), in entry) {
+        Bench::BenchError(message) => return Option::Some(error_document(in message.as_slice())),
+        Bench::BenchDeclined => return Option::None,
+        Bench::BenchKernel(k) => k,
+    };
+    let mut counted = ChunkSeq::new[u8]();
+    match steps {
+        Option::Some(repetitions) => {
+            if !repetitions_in_range(repetitions) {
+                return Option::Some(error_document(in REPETITIONS_OUT_OF_RANGE.as_bytes()));
+            }
+            counted = bench_steps(in source, in entry, repetitions)?;
+        },
+        Option::None => {},
+    }
+    let windows = os() == os_windows();
+    let library = beside(in answer, in SOURCE_SUFFIX);
+    let object = beside(in answer, in OBJECT_SUFFIX);
+    let image = if windows {
+        beside(in answer, in IMAGE_SUFFIX_WINDOWS)
+    } else {
+        beside(in answer, in IMAGE_SUFFIX)
+    };
+    let built = build_image(
+        in kernel.library.as_slice(),
+        in library.as_slice(),
+        in object.as_slice(),
+        in image.as_slice(),
+        in kernel.symbol.as_slice(),
+        windows
+    );
+    remove_quietly(in library.as_slice());
+    remove_quietly(in object.as_slice());
+    if !built {
+        remove_quietly(in image.as_slice());
+        return Option::None;
+    }
+    Option::Some(kernel_document(in kernel, in image.as_slice(), in counted.as_slice()))
+}
+
+fn beside(in path: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in path);
+    r#out.extend(in suffix.as_bytes());
+    r#out
+}
+
+// Whether the library's source `text`, written to `library`, built to
+// `object` and linked to `image` (a DLL exporting `symbol` on `windows`).
+fn build_image(
+    in text: Slice[u8],
+    in library: Slice[u8],
+    in object: Slice[u8],
+    in image: Slice[u8],
+    in symbol: Slice[u8],
+    windows: bool
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let exe = handle Fail[IoError] in {
+        write_path(in library, in text);
+        Option::Some(current_exe_bytes())
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    };
+    let me = match exe {
+        Option::Some(path) => path,
+        Option::None => return false,
+    };
+    let mut build = command_path(in me.as_slice());
+    arg_bytes(inout build, in BUILD_COMMAND.as_bytes());
+    arg_bytes(inout build, in LIB_FLAG.as_bytes());
+    arg_bytes(inout build, in LIB_NAME_FLAG.as_bytes());
+    arg_bytes(inout build, in LIBRARY_NAME.as_bytes());
+    arg_bytes(inout build, in QUIET_FLAG.as_bytes());
+    arg_bytes(inout build, in OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout build, in object);
+    arg_bytes(inout build, in library);
+    if !succeeded(sink build) {
+        return false;
+    }
+    if windows {
+        return link_dll(in object, in image, in symbol);
+    }
+    let mut link = command_path(in C_DRIVER.as_bytes());
+    if os() == os_macos() {
+        arg_bytes(inout link, in SHARED_FLAG_MACOS.as_bytes());
+    } else {
+        arg_bytes(inout link, in SHARED_FLAG.as_bytes());
+    }
+    arg_bytes(inout link, in object);
+    arg_bytes(inout link, in OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout link, in image);
+    arg_bytes(inout link, in LIBM_FLAG.as_bytes());
+    succeeded(sink link)
+}
+
+// Whether `object` linked into the DLL `image` that exports `symbol`.
+fn link_dll(
+    in object: Slice[u8],
+    in image: Slice[u8],
+    in symbol: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut program = find_lld_link(true);
+    // Outside a developer shell `LIB` is unset: borrow the installed Visual
+    // Studio's library paths, and its `link.exe` when no linker was found.
+    let lib_set = has_lib_env();
+    let tools = find_msvc_if(!lib_set || program.len() == 0);
+    if program.len() == 0 {
+        if tools.found {
+            program.extend(in tools.link.as_slice());
+        } else {
+            program.extend(in MSVC_LINKER.as_bytes());
+        }
+    }
+    let mut link = command_path(in program.as_slice());
+    arg_bytes(inout link, in NOLOGO_FLAG.as_bytes());
+    arg_bytes(inout link, in DLL_FLAG.as_bytes());
+    arg_bytes(inout link, in MACHINE_FLAG.as_bytes());
+    arg_bytes(inout link, in DEBUG_FLAG.as_bytes());
+    let mut out_arg = ChunkSeq::new[u8]();
+    out_arg.extend(in WINDOWS_OUT_FLAG.as_bytes());
+    out_arg.extend(in image);
+    arg_bytes(inout link, in out_arg.as_slice());
+    let mut export_arg = ChunkSeq::new[u8]();
+    export_arg.extend(in WINDOWS_EXPORT_FLAG.as_bytes());
+    export_arg.extend(in symbol);
+    arg_bytes(inout link, in export_arg.as_slice());
+    arg_bytes(inout link, in object);
+    arg_bytes(inout link, in RUNTIME_LIBCMT.as_bytes());
+    arg_bytes(inout link, in RUNTIME_UCRT.as_bytes());
+    arg_bytes(inout link, in RUNTIME_VCRUNTIME.as_bytes());
+    arg_bytes(inout link, in RUNTIME_KERNEL32.as_bytes());
+    if tools.found && !lib_set {
+        apply_library_environment(inout link, in tools);
+    }
+    succeeded(sink link)
+}
+
+// Whether `command`, run with its output discarded, exited 0.
+fn succeeded(sink command: ProcCommand) -> bool eff [Ffi[StdProcess]] {
+    let mut c = command;
+    stdio(inout c, stdout_stream(), null());
+    stdio(inout c, stderr_stream(), null());
+    let mut child = match spawn(sink c) {
+        Result::Ok(child) => child,
+        Result::Err(_e) => return false,
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => status.exited && status.code == 0,
+        Result::Err(_e) => false,
+    }
+}
+
+fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
+    let text = match String::from_utf8(in path) {
+        Option::Some(t) => t,
+        Option::None => return,
+    };
+    handle Fail[IoError] in {
+        remove_file(in text.as_str());
+    } with {
+        return v => v,
+        raise(_e, _k) => (),
+    }
+}

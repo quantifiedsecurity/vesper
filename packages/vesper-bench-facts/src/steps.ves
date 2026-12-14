@@ -1,0 +1,119 @@
+// `vesper tool-facts bench --steps <n>` (src/tool_facts_bench.rs
+// `deterministic_steps`): the run evaluator's step count and result of the
+// kernel entry, the same in every one of `n` runs. `vesper bench
+// --deterministic` compares the counts of a candidate and a baseline.
+//
+// The benchmark compiles unoptimized IR, so the evaluator counts the same
+// program: the source is lowered without the IR optimizer, as Rust's
+// `Runtime` with `optimize = false`. A step is one unit of the machine's
+// fuel, as in Rust.
+use @vesper/check-lower-input::{lowered_run_source};
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper/run::{STOP_DONE, STOP_ERROR, foreign_message, task_begin, task_start};
+use @vesper/run::machine::{display};
+use @vesper/run-input::{lowered_source_bytes};
+
+// The evaluator step budget of one run.
+pub const STEP_FUEL: u64 = 50000000;
+// The fewest and most repetitions bench asks for.
+pub const MIN_STEP_REPETITIONS: u64 = 1;
+pub const MAX_STEP_REPETITIONS: u64 = 64;
+
+// Rust's refusals.
+pub const REPETITIONS_OUT_OF_RANGE: Str = "bench step repetitions out of range";
+const ZERO_STEPS: Str = "evaluator reported zero steps";
+const NOT_DETERMINISTIC: Str = "evaluator step count is not deterministic";
+
+// What one run gave: its steps and result, its error, or a program the
+// Vesper evaluator does not run.
+enum Run {
+    Ran(u64, ChunkSeq[u8]),
+    RunError(ChunkSeq[u8]),
+    RunDeclined,
+}
+
+// Whether `repetitions` is one bench may ask for.
+pub fn repetitions_in_range(repetitions: u64) -> bool {
+    repetitions >= MIN_STEP_REPETITIONS && repetitions <= MAX_STEP_REPETITIONS
+}
+
+fn run_once(in input: Slice[u8]) -> Run {
+    let mut machine = task_begin(in input, in "".as_bytes());
+    let status = task_start(inout machine);
+    if status == STOP_ERROR {
+        return Run::RunError(foreign_message(in machine));
+    }
+    if status != STOP_DONE {
+        return Run::RunDeclined;
+    }
+    let steps = wrapping_sub(STEP_FUEL, machine.fuel);
+    if steps == 0 {
+        let mut message = ChunkSeq::new[u8]();
+        put(inout message, in ZERO_STEPS);
+        return Run::RunError(message);
+    }
+    let mut value = ChunkSeq::new[u8]();
+    display(in machine, machine.ret_value, inout value, 0);
+    Run::Ran(steps, value)
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn steps_error(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, in "{\"error\":");
+    put_string(inout r#out, in message);
+    put(inout r#out, in "}");
+    r#out
+}
+
+// The answer's `steps` object for `entry` of `source`: `{"ok": {"steps",
+// "value"}}` or `{"error": message}`; None when the Vesper evaluator does
+// not run the program. `repetitions` is in range.
+pub fn bench_steps(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    repetitions: u64
+) -> Option[ChunkSeq[u8]] {
+    let text = String::from_utf8(in source)?;
+    let name = String::from_utf8(in entry)?;
+    let mut atomic = false;
+    let mut declined: u64 = 0;
+    let mut l = lowered_run_source(in text.as_str(), inout atomic, inout declined)?;
+    let input = lowered_source_bytes(inout l, in name.as_str(), STEP_FUEL, atomic)?;
+    let (steps, value) = match run_once(in input.as_slice()) {
+        Run::Ran(steps, value) => (steps, value),
+        Run::RunError(message) => return Option::Some(steps_error(in message.as_slice())),
+        Run::RunDeclined => return Option::None,
+    };
+    for _ in 1..repetitions {
+        match run_once(in input.as_slice()) {
+            Run::Ran(again, again_value) => {
+                let differs = again != steps
+                    || !same(in again_value.as_slice(), in value.as_slice());
+                if differs {
+                    return Option::Some(steps_error(in NOT_DETERMINISTIC.as_bytes()));
+                }
+            },
+            Run::RunError(message) => return Option::Some(steps_error(in message.as_slice())),
+            Run::RunDeclined => return Option::None,
+        }
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, in "{\"ok\":{\"steps\":");
+    put_u64(inout r#out, steps);
+    put(inout r#out, in ",\"value\":");
+    put_string(inout r#out, in value.as_slice());
+    put(inout r#out, in "}}");
+    Option::Some(r#out)
+}

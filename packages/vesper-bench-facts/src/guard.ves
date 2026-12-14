@@ -1,0 +1,395 @@
+// The guards `vesper tool-facts bench` runs before the checker
+// (src/tool_facts_bench.rs): the source's size and lexical budget
+// (`source_guard`), then the scalar profile of the parsed module
+// (`scalar_source`). Each answers None when the source passes, else the
+// refusal Rust words.
+use @vesper/ast::{Ast, expr_at, lit_at, list_at, list_len, none, pat_at, symbol_eq, type_at};
+use @vesper/front::{Diags};
+use @vesper/front::lex::{lex_raw};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{
+    k_block_comment, k_bom, k_comment, k_eof, k_fn, k_if, k_l_brace, k_l_bracket, k_l_paren,
+    k_r_brace, k_r_bracket, k_r_paren, k_semi, k_shebang, k_whitespace
+};
+use @vesper/editor-guard::nodes::{
+    EXPR_ASSIGN, EXPR_BINARY, EXPR_BLOCK, EXPR_CALL, EXPR_IF, EXPR_LITERAL, EXPR_NAME, EXPR_TUPLE,
+    EXPR_UNARY, ITEM_FUNCTION, PAT_BIND, STMT_LET, TYPE_INFER, TYPE_NAMED, TYPE_TUPLE, effects_at,
+    fn_at, item_at, param_at, stmt_at, arg_at
+};
+
+// ------------------------------------------------------------ the limits
+
+// The largest source bench reads (`MAX_SOURCE_BYTES`): 256 KiB.
+pub const MAX_SOURCE_BYTES: u64 = 262144;
+// The lexical budget of `source_guard`.
+const MAX_TOKENS: u64 = 16384;
+const MAX_NESTING: u64 = 32;
+const MAX_FUNCTIONS: u64 = 128;
+const MAX_CONDITIONALS: u64 = 64;
+const MAX_SEGMENT: u64 = 256;
+// The scalar profile's walk (`MAX_NODES` and its depth bound).
+const MAX_SCALAR_NODES: u64 = 4096;
+const MAX_SCALAR_DEPTH: u64 = 32;
+// A string literal (`Literal::String`) in @vesper/ast.
+const LIT_STRING: u8 = 4;
+// A pattern that binds nothing.
+const PAT_WILD: u8 = 1;
+
+// ---------------------------------------------------------- the refusals
+
+// Each refusal, by the code the guards answer.
+pub const SOURCE_TOO_LARGE: u64 = 1;
+pub const LEXICAL_DIAGNOSTICS: u64 = 2;
+pub const TOKEN_LIMIT: u64 = 3;
+pub const NESTING_LIMIT: u64 = 4;
+pub const FUNCTION_LIMIT: u64 = 5;
+pub const SEGMENT_LIMIT: u64 = 6;
+pub const MODELS_UNSUPPORTED: u64 = 7;
+pub const FUNCTIONS_ONLY: u64 = 8;
+pub const SIGNATURE_UNSUPPORTED: u64 = 9;
+pub const VOLUME_DEPTH_LIMIT: u64 = 10;
+pub const VOLUME_LIMIT: u64 = 11;
+pub const STRING_UNSUPPORTED: u64 = 12;
+pub const INDIRECT_CALL: u64 = 13;
+pub const UNKNOWN_CALL: u64 = 14;
+pub const COMPOSITE_PATTERN: u64 = 15;
+pub const COMPOSITE_EXPRESSION: u64 = 16;
+
+// The words Rust answers for a refusal code.
+pub fn refusal_text(code: u64, inout r#out: String) {
+    if code == SOURCE_TOO_LARGE {
+        r#out.push_str(in "bench source exceeds 256 KiB");
+    } else if code == LEXICAL_DIAGNOSTICS {
+        r#out.push_str(in "bench source has lexical diagnostics");
+    } else if code == TOKEN_LIMIT {
+        r#out.push_str(in "bench source token limit");
+    } else if code == NESTING_LIMIT {
+        r#out.push_str(in "bench source nesting limit");
+    } else if code == FUNCTION_LIMIT {
+        r#out.push_str(in "bench source function/conditional limit");
+    } else if code == SEGMENT_LIMIT {
+        r#out.push_str(in "bench source expression/signature limit");
+    } else if code == MODELS_UNSUPPORTED {
+        r#out.push_str(in "bench source models/trait constraints are unsupported");
+    } else if code == FUNCTIONS_ONLY {
+        r#out.push_str(in "bench currently supports ordinary scalar function declarations only");
+    } else if code == SIGNATURE_UNSUPPORTED {
+        r#out.push_str(in "bench requires nongeneric pure primitive-scalar signatures");
+    } else if code == VOLUME_DEPTH_LIMIT {
+        r#out.push_str(in "bench scalar AST volume/depth limit");
+    } else if code == VOLUME_LIMIT {
+        r#out.push_str(in "bench scalar AST volume limit");
+    } else if code == STRING_UNSUPPORTED {
+        r#out.push_str(in "bench string/aggregate expressions are unsupported");
+    } else if code == INDIRECT_CALL {
+        r#out.push_str(in "bench indirect/method calls are unsupported");
+    } else if code == UNKNOWN_CALL {
+        r#out.push_str(in "bench generic/constructor/unknown calls are unsupported");
+    } else if code == COMPOSITE_PATTERN {
+        r#out.push_str(in "bench composite patterns/annotations are unsupported");
+    } else if code == COMPOSITE_EXPRESSION {
+        r#out.push_str(in "bench composite/closure/handler expressions are unsupported");
+    }
+}
+
+// ------------------------------------------------------- the source guard
+
+fn trivia(k: u8) -> bool {
+    k == k_whitespace()
+        || k == k_comment()
+        || k == k_block_comment()
+        || k == k_bom()
+        || k == k_shebang()
+}
+
+// `source_guard` with the size check before it: the lexer's diagnostics,
+// the token count, then one pass over the tokens for the nesting depth,
+// the functions and conditionals, and the longest run of tokens between
+// `;`, `{` and `}`.
+pub fn source_refusal(in text: Str) -> Option[u64] {
+    if text.len() > MAX_SOURCE_BYTES {
+        return Option::Some(SOURCE_TOO_LARGE);
+    }
+    let mut d: Diags = diags_new();
+    let t = lex_raw(in text.as_bytes(), inout d);
+    if d.code.len() != 0 {
+        return Option::Some(LEXICAL_DIAGNOSTICS);
+    }
+    let n = t.kind.len();
+    if n > MAX_TOKENS {
+        return Option::Some(TOKEN_LIMIT);
+    }
+    let mut depth: u64 = 0;
+    let mut functions: u64 = 0;
+    let mut conditionals: u64 = 0;
+    let mut segment: u64 = 0;
+    for i in 0..n {
+        let k = t.kind.try_get(i).unwrap_or(k_eof());
+        if trivia(k) || k == k_eof() {
+            continue;
+        }
+        if k == k_l_brace() || k == k_l_bracket() || k == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+            if depth > MAX_NESTING {
+                return Option::Some(NESTING_LIMIT);
+            }
+        } else if (k == k_r_brace() || k == k_r_bracket() || k == k_r_paren()) && depth > 0 {
+            depth = wrapping_sub(depth, 1);
+        }
+        if k == k_fn() {
+            functions = wrapping_add(functions, 1);
+        }
+        if k == k_if() {
+            conditionals = wrapping_add(conditionals, 1);
+        }
+        if functions > MAX_FUNCTIONS || conditionals > MAX_CONDITIONALS {
+            return Option::Some(FUNCTION_LIMIT);
+        }
+        if k == k_semi() || k == k_l_brace() || k == k_r_brace() {
+            segment = 0;
+        } else {
+            segment = wrapping_add(segment, 1);
+            if segment > MAX_SEGMENT {
+                return Option::Some(SEGMENT_LIMIT);
+            }
+        }
+    }
+    Option::None
+}
+
+// ------------------------------------------------------ the scalar profile
+
+// The primitive scalar names a bench signature may use.
+fn primitive_name(in ast: Ast, sym: u32) -> bool {
+    symbol_eq(in ast, sym, in "i64")
+        || symbol_eq(in ast, sym, in "u8")
+        || symbol_eq(in ast, sym, in "u32")
+        || symbol_eq(in ast, sym, in "u64")
+        || symbol_eq(in ast, sym, in "f64")
+        || symbol_eq(in ast, sym, in "bool")
+        || symbol_eq(in ast, sym, in "Unit")
+}
+
+// The wrapping intrinsics a bench kernel may call (`WRAPPING_INTRINSICS`).
+fn wrapping_intrinsic(in ast: Ast, sym: u32) -> bool {
+    symbol_eq(in ast, sym, in "wrapping_add")
+        || symbol_eq(in ast, sym, in "wrapping_sub")
+        || symbol_eq(in ast, sym, in "wrapping_mul")
+}
+
+// The scalar walk's stack: each pending expression and its depth.
+struct Walk {
+    exprs: ChunkSeq[u32],
+    depths: ChunkSeq[u64],
+}
+
+// `primitive`: Unit (the empty tuple) or a primitive scalar name.
+fn primitive(in ast: Ast, ty: u32) -> bool {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_TUPLE {
+        return list_len(in ast, node.a) == 0;
+    }
+    node.kind == TYPE_NAMED && list_len(in ast, node.b) == 0 && primitive_name(in ast, node.a)
+}
+
+// Whether a `let` annotation is absent, inferred or primitive.
+fn annotation_ok(in ast: Ast, ty: u32) -> bool {
+    ty == none() || type_at(in ast, ty).kind == TYPE_INFER || primitive(in ast, ty)
+}
+
+fn marked(in table: ChunkSeq[u8], sym: u32) -> bool {
+    table.try_get(widen_u64(sym)).unwrap_or(0) == 1
+}
+
+fn mark(inout table: ChunkSeq[u8], sym: u32) {
+    let slot = widen_u64(sym);
+    loop {
+        if table.len() > slot {
+            break;
+        }
+        table.push(0);
+    }
+    let _ = table.try_set(slot, 1);
+}
+
+// Every item a function with a nongeneric, pure, primitive signature.
+fn signature_refusal(in ast: Ast, inout functions: ChunkSeq[u8], inout todo: Walk) -> Option[u64] {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != ITEM_FUNCTION {
+            return Option::Some(FUNCTIONS_ONLY);
+        }
+        let f = fn_at(in ast, item.node);
+        let effects = effects_at(in ast, f.effects);
+        let mut pure = f.effects == none()
+            || (list_len(in ast, effects.instances) == 0 && effects.tail == none());
+        for p in 0..list_len(in ast, f.params) {
+            let param = param_at(in ast, list_at(in ast, f.params, p));
+            pure = pure && primitive(in ast, param.ty);
+        }
+        if list_len(in ast, f.generics) != 0
+            || f.body == none()
+            || !pure
+            || !primitive(in ast, f.result)
+        {
+            return Option::Some(SIGNATURE_UNSUPPORTED);
+        }
+        mark(inout functions, f.name);
+        todo.exprs.push(f.body);
+        todo.depths.push(1);
+    }
+    Option::None
+}
+
+// One step of `add`: the volume check against the nodes seen and pending.
+fn add(inout todo: Walk, visited: u64, expr: u32, depth: u64) -> Option[u64] {
+    if wrapping_add(visited, todo.exprs.len()) >= MAX_SCALAR_NODES {
+        return Option::Some(VOLUME_LIMIT);
+    }
+    todo.exprs.push(expr);
+    todo.depths.push(depth);
+    Option::None
+}
+
+// `scalar_source`: the module's items, then every body walked from a
+// stack, last pushed first, as Rust walks it, so the first refusal is
+// the one Rust reports.
+pub fn scalar_refusal(in ast: Ast) -> Option[u64] {
+    if ast.m_model_uses.len() != 0 || ast.m_bounds.len() != 0 {
+        return Option::Some(MODELS_UNSUPPORTED);
+    }
+    let mut functions = ChunkSeq::new[u8]();
+    let mut todo = Walk { exprs: ChunkSeq::new[u32](), depths: ChunkSeq::new[u64]() };
+    match signature_refusal(in ast, inout functions, inout todo) {
+        Option::Some(r) => return Option::Some(r),
+        Option::None => {},
+    }
+    let mut visited: u64 = 0;
+    loop {
+        let id = match todo.exprs.pop() {
+            Option::Some(e) => e,
+            Option::None => break,
+        };
+        let depth = todo.depths.pop().unwrap_or(0);
+        visited = wrapping_add(visited, 1);
+        if visited > MAX_SCALAR_NODES || depth > MAX_SCALAR_DEPTH {
+            return Option::Some(VOLUME_DEPTH_LIMIT);
+        }
+        let child = wrapping_add(depth, 1);
+        let e = expr_at(in ast, id);
+        let refusal = if e.kind == EXPR_LITERAL {
+            if lit_at(in ast, e.a).kind == LIT_STRING {
+                Option::Some(STRING_UNSUPPORTED)
+            } else {
+                Option::None
+            }
+        } else if e.kind == EXPR_NAME {
+            Option::None
+        } else if e.kind == EXPR_TUPLE && list_len(in ast, e.a) == 0 {
+            Option::None
+        } else if e.kind == EXPR_UNARY {
+            add(inout todo, visited, e.b, child)
+        } else if e.kind == EXPR_BINARY || e.kind == EXPR_ASSIGN {
+            match add(inout todo, visited, e.b, child) {
+                Option::Some(r) => Option::Some(r),
+                Option::None => add(inout todo, visited, e.c, child),
+            }
+        } else if e.kind == EXPR_CALL {
+            call_refusal(in ast, in functions, inout todo, visited, e.a, e.b, e.c, child)
+        } else if e.kind == EXPR_BLOCK {
+            block_refusal(in ast, inout todo, visited, e.a, e.b, child)
+        } else if e.kind == EXPR_IF {
+            if_refusal(in ast, inout todo, visited, e.a, e.b, e.c, child)
+        } else {
+            Option::Some(COMPOSITE_EXPRESSION)
+        };
+        match refusal {
+            Option::Some(r) => return Option::Some(r),
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn call_refusal(
+    in ast: Ast,
+    in functions: ChunkSeq[u8],
+    inout todo: Walk,
+    visited: u64,
+    callee: u32,
+    types: u32,
+    args: u32,
+    child: u64
+) -> Option[u64] {
+    let c = expr_at(in ast, callee);
+    if c.kind != EXPR_NAME {
+        return Option::Some(INDIRECT_CALL);
+    }
+    if list_len(in ast, types) != 0
+        || (!marked(in functions, c.a) && !wrapping_intrinsic(in ast, c.a))
+    {
+        return Option::Some(UNKNOWN_CALL);
+    }
+    match add(inout todo, visited, callee, child) {
+        Option::Some(r) => return Option::Some(r),
+        Option::None => {},
+    }
+    for i in 0..list_len(in ast, args) {
+        let arg = arg_at(in ast, list_at(in ast, args, i));
+        match add(inout todo, visited, arg.expr, child) {
+            Option::Some(r) => return Option::Some(r),
+            Option::None => {},
+        }
+    }
+    Option::None
+}
+
+fn block_refusal(
+    in ast: Ast,
+    inout todo: Walk,
+    visited: u64,
+    statements: u32,
+    tail: u32,
+    child: u64
+) -> Option[u64] {
+    for i in 0..list_len(in ast, statements) {
+        let s = stmt_at(in ast, list_at(in ast, statements, i));
+        if s.kind == STMT_LET {
+            let kind = pat_at(in ast, s.pat).kind;
+            if (kind != PAT_BIND && kind != PAT_WILD) || !annotation_ok(in ast, s.ty) {
+                return Option::Some(COMPOSITE_PATTERN);
+            }
+        }
+        match add(inout todo, visited, s.value, child) {
+            Option::Some(r) => return Option::Some(r),
+            Option::None => {},
+        }
+    }
+    if tail != none() {
+        return add(inout todo, visited, tail, child);
+    }
+    Option::None
+}
+
+fn if_refusal(
+    in ast: Ast,
+    inout todo: Walk,
+    visited: u64,
+    condition: u32,
+    then: u32,
+    otherwise: u32,
+    child: u64
+) -> Option[u64] {
+    match add(inout todo, visited, condition, child) {
+        Option::Some(r) => return Option::Some(r),
+        Option::None => {},
+    }
+    match add(inout todo, visited, then, child) {
+        Option::Some(r) => return Option::Some(r),
+        Option::None => {},
+    }
+    if otherwise != none() {
+        return add(inout todo, visited, otherwise, child);
+    }
+    Option::None
+}
