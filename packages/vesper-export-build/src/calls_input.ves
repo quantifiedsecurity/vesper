@@ -46,6 +46,9 @@ const WORLD_ELEMENT_VIEWS: u64 = 4;
 // With `WORLD_ELEMENT_VIEWS`, the views' spans follow the flags word
 // (@vesper/codegen-calls data.ves `WORLD_VIEW_SPANS`).
 const WORLD_VIEW_SPANS: u64 = 8;
+// Effect declarations follow the view spans (@vesper/codegen-calls data.ves
+// `WORLD_EFFECT_DECLS`).
+const WORLD_EFFECT_DECLS: u64 = 16;
 // One element view span record (@vesper/codegen-calls `VIEW_SPAN_WORDS`):
 // its start, then its end.
 const VIEW_SPAN_WORDS: u64 = 2;
@@ -689,6 +692,18 @@ fn calls_input_of(
             in "isolated(mpk) requires an executable build with a pinned archive".as_bytes()
         );
     }
+    if input.declined == CALLS_OK
+        && !library
+        && object_walk
+        && entry_has_pulse_session(in lw, in roots)
+    {
+        if input.verified {
+            input.declined = CALLS_FRONT_END;
+            input.err.extend(in PULSE_SESSION_VERIFY_ERR.as_bytes());
+        } else {
+            input.links.extend(in PULSE_SESSION_LINK_LINE.as_bytes());
+        }
+    }
     input
 }
 
@@ -898,6 +913,41 @@ const TASK_EMIT: u64 = 16;
 // A task's words: its entry symbol and its flags.
 const TASK_WORDS: u64 = 2;
 
+fn put_effect_decls(in lw: Lowered, inout o: ChunkSeq[u64]) -> bool {
+    o.push(lw.low.ast.effs.len());
+    for ei in 0..lw.low.ast.effs.len() {
+        let ef = match lw.low.ast.effs.try_get(ei) {
+            Option::Some(ef) => ef,
+            Option::None => return false,
+        };
+        o.push(widen_u64(ef.name));
+        o.push(if ef.linear { 1 } else { 0 });
+        o.push(ef.generic_count);
+        o.push(ef.op_count);
+        for oi in 0..ef.op_count {
+            let op = match lw.low.ast.eops.try_get(wrapping_add(ef.op_start, oi)) {
+                Option::Some(op) => op,
+                Option::None => return false,
+            };
+            o.push(widen_u64(op.name));
+            // Stage 2 effect operations are non-generic.
+            o.push(0);
+            o.push(op.param_count);
+            for pi in 0..op.param_count {
+                let pm = match lw.low.ast.pms.try_get(wrapping_add(op.param_start, pi)) {
+                    Option::Some(pm) => pm,
+                    Option::None => return false,
+                };
+                o.push(widen_u64(pm.name));
+                o.push(widen_u64(pm.pass));
+                o.push(widen_u64(pm.ty));
+            }
+            o.push(widen_u64(op.result));
+        }
+    }
+    true
+}
+
 fn put_section(
     in lw: Lowered,
     in effect_types: ChunkSeq[u32],
@@ -908,13 +958,25 @@ fn put_section(
     inout o: ChunkSeq[u64]
 ) -> bool {
     // world flags: no trace effects or denormal constants; element views
-    // as `element_view_spans` finds them, then their spans
-    if views.len() == 0 {
-        o.push(0);
-    } else {
-        o.push(WORLD_ELEMENT_VIEWS | WORLD_VIEW_SPANS);
+    // as `element_view_spans` finds them, then their spans, then optional
+    // effect declarations for native session planning.
+    let emit_effs = !library && lw.low.ast.effs.len() != 0;
+    let mut world_flags: u64 = 0;
+    if views.len() != 0 {
+        world_flags = world_flags | WORLD_ELEMENT_VIEWS | WORLD_VIEW_SPANS;
+    }
+    if emit_effs {
+        world_flags = world_flags | WORLD_EFFECT_DECLS;
+    }
+    o.push(world_flags);
+    if views.len() != 0 {
         o.push(views.len() / VIEW_SPAN_WORDS);
         o.extend(in views.as_slice());
+    }
+    if emit_effs {
+        if !put_effect_decls(in lw, inout o) {
+            return false;
+        }
     }
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     o.push(lw.low.ast.fns.len());
@@ -1080,8 +1142,56 @@ fn names_effect(in lw: Lowered, in effect: Str) -> bool {
 const DET_FLOAT: Str = "DetFloat";
 const CONST_TIME: Str = "ConstTime";
 const REALTIME: Str = "Realtime";
+const PULSE_EFFECT: Str = "Pulse";
+const SOURCE_EFFECT: Str = "Source";
+const PULSE_SESSION_VERIFY_ERR: Str = "native verification is unavailable for Pulse sessions";
+const PULSE_SESSION_LINK_LINE: Str = "pulse_session\n";
 // `Names::lookup` of a name never interned.
 const NO_NAME: u32 = 4294967295;
+
+// Whether the first root function's effect row names `Pulse` or `Source`,
+// matching `src/native_session/executable.rs::pulse_bindings`.
+fn entry_has_pulse_session(in lw: Lowered, in roots: Slice[u8]) -> bool {
+    let mut end = roots.len();
+    for i in 0..roots.len() {
+        if roots.try_get(i).unwrap_or(0) == NEWLINE {
+            end = i;
+            break;
+        }
+    }
+    if end == 0 {
+        return false;
+    }
+    let entry = lw.low.ctx.names.lookup(in roots[0..end]);
+    if entry == NO_NAME {
+        return false;
+    }
+    let pulse = lw.low.ctx.names.lookup(in PULSE_EFFECT.as_bytes());
+    let source = lw.low.ctx.names.lookup(in SOURCE_EFFECT.as_bytes());
+    if pulse == NO_NAME && source == NO_NAME {
+        return false;
+    }
+    for fi in 0..lw.low.ast.fns.len() {
+        let f = match lw.low.ast.fns.try_get(fi) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        if f.name != entry {
+            continue;
+        }
+        let row = lw.low.ctx.types.row(f.effects);
+        for i in 0..widen_u64(row.n) {
+            let eff_name = lw.low.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i)).name;
+            if (pulse != NO_NAME && eff_name == pulse)
+                || (source != NO_NAME && eff_name == source)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
 
 // An explicitly declared, closed marker has no operation to dispatch.
 // Keep the source, checked rows, capability policy and exported signatures

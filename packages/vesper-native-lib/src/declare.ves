@@ -214,6 +214,9 @@ pub struct Declared {
     // Only an optimized executable's first walk needs the graph selection.
     pub select_entry: bool,
     pub walk_graphs: ChunkSeq[u8],
+    // Whether the executable entry has a Pulse or Source session effect.
+    pub is_session: bool,
+    pub session_entry: ChunkSeq[u8],
 }
 
 // A copy of `d` in fresh rows (`keep_declared` in lib.ves).
@@ -246,6 +249,8 @@ pub fn copy_declared(in d: Declared) -> Declared {
         keep_keys: d.keep_keys,
         select_entry: d.select_entry,
         walk_graphs: copy_bytes(in d.walk_graphs),
+        is_session: d.is_session,
+        session_entry: copy_bytes(in d.session_entry),
     }
 }
 
@@ -290,6 +295,8 @@ pub fn declared_new() -> Declared {
         keep_keys: false,
         select_entry: false,
         walk_graphs: ChunkSeq::new[u8](),
+        is_session: false,
+        session_entry: ChunkSeq::new[u8](),
     }
 }
 
@@ -457,7 +464,29 @@ fn declare_task(
             let empty_tuple = c.types.kind(info.result) == TyKind::Tuple
                 && c.types.arity(info.result) == 0;
             // `build` alone checks `main`'s shape; `emit` compiles any entry.
+            let pulse_sym = c.names.intern(in "Pulse".as_bytes());
+            let source_sym = c.names.intern(in "Source".as_bytes());
+            let entry_vars = ivars_new();
+            let entry_func = concrete(
+                inout c.types,
+                inout c.names,
+                in calls,
+                task.entry,
+                in entry_vars
+            );
+            let entry_row = c.types.row(entry_func.row);
+            for ei in 0..widen_u64(entry_row.n) {
+                let eff_sym = c.types.effect_at(wrapping_add(widen_u64(entry_row.a), ei)).name;
+                if eff_sym == pulse_sym || eff_sym == source_sym {
+                    d.is_session = true;
+                    break;
+                }
+            }
+            if d.is_session {
+                c.names.write(task.entry, inout d.session_entry);
+            }
             entry_ok = task.emit
+                || d.is_session
                 || info.param_count == 0
                     && (k.is_integer(result) || result == k.unit || empty_tuple);
             if jit == JitValue::Requested {
@@ -482,26 +511,28 @@ fn declare_task(
             err.extend(in BAD_MAIN.as_bytes());
             return err;
         }
-        let mut entry_errs = Errs { text: ChunkSeq::new[u8]() };
-        let mut allowed = false;
-        if kind == TaskKind::Capability {
-            let vars = ivars_new();
-            let func = concrete(inout c.types, inout c.names, in calls, task.entry, in vars);
-            allowed = c.types.row(func.row).tail == 0
-                && (capability_only(in c.types, in c.names, k, func.row)
-                    || fail_only(inout c.types, in c.names, in c.world, k, in func));
-        }
-        if !check_entry_with_effects(
-            inout c.types,
-            in c.names,
-            in c.world,
-            in calls,
-            task.entry,
-            allowed,
-            inout entry_errs
-        ) {
-            err.extend(in entry_errs.text.as_slice());
-            return err;
+        if !d.is_session {
+            let mut entry_errs = Errs { text: ChunkSeq::new[u8]() };
+            let mut allowed = false;
+            if kind == TaskKind::Capability {
+                let vars = ivars_new();
+                let func = concrete(inout c.types, inout c.names, in calls, task.entry, in vars);
+                allowed = c.types.row(func.row).tail == 0
+                    && (capability_only(in c.types, in c.names, k, func.row)
+                        || fail_only(inout c.types, in c.names, in c.world, k, in func));
+            }
+            if !check_entry_with_effects(
+                inout c.types,
+                in c.names,
+                in c.world,
+                in calls,
+                task.entry,
+                allowed,
+                inout entry_errs
+            ) {
+                err.extend(in entry_errs.text.as_slice());
+                return err;
+            }
         }
     }
     let mut tj = wrapping_add(first, 1);
@@ -529,21 +560,23 @@ fn declare_task(
     if executable && task.optimize && d.select_entry {
         d.walk_graphs = entry_graphs(inout c.names, in calls, in p, in facts, in found, task.entry);
     }
-    for ri in 0..roots.len() {
-        let root = roots.try_get(ri).unwrap_or(0);
-        let mut seen = false;
-        for j in 0..found.insts.len() {
-            if found.inst(j).key == root {
-                seen = true;
-                break;
+    if !d.is_session {
+        for ri in 0..roots.len() {
+            let root = roots.try_get(ri).unwrap_or(0);
+            let mut seen = false;
+            for j in 0..found.insts.len() {
+                if found.inst(j).key == root {
+                    seen = true;
+                    break;
+                }
             }
-        }
-        if !seen {
-            err.push(QUOTE);
-            c.names.write(root, inout err);
-            err.push(QUOTE);
-            err.extend(in NOT_STANDALONE.as_bytes());
-            return err;
+            if !seen {
+                err.push(QUOTE);
+                c.names.write(root, inout err);
+                err.push(QUOTE);
+                err.extend(in NOT_STANDALONE.as_bytes());
+                return err;
+            }
         }
     }
     let mut sig = Sig { params: ChunkSeq::new[u8](), returns: ChunkSeq::new[u8]() };

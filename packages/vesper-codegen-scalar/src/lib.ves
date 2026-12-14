@@ -806,6 +806,10 @@ pub struct Gen {
     split_at: ChunkSeq[u64],
     // The split locals of the function `body` plans (splits.ves).
     sp: Splits,
+    // Pulse/Source session planning state.
+    session_active: bool,
+    session_effects: ChunkSeq[u32],
+    session_ops: ChunkSeq[self::body::SessionOpSpec],
 }
 
 impl Gen {
@@ -1893,7 +1897,10 @@ fn read_gen_with_options(
             plan_to: ChunkSeq::new[u64](),
             splits: splits,
             split_at: split_at,
-            sp: splits_new()
+            sp: splits_new(),
+            session_active: false,
+            session_effects: ChunkSeq::new[u32](),
+            session_ops: ChunkSeq::new[self::body::SessionOpSpec]()
         },
         homes
     )
@@ -2015,6 +2022,89 @@ pub fn codegen_scalar_body_plan_prefix_why(
     let mut plans = body_plans_why(sink codegen, inout whys);
     plans.extend(in nested.as_slice());
     (plans, whys)
+}
+
+const SESSION_NONE: u64 = 18446744073709551615;
+
+// Plan a single Pulse/Source session entry function, inlining all effectful
+// callees whose effect rows mention a bound session effect or `Fail`.
+pub fn codegen_scalar_session_plan(
+    in bytes: Slice[u8],
+    in foreign: Slice[u8],
+    entry_sym: u32,
+    in session_effects: Slice[u32],
+    in session_ops: Slice[self::body::SessionOpSpec]
+) -> (bool, ChunkSeq[u64], u64) {
+    let mut codegen = read_gen_with(in bytes, BodyFacts::Calls, in foreign);
+    codegen.session_active = true;
+    for k in 0..session_effects.len() {
+        match session_effects.try_get(k) {
+            Option::Some(v) => codegen.session_effects.push(v),
+            Option::None => break,
+        }
+    }
+    for k in 0..session_ops.len() {
+        match session_ops.try_get(k) {
+            Option::Some(v) => codegen.session_ops.push(v),
+            Option::None => break,
+        }
+    }
+    let mut entry_fi: u64 = SESSION_NONE;
+    let count = codegen.program.fn_count();
+    for fi in 0..count {
+        let f = codegen.program.function(fi);
+        if f.name == entry_sym {
+            entry_fi = fi;
+        } else {
+            // Inline any non-entry function whose effect row mentions a bound
+            // session effect or `Fail`.
+            let n = codegen.program.op(f.ha);
+            let mut at = inc(f.ha);
+            for k in 0..n {
+                at = add(add(at, 6), codegen.program.op(add(at, 2)));
+            }
+            let eff_ty = n32(codegen.program.op(inc(at)));
+            let row = codegen.ctx.types.row(codegen.ctx.types.node(eff_ty).r2);
+            let mut inline_it = false;
+            for k in 0..widen_u64(row.n) {
+                let eff = codegen.ctx.types.effect_at(add(widen_u64(row.a), k));
+                if codegen.is_session_effect(eff.name)
+                    || (eff.name == codegen.ops.fail_ && eff.label == 0)
+                {
+                    inline_it = true;
+                    break;
+                }
+            }
+            if inline_it {
+                set_u64_by_symbol(inout codegen.inline_by_name, f.name, inc(fi));
+            }
+        }
+    }
+    let mut words = ChunkSeq::new[u64]();
+    if entry_fi == SESSION_NONE {
+        return (false, words, WHY_NONE);
+    }
+    for fi in 0..count {
+        codegen.plan_from.push(codegen.plan.len());
+        codegen.plan_function(fi);
+        codegen.plan_to.push(codegen.plan.len());
+    }
+    let from = u64_at(in codegen.plan_from, entry_fi);
+    codegen.why = WHY_NONE;
+    codegen.body(entry_fi, from, inout words);
+    let ok = words.len() != 0;
+    (ok, words, codegen.why)
+}
+
+fn set_u64_by_symbol(inout table: ChunkSeq[u64], sym: u32, v: u64) {
+    let idx = widen_u64(sym);
+    loop {
+        if table.len() > idx {
+            break;
+        }
+        table.push(0);
+    }
+    let _ = table.try_set(idx, v);
 }
 
 // `codegen_scalar_body_plan_bytes_with` and, per program function, why it

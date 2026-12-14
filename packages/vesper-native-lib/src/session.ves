@@ -1,0 +1,754 @@
+// Native Pulse/Source session executable helpers for @vesper/native-lib.
+// Mirrors `src/native_session/executable.rs` (`define_main`, target checks,
+// and `SessionOutputs` JSON descriptor encoding).
+use @vesper/check-data::input::{Reader as IrReader, read_ctx};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::util::{add, n32, push_decimal, w};
+use @vesper/check-data::world::{World};
+use @vesper/check-layout::{Layouts, layout_of, layouts_new};
+use @vesper/codegen-calls::data::{read_calls};
+use @vesper/codegen-control::freshness::{check_words};
+use @vesper/codegen-control::session::{EffBinding, OpBinding, Planner, planner_new};
+use @vesper/place-ir::{read_program_sized};
+use @vesper/codegen-control-emit::{
+    SessionParkEmit, SessionParkPrep, emit_session_data_offset, emit_session_exit,
+    emit_session_park_emit, emit_session_park_prep, emit_session_violation
+};
+use @vesper/codegen-scalar::{codegen_scalar_session_plan};
+use @vesper/codegen-scalar::body::{SessionOpSpec};
+use @vesper/codegen-scalar-emit::body::{SessionEmit, emit_session_body_words_why};
+use @vesper/cranelift::{
+    Block, Builder, FuncId, FuncRef, Module, SigId, Ty, Value, append_block_param,
+    append_block_params_for_function_params, block_param, builder_finalize, builder_free,
+    builder_freshness_words, builder_new, call_conv_default, create_block, declare_function,
+    define_function, import_data, import_function, ins_call, ins_func_addr, ins_iconst, ins_load,
+    inst_result, ins_return1, ins_store, ins_symbol_value, intern_readonly_data, is_invalid_data,
+    is_invalid_func, linkage_export, linkage_import, module_error_text, module_pointer_type,
+    seal_all_blocks, sig_new, sig_param, sig_return, switch_to_block, ty_f32, ty_f64, ty_i32,
+    ty_i64, ty_i8
+};
+use self::session_outputs::{encode_session_outputs, pulse_bindings, tables_from_calls};
+
+const TARGET_LINUX_X64: Str = "x86_64-unknown-linux-gnu";
+const TARGET_LINUX_ARM64: Str = "aarch64-unknown-linux-gnu";
+const TARGET_MACOS_ARM64: Str = "aarch64-apple-darwin";
+const TARGET_WINDOWS_MSVC: Str = "x86_64-pc-windows-msvc";
+
+const UNSUPPORTED_TARGET_PREFIX: Str = "unsupported Pulse executable target ";
+const SESSION_RUN_SYMBOL: Str = "vesper_pulse_run_v2";
+const TYPED_RUN_SYMBOL: Str = "vesper_pulse_run_typed_v2";
+const PARK_SYMBOL: Str = "vesper_fiber_park";
+const SESSION_PREFIX: Str = "vesper_session_";
+const MAIN_SYMBOL: Str = "main";
+const WORD_BYTES: u64 = 8;
+
+const NONE32: u32 = 4294967295;
+
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+const ASCII_UNDERSCORE: u8 = 95;
+const ASCII_CLOSE_PAREN: u8 = 41;
+
+// Fiber ABI v2 offsets and tags (`crates/vesper-fiber-abi/src/abi.rs`).
+pub const CTX_EVIDENCE: i32 = 48;
+pub const CTX_DATA_BASE: i32 = 56;
+pub const CTX_PARK: u64 = 72;
+pub const CTX_RESULT: i32 = 160;
+pub const EV_SLOTS: i32 = 8;
+pub const SLOT_SIZE: u64 = 32;
+pub const SLOT_ID: i32 = 0;
+pub const SLOT_FN: i32 = 16;
+pub const SLOT_STATE: i32 = 24;
+pub const PARK_EVIDENCE: u64 = 0;
+pub const PARK_OP: u64 = 8;
+pub const PARK_FLAGS: u64 = 12;
+pub const PARK_ARG0: u64 = 16;
+pub const PARK_ARG1: u64 = 24;
+pub const RES_EVIDENCE: i32 = 24;
+pub const RES_KIND: i32 = 0;
+pub const RES_VALUE: i32 = 8;
+pub const RES_DATA_BASE: i32 = 16;
+pub const OP_YIELD: i64 = 2;
+pub const OP_READ: i64 = 3;
+pub const KIND_VALUE: i64 = 0;
+pub const KIND_ERROR: i64 = 1;
+pub const KIND_CANCELLED: i64 = 2;
+pub const EXIT_COMPLETE: i64 = 0;
+pub const EXIT_FAILED: i64 = 1;
+pub const EXIT_ABI_VIOLATION: i64 = 3;
+
+fn bytes_eq(in a: Slice[u8], in b: Str) -> bool {
+    let bb = b.as_bytes();
+    if a.len() != bb.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != bb.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_supported_session_target(in triple: Slice[u8]) -> bool {
+    bytes_eq(in triple, in TARGET_LINUX_X64)
+        || bytes_eq(in triple, in TARGET_LINUX_ARM64)
+        || bytes_eq(in triple, in TARGET_MACOS_ARM64)
+        || bytes_eq(in triple, in TARGET_WINDOWS_MSVC)
+}
+
+pub fn unsupported_session_target_error(in triple: Slice[u8]) -> ChunkSeq[u8] {
+    let mut err = ChunkSeq::new[u8]();
+    err.extend(in UNSUPPORTED_TARGET_PREFIX.as_bytes());
+    err.extend(in triple);
+    err
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    (b >= ASCII_ZERO && b <= ASCII_NINE)
+        || (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z)
+        || (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
+}
+
+// `vesper_session_<clean>` matching `src/native_session.rs::entry_symbol`.
+pub fn session_entry_symbol(in entry: Slice[u8]) -> ChunkSeq[u8] {
+    let mut sym = ChunkSeq::new[u8]();
+    sym.extend(in SESSION_PREFIX.as_bytes());
+    for i in 0..entry.len() {
+        let b = entry.try_get(i).unwrap_or(0);
+        if is_ascii_alnum(b) {
+            sym.push(b);
+        } else {
+            sym.push(ASCII_UNDERSCORE);
+        }
+    }
+    sym
+}
+
+// Declare `vesper_fiber_park(ctx: ptr) -> ptr` as an imported function.
+pub fn declare_fiber_park(inout m: Module) -> FuncId eff [Ffi[Cranelift]] {
+    let ptr = module_pointer_type(in m);
+    let sig: SigId = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ptr);
+    sig_return(inout m, sig, ptr);
+    declare_function(inout m, in PARK_SYMBOL.as_bytes(), linkage_import(), sig)
+}
+
+// Declare `vesper_session_<entry>(ctx: ptr, arg: i64) -> i64` as an exported function.
+pub fn declare_session_entry(inout m: Module, in entry: Slice[u8]) -> FuncId eff [Ffi[Cranelift]] {
+    let ptr = module_pointer_type(in m);
+    let sig: SigId = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ptr);
+    sig_param(inout m, sig, ty_i64());
+    sig_return(inout m, sig, ty_i64());
+    let sym = session_entry_symbol(in entry);
+    declare_function(inout m, in sym.as_slice(), linkage_export(), sig)
+}
+
+pub fn session_park_prep_v2(
+    inout b: Builder,
+    ptr: Ty,
+    ctx: Value,
+    depth: u64,
+    has_buffer: bool,
+    staging: i64
+) -> SessionParkPrep eff [Ffi[Cranelift]] {
+    emit_session_park_prep(
+        inout b,
+        ptr,
+        ctx,
+        depth,
+        has_buffer,
+        staging,
+        CTX_EVIDENCE,
+        EV_SLOTS,
+        SLOT_SIZE,
+        SLOT_ID,
+        SLOT_FN,
+        SLOT_STATE,
+        CTX_DATA_BASE
+    )
+}
+
+pub fn session_park_emit_v2(
+    inout b: Builder,
+    ptr: Ty,
+    park_fn: FuncRef,
+    ctx: Value,
+    evidence: Value,
+    op_tag: i64,
+    arg0_imm: i64,
+    arg1_imm: i64,
+    violation: Block,
+    has_buffer: bool,
+    staging: i64
+) -> SessionParkEmit eff [Ffi[Cranelift]] {
+    emit_session_park_emit(
+        inout b,
+        ptr,
+        park_fn,
+        ctx,
+        evidence,
+        op_tag,
+        arg0_imm,
+        arg1_imm,
+        violation,
+        has_buffer,
+        staging,
+        CTX_PARK,
+        PARK_EVIDENCE,
+        PARK_OP,
+        PARK_FLAGS,
+        PARK_ARG0,
+        PARK_ARG1,
+        RES_EVIDENCE,
+        RES_KIND,
+        RES_VALUE,
+        RES_DATA_BASE,
+        KIND_VALUE,
+        KIND_ERROR,
+        KIND_CANCELLED
+    )
+}
+
+pub fn session_data_addr_v2(
+    inout b: Builder,
+    ptr: Ty,
+    ctx: Value,
+    offset: i64
+) -> Value eff [Ffi[Cranelift]] {
+    emit_session_data_offset(inout b, ptr, ctx, CTX_DATA_BASE, offset)
+}
+
+pub fn session_exit_v2(
+    inout b: Builder,
+    ctx: Value,
+    status: i64,
+    kind: u64,
+    val: Value,
+    create_dead: bool
+) -> Block eff [Ffi[Cranelift]] {
+    emit_session_exit(inout b, ctx, CTX_RESULT, status, kind, val, create_dead)
+}
+
+pub fn session_violation_v2(inout b: Builder, violation: Block) eff [Ffi[Cranelift]] {
+    emit_session_violation(inout b, violation, EXIT_ABI_VIOLATION);
+}
+
+// Emit C `main() -> i32` calling `vesper_pulse_run_v2` or
+// `vesper_pulse_run_typed_v2` with the compiled session entry function.
+pub fn define_session_main(
+    inout m: Module,
+    entry_id: FuncId,
+    frame_bytes: u32,
+    effects_count: u32,
+    has_reads: bool,
+    in descriptor: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let ptr = module_pointer_type(in m);
+    let i32_ty = ty_i32();
+    let has_desc = descriptor.len() != 0;
+    let run_sig: SigId = sig_new(inout m, call_conv_default());
+    sig_param(inout m, run_sig, ptr);
+    sig_param(inout m, run_sig, i32_ty);
+    sig_param(inout m, run_sig, i32_ty);
+    sig_param(inout m, run_sig, i32_ty);
+    let mut desc_id = intern_readonly_data(inout m, in descriptor, WORD_BYTES);
+    if has_desc {
+        if is_invalid_data(desc_id) {
+            return module_error_text(in m);
+        }
+        sig_param(inout m, run_sig, ptr);
+        sig_param(inout m, run_sig, i32_ty);
+    }
+    sig_return(inout m, run_sig, i32_ty);
+    let run_sym = if has_desc {
+        TYPED_RUN_SYMBOL
+    } else {
+        SESSION_RUN_SYMBOL
+    };
+    let run_id = declare_function(inout m, in run_sym.as_bytes(), linkage_import(), run_sig);
+    if is_invalid_func(run_id) {
+        return module_error_text(in m);
+    }
+    let main_sig: SigId = sig_new(inout m, call_conv_default());
+    sig_return(inout m, main_sig, i32_ty);
+    let main_id = declare_function(inout m, in MAIN_SYMBOL.as_bytes(), linkage_export(), main_sig);
+    if is_invalid_func(main_id) {
+        return module_error_text(in m);
+    }
+    let mut b = match builder_new(in m, main_sig) {
+        Option::Some(b) => b,
+        Option::None => return module_error_text(in m),
+    };
+    let block = create_block(inout b);
+    append_block_params_for_function_params(inout b, block);
+    switch_to_block(inout b, block);
+    let run_ref = import_function(inout b, inout m, run_id);
+    let entry_ref = import_function(inout b, inout m, entry_id);
+    let entry_addr = ins_func_addr(inout b, ptr, entry_ref);
+    let bytes_val = ins_iconst(inout b, i32_ty, widen_i64(frame_bytes));
+    let effects_val = ins_iconst(inout b, i32_ty, widen_i64(effects_count));
+    let reads_val = ins_iconst(inout b, i32_ty, if has_reads { 1 } else { 0 });
+    let mut args = ChunkSeq::new[u32]();
+    args.push(entry_addr.id);
+    args.push(bytes_val.id);
+    args.push(effects_val.id);
+    args.push(reads_val.id);
+    if has_desc {
+        let gv = import_data(inout b, in m, desc_id);
+        args.push(ins_symbol_value(inout b, ptr, gv).id);
+        args.push(ins_iconst(inout b, i32_ty, wrapping_i64(descriptor.len())).id);
+    }
+    let _call = ins_call(inout b, run_ref, in args.as_slice());
+    let status = inst_result(inout b, 0);
+    ins_return1(inout b, status);
+    seal_all_blocks(inout b);
+    builder_finalize(inout b);
+    let ok = define_function(inout m, main_id, sink b);
+    if !ok {
+        return module_error_text(in m);
+    }
+    ChunkSeq::new[u8]()
+}
+
+const NO_VALUE_U64: u64 = 18446744073709551615;
+const KIND_U8: u64 = 1;
+const KIND_U16: u64 = 2;
+const KIND_U32: u64 = 3;
+const KIND_U64: u64 = 4;
+const KIND_USIZE: u64 = 5;
+const KIND_I8: u64 = 6;
+const KIND_I16: u64 = 7;
+const KIND_I32: u64 = 8;
+const KIND_I64: u64 = 9;
+const KIND_ISIZE: u64 = 10;
+const RESULT_KIND_INT: u64 = 0;
+const RESULT_KIND_F64: u64 = 1;
+const RESULT_KIND_F32: u64 = 2;
+
+fn scalar_kind_of(in names: Names, in types: Types, ty: u32) -> u64 {
+    if ty == NONE32 {
+        return 0;
+    }
+    let sym = types.name(ty);
+    if names.spells(sym, in "u8".as_bytes()) {
+        return KIND_U8;
+    }
+    if names.spells(sym, in "u16".as_bytes()) {
+        return KIND_U16;
+    }
+    if names.spells(sym, in "u32".as_bytes()) {
+        return KIND_U32;
+    }
+    if names.spells(sym, in "u64".as_bytes()) {
+        return KIND_U64;
+    }
+    if names.spells(sym, in "usize".as_bytes()) {
+        return KIND_USIZE;
+    }
+    if names.spells(sym, in "i8".as_bytes()) {
+        return KIND_I8;
+    }
+    if names.spells(sym, in "i16".as_bytes()) {
+        return KIND_I16;
+    }
+    if names.spells(sym, in "i32".as_bytes()) {
+        return KIND_I32;
+    }
+    if names.spells(sym, in "i64".as_bytes()) {
+        return KIND_I64;
+    }
+    if names.spells(sym, in "isize".as_bytes()) {
+        return KIND_ISIZE;
+    }
+    0
+}
+
+fn enum_ctor_tag(
+    inout types: Types,
+    inout names: Names,
+    in world: World,
+    inout ls: Layouts,
+    enum_ty: u32,
+    ctor_name: u32
+) -> u64 {
+    let lid = layout_of(inout ls, inout types, inout names, in world, enum_ty);
+    let lay = ls.node(lid);
+    for vi in 0..w(lay.n) {
+        let v = ls.lvariant(add(w(lay.a), vi));
+        if v.name == ctor_name {
+            return vi;
+        }
+    }
+    0
+}
+
+fn build_session_specs(
+    inout names: Names,
+    inout types: Types,
+    in world: World,
+    inout ls: Layouts,
+    in planner: Planner,
+    inout session_effects: ChunkSeq[u32],
+    inout session_ops: ChunkSeq[SessionOpSpec]
+) {
+    let frame = planner.plan_frame();
+    let n_eff = planner.plan_effect_count();
+    for ei in 0..n_eff {
+        let be = planner.plan_effect_at(ei);
+        session_effects.push(be.name);
+        for oi in 0..w(be.n) {
+            let bo = planner.plan_bound_at(add(w(be.a), oi));
+            let res_lid = layout_of(inout ls, inout types, inout names, in world, bo.result);
+            let res_layout = ls.node(res_lid);
+            let val_tag = enum_ctor_tag(
+                inout types,
+                inout names,
+                in world,
+                inout ls,
+                bo.result,
+                bo.value
+            );
+            let err_tag = enum_ctor_tag(
+                inout types,
+                inout names,
+                in world,
+                inout ls,
+                bo.result,
+                bo.error
+            );
+            let cancel_tag = if bo.cancel_ctor {
+                enum_ctor_tag(inout types, inout names, in world, inout ls, bo.result, bo.cancel)
+            } else {
+                0
+            };
+            let mut qualified = ChunkSeq::new[u8]();
+            names.write(be.name, inout qualified);
+            qualified.extend(in "::".as_bytes());
+            names.write(bo.op, inout qualified);
+            let op_sym = names.intern(in qualified.as_slice());
+            session_ops.push(SessionOpSpec {
+                op_sym: op_sym,
+                depth: ei,
+                op_tag: if bo.read {
+                    wrapping_u64(OP_READ)
+                } else {
+                    wrapping_u64(OP_YIELD)
+                },
+                has_buffer: bo.read,
+                buf_len: w(bo.buffer_size),
+                staging_offset: w(frame.staging_offset),
+                result_size: w(res_layout.size),
+                val_tag: val_tag,
+                has_val_field: bo.value_field != NONE32,
+                val_field_off: WORD_BYTES,
+                val_field_kind: scalar_kind_of(in names, in types, bo.value_field),
+                err_tag: err_tag,
+                err_field_off: WORD_BYTES,
+                err_field_kind: scalar_kind_of(in names, in types, bo.error_field),
+                cancel_is_ctor: bo.cancel_ctor,
+                cancel_tag: cancel_tag,
+                cancel_code: bo.code,
+            });
+        }
+    }
+}
+
+fn is_scalar_result(in names: Names, in types: Types, ty: u32) -> (bool, u64) {
+    let kind = types.kind(ty);
+    if kind != TyKind::Named {
+        return (false, RESULT_KIND_INT);
+    }
+    let sym = types.name(ty);
+    if names.spells(sym, in "f64".as_bytes()) {
+        return (true, RESULT_KIND_F64);
+    }
+    if names.spells(sym, in "f32".as_bytes()) {
+        return (true, RESULT_KIND_F32);
+    }
+    if names.spells(sym, in "Unit".as_bytes())
+        || names.spells(sym, in "bool".as_bytes())
+        || names.spells(sym, in "char".as_bytes())
+        || scalar_kind_of(in names, in types, ty) != 0
+    {
+        return (true, RESULT_KIND_INT);
+    }
+    (false, RESULT_KIND_INT)
+}
+
+// Emit `vesper_session_<entry>(ctx: ptr, arg: i64) -> i64` into `m`.
+pub fn define_session_entry(
+    inout m: Module,
+    inout names: Names,
+    inout types: Types,
+    in world: World,
+    inout ls: Layouts,
+    in planner: Planner,
+    entry_sym: u32,
+    in entry_name: Slice[u8],
+    in walk: Slice[u8],
+    in foreign: Slice[u8],
+    in runtime: Slice[u64],
+    locations: u64
+) -> (bool, FuncId, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let mut session_effects = ChunkSeq::new[u32]();
+    let mut session_ops = ChunkSeq::new[SessionOpSpec]();
+    build_session_specs(
+        inout names,
+        inout types,
+        in world,
+        inout ls,
+        in planner,
+        inout session_effects,
+        inout session_ops
+    );
+    let (planned, plan_words, plan_why) = codegen_scalar_session_plan(
+        in walk,
+        in foreign,
+        entry_sym,
+        in session_effects.as_slice(),
+        in session_ops.as_slice()
+    );
+    if !planned {
+        let mut err = ChunkSeq::new[u8]();
+        err.extend(in "session entry planning failed (why=".as_bytes());
+        push_decimal(inout err, plan_why);
+        err.push(ASCII_CLOSE_PAREN);
+        return (false, FuncId { id: 0 }, err);
+    }
+    let park_id = declare_fiber_park(inout m);
+    if is_invalid_func(park_id) {
+        return (false, FuncId { id: 0 }, module_error_text(in m));
+    }
+    let entry_id = declare_session_entry(inout m, in entry_name);
+    if is_invalid_func(entry_id) {
+        return (false, FuncId { id: 0 }, module_error_text(in m));
+    }
+    let ptr = module_pointer_type(in m);
+    let i64_ty = ty_i64();
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ptr);
+    sig_param(inout m, sig, i64_ty);
+    sig_return(inout m, sig, i64_ty);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return (false, FuncId { id: 0 }, module_error_text(in m)),
+    };
+    let entry_blk = create_block(inout b);
+    append_block_params_for_function_params(inout b, entry_blk);
+    switch_to_block(inout b, entry_blk);
+    let ctx = block_param(inout b, entry_blk, 0);
+    let park_fn = import_function(inout b, inout m, park_id);
+    let violation = create_block(inout b);
+    let session_join = create_block(inout b);
+    let res_ty = planner.plan_result();
+    let (scalar, res_kind) = is_scalar_result(in names, in types, res_ty);
+    let join_ty = if !scalar {
+        ptr
+    } else if res_kind == RESULT_KIND_F64 {
+        ty_f64()
+    } else if res_kind == RESULT_KIND_F32 {
+        ty_f32()
+    } else {
+        i64_ty
+    };
+    append_block_param(inout b, session_join, join_ty);
+    let frame = planner.plan_frame();
+    // Build `emit_session_body_words_why` argument header:
+    // [optimize=0, status=0, locations, np=0, ncw=0, sret=NO_VALUE, nh=0, npointers=0, nviews=0, nruntime, runtime..., plan_words...]
+    let mut args = ChunkSeq::new[u64]();
+    args.push(0);
+    args.push(0);
+    args.push(locations);
+    args.push(0);
+    args.push(0);
+    args.push(NO_VALUE_U64);
+    args.push(0);
+    args.push(0);
+    args.push(0);
+    args.push(runtime.len());
+    for k in 0..runtime.len() {
+        match runtime.try_get(k) {
+            Option::Some(v) => args.push(v),
+            Option::None => break,
+        }
+    }
+    for k in 2..plan_words.len() {
+        match plan_words.try_get(k) {
+            Option::Some(v) => args.push(v),
+            Option::None => break,
+        }
+    }
+    let mut emit_why: u64 = 0;
+    let status = emit_session_body_words_why(
+        sink args,
+        inout b,
+        inout m,
+        inout emit_why,
+        SessionEmit {
+            active: true,
+            ctx: ctx,
+            park_fn: park_fn,
+            violation: violation,
+            join: session_join,
+            failure_offset: widen_i64(frame.failure_offset),
+        }
+    );
+    if status != 1 {
+        builder_free(sink b);
+        let mut err = ChunkSeq::new[u8]();
+        err.extend(in "session entry emission failed (why=".as_bytes());
+        push_decimal(inout err, emit_why);
+        err.push(ASCII_CLOSE_PAREN);
+        return (false, FuncId { id: 0 }, err);
+    }
+    switch_to_block(inout b, session_join);
+    let val = block_param(inout b, session_join, 0);
+    if !scalar {
+        let dest = session_data_addr_v2(inout b, ptr, ctx, widen_i64(frame.result_offset));
+        let size = w(frame.result_size);
+        let mut off: u64 = 0;
+        loop {
+            if add(off, WORD_BYTES) > size {
+                break;
+            }
+            let wv = ins_load(inout b, i64_ty, 0, val, wrapping_i32(off));
+            ins_store(inout b, 0, wv, dest, wrapping_i32(off));
+            off = add(off, WORD_BYTES);
+        }
+        loop {
+            if off >= size {
+                break;
+            }
+            let bv = ins_load(inout b, ty_i8(), 0, val, wrapping_i32(off));
+            ins_store(inout b, 0, bv, dest, wrapping_i32(off));
+            off = add(off, 1);
+        }
+        let zero_v = ins_iconst(inout b, i64_ty, 0);
+        session_exit_v2(inout b, ctx, EXIT_COMPLETE, 0, zero_v, false);
+    } else {
+        session_exit_v2(inout b, ctx, EXIT_COMPLETE, res_kind, val, false);
+    }
+    session_violation_v2(inout b, violation);
+    seal_all_blocks(inout b);
+    builder_finalize(inout b);
+    let fresh_words = builder_freshness_words(inout b, ctx, park_fn);
+    let mut fresh_err = ChunkSeq::new[u8]();
+    if !check_words(in fresh_words.as_slice(), inout fresh_err) {
+        builder_free(sink b);
+        return (false, FuncId { id: 0 }, fresh_err);
+    }
+    let ok = define_function(inout m, entry_id, sink b);
+    if !ok {
+        return (false, FuncId { id: 0 }, module_error_text(in m));
+    }
+    (true, entry_id, ChunkSeq::new[u8]())
+}
+
+// End-to-end session compilation for `define_into`: decode `calls`, run
+// `pulse_bindings` + `Planner::plan` + `encode_session_outputs`, emit
+// `vesper_session_<entry>`, and emit C `main`.
+pub fn define_session_into(
+    inout m: Module,
+    in calls: Slice[u8],
+    in walk: Slice[u8],
+    in foreign: Slice[u8],
+    in runtime: Slice[u64],
+    locations: u64
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let mut r = IrReader { pos: 0 };
+    let mut c = read_ctx(inout r, in calls);
+    let _p = read_program_sized(inout r, in calls, in c);
+    let calls_data = read_calls(inout r, in calls, in c);
+    if calls_data.tasks.len() == 0 {
+        let mut err = ChunkSeq::new[u8]();
+        err.extend(in "missing session entry task".as_bytes());
+        return (false, err);
+    }
+    let entry_sym = calls_data.task(0).entry;
+    let mut entry_name = ChunkSeq::new[u8]();
+    c.names.write(entry_sym, inout entry_name);
+    let tb = tables_from_calls(in calls_data, in c.types);
+    let mut bindings = ChunkSeq::new[EffBinding]();
+    let mut ops = ChunkSeq::new[OpBinding]();
+    if !pulse_bindings(inout c.names, in c.types, in tb, entry_sym, inout bindings, inout ops) {
+        let mut err = ChunkSeq::new[u8]();
+        err.extend(in "unsupported Pulse/Source session bindings".as_bytes());
+        return (false, err);
+    }
+    let mut ls = layouts_new();
+    let mut planner = planner_new(inout c.names);
+    let mut plan_out = ChunkSeq::new[u8]();
+    if !planner.plan(
+        inout ls,
+        inout c.types,
+        inout c.names,
+        in c.world,
+        in tb,
+        entry_sym,
+        in bindings,
+        in ops,
+        inout plan_out
+    ) {
+        let mut err = ChunkSeq::new[u8]();
+        planner.plan_error_into(inout err);
+        return (false, err);
+    }
+    let mut descriptor = ChunkSeq::new[u8]();
+    let mut out_err = ChunkSeq::new[u8]();
+    if !encode_session_outputs(
+        inout ls,
+        inout c.types,
+        inout c.names,
+        in c.world,
+        in planner,
+        inout descriptor,
+        inout out_err
+    ) {
+        return (false, out_err);
+    }
+    let (ok, entry_id, err) = define_session_entry(
+        inout m,
+        inout c.names,
+        inout c.types,
+        in c.world,
+        inout ls,
+        in planner,
+        entry_sym,
+        in entry_name.as_slice(),
+        in walk,
+        in foreign,
+        in runtime,
+        locations
+    );
+    if !ok {
+        return (false, err);
+    }
+    let frame = planner.plan_frame();
+    let effects_count = n32(planner.plan_effect_count());
+    let mut has_reads = false;
+    for oi in 0..planner.plan_bound_count() {
+        if planner.plan_bound_at(oi).read {
+            has_reads = true;
+            break;
+        }
+    }
+    let main_err = define_session_main(
+        inout m,
+        entry_id,
+        frame.bytes,
+        effects_count,
+        has_reads,
+        in descriptor.as_slice()
+    );
+    if main_err.len() != 0 {
+        return (false, main_err);
+    }
+    (true, ChunkSeq::new[u8]())
+}

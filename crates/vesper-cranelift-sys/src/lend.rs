@@ -163,6 +163,7 @@ fn lend_parts<R>(
         error: None,
         finalized: false,
         words: crate::seam::Words::default(),
+        freshness_words: crate::seam::Words::default(),
         cold: Default::default(),
         cold_func: None,
         trace: None,

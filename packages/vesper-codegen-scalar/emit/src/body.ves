@@ -67,6 +67,9 @@ use @vesper/cranelift::{
     data_new, declare_data, define_data, append_block_params_for_function_params, block_param,
     builder_new, define_function, define_trampoline, linkage_preemptible, seal_all_blocks
 };
+use @vesper/codegen-control-emit::{
+    emit_session_data_offset, emit_session_exit, emit_session_park_emit, emit_session_park_prep
+};
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
@@ -649,6 +652,52 @@ const INST_ARM_BOX_LOCAL: u64 = 152;
 const INST_ARM_BOX_VALUE: u64 = 153;
 const INST_DISARM_BOXES: u64 = 154;
 const INST_EXIT_JOIN: u64 = 155;
+const INST_SESSION_PARK: u64 = 156;
+
+// Fiber ABI v2 offsets and tags (`crates/vesper-fiber-abi/src/abi.rs`).
+const SESSION_CTX_EVIDENCE: i32 = 48;
+const SESSION_CTX_DATA_BASE: i32 = 56;
+const SESSION_CTX_PARK: u64 = 72;
+const SESSION_CTX_RESULT: i32 = 160;
+const SESSION_EV_SLOTS: i32 = 8;
+const SESSION_SLOT_SIZE: u64 = 32;
+const SESSION_SLOT_ID: i32 = 0;
+const SESSION_SLOT_FN: i32 = 16;
+const SESSION_SLOT_STATE: i32 = 24;
+const SESSION_PARK_EVIDENCE: u64 = 0;
+const SESSION_PARK_OP: u64 = 8;
+const SESSION_PARK_FLAGS: u64 = 12;
+const SESSION_PARK_ARG0: u64 = 16;
+const SESSION_PARK_ARG1: u64 = 24;
+const SESSION_RES_EVIDENCE: i32 = 24;
+const SESSION_RES_KIND: i32 = 0;
+const SESSION_RES_VALUE: i32 = 8;
+const SESSION_RES_DATA_BASE: i32 = 16;
+const SESSION_KIND_VALUE: i64 = 0;
+const SESSION_KIND_ERROR: i64 = 1;
+const SESSION_KIND_CANCELLED: i64 = 2;
+const SESSION_EXIT_FAILED: i64 = 1;
+
+pub copy struct SessionEmit {
+    active: bool,
+    ctx: Value,
+    park_fn: FuncRef,
+    violation: Block,
+    join: Block,
+    failure_offset: i64,
+}
+
+pub fn session_emit_none() -> SessionEmit {
+    SessionEmit {
+        active: false,
+        ctx: Value { id: invalid() },
+        park_fn: FuncRef { id: invalid() },
+        violation: Block { id: invalid() },
+        join: Block { id: invalid() },
+        failure_offset: 0,
+    }
+}
+
 const MUL_WIDE_BYTES: u64 = 16;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
@@ -1069,6 +1118,7 @@ copy struct PackedU32Argument {
     buffer: Value,
     bytes: u64
 }
+
 // A refusable call's words: its `Result`'s size, `Err` tag and offset,
 // `Ok` tag and offset, and the `Ok` payload's copied size.
 const FOREIGN_REFUSAL: u64 = 1;
@@ -1351,6 +1401,7 @@ impl Words {
         self.at = wrapping_add(self.at, 1);
         w
     }
+
     fn arg(in self, i: u64) -> u64 {
         match self.args.try_get(i) {
             Option::Some(w) => w,
@@ -2071,6 +2122,8 @@ pub struct Body {
     // Emitted 128-bit divisions (`(lhs, rhs, signed, start_block, join)` each)
     // for host-side `fuse_wide_divisions`.
     wide_divs: ChunkSeq[u64],
+    // Pulse/Source session emission state.
+    session: SessionEmit,
 }
 
 impl Body {
@@ -4420,6 +4473,46 @@ impl Body {
         error: Value,
         size: u64
     ) -> Value eff [Ffi[Cranelift]] {
+        if self.session.active {
+            let ptr = module_pointer_type(in m);
+            let dest = emit_session_data_offset(
+                inout b,
+                ptr,
+                self.session.ctx,
+                SESSION_CTX_DATA_BASE,
+                self.session.failure_offset
+            );
+            let mut offset: u64 = 0;
+            loop {
+                if wrapping_add(offset, WORD_BYTES_64) > size {
+                    break;
+                }
+                let word = ins_load(inout b, ty_i64(), PLAIN, error, wrapping_i32(offset));
+                ins_store(inout b, PLAIN, word, dest, wrapping_i32(offset));
+                offset = wrapping_add(offset, WORD_BYTES_64);
+            }
+            loop {
+                if offset >= size {
+                    break;
+                }
+                let byte = ins_load(inout b, ty_i8(), PLAIN, error, wrapping_i32(offset));
+                ins_store(inout b, PLAIN, byte, dest, wrapping_i32(offset));
+                offset = wrapping_add(offset, 1);
+            }
+            self.abort_drops(inout b, inout m);
+            self.drop_all(inout b, inout m);
+            let code = ins_iconst(inout b, ty_i64(), wrapping_i64(wrapping_add(index, 1)));
+            emit_session_exit(
+                inout b,
+                self.session.ctx,
+                SESSION_CTX_RESULT,
+                SESSION_EXIT_FAILED,
+                0,
+                code,
+                true
+            );
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
         let tag = self.fail_tag(inout b, index);
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
         let mut offset: u64 = 0;
@@ -4446,6 +4539,31 @@ impl Body {
         error: Value,
         kind: u64
     ) -> Value eff [Ffi[Cranelift]] {
+        if self.session.active {
+            let ptr = module_pointer_type(in m);
+            let dest = emit_session_data_offset(
+                inout b,
+                ptr,
+                self.session.ctx,
+                SESSION_CTX_DATA_BASE,
+                self.session.failure_offset
+            );
+            let value = coerce(inout b, error, kind, self.optimize);
+            ins_store(inout b, PLAIN, value, dest, 0);
+            self.abort_drops(inout b, inout m);
+            self.drop_all(inout b, inout m);
+            let code = ins_iconst(inout b, ty_i64(), wrapping_i64(wrapping_add(index, 1)));
+            emit_session_exit(
+                inout b,
+                self.session.ctx,
+                SESSION_CTX_RESULT,
+                SESSION_EXIT_FAILED,
+                0,
+                code,
+                true
+            );
+            return ins_iconst(inout b, ty_i64(), 0);
+        }
         let tag = self.fail_tag(inout b, index);
         let payload = ins_iadd_imm(inout b, self.record, RECORD_PAYLOAD);
         let value = coerce(inout b, error, kind, self.optimize);
@@ -4453,6 +4571,164 @@ impl Body {
         self.abort_drops(inout b, inout m);
         self.drop_all(inout b, inout m);
         self.fail_return(inout b, tag)
+    }
+
+    fn copy_buf_bytes(
+        in self,
+        inout b: Builder,
+        src: Value,
+        dst: Value,
+        len: u64
+    ) eff [Ffi[Cranelift]] {
+        let mut off: u64 = 0;
+        let step = widen_u64(WORD_BYTES);
+        loop {
+            if wrapping_add(off, step) > len {
+                break;
+            }
+            let wv = ins_load(inout b, ty_i64(), PLAIN, src, wrapping_i32(off));
+            ins_store(inout b, PLAIN, wv, dst, wrapping_i32(off));
+            off = wrapping_add(off, step);
+        }
+        loop {
+            if off >= len {
+                break;
+            }
+            let bv = ins_load(inout b, ty_i8(), PLAIN, src, wrapping_i32(off));
+            ins_store(inout b, PLAIN, bv, dst, wrapping_i32(off));
+            off = wrapping_add(off, 1);
+        }
+    }
+
+    fn emit_session_park(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        inout w: Words,
+        in ops: ChunkSeq[u64]
+    ) -> Value eff [Ffi[Cranelift]] {
+        let depth = w.next();
+        let op_tag = w.next();
+        let has_buffer = w.next() != 0;
+        let buf_len = w.next();
+        let staging_offset = w.next();
+        let result_size = w.next();
+        let val_tag = w.next();
+        let has_val_field = w.next() != 0;
+        let val_field_off = w.next();
+        let val_field_kind = w.next();
+        let err_tag = w.next();
+        let err_field_off = w.next();
+        let err_field_kind = w.next();
+        let cancel_is_ctor = w.next() != 0;
+        let cancel_tag = w.next();
+        let cancel_code = w.next();
+        let buf_local = w.next();
+        let buf_is_scalar = w.next() != 0;
+        if !self.session.active {
+            return Value { id: invalid() };
+        }
+        let ptr = module_pointer_type(in m);
+        let r#out = self.storage(inout b, in m, result_size);
+        let prep = emit_session_park_prep(
+            inout b,
+            ptr,
+            self.session.ctx,
+            depth,
+            has_buffer,
+            wrapping_i64(staging_offset),
+            SESSION_CTX_EVIDENCE,
+            SESSION_EV_SLOTS,
+            SESSION_SLOT_SIZE,
+            SESSION_SLOT_ID,
+            SESSION_SLOT_FN,
+            SESSION_SLOT_STATE,
+            SESSION_CTX_DATA_BASE
+        );
+        let mut buf_ptr = Value { id: invalid() };
+        if has_buffer {
+            if buf_is_scalar {
+                let v = use_var(inout b, var_at(in self.locals, buf_local));
+                ins_store(inout b, PLAIN, v, prep.staged, 0);
+            } else {
+                buf_ptr = use_var(inout b, var_at(in self.locals, buf_local));
+                self.copy_buf_bytes(inout b, buf_ptr, prep.staged, buf_len);
+            }
+        }
+        let arg0 = if has_buffer { wrapping_i64(buf_len) } else { 0 };
+        let arg1 = if has_buffer {
+            wrapping_i64(staging_offset)
+        } else {
+            0
+        };
+        let em = emit_session_park_emit(
+            inout b,
+            ptr,
+            self.session.park_fn,
+            self.session.ctx,
+            prep.identity,
+            wrapping_i64(op_tag),
+            arg0,
+            arg1,
+            self.session.violation,
+            has_buffer,
+            wrapping_i64(staging_offset),
+            SESSION_CTX_PARK,
+            SESSION_PARK_EVIDENCE,
+            SESSION_PARK_OP,
+            SESSION_PARK_FLAGS,
+            SESSION_PARK_ARG0,
+            SESSION_PARK_ARG1,
+            SESSION_RES_EVIDENCE,
+            SESSION_RES_KIND,
+            SESSION_RES_VALUE,
+            SESSION_RES_DATA_BASE,
+            SESSION_KIND_VALUE,
+            SESSION_KIND_ERROR,
+            SESSION_KIND_CANCELLED
+        );
+        let park_join = create_block(inout b);
+        // `on_value` (current block): copy buffer back if Read, store value ctor.
+        if has_buffer {
+            if buf_is_scalar {
+                let v0 = use_var(inout b, var_at(in self.locals, buf_local));
+                let vty = value_type(inout b, v0);
+                let loaded = ins_load(inout b, vty, PLAIN, em.staged, 0);
+                def_var(inout b, var_at(in self.locals, buf_local), loaded);
+                self.store_local(inout b, buf_local, loaded);
+            } else {
+                self.copy_buf_bytes(inout b, em.staged, buf_ptr, buf_len);
+            }
+        }
+        let vt = ins_iconst(inout b, ty_i64(), wrapping_i64(val_tag));
+        ins_store(inout b, PLAIN, vt, r#out, 0);
+        if has_val_field {
+            let vv = coerce(inout b, em.park_val, val_field_kind, self.optimize);
+            ins_store(inout b, PLAIN, vv, r#out, wrapping_i32(val_field_off));
+        }
+        ins_jump0(inout b, park_join);
+        // `on_error`: store error ctor and coerced error code.
+        switch_to_block(inout b, em.on_error);
+        let et = ins_iconst(inout b, ty_i64(), wrapping_i64(err_tag));
+        ins_store(inout b, PLAIN, et, r#out, 0);
+        let ev = coerce(inout b, em.park_val, err_field_kind, self.optimize);
+        ins_store(inout b, PLAIN, ev, r#out, wrapping_i32(err_field_off));
+        ins_jump0(inout b, park_join);
+        // `on_cancel`: store cancel ctor, or error ctor with cancel_code.
+        switch_to_block(inout b, em.on_cancel);
+        if cancel_is_ctor {
+            let ct = ins_iconst(inout b, ty_i64(), wrapping_i64(cancel_tag));
+            ins_store(inout b, PLAIN, ct, r#out, 0);
+        } else {
+            let ct = ins_iconst(inout b, ty_i64(), wrapping_i64(err_tag));
+            ins_store(inout b, PLAIN, ct, r#out, 0);
+            let cval = ins_iconst(inout b, ty_i64(), wrapping_i64(cancel_code));
+            let cv = coerce(inout b, cval, err_field_kind, self.optimize);
+            ins_store(inout b, PLAIN, cv, r#out, wrapping_i32(err_field_off));
+        }
+        ins_jump0(inout b, park_join);
+        switch_to_block(inout b, park_join);
+        r#out
     }
 
     // `Codegen::box_drop_abort`: the `Box[dyn]` the raising instruction
@@ -7639,7 +7915,7 @@ impl Body {
             let first = w.next();
             let stored = if first == NONE64 { w.next() } else { 0 };
             let call_idx = if first == NONE64 { w.next() } else { first };
-            if call_idx >= self.callees.len() {
+            if !self.session.active && call_idx >= self.callees.len() {
                 return false;
             }
             let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -9280,6 +9556,12 @@ impl Body {
                 return false;
             }
             r#out
+        } else if kind == INST_SESSION_PARK {
+            let r#out = self.emit_session_park(inout b, in m, inout w, in ops);
+            if is_invalid(r#out) {
+                return false;
+            }
+            r#out
         } else if kind == INST_RESUME {
             let r#out = self.resume(inout b, inout w, in ops);
             if is_invalid(r#out) {
@@ -10858,6 +11140,15 @@ impl Body {
             ops.push(i);
             self.read_operands(inout b, in ops);
             self.drop_exit(inout b, inout m);
+            if self.session.active && self.join != invalid() {
+                let from = if code == TERM_RETURN_NEVER {
+                    self.zeroed(inout b, in m, size)
+                } else {
+                    self.value(i)
+                };
+                self.return_to_join(inout b, from);
+                return true;
+            }
             if self.sret == invalid() && self.result_words != 0 {
                 // A register result kept in memory (a small enum
                 // `scalar_enums` left as it is), its words read from the
@@ -11094,7 +11385,32 @@ pub fn emit_body_words_why(
     inout why: u64
 ) -> u64 eff [Ffi[Cranelift]] {
     let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    emit_body_words_why_divs(sink args, inout b, inout m, inout why, inout wide_divs)
+    emit_body_words_why_divs_session(
+        sink args,
+        inout b,
+        inout m,
+        inout why,
+        inout wide_divs,
+        session_emit_none()
+    )
+}
+
+pub fn emit_session_body_words_why(
+    sink args: ChunkSeq[u64],
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64,
+    session: SessionEmit
+) -> u64 eff [Ffi[Cranelift]] {
+    let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    emit_body_words_why_divs_session(
+        sink args,
+        inout b,
+        inout m,
+        inout why,
+        inout wide_divs,
+        session
+    )
 }
 
 fn emit_body_words_why_divs(
@@ -11103,6 +11419,24 @@ fn emit_body_words_why_divs(
     inout m: Module,
     inout why: u64,
     inout wide_divs: ChunkSeq[u64]
+) -> u64 eff [Ffi[Cranelift]] {
+    emit_body_words_why_divs_session(
+        sink args,
+        inout b,
+        inout m,
+        inout why,
+        inout wide_divs,
+        session_emit_none()
+    )
+}
+
+fn emit_body_words_why_divs_session(
+    sink args: ChunkSeq[u64],
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64,
+    inout wide_divs: ChunkSeq[u64],
+    session: SessionEmit
 ) -> u64 eff [Ffi[Cranelift]] {
     let count = args.len();
     let mut w = Words { args: args, at: 0 };
@@ -11252,7 +11586,7 @@ fn emit_body_words_why_divs(
     // last parameter variable.
     let nfail = w.next();
     let fail_lane = if nfail != 0 { w.next() } else { 0 };
-    if nfail != 0 && np == 0 {
+    if nfail != 0 && np == 0 && !session.active {
         return BODY_ERROR;
     }
     // The words the plan returns a small enum result as (#2581): the
@@ -11413,7 +11747,11 @@ fn emit_body_words_why_divs(
         pre_views: ChunkSeq::new[u64](),
         pending_pre: ChunkSeq::new[u64](),
         header_words: ChunkSeq::new[u64](),
-        join: invalid(),
+        join: if session.active {
+            session.join.id
+        } else {
+            invalid()
+        },
         cur_loc: NO_LOCATION,
         svar: ChunkSeq::new[u32](),
         scapture_size: ChunkSeq::new[u64](),
@@ -11447,6 +11785,7 @@ fn emit_body_words_why_divs(
         cont_params: ChunkSeq::new[u64](),
         discard: invalid(),
         wide_divs: ChunkSeq::new[u64](),
+        session: session,
     };
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
@@ -11546,6 +11885,7 @@ fn emit_body_words_why_divs(
     s.nviews = nviews;
     s.pre_views = pre_views;
     if !s.graph_rest(inout b, inout m, inout w, nb) {
+        why = w.at;
         return BODY_ERROR;
     }
     for k in 0..s.wide_divs.len() {

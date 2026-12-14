@@ -42,6 +42,7 @@ const NONE32: u32 = 4294967295;
 const WORLD_TRACE_ACTIVE: u64 = 1;
 const WORLD_CONST_DENORM: u64 = 2;
 const WORLD_ELEMENT_VIEWS: u64 = 4;
+const WORLD_EFFECT_DECLS: u64 = 16;
 // A task's flags word (`Task`).
 const TASK_OPTIMIZE: u64 = 1;
 const TASK_TRACE_HOST: u64 = 2;
@@ -131,6 +132,22 @@ pub copy struct Task {
     emit: bool,
 }
 
+pub copy struct EffectDeclInfo {
+    name: u32,
+    linear: bool,
+    generics: u32,
+    op_start: u32,
+    op_count: u32,
+}
+
+pub copy struct EffectOpInfo {
+    name: u32,
+    generics: u32,
+    param_start: u32,
+    param_count: u32,
+    result: u32,
+}
+
 pub struct Calls {
     trace_active: bool,
     // A `ConstDenorm` function or closure exists, so the native walk flushes
@@ -142,6 +159,9 @@ pub struct Calls {
     // `World::element_views`' keys, as sorted (start, end) pairs.
     view_spans_known: bool,
     view_spans: ChunkSeq[u64],
+    effect_decls: ChunkSeq[EffectDeclInfo],
+    effect_ops: ChunkSeq[EffectOpInfo],
+    effect_params: ChunkSeq[ParamInfo],
     fns: ChunkSeq[FnInfo],
     generics: ChunkSeq[u32],
     params: ChunkSeq[ParamInfo],
@@ -355,6 +375,9 @@ pub fn empty_calls() -> Calls {
         element_views: false,
         view_spans_known: false,
         view_spans: ChunkSeq::new[u64](),
+        effect_decls: ChunkSeq::new[EffectDeclInfo](),
+        effect_ops: ChunkSeq::new[EffectOpInfo](),
+        effect_params: ChunkSeq::new[ParamInfo](),
         fns: ChunkSeq::new[FnInfo](),
         generics: ChunkSeq::new[u32](),
         params: ChunkSeq::new[ParamInfo](),
@@ -373,6 +396,44 @@ pub fn empty_calls() -> Calls {
     }
 }
 
+fn read_effect_decls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx, inout calls: Calls) {
+    let eff_count = next_word(inout pos, in bytes);
+    for ei in 0..eff_count {
+        let name = sym(in ctx, next_word(inout pos, in bytes));
+        let linear = next_word(inout pos, in bytes) != 0;
+        let generics = n32(next_word(inout pos, in bytes));
+        let op_count = next_word(inout pos, in bytes);
+        let op_start = n32(calls.effect_ops.len());
+        for oi in 0..op_count {
+            let op_name = sym(in ctx, next_word(inout pos, in bytes));
+            let op_generics = n32(next_word(inout pos, in bytes));
+            let param_count = next_word(inout pos, in bytes);
+            let param_start = n32(calls.effect_params.len());
+            for pi in 0..param_count {
+                let param_name = sym(in ctx, next_word(inout pos, in bytes));
+                let pass = wrapping_u8(next_word(inout pos, in bytes));
+                let param_ty = ty(in ctx, next_word(inout pos, in bytes));
+                calls.effect_params.push(ParamInfo { name: param_name, pass: pass, ty: param_ty });
+            }
+            let result = ty(in ctx, next_word(inout pos, in bytes));
+            calls.effect_ops.push(EffectOpInfo {
+                name: op_name,
+                generics: op_generics,
+                param_start: param_start,
+                param_count: n32(param_count),
+                result: result,
+            });
+        }
+        calls.effect_decls.push(EffectDeclInfo {
+            name: name,
+            linear: linear,
+            generics: generics,
+            op_start: op_start,
+            op_count: n32(op_count),
+        });
+    }
+}
+
 // Decodes the calls section; `reader` is left after it.
 fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
     let mut calls = empty_calls();
@@ -383,6 +444,9 @@ fn read_calls_at(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx) -> Calls {
     if (world_flags & WORLD_VIEW_SPANS) != 0 {
         calls.view_spans_known = true;
         calls.view_spans = read_view_spans_at(inout pos, in bytes);
+    }
+    if (world_flags & WORLD_EFFECT_DECLS) != 0 {
+        read_effect_decls_at(inout pos, in bytes, in ctx, inout calls);
     }
     let fn_count = next_word(inout pos, in bytes);
     for i in 0..fn_count {
@@ -617,9 +681,47 @@ pub fn put_calls(in calls: Calls, in t: Types, inout o: ChunkSeq[u64]) {
     if calls.view_spans_known {
         world_flags = world_flags | WORLD_VIEW_SPANS;
     }
+    if calls.effect_decls.len() != 0 {
+        world_flags = world_flags | WORLD_EFFECT_DECLS;
+    }
     o.push(world_flags);
     if calls.view_spans_known {
         put_view_spans(inout o, in calls.view_spans);
+    }
+    if calls.effect_decls.len() != 0 {
+        o.push(calls.effect_decls.len());
+        for ei in 0..calls.effect_decls.len() {
+            let ef = match calls.effect_decls.try_get(ei) {
+                Option::Some(ef) => ef,
+                Option::None => break,
+            };
+            o.push(widen_u64(ef.name));
+            o.push(if ef.linear { 1 } else { 0 });
+            o.push(widen_u64(ef.generics));
+            o.push(widen_u64(ef.op_count));
+            for oi in 0..widen_u64(ef.op_count) {
+                let op = match calls.effect_ops.try_get(wrapping_add(widen_u64(ef.op_start), oi)) {
+                    Option::Some(op) => op,
+                    Option::None => break,
+                };
+                o.push(widen_u64(op.name));
+                o.push(widen_u64(op.generics));
+                o.push(widen_u64(op.param_count));
+                for pi in 0..widen_u64(op.param_count) {
+                    let pm = match calls
+                        .effect_params
+                        .try_get(wrapping_add(widen_u64(op.param_start), pi))
+                    {
+                        Option::Some(pm) => pm,
+                        Option::None => ParamInfo { name: 0, pass: 0, ty: 0 },
+                    };
+                    o.push(widen_u64(pm.name));
+                    o.push(widen_u64(pm.pass));
+                    o.push(widen_u64(pm.ty));
+                }
+                o.push(widen_u64(op.result));
+            }
+        }
     }
     o.push(calls.fns.len());
     let by_row = row_types(in t);

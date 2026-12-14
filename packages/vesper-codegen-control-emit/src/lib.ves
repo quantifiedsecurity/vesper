@@ -687,8 +687,13 @@ fn control(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Craneli
     } else if op == SESSION_DATA_OFFSET {
         let ptr = ty_of_word(call_arg(call, 0));
         let ctx = arg_value(call, 1);
-        let base = ins_load(inout b, ptr, mem_trusted(), ctx, wrapping_i32(call_arg(call, 2)));
-        let dest = ins_iadd_imm(inout b, base, arg_i64(call, 3));
+        let dest = emit_session_data_offset(
+            inout b,
+            ptr,
+            ctx,
+            wrapping_i32(call_arg(call, 2)),
+            arg_i64(call, 3)
+        );
         call_result_value(call, dest);
     } else if op == SESSION_EXIT {
         let ctx = arg_value(call, 0);
@@ -697,27 +702,13 @@ fn control(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Craneli
         let kind = call_arg(call, 3);
         let val = arg_value(call, 4);
         let create_dead = call_arg(call, 5) == 1;
-        let word = if kind == 1 {
-            ins_bitcast(inout b, ty_i64(), val)
-        } else if kind == 2 {
-            let bits = ins_bitcast(inout b, ty_i32(), val);
-            ins_uextend(inout b, ty_i64(), bits)
-        } else {
-            val
-        };
-        ins_store(inout b, mem_trusted(), word, ctx, res_off);
-        let status = ins_iconst(inout b, ty_i64(), status_imm);
-        ins_return1(inout b, status);
+        let dead = emit_session_exit(inout b, ctx, res_off, status_imm, kind, val, create_dead);
         if create_dead {
-            let dead = create_block(inout b);
-            switch_to_block(inout b, dead);
             call_result_block(call, dead);
         }
     } else if op == SESSION_VIOLATION {
         let violation = arg_block(call, 0);
-        switch_to_block(inout b, violation);
-        let status = ins_iconst(inout b, ty_i64(), arg_i64(call, 1));
-        ins_return1(inout b, status);
+        emit_session_violation(inout b, violation, arg_i64(call, 1));
     } else if op == DYN_DROP_HELPER_HEAD {
         let entry = create_block(inout b);
         append_block_params_for_function_params(inout b, entry);
@@ -740,60 +731,128 @@ fn control(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Craneli
     HANDLED
 }
 
-fn session_park_prep(call: u64, inout b: Builder) eff [Ffi[Cranelift]] {
-    let ptr = ty_of_word(call_arg(call, 0));
-    let ctx = arg_value(call, 1);
-    let depth = call_arg(call, 2);
-    let has_buffer = call_arg(call, 3) == 1;
-    let staging = arg_i64(call, 4);
-    let ctx_ev_off = wrapping_i32(call_arg(call, 5));
-    let ev_slots_off = wrapping_i32(call_arg(call, 6));
-    let slot_size = call_arg(call, 7);
-    let slot_id_off = wrapping_i32(call_arg(call, 8));
-    let slot_fn_off = wrapping_i32(call_arg(call, 9));
-    let slot_state_off = wrapping_i32(call_arg(call, 10));
-    let ctx_db_off = wrapping_i32(call_arg(call, 11));
+pub copy struct SessionParkPrep {
+    identity: Value,
+    has_staged: bool,
+    staged: Value,
+}
+
+pub copy struct SessionParkEmit {
+    park_val: Value,
+    park_db: Value,
+    on_error: Block,
+    on_cancel: Block,
+    join: Block,
+    has_staged: bool,
+    staged: Value,
+}
+
+pub fn emit_session_data_offset(
+    inout b: Builder,
+    ptr: Ty,
+    ctx: Value,
+    ctx_db_off: i32,
+    offset: i64
+) -> Value eff [Ffi[Cranelift]] {
+    let base = ins_load(inout b, ptr, mem_trusted(), ctx, ctx_db_off);
+    ins_iadd_imm(inout b, base, offset)
+}
+
+pub fn emit_session_exit(
+    inout b: Builder,
+    ctx: Value,
+    res_off: i32,
+    status_imm: i64,
+    kind: u64,
+    val: Value,
+    create_dead: bool
+) -> Block eff [Ffi[Cranelift]] {
+    let word = if kind == 1 {
+        ins_bitcast(inout b, ty_i64(), val)
+    } else if kind == 2 {
+        let bits = ins_bitcast(inout b, ty_i32(), val);
+        ins_uextend(inout b, ty_i64(), bits)
+    } else {
+        val
+    };
+    ins_store(inout b, mem_trusted(), word, ctx, res_off);
+    let status = ins_iconst(inout b, ty_i64(), status_imm);
+    ins_return1(inout b, status);
+    if create_dead {
+        let dead = create_block(inout b);
+        switch_to_block(inout b, dead);
+        dead
+    } else {
+        block_of_word(0)
+    }
+}
+
+pub fn emit_session_violation(
+    inout b: Builder,
+    violation: Block,
+    status_imm: i64
+) eff [Ffi[Cranelift]] {
+    switch_to_block(inout b, violation);
+    let status = ins_iconst(inout b, ty_i64(), status_imm);
+    ins_return1(inout b, status);
+}
+
+pub fn emit_session_park_prep(
+    inout b: Builder,
+    ptr: Ty,
+    ctx: Value,
+    depth: u64,
+    has_buffer: bool,
+    staging: i64,
+    ctx_ev_off: i32,
+    ev_slots_off: i32,
+    slot_size: u64,
+    slot_id_off: i32,
+    slot_fn_off: i32,
+    slot_state_off: i32,
+    ctx_db_off: i32
+) -> SessionParkPrep eff [Ffi[Cranelift]] {
     let vector = ins_load(inout b, ptr, mem_trusted(), ctx, ctx_ev_off);
     let slots = ins_load(inout b, ptr, mem_trusted(), vector, ev_slots_off);
     let slot = ins_iadd_imm(inout b, slots, wrapping_i64(wrapping_mul(depth, slot_size)));
     let identity = ins_load(inout b, ty_i64(), mem_trusted(), slot, slot_id_off);
     let _handler_fn = ins_load(inout b, ptr, mem_trusted(), slot, slot_fn_off);
     let _state_ptr = ins_load(inout b, ptr, mem_trusted(), slot, slot_state_off);
-    call_result_value(call, identity);
     if has_buffer {
         let base = ins_load(inout b, ptr, mem_trusted(), ctx, ctx_db_off);
         let staged = ins_iadd_imm(inout b, base, staging);
-        call_result_value(call, staged);
+        SessionParkPrep { identity: identity, has_staged: true, staged: staged }
     } else {
-        call_result(call, NO_VALUE);
+        SessionParkPrep { identity: identity, has_staged: false, staged: value_of_word(0) }
     }
 }
 
-fn session_park_emit(call: u64, inout b: Builder) eff [Ffi[Cranelift]] {
-    let ptr = ty_of_word(call_arg(call, 0));
-    let park_fn = FuncRef { id: wrapping_u32(call_arg(call, 1)) };
-    let ctx = arg_value(call, 2);
-    let evidence = arg_value(call, 3);
-    let op_tag = arg_i64(call, 4);
-    let arg0_imm = arg_i64(call, 5);
-    let arg1_imm = arg_i64(call, 6);
-    let violation = arg_block(call, 7);
-    let has_buffer = call_arg(call, 8) == 1;
-    let staging = arg_i64(call, 9);
-    let park_at = call_arg(call, 10);
-    let park_ev_off = call_arg(call, 11);
-    let park_op_off = call_arg(call, 12);
-    let park_flags_off = call_arg(call, 13);
-    let park_arg0_off = call_arg(call, 14);
-    let park_arg1_off = call_arg(call, 15);
-    let res_ev_off = wrapping_i32(call_arg(call, 16));
-    let res_kind_off = wrapping_i32(call_arg(call, 17));
-    let res_val_off = wrapping_i32(call_arg(call, 18));
-    let res_db_off = wrapping_i32(call_arg(call, 19));
-    let kind_value = arg_i64(call, 20);
-    let kind_error = arg_i64(call, 21);
-    let kind_cancelled = arg_i64(call, 22);
-
+pub fn emit_session_park_emit(
+    inout b: Builder,
+    ptr: Ty,
+    park_fn: FuncRef,
+    ctx: Value,
+    evidence: Value,
+    op_tag: i64,
+    arg0_imm: i64,
+    arg1_imm: i64,
+    violation: Block,
+    has_buffer: bool,
+    staging: i64,
+    park_at: u64,
+    park_ev_off: u64,
+    park_op_off: u64,
+    park_flags_off: u64,
+    park_arg0_off: u64,
+    park_arg1_off: u64,
+    res_ev_off: i32,
+    res_kind_off: i32,
+    res_val_off: i32,
+    res_db_off: i32,
+    kind_value: i64,
+    kind_error: i64,
+    kind_cancelled: i64
+) -> SessionParkEmit eff [Ffi[Cranelift]] {
     let arg0 = ins_iconst(inout b, ty_i64(), arg0_imm);
     let arg1 = ins_iconst(inout b, ty_i64(), arg1_imm);
     ins_store(
@@ -864,14 +923,88 @@ fn session_park_emit(call: u64, inout b: Builder) eff [Ffi[Cranelift]] {
     ins_brif0(inout b, is_cancel, on_cancel, violation);
 
     switch_to_block(inout b, on_value);
-    call_result_value(call, park_val);
-    call_result_value(call, park_db);
-    call_result_block(call, on_error);
-    call_result_block(call, on_cancel);
-    call_result_block(call, join);
     if has_buffer {
         let staged = ins_iadd_imm(inout b, park_db, staging);
-        call_result_value(call, staged);
+        SessionParkEmit {
+            park_val: park_val,
+            park_db: park_db,
+            on_error: on_error,
+            on_cancel: on_cancel,
+            join: join,
+            has_staged: true,
+            staged: staged,
+        }
+    } else {
+        SessionParkEmit {
+            park_val: park_val,
+            park_db: park_db,
+            on_error: on_error,
+            on_cancel: on_cancel,
+            join: join,
+            has_staged: false,
+            staged: value_of_word(0),
+        }
+    }
+}
+
+fn session_park_prep(call: u64, inout b: Builder) eff [Ffi[Cranelift]] {
+    let prep = emit_session_park_prep(
+        inout b,
+        ty_of_word(call_arg(call, 0)),
+        arg_value(call, 1),
+        call_arg(call, 2),
+        call_arg(call, 3) == 1,
+        arg_i64(call, 4),
+        wrapping_i32(call_arg(call, 5)),
+        wrapping_i32(call_arg(call, 6)),
+        call_arg(call, 7),
+        wrapping_i32(call_arg(call, 8)),
+        wrapping_i32(call_arg(call, 9)),
+        wrapping_i32(call_arg(call, 10)),
+        wrapping_i32(call_arg(call, 11))
+    );
+    call_result_value(call, prep.identity);
+    if prep.has_staged {
+        call_result_value(call, prep.staged);
+    } else {
+        call_result(call, NO_VALUE);
+    }
+}
+
+fn session_park_emit(call: u64, inout b: Builder) eff [Ffi[Cranelift]] {
+    let emitted = emit_session_park_emit(
+        inout b,
+        ty_of_word(call_arg(call, 0)),
+        FuncRef { id: wrapping_u32(call_arg(call, 1)) },
+        arg_value(call, 2),
+        arg_value(call, 3),
+        arg_i64(call, 4),
+        arg_i64(call, 5),
+        arg_i64(call, 6),
+        arg_block(call, 7),
+        call_arg(call, 8) == 1,
+        arg_i64(call, 9),
+        call_arg(call, 10),
+        call_arg(call, 11),
+        call_arg(call, 12),
+        call_arg(call, 13),
+        call_arg(call, 14),
+        call_arg(call, 15),
+        wrapping_i32(call_arg(call, 16)),
+        wrapping_i32(call_arg(call, 17)),
+        wrapping_i32(call_arg(call, 18)),
+        wrapping_i32(call_arg(call, 19)),
+        arg_i64(call, 20),
+        arg_i64(call, 21),
+        arg_i64(call, 22)
+    );
+    call_result_value(call, emitted.park_val);
+    call_result_value(call, emitted.park_db);
+    call_result_block(call, emitted.on_error);
+    call_result_block(call, emitted.on_cancel);
+    call_result_block(call, emitted.join);
+    if emitted.has_staged {
+        call_result_value(call, emitted.staged);
     } else {
         call_result(call, NO_VALUE);
     }

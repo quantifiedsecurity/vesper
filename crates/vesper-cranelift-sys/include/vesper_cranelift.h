@@ -211,6 +211,7 @@ uint32_t vcl_isa_profile_enabled(const vcl_module *m, uint32_t profile);
    clif_words.rs, and edit scripts replayed on it. Flags: 1 simd, 2 shapes. */
 uint32_t vcl_builder_finalize(vcl_builder *b);
 uint64_t vcl_function_words(vcl_builder *b, uint32_t flags, uint32_t ptr_ty, uint64_t offset, uint8_t *out, size_t out_len);
+uint64_t vcl_builder_freshness_words(vcl_builder *b, uint32_t ctx, uint32_t park, uint64_t offset, uint8_t *out, size_t out_len);
 uint32_t vcl_apply_edits(vcl_builder *b, const uint64_t *edits, size_t edits_len);
 /* The cold outliner's extraction (#2634): helpers come back as finalized
    builders, in declaration order, to define after the parent. */

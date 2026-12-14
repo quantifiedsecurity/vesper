@@ -150,6 +150,8 @@ const WORLD_CONST_DENORM: u64 = 2;
 const WORLD_ELEMENT_VIEWS: u64 = 4;
 /// With [`WORLD_ELEMENT_VIEWS`], the views' spans follow the flags word.
 const WORLD_VIEW_SPANS: u64 = 8;
+/// Effect declarations follow the view spans (if any).
+const WORLD_EFFECT_DECLS: u64 = 16;
 
 /// The calls section (packages/vesper-codegen-calls/src/data.ves).
 fn calls_section(e: &mut Enc, w: &World, tasks: &[(String, u64)]) -> Vec<u64> {
@@ -163,11 +165,41 @@ fn calls_section(e: &mut Enc, w: &World, tasks: &[(String, u64)]) -> Vec<u64> {
     if !w.element_views.is_empty() {
         flags |= WORLD_ELEMENT_VIEWS | WORLD_VIEW_SPANS;
     }
+    let emit_effects = !w.effects.is_empty()
+        && w.effects.values().all(|ef| {
+            ef.ops.iter().all(|op| {
+                op.params.iter().all(|p| encodable_with(&p.ty, true))
+                    && encodable_with(&op.result, true)
+            })
+        });
+    if emit_effects {
+        flags |= WORLD_EFFECT_DECLS;
+    }
     let mut out = vec![flags];
     if !w.element_views.is_empty() {
         out.push(w.element_views.len() as u64);
         for (start, end) in w.element_views.keys() {
             out.extend([*start as u64, *end as u64]);
+        }
+    }
+    if emit_effects {
+        out.push(w.effects.len() as u64);
+        for ef in w.effects.values() {
+            out.push(e.name(&ef.name));
+            out.push(ef.linear as u64);
+            out.push(ef.generics.len() as u64);
+            out.push(ef.ops.len() as u64);
+            for op in &ef.ops {
+                out.push(e.name(&op.name));
+                out.push(op.generics.len() as u64);
+                out.push(op.params.len() as u64);
+                for p in &op.params {
+                    out.push(e.name(&p.name));
+                    out.push(pass_word(p.pass));
+                    out.push(e.ty(&p.ty));
+                }
+                out.push(e.ty(&op.result));
+            }
         }
     }
     let mut exprs = vec![];

@@ -73,8 +73,8 @@ pub use lend::{
     vcl_call_result, vcl_call_return_builder, vcl_call_return_module,
 };
 pub use seam::{
-    vcl_apply_edits, vcl_builder_finalize, vcl_cold_helper_func, vcl_define_with_cold_helpers,
-    vcl_function_words, vcl_outline_cold, vcl_take_cold_helper,
+    vcl_apply_edits, vcl_builder_finalize, vcl_builder_freshness_words, vcl_cold_helper_func,
+    vcl_define_with_cold_helpers, vcl_function_words, vcl_outline_cold, vcl_take_cold_helper,
 };
 pub use seq_extras::{
     vcl_call_memmove, vcl_call_memset, vcl_declare_anonymous_data, vcl_has_x86_pshufb_lowering,
@@ -423,6 +423,8 @@ pub struct Builder {
     finalized: bool,
     /// The last `vcl_function_words` encoding, read in pieces by offset.
     words: seam::Words,
+    /// The last `vcl_builder_freshness_words` encoding, read in pieces by offset.
+    freshness_words: seam::Words,
     /// Cold helpers `vcl_outline_cold` split off this function, with their
     /// module function indices and the outliner's keys for them
     /// (`outlined::cold#<index>`), in declaration order.
@@ -507,6 +509,7 @@ impl Builder {
             error: None,
             finalized: false,
             words: seam::Words::default(),
+            freshness_words: seam::Words::default(),
             cold: Default::default(),
             cold_func: None,
             trace: None,
@@ -606,6 +609,7 @@ impl Builder {
             error: None,
             finalized: true,
             words: seam::Words::default(),
+            freshness_words: seam::Words::default(),
             cold: Default::default(),
             cold_func: Some(cold_func),
             trace: None,
@@ -4062,6 +4066,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_has_x86_pshufb_lowering,
         vcl_builder_finalize,
         vcl_function_words,
+        vcl_builder_freshness_words,
         vcl_apply_edits,
         vcl_outline_cold,
         vcl_take_cold_helper,
