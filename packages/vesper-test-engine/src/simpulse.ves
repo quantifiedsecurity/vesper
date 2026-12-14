@@ -1,0 +1,262 @@
+// Deterministic SimPulse + DPOR fault-profile tests (`TestMode::SimPulse`) of
+// `vesper test`, matching `run_simpulse_test_on_world` in src/anvil_sim.rs over
+// @vesper/run (`evaluate_args`).
+
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/run::{
+    K_BOOL, K_I64, K_U64, RUN_DECLINED, RUN_OK, Val, bool_val, entry_param_types, evaluate_args,
+    int_val
+};
+use @vesper/run-input::{checked_ir_bytes};
+use @vesper/run-input::bindings::{empty_bindings};
+use @vesper/test-runner::util::{push_decimal};
+
+const DEFAULT_SIM_SCHEDULES: u64 = 16;
+const DEFAULT_SIM_FUEL: u64 = 100000;
+const CLOCK_SKEW_BASE_NS: u64 = 1000000;
+const CLOCK_SKEW_MOD_NS: u64 = 500000;
+const DPOR_TWO_FIBER_EXECS: u64 = 3;
+
+const FAULT_NONE: u64 = 0;
+const FAULT_TORN_WAL: u64 = 1;
+const FAULT_NET_PART: u64 = 2;
+const FAULT_CLOCK_SKEW: u64 = 3;
+const FAULT_NAMED_LAST: u64 = 3;
+const FAULT_UNKNOWN: u64 = 4;
+
+const SPLITMIX_INC: u64 = 0x9e3779b97f4a7c15;
+const SPLITMIX_MUL1: u64 = 0xbf58476d1ce4e5b9;
+const SPLITMIX_MUL2: u64 = 0x94d049bb133111eb;
+const SPLITMIX_S1: u32 = 30;
+const SPLITMIX_S2: u32 = 27;
+const SPLITMIX_S3: u32 = 31;
+
+pub enum SimPulseResult {
+    SimPulseDone(bool, ChunkSeq[u8]),
+    SimPulseDeclined
+}
+
+fn push_str(inout buf: ChunkSeq[u8], in s: Str) {
+    buf.extend(in s.as_bytes());
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn splitmix_next(inout state: u64) -> u64 {
+    state = wrapping_add(state, SPLITMIX_INC);
+    let mut z = state;
+    z = wrapping_mul(z ^ (z >> SPLITMIX_S1), SPLITMIX_MUL1);
+    z = wrapping_mul(z ^ (z >> SPLITMIX_S2), SPLITMIX_MUL2);
+    z ^ (z >> SPLITMIX_S3)
+}
+
+fn profile_name(profile: u64) -> Str {
+    if profile == FAULT_NONE {
+        "None"
+    } else if profile == FAULT_TORN_WAL {
+        "TornWalSector"
+    } else if profile == FAULT_NET_PART {
+        "NetPartition"
+    } else {
+        "ClockSkew"
+    }
+}
+
+fn sim_args_supported(in param_kinds: Slice[u8]) -> bool {
+    for idx in 0..param_kinds.len() {
+        let kind = param_kinds.try_get(idx).unwrap_or(0);
+        if kind != K_BOOL && kind != K_U64 && kind != K_I64 {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_sim_args(
+    in param_kinds: Slice[u8],
+    seed: u64,
+    fault_injected: bool,
+    clock_skew_ns: u64
+) -> ChunkSeq[Val] {
+    let mut args: ChunkSeq[Val] = ChunkSeq::new[Val]();
+    for idx in 0..param_kinds.len() {
+        let kind = param_kinds.try_get(idx).unwrap_or(0);
+        if kind == K_BOOL {
+            args.push(bool_val(fault_injected));
+        } else if kind == K_U64 {
+            let v = if idx == 0 { seed } else { clock_skew_ns };
+            args.push(int_val(K_U64, widen_i128(v)));
+        } else {
+            let v = if idx == 0 { seed } else { clock_skew_ns };
+            args.push(int_val(K_I64, widen_i128(wrapping_i64(v))));
+        }
+    }
+    args
+}
+
+enum ExecStep {
+    SimExecOk,
+    SimExecFail(ChunkSeq[u8]),
+    SimExecDeclined
+}
+
+fn run_one_exec(
+    in ir_bytes: Slice[u8],
+    in entry: Str,
+    in param_kinds: Slice[u8],
+    seed: u64,
+    profile: u64,
+    fault_injected: bool,
+    clock_skew_ns: u64
+) -> ExecStep {
+    if !sim_args_supported(in param_kinds) {
+        return ExecStep::SimExecDeclined;
+    }
+    let args = build_sim_args(in param_kinds, seed, fault_injected, clock_skew_ns);
+    let ans = evaluate_args(in ir_bytes, in args.as_slice());
+    if ans.status == RUN_DECLINED {
+        return ExecStep::SimExecDeclined;
+    }
+    if ans.status != RUN_OK {
+        return ExecStep::SimExecFail(ans.message);
+    }
+    if same_bytes(in ans.message.as_slice(), in "false".as_bytes()) {
+        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_str(inout msg, in "SimPulse test '");
+        push_str(inout msg, in entry);
+        push_str(inout msg, in "' returned false under ");
+        push_str(inout msg, in profile_name(profile));
+        push_str(inout msg, in " (injected=");
+        if fault_injected {
+            push_str(inout msg, in "true");
+        } else {
+            push_str(inout msg, in "false");
+        }
+        push_str(inout msg, in ")");
+        return ExecStep::SimExecFail(msg);
+    }
+    ExecStep::SimExecOk
+}
+
+fn parse_fault_profile(in custom: Slice[u8]) -> u64 {
+    if custom.len() == 0
+        || same_bytes(in custom, in "None".as_bytes())
+        || same_bytes(in custom, in "none".as_bytes())
+    {
+        FAULT_NONE
+    } else if same_bytes(in custom, in "TornWalSector".as_bytes())
+        || same_bytes(in custom, in "torn_wal_sector".as_bytes())
+    {
+        FAULT_TORN_WAL
+    } else if same_bytes(in custom, in "NetPartition".as_bytes())
+        || same_bytes(in custom, in "net_partition".as_bytes())
+    {
+        FAULT_NET_PART
+    } else if same_bytes(in custom, in "ClockSkew".as_bytes())
+        || same_bytes(in custom, in "clock_skew".as_bytes())
+    {
+        FAULT_CLOCK_SKEW
+    } else {
+        FAULT_UNKNOWN
+    }
+}
+
+pub fn run_simpulse(
+    inout l: L,
+    in entry: Str,
+    schedules_n: u64,
+    profile_in: u64,
+    seed: u64,
+    in custom: Slice[u8],
+    fuel: u64
+) -> SimPulseResult {
+    let profile = if profile_in > FAULT_NAMED_LAST {
+        parse_fault_profile(in custom)
+    } else {
+        profile_in
+    };
+    if profile > FAULT_NAMED_LAST {
+        let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        push_str(inout msg, in "unknown SimPulse fault profile '");
+        msg.extend(in custom);
+        push_str(inout msg, in "'; expected None, TornWalSector, NetPartition, or ClockSkew");
+        return SimPulseResult::SimPulseDone(false, msg);
+    }
+    let sim_fuel = if fuel > 0 { fuel } else { DEFAULT_SIM_FUEL };
+    let bindings = empty_bindings();
+    let ir_bytes = match checked_ir_bytes(inout l, in entry, sim_fuel, in bindings) {
+        Result::Ok(b) => b,
+        Result::Err(_) => return SimPulseResult::SimPulseDeclined,
+    };
+    let param_kinds = match entry_param_types(in ir_bytes.as_slice()) {
+        Option::Some(ks) => ks,
+        Option::None => return SimPulseResult::SimPulseDeclined,
+    };
+    let rounds = if schedules_n > 0 {
+        schedules_n
+    } else {
+        DEFAULT_SIM_SCHEDULES
+    };
+    let mut rng = seed;
+    let mut total_execs: u64 = 0;
+    for round in 0..rounds {
+        let round_seed = if round == 0 {
+            seed
+        } else {
+            splitmix_next(inout rng)
+        };
+        match run_one_exec(
+            in ir_bytes.as_slice(),
+            in entry,
+            in param_kinds.as_slice(),
+            round_seed,
+            profile,
+            false,
+            0
+        ) {
+            ExecStep::SimExecDeclined => return SimPulseResult::SimPulseDeclined,
+            ExecStep::SimExecFail(msg) => return SimPulseResult::SimPulseDone(false, msg),
+            ExecStep::SimExecOk => {},
+        };
+        if profile == FAULT_NONE {
+            total_execs = wrapping_add(total_execs, 1);
+        } else {
+            let skew = if profile == FAULT_CLOCK_SKEW {
+                wrapping_add(CLOCK_SKEW_BASE_NS, round_seed % CLOCK_SKEW_MOD_NS)
+            } else {
+                0
+            };
+            match run_one_exec(
+                in ir_bytes.as_slice(),
+                in entry,
+                in param_kinds.as_slice(),
+                round_seed,
+                profile,
+                true,
+                skew
+            ) {
+                ExecStep::SimExecDeclined => return SimPulseResult::SimPulseDeclined,
+                ExecStep::SimExecFail(msg) => return SimPulseResult::SimPulseDone(false, msg),
+                ExecStep::SimExecOk => {},
+            };
+            total_execs = wrapping_add(total_execs, DPOR_TWO_FIBER_EXECS);
+        }
+    }
+    let mut ok_msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_str(inout ok_msg, in "ok (");
+    push_decimal(inout ok_msg, rounds);
+    push_str(inout ok_msg, in " schedule(s), ");
+    push_decimal(inout ok_msg, total_execs);
+    push_str(inout ok_msg, in " DPOR exec(s))");
+    SimPulseResult::SimPulseDone(true, ok_msg)
+}

@@ -689,6 +689,60 @@ test {
                 show(&json_ans)
             );
         }
+        // Parameterized SimPulse + DPOR fault-profile tests (`TestMode::SimPulse`).
+        {
+            let work = dir.join("simpulse-check");
+            std::fs::create_dir_all(&work).unwrap();
+            let src = work.join("simpulse.ves");
+            std::fs::write(
+                &src,
+                "    @test(mode = SimPulse, sim_schedules = 4, fault_profile = TornWalSector, seed = 42)\n    fn sim_ok(injected: bool) -> bool {\n        injected || !injected\n    }\n    @test(mode = SimPulse, sim_schedules = 4, fault_profile = None, seed = 7)\n    fn sim_none(seed: u64) -> bool {\n        seed == 7 || seed != 7\n    }\n    @test(mode = SimPulse, sim_schedules = 4, fault_profile = ClockSkew, seed = 100)\n    fn sim_skew(seed: u64, skew: u64) -> bool {\n        skew == 0 || skew >= 1000000\n    }\n    @test(mode = SimPulse, sim_schedules = 4, fault_profile = NetPartition, seed = 99)\n    fn sim_breaks(injected: bool) -> bool {\n        !injected\n    }\n",
+            )
+            .unwrap();
+            let text_argv = ["vesper", "test", "simpulse.ves", "--no-cache"]
+                .map(String::from)
+                .to_vec();
+            let text_ans = cli
+                .prepared
+                .answer(&text_argv, &work)
+                .unwrap_or_else(|e| panic!("vesper test simpulse.ves trapped: {e}"));
+            let expected_text = concat!(
+                "simpulse.ves:1:5: PASS sim_ok (ok (4 schedule(s), 12 DPOR exec(s))) [sim_pulse]\n",
+                "simpulse.ves:5:5: PASS sim_none (ok (4 schedule(s), 4 DPOR exec(s))) [sim_pulse]\n",
+                "simpulse.ves:9:5: PASS sim_skew (ok (4 schedule(s), 12 DPOR exec(s))) [sim_pulse]\n",
+                "simpulse.ves:13:5: FAIL sim_breaks (SimPulse test 'sim_breaks' returned false under NetPartition (injected=true)) [sim_pulse]\n",
+                "tests: 3 passed, 1 failed (0 file error(s))\n",
+            );
+            assert!(
+                text_ans.code == 1
+                    && text_ans.stdout == expected_text.as_bytes()
+                    && text_ans.stderr == b"vesper: 1 test(s) failed (0 file error(s))\n",
+                "vesper test simpulse.ves answered:\n{}",
+                show(&text_ans)
+            );
+            let json_argv = ["vesper", "test", "simpulse.ves", "--no-cache", "--json"]
+                .map(String::from)
+                .to_vec();
+            let json_ans = cli
+                .prepared
+                .answer(&json_argv, &work)
+                .unwrap_or_else(|e| panic!("vesper test simpulse.ves --json trapped: {e}"));
+            let expected_json = concat!(
+                "{\"failed\":1,\"files\":[{\"file\":\"simpulse.ves\",\"passed\":false,\"tests\":[",
+                "{\"anvil_mode\":\"SimPulse\",\"cached\":false,\"column\":5,\"engine\":\"sim_pulse\",\"line\":1,\"message\":\"ok (4 schedule(s), 12 DPOR exec(s))\",\"name\":\"sim_ok\",\"passed\":true},",
+                "{\"anvil_mode\":\"SimPulse\",\"cached\":false,\"column\":5,\"engine\":\"sim_pulse\",\"line\":5,\"message\":\"ok (4 schedule(s), 4 DPOR exec(s))\",\"name\":\"sim_none\",\"passed\":true},",
+                "{\"anvil_mode\":\"SimPulse\",\"cached\":false,\"column\":5,\"engine\":\"sim_pulse\",\"line\":9,\"message\":\"ok (4 schedule(s), 12 DPOR exec(s))\",\"name\":\"sim_skew\",\"passed\":true},",
+                "{\"anvil_mode\":\"SimPulse\",\"cached\":false,\"column\":5,\"engine\":\"sim_pulse\",\"line\":13,\"message\":\"SimPulse test 'sim_breaks' returned false under NetPartition (injected=true)\",\"name\":\"sim_breaks\",\"passed\":false}",
+                "]}],\"mode\":\"unit\",\"passed\":false,\"total\":4}\n"
+            );
+            assert!(
+                json_ans.code == 1
+                    && json_ans.stdout == expected_json.as_bytes()
+                    && json_ans.stderr == b"vesper: 1 test(s) failed (0 file error(s))\n",
+                "vesper test simpulse.ves --json answered:\n{}",
+                show(&json_ans)
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
         for (label, (yes, no)) in &by_label {
             eprintln!("{label}: {yes} answered, {no} declined");
