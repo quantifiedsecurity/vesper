@@ -141,31 +141,125 @@ fn enum_fields_scalar_except(in low: L, inst: InstRow, hole: u64, in m: Function
     hole == NO_VALUE || hole_count == 1
 }
 
-pub fn plan_tmc(in low: L, f: FnR, row: FnRow, in m: Function) -> Option[TmcPlan] {
-    if !low.ctx.world.box_active
-        || m.result != ScalarKind::Enum
-        || f.effects != low.ctx.types.empty_row
-        || f.ext_count != 0
-        || m.handler.is_some()
-        || m.lexical.is_some()
-        || m.operation.is_some()
-        || m.region.scope.loans.len() != 0
-        || m.continuation_return != NO_VALUE
-        || m.selector.is_some()
-        || m.string_scope.is_some()
-        || m.sequence.output.is_some()
-    {
-        return Option::None;
+// The function's own shape: a boxed enum result with no handler, scope,
+// operation or lexical exit around it.
+fn tmc_shape_ok(in low: L, f: FnR, in m: Function) -> bool {
+    if !low.ctx.world.box_active || m.result != ScalarKind::Enum {
+        return false;
+    }
+    if f.effects != low.ctx.types.empty_row || f.ext_count != 0 {
+        return false;
+    }
+    if m.handler.is_some() || m.lexical.is_some() || m.operation.is_some() {
+        return false;
+    }
+    if m.region.scope.loans.len() != 0 || m.continuation_return != NO_VALUE {
+        return false;
+    }
+    if m.selector.is_some() || m.string_scope.is_some() || m.sequence.output.is_some() {
+        return false;
     }
     let cells = enum_cells(in low, f.result);
-    if cells == 0 || cells > MAX_RESULT_CELLS {
-        return Option::None;
-    }
+    cells != 0 && cells <= MAX_RESULT_CELLS
+}
+
+// Every parameter is a scalar taken by value.
+fn tmc_params_ok(in low: L, f: FnR, in m: Function) -> bool {
     for arg in 0..f.param_count {
         let param = low.ast.param(add(f.param_start, arg));
         if param.pass == TyPass::Inout || m.is_inout(arg) || !is_tmc_scalar(m.value_kind(arg)) {
+            return false;
+        }
+    }
+    true
+}
+
+// The step for the self call at `index`: the chain of boxed constructors
+// between it and the return. `first` is the block's first instruction,
+// `body_end` the end of its body and `exit_val` the value its exit returns
+// (`NO_VALUE` when it has none).
+fn tmc_call_step(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    in m: Function,
+    block: u64,
+    first: u64,
+    index: u64,
+    body_end: u64,
+    exit_val: u64
+) -> Option[TmcStep] {
+    let inst = low.program.inst(index);
+    if inst.ty != f.result || call_arity(in low, inst) != f.param_count {
+        return Option::None;
+    }
+    let mut current = w(inst.dest);
+    let mut boxed = NO_VALUE;
+    let mut spine = ChunkSeq::new[TmcNode]();
+    let mut replaced = ChunkSeq::new[u64]();
+    replaced.push(current);
+    for next_idx in inc(index)..body_end {
+        let next_inst = low.program.inst(next_idx);
+        if next_inst.fallible != 0 {
             return Option::None;
         }
+        if next_inst.op == Op::Fip && new_box(in low, next_inst) {
+            let arg_val = low.program.op(add(call_argument(next_inst.a, 0), ARGUMENT_VALUE));
+            if boxed != NO_VALUE
+                || arg_val != current
+                || box_payload(in low, next_inst.ty) != Option::Some(f.result)
+            {
+                return Option::None;
+            }
+            boxed = w(next_inst.dest);
+            replaced.push(boxed);
+        } else if next_inst.op == Op::Data && next_inst.ty == f.result {
+            if boxed == NO_VALUE || !enum_fields_scalar_except(in low, next_inst, boxed, in m) {
+                return Option::None;
+            }
+            spine.push(TmcNode { inst_index: next_idx, hole: boxed });
+            boxed = NO_VALUE;
+            current = w(next_inst.dest);
+            replaced.push(current);
+        } else if (next_inst.op == Op::Read
+            || next_inst.op == Op::Const
+            || next_inst.op == Op::Binary
+            || next_inst.op == Op::Unary
+            || next_inst.op == Op::Unit)
+            && is_tmc_scalar(m.kind(w(next_inst.dest)))
+        {
+            continue;
+        } else {
+            return Option::None;
+        }
+    }
+    if boxed != NO_VALUE || body_end == first {
+        return Option::None;
+    }
+    let last_body = low.program.inst(wrapping_sub(body_end, 1));
+    if w(last_body.dest) != current {
+        return Option::None;
+    }
+    let returns = if exit_val != NO_VALUE {
+        exit_val == current
+    } else {
+        flows_to_return(in low, row, block, current)
+    };
+    if !returns {
+        return Option::None;
+    }
+    Option::Some(TmcStep {
+        block: block,
+        call_index: index,
+        finish: current,
+        replaced: replaced,
+        spine: spine,
+    })
+}
+
+pub fn plan_tmc(in low: L, f: FnR, row: FnRow, in m: Function) -> Option[TmcPlan] {
+    if !tmc_shape_ok(in low, f, in m) || !tmc_params_ok(in low, f, in m) {
+        return Option::None;
     }
     let mut steps = ChunkSeq::new[TmcStep]();
     let mut has_constructor = false;
@@ -180,6 +274,7 @@ pub fn plan_tmc(in low: L, f: FnR, row: FnRow, in m: Function) -> Option[TmcPlan
         } else {
             add(b.i0, b.ic)
         };
+        let exit_val = exit.unwrap_or(NO_VALUE);
         let mut index = b.i0;
         while index < body_end {
             let inst = low.program.inst(index);
@@ -187,77 +282,16 @@ pub fn plan_tmc(in low: L, f: FnR, row: FnRow, in m: Function) -> Option[TmcPlan
                 return Option::None;
             }
             if inst.op == Op::Call && n32(low.program.op(inst.a)) == f.name {
-                if inst.ty != f.result || call_arity(in low, inst) != f.param_count {
-                    return Option::None;
-                }
-                let mut current = w(inst.dest);
-                let mut boxed = NO_VALUE;
-                let mut spine = ChunkSeq::new[TmcNode]();
-                let mut replaced = ChunkSeq::new[u64]();
-                replaced.push(current);
-                for next_idx in inc(index)..body_end {
-                    let next_inst = low.program.inst(next_idx);
-                    if next_inst.fallible != 0 {
-                        return Option::None;
-                    }
-                    if next_inst.op == Op::Fip && new_box(in low, next_inst) {
-                        let arg_val = low.program
-                            .op(add(call_argument(next_inst.a, 0), ARGUMENT_VALUE));
-                        if boxed != NO_VALUE
-                            || arg_val != current
-                            || box_payload(in low, next_inst.ty) != Option::Some(f.result)
-                        {
-                            return Option::None;
+                match tmc_call_step(in low, f, row, in m, block, b.i0, index, body_end, exit_val) {
+                    Option::Some(step) => {
+                        if step.spine.len() != 0 {
+                            has_constructor = true;
                         }
-                        boxed = w(next_inst.dest);
-                        replaced.push(boxed);
-                    } else if next_inst.op == Op::Data && next_inst.ty == f.result {
-                        if boxed == NO_VALUE
-                            || !enum_fields_scalar_except(in low, next_inst, boxed, in m)
-                        {
-                            return Option::None;
-                        }
-                        spine.push(TmcNode { inst_index: next_idx, hole: boxed });
-                        boxed = NO_VALUE;
-                        current = w(next_inst.dest);
-                        replaced.push(current);
-                    } else if (next_inst.op == Op::Read
-                        || next_inst.op == Op::Constant
-                        || next_inst.op == Op::Binary
-                        || next_inst.op == Op::Unary
-                        || next_inst.op == Op::Unit)
-                        && is_tmc_scalar(m.kind(w(next_inst.dest)))
-                    {
-                        continue;
-                    } else {
-                        return Option::None;
-                    }
-                }
-                if boxed != NO_VALUE || body_end == b.i0 {
-                    return Option::None;
-                }
-                let last_body = low.program.inst(wrapping_sub(body_end, 1));
-                if w(last_body.dest) != current {
-                    return Option::None;
-                }
-                let returns = match exit {
-                    Option::Some(val) => val == current,
-                    Option::None => flows_to_return(in low, row, block, current),
+                        steps.push(sink step);
+                        break;
+                    },
+                    Option::None => return Option::None,
                 };
-                if !returns {
-                    return Option::None;
-                }
-                if spine.len() != 0 {
-                    has_constructor = true;
-                }
-                steps.push(TmcStep {
-                    block: block,
-                    call_index: index,
-                    finish: current,
-                    replaced: replaced,
-                    spine: spine,
-                });
-                break;
             } else if inst.op == Op::Call {
                 if !pure_scalar_call(in low, inst, in m) {
                     return Option::None;
@@ -274,7 +308,7 @@ pub fn plan_tmc(in low: L, f: FnR, row: FnRow, in m: Function) -> Option[TmcPlan
                 if !is_tmc_scalar(m.kind(low.program.op(inst.a))) {
                     return Option::None;
                 }
-            } else if inst.op != Op::Constant
+            } else if inst.op != Op::Const
                 && inst.op != Op::Binary
                 && inst.op != Op::Unary
                 && inst.op != Op::Unit
