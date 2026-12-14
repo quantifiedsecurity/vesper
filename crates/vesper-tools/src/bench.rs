@@ -71,9 +71,9 @@ The default baseline is a separately compiled copy of FILE.
   --deterministic          Simulated-clock mode: count Vesper evaluator steps
                            per call (exact, zero variance) instead of timing
                            native code; gates compare the exact ratio
-  --asm                    Print the measured functions' Cranelift CLIF and
-                           machine-code listing (same IR and codegen flags as
-                           the benchmark JIT) with vectorization evidence
+  --asm                    Print the measured functions' CLIF with
+                           vectorization evidence, and their machine-code
+                           listing where the compiler has a disassembler
   --expect-vectorized      Fail unless the candidate's compiled functions
                            contain vector (SIMD) instructions
   --expect-zero-alloc      Count heap allocations of the measuring thread in
@@ -2498,12 +2498,18 @@ mod metronome_rest_tests {
             "--iterations",
             "2",
         ]);
-        let functions = o.data["asm"]["candidate"]["functions"].as_array().unwrap();
+        let listing = &o.data["asm"]["candidate"];
+        let functions = listing["functions"].as_array().unwrap();
         assert_eq!(functions.len(), 2, "main and f");
+        // The Rust-free compiler has no disassembler: it lists the CLIF and
+        // the kernel object's size and hash instead of machine code.
+        let rust_free = listing.get("object_bytes").is_some();
         for f in functions {
             assert!(f["clif"].as_str().unwrap().contains("function u0:"));
-            assert!(f["machine"].as_str().unwrap().lines().count() > 2);
-            assert!(f["code_bytes"].as_u64().unwrap() > 0);
+            if !rust_free {
+                assert!(f["machine"].as_str().unwrap().lines().count() > 2);
+                assert!(f["code_bytes"].as_u64().unwrap() > 0);
+            }
             assert_eq!(f["vector_clif_instructions"], 0);
         }
         assert!(
@@ -2512,7 +2518,12 @@ mod metronome_rest_tests {
                 .any(|f| f["clif"].as_str().unwrap().contains("imul"))
         );
         assert_eq!(o.data["evidence"]["vectorization"], "scalar");
-        assert!(o.text.contains(";; machine code ("));
+        if rust_free {
+            assert!(listing["object_bytes"].as_u64().unwrap() > 0);
+            assert!(o.text.contains(";; no machine code listing ("));
+        } else {
+            assert!(o.text.contains(";; machine code ("));
+        }
         assert!(o.gate_failure.is_none());
         let gated = run_cli(&[
             k.to_str().unwrap(),

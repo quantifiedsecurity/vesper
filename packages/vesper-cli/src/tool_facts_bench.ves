@@ -12,15 +12,19 @@
 // `--steps <n>` adds the run evaluator's deterministic step count
 // (@vesper/bench-facts steps.ves). On Windows the object links into a DLL
 // that exports the wrapper, with the MSVC-style linker `vesper build` uses.
-// `--asm` needs the CLIF listing, which this build does not have, so a
-// request with it is declined, and so is a kernel the build cannot build.
+// `--asm` adds the CLIF that this process's own `emit --emit clif --no-opt`
+// prints for the entry, with the kernel object's size and BLAKE3
+// (@vesper/bench-facts asm.ves); there is no machine code listing. A kernel
+// the build cannot build is declined.
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/bench-facts::{
-    Bench, LIBRARY_NAME, REPETITIONS_OUT_OF_RANGE, bench_kernel, bench_steps, error_document,
-    kernel_document, repetitions_in_range
+    Bench, LIBRARY_NAME, REPETITIONS_OUT_OF_RANGE, asm_listing, bench_kernel, bench_steps,
+    error_document, kernel_document, repetitions_in_range
 };
+use @vesper/cli-engine-commands::emit_host_triple;
 use @vesper-std/env::{current_exe_bytes, os, os_macos, os_windows};
-use @vesper-std/fs::{IoError, remove_file, write_path};
+use @vesper-std/fs::{IoError, read_path, remove_file, write_path};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
 use @vesper-std/process::{
     ProcCommand, arg_bytes, command_path, null, release, spawn, stderr_stream, stdio, stdout_stream,
     wait
@@ -32,6 +36,17 @@ const SOURCE_SUFFIX: Str = ".kernel.ves";
 const OBJECT_SUFFIX: Str = ".kernel.o";
 const IMAGE_SUFFIX: Str = ".kernel.so";
 const IMAGE_SUFFIX_WINDOWS: Str = ".kernel.dll";
+// `--asm`'s copy of the bench source and the CLIF printed for it.
+const ASM_SOURCE_SUFFIX: Str = ".asm.ves";
+const ASM_CLIF_SUFFIX: Str = ".asm.clif";
+
+// `vesper emit --emit clif --no-opt --entry <entry> -o <clif> <source>`.
+const EMIT_COMMAND: Str = "emit";
+const EMIT_FLAG: Str = "--emit";
+const EMIT_CLIF: Str = "clif";
+const NO_OPT_FLAG: Str = "--no-opt";
+const ENTRY_FLAG: Str = "--entry";
+const ASM_NOT_LISTED: Str = "the compiler could not print the kernel's CLIF";
 
 // `vesper build --lib --lib-name <name> --simple -o <object> <source>`.
 const BUILD_COMMAND: Str = "build";
@@ -65,13 +80,14 @@ const RUNTIME_VCRUNTIME: Str = "libvcruntime.lib";
 const RUNTIME_KERNEL32: Str = "kernel32.lib";
 
 // The answer of `bench` for `entry` in `source`, its image beside `answer`,
-// with `steps` evaluator repetitions when asked for; None when this build
-// does not answer it.
+// with `steps` evaluator repetitions and the `asm` listing when asked for;
+// None when this build does not answer it.
 pub fn bench_facts(
     in source: Slice[u8],
     in entry: Slice[u8],
     in answer: Slice[u8],
-    steps: Option[u64]
+    steps: Option[u64],
+    asm: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut syntax = ChunkSeq::new[u8]();
     match String::from_utf8(in source) {
@@ -115,12 +131,73 @@ pub fn bench_facts(
         windows
     );
     remove_quietly(in library.as_slice());
+    let mut listed = ChunkSeq::new[u8]();
+    if built && asm {
+        listed = asm_answer(in source, in entry, in answer, in object.as_slice());
+    }
     remove_quietly(in object.as_slice());
     if !built {
         remove_quietly(in image.as_slice());
         return Option::None;
     }
-    Option::Some(kernel_document(in kernel, in image.as_slice(), in counted.as_slice()))
+    Option::Some(kernel_document(
+        in kernel,
+        in image.as_slice(),
+        in counted.as_slice(),
+        in listed.as_slice()
+    ))
+}
+
+// The `asm` object: the CLIF this process prints for `entry` of `source`,
+// and the size and BLAKE3 of the kernel `object`.
+fn asm_answer(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in answer: Slice[u8],
+    in object: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let copy = beside(in answer, in ASM_SOURCE_SUFFIX);
+    let clif_path = beside(in answer, in ASM_CLIF_SUFFIX);
+    let read = handle Fail[IoError] in {
+        write_path(in copy.as_slice(), in source);
+        let me = current_exe_bytes();
+        let mut emit = command_path(in me.as_slice());
+        arg_bytes(inout emit, in EMIT_COMMAND.as_bytes());
+        arg_bytes(inout emit, in EMIT_FLAG.as_bytes());
+        arg_bytes(inout emit, in EMIT_CLIF.as_bytes());
+        arg_bytes(inout emit, in NO_OPT_FLAG.as_bytes());
+        arg_bytes(inout emit, in ENTRY_FLAG.as_bytes());
+        arg_bytes(inout emit, in entry);
+        arg_bytes(inout emit, in OUTPUT_FLAG.as_bytes());
+        arg_bytes(inout emit, in clif_path.as_slice());
+        arg_bytes(inout emit, in copy.as_slice());
+        if succeeded(sink emit) {
+            let clif = read_path(in clif_path.as_slice());
+            let bytes = read_path(in object);
+            Option::Some((clif, bytes))
+        } else {
+            Option::None
+        }
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    };
+    remove_quietly(in copy.as_slice());
+    remove_quietly(in clif_path.as_slice());
+    let (clif, bytes) = match read {
+        Option::Some(pair) => pair,
+        Option::None => {
+            let mut r#out = ChunkSeq::new[u8]();
+            r#out.extend(in "{\"error\":\"".as_bytes());
+            r#out.extend(in ASM_NOT_LISTED.as_bytes());
+            r#out.extend(in "\"}".as_bytes());
+            return r#out;
+        },
+    };
+    let mut digest = String::new();
+    digest_hex(blake3(in bytes.as_slice()), inout digest);
+    let target = emit_host_triple();
+    asm_listing(in clif.as_slice(), in target.as_slice(), bytes.len(), in digest.as_bytes())
 }
 
 fn beside(in path: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
