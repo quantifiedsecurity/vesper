@@ -16,7 +16,22 @@ const U64_MAX: u64 = 0xffffffffffffffff;
 // The first code point that needs 2, 3 and 4 bytes.
 // Any byte of a word with its high bit set is not ASCII.
 const ASCII_WORD_HIGH_BITS: u64 = 0x8080808080808080;
+const SWAR_ONES: u64 = 0x0101010101010101;
+const SWAR_SPACES: u64 = 0x2020202020202020;
+const SWAR_QUOTES: u64 = 0x2222222222222222;
+const SWAR_BACKSLASHES: u64 = 0x5c5c5c5c5c5c5c5c;
 const WORD_BYTES: u64 = 8;
+
+fn word_has_string_stop(x: u64) -> bool {
+    let not_x = x ^ U64_MAX;
+    let control = wrapping_sub(x, SWAR_SPACES) & not_x;
+    let q = x ^ SWAR_QUOTES;
+    let quote_bits = wrapping_sub(q, SWAR_ONES) & (q ^ U64_MAX);
+    let k = x ^ SWAR_BACKSLASHES;
+    let backslash = wrapping_sub(k, SWAR_ONES) & (k ^ U64_MAX);
+    ((control | quote_bits | backslash) & ASCII_WORD_HIGH_BITS) != 0
+}
+
 // UTF-16 surrogates.
 const HIGH_SURROGATE_FIRST: u64 = 0xd800;
 const HIGH_SURROGATE_LAST: u64 = 0xdbff;
@@ -497,18 +512,8 @@ pub fn check_duplicate(
             }
             work_tick(inout work, units, max_work, at_pos);
             let la = wrapping_sub(a1, a0);
-            if la == wrapping_sub(b1, b0) {
-                // Equal lengths: equal exactly when the common prefix is all.
-                let mut same = true;
-                for k in 0..la {
-                    if at(in t, wrapping_add(a0, k)) != at(in t, wrapping_add(b0, k)) {
-                        same = false;
-                        break;
-                    }
-                }
-                if same {
-                    raise(ErrorKind::DuplicateKey, at_pos);
-                }
+            if la == wrapping_sub(b1, b0) && t[a0..a1].eq(in t[b0..b1]) {
+                raise(ErrorKind::DuplicateKey, at_pos);
             }
         } else {
             let ae = wrapping_sub(x.end, 1);
@@ -688,6 +693,24 @@ fn string(
     let mut decoded: u64 = 0;
     let mut escaped = false;
     loop {
+        loop {
+            if wrapping_sub(p.lim.max_work, p.work) < WORD_BYTES
+                || wrapping_sub(p.lim.max_string_bytes, decoded) < WORD_BYTES
+            {
+                break;
+            }
+            match t.try_read_u64_le(p.pos) {
+                Option::Some(w) => {
+                    if word_has_string_stop(w) {
+                        break;
+                    }
+                    p.pos = wrapping_add(p.pos, WORD_BYTES);
+                    p.work = wrapping_add(p.work, WORD_BYTES);
+                    decoded = wrapping_add(decoded, WORD_BYTES);
+                },
+                Option::None => break,
+            }
+        }
         let b = at(in t, p.pos);
         if b == Ascii::Quote {
             entry(inout p);
