@@ -9,7 +9,7 @@ load("./flat-table-source.axl", "compile_flat_dense_source")
 load("./sort-driver-flow.axl", "check_sort_driver_flow")
 load("./collection-readback.axl", "COLLECTION_MUTATIONS")
 load("./lib/bazel_exec.axl", "VESPER", "executable")
-load("./lib/process.axl", "capture", "command")
+load("./lib/process.axl", "capture", "check", "command")
 load("./lib/verify-comments.axl", "adjacent_clauses")
 load("./parser-driver-flow.axl", "check_parser_grammar", "lower_parser_driver")
 
@@ -248,6 +248,34 @@ _OBLIGATIONS = [
         "parser_ownership::recovery_bump_keeps_the_modules_token_owner",
     ]),
 ]
+# The typed-source checks are Rust tests of the Rust compiler, which leave main
+# after the `rust-compiler-final` tag (#7032). They replay in a worktree of that
+# tag, and count for this checkout only while every source they read here is
+# byte-identical to the tag's; a changed source needs its check ported to
+# Stage 2 first.
+_RUST_FINAL = "rust-compiler-final"
+
+def _rust_final_worktree(ctx, root, work):
+    status = command(ctx, "git", ["rev-parse", "--verify", "--quiet", _RUST_FINAL + "^{commit}"], root).stdout("null").status()
+    if not status.success:
+        fail("The typed-source checks replay at the " + _RUST_FINAL + " tag: git fetch origin tag " + _RUST_FINAL)
+    tree = work + "/" + _RUST_FINAL
+    check(ctx, "git", ["worktree", "add", "--detach", "-q", tree, _RUST_FINAL], root)
+    ctx.defer(lambda: command(ctx, "git", ["worktree", "remove", "--force", tree], root).stdout("null").stderr("null").status())
+    return tree
+
+def _tagged_blob(ctx, root, path):
+    """The tag's blob for `path`; fails when this checkout's copy differs."""
+    found = command(ctx, "git", ["rev-parse", "--verify", "--quiet", _RUST_FINAL + ":" + path], root).stdout("piped").stderr("null").spawn().wait_with_output()
+    if not found.status.success:
+        fail(path + " is not in " + _RUST_FINAL + "; port its typed-source check to Stage 2 before replaying")
+    tagged = found.stdout.strip()
+    if ctx.std.fs.exists(root + "/" + path):
+        current = capture(ctx, "git", ["hash-object", "--", path], root).strip()
+        if current != tagged:
+            fail(path + " changed since " + _RUST_FINAL + "; port its typed-source check to Stage 2 before replaying")
+    return tagged
+
 _TYPED_PACKAGES = {
     "owning_collections": ["packages/vesper-std/collections", "packages/vesper-std/arena"],
     "self_host_check": ["packages/vesper-compiler"],
@@ -542,13 +570,14 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
         checked_models.append(dict(path = model, theorems = _theorems(result, theorems)))
     typed_checks = []
     generated_certificates = []
+    tagged_tree = _rust_final_worktree(ctx, root, work)
     for target, tests, fixtures in _TYPED_CHECKS:
         argv = ["test", "--locked", "-p", "vesper", "--test", target, "--", "--exact", "--format", "pretty", "--color", "never"] + tests
         env = {"VESPER_LEAN": lean}
         if target == "self_host_parse":
             certificate = work + "/parser-eof.lean"
             env["VESPER_EOF_CERTIFICATE"] = certificate
-        lines = capture(ctx, "cargo", argv, root, env).splitlines()
+        lines = capture(ctx, "cargo", argv, tagged_tree, env).splitlines()
         for name in tests:
             if "test " + name + " ... ok" not in lines:
                 fail("Test did not report success: " + name)
@@ -561,9 +590,10 @@ def replay_refinements(ctx, root, work, wasmtime, artifact):
                 if path.endswith((".ves", "/Loom.toml"))
             ]
         for path in fixtures + ["tests/" + target + ".rs"] + package_sources:
+            tagged = _tagged_blob(ctx, root, path)
             if path not in blobs:
-                blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
-        typed_checks.append(dict(target = target, tests = tests, fixtures = fixtures, package_sources = package_sources, status = "passed"))
+                blobs[path] = tagged
+        typed_checks.append(dict(target = target, tests = tests, fixtures = fixtures, package_sources = package_sources, status = "passed", replayed_at = _RUST_FINAL))
         if target == "self_host_parse":
             conditions = [line for line in ctx.std.fs.read_to_string(certificate).splitlines() if line.startswith("private theorem ")]
             if not conditions:
