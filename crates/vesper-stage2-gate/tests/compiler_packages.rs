@@ -763,3 +763,37 @@ fn cli_migrate_call_modes_package_lookup() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+#[test]
+fn cli_script_cmd_syntax_error_reports_diagnostics() {
+    with_large_stack(|| {
+        let dir = fresh("cli-script-cmd-syntax");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build_wide(&dir, &["packages/vesper-cli", "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building packages/vesper-cli:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+
+        let path = dir.join("broken_cmd.ves");
+        std::fs::write(&path, "fn main() -> i64 { let _ = cmd\"echo hi\"; 1 + }\n").unwrap();
+
+        let argv = vec!["vesper".to_string(), "broken_cmd.ves".to_string()];
+        let ans = cli
+            .prepared
+            .answer(&argv, &dir)
+            .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
+        let stderr = String::from_utf8_lossy(&ans.stderr);
+        assert_ne!(ans.code, 0);
+        assert!(
+            !stderr.contains("not yet in the Rust-free vesper"),
+            "should not decline: {stderr}"
+        );
+        assert!(
+            stderr.contains("E0002") && stderr.contains("script package failed to load"),
+            "expected E0002 syntax diagnostic in stderr: {stderr}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
