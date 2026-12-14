@@ -41,7 +41,7 @@ use @vesper/driver::triple::{is_wasi_target};
 use super::single::{package_new, package_remove, scratch_directory};
 
 // The entry `vesper build` requires, and the Rust CLI's messages for a
-// source without one.
+// source without one. `vesper emit` takes any entry (#7741).
 const BUILD_ENTRY: Str = "main";
 const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
 const MAIN_MISSING: Str = "missing main function";
@@ -72,10 +72,10 @@ const CLIF_REQ_SUFFIX: Str = ".req";
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
 
-// Verify that `source` defines a `main` entry point before building or
-// emitting an executable object; for `build` (`building`) also that it takes
-// no arguments and returns an integer or Unit, which Rust's `emit` does not
-// require. Returns 0 on success or an error exit code.
+// Verify that `source` defines the requested entry point before building or
+// emitting an object; for `build` (`building`) also that the entry is `main`
+// and that it takes no arguments and returns an integer or Unit, which
+// Rust's `emit` does not require. Returns 0 on success or an error exit code.
 fn check_main(
     inout s: HostSession,
     in o: Options,
@@ -84,7 +84,7 @@ fn check_main(
     building: bool,
     inout ui: BuildUi
 ) -> i64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[HybridDriver]] {
-    if !is(in o, slot_entry(), in BUILD_ENTRY) {
+    if building && !is(in o, slot_entry(), in BUILD_ENTRY) {
         return error(in ENTRY_REQUIRED.as_bytes());
     }
     let r = world_decls(inout s, in source, held);
@@ -100,7 +100,8 @@ fn check_main(
             in "checked functions"
         );
     }
-    let main = function(in world, in BUILD_ENTRY.as_bytes());
+    let requested = value(in o, slot_entry());
+    let main = function(in world, in requested.as_slice());
     if is_none(main) {
         return error(in MAIN_MISSING.as_bytes());
     }
@@ -158,9 +159,11 @@ fn emit_native_from_root(
     clif: bool
 ) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver], Ffi[Cranelift]] {
     let reason = if clif {
-        park_request_clif(in root, in triple, in request_path, o.optimize)
+        let entry = value(in o, slot_entry());
+        park_request_clif(in root, in triple, in entry.as_slice(), in request_path, o.optimize)
     } else {
-        park_request_emit(in root, in triple, in request_path, o.optimize)
+        let entry = value(in o, slot_entry());
+        park_request_emit(in root, in triple, in entry.as_slice(), in request_path, o.optimize)
     };
     let plan_path = beside(in request_path, in LINK_SUFFIX);
     remove_file_quietly(in plan_path.as_slice());
@@ -250,9 +253,6 @@ fn emit_native_checked(
     };
     let input_path = value(in o, slot_input());
     if is_dir_path(in input_path.as_slice()) {
-        if !is(in o, slot_entry(), in BUILD_ENTRY) {
-            return error(in ENTRY_REQUIRED.as_bytes());
-        }
         return emit_native_from_root(
             inout s,
             in o,

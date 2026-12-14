@@ -69,7 +69,8 @@ const ANSWER_FAILED: u64 = 1;
 const WORD_BYTES: u64 = 8;
 
 // The executable's entry: `vesper build` requires `main`, and the C runtime
-// calls it under the same symbol.
+// calls it under the same symbol. `vesper emit` exports the entry it is
+// given under that entry's own name (#7741).
 const ENTRY: Str = "main";
 
 // The request's header (`native::object_isa_optimized` for an optimized
@@ -190,6 +191,7 @@ pub fn request_of(
 fn request_step(
     in root: Slice[u8],
     in triple: Slice[u8],
+    in entry: Slice[u8],
     in object: Slice[u8],
     profile: bool,
     keep_clif: bool,
@@ -201,7 +203,7 @@ fn request_step(
         in root,
         in os.as_slice(),
         in triple,
-        in ENTRY.as_bytes(),
+        in entry,
         optimize,
         profile
     );
@@ -209,7 +211,7 @@ fn request_step(
     if emit && calls.declined == CALLS_OK {
         mark_emit_entry(inout calls);
     }
-    park_calls(in calls, in triple, in ENTRY.as_bytes(), in object, keep_clif, optimize)
+    park_calls(in calls, in triple, in entry, in object, keep_clif, optimize)
 }
 
 // Keep the export and the task chosen by the front end in agreement.
@@ -285,32 +287,44 @@ pub fn park_request_optimized(
     in object: Slice[u8],
     optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, false, false, false, optimize)
+    park_request_kept(
+        in root,
+        in triple,
+        in ENTRY.as_bytes(),
+        in object,
+        false,
+        false,
+        false,
+        optimize
+    )
 }
 
-// `park_request_optimized` for `emit --emit object`: `main` is compiled as
-// it is written, where only `build` requires no arguments and an integer or
-// Unit result (@vesper/native-lib `declare_task`).
+// `park_request_optimized` for `emit --emit object` of `entry`: it is
+// compiled as it is written and exported under its own name, where only
+// `build` requires `main` with no arguments and an integer or Unit result
+// (@vesper/native-lib `declare_task`).
 pub fn park_request_emit(
     in root: Slice[u8],
     in triple: Slice[u8],
+    in entry: Slice[u8],
     in object: Slice[u8],
     optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, false, false, true, optimize)
+    park_request_kept(in root, in triple, in entry, in object, false, false, true, optimize)
 }
 
 // `park_request` for a request that keeps the CLIF text, which
-// `clif_from_request` reads back, for `emit --emit clif` (any `main`, as
+// `clif_from_request` reads back, for `emit --emit clif` of `entry` (as
 // `park_request_emit`); the code is optimized unless `--no-opt` (`optimize`
 // false).
 pub fn park_request_clif(
     in root: Slice[u8],
     in triple: Slice[u8],
+    in entry: Slice[u8],
     in object: Slice[u8],
     optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, false, true, true, optimize)
+    park_request_kept(in root, in triple, in entry, in object, false, true, true, optimize)
 }
 
 pub fn park_request_profiled(
@@ -319,12 +333,22 @@ pub fn park_request_profiled(
     in object: Slice[u8],
     profile: bool
 ) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, profile, false, false, OPTIMIZE)
+    park_request_kept(
+        in root,
+        in triple,
+        in ENTRY.as_bytes(),
+        in object,
+        profile,
+        false,
+        false,
+        OPTIMIZE
+    )
 }
 
 fn park_request_kept(
     in root: Slice[u8],
     in triple: Slice[u8],
+    in entry: Slice[u8],
     in object: Slice[u8],
     profile: bool,
     keep_clif: bool,
@@ -332,7 +356,16 @@ fn park_request_kept(
     optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
-    let reason = request_step(in root, in triple, in object, profile, keep_clif, emit, optimize);
+    let reason = request_step(
+        in root,
+        in triple,
+        in entry,
+        in object,
+        profile,
+        keep_clif,
+        emit,
+        optimize
+    );
     profile_heap(profile, in "request_before_heap_reset");
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);
