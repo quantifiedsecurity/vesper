@@ -9,7 +9,7 @@ use self::builder::{
     BATCH_OP_SHIFT, BATCH_TY_SHIFT, BATCH_RESULT
 };
 use self::clif_apply::{EDIT_APPLIED};
-use self::clif_words::{WORDS_SHAPES, WORDS_SIMD, clif_function_words};
+use self::clif_words::{WORDS_SHAPES, WORDS_SIMD, clif_freshness_words, clif_function_words};
 use self::codes::{
     Bin, BinImm, CallConv, Cv, Ext, IntCc, Lanes, Linkage, Load, MemFlag, Overflow, Store, Ternary,
     Trap, TyCode, Un
@@ -1592,6 +1592,13 @@ pub fn function_words(inout b: Builder, flags: u32, ptr_ty: u32) -> ChunkSeq[u8]
     clif_function_words(in b.raw.f, flags, ptr_ty)
 }
 
+pub fn builder_freshness_words(inout b: Builder, ctx: Value, park: FuncRef) -> ChunkSeq[u8] {
+    if !ready(inout b) {
+        return ChunkSeq::new[u8]();
+    }
+    clif_freshness_words(in b.raw.f, ctx.id, park.id)
+}
+
 // The length in bytes of `function_words` for the same arguments. The words
 // are encoded in this module's heap, so a caller that only needs the length
 // reclaims them with `stage2_heap_reset`.
@@ -2607,5 +2614,44 @@ test {
             Option::Some(o) => o.bytes.try_read_u16_le(ELF_MACHINE) == Option::Some(EM_RISCV),
             Option::None => false,
         }
+    }
+
+    fn test_native_api_builder_freshness_words() -> bool {
+        let mut m = match module_new(
+            in RV64_LINUX.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "fresh".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        sig_return(inout m, sig, ty_i64());
+        let park_sig = sig_new(inout m, call_conv_default());
+        let park_id = declare_function(inout m, in "park".as_bytes(), linkage_import(), park_sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(body) => body,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let ctx = block_param(inout b, entry, 0);
+        let park = import_function(inout b, inout m, park_id);
+        let loaded = ins_load(inout b, ty_i64(), mem_trusted(), ctx, 8);
+        let empty_args = ChunkSeq::new[u32]();
+        let _ = ins_call(inout b, park, in empty_args.as_slice());
+        ins_return1(inout b, loaded);
+        seal_all_blocks(inout b);
+        let _ = builder_finalize(inout b);
+        let bytes = builder_freshness_words(inout b, ctx, park);
+        let nwords = match bytes.try_read_u64_le(0) {
+            Option::Some(n) => n,
+            Option::None => return false,
+        };
+        nwords > 0
+            && bytes.len() == wrapping_add(8, wrapping_mul(nwords, 8))
+            && bytes.try_read_u64_le(8) == Option::Some(w(ctx.id))
     }
 }

@@ -11,8 +11,8 @@
 use @vesper/clif::codes::{H_SIMD, S_EXPLICIT, V_ALIAS, V_PARAM, V_RESULT, V_UNION};
 use self::builder::{UN_FVDEMOTE, UN_FVPROMOTE_LOW};
 use self::clif_codes::{
-    CV_BITCAST_LE, LD_SLOAD32, LD_ULOAD32, UN_SCALAR_TO_VECTOR, clif_type, cond_word, effects,
-    mem_word, opcode_code, trap_raw
+    CV_BITCAST_LE, LD_LOAD, LD_SLOAD32, LD_ULOAD32, UN_SCALAR_TO_VECTOR, clif_type, cond_word,
+    effects, mem_word, opcode_code, trap_raw
 };
 use self::func::{Cat, Func, InstData, NONE, ValKind, n32, u32_at, w};
 use self::types::{lane, lane_bits};
@@ -35,6 +35,12 @@ const BYTE_MASK: u64 = 255;
 // The `mem` word of a bitcast with `MemFlags::new()` and of one with
 // little-endian memory (`BITCAST_LE`).
 pub const MEM_BITCAST_LE: u64 = 12;
+// Freshness instruction flags (`crates/vesper-cranelift-sys/src/seam.rs::encode_freshness_words`).
+const F_MEMORY: u64 = 1;
+const F_PARK: u64 = 2;
+const F_LOAD: u64 = 4;
+const BLOCK_ARG_VALUE: u64 = 0;
+const BLOCK_ARG_OTHER: u64 = 1;
 
 fn put(inout r#out: ChunkSeq[u8], x: u64) {
     let mut word = x;
@@ -536,4 +542,156 @@ fn push_shapes(inout r#out: ChunkSeq[u8], in f: Func) {
         }
         put(inout r#out, found);
     }
+}
+
+fn push_u64_list(inout words: ChunkSeq[u64], in pool: ChunkSeq[u32], at: u32, n: u32) {
+    words.push(w(n));
+    for k in 0..w(n) {
+        words.push(w(u32_at(in pool, wrapping_add(w(at), k))));
+    }
+}
+
+fn is_memory_cat(cat: u32) -> bool {
+    cat == Cat::Load
+        || cat == Cat::Store
+        || cat == Cat::StackLoad
+        || cat == Cat::StackStore
+        || cat == Cat::AtomicRmw
+        || cat == Cat::AtomicCas
+        || cat == Cat::AtomicLoad
+        || cat == Cat::AtomicStore
+        || cat == Cat::Call
+        || cat == Cat::CallIndirect
+        || cat == Cat::ReturnCall
+}
+
+// Encodes `f` into the freshness word stream consumed by `@vesper/native-lib::freshness`
+// (`crates/vesper-cranelift-sys/src/seam.rs::encode_freshness_words`).
+pub fn clif_freshness_words(in f: Func, ctx: u32, park: u32) -> ChunkSeq[u8] {
+    let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    words.push(w(ctx));
+    let nv = f.nvalues();
+    words.push(nv);
+    for i in 0..nv {
+        let v = n32(i);
+        let x = f.val(v);
+        words.push(w(f.resolve(v)));
+        if x.kind == ValKind::Result {
+            words.push(wrapping_add(w(x.a), 1));
+            words.push(w(x.b));
+        } else {
+            words.push(0);
+            words.push(0);
+        }
+    }
+    words.push(f.ninsts());
+    let nb = f.nblocks();
+    let mut pos: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..nb {
+        pos.push(0);
+    }
+    let mut placed: u64 = 0;
+    let mut b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let _ = pos.try_set(w(b), placed);
+        placed = wrapping_add(placed, 1);
+        b = f.next_block(b);
+    }
+    words.push(placed);
+    b = f.first_block();
+    loop {
+        if b == NONE {
+            break;
+        }
+        let row = f.blk(b);
+        words.push(w(row.pn));
+        for k in 0..w(row.pn) {
+            words.push(w(f.param(b, n32(k))));
+        }
+        let mut inst_count: u64 = 0;
+        let mut inst = row.first;
+        loop {
+            if inst == NONE {
+                break;
+            }
+            inst_count = wrapping_add(inst_count, 1);
+            inst = f.next_inst(inst);
+        }
+        words.push(inst_count);
+        inst = row.first;
+        loop {
+            if inst == NONE {
+                break;
+            }
+            let data = f.inst(inst);
+            let memory = is_memory_cat(data.cat);
+            let is_park = data.cat == Cat::Call && data.ent == park;
+            let load = data.cat == Cat::Load && data.op == LD_LOAD;
+            let arg = if load && data.an != 0 {
+                w(u32_at(in f.args, w(data.a0)))
+            } else {
+                0
+            };
+            let offset = if load { data.offset } else { 0 };
+            let flags = flag(memory)
+                | (if is_park { F_PARK } else { 0 })
+                | (if load { F_LOAD } else { 0 });
+            words.push(w(inst));
+            words.push(flags);
+            words.push(arg);
+            words.push(offset);
+            push_u64_list(inout words, in f.args, data.a0, data.an);
+            push_u64_list(inout words, in f.results, data.r0, data.rn);
+            let nd = f.ndests(inst);
+            let mut total_vals: u64 = w(data.an);
+            for k in 0..w(nd) {
+                let d = f.dest(f.dest_id(inst, n32(k)));
+                for j in 0..w(d.an) {
+                    if u32_at(in f.args, wrapping_add(w(d.a0), j)) != NONE {
+                        total_vals = wrapping_add(total_vals, 1);
+                    }
+                }
+            }
+            words.push(total_vals);
+            for k in 0..w(data.an) {
+                words.push(w(u32_at(in f.args, wrapping_add(w(data.a0), k))));
+            }
+            for k in 0..w(nd) {
+                let d = f.dest(f.dest_id(inst, n32(k)));
+                for j in 0..w(d.an) {
+                    let v = u32_at(in f.args, wrapping_add(w(d.a0), j));
+                    if v != NONE {
+                        words.push(w(v));
+                    }
+                }
+            }
+            words.push(w(nd));
+            for k in 0..w(nd) {
+                let d = f.dest(f.dest_id(inst, n32(k)));
+                words.push(pos.try_get(w(d.block)).unwrap_or(0));
+                words.push(w(d.an));
+                for j in 0..w(d.an) {
+                    let v = u32_at(in f.args, wrapping_add(w(d.a0), j));
+                    if v == NONE {
+                        words.push(BLOCK_ARG_OTHER);
+                        words.push(0);
+                    } else {
+                        words.push(BLOCK_ARG_VALUE);
+                        words.push(w(v));
+                    }
+                }
+            }
+            inst = f.next_inst(inst);
+        }
+        b = f.next_block(b);
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    put(inout r#out, words.len());
+    for k in 0..words.len() {
+        put(inout r#out, words.try_get(k).unwrap_or(0));
+    }
+    r#out
 }
