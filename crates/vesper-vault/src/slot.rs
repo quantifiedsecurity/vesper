@@ -5,7 +5,7 @@
 use core::fmt;
 
 use crate::obligation::{ObligationKind, record_leak};
-use crate::sys::{LockedPages, Protection};
+use crate::sys::{LockedPages, PagesError, Protection};
 
 /// What to do when the OS refuses to lock the slot's pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,14 +98,12 @@ impl<const K: usize> SecretSlot<K> {
         if K == 0 {
             return Err(SlotError::ZeroSize);
         }
-        let pages = LockedPages::new(K).map_err(|e| SlotError::MapFailed {
-            os_error: match e {
-                region::Error::SystemCall(io) => io.raw_os_error(),
-                _ => None,
-            },
+        let pages = LockedPages::new(K).map_err(|e| match e {
+            PagesError::ZeroSize => SlotError::ZeroSize,
+            PagesError::MapFailed { os_error } => SlotError::MapFailed { os_error },
         })?;
         if policy == LockPolicy::Require
-            && let Protection::Failed { os_error } = pages.mlock
+            && let Protection::Failed { os_error } = pages.mlock()
         {
             // `pages` is wiped and freed here; it never held a secret.
             return Err(SlotError::MlockFailed { os_error });
@@ -166,8 +164,8 @@ impl<const K: usize> SecretSlot<K> {
     pub fn protection(&self) -> SlotProtection {
         let p = self.pages();
         SlotProtection {
-            mlock: p.mlock,
-            dontdump: p.dontdump,
+            mlock: p.mlock(),
+            dontdump: p.dontdump(),
             page_aligned: p.is_page_aligned(),
             mapped_bytes: p.mapped_len(),
         }

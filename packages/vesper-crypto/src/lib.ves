@@ -7,6 +7,7 @@
 // |     linear extern type Aead;
 // |     linear extern type Block;
 // |     linear extern type Hash;
+// |     linear extern type Pages;
 // |     fn vcr_random(nocapture inout out: CSlice[u8]) -> ForeignVal[u32];
 // |     fn vcr_ct_eq(nocapture in a: CSlice[u8], nocapture in b: CSlice[u8]) -> ForeignVal[u32];
 // |     fn vcr_zeroize(nocapture inout buf: CSlice[u8]);
@@ -41,6 +42,13 @@
 // |     fn vcr_mlkem768_decaps(isa: u32, nocapture in dk: CSlice[u8], nocapture in ct: CSlice[u8], nocapture inout ss: CSlice[u8]) -> ForeignVal[u32];
 // |     fn vcr_ecdsa_verify(alg: u32, nocapture in public: CSlice[u8], nocapture in msg: CSlice[u8], nocapture in sig: CSlice[u8]) -> ForeignVal[u32];
 // |     fn vcr_rsa_verify(alg: u32, nocapture in public: CSlice[u8], nocapture in msg: CSlice[u8], nocapture in sig: CSlice[u8]) -> ForeignVal[u32];
+// |     fn vcr_pages_new(len: u64, require_lock: u32, nocapture inout fail: CSlice[u8]) -> ForeignVal[Option[Pages]];
+// |     fn vcr_pages_info(in p: Pages, field: u32) -> ForeignVal[u64];
+// |     fn vcr_pages_read(in p: Pages, off: u64, nocapture inout out: CSlice[u8]) -> ForeignVal[u32];
+// |     fn vcr_pages_write(inout p: Pages, off: u64, nocapture in src: CSlice[u8]) -> ForeignVal[u32];
+// |     fn vcr_pages_wipe(inout p: Pages) -> ForeignVal[u32];
+// |     fn vcr_pages_all_zero(in p: Pages) -> ForeignVal[u32];
+// |     fn vcr_pages_free(sink p: Pages);
 // | }
 //
 // @vesper/crypto: the one door to vetted cryptography (Rust-exit SH6 lane
@@ -477,4 +485,87 @@ pub fn rsa_verify(
     in sig: Slice[u8]
 ) -> bool eff [Ffi[Crypto]] {
     Crypto::vcr_rsa_verify(alg, in public, in msg, in sig) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Locked secret pages: page-aligned memory that is `mlock`ed, kept out of
+// core dumps and wiped before it is unlocked and freed. A `Pages` handle is
+// the only owner of the mapping (linear: `pages_free` is its one exit).
+
+// `pages_info` fields.
+pub enum PagesInfo: _ {
+    Mlock = 0,
+    MlockOsError = 1,
+    Dontdump = 2,
+    DontdumpOsError = 3,
+    MappedLen = 4,
+    PageAligned = 5,
+    Len = 6
+}
+
+// A `pages_info` protection answer.
+pub enum Protection: _ {
+    Applied = 0,
+    Failed = 1,
+    Unavailable = 2
+}
+
+// `pages_new` failure kinds (the first word of its failure record).
+pub enum PagesFail: _ {
+    Map = 1,
+    Mlock = 2,
+    ZeroSize = 3
+}
+
+// Bytes of the `pages_new` failure record: a little-endian `u32` kind then
+// a little-endian `i32` OS error (-1 when the OS gave none).
+pub const PAGES_FAIL_LEN: u64 = 8;
+
+// `len` bytes of locked, zero-filled pages (`None` on failure, with the
+// record in `fail`). With `require_lock` a failed `mlock` is a failure.
+pub fn pages_new(
+    len: u64,
+    require_lock: bool,
+    inout fail: Slice[u8]
+) -> Option[Pages] eff [Ffi[Crypto]] {
+    let want: u32 = if require_lock { 1 } else { 0 };
+    Crypto::vcr_pages_new(len, want, inout fail)
+}
+
+// One `PagesInfo` field of `p`.
+pub fn pages_info(in p: Pages, field: u32) -> u64 eff [Ffi[Crypto]] {
+    Crypto::vcr_pages_info(in p, field)
+}
+
+// Copies `out.len()` bytes starting at `off` out of `p`.
+pub fn pages_read(
+    in p: Pages,
+    off: u64,
+    inout r#out: Slice[u8]
+) eff [Ffi[Crypto], Fail[CryptoError]] {
+    check(Crypto::vcr_pages_read(in p, off, inout r#out));
+}
+
+// Copies `src` into `p` at `off`.
+pub fn pages_write(
+    inout p: Pages,
+    off: u64,
+    in src: Slice[u8]
+) eff [Ffi[Crypto], Fail[CryptoError]] {
+    check(Crypto::vcr_pages_write(inout p, off, in src));
+}
+
+// Zero-fills the whole mapping.
+pub fn pages_wipe(inout p: Pages) eff [Ffi[Crypto], Fail[CryptoError]] {
+    check(Crypto::vcr_pages_wipe(inout p));
+}
+
+// Whether a read-back finds every mapped byte zero.
+pub fn pages_all_zero(in p: Pages) -> bool eff [Ffi[Crypto]] {
+    Crypto::vcr_pages_all_zero(in p) == 1
+}
+
+// Wipes, unlocks and frees `p`.
+pub fn pages_free(sink p: Pages) eff [Ffi[Crypto]] {
+    Crypto::vcr_pages_free(sink p);
 }

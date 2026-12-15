@@ -16,6 +16,7 @@
 //! | ECDSA P-256/P-384, RSA PSS and PKCS #1 v1.5 verification | `ring` |
 //! | Operating-system randomness | `getrandom` |
 //! | Constant-time equality, zeroization | `subtle`, `zeroize` |
+//! | Locked secret pages (`mlock`, `MADV_DONTDUMP`, volatile wipe) | `region`, `libc` ([`pages`]) |
 //!
 //! Everything around those primitives (the QUIC and TLS key schedules,
 //! packet protection, nonce discipline, key updates, the hybrid KEM, the
@@ -26,9 +27,10 @@
 //! - Vesper imports these functions through the `.vsys` library `Crypto` in
 //!   `packages/vesper-crypto/crypto.vsys`. A `CSlice[u8]` is a `(ptr, len)`
 //!   pair, a `u32`/`u64` is itself, and a handle is a pointer.
-//! - Three opaque handles, each a `linear extern type` on the Vesper side:
+//! - Four opaque handles, each a `linear extern type` on the Vesper side:
 //!   [`Aead`] (an AEAD key schedule), [`Block`] (an AES block cipher key
-//!   schedule) and [`Hash`] (a running SHA-2 state). Each has exactly one
+//!   schedule), [`Hash`] (a running SHA-2 state) and [`pages::Pages`]
+//!   (locked secret memory). Each has exactly one
 //!   finalizer; the key schedules zeroize themselves when freed (the `aes`,
 //!   `polyval`, `poly1305` and `chacha20` `zeroize` features).
 //! - Calls that can fail return a status: [`OK`], [`LENGTH`] (a buffer has
@@ -42,6 +44,8 @@
 //!   declarations guarantee to Vesper. No panic crosses the boundary: every
 //!   call runs under `catch_unwind` and reports [`FAILED`].
 #![allow(clippy::missing_safety_doc)]
+
+pub mod pages;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -162,17 +166,23 @@ enum HandleKind {
     Aead,
     Block,
     Hash,
+    Pages,
 }
 
 /// The number of [`HandleKind`]s.
-const HANDLE_KINDS: usize = HandleKind::Hash as usize + 1;
+const HANDLE_KINDS: usize = HandleKind::Pages as usize + 1;
 
 static LIVE: [AtomicI64; HANDLE_KINDS] = [const { AtomicI64::new(0) }; HANDLE_KINDS];
 
-/// Live `(Aead, Block, Hash)` handles, for leak tests.
+/// Live `(Aead, Block, Hash, Pages)` handles, for leak tests.
 pub fn live_handles() -> [i64; HANDLE_KINDS] {
-    [HandleKind::Aead, HandleKind::Block, HandleKind::Hash]
-        .map(|kind| LIVE[kind as usize].load(Ordering::SeqCst))
+    [
+        HandleKind::Aead,
+        HandleKind::Block,
+        HandleKind::Hash,
+        HandleKind::Pages,
+    ]
+    .map(|kind| LIVE[kind as usize].load(Ordering::SeqCst))
 }
 
 fn born<T>(kind: HandleKind, value: T) -> *mut T {
@@ -1229,5 +1239,12 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         ("vcr_mlkem768_decaps", vcr_mlkem768_decaps as *const u8),
         ("vcr_ecdsa_verify", vcr_ecdsa_verify as *const u8),
         ("vcr_rsa_verify", vcr_rsa_verify as *const u8),
+        ("vcr_pages_new", pages::vcr_pages_new as *const u8),
+        ("vcr_pages_info", pages::vcr_pages_info as *const u8),
+        ("vcr_pages_read", pages::vcr_pages_read as *const u8),
+        ("vcr_pages_write", pages::vcr_pages_write as *const u8),
+        ("vcr_pages_wipe", pages::vcr_pages_wipe as *const u8),
+        ("vcr_pages_all_zero", pages::vcr_pages_all_zero as *const u8),
+        ("vcr_pages_free", pages::vcr_pages_free as *const u8),
     ]
 }
