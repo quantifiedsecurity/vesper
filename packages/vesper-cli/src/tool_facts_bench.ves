@@ -9,6 +9,12 @@
 // links the object into the image named in the answer. The bench tool loads
 // the image, calls the wrapper's symbol and removes the file.
 //
+// `--alloc-stats` builds the library with `build --lib --alloc-stats`, so its
+// image exports `vesper_alloc_stats`: four words that count the allocations,
+// reallocations and frees of its sequence and box runtimes and the bytes
+// they requested (#7866). The bench tool reads them around each window for
+// `--expect-zero-alloc`.
+//
 // `--steps <n>` adds the run evaluator's deterministic step count
 // (@vesper/bench-facts steps.ves). On Windows the object links into a DLL
 // that exports the wrapper, with the MSVC-style linker `vesper build` uses.
@@ -22,6 +28,7 @@ use @vesper/bench-facts::{
     error_document, kernel_document, repetitions_in_range
 };
 use @vesper/cli-engine-commands::emit_host_triple;
+use @vesper/codegen-numeric::alloc_stats::{ALLOC_STATS_SYMBOL};
 use @vesper-std/env::{current_exe_bytes, os, os_macos, os_windows};
 use @vesper-std/fs::{IoError, read_path, remove_file, write_path};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
@@ -53,6 +60,7 @@ const BUILD_COMMAND: Str = "build";
 const LIB_FLAG: Str = "--lib";
 const LIB_NAME_FLAG: Str = "--lib-name";
 const QUIET_FLAG: Str = "--simple";
+const ALLOC_STATS_FLAG: Str = "--alloc-stats";
 const OUTPUT_FLAG: Str = "-o";
 
 // `cc -shared <object> -o <image> -lm` (`-dynamiclib` on macOS), as
@@ -74,20 +82,22 @@ const MACHINE_FLAG: Str = "/MACHINE:X64";
 const DEBUG_FLAG: Str = "/DEBUG:NONE";
 const WINDOWS_OUT_FLAG: Str = "/OUT:";
 const WINDOWS_EXPORT_FLAG: Str = "/EXPORT:";
+const WINDOWS_EXPORT_DATA: Str = ",DATA";
 const RUNTIME_LIBCMT: Str = "libcmt.lib";
 const RUNTIME_UCRT: Str = "libucrt.lib";
 const RUNTIME_VCRUNTIME: Str = "libvcruntime.lib";
 const RUNTIME_KERNEL32: Str = "kernel32.lib";
 
 // The answer of `bench` for `entry` in `source`, its image beside `answer`,
-// with `steps` evaluator repetitions and the `asm` listing when asked for;
-// None when this build does not answer it.
+// with `steps` evaluator repetitions, the `asm` listing and the allocation
+// counters when asked for; None when this build does not answer it.
 pub fn bench_facts(
     in source: Slice[u8],
     in entry: Slice[u8],
     in answer: Slice[u8],
     steps: Option[u64],
-    asm: bool
+    asm: bool,
+    alloc_stats: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut syntax = ChunkSeq::new[u8]();
     match String::from_utf8(in source) {
@@ -128,7 +138,8 @@ pub fn bench_facts(
         in object.as_slice(),
         in image.as_slice(),
         in kernel.symbol.as_slice(),
-        windows
+        windows,
+        alloc_stats
     );
     remove_quietly(in library.as_slice());
     let mut listed = ChunkSeq::new[u8]();
@@ -216,7 +227,8 @@ fn build_image(
     in object: Slice[u8],
     in image: Slice[u8],
     in symbol: Slice[u8],
-    windows: bool
+    windows: bool,
+    alloc_stats: bool
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let exe = handle Fail[IoError] in {
         write_path(in library, in text);
@@ -235,6 +247,9 @@ fn build_image(
     arg_bytes(inout build, in LIB_NAME_FLAG.as_bytes());
     arg_bytes(inout build, in LIBRARY_NAME.as_bytes());
     arg_bytes(inout build, in QUIET_FLAG.as_bytes());
+    if alloc_stats {
+        arg_bytes(inout build, in ALLOC_STATS_FLAG.as_bytes());
+    }
     arg_bytes(inout build, in OUTPUT_FLAG.as_bytes());
     arg_bytes(inout build, in object);
     arg_bytes(inout build, in library);
@@ -242,7 +257,7 @@ fn build_image(
         return false;
     }
     if windows {
-        return link_dll(in object, in image, in symbol);
+        return link_dll(in object, in image, in symbol, alloc_stats);
     }
     let mut link = command_path(in C_DRIVER.as_bytes());
     if os() == os_macos() {
@@ -261,7 +276,8 @@ fn build_image(
 fn link_dll(
     in object: Slice[u8],
     in image: Slice[u8],
-    in symbol: Slice[u8]
+    in symbol: Slice[u8],
+    alloc_stats: bool
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut program = find_lld_link(true);
     // Outside a developer shell `LIB` is unset: borrow the installed Visual
@@ -288,6 +304,14 @@ fn link_dll(
     export_arg.extend(in WINDOWS_EXPORT_FLAG.as_bytes());
     export_arg.extend(in symbol);
     arg_bytes(inout link, in export_arg.as_slice());
+    if alloc_stats {
+        // A data export needs its kind spelled on Windows.
+        let mut stats_arg = ChunkSeq::new[u8]();
+        stats_arg.extend(in WINDOWS_EXPORT_FLAG.as_bytes());
+        stats_arg.extend(in ALLOC_STATS_SYMBOL.as_bytes());
+        stats_arg.extend(in WINDOWS_EXPORT_DATA.as_bytes());
+        arg_bytes(inout link, in stats_arg.as_slice());
+    }
     arg_bytes(inout link, in object);
     arg_bytes(inout link, in RUNTIME_LIBCMT.as_bytes());
     arg_bytes(inout link, in RUNTIME_UCRT.as_bytes());

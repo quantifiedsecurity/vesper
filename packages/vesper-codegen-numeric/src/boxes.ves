@@ -5,6 +5,7 @@ use @vesper/cranelift-native::api::{
     ins_trap, linkage_import, linkage_local, mem_trusted, module_get_data, module_get_function,
     switch_to_block, trap_user, ty_i64, vals1, vals2, Module, Builder
 };
+use self::alloc_stats::{alloc_stats_allocated, alloc_stats_freed, alloc_stats_of};
 use self::rt::{rt_call, rt_call1, rt_finish, rt_import, rt_k, rt_sig};
 use self::tiled::{tl_return0};
 // The Box runtime of AOT objects (src/fip/aot_runtime.rs): `vesper_box_alloc`
@@ -36,12 +37,13 @@ pub fn define_box_runtime(inout module: Module, alloc: bool, free: bool) -> bool
         return true;
     }
     let live = module_get_data(inout module, in "vesper_box_live".as_bytes());
+    let stats = alloc_stats_of(inout module);
     if alloc {
         let missing = match module_get_function(inout module, in "vesper_box_alloc".as_bytes()) {
             Some(_) => false,
             None => true,
         };
-        if missing && !box_define_alloc(inout module, live) {
+        if missing && !box_define_alloc(inout module, live, stats) {
             return false;
         }
     }
@@ -50,14 +52,14 @@ pub fn define_box_runtime(inout module: Module, alloc: bool, free: bool) -> bool
             Some(_) => false,
             None => true,
         };
-        if missing && !box_define_free(inout module, live) {
+        if missing && !box_define_free(inout module, live, stats) {
             return false;
         }
     }
     true
 }
 
-fn box_define_alloc(inout module: Module, live: Option[DataId]) -> bool {
+fn box_define_alloc(inout module: Module, live: Option[DataId], stats: Option[DataId]) -> bool {
     let calloc = rt_import(inout module, in "calloc".as_bytes(), 2, true);
     let exit_fn = rt_import(inout module, in "exit".as_bytes(), 1, false);
     let alloc_sig = rt_sig(inout module, 1, true);
@@ -95,11 +97,12 @@ fn box_define_alloc(inout module: Module, live: Option[DataId]) -> bool {
 
     switch_to_block(inout builder, ok_block);
     box_count(inout builder, in module, live, 1);
+    alloc_stats_allocated(inout builder, in module, stats, size);
     ins_return1(inout builder, ptr);
     rt_finish(inout module, alloc_id, sink builder)
 }
 
-fn box_define_free(inout module: Module, live: Option[DataId]) -> bool {
+fn box_define_free(inout module: Module, live: Option[DataId], stats: Option[DataId]) -> bool {
     let free_sig = rt_sig(inout module, 1, false);
     let libc_free = declare_function(
         inout module,
@@ -130,6 +133,7 @@ fn box_define_free(inout module: Module, live: Option[DataId]) -> bool {
     let args = vals1(ptr);
     rt_call(inout builder, inout module, libc_free, in args.as_slice());
     box_count(inout builder, in module, live, -1);
+    alloc_stats_freed(inout builder, in module, stats);
     ins_jump0(inout builder, done);
 
     switch_to_block(inout builder, done);

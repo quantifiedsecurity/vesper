@@ -7,6 +7,7 @@ use @vesper/cranelift-native::api::{
     seal_all_blocks, sig_new, sig_param, sig_return, switch_to_block, ty_i128, ty_i64, Module
 };
 use @vesper/codegen-export-glue::{F_BOX_COUNTER, F_BOX_FREE, F_SEQ_COUNTER, define_export_glue};
+use @vesper/codegen-numeric::alloc_stats::{ALLOC_STATS_SYMBOL, ALLOC_STATS_WORDS, STATS_WORD_BYTES};
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use super::{MALFORMED, NO_CALLEE, Reader, SET, UNKNOWN_FUNCTION, at64};
@@ -24,7 +25,11 @@ use super::declare::{Declared, Exports};
 //         n params, each: pointer, loaded (0 or 1 each);
 //     v2 (0 or 1), and when 1: the sequence runtime's argument words
 //         (`codegen_swap::seq::runtime_args`), then the interface in the
-//         words of tests/self_host_codegen_export/words.rs, as a string.
+//         words of tests/self_host_codegen_export/words.rs, as a string;
+//     optionally one more word, 1 for `vesper build --lib --alloc-stats`:
+//         the library exports the cumulative allocation counters
+//         (`vesper_alloc_stats`, @vesper/codegen-numeric alloc_stats.ves).
+//         A request that ends after the v2 section asks for none.
 
 const WIDE_MISMATCH: Str = "': 128-bit export entry does not match the function's signature";
 const NO_ENTRY_BUILDER: Str = "the 128-bit export entry's builder could not be made";
@@ -40,10 +45,9 @@ const SEQ_LIVE: Str = "vesper_seq_live";
 const BOX_LIVE: Str = "vesper_box_live";
 const COUNTER_BYTES: u64 = 8;
 
-// The v2 flag follows the wide-entry records. Read it without advancing
-// the caller's reader or allocating the adapters' parameter arrays.
-fn expects_live_counters(in req: Slice[u8], in reader: Reader) -> bool {
-    let mut r = Reader { pos: reader.pos, bad: reader.bad };
+// Move `r` past the wide-entry records, without allocating the adapters'
+// parameter arrays. False when the request ends inside them.
+fn skip_wide_entries(in req: Slice[u8], inout r: Reader) -> bool {
     let entries = r.word(in req);
     for _ in 0..entries {
         let _ = r.span(in req);
@@ -62,23 +66,78 @@ fn expects_live_counters(in req: Slice[u8], in reader: Reader) -> bool {
             return false;
         }
     }
+    true
+}
+
+// The v2 flag follows the wide-entry records. Read it without advancing
+// the caller's reader.
+fn expects_live_counters(in req: Slice[u8], in reader: Reader) -> bool {
+    let mut r = Reader { pos: reader.pos, bad: reader.bad };
+    if !skip_wide_entries(in req, inout r) {
+        return false;
+    }
     r.word(in req) == SET && !r.bad
 }
 
-fn define_counter(inout m: Module, in name: Str) -> bool {
-    let id = declare_data(inout m, in name.as_bytes(), linkage_local(), true);
+// Whether the request's optional last word asks for the cumulative
+// allocation counters: it follows the v2 section (the flag, and for a v2
+// library the runtime words and the interface). Read without advancing the
+// caller's reader.
+fn expects_alloc_stats(in req: Slice[u8], in reader: Reader) -> bool {
+    let mut r = Reader { pos: reader.pos, bad: reader.bad };
+    if !skip_wide_entries(in req, inout r) {
+        return false;
+    }
+    let v2 = r.word(in req) == SET;
+    if r.bad {
+        return false;
+    }
+    if v2 {
+        for _ in 0..RUNTIME_ARGS {
+            let _ = r.word(in req);
+        }
+        let _ = r.span(in req);
+        if r.bad {
+            return false;
+        }
+    }
+    r.word(in req) == SET && !r.bad
+}
+
+fn define_zeroed_data(inout m: Module, in name: Str, export: bool, bytes: u64) -> bool {
+    let linkage = if export {
+        linkage_export()
+    } else {
+        linkage_local()
+    };
+    let id = declare_data(inout m, in name.as_bytes(), linkage, true);
     let mut data = match data_new() {
         Some(data) => data,
         None => return false,
     };
-    data_zeroinit(inout data, COUNTER_BYTES);
+    data_zeroinit(inout data, bytes);
     data_align(inout data, COUNTER_BYTES);
     define_data(inout m, id, sink data)
 }
 
-pub fn prime_live_counters(inout m: Module, in req: Slice[u8], in r: Reader) -> ChunkSeq[u8] {
+fn define_counter(inout m: Module, in name: Str) -> bool {
+    define_zeroed_data(inout m, in name, false, COUNTER_BYTES)
+}
+
+pub fn prime_counters(inout m: Module, in req: Slice[u8], in r: Reader) -> ChunkSeq[u8] {
     if expects_live_counters(in req, in r)
         && (!define_counter(inout m, in SEQ_LIVE) || !define_counter(inout m, in BOX_LIVE))
+    {
+        return module_failure(in m, in GLUE_FAILED);
+    }
+    // Before the walk, so the runtimes it defines find the counters.
+    if expects_alloc_stats(in req, in r)
+        && !define_zeroed_data(
+            inout m,
+            in ALLOC_STATS_SYMBOL,
+            true,
+            ALLOC_STATS_WORDS *% STATS_WORD_BYTES
+        )
     {
         return module_failure(in m, in GLUE_FAILED);
     }

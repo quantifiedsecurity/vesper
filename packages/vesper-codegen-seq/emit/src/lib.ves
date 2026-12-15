@@ -9,6 +9,9 @@ use @vesper/cranelift-native::api::{
     seal_all_blocks, seal_block, sig_new, sig_param, sig_return, switch_to_block, trap_user, ty_i64,
     unsigned_product, vals1, vals2, vals3, Module, Builder
 };
+use @vesper/codegen-numeric::alloc_stats::{
+    alloc_stats_allocated, alloc_stats_freed, alloc_stats_of, alloc_stats_reallocated
+};
 // @vesper/codegen-seq-emit: native emission of sequences, bytes and
 // strings (self-hosting SH4 lane 9, #1283, part 2).
 //
@@ -69,6 +72,9 @@ copy struct Rt {
     realloc: FuncId,
     fault: FuncId,
     live: Option[DataId],
+    // The cumulative counters of `vesper build --lib --alloc-stats`, when
+    // the request declared them (@vesper/codegen-numeric alloc_stats.ves).
+    stats: Option[DataId],
     empty: DataId,
     inline_bytes: i64,
     new_inline_bytes: i64,
@@ -271,6 +277,7 @@ fn buffer(inout b: Builder, inout m: Module, rt: Rt, bytes: Value) -> Value {
     let block = call1(inout b, inout m, rt.malloc, in args.as_slice());
     non_null(inout b, inout m, rt, block);
     count(inout b, in m, rt, 1);
+    alloc_stats_allocated(inout b, in m, rt.stats, total);
     ins_iadd_imm(inout b, block, rt.prefix)
 }
 
@@ -340,6 +347,7 @@ fn define_new(inout m: Module, rt: Rt, id: FuncId) -> bool {
     let header = call1(inout b, inout m, rt.malloc, in args.as_slice());
     non_null(inout b, inout m, rt, header);
     count(inout b, in m, rt, 1);
+    alloc_stats_allocated(inout b, in m, rt.stats, header_bytes);
     let zero = iconst(inout b, 0);
     ins_store(inout b, PLAIN, zero, header, LEN);
     ins_store(inout b, PLAIN, cap, header, CAP);
@@ -386,6 +394,7 @@ fn define_make(inout m: Module, rt: Rt, id: FuncId, new: FuncId) -> bool {
     let header = call1(inout b, inout m, rt.malloc, in args.as_slice());
     non_null(inout b, inout m, rt, header);
     count(inout b, in m, rt, 1);
+    alloc_stats_allocated(inout b, in m, rt.stats, total);
     let zero = iconst(inout b, 0);
     let data = ins_iadd_imm(inout b, header, rt.header);
     ins_store(inout b, PLAIN, zero, header, LEN);
@@ -450,6 +459,7 @@ fn define_grow(inout m: Module, rt: Rt, id: FuncId, make: FuncId, memcpy: FuncId
     let args = vals2(base, total);
     let resized = call1(inout b, inout m, rt.realloc, in args.as_slice());
     non_null(inout b, inout m, rt, resized);
+    alloc_stats_reallocated(inout b, in m, rt.stats, total);
     let resized = ins_iadd_imm(inout b, resized, rt.prefix);
     let to_join = vals1(resized);
     ins_jump(inout b, joined, in to_join.as_slice());
@@ -505,11 +515,13 @@ fn define_free(inout m: Module, rt: Rt, id: FuncId, free: FuncId) -> bool {
     let args = vals1(base);
     call(inout b, inout m, free, in args.as_slice());
     count(inout b, in m, rt, -1);
+    alloc_stats_freed(inout b, in m, rt.stats);
     ins_jump0(inout b, done);
     switch_to_block(inout b, done);
     let args = vals1(header);
     call(inout b, inout m, free, in args.as_slice());
     count(inout b, in m, rt, -1);
+    alloc_stats_freed(inout b, in m, rt.stats);
     let zero = iconst(inout b, 0);
     ret(inout b, zero);
     finish(inout m, id, sink b)
@@ -536,6 +548,7 @@ fn define_release_str(inout m: Module, rt: Rt, id: FuncId, free: FuncId) -> bool
     let args = vals1(base);
     call(inout b, inout m, free, in args.as_slice());
     count(inout b, in m, rt, -1);
+    alloc_stats_freed(inout b, in m, rt.stats);
     ins_jump0(inout b, done);
     switch_to_block(inout b, done);
     let zero = iconst(inout b, 0);
@@ -563,6 +576,7 @@ fn runtime_arg(in args: Slice[u64], k: u64) -> u64 {
 pub fn define_seq_runtime(inout m: Module, in args: Slice[u64]) -> bool {
     let windows = runtime_arg(in args, ARG_WINDOWS) != 0;
     let live = module_get_data(inout m, in "vesper_seq_live".as_bytes());
+    let stats = alloc_stats_of(inout m);
     let empty = declare_data(inout m, in "vesper_seq_empty".as_bytes(), linkage_local(), false);
     let header = wrapping_i64(runtime_arg(in args, ARG_HEADER_BYTES));
     let mut empty_header = match data_new() {
@@ -585,6 +599,7 @@ pub fn define_seq_runtime(inout m: Module, in args: Slice[u64]) -> bool {
         malloc: malloc,
         realloc: realloc,
         fault: fault,
+        stats: stats,
         live: live,
         empty: empty,
         inline_bytes: wrapping_i64(runtime_arg(in args, ARG_INLINE_BYTES)),

@@ -1,0 +1,99 @@
+// The cumulative allocation counters of a library built with
+// `vesper build --lib --alloc-stats` (#7866).
+//
+// The sequence and box runtimes keep one net count of live blocks
+// (`vesper_seq_live`, `vesper_box_live`), which cannot tell a window that
+// allocates and frees from one that does nothing. `vesper bench
+// --expect-zero-alloc` needs every allocation, so a module that declares the
+// data symbol `vesper_alloc_stats` makes each runtime add to four words of
+// it: allocations, reallocations, frees and the bytes requested by the first
+// two (the counts `vesper-bench-pmu`'s counting allocator kept in Rust). A
+// module without the symbol gets no extra instruction.
+//
+// The symbol is exported, so a host finds it with `dlsym` and reads the
+// words before and after a window.
+
+use @vesper/cranelift-native::api::{
+    import_data, ins_atomic_rmw, ins_iadd_imm, ins_iconst, ins_symbol_value, mem_trusted,
+    module_get_data, ty_i64, Builder, DataId, Module, Value
+};
+
+// The data symbol a host reads.
+pub const ALLOC_STATS_SYMBOL: Str = "vesper_alloc_stats";
+// The words of the symbol, in order.
+pub const SLOT_ALLOCATIONS: u64 = 0;
+pub const SLOT_REALLOCATIONS: u64 = 1;
+pub const SLOT_FREES: u64 = 2;
+pub const SLOT_BYTES: u64 = 3;
+pub const ALLOC_STATS_WORDS: u64 = 4;
+// One word's size in bytes.
+pub const STATS_WORD_BYTES: u64 = 8;
+// `AtomicRmwOp::Add` in the shim's codes.
+const ATOMIC_ADD: u32 = 1;
+
+// The module's counters, when the request declared them.
+pub fn alloc_stats_of(inout module: Module) -> Option[DataId] {
+    module_get_data(inout module, in ALLOC_STATS_SYMBOL.as_bytes())
+}
+
+// Add `amount` to the word `slot` of `stats`, when the module has them.
+pub fn alloc_stats_add(
+    inout builder: Builder,
+    in module: Module,
+    stats: Option[DataId],
+    slot: u64,
+    amount: Value
+) {
+    let data = match stats {
+        Some(data) => data,
+        None => return,
+    };
+    let global = import_data(inout builder, in module, data);
+    let base = ins_symbol_value(inout builder, ty_i64(), global);
+    let address = ins_iadd_imm(inout builder, base, wrapping_i64(slot *% STATS_WORD_BYTES));
+    ins_atomic_rmw(inout builder, ATOMIC_ADD, ty_i64(), mem_trusted(), address, amount);
+}
+
+// Add the constant `amount` to the word `slot` of `stats`.
+pub fn alloc_stats_add_const(
+    inout builder: Builder,
+    in module: Module,
+    stats: Option[DataId],
+    slot: u64,
+    amount: i64
+) {
+    match stats {
+        Some(_) => {
+            let k = ins_iconst(inout builder, ty_i64(), amount);
+            alloc_stats_add(inout builder, in module, stats, slot, k);
+        },
+        None => {},
+    }
+}
+
+// One allocation of `bytes` bytes: the allocation count and the bytes.
+pub fn alloc_stats_allocated(
+    inout builder: Builder,
+    in module: Module,
+    stats: Option[DataId],
+    bytes: Value
+) {
+    alloc_stats_add_const(inout builder, in module, stats, SLOT_ALLOCATIONS, 1);
+    alloc_stats_add(inout builder, in module, stats, SLOT_BYTES, bytes);
+}
+
+// One reallocation to `bytes` bytes.
+pub fn alloc_stats_reallocated(
+    inout builder: Builder,
+    in module: Module,
+    stats: Option[DataId],
+    bytes: Value
+) {
+    alloc_stats_add_const(inout builder, in module, stats, SLOT_REALLOCATIONS, 1);
+    alloc_stats_add(inout builder, in module, stats, SLOT_BYTES, bytes);
+}
+
+// One free.
+pub fn alloc_stats_freed(inout builder: Builder, in module: Module, stats: Option[DataId]) {
+    alloc_stats_add_const(inout builder, in module, stats, SLOT_FREES, 1);
+}
