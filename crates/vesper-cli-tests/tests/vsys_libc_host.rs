@@ -85,8 +85,6 @@ fn jit_and_run_bind_libc_from_the_process() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn a_dynamic_library_that_does_not_load_is_refused() {
     let t = package("refuse", "vesper_no_such_library");
     let out = vesper("jit", &t);

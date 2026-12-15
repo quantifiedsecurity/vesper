@@ -315,8 +315,6 @@ fn prop_must_be_small(x: i64) -> bool {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn anvil_mutation_gate_replays_property_tests() {
     // A property-only suite: before property replay, every well-typed
     // mutant of `max_of` survived because no test ran against it.

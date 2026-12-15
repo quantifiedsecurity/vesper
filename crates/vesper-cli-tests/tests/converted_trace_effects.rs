@@ -101,8 +101,6 @@ fn generic_function_escapes_span() {
 
 /// From `generic_and_blanket_escapes_are_rejected`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn blanket_telemetrable_impl() {
     rejects(
         r#"impl [T] Telemetrable for T { fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::NoAttr } }
@@ -202,8 +200,6 @@ fn return_pattern_destructures_span() {
 
 /// From `review_cases_spans_through_places_labels_closures_and_return_patterns`.
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn generic_impl_overlaps_named_model() {
     rejects(
         r#"copy struct Box[T: mod copy] { v: T }

@@ -173,8 +173,6 @@ fn cli_reports_a_dependency_error_at_its_file() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn jit_refuses_a_library_it_cannot_load() {
     let t = Temp::new("nohost");
     let app = probe_graph(&t, "vsys = [\"sys/probe.vsys\"]");

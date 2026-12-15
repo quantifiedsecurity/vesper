@@ -594,8 +594,6 @@ fn mutation_gate_replays_tests_against_a_dependency() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn mutation_gate_validates_baseline_with_same_fuel_and_engine() {
     let source = r#"
 fn unused_helper() -> bool {
