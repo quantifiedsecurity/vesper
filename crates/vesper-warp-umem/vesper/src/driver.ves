@@ -1,18 +1,33 @@
+use self::types::{
+    UmemConfig, XdpDesc, DescError, RxRejected, LeaseMark, DriverLoc, DriverCensus, DriverStats,
+    CompletionReport, RetireOutcome, SoftNicMode, Fault, DeliverOutcome, SoftNicStats,
+    SoftStepReport, KernelCensus, PortError
+};
+use self::util::{max_packet_number_exclusive, at, filled, min32, shl, shr};
+use self::config::{config_error, chunk_base};
+use self::ring::ring_peek;
+use self::soft::{
+    nic_note, T_HARVEST, T_HARVEST_REJECT, T_RECYCLE, T_REJECT_TO_FREE, T_RECYCLE_TO_FREE,
+    T_TURN_AROUND, T_ALLOC_TX, T_ABANDON_TX, T_SUBMIT, T_COMPLETE_LEASED, T_COMPLETE_RETIRED,
+    T_COMPLETE_LEAKED, T_RETIRE, T_REPLENISH, T_LEAK_RX, T_LEAK_TX, T_LEAK_IN_FLIGHT, fault_word,
+    Nic, nic_make, nic_step, nic_deliver
+};
+
 // ---------------------------------------------------------------------------
 // The device handle: the software NIC and, once attached, the
 // application-side driver (src/driver.rs). Locations are codes:
 
-const L_FREE: u64 = 0;
-const L_FILL_POSTED: u64 = 1;
-const L_APP_RX: u64 = 2;
-const L_APP_TX: u64 = 3;
-const L_TX_LIVE: u64 = 4;
-const L_TX_RETIRED: u64 = 5;
-const L_TX_LEAKED: u64 = 6;
-const L_IN_FLIGHT: u64 = 7;
-const L_LEAKED: u64 = 8;
+pub const L_FREE: u64 = 0;
+pub const L_FILL_POSTED: u64 = 1;
+pub const L_APP_RX: u64 = 2;
+pub const L_APP_TX: u64 = 3;
+pub const L_TX_LIVE: u64 = 4;
+pub const L_TX_RETIRED: u64 = 5;
+pub const L_TX_LEAKED: u64 = 6;
+pub const L_IN_FLIGHT: u64 = 7;
+pub const L_LEAKED: u64 = 8;
 
-fn loc_of(code: u64) -> DriverLoc {
+pub fn loc_of(code: u64) -> DriverLoc {
     if code == L_FREE {
         return DriverLoc::Free;
     }
@@ -68,7 +83,7 @@ fn no_driver_stats() -> DriverStats {
     }
 }
 
-struct Device {
+pub struct Device {
     nic: Nic,
     attached: bool,
     table: ChunkSeq[u64],
@@ -85,10 +100,27 @@ struct Device {
 }
 
 fn bump(c: u32, up: bool) -> u32 {
-    if up {
-        wrapping_add(c, 1)
+    if up { c +% 1 } else { c -% 1 }
+}
+
+fn count(inout d.{census}: Device, code: u64, up: bool) {
+    if code == L_FREE {
+        d.census.free = bump(d.census.free, up);
+    } else if code == L_FILL_POSTED {
+        d.census.fill_posted = bump(d.census.fill_posted, up);
+    } else if code == L_APP_RX {
+        d.census.app_rx = bump(d.census.app_rx, up);
+    } else if code == L_APP_TX {
+        d.census.app_tx = bump(d.census.app_tx, up);
+    } else if code == L_IN_FLIGHT {
+        d.census.in_flight = bump(d.census.in_flight, up);
+    } else if code == L_LEAKED {
+        d.census.leaked = bump(d.census.leaked, up);
     } else {
-        wrapping_sub(c, 1)
+        d.census.tx_posted = bump(d.census.tx_posted, up);
+        if code == L_TX_LIVE {
+            d.census.tx_posted_leased = bump(d.census.tx_posted_leased, up);
+        }
     }
 }
 
@@ -97,33 +129,12 @@ impl Device {
         at(in self.table, widen_u64(chunk))
     }
 
-    fn count(inout self, code: u64, up: bool) {
-        if code == L_FREE {
-            self.census.free = bump(self.census.free, up);
-        } else if code == L_FILL_POSTED {
-            self.census.fill_posted = bump(self.census.fill_posted, up);
-        } else if code == L_APP_RX {
-            self.census.app_rx = bump(self.census.app_rx, up);
-        } else if code == L_APP_TX {
-            self.census.app_tx = bump(self.census.app_tx, up);
-        } else if code == L_IN_FLIGHT {
-            self.census.in_flight = bump(self.census.in_flight, up);
-        } else if code == L_LEAKED {
-            self.census.leaked = bump(self.census.leaked, up);
-        } else {
-            self.census.tx_posted = bump(self.census.tx_posted, up);
-            if code == L_TX_LIVE {
-                self.census.tx_posted_leased = bump(self.census.tx_posted_leased, up);
-            }
-        }
-    }
-
     // Counts are bounded by frame_count <= 2^20, so they never wrap.
     fn set_loc(inout self, chunk: u32, to: u64) {
         let from = self.loc(chunk);
         self.table.try_set(widen_u64(chunk), to);
-        self.count(from, false);
-        self.count(to, true);
+        count(inout self, from, false);
+        count(inout self, to, true);
     }
 
     fn base(in self, chunk: u32) -> u64 {
@@ -132,7 +143,7 @@ impl Device {
 
     fn check_loc(in self, chunk: u32, expected: u64) -> Option[PortError] {
         if chunk >= self.nic.config.frame_count || self.loc(chunk) != expected {
-            return Option::Some(PortError::WrongLocation { chunk: chunk });
+            return Option::Some(PortError::WrongLocation { chunk });
         }
         Option::None
     }
@@ -142,17 +153,13 @@ impl Device {
         let headroom = self.nic.config.headroom;
         let frame_size = self.nic.config.frame_size;
         if offset < headroom {
-            return Option::Some(PortError::HeadroomOverlap { offset: offset, headroom: headroom });
+            return Option::Some(PortError::HeadroomOverlap { offset, headroom });
         }
-        let end = wrapping_add(widen_u64(offset), widen_u64(len));
+        let end = widen_u64(offset) +% widen_u64(len);
         if len > 0 && end <= widen_u64(frame_size) {
             return Option::None;
         }
-        Option::Some(PortError::LengthOutOfFrame {
-            offset: offset,
-            len: len,
-            frame_size: frame_size
-        })
+        Option::Some(PortError::LengthOutOfFrame { offset, len, frame_size })
     }
 
     // Posts a kernel-bound chunk to the fill ring; falls back to the free
@@ -161,18 +168,18 @@ impl Device {
         let base = self.base(chunk);
         if self.nic.fill.push_a(base) {
             self.set_loc(chunk, L_FILL_POSTED);
-            self.nic.note(ok, chunk);
+            nic_note(inout self.nic, ok, chunk);
         } else {
             self.set_loc(chunk, L_FREE);
             self.free.push(chunk);
-            self.nic.note(fallback, chunk);
+            nic_note(inout self.nic, fallback, chunk);
         }
     }
 
     fn release_to_free(inout self, chunk: u32, kind: u64) {
         self.set_loc(chunk, L_FREE);
         self.free.push(chunk);
-        self.nic.note(kind, chunk);
+        nic_note(inout self.nic, kind, chunk);
     }
 
     // Classifies an rx descriptor: `(chunk, offset, len)`, or the reason
@@ -184,7 +191,7 @@ impl Device {
         }
         let chunk = wrapping_u32(shr(d.addr, self.nic.shift));
         if self.loc(chunk) != L_FILL_POSTED {
-            return Result::Err((DescError::NotKernelOwned { chunk: chunk }, Option::None));
+            return Result::Err((DescError::NotKernelOwned { chunk }, Option::None));
         }
         let offset = wrapping_u32(d.addr & self.nic.frame_mask());
         if d.options != 0 {
@@ -197,19 +204,16 @@ impl Device {
         }
         if offset < c.headroom {
             return Result::Err(
-                (
-                    DescError::HeadroomOverlap { offset: offset, headroom: c.headroom },
-                    Option::Some(chunk)
-                )
+                (DescError::HeadroomOverlap { offset, headroom: c.headroom }, Option::Some(chunk))
             );
         }
-        let end = wrapping_add(widen_u64(offset), widen_u64(d.len));
+        let end = widen_u64(offset) +% widen_u64(d.len);
         if end <= widen_u64(c.frame_size) {
             return Result::Ok((chunk, offset, d.len));
         }
         Result::Err(
             (
-                DescError::OverLength { offset: offset, len: d.len, frame_size: c.frame_size },
+                DescError::OverLength { offset, len: d.len, frame_size: c.frame_size },
                 Option::Some(chunk)
             )
         )
@@ -222,7 +226,7 @@ impl Device {
 pub fn soft_nic_new(config: UmemConfig, mode: SoftNicMode) -> Device eff [Fail[PortError]] {
     match nic_make(config, mode) {
         Result::Ok(nic) => Device {
-            nic: nic,
+            nic,
             attached: false,
             table: ChunkSeq::new[u64](),
             census: no_census(),
@@ -236,7 +240,7 @@ pub fn soft_nic_new(config: UmemConfig, mode: SoftNicMode) -> Device eff [Fail[P
     }
 }
 
-pub fn device_enable_trace(inout d: Device) {
+pub fn device_enable_trace(inout d.{nic.tracing}: Device) {
     d.nic.tracing = true;
 }
 
@@ -247,7 +251,7 @@ pub fn device_trace(in d: Device) -> ChunkSeq[u64] {
     r#out
 }
 
-pub fn device_take_trace(inout d: Device) -> ChunkSeq[u64] {
+pub fn device_take_trace(inout d.{nic.trace}: Device) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     swap(inout r#out, inout d.nic.trace);
     r#out
@@ -261,13 +265,16 @@ pub fn device_mode(in d: Device) -> SoftNicMode {
     d.nic.mode
 }
 
-pub fn device_queue_ingress(inout d: Device, in packet: Slice[u8]) {
+pub fn device_queue_ingress(
+    inout d.{nic.ingress, nic.ingress_len, nic.ingress_start}: Device,
+    in packet: Slice[u8]
+) {
     d.nic.ingress_start.push(d.nic.ingress.len());
     d.nic.ingress_len.push(packet.len());
     d.nic.ingress.extend(in packet);
 }
 
-pub fn device_inject(inout d: Device, f: Fault) {
+pub fn device_inject(inout d.{nic.faults}: Device, f: Fault) {
     d.nic.faults.push(fault_word(f));
 }
 
@@ -276,7 +283,7 @@ pub fn device_pending_faults(in d: Device) -> u64 {
 }
 
 pub fn device_deliver(
-    inout d: Device,
+    inout d.{nic}: Device,
     inout mem: Slice[u8],
     in packet: Slice[u8]
 ) -> DeliverOutcome {
@@ -284,7 +291,7 @@ pub fn device_deliver(
 }
 
 pub fn device_step(
-    inout d: Device,
+    inout d.{nic}: Device,
     inout mem: Slice[u8],
     fill_batch: u32,
     tx_batch: u32,
@@ -338,7 +345,7 @@ fn kernel_chunks(in n: Nic) -> ChunkSeq[u64] {
             Option::Some(c) => r#out.push(shl(7, 32) | widen_u64(c)),
             Option::None => (),
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     for i in 0..widen_u64(n.completion.len()) {
         match n.chunk_of(n.completion.committed_a(wrapping_u32(i))) {
@@ -353,9 +360,12 @@ fn kernel_chunks(in n: Nic) -> ChunkSeq[u64] {
 // The driver (`Xsk`, `XdpNic`).
 
 // `Xsk::new`: the config must be valid and match the device.
-pub fn xsk_attach(inout d: Device, config: UmemConfig) -> Option[PortError] {
+pub fn xsk_attach(
+    inout d.{attached, census, free, stats, table, nic.config}: Device,
+    config: UmemConfig
+) -> Option[PortError] {
     match config_error(config) {
-        Option::Some(code) => return Option::Some(PortError::InvalidConfig(code)),
+        Option::Some(code) => return Option::Some(PortError::InvalidUmemConfig(code)),
         Option::None => (),
     }
     let n = d.nic.config;
@@ -367,7 +377,7 @@ pub fn xsk_attach(inout d: Device, config: UmemConfig) -> Option[PortError] {
         && config.tx_size == n.tx_size
         && config.completion_size == n.completion_size;
     if !same {
-        return Option::Some(PortError::InvalidConfig(6));
+        return Option::Some(PortError::InvalidUmemConfig(6));
     }
     let frames = widen_u64(config.frame_count);
     d.table = filled(frames, L_FREE);
@@ -380,7 +390,7 @@ pub fn xsk_attach(inout d: Device, config: UmemConfig) -> Option[PortError] {
         if i == 0 {
             break;
         }
-        i = wrapping_sub(i, 1);
+        i = i -% 1;
         free.push(wrapping_u32(i));
     }
     d.free = free;
@@ -431,12 +441,12 @@ pub fn xsk_reconcile(inout d: Device, in leaked: Slice[u32]) {
         } else if here == L_TX_LIVE {
             // Still on the kernel side; quarantined when it completes.
             d.set_loc(chunk, L_TX_LEAKED);
-            d.stats.leaks_detected = wrapping_add(d.stats.leaks_detected, 1);
+            d.stats.leaks_detected = d.stats.leaks_detected +% 1;
         }
         if leak {
             d.set_loc(chunk, L_LEAKED);
-            d.stats.leaks_detected = wrapping_add(d.stats.leaks_detected, 1);
-            d.nic.note(kind, chunk);
+            d.stats.leaks_detected = d.stats.leaks_detected +% 1;
+            nic_note(inout d.nic, kind, chunk);
         }
     }
 }
@@ -462,9 +472,9 @@ pub fn xsk_replenish_fill(inout d: Device, max: u32) -> u32 {
             Option::None => break,
         };
         let base = d.base(chunk);
-        d.nic.fill.write_a(wrapping_add(first, wrapping_u32(i)), base);
+        d.nic.fill.write_a(first +% wrapping_u32(i), base);
         d.set_loc(chunk, L_FILL_POSTED);
-        d.nic.note(T_REPLENISH, chunk);
+        nic_note(inout d.nic, T_REPLENISH, chunk);
     }
     d.nic.fill.submit(n);
     n
@@ -486,10 +496,10 @@ pub fn xsk_alloc_tx(
         Option::Some(c) => c,
         Option::None => return Result::Err(PortError::NoFreeFrame),
     };
-    let addr = wrapping_add(d.base(chunk), widen_u64(headroom));
-    mem.try_fill(addr, wrapping_add(addr, widen_u64(len)), 0);
+    let addr = d.base(chunk) +% widen_u64(headroom);
+    mem.try_fill(addr, addr +% widen_u64(len), 0);
     d.set_loc(chunk, L_APP_TX);
-    d.nic.note(T_ALLOC_TX, chunk);
+    nic_note(inout d.nic, T_ALLOC_TX, chunk);
     Result::Ok((chunk, headroom))
 }
 
@@ -512,7 +522,7 @@ pub fn xsk_frame_addr(
 ) -> Result[u64, PortError] {
     match d.check_loc(chunk, expected) {
         Option::Some(e) => Result::Err(e),
-        Option::None => Result::Ok(wrapping_add(d.base(chunk), widen_u64(offset))),
+        Option::None => Result::Ok(d.base(chunk) +% widen_u64(offset)),
     }
 }
 
@@ -537,16 +547,16 @@ pub fn xsk_turn_around(
     }
     let base = d.base(chunk);
     let new_start = widen_u64(data_offset);
-    let new_end = wrapping_add(new_start, widen_u64(tx_len));
+    let new_end = new_start +% widen_u64(tx_len);
     let old_start = widen_u64(old_off);
-    let old_end = wrapping_add(old_start, widen_u64(old_len));
+    let old_end = old_start +% widen_u64(old_len);
     let lo_end = if new_end < old_start {
         new_end
     } else {
         old_start
     };
     if new_start < lo_end {
-        mem.try_fill(wrapping_add(base, new_start), wrapping_add(base, lo_end), 0);
+        mem.try_fill(base +% new_start, base +% lo_end, 0);
     }
     let hi_start = if new_start > old_end {
         new_start
@@ -554,10 +564,10 @@ pub fn xsk_turn_around(
         old_end
     };
     if hi_start < new_end {
-        mem.try_fill(wrapping_add(base, hi_start), wrapping_add(base, new_end), 0);
+        mem.try_fill(base +% hi_start, base +% new_end, 0);
     }
     d.set_loc(chunk, L_APP_TX);
-    d.nic.note(T_TURN_AROUND, chunk);
+    nic_note(inout d.nic, T_TURN_AROUND, chunk);
     Option::None
 }
 
@@ -570,22 +580,22 @@ pub fn xsk_harvest_rx(inout d: Device) -> Result[Option[(u32, u32, u32)], RxReje
     match d.classify_rx(desc) {
         Result::Ok((chunk, offset, len)) => {
             d.set_loc(chunk, L_APP_RX);
-            d.nic.note(T_HARVEST, chunk);
-            d.stats.rx_harvested = wrapping_add(d.stats.rx_harvested, 1);
+            nic_note(inout d.nic, T_HARVEST, chunk);
+            d.stats.rx_harvested = d.stats.rx_harvested +% 1;
             Result::Ok(Option::Some((chunk, offset, len)))
         },
         Result::Err((reason, chunk)) => {
-            d.stats.rx_rejected = wrapping_add(d.stats.rx_rejected, 1);
+            d.stats.rx_rejected = d.stats.rx_rejected +% 1;
             let mut recycled = false;
             match chunk {
                 Option::Some(c) => {
-                    d.stats.rx_rejected_recycled = wrapping_add(d.stats.rx_rejected_recycled, 1);
+                    d.stats.rx_rejected_recycled = d.stats.rx_rejected_recycled +% 1;
                     d.post_fill(c, T_HARVEST_REJECT, T_REJECT_TO_FREE);
                     recycled = true;
                 },
                 Option::None => (),
             }
-            Result::Err(RxRejected { reason: reason, chunk: chunk, recycled: recycled })
+            Result::Err(RxRejected { reason, chunk, recycled })
         },
     }
 }
@@ -612,54 +622,50 @@ pub fn xsk_submit(
         Option::None => (),
     }
     if pkt_num_full >= max_packet_number_exclusive() {
-        return Option::Some(PortError::PacketNumberOutOfRange { pn: pkt_num_full });
+        return Option::Some(PortError::TxPacketNumberOutOfRange { pn: pkt_num_full });
     }
-    let desc = XdpDesc {
-        addr: wrapping_add(d.base(chunk), widen_u64(offset)),
-        len: len,
-        options: 0
-    };
+    let desc = XdpDesc { addr: d.base(chunk) +% widen_u64(offset), len, options: 0 };
     if !d.nic.tx.push_desc(desc) {
-        d.stats.tx_ring_full = wrapping_add(d.stats.tx_ring_full, 1);
+        d.stats.tx_ring_full = d.stats.tx_ring_full +% 1;
         return Option::Some(PortError::TxRingFull);
     }
     d.set_loc(chunk, L_TX_LIVE);
-    d.nic.note(T_SUBMIT, chunk);
-    d.stats.tx_submitted = wrapping_add(d.stats.tx_submitted, 1);
+    nic_note(inout d.nic, T_SUBMIT, chunk);
+    d.stats.tx_submitted = d.stats.tx_submitted +% 1;
     // The software NIC needs no wake.
     Option::None
 }
 
 pub fn xsk_harvest_completions(inout d: Device, max: u32) -> CompletionReport {
     let mut report = CompletionReport { completed_leased: 0, freed: 0, leaked: 0, invalid: 0 };
-    let (count, first) = d.nic.completion.peek(max);
+    let (count, first) = ring_peek(inout d.nic.completion, max);
     for i in 0..widen_u64(count) {
-        let addr = d.nic.completion.slot_a(wrapping_add(first, wrapping_u32(i)));
+        let addr = d.nic.completion.slot_a(first +% wrapping_u32(i));
         let mut valid = false;
         if addr < d.nic.umem_len {
             let chunk = wrapping_u32(shr(addr, d.nic.shift));
             let here = d.loc(chunk);
             if here == L_TX_LIVE {
                 d.set_loc(chunk, L_IN_FLIGHT);
-                d.nic.note(T_COMPLETE_LEASED, chunk);
-                report.completed_leased = wrapping_add(report.completed_leased, 1);
+                nic_note(inout d.nic, T_COMPLETE_LEASED, chunk);
+                report.completed_leased = report.completed_leased +% 1;
                 valid = true;
             } else if here == L_TX_RETIRED {
                 d.release_to_free(chunk, T_COMPLETE_RETIRED);
-                report.freed = wrapping_add(report.freed, 1);
+                report.freed = report.freed +% 1;
                 valid = true;
             } else if here == L_TX_LEAKED {
                 d.set_loc(chunk, L_LEAKED);
-                d.nic.note(T_COMPLETE_LEAKED, chunk);
-                report.leaked = wrapping_add(report.leaked, 1);
+                nic_note(inout d.nic, T_COMPLETE_LEAKED, chunk);
+                report.leaked = report.leaked +% 1;
                 valid = true;
             }
         }
         if valid {
-            d.stats.completions = wrapping_add(d.stats.completions, 1);
+            d.stats.completions = d.stats.completions +% 1;
         } else {
-            d.stats.completions_invalid = wrapping_add(d.stats.completions_invalid, 1);
-            report.invalid = wrapping_add(report.invalid, 1);
+            d.stats.completions_invalid = d.stats.completions_invalid +% 1;
+            report.invalid = report.invalid +% 1;
         }
     }
     if count > 0 {
@@ -673,14 +679,14 @@ pub fn xsk_retire(inout d: Device, chunk: u32) -> Result[RetireOutcome, PortErro
         let here = d.loc(chunk);
         if here == L_IN_FLIGHT {
             d.release_to_free(chunk, T_RETIRE);
-            d.stats.retired = wrapping_add(d.stats.retired, 1);
+            d.stats.retired = d.stats.retired +% 1;
             return Result::Ok(RetireOutcome::Freed);
         }
         if here == L_TX_LIVE {
             d.set_loc(chunk, L_TX_RETIRED);
-            d.stats.retired = wrapping_add(d.stats.retired, 1);
+            d.stats.retired = d.stats.retired +% 1;
             return Result::Ok(RetireOutcome::AwaitingCompletion);
         }
     }
-    Result::Err(PortError::WrongLocation { chunk: chunk })
+    Result::Err(PortError::WrongLocation { chunk })
 }

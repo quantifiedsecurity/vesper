@@ -25,11 +25,11 @@ impl Abi for crate::AuditError {
                 Abi::put(f1, &mut out[2..]);
                 Abi::put(f2, &mut out[3..]);
             }
-            crate::AuditError::Duplicate { chunk: f0 } => {
+            crate::AuditError::DuplicateChunk { chunk: f0 } => {
                 out[0] = 3;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::AuditError::Missing { chunk: f0 } => {
+            crate::AuditError::MissingChunk { chunk: f0 } => {
                 out[0] = 4;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -46,8 +46,8 @@ impl Abi for crate::AuditError {
             0 => crate::AuditError::TotalMismatch { expected: Abi::get(&words[1..]), actual: Abi::get(&words[2..]) },
             1 => crate::AuditError::Leaked { count: Abi::get(&words[1..]), first_chunk: Abi::get(&words[2..]) },
             2 => crate::AuditError::SideMismatch { side: Abi::get(&words[1..]), driver: Abi::get(&words[2..]), device: Abi::get(&words[3..]) },
-            3 => crate::AuditError::Duplicate { chunk: Abi::get(&words[1..]) },
-            4 => crate::AuditError::Missing { chunk: Abi::get(&words[1..]) },
+            3 => crate::AuditError::DuplicateChunk { chunk: Abi::get(&words[1..]) },
+            4 => crate::AuditError::MissingChunk { chunk: Abi::get(&words[1..]) },
             5 => crate::AuditError::Misplaced { chunk: Abi::get(&words[1..]), device: Abi::get(&words[2..]), driver: Abi::get(&words[3..]) },
             tag => panic!("invalid AuditError tag {tag} from Vesper"),
         }
@@ -329,7 +329,7 @@ impl Abi for crate::PortError {
     const WORDS: usize = 4;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::PortError::InvalidConfig(f0) => {
+            crate::PortError::InvalidUmemConfig(f0) => {
                 out[0] = 0;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -354,7 +354,7 @@ impl Abi for crate::PortError {
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
             }
-            crate::PortError::PacketNumberOutOfRange { pn: f0 } => {
+            crate::PortError::TxPacketNumberOutOfRange { pn: f0 } => {
                 out[0] = 6;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -366,13 +366,13 @@ impl Abi for crate::PortError {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::PortError::InvalidConfig(Abi::get(&words[1..])),
+            0 => crate::PortError::InvalidUmemConfig(Abi::get(&words[1..])),
             1 => crate::PortError::WrongLocation { chunk: Abi::get(&words[1..]) },
             2 => crate::PortError::TxRingFull,
             3 => crate::PortError::NoFreeFrame,
             4 => crate::PortError::LengthOutOfFrame { offset: Abi::get(&words[1..]), len: Abi::get(&words[2..]), frame_size: Abi::get(&words[3..]) },
             5 => crate::PortError::HeadroomOverlap { offset: Abi::get(&words[1..]), headroom: Abi::get(&words[2..]) },
-            6 => crate::PortError::PacketNumberOutOfRange { pn: Abi::get(&words[1..]) },
+            6 => crate::PortError::TxPacketNumberOutOfRange { pn: Abi::get(&words[1..]) },
             7 => crate::PortError::Ring(Abi::get(&words[1..])),
             tag => panic!("invalid PortError tag {tag} from Vesper"),
         }

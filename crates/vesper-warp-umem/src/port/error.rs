@@ -11,10 +11,10 @@ use crate::driver::DriverLoc;
 use crate::error::{RingError, UmemError};
 use crate::trace::{FREE_LIST_SIDE, KERNEL_RX_SIDE, KERNEL_TX_SIDE, LOCATIONS, Location};
 
-/// `UmemError` with `InvalidConfig` as a message code ([`config_message`]).
+/// `UmemError` with `InvalidUmemConfig` as a message code ([`config_message`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortError {
-    InvalidConfig(u32),
+    InvalidUmemConfig(u32),
     WrongLocation {
         chunk: u32,
     },
@@ -29,7 +29,7 @@ pub enum PortError {
         offset: u32,
         headroom: u32,
     },
-    PacketNumberOutOfRange {
+    TxPacketNumberOutOfRange {
         pn: u64,
     },
     Ring(RingError),
@@ -67,10 +67,10 @@ pub enum AuditError {
         driver: u32,
         device: u32,
     },
-    Duplicate {
+    DuplicateChunk {
         chunk: u32,
     },
-    Missing {
+    MissingChunk {
         chunk: u32,
     },
     Misplaced {
@@ -106,7 +106,7 @@ pub(crate) fn config_message(code: u32) -> &'static str {
 impl From<PortError> for UmemError {
     fn from(e: PortError) -> Self {
         match e {
-            PortError::InvalidConfig(code) => UmemError::InvalidConfig(config_message(code)),
+            PortError::InvalidUmemConfig(code) => UmemError::InvalidConfig(config_message(code)),
             PortError::WrongLocation { chunk } => UmemError::WrongLocation { chunk },
             PortError::TxRingFull => UmemError::TxRingFull,
             PortError::NoFreeFrame => UmemError::NoFreeFrame,
@@ -122,7 +122,7 @@ impl From<PortError> for UmemError {
             PortError::HeadroomOverlap { offset, headroom } => {
                 UmemError::HeadroomOverlap { offset, headroom }
             }
-            PortError::PacketNumberOutOfRange { pn } => UmemError::PacketNumberOutOfRange { pn },
+            PortError::TxPacketNumberOutOfRange { pn } => UmemError::PacketNumberOutOfRange { pn },
             PortError::Ring(e) => UmemError::Ring(e),
         }
     }
@@ -166,8 +166,8 @@ impl From<AuditError> for ConservationError {
                 driver,
                 device,
             },
-            AuditError::Duplicate { chunk } => ConservationError::Duplicate { chunk },
-            AuditError::Missing { chunk } => ConservationError::Missing { chunk },
+            AuditError::DuplicateChunk { chunk } => ConservationError::Duplicate { chunk },
+            AuditError::MissingChunk { chunk } => ConservationError::Missing { chunk },
             AuditError::Misplaced {
                 chunk,
                 device,

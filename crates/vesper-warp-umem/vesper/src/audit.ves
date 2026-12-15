@@ -1,3 +1,11 @@
+use self::types::{LocationCounts, AuditError};
+use self::util::{at, at32, shr};
+use self::soft::{Nic};
+use self::driver::{
+    L_FREE, L_FILL_POSTED, L_APP_RX, L_APP_TX, L_TX_LIVE, L_TX_RETIRED, L_TX_LEAKED, L_IN_FLIGHT,
+    L_LEAKED, loc_of, Device
+};
+
 // ---------------------------------------------------------------------------
 // Conservation accounting (src/accounting.rs). Counts are an 11-element
 // sequence in `Location` order: free, fill, nicRx, rx, appRx, appTx, tx,
@@ -47,15 +55,15 @@ pub fn accounting_apply(inout counts: ChunkSeq[u32], kind: u32) -> bool {
     if have == 0 {
         return false;
     }
-    counts.try_set(from, wrapping_sub(have, 1));
-    counts.try_set(to, wrapping_add(at32(in counts, to), 1));
+    counts.try_set(from, have -% 1);
+    counts.try_set(to, at32(in counts, to) +% 1);
     true
 }
 
 fn sum(in counts: ChunkSeq[u32]) -> u64 {
     let mut s: u64 = 0;
     for i in 0..counts.len() {
-        s = wrapping_add(s, widen_u64(at32(in counts, i)));
+        s = s +% widen_u64(at32(in counts, i));
     }
     s
 }
@@ -64,7 +72,7 @@ fn sum(in counts: ChunkSeq[u32]) -> u64 {
 pub fn accounting_check(total: u32, in counts: ChunkSeq[u32]) -> Option[AuditError] {
     let actual = sum(in counts);
     if actual != widen_u64(total) {
-        return Option::Some(AuditError::TotalMismatch { expected: total, actual: actual });
+        return Option::Some(AuditError::TotalMismatch { expected: total, actual });
     }
     let leaked = at32(in counts, LOC_LEAKED);
     if leaked != 0 {
@@ -83,14 +91,14 @@ impl Device {
                 break;
             }
         }
-        AuditError::Leaked { count: count, first_chunk: first }
+        AuditError::Leaked { count, first_chunk: first }
     }
 
     fn pending_leaked(in self) -> u32 {
         let mut n: u32 = 0;
         for c in 0..widen_u64(self.nic.config.frame_count) {
             if at(in self.table, c) == L_TX_LEAKED {
-                n = wrapping_add(n, 1);
+                n = n +% 1;
             }
         }
         n
@@ -101,25 +109,18 @@ impl Device {
 pub fn xsk_audit_driver(in d: Device) -> Option[AuditError] {
     let total = d.nic.config.frame_count;
     let c = d.census;
-    let actual = wrapping_add(
-        wrapping_add(
-            wrapping_add(widen_u64(c.free), widen_u64(c.fill_posted)),
-            wrapping_add(widen_u64(c.app_rx), widen_u64(c.app_tx))
-        ),
-        wrapping_add(
-            wrapping_add(widen_u64(c.tx_posted), widen_u64(c.in_flight)),
-            widen_u64(c.leaked)
-        )
-    );
+    let actual = ((widen_u64(c.free) +% widen_u64(c.fill_posted))
+        +% (widen_u64(c.app_rx) +% widen_u64(c.app_tx)))
+        +% ((widen_u64(c.tx_posted) +% widen_u64(c.in_flight)) +% widen_u64(c.leaked));
     if actual != widen_u64(total) {
-        return Option::Some(AuditError::TotalMismatch { expected: total, actual: actual });
+        return Option::Some(AuditError::TotalMismatch { expected: total, actual });
     }
     let free_len = wrapping_u32(d.free.len());
     if c.free != free_len {
         return Option::Some(AuditError::SideMismatch { side: 0, driver: c.free, device: free_len });
     }
     let pending = d.pending_leaked();
-    let leaked = wrapping_add(c.leaked, pending);
+    let leaked = c.leaked +% pending;
     if leaked > 0 {
         return Option::Some(d.leaked_error(leaked));
     }
@@ -132,10 +133,10 @@ fn mark(inout seen: ChunkSeq[u8], chunk: u32, inout fault: Option[AuditError]) {
         Option::Some(v) => v,
         Option::None => return,
     };
-    let next = if v == 255 { v } else { wrapping_add(v, 1) };
+    let next = if v == 255 { v } else { v +% 1 };
     seen.try_set(i, next);
     if next > 1 {
-        first(inout fault, AuditError::Duplicate { chunk: chunk });
+        first(inout fault, AuditError::DuplicateChunk { chunk });
     }
 }
 
@@ -174,7 +175,7 @@ fn visit(
     if !ok {
         first(
             inout fault,
-            AuditError::Misplaced { chunk: chunk, device: wrapping_u32(loc), driver: loc_of(here) }
+            AuditError::Misplaced { chunk, device: wrapping_u32(loc), driver: loc_of(here) }
         );
     }
     mark(inout seen, chunk, inout fault);
@@ -221,7 +222,7 @@ fn visit_kernel(
             Option::Some(c) => visit(in table, total, c, 7, inout seen, inout fault),
             Option::None => (),
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     for i in 0..widen_u64(n.completion.len()) {
         match n.chunk_of(n.completion.committed_a(wrapping_u32(i))) {
@@ -232,19 +233,11 @@ fn visit_kernel(
 }
 
 fn counts_sum(c: LocationCounts) -> u64 {
-    let a = wrapping_add(
-        wrapping_add(widen_u64(c.free), widen_u64(c.fill)),
-        wrapping_add(widen_u64(c.nic_rx), widen_u64(c.rx))
-    );
-    let b = wrapping_add(
-        wrapping_add(widen_u64(c.app_rx), widen_u64(c.app_tx)),
-        wrapping_add(widen_u64(c.tx), widen_u64(c.nic_tx))
-    );
-    let e = wrapping_add(
-        wrapping_add(widen_u64(c.comp), widen_u64(c.in_flight)),
-        widen_u64(c.leaked)
-    );
-    wrapping_add(wrapping_add(a, b), e)
+    let a = (widen_u64(c.free) +% widen_u64(c.fill)) +% (widen_u64(c.nic_rx) +% widen_u64(c.rx));
+    let b = (widen_u64(c.app_rx) +% widen_u64(c.app_tx))
+        +% (widen_u64(c.tx) +% widen_u64(c.nic_tx));
+    let e = (widen_u64(c.comp) +% widen_u64(c.in_flight)) +% widen_u64(c.leaked);
+    (a +% b) +% e
 }
 
 // The fast audit: the same checks as the exact pass below, but it builds
@@ -269,9 +262,9 @@ fn claim(inout stamp: ChunkSeq[u32], chunk: u32, epoch: u32) -> u64 {
 
 // Starts a fast audit: a fresh epoch, and the stamps sized and, when the
 // epoch wraps, cleared.
-fn next_epoch(inout d: Device, total: u32) -> u32 {
+fn next_epoch(inout d.{epoch, stamp}: Device, total: u32) -> u32 {
     let n = widen_u64(total);
-    let mut e = wrapping_add(d.epoch, 1);
+    let mut e = d.epoch +% 1;
     if e == 0 || d.stamp.len() != n {
         d.stamp.clear();
         d.stamp.resize(n, 0);
@@ -289,7 +282,7 @@ fn tx_held(here: u64) -> bool {
     here == L_TX_LIVE || here == L_TX_RETIRED || here == L_TX_LEAKED
 }
 
-fn audit_clean(inout d: Device, total: u32) -> bool {
+fn audit_clean(inout d.{epoch, stamp, free, nic, table}: Device, total: u32) -> bool {
     let epoch = next_epoch(inout d, total);
     let mut marks: u64 = 0;
     for i in 0..d.free.len() {
@@ -299,7 +292,7 @@ fn audit_clean(inout d: Device, total: u32) -> bool {
         }
         match claim(inout d.stamp, chunk, epoch) {
             0 => return false,
-            1 => marks = wrapping_add(marks, 1),
+            1 => marks = marks +% 1,
             _ => (),
         }
     }
@@ -309,14 +302,14 @@ fn audit_clean(inout d: Device, total: u32) -> bool {
         // `L_FREE` chunks and the device side only posted ones, so nothing
         // else can claim it, and the table holds each chunk once.
         if here == L_APP_RX || here == L_APP_TX || here == L_IN_FLIGHT || here == L_LEAKED {
-            marks = wrapping_add(marks, 1);
+            marks = marks +% 1;
         }
     }
     let n = kernel_clean(in d.nic, in d.table, total, inout d.stamp, epoch);
     if n == 18446744073709551615 {
         return false;
     }
-    wrapping_add(marks, n) == widen_u64(total)
+    marks +% n == widen_u64(total)
 }
 
 // One device-side chunk for the fast audit: the fresh-claim count it adds,
@@ -357,7 +350,7 @@ fn kernel_clean(
                 if k == bad {
                     return bad;
                 }
-                marks = wrapping_add(marks, k);
+                marks = marks +% k;
             },
             Option::None => (),
         }
@@ -369,7 +362,7 @@ fn kernel_clean(
                 if k == bad {
                     return bad;
                 }
-                marks = wrapping_add(marks, k);
+                marks = marks +% k;
             },
             Option::None => (),
         }
@@ -381,7 +374,7 @@ fn kernel_clean(
                 if k == bad {
                     return bad;
                 }
-                marks = wrapping_add(marks, k);
+                marks = marks +% k;
             },
             Option::None => (),
         }
@@ -393,7 +386,7 @@ fn kernel_clean(
                 if k == bad {
                     return bad;
                 }
-                marks = wrapping_add(marks, k);
+                marks = marks +% k;
             },
             Option::None => (),
         }
@@ -409,11 +402,11 @@ fn kernel_clean(
                 if k == bad {
                     return bad;
                 }
-                marks = wrapping_add(marks, k);
+                marks = marks +% k;
             },
             Option::None => (),
         }
-        j = wrapping_add(j, 1);
+        j = j +% 1;
     }
     for i in 0..widen_u64(n.completion.len()) {
         match n.chunk_of(n.completion.committed_a(wrapping_u32(i))) {
@@ -422,7 +415,7 @@ fn kernel_clean(
                 if k == bad {
                     return bad;
                 }
-                marks = wrapping_add(marks, k);
+                marks = marks +% k;
             },
             Option::None => (),
         }
@@ -432,7 +425,9 @@ fn kernel_clean(
 
 // `UmemAuditor::counts`: both halves, checked chunk by chunk. The scratch
 // `seen` lives in the device, so repeated audits do not allocate.
-pub fn xsk_audit_counts(inout d: Device) -> Result[LocationCounts, AuditError] {
+pub fn xsk_audit_counts(
+    inout d.{epoch, free, nic, seen, stamp, table, census}: Device
+) -> Result[LocationCounts, AuditError] {
     let total = d.nic.config.frame_count;
     let driver = d.census;
     let kernel = d.nic.kernel_census();
@@ -449,7 +444,7 @@ pub fn xsk_audit_counts(inout d: Device) -> Result[LocationCounts, AuditError] {
         in_flight: driver.in_flight,
         leaked: driver.leaked
     };
-    let rx_side = wrapping_add(wrapping_add(kernel.fill_ring, kernel.nic_rx), kernel.rx_ring);
+    let rx_side = (kernel.fill_ring +% kernel.nic_rx) +% kernel.rx_ring;
     if rx_side != driver.fill_posted {
         return Result::Err(AuditError::SideMismatch {
             side: 1,
@@ -457,7 +452,7 @@ pub fn xsk_audit_counts(inout d: Device) -> Result[LocationCounts, AuditError] {
             device: rx_side
         });
     }
-    let tx_side = wrapping_add(wrapping_add(kernel.tx_ring, kernel.nic_tx), kernel.completion_ring);
+    let tx_side = (kernel.tx_ring +% kernel.nic_tx) +% kernel.completion_ring;
     if tx_side != driver.tx_posted {
         return Result::Err(AuditError::SideMismatch {
             side: 2,
@@ -478,10 +473,7 @@ pub fn xsk_audit_counts(inout d: Device) -> Result[LocationCounts, AuditError] {
         };
         let here = loc_in(in d.table, total, chunk);
         if here != L_FREE {
-            first(
-                inout fault,
-                AuditError::Misplaced { chunk: chunk, device: 0, driver: loc_of(here) }
-            );
+            first(inout fault, AuditError::Misplaced { chunk, device: 0, driver: loc_of(here) });
         }
         mark(inout d.seen, chunk, inout fault);
     }
@@ -499,7 +491,7 @@ pub fn xsk_audit_counts(inout d: Device) -> Result[LocationCounts, AuditError] {
     for c in 0..widen_u64(total) {
         match d.seen.try_get(c) {
             Option::Some(0) => {
-                return Result::Err(AuditError::Missing { chunk: wrapping_u32(c) });
+                return Result::Err(AuditError::MissingChunk { chunk: wrapping_u32(c) });
             },
             _ => (),
         }
@@ -510,7 +502,7 @@ pub fn xsk_audit_counts(inout d: Device) -> Result[LocationCounts, AuditError] {
 fn counts_total(acc: LocationCounts, total: u32) -> Result[LocationCounts, AuditError] {
     let actual = counts_sum(acc);
     if actual != widen_u64(total) {
-        return Result::Err(AuditError::TotalMismatch { expected: total, actual: actual });
+        return Result::Err(AuditError::TotalMismatch { expected: total, actual });
     }
     Result::Ok(acc)
 }
@@ -524,7 +516,7 @@ pub fn xsk_audit(inout d: Device) -> Result[LocationCounts, AuditError] {
     let total = d.nic.config.frame_count;
     let actual = counts_sum(acc);
     if actual != widen_u64(total) {
-        return Result::Err(AuditError::TotalMismatch { expected: total, actual: actual });
+        return Result::Err(AuditError::TotalMismatch { expected: total, actual });
     }
     if acc.leaked != 0 {
         return Result::Err(d.leaked_error(acc.leaked));

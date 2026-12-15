@@ -1,9 +1,12 @@
+use self::types::{XdpDesc, RingError};
+use self::util::{at, at32, filled, min32, is_power_of_two};
+
 // ---------------------------------------------------------------------------
 // The SPSC ring (src/ring.rs): libxdp's cached-index, wrapping-u32 batch
 // semantics. A ring of u64 entries (fill, completion) uses `a` only; a
 // descriptor ring (rx, tx) also uses `l` and `o` (len and options).
 
-struct SpscRing {
+pub struct SpscRing {
     a: ChunkSeq[u64],
     l: ChunkSeq[u32],
     o: ChunkSeq[u32],
@@ -16,7 +19,7 @@ struct SpscRing {
     cons_cached_cons: u32
 }
 
-fn ring_make(size: u32, start: u32, desc: bool) -> Result[SpscRing, RingError] {
+pub fn ring_make(size: u32, start: u32, desc: bool) -> Result[SpscRing, RingError] {
     if !is_power_of_two(size) || size > 2147483648 {
         return Result::Err(RingError::InvalidSize);
     }
@@ -29,32 +32,47 @@ fn ring_make(size: u32, start: u32, desc: bool) -> Result[SpscRing, RingError] {
     }
     Result::Ok(SpscRing {
         a: filled(n, 0),
-        l: l,
-        o: o,
-        mask: wrapping_sub(size, 1),
+        l,
+        o,
+        mask: size -% 1,
         producer: start,
         consumer: start,
         prod_cached_prod: start,
-        prod_cached_cons: wrapping_add(start, size),
+        prod_cached_cons: start +% size,
         cons_cached_prod: start,
         cons_cached_cons: start
     })
 }
 
+pub fn ring_peek(
+    inout r.{cons_cached_cons, cons_cached_prod, producer}: SpscRing,
+    n: u32
+) -> (u32, u32) {
+    let mut entries = r.cons_cached_prod -% r.cons_cached_cons;
+    if entries == 0 {
+        r.cons_cached_prod = r.producer;
+        entries = r.cons_cached_prod -% r.cons_cached_cons;
+    }
+    let count = min32(entries, n);
+    let idx = r.cons_cached_cons;
+    r.cons_cached_cons = r.cons_cached_cons +% count;
+    (count, idx)
+}
+
 impl SpscRing {
-    fn capacity(in self) -> u32 {
-        wrapping_add(self.mask, 1)
+    pub fn capacity(in self) -> u32 {
+        self.mask +% 1
     }
 
-    fn len(in self) -> u32 {
-        wrapping_sub(self.producer, self.consumer)
+    pub fn len(in self) -> u32 {
+        self.producer -% self.consumer
     }
 
     fn slot_index(in self, idx: u32) -> u64 {
         widen_u64(idx & self.mask)
     }
 
-    fn slot_a(in self, idx: u32) -> u64 {
+    pub fn slot_a(in self, idx: u32) -> u64 {
         at(in self.a, self.slot_index(idx))
     }
 
@@ -64,40 +82,40 @@ impl SpscRing {
     }
 
     fn reserved(in self) -> u32 {
-        wrapping_sub(self.prod_cached_prod, self.producer)
+        self.prod_cached_prod -% self.producer
     }
 
     fn peeked(in self) -> u32 {
-        wrapping_sub(self.cons_cached_cons, self.consumer)
+        self.cons_cached_cons -% self.consumer
     }
 
     // Producer half.
-    fn free_entries(inout self, wanted: u32) -> u32 {
-        let free = wrapping_sub(self.prod_cached_cons, self.prod_cached_prod);
+    pub fn free_entries(inout self, wanted: u32) -> u32 {
+        let free = self.prod_cached_cons -% self.prod_cached_prod;
         if free >= wanted {
             return free;
         }
-        self.prod_cached_cons = wrapping_add(self.consumer, self.capacity());
-        wrapping_sub(self.prod_cached_cons, self.prod_cached_prod)
+        self.prod_cached_cons = self.consumer +% self.capacity();
+        self.prod_cached_cons -% self.prod_cached_prod
     }
 
-    fn reserve(inout self, n: u32) -> Option[u32] {
+    pub fn reserve(inout self, n: u32) -> Option[u32] {
         if n == 0 || self.free_entries(n) < n {
             return Option::None;
         }
         let idx = self.prod_cached_prod;
-        self.prod_cached_prod = wrapping_add(self.prod_cached_prod, n);
+        self.prod_cached_prod = self.prod_cached_prod +% n;
         Option::Some(idx)
     }
 
     fn check_write(in self, idx: u32) -> Option[RingError] {
-        if wrapping_sub(idx, self.producer) >= self.reserved() {
-            return Option::Some(RingError::IndexOutsideWindow { idx: idx });
+        if idx -% self.producer >= self.reserved() {
+            return Option::Some(RingError::IndexOutsideWindow { idx });
         }
         Option::None
     }
 
-    fn write_a(inout self, idx: u32, value: u64) -> Option[RingError] {
+    pub fn write_a(inout self, idx: u32, value: u64) -> Option[RingError] {
         match self.check_write(idx) {
             Option::Some(e) => return Option::Some(e),
             Option::None => (),
@@ -122,43 +140,26 @@ impl SpscRing {
     fn unreserve(inout self, n: u32) -> Option[RingError] {
         let outstanding = self.reserved();
         if n > outstanding {
-            return Option::Some(RingError::CountExceedsWindow {
-                requested: n,
-                outstanding: outstanding
-            });
+            return Option::Some(RingError::CountExceedsWindow { requested: n, outstanding });
         }
-        self.prod_cached_prod = wrapping_sub(self.prod_cached_prod, n);
+        self.prod_cached_prod = self.prod_cached_prod -% n;
         Option::None
     }
 
-    fn submit(inout self, n: u32) -> Option[RingError] {
+    pub fn submit(inout self, n: u32) -> Option[RingError] {
         let outstanding = self.reserved();
         if n > outstanding {
-            return Option::Some(RingError::CountExceedsWindow {
-                requested: n,
-                outstanding: outstanding
-            });
+            return Option::Some(RingError::CountExceedsWindow { requested: n, outstanding });
         }
-        self.producer = wrapping_add(self.producer, n);
+        self.producer = self.producer +% n;
         Option::None
     }
 
     // Consumer half.
-    fn peek(inout self, n: u32) -> (u32, u32) {
-        let mut entries = wrapping_sub(self.cons_cached_prod, self.cons_cached_cons);
-        if entries == 0 {
-            self.cons_cached_prod = self.producer;
-            entries = wrapping_sub(self.cons_cached_prod, self.cons_cached_cons);
-        }
-        let count = min32(entries, n);
-        let idx = self.cons_cached_cons;
-        self.cons_cached_cons = wrapping_add(self.cons_cached_cons, count);
-        (count, idx)
-    }
 
     fn check_read(in self, idx: u32) -> Option[RingError] {
-        if wrapping_sub(idx, self.consumer) >= self.peeked() {
-            return Option::Some(RingError::IndexOutsideWindow { idx: idx });
+        if idx -% self.consumer >= self.peeked() {
+            return Option::Some(RingError::IndexOutsideWindow { idx });
         }
         Option::None
     }
@@ -166,84 +167,78 @@ impl SpscRing {
     fn unpeek(inout self, n: u32) -> Option[RingError] {
         let outstanding = self.peeked();
         if n > outstanding {
-            return Option::Some(RingError::CountExceedsWindow {
-                requested: n,
-                outstanding: outstanding
-            });
+            return Option::Some(RingError::CountExceedsWindow { requested: n, outstanding });
         }
-        self.cons_cached_cons = wrapping_sub(self.cons_cached_cons, n);
+        self.cons_cached_cons = self.cons_cached_cons -% n;
         Option::None
     }
 
-    fn release(inout self, n: u32) -> Option[RingError] {
+    pub fn release(inout self, n: u32) -> Option[RingError] {
         let outstanding = self.peeked();
         if n > outstanding {
-            return Option::Some(RingError::CountExceedsWindow {
-                requested: n,
-                outstanding: outstanding
-            });
+            return Option::Some(RingError::CountExceedsWindow { requested: n, outstanding });
         }
-        self.consumer = wrapping_add(self.consumer, n);
+        self.consumer = self.consumer +% n;
         Option::None
     }
 
     // push_one / pop_one.
-    fn push_a(inout self, value: u64) -> bool {
+    pub fn push_a(inout self, value: u64) -> bool {
         match self.reserve(1) {
             Option::Some(idx) => {
                 let i = self.slot_index(idx);
                 self.a.try_set(i, value);
-                self.producer = wrapping_add(self.producer, 1);
+                self.producer = self.producer +% 1;
                 true
             },
             Option::None => false,
         }
     }
 
-    fn push_desc(inout self, d: XdpDesc) -> bool {
+    pub fn push_desc(inout self, d: XdpDesc) -> bool {
         match self.reserve(1) {
             Option::Some(idx) => {
                 let i = self.slot_index(idx);
                 self.a.try_set(i, d.addr);
                 self.l.try_set(i, d.len);
                 self.o.try_set(i, d.options);
-                self.producer = wrapping_add(self.producer, 1);
+                self.producer = self.producer +% 1;
                 true
             },
             Option::None => false,
         }
     }
 
-    fn pop_a(inout self) -> Option[u64] {
-        let (count, idx) = self.peek(1);
+    pub fn pop_a(inout self) -> Option[u64] {
+        let (count, idx) = ring_peek(inout self, 1);
         if count == 0 {
             return Option::None;
         }
         let v = self.slot_a(idx);
-        self.consumer = wrapping_add(self.consumer, 1);
+        self.consumer = self.consumer +% 1;
         Option::Some(v)
     }
 
-    fn pop_desc(inout self) -> Option[XdpDesc] {
-        let (count, idx) = self.peek(1);
+    pub fn pop_desc(inout self) -> Option[XdpDesc] {
+        let (count, idx) = ring_peek(inout self, 1);
         if count == 0 {
             return Option::None;
         }
         let d = self.slot_desc(idx);
-        self.consumer = wrapping_add(self.consumer, 1);
+        self.consumer = self.consumer +% 1;
         Option::Some(d)
     }
 
     // Published entry `i` (0 = oldest), for the census and the auditor.
-    fn committed_a(in self, i: u32) -> u64 {
-        self.slot_a(wrapping_add(self.consumer, i))
+    pub fn committed_a(in self, i: u32) -> u64 {
+        self.slot_a(self.consumer +% i)
     }
 }
 
 // ---------------------------------------------------------------------------
 // The public `Ring<u64>` (tests/rings.rs and any caller that builds one).
 
-struct RingCore {
+pub struct RingCore {
     ring: SpscRing
 }
 
@@ -290,8 +285,11 @@ pub fn ring_core_submit(inout r: RingCore, n: u32) -> Option[RingError] {
     r.ring.submit(n)
 }
 
-pub fn ring_core_peek(inout r: RingCore, n: u32) -> (u32, u32) {
-    r.ring.peek(n)
+pub fn ring_core_peek(
+    inout r.{ring.cons_cached_cons, ring.cons_cached_prod, ring.producer}: RingCore,
+    n: u32
+) -> (u32, u32) {
+    ring_peek(inout r.ring, n)
 }
 
 pub fn ring_core_read(in r: RingCore, idx: u32) -> Result[u64, RingError] {

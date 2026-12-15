@@ -1029,6 +1029,10 @@ LOOM_CRATES = {
     ],
     "crates/vesper-warp-umem": [
         struct(
+            name = "port_package",
+            directory = "vesper",
+        ),
+        struct(
             name = "xdp_package",
             directory = "vesper/xdp",
             deps = ["//crates/vesper-warp-umem:transport_package"],

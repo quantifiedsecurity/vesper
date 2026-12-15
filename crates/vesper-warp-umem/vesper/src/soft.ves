@@ -1,3 +1,11 @@
+use self::types::{
+    UmemConfig, XdpDesc, SoftNicMode, Fault, DeliverOutcome, SoftNicStats, SoftStepReport,
+    KernelCensus, PortError
+};
+use self::util::{at, shl, shr, sat_add32};
+use self::ring::{SpscRing, ring_make};
+use self::config::{config_error, frame_shift, chunk_base};
+
 // ---------------------------------------------------------------------------
 // The software NIC (src/soft.rs): the kernel/device half of an AF_XDP socket.
 // Transitions are recorded as `kind << 32 | chunk`, kind in TransitionKind
@@ -5,25 +13,25 @@
 
 const T_NIC_PULL_FILL: u64 = 0;
 const T_NIC_DELIVER: u64 = 1;
-const T_HARVEST: u64 = 2;
-const T_HARVEST_REJECT: u64 = 3;
-const T_RECYCLE: u64 = 4;
-const T_REJECT_TO_FREE: u64 = 5;
-const T_RECYCLE_TO_FREE: u64 = 6;
-const T_TURN_AROUND: u64 = 7;
-const T_ALLOC_TX: u64 = 8;
-const T_ABANDON_TX: u64 = 9;
-const T_SUBMIT: u64 = 10;
+pub const T_HARVEST: u64 = 2;
+pub const T_HARVEST_REJECT: u64 = 3;
+pub const T_RECYCLE: u64 = 4;
+pub const T_REJECT_TO_FREE: u64 = 5;
+pub const T_RECYCLE_TO_FREE: u64 = 6;
+pub const T_TURN_AROUND: u64 = 7;
+pub const T_ALLOC_TX: u64 = 8;
+pub const T_ABANDON_TX: u64 = 9;
+pub const T_SUBMIT: u64 = 10;
 const T_NIC_CONSUME_TX: u64 = 11;
 const T_NIC_COMPLETE: u64 = 12;
-const T_COMPLETE_LEASED: u64 = 13;
-const T_COMPLETE_RETIRED: u64 = 14;
-const T_COMPLETE_LEAKED: u64 = 15;
-const T_RETIRE: u64 = 16;
-const T_REPLENISH: u64 = 17;
-const T_LEAK_RX: u64 = 18;
-const T_LEAK_TX: u64 = 19;
-const T_LEAK_IN_FLIGHT: u64 = 20;
+pub const T_COMPLETE_LEASED: u64 = 13;
+pub const T_COMPLETE_RETIRED: u64 = 14;
+pub const T_COMPLETE_LEAKED: u64 = 15;
+pub const T_RETIRE: u64 = 16;
+pub const T_REPLENISH: u64 = 17;
+pub const T_LEAK_RX: u64 = 18;
+pub const T_LEAK_TX: u64 = 19;
+pub const T_LEAK_IN_FLIGHT: u64 = 20;
 
 // Fault codes (`Fault` order) in the queue: `code << 32 | argument`.
 const F_RX_OUT_OF_RANGE: u64 = 0;
@@ -34,7 +42,7 @@ const F_COMPLETION_OUT_OF_RANGE: u64 = 4;
 const F_STALL_TX: u64 = 5;
 const F_STALL_COMPLETION: u64 = 6;
 
-fn fault_word(f: Fault) -> u64 {
+pub fn fault_word(f: Fault) -> u64 {
     match f {
         Fault::RxOutOfRange => shl(F_RX_OUT_OF_RANGE, 32),
         Fault::RxHeadroomOverlap => shl(F_RX_HEADROOM_OVERLAP, 32),
@@ -46,7 +54,7 @@ fn fault_word(f: Fault) -> u64 {
     }
 }
 
-struct Nic {
+pub struct Nic {
     config: UmemConfig,
     umem_len: u64,
     shift: u64,
@@ -86,9 +94,9 @@ fn no_soft_stats() -> SoftNicStats {
     }
 }
 
-fn nic_make(c: UmemConfig, mode: SoftNicMode) -> Result[Nic, PortError] {
+pub fn nic_make(c: UmemConfig, mode: SoftNicMode) -> Result[Nic, PortError] {
     match config_error(c) {
-        Option::Some(code) => return Result::Err(PortError::InvalidConfig(code)),
+        Option::Some(code) => return Result::Err(PortError::InvalidUmemConfig(code)),
         Option::None => (),
     }
     let fill = match ring_make(c.fill_size, 0, false) {
@@ -112,11 +120,11 @@ fn nic_make(c: UmemConfig, mode: SoftNicMode) -> Result[Nic, PortError] {
         config: c,
         umem_len: chunk_base(c, c.frame_count),
         shift: frame_shift(c),
-        fill: fill,
-        rx: rx,
-        tx: tx,
-        completion: completion,
-        mode: mode,
+        fill,
+        rx,
+        tx,
+        completion,
+        mode,
         rx_pool: ChunkSeq::with_capacity[u64](frames),
         nic_tx: ChunkSeq::with_capacity[u64](frames),
         nic_tx_head: 0,
@@ -134,14 +142,29 @@ fn nic_make(c: UmemConfig, mode: SoftNicMode) -> Result[Nic, PortError] {
     })
 }
 
-impl Nic {
-    fn note(inout self, kind: u64, chunk: u32) {
-        if self.tracing {
-            self.trace.push(shl(kind, 32) | widen_u64(chunk));
-        }
+pub fn nic_note(inout n.{trace, tracing}: Nic, kind: u64, chunk: u32) {
+    if n.tracing {
+        n.trace.push(shl(kind, 32) | widen_u64(chunk));
     }
+}
 
-    fn chunk_of(in self, addr: u64) -> Option[u32] {
+fn nic_tx_pop_front(inout n.{nic_tx, nic_tx_head}: Nic) {
+    n.nic_tx_head = n.nic_tx_head +% 1;
+    let len = n.nic_tx.len();
+    if n.nic_tx_head == len {
+        n.nic_tx.clear();
+        n.nic_tx_head = 0;
+    } else if n.nic_tx_head +% n.nic_tx_head >= len {
+        // Drop the consumed half so a queue that never empties stays
+        // bounded (amortized O(1), like `VecDeque::pop_front`).
+        n.nic_tx.try_copy_within(n.nic_tx_head, len, 0);
+        n.nic_tx.truncate(len -% n.nic_tx_head);
+        n.nic_tx_head = 0;
+    }
+}
+
+impl Nic {
+    pub fn chunk_of(in self, addr: u64) -> Option[u32] {
         if addr < self.umem_len {
             // addr < frame_count << shift: the quotient fits u32.
             Option::Some(wrapping_u32(wrapping_shr_u64(addr, wrapping_u32(self.shift))))
@@ -150,16 +173,16 @@ impl Nic {
         }
     }
 
-    fn frame_mask(in self) -> u64 {
-        widen_u64(wrapping_sub(self.config.frame_size, 1))
+    pub fn frame_mask(in self) -> u64 {
+        widen_u64(self.config.frame_size -% 1)
     }
 
-    fn base_of(in self, addr: u64) -> u64 {
+    pub fn base_of(in self, addr: u64) -> u64 {
         addr & (self.frame_mask() ^ 18446744073709551615)
     }
 
     fn nic_tx_len(in self) -> u64 {
-        wrapping_sub(self.nic_tx.len(), self.nic_tx_head)
+        self.nic_tx.len() -% self.nic_tx_head
     }
 
     fn nic_tx_front(in self) -> Option[u64] {
@@ -167,21 +190,6 @@ impl Nic {
             Option::Some(at(in self.nic_tx, self.nic_tx_head))
         } else {
             Option::None
-        }
-    }
-
-    fn nic_tx_pop_front(inout self) {
-        self.nic_tx_head = wrapping_add(self.nic_tx_head, 1);
-        let len = self.nic_tx.len();
-        if self.nic_tx_head == len {
-            self.nic_tx.clear();
-            self.nic_tx_head = 0;
-        } else if wrapping_add(self.nic_tx_head, self.nic_tx_head) >= len {
-            // Drop the consumed half so a queue that never empties stays
-            // bounded (amortized O(1), like `VecDeque::pop_front`).
-            self.nic_tx.try_copy_within(self.nic_tx_head, len, 0);
-            self.nic_tx.truncate(wrapping_sub(len, self.nic_tx_head));
-            self.nic_tx_head = 0;
         }
     }
 
@@ -201,8 +209,8 @@ impl Nic {
             match self.chunk_of(base) {
                 Option::Some(chunk) => {
                     self.rx_pool.push(base);
-                    self.note(T_NIC_PULL_FILL, chunk);
-                    pulled = wrapping_add(pulled, 1);
+                    nic_note(inout self, T_NIC_PULL_FILL, chunk);
+                    pulled = pulled +% 1;
                 },
                 Option::None => (),
             }
@@ -211,7 +219,7 @@ impl Nic {
     }
 
     fn take_rx_buffer(inout self) -> Option[u64] {
-        if self.rx_pool.len() == 0 {
+        if self.rx_pool.try_get(0) == Option::None {
             self.pull_fill(1);
         }
         self.rx_pool.pop()
@@ -219,32 +227,32 @@ impl Nic {
 
     // Publishes an rx descriptor for a pool buffer (space already checked).
     fn publish_rx(inout self, base: u64, offset: u32, len: u32) {
-        let d = XdpDesc { addr: wrapping_add(base, widen_u64(offset)), len: len, options: 0 };
+        let d = XdpDesc { addr: base +% widen_u64(offset), len, options: 0 };
         self.rx.push_desc(d);
         match self.chunk_of(base) {
-            Option::Some(chunk) => self.note(T_NIC_DELIVER, chunk),
+            Option::Some(chunk) => nic_note(inout self, T_NIC_DELIVER, chunk),
             Option::None => (),
         }
     }
 
     fn room(in self) -> u64 {
-        widen_u64(wrapping_sub(self.config.frame_size, self.config.headroom))
+        widen_u64(self.config.frame_size -% self.config.headroom)
     }
 
     // The checks of `deliver` before the copy: the buffer to fill, or why not.
     fn admit(inout self, len: u64) -> Result[u64, DeliverOutcome] {
         if len == 0 || len > self.room() {
-            self.stats.rx_dropped_oversize = wrapping_add(self.stats.rx_dropped_oversize, 1);
+            self.stats.rx_dropped_oversize = self.stats.rx_dropped_oversize +% 1;
             return Result::Err(DeliverOutcome::Oversize);
         }
         if self.rx.free_entries(1) == 0 {
-            self.stats.rx_dropped_ring_full = wrapping_add(self.stats.rx_dropped_ring_full, 1);
+            self.stats.rx_dropped_ring_full = self.stats.rx_dropped_ring_full +% 1;
             return Result::Err(DeliverOutcome::RxRingFull);
         }
         match self.take_rx_buffer() {
             Option::Some(base) => Result::Ok(base),
             Option::None => {
-                self.stats.rx_dropped_no_buffer = wrapping_add(self.stats.rx_dropped_no_buffer, 1);
+                self.stats.rx_dropped_no_buffer = self.stats.rx_dropped_no_buffer +% 1;
                 Result::Err(DeliverOutcome::NoBuffer)
             },
         }
@@ -253,9 +261,9 @@ impl Nic {
     fn delivered(inout self, base: u64, len: u64) -> DeliverOutcome {
         let headroom = self.config.headroom;
         self.publish_rx(base, headroom, wrapping_u32(len));
-        self.stats.rx_delivered = wrapping_add(self.stats.rx_delivered, 1);
+        self.stats.rx_delivered = self.stats.rx_delivered +% 1;
         match self.chunk_of(base) {
-            Option::Some(chunk) => DeliverOutcome::Delivered { chunk: chunk },
+            Option::Some(chunk) => DeliverOutcome::Delivered { chunk },
             Option::None => DeliverOutcome::NoBuffer,
         }
     }
@@ -264,7 +272,7 @@ impl Nic {
         let offset = d.addr & self.frame_mask();
         d.addr < self.umem_len
             && d.len > 0
-            && wrapping_add(offset, widen_u64(d.len)) <= widen_u64(self.config.frame_size)
+            && (offset +% widen_u64(d.len)) <= widen_u64(self.config.frame_size)
     }
 
     // A real fill buffer published with a forged window.
@@ -287,21 +295,17 @@ impl Nic {
         let headroom = self.config.headroom;
         let frame = self.config.frame_size;
         if code == F_RX_OUT_OF_RANGE {
-            let d = XdpDesc {
-                addr: wrapping_add(self.umem_len, widen_u64(headroom)),
-                len: 64,
-                options: 0
-            };
+            let d = XdpDesc { addr: self.umem_len +% widen_u64(headroom), len: 64, options: 0 };
             return self.rx.push_desc(d);
         }
         if code == F_RX_HEADROOM_OVERLAP {
             if headroom > 0 {
-                return self.real_fault(wrapping_sub(headroom, 1), 1);
+                return self.real_fault(headroom -% 1, 1);
             }
-            return self.real_fault(wrapping_sub(frame, 1), 2);
+            return self.real_fault(frame -% 1, 2);
         }
         if code == F_RX_OVER_LENGTH {
-            return self.real_fault(headroom, wrapping_add(wrapping_sub(frame, headroom), 1));
+            return self.real_fault(headroom, (frame -% headroom) +% 1);
         }
         if code == F_RX_ZERO_LENGTH {
             return self.real_fault(headroom, 0);
@@ -318,11 +322,11 @@ impl Nic {
         true
     }
 
-    fn pending_faults(in self) -> u64 {
-        wrapping_sub(self.faults.len(), self.faults_head)
+    pub fn pending_faults(in self) -> u64 {
+        self.faults.len() -% self.faults_head
     }
 
-    fn kernel_census(in self) -> KernelCensus {
+    pub fn kernel_census(in self) -> KernelCensus {
         let mut census = KernelCensus {
             fill_ring: self.fill.len(),
             nic_rx: wrapping_u32(self.rx_pool.len()),
@@ -335,16 +339,16 @@ impl Nic {
         };
         for i in 0..widen_u64(self.rx.len()) {
             if self.rx.committed_a(wrapping_u32(i)) < self.umem_len {
-                census.rx_ring = wrapping_add(census.rx_ring, 1);
+                census.rx_ring = census.rx_ring +% 1;
             } else {
-                census.spurious_rx = wrapping_add(census.spurious_rx, 1);
+                census.spurious_rx = census.spurious_rx +% 1;
             }
         }
         for i in 0..widen_u64(self.completion.len()) {
             if self.completion.committed_a(wrapping_u32(i)) < self.umem_len {
-                census.completion_ring = wrapping_add(census.completion_ring, 1);
+                census.completion_ring = census.completion_ring +% 1;
             } else {
-                census.spurious_completion = wrapping_add(census.spurious_completion, 1);
+                census.spurious_completion = census.spurious_completion +% 1;
             }
         }
         census
@@ -352,7 +356,7 @@ impl Nic {
 }
 
 // One device step (`SoftNic::step`), with the batch sizes the wrapper keeps.
-fn nic_step(
+pub fn nic_step(
     inout n: Nic,
     inout mem: Slice[u8],
     fill_batch: u32,
@@ -368,7 +372,7 @@ fn nic_step(
     };
     // 1. Completions.
     if n.stall_completion > 0 {
-        n.stall_completion = wrapping_sub(n.stall_completion, 1);
+        n.stall_completion = n.stall_completion -% 1;
     } else {
         loop {
             let addr = match n.nic_tx_front() {
@@ -378,11 +382,11 @@ fn nic_step(
             if !n.completion.push_a(addr) {
                 break;
             }
-            n.nic_tx_pop_front();
-            n.stats.completions_posted = wrapping_add(n.stats.completions_posted, 1);
-            report.completed = wrapping_add(report.completed, 1);
+            nic_tx_pop_front(inout n);
+            n.stats.completions_posted = n.stats.completions_posted +% 1;
+            report.completed = report.completed +% 1;
             match n.chunk_of(addr) {
-                Option::Some(chunk) => n.note(T_NIC_COMPLETE, chunk),
+                Option::Some(chunk) => nic_note(inout n, T_NIC_COMPLETE, chunk),
                 Option::None => (),
             }
         }
@@ -392,10 +396,10 @@ fn nic_step(
     // 3. Transmit: only take a descriptor when its completion slot is
     //    guaranteed, like the kernel.
     if n.stall_tx > 0 {
-        n.stall_tx = wrapping_sub(n.stall_tx, 1);
+        n.stall_tx = n.stall_tx -% 1;
     } else {
         for _ in 0..widen_u64(tx_batch) {
-            let reserved = wrapping_add(widen_u64(n.completion.len()), n.nic_tx_len());
+            let reserved = widen_u64(n.completion.len()) +% n.nic_tx_len();
             if reserved >= widen_u64(n.completion.capacity()) {
                 break;
             }
@@ -403,14 +407,14 @@ fn nic_step(
                 Option::Some(d) => d,
                 Option::None => break,
             };
-            n.stats.tx_consumed = wrapping_add(n.stats.tx_consumed, 1);
-            report.tx_consumed = wrapping_add(report.tx_consumed, 1);
+            n.stats.tx_consumed = n.stats.tx_consumed +% 1;
+            report.tx_consumed = report.tx_consumed +% 1;
             let valid = n.tx_desc_valid(d);
             if !valid {
-                n.stats.tx_invalid = wrapping_add(n.stats.tx_invalid, 1);
+                n.stats.tx_invalid = n.stats.tx_invalid +% 1;
             }
             match n.chunk_of(d.addr) {
-                Option::Some(chunk) => n.note(T_NIC_CONSUME_TX, chunk),
+                Option::Some(chunk) => nic_note(inout n, T_NIC_CONSUME_TX, chunk),
                 Option::None => (),
             }
             if valid && n.mode == SoftNicMode::Loopback {
@@ -427,13 +431,13 @@ fn nic_step(
             }
             let start = at(in n.ingress_start, n.ingress_head);
             let len = at(in n.ingress_len, n.ingress_head);
-            n.ingress_head = wrapping_add(n.ingress_head, 1);
+            n.ingress_head = n.ingress_head +% 1;
             match n.admit(len) {
                 Result::Ok(base) => {
-                    let dst = wrapping_add(base, widen_u64(n.config.headroom));
-                    mem.try_copy_from(dst, in n.ingress[start..wrapping_add(start, len)]);
+                    let dst = base +% widen_u64(n.config.headroom);
+                    mem.try_copy_from(dst, in n.ingress[start..start +% len]);
                     n.delivered(base, len);
-                    report.rx_delivered = wrapping_add(report.rx_delivered, 1);
+                    report.rx_delivered = report.rx_delivered +% 1;
                 },
                 Result::Err(_) => (),
             }
@@ -444,10 +448,10 @@ fn nic_step(
     let pending = n.pending_faults();
     for _ in 0..pending {
         let word = at(in n.faults, n.faults_head);
-        n.faults_head = wrapping_add(n.faults_head, 1);
+        n.faults_head = n.faults_head +% 1;
         if n.apply_fault(word) {
-            n.stats.faults_applied = wrapping_add(n.stats.faults_applied, 1);
-            report.faults_applied = wrapping_add(report.faults_applied, 1);
+            n.stats.faults_applied = n.stats.faults_applied +% 1;
+            report.faults_applied = report.faults_applied +% 1;
         } else {
             n.faults.push(word);
         }
@@ -459,7 +463,7 @@ fn nic_step(
 // Reclaims consumed ingress packets: all of them once the queue is empty,
 // else the consumed prefix once it is at least half the queue, so a queue
 // that never empties stays bounded (amortized O(1)).
-fn compact_ingress(inout n: Nic) {
+fn compact_ingress(inout n.{ingress, ingress_head, ingress_len, ingress_start}: Nic) {
     let count = n.ingress_len.len();
     let head = n.ingress_head;
     if head >= count {
@@ -469,64 +473,64 @@ fn compact_ingress(inout n: Nic) {
         n.ingress_head = 0;
         return;
     }
-    if head == 0 || wrapping_add(head, head) < count {
+    if head == 0 || (head +% head) < count {
         return;
     }
     let base = at(in n.ingress_start, head);
     let bytes = n.ingress.len();
     n.ingress.try_copy_within(base, bytes, 0);
-    n.ingress.truncate(wrapping_sub(bytes, base));
+    n.ingress.truncate(bytes -% base);
     for i in head..count {
-        let j = wrapping_sub(i, head);
-        n.ingress_start.try_set(j, wrapping_sub(at(in n.ingress_start, i), base));
+        let j = i -% head;
+        n.ingress_start.try_set(j, at(in n.ingress_start, i) -% base);
         n.ingress_len.try_set(j, at(in n.ingress_len, i));
     }
-    n.ingress_start.truncate(wrapping_sub(count, head));
-    n.ingress_len.truncate(wrapping_sub(count, head));
+    n.ingress_start.truncate(count -% head);
+    n.ingress_len.truncate(count -% head);
     n.ingress_head = 0;
 }
 
-fn compact_faults(inout n: Nic) {
+fn compact_faults(inout n.{faults, faults_head}: Nic) {
     if n.faults_head == 0 {
         return;
     }
     let len = n.faults.len();
     n.faults.try_copy_within(n.faults_head, len, 0);
-    n.faults.truncate(wrapping_sub(len, n.faults_head));
+    n.faults.truncate(len -% n.faults_head);
     n.faults_head = 0;
 }
 
 // Loopback delivery of `len` bytes at UMEM offset `src`.
 fn loop_back(inout n: Nic, inout mem: Slice[u8], src: u64, len: u64) {
     if len > n.room() {
-        n.stats.rx_dropped_oversize = wrapping_add(n.stats.rx_dropped_oversize, 1);
+        n.stats.rx_dropped_oversize = n.stats.rx_dropped_oversize +% 1;
         return;
     }
     if n.rx.free_entries(1) == 0 {
-        n.stats.rx_dropped_ring_full = wrapping_add(n.stats.rx_dropped_ring_full, 1);
+        n.stats.rx_dropped_ring_full = n.stats.rx_dropped_ring_full +% 1;
         return;
     }
     let base = match n.take_rx_buffer() {
         Option::Some(b) => b,
         Option::None => {
-            n.stats.rx_dropped_no_buffer = wrapping_add(n.stats.rx_dropped_no_buffer, 1);
+            n.stats.rx_dropped_no_buffer = n.stats.rx_dropped_no_buffer +% 1;
             return;
         },
     };
-    let dst = wrapping_add(base, widen_u64(n.config.headroom));
+    let dst = base +% widen_u64(n.config.headroom);
     // Different chunks: one is on the tx side, the other on the rx side.
-    mem.try_copy_within(src, wrapping_add(src, len), dst);
+    mem.try_copy_within(src, src +% len, dst);
     let headroom = n.config.headroom;
     n.publish_rx(base, headroom, wrapping_u32(len));
-    n.stats.rx_delivered = wrapping_add(n.stats.rx_delivered, 1);
+    n.stats.rx_delivered = n.stats.rx_delivered +% 1;
 }
 
 // Delivers one ingress packet now (`SoftNic::deliver`).
-fn nic_deliver(inout n: Nic, inout mem: Slice[u8], in packet: Slice[u8]) -> DeliverOutcome {
+pub fn nic_deliver(inout n: Nic, inout mem: Slice[u8], in packet: Slice[u8]) -> DeliverOutcome {
     let len = packet.len();
     match n.admit(len) {
         Result::Ok(base) => {
-            let dst = wrapping_add(base, widen_u64(n.config.headroom));
+            let dst = base +% widen_u64(n.config.headroom);
             mem.try_copy_from(dst, in packet);
             n.delivered(base, len)
         },
