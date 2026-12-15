@@ -25,10 +25,10 @@ index 0a2b3d3e..4cd0899f 100644
  mod mirror;
 diff --git a/crates/vesper-port-abi/src/record.rs b/crates/vesper-port-abi/src/record.rs
 new file mode 100644
-index 00000000..0ba3733a
+index 00000000..b6797044
 --- /dev/null
 +++ b/crates/vesper-port-abi/src/record.rs
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,462 @@
 +//! Records the calls a generated binding makes into the Vesper library, as the
 +//! "calls v1" golden (feature `record`; used only while recording at the
 +//! `rust-compiler-final` tag). `vesper-port-harness` rewrites the binding so
@@ -57,12 +57,55 @@ index 00000000..0ba3733a
 +const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 +const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 +
++/// Prefix of the rows of a session (the calls on one handle, in order); it
++/// is no function name and no comment marker.
++pub const SESSION_MARK: char = '~';
++/// Prefix of a handle in the tokens of a session row, then its index.
++pub const HANDLE_MARK: char = '$';
++
++/// The token of a call that names a handle the recorder does not follow; such a call is dropped.
++const UNKNOWN_HANDLE: &str = "!unknown-handle";
++/// The status word of a call that returned.
++const STATUS_OK: &str = "ok";
++/// The status word of a call that failed.
++const STATUS_ERR: &str = "err";
++/// The prefix of the token of a run of words, and of a run of bytes.
++const WORDS_PREFIX: &str = "w";
++const BYTES_PREFIX: &str = "s";
++/// The prefix of the token of one scalar word.
++const NUMBER_PREFIX: &str = "n";
++
++/// A live handle: its type and the words it had after the last call.
++struct Handle {
++    id: u64,
++    kind: &'static str,
++    words: Vec<u64>,
++    session: usize,
++    local: usize,
++    /// The thread that made it: handles of two threads are told apart by this.
++    thread: std::thread::ThreadId,
++}
++
++/// The calls on a group of handles, in order, as rows with `$<index>` for a handle.
++#[derive(Default)]
++struct Session {
++    handles: usize,
++    rows: Vec<String>,
++    /// Another session this one was merged into.
++    merged_into: Option<usize>,
++    /// Two handles of it could not be told apart: its rows are not trustworthy.
++    tainted: bool,
++}
++
 +#[derive(Default)]
 +struct State {
 +    registered: bool,
 +    library: String,
 +    blobs: BTreeMap<String, String>,
 +    calls: BTreeSet<String>,
++    live: Vec<Handle>,
++    next_handle: u64,
++    sessions: Vec<Session>,
 +}
 +
 +static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -101,7 +144,7 @@ index 00000000..0ba3733a
 +}
 +
 +fn words_token<T: Abi>(items: &[T]) -> String {
-+    let mut out = String::from("w");
++    let mut out = String::from(WORDS_PREFIX);
 +    let mut buf = std::vec![0u64; T::WORDS];
 +    for (i, item) in items.iter().enumerate() {
 +        item.put(&mut buf);
@@ -116,7 +159,7 @@ index 00000000..0ba3733a
 +}
 +
 +fn bytes_token(bytes: &[u8]) -> String {
-+    let mut out = String::from("s");
++    let mut out = String::from(BYTES_PREFIX);
 +    for b in bytes {
 +        let _ = write!(out, "{b:02x}");
 +    }
@@ -127,10 +170,78 @@ index 00000000..0ba3733a
 +    let mut buf = std::vec![0u64; T::WORDS];
 +    value.put(&mut buf);
 +    if T::WORDS == 1 {
-+        std::format!("n{:x}", buf[0])
++        std::format!("{NUMBER_PREFIX}{:x}", buf[0])
 +    } else {
 +        words_token(&buf)
 +    }
++}
++
++/// The token of a scalar or `Abi` value (for the fields of a handle).
++pub fn token_abi<T: Abi>(value: &T) -> String {
++    abi_token(value)
++}
++
++/// The token of a sequence of `Abi` values, as their words.
++pub fn token_words<T: Abi>(items: &[T]) -> String {
++    words_token(items)
++}
++
++/// The token of a byte sequence.
++pub fn token_bytes(bytes: &[u8]) -> String {
++    bytes_token(bytes)
++}
++
++fn root(state: &State, mut session: usize) -> usize {
++    while let Some(next) = state.sessions[session].merged_into {
++        session = next;
++    }
++    session
++}
++
++/// The live handle of `kind` with these words that the current thread made, the most
++/// recently made first. When two of them have the same words, the session is
++/// tainted (it is left out of the golden).
++fn find_handle(state: &mut State, kind: &str, words: &[u64]) -> Option<usize> {
++    let me = std::thread::current().id();
++    let matching: Vec<usize> = (0..state.live.len())
++        .rev()
++        .filter(|&i| state.live[i].kind == kind && state.live[i].words == words && state.live[i].thread == me)
++        .collect();
++    if matching.len() > 1 {
++        for &i in &matching {
++            let r = root(state, state.live[i].session);
++            state.sessions[r].tainted = true;
++        }
++    }
++    matching.first().copied()
++}
++
++/// A call on this thread named a handle only another thread made. The handle may have
++/// moved here, and whatever the call did to it is not recorded: the sessions of the
++/// handles of `kind` with these words on other threads are tainted (left out of the golden).
++fn taint_other_threads(state: &mut State, kind: &str, words: &[u64]) {
++    let me = std::thread::current().id();
++    let others: Vec<usize> = (0..state.live.len())
++        .filter(|&i| state.live[i].kind == kind && state.live[i].words == words && state.live[i].thread != me)
++        .collect();
++    for i in others {
++        let r = root(state, state.live[i].session);
++        state.sessions[r].tainted = true;
++    }
++}
++
++/// The position of the live handle with this id, if it is still live.
++fn position(state: &State, id: u64) -> Option<usize> {
++    state.live.iter().position(|h| h.id == id)
++}
++
++/// Forgets the handle with these words (its `Drop` ran).
++pub fn forget(kind: &'static str, words: &[u64]) {
++    with_state(|state| {
++        if let Some(i) = find_handle(state, kind, words) {
++            state.live.remove(i);
++        }
++    });
 +}
 +
 +/// One call being recorded.
@@ -140,6 +251,12 @@ index 00000000..0ba3733a
 +    tokens: Vec<String>,
 +    /// The `&mut` arguments as the call left them, in parameter order.
 +    after: Vec<String>,
++    /// The handles the call took: index in `State::live`, and the parameter's `&mut`.
++    handles: Vec<(usize, bool)>,
++    /// A `&mut` handle's words after the call, to update the live handle with.
++    later: Vec<(usize, Vec<u64>)>,
++    /// The handle the call made, if it returned one.
++    new_handle: Option<(&'static str, Vec<u64>)>,
 +}
 +
 +/// Starts the record of a call to `name` of `library`.
@@ -149,6 +266,9 @@ index 00000000..0ba3733a
 +        name,
 +        tokens: Vec::new(),
 +        after: Vec::new(),
++        handles: Vec::new(),
++        later: Vec::new(),
++        new_handle: None,
 +    }
 +}
 +
@@ -181,48 +301,132 @@ index 00000000..0ba3733a
 +    pub fn after_bytes(&mut self, b: &[u8]) {
 +        self.after.push(bytes_token(b));
 +    }
++    /// A handle argument (`&Handle`, or `&mut Handle` when `mutable`): its token is
++    /// resolved when the call finishes. A handle this recorder never saw made (one
++    /// built by a path that is not recorded) cannot be recorded: the call is dropped.
++    pub fn handle(&mut self, kind: &'static str, words: &[u64], mutable: bool) {
++        let found = with_state(|state| {
++            let found = find_handle(state, kind, words).map(|i| state.live[i].id);
++            if found.is_none() {
++                taint_other_threads(state, kind, words);
++            }
++            found
++        });
++        match found {
++            Some(id) => {
++                self.tokens.push(std::format!("{HANDLE_MARK}{id}"));
++                self.handles.push((id as usize, mutable));
++            }
++            None => self.tokens.push(String::from(UNKNOWN_HANDLE)),
++        }
++    }
++    /// A `&mut` handle's state after the call: its words (to follow the handle) and
++    /// the tokens of its public fields.
++    pub fn after_handle(&mut self, words: &[u64], fields: Vec<String>) {
++        if let Some(&(i, _)) = self.handles.iter().filter(|h| h.1).nth(self.later.len()) {
++            self.later.push((i, words.to_vec()));
++        }
++        self.after.extend(fields);
++    }
 +    /// The call returned `()`.
 +    pub fn ok_unit(self) {
-+        self.finish("ok", None);
++        self.finish(STATUS_OK, None);
 +    }
 +    /// The call returned a scalar or `Abi` value.
 +    pub fn ok_abi<T: Abi>(self, value: &T) {
 +        let token = abi_token(value);
-+        self.finish("ok", Some(token));
++        self.finish(STATUS_OK, Some(token));
 +    }
 +    /// The call returned a string.
 +    pub fn ok_str(self, s: &str) {
 +        let token = bytes_token(s.as_bytes());
-+        self.finish("ok", Some(token));
++        self.finish(STATUS_OK, Some(token));
 +    }
 +    /// The call returned a byte vector.
 +    pub fn ok_bytes(self, b: &[u8]) {
 +        let token = bytes_token(b);
-+        self.finish("ok", Some(token));
++        self.finish(STATUS_OK, Some(token));
 +    }
 +    /// The call returned a vector of `Abi` values.
 +    pub fn ok_slice<T: Abi>(self, items: &[T]) {
 +        let token = words_token(items);
-+        self.finish("ok", Some(token));
++        self.finish(STATUS_OK, Some(token));
++    }
++    /// The call returned an owned handle, read out as the tokens of its public fields.
++    pub fn ok_fields(self, tokens: Vec<String>) {
++        self.finish_many(STATUS_OK, tokens);
++    }
++    /// The call returned a new session handle: its words and its public fields' tokens.
++    pub fn ok_new_handle(mut self, kind: &'static str, words: &[u64], fields: Vec<String>) {
++        let words = words.to_vec();
++        self.new_handle = Some((kind, words));
++        self.finish_many(STATUS_OK, fields);
 +    }
 +    /// The call failed with `e`.
 +    pub fn err<E: Abi>(self, e: &E) {
 +        let token = abi_token(e);
-+        self.finish("err", Some(token));
++        self.finish(STATUS_ERR, Some(token));
 +    }
 +    fn finish(self, status: &str, result: Option<String>) {
++        self.finish_many(status, result.into_iter().collect());
++    }
++    fn finish_many(self, status: &str, results: Vec<String>) {
 +        with_state(|state| {
 +            state.library = self.library.to_string();
++            // The sessions the call's handles belong to.
++            if self.tokens.iter().any(|t| t == UNKNOWN_HANDLE) {
++                return;
++            }
++            let mut roots: Vec<usize> = Vec::new();
++            for &(id, _) in &self.handles {
++                let Some(i) = position(state, id as u64) else { return };
++                roots.push(root(state, state.live[i].session));
++            }
++            roots.sort_unstable();
++            roots.dedup();
++            if roots.len() > 1 {
++                std::eprintln!("record: dropped a call of {} that joins two sessions", self.name);
++                // The call may have changed either session's handles: their later rows would
++                // depend on an operation the replay never makes.
++                for &r in &roots {
++                    state.sessions[r].tainted = true;
++                }
++                return;
++            }
++            let in_session = !roots.is_empty() || self.new_handle.is_some();
++            let session = match roots.first() {
++                Some(&r) => r,
++                None if in_session => {
++                    state.sessions.push(Session::default());
++                    state.sessions.len() - 1
++                }
++                None => 0,
++            };
 +            let mut line = String::from(self.name);
 +            for token in self.tokens {
-+                let token = intern(state, token);
++                let token = match token.strip_prefix(HANDLE_MARK).and_then(|n| n.parse::<u64>().ok()) {
++                    Some(id) => match position(state, id) {
++                        Some(i) => std::format!("{HANDLE_MARK}{}", state.live[i].local),
++                        None => return,
++                    },
++                    None => intern(state, token),
++                };
 +                line.push(' ');
 +                line.push_str(&token);
 +            }
 +            line.push_str(" -> ");
 +            line.push_str(status);
-+            if let Some(token) = result {
-+                let token = intern(state, token);
++            let mut results = results;
++            if let Some((kind, words)) = self.new_handle {
++                let local = state.sessions[session].handles;
++                state.sessions[session].handles += 1;
++                results.insert(0, std::format!("{HANDLE_MARK}{local}"));
++                let id = state.next_handle;
++                state.next_handle += 1;
++                state.live.push(Handle { id, kind, words, session, local, thread: std::thread::current().id() });
++            }
++            for token in results {
++                let token = if token.starts_with(HANDLE_MARK) { token } else { intern(state, token) };
 +                line.push(' ');
 +                line.push_str(&token);
 +            }
@@ -231,7 +435,16 @@ index 00000000..0ba3733a
 +                line.push(' ');
 +                line.push_str(&token);
 +            }
-+            state.calls.insert(line);
++            for (id, words) in self.later {
++                if let Some(i) = position(state, id as u64) {
++                    state.live[i].words = words;
++                }
++            }
++            if in_session {
++                state.sessions[session].rows.push(line);
++            } else {
++                state.calls.insert(line);
++            }
 +        });
 +    }
 +}
@@ -242,11 +455,15 @@ index 00000000..0ba3733a
 +        return Ok(());
 +    };
 +    let (library, mut blobs, mut calls) = with_state(|s| {
-+        (
-+            s.library.clone(),
-+            s.blobs.clone(),
-+            s.calls.clone(),
-+        )
++        let mut calls = s.calls.clone();
++        for session in s.sessions.iter().filter(|x| x.merged_into.is_none() && !x.tainted && !x.rows.is_empty()) {
++            // The id is the hash of the rows: equal sessions of two tests are one.
++            let id = fnv(&session.rows.join("\n"));
++            for (step, row) in session.rows.iter().enumerate() {
++                calls.insert(std::format!("{SESSION_MARK}{id:016x}.{step:06x} {row}"));
++            }
++        }
++        (s.library.clone(), s.blobs.clone(), calls)
 +    });
 +    let mut header = std::env::var(PROVENANCE_ENV).ok();
 +    if let Ok(old) = std::fs::read_to_string(&path) {
@@ -276,10 +493,10 @@ index 00000000..0ba3733a
 +}
 diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
 new file mode 100644
-index 00000000..6515396e
+index 00000000..e7469c57
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
-@@ -0,0 +1,1201 @@
+@@ -0,0 +1,1650 @@
 +//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
 +//! the recorder): writes the Vesper package that replays a recorded golden.
 +//!
@@ -306,10 +523,50 @@ index 00000000..6515396e
 +const ERROR_SHARE_DIVISOR: usize = 5;
 +/// Rows with the smallest arguments that `trim` keeps of every function, besides the spread.
 +const SMALLEST_KEPT: usize = 2;
++/// Rows kept of each kind of failure.
++const ERROR_KIND_ROWS: usize = 2;
 +/// The share of the recorded calls of a function a replay may not drop below.
 +const FLOOR_DIVISOR: usize = 2;
 +/// A row (with the blobs it names) over this many bytes is left out by `trim`.
 +const DEFAULT_MAX_ROW_BYTES: usize = 6000;
++/// Prefix of the rows of a session (see `vesper_port_abi::record::SESSION_MARK`).
++const SESSION_MARK: char = '~';
++/// The token of a session row that names its function: the first is the session id and step.
++const SESSION_FUNCTION_TOKEN: usize = 1;
++/// What a failing row has between its call and its error token, with and without the space after.
++const ERR_MARK: &str = " -> err";
++const ERR_SEPARATOR: &str = " -> err ";
++/// A session replays a whole run of calls, so `trim` keeps a third as many of a shape as of a row.
++const SESSION_CAP_DIVISOR: usize = 3;
++/// Whatever the cap, `trim` keeps this many sessions of a shape, one failing session of each
++/// kind of failure and the smallest of a shape: sessions cost most to replay.
++const SESSION_LEAST_CAP: usize = 2;
++const SESSION_ERROR_ROWS: usize = 1;
++const SESSION_SMALLEST_KEPT: usize = 1;
++/// A session is cut to its first rows (a prefix of a session is a session: every later row
++/// only depends on the state the earlier ones left); a long run costs the replay the most.
++const DEFAULT_SESSION_ROWS: usize = 150;
++/// A session (with the blobs it names) over this many bytes is left out by `trim`.
++const DEFAULT_MAX_SESSION_BYTES: usize = 60000;
++
++// Command-line layout: `<command> <in> <out> <cap> [row bytes] [session rows] [session bytes]`.
++const ARG_COMMAND: usize = 1;
++const ARG_INPUT: usize = 2;
++const ARG_OUTPUT: usize = 3;
++const ARG_CAP: usize = 4;
++const ARG_ROW_BYTES: usize = 5;
++const ARG_SESSION_ROWS: usize = 6;
++const ARG_SESSION_BYTES: usize = 7;
++/// `drop` lists its rows after the output path.
++const ARG_FIRST_DROPPED_ROW: usize = 4;
++/// Program name plus arguments: `trim` takes a cap and up to three options, `generate` three paths.
++const TRIM_MIN_ARGS: usize = ARG_CAP + 1;
++const TRIM_MAX_ARGS: usize = ARG_SESSION_BYTES + 1;
++/// `generate <crate dir> <golden> <out dir>` has no command word.
++const GENERATE_CRATE_DIR: usize = 1;
++const GENERATE_GOLDEN: usize = 2;
++const GENERATE_OUT_DIR: usize = 3;
++const GENERATE_ARGS: usize = GENERATE_OUT_DIR + 1;
 +
 +#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 +enum Sc {
@@ -319,6 +576,7 @@ index 00000000..6515396e
 +    U64,
 +    Usize,
 +    Bool,
++    I32,
 +    I64,
 +    F32,
 +    F64,
@@ -333,6 +591,7 @@ index 00000000..6515396e
 +            "u64" => Sc::U64,
 +            "usize" => Sc::Usize,
 +            "bool" => Sc::Bool,
++            "i32" => Sc::I32,
 +            "i64" => Sc::I64,
 +            "f32" => Sc::F32,
 +            "f64" => Sc::F64,
@@ -347,6 +606,7 @@ index 00000000..6515396e
 +            Sc::U64 => "u64",
 +            Sc::Usize => "usize",
 +            Sc::Bool => "bool",
++            Sc::I32 => "i32",
 +            Sc::I64 => "i64",
 +            Sc::F32 => "f32",
 +            Sc::F64 => "f64",
@@ -357,6 +617,7 @@ index 00000000..6515396e
 +        match self {
 +            Sc::U64 => v.to_string(),
 +            Sc::Bool => format!("if {v} {{ 1 }} else {{ 0 }}"),
++            Sc::I32 => format!("wrapping_u64(widen_i64({v}))"),
 +            Sc::I64 => format!("wrapping_u64({v})"),
 +            Sc::F64 => format!("to_bits_f64({v})"),
 +            Sc::F32 => format!("widen_u64(to_bits_f32({v}))"),
@@ -369,6 +630,7 @@ index 00000000..6515396e
 +            Sc::U64 => e.to_string(),
 +            Sc::Usize => format!("size_of_word({e})"),
 +            Sc::Bool => format!("{e} != 0"),
++            Sc::I32 => format!("wrapping_i32(wrapping_u32({e}))"),
 +            Sc::I64 => format!("wrapping_i64({e})"),
 +            Sc::U32 => format!("wrapping_u32({e})"),
 +            Sc::U16 => format!("wrapping_u16({e})"),
@@ -387,6 +649,8 @@ index 00000000..6515396e
 +    Unit,
 +    Slice(Box<Ty>),
 +    Seq(Box<Ty>),
++    /// `Option[scalar]`, a result only.
++    Option(Box<Ty>),
 +    Named(String),
 +}
 +
@@ -394,6 +658,8 @@ index 00000000..6515396e
 +struct Field {
 +    name: String,
 +    ty: Ty,
++    /// Declared `pub` (a handle's other fields are scratch state, not recorded).
++    public: bool,
 +}
 +
 +#[derive(Clone, Copy, PartialEq)]
@@ -601,6 +867,12 @@ index 00000000..6515396e
 +            };
 +        }
 +    }
++    if let Some(inner) = t.strip_prefix("Option[").and_then(|r| r.strip_suffix(']')) {
++        return match parse_ty(inner, known)? {
++            elem @ (Ty::Scalar(_) | Ty::Named(_)) => Ok(Ty::Option(Box::new(elem))),
++            _ => Err(format!("unsupported element type `{inner}`")),
++        };
++    }
 +    if known.contains(t) {
 +        return Ok(Ty::Named(t.to_string()));
 +    }
@@ -610,9 +882,10 @@ index 00000000..6515396e
 +fn parse_fields(body: &str, known: &BTreeSet<String>) -> Result<Vec<Field>, String> {
 +    let mut fields = Vec::new();
 +    for part in split_top(body) {
++        let public = part.trim_start().starts_with("pub ");
 +        let part = part.trim_start_matches("pub ").trim();
 +        let (n, t) = part.split_once(':').ok_or("field without a type")?;
-+        fields.push(Field { name: n.trim().to_string(), ty: parse_ty(t, known)? });
++        fields.push(Field { name: n.trim().to_string(), ty: parse_ty(t, known)?, public });
 +    }
 +    Ok(fields)
 +}
@@ -628,7 +901,7 @@ index 00000000..6515396e
 +    if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
 +        let mut fields = Vec::new();
 +        for (i, t) in split_top(inner).iter().enumerate() {
-+            fields.push(Field { name: format!("p{i}"), ty: parse_ty(t, known)? });
++            fields.push(Field { name: format!("p{i}"), ty: parse_ty(t, known)?, public: true });
 +        }
 +        return Ok(Variant { name, shape: Shape::Tuple, fields });
 +    }
@@ -702,7 +975,7 @@ index 00000000..6515396e
 +        words.pop();
 +        let mode = words.join(" ");
 +        let ty = parse_ty(ty, known)?;
-+        if mode == "out" || (mode == "inout" && !matches!(ty, Ty::Slice(_))) {
++        if mode == "out" || (mode == "inout" && !matches!(ty, Ty::Slice(_) | Ty::Named(_) | Ty::Scalar(_))) {
 +            return Err(format!("`{mode}` parameter of type `{}`", ty_text(&ty)));
 +        }
 +        params.push(Param { mode, ty });
@@ -758,6 +1031,7 @@ index 00000000..6515396e
 +        Ty::Unit => "Unit".into(),
 +        Ty::Slice(e) => format!("Slice[{}]", ty_text(e)),
 +        Ty::Seq(e) => format!("ChunkSeq[{}]", ty_text(e)),
++        Ty::Option(e) => format!("Option[{}]", ty_text(e)),
 +        Ty::Named(n) => n.clone(),
 +    }
 +}
@@ -814,7 +1088,7 @@ index 00000000..6515396e
 +                }
 +                Ok(())
 +            }
-+            Ty::Slice(e) | Ty::Seq(e) => self.reach(e, seen),
++            Ty::Slice(e) | Ty::Seq(e) | Ty::Option(e) => self.reach(e, seen),
 +            _ => Ok(()),
 +        }
 +    }
@@ -826,6 +1100,16 @@ index 00000000..6515396e
 +        .filter_map(|l| l.strip_prefix("pub fn "))
 +        .filter_map(|l| l.split('(').next())
 +        .map(|s| s.to_string())
++        .collect()
++}
++
++/// The owned handle types of the binding: structs of `words: [u64; N]`.
++fn binding_handles(binding: &str) -> BTreeSet<String> {
++    let lines: Vec<&str> = binding.lines().collect();
++    lines
++        .windows(2)
++        .filter(|w| w[1].trim_start().starts_with("words: [u64;"))
++        .filter_map(|w| w[0].trim().strip_prefix("pub struct ").map(|r| r.trim_end_matches('{').trim().to_string()))
 +        .collect()
 +}
 +
@@ -858,6 +1142,12 @@ index 00000000..6515396e
 +    put_items: BTreeMap<String, Ty>,
 +    /// Some function has an `inout` parameter, whose end state follows the result.
 +    separator: bool,
++    /// Types an `Option` result holds, whose word count a `None` pads out to.
++    option_named: BTreeSet<String>,
++    /// Some check reads the arguments of a plain row.
++    arg_first_plain: bool,
++    /// Some check reads the arguments of a session row.
++    arg_first_session: bool,
 +}
 +
 +impl Needs {
@@ -890,8 +1180,13 @@ index 00000000..6515396e
 +    }
 +}
 +
-+fn supported(model: &Model, f: &Func, used: &mut BTreeSet<String>) -> Result<(), String> {
++fn supported(model: &Model, f: &Func, used: &mut BTreeSet<String>, sessions: &BTreeSet<String>) -> Result<(), String> {
 +    for p in &f.params {
++        if let (Ty::Named(n), "inout") = (&p.ty, p.mode.as_str()) {
++            if !sessions.contains(n) && !matches!(model.decls.get(n), Some(Decl::Struct(_))) {
++                return Err(format!("`inout` parameter of type `{n}`"));
++            }
++        }
 +        match &p.ty {
 +            Ty::Str | Ty::Scalar(_) | Ty::Named(_) | Ty::Slice(_) => {}
 +            other => return Err(format!("parameter of type `{}`", ty_text(other))),
@@ -908,15 +1203,32 @@ index 00000000..6515396e
 +    Ok(())
 +}
 +
++/// What sets a failing row apart: the kind of its error (the first word of its token),
++/// so each kind of failure has rows of its own.
++fn error_key(name: &str, line: &str) -> String {
++    match line.split(ERR_SEPARATOR).nth(1) {
++        Some(rest) => {
++            let token = rest.split(' ').next().unwrap_or("");
++            let kind = token.split(',').next().unwrap_or("");
++            format!("{name}!{kind}")
++        }
++        None => name.to_string(),
++    }
++}
++
 +/// `vesper-glue trim <in> <out> <cap> [max row bytes]`: keeps at most `cap` rows of each
 +/// function (a fifth of them failures when there are as many), spread evenly
 +/// over the recording, and the blobs those rows use. A golden is read whole by
 +/// `include_str`, which stops at 1 MiB, and a replay costs about 13 ms a call.
-+fn trim(input: &Path, output: &Path, cap: usize, max_row_bytes: usize) {
++fn trim(input: &Path, output: &Path, cap: usize, max_row_bytes: usize, session_rows: usize, max_session_bytes: usize) {
 +    let text = fs::read_to_string(input).unwrap();
 +    let mut header = Vec::new();
 +    let mut blobs: BTreeMap<String, String> = BTreeMap::new();
 +    let mut rows: Vec<(String, bool, String)> = Vec::new();
++    // The unit of each session, by session id.
++    let mut sessions: BTreeMap<String, usize> = BTreeMap::new();
++    // Rows kept so far of each session.
++    let mut session_len: BTreeMap<String, usize> = BTreeMap::new();
 +    for line in text.lines() {
 +        if line.starts_with('#') {
 +            header.push(line.to_string());
@@ -925,20 +1237,53 @@ index 00000000..6515396e
 +            blobs.insert(id.to_string(), line.to_string());
 +        } else if !line.is_empty() {
 +            let name = line.split(' ').next().unwrap().to_string();
-+            rows.push((name, line.contains(" -> err"), line.to_string()));
++            if name.starts_with(SESSION_MARK) {
++                // The rows of a session are kept or left out together.
++                let session = name.split('.').next().unwrap().to_string();
++                let function = line.split(' ').nth(SESSION_FUNCTION_TOKEN).unwrap_or("").to_string();
++                let len = session_len.entry(session.clone()).or_insert(0);
++                if *len >= session_rows {
++                    continue;
++                }
++                *len += 1;
++                match sessions.get(&session) {
++                    Some(&at) => {
++                        let unit: &mut (String, bool, String) = &mut rows[at];
++                        if !unit.0.split(',').any(|f| f == function) {
++                            unit.0.push(',');
++                            unit.0.push_str(&function);
++                        }
++                        if line.contains(ERR_MARK) && !unit.1 {
++                            // A session that fails is kept for the kind of failure and the call
++                            // that failed, whatever else it did.
++                            unit.1 = true;
++                            unit.0 = error_key(&format!("{SESSION_MARK}{function}"), line);
++                        }
++                        unit.2.push('\n');
++                        unit.2.push_str(line);
++                    }
++                    None => {
++                        sessions.insert(session, rows.len());
++                        rows.push((format!("{SESSION_MARK}{function}"), line.contains(ERR_MARK), line.to_string()));
++                    }
++                }
++            } else {
++                rows.push((error_key(&name, line), line.contains(ERR_MARK), line.to_string()));
++            }
 +        }
 +    }
 +    let mut by_fn: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
 +    let weight = |line: &str| -> usize {
 +        line.len()
 +            + line
-+                .split(' ')
++                .split([' ', '\n'])
 +                .filter_map(|t| t.strip_prefix('@'))
 +                .map(|id| blobs.get(id).map(|b| b.len()).unwrap_or(0))
 +                .sum::<usize>()
 +    };
 +    for (i, (name, err, line)) in rows.iter().enumerate() {
-+        if weight(line) > max_row_bytes {
++        let limit = if name.starts_with(SESSION_MARK) { max_session_bytes } else { max_row_bytes };
++        if weight(line) > limit {
 +            continue;
 +        }
 +        let e = by_fn.entry(name.clone()).or_default();
@@ -955,8 +1300,16 @@ index 00000000..6515396e
 +        (0..n).map(|k| all[k * all.len() / n]).collect()
 +    };
 +    let mut keep = BTreeSet::new();
-+    for (oks, errs) in by_fn.values() {
-+        let err_share = errs.len().min((cap / ERROR_SHARE_DIVISOR).max(1)).min(cap);
++    for (key, (oks, errs)) in &by_fn {
++        let session = key.starts_with(SESSION_MARK);
++        if session {
++            // Sessions are chosen below, to cover every function and every kind of failure.
++            continue;
++        }
++        let cap = if session { (cap / SESSION_CAP_DIVISOR).max(SESSION_LEAST_CAP) } else { cap };
++        let (error_rows, smallest_kept) = if session { (SESSION_ERROR_ROWS, SESSION_SMALLEST_KEPT) } else { (ERROR_KIND_ROWS, SMALLEST_KEPT) };
++        // A kind of failure with no success under its key has its rows to itself.
++        let err_share = if oks.is_empty() { errs.len().min(error_rows) } else { errs.len().min((cap / ERROR_SHARE_DIVISOR).max(1)).min(cap) };
 +        let ok_share = cap - err_share.min(cap);
 +        let ok_take = oks.len().min(ok_share + (err_share - errs.len().min(err_share)));
 +        keep.extend(spread(oks, ok_take.max(1).min(oks.len())));
@@ -964,8 +1317,46 @@ index 00000000..6515396e
 +        // mutant most often flips, and an even spread over a long recording skips them.
 +        let mut smallest = oks.clone();
 +        smallest.sort_by_key(|i| weight(&rows[*i].2));
-+        keep.extend(smallest.into_iter().take(SMALLEST_KEPT));
++        keep.extend(smallest.into_iter().take(smallest_kept));
 +        keep.extend(spread(errs, err_share.min(errs.len())));
++    }
++    // Every function a session calls is replayed by the cheapest sessions that call it: take the
++    // session that adds most functions per row until none adds one.
++    let session_functions = |at: usize| -> BTreeSet<String> {
++        let mut features = BTreeSet::new();
++        for l in rows[at].2.lines() {
++            if let Some(function) = l.split(' ').nth(SESSION_FUNCTION_TOKEN) {
++                features.insert(function.to_string());
++                if l.contains(ERR_MARK) {
++                    features.insert(error_key(function, l));
++                }
++            }
++        }
++        features
++    };
++    let candidates: Vec<usize> = by_fn
++        .iter()
++        .filter(|(k, _)| k.starts_with(SESSION_MARK))
++        .flat_map(|(_, (oks, errs))| oks.iter().chain(errs.iter()).copied())
++        .collect();
++    let mut covered: BTreeSet<String> = BTreeSet::new();
++    loop {
++        let best = candidates
++            .iter()
++            .filter(|i| !keep.contains(i))
++            .map(|i| (session_functions(*i).difference(&covered).count(), *i))
++            .filter(|(new, _)| *new > 0)
++            .max_by(|(an, ai), (bn, bi)| {
++                let (al, bl) = (rows[*ai].2.lines().count(), rows[*bi].2.lines().count());
++                (an * bl).cmp(&(bn * al)).then(bi.cmp(ai))
++            });
++        match best {
++            Some((_, at)) => {
++                covered.extend(session_functions(at));
++                keep.insert(at);
++            }
++            None => break,
++        }
 +    }
 +    let mut out = String::new();
 +    for h in &header {
@@ -974,7 +1365,7 @@ index 00000000..6515396e
 +    }
 +    let mut used = BTreeSet::new();
 +    for i in &keep {
-+        for tok in rows[*i].2.split(' ') {
++        for tok in rows[*i].2.split([' ', '\n']) {
 +            if let Some(id) = tok.strip_prefix('@') {
 +                used.insert(id.to_string());
 +            }
@@ -989,7 +1380,7 @@ index 00000000..6515396e
 +        out.push('\n');
 +    }
 +    fs::write(output, out).unwrap();
-+    eprintln!("vesper-glue: kept {} of {} rows, {} blobs", keep.len(), rows.len(), used.len());
++    eprintln!("vesper-glue: kept {} of {} rows or sessions, {} blobs", keep.len(), rows.len(), used.len());
 +}
 +
 +/// `vesper-glue drop <in> <out> <row>...`: removes the call rows with these
@@ -1028,21 +1419,33 @@ index 00000000..6515396e
 +
 +fn main() {
 +    let args: Vec<String> = std::env::args().collect();
-+    if args.len() >= 5 && args[1] == "drop" {
-+        let rows: BTreeSet<usize> = args[4..].iter().map(|a| a.parse().expect("row number")).collect();
-+        drop_rows(Path::new(&args[2]), Path::new(&args[3]), &rows);
++    if args.len() > ARG_FIRST_DROPPED_ROW && args[ARG_COMMAND] == "drop" {
++        let rows: BTreeSet<usize> =
++            args[ARG_FIRST_DROPPED_ROW..].iter().map(|a| a.parse().expect("row number")).collect();
++        drop_rows(Path::new(&args[ARG_INPUT]), Path::new(&args[ARG_OUTPUT]), &rows);
 +        return;
 +    }
-+    if (args.len() == 5 || args.len() == 6) && args[1] == "trim" {
-+        let max_row = args.get(5).map(|a| a.parse().expect("max row bytes")).unwrap_or(DEFAULT_MAX_ROW_BYTES);
-+        trim(Path::new(&args[2]), Path::new(&args[3]), args[4].parse().expect("cap"), max_row);
++    if (TRIM_MIN_ARGS..=TRIM_MAX_ARGS).contains(&args.len()) && args[ARG_COMMAND] == "trim" {
++        let arg = |at: usize, default: usize| args.get(at).map(|a| a.parse().expect("number")).unwrap_or(default);
++        trim(
++            Path::new(&args[ARG_INPUT]),
++            Path::new(&args[ARG_OUTPUT]),
++            args[ARG_CAP].parse().expect("cap"),
++            arg(ARG_ROW_BYTES, DEFAULT_MAX_ROW_BYTES),
++            arg(ARG_SESSION_ROWS, DEFAULT_SESSION_ROWS),
++            arg(ARG_SESSION_BYTES, DEFAULT_MAX_SESSION_BYTES),
++        );
 +        return;
 +    }
-+    if args.len() != 4 {
++    if args.len() != GENERATE_ARGS {
 +        eprintln!("usage: vesper-glue <crate dir> <golden file> <out dir> | trim <in> <out> <cap>");
 +        std::process::exit(2);
 +    }
-+    let (crate_dir, golden_path, out_dir) = (Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]));
++    let (crate_dir, golden_path, out_dir) = (
++        Path::new(&args[GENERATE_CRATE_DIR]),
++        Path::new(&args[GENERATE_GOLDEN]),
++        Path::new(&args[GENERATE_OUT_DIR]),
++    );
 +    let lib_dir = crate_dir.join("vesper");
 +    let mut sources = String::new();
 +    let mut files: Vec<_> = fs::read_dir(lib_dir.join("src"))
@@ -1066,17 +1469,45 @@ index 00000000..6515396e
 +    let binding = fs::read_to_string(crate_dir.join("port/binding.rs")).unwrap();
 +    let golden = fs::read_to_string(golden_path).unwrap();
 +    let model = parse(&sources);
++    let handles = binding_handles(&binding);
 +
 +    let exported: BTreeSet<String> = binding_functions(&binding).into_iter().filter(|n| n != "live_allocations").collect();
 +    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
++    // The calls made inside sessions, by function.
++    let mut session_counts: BTreeMap<String, usize> = BTreeMap::new();
 +    for line in golden.lines() {
 +        if line.starts_with('#') || line.starts_with('@') {
 +            continue;
 +        }
-+        if let Some(n) = line.split(' ').next() {
-+            *counts.entry(n.to_string()).or_default() += 1;
++        let mut parts = line.split(' ');
++        match parts.next() {
++            Some(n) if n.starts_with(SESSION_MARK) => {
++                if let Some(f) = parts.next() {
++                    *session_counts.entry(f.to_string()).or_default() += 1;
++                }
++            }
++            Some(n) => *counts.entry(n.to_string()).or_default() += 1,
++            None => {}
 +        }
 +    }
++    for (name, n) in &session_counts {
++        *counts.entry(name.clone()).or_default() += n;
++    }
++    // The handle types a function takes: their calls are replayed in sessions.
++    let session_types: BTreeSet<String> = model
++        .funcs
++        .iter()
++        .filter_map(|(_, f)| f.as_ref().ok())
++        .flat_map(|f| f.params.iter())
++        .filter_map(|p| match &p.ty {
++            Ty::Named(n) if handles.contains(n) => Some(n.clone()),
++            _ => None,
++        })
++        .collect();
++    let in_session = |f: &Func| {
++        f.params.iter().any(|p| matches!(&p.ty, Ty::Named(n) if session_types.contains(n)))
++            || matches!(&f.ret, Ty::Named(n) if session_types.contains(n))
++    };
 +
 +    let mut skipped: Vec<String> = Vec::new();
 +    let mut funcs: Vec<&Func> = Vec::new();
@@ -1085,7 +1516,7 @@ index 00000000..6515396e
 +        match model.funcs.iter().find(|(n, _)| n == name) {
 +            Some((_, Ok(f))) if counts.get(name).copied().unwrap_or(0) > 0 => {
 +                let mut mine = BTreeSet::new();
-+                match supported(&model, f, &mut mine) {
++                match supported(&model, f, &mut mine, &session_types) {
 +                    Ok(()) => {
 +                        used.extend(mine);
 +                        funcs.push(f);
@@ -1113,12 +1544,28 @@ index 00000000..6515396e
 +        }
 +    }
 +
++    // A fallible constructor of a session handle that takes no handle: its failures are recorded
++    // as plain rows (no handle was made, so there is no session), and are replayed as such.
++    let fails_plain = |f: &Func| {
++        f.fail.is_some()
++            && matches!(&f.ret, Ty::Named(n) if session_types.contains(n))
++            && !f.params.iter().any(|p| matches!(&p.ty, Ty::Named(n) if session_types.contains(n)))
++    };
 +    // The checks, which collect what the rest needs.
 +    let mut need = Needs::default();
 +    let mut checks = String::new();
 +    let mut tries = String::new();
++    let mut passes: Vec<(&Func, bool)> = Vec::new();
 +    for f in &funcs {
++        passes.push((f, false));
++        if fails_plain(f) {
++            passes.push((f, true));
++        }
++    }
++    for (f, plain_failure) in passes {
 +        let fname = &f.name;
++        let session = in_session(f) && !plain_failure;
++        let mut hparams: Vec<(usize, String, bool)> = Vec::new();
 +        let call_args: Vec<String> = f
 +            .params
 +            .iter()
@@ -1142,7 +1589,7 @@ index 00000000..6515396e
 +            })
 +            .collect();
 +        let call = format!("{fname}({})", call_args.join(", "));
-+        if let Some(e) = &f.fail {
++        if let (Some(e), false) = (&f.fail, plain_failure) {
 +            let r = ty_text(&f.ret);
 +            let et = ty_text(e);
 +            let _ = writeln!(
@@ -1151,16 +1598,45 @@ index 00000000..6515396e
 +                header_params.join(", ")
 +            );
 +        }
-+        let _ = writeln!(checks, "fn check_{fname}(in text: Slice[u8], in ix: Index, c: Call) -> bool {{");
++        if session {
++            let _ = writeln!(checks, "fn step_{fname}(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables) -> bool {{");
++        } else {
++            let _ = writeln!(checks, "fn check_{fname}(in text: Slice[u8], in ix: Index, c: Call) -> bool {{");
++        }
++        if !f.params.is_empty() {
++            // The arguments are read one after the other from the first one's position.
++            let first = if session { "ARG_FIRST_SESSION" } else { "ARG_FIRST_PLAIN" };
++            if session {
++                need.arg_first_session = true;
++            } else {
++                need.arg_first_plain = true;
++            }
++            let _ = writeln!(checks, "    let mut at: u64 = {first};");
++        }
 +        let mut pass: Vec<String> = Vec::new();
 +        let mut posts = String::new();
 +        for (i, p) in f.params.iter().enumerate() {
 +            let inout = p.mode == "inout";
++            let last = i + 1 == f.params.len();
++            let advance = if last { "" } else { "    at = wrapping_add(at, 1);\n" };
++            if let Ty::Named(n) = &p.ty {
++                if session_types.contains(n) {
++                    pass.push(if inout { format!("inout h{i}") } else { format!("in h{i}") });
++                    if inout {
++                        need.separator = true;
++                        need.put_named.insert(n.clone());
++                        let _ = write!(posts, "push_separator(inout got);\nput_{}(inout got, in h{i});\n", snake(n));
++                    }
++                    hparams.push((i, n.clone(), inout));
++                    let _ = write!(checks, "    let l{i} = arg_local(in text, in ix, c, at);\n{advance}");
++                    continue;
++                }
++            }
 +            let read = match &p.ty {
 +                Ty::Str => {
 +                    need.string = true;
 +                    pass.push(format!("in a{i}.as_str()"));
-+                    format!("arg_string(in text, in ix, c, {i})")
++                    format!("arg_string(in text, in ix, c, at)")
 +                }
 +                Ty::Slice(e) => {
 +                    if inout {
@@ -1181,17 +1657,17 @@ index 00000000..6515396e
 +                    match **e {
 +                        Ty::Scalar(Sc::U64) => {
 +                            need.words = true;
-+                            format!("arg_words(in text, in ix, c, {i})")
++                            format!("arg_words(in text, in ix, c, at)")
 +                        }
 +                        Ty::Scalar(Sc::U8) => {
 +                            need.bytes = true;
-+                            format!("arg_bytes(in text, in ix, c, {i})")
++                            format!("arg_bytes(in text, in ix, c, at)")
 +                        }
 +                        _ => {
 +                            need.words = true;
 +                            need.next_call(e);
 +                            need.items.insert(key(e), (**e).clone());
-+                            format!("items_{}(in text, in ix, c, {i})", key(e))
++                            format!("items_{}(in text, in ix, c, at)", key(e))
 +                        }
 +                    }
 +                }
@@ -1200,23 +1676,43 @@ index 00000000..6515396e
 +                    if *sc == Sc::Usize {
 +                        need.size = true;
 +                    }
-+                    pass.push(format!("a{i}"));
-+                    sc.from_word(&format!("arg_word(in text, in ix, c, {i})"))
++                    if inout {
++                        pass.push(format!("inout a{i}"));
++                        need.separator = true;
++                        let _ = write!(posts, "push_separator(inout got);\npush_word(inout got, {});\n", sc.to_word(&format!("a{i}")));
++                    } else {
++                        pass.push(format!("a{i}"));
++                    }
++                    sc.from_word(&format!("arg_word(in text, in ix, c, at)"))
 +                }
 +                Ty::Named(n) => {
 +                    need.words = true;
 +                    need.next_call(&p.ty);
 +                    need.arg_named.insert(n.clone());
-+                    pass.push(if p.mode == "in" { format!("in a{i}") } else { format!("a{i}") });
-+                    format!("arg_{}(in text, in ix, c, {i})", snake(n))
++                    if inout {
++                        // A copy struct the call updates: its words after the call follow the result.
++                        pass.push(format!("inout a{i}"));
++                        need.separator = true;
++                        need.put_named.insert(n.clone());
++                        let _ = write!(posts, "push_separator(inout got);\nput_{}(inout got, a{i});\n", snake(n));
++                    } else {
++                        pass.push(if p.mode == "in" { format!("in a{i}") } else { format!("a{i}") });
++                    }
++                    format!("arg_{}(in text, in ix, c, at)", snake(n))
 +                }
 +                _ => unreachable!(),
 +            };
 +            let binder = if inout { "let mut" } else { "let" };
-+            let _ = writeln!(checks, "    {binder} a{i} = {read};");
++            let _ = write!(checks, "    {binder} a{i} = {read};\n{advance}");
 +        }
 +        let _ = writeln!(checks, "    let mut got = ChunkSeq::new[u8]();");
-+        let mut push_ok = |ret: &Ty, v: &str, need: &mut Needs| -> String {
++        // A new handle of a type whose table the call also borrows (a clone) is put in the table
++        // after the call, once the borrow has ended.
++        let staged: Option<String> = match &f.ret {
++            Ty::Named(n) if session_types.contains(n) && hparams.iter().any(|(_, h, _)| h == n) => Some(n.clone()),
++            _ => None,
++        };
++        let push_ok = |ret: &Ty, v: &str, need: &mut Needs| -> String {
 +            match ret {
 +                Ty::Unit => String::new(),
 +                Ty::Scalar(sc) => format!("push_word(inout got, {});", sc.to_word(v)),
@@ -1229,18 +1725,89 @@ index 00000000..6515396e
 +                    }
 +                },
 +                Ty::String => format!("push_bytes(inout got, in {v}.as_bytes());"),
++                Ty::Option(e) => {
++                    // The recorder writes the tag, then the value, as one `w` token.
++                    if let Ty::Named(n) = &**e {
++                        // A `None` is its tag and as many zero words as the value has.
++                        need.option_named.insert(n.clone());
++                        let (s, w) = (snake(n), upper(&snake(n)));
++                        return format!(
++                            "let mut ow = ChunkSeq::new[u64]();\n            match {v} {{\n                Option::Some(x) => {{\n                    ow.push(OPTION_SOME);\n                    push_{s}(inout ow, x);\n                }},\n                Option::None => {{\n                    ow.push(OPTION_NONE);\n                    for _ in 0..{w}_WORDS {{\n                        ow.push(0);\n                    }}\n                }},\n            }}\n            push_words(inout got, in ow.as_slice());"
++                        );
++                    }
++                    let Ty::Scalar(sc) = &**e else { unreachable!() };
++                    format!(
++                        "let mut ow = ChunkSeq::new[u64]();\n            match {v} {{\n                Option::Some(x) => {{\n                    ow.push(OPTION_SOME);\n                    ow.push({});\n                }},\n                Option::None => {{\n                    ow.push(OPTION_NONE);\n                    ow.push(0);\n                }},\n            }}\n            push_words(inout got, in ow.as_slice());",
++                        sc.to_word("x")
++                    )
++                }
++                Ty::Named(n) if session_types.contains(n) => {
++                    // A new handle: its number, its public fields, and the table keeps it.
++                    need.put_named.insert(n.clone());
++                    need.separator = true;
++                    let s = snake(n);
++                    if staged.as_deref() == Some(n.as_str()) {
++                        return format!(
++                            "push_local(inout got, fresh_at);\n            push_separator(inout got);\n            put_{s}(inout got, in {v});\n            fresh = Option::Some(sink {v});"
++                        );
++                    }
++                    format!(
++                        "let l = t.next;\n            t.next = wrapping_add(t.next, 1);\n            push_local(inout got, l);\n            push_separator(inout got);\n            put_{s}(inout got, in {v});\n            t.{s}_table.push(sink {v});\n            t.{s}_at.push(l);"
++                    )
++                }
 +                Ty::Named(n) => {
 +                    need.put_named.insert(n.clone());
-+                    format!("put_{}(inout got, {v});", snake(n))
++                    if handles.contains(n) {
++                        format!("put_{}(inout got, in {v});", snake(n))
++                    } else {
++                        format!("put_{}(inout got, {v});", snake(n))
++                    }
 +                }
 +                _ => String::new(),
 +            }
 +        };
 +        let ok = push_ok(&f.ret, "v", &mut need);
++        if session {
++            let mut core = String::new();
++            if let Some(e) = &f.fail {
++                let err = push_ok(e, "e", &mut need);
++                let binder = if ok.is_empty() { "_" } else { "v" };
++                let _ = writeln!(core, "match try_{fname}({}) {{\n            Result::Ok({binder}) => {{\n            {ok}\n            {posts}            true\n        }},\n        Result::Err(e) => {{\n            {err}\n            {posts}            false\n        }},\n    }}", pass.join(", "));
++            } else if ok.is_empty() {
++                let _ = writeln!(core, "{{\n            {fname}({});\n            {posts}            true\n        }}", pass.join(", "));
++            } else {
++                let _ = writeln!(core, "{{\n            let v = {fname}({});\n            {ok}\n            {posts}            true\n        }}", pass.join(", "));
++            }
++            // Each handle argument is looked up in its table, and the call made inside.
++            let mut expr = core.trim_end().to_string();
++            for (i, n, inout) in hparams.iter().rev() {
++                let s = snake(n);
++                let (get, bind) = if *inout { ("try_get_mut", "h") } else { ("try_get", "h") };
++                expr = format!(
++                    "match t.{s}_table.{get}(position_of(in t.{s}_at.as_slice(), l{i})) {{\n        Option::Some({bind}{i}) => {expr},\n        Option::None => false,\n    }}"
++                );
++            }
++            if let Some(n) = &staged {
++                let s = snake(n);
++                let _ = writeln!(checks, "    let fresh_at = t.next;\n    let mut fresh: Option[{n}] = Option::None;");
++                let _ = writeln!(checks, "    let did_return = {expr};");
++                let _ = writeln!(checks, "    match fresh {{\n        Option::Some(w) => {{\n            t.next = wrapping_add(t.next, 1);\n            t.{s}_table.push(sink w);\n            t.{s}_at.push(fresh_at);\n        }},\n        Option::None => {{}},\n    }}");
++            } else {
++                let _ = writeln!(checks, "    let did_return = {expr};");
++            }
++            let _ = writeln!(checks, "    matches(in text, in ix, c, did_return, in got.as_slice())\n}}\n");
++            continue;
++        }
 +        if let Some(e) = &f.fail {
 +            let err = push_ok(e, "e", &mut need);
 +            let binder = if ok.is_empty() { "_" } else { "v" };
 +            let _ = writeln!(checks, "    let did_return = match try_{fname}({}) {{", pass.join(", "));
++            if plain_failure {
++                // The golden has this call fail: a success is a difference.
++                let _ = writeln!(checks, "        Result::Ok(_) => {{\n            false\n        }},\n        Result::Err(e) => {{\n            {err}\n            {posts}            false\n        }},\n    }};");
++                let _ = writeln!(checks, "    matches(in text, in ix, c, did_return, in got.as_slice())\n}}\n");
++                continue;
++            }
 +            let _ = writeln!(checks, "        Result::Ok({binder}) => {{");
 +            if !ok.is_empty() {
 +                let _ = writeln!(checks, "            {ok}");
@@ -1260,8 +1827,13 @@ index 00000000..6515396e
 +
 +    // The codec of every named type.
 +    let mut codec = String::new();
-+    let width_const: BTreeSet<String> = need.items.values().filter_map(|t| if let Ty::Named(n) = t { Some(n.clone()) } else { None }).collect();
++    let mut width_const: BTreeSet<String> = need.items.values().filter_map(|t| if let Ty::Named(n) = t { Some(n.clone()) } else { None }).collect();
++    width_const.extend(need.option_named.iter().cloned());
 +    for n in &used {
++        // An owned handle is read out through its public fields, not as words.
++        if handles.contains(n) {
++            continue;
++        }
 +        let s = snake(n);
 +        let width = model.width(&Ty::Named(n.clone()));
 +        let is_enum = matches!(model.decls.get(n), Some(Decl::Enum(_)));
@@ -1370,8 +1942,33 @@ index 00000000..6515396e
 +            "fn items_{k}(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[{ty}] {{\n    let w = arg_words(in text, in ix, c, i);\n    let mut at: u64 = 0;\n    let mut r = ChunkSeq::new[{ty}]();\n    for k in 0..({count}) {{\n        r.push({next}(in w.as_slice(), inout at));\n    }}\n    r\n}}\n"
 +        );
 +    }
++    let mut handle_separator = false;
++    let mut put_items_needed: Vec<(Ty, String)> = Vec::new();
 +    for n in &need.put_named {
 +        let s = snake(n);
++        if handles.contains(n) {
++            let Some(Decl::Struct(fs)) = model.decls.get(n) else { continue };
++            let mut body = String::new();
++            for f in fs.iter().filter(|f| f.public) {
++                if !body.is_empty() {
++                    body.push_str("    push_separator(inout got);\n");
++                }
++                let line = match &f.ty {
++                    Ty::Scalar(sc) => format!("push_word(inout got, {});", sc.to_word(&format!("v.{}", f.name))),
++                    Ty::Seq(e) if matches!(**e, Ty::Scalar(Sc::U64)) => format!("push_words(inout got, in v.{}.as_slice());", f.name),
++                    Ty::Seq(e) if matches!(**e, Ty::Scalar(Sc::U8)) => format!("push_bytes(inout got, in v.{}.as_slice());", f.name),
++                    Ty::Seq(e) if matches!(**e, Ty::Named(_)) => {
++                        put_items_needed.push(((**e).clone(), key(e)));
++                        format!("put_items_{}(inout got, in v.{}.as_slice());", key(e), f.name)
++                    }
++                    _ => continue,
++                };
++                let _ = writeln!(body, "    {line}");
++            }
++            let _ = writeln!(helpers, "fn put_{s}(inout got: ChunkSeq[u8], in v: {n}) {{\n{body}}}\n");
++            handle_separator = true;
++            continue;
++        }
 +        // The recorder writes a one-word value as an `n` token, longer ones as `w`.
 +        let write = if model.width(&Ty::Named(n.clone())) == 1 {
 +            "push_word(inout got, word_at(in w.as_slice(), 0));"
@@ -1383,6 +1980,10 @@ index 00000000..6515396e
 +            "fn put_{s}(inout got: ChunkSeq[u8], v: {n}) {{\n    let mut w = ChunkSeq::new[u64]();\n    push_{s}(inout w, v);\n    {write}\n}}\n"
 +        );
 +    }
++    need.separator |= handle_separator;
++    for (t, k) in put_items_needed {
++        need.put_items.insert(k, t);
++    }
 +    for (k, t) in &need.put_items {
 +        let ty = ty_text(t);
 +        let push = push_stmt(t, "e", "w");
@@ -1390,6 +1991,26 @@ index 00000000..6515396e
 +            helpers,
 +            "fn put_items_{k}(inout got: ChunkSeq[u8], in items: Slice[{ty}]) {{\n    let mut w = ChunkSeq::new[u64]();\n    for k in 0..items.len() {{\n        match items.try_get(k) {{\n            Option::Some(e) => {{\n                {push}\n            }},\n            Option::None => (),\n        }}\n    }}\n    push_words(inout got, in w.as_slice());\n}}\n"
 +        );
++    }
++
++
++    // Sessions: the handles a replay holds, by the number the recording gave them.
++    let mut tables = String::new();
++    if !session_types.is_empty() {
++        let mut fields = String::from("    next: u64,\n");
++        let mut init = String::from("next: 0");
++        for n in &session_types {
++            let s = snake(n);
++            let _ = writeln!(fields, "    {s}_table: ChunkSeq[{n}],\n    {s}_at: ChunkSeq[u64],");
++            let _ = write!(init, ", {s}_table: ChunkSeq::new[{n}](), {s}_at: ChunkSeq::new[u64]()");
++        }
++        let _ = writeln!(tables, "// The handles one session made, and the number each had when it was recorded.\nstruct Tables {{\n{}}}\n", fields);
++        let _ = writeln!(tables, "fn new_tables() -> Tables {{\n    Tables {{ {init} }}\n}}\n");
++        tables.push_str("// No handle has this number.\nconst NO_HANDLE: u64 = 18446744073709551615;\n\n");
++        tables.push_str("// The position of the handle recorded as number `local`.\nfn position_of(in at: Slice[u64], local: u64) -> u64 {\n    let mut found = NO_HANDLE;\n    for k in 0..at.len() {\n        if word_at(in at, k) == local {\n            found = k;\n        }\n    }\n    found\n}\n\n");
++        tables.push_str("// The first byte of a handle token, which is followed by its number in decimal.\nconst HANDLE_MARK: u8 = 36;\nconst DIGIT_ZERO: u64 = 48;\nconst DECIMAL_BASE: u64 = 10;\n\n");
++        tables.push_str("fn arg_local(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {\n    let (a, b) = arg(in text, in ix, c, i);\n    let mut v: u64 = 0;\n    for k in wrapping_add(a, 1)..b {\n        let d = match text.try_get(k) {\n            Option::Some(x) => widen_u64(x),\n            Option::None => DIGIT_ZERO,\n        };\n        v = wrapping_add(wrapping_mul(v, DECIMAL_BASE), wrapping_sub(d, DIGIT_ZERO));\n    }\n    v\n}\n\n");
++        tables.push_str("fn push_local(inout got: ChunkSeq[u8], v: u64) {\n    got.push(HANDLE_MARK);\n    let mut digits = ChunkSeq::new[u8]();\n    let mut rest = v;\n    digits.push(wrapping_u8(wrapping_add(rest % DECIMAL_BASE, DIGIT_ZERO)));\n    rest = rest / DECIMAL_BASE;\n    while rest != 0 {\n        digits.push(wrapping_u8(wrapping_add(rest % DECIMAL_BASE, DIGIT_ZERO)));\n        rest = rest / DECIMAL_BASE;\n    }\n    let mut k = digits.len();\n    while k != 0 {\n        k = wrapping_sub(k, 1);\n        match digits.try_get(k) {\n            Option::Some(x) => got.push(x),\n            Option::None => (),\n        }\n    }\n}\n\n");
 +    }
 +
 +    // Assemble the file.
@@ -1429,6 +2050,15 @@ index 00000000..6515396e
 +    let _ = writeln!(out, "\nfn golden() -> Str {{\n    include_str(\"data/{data_name}\")\n}}\n");
 +    out.push_str("fn word_at(in w: Slice[u64], i: u64) -> u64 {\n    match w.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => 0,\n    }\n}\n\n");
 +    out.push_str("fn next_word(in w: Slice[u64], inout at: u64) -> u64 {\n    let v = word_at(in w, at);\n    at = wrapping_add(at, 1);\n    v\n}\n\n");
++    if funcs.iter().any(|f| matches!(f.ret, Ty::Option(_))) {
++        out.push_str("// The tags of `Option`.\nconst OPTION_NONE: u64 = 0;\nconst OPTION_SOME: u64 = 1;\n\n");
++    }
++    if need.arg_first_plain {
++        out.push_str("// The position of a plain row's first argument: its name is the row's own first token.\nconst ARG_FIRST_PLAIN: u64 = 0;\n\n");
++    }
++    if need.arg_first_session {
++        out.push_str("// A session row's first token is its id and step; its function is argument 0 and its arguments follow.\nconst ARG_FIRST_SESSION: u64 = 1;\n\n");
++    }
 +    if need.separator {
 +        out.push_str("// A separator between the tokens of a result.\nconst TOKEN_SEPARATOR: u8 = 32;\n\nfn push_separator(inout got: ChunkSeq[u8]) {\n    if got.len() != 0 {\n        got.push(TOKEN_SEPARATOR);\n    }\n}\n\n");
 +    }
@@ -1454,20 +2084,56 @@ index 00000000..6515396e
 +    }
 +    out.push_str(&codec);
 +    out.push_str(&helpers);
-+    out.push_str("// Whether the call's text is `function`.\nfn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {\n    let (a, b) = name(in text, c);\n    text[a..b].eq(in function.as_bytes())\n}\n\n");
++    out.push_str(&tables);
 +    out.push_str(&tries);
 +    out.push_str(&checks);
-+    out.push_str("// Makes the recorded call again, if it is a call of `function`.\nfn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Str) -> bool {\n");
++    let plain: Vec<&&Func> = funcs.iter().filter(|f| !in_session(f) || fails_plain(f)).collect();
++    let sessioned: Vec<&&Func> = funcs.iter().filter(|f| in_session(f)).collect();
++    out.push_str("// Makes the recorded call again, if it is a call of `function`. A function the replay\n// leaves out (see the notes at the top) has its calls passed over.\nfn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Slice[u8]) -> bool {\n");
++    // One early return a function, not a chain of `else if`, which the formatter's depth limit refuses.
++    for f in &plain {
++        let _ = writeln!(out, "    if function.eq(in FN_{}.as_bytes()) {{\n        return check_{}(in text, in ix, c);\n    }}", upper(&f.name), f.name);
++    }
++    out.push_str("    true\n}\n\n");
++    if !sessioned.is_empty() {
++        out.push_str("// Makes the recorded call again inside its session, if it is a call of `function`.\nfn step_call(in text: Slice[u8], in ix: Index, c: Call, inout t: Tables, in function: Slice[u8]) -> bool {\n");
++        for f in &sessioned {
++            let _ = writeln!(out, "    if function.eq(in FN_{}.as_bytes()) {{\n        return step_{}(in text, in ix, c, inout t);\n    }}", upper(&f.name), f.name);
++        }
++        out.push_str("    false\n}\n\n");
++        out.push_str("// The length of a session id in a row's first token: its mark and 16 hex digits.\nconst SESSION_ID_BYTES: u64 = 17;\n// The position of the function name among a session row's arguments.\nconst ARG_FUNCTION: u64 = 0;\n// The mark that starts a session row.\nconst SESSION_MARK: u8 = 126;\n\n");
++        out.push_str("fn is_session_row(in text: Slice[u8], c: Call) -> bool {\n    let (a, b) = name(in text, c);\n    match text.try_get(a) {\n        Option::Some(x) => x == SESSION_MARK && b >= wrapping_add(a, SESSION_ID_BYTES),\n        Option::None => false,\n    }\n}\n\n");
++    }
++    // The calls are counted by function, to hold each to its floor.
++    let mut count_arms = String::new();
++    // The place of each function in `counts`, named once for the counting and the floors.
++    let mut slots = String::new();
++    let mut floors = Vec::new();
 +    for (i, f) in funcs.iter().enumerate() {
-+        let kw = if i == 0 { "if" } else { "} else if" };
-+        let _ = writeln!(out, "    {kw} function == FN_{} {{\n        check_{}(in text, in ix, c)", upper(&f.name), f.name);
++        let _ = writeln!(slots, "const SLOT_{}: u64 = {i};", upper(&f.name));
++        let _ = writeln!(count_arms, "    if function.eq(in FN_{}.as_bytes()) {{\n        bump(inout counts, SLOT_{});\n        return;\n    }}", upper(&f.name), upper(&f.name));
++        floors.push(format!("    all_match = word_at(in counts.as_slice(), SLOT_{}) >= LEAST_{} && all_match;\n", upper(&f.name), upper(&f.name)));
 +    }
-+    out.push_str("    } else {\n        false\n    }\n}\n\n");
-+    out.push_str("// Replaying a function: every recorded call of it, and at least `least` of\n// them (so an emptied golden cannot pass).\nfn replay(in function: Str, least: u64) -> bool {\n    let text = golden().as_bytes();\n    let ix = index(in text);\n    let mut seen: u64 = 0;\n    let mut all_match = true;\n    for i in 0..call_count(in ix) {\n        let c = call(in ix, i);\n        if is_call_of(in text, c, in function) {\n            seen = wrapping_add(seen, 1);\n            all_match = all_match && check_call(in text, in ix, c, in function);\n        }\n    }\n    all_match && seen >= least\n}\n\ntest {\n");
-+    for f in &funcs {
-+        let _ = writeln!(out, "    fn test_{}() -> bool {{\n        replay(in FN_{}, LEAST_{})\n    }}\n", f.name, upper(&f.name), upper(&f.name));
-+    }
-+    out.push_str("}\n");
++    out.push_str(&slots);
++    out.push('\n');
++    out.push_str("// Counts one call of a function, by the position of the function in `counts`.\nfn bump(inout counts: ChunkSeq[u64], at: u64) {\n    while counts.len() <= at {\n        counts.push(0);\n    }\n    match counts.try_get_mut(at) {\n        Option::Some(n) => {\n            n = wrapping_add(n, 1);\n        },\n        Option::None => (),\n    }\n}\n\n");
++    out.push_str("fn count_call(inout counts: ChunkSeq[u64], in function: Slice[u8]) {\n");
++    out.push_str(&count_arms);
++    out.push_str("}\n\n");
++    let (session_state, session_arm) = if sessioned.is_empty() {
++        (String::new(), "            count_call(inout counts, in text[fa..fb]);\n            all_match = check_call(in text, in ix, c, in text[fa..fb]) && all_match;\n".to_string())
++    } else {
++        (
++            "    let mut t = new_tables();\n    let mut last_a: u64 = 0;\n    let mut last_b: u64 = 0;\n".to_string(),
++            "            if is_session_row(in text, c) {\n                let (a, _) = name(in text, c);\n                let end = wrapping_add(a, SESSION_ID_BYTES);\n                if !text[last_a..last_b].eq(in text[a..end]) {\n                    t = new_tables();\n                    last_a = a;\n                    last_b = end;\n                }\n                let (sa, sb) = arg(in text, in ix, c, ARG_FUNCTION);\n                count_call(inout counts, in text[sa..sb]);\n                all_match = step_call(in text, in ix, c, inout t, in text[sa..sb]) && all_match;\n            } else {\n                count_call(inout counts, in text[fa..fb]);\n                all_match = check_call(in text, in ix, c, in text[fa..fb]) && all_match;\n            }\n".to_string(),
++        )
++    };
++    let _ = write!(
++        out,
++        "// Replays every recorded call: a plain call on its own, a session's calls in order on fresh\n// handles. All must match, and there must be at least `LEAST_*` calls of each function (so an\n// emptied golden cannot pass). One pass, since indexing the golden is most of the cost.\nfn replay_all() -> bool {{\n    let text = golden().as_bytes();\n    let ix = index(in text);\n    let mut counts = ChunkSeq::new[u64]();\n{session_state}    let mut all_match = true;\n    for i in 0..call_count(in ix) {{\n        let c = call(in ix, i);\n        let (fa, fb) = name(in text, c);\n{}    }}\n{}    all_match\n}}\n\ntest {{\n    fn test_replay() -> bool {{\n        replay_all()\n    }}\n}}\n",
++        session_arm,
++        floors.join("")
++    );
 +
 +    fs::create_dir_all(out_dir.join("src")).unwrap();
 +    fs::write(out_dir.join("src/main.ves"), out).unwrap();
@@ -1482,7 +2148,7 @@ index 00000000..6515396e
 +    eprintln!("vesper-glue: {} functions replayed, {} types", funcs.len(), used.len());
 +}
 diff --git a/crates/vesper-port-harness/src/lib.rs b/crates/vesper-port-harness/src/lib.rs
-index 74878a0b..7b160ec5 100644
+index 74878a0b..c5908a18 100644
 --- a/crates/vesper-port-harness/src/lib.rs
 +++ b/crates/vesper-port-harness/src/lib.rs
 @@ -55,6 +55,7 @@ use std::path::{Path, PathBuf};
@@ -1499,7 +2165,7 @@ index 74878a0b..7b160ec5 100644
                          .map_err(|e| format!("{}: {e}", generated.display()))?;
 -                    check_binding(&path, &expected)?;
 +                    if std::env::var("VESPER_PORT_RECORD").is_ok_and(|v| v == self.library) {
-+                        let (instrumented, unsupported) = record::instrument_lenient(&self.library, &expected);
++                        let (instrumented, unsupported) = record::instrument_lenient(&self.library, &expected, &record::public_fields(dir));
 +                        if !unsupported.is_empty() {
 +                            println!("cargo:warning=not recorded: {}", unsupported.join(", "));
 +                        }
@@ -1513,16 +2179,18 @@ index 74878a0b..7b160ec5 100644
                      "cargo:warning={} was not checked: {OBJECT_ENV} is set without {GENERATED_BINDING_ENV}",
 diff --git a/crates/vesper-port-harness/src/record.rs b/crates/vesper-port-harness/src/record.rs
 new file mode 100644
-index 00000000..354443f2
+index 00000000..e6155884
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/record.rs
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,407 @@
 +//! Golden recording (used only at the `rust-compiler-final` tag): rewrites a
 +//! generated binding so that each `pub fn` reports its call to
 +//! `vesper_port_abi::record`. Handles the flat export ABI: scalars and
 +//! `Abi` values, `&str`, `&[u8]`, `&[T]` arguments and `()`, scalar, `Abi`,
 +//! `String` and `Vec<T>` results (also under `Result<_, E>`). Anything else
 +//! is listed in the error, with its function name.
++
++use std::collections::BTreeMap;
 +
 +/// Runtime counters the binding exports, which are no calls of the library.
 +const SKIPPED: &[&str] = &["live_allocations"];
@@ -1544,6 +2212,15 @@ index 00000000..354443f2
 +    Unit,
 +    String,
 +    Vec(bool),
++    /// An owned handle result, read out through its borrowed view's accessors.
++    Handle(String),
++    /// A handle that later calls take: a session. As an argument `&H` or `&mut H` (the flag).
++    SessionArg(String, bool),
++    /// A session handle returned by value.
++    SessionNew(String),
++    /// A `repr::` mirror, read through `to_value`: by value or `&`, or `&mut`.
++    Repr,
++    ReprMut,
 +}
 +
 +/// Index of the `)` that closes the `(` at `open`.
@@ -1585,14 +2262,25 @@ index 00000000..354443f2
 +    parts
 +}
 +
-+fn arg_kind(ty: &str, handles: &[String]) -> Option<Kind> {
++fn is_repr(ty: &str) -> bool {
++    ty.starts_with("repr::") && !ty.contains(['[', '<'])
++}
++
++fn arg_kind(ty: &str, handles: &[String], sessions: &[String]) -> Option<Kind> {
 +    let ty = ty.trim();
-+    // `repr::` mirrors are raw words, not `Abi` values.
++    // `repr::` mirrors are raw words: read through `to_value`.
 +    if ty.contains("repr::") {
-+        return None;
++        let (inner, mutable) = match ty.strip_prefix("&mut ") {
++            Some(inner) => (inner.trim(), true),
++            None => (ty.strip_prefix('&').map_or(ty, str::trim), false),
++        };
++        return if is_repr(inner) { Some(if mutable { Kind::ReprMut } else { Kind::Repr }) } else { None };
 +    }
 +    if let Some(inner) = ty.strip_prefix("&mut ") {
 +        let inner = inner.trim();
++        if sessions.iter().any(|h| h == inner) {
++            return Some(Kind::SessionArg(inner.to_string(), true));
++        }
 +        return Some(match inner {
 +            "[u8]" => Kind::MutBytes,
 +            _ if inner.starts_with('[') && inner.ends_with(']') => Kind::MutSlice,
@@ -1603,6 +2291,9 @@ index 00000000..354443f2
 +    }
 +    if let Some(inner) = ty.strip_prefix('&') {
 +        let inner = inner.trim();
++        if sessions.iter().any(|h| h == inner) {
++            return Some(Kind::SessionArg(inner.to_string(), false));
++        }
 +        if !inner.starts_with('[') && inner != "str" && inner != "String" && !handles.iter().any(|h| h == inner) && !inner.contains('\'') && !inner.contains("dyn ") {
 +            return Some(Kind::RefAbi);
 +        }
@@ -1617,10 +2308,16 @@ index 00000000..354443f2
 +    })
 +}
 +
-+fn result_kind(ty: &str) -> Option<Kind> {
++fn result_kind(ty: &str, handles: &[String], sessions: &[String]) -> Option<Kind> {
 +    let ty = ty.trim();
 +    if ty.contains("repr::") {
-+        return None;
++        return if is_repr(ty) { Some(Kind::Repr) } else { None };
++    }
++    if sessions.iter().any(|h| h == ty) {
++        return Some(Kind::SessionNew(ty.to_string()));
++    }
++    if handles.iter().any(|h| h == ty) {
++        return Some(Kind::Handle(ty.to_string()));
 +    }
 +    Some(match ty {
 +        "()" => Kind::Unit,
@@ -1632,7 +2329,67 @@ index 00000000..354443f2
 +    })
 +}
 +
-+fn record_ok(kind: &Kind, value: &str) -> String {
++/// The public accessors of a handle's borrowed view in `binding`: name and type.
++fn accessors(binding: &str, handle: &str) -> Vec<(String, String)> {
++    let header = format!("impl<'a> {handle}Ref<'a> {{");
++    let Some(start) = binding.find(&header) else { return Vec::new() };
++    let mut out = Vec::new();
++    for line in binding[start + header.len()..].lines() {
++        if line == "}" {
++            break;
++        }
++        let Some(rest) = line.trim().strip_prefix("pub fn ") else { continue };
++        let Some((name, tail)) = rest.split_once("(&self) -> ") else { continue };
++        out.push((name.to_string(), tail.trim_end_matches('{').trim().to_string()));
++    }
++    out
++}
++
++/// The expression that reads one accessor as a token, or None for a type the recorder
++/// has no token for.
++fn field_token(value: &str, name: &str, ty: &str) -> Option<String> {
++    let read = format!("{value}.as_ref().{name}()");
++    if let Some(inner) = ty.strip_prefix("vesper_port_abi::SeqRef<'a, ").and_then(|t| t.strip_suffix('>')) {
++        return Some(if inner == "u8" {
++            format!("vesper_port_abi::record::token_bytes(&{read}.to_vec())")
++        } else {
++            format!("vesper_port_abi::record::token_words(&{read}.to_vec())")
++        });
++    }
++    if ty.contains('<') || ty.contains('&') || ty.contains("::") {
++        return None;
++    }
++    Some(format!("vesper_port_abi::record::token_abi(&{read})"))
++}
++
++/// The expressions of the tokens of a handle's public fields, read from `value`.
++fn handle_fields(handle: &str, value: &str, binding: &str, public: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
++    let mut tokens = Vec::new();
++    for (name, ty) in accessors(binding, handle) {
++        // The Vesper struct's `pub` fields only: the rest is scratch state.
++        if public.get(handle).is_some_and(|fields| !fields.contains(&name)) {
++            continue;
++        }
++        tokens.push(field_token(value, &name, &ty)?);
++    }
++    Some(tokens)
++}
++
++fn record_ok(kind: &Kind, value: &str, binding: &str, public: &BTreeMap<String, Vec<String>>) -> Option<String> {
++    Some(match kind {
++        Kind::Handle(handle) => {
++            format!("__rec.ok_fields(vec![{}])", handle_fields(handle, value, binding, public)?.join(", "))
++        }
++        Kind::SessionNew(handle) => format!(
++            "__rec.ok_new_handle(\"{handle}\", &{value}.words, vec![{}])",
++            handle_fields(handle, value, binding, public)?.join(", ")
++        ),
++        Kind::Repr => format!("__rec.ok_abi(&{value}.to_value())"),
++        _ => record_plain(kind, value),
++    })
++}
++
++fn record_plain(kind: &Kind, value: &str) -> String {
 +    match kind {
 +        Kind::Unit => "__rec.ok_unit()".into(),
 +        Kind::String => format!("__rec.ok_str(&{value})"),
@@ -1645,7 +2402,7 @@ index 00000000..354443f2
 +/// Rewrites `binding` so every `pub fn` records its call for `library`; an
 +/// error lists the functions it cannot record.
 +pub fn instrument_binding(library: &str, binding: &str) -> Result<String, String> {
-+    let (out, unsupported) = instrument_lenient(library, binding);
++    let (out, unsupported) = instrument_lenient(library, binding, &BTreeMap::new());
 +    if unsupported.is_empty() {
 +        Ok(out)
 +    } else {
@@ -1655,7 +2412,8 @@ index 00000000..354443f2
 +
 +/// The same rewrite, which leaves a function it cannot record as it is and
 +/// returns the names of those.
-+pub fn instrument_lenient(library: &str, binding: &str) -> (String, Vec<String>) {
++/// `public` maps a Vesper struct to its `pub` fields: a handle records those only.
++pub fn instrument_lenient(library: &str, binding: &str, public: &BTreeMap<String, Vec<String>>) -> (String, Vec<String>) {
 +    let mut out = String::new();
 +    let mut unsupported = Vec::new();
 +    // The owned handle types of the binding (a struct of `words: [u64; N]`).
@@ -1665,6 +2423,20 @@ index 00000000..354443f2
 +        .filter(|w| w[1].trim_start().starts_with("words: [u64;"))
 +        .filter_map(|w| w[0].trim().strip_prefix("pub struct ").map(|r| r.trim_end_matches('{').trim().to_string()))
 +        .collect();
++    // The handle types some function takes as an argument: sessions.
++    let mut sessions: Vec<String> = Vec::new();
++    for line in binding.lines() {
++        let Some(rest) = line.strip_prefix("pub fn ") else { continue };
++        let Some(open) = rest.find('(') else { continue };
++        let Some(close) = matching_paren(rest, open) else { continue };
++        for param in split_top(&rest[open + 1..close]) {
++            let Some((_, ty)) = param.split_once(':') else { continue };
++            let ty = ty.trim().trim_start_matches('&').trim_start_matches("mut ").trim();
++            if handles.iter().any(|h| h == ty) && !sessions.iter().any(|h| h == ty) {
++                sessions.push(ty.to_string());
++            }
++        }
++    }
 +    let mut after = String::new();
 +    for line in binding.split_inclusive('\n') {
 +        let Some(rest) = line.strip_prefix("pub fn ") else {
@@ -1698,7 +2470,7 @@ index 00000000..354443f2
 +            };
 +            let pname = pname.trim();
 +            names.push(pname.to_string());
-+            match arg_kind(pty, &handles) {
++            match arg_kind(pty, &handles, &sessions) {
 +                Some(Kind::Abi) => calls.push_str(&format!("    __rec.abi(&{pname});\n")),
 +                Some(Kind::RefAbi) => calls.push_str(&format!("    __rec.abi({pname});\n")),
 +                Some(Kind::MutAbi) => {
@@ -1713,6 +2485,21 @@ index 00000000..354443f2
 +                    calls.push_str(&format!("    __rec.slice(&*{pname});\n"));
 +                    after.push_str(&format!("    __rec.after_slice(&*{pname});\n"));
 +                }
++                Some(Kind::SessionArg(handle, mutable)) => {
++                    calls.push_str(&format!("    __rec.handle(\"{handle}\", &{pname}.words, {mutable});\n"));
++                    if mutable {
++                        let Some(fields) = handle_fields(&handle, &format!("(*{pname})"), binding, public) else {
++                            ok = false;
++                            continue;
++                        };
++                        after.push_str(&format!("    __rec.after_handle(&{pname}.words, vec![{}]);\n", fields.join(", ")));
++                    }
++                }
++                Some(Kind::Repr) => calls.push_str(&format!("    __rec.abi(&{pname}.to_value());\n")),
++                Some(Kind::ReprMut) => {
++                    calls.push_str(&format!("    __rec.abi(&{pname}.to_value());\n"));
++                    after.push_str(&format!("    __rec.after_abi(&{pname}.to_value());\n"));
++                }
 +                Some(Kind::Str) => calls.push_str(&format!("    __rec.str({pname});\n")),
 +                Some(Kind::Bytes) => calls.push_str(&format!("    __rec.bytes({pname});\n")),
 +                Some(Kind::Slice) => calls.push_str(&format!("    __rec.slice({pname});\n")),
@@ -1721,19 +2508,25 @@ index 00000000..354443f2
 +        }
 +        let result = if let Some(inner) = ret.strip_prefix("Result<").and_then(|r| r.strip_suffix('>')) {
 +            let parts = split_top(inner);
-+            match (parts.first().and_then(|t| result_kind(t)), parts.len()) {
-+                (Some(kind), 2) => format!(
-+                    "    match &__out {{\n        Ok(__v) => {{ {} }}\n        Err(__e) => __rec.err(__e),\n    }}\n",
-+                    record_ok(&kind, "*__v").replace("&*__v", "__v")
-+                ),
++            match (parts.first().and_then(|t| result_kind(t, &handles, &sessions)), parts.len()) {
++                (Some(kind), 2) => match record_ok(&kind, "(*__v)", binding, public) {
++                    Some(text) => format!(
++                        "    match &__out {{\n        Ok(__v) => {{ {} }}\n        Err(__e) => __rec.err(__e),\n    }}\n",
++                        text.replace("&*__v", "__v")
++                    ),
++                    None => {
++                        ok = false;
++                        String::new()
++                    }
++                },
 +                _ => {
 +                    ok = false;
 +                    String::new()
 +                }
 +            }
 +        } else {
-+            match result_kind(ret) {
-+                Some(kind) => format!("    {};\n", record_ok(&kind, "__out")),
++            match result_kind(ret, &handles, &sessions).and_then(|kind| record_ok(&kind, "__out", binding, public)) {
++                Some(text) => format!("    {text};\n"),
 +                None => {
 +                    ok = false;
 +                    String::new()
@@ -1752,5 +2545,90 @@ index 00000000..354443f2
 +            &rest[open..]
 +        ));
 +    }
++    // A dropped handle is forgotten, so its words cannot be taken for another's.
++    for handle in &sessions {
++        let header = format!("impl Drop for {handle} {{\n    fn drop(&mut self) {{\n");
++        out = out.replacen(&header, &format!("{header}        vesper_port_abi::record::forget(\"{handle}\", &self.words);\n"), 1);
++    }
 +    (out, unsupported)
 +}
++
++/// The `pub` fields of every `pub struct` in the `.ves` files under `dir`, by struct name.
++pub fn public_fields(dir: &std::path::Path) -> BTreeMap<String, Vec<String>> {
++    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
++        let Ok(entries) = std::fs::read_dir(dir) else { return };
++        for entry in entries.flatten() {
++            let path = entry.path();
++            if path.is_dir() {
++                files(&path, out);
++            } else if path.extension().is_some_and(|e| e == "ves") {
++                out.push(path);
++            }
++        }
++    }
++    let mut paths = Vec::new();
++    files(dir, &mut paths);
++    let mut out = BTreeMap::new();
++    for path in paths {
++        let Ok(text) = std::fs::read_to_string(&path) else { continue };
++        let mut current: Option<(String, Vec<String>)> = None;
++        for line in text.lines() {
++            let line = line.trim();
++            if let Some(rest) = line.strip_prefix("pub struct ") {
++                let name = rest.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
++                current = rest.contains('{').then(|| (name.to_string(), Vec::new()));
++            } else if line.starts_with('}') {
++                if let Some((name, fields)) = current.take() {
++                    out.insert(name, fields);
++                }
++            } else if let (Some((_, fields)), Some(rest)) = (current.as_mut(), line.strip_prefix("pub ")) {
++                if let Some((field, _)) = rest.split_once(':') {
++                    fields.push(field.trim().to_string());
++                }
++            }
++        }
++    }
++    out
++}
+diff --git a/crates/vesper-silicon/vesper/src/lib.ves b/crates/vesper-silicon/vesper/src/lib.ves
+index 69c15d8e..8532dd6a 100644
+--- a/crates/vesper-silicon/vesper/src/lib.ves
++++ b/crates/vesper-silicon/vesper/src/lib.ves
+@@ -716,16 +716,16 @@ pub copy enum DtbFault {
+ // 0 `phandle` or 1 `linux,phandle`, `ph_c` its length in bytes), or 2 for
+ // a phandle two nodes hold (`ph_a`).
+ pub struct Fdt {
+-    version: u64,
+-    boot_cpuid: u64,
+-    rsv: ChunkSeq[u64],
+-    nodes: ChunkSeq[u64],
+-    props: ChunkSeq[u64],
+-    phandles: ChunkSeq[u64],
+-    ph_fault: u64,
+-    ph_a: u64,
+-    ph_b: u64,
+-    ph_c: u64
++    pub version: u64,
++    pub boot_cpuid: u64,
++    pub rsv: ChunkSeq[u64],
++    pub nodes: ChunkSeq[u64],
++    pub props: ChunkSeq[u64],
++    pub phandles: ChunkSeq[u64],
++    pub ph_fault: u64,
++    pub ph_a: u64,
++    pub ph_b: u64,
++    pub ph_c: u64
+ }
+ 
+ // DeviceTree::parse.
+@@ -758,8 +758,8 @@ pub fn svd_register_class(in accesses: Slice[u64]) -> u64 {
+ // (words[0] != 0) or the device/peripheral/register/field hierarchy; `bytes`
+ // holds synthesized strings (when off has the high bit set).
+ pub struct SvdParsed {
+-    words: ChunkSeq[u64],
+-    bytes: ChunkSeq[u8]
++    pub words: ChunkSeq[u64],
++    pub bytes: ChunkSeq[u8]
+ }
+ 
+ // Parse a CMSIS-SVD XML document into a validated `DeviceModel` table.
