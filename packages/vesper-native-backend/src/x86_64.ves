@@ -297,6 +297,13 @@ const DISP8_MAX: u32 = 0x7f;
 const DISP8_MIN_AS_DISP32: u32 = 0xffffff80;
 pub const DISP32_MAX: u64 = 0x7fffffff;
 pub const STACK_PROBE_INTERVAL: u64 = 4096;
+// A frame of more pages than this probes with a loop instead of one store per
+// page. Eight bytes per unrolled store would push a large prologue past the
+// 255 bytes that Win64 unwind information can describe.
+const STACK_PROBE_UNROLL_LIMIT: u64 = 8;
+// Neither register carries an argument at function entry in either ABI.
+const PROBE_CURSOR: u8 = R11;
+const PROBE_COUNT: u8 = R10;
 const IMM32_BYTES: u64 = 4;
 const IMM64_BYTES: u64 = 8;
 
@@ -806,6 +813,27 @@ pub fn emit_jump_table_entry(inout r#out: ChunkSeq[u8]) -> u64 {
     offset
 }
 
+// Stores to the same pages as the unrolled probes, in the same order, from a
+// cursor below RSP: the guard pages are touched one at a time and RSP stays at
+// the return address throughout.
+fn probe_stack_loop(inout r#out: ChunkSeq[u8], probes: u64) {
+    gp_move(inout r#out, PROBE_CURSOR, RSP);
+    move_constant(inout r#out, PROBE_COUNT, probes);
+    let top = r#out.len();
+    alu_immediate(
+        inout r#out,
+        ALU_SUB_EXTENSION,
+        PROBE_CURSOR,
+        wrapping_u32(STACK_PROBE_INTERVAL),
+        QWORD_BITS
+    );
+    store_memory(inout r#out, RAX, PROBE_CURSOR, 0, QWORD_BITS);
+    alu_immediate(inout r#out, ALU_SUB_EXTENSION, PROBE_COUNT, 1, QWORD_BITS);
+    r#out.push(JCC_SHORT | CC_NE);
+    let distance = wrapping_sub(top, wrapping_add(r#out.len(), 1));
+    r#out.push(wrapping_u8(distance));
+}
+
 fn adjust_stack(inout r#out: ChunkSeq[u8], extension: u8, size: u32) {
     if size == 0 {
         return;
@@ -815,11 +843,16 @@ fn adjust_stack(inout r#out: ChunkSeq[u8], extension: u8, size: u32) {
         // RSP still points at the return address throughout these stores,
         // so faults and asynchronous unwinds use the entry CFA. No argument
         // register or incoming stack slot is modified.
-        let mut probe = STACK_PROBE_INTERVAL;
-        while probe < widen_u64(size) {
-            let offset = wrapping_u32(wrapping_sub(0, probe));
-            store_memory(inout r#out, RAX, RSP, offset, QWORD_BITS);
-            probe = wrapping_add(probe, STACK_PROBE_INTERVAL);
+        let probes = wrapping_sub(widen_u64(size), 1) / STACK_PROBE_INTERVAL;
+        if probes > STACK_PROBE_UNROLL_LIMIT {
+            probe_stack_loop(inout r#out, probes);
+        } else {
+            let mut probe = STACK_PROBE_INTERVAL;
+            while probe < widen_u64(size) {
+                let offset = wrapping_u32(wrapping_sub(0, probe));
+                store_memory(inout r#out, RAX, RSP, offset, QWORD_BITS);
+                probe = wrapping_add(probe, STACK_PROBE_INTERVAL);
+            }
         }
     }
     r#out.push(REX_W);

@@ -4,9 +4,20 @@ use @vesper/native-backend::{
     x86_64_windows_function
 };
 use @vesper/native-backend::dwarf::{frame_size};
+use @vesper/native-backend::scalar::{HEADER_WORDS, RECORD_WORDS, STACK_SLOT, is_call, word_at};
 use self::func::{Func};
 use self::machine::{CC_APPLE_AARCH64, CC_WINDOWS, Decls, Target};
 use self::machine_cfg::{hosted_program};
+
+const RECORD_OP: u64 = 0;
+const RECORD_LEFT: u64 = 1;
+// Each encoder entry point that can take a program sets its own bit of
+// `Rejection::encoders`; the fallback program's bits follow the program's.
+const ENCODER_BITS: u64 = 8;
+const ENCODER_FIRST: u64 = 0;
+const ENCODER_SECOND: u64 = 1;
+const ENCODER_THIRD: u64 = 2;
+const ENCODER_FOURTH: u64 = 3;
 
 fn encode_words(in words: Slice[u64], aarch64: bool, convention: u32, cfi: bool) -> ChunkSeq[u8] {
     if aarch64 {
@@ -46,6 +57,84 @@ pub fn encode_with_unwind(
     in declarations: Decls
 ) -> ChunkSeq[u8] {
     encode_packet(in function, target, in declarations, true)
+}
+
+// What a refusal reports about the machine program the encoder declined.
+pub copy struct Rejection {
+    pub records: u64,
+    pub slot_bytes: u64,
+    pub calls: u64,
+    pub fallback_records: u64,
+    pub encoders: u64,
+}
+
+fn record_count(in words: Slice[u64]) -> u64 {
+    if words.len() < HEADER_WORDS {
+        return 0;
+    }
+    wrapping_sub(words.len(), HEADER_WORDS) / RECORD_WORDS
+}
+
+// `accepted` with the bit of the encoder at `position` set when it produced code.
+fn accept(accepted: u64, position: u64, produced: u64) -> u64 {
+    if produced == 0 {
+        accepted
+    } else {
+        accepted | wrapping_shl_u64(1, position)
+    }
+}
+
+// The entry points of the target's encoder that accept `words`, one bit each,
+// in the order AArch64 Darwin function, Darwin block, System V function, block
+// and x86-64 Windows function, System V function, block.
+fn accepting_encoders(in words: Slice[u64], aarch64: bool) -> u64 {
+    let mut accepted: u64 = 0;
+    if aarch64 {
+        accepted = accept(accepted, ENCODER_FIRST, aarch64_darwin_function(in words).len());
+        let block = aarch64_darwin_relocatable_block(in words).len();
+        accepted = accept(accepted, ENCODER_SECOND, block);
+        accepted = accept(accepted, ENCODER_THIRD, aarch64_system_v_function(in words).len());
+        return accept(accepted, ENCODER_FOURTH, aarch64_relocatable_block(in words).len());
+    }
+    accepted = accept(accepted, ENCODER_FIRST, x86_64_windows_function(in words).len());
+    accepted = accept(accepted, ENCODER_SECOND, x86_64_system_v_function(in words).len());
+    accept(accepted, ENCODER_THIRD, x86_64_relocatable_block(in words).len())
+}
+
+// Measure a function the encoder declined although its machine lowering
+// succeeded, so a refusal names the size that hit a limit (frame bytes,
+// calls) and which encoder entry points the same words pass.
+pub fn rejection(in function: Func, target: Target, in declarations: Decls) -> Rejection {
+    let program = hosted_program(in function, target, in declarations);
+    let words = program.words.as_slice();
+    let records = record_count(in words);
+    let mut slot_bytes: u64 = 0;
+    let mut calls: u64 = 0;
+    for index in 0..records {
+        let start = wrapping_add(HEADER_WORDS, wrapping_mul(index, RECORD_WORDS));
+        let op = word_at(in words, wrapping_add(start, RECORD_OP));
+        if op == STACK_SLOT {
+            let size = word_at(in words, wrapping_add(start, RECORD_LEFT));
+            slot_bytes = wrapping_add(slot_bytes, size);
+        } else if is_call(op) {
+            calls = wrapping_add(calls, 1);
+        }
+    }
+    let mut encoders = accepting_encoders(in words, target.aarch64);
+    let mut fallback_records: u64 = 0;
+    if program.has_fallback {
+        let fallback = program.fallback.as_slice();
+        fallback_records = record_count(in fallback);
+        let linear = accepting_encoders(in fallback, target.aarch64);
+        encoders = encoders | wrapping_shl_u64(linear, ENCODER_BITS);
+    }
+    Rejection {
+        records: records,
+        slot_bytes: slot_bytes,
+        calls: calls,
+        fallback_records: fallback_records,
+        encoders: encoders
+    }
 }
 
 pub fn system_v_frame_size(in program: Slice[u8], aarch64: bool) -> Option[u64] {
