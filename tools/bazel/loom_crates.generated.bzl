@@ -114,6 +114,7 @@ LOOM_CRATES = {
             directory = "vesper",
             deps = ["//crates/vesper-aura:port_package"],
             vsys = [
+                "gio-linux.vsys",
                 "glib-linux.vsys",
                 "gobject-linux.vsys",
                 "gtk-linux.vsys",
