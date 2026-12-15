@@ -27,7 +27,7 @@ impl Fixture {
         ] {
             fs::copy(
                 support::repo_root()
-                    .join("crates/vesper-loom-trust/tests/fixtures")
+                    .join("packages/vesper-loom-trust/tests/fixtures")
                     .join(name),
                 path.join(name),
             )

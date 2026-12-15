@@ -158,7 +158,7 @@ Edit the crate's `BUILD.bazel` (see existing ones for examples):
 
 - `extra_compile_data` / `extra_test_data`: files outside the crate directory
   that `include_str!`/`include_bytes!` or tests read, for example
-  `["//crates/vesper-loom-trust:files"]` or `["//:lean"]`. Every package
+  `["//packages/vesper-loom-trust:files"]` or `["//:lean"]`. Every package
   exports its files as `:files`; the root package also has `//:examples` and
   `//:lean`.
 - `build_script_data` / `build_script_env`: inputs of `build.rs`.

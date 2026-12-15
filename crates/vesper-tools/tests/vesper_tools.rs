@@ -2777,7 +2777,7 @@ const RESOLVE_CASES: &[Case] = &[
 
 /// The signed fixture of the attest tool: an identity, a policy of two
 /// operators, their bundle and the artifact it signs (the files of
-/// crates/vesper-loom-trust/tests/fixtures), and variants that each break one
+/// packages/vesper-loom-trust/tests/fixtures), and variants that each break one
 /// thing. Most run at `--at 150`, inside the policy and statement windows;
 /// the `import` cases also read back the store.
 const ATTEST_FILES: &[(&str, &[u8])] = &[

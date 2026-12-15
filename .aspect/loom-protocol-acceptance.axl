@@ -1,10 +1,10 @@
 """Compile the protocol guests in Stage 2 and run them through Loom."""
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
-load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+load("./lib/process.axl", "check", "command", "root_path", "scratch_dir")
 load("./lib/stage2_seed.axl", "SEED", "fetch_seed")
 
-LOOM_RUNNER = "//crates/vesper-loom-build:bin/vesper-loom-build"
+LOOM_RUNNER = "//crates/vesper-loom-sandbox:bin/vesper-loom-step"
 
 _WASMTIME = "@wasmtime//:wasmtime"
 _FIXTURE = "/tests/fixtures/loom-protocol-codegen"
@@ -60,19 +60,17 @@ def _tool(ctx: TaskContext, root: str, variable: str, target: str) -> str:
     override = ctx.std.env.var(variable)
     return root_path(root, override) if override else executable(ctx, root, target)
 
-def _arguments(scratch: str, request: str, destination: str) -> list[str]:
-    return ["run", "--cache", scratch + "/cache", "--request", request, "--out", destination]
-
-def _request(ctx: TaskContext, root: str, path: str, wasm: str, entry: str, filename: str, args: list[str]):
-    ctx.std.fs.write(path, json.encode({
-        "version": 1,
-        "component": wasm,
-        "entry": entry,
-        "args": [_GUEST_MOUNT + "/" + filename] + args,
-        "inputs": [{"guest_path": _GUEST_MOUNT, "host_path": root + _FIXTURE + "/schemas"}],
-        "limits": {"fuel": _FUEL, "max_output_bytes": _MAX_OUTPUT_BYTES},
-        "network": "denied",
-    }))
+def _arguments(root: str, wasm: str, entry: str, filename: str, args: list[str], destination: str) -> list[str]:
+    return [
+        "--component", wasm,
+        "--entry", entry,
+        "--out", destination,
+        "--input", _GUEST_MOUNT + "=" + root + _FIXTURE + "/schemas",
+        "--fuel", str(_FUEL),
+        "--max-output-bytes", str(_MAX_OUTPUT_BYTES),
+        "--",
+        _GUEST_MOUNT + "/" + filename,
+    ] + args
 
 def _case(ctx: TaskContext, root: str, scratch: str, runner: str, wasmtime: str, seed: str, case):
     work = scratch + "/" + case.package
@@ -89,30 +87,27 @@ def _case(ctx: TaskContext, root: str, scratch: str, runner: str, wasmtime: str,
     diagnostics = ctx.std.fs.try_read_to_string(wasm + ".err.txt")
     _require(ctx, ctx.std.fs.exists(wasm) and not diagnostics, case.package + ": Stage 2 did not emit the guest\n" + (diagnostics or ""))
 
-    request = work + "/request.json"
-    cold = work + "/cold"
-    warm = work + "/warm"
-    _request(ctx, root, request, wasm, case.entry, case.filename, case.args)
-    first = json.decode(capture(ctx, runner, _arguments(scratch, request, cold), root))
-    second = json.decode(capture(ctx, runner, _arguments(scratch, request, warm), root))
-    _require(ctx, first["executed"] and not second["executed"], case.package + ": expected a cold run and then warm replay")
-    _require(ctx, first["output_tree"] == second["output_tree"], case.package + ": warm replay output tree differs")
-    source = ctx.std.fs.read_to_string(cold + "/" + _SOURCE)
+    # The runner executes every request, so the repeat run checks that the
+    # step is deterministic instead of replaying a cached result.
+    first = work + "/first"
+    second = work + "/second"
+    check(ctx, runner, _arguments(root, wasm, case.entry, case.filename, case.args, first), root)
+    check(ctx, runner, _arguments(root, wasm, case.entry, case.filename, case.args, second), root)
+    source = ctx.std.fs.read_to_string(first + "/" + _SOURCE)
     _require(ctx, case.declaration in source, case.package + ": expected generated protocol declaration")
-    check(ctx, "cmp", [cold + "/" + _SOURCE, warm + "/" + _SOURCE], root)
-    has_map = ctx.std.fs.exists(cold + "/" + _MAP)
+    check(ctx, "cmp", [first + "/" + _SOURCE, second + "/" + _SOURCE], root)
+    has_map = ctx.std.fs.exists(first + "/" + _MAP)
     _require(ctx, has_map or not case.requires_map, case.package + ": missing source map")
     if has_map:
-        check(ctx, "cmp", [cold + "/" + _MAP, warm + "/" + _MAP], root)
+        check(ctx, "cmp", [first + "/" + _MAP, second + "/" + _MAP], root)
 
     bad = work + "/rejected"
-    _request(ctx, root, request, wasm, case.entry, case.bad_filename, case.bad_args)
-    status = command(ctx, runner, _arguments(scratch, request, bad), root).stdout("piped").stderr("piped").spawn().wait_with_output()
+    status = command(ctx, runner, _arguments(root, wasm, case.entry, case.bad_filename, case.bad_args, bad), root).stdout("piped").stderr("piped").spawn().wait_with_output()
     _require(ctx, not status.status.success and _GUEST_REJECTION in status.stderr, case.package + ": expected guest rejection\n" + status.stderr)
     for name in [_SOURCE, _MAP]:
         _require(ctx, not ctx.std.fs.exists(bad + "/" + name), case.package + ": rejected request published " + name)
-    ctx.std.fs.copy(cold + "/" + _SOURCE, scratch + "/consumer/src/gen/" + case.module + ".ves")
-    ctx.std.io.stdout.write(case.package + " guest passed cold, warm, and rejection checks\n")
+    ctx.std.fs.copy(first + "/" + _SOURCE, scratch + "/consumer/src/gen/" + case.module + ".ves")
+    ctx.std.io.stdout.write(case.package + " guest passed determinism and rejection checks\n")
 
 def _acceptance(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()

@@ -5,9 +5,9 @@ caller-selected local advisory catalog and license policy. It emits JSON and
 runs no package code, network requests or file writes:
 
 ```sh
-cargo run -- audit crates/vesper-loom-audit/examples/solution.json \
-  --catalog crates/vesper-loom-audit/examples/catalog.json \
-  --policy crates/vesper-loom-audit/examples/policy.json
+vesper audit packages/vesper-loom-audit/examples/solution.json \
+  --catalog packages/vesper-loom-audit/examples/catalog.json \
+  --policy packages/vesper-loom-audit/examples/policy.json
 ```
 
 This fixture deliberately reports an illustrative native advisory and exits
@@ -36,7 +36,7 @@ The policy sets a severity threshold and exact allowed license/exception grants.
 The documented SPDX subset supports `WITH`, `AND`, `OR` and parentheses; every
 branch is parsed. Freeform text, unknown identifiers and absent licenses remain
 Unknown. Allowing a license does not automatically allow exception combinations.
-See the [library contract](../crates/vesper-loom-audit/README.md) for the supported
+See the [library contract](../packages/vesper-loom-audit/README.md) for the supported
 identifier list, schema and complete budgets. CLI files are each capped at
 1 MiB before parsing, with stricter structural/work/path limits inside the library.
 

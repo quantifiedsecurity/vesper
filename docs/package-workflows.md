@@ -34,7 +34,7 @@ The versioned release report contains the comparison, required/actual bump, acce
 cargo run -- resolve examples/loom/Loom.toml --catalog examples/loom/catalog.json -o /tmp/Loom.lock --json
 ```
 
-The catalog supplies local manifest/version metadata; the command selects concrete versions and validates the returned solution with `vesper-loom-calculus`. No registry queries, downloads, builds, macros or package code execute. The root manifest defaults to `Loom.toml`; `--catalog` is required. `--features a,b` requests root features and `--max-decisions N` bounds search. Only `-o` writes a lockfile; otherwise the command reports its result without writing one.
+The catalog supplies local manifest/version metadata; the command selects concrete versions and validates the returned solution with `@vesper/loom-calculus`. No registry queries, downloads, builds, macros or package code execute. The root manifest defaults to `Loom.toml`; `--catalog` is required. `--features a,b` requests root features and `--max-decisions N` bounds search. Only `-o` writes a lockfile; otherwise the command reports its result without writing one.
 
 Successful JSON output is `{"status":"resolved","solution":...}`. Solver errors use `{"status":"error","error":...}` and exit nonzero. Search-budget exhaustion is distinct from an unsatisfiable graph. File/argument parsing errors are reported on stderr. The output lockfile is a schema-versioned exact `Solution` snapshot containing manifests, selected features and system versions. It is not a signed registry lockfile or a trusted artifact derivation.
 

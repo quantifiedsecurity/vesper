@@ -425,29 +425,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-loom-audit": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//crates/vesper-loom-calculus:port_package"],
-        ),
-    ],
-    "crates/vesper-loom-build": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-        ),
-    ],
-    "crates/vesper-loom-calculus": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//crates/vesper-serde:port_package",
-                "//packages/vesper-std/toml:package",
-            ],
-        ),
-    ],
     "crates/vesper-loom-cas": [
         struct(
             name = "codec_package",
@@ -471,20 +448,6 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
-        ),
-    ],
-    "crates/vesper-loom-solver": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//crates/vesper-loom-calculus:port_package"],
-        ),
-    ],
-    "crates/vesper-loom-trust": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-crypto:package"],
         ),
     ],
     "crates/vesper-loom-tuf": [

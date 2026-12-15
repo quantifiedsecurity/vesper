@@ -18,7 +18,7 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        let trust_fixtures = support::repo_root().join("crates/vesper-loom-trust/tests/fixtures");
+        let trust_fixtures = support::repo_root().join("packages/vesper-loom-trust/tests/fixtures");
         for name in [
             "identity.json",
             "policy.json",
