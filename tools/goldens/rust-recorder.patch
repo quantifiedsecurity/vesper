@@ -25,10 +25,10 @@ index 0a2b3d3e..4cd0899f 100644
  mod mirror;
 diff --git a/crates/vesper-port-abi/src/record.rs b/crates/vesper-port-abi/src/record.rs
 new file mode 100644
-index 00000000..2dba2730
+index 00000000..0ba3733a
 --- /dev/null
 +++ b/crates/vesper-port-abi/src/record.rs
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,245 @@
 +//! Records the calls a generated binding makes into the Vesper library, as the
 +//! "calls v1" golden (feature `record`; used only while recording at the
 +//! `rust-compiler-final` tag). `vesper-port-harness` rewrites the binding so
@@ -138,6 +138,8 @@ index 00000000..2dba2730
 +    library: &'static str,
 +    name: &'static str,
 +    tokens: Vec<String>,
++    /// The `&mut` arguments as the call left them, in parameter order.
++    after: Vec<String>,
 +}
 +
 +/// Starts the record of a call to `name` of `library`.
@@ -146,6 +148,7 @@ index 00000000..2dba2730
 +        library,
 +        name,
 +        tokens: Vec::new(),
++        after: Vec::new(),
 +    }
 +}
 +
@@ -165,6 +168,18 @@ index 00000000..2dba2730
 +    /// A slice of `Abi` values, as their words.
 +    pub fn slice<T: Abi>(&mut self, items: &[T]) {
 +        self.tokens.push(words_token(items));
++    }
++    /// A `&mut` scalar or `Abi` value, after the call.
++    pub fn after_abi<T: Abi>(&mut self, value: &T) {
++        self.after.push(abi_token(value));
++    }
++    /// A `&mut` slice of `Abi` values, after the call.
++    pub fn after_slice<T: Abi>(&mut self, items: &[T]) {
++        self.after.push(words_token(items));
++    }
++    /// A `&mut` byte slice, after the call.
++    pub fn after_bytes(&mut self, b: &[u8]) {
++        self.after.push(bytes_token(b));
 +    }
 +    /// The call returned `()`.
 +    pub fn ok_unit(self) {
@@ -207,6 +222,11 @@ index 00000000..2dba2730
 +            line.push_str(" -> ");
 +            line.push_str(status);
 +            if let Some(token) = result {
++                let token = intern(state, token);
++                line.push(' ');
++                line.push_str(&token);
++            }
++            for token in self.after {
 +                let token = intern(state, token);
 +                line.push(' ');
 +                line.push_str(&token);
@@ -254,8 +274,1213 @@ index 00000000..2dba2730
 +    }
 +    std::fs::write(path, out)
 +}
+diff --git a/crates/vesper-port-harness/src/bin/vesper-glue.rs b/crates/vesper-port-harness/src/bin/vesper-glue.rs
+new file mode 100644
+index 00000000..3a6befbf
+--- /dev/null
++++ b/crates/vesper-port-harness/src/bin/vesper-glue.rs
+@@ -0,0 +1,1199 @@
++//! Replay glue generator (used only at the `rust-compiler-final` tag, next to
++//! the recorder): writes the Vesper package that replays a recorded golden.
++//!
++//!   vesper-glue <crate dir> <golden file> <out dir>
++//!
++//! The crate dir holds `vesper/` (the library) and `port/binding.rs`. The
++//! generator reads the library's `pub` structs, enums and functions, keeps the
++//! functions the binding exports, and writes `<out dir>/{Loom.toml,
++//! src/main.ves}`. Word layouts follow the binding (a scalar is a word, a
++//! struct its fields in order, an enum a tag word then its payload fields,
++//! padded to the widest variant); the generator checks them against the
++//! `WORDS` assertions at the end of the binding. A function it cannot replay
++//! (an `inout` or unsupported parameter, an unsupported type) is listed on
++//! stderr and in the file's header, and is not tested.
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::fmt::Write as _;
++use std::fs;
++use std::path::Path;
++
++/// Words an enum spends on its tag.
++const TAG_WORDS: usize = 1;
++/// Rows with the smallest arguments that `trim` keeps of every function, besides the spread.
++const SMALLEST_KEPT: usize = 2;
++/// The share of the recorded calls of a function a replay may not drop below.
++const FLOOR_DIVISOR: usize = 2;
++/// A row (with the blobs it names) over this many bytes is left out by `trim`.
++const DEFAULT_MAX_ROW_BYTES: usize = 6000;
++
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
++enum Sc {
++    U8,
++    U16,
++    U32,
++    U64,
++    Usize,
++    Bool,
++    I64,
++    F32,
++    F64,
++}
++
++impl Sc {
++    fn parse(name: &str) -> Option<Sc> {
++        Some(match name {
++            "u8" => Sc::U8,
++            "u16" => Sc::U16,
++            "u32" => Sc::U32,
++            "u64" => Sc::U64,
++            "usize" => Sc::Usize,
++            "bool" => Sc::Bool,
++            "i64" => Sc::I64,
++            "f32" => Sc::F32,
++            "f64" => Sc::F64,
++            _ => return None,
++        })
++    }
++    fn text(self) -> &'static str {
++        match self {
++            Sc::U8 => "u8",
++            Sc::U16 => "u16",
++            Sc::U32 => "u32",
++            Sc::U64 => "u64",
++            Sc::Usize => "usize",
++            Sc::Bool => "bool",
++            Sc::I64 => "i64",
++            Sc::F32 => "f32",
++            Sc::F64 => "f64",
++        }
++    }
++    /// The word (a `u64` expression) of the value `v`.
++    fn to_word(self, v: &str) -> String {
++        match self {
++            Sc::U64 => v.to_string(),
++            Sc::Bool => format!("if {v} {{ 1 }} else {{ 0 }}"),
++            Sc::I64 => format!("wrapping_u64({v})"),
++            Sc::F64 => format!("to_bits_f64({v})"),
++            Sc::F32 => format!("widen_u64(to_bits_f32({v}))"),
++            _ => format!("widen_u64({v})"),
++        }
++    }
++    /// The value of the word `e`.
++    fn from_word(self, e: &str) -> String {
++        match self {
++            Sc::U64 => e.to_string(),
++            Sc::Usize => format!("size_of_word({e})"),
++            Sc::Bool => format!("{e} != 0"),
++            Sc::I64 => format!("wrapping_i64({e})"),
++            Sc::U32 => format!("wrapping_u32({e})"),
++            Sc::U16 => format!("wrapping_u16({e})"),
++            Sc::U8 => format!("wrapping_u8({e})"),
++            Sc::F64 => format!("from_bits_f64({e})"),
++            Sc::F32 => format!("from_bits_f32(wrapping_u32({e}))"),
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++enum Ty {
++    Scalar(Sc),
++    Str,
++    String,
++    Unit,
++    Slice(Box<Ty>),
++    Seq(Box<Ty>),
++    Named(String),
++}
++
++#[derive(Clone)]
++struct Field {
++    name: String,
++    ty: Ty,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Shape {
++    Unit,
++    Tuple,
++    Named,
++}
++
++struct Variant {
++    name: String,
++    shape: Shape,
++    fields: Vec<Field>,
++}
++
++enum Decl {
++    Struct(Vec<Field>),
++    Enum(Vec<Variant>),
++    Bad(String),
++}
++
++#[derive(Clone)]
++struct Param {
++    mode: String,
++    ty: Ty,
++}
++
++struct Func {
++    name: String,
++    params: Vec<Param>,
++    ret: Ty,
++    fail: Option<Ty>,
++}
++
++#[derive(Default)]
++struct Model {
++    decls: BTreeMap<String, Decl>,
++    funcs: Vec<(String, Result<Func, String>)>,
++}
++
++fn strip_comments(text: &str) -> String {
++    let mut out = String::new();
++    let mut in_string = false;
++    let mut prev = '\0';
++    let mut chars = text.chars().peekable();
++    while let Some(c) = chars.next() {
++        if in_string {
++            out.push(c);
++            if c == '"' && prev != '\\' {
++                in_string = false;
++            }
++            prev = if prev == '\\' && c == '\\' { '\0' } else { c };
++            continue;
++        }
++        if c == '"' {
++            in_string = true;
++            out.push(c);
++            prev = c;
++            continue;
++        }
++        if c == '/' && chars.peek() == Some(&'/') {
++            for d in chars.by_ref() {
++                if d == '\n' {
++                    out.push('\n');
++                    break;
++                }
++            }
++            prev = '\n';
++            continue;
++        }
++        out.push(c);
++        prev = c;
++    }
++    out
++}
++
++/// The top-level items of the source: `(header, body)`, where `body` is the
++/// text between the braces of the item (empty for `;` items).
++fn items(text: &str) -> Vec<(String, String)> {
++    let bytes: Vec<char> = text.chars().collect();
++    let mut out = Vec::new();
++    let mut header = String::new();
++    let mut i = 0;
++    while i < bytes.len() {
++        let c = bytes[i];
++        match c {
++            '"' => {
++                header.push(c);
++                i += 1;
++                while i < bytes.len() {
++                    header.push(bytes[i]);
++                    if bytes[i] == '\\' {
++                        i += 1;
++                        if i < bytes.len() {
++                            header.push(bytes[i]);
++                        }
++                    } else if bytes[i] == '"' {
++                        break;
++                    }
++                    i += 1;
++                }
++                i += 1;
++            }
++            ';' => {
++                out.push((header.trim().to_string(), String::new()));
++                header.clear();
++                i += 1;
++            }
++            '{' => {
++                let mut depth = 0;
++                let mut body = String::new();
++                let mut in_string = false;
++                let start = i;
++                while i < bytes.len() {
++                    let d = bytes[i];
++                    if in_string {
++                        if d == '\\' {
++                            i += 1;
++                        } else if d == '"' {
++                            in_string = false;
++                        }
++                    } else if d == '"' {
++                        in_string = true;
++                    } else if d == '{' {
++                        depth += 1;
++                    } else if d == '}' {
++                        depth -= 1;
++                        if depth == 0 {
++                            break;
++                        }
++                    }
++                    i += 1;
++                }
++                for d in &bytes[start + 1..i.min(bytes.len())] {
++                    body.push(*d);
++                }
++                out.push((header.trim().to_string(), body));
++                header.clear();
++                i += 1;
++            }
++            _ => {
++                header.push(c);
++                i += 1;
++            }
++        }
++    }
++    out
++}
++
++fn split_top(text: &str) -> Vec<String> {
++    let mut parts = Vec::new();
++    let (mut depth, mut start) = (0i32, 0);
++    for (i, c) in text.char_indices() {
++        match c {
++            '[' | '(' | '{' => depth += 1,
++            ']' | ')' | '}' => depth -= 1,
++            ',' if depth == 0 => {
++                parts.push(text[start..i].trim().to_string());
++                start = i + 1;
++            }
++            _ => {}
++        }
++    }
++    let rest = text[start..].trim();
++    if !rest.is_empty() {
++        parts.push(rest.to_string());
++    }
++    parts
++}
++
++fn matching(text: &str, open: usize) -> Option<usize> {
++    let mut depth = 0;
++    for (i, c) in text.char_indices().skip(open) {
++        match c {
++            '(' | '[' => depth += 1,
++            ')' | ']' => {
++                depth -= 1;
++                if depth == 0 {
++                    return Some(i);
++                }
++            }
++            _ => {}
++        }
++    }
++    None
++}
++
++fn parse_ty(text: &str, known: &BTreeSet<String>) -> Result<Ty, String> {
++    let t = text.trim();
++    if let Some(s) = Sc::parse(t) {
++        return Ok(Ty::Scalar(s));
++    }
++    match t {
++        "Str" => return Ok(Ty::Str),
++        "String" => return Ok(Ty::String),
++        "Unit" | "()" | "" => return Ok(Ty::Unit),
++        _ => {}
++    }
++    for (open, make) in [("Slice[", Ty::Slice as fn(Box<Ty>) -> Ty), ("ChunkSeq[", Ty::Seq as fn(Box<Ty>) -> Ty)] {
++        if let Some(inner) = t.strip_prefix(open).and_then(|r| r.strip_suffix(']')) {
++            let elem = parse_ty(inner, known)?;
++            return match elem {
++                Ty::Scalar(_) | Ty::Named(_) => Ok(make(Box::new(elem))),
++                _ => Err(format!("unsupported element type `{inner}`")),
++            };
++        }
++    }
++    if known.contains(t) {
++        return Ok(Ty::Named(t.to_string()));
++    }
++    Err(format!("unsupported type `{t}`"))
++}
++
++fn parse_fields(body: &str, known: &BTreeSet<String>) -> Result<Vec<Field>, String> {
++    let mut fields = Vec::new();
++    for part in split_top(body) {
++        let part = part.trim_start_matches("pub ").trim();
++        let (n, t) = part.split_once(':').ok_or("field without a type")?;
++        fields.push(Field { name: n.trim().to_string(), ty: parse_ty(t, known)? });
++    }
++    Ok(fields)
++}
++
++fn parse_variant(part: &str, known: &BTreeSet<String>) -> Result<Variant, String> {
++    let part = part.trim();
++    let word_end = part.find(|c: char| c == '(' || c == '{' || c.is_whitespace()).unwrap_or(part.len());
++    let name = part[..word_end].to_string();
++    let rest = part[word_end..].trim();
++    if rest.is_empty() {
++        return Ok(Variant { name, shape: Shape::Unit, fields: vec![] });
++    }
++    if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
++        let mut fields = Vec::new();
++        for (i, t) in split_top(inner).iter().enumerate() {
++            fields.push(Field { name: format!("p{i}"), ty: parse_ty(t, known)? });
++        }
++        return Ok(Variant { name, shape: Shape::Tuple, fields });
++    }
++    if let Some(inner) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
++        return Ok(Variant { name, shape: Shape::Named, fields: parse_fields(inner, known)? });
++    }
++    Err(format!("variant `{part}`"))
++}
++
++fn parse(sources: &str) -> Model {
++    let clean = strip_comments(sources);
++    let all = items(&clean);
++    let mut known = BTreeSet::new();
++    for (header, _) in &all {
++        let words: Vec<&str> = header.split_whitespace().collect();
++        if words.first() != Some(&"pub") {
++            continue;
++        }
++        if let Some(i) = words.iter().position(|w| *w == "struct" || *w == "enum") {
++            if let Some(name) = words.get(i + 1) {
++                known.insert(name.to_string());
++            }
++        }
++    }
++    let mut model = Model::default();
++    for (header, body) in &all {
++        let words: Vec<&str> = header.split_whitespace().collect();
++        if words.first() != Some(&"pub") {
++            continue;
++        }
++        if let Some(i) = words.iter().position(|w| *w == "struct") {
++            let decl = match parse_fields(body, &known) {
++                Ok(f) => Decl::Struct(f),
++                Err(e) => Decl::Bad(e),
++            };
++            model.decls.insert(words[i + 1].to_string(), decl);
++        } else if let Some(i) = words.iter().position(|w| *w == "enum") {
++            let mut variants = Vec::new();
++            let mut bad = None;
++            for part in split_top(body) {
++                match parse_variant(&part, &known) {
++                    Ok(v) => variants.push(v),
++                    Err(e) => bad = Some(e),
++                }
++            }
++            let decl = match bad {
++                Some(e) => Decl::Bad(e),
++                None => Decl::Enum(variants),
++            };
++            model.decls.insert(words[i + 1].to_string(), decl);
++        } else if words.contains(&"fn") {
++            let rest = header[header.find("fn").unwrap() + 2..].trim().to_string();
++            let Some(open) = rest.find('(') else { continue };
++            let name = rest[..open].trim().to_string();
++            if name.contains('[') {
++                continue;
++            }
++            model.funcs.push((name, parse_fn(&rest, open, &known)));
++        }
++    }
++    model
++}
++
++fn parse_fn(rest: &str, open: usize, known: &BTreeSet<String>) -> Result<Func, String> {
++    let name = rest[..open].trim().to_string();
++    let close = matching(rest, open).ok_or("unbalanced parameters")?;
++    let mut params = Vec::new();
++    for p in split_top(&rest[open + 1..close]) {
++        let (lhs, ty) = p.split_once(':').ok_or("parameter without a type")?;
++        let mut words: Vec<&str> = lhs.split_whitespace().collect();
++        words.pop();
++        let mode = words.join(" ");
++        let ty = parse_ty(ty, known)?;
++        if mode == "out" || (mode == "inout" && !matches!(ty, Ty::Slice(_))) {
++            return Err(format!("`{mode}` parameter of type `{}`", ty_text(&ty)));
++        }
++        params.push(Param { mode, ty });
++    }
++    let tail = rest[close + 1..].trim();
++    let (ret_text, eff_text) = match tail.find(" eff ") {
++        Some(i) => (&tail[..i], Some(&tail[i + 5..])),
++        None => match tail.strip_prefix("eff ") {
++            Some(e) => ("", Some(e)),
++            None => (tail, None),
++        },
++    };
++    let ret_text = ret_text.trim().trim_start_matches("->").trim();
++    let ret = parse_ty(ret_text, known)?;
++    let mut fail = None;
++    if let Some(eff) = eff_text {
++        let inner = eff.trim().trim_start_matches('[').trim_end_matches(']');
++        for e in split_top(inner) {
++            if let Some(f) = e.strip_prefix("Fail[") {
++                fail = Some(parse_ty(f.trim_end_matches(']'), known)?);
++            } else {
++                return Err(format!("effect `{e}`"));
++            }
++        }
++    }
++    Ok(Func { name, params, ret, fail })
++}
++
++fn snake(name: &str) -> String {
++    let mut out = String::new();
++    for (i, c) in name.chars().enumerate() {
++        if c.is_ascii_uppercase() {
++            if i > 0 {
++                out.push('_');
++            }
++            out.push(c.to_ascii_lowercase());
++        } else {
++            out.push(c);
++        }
++    }
++    out
++}
++
++fn upper(name: &str) -> String {
++    name.to_ascii_uppercase()
++}
++
++fn ty_text(t: &Ty) -> String {
++    match t {
++        Ty::Scalar(s) => s.text().to_string(),
++        Ty::Str => "Str".into(),
++        Ty::String => "String".into(),
++        Ty::Unit => "Unit".into(),
++        Ty::Slice(e) => format!("Slice[{}]", ty_text(e)),
++        Ty::Seq(e) => format!("ChunkSeq[{}]", ty_text(e)),
++        Ty::Named(n) => n.clone(),
++    }
++}
++
++/// The key of an element type in helper names: `word`, `size`, `i64`, `position`.
++fn key(t: &Ty) -> String {
++    match t {
++        Ty::Scalar(Sc::U64) => "word".into(),
++        Ty::Scalar(Sc::Usize) => "size".into(),
++        Ty::Scalar(s) => s.text().into(),
++        Ty::Named(n) => snake(n),
++        _ => unreachable!("no key"),
++    }
++}
++
++impl Model {
++    fn width(&self, t: &Ty) -> usize {
++        match t {
++            Ty::Scalar(_) => 1,
++            Ty::Named(n) => match self.decls.get(n) {
++                Some(Decl::Struct(fs)) => fs.iter().map(|f| self.width(&f.ty)).sum(),
++                Some(Decl::Enum(vs)) => {
++                    TAG_WORDS + vs.iter().map(|v| v.fields.iter().map(|f| self.width(&f.ty)).sum::<usize>()).max().unwrap_or(0)
++                }
++                _ => 0,
++            },
++            _ => 0,
++        }
++    }
++
++    /// The named types a type reaches; an error names the first one the
++    /// generator cannot read.
++    fn reach(&self, t: &Ty, seen: &mut BTreeSet<String>) -> Result<(), String> {
++        match t {
++            Ty::Named(n) => {
++                if !seen.insert(n.clone()) {
++                    return Ok(());
++                }
++                match self.decls.get(n) {
++                    Some(Decl::Struct(fs)) => {
++                        for f in fs {
++                            self.reach(&f.ty, seen)?;
++                        }
++                    }
++                    Some(Decl::Enum(vs)) => {
++                        for v in vs {
++                            for f in &v.fields {
++                                self.reach(&f.ty, seen)?;
++                            }
++                        }
++                    }
++                    Some(Decl::Bad(why)) => return Err(format!("type `{n}`: {why}")),
++                    None => return Err(format!("type `{n}` not found")),
++                }
++                Ok(())
++            }
++            Ty::Slice(e) | Ty::Seq(e) => self.reach(e, seen),
++            _ => Ok(()),
++        }
++    }
++}
++
++fn binding_functions(binding: &str) -> Vec<String> {
++    binding
++        .lines()
++        .filter_map(|l| l.strip_prefix("pub fn "))
++        .filter_map(|l| l.split('(').next())
++        .map(|s| s.to_string())
++        .collect()
++}
++
++fn binding_widths(binding: &str) -> BTreeMap<String, usize> {
++    let mut out = BTreeMap::new();
++    for line in binding.lines() {
++        if let Some(rest) = line.strip_prefix("const _: () = assert!(<crate::port::") {
++            if let Some((name, tail)) = rest.split_once(" as Abi>::WORDS == ") {
++                if let Ok(n) = tail.trim_end_matches(");").parse::<usize>() {
++                    out.insert(name.to_string(), n);
++                }
++            }
++        }
++    }
++    out
++}
++
++/// What the generated file needs, collected while the checks are written.
++#[derive(Default)]
++struct Needs {
++    size: bool,
++    word: bool,
++    words: bool,
++    bytes: bool,
++    string: bool,
++    next: BTreeSet<Sc>,
++    arg_named: BTreeSet<String>,
++    put_named: BTreeSet<String>,
++    items: BTreeMap<String, Ty>,
++    put_items: BTreeMap<String, Ty>,
++    /// Some function has an `inout` parameter, whose end state follows the result.
++    separator: bool,
++}
++
++impl Needs {
++    /// The name of the reader of one `t` from a word cursor.
++    fn next_call(&mut self, t: &Ty) -> String {
++        match t {
++            Ty::Scalar(sc) => {
++                self.next.insert(*sc);
++                if *sc == Sc::Usize {
++                    self.size = true;
++                }
++                format!("next_{}", key(t))
++            }
++            Ty::Named(n) => format!("next_{}", snake(n)),
++            _ => unreachable!(),
++        }
++    }
++}
++
++/// The constant naming one variant's tag word: `ERROR_BUDGET` for `Error::Budget`.
++fn tag_name(enum_snake: &str, variant: &str) -> String {
++    format!("{}_{}", upper(enum_snake), upper(&snake(variant)))
++}
++
++fn push_stmt(t: &Ty, v: &str, w: &str) -> String {
++    match t {
++        Ty::Scalar(sc) => format!("{w}.push({});", sc.to_word(v)),
++        Ty::Named(n) => format!("push_{}(inout {w}, {v});", snake(n)),
++        _ => unreachable!(),
++    }
++}
++
++fn supported(model: &Model, f: &Func, used: &mut BTreeSet<String>) -> Result<(), String> {
++    for p in &f.params {
++        match &p.ty {
++            Ty::Str | Ty::Scalar(_) | Ty::Named(_) | Ty::Slice(_) => {}
++            other => return Err(format!("parameter of type `{}`", ty_text(other))),
++        }
++        model.reach(&p.ty, used)?;
++    }
++    for t in std::iter::once(&f.ret).chain(f.fail.iter()) {
++        match t {
++            Ty::Str | Ty::Slice(_) => return Err(format!("result of type `{}`", ty_text(t))),
++            _ => {}
++        }
++        model.reach(t, used)?;
++    }
++    Ok(())
++}
++
++/// `vesper-glue trim <in> <out> <cap> [max row bytes]`: keeps at most `cap` rows of each
++/// function (a fifth of them failures when there are as many), spread evenly
++/// over the recording, and the blobs those rows use. A golden is read whole by
++/// `include_str`, which stops at 1 MiB, and a replay costs about 13 ms a call.
++fn trim(input: &Path, output: &Path, cap: usize, max_row_bytes: usize) {
++    let text = fs::read_to_string(input).unwrap();
++    let mut header = Vec::new();
++    let mut blobs: BTreeMap<String, String> = BTreeMap::new();
++    let mut rows: Vec<(String, bool, String)> = Vec::new();
++    for line in text.lines() {
++        if line.starts_with('#') {
++            header.push(line.to_string());
++        } else if let Some(rest) = line.strip_prefix('@') {
++            let (id, _) = rest.split_once(' ').unwrap();
++            blobs.insert(id.to_string(), line.to_string());
++        } else if !line.is_empty() {
++            let name = line.split(' ').next().unwrap().to_string();
++            rows.push((name, line.contains(" -> err"), line.to_string()));
++        }
++    }
++    let mut by_fn: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
++    let weight = |line: &str| -> usize {
++        line.len()
++            + line
++                .split(' ')
++                .filter_map(|t| t.strip_prefix('@'))
++                .map(|id| blobs.get(id).map(|b| b.len()).unwrap_or(0))
++                .sum::<usize>()
++    };
++    for (i, (name, err, line)) in rows.iter().enumerate() {
++        if weight(line) > max_row_bytes {
++            continue;
++        }
++        let e = by_fn.entry(name.clone()).or_default();
++        if *err {
++            e.1.push(i);
++        } else {
++            e.0.push(i);
++        }
++    }
++    let spread = |all: &Vec<usize>, n: usize| -> Vec<usize> {
++        if all.len() <= n {
++            return all.clone();
++        }
++        (0..n).map(|k| all[k * all.len() / n]).collect()
++    };
++    let mut keep = BTreeSet::new();
++    for (oks, errs) in by_fn.values() {
++        let err_share = errs.len().min((cap / 5).max(1)).min(cap);
++        let ok_share = cap - err_share.min(cap);
++        let ok_take = oks.len().min(ok_share + (err_share - errs.len().min(err_share)));
++        keep.extend(spread(oks, ok_take.max(1).min(oks.len())));
++        // The smallest inputs are the edge cases (empty, one element, zero) a
++        // mutant most often flips, and an even spread over a long recording skips them.
++        let mut smallest = oks.clone();
++        smallest.sort_by_key(|i| weight(&rows[*i].2));
++        keep.extend(smallest.into_iter().take(SMALLEST_KEPT));
++        keep.extend(spread(errs, err_share.min(errs.len())));
++    }
++    let mut out = String::new();
++    for h in &header {
++        out.push_str(h);
++        out.push('\n');
++    }
++    let mut used = BTreeSet::new();
++    for i in &keep {
++        for tok in rows[*i].2.split(' ') {
++            if let Some(id) = tok.strip_prefix('@') {
++                used.insert(id.to_string());
++            }
++        }
++    }
++    for id in &used {
++        out.push_str(&blobs[id]);
++        out.push('\n');
++    }
++    for i in &keep {
++        out.push_str(&rows[*i].2);
++        out.push('\n');
++    }
++    fs::write(output, out).unwrap();
++    eprintln!("vesper-glue: kept {} of {} rows, {} blobs", keep.len(), rows.len(), used.len());
++}
++
++/// `vesper-glue drop <in> <out> <row>...`: removes the call rows with these
++/// numbers (counted from 0, as `@vesper-test/cli` names them) and the blobs
++/// no row uses any more.
++fn drop_rows(input: &Path, output: &Path, drop: &BTreeSet<usize>) {
++    let text = fs::read_to_string(input).unwrap();
++    let mut header = Vec::new();
++    let mut blobs: BTreeMap<String, String> = BTreeMap::new();
++    let mut rows = Vec::new();
++    for line in text.lines() {
++        if line.starts_with('#') {
++            header.push(line.to_string());
++        } else if let Some(rest) = line.strip_prefix('@') {
++            blobs.insert(rest.split_once(' ').unwrap().0.to_string(), line.to_string());
++        } else if !line.is_empty() {
++            rows.push(line.to_string());
++        }
++    }
++    let kept: Vec<&String> = rows.iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, r)| r).collect();
++    let used: BTreeSet<String> =
++        kept.iter().flat_map(|r| r.split(' ')).filter_map(|t| t.strip_prefix('@')).map(|s| s.to_string()).collect();
++    let mut out = String::new();
++    for h in &header {
++        out.push_str(&format!("{h}\n"));
++    }
++    for id in &used {
++        out.push_str(&format!("{}\n", blobs[id]));
++    }
++    for r in &kept {
++        out.push_str(&format!("{r}\n"));
++    }
++    fs::write(output, out).unwrap();
++    eprintln!("vesper-glue: dropped {} rows, kept {}", rows.len() - kept.len(), kept.len());
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().collect();
++    if args.len() >= 5 && args[1] == "drop" {
++        let rows: BTreeSet<usize> = args[4..].iter().map(|a| a.parse().expect("row number")).collect();
++        drop_rows(Path::new(&args[2]), Path::new(&args[3]), &rows);
++        return;
++    }
++    if (args.len() == 5 || args.len() == 6) && args[1] == "trim" {
++        let max_row = args.get(5).map(|a| a.parse().expect("max row bytes")).unwrap_or(DEFAULT_MAX_ROW_BYTES);
++        trim(Path::new(&args[2]), Path::new(&args[3]), args[4].parse().expect("cap"), max_row);
++        return;
++    }
++    if args.len() != 4 {
++        eprintln!("usage: vesper-glue <crate dir> <golden file> <out dir> | trim <in> <out> <cap>");
++        std::process::exit(2);
++    }
++    let (crate_dir, golden_path, out_dir) = (Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]));
++    let lib_dir = crate_dir.join("vesper");
++    let mut sources = String::new();
++    let mut files: Vec<_> = fs::read_dir(lib_dir.join("src"))
++        .expect("library src")
++        .filter_map(|e| e.ok())
++        .map(|e| e.path())
++        .filter(|p| p.extension().map(|e| e == "ves").unwrap_or(false))
++        .collect();
++    files.sort();
++    for f in files {
++        sources.push_str(&fs::read_to_string(f).unwrap());
++        sources.push('\n');
++    }
++    let loom = fs::read_to_string(lib_dir.join("Loom.toml")).unwrap();
++    let package = loom
++        .lines()
++        .find_map(|l| l.strip_prefix("name = \""))
++        .and_then(|l| l.strip_suffix('"'))
++        .expect("package name")
++        .to_string();
++    let binding = fs::read_to_string(crate_dir.join("port/binding.rs")).unwrap();
++    let golden = fs::read_to_string(golden_path).unwrap();
++    let model = parse(&sources);
++
++    let exported: BTreeSet<String> = binding_functions(&binding).into_iter().filter(|n| n != "live_allocations").collect();
++    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
++    for line in golden.lines() {
++        if line.starts_with('#') || line.starts_with('@') {
++            continue;
++        }
++        if let Some(n) = line.split(' ').next() {
++            *counts.entry(n.to_string()).or_default() += 1;
++        }
++    }
++
++    let mut skipped: Vec<String> = Vec::new();
++    let mut funcs: Vec<&Func> = Vec::new();
++    let mut used = BTreeSet::new();
++    for name in &exported {
++        match model.funcs.iter().find(|(n, _)| n == name) {
++            Some((_, Ok(f))) if counts.get(name).copied().unwrap_or(0) > 0 => {
++                let mut mine = BTreeSet::new();
++                match supported(&model, f, &mut mine) {
++                    Ok(()) => {
++                        used.extend(mine);
++                        funcs.push(f);
++                    }
++                    Err(why) => skipped.push(format!("{name}: {why}")),
++                }
++            }
++            Some((_, Ok(_))) => skipped.push(format!("{name}: no recorded calls")),
++            Some((_, Err(why))) => skipped.push(format!("{name}: {why}")),
++            None => skipped.push(format!("{name}: not found in the library source")),
++        }
++    }
++    for name in counts.keys().filter(|n| !exported.contains(*n)) {
++        skipped.push(format!("{name}: in the golden but not exported by the binding"));
++    }
++
++    let widths = binding_widths(&binding);
++    for n in &used {
++        let w = model.width(&Ty::Named(n.clone()));
++        if let Some(b) = widths.get(n) {
++            if *b != w {
++                eprintln!("vesper-glue: {n} is {w} words in the source but {b} in the binding");
++                std::process::exit(1);
++            }
++        }
++    }
++
++    // The checks, which collect what the rest needs.
++    let mut need = Needs::default();
++    let mut checks = String::new();
++    let mut tries = String::new();
++    for f in &funcs {
++        let fname = &f.name;
++        let call_args: Vec<String> = f
++            .params
++            .iter()
++            .enumerate()
++            .map(|(i, p)| match p.mode.as_str() {
++                "in" => format!("in p{i}"),
++                "inout" => format!("inout p{i}"),
++                _ => format!("p{i}"),
++            })
++            .collect();
++        let header_params: Vec<String> = f
++            .params
++            .iter()
++            .enumerate()
++            .map(|(i, p)| {
++                if p.mode.is_empty() {
++                    format!("p{i}: {}", ty_text(&p.ty))
++                } else {
++                    format!("{} p{i}: {}", p.mode, ty_text(&p.ty))
++                }
++            })
++            .collect();
++        let call = format!("{fname}({})", call_args.join(", "));
++        if let Some(e) = &f.fail {
++            let r = ty_text(&f.ret);
++            let et = ty_text(e);
++            let _ = writeln!(
++                tries,
++                "fn try_{fname}({}) -> Result[{r}, {et}] {{\n    handle Fail[{et}] in {{\n        Result::Ok[{r}, {et}]({call})\n    }} with {{\n        return v => v,\n        raise(e, _) => Result::Err[{r}, {et}](e),\n    }}\n}}\n",
++                header_params.join(", ")
++            );
++        }
++        let _ = writeln!(checks, "fn check_{fname}(in text: Slice[u8], in ix: Index, c: Call) -> bool {{");
++        let mut pass: Vec<String> = Vec::new();
++        let mut posts = String::new();
++        for (i, p) in f.params.iter().enumerate() {
++            let inout = p.mode == "inout";
++            let read = match &p.ty {
++                Ty::Str => {
++                    need.string = true;
++                    pass.push(format!("in a{i}.as_str()"));
++                    format!("arg_string(in text, in ix, c, {i})")
++                }
++                Ty::Slice(e) => {
++                    if inout {
++                        pass.push(format!("inout a{i}.as_slice_mut()"));
++                        need.separator = true;
++                        let post = match **e {
++                            Ty::Scalar(Sc::U64) => format!("push_words(inout got, in a{i}.as_slice());"),
++                            Ty::Scalar(Sc::U8) => format!("push_bytes(inout got, in a{i}.as_slice());"),
++                            _ => {
++                                need.put_items.insert(key(e), (**e).clone());
++                                format!("put_items_{}(inout got, in a{i}.as_slice());", key(e))
++                            }
++                        };
++                        let _ = write!(posts, "push_separator(inout got);\n{post}\n");
++                    } else {
++                        pass.push(format!("in a{i}.as_slice()"));
++                    }
++                    match **e {
++                        Ty::Scalar(Sc::U64) => {
++                            need.words = true;
++                            format!("arg_words(in text, in ix, c, {i})")
++                        }
++                        Ty::Scalar(Sc::U8) => {
++                            need.bytes = true;
++                            format!("arg_bytes(in text, in ix, c, {i})")
++                        }
++                        _ => {
++                            need.words = true;
++                            need.next_call(e);
++                            need.items.insert(key(e), (**e).clone());
++                            format!("items_{}(in text, in ix, c, {i})", key(e))
++                        }
++                    }
++                }
++                Ty::Scalar(sc) => {
++                    need.word = true;
++                    if *sc == Sc::Usize {
++                        need.size = true;
++                    }
++                    pass.push(format!("a{i}"));
++                    sc.from_word(&format!("arg_word(in text, in ix, c, {i})"))
++                }
++                Ty::Named(n) => {
++                    need.words = true;
++                    need.next_call(&p.ty);
++                    need.arg_named.insert(n.clone());
++                    pass.push(if p.mode == "in" { format!("in a{i}") } else { format!("a{i}") });
++                    format!("arg_{}(in text, in ix, c, {i})", snake(n))
++                }
++                _ => unreachable!(),
++            };
++            let binder = if inout { "let mut" } else { "let" };
++            let _ = writeln!(checks, "    {binder} a{i} = {read};");
++        }
++        let _ = writeln!(checks, "    let mut got = ChunkSeq::new[u8]();");
++        let mut push_ok = |ret: &Ty, v: &str, need: &mut Needs| -> String {
++            match ret {
++                Ty::Unit => String::new(),
++                Ty::Scalar(sc) => format!("push_word(inout got, {});", sc.to_word(v)),
++                Ty::Seq(e) => match **e {
++                    Ty::Scalar(Sc::U64) => format!("push_words(inout got, in {v}.as_slice());"),
++                    Ty::Scalar(Sc::U8) => format!("push_bytes(inout got, in {v}.as_slice());"),
++                    _ => {
++                        need.put_items.insert(key(e), (**e).clone());
++                        format!("put_items_{}(inout got, in {v}.as_slice());", key(e))
++                    }
++                },
++                Ty::String => format!("push_bytes(inout got, in {v}.as_bytes());"),
++                Ty::Named(n) => {
++                    need.put_named.insert(n.clone());
++                    format!("put_{}(inout got, {v});", snake(n))
++                }
++                _ => String::new(),
++            }
++        };
++        let ok = push_ok(&f.ret, "v", &mut need);
++        if let Some(e) = &f.fail {
++            let err = push_ok(e, "e", &mut need);
++            let binder = if ok.is_empty() { "_" } else { "v" };
++            let _ = writeln!(checks, "    let did_return = match try_{fname}({}) {{", pass.join(", "));
++            let _ = writeln!(checks, "        Result::Ok({binder}) => {{");
++            if !ok.is_empty() {
++                let _ = writeln!(checks, "            {ok}");
++            }
++            let _ = writeln!(checks, "            {posts}            true\n        }},\n        Result::Err(e) => {{\n            {err}\n            {posts}            false\n        }},\n    }};");
++        } else {
++            if ok.is_empty() {
++                let _ = writeln!(checks, "    {fname}({});", pass.join(", "));
++            } else {
++                let _ = writeln!(checks, "    let v = {fname}({});", pass.join(", "));
++                let _ = writeln!(checks, "    {ok}");
++            }
++            let _ = writeln!(checks, "    {posts}    let did_return = true;");
++        }
++        let _ = writeln!(checks, "    matches(in text, in ix, c, did_return, in got.as_slice())\n}}\n");
++    }
++
++    // The codec of every named type.
++    let mut codec = String::new();
++    let width_const: BTreeSet<String> = need.items.values().filter_map(|t| if let Ty::Named(n) = t { Some(n.clone()) } else { None }).collect();
++    for n in &used {
++        let s = snake(n);
++        let width = model.width(&Ty::Named(n.clone()));
++        let is_enum = matches!(model.decls.get(n), Some(Decl::Enum(_)));
++        if is_enum || width_const.contains(n) {
++            let _ = writeln!(codec, "const {}_WORDS: u64 = {width};\n", upper(&s));
++        }
++        match model.decls.get(n) {
++            Some(Decl::Struct(fs)) => {
++                let _ = writeln!(codec, "fn next_{s}(in w: Slice[u64], inout at: u64) -> {n} {{");
++                for (i, f) in fs.iter().enumerate() {
++                    let call = need.next_call(&f.ty);
++                    let _ = writeln!(codec, "    let f{i} = {call}(in w, inout at);");
++                }
++                let inits: Vec<String> = fs.iter().enumerate().map(|(i, f)| format!("{}: f{i}", f.name)).collect();
++                let _ = writeln!(codec, "    {n} {{ {} }}\n}}\n", inits.join(", "));
++                let _ = writeln!(codec, "fn push_{s}(inout w: ChunkSeq[u64], v: {n}) {{");
++                for f in fs {
++                    let _ = writeln!(codec, "    {}", push_stmt(&f.ty, &format!("v.{}", f.name), "w"));
++                }
++                let _ = writeln!(codec, "}}\n");
++            }
++            Some(Decl::Enum(vs)) => {
++                for (i, v) in vs.iter().enumerate() {
++                    let _ = writeln!(codec, "const {}: u64 = {i};", tag_name(&s, &v.name));
++                }
++                let _ = writeln!(codec);
++                let _ = writeln!(codec, "fn next_{s}(in w: Slice[u64], inout at: u64) -> {n} {{");
++                let _ = writeln!(codec, "    let start = at;\n    let tag = next_word(in w, inout at);");
++                let last = vs.len() - 1;
++                let mut chain = String::new();
++                for (i, v) in vs.iter().enumerate() {
++                    let mut body = String::new();
++                    for (k, f) in v.fields.iter().enumerate() {
++                        let call = need.next_call(&f.ty);
++                        let _ = write!(body, "let p{k} = {call}(in w, inout at); ");
++                    }
++                    let value = match v.shape {
++                        Shape::Unit => format!("{n}::{}", v.name),
++                        Shape::Tuple => {
++                            let ps: Vec<String> = (0..v.fields.len()).map(|k| format!("p{k}")).collect();
++                            format!("{n}::{}({})", v.name, ps.join(", "))
++                        }
++                        Shape::Named => {
++                            let ps: Vec<String> = v.fields.iter().enumerate().map(|(k, f)| format!("{}: p{k}", f.name)).collect();
++                            format!("{n}::{} {{ {} }}", v.name, ps.join(", "))
++                        }
++                    };
++                    let block = format!("{{ {body}{value} }}");
++                    if last == 0 {
++                        let _ = write!(chain, "{block}");
++                    } else if i == 0 {
++                        let _ = write!(chain, "if tag == {} {block}", tag_name(&s, &v.name));
++                    } else if i == last {
++                        let _ = write!(chain, " else {block}");
++                    } else {
++                        let _ = write!(chain, " else if tag == {} {block}", tag_name(&s, &v.name));
++                    }
++                }
++                let _ = writeln!(codec, "    let v = {chain};");
++                let _ = writeln!(codec, "    at = wrapping_add(start, {}_WORDS);\n    v\n}}\n", upper(&s));
++                let _ = writeln!(codec, "fn push_{s}(inout w: ChunkSeq[u64], v: {n}) {{");
++                let _ = writeln!(codec, "    let start = w.len();\n    match v {{");
++                for v in vs.iter() {
++                    let pattern = match v.shape {
++                        Shape::Unit => format!("{n}::{}", v.name),
++                        Shape::Tuple => {
++                            let ps: Vec<String> = (0..v.fields.len()).map(|k| format!("p{k}")).collect();
++                            format!("{n}::{}({})", v.name, ps.join(", "))
++                        }
++                        Shape::Named => {
++                            let ps: Vec<String> = v.fields.iter().enumerate().map(|(k, f)| format!("{}: p{k}", f.name)).collect();
++                            format!("{n}::{} {{ {} }}", v.name, ps.join(", "))
++                        }
++                    };
++                    let _ = writeln!(codec, "        {pattern} => {{\n            w.push({});", tag_name(&s, &v.name));
++                    for (k, f) in v.fields.iter().enumerate() {
++                        let _ = writeln!(codec, "            {}", push_stmt(&f.ty, &format!("p{k}"), "w"));
++                    }
++                    let _ = writeln!(codec, "        }},");
++                }
++                let _ = writeln!(codec, "    }}\n    let end = wrapping_add(start, {}_WORDS);", upper(&s));
++                let _ = writeln!(codec, "    for i in w.len()..end {{\n        w.push(0);\n    }}\n}}\n");
++            }
++            _ => unreachable!(),
++        }
++    }
++
++    // Argument readers, item readers and result writers.
++    let mut helpers = String::new();
++    for n in need.arg_named.clone() {
++        let s = snake(&n);
++        let _ = writeln!(
++            helpers,
++            "fn arg_{s}(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> {n} {{\n    let w = arg_words(in text, in ix, c, i);\n    let mut at: u64 = 0;\n    next_{s}(in w.as_slice(), inout at)\n}}\n"
++        );
++    }
++    for (k, t) in need.items.clone() {
++        let ty = ty_text(&t);
++        let next = need.next_call(&t);
++        let count = match &t {
++            Ty::Named(n) => format!("w.len() / {}_WORDS", upper(&snake(n))),
++            _ => "w.len()".to_string(),
++        };
++        let _ = writeln!(
++            helpers,
++            "fn items_{k}(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[{ty}] {{\n    let w = arg_words(in text, in ix, c, i);\n    let mut at: u64 = 0;\n    let mut r = ChunkSeq::new[{ty}]();\n    for k in 0..({count}) {{\n        r.push({next}(in w.as_slice(), inout at));\n    }}\n    r\n}}\n"
++        );
++    }
++    for n in &need.put_named {
++        let s = snake(n);
++        // The recorder writes a one-word value as an `n` token, longer ones as `w`.
++        let write = if model.width(&Ty::Named(n.clone())) == 1 {
++            "push_word(inout got, word_at(in w.as_slice(), 0));"
++        } else {
++            "push_words(inout got, in w.as_slice());"
++        };
++        let _ = writeln!(
++            helpers,
++            "fn put_{s}(inout got: ChunkSeq[u8], v: {n}) {{\n    let mut w = ChunkSeq::new[u64]();\n    push_{s}(inout w, v);\n    {write}\n}}\n"
++        );
++    }
++    for (k, t) in &need.put_items {
++        let ty = ty_text(t);
++        let push = push_stmt(t, "e", "w");
++        let _ = writeln!(
++            helpers,
++            "fn put_items_{k}(inout got: ChunkSeq[u8], in items: Slice[{ty}]) {{\n    let mut w = ChunkSeq::new[u64]();\n    for k in 0..items.len() {{\n        match items.try_get(k) {{\n            Option::Some(e) => {{\n                {push}\n            }},\n            Option::None => (),\n        }}\n    }}\n    push_words(inout got, in w.as_slice());\n}}\n"
++        );
++    }
++
++    // Assemble the file.
++    let data_name = golden_path.file_name().unwrap().to_string_lossy().to_string();
++    let mut out = String::new();
++    let _ = writeln!(out, "// Replays {data_name}: each recorded call is made again with its recorded");
++    let _ = writeln!(out, "// arguments, and the result (or the error) must be the recorded one, word for");
++    let _ = writeln!(out, "// word. Generated by vesper-glue at the rust-compiler-final tag from the");
++    let _ = writeln!(out, "// library's declarations and its binding, then kept by hand.");
++    for s in &skipped {
++        let _ = writeln!(out, "// Not replayed: {s}.");
++    }
++    let mut imports: Vec<String> = used.iter().cloned().collect();
++    imports.extend(funcs.iter().map(|f| f.name.clone()));
++    imports.sort();
++    let _ = writeln!(out, "use {package}::{{{}}};", imports.join(", "));
++    let mut g = vec!["Call", "Index", "arg", "call", "call_count", "index", "matches", "name", "push_word", "push_words", "push_bytes"];
++    if need.word {
++        g.push("decode_word");
++    }
++    if need.words || need.string || need.bytes {
++        g.push("decode_words");
++    }
++    if need.bytes || need.string {
++        g.push("decode_bytes");
++    }
++    g.sort();
++    g.dedup();
++    let _ = writeln!(out, "use @vesper-test/golden::{{{}}};\n", g.join(", "));
++    for f in &funcs {
++        let _ = writeln!(out, "const FN_{}: Str = \"{}\";", upper(&f.name), f.name);
++    }
++    for f in &funcs {
++        let n = counts[&f.name];
++        let _ = writeln!(out, "// Recorded: {n} calls of {}.\nconst LEAST_{}: u64 = {};", f.name, upper(&f.name), (n / FLOOR_DIVISOR).max(1));
++    }
++    let _ = writeln!(out, "\nfn golden() -> Str {{\n    include_str(\"data/{data_name}\")\n}}\n");
++    out.push_str("fn word_at(in w: Slice[u64], i: u64) -> u64 {\n    match w.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => 0,\n    }\n}\n\n");
++    out.push_str("fn next_word(in w: Slice[u64], inout at: u64) -> u64 {\n    let v = word_at(in w, at);\n    at = wrapping_add(at, 1);\n    v\n}\n\n");
++    if need.separator {
++        out.push_str("// A separator between the tokens of a result.\nconst TOKEN_SEPARATOR: u8 = 32;\n\nfn push_separator(inout got: ChunkSeq[u8]) {\n    if got.len() != 0 {\n        got.push(TOKEN_SEPARATOR);\n    }\n}\n\n");
++    }
++    if need.size {
++        out.push_str("fn size_of_word(v: u64) -> usize {\n    handle Fail[RuntimeError] in {\n        narrow_usize(v)\n    } with {\n        return n => n,\n        raise(_, _) => 0,\n    }\n}\n\n");
++    }
++    for sc in &need.next {
++        if *sc == Sc::U64 {
++            continue;
++        }
++        let k = key(&Ty::Scalar(*sc));
++        let _ = writeln!(out, "fn next_{k}(in w: Slice[u64], inout at: u64) -> {} {{\n    {}\n}}\n", sc.text(), sc.from_word("next_word(in w, inout at)"));
++    }
++    out.push_str("fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {\n    let (a, b) = arg(in text, in ix, c, i);\n    decode_words(in text[a..b])\n}\n\n");
++    if need.word {
++        out.push_str("fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {\n    let (a, b) = arg(in text, in ix, c, i);\n    decode_word(in text[a..b])\n}\n\n");
++    }
++    if need.bytes || need.string {
++        out.push_str("fn arg_bytes(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u8] {\n    let (a, b) = arg(in text, in ix, c, i);\n    decode_bytes(in text[a..b])\n}\n\n");
++    }
++    if need.string {
++        out.push_str("// The recorded bytes of a string argument are UTF-8.\nfn arg_string(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> String {\n    let bytes = arg_bytes(in text, in ix, c, i);\n    match String::from_utf8(in bytes.as_slice()) {\n        Option::Some(s) => s,\n        Option::None => String::new(),\n    }\n}\n\n");
++    }
++    out.push_str(&codec);
++    out.push_str(&helpers);
++    out.push_str("// Whether the call's text is `function`.\nfn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {\n    let (a, b) = name(in text, c);\n    text[a..b].eq(in function.as_bytes())\n}\n\n");
++    out.push_str(&tries);
++    out.push_str(&checks);
++    out.push_str("// Makes the recorded call again, if it is a call of `function`.\nfn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Str) -> bool {\n");
++    for (i, f) in funcs.iter().enumerate() {
++        let kw = if i == 0 { "if" } else { "} else if" };
++        let _ = writeln!(out, "    {kw} function == FN_{} {{\n        check_{}(in text, in ix, c)", upper(&f.name), f.name);
++    }
++    out.push_str("    } else {\n        false\n    }\n}\n\n");
++    out.push_str("// Replaying a function: every recorded call of it, and at least `least` of\n// them (so an emptied golden cannot pass).\nfn replay(in function: Str, least: u64) -> bool {\n    let text = golden().as_bytes();\n    let ix = index(in text);\n    let mut seen: u64 = 0;\n    let mut all_match = true;\n    for i in 0..call_count(in ix) {\n        let c = call(in ix, i);\n        if is_call_of(in text, c, in function) {\n            seen = wrapping_add(seen, 1);\n            all_match = all_match && check_call(in text, in ix, c, in function);\n        }\n    }\n    all_match && seen >= least\n}\n\ntest {\n");
++    for f in &funcs {
++        let _ = writeln!(out, "    fn test_{}() -> bool {{\n        replay(in FN_{}, LEAST_{})\n    }}\n", f.name, upper(&f.name), upper(&f.name));
++    }
++    out.push_str("}\n");
++
++    fs::create_dir_all(out_dir.join("src")).unwrap();
++    fs::write(out_dir.join("src/main.ves"), out).unwrap();
++    let crate_name = crate_dir.file_name().unwrap().to_string_lossy().to_string();
++    let loom_out = format!(
++        "[package]\nname = \"{package}-replay\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT OR Apache-2.0\"\n# Replays data/{data_name}: every call the Rust tests of {crate_name} made into\n# {package} (recorded once at the rust-compiler-final tag), with the result\n# they got. See docs/maintenance/record-and-replay.md.\ncapability_ceiling = [\"Fail\", \"Alloc\"]\n\n[dependencies]\n\"{package}\" = {{ version = \"^0.1\", path = \"../vesper\" }}\n\"@vesper-test/golden\" = {{ version = \"^0.1\", path = \"../../../packages/vesper-test-golden\" }}\n"
++    );
++    fs::write(out_dir.join("Loom.toml"), loom_out).unwrap();
++    for s in &skipped {
++        eprintln!("vesper-glue: not replayed: {s}");
++    }
++    eprintln!("vesper-glue: {} functions replayed, {} types", funcs.len(), used.len());
++}
 diff --git a/crates/vesper-port-harness/src/lib.rs b/crates/vesper-port-harness/src/lib.rs
-index 74878a0b..b1ad8edb 100644
+index 74878a0b..7b160ec5 100644
 --- a/crates/vesper-port-harness/src/lib.rs
 +++ b/crates/vesper-port-harness/src/lib.rs
 @@ -55,6 +55,7 @@ use std::path::{Path, PathBuf};
@@ -266,13 +1491,16 @@ index 74878a0b..b1ad8edb 100644
  pub mod stage2;
  
  /// Set to `1` to rewrite a stale committed binding instead of failing.
-@@ -421,7 +422,13 @@ impl Port {
+@@ -421,7 +422,16 @@ impl Port {
                  Some(generated) => {
                      let expected = std::fs::read_to_string(&generated)
                          .map_err(|e| format!("{}: {e}", generated.display()))?;
 -                    check_binding(&path, &expected)?;
-+                    if std::env::var_os("VESPER_PORT_RECORD").is_some() {
-+                        let instrumented = record::instrument_binding(&self.library, &expected)?;
++                    if std::env::var("VESPER_PORT_RECORD").is_ok_and(|v| v == self.library) {
++                        let (instrumented, unsupported) = record::instrument_lenient(&self.library, &expected);
++                        if !unsupported.is_empty() {
++                            println!("cargo:warning=not recorded: {}", unsupported.join(", "));
++                        }
 +                        std::fs::write(&path, instrumented)
 +                            .map_err(|e| format!("{}: {e}", path.display()))?;
 +                    } else {
@@ -283,10 +1511,10 @@ index 74878a0b..b1ad8edb 100644
                      "cargo:warning={} was not checked: {OBJECT_ENV} is set without {GENERATED_BINDING_ENV}",
 diff --git a/crates/vesper-port-harness/src/record.rs b/crates/vesper-port-harness/src/record.rs
 new file mode 100644
-index 00000000..3540fe43
+index 00000000..354443f2
 --- /dev/null
 +++ b/crates/vesper-port-harness/src/record.rs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,237 @@
 +//! Golden recording (used only at the `rust-compiler-final` tag): rewrites a
 +//! generated binding so that each `pub fn` reports its call to
 +//! `vesper_port_abi::record`. Handles the flat export ABI: scalars and
@@ -300,6 +1528,14 @@ index 00000000..3540fe43
 +/// A kind of value the recorder knows.
 +enum Kind {
 +    Abi,
++    /// `&mut T`: recorded before and after the call.
++    MutAbi,
++    /// `&T`.
++    RefAbi,
++    /// `&mut [u8]`.
++    MutBytes,
++    /// `&mut [T]`.
++    MutSlice,
 +    Str,
 +    Bytes,
 +    Slice,
@@ -347,8 +1583,28 @@ index 00000000..3540fe43
 +    parts
 +}
 +
-+fn arg_kind(ty: &str) -> Option<Kind> {
++fn arg_kind(ty: &str, handles: &[String]) -> Option<Kind> {
 +    let ty = ty.trim();
++    // `repr::` mirrors are raw words, not `Abi` values.
++    if ty.contains("repr::") {
++        return None;
++    }
++    if let Some(inner) = ty.strip_prefix("&mut ") {
++        let inner = inner.trim();
++        return Some(match inner {
++            "[u8]" => Kind::MutBytes,
++            _ if inner.starts_with('[') && inner.ends_with(']') => Kind::MutSlice,
++            _ if handles.iter().any(|h| h == inner) => return None,
++            _ if inner.contains('\'') || inner.contains("dyn ") || inner.contains("impl ") => return None,
++            _ => Kind::MutAbi,
++        });
++    }
++    if let Some(inner) = ty.strip_prefix('&') {
++        let inner = inner.trim();
++        if !inner.starts_with('[') && inner != "str" && inner != "String" && !handles.iter().any(|h| h == inner) && !inner.contains('\'') && !inner.contains("dyn ") {
++            return Some(Kind::RefAbi);
++        }
++    }
 +    Some(match ty {
 +        "&str" | "&String" => Kind::Str,
 +        "&[u8]" => Kind::Bytes,
@@ -361,6 +1617,9 @@ index 00000000..3540fe43
 +
 +fn result_kind(ty: &str) -> Option<Kind> {
 +    let ty = ty.trim();
++    if ty.contains("repr::") {
++        return None;
++    }
 +    Some(match ty {
 +        "()" => Kind::Unit,
 +        "String" => Kind::String,
@@ -381,10 +1640,30 @@ index 00000000..3540fe43
 +    }
 +}
 +
-+/// Rewrites `binding` so every `pub fn` records its call for `library`.
++/// Rewrites `binding` so every `pub fn` records its call for `library`; an
++/// error lists the functions it cannot record.
 +pub fn instrument_binding(library: &str, binding: &str) -> Result<String, String> {
++    let (out, unsupported) = instrument_lenient(library, binding);
++    if unsupported.is_empty() {
++        Ok(out)
++    } else {
++        Err(format!("unsupported for recording: {}", unsupported.join(", ")))
++    }
++}
++
++/// The same rewrite, which leaves a function it cannot record as it is and
++/// returns the names of those.
++pub fn instrument_lenient(library: &str, binding: &str) -> (String, Vec<String>) {
 +    let mut out = String::new();
 +    let mut unsupported = Vec::new();
++    // The owned handle types of the binding (a struct of `words: [u64; N]`).
++    let lines: Vec<&str> = binding.lines().collect();
++    let handles: Vec<String> = lines
++        .windows(2)
++        .filter(|w| w[1].trim_start().starts_with("words: [u64;"))
++        .filter_map(|w| w[0].trim().strip_prefix("pub struct ").map(|r| r.trim_end_matches('{').trim().to_string()))
++        .collect();
++    let mut after = String::new();
 +    for line in binding.split_inclusive('\n') {
 +        let Some(rest) = line.strip_prefix("pub fn ") else {
 +            out.push_str(line);
@@ -407,6 +1686,7 @@ index 00000000..3540fe43
 +        let ret = tail.strip_prefix("->").map(str::trim).unwrap_or("()");
 +        let params = split_top(&rest[open + 1..close]);
 +        let mut calls = String::new();
++        after.clear();
 +        let mut names = Vec::new();
 +        let mut ok = !name.contains('<');
 +        for param in &params {
@@ -416,8 +1696,21 @@ index 00000000..3540fe43
 +            };
 +            let pname = pname.trim();
 +            names.push(pname.to_string());
-+            match arg_kind(pty) {
++            match arg_kind(pty, &handles) {
 +                Some(Kind::Abi) => calls.push_str(&format!("    __rec.abi(&{pname});\n")),
++                Some(Kind::RefAbi) => calls.push_str(&format!("    __rec.abi({pname});\n")),
++                Some(Kind::MutAbi) => {
++                    calls.push_str(&format!("    __rec.abi(&*{pname});\n"));
++                    after.push_str(&format!("    __rec.after_abi(&*{pname});\n"));
++                }
++                Some(Kind::MutBytes) => {
++                    calls.push_str(&format!("    __rec.bytes(&*{pname});\n"));
++                    after.push_str(&format!("    __rec.after_bytes(&*{pname});\n"));
++                }
++                Some(Kind::MutSlice) => {
++                    calls.push_str(&format!("    __rec.slice(&*{pname});\n"));
++                    after.push_str(&format!("    __rec.after_slice(&*{pname});\n"));
++                }
 +                Some(Kind::Str) => calls.push_str(&format!("    __rec.str({pname});\n")),
 +                Some(Kind::Bytes) => calls.push_str(&format!("    __rec.bytes({pname});\n")),
 +                Some(Kind::Slice) => calls.push_str(&format!("    __rec.slice({pname});\n")),
@@ -452,14 +1745,10 @@ index 00000000..3540fe43
 +        }
 +        let signature = format!("({}) -> {ret}", rest[open + 1..close].trim());
 +        out.push_str(&format!(
-+            "pub fn {name}{signature} {{\n    let mut __rec = vesper_port_abi::record::begin(\"{library}\", \"{name}\");\n{calls}    let __out = {name}_recorded({});\n{result}    __out\n}}\n\nfn {name}_recorded{}",
++            "pub fn {name}{signature} {{\n    let mut __rec = vesper_port_abi::record::begin(\"{library}\", \"{name}\");\n{calls}    let __out = {name}_recorded({});\n{after}{result}    __out\n}}\n\nfn {name}_recorded{}",
 +            names.join(", "),
 +            &rest[open..]
 +        ));
 +    }
-+    if unsupported.is_empty() {
-+        Ok(out)
-+    } else {
-+        Err(format!("unsupported for recording: {}", unsupported.join(", ")))
-+    }
++    (out, unsupported)
 +}
