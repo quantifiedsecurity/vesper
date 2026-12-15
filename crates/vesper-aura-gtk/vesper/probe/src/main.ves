@@ -11,9 +11,12 @@ use @vesper/aura-gtk::{
     MAX_CSS_BYTES, MAX_VIRTUAL_ROWS, clear_css, close_coalesced, css_errors, load_css, close_state,
     event_text, layout_none, list_stats, live_widgets, next_event, next_row_request, open, present,
     press_close, pump, render, resolve_close, scroll_virtual_list, set_style, set_virtual_list,
-    settle, supply_row, take_close, type_text, visible_rows, Image, ImageCompare, Tolerance,
-    diff_allowed, diff_differing, diff_max_channel_delta, image_channel, image_compare,
-    image_height, image_new, image_width, load_png, save_png, screenshot, tolerance_exact
+    settle, supply_row, take_close, type_text, visible_rows, ATSPI_STATE_EDITABLE,
+    ATSPI_STATE_FOCUSABLE, ATSPI_STATE_SENSITIVE, ATSPI_STATE_SHOWING, ATSPI_STATE_VISIBLE,
+    AtspiClient, AtspiTree, Image, ImageCompare, Tolerance, atspi_application, atspi_audit,
+    atspi_close, atspi_connect, atspi_count, atspi_find, atspi_has, atspi_text_blank, diff_allowed,
+    diff_differing, diff_max_channel_delta, image_channel, image_compare, image_height, image_new,
+    image_width, load_png, save_png, screenshot, set_program_name, tolerance_exact
 };
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
@@ -85,6 +88,25 @@ const COLON: u8 = 58;
 const SPACE: u8 = 32;
 const CSS_WITH_NUL: Str = "label {\0}";
 // Session close states (Reconciler.close_state).
+const ATSPI_SESSION: u64 = 4;
+const ATSPI_ROOT: u64 = 40;
+const ATSPI_SAVE: u64 = 41;
+const ATSPI_GO: u64 = 42;
+const ATSPI_FIELD: u64 = 43;
+const ATSPI_STATUS: u64 = 44;
+const ATSPI_NODES: u64 = 5;
+const ATSPI_COLUMNS: u64 = 2;
+const ATSPI_TIMEOUT_MS: u64 = 5000;
+const ATSPI_MAX_NODES: u64 = 2000;
+const ATSPI_MAX_DEPTH: u64 = 64;
+const APP_NAME: Str = "vesper-aura-gtk-probe";
+const ROLE_BUTTON: Str = "button";
+const ROLE_TEXT_BOX: Str = "text box";
+const ROLE_LABEL: Str = "label";
+const NAME_SAVE: Str = "Save";
+const NAME_GO: Str = "Go";
+const NAME_FIELD: Str = "Name";
+const NAME_STATUS: Str = "Status";
 const SHOT_SESSION: u64 = 3;
 const PNG_TEMP: Str = "/tmp/vesper-aura-gtk-one-pixel.png";
 const PNG_MISSING: Str = "/nonexistent/vesper-aura-gtk.png";
@@ -1173,6 +1195,250 @@ fn check_png_round_trip()
     }
 }
 
+// ---- AT-SPI -----------------------------------------------------------------
+
+// A grid of two buttons, an entry and a label; the entry is named by its
+// placeholder when `named`, and the Save button is enabled when `save_enabled`.
+fn atspi_tree(named: bool, save_enabled: bool) -> TreeBuf {
+    let mut b = TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
+    b.words.push(ATSPI_ROOT);
+    b.words.push(ATSPI_NODES);
+    node(inout b, ATSPI_ROOT, KIND_CONTAINER, 0, 0, 4);
+    b.words.push(ATSPI_SAVE);
+    b.words.push(ATSPI_GO);
+    b.words.push(ATSPI_FIELD);
+    b.words.push(ATSPI_STATUS);
+    node(inout b, ATSPI_SAVE, KIND_BUTTON, 2, 0, 0);
+    text_prop(inout b, PROP_TEXT, in NAME_SAVE);
+    bool_prop(inout b, PROP_ENABLED, if save_enabled { 1 } else { 0 });
+    node(inout b, ATSPI_GO, KIND_BUTTON, 1, 0, 0);
+    text_prop(inout b, PROP_TEXT, in NAME_GO);
+    if named {
+        node(inout b, ATSPI_FIELD, KIND_INPUT, 2, 0, 0);
+        text_prop(inout b, PROP_TEXT, in NAME_FIELD);
+        text_prop(inout b, PROP_VALUE, in "");
+    } else {
+        node(inout b, ATSPI_FIELD, KIND_INPUT, 1, 0, 0);
+        text_prop(inout b, PROP_VALUE, in "");
+    }
+    node(inout b, ATSPI_STATUS, KIND_TEXT, 1, 0, 0);
+    text_prop(inout b, PROP_TEXT, in NAME_STATUS);
+    b
+}
+
+fn fetch(
+    in client: AtspiClient
+) -> Option[AtspiTree] eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    match atspi_application(in client, in APP_NAME.as_bytes(), ATSPI_MAX_NODES, ATSPI_MAX_DEPTH) {
+        Result::Ok(t) => Option::Some(t),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn index_of(in tree: AtspiTree, in role: Str, in name: Str) -> Option[u64] {
+    atspi_find(in tree, in role.as_bytes(), in name.as_bytes())
+}
+
+// GTK's accessibility tree, read the way a screen reader does over AT-SPI.
+fn check_atspi(
+    inout ui: Gtk,
+    in client: AtspiClient
+) -> bool eff [
+    Ffi[AuraGtk],
+    Ffi[AuraGlib],
+    Ffi[AuraGobject],
+    Ffi[AuraLibc],
+    Ffi[AuraGio],
+    Ffi[StdFs]
+] {
+    let grid = Layout {
+        kind: LAYOUT_GRID,
+        spacing: GRID_ROW_SPACING,
+        column_spacing: GRID_COLUMN_SPACING,
+        columns: ATSPI_COLUMNS
+    };
+    if !styled(inout ui, ATSPI_ROOT, grid, in "".as_bytes()) {
+        return failure(in "the accessibility grid was refused");
+    }
+    let first = atspi_tree(true, false);
+    if !mount(inout ui, in first) {
+        return failure(in "the accessibility tree did not mount");
+    }
+    if !settle(inout ui, SHOT_FRAMES) {
+        return failure(in "the accessibility window never drew");
+    }
+    let app = match fetch(in client) {
+        Option::Some(t) => t,
+        Option::None => return failure(in "AT-SPI did not return the application tree"),
+    };
+    let save = match index_of(in app, in ROLE_BUTTON, in NAME_SAVE) {
+        Option::Some(i) => i,
+        Option::None => return failure(in "no Save button in AT-SPI"),
+    };
+    // GTK 4.14 reports `sensitive` (not `enabled`) for widget sensitivity.
+    if atspi_has(in app, save, ATSPI_STATE_SENSITIVE) {
+        return failure(in "the disabled Save button is sensitive");
+    }
+    if !atspi_has(in app, save, ATSPI_STATE_SHOWING)
+        || !atspi_has(in app, save, ATSPI_STATE_VISIBLE)
+    {
+        return failure(in "the Save button is not showing");
+    }
+    let go = match index_of(in app, in ROLE_BUTTON, in NAME_GO) {
+        Option::Some(i) => i,
+        Option::None => return failure(in "no Go button in AT-SPI"),
+    };
+    if !atspi_has(in app, go, ATSPI_STATE_SENSITIVE)
+        || !atspi_has(in app, go, ATSPI_STATE_FOCUSABLE)
+    {
+        return failure(in "the Go button is not sensitive and focusable");
+    }
+    let field = match index_of(in app, in ROLE_TEXT_BOX, in NAME_FIELD) {
+        Option::Some(i) => i,
+        Option::None => return failure(in "the entry is not named by its placeholder"),
+    };
+    if !atspi_has(in app, field, ATSPI_STATE_EDITABLE) {
+        return failure(in "the entry is not editable");
+    }
+    match index_of(in app, in ROLE_LABEL, in NAME_STATUS) {
+        Option::Some(_) => (),
+        Option::None => return failure(in "no Status label in AT-SPI"),
+    }
+    if atspi_count(in app, in ROLE_BUTTON.as_bytes()) != 2 {
+        return failure(in "AT-SPI does not show exactly two buttons");
+    }
+    let mut roles: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if atspi_audit(in app, inout roles) != 0 {
+        return failure(in "a named tree failed the accessibility audit");
+    }
+    // Updates reach AT-SPI: enabling Save flips its states.
+    let enabled = atspi_tree(true, true);
+    if !mount(inout ui, in enabled) {
+        return failure(in "the enabled tree did not mount");
+    }
+    if !settle(inout ui, SHOT_FRAMES) {
+        return failure(in "the enabled window never drew");
+    }
+    let app = match fetch(in client) {
+        Option::Some(t) => t,
+        Option::None => return failure(in "AT-SPI did not return the updated tree"),
+    };
+    match index_of(in app, in ROLE_BUTTON, in NAME_SAVE) {
+        Option::Some(i) => {
+            if !atspi_has(in app, i, ATSPI_STATE_SENSITIVE) {
+                return failure(in "enabling Save did not reach AT-SPI");
+            }
+        },
+        Option::None => return failure(in "no Save button after the update"),
+    }
+    // An entry without a placeholder has no accessible name; the audit says so.
+    let unnamed = atspi_tree(false, true);
+    if !mount(inout ui, in unnamed) {
+        return failure(in "the unnamed tree did not mount");
+    }
+    if !settle(inout ui, SHOT_FRAMES) {
+        return failure(in "the unnamed window never drew");
+    }
+    let app = match fetch(in client) {
+        Option::Some(t) => t,
+        Option::None => return failure(in "AT-SPI did not return the unnamed tree"),
+    };
+    let mut issues: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if atspi_audit(in app, inout issues) != 1 {
+        return failure(in "the audit did not find exactly one unnamed object");
+    }
+    if !same_text(in issues.as_slice(), in ROLE_TEXT_BOX) {
+        return failure(in "the unnamed object is not the text box");
+    }
+    true
+}
+
+// `bytes` is `text` followed by one NUL.
+fn same_text(in bytes: Slice[u8], in text: Str) -> bool {
+    let want = text.as_bytes();
+    if bytes.len() != wrapping_add(want.len(), 1) {
+        return false;
+    }
+    for i in 0..want.len() {
+        if bytes.try_get(i) != want.try_get(i) {
+            return false;
+        }
+    }
+    bytes.try_get(want.len()) == Option::Some(0)
+}
+
+// Whether an accessible name counts as empty: `trim().is_empty()` in Rust, so
+// Unicode white space counts, and text that is not UTF-8 does not.
+fn check_blank_names() -> bool eff [Ffi[StdFs]] {
+    let mut nbsp: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    nbsp.push(32);
+    nbsp.push(194);
+    nbsp.push(160);
+    let mut ideographic: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ideographic.push(227);
+    ideographic.push(128);
+    ideographic.push(128);
+    ideographic.push(9);
+    let mut letter_after: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    letter_after.push(194);
+    letter_after.push(160);
+    letter_after.push(97);
+    let mut truncated: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    truncated.push(194);
+    let mut stray: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    stray.push(128);
+    if !atspi_text_blank(in "".as_bytes()) || !atspi_text_blank(in " \t\n".as_bytes()) {
+        return failure(in "ASCII white space is not blank");
+    }
+    if !atspi_text_blank(in nbsp.as_slice()) || !atspi_text_blank(in ideographic.as_slice()) {
+        return failure(in "Unicode white space is not blank");
+    }
+    if atspi_text_blank(in letter_after.as_slice()) || atspi_text_blank(in "a".as_bytes()) {
+        return failure(in "a name with a letter is blank");
+    }
+    if atspi_text_blank(in truncated.as_slice()) || atspi_text_blank(in stray.as_slice()) {
+        return failure(in "malformed UTF-8 is blank");
+    }
+    true
+}
+
+// A fourth window for the accessibility checks.
+fn atspi_session()
+    -> bool eff [
+        Ffi[AuraGtk],
+        Ffi[AuraGlib],
+        Ffi[AuraGobject],
+        Ffi[AuraLibc],
+        Ffi[AuraGio],
+        Ffi[StdFs]
+    ] {
+    if !check_blank_names() {
+        return false;
+    }
+    let l = limits();
+    let mut ui = match open(ATSPI_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the accessibility window"),
+    };
+    let client = match atspi_connect(ATSPI_TIMEOUT_MS) {
+        Result::Ok(c) => c,
+        Result::Err(_) => {
+            let _ = close(sink ui);
+            return failure(in "no AT-SPI bus: run the probe under dbus-run-session");
+        },
+    };
+    let passed = check_atspi(inout ui, in client);
+    atspi_close(sink client);
+    let report = close(sink ui);
+    if !passed {
+        return false;
+    }
+    if report.still_alive != 0 || report.created != ATSPI_NODES {
+        return failure(in "the accessibility teardown left GTK widgets alive");
+    }
+    true
+}
+
 // A third window for the screenshot checks.
 fn shot_session()
     -> bool eff [
@@ -1213,9 +1479,14 @@ fn main()
         Ffi[AuraGlib],
         Ffi[AuraGobject],
         Ffi[AuraLibc],
+        Ffi[AuraGio],
         Ffi[StdFs],
         Ffi[StdEnv]
     ] {
+    if !set_program_name(in APP_NAME.as_bytes()) {
+        let _ = failure(in "the program name was refused");
+        return 1;
+    }
     let l = limits();
     let mut ui = match open(SESSION, in l.as_slice()) {
         Result::Ok(ui) => ui,
@@ -1238,6 +1509,9 @@ fn main()
     }
     if !shot_session() {
         return 6;
+    }
+    if !atspi_session() {
+        return 7;
     }
     handle Fail[IoError] in {
         write_stdout(in SUCCESS_MARKER.as_bytes());

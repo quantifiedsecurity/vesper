@@ -1,0 +1,824 @@
+// A small AT-SPI 2 client over GIO D-Bus, for accessibility tree checks.
+//
+// GTK 4 publishes its accessibility tree on the AT-SPI bus (at-spi2-core's
+// `org.a11y.Bus`). The client reads that tree the way a screen reader does:
+// `org.a11y.Bus.GetAddress` on the session bus, then the
+// `org.a11y.atspi.Accessible` interface (`GetChildren`, `GetRoleName`,
+// `GetState`, the `Name` property) on the accessibility bus.
+//
+// Every call is asynchronous and the main loop runs while its reply is awaited,
+// so a query about this process's own GTK is answered by the same thread that
+// asks (a blocking call would wait for a reply that thread must send).
+
+// `G_BUS_TYPE_SESSION`.
+const BUS_SESSION: i32 = 2;
+// GDBusConnectionFlags: AUTHENTICATION_CLIENT (1) | MESSAGE_BUS_CONNECTION (8).
+const CONNECTION_CLIENT_BUS: i32 = 9;
+// GDBusCallFlags NONE.
+const CALL_NONE: i32 = 0;
+const GBOOLEAN_FALSE: i32 = 0;
+const NULL: u64 = 0;
+// A wait round pauses this long when it found nothing to run; a call's timeout
+// in milliseconds is also the number of rounds the wait gives it.
+const POLL_MICROS: u64 = 1000;
+const WORD_BYTES: u64 = 8;
+// `Properties.Get` takes two arguments: the interface and the property name.
+const PROPERTY_ARGUMENTS: u64 = 2;
+
+// at-spi2-core's launcher on the session bus: bus name and interface, its
+// object path, and the method that returns the accessibility bus address.
+const A11Y_BUS: Str = "org.a11y.Bus";
+const A11Y_BUS_PATH: Str = "/org/a11y/bus";
+const GET_ADDRESS: Str = "GetAddress";
+const REGISTRY: Str = "org.a11y.atspi.Registry";
+const ROOT: Str = "/org/a11y/atspi/accessible/root";
+const ACCESSIBLE: Str = "org.a11y.atspi.Accessible";
+const GET_CHILDREN: Str = "GetChildren";
+const GET_ROLE_NAME: Str = "GetRoleName";
+const GET_STATE: Str = "GetState";
+const NAME_PROPERTY: Str = "Name";
+const DBUS_PROPERTIES: Str = "org.freedesktop.DBus.Properties";
+const PROPERTIES_GET: Str = "Get";
+// Reply signatures: one string, the children as object references, one
+// variant, and the state set.
+const STRING_REPLY: Str = "(s)";
+const CHILDREN_REPLY: Str = "(a(so))";
+const VARIANT_REPLY: Str = "(v)";
+const STATE_REPLY: Str = "(au)";
+// Field index of the one value each of those reply tuples holds, and the two
+// fields of an object reference: the owning bus name and the object path.
+const REPLY_BODY: u64 = 0;
+const OBJECT_REF_BUS: u64 = 0;
+const OBJECT_REF_PATH: u64 = 1;
+// The state set is two 32-bit words, low word first.
+const STATE_WORDS: u64 = 2;
+const STATE_WORD_BITS: u64 = 32;
+// A stack entry: bus start and length, path start and length, parent, depth.
+const NO_PARENT: u64 = 18446744073709551615;
+
+// AT-SPI state bits used by the checks (`AtspiStateType`).
+pub const ATSPI_STATE_EDITABLE: u64 = 7;
+pub const ATSPI_STATE_ENABLED: u64 = 8;
+pub const ATSPI_STATE_FOCUSABLE: u64 = 11;
+pub const ATSPI_STATE_FOCUSED: u64 = 12;
+pub const ATSPI_STATE_SENSITIVE: u64 = 24;
+pub const ATSPI_STATE_SHOWING: u64 = 25;
+pub const ATSPI_STATE_VISIBLE: u64 = 30;
+
+// Roles a user operates directly; each needs an accessible name (WCAG 2.2
+// success criterion 4.1.2, "Name, Role, Value").
+const ROLE_BUTTON: Str = "button";
+const ROLE_PUSH_BUTTON: Str = "push button";
+const ROLE_TEXT_BOX: Str = "text box";
+const ROLE_ENTRY: Str = "entry";
+const ROLE_CHECK_BOX: Str = "check box";
+
+
+// Failures talking to AT-SPI.
+pub copy enum AtspiFault {
+    // No session bus, or no `org.a11y.Bus` (at-spi2-core not installed).
+    Unavailable,
+    // A D-Bus call failed or timed out.
+    Call,
+    // A reply did not have the AT-SPI signature.
+    Malformed,
+    // No registered application with that name.
+    NoSuchApplication,
+    // The tree exceeded `max_nodes` or `max_depth`.
+    TooLarge,
+}
+
+// A connection to the AT-SPI accessibility bus.
+pub struct AtspiClient {
+    session: u64,
+    bus: u64,
+    rounds: u64,
+    // A queue of the per-call queues of calls that gave up before their reply.
+    abandoned: u64
+}
+
+// The accessibility tree of one application, in depth-first order: node `i`'s
+// role, name and states, and the index of its parent.
+pub struct AtspiTree {
+    text: ChunkSeq[u8],
+    role_start: ChunkSeq[u64],
+    role_len: ChunkSeq[u64],
+    name_start: ChunkSeq[u64],
+    name_len: ChunkSeq[u64],
+    states: ChunkSeq[u64],
+    parent: ChunkSeq[u64]
+}
+
+// The reply of a call arrives here: queue the result (kept alive) for the
+// waiter. The queue is the data word.
+fn async_done(source: u64, result: u64, queue: u64) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let _ = AuraGobject::g_object_ref(result);
+    AuraGlib::g_async_queue_push(queue, result);
+}
+
+fn word(in w: Slice[u64], i: u64) -> u64 {
+    match w.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The slice `[start, start + len)` of `text`.
+fn part(in text: Slice[u8], start: u64, len: u64) -> Slice[u8] {
+    text[start..wrapping_add(start, len)]
+}
+
+// Release the abandoned calls whose callback has delivered since: the late
+// result and the call's queue. A call still pending stays on the list.
+fn reclaim_abandoned(in client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let pending = AuraGlib::g_async_queue_length(client.abandoned);
+    for _ in 0..pending {
+        let queue = AuraGlib::g_async_queue_try_pop(client.abandoned);
+        if queue == NULL {
+            break;
+        }
+        let late = AuraGlib::g_async_queue_try_pop(queue);
+        if late == NULL {
+            AuraGlib::g_async_queue_push(client.abandoned, queue);
+        } else {
+            AuraGobject::g_object_unref(late);
+            AuraGlib::g_async_queue_unref(queue);
+        }
+    }
+}
+
+// Call a method and wait for its reply, running the main loop meanwhile. The
+// reply variant (a new reference), or NULL when the call failed or timed out.
+// `parameters` is a floating variant or NULL and is consumed. Each call has a
+// queue of its own, so a reply that arrives after its call gave up can never be
+// taken for the answer to a later call; that queue is not freed then, because
+// the late callback would write into it; it goes to `client.abandoned` and the
+// next call (or the close) reclaims it once its callback has delivered.
+fn dbus_call(
+    in client: AtspiClient,
+    connection: u64,
+    in dest: Slice[u8],
+    in path: Slice[u8],
+    in iface: Slice[u8],
+    in method: Slice[u8],
+    parameters: u64,
+    in reply: Slice[u8]
+) -> u64 eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    reclaim_abandoned(client);
+    let queue = AuraGlib::g_async_queue_new();
+    let reply_type = match AuraGlib::g_variant_type_new(in reply) {
+        Result::Ok(t) => t,
+        Result::Err(_) => NULL,
+    };
+    let started = match AuraGio::g_dbus_connection_call(
+        connection,
+        in dest,
+        in path,
+        in iface,
+        in method,
+        parameters,
+        reply_type,
+        CALL_NONE,
+        wrapping_i32(client.rounds),
+        NULL,
+        async_done,
+        queue
+    ) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    if reply_type != NULL {
+        AuraGlib::g_variant_type_free(reply_type);
+    }
+    if !started {
+        AuraGlib::g_async_queue_unref(queue);
+        return NULL;
+    }
+    let mut result: u64 = NULL;
+    for _ in 0..client.rounds {
+        let _ = AuraGlib::g_main_context_iteration(NULL, GBOOLEAN_FALSE);
+        result = AuraGlib::g_async_queue_try_pop(queue);
+        if result != NULL {
+            break;
+        }
+        AuraGlib::g_usleep(POLL_MICROS);
+    }
+    if result == NULL {
+        AuraGlib::g_async_queue_push(client.abandoned, queue);
+        return NULL;
+    }
+    AuraGlib::g_async_queue_unref(queue);
+    let mut error: u64 = NULL;
+    let value = AuraGio::g_dbus_connection_call_finish(connection, result, inout error);
+    AuraGobject::g_object_unref(result);
+    if error != NULL {
+        AuraGlib::g_error_free(error);
+    }
+    value
+}
+
+// Append the characters of the `s` or `o` variant `v` to `text`; true when it had any.
+fn append_string(v: u64, inout text: ChunkSeq[u8]) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let mut length: u64 = 0;
+    let address = AuraGlib::g_variant_get_string(v, inout length);
+    if address == NULL {
+        return false;
+    }
+    if let Result::Ok(Option::Some(chars)) = AuraLibc::text_at(address, in "".as_bytes()) {
+        text.extend(in chars.as_slice());
+    }
+    true
+}
+
+// A call to `iface.method` of the object `(dest, path)` on the accessibility bus.
+fn accessible_call(
+    in client: AtspiClient,
+    in dest: Slice[u8],
+    in path: Slice[u8],
+    in method: Str,
+    parameters: u64,
+    in reply: Str
+) -> u64 eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let bus = client.bus;
+    dbus_call(
+        in client,
+        bus,
+        in dest,
+        in path,
+        in ACCESSIBLE.as_bytes(),
+        in method.as_bytes(),
+        parameters,
+        in reply.as_bytes()
+    )
+}
+
+// The `Name` property of `(dest, path)`: `Properties.Get(Accessible, "Name")`.
+fn name_params() -> u64 eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let first = match AuraGlib::g_variant_new_string(in ACCESSIBLE.as_bytes()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => NULL,
+    };
+    let second = match AuraGlib::g_variant_new_string(in NAME_PROPERTY.as_bytes()) {
+        Result::Ok(v) => v,
+        Result::Err(_) => NULL,
+    };
+    let items = AuraLibc::calloc(PROPERTY_ARGUMENTS, WORD_BYTES);
+    AuraGlib::g_atomic_pointer_set(items, first);
+    AuraGlib::g_atomic_pointer_set(wrapping_add(items, WORD_BYTES), second);
+    let tuple = AuraGlib::g_variant_new_tuple(items, PROPERTY_ARGUMENTS);
+    AuraLibc::free(items);
+    tuple
+}
+
+// Append the accessible name of `(dest, path)` to `text`; false when the call failed.
+fn read_name(
+    in client: AtspiClient,
+    in dest: Slice[u8],
+    in path: Slice[u8],
+    inout text: ChunkSeq[u8]
+) -> bool eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let bus = client.bus;
+    let reply = dbus_call(
+        in client,
+        bus,
+        in dest,
+        in path,
+        in DBUS_PROPERTIES.as_bytes(),
+        in PROPERTIES_GET.as_bytes(),
+        name_params(),
+        in VARIANT_REPLY.as_bytes()
+    );
+    if reply == NULL {
+        return false;
+    }
+    let boxed = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
+    let inner = AuraGlib::g_variant_get_variant(boxed);
+    let ok = append_string(inner, inout text);
+    AuraGlib::g_variant_unref(inner);
+    AuraGlib::g_variant_unref(boxed);
+    AuraGlib::g_variant_unref(reply);
+    ok
+}
+
+// Connect through the session bus's `org.a11y.Bus`. Each call waits at most
+// `timeout_ms` for its reply.
+pub fn atspi_connect(
+    timeout_ms: u64
+) -> Result[AtspiClient, AtspiFault] eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let mut error: u64 = NULL;
+    let session = AuraGio::g_bus_get_sync(BUS_SESSION, NULL, inout error);
+    if error != NULL {
+        AuraGlib::g_error_free(error);
+    }
+    if session == NULL {
+        return Result::Err(AtspiFault::Unavailable);
+    }
+    let mut client = AtspiClient { session: session, bus: NULL, rounds: timeout_ms,
+        abandoned: AuraGlib::g_async_queue_new()
+    };
+    let reply = dbus_call(
+        in client,
+        session,
+        in A11Y_BUS.as_bytes(),
+        in A11Y_BUS_PATH.as_bytes(),
+        in A11Y_BUS.as_bytes(),
+        in GET_ADDRESS.as_bytes(),
+        NULL,
+        in STRING_REPLY.as_bytes()
+    );
+    if reply == NULL {
+        atspi_release(client);
+        return Result::Err(AtspiFault::Unavailable);
+    }
+    let field = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
+    let mut address: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let found = append_string(field, inout address);
+    AuraGlib::g_variant_unref(field);
+    AuraGlib::g_variant_unref(reply);
+    if !found {
+        atspi_release(client);
+        return Result::Err(AtspiFault::Malformed);
+    }
+    let mut connect_error: u64 = NULL;
+    let bus = match AuraGio::g_dbus_connection_new_for_address_sync(
+        in address.as_slice(),
+        CONNECTION_CLIENT_BUS,
+        NULL,
+        NULL,
+        inout connect_error
+    ) {
+        Result::Ok(b) => b,
+        Result::Err(_) => NULL,
+    };
+    if connect_error != NULL {
+        AuraGlib::g_error_free(connect_error);
+    }
+    if bus == NULL {
+        atspi_release(client);
+        return Result::Err(AtspiFault::Unavailable);
+    }
+    client.bus = bus;
+    Result::Ok(client)
+}
+
+fn atspi_release(client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    if client.bus != NULL {
+        AuraGobject::g_object_unref(client.bus);
+    }
+    AuraGobject::g_object_unref(client.session);
+    // Give the callbacks of calls that timed out a last chance to deliver. A
+    // call still pending after that keeps its queue (its callback may still run).
+    for _ in 0..client.rounds {
+        reclaim_abandoned(client);
+        if AuraGlib::g_async_queue_length(client.abandoned) == 0 {
+            break;
+        }
+        let _ = AuraGlib::g_main_context_iteration(NULL, GBOOLEAN_FALSE);
+        AuraGlib::g_usleep(POLL_MICROS);
+    }
+    if AuraGlib::g_async_queue_length(client.abandoned) == 0 {
+        AuraGlib::g_async_queue_unref(client.abandoned);
+    }
+}
+
+// Close the connection.
+pub fn atspi_close(sink client: AtspiClient) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    atspi_release(client);
+}
+
+// Append the children of `(dest, path)` as (bus, path) pairs to the stack,
+// last child first so the first child is popped first. False when a call fails.
+fn push_children(
+    in client: AtspiClient,
+    in dest: Slice[u8],
+    in path: Slice[u8],
+    parent: u64,
+    depth: u64,
+    inout stack_text: ChunkSeq[u8],
+    inout s_bus_start: ChunkSeq[u64],
+    inout s_bus_len: ChunkSeq[u64],
+    inout s_path_start: ChunkSeq[u64],
+    inout s_path_len: ChunkSeq[u64],
+    inout s_parent: ChunkSeq[u64],
+    inout s_depth: ChunkSeq[u64]
+) -> bool eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let reply = accessible_call(in client, in dest, in path, GET_CHILDREN, NULL, CHILDREN_REPLY);
+    if reply == NULL {
+        return false;
+    }
+    let array = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
+    let mut at = AuraGlib::g_variant_n_children(array);
+    while at > 0 {
+        at = wrapping_sub(at, 1);
+        let item = AuraGlib::g_variant_get_child_value(array, at);
+        let bus = AuraGlib::g_variant_get_child_value(item, OBJECT_REF_BUS);
+        let object = AuraGlib::g_variant_get_child_value(item, OBJECT_REF_PATH);
+        let bus_start = stack_text.len();
+        let _ = append_string(bus, inout stack_text);
+        let path_start = stack_text.len();
+        let _ = append_string(object, inout stack_text);
+        s_bus_start.push(bus_start);
+        s_bus_len.push(wrapping_sub(path_start, bus_start));
+        s_path_start.push(path_start);
+        s_path_len.push(wrapping_sub(stack_text.len(), path_start));
+        s_parent.push(parent);
+        s_depth.push(depth);
+        AuraGlib::g_variant_unref(object);
+        AuraGlib::g_variant_unref(bus);
+        AuraGlib::g_variant_unref(item);
+    }
+    AuraGlib::g_variant_unref(array);
+    AuraGlib::g_variant_unref(reply);
+    true
+}
+
+// The state set of `(dest, path)` as one word, low word first; false on failure.
+fn read_states(
+    in client: AtspiClient,
+    in dest: Slice[u8],
+    in path: Slice[u8],
+    inout bits: u64
+) -> bool eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    let reply = accessible_call(in client, in dest, in path, GET_STATE, NULL, STATE_REPLY);
+    if reply == NULL {
+        return false;
+    }
+    let words = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
+    let count = AuraGlib::g_variant_n_children(words);
+    let mut gathered: u64 = 0;
+    for i in 0..STATE_WORDS {
+        if i < count {
+            let one = AuraGlib::g_variant_get_child_value(words, i);
+            let value = widen_u64(AuraGlib::g_variant_get_uint32(one));
+            AuraGlib::g_variant_unref(one);
+            gathered = gathered | wrapping_shl_u64(value, wrapping_u32(wrapping_mul(i, STATE_WORD_BITS)));
+        }
+    }
+    AuraGlib::g_variant_unref(words);
+    AuraGlib::g_variant_unref(reply);
+    bits = gathered;
+    true
+}
+
+// Record the node `(dest, path)`: its role, name and states. False when a call fails.
+fn read_node(
+    in client: AtspiClient,
+    in dest: Slice[u8],
+    in path: Slice[u8],
+    parent: u64,
+    inout tree: AtspiTree
+) -> bool eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let reply = accessible_call(in client, in dest, in path, GET_ROLE_NAME, NULL, STRING_REPLY);
+    if reply == NULL {
+        return false;
+    }
+    let field = AuraGlib::g_variant_get_child_value(reply, REPLY_BODY);
+    let role_start = tree.text.len();
+    let _ = append_string(field, inout tree.text);
+    let role_len = wrapping_sub(tree.text.len(), role_start);
+    AuraGlib::g_variant_unref(field);
+    AuraGlib::g_variant_unref(reply);
+    let mut bits: u64 = 0;
+    if !read_states(in client, in dest, in path, inout bits) {
+        return false;
+    }
+    let name_start = tree.text.len();
+    if !read_name(in client, in dest, in path, inout tree.text) {
+        return false;
+    }
+    tree.role_start.push(role_start);
+    tree.role_len.push(role_len);
+    tree.name_start.push(name_start);
+    tree.name_len.push(wrapping_sub(tree.text.len(), name_start));
+    tree.states.push(bits);
+    tree.parent.push(parent);
+    true
+}
+
+// The accessibility tree of the registered application `name`.
+pub fn atspi_application(
+    in client: AtspiClient,
+    in name: Slice[u8],
+    max_nodes: u64,
+    max_depth: u64
+) -> Result[AtspiTree, AtspiFault] eff [Ffi[AuraGio], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let mut stack_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut s_bus_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut s_bus_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut s_path_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut s_path_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut s_parent: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut s_depth: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // The registry's children are the applications.
+    if !push_children(
+        in client,
+        in REGISTRY.as_bytes(),
+        in ROOT.as_bytes(),
+        NO_PARENT,
+        0,
+        inout stack_text,
+        inout s_bus_start,
+        inout s_bus_len,
+        inout s_path_start,
+        inout s_path_len,
+        inout s_parent,
+        inout s_depth
+    ) {
+        return Result::Err(AtspiFault::Call);
+    }
+    // Find the application by its name: pop candidates until one is named `name`.
+    let mut app_bus: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut app_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut found = false;
+    while !found && s_bus_start.len() > 0 {
+        let bs = s_bus_start.pop().unwrap_or(0);
+        let bl = s_bus_len.pop().unwrap_or(0);
+        let ps = s_path_start.pop().unwrap_or(0);
+        let pl = s_path_len.pop().unwrap_or(0);
+        let _ = s_parent.pop();
+        let _ = s_depth.pop();
+        let mut bus: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        bus.extend(in part(in stack_text.as_slice(), bs, bl));
+        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        path.extend(in part(in stack_text.as_slice(), ps, pl));
+        let mut app_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if !read_name(in client, in bus.as_slice(), in path.as_slice(), inout app_name) {
+            return Result::Err(AtspiFault::Call);
+        }
+        if same(in app_name.as_slice(), in name) {
+            app_bus = bus;
+            app_path = path;
+            found = true;
+        }
+    }
+    if !found {
+        return Result::Err(AtspiFault::NoSuchApplication);
+    }
+    let mut tree = AtspiTree {
+        text: ChunkSeq::new[u8](),
+        role_start: ChunkSeq::new[u64](),
+        role_len: ChunkSeq::new[u64](),
+        name_start: ChunkSeq::new[u64](),
+        name_len: ChunkSeq::new[u64](),
+        states: ChunkSeq::new[u64](),
+        parent: ChunkSeq::new[u64]()
+    };
+    // A fresh stack for the walk, holding the application's root.
+    stack_text.clear();
+    s_bus_start.clear();
+    s_bus_len.clear();
+    s_path_start.clear();
+    s_path_len.clear();
+    s_parent.clear();
+    s_depth.clear();
+    stack_text.extend(in app_bus.as_slice());
+    stack_text.extend(in app_path.as_slice());
+    s_bus_start.push(0);
+    s_bus_len.push(app_bus.len());
+    s_path_start.push(app_bus.len());
+    s_path_len.push(app_path.len());
+    s_parent.push(NO_PARENT);
+    s_depth.push(0);
+    let mut budget = max_nodes;
+    while s_bus_start.len() > 0 {
+        let bs = s_bus_start.pop().unwrap_or(0);
+        let bl = s_bus_len.pop().unwrap_or(0);
+        let ps = s_path_start.pop().unwrap_or(0);
+        let pl = s_path_len.pop().unwrap_or(0);
+        let parent = s_parent.pop().unwrap_or(NO_PARENT);
+        let depth = s_depth.pop().unwrap_or(0);
+        if budget == 0 || depth > max_depth {
+            return Result::Err(AtspiFault::TooLarge);
+        }
+        budget = wrapping_sub(budget, 1);
+        let mut bus: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        bus.extend(in part(in stack_text.as_slice(), bs, bl));
+        let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        path.extend(in part(in stack_text.as_slice(), ps, pl));
+        let index = tree.states.len();
+        if !read_node(in client, in bus.as_slice(), in path.as_slice(), parent, inout tree) {
+            return Result::Err(AtspiFault::Call);
+        }
+        if !push_children(
+            in client,
+            in bus.as_slice(),
+            in path.as_slice(),
+            index,
+            wrapping_add(depth, 1),
+            inout stack_text,
+            inout s_bus_start,
+            inout s_bus_len,
+            inout s_path_start,
+            inout s_path_len,
+            inout s_parent,
+            inout s_depth
+        ) {
+            return Result::Err(AtspiFault::Call);
+        }
+    }
+    Result::Ok(tree)
+}
+
+// ---- reading a tree ---------------------------------------------------------
+
+// The number of nodes.
+pub fn atspi_len(in tree: AtspiTree) -> u64 {
+    tree.states.len()
+}
+
+fn role_of(in tree: AtspiTree, i: u64) -> Slice[u8] {
+    part(
+        in tree.text.as_slice(),
+        word(in tree.role_start.as_slice(), i),
+        word(in tree.role_len.as_slice(), i)
+    )
+}
+
+fn name_of(in tree: AtspiTree, i: u64) -> Slice[u8] {
+    part(
+        in tree.text.as_slice(),
+        word(in tree.name_start.as_slice(), i),
+        word(in tree.name_len.as_slice(), i)
+    )
+}
+
+// The depth-first first node with `role` and `name`.
+pub fn atspi_find(in tree: AtspiTree, in role: Slice[u8], in name: Slice[u8]) -> Option[u64] {
+    for i in 0..tree.states.len() {
+        if same(in role_of(in tree, i), in role) && same(in name_of(in tree, i), in name) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// How many nodes have `role`.
+pub fn atspi_count(in tree: AtspiTree, in role: Slice[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..tree.states.len() {
+        if same(in role_of(in tree, i), in role) {
+            n = wrapping_add(n, 1);
+        }
+    }
+    n
+}
+
+// Whether node `i` has the AT-SPI state bit `state`.
+pub fn atspi_has(in tree: AtspiTree, i: u64, state: u64) -> bool {
+    let bits = word(in tree.states.as_slice(), i);
+    wrapping_shr_u64(bits, wrapping_u32(state)) & 1 == 1
+}
+
+// The index of node `i`'s parent, `None` for the root.
+pub fn atspi_parent(in tree: AtspiTree, i: u64) -> Option[u64] {
+    let p = word(in tree.parent.as_slice(), i);
+    if p == NO_PARENT { Option::None } else { Option::Some(p) }
+}
+
+// Unicode White_Space, the set `str::trim` removes.
+const WS_CONTROL_FIRST: u64 = 9;
+const WS_CONTROL_LAST: u64 = 13;
+const WS_SPACE: u64 = 32;
+const WS_NEXT_LINE: u64 = 133;
+const WS_NO_BREAK_SPACE: u64 = 160;
+const WS_OGHAM_SPACE: u64 = 5760;
+const WS_EN_QUAD: u64 = 8192;
+const WS_HAIR_SPACE: u64 = 8202;
+const WS_LINE_SEPARATOR: u64 = 8232;
+const WS_PARAGRAPH_SEPARATOR: u64 = 8233;
+const WS_NARROW_NO_BREAK_SPACE: u64 = 8239;
+const WS_MEDIUM_MATHEMATICAL_SPACE: u64 = 8287;
+const WS_IDEOGRAPHIC_SPACE: u64 = 12288;
+// UTF-8: the lead byte's class and the payload bits of lead and continuation bytes.
+const ASCII_LIMIT: u64 = 128;
+const LEAD_TWO_FIRST: u64 = 192;
+const LEAD_THREE_FIRST: u64 = 224;
+const LEAD_FOUR_FIRST: u64 = 240;
+const LEAD_FIVE_FIRST: u64 = 248;
+const UTF8_ONE: u64 = 1;
+const UTF8_TWO: u64 = 2;
+const UTF8_THREE: u64 = 3;
+const UTF8_FOUR: u64 = 4;
+const LEAD_TWO_MASK: u64 = 31;
+const LEAD_THREE_MASK: u64 = 15;
+const LEAD_FOUR_MASK: u64 = 7;
+const CONTINUATION_MARK: u64 = 128;
+const CONTINUATION_TEST: u64 = 192;
+const CONTINUATION_MASK: u64 = 63;
+const CONTINUATION_BITS: u32 = 6;
+
+fn byte_value(in text: Slice[u8], i: u64) -> u64 {
+    match text.try_get(i) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => 0,
+    }
+}
+
+fn is_white_space(cp: u64) -> bool {
+    (cp >= WS_CONTROL_FIRST && cp <= WS_CONTROL_LAST)
+        || cp == WS_SPACE
+        || cp == WS_NEXT_LINE
+        || cp == WS_NO_BREAK_SPACE
+        || cp == WS_OGHAM_SPACE
+        || (cp >= WS_EN_QUAD && cp <= WS_HAIR_SPACE)
+        || cp == WS_LINE_SEPARATOR
+        || cp == WS_PARAGRAPH_SEPARATOR
+        || cp == WS_NARROW_NO_BREAK_SPACE
+        || cp == WS_MEDIUM_MATHEMATICAL_SPACE
+        || cp == WS_IDEOGRAPHIC_SPACE
+}
+
+// The length of the UTF-8 sequence led by `lead`, and the lead byte's payload
+// bits; `0` length for a byte that cannot lead.
+fn lead_length(lead: u64) -> u64 {
+    if lead < ASCII_LIMIT {
+        return UTF8_ONE;
+    }
+    if lead >= LEAD_TWO_FIRST && lead < LEAD_THREE_FIRST {
+        return UTF8_TWO;
+    }
+    if lead >= LEAD_THREE_FIRST && lead < LEAD_FOUR_FIRST {
+        return UTF8_THREE;
+    }
+    if lead >= LEAD_FOUR_FIRST && lead < LEAD_FIVE_FIRST {
+        return UTF8_FOUR;
+    }
+    0
+}
+
+fn lead_bits(lead: u64, length: u64) -> u64 {
+    if length == UTF8_ONE {
+        return lead;
+    }
+    if length == UTF8_TWO {
+        return lead & LEAD_TWO_MASK;
+    }
+    if length == UTF8_THREE {
+        return lead & LEAD_THREE_MASK;
+    }
+    lead & LEAD_FOUR_MASK
+}
+
+// True when `text` is empty or only Unicode white space (what `trim().is_empty()`
+// answers); text that is not well-formed UTF-8 is not blank.
+pub fn atspi_text_blank(in text: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let lead = byte_value(in text, at);
+        let length = lead_length(lead);
+        if length == 0 || wrapping_add(at, length) > text.len() {
+            return false;
+        }
+        let mut cp = lead_bits(lead, length);
+        for k in 1..length {
+            let next = byte_value(in text, wrapping_add(at, k));
+            if next & CONTINUATION_TEST != CONTINUATION_MARK {
+                return false;
+            }
+            cp = wrapping_shl_u64(cp, CONTINUATION_BITS) | (next & CONTINUATION_MASK);
+        }
+        if !is_white_space(cp) {
+            return false;
+        }
+        at = wrapping_add(at, length);
+    }
+    true
+}
+
+fn interactive(in role: Slice[u8]) -> bool {
+    same(in role, in ROLE_BUTTON.as_bytes())
+        || same(in role, in ROLE_PUSH_BUTTON.as_bytes())
+        || same(in role, in ROLE_TEXT_BOX.as_bytes())
+        || same(in role, in ROLE_ENTRY.as_bytes())
+        || same(in role, in ROLE_CHECK_BOX.as_bytes())
+}
+
+// Check that every showing interactive object has a nonempty name. Appends the
+// role of each object that has none to `roles`, NUL-terminated, and returns how
+// many there were.
+pub fn atspi_audit(in tree: AtspiTree, inout roles: ChunkSeq[u8]) -> u64 {
+    let mut issues: u64 = 0;
+    for i in 0..tree.states.len() {
+        if interactive(in role_of(in tree, i))
+            && atspi_has(in tree, i, ATSPI_STATE_SHOWING)
+            && atspi_text_blank(in name_of(in tree, i))
+        {
+            roles.extend(in role_of(in tree, i));
+            roles.push(0);
+            issues = wrapping_add(issues, 1);
+        }
+    }
+    issues
+}
