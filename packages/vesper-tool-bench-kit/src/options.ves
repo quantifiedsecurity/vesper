@@ -1,0 +1,753 @@
+// The command line of `vesper-bench` (crates/vesper-tools/src/bench.rs
+// `options`): the options, their parser and the texts it fails with, as the
+// Rust tool prints them.
+use @vesper/tool-kit::{
+    Arguments, argument, argument_count, byte_at, parse_decimal, push_decimal, same
+};
+
+pub const BENCH_HELP: Str = "Usage: vesper bench FILE [options]\n\nCompile checked finite scalar source kernels before paired A/B/B/A measurement.\nThe default baseline is a separately compiled copy of FILE.\n\n  --baseline FILE          Local baseline source\n  --compare git:REV        Baseline is FILE as committed at REV, resolved with\n                           git and cached as a baseline archive in the Loom CAS\n                           (--store DIR, default $VESPER_STORE or\n                           ~/.vesper/store); a cached archive is reused\n  --store DIR              Loom CAS directory for --compare\n  --entry NAME             Candidate no-argument entry (default: main)\n  --baseline-entry NAME    Baseline entry (default: candidate entry)\n  --samples N              Measured epochs, 1..64 (default: 12)\n  --warmup N               Report-excluded warmup epochs, 0..64 (default: 1)\n  --iterations N           Calls per measured window, 1..65536 (default: 128)\n  --pmu                    Strictly require real hardware counter observations\n  --pmu-provider group|rdpmc|kpc\n                           Counter mechanism (implies --pmu). group: Linux\n                           perf_event_open group-read syscalls (default);\n                           rdpmc: Linux x86_64 user-space RDPMC via the perf\n                           mmap page; kpc: macOS AArch64 kperf fixed counters,\n                           root only\n  --metric time|cycles|instructions\n                           Selected metric (default: time); counters imply --pmu\n  --max-regression-bp N     Gate the SELECTED metric with the paired-median 95% CI\n  --signed-rank            Exact fractional paired differences, up to 32 pairs\n                           (measured epochs or layouts, no gate)\n  --randomize-layout N     Stabilizer-style: run N (6..32) child processes, each\n                           with its own heap offset, stack padding and\n                           environment size, and report whether the A/B\n                           difference survives layout randomization\n  --layout-seed N          Seed for --randomize-layout (default: 0)\n  --deterministic          Simulated-clock mode: count Vesper evaluator steps\n                           per call (exact, zero variance) instead of timing\n                           native code; gates compare the exact ratio\n  --asm                    Print the measured functions' CLIF with\n                           vectorization evidence, and their machine-code\n                           listing where the compiler has a disassembler\n  --expect-vectorized      Fail unless the candidate's compiled functions\n                           contain vector (SIMD) instructions\n  --expect-zero-alloc      Count heap allocations of the measuring thread in\n                           every measured window; fail unless all are zero\n  --pmu-events LIST        Extra counters, comma-separated: ref-cycles,\n                           l1d-read-misses, llc-read-misses, branch-mispredicts,\n                           simd-ops, tma-slots, tma-backend-bound (Linux perf;\n                           each reported as counted or unavailable), plus\n                           per-window 64-byte PmuSampleWire records\n  --json                   Machine-readable report, including failures\n  -h, --help               Show help\n\nInputs: bounded regular UTF-8 files containing ordinary nongeneric pure scalar\nfunctions. Recursive/indirect/aggregate/imported/fallible kernels are unsupported.\nMeasurements: std::time::Instant nanoseconds, including Rust/JIT dispatch, loop\nand result-storage overhead. Optional PMU counts include clock/observer dispatch boundary overhead.\nUnavailable PMU is inconclusive with no clock fallback and reports why (for\nexample no hardware PMU device, perf_event_paranoid, or kpc without root).\nPMU availability supplies no evidence about allocation or SIMD.\nDeterministic steps are a cost model of the reference evaluator, not machine\ncycles. Vectorization evidence inspects CLIF value types (exact for Cranelift)\nand lists vector-register machine instructions.\nLayout randomization moves data and stack placement, not machine code. Causal\nprofiling is a library API (vesper_bench::causal) for instrumented host\nthreads; this command does not run it.\nThe elapsed budget is checked between\nwindows, not a hard timeout. Exact large ratio bounds are decimal JSON strings.\nWithout an explicit threshold this command measures; it does not enforce a gate.\n";
+
+const FLAG_HELP_SHORT: Str = "-h";
+const FLAG_HELP_LONG: Str = "--help";
+const FLAG_JSON: Str = "--json";
+const FLAG_COMPARE: Str = "--compare";
+const FLAG_STORE: Str = "--store";
+const FLAG_DETERMINISTIC: Str = "--deterministic";
+const FLAG_SIGNED_RANK: Str = "--signed-rank";
+const FLAG_ASM: Str = "--asm";
+const FLAG_EXPECT_VECTORIZED: Str = "--expect-vectorized";
+const FLAG_EXPECT_ZERO_ALLOC: Str = "--expect-zero-alloc";
+const FLAG_PMU_EVENTS: Str = "--pmu-events";
+const FLAG_PMU: Str = "--pmu";
+const FLAG_PMU_PROVIDER: Str = "--pmu-provider";
+const FLAG_RANDOMIZE_LAYOUT: Str = "--randomize-layout";
+const FLAG_LAYOUT_SEED: Str = "--layout-seed";
+const FLAG_LAYOUT_RUN: Str = "--layout-run";
+const FLAG_METRIC: Str = "--metric";
+const FLAG_BASELINE: Str = "--baseline";
+const FLAG_ENTRY: Str = "--entry";
+const FLAG_BASELINE_ENTRY: Str = "--baseline-entry";
+const FLAG_SAMPLES: Str = "--samples";
+const FLAG_WARMUP: Str = "--warmup";
+const FLAG_ITERATIONS: Str = "--iterations";
+const FLAG_MAX_REGRESSION: Str = "--max-regression-bp";
+
+const GIT_PREFIX: Str = "git:";
+const PROVIDER_GROUP: Str = "group";
+const PROVIDER_RDPMC: Str = "rdpmc";
+const PROVIDER_KPC: Str = "kpc";
+const METRIC_TIME: Str = "time";
+const METRIC_CYCLES: Str = "cycles";
+const METRIC_INSTRUCTIONS: Str = "instructions";
+const DEFAULT_ENTRY: Str = "main";
+const REQUIRES_A_VALUE: Str = " requires a value";
+const REQUIRES_AN_INTEGER: Str = " requires a nonnegative integer";
+
+// The defaults and limits of the Rust tool (`RunConfig::default`, the
+// documented ranges of --help and `execute`).
+const DEFAULT_EPOCHS: u64 = 12;
+const DEFAULT_WARMUP: u64 = 1;
+const DEFAULT_ITERATIONS: u64 = 128;
+const MAX_EPOCHS: u64 = 64;
+const MAX_WARMUP: u64 = 64;
+const MAX_ITERATIONS: u64 = 65536;
+const MAX_CALLS: u64 = 1000000;
+// Every epoch runs the baseline and the candidate twice (A/B/B/A).
+const WINDOWS_PER_EPOCH: u64 = 4;
+const MIN_LAYOUT_RUNS: u64 = 6;
+const MAX_LAYOUT_RUNS: u64 = 64;
+const MAX_REQUESTED_LAYOUTS: u64 = 32;
+const MAX_SIGNED_RANK_PAIRS: u64 = 32;
+const MIN_REGRESSION_BP: i64 = -9999;
+const U32_MAX: u64 = 4294967295;
+const I64_MAGNITUDE_LIMIT: u64 = 9223372036854775807;
+const COLON: u8 = 58;
+const COMMA: u8 = 44;
+const DASH: u8 = 45;
+const PLUS: u8 = 43;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const VERTICAL_TAB: u8 = 11;
+const FORM_FEED: u8 = 12;
+const CARRIAGE_RETURN: u8 = 13;
+
+// What `--metric` selects.
+pub copy enum Metric {
+    MetricTime,
+    MetricCycles,
+    MetricInstructions
+}
+
+// What `--pmu-provider` selects: Linux group reads, Linux RDPMC, macOS kpc.
+pub copy enum Provider {
+    ProviderGroup,
+    ProviderRdpmc,
+    ProviderKpc
+}
+
+// The hardware events `--pmu-events` can name, in `HardwareEvent::ALL` order.
+pub const EVENT_NAMES: Str = "ref-cycles,l1d-read-misses,llc-read-misses,branch-mispredicts,simd-ops,tma-slots,tma-backend-bound";
+
+// What the command line asked for.
+pub struct Options {
+    pub path: ChunkSeq[u8],
+    pub baseline: ChunkSeq[u8],
+    pub has_baseline: bool,
+    pub entry: ChunkSeq[u8],
+    pub baseline_entry: ChunkSeq[u8],
+    pub epochs: u64,
+    pub warmup: u64,
+    pub iterations: u64,
+    pub threshold: i64,
+    pub has_threshold: bool,
+    pub signed_rank: bool,
+    pub metric: Metric,
+    pub pmu: bool,
+    pub provider: Provider,
+    pub has_provider: bool,
+    pub layouts: u64,
+    pub has_layouts: bool,
+    pub layout_seed: u64,
+    pub layout_run_seed: u64,
+    pub layout_run: u64,
+    pub has_layout_run: bool,
+    // The arguments a layout child is started with: the positional file and
+    // every option the Rust tool forwards.
+    pub forwarded: ChunkSeq[ChunkSeq[u8]],
+    // `git:REV`: the revision, without the prefix.
+    pub compare: ChunkSeq[u8],
+    pub has_compare: bool,
+    pub store: ChunkSeq[u8],
+    pub has_store: bool,
+    pub deterministic: bool,
+    pub asm: bool,
+    pub expect_vectorized: bool,
+    pub expect_zero_alloc: bool,
+    // Indexes into `EVENT_NAMES`, each once, in the order given.
+    pub events: ChunkSeq[u64],
+}
+
+pub fn options_new() -> Options {
+    Options {
+        path: ChunkSeq::new[u8](),
+        baseline: ChunkSeq::new[u8](),
+        has_baseline: false,
+        entry: text(in DEFAULT_ENTRY),
+        baseline_entry: ChunkSeq::new[u8](),
+        epochs: DEFAULT_EPOCHS,
+        warmup: DEFAULT_WARMUP,
+        iterations: DEFAULT_ITERATIONS,
+        threshold: 0,
+        has_threshold: false,
+        signed_rank: false,
+        metric: Metric::MetricTime,
+        pmu: false,
+        provider: Provider::ProviderGroup,
+        has_provider: false,
+        layouts: 0,
+        has_layouts: false,
+        layout_seed: 0,
+        layout_run_seed: 0,
+        layout_run: 0,
+        has_layout_run: false,
+        forwarded: ChunkSeq::new[ChunkSeq[u8]](),
+        compare: ChunkSeq::new[u8](),
+        has_compare: false,
+        store: ChunkSeq::new[u8](),
+        has_store: false,
+        deterministic: false,
+        asm: false,
+        expect_vectorized: false,
+        expect_zero_alloc: false,
+        events: ChunkSeq::new[u64](),
+    }
+}
+
+fn text(in s: Str) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in s.as_bytes());
+    r#out
+}
+
+fn copy_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn is_flag(in a: Slice[u8], flag: Str) -> bool {
+    same(in a, in flag.as_bytes())
+}
+
+fn starts_with(in text: Slice[u8], prefix: Str) -> bool {
+    let p = prefix.as_bytes();
+    if text.len() < p.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if byte_at(in text, i) != byte_at(in p, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_blank(c: u8) -> bool {
+    c == SPACE
+        || c == TAB
+        || c == LINE_FEED
+        || c == VERTICAL_TAB
+        || c == FORM_FEED
+        || c == CARRIAGE_RETURN
+}
+
+// `str::trim` for the ASCII whitespace of an event list.
+fn trimmed(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut start: u64 = 0;
+    let mut end = text.len();
+    loop {
+        if start < end && is_blank(byte_at(in text, start)) {
+            start = wrapping_add(start, 1);
+        } else {
+            break;
+        }
+    }
+    loop {
+        if end > start && is_blank(byte_at(in text, wrapping_sub(end, 1))) {
+            end = wrapping_sub(end, 1);
+        } else {
+            break;
+        }
+    }
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in start..end {
+        r#out.push(byte_at(in text, i));
+    }
+    r#out
+}
+
+fn push_quoted(inout error: ChunkSeq[u8], in prefix: Str, in name: Slice[u8], in suffix: Str) {
+    error.extend(in prefix.as_bytes());
+    error.extend(in name);
+    error.extend(in suffix.as_bytes());
+}
+
+// The position of `name` among the comma-separated `EVENT_NAMES`.
+fn event_index(in name: Slice[u8]) -> Option[u64] {
+    let names = EVENT_NAMES.as_bytes();
+    let mut index: u64 = 0;
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(names.len(), 1) {
+        if i == names.len() || byte_at(in names, i) == COMMA {
+            let mut same_name = wrapping_sub(i, start) == name.len();
+            if same_name {
+                for k in 0..name.len() {
+                    if byte_at(in names, wrapping_add(start, k)) != byte_at(in name, k) {
+                        same_name = false;
+                    }
+                }
+            }
+            if same_name {
+                return Option::Some(index);
+            }
+            index = wrapping_add(index, 1);
+            start = wrapping_add(i, 1);
+        }
+    }
+    Option::None
+}
+
+fn has_event(in events: Slice[u64], index: u64) -> bool {
+    for i in 0..events.len() {
+        match events.try_get(i) {
+            Option::Some(e) => {
+                if e == index {
+                    return true;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    false
+}
+
+// `--pmu-events a,b`: each name trimmed, unknown ones refused, repeats kept
+// once.
+fn take_events(in value: Slice[u8], inout o: Options, inout error: ChunkSeq[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(value.len(), 1) {
+        if i == value.len() || byte_at(in value, i) == COMMA {
+            let mut piece: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            for k in start..i {
+                piece.push(byte_at(in value, k));
+            }
+            let name = trimmed(in piece.as_slice());
+            match event_index(in name.as_slice()) {
+                Option::Some(index) => {
+                    if !has_event(in o.events.as_slice(), index) {
+                        o.events.push(index);
+                    }
+                },
+                Option::None => {
+                    push_quoted(
+                        inout error,
+                        in "unknown --pmu-events entry '",
+                        in piece.as_slice(),
+                        in "'"
+                    );
+                    return false;
+                },
+            }
+            start = wrapping_add(i, 1);
+        }
+    }
+    true
+}
+
+fn needs_value(in flag: Slice[u8], inout error: ChunkSeq[u8]) {
+    error.extend(in flag);
+    error.extend(in REQUIRES_A_VALUE.as_bytes());
+}
+
+// The value after the flag at `i`; false (with the error text) when the
+// command line ends there.
+fn take_value(
+    in args: Arguments,
+    i: u64,
+    in flag: Slice[u8],
+    inout value: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let next = wrapping_add(i, 1);
+    if next >= argument_count(in args) {
+        needs_value(in flag, inout error);
+        return false;
+    }
+    value = argument(in args, next);
+    true
+}
+
+// `count`: a nonnegative decimal integer.
+fn take_count(
+    in args: Arguments,
+    i: u64,
+    in flag: Slice[u8],
+    inout number: u64,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !take_value(in args, i, in flag, inout value, inout error) {
+        return false;
+    }
+    if !parse_decimal(in value.as_slice(), inout number) {
+        error.extend(in flag);
+        error.extend(in REQUIRES_AN_INTEGER.as_bytes());
+        return false;
+    }
+    true
+}
+
+// `str::parse::<i64>`: an optional sign and decimal digits in range.
+fn parse_signed(in text: Slice[u8], inout value: i64) -> bool {
+    let mut negative = false;
+    let mut start: u64 = 0;
+    if text.len() != 0 && byte_at(in text, 0) == DASH {
+        negative = true;
+        start = 1;
+    } else if text.len() != 0 && byte_at(in text, 0) == PLUS {
+        start = 1;
+    }
+    if start >= text.len() {
+        return false;
+    }
+    let first = byte_at(in text, start);
+    if first == PLUS || first == DASH {
+        return false;
+    }
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in start..text.len() {
+        digits.push(byte_at(in text, i));
+    }
+    let mut magnitude: u64 = 0;
+    if !parse_decimal(in digits.as_slice(), inout magnitude) {
+        return false;
+    }
+    if negative {
+        if magnitude > wrapping_add(I64_MAGNITUDE_LIMIT, 1) {
+            return false;
+        }
+        value = wrapping_sub(0, wrapping_i64(magnitude));
+    } else {
+        if magnitude > I64_MAGNITUDE_LIMIT {
+            return false;
+        }
+        value = wrapping_i64(magnitude);
+    }
+    true
+}
+
+// The arguments a layout child gets: the flag and its value, or the flag.
+fn forward(inout o: Options, in flag: Slice[u8], in value: Slice[u8], has_value: bool) {
+    o.forwarded.push(copy_bytes(in flag));
+    if has_value {
+        o.forwarded.push(copy_bytes(in value));
+    }
+}
+
+// How a parse ended: the options are good, `--help` was asked for, or the
+// error text says what is wrong.
+pub enum Parse {
+    Ready,
+    Help,
+    Failed
+}
+
+// `--layout-run SEED:RUN`.
+fn take_layout_run(in value: Slice[u8], inout o: Options, inout error: ChunkSeq[u8]) -> bool {
+    let mut colon: u64 = 0;
+    let mut found = false;
+    for i in 0..value.len() {
+        if !found && byte_at(in value, i) == COLON {
+            colon = i;
+            found = true;
+        }
+    }
+    let mut seed_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut run_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if found {
+        for i in 0..colon {
+            seed_text.push(byte_at(in value, i));
+        }
+        for i in wrapping_add(colon, 1)..value.len() {
+            run_text.push(byte_at(in value, i));
+        }
+    }
+    let mut seed: u64 = 0;
+    let mut run: u64 = 0;
+    if !found
+        || !parse_decimal(in seed_text.as_slice(), inout seed)
+        || !parse_decimal(in run_text.as_slice(), inout run)
+        || run > U32_MAX
+    {
+        error.extend(in "--layout-run requires SEED:RUN".as_bytes());
+        return false;
+    }
+    if run >= MAX_LAYOUT_RUNS {
+        error.extend(in "--layout-run index out of range".as_bytes());
+        return false;
+    }
+    o.layout_run_seed = seed;
+    o.layout_run = run;
+    o.has_layout_run = true;
+    true
+}
+
+// Parse the command line of `vesper-bench` in order, stopping at the first
+// error or `--help`.
+pub fn parse(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]) -> Parse {
+    let count = argument_count(in args);
+    let mut i: u64 = 0;
+    let mut have_path = false;
+    loop {
+        if i >= count {
+            break;
+        }
+        let arg = argument(in args, i);
+        let flag = arg.as_slice();
+        let mut step: u64 = 2;
+        if is_flag(in flag, FLAG_HELP_SHORT) || is_flag(in flag, FLAG_HELP_LONG) {
+            return Parse::Help;
+        } else if is_flag(in flag, FLAG_JSON) {
+            step = 1;
+        } else if is_flag(in flag, FLAG_COMPARE) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            if !starts_with(in value.as_slice(), GIT_PREFIX) {
+                error.extend(in "--compare requires git:REV".as_bytes());
+                return Parse::Failed;
+            }
+            let mut rev: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            for k in GIT_PREFIX.as_bytes().len()..value.len() {
+                rev.push(byte_at(in value.as_slice(), k));
+            }
+            if o.has_compare {
+                // The Rust tool validates the revision first; that check is
+                // the baseline lane's (it needs git's rules).
+                error.extend(in "--compare may only be supplied once".as_bytes());
+                return Parse::Failed;
+            }
+            o.compare = rev;
+            o.has_compare = true;
+            forward(inout o, in flag, in value.as_slice(), true);
+        } else if is_flag(in flag, FLAG_STORE) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            o.store = copy_bytes(in value.as_slice());
+            o.has_store = true;
+            forward(inout o, in flag, in value.as_slice(), true);
+        } else if is_flag(in flag, FLAG_DETERMINISTIC) {
+            o.deterministic = true;
+            step = 1;
+        } else if is_flag(in flag, FLAG_SIGNED_RANK) {
+            o.signed_rank = true;
+            step = 1;
+        } else if is_flag(in flag, FLAG_ASM) {
+            o.asm = true;
+            step = 1;
+        } else if is_flag(in flag, FLAG_EXPECT_VECTORIZED) {
+            o.expect_vectorized = true;
+            step = 1;
+        } else if is_flag(in flag, FLAG_EXPECT_ZERO_ALLOC) {
+            o.expect_zero_alloc = true;
+            step = 1;
+        } else if is_flag(in flag, FLAG_PMU_EVENTS) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            if !take_events(in value.as_slice(), inout o, inout error) {
+                return Parse::Failed;
+            }
+        } else if is_flag(in flag, FLAG_PMU) {
+            o.pmu = true;
+            forward(inout o, in flag, in "".as_bytes(), false);
+            step = 1;
+        } else if is_flag(in flag, FLAG_PMU_PROVIDER) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            if is_flag(in value.as_slice(), PROVIDER_GROUP) {
+                o.provider = Provider::ProviderGroup;
+            } else if is_flag(in value.as_slice(), PROVIDER_RDPMC) {
+                o.provider = Provider::ProviderRdpmc;
+            } else if is_flag(in value.as_slice(), PROVIDER_KPC) {
+                o.provider = Provider::ProviderKpc;
+            } else {
+                error.extend(in "--pmu-provider requires group, rdpmc or kpc".as_bytes());
+                return Parse::Failed;
+            }
+            o.has_provider = true;
+            forward(inout o, in flag, in value.as_slice(), true);
+        } else if is_flag(in flag, FLAG_RANDOMIZE_LAYOUT) {
+            let mut n: u64 = 0;
+            if !take_count(in args, i, in flag, inout n, inout error) {
+                return Parse::Failed;
+            }
+            if n < MIN_LAYOUT_RUNS || n > MAX_REQUESTED_LAYOUTS {
+                error.extend(in "--randomize-layout requires 6..32 layouts".as_bytes());
+                return Parse::Failed;
+            }
+            o.layouts = n;
+            o.has_layouts = true;
+        } else if is_flag(in flag, FLAG_LAYOUT_SEED) {
+            if !take_count_seed(in args, i, in flag, inout o, inout error) {
+                return Parse::Failed;
+            }
+        } else if is_flag(in flag, FLAG_LAYOUT_RUN) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            if !take_layout_run(in value.as_slice(), inout o, inout error) {
+                return Parse::Failed;
+            }
+        } else if is_flag(in flag, FLAG_METRIC) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            if is_flag(in value.as_slice(), METRIC_TIME) {
+                o.metric = Metric::MetricTime;
+            } else if is_flag(in value.as_slice(), METRIC_CYCLES) {
+                o.metric = Metric::MetricCycles;
+            } else if is_flag(in value.as_slice(), METRIC_INSTRUCTIONS) {
+                o.metric = Metric::MetricInstructions;
+            } else {
+                error.extend(in "--metric requires time, cycles or instructions".as_bytes());
+                return Parse::Failed;
+            }
+            forward(inout o, in flag, in value.as_slice(), true);
+        } else if is_flag(in flag, FLAG_BASELINE) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            o.baseline = copy_bytes(in value.as_slice());
+            o.has_baseline = true;
+            forward(inout o, in flag, in value.as_slice(), true);
+        } else if is_flag(in flag, FLAG_ENTRY) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            o.entry = copy_bytes(in value.as_slice());
+            forward(inout o, in flag, in value.as_slice(), true);
+        } else if is_flag(in flag, FLAG_BASELINE_ENTRY) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            o.baseline_entry = copy_bytes(in value.as_slice());
+            forward(inout o, in flag, in value.as_slice(), true);
+        } else if is_flag(in flag, FLAG_SAMPLES)
+            || is_flag(in flag, FLAG_WARMUP)
+            || is_flag(in flag, FLAG_ITERATIONS)
+        {
+            let mut n: u64 = 0;
+            if !take_count(in args, i, in flag, inout n, inout error) {
+                return Parse::Failed;
+            }
+            if is_flag(in flag, FLAG_SAMPLES) {
+                o.epochs = n;
+            } else if is_flag(in flag, FLAG_WARMUP) {
+                o.warmup = n;
+            } else {
+                o.iterations = n;
+            }
+            let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            push_number(inout digits, n);
+            forward(inout o, in flag, in digits.as_slice(), true);
+        } else if is_flag(in flag, FLAG_MAX_REGRESSION) {
+            let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            let mut threshold: i64 = 0;
+            if !parse_signed(in value.as_slice(), inout threshold) {
+                error.extend(in "--max-regression-bp requires an integer".as_bytes());
+                return Parse::Failed;
+            }
+            if threshold < MIN_REGRESSION_BP {
+                error.extend(in "--max-regression-bp must be at least -9999".as_bytes());
+                return Parse::Failed;
+            }
+            o.threshold = threshold;
+            o.has_threshold = true;
+        } else if starts_dash(in flag) {
+            push_quoted(inout error, in "unknown bench option '", in flag, in "'");
+            return Parse::Failed;
+        } else {
+            o.forwarded.push(copy_bytes(in flag));
+            if have_path {
+                error.extend(
+                    in "bench accepts one candidate file; use --baseline for comparison".as_bytes()
+                );
+                return Parse::Failed;
+            }
+            o.path = copy_bytes(in flag);
+            have_path = true;
+            step = 1;
+        }
+        i = wrapping_add(i, step);
+    }
+    if !have_path {
+        error.extend(in "bench requires a source file; see bench --help".as_bytes());
+        return Parse::Failed;
+    }
+    if !validate(inout o, inout error) {
+        return Parse::Failed;
+    }
+    Parse::Ready
+}
+
+fn starts_dash(in text: Slice[u8]) -> bool {
+    text.len() != 0 && byte_at(in text, 0) == DASH
+}
+
+fn push_number(inout r#out: ChunkSeq[u8], n: u64) {
+    push_decimal(inout r#out, n);
+}
+
+fn take_count_seed(
+    in args: Arguments,
+    i: u64,
+    in flag: Slice[u8],
+    inout o: Options,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let mut seed: u64 = 0;
+    if !take_count(in args, i, in flag, inout seed, inout error) {
+        return false;
+    }
+    o.layout_seed = seed;
+    true
+}
+
+// What the Rust tool checks after the loop, in its order, and the values it
+// derives.
+fn validate(inout o: Options, inout error: ChunkSeq[u8]) -> bool {
+    if o.has_compare && o.has_baseline {
+        error.extend(in "--compare and --baseline are mutually exclusive".as_bytes());
+        return false;
+    }
+    if o.has_store && !o.has_compare {
+        error.extend(in "--store requires --compare".as_bytes());
+        return false;
+    }
+    if o.deterministic && o.signed_rank {
+        error.extend(
+            in "--signed-rank requires measured paired epochs; it excludes --deterministic"
+                .as_bytes()
+        );
+        return false;
+    }
+    let counters = o.pmu || o.has_provider || o.metric != Metric::MetricTime || o.events.len() != 0;
+    if o.deterministic && (counters || o.expect_zero_alloc || o.has_layouts) {
+        error.extend(
+            in "--deterministic counts evaluator steps; it excludes --pmu, --pmu-provider, --metric, --pmu-events, --expect-zero-alloc and --randomize-layout"
+                .as_bytes()
+        );
+        return false;
+    }
+    if o.has_layouts
+        && (o.asm || o.expect_vectorized || o.expect_zero_alloc || o.events.len() != 0)
+    {
+        error.extend(
+            in "--asm, --expect-vectorized, --expect-zero-alloc and --pmu-events are per-run evidence; not supported with --randomize-layout"
+                .as_bytes()
+        );
+        return false;
+    }
+    if o.epochs == 0
+        || o.epochs > MAX_EPOCHS
+        || o.warmup > MAX_WARMUP
+        || o.iterations == 0
+        || o.iterations > MAX_ITERATIONS
+    {
+        error.extend(in "bench samples/warmup/iterations exceed the documented limits".as_bytes());
+        return false;
+    }
+    if o.signed_rank && (!o.has_layouts || o.has_layout_run) && o.epochs > MAX_SIGNED_RANK_PAIRS {
+        error.extend(in "--signed-rank supports at most ".as_bytes());
+        push_decimal(inout error, MAX_SIGNED_RANK_PAIRS);
+        error.extend(in " measured epochs".as_bytes());
+        return false;
+    }
+    // epochs and warmup are at most 64 and iterations at most 65536, so the
+    // product cannot overflow; the Rust tool's checked arithmetic never trips
+    // after the limits above.
+    let windows = wrapping_mul(wrapping_add(o.epochs, o.warmup), WINDOWS_PER_EPOCH);
+    if wrapping_mul(windows, o.iterations) > MAX_CALLS {
+        error.extend(in "bench exceeds the one-million total-call limit".as_bytes());
+        return false;
+    }
+    if !o.has_baseline {
+        o.baseline = copy_bytes(in o.path.as_slice());
+    }
+    if o.baseline_entry.len() == 0 {
+        o.baseline_entry = copy_bytes(in o.entry.as_slice());
+    }
+    if o.has_layout_run {
+        o.has_layouts = false;
+    }
+    if o.has_provider || o.metric != Metric::MetricTime {
+        o.pmu = true;
+    }
+    true
+}

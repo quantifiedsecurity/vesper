@@ -1,0 +1,174 @@
+// `vesper-bench` from the command line to the exit status
+// (crates/vesper-tools/src/bench.rs `run`, `execute` and `read_source`):
+// every line printed and every error text is what the Rust tool prints.
+use @vesper/tool-bench-kit::options::{BENCH_HELP, Options, Parse, options_new, parse};
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, argument, argument_count, arguments, json_string, print,
+    report_error, same, utf8_error
+};
+use @vesper-std/fs::{error_text, kind_file, read_nofollow_limit, symlink_metadata_path};
+use @vesper-std/fs::IoError;
+
+// The limit on a bench source.
+const MAX_SOURCE_BYTES: u64 = 262144;
+const JSON_FLAG: Str = "--json";
+const JSON_ERROR_PREFIX: Str = "{\"error\":";
+const JSON_ERROR_SUFFIX: Str = ",\"schema\":\"vesper.bench/1\",\"status\":\"error\"}\n";
+const NOT_REGULAR: Str = ": expected a regular source file without final symlinks";
+const TOO_LARGE: Str = "bench source exceeds 256 KiB";
+const NOT_UTF8: Str = "bench source must be UTF-8";
+const BASELINE_LABEL: Str = "baseline ";
+const CANDIDATE_LABEL: Str = "candidate ";
+const SEPARATOR: Str = ": ";
+const UNMEASURED: Str = "the Vesper port of bench does not measure yet (#7828)";
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+// `read_source` before its errors are caught: a bounded regular UTF-8 file,
+// never through a final symbolic link.
+fn read_checked(
+    in path: Slice[u8],
+    inout source: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let meta = symlink_metadata_path(in path);
+    if meta.kind != kind_file() {
+        error.extend(in path);
+        put(inout error, in NOT_REGULAR);
+        return false;
+    }
+    let opened = read_nofollow_limit(in path, wrapping_add(MAX_SOURCE_BYTES, 1));
+    if !opened.id.regular {
+        error.extend(in path);
+        put(inout error, in NOT_REGULAR);
+        return false;
+    }
+    if opened.id.size > MAX_SOURCE_BYTES || opened.bytes.len() > MAX_SOURCE_BYTES {
+        put(inout error, in TOO_LARGE);
+        return false;
+    }
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if utf8_error(in opened.bytes.as_slice(), inout detail) {
+        put(inout error, in NOT_UTF8);
+        return false;
+    }
+    source.extend(in opened.bytes.as_slice());
+    true
+}
+
+// `read_checked` with an I/O error handed back instead of raised.
+fn read_guarded(
+    in path: Slice[u8],
+    inout source: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+    inout good: bool
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        good = read_checked(in path, inout source, inout error);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `read_source`: the text of the Rust tool's errors, an I/O error as the
+// operating system words it.
+pub fn read_source(
+    in path: Slice[u8],
+    inout source: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let mut good = false;
+    match read_guarded(in path, inout source, inout error, inout good) {
+        Option::Some(e) => {
+            let text = error_text(e);
+            error.extend(in text.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    good
+}
+
+fn wants_json(in args: Arguments) -> bool {
+    for i in 0..argument_count(in args) {
+        let arg = argument(in args, i);
+        if same(in arg.as_slice(), in JSON_FLAG.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// `<arm> <path>: <error>`, how the Rust tool names a failure of the baseline
+// or candidate arm.
+fn label_arm(in arm: Str, in path: Slice[u8], inout error: ChunkSeq[u8]) {
+    let mut labelled: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout labelled, in arm);
+    labelled.extend(in path);
+    put(inout labelled, in SEPARATOR);
+    labelled.extend(in error.as_slice());
+    error = labelled;
+}
+
+// What `run` does after the options are good.
+fn execute(in o: Options, inout error: ChunkSeq[u8]) -> u64 eff [Ffi[StdFs]] {
+    let mut baseline: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_source(in o.baseline.as_slice(), inout baseline, inout error) {
+        label_arm(in BASELINE_LABEL, in o.baseline.as_slice(), inout error);
+        return EXIT_FAILED;
+    }
+    let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_source(in o.path.as_slice(), inout candidate, inout error) {
+        label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
+        return EXIT_FAILED;
+    }
+    put(inout error, in UNMEASURED);
+    EXIT_FAILED
+}
+
+// Run the tool: what it printed and the error text, with the status.
+pub fn run(
+    in args: Arguments,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    let mut o = options_new();
+    let parsed = parse(in args, inout o, inout error);
+    if parsed == Parse::Help {
+        put(inout r#out, in BENCH_HELP);
+        return EXIT_OK;
+    }
+    if parsed == Parse::Failed {
+        return EXIT_FAILED;
+    }
+    execute(in o, inout error)
+}
+
+// What `main` does: run, print what the tool printed and, as the Rust tool
+// does under `--json`, a report of the failure, then the error as
+// `vesper: <error>`.
+pub fn tool_main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = run(in args, inout r#out, inout error);
+    if status == EXIT_FAILED && wants_json(in args) {
+        put(inout r#out, in JSON_ERROR_PREFIX);
+        json_string(inout r#out, in error.as_slice());
+        put(inout r#out, in JSON_ERROR_SUFFIX);
+    }
+    if r#out.len() != 0 {
+        if !print(in r#out.as_slice()) {
+            return EXIT_FAILED;
+        }
+    }
+    if status == EXIT_FAILED {
+        report_error(in error.as_slice());
+    }
+    status
+}
