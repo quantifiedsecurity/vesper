@@ -30,10 +30,18 @@ entry address and EBX before the first run.
 `--host probe` opens KVM and reads the API version, memory slot limit
 and read-only support. `--host port BYTE` runs the real-mode guest with
 any decimal byte from 0 through 255. `--host pvh` runs the built-in PVH
-guest. Use `--replay-host` with the same arguments to exercise the driver
-on synthetic file descriptors without opening KVM. Replay inserts one
-interrupted run before I/O. Each guest has a 16-call limit including
-interruptions and HLT.
+guest. `--host block` boots a second PVH guest that negotiates VirtIO
+block, prepares a split queue, reads sector one, writes a new word,
+flushes, clears its buffer and reads the sector back. The runner checks
+the queue counters, disk and durable copy before reporting success.
+
+Use `--replay-host` with the same arguments to exercise the driver on
+synthetic file descriptors without opening KVM. Replay inserts one
+interrupted run before I/O. Port and PVH probes allow 16 calls including
+interruptions and HLT. The block guest uses the device run loop with a
+65,536-call limit. Its replay decodes the loaded guest's memory writes,
+port output and halt, checking 19 MMIO exits, 10 byte outputs, one HLT
+and the interrupted run. Only this built-in image uses the decoder.
 
 The runner writes an AKV1 record to stdout on success (exit 0) and
 unavailability (exit 77). An invalid command or failed run exits 1.
@@ -42,7 +50,7 @@ The 24-byte header uses little-endian fields.
 | Offset | Type | Meaning |
 | --- | --- | --- |
 | 0 | 4 bytes | `AKV1` |
-| 4 | u8 | Probe 0, port 1, PVH 2 |
+| 4 | u8 | Probe 0, port 1, PVH 2, block 3 |
 | 5 | u8 | Replay flag |
 | 6 | u8 | Read-only slot support |
 | 7 | u8 | Guest physical address width |
@@ -66,7 +74,12 @@ cargo +1.100.0 test --offline -p vesper-aether --test kvm -- --include-ignored -
 ```
 
 The test checks all 256 values in replay, PVH output, plans against the
-Rust verifier, and invalid requests. It compares live results with
+Rust verifier, and invalid requests. Block results include each status
+and used index, plus the first data byte on each read. The test compares
+those results with the split-ring driver in `tests/common`. The unit test
+`pvh_block_guest_matches_rust_device` also runs that driver against the
+Rust reference block device and compares the complete disk, durable
+copy and counters. The live tests compare host results with
 `probe_kvm`, `run_port_write_guest` and `run_pvh_guest` on KVM hosts.
 Set `VESPER_REQUIRE_KVM=1` to require live execution.
 

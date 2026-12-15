@@ -24,7 +24,10 @@ the actual negative results through both decoders without creating a VM.
 
 `run_port_write_guest(value: u8)` boots a one-vCPU real-mode guest with
 a read-only data page. `run_pvh_guest()` boots the built-in Xen PVH ELF
-in 2 MiB of guest RAM. Each returns `Result[GuestRun, KvmError]`.
+in 2 MiB of guest RAM. `run_block_guest(replay: bool)` uses a PVH guest
+that issues reads, a write and a flush to a two-sector VirtIO disk. Pass
+`false` for live KVM or `true` to replay its straight-line instructions
+from the loaded guest RAM. Each returns `Result[GuestRun, KvmError]`.
 For example, this function runs the same guest as the Rust port test.
 
 ```vesper
@@ -715,7 +718,7 @@ taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features 
 
 | Surface | Current coverage | What still needs a host |
 | --- | --- | --- |
-| KVM probe and built-in guests | [kvm.rs](../../tests/kvm.rs) and the [ABI tests](../../src/port/kvm.rs) cover the probe, port bytes and PVH boot with replay. | Run the same two guests on accessible Linux x86-64 KVM. |
+| KVM probe and built-in guests | [kvm.rs](../../tests/kvm.rs) covers the probe, port bytes, PVH boot and the PVH block driver in replay. The [ABI tests](../../src/port/kvm.rs) cover the probe and the first two guests. | Run all three guests on accessible Linux x86-64 KVM. |
 | Caller-provided PVH images and VirtIO | [boot.rs](../../tests/boot.rs) compares initialized RAM and exercises user-mode demand replay. The host CLI replays MMIO, queue completion and interrupt paths. | Run the guest drivers with KVM and check their output and device reports. Guest kernel faults require an unrestricted userfaultfd. |
 | Lazy restore and snapshots | [uffd.rs](../../tests/uffd.rs) and [shared_memfd.rs](../../tests/shared_memfd.rs) cover user-mode faults, races, errors, concurrent touches and private writes. [huge_memfd.rs](../../tests/huge_memfd.rs) covers allocation refusals and fallback. | Successful 2 MiB faults require a populated huge-page pool and COW reservations. Proving frame sharing directly requires visible pagemap entries. |
 
@@ -729,7 +732,7 @@ fixture, which runs before the live probe.
 | Guest memory, PVH construction and slot plans | `guest_mem_port`, `pvh_port`, `slot_plan`, `slot_plan_port`, `boot`, `abba_pvh`, `abba_slot_plan` | Rust still supplies guest-memory views for Rust consumers. The standalone runner handles the x86-64 PVH layout. |
 | Probe, guest execution and shutdown | `kvm`, `boot`, replay setup and teardown failures | Live port, PVH, IRQ and demand-paged guest tests require access to KVM. |
 | MMIO and split and packed virtqueues | `mmio_port`, `virtqueue`, `virtio_packed`, `ring_reset`, `devices`, `device_features`, replay | Guest-driven checks on KVM remain. The Vesper runner bounds each notification to 1 MiB. |
-| Block | `block_port`, `device_features`, `boot`, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
+| Block | `block_port`, `device_features`, `boot`, `kvm` PVH guest read/write/flush/readback, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
 | Network | `net_port`, `device_features`, replay loopback, split-frame retry, invalid mergeable chains, multiqueue control and real local datagrams in both directions | Live guest-driver coverage remains. The host polls local frames at vCPU exits. |
 | Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic with default and custom CIDs and ports, local host requests, shutdown and transport reset | Validate host controls with a live guest driver. VM generation updates are tested separately from KVM boot. |
 | Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration. Hardware limits for restore are listed above. |

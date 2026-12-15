@@ -1,4 +1,6 @@
-use super::{GET_SREGS, GET_REGS};
+use super::{GET_SREGS, GET_REGS, EXIT_IO, EXIT_HLT};
+use super::device::{Access, EXIT_MMIO};
+use super::block_guest::{BlockExit, block_exit, block_matches, PVH_BLOCK_HALT};
 use super::device::{DeviceReport, DeviceOptions, default_devices};
 use super::error::{KvmError, Operation, Refusal};
 use super::pvh::{ENTRY_GPA, RAM_BYTES};
@@ -11,6 +13,7 @@ pub copy enum Fixture {
     Guest,
     ProbeOnly,
     Pvh,
+    BlockGuest,
     Console,
     Tx,
     TxEvents,
@@ -254,9 +257,14 @@ pub fn memory(
     let slot_ok = match index {
         CODE_SLOT => {
             let guest = if h.pvh {
+                let code_ok = if h.fixture == Fixture::BlockGuest {
+                    block_matches(h.code)
+                } else {
+                    word(h.code, ENTRY_GPA) == 0xe604438b10e6038b
+                        && word(h.code, 0x100008) == 0xf410
+                };
                 word(h.area, 8) == 0
-                    && word(h.code, 0x100000) == 0xe604438b10e6038b
-                    && word(h.code, 0x100008) == 0xf410
+                    && code_ok
                     && word(h.code, 0x508) == 0x00cf9b000000ffff
                     && word(h.code, 0x510) == 0x00cf93000000ffff
                     && word(h.code, 0x518) == 0x00008b0000000067
@@ -1827,6 +1835,33 @@ pub fn inject(
     true
 }
 
+enum RunField: _ {
+    Reason = 8,
+    Byte = 4096
+}
+
+const BYTE_TO_PORT: u64 = 0x0000000100100101;
+
+fn block_guest_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    match block_exit(h.code, step) {
+        BlockExit::MmioWrite(addr, value) => {
+            put(h.area, RunField::Reason, widen_u64(EXIT_MMIO));
+            put(h.area, Access::Address, addr);
+            put(h.area, Access::Data, value);
+            put(h.area, Access::Length, MMIO_WRITE);
+        },
+        BlockExit::Output(byte) => {
+            put(h.area, RunField::Reason, widen_u64(EXIT_IO));
+            put(h.area, Access::Address, BYTE_TO_PORT);
+            put(h.area, Access::Data, RunField::Byte);
+            put(h.area, RunField::Byte, byte);
+        },
+        BlockExit::Halt => put(h.area, RunField::Reason, widen_u64(EXIT_HLT)),
+        BlockExit::InvalidOpcode => return (-1, EIO),
+    }
+    (0, 0)
+}
+
 // Encode the little-endian kvm_run union, not a RunIo value. Both paths
 // have to snapshot and decode the same 48 bytes and follow data_offset.
 fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
@@ -1843,6 +1878,7 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         _ => false,
     };
     match h.fixture {
+        Fixture::BlockGuest => return block_guest_trace(in h, index -% IO_RUN),
         Fixture::SocketStream
         | Fixture::SocketPacket
         | Fixture::SocketCustomStream
@@ -1912,7 +1948,7 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
             _ => if index == IO_RUN {
                 0x0000000200100201
             } else {
-                0x0000000100100101
+                BYTE_TO_PORT
             },
         };
         put(h.area, 8, 2);
@@ -1928,7 +1964,7 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
             put(h.area, 8, 5);
         } else {
             put(h.area, 8, 2);
-            put(h.area, 32, 0x0000000100100101);
+            put(h.area, 32, BYTE_TO_PORT);
             put(h.area, 40, 4096);
             if index == IO_RUN && h.fixture != Fixture::PvhReversed {
                 put(h.area, 4096, 0x78);
@@ -1949,7 +1985,7 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     };
     let io = match h.fixture {
         Fixture::Overrun => 0x0000000200100101,
-        _ => 0x0000000100100101,
+        _ => BYTE_TO_PORT,
     };
     put(h.area, 8, 2);
     put(h.area, 32, io);
@@ -2275,6 +2311,7 @@ pub fn complete(in h: Driver, status: i64) -> bool {
         Fixture::ProbeOnly => h.calls == PROBE_CALLS && status == 0,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
         Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::BlockGuest => h.calls == IO_RUN +% PVH_BLOCK_HALT && status == 0,
         Fixture::NetworkClosed => h.calls == IO_RUN +% NETWORK_CLOSED_HALT && status == 0,
         Fixture::NetworkLocal => h.calls == IO_RUN +% NETWORK_LOCAL_HALT && status == 0,
         Fixture::NetworkMulti => h.calls == IO_RUN +% NETWORK_MULTI_HALT && status == 0,

@@ -64,6 +64,9 @@ fn kvm_pvh_boot_or_reports_unavailable() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod common;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod runner {
     use super::*;
     use std::process::{Command, Output};
@@ -74,6 +77,10 @@ mod runner {
     const PROBE: &str = "probe";
     const PORT: &str = "port";
     const PVH: &str = "pvh";
+    const BLOCK: &str = "block";
+    const BLOCK_SETUP: u32 = 15;
+    const BLOCK_NOTIFIES: u32 = 4;
+    const BLOCK_BUDGET: u32 = 65_536;
     const REPLAY_PASSED: &[u8] = b"Aether KVM_RUN replay passed\n";
     const EXIT_BUDGET: u32 = 16;
     const EXIT_OFFSET: usize = 16;
@@ -85,6 +92,12 @@ mod runner {
         readonly_mem: false,
         guest_phys_bits: 0,
     };
+
+    fn block_bytes() -> Vec<u8> {
+        use vesper_aether::devices::block::{BlockDevice, SECTOR_BYTES};
+        let disk = BlockDevice::new(vec![0x5a; 2 * SECTOR_BYTES as usize], false, "pvh").unwrap();
+        common::block_guest(disk).0
+    }
 
     fn runner() -> Command {
         Command::new(std::env::var_os("VESPER_AETHER_KVM").expect("missing Vesper KVM runner"))
@@ -119,6 +132,7 @@ mod runner {
                 PROBE => 0,
                 PORT => 1,
                 PVH => 2,
+                BLOCK => 3,
                 other => panic!("unexpected query {other}"),
             };
             // Live guests can have a different number of interrupted KVM_RUN calls.
@@ -141,11 +155,16 @@ mod runner {
                 assert_eq!(exits, 0);
                 0
             } else {
-                let minimum = self.bytes.len() as u32 + 1;
+                let (mmio, budget) = if args[0] == BLOCK {
+                    (BLOCK_SETUP + BLOCK_NOTIFIES, BLOCK_BUDGET)
+                } else {
+                    (0, EXIT_BUDGET)
+                };
+                let minimum = self.bytes.len() as u32 + mmio + 1;
                 if replay {
                     assert_eq!(exits, minimum + 1);
                 } else {
-                    assert!((minimum..=EXIT_BUDGET).contains(&exits));
+                    assert!((minimum..=budget).contains(&exits));
                 }
                 PORT_NO
             };
@@ -191,6 +210,13 @@ mod runner {
             errno: 0,
         }
         .check(REPLAY, &[PVH], 0);
+        Expected {
+            limits,
+            regions: &[ram],
+            bytes: &block_bytes(),
+            errno: 0,
+        }
+        .check(REPLAY, &[BLOCK], 0);
         let code = PlannedRegion {
             guest_phys_addr: 0x1000,
             memory_size: vesper_aether::PAGE_SIZE_4K,
@@ -221,6 +247,7 @@ mod runner {
             &[PORT, "1x"],
             &[PORT, "0", "extra"],
             &[PVH, "1"],
+            &[BLOCK, "1"],
             &[PROBE, "x"],
             &["unknown"],
         ] {
@@ -266,7 +293,7 @@ mod runner {
                     errno,
                     ..Expected::probe(NO_LIMITS)
                 };
-                for args in [&[PROBE][..], &port_args, &[PVH]] {
+                for args in [&[PROBE][..], &port_args, &[PVH], &[BLOCK]] {
                     expected.check(LIVE, args, SKIP);
                 }
                 eprintln!("matched probe and guest refusal {reason:?}, live execution skipped");
@@ -304,5 +331,12 @@ mod runner {
             errno: 0,
         }
         .check(LIVE, &[PVH], 0);
+        Expected {
+            limits,
+            regions: guest.plan.regions(),
+            bytes: &block_bytes(),
+            errno: 0,
+        }
+        .check(LIVE, &[BLOCK], 0);
     }
 }

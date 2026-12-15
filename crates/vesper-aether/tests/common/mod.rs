@@ -22,6 +22,65 @@ pub fn ram() -> GuestMemory {
     GuestMemory::new(&[RAM]).unwrap()
 }
 
+/// Drive the requests made by the PVH block guest over a separate split
+/// ring. Returning the bytes in output-port order gives both the reference
+/// device test and the standalone host test the same comparison point.
+pub fn block_guest<D: VirtioDevice>(disk: D) -> (Vec<u8>, MmioTransport<D>) {
+    use vesper_aether::devices::block::{
+        REQUEST_HEADER_BYTES, SECTOR_BYTES, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_T_FLUSH,
+        VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    };
+    use vesper_aether::devices::mmio::VIRTIO_F_VERSION_1;
+    const HEADER: u64 = 0x9000;
+    const DATA: u64 = 0xa000;
+    const STATUS: u64 = 0xb000;
+    const QUEUE: u32 = 0;
+    const SECTOR: u64 = 1;
+    const SECTOR_OFFSET: usize = 8;
+    let mut m = ram();
+    let mut t = MmioTransport::new(disk, 5);
+    let mut q = DriverQueue::split(QUEUE, 0x3000, 4);
+    init(
+        &mut t,
+        &mut m,
+        VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH,
+        &[&q],
+    );
+    let mut out = Vec::new();
+    for kind in [
+        VIRTIO_BLK_T_IN,
+        VIRTIO_BLK_T_OUT,
+        VIRTIO_BLK_T_FLUSH,
+        VIRTIO_BLK_T_IN,
+    ] {
+        let mut header = [0u8; REQUEST_HEADER_BYTES];
+        header[..size_of::<u32>()].copy_from_slice(&kind.to_le_bytes());
+        let mut chain = vec![(HEADER, REQUEST_HEADER_BYTES as u32, false)];
+        let read = kind == VIRTIO_BLK_T_IN;
+        if kind != VIRTIO_BLK_T_FLUSH {
+            header[SECTOR_OFFSET..].copy_from_slice(&SECTOR.to_le_bytes());
+            let value: u32 = if read { 0 } else { 0x1122_3344 };
+            m.write(DATA, &value.to_le_bytes()).unwrap();
+            chain.push((DATA, SECTOR_BYTES as u32, read));
+        }
+        m.write(HEADER, &header).unwrap();
+        m.write(STATUS, &[0xff]).unwrap();
+        chain.push((STATUS, 1, true));
+        let head = q.post(&mut m, &chain);
+        w32(&mut t, &mut m, reg::QUEUE_NOTIFY, QUEUE);
+        let len = if read { SECTOR_BYTES as u32 + 1 } else { 1 };
+        assert_eq!(q.used(&m), Some((head, len)));
+        let mut byte = [0];
+        m.read(STATUS, &mut byte).unwrap();
+        out.extend([byte[0], u8::try_from(q.used_idx(&m)).unwrap()]);
+        if read {
+            m.read(DATA, &mut byte).unwrap();
+            out.push(byte[0]);
+        }
+    }
+    (out, t)
+}
+
 pub fn w32<D: VirtioDevice>(t: &mut MmioTransport<D>, m: &mut GuestMemory, off: u64, v: u32) {
     t.write(m, off, &v.to_le_bytes())
         .unwrap_or_else(|e| panic!("write {off:#x}={v:#x}: {e:?}"));

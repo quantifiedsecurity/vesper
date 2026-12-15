@@ -1,0 +1,265 @@
+// A protected-mode PVH guest with a single split-ring block queue. KVM
+// completes MMIO writes synchronously, so each notify returns to a filled
+// used ring. The guest polls the result with interrupts disabled.
+use super::PORT;
+use super::pvh::{ENTRY_GPA, RAM_BYTES, CMDLINE, load_elf};
+use super::device::{BLOCK_GPA, DeviceReport};
+use @vesper/aether-boot::{PVH_CODE_START, pvh_elf_header};
+use @vesper/aether-block::{
+    BLK_HEADER_BYTES, BLK_SECTOR_BYTES, BLK_F_FLUSH, BLK_T_IN, BLK_T_OUT, BLK_T_FLUSH
+};
+use @vesper/aether-mmio::{
+    MmioRegister, MMIO_STATUS_FEATURES_OK, MMIO_STATUS_DRIVER_OK, MMIO_VIRTIO_F_VERSION_1
+};
+use @vesper/aether-virtqueue::{VQ_DESCRIPTOR_BYTES, VQ_TAIL_OFFSET, VQ_FLAG_NEXT, VQ_FLAG_WRITE};
+
+const DESC: u64 = 0x3000;
+const AVAIL: u64 = 0x4000;
+const USED: u64 = 0x5000;
+const REQUEST: u64 = 0x9000;
+const PAYLOAD: u64 = 0xa000;
+const STATUS: u64 = 0xb000;
+const QUEUE_SIZE: u64 = 4;
+const USED_INDEX: u64 = 2;
+const SECTOR_OFFSET: u64 = 8;
+const HIGH_HALF: u64 = 16;
+const FEATURE_WORD: u64 = 32;
+const ACK: u64 = 1;
+const DRIVER: u64 = 2;
+const STATUS_PENDING: u64 = 0xff;
+const TEST_SECTOR: u64 = 1;
+const TEST_DATA: u32 = 0x11223344;
+pub const BLOCK_SEED: u8 = 0x5a;
+pub const BLOCK_BYTES: u64 = (TEST_SECTOR +% 1) *% BLK_SECTOR_BYTES;
+const SETUP_EXITS: u32 = 15;
+const REQUESTS: u32 = 4;
+const READS: u32 = 2;
+// Each request generates a notify followed by status and used index.
+const REQUEST_EXITS: u32 = 3;
+pub const PVH_BLOCK_HALT: u32 = SETUP_EXITS +% REQUESTS *% REQUEST_EXITS +% READS;
+
+const MOV_IMM32: u8 = 0xc7;
+const DISP32: u8 = 0x05;
+const MOV_AL: u8 = 0xa0;
+const OUT_AL: u8 = 0xe6;
+const HLT: u8 = 0xf4;
+const DWORD: u64 = 4;
+
+fn immediate(inout elf: ChunkSeq[u8], value: u64) {
+    let at = elf.len();
+    elf.resize(at +% DWORD, 0);
+    elf.try_write_u32_le(at, wrapping_u32(value));
+}
+
+fn store32(inout elf: ChunkSeq[u8], address: u64, value: u64) {
+    elf.push(MOV_IMM32);
+    elf.push(DISP32);
+    immediate(inout elf, address);
+    immediate(inout elf, value);
+}
+
+fn output(inout elf: ChunkSeq[u8], address: u64) {
+    elf.push(MOV_AL);
+    immediate(inout elf, address);
+    elf.push(OUT_AL);
+    elf.push(wrapping_u8(PORT));
+}
+
+fn setup(inout elf: ChunkSeq[u8]) {
+    let status = BLOCK_GPA +% MmioRegister::Status;
+    let features = ACK | DRIVER | widen_u64(MMIO_STATUS_FEATURES_OK);
+    store32(inout elf, status, 0);
+    store32(inout elf, status, ACK);
+    store32(inout elf, status, ACK | DRIVER);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::DriverFeaturesSel, 1);
+    store32(
+        inout elf,
+        BLOCK_GPA +% MmioRegister::DriverFeatures,
+        MMIO_VIRTIO_F_VERSION_1 >> FEATURE_WORD
+    );
+    store32(inout elf, BLOCK_GPA +% MmioRegister::DriverFeaturesSel, 0);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::DriverFeatures, BLK_F_FLUSH);
+    store32(inout elf, status, features);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::QueueSel, 0);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::QueueNum, QUEUE_SIZE);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::QueueDescLow, DESC);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::QueueDriverLow, AVAIL);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::QueueDeviceLow, USED);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::QueueReady, 1);
+    store32(inout elf, status, features | widen_u64(MMIO_STATUS_DRIVER_OK));
+}
+
+fn submit(inout elf: ChunkSeq[u8], kind: u32, count: u64) {
+    let data_slot: u64 = 1;
+    let status_slot: u64 = 2;
+    let flags = VQ_TAIL_OFFSET +% DWORD;
+    let flush = kind == BLK_T_FLUSH;
+    let next = if flush { status_slot } else { data_slot };
+    store32(inout elf, REQUEST, widen_u64(kind));
+    store32(inout elf, REQUEST +% SECTOR_OFFSET, if flush { 0 } else { TEST_SECTOR });
+    store32(inout elf, DESC +% flags, VQ_FLAG_NEXT | (next << HIGH_HALF));
+    if !flush {
+        let writable = if kind == BLK_T_IN { VQ_FLAG_WRITE } else { 0 };
+        store32(
+            inout elf,
+            DESC +% VQ_DESCRIPTOR_BYTES +% flags,
+            VQ_FLAG_NEXT | writable | (status_slot << HIGH_HALF)
+        );
+    }
+    store32(inout elf, STATUS, STATUS_PENDING);
+    // Every ring entry has head zero in the freshly mapped guest RAM.
+    store32(inout elf, AVAIL, count << HIGH_HALF);
+    store32(inout elf, BLOCK_GPA +% MmioRegister::QueueNotify, 0);
+    output(inout elf, STATUS);
+    output(inout elf, USED +% USED_INDEX);
+    if kind == BLK_T_IN {
+        output(inout elf, PAYLOAD);
+    }
+}
+
+fn block_elf() -> ChunkSeq[u8] {
+    let mut elf = ChunkSeq::new[u8]();
+    elf.resize(PVH_CODE_START, 0);
+    setup(inout elf);
+    let data = DESC +% VQ_DESCRIPTOR_BYTES;
+    let status = data +% VQ_DESCRIPTOR_BYTES;
+    store32(inout elf, DESC, REQUEST);
+    store32(inout elf, DESC +% VQ_TAIL_OFFSET, BLK_HEADER_BYTES);
+    store32(inout elf, data, PAYLOAD);
+    store32(inout elf, data +% VQ_TAIL_OFFSET, BLK_SECTOR_BYTES);
+    store32(inout elf, status, STATUS);
+    store32(inout elf, status +% VQ_TAIL_OFFSET, 1);
+    store32(inout elf, status +% VQ_TAIL_OFFSET +% DWORD, VQ_FLAG_WRITE);
+    submit(inout elf, BLK_T_IN, 1);
+    store32(inout elf, PAYLOAD, widen_u64(TEST_DATA));
+    submit(inout elf, BLK_T_OUT, 2);
+    submit(inout elf, BLK_T_FLUSH, 3);
+    store32(inout elf, PAYLOAD, 0);
+    submit(inout elf, BLK_T_IN, widen_u64(REQUESTS));
+    elf.push(HLT);
+    if !pvh_elf_header(wrapping_u32(ENTRY_GPA), inout elf.as_slice_mut()) {
+        return ChunkSeq::new[u8]();
+    }
+    elf
+}
+
+pub fn load_block_guest(base: u64) -> bool eff [Ffi[KvmHost]] {
+    let elf = block_elf();
+    load_elf(base, RAM_BYTES, in elf.as_slice(), in CMDLINE.as_bytes()) == Option::Some(ENTRY_GPA)
+}
+
+pub fn block_matches(base: u64) -> bool eff [Ffi[KvmHost]] {
+    let elf = block_elf();
+    if elf.len() <= PVH_CODE_START || elf.len() -% PVH_CODE_START > BODY_LIMIT {
+        return false;
+    }
+    let mut loaded = ChunkSeq::new[u8]();
+    loaded.resize(elf.len() -% PVH_CODE_START, 0);
+    KvmHost::bcopy(base +% ENTRY_GPA, inout loaded.as_slice_mut());
+    let start = PVH_CODE_START;
+    loaded.as_slice().eq(in elf[start..elf.len()])
+}
+
+fn completed(in bytes: Slice[u8], offset: u64, index: u8) -> bool {
+    bytes.try_get(offset) == Option::Some(0) && bytes.try_get(offset +% 1) == Option::Some(index)
+}
+
+pub fn block_report(in report: DeviceReport, in bytes: Slice[u8]) -> bool {
+    let pair: u64 = 2;
+    let write = pair +% 1;
+    let flush = write +% pair;
+    let readback = flush +% pair;
+    let offset = TEST_SECTOR *% BLK_SECTOR_BYTES;
+    report.block.reads == widen_u64(READS)
+        && report.block.writes == 1
+        && report.block.flushes == 1
+        && report.block.io_errors == 0
+        && report.block.q0 == widen_u64(REQUESTS)
+        && report.block_bus.chains_completed == widen_u64(REQUESTS)
+        && report.disk.try_read_u32_le(offset) == Option::Some(TEST_DATA)
+        && report.flushed.as_slice().eq(in report.disk.as_slice())
+        && bytes.len() == readback +% pair +% 1
+        && completed(in bytes, 0, 1)
+        && bytes.try_get(pair) == Option::Some(BLOCK_SEED)
+        && completed(in bytes, write, 2)
+        && completed(in bytes, flush, 3)
+        && completed(in bytes, readback, wrapping_u8(REQUESTS))
+        && bytes.try_get(readback +% pair) == Option::Some(wrapping_u8(TEST_DATA))
+}
+
+pub copy enum BlockExit {
+    MmioWrite(u64, u64),
+    Output(u64),
+    Halt,
+    InvalidOpcode
+}
+
+// Decode only the straight-line instructions emitted above, from the
+// bytes installed by the PVH loader. This is private to the built-in
+// replay. Never interpret a caller-supplied image.
+const BODY_LIMIT: u64 = 4096;
+const STORE_PREFIX: u64 = 2;
+const STORE_BYTES: u64 = STORE_PREFIX +% DWORD +% DWORD;
+const OUTPUT_BYTES: u64 = 1 +% DWORD +% 2;
+
+fn read_guest(base: u64, count: u64) -> u64 eff [Ffi[KvmHost]] {
+    let mut word: u64 = 0;
+    let _ = KvmHost::load(inout word, base, count);
+    word
+}
+
+pub fn block_exit(base: u64, step: u32) -> BlockExit eff [Ffi[KvmHost]] {
+    let mut pc = base +% ENTRY_GPA;
+    let end = pc +% BODY_LIMIT;
+    let mut current: u32 = 0;
+    while pc < end {
+        let op = read_guest(pc, 1);
+        if op == widen_u64(MOV_IMM32) && read_guest(pc +% 1, 1) == widen_u64(DISP32) {
+            let addr = read_guest(pc +% STORE_PREFIX, DWORD);
+            let value = read_guest(pc +% STORE_PREFIX +% DWORD, DWORD);
+            if addr <= RAM_BYTES -% DWORD {
+                if current == step {
+                    let _ = KvmHost::store(base +% addr, in value, DWORD);
+                }
+            } else {
+                if current == step {
+                    return BlockExit::MmioWrite(addr, value);
+                }
+                current = current +% 1;
+            }
+            pc = pc +% STORE_BYTES;
+        } else if op == widen_u64(MOV_AL)
+            && read_guest(pc +% 1 +% DWORD, 1) == widen_u64(OUT_AL)
+            && read_guest(pc +% 1 +% DWORD +% 1, 1) == widen_u64(PORT)
+        {
+            let addr = read_guest(pc +% 1, DWORD);
+            if addr >= RAM_BYTES {
+                return BlockExit::InvalidOpcode;
+            }
+            if current == step {
+                return BlockExit::Output(read_guest(base +% addr, 1));
+            }
+            current = current +% 1;
+            pc = pc +% OUTPUT_BYTES;
+        } else {
+            return if op == widen_u64(HLT) && current == step {
+                BlockExit::Halt
+            } else {
+                BlockExit::InvalidOpcode
+            };
+        }
+    }
+    BlockExit::InvalidOpcode
+}
+
+test {
+    fn test_pvh_block_instructions() -> bool {
+        let mut code = ChunkSeq::new[u8]();
+        store32(inout code, 0xf0001050, 0x11223344);
+        output(inout code, 0xb000);
+        code.len() == STORE_BYTES +% OUTPUT_BYTES
+            && code.try_read_u64_le(0) == Option::Some(0x3344f000105005c7)
+            && code.try_read_u64_le(8) == Option::Some(0xe60000b000a01122)
+            && code.try_get(16) == Option::Some(0x10)
+    }
+}

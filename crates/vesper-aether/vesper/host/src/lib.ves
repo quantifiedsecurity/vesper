@@ -5,6 +5,7 @@ use @vesper/aether-boot::{
     slot_plan_verify, START_INFO_GPA, KVM_MEM_READONLY, RESERVED_FLAGS, INFO_VERSION
 };
 pub use self::pvh::RAM_BYTES;
+use self::block_guest::{BLOCK_BYTES, BLOCK_SEED, load_block_guest, block_report};
 use self::pvh::{cpu, load_guest, load_elf, MAGIC_BYTE, guest_elf, CMDLINE};
 pub use self::tx::MAX_TRANSFER;
 pub use self::snapshot::{
@@ -86,15 +87,15 @@ const REQUIRED_SLOTS: u32 = 2;
 const KEEP_NON_SELECTOR: u64 = 0xffff0000ffffffff;
 const CODE_GPA: u64 = 0x1000;
 const DATA_GPA: u64 = 0x2000;
-const EXIT_IO: u32 = 2;
-const EXIT_HLT: u32 = 5;
+pub const EXIT_IO: u32 = 2;
+pub const EXIT_HLT: u32 = 5;
 const IO_OUT: u8 = 1;
 const IO_PREFIX: u64 = 48;
 const EXIT_BUDGET: u32 = 16;
 const MAX_CONSOLE_EXITS: u32 = 65536;
 const WIDTH_WORD: u8 = 2;
 const WIDTH_DWORD: u8 = 4;
-const PORT: u16 = 0x10;
+pub const PORT: u16 = 0x10;
 // mov al,[0x2000]; out 0x10,al; hlt
 const PROGRAM: u64 = 0xf410e62000a0;
 const PROGRAM_BYTES: u64 = 6;
@@ -1268,17 +1269,12 @@ fn built_in(
     kvm: i32,
     base: u64,
     area: u64,
-    pvh: bool,
+    kind: Fixture,
     replayed: bool,
     value: u8
 ) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
-    let fixture = if !replayed {
-        Fixture::Kernel
-    } else if pvh {
-        Fixture::Pvh
-    } else {
-        Fixture::Guest
-    };
+    let pvh = kind != Fixture::Guest;
+    let fixture = if replayed { kind } else { Fixture::Kernel };
     let data = base +% PAGE;
     let mut host = driver(fixture, base, data, area);
     host.pvh = pvh;
@@ -1286,7 +1282,13 @@ fn built_in(
         Option::None => return Result::Err(KvmError::HostUnavailable(Refusal::ApiVersion)),
         Option::Some(limits) => limits,
     };
-    if pvh {
+    if kind == Fixture::BlockGuest {
+        host.console = true;
+        host.disk.resize(BLOCK_BYTES, BLOCK_SEED);
+        if !load_block_guest(base) {
+            return Result::Err(KvmError::LoadFailed);
+        }
+    } else if pvh {
         if !load_guest(base) {
             return Result::Err(KvmError::LoadFailed);
         }
@@ -1327,7 +1329,11 @@ fn verified_run(
     })
 }
 
-fn execute(replayed: bool, pvh: bool, value: u8) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+fn execute(
+    replayed: bool,
+    kind: Fixture,
+    value: u8
+) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
     let fd = if replayed {
         TRACE_KVM
     } else {
@@ -1336,13 +1342,17 @@ fn execute(replayed: bool, pvh: bool, value: u8) -> Result[GuestRun, KvmError] e
             Result::Err(e) => return Result::Err(e),
         }
     };
-    let ram = if pvh { RAM_BYTES } else { PAGE +% PAGE };
+    let ram = if kind == Fixture::Guest {
+        PAGE +% PAGE
+    } else {
+        RAM_BYTES
+    };
     let length = if replayed { ram +% TRACE_LENGTH } else { ram };
     let (base, err) = KvmHost::map_checked(0, length, RW, PRIVATE_ANON, -1, 0);
     let answer = if base == MAP_FAILED {
         Result::Err(KvmError::Kvm(Operation::MapGuest, err))
     } else {
-        let result = built_in(fd, base, base +% ram, pvh, replayed, value);
+        let result = built_in(fd, base, base +% ram, kind, replayed, value);
         let _ = KvmHost::munmap(base, length);
         result
     };
@@ -1389,19 +1399,37 @@ pub fn replay_probe() -> Result[KvmHostLimits, KvmError] eff [Ffi[KvmHost]] {
 }
 
 pub fn run_port_write_guest(value: u8) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
-    execute(false, false, value)
+    execute(false, Fixture::Guest, value)
 }
 
 pub fn run_pvh_guest() -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
-    execute(false, true, 0)
+    execute(false, Fixture::Pvh, 0)
 }
 
 pub fn replay_port_write_guest(value: u8) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
-    execute(true, false, value)
+    execute(true, Fixture::Guest, value)
 }
 
 pub fn replay_pvh_guest() -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
-    execute(true, true, 0)
+    execute(true, Fixture::Pvh, 0)
+}
+
+fn block_completed(in guest: GuestRun) -> bool {
+    match guest.devices {
+        Option::Some(report) => block_report(in report, in guest.port_bytes.as_slice()),
+        Option::None => false,
+    }
+}
+
+pub fn run_block_guest(replay: bool) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
+    let guest = match execute(replay, Fixture::BlockGuest, 0) {
+        Result::Ok(guest) => guest,
+        Result::Err(e) => return Result::Err(e),
+    };
+    if !block_completed(in guest) {
+        return Result::Err(KvmError::ReplayMismatch);
+    }
+    Result::Ok(guest)
 }
 
 test {
