@@ -5,14 +5,14 @@ use self::campaign::{
     Mode, Plan, Report, campaign, nondeterministic, nondeterministic_kind, push_hex_literal,
     refuted_kind, replay, shrink, tapes_count, tapes_get
 };
-use self::carrier::{Value, draw_args, literals, push_call_args, zero};
+use self::carrier::{Value, carrier_of, draw_args, literals, push_call_args, zero};
 use self::compiler::{Compiler, finish, locate, not_found_text, start};
 use self::files::{io_message, join_path, list_dir, make_dir, read_file, write_file};
 use self::options::{FUZZ_HELP, Options, Parse, REFUTE_HELP, decimal, options_new, parse};
 use self::regress::write_regression;
 use self::service::{
-    CallStatus, Coverage, Failure, Target, coverage_compile, native, returns_bool, same_signature,
-    signature_tail, target
+    CallStatus, Coverage, Failure, Target, coverage_compile, coverage_compile_protected, native,
+    returns_bool, same_signature, signature_tail, target
 };
 use self::source::{MAX_TAPE_LEN, source_strict};
 use @vesper/crucible::{Verdict, tape_parse, tape_to_text};
@@ -572,6 +572,15 @@ fn fuzz_session(
             return setup_failed(in f, inout error);
         },
     };
+    if o.mpk {
+        match carrier_of(in t.result.as_slice()) {
+            Option::Some(_) => (),
+            Option::None => {
+                put(inout error, in "--mpk requires a scalar native result");
+                return EXIT_FAILED;
+            },
+        }
+    }
     let tail = match signature_tail(inout c, in o.target.as_slice()) {
         Result::Ok(tail) => tail,
         Result::Err(f) => {
@@ -635,7 +644,12 @@ fn fuzz_session(
     let mut has_shadow_coverage = false;
     let mut shadow_coverage_id: u64 = 0;
     if o.native_coverage {
-        match coverage_compile(inout c, in o.target.as_slice()) {
+        let primary = if o.mpk {
+            coverage_compile_protected(inout c, in o.target.as_slice())
+        } else {
+            coverage_compile(inout c, in o.target.as_slice())
+        };
+        match primary {
             Result::Ok(cov) => {
                 coverage_id = cov.id;
                 has_coverage = true;
@@ -1065,6 +1079,10 @@ fn run(
     if parsed == Parse::Failed {
         return EXIT_FAILED;
     }
+    if !refute && o.mpk && !o.has_differential {
+        put(inout error, in "--mpk requires --differential <fn>");
+        return EXIT_FAILED;
+    }
     if !refute && o.native_coverage && o.native {
         put(inout error, in "--native-coverage cannot be combined with --native");
         return EXIT_FAILED;
@@ -1083,6 +1101,12 @@ fn run(
         } else {
             put(inout error, in "fuzz requires --target <fn>; see vesper fuzz --help");
         }
+        return EXIT_FAILED;
+    }
+    // The replacement is trusted and runs in the parent: never let the legacy
+    // entry take that role too.
+    if o.mpk && same(in o.differential.as_slice(), in o.target.as_slice()) {
+        put(inout error, in "--mpk requires distinct replacement and legacy functions");
         return EXIT_FAILED;
     }
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
