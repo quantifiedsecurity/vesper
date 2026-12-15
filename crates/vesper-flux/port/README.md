@@ -42,6 +42,40 @@ failures by replacing that connection.
 
 The index tests independently build the little-endian headers, positions, ownership spans and BLAKE3 checksums. They cover every prefix of two sample files, rollback, corrupted frames, retention, rejoining with unpublished local positions and release only through a committed epoch. These tests exercise in-memory file images. Durability under power loss still needs verification with the storage host.
 
+## Kafka sink batches
+
+`vesper-kafka-batches` includes progress recovery and groups weighted
+rows by output partition. The Vesper planner counts destinations, computes
+exclusive ends and places each row in the next free slot of its partition.
+It preserves input order and marks each full batch and final partial batch.
+The adapter uses these indices to borrow the original cells. The host
+continues to own transactional delivery, record encoding calls and LSN checks.
+
+`output_plan_matches_partition_scans_and_batch_boundaries` compares 160
+combinations of input size, key column, partition count and batch cap against
+the independent Rust hash and scan. `output_plan_abba` measures ordering
+and row traversal for 4,096 rows with a batch cap of 64, excluding network
+and encoding. On CPU 6 the seven-sample Vesper/Rust elapsed time ratios
+were 8.891×, 0.801× and 0.119× at 1, 16 and 128 partitions respectively.
+
+## Kafka sink recovery
+
+Enable `vesper-kafka-progress` to validate the stable OffsetFetch result
+before resuming output. Rust passes the sorted map as partition IDs, signed
+offsets, concatenated metadata and exclusive field ends. The Vesper validator
+requires either an empty group or one entry for every partition. It checks
+the circuit tag before the epoch and partition bounds on each row, preserving
+error order. An empty group starts with zero sequence numbers and no epoch.
+All other successful results append the common epoch after the sequence numbers,
+so even the maximum unsigned epoch remains representable.
+
+`sink_progress_recovery_matches_ordered_partition_map` compares one, two,
+seven and 1,024 partitions with the original recovery loop. The mixed-error
+case checks that a later foreign circuit takes precedence over the out-of-range
+ID on that same row. The live `sink_progress_never_duplicates` test restarts
+the sink, verifies that no epoch is published twice and rejects foreign progress.
+Kafka I/O and the publication transaction still use the existing host client.
+
 ## Quarry recovery
 
 Enable `vesper-quarry-scan` to validate recovered records in Vesper.
@@ -159,7 +193,7 @@ The 13 client tests and two live tests are candidate checks. The 11 production K
 | --- | --- |
 | `tls_and_sasl_mechanisms`, `compression_interop`, `kafka_source_and_sink_round_trip_over_tls_and_scram` | Run full source and sink jobs using the Vesper client, including configuration, bootstrap and version negotiation, CA and hostname verification, invalid credentials, peer codec reads and timeout/error mapping. |
 | `flux_crash_and_restart_against_a_real_broker`, `broker_crash_and_restart` | Exercise real reconnects, coordinator migration, metadata refresh, retry deadlines and recovery of on-disk indices across process and broker restarts. |
-| `transactions_fence_zombies_and_delayed_requests`, `sink_progress_never_duplicates` | Live Kafka rejects the delayed registration of a superseded producer with PRODUCER_FENCED. Vesper rejects the next attempt locally and the new epoch completes abort and commit. Remaining cases include delayed record batches, stable per-partition output progress, failure between output and offsets and publication replay from Quarry. |
+| `transactions_fence_zombies_and_delayed_requests`, `sink_progress_never_duplicates` | Live Kafka rejects the delayed registration of a superseded producer with PRODUCER_FENCED. Vesper rejects the next attempt locally and the new epoch completes abort and commit. Remaining cases include delayed record batches, failure between output and offsets and publication replay from Quarry. |
 | `release_deletes_only_committed_records`, `malformed_records_gaps_and_index_recovery`, `malformed_records_go_to_the_dead_letter_topic` | Connect release to the production checkpoint and source bindings. Replay bounded source epochs, CDC gaps and dead-letter publication under truncation and restart. |
 | `consumer_group_rebalances_at_checkpoints` | Run multiple members through ownership transfer and checkpoint publication with both output and input progress in the same transaction. |
 
