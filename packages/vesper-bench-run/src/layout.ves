@@ -1,0 +1,488 @@
+// `--randomize-layout` and its child `--layout-run`: crates/vesper-tools/src/
+// bench.rs `execute`, `randomize_layouts`, `plan_json` and the child's heap
+// shim and stack padding (crates/vesper-bench/src/layout.rs). The parent
+// runs the child processes through @vesper/layout-runner and renders the
+// verdict; the child measures below padded stack frames with a live heap block
+// and adds its plan to the report.
+use @vesper/bench::{AnalysisOut, Decision, Sample, SurvivalOut, layout_plan, regression_bp_bounds};
+use @vesper/bench::LayoutPlan;
+use @vesper/bench-compile::{Compiled};
+use @vesper/layout-runner::{Batch, Outcome as LayoutOutcome, randomize_layouts};
+use @vesper/layout-runner::report::{Metric as RunMetric};
+use @vesper/tool-answer::{Span, as_string, member};
+use @vesper/tool-bench-kit::options::{Metric, Options};
+use @vesper/tool-bench-kit::step_report::{signed};
+use @vesper/tool-kit::{Arguments, push_decimal};
+use @vesper/tool-kit::json_out::{
+    JsonOut, begin_array, begin_object, boolean, end_array, end_object, item, json_out, key, string,
+    string_bytes, unsigned
+};
+use @vesper-std/env::{current_exe_bytes, var_bytes};
+use @vesper-std/fs::{IoError, error_text};
+use self::arms::{Timed, measure_arms};
+use self::canon::{CLOSE_BRACE, canonical_json};
+use self::errors::port_error_text;
+use self::pmu::provider_name;
+use self::report::{
+    RankSource, decimal_string, metric_name, metric_unit, signed_rank_report, write_analysis,
+    write_pair
+};
+use self::{NEWLINE, Outcome};
+
+const SCHEMA: Str = "vesper.bench/1";
+const TIME_PROVIDER: Str = "std::time::Instant";
+const STATUS_LAYOUT: Str = "layout_randomized";
+const STATUS_INCONCLUSIVE: Str = "inconclusive";
+const STATUS_ERROR: Str = "error";
+const GATE_REGRESSION: Str = "benchmark confidence gate detected a regression";
+const GATE_INCONCLUSIVE: Str = "benchmark confidence gate is inconclusive";
+const METHOD: Str = "one aggregate paired sample per randomized child process; exact >=95% median-ratio interval tested against ratio 1";
+const SCOPE: Str = "randomizes heap offset (live block + allocator state), stack padding (real frames) and environment size per process; machine code, function entries and globals are not relocated";
+const ENV_PADDING_VAR: Str = "VESPER_BENCH_LAYOUT_PAD";
+const NO_EXE: Str = "current executable: ";
+const BASELINE_FIELD: Str = "baseline";
+const CANDIDATE_FIELD: Str = "candidate";
+const SOURCE_FIELD: Str = "source_blake3";
+const LAYOUT_KEY: Str = ",\"layout\":";
+// `crates/vesper-bench/src/layout.rs`.
+const STACK_FRAME_BYTES: u32 = 64;
+const HEAP_FILL: u8 = 165;
+const FRAME_BYTES: u64 = 64;
+const FRAME_LAST: u64 = 63;
+// `Verdict` of @vesper/bench's stats.ves, in its order.
+const VERDICT_CANDIDATE_SLOWER: u64 = 0;
+const VERDICT_CANDIDATE_FASTER: u64 = 1;
+const VERDICT_DOES_NOT_SURVIVE: u64 = 2;
+// What a finished batch is, for the caller that owns the Outcome struct.
+const KIND_COMPLETE: u64 = 0;
+const KIND_INCONCLUSIVE: u64 = 1;
+const KIND_FAILED: u64 = 2;
+const KIND_INVALID: u64 = 3;
+const KIND_ANALYSIS: u64 = 4;
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+fn run_metric(metric: Metric) -> RunMetric {
+    match metric {
+        Metric::MetricTime => RunMetric::Time,
+        Metric::MetricCycles => RunMetric::Cycles,
+        Metric::MetricInstructions => RunMetric::Instructions,
+    }
+}
+
+fn verdict_name(verdict: u64) -> Str {
+    if verdict == VERDICT_CANDIDATE_SLOWER {
+        "candidate_slower"
+    } else if verdict == VERDICT_CANDIDATE_FASTER {
+        "candidate_faster"
+    } else if verdict == VERDICT_DOES_NOT_SURVIVE {
+        "does_not_survive"
+    } else {
+        "insufficient_layouts"
+    }
+}
+
+// `plan_json`: keys sorted; `observed` adds the child's own measure of the
+// environment padding.
+fn write_plan(inout w: JsonOut, plan: LayoutPlan, observed: Option[u64]) {
+    begin_object(inout w);
+    key(inout w, in "env_padding_bytes");
+    unsigned(inout w, widen_u64(plan.env_padding_bytes));
+    key(inout w, in "heap_offset_bytes");
+    unsigned(inout w, widen_u64(plan.heap_offset_bytes));
+    if let Option::Some(n) = observed {
+        key(inout w, in "observed_env_padding_bytes");
+        unsigned(inout w, n);
+    }
+    key(inout w, in "run");
+    unsigned(inout w, widen_u64(plan.run));
+    key(inout w, in "run_seed");
+    decimal_string(inout w, plan.run_seed);
+    key(inout w, in "seed");
+    decimal_string(inout w, plan.seed);
+    key(inout w, in "stack_padding_bytes");
+    unsigned(inout w, widen_u64(plan.stack_padding_bytes));
+    end_object(inout w);
+}
+
+fn provider_of(in o: Options) -> Str {
+    if o.metric == Metric::MetricTime {
+        TIME_PROVIDER
+    } else {
+        provider_name(o.provider)
+    }
+}
+
+// The `source_blake3` of one arm in a child's report, as a JSON string.
+fn child_source(in report: Slice[u8], in arm: Str, inout w: JsonOut) {
+    if let Option::Some(a) = member(in report, in arm) {
+        if let Option::Some(s) = member(in report[a.start..a.end], in SOURCE_FIELD) {
+            let from = wrapping_add(a.start, s.start);
+            let to = wrapping_add(a.start, s.end);
+            let span = Span { start: from, end: to };
+            if let Option::Some(text) = as_string(in report, span) {
+                string_bytes(inout w, in text.as_slice());
+                return;
+            }
+        }
+    }
+    string(inout w, in "");
+}
+
+fn kind_of(in batch: Batch) -> u64 {
+    match batch.outcome {
+        LayoutOutcome::Complete(_, _) => KIND_COMPLETE,
+        LayoutOutcome::InconclusiveChild => KIND_INCONCLUSIVE,
+        LayoutOutcome::FailedChild => KIND_FAILED,
+        LayoutOutcome::InvalidRun => KIND_INVALID,
+        LayoutOutcome::AnalysisFailure(_) => KIND_ANALYSIS,
+    }
+}
+
+fn report_start(in batch: Batch, run: u64) -> u64 {
+    if run == 0 {
+        0
+    } else {
+        batch.ends.try_get(wrapping_sub(run, 1)).unwrap_or(0)
+    }
+}
+
+// A child that could not measure ends the comparison: its report is kept.
+fn child_outcome(in o: Options, in batch: Batch, inconclusive: bool, inout outcome: Outcome) {
+    let run = wrapping_sub(batch.ends.len(), 1);
+    let plan = layout_plan(o.layout_seed, wrapping_u32(run));
+    let start = report_start(in batch, run);
+    let end = batch.ends.try_get(run).unwrap_or(start);
+    let mut child: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !canonical_json(in batch.reports[start..end], inout child) {
+        child.extend(in batch.reports[start..end]);
+    }
+    let mut w = json_out(false);
+    begin_object(inout w);
+    key(inout w, in "child");
+    w.bytes.extend(in child.as_slice());
+    key(inout w, in "error");
+    string_bytes(inout w, in batch.message.as_slice());
+    key(inout w, in "layout_run");
+    write_plan(inout w, plan, Option::None);
+    key(inout w, in "metric");
+    string(inout w, in metric_name(o.metric));
+    key(inout w, in "schema");
+    string(inout w, in SCHEMA);
+    key(inout w, in "status");
+    if inconclusive {
+        string(inout w, in STATUS_INCONCLUSIVE);
+    } else {
+        string(inout w, in STATUS_ERROR);
+    }
+    end_object(inout w);
+    outcome.data.extend(in w.bytes.as_slice());
+    put(inout outcome.text, in "layout run ");
+    push_decimal(inout outcome.text, run);
+    put(inout outcome.text, in ": ");
+    outcome.text.extend(in batch.message.as_slice());
+    outcome.text.push(NEWLINE);
+    outcome.failure.extend(in batch.message.as_slice());
+    outcome.has_failure = true;
+}
+
+fn write_runs(inout w: JsonOut, in o: Options, in batch: Batch) {
+    begin_array(inout w);
+    for run in 0..batch.samples.len() {
+        let plan = layout_plan(o.layout_seed, wrapping_u32(run));
+        let start = report_start(in batch, run);
+        let end = batch.ends.try_get(run).unwrap_or(start);
+        item(inout w);
+        begin_object(inout w);
+        key(inout w, in "plan");
+        write_plan(inout w, plan, Option::None);
+        key(inout w, in "sample");
+        match batch.samples.try_get(run) {
+            Option::Some(sample) => write_pair(inout w, sample, o.metric),
+            Option::None => (),
+        };
+        key(inout w, in "source_blake3");
+        begin_object(inout w);
+        key(inout w, in "baseline");
+        child_source(in batch.reports[start..end], in BASELINE_FIELD, inout w);
+        key(inout w, in "candidate");
+        child_source(in batch.reports[start..end], in CANDIDATE_FIELD, inout w);
+        end_object(inout w);
+        end_object(inout w);
+    }
+    end_array(inout w);
+}
+
+fn render_complete(
+    in o: Options,
+    in batch: Batch,
+    survival: SurvivalOut,
+    analysis: AnalysisOut,
+    inout outcome: Outcome
+) {
+    let metric = o.metric;
+    let threshold = if o.has_threshold { o.threshold } else { 0 };
+    let verdict = verdict_name(survival.verdict);
+    let mut w = json_out(false);
+    begin_object(inout w);
+    key(inout w, in "analysis");
+    write_analysis(inout w, in analysis, o.has_threshold, threshold, metric);
+    key(inout w, in "baseline");
+    begin_object(inout w);
+    key(inout w, in "entry");
+    string_bytes(inout w, in o.baseline_entry.as_slice());
+    key(inout w, in "path");
+    string_bytes(inout w, in o.baseline.as_slice());
+    end_object(inout w);
+    key(inout w, in "candidate");
+    begin_object(inout w);
+    key(inout w, in "entry");
+    string_bytes(inout w, in o.entry.as_slice());
+    key(inout w, in "path");
+    string_bytes(inout w, in o.path.as_slice());
+    end_object(inout w);
+    key(inout w, in "layout");
+    begin_object(inout w);
+    key(inout w, in "layouts");
+    unsigned(inout w, o.layouts);
+    key(inout w, in "method");
+    string(inout w, in METHOD);
+    key(inout w, in "runs");
+    write_runs(inout w, in o, in batch);
+    key(inout w, in "scope");
+    string(inout w, in SCOPE);
+    key(inout w, in "seed");
+    decimal_string(inout w, o.layout_seed);
+    key(inout w, in "survives");
+    boolean(
+        inout w,
+        survival.verdict == VERDICT_CANDIDATE_SLOWER || survival.verdict == VERDICT_CANDIDATE_FASTER
+    );
+    key(inout w, in "verdict");
+    string(inout w, in verdict);
+    end_object(inout w);
+    key(inout w, in "metric");
+    string(inout w, in metric_name(metric));
+    key(inout w, in "provider");
+    string(inout w, in provider_of(in o));
+    key(inout w, in "schema");
+    string(inout w, in SCHEMA);
+    let mut rank_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if o.signed_rank {
+        let mut rank_json = json_out(false);
+        signed_rank_report(
+            in batch.samples.as_slice(),
+            metric,
+            RankSource::RankLayouts,
+            inout rank_json,
+            inout rank_text
+        );
+        key(inout w, in "signed_rank");
+        w.bytes.extend(in rank_json.bytes.as_slice());
+    }
+    key(inout w, in "status");
+    string(inout w, in STATUS_LAYOUT);
+    key(inout w, in "unit");
+    string(inout w, in metric_unit(metric));
+    end_object(inout w);
+    let median = regression_bp_bounds(survival.analysis.median_upper);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in o.path.as_slice());
+    put(inout text, in " vs ");
+    text.extend(in o.baseline.as_slice());
+    put(inout text, in ": ");
+    push_decimal(inout text, o.layouts);
+    put(
+        inout text,
+        in " randomized layouts (heap offset, stack padding, environment size), provider "
+    );
+    put(inout text, in provider_of(in o));
+    put(inout text, in " (");
+    put(inout text, in metric_unit(metric));
+    put(inout text, in ")\nmedian upper ratio: ");
+    signed(inout text, median.floor);
+    put(inout text, in "..");
+    signed(inout text, median.ceil);
+    put(inout text, in " basis points; layout verdict: ");
+    put(inout text, in verdict);
+    if survival.verdict == VERDICT_DOES_NOT_SURVIVE {
+        put(inout text, in " (the difference may be a layout artifact)");
+    }
+    put(inout text, in "\nlayouts move data and stack placement only, not machine code\n");
+    outcome.data.extend(in w.bytes.as_slice());
+    outcome.text.extend(in text.as_slice());
+    outcome.text.extend(in rank_text.as_slice());
+    if o.has_threshold {
+        match analysis.decision {
+            Decision::Pass => (),
+            Decision::Regression => {
+                outcome.failure.extend(in GATE_REGRESSION.as_bytes());
+                outcome.has_failure = true;
+            },
+            Decision::Inconclusive => {
+                outcome.failure.extend(in GATE_INCONCLUSIVE.as_bytes());
+                outcome.has_failure = true;
+            },
+        };
+    }
+}
+
+// The path of this executable, or why not.
+fn exe_path(inout exe: ChunkSeq[u8], inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdEnv]] {
+    handle Fail[IoError] in {
+        exe = current_exe_bytes();
+        true
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            put(inout error, in NO_EXE);
+            error.extend(in error_text(e).as_slice());
+            false
+        },
+    }
+}
+
+// The comparison over `o.layouts` child processes. True when it printed a
+// report (which may carry a failure); false when the tool itself failed, with
+// its error in `error`.
+pub fn layout_parent(
+    in o: Options,
+    inout outcome: Outcome,
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut exe: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !exe_path(inout exe, inout error) {
+        return false;
+    }
+    let mut forwarded = Arguments { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
+    for i in 0..o.forwarded.len() {
+        if let Option::Some(word) = o.forwarded.try_get(i) {
+            forwarded.bytes.extend(in word.as_slice());
+            forwarded.ends.push(forwarded.bytes.len());
+        }
+    }
+    let threshold = if o.has_threshold {
+        Option::Some(o.threshold)
+    } else {
+        Option::None
+    };
+    let batch = randomize_layouts(
+        in exe.as_slice(),
+        in forwarded,
+        o.layout_seed,
+        wrapping_u32(o.layouts),
+        run_metric(o.metric),
+        threshold
+    );
+    let kind = kind_of(in batch);
+    if kind == KIND_INCONCLUSIVE || kind == KIND_FAILED {
+        child_outcome(in o, in batch, kind == KIND_INCONCLUSIVE, inout outcome);
+        return true;
+    }
+    if kind == KIND_INVALID {
+        error.extend(in batch.message.as_slice());
+        return false;
+    }
+    match batch.outcome {
+        LayoutOutcome::Complete(survival, analysis) => {
+            render_complete(in o, in batch, survival, analysis, inout outcome);
+            true
+        },
+        LayoutOutcome::AnalysisFailure(e) => {
+            port_error_text(e, inout error);
+            false
+        },
+        _ => false,
+    }
+}
+
+// ---- the child --------------------------------------------------------------
+
+// The length of the padding variable the parent set.
+fn env_padding_len() -> u64 eff [Ffi[StdEnv]] {
+    match var_bytes(in ENV_PADDING_VAR) {
+        Option::Some(v) => v.len(),
+        Option::None => 0,
+    }
+}
+
+// One real frame under every level of padding: a live 64-byte local that the
+// result of the level below must agree with, so no level is a tail call.
+fn padded(
+    frames: u64,
+    salt: u64,
+    in o: Options,
+    in base: Compiled,
+    in cand: Compiled,
+    in baseline_label: Slice[u8],
+    inout outcome: Outcome,
+    inout error: ChunkSeq[u8]
+) -> Timed eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[PerfSys]] {
+    if frames == 0 {
+        return measure_arms(in o, in base, in cand, in baseline_label, inout outcome, inout error);
+    }
+    let mark = wrapping_u8(wrapping_add(frames, salt));
+    // An array length must be a literal: FRAME_BYTES and FRAME_LAST name it.
+    let frame: [u8; 64] = [mark; 64];
+    let result = padded(
+        wrapping_sub(frames, 1),
+        salt,
+        in o,
+        in base,
+        in cand,
+        in baseline_label,
+        inout outcome,
+        inout error
+    );
+    // The last element is FRAME_LAST: the backend only indexes arrays by a literal.
+    if frame[0] != mark || frame[63] != mark {
+        return Timed::TimedFailed;
+    }
+    result
+}
+
+// What the child does around its measurement: the plan's heap block, stack
+// frames and, in the report, the plan and the environment it saw.
+pub fn measure_laid_out(
+    in o: Options,
+    in base: Compiled,
+    in cand: Compiled,
+    in baseline_label: Slice[u8],
+    inout outcome: Outcome,
+    inout error: ChunkSeq[u8]
+) -> Timed eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[StdEnv], Ffi[PerfSys]] {
+    let plan = layout_plan(o.layout_run_seed, wrapping_u32(o.layout_run));
+    let mut shim: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    shim.resize(widen_u64(plan.heap_offset_bytes), HEAP_FILL);
+    let frames = widen_u64(plan.stack_padding_bytes / STACK_FRAME_BYTES);
+    let result = padded(
+        frames,
+        o.iterations,
+        in o,
+        in base,
+        in cand,
+        in baseline_label,
+        inout outcome,
+        inout error
+    );
+    if shim.len() != widen_u64(plan.heap_offset_bytes) {
+        return Timed::TimedFailed;
+    }
+    let mut layout = json_out(false);
+    write_plan(inout layout, plan, Option::Some(env_padding_len()));
+    // The report with `"layout":{...}` as its last member, re-written sorted.
+    if outcome.data.len() != 0 {
+        let mut spliced: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        spliced.extend(in outcome.data.as_slice()[0..wrapping_sub(outcome.data.len(), 1)]);
+        put(inout spliced, in LAYOUT_KEY);
+        spliced.extend(in layout.bytes.as_slice());
+        spliced.push(CLOSE_BRACE);
+        let mut sorted: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if canonical_json(in spliced.as_slice(), inout sorted) {
+            outcome.data = sorted;
+        }
+    }
+    result
+}

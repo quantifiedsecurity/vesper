@@ -15,6 +15,7 @@ use @vesper/tool-answer::{
 };
 use @vesper/tool-compiler::run_facts_about;
 use @vesper/tool-kit::{Arguments, push_decimal, same};
+use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, remove_file};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 
@@ -37,8 +38,10 @@ const INVALID_ANSWER: Str = ": invalid answer: expected value at line 1 column 1
 const OTHER_SCHEMA: Str = ": the compiler answered another schema; use a matching vesper";
 const IMAGE_ELSEWHERE: Str = ": the compiler's kernel library is not beside its answer; use a matching vesper";
 // The suffix the compiler gives the kernel library's path after the answer's
-// (packages/vesper-cli/src/tool_facts_bench.ves `IMAGE_SUFFIX`).
+// (packages/vesper-cli/src/tool_facts_bench.ves `IMAGE_SUFFIX`, and
+// `IMAGE_SUFFIX_WINDOWS` on Windows).
 const IMAGE_SUFFIX: Str = ".kernel.so";
+const IMAGE_SUFFIX_WINDOWS: Str = ".kernel.dll";
 
 // The members of the answer.
 const BATCH_FIELD: Str = "batch";
@@ -183,7 +186,11 @@ fn accepted(in answer: Slice[u8], in path: Slice[u8], inout message: ChunkSeq[u8
         Option::Some(image) => {
             let mut expected: ChunkSeq[u8] = ChunkSeq::new[u8]();
             expected.extend(in path);
-            put(inout expected, in IMAGE_SUFFIX);
+            if os() == os_windows() {
+                put(inout expected, in IMAGE_SUFFIX_WINDOWS);
+            } else {
+                put(inout expected, in IMAGE_SUFFIX);
+            }
             let beside = match inside(in answer, image, in PATH_FIELD) {
                 Option::Some(p) => match as_string(in answer, p) {
                     Option::Some(text) => same(in text.as_slice(), in expected.as_slice()),
@@ -616,6 +623,89 @@ pub fn native_result(
         },
         Result::Err(e) => {
             kernel_failure(e, inout message);
+            false
+        },
+    }
+}
+
+// The members of a nested answer's `ok` listing (`asm_listing`).
+const ASM_FIELD: Str = "asm";
+const DATA_FIELD: Str = "data";
+const TEXT_FIELD: Str = "text";
+const VECTOR_FIELD: Str = "vector_instructions";
+const NO_LISTING_TEXT: Str = "the compiler sent no listing text";
+const NO_VECTOR_COUNT: Str = "the compiler sent no vector instruction count";
+
+// One arm's listing from the compiler's `asm` answer: the raw JSON of its
+// `data`, the listing `text` and the count of vector instructions. A failed
+// listing is the compiler's own error, or the Rust tool's message for a
+// malformed one, in `message`.
+pub fn asm_listing(
+    in c: Compiled,
+    inout data: ChunkSeq[u8],
+    inout text: ChunkSeq[u8],
+    inout vector: u64,
+    inout message: ChunkSeq[u8]
+) -> bool {
+    let t = c.answer.as_slice();
+    let nested = match top(in t, in ASM_FIELD) {
+        Option::Some(s) => s,
+        Option::None => {
+            message.clear();
+            put(inout message, in NO_ANSWER);
+            return false;
+        },
+    };
+    if let Option::Some(e) = inside(in t, nested, in ERROR_FIELD) {
+        message.clear();
+        if let Option::Some(error) = as_string(in t, e) {
+            message.extend(in error.as_slice());
+        }
+        return false;
+    }
+    let ok = match inside(in t, nested, in OK_FIELD) {
+        Option::Some(s) => s,
+        Option::None => {
+            message.clear();
+            put(inout message, in NO_ANSWER);
+            return false;
+        },
+    };
+    if let Option::Some(d) = inside(in t, ok, in DATA_FIELD) {
+        data.extend(in t[d.start..d.end]);
+    } else {
+        put(inout data, in "null");
+    }
+    match inside(in t, ok, in TEXT_FIELD) {
+        Option::Some(s) => match as_string(in t, s) {
+            Option::Some(decoded) => text.extend(in decoded.as_slice()),
+            Option::None => {
+                message.clear();
+                put(inout message, in NO_LISTING_TEXT);
+                return false;
+            },
+        },
+        Option::None => {
+            message.clear();
+            put(inout message, in NO_LISTING_TEXT);
+            return false;
+        },
+    };
+    match inside(in t, ok, in VECTOR_FIELD) {
+        Option::Some(s) => match as_u64(in t, s) {
+            Option::Some(n) => {
+                vector = n;
+                true
+            },
+            Option::None => {
+                message.clear();
+                put(inout message, in NO_VECTOR_COUNT);
+                false
+            },
+        },
+        Option::None => {
+            message.clear();
+            put(inout message, in NO_VECTOR_COUNT);
             false
         },
     }

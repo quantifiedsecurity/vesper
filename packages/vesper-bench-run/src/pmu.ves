@@ -1,0 +1,451 @@
+// The PMU observers of `vesper bench` (#7829): crates/vesper-bench-pmu's
+// `Unavailable`, `host_pmu_status` and the Linux group-read provider, and the
+// reports crates/vesper-tools/src/bench.rs prints when counters cannot open.
+use @vesper/bench-pmu::{
+    PERF_OP_DUPLICATE_EVENT_IDS, PERF_OP_DUPLICATE_IDS, PERF_OP_EVENT_ID, PERF_OP_OPEN,
+    PERF_OP_UNSUPPORTED, PERF_OP_ZERO_ID, PerfGroup, perf_group_open_detail, perf_linux,
+    perf_rdpmc_open_detail
+};
+use @vesper-std/fs::{IoError, arch, arch_aarch64, arch_x86_64, is_dir_path, read_path_limit};
+use self::report::{metric_name, metric_unit};
+use self::timed::{
+    Extras, attach_listing, write_asm_member, write_vectorization_member, write_vectorization_status
+};
+use self::Outcome;
+use @vesper/tool-bench-kit::options::{Metric, Provider};
+use @vesper/tool-kit::push_decimal;
+use @vesper/tool-kit::json_out::{
+    JsonOut, begin_object, boolean, end_object, json_out, key, null, string, string_bytes, unsigned
+};
+
+// `perf_event_open` of the two architectures that have it.
+const SYS_PERF_EVENT_OPEN_X86_64: i64 = 298;
+const SYS_PERF_EVENT_OPEN_AARCH64: i64 = 241;
+const EACCES: u64 = 13;
+const ENOENT: u32 = 2;
+const ENODEV: u32 = 19;
+const EOPNOTSUPP: u32 = 95;
+// `long` and `rdpmc` of arm_pmuv3's config1.
+const AARCH64_USER_ACCESS_CONFIG1: u64 = 3;
+const EPERM: u64 = 1;
+const MINUS: u8 = 45;
+const ASCII_DIGIT_ZERO: u8 = 48;
+const ASCII_DIGIT_NINE: u8 = 57;
+const ASCII_NEWLINE: u8 = 10;
+const CLOSE_PAREN: u8 = 41;
+const UNDERSCORE: u8 = 95;
+const ASCII_SPACE: u8 = 32;
+const DECIMAL_BASE: u64 = 10;
+const I32_MAX: u64 = 2147483647;
+const I32_MIN_MAGNITUDE: u64 = 2147483648;
+// The sysfs and procfs files `host_pmu_status` reads hold a few bytes.
+const SYSFS_LIMIT: u64 = 64;
+const PARANOID_PATH: Str = "/proc/sys/kernel/perf_event_paranoid";
+const EVENT_SOURCE_DEVICES: Str = "/sys/bus/event_source/devices";
+const RDPMC_PATH: Str = "/sys/bus/event_source/devices/cpu/rdpmc";
+// `armv8_pmuv3` devices are numbered `armv8_pmuv3_N`; no host has more.
+const MAX_ARMV8_PMUS: u64 = 64;
+const ARMV8_PREFIX: Str = "/sys/bus/event_source/devices/armv8_pmuv3";
+const CPU_PATH: Str = "/sys/bus/event_source/devices/cpu";
+const CPU_CORE_PATH: Str = "/sys/bus/event_source/devices/cpu_core";
+
+const SCHEMA: Str = "vesper.bench/1";
+const UNAVAILABLE: Str = "unavailable";
+const INCOMPLETE_NOTE: Str = "; requested PMU measurement is inconclusive (no fallback)\n";
+
+// `UnavailableReason`, in the crate's declaration order.
+pub copy enum Reason {
+    UnsupportedPlatform,
+    PermissionDenied,
+    OsError,
+    InvalidRead,
+    InvalidMetadata,
+    WrongProcessOrThread,
+    InvalidState,
+    ForeignOrStaleToken,
+    Exhausted,
+    CounterRegression,
+    NotFullyScheduled,
+    NoEvents,
+    NoHardwarePmu,
+    RdpmcNotPermitted,
+    NotScheduled,
+    Contended,
+    LibraryMissing,
+    AllocatorNotInstalled,
+    EventNotExposed
+}
+
+pub fn reason_name(r: Reason) -> Str {
+    match r {
+        Reason::UnsupportedPlatform => "UnsupportedPlatform",
+        Reason::PermissionDenied => "PermissionDenied",
+        Reason::OsError => "OsError",
+        Reason::InvalidRead => "InvalidRead",
+        Reason::InvalidMetadata => "InvalidMetadata",
+        Reason::WrongProcessOrThread => "WrongProcessOrThread",
+        Reason::InvalidState => "InvalidState",
+        Reason::ForeignOrStaleToken => "ForeignOrStaleToken",
+        Reason::Exhausted => "Exhausted",
+        Reason::CounterRegression => "CounterRegression",
+        Reason::NotFullyScheduled => "NotFullyScheduled",
+        Reason::NoEvents => "NoEvents",
+        Reason::NoHardwarePmu => "NoHardwarePmu",
+        Reason::RdpmcNotPermitted => "RdpmcNotPermitted",
+        Reason::NotScheduled => "NotScheduled",
+        Reason::Contended => "Contended",
+        Reason::LibraryMissing => "LibraryMissing",
+        Reason::AllocatorNotInstalled => "AllocatorNotInstalled",
+        Reason::EventNotExposed => "EventNotExposed",
+    }
+}
+
+// `Unavailable`: why a counter cannot be read, where, and the OS error.
+pub struct Unavailable {
+    pub reason: Reason,
+    pub operation: ChunkSeq[u8],
+    pub errno: u64,
+    pub has_errno: bool
+}
+
+pub fn unavailable(reason: Reason, in operation: Str) -> Unavailable {
+    let mut op = ChunkSeq::new[u8]();
+    op.extend(in operation.as_bytes());
+    Unavailable { reason: reason, operation: op, errno: 0, has_errno: false }
+}
+
+// `os_error`: a permission error is its own reason.
+pub fn os_unavailable(in operation: Str, errno: u64) -> Unavailable {
+    let mut u = unavailable(
+        if errno == EACCES || errno == EPERM {
+            Reason::PermissionDenied
+        } else {
+            Reason::OsError
+        },
+        in operation
+    );
+    u.errno = errno;
+    u.has_errno = true;
+    u
+}
+
+// `Unavailable`'s Display: "PMU unavailable: {reason:?} at {operation}[ (OS error {errno})]".
+pub fn unavailable_text(in u: Unavailable, inout text: ChunkSeq[u8]) {
+    text.extend(in "PMU unavailable: ".as_bytes());
+    text.extend(in reason_name(u.reason).as_bytes());
+    text.extend(in " at ".as_bytes());
+    text.extend(in u.operation.as_slice());
+    if u.has_errno {
+        text.extend(in " (OS error ".as_bytes());
+        push_decimal(inout text, u.errno);
+        text.push(CLOSE_PAREN);
+    }
+}
+
+// `unavailable_json`: keys sorted.
+pub fn write_unavailable(inout w: JsonOut, in u: Unavailable) {
+    begin_object(inout w);
+    key(inout w, in "errno");
+    if u.has_errno {
+        unsigned(inout w, u.errno);
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "operation");
+    string_bytes(inout w, in u.operation.as_slice());
+    key(inout w, in "reason");
+    string(inout w, in reason_name(u.reason));
+    end_object(inout w);
+}
+
+// The group provider's operation names.
+fn open_operation_name(code: u32) -> Str {
+    if code == PERF_OP_OPEN {
+        "perf_event_open"
+    } else if code == PERF_OP_EVENT_ID {
+        "PERF_EVENT_IOC_ID"
+    } else if code == PERF_OP_ZERO_ID {
+        "zero event ID"
+    } else if code == PERF_OP_DUPLICATE_IDS {
+        "duplicate group IDs"
+    } else if code == PERF_OP_DUPLICATE_EVENT_IDS {
+        "duplicate event IDs"
+    } else {
+        "perf_event_open"
+    }
+}
+
+fn perf_syscall_number() -> i64 {
+    if arch() == arch_aarch64() {
+        SYS_PERF_EVENT_OPEN_AARCH64
+    } else {
+        SYS_PERF_EVENT_OPEN_X86_64
+    }
+}
+
+// `PerfGroup::open`: the opened group, or why not.
+pub fn open_group(inout group: PerfGroup, inout why: Unavailable) -> bool eff [Ffi[PerfSys]] {
+    if !perf_linux() || (arch() != arch_x86_64() && arch() != arch_aarch64()) {
+        why = unavailable(Reason::UnsupportedPlatform, in "perf_event_open");
+        return false;
+    }
+    let opened = perf_group_open_detail(perf_syscall_number());
+    if opened.ok {
+        group = opened.group;
+        return true;
+    }
+    classify_open(opened.operation, opened.errno, inout why);
+    false
+}
+
+fn classify_open(operation: u32, errno: u32, inout why: Unavailable) {
+    if operation == PERF_OP_ZERO_ID
+        || operation == PERF_OP_DUPLICATE_IDS
+        || operation == PERF_OP_DUPLICATE_EVENT_IDS
+    {
+        why = unavailable(Reason::InvalidMetadata, in open_operation_name(operation));
+    } else if operation == PERF_OP_UNSUPPORTED {
+        why = unavailable(Reason::UnsupportedPlatform, in "perf_event_open");
+    } else {
+        why = os_unavailable(in open_operation_name(operation), widen_u64(errno));
+    }
+}
+
+// The RDPMC provider's opening: the same pair of events with user-space
+// counter access, where ENOENT, ENODEV and EOPNOTSUPP mean no hardware PMU.
+pub fn open_rdpmc(inout group: PerfGroup, inout why: Unavailable) -> bool eff [Ffi[PerfSys]] {
+    if !perf_linux() || (arch() != arch_x86_64() && arch() != arch_aarch64()) {
+        why = unavailable(Reason::UnsupportedPlatform, in "rdpmc");
+        return false;
+    }
+    let config1 = if arch() == arch_aarch64() {
+        AARCH64_USER_ACCESS_CONFIG1
+    } else {
+        0
+    };
+    let opened = perf_rdpmc_open_detail(perf_syscall_number(), config1);
+    if opened.ok {
+        group = opened.group;
+        return true;
+    }
+    classify_open(opened.operation, opened.errno, inout why);
+    if opened.operation == PERF_OP_OPEN
+        && (opened.errno == ENOENT || opened.errno == ENODEV || opened.errno == EOPNOTSUPP)
+    {
+        why.reason = Reason::NoHardwarePmu;
+    }
+    false
+}
+
+// ---- `host_pmu_status` -----------------------------------------------------
+
+// A decimal integer as `str::parse::<i32>` reads it after a trim: its
+// magnitude and sign, or false when it is not one or leaves the range.
+fn parse_i32(in bytes: Slice[u8], inout magnitude: u64, inout negative: bool) -> bool {
+    let mut start: u64 = 0;
+    let mut end = bytes.len();
+    for i in 0..bytes.len() {
+        let c = match bytes.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => ASCII_SPACE,
+        };
+        if c > ASCII_SPACE {
+            break;
+        }
+        start = wrapping_add(i, 1);
+    }
+    loop {
+        if end <= start {
+            break;
+        }
+        let c = match bytes.try_get(wrapping_sub(end, 1)) {
+            Option::Some(b) => b,
+            Option::None => ASCII_SPACE,
+        };
+        if c > ASCII_SPACE {
+            break;
+        }
+        end = wrapping_sub(end, 1);
+    }
+    if end <= start {
+        return false;
+    }
+    let mut minus = false;
+    let mut i = start;
+    let first = match bytes.try_get(i) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    };
+    if first == MINUS {
+        minus = true;
+        i = wrapping_add(i, 1);
+        if i >= end {
+            return false;
+        }
+    }
+    let mut n: u64 = 0;
+    loop {
+        if i >= end {
+            break;
+        }
+        let c = match bytes.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => 0,
+        };
+        if c < ASCII_DIGIT_ZERO || c > ASCII_DIGIT_NINE {
+            return false;
+        }
+        n = wrapping_add(
+            wrapping_mul(n, DECIMAL_BASE),
+            widen_u64(wrapping_sub(c, ASCII_DIGIT_ZERO))
+        );
+        if n > I32_MIN_MAGNITUDE {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if !minus && n > I32_MAX {
+        return false;
+    }
+    magnitude = n;
+    negative = minus;
+    true
+}
+
+fn read_text(in path: Str, inout text: ChunkSeq[u8]) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        text = read_path_limit(in path.as_bytes(), SYSFS_LIMIT);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _k) => Option::Some(e),
+    }
+}
+
+fn read_int(in path: Str, inout magnitude: u64, inout negative: bool) -> bool eff [Ffi[StdFs]] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if let Option::Some(_) = read_text(in path, inout text) {
+        return false;
+    }
+    parse_i32(in text.as_slice(), inout magnitude, inout negative)
+}
+
+fn core_pmu_present() -> bool eff [Ffi[StdFs]] {
+    if is_dir_path(in CPU_PATH.as_bytes())
+        || is_dir_path(in CPU_CORE_PATH.as_bytes())
+        || is_dir_path(in ARMV8_PREFIX.as_bytes())
+    {
+        return true;
+    }
+    for i in 0..MAX_ARMV8_PMUS {
+        let mut p: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        p.extend(in ARMV8_PREFIX.as_bytes());
+        p.push(UNDERSCORE);
+        push_decimal(inout p, i);
+        if is_dir_path(in p.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+// `host_json`: keys sorted; each None is null.
+pub fn write_host(inout w: JsonOut) eff [Ffi[StdFs]] {
+    let mut paranoid: u64 = 0;
+    let mut paranoid_negative = false;
+    let has_paranoid = read_int(in PARANOID_PATH, inout paranoid, inout paranoid_negative);
+    let mut rdpmc: u64 = 0;
+    let mut rdpmc_negative = false;
+    let has_rdpmc = read_int(in RDPMC_PATH, inout rdpmc, inout rdpmc_negative);
+    begin_object(inout w);
+    key(inout w, in "cpu_pmu_device");
+    if perf_linux() && is_dir_path(in EVENT_SOURCE_DEVICES.as_bytes()) {
+        boolean(inout w, core_pmu_present());
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "perf_event_paranoid");
+    write_optional_int(inout w, has_paranoid, paranoid, paranoid_negative);
+    key(inout w, in "rdpmc_sysfs");
+    write_optional_int(inout w, has_rdpmc, rdpmc, rdpmc_negative);
+    end_object(inout w);
+}
+
+fn write_optional_int(inout w: JsonOut, present: bool, magnitude: u64, negative: bool) {
+    if !present {
+        null(inout w);
+        return;
+    }
+    if negative && magnitude != 0 {
+        w.bytes.push(MINUS);
+    }
+    unsigned(inout w, magnitude);
+}
+
+// ---- the report of a counter that cannot open ------------------------------
+
+pub fn provider_name(p: Provider) -> Str {
+    match p {
+        Provider::ProviderGroup => "linux.perf_event_open.group_read",
+        Provider::ProviderRdpmc => "linux.perf_event_mmap.rdpmc",
+        Provider::ProviderKpc => "macos.kperf.kpc",
+    }
+}
+
+// `unavailable_outcome`: the document, the text and the failure.
+pub fn write_unavailable_outcome(
+    metric: Metric,
+    provider: Provider,
+    in why: Unavailable,
+    in extras: Extras,
+    inout outcome: Outcome
+) eff [Ffi[StdFs]] {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    unavailable_text(in why, inout message);
+    let mut w = json_out(false);
+    begin_object(inout w);
+    write_asm_member(inout w, in extras);
+    key(inout w, in "error");
+    string_bytes(inout w, in message.as_slice());
+    key(inout w, in "evidence");
+    begin_object(inout w);
+    key(inout w, in "hardware_pmu");
+    string(inout w, in UNAVAILABLE);
+    key(inout w, in "vectorization");
+    write_vectorization_status(inout w, in extras);
+    key(inout w, in "zero_allocation");
+    string(inout w, in UNAVAILABLE);
+    end_object(inout w);
+    key(inout w, in "metric");
+    string(inout w, in metric_name(metric));
+    key(inout w, in "pmu");
+    begin_object(inout w);
+    key(inout w, in "host");
+    write_host(inout w);
+    key(inout w, in "provider");
+    string(inout w, in provider_name(provider));
+    key(inout w, in "requested");
+    boolean(inout w, true);
+    key(inout w, in "status");
+    string(inout w, in UNAVAILABLE);
+    key(inout w, in "unavailable");
+    write_unavailable(inout w, in why);
+    end_object(inout w);
+    key(inout w, in "provider_requested");
+    string(inout w, in provider_name(provider));
+    key(inout w, in "schema");
+    string(inout w, in SCHEMA);
+    key(inout w, in "status");
+    string(inout w, in "inconclusive");
+    key(inout w, in "unit");
+    string(inout w, in metric_unit(metric));
+    write_vectorization_member(inout w, in extras);
+    end_object(inout w);
+    outcome.data.extend(in w.bytes.as_slice());
+    outcome.text.extend(in message.as_slice());
+    outcome.text.extend(in INCOMPLETE_NOTE.as_bytes());
+    outcome.failure.extend(in message.as_slice());
+    outcome.has_failure = true;
+    attach_listing(inout outcome, in extras);
+}

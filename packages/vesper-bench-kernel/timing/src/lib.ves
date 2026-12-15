@@ -1,12 +1,16 @@
 // Wall-clock execution of a compiler-validated pair of linked images.
 // Both images stay live across the warmups and all measured epochs.
-use @vesper/bench::{PortError};
+use @vesper/bench::{PortError, Sample, fold_epoch};
+use @vesper/bench-pmu::{GroupRead, PerfGroup, WINDOW_OK, perf_begin_edge, perf_end_edge};
 use @vesper/bench-kernel::{Kernel, KernelError, Scalar, invoke, unload, run_count};
-use @vesper/tool-bench-kit::{Arm, Config, Failure, Report, WindowHost, run_abba};
+use @vesper/tool-bench-kit::{Arm, Completion, Config, Failure, Invocation, Report};
+use self::window::{FIRST_CANDIDATE, LAST_WINDOW, SECOND_CANDIDATE, WindowHost, run_abba};
 use @vesper-std/process::monotonic_nanos;
 
 // One error slot per experiment: the first failing call stops its window.
 const CALLBACK_ERROR: u64 = 1;
+// Windows in one epoch: A B B A.
+const WINDOWS_PER_EPOCH: u64 = 4;
 
 pub enum Measurement {
     Timed(Report),
@@ -25,7 +29,36 @@ pub struct Evidence {
     pub measurement: Measurement,
     pub baseline: ArmEvidence,
     pub candidate: ArmEvidence,
-    pub error: Option[KernelError]
+    pub error: Option[KernelError],
+    pub observed: Observed
+}
+
+// The observer failed in one of the two edges of a window.
+pub const PHASE_NONE: u32 = 0;
+pub const PHASE_BEFORE: u32 = 1;
+pub const PHASE_AFTER: u32 = 2;
+
+// The id the observer's failure travels under (`WindowHost` errors are ids).
+const OBSERVER_ERROR: u64 = 2;
+
+// How the counters failed: the phase, the PMU lib's WINDOW_* code and errno.
+pub copy struct Fault {
+    pub phase: u32,
+    pub status: u32,
+    pub errno: u32
+}
+
+// What the group counters saw, window by window in schedule order, and the
+// A/B/B/A totals of the measured epochs (windows 0+3 against 1+2).
+pub struct Observed {
+    pub cycles: ChunkSeq[u64],
+    pub instructions: ChunkSeq[u64],
+    pub enabled: ChunkSeq[u64],
+    pub running: ChunkSeq[u64],
+    pub cycle_pairs: ChunkSeq[Sample],
+    pub instruction_pairs: ChunkSeq[Sample],
+    pub fault: Fault,
+    pub pair_error: Option[PortError]
 }
 
 linear struct Images {
@@ -33,7 +66,15 @@ linear struct Images {
     right: Kernel,
     baseline: Option[Scalar],
     candidate: Option[Scalar],
-    error: Option[KernelError]
+    error: Option[KernelError],
+    observing: bool,
+    group: PerfGroup,
+    start: GroupRead,
+    cycles: ChunkSeq[u64],
+    instructions: ChunkSeq[u64],
+    enabled: ChunkSeq[u64],
+    running: ChunkSeq[u64],
+    fault: Fault
 }
 
 fn call(inout images: Images, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
@@ -70,46 +111,218 @@ fn finish(
     ArmEvidence { calls: calls, last: last, close: close }
 }
 
+// The real host: both images, the monotonic clock and, when asked, the
+// perf group's counts around each window.
+impl WindowHost for Images {
+    fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+        monotonic_nanos()
+    }
+
+    fn before_window(
+        inout self,
+        invocation: Invocation,
+        count: u64
+    ) -> Option[u64] eff [Ffi[PerfSys]] {
+        if !self.observing {
+            return Option::None;
+        }
+        let edge = perf_begin_edge(in self.group);
+        if edge.status != WINDOW_OK {
+            self.fault = Fault { phase: PHASE_BEFORE, status: edge.status, errno: edge.errno };
+            return Option::Some(OBSERVER_ERROR);
+        }
+        self.start = edge.read;
+        Option::None
+    }
+
+    fn invoke(inout self, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
+        call(inout self, arm)
+    }
+
+    fn after_window(inout self, completion: Completion) -> Option[u64] eff [Ffi[PerfSys]] {
+        if !self.observing {
+            return Option::None;
+        }
+        let edge = perf_end_edge(in self.group, self.start);
+        if edge.status != WINDOW_OK {
+            self.fault = Fault { phase: PHASE_AFTER, status: edge.status, errno: edge.errno };
+            return Option::Some(OBSERVER_ERROR);
+        }
+        self.cycles.push(edge.read.count0);
+        self.instructions.push(edge.read.count1);
+        self.enabled.push(edge.read.time_enabled);
+        self.running.push(edge.read.time_running);
+        Option::None
+    }
+}
+
+fn guarded(
+    inout images: Images,
+    config: Config
+) -> Measurement eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
+    handle Fail[PortError] in {
+        match run_abba(inout images, config) {
+            Result::Ok(report) => Measurement::Timed(report),
+            Result::Err(e) => Measurement::WindowFailure(e),
+        }
+    } with {
+        return value => value,
+        raise(e, _k) => Measurement::MeasurementFailure(e),
+    }
+}
+
+// A/B/B/A totals of one counter over the measured epochs: windows 0+3
+// against 1+2, over twice the window's operations (`aggregate_pairs`).
+fn fold_values(
+    in values: Slice[u64],
+    warmup: u64,
+    epochs: u64,
+    operations: u64,
+    inout pairs: ChunkSeq[Sample]
+) eff [Fail[PortError]] {
+    for epoch in 0..epochs {
+        let at = wrapping_mul(wrapping_add(warmup, epoch), WINDOWS_PER_EPOCH);
+        pairs.push(fold_epoch(
+            values.try_get(at).unwrap_or(0),
+            values.try_get(wrapping_add(at, FIRST_CANDIDATE)).unwrap_or(0),
+            values.try_get(wrapping_add(at, SECOND_CANDIDATE)).unwrap_or(0),
+            values.try_get(wrapping_add(at, LAST_WINDOW)).unwrap_or(0),
+            operations
+        ));
+    }
+}
+
+fn fold_guarded(
+    in values: Slice[u64],
+    warmup: u64,
+    epochs: u64,
+    operations: u64,
+    inout pairs: ChunkSeq[Sample]
+) -> Option[PortError] {
+    handle Fail[PortError] in {
+        fold_values(in values, warmup, epochs, operations, inout pairs);
+        let none: Option[PortError] = Option::None;
+        none
+    } with {
+        return value => value,
+        raise(e, _k) => Option::Some(e),
+    }
+}
+
+fn observed_new() -> Observed {
+    Observed {
+        cycles: ChunkSeq::new[u64](),
+        instructions: ChunkSeq::new[u64](),
+        enabled: ChunkSeq::new[u64](),
+        running: ChunkSeq::new[u64](),
+        cycle_pairs: ChunkSeq::new[Sample](),
+        instruction_pairs: ChunkSeq::new[Sample](),
+        fault: Fault { phase: PHASE_NONE, status: WINDOW_OK, errno: 0 },
+        pair_error: Option::None
+    }
+}
+
+fn unmeasured_group() -> PerfGroup {
+    PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 }
+}
+
+fn zero_read() -> GroupRead {
+    GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 }
+}
+
+// Time, and with `observing` the group counters of `group` around every
+// window. The caller owns the group (and closes it), and must also check both
+// close results before publishing a successful report. No allocation or SIMD
+// evidence is inferred here.
+pub fn measure_observed(
+    sink left: Kernel,
+    sink right: Kernel,
+    config: Config,
+    observing: bool,
+    group: PerfGroup
+) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
+    let left_prior = run_count(in left);
+    let right_prior = run_count(in right);
+    let mut images = Images {
+        left: left,
+        right: right,
+        baseline: Option::None,
+        candidate: Option::None,
+        error: Option::None,
+        observing: observing,
+        group: group,
+        start: zero_read(),
+        cycles: ChunkSeq::new[u64](),
+        instructions: ChunkSeq::new[u64](),
+        enabled: ChunkSeq::new[u64](),
+        running: ChunkSeq::new[u64](),
+        fault: Fault { phase: PHASE_NONE, status: WINDOW_OK, errno: 0 }
+    };
+    let measurement = guarded(inout images, config);
+    let Images {
+        left,
+        right,
+        baseline,
+        candidate,
+        error,
+        observing: _,
+        group: _,
+        start: _,
+        cycles,
+        instructions,
+        enabled,
+        running,
+        fault
+    } = images;
+    let a = finish(sink left, baseline, left_prior);
+    let b = finish(sink right, candidate, right_prior);
+    let mut observed = observed_new();
+    observed.fault = fault;
+    let measured = match measurement {
+        Measurement::Timed(_) => true,
+        _ => false,
+    };
+    if observing && measured && fault.phase == PHASE_NONE {
+        let warmup = widen_u64(config.warmup_epochs);
+        let epochs = widen_u64(config.epochs);
+        let operations = widen_u64(config.operations_per_window);
+        let mut failed = fold_guarded(
+            in cycles.as_slice(),
+            warmup,
+            epochs,
+            operations,
+            inout observed.cycle_pairs
+        );
+        if let Option::None = failed {
+            failed = fold_guarded(
+                in instructions.as_slice(),
+                warmup,
+                epochs,
+                operations,
+                inout observed.instruction_pairs
+            );
+        }
+        observed.pair_error = failed;
+    }
+    observed.cycles = cycles;
+    observed.instructions = instructions;
+    observed.enabled = enabled;
+    observed.running = running;
+    Evidence {
+        measurement: measurement,
+        baseline: a,
+        candidate: b,
+        error: error,
+        observed: observed
+    }
+}
+
 // Time only. The caller must also check both close results before publishing
 // a successful report. No PMU or allocation evidence is inferred here.
 pub fn measure(
     sink left: Kernel,
     sink right: Kernel,
     config: Config
-) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess]] {
-    let left_prior = run_count(in left);
-    let right_prior = run_count(in right);
-    let pair = Images {
-        left: left,
-        right: right,
-        baseline: Option::None,
-        candidate: Option::None,
-        error: Option::None
-    };
-    handle WindowHost state images = pair in {
-        handle Fail[PortError] in {
-            match run_abba(config) {
-                Result::Ok(report) => Measurement::Timed(report),
-                Result::Err(e) => Measurement::WindowFailure(e),
-            }
-        } with {
-            return value => value,
-            raise(e, _k) => Measurement::MeasurementFailure(e),
-        }
-    } with {
-        return (measurement, images) => {
-            let Images { left, right, baseline, candidate, error } = images;
-            let a = finish(sink left, baseline, left_prior);
-            let b = finish(sink right, candidate, right_prior);
-            Evidence { measurement: measurement, baseline: a, candidate: b, error: error }
-        },
-        now(images, k) => k(monotonic_nanos(), sink images),
-        before_window(_inv, _count, images, k) => k(Option::None, sink images),
-        invoke(arm, images, k) => {
-            let mut pair = images;
-            let failed = call(inout pair, arm);
-            k(failed, sink pair)
-        },
-        after_window(_done, images, k) => k(Option::None, sink images),
-    }
+) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
+    measure_observed(sink left, sink right, config, false, unmeasured_group())
 }

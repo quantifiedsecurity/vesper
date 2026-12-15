@@ -1,0 +1,350 @@
+// The report of an unobserved timed run (crates/vesper-tools/src/bench.rs
+// `measure`, the branch without `--pmu`, `--pmu-events` and
+// `--expect-zero-alloc`): the paired epochs of `run_abba`, their analysis
+// and the document and text built from them.
+use @vesper/bench::{
+    AnalysisOut, BpBounds, Decision, PortError, Sample, analyze_pairs, regression_bp_bounds
+};
+use @vesper/bench-time::{Observed};
+use @vesper/tool-bench-kit::{Report};
+use @vesper/tool-bench-kit::options::{Metric, Options};
+use @vesper/tool-bench-kit::step_report::{signed};
+use @vesper/tool-kit::push_decimal;
+use @vesper/tool-kit::json_out::{
+    JsonOut, begin_object, end_object, json_out, key, string, string_bytes, unsigned
+};
+use self::errors::port_error_text;
+use self::observed::{observed_consistent, write_pmu};
+use self::pmu::provider_name;
+use self::report::{
+    RankSource, decimal_string, decision_name, metric_name, metric_unit, signed_rank_report,
+    write_analysis, write_pairs
+};
+use self::{Outcome, add_failure, set_failure};
+
+const SCHEMA: Str = "vesper.bench/1";
+const TIME_PROVIDER: Str = "std::time::Instant";
+const UNAVAILABLE: Str = "unavailable";
+const SCOPE: Str = "unoptimized finite scalar JIT kernels; measured windows include Rust dispatch/loop/output storage; no hard deadline or sandbox guarantee";
+const DISPATCH_NOTE: Str = "includes Rust/JIT dispatch and storage overhead; compilation/setup are outside windows\n";
+const GATE_REGRESSION: Str = "benchmark confidence gate detected a regression";
+const GATE_INCONCLUSIVE: Str = "benchmark confidence gate is inconclusive";
+const AVAILABLE: Str = "available";
+const PMU_NOTE: Str = "; hardware counts include clock/dispatch/observer boundary overhead; availability supplies no allocation/SIMD evidence\n";
+
+// What the compiler's answer says of one kernel (`jit` in the report).
+pub copy struct KernelStats {
+    pub modules: u64,
+    pub compilations: u64,
+    pub defined_functions: u64,
+    pub entries: u64,
+    pub max_entry_work: u64
+}
+
+// One arm of the comparison as the report names it. `path` is the JSON
+// string of the source (`git:REV` for a committed baseline).
+pub struct ArmInfo {
+    pub path: ChunkSeq[u8],
+    pub entry: ChunkSeq[u8],
+    pub source_blake3: ChunkSeq[u8],
+    pub stats: KernelStats
+}
+
+// What the static arms (`--compare`, `--asm`, `--expect-vectorized`) add to
+// every report shape, already rendered: the JSON objects, the listing text
+// and the failure of `--expect-vectorized`. Empty means not asked.
+pub struct Extras {
+    pub cas: ChunkSeq[u8],
+    pub vectorization_status: ChunkSeq[u8],
+    pub vectorization: ChunkSeq[u8],
+    pub asm: ChunkSeq[u8],
+    pub listing: ChunkSeq[u8],
+    pub vector_failure: ChunkSeq[u8]
+}
+
+pub fn extras_new() -> Extras {
+    Extras {
+        cas: ChunkSeq::new[u8](),
+        vectorization_status: ChunkSeq::new[u8](),
+        vectorization: ChunkSeq::new[u8](),
+        asm: ChunkSeq::new[u8](),
+        listing: ChunkSeq::new[u8](),
+        vector_failure: ChunkSeq::new[u8]()
+    }
+}
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+enum Analysed {
+    Done(AnalysisOut),
+    AnalysisFailed(PortError)
+}
+
+fn analyse(in pairs: Slice[Sample], threshold: i64) -> Analysed {
+    handle Fail[PortError] in {
+        Analysed::Done(analyze_pairs(in pairs, threshold))
+    } with {
+        return v => v,
+        raise(e, _k) => Analysed::AnalysisFailed(e),
+    }
+}
+
+// `Options::threshold` as the analysis takes it: 0 without a gate.
+fn gate_threshold(in o: Options) -> i64 {
+    if o.has_threshold { o.threshold } else { 0 }
+}
+
+// "measured" without a threshold, else the gate's decision.
+fn status_name(has_threshold: bool, decision: Decision) -> Str {
+    if !has_threshold {
+        return "measured";
+    }
+    match decision {
+        Decision::Pass => "passed",
+        Decision::Regression => "regression",
+        Decision::Inconclusive => "inconclusive",
+    }
+}
+
+// `jit` of the report.
+fn write_jit(inout w: JsonOut, in info: ArmInfo, runs: u64) {
+    begin_object(inout w);
+    key(inout w, in "compilations");
+    unsigned(inout w, info.stats.compilations);
+    key(inout w, in "defined_functions");
+    unsigned(inout w, info.stats.defined_functions);
+    key(inout w, in "entries");
+    unsigned(inout w, info.stats.entries);
+    key(inout w, in "max_entry_work");
+    unsigned(inout w, info.stats.max_entry_work);
+    key(inout w, in "modules");
+    unsigned(inout w, info.stats.modules);
+    key(inout w, in "runs");
+    unsigned(inout w, runs);
+    end_object(inout w);
+}
+
+// `{"candidate": ...}` and `{"baseline": ...}`: the CAS record, when there
+// is one, goes inside the baseline.
+fn write_arm(inout w: JsonOut, in info: ArmInfo, runs: u64, in cas: Slice[u8]) {
+    begin_object(inout w);
+    if cas.len() != 0 {
+        key(inout w, in "cas");
+        w.bytes.extend(in cas);
+    }
+    key(inout w, in "entry");
+    string_bytes(inout w, in info.entry.as_slice());
+    key(inout w, in "jit");
+    write_jit(inout w, in info, runs);
+    key(inout w, in "path");
+    string_bytes(inout w, in info.path.as_slice());
+    key(inout w, in "source_blake3");
+    string_bytes(inout w, in info.source_blake3.as_slice());
+    end_object(inout w);
+}
+
+// `evidence.vectorization`: the candidate's status when listings were asked.
+pub fn write_vectorization_status(inout w: JsonOut, in extras: Extras) {
+    if extras.vectorization_status.len() != 0 {
+        string_bytes(inout w, in extras.vectorization_status.as_slice());
+    } else {
+        string(inout w, in UNAVAILABLE);
+    }
+}
+
+// `asm` of a report, when asked.
+pub fn write_asm_member(inout w: JsonOut, in extras: Extras) {
+    if extras.asm.len() != 0 {
+        key(inout w, in "asm");
+        w.bytes.extend(in extras.asm.as_slice());
+    }
+}
+
+// `vectorization` of a report, when listings were asked.
+pub fn write_vectorization_member(inout w: JsonOut, in extras: Extras) {
+    if extras.vectorization.len() != 0 {
+        key(inout w, in "vectorization");
+        w.bytes.extend(in extras.vectorization.as_slice());
+    }
+}
+
+// The listing text and the `--expect-vectorized` failure after a report.
+pub fn attach_listing(inout outcome: Outcome, in extras: Extras) {
+    outcome.text.extend(in extras.listing.as_slice());
+    if extras.vector_failure.len() != 0 {
+        add_failure(inout outcome, in extras.vector_failure.as_slice());
+    }
+}
+
+fn write_evidence(inout w: JsonOut, hardware: bool, in extras: Extras) {
+    begin_object(inout w);
+    key(inout w, in "hardware_pmu");
+    if hardware {
+        string(inout w, in AVAILABLE);
+    } else {
+        string(inout w, in UNAVAILABLE);
+    }
+    key(inout w, in "vectorization");
+    write_vectorization_status(inout w, in extras);
+    key(inout w, in "zero_allocation");
+    string(inout w, in UNAVAILABLE);
+    end_object(inout w);
+}
+
+// The report of `report` (the measured epochs of one `run_abba`): `outcome`
+// gets the document and the text, and the confidence gate's failure. An
+// analysis error is the tool's error, in `error`.
+pub fn time_outcome(
+    in o: Options,
+    in baseline: ArmInfo,
+    baseline_runs: u64,
+    in candidate: ArmInfo,
+    candidate_runs: u64,
+    in baseline_label: Slice[u8],
+    in report: Report,
+    in observed: Observed,
+    in extras: Extras,
+    inout outcome: Outcome,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let metric = o.metric;
+    let counted = o.pmu;
+    if counted && !observed_consistent(in o, in report, in observed, inout error) {
+        return false;
+    }
+    let selected = match metric {
+        Metric::MetricTime => report.pairs.as_slice(),
+        Metric::MetricCycles => observed.cycle_pairs.as_slice(),
+        Metric::MetricInstructions => observed.instruction_pairs.as_slice(),
+    };
+    let threshold = gate_threshold(in o);
+    let analysis = match analyse(in selected, threshold) {
+        Analysed::Done(a) => a,
+        Analysed::AnalysisFailed(e) => {
+            port_error_text(e, inout error);
+            return false;
+        },
+    };
+    let status = status_name(o.has_threshold, analysis.decision);
+    let median = regression_bp_bounds(analysis.median_upper);
+    let mut w = json_out(false);
+    begin_object(inout w);
+    key(inout w, in "analysis");
+    write_analysis(inout w, in analysis, o.has_threshold, threshold, metric);
+    write_asm_member(inout w, in extras);
+    key(inout w, in "baseline");
+    write_arm(inout w, in baseline, baseline_runs, in extras.cas.as_slice());
+    key(inout w, in "body_calls");
+    unsigned(inout w, widen_u64(report.calls));
+    key(inout w, in "candidate");
+    write_arm(inout w, in candidate, candidate_runs, in ChunkSeq::new[u8]().as_slice());
+    if counted {
+        key(inout w, in "clock");
+        begin_object(inout w);
+        key(inout w, in "elapsed_run_ns");
+        decimal_string(inout w, report.elapsed);
+        key(inout w, in "pairs");
+        write_pairs(inout w, in report.pairs.as_slice(), Metric::MetricTime);
+        key(inout w, in "provider");
+        string(inout w, in TIME_PROVIDER);
+        key(inout w, in "unit");
+        string(inout w, in metric_unit(Metric::MetricTime));
+        end_object(inout w);
+    }
+    key(inout w, in "config");
+    begin_object(inout w);
+    key(inout w, in "epochs");
+    unsigned(inout w, o.epochs);
+    key(inout w, in "operations_per_window");
+    unsigned(inout w, o.iterations);
+    key(inout w, in "warmup_epochs");
+    unsigned(inout w, o.warmup);
+    end_object(inout w);
+    if !counted || metric == Metric::MetricTime {
+        key(inout w, in "elapsed_run_ns");
+        decimal_string(inout w, report.elapsed);
+    }
+    key(inout w, in "evidence");
+    write_evidence(inout w, counted, in extras);
+    key(inout w, in "metric");
+    string(inout w, in metric_name(metric));
+    key(inout w, in "pairs");
+    write_pairs(inout w, in selected, metric);
+    if counted {
+        key(inout w, in "pmu");
+        write_pmu(inout w, o.provider, in report, in observed);
+    }
+    key(inout w, in "provider");
+    if metric == Metric::MetricTime {
+        string(inout w, in TIME_PROVIDER);
+    } else {
+        string(inout w, in provider_name(o.provider));
+    }
+    key(inout w, in "schema");
+    string(inout w, in SCHEMA);
+    key(inout w, in "scope");
+    string(inout w, in SCOPE);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut rank_json = json_out(false);
+    if o.signed_rank {
+        signed_rank_report(
+            in selected,
+            metric,
+            RankSource::RankEpochs,
+            inout rank_json,
+            inout text
+        );
+        key(inout w, in "signed_rank");
+        w.bytes.extend(in rank_json.bytes.as_slice());
+    }
+    key(inout w, in "status");
+    string(inout w, in status);
+    key(inout w, in "unit");
+    string(inout w, in metric_unit(metric));
+    write_vectorization_member(inout w, in extras);
+    end_object(inout w);
+    // The summary comes before the signed-rank lines.
+    let mut summary: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    summary.extend(in o.path.as_slice());
+    put(inout summary, in " vs ");
+    summary.extend(in baseline_label);
+    put(inout summary, in ": ");
+    push_decimal(inout summary, widen_u64(report.pairs.len()));
+    put(inout summary, in " paired epochs, ");
+    push_decimal(inout summary, widen_u64(report.calls));
+    put(inout summary, in " body calls, provider ");
+    if metric == Metric::MetricTime {
+        put(inout summary, in TIME_PROVIDER);
+    } else {
+        put(inout summary, in provider_name(o.provider));
+    }
+    put(inout summary, in " (");
+    put(inout summary, in metric_unit(metric));
+    put(inout summary, in ")\nmedian upper ratio: ");
+    signed(inout summary, median.floor);
+    put(inout summary, in "..");
+    signed(inout summary, median.ceil);
+    put(inout summary, in " basis points; ");
+    put(inout summary, in status);
+    put(inout summary, in "\n");
+    put(inout summary, in DISPATCH_NOTE);
+    if counted {
+        put(inout summary, in "PMU: ");
+        put(inout summary, in provider_name(o.provider));
+        put(inout summary, in PMU_NOTE);
+    }
+    outcome.data.extend(in w.bytes.as_slice());
+    outcome.text.extend(in summary.as_slice());
+    outcome.text.extend(in text.as_slice());
+    if o.has_threshold {
+        match analysis.decision {
+            Decision::Pass => (),
+            Decision::Regression => set_failure(inout outcome, in GATE_REGRESSION.as_bytes()),
+            Decision::Inconclusive => set_failure(inout outcome, in GATE_INCONCLUSIVE.as_bytes()),
+        };
+    }
+    attach_listing(inout outcome, in extras);
+    true
+}

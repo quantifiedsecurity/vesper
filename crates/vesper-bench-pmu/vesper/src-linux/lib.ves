@@ -584,6 +584,48 @@ pub fn group_window(before: GroupRead, after: GroupRead) -> GroupRead {
     }
 }
 
+// Why a group window was not usable: the Rust crate's `Unavailable` for it
+// (crates/vesper-bench-pmu/src/linux.rs `delta`, `decode`, `control`).
+pub const WINDOW_OK: u32 = 0;
+// read(2) failed: OS error, "group read".
+pub const WINDOW_READ_OS: u32 = 1;
+// Not exactly 56 bytes: InvalidRead, "group read length".
+pub const WINDOW_READ_LENGTH: u32 = 2;
+// InvalidMetadata, "group read metadata".
+pub const WINDOW_READ_METADATA: u32 = 3;
+// InvalidMetadata, "group event IDs".
+pub const WINDOW_READ_IDS: u32 = 4;
+// ioctl(ENABLE) failed: OS error, "group enable".
+pub const WINDOW_ENABLE: u32 = 5;
+// ioctl(DISABLE) failed: OS error, "group disable".
+pub const WINDOW_DISABLE: u32 = 6;
+// A count went backwards: CounterRegression, "counter delta".
+pub const WINDOW_REGRESSION: u32 = 7;
+// Enabled and running time differ: NotFullyScheduled, "window enabled/running".
+pub const WINDOW_NOT_SCHEDULED: u32 = 8;
+// No cycles or no instructions: NoEvents, "window hardware events".
+pub const WINDOW_NO_EVENTS: u32 = 9;
+
+// `delta`'s checks on two decoded reads, in the Rust crate's order.
+pub fn group_window_status(before: GroupRead, after: GroupRead) -> u32 {
+    if after.count0 < before.count0
+        || after.count1 < before.count1
+        || after.time_enabled < before.time_enabled
+        || after.time_running < before.time_running
+    {
+        return WINDOW_REGRESSION;
+    }
+    let enabled = wrapping_sub(after.time_enabled, before.time_enabled);
+    let running = wrapping_sub(after.time_running, before.time_running);
+    if enabled == 0 || enabled != running {
+        return WINDOW_NOT_SCHEDULED;
+    }
+    if after.count0 == before.count0 || after.count1 == before.count1 {
+        return WINDOW_NO_EVENTS;
+    }
+    WINDOW_OK
+}
+
 pub fn decode_group_read2(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
     if buf.len() != PAIR_READ_BYTES || id0 == 0 || id1 == 0 || id0 == id1 {
         return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
@@ -674,17 +716,32 @@ pub copy struct PerfGroup {
     pub last_errno: u32,
 }
 
+// The `perf_event_attr` ABI: its size (PERF_ATTR_SIZE_VER1) and the flag bits
+// the counters set (disabled, pinned, exclude_kernel, exclude_hv).
+const PERF_ATTR_SIZE: u32 = 64;
+const PERF_FLAG_DISABLED: u64 = 1;
+const PERF_FLAG_PINNED: u64 = 4;
+const PERF_FLAG_EXCLUDE_KERNEL: u64 = 32;
+const PERF_FLAG_EXCLUDE_HV: u64 = 64;
+const PERF_USER_ONLY: u64 = PERF_FLAG_EXCLUDE_KERNEL | PERF_FLAG_EXCLUDE_HV;
+// The flags `perf_event_open(2)` takes: PERF_FLAG_FD_CLOEXEC.
+const PERF_OPEN_FLAGS: u64 = 8;
+// READ_FORMAT_TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING | ID | GROUP.
+const PERF_GROUP_READ_FORMAT: u64 = 15;
+
 fn make_perf_attr(event_type: u32, config: u64, is_leader: bool) -> PerfEventAttr {
-    // READ_FORMAT = 1|2|4|8 = 15 (enabled, running, ID, GROUP)
-    // flags: exclude_kernel(1<<5)=32 | exclude_hv(1<<6)=64; leader adds disabled(1) | pinned(1<<2)=4
-    let flags: u64 = if is_leader { 101 } else { 96 };
+    let flags: u64 = if is_leader {
+        PERF_USER_ONLY | PERF_FLAG_DISABLED | PERF_FLAG_PINNED
+    } else {
+        PERF_USER_ONLY
+    };
     PerfEventAttr {
         event_type: event_type,
-        size: 64,
+        size: PERF_ATTR_SIZE,
         config: config,
         sample_period: 0,
         sample_type: 0,
-        read_format: 15,
+        read_format: PERF_GROUP_READ_FORMAT,
         flags: flags,
         wakeup_events: 0,
         bp_type: 0,
@@ -692,41 +749,188 @@ fn make_perf_attr(event_type: u32, config: u64, is_leader: bool) -> PerfEventAtt
     }
 }
 
-pub fn perf_group_open(sys_perf_event_open: i64) -> Option[PerfGroup] eff [Ffi[PerfSys]] {
+// Where `perf_group_open_detail` stopped: the operation the Rust crate names
+// in `Unavailable`, with the kernel's errno for the system calls.
+pub const PERF_OP_NONE: u32 = 0;
+pub const PERF_OP_OPEN: u32 = 1;
+pub const PERF_OP_EVENT_ID: u32 = 2;
+pub const PERF_OP_ZERO_ID: u32 = 3;
+pub const PERF_OP_DUPLICATE_IDS: u32 = 4;
+pub const PERF_OP_UNSUPPORTED: u32 = 5;
+pub const PERF_OP_DUPLICATE_EVENT_IDS: u32 = 6;
+
+pub copy struct PerfOpen {
+    pub ok: bool,
+    pub group: PerfGroup,
+    pub operation: u32,
+    pub errno: u32,
+}
+
+fn no_group() -> PerfGroup {
+    PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 }
+}
+
+fn open_failed(operation: u32, errno: u32) -> PerfOpen {
+    PerfOpen { ok: false, group: no_group(), operation: operation, errno: errno }
+}
+
+pub fn perf_group_open_detail(sys_perf_event_open: i64) -> PerfOpen eff [Ffi[PerfSys]] {
     let leader_attr = make_perf_attr(0, 0, true);
-    let (fd0, _) = PerfSys::perf_open_syscall(sys_perf_event_open, in leader_attr, 0, -1, -1, 8);
+    let (fd0, e0) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in leader_attr,
+        0,
+        -1,
+        -1,
+        PERF_OPEN_FLAGS
+    );
     if fd0 < 0 {
-        return Option::None;
+        return open_failed(PERF_OP_OPEN, e0);
     }
     let lfd = wrapping_i32(fd0);
     let member_attr = make_perf_attr(0, 1, false);
-    let (fd1, _) = PerfSys::perf_open_syscall(sys_perf_event_open, in member_attr, 0, -1, lfd, 8);
+    let (fd1, e1) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in member_attr,
+        0,
+        -1,
+        lfd,
+        PERF_OPEN_FLAGS
+    );
     if fd1 < 0 {
         let _ = PerfSys::close(lfd);
-        return Option::None;
+        return open_failed(PERF_OP_OPEN, e1);
     }
     let mfd = wrapping_i32(fd1);
     let mut id0: u64 = 0;
-    let (r0, _) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
+    let (r0, e2) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
     if r0 != 0 {
         let _ = PerfSys::close(mfd);
         let _ = PerfSys::close(lfd);
-        return Option::None;
+        return open_failed(PERF_OP_EVENT_ID, e2);
     }
-    let mut id1: u64 = 0;
-    let (r1, _) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
-    if r1 != 0 || id0 == 0 || id1 == 0 || id0 == id1 {
+    if id0 == 0 {
         let _ = PerfSys::close(mfd);
         let _ = PerfSys::close(lfd);
-        return Option::None;
+        return open_failed(PERF_OP_ZERO_ID, 0);
     }
-    Option::Some(PerfGroup {
-        leader_fd: lfd,
-        member_fd: mfd,
-        id0: id0,
-        id1: id1,
-        last_errno: 0,
-    })
+    let mut id1: u64 = 0;
+    let (r1, e3) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
+    if r1 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e3);
+    }
+    if id1 == 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_ZERO_ID, 0);
+    }
+    if id0 == id1 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_DUPLICATE_IDS, 0);
+    }
+    PerfOpen {
+        ok: true,
+        group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0: id0, id1: id1, last_errno: 0 },
+        operation: PERF_OP_NONE,
+        errno: 0,
+    }
+}
+
+pub fn perf_group_open(sys_perf_event_open: i64) -> Option[PerfGroup] eff [Ffi[PerfSys]] {
+    let opened = perf_group_open_detail(sys_perf_event_open);
+    if opened.ok {
+        Option::Some(opened.group)
+    } else {
+        Option::None
+    }
+}
+
+// The RDPMC provider's pair: no read format, user-only, the leader pinned,
+// `config1` asking for user-space counter access on AArch64.
+fn make_rdpmc_attr(config: u64, is_leader: bool, config1: u64) -> PerfEventAttr {
+    let flags: u64 = if is_leader {
+        PERF_USER_ONLY | PERF_FLAG_PINNED
+    } else {
+        PERF_USER_ONLY
+    };
+    PerfEventAttr {
+        event_type: 0,
+        size: PERF_ATTR_SIZE,
+        config: config,
+        sample_period: 0,
+        sample_type: 0,
+        read_format: 0,
+        flags: flags,
+        wakeup_events: 0,
+        bp_type: 0,
+        bp_addr: config1,
+    }
+}
+
+pub fn perf_rdpmc_open_detail(
+    sys_perf_event_open: i64,
+    config1: u64
+) -> PerfOpen eff [Ffi[PerfSys]] {
+    let leader_attr = make_rdpmc_attr(0, true, config1);
+    let (fd0, e0) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in leader_attr,
+        0,
+        -1,
+        -1,
+        PERF_OPEN_FLAGS
+    );
+    if fd0 < 0 {
+        return open_failed(PERF_OP_OPEN, e0);
+    }
+    let lfd = wrapping_i32(fd0);
+    let member_attr = make_rdpmc_attr(1, false, config1);
+    let (fd1, e1) = PerfSys::perf_open_syscall(
+        sys_perf_event_open,
+        in member_attr,
+        0,
+        -1,
+        lfd,
+        PERF_OPEN_FLAGS
+    );
+    if fd1 < 0 {
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_OPEN, e1);
+    }
+    let mfd = wrapping_i32(fd1);
+    let mut id0: u64 = 0;
+    let (r0, e2) = PerfSys::ioctl_u64(lfd, PerfSys::PERF_IOC_ID, inout id0);
+    if r0 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e2);
+    }
+    let mut id1: u64 = 0;
+    let (r1, e3) = PerfSys::ioctl_u64(mfd, PerfSys::PERF_IOC_ID, inout id1);
+    if r1 != 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_EVENT_ID, e3);
+    }
+    if id0 == 0 || id1 == 0 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_ZERO_ID, 0);
+    }
+    if id0 == id1 {
+        let _ = PerfSys::close(mfd);
+        let _ = PerfSys::close(lfd);
+        return open_failed(PERF_OP_DUPLICATE_EVENT_IDS, 0);
+    }
+    PerfOpen {
+        ok: true,
+        group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0: id0, id1: id1, last_errno: 0 },
+        operation: PERF_OP_NONE,
+        errno: 0,
+    }
 }
 
 pub fn perf_group_enable(in g: PerfGroup) -> bool eff [Ffi[PerfSys]] {
@@ -775,6 +979,108 @@ pub fn perf_end_window(in g: PerfGroup, before: GroupRead) -> GroupRead eff [Ffi
     group_window(before, after)
 }
 
+// One edge of a window: the group's cumulative read before the body, or the
+// window's counts after it. `status` is a WINDOW_* code and `errno` the
+// kernel's for the OS errors.
+pub copy struct GroupEdge {
+    pub read: GroupRead,
+    pub status: u32,
+    pub errno: u32,
+}
+
+const READ_BUFFER_BYTES: u64 = 64;
+
+fn edge_failed(status: u32, errno: u32) -> GroupEdge {
+    GroupEdge { read: unavailable_group(), status: status, errno: errno }
+}
+
+// The Rust crate's `decode`: why a read of the group is not usable.
+fn read_status(in buf: Slice[u8], id0: u64, id1: u64) -> u32 {
+    let nr = read_u64_le(in buf, 0);
+    let enabled = read_u64_le(in buf, ENABLED_OFFSET);
+    let running = read_u64_le(in buf, RUNNING_OFFSET);
+    if nr != EVENT_PAIR || id0 == 0 || id1 == 0 || id0 == id1 || running > enabled {
+        return WINDOW_READ_METADATA;
+    }
+    let id_a = read_u64_le(in buf, FIRST_ID_OFFSET);
+    let id_b = read_u64_le(in buf, SECOND_ID_OFFSET);
+    if (id_a == id0 && id_b == id1) || (id_a == id1 && id_b == id0) {
+        WINDOW_OK
+    } else {
+        WINDOW_READ_IDS
+    }
+}
+
+fn read_group_edge(in g: PerfGroup) -> GroupEdge eff [Ffi[PerfSys]] {
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(READ_BUFFER_BYTES, 0);
+    let (n, e) = PerfSys::read(g.leader_fd, inout buf.as_slice_mut());
+    if n < 0 {
+        return edge_failed(WINDOW_READ_OS, e);
+    }
+    if n != wrapping_i64(PAIR_READ_BYTES) {
+        return edge_failed(WINDOW_READ_LENGTH, 0);
+    }
+    let bytes = buf.as_slice();
+    let status = read_status(in bytes[0..PAIR_READ_BYTES], g.id0, g.id1);
+    if status != WINDOW_OK {
+        return edge_failed(status, 0);
+    }
+    GroupEdge {
+        read: decode_group_read2(in bytes[0..PAIR_READ_BYTES], g.id0, g.id1),
+        status: WINDOW_OK,
+        errno: 0
+    }
+}
+
+// Before a window: the disabled group's read, then enable.
+pub fn perf_begin_edge(in g: PerfGroup) -> GroupEdge eff [Ffi[PerfSys]] {
+    let edge = read_group_edge(in g);
+    if edge.status != WINDOW_OK {
+        return edge;
+    }
+    let (r, e) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_ENABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP
+    );
+    if r != 0 {
+        return edge_failed(WINDOW_ENABLE, e);
+    }
+    edge
+}
+
+// After a window: disable, read, and the counts since `before`.
+pub fn perf_end_edge(in g: PerfGroup, before: GroupRead) -> GroupEdge eff [Ffi[PerfSys]] {
+    let (r, e) = PerfSys::ioctl(
+        g.leader_fd,
+        PerfSys::PERF_IOC_DISABLE,
+        PerfSys::PERF_IOC_FLAG_GROUP
+    );
+    if r != 0 {
+        return edge_failed(WINDOW_DISABLE, e);
+    }
+    let after = read_group_edge(in g);
+    if after.status != WINDOW_OK {
+        return after;
+    }
+    let status = group_window_status(before, after.read);
+    if status != WINDOW_OK {
+        return edge_failed(status, 0);
+    }
+    GroupEdge {
+        read: GroupRead {
+            ok: true,
+            count0: wrapping_sub(after.read.count0, before.count0),
+            count1: wrapping_sub(after.read.count1, before.count1),
+            time_enabled: wrapping_sub(after.read.time_enabled, before.time_enabled),
+            time_running: wrapping_sub(after.read.time_running, before.time_running)
+        },
+        status: WINDOW_OK,
+        errno: 0
+    }
+}
+
 pub fn perf_group_close(g: PerfGroup) eff [Ffi[PerfSys]] {
     let _ = PerfSys::close(g.member_fd);
     let _ = PerfSys::close(g.leader_fd);
@@ -791,4 +1097,9 @@ pub fn perf_page_close(sink p: PerfPage) eff [Ffi[PerfSys]] {
 
 pub fn perf_page_read_seqlock(in p: PerfPage, raw_pmc: u64, is_aarch64: bool) -> PageReading {
     read_perf_page_once(in p.data.as_slice(), raw_pmc, is_aarch64)
+}
+
+// Whether this build of the library reaches the Linux perf interface.
+pub fn perf_linux() -> bool {
+    true
 }

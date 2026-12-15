@@ -1,0 +1,399 @@
+// serde_json's `Value` round trip: a JSON document re-written compact with
+// every object's keys sorted and every string escaped as serde_json does.
+// `--asm` embeds the compiler's listing data this way, as the Rust tool parses
+// the answer into a `Value` and prints it again.
+use @vesper/tool-kit::json_out::{json_out, string_bytes};
+
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const OPEN_BRACE: u8 = 123;
+pub const CLOSE_BRACE: u8 = 125;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const SOLIDUS: u8 = 47;
+const LETTER_B: u8 = 98;
+const LETTER_F: u8 = 102;
+const LETTER_N: u8 = 110;
+const LETTER_R: u8 = 114;
+const LETTER_T: u8 = 116;
+const LETTER_U: u8 = 117;
+const BACKSPACE: u8 = 8;
+const FORM_FEED: u8 = 12;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+// Bit offsets of the UTF-8 groups of a scalar.
+const SHIFT_ONE_CONTINUATION: u64 = 6;
+const SHIFT_TWO_CONTINUATIONS: u64 = 12;
+const SHIFT_THREE_CONTINUATIONS: u64 = 18;
+// A backslash and the letter after it, and a whole `\uXXXX` escape.
+const ESCAPE_LENGTH: u64 = 2;
+const UNICODE_ESCAPE_LENGTH: u64 = 6;
+// The member records: four words a member, the key's start and end then the
+// value's start and end.
+const SPAN_STRIDE: u64 = 4;
+const KEY_END_OFFSET: u64 = 1;
+const VALUE_START_OFFSET: u64 = 2;
+const VALUE_END_OFFSET: u64 = 3;
+const HEX_DIGITS: u64 = 4;
+const HEX_BASE: u64 = 16;
+const HEX_LETTER_OFFSET: u64 = 10;
+const HIGH_SURROGATE_FIRST: u64 = 55296;
+const LOW_SURROGATE_FIRST: u64 = 56320;
+const SURROGATE_END: u64 = 57344;
+const SURROGATE_SPAN: u64 = 1024;
+const ASTRAL_BASE: u64 = 65536;
+const ONE_BYTE_LIMIT: u64 = 128;
+const TWO_BYTE_LIMIT: u64 = 2048;
+const THREE_BYTE_LIMIT: u64 = 65536;
+const CONTINUATION: u64 = 128;
+const CONTINUATION_BITS: u64 = 63;
+const LEAD_TWO: u64 = 192;
+const LEAD_THREE: u64 = 224;
+const LEAD_FOUR: u64 = 240;
+const SIX_BITS: u64 = 64;
+const DEPTH_LIMIT: u64 = 128;
+// A position past every input: the failure of a step.
+const FAILED: u64 = 18446744073709551615;
+
+fn byte_at(in t: Slice[u8], pos: u64) -> u8 {
+    match t.try_get(pos) {
+        Option::Some(b) => b,
+        Option::None => 0,
+    }
+}
+
+fn skip_space(in t: Slice[u8], pos: u64) -> u64 {
+    let mut p = pos;
+    loop {
+        let b = byte_at(in t, p);
+        if p < t.len() && (b == SPACE || b == TAB || b == LINE_FEED || b == CARRIAGE_RETURN) {
+            p = wrapping_add(p, 1);
+        } else {
+            break;
+        }
+    }
+    p
+}
+
+fn hex_value(b: u8) -> u64 {
+    if b >= DIGIT_ZERO && b <= DIGIT_NINE {
+        widen_u64(wrapping_sub(b, DIGIT_ZERO))
+    } else if b >= LOWER_A && b <= LETTER_F {
+        wrapping_add(widen_u64(wrapping_sub(b, LOWER_A)), HEX_LETTER_OFFSET)
+    } else if b >= UPPER_A && b <= UPPER_F {
+        wrapping_add(widen_u64(wrapping_sub(b, UPPER_A)), HEX_LETTER_OFFSET)
+    } else {
+        FAILED
+    }
+}
+
+// Four hex digits at `pos`, or FAILED.
+fn hex4(in t: Slice[u8], pos: u64) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..HEX_DIGITS {
+        let d = hex_value(byte_at(in t, wrapping_add(pos, i)));
+        if d == FAILED {
+            return FAILED;
+        }
+        n = wrapping_add(wrapping_mul(n, HEX_BASE), d);
+    }
+    n
+}
+
+fn push_scalar(inout o: ChunkSeq[u8], c: u64) {
+    if c < ONE_BYTE_LIMIT {
+        o.push(wrapping_u8(c));
+    } else if c < TWO_BYTE_LIMIT {
+        o.push(wrapping_u8(wrapping_add(LEAD_TWO, c >> SHIFT_ONE_CONTINUATION)));
+        o.push(wrapping_u8(wrapping_add(CONTINUATION, c & CONTINUATION_BITS)));
+    } else if c < THREE_BYTE_LIMIT {
+        o.push(wrapping_u8(wrapping_add(LEAD_THREE, c >> SHIFT_TWO_CONTINUATIONS)));
+        o.push(wrapping_u8(wrapping_add(
+            CONTINUATION,
+            (c >> SHIFT_ONE_CONTINUATION) & CONTINUATION_BITS
+        )));
+        o.push(wrapping_u8(wrapping_add(CONTINUATION, c & CONTINUATION_BITS)));
+    } else {
+        o.push(wrapping_u8(wrapping_add(LEAD_FOUR, c >> SHIFT_THREE_CONTINUATIONS)));
+        o.push(wrapping_u8(wrapping_add(
+            CONTINUATION,
+            (c >> SHIFT_TWO_CONTINUATIONS) & CONTINUATION_BITS
+        )));
+        o.push(wrapping_u8(wrapping_add(
+            CONTINUATION,
+            (c >> SHIFT_ONE_CONTINUATION) & CONTINUATION_BITS
+        )));
+        o.push(wrapping_u8(wrapping_add(CONTINUATION, c & CONTINUATION_BITS)));
+    }
+}
+
+// The string whose opening quote is at `pos`, decoded into `text`; the
+// position after its closing quote, or FAILED.
+fn decode_string(in t: Slice[u8], pos: u64, inout text: ChunkSeq[u8]) -> u64 {
+    let mut p = wrapping_add(pos, 1);
+    loop {
+        if p >= t.len() {
+            return FAILED;
+        }
+        let b = byte_at(in t, p);
+        if b == QUOTE {
+            return wrapping_add(p, 1);
+        }
+        if b != BACKSLASH {
+            text.push(b);
+            p = wrapping_add(p, 1);
+            continue;
+        }
+        let e = byte_at(in t, wrapping_add(p, 1));
+        p = wrapping_add(p, ESCAPE_LENGTH);
+        if e == QUOTE || e == BACKSLASH || e == SOLIDUS {
+            text.push(e);
+        } else if e == LETTER_B {
+            text.push(BACKSPACE);
+        } else if e == LETTER_F {
+            text.push(FORM_FEED);
+        } else if e == LETTER_N {
+            text.push(LINE_FEED);
+        } else if e == LETTER_R {
+            text.push(CARRIAGE_RETURN);
+        } else if e == LETTER_T {
+            text.push(TAB);
+        } else if e == LETTER_U {
+            let mut c = hex4(in t, p);
+            if c == FAILED {
+                return FAILED;
+            }
+            p = wrapping_add(p, HEX_DIGITS);
+            if c >= HIGH_SURROGATE_FIRST && c < LOW_SURROGATE_FIRST {
+                if byte_at(in t, p) != BACKSLASH || byte_at(in t, wrapping_add(p, 1)) != LETTER_U {
+                    return FAILED;
+                }
+                let low = hex4(in t, wrapping_add(p, ESCAPE_LENGTH));
+                if low == FAILED || low < LOW_SURROGATE_FIRST || low >= SURROGATE_END {
+                    return FAILED;
+                }
+                p = wrapping_add(p, UNICODE_ESCAPE_LENGTH);
+                c = wrapping_add(
+                    ASTRAL_BASE,
+                    wrapping_add(
+                        wrapping_mul(wrapping_sub(c, HIGH_SURROGATE_FIRST), SURROGATE_SPAN),
+                        wrapping_sub(low, LOW_SURROGATE_FIRST)
+                    )
+                );
+            }
+            push_scalar(inout text, c);
+        } else {
+            return FAILED;
+        }
+    }
+}
+
+fn is_delimiter(b: u8) -> bool {
+    b == COMMA
+        || b == CLOSE_BRACE
+        || b == CLOSE_BRACKET
+        || b == SPACE
+        || b == TAB
+        || b == LINE_FEED
+        || b == CARRIAGE_RETURN
+}
+
+// `a` sorts before `b` as byte strings.
+fn key_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..n {
+        let x = byte_at(in a, i);
+        let y = byte_at(in b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+// The decoded key of member `m`: spans are four words a member, the key's
+// start and end then the value's.
+fn member_key(in keys: Slice[u8], in spans: Slice[u64], m: u64) -> Slice[u8] {
+    let base = wrapping_mul(m, SPAN_STRIDE);
+    keys[
+        spans
+            .try_get(base)
+            .unwrap_or(0)..spans
+            .try_get(wrapping_add(base, KEY_END_OFFSET))
+            .unwrap_or(0)
+    ]
+}
+
+// The value at `pos` written canonically onto `o`; the position after it, or
+// FAILED.
+fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> u64 {
+    if depth > DEPTH_LIMIT {
+        return FAILED;
+    }
+    let p = skip_space(in t, pos);
+    let b = byte_at(in t, p);
+    if p >= t.len() {
+        return FAILED;
+    }
+    if b == QUOTE {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let next = decode_string(in t, p, inout text);
+        if next == FAILED {
+            return FAILED;
+        }
+        let mut w = json_out(false);
+        string_bytes(inout w, in text.as_slice());
+        o.extend(in w.bytes.as_slice());
+        return next;
+    }
+    if b == OPEN_BRACKET {
+        o.push(OPEN_BRACKET);
+        let mut q = skip_space(in t, wrapping_add(p, 1));
+        if byte_at(in t, q) == CLOSE_BRACKET {
+            o.push(CLOSE_BRACKET);
+            return wrapping_add(q, 1);
+        }
+        let mut first = true;
+        loop {
+            if !first {
+                o.push(COMMA);
+            }
+            first = false;
+            q = canon_value(in t, q, wrapping_add(depth, 1), inout o);
+            if q == FAILED {
+                return FAILED;
+            }
+            q = skip_space(in t, q);
+            let d = byte_at(in t, q);
+            q = wrapping_add(q, 1);
+            if d == CLOSE_BRACKET {
+                o.push(CLOSE_BRACKET);
+                return q;
+            }
+            if d != COMMA {
+                return FAILED;
+            }
+        }
+    }
+    if b == OPEN_BRACE {
+        // Every member as its decoded key and canonical value, then sorted.
+        let mut keys: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut values: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut q = skip_space(in t, wrapping_add(p, 1));
+        if byte_at(in t, q) == CLOSE_BRACE {
+            o.push(OPEN_BRACE);
+            o.push(CLOSE_BRACE);
+            return wrapping_add(q, 1);
+        }
+        loop {
+            q = skip_space(in t, q);
+            if byte_at(in t, q) != QUOTE {
+                return FAILED;
+            }
+            let key_start = keys.len();
+            q = decode_string(in t, q, inout keys);
+            if q == FAILED {
+                return FAILED;
+            }
+            q = skip_space(in t, q);
+            if byte_at(in t, q) != COLON {
+                return FAILED;
+            }
+            let value_start = values.len();
+            q = canon_value(in t, wrapping_add(q, 1), wrapping_add(depth, 1), inout values);
+            if q == FAILED {
+                return FAILED;
+            }
+            spans.push(key_start);
+            spans.push(keys.len());
+            spans.push(value_start);
+            spans.push(values.len());
+            q = skip_space(in t, q);
+            let d = byte_at(in t, q);
+            q = wrapping_add(q, 1);
+            if d == CLOSE_BRACE {
+                break;
+            }
+            if d != COMMA {
+                return FAILED;
+            }
+        }
+        let count = spans.len() / SPAN_STRIDE;
+        // Member `m` is written `rank` th: the members with a smaller key (or
+        // an equal one that came first) go before it.
+        o.push(OPEN_BRACE);
+        for rank in 0..count {
+            let mut chosen = 0;
+            for m in 0..count {
+                let mut before: u64 = 0;
+                let m_key = member_key(in keys.as_slice(), in spans.as_slice(), m);
+                for other in 0..count {
+                    if other == m {
+                        continue;
+                    }
+                    let o_key = member_key(in keys.as_slice(), in spans.as_slice(), other);
+                    if key_less(in o_key, in m_key)
+                        || (!key_less(in m_key, in o_key) && other < m)
+                    {
+                        before = wrapping_add(before, 1);
+                    }
+                }
+                if before == rank {
+                    chosen = m;
+                }
+            }
+            if rank != 0 {
+                o.push(COMMA);
+            }
+            let base = wrapping_mul(chosen, SPAN_STRIDE);
+            let key = member_key(in keys.as_slice(), in spans.as_slice(), chosen);
+            let value = values
+                .as_slice()[
+                    spans
+                        .try_get(wrapping_add(base, VALUE_START_OFFSET))
+                        .unwrap_or(0)..spans
+                        .try_get(wrapping_add(base, VALUE_END_OFFSET))
+                        .unwrap_or(0)
+                ];
+            let mut w = json_out(false);
+            string_bytes(inout w, in key);
+            o.extend(in w.bytes.as_slice());
+            o.push(COLON);
+            o.extend(in value);
+        }
+        o.push(CLOSE_BRACE);
+        return q;
+    }
+    // A number, `true`, `false` or `null`: copied as written.
+    let mut q = p;
+    loop {
+        if q >= t.len() || is_delimiter(byte_at(in t, q)) {
+            break;
+        }
+        o.push(byte_at(in t, q));
+        q = wrapping_add(q, 1);
+    }
+    if q == p {
+        return FAILED;
+    }
+    q
+}
+
+// The canonical text of the document `t`, or false when it is not JSON.
+pub fn canonical_json(in t: Slice[u8], inout o: ChunkSeq[u8]) -> bool {
+    let end = canon_value(in t, 0, 0, inout o);
+    if end == FAILED {
+        return false;
+    }
+    skip_space(in t, end) == t.len()
+}

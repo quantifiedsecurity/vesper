@@ -91,7 +91,7 @@ pub fn check_kernels() -> u64 eff [Ffi[BenchImage]] {
     }
 }
 
-fn experiment(kind: ReturnKind, epochs: usize) -> bool eff [Ffi[BenchImage], Ffi[StdProcess]] {
+fn experiment(kind: ReturnKind, epochs: usize) -> bool eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
     let mut baseline = match load_linked(
         in IMAGE_PATH.as_bytes(),
         in "vesper_demo_integer".as_bytes(),
@@ -178,7 +178,7 @@ fn experiment(kind: ReturnKind, epochs: usize) -> bool eff [Ffi[BenchImage], Ffi
     }
 }
 
-pub fn check_windows() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess]] {
+pub fn check_windows() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
     let kind = ReturnKind::Word(WordKind::Unsigned(Width::Bits8));
     if !experiment(kind, 2) {
         return 1;
@@ -192,7 +192,7 @@ pub fn check_windows() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess]] {
     0
 }
 
-pub fn main() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess]] {
+pub fn main() -> u64 eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
     let kernels = check_kernels();
     if kernels != 0 {
         return kernels;

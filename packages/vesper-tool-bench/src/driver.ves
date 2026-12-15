@@ -3,6 +3,9 @@
 // every line printed and every error text is what the Rust tool prints.
 use self::deterministic::deterministic;
 use @vesper/bench-compile::{Compiled, compile, discard_image, image_of};
+use @vesper/bench-run::{outcome_new};
+use @vesper/bench-run::arms::{Timed, measure_arms};
+use @vesper/bench-run::layout::{layout_parent, measure_laid_out};
 use @vesper/tool-bench-kit::options::{BENCH_HELP, Options, Parse, options_new, parse};
 use @vesper/tool-bench-kit::step_repetitions;
 use @vesper/tool-kit::{
@@ -157,6 +160,88 @@ fn compile_arm(
     }
 }
 
+// Whether the Vesper port measures this run: the Instant clock alone, with
+// no observer and no layout child.
+fn timed_only(in o: Options) -> bool {
+    !o.expect_zero_alloc && o.events.len() == 0
+}
+
+// The timed arms: both kernels measured with the Instant clock and the
+// report (`measure`). The report comes first, then the gate's failure.
+fn timed(
+    in o: Options,
+    in base: Compiled,
+    in cand: Compiled,
+    json: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[StdEnv], Ffi[PerfSys]] {
+    let mut outcome = outcome_new();
+    let ran = if o.has_layout_run {
+        measure_laid_out(
+            in o,
+            in base,
+            in cand,
+            in o.baseline.as_slice(),
+            inout outcome,
+            inout error
+        )
+    } else {
+        measure_arms(in o, in base, in cand, in o.baseline.as_slice(), inout outcome, inout error)
+    };
+    match ran {
+        Timed::TimedDone => (),
+        Timed::BaselineNotLoaded => {
+            label_arm(in BASELINE_LABEL, in o.baseline.as_slice(), inout error);
+            return EXIT_FAILED;
+        },
+        Timed::CandidateNotLoaded => {
+            label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
+            return EXIT_FAILED;
+        },
+        Timed::TimedFailed => return EXIT_FAILED,
+        Timed::ObservedNotPorted => {
+            put(inout error, in UNMEASURED);
+            return EXIT_FAILED;
+        },
+    }
+    if json {
+        r#out.extend(in outcome.data.as_slice());
+        put(inout r#out, in "\n");
+    } else {
+        r#out.extend(in outcome.text.as_slice());
+    }
+    if outcome.has_failure {
+        error.extend(in outcome.failure.as_slice());
+        return EXIT_FAILED;
+    }
+    EXIT_OK
+}
+
+// `--randomize-layout`: the children measure, this process only compares.
+fn layouts(
+    in o: Options,
+    json: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut outcome = outcome_new();
+    if !layout_parent(in o, inout outcome, inout error) {
+        return EXIT_FAILED;
+    }
+    if json {
+        r#out.extend(in outcome.data.as_slice());
+        put(inout r#out, in "\n");
+    } else {
+        r#out.extend(in outcome.text.as_slice());
+    }
+    if outcome.has_failure {
+        error.extend(in outcome.failure.as_slice());
+        return EXIT_FAILED;
+    }
+    EXIT_OK
+}
+
 // What `run` does after the options are good.
 fn execute(
     in o: Options,
@@ -164,6 +249,9 @@ fn execute(
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
+    if o.has_layouts {
+        return layouts(in o, json, inout r#out, inout error);
+    }
     let mut baseline: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_source(in o.baseline.as_slice(), inout baseline, inout error) {
         label_arm(in BASELINE_LABEL, in o.baseline.as_slice(), inout error);
@@ -174,7 +262,10 @@ fn execute(
         label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
         return EXIT_FAILED;
     }
-    if !o.deterministic || o.asm || o.expect_vectorized || o.has_compare || o.has_layouts {
+    if !timed_only(in o) && !o.deterministic
+        || o.deterministic && (o.asm || o.expect_vectorized)
+        || o.has_compare
+    {
         put(inout error, in UNMEASURED);
         return EXIT_FAILED;
     }
@@ -213,7 +304,11 @@ fn execute(
         put(inout error, in SOURCE_CHANGED);
         return EXIT_FAILED;
     }
-    let status = deterministic(in o, in base, in cand, json, inout r#out, inout error);
+    let status = if o.deterministic {
+        deterministic(in o, in base, in cand, json, inout r#out, inout error)
+    } else {
+        timed(in o, in base, in cand, json, inout r#out, inout error)
+    };
     discard_image(in base);
     discard_image(in cand);
     status

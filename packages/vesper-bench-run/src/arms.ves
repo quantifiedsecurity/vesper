@@ -1,0 +1,207 @@
+// The two arms of a timed run as the exe's driver has them after the
+// compiler answered: each kernel library loaded (native_kernel.rs
+// `load_image`) and each arm named as the report names it.
+use @vesper/bench-compile::{Compiled, image_of};
+use @vesper/bench-kernel::{Kernel, KernelError, load_linked, unload};
+use @vesper/bench-pmu::{PerfGroup, perf_group_close, perf_linux};
+use @vesper/tool-bench-kit::options::Provider;
+use @vesper/tool-bench-kit::options::Options;
+use @vesper/tool-answer::{Span, as_u64, member};
+use self::asm::asm_extras;
+use self::errors::kernel_error_text;
+use self::pmu::{
+    Reason, Unavailable, open_group, open_rdpmc, unavailable, write_unavailable_outcome
+};
+use self::run::run_time;
+use self::timed::{ArmInfo, KernelStats, extras_new};
+use self::Outcome;
+
+const BATCH_FIELD: Str = "batch";
+const STATS_FIELD: Str = "stats";
+const STATS_MODULES: Str = "modules";
+const STATS_COMPILATIONS: Str = "compilations";
+const STATS_DEFINED: Str = "defined_functions";
+const STATS_ENTRIES: Str = "entries";
+const STATS_MAX_WORK: Str = "max_entry_work";
+const IMAGE_NOT_LOADED_SEPARATOR: Str = ": ";
+
+// Load the kernel of `c`: its error as the Rust tool words it, without the
+// arm's label.
+pub fn load_arm(
+    in c: Compiled,
+    inout message: ChunkSeq[u8]
+) -> Option[Kernel] eff [Ffi[BenchImage]] {
+    let image = match image_of(in c, inout message) {
+        Option::Some(i) => i,
+        Option::None => return Option::None,
+    };
+    match load_linked(in image.path.as_slice(), in image.symbol.as_slice(), image.kind) {
+        Result::Ok(kernel) => Option::Some(kernel),
+        Result::Err(e) => {
+            message.clear();
+            if e == KernelError::ImageUnavailable {
+                message.extend(in image.path.as_slice());
+                message.extend(in IMAGE_NOT_LOADED_SEPARATOR.as_bytes());
+            }
+            message.extend(in kernel_error_text(e).as_bytes());
+            Option::None
+        },
+    }
+}
+
+fn inner(in t: Slice[u8], s: Span, in key: Str) -> Option[Span] {
+    match member(in t[s.start..s.end], in key) {
+        Option::Some(r) => {
+            Option::Some(Span {
+                start: wrapping_add(s.start, r.start),
+                end: wrapping_add(s.start, r.end)
+            })
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn number(in t: Slice[u8], stats: Span, in key: Str) -> u64 {
+    match inner(in t, stats, in key) {
+        Option::Some(s) => match as_u64(in t, s) {
+            Option::Some(n) => n,
+            Option::None => 0,
+        },
+        Option::None => 0,
+    }
+}
+
+// `kernel_stats`: the batch statistics of the compiler's answer. `image_of`
+// has already checked that every one is a number.
+pub fn answer_stats(in c: Compiled) -> KernelStats {
+    let t = c.answer.as_slice();
+    let batch = match member(in t, in BATCH_FIELD) {
+        Option::Some(b) => b,
+        Option::None => Span { start: 0, end: 0 },
+    };
+    let stats = match inner(in t, batch, in STATS_FIELD) {
+        Option::Some(s) => s,
+        Option::None => Span { start: 0, end: 0 },
+    };
+    KernelStats {
+        modules: number(in t, stats, in STATS_MODULES),
+        compilations: number(in t, stats, in STATS_COMPILATIONS),
+        defined_functions: number(in t, stats, in STATS_DEFINED),
+        entries: number(in t, stats, in STATS_ENTRIES),
+        max_entry_work: number(in t, stats, in STATS_MAX_WORK)
+    }
+}
+
+// The arm as the report names it: `path` is already the JSON text of the
+// source's name (a file path, or `git:REV`).
+pub fn arm_info(in c: Compiled, in path: Slice[u8]) -> ArmInfo {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    name.extend(in path);
+    let mut entry: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    entry.extend(in c.entry.as_slice());
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest.extend(in c.source_id.as_slice());
+    ArmInfo { path: name, entry: entry, source_blake3: digest, stats: answer_stats(in c) }
+}
+
+// How a timed run of two compiled arms ended; a load failure is the label
+// of the arm that failed to load, which the driver puts before the error.
+pub copy enum Timed {
+    TimedDone,
+    BaselineNotLoaded,
+    CandidateNotLoaded,
+    TimedFailed,
+    // The counters opened but this provider's observed run is not ported yet
+    // (RDPMC reads and macOS kpc).
+    ObservedNotPorted
+}
+
+// Load both kernels, measure them and render the report into `outcome`.
+pub fn measure_arms(
+    in o: Options,
+    in base: Compiled,
+    in cand: Compiled,
+    in baseline_label: Slice[u8],
+    inout outcome: Outcome,
+    inout error: ChunkSeq[u8]
+) -> Timed eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[PerfSys]] {
+    let baseline = match load_arm(in base, inout error) {
+        Option::Some(k) => k,
+        Option::None => return Timed::BaselineNotLoaded,
+    };
+    let candidate = match load_arm(in cand, inout error) {
+        Option::Some(k) => k,
+        Option::None => {
+            let _ = unload(sink baseline);
+            return Timed::CandidateNotLoaded;
+        },
+    };
+    let mut extras = extras_new();
+    if o.asm || o.expect_vectorized {
+        if !asm_extras(in o, in base, in cand, inout extras, inout error) {
+            let _ = unload(sink baseline);
+            let _ = unload(sink candidate);
+            return Timed::TimedFailed;
+        }
+    }
+    let mut group = no_group();
+    if o.pmu {
+        let mut why = unavailable(Reason::UnsupportedPlatform, in "perf_event_open");
+        if !open_core(o.provider, inout group, inout why) {
+            let _ = unload(sink baseline);
+            let _ = unload(sink candidate);
+            write_unavailable_outcome(o.metric, o.provider, in why, in extras, inout outcome);
+            return Timed::TimedDone;
+        }
+        if o.provider != Provider::ProviderGroup {
+            perf_group_close(group);
+            let _ = unload(sink baseline);
+            let _ = unload(sink candidate);
+            return Timed::ObservedNotPorted;
+        }
+    }
+    let base_info = arm_info(in base, in baseline_label);
+    let cand_info = arm_info(in cand, in o.path.as_slice());
+    let ran = run_time(
+        in o,
+        sink baseline,
+        sink candidate,
+        in base_info,
+        in cand_info,
+        in baseline_label,
+        group,
+        in extras,
+        inout outcome,
+        inout error
+    );
+    if o.pmu {
+        perf_group_close(group);
+    }
+    if ran {
+        Timed::TimedDone
+    } else {
+        Timed::TimedFailed
+    }
+}
+
+fn no_group() -> PerfGroup {
+    PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 }
+}
+
+// `open_core`: the counters of the requested provider, or why not. Only
+// the group provider opens here; RDPMC and kpc are unsupported on this host
+// or not ported yet.
+fn open_core(
+    provider: Provider,
+    inout group: PerfGroup,
+    inout why: Unavailable
+) -> bool eff [Ffi[PerfSys]] {
+    if provider == Provider::ProviderGroup {
+        return open_group(inout group, inout why);
+    }
+    if provider == Provider::ProviderRdpmc {
+        return open_rdpmc(inout group, inout why);
+    }
+    why = unavailable(Reason::UnsupportedPlatform, in "kpc");
+    false
+}

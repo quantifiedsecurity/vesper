@@ -1,0 +1,432 @@
+// The JSON of a measurement as serde_json prints crates/vesper-tools/src/bench.rs
+// `pair_json`, `analysis_json` and `signed_rank_report` (keys sorted,
+// compact), and the text lines that go with it.
+use @vesper/bench::{
+    AnalysisOut, Decision, Sample, SignedRankError, W, regression_bp_bounds,
+    signed_rank_exact_paired_samples
+};
+use @vesper/bench::wide::{w_i64};
+use @vesper/tool-bench-kit::options::{Metric};
+use @vesper/tool-bench-kit::step_report::{signed};
+use @vesper/tool-kit::push_decimal;
+use @vesper/tool-kit::json_out::{
+    JsonOut, begin_array, begin_object, boolean, end_array, end_object, item, key, null, string,
+    string_bytes, unsigned
+};
+
+// The confidence the analysis reports.
+const NOMINAL_CONFIDENCE_PERCENT: u64 = 95;
+// `Reason` codes of AnalysisOut.
+const REASON_NONE: u64 = 0;
+const REASON_INSUFFICIENT_EPOCHS: u64 = 1;
+const SIGNED_RANK_SCOPE_EPOCHS: Str = "measured epochs";
+const SIGNED_RANK_SCOPE_LAYOUTS: Str = "randomized layouts";
+const SIGNED_RANK_ASSUMPTION: Str = "independent, equiprobable signs conditional on nonzero magnitudes and zero pattern; ABBA does not establish this assumption";
+
+pub copy enum RankSource {
+    RankEpochs,
+    RankLayouts
+}
+
+pub fn metric_name(metric: Metric) -> Str {
+    match metric {
+        Metric::MetricTime => "time",
+        Metric::MetricCycles => "cycles",
+        Metric::MetricInstructions => "instructions",
+    }
+}
+
+pub fn metric_unit(metric: Metric) -> Str {
+    match metric {
+        Metric::MetricTime => "nanoseconds",
+        Metric::MetricCycles => "cycles",
+        Metric::MetricInstructions => "instructions",
+    }
+}
+
+// A u64 as the decimal JSON string the report keeps exact values in.
+pub fn decimal_string(inout w: JsonOut, value: u64) {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_decimal(inout digits, value);
+    string_bytes(inout w, in digits.as_slice());
+}
+
+fn wide_string(inout w: JsonOut, n: W) {
+    let mut digits: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    signed(inout digits, n);
+    string_bytes(inout w, in digits.as_slice());
+}
+
+// An i64 as a JSON number.
+fn number_i64(inout w: JsonOut, value: i64) {
+    signed(inout w.bytes, w_i64(value));
+}
+
+// `pair_json`: the sample's totals under the metric's names, its operations
+// and its ratio bounds in basis points.
+pub fn write_pair(inout w: JsonOut, sample: Sample, metric: Metric) {
+    let bounds = regression_bp_bounds(sample);
+    begin_object(inout w);
+    match metric {
+        Metric::MetricTime => key(inout w, in "baseline_total_ns"),
+        Metric::MetricCycles => key(inout w, in "baseline_total_cycles"),
+        Metric::MetricInstructions => key(inout w, in "baseline_total_instructions"),
+    };
+    decimal_string(inout w, sample.baseline);
+    match metric {
+        Metric::MetricTime => key(inout w, in "candidate_total_ns"),
+        Metric::MetricCycles => key(inout w, in "candidate_total_cycles"),
+        Metric::MetricInstructions => key(inout w, in "candidate_total_instructions"),
+    };
+    decimal_string(inout w, sample.candidate);
+    key(inout w, in "operations_per_arm");
+    unsigned(inout w, sample.operations);
+    key(inout w, in "regression_basis_points");
+    begin_object(inout w);
+    key(inout w, in "ceil");
+    wide_string(inout w, bounds.ceil);
+    key(inout w, in "floor");
+    wide_string(inout w, bounds.floor);
+    end_object(inout w);
+    end_object(inout w);
+}
+
+pub fn write_pairs(inout w: JsonOut, in pairs: Slice[Sample], metric: Metric) {
+    begin_array(inout w);
+    for i in 0..pairs.len() {
+        match pairs.try_get(i) {
+            Option::Some(pair) => {
+                item(inout w);
+                write_pair(inout w, pair, metric);
+            },
+            Option::None => (),
+        };
+    }
+    end_array(inout w);
+}
+
+pub fn decision_name(decision: Decision) -> Str {
+    match decision {
+        Decision::Pass => "Pass",
+        Decision::Regression => "Regression",
+        Decision::Inconclusive => "Inconclusive",
+    }
+}
+
+fn reason_name(code: u64) -> Str {
+    if code == REASON_INSUFFICIENT_EPOCHS {
+        "InsufficientEpochs"
+    } else {
+        "IntervalCrossesThreshold"
+    }
+}
+
+// `analysis_json`: `threshold` is the `--max-regression-bp` gate if any.
+pub fn write_analysis(
+    inout w: JsonOut,
+    in a: AnalysisOut,
+    has_threshold: bool,
+    threshold: i64,
+    metric: Metric
+) {
+    begin_object(inout w);
+    key(inout w, in "assumption");
+    string(
+        inout w,
+        in "independent identically distributed epoch ratios; ABBA does not prove drift cancellation"
+    );
+    key(inout w, in "gate_decision");
+    if has_threshold {
+        string(inout w, in decision_name(a.decision));
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "inconclusive_reason");
+    if (has_threshold || !a.has_interval) && a.reason != REASON_NONE {
+        string(inout w, in reason_name(a.reason));
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "interval");
+    if a.has_interval {
+        begin_object(inout w);
+        key(inout w, in "coverage_denominator");
+        wide_string(inout w, a.total_outcomes);
+        key(inout w, in "coverage_numerator");
+        wide_string(inout w, a.covered_outcomes);
+        key(inout w, in "lower");
+        write_pair(inout w, a.lower, metric);
+        key(inout w, in "lower_rank");
+        unsigned(inout w, widen_u64(a.lower_rank));
+        key(inout w, in "upper");
+        write_pair(inout w, a.upper, metric);
+        key(inout w, in "upper_rank");
+        unsigned(inout w, widen_u64(a.upper_rank));
+        end_object(inout w);
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "median_lower");
+    write_pair(inout w, a.median_lower, metric);
+    key(inout w, in "median_upper");
+    write_pair(inout w, a.median_upper, metric);
+    key(inout w, in "method");
+    string(inout w, in "exact binomial order-statistic population-median interval");
+    key(inout w, in "nominal_confidence_percent");
+    unsigned(inout w, NOMINAL_CONFIDENCE_PERCENT);
+    key(inout w, in "threshold_bp");
+    if has_threshold {
+        number_i64(inout w, threshold);
+    } else {
+        null(inout w);
+    }
+    end_object(inout w);
+}
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+fn error_name(e: SignedRankError) -> Str {
+    match e {
+        SignedRankError::EmptyEvidence => "EmptyEvidence",
+        SignedRankError::TooManyPairs => "TooManyPairs",
+        SignedRankError::NoNonzeroDifferences => "NoNonzeroDifferences",
+    }
+}
+
+// The probability's counts in plain words.
+struct Probability {
+    nonzero_pairs: u64,
+    discarded_zero_pairs: u64,
+    tied_magnitude_groups: u64,
+    twice_w_positive: u64,
+    numerator: u64,
+    denominator: u64
+}
+
+fn no_probability() -> Probability {
+    Probability {
+        nonzero_pairs: 0,
+        discarded_zero_pairs: 0,
+        tied_magnitude_groups: 0,
+        twice_w_positive: 0,
+        numerator: 0,
+        denominator: 0
+    }
+}
+
+fn rank(in samples: Slice[Sample], inout found: Probability) -> Option[SignedRankError] {
+    handle Fail[SignedRankError] in {
+        let p = signed_rank_exact_paired_samples(in samples);
+        found.nonzero_pairs = widen_u64(p.nonzero_pairs);
+        found.discarded_zero_pairs = widen_u64(p.discarded_zero_pairs);
+        found.tied_magnitude_groups = widen_u64(p.tied_magnitude_groups);
+        found.twice_w_positive = p.twice_w_positive;
+        found.numerator = p.numerator;
+        found.denominator = p.denominator;
+        let none: Option[SignedRankError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _k) => Option::Some(e),
+    }
+}
+
+// `signed_rank_report`: the document and the text for `samples`, the
+// selected metric's pairs of the epochs or of the layouts.
+pub fn signed_rank_report(
+    in samples: Slice[Sample],
+    metric: Metric,
+    source: RankSource,
+    inout w: JsonOut,
+    inout text: ChunkSeq[u8]
+) {
+    let scope_name = match source {
+        RankSource::RankEpochs => SIGNED_RANK_SCOPE_EPOCHS,
+        RankSource::RankLayouts => SIGNED_RANK_SCOPE_LAYOUTS,
+    };
+    let mut scope: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout scope, in scope_name);
+    put(inout scope, in ", candidate minus baseline in ");
+    put(inout scope, in metric_unit(metric));
+    put(inout scope, in " per operation");
+    begin_object(inout w);
+    key(inout w, in "assumption");
+    string(inout w, in SIGNED_RANK_ASSUMPTION);
+    key(inout w, in "difference");
+    string(
+        inout w,
+        in "candidate minus baseline per operation, compared exactly as rational values"
+    );
+    let mut r = no_probability();
+    match rank(in samples, inout r) {
+        Option::None => {
+            key(inout w, in "discarded_zero_pairs");
+            unsigned(inout w, r.discarded_zero_pairs);
+            key(inout w, in "gate");
+            string(inout w, in "none");
+            key(inout w, in "method");
+            string(
+                inout w,
+                in "exact two-sided paired signed-rank sign randomization; doubled smaller inclusive tail"
+            );
+            key(inout w, in "nonzero_pairs");
+            unsigned(inout w, r.nonzero_pairs);
+            key(inout w, in "probability");
+            begin_object(inout w);
+            key(inout w, in "denominator");
+            decimal_string(inout w, r.denominator);
+            key(inout w, in "numerator");
+            decimal_string(inout w, r.numerator);
+            end_object(inout w);
+            key(inout w, in "source");
+            string(inout w, in scope_name);
+            key(inout w, in "status");
+            string(inout w, in "available");
+            key(inout w, in "tied_magnitude_groups");
+            unsigned(inout w, r.tied_magnitude_groups);
+            key(inout w, in "twice_w_positive");
+            unsigned(inout w, r.twice_w_positive);
+            put(inout text, in "paired signed-rank probability: ");
+            push_decimal(inout text, r.numerator);
+            put(inout text, in "/");
+            push_decimal(inout text, r.denominator);
+            put(inout text, in " (");
+            text.extend(in scope.as_slice());
+            put(inout text, in ", ");
+            push_decimal(inout text, r.nonzero_pairs);
+            put(inout text, in " nonzero pairs, ");
+            push_decimal(inout text, r.discarded_zero_pairs);
+            put(inout text, in " zero pairs discarded, ");
+            push_decimal(inout text, r.tied_magnitude_groups);
+            put(inout text, in " tied groups, 2W+ = ");
+            push_decimal(inout text, r.twice_w_positive);
+            put(inout text, in "); no gate\n");
+        },
+        Option::Some(e) => {
+            let all_zero = e == SignedRankError::NoNonzeroDifferences;
+            key(inout w, in "discarded_zero_pairs");
+            if all_zero {
+                unsigned(inout w, widen_u64(samples.len()));
+            } else {
+                null(inout w);
+            }
+            key(inout w, in "gate");
+            string(inout w, in "none");
+            key(inout w, in "method");
+            string(
+                inout w,
+                in "exact two-sided paired signed-rank sign randomization; doubled smaller inclusive tail"
+            );
+            key(inout w, in "nonzero_pairs");
+            if all_zero {
+                unsigned(inout w, 0);
+            } else {
+                null(inout w);
+            }
+            key(inout w, in "reason");
+            string(inout w, in error_name(e));
+            key(inout w, in "source");
+            string(inout w, in scope_name);
+            key(inout w, in "status");
+            string(inout w, in "unavailable");
+            key(inout w, in "tied_magnitude_groups");
+            if all_zero {
+                unsigned(inout w, 0);
+            } else {
+                null(inout w);
+            }
+            put(inout text, in "paired signed-rank evidence unavailable: signed-rank: ");
+            put(inout text, in error_name(e));
+            put(inout text, in " (");
+            text.extend(in scope.as_slice());
+            if all_zero {
+                put(inout text, in ", 0 nonzero pairs, ");
+                push_decimal(inout text, widen_u64(samples.len()));
+                if samples.len() == 1 {
+                    put(inout text, in " zero pair discarded, 0 tied groups");
+                } else {
+                    put(inout text, in " zero pairs discarded, 0 tied groups");
+                }
+            }
+            put(inout text, in "); no gate\n");
+        },
+    };
+    put(inout text, in "assumption: ");
+    put(inout text, in SIGNED_RANK_ASSUMPTION);
+    put(inout text, in "\n");
+    key(inout w, in "unit");
+    string(inout w, in metric_unit(metric));
+    end_object(inout w);
+}
+
+test {
+    fn same(in a: Slice[u8], in b: Str) -> bool {
+        a.eq(in b.as_bytes())
+    }
+
+    @test
+    fn pair_names_its_totals_by_metric() -> bool {
+        let sample = Sample { baseline: 100, candidate: 150, operations: 8 };
+        let mut time = json_out(false);
+        write_pair(inout time, sample, Metric::MetricTime);
+        let mut cycles = json_out(false);
+        write_pair(inout cycles, sample, Metric::MetricCycles);
+        let mut instructions = json_out(false);
+        write_pair(inout instructions, sample, Metric::MetricInstructions);
+        same(
+            in time.bytes.as_slice(),
+            in "{\"baseline_total_ns\":\"100\",\"candidate_total_ns\":\"150\",\"operations_per_arm\":8,\"regression_basis_points\":{\"ceil\":\"5000\",\"floor\":\"5000\"}}"
+        )
+            && same(
+                in cycles.bytes.as_slice(),
+                in "{\"baseline_total_cycles\":\"100\",\"candidate_total_cycles\":\"150\",\"operations_per_arm\":8,\"regression_basis_points\":{\"ceil\":\"5000\",\"floor\":\"5000\"}}"
+            )
+            && same(
+                in instructions.bytes.as_slice(),
+                in "{\"baseline_total_instructions\":\"100\",\"candidate_total_instructions\":\"150\",\"operations_per_arm\":8,\"regression_basis_points\":{\"ceil\":\"5000\",\"floor\":\"5000\"}}"
+            )
+    }
+
+    @test
+    fn signed_rank_without_evidence_is_unavailable_with_null_counts() -> bool {
+        let none: ChunkSeq[Sample] = ChunkSeq::new[Sample]();
+        let mut w = json_out(false);
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        signed_rank_report(
+            in none.as_slice(),
+            Metric::MetricTime,
+            RankSource::RankEpochs,
+            inout w,
+            inout text
+        );
+        same(
+            in w.bytes.as_slice(),
+            in "{\"assumption\":\"independent, equiprobable signs conditional on nonzero magnitudes and zero pattern; ABBA does not establish this assumption\",\"difference\":\"candidate minus baseline per operation, compared exactly as rational values\",\"discarded_zero_pairs\":null,\"gate\":\"none\",\"method\":\"exact two-sided paired signed-rank sign randomization; doubled smaller inclusive tail\",\"nonzero_pairs\":null,\"reason\":\"EmptyEvidence\",\"source\":\"measured epochs\",\"status\":\"unavailable\",\"tied_magnitude_groups\":null,\"unit\":\"nanoseconds\"}"
+        )
+            && same(
+                in text.as_slice(),
+                in "paired signed-rank evidence unavailable: signed-rank: EmptyEvidence (measured epochs, candidate minus baseline in nanoseconds per operation); no gate\nassumption: independent, equiprobable signs conditional on nonzero magnitudes and zero pattern; ABBA does not establish this assumption\n"
+            )
+    }
+
+    @test
+    fn equal_samples_discard_every_pair() -> bool {
+        let mut pairs: ChunkSeq[Sample] = ChunkSeq::new[Sample]();
+        pairs.push(Sample { baseline: 100, candidate: 100, operations: 8 });
+        let mut w = json_out(false);
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        signed_rank_report(
+            in pairs.as_slice(),
+            Metric::MetricInstructions,
+            RankSource::RankLayouts,
+            inout w,
+            inout text
+        );
+        same(
+            in text.as_slice(),
+            in "paired signed-rank evidence unavailable: signed-rank: NoNonzeroDifferences (randomized layouts, candidate minus baseline in instructions per operation, 0 nonzero pairs, 1 zero pair discarded, 0 tied groups); no gate\nassumption: independent, equiprobable signs conditional on nonzero magnitudes and zero pattern; ABBA does not establish this assumption\n"
+        )
+    }
+}

@@ -1,0 +1,146 @@
+// The text of the errors a timed run ends in: vesper_bench::Error as `{:?}`
+// writes it (src/lib.rs, src/port.rs), the kernel's own errors and the
+// callback failures of `RunError` (src/execution.rs).
+use @vesper/bench::PortError;
+use @vesper/bench::stats::{Limit};
+use @vesper/bench-kernel::KernelError;
+use @vesper/tool-bench-kit::{Arm, Failure, Invocation};
+use @vesper/tool-kit::push_decimal;
+
+// Error::InvalidConfig codes (src/port.rs CONFIG_MESSAGES).
+const CONFIG_EPOCHS: u64 = 0;
+const CONFIG_WARMUP: u64 = 1;
+const CONFIG_OPERATIONS: u64 = 2;
+const CONFIG_TOTAL_CALLS: u64 = 3;
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+fn config_message(code: u64) -> Str {
+    if code == CONFIG_EPOCHS {
+        "epochs must be 1..=64"
+    } else if code == CONFIG_WARMUP {
+        "warmup epochs exceed 64"
+    } else if code == CONFIG_OPERATIONS {
+        "operations must be 1..=65536"
+    } else if code == CONFIG_TOTAL_CALLS {
+        "total call budget must be 1..=10000000"
+    } else {
+        "elapsed budget must be 1ns..=600s"
+    }
+}
+
+fn limit_message(code: u64) -> Str {
+    if code == Limit::Rank {
+        "rank sample size"
+    } else if code == Limit::ExactRank {
+        "exact rank sample size"
+    } else if code == Limit::Epochs {
+        "epochs"
+    } else if code == Limit::Layouts {
+        "layouts"
+    } else if code == Limit::BodyCalls {
+        "body calls"
+    } else {
+        "elapsed run budget"
+    }
+}
+
+// `Error`'s Display, which is its Debug.
+pub fn port_error_text(e: PortError, inout o: ChunkSeq[u8]) {
+    match e {
+        PortError::InvalidConfig { code } => {
+            put(inout o, in "InvalidConfig(\"");
+            put(inout o, in config_message(code));
+            put(inout o, in "\")");
+        },
+        PortError::Limit { code } => {
+            put(inout o, in "Limit(\"");
+            put(inout o, in limit_message(code));
+            put(inout o, in "\")");
+        },
+        PortError::ArithmeticOverflow => put(inout o, in "ArithmeticOverflow"),
+        PortError::AllocationFailed => put(inout o, in "AllocationFailed"),
+        PortError::ClockOverflow => put(inout o, in "ClockOverflow"),
+        PortError::ZeroDuration => put(inout o, in "ZeroDuration"),
+        PortError::EmptyEvidence => put(inout o, in "EmptyEvidence"),
+        PortError::NonPositiveEvidence => put(inout o, in "NonPositiveEvidence"),
+        PortError::InvalidThreshold => put(inout o, in "InvalidThreshold"),
+        PortError::InvalidCounterWidth => put(inout o, in "InvalidCounterWidth"),
+        PortError::CounterValueOutOfRange => put(inout o, in "CounterValueOutOfRange"),
+        PortError::TiedObservations => put(inout o, in "TiedObservations"),
+    };
+}
+
+// What the Rust `NativeKernel` and the library loader say.
+pub fn kernel_error_text(e: KernelError) -> Str {
+    match e {
+        KernelError::ImageUnavailable => "the compiler's kernel library did not load",
+        KernelError::UnknownEntry => "unknown native batch entry",
+        KernelError::CloseFailed => "the compiler's kernel library did not close",
+        KernelError::RunLimit => "native batch run limit",
+        KernelError::NoncanonicalSigned => "noncanonical native signed result",
+        KernelError::NoncanonicalUnsigned => "noncanonical native unsigned result",
+        KernelError::NoncanonicalBoolean => "noncanonical native bool result",
+        KernelError::NoncanonicalUnit => "noncanonical native Unit result",
+    }
+}
+
+fn arm_name(arm: Arm) -> Str {
+    match arm {
+        Arm::Baseline => "Baseline",
+        Arm::Candidate => "Candidate",
+    }
+}
+
+fn put_bool(inout o: ChunkSeq[u8], value: bool) {
+    if value {
+        put(inout o, in "true");
+    } else {
+        put(inout o, in "false");
+    }
+}
+
+// `Invocation`'s Debug; `operation` is the call that failed.
+pub fn invocation_debug(inv: Invocation, operation: u64, inout o: ChunkSeq[u8]) {
+    put(inout o, in "Invocation { arm: ");
+    put(inout o, in arm_name(inv.arm));
+    put(inout o, in ", epoch: ");
+    push_decimal(inout o, inv.epoch);
+    put(inout o, in ", window: ");
+    push_decimal(inout o, inv.window);
+    put(inout o, in ", operation: ");
+    push_decimal(inout o, operation);
+    put(inout o, in ", warmup: ");
+    put_bool(inout o, inv.warmup);
+    put(inout o, in ", layout_offset_bytes: ");
+    push_decimal(inout o, widen_u64(inv.layout_offset_bytes));
+    put(inout o, in " }");
+}
+
+// `RunError`'s Display for a run that stopped: `baseline Run failed at ...`
+// for a failing call, the harness error for a clock that failed. `reason` is
+// the kernel's error of the failing call.
+pub fn failure_text(in failure: Failure, reason: Option[KernelError], inout o: ChunkSeq[u8]) {
+    match failure {
+        Failure::Callback(done, _id, _observer) => {
+            let inv = done.invocation;
+            match inv.arm {
+                Arm::Baseline => put(inout o, in "baseline"),
+                Arm::Candidate => put(inout o, in "candidate"),
+            };
+            put(inout o, in " Run failed at ");
+            invocation_debug(inv, wrapping_sub(done.attempted, 1), inout o);
+            put(inout o, in ": ");
+            match reason {
+                Option::Some(e) => put(inout o, in kernel_error_text(e)),
+                Option::None => put(inout o, in "the kernel call failed"),
+            };
+            put(inout o, in " (0 cleanup errors)");
+        },
+        Failure::Clock(_done, _observer) => put(inout o, in "ClockOverflow"),
+        Failure::Before(_inv, _id) => put(inout o, in "the observer refused the window"),
+        Failure::After(_done, _id) => put(inout o, in "the observer failed after the window"),
+    };
+}

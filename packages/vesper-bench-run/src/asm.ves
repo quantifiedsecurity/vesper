@@ -1,0 +1,91 @@
+// The static listings of `--asm` and `--expect-vectorized`: crates/vesper-tools
+// /src/bench.rs `asm_listing`, `vectorization_status` and `attach_extras`,
+// rendered into the `Extras` every report shape carries.
+use @vesper/bench-compile::{Compiled, asm_listing};
+use @vesper/tool-bench-kit::options::Options;
+use @vesper/tool-kit::json_out::{begin_object, end_object, json_out, key, string, unsigned};
+use self::canon::{CLOSE_BRACE, canonical_json};
+use self::timed::Extras;
+
+const VECTORIZED: Str = "vectorized";
+const SCALAR: Str = "scalar";
+const GATE_PASS: Str = "Pass";
+const GATE_FAIL: Str = "Fail";
+const METHOD: Str = "vector-typed CLIF values in every compiled function of the measured closure (Cranelift emits SIMD machine instructions only for those)";
+const CANDIDATE_HEADER: Str = ";; candidate\n";
+const BASELINE_HEADER: Str = ";; baseline\n";
+const VECTOR_FAILURE: Str = "--expect-vectorized: the candidate's compiled functions contain no vector instructions";
+
+fn status_name(vector_instructions: u64) -> Str {
+    if vector_instructions > 0 {
+        VECTORIZED
+    } else {
+        SCALAR
+    }
+}
+
+// The listings of both arms in `extras`, candidate first as the Rust tool asks
+// the compiler's answers. A malformed listing is the tool's error.
+pub fn asm_extras(
+    in o: Options,
+    in base: Compiled,
+    in cand: Compiled,
+    inout extras: Extras,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let mut cand_data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut cand_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut cand_vector: u64 = 0;
+    if !asm_listing(in cand, inout cand_data, inout cand_text, inout cand_vector, inout error) {
+        return false;
+    }
+    let mut base_data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut base_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut base_vector: u64 = 0;
+    if !asm_listing(in base, inout base_data, inout base_text, inout base_vector, inout error) {
+        return false;
+    }
+    let status = status_name(cand_vector);
+    extras.vectorization_status.extend(in status.as_bytes());
+    let mut w = json_out(false);
+    begin_object(inout w);
+    key(inout w, in "baseline");
+    string(inout w, in status_name(base_vector));
+    key(inout w, in "baseline_vector_clif_instructions");
+    unsigned(inout w, base_vector);
+    key(inout w, in "candidate");
+    string(inout w, in status);
+    key(inout w, in "candidate_vector_clif_instructions");
+    unsigned(inout w, cand_vector);
+    if o.expect_vectorized {
+        key(inout w, in "gate");
+        if cand_vector > 0 {
+            string(inout w, in GATE_PASS);
+        } else {
+            string(inout w, in GATE_FAIL);
+        }
+    }
+    key(inout w, in "method");
+    string(inout w, in METHOD);
+    end_object(inout w);
+    extras.vectorization.extend(in w.bytes.as_slice());
+    if o.asm {
+        extras.asm.extend(in "{\"baseline\":".as_bytes());
+        if !canonical_json(in base_data.as_slice(), inout extras.asm) {
+            extras.asm.extend(in base_data.as_slice());
+        }
+        extras.asm.extend(in ",\"candidate\":".as_bytes());
+        if !canonical_json(in cand_data.as_slice(), inout extras.asm) {
+            extras.asm.extend(in cand_data.as_slice());
+        }
+        extras.asm.push(CLOSE_BRACE);
+        extras.listing.extend(in CANDIDATE_HEADER.as_bytes());
+        extras.listing.extend(in cand_text.as_slice());
+        extras.listing.extend(in BASELINE_HEADER.as_bytes());
+        extras.listing.extend(in base_text.as_slice());
+    }
+    if o.expect_vectorized && cand_vector == 0 {
+        extras.vector_failure.extend(in VECTOR_FAILURE.as_bytes());
+    }
+    true
+}

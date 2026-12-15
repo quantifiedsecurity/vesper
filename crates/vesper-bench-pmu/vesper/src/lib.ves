@@ -584,6 +584,48 @@ pub fn group_window(before: GroupRead, after: GroupRead) -> GroupRead {
     }
 }
 
+// Why a group window was not usable: the Rust crate's `Unavailable` for it
+// (crates/vesper-bench-pmu/src/linux.rs `delta`, `decode`, `control`).
+pub const WINDOW_OK: u32 = 0;
+// read(2) failed: OS error, "group read".
+pub const WINDOW_READ_OS: u32 = 1;
+// Not exactly 56 bytes: InvalidRead, "group read length".
+pub const WINDOW_READ_LENGTH: u32 = 2;
+// InvalidMetadata, "group read metadata".
+pub const WINDOW_READ_METADATA: u32 = 3;
+// InvalidMetadata, "group event IDs".
+pub const WINDOW_READ_IDS: u32 = 4;
+// ioctl(ENABLE) failed: OS error, "group enable".
+pub const WINDOW_ENABLE: u32 = 5;
+// ioctl(DISABLE) failed: OS error, "group disable".
+pub const WINDOW_DISABLE: u32 = 6;
+// A count went backwards: CounterRegression, "counter delta".
+pub const WINDOW_REGRESSION: u32 = 7;
+// Enabled and running time differ: NotFullyScheduled, "window enabled/running".
+pub const WINDOW_NOT_SCHEDULED: u32 = 8;
+// No cycles or no instructions: NoEvents, "window hardware events".
+pub const WINDOW_NO_EVENTS: u32 = 9;
+
+// `delta`'s checks on two decoded reads, in the Rust crate's order.
+pub fn group_window_status(before: GroupRead, after: GroupRead) -> u32 {
+    if after.count0 < before.count0
+        || after.count1 < before.count1
+        || after.time_enabled < before.time_enabled
+        || after.time_running < before.time_running
+    {
+        return WINDOW_REGRESSION;
+    }
+    let enabled = wrapping_sub(after.time_enabled, before.time_enabled);
+    let running = wrapping_sub(after.time_running, before.time_running);
+    if enabled == 0 || enabled != running {
+        return WINDOW_NOT_SCHEDULED;
+    }
+    if after.count0 == before.count0 || after.count1 == before.count1 {
+        return WINDOW_NO_EVENTS;
+    }
+    WINDOW_OK
+}
+
 pub fn decode_group_read2(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
     if buf.len() != PAIR_READ_BYTES || id0 == 0 || id1 == 0 || id0 == id1 {
         return GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 };
@@ -665,3 +707,68 @@ pub fn read_perf_page_once(in page: Slice[u8], raw_pmc: u64, is_aarch64: bool) -
         time_running: running,
     }
 }
+
+// No perf_event_open here: the group never opens.
+pub const PERF_OP_NONE: u32 = 0;
+pub const PERF_OP_OPEN: u32 = 1;
+pub const PERF_OP_EVENT_ID: u32 = 2;
+pub const PERF_OP_ZERO_ID: u32 = 3;
+pub const PERF_OP_DUPLICATE_IDS: u32 = 4;
+pub const PERF_OP_UNSUPPORTED: u32 = 5;
+pub const PERF_OP_DUPLICATE_EVENT_IDS: u32 = 6;
+
+pub copy struct PerfGroup {
+    pub leader_fd: i32,
+    pub member_fd: i32,
+    pub id0: u64,
+    pub id1: u64,
+    pub last_errno: u32,
+}
+
+pub copy struct PerfOpen {
+    pub ok: bool,
+    pub group: PerfGroup,
+    pub operation: u32,
+    pub errno: u32,
+}
+
+pub fn perf_group_open_detail(sys_perf_event_open: i64) -> PerfOpen {
+    PerfOpen {
+        ok: false,
+        group: PerfGroup { leader_fd: -1, member_fd: -1, id0: 0, id1: 0, last_errno: 0 },
+        operation: PERF_OP_UNSUPPORTED,
+        errno: 0,
+    }
+}
+
+pub fn perf_linux() -> bool {
+    false
+}
+
+pub fn perf_rdpmc_open_detail(sys_perf_event_open: i64, config1: u64) -> PerfOpen {
+    perf_group_open_detail(sys_perf_event_open)
+}
+
+pub copy struct GroupEdge {
+    pub read: GroupRead,
+    pub status: u32,
+    pub errno: u32,
+}
+
+fn unsupported_edge() -> GroupEdge {
+    GroupEdge {
+        read: GroupRead { ok: false, count0: 0, count1: 0, time_enabled: 0, time_running: 0 },
+        status: WINDOW_READ_LENGTH,
+        errno: 0
+    }
+}
+
+pub fn perf_begin_edge(in g: PerfGroup) -> GroupEdge {
+    unsupported_edge()
+}
+
+pub fn perf_end_edge(in g: PerfGroup, before: GroupRead) -> GroupEdge {
+    unsupported_edge()
+}
+
+pub fn perf_group_close(g: PerfGroup) {}

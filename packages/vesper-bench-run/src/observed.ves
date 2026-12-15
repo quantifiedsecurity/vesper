@@ -1,0 +1,505 @@
+// The reports of a run observed by the group counters (`--pmu`):
+// crates/vesper-tools/src/bench.rs `validate_pmu`, `pmu` of `measure`,
+// `observed_error_outcome` and `completion_json`/`invocation_json`.
+use @vesper/bench::{PortError};
+use @vesper/bench-kernel::KernelError;
+use @vesper/bench-pmu::{
+    WINDOW_DISABLE, WINDOW_ENABLE, WINDOW_NOT_SCHEDULED, WINDOW_READ_IDS, WINDOW_READ_LENGTH,
+    WINDOW_READ_METADATA, WINDOW_READ_OS, WINDOW_REGRESSION
+};
+use @vesper/bench-time::{Fault, Observed};
+use @vesper/tool-bench-kit::{Arm, Completion, Failure, Invocation, Report};
+use @vesper/tool-bench-kit::options::{Metric, Options, Provider};
+use @vesper/tool-kit::json_out::{
+    JsonOut, begin_array, begin_object, boolean, end_array, end_object, item, json_out, key, null,
+    string, string_bytes, unsigned
+};
+use self::errors::{failure_text, invocation_debug, kernel_error_text, port_error_text};
+use self::pmu::{
+    Reason, Unavailable, os_unavailable, provider_name, unavailable, unavailable_text,
+    write_unavailable
+};
+use self::report::{decimal_string, metric_name, metric_unit, write_pairs};
+use self::timed::{
+    Extras, attach_listing, write_asm_member, write_vectorization_member, write_vectorization_status
+};
+use self::Outcome;
+
+const SCHEMA: Str = "vesper.bench/1";
+const UNAVAILABLE: Str = "unavailable";
+const RUN_FAILED_NOTE: Str = "; requested PMU run failed without fallback\n";
+const PHASE_BEFORE_NAME: Str = "Before";
+const PHASE_AFTER_NAME: Str = "After";
+const PHASE_RUN: Str = "Run";
+const STATUS_ERROR: Str = "error";
+const STATUS_INCONCLUSIVE: Str = "inconclusive";
+const KIND_HARNESS: Str = "harness";
+const KIND_CALLBACK: Str = "callback";
+const CLOCK_ERROR: Str = "ClockOverflow";
+const CALLBACK_FAILED: Str = "the kernel call failed";
+const BODY_COMPLETED: Str = "Completed";
+const BODY_FAILED: Str = "Failed";
+const GROUP_SCOPE: Str = "current-thread user hardware counts include enable-return, dispatch, Instant and observer boundary overhead through disable; syscall reads; no body-only calibration";
+const RDPMC_SCOPE: Str = "current-thread user hardware counts read with RDPMC under the perf mmap sequence lock; include dispatch, Instant and observer boundary overhead between reads; no body-only calibration";
+const KPC_SCOPE: Str = "current-thread fixed kpc counters (cycles, instructions); include dispatch, Instant and observer boundary overhead between reads; no body-only calibration";
+const WINDOWS_PER_EPOCH: u64 = 4;
+const SIZE_MISMATCH: Str = "PMU/clock report size mismatch";
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+// The `Unavailable` of the counters failing as `fault` says (linux.rs
+// `decode`, `control` and `delta`).
+pub fn fault_unavailable(f: Fault) -> Unavailable {
+    let s = f.status;
+    if s == WINDOW_READ_OS {
+        os_unavailable(in "group read", widen_u64(f.errno))
+    } else if s == WINDOW_READ_LENGTH {
+        unavailable(Reason::InvalidRead, in "group read length")
+    } else if s == WINDOW_READ_METADATA {
+        unavailable(Reason::InvalidMetadata, in "group read metadata")
+    } else if s == WINDOW_READ_IDS {
+        unavailable(Reason::InvalidMetadata, in "group event IDs")
+    } else if s == WINDOW_ENABLE {
+        os_unavailable(in "group enable", widen_u64(f.errno))
+    } else if s == WINDOW_DISABLE {
+        os_unavailable(in "group disable", widen_u64(f.errno))
+    } else if s == WINDOW_REGRESSION {
+        unavailable(Reason::CounterRegression, in "counter delta")
+    } else if s == WINDOW_NOT_SCHEDULED {
+        unavailable(Reason::NotFullyScheduled, in "window enabled/running")
+    } else {
+        unavailable(Reason::NoEvents, in "window hardware events")
+    }
+}
+
+fn arm_word(arm: Arm) -> Str {
+    match arm {
+        Arm::Baseline => "baseline",
+        Arm::Candidate => "candidate",
+    }
+}
+
+// `invocation_json`: keys sorted; `operation` is the call it names.
+pub fn write_invocation(inout w: JsonOut, inv: Invocation, operation: u64) {
+    begin_object(inout w);
+    key(inout w, in "arm");
+    string(inout w, in arm_word(inv.arm));
+    key(inout w, in "epoch");
+    unsigned(inout w, inv.epoch);
+    key(inout w, in "layout_offset_bytes");
+    unsigned(inout w, widen_u64(inv.layout_offset_bytes));
+    key(inout w, in "operation");
+    unsigned(inout w, operation);
+    key(inout w, in "warmup");
+    boolean(inout w, inv.warmup);
+    key(inout w, in "window");
+    unsigned(inout w, inv.window);
+    end_object(inout w);
+}
+
+// `completion_json`.
+pub fn write_completion(inout w: JsonOut, c: Completion) {
+    begin_object(inout w);
+    key(inout w, in "attempted_operations");
+    unsigned(inout w, c.attempted);
+    key(inout w, in "body");
+    if c.successful < c.attempted {
+        string(inout w, in BODY_FAILED);
+    } else {
+        string(inout w, in BODY_COMPLETED);
+    }
+    key(inout w, in "clock");
+    begin_object(inout w);
+    match c.elapsed {
+        Option::Some(n) => {
+            key(inout w, in "elapsed_ns");
+            decimal_string(inout w, n);
+            key(inout w, in "status");
+            string(inout w, in "measured");
+        },
+        Option::None => {
+            key(inout w, in "error");
+            string(inout w, in CLOCK_ERROR);
+            key(inout w, in "status");
+            string(inout w, in "failed");
+        },
+    };
+    end_object(inout w);
+    key(inout w, in "invocation");
+    write_invocation(inout w, c.invocation, 0);
+    key(inout w, in "planned_operations");
+    unsigned(inout w, c.planned);
+    key(inout w, in "successful_operations");
+    unsigned(inout w, c.successful);
+    end_object(inout w);
+}
+
+// `pmu` of a measured run's report. The windows are in schedule order.
+fn write_pmu_windows(inout w: JsonOut, in report: Report, in observed: Observed) {
+    begin_array(inout w);
+    for i in 0..report.windows.len() {
+        let c = match report.windows.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => break,
+        };
+        item(inout w);
+        begin_object(inout w);
+        key(inout w, in "completion");
+        write_completion(inout w, c);
+        key(inout w, in "cycles");
+        decimal_string(inout w, observed.cycles.try_get(i).unwrap_or(0));
+        key(inout w, in "enabled_ns");
+        decimal_string(inout w, observed.enabled.try_get(i).unwrap_or(0));
+        key(inout w, in "instructions");
+        decimal_string(inout w, observed.instructions.try_get(i).unwrap_or(0));
+        key(inout w, in "invocation");
+        write_invocation(inout w, c.invocation, 0);
+        key(inout w, in "running_ns");
+        decimal_string(inout w, observed.running.try_get(i).unwrap_or(0));
+        end_object(inout w);
+    }
+    end_array(inout w);
+}
+
+fn provider_scope(p: Provider) -> Str {
+    match p {
+        Provider::ProviderGroup => GROUP_SCOPE,
+        Provider::ProviderRdpmc => RDPMC_SCOPE,
+        Provider::ProviderKpc => KPC_SCOPE,
+    }
+}
+
+pub fn write_pmu(inout w: JsonOut, provider: Provider, in report: Report, in observed: Observed) {
+    begin_object(inout w);
+    key(inout w, in "cycles_pairs");
+    write_pairs(inout w, in observed.cycle_pairs.as_slice(), Metric::MetricCycles);
+    key(inout w, in "cycles_unit");
+    string(inout w, in metric_unit(Metric::MetricCycles));
+    key(inout w, in "instructions_pairs");
+    write_pairs(inout w, in observed.instruction_pairs.as_slice(), Metric::MetricInstructions);
+    key(inout w, in "instructions_unit");
+    string(inout w, in metric_unit(Metric::MetricInstructions));
+    key(inout w, in "provider");
+    string(inout w, in provider_name(provider));
+    key(inout w, in "requested");
+    boolean(inout w, true);
+    key(inout w, in "scope");
+    string(inout w, in provider_scope(provider));
+    key(inout w, in "status");
+    string(inout w, in "measured");
+    key(inout w, in "windows");
+    write_pmu_windows(inout w, in report, in observed);
+    end_object(inout w);
+}
+
+// `validate_pmu`'s size checks on the windows the counters saw: a mismatch is
+// the tool's error, said in `error`.
+pub fn observed_consistent(
+    in o: Options,
+    in report: Report,
+    in observed: Observed,
+    inout error: ChunkSeq[u8]
+) -> bool {
+    let windows = wrapping_mul(wrapping_add(o.warmup, o.epochs), WINDOWS_PER_EPOCH);
+    if report.windows.len() != windows
+        || observed.cycles.len() != windows
+        || observed.instructions.len() != windows
+        || observed.enabled.len() != windows
+        || observed.running.len() != windows
+        || observed.cycle_pairs.len() != o.epochs
+        || observed.instruction_pairs.len() != o.epochs
+    {
+        put(inout error, in SIZE_MISMATCH);
+        return false;
+    }
+    true
+}
+
+pub fn pair_error_text(e: PortError, inout error: ChunkSeq[u8]) {
+    port_error_text(e, inout error);
+}
+
+// ---- a run the observer or a callback ended --------------------------------
+
+fn put_observer(inout text: ChunkSeq[u8], after: bool, in why: Unavailable) {
+    if after {
+        put(inout text, in PHASE_AFTER_NAME);
+    } else {
+        put(inout text, in PHASE_BEFORE_NAME);
+    }
+    put(inout text, in ": ");
+    unavailable_text(in why, inout text);
+}
+
+// `secondary` of the report: the observer's failure.
+fn write_observer(inout w: JsonOut, after: bool, inv: Invocation, in why: Unavailable) {
+    begin_object(inout w);
+    key(inout w, in "invocation");
+    write_invocation(inout w, inv, 0);
+    key(inout w, in "phase");
+    if after {
+        string(inout w, in PHASE_AFTER_NAME);
+    } else {
+        string(inout w, in PHASE_BEFORE_NAME);
+    }
+    key(inout w, in "unavailable");
+    write_unavailable(inout w, in why);
+    end_object(inout w);
+}
+
+fn write_harness(inout w: JsonOut, in message: Slice[u8]) {
+    begin_object(inout w);
+    key(inout w, in "error");
+    string_bytes(inout w, in message);
+    key(inout w, in "kind");
+    string(inout w, in KIND_HARNESS);
+    end_object(inout w);
+}
+
+fn write_callback(inout w: JsonOut, done: Completion, in reason: Option[KernelError]) {
+    let inv = done.invocation;
+    begin_object(inout w);
+    key(inout w, in "arm");
+    string(inout w, in arm_word(inv.arm));
+    key(inout w, in "cleanup_errors");
+    unsigned(inout w, 0);
+    key(inout w, in "error");
+    match reason {
+        Option::Some(e) => string(inout w, in kernel_error_text(e)),
+        Option::None => string(inout w, in CALLBACK_FAILED),
+    };
+    key(inout w, in "invocation");
+    write_invocation(inout w, inv, wrapping_sub(done.attempted, 1));
+    key(inout w, in "kind");
+    string(inout w, in KIND_CALLBACK);
+    key(inout w, in "phase");
+    string(inout w, in PHASE_RUN);
+    end_object(inout w);
+}
+
+// What the document of a failed observed run says: everything optional is
+// null unless given.
+struct Parts {
+    inconclusive: bool,
+    message: ChunkSeq[u8],
+    primary: ChunkSeq[u8],
+    observer: ChunkSeq[u8],
+    completion: ChunkSeq[u8],
+    cleanup: bool
+}
+
+fn emit(in o: Options, in parts: Parts, in extras: Extras, inout outcome: Outcome) {
+    let mut w = json_out(false);
+    begin_object(inout w);
+    write_asm_member(inout w, in extras);
+    key(inout w, in "completion");
+    if parts.completion.len() != 0 {
+        w.bytes.extend(in parts.completion.as_slice());
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "error");
+    string_bytes(inout w, in parts.message.as_slice());
+    key(inout w, in "evidence");
+    begin_object(inout w);
+    key(inout w, in "hardware_pmu");
+    string(inout w, in UNAVAILABLE);
+    key(inout w, in "vectorization");
+    write_vectorization_status(inout w, in extras);
+    key(inout w, in "zero_allocation");
+    string(inout w, in UNAVAILABLE);
+    end_object(inout w);
+    key(inout w, in "metric");
+    string(inout w, in metric_name(o.metric));
+    key(inout w, in "observer_cleanup_errors");
+    if parts.cleanup {
+        unsigned(inout w, 0);
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "observer_error");
+    if parts.observer.len() != 0 {
+        w.bytes.extend(in parts.observer.as_slice());
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "pmu");
+    begin_object(inout w);
+    key(inout w, in "provider");
+    string(inout w, in provider_name(o.provider));
+    key(inout w, in "requested");
+    boolean(inout w, true);
+    key(inout w, in "status");
+    if parts.observer.len() != 0 {
+        string(inout w, in UNAVAILABLE);
+    } else {
+        string(inout w, in "incomplete");
+    }
+    end_object(inout w);
+    key(inout w, in "primary_error");
+    if parts.primary.len() != 0 {
+        w.bytes.extend(in parts.primary.as_slice());
+    } else {
+        null(inout w);
+    }
+    key(inout w, in "provider_requested");
+    string(inout w, in provider_name(o.provider));
+    key(inout w, in "schema");
+    string(inout w, in SCHEMA);
+    key(inout w, in "status");
+    if parts.inconclusive {
+        string(inout w, in STATUS_INCONCLUSIVE);
+    } else {
+        string(inout w, in STATUS_ERROR);
+    }
+    key(inout w, in "unit");
+    string(inout w, in metric_unit(o.metric));
+    write_vectorization_member(inout w, in extras);
+    end_object(inout w);
+    outcome.data.extend(in w.bytes.as_slice());
+    outcome.text.extend(in parts.message.as_slice());
+    put(inout outcome.text, in RUN_FAILED_NOTE);
+    outcome.failure.extend(in parts.message.as_slice());
+    outcome.has_failure = true;
+    attach_listing(inout outcome, in extras);
+}
+
+fn completion_bytes(c: Completion) -> ChunkSeq[u8] {
+    let mut w = json_out(false);
+    write_completion(inout w, c);
+    w.bytes
+}
+
+fn observer_bytes(after: bool, inv: Invocation, in why: Unavailable) -> ChunkSeq[u8] {
+    let mut w = json_out(false);
+    write_observer(inout w, after, inv, in why);
+    w.bytes
+}
+
+// The harness (`PortError`) ended the run before any window.
+pub fn harness_outcome(in o: Options, e: PortError, in extras: Extras, inout outcome: Outcome) {
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    port_error_text(e, inout message);
+    let mut primary = json_out(false);
+    write_harness(inout primary, in message.as_slice());
+    emit(
+        in o,
+        in Parts {
+            inconclusive: false,
+            message: message,
+            primary: primary.bytes,
+            observer: ChunkSeq::new[u8](),
+            completion: ChunkSeq::new[u8](),
+            cleanup: false
+        },
+        in extras,
+        inout outcome
+    );
+}
+
+// A window failed: `fault` is the counters' failure when `failure` names one,
+// `reason` the kernel's error of a failing call. The failure is the primary
+// error unless only the observer failed.
+pub fn failure_outcome(
+    in o: Options,
+    failure: Failure,
+    reason: Option[KernelError],
+    fault: Fault,
+    in extras: Extras,
+    inout outcome: Outcome
+) {
+    let why = fault_unavailable(fault);
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match failure {
+        Failure::Before(inv, _id) => {
+            put(inout message, in "observer Before at ");
+            invocation_debug(inv, 0, inout message);
+            put(inout message, in ": ");
+            unavailable_text(in why, inout message);
+            put(inout message, in " (0 cleanup errors)");
+            emit(
+                in o,
+                in Parts {
+                    inconclusive: true,
+                    message: message,
+                    primary: ChunkSeq::new[u8](),
+                    observer: observer_bytes(false, inv, in why),
+                    completion: ChunkSeq::new[u8](),
+                    cleanup: true
+                },
+                in extras,
+                inout outcome
+            );
+        },
+        Failure::After(done, _id) => {
+            put(inout message, in "observer After at ");
+            invocation_debug(done.invocation, 0, inout message);
+            put(inout message, in ": ");
+            unavailable_text(in why, inout message);
+            put(inout message, in " (0 cleanup errors)");
+            emit(
+                in o,
+                in Parts {
+                    inconclusive: true,
+                    message: message,
+                    primary: ChunkSeq::new[u8](),
+                    observer: observer_bytes(true, done.invocation, in why),
+                    completion: completion_bytes(done),
+                    cleanup: true
+                },
+                in extras,
+                inout outcome
+            );
+        },
+        Failure::Callback(done, _id, secondary) => {
+            failure_text(in failure, reason, inout message);
+            let mut primary = json_out(false);
+            write_callback(inout primary, done, in reason);
+            let mut observer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if let Option::Some(_) = secondary {
+                put(inout message, in "; observer ");
+                put_observer(inout message, true, in why);
+                observer = observer_bytes(true, done.invocation, in why);
+            }
+            emit(
+                in o,
+                in Parts {
+                    inconclusive: false,
+                    message: message,
+                    primary: primary.bytes,
+                    observer: observer,
+                    completion: completion_bytes(done),
+                    cleanup: false
+                },
+                in extras,
+                inout outcome
+            );
+        },
+        Failure::Clock(done, secondary) => {
+            failure_text(in failure, reason, inout message);
+            let mut primary = json_out(false);
+            write_harness(inout primary, in message.as_slice());
+            let mut observer: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            if let Option::Some(_) = secondary {
+                put(inout message, in "; observer ");
+                put_observer(inout message, true, in why);
+                observer = observer_bytes(true, done.invocation, in why);
+            }
+            emit(
+                in o,
+                in Parts {
+                    inconclusive: false,
+                    message: message,
+                    primary: primary.bytes,
+                    observer: observer,
+                    completion: completion_bytes(done),
+                    cleanup: false
+                },
+                in extras,
+                inout outcome
+            );
+        },
+    };
+}

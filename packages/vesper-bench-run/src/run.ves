@@ -1,0 +1,103 @@
+// The unobserved timed run of two loaded kernels: `run_abba` over both
+// images with the Instant clock (@vesper/bench-time), then the report.
+use @vesper/bench-kernel::{Kernel, KernelError};
+use @vesper/bench-pmu::{PerfGroup};
+use @vesper/bench-time::{Evidence, Measurement, measure_observed};
+use @vesper/tool-bench-kit::Config;
+use @vesper/tool-bench-kit::options::Options;
+use self::errors::{failure_text, kernel_error_text, port_error_text};
+use self::observed::{failure_outcome, harness_outcome};
+use self::timed::{ArmInfo, Extras, time_outcome};
+use self::Outcome;
+
+// RunConfig::default's budgets: the total calls `bench` allows
+// (MAX_CALLS) and the budget checked between windows (10 s).
+const MAX_CALLS: usize = 1000000;
+const MAX_ELAPSED_NANOS: u64 = 10000000000;
+// The layout seed of every unrandomized run (RunConfig::default).
+const LAYOUT_SEED: u64 = 0;
+
+// `Options::config` of the Rust tool.
+pub fn run_config(in o: Options) -> Config {
+    Config {
+        epochs: narrow_usize(o.epochs),
+        warmup_epochs: narrow_usize(o.warmup),
+        operations_per_window: narrow_usize(o.iterations),
+        max_total_calls: MAX_CALLS,
+        max_elapsed_nanos: MAX_ELAPSED_NANOS,
+        layout_seed: LAYOUT_SEED
+    }
+}
+
+fn close_error(result: Result[Unit, KernelError], inout error: ChunkSeq[u8]) -> bool {
+    match result {
+        Result::Ok(_) => true,
+        Result::Err(e) => {
+            error.extend(in kernel_error_text(e).as_bytes());
+            false
+        },
+    }
+}
+
+// Measure `baseline` against `candidate` and render the report into
+// `outcome`; the kernels are closed either way. With `--pmu` the counters of
+// `group` observe every window (the caller closes them) and a failed run is a
+// report, not the tool's error. Otherwise a failed run is the tool's error, in
+// `error`.
+pub fn run_time(
+    in o: Options,
+    sink baseline: Kernel,
+    sink candidate: Kernel,
+    in baseline_info: ArmInfo,
+    in candidate_info: ArmInfo,
+    in baseline_label: Slice[u8],
+    group: PerfGroup,
+    in extras: Extras,
+    inout outcome: Outcome,
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[PerfSys]] {
+    let evidence = measure_observed(sink baseline, sink candidate, run_config(in o), o.pmu, group);
+    let Evidence {
+        measurement,
+        baseline: base,
+        candidate: cand,
+        error: reason,
+        observed
+    } = evidence;
+    match measurement {
+        Measurement::Timed(report) => {
+            if !close_error(base.close, inout error) || !close_error(cand.close, inout error) {
+                return false;
+            }
+            time_outcome(
+                in o,
+                in baseline_info,
+                base.calls,
+                in candidate_info,
+                cand.calls,
+                in baseline_label,
+                in report,
+                in observed,
+                in extras,
+                inout outcome,
+                inout error
+            )
+        },
+        Measurement::WindowFailure(failure) => {
+            if o.pmu {
+                failure_outcome(in o, failure, reason, observed.fault, in extras, inout outcome);
+                return true;
+            }
+            failure_text(in failure, reason, inout error);
+            false
+        },
+        Measurement::MeasurementFailure(e) => {
+            if o.pmu {
+                harness_outcome(in o, e, in extras, inout outcome);
+                return true;
+            }
+            port_error_text(e, inout error);
+            false
+        },
+    }
+}
