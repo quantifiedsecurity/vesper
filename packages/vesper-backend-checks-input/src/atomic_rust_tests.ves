@@ -1,0 +1,644 @@
+// The nine tests of `crates/vesper-silicon/tests/atomic.rs` (IrqGuard,
+// sleep-in-atomic and lock-order checks), ported to the Vesper checker (#7987).
+// The Rust tests built Cranelift functions with `func` and `branchy`; here the
+// same shapes are built with the Vesper Cranelift builder and emitted to the
+// tables `check_atomic` reads. Function `n` is named `u0:n`, and so is the
+// external a call to `n` reaches, as in `atomic_tests.ves`. Every case runs for
+// the architecture the Rust test used.
+test {
+    use @vesper/backend-checks::input::{
+        Cx, RW, R_HAS_INST, R_MSG_AT, R_MSG_LEN, R_RULE_AT, R_RULE_LEN, V_STACK
+    };
+    use @vesper/backend-checks::report::{raw_count};
+    use @vesper/backend-checks::util::{g};
+    use @vesper/cranelift-native::builder::{Builder, new_builder};
+    use @vesper/cranelift-native::func::{AbiParam, NONE, SigData, w};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, Decls};
+    use @vesper/cranelift-native::machine_cfg::{TARGET_AARCH64, TARGET_X86, target_flags};
+    use @vesper/cranelift-native::types::{TY_I64};
+    use self::atomic::{check_atomic};
+    use self::atomic_calls::{AtomicPolicy, LockSpec, atomic_policy};
+    use self::build::{Emitted, begin, emit};
+
+    // The externals the policy names; the functions use the ids below them.
+    const GUARD: u32 = 20;
+    const RESTORE: u32 = 21;
+    const LOCK_STATS: u32 = 22;
+    const UNLOCK_STATS: u32 = 23;
+    const LOCK_QUEUE: u32 = 24;
+    const UNLOCK_QUEUE: u32 = 25;
+    const AWAIT: u32 = 26;
+    const YIELD: u32 = 27;
+    const ALLOC: u32 = 28;
+    const DECIMAL: u32 = 10;
+    const ASCII_ZERO: u8 = 48;
+    const NAME_PREFIX: Str = "u0:";
+    // An address a call through a pointer jumps to; the checker never reads it.
+    const OPAQUE_TARGET: u64 = 4096;
+    const BRANCH_CONDITION: u64 = 1;
+    // `Decls::functions`: more than the ids above.
+    const DECLARED_FUNCTIONS: u64 = 32;
+
+    const RULE_GUARDLESS: Str = "silicon.irq.lock_without_guard";
+    const RULE_SLEEP: Str = "silicon.irq.sleep_in_atomic";
+    const RULE_ALLOC: Str = "silicon.irq.alloc_in_atomic";
+    const RULE_ISR_SLEEP: Str = "silicon.irq.suspend_in_isr";
+    const RULE_ESCAPES: Str = "silicon.irq.guard_or_lock_escapes";
+    const RULE_JOIN: Str = "silicon.irq.unbalanced_join";
+    const RULE_RECURSIVE: Str = "silicon.irq.recursive_lock";
+    const RULE_UNHELD: Str = "silicon.irq.release_not_held";
+    const RULE_CYCLE: Str = "silicon.irq.lock_order_cycle";
+    const RULE_UNRESOLVED: Str = "silicon.irq.unresolved_call_in_atomic";
+    const RULE_RESTORE_HELD: Str = "silicon.irq.restore_with_isr_lock_held";
+
+    // The calls of `calls` that are not NONE, in order.
+    fn pack(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> ChunkSeq[u32] {
+        let mut found = ChunkSeq::new[u32]();
+        let list: [u32; 6] = [a, b, c, d, e, f];
+        for target in list {
+            if target != NONE {
+                found.push(target);
+            }
+        }
+        found
+    }
+
+    fn calls_in(inout b: Builder, in calls: Slice[u32]) -> bool {
+        let abi = ChunkSeq::new[AbiParam]();
+        let args = ChunkSeq::new[u32]();
+        for target in calls {
+            let callee = b.import_function(
+                target,
+                CC_SYSTEM_V,
+                in abi.as_slice(),
+                in abi.as_slice(),
+                true
+            );
+            if b.call(callee, in args.as_slice()) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    // `fn id() { before; if x { then_calls } else { else_calls }; after }`, or
+    // just `before` when `branchy` is false, then an indirect call when
+    // `indirect` is set (the Rust `func` places it after the direct calls).
+    fn emit_function(
+        inout ctx: Cx,
+        flags: u64,
+        id: u32,
+        branchy: bool,
+        indirect: bool,
+        in before: Slice[u32],
+        in then_calls: Slice[u32],
+        in else_calls: Slice[u32],
+        in after: Slice[u32]
+    ) -> bool {
+        let abi = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        b.set_func_name(0, id);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let args = ChunkSeq::new[u32]();
+        if !calls_in(inout b, in before) {
+            return false;
+        }
+        if branchy {
+            let then_b = b.create_block();
+            let else_b = b.create_block();
+            let join = b.create_block();
+            let cond = b.iconst(TY_I64, BRANCH_CONDITION);
+            b.brif(cond, then_b, in args.as_slice(), else_b, in args.as_slice());
+            b.switch_to_block(then_b);
+            if !calls_in(inout b, in then_calls) {
+                return false;
+            }
+            b.jump(join, in args.as_slice());
+            b.switch_to_block(else_b);
+            if !calls_in(inout b, in else_calls) {
+                return false;
+            }
+            b.jump(join, in args.as_slice());
+            b.switch_to_block(join);
+            if !calls_in(inout b, in after) {
+                return false;
+            }
+        }
+        if indirect {
+            let sigref = b.import_signature(CC_SYSTEM_V, in abi.as_slice(), in abi.as_slice());
+            let target = b.iconst(TY_I64, OPAQUE_TARGET);
+            if b.call_indirect(sigref, target, in args.as_slice()) != 0 {
+                return false;
+            }
+        }
+        b.return_(in args.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let meta = Emitted {
+            key: 0,
+            source: 0,
+            symbol: 0,
+            id: id,
+            optimized: false,
+            inlined: ChunkSeq::new[u64](),
+            callees: ChunkSeq::new[u64](),
+            bound: ChunkSeq::new[u64](),
+            instance_error: Option::None,
+            sret: 0,
+            sret_message: 0,
+            params: ChunkSeq::new[u64]()
+        };
+        let decls = Decls {
+            present: true,
+            functions: DECLARED_FUNCTIONS,
+            data_local: ChunkSeq::new[u8]()
+        };
+        emit(inout ctx, in meta, in f, target_flags(flags), in decls)
+    }
+
+    // A straight-line function making up to six calls.
+    fn straight(
+        inout ctx: Cx,
+        flags: u64,
+        id: u32,
+        a: u32,
+        b: u32,
+        c: u32,
+        d: u32,
+        e: u32,
+        f: u32
+    ) -> bool {
+        let before = pack(a, b, c, d, e, f);
+        let none = ChunkSeq::new[u32]();
+        emit_function(
+            inout ctx,
+            flags,
+            id,
+            false,
+            false,
+            in before.as_slice(),
+            in none.as_slice(),
+            in none.as_slice(),
+            in none.as_slice()
+        )
+    }
+
+    // A function whose last call is through a pointer.
+    fn indirect_after(inout ctx: Cx, flags: u64, id: u32, a: u32) -> bool {
+        let before = pack(a, NONE, NONE, NONE, NONE, NONE);
+        let none = ChunkSeq::new[u32]();
+        emit_function(
+            inout ctx,
+            flags,
+            id,
+            false,
+            true,
+            in before.as_slice(),
+            in none.as_slice(),
+            in none.as_slice(),
+            in none.as_slice()
+        )
+    }
+
+    // A function with two arms (up to two calls each) and one call after the join.
+    fn branching(
+        inout ctx: Cx,
+        flags: u64,
+        id: u32,
+        t0: u32,
+        t1: u32,
+        e0: u32,
+        e1: u32,
+        after: u32
+    ) -> bool {
+        let none = ChunkSeq::new[u32]();
+        let then_calls = pack(t0, t1, NONE, NONE, NONE, NONE);
+        let else_calls = pack(e0, e1, NONE, NONE, NONE, NONE);
+        let joined = pack(after, NONE, NONE, NONE, NONE, NONE);
+        emit_function(
+            inout ctx,
+            flags,
+            id,
+            true,
+            false,
+            in none.as_slice(),
+            in then_calls.as_slice(),
+            in else_calls.as_slice(),
+            in joined.as_slice()
+        )
+    }
+
+    fn digit(value: u32) -> u8 {
+        let mut ch = ASCII_ZERO;
+        for _ in 0..value {
+            ch = wrapping_add(ch, 1);
+        }
+        ch
+    }
+
+    // The symbol of the name `u0:id` (ids below 100).
+    fn name_of(inout ctx: Cx, id: u32) -> u64 {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in NAME_PREFIX.as_bytes());
+        let mut tens: u32 = 0;
+        let mut units = id;
+        for _ in 0..DECIMAL {
+            if units >= DECIMAL {
+                units = wrapping_sub(units, DECIMAL);
+                tens = wrapping_add(tens, 1);
+            }
+        }
+        if tens > 0 {
+            text.push(digit(tens));
+        }
+        text.push(digit(units));
+        w(ctx.names.intern(in text.as_slice()))
+    }
+
+    // The policy of the Rust tests, over the ids above.
+    fn policy(inout ctx: Cx) -> AtomicPolicy {
+        let mut p = atomic_policy();
+        p.guard_acquire.push(name_of(inout ctx, GUARD));
+        p.guard_release.push(name_of(inout ctx, RESTORE));
+        p.locks.push(LockSpec {
+            name: w(ctx.names.intern(in "stats".as_bytes())),
+            acquire: name_of(inout ctx, LOCK_STATS),
+            release: name_of(inout ctx, UNLOCK_STATS),
+            isr_shared: true
+        });
+        p.locks.push(LockSpec {
+            name: w(ctx.names.intern(in "queue".as_bytes())),
+            acquire: name_of(inout ctx, LOCK_QUEUE),
+            release: name_of(inout ctx, UNLOCK_QUEUE),
+            isr_shared: false
+        });
+        p.suspending.push(name_of(inout ctx, AWAIT));
+        p.suspending.push(name_of(inout ctx, YIELD));
+        p.allocating.push(name_of(inout ctx, ALLOC));
+        p
+    }
+
+    fn spells(inout ctx: Cx, at: u64, len: u64, in expected: Str) -> bool {
+        let first = g(in ctx.raw_findings, at);
+        let end = wrapping_add(first, g(in ctx.raw_findings, len));
+        let sym = ctx.names.intern(in ctx.report.text[first..end]);
+        ctx.names.spells(sym, in expected.as_bytes())
+    }
+
+    fn is_rule(inout ctx: Cx, row: u64, in rule: Str) -> bool {
+        let base = wrapping_mul(row, RW);
+        spells(inout ctx, wrapping_add(base, R_RULE_AT), wrapping_add(base, R_RULE_LEN), in rule)
+    }
+
+    // How many findings function `id` has, whatever the rule.
+    fn all_for(inout ctx: Cx, id: u32) -> u64 {
+        let who = name_of(inout ctx, id);
+        let mut n: u64 = 0;
+        for row in 0..raw_count(in ctx) {
+            if g(in ctx.raw_findings, wrapping_mul(row, RW)) == who {
+                n = wrapping_add(n, 1);
+            }
+        }
+        n
+    }
+
+    // How many findings of `rule` function `id` has.
+    fn count(inout ctx: Cx, id: u32, in rule: Str) -> u64 {
+        let who = name_of(inout ctx, id);
+        let mut n: u64 = 0;
+        for row in 0..raw_count(in ctx) {
+            if g(in ctx.raw_findings, wrapping_mul(row, RW)) == who
+                && is_rule(inout ctx, row, in rule)
+            {
+                n = wrapping_add(n, 1);
+            }
+        }
+        n
+    }
+
+    // How many findings of `rule` there are in all.
+    fn total(inout ctx: Cx, in rule: Str) -> u64 {
+        let mut n: u64 = 0;
+        for row in 0..raw_count(in ctx) {
+            if is_rule(inout ctx, row, in rule) {
+                n = wrapping_add(n, 1);
+            }
+        }
+        n
+    }
+
+    // The message of the first finding of `rule` is `expected`.
+    fn message_is(inout ctx: Cx, in rule: Str, in expected: Str) -> bool {
+        for row in 0..raw_count(in ctx) {
+            if is_rule(inout ctx, row, in rule) {
+                let base = wrapping_mul(row, RW);
+                return spells(
+                    inout ctx,
+                    wrapping_add(base, R_MSG_AT),
+                    wrapping_add(base, R_MSG_LEN),
+                    in expected
+                );
+            }
+        }
+        false
+    }
+
+    fn has_text(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+        let n = needle.len();
+        if n > hay.len() {
+            return false;
+        }
+        let starts = wrapping_add(wrapping_sub(hay.len(), n), 1);
+        for start in 0..starts {
+            let mut all = true;
+            for k in 0..n {
+                if hay.try_get(wrapping_add(start, k)).unwrap_or(0)
+                    != needle.try_get(k).unwrap_or(1)
+                {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The message of the first finding of `rule` contains `needle`.
+    fn message_has(inout ctx: Cx, in rule: Str, in needle: Str) -> bool {
+        for row in 0..raw_count(in ctx) {
+            if is_rule(inout ctx, row, in rule) {
+                let base = wrapping_mul(row, RW);
+                let first = g(in ctx.raw_findings, wrapping_add(base, R_MSG_AT));
+                let end = wrapping_add(
+                    first,
+                    g(in ctx.raw_findings, wrapping_add(base, R_MSG_LEN))
+                );
+                return has_text(in ctx.report.text[first..end], in needle.as_bytes());
+            }
+        }
+        false
+    }
+
+    // A fresh context for the architecture of `flags`.
+    fn fresh(flags: u64) -> Cx {
+        begin(target_flags(flags), "atomic.ves", "", V_STACK, false)
+    }
+
+    fn guarded_isr_shared_lock_is_accepted(flags: u64) -> bool {
+        let mut ctx = fresh(flags);
+        let p = policy(inout ctx);
+        // record: guard, take stats, bump, release stats, restore.
+        straight(inout ctx, flags, 0, GUARD, LOCK_STATS, 1, UNLOCK_STATS, RESTORE, NONE)
+            && straight(inout ctx, flags, 1, NONE, NONE, NONE, NONE, NONE, NONE)
+            && check_atomic(inout ctx, in p)
+            && raw_count(in ctx) == 0
+    }
+
+    fn test_guarded_isr_shared_lock_is_accepted() -> bool {
+        guarded_isr_shared_lock_is_accepted(TARGET_X86)
+            && guarded_isr_shared_lock_is_accepted(TARGET_AARCH64)
+    }
+
+    fn test_isr_shared_lock_without_guard_is_rejected() -> bool {
+        let mut ctx = fresh(TARGET_X86);
+        let p = policy(inout ctx);
+        // record: take and release stats with no guard.
+        let first = straight(
+            inout ctx,
+            TARGET_X86,
+            0,
+            LOCK_STATS,
+            UNLOCK_STATS,
+            NONE,
+            NONE,
+            NONE,
+            NONE
+        )
+            && check_atomic(inout ctx, in p)
+            && raw_count(in ctx) == 1
+            && is_rule(inout ctx, 0, in RULE_GUARDLESS)
+            && g(in ctx.raw_findings, R_HAS_INST) == 1;
+        // A lock not shared with an ISR does not need the guard.
+        let mut other = fresh(TARGET_X86);
+        let q = policy(inout other);
+        first
+            && straight(
+                inout other,
+                TARGET_X86,
+                0,
+                LOCK_QUEUE,
+                UNLOCK_QUEUE,
+                NONE,
+                NONE,
+                NONE,
+                NONE
+            )
+            && check_atomic(inout other, in q)
+            && raw_count(in other) == 0
+    }
+
+    fn test_suspending_and_allocating_while_guarded_are_rejected_transitively() -> bool {
+        let mut ctx = fresh(TARGET_AARCH64);
+        let p = policy(inout ctx);
+        // bad(0) guards a call to helper(1) -> inner(2) -> await.
+        straight(inout ctx, TARGET_AARCH64, 0, GUARD, 1, RESTORE, NONE, NONE, NONE)
+            && straight(inout ctx, TARGET_AARCH64, 1, 2, NONE, NONE, NONE, NONE, NONE)
+            && straight(inout ctx, TARGET_AARCH64, 2, AWAIT, NONE, NONE, NONE, NONE, NONE)
+            // bad_alloc(3) allocates holding the queue lock.
+        && straight(inout ctx, TARGET_AARCH64, 3, LOCK_QUEUE, ALLOC, UNLOCK_QUEUE, NONE, NONE, NONE)
+        // fine(4) suspends outside atomic context.
+        && straight(inout ctx, TARGET_AARCH64, 4, 1, GUARD, RESTORE, NONE, NONE, NONE)
+            && check_atomic(inout ctx, in p)
+            && total(inout ctx, in RULE_SLEEP) == 1
+            && count(inout ctx, 0, in RULE_SLEEP) == 1
+            && message_is(
+                inout ctx,
+                in RULE_SLEEP,
+                in "call in atomic context reaches a forbidden effect: u0:1 -> u0:2 -> u0:26"
+            )
+            && total(inout ctx, in RULE_ALLOC) == 1
+            && count(inout ctx, 3, in RULE_ALLOC) == 1
+            && raw_count(in ctx) == 2
+    }
+
+    fn test_isr_roots_may_not_reach_suspension() -> bool {
+        let mut ctx = fresh(TARGET_X86);
+        let mut p = policy(inout ctx);
+        p.isr_roots.push(name_of(inout ctx, 0));
+        p.isr_roots.push(name_of(inout ctx, 2));
+        // eth_mac_rx_isr(0) reaches notify(1) -> yield; good_isr(2) only locks.
+        straight(inout ctx, TARGET_X86, 0, LOCK_STATS, UNLOCK_STATS, 1, NONE, NONE, NONE)
+            && straight(inout ctx, TARGET_X86, 1, YIELD, NONE, NONE, NONE, NONE, NONE)
+            && straight(inout ctx, TARGET_X86, 2, LOCK_STATS, UNLOCK_STATS, NONE, NONE, NONE, NONE)
+            && check_atomic(inout ctx, in p)
+            // ISR context may take the ISR-shared lock without an IrqGuard.
+        && total(inout ctx, in RULE_GUARDLESS) == 0
+            && total(inout ctx, in RULE_ISR_SLEEP) == 1
+            && count(inout ctx, 0, in RULE_ISR_SLEEP) == 1
+            && message_has(inout ctx, in RULE_ISR_SLEEP, in "u0:1 -> u0:27")
+            && all_for(inout ctx, 2) == 0
+    }
+
+    fn test_unbalanced_guards_and_escapes_are_rejected() -> bool {
+        let mut ctx = fresh(TARGET_X86);
+        let p = policy(inout ctx);
+        // half(0): guard taken on one branch only.
+        branching(inout ctx, TARGET_X86, 0, GUARD, NONE, NONE, NONE, RESTORE)
+        // leaks(1): never restores.
+        && straight(inout ctx, TARGET_X86, 1, GUARD, NONE, NONE, NONE, NONE, NONE)
+        // double_release(2): restores twice.
+        && straight(inout ctx, TARGET_X86, 2, GUARD, RESTORE, RESTORE, NONE, NONE, NONE)
+        // relock(3): takes the queue lock twice.
+        && straight(
+            inout ctx,
+            TARGET_X86,
+            3,
+            LOCK_QUEUE,
+            LOCK_QUEUE,
+            UNLOCK_QUEUE,
+            UNLOCK_QUEUE,
+            NONE,
+            NONE
+        )
+        // both(4): balanced on both branches.
+        && branching(inout ctx, TARGET_X86, 4, GUARD, RESTORE, GUARD, RESTORE, NONE)
+            && check_atomic(inout ctx, in p)
+            && count(inout ctx, 0, in RULE_JOIN) >= 1
+            && count(inout ctx, 1, in RULE_ESCAPES) == 1
+            && all_for(inout ctx, 1) == 1
+            && count(inout ctx, 2, in RULE_UNHELD) == 1
+            && all_for(inout ctx, 2) == 1
+            && count(inout ctx, 3, in RULE_RECURSIVE) >= 1
+            && all_for(inout ctx, 4) == 0
+    }
+
+    fn test_lock_order_cycles_are_rejected_including_through_callees() -> bool {
+        let mut ctx = fresh(TARGET_AARCH64);
+        let p = policy(inout ctx);
+        // ab(0) takes stats, then queue through take_queue(1); ba(2) takes them
+        // the other way round.
+        let cyclic = straight(
+            inout ctx,
+            TARGET_AARCH64,
+            0,
+            GUARD,
+            LOCK_STATS,
+            1,
+            UNLOCK_STATS,
+            RESTORE,
+            NONE
+        )
+            && straight(
+                inout ctx,
+                TARGET_AARCH64,
+                1,
+                LOCK_QUEUE,
+                UNLOCK_QUEUE,
+                NONE,
+                NONE,
+                NONE,
+                NONE
+            )
+            && straight(
+                inout ctx,
+                TARGET_AARCH64,
+                2,
+                GUARD,
+                LOCK_QUEUE,
+                LOCK_STATS,
+                UNLOCK_STATS,
+                UNLOCK_QUEUE,
+                RESTORE
+            )
+            && check_atomic(inout ctx, in p)
+            && raw_count(in ctx) == 1
+            && total(inout ctx, in RULE_CYCLE) == 1
+            && message_has(inout ctx, in RULE_CYCLE, in "stats")
+            && message_has(inout ctx, in RULE_CYCLE, in "queue");
+        // Consistent order everywhere: no cycle.
+        let mut other = fresh(TARGET_AARCH64);
+        let q = policy(inout other);
+        cyclic
+            && straight(
+                inout other,
+                TARGET_AARCH64,
+                0,
+                GUARD,
+                LOCK_STATS,
+                1,
+                UNLOCK_STATS,
+                RESTORE,
+                NONE
+            )
+            && straight(
+                inout other,
+                TARGET_AARCH64,
+                1,
+                LOCK_QUEUE,
+                UNLOCK_QUEUE,
+                NONE,
+                NONE,
+                NONE,
+                NONE
+            )
+            && check_atomic(inout other, in q)
+            && raw_count(in other) == 0
+    }
+
+    fn test_indirect_calls_in_atomic_context_need_targets() -> bool {
+        let mut ctx = fresh(TARGET_X86);
+        let p = policy(inout ctx);
+        // cb(0) guards, then calls through a pointer; h(1) is unrelated.
+        indirect_after(inout ctx, TARGET_X86, 0, GUARD)
+            && straight(inout ctx, TARGET_X86, 1, NONE, NONE, NONE, NONE, NONE, NONE)
+            && check_atomic(inout ctx, in p)
+            && total(inout ctx, in RULE_UNRESOLVED) >= 1
+    }
+
+    fn test_helpers_shared_by_isr_and_thread_code_still_need_the_guard() -> bool {
+        let mut ctx = fresh(TARGET_X86);
+        let mut p = policy(inout ctx);
+        p.isr_roots.push(name_of(inout ctx, 0));
+        p.isr_roots.push(name_of(inout ctx, 4));
+        // isr(0) and thread_entry(1) both call bump_stats(2); isr2(4) calls
+        // isr_only_helper(3).
+        straight(inout ctx, TARGET_X86, 0, 2, NONE, NONE, NONE, NONE, NONE)
+            && straight(inout ctx, TARGET_X86, 1, 2, NONE, NONE, NONE, NONE, NONE)
+            && straight(inout ctx, TARGET_X86, 2, LOCK_STATS, UNLOCK_STATS, NONE, NONE, NONE, NONE)
+            && straight(inout ctx, TARGET_X86, 3, LOCK_STATS, UNLOCK_STATS, NONE, NONE, NONE, NONE)
+            && straight(inout ctx, TARGET_X86, 4, 3, NONE, NONE, NONE, NONE, NONE)
+            && check_atomic(inout ctx, in p)
+            && total(inout ctx, in RULE_GUARDLESS) == 1
+            && count(inout ctx, 2, in RULE_GUARDLESS) == 1
+    }
+
+    fn test_restoring_interrupts_while_isr_lock_held_is_rejected() -> bool {
+        let mut ctx = fresh(TARGET_AARCH64);
+        let p = policy(inout ctx);
+        // early_restore(0) restores before releasing the lock; nested_ok(1)
+        // restores the inner guard first and the lock after the outer one.
+        straight(inout ctx, TARGET_AARCH64, 0, GUARD, LOCK_STATS, RESTORE, UNLOCK_STATS, NONE, NONE)
+            && straight(
+                inout ctx,
+                TARGET_AARCH64,
+                1,
+                GUARD,
+                GUARD,
+                LOCK_STATS,
+                RESTORE,
+                UNLOCK_STATS,
+                RESTORE
+            )
+            && check_atomic(inout ctx, in p)
+            && raw_count(in ctx) == 1
+            && count(inout ctx, 0, in RULE_RESTORE_HELD) == 1
+    }
+}
