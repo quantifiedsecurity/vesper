@@ -1,0 +1,234 @@
+// The replay of the goldens of @vesper/fmt: each recorded call is made again with
+// its recorded arguments, and the result (or the error) must be the recorded
+// one, word for word. The golden holds the calls the Rust tests of vesper-fmt
+// made through the generated binding (tests/format.rs, sugar.rs, recovery.rs,
+// proof_lean.rs and the others at the rust-compiler-final tag), so these tests
+// are those Rust tests, replayed against the package alone. The golden is
+// several files, since the reader stops at 1 MiB: `fmt.calls` and four of the
+// sources over 40 KB each (`fmt-large-NN.calls`). A recovery result is an
+// owned handle, so the golden holds one row per accessor, each made
+// from a fresh `format_recovery` call with the same arguments.
+use @vesper/fmt::{
+    FmtFail, RecoveryFormat, blake3, format, format_recovery, recovery_changed, recovery_edits,
+    recovery_error, recovery_formatted, recovery_ok, recovery_output
+};
+use @vesper-test/golden::{
+    Call, Index, arg, call, call_count, decode_bytes, decode_word, index, matches, name, push_bytes,
+    push_word, push_words
+};
+
+// The functions of the golden.
+pub const FN_FORMAT: Str = "format";
+pub const FN_BLAKE3: Str = "blake3";
+pub const FN_RECOVERY_OK: Str = "recovery_ok";
+pub const FN_RECOVERY_ERROR: Str = "recovery_error";
+pub const FN_RECOVERY_CHANGED: Str = "recovery_changed";
+pub const FN_RECOVERY_FORMATTED: Str = "recovery_formatted";
+pub const FN_RECOVERY_EDITS: Str = "recovery_edits";
+pub const FN_RECOVERY_OUTPUT: Str = "recovery_output";
+const LEAST_RECOVERY: u64 = 140;
+// The argument places of a call: the source, then the six limits in the order
+// of the binding.
+const ARG_SOURCE: u64 = 0;
+const ARG_MAX_INPUT_BYTES: u64 = 1;
+const ARG_MAX_OUTPUT_BYTES: u64 = 2;
+const ARG_MAX_TOKENS: u64 = 3;
+const ARG_MAX_DOC_NODES: u64 = 4;
+const ARG_MAX_DEPTH: u64 = 5;
+const ARG_MAX_WORK: u64 = 6;
+
+// Decoding the recorded arguments.
+
+fn arg_word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_word(in text[a..b])
+}
+
+// The text of a call's string argument: the recorded bytes are UTF-8.
+fn arg_string(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> String {
+    let (a, b) = arg(in text, in ix, c, i);
+    let bytes = decode_bytes(in text[a..b]);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+// Encoding the actual results, as the recorder wrote them.
+
+fn push_fail(inout got: ChunkSeq[u8], e: FmtFail) {
+    let mut w = ChunkSeq::new[u64]();
+    w.push(e.code);
+    w.push(e.offset);
+    push_words(inout got, in w.as_slice());
+}
+
+fn bool_word(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+// Whether the call's text is `function`.
+fn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in function.as_bytes())
+}
+
+fn try_format(
+    in source: Str,
+    max_input_bytes: u64,
+    max_output_bytes: u64,
+    max_tokens: u64,
+    max_doc_nodes: u64,
+    max_depth: u64,
+    max_work: u64
+) -> Result[ChunkSeq[u8], FmtFail] {
+    handle Fail[FmtFail] in {
+        Result::Ok[ChunkSeq[u8], FmtFail](format(
+            in source,
+            max_input_bytes,
+            max_output_bytes,
+            max_tokens,
+            max_doc_nodes,
+            max_depth,
+            max_work
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[ChunkSeq[u8], FmtFail](e),
+    }
+}
+
+// One check per exported function.
+
+fn check_format(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let source = arg_string(in text, in ix, c, ARG_SOURCE);
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match try_format(
+        in source.as_str(),
+        arg_word(in text, in ix, c, ARG_MAX_INPUT_BYTES),
+        arg_word(in text, in ix, c, ARG_MAX_OUTPUT_BYTES),
+        arg_word(in text, in ix, c, ARG_MAX_TOKENS),
+        arg_word(in text, in ix, c, ARG_MAX_DOC_NODES),
+        arg_word(in text, in ix, c, ARG_MAX_DEPTH),
+        arg_word(in text, in ix, c, ARG_MAX_WORK)
+    ) {
+        Result::Ok(output) => {
+            push_bytes(inout got, in output.as_slice());
+            true
+        },
+        Result::Err(e) => {
+            push_fail(inout got, e);
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_blake3(in text: Slice[u8], in ix: Index, c: Call) -> bool eff [Ffi[Blake3]] {
+    let data = arg_string(in text, in ix, c, ARG_SOURCE);
+    let h = blake3(in data.as_str());
+    let mut w = ChunkSeq::new[u64]();
+    w.push(h.w0);
+    w.push(h.w1);
+    w.push(h.w2);
+    w.push(h.w3);
+    let mut got = ChunkSeq::new[u8]();
+    push_words(inout got, in w.as_slice());
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn recovered(in text: Slice[u8], in ix: Index, c: Call) -> RecoveryFormat {
+    let source = arg_string(in text, in ix, c, ARG_SOURCE);
+    format_recovery(
+        in source.as_str(),
+        arg_word(in text, in ix, c, ARG_MAX_INPUT_BYTES),
+        arg_word(in text, in ix, c, ARG_MAX_OUTPUT_BYTES),
+        arg_word(in text, in ix, c, ARG_MAX_TOKENS),
+        arg_word(in text, in ix, c, ARG_MAX_DOC_NODES),
+        arg_word(in text, in ix, c, ARG_MAX_DEPTH),
+        arg_word(in text, in ix, c, ARG_MAX_WORK)
+    )
+}
+
+fn check_recovery(in text: Slice[u8], in ix: Index, c: Call, in function: Str) -> bool {
+    let r = recovered(in text, in ix, c);
+    let mut got = ChunkSeq::new[u8]();
+    if function == FN_RECOVERY_OK {
+        push_word(inout got, bool_word(recovery_ok(in r)));
+    } else if function == FN_RECOVERY_ERROR {
+        push_fail(inout got, recovery_error(in r));
+    } else if function == FN_RECOVERY_CHANGED {
+        push_word(inout got, bool_word(recovery_changed(in r)));
+    } else if function == FN_RECOVERY_FORMATTED {
+        push_word(inout got, recovery_formatted(in r));
+    } else if function == FN_RECOVERY_EDITS {
+        let edits = recovery_edits(in r);
+        push_words(inout got, in edits.as_slice());
+    } else {
+        let output = recovery_output(in r);
+        push_bytes(inout got, in output.as_slice());
+    }
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+// Makes the recorded call again, if it is a call of `function`.
+fn check_call(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    in function: Str
+) -> bool eff [Ffi[Blake3]] {
+    if function == FN_FORMAT {
+        check_format(in text, in ix, c)
+    } else if function == FN_BLAKE3 {
+        check_blake3(in text, in ix, c)
+    } else {
+        check_recovery(in text, in ix, c, in function)
+    }
+}
+
+// Whether every recorded call of `function` in `text` is made again with its
+// recorded result.
+fn replays(in text: Slice[u8], in ix: Index, in function: Str) -> bool eff [Ffi[Blake3]] {
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if is_call_of(in text, c, in function) {
+            all_match = all_match && check_call(in text, in ix, c, in function);
+        }
+    }
+    all_match
+}
+
+// The number of recorded calls in `text`.
+pub fn rows(in text: Slice[u8]) -> u64 {
+    call_count(in index(in text))
+}
+
+// The set of functions of `text` that did not replay, one bit each (0: all
+// replayed). The bits are `BIT_*`.
+const EXIT_MATCHED: u64 = 0;
+const BIT_FORMAT: u64 = 1;
+const BIT_RECOVERY_OK: u64 = 2;
+const BIT_RECOVERY_ERROR: u64 = 4;
+const BIT_RECOVERY_CHANGED: u64 = 8;
+const BIT_RECOVERY_FORMATTED: u64 = 16;
+const BIT_RECOVERY_EDITS: u64 = 32;
+const BIT_RECOVERY_OUTPUT: u64 = 64;
+const BIT_BLAKE3: u64 = 128;
+
+fn failed_bit(ok: bool, bit: u64) -> u64 {
+    if ok { EXIT_MATCHED } else { bit }
+}
+
+pub fn mismatches(in text: Slice[u8]) -> u64 eff [Ffi[Blake3]] {
+    let ix = index(in text);
+    failed_bit(replays(in text, in ix, in FN_FORMAT), BIT_FORMAT)
+        | failed_bit(replays(in text, in ix, in FN_RECOVERY_OK), BIT_RECOVERY_OK)
+        | failed_bit(replays(in text, in ix, in FN_RECOVERY_ERROR), BIT_RECOVERY_ERROR)
+        | failed_bit(replays(in text, in ix, in FN_RECOVERY_CHANGED), BIT_RECOVERY_CHANGED)
+        | failed_bit(replays(in text, in ix, in FN_RECOVERY_FORMATTED), BIT_RECOVERY_FORMATTED)
+        | failed_bit(replays(in text, in ix, in FN_RECOVERY_EDITS), BIT_RECOVERY_EDITS)
+        | failed_bit(replays(in text, in ix, in FN_RECOVERY_OUTPUT), BIT_RECOVERY_OUTPUT)
+        | failed_bit(replays(in text, in ix, in FN_BLAKE3), BIT_BLAKE3)
+}

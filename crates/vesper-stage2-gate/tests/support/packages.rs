@@ -984,6 +984,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-loom-trust",
         "@vesper/loom-trust, attestation, bundle and role-quorum verification in Vesper over @vesper/crypto, built under Stage 2 as a dependency of @vesper/loom-admission, @vesper/tool-attest and @vesper/tool-publish (#7778, the Rust crate retired)",
     ),
+    (
+        "vesper-fmt",
+        "@vesper/fmt, the canonical formatter, its recovery format and the source-proof projection in Vesper, built under Stage 2 as a dependency of @vesper/cli-commands, @vesper/lsp-format, @vesper/verify and @vesper/tour (#7776, the Rust crate retired); replayed from its recorded goldens by tests/executable/fmt and fmt-large-1 to 4 (`aspect acceptance test-goldens`)",
+    ),
+    (
+        "vesper-lean-syntax",
+        "@vesper/lean-syntax, the Lean 4 term and module printer and the reference walks, built under Stage 2 as a dependency of @vesper/lean-extract and @vesper/verify (#7776, the Rust crate retired); replayed from its recorded golden by tests/replay/lean-syntax (`aspect acceptance test-goldens`)",
+    ),
 ];
 
 pub fn compiler_package_probe(

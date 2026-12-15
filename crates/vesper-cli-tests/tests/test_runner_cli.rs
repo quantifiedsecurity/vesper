@@ -841,7 +841,7 @@ fn frontend_source_unit_tests_pass() {
 fn ported_crate_source_unit_tests_pass() {
     check_source_unit_tests(&[
         ("crates/vesper-crucible/vesper/src/lib.ves", 239),
-        ("crates/vesper-lean-syntax/vesper/src/lib.ves", 174),
+        ("packages/vesper-lean-syntax/src/lib.ves", 174),
         ("crates/vesper-simpulse/vesper/src/lib.ves", 25),
     ]);
 }

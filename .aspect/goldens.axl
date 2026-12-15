@@ -23,6 +23,11 @@ _REPOSITORY_VARIABLE = "VESPER_REPO"
 # environment, files and processes, which `vesper test` does not give a unit
 # test, so each is built into an executable whose exit status is the verdict.
 _COMMAND_LINE_PREFIX = "tests/cli/"
+# Replay packages of a library whose package links native objects (a `Ffi`
+# library such as BLAKE3): the unit-test engine has no object linker, so each
+# is built into an executable like a command-line one, and its exit status is
+# the verdict. A mutant is caught when the executable exits non-zero.
+_EXECUTABLE_PREFIX = "tests/executable/"
 _STAGING_PREFIX = ".goldens-"
 _EXECUTABLE = "/replay"
 
@@ -38,17 +43,19 @@ def _run(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bo
     argv = ["test", package, "--fuel", _TEST_FUEL] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
     return command(ctx, vesper, argv, root, {_COMPILER_VARIABLE: vesper}).stdout("piped").stderr("piped").spawn().wait_with_output()
 
+# The build and then the run of an executable replay: (whether it built, the
+# result of the build when it did not and of the run when it did).
 def _run_command_line(ctx: TaskContext, vesper: str, root: str, package: str):
     stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
     executable = stage + _EXECUTABLE
     built = command(ctx, vesper, ["build", package, "-o", executable], root, {}).stdout("piped").stderr("piped").spawn().wait_with_output()
     if not built.status.success:
         ctx.std.fs.remove_dir_all(stage)
-        return built
+        return (False, built)
     environment = {_COMPILER_VARIABLE: vesper, _REPOSITORY_VARIABLE: root}
     result = command(ctx, executable, [], root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
     ctx.std.fs.remove_dir_all(stage)
-    return result
+    return (True, result)
 
 def _failed_tests(report: str) -> dict:
     failed = {}
@@ -57,6 +64,9 @@ def _failed_tests(report: str) -> dict:
             if not test["passed"]:
                 failed[test["name"]] = True
     return failed
+
+def _is_executable(package: str) -> bool:
+    return package.startswith(_COMMAND_LINE_PREFIX) or package.startswith(_EXECUTABLE_PREFIX)
 
 def _mutant_errors(ctx: TaskContext, vesper: str, root: str, package: str) -> list[str]:
     path = root + "/" + package + _MUTANTS
@@ -70,13 +80,26 @@ def _mutant_errors(ctx: TaskContext, vesper: str, root: str, package: str) -> li
             errors.append("%s: mutant %s: `from` must occur exactly once in %s" % (package, mutant["name"], mutant["file"]))
             continue
         ctx.std.fs.write(source, original.replace(mutant["from"], mutant["to"]))
-        # Each test the mutant must fail runs alone: the whole replay is
-        # minutes, one test is seconds.
+        hosted = _is_executable(package)
+        built = True
         failed = {}
-        for name in mutant["fails"]:
-            result = _run(ctx, vesper, root, package, True, name)
-            failed.update(_failed_tests(result.stdout) if result.stdout else {})
+        if hosted:
+            built, result = _run_command_line(ctx, vesper, root, package)
+        else:
+            # Each test the mutant must fail runs alone: the whole replay is
+            # minutes, one test is seconds.
+            for name in mutant["fails"]:
+                result = _run(ctx, vesper, root, package, True, name)
+                failed.update(_failed_tests(result.stdout) if result.stdout else {})
         ctx.std.fs.write(source, original)
+        if hosted:
+            if not built:
+                errors.append("%s: mutant %s did not build, so no replay ran" % (package, mutant["name"]))
+            elif result.status.success:
+                errors.append("%s: mutant %s was not caught" % (package, mutant["name"]))
+            else:
+                ctx.std.io.stdout.write("%s: mutant %s caught\n" % (package, mutant["name"]))
+            continue
         missing = [name for name in mutant["fails"] if name not in failed]
         if missing:
             errors.append("%s: mutant %s was not caught by %s" % (package, mutant["name"], ", ".join(missing)))
@@ -92,8 +115,12 @@ def _test_goldens(ctx: TaskContext) -> int:
     vesper = ctx.std.env.var("VESPER_GOLDEN_BINARY") or executable(ctx, root, VESPER)
     errors = []
     for package in packages:
-        if package.startswith(_COMMAND_LINE_PREFIX):
-            result = _run_command_line(ctx, vesper, root, package)
+        if _is_executable(package):
+            built, result = _run_command_line(ctx, vesper, root, package)
+            if not built:
+                ctx.std.io.stderr.write(result.stderr)
+                errors.append("%s: replay did not build" % package)
+                continue
         else:
             result = _run(ctx, vesper, root, package, False)
         ctx.std.io.stdout.write(result.stdout)

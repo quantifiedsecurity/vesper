@@ -230,17 +230,6 @@ LOOM_CRATES = {
             deps = ["//crates/vesper-flux:port_package"],
         ),
     ],
-    "crates/vesper-fmt": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = [
-                "//packages/vesper-front:package",
-                "//packages/vesper-std/hash/sys:package",
-                "//packages/vesper-std/hash:package",
-            ],
-        ),
-    ],
     "crates/vesper-forge-runner": [
         struct(
             name = "port_package",
@@ -422,12 +411,6 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
             deps = ["//packages/vesper-std/sort:package"],
-        ),
-    ],
-    "crates/vesper-lean-syntax": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
         ),
     ],
     "crates/vesper-loom-cas": [

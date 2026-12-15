@@ -1,0 +1,256 @@
+// Replays the golden of @vesper/lean-syntax: each recorded call is made again
+// with its recorded arguments, and the result (or the error) must be the
+// recorded one, word for word. The golden holds the calls the Rust tests of
+// vesper-lean-syntax made through the generated binding (tests/lean.rs,
+// tests/lists.rs and tests/port_memory.rs at the rust-compiler-final tag, and
+// vesper-fmt's tests/proof_lean.rs), so these tests are those Rust tests,
+// replayed against the package alone.
+use @vesper/lean-syntax::{
+    LeanError, free_references, references, render_module, render_term, valid_decimal, valid_ident,
+    valid_module
+};
+use @vesper-test/golden::{
+    Call, Index, arg, call, call_count, decode_bytes, decode_words, index, matches, name,
+    push_bytes, push_word, push_words
+};
+
+// The functions of the golden.
+const FN_FREE_REFERENCES: Str = "free_references";
+const FN_REFERENCES: Str = "references";
+const FN_RENDER_MODULE: Str = "render_module";
+const FN_RENDER_TERM: Str = "render_term";
+const FN_VALID_DECIMAL: Str = "valid_decimal";
+const FN_VALID_IDENT: Str = "valid_ident";
+const FN_VALID_MODULE: Str = "valid_module";
+// The fewest calls of each function the golden must still hold (recorded: 12,
+// 11, 25, 22, 11, 138 and 11; 30 of the rows come from the proof tests of
+// vesper-fmt, which print through this package).
+const LEAST_FREE_REFERENCES: u64 = 10;
+const LEAST_REFERENCES: u64 = 10;
+const LEAST_RENDER_MODULE: u64 = 20;
+const LEAST_RENDER_TERM: u64 = 20;
+const LEAST_VALID_DECIMAL: u64 = 10;
+const LEAST_VALID_IDENT: u64 = 100;
+const LEAST_VALID_MODULE: u64 = 10;
+// The argument places of every call.
+const ARG_WORDS: u64 = 0;
+const ARG_POOL: u64 = 1;
+const ARG_NAME: u64 = 0;
+// The words of a `LeanError`: its tag in the binding, in declaration order.
+const ERROR_ONE_TUPLE: u64 = 0;
+const ERROR_NO_BINDERS: u64 = 1;
+const ERROR_SHORT_PRODUCT: u64 = 2;
+const ERROR_EMPTY_MATCH: u64 = 3;
+const ERROR_EMPTY_UPDATE: u64 = 4;
+const ERROR_MUTABLE_PATTERN: u64 = 5;
+const ERROR_EMPTY_STATEMENT_MATCH: u64 = 6;
+const ERROR_OPTION_TYPE: u64 = 7;
+const ERROR_EMPTY_MUTUAL: u64 = 8;
+const ERROR_ROOTED_NAMESPACE: u64 = 9;
+
+fn golden() -> Str {
+    include_str("data/lean-syntax.calls")
+}
+
+// Decoding the recorded arguments.
+
+fn arg_words(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> ChunkSeq[u64] {
+    let (a, b) = arg(in text, in ix, c, i);
+    decode_words(in text[a..b])
+}
+
+// The text of a call's string argument: the recorded bytes are UTF-8.
+fn arg_string(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> String {
+    let (a, b) = arg(in text, in ix, c, i);
+    let bytes = decode_bytes(in text[a..b]);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+// Encoding the actual results, as the recorder wrote them.
+
+fn error_word(e: LeanError) -> u64 {
+    match e {
+        LeanError::OneTuple => ERROR_ONE_TUPLE,
+        LeanError::NoBinders => ERROR_NO_BINDERS,
+        LeanError::ShortProduct => ERROR_SHORT_PRODUCT,
+        LeanError::EmptyMatch => ERROR_EMPTY_MATCH,
+        LeanError::EmptyUpdate => ERROR_EMPTY_UPDATE,
+        LeanError::MutablePattern => ERROR_MUTABLE_PATTERN,
+        LeanError::EmptyStatementMatch => ERROR_EMPTY_STATEMENT_MATCH,
+        LeanError::OptionType => ERROR_OPTION_TYPE,
+        LeanError::EmptyMutual => ERROR_EMPTY_MUTUAL,
+        LeanError::RootedNamespace => ERROR_ROOTED_NAMESPACE,
+    }
+}
+
+fn bool_word(v: bool) -> u64 {
+    if v { 1 } else { 0 }
+}
+
+// Whether the call's text is `function`.
+fn is_call_of(in text: Slice[u8], c: Call, in function: Str) -> bool {
+    let (a, b) = name(in text, c);
+    text[a..b].eq(in function.as_bytes())
+}
+
+// The calls under their `Fail[LeanError]` handler.
+
+fn try_render_term(in s: Slice[u64], in pool: Str) -> Result[String, LeanError] {
+    handle Fail[LeanError] in {
+        Result::Ok[String, LeanError](render_term(in s, in pool))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[String, LeanError](e),
+    }
+}
+
+fn try_render_module(in s: Slice[u64], in pool: Str) -> Result[String, LeanError] {
+    handle Fail[LeanError] in {
+        Result::Ok[String, LeanError](render_module(in s, in pool))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[String, LeanError](e),
+    }
+}
+
+// One check per exported function.
+
+fn check_rendered(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    rendered: Result[String, LeanError]
+) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    let did_return = match rendered {
+        Result::Ok(rendered_text) => {
+            push_bytes(inout got, in rendered_text.as_bytes());
+            true
+        },
+        Result::Err(e) => {
+            push_word(inout got, error_word(e));
+            false
+        },
+    };
+    matches(in text, in ix, c, did_return, in got.as_slice())
+}
+
+fn check_render_term(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let s = arg_words(in text, in ix, c, ARG_WORDS);
+    let pool = arg_string(in text, in ix, c, ARG_POOL);
+    check_rendered(in text, in ix, c, try_render_term(in s.as_slice(), in pool.as_str()))
+}
+
+fn check_render_module(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let s = arg_words(in text, in ix, c, ARG_WORDS);
+    let pool = arg_string(in text, in ix, c, ARG_POOL);
+    check_rendered(in text, in ix, c, try_render_module(in s.as_slice(), in pool.as_str()))
+}
+
+fn check_listed(in text: Slice[u8], in ix: Index, c: Call, found: ChunkSeq[u64]) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    push_words(inout got, in found.as_slice());
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn check_free_references(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let s = arg_words(in text, in ix, c, ARG_WORDS);
+    let pool = arg_string(in text, in ix, c, ARG_POOL);
+    check_listed(in text, in ix, c, free_references(in s.as_slice(), in pool.as_str()))
+}
+
+fn check_references(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let s = arg_words(in text, in ix, c, ARG_WORDS);
+    let pool = arg_string(in text, in ix, c, ARG_POOL);
+    check_listed(in text, in ix, c, references(in s.as_slice(), in pool.as_str()))
+}
+
+fn check_flag(in text: Slice[u8], in ix: Index, c: Call, v: bool) -> bool {
+    let mut got = ChunkSeq::new[u8]();
+    push_word(inout got, bool_word(v));
+    matches(in text, in ix, c, true, in got.as_slice())
+}
+
+fn check_valid_decimal(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let v = arg_string(in text, in ix, c, ARG_NAME);
+    check_flag(in text, in ix, c, valid_decimal(in v.as_str()))
+}
+
+fn check_valid_ident(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let v = arg_string(in text, in ix, c, ARG_NAME);
+    check_flag(in text, in ix, c, valid_ident(in v.as_str()))
+}
+
+fn check_valid_module(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let v = arg_string(in text, in ix, c, ARG_NAME);
+    check_flag(in text, in ix, c, valid_module(in v.as_str()))
+}
+
+// Makes the recorded call again, if it is a call of `function`.
+fn check_call(in text: Slice[u8], in ix: Index, c: Call, in function: Str) -> bool {
+    if function == FN_FREE_REFERENCES {
+        check_free_references(in text, in ix, c)
+    } else if function == FN_REFERENCES {
+        check_references(in text, in ix, c)
+    } else if function == FN_RENDER_MODULE {
+        check_render_module(in text, in ix, c)
+    } else if function == FN_RENDER_TERM {
+        check_render_term(in text, in ix, c)
+    } else if function == FN_VALID_DECIMAL {
+        check_valid_decimal(in text, in ix, c)
+    } else if function == FN_VALID_IDENT {
+        check_valid_ident(in text, in ix, c)
+    } else {
+        check_valid_module(in text, in ix, c)
+    }
+}
+
+// Replaying a function: every recorded call of it, and at least `least` of
+// them (so an emptied golden cannot pass).
+fn replay(in function: Str, least: u64) -> bool {
+    let text = golden().as_bytes();
+    let ix = index(in text);
+    let mut seen: u64 = 0;
+    let mut all_match = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        if is_call_of(in text, c, in function) {
+            seen = wrapping_add(seen, 1);
+            all_match = all_match && check_call(in text, in ix, c, in function);
+        }
+    }
+    all_match && seen >= least
+}
+
+test {
+    fn test_free_references() -> bool {
+        replay(in FN_FREE_REFERENCES, LEAST_FREE_REFERENCES)
+    }
+
+    fn test_references() -> bool {
+        replay(in FN_REFERENCES, LEAST_REFERENCES)
+    }
+
+    fn test_render_module() -> bool {
+        replay(in FN_RENDER_MODULE, LEAST_RENDER_MODULE)
+    }
+
+    fn test_render_term() -> bool {
+        replay(in FN_RENDER_TERM, LEAST_RENDER_TERM)
+    }
+
+    fn test_valid_decimal() -> bool {
+        replay(in FN_VALID_DECIMAL, LEAST_VALID_DECIMAL)
+    }
+
+    fn test_valid_ident() -> bool {
+        replay(in FN_VALID_IDENT, LEAST_VALID_IDENT)
+    }
+
+    fn test_valid_module() -> bool {
+        replay(in FN_VALID_MODULE, LEAST_VALID_MODULE)
+    }
+}
