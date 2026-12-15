@@ -24,10 +24,11 @@
 // five words per property (code, value tag, payload, text start, text
 // length), two per subscription (event, handler) and the child keys.
 use @vesper/aura::{
-    BackendFault, Op, Prepared, Reconciler, Recorder, ViewFault, limits_valid, prepared_fault,
-    prepared_header, prepared_ops, reconciler_adopt, reconciler_commit_check, reconciler_new,
-    reconciler_prepare, reconciler_reserve, reconciler_widget, recorder_apply, recorder_dispatch,
-    recorder_new
+    BackendFault, CloseRequest, Op, Prepared, Reconciler, Recorder, ViewFault, limits_valid,
+    prepared_fault, prepared_header, prepared_ops, reconciler_adopt, reconciler_commit_check,
+    reconciler_new, reconciler_close_check, reconciler_close_state, reconciler_mark_closed,
+    reconciler_prepare, reconciler_reopen, reconciler_request_close, reconciler_reserve,
+    reconciler_widget, recorder_apply, recorder_dispatch, recorder_new
 };
 
 // Codes shared with @vesper/aura (crates/vesper-aura/vesper/src/codes.ves).
@@ -107,14 +108,19 @@ const DRAIN_ROUNDS: u64 = 1000;
 
 // Object data keys and signal names.
 const WEAK_CELL_BYTES: u64 = 8;
-const SYMBOL_PUSH: Str = "g_async_queue_push";
-// dlsym's RTLD_DEFAULT pseudo-handle: search every loaded object.
-const RTLD_DEFAULT: u64 = 0;
 // G_CONNECT_SWAPPED: call the handler as handler(user_data, instance).
 const CONNECT_SWAPPED: i32 = 2;
+// G_CONNECT_DEFAULT: call the handler as handler(instance, user_data).
+const CONNECT_DEFAULT: i32 = 0;
 const SIGNAL_CLICKED: Str = "clicked";
 const SIGNAL_CHANGED: Str = "changed";
 const SIGNAL_ENTER: Str = "enter";
+const SIGNAL_CLOSE_REQUEST: Str = "close-request";
+// A close-request handler returns TRUE to keep the window open.
+const CLOSE_HANDLED: i32 = 1;
+// resolve_close's checks (Reconciler.close_check): 0 fine, 1 another session.
+const CLOSE_CHECK_OK: u64 = 0;
+const CLOSE_CHECK_FOREIGN: u64 = 1;
 pub const FOCUS_CONTROLLER_NAME: Str = "aura-focus";
 
 // The GTK type name of each Aura kind.
@@ -138,12 +144,21 @@ pub copy enum UiFault {
     Unsupported,
     // GTK could not be initialized (no display).
     NoDisplay,
+    // Every close decision number was used.
+    CloseExhausted,
     // A decoration does not fit the node it names (a layout on a
     // non-container) or is out of range.
     StyleMismatch,
     // GTK disagreed with the shadow at this patch; now poisoned.
     Desynchronized(u64),
     Poisoned
+}
+
+// A pending close: the session that asked and its decision number. Pass it
+// to `resolve_close`; a decision from another session is refused.
+pub copy struct CloseDecision {
+    session: u64,
+    id: u64
 }
 
 // One routed user gesture: the live subscription, its handler, and the
@@ -211,7 +226,11 @@ pub linear struct Gtk {
     applied_len: ChunkSeq[u64],
     applied_text: ChunkSeq[u8],
     // The text of the event `next_event` returned last.
-    event_text_bytes: ChunkSeq[u8]
+    event_text_bytes: ChunkSeq[u8],
+    // The window asked to close since `take_close` last looked.
+    close_requested: bool,
+    // Close requests that arrived while a decision was pending or after the close.
+    close_coalesced: u64
 }
 
 // What `close` reports: GTK widgets this backend created, and how many were
@@ -253,21 +272,39 @@ fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
 
 // ---- opening and closing ----------------------------------------------------
 
+// GTK calls this when the window is asked to close: queue the window (the
+// queue is the data word) and return TRUE so the window stays.
+fn close_request(window: u64, queue: u64) -> i32 eff [Ffi[AuraGlib]] {
+    AuraGlib::g_async_queue_push(queue, window);
+    CLOSE_HANDLED
+}
+
 // A backend for `session` bounded by the eight @vesper/aura limit words.
 // Initializes GTK on this thread.
 pub fn open(
     session: u64,
     in limits: Slice[u64]
-) -> Result[Gtk, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
+) -> Result[Gtk, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     if !limits_valid(in limits) {
         return Result::Err(UiFault::BadLimits);
     }
     if AuraGtk::gtk_init_check() == 0 {
         return Result::Err(UiFault::NoDisplay);
     }
+    let window = AuraGtk::gtk_window_new();
+    let queue = AuraGlib::g_async_queue_new();
+    // The close button queues the window and keeps it open; `take_close` decides.
+    let _ = AuraGobject::connect_close(
+        window,
+        in SIGNAL_CLOSE_REQUEST.as_bytes(),
+        close_request,
+        queue,
+        NULL,
+        CONNECT_DEFAULT
+    );
     Result::Ok(Gtk {
-        window: AuraGtk::gtk_window_new(),
-        queue: AuraGlib::g_async_queue_new(),
+        window: window,
+        queue: queue,
         sig_clicked: intern(in SIGNAL_CLICKED.as_bytes()),
         sig_changed: intern(in SIGNAL_CHANGED.as_bytes()),
         sig_enter: intern(in SIGNAL_ENTER.as_bytes()),
@@ -303,7 +340,9 @@ pub fn open(
         applied_start: ChunkSeq::new[u64](),
         applied_len: ChunkSeq::new[u64](),
         applied_text: ChunkSeq::new[u8](),
-        event_text_bytes: ChunkSeq::new[u8]()
+        event_text_bytes: ChunkSeq::new[u8](),
+        close_requested: false,
+        close_coalesced: 0
     })
 }
 
@@ -350,7 +389,9 @@ pub fn close(
         applied_start,
         applied_len,
         applied_text,
-        event_text_bytes
+        event_text_bytes,
+        close_requested,
+        close_coalesced
     } = ui;
     AuraGtk::gtk_window_set_child(window, NULL);
     // Release the reference this backend holds on every widget it created and
@@ -396,6 +437,12 @@ fn intern(in name: Slice[u8]) -> u64 eff [Ffi[AuraGlib]] {
         Result::Ok(p) => p,
         Result::Err(_) => 0,
     }
+}
+
+// Press the window's close button: GTK emits close-request, which queues
+// the request for `take_close` and keeps the window.
+pub fn press_close(in ui: Gtk) eff [Ffi[AuraGtk]] {
+    AuraGtk::gtk_window_close(ui.window);
 }
 
 // Put the window on screen.
@@ -720,17 +767,14 @@ fn set_property(
     false
 }
 
-// g_signal_connect_data for `object`: the handler id, or 0 when it did not connect.
+// GTK calls this swapped handler: push the emitting object onto the queue.
+fn push_emitted(queue: u64, object: u64) eff [Ffi[AuraGlib]] {
+    AuraGlib::g_async_queue_push(queue, object);
+}
+
+// g_signal_connect_data for `object`: the handler id.
 fn connect_data(object: u64, signal: u64, queue: u64) -> u64 eff [Ffi[AuraGobject]] {
-    // Swapped, the handler is g_async_queue_push(queue, emitting object).
-    let push = match AuraGobject::lookup_symbol(RTLD_DEFAULT, in SYMBOL_PUSH.as_bytes()) {
-        Result::Ok(p) => p,
-        Result::Err(_) => 0,
-    };
-    if push == NULL {
-        return 0;
-    }
-    AuraGobject::g_signal_connect_data(object, signal, push, queue, NULL, CONNECT_SWAPPED)
+    AuraGobject::g_signal_connect_data(object, signal, push_emitted, queue, NULL, CONNECT_SWAPPED)
 }
 
 fn name_controller(controller: u64) eff [Ffi[AuraGtk]] {
@@ -1055,6 +1099,10 @@ fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
         if object == NULL {
             return;
         }
+        if object == ui.window {
+            ui.close_requested = true;
+            continue;
+        }
         // GTK queued the emitting object: find the live subscription on it.
         let subscription = subscription_of(in ui, object);
         if subscription == NULL {
@@ -1071,6 +1119,74 @@ fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
         ui.pend_start.push(start);
         ui.pend_len.push(wrapping_sub(ui.pend_text.len(), start));
     }
+}
+
+// The window's close request, if one arrived: a decision to hand to
+// `resolve_close` (None for none, or for one coalesced into a pending close).
+pub fn take_close(
+    inout ui: Gtk
+) -> Result[Option[CloseDecision], UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    collect(inout ui);
+    if !ui.close_requested {
+        return Result::Ok(Option::None);
+    }
+    ui.close_requested = false;
+    match reconciler_request_close(inout ui.core) {
+        CloseRequest::Granted(id) => {
+            Result::Ok(Option::Some(CloseDecision { session: ui.session, id: id }))
+        },
+        CloseRequest::AlreadyPending => {
+            ui.close_coalesced = wrapping_add(ui.close_coalesced, 1);
+            Result::Ok(Option::None)
+        },
+        CloseRequest::Closed => {
+            ui.close_coalesced = wrapping_add(ui.close_coalesced, 1);
+            Result::Ok(Option::None)
+        },
+        CloseRequest::Exhausted => Result::Err(UiFault::CloseExhausted),
+    }
+}
+
+// Close requests that were coalesced into a pending decision or arrived after
+// the close.
+pub fn close_coalesced(in ui: Gtk) -> u64 {
+    ui.close_coalesced
+}
+
+// 0 open, 1 close pending, 2 closed.
+pub fn close_state(in ui: Gtk) -> u64 {
+    reconciler_close_state(in ui.core)
+}
+
+// Settle the decision `take_close` gave: a veto keeps the tree and reopens
+// the window; allow unmounts the tree and marks the session closed.
+pub fn resolve_close(
+    inout ui: Gtk,
+    decision: CloseDecision,
+    allow: bool
+) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+    if ui.poisoned {
+        return Result::Err(UiFault::Poisoned);
+    }
+    let check = reconciler_close_check(in ui.core, decision.session, decision.id);
+    if check == CLOSE_CHECK_FOREIGN {
+        return Result::Err(UiFault::ForeignPlan);
+    }
+    if check != CLOSE_CHECK_OK {
+        return Result::Err(UiFault::StalePlan);
+    }
+    if !allow {
+        reconciler_reopen(inout ui.core);
+        return Result::Ok(());
+    }
+    let no_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let no_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    match render(inout ui, false, in no_words.as_slice(), in no_text.as_slice()) {
+        Result::Ok(_) => (),
+        Result::Err(fault) => return Result::Err(fault),
+    }
+    reconciler_mark_closed(inout ui.core);
+    Result::Ok(())
 }
 
 // Drop the pending signals of a subscription that was disconnected.
