@@ -2352,6 +2352,39 @@ impl<'a> ScriptModule<'a> {
                 Some(&trap),
                 "{line}"
             );
+            if kind == EXHAUSTION {
+                // The native and Vesper stacks overflow at different depths.
+                // Retry with half the smaller observed cost to check exact fuel
+                // exhaustion before either engine reaches its stack limit.
+                const HEADROOM: u64 = 2;
+                let oracle_cost = budget - store.get_fuel().unwrap();
+                assert!((1..budget).contains(&actual.consumed), "{line}");
+                assert!((1..budget).contains(&oracle_cost), "{line}");
+                assert!(self.member.is_none() && shared.is_none());
+                let limited = actual.consumed.min(oracle_cost) / HEADROOM;
+                assert!(limited > 0, "{line}");
+                store.set_fuel(limited).unwrap();
+                let trap = function
+                    .call(&mut *store, &params, &mut output)
+                    .unwrap_err();
+                assert_eq!(
+                    trap.downcast_ref::<Trap>(),
+                    Some(&Trap::OutOfFuel),
+                    "{line}"
+                );
+                let retried = wasm_invoke(
+                    &mut self.instance.borrow_mut(),
+                    name,
+                    &input,
+                    memory,
+                    limited,
+                    &mut results,
+                );
+                assert_eq!(retried.status, OUT_OF_FUEL, "{line}");
+                assert_eq!(retried.consumed, limited, "{line}");
+                assert_eq!(store.get_fuel().unwrap(), 0, "{line}");
+                return;
+            }
         } else {
             oracle.unwrap();
             assert_eq!(actual.status, OK, "{line}");
@@ -2394,16 +2427,11 @@ impl<'a> ScriptModule<'a> {
                 );
             }
         }
-        if kind == EXHAUSTION {
-            // Native and guest stack limits are independent.
-            assert!((1..budget).contains(&actual.consumed), "{line}");
-        } else {
-            assert_eq!(
-                actual.consumed,
-                budget - store.get_fuel().unwrap(),
-                "{line}"
-            );
-        }
+        assert_eq!(
+            actual.consumed,
+            budget - store.get_fuel().unwrap(),
+            "{line}"
+        );
     }
 }
 
@@ -4388,9 +4416,11 @@ const WIDE_IMPORTS: &str = "memory64/memory64-imports.wast";
 const SPEC_HOST: &str = r#"module
     (memory (export "memory") 1 2)
     (table (export "table") 10 20 funcref)
+    (table (export "table64") i64 10 20 funcref)
     (global (export "global_i32") i32 (i32.const 666))
     (func (export "print"))
-    (func (export "print_i32") (param i32)))"#;
+    (func (export "print_i32") (param i32))
+    (func (export "print_i32_f32") (param i32 f32)))"#;
 
 // All providers in a script belong to the same live store. A second
 // namespace can name another member, so keep spectest in the first slot.
@@ -4432,6 +4462,12 @@ fn memory_member<'a>(
 fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
     use std::{env, fs, path::PathBuf};
     const DEFINITION: &str = "definition ";
+    const DEFINITION_SCRIPTS: [&str; 4] = [
+        "memory.wast",
+        "table.wast",
+        "memory64/memory64.wast",
+        "memory64/table64.wast",
+    ];
     const INLINE_FUNC: &str = "(func";
     const LEADING_COMMENT: &str = ";;";
     const BLOCK_COMMENT: &str = "(;";
@@ -4477,6 +4513,8 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
         if source.trim_start().starts_with(INLINE_FUNC) {
             source = format!("(module {source})");
         }
+        let standalone = count == 0 && !source.contains(REGISTER);
+        let mut definitions = 0;
         let mut current = None;
         let mut instances: HashMap<&str, ScriptModule<'_>> = HashMap::new();
         let mut registered: HashMap<&str, &str> = HashMap::new();
@@ -4529,10 +4567,9 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
             };
             match kind {
                 MODULE => {
-                    if (count == 0 && !source.contains(REGISTER))
-                        || rest.trim_start().starts_with(DEFINITION)
-                    {
-                        let source = if let Some(content) = rest.strip_prefix(DEFINITION) {
+                    let definition = rest.strip_prefix(DEFINITION);
+                    if standalone || definition.is_some() {
+                        let source = if let Some(content) = definition {
                             format!("(module {content}")
                         } else {
                             format!("({text}")
@@ -4540,6 +4577,20 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
                         let bytes = script_binary(&source).unwrap();
                         Module::validate(&literals.engine, &bytes).unwrap();
                         assert_eq!(wasm_validate_core(&bytes), OK, "{file} {text}");
+                        if definition.is_some() {
+                            definitions += 1;
+                        } else {
+                            // Ordinary modules still link and start without
+                            // invocations. Read imports from the binary so
+                            // annotations and quoted sources work as well.
+                            let module = Module::new(&literals.engine, &bytes).unwrap();
+                            if module.imports().len() == 0 {
+                                ScriptModule::new(&literals.engine, text, false);
+                            } else {
+                                let host = ScriptModule::new(&literals.engine, SPEC_HOST, false);
+                                host.attach(SPECTEST, bytes, &module);
+                            }
+                        }
                         counts.0 += 1;
                         current = None;
                         continue;
@@ -4803,6 +4854,11 @@ fn run_scripts(files: &[(&str, usize, usize, usize, usize)]) {
                 _ => panic!("unexpected directive {file} {kind}"),
             }
         }
+        assert_eq!(
+            definitions,
+            usize::from(DEFINITION_SCRIPTS.contains(&file)),
+            "{file}"
+        );
         assert_eq!(counts, (modules, count, invalid, malformed), "{file}");
     }
 }
