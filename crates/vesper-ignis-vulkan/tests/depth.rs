@@ -10,6 +10,8 @@ use vesper_ignis::{
     Access, BufferDesc, ByteRange, Layout, PassDesc, QueueKind, RenderGraph, SubresourceRange,
     Sync, TextureDesc,
 };
+#[cfg(feature = "vesper-wgsl")]
+use vesper_ignis_vulkan::compile_wgsl_vesper as compile_wgsl;
 use vesper_ignis_vulkan::golden::Image;
 use vesper_ignis_vulkan::*;
 

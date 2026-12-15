@@ -2844,6 +2844,7 @@ unsafe extern "C" {
     fn vesper_ignis_recorder_push_poll_failure(r: *mut u64, fail: i64) -> i64;
     fn vesper_ignis_recorder_submit(result: *mut u64, r: *mut u64, history_len: i64, streams: *mut u64, cmds: *mut u64) -> i64;
     fn vesper_ignis_scene_bindings(kernel: *mut u64) -> i64;
+    fn vesper_ignis_scene_layout(kernel: *mut u64) -> i64;
     fn vesper_ignis_scene_steps(width: i64, height: i64, instances: i64) -> i64;
     fn vesper_ignis_scratch_check(result: *mut u64, streams: *mut u64, cmds: *mut u64, pass_graph: i64, pass_index: i64, leases: i64, max_scratch: i64) -> i64;
     fn vesper_ignis_sync_covers(have: i64, need: i64) -> i64;
@@ -3341,6 +3342,17 @@ pub fn scene_bindings(kernel: crate::port::ffi::SceneKernel) -> Vec<crate::port:
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_ignis_scene_bindings(arg_kernel.as_mut_ptr()) };
     unsafe { vesper_port_abi::seq_take::<crate::port::ffi::SceneBinding>(RUNTIME, raw as u64) }
+}
+
+/// Calls `scene_layout` of the Vesper library `ignis` (`vesper_ignis_scene_layout`).
+pub fn scene_layout(kernel: crate::port::ffi::SceneKernel) -> Vec<u8> {
+    let mut arg_kernel = [0u64; <crate::port::ffi::SceneKernel as Abi>::WORDS];
+    Abi::put(&kernel, &mut arg_kernel);
+    // SAFETY: `vesper_ignis_scene_layout` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_ignis_scene_layout(arg_kernel.as_mut_ptr()) };
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `scene_steps` of the Vesper library `ignis` (`vesper_ignis_scene_steps`).

@@ -47,7 +47,23 @@ fn source(kernel: Kernel) -> String {
     source
 }
 
-fn compile(kernel: Kernel, version: (u8, u8)) -> Result<CompiledShader, VulkanError> {
+// The Vesper encoder emits SPIR-V 1.3 on both supported device profiles.
+#[cfg(feature = "vesper-wgsl")]
+fn compile(kernel: Kernel, _version: (u8, u8)) -> Result<CompiledShader, VulkanError> {
+    Ok(compile_scene_source(kernel, &source(kernel))?)
+}
+
+#[cfg(feature = "vesper-wgsl")]
+fn compile_scene_source(
+    kernel: Kernel,
+    source: &str,
+) -> Result<CompiledShader, crate::ShaderError> {
+    let layout = vesper_ignis::scene::scene_layout(kernel);
+    shader::compile_vesper_checked(source, Stage::Compute, ENTRY, Some(&layout))
+}
+
+#[cfg(any(test, not(feature = "vesper-wgsl")))]
+fn compile_reference(kernel: Kernel, version: (u8, u8)) -> Result<CompiledShader, VulkanError> {
     Ok(shader::compile_checked(
         &source(kernel),
         Stage::Compute,
@@ -56,6 +72,9 @@ fn compile(kernel: Kernel, version: (u8, u8)) -> Result<CompiledShader, VulkanEr
         |module| wire::check(module, kernel),
     )?)
 }
+
+#[cfg(not(feature = "vesper-wgsl"))]
+use compile_reference as compile;
 
 struct Buffer {
     handle: BufferHandle,
@@ -449,7 +468,13 @@ mod tests {
             Kernel::Lighting,
         ] {
             for version in [shader::SPIRV_VERSION, shader::SPIRV_1_6] {
-                compile(kernel, version).unwrap_or_else(|e| panic!("{kernel:?}: {e}"));
+                let _reference = compile_reference(kernel, version)
+                    .unwrap_or_else(|e| panic!("{kernel:?}: {e}"));
+                #[cfg(feature = "vesper-wgsl")]
+                assert_eq!(
+                    compile(kernel, version).unwrap().bindings,
+                    _reference.bindings
+                );
             }
         }
     }
@@ -461,11 +486,17 @@ mod tests {
         for invalid in [
             valid.replace("visible: array<u32", "visible: array<i32"),
             valid.replace("vx: array", "@align(256) vx: array"),
+            valid.replace("vx: array<f32", "vx: array<u32"),
+            valid.replace("vx: array<f32, LANES>", "vx: array<f32, 1>"),
+            valid.replace("visible", "flag"),
+            valid.replace("binding(3)", "binding(4)"),
             valid.replace("read> tiles", "read_write> tiles"),
             valid.replace("BLOCK, BLOCK", "1, BLOCK"),
         ] {
             let module = naga::front::wgsl::parse_str(&invalid).unwrap();
             assert!(wire::check(&module, kernel).is_err());
+            #[cfg(feature = "vesper-wgsl")]
+            assert!(compile_scene_source(kernel, &invalid).is_err());
         }
     }
 }

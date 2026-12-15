@@ -63,9 +63,9 @@ pub fn scene_steps(width: u32, height: u32, instances: u32) -> ChunkSeq[SceneSte
     let mut h = height;
     let mut base: u32 = 0;
     while w > 1 || h > 1 {
-        let next = wrapping_add(base, wrapping_mul(w, h));
-        let nw = wrapping_add(w, 1) / REDUCTION_SIDE;
-        let nh = wrapping_add(h, 1) / REDUCTION_SIDE;
+        let next = base +% (w *% h);
+        let nw = (w +% 1) / REDUCTION_SIDE;
+        let nh = (h +% 1) / REDUCTION_SIDE;
         steps.push(SceneStep {
             kernel: SceneKernel::Reduce,
             width: nw,
@@ -123,4 +123,59 @@ pub fn scene_bindings(kernel: SceneKernel) -> ChunkSeq[SceneBinding] {
         },
     }
     bindings
+}
+
+// Canonical WGSL reflection of the little-endian host records, independent
+// of shader declarations. Keep unused fields and permissions in the ABI.
+const SCENE_TILE_LAYOUT: Str = "array 1216\n  0 x f32[16] stride 4\n  64 y f32[16] stride 4\n  128 z f32[16] stride 4\n  192 vx f32[16] stride 4\n  256 vy f32[16] stride 4\n  320 vz f32[16] stride 4\n  384 first u32[16] stride 4\n  448 count u32[16] stride 4\n  512 occluder u32[16] stride 4\n  576 world_x f32[16] stride 4\n  640 world_y f32[16] stride 4\n  704 world_z f32[16] stride 4\n  768 min_x f32[16] stride 4\n  832 min_y f32[16] stride 4\n  896 min_z f32[16] stride 4\n  960 max_x f32[16] stride 4\n  1024 max_y f32[16] stride 4\n  1088 max_z f32[16] stride 4\n  1152 visible u32[16] stride 4\n";
+const SCENE_HIT_LAYOUT: Str = "array 8\n  0 primitive u32\n  4 depth f32\n";
+const SCENE_DEPTH_LAYOUT: Str = "array 4 f32\n";
+const SCENE_FRAME_LAYOUT: Str = "16\n  0 extent vec2<u32>\n  8 count u32\n  12 time f32\n";
+const SCENE_LEVEL_LAYOUT: Str = "16\n  0 extent vec2<u32>\n  8 source u32\n  12 destination u32\n";
+const SCENE_TRIANGLE_LAYOUT: Str = "array 64\n  0 a vec4<f32>\n  16 b vec4<f32>\n  32 c vec4<f32>\n  48 albedo vec4<f32>\n";
+const SCENE_COLOR_LAYOUT: Str = "write texture_storage_2d<rgba8unorm>\n";
+const SCENE_TILE_GROUP: Str = "compute main 16 1 1\n";
+const SCENE_PIXEL_GROUP: Str = "compute main 8 8 1\n";
+const SCENE_READ: Str = "read ";
+const SCENE_WRITE: Str = "read_write ";
+const SCENE_FIRST_SLOT: u8 = 48;
+
+pub fn scene_layout(kernel: SceneKernel) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if kernel == SceneKernel::Motion || kernel == SceneKernel::Cull {
+        text.extend(in SCENE_TILE_GROUP.as_bytes());
+    } else {
+        text.extend(in SCENE_PIXEL_GROUP.as_bytes());
+    }
+    let bindings = scene_bindings(kernel);
+    // Each of the six fixed pipelines has at most five descriptors.
+    let mut slot = SCENE_FIRST_SLOT;
+    for role in bindings.as_slice() {
+        text.push(slot);
+        slot = slot +% 1;
+        text.extend(in " ".as_bytes());
+        if role != SceneBinding::WriteColor {
+            if role == SceneBinding::WriteTiles
+                || role == SceneBinding::WriteDepth
+                || role == SceneBinding::WriteHits
+            {
+                text.extend(in SCENE_WRITE.as_bytes());
+            } else {
+                text.extend(in SCENE_READ.as_bytes());
+            }
+        }
+        match role {
+            SceneBinding::Frame => text.extend(in SCENE_FRAME_LAYOUT.as_bytes()),
+            SceneBinding::Level => text.extend(in SCENE_LEVEL_LAYOUT.as_bytes()),
+            SceneBinding::Triangles => text.extend(in SCENE_TRIANGLE_LAYOUT.as_bytes()),
+            SceneBinding::ReadTiles => text.extend(in SCENE_TILE_LAYOUT.as_bytes()),
+            SceneBinding::WriteTiles => text.extend(in SCENE_TILE_LAYOUT.as_bytes()),
+            SceneBinding::ReadDepth => text.extend(in SCENE_DEPTH_LAYOUT.as_bytes()),
+            SceneBinding::WriteDepth => text.extend(in SCENE_DEPTH_LAYOUT.as_bytes()),
+            SceneBinding::ReadHits => text.extend(in SCENE_HIT_LAYOUT.as_bytes()),
+            SceneBinding::WriteHits => text.extend(in SCENE_HIT_LAYOUT.as_bytes()),
+            SceneBinding::WriteColor => text.extend(in SCENE_COLOR_LAYOUT.as_bytes()),
+        }
+    }
+    text
 }

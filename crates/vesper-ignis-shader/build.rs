@@ -10,5 +10,9 @@ fn main() {
         #[cfg(feature = "vesper-port-divergent")]
         let port = port.edit("return STAGE_COMPUTE;", "return STAGE_VERTEX;");
         port.build();
+        #[cfg(feature = "vesper-wgsl")]
+        vesper_port_harness::Port::new("wgsl", "vesper/wgsl/core")
+            .binding("port/wgsl.rs")
+            .build();
     }
 }

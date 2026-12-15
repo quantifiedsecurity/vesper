@@ -9,6 +9,7 @@
 mod plan;
 #[cfg(target_os = "linux")]
 pub mod stream;
+#[cfg(any(test, not(feature = "vesper-wgsl")))]
 mod wire;
 pub use plan::ScenePlan;
 

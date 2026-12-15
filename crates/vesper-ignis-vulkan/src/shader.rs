@@ -112,6 +112,80 @@ pub fn compile_wgsl(
     compile_checked(source, stage, entry_point, SPIRV_VERSION, |_| Ok(()))
 }
 
+/// Compile the supported WGSL profile in Vesper with no fallback to naga.
+/// Vesper validates the named entry and reflects the set-zero descriptors.
+#[cfg(feature = "vesper-wgsl")]
+pub fn compile_wgsl_vesper(
+    source: &str,
+    stage: Stage,
+    entry_point: &str,
+) -> Result<CompiledShader, ShaderError> {
+    compile_vesper_checked(source, stage, entry_point, None)
+}
+
+#[cfg(feature = "vesper-wgsl")]
+pub(crate) fn compile_vesper_checked(
+    source: &str,
+    stage: Stage,
+    entry_point: &str,
+    expected_layout: Option<&[u8]>,
+) -> Result<CompiledShader, ShaderError> {
+    const VERTEX: u32 = 0;
+    const FRAGMENT: u32 = 4;
+    const COMPUTE: u32 = 5;
+    const UNBOUND: u8 = 0;
+    const SAMPLED_TEXTURE: u8 = 1;
+    const STORAGE_TEXTURE: u8 = 2;
+    const STORAGE_BUFFER: u8 = 3;
+    let model = match stage {
+        Stage::Vertex => VERTEX,
+        Stage::Fragment => FRAGMENT,
+        Stage::Compute => COMPUTE,
+    };
+    let module = vesper_ignis_shader::wgsl_positive_viewport(
+        source.as_bytes(),
+        model,
+        entry_point.as_bytes(),
+    );
+    let view = module.as_ref();
+    if view.missing_entry() {
+        return Err(ShaderError::MissingEntryPoint {
+            name: entry_point.to_owned(),
+            stage,
+        });
+    }
+    let binary = view.binary();
+    if binary.as_slice().is_empty() {
+        return Err(ShaderError::Parse(format!(
+            "unsupported or invalid WGSL at byte {}",
+            view.error_offset()
+        )));
+    }
+    if expected_layout.is_some_and(|layout| layout != view.layout().as_slice()) {
+        return Err(ShaderError::Validate("scene wire layout mismatch".into()));
+    }
+    let (words, remainder) = binary.as_slice().as_chunks::<{ size_of::<u32>() }>();
+    if !remainder.is_empty() {
+        return Err(ShaderError::Emit("unaligned SPIR-V module".into()));
+    }
+    let mut bindings = Vec::new();
+    for &kind in view.descriptors().as_slice() {
+        bindings.push(match kind {
+            UNBOUND => None,
+            SAMPLED_TEXTURE => Some(BindingKind::SampledTexture),
+            STORAGE_TEXTURE => Some(BindingKind::StorageTexture),
+            STORAGE_BUFFER => Some(BindingKind::StorageBuffer),
+            _ => return Err(ShaderError::Emit("unknown descriptor kind".into())),
+        });
+    }
+    Ok(CompiledShader {
+        stage,
+        entry_point: entry_point.to_owned(),
+        spirv: words.iter().copied().map(u32::from_le_bytes).collect(),
+        bindings,
+    })
+}
+
 /// Run the host's wire and access checks on the very module to be emitted.
 pub(crate) fn compile_checked(
     source: &str,
@@ -253,6 +327,34 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 "#;
+
+    #[cfg(feature = "vesper-wgsl")]
+    #[test]
+    fn native_wgsl_preserves_binding_holes_and_named_stages() {
+        use crate::shaders;
+        let sparse = COMPUTE.replace("@binding(1)", "@binding(5)");
+        for (source, stage, name) in [
+            (sparse.as_str(), Stage::Compute, "main"),
+            (shaders::INVERT, Stage::Compute, "main"),
+            (shaders::FILL, Stage::Compute, "main"),
+            (shaders::TRIANGLE, Stage::Vertex, "vs_main"),
+            (shaders::DEPTH, Stage::Fragment, "fs_main"),
+        ] {
+            let expected = compile_wgsl(source, stage, name).unwrap();
+            let actual = compile_wgsl_vesper(source, stage, name).unwrap();
+            assert_eq!(actual.bindings, expected.bindings);
+            assert_eq!(actual.stage, expected.stage);
+            assert_eq!(actual.entry_point, expected.entry_point);
+            assert_eq!(actual.spirv[..2], expected.spirv[..2]);
+        }
+        for (stage, name) in [(Stage::Vertex, "main"), (Stage::Compute, "absent")] {
+            assert_eq!(
+                compile_wgsl_vesper(COMPUTE, stage, name).unwrap_err(),
+                compile_wgsl(COMPUTE, stage, name).unwrap_err()
+            );
+        }
+        assert!(compile_wgsl_vesper("fn (", Stage::Compute, "main").is_err());
+    }
 
     #[test]
     fn compiles_and_reflects() {

@@ -5,12 +5,18 @@
 mod artifact;
 #[cfg(vesper_port)]
 pub(crate) mod port;
+#[cfg(feature = "vesper-wgsl")]
+#[rustfmt::skip]
+#[path = "../port/wgsl.rs"]
+mod wgsl;
 pub use artifact::{Artifact, Bundle, Target, WireField, WireRecord};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use vesper_loom_sandbox::{ResourceLimits, SandboxError, compiler::CompilerGuest};
+#[cfg(feature = "vesper-wgsl")]
+pub use wgsl::{Compilation, wgsl_compile_entry, wgsl_positive_viewport};
 
 #[cfg(not(vesper_port))]
 const MAX_SOURCE: usize = 1 << 20;

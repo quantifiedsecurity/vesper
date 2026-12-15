@@ -79,6 +79,8 @@ mod vk;
 pub use error::VulkanError;
 pub use format::Format;
 pub use schedule::ScheduleError;
+#[cfg(feature = "vesper-wgsl")]
+pub use shader::compile_wgsl_vesper;
 pub use shader::{BindingKind, CompiledShader, ShaderError, Stage, compile_wgsl};
 pub use vk::*;
 

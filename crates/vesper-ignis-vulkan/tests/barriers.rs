@@ -11,6 +11,8 @@ use vesper_ignis::{
     Access, Barrier, BufferDesc, ByteRange, Command, Layout, PassDesc, QueueKind, RenderGraph,
     SubresourceRange, Sync, TextureDesc,
 };
+#[cfg(feature = "vesper-wgsl")]
+use vesper_ignis_vulkan::compile_wgsl_vesper as compile_wgsl;
 use vesper_ignis_vulkan::*;
 
 const W: u32 = 64;

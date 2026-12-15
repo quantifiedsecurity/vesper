@@ -6,6 +6,49 @@ The supported profile includes compute, vertex and fragment entries, scalar and 
 
 This profile has deliberately narrow entry signatures, record and vector constructors, helper arities and decimal ranges. It does not provide general WGSL validation, a Slang compiler or a drop-in replacement for all naga diagnostics.
 
+## Compile in memory
+
+The CLI calls `@vesper/ignis-wgsl` in [core](core). Pass a byte slice to
+`wgsl_compile`. The returned `Compilation` owns its SPIR-V bytes and layout text.
+Use `wgsl_compile_entry` to require a named entry and a SPIR-V execution model
+(vertex 0, fragment 4, compute 5). A paired graphics module keeps both entries.
+The `descriptors` vector indexes set-zero slots through the highest binding.
+Zero marks an unbound slot, one a sampled texture, two a storage texture
+and three a storage buffer. On rejection all outputs are empty.
+`missing_entry` distinguishes a stage or name mismatch from a syntax error.
+`error_offset` locates the token in the
+source or points to the end of the source when the requested entry is absent.
+The 1 MiB limit applies before the library copies the input.
+
+Enable `vesper-wgsl` on `vesper-ignis-vulkan` to call `compile_wgsl_vesper`.
+It calls `wgsl_positive_viewport`, which negates vertex position Y for the
+positive-height viewport used by the ash host. `wgsl_compile_entry` leaves
+Y unchanged for the standalone renderer’s negative-height viewport. Neither
+entry calls naga.
+The default `compile_wgsl` still uses naga. The feature selects Vesper for
+all six compute scene kernels and the lavapipe, depth and barrier integration
+tests. Scene pipelines use SPIR-V 1.3 even on devices supporting 1.6. Before
+pipeline creation, the host compares reflection from the emitted module with
+the Vesper scene planner’s expected workgroup size, descriptor access and
+record layout, including unused fields. Set `VESPER_IGNIS_VULKAN_REQUIRE=1` and
+`VESPER_IGNIS_VULKAN_VALIDATION=required` to require a device and validation.
+
+The differential compares workgroup dimensions, storage binding count and
+immediate size against naga for six tensor, four broadphase and three runtime
+shaders. It also checks the binary for each named compute entry, 18 stage and
+name combinations against naga, four rejected inputs and the live allocation count.
+
+```
+bazel test //crates/vesper-gpu-compute:wgsl_differential
+bazel test -c opt //crates/vesper-gpu-compute:wgsl_differential --test_arg=--ignored --test_arg=--nocapture --test_output=all
+```
+
+On a shared Linux x86-64 host pinned to CPU 6, standalone Stage 2 native
+compilation took a median 0.468× the release naga oracle time. Eleven ABBA
+epochs ranged from 0.390× to 0.848×. Each timed leg compiled all 13 entries
+64 times after warmup. Timing includes the in-memory interfaces and excludes
+file I/O, process startup, SPIR-V validation and dispatch.
+
 ## Check a host layout
 
 Use `--reflect` to inspect a shader's interface. Use `--check-layout` with a trusted expected layout to check the interface before writing the SPIR-V file.

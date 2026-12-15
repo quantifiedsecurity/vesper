@@ -2,7 +2,7 @@
 //! The Vesper program chooses pass order, depth regions and each kernel's
 //! ordered binding contract. Backends supply the shaders and native handles.
 
-pub use crate::port::binding::{scene_bindings, scene_steps};
+pub use crate::port::binding::{scene_bindings, scene_layout, scene_steps};
 use crate::{BufferHandle, TextureHandle};
 use std::marker::PhantomData;
 

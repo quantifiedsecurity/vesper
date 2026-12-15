@@ -439,10 +439,15 @@ LOOM_CRATES = {
             name = "wgsl_package",
             directory = "vesper/wgsl",
             deps = [
+                "//crates/vesper-ignis-shader:core_package",
                 "//packages/vesper-std/env:package",
-                "//packages/vesper-std/fmt:package",
                 "//packages/vesper-std/fs:package",
             ],
+        ),
+        struct(
+            name = "core_package",
+            directory = "vesper/wgsl/core",
+            deps = ["//packages/vesper-std/fmt:package"],
         ),
     ],
     "crates/vesper-ignis-vulkan": [
